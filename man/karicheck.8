@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-11-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -560,10 +560,11 @@ required, and group TXT records without a member PTR record give warnings
 A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS,
 GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
 .IP \(bu 2
-The structure of the RDATA (0.7, errors: the server does not load such a zone;
-karidns(8) "The structure of the RDATA"): DS / CDS digest sizes of the SHA-1,
-SHA-256 and SHA-384 types (\fBzone.ds.digest\-length\fR), SSHFP fingerprint
-sizes (\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
+The structure of the RDATA (0.7, errors of the record's line, as the parser
+reports them: the server does not load such a zone; karidns(8) "The structure of
+the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
+(\fBzone.ds.digest\-length\fR), SSHFP fingerprint sizes
+(\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
 (\fBzone.caa.tag\-syntax\fR), ZONEMD digest sizes
 (\fBzone.zonemd.digest\-length\fR), TLSA / SMIMEA data of matching type 1 and 2
 (\fBzone.tlsa.data\-length\fR), the SVCB / HTTPS SvcParams

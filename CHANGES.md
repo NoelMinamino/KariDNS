@@ -321,7 +321,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   the wrong size for a known digest / fingerprint / matching type, a ZONEMD digest of the wrong size, a CAA tag that is
   not 1-255 letters and digits, an HINFO that is not two strings, and the other rules of karidns(8) "The structure of
   the RDATA" were served from a zone file (`karicheck` reported some) and kept from a transfer, so the zone failed when
-  it was written out and read again. Now a zone file or database zone that breaks them is not loaded, a transfer is
+  it was written out and read again. Now such a record is an error of its line (with the karicheck code of the rule) and
+  the zone file or database zone is not loaded, a transfer is
   rejected and an UPDATE gets FORMERR, as BIND does (BIND does not check the TLSA sizes). A malformed RRSIG, NSEC, NSEC3,
   DNSKEY or DS from a transfer is refused too (it was kept as octets). A third HINFO string is a syntax error (it was dropped), and so is a tinydns `_` line whose
   SHA-1 / SHA-256 fingerprint has another size. New `karicheck` code
