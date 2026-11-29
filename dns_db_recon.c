@@ -44,6 +44,7 @@ static struct {
   _Atomic uint64_t epoch, seen_epoch;
   int kq, notify_kq;
   uintptr_t notify_ident;
+  _Atomic bool notify_on;           /* notify_kq is set (db_recon_want() comes from the store's tick, another thread) */
   bool started;
   /* a protocol error of the loader found here (the reason is written before err is set) */
   _Atomic bool err;
@@ -139,6 +140,11 @@ void db_recon_take(dbrt_counts_t *out) {
 }
 
 bool db_recon_wanted_take(void) { return atomic_exchange_explicit(&RT.c_wanted, false, memory_order_acquire); }
+/* the store has room again (its tick, db_store's room_again hook): the zones it kept without an image are wanted; the ingest thread is woken as for the counts of this thread */
+void db_recon_want(void) {
+  atomic_store_explicit(&RT.c_wanted, true, memory_order_release);
+  if (atomic_load_explicit(&RT.notify_on, memory_order_acquire)) rt_notify();
+}
 
 void db_recon_totals(uint64_t *applied, uint64_t *rejected, uint64_t *deleted) {
   *applied = atomic_load_explicit(&RT.t_applied, memory_order_relaxed);
@@ -470,6 +476,7 @@ bool db_recon_thread_start(int notify_kq, uintptr_t notify_ident) {
   }
   RT.notify_kq = notify_kq;
   RT.notify_ident = notify_ident;
+  atomic_store_explicit(&RT.notify_on, true, memory_order_release);
   atomic_store_explicit(&RT.epoch, 0, memory_order_relaxed);
   pthread_t t;
   if (pthread_create(&t, NULL, rt_main, NULL) != 0) {

@@ -19,6 +19,8 @@
 #     of 100 MB (segments of 64 MB, so the reserve is 32 MB: ZFS makes every writer wait for a transaction group when a quota has less than about a fifth left, because it counts the
 #     mapped tables worst case; the store stops writing images before that): updates are made room for by the cleaner; more zones than fit make the store degraded (ERROR in the log, `store.state=degraded`, every zone is still answered
 #     right: from the database); when the zones are gone and the cleaner has won the room back the state is ok again.  The record size warning of a dataset with the default 128K.
+#   - 0.7, disk full on a small tmpfs (root; SKIP when tmpfs cannot be mounted): the first fill stops with zones kept without an image, the store says degraded (never ok) while
+#     full and every zone is answered right; when the filler is deleted the zones get their images without a reload (store.space.room_again).
 # The whole test runs once in TMPDIR (UFS: map mode, ZFS: copy mode: the mode is printed; STORE_MODE=copy|map forces one).  Needs root (the loader runs as nobody).  SKIP without the binaries, sqlite3 or perl.
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -70,12 +72,14 @@ kill9_a() {
     sleep 0.5
 }
 ZFS_DS=""
+TMPFS_MP=""
 cleanup() {
     set +e
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
     [ -n "$REF" ] && kari_kill_tree "$REF"
     kari_kill_conf "$T/a.conf" "$T/b.conf"
     for ds in $ZFS_DS; do zfs destroy -f "$ds" > /dev/null 2>&1; done
+    [ -n "$TMPFS_MP" ] && umount -f "$TMPFS_MP" > /dev/null 2>&1
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT INT TERM
@@ -583,6 +587,54 @@ cmp -s "$T/cl.ref" "$T/cl.a3" && pass "after kill -9 and a restart the answers a
 stop_one "$SRV"; SRV=""
 stop_one "$REF"; REF=""
 set_serial 1
+# (the size of the store of the NZ zones after the cleaner: the part below leaves room for about a third of it)
+STORE_NZ_KB=$(du -sk "$T/storeC" 2>/dev/null | awk '{print $1}')
+
+# ---------------------------------------------------------------- 0.7: disk full on a small tmpfs, and the room that comes back without a reload
+# A tmpfs that a filler file fills up but for about a third of what the zones need (and the store's reserve and the journal's band).  The first fill stops with zones kept without an image
+# (KNOWN): the store is degraded, not ok, every zone is answered right (from the database), and the fill does not go through the store again while it is full (the bodies fetched stay
+# below NZ).  The filler is deleted: without a reload the tick sees the room (store.space.room_again), the scan of the wanted bodies starts again and every zone gets its image.
+# Before the fix the zones stayed KNOWN until a reload or a query for each.  Root (the mount); SKIP when tmpfs cannot be mounted (not in tests/ci_skip_allow.txt: CI runs it).
+echo "== disk full on a small tmpfs: the zones kept without an image are fetched again when room is back, without a reload"
+mkdir -p "$T/small"
+if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount.err"; then
+    TMPFS_MP="$T/small"
+    chown nobody "$TMPFS_MP"; chmod 700 "$TMPFS_MP"
+    AV_KB=$(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }')
+    # (left free: the reserve of 1 MiB segments (512 KiB), the journal's band (8 MiB, at most an eighth of the file system) and a third of the store of NZ zones)
+    LEAVE_KB=$(( 512 + 8192 + ${STORE_NZ_KB:-12000} / 3 ))
+    FILL_MB=$(( (AV_KB - LEAVE_KB) / 1024 ))
+    dd if=/dev/zero of="$TMPFS_MP/filler" bs=1m count="$FILL_MB" 2> /dev/null
+    echo "  tmpfs of ${STORE_TMPFS_SIZE:-64m}: ${AV_KB} KiB free, a filler of ${FILL_MB} MiB leaves $(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }') KiB (the store of $NZ zones took ${STORE_NZ_KB:-?} KiB)"
+    conf a "memory-limit 1m; store \"$TMPFS_MP/store\"; store-threads 2; store-segment-size 1m; store-scrub-interval off;"
+    start_one a
+    # the fill is over when nothing is in flight for 5 s in a row
+    FS_Q=0
+    fill_quiet() { if [ "$(sf store.recon.bodies.in_flight)" = 0 ]; then FS_Q=$((FS_Q + 1)); else FS_Q=0; fi; [ "$FS_Q" -ge 50 ]; }
+    waitfor 180 fill_quiet || fail "the fill did not settle: in_flight=$(sf store.recon.bodies.in_flight) known=$(sf store.zones.known) stored=$(sf store.zones.stored)"
+    K1=$(sf store.zones.known); S1=$(sf store.zones.stored); FB1=$(sf store.recon.bodies.fetched)
+    echo "  the fill stopped: known=$K1 stored=$S1 fetched=$FB1 degraded_puts=$(sf store.space.degraded_puts) enospc_events=$(sf store.space.enospc_events) free=$(sf store.space.fs_free_bytes) reserve=$(sf store.space.reserve_bytes) state=$(sf store.state) level=$(sf store.space.level)"
+    [ "${K1:-0}" -gt 0 ] 2>/dev/null && pass "the store is full: $K1 of $NZ zones are kept without an image ($S1 stored)" || fail "no zone is kept without an image (known=$K1 stored=$S1): the filler did not make the store full"
+    st_bad=0; i=0
+    while [ $i -lt 5 ]; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
+    [ "$st_bad" = 0 ] && pass "while it is full the store says so for 5 s in a row (store.state=degraded, store.space.level=degraded): it does not go back to ok while images are refused" || fail "the store said ok $st_bad times in 5 s while full: state=$(sf store.state) level=$(sf store.space.level)"
+    [ "${FB1:-0}" -lt "$NZ" ] 2>/dev/null && pass "the fill does not go through the store again while it is full ($FB1 bodies fetched for $NZ zones)" || fail "$FB1 bodies fetched for $NZ zones: the fill went through the store again while it was full"
+    pass_all 1 "$NZ" 7
+    [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right while the store is full" || fail "$PASS_BAD of $PASS_N queries were wrong while the store is full"
+    [ "$(sf store.zones.known)" -gt 0 ] 2>/dev/null || fail "the queries made every zone stored while full: known=$(sf store.zones.known)"
+    RA0=$(sf store.space.room_again)
+    rm -f "$TMPFS_MP/filler"
+    room_all() { [ "$(sf store.zones.known)" = 0 ] && [ "$(sf store.zones.stored)" = "$NZ" ]; }
+    waitfor 120 room_all && pass "the filler is gone: without a reload every zone has its image again (known=0 stored=$NZ)" || fail "after the room came back: known=$(sf store.zones.known) stored=$(sf store.zones.stored) room_again=$(sf store.space.room_again) state=$(sf store.state) scan: $($KA dbstatus 2>/dev/null | grep -i 'bodies' | head -2 | tr '\n' ' ')"
+    [ "$(sf store.state)" = ok ] && [ "$(sf store.space.level)" = ok ] && [ "$(sf store.space.room_again)" -gt "${RA0:-0}" ] 2>/dev/null && pass "the store is ok again (store.space.level=ok, store.space.room_again=$(sf store.space.room_again))" || fail "state=$(sf store.state) level=$(sf store.space.level) room_again=$RA0 -> $(sf store.space.room_again)"
+    grep -q "\[Store\] store: there is room again .* zone(s) are without an image now: they are fetched from the database again" "$T/a.log" && pass "the log says how many zones are without an image and that they are fetched again: $(grep 'there is room again' "$T/a.log" | tail -1 | sed 's/.*store: //' | cut -c1-160)" || fail "no 'there is room again ... fetched from the database again' line: $(grep 'room again' "$T/a.log" | tail -2)"
+    pass_all 1 "$NZ" 7
+    [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right after the room came back" || fail "$PASS_BAD of $PASS_N queries were wrong after the room came back"
+    stop_one "$SRV"; SRV=""
+    umount -f "$TMPFS_MP" && TMPFS_MP=""
+else
+    echo "SKIP: disk full on a small tmpfs: tmpfs cannot be mounted ($(head -1 "$T/mount.err"))"
+fi
 
 # ---------------------------------------------------------------- 0.7 S6: disk full, on a small ZFS dataset
 if [ -n "${STORE_ZFS_PARENT:-}" ] && command -v zfs > /dev/null 2>&1 && zfs list -H -o name "$STORE_ZFS_PARENT" > /dev/null 2>&1; then

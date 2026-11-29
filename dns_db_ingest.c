@@ -297,6 +297,7 @@ typedef struct {
   uint32_t bg_fail;            /* ... the bodies of this round that could not be brought */
   int64_t bg_retry_ms;         /* ... no new round before this time (a round with failures is made again) */
   bool bg_idle_logged;
+  bool bg_full_logged;         /* ... the scan ended for a full store (bulk_take()): said once until there is room */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
@@ -3826,6 +3827,15 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     fill_thr_end(g);                                     /* (the fill does not ask for its limit now: not a hold) */
     return false;
   }
+  if (db_store_full()) {                                 /* 0.7: no room for images: a body would be kept without one, and asked for again in the next round.  The scan ends (and an unlogged first fill with
+                                                          * it); the room that comes back starts it again (db_recon_want(), db_store's room_again hook) */
+    scan_set(g, false);
+    atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);
+    if (!g->bg_full_logged) logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the store has no room for zone images: the bodies the reconcile wants are asked for when there is room again");
+    g->bg_full_logged = true;
+    return false;
+  }
+  g->bg_full_logged = false;
   if (g->nbulk >= fill_limit(g) || g->nfreq >= ING_FETCH_MAX) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
   for (int round = 0; round < 4; round++) {
     db_scan_item_t it;

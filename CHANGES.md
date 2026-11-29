@@ -292,6 +292,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
+  full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
+  store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of
+  the degraded state now starts the fetch of those zones again (no reload), the fill does not go through the store
+  again while it is full, the state no longer flips back to `ok` while images are still refused (the journal's band is
+  counted), the free space is read once a second while the store is low or degraded (`store.space.level` goes back to
+  `ok`), and the log says how many zones are fetched again (`store.space.room_again`).
 - **karicheck looked at the default store directory when `zone-store` named another** (#320): with
   `options { zone-store "<dir>"; }` and no `store` in the database block, `karicheck db` took the file system of
   `/var/db/karidns/store`: the "memory on ZFS" line (ARC + Backend heap) and the COPY / MAP mode of its estimate

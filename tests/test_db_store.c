@@ -21,6 +21,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -40,6 +41,7 @@
 
 #include "../dns_config_parser.h"
 #include "../dns_db_ingest.h"
+#include "../dns_db_recon.h"
 #include "../dns_db_store.h"
 #include "../dns_db_stream.h"
 #include "../dns_dynamic_update.h"
@@ -7184,6 +7186,97 @@ static int run_part(const char *cmd) {
     return rc;
 }
 
+/* 0.7: a full store and the room that comes back.  The free space is the test's (store_test_fs_free) and the journal's band a reserve (store_test_jr_floor): an image is refused below two reserves
+ * free.  A put then keeps its zone without an image (KNOWN) and the store is degraded; the server's ticker (db_store) runs store_tick() every second.  While the free space is above a reserve and a
+ * half (the end of the degraded state before) but below what a put needs, the state stays and the room_again hook is not called; when the room is back the tick ends the state and calls the hook once
+ * (store.space.room_again, the reconcile's wanted flag: the ingest thread's scan of the wanted bodies starts again).  Twice, for two ends of the state. */
+static _Atomic int64_t g_room_free = -1;
+static int64_t room_fs_free(void) { return atomic_load(&g_room_free); }
+static bool room_wait(store_t *st, uint64_t want, int ms) {
+    store_stats_t ss;
+    for (int t = 0; t < ms / 50; t++) {
+        store_stats(st, &ss);
+        if (ss.room_again >= want) return true;
+        usleep(50000);
+    }
+    store_stats(st, &ss);
+    return ss.room_again >= want;
+}
+static int run_room(const char *dir) {
+    printf("[a full store: the room that comes back starts the fetch of the zones kept without an image]\n");
+    atomic_store(&db_store_test_no_early_bulk, true);
+    char sdir[600];
+    snprintf(sdir, sizeof(sdir), "%s/s", dir);
+    static server_config_t cfg;
+    char conf[2048];
+    snprintf(conf, sizeof(conf),
+             "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode map; "
+             "store-segment-size 1m; }; };\n"
+             "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n", sdir);
+    CHECK(parse_named_conf(conf, &cfg) == 0);
+    atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+    rebuild_zone_db_from_config(&cfg, false);
+    char msg[400];
+    CHECK(db_store_frontend_open(&cfg.database, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg)) && db_store_dir_fd() >= 0);
+    store_test_fs_free = room_fs_free;                                   /* (set before the ticker runs, and left: -1 asks the file system; the hook is a plain pointer) */
+    CHECK(db_store_start(&cfg) && db_store_enabled());
+    store_t *st = db_store_handle();
+    CHECK(st != NULL);
+    if (!st) return 1;
+    const int vid = store_view_add(st, "default");
+    CHECK(vid >= 0);
+    store_stats_t ss;
+    store_stats(st, &ss);
+    const int64_t R = (int64_t)ss.reserve_bytes;
+    CHECK(R > 0 && ss.room_again == 0 && ss.space_level == 0);
+    (void)db_recon_wanted_take();
+    static uint8_t img[4096];
+    memset(img, 0x5a, sizeof(img));
+    for (int round = 1; round <= 2; round++) {
+        /* full: 1.75 reserves free, two are needed (the reserve and the journal's band) */
+        atomic_store(&store_test_jr_floor, R);
+        atomic_store(&g_room_free, R + R * 3 / 4);
+        CHECK(store_checkpoint(st) == 0);                             /* (the free space is read at the checkpoint) */
+        char zn[32];
+        snprintf(zn, sizeof(zn), "room%d.test", round);
+        store_meta_t m;
+        memset(&m, 0, sizeof(m));
+        m.source_id = 7000 + round;
+        m.source = (uint16_t)vid;
+        m.serial = 1;
+        m.stamp_gen = 1;
+        m.stamp_time = 100 + (uint64_t)round;
+        memset(m.digest, round, sizeof(m.digest));
+        uint32_t zid = STORE_NONE;
+        CHECK(store_put(st, (uint16_t)vid, zn, strlen(zn), &m, img, sizeof(img), &zid) == 0);
+        store_zone_t zi;
+        CHECK(zid != STORE_NONE && store_zone_get(st, zid, &zi) == 0 && zi.state == STORE_STATE_KNOWN);      /* (kept without an image) */
+        store_stats(st, &ss);
+        CHECK(ss.space_level == 2 && (ss.state & STORE_ST_DEGRADED_NOSPC) && ss.degraded_puts == (uint64_t)round);
+        /* the ticks while it is full: above a reserve and a half (the old end of the state) and more than before, still below what an image needs: degraded, no call */
+        atomic_store(&g_room_free, R * 2);
+        CHECK(!room_wait(st, (uint64_t)round, 2500));
+        store_stats(st, &ss);
+        CHECK_MSG(ss.space_level == 2 && (ss.state & STORE_ST_DEGRADED_NOSPC) && ss.room_again == (uint64_t)round - 1, "round %d: level %u, state %#x, room_again %" PRIu64, round, ss.space_level, ss.state,
+                  ss.room_again);
+        CHECK(!db_recon_wanted_take());
+        /* the room is back: the next tick ends the state and calls the hook, once */
+        atomic_store(&g_room_free, R * 8);
+        CHECK(room_wait(st, (uint64_t)round, 5000));
+        usleep(2500000);                                                 /* (more ticks: no second call) */
+        store_stats(st, &ss);
+        CHECK_MSG(ss.room_again == (uint64_t)round && ss.space_level == 0 && !(ss.state & STORE_ST_DEGRADED_NOSPC) && ss.degraded_since_unix == 0,
+                  "round %d: room_again %" PRIu64 ", level %u, state %#x", round, ss.room_again, ss.space_level, ss.state);
+        CHECK(db_recon_wanted_take());                                   /* (the reconcile's flag: the ingest thread's event takes it and calls bulk_kick()) */
+        CHECK(!db_recon_wanted_take());
+        CHECK(store_zone_get(st, zid, &zi) == 0 && zi.state == STORE_STATE_KNOWN);      /* (no loader here: the zone waits for its fetch) */
+    }
+    atomic_store(&g_room_free, -1);
+    atomic_store(&store_test_jr_floor, -1);
+    printf("%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
+
 /* 0.7, the unlogged first fill cut off by a crash (proto9..proto11): the start drops the loader's cursor of every view the store holds, the configured one and one that is not configured; a
  * drop that fails keeps the marker (store_bulk_cut()) for the next start, which drops them.  Phase 0: the fill and a bulk checkpoint, then SIGKILL; 1: the start, every set_cursor fails; 2: the start */
 static int bc_fault(const char *op, uint32_t zid) { (void)zid; return strcmp(op, "set_cursor") == 0 ? -EIO : 0; }
@@ -7587,6 +7680,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "s5") == 0) return run_s5(argc > 2 ? argv[2] : "map");
     if (argc > 1 && strcmp(argv[1], "heap") == 0) return run_heap(argc > 2 ? atoi(argv[2]) : 100000, argc > 3 ? argv[3] : "map");
     if (argc > 3 && strcmp(argv[1], "bulkearly") == 0) return run_bulkearly(atoi(argv[2]), argv[3]);
+    if (argc > 2 && strcmp(argv[1], "room") == 0) return run_room(argv[2]);
     if (argc > 2 && strcmp(argv[1], "proto12") == 0) return run_signer_hold(argv[2]);
     if (argc > 2 && strcmp(argv[1], "proto13") == 0) return run_signer_presign(argv[2]);
     if (argc > 2 && strncmp(argv[1], "proto", 5) == 0 && argv[1][5] == '3') return run_fixes(argv[2]);
@@ -7619,6 +7713,18 @@ int main(int argc, char **argv) {
         }
         snprintf(cmd, sizeof(cmd), "rm -rf %s", bdir);
         (void)!system(cmd);
+    }
+    {                                                       /* (0.7: the room that comes back after a full store) */
+        char rdir[600];
+        const char *tmp = getenv("TMPDIR");
+        snprintf(rdir, sizeof(rdir), "%s/test_db_store_room.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+        if (!mkdtemp(rdir)) rc6 = 1;
+        else {
+            snprintf(cmd, sizeof(cmd), "%s room %s", argv[0], rdir);
+            if (run_part(cmd) != 0) rc6 = 1;
+            snprintf(cmd, sizeof(cmd), "rm -rf %s", rdir);
+            (void)!system(cmd);
+        }
     }
     snprintf(cmd, sizeof(cmd), "%s s5 map", argv[0]);
     int rc4 = run_part(cmd);

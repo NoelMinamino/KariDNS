@@ -896,6 +896,7 @@ static void add_store(list_t *l, const store_t *s, const store_attach_stats_t *a
   U("store.space.degraded_puts", st->degraded_puts);
   U("store.space.enospc_events", st->enospc_events);
   U("store.space.degraded_since_unix", st->degraded_since_unix);
+  U("store.space.room_again", st->room_again);
   U("store.fs.blksize", st->fs_blksize);
   U("store.fs.recordsize_warning", st->fs_recordsize_warn ? 1 : 0);
   U("store.fs.align_bytes", st->align_rs);
