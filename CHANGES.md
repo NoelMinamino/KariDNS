@@ -300,6 +300,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
+  field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
+  fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
+  and `zone.location.prefix` were never printed for a real data file. The error now carries that code
+  (`zone.tinydns.ipv6-hex`, `zone.location.prefix`, `zone.srv.port-range`, ..., also in `karidns-zone import`); the
+  line is still refused. The zone checks of the raw lines that could no longer fire are gone, and a tinydns SSHFP
+  record gets its algorithm / fingerprint finding once, not twice. Behaviour note: an empty `ip6` field of a `3` / `6`
+  line is accepted (no address, no record: docs/karidns.md and the parser); `karicheck` no longer reports it as a
+  `zone.tinydns.ipv6-hex` error.
 - **A tinydns `:` line took an NID, L32, L64, EUI48 or EUI64 of the wrong size** (#334): `:x.example:104:` (an NID
   without RDATA) was loaded, and the zone file it was exported to (`NID \# 0`) did not load. The `:` line now follows the
   one rule of `\# <length> <hex>` in a zone file, the type's RFC wire format (RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1).

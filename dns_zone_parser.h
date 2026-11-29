@@ -15,6 +15,7 @@ typedef struct {
     size_t token_length;
     const char *file_path; // the file the error is in (for an $INCLUDE file); NULL = the file the caller parsed
     char detail[512];      // text of error_message when it has to carry a path ($INCLUDE outside the opened directories)
+    int diag_code;         // the karicheck code of the error (dns_diag_code_t, dns_diag.h) when it has one more specific than zone.syntax; 0 = zone.syntax
 } parse_error_t;
 
 typedef struct parse_context_s {
