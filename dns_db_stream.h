@@ -45,7 +45,7 @@
  *
  * loader -> Backend
  *   HELLO (1)         1 proto_version u16 R (=1) | 2 loader_version str<=64 R | 3 driver str<=32 R | 4 pid u32 R |
- *                     5 features u32 O (0.7 WP7a: bit0 KDB_FEAT_STORE: the loader speaks the store protocol below; bit1 KDB_FEAT_LOOKUP: it answers FETCH_REQ mode 2; bit2 KDB_FEAT_LOOKUP_BODY: it answers mode 3; absent = 0;
+ *                     5 features u32 O (0.7 WP7a: bit0 KDB_FEAT_STORE: the loader speaks the store protocol below; bit1 KDB_FEAT_LOOKUP: it answers FETCH_REQ mode 2; bit2 KDB_FEAT_LOOKUP_BODY: it answers mode 3; absent = 0; 0.7 plan A, bit5 KDB_FEAT_FGP: it reads FETCH_REQ tag 9;
  *                     0.7 M3, bit3 KDB_FEAT_IMAGE: it sends the data of a zone as a zone image (ZONE_BEGIN with the image flag and ZONE_IMAGE messages); needs tag 6) |
  *                     6 image_version u32 O (0.7 M3: the version of the zone image format the loader builds, ZONE_IMAGE_VERSION of dns_zone_image.h; present exactly when
  *                     features has bit3).  The Backend takes only a loader that has bit 3 and its own image version (KDB_E_VERSION, a protocol error with a reason that says so):
@@ -196,6 +196,10 @@
  *                     6 range_lo name O | 7 range_hi name O (D1b: both or none; a loader that does not read ranges answers ZONE_FAILED) |
  *                     8 source_id i64 O (0.7 WP7a: the domains.id the Backend holds for the zone (a KNOWN zone of the store protocol); a loader that finds the name with
  *                         another id answers ZONE_FAILED: the zone was renamed or created again, and CHANGES says so)
+ *                     9 fg_pressure u16 O (0.7 plan A; only to a loader whose HELLO features have KDB_FEAT_FGP, 0x20; <= KDB_FGP_MAX, absent = 0): the requests of queries the Backend
+ *                         holds or has in flight at the loader when it sends this one (its wait queue and lookups, and its fetches that are not the fill's, this one included), at most
+ *                         KDB_FGP_MAX.  A loader with a single worker sizes a batch of the fill from the latest value, max(FETCH_BATCH_MAX, DB_IN_MAX * FGP_HALF / (FGP_HALF + P)), and
+ *                         takes a value older than KDB_FGP_STALE_MS for 0 (nothing came from the Backend for that long)
  *                     0.7, mode 2 (KDB_FETCH_LOOKUP; only to a loader whose HELLO features have KDB_FEAT_LOOKUP): the first start of a store has not listed every zone yet, and a
  *                     query asks for a name it does not know.  Tag 3 is the query name; the loader finds the zone of the view that encloses it (the name and its parent names, the
  *                     longest one that the view serves and the loader can send; the root is not looked for) and answers LOOKUP_RESULT, or ZONE_FAILED (a database error).  Tags 6, 7
@@ -233,6 +237,9 @@
 #define KDB_FEAT_LOOKUP_BODY 0x4u    /* HELLO features: the loader answers FETCH_REQ mode KDB_FETCH_LOOKUP_FULL with LOOKUP_RESULT and, when it found a zone, the body of that zone (0.7 first start) */
 #define KDB_FEAT_IMAGE 0x8u          /* HELLO features: the loader sends a zone as a zone image (ZONE_BEGIN flag KDB_ZF_IMAGE, ZONE_IMAGE messages), tag 6 says which image version (0.7 M3) */
 #define KDB_FEAT_BATCH_STATUS 0x10u  /* HELLO features: the loader reads BATCH_RESULT tag 7 (the batch was not recorded by the store) and does not go past such a batch (0.7) */
+#define KDB_FEAT_FGP 0x20u          /* HELLO features: the loader reads FETCH_REQ tag 9, the foreground pressure (0.7 plan A); the Backend sends the tag only to such a loader (an older one refuses an unknown tag) */
+#define KDB_FGP_MAX 4096u            /* FETCH_REQ tag 9: the largest value (the Backend clamps to it, the loader refuses more) */
+#define KDB_FGP_STALE_MS 1000        /* the loader takes a value of tag 9 older than this for 0 */
 /* 0.7 plan A: the pressure of the foreground (requests of queries that wait) at which the fill's share of the paths it shares with the queries halves: the Backend's limit of the fill's bodies in flight
  * is max(R, fmax * FGP_HALF / (FGP_HALF + P)) (dns_db_ingest.c fill_limit_of()).  4 is bulk_reserve() at the default fetch-concurrency 16: the share halves when as many requests wait as the fill's floor has bodies */
 #define FGP_HALF 4u
@@ -436,6 +443,8 @@ typedef struct {
     uint64_t request_id; uint16_t view; char name[DNS_NAME_TEXT_SIZE]; uint8_t priority, mode;
     bool has_range; char range_lo[DNS_NAME_TEXT_SIZE], range_hi[DNS_NAME_TEXT_SIZE];
     int64_t source_id;          /* tag 8; 0 = absent */
+    uint16_t fg_pressure;       /* tag 9 (0.7 plan A): <= KDB_FGP_MAX; 0 = absent */
+    bool has_fgp;               /* tag 9 was there */
 } kdb_fetch_req_t;
 
 /* 0.7: LOOKUP_RESULT (the entry is a claim of an untrusted loader, as a MANIFEST entry: the Backend checks it) */

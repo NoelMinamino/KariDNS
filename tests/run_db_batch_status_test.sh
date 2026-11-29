@@ -50,7 +50,7 @@ ok_run() { [ $RC -eq 0 ] && pass "$1: the harness ran to the end" || { fail "$1:
 echo "== first fill (recorded)"
 run first -- sleep:300
 ok_run first
-has "the loader offers KDB_FEAT_BATCH_STATUS (HELLO features 31)" first.out '^HELLO features=31$'
+has "the loader offers KDB_FEAT_BATCH_STATUS (HELLO features 63, with KDB_FEAT_FGP of plan A)" first.out '^HELLO features=63$'
 has "the startup batch is answered as recorded" first.out '^BR batch=[0-9]+ store_error=0$'
 grep '^STATE ' "$T/first.out" > "$T/st1"
 has "the Backend keeps a cursor" st1 '^STATE view=0 cursor=[0-9]+ valid=1 '

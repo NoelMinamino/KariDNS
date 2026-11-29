@@ -635,9 +635,6 @@ typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int
 /* 0.7 first-fill latency: while more than FETCH_BATCH_MAX requests of queries queue, their batches take up to FETCH_QUEUED_BATCH_MAX (a batch costs about one read whatever its size: pc31, PostgreSQL
  * 10M zones under 2500 cold queries a second, the queries read about 7 zones a read and queued past park-timeout); with few queued they stay small (a query waits for its batch) */
 #define FETCH_QUEUED_BATCH_MAX 64
-/* a request of a query (or of the warm-up) came this recently: with a single worker (loader-threads 1) a batch of the fill stays at FETCH_BATCH_MAX, so that the
- * next query does not wait behind a read of DB_IN_MAX zones (fq_bg_cap()) */
-#define FQ_FG_RECENT_MS 1000
 struct fbatch {
     size_t n;
     bool lookup;                              /* the requests are lookups of names (modes KDB_FETCH_LOOKUP, _LOOKUP_FULL); else bodies of zones (KDB_FETCH_FULL) */
@@ -744,7 +741,8 @@ struct lio {
     pthread_cond_t fq_cond;
     size_t fq_idle, fq_allowed;
     size_t fq_bg_active;                     /* 0.7: workers reading requests of the fill now (at most fq_bg_limit(): the others are the queries') */
-    int64_t fq_fg_at;                        /* ... when the last request of a query or of the warm-up was queued (CLOCK_MONOTONIC ms, 0 = never) */
+    uint32_t fq_fgp;                         /* 0.7 plan A: the foreground pressure the Backend sent last (FETCH_REQ tag 9, <= KDB_FGP_MAX) ... */
+    int64_t fq_fgp_at;                       /* ... and when (CLOCK_MONOTONIC ms, 0 = never): fq_bg_cap() */
     _Atomic bool wstop;
     uint64_t fq_busy;                        /* requests turned away because fq was full (the thread answers them) */
     freq_t fbusy[8];                         /* ... the first few, to be answered "busy" */
@@ -2479,7 +2477,7 @@ static int send_hello(ctx_t *x, const char *driver_list, uint32_t pid) {
         kdb_enc_str(&x->enc, 2, KARIDNS_VERSION) != 0 || kdb_enc_str(&x->enc, 3, driver_list) != 0 ||
         kdb_enc_u32(&x->enc, 4, pid) != 0 ||
         /* 0.7 M3: every zone of the database travels as a zone image, in the image version of this build: the Backend takes no other loader (KDB_FEAT_IMAGE, tag 6) */
-        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
+        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
         kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0)
         return -1;
     return 0;
@@ -5351,6 +5349,10 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         const kdb_fetch_req_t *q = &m.u.fetch_req;
         freq_t *f = NULL;
         pthread_mutex_lock(&io->fq_lock);                      /* (only the fetch stream gets a FETCH_REQ, and its lock is initialised) */
+        if (q->has_fgp) {                                      /* (0.7 plan A: kept even when the request itself finds no place) */
+            io->fq_fgp = q->fg_pressure;
+            io->fq_fgp_at = now_ms();
+        }
         if (io->nfq == FQ_MAX) (void)fq_drop_stale(io, now_ms());      /* (review #279, 2: the requests of the fill the Backend gave up make room first) */
         if (io->nfq < FQ_MAX) f = &io->fq[io->nfq++];
         else if (io->nfbusy < sizeof(io->fbusy) / sizeof(io->fbusy[0])) f = &io->fbusy[io->nfbusy++];
@@ -5363,7 +5365,6 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
             f->range = q->has_range;
             f->source_id = q->source_id;
             f->at = now_ms();
-            if (f->prio < KDB_FETCH_PRIO_BACKGROUND) io->fq_fg_at = f->at;
             snprintf(f->zone, sizeof(f->zone), "%s", q->name);
             pthread_cond_broadcast(&io->fq_cond);          /* (broadcast: a worker above fq_allowed would take the wake-up) */
         }
@@ -6071,7 +6072,9 @@ static size_t fq_pick_fg(const freq_t *fq, size_t n, int64_t now, int64_t aging)
  * fill in flight 256: 7 workers on the fill 12.1k zones/s at 20 zones a read, 4 workers 11.2k at 41, 2 workers 8.9k at 127; 7 workers with 896 in flight 13.8k at 112.  So loader-threads - 1
  * workers read the fill (the Backend keeps DB_IN_MAX bodies in flight for each, fill_max_for()), and one only the queries, the warm-up and the lookups: a query never waits behind the fill while
  * loader-threads is 2 or more.  With a single worker (loader-threads 1, a small server) the batch of the
- * fill is DB_IN_MAX only while no query or warm-up request came for FQ_FG_RECENT_MS (fg_recent), FETCH_BATCH_MAX otherwise. */
+  * fill falls with the foreground pressure P the Backend sends on every FETCH_REQ (tag 9: the requests of queries it holds or has in flight), max(FETCH_BATCH_MAX,
+ * DB_IN_MAX * FGP_HALF / (FGP_HALF + P)) (0.7 plan A; before, FETCH_BATCH_MAX for a second after any request of a query or the warm-up): a query waits behind a smaller read the more of
+ * them wait (pc31: without the shrink the queries' p99 under the fill was 45-50 ms instead of 7-9 ms, 20k zones of 150 records).  A value older than KDB_FGP_STALE_MS counts as 0. */
 static size_t fq_bg_limit(size_t workers) { return workers <= 1 ? 1 : workers - 1; }
 /* the most requests of queries (or the warm-up, lookups) that one batch takes, with nfg of them queued: FETCH_BATCH_MAX, or FETCH_QUEUED_BATCH_MAX while more than that queue */
 static size_t fq_fg_cap_n(size_t nfg) { return nfg > FETCH_BATCH_MAX ? FETCH_QUEUED_BATCH_MAX : FETCH_BATCH_MAX; }
@@ -6081,8 +6084,13 @@ static size_t fq_fg_cap(const struct lio *io) {          /* (fq_lock held) */
         if (io->fq[i].prio < KDB_FETCH_PRIO_BACKGROUND) nfg++;
     return fq_fg_cap_n(nfg);
 }
-static size_t fq_bg_cap(size_t workers, bool fg_recent) {
-    return workers <= 1 && fg_recent ? FETCH_BATCH_MAX : FETCH_BG_BATCH_MAX;
+/* p: the latest tag 9, age_ms: how old it is (< 0: none came) */
+static size_t fq_bg_cap(size_t workers, uint32_t p, int64_t age_ms) {
+    if (workers > 1) return FETCH_BG_BATCH_MAX;
+    if (age_ms < 0 || age_ms >= KDB_FGP_STALE_MS) p = 0;
+    if (p > KDB_FGP_MAX) p = KDB_FGP_MAX;                   /* (the decoder refuses more; clamped again where it is used) */
+    const size_t cap = (size_t)FETCH_BG_BATCH_MAX * FGP_HALF / (FGP_HALF + p);
+    return cap > FETCH_BATCH_MAX ? cap : FETCH_BATCH_MAX;
 }
 /* (review #279, 2) a request of the fill that waited in the queue as long as the Backend waits for an answer (its g_ing_fetch_timeout_ms, 30 s) is not read: the Backend has given it up
  * and asks again for the zone, so it would only take a read of the database and a place of the queue (a long flood of queries kept up to FQ_MAX of them, and the requests of queries were
@@ -6188,7 +6196,7 @@ static void *fetch_worker(void *arg) {
         io->nfq--;
         const bool bg = r.prio >= KDB_FETCH_PRIO_BACKGROUND;      /* (this worker reads the fill: one place of fq_bg_active until the read is over) */
         if (bg) io->fq_bg_active++;
-        if (fb) fetch_take(io, fb, &r, queued, bg ? fq_bg_cap(io->fq_allowed, io->fq_fg_at && tnow - io->fq_fg_at < FQ_FG_RECENT_MS) : fq_fg_cap(io));
+        if (fb) fetch_take(io, fb, &r, queued, bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
         pthread_mutex_unlock(&io->fq_lock);
 #ifdef KARIDNS_TEST_EVICT
         if (g_test_fetch_delay_ms > 0) {                          /* (a test build: a slow database, a read costs this much whatever its size, as a statement of PostgreSQL does) */

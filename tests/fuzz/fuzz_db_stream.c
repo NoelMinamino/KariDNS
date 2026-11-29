@@ -277,6 +277,7 @@ static void run_backend(const uint8_t *p, size_t n) {
             if ((q->mode == KDB_FETCH_LOOKUP || q->mode == KDB_FETCH_LOOKUP_FULL) && (q->has_range || q->source_id != 0)) abort();      /* 0.7: a lookup has neither */
             if (q->has_range && (strlen(q->range_lo) == 0 || strlen(q->range_hi) == 0)) abort();
             if (q->source_id < 0) abort();                  /* 0.7 WP7a */
+            if (q->fg_pressure > KDB_FGP_MAX || (!q->has_fgp && q->fg_pressure != 0)) abort();      /* 0.7 plan A: tag 9 */
         }
     }
 }

@@ -1738,8 +1738,8 @@ static void test_fetch_req_and_inventory(void) {
     CHECK_RC("mode 4", dec_backend(&e, &m, why), KDB_E_RANGE);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, NVIEWS, ZN, 0, 0); kdb_enc_end(&e);
     CHECK_RC("view out of range", dec_backend(&e, &m, why), KDB_E_RANGE);
-    kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 9, 1); kdb_enc_end(&e);
-    CHECK_RC("unknown tag 9", dec_backend(&e, &m, why), KDB_E_TLV_UNKNOWN);
+    kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 10, 1); kdb_enc_end(&e);
+    CHECK_RC("unknown tag 10", dec_backend(&e, &m, why), KDB_E_TLV_UNKNOWN);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 5, 1); kdb_enc_end(&e);
     CHECK_RC("duplicate tag", dec_backend(&e, &m, why), KDB_E_TLV_DUP);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, "not canonical", 0, 0); kdb_enc_end(&e);
@@ -1749,6 +1749,8 @@ static void test_fetch_req_and_inventory(void) {
     /* the loader cannot send it, and the Backend cannot receive a loader message on this direction */
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_end(&e);
     CHECK_RC("FETCH_REQ from the loader", send_in(KDB_S_READY, e.buf, e.len, NULL, NULL), KDB_E_TYPE);
+    kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, 3); kdb_enc_end(&e);
+    CHECK_RC("FETCH_REQ with tag 9 from the loader", send_in(KDB_S_READY, e.buf, e.len, NULL, NULL), KDB_E_TYPE);     /* (0.7 plan A: the Backend never decodes it) */
 
     /* INVENTORY: resident (explicit or by default) needs its digest, a non-resident entry has none */
     uint8_t dig[KDB_DIGEST_LEN];
@@ -2559,6 +2561,18 @@ static int gen_corpus_fetch(const char *dir) {
     kdb_enc_u16(&e, 1, 1); kdb_enc_name(&e, 2, "cold.test."); kdb_enc_u8(&e, 3, KDB_ST_NOT_RESIDENT);
     kdb_enc_end(&e);
     rc |= write_seed(dir, "seed_backend_fetch.bin", 0x80, &e);
+    {   /* 0.7 plan A: FETCH_REQ tag 9, the foreground pressure: a valid value and the maximum, then (each its own seed: the first error ends a stream) the maximum + 1, a u8 TLV, a duplicate */
+        kdb_enc_reset(&e);
+        fz_fetch_req(&e, 1, 0, ZN, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL); kdb_enc_u16(&e, 9, 3); kdb_enc_end(&e);
+        fz_fetch_req(&e, 2, 0, "w.test.", KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_FULL); kdb_enc_u16(&e, 9, (uint16_t)KDB_FGP_MAX); kdb_enc_end(&e);
+        rc |= write_seed(dir, "seed_backend_fetch_fgp.bin", 0x80, &e);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, (uint16_t)(KDB_FGP_MAX + 1)); kdb_enc_end(&e);
+        rc |= write_seed(dir, "seed_backend_fetch_fgp_over.bin", 0x80, &e);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 9, 1); kdb_enc_end(&e);
+        rc |= write_seed(dir, "seed_backend_fetch_fgp_len.bin", 0x80, &e);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, 1); kdb_enc_u16(&e, 9, 2); kdb_enc_end(&e);
+        rc |= write_seed(dir, "seed_backend_fetch_fgp_dup.bin", 0x80, &e);
+    }
     {   /* D1a step 7: the loader's WARM_LIST and HOT_ACK between two batches, the Backend's HOT_LIST, and a state file (selector bit 2) */
         kdb_hotl_t hl;
         kdb_hotl_init(&hl);
@@ -2681,6 +2695,31 @@ static void test_store_proto(void) {
     CHECK(m.u.fetch_req.source_id == 0);
     kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_i64(&e, 8, -1); kdb_enc_end(&e);
     CHECK_RC("FETCH_REQ with a negative source id", dec_backend(&e, &m, why), KDB_E_RANGE);
+    /* 0.7 plan A: tag 9, the foreground pressure: 0, 1 and KDB_FGP_MAX come back; absent is 0; more than KDB_FGP_MAX, a u8 or a u32 TLV, a duplicate are refused */
+    {
+        const uint32_t ok[] = { 0, 1, KDB_FGP_MAX };
+        for (size_t i = 0; i < 3; i++) {
+            kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, (uint16_t)ok[i]); kdb_enc_end(&e);
+            CHECK_RC("FETCH_REQ with tag 9", dec_backend(&e, &m, why), KDB_OK);
+            CHECK(m.u.fetch_req.has_fgp && m.u.fetch_req.fg_pressure == ok[i]);
+        }
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_end(&e);
+        CHECK_RC("FETCH_REQ without tag 9", dec_backend(&e, &m, why), KDB_OK);
+        CHECK(!m.u.fetch_req.has_fgp && m.u.fetch_req.fg_pressure == 0);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, (uint16_t)(KDB_FGP_MAX + 1)); kdb_enc_end(&e);
+        CHECK_RC("tag 9 above KDB_FGP_MAX", dec_backend(&e, &m, why), KDB_E_RANGE);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, 0xFFFF); kdb_enc_end(&e);
+        CHECK_RC("tag 9 at 65535", dec_backend(&e, &m, why), KDB_E_RANGE);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_u8(&e, 9, 1); kdb_enc_end(&e);
+        CHECK_RC("tag 9 as a u8", dec_backend(&e, &m, why), KDB_E_TLV_LEN);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_u32(&e, 9, 1); kdb_enc_end(&e);
+        CHECK_RC("tag 9 as a u32", dec_backend(&e, &m, why), KDB_E_TLV_LEN);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, 0); kdb_enc_u16(&e, 9, 1); kdb_enc_u16(&e, 9, 2); kdb_enc_end(&e);
+        CHECK_RC("tag 9 twice", dec_backend(&e, &m, why), KDB_E_TLV_DUP);
+        kdb_enc_reset(&e); fz_fetch_req(&e, 3, 0, ZN, 0, KDB_FETCH_LOOKUP); kdb_enc_u16(&e, 9, 5); kdb_enc_end(&e);
+        CHECK_RC("a lookup with tag 9", dec_backend(&e, &m, why), KDB_OK);      /* (the pressure rides on every request, a lookup too) */
+        CHECK(m.u.fetch_req.fg_pressure == 5);
+    }
 
     /* MANIFEST_BEGIN / MANIFEST / MANIFEST_END */
     kdb_enc_reset(&e); ms_begin(&e, 7, 1, 1000, 55, 1, KDB_MF_PLAIN, "sqlite3:1:2");

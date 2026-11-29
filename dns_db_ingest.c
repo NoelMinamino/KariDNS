@@ -3810,6 +3810,12 @@ static bool fetch_queue(ing_t *g) {
 #ifdef KARIDNS_UNIT_TEST
 void (*db_ingest_test_fetch_req_hook)(const char *zone);
 #endif
+/* FETCH_REQ tag 9 (0.7 plan A): the requests of queries the ingest thread holds (wait + lookups) and has in flight at the loader (fly: this request included, nfreq is counted before it
+ * is sent), clamped to KDB_FGP_MAX; a loader with a single worker sizes the batches of the fill from it */
+static uint16_t fgp_wire(const ing_t *g) {
+  const uint64_t v = (uint64_t)g->nwq + g->nlq + (g->nfreq > g->nbulk ? g->nfreq - g->nbulk : 0);
+  return (uint16_t)(v < KDB_FGP_MAX ? v : KDB_FGP_MAX);
+}
 static bool fetch_send_req(ing_t *g, const ing_freq_t *r) {
 #ifdef KARIDNS_UNIT_TEST
   if (db_ingest_test_fetch_req_hook) db_ingest_test_fetch_req_hook(r->zone);       /* (tests: where the thread was when it made the request) */
@@ -3818,6 +3824,7 @@ static bool fetch_send_req(ing_t *g, const ing_freq_t *r) {
   if (kdb_enc_begin(&g->fenc, KDB_T_FETCH_REQ) != 0 || kdb_enc_u64(&g->fenc, 1, r->id) != 0 || kdb_enc_u16(&g->fenc, 2, r->view) != 0 ||
       kdb_enc_name(&g->fenc, 3, r->zone) != 0 || kdb_enc_u8(&g->fenc, 4, r->prio) != 0 || kdb_enc_u8(&g->fenc, 5, r->mode) != 0 ||
       (g->store_proto && r->sid != 0 && r->mode == KDB_FETCH_FULL && kdb_enc_i64(&g->fenc, 8, r->sid) != 0) ||        /* 0.7 WP7b: the domain id the record holds (the loader answers ZONE_FAILED for another one) */
+      ((g->loader_feat & KDB_FEAT_FGP) && kdb_enc_u16(&g->fenc, 9, fgp_wire(g)) != 0) ||                                /* 0.7 plan A: only to a loader that reads it */
       kdb_enc_end(&g->fenc) != 0)
     g->fenc.err = true;
   return fetch_queue(g);

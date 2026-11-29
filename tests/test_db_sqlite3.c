@@ -5304,10 +5304,10 @@ static void test_fetch_take(void) {
         fq_put(io, 1000 + (uint64_t)i, KDB_FETCH_FULL, KDB_FETCH_PRIO_BACKGROUND, 1, nm);
     }
     io->fq_allowed = 1;
-    fetch_take(io, fb, &r, 301, fq_bg_cap(1, false));
+    fetch_take(io, fb, &r, 301, fq_bg_cap(1, 0, 0));
     CHECK_MSG(fb->n == FETCH_BG_BATCH_MAX && io->nfq == 301 - FETCH_BG_BATCH_MAX, "the fill, one worker, no query: %zu taken", fb->n);
-    fetch_take(io, fb, &r, io->nfq + 1, fq_bg_cap(1, true));
-    CHECK_MSG(fb->n == FETCH_BATCH_MAX, "the fill, one worker, a query came: %zu taken", fb->n);
+    fetch_take(io, fb, &r, io->nfq + 1, fq_bg_cap(1, 64, 10));
+    CHECK_MSG(fb->n == FETCH_BATCH_MAX, "the fill, one worker, 64 requests of queries wait at the Backend: %zu taken", fb->n);
     free(io);
     free(fb);
 }
@@ -5325,9 +5325,19 @@ static void test_fetch_pick(void) {
     CHECK_MSG(fq_pick(q, 4, 1200, 200) == 2 && fq_pick(q, 4, 99999, 200) == 1, "the fill never goes first, aged or not; an aged warm-up request goes before a query: %zu %zu", fq_pick(q, 4, 1200, 200), fq_pick(q, 4, 99999, 200));
     CHECK(fq_pick(q, 2, 1100, 200) == 1);
     CHECK(fq_pick(q, 1, 1100, 200) == 0);
-    /* one worker: DB_IN_MAX unless a query came recently; more workers: the last one never reads a large batch of the fill */
-    CHECK(fq_bg_cap(1, false) == FETCH_BG_BATCH_MAX && fq_bg_cap(1, true) == FETCH_BATCH_MAX && fq_bg_cap(0, false) == FETCH_BG_BATCH_MAX);
-    CHECK(fq_bg_cap(2, true) == FETCH_BG_BATCH_MAX && fq_bg_cap(8, true) == FETCH_BG_BATCH_MAX);
+    /* one worker: the batch of the fill falls with the Backend's foreground pressure (FETCH_REQ tag 9, plan A), max(FETCH_BATCH_MAX, DB_IN_MAX * FGP_HALF / (FGP_HALF + P)); a value
+     * older than KDB_FGP_STALE_MS or none is 0; more workers: the last one never reads a large batch of the fill, whatever P is */
+    {
+        static const uint32_t P[] = { 0, 1, 2, 4, 8, 16, 28, 100, KDB_FGP_MAX, 0xFFFFFFFFu };
+        static const size_t C[] = { 128, 102, 85, 64, 42, 25, 16, 16, 16, 16 };
+        for (size_t i = 0; i < sizeof P / sizeof P[0]; i++) {
+            CHECK_MSG(fq_bg_cap(1, P[i], 0) == C[i] && fq_bg_cap(0, P[i], 999) == C[i], "one worker, P=%u: %zu (want %zu)", P[i], fq_bg_cap(1, P[i], 0), C[i]);
+            CHECK(fq_bg_cap(2, P[i], 0) == FETCH_BG_BATCH_MAX && fq_bg_cap(8, P[i], 0) == FETCH_BG_BATCH_MAX);
+        }
+        CHECK(fq_bg_cap(1, 64, KDB_FGP_STALE_MS - 1) == FETCH_BATCH_MAX && fq_bg_cap(1, 64, KDB_FGP_STALE_MS) == FETCH_BG_BATCH_MAX && fq_bg_cap(1, 64, -1) == FETCH_BG_BATCH_MAX);   /* (stale or none: 0) */
+        size_t prev = FETCH_BG_BATCH_MAX;
+        for (uint32_t p = 1; p <= KDB_FGP_MAX; p++) { const size_t c = fq_bg_cap(1, p, 0); CHECK(c <= prev && c >= FETCH_BATCH_MAX); prev = c; }      /* (it never rises) */
+    }
     CHECK(fq_bg_limit(0) == 1 && fq_bg_limit(1) == 1 && fq_bg_limit(2) == 1 && fq_bg_limit(8) == 7);
     CHECK(fq_fg_cap_n(0) == FETCH_BATCH_MAX && fq_fg_cap_n(FETCH_BATCH_MAX) == FETCH_BATCH_MAX && fq_fg_cap_n(FETCH_BATCH_MAX + 1) == FETCH_QUEUED_BATCH_MAX);   /* (queries queue: larger batches) */
     /* the worker that may not read the fill takes the most urgent of the others (the oldest when it is aged), and none when only the fill is queued */
