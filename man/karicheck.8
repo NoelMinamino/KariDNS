@@ -560,6 +560,12 @@ required, and group TXT records without a member PTR record give warnings
 A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS,
 GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
 .IP \(bu 2
+LP (0.7, warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself,
+in the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
+\[u00A7]2.4.1.2: it "MUST NOT have the same value as the owner name"). A
+warning, not an error: the RFC sets no rule for a server that receives such an
+LP, so the server serves it and takes it in a transfer or an UPDATE as it is
+.IP \(bu 2
 WKS: the protocol is a number (0-255) or \fBTCP\fR / \fBUDP\fR (any case), as
 the server reads it; a port is a number (0-65535) or a service name from the
 server's built-in table (RFC 1035 \[u00A7]3.4.2; the IANA names of the common
@@ -2280,6 +2286,12 @@ its fingerprint type
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR a DSYNC record names an unknown RR type
+.TP 8
+\fBzone.lp.fqdn\-owner\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the FQDN of an LP record is its owner name (RFC 6742 section
+2.4.1.2)
 .TP 8
 \fBzone.record.wire\fR
 \fISeverity:\fR error

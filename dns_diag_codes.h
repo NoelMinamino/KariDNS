@@ -278,6 +278,7 @@ X (ZONE_SSHFP_FINGERPRINT_LENGTH, "zone.sshfp.fingerprint-length", 'E', "the fin
 X (ZONE_SOA_MNAME_CNAME, "zone.soa.mname-cname", 'W', "the SOA MNAME points to a CNAME")
 X (ZONE_META_TYPE, "zone.meta-type", 'E', "a meta-type appears as a standalone RRset")
 X (ZONE_DSYNC_TYPE_UNKNOWN, "zone.dsync.type-unknown", 'W', "a DSYNC record names an unknown RR type")
+X (ZONE_LP_FQDN_OWNER, "zone.lp.fqdn-owner", 'W', "the FQDN of an LP record is its owner name (RFC 6742 section 2.4.1.2)")
 X (ZONE_RECORD_WIRE, "zone.record.wire", 'E', "a record cannot be serialized to wire format")
 X (ZONE_SOA_MISSING, "zone.soa.missing", 'E', "the zone has no SOA record at the apex")
 X (ZONE_SOA_MULTIPLE, "zone.soa.multiple", 'E', "more than one SOA record that every client sees")

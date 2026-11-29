@@ -131,6 +131,7 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
    - Catalog zones (`catalog-zone yes;`): `version.<zone> TXT "2"` is required, and group TXT records without a member PTR record give warnings
 3. **Record Field Validation**:
    - A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS, GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
+   - LP (0.7, warning `zone.lp.fqdn-owner`): the FQDN is the owner name itself, in the text form, as `\#` or as a tinydns `:` line (RFC 6742 §2.4.1.2: it "MUST NOT have the same value as the owner name"). A warning, not an error: the RFC sets no rule for a server that receives such an LP, so the server serves it and takes it in a transfer or an UPDATE as it is
    - WKS: the protocol is a number (0-255) or `TCP` / `UDP` (any case), as the server reads it; a port is a number (0-65535) or a service name from the server's built-in table (RFC 1035 §3.4.2; the IANA names of the common ports, e.g. `smtp`, `http`, `domain`); any other port gives a warning, and the record is reported as an error because the server cannot load it
    - NSEC3PARAM at the apex: Flags other than 0 are an error (RFC 5155 §4.1.2: such an NSEC3PARAM MUST be ignored, and the server ignores it); a hash algorithm other than 1 (SHA-1), an iteration count other than 0 (RFC 9276 §3.1: MUST be 0) and a non-empty salt (RFC 9276 §3.1: SHOULD NOT) give warnings; more than 100 iterations are an error, and more than 150 (RFC 9276 §3.2) are refused with `zone.pdns-types` because the server does not load such a zone (a zone file, a transfer and a database or presigned zone are all held to this limit; BIND 9.20 only warns above 50 and loads the zone). A warning is also given when no NSEC3PARAM is usable, or when the one the server uses has no NSEC3 RRs
    - NSEC3 records are checked once per chain (RRs with the same hash algorithm, iterations and salt), not once per RR: hash algorithm, reserved flag bits, opt-out (RFC 9276 §3.1), iterations and salt as above, and a warning for a chain that matches no NSEC3PARAM with Flags 0 (the server does not use it)
@@ -549,6 +550,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.soa.mname-cname` | warning | the SOA MNAME points to a CNAME |
 | `zone.meta-type` | error | a meta-type appears as a standalone RRset |
 | `zone.dsync.type-unknown` | warning | a DSYNC record names an unknown RR type |
+| `zone.lp.fqdn-owner` | warning | the FQDN of an LP record is its owner name (RFC 6742 section 2.4.1.2) |
 | `zone.record.wire` | error | a record cannot be serialized to wire format |
 | `zone.soa.missing` | error | the zone has no SOA record at the apex |
 | `zone.soa.multiple` | error | more than one SOA record that every client sees |

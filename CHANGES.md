@@ -309,6 +309,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   record gets its algorithm / fingerprint finding once, not twice. Behaviour note: an empty `ip6` field of a `3` / `6`
   line is accepted (no address, no record: docs/karidns.md and the parser); `karicheck` no longer reports it as a
   `zone.tinydns.ipv6-hex` error.
+- **A tinydns `:` line took an NID, L32, L64, EUI48 or EUI64 of the wrong size** (#334): `:x.example:104:` (an NID
+  without RDATA) was loaded, and the zone file it was exported to (`NID \# 0`) did not load. The `:` line now follows the
+  one rule of `\# <length> <hex>` in a zone file, the type's RFC wire format (RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1).
+- **An AXFR, IXFR, UPDATE or loader zone image took an NID, L32, L64, EUI48 or EUI64 of the wrong size** (#335): the
+  wire decoder kept them as octets of any length, and a zone image was not checked for the size of any fixed-size type
+  (A and AAAA included). Now the one table of fixed sizes refuses them on every path: the transfer is rejected and the
+  old zone kept, an UPDATE gets FORMERR, a loader image fails its zone. `karicheck zone` and `karidns-dbloader --check`
+  warn about an LP whose FQDN is its owner name (`zone.lp.fqdn-owner`, RFC 6742 §2.4.1.2).
 - **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of

@@ -1650,6 +1650,11 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
             if (r->rdata_len == 0 ? r->rdata_off != 0
                                   : (r->rdata_off < 8 || (uint64_t)r->rdata_off + r->rdata_len > vs.slen))
                 BAD("RR %u: RDATA [%u, +%u) outside the strings area", k, r->rdata_off, r->rdata_len);
+            /* A, AAAA, NID, L32, L64, EUI48, EUI64 (dns_rdata_fixed_len(): RFC 1035 3.4.1, RFC 3596 2.2, RFC 6742 2.1-2.3,
+             * RFC 7043 3.1/4.1): the size of their RDATA is fixed, raw or not.  Every builder refuses other lengths (zone
+             * parser, tinydns ':', parse_resource_record()); an image that has one (a hostile loader stream) is refused. */
+            const size_t fixed = dns_rdata_fixed_len(r->type);
+            if (fixed && r->rdata_len != fixed) BAD("RR %u (type %u): RDATA of %u octets, the type has %zu", k, r->type, r->rdata_len, fixed);
             if (r->type == 2) has_ns = true;
             else if (r->type == 39) has_dname = true;
             else if (r->type == 47) has_nsec = true;

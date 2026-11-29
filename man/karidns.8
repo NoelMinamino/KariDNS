@@ -1282,6 +1282,19 @@ no hex digit used to be read as 0;
 the flags, service and regexp of an \fBN\fR line: no \fB\e000\fR (it cut the
 string) and at most 255 octets;
 .IP \(bu 2
+the RDATA of a generic \fB:\fR line of a type the server knows: it must have
+that type's wire format as its RFC defines it, by the one rule \fB\e# <length>
+<hex>\fR in a zone file follows (RFC 3597 \[u00A7]5), so a \fB:\fR line and its
+zone file form are accepted or refused alike. A fixed-size type has exactly its
+size: A 4 octets (RFC 1035 \[u00A7]3.4.1), AAAA 16 (RFC 3596 \[u00A7]2.2), NID
+10, L32 6 and L64 10 (RFC 6742 \[u00A7]2.1-2.3: a 16-bit Preference and a 64- or
+32-bit value), EUI48 6 and EUI64 8 (RFC 7043 \[u00A7]3.1, \[u00A7]4.1); the
+names in the RDATA (LP, SRV, MX, ...) are uncompressed and end inside it; the
+\fB<character\-string>\fRs of TXT-like types fill it. \fB:x.example:104:\fR (an
+NID without RDATA) used to be accepted and was then written as \fBNID \e# 0\fR,
+which the zone file parser refuses. A type without a defined format (RFC 3597)
+still takes any octets;
+.IP \(bu 2
 the fingerprint of an \fB_\fR line: an even number of hex digits (such a line
 used to be left out, with the \fBkaricheck\fR warning
 \fBzone.tinydns.skipped\fR, which is retired).
