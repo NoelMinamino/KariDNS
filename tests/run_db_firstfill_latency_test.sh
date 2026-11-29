@@ -56,6 +56,7 @@ QPIDS=""
 cleanup() {
     set +e
     for p in $QPIDS; do kill "$p" 2>/dev/null; done
+    for p in ${DIAG_PIDS:-}; do kill "$p" 2>/dev/null; done
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
     kari_kill_conf "$T/a.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
@@ -135,6 +136,96 @@ max_counters() {
     echo "  max:${out:- (none reported)}"
 }
 
+# ---- diagnostics of a stall (flake row 103), kept apart from the phases ----
+# A lost slice says only that something stalled for about 1-2 s.  While a fill runs, two helpers record what decides where (nothing here is gated):
+#   - a sampler, every 2 s: the longest times of the server (the cumulative maxima and the windowed ones), kern.cp_time (FreeBSD counts no steal time: a stall
+#     of the VM shows as ticks missing from the sum), the swap pages in and out, and the load average: $T/diag.samp;
+#   - a stall watch (perl): a REFUSED probe every 0.1 s (nx names: the cold path of a name with no zone) and the oversleep of its own timed waits (a stall of the
+#     whole VM or host delays the client as well, a stall of the server does not).  When a probe has no answer after 0.3 s it dumps at once the kernel stacks of
+#     every thread of the server, the loader and the clients (procstat -kk; ps -H: a thread in state R with no kernel wait is running or waits for a CPU) and the busiest processes of the host, at most FFL_DIAG_DUMPS times, 5 s apart.
+# diag_report T...: after a lost slice, what was seen around the slices that ended at T (the samples, the slow probes, the dumps).
+DIAG_DUMPS=${FFL_DIAG_DUMPS:-6}
+DIAG_PIDS=""
+diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us"
+diag_start() {
+    rm -f "$T"/diag.*
+    : > "$T/diag.samp"; : > "$T/diag.watch"
+    (
+        while :; do
+            st=$($KA store -k 2>/dev/null)
+            line="t=$(( ($(now_ms) - T0) / 1000 ))"
+            for k in $diag_keys; do
+                v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)
+                [ -n "$v" ] && line="$line ${k#store.}=$v"
+            done
+            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
+            echo "$line" >> "$T/diag.samp"
+            sleep 2
+        done
+    ) &
+    DIAG_PIDS="$!"
+    cat > "$T/diag.pl" <<'EOF'
+use strict; use warnings; use IO::Socket::INET; use Time::HiRes qw(time sleep);
+my ($port, $out, $t0, $dir, $maxd) = @ARGV;
+my $s = IO::Socket::INET->new(Proto => 'udp', PeerAddr => "127.0.0.1:$port") or die "socket: $!";
+open(my $o, '>>', $out) or die; select((select($o), $| = 1)[0]);
+my ($id, $nd, $last_dump, $n, $slow, $maxlat, $maxlat_t, $maxover, $maxover_t) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
+sub rel { sprintf "%.1f", time - $t0 / 1000 }
+sub dump_now {
+    my ($why) = @_;
+    $nd++; $last_dump = time;
+    my $f = "$dir/diag.dump.$nd";
+    my @p = grep { $_ != $$ } map { chomp; $_ } `pgrep -f '$dir/'`;
+    my ($pids, $plist) = (join(' ', @p), join(',', @p));
+    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; } > $f 2>&1");
+    print $o "t=" . rel() . " dump $nd ($why)\n";
+}
+$SIG{TERM} = sub { printf $o "summary: %d probes, %d slow (over 0.25 s), the slowest %.0f ms at t=%s, the longest oversleep of the watch %.0f ms at t=%s, %d dumps\n", $n, $slow, $maxlat * 1000, $maxlat_t, $maxover * 1000, $maxover_t, $nd; exit 0; };
+while (1) {
+    $id = ($id + 1) & 0xffff; $n++;
+    my $q = pack('n n n n n n', $id, 0, 1, 0, 0, 0) . join('', map { chr(length $_) . $_ } ("nxwatch$n", 'test')) . "\0" . pack('n n', 6, 1);
+    my $ts = time; send($s, $q, 0);
+    my ($got, $dumped, $over) = (0, 0, 0);
+    while (!$got && time - $ts < 2.0) {
+        my $rin = ''; vec($rin, fileno($s), 1) = 1;
+        my $w0 = time;
+        my $r = select(my $rout = $rin, undef, undef, 0.05);
+        my $late = time - $w0 - 0.05;
+        $over = $late if $late > $over;
+        if ($r > 0) { my $buf = ''; recv($s, $buf, 4096, 0); $got = 1 if length($buf) >= 2 && unpack('n', $buf) == $id; }
+        if (!$got && !$dumped && time - $ts > 0.3 && $nd < $maxd && time - $last_dump > 5) { dump_now(sprintf "no answer to probe %d after %.0f ms", $n, (time - $ts) * 1000); $dumped = 1; }
+    }
+    my $lat = time - $ts;
+    if ($lat > $maxlat) { $maxlat = $lat; $maxlat_t = rel(); }
+    if ($over > $maxover) { $maxover = $over; $maxover_t = rel(); }
+    if ($lat > 0.25 || $over > 0.2) { $slow++ if $lat > 0.25; printf $o "t=%s probe %d %s %.0f ms, oversleep of the watch %.0f ms\n", rel(), $n, $got ? 'answered in' : 'no answer in', $lat * 1000, $over * 1000; }
+    my $w0 = time; sleep 0.1; my $late = time - $w0 - 0.1;
+    if ($late > 0.2) { printf $o "t=%s the watch overslept %.0f ms (a 0.1 s sleep)\n", rel(), $late * 1000; if ($late > $maxover) { $maxover = $late; $maxover_t = rel(); } }
+}
+EOF
+    perl "$T/diag.pl" "$PA" "$T/diag.watch" "$T0" "$T" "$DIAG_DUMPS" &
+    DIAG_PIDS="$DIAG_PIDS $!"
+}
+diag_stop() {
+    for p in $DIAG_PIDS; do kill "$p" 2>/dev/null; done
+    for p in $DIAG_PIDS; do wait "$p" 2>/dev/null; done
+    DIAG_PIDS=""
+    grep '^summary:' "$T/diag.watch" 2>/dev/null | sed 's/^/  stall watch: /'
+}
+diag_report() {   # diag_report T...: the slices that lost ended at T (a slice covers [T - SLICE, T])
+    for t in "$@"; do
+        lo=$((t - SLICE - 4)); hi=$((t + 4))
+        echo "  diag around the slice that ended at t=${t}s (t=$lo..$hi):"
+        awk -v lo=$lo -v hi=$hi '{ split($1, a, "="); if (a[2] + 0 >= lo && a[2] + 0 <= hi) print "    " $0 }' "$T/diag.samp"
+        awk -v lo=$lo -v hi=$hi '{ split($1, a, "="); if (a[2] + 0 >= lo && a[2] + 0 <= hi) print "    watch " $0 }' "$T/diag.watch"
+    done
+    for f in "$T"/diag.dump.1 "$T"/diag.dump.2; do
+        [ -f "$f" ] && { echo "  $(basename "$f"):"; sed 's/^/    /' "$f" | head -400; }
+    done
+    grep -h '^== ' "$T"/diag.dump.* 2>/dev/null | sed 's/^/  (dump) /'
+    :
+}
+
 fill_run() {   # fill_run LT: a first fill with loader-threads LT under the three loads
     lt=$1
     echo "== the first fill, loader-threads $lt, with queries from the start"
@@ -150,6 +241,7 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
         i=$((i + 1))
     done
     echo "  the first answer $FIRST ms after the start"
+    diag_start
     QPIDS=""
     qloop known "$Q_KNOWN" 1 "$NZ" & QPIDS="$QPIDS $!"
     qloop late "$Q_LATE" $((NZ - NZ / 10)) "$NZ" & QPIDS="$QPIDS $!"
@@ -162,13 +254,15 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
     touch "$T/fill.over"
     for p in $QPIDS; do wait "$p" 2>/dev/null; done
     QPIDS=""
+    diag_stop
+    LOSS_T=""
     sent=0; lost=0; sfail=0; bad=0; late=0
     for c in known late nx; do
         while read -r t j; do
             s=$(jv sent "$j"); l=$(jv lost "$j"); f=$(jrc SERVFAIL "$j"); u=$(jv unmatched "$j")
             [ -n "$s" ] || { bad=$((bad + 1)); echo "    $c t=$t: no report: $j"; continue; }
             sent=$((sent + s)); lost=$((lost + ${l:-0})); sfail=$((sfail + ${f:-0})); late=$((late + ${u:-0}))
-            if [ "${l:-0}" != 0 ] || [ "${f:-0}" != 0 ] || [ "${u:-0}" != 0 ]; then echo "    $c slice at t=${t}s: $j"; fi
+            if [ "${l:-0}" != 0 ] || [ "${f:-0}" != 0 ] || [ "${u:-0}" != 0 ]; then echo "    $c slice at t=${t}s: $j"; LOSS_T="$LOSS_T $t"; fi
             p99=$(jlat p99 "$j")      # (output only: a slow slice, p99 above 0.25 s, with its spread; not gated)
             if [ -n "$p99" ] && awk -v p="$p99" 'BEGIN { exit !(p > 0.25) }'; then
                 echo "    slow $c slice t=${t}s: sent=$s lost=${l:-0} p50=$(jlat p50 "$j") p90=$(jlat p90 "$j") p99=$p99 max=$(jlat max "$j")"
@@ -187,6 +281,7 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
         echo "  $($KA dbstatus 2>/dev/null | grep -E '^(fetchq|lookup of names)' | sed 's/ hist=.*//')"
         echo "  store.lookup.rtt.p99_us=$(sf store.lookup.rtt.p99_us) store.cold.p99=$(sf store.cold.p99_us) journal_wait_slices=$(sf store.ingest.journal_wait_slices)"
         max_counters
+        diag_report $(for x in $LOSS_T; do echo "$x"; done | sort -nu)
         kari_log_tail "$T/a.log" 2>/dev/null || tail -20 "$T/a.log"
     fi
     grep 'fetch reads in' "$T/a.log" | tail -3 | sed 's/^/  loader: /'

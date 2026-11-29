@@ -106,7 +106,10 @@ static void zrows_parse_error(const parse_error_t *perr, const zone_arena_t *are
         for (size_t i = 0; i < off && i < bl; i++)
             if (buf[i] == '\n') line++;
     }
-    if (info) info->include_refused = strncmp(reason, "$INCLUDE is not available", 25) == 0;
+    if (info) {
+        info->include_refused = strncmp(reason, "$INCLUDE is not available", 25) == 0;
+        info->diag_code = perr->diag_code;
+    }
     snprintf(err, errlen, "%s:%d: %s", file, line, reason);
 }
 

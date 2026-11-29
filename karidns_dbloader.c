@@ -649,7 +649,10 @@ struct fbatch {
 };
 /* A request of a query or of the warm-up that has waited this long in fq goes before the priorities between them (the oldest first), so that neither starves the other;
  * a request of the fill (the background class) never goes before them, however long it waited (0.7 first-fill latency, fq_pick()).
- * KARIDNS_FETCH_AGING_MS in the environment replaces it (a test switch: the supervisor starts the loader with a cleared environment). */
+ * KARIDNS_FETCH_AGING_MS in the environment replaces it (a test switch: the supervisor starts the loader with a cleared environment).
+ * Why it is kept (measured 2026-11-29 on pc101: 60000 zones, a hot list of 8000, loader-threads 1, a test read delay of 5 ms, a sustained cold flood of 1000 qps): the warm-up went on at about
+ * 15 zones/s with the aging and about 1.5 zones/s without it, i.e. without it the warm-up starves for as long as the flood lasts.  It costs about 3 ms of the flood's p99 (14.7 ms
+ * instead of 11.5 ms). */
 #define FQ_AGING_MS 200
 static int64_t g_fq_aging_ms = FQ_AGING_MS;
 #ifdef KARIDNS_TEST_EVICT

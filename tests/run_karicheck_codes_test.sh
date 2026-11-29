@@ -79,6 +79,7 @@ cfix conf.acl.entry 'options { ecs-trusted-resolvers { localnets-x; }; };'
 cfix conf.acl.list 'options { allow-transfer { nosuchacl; }; };'
 cfix conf.alias-resolver 'options { alias-resolver { 999.1.1.1; }; };'
 cfix conf.alias-max-refresh-time 'options { alias-max-refresh-time 2d; };'
+cfix conf.option.bind-unimplemented 'options { rfc2308-type1 yes; };'
 cfix conf.cookie.secret 'options { cookie-secret "xyz"; };'
 cfix conf.cookie.secret-count 'options { cookie-secret "00112233445566778899aabbccddee00"; cookie-secret "00112233445566778899aabbccddee01"; cookie-secret "00112233445566778899aabbccddee02"; cookie-secret "00112233445566778899aabbccddee03"; cookie-secret "00112233445566778899aabbccddee04"; };'
 cfix conf.cookie.algorithm 'options { cookie-algorithm aes; };'
@@ -181,6 +182,34 @@ fx zone.names.target zone ck.test "$T/ck.test.conf"
 printf '=host.other.test:192.0.2.9:300\n' > "$T/tiny.data"
 printf 'zone "tiny.test" { type master; file "%s/tiny.data"; file-format tinydns; };\n' "$T" > "$T/tiny.conf"
 fx zone.tinydns.out-of-zone zones "$T/tiny.conf"
+# tfix CODE 'data line' 'reason': a tinydns data file whose line 2 the parser refuses for a cause a zone check has a code for.  The error
+# carries that code, not zone.syntax; the file is still refused (exit status 1, the reason and line 2 in the text).
+tfix() {
+    printf 'Ztd.test:ns1.td.test.:h.td.test.:1\n%s\n' "$2" > "$T/td.data"
+    printf 'zone "td.test" { type master; file "%s/td.data"; file-format tinydns; };\n' "$T" > "$T/td.conf"
+    fx "$1" zone td.test "$T/td.conf"
+    [ $JSONOK = 0 ] || [ "$1" = zone.syntax ] || ! $JC "$OUT" has zone.syntax || bad "$1: the error is also zone.syntax" "$($JC "$OUT" get 'messages.*.code' | tr '\n' ' ')"
+    [ $JSONOK = 0 ] || perl -MJSON::PP -e 'local $/; my $d = JSON::PP->new->decode(<STDIN>);
+            exit !grep { $_->{code} eq $ARGV[0] && ($_->{line} // 0) == 2 } @{$d->{messages}}' "$1" < "$OUT" ||
+        bad "$1: no $1 message about line 2" "$($JC "$OUT" get 'messages.*.line' | tr '\n' ' ')"
+    "$KC" zone td.test "$T/td.conf" > "$T/td.out" 2>&1 < /dev/null
+    rc=$?
+    if [ $rc = 1 ] && grep -q "Syntax error in $T/td.data at line 2" "$T/td.out" && grep -qF "Reason: $3" "$T/td.out"; then ok "$1: the line is refused (exit status 1, the reason)"
+    else bad "$1: exit status $rc, or no line 2 / reason '$3' in" "$(cat "$T/td.out")"; fi
+}
+tfix zone.tinydns.ipv6-hex '3h.td.test:20010db80000000000000000000000zz:300' 'Invalid IPv6 address in tinydns record (expected 32 hexadecimal digits without colons)'
+tfix zone.tinydns.ipv6-hex '6h.td.test:20010db801:300' 'Invalid IPv6 address in tinydns record (expected 32 hexadecimal digits without colons)'
+tfix zone.location.prefix '%ab:192.0.2/33' 'Invalid location prefix length (expected /0 to /32)'
+tfix zone.srv.port-range 'S_sip._udp.td.test::sip.td.test:70000:0:0:300' 'Invalid SRV port in tinydns record (expected 0-65535)'
+tfix zone.srv.weight-range 'S_sip._udp.td.test::sip.td.test:5060:70000:0:300' 'Invalid SRV weight in tinydns record (expected 0-65535)'
+tfix zone.srv.priority-range 'S_sip._udp.td.test::sip.td.test:5060:0:x:300' 'Invalid SRV priority in tinydns record (expected 0-65535)'
+tfix zone.naptr.order-range 'Ntd.test:70000:10:u:E2U+sip:!x!y!:.:300' 'Invalid NAPTR order in tinydns record (expected 0-65535)'
+tfix zone.naptr.preference-range 'Ntd.test:10:70000:u:E2U+sip:!x!y!:.:300' 'Invalid NAPTR preference in tinydns record (expected 0-65535)'
+tfix zone.sshfp.algorithm-range '_h.td.test:256:2:0123:300' 'Invalid SSHFP algorithm in tinydns record (expected 0-255)'
+tfix zone.sshfp.fptype-range '_h.td.test:4:256:0123:300' 'Invalid SSHFP fingerprint type in tinydns record (expected 0-255)'
+tfix zone.sshfp.fingerprint-hex '_h.td.test:4:2:012:300' 'Invalid SSHFP fingerprint in tinydns record (expected an even number of hexadecimal digits)'
+# ... and a cause no zone check has a code for stays zone.syntax
+tfix zone.syntax '+h.td.test:999.1.1.1:300' 'Invalid IPv4 address in tinydns record (expected four decimal octets 0-255, e.g. 192.0.2.1)'
 # a zone file with a NUL byte (review Z-2: the rest of the file went unchecked); zone.tinydns.skipped is retired (such a line is an error)
 printf '$ORIGIN nul.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n\000www IN A 192.0.2.1\n' > "$T/nul.zone"
 fx io.nul-byte zone nul.test "$T/nul.zone"
@@ -308,7 +337,6 @@ zone.ecs.tag-undefined
 zone.gpos.fields
 zone.hip.fields
 zone.isdn.fields
-zone.location.prefix
 zone.location.tag-undefined
 zone.meta-type
 zone.nsec3.flags-reserved

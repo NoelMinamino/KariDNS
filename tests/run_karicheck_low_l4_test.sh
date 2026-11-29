@@ -114,9 +114,12 @@ zone_case sshfp_256_len   1 "is 20 octets, a SHA-256 fingerprint is 32" "s SSHFP
 zone_case sshfp_alg6      0 "!outside standard RFC assignments" "s SSHFP 6 2 $H32"
 zone_case sshfp_alg5      0 "SSHFP record for 's.z.example.' uses algorithm '5'" "s SSHFP 5 2 $H32"
 td_case   td_sshfp_alg6   0 "!outside standard RFC assignments" "_s.example.com:6:2:$H32:300"
-td_case   td_sshfp_alg9   0 "SSHFP algorithm '9' is outside standard RFC assignments (1-4, 6)" "_s.example.com:9:2:$H32:300"
+# a tinydns SSHFP gets the record checks (one message: the checks of the raw line that repeated them are gone)
+td_case   td_sshfp_alg9   0 "SSHFP record for 's.example.com.' uses algorithm '9' which is outside standard RFC assignments" "_s.example.com:9:2:$H32:300"
+td_case   td_sshfp_alg9b  0 "1 warning(s)" "_s.example.com:9:2:$H32:300"
+# 0.7 (#338): a fingerprint of the wrong size for its type is an error of the line (RFC 4255 3.1.3, RFC 6594 5), as for ':' and "\#"
 td_case   td_sshfp_len    1 "SSHFP fingerprint does not have the size of its type" "_s.example.com:4:2:$H20:300"
-td_case   td_sshfp_ok     0 "!fingerprint is" "_s.example.com:4:1:$H20:300"
+td_case   td_sshfp_ok     0 "!fingerprint for" "_s.example.com:4:1:$H20:300"
 
 # ---- DNSSEC algorithm numbers ------------------------------------------------------------------------------
 K='AwEAAQ=='

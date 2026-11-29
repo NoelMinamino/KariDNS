@@ -6,6 +6,7 @@
  * the indexes.
  */
 #include "dns_park.h"
+#include "dns_spin.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -591,9 +592,10 @@ static bool key_set(park_key_t *k, uint64_t key, bool failed, bool retry, bool f
   return true;
 }
 
-/* (0.7 store S2: the ingest thread and the store threads both produce keys, so the producers take turns: a spin lock held for the copy of one key) */
+/* (0.7 store S2: the ingest thread and the store threads both produce keys, so the producers take turns: a spin lock held for the copy of one key; a waiter backs off to naps,
+ * dns_spin.h, flake row 103) */
 bool park_wake_push_ask(park_wake_ring_t *r, uint64_t key, bool failed, bool retry, bool fetch, uint8_t ask) {
-  while (atomic_exchange_explicit(&r->plock, true, memory_order_acquire)) {}
+  spin_lock(&r->plock);
   uint32_t head = atomic_load_explicit(&r->head, memory_order_relaxed);
   uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
   bool ok = true;
@@ -605,7 +607,7 @@ bool park_wake_push_ask(park_wake_ring_t *r, uint64_t key, bool failed, bool ret
     (void)key_set(&r->k[head % PARK_WAKE_RING], key, failed, retry, fetch, ask);
     atomic_store_explicit(&r->head, head + 1, memory_order_release);
   }
-  atomic_store_explicit(&r->plock, false, memory_order_release);
+  spin_unlock(&r->plock);
   return ok;
 }
 
@@ -1651,7 +1653,9 @@ uint64_t park_lookup_take_fails(void) { return atomic_load_explicit(&g_lookup_ta
  * query for the time of the entry, at a chance of about 2^-29 per query, and no more than the shed drops it already.  The table is 2 MB of address space; its pages are touched as names are remembered.
  * An entry is live while its age is under the ttl and its stamp is not older than the millisecond of the last release (g_shed_floor).  The time compare is modulo 2^32 and a stamp a few ms ahead of the reader's
  * clock (another thread's reading) is age 0.  A release keeps the names stamped with its own millisecond: the stamp cannot tell a name remembered just before the release from one remembered just after it in
- * the same millisecond, and the one after it must be held (its lookup was shed after the catch-up); the writer does not release in a millisecond it remembered a name in (shed_release_check()). */
+ * the same millisecond, and the one after it must be held (its lookup was shed after the catch-up); the writer does not release in a millisecond it remembered a name in (shed_release_check()).
+ * Why it is kept (measured 2026-11-29): at 4k, 20k and 100k qps the clients saw no difference with and without it, but under a 100k qps flood of distinct names it saves about 30 % of the server CPU:
+ * 5.1-5.6 s instead of 7.6-8.5 s for 1M queries, and the ingest thread shed 200k lookups instead of 643k (without the table every query of a shed name asks again and is shed again). */
 #define PARK_SHED_SLOTS 262144u                          /* (a power of two) */
 #define PARK_SHED_WIN 8u
 static _Atomic uint64_t g_shed[PARK_SHED_SLOTS];

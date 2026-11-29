@@ -1920,7 +1920,9 @@ correctly without duplicate records).
 
 > [!IMPORTANT]
 > **Malformed fields are errors (0.7).** djbdns reads several fields loosely and KariDNS used to do the same; a line with
-> such a field now fails the load of the data file (the version in service stays, `karicheck` reports `zone.syntax`, and
+> such a field now fails the load of the data file (the version in service stays, `karicheck` reports `zone.syntax`, or the
+> code of the check where it has one: `zone.tinydns.ipv6-hex` for the `ip6` field, `zone.location.prefix` for a `/n` above
+> 32, `zone.srv.port-range`, `zone.sshfp.fingerprint-hex`, ... (karicheck(8)); and
 > `karidns-zone import` writes nothing), with the field and its line:
 > - an IPv4 address (`+`, `=`, `.`, `&`, `@`, `S`): exactly four decimal octets 0-255 and nothing else. djbdns kept
 >   the low 8 bits of an octet (`999.1.1.1` became 231.1.1.1), ignored what followed the address (`1.2.3.4junk`)
