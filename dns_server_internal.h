@@ -1739,6 +1739,8 @@ void db_settings_reset(void);
 extern _Atomic bool g_db_zone_tcp_opts;
 /* Free every registry record and queued change (unit tests, fuzzers).  Entries lose the registry's reference. */
 void dbreg_reset(void);
+/* Fuzzers only: free the garbage that dbreg_reset() left, with no snapshot publication.  Never with live readers of the snapshot. */
+void dbreg_reset_drain(void);
 
 int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint16_t *msg_len_out);
 ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len);

@@ -463,6 +463,7 @@ static void run_install(const uint8_t *p, size_t n, uint8_t sel) {
     zone_ext_shared_unref(zsh);
     zone_retire_process(true);
     dbreg_reset();
+    dbreg_reset_drain();                           /* (no snapshot is ever published here: the garbage of the reset would pile up, 1 KB per input) */
     zone_retire_process(true);
     db_settings_reset();
 }
