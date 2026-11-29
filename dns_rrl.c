@@ -4,6 +4,7 @@
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_siphash.h"
+#include "dns_spin.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -21,7 +22,7 @@
 /* 1 バケット = 1 つのキー (クライアントのプレフィックス + 応答の種類 + 名前 ...) のトークン。
  * key_hash は空きの判定でロックの外から読むので atomic、残りはロックの中だけで触る。 */
 typedef struct {
-  atomic_flag lock;
+  _Atomic bool lock;      /* dns_spin.h */
   _Atomic uint64_t key_hash;
   int64_t last_refill_ms; /* 残高を数え終えた時刻 (端数の時間を持ち越すので、最後に使った時刻より前のことがある) */
   int64_t last_used_ms;   /* 最後に応答を数えた時刻: 窓の失効と、追い出す枠の選択 (LRU) */
@@ -199,20 +200,10 @@ static uint64_t rrl_key_hash(const struct sockaddr *client_addr, const rrl_key_t
 
 #define RRL_PROBE_WAYS 4
 
-static void rrl_lock(rrl_bucket_t *b) {
-  while (atomic_flag_test_and_set_explicit(&b->lock, memory_order_acquire)) {
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
-#else
-    sched_yield();
-#endif
-  }
-}
+static void rrl_lock(rrl_bucket_t *b) { spin_lock(&b->lock); }   /* (a worker preempted inside it no longer has the others spin for its time slice: dns_spin.h) */
 
 static void rrl_unlock(rrl_bucket_t *b) {
-  atomic_flag_clear_explicit(&b->lock, memory_order_release);
+  spin_unlock(&b->lock);
 }
 
 /* BIND 9 (lib/dns/rrl.c debit_rrl_entry()) の残高の数え方。残高は経過時間 1 秒ごとに rate 増え、上限は

@@ -2,6 +2,7 @@
  * dns_db_recon.c - the reconcile thread of the Backend: the pages of a manifest pass are decoded and recorded here, off the thread that answers the fetches and the lookups (see dns_db_recon.h).
  */
 #include "dns_db_recon.h"
+#include "dns_spin.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -49,7 +50,7 @@ static struct {
   /* a protocol error of the loader found here (the reason is written before err is set) */
   _Atomic bool err;
   _Atomic uint64_t err_epoch;
-  _Atomic bool err_lock;             /* the error is written by this thread and taken by the stream thread: a spin lock held for the copy of the reason (the way of park_wake_push_ask()) */
+  _Atomic bool err_lock;             /* the error is written by this thread and taken by the stream thread: a spin lock held for the copy of the reason (dns_spin.h) */
   char err_why[KDB_REASON_LEN];
   /* what the entries became, since the ingest thread took them last */
   _Atomic uint32_t c_applied, c_unchanged, c_rejected, c_deleted;
@@ -206,13 +207,13 @@ void db_recon_abort_stream(void) {
 
 bool db_recon_error_take(char *why, size_t cap) {
   if (!atomic_load_explicit(&RT.err, memory_order_acquire)) return false;
-  while (atomic_exchange_explicit(&RT.err_lock, true, memory_order_acquire)) {}
+  spin_lock(&RT.err_lock);
   /* (under the lock: rt_fail() of the stream that follows cannot be cleared by a stale clear made here, and the reason is not written while it is copied) */
   bool take = atomic_load_explicit(&RT.err, memory_order_relaxed);
   if (take && atomic_load_explicit(&RT.err_epoch, memory_order_relaxed) == atomic_load_explicit(&RT.epoch, memory_order_relaxed)) snprintf(why, cap, "%s", RT.err_why);
   else take = false;                                                              /* (none, or of a stream that is gone) */
   atomic_store_explicit(&RT.err, false, memory_order_relaxed);
-  atomic_store_explicit(&RT.err_lock, false, memory_order_release);
+  spin_unlock(&RT.err_lock);
   return take;
 }
 
@@ -248,11 +249,11 @@ void db_recon_note_stream(int64_t ns) {
 
 /* a protocol error of the loader: the reason is for the stream thread, which closes the stream; this thread drops the rest of what the stream sent */
 static void rt_fail(const char *why, uint64_t epoch) {
-  while (atomic_exchange_explicit(&RT.err_lock, true, memory_order_acquire)) {}
+  spin_lock(&RT.err_lock);
   snprintf(RT.err_why, sizeof(RT.err_why), "%s", why);
   atomic_store_explicit(&RT.err_epoch, epoch, memory_order_relaxed);               /* (the stream of the item that was bad, not the one that is current now: if that has ended meanwhile the error is stale and dropped, not the next stream's) */
   atomic_store_explicit(&RT.err, true, memory_order_release);
-  atomic_store_explicit(&RT.err_lock, false, memory_order_release);
+  spin_unlock(&RT.err_lock);
   RT.failed = true;
   rt_notify();
 }
