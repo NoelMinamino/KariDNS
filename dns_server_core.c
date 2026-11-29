@@ -3060,6 +3060,7 @@ static void park_ask_again(park_table_t *pt, int widx) {
     case PARK_PEND_ATTACH_NAME: ok = park_attach_request_any(park_entry_view(e), park_entry_zone(e)); break;
     case PARK_PEND_FETCH: ok = park_fetch_request(widx, park_entry_view(e), park_entry_zone(e), e->prio, KDB_FETCH_FULL); break;
     case PARK_PEND_LOOKUP: ok = park_fetch_request(widx, park_entry_view(e), park_entry_zone(e), KDB_FETCH_PRIO_QUERY, KDB_FETCH_LOOKUP); break;     /* (0.7: the lookup of the name the entry is parked for) */
+    case PARK_PEND_COLD: ok = park_cold_push(pt, (int32_t)(e - pt->e)); break;          /* (0.7: the hand-off of a cold name: the name is in the worker's table already) */
     default: ok = true; break;
     }
     if (!ok) break;
@@ -3083,13 +3084,13 @@ static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *p
   const bool attach = pp.attach;
   const int gate = pp.gate;
   const uint64_t full0 = w->park->n_full;
-  int32_t pi = park_udp(w->park, now, (uint32_t)(attach && left > PARK_ATTACH_DEADLINE_MS ? PARK_ATTACH_DEADLINE_MS : left), hv, zname, w->active_fd, ipc, req, len);
+  int32_t pi = park_udp(w->park, now, (uint32_t)left, hv, zname, w->active_fd, ipc, req, len);
   if (pi < 0) {
     if (gate == FETCH_GATE_TAKEN) park_claim_release(hv, zname);
     if (w->park->n_full != full0) w->park_drop = PARK_CNT_ZONE_ROOM + 1;       /* (0.7: no room in the park table is overload: the query is dropped and counted, not answered; one that is too big is answered "not ready" as before) */
     return false;
   }
-  if (attach) park_mark_attach(w->park, pi, park_now_ns(), now + left);
+  if (attach) park_mark_attach(w->park, pi, park_now_ns());
   if (pp.ask) park_ask(w->park, w->worker_idx, pi, &pp, pel);
   if (!w->woken) dbreg_cache_note_miss();            /* a query that had to wait for its zone (the cache manager counts misses) */
   return true;
@@ -3170,6 +3171,52 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
   }
   lookup_ask(w->park, w->worker_idx, pi, joined);
   return 1;
+}
+
+/* ---- 0.7: a lookup that would wait for the disk (the cold overload of a large store) ----
+ * A worker's first lookup of a query reads the store's tables in the no-fault mode (store_reader_nofault()): a page of ix, zt, zc or nx that is not in memory ends the lookup with zref.cold instead
+ * of a fault that holds the worker for the disk (on pc31 with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
+ * queries waited past their clients' time-out).  The query is parked by its name (the key of a lookup: the view and the name, lookup_name()) and the name is handed to the store threads (park_cold_ask()):
+ * one of them walks it, taking the faults on its own thread (several at once), and wakes the name; the query runs again with faults allowed (once: it has waited) and is answered from what the walk
+ * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first), the newest-first
+ * order of the store threads applies when they are behind, park-timeout ends every wait, and a query that cannot be parked is dropped and counted (no answer, no SERVFAIL), as a cold query is. */
+static void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined) {
+  park_entry_t *e = &pt->e[pi];
+  e->cold = 1;
+  if (park_cold_ask(pt, pi, sid, park_entry_view(e), park_entry_zone(e), !joined) == 0) park_pending_set(pt, e, PARK_PEND_COLD, 0, 0);     /* (a full ring: the worker asks again, park_ask_again()) */
+}
+
+/* Park the UDP request whose lookup met a cold page (pel->cold).  1: parked; 0: no hand-off here (no park table, the name does not fit, a request that is too big): the caller looks the name up again,
+ * waiting for the disk as before; -1: dropped (no room in the park table, or its time is up) and counted: the caller answers nothing */
+static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_t *pel, const char *qname, uint16_t qtype, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
+  char lname[DNS_NAME_TEXT_SIZE];
+  if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || pel->sview < 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, view->name, lname)) return 0;
+  const int64_t now = park_now_ms();
+  const int64_t left = w->woken ? w->woken_deadline_ms - now : (int64_t)w->park_timeout_ms;
+  if (left <= 0) {
+    park_cnt_note(PARK_CNT_ZONE_TIMEOUT);
+    return -1;
+  }
+  const bool joined = park_has_wait(w->park, view->name, lname);
+  if (!joined && !park_cold_admit(w->park)) return -1;   /* (0.7: the store threads are behind: dropped now, counted (store.cold_page.shed_admit), rather than answered after its client gave up) */
+  const uint64_t full0 = w->park->n_full;
+  const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
+  if (pi < 0) {
+    if (w->park->n_full == full0) return 0;              /* (a request that is too big) */
+    park_cnt_note(PARK_CNT_ZONE_ROOM);
+    return -1;
+  }
+  cold_ask(w->park, pi, pel->sview, joined);
+  if (!w->woken) dbreg_cache_note_miss();
+  return 1;
+}
+
+/* worker_attach_try() in the no-fault mode (nf): a page of the tables that is not resident is "not attached here", and the query parks for a store thread's attach (dns_db_store.c worker_attach()) */
+static bool worker_attach_try_nf(const view_snapshot_t *view, const zref_t *pel, int widx, bool nf) {
+  if (nf) (void)store_reader_nofault(true);
+  const bool ok = worker_attach_try(view, pel, widx);
+  if (nf) (void)store_reader_nofault(false);
+  return ok;
 }
 
 
@@ -3276,9 +3323,24 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             route.tsig = route_tsig_done ? &route_tsig : NULL;
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
+            bool nf_off = false;                  /* 0.7: the name could not be handed off: it is looked up waiting for the disk */
           relookup_udp:
             zref_clear(&pel);
-            route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((req_buf[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+            {
+              const bool nf = w->park && !w->woken && !nf_off;      /* (0.7: the first lookup of a query never waits for a page of the store's tables; a query that comes back has waited, and reads them) */
+              if (nf) (void)store_reader_nofault(true);
+              route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((req_buf[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+              if (nf) (void)store_reader_nofault(false);
+            }
+            if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: the name's zone is not known without the disk: a store thread walks it (udp_park_cold()) */
+              const int pc = udp_park_cold(w, route.view, &pel, qname, qtype, ipc_msg, req_buf, (size_t)payload_received);
+              if (pc != 0) {
+                rcu_reader_exit(ctx);
+                return;                               /* parked for the walk of its name, or dropped (overload: counted) */
+              }
+              nf_off = true;
+              goto relookup_udp;
+            }
             uint8_t *res_buf = batch->tx_buffers[w->n_tx] + sizeof(udp_ipc_t);
             const rate_limit_config_t *rrl_cfg = NULL;
             int res_len = 0;
@@ -3316,7 +3378,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                 answered = true;
               } else {
                 if (!w->woken && pel.el && ((req_buf[2] >> 3) & 0x0F) == 0) atomic_fetch_add_explicit(&pel.el->freq, 1, memory_order_relaxed);        /* the zone is asked for (an UPDATE does not count), once per query (a query that comes back after a wake-up or a time-out is not counted again) */
-                if (!w->not_ready && !wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try(route.view, &pel, w->worker_idx)) goto relookup_udp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
+                if (!w->not_ready && !wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, w->worker_idx, !w->woken)) goto relookup_udp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
                 if (!w->not_ready && udp_park(w, route.view, &pel, ipc_msg, req_buf, (size_t)payload_received)) {
                   rcu_reader_exit(ctx);
                   return;                                 /* parked: it is answered when the zone is there, or its time is up */
@@ -3529,7 +3591,7 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
      * and dropped if it is not (udp_one(), the TCP path: w->expired).  SERVFAIL + EDE 14 is for a failure (the fetch or the lookup failed). */
     const bool failed = timed_out && e->end == PARK_END_FAIL;
     const bool lk = e->lookup != 0;
-    const bool late = !timed_out && lk && park_now_ms() >= (e->attach && e->full_ms > e->deadline_ms ? e->full_ms : e->deadline_ms);
+    const bool late = !timed_out && lk && park_now_ms() >= e->deadline_ms;
     if (timed_out && e->end == PARK_END_DROP) {
       park_cnt_note(lk ? PARK_CNT_LK_QUEUE : PARK_CNT_ZONE_QUEUE);
       if (e->kind == PARK_UDP) {
@@ -3557,8 +3619,8 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
       memcpy(req, park_entry_req(e), len);
       w->active_fd = e->fd;
       w->woken = true;
-      w->lookup_woken = e->lookup && !timed_out && !late;          /* (parked for a lookup and woken without its answer: parked again for it) */
-      w->woken_deadline_ms = e->attach && e->full_ms > e->deadline_ms ? e->full_ms : e->deadline_ms;       /* (an attach park: the park-timeout, not the attach deadline) */
+      w->lookup_woken = (e->lookup || e->cold) && !timed_out && !late;      /* (parked for a lookup and woken without its answer: parked again for it; 0.7: a cold name's walk is over: a name that no zone has is looked up as at the first run) */
+      w->woken_deadline_ms = e->deadline_ms;
       w->not_ready = timed_out || late;
       w->expired = expired;
       w->lookup_failed = failed && lk;
@@ -3577,14 +3639,15 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
     } else {
       uint32_t idx = e->ctx_idx, gen = e->ctx_gen;
       int fd = e->fd;
-      const bool lookup_woken = e->lookup;
+      const bool lookup_woken = e->lookup || e->cold;      /* (0.7: as the UDP side) */
+      const bool lookup_failed = e->lookup && failed;
       park_release(t, e);
       tcp_stream_ctx_t *c = (g_tcp_pool && idx < MAX_TCP_CLIENTS) ? &g_tcp_pool[idx] : NULL;
       if (c && c->gen == gen && c->parked) {                /* (the connection is still the one that parked) */
         c->parked = false;
         c->not_ready_now = timed_out || late;
         c->expired = expired;
-        c->lookup_failed = failed && lookup_woken;
+        c->lookup_failed = lookup_failed;
         c->lookup_respark = lookup_woken && !timed_out && !late;
         tcp_resume_start(kq, fd, c);
       }
@@ -3806,6 +3869,7 @@ void *worker_thread_func(void *arg) {
   worker_ctx_t *ctx = (worker_ctx_t *)arg;
   logev_set_thread_sink(qlog_event_sink, ctx);    // batch 14: the event messages of this thread go into its ring
   store_reader_nosleep(true);                     /* 0.7 S3: the zone store is looked at on the query path: a cell that is being written is waited for by a bounded spin, never by a yield or a sleep (the lookup then asks a store thread) */
+  (void)store_reader_nofault_init();           /* 0.7: the cache of the no-fault lookups (dns_store.h store_reader_nofault()): made here, once, never on the query path */
   uint8_t *tcp_res_buf = NULL;
   park_table_t park;                                    /* D1a milestone 2: queries parked for a zone that is not in memory (dns_park.h) */
   memset(&park, 0, sizeof(park));
@@ -4628,9 +4692,50 @@ process_tcp_client: ;
             route.tsig = route_tsig_done ? &route_tsig : NULL;
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
+            bool nf_off = false;                  /* 0.7: as udp_one() */
           relookup_tcp:
             zref_clear(&pel);
-            route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((msg[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+            {
+              const bool nf = park_on && ctx_tcp->park_deadline_ms == 0 && !nf_off;      /* (0.7: as udp_one(): the first lookup never waits for a page of the store's tables) */
+              if (nf) (void)store_reader_nofault(true);
+              route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((msg[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+              if (nf) (void)store_reader_nofault(false);
+            }
+            if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: as udp_park_cold(): the connection is parked by the name and a store thread walks it */
+              char lname[DNS_NAME_TEXT_SIZE];
+              const int64_t pnow = park_now_ms();
+              uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
+              if (route.view && route.view->name && park_timeout_ms != 0 && pel.sview >= 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, route.view->name, lname)) {
+                const bool joined = park_has_wait(&park, route.view->name, lname);
+                if (!joined && !park_cold_admit(&park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
+                  tcp_drop_message(ctx_tcp);
+                  rcu_reader_exit(ctx);
+                  continue;
+                }
+                const uint64_t full0 = park.n_full;
+                const int32_t pi = park_tcp(&park, pnow, (uint32_t)park_timeout_ms, route.view->name, lname, client_fd, cidx, ctx_tcp->gen);
+                if (pi >= 0) {
+                  cold_ask(&park, pi, pel.sview, joined);
+                  dbreg_cache_note_miss();
+                  ctx_tcp->park_deadline_ms = pnow + (int64_t)park_timeout_ms;
+                  ctx_tcp->park_idx = pi;
+                  ctx_tcp->park_gen = park.e[pi].gen;
+                  ctx_tcp->resume_len = msg_len;
+                  ctx_tcp->parked = true;
+                  rcu_reader_exit(ctx);
+                  parked_out = true;
+                  break;
+                }
+                if (park.n_full != full0) {                       /* (no room in the park table: dropped and counted, the connection stays open) */
+                  park_cnt_note(PARK_CNT_ZONE_ROOM);
+                  tcp_drop_message(ctx_tcp);
+                  rcu_reader_exit(ctx);
+                  continue;
+                }
+              }
+              nf_off = true;                                       /* (no hand-off: looked up again, waiting for the disk as before) */
+              goto relookup_tcp;
+            }
             bool not_ready = false, answered = false;
             int res_len = 0;
             const bool lk_failed_tcp = ctx_tcp->lookup_failed;   /* (the state is cleared below, before the answer is built: a failed lookup was counted at its wake-up) */
@@ -4706,14 +4811,14 @@ process_tcp_client: ;
               int64_t pnow = park_now_ms();
               int64_t left = ctx_tcp->park_deadline_ms ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
               if (park_on && !ctx_tcp->not_ready_now && left > 0) {
-                if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try(route.view, &pel, ctx->thread_id)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
+                if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, ctx_tcp->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
                 park_plan_t pp = park_plan(&park, route.view, &pel, ctx_tcp->park_deadline_ms != 0);       /* (as udp_park(): the view that holds the zone, the claim, the attach) */
                 const char *hv = pp.hv, *zname = pp.name;
                 const bool attach = pp.attach;
                 const int gate = pp.gate;
                 uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
                 const uint64_t zfull0 = park.n_full;
-                int32_t pi = park_tcp(&park, pnow, (uint32_t)(attach && left > PARK_ATTACH_DEADLINE_MS ? PARK_ATTACH_DEADLINE_MS : left), hv, zname, client_fd, cidx, ctx_tcp->gen);
+                int32_t pi = park_tcp(&park, pnow, (uint32_t)left, hv, zname, client_fd, cidx, ctx_tcp->gen);
                 if (pi < 0 && gate == FETCH_GATE_TAKEN) park_claim_release(hv, zname);
                 if (pi < 0 && park.n_full != zfull0) {            /* 0.7: no room in the park table: dropped and counted (the connection stays open), not answered "not ready" */
                   park_cnt_note(PARK_CNT_ZONE_ROOM);
@@ -4722,7 +4827,7 @@ process_tcp_client: ;
                   continue;
                 }
                 if (pi >= 0) {
-                  if (attach) park_mark_attach(&park, pi, park_now_ns(), pnow + left);
+                  if (attach) park_mark_attach(&park, pi, park_now_ns());
                   if (pp.ask) park_ask(&park, ctx->thread_id, pi, &pp, &pel);
                   if (ctx_tcp->park_deadline_ms == 0) dbreg_cache_note_miss();
                   ctx_tcp->park_deadline_ms = pnow + left;

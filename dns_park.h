@@ -59,7 +59,7 @@ typedef enum { PARK_UDP = 1, PARK_TCP = 2 } park_kind_t;
  * "not ready" (SERVFAIL + EDE 14) for a failure, and says nothing for the other two (0.7: a cold query that cannot be served is dropped and counted, like a query that RRL drops, never REFUSED or SERVFAIL for a zone the database may have) */
 enum { PARK_END_TIME = 0, PARK_END_FAIL, PARK_END_DROP };
 #define PARK_ASK_DROP 3              /* park_key_t.ask: the queries parked for the key are dropped (park_drop_key()) */
-typedef enum { PARK_PEND_NONE = 0, PARK_PEND_ATTACH_ZID, PARK_PEND_ATTACH_NAME, PARK_PEND_FETCH, PARK_PEND_LOOKUP } park_pend_t;   /* LOOKUP (0.7): the request of the by-name lookup of the entry's name (view, zone = the name) */
+typedef enum { PARK_PEND_NONE = 0, PARK_PEND_ATTACH_ZID, PARK_PEND_ATTACH_NAME, PARK_PEND_FETCH, PARK_PEND_LOOKUP, PARK_PEND_COLD } park_pend_t;   /* LOOKUP (0.7): the request of the by-name lookup of the entry's name (view, zone = the name); COLD (0.7): the hand-off of a name whose lookup met a page of the store that is not in memory (park_cold_ask()) */
 
 typedef struct park_entry {
   uint8_t state;                     /* park_state_t */
@@ -69,10 +69,11 @@ typedef struct park_entry {
   uint16_t udp_len;                  /* UDP: the request length */
   uint16_t wslot;                    /* the slot of the timing wheel the entry is in */
   uint8_t ulinked;                   /* the entry is in the list of the pending requests */
-  uint8_t attach;                    /* 0.7 store S2: parked for an ATTACH from the store (park_mark_attach()): the deadline is the attach deadline, the time to answer is noted */
+  uint8_t attach;                    /* 0.7 store S2: parked for an ATTACH from the store (park_mark_attach()): the time to answer is noted (store.cold.*) */
   uint8_t pend;                      /* park_pend_t: the request for the zone has not been made yet */
   uint8_t end;                       /* PARK_END_*: why the entry is TIMEOUT (set when it becomes that) */
   uint8_t lookup;                    /* 0.7: parked for the by-name lookup of its name (park_mark_lookup()); cleared by the wake or the failure by key (the lookup's answer), kept by park_wake_all() (a wake that says nothing: the query waits again) */
+  uint8_t cold;                      /* 0.7: parked for the walk of its name by a store thread (park_cold_ask()): woken, it runs as the first run of a query does for a name with no zone (the lookup of the first pass), not as one that waited for its zone */
   uint8_t azid;                      /* 0.7 store: the entry waits for the attach of the stored zone `preq` (set by park_entry_attach_zid(); cleared when the wait changes to a fetch): a store thread that cannot name the zone says "zone id X failed" */
   uint32_t gen;                      /* changes every time the entry is given out */
   uint32_t blk;                      /* the payload block: class << 31 | index */
@@ -81,7 +82,6 @@ typedef struct park_entry {
   uint32_t ctx_idx, ctx_gen;         /* TCP: the slot of tcp_stream_ctx_t and its generation: a context is reused for another connection */
   int64_t deadline_ms;               /* CLOCK_MONOTONIC */
   int64_t t_park_ns;                 /* attach parks only: CLOCK_MONOTONIC in ns when the query was parked */
-  int64_t full_ms;                   /* attach parks only: the deadline of the whole park-timeout (CLOCK_MONOTONIC ms); an attach that is still queued at its own deadline is given this one */
   uint64_t key;                      /* park_name_key(view, zone) */
   uint64_t preq;                     /* PARK_PEND_ATTACH_ZID: the zone (store view << 32 | zone id) */
   uint8_t prio;                      /* PARK_PEND_FETCH: the priority to ask with (with PARK_PRIO_CLAIMED when the worker holds the claim) */
@@ -158,8 +158,8 @@ void park_entry_attach_zid(park_entry_t *e, uint16_t sview, uint32_t zid);
  * that is full leaves it pending: park_ask_again()).  Returns how many queries. */
 uint32_t park_ask_fetch_key(park_table_t *t, int widx, uint64_t key, int64_t new_deadline_ms);
 uint32_t park_ask_fetch_zid(park_table_t *t, int widx, uint64_t zidkey, int64_t new_deadline_ms);
-/* the entry idx (just parked) waits for an ATTACH from the store (the worker notes the time it took, dns_store_status.h), with the time in ns now; full_deadline_ms: until when the query may wait at the most (park_expire() extends the attach deadline to it instead of timing the query out: an attach that is queued behind slow reads is not a failure) */
-void park_mark_attach(park_table_t *t, int32_t idx, int64_t now_ns, int64_t full_deadline_ms);
+/* the entry idx (just parked) waits for an ATTACH from the store (the worker notes the time it took, dns_store_status.h), with the time in ns now; its deadline is its park-timeout, as for any parked query */
+void park_mark_attach(park_table_t *t, int32_t idx, int64_t now_ns);
 /* 0.7: the entry idx (just parked) waits for the answer of a by-name lookup (dns_server_core.c, udp_park_lookup()).  The wake or failure by key is that answer (it clears the mark); park_wake_all() (a wake
  * ring that overflowed: the answer may be among the lost wakes, or not) leaves the mark, and the worker that finds it on the woken query parks the query again for the lookup instead of refusing it. */
 void park_mark_lookup(park_table_t *t, int32_t idx);
@@ -336,15 +336,15 @@ void park_bg_fetch(const char *view, const char *zone);
 bool park_fetch_next(park_fetch_req_t *out);
 
 /* ---- 0.7 store: ATTACH requests, from the workers to the store threads (dns_db_store.c) ----
- * A query for a database zone that is out of memory and whose current version the store holds is parked with the attach deadline (200 ms); the worker asks the store threads,
+ * A query for a database zone that is out of memory and whose current version the store holds is parked (its park-timeout); the worker asks the store threads,
  * not the ingest thread (whose 90-100 us per zone would queue the attach behind a fill).  The request is the zone's id in the store (8 bytes: view id, zone id), one per
  * zone however many workers park a query for it (the attach claims, below), in a ring of PARK_ATTACH_RING per worker, so a burst of first touches fills no ring that matters; a full ring
  * leaves the query parked and the request is made again (park_pending_set()), it is never a reason to read a stored zone from the database.  The store threads take requests
  * without a lock (a compare-and-swap on the ring's tail).  The sleep protocol is the fetch thread's: a worker triggers the store threads' kqueue only when one of them may be asleep. */
 #define PARK_ATTACH_IDENT 0x61747463u  /* "attc" */
-#define PARK_ATTACH_DEADLINE_MS 200
 typedef struct {
   bool adopt;                        /* 0.7 fix 7: not a request to attach: the worker attached the zone itself and staged it (db_store_worker_attach()); a store thread registers it (sview and zid name it) */
+  bool cold;                         /* 0.7: the hand-off of a name a worker could not look up without the disk (park_cold_ask()): sview is the view's id in the store, view the view of the park key, zone the name; the store thread walks the name and wakes it */
   bool by_name;                      /* a request that has no zone id (a background attach of a CNAME or glue target, a cell of the store that was being written): the names */
   uint8_t prio;                      /* 2: background (nobody waits: the zone goes first when memory-limit needs room) */
   int16_t worker;                    /* the ring (worker) it came from, -1 for the slots of the other threads */
@@ -358,12 +358,13 @@ bool park_attach_zid(int w, uint16_t sview, uint32_t zid);       /* false: worke
  * every worker that waited has left the claim (park_att_leave(): their queries ended without the zone, park-timeout) or the zone was done by another request; nobody waits for the attach.  A request made
  * without a claim (no room for one), the request of a worker from 15 up (its bit is shared: whether one of its group still waits cannot be told), an adopt and a request by name are never dropped. */
 bool park_attach_claimed(int w, uint16_t sview, uint32_t zid);
-/* The order (0.7).  While the oldest request of a ring is at most PARK_ATT_LIFO_MS old the store threads take the requests in the order they came.  When it is older the store threads are far behind (more
+/* The order (0.7).  While the oldest request of a ring is at most PARK_ATT_BEHIND_MS old the store threads take the requests in the order they came.  When it is older the store threads are far behind (more
  * attaches are asked for than they can make, a flood of random names) and a request taken in order would mostly be answered after its client gave up: the requests that came last are taken first, as their queries have the most time left (a client gives up after about a second,
  * park-timeout is 1.5 s), and one take in PARK_ATT_FIFO_EVERY is still the oldest one, so that a request whose queries keep waiting (a busy zone) is never left behind for good.  Above the line FIFO
  * order answers the queries when their clients have given up already: with a store of 10 million zones of 100 records whose knee was 15k cold queries a second, 20k offered gave 5.5k to 11.6k answers.  Each request carries the time it
  * was made (4 ms units, 14 bits: ages up to 65 s are told right; an older one may be taken for a young one, which changes the order only). */
-#define PARK_ATT_LIFO_MS 400         /* (100 ms was measured to cost 5-9 % of the answers at the knee: a burst that the order of arrival drains in a few hundred ms left its oldest requests behind) */
+#define PARK_ATT_BEHIND_MS 300       /* the one age budget of "the store threads are behind" (0.7): newest-first takes here, and the admission of cold names (park_cold_admit()); 100 ms was measured to cost 5-9 % of the
+                                      * answers at the knee (a burst that the order of arrival drains in a few hundred ms left its oldest requests behind); the 100M gate of 2026-11-29 set 300 */
 #define PARK_ATT_FIFO_EVERY 8
 bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms);   /* the same with the time given (the tests) */
 bool park_attach_next_at(park_attach_req_t *out, int64_t now_ms);
@@ -373,6 +374,25 @@ void park_attach_counts(uint64_t *shed, uint64_t *newest_first, uint64_t *queued
  * then park_attach_adopt() (the same ring, sview with PARK_ATT_ADOPT set: park_attach_next() reports adopt) */
 #define PARK_ATT_ADOPT 0x8000u
 bool park_attach_room(int w);
+/* 0.7: the hand-off of a cold name.  A worker whose lookup of a query's name met a page of the store's tables that is not in memory (store_reader_cold(), zref.cold) parks the query by its name
+ * (the key is the view and the name, as a lookup's) and hands the name to the store threads: the names are kept in the worker's own table of names, one slot per park entry (atomic words under
+ * the slot's counter, allocated once per worker by park_set_worker() and never freed while the process runs), and the request is a word of the worker's attach ring (PARK_ATT_COLD with the
+ * view's id in the store, the entry and 12 bits of the slot's counter).  A store thread takes it as any request (newest first when behind), reads the name (a slot written again since, for another
+ * query of the entry, is that query's name: a request that waits, or, torn, dropped and counted), walks the name with the faults its thread may take, and wakes the name in the worker's ring;
+ * the query runs again (with faults allowed, once: it waited already) on the pages the store thread brought in.
+ *   park_cold_fits(): may this table hand off (view, name)?  park_cold_ask(): the slot of entry idx is written and the request made: 1; 0: the ring is full (the slot holds the name:
+ *   park_cold_push() makes the request again, park_ask_again()) */
+#define PARK_ATT_COLD 0x4000u
+bool park_cold_fits(const park_table_t *t, const char *view, const char *name);
+int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
+bool park_cold_push(park_table_t *t, int32_t idx);
+void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests that were torn and dropped, the cold queries not admitted (park_cold_admit()) */
+/* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most
+ * PARK_ATT_BEHIND_MS old (the budget of the newest-first order, read in the same place).  Above that the store threads are behind (a cold flood: the disk is the ceiling), and a new cold query is dropped at once and counted (store.cold_page.shed_admit), not
+ * parked to be answered too late: the worker stays free for the queries it can answer (warm zones, names with no zone), and the store threads keep answering what they were given in time.  A query
+ * that joins a walk of its name already on the way is not asked about (it costs nothing). */
+bool park_cold_admit(const park_table_t *t);
+bool park_cold_admit_at(const park_table_t *t, int64_t now_ms);     /* (the same with the time given: the tests) */
 bool park_attach_adopt(int w, uint16_t sview, uint32_t zid);
 bool park_attach_request_any(const char *view, const char *zone);   /* from any thread (slots taken by compare-and-swap, as the transfer threads' fetch requests); false: no free slot */
 /* 0.7 WP7b: the same for a zone that nobody waits for (the background attach of a CNAME or glue target): the request carries the priority "background" (2), so that the store thread

@@ -37,6 +37,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#if defined(__FreeBSD__)
+#include <sys/capsicum.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -2241,6 +2244,104 @@ static void test_reader_nosleep(void) {
   store_reader_nosleep(false);
   CHECK_EQ(store_close(s), 0);
   tdir_free(&d);
+}
+
+/* 0.7: the no-fault mode of a query worker (store_reader_nofault()): a page of the tables that is not resident ends the lookup with store_reader_cold(), nothing of it is read; resident pages
+ * are read as before and remembered (the per-thread cache); mincore(2) works in capability mode (the Backend's sandbox) */
+static void test_reader_nofault(void) {
+  printf("[a worker's lookup never waits for a page of the tables that is not resident]\n");
+  tdir_t d;
+  tdir_new(&d, "nofault");
+  store_opts_t o;
+  small_opts(&o);
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { tdir_free(&d); return; }
+  store_view_add(s, "default");
+  for (uint32_t i = 0; i < 10; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+  char nm[160];
+  name_of(4, nm, sizeof(nm));
+  const uint32_t z = find_i(s, 0, 4);
+  CHECK(z != STORE_NONE);
+  uint32_t cand[4];
+  store_zone_t zz;
+  /* the mode is off: as before, nothing is said */
+  CHECK(!store_reader_nofault(false));
+  CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
+  CHECK(!store_reader_cold());
+  /* on, every page resident (just written): the same answers; the pages are looked at with mincore once, then come from the cache */
+  uint64_t m0, c0, n0, m1, c1, n1;
+  store_nofault_counts(&m0, &c0, &n0);
+  CHECK(store_reader_nofault_init());                                    /* (the cache of the thread: a worker makes it at its start) */
+  CHECK(!store_reader_nofault(true));
+  store_read_lock();
+  CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
+  CHECK(store_zid_is(s, z, 0, nm, strlen(nm)));
+  CHECK_EQ(store_zone_get(s, z, &zz), 0);
+  CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
+  CHECK(store_zid_is(s, z, 0, nm, strlen(nm)));
+  store_read_unlock();
+  CHECK(!store_reader_cold());
+  store_nofault_counts(&m1, &c1, &n1);
+  CHECK(m1 > m0);                                                       /* (the first look of each page) */
+  CHECK(c1 > c0);                                                       /* (the second lookup: remembered) */
+  CHECK_EQ(n1, n0);
+  /* every page taken for not resident: the name index gives up at once and says so (the caller, dns_db_store.c dir_find(), answers zref.cold, not "no such zone");
+   * the zone cells are not looked at (0.7 gate: the lookup reads them a few microseconds after the index; checking them cost the warm queries more than their rare fault) */
+  atomic_store(&store_test_cold_pct, 100u);
+  (void)store_reader_nofault(true);
+  store_read_lock();
+  CHECK_EQ(store_find_cand(s, 0, nm, strlen(nm), cand, 4), 0u);
+  store_read_unlock();
+  CHECK(store_reader_cold());
+  (void)store_reader_nofault(true);                                     /* (setting the mode clears the flag) */
+  CHECK(!store_reader_cold());
+  store_read_lock();
+  CHECK(store_zid_is(s, z, 0, nm, strlen(nm)));
+  store_read_unlock();
+  CHECK(!store_reader_cold());
+  (void)store_reader_nofault(true);
+  store_read_lock();
+  CHECK_EQ(store_zone_get(s, z, &zz), 0);
+  store_read_unlock();
+  CHECK(!store_reader_cold());
+  store_nofault_counts(&m1, &c1, &n1);
+  CHECK(n1 >= n0 + 1);
+  /* the mode off again: the same calls read the pages (the faults a thread that may wait takes), the flag is clear */
+  (void)store_reader_nofault(false);
+  CHECK(!store_reader_cold());
+  store_read_lock();
+  CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
+  CHECK(store_zid_is(s, z, 0, nm, strlen(nm)));
+  CHECK_EQ(store_zone_get(s, z, &zz), 0);
+  store_read_unlock();
+  CHECK(!store_reader_cold());
+  atomic_store(&store_test_cold_pct, 0u);
+  CHECK_EQ(store_close(s), 0);
+  tdir_free(&d);
+#if defined(__FreeBSD__)
+  /* mincore(2) in capability mode (the Backend runs in it): allowed, and it tells resident from not resident (a page of an anonymous mapping that was touched, one that was not) */
+  {
+    const size_t pg = (size_t)getpagesize();
+    char *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(m != MAP_FAILED);
+    if (m != MAP_FAILED) {
+      m[0] = 1;                                                         /* (the first page is touched, the second is not) */
+      pid_t p = fork();
+      if (p == 0) {
+        char v[2] = { 0, 0 };
+        if (cap_enter() != 0) _exit(2);
+        if (mincore(m, 2 * pg, v) != 0) _exit(3);
+        _exit((v[0] & 1) && !(v[1] & 1) ? 0 : 4);
+      }
+      int st = -1;
+      CHECK(p > 0 && waitpid(p, &st, 0) == p);
+      CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+      if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) printf("  mincore in capability mode: child status %d (2: cap_enter, 3: mincore failed, 4: wrong residency)\n", st);
+      munmap(m, 2 * pg);
+    }
+  }
+#endif
 }
 
 /* L6: a zone id that a delete frees is not reused while a reader that could have found the zone is still in its read section */
@@ -10542,6 +10643,7 @@ int main(void) {
   if (WANT("vis")) test_visibility();
   if (WANT("reuse")) test_reuse_after_grace();
   if (WANT("nosleep")) test_reader_nosleep();
+  if (WANT("nofault")) test_reader_nofault();
   if (WANT("review")) test_review_fixes();
   if (WANT("growfail")) test_growth_sync_fails();
   if (WANT("cleanck")) { test_clean_checkpoint(); test_clean_then_growth(); }

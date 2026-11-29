@@ -1391,7 +1391,9 @@ static int run_mode(const char *mode) {
         const unsigned dmax = g_real_ops->depth_max(g_real_ops->view_sid("default"));
         CHECK(dmax == 3);                                                    /* c.dsp.test */
         CHECK(find_calls_for(dv, "a.b.c.d.e.f.g.h.a5.test.", &z) == 2 && z.entry && strcmp(z.entry->domain, "a5.test.") == 0);        /* (the 10-label name: nothing is asked above 3 labels; h.a5.test misses, a5.test hits) */
-        CHECK(find_calls_for(dv, "w.x.y.z.nomatch.invalid.", &z) == 4 && !zref_present(&z));          /* (3 labels and fewer: 3 suffixes + the root zone, not 7 probes) */
+        const unsigned dmin = g_real_ops->depth_min(g_real_ops->view_sid("default"));
+        CHECK(dmin == 2);                                                    /* (0.7: the stored zones of this view have 2 labels and more: a5.test, dsp.test) */
+        CHECK(find_calls_for(dv, "w.x.y.z.nomatch.invalid.", &z) == 2 && !zref_present(&z));          /* (3 labels and fewer, 2 and more: z.nomatch.invalid, nomatch.invalid; not "invalid" nor the root, which no stored zone is) */
         CHECK(find_calls_for(dv, "www.c.dsp.test.", &z) == 1 && z.entry);
         atomic_store(&g_dbdir, g_real_ops);
         release_zone_snapshot(sn);

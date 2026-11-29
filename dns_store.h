@@ -493,6 +493,14 @@ bool     store_zid_is(const store_t *s, uint32_t zid, uint16_t view, const char 
  * not mind sleeping) rather than treating the zone as absent or damaged. */
 bool     store_reader_nosleep(bool on);          /* the mode before the call */
 bool     store_reader_busy_take(void);
+/* 0.7: a query worker turns this on around its first lookup of a query (dns_server_core.c): the readers of the tables (the ix slots of store_find_cand(), the zt / zc cells of
+ * store_zid_is() and store_zone_get(), a long name in nx) read no page that is not in memory (mincore(2)); a lookup that would have waited for the disk gives up, and
+ * store_reader_cold() says so until the mode is set again (each call clears it).  The answer of such a lookup is "not known without the disk": the worker hands the name to a
+ * store thread and parks the query, it never treats the name as having no zone. */
+bool     store_reader_nofault(bool on);          /* the mode before the call */
+bool     store_reader_nofault_init(void);        /* the thread's cache of pages found resident (ST_NF_CACHE x 8 bytes, 128 KiB), made once at a worker's start, never on the query path; without it every page is looked at */
+bool     store_reader_cold(void);
+void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* pages looked at with mincore, found in the per-thread cache, found not resident */
 /* zid by (source, domain id, view) from the source index, or STORE_NONE */
 uint32_t store_find_source(const store_t *s, uint16_t source, int64_t domain_id, uint16_t view);
 /* zt + zc fields of a zone.  0, -ENOENT (free / out of range), -EBADMSG (CRC of the record wrong: a damaged zone; a
@@ -515,6 +523,7 @@ unsigned store_name_labels(const char *name, size_t len);
  * zones (0 = none): the suffix walk of the query path starts there. */
 uint64_t store_view_depth_count(const store_t *s, uint16_t view, unsigned labels);
 unsigned store_view_depth_max(const store_t *s, uint16_t view);
+unsigned store_view_depth_min(const store_t *s, uint16_t view);   /* 0.7: the fewest labels a stored zone of the view has; 64: none */
 
 /* ---- writer (one thread; every call takes the writer mutex) ---- */
 /* Insert or replace the zone (view, name) with a STORED image: append the record to the open segment, then one journal record
@@ -712,6 +721,7 @@ extern void (*_Atomic store_test_prewrite_hook)(store_t *s);
 extern _Atomic bool store_test_no_flusher;
 /* the record size the stores opened while this is set align their images to (0.7 attach-align): 0 = by the file system (ZFS in COPY mode), UINT32_MAX = no alignment */
 extern _Atomic uint32_t store_test_align_rs;
+extern _Atomic uint32_t store_test_cold_pct;    /* 0.7 tests: the share (percent) of the pages a no-fault lookup takes for not resident (store_reader_nofault()) */
 /* COPY mode reads a record into the image's buffer directly, not through the reading thread's buffer (0.7, store_image_read()) */
 extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST

@@ -4039,10 +4039,11 @@ for a stored zone whose image is in the page cache does not wait for them at all
 they attach (a flood of random names, a small \fBmemory\-limit\fR), the answers
 stay near what they attach instead of falling: a request whose queries have all
 ended at \fBpark\-timeout\fR is dropped unread, and while the oldest request
-waits more than 400 ms the newest are taken first (one take in eight the
-oldest), so that the answers go to clients that still wait (0.7; \fBkarictl
-store\fR \fBstore.attach.shed\fR, \fB.newest_first\fR). One more thread writes
-the zones to the store.
+waits more than 300 ms the newest are taken first (the budget at which a new
+cold name is no longer handed off either) (one take in eight the oldest), so
+that the answers go to clients that still wait (0.7; \fBkarictl store\fR
+\fBstore.attach.shed\fR, \fB.newest_first\fR). One more thread writes the zones
+to the store.
 .TP 8
 \fBstore\-align <yes|no>;\fR
 \fIDefault:\fR \fByes\fR
@@ -5551,15 +5552,14 @@ workers that asked are woken. A full ring never sends a stored zone to the
 database: the query stays parked and the worker asks again until the ring has
 room, and the stored zone is not read from the loader for a query (\fBfetch
 issued\fR stays 0 for it, whatever the load; a burst of first queries for zones
-that are all stored is answered from the store). The attach is given 200 ms; a
-query whose attach is still queued then goes on waiting for the rest of its
-\fBpark\-timeout\fR and is not dropped earlier. The query path never sleeps for
-the store: a worker that finds a table cell of the store being written spins a
-few hundred times and then parks the query for a store thread, which looks
-again. The answer is the one the zone read from the database gives, byte for
-byte. A record that is missing or damaged (checksum, structure) falls back to
-the read from the database (a zone the store knows without an image, "known", is
-read from the database): the queries that wait for it are given the
+that are all stored is answered from the store). A query whose attach is queued
+waits for it its \fBpark\-timeout\fR, as any parked query. The query path never
+sleeps for the store: a worker that finds a table cell of the store being
+written spins a few hundred times and then parks the query for a store thread,
+which looks again. The answer is the one the zone read from the database gives,
+byte for byte. A record that is missing or damaged (checksum, structure) falls
+back to the read from the database (a zone the store knows without an image,
+"known", is read from the database): the queries that wait for it are given the
 \fBpark\-timeout\fR again, a damaged record is logged (\fB[Store] the record of
 zone ... cannot be used\fR) and set back to "known", and the next install writes
 it again. Taking a zone out of memory (\fBmemory\-limit\fR) is what it always
@@ -5978,43 +5978,73 @@ database's data (the ARC still grew to 8.7 GB), and every attach then reads from
 the disk: the attaches took 3 to 4 times longer, about twice as many reads of
 cold zones timed out as with the cap, the fill was 5 to 7 % slower and the loss
 stayed near the uncapped figures (8.7 / 12.5 / 7.4 %). A small store (most
-hosts) needs no cap. \fBScrub.\fR Every \fBstore\-scrub\-interval\fR the store
-reads every record, at 16 MiB a second at the most: the table record (its CRC),
-the way the name and source indexes lead to the zone, and for a stored zone the
-whole image: its checksum and the structure check that is made at every
-attach. A zone whose image is bad becomes known without an image and is read
-from the database again (the log says which zone; \fBstore.scrub.bad_images\fR);
-the cleaner does the same for a record that fails its checksum when it is to be
-copied. A zone that is in memory with that image (the store is in MAP mode: the
-zone serves the mapped pages) is taken out of memory too, even when it is
-pinned, so that it is read again and does not go on serving damaged pages (when
-a reader or a transfer holds it, the store tries again at the next tick). A
-table record that is damaged or an index entry that does not lead to its zone is
-repaired at the end of the pass: the indexes are built again from the zone
-table, and a record that cannot be read is dropped and comes again with the next
-pass of the loader. \fBkarictl store scrub start\fR starts a pass now, \fBstore
-scrub stop\fR ends it. \fBError ring.\fR \fBerr.ring\fR (14 MB, sparse until
-used) keeps the last 65,536 texts of zones that were refused or failed (which
-zone id, which version, when, why), written in place and wrapped; it is not
-journaled and holds no heap (\fBstore.errors.total\fR). The server keeps the
-last 512 texts in memory as well (\fBzonestatus\fR asks the memory first, then
-the file): a rejected zone of the store has no registry element, so after a text
-is pushed out of memory, or after a restart, the file still has it, by zone
-id. A text is forgotten when a version of the zone is registered. A zone id is
-reused after a delete, so a text is only shown for a zone whose record is still
-the one it was made for. The NOTIFY that is due for a zone is a flag of its
-record (\fBNOTIFY_DUE\fR, journaled, so a NOTIFY that was due at a crash is due
-after the restart). \fBWhat a zone in memory costs.\fR A zone that is attached
-takes one slot of 256 octets of the pool of zone entries (a light entry: name,
-serial and timers, the zone's version, the settings, counters; what a zone
-seldom needs, such as transfer state, an IXFR ring or the full per-zone
-statistics, is made when it is first needed) plus its image: measured, about 739
-octets of heap for a small attached zone in \fBmap\fR mode (the image is a
-pointer into the mapped segment, and counted by \fBmemory\-limit\fR) and about
-1,251 octets in \fBcopy\fR mode (the image is a copy). \fBkarictl dbstatus\fR
-has the line \fBzone entries:\fR (slots in use, slabs and their size, the octets
-of a slot, the zones that left memory and kept their counters, the rejection
-texts in memory) and \fBkarictl store\fR the same as \fBstore.entries.*\fR,
+hosts) needs no cap. \fBThe workers never wait for a page of the tables
+(0.7).\fR The tables of the store (the name index, the zone cells, the long
+names) are mapped files; with a store that is larger than memory a lookup of a
+name that was not asked for lately reads pages of them that are not in memory,
+and a worker that reads such a page waits for the disk. On the build host (16
+GB, ZFS on a SATA SSD, 100 million zones of 10 records, \fBmemory\-limit 2G\fR)
+the four workers spent 88 % of their time in those waits at 20,000 queries a
+second for random names: 6,900 a second were answered, and above that the
+queries waited past their clients' time-out (0.8 % answered at 50,000). A
+worker's first lookup of a query therefore looks at each page of the name index
+before it reads it (\fBmincore(2)\fR, about 0.1 \[u00B5]s, allowed in the
+sandbox; each worker remembers 16,384 pages it found resident, 128 KiB a worker,
+for about a second; the zone cells that follow in the same lookup are read
+without a look, a fault there is rare). When a page is not in memory the worker
+parks the query and hands the name to a store thread, which looks the name up,
+takes the waits on its own thread (\fBstore\-threads\fR of them read at once)
+and attaches the zone it finds, then wakes the query, which is answered from
+it. The worker goes on with the next query meanwhile. Above what the disk gives
+(a flood of cold names) a new cold query is not handed off but dropped at once
+and counted (\fBstore.cold_page.shed_admit\fR) while the oldest request of the
+worker's queue to the store threads is more than 300 ms old: the store threads
+keep answering in time what they were given, and the workers stay free for the
+warm zones and the names that no zone has. The lookups inside an answer (a CNAME
+into another zone, glue) read the tables as before. Measured on the same host
+with this: 9,350 queries a second for random names answered in time at 20,000
+(6,900 before) and 1,730 at 50,000 (405), every query right after a first fill
+answered in time at 2,000 a second (18.8 % before), a warm load of 200,000 a
+second answered at 99.4 % during a cold flood of 20,000 (84.9 % before), and a
+warm load of 400,000 a second as fast as before (p50 0.12 ms, p99 0.23
+ms). Counters: \fBstore.cold_page.*\fR (\fBkarictl store \-k\fR). \fBScrub.\fR
+Every \fBstore\-scrub\-interval\fR the store reads every record, at 16 MiB a
+second at the most: the table record (its CRC), the way the name and source
+indexes lead to the zone, and for a stored zone the whole image: its checksum
+and the structure check that is made at every attach. A zone whose image is bad
+becomes known without an image and is read from the database again (the log says
+which zone; \fBstore.scrub.bad_images\fR); the cleaner does the same for a
+record that fails its checksum when it is to be copied. A zone that is in memory
+with that image (the store is in MAP mode: the zone serves the mapped pages) is
+taken out of memory too, even when it is pinned, so that it is read again and
+does not go on serving damaged pages (when a reader or a transfer holds it, the
+store tries again at the next tick). A table record that is damaged or an index
+entry that does not lead to its zone is repaired at the end of the pass: the
+indexes are built again from the zone table, and a record that cannot be read is
+dropped and comes again with the next pass of the loader. \fBkarictl store scrub
+start\fR starts a pass now, \fBstore scrub stop\fR ends it. \fBError ring.\fR
+\fBerr.ring\fR (14 MB, sparse until used) keeps the last 65,536 texts of zones
+that were refused or failed (which zone id, which version, when, why), written
+in place and wrapped; it is not journaled and holds no heap
+(\fBstore.errors.total\fR). The server keeps the last 512 texts in memory as
+well (\fBzonestatus\fR asks the memory first, then the file): a rejected zone of
+the store has no registry element, so after a text is pushed out of memory, or
+after a restart, the file still has it, by zone id. A text is forgotten when a
+version of the zone is registered. A zone id is reused after a delete, so a text
+is only shown for a zone whose record is still the one it was made for. The
+NOTIFY that is due for a zone is a flag of its record (\fBNOTIFY_DUE\fR,
+journaled, so a NOTIFY that was due at a crash is due after the
+restart). \fBWhat a zone in memory costs.\fR A zone that is attached takes one
+slot of 256 octets of the pool of zone entries (a light entry: name, serial and
+timers, the zone's version, the settings, counters; what a zone seldom needs,
+such as transfer state, an IXFR ring or the full per-zone statistics, is made
+when it is first needed) plus its image: measured, about 739 octets of heap for
+a small attached zone in \fBmap\fR mode (the image is a pointer into the mapped
+segment, and counted by \fBmemory\-limit\fR) and about 1,251 octets in
+\fBcopy\fR mode (the image is a copy). \fBkarictl dbstatus\fR has the line
+\fBzone entries:\fR (slots in use, slabs and their size, the octets of a slot,
+the zones that left memory and kept their counters, the rejection texts in
+memory) and \fBkarictl store\fR the same as \fBstore.entries.*\fR,
 \fBstore.fold.*\fR and \fBstore.errors.memory_*\fR. The statistics of a zone are
 counted \fBsince it was attached\fR (32-bit counters: queries, the answers by
 RCODE, TCP, DO); when a zone is taken out of memory its counters are added to

@@ -40,6 +40,14 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   (RAM - 1 GiB) pushes them out during a first fill and queries are lost. On a 16 GB host with 100M zones, an ARC
   capped at 4 GiB lost 5.3 % of the known-zone queries during the fill against 11.3 % uncapped (no swap against
   ~60 MB). `primarycache=metadata` on the store's dataset is no substitute (slower attaches, the loss stays).
+- **A query worker never waits for the disk on the store's tables** (docs/karidns.md "The workers never wait for
+  a page of the tables"). With a store larger than memory, a lookup of a cold name read pages of the name index and
+  the zone cells that were not in memory, and the worker waited for each: at 100M zones on the build host the four
+  workers were the whole ceiling of the queries for random names (6.9k a second at 20k offered, 0.8 % answered at
+  50k). The worker now checks the pages (`mincore`) and hands such a name to a store thread, parks the query and goes
+  on; new counters `store.cold_page.*`. Above what the disk
+  gives a new cold query is dropped at once rather than queued (`store.cold_page.shed_admit`: the oldest request to
+  the store threads waits more than 300 ms); each worker keeps 128 KiB of pages it found resident.
 - **`fetch-rate` defaults to unlimited** (was 200 zones/s) and database zones are answered, not refused (#184).
   A query beyond `fetch-concurrency` or a configured rate waits (parked) instead of being shed. Under overload a
   query for a database zone is dropped and counted, not answered REFUSED or SERVFAIL (#194, #195).

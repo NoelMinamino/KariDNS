@@ -793,6 +793,7 @@ void (*_Atomic store_test_commit_hook)(int step);
 void (*_Atomic store_test_prewrite_hook)(store_t *s);
 _Atomic bool store_test_no_flusher;
 _Atomic uint32_t store_test_align_rs;
+_Atomic uint32_t store_test_cold_pct;           /* 0.7: tests (test_store.c; karidns-evict's KARIDNS_TEST_COLD_PCT): the share of the pages a no-fault lookup looks at that are taken for not resident */
 static void st_hook(void (*_Atomic *h)(int), int step) {
   void (*f)(int) = atomic_load_explicit(h, memory_order_acquire);
   if (f) f(step);
@@ -1115,6 +1116,79 @@ bool store_reader_busy_take(void) {
   bool b = t_st_busy;
   t_st_busy = false;
   return b;
+}
+
+/* 0.7 cold lookups (planning: the cold overload at 100M zones): a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
+ * workers that do that synchronously were the whole ceiling of the cold queries (measured on pc31, 100M zones: 88 % of the workers' time in faults on the tables at 20k cold queries a second,
+ * 6.9k answered).  With store_reader_nofault(true) the readers below look at every page of the tables before they read it (mincore(2): allowed in capability mode, no I/O) and give up on one
+ * that is not resident: the lookup ends with "would wait for the disk" (store_reader_cold()), and the worker hands the name to a store thread instead of waiting (dns_server_core.c).  A page
+ * that leaves memory between the look and the read costs one fault, as before.  The pages found resident lately are remembered per thread (ST_NF_CACHE pages, for ST_NF_EPOCH_SHIFT: up to
+ * about 256 ms), so the ix pages of the busy zones of a warm load do not cost a system call per query.  Other threads (store, ingest, transfer, control) never set the mode and read as before. */
+#define ST_NF_PAGE_SHIFT 12u              /* (4 KiB: the base page; mincore() takes any address of a page) */
+#define ST_NF_CACHE 16384u                /* the pages one thread remembers: 128 KiB of thread-local storage, touched by a query worker only (0.7 gate: a 1M-zone warm load at 400k a second) */
+#define ST_NF_EPOCH_SHIFT 9u              /* the age a remembered page is trusted for: one or two periods of 512 ms (a warm name comes back within a second or two) */
+static _Thread_local bool t_st_nofault;   /* store_reader_nofault() */
+static _Thread_local bool t_st_cold;      /* a lookup of this thread met a page of the tables that is not resident (store_reader_cold()) */
+static _Thread_local uint64_t t_st_nf_epoch;
+static _Thread_local uint64_t *t_st_nf_cache;   /* page number << 12 | epoch (12 bits) of a page found resident: ST_NF_CACHE words, made once by store_reader_nofault_init() (a query worker at its start; a static thread-local array would be zeroed in every thread of the process) */
+#define ST_NF_CACHES 256u                 /* (the caches stay reachable here for the life of the process: a worker's thread-local pointer is gone when its thread ends, LeakSanitizer would call that a leak) */
+static uint64_t *_Atomic g_st_nf_caches[ST_NF_CACHES];
+static _Atomic uint32_t g_st_nf_ncaches;
+bool store_reader_nofault_init(void) {
+  if (t_st_nf_cache) return true;
+  const uint32_t i = atomic_fetch_add_explicit(&g_st_nf_ncaches, 1, memory_order_relaxed);
+  if (i >= ST_NF_CACHES) return false;                     /* (more threads than that: the rest look at every page) */
+  t_st_nf_cache = calloc(ST_NF_CACHE, sizeof(*t_st_nf_cache));
+  atomic_store_explicit(&g_st_nf_caches[i], t_st_nf_cache, memory_order_relaxed);
+  return t_st_nf_cache != NULL;
+}
+static _Atomic uint64_t g_st_nf_mincore, g_st_nf_cached, g_st_nf_cold;
+static _Thread_local bool t_st_nf_epoch_set;   /* the epoch is read at the first page this mode looks at (a query whose lookup asks the store nothing reads no clock) */
+bool store_reader_nofault(bool on) {
+  bool was = t_st_nofault;
+  t_st_nofault = on;
+  t_st_cold = false;
+  t_st_nf_epoch_set = false;
+  return was;
+}
+bool store_reader_cold(void) { return t_st_cold; }
+void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold) {
+  *mincore_calls = atomic_load_explicit(&g_st_nf_mincore, memory_order_relaxed);
+  *cached = atomic_load_explicit(&g_st_nf_cached, memory_order_relaxed);
+  *cold = atomic_load_explicit(&g_st_nf_cold, memory_order_relaxed);
+}
+static bool st_page_resident(uintptr_t pg) {
+  const uint32_t tpct = atomic_load_explicit(&store_test_cold_pct, memory_order_relaxed);
+  if (__builtin_expect(tpct != 0, 0)) {                          /* (tests: a page is "not resident" this often, remembered or not; one taken for resident is not remembered, so the next look draws again) */
+    static _Thread_local uint64_t x = 0x9E3779B97F4A7C15ull;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    return x % 100u >= tpct;
+  }
+  if (!t_st_nf_epoch_set) {
+    t_st_nf_epoch = (st_now_us() / 1000u) >> ST_NF_EPOCH_SHIFT;
+    t_st_nf_epoch_set = true;
+  }
+  const uint64_t e = t_st_nf_epoch & 0xFFFu;
+  uint64_t *c = t_st_nf_cache ? &t_st_nf_cache[(pg ^ (pg >> 10)) & (ST_NF_CACHE - 1u)] : NULL;      /* (no cache: a thread that did not call store_reader_nofault_init()) */
+  if (c && (*c >> 12) == (uint64_t)pg && ((e - (*c & 0xFFFu)) & 0xFFFu) <= 1u) {
+    atomic_fetch_add_explicit(&g_st_nf_cached, 1, memory_order_relaxed);
+    return true;
+  }
+  char v = 0;
+  atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
+  if (mincore((void *)(pg << ST_NF_PAGE_SHIFT), (size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) return true;   /* (an address mincore cannot tell about: read as before) */
+  if (!(v & 1)) return false;                                  /* (MINCORE_INCORE; Linux has no name for it) */
+  if (c) *c = ((uint64_t)pg << 12) | e;
+  return true;
+}
+/* may this thread read [p, p + len) of a table now?  Always, outside the no-fault mode; in it, only when every page of it is resident (len spans at most two pages: a cell, a slot, a name) */
+static inline bool st_nf_ok(const void *p, size_t len) {
+  if (__builtin_expect(!t_st_nofault, 1)) return true;
+  const uintptr_t a = (uintptr_t)p >> ST_NF_PAGE_SHIFT, b = ((uintptr_t)p + (len ? len - 1 : 0)) >> ST_NF_PAGE_SHIFT;
+  if (st_page_resident(a) && (b == a || st_page_resident(b))) return true;
+  t_st_cold = true;
+  atomic_fetch_add_explicit(&g_st_nf_cold, 1, memory_order_relaxed);
+  return false;
 }
 static bool seq_wait(seqwait_t *w) {
   if (t_st_nosleep) {                     /* a query worker never yields or sleeps here: a bounded spin, then "not now" (the caller falls back to the slow path) */
@@ -7922,6 +7996,7 @@ unsigned store_find_cand(const store_t *s, uint16_t view, const char *fname, siz
   uint64_t n = g->nslots, pos = st_pos(h, n);
   unsigned got = 0;
   for (uint64_t i = 0; i < n && got < max; i++) {
+    if (!st_nf_ok(&g->slots[pos], sizeof(g->slots[pos]))) return 0;      /* (0.7: no-fault mode: the caller sees store_reader_cold(), not "no zone") */
     uint64_t v = atomic_load_explicit(&g->slots[pos], memory_order_acquire);
     if (v == 0) break;
     uint32_t z = (uint32_t)v;
@@ -7965,7 +8040,8 @@ static void zone_fill(const store_t *s, uint32_t z, const zt_t *t, const zc_t *c
 }
 
 int store_zone_get(const store_t *s, uint32_t zid, store_zone_t *out) {
-  if ((uint64_t)zid >= st_zt_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) return -ENOENT;
+  if ((uint64_t)zid >= st_zt_cap(s)) return -ENOENT;
+  if (zt_state_fast(s, zid) == STORE_STATE_FREE) return -ENOENT;
   for (int tries = 0;; tries++) {
     r64_t rt, rc;
     uint32_t seq = 0;
@@ -8326,6 +8402,13 @@ unsigned store_view_depth_max(const store_t *s, uint16_t view) {
   for (unsigned d = 63; d > 0; d--)
     if (VG(s, V_DEPTH(view, d))) return d;
   return 0;
+}
+/* 0.7: the fewest labels a stored zone of the view has (0: the root); 64: the view has no stored zone */
+unsigned store_view_depth_min(const store_t *s, uint16_t view) {
+  if (view >= ST_MAXV) return 64;
+  for (unsigned d = 0; d < 64; d++)
+    if (VG(s, V_DEPTH(view, d))) return d;
+  return 64;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
