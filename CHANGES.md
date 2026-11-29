@@ -317,6 +317,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   DNSKEY or DS from a transfer is refused too (it was kept as octets). A third HINFO string is a syntax error (it was dropped), and so is a tinydns `_` line whose
   SHA-1 / SHA-256 fingerprint has another size. New `karicheck` code
   `zone.tlsa.data-length`.
+- **A TXT with RDLENGTH 0 from a transfer or an UPDATE is refused** (#338): it is not TXT RDATA (RFC 1035 §3.3.14: one or
+  more strings). The transfer is rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND; before, the record
+  was dropped and the rest applied.
 - **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of
