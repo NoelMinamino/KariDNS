@@ -27,22 +27,35 @@
 #define SPIN_CPU_RELAX() atomic_signal_fence(memory_order_seq_cst)
 #endif
 
-/* (one function with the wait inside it: a lock that a test never finds taken leaves no function of its own unexecuted) */
+/* One round of the wait (n: the rounds so far, nap_ns: the next nap; both start at 0 and SPIN_NAP_NS).  A macro, not a function: a wait that a test never meets leaves no
+ * function unexecuted (function coverage).  The added delay once the awaited thread is done is at most one nap (SPIN_NAP_MAX_NS doubled once: about 1.3 ms), and only after the
+ * pause and the yield rounds.  nanosleep(2) is allowed in capability mode (Capsicum: it names no global namespace), and the Backend uses it already (seq_wait(), attach_thread()). */
+#define SPIN_BACKOFF(n, nap_ns) \
+  do { \
+    if ((n) < SPIN_PAUSES) SPIN_CPU_RELAX(); \
+    else if ((n) < SPIN_PAUSES + SPIN_YIELDS) sched_yield(); \
+    else { \
+      const struct timespec spin_nap_ = { 0, (nap_ns) }; \
+      nanosleep(&spin_nap_, NULL); \
+      if ((nap_ns) < SPIN_NAP_MAX_NS) (nap_ns) *= 2; \
+    } \
+    (n)++; \
+  } while (0)
+
+/* Wait while `cond` holds, for another thread that may not be running (a post in progress, a thread that starts): the same back-off */
+#define SPIN_WAIT_WHILE(cond) \
+  do { \
+    unsigned spin_n_ = 0; \
+    long spin_ns_ = SPIN_NAP_NS; \
+    while (cond) SPIN_BACKOFF(spin_n_, spin_ns_); \
+  } while (0)
+
 static inline void spin_lock(_Atomic bool *l) {
   if (__builtin_expect(!atomic_exchange_explicit(l, true, memory_order_acquire), 1)) return;
   unsigned n = 0;
   long nap_ns = SPIN_NAP_NS;
   do {
-    while (atomic_load_explicit(l, memory_order_relaxed)) {      /* (read only while it is held: the line stays shared) */
-      if (n < SPIN_PAUSES) SPIN_CPU_RELAX();
-      else if (n < SPIN_PAUSES + SPIN_YIELDS) sched_yield();
-      else {
-        const struct timespec nap = { 0, nap_ns };
-        nanosleep(&nap, NULL);
-        if (nap_ns < SPIN_NAP_MAX_NS) nap_ns *= 2;
-      }
-      n++;
-    }
+    while (atomic_load_explicit(l, memory_order_relaxed)) SPIN_BACKOFF(n, nap_ns);      /* (read only while it is held: the line stays shared) */
   } while (atomic_exchange_explicit(l, true, memory_order_acquire));
 }
 

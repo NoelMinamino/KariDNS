@@ -5,6 +5,7 @@
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_siphash.h"
+#include "dns_spin.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <ctype.h>
@@ -4011,8 +4012,7 @@ worker_startup_failed:
 worker_startup_success:;
   // 特権分離(setuid/setgid/Capsicum)が完了するまで、
   // イベントループ(=信頼できないネットワーク入力の処理)を開始しない。
-  while (!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire))
-    sched_yield();
+  SPIN_WAIT_WHILE(!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire));      /* (main() may wait for a CPU: back off to naps, dns_spin.h) */
   while (db_ingest_hold_queries())                       // database { warm-before-serve }: the sockets stay unread (the kernel queues what comes) until the hot list is read or the time is up
     usleep(1000);
   if (getppid() != parent_pid)
@@ -10155,8 +10155,7 @@ int main(int argc, char **argv) {
       backend_exit(EXIT_FAILURE);
   }
 
-  while (atomic_load(&g_bound_workers) < num_workers)
-    sched_yield();
+  SPIN_WAIT_WHILE(atomic_load(&g_bound_workers) < num_workers);      /* (the workers that start need the CPUs: back off to naps, dns_spin.h) */
 
   // TCPリスニングソケットの bind() に失敗したワーカーがあれば起動を中止する
   // (UDP側の open_router_udp_sockets() と同じく fail-closed)。
