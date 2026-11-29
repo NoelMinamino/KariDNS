@@ -68,7 +68,7 @@ struct db_conn {
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
-    sqlite3_stmt *st_in[6][7];  /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys) x size class (2 << i ids), kept */
+    sqlite3_stmt *st_in[7][7];  /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
     db_mgroup_t mg;             /* the manifest row being assembled */
     bool has_domain_views;
@@ -920,6 +920,7 @@ static int sq_scan_records_range(db_conn_t *c, int64_t lo, int64_t hi, db_record
     return rec_loop(c, st, cb, ud);
 }
 
+static int dv_loop(db_conn_t *c, sqlite3_stmt *st, db_domain_view_cb cb, void *ud);
 static int sq_scan_domain_views(db_conn_t *c, const int64_t *domain_id, db_domain_view_cb cb, void *ud) {
     if (!c->has_domain_views) {
         set_err(c, "karidns_domain_views does not exist in this database");
@@ -932,6 +933,12 @@ static int sq_scan_domain_views(db_conn_t *c, const int64_t *domain_id, db_domai
     sqlite3_stmt *st = *slot;
     rearm(st);
     if (domain_id) bi64(c, st, 1, *domain_id);
+    return dv_loop(c, st, cb, ud);
+}
+
+/* the rows of a karidns_domain_views statement (domain_id, view_name) to cb; the statement is put back to the start.  scan_domain_views, scan_domain_views_in */
+static int dv_loop(db_conn_t *c, sqlite3_stmt *st, db_domain_view_cb cb, void *ud) {
+    int ret = 0;
     for (;;) {
         int rc = bstep(c, st);
         if (rc == SQLITE_DONE) break;
@@ -1501,7 +1508,8 @@ static int sq_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
  * has an IN list; its text depends on how many ids there are, so there is one kept statement for each table and size class (2, 4, ... 128 = DB_IN_MAX ids; parsed at
  * the first use of the class); the placeholders a call does not need are bound NULL, which is equal to no id.  Where a one-zone statement is a few microseconds,
  * a fetch of 64 zones asks the database seven times instead of about 450. */
-enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_KINDS };
+enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_KINDS };
+_Static_assert(IN_KINDS == sizeof(((db_conn_t *)0)->st_in) / sizeof(((db_conn_t *)0)->st_in[0]), "st_in has a row for every kind");
 
 static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t n, int *err) {
     *err = 0;
@@ -1526,6 +1534,7 @@ static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t 
                         "WHERE r.domain_id IN (", "", ") ORDER BY r.domain_id, t.record_id" },
             [IN_XG] = { "SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs WHERE domain_id IN (", "", ") ORDER BY domain_id, rowid" },
             [IN_KEY] = { "SELECT DISTINCT domain_id FROM cryptokeys WHERE domain_id IN (", "", ") ORDER BY domain_id" },
+            [IN_DV] = { "SELECT domain_id, view_name FROM karidns_domain_views WHERE domain_id IN (", "", ") ORDER BY domain_id" },
         };
         char sql[1600];
         size_t o = (size_t)snprintf(sql, sizeof(sql), "%s", k_in[kind].head);
@@ -1558,6 +1567,18 @@ static int sq_zones_with_keys_in(db_conn_t *c, const int64_t *ids, size_t n, db_
     int err;
     sqlite3_stmt *st = in_stmt(c, IN_KEY, ids, n, &err);
     return st ? keys_loop(c, st, cb, ud) : err;
+}
+
+/* 0.7: the mapping of the zones of a fetch batch, one statement instead of one per zone (dns_db_driver.h).  The rows are read one at a time, as for
+ * scan_domain_views: no result is held, so the names are not cut. */
+static int sq_scan_domain_views_in(db_conn_t *c, const int64_t *ids, size_t n, db_domain_view_cb cb, void *ud) {
+    if (!c->has_domain_views) {
+        set_err(c, "karidns_domain_views does not exist in this database");
+        return DB_ERR_UNAVAILABLE;
+    }
+    int err;
+    sqlite3_stmt *st = in_stmt(c, IN_DV, ids, n, &err);
+    return st ? dv_loop(c, st, cb, ud) : err;
 }
 
 static int sq_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_ext_sink_t *sink) {
@@ -2148,7 +2169,7 @@ const db_driver_t db_driver_sqlite3 = {
     .scan_records = sq_scan_records, .scan_metadata = sq_scan_metadata, .zones_with_keys = sq_zones_with_keys,
     .changes_since = sq_changes_since, .wait_fd = sq_wait_fd, .drain_notifications = sq_drain_notifications,
     .report_status = sq_report_status, .changes_max = sq_changes_max, .scan_records_range = sq_scan_records_range,
-    .scan_domain_views = sq_scan_domain_views, .scan_profiles = sq_scan_profiles, .scan_ext = sq_scan_ext,
+    .scan_domain_views = sq_scan_domain_views, .scan_domain_views_in = sq_scan_domain_views_in, .scan_profiles = sq_scan_profiles, .scan_ext = sq_scan_ext,
     .poll_version = sq_poll_version,
     .changes_unsettled = false,          /* the cursor is the highest seq */
     /* B11 reload requests: PostgreSQL only (watch_requests, requests_max, reload_requests are NULL) */

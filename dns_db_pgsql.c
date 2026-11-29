@@ -1296,6 +1296,31 @@ static int pg_scan_records_in(db_conn_t *c, const int64_t *ids, size_t n, db_rec
     return pg_scan(c, "scan_records", REC_COLS "WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id, id", 1, pv, rl_row, &l);
 }
 
+/* 0.7: the mapping of a fetch batch in one statement (dns_db_driver.h).  left() bounds every cell the cursor hands over (DB_VIEWS_IN_NAME_MAX characters, at
+ * most 4 bytes each in a server encoding; review D-3); a longer cell than that is not what the statement asked for and is an error. */
+static int dl_in_row(db_conn_t *c, PGresult *r, int i, void *ud) {
+    if (!PQgetisnull(r, i, 1) && (size_t)PQgetlength(r, i, 1) > 4 * DB_VIEWS_IN_NAME_MAX) {
+        set_err(c, "scan_domain_views: column view_name of the result is longer than %u characters", DB_VIEWS_IN_NAME_MAX);
+        return -1;
+    }
+    return dl_row(c, r, i, ud);
+}
+
+static int pg_scan_domain_views_in(db_conn_t *c, const int64_t *ids, size_t n, db_domain_view_cb cb, void *ud) {
+    if (!c->has_domain_views) {
+        set_err(c, "karidns_domain_views does not exist in this database");
+        return DB_ERR_UNAVAILABLE;
+    }
+    char arr[IDS_BUF];
+    if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
+    char q[200];
+    snprintf(q, sizeof(q), "SELECT domain_id, left(view_name::text, %u) FROM karidns_domain_views WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id",
+             DB_VIEWS_IN_NAME_MAX);
+    dl_t l = { cb, ud };
+    const char *pv[1] = { arr };
+    return pg_scan(c, "scan_domain_views", q, 1, pv, dl_in_row, &l);
+}
+
 static int pg_scan_metadata_in(db_conn_t *c, const int64_t *ids, size_t n, db_meta_cb cb, void *ud) {
     char arr[IDS_BUF];
     if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
@@ -2577,7 +2602,7 @@ const db_driver_t db_driver_postgresql = {
     .scan_records = pg_scan_records, .scan_metadata = pg_scan_metadata, .zones_with_keys = pg_zones_with_keys,
     .changes_since = pg_changes_since, .wait_fd = pg_wait_fd, .drain_notifications = pg_drain_notifications,
     .report_status = pg_report_status, .changes_max = pg_changes_max, .changes_cover = pg_changes_cover, .scan_records_range = pg_scan_records_range,
-    .scan_domain_views = pg_scan_domain_views, .scan_profiles = pg_scan_profiles, .scan_ext = pg_scan_ext,
+    .scan_domain_views = pg_scan_domain_views, .scan_domain_views_in = pg_scan_domain_views_in, .scan_profiles = pg_scan_profiles, .scan_ext = pg_scan_ext,
     .poll_version = pg_poll_version,
     .changes_unsettled = true,
     .watch_requests = pg_watch_requests, .requests_max = pg_requests_max, .reload_requests = pg_reload_requests,
