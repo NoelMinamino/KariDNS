@@ -1670,6 +1670,9 @@ static _Atomic uint64_t g_fill_throttled;
 #define FILL_THR_OTHER 2
 static _Atomic uint64_t g_fill_thr_ns, g_fill_thr_ck_ns;
 static _Atomic uint32_t g_fill_limit_last;
+/* the rule of the hold (the fill keeps only its share, bulk_reserve()): a query or a lookup waits for the ingest thread, the attach rings hold ING_FILL_ATT_BACKLOG requests
+ * or more (the store threads are behind), or a checkpoint of the store runs */
+static bool fill_hold_of(uint32_t nwq, uint32_t nlq, uint64_t att_queued, bool ck) { return nwq || nlq || att_queued >= ING_FILL_ATT_BACKLOG || ck; }
 static uint8_t fill_thr_why(bool waits, bool backlog, bool ck) { return waits || backlog ? FILL_THR_OTHER : (ck ? FILL_THR_CK : 0); }
 static void fill_thr_note(uint8_t *st, int64_t *since, uint8_t why, int64_t now) {
   if (*st && now > *since) {
@@ -1695,9 +1698,9 @@ static uint32_t fill_limit(ing_t *g) {
   if (nwq == 0 && g->nlq == 0) {
     uint64_t shed, newest, queued;
     park_attach_counts(&shed, &newest, &queued);
-    backlog = queued >= ING_FILL_ATT_BACKLOG;
+    backlog = fill_hold_of(0, 0, queued, false);
     ck = !backlog && db_store_ck_running();                  /* (or a checkpoint of the store runs: the fill adds no dirty data to its sync, which the reads of the attaches wait behind) */
-    const bool hold = backlog || ck;
+    const bool hold = fill_hold_of(0, 0, queued, ck);
     if (hold && !g->fill_held) atomic_fetch_add_explicit(&g_fill_throttled, 1, memory_order_relaxed);
     g->fill_held = hold;                                     /* (a hold is counted once, when it begins) */
     if (hold) nwq = 1;                                       /* (the same limit as for a query that waits) */
@@ -1711,6 +1714,8 @@ static uint32_t fill_limit(ing_t *g) {
 #ifdef KARIDNS_UNIT_TEST
 /* tests: the fill's limit of bodies in flight with nwq requests of queries and nlq lookups waiting, at fetch-concurrency conc and loader-threads lt */
 uint32_t db_ingest_test_fill_limit(uint32_t nwq, uint32_t nlq, uint32_t conc, uint32_t lt) { return fill_limit_calc(nwq, nlq, conc, fill_max_for(lt)); }
+/* tests: the rule of the hold (fill_hold_of()) with nwq requests of queries, nlq lookups, att requests in the attach rings and a checkpoint running or not */
+bool db_ingest_test_fill_hold(uint32_t nwq, uint32_t nlq, uint64_t att, bool ck) { return fill_hold_of(nwq, nlq, att, ck); }
 /* tests: the hold time as fill_limit() and the window tick note it (a state of its own; the counters are the real ones), at now_ns */
 void db_ingest_test_fill_thr(bool tick, bool waits, bool backlog, bool ck, int64_t now_ns) {
   static uint8_t st;
@@ -3150,7 +3155,6 @@ static bool stream_frame(ing_t *g, const kdb_frame_t *fr) {
 
 static void stream_pass(ing_t *g) {
   const int64_t t0 = mono_ns();
-  unsigned handled = 0;
   for (int round = 0; round < ING_READ_ROUNDS && g->stream_fd >= 0; round++) {
     if (g->sresume || g->held_valid) {
       g->sresume = false;                                /* (the frames the last pass left, or the one that waits, are handled first) */
@@ -3192,7 +3196,7 @@ static void stream_pass(ing_t *g) {
       if (g->stream_fd < 0) return;
       /* (0.7 M2: a pass of the stream thread is not longer than the time slice whether or not a request waits: the pages of a manifest pass are copies, a megabyte of them is a few hundred microseconds, and
        * the fetch stream, the answers of the lookups and the bodies that wake the queries are served between the passes) */
-      if (ing_yield(t0, ++handled) || mono_ns() - t0 >= atomic_load_explicit(&g_ing_yield_ns, memory_order_relaxed)) {
+      if (mono_ns() - t0 >= atomic_load_explicit(&g_ing_yield_ns, memory_order_relaxed)) {
         g->sresume = true;
         return;
       }
@@ -4696,7 +4700,7 @@ static void fetch_issue(ing_t *g) {
         warm_add_ex(g, q.view, q.zone, hot, false);
         break;
       }
-    } else if (!g->qonly && (g->nwq == 0 || g->nbulk < bulk_reserve()) && bulk_take(g, &q, &bulk_zid, &bulk_back, &bulk_np, &bulk_sid)) {      /* 0.7 WP7b: the bodies the reconcile wants, after the queries and the warm-up */
+    } else if (!g->qonly && bulk_take(g, &q, &bulk_zid, &bulk_back, &bulk_np, &bulk_sid)) {      /* 0.7 WP7b: the bodies the reconcile wants, after the queries and the warm-up */
       warm = hot = false;
       bulk = true;
     } else {

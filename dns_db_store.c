@@ -235,8 +235,7 @@ bad:
 #define DBS_MAX_ATTACH_THREADS 32
 enum { DBS_HOT_NONE = 0, DBS_HOT_RUNNING, DBS_HOT_DONE, DBS_HOT_LIMIT, DBS_HOT_OFF };      /* the state of the background attach of hot.list */
 #define HOT_THREADS_MAX 6                /* the threads of the hot list: 3/4 of the store threads, at most this many */
-#define HOT_YIELD_US 400                 /* ... and a thread lets the attach requests of queries that wait go first for at most this long before each batch */
-#define HOT_NAP_US 50
+/* (HOT_YIELD_US, HOT_NAP_US: dns_db_store.h) */
 #define HOT_BATCH DBREG_ATT_BATCH        /* zones a thread takes from the list at a time, and registers in one section of the registry's lock */
 #define DBS_SET_CHUNK 1024u              /* settings ids per chunk */
 #define DBS_SET_CHUNKS 1024u             /* ... and chunks: up to a million distinct settings texts */

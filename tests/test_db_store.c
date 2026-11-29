@@ -973,6 +973,13 @@ static int run_mode(const char *mode) {
         CHECK(db_ingest_test_fill_limit(0, 0, 16, 4) == 384 && db_ingest_test_fill_limit(0, 0, 16, 8) == 896 && db_ingest_test_fill_limit(0, 0, 16, 16) == 1024);   /* (128 for each worker of the fill, at most 1024) */
         CHECK(db_ingest_test_fill_limit(1, 0, 8, 8) == 2 && db_ingest_test_fill_limit(0, 1, 8, 8) == 2);
         CHECK(db_ingest_test_fill_limit(5, 5, 256, 8) == 32 && db_ingest_test_fill_limit(1, 0, 2, 1) == 1 && db_ingest_test_fill_limit(1, 0, 64, 1) == 16);
+        {   /* the rule of the hold (fill_hold_of()), as it is now: a query or a lookup that waits, an attach backlog of 32 requests or more, or a checkpoint (with no query too) */
+            extern bool db_ingest_test_fill_hold(uint32_t nwq, uint32_t nlq, uint64_t att, bool ck);
+            CHECK(!db_ingest_test_fill_hold(0, 0, 0, false) && !db_ingest_test_fill_hold(0, 0, 31, false));
+            CHECK(db_ingest_test_fill_hold(1, 0, 0, false) && db_ingest_test_fill_hold(0, 1, 0, false));
+            CHECK(db_ingest_test_fill_hold(0, 0, 32, false) && db_ingest_test_fill_hold(0, 0, 40, false));
+            CHECK(db_ingest_test_fill_hold(0, 0, 0, true));                                  /* (a checkpoint holds the fill with no query) */
+        }
         {   /* the places the lookups may take (lk_share()): three quarters, but one place is always left to the fetches of zones (the share was all of the places at 1 to 3) */
             extern uint32_t db_ingest_test_lk_share(uint32_t conc);
             CHECK(db_ingest_test_lk_share(1) == 1 && db_ingest_test_lk_share(2) == 1 && db_ingest_test_lk_share(3) == 2 && db_ingest_test_lk_share(4) == 3 && db_ingest_test_lk_share(5) == 4);
@@ -2910,7 +2917,7 @@ static int run_hot(const char *dir, int phase) {
         }
         const uint64_t naps = atomic_load(&db_store_test_hot_naps);
         const uint64_t nbatches = (nwant + 31) / 32;
-        if (phase == 2) CHECK(naps >= 8 * nbatches);                                            /* (the whole moment, HOT_YIELD_US in naps of HOT_NAP_US, before every batch) */
+        if (phase == 2) CHECK(naps >= (HOT_YIELD_US / HOT_NAP_US) * nbatches);                                            /* (the whole moment, HOT_YIELD_US in naps of HOT_NAP_US, before every batch) */
         if (phase == 4) CHECK(naps >= nbatches && naps <= nbatches + 6);                        /* (one nap before every batch, and one for the thread that finds the end: nothing was served) */
         if (phase == 2 || phase == 4) {
             CHECK(c.hot_state == 2 && nseen == (int)nwant);                                      /* (2: done; every zone of the list was looked at once) */
