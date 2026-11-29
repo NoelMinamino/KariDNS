@@ -1570,6 +1570,36 @@ static void test_update_prescan_errors(void) {
     assert(upd_run(&z, &m, &ur) == 1);
     assert(z.count == count);
 
+    /* a fixed-size type (dns_rdata_fixed_len(): A, AAAA, NID, L32, L64, EUI48, EUI64) with RDATA of another length:
+     * FORMERR for an add (after a valid add, which is not applied), a delete (class NONE) and a value prerequisite */
+    {
+        static const uint16_t ft[] = { 1, 28, 104, 105, 106, 108, 109 };
+        static const uint8_t frd[18] = { 0, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        for (size_t k = 0; k < sizeof(ft) / sizeof(ft[0]); k++) {
+            uint16_t fl = (uint16_t)dns_rdata_fixed_len(ft[k]);
+            const uint16_t bad[3] = { (uint16_t)(fl - 1), (uint16_t)(fl + 1), 0 };
+            for (int b = 0; b < 3; b++) {
+                upd_begin(&m);
+                upd_a(&m, false, "new." UZ, 1, 300, 20);
+                upd_rr(&m, false, "fix." UZ, ft[k], 1, 300, frd, bad[b]);
+                assert(upd_run(&z, &m, &ur) == 1);
+                assert(upd_count(&z, "new." UZ, 1) == 0 && z.count == count);
+                upd_begin(&m);
+                upd_rr(&m, false, "fix." UZ, ft[k], 254, 0, frd, bad[b]);
+                assert(upd_run(&z, &m, &ur) == 1);
+                upd_begin(&m);
+                upd_rr(&m, true, "fix." UZ, ft[k], 1, 0, frd, bad[b]);
+                assert(upd_run(&z, &m, &ur) == 1);
+            }
+            /* the right size is taken */
+            upd_begin(&m);
+            upd_rr(&m, false, "fix." UZ, ft[k], 1, 300, frd, fl);
+            assert(upd_run(&z, &m, &ur) == 0);
+            assert(upd_count(&z, "fix." UZ, ft[k]) == 1);
+            count = z.count;
+        }
+    }
+
     /* zone section: ZTYPE != SOA -> FORMERR; ZCLASS != IN -> NOTAUTH (§3.1.1) */
     upd_begin_zone(&m, UZ, 1, 1);
     assert(upd_run(&z, &m, &ur) == 1);

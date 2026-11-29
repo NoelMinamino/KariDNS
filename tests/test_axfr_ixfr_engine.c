@@ -1205,6 +1205,112 @@ static void test_handle_axfr_event_drops_unencodable(void) {
     printf("  -> AXFR-in unencodable RR dropped passed.\n");
 }
 
+/* A fixed-size type (A, AAAA, NID, L32, L64, EUI48, EUI64: dns_rdata_fixed_len(), RFC 1035 3.4.1, RFC 3596 2.2,
+ * RFC 6742 2.1-2.3, RFC 7043 3.1/4.1) whose RDATA has another length refuses the whole AXFR: the old zone stays.  Before,
+ * NID / L32 / L64 / EUI48 / EUI64 of any length were stored and later written as "\#" text the zone parser refuses.
+ * The same RRs at their sizes are taken.  An IXFR difference sequence with such an RR is refused the same way. */
+static void test_xfr_in_refuses_fixed_size_lengths(void) {
+    printf("[TEST] AXFR/IXFR: a fixed-size RR of the wrong length refuses the transfer (old zone kept)...\n");
+    static const uint16_t types[] = { 1, 28, 104, 105, 106, 108, 109 };
+    static const uint8_t rd[24] = { 0, 10, 0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
+    uint8_t soa_rd[128];
+    size_t sl = 0;
+    sl += write_uncompressed_name(soa_rd, sl, sizeof(soa_rd), "ns1.fix.example.");
+    sl += write_uncompressed_name(soa_rd, sl, sizeof(soa_rd), "admin.fix.example.");
+    soa_rd[sl++] = 0; soa_rd[sl++] = 0; soa_rd[sl++] = 0; soa_rd[sl++] = 200;
+    for (int k = 0; k < 4; k++) { soa_rd[sl++] = 0; soa_rd[sl++] = 0; soa_rd[sl++] = 0; soa_rd[sl++] = 10; }
+
+    for (size_t ti = 0; ti <= sizeof(types) / sizeof(types[0]); ti++) {
+        for (int delta = -1; delta <= 2; delta++) {   /* -1 short, 0 right, 1 long, 2 empty */
+            bool all_right = ti == sizeof(types) / sizeof(types[0]);
+            if (all_right && delta != 0) continue;
+            uint16_t t = all_right ? 0 : types[ti];
+            size_t fixed = all_right ? 0 : dns_rdata_fixed_len(t);
+            assert(all_right || fixed > 0);
+            uint16_t len = (uint16_t)(delta == 2 ? 0 : (size_t)((long)fixed + delta));
+            bool good = delta == 0;
+
+            zone_db_entry_t entry;
+            memset(&entry, 0, sizeof(entry));
+            entry.domain = "fix.example.";
+            entry.view_name = "default";
+            pthread_mutex_init(&entry.writer_lock, NULL);
+            pthread_mutex_init(&entry.ixfr_history.lock, NULL);
+            init_axfr_zone(test_zone_slot(&entry, 0), "fix.example.", "100");
+            atomic_store_explicit(&entry.rcu.active, &test_zone_slot(&entry, 0)->ver, memory_order_release);
+            atomic_store_explicit(&entry.serial, 100, memory_order_release);
+
+            uint8_t p1[1024] = {0};
+            p1[0] = 0x11; p1[1] = 0x24; p1[2] = 0x84;
+            size_t n_types = all_right ? sizeof(types) / sizeof(types[0]) : 1;
+            p1[5] = 1; p1[7] = (uint8_t)(2 + n_types);
+            size_t off = 12;
+            off += write_uncompressed_name(p1, off, sizeof(p1), "fix.example.");
+            p1[off++] = 0; p1[off++] = 252; p1[off++] = 0; p1[off++] = 1;
+            off = xfr_put_rr(p1, sizeof(p1), off, "fix.example.", 6, soa_rd, (uint16_t)sl);
+            for (size_t k = 0; k < n_types; k++) {
+                uint16_t tk = all_right ? types[k] : t;
+                uint16_t lk = all_right ? (uint16_t)dns_rdata_fixed_len(tk) : len;
+                off = xfr_put_rr(p1, sizeof(p1), off, "h.fix.example.", tk, rd, lk);
+            }
+            off = xfr_put_rr(p1, sizeof(p1), off, "fix.example.", 6, soa_rd, (uint16_t)sl);
+
+            tcp_stream_ctx_t stream_ctx;
+            memset(&stream_ctx, 0, sizeof(stream_ctx));
+            axfr_session_t session;
+            memset(&session, 0, sizeof(session));
+            reset_mock_tcp_stream();
+            push_mock_tcp_msg(p1, (uint16_t)off);
+            session.query_id = 0x1124; session.query_type = 252;
+            int rc = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+            zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
+            if (good) {
+                assert(rc == 1);
+                assert(entry.serial == 200);
+                assert(cur->image != NULL && cur->image->n_rrs == 1 + n_types);
+            } else {
+                assert(rc != 1);
+                assert(entry.serial == 100);
+                assert(cur == &test_zone_slot(&entry, 0)->ver);    /* the old zone is still the one served */
+            }
+            zone_arena_destroy(test_zone_slot(&entry, 0));
+            zone_arena_destroy(test_zone_slot(&entry, 1));
+            pthread_mutex_destroy(&entry.writer_lock);
+            pthread_mutex_destroy(&entry.ixfr_history.lock);
+        }
+    }
+
+    /* IXFR (RFC 1995 4): new SOA 102, old SOA 100, then an added NID of 9 octets in the sequence */
+    zone_arena_t active, standby;
+    zone_arena_init(&active);
+    zone_arena_init(&standby);
+    init_axfr_zone(&active, "fix.example.", "100");
+    build_zone_index(&active, true);
+    axfr_session_t session;
+    memset(&session, 0, sizeof(session));
+    session.is_ixfr = true;
+    session.client_serial = 100;
+    uint8_t pkt[512];
+    uint8_t soa2[128];
+    memcpy(soa2, soa_rd, sl);
+    for (int step = 0; step < 3; step++) {
+        memset(pkt, 0, sizeof(pkt));
+        pkt[2] = 0x84; pkt[7] = 1;
+        size_t off = 12;
+        if (step < 2) {
+            soa2[sl - 17] = step == 0 ? 102 : 100;       /* the last octet of SERIAL */
+            off = xfr_put_rr(pkt, sizeof(pkt), off, "fix.example.", 6, soa2, (uint16_t)sl);
+            assert(parse_xfr_packet(pkt, off, &standby, &active.ver, &session, "fix.example.") == 0);
+        } else {
+            off = xfr_put_rr(pkt, sizeof(pkt), off, "h.fix.example.", 104, rd, 9);
+            assert(parse_xfr_packet(pkt, off, &standby, &active.ver, &session, "fix.example.") == -1);
+        }
+    }
+    zone_arena_destroy(&standby);
+    zone_arena_destroy(&active);
+    printf("  -> wrong-length fixed-size RRs refused on AXFR and IXFR, right ones taken.\n");
+}
+
 // ----------------------------------------------------------------------------
 // 6. axfr_worker_thread & axfr_bg_thread_func Tests
 // ----------------------------------------------------------------------------
@@ -8932,6 +9038,7 @@ int main(void) {
     test_send_axfr_response_error_and_edge_branches();
     test_handle_axfr_event_multi_message_and_tsig();
     test_handle_axfr_event_drops_unencodable();
+    test_xfr_in_refuses_fixed_size_lengths();
     test_handle_axfr_event_intermediate_unsigned_flow();
     test_handle_axfr_event_and_worker_thread();
     test_axfr_worker_zone_out_of_memory();

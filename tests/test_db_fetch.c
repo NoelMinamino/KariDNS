@@ -529,6 +529,8 @@ int main(void) {
             { "a serial that ZONE_BEGIN did not declare", "@ SOA ns host 9 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\n", false, 5, "not the one ZONE_BEGIN declared", NULL },
             { "the tinydns flag of the image only", "@ SOA ns host 9 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\n", false, 6, "tinydns flag", NULL },
             { "noise inside the image", "@ SOA ns host 9 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\n", false, 7, "the zone image is refused", NULL },
+            /* a fixed-size type of another length (RFC 6742 2.1.1: NID is 10 octets; dns_rdata_fixed_len()) */
+            { "an NID of 9 octets", "@ SOA ns host 9 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\nh NID 10 0014:4fff:ff20:ee64\n", false, 8, "the type has", NULL },
         };
         const int nfc = (int)(sizeof(fc) / sizeof(fc[0]));
         kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
@@ -547,6 +549,11 @@ int main(void) {
                 for (uint32_t q = 0; q < img->n_rrs; q++)
                     if (rr[q].type == 1) { rr[q].class_val = 3; break; }
             }
+            if (fc[k].kind == 8) {
+                zone_image_rr_t *rr = (zone_image_rr_t *)(void *)((uint8_t *)img + img->off_rrs);
+                for (uint32_t q = 0; q < img->n_rrs; q++)
+                    if (rr[q].type == 104) { rr[q].rdata_len = 9; break; }
+            }
             if (fc[k].kind == 6) img->flags |= ZONE_IMAGE_F_TINYDNS;
             if (fc[k].kind == 7) for (size_t q = sizeof(zone_image_t); q < img->total_size; q++) ((uint8_t *)img)[q] = (uint8_t)(q * 37 + 11);
             zi_zone_msgs(&e, 0, zn, 900 + k, fc[k].kind == 5 ? 10 : 9, img, 0, NULL, NULL, 0, 9);
@@ -558,7 +565,7 @@ int main(void) {
         kdb_enc_end(&e);
         ch_send(a[0], &e);
         int nrej = 0, nres = 0;
-        bool seen[8] = { false };
+        bool seen[9] = { false };
         while (ch_next(&mainc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {
             if (m.type != KDB_T_ZONE_RESULT) continue;
             nres++;

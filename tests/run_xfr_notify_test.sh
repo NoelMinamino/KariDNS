@@ -36,7 +36,7 @@ PS=15472   # secondary (TSIG key nk)
 PW=15473   # secondary with a wrong secret for nk
 PK=15474   # secondary for the catalog and X-24
 SINK1=15481 SINK2=15482 SINK3=15483 SINK4=15484
-MX1=15491 MX2=15492 MX3=15493 MX4=15494
+MX1=15491 MX2=15492 MX3=15493 MX4=15494 MX5=15495 MX6=15496
 SECRET="cDEwLXhmci1ub3RpZnktdGVzdC1jb250cm9sLWtleQ=="
 NK="bmstdGVzdC1zZWNyZXQtZm9yLXRoZS1ub3RpZnkta2V5IQ=="
 NK_WRONG="d3Jvbmctc2VjcmV0LWZvci10aGUtbm90aWZ5LWtleSEh"
@@ -55,7 +55,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-for p in $PP $PS $PW $PK $SINK1 $SINK2 $SINK3 $SINK4 $MX1 $MX2 $MX3 $MX4; do
+for p in $PP $PS $PW $PK $SINK1 $SINK2 $SINK3 $SINK4 $MX1 $MX2 $MX3 $MX4 $MX5 $MX6; do
     if sockstat -4 -l -p "$p" 2>/dev/null | grep -q ":$p "; then echo "SKIP: port $p is in use"; exit 0; fi
 done
 
@@ -79,6 +79,7 @@ nulltxt IN TXT \# 4 03610062
 '   # D15-1: an RR of an unknown type with zero-length RDATA (RFC 3597 5)
 printf '$TTL 300\n@ IN SOA ns1.cat.test. hostmaster.cat.test. 1 3600 600 86400 60\n@ IN NS invalid.\nversion IN TXT "2"\nabc.zones IN PTR m1.test.\n' > "$W/cat.test.zone"
 zone "$W/x2.test.zone" x2.test 5   # the secondary's initial copy, so its first refresh asks IXFR
+zone "$W/x5.test.zone" x5.test 5   # the copy that stays when the transfer of x5 is refused
 
 KEYS="key \"nk\" { algorithm hmac-sha256; secret \"$NK\"; };"
 cat > "$W/p.conf" <<EOF
@@ -111,6 +112,8 @@ zone "x1.test" { type slave; masters { 127.0.0.1 port $MX1; }; allow-transfer { 
 zone "x2.test" { type slave; file "$W/x2.test.zone"; masters { 127.0.0.1 port $MX2; }; };
 zone "x3.test" { type slave; masters { 127.0.0.1 port $MX3; }; };
 zone "x4.test" { type slave; masters { 127.0.0.1 port $MX4; }; };
+zone "x5.test" { type slave; file "$W/x5.test.zone"; masters { 127.0.0.1 port $MX5; }; };
+zone "x6.test" { type slave; masters { 127.0.0.1 port $MX6; }; };
 EOF
 cat > "$W/w.conf" <<EOF
 options { port $PW; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT };
@@ -138,9 +141,11 @@ $M xfr-primary --port $MX1 --zone x1.test --mode refused --log "$W/mx1.log" & PI
 $M xfr-primary --port $MX2 --zone x2.test --mode notimp-ixfr --log "$W/mx2.log" & PIDS="$PIDS $!"
 $M xfr-primary --port $MX3 --zone x3.test --mode badid --log "$W/mx3.log" & PIDS="$PIDS $!"
 $M xfr-primary --port $MX4 --zone x4.test --mode badq --log "$W/mx4.log" & PIDS="$PIDS $!"
+$M xfr-primary --port $MX5 --zone x5.test --mode badnid --log "$W/mx5.log" & PIDS="$PIDS $!"
+$M xfr-primary --port $MX6 --zone x6.test --mode nid --log "$W/mx6.log" & PIDS="$PIDS $!"
 # Every step waits for its condition with a bound (no fixed sleep): on a loaded host (pc31 -j 8, flake row 62) a fixed 2 + 3 s
 # start and a 9 s window from the karictl calls lost NOTIFYs that came later.
-for f in sink1 sink2 sink3 sink4 mx1 mx2 mx3 mx4; do
+for f in sink1 sink2 sink3 sink4 mx1 mx2 mx3 mx4 mx5 mx6; do
     kari_wait_log "$W/$f.log" "READY port=" 15 || { fail "the mock of $f.log did not start"; exit 1; }
 done
 "$KARIDNS" -f "$W/p.conf" > "$W/p.log" 2>&1 & PIDS="$PIDS $!"
@@ -216,6 +221,18 @@ else fail "R-19: wrong-ID answer not rejected"; fi
 if kari_wait_log "$W/s.log" "zone 'x4.test.': rejecting AXFR response: question 'other.x4.test.'" 15; then
     pass "R-19: answer with another question rejected"
 else fail "R-19: wrong-question answer not rejected"; fi
+# a fixed-size type of another length (RFC 6742 2.1.1: an NID is 10 octets): the transfer is refused, the copy the secondary has keeps serving;
+# the same zone with the NID at its size is taken
+if kari_wait_log "$W/s.log" "zone 'x5.test.': rejecting transfer message: malformed answer RR 3 of 4" 15 &&
+   "$DAG" @127.0.0.1 -p $PS www.x5.test A +short +nohexdump | grep -qx 192.0.2.10 &&
+   "$DAG" @127.0.0.1 -p $PS x5.test SOA +short +nohexdump | grep -q ' 5 3600 '; then
+    pass "R-19: an NID of 9 octets refuses the transfer; the old zone (serial 5) keeps serving"
+else fail "R-19: wrong-length NID not refused, or the old zone of x5.test is gone"; grep "x5.test" "$W/s.log" | head -5; fi
+_i=0
+while [ $_i -lt 15 ] && ! "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
+if "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -qix '10 14:4fff:ff20:ee64'; then
+    pass "R-19: an NID of 10 octets is transferred and served"
+else fail "R-19: the NID of x6.test was not transferred"; "$DAG" @127.0.0.1 -p $PS h.x6.test NID +nohexdump | head -20; fi
 
 # ---------------------------------------------------------------- R-15, R-16, X-19: transfer responses
 out=$($M probe --port $PP --name n3.test --qtype IXFR --serial 100)
