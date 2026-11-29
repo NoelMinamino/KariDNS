@@ -275,13 +275,16 @@ A1=$(sf store.attach.count); A1=${A1:-0}
 [ "$(sf store.detach.count)" -gt 0 ] 2>/dev/null && pass "zones were taken out of memory ($(sf store.detach.count) detaches)" || fail "no detach: $($KA dbstatus | grep '^cache:')"
 # 0.7 store S5 (design 6.1): the counters of a zone that leaves memory are folded into the totals, so the totals of `karictl stats` do not go back with the detaches (the alerts look at their change), and the
 # busiest zones that are not in memory are listed after the zones that are (a table of 128 rows in the heap)
+ST_ATT0=$(sf store.zones.attached)
 ST_ALL=$($KA stats 2>/dev/null)
+ST_ATT1=$(sf store.zones.attached)
 ST_Q=$(printf '%s\n' "$ST_ALL" | sed -n 's/^karidns_queries_total{proto="udp"} \([0-9]*\)$/\1/p'); ST_T=$(printf '%s\n' "$ST_ALL" | sed -n 's/^karidns_queries_total{proto="tcp"} \([0-9]*\)$/\1/p')
 ST_SUM=$(( ${ST_Q:-0} + ${ST_T:-0} ))
 [ "$ST_SUM" -ge $(( P1 + P2 )) ] 2>/dev/null && pass "the totals of karictl stats kept every query of the two passes ($ST_SUM of $((P1 + P2)); only $(sf store.zones.attached) zones are in memory)" || fail "karictl stats counts $ST_SUM queries, the passes sent $((P1 + P2)): the counters of the zones that left memory are lost"; [ "$ST_SUM" -ge $(( P1 + P2 )) ] 2>/dev/null || kari_ipc_diag "$KA" "$T/a.log"
 ST_ROWS=$(printf '%s\n' "$ST_ALL" | grep -c '^karidns_zone_queries_total{.*proto="udp"')
-ST_ATT=$(sf store.zones.attached)
-[ "$ST_ROWS" -gt "$ST_ATT" ] 2>/dev/null && [ "$ST_ROWS" -le $(( ST_ATT + 128 )) ] 2>/dev/null && pass "karictl stats lists the zones in memory ($ST_ATT) and, after them, the busiest zones that left it ($((ST_ROWS - ST_ATT)) of at most 128)" || fail "karictl stats lists $ST_ROWS zones with $ST_ATT in memory"
+# (the number of zones in memory is not part of the `stats` text and changes while zones attach and detach: read it before and after, and allow the range the one `stats` snapshot can have seen; CI flake row 107)
+ST_LO=$ST_ATT0; ST_HI=$ST_ATT1; [ "$ST_HI" -ge "$ST_LO" ] 2>/dev/null || { ST_LO=$ST_ATT1; ST_HI=$ST_ATT0; }
+[ "$ST_ROWS" -gt "$ST_LO" ] 2>/dev/null && [ "$ST_ROWS" -le $(( ST_HI + 128 )) ] 2>/dev/null && pass "karictl stats lists the zones in memory ($ST_LO to $ST_HI during the call) and, after them, the busiest zones that left it ($ST_ROWS rows, at most 128 beyond the zones in memory)" || fail "karictl stats lists $ST_ROWS zones with $ST_LO to $ST_HI in memory"
 [ "$(sf store.attach.failed)" = 0 ] && pass "no attach failed" || fail "attach failures: $(sf store.attach.failed)"
 echo "  answers on the subset: the server with the store against the reference"
 subset_answers "$PB" "$T/ref.ans" ref
