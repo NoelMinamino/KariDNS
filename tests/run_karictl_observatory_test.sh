@@ -30,7 +30,8 @@ SERVER_PID=""
 
 cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
-    [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null || true
+    # the whole tree: killing the supervisor alone leaves the Backend and the routers running for a moment
+    [ -n "$SERVER_PID" ] && kari_kill_tree "$SERVER_PID" || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -88,7 +89,8 @@ chmod 644 "$TMP_DIR/obs.example.com.zone" "$TMP_DIR/karidns.conf"; chmod 600 "$T
 echo "[+] Starting karidns on port $PORT (control: $CTRL_SOCK)..."
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+# wait until it answers: a fixed sleep is too short on a busy host and the first queries below (their errors are ignored) would be lost
+kari_wait_answer "$DAG" "$PORT" obs.example.com 30 || { echo "FAIL: karidns does not answer"; cat "$TMP_DIR/karidns.log"; exit 1; }
 
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "FAIL: karidns failed to start. Log:"
