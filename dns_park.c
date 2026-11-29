@@ -1033,19 +1033,45 @@ void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit) {
   *shed_admit = atomic_load_explicit(&g_cold_shed_admit, memory_order_relaxed);
 }
 
+/* 0.7: the store threads are behind on ring r: its oldest live request (at the settled tail) waits longer than the one budget (att_behind(), PARK_ATT_BEHIND_MS).  The one test of "behind" for a
+ * ring: the cold admission (park_cold_admit_at()) and the foreground pressure of the fill (park_fg_attach()) both ask it.  *queued: the slots between the tail and the head (an upper bound of the
+ * requests that wait: a slot that a newest-first take left behind the tail is counted until the next settle) */
+static bool att_ring_behind(att_ring_t *r, int64_t now_ms, uint32_t *queued) {
+  uint32_t head;
+  const uint32_t tail = att_ring_settle(r, &head);
+  if (queued) *queued = head - tail;
+  if (tail == head) return false;
+  const uint64_t o = atomic_load_explicit(&r->q[tail % PARK_ATTACH_RING], memory_order_acquire);
+  return (o & ATT_V_LIVE) && att_behind(o, now_ms);                 /* (a slot taken meanwhile: not behind) */
+}
+
 bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
   const int w = t->att_w;
   if (w < 0 || w >= PARK_MAX_WORKERS) return true;
-  att_ring_t *r = &g_attach[w];
-  uint32_t head;
-  const uint32_t tail = att_ring_settle(r, &head);
-  if (tail == head) return true;
-  const uint64_t o = atomic_load_explicit(&r->q[tail % PARK_ATTACH_RING], memory_order_acquire);
-  if (!(o & ATT_V_LIVE) || !att_behind(o, now_ms)) return true;   /* (a slot taken meanwhile: not behind) */
+  if (!att_ring_behind(&g_attach[w], now_ms, NULL)) return true;
   atomic_fetch_add_explicit(&g_cold_shed_admit, 1, memory_order_relaxed);
   return false;
 }
 bool park_cold_admit(const park_table_t *t) { return park_cold_admit_at(t, att_now_ms()); }
+
+/* 0.7 (plan A, the foreground pressure of the fill): the attach requests that wait for a store thread (*att: the slots in use of every worker's ring and the any-slots that are ready, background ones
+ * included, as park_attach_pending() sees them) and whether the store threads are behind on some ring (*behind: att_ring_behind(), the same test as the cold admission).  Lock-free: the loads of the
+ * readers that exist, and the tail settle any consumer may make. */
+void park_fg_attach_at(uint32_t *att, bool *behind, int64_t now_ms) {
+  uint64_t n = 0;
+  bool b = false;
+  for (int k = 0; k < PARK_ATTACH_ANY_SLOTS; k++)
+    if (atomic_load_explicit(&g_att_st[k], memory_order_acquire) == 2) n++;
+  const int wm = atomic_load_explicit(&g_attach_wmax, memory_order_relaxed);
+  for (int w = 0; w < wm; w++) {
+    uint32_t q = 0;
+    if (att_ring_behind(&g_attach[w], now_ms, &q)) b = true;
+    n += q;
+  }
+  *att = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+  *behind = b;
+}
+void park_fg_attach(uint32_t *att, bool *behind) { park_fg_attach_at(att, behind, att_now_ms()); }
 
 bool park_attach_request_any(const char *view, const char *zone) { return attach_request_any(view, zone, 0); }
 bool park_attach_request_bg(const char *view, const char *zone) { return attach_request_any(view, zone, 2); }

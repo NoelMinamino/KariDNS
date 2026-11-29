@@ -1318,6 +1318,71 @@ static void test_cold_handoff(void) {
   park_free(&t);
 }
 
+/* 0.7 (plan A, C3): the attach side of the foreground pressure (park_fg_attach()) and the one test of "behind" it shares with the cold admission (att_ring_behind() under park_cold_admit_at()) */
+static _Atomic bool g_fga_stop;
+static void *fga_consumer(void *arg) {
+  (void)arg;
+  park_attach_req_t q;
+  while (!atomic_load(&g_fga_stop)) (void)park_attach_next(&q);
+  return NULL;
+}
+static void test_fg_attach(void) {
+  printf("[the attach side of the foreground pressure: the requests that wait, and the store threads behind]\n");
+  park_attach_req_t q;
+  uint32_t att = 99;
+  bool behind = true;
+  while (park_attach_next_at(&q, 0)) {}
+  park_fg_attach_at(&att, &behind, 70000);
+  CHECK(att == 0 && !behind);                                         /* (empty rings) */
+  park_table_t t;
+  CHECK(park_init(&t, 8));
+  park_set_worker(&t, 12);
+  /* one request made at 70000 (4 ms units: 70000 is a multiple of 4): 296 ms later not behind, 304 ms later behind; the cold admission says the same at the same times */
+  CHECK(park_attach_zid_at(12, 6, 501, false, 70000));
+  park_fg_attach_at(&att, &behind, 70000 + 296);
+  CHECK(att == 1 && !behind && park_cold_admit_at(&t, 70000 + 296));
+  park_fg_attach_at(&att, &behind, 70000 + 304);
+  CHECK(att == 1 && behind && !park_cold_admit_at(&t, 70000 + 304));
+  /* a second, younger request: the oldest decides; once it is taken the tail settles and the younger one is the oldest */
+  CHECK(park_attach_zid_at(12, 6, 502, false, 70200));
+  park_fg_attach_at(&att, &behind, 70000 + 304);
+  CHECK(att == 2 && behind);
+  CHECK(park_attach_next_at(&q, 70000 + 100) && q.zid == 501);
+  park_fg_attach_at(&att, &behind, 70000 + 304);
+  CHECK(att == 1 && !behind && park_cold_admit_at(&t, 70000 + 304));
+  CHECK(park_attach_next_at(&q, 70300) && q.zid == 502 && !park_attach_next_at(&q, 70300));
+  /* a ready any-slot is counted (a request by name, of a thread that is not a worker) */
+  CHECK(park_attach_request_any("default", "any.test."));
+  park_fg_attach_at(&att, &behind, 70400);
+  CHECK(att == 1 && !behind);
+  CHECK(park_attach_next_at(&q, 70400) && q.by_name && !park_attach_next_at(&q, 70400));
+  park_fg_attach_at(&att, &behind, 70400);
+  CHECK(att == 0 && !behind);
+  /* a full ring: every slot is counted */
+  for (int i = 0; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid_at(12, 6, (uint32_t)i, false, 80000));
+  park_fg_attach_at(&att, &behind, 80000);
+  CHECK(att == PARK_ATTACH_RING && !behind);
+  park_fg_attach_at(&att, &behind, 80000 + PARK_ATT_BEHIND_MS + 8);
+  CHECK(behind && !park_cold_admit_at(&t, 80000 + PARK_ATT_BEHIND_MS + 8));
+  while (park_attach_next_at(&q, 80004)) {}
+  park_fg_attach_at(&att, &behind, 80004);
+  CHECK(att == 0 && !behind);
+  /* beside consumers (TSan): the reads and the settles of park_fg_attach() race with the takes and pushes without harm, and the rings end empty */
+  atomic_store(&g_fga_stop, false);
+  pthread_t th[2];
+  for (int i = 0; i < 2; i++) pthread_create(&th[i], NULL, fga_consumer, NULL);
+  for (int i = 0; i < 20000; i++) {
+    (void)park_attach_zid(12, 6, (uint32_t)i);
+    park_fg_attach(&att, &behind);
+  }
+  atomic_store(&g_fga_stop, true);
+  for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
+  while (park_attach_next(&q)) {}
+  park_fg_attach(&att, &behind);
+  CHECK(att == 0);
+  park_free(&t);
+}
+
 static void test_attach_shed_order(void) {
   printf("[attach requests: dropped when nobody waits; newest first when behind]\n");
   park_attach_req_t q;
@@ -1890,6 +1955,7 @@ int main(int argc, char **argv) {
   test_attach_ring();
   test_attach_adopt();
   test_cold_handoff();
+  test_fg_attach();
   test_attach_shed_order();
   test_park_max_memory();
   test_claim_race();
