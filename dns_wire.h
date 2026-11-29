@@ -456,6 +456,7 @@ typedef enum {
     DNS_RDF_CAA_TAG,
     DNS_RDF_HINFO,
     DNS_RDF_ZONEMD_DIGEST,
+    DNS_RDF_SVCB_PARAMS,     /* SVCB, HTTPS: the target and the SvcParams (RFC 9460 2.2, 7, 8) */
     DNS_RDF_OTHER
 } dns_rdata_fault_t;
 dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why);

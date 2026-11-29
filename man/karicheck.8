@@ -567,12 +567,12 @@ the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
 (\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
 (\fBzone.caa.tag\-syntax\fR), ZONEMD digest sizes
 (\fBzone.zonemd.digest\-length\fR), TLSA / SMIMEA data of matching type 1 and 2
-(\fBzone.tlsa.data\-length\fR); a text form with another number of strings
-(HINFO two, X25 one, ISDN one or two, GPOS three) is a syntax error
-(\fBzone.syntax\fR), as in BIND. The same octets as \fB\e#\fR or as a tinydns
-\fB:\fR line are refused by the parser (\fBzone.syntax\fR), and over the wire by
-the server. As BIND: DS, SSHFP, CAA (BIND errors too); KariDNS only: the TLSA /
-SMIMEA hash sizes
+(\fBzone.tlsa.data\-length\fR), the SVCB / HTTPS SvcParams
+(\fBzone.svcb.params\fR); a text form with another number of strings (HINFO two,
+X25 one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as
+in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
+by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
+SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
 .IP \(bu 2
 LP (0.7, warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself,
 in the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
@@ -2301,6 +2301,12 @@ its fingerprint type
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR a DSYNC record names an unknown RR type
+.TP 8
+\fBzone.svcb.params\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the SvcParams of an SVCB or HTTPS record break RFC 9460 (order,
+mandatory, a value of a known key)
 .TP 8
 \fBzone.tlsa.data\-length\fR
 \fISeverity:\fR error

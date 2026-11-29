@@ -1290,6 +1290,7 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
                             : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
                             : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX
                             : kind == DNS_RDF_ZONEMD_DIGEST ? (int)DC_ZONE_ZONEMD_DIGEST_LENGTH
+                            : kind == DNS_RDF_SVCB_PARAMS ? (int)DC_ZONE_SVCB_PARAMS
                             : 0;
   }
   return -1;

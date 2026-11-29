@@ -1822,6 +1822,19 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   RFC 2535 §3.1, RFC 4398 §2, RFC 7553 §4.5, RFC 7477 §2.1.1); the names in RRSIG and NSEC are not compressed (RFC 4034 §3.1.7,
   §4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDNSKEY and DS have their RFC 4034 / RFC 5155 layout (before 0.7 a
   transfer kept such a record as octets).
+  APL items fill the RDATA, with a prefix of 0-32 and at most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero
+  octet (RFC 3123 §4); the IPSECKEY gateway has its type's size or is an uncompressed name (RFC 4025 §2); HIP has a HIT and a
+  public key, and its rendezvous servers are uncompressed names (RFC 8005 §5); the AMTRELAY relay has its type's size or is
+  an uncompressed name (RFC 8777 §4.2); DSYNC is RRtype, scheme, port and one uncompressed target (RFC 9859 §2.1); TALINK is
+  two uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 §3, expired); SVCB and HTTPS have an uncompressed target and
+  SvcParams in strictly increasing key order, `mandatory` lists keys that are in the record and not itself, `alpn` holds
+  non-empty alpn-ids, `no-default-alpn` is empty and needs `alpn`, `port` is 2 octets, `ipv4hint` / `ipv6hint` non-empty lists
+  of addresses, `ohttp` empty (RFC 9460 §2.2, §7, §8, RFC 9540 §4; `ech`, `dohpath` and unknown keys are opaque). An IPSECKEY
+  gateway type, an AMTRELAY relay type or an APL address family that is not defined takes any octets.
+  A TXT with RDLENGTH 0 in a transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035 §3.3.14): the transfer is
+  rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND (before 0.7 it was dropped and the rest applied).
+  SIG and NXT from the wire may have compressed names (RFC 3597 §4: a receiver SHOULD decompress them): they are written out in
+  full and kept so; as `\#` a pointer is an error.
   A digest type, fingerprint type, matching type, hash algorithm or LOC version that is not listed takes any size, and an
   unknown type any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well (`ds_43.c`, `sshfp_44.c`, `caa_257.c`);
   it does not check the TLSA / SMIMEA hash sizes, which KariDNS does. `karicheck zone` reports each (`zone.ds.digest-length`, `zone.sshfp.fingerprint-length`,

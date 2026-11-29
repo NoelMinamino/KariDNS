@@ -159,6 +159,7 @@ zone_case lp_other    0 "0 error(s), 0 warning(s)" 'l LP 10 l64.z.example.'
 # 0.7: the structure of the RDATA (the server does not load such a zone)
 zone_case tlsa_len    1 "TLSA data does not have the size of its matching type" 't TLSA 3 1 1 AABB'
 zone_case hinfo_three 1 "HINFO requires exactly 2 parameters" 'h HINFO "a" "b" "c"'
+zone_case svcb_nda    1 "no-default-alpn without alpn (RFC 9460 7.1.1)" 's SVCB 1 . no-default-alpn'
 
 # ---- DNSSEC parameter errors -------------------------------------------------------------------------
 zone_case n3p_optout  1 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
