@@ -1808,8 +1808,9 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   stores any octets there; KariDNS used to serve such RDATA as it was. Zero-length RDATA is legal for a type
   without a defined format (`TYPE65534 \# 0`) and is transferred (AXFR/IXFR) and served like any other record.
 - **The structure of the RDATA (0.7).** One rule holds for a record in its text form, as `\#`, as a tinydns `:` line, in a
-  transfer (AXFR/IXFR in), in an UPDATE and in a database zone; a zone file or a database zone that breaks it is not
-  loaded (the version in service stays), a transfer is rejected, an UPDATE gets FORMERR:
+  transfer (AXFR/IXFR in), in an UPDATE and in a database zone; a record of a zone file or a database row that breaks it is
+  an error of its line, and the zone is not loaded (the version in service stays), a transfer is rejected, an UPDATE gets
+  FORMERR:
   A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035 §3.4.1, RFC 3596 §2.2, RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1);
   a DS, CDS, TA or DLV digest of type 1 (SHA-1) is 20 octets, of type 2 (SHA-256) 32 and of type 4 (SHA-384) 48 (RFC 4034 §5.1.4, RFC 4509 §2, RFC 6605 §5);
   an SSHFP fingerprint of type 1 is 20 octets and of type 2 32 (RFC 4255 §3.1.3, RFC 6594 §5);

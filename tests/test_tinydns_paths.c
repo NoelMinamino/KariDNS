@@ -337,7 +337,7 @@ static void test_structure_rules_agree(void) {
     static const struct { uint16_t type; const char *text; bool ok; } C[] = {
         { 43, "1 8 1 " H20, true },          { 43, "1 8 1 " H20 "aa", false },  { 43, "1 8 2 " H20, false },
         { 43, "1 8 2 " H32, true },          { 43, "1 8 4 " H32, false },       { 43, "1 8 4 " H32 "0123456789abcdef0123456789abcdef", true },
-        { 43, "1 8 99 aa", true },           { 43, "1 8 3 aabb", true },        { 59, "1 8 2 " H20, false },
+        { 43, "1 8 99 aa", true },           { 43, "1 8 3 aabb", true },        { 59, "1 8 2 " H20, false }, { 59, "1 8 2 0123456789abcdef0123", false },
         { 32769, "1 8 1 aabb", false },      { 32768, "1 8 1 " H20, true },
         { 44, "1 1 " H20, true },            { 44, "1 1 " H32, false },         { 44, "1 2 " H32, true },
         { 44, "1 2 " H20, false },           { 44, "1 9 aabb", true },
@@ -356,8 +356,15 @@ static void test_structure_rules_agree(void) {
     size_t bad = 0;
     for (size_t i = 0; i < N(C); i++) {
         size_t n = 0;
-        if (!zone_line_ok(C[i].text, C[i].type, v, &n)) {     /* refused as text already: no octets to compare */
+        /* the zone loader's entry (parse_zone_fast()): a record that breaks a rule is an error of its line (the octets of such
+         * records are compared on the other paths by the octet cases below) */
+        if (!zone_line_ok(C[i].text, C[i].type, v, &n)) {
             if (C[i].ok) { fprintf(stderr, "  type %u '%s': the zone parser refuses the text\n", (unsigned)C[i].type, C[i].text); bad++; }
+            continue;
+        }
+        if (!C[i].ok) {
+            fprintf(stderr, "  type %u '%s': the zone parser takes a record that the rules refuse\n", (unsigned)C[i].type, C[i].text);
+            bad++;
             continue;
         }
         /* the text record as the server publishes it */
@@ -387,6 +394,12 @@ static void test_structure_rules_agree(void) {
     static const struct { uint16_t type; const char *hex; } W[] = {
         { 257, "0000" }, { 257, "0009697373756561" }, { 46, "000108020000012c00000000000000003039c00c00" },
         { 47, "c00c000140" }, { 29, "00121616898b0c1e80c4c5bb009896" }, { 19, "" }, { 11, "c0000201" },
+        /* the octets of the refused text cases above: a SHA-1 DS digest of 21 octets, a SHA-256 CDS digest of 10 (the fuzz_zone_image
+         * find), an SSHFP SHA-1 fingerprint of 2, TLSA SHA-256 data of 2, a CAA tag with '-', HINFO with three strings, a ZONEMD
+         * digest of 2 */
+        { 43, "303908010123456789012345678901234567890123456789aa" }, { 59, "303908020123456789abcdef0123" },
+        { 44, "0101aabb" }, { 52, "030101aabb" }, { 257, "00066973732d75656361" }, { 13, "016101620163" },
+        { 63, "000000010101aabb" },
     };
     for (size_t i = 0; i < N(W); i++) {
         size_t n = strlen(W[i].hex) / 2;
