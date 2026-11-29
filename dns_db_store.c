@@ -31,6 +31,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_store_status.h"
 #include "dns_utils.h"
+#include "dns_said_once.h"
 #include "dns_zone_image.h"
 #include "dns_xfr_store.h"
 
@@ -1840,11 +1841,10 @@ static const dbdir_ops_t g_ops = {
 
 /* 0.7: the store's tables are private memory (store.tables.private_bytes), counted in memory-limit (dbreg_cache_set_fixed()); a WARNING (once an hour at most) when they take half of the
  * limit or more: the zones get what is left, at least a tenth of the limit */
-static void tables_charge(uint64_t priv, int64_t now_ms, int64_t *warned_ms) {
+static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned_ms) {
   dbreg_cache_set_fixed(priv);
   const uint64_t lim = dbreg_cache_limit();
-  if (!lim || priv < lim / 2 || (*warned_ms && now_ms - *warned_ms < 3600000)) return;
-  *warned_ms = now_ms ? now_ms : 1;
+  if (!lim || priv < lim / 2 || !dns_said_once_per(warned_ms, now_ms, 3600000)) return;
   syslog(LOG_WARNING, "[DB] the tables of the zone store hold %" PRIu64 " MB of memory, counted in memory-limit (%" PRIu64 " MB): the zones in memory get %" PRIu64 " MB; raise memory-limit "
          "by the size of the tables (about 200 bytes a zone) (store.tables.private_bytes)", priv >> 20, lim >> 20, (priv + lim / 10 < lim ? lim - priv : lim / 10) >> 20);
 }
@@ -1903,7 +1903,7 @@ static void bulk_end_check(store_t *st) {
 static void *ticker_thread(void *arg) {
   (void)arg;
   rcu_aux_thread_pin();
-  int64_t warned_ms = 0;
+  _Atomic int64_t warned_ms = 0;
   pthread_mutex_lock(&G.wlock);
   while (!G.wstop) {
     struct timespec ts;

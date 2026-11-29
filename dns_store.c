@@ -223,6 +223,7 @@
 
 #include "dns_store.h"
 #include "dns_epoch_rcu.h"
+#include "dns_said_once.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -578,7 +579,7 @@ struct store {
   uint64_t jold_end;                                  /* (the baton) the position up to which jold's bytes go (rule F: it is synced and closed only after jr_tail passes it) */
   _Atomic uint64_t n_jw_writes, n_jw_bytes, jw_write_max_us, jr_peak, n_jr_waits, jr_wait_max_us, n_jr_inlock, n_ck_twaits, n_jw_retries, jw_fail_unix;
   _Atomic int jw_last_err;
-  uint64_t jr_warn_ms;                                /* (jw_mu) the last WARNING / ERROR about the journal ring's state */
+  _Atomic int64_t jr_warn_ms;                         /* the last WARNING / ERROR about the journal ring's state (dns_said_once_per(); 0 under jw_mu when it is OK again) */
   _Atomic uintptr_t df_tid[ST_DEFER_SLOTS];           /* threads whose calls do not wait for their journal bytes (store_defer()) ... */
   _Atomic uint64_t df_pos[ST_DEFER_SLOTS];            /* ... and the highest position their calls left (store_settle()) */
   _Atomic bool df_off;                                /* deferral ends with the flusher (bg_stop_join()): no background leader is left */
@@ -620,7 +621,8 @@ struct store {
   /* the bound of the journal (store_journal_wait()): the largest size it reached, the calls that waited for a checkpoint, the longest and the total wait; under
    * bg_mu: ck_ends (checkpoints that ended, also the failed ones: bg_release()), jw_warn_ms (the last WARNING) */
   _Atomic uint64_t jpeak, jw_n, jw_max_us, jw_us;
-  uint64_t ck_ends, jw_warn_ms;
+  uint64_t ck_ends;
+  _Atomic int64_t jw_warn_ms;
   _Atomic int io_hold;                                /* commits and checkpoints whose I/O uses segment descriptors and index generations: retire_run() frees none meanwhile */
   int jold;                                           /* (baton) the journal before a switch whose sync failed: synced by the next commit, then closed */
   int jnext_fd;                                       /* (the baton) the next journal file, created ahead of the switch (ck_precreate()); jnext_gen its generation */
@@ -706,13 +708,13 @@ struct store {
   _Atomic uint64_t wl_fine[STORE_FINE_BUCKETS];       /* 0.7: every hold, for the percentiles (store.lock.writer_hold_p999_us) */
   _Atomic(const char *) wl_max_site;                  /* the function of the longest hold (store.lock.writer_hold_max_site) */
   st_wl_site_t wl_sites[STORE_LOCK_SITES];             /* 0.7: the holds of 1 ms or more by function (the first STORE_LOCK_SITES functions that had one; written under the mutex) */
-  uint64_t wl_log_ms;                                 /* (the mutex) the last log line of a hold of a second or more */
+  _Atomic int64_t wl_log_ms;                          /* (the mutex) the last log line of a hold of a second or more */
 
   _Atomic uint64_t n_puts, n_replaces, n_deletes, n_growths, n_checkpoints, n_commits, n_write_errors;
   _Atomic uint64_t n_group_records, n_group_entries;      /* 0.7 M2: journal records of a group commit (store_set_known_n()) and the entries they carried */
   _Atomic uint64_t n_names_refused;                       /* 0.7: writer calls refused for a zero byte in the name (check_name_args()) */
   _Atomic uint64_t n_resv_refused;                        /* 0.7: writes refused because zt / zc or nx reached its reserved address space (reserve_hit()) */
-  uint64_t last_resv_ms, last_resv_warn_ms;               /* (the log lines of the two, under the writer mutex) */
+  _Atomic int64_t last_resv_ms, last_resv_warn_ms;        /* (the log lines of the two, under the writer mutex) */
   uint32_t resv_zones;                                    /* the zones the address space of zt and zc was reserved for at the open */
   bool resv_from_opt;                                     /* ... and whether `store-max-zones` (max_zones) said so, or the RAM */
   _Atomic uint32_t state;
@@ -746,7 +748,8 @@ struct store {
   _Atomic uint64_t n_align_pads, n_align_pad_bytes;   /* records placed at the next record boundary, and the bytes skipped for them (store.segment.align_pads, .align_pad_bytes) */
   _Atomic uint32_t space_level;
   _Atomic bool degraded;                           /* a write went to the KNOWN fallback and no image was stored since */
-  uint64_t last_err_ms, last_warn_ms, nospc_since;
+  _Atomic int64_t last_err_ms, last_warn_ms;         /* the last ERROR / WARNING about the space (dns_said_once_per()) */
+  uint64_t nospc_since;
   _Atomic uint64_t n_degraded, n_enospc, degraded_since;
   struct { uint64_t ms, bytes; } gring[ST_GRING];
   unsigned gcount, ghead;
@@ -1544,13 +1547,12 @@ static void mtab_note_extended(mtab_t *t, uint64_t to) {
 static bool st_no_fallocate(int r) { return r == EINVAL || r == EOPNOTSUPP || r == ENODEV; }
 static void fs_probe(store_t *s);
 static void space_used(store_t *s, uint64_t n);
-static bool rl_ok(uint64_t *last, uint64_t every_ms);
 /* A table is as large as the address space reserved for it at the open (mtab_open(): the mapping is never moved, readers hold its base).  A write that needs more is refused with -ENOMEM
  * (not -EFBIG / -ENOSPC: it is no disk-full state, nothing is made KNOWN and the cleaner does not run); the zone stays where it is (the database, or the secondary's refresh) and the next
  * start reserves twice what the files hold (open_tables()), or what `store-max-zones` says. */
 static int reserve_hit(store_t *s, const mtab_t *t, uint64_t need) {
   atomic_fetch_add_explicit(&s->n_resv_refused, 1, memory_order_relaxed);
-  if (rl_ok(&s->last_resv_ms, 60000))
+  if (dns_said_once_per(&s->last_resv_ms, (int64_t)st_now_ms(), 60000))
     st_log(s, 3, "store: the %s is full: it needs %" PRIu64 " bytes and %" PRIu64 " are reserved (room for %u zones, %s); zones that need more are not stored and are served from the database; "
                  "raise `store-max-zones` in the database block and restart (the next start reserves at least twice what the files hold)",
            t == &s->nx ? "table of long names" : "table of zones", need, (uint64_t)t->reserve, (unsigned)s->resv_zones, s->resv_from_opt ? "set by store-max-zones" : "derived from the RAM");
@@ -2468,12 +2470,7 @@ static void jw_retry(store_t *s) {
 /* the state's log line: at the change, then at most once a minute (the flusher calls it while the state lasts) */
 static void jw_log_state(store_t *s, int st, int err) {
   if (st == JW_OK) return;
-  pthread_mutex_lock(&s->jw_mu);
-  const uint64_t now = st_now_ms();
-  const bool say = s->jr_warn_ms == 0 || now - s->jr_warn_ms >= 60000u;
-  if (say) s->jr_warn_ms = now ? now : 1;
-  pthread_mutex_unlock(&s->jw_mu);
-  if (!say) return;
+  if (!dns_said_once_per(&s->jr_warn_ms, (int64_t)st_now_ms(), 60000)) return;
   const uint64_t wait = atomic_load_explicit(&s->jr_pub, memory_order_relaxed) - atomic_load_explicit(&s->jr_tail, memory_order_relaxed);
   if (st == JW_NOSPACE)
     st_log(s, 4, "store: the journal cannot be written: no space (%d); %" PRIu64 " bytes wait, new records are refused until there is room (store.journal.state=nospace)", err, wait);
@@ -2757,12 +2754,7 @@ static void wr_unlock_raw(store_t *s) {
     atomic_store_explicit(&s->wl_max_site, site, memory_order_relaxed);
   }
   if (h >= 1000) wl_site_note(s, site, h);
-  bool say = false;
-  if (h >= 1000000u) {
-    const uint64_t now = st_now_ms();
-    say = s->wl_log_ms == 0 || now - s->wl_log_ms >= 60000u;
-    if (say) s->wl_log_ms = now ? now : 1;
-  }
+  const bool say = h >= 1000000u && dns_said_once_per(&s->wl_log_ms, (int64_t)st_now_ms(), 60000);
   retire_t *const rf = s->rq_free;                    /* (retire_run(): released with the mutex given up) */
   s->rq_free = NULL;
   atomic_store_explicit(&s->wl_owner, 0, memory_order_relaxed);
@@ -5280,12 +5272,6 @@ static inline unsigned depth_bucket(unsigned labels) { return labels > 63 ? 63 :
 
 static void degraded_end(store_t *s);
 static inline bool is_nospc(int r) { return r == -ENOSPC || r == -EFBIG || r == -EDQUOT; }
-static bool rl_ok(uint64_t *last, uint64_t every_ms) {                       /* a log line that may be said once in every_ms */
-  uint64_t now = st_now_ms();
-  if (*last && now - *last < every_ms) return false;
-  *last = now;
-  return true;
-}
 static void note_error(store_t *s, int r) {
   if (is_nospc(r)) {
     atomic_fetch_or(&s->state, STORE_ST_DEGRADED_NOSPC);
@@ -5575,9 +5561,7 @@ bool store_journal_wait_slice(store_t *s, unsigned factor, store_jwait_t *w, uns
   pthread_mutex_lock(&s->bg_mu);
   while (!s->bg_stop && s->ck_ends == w->ends && atomic_load_explicit(&s->jbytes, memory_order_relaxed) >= w->lim) {
     if (!w->waited) {
-      const uint64_t now = st_now_ms();
-      w->warn = s->jw_warn_ms == 0 || now - s->jw_warn_ms >= 60000u;
-      if (w->warn) s->jw_warn_ms = now ? now : 1;
+      w->warn = dns_said_once_per(&s->jw_warn_ms, (int64_t)st_now_ms(), 60000);
       s->bg_kick = true;                                 /* (the checkpoint thread begins one when none runs: the journal is over journal_max_bytes) */
       pthread_cond_broadcast(&s->bg_cv);
       w->waited = true;
@@ -6361,7 +6345,7 @@ static void degraded_begin(store_t *s) {
     atomic_store_explicit(&s->space_level, 2, memory_order_relaxed);
   }
   atomic_fetch_or(&s->state, STORE_ST_DEGRADED_NOSPC);
-  if (rl_ok(&s->last_err_ms, 60000)) {
+  if (dns_said_once_per(&s->last_err_ms, (int64_t)st_now_ms(), 60000)) {
     uint64_t dead = 0;
     space_dead_totals(s, &dead);
     st_log(s, 3, "store: no room for zone images: %" PRIu64 " bytes are free on the file system, %" PRIu64 " of them are kept for the cleaner; the store holds %" PRIu64 " bytes, %" PRIu64
@@ -7380,7 +7364,7 @@ static void space_checkpoint(store_t *s) {
       break;
     }
   }
-  if ((VG(s, V_HWM) > s->zt.reserve / ST_REC / 5 * 4 || VG(s, V_NX_USED) > s->nx.reserve / 5 * 4) && rl_ok(&s->last_resv_warn_ms, 600000))
+  if ((VG(s, V_HWM) > s->zt.reserve / ST_REC / 5 * 4 || VG(s, V_NX_USED) > s->nx.reserve / 5 * 4) && dns_said_once_per(&s->last_resv_warn_ms, (int64_t)st_now_ms(), 600000))
     st_log(s, 4, "store: the tables are over 80 %% of the address space reserved for them: %" PRIu64 " of %" PRIu64 " zones, %" PRIu64 " of %" PRIu64 " bytes of long names; at the limit new zones are not "
                  "stored (served from the database): raise `store-max-zones` in the database block and restart", (uint64_t)VG(s, V_HWM), (uint64_t)(s->zt.reserve / ST_REC), (uint64_t)VG(s, V_NX_USED), (uint64_t)s->nx.reserve);
   const int64_t avail = atomic_load_explicit(&s->avail_est, memory_order_relaxed);
@@ -7406,7 +7390,7 @@ static void space_checkpoint(store_t *s) {
     if ((uint64_t)avail < low || (full_h && full_h < 24) || pending > (uint64_t)avail) lvl = 1;
   }
   atomic_store_explicit(&s->space_level, lvl, memory_order_relaxed);
-  if (lvl == 1 && rl_ok(&s->last_warn_ms, 600000)) {
+  if (lvl == 1 && dns_said_once_per(&s->last_warn_ms, (int64_t)st_now_ms(), 600000)) {
     uint64_t dead = 0;
     space_dead_totals(s, &dead);
     char tf[240] = "";

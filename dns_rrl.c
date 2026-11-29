@@ -2,6 +2,7 @@
 #include "dns_rrl.h"
 #include "dns_server_internal.h"
 #include "dns_utils.h"
+#include "dns_said_once.h"
 #include "dns_siphash.h"
 
 #include <arpa/inet.h>
@@ -375,11 +376,9 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
     }
     /* BIND logs once per limit episode, not once per response: at most one line a second here
      * (log-only mode only; the line carries the number of lines left out) */
-    static _Atomic int64_t last_log_ms = INT64_MIN / 2;
+    static _Atomic int64_t last_log_ms;
     static _Atomic uint64_t suppressed = 0;
-    int64_t last = atomic_load_explicit(&last_log_ms, memory_order_relaxed);
-    if (now_ms - last >= 1000 &&
-        atomic_compare_exchange_strong_explicit(&last_log_ms, &last, now_ms, memory_order_relaxed, memory_order_relaxed)) {
+    if (dns_said_once_per(&last_log_ms, now_ms, 1000)) {
       uint64_t skipped = atomic_exchange_explicit(&suppressed, 0, memory_order_relaxed);
       syslog(LOG_INFO, "[RRL] would rate-limit %s (log-only, %llu more since the last line)", ip_str,
              (unsigned long long)skipped);
