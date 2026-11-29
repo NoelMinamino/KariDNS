@@ -69,26 +69,37 @@ use_direct_mirror() {
 
 path="the configured mirrors"
 [ -f "$OVERRIDE" ] && path="pkg.FreeBSD.org directly"
-if [ -n "$force" ] || [ ! -f "$MARK" ]; then
+
+# update the catalogue: the configured mirrors first; pkg.FreeBSD.org directly only when they failed.  Returns 1 when both failed.
+refresh() {
     if update_pkg; then
         log "catalogue updated through $path"
-    else
+        return 0
+    fi
+    if [ ! -f "$OVERRIDE" ] && use_direct_mirror; then
         path="pkg.FreeBSD.org directly"
-        if use_direct_mirror && update_pkg; then
-            log "catalogue updated through $path (the configured mirrors failed)"
-        else
-            path="the catalogue and package files already there"
-            log "pkg update failed on the configured mirrors and on pkg.FreeBSD.org"
-            [ "$#" -gt 0 ] || exit 1
-        fi
+    fi
+    if [ "$path" = "pkg.FreeBSD.org directly" ] && update_pkg; then
+        log "catalogue updated through $path (the configured mirrors failed)"
+        return 0
+    fi
+    log "pkg update failed on the configured mirrors and on pkg.FreeBSD.org"
+    return 1
+}
+
+if [ -n "$force" ] || [ ! -f "$MARK" ]; then
+    if ! refresh; then
+        path="the catalogue and package files already there"
+        [ "$#" -gt 0 ] || exit 1
     fi
 else
     log "catalogue already updated in this VM; not fetched again"
 fi
 [ "$#" -gt 0 ] || exit 0
 
-# the install: pkg install would update the catalogue again (and fail on the same outage); REPO_AUTOUPDATE=NO leaves that to the step above.  A
-# package that cannot be fetched is tried three times, the last one through pkg.FreeBSD.org when that was not in use yet.
+# the install: pkg install would update the catalogue again (and fail on the same outage); REPO_AUTOUPDATE=NO leaves that to the step above.  When an
+# install fails, the catalogue is forced to be fetched again (pkg update -f) before the next try: an install can upgrade pkg itself (2.7.5 -> 2.9.3 on
+# 2026-11-29), and the new pkg cannot open the old catalogue ("need to re-create repo ... 'pkg update' required", "wrong packagesite").
 export REPO_AUTOUPDATE=NO
 for try in 1 2 3; do
     if pkg install -y "$@"; then
@@ -97,7 +108,8 @@ for try in 1 2 3; do
     fi
     log "pkg install $* failed (try $try of 3)"
     [ "$try" -lt 3 ] || break
-    [ "$try" -eq 2 ] && use_direct_mirror
     sleep "$PKG_RETRY_SLEEP"
+    force=-f
+    refresh
 done
 exit 1
