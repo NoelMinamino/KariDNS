@@ -973,12 +973,13 @@ static int run_mode(const char *mode) {
         CHECK(db_ingest_test_fill_limit(0, 0, 16, 4) == 384 && db_ingest_test_fill_limit(0, 0, 16, 8) == 896 && db_ingest_test_fill_limit(0, 0, 16, 16) == 1024);   /* (128 for each worker of the fill, at most 1024) */
         CHECK(db_ingest_test_fill_limit(1, 0, 8, 8) == 2 && db_ingest_test_fill_limit(0, 1, 8, 8) == 2);
         CHECK(db_ingest_test_fill_limit(5, 5, 256, 8) == 32 && db_ingest_test_fill_limit(1, 0, 2, 1) == 1 && db_ingest_test_fill_limit(1, 0, 64, 1) == 16);
-        {   /* the rule of the hold (fill_hold_of()), as it is now: a query or a lookup that waits, an attach backlog of 32 requests or more, or a checkpoint (with no query too) */
-            extern bool db_ingest_test_fill_hold(uint32_t nwq, uint32_t nlq, uint64_t att, bool ck);
-            CHECK(!db_ingest_test_fill_hold(0, 0, 0, false) && !db_ingest_test_fill_hold(0, 0, 31, false));
-            CHECK(db_ingest_test_fill_hold(1, 0, 0, false) && db_ingest_test_fill_hold(0, 1, 0, false));
-            CHECK(db_ingest_test_fill_hold(0, 0, 32, false) && db_ingest_test_fill_hold(0, 0, 40, false));
-            CHECK(db_ingest_test_fill_hold(0, 0, 0, true));                                  /* (a checkpoint holds the fill with no query) */
+        {   /* the rule of the hold (fill_hold_of(), plan A C4): a query or a lookup that waits, the store threads behind on an attach ring, or a checkpoint while an attach waits */
+            extern bool db_ingest_test_fill_hold(uint32_t wait, uint32_t att, bool behind, bool ck);
+            CHECK(!db_ingest_test_fill_hold(0, 0, false, false) && !db_ingest_test_fill_hold(0, 40, false, false));   /* (a backlog of requests the store threads keep up with holds nothing: was 32) */
+            CHECK(db_ingest_test_fill_hold(1, 0, false, false) && db_ingest_test_fill_hold(2, 0, false, true));
+            CHECK(db_ingest_test_fill_hold(0, 0, true, false) && db_ingest_test_fill_hold(0, 1, true, false));
+            CHECK(!db_ingest_test_fill_hold(0, 0, false, true));                              /* (a checkpoint with no attach waiting holds nothing: it held before) */
+            CHECK(db_ingest_test_fill_hold(0, 1, false, true));
         }
         {   /* the places the lookups may take (lk_share()): three quarters, but one place is always left to the fetches of zones (the share was all of the places at 1 to 3) */
             extern uint32_t db_ingest_test_lk_share(uint32_t conc);

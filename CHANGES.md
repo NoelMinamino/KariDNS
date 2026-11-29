@@ -71,7 +71,7 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   its way; a fill that queries stall is counted (`store.ingest.fill_stalled_windows`, one WARNING a minute) and goes on
   by itself; one in which reads of the database fail is counted apart (`store.ingest.fill_failed_windows`). The loader
   drops a request of the fill that waited 30 s (the Backend gave it up), and a request it did not answer in time is
-  counted apart (`store.ingest.fetch_timeouts`), not as a failed read of the database. While attaches of queries queue up the fill is held to a quarter of `fetch-concurrency` in flight (at most 32; `store.ingest.fill_throttled`).
+  counted apart (`store.ingest.fetch_timeouts`), not as a failed read of the database. While the store threads are behind with the attaches of queries (an attach request waited 300 ms, the age of the cold admission), or a checkpoint runs while an attach waits, the fill is held to a quarter of `fetch-concurrency` in flight (at most 32; `store.ingest.fill_throttled`); one signal says what waits, shown as `store.ingest.fgp.*`.
 - **The unlogged first fill begins when the store opens empty** (#279), not at the first pass: under
   queries from the start the lookups used to make the store non-empty and the whole fill ran with its journal. With
   no pass in 10 minutes it is given up (logged fill). Secondary copies are never written in it (put off to its end).

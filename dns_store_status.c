@@ -599,6 +599,10 @@ static void add_lookup(list_t *l) {
   U("store.ingest.fill_throttled_ms", k->fill_throttled_ms);
   U("store.ingest.fill_throttled_ck_ms", k->fill_throttled_ck_ms);
   U("store.ingest.fill_limit", k->fill_limit);
+  U("store.ingest.fgp.wait", k->fgp_wait);
+  U("store.ingest.fgp.fly", k->fgp_fly);
+  U("store.ingest.fgp.att", k->fgp_att);
+  U("store.ingest.fgp.behind", k->fgp_behind);
   U("store.ingest.fill_stalled_windows", k->fill_stalls);
   U("store.ingest.fill_failed_windows", k->fill_failed_windows);
   U("store.ingest.fetch_timeouts", k->fetch_timeouts);

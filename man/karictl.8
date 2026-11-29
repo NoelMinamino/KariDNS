@@ -1501,24 +1501,33 @@ queries meanwhile
 \fBstore.ingest.fill_throttled\fR, \fBstore.ingest.fill_stalled_windows\fR, \fBstore.ingest.fill_failed_windows\fR
 0.7: times the fill was held to its old share (a quarter of
 \fBfetch\-concurrency\fR, 1 to 32 bodies in flight: 4 with the defaults,
-\fBloader\-threads 1\fR) because attaches of queries waited or a checkpoint of
-the store ran; windows of a minute in which the fill had work and no body of it
-came (queries took the loader first: a WARNING says so, a NOTICE when it goes
-on); \fBfill_failed_windows\fR: windows without progress in which reads of the
-database failed (the fill's, or any), which the WARNING says instead ("reads of
-the database failed"); a body the loader answered busy or did not answer in time
-is the loader being behind, as under a flood of queries, and leaves the window a
-stall of the queries
+\fBloader\-threads 1\fR) because queries waited, the store threads were behind
+with the attaches of queries (an attach request waited 300 ms), or a checkpoint
+of the store ran while an attach waited; windows of a minute in which the fill
+had work and no body of it came (queries took the loader first: a WARNING says
+so, a NOTICE when it goes on); \fBfill_failed_windows\fR: windows without
+progress in which reads of the database failed (the fill's, or any), which the
+WARNING says instead ("reads of the database failed"); a body the loader
+answered busy or did not answer in time is the loader being behind, as under a
+flood of queries, and leaves the window a stall of the queries
 .TP 8
 \fBstore.ingest.fill_throttled_ms\fR, \fBstore.ingest.fill_throttled_ck_ms\fR, \fBstore.ingest.fill_limit\fR
 0.7: the time (ms) the fill's limit of bodies in flight was below its maximum
 (\fBloader\-threads\fR - 1 times 128, 256 to 1024), for any reason (queries or
-lookups waited, the attach rings were behind, a checkpoint ran); the part of it
-in which a checkpoint of the store was the only reason; and the limit the ingest
-thread used last (a gauge). The ingest thread adds the time when a hold ends and
-every 10 s while it lasts; while the fill does not ask for its limit (it waits 5
-s to retry failed reads, waits for the store's journal, or has no loader)
-nothing is counted
+lookups waited, the store threads were behind on the attach rings, a checkpoint
+ran while an attach waited); the part of it in which a checkpoint of the store
+was the only reason; and the limit the ingest thread used last (a gauge). The
+ingest thread adds the time when a hold ends and every 10 s while it lasts;
+while the fill does not ask for its limit (it waits 5 s to retry failed reads,
+waits for the store's journal, or has no loader) nothing is counted
+.TP 8
+\fBstore.ingest.fgp.wait\fR, \fBstore.ingest.fgp.fly\fR, \fBstore.ingest.fgp.att\fR, \fBstore.ingest.fgp.behind\fR
+0.7: the foreground pressure the ingest thread read when it last set the fill's
+limit (gauges): requests of queries and lookups it holds, fetches in flight at
+the loader that are not the fill's, attach requests waiting for a store thread,
+and 1 while the store threads are behind on an attach ring. The fill is held to
+its old share while \fBwait\fR is not 0, \fBbehind\fR is 1, or a checkpoint runs
+while \fBatt\fR is not 0
 .TP 8
 \fBstore.ingest.fetch_timeouts\fR
 0.7: fetches the loader did not answer within the time the ingest thread waits

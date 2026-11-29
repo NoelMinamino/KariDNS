@@ -14,6 +14,8 @@
 # Phase 2, a database that cannot be read (W3): five zones, `store none`, a zone taken out of memory (karictl evict) and the database file moved away: an ordinary query for it is not
 # answered (dag: no answer), counted (store.park.drop.failed); an AXFR of a zone that is out of memory gets SERVFAIL + EDE 14 (transfers are not ordinary queries); one WARNING line
 # in a window says how many queries were not answered (KARIDNS_TEST_DBDOWN_LOG_S=2), not one line a query.
+# Phase 5 (0.7 plan A), the fill alone with bulk checkpoints every 500 ms (KARIDNS_TEST_STORE_BULK_MS): a checkpoint with no attach waiting does not hold the fill (store.checkpoint.count > 0,
+# store.ingest.fill_throttled_ms and .fill_throttled_ck_ms 0; before plan A every checkpoint held it), and store.ingest.fgp.* is reported.
 # Phase 3, a flood of queries stalls the fill (loader-threads 1) while bodies of the fill expire (KARIDNS_TEST_FETCH_TIMEOUT_MS=1500): a stall of the queries'
 # (store.ingest.fill_stalled_windows), not a failure.  Phase 4, the fill's reads fail (the test loader's KARIDNS_TEST_FILL_FAIL=1): store.ingest.fill_failed_windows, not a stall.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./dnsqps, ./karictl, the server and the loader with the test switches (./karidns and ./karidns-dbloader of `make coverage`,
@@ -69,9 +71,9 @@ PA=$(kari_port 0 $((23000 + $$ % 15000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"      # (the evict command leaks what it takes out of memory on purpose)
 
-PHASES=${FFL_PHASES:-1 3 4 2}                # (1: the fills, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
+PHASES=${FFL_PHASES:-1 5 3 4 2}              # (1: the fills, 5: checkpoints with no query, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
 mkdir "$T/db"
-case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*)
+case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*)
     echo "== the database: $NZ zones, the loader waits $DELAY ms before every read of its fetch pool"
     sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 11 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
     chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
@@ -307,6 +309,25 @@ FR=$(grep 'fetch reads in' "$T/a.log" | tail -1)
 ZPR=$(echo "$FR" | sed -n 's/.*(\([0-9.]*\) zones a read).*/\1/p')
 echo "  loader: $FR"
 perl -e "exit(!(${ZPR:-0} >= 32))" && pass "the fill reads ${ZPR} zones a read (at least 32: before, about 2)" || fail "the fill reads ${ZPR:-?} zones a read"
+stop_srv
+;; esac
+
+case " $PHASES " in *" 5 "*)
+# a checkpoint holds the fill only while an attach of a query waits (plan A C4): with no query none waits, so the bulk checkpoints of the fill hold nothing
+echo "== the fill alone with bulk checkpoints every 500 ms: no hold"
+rm -rf "$T/store"
+conf "$T/db/z.db" "loader-threads 4; store \"$T/store\"; memory-limit 4g;"
+SRV_ENV="KARIDNS_TEST_STORE_BULK_MS=500"
+start_srv
+SRV_ENV=""
+waitfor 60 ctl_up || fail "the control channel did not answer"
+waitfor "$MAXS" stored_all && pass "the store holds all $NZ zones" || fail "the store holds $(sf store.zones.stored) of $NZ zones"
+FTH="checkpoints=$(sf store.checkpoint.count) fill_throttled=$(sf store.ingest.fill_throttled) fill_throttled_ms=$(sf store.ingest.fill_throttled_ms) fill_throttled_ck_ms=$(sf store.ingest.fill_throttled_ck_ms) fgp: wait=$(sf store.ingest.fgp.wait) fly=$(sf store.ingest.fgp.fly) att=$(sf store.ingest.fgp.att) behind=$(sf store.ingest.fgp.behind)"
+echo "  $FTH"
+[ "$(sf store.checkpoint.count)" -gt 0 ] 2>/dev/null && pass "checkpoints ran during the fill ($(sf store.checkpoint.count))" || fail "no checkpoint during the fill: the case is not tested ($FTH)"
+[ "$(sf store.ingest.fill_throttled_ck_ms)" = 0 ] && [ "$(sf store.ingest.fill_throttled_ms)" = 0 ] && [ "$(sf store.ingest.fill_throttled)" = 0 ] \
+    && pass "a checkpoint with no attach waiting does not hold the fill (fill_throttled, _ms, _ck_ms all 0)" || fail "the fill was held with no query: $FTH"
+echo "$FTH" | grep -Eq 'wait=[0-9]+ fly=[0-9]+ att=[0-9]+ behind=[01]$' && pass "karictl store reports the foreground pressure (store.ingest.fgp.*)" || fail "store.ingest.fgp.* missing: $FTH"
 stop_srv
 ;; esac
 

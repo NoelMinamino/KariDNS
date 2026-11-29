@@ -5327,21 +5327,26 @@ so); a window without progress in which reads of the database failed is counted
 and said apart (\fBstore.ingest.fill_failed_windows\fR, "reads of the database
 failed"); bodies the loader answered busy or did not answer in time
 (\fBstore.ingest.fetch_timeouts\fR) leave it a stall of the queries. While the
-workers' attach rings hold 32 requests or more (the store threads are behind
-with the attaches of queries) the fill is held to its old share as while queries
-wait (\fBstore.ingest.fill_throttled\fR). The loader reads up to 16 requests of
-queries together (up to 64 while more than 16 of them queue) and up to 128 of
-the fill, and leaves one worker to the queries: \fBloader\-threads\fR - 1
-workers read the fill and the last one only the queries, the warm-up and the
-lookups; with \fBloader\-threads 1\fR (a small server) the one worker does both,
-and a batch of the fill is 128 zones only while no query came in the last
-second. A zone that a query waits for is not read again by the fill (the query's
-read brings it). The loader says how it read in one line a minute while it
-reads, and once when it stops (\fBfetch reads in 60 s: queries 120 reads 130
-zones, fill 400 reads 51200 zones (128.0 zones a read)\fR, LOG_INFO). The ingest
-thread waits for the store's journal at 4 times its limit (the disk is behind
-the fill's writes) in slices of 5 ms and makes the requests of queries between
-them, so a lookup or a fetch of a query never waits for a checkpoint
+store threads are behind with the attaches of queries (the oldest request of an
+attach ring has waited 300 ms, the same age at which a query for a name whose
+pages are not in memory is no longer handed to them), or while a checkpoint of
+the store runs and an attach waits, the fill is held to its old share as while
+queries wait (\fBstore.ingest.fill_throttled\fR); a backlog the store threads
+keep up with, or a checkpoint with no attach waiting, does not hold
+it. \fBkarictl store\fR shows what the ingest thread read last
+(\fBstore.ingest.fgp.*\fR). The loader reads up to 16 requests of queries
+together (up to 64 while more than 16 of them queue) and up to 128 of the fill,
+and leaves one worker to the queries: \fBloader\-threads\fR - 1 workers read the
+fill and the last one only the queries, the warm-up and the lookups; with
+\fBloader\-threads 1\fR (a small server) the one worker does both, and a batch
+of the fill is 128 zones only while no query came in the last second. A zone
+that a query waits for is not read again by the fill (the query's read brings
+it). The loader says how it read in one line a minute while it reads, and once
+when it stops (\fBfetch reads in 60 s: queries 120 reads 130 zones, fill 400
+reads 51200 zones (128.0 zones a read)\fR, LOG_INFO). The ingest thread waits
+for the store's journal at 4 times its limit (the disk is behind the fill's
+writes) in slices of 5 ms and makes the requests of queries between them, so a
+lookup or a fetch of a query never waits for a checkpoint
 (\fBstore.ingest.journal_wait_slices\fR counts the slices). \fBkarictl
 dbstatus\fR shows the share of the ingest thread the bodies of the fill took
 (\fBfill_busy=P%\fR in the \fBfetchq:\fR line, next to \fBingest_busy\fR). A
@@ -5940,9 +5945,9 @@ checkpoints of 24-31 s, and 40-96 % of the queries of those seconds
 lost). KariDNS does three things about it: in an unlogged fill the checkpoint
 thread syncs the segments each time 128 MiB more were written
 (\fBstore.bulk.presyncs\fR), so that a bulk checkpoint's own sync finds little
-left; while a checkpoint runs the fill is held to its old share, a quarter of
-\fBfetch\-concurrency\fR (1 to 32 bodies in flight, 4 with the defaults;
-\fBstore.ingest.fill_throttled\fR, and the time held
+left; while a checkpoint runs and an attach of a query waits the fill is held to
+its old share, a quarter of \fBfetch\-concurrency\fR (1 to 32 bodies in flight,
+4 with the defaults; \fBstore.ingest.fill_throttled\fR, and the time held
 \fBstore.ingest.fill_throttled_ms\fR), and while the attach rings hold requests
 a bulk checkpoint writes its tables at 32 MiB/s instead of 256
 (\fBstore.checkpoint.slow_bytes\fR, \fB.slow_paced_us\fR; the checkpoint takes
