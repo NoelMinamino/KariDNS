@@ -308,7 +308,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   (A and AAAA included). Now the one table of fixed sizes refuses them on every path: the transfer is rejected and the
   old zone kept, an UPDATE gets FORMERR, a loader image fails its zone. `karicheck zone` and `karidns-dbloader --check`
   warn about an LP whose FQDN is its owner name (`zone.lp.fqdn-owner`, RFC 6742 §2.4.1.2).
-- **The structure of the RDATA is one rule for every path** (#PRNUM): a DS digest, an SSHFP fingerprint or TLSA data of
+- **The structure of the RDATA is one rule for every path** (#338): a DS digest, an SSHFP fingerprint or TLSA data of
   the wrong size for a known digest / fingerprint / matching type, a ZONEMD digest of the wrong size, a CAA tag that is
   not 1-255 letters and digits, an HINFO that is not two strings, and the other rules of karidns(8) "The structure of
   the RDATA" were served from a zone file (`karicheck` reported some) and kept from a transfer, so the zone failed when
