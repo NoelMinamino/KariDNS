@@ -233,6 +233,9 @@
 #define KDB_FEAT_LOOKUP_BODY 0x4u    /* HELLO features: the loader answers FETCH_REQ mode KDB_FETCH_LOOKUP_FULL with LOOKUP_RESULT and, when it found a zone, the body of that zone (0.7 first start) */
 #define KDB_FEAT_IMAGE 0x8u          /* HELLO features: the loader sends a zone as a zone image (ZONE_BEGIN flag KDB_ZF_IMAGE, ZONE_IMAGE messages), tag 6 says which image version (0.7 M3) */
 #define KDB_FEAT_BATCH_STATUS 0x10u  /* HELLO features: the loader reads BATCH_RESULT tag 7 (the batch was not recorded by the store) and does not go past such a batch (0.7) */
+/* 0.7 plan A: the pressure of the foreground (requests of queries that wait) at which the fill's share of the paths it shares with the queries halves: the Backend's limit of the fill's bodies in flight
+ * is max(R, fmax * FGP_HALF / (FGP_HALF + P)) (dns_db_ingest.c fill_limit_of()).  4 is bulk_reserve() at the default fetch-concurrency 16: the share halves when as many requests wait as the fill's floor has bodies */
+#define FGP_HALF 4u
 #define KDB_MF_VERIFY 0x1u           /* MANIFEST_BEGIN flags: a verify pass (entries carry digests; reserved) */
 #define KDB_MF_PLAIN 0x2u            /* ... a plain PowerDNS schema: no stamps, serials */
 #define KDB_EF_STAMPED 0x1u          /* MANIFEST / CHANGES entry flags: the stamp (generation, changed_at) is real */

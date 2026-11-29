@@ -1644,8 +1644,9 @@ static uint32_t bulk_reserve_for(uint32_t conc) {
 static uint32_t bulk_reserve(void) { return bulk_reserve_for(atomic_load_explicit(&g_fetch_conc, memory_order_relaxed)); }
 /* 0.7 first-fill latency (W1, W5): the bodies of the fill take no place of fetch-concurrency: every place is the queries' (their fetches and lookups), and the fill has a limit of its own, its
  * bodies in flight: fill_max_for(loader-threads) (256..1024) while no request of a query waits (the wait queue and the lookup queue are empty), so that the loader reads whole IN statements (DB_IN_MAX zones; with
- * 32 in flight spread over the workers it read about 2 zones a statement, PostgreSQL 10M zones 2556 s against SQLite3's 490 s), and back to the old share (bulk_reserve(), at most 32) while
- * one waits: the fill makes no new request then, and the queries come first.  What bounds the load of the database is loader-threads (the loader's workers read; the requests in flight only
+ * 32 in flight spread over the workers it read about 2 zones a statement, PostgreSQL 10M zones 2556 s against SQLite3's 490 s).  0.7 plan A: while requests of queries wait the limit falls
+ * with their number P, max(R, fmax * FGP_HALF / (FGP_HALF + P)) (fill_limit_of(); before, one waiting request cut it from fmax to R at once), and it is R, the old share (bulk_reserve(),
+ * at most 32), while the store threads are behind or a checkpoint runs while an attach waits: the fill makes no new request above it then, and the queries come first.  What bounds the load of the database is loader-threads (the loader's workers read; the requests in flight only
  * wait in its queue), and the loader leaves one worker to the queries (fq_bg_cap(), karidns_dbloader.c). */
 
 #define ING_FILL_NFREQ_MIN 256
@@ -1661,12 +1662,20 @@ static uint32_t fill_max_for(uint32_t loader_threads) {
 }
 static _Atomic uint32_t g_fill_max = ING_FILL_NFREQ_MIN;   /* fill_max_for(loader-threads), set_fetch_limits() */
 static void fill_max_set(uint32_t loader_threads) { atomic_store_explicit(&g_fill_max, fill_max_for(loader_threads), memory_order_relaxed); }
-static uint32_t fill_limit_calc(uint32_t nwq, uint32_t nlq, uint32_t conc, uint32_t fmax) { return nwq == 0 && nlq == 0 ? fmax : bulk_reserve_for(conc); }
+/* the limit at pressure p (requests of queries that wait for the ingest thread or for an attach), or R when sat (the store threads are behind, a checkpoint while an attach waits).  64-bit: no
+ * overflow at p = 2^32 - 1 + 2^32 - 1 */
+static uint32_t fill_limit_of(uint64_t p, bool sat, uint32_t conc, uint32_t fmax) {
+  const uint32_t r = bulk_reserve_for(conc);
+  if (r >= fmax) return fmax;
+  if (sat) return r;
+  const uint64_t l = (uint64_t)fmax * FGP_HALF / (FGP_HALF + p);
+  return l > r ? (uint32_t)l : r;
+}
 /* 0.7 first-fill latency (W2): the attaches of stored zones for queries wait behind the fill's writes (the store threads read the segments while the fill writes them and its checkpoints sync
  * them: pc31, PostgreSQL 10M zones under load, store.cold.p99 1.4 s).  0.7 plan A: one signal says what waits for the paths the fill shares, the foreground pressure (fgp_t, fgp_read()), and the
- * fill is held to its old share while queries wait for the ingest thread, while the store threads are behind on an attach ring (the age of park_cold_admit(), PARK_ATT_BEHIND_MS: one rule), or
+ * fill's limit falls with what waits (fill_limit_of(): the queries that wait for the ingest thread and the attaches), and it is held to its old share while the store threads are behind on an attach ring (the age of park_cold_admit(), PARK_ATT_BEHIND_MS: one rule), or
  * while a checkpoint of the store runs and an attach waits (the reads of the attaches wait behind its sync; with no attach waiting the checkpoint holds nothing).  store.ingest.fill_throttled counts
- * the times a hold began. */
+ * the times the limit went below its maximum. */
 typedef struct {
   uint32_t wait;    /* requests of queries the ingest thread holds and cannot hand on yet: the wait queue and the lookups (nwq + nlq) */
   uint32_t fly;     /* fetches in flight at the loader that are not the fill's (nfreq - nbulk) */
@@ -1696,9 +1705,9 @@ static _Atomic uint64_t g_fill_throttled;
 #define FILL_THR_OTHER 2
 static _Atomic uint64_t g_fill_thr_ns, g_fill_thr_ck_ns;
 static _Atomic uint32_t g_fill_limit_last;
-/* the rule of the hold (the fill keeps only its share, bulk_reserve()): a query or a lookup waits for the ingest thread, the store threads are behind on an attach ring, or a checkpoint
- * of the store runs while an attach waits */
-static bool fill_hold_of(const fgp_t *p) { return p->wait || p->behind || (p->ck && p->att > 0); }
+/* the rule of the saturation (the fill keeps only its share, bulk_reserve(), whatever P is): the store threads are behind on an attach ring, or a checkpoint of the store runs while an attach
+ * waits.  Requests of queries that wait lower the limit along the curve of fill_limit_of(), and do not saturate it */
+static bool fill_hold_of(const fgp_t *p) { return p->behind || (p->ck && p->att > 0); }
 static uint8_t fill_thr_why(bool waits, bool behind, bool ck) { return waits || behind ? FILL_THR_OTHER : (ck ? FILL_THR_CK : 0); }
 static void fill_thr_note(uint8_t *st, int64_t *since, uint8_t why, int64_t now) {
   if (*st && now > *since) {
@@ -1714,29 +1723,29 @@ static void fill_thr_end(ing_t *g) {
 }
 /* the fill asks for its limit (bulk_take()) */
 static bool fill_asks(const ing_t *g) { return g->bg_on && g->fetch_fd >= 0 && dbdir() && !(g->bg_retry_ms && now_ms() < g->bg_retry_ms); }
-/* queries wait: the fill is held for them also in a pass of fetch_issue() that does not ask for its limit (no body of the fill is taken while they wait and it has its share) */
+/* queries wait: the fill is held for them also in a pass of fetch_issue() that does not ask for its limit (its limit is below the maximum while they wait: fill_limit_of()) */
 static void fill_thr_check(ing_t *g) {
   if (!g->qonly && (g->nwq || g->nlq) && g->fill_thr != FILL_THR_OTHER && fill_asks(g)) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, FILL_THR_OTHER, mono_ns());
 }
 static uint32_t fill_limit(ing_t *g) {
   fgp_t p;
   fgp_read(g, &p);
-  const bool hold = fill_hold_of(&p);
-  if (p.wait == 0) {                                         /* (a hold that no query waiting explains is counted once, when it begins: store.ingest.fill_throttled) */
-    if (hold && !g->fill_held) atomic_fetch_add_explicit(&g_fill_throttled, 1, memory_order_relaxed);
-    g->fill_held = hold;
-  }
-  const uint32_t lim = fill_limit_calc(hold ? 1 : 0, 0, atomic_load_explicit(&g_fetch_conc, memory_order_relaxed), atomic_load_explicit(&g_fill_max, memory_order_relaxed));
-  const uint8_t why = fill_thr_why(p.wait > 0, p.behind, p.ck && p.att > 0);
+  const bool sat = fill_hold_of(&p);
+  const uint32_t fmax = atomic_load_explicit(&g_fill_max, memory_order_relaxed);
+  const uint32_t lim = fill_limit_of((uint64_t)p.wait + p.att, sat, atomic_load_explicit(&g_fetch_conc, memory_order_relaxed), fmax);
+  const bool hold = lim < fmax;                               /* (a limit below the maximum, any reason, is counted once, when it begins: store.ingest.fill_throttled) */
+  if (hold && !g->fill_held) atomic_fetch_add_explicit(&g_fill_throttled, 1, memory_order_relaxed);
+  g->fill_held = hold;
+  const uint8_t why = !hold ? 0 : fill_thr_why(p.wait > 0 || p.behind || !p.ck, false, true);   /* (a checkpoint is the only reason when no query waits for the ingest thread and the store threads are not behind: then only attaches lower the limit, att > 0, and they wait behind it) */
   if (why != g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, why, mono_ns());
   atomic_store_explicit(&g_fill_limit_last, lim, memory_order_relaxed);
   atomic_store_explicit(&g_fgp_pub, (uint64_t)fgp_u16(p.wait) | ((uint64_t)fgp_u16(p.fly) << 16) | ((uint64_t)fgp_u16(p.att) << 32) | ((uint64_t)p.behind << 48) | ((uint64_t)p.ck << 49) | ((uint64_t)hold << 50), memory_order_relaxed);
   return lim;
 }
 #ifdef KARIDNS_UNIT_TEST
-/* tests: the fill's limit of bodies in flight with nwq requests of queries and nlq lookups waiting, at fetch-concurrency conc and loader-threads lt */
-uint32_t db_ingest_test_fill_limit(uint32_t nwq, uint32_t nlq, uint32_t conc, uint32_t lt) { return fill_limit_calc(nwq, nlq, conc, fill_max_for(lt)); }
-/* tests: the rule of the hold (fill_hold_of()) with wait requests of queries and lookups waiting, att attach requests waiting, the store threads behind or not, a checkpoint running or not */
+/* tests: the fill's limit of bodies in flight at pressure p (requests of queries waiting), saturated or not, at fetch-concurrency conc and loader-threads lt */
+uint32_t db_ingest_test_fill_limit(uint64_t p, bool sat, uint32_t conc, uint32_t lt) { return fill_limit_of(p, sat, conc, fill_max_for(lt)); }
+/* tests: the rule of the saturation (fill_hold_of()) with wait requests of queries and lookups waiting, att attach requests waiting, the store threads behind or not, a checkpoint running or not */
 bool db_ingest_test_fill_hold(uint32_t wait, uint32_t att, bool behind, bool ck) {
   const fgp_t p = { .wait = wait, .fly = 0, .att = att, .behind = behind, .ck = ck };
   return fill_hold_of(&p);
