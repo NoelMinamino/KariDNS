@@ -20,7 +20,7 @@ PKG_CACHEDIR="$CI_CACHE/pkg"
 export PKG_CACHEDIR
 echo "package cache: $PKG_CACHEDIR ($(find "$PKG_CACHEDIR" -name '*.pkg' | wc -l | tr -d ' ') files, $(du -sh "$PKG_CACHEDIR" | cut -f1))"
 if [ "${CI_CCACHE:-0}" = 1 ]; then
-    pkg install -y ccache4
+    sh .github/scripts/pkg-install.sh ccache4
     mkdir -p "$CI_CACHE/bin" "$CI_CACHE/ccache"
     for c in c++ clang++; do ln -sf "$(command -v ccache)" "$CI_CACHE/bin/$c"; done
     cp tests/ci_cc_split.sh "$CI_CACHE/bin/ci_cc_split" && chmod 755 "$CI_CACHE/bin/ci_cc_split"
