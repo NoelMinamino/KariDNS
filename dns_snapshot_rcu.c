@@ -6975,6 +6975,17 @@ void dbreg_reset(void) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
 
+/* fuzzers: free what dbreg_reset() put on the garbage list, without a snapshot publication (the server frees it when the snapshot it retires is drained, gc_retire_locked()).  A harness that
+ * resets the registry per input and never publishes would keep every installed zone referenced from g_garb until the process ends (fuzz_db_stream: 1 KB per exec, out of memory after 45 minutes).
+ * Not for a process that has readers of the snapshot: the elements may still be reachable from a snapshot they hold.  (Like dbreg_reset(), it has no test-only guard: the fuzz builds define none.) */
+void dbreg_reset_drain(void) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    garb_free(&g_garb);
+    g_garb_n = 0;
+    atomic_store_explicit(&g_garb_force, false, memory_order_release);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
 zone_config_t *db_zone_config_new(const char *domain, zone_ext_shared_t *shared) {
     return db_zone_config_new_kind(domain, shared, 0);
 }

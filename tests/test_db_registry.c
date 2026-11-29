@@ -2067,6 +2067,33 @@ static void test_cold_no_garbage(void) {
     dbreg_reset();
 }
 
+/* the fuzzers' reset: dbreg_reset() moves every element to the garbage, which only a snapshot publication frees; dbreg_reset_drain() frees it without one
+ * (fuzz_db_stream resets per input and never publishes: without the drain it kept 1 KB a run, out of memory in 45 minutes) */
+static void test_reset_drain(void) {
+    printf("[TEST] registry: dbreg_reset_drain() frees the garbage a reset leaves when no snapshot is published...\n");
+    server_config_t *cfg = load_conf("view \"default\" { match-clients { any; }; };\n");
+    rebuild(cfg);
+    gc_snapshot_wait_idle();
+    zone_retire_process(true);
+    zone_ext_shared_t *s1 = mk_shared("p", "allow-transfer { 192.0.2.1; };"), *s2 = mk_shared("q", "allow-transfer { 192.0.2.2; };");
+    CHECK(s1 && s2);
+    uint8_t dg[32] = { 1 };
+    char nm[24];
+    for (int i = 0; i < 1200; i++) {
+        snprintf(nm, sizeof(nm), "rd%04d.test.", i);
+        CHECK(dbreg_commit_cold("default", nm, 12000 + i, 1, dg, s1) == 0);
+        CHECK(dbreg_commit_cold("default", nm, 12000 + i, 1, dg, s2) == 0);   /* (the old settings go to the garbage) */
+    }
+    CHECK(dbreg_garbage_due());
+    zone_ext_shared_unref(s1);
+    zone_ext_shared_unref(s2);
+    dbreg_reset();
+    dbreg_reset_drain();
+    CHECK(!dbreg_garbage_due());                                              /* nothing is left that would ask for a publication */
+    dbreg_reset_drain();                                                      /* (a second drain of an empty list is harmless) */
+    CHECK(!dbreg_garbage_due());
+}
+
 static void test_walk_robust(void) {
     printf("[TEST] registry walk in steps: a zone that leaves a chain or a rehash between two steps skips no zone...\n");
     server_config_t *cfg = load_conf("view \"default\" { match-clients { any; }; };\n");
@@ -3307,6 +3334,7 @@ int main(void) {
     test_hot_scan_order();
     test_hot_scan_long_names();
     test_cold_no_garbage();
+    test_reset_drain();
     test_walk_robust();
     test_dir_delta_in_place();
     test_dir_garbage_order();
