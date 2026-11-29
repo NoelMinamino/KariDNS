@@ -7347,6 +7347,43 @@ static int proto_main(const char *self) {
     return bad ? 1 : 0;
 }
 
+/* 0.7 plan A C1: the time the fill's limit is below its maximum (store.ingest.fill_throttled_ms) and the part with a checkpoint as the only reason (.fill_throttled_ck_ms).  Run in the
+ * parent before any ingest thread: the counters are the real ones and nothing else adds to them.  Times in ns, from 1 s on. */
+extern void db_ingest_test_fill_thr(bool tick, bool waits, bool backlog, bool ck, int64_t now_ns);
+static void fill_thr_tests(void) {
+    const int64_t S = 1000000000LL, MS = 1000000LL;
+    store_lookup_t k = lk_stats();
+    CHECK(k.fill_throttled_ms == 0 && k.fill_throttled_ck_ms == 0);
+    db_ingest_test_fill_thr(false, false, false, false, 1 * S);          /* (not held: nothing waits, no backlog, no checkpoint) */
+    db_ingest_test_fill_thr(true, false, false, false, 11 * S);          /* (a window tick with no hold) */
+    db_ingest_test_fill_thr(false, false, false, false, 12 * S);
+    k = lk_stats();
+    CHECK(k.fill_throttled_ms == 0 && k.fill_throttled_ck_ms == 0);      /* (stays 0 while the fill is not held) */
+    db_ingest_test_fill_thr(false, false, false, true, 20 * S);          /* a checkpoint alone holds it ... */
+    db_ingest_test_fill_thr(true, false, false, false, 20 * S + 500 * MS);   /* ... the window tick adds the open hold */
+    k = lk_stats();
+    CHECK(k.fill_throttled_ms == 500 && k.fill_throttled_ck_ms == 500);
+    db_ingest_test_fill_thr(false, false, false, true, 21 * S);          /* (no change of reason: nothing added) */
+    k = lk_stats();
+    CHECK(k.fill_throttled_ms == 500 && k.fill_throttled_ck_ms == 500);
+    db_ingest_test_fill_thr(false, false, false, false, 22 * S);         /* the hold ends: 2 s, all of it the checkpoint's */
+    k = lk_stats();
+    CHECK(k.fill_throttled_ms == 2000 && k.fill_throttled_ck_ms == 2000);
+    db_ingest_test_fill_thr(false, true, false, true, 30 * S);           /* a query waits (with a checkpoint): held, not by the checkpoint alone */
+    db_ingest_test_fill_thr(false, false, true, true, 31 * S);           /* an attach backlog (and the checkpoint): still another reason */
+    db_ingest_test_fill_thr(false, false, false, true, 32 * S);          /* the checkpoint alone from here */
+    db_ingest_test_fill_thr(false, false, false, false, 32 * S + 300 * MS);
+    k = lk_stats();
+    CHECK(k.fill_throttled_ms == 4300 && k.fill_throttled_ck_ms == 2300);
+    for (int i = 0; i < 4; i++) {                                         /* short holds add up in ns: 4 x 0.4 ms is 1 ms more, not 0 */
+        db_ingest_test_fill_thr(false, true, false, false, 40 * S + i * MS);
+        db_ingest_test_fill_thr(false, false, false, false, 40 * S + i * MS + 400000);
+    }
+    db_ingest_test_fill_thr(true, false, false, false, 50 * S);          /* (a tick after the holds: nothing open) */
+    k = lk_stats();
+    CHECK(k.fill_throttled_ms == 4301 && k.fill_throttled_ck_ms == 2300);
+}
+
 /* ---------------------------------------------------------------- M1: the lock file of the directory */
 /* The directory belongs to the user the server runs as, so that user can put anything under the name "lock" before the start.  Run as root, the start is privileged: it must not
  * give a file of root's to the run user (a hard link), wait for a FIFO, follow a link, or trust a file of another user; run by a user, the same files are refused or replaced.
@@ -7549,6 +7586,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && strncmp(argv[1], "proto", 5) == 0 && (argv[1][5] == '4' || argv[1][5] == '5')) return run_settings(argv[1][5] - '0', argv[2]);
     if (argc > 2 && strncmp(argv[1], "proto", 5) == 0 && argv[1][5] >= '0' && argv[1][5] <= '2') return run_proto(argv[1][5] - '0', argv[2]);
     if (argc > 1) return run_mode(strcmp(argv[1], "copy") == 0 ? "copy" : "map");
+    fill_thr_tests();
     if (lock_tests() != 0 || g_failed) { printf("%d checks, %d failed\n", g_checks, g_failed); return 1; }
     printf("lock file: %d checks\n", g_checks);
     /* the second mode is a second process: the ingest thread and the store are process wide */

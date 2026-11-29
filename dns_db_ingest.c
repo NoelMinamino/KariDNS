@@ -366,6 +366,9 @@ typedef struct {
   dbreg_cursor_t apex_cur;               /* ... a few at a time, from here */
   uint32_t funsolicited;       /* zones nobody asked for, discarded (logged the first few) */
   int64_t fill_ns;             /* 0.7 fix 8: the time of the window that the bodies of the fill took (g_ing_fill_pct) */
+  bool fill_held;              /* fill_limit(): the last call with no request of a query waiting held the fill back (attach backlog or checkpoint; store.ingest.fill_throttled) */
+  uint8_t fill_thr;            /* ... the limit is below fill_max_for() now: 0, FILL_THR_CK (a checkpoint only) or FILL_THR_OTHER, since fill_thr_ns (store.ingest.fill_throttled_ms) */
+  int64_t fill_thr_ns;
   bool sresume, fresume;       /* 0.7 fix 8 (priorities): on_stream_readable() / on_fetch_readable() stopped in the middle of what the framer holds because requests of queries were waiting; they go on first when the loop comes back */
   bool fmore;                  /* B2 W5: the last fetch_issue() pass stopped at its bound (requests or time) with work left: the loop serves the streams and comes back */
   /* 0.7 P-B, the wait queue: the requests of queries (a worker's, or a transfer's) that cannot be made now because every place of fetch-concurrency is taken, the fetch-rate
@@ -1660,22 +1663,50 @@ static uint32_t fill_limit_calc(uint32_t nwq, uint32_t nlq, uint32_t conc, uint3
  * held to its old share as while queries wait, and so it is while a checkpoint of the store runs (store.ingest.fill_throttled counts the times it began) */
 #define ING_FILL_ATT_BACKLOG 32
 static _Atomic uint64_t g_fill_throttled;
-static uint32_t fill_limit(const ing_t *g) {
+/* 0.7: how long the limit was below fill_max_for() (any reason: store.ingest.fill_throttled_ms) and the part of it in which a checkpoint of the store was the only reason
+ * (store.ingest.fill_throttled_ck_ms), in ns; the ingest thread adds the time of a hold when it ends and at each window tick (an open hold), and the last limit (store.ingest.fill_limit) */
+#define FILL_THR_CK 1
+#define FILL_THR_OTHER 2
+static _Atomic uint64_t g_fill_thr_ns, g_fill_thr_ck_ns;
+static _Atomic uint32_t g_fill_limit_last;
+static uint8_t fill_thr_why(bool waits, bool backlog, bool ck) { return waits || backlog ? FILL_THR_OTHER : (ck ? FILL_THR_CK : 0); }
+static void fill_thr_note(uint8_t *st, int64_t *since, uint8_t why, int64_t now) {
+  if (*st && now > *since) {
+    atomic_fetch_add_explicit(&g_fill_thr_ns, (uint64_t)(now - *since), memory_order_relaxed);
+    if (*st == FILL_THR_CK) atomic_fetch_add_explicit(&g_fill_thr_ck_ns, (uint64_t)(now - *since), memory_order_relaxed);
+  }
+  *st = why;
+  *since = now;
+}
+static uint32_t fill_limit(ing_t *g) {
   uint32_t nwq = g->nwq;
+  bool backlog = false, ck = false;
   if (nwq == 0 && g->nlq == 0) {
     uint64_t shed, newest, queued;
     park_attach_counts(&shed, &newest, &queued);
-    static bool s_held;                                      /* (this thread only: the last call held the fill back; a hold is counted once, when it begins) */
-    const bool hold = queued >= ING_FILL_ATT_BACKLOG || db_store_ck_running();      /* (or a checkpoint of the store runs: the fill adds no dirty data to its sync, which the reads of the attaches wait behind) */
-    if (hold && !s_held) atomic_fetch_add_explicit(&g_fill_throttled, 1, memory_order_relaxed);
-    s_held = hold;
+    backlog = queued >= ING_FILL_ATT_BACKLOG;
+    ck = !backlog && db_store_ck_running();                  /* (or a checkpoint of the store runs: the fill adds no dirty data to its sync, which the reads of the attaches wait behind) */
+    const bool hold = backlog || ck;
+    if (hold && !g->fill_held) atomic_fetch_add_explicit(&g_fill_throttled, 1, memory_order_relaxed);
+    g->fill_held = hold;                                     /* (a hold is counted once, when it begins) */
     if (hold) nwq = 1;                                       /* (the same limit as for a query that waits) */
   }
-  return fill_limit_calc(nwq, g->nlq, atomic_load_explicit(&g_fetch_conc, memory_order_relaxed), atomic_load_explicit(&g_fill_max, memory_order_relaxed));
+  const uint32_t lim = fill_limit_calc(nwq, g->nlq, atomic_load_explicit(&g_fetch_conc, memory_order_relaxed), atomic_load_explicit(&g_fill_max, memory_order_relaxed));
+  const uint8_t why = fill_thr_why(g->nwq || g->nlq, backlog, ck);
+  if (why != g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, why, mono_ns());
+  atomic_store_explicit(&g_fill_limit_last, lim, memory_order_relaxed);
+  return lim;
 }
 #ifdef KARIDNS_UNIT_TEST
 /* tests: the fill's limit of bodies in flight with nwq requests of queries and nlq lookups waiting, at fetch-concurrency conc and loader-threads lt */
 uint32_t db_ingest_test_fill_limit(uint32_t nwq, uint32_t nlq, uint32_t conc, uint32_t lt) { return fill_limit_calc(nwq, nlq, conc, fill_max_for(lt)); }
+/* tests: the hold time as fill_limit() and the window tick note it (a state of its own; the counters are the real ones), at now_ns */
+void db_ingest_test_fill_thr(bool tick, bool waits, bool backlog, bool ck, int64_t now_ns) {
+  static uint8_t st;
+  static int64_t since;
+  const uint8_t why = tick ? st : fill_thr_why(waits, backlog, ck);
+  if (tick || why != st) fill_thr_note(&st, &since, why, now_ns);
+}
 #endif
 static _Atomic uint32_t g_ing_fill_pct;                    /* the share of the last window (~10 s) the ingest thread spent on the bodies of the fill (what a first fill takes of it) */
 static _Atomic uint64_t g_fetch_issued;   /* fetches of a whole zone sent to the loader (queries, transfers, the warm-up) */
@@ -1798,6 +1829,7 @@ static _Atomic bool g_scan_on;
 static _Atomic uint64_t g_scan_idle;
 static void scan_set(ing_t *g, bool on) {
   g->bg_on = on;
+  if (!on && g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, 0, mono_ns());     /* (no fill, no hold of it) */
   atomic_store_explicit(&g_scan_on, on, memory_order_release);
 }
 uint64_t db_ingest_fill_scan(bool *on) {
@@ -1847,6 +1879,9 @@ bool db_ingest_lookup_stats(store_lookup_t *out) {
   out->drop_zone_failed = park_cnt_get(PARK_CNT_ZONE_FAILED);
   out->jw_slices = atomic_load_explicit(&g_ing_jw_slices, memory_order_relaxed);
   out->fill_throttled = atomic_load_explicit(&g_fill_throttled, memory_order_relaxed);
+  out->fill_throttled_ms = atomic_load_explicit(&g_fill_thr_ns, memory_order_relaxed) / 1000000;
+  out->fill_throttled_ck_ms = atomic_load_explicit(&g_fill_thr_ck_ns, memory_order_relaxed) / 1000000;
+  out->fill_limit = atomic_load_explicit(&g_fill_limit_last, memory_order_relaxed);
   out->fill_stalls = atomic_load_explicit(&g_fill_stalls, memory_order_relaxed);
   out->fill_failed_windows = atomic_load_explicit(&g_fill_failed_windows, memory_order_relaxed);
   out->fetch_timeouts = atomic_load_explicit(&g_fetch_timeouts, memory_order_relaxed);
@@ -5617,6 +5652,7 @@ static void *ingest_thread(void *arg) {
         atomic_store_explicit(&g_ing_busy_pct, (uint32_t)(busy_ns * 100 / (t1 - win_start)), memory_order_relaxed);
         atomic_store_explicit(&g_ing_fill_pct, (uint32_t)(g->fill_ns * 100 / (t1 - win_start)), memory_order_relaxed);
         g->fill_ns = 0;
+        if (g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, g->bg_on && g->fetch_fd >= 0 ? g->fill_thr : 0, t1);   /* (an open hold is added; without a loader it ends) */
         win_start = t1;
         busy_ns = 0;
       }

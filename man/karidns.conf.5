@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-11-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-11-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -5924,9 +5924,11 @@ checkpoints of 24-31 s, and 40-96 % of the queries of those seconds
 lost). KariDNS does three things about it: in an unlogged fill the checkpoint
 thread syncs the segments each time 128 MiB more were written
 (\fBstore.bulk.presyncs\fR), so that a bulk checkpoint's own sync finds little
-left; while a checkpoint runs the fill is held to its old share of 32 bodies in
-flight (\fBstore.ingest.fill_throttled\fR), and while the attach rings hold
-requests a bulk checkpoint writes its tables at 32 MiB/s instead of 256
+left; while a checkpoint runs the fill is held to its old share, a quarter of
+\fBfetch\-concurrency\fR (1 to 32 bodies in flight, 4 with the defaults;
+\fBstore.ingest.fill_throttled\fR, and the time held
+\fBstore.ingest.fill_throttled_ms\fR), and while the attach rings hold requests
+a bulk checkpoint writes its tables at 32 MiB/s instead of 256
 (\fBstore.checkpoint.slow_bytes\fR, \fB.slow_paced_us\fR; the checkpoint takes
 longer, and the range a crash makes the fill read again grows with it). The read
 queue of the pool above (\fBvfs.zfs.vdev.sync_read_max_active\fR, and

@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-11-28" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-11-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -1479,14 +1479,24 @@ data is being loaded; zone transfers and UPDATE still get SERVFAIL + EDE 14)
 queries meanwhile
 .TP 8
 \fBstore.ingest.fill_throttled\fR, \fBstore.ingest.fill_stalled_windows\fR, \fBstore.ingest.fill_failed_windows\fR
-0.7: times the fill was held to its old share (32 bodies in flight) because
-attaches of queries waited or a checkpoint of the store ran; windows of a minute
-in which the fill had work and no body of it came (queries took the loader
-first: a WARNING says so, a NOTICE when it goes on); \fBfill_failed_windows\fR:
-windows without progress in which reads of the database failed (the fill's, or
-any), which the WARNING says instead ("reads of the database failed"); a body
-the loader answered busy or did not answer in time is the loader being behind,
-as under a flood of queries, and leaves the window a stall of the queries
+0.7: times the fill was held to its old share (a quarter of
+\fBfetch\-concurrency\fR, 1 to 32 bodies in flight: 4 with the defaults,
+\fBloader\-threads 1\fR) because attaches of queries waited or a checkpoint of
+the store ran; windows of a minute in which the fill had work and no body of it
+came (queries took the loader first: a WARNING says so, a NOTICE when it goes
+on); \fBfill_failed_windows\fR: windows without progress in which reads of the
+database failed (the fill's, or any), which the WARNING says instead ("reads of
+the database failed"); a body the loader answered busy or did not answer in time
+is the loader being behind, as under a flood of queries, and leaves the window a
+stall of the queries
+.TP 8
+\fBstore.ingest.fill_throttled_ms\fR, \fBstore.ingest.fill_throttled_ck_ms\fR, \fBstore.ingest.fill_limit\fR
+0.7: the time (ms) the fill's limit of bodies in flight was below its maximum
+(\fBloader\-threads\fR - 1 times 128, 256 to 1024), for any reason (queries or
+lookups waited, the attach rings were behind, a checkpoint ran); the part of it
+in which a checkpoint of the store was the only reason; and the limit the ingest
+thread used last (a gauge). The ingest thread adds the time when a hold ends and
+every 10 s while it lasts
 .TP 8
 \fBstore.ingest.fetch_timeouts\fR
 0.7: fetches the loader did not answer within the time the ingest thread waits

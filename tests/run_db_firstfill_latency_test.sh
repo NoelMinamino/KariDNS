@@ -190,6 +190,10 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
         kari_log_tail "$T/a.log" 2>/dev/null || tail -20 "$T/a.log"
     fi
     grep 'fetch reads in' "$T/a.log" | tail -3 | sed 's/^/  loader: /'
+    # the time the fill was held (printed, not gated: the baseline of plan A's gate) and its last limit
+    FTH="fill_throttled=$(sf store.ingest.fill_throttled) fill_throttled_ms=$(sf store.ingest.fill_throttled_ms) fill_throttled_ck_ms=$(sf store.ingest.fill_throttled_ck_ms) fill_limit=$(sf store.ingest.fill_limit) checkpoints=$(sf store.checkpoint.count)"
+    echo "  $FTH"
+    echo "$FTH" | grep -Eq 'fill_throttled_ms=[0-9]+ fill_throttled_ck_ms=[0-9]+ fill_limit=[0-9]+ ' && pass "lt=$lt: karictl store reports the hold time and the limit of the fill" || fail "lt=$lt: the hold counters are missing: $FTH"
     stop_srv
 }
 
