@@ -648,7 +648,8 @@ else
     status "an unreadable file is exit 1" 1
     chmod 400 "$DB"
     conf; run
-    err "a database file the user cannot write (SQLite needs it for -shm)" "database file '$DB' is not writable by the user $ME"
+    hasnt "a database file the user cannot write is fine (the loader opens it read only)" "not writable by the user"
+    status "a database file the user cannot write: exit 0" 0
     chmod 600 "$DB"
     mkdir "$T/priv" && cp "$DB" "$T/priv/z.db" && chmod 000 "$T/priv"
     DB_SAVE=$DB; DB=$T/priv/z.db; conf; run; DB=$DB_SAVE

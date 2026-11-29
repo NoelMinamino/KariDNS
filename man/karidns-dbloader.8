@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-11-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -117,12 +117,13 @@ untrusted input that the shared reader validates. What it sends is untrusted for
 the Backend, which validates the stream again and stays in capability mode: all
 descriptors are opened by the manager at start, the Backend opens nothing new.
 .IP \(bu 2
-It reads only. The SQLite3 driver opens the file read-write (a reader of a WAL
-database must write the \fB\-shm\fR file) but sets \fBPRAGMA query_only=1\fR, so
-no statement of the connection can change data; PostgreSQL transactions are
-\fBREAD ONLY\fR and the role should have no more than
-\fBdb/karidns_loader_role.pgsql.sql\fR gives it. The one thing the PostgreSQL
-loader writes is its own row in \fBkaridns_server_status\fR.
+It reads only. The SQLite3 driver opens the file read only
+(\fBSQLITE_OPEN_READONLY\fR) and also sets \fBPRAGMA query_only=1\fR, so the
+loader needs no write permission on the database file and no statement of the
+connection can change data (only \fBkaridns\-zone\fR opens it read-write);
+PostgreSQL transactions are \fBREAD ONLY\fR and the role should have no more
+than \fBdb/karidns_loader_role.pgsql.sql\fR gives it. The one thing the
+PostgreSQL loader writes is its own row in \fBkaridns_server_status\fR.
 .IP \(bu 2
 \fBloader\-path\fR (default \fB/usr/local/libexec/karidns\-dbloader\fR, or
 \fBDIR/karidns\-dbloader\fR for a build with \fB./configure
@@ -132,11 +133,17 @@ or others; \fBkaridns\fR checks this at start and before every
 restart. \fBkaricheck conf\fR reports a problem in advance.
 .IP \(bu 2
 \fBSQLite3:\fR the database must be in WAL mode (\fBPRAGMA journal_mode =
-WAL\fR). A reader of a WAL database still writes the \fB\-shm\fR file, so
-\fBloader\-user\fR needs read and write permission on the database file and on
-its directory (to create \fB\-wal\fR and \fB\-shm\fR), and the file should not
-be readable by everyone. \fBPostgreSQL:\fR the \fBconninfo\-file\fR has mode
-0600 or 0400 and belongs to \fBloader\-user\fR; use a UNIX socket or
+WAL\fR). \fBloader\-user\fR needs only read permission on the database file (it
+may be owned by someone else, mode 0440 or 0444), and the file should not be
+readable by everyone. A reader of a WAL database still writes the \fB\-shm\fR
+file (SQLite opens it read-write whatever the mode of the main file), so the
+directory of the database must be writable by \fBloader\-user\fR (to create
+\fB\-wal\fR and \fB\-shm\fR), or \fB\-wal\fR and \fB\-shm\fR must exist and be
+writable by it; \fBkaricheck db\fR reports the missing permission. Without that
+a read-only reader works only while another connection keeps the WAL database
+open and no recovery is needed (SQLite 3.22 and later), which the loader does
+not rely on. \fBPostgreSQL:\fR the \fBconninfo\-file\fR has mode 0600 or 0400
+and belongs to \fBloader\-user\fR; use a UNIX socket or
 \fBsslmode=verify\-full\fR.
 .IP \(bu 2
 \fBkaricheck db\fR checks all of this in advance, from the same code (below).

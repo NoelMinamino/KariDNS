@@ -4817,8 +4817,8 @@ static int eacc(const char *path, int mode) {
     return faccessat(AT_FDCWD, path, mode, AT_EACCESS);
 }
 
-/* Can this user use `path`?  If not, say which file or directory lacks which permission.  rw: the file is opened for writing too
- * (SQLite opens a WAL database read-write because even a reader writes the -shm file). */
+/* Can this user use `path`?  If not, say which file or directory lacks which permission.  rw: SQLite3 (the file is opened
+ * O_RDONLY and needs no write permission, but a WAL reader writes the -wal and -shm files next to it). */
 static bool chk_path_access(const char *what, const char *path, bool rw) {
     char me[160];
     struct stat st;
@@ -4867,12 +4867,6 @@ static bool chk_path_access(const char *what, const char *path, bool rw) {
             chk_linef('E', "%s '%s' has mode %04o; the loader requires 0600 or 0400 (it may hold a password)", what, path, (unsigned)(st.st_mode & 07777));
             return false;
         }
-    }
-    if (rw && eacc(path, W_OK) != 0) {
-        chk_linef('E', "%s '%s' is not writable by the user %s: SQLite needs write permission on the database file even for a reader in WAL mode "
-                       "(mode %04o, owner uid %u, group gid %u)", what, path, chk_me(me, sizeof(me)), (unsigned)(st.st_mode & 07777),
-                  (unsigned)st.st_uid, (unsigned)st.st_gid);
-        return false;
     }
     if (rw) {                                           /* the -wal / -shm files live next to the database */
         char dir[PATH_MAX], shm[PATH_MAX + 8], wal[PATH_MAX + 8];

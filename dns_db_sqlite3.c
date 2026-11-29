@@ -3,10 +3,12 @@
  * "sqlite3" is listed in DB_DRIVERS (-DKARIDNS_DB_SQLITE3).  The interface and its contract are dns_db_driver.h.
  *
  * Opening (design 2.2, 4.17):
- *   - sqlite3_open_v2(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX): never SQLITE_OPEN_URI, so a path is a file
+ *   - sqlite3_open_v2(path, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX): never SQLITE_OPEN_URI, so a path is a file
  *     name byte for byte and '%XX' in it is literal.  A library built with SQLITE_USE_URI=1 would read a name that
- *     starts with "file:" as a URI, so such a name is refused.  READWRITE because a WAL reader must be able to write
- *     the -shm file; PRAGMA query_only=1 makes every statement of this connection read only.
+ *     starts with "file:" as a URI, so such a name is refused.  READONLY: the loader needs no write permission on the
+ *     database file.  A WAL reader still writes the -shm file, but SQLite opens that file read-write on its own
+ *     (O_RDWR, independent of the flag of the main file), so READONLY does not change that; PRAGMA query_only=1 stays as a second guard.
+ *     open_write() uses SQLITE_OPEN_READWRITE.
  *   - busy_timeout 5 s (db_source_t.busy_timeout_ms); SQLITE_BUSY after it is DB_ERR_RETRY.
  *   - journal_mode must already be wal: only WAL lets a reader and the writers (PowerDNS, the operator) run at the same
  *     time, and a snapshot is then a WAL read transaction.  The loader does not change the mode.
@@ -237,7 +239,7 @@ static int sq_open_mode(db_conn_t **out, const db_source_t *src, char *err, size
         snprintf(err, errlen, "sqlite3: out of memory");
         return -1;
     }
-    int rc = sqlite3_open_v2(path, &c->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, NULL);
+    int rc = sqlite3_open_v2(path, &c->db, (write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY) | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
         snprintf(err, errlen, "sqlite3: cannot open the database file: %s%s", c->db ? sqlite3_errmsg(c->db) : "out of memory",
                  rc_is_busy(rc) ? " (retry later)" : "");
