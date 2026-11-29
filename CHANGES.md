@@ -300,7 +300,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **karicheck named a refused tinydns field `zone.syntax`** (#PR): the parser refuses a `3` / `6` line whose `ip6`
+- **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
   and `zone.location.prefix` were never printed for a real data file. The error now carries that code
