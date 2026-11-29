@@ -234,8 +234,9 @@ $TTL 3600
 @       IN SOA   ns1.example.com. hostmaster.example.com. 2026092401 7200 3600 1209600 3600
 @       IN NS    ns1.example.com.
 ns1     IN A     192.0.2.1
-@       IN ZONEMD 1999010101 1 1 aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899
+@       IN ZONEMD 1999010101 1 1 aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899
 EOF
+# (48 octets: a SIMPLE / SHA384 digest, RFC 8976 2.2.3; the case is about the serial only)
 run_check_zone_fail "Reject ZONEMD serial mismatch with SOA serial" "example.com" "$TMP_DIR/zonemd_serial_mismatch.zone" "does not match SOA serial"
 
 echo "=== 4. Testing DNSSEC Algorithm & Digest Deprecation Lints ==="
