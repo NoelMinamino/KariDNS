@@ -3,7 +3,7 @@
 #
 # usage: sh tools/cc_deps.sh CC ARGS...     (CC ARGS is the command as the rule wrote it: cc FLAGS a.c b.c -o OUT LIBS)
 #
-# Runs the command unchanged.  When it succeeds and has -o OUT and C sources, it also writes OUT.d, the header dependencies of OUT:
+# Runs the command unchanged.  When it succeeds and has -o OUT and C sources, it also writes OUT.d, the header dependencies of OUT (and OUT: VERSION, see below):
 #     CC ARGS -MM -MP -MT OUT > OUT.d
 # with every argument of the command but -o OUT and the link-only ones (-l, -L, -Wl,, -Xlinker, -pie, -static, -shared, -rdynamic, objects and
 # libraries), so the same -D and -I decide which headers are read.  The Makefile includes OUT.d: the program is rebuilt when a header of one of
@@ -31,10 +31,16 @@ for a do
     set -- "$@" "$a"
 done
 { [ -n "$out" ] && [ "$nsrc" -gt 0 ]; } || exit 0
+# VERSION too, as the objects (the ALL_C rule of the Makefile): -DKARIDNS_VERSION comes from it, and after make set-version a program must not
+# keep printing the old number (the command runs in the top directory, where VERSION is)
+ver=
+[ -f VERSION ] && ver="$out: VERSION"
 if "$cc" "$@" -MM -MP -MT "$out" > "$out.d.tmp" 2>/dev/null; then
+    [ -n "$ver" ] && printf '%s\n' "$ver" >> "$out.d.tmp"
     mv -f "$out.d.tmp" "$out.d"
 else
-    rm -f "$out.d.tmp" "$out.d"
-    echo "cc_deps.sh: could not write $out.d (make will not rebuild $out after a header change)" >&2
+    rm -f "$out.d.tmp"
+    if [ -n "$ver" ]; then printf '%s\n' "$ver" > "$out.d"; else rm -f "$out.d"; fi
+    echo "cc_deps.sh: could not write the header dependencies of $out (make will not rebuild it after a header change)" >&2
 fi
 exit 0

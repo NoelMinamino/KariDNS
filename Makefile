@@ -247,8 +247,8 @@ karicheck-codelog: $(KARICHECK_CODELOG_SRCS)
 
 # Header dependencies: every rule that compiles one object passes $(DEPFLAGS), so the compiler writes X.d next to X.o (X.asan.d next to
 # X.asan.o, ...): the object and the headers it really includes, and (-MP) an empty rule per header, so a removed header is no error.  The
-# rules that compile and link many sources in one command run $(CC_DEPS) (tools/cc_deps.sh), which writes OUT.d next to the program.  The
-# .d files are read at the end of this file.  A stale object with an old struct layout links without a word, so a header change rebuilds
+# rules that compile and link many sources in one command run $(CC_DEPS) (tools/cc_deps.sh), which writes OUT.d next to the program (with VERSION).
+# The .d files are read at the end of this file.  A stale object with an old struct layout links without a word, so a header change rebuilds
 # exactly what includes it (this replaces the coarse "every object depends on every header" of review Makefile [1], which covered only the
 # objects and rebuilt all of them).  An object or program built before the .d files existed has none: run make clean once.  GNU make 3.81
 # (macOS; no `!=`) does not read the .d files.  DEPFLAGS= turns off the .d files of the objects.
