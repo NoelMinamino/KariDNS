@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-11-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -704,9 +704,10 @@ The first \fB[INFO]\fR line of each database names the rights used. When the
 database file or the \fBconninfo\-file\fR cannot be used with them, the message
 names the file and the missing permission (\fBis not readable by the user ...:
 it needs read permission\fR, \fBhas no search (x) permission on the
-directory ...\fR, SQLite3: \fBis not writable by the user ...\fR because even a
-reader of a WAL database writes the \fB\-shm\fR file, and its directory or the
-\fB\-wal\fR / \fB\-shm\fR files must be writable), and no zone is read.
+directory ...\fR, SQLite3: the directory of the file, or both \fB\-wal\fR and
+\fB\-shm\fR, must be writable by the user, because even a reader of a WAL
+database writes the \fB\-shm\fR file; the database file itself is opened read
+only and needs no write permission), and no zone is read.
 .PP
 Every database gets a line \fB[RESULT] Database ...: N zone(s) read, E error(s),
 W warning(s)\fR followed by \fB[OK]\fR or \fB[FAIL]\fR, then one summary line. A

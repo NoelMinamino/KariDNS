@@ -457,7 +457,7 @@ jobs:
               run_ixfr_roundtrip_test,run_catalog_zone_test,run_capsicum_axfr_test,run_dynamic_update_test,run_roundtrip_test,\
               run_karicheck_glue_test,run_dag_ci_test,run_phase2_core_audit_test,run_phase2_audit_part2_test,run_tinydns_location_test,\
               run_bind_ecs_subnet_test,run_response_section_order_test,run_sibling_additional_test,run_multi_instance_test,\
-              run_extended_axfr_test,run_dnstap_capture_test,run_karicheck_semantic_lint_test,run_db_dump_test,run_db_sqlite_basic_test,\
+              run_extended_axfr_test,run_dnstap_capture_test,run_karicheck_semantic_lint_test,run_db_dump_test,run_db_sqlite_basic_test,run_db_sqlite_readonly_test,\
               run_db_file_diff_test,run_db_hostile_loader_test,run_db_ddl_test,run_db_schema_migrate_test,run_db_pg_sqlite_diff_test,\
               run_db_pg_autoreload_test,run_db_pg_role_test,run_db_auth_schema_test,run_db_auth_rls_test,\
               run_karicheck_database_conf_test,run_karicheck_json_test,run_karicheck_codes_test,run_dag_update_generic_rdata_test,\
