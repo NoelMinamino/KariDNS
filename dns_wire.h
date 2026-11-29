@@ -436,8 +436,9 @@ int expand_wire_name(const uint8_t *packet, size_t packet_len, size_t current_of
 const char *get_type_str(uint16_t type, zone_arena_t *arena);
 int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out);
 /* RFC 3597 5: NULL if rd[0..len) is valid RDATA for `type` (the decoder a secondary applies to it accepts it and the
- * record writes back as the same octets, no compression), else a static reason.  Types without a decoder accept
- * any octets.  Not for the query path (allocates). */
+ * record writes back as the same octets, no compression; a fixed-size type has its size), else a static reason.
+ * Types without a decoder or a fixed size accept any octets.  The one rule for "\#" in a master file and for a
+ * tinydns ':' line.  Not for the query path (allocates). */
 const char *dns_generic_rdata_check(uint16_t type, const uint8_t *rd, size_t len);
 /* RFC 3597 5: decode "\# <length> <hex>..." (tok[0] = "\#" or "#") into out (>= 65535 octets); *outlen = the octets.
  * NULL on success, else a static message.  Used by the zone parser and by dag's UPDATE operands. */

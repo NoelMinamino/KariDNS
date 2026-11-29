@@ -1913,6 +1913,14 @@ correctly without duplicate records).
 > - a location code (the `%` line and the `lo` field of a record): 1 or 2 characters; a longer one was cut to 2;
 > - a time stamp: at most 16 hex digits (upper or lower case); a character that is no hex digit used to be read as 0;
 > - the flags, service and regexp of an `N` line: no `\000` (it cut the string) and at most 255 octets;
+> - the RDATA of a generic `:` line of a type the server knows: it must have that type's wire format as its RFC defines
+>   it, by the one rule `\# <length> <hex>` in a zone file follows (RFC 3597 §5), so a `:` line and its zone file form
+>   are accepted or refused alike. A fixed-size type has exactly its size: A 4 octets (RFC 1035 §3.4.1), AAAA 16
+>   (RFC 3596 §2.2), NID 10, L32 6 and L64 10 (RFC 6742 §2.1-2.3: a 16-bit Preference and a 64- or 32-bit value),
+>   EUI48 6 and EUI64 8 (RFC 7043 §3.1, §4.1); the names in the RDATA (LP, SRV, MX, ...) are uncompressed and end inside
+>   it; the `<character-string>`s of TXT-like types fill it. `:x.example:104:` (an NID without RDATA) used to be
+>   accepted and was then written as `NID \# 0`, which the zone file parser refuses. A type without a defined format
+>   (RFC 3597) still takes any octets;
 > - the fingerprint of an `_` line: an even number of hex digits (such a line used to be left out, with the
 >   `karicheck` warning `zone.tinydns.skipped`, which is retired).
 
