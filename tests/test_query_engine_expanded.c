@@ -157,7 +157,8 @@ static void test_all_rr_types_and_resolution(void) {
         "https   IN HTTPS 1 . alpn=h2,h3\n"
         "apl     IN APL   1:192.0.2.0/24 !1:192.0.2.1/32\n"
         "loc     IN LOC   51 30 12.748 N 0 7 39.611 W 45.00m 1000.00m 1000.00m 10.00m\n"
-        "zonemd  IN ZONEMD 2026091401 1 1 aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899\n"
+        /* SIMPLE / SHA384: a 48-octet digest (RFC 8976 2.2.3); it had 32, which the server does not publish since 0.7 */
+        "zonemd  IN ZONEMD 2026091401 1 1 aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899\n"
         "cname1  IN CNAME ns1.example.com.\n"
         "*.wild  IN A     192.0.2.77\n"
         "subdname IN DNAME dname-target.test.\n";
