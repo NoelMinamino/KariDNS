@@ -1678,6 +1678,16 @@ static void fill_thr_note(uint8_t *st, int64_t *since, uint8_t why, int64_t now)
   *st = why;
   *since = now;
 }
+/* the fill stops asking for its limit without ending (a retry wait, no loader, no store, the journal wait): no hold of it is counted until it asks again */
+static void fill_thr_end(ing_t *g) {
+  if (g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, 0, mono_ns());
+}
+/* the fill asks for its limit (bulk_take()) */
+static bool fill_asks(const ing_t *g) { return g->bg_on && g->fetch_fd >= 0 && dbdir() && !(g->bg_retry_ms && now_ms() < g->bg_retry_ms); }
+/* queries wait: the fill is held for them also in a pass of fetch_issue() that does not ask for its limit (no body of the fill is taken while they wait and it has its share) */
+static void fill_thr_check(ing_t *g) {
+  if (!g->qonly && (g->nwq || g->nlq) && g->fill_thr != FILL_THR_OTHER && fill_asks(g)) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, FILL_THR_OTHER, mono_ns());
+}
 static uint32_t fill_limit(ing_t *g) {
   uint32_t nwq = g->nwq;
   bool backlog = false, ck = false;
@@ -1829,7 +1839,7 @@ static _Atomic bool g_scan_on;
 static _Atomic uint64_t g_scan_idle;
 static void scan_set(ing_t *g, bool on) {
   g->bg_on = on;
-  if (!on && g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, 0, mono_ns());     /* (no fill, no hold of it) */
+  if (!on) fill_thr_end(g);                                  /* (no fill, no hold of it) */
   atomic_store_explicit(&g_scan_on, on, memory_order_release);
 }
 uint64_t db_ingest_fill_scan(bool *on) {
@@ -3812,8 +3822,10 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
  * *back: where the scan stood before the zone, for a request that cannot be made now. */
 #define ING_BULK_LOOK 4096        /* records the scan looks at in one call */
 static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *back, bool *np, int64_t *sid) {
-  if (!g->bg_on || g->fetch_fd < 0 || !dbdir()) return false;
-  if (g->bg_retry_ms && now_ms() < g->bg_retry_ms) return false;
+  if (!fill_asks(g)) {
+    fill_thr_end(g);                                     /* (the fill does not ask for its limit now: not a hold) */
+    return false;
+  }
   if (g->nbulk >= fill_limit(g) || g->nfreq >= ING_FETCH_MAX) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
   for (int round = 0; round < 4; round++) {
     db_scan_item_t it;
@@ -3826,6 +3838,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
         g->bg_zid = 0;
       } else if (g->bg_fail > 0) {
         g->bg_retry_ms = now_ms() + 5000;
+        fill_thr_end(g);                                 /* (a retry wait is no hold) */
         g->bg_zid = 0;
         g->bg_fail = 0;
       } else {
@@ -4555,6 +4568,33 @@ static void wq_overflow(const park_fetch_req_t *q) {
   else park_wake_queue_drop_one(q->worker, q->view, q->zone);
 }
 
+#ifdef KARIDNS_UNIT_TEST
+/* tests: a fill held by a checkpoint alone since held_ns ago (an ing_t of its own, a store directory that is only looked at); ev 0: it enters its retry wait (bulk_take() is asked), ev 1: a query
+ * waits (fetch_issue()'s check).  Returns the reason it is held for after */
+int db_ingest_test_fill_thr_ev(int ev, int64_t held_ns) {
+  static ing_t t;
+  static const dbdir_ops_t dir;
+  memset(&t, 0, sizeof(t));
+  t.bg_on = true;
+  t.fetch_fd = 0;
+  t.fill_thr = FILL_THR_CK;
+  t.fill_thr_ns = mono_ns() - held_ns;
+  const dbdir_ops_t *was = atomic_exchange(&g_dbdir, &dir);
+  if (ev == 0) {
+    park_fetch_req_t q;
+    uint32_t zid, back;
+    bool np;
+    int64_t sid;
+    t.bg_retry_ms = now_ms() + 5000;
+    (void)bulk_take(&t, &q, &zid, &back, &np, &sid);
+  } else {
+    t.nwq = 1;
+    fill_thr_check(&t);
+  }
+  atomic_store(&g_dbdir, was);
+  return t.fill_thr;
+}
+#endif
 static void fetch_issue(ing_t *g) {
   park_fetch_req_t q;
   bool warm = false;
@@ -4567,6 +4607,7 @@ static void fetch_issue(ing_t *g) {
   uint64_t hold_key = 0;                                 /* the claim mark of the request in hand */
   bool from_wq = false, wq_room = false;                 /* the request in hand was the head of the wait queue (0.7 P-B), and had been held up by room */
   int64_t wq_deadline = 0;                               /* ... and its deadline */
+  fill_thr_check(g);
   int handled = 0;
   int64_t t0 = mono_ns();
   g->fmore = false;
@@ -5531,6 +5572,7 @@ static void ing_journal_wait(ing_t *g) {
   memset(&w, 0, sizeof(w));
   while (db_store_journal_wait_slice(4, &w, ING_JW_SLICE_MS)) {
     atomic_fetch_add_explicit(&g_ing_jw_slices, 1, memory_order_relaxed);
+    fill_thr_end(g);                                     /* (the fill waits for the journal, not for its limit) */
     if (g->nwq > 0 || g->nlq > 0 || park_fetch_pending()) {
       g->qonly = true;
       fetch_issue(g);
@@ -5652,7 +5694,7 @@ static void *ingest_thread(void *arg) {
         atomic_store_explicit(&g_ing_busy_pct, (uint32_t)(busy_ns * 100 / (t1 - win_start)), memory_order_relaxed);
         atomic_store_explicit(&g_ing_fill_pct, (uint32_t)(g->fill_ns * 100 / (t1 - win_start)), memory_order_relaxed);
         g->fill_ns = 0;
-        if (g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, g->bg_on && g->fetch_fd >= 0 ? g->fill_thr : 0, t1);   /* (an open hold is added; without a loader it ends) */
+        if (g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, fill_asks(g) ? g->fill_thr : 0, t1);   /* (an open hold is added; it ends when the fill does not ask, fill_asks()) */
         win_start = t1;
         busy_ns = 0;
       }

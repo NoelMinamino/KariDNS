@@ -7382,6 +7382,18 @@ static void fill_thr_tests(void) {
     db_ingest_test_fill_thr(true, false, false, false, 50 * S);          /* (a tick after the holds: nothing open) */
     k = lk_stats();
     CHECK(k.fill_throttled_ms == 4301 && k.fill_throttled_ck_ms == 2300);
+    /* the real ingest paths (an ing_t of the hook's, the clock of the thread): a checkpoint hold of 1 s ends when the fill enters its retry wait (bulk_take() then asks for no limit: a
+     * window tick after it adds nothing), and becomes a hold for the queries when one waits (fetch_issue() takes no body of the fill then, so it does not ask either) */
+    extern int db_ingest_test_fill_thr_ev(int ev, int64_t held_ns);
+    store_lookup_t k0 = lk_stats();
+    CHECK(db_ingest_test_fill_thr_ev(0, S) == 0);                        /* (the hold is closed: reason 0) */
+    k = lk_stats();
+    CHECK(k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms >= 1000 && k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms < 1500);
+    CHECK(k.fill_throttled_ms - k0.fill_throttled_ms <= k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms + 1 && k.fill_throttled_ms - k0.fill_throttled_ms + 1 >= k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms);   /* (the same time, to the ms each counter rounds down to) */
+    k0 = k;
+    CHECK(db_ingest_test_fill_thr_ev(1, S) == 2);                        /* (FILL_THR_OTHER: held for the queries from now on) */
+    k = lk_stats();
+    CHECK(k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms >= 1000 && k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms < 1500);   /* (the second the checkpoint alone held it) */
 }
 
 /* ---------------------------------------------------------------- M1: the lock file of the directory */

@@ -1496,7 +1496,9 @@ stall of the queries
 lookups waited, the attach rings were behind, a checkpoint ran); the part of it
 in which a checkpoint of the store was the only reason; and the limit the ingest
 thread used last (a gauge). The ingest thread adds the time when a hold ends and
-every 10 s while it lasts
+every 10 s while it lasts; while the fill does not ask for its limit (it waits 5
+s to retry failed reads, waits for the store's journal, or has no loader)
+nothing is counted
 .TP 8
 \fBstore.ingest.fetch_timeouts\fR
 0.7: fetches the loader did not answer within the time the ingest thread waits
