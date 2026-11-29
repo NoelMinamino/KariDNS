@@ -23,6 +23,7 @@
 #include <openssl/sha.h>
 
 #include "dns_db_ingest.h"
+#include "dns_db_recon.h"
 #include "dns_db_stream.h"
 #include "dns_epoch_rcu.h"
 #include "dns_log.h"
@@ -2992,6 +2993,13 @@ static int bad_image_hook(uint32_t zid, void *ud) {
   return dbreg_store_image_lost(zid, image_is_store_map);
 }
 
+/* 0.7: the store was full (zones were kept without an image) and room is back (the tick, no lock of the store held): the ingest thread's scan of the wanted bodies starts again, as when
+ * the reconcile finds bodies it wants; without it those zones waited for a reload, or for a query each */
+static void room_again_hook(void *ud) {
+  (void)ud;
+  db_recon_want();
+}
+
 static bool attached_fn(uint32_t zid) { return dir_attach_get(zid) != NULL; }
 /* karictl store zone: where a zone is on its way to memory (read only: the element, its state, the staging table, the claims of the attach and of the fetch) */
 static void zdetail_fn(uint16_t sview, uint32_t zid, const char *view, const char *name, store_zdetail_t *o) {
@@ -4474,6 +4482,7 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
   }
   o.validate = zone_image_validate;
   o.bad_image = bad_image_hook;                             /* a zone whose image the scrub or the cleaner found damaged is taken out of memory */
+  if (dbz) o.room_again = room_again_hook;                  /* the store has room again: the zones it kept without an image are fetched again */
   o.create = true;
   o.log = store_log_cb;
 #ifdef KARIDNS_TEST_EVICT
@@ -4562,6 +4571,7 @@ static void bulk_begin_early(store_t *st) {
 }
 
 bool db_store_ck_running(void) { return store_ck_running(atomic_load_explicit(&G.st, memory_order_acquire)); }
+bool db_store_full(void) { return store_space_degraded(atomic_load_explicit(&G.st, memory_order_acquire)); }
 
 /* a loader without the store protocol makes no pass (its startup batch installs the zones as before 0.7): the fill begun at the start is ended, and the end is on disk before the batch writes */
 void db_store_bulk_early_cancel(void) {

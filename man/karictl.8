@@ -1602,6 +1602,10 @@ the store shrinks) and the hours until the file system is full at that growth (0
 Zones that were kept without an image because no room was left (since the open),
 writes that found no room, when the degraded state began (0 = not degraded)
 .TP 8
+\fBstore.space.room_again\fR
+Times the degraded state ended since the open: room was back and the zones kept
+without an image were fetched from the database again (no reload needed)
+.TP 8
 \fBstore.fs.blksize\fR, \fB.recordsize_warning\fR
 \fBst_blksize\fR of a table file (on ZFS the record size of the dataset) and 1
 when it is above 32 KiB (the server says so in syslog; see "The zone store" in

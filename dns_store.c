@@ -751,6 +751,9 @@ struct store {
   _Atomic int64_t last_err_ms, last_warn_ms;         /* the last ERROR / WARNING about the space (dns_said_once_per()) */
   uint64_t nospc_since;
   _Atomic uint64_t n_degraded, n_enospc, degraded_since;
+  uint64_t deg_avail, deg_ms;                      /* the free space and the time when the last image was refused (writer mutex): room_back() */
+  _Atomic bool room_due;                           /* the degraded state ended: the tick calls opts.room_again with no lock held */
+  _Atomic uint64_t n_room_again, space_tick_ms;    /* the calls of opts.room_again; the last space_checkpoint() of the tick (maintenance()) */
   struct { uint64_t ms, bytes; } gring[ST_GRING];
   unsigned gcount, ghead;
   uint64_t last_gsample_ms;
@@ -2662,7 +2665,7 @@ static int journal_switch_locked(store_t *s, uint64_t base_lsn, int *oldfd, bool
   return 0;
 }
 
-static void space_checkpoint(store_t *s);
+static void space_checkpoint(store_t *s, bool probe);
 static bool ck_try_locked(store_t *s);
 static void bg_release(store_t *s, bool io, bool ck);
 static int unclean_now_locked(store_t *s);
@@ -3328,6 +3331,7 @@ static void ck_drop_taken(store_t *s) {
 #define ST_CK_RATE_SLOW (32ull << 20)
 void store_set_ck_slow_fn(store_t *s, bool (*fn)(void)) { if (s) atomic_store_explicit(&s->ck_slow_fn, fn, memory_order_release); }
 bool store_ck_running(const store_t *s) { return s && atomic_load_explicit(&s->ck_running, memory_order_relaxed); }
+bool store_space_degraded(const store_t *s) { return s && atomic_load_explicit(&s->space_level, memory_order_relaxed) == 2; }
 static void ck_pace(store_t *s, uint64_t done, const _Atomic bool *cancel) {
   bool (*const sfn)(void) = atomic_load_explicit(&s->ck_slow_fn, memory_order_acquire);
   const bool slow = s->ck.bulk && sfn && sfn();
@@ -3762,7 +3766,7 @@ static int ck_full_locked(store_t *s, bool clean) {
   CRASH_POINT();
   ck_finish(s);
   retire_run(s, false);
-  space_checkpoint(s);
+  space_checkpoint(s, true);
   return 0;
 }
 /* the writer mutex with the checkpoint's flags (for a ck_full_locked()); the clean flag on disk is cleared first when the caller writes records */
@@ -3880,7 +3884,7 @@ static int st_ckpt(store_t *s, bool force, bool fl) {
 static void ck_after(store_t *s) {
   wr_lock_raw(s);
   retire_run(s, false);
-  space_checkpoint(s);
+  space_checkpoint(s, true);
   wr_unlock_raw(s);
 }
 
@@ -6418,13 +6422,16 @@ static void degraded_begin(store_t *s) {
     atomic_store_explicit(&s->degraded_since, (uint64_t)time(NULL), memory_order_relaxed);
     atomic_store_explicit(&s->space_level, 2, memory_order_relaxed);
   }
+  const int64_t est = atomic_load_explicit(&s->avail_est, memory_order_relaxed);
+  s->deg_avail = est > 0 ? (uint64_t)est : 0;
+  s->deg_ms = st_now_ms();
   atomic_fetch_or(&s->state, STORE_ST_DEGRADED_NOSPC);
   if (dns_said_once_per(&s->last_err_ms, (int64_t)st_now_ms(), 60000)) {
     uint64_t dead = 0;
     space_dead_totals(s, &dead);
     st_log(s, 3, "store: no room for zone images: %" PRIu64 " bytes are free on the file system, %" PRIu64 " of them are kept for the cleaner; the store holds %" PRIu64 " bytes, %" PRIu64
-                 " of them dead.  Images of new and changed zones are not stored (the zone is kept without an image and read from the database when it is asked for); images that are stored are still served.  "
-                 "%" PRIu64 " zones were kept without an image since the space ran out",
+                 " of them dead.  Images of new and changed zones are not stored (the zone is kept without an image and read from the database when it is asked for; it is fetched again when there is room); "
+                 "images that are stored are still served.  %" PRIu64 " zones were kept without an image since the space ran out",
            st_avail(s), s->reserve_bytes, atomic_load_explicit(&s->store_bytes, memory_order_relaxed), dead,
            atomic_load_explicit(&s->n_degraded, memory_order_relaxed));
   }
@@ -6435,8 +6442,21 @@ static void degraded_end(store_t *s) {
   atomic_store_explicit(&s->degraded_since, 0, memory_order_relaxed);
   atomic_store_explicit(&s->space_level, 0, memory_order_relaxed);
   atomic_fetch_and(&s->state, ~(uint32_t)STORE_ST_DEGRADED_NOSPC);
-  st_log(s, 6, "store: there is room again (%" PRIu64 " bytes free): zone images are stored again; zones that were kept without an image get theirs when the database is read again",
-         st_avail(s));
+  uint64_t known = 0;
+  const uint32_t nviews = atomic_load_explicit(&s->nviews, memory_order_acquire);
+  for (uint32_t i = 0; i < nviews && i < STORE_MAX_VIEWS; i++) known += VG(s, V_VIEW(i, 0));
+  if (s->o.room_again) atomic_store_explicit(&s->room_due, true, memory_order_release);     /* (the tick tells the owner, store_tick(): its locks come before the writer mutex) */
+  st_log(s, 6, "store: there is room again (%" PRIu64 " bytes free): zone images are stored again; %" PRIu64 " zone(s) are without an image now%s", st_avail(s), known,
+         !known ? "" : s->o.room_again ? ": they are fetched from the database again" : ": they get theirs when they are loaded again");
+}
+/* The degraded state ends at a checkpoint or at the tick when an image of half a reserve would be taken (space_allow(): the reserve and the journal's band, jr_floor(); below it the state
+ * went off and on again while every image was refused, and store.state said ok) and the free space grew by half a reserve since the last image was refused (else a zone larger than that
+ * would be fetched again, refused and the state ended again at every tick), or a minute passed since then (a write that failed although statfs showed room: a quota that statfs
+ * does not see, EFBIG, the lag of ZFS; at most one try a minute).  Writer mutex held. */
+#define ST_ROOM_RETRY_MS 60000u
+static bool room_back(const store_t *s, int64_t avail) {
+  const uint64_t half = s->reserve_bytes / 2;
+  return avail >= 0 && (uint64_t)avail >= s->reserve_bytes + jr_floor(s) + half && ((uint64_t)avail >= s->deg_avail + half || st_now_ms() - s->deg_ms >= ST_ROOM_RETRY_MS);
 }
 
 static inline uint64_t loc_of(uint32_t seg, uint64_t off) { return ((uint64_t)seg << ST_LOC_SHIFT) | (off / 64); }
@@ -7406,9 +7426,10 @@ int store_reserve(store_t *s, uint64_t zones) {
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 /* At every checkpoint (writer mutex held): the free space is read, the size of the store and its growth of the last hour are noted, and a WARNING says when the file system
- * is getting full (design 3.5: "P-F warns before it happens"); when a full disk made the store degraded and room is back, it ends. */
-static void space_checkpoint(store_t *s) {
-  fs_probe(s);
+ * is getting full (design 3.5: "P-F warns before it happens"); when a full disk made the store degraded and room is back (room_back()), it ends.  Also from the tick while the level is
+ * not ok (maintenance(): probe false, the free space was read before the mutex). */
+static void space_checkpoint(store_t *s, bool probe) {
+  if (probe) fs_probe(s);
   uint32_t nsegs = (uint32_t)VG(s, V_NSEGS);
   uint64_t seg = 0;
   if (nsegs > ST_MAXSEG) nsegs = ST_MAXSEG;
@@ -7457,7 +7478,7 @@ static void space_checkpoint(store_t *s) {
   if (rate && avail >= 0 && !filling) full_h = (uint64_t)avail / rate + 1;
   atomic_store_explicit(&s->growth_bph, rate, memory_order_relaxed);
   atomic_store_explicit(&s->full_in_h, full_h, memory_order_relaxed);
-  if (s->degraded && avail >= 0 && (uint64_t)avail >= s->reserve_bytes + s->reserve_bytes / 2) degraded_end(s);   /* (a put needs the reserve and its own bytes; a quota of 100 MB with segments of 64 MB never has two reserves and a segment) */
+  if (s->degraded && room_back(s, avail)) degraded_end(s);   /* (a put needs the reserve, the journal's band and its own bytes; a quota of 100 MB with segments of 64 MB never has two reserves and a segment) */
   uint32_t lvl = s->degraded ? 2u : 0u;
   if (!s->degraded && avail >= 0) {
     uint64_t low = 2 * s->reserve_bytes > bytes / 10 ? 2 * s->reserve_bytes : bytes / 10;
@@ -7794,6 +7815,18 @@ static void tb_sweep(store_t *s) {
 }
 
 static void maintenance(store_t *s) {
+  /* 0.7: while the space is low or the store is degraded the free space is looked at once a second, not only at the checkpoints: a store that is full writes no image and makes no
+   * checkpoint, and would not see the room come back (the zones kept without an image were never fetched again), nor store.space.level go back to ok.  (Also in a bulk fill.) */
+  if (atomic_load_explicit(&s->space_level, memory_order_relaxed) != 0) {
+    const uint64_t now = st_now_ms();
+    if (now - atomic_load_explicit(&s->space_tick_ms, memory_order_relaxed) >= 900) {                 /* (the tick comes every second) */
+      atomic_store_explicit(&s->space_tick_ms, now, memory_order_relaxed);
+      fs_probe(s);                                    /* (before the mutex: st_probe_stale()) */
+      wr_lock_raw(s);
+      space_checkpoint(s, false);
+      wr_unlock_raw(s);
+    }
+  }
   tb_sweep(s);                                        /* (also in a bulk fill: the first fill of 100M zones is when the tables pass the RAM) */
   dx_build_kick(s);                                   /* (the build that replaces an index delta, when it failed or could not begin) */
   if (st_bulk_busy(s)) {         /* (a bulk fill: the cleaner, the removals, the nx pass and the scrub wait for its end, THE BULK FILL) */
@@ -7871,6 +7904,10 @@ int store_tick(store_t *s) {
   if (commit_due(s, st_now_ms())) r = st_commit(s, atomic_load_explicit(&s->lsn, memory_order_acquire));
   if (!s->fl_on) bg_due(s);
   maintenance(s);
+  if (atomic_exchange_explicit(&s->room_due, false, memory_order_acq_rel)) {      /* (the degraded state ended: degraded_end(); no lock of the store held) */
+    atomic_fetch_add_explicit(&s->n_room_again, 1, memory_order_relaxed);
+    s->o.room_again(s->o.room_again_ctx);
+  }
   return r;
 }
 int store_checkpoint(store_t *s) {
@@ -8519,6 +8556,7 @@ void store_stats(const store_t *s, store_stats_t *o) {
   o->degraded_puts = atomic_load_explicit(&s->n_degraded, memory_order_relaxed);
   o->enospc_events = atomic_load_explicit(&s->n_enospc, memory_order_relaxed);
   o->degraded_since_unix = atomic_load_explicit(&s->degraded_since, memory_order_relaxed);
+  o->room_again = atomic_load_explicit(&s->n_room_again, memory_order_relaxed);
   o->scrub_interval_s = s->o.scrub_interval_s ? s->o.scrub_interval_s : 604800u;
   o->scrub_running = atomic_load_explicit(&s->sc_running_a, memory_order_relaxed) != 0;
   o->scrub_progress_pct = atomic_load_explicit(&s->sc_pct, memory_order_relaxed);

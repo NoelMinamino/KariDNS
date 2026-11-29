@@ -69,6 +69,8 @@ bool db_recon_error_take(char *why, size_t cap);
 void db_recon_take(dbrt_counts_t *out);
 /* some entries want a body (the background fetch has work): true once */
 bool db_recon_wanted_take(void);
+/* the store has room again (db_store's room_again hook, from the store's tick: any thread): the zones kept without an image are wanted, the ingest thread is woken (ING_EVT_RECON) */
+void db_recon_want(void);
 /* the totals since the start of the entries recorded, refused and the zones the sweeps deleted (any time) */
 void db_recon_totals(uint64_t *applied, uint64_t *rejected, uint64_t *deleted);
 void db_recon_note_full(void);       /* the stream thread stopped reading because the ring was full (a counter) */

@@ -145,6 +145,10 @@ typedef struct store_opts {
    * nothing to do) or 1 (not now: asked again at the next tick, a bounded number of times).  NULL: nothing is queued. */
   int    (*bad_image)(uint32_t zid, void *ud);
   void    *bad_image_ctx;
+  /* 0.7: the store was degraded (no room for images: new and changed zones were kept KNOWN) and room is back: the owner fetches the zones without an image again.  Called by the tick with no lock
+   * of the store held, once for each end of the degraded state (store.space.room_again); ud is room_again_ctx.  NULL: nothing is called. */
+  void   (*room_again)(void *ud);
+  void    *room_again_ctx;
   /* 0.7, the bulk fill (store_bulk_begin()): a bulk checkpoint is made in the body fill when the segments have doubled since the last one and grew by at least bulk_ckpt_bytes (0 = 4 GiB),
    * or when bulk_ckpt_interval_ms passed since the last one and the segments grew (0 = 15 min).  Tests and the test build of the server set them. */
   uint64_t bulk_ckpt_bytes;
@@ -305,6 +309,7 @@ typedef struct store_stats {
   uint64_t growth_bytes_per_hour; /* the growth of the last hour (0 = not known or shrinking) */
   uint64_t full_in_hours;         /* at that growth the file system is full in this many hours (0 = not known) */
   uint64_t degraded_puts, enospc_events, degraded_since_unix;
+  uint64_t room_again;            /* 0.7: the degraded state ended and the owner was told (opts.room_again) */
   /* the scrub */
   uint32_t scrub_interval_s;      /* UINT32_MAX = never */
   bool     scrub_running;
@@ -588,6 +593,8 @@ bool store_journal_wait_slice(store_t *s, unsigned factor, store_jwait_t *w, uns
 /* 0.7 first-fill latency (W2): fn says that reads wait (the attaches of queries): a bulk checkpoint then writes its tables at a slow rate (store.checkpoint.slow_*); store_ck_running(): a checkpoint runs (no lock) */
 void store_set_ck_slow_fn(store_t *s, bool (*fn)(void));
 bool store_ck_running(const store_t *s);
+/* 0.7: the store is degraded (no room for images: a new or changed zone is kept without one; no lock) */
+bool store_space_degraded(const store_t *s);
 
 /* 0.7: the bulk producer of new zones (the reconcile thread of a pass), holding no lock, calls this between its groups: while a build of the next index generation runs (it begins at
  * 3/8 of the index) and the index is past 7/16, it waits for the build to end instead of filling the old index to one half, where the growth would be made inside the writer mutex (the

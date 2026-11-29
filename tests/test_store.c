@@ -4324,10 +4324,26 @@ static void test_space(int mode) {
   printf("  the first zone kept without an image: %u (after %u puts); degraded puts %" PRIu64 ", free %" PRIu64 " of reserve %" PRIu64 "\n", first_known, nz, st.degraded_puts, st.fs_free_bytes, st.reserve_bytes);
   CHECK(first_known != 0);
   CHECK(st.degraded_puts >= 20);
-  CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
-  CHECK_EQ(st.space_level, 2);
-  CHECK(st.degraded_since_unix != 0);
-  CHECK_EQ(log_count(3, "no room for zone images"), 1);                    /* once a minute */
+  CHECK(st.enospc_events >= st.degraded_puts);
+  CHECK_EQ(log_count(3, "no room for zone images"), 1);                    /* once a minute: the degraded state began (degraded_begin() says it) */
+  /* the state now: still degraded, or it ended since the last degraded put (room can come back between the puts and this read, see below: CI flake row 106, 26 degraded
+   * puts and the state over at this store_stats()); then the end was said and every mark of the state went with it */
+  for (int k = 0; k < 20; k++) {                                         /* (an end that runs on another thread now: its marks and its line are not one step; up to 2 s for them) */
+    const bool deg = (st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level == 2 && st.degraded_since_unix != 0;
+    const bool ended = !(st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level != 2 && st.degraded_since_unix == 0 && log_count(6, "there is room again") >= 1;
+    if (deg || ended) break;
+    usleep(100000);
+    store_stats(s, &st);
+  }
+  if (st.state & STORE_ST_DEGRADED_NOSPC) {
+    CHECK_EQ(st.space_level, 2);
+    CHECK(st.degraded_since_unix != 0);
+  } else {
+    printf("  (the room came back before the check: free %" PRIu64 ")\n", st.fs_free_bytes);
+    CHECK(log_count(6, "there is room again") >= 1);
+    CHECK(st.space_level != 2);
+    CHECK_EQ(st.degraded_since_unix, 0);
+  }
   /* the zones before it are stored and served; every zone after it has its record (name, version), without an image or, when room came back meanwhile, with its image whole.  (Room
    * can come back between two puts: the journal files that a checkpoint cut are deleted, and the estimate of the free space is read again after a second or a megabyte, so on a
    * slow machine a later zone may fit again: what must not happen is a record with a wrong version or an image that is not the zone's.) */
