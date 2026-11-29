@@ -1399,13 +1399,33 @@ version the record had)
 because nobody waited for them any more (every worker that had a query for the
 zone had left the zone's claim: the queries ended at \fBpark\-timeout\fR, or
 another request did the zone); the requests taken newest first because the store
-threads were behind (the oldest request of a ring was over 400 ms old: the
-queries that came last have the most time left; one take in eight is still the
-oldest); the slots of the workers' attach rings in use now (waiting requests and
-the slots of requests taken out of order). A request that a query still waits
-for is never dropped. A \fB.shed\fR that rises with \fBstore.cold.timeout\fR
-means more first touches of stored zones are asked for than the store threads
-attach (\fBstore\-threads\fR, a larger \fBmemory\-limit\fR)
+threads were behind (the oldest request of a ring was over 300 ms old, the same
+budget as the admission of cold names below: the queries that came last have the
+most time left; one take in eight is still the oldest); the slots of the
+workers' attach rings in use now (waiting requests and the slots of requests
+taken out of order). A request that a query still waits for is never dropped. A
+\fB.shed\fR that rises with \fBstore.cold.timeout\fR means more first touches of
+stored zones are asked for than the store threads attach (\fBstore\-threads\fR,
+a larger \fBmemory\-limit\fR).
+.TP 8
+\fBstore.cold_page.mincore\fR, \fB.cached\fR, \fB.not_resident\fR
+0.7: the workers' first lookup of a query reads no page of the store's name
+index that is not in memory: the pages looked at with \fBmincore(2)\fR, the
+pages a worker had found resident in the last second or so (16,384 remembered
+per worker, no system call), the pages found not resident (each ends a lookup:
+the name is handed to a store thread)
+.TP 8
+\fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR
+The names handed to the store threads (one per name and worker; the queries that
+come for the name meanwhile wait with the first); hand-offs dropped because the
+worker's slot was written again before a store thread came (that query has a
+hand-off of its own); the walks the store threads made (the pages come into
+memory on their threads, and the zone found is attached in the same step), and
+those that found a zone; the cold queries dropped at once and not handed off
+because the oldest request of the worker's queue to the store threads was more
+than 300 ms old (a cold flood above what the disk gives: answered now or not at
+all). A worker that would have waited for the disk goes on with the next query;
+the query is answered when the walk is over
 .TP 8
 \fBstore.lookup.available\fR, \fB.ready\fR
 0.7, the lookups of the first start (a query for a name that no stored zone

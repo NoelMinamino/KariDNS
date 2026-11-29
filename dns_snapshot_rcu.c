@@ -848,12 +848,18 @@ typedef struct {
   bool fold_done;
 } zref_walk_t;
 
+static bool zref_probe_sid(int sid, zref_walk_t *w, const char *qname, const char *cursor, size_t remaining, unsigned labels, zref_t *out);
 static bool zref_probe_store(const view_snapshot_t *vs, zref_walk_t *w, const char *qname, const char *cursor, size_t remaining, unsigned labels, zref_t *out) {
-  const dbdir_ops_t *ops = w->ops;
   int sid = zref_view_sid(vs);
-  if (sid < 0) return false;
+  if (sid < 0 || !zref_probe_sid(sid, w, qname, cursor, remaining, labels, out)) return false;
+  out->hview = vs->name;
+  return true;
+}
+static bool zref_probe_sid(int sid, zref_walk_t *w, const char *qname, const char *cursor, size_t remaining, unsigned labels, zref_t *out) {
+  const dbdir_ops_t *ops = w->ops;
   unsigned dmax = ops->depth_max(sid);
   if (dmax < 63 && labels > dmax) return false;                                            /* the depth skip: no stored zone is that deep (the root zone has 0 labels) */
+  if (ops->depth_min && labels < ops->depth_min(sid)) return false;                      /* 0.7: the other depth skip: no stored zone is that shallow (a zone file's "test" above a store of zN.test probes nothing; the no-fault lookup looks at one page of ix less a suffix) */
   if (remaining > STORE_NAME_MAX) return false;                                              /* (the store keeps no name this long: it asks nothing, and the folded copy is never read past what was written) */
   if (!w->fold_done && remaining > 0) {                                                     /* (the folded name is made once, on the first suffix that has to ask the store) */
     size_t n = zone_key_len(qname);
@@ -868,7 +874,6 @@ static bool zref_probe_store(const view_snapshot_t *vs, zref_walk_t *w, const ch
   zref_clear(out);
   if (!ops->find(sid, f, remaining, out)) return false;
   out->sview = (int16_t)sid;
-  out->hview = vs->name;
   if (out->busy && out->name[0] == '\0') {                                                 /* (the zone the cell would have been: the canonical name for the park) */
     memcpy(out->name, f, remaining);
     out->name[remaining] = '.';
@@ -940,6 +945,30 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
   return false;
 }
 
+/* 0.7: the walk of a cold name on a store thread (dns_db_store.c cold_job()): the store's probes that zref_find_suffix() makes for `qname` in the view whose id in the store is sid, from the longest
+ * suffix down (the same folding and depth skip), until one names a zone.  The thread may wait for the disk: that is the point, the pages of the name index and the cells that a worker's lookup of the
+ * name reads come into memory.  The heap directory and the in-view sources are not looked at (they are in memory).  true: a suffix named a zone of the store. */
+bool zref_store_walk(int sid, const char *qname, zref_t *out) {
+  const dbdir_ops_t *ops = dbdir();
+  if (!ops || sid < 0 || !qname) return false;
+  zref_walk_t w = { .ops = ops, .fold_done = false };
+  const size_t q_len = zone_key_len(qname);
+  unsigned labels = zref_labels(qname, q_len);
+  const char *cursor = qname;
+  size_t remaining = q_len;
+  zref_t own, *zp = out ? out : &own;
+  zref_clear(zp);
+  while (remaining > 0) {
+    if (zref_probe_sid(sid, &w, qname, cursor, remaining, labels, zp)) return !zp->busy && !zp->cold;
+    const char *dot = strchr_unescaped(cursor, '.');
+    if (!dot || (size_t)(dot - cursor) >= remaining) break;
+    remaining -= (size_t)(dot - cursor) + 1;
+    cursor = dot + 1;
+    labels--;
+  }
+  return zref_probe_sid(sid, &w, qname, "", 0, 0, zp) && !zp->busy && !zp->cold;
+}
+
 bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *out) {
   zref_clear(out);
   if (!view || !domain) return false;
@@ -982,7 +1011,7 @@ zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qna
   zref_t *z = out ? out : &own;
   (void)zref_find_suffix(view, qname, z);
   zone_db_entry_t *entry = z->entry;
-  if (qtype != 43 || !entry || !domain_names_match_ci(entry->domain, qname)) return entry;
+  if (z->cold || qtype != 43 || !entry || !domain_names_match_ci(entry->domain, qname)) return entry;
   size_t q_len = zone_key_len(qname);
   if (q_len == 0) return entry; // ルート自身の DS は親を持たない
   const char *dot = strchr_unescaped(qname, '.');
@@ -990,7 +1019,7 @@ zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qna
   zref_t par;
   (void)zref_find_suffix(view, parent, &par);
   zone_db_entry_t *p = par.entry;
-  if (zref_present(&par) && !p) {        /* the parent is in the directory and not in memory (or the store could not say now): the answer comes from it, so it is the zone to wait for */
+  if (par.cold || (zref_present(&par) && !p)) {          /* (0.7: a parent the no-fault lookup could not tell without the disk is not "no parent": the worker hands the name to a store thread) */        /* the parent is in the directory and not in memory (or the store could not say now): the answer comes from it, so it is the zone to wait for */
     *z = par;
     return NULL;
   }

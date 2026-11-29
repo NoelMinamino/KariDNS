@@ -940,11 +940,13 @@ typedef struct zref {
   int16_t sview;                 /* the view's id in the store, -1: none */
   uint8_t zstate;                /* ZREF_ST_* */
   bool busy;                     /* the store had a cell that was being written: the zone is not known now (a worker parks the query for a store thread; it never waits) */
+  bool cold;                     /* 0.7: the lookup (a worker's, in the no-fault mode: store_reader_nofault()) met a page of the store's tables that is not in memory: which zone holds the name is not known without the disk.
+                                  * Not "present": the worker hands the whole name to a store thread (dns_server_core.c), it neither parks for this suffix nor treats the name as having no zone */
   const char *hview;             /* the name of the view that holds the zone (the owner's for a zone shared by in-view) */
   char name[ZREF_NAME_SIZE];     /* a store zone that is not in memory: its canonical name with the trailing dot (use zref_name()) */
 } zref_t;
 static inline void zref_clear(zref_t *z) {
-  z->entry = NULL; z->el = NULL; z->zid = ZREF_NOZID; z->serial = 0; z->settings = 0; z->flags = 0; z->sview = -1; z->zstate = ZREF_ST_NONE; z->busy = false; z->hview = NULL; z->name[0] = '\0';
+  z->entry = NULL; z->el = NULL; z->zid = ZREF_NOZID; z->serial = 0; z->settings = 0; z->flags = 0; z->sview = -1; z->zstate = ZREF_ST_NONE; z->busy = false; z->cold = false; z->hview = NULL; z->name[0] = '\0';
 }
 static inline bool zref_present(const zref_t *z) { return z->el != NULL || z->zid != ZREF_NOZID || z->busy; }
 static inline const char *zref_name(const zref_t *z) { return z->el ? z->el->name : z->name; }
@@ -977,6 +979,7 @@ typedef struct dbdir_ops {
   int (*view_sid)(const char *view_name);                                    /* the store's id of the view, -1 none */
   uint32_t (*view_gen)(void);                                                /* changes when the store gets a view */
   unsigned (*depth_max)(int sid);                                            /* the most labels a stored zone of the view has (0: none) */
+  unsigned (*depth_min)(int sid);                                            /* 0.7: the fewest labels a stored zone of the view has (0: not known, or the root: nothing is skipped) */
   bool (*find)(int sid, const char *fname, size_t len, zref_t *out);         /* one probe of the name index (the folded name, no trailing dot); out->busy: a cell was being written */
   zone_ext_shared_t *(*settings)(uint32_t id);                               /* the interned settings of a store settings id (not referenced) */
   uint32_t (*settings_id)(zone_ext_shared_t *sh);                            /* the id of settings (assigned and made durable when it has none); 0 = none */
@@ -1004,6 +1007,7 @@ static inline const dbdir_ops_t *dbdir(void) { return atomic_load_explicit(&g_db
 /* the longest-suffix match of qname and the zone named exactly domain, in the heap directory of the view and in the store: found (true) or not.  The store is asked at every suffix after the
  * heap directory (see above); the in-view names too (the owner view's store).  zdir_find_suffix() / zdir_find_exact() below stay the heap directory alone. */
 bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *out);
+bool zref_store_walk(int sid, const char *qname, zref_t *out);      /* 0.7: a store thread walks a cold name (dns_snapshot_rcu.c) */
 bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *out);
 /* the store's id of the view (looked up once and kept in the view of the snapshot): -1 none */
 int zref_view_sid(const view_snapshot_t *view);

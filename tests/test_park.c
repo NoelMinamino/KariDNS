@@ -937,45 +937,6 @@ static void test_claims(void) {
   park_claim_clear(park_claim_key("v1", "race.test."));
 }
 
-/* ------------------------------------------------------------------ 0.7 store S2 review M5: an attach that is still queued at its deadline */
-/* A query parked for an attach has the attach deadline (200 ms) and, in the entry, the deadline of its whole park-timeout.  When the attach deadline passes with the
- * request still queued (the store threads are behind slow reads) the query is not timed out: it goes on waiting for the rest of its park-timeout, once.  A query that is
- * given the retry (park_retry(): it waits for a fetch now) has no attach deadline any more.  A query that is not an attach park times out at its deadline as always. */
-static void test_attach_deadline(void) {
-  park_table_t t;
-  udp_ipc_t ipc = mk_ipc(1);
-  uint8_t pay[20];
-  memset(pay, 0, sizeof(pay));
-  CHECK(park_init(&t, 8));
-  int32_t a = park_udp(&t, 1000, 200, "v0", "att.test.", 3, &ipc, pay, 20);        /* attach: 200 ms of 1500 */
-  int32_t b = park_udp(&t, 1000, 200, "v0", "ret.test.", 3, &ipc, pay, 20);        /* attach, then the retry key */
-  int32_t c = park_udp(&t, 1000, 200, "v0", "fet.test.", 3, &ipc, pay, 20);        /* parked for a fetch: its own deadline */
-  CHECK(a >= 0 && b >= 0 && c >= 0);
-  park_mark_attach(&t, a, 5, 2500);
-  park_mark_attach(&t, b, 5, 2500);
-  CHECK(park_expire(&t, 1199) == 0);
-  CHECK(park_expire(&t, 1200) == 1 && t.nwait == 2 && t.nready == 1);            /* the fetch park (c) is out of time, the attach parks go on */
-  CHECK(t.e[a].state == PARK_WAIT && t.e[a].deadline_ms == 2500 && t.e[a].attach == 1);
-  CHECK(park_retry(&t, "v0", "ret.test.", 2400) == 1 && t.e[b].attach == 0 && t.e[b].deadline_ms == 2500);   /* (the later of the two deadlines; no attach deadline now) */
-  CHECK(park_next_deadline_ms(&t, 1300) == 1200);                                  /* the next time to look is the park-timeout, not the attach deadline */
-  CHECK(park_expire(&t, 2499) == 0 && t.nwait == 2);
-  CHECK(park_expire(&t, 2500) == 2 && t.nwait == 0);                               /* ... and now the time is up, once, for both */
-  /* a wake before that finds the extended entry as it finds any waiting one */
-  int32_t d = park_udp(&t, 3000, 200, "v0", "wk.test.", 3, &ipc, pay, 20);
-  park_mark_attach(&t, d, 5, 4500);
-  CHECK(park_expire(&t, 3300) == 0 && t.e[d].deadline_ms == 4500);
-  CHECK(park_wake(&t, "v0", "wk.test.") == 1 && t.e[d].state == PARK_READY);
-  park_entry_t *e;
-  while ((e = park_next_done(&t))) park_release(&t, e);
-  CHECK(t.nwait == 0 && t.nready == 0);
-  /* a full deadline that is not later than the attach deadline changes nothing */
-  int32_t f = park_udp(&t, 5000, 200, "v0", "same.test.", 3, &ipc, pay, 20);
-  park_mark_attach(&t, f, 5, 5100);
-  CHECK(park_expire(&t, 5200) == 1);
-  while ((e = park_next_done(&t))) park_release(&t, e);
-  park_free(&t);
-}
-
 /* ------------------------------------------------------------------ 0.7 store: the park table of a worker is indexed (hash by zone, wheel of deadlines, done list), O(1) per operation */
 static double mono_s(void) {
   struct timespec ts;
@@ -1221,7 +1182,7 @@ static void test_att_group_and_ask(void) {
   CHECK(a >= 0 && b >= 0 && c >= 0);
   park_fetch_req_t q;
   while (park_fetch_next(&q)) {}
-  park_mark_attach(&t, a, 1, 5000);
+  park_mark_attach(&t, a, 1);
   park_entry_attach_zid(&t.e[a], 4, 500);
   park_entry_attach_zid(&t.e[c], 4, 501);
   CHECK(park_ask_fetch_key(&t, 13, park_name_key("v1", "ask.test."), dl) == 2 && t.e[a].deadline_ms == dl && t.e[b].deadline_ms == dl && t.e[a].attach == 0 && t.e[a].azid == 0 && t.e[c].deadline_ms == 200);
@@ -1263,7 +1224,7 @@ static void test_attach_adopt(void) {
   CHECK(park_attach_request_any("v1", "adopt.test.") && park_attach_next(&q) && !q.adopt && q.by_name);
 }
 
-/* 0.7 attach shed: a request that nobody waits for any more is dropped unread, and the store threads take the newest requests first when they are behind (dns_park.h PARK_ATT_LIFO_MS) */
+/* 0.7 attach shed: a request that nobody waits for any more is dropped unread, and the store threads take the newest requests first when they are behind (dns_park.h PARK_ATT_BEHIND_MS) */
 #define ASN 30000
 static _Atomic uint32_t g_as_seen[ASN];
 static _Atomic bool g_as_stop;
@@ -1283,20 +1244,94 @@ static void *as_consumer(void *arg) {
   }
 }
 
+/* 0.7: the hand-off of a cold name (dns_park.h park_cold_ask()): the name goes through the worker's table of names and a word of its attach ring; a store thread reads it back whole; a slot that
+ * the worker wrote again since the word was made drops the old word (counted); a joined entry writes its slot without a request, and a pending request that passes to it reads it; a full ring
+ * leaves the request to park_cold_push() */
+static void test_cold_handoff(void) {
+  printf("[cold names: from the worker's table to a store thread]\n");
+  park_table_t t;
+  CHECK(park_init(&t, 64));
+  uint8_t pay[64];
+  memset(pay, 0x5A, sizeof(pay));
+  udp_ipc_t ipc = mk_ipc(3);
+  CHECK(!park_cold_fits(&t, "default", "www.c1.test."));           /* (no worker yet: no table of names) */
+  park_set_worker(&t, 13);
+  CHECK(park_cold_fits(&t, "default", "www.c1.test."));
+  CHECK(!park_cold_fits(&t, "", "www.c1.test.") && !park_cold_fits(&t, "default", ""));
+  uint64_t asked0, stale0, asked, stale, shed0_, shed_;
+  park_cold_counts(&asked0, &stale0, &shed0_);
+  park_attach_req_t q;
+  /* one name: the store thread gets the view of the key, the view's id in the store and the name */
+  const int32_t a = park_udp(&t, 1000, 1500, "default", "www.c1.test.", 3, &ipc, pay, 40);
+  CHECK(a >= 0);
+  CHECK(park_cold_ask(&t, a, 5, "default", "www.c1.test.", true) == 1);
+  CHECK(park_attach_next(&q) && q.cold && !q.adopt && !q.by_name && q.worker == 13 && q.sview == 5);
+  CHECK(strcmp(q.view, "default") == 0 && strcmp(q.zone, "www.c1.test.") == 0);
+  CHECK(!park_attach_next(&q));
+  /* the longest names fit whole */
+  char longz[PARK_ZONE_MAX + 1], longv[PARK_VIEW_MAX + 1];
+  memset(longz, 'a', PARK_ZONE_MAX);
+  longz[PARK_ZONE_MAX] = 0;
+  memset(longv, 'v', PARK_VIEW_MAX);
+  longv[PARK_VIEW_MAX] = 0;
+  CHECK(park_cold_ask(&t, a, 31, longv, longz, true) == 1);
+  CHECK(park_attach_next(&q) && q.cold && q.sview == 31 && strcmp(q.view, longv) == 0 && strcmp(q.zone, longz) == 0);
+  /* the slot written again before the store thread came: the old word is dropped and counted, the new one is read */
+  CHECK(park_cold_ask(&t, a, 5, "default", "old.test.", true) == 1);
+  CHECK(park_cold_ask(&t, a, 5, "default", "new.test.", true) == 1);
+  CHECK(park_attach_next(&q) && q.cold && strcmp(q.zone, "new.test.") == 0);
+  CHECK(!park_attach_next(&q));
+  park_cold_counts(&asked, &stale, &shed_);
+  CHECK(asked - asked0 == 4u);
+  CHECK(stale - stale0 == 1u);
+  /* a joined entry writes its slot only (no word); the word made again for it (park_cold_push(), the pending request that passed to it) reads its name */
+  const int32_t b = park_udp(&t, 1000, 1500, "default", "www.c1.test.", 3, &ipc, pay, 40);
+  CHECK(b >= 0 && b != a);
+  CHECK(park_cold_ask(&t, b, 5, "default", "www.c1.test.", false) == 1);
+  CHECK(!park_attach_next(&q));
+  CHECK(park_cold_push(&t, b));
+  CHECK(park_attach_next(&q) && q.cold && strcmp(q.zone, "www.c1.test.") == 0);
+  park_cold_counts(&asked, &stale, &shed_);
+  CHECK(asked - asked0 == 4u);                                     /* (the joined entry asked nothing) */
+  /* a full ring: the slot holds the name, the request is 0; with room again the push makes it */
+  for (int i = 0; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid_at(13, 6, (uint32_t)i, false, 0));
+  CHECK(park_cold_ask(&t, a, 5, "default", "full.test.", true) == 0);
+  int left = 0;
+  while (park_attach_next_at(&q, 0) && !q.cold) left++;
+  CHECK(left == PARK_ATTACH_RING);
+  CHECK(park_cold_push(&t, a));
+  CHECK(park_attach_next(&q) && q.cold && strcmp(q.zone, "full.test.") == 0);
+  CHECK(!park_attach_next(&q) && !park_attach_pending());                      /* (the take that finds nothing moves the tail past the taken slots) */
+  /* admission (park_cold_admit()): an empty ring admits; a ring whose oldest request waits at most PARK_ATT_BEHIND_MS admits; an older one does not, and the refusal is counted */
+  {
+    uint64_t a0, st0, sh0, a1, st1, sh1;
+    park_cold_counts(&a0, &st0, &sh0);
+    CHECK(park_cold_admit_at(&t, 50000));
+    CHECK(park_attach_zid_at(13, 6, 77, false, 50000));
+    CHECK(park_cold_admit_at(&t, 50000 + 100));
+    CHECK(!park_cold_admit_at(&t, 50000 + PARK_ATT_BEHIND_MS + 100));
+    park_cold_counts(&a1, &st1, &sh1);
+    CHECK(sh1 == sh0 + 1);
+    CHECK(park_attach_next_at(&q, 50000 + 100) && q.zid == 77 && !q.cold);
+    CHECK(!park_attach_next_at(&q, 50000 + 100) && park_cold_admit_at(&t, 50000 + 5000));     /* (taken: the ring keeps no promise any more) */
+  }
+  park_free(&t);
+}
+
 static void test_attach_shed_order(void) {
   printf("[attach requests: dropped when nobody waits; newest first when behind]\n");
   park_attach_req_t q;
   uint64_t shed0, new0, queued;
   park_attach_counts(&shed0, &new0, &queued);
   CHECK(!park_attach_next(&q) && queued == 0);
-  /* in time (the oldest at most PARK_ATT_LIFO_MS old): in the order they came */
+  /* in time (the oldest at most PARK_ATT_BEHIND_MS old): in the order they came */
   for (uint32_t i = 1; i <= 10; i++) CHECK(park_attach_zid_at(14, 6, i, false, 1000));
   park_attach_counts(&shed0, &new0, &queued);
   CHECK(queued == 10);
-  CHECK(park_attach_next_at(&q, 1000 + PARK_ATT_LIFO_MS) && q.zid == 1 && q.worker == 14 && q.sview == 6 && !q.adopt);
+  CHECK(park_attach_next_at(&q, 1000 + PARK_ATT_BEHIND_MS) && q.zid == 1 && q.worker == 14 && q.sview == 6 && !q.adopt);
   /* behind: the newest first, and one take in PARK_ATT_FIFO_EVERY the oldest (a request whose queries keep waiting is not left behind) */
   uint32_t got[PARK_ATT_FIFO_EVERY];
-  for (int i = 0; i < PARK_ATT_FIFO_EVERY; i++) CHECK(park_attach_next_at(&q, 1000 + PARK_ATT_LIFO_MS + 8) && (got[i] = q.zid) > 0);
+  for (int i = 0; i < PARK_ATT_FIFO_EVERY; i++) CHECK(park_attach_next_at(&q, 1000 + PARK_ATT_BEHIND_MS + 8) && (got[i] = q.zid) > 0);
   int oldest = 0;
   uint32_t want = 10;
   for (int i = 0; i < PARK_ATT_FIFO_EVERY; i++) {
@@ -1384,7 +1419,7 @@ static void test_attach_shed_order(void) {
   park_set_worker(&t, 14);
   int32_t a = park_udp(&t, 0, 200, "v1", "shed.test.", 3, &ipc, pay, 20), b = park_udp(&t, 0, 900, "v1", "shed.test.", 3, &ipc, pay, 20);
   CHECK(a >= 0 && b >= 0);
-  park_mark_attach(&t, a, 1, 300);
+  park_mark_attach(&t, a, 1);
   park_entry_attach_zid(&t.e[a], 6, 930);
   CHECK(park_att_claim(6, 930, 14) == 1);
   park_att_requested(6, 930);
@@ -1763,7 +1798,6 @@ int main(int argc, char **argv) {
   g_self = argv[0];
   if (argc > 1 && strcmp(argv[1], "parkmem") == 0) return park_mem_child();
   test_table();
-  test_attach_deadline();
   test_tcp();
   test_rings();
   test_concurrent();
@@ -1779,6 +1813,7 @@ int main(int argc, char **argv) {
   test_pending();
   test_attach_ring();
   test_attach_adopt();
+  test_cold_handoff();
   test_attach_shed_order();
   test_park_max_memory();
   test_claim_race();

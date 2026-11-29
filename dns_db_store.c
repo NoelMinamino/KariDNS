@@ -256,6 +256,8 @@ static struct {
   _Atomic bool astop;
   /* the deepest label count of the stored zones of each view (an upper bound; the depth skip of the lookup) */
   _Atomic uint16_t dmax[STORE_MAX_VIEWS];
+  /* 0.7: the fewest labels of the stored zones of each view, plus one (0: not known yet, the lookup skips nothing; 65: the view has none): a lower bound, the other depth skip */
+  _Atomic uint16_t dmin[STORE_MAX_VIEWS];
   _Atomic uint32_t view_gen;
   _Atomic int64_t room_next_ns;                  /* 0.7 WP7b: the next time an attach may make room under the hard line of memory-limit */
   _Atomic uint64_t cfgid[STORE_MAX_VIEWS];      /* 0.7 WP7b: the first 8 bytes of the hash of the view's configuration (view_identity()): the start of the identity kept with the cursor */
@@ -1368,6 +1370,10 @@ static uint32_t dir_view_gen(void) { return atomic_load_explicit(&G.view_gen, me
 static unsigned dir_depth_max(int sid) {
   return sid >= 0 && sid < STORE_MAX_VIEWS ? atomic_load_explicit(&G.dmax[sid], memory_order_relaxed) : 0;
 }
+static unsigned dir_depth_min(int sid) {          /* (0.7: 0 when not known: the caller skips nothing) */
+  const unsigned v = sid >= 0 && sid < STORE_MAX_VIEWS ? atomic_load_explicit(&G.dmin[sid], memory_order_relaxed) : 0;
+  return v ? v - 1 : 0;
+}
 static zone_ext_shared_t *dir_settings(uint32_t id) { return set_get(id); }
 
 /* G.dmax is the deepest label count of the stored zones of a view; 63 means "63 or more" (the store counts the deeper names in one bucket, and the depth skip of the lookup does not skip at 63).  A zone that is
@@ -1379,12 +1385,15 @@ static void dmax_raise(int vid, unsigned labels) {
   const uint16_t l = labels > 63 ? 63 : (uint16_t)labels;
   pthread_mutex_lock(&g_dmax_mu);
   if (l > atomic_load_explicit(&G.dmax[vid], memory_order_relaxed)) atomic_store_explicit(&G.dmax[vid], l, memory_order_relaxed);
+  const uint16_t m = atomic_load_explicit(&G.dmin[vid], memory_order_relaxed);          /* (0.7: lowered by the same put, before the zone can be found; not known yet: stays unknown) */
+  if (m != 0 && l + 1u < m) atomic_store_explicit(&G.dmin[vid], (uint16_t)(l + 1u), memory_order_relaxed);
   pthread_mutex_unlock(&g_dmax_mu);
 }
 static void dmax_refresh(store_t *st, int vid) {
   if (vid < 0 || vid >= STORE_MAX_VIEWS) return;
   pthread_mutex_lock(&g_dmax_mu);
   atomic_store_explicit(&G.dmax[vid], (uint16_t)store_view_depth_max(st, (uint16_t)vid), memory_order_relaxed);
+  atomic_store_explicit(&G.dmin[vid], (uint16_t)(store_view_depth_min(st, (uint16_t)vid) + 1u), memory_order_relaxed);
   pthread_mutex_unlock(&g_dmax_mu);
 }
 
@@ -1396,6 +1405,7 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
   (void)store_reader_busy_take();
   uint32_t cand[4];
   unsigned n = store_find_cand(st, (uint16_t)sid, fname, len, cand, 4);
+  if (__builtin_expect(store_reader_cold(), 0)) goto cold;     /* (0.7: a page of the name index that is not in memory, in a worker's no-fault mode: not known without the disk) */
   for (unsigned i = 0; i < n; i++) {
     zdir_elem_t *el = dir_attach_get(cand[i]);
     if (!el) el = stg_get(cand[i]);                            /* (a zone that a worker attached and a store thread has not registered yet) */
@@ -1424,6 +1434,12 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
     memcpy(out->name, fname, len);
     out->name[len] = '.';
     out->name[len + 1] = '\0';
+    return true;
+  }
+  if (__builtin_expect(store_reader_cold(), 0)) {
+  cold:                                                          /* (a candidate's cell, or the index, is not in memory: no answer, "not known without the disk"; the worker hands the name to a store thread) */
+    (void)store_reader_busy_take();
+    out->cold = true;
     return true;
   }
   if (store_reader_busy_take()) {
@@ -1802,6 +1818,9 @@ static bool extra_status_cb(store_extra_t *x) {
   x->hot_threads = atomic_load(&G.hot_nthr);
   x->hot_per_s = hot_rate(x->hot_attached);
   park_attach_counts(&x->att_shed, &x->att_newest, &x->att_queued);
+  store_nofault_counts(&x->cold_mincore, &x->cold_cached, &x->cold_pages);
+  park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
+  db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;
 }
 
@@ -1817,6 +1836,7 @@ static const dbdir_ops_t g_ops = {
   .view_sid = dir_view_sid,
   .view_gen = dir_view_gen,
   .depth_max = dir_depth_max,
+  .depth_min = dir_depth_min,
   .find = dir_find,
   .settings = dir_settings,
   .settings_id = dir_settings_id,
@@ -2658,6 +2678,52 @@ static bool attach_job_prep(const park_attach_req_t *q, att_job_t *j) {
   return true;
 }
 
+/* 0.7: the hand-off of a cold name (dns_park.h park_cold_ask()): a worker's lookup of the name met a page of the tables that is not in memory and parked the query by the name.  This thread walks
+ * the name (zref_store_walk(): the faults are taken here, on as many store threads as there are requests) and wakes the name in that worker's ring; the query runs again on the pages that came in, and
+ * a zone that is not attached is then asked for by its id as for any query (the claim, the batch, the shed).  Counted: the walks, the walks that found a zone. */
+static _Atomic uint64_t g_cold_walks, g_cold_found;
+#ifdef KARIDNS_TEST_EVICT
+static uint32_t g_test_cold_walk_us;                          /* TEST ONLY (karidns-evict): KARIDNS_TEST_COLD_WALK_US, a walk that waits as for the disk (read at the store's open, before the store threads start) */
+#endif
+static void cold_job(const park_attach_req_t *q) {
+#ifdef KARIDNS_TEST_EVICT
+  if (g_test_cold_walk_us) {
+    struct timespec ts = { .tv_sec = g_test_cold_walk_us / 1000000u, .tv_nsec = (long)(g_test_cold_walk_us % 1000000u) * 1000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+  }
+#endif
+  zref_t z;
+  rcu_aux_read_lock();
+  const bool found = zref_store_walk((int)q->sview, q->zone, &z);
+  rcu_aux_read_unlock();
+  atomic_fetch_add_explicit(&g_cold_walks, 1, memory_order_relaxed);
+  if (found) {
+    atomic_fetch_add_explicit(&g_cold_found, 1, memory_order_relaxed);
+    /* a stored zone that is not in memory is attached here too, in the same job: the query that runs again finds it in memory, instead of asking for the attach and waiting in the queue a second time
+     * (measured with walks of 2 ms on 2 store threads: two rounds answered about half the ceiling under 3x and 10x) */
+    if (!z.el && z.zid != ZREF_NOZID && z.zstate == ZREF_ST_ABSENT && !(z.flags & STORE_F_NONSTORE)) {
+      store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+      char vn[KARIDNS_VIEW_NAME_MAX];
+      bool have = false;
+      if (st) {
+        store_read_lock();
+        const char *n = store_view_name(st, (uint16_t)q->sview);
+        if (n) {
+          snprintf(vn, sizeof(vn), "%s", n);
+          have = true;
+        }
+        store_read_unlock();
+      }
+      if (have) attach_zone_x(vn, z.name, z.zid, ATTF_SIB);
+    }
+  }
+  park_wake_queue_one(q->worker, q->view, q->zone, false);
+}
+void db_store_cold_counts(uint64_t *walks, uint64_t *found) {
+  *walks = atomic_load_explicit(&g_cold_walks, memory_order_relaxed);
+  *found = atomic_load_explicit(&g_cold_found, memory_order_relaxed);
+}
+
 /* An attach request by the zone's name (the engine's background attach of a CNAME or glue target, a transfer thread, the sibling of a zone) */
 static void attach_job(const park_attach_req_t *q, unsigned fl) {
   attach_zone_x(q->view, q->zone, STORE_NONE, ATTF_SIB | fl | (q->prio == 2 /* park_attach_request_bg() */ ? ATTF_BG : 0));
@@ -2670,12 +2736,13 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
   size_t n = 0;
   while (park_attach_next(&q)) {
     any = true;
-    if (q.adopt || q.by_name) {                                /* (another kind of job, and a slow one: what is made waits for it no longer) */
+    if (q.adopt || q.by_name || q.cold) {                      /* (another kind of job, and a slow one: what is made waits for it no longer) */
       if (n) {
         (void)attach_batch_run(jobs, n, ri);
         n = 0;
       }
       if (q.adopt) adopt_job(q.sview, q.zid);
+      else if (q.cold) cold_job(&q);
       else attach_job(&q, 0);
     } else if (attach_job_prep(&q, &jobs[n])) {
       n++;
@@ -4418,6 +4485,11 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     const char *bb = getenv("KARIDNS_TEST_STORE_BULK_BYTES"), *bm = getenv("KARIDNS_TEST_STORE_BULK_MS");
     if (bb && *bb) o.bulk_ckpt_bytes = strtoull(bb, NULL, 10);
     if (bm && *bm) o.bulk_ckpt_interval_ms = (uint32_t)strtoul(bm, NULL, 10);
+    /* ... and pages of the tables that a worker's no-fault lookup takes for not resident (tests/run_db_cold_page_test.sh: the hand-off of cold names on a store that fits in memory) */
+    const char *cp = getenv("KARIDNS_TEST_COLD_PCT");
+    if (cp && *cp) atomic_store_explicit(&store_test_cold_pct, (uint32_t)strtoul(cp, NULL, 10), memory_order_relaxed);
+    const char *cw = getenv("KARIDNS_TEST_COLD_WALK_US");      /* (... and walks that take this long: a ceiling of the walks that a short test can pass) */
+    if (cw && *cw) g_test_cold_walk_us = (uint32_t)strtoul(cw, NULL, 10);
   }
   o.mem_limit = dbreg_cache_limit();                        /* (0.7: the index delta of a first fill and the build of ix / sx stay within an eighth of memory-limit; the ticker follows a reload) */
 #endif
