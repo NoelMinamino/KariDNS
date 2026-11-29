@@ -252,6 +252,148 @@ static void test_generic_and_unknown(void) {
     printf("  -> generic/unknown rejections passed.\n");
 }
 
+/* ---------------------------------------------------------------- 3b. generic line == "\#" */
+/* the zone parser's verdict on "x.example.com. 300 IN <type> <rdata text>" (wire_out: the record's RDATA in wire form, if not NULL) */
+static bool zone_line_ok(const char *rdtext, uint16_t type, uint8_t *wire_out, size_t *wire_len) {
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err;
+    memset(&err, 0, sizeof(err));
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
+    size_t cap = strlen(rdtext) + 128;
+    char *buf = arena_alloc(&a, cap);
+    assert(buf);
+    snprintf(buf, cap, "x.example.com. 300 IN %s %s\n", dns_type_to_string(type), rdtext);
+    bool ok = parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0 && a.count == 1 && a.records[0].type_code == type;
+    if (ok && wire_out) {
+        const dns_record_t *r = &a.records[0];
+        if (r->generic_data) {
+            memcpy(wire_out, r->generic_data, r->generic_len);
+            *wire_len = r->generic_len;
+        } else {
+            long n = dns_record_canonical_rdata(r, wire_out, 65535);
+            assert(n >= 0);
+            *wire_len = (size_t)n;
+        }
+    }
+    zone_arena_destroy(&a);
+    return ok;
+}
+
+/* the same RDATA through the tinydns ':' line and through "\#" in a master file: both parsers must agree */
+static bool generic_paths_agree(uint16_t type, const uint8_t *rd, size_t len, bool *accepted) {
+    char *td = malloc(len * 4 + 128), *hx = malloc(len * 2 + 32);
+    assert(td && hx);
+    int o = snprintf(td, len * 4 + 128, ":x.example.com:%u:", (unsigned)type);
+    for (size_t i = 0; i < len; i++) o += sprintf(td + o, "\\%03o", rd[i]);
+    strcpy(td + o, ":300");
+    o = snprintf(hx, len * 2 + 32, "\\# %zu ", len);
+    for (size_t i = 0; i < len; i++) o += sprintf(hx + o, "%02x", rd[i]);
+    zone_arena_t a; parse_error_t e; size_t cnt;
+    bool td_ok = run_line(td, CTX_FULL, &e, &a, &cnt) >= 0 && cnt == 1;
+    zone_arena_destroy(&a);
+    bool zf_ok = zone_line_ok(hx, type, NULL, NULL);
+    if (td_ok != zf_ok) fprintf(stderr, "  MISMATCH type %u, %zu octets: tinydns %s, \\# %s\n", (unsigned)type, len, td_ok ? "accepts" : "refuses", zf_ok ? "accepts" : "refuses");
+    free(td);
+    free(hx);
+    *accepted = td_ok;
+    return td_ok == zf_ok;
+}
+
+/* fuzz_zone_text: ":<name>:104:" (NID, empty RDATA) was accepted, written as "NID \# 0", and that text was refused.  Every known type (a valid
+ * RDATA from its presentation form, the RDATA one octet short, one octet long and empty) and a sweep of type codes must get one verdict from
+ * both paths, and the valid RDATA of a presentation form must pass the generic line too (the data file writer emits ':' lines for it). */
+static void test_generic_known_types_agree(void) {
+    printf("[TEST] tinydns: a ':' line and \"\\#\" accept the same RDATA for every type...\n");
+    static const struct { uint16_t type; const char *text; bool fixed; } S[] = {
+        { 1, "192.0.2.1", true },                      { 3, "md.example.com.", false },
+        { 4, "mf.example.com.", false },               { 7, "mb.example.com.", false },
+        { 8, "mg.example.com.", false },               { 9, "mr.example.com.", false },
+        { 11, "192.0.2.1 6 25", false },               { 13, "\"cpu\" \"os\"", false },
+        { 14, "r.example.com. e.example.com.", false }, { 16, "\"abc\"", false },
+        { 17, "m.example.com. t.example.com.", false }, { 18, "1 db.example.com.", false },
+        { 19, "311061700956", false },                 { 20, "\"150862028003217\"", false },
+        { 21, "10 rt.example.com.", false },           { 22, "0x47000580005a0000000001e133ffffff00016200", false },
+        { 23, "np.example.com.", false },              { 25, "256 3 8 AwEAAQ==", false },
+        { 26, "10 a.example.com. b.example.com.", false }, { 27, "-32.6882 116.8652 10.0", false },
+        { 28, "2001:db8::1", true },                   { 29, "52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m", false },
+        { 30, "n.example.com. A NXT", false },         { 33, "1 2 5060 s.example.com.", false },
+        { 35, "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com!\" .", false },
+        { 36, "10 kx.example.com.", false },           { 37, "1 0 0 AAAA", false },
+        { 38, "0 2001:db8::1", false },                { 39, "d.example.net.", false },
+        { 42, "1:192.0.2.0/24", false },
+        { 43, "12345 8 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+        { 44, "1 1 0123456789abcdef0123456789abcdef01234567", false },
+        { 45, "10 1 2 192.0.2.38 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==", false },
+        { 46, "A 8 3 300 20261231000000 20261101000000 12345 example.com. AAAA", false },
+        { 47, "n.example.com. A RRSIG NSEC", false },  { 48, "256 3 8 AwEAAQ==", false },
+        { 49, "AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=", false },
+        { 50, "1 0 10 aabb 2vptu5timamqttgl4luu9kg21e0aor3s A RRSIG", false },
+        { 51, "1 0 10 aabb", false },
+        { 52, "3 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+        { 53, "3 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+        { 56, "\"x\"", false },                        { 58, "a.example.com. b.example.com.", false },
+        { 59, "12345 8 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+        { 60, "256 3 8 AwEAAQ==", false },             { 61, "AAAA", false },
+        { 62, "66 3 A NS AAAA", false },
+        { 63, "2018031900 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+        { 64, "1 . alpn=h2", false },                  { 65, "1 . alpn=h2", false },
+        { 99, "\"v=spf1 -all\"", false },
+        { 104, "10 0014:4fff:ff20:ee64", true },       { 105, "10 192.0.2.1", true },
+        { 106, "10 2001:0db8:1140:1000", true },       { 107, "10 l64.example.com.", false },
+        { 108, "00-00-5e-00-53-2a", true },            { 109, "00-00-5e-ef-10-00-00-2a", true },
+        { 256, "10 1 \"ftp://ftp1.example.com/public\"", false }, { 257, "0 issue \"ca.example\"", false },
+        { 258, "\"app\"", false },                     { 261, "qnamemin", false },
+        { 262, "\"x\"", false },
+        { 32768, "12345 8 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+        { 32769, "12345 8 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false },
+    };
+    uint8_t *v = malloc(65536), *w = malloc(65537);
+    assert(v && w);
+    size_t mismatches = 0, cases = 0;
+    for (size_t i = 0; i < N(S); i++) {
+        size_t n = 0;
+        if (!zone_line_ok(S[i].text, S[i].type, v, &n)) {
+            fprintf(stderr, "  sample of type %u not parsed: %s\n", (unsigned)S[i].type, S[i].text);
+            mismatches++;
+            continue;
+        }
+        bool acc;
+        /* valid */
+        if (!generic_paths_agree(S[i].type, v, n, &acc)) mismatches++;
+        if (!acc) { fprintf(stderr, "  valid RDATA of type %u refused\n", (unsigned)S[i].type); mismatches++; }
+        /* one octet short, one octet long, empty */
+        if (n > 0) {
+            if (!generic_paths_agree(S[i].type, v, n - 1, &acc)) mismatches++;
+            if (S[i].fixed && acc) { fprintf(stderr, "  short RDATA of fixed type %u accepted\n", (unsigned)S[i].type); mismatches++; }
+        }
+        memcpy(w, v, n);
+        w[n] = 0;
+        if (!generic_paths_agree(S[i].type, w, n + 1, &acc)) mismatches++;
+        if (S[i].fixed && acc) { fprintf(stderr, "  long RDATA of fixed type %u accepted\n", (unsigned)S[i].type); mismatches++; }
+        if (!generic_paths_agree(S[i].type, w, 0, &acc)) mismatches++;
+        if (S[i].fixed && acc) { fprintf(stderr, "  empty RDATA of fixed type %u accepted\n", (unsigned)S[i].type); mismatches++; }
+        cases += 4;
+    }
+    /* every other type code (the ones a generic line may hold), with RDATA of 0, 1, 6, 10 and 16 zero octets */
+    static const size_t lens[] = { 0, 1, 6, 10, 16 };
+    memset(w, 0, 16);
+    for (unsigned t = 1; t <= 65535; t++) {
+        if (t > 1024 && t < 32768) t = 32768;
+        if (t > 32780 && t < 65280) t = 65280;
+        if (t == 2 || t == 5 || t == 6 || t == 12 || t == 15 || is_meta_rrtype((uint16_t)t)) continue;
+        for (size_t k = 0; k < N(lens); k++) {
+            bool acc;
+            if (!generic_paths_agree((uint16_t)t, w, lens[k], &acc)) mismatches++;
+            cases++;
+        }
+    }
+    free(v);
+    free(w);
+    if (mismatches) { fprintf(stderr, "%zu mismatches\n", mismatches); assert(0); }
+    printf("  -> %zu cases: both paths agree.\n", cases);
+}
+
 /* ---------------------------------------------------------------- 4. robustness */
 static void test_mutations(void) {
     printf("[TEST] tinydns: field truncation and junk substitution robustness...\n");
@@ -332,6 +474,7 @@ int main(void) {
     test_valid_lines();
     test_fqdn_error_paths();
     test_generic_and_unknown();
+    test_generic_known_types_agree();
     test_mutations();
     printf("=== All tinydns Parser Path Coverage Tests PASSED ===\n");
     return 0;

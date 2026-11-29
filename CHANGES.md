@@ -300,6 +300,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A tinydns `:` line took an NID, L32, L64, EUI48 or EUI64 of the wrong size** (#334): `:x.example:104:` (an NID
+  without RDATA) was loaded, and the zone file it was exported to (`NID \# 0`) did not load. The `:` line now follows the
+  one rule of `\# <length> <hex>` in a zone file, the type's RFC wire format (RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1).
 - **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of

@@ -873,6 +873,20 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
  *     case-insensitively, RFC 4034 §6.2). */
 const char *dns_generic_rdata_check(uint16_t type, const uint8_t *rd, size_t len) {
     if (len > 65535) return "RDATA is longer than 65535 octets";
+    /* Types whose RDATA has a fixed size; the decoder below checks A and AAAA itself but keeps the others as octets.
+     * Here, not only in dns_generic_rdata_parse(), so that a tinydns ':' line is held to the same rule as "\#". */
+    size_t fixed = 0;
+    switch (type) {
+        case 1:   fixed = 4;  break;   /* A: RFC 1035 3.4.1, a 32-bit address */
+        case 28:  fixed = 16; break;   /* AAAA: RFC 3596 2.2, a 128-bit address */
+        case 104: fixed = 10; break;   /* NID: RFC 6742 2.1, 16-bit Preference + 64-bit NodeID */
+        case 105: fixed = 6;  break;   /* L32: RFC 6742 2.2, 16-bit Preference + 32-bit Locator32 */
+        case 106: fixed = 10; break;   /* L64: RFC 6742 2.3, 16-bit Preference + 64-bit Locator64 */
+        case 108: fixed = 6;  break;   /* EUI48: RFC 7043 3.1, a 6-octet address */
+        case 109: fixed = 8;  break;   /* EUI64: RFC 7043 4.1, an 8-octet address */
+        default: break;
+    }
+    if (fixed && len != fixed) return "RDATA has the wrong length for this fixed-size record type";
     const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(type);
     if (lay) {
         size_t p = lay->skip;
@@ -964,19 +978,6 @@ const char *dns_generic_rdata_parse(uint16_t type, char *const *tok, int ntok, u
     }
     if ((nibbles & 1) != 0) return "Generic RDATA (\\#) has an odd number of hex digits";
     if (nibbles / 2 != (size_t)declared) return "Generic RDATA (\\#) length does not match the declared length";
-    /* Types whose RDATA has a fixed size must not be given in a different size, even in generic form. */
-    int fixed = -1;
-    switch (type) {
-        case 1:   fixed = 4;  break;   /* A */
-        case 28:  fixed = 16; break;   /* AAAA */
-        case 108: fixed = 6;  break;   /* EUI48 */
-        case 109: fixed = 8;  break;   /* EUI64 */
-        case 105: fixed = 6;  break;   /* L32 */
-        case 104: fixed = 10; break;   /* NID */
-        case 106: fixed = 10; break;   /* L64 */
-        default: break;
-    }
-    if (fixed >= 0 && declared != fixed) return "Generic RDATA (\\#) has the wrong length for this fixed-size record type";
     size_t b = 0;
     int high = -1;
     for (int j = 2; j < ntok; j++) {
