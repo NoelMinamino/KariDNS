@@ -312,6 +312,13 @@ typedef struct db_driver {
     /* B6b: rows of karidns_domain_views (domain_id, view_name), ORDER BY domain_id; of one domain when domain_id is not NULL.
      * DB_ERR_UNAVAILABLE when the table does not exist.  The view names are compared by the caller, in C. */
     int (*scan_domain_views)(db_conn_t *c, const int64_t *domain_id, db_domain_view_cb cb, void *ud);
+    /* Optional (0.7): the rows of karidns_domain_views of the n domains in ids (1..DB_IN_MAX), ORDER BY domain_id, in ONE statement: the mapping of the
+     * zones of a fetch batch (fetch_resolve() of the loader) instead of one scan_domain_views() per zone (PostgreSQL, 100,000 zones: 3 of the 3.2 statements
+     * a zone).  The rows are those scan_domain_views() gives for each id (a NULL view_name is skipped as there); PostgreSQL cuts a view_name to
+     * DB_VIEWS_IN_NAME_MAX characters in the statement, so that a FETCH of an edited table holds a bounded result (review D-3); no view of a configuration
+     * has a name that long (KARIDNS_VIEW_NAME_MAX), so a cut name still matches no view.  DB_ERR_UNAVAILABLE when the table does not exist.  NULL: the
+     * loader asks zone by zone. */
+    int (*scan_domain_views_in)(db_conn_t *c, const int64_t *ids, size_t n, db_domain_view_cb cb, void *ud);
     /* B7a: rows of karidns_profiles (name, settings), ORDER BY name.  DB_ERR_UNAVAILABLE when the table does not exist (the
      * database has no profiles).  A NULL name or settings, or one with an embedded NUL, is an error naming the table. */
     int (*scan_profiles)(db_conn_t *c, db_profile_cb cb, void *ud);
@@ -550,6 +557,7 @@ typedef struct db_driver {
 } db_driver_t;
 
 #define DB_IN_MAX 128u        /* the most zones of one scan_*_in call */
+#define DB_VIEWS_IN_NAME_MAX (DB_MANIFEST_VIEW_MAX + 1)   /* scan_domain_views_in(), PostgreSQL: the characters of a view_name it hands over */
 
 /* compiled in when the driver is listed in DB_DRIVERS (Makefile) */
 #ifdef KARIDNS_DB_SQLITE3

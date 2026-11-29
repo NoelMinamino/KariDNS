@@ -1456,6 +1456,7 @@ static int pgr_rec_rng(db_conn_t *c) { return D->scan_records_range(c, 1, 9, pgc
 static int pgr_meta(db_conn_t *c) { return D->scan_metadata(c, NULL, pgc_meta, NULL); }
 static int pgr_keys(db_conn_t *c) { return D->zones_with_keys(c, pgc_key, NULL); }
 static int pgr_dv(db_conn_t *c) { return D->scan_domain_views(c, NULL, pgc_dv, NULL); }
+static int pgr_dv_in(db_conn_t *c) { int64_t ids[2] = { 1, 2 }; return D->scan_domain_views_in(c, ids, 2, pgc_dv, NULL); }
 static int pgr_prof(db_conn_t *c) { return D->scan_profiles(c, pgc_prof, NULL); }
 static int pgr_chg(db_conn_t *c) { uint64_t last; bool gap; return D->changes_since(c, 0, pgc_chg, NULL, &last, &gap); }
 static int pgr_ext(db_conn_t *c) { db_ext_sink_t s = { pgc_tags, pgc_td, pgc_def, NULL }; return D->scan_ext(c, NULL, &s); }
@@ -1506,6 +1507,7 @@ static void test_scan_failures(void) {
         { "domainmetadata",         pgr_meta,    "scan_metadata" },
         { "cryptokeys",             pgr_keys,    "zones_with_keys" },
         { "karidns_domain_views",   pgr_dv,      "scan_domain_views" },
+        { "karidns_domain_views",   pgr_dv_in,   "scan_domain_views" },
         { "karidns_profiles",       pgr_prof,    "scan_profiles" },
         { "karidns_changes",        pgr_chg,     "changes_since" },
         { "karidns_record_tags",    pgr_ext,     "karidns_record_tags" },
@@ -1542,6 +1544,10 @@ static void test_scan_failures(void) {
         CHECK(D->check_schema(c, &si) == 0);
         CHECK(D->begin_snapshot(c) == 0);
         CHECK(D->scan_domain_views(c, NULL, pgc_stop_dv, NULL) == DB_STOPPED);
+        {
+            int64_t ids[2] = { 1, 2 };
+            CHECK(D->scan_domain_views_in(c, ids, 2, pgc_stop_dv, NULL) == DB_STOPPED);
+        }
         CHECK(D->scan_profiles(c, pgc_stop_prof, NULL) == DB_STOPPED);
         CHECK(D->scan_metadata(c, NULL, pgc_stop_meta, NULL) == DB_STOPPED);
         CHECK(D->zones_with_keys(c, pgc_stop_key, NULL) == DB_STOPPED);
@@ -1575,6 +1581,8 @@ static void test_scan_failures(void) {
         CHECK_HAS(D->errmsg(c), "karidns_profiles does not exist");
         CHECK(pgr_dv(c) == DB_ERR_UNAVAILABLE);
         CHECK_HAS(D->errmsg(c), "karidns_domain_views does not exist");
+        CHECK(pgr_dv_in(c) == DB_ERR_UNAVAILABLE);
+        CHECK_HAS(D->errmsg(c), "karidns_domain_views does not exist");
         CHECK(pgr_chg(c) == DB_ERR_UNAVAILABLE);
         CHECK_HAS(D->errmsg(c), "karidns_changes");
         uint64_t seq = 0;
@@ -1593,6 +1601,91 @@ static void test_scan_failures(void) {
         CHECK_HAS(D->errmsg(c), "database-schema does not exist");
         D->close(c);
     }
+}
+
+/* ---- 0.7: scan_domain_views_in, the mapping of a fetch batch in one statement ---- */
+typedef struct { sbuf_t b; int64_t last; bool order_ok; } dvin_t;
+static int sb_dv(void *ud, int64_t d, const char *v) {
+    dvin_t *a = ud;
+    if (d < a->last) a->order_ok = false;
+    a->last = d;
+    sb_add(&a->b, "V %lld %zu %s\n", (long long)d, strlen(v), v);
+    return 0;
+}
+static int cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* the lines of s sorted (the order of the rows of one domain is not part of the contract) */
+static char *sorted_lines(const char *s) {
+    char *t = strdup(s ? s : ""), *line[256];
+    size_t n = 0, len = 0;
+    for (char *save = NULL, *p = strtok_r(t, "\n", &save); p && n < 256; p = strtok_r(NULL, "\n", &save)) line[n++] = p;
+    qsort(line, n, sizeof(line[0]), cmp_cstr);
+    for (size_t i = 0; i < n; i++) len += strlen(line[i]) + 1;
+    char *out = calloc(1, len + 1);
+    for (size_t i = 0; i < n; i++) {
+        strcat(out, line[i]);
+        strcat(out, "\n");
+    }
+    free(t);
+    return out;
+}
+
+static void test_domain_views_in(void) {
+    printf("scan_domain_views_in: the rows of scan_domain_views() of every id in one statement, long names cut, NULL names skipped\n");
+    pg_scratch("karidns_test_dvin", true);
+    /* an edited table (no primary key, no NOT NULL, text): duplicates, both spellings, a NULL name, names longer than the cut (one in multi-byte characters) */
+    Q("ALTER TABLE karidns_test_dvin.karidns_domain_views DROP CONSTRAINT karidns_domain_views_pkey");
+    Q("ALTER TABLE karidns_test_dvin.karidns_domain_views ALTER COLUMN view_name TYPE text, ALTER COLUMN view_name DROP NOT NULL");
+    Q("INSERT INTO karidns_test_dvin.domains (id, name, type) VALUES (3, 's3.test', 'NATIVE'), (4, 's4.test', 'NATIVE'), (5, 's5.test', 'NATIVE')");
+    Q("INSERT INTO karidns_test_dvin.karidns_domain_views (domain_id, view_name) VALUES (1, 'VA'), (1, 'va'), (3, NULL), (3, 'vc'), "
+      "(4, repeat('x', 5000)), (4, repeat(U&'\\00E9', 200))");
+    db_conn_t *c = open_drv("karidns_test_dvin");
+    if (c) {
+        db_schema_info_t si;
+        CHECK(D->check_schema(c, &si) == 0 && si.has_domain_views);
+        CHECK(D->begin_snapshot(c) == 0);
+        const int64_t set[4] = { 1, 2, 3, 5 };
+        dvin_t one = { {0}, 0, true }, many = { {0}, 0, true };
+        for (size_t k = 0; k < 4; k++) CHECK(D->scan_domain_views(c, &set[k], sb_dv, &one) == 0);
+        CHECK(D->scan_domain_views_in(c, set, 4, sb_dv, &many) == 0);
+        char *a = sorted_lines(one.b.s), *b = sorted_lines(many.b.s);
+        CHECK_MSG(strcmp(a, b) == 0, "one by one:\n%sat once:\n%s", a, b);
+        CHECK_MSG(strstr(b, "V 1 2 VA\n") && strstr(b, "V 1 2 va\n") && strstr(b, "V 3 2 vc\n") && strstr(b, "V 2 2 vb\n") && !strstr(b, "V 5 "),
+                  "the rows: %s", b);
+        CHECK(many.order_ok);
+        free(a);
+        free(b);
+        /* the long names come cut to DB_VIEWS_IN_NAME_MAX characters (bytes: 1 and 2 per character here); one by one they are whole */
+        dvin_t lgv = { {0}, 0, true }, lg1 = { {0}, 0, true };
+        int64_t four = 4;
+        CHECK(D->scan_domain_views_in(c, &four, 1, sb_dv, &lgv) == 0);
+        CHECK(D->scan_domain_views(c, &four, sb_dv, &lg1) == 0);
+        char want1[32], want2[32];
+        snprintf(want1, sizeof(want1), "V 4 %u x", DB_VIEWS_IN_NAME_MAX);
+        snprintf(want2, sizeof(want2), "V 4 %u ", 2 * DB_VIEWS_IN_NAME_MAX);
+        CHECK_MSG(lgv.b.s && strstr(lgv.b.s, want1) && strstr(lgv.b.s, want2), "cut names: %.80s", lgv.b.s ? lgv.b.s : "");
+        CHECK(lg1.b.s && strstr(lg1.b.s, "V 4 5000 x"));
+        /* a zone without rows, the limits of the array */
+        dvin_t none = { {0}, 0, true };
+        int64_t gone = 99999;
+        CHECK(D->scan_domain_views_in(c, &gone, 1, sb_dv, &none) == 0 && none.b.n == 0);
+        CHECK(D->scan_domain_views_in(c, &gone, 0, sb_dv, &none) == -1);
+        CHECK_HAS(D->errmsg(c), "1..128 allowed");
+        int64_t many_ids[DB_IN_MAX + 1];
+        for (size_t i = 0; i < DB_IN_MAX + 1; i++) many_ids[i] = (int64_t)i + 1;
+        CHECK(D->scan_domain_views_in(c, many_ids, DB_IN_MAX + 1, sb_dv, &none) == -1);
+        dvin_t all = { {0}, 0, true };
+        CHECK(D->scan_domain_views_in(c, many_ids, DB_IN_MAX, sb_dv, &all) == 0 && all.order_ok);       /* the most allowed: every row of 1..5 */
+        CHECK(all.b.s && strstr(all.b.s, "V 5 ") == NULL && strstr(all.b.s, "V 4 ") && strstr(all.b.s, "V 1 "));
+        free(one.b.s);
+        free(many.b.s);
+        free(lgv.b.s);
+        free(lg1.b.s);
+        free(none.b.s);
+        free(all.b.s);
+        D->end_snapshot(c);
+        D->close(c);
+    }
+    Q("DROP SCHEMA karidns_test_dvin CASCADE");
 }
 
 /* ---- B11: reload requests and the status row ---- */
@@ -2674,6 +2767,7 @@ int main(int argc, char **argv) {
     test_notify();
     test_errors();
     test_scan_failures();
+    test_domain_views_in();
     test_requests();
     test_status();
     test_v1_and_migration();

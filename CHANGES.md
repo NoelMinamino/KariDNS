@@ -397,6 +397,10 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   configuration in force. Same setup as above: 192 flows 900k to 1.0M qps, 24 flows 775k to 800k.
 - **Database fetch path** (#184): 500 to 2,638 zones/s with defaults, average latency 8 to 1.5 ms, maximum 0.65 s to
   22 ms.
+- **The view mapping of a fetch batch in one statement** (#324): `karidns_domain_views` was read zone by zone
+  (PostgreSQL: three round trips a zone, also with an empty table). First fill of 100,000 zones x 10 records on
+  PostgreSQL 17 (pc101, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
+  2.1 s, loader CPU 4.7 to 3.9 s, wall 5.1 to 4.1 s; the store the same.
 - **Cold start of 10M zones on ZFS COPY** (#193, #194; 8 vCPU VM): 95 % of the steady rate after 4-5 s instead of
   7-17 s; with a 3 GiB ARC 239-340k qps against 129-182k.
 - **First fill** (#194, #195, #204, #206): the manifest pass under 400k qps load 110-125 s (was 287 s) at 10M zones on

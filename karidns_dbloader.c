@@ -4410,6 +4410,68 @@ static int cmp_zinfo_id(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+/* 0.7: the mapping of the zones of a fetch batch (fetch_resolve()) in ONE statement (scan_domain_views_in) instead of one scan_domain_views() per zone (PostgreSQL:
+ * DECLARE, FETCH, CLOSE for every zone, also with an empty table; pc101, 100,000 zones: 3 of the 3.2 statements a zone, the PostgreSQL server's CPU 6.8 s -> 2.0 s).
+ * The rule is lookup_mapped()'s for each zone: mapped = no row, or a row whose view_name is this view (strcasecmp(), so every spelling of it; a duplicate row or rows
+ * of other views change nothing; a NULL view_name is no row, the drivers skip it).  It is read in the snapshot of the fetch, as lookup_mapped() reads it: a mapping
+ * that changed after the pass that offered the zone is the mapping of now (a zone moved to another view is ZONE_FAILED "not mapped to this view").  The rows are
+ * untrusted: a row of a domain id that was not asked for is an error (the result is not the statement's); a view_name comes cut to DB_VIEWS_IN_NAME_MAX characters
+ * by PostgreSQL, which cannot make it equal to a view name shorter than that (the caller checks). */
+typedef struct { const char *view; const int64_t *ids; size_t n; bool any[FB_MAX], mine[FB_MAX]; bool stray; int64_t stray_id; } bmap_t;
+static int bmap_cb(void *ud, int64_t did, const char *vn) {
+    bmap_t *m = ud;
+    const int64_t *p = bsearch(&did, m->ids, m->n, sizeof(*m->ids), cmp_i64);
+    if (!p) {
+        m->stray = true;
+        m->stray_id = did;
+        return 1;
+    }
+    m->any[p - m->ids] = true;
+    if (strcasecmp(vn, m->view) == 0) m->mine[p - m->ids] = true;
+    return 0;
+}
+
+/* mapped[i] for the zones zs[0..n) (NULL: no zone; then mapped[i] is true and not used), as lookup_mapped() gives it.  0, or an EXIT_* status. */
+static int batch_mapped(ctx_t *x, const db_schema_info_t *si, zinfo_t *const *zs, size_t n, bool *mapped) {
+    for (size_t i = 0; i < n; i++) mapped[i] = true;
+    if (!x->map_view || !si->has_domain_views) return 0;
+    if (!x->drv->scan_domain_views_in || strlen(x->map_view) >= DB_VIEWS_IN_NAME_MAX) {      /* (a view name a cut name could equal: zone by zone; none is that long) */
+        for (size_t i = 0; i < n; i++) {
+            int rc = zs[i] ? lookup_mapped(x, si, zs[i]->id, &mapped[i]) : 0;
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    _Static_assert(FB_MAX <= DB_IN_MAX, "a batch is one scan_*_in statement");
+    int64_t ids[FB_MAX];
+    size_t nid = 0;
+    for (size_t i = 0; i < n && nid < FB_MAX; i++)
+        if (zs[i]) ids[nid++] = zs[i]->id;
+    if (nid == 0) return 0;
+    qsort(ids, nid, sizeof(ids[0]), cmp_i64);
+    size_t u = 1;                                         /* (strictly ascending: one id per zone) */
+    for (size_t i = 1; i < nid; i++)
+        if (ids[i] != ids[u - 1]) ids[u++] = ids[i];
+    bmap_t m;
+    memset(&m, 0, sizeof(m));
+    m.view = x->map_view;
+    m.ids = ids;
+    m.n = u;
+    int rc = x->drv->scan_domain_views_in(x->conn, ids, u, bmap_cb, &m);
+    if (m.stray) {
+        lg(LOG_ERR, "reading karidns_domain_views: the result has a row of domain id %lld, which was not asked for", (long long)m.stray_id);
+        snprintf(x->errtext, sizeof(x->errtext), "reading karidns_domain_views: the result has a row of domain id %lld, which was not asked for", (long long)m.stray_id);
+        return EXIT_ERROR;
+    }
+    if (rc != 0) return db_err(x, rc, "reading karidns_domain_views");
+    for (size_t i = 0; i < n; i++) {
+        if (!zs[i]) continue;
+        const int64_t *p = bsearch(&zs[i]->id, ids, u, sizeof(ids[0]), cmp_i64);
+        mapped[i] = !m.any[p - ids] || m.mine[p - ids];
+    }
+    return 0;
+}
+
 /* the zone of the batch's request i, or NULL */
 static zinfo_t *fb_zone_of(ctx_t *x, size_t i) {
     for (size_t j = 0; j < x->nz; j++)
@@ -4437,13 +4499,15 @@ static int fetch_resolve(ctx_t *x, const db_schema_info_t *si) {
         if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "reading the zone list");
     }
     qsort(x->zones, x->nz, sizeof(*x->zones), cmp_zinfo_id);
+    zinfo_t *zs[FB_MAX];
+    bool mapped[FB_MAX];
+    for (size_t i = 0; i < fb->n; i++) zs[i] = fb_zone_of(x, i);
+    if ((rc = batch_mapped(x, si, zs, fb->n, mapped)) != 0) return rc;
     for (size_t i = 0; i < fb->n; i++) {
-        zinfo_t *z = fb_zone_of(x, i);
+        zinfo_t *z = zs[i];
         char why[300];
         why[0] = '\0';
-        bool mapped = true;
-        if (z && (rc = lookup_mapped(x, si, z->id, &mapped)) != 0) return rc;
-        if (!z || !mapped || z->bidx)
+        if (!z || !mapped[i] || z->bidx)
             snprintf(why, sizeof(why), "the zone is not in the database%s", x->map_view ? " (or not mapped to this view)" : "");
         else if (fb->rq[i].source_id > 0 && z->id != fb->rq[i].source_id)
             snprintf(why, sizeof(why), "the name is domain id %lld now, not %lld: the zone was renamed or created again", (long long)z->id, (long long)fb->rq[i].source_id);

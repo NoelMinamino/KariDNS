@@ -1108,6 +1108,10 @@ static void test_range_views(void) {
     CHECK(db_driver_sqlite3.check_schema(c, &si) == 0 && !si.has_domain_views);
     dv_t dv = {0};
     CHECK(db_driver_sqlite3.scan_domain_views(c, NULL, collect_dv, &dv) == DB_ERR_UNAVAILABLE && dv.n == 0);
+    {
+        int64_t one_id = 1;
+        CHECK(db_driver_sqlite3.scan_domain_views_in(c, &one_id, 1, collect_dv, &dv) == DB_ERR_UNAVAILABLE && dv.n == 0);
+    }
     db_driver_sqlite3.close(c);
 
     raw_exec(db, "CREATE TABLE karidns_domain_views (domain_id INTEGER NOT NULL, view_name VARCHAR(64) NOT NULL,"
@@ -1126,6 +1130,20 @@ static void test_range_views(void) {
     CHECK(db_driver_sqlite3.scan_domain_views(c, &id2, collect_dv, &one) == 0 && one.n == 2);
     dv_t none = {0};
     CHECK(db_driver_sqlite3.scan_domain_views(c, &id3, collect_dv, &none) == 0 && none.n == 0);
+    /* 0.7 scan_domain_views_in: the rows of the ids asked for, as scan_domain_views() gives them one by one, ascending domain_id; the limits of the array */
+    dv_t in = {0};
+    const int64_t set[4] = { 2, 3, 5, 9 };
+    CHECK(db_driver_sqlite3.scan_domain_views_in(c, set, 4, collect_dv, &in) == 0);
+    CHECK(in.n == 3 && in.did[0] == 2 && in.did[1] == 2 && in.did[2] == 5 && strcmp(in.vn[2], "a") == 0);
+    CHECK((strcmp(in.vn[0], "B") == 0 && strcmp(in.vn[1], "a") == 0) || (strcmp(in.vn[0], "a") == 0 && strcmp(in.vn[1], "B") == 0));
+    dv_t in1 = {0};
+    CHECK(db_driver_sqlite3.scan_domain_views_in(c, &id2, 1, collect_dv, &in1) == 0 && in1.n == 2);
+    CHECK(db_driver_sqlite3.scan_domain_views_in(c, &id2, 0, collect_dv, &in1) == -1);
+    int64_t many_ids[DB_IN_MAX + 1];
+    for (size_t i = 0; i < DB_IN_MAX + 1; i++) many_ids[i] = (int64_t)i + 1;
+    CHECK(db_driver_sqlite3.scan_domain_views_in(c, many_ids, DB_IN_MAX + 1, collect_dv, &in1) == -1);
+    dv_t inall = {0};
+    CHECK(db_driver_sqlite3.scan_domain_views_in(c, many_ids, DB_IN_MAX, collect_dv, &inall) == 0 && inall.n == 4 && inall.did[3] == 5);
 
     rng_t g = { 2, 4, 0, true, 0, 0 };
     CHECK(db_driver_sqlite3.scan_records_range(c, 2, 4, collect_rng, &g) == 0);
@@ -2111,6 +2129,7 @@ static int ff_scan_metadata(db_conn_t *c, const int64_t *d, db_meta_cb cb, void 
 static int ff_keys(db_conn_t *c, db_key_cb cb, void *ud) { return ff_hit("zones_with_keys") ? g_ff_rc : db_driver_sqlite3.zones_with_keys(c, cb, ud); }
 static int ff_keys_in(db_conn_t *c, const int64_t *ids, size_t n, db_key_cb cb, void *ud) { return ff_hit("zones_with_keys") ? g_ff_rc : db_driver_sqlite3.zones_with_keys_in(c, ids, n, cb, ud); }
 static int ff_views(db_conn_t *c, const int64_t *d, db_domain_view_cb cb, void *ud) { return ff_hit("scan_domain_views") ? g_ff_rc : db_driver_sqlite3.scan_domain_views(c, d, cb, ud); }
+static int ff_views_in(db_conn_t *c, const int64_t *ids, size_t n, db_domain_view_cb cb, void *ud) { return ff_hit("scan_domain_views") ? g_ff_rc : db_driver_sqlite3.scan_domain_views_in(c, ids, n, cb, ud); }
 static int ff_profiles(db_conn_t *c, db_profile_cb cb, void *ud) { return ff_hit("scan_profiles") ? g_ff_rc : db_driver_sqlite3.scan_profiles(c, cb, ud); }
 static int ff_ext(db_conn_t *c, const int64_t *d, const db_ext_sink_t *s) { return ff_hit("scan_ext") ? g_ff_rc : db_driver_sqlite3.scan_ext(c, d, s); }
 static int ff_findings(db_conn_t *c, const db_check_opts_t *o, db_finding_cb cb, void *ud) { return ff_hit("schema_findings") ? g_ff_rc : db_driver_sqlite3.schema_findings(c, o, cb, ud); }
@@ -2129,6 +2148,7 @@ static void ff_init(void) {
     g_fdrv.zones_with_keys = ff_keys;
     g_fdrv.zones_with_keys_in = ff_keys_in;
     g_fdrv.scan_domain_views = ff_views;
+    g_fdrv.scan_domain_views_in = ff_views_in;
     g_fdrv.scan_profiles = ff_profiles;
     g_fdrv.scan_ext = ff_ext;
     g_fdrv.schema_findings = ff_findings;
@@ -5096,6 +5116,100 @@ static void test_fetch_batch(void) {
     sqlite3_close(db);
 }
 
+/* ---- 0.7: the view mapping of a fetch batch (batch_mapped(): one scan_domain_views_in for the zones, the rule of lookup_mapped()) */
+static int bm_stray_in(db_conn_t *c, const int64_t *ids, size_t n, db_domain_view_cb cb, void *ud) {
+    (void)c;
+    (void)n;
+    if (cb(ud, ids[0], "a") != 0) return DB_STOPPED;
+    return cb(ud, 424242, "a") != 0 ? DB_STOPPED : 0;            /* a row of an id that was not asked for */
+}
+
+static void test_batch_mapped(void) {
+    printf("fetch batches (0.7): the view mapping of all the zones in one statement equals the mapping zone by zone\n");
+    char path[600], err[DB_ERRLEN];
+    sqlite3 *db = make_db("bmap.db", path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) return;
+    raw_exec(db, ext);
+    free(ext);
+    for (int i = 1; i <= 8; i++) {
+        char nm[40];
+        snprintf(nm, sizeof(nm), "m%d.test", i);
+        add_simple_zone(db, i, i * 10, nm);
+    }
+    /* 1 no row; 2 another view only; 3 the view in capitals; 4 the view and another; 5 a view that is not defined; 6 that and the view; 7 both spellings; 8 no row */
+    raw_exec(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'b'), (3, 'A'), (4, 'a'), (4, 'B'), (5, 'nosuch'), (6, 'nosuch'), (6, 'a'), (7, 'A'), (7, 'a')");
+    db_conn_t *c = open_driver(path, 0, err, sizeof(err), NULL);
+    CHECK(c != NULL);
+    if (!c) { sqlite3_close(db); return; }
+    db_schema_info_t si;
+    CHECK(db_driver_sqlite3.check_schema(c, &si) == 0 && si.has_domain_views);
+    CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    x.drv = &db_driver_sqlite3;
+    x.conn = c;
+    x.map_view = "a";
+    zinfo_t z[8];
+    memset(z, 0, sizeof(z));
+    zinfo_t *zs[10];
+    for (int i = 0; i < 8; i++) {
+        z[i].id = i + 1;
+        zs[i] = &z[i];
+    }
+    zs[8] = NULL;                                                           /* (a request whose zone is not there) */
+    zs[9] = &z[3];                                                          /* (the same zone twice: one id in the statement) */
+    static const bool want[10] = { true, false, true, true, false, true, true, true, true, true };
+    bool one[10], many[10];
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == 0);
+    for (int i = 0; i < 10; i++) {
+        one[i] = true;
+        if (zs[i]) CHECK(lookup_mapped(&x, &si, zs[i]->id, &one[i]) == 0);
+        CHECK_MSG(many[i] == one[i] && many[i] == want[i], "zone %d: at once %d, one by one %d, want %d", i + 1, many[i], one[i], want[i]);
+    }
+    /* the view in another case in the configuration: the same zones */
+    x.map_view = "A";
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == 0);
+    for (int i = 0; i < 10; i++) CHECK_MSG(many[i] == want[i], "view 'A', zone %d: %d", i + 1, many[i]);
+    /* no view mapping (a view with a source of its own): every zone */
+    x.map_view = NULL;
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == 0);
+    for (int i = 0; i < 10; i++) CHECK(many[i]);
+    /* a driver without scan_domain_views_in, and a view name a cut name could equal: zone by zone, the same answers */
+    db_driver_t fd = db_driver_sqlite3;
+    fd.scan_domain_views_in = NULL;
+    x.drv = &fd;
+    x.map_view = "a";
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == 0);
+    for (int i = 0; i < 10; i++) CHECK_MSG(many[i] == want[i], "zone by zone, zone %d: %d", i + 1, many[i]);
+    char longv[DB_VIEWS_IN_NAME_MAX + 2];
+    memset(longv, 'v', sizeof(longv) - 1);
+    longv[sizeof(longv) - 1] = '\0';
+    x.drv = &db_driver_sqlite3;
+    x.map_view = longv;
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == 0);
+    for (int i = 0; i < 10; i++) CHECK_MSG(many[i] == (!zs[i] || zs[i]->id == 1 || zs[i]->id == 8), "a long view name, zone %d: %d", i + 1, many[i]);
+    /* a result with a row of an id that was not asked for is an error, not a mapping */
+    fd = db_driver_sqlite3;
+    fd.scan_domain_views_in = bm_stray_in;
+    x.drv = &fd;
+    x.map_view = "a";
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == EXIT_ERROR);
+    CHECK_MSG(strstr(x.errtext, "domain id 424242, which was not asked for") != NULL, "%s", x.errtext);
+    /* a statement that fails */
+    x.drv = &db_driver_sqlite3;
+    CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
+    raw_exec(db, "ALTER TABLE karidns_domain_views RENAME TO karidns_domain_views_gone");
+    CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
+    x.errtext[0] = '\0';
+    CHECK(batch_mapped(&x, &si, zs, 10, many) == EXIT_ERROR);
+    CHECK_MSG(strstr(x.errtext, "reading karidns_domain_views") != NULL, "%s", x.errtext);
+    db_driver_sqlite3.end_snapshot(c);
+    db_driver_sqlite3.close(c);
+    sqlite3_close(db);
+}
+
 static void fq_put(struct lio *io, uint64_t id, uint8_t mode, uint8_t prio, uint16_t view, const char *zone) {
     freq_t *q = &io->fq[io->nfq++];
     memset(q, 0, sizeof(*q));
@@ -5337,6 +5451,7 @@ int main(int argc, char **argv) {
     test_scan_in();
     test_find_zones_classes();
     test_fetch_batch();
+    test_batch_mapped();
     test_fetch_take();
     test_fetch_pick();
     test_manifest_rate();
