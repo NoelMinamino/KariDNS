@@ -1098,7 +1098,28 @@ SPF, AVC, RESINFO and WALLET one or more; LOC version 0 is 16 octets (RFC 1876
 RFC 7477 \[u00A7]2.1.1); the names in RRSIG and NSEC are not compressed (RFC
 4034 \[u00A7]3.1.7, \[u00A7]4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY,
 CDNSKEY and DS have their RFC 4034 / RFC 5155 layout (before 0.7 a transfer kept
-such a record as octets). A digest type, fingerprint type, matching type, hash
+such a record as octets). APL items fill the RDATA, with a prefix of 0-32 and at
+most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero octet (RFC
+3123 \[u00A7]4); the IPSECKEY gateway has its type's size or is an uncompressed
+name (RFC 4025 \[u00A7]2); HIP has a HIT and a public key, and its rendezvous
+servers are uncompressed names (RFC 8005 \[u00A7]5); the AMTRELAY relay has its
+type's size or is an uncompressed name (RFC 8777 \[u00A7]4.2); DSYNC is RRtype,
+scheme, port and one uncompressed target (RFC 9859 \[u00A7]2.1); TALINK is two
+uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 \[u00A7]3,
+expired); SVCB and HTTPS have an uncompressed target and SvcParams in strictly
+increasing key order, \fBmandatory\fR lists keys that are in the record and not
+itself, \fBalpn\fR holds non-empty alpn-ids, \fBno\-default\-alpn\fR is empty
+and needs \fBalpn\fR, \fBport\fR is 2 octets, \fBipv4hint\fR / \fBipv6hint\fR
+non-empty lists of addresses, \fBohttp\fR empty (RFC 9460 \[u00A7]2.2,
+\[u00A7]7, \[u00A7]8, RFC 9540 \[u00A7]4; \fBech\fR, \fBdohpath\fR and unknown
+keys are opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an APL
+address family that is not defined takes any octets. A TXT with RDLENGTH 0 in a
+transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035
+\[u00A7]3.3.14): the transfer is rejected and the old zone kept, the UPDATE gets
+FORMERR, as in BIND (before 0.7 it was dropped and the rest applied). SIG and
+NXT from the wire may have compressed names (RFC 3597 \[u00A7]4: a receiver
+SHOULD decompress them): they are written out in full and kept so; as \fB\e#\fR
+a pointer is an error. A digest type, fingerprint type, matching type, hash
 algorithm or LOC version that is not listed takes any size, and an unknown type
 any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well
 (\fBds_43.c\fR, \fBsshfp_44.c\fR, \fBcaa_257.c\fR); it does not check the TLSA /

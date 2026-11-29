@@ -320,6 +320,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A TXT with RDLENGTH 0 from a transfer or an UPDATE is refused** (#338): it is not TXT RDATA (RFC 1035 §3.3.14: one or
   more strings). The transfer is rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND; before, the record
   was dropped and the rest applied.
+- **APL, IPSECKEY, HIP, SVCB / HTTPS, AMTRELAY, DSYNC and TALINK are held to their structure too** (#PRNUM): APL items
+  (RFC 3123 §4), the IPSECKEY gateway (RFC 4025 §2), the HIP HIT, key and rendezvous servers (RFC 8005 §5), the AMTRELAY
+  relay (RFC 8777 §4.2), the DSYNC target (RFC 9859 §2.1), the two TALINK names, and the SVCB / HTTPS SvcParams: key order,
+  `mandatory`, `alpn`, `no-default-alpn`, `port`, the address hints, `ohttp` (RFC 9460 §2.2, §7, §8, RFC 9540 §4; unknown
+  keys stay opaque). New `karicheck` code `zone.svcb.params`. SIG and NXT from the wire with compressed names are kept
+  with the names written out (RFC 3597 §4); they used to keep the pointers.
 - **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of

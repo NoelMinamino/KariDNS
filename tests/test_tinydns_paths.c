@@ -350,6 +350,16 @@ static void test_structure_rules_agree(void) {
         { 27, "-32.6882 116.8652 10.0", true },
         { 63, "1 1 1 " H32 "0123456789abcdef0123456789abcdef", true }, { 63, "1 1 1 " H32, false },
         { 63, "1 1 240 aabbccddeeff00112233445566", true },          { 63, "1 1 240 aabb", false },
+        { 42, "1:192.168.0.0/16 !2:2001:db8::/32", true },           { 42, "1:192.168.0.0/33", false },
+        { 45, "10 1 2 192.0.2.38 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==", true },
+        { 45, "10 3 2 gw.example.com. AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==", true },
+        { 55, "2 200100107B1A74DF365639CC39F1D578 AwEAAQ== rvs.example.com.", true },
+        { 64, "1 . alpn=h2", true },                 { 64, "1 . alpn=h2 mandatory=alpn", true },  { 64, "0 alias.example.com.", true },
+        { 64, "1 . no-default-alpn", false },        { 64, "1 . mandatory=port alpn=h2", false }, { 64, "1 . key65000=abc", true },
+        { 65, "1 . port=443 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1", true },
+        { 260, "10 0 0 .", true },                   { 260, "10 0 1 192.0.2.1", true },           { 260, "10 1 3 relay.example.com.", true },
+        { 66, "CDS 1 5359 target.example.com.", true },
+        { 58, "a.example.com. b.example.com.", true },
     };
     uint8_t *v = malloc(65536);
     assert(v);
@@ -384,18 +394,56 @@ static void test_structure_rules_agree(void) {
     }
     /* the octets that the text forms cannot write: a CAA tag of length 0 or past the end, an RRSIG signer and an NSEC next name
      * compressed (RFC 4034 3.1.7, 4.1.1: MUST NOT), LOC version 0 of 15 octets, an empty X25 */
-    static const struct { uint16_t type; const char *hex; } W[] = {
-        { 257, "0000" }, { 257, "0009697373756561" }, { 46, "000108020000012c00000000000000003039c00c00" },
-        { 47, "c00c000140" }, { 29, "00121616898b0c1e80c4c5bb009896" }, { 19, "" }, { 11, "c0000201" },
+    static const struct { uint16_t type; const char *hex; bool ok; } W[] = {
+        { 257, "0000", false }, { 257, "0009697373756561", false }, { 46, "000108020000012c00000000000000003039c00c00", false },
+        { 47, "c00c000140", false }, { 29, "00121616898b0c1e80c4c5bb009896", false }, { 19, "", false }, { 11, "c0000201", false },
+        /* APL (RFC 3123 4): a trailing zero octet, AFDLENGTH 5 for IPv4, prefix 33, a cut item; another family takes any AFDPART */
+        { 42, "00011802c0a8", true }, { 42, "00011002c000", false }, { 42, "000120050102030405", false }, { 42, "0001210101", false },
+        { 42, "000118", false }, { 42, "0003080200ff", true },
+        /* IPSECKEY (RFC 4025 2): a compressed gateway name, a short IPv4 gateway; gateway type 9 is taken */
+        { 45, "0a0302c00c", false }, { 45, "0a0102c000", false }, { 45, "0a0902aabbcc", true },
+        /* HIP (RFC 8005 5): an empty HIT, a compressed rendezvous server */
+        { 55, "000200010aaa", false }, { 55, "010200010aaac00c", false }, { 55, "010200010aaa0372767300", true },
+        /* SVCB (RFC 9460 2.2, 7, 8): keys out of order, twice, mandatory with key 0, an empty alpn-id, a 3-octet port,
+         * no-default-alpn without alpn, mandatory naming a missing key, an unknown key (opaque, taken), ech (opaque) */
+        { 64, "00010000030002 01bb0001000302 6832", false }, { 64, "0001000003000201bb0003000201bb", false },
+        { 64, "000100000000020000", false }, { 64, "00010000010001 00", false }, { 64, "0001000003000301bb00", false },
+        { 64, "00010000020000", false }, { 64, "0001000000000200030001000302 6832", false },
+        { 64, "000100fde80003616263", true }, { 65, "00010000050003010203", true },
+        { 65, "000100000000020001000100030268320003000201bb", true },
+        /* AMTRELAY (RFC 8777 4.2): an IPv4 relay of 3 octets, type 0 with a relay, a compressed name; type 9 is taken */
+        { 260, "0a01c00002", false }, { 260, "0a00c0", false }, { 260, "0a03c00c", false }, { 260, "0a090102", true },
+        /* DSYNC (RFC 9859 2.1): octets after the target, a cut target; TALINK: one name */
+        { 66, "003b0114e900ff", false }, { 66, "003b0114e903", false }, { 66, "003b0114e900", true }, { 58, "00", false }, { 58, "0000", true },
     };
     for (size_t i = 0; i < N(W); i++) {
-        size_t n = strlen(W[i].hex) / 2;
-        for (size_t k = 0; k < n; k++) sscanf(W[i].hex + 2 * k, "%2hhx", &v[k]);
+        size_t n = 0;
+        for (const char *h = W[i].hex; h[0] && h[1];) {
+            if (*h == ' ') { h++; continue; }
+            sscanf(h, "%2hhx", &v[n++]);
+            h += 2;
+        }
         bool acc;
-        if (!generic_paths_agree(W[i].type, v, n, &acc) || acc || wire_accepts(W[i].type, v, n)) {
-            fprintf(stderr, "  type %u octets %s: not refused by every path\n", (unsigned)W[i].type, W[i].hex);
+        if (!generic_paths_agree(W[i].type, v, n, &acc) || acc != W[i].ok || wire_accepts(W[i].type, v, n) != W[i].ok) {
+            fprintf(stderr, "  type %u octets %s: want %s by every path\n", (unsigned)W[i].type, W[i].hex, W[i].ok ? "accepted" : "refused");
             bad++;
         }
+    }
+    /* SIG and NXT (RFC 3597 4: a receiver SHOULD decompress them): a compressed name from the wire is taken and kept written out in
+     * full; "\#" cannot hold a pointer and refuses it */
+    {
+        static const uint8_t nxt[] = { 0, 0, 30, 0, 1, 0, 0, 0, 60, 0, 4, 0xc0, 0x00, 0x00, 0x40 };   /* NXT, next name -> the owner (root) */
+        zone_arena_t a;
+        zone_arena_init(&a);
+        dns_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        size_t off = 0;
+        uint16_t t;
+        bool ok = parse_resource_record(nxt, sizeof(nxt), &off, &a, &rec, &t) == 0 && off == sizeof(nxt) && rec.generic_data &&
+                  rec.generic_len == 3 && rec.generic_data[0] == 0 && rec.generic_data[1] == 0 && rec.generic_data[2] == 0x40;
+        if (!ok) { fprintf(stderr, "  NXT with a compressed name: not taken and expanded\n"); bad++; }
+        if (dns_generic_rdata_check(30, nxt + 11, 4) == NULL) { fprintf(stderr, "  NXT \\# with a pointer accepted\n"); bad++; }
+        zone_arena_destroy(&a);
     }
     free(v);
     if (bad) { fprintf(stderr, "%zu cases wrong\n", bad); assert(0); }

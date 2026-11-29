@@ -1933,6 +1933,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                                (kind == DNS_RDF_DS_DIGEST && sn >= 5 && (sbuf[3] == 1 || sbuf[3] == 2 || sbuf[3] == 4)) ||
                                (kind == DNS_RDF_ZONEMD_DIGEST && apex && sn >= 6 && sbuf[4] == 1 && (sbuf[5] == 1 || sbuf[5] == 2));
                 dns_diag_code_t code = kind == DNS_RDF_TLSA_DATA ? DC_ZONE_TLSA_DATA_LENGTH
+                                     : kind == DNS_RDF_SVCB_PARAMS ? DC_ZONE_SVCB_PARAMS
                                      : kind == DNS_RDF_DS_DIGEST ? DC_ZONE_DS_DIGEST_LENGTH
                                      : kind == DNS_RDF_ZONEMD_DIGEST ? DC_ZONE_ZONEMD_DIGEST_LENGTH
                                      : DC_ZONE_SYNTAX;     /* (the others: the zone parser refuses their text forms already) */
