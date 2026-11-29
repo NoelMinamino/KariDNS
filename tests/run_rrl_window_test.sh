@@ -56,7 +56,30 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-sleep 2
+# Wait until the server answers (a fixed sleep is too short on a busy host: the burst of step 1 or 4a would meet a port nobody listens on).
+# The probe asks the apex SOA: another key than the www.rrl.test keys the bursts debit.
+wait_ready() {
+    KARI_RRL_PORT=$PORT perl -e '
+    use strict;
+    use warnings;
+    use Socket;
+    use Time::HiRes qw(time);
+    socket(my $s, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
+    connect($s, sockaddr_in($ENV{KARI_RRL_PORT}, inet_aton("127.0.0.1"))) or die "connect: $!";
+    my $q = pack("nnnnnn", 1, 0x0100, 1, 0, 0, 0) . "\x03rrl\x04test\x00" . pack("nn", 6, 1);
+    my $end = time + 30;
+    while (time < $end) {
+        send($s, $q, 0);
+        my $rin = "";
+        vec($rin, fileno($s), 1) = 1;
+        if (select(my $rout = $rin, undef, undef, 0.3) > 0 && defined recv($s, my $buf, 4096, 0)) { exit 0; }
+        select(undef, undef, undef, 0.2);
+    }
+    exit 1;
+    ' || { echo "[FAIL] the server did not answer within 30 s"; exit 1; }
+}
+
+wait_ready
 
 # Helper function to send N queries in a single microsecond-level burst via Perl
 send_instant_burst() {
@@ -83,17 +106,16 @@ send_instant_burst() {
         send($sock, $p, 0);
     }
 
-    # Collect responses with short drain timeout
+    # Collect responses until 0.5 s without one: the answers of a busy host (CI: 4 vCPU, coverage build) can come later than the
+    # 50 ms the first version waited, and a burst counted as 0 answers
     my $received = 0;
     my $rin = "";
     vec($rin, fileno($sock), 1) = 1;
     my $buf;
 
-    while (select(my $rout = $rin, undef, undef, 0.05) > 0) {
-        while (defined recv($sock, $buf, 4096, 0)) {
-            $received++;
-            last unless select(my $r2 = $rin, undef, undef, 0.001) > 0;
-        }
+    while (select(my $rout = $rin, undef, undef, 0.5) > 0) {
+        defined recv($sock, $buf, 4096, 0) or last;
+        $received++;
     }
     print "$received\n";
     ' "$1" "${2:-1}"
@@ -141,8 +163,10 @@ fi
 
 # 4. Step 4: Dedicated nodata-per-second verification
 echo "[*] Step 4: Restarting server with dedicated nodata-per-second configuration..."
-kill -9 "$SERVER_PID" 2>/dev/null || true
+# the whole tree (supervisor, Backend, routers): killing the supervisor alone leaves the old processes on the port, and the burst can reach them
+kari_kill_tree "$SERVER_PID"
 wait "$SERVER_PID" 2>/dev/null || true
+kari_wait_no_proc "$CONF" 10 || { echo "[FAIL] the old server processes are still running"; exit 1; }
 
 cat << EOF > "$CONF"
 options {
@@ -165,7 +189,7 @@ EOF
 
 $BIN -f -c "$CONF" > "$DIR/server_rrl.log" 2>&1 &
 SERVER_PID=$!
-sleep 2
+wait_ready
 
 # 4a. NODATA burst test (qtype 28 AAAA on www.rrl.test -> NODATA: the rate: 3)
 echo "[*] Step 4a: Sending burst of 20 NODATA queries (qtype=28 AAAA)..."

@@ -81,6 +81,14 @@ check_exit() {
     esac
 }
 
+# stop_instance PID CONF: SIGTERM, and when the instance is still there after 5 s the whole tree (supervisor, Backend, routers) with SIGKILL; returns when no
+# process of CONF is left, so that the next instance on the same port does not meet a dying one (CI flake row 105)
+stop_instance() {
+    kill -TERM "$1" 2>/dev/null
+    kari_wait_no_proc "$2" 5 || { kari_kill_tree "$1"; kari_wait_no_proc "$2" 10; }
+    return 0
+}
+
 ctl() { f="$1"; shift; "$KARICTL" -f "$f" "$@" 2>&1; }
 
 make_zone() { # <file> <origin>
@@ -500,7 +508,7 @@ for sp in "ctl-rel.sock" "/karidns-matrix-$$.sock"; do
     SPID=$!
     PIDS="$PIDS $SPID"
     wait_up 127.0.0.1 $PB b.test && ok "control socket '$sp'" || echo "  note: instance with control socket '$sp' did not answer"
-    kill -TERM $SPID 2>/dev/null; sleep 0.5; kill -9 $SPID 2>/dev/null
+    stop_instance $SPID "$TMP/b_sock.conf"
     check_exit $SPID "instance with control socket $sp"
     rm -f "/karidns-matrix-$$.sock" "$TMP/b3/ctl-rel.sock"
 done
@@ -539,7 +547,7 @@ CEOF
     else
         ok "root without 'user' refused (${priv:-no user/group})"
     fi
-    kill -TERM $PPID_ 2>/dev/null; sleep 0.5; kill -9 $PPID_ 2>/dev/null
+    stop_instance $PPID_ "$TMP/priv.conf"
     check_exit $PPID_ "privilege variant '$priv'"
 done
 
@@ -563,7 +571,7 @@ if wait_up 127.0.0.1 $PB b.test; then
 else
     fail "notify instance did not come up"
 fi
-kill -TERM $NPID 2>/dev/null; sleep 0.5; kill -9 $NPID 2>/dev/null
+stop_instance $NPID "$TMP/n.conf"
 check_exit $NPID "notify instance"
 
 # -----------------------------------------------------------------------------
