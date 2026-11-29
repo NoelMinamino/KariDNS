@@ -821,6 +821,14 @@ static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_le
         inet_ntop(AF_INET6, &packet[*offset], ip6_buf, INET6_ADDRSTRLEN);
         rec->rdata[0] = ip6_buf; rec->rdata_count = 1;
     } else {
+        /* A fixed-size type kept as octets (NID, L32, L64, EUI48, EUI64; dns_rdata_fixed_len()) must have its size, as A and
+         * AAAA above: RDATA of another length is not that type's RDATA, and written as "\#" it is text the zone parser
+         * refuses (RFC 3597 5, dns_generic_rdata_check()).  Class 65302 records have their own type codes (65xxx). */
+        size_t fixed = dns_rdata_fixed_len(type);
+        if (fixed && rdlen != fixed) {
+            syslog(LOG_ERR, "RR from wire: type %u rdlen %u, the type has %zu octets", (unsigned)type, rdlen, fixed);
+            return -1;
+        }
         uint8_t *blob = NULL;
         if (rdlen > 0) {
             blob = (uint8_t *)arena_alloc(arena, rdlen);
@@ -863,6 +871,19 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
     return rc;
 }
 
+size_t dns_rdata_fixed_len(uint16_t type) {
+    switch (type) {
+        case 1:   return 4;    /* A: RFC 1035 3.4.1, a 32-bit address */
+        case 28:  return 16;   /* AAAA: RFC 3596 2.2, a 128-bit address */
+        case 104: return 10;   /* NID: RFC 6742 2.1.1, 16-bit Preference + 64-bit NodeID */
+        case 105: return 6;    /* L32: RFC 6742 2.2.1, 16-bit Preference + 32-bit Locator32 */
+        case 106: return 10;   /* L64: RFC 6742 2.3.1, 16-bit Preference + 64-bit Locator64 */
+        case 108: return 6;    /* EUI48: RFC 7043 3.1, a 6-octet address */
+        case 109: return 8;    /* EUI64: RFC 7043 4.1, an 8-octet address */
+        default:  return 0;
+    }
+}
+
 /* D15-2.  RFC 3597 §5: "\# <length> <hex>" is only another way to write the RDATA, and a known type written that way is processed as the known type afterwards (RFC 3597 5; the RFC does not say
  * "invalid RDATA is an error" outright, but type-specific processing needs valid RDATA), so the RDATA of a type the server
  * knows must be valid for that type.  The test is the decoder a secondary applies to the same bytes
@@ -873,19 +894,8 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
  *     case-insensitively, RFC 4034 §6.2). */
 const char *dns_generic_rdata_check(uint16_t type, const uint8_t *rd, size_t len) {
     if (len > 65535) return "RDATA is longer than 65535 octets";
-    /* Types whose RDATA has a fixed size; the decoder below checks A and AAAA itself but keeps the others as octets.
-     * Here, not only in dns_generic_rdata_parse(), so that a tinydns ':' line is held to the same rule as "\#". */
-    size_t fixed = 0;
-    switch (type) {
-        case 1:   fixed = 4;  break;   /* A: RFC 1035 3.4.1, a 32-bit address */
-        case 28:  fixed = 16; break;   /* AAAA: RFC 3596 2.2, a 128-bit address */
-        case 104: fixed = 10; break;   /* NID: RFC 6742 2.1, 16-bit Preference + 64-bit NodeID */
-        case 105: fixed = 6;  break;   /* L32: RFC 6742 2.2, 16-bit Preference + 32-bit Locator32 */
-        case 106: fixed = 10; break;   /* L64: RFC 6742 2.3, 16-bit Preference + 64-bit Locator64 */
-        case 108: fixed = 6;  break;   /* EUI48: RFC 7043 3.1, a 6-octet address */
-        case 109: fixed = 8;  break;   /* EUI64: RFC 7043 4.1, an 8-octet address */
-        default: break;
-    }
+    /* The decoder below refuses these too (parse_resource_record()); tested first for the clearer reason. */
+    size_t fixed = dns_rdata_fixed_len(type);
     if (fixed && len != fixed) return "RDATA has the wrong length for this fixed-size record type";
     const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(type);
     if (lay) {
@@ -4730,6 +4740,9 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         } else {
             return 1; // FORMERR
         }
+        /* RDATA of a fixed-size type (A, AAAA, NID, L32, L64, EUI48, EUI64) with another length is not that type's RDATA:
+         * FORMERR here, before anything changes (the decoder below refuses it too, parse_resource_record()) */
+        if (class_val != 255 && dns_rdata_fixed_len(type) && rdlen != dns_rdata_fixed_len(type)) return 1;
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {
             if (class_val == 255 && type == 255) {

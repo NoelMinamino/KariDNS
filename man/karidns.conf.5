@@ -4310,22 +4310,24 @@ it in \fBZONE_IMAGE\fR messages; the Backend checks it
 class, the SOA rules, the extension rules, the rules every source of a zone has
 (NSEC3 iterations above 150 are refused, RFC 9276 section 3.2; ALIAS and LUA
 RDATA; an ALIAS beside A / AAAA or DNSSEC records; one CNAME, DNAME or RESINFO
-RR to a name), the sizes, the counts, the hash table's load,
-\fBmax\-zone\-records\fR as the number of RRs with the SOA once,
-\fBmax\-zone\-bytes\fR as the size of the image, and the limits of the zone of
-\fBkaridns.conf\fR) and uses it as it is. A zone that fails is rejected as a
-zone (the last good version keeps serving, \fBkarictl dbstatus <zone>\fR names
-the reason); an image that does not agree with the \fBZONE_BEGIN\fR before it,
-or comes in more or fewer octets than announced, is a protocol error and the
-loader is restarted. A loader that does not send images, or builds another image
-version, is refused at HELLO (the log says so); the loader and the server of one
-release agree. With the zone store the zones of a first fill and of the
-background fetch go to the store as they are and are attached when the first
-query comes (\fBstore.fill.*\fR of \fBkarictl store\fR). The digest of a zone is
-SHA-256 of the image plus the markers of the settings, the profile and a
-presigned zone: a zone the store holds with the digest of the previous release
-is sent once more at the first start after the upgrade (its content is the
-same).
+RR to a name; the RDATA size of the fixed-size types: A 4 octets, AAAA 16, NID
+10, L32 6, L64 10, EUI48 6, EUI64 8, RFC 1035 section 3.4.1, RFC 3596 section
+2.2, RFC 6742 sections 2.1-2.3, RFC 7043 sections 3.1 and 4.1), the sizes, the
+counts, the hash table's load, \fBmax\-zone\-records\fR as the number of RRs
+with the SOA once, \fBmax\-zone\-bytes\fR as the size of the image, and the
+limits of the zone of \fBkaridns.conf\fR) and uses it as it is. A zone that
+fails is rejected as a zone (the last good version keeps serving, \fBkarictl
+dbstatus <zone>\fR names the reason); an image that does not agree with the
+\fBZONE_BEGIN\fR before it, or comes in more or fewer octets than announced, is
+a protocol error and the loader is restarted. A loader that does not send
+images, or builds another image version, is refused at HELLO (the log says so);
+the loader and the server of one release agree. With the zone store the zones of
+a first fill and of the background fetch go to the store as they are and are
+attached when the first query comes (\fBstore.fill.*\fR of \fBkarictl
+store\fR). The digest of a zone is SHA-256 of the image plus the markers of the
+settings, the profile and a presigned zone: a zone the store holds with the
+digest of the previous release is sent once more at the first start after the
+upgrade (its content is the same).
 .PP
 \fBAuto reload (\fBauto\-reload yes;\fB, milestone B9).\fR Every
 \fBpoll\-interval\fR seconds the loader asks each view's database, on a
@@ -7156,11 +7158,18 @@ in a transfer instead of rejecting the transfer. It does reject a transfer that
 has a record after the final SOA in the same message (RFC 5936 \[u00A7]2.2), one
 that ends without a SOA at the apex of the zone, and one with records of the
 extension class (65302) when the primary did not answer the Extended AXFR
-option. A record that the zone file parser accepts but whose RDATA cannot be
-encoded for its type (for example a WKS port name that is not in the built-in
-service table) is also left out with a warning ("its RDATA cannot be encoded");
-the rest of the zone is served and transferred. \fBkaricheck\fR reports such a
-record as an error.
+option. It also rejects an AXFR or IXFR with a record whose RDATA does not have
+the wire format of its type, among them an A, AAAA, NID, L32, L64, EUI48 or
+EUI64 whose RDATA is not the type's fixed size (4, 16, 10, 6, 10, 6, 8 octets;
+RFC 1035 \[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043
+\[u00A7]3.1, \[u00A7]4.1): the zone it has keeps serving, and the log says
+\fBrejecting transfer message: malformed answer RR\fR. (Before 0.7 an NID, L32,
+L64, EUI48 or EUI64 of any size was kept, and the zone file it was exported to,
+\fBNID \e# 9 ...\fR, did not load.) A record that the zone file parser accepts
+but whose RDATA cannot be encoded for its type (for example a WKS port name that
+is not in the built-in service table) is also left out with a warning ("its
+RDATA cannot be encoded"); the rest of the zone is served and
+transferred. \fBkaricheck\fR reports such a record as an error.
 .TP 8
 \fBfile\-format bind|tinydns;\fR
 \fIApplies to:\fR master
@@ -7325,10 +7334,15 @@ view gets NOTAUTH; update RRs that \[u00A7]3.4.2 says to ignore (a CNAME next to
 other data or other data next to a CNAME, an SOA whose serial is not newer,
 deletion of the apex SOA, of the apex NS RRset or of the last apex NS) are
 ignored and the rest of the update is applied; an error anywhere leaves the zone
-unchanged. An update that replaces the SOA with a newer serial keeps that
-serial; any other change increments the serial by one. An update that changes
-nothing (only prerequisites, or only ignored or already present records) answers
-NOERROR without changing the serial or sending NOTIFY.
+unchanged. A prerequisite or update RR whose RDATA does not have the wire format
+of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3), among them an A, AAAA, NID,
+L32, L64, EUI48 or EUI64 whose RDATA is not the type's fixed size (RFC 1035
+\[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043
+\[u00A7]3.1, \[u00A7]4.1; before 0.7 the last five were taken at any size). An
+update that replaces the SOA with a newer serial keeps that serial; any other
+change increments the serial by one. An update that changes nothing (only
+prerequisites, or only ignored or already present records) answers NOERROR
+without changing the serial or sending NOTIFY.
 .TP 8
 \fBcatalog\-zone yes;\fR
 \fIApplies to:\fR master, slave

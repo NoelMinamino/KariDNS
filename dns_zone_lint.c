@@ -1917,6 +1917,27 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             }
         }
 
+        /* LP (107): RFC 6742 2.4.1.2, the FQDN "MUST NOT have the same value as the owner name".  A rule on the zone data;
+         * the RFC gives a server that receives such an LP nothing to do (and section 3.1 leaves a server that does not know
+         * the type to RFC 3597), so the server keeps it as it is and only this check reports it.  The FQDN is in the text
+         * fields, or in the RDATA octets (written as "\#", a tinydns ':' line) after the 16-bit Preference. */
+        if (tcode == 107) {
+            char lp_fqdn[DNS_NAME_TEXT_SIZE];
+            const char *fq = NULL;
+            size_t lp_next;
+            const dns_record_t *lr = &arena->records[i];
+            if (lr->generic_data) {     /* (the text fields of a "\#" record are its tokens) */
+                if (lr->generic_len >= 3 &&
+                    expand_wire_name_to_buffer(lr->generic_data, lr->generic_len, 2, &lp_next, lp_fqdn, sizeof(lp_fqdn)) >= 0)
+                    fq = lp_fqdn;
+            } else if (rcount >= 2) {
+                fq = rdata[1];
+            }
+            if (fq && lr->name && domain_names_match_ci(fq, lr->name))
+                kc_warning(t, DC_ZONE_LP_FQDN_OWNER, "LP record '%s': the FQDN is the owner name itself; it MUST NOT be (RFC 6742 section 2.4.1.2)\n",
+                           lr->name);
+        }
+
         /* NSEC3 / NSEC3PARAM は lint_nsec3() でチェーンごとに検査する (K-05) */
 
         // --- Dry-run serialize_dns_record ---

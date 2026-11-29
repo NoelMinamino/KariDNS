@@ -3296,6 +3296,30 @@ static void test_char_string_nul(void) {
     CHECK(dns_generic_rdata_parse(12, t0, 2, blob, sizeof(blob), &blen) != NULL);      /* PTR \# 0 is not valid RDATA */
     char *tb[] = { (char *)"\\#", (char *)"3", (char *)"0102" };
     CHECK(dns_generic_rdata_parse(65534, tb, 3, blob, sizeof(blob), &blen) != NULL);   /* length mismatch */
+    /* the fixed-size types (dns_rdata_fixed_len()): the wire decoder (AXFR / IXFR / UPDATE) refuses another length, as the
+     * generic-form check does; the right size is taken (A / AAAA as text, the others as RDATA octets).  Types around them are not
+     * fixed-size. */
+    {
+        static const struct { uint16_t type; size_t len; } fx[] = { { 1, 4 }, { 28, 16 }, { 104, 10 }, { 105, 6 }, { 106, 10 }, { 108, 6 }, { 109, 8 } };
+        uint8_t w[11 + 32];
+        memset(w, 0x11, sizeof(w));
+        for (size_t i = 0; i < sizeof(fx) / sizeof(fx[0]); i++) {
+            CHECK(dns_rdata_fixed_len(fx[i].type) == fx[i].len);
+            const size_t lens[4] = { fx[i].len, fx[i].len - 1, fx[i].len + 1, 0 };
+            for (int v = 0; v < 4; v++) {
+                w[0] = 0; w[1] = (uint8_t)(fx[i].type >> 8); w[2] = (uint8_t)fx[i].type; w[3] = 0; w[4] = 1;
+                w[5] = w[6] = w[7] = 0; w[8] = 60; w[9] = 0; w[10] = (uint8_t)lens[v];
+                memset(&rec, 0, sizeof(rec));
+                off = 0;
+                int prc = parse_resource_record(w, 11 + lens[v], &off, &a, &rec, &t);
+                CHECK((prc == 0) == (v == 0));
+                CHECK((dns_generic_rdata_check(fx[i].type, w + 11, lens[v]) == NULL) == (v == 0));
+                if (v == 0 && fx[i].type != 1 && fx[i].type != 28) CHECK(rec.generic_data != NULL && rec.generic_len == fx[i].len);
+            }
+        }
+        static const uint16_t not_fixed[] = { 0, 2, 16, 103, 107, 110, 65535 };
+        for (size_t i = 0; i < sizeof(not_fixed) / sizeof(not_fixed[0]); i++) CHECK(dns_rdata_fixed_len(not_fixed[i]) == 0);
+    }
     zone_arena_destroy(&a);
 }
 

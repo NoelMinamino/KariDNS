@@ -2298,6 +2298,45 @@ static void run_glue_flags(void) {
     free_zone(&z);
 }
 
+/* The fixed-size types (dns_rdata_fixed_len(): A, AAAA, NID, L32, L64, EUI48, EUI64; RFC 1035 3.4.1, RFC 3596 2.2, RFC 6742
+ * 2.1-2.3, RFC 7043 3.1/4.1): an image whose RR of such a type has RDATA of another length is refused, raw or not (a zone
+ * image from the loader's stream, or one read back from a store).  Each RR is cut by one octet (the RDATA stays inside the
+ * strings area), the same marked raw, and emptied. */
+static void run_fixed_rdata_len(void) {
+    g_label = "fixed-size RDATA";
+    static const char *text =
+        "$ORIGIN f.test.\n$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+        "h IN AAAA 2001:db8::1\nh IN NID 10 0014:4fff:ff20:ee64\nh IN L32 10 10.1.2.0\nh IN L64 10 2001:0db8:1140:1000\n"
+        "h IN EUI48 00-00-5e-00-53-2a\nh IN EUI64 00-00-5e-ef-10-00-00-2a\n";
+    zone_image_t *img = m3_image_of(text, "f.test.", false, false);
+    CHECK(img != NULL);
+    if (!img) return;
+    char why[200];
+    CHECK(zone_image_validate(img, img->total_size, why, sizeof(why)) == 0);
+    uint8_t *m = dup_block(img, img->total_size);
+    CHECK(m != NULL);
+    if (!m) { zone_image_free(img); return; }
+    zone_image_rr_t *R = (zone_image_rr_t *)(void *)(m + img->off_rrs);
+    unsigned seen = 0;
+    for (uint32_t k = 0; k < img->n_rrs; k++) {
+        size_t fl = dns_rdata_fixed_len(R[k].type);
+        if (!fl) continue;
+        CHECK(R[k].rdata_len == fl);
+        seen++;
+        for (int v = 0; v < 3; v++) {
+            memcpy(m, img, img->total_size);
+            if (v == 0) R[k].rdata_len = (uint16_t)(fl - 1);
+            else if (v == 1) { R[k].rdata_len = (uint16_t)(fl - 1); R[k].flags |= ZONE_IMAGE_RR_RAW; }
+            else { R[k].rdata_len = 0; R[k].rdata_off = 0; }
+            why[0] = '\0';
+            CHECK(zone_image_validate(m, img->total_size, why, sizeof(why)) != 0 && strstr(why, "the type has") != NULL);
+        }
+    }
+    CHECK(seen == 7);     /* ns1 A; h AAAA, NID, L32, L64, EUI48, EUI64 */
+    free(m);
+    zone_image_free(img);
+}
+
 /* D15-1 (RFC 3597 5: zero-length RDATA is legal).  A secondary reads every RR with parse_resource_record(); an RR of a type
  * that has no dedicated decoder and RDLENGTH 0 used to come out with generic_data == NULL: nothing to write, so it was
  * dropped as unencodable (a primary serving "x TYPE65534 \# 0" answered it, its secondary said NXDOMAIN).  It must be an
@@ -2715,6 +2754,8 @@ int main(void) {
     run_perm();
     printf("[TEST] several / restricted apex SOA records (B8t-1)\n");
     run_soa_set();
+    printf("[TEST] fixed-size RDATA of another length is refused by the validator\n");
+    run_fixed_rdata_len();
     printf("[TEST] zero-length RDATA read from the wire (D15-1)\n");
     run_empty_rdata_wire();
     printf("[TEST] B9a: ALIAS flag and the zone rules at freeze\n");

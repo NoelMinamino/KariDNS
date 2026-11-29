@@ -17,6 +17,8 @@
 #         badq         zone sent with another QNAME in the question
 #         stall        the first message of the zone (SOA, www A) and then nothing: the secondary has to give up (max-transfer-idle-in)
 #         drip         the first message and then one more A record a second, never the closing SOA (max-transfer-time-in)
+#         nid          the zone with "h NID 10 0014:4fff:ff20:ee64" (10 octets, RFC 6742 2.1.1) besides www A
+#         badnid       the same NID with RDATA of 9 octets: the secondary refuses the transfer
 #       Logs "REQ qtype=<n>" per request.
 #   probe  --port P --name N --qtype T [--serial S] [--edns] [--udp] [--nosoa]
 #       Sends one query (TCP unless --udp) and prints one line per message:
@@ -162,8 +164,16 @@ if ($cmd eq 'notify-sink') {
             my $rid = $m eq 'badid' ? ($id ^ 0x5a5a) : $id;
             my $flags = $m eq 'badqr' ? 0x0400 : 0x8400;
             my $qsec = $m eq 'badq' ? enc_name("other.$o{zone}") . pack('nn', $qtype, 1) : $question;
-            my $body = soa_rr($o{zone}, $serial) . a_rr("www.$o{zone}", '192.0.2.80') . soa_rr($o{zone}, $serial);
-            send_tcp_msg($c, pack('n6', $rid, $flags, 1, 3, 0, 0) . $qsec . $body);
+            my $body = soa_rr($o{zone}, $serial) . a_rr("www.$o{zone}", '192.0.2.80');
+            my $an = 3;
+            if ($m eq 'nid' || $m eq 'badnid') {
+                my $rd = pack('n', 10) . pack('H*', '00144fffff20ee64');
+                $rd = substr($rd, 0, 9) if $m eq 'badnid';
+                $body .= enc_name("h.$o{zone}") . pack('nnNn', 104, 1, 300, length $rd) . $rd;
+                $an = 4;
+            }
+            $body .= soa_rr($o{zone}, $serial);
+            send_tcp_msg($c, pack('n6', $rid, $flags, 1, $an, 0, 0) . $qsec . $body);
         }
         close $c;
     }
