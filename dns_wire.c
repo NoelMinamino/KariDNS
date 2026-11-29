@@ -871,14 +871,6 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
     return rc;
 }
 
-/* D15-2.  RFC 3597 §5: "\# <length> <hex>" is only another way to write the RDATA, and a known type written that way is processed as the known type afterwards (RFC 3597 5; the RFC does not say
- * "invalid RDATA is an error" outright, but type-specific processing needs valid RDATA), so the RDATA of a type the server
- * knows must be valid for that type.  The test is the decoder a secondary applies to the same bytes
- * (parse_resource_record), plus two things that decoder is lenient about:
- *   - a compressed name: RFC 3597 §4 (and RFC 1035 §4.1.4: a pointer needs the message it points into);
- *   - bytes the text form cannot hold (trailing octets after the names, a pointer that expands to a name of another
- *     length): the decoded record, written back without compression, must be the same octets (names compared
- *     case-insensitively, RFC 4034 §6.2). */
 size_t dns_rdata_fixed_len(uint16_t type) {
     switch (type) {
         case 1:   return 4;    /* A: RFC 1035 3.4.1, a 32-bit address */
@@ -892,6 +884,14 @@ size_t dns_rdata_fixed_len(uint16_t type) {
     }
 }
 
+/* D15-2.  RFC 3597 §5: "\# <length> <hex>" is only another way to write the RDATA, and a known type written that way is processed as the known type afterwards (RFC 3597 5; the RFC does not say
+ * "invalid RDATA is an error" outright, but type-specific processing needs valid RDATA), so the RDATA of a type the server
+ * knows must be valid for that type.  The test is the decoder a secondary applies to the same bytes
+ * (parse_resource_record), plus two things that decoder is lenient about:
+ *   - a compressed name: RFC 3597 §4 (and RFC 1035 §4.1.4: a pointer needs the message it points into);
+ *   - bytes the text form cannot hold (trailing octets after the names, a pointer that expands to a name of another
+ *     length): the decoded record, written back without compression, must be the same octets (names compared
+ *     case-insensitively, RFC 4034 §6.2). */
 const char *dns_generic_rdata_check(uint16_t type, const uint8_t *rd, size_t len) {
     if (len > 65535) return "RDATA is longer than 65535 octets";
     /* The decoder below refuses these too (parse_resource_record()); tested first for the clearer reason. */
