@@ -1309,8 +1309,11 @@ with a warning when the zone is loaded (\fBkaricheck\fR reports it as
 \fBImportant:\fR \fBMalformed fields are errors (0.7).\fR djbdns reads several
 fields loosely and KariDNS used to do the same; a line with such a field now
 fails the load of the data file (the version in service stays, \fBkaricheck\fR
-reports \fBzone.syntax\fR, and \fBkaridns\-zone import\fR writes nothing), with
-the field and its line:
+reports \fBzone.syntax\fR, or the code of the check where it has one:
+\fBzone.tinydns.ipv6\-hex\fR for the \fBip6\fR field, \fBzone.location.prefix\fR
+for a \fB/n\fR above 32, \fBzone.srv.port\-range\fR,
+\fBzone.sshfp.fingerprint\-hex\fR, ... (karicheck(8)); and \fBkaridns\-zone
+import\fR writes nothing), with the field and its line:
 .IP \(bu 2
 an IPv4 address (\fB+\fR, \fB=\fR, \fB.\fR, \fB&\fR, \fB@\fR, \fBS\fR): exactly
 four decimal octets 0-255 and nothing else. djbdns kept the low 8 bits of an

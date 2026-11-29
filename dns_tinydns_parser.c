@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include "dns_log.h"
+#include "dns_diag.h"   /* the codes only (dns_diag_code_t): parse_error_t.diag_code */
 #include <time.h>
 #include <math.h>
 #include <sys/socket.h>
@@ -26,12 +27,14 @@
 #define DEFAULT_SOA_EXPIRE  1048576UL
 #define DEFAULT_SOA_MINIMUM 2560UL
 
-/* the error of a field of the line: err_out points at the field */
-static void tinydns_field_error(parse_context_t *ctx, const char *buf, const char *field, size_t len, const char *msg) {
+/* the error of a field of the line: err_out points at the field.  code: the karicheck code of the check (DC_ZONE_*), DC_NONE = zone.syntax.
+ * The line is refused all the same; the code only lets karicheck name the cause (the zone checks of dns_zone_lint.c never see such a line). */
+static void tinydns_field_error(parse_context_t *ctx, const char *buf, const char *field, size_t len, const char *msg, dns_diag_code_t code) {
     if (!ctx || !ctx->err_out) return;
     ctx->err_out->error_message = msg;
     ctx->err_out->error_offset = (size_t)(field - buf);
     ctx->err_out->token_length = len;
+    ctx->err_out->diag_code = (int)code;
 }
 
 /* ============================================================================
@@ -237,7 +240,7 @@ static bool tinydns_ip4_scan(const char *s, size_t len, uint8_t ip[4]) {
 static bool tinydns_ip4_field(parse_context_t *ctx, const char *buf, const char *field, size_t len, uint8_t ip[4], bool *has) {
     *has = len > 0;
     if (len == 0 || tinydns_ip4_scan(field, len, ip)) return true;
-    tinydns_field_error(ctx, buf, field, len, "Invalid IPv4 address in tinydns record (expected four decimal octets 0-255, e.g. 192.0.2.1)");
+    tinydns_field_error(ctx, buf, field, len, "Invalid IPv4 address in tinydns record (expected four decimal octets 0-255, e.g. 192.0.2.1)", DC_NONE);
     return false;
 }
 
@@ -256,7 +259,7 @@ static bool tinydns_ip6_field(parse_context_t *ctx, const char *buf, const char 
         if (hi < 0 || lo < 0) ok = false;
         else out[i] = (uint8_t)((hi << 4) | lo);
     }
-    if (!ok) tinydns_field_error(ctx, buf, field, flen, "Invalid IPv6 address in tinydns record (expected 32 hexadecimal digits without colons)");
+    if (!ok) tinydns_field_error(ctx, buf, field, flen, "Invalid IPv6 address in tinydns record (expected 32 hexadecimal digits without colons)", DC_ZONE_TINYDNS_IPV6_HEX);
     return ok;
 }
 
@@ -352,12 +355,12 @@ static dns_record_t *tinydns_new_record(zone_arena_t *arena, parse_context_t *ct
     bool has_ttd = false;
     time_t ttd = 0;
     if (!tinydns_parse_timestamp(ts_field, ts_len, &has_ttd, &ttd)) {
-        tinydns_field_error(ctx, buf, ts_field, ts_len, "Invalid timestamp in tinydns record (expected at most 16 hexadecimal digits)");
+        tinydns_field_error(ctx, buf, ts_field, ts_len, "Invalid timestamp in tinydns record (expected at most 16 hexadecimal digits)", DC_NONE);
         return NULL;
     }
     /* review Z-6: a location code is 1 or 2 characters; djbdns keeps the first 2 of a longer one, so "abc" and "abd" were one location */
     if (lo_len > 2) {
-        tinydns_field_error(ctx, buf, lo_field, lo_len, "Invalid location code in tinydns record (at most 2 characters)");
+        tinydns_field_error(ctx, buf, lo_field, lo_len, "Invalid location code in tinydns record (at most 2 characters)", DC_NONE);
         return NULL;
     }
     dns_record_t *rec = arena_alloc_record(arena, ctx, line_start, buf);
@@ -406,7 +409,7 @@ static bool tinydns_ttl_field(parse_context_t *ctx, const char *line_start, cons
 /* A numeric RDATA field (MX distance, SRV port / weight / priority, NAPTR order / preference, SSHFP algorithm / type, the type of a
  * generic ':' line): decimal digits only, at most MAX.  strtoul() read garbage as 0 and wrapped a value too large for the field. */
 static bool tinydns_num_field(parse_context_t *ctx, const char *line_start, const char *buf, const char *field, size_t len,
-                              unsigned long max, const char *what, unsigned long *out) {
+                              unsigned long max, const char *what, dns_diag_code_t code, unsigned long *out) {
     bool ok = len > 0 && len <= 10;
     for (size_t i = 0; i < len && ok; i++)
         if (!isdigit((unsigned char)field[i])) ok = false;
@@ -416,6 +419,7 @@ static bool tinydns_num_field(parse_context_t *ctx, const char *line_start, cons
             ctx->err_out->error_message = what;
             ctx->err_out->error_offset = (size_t)(line_start - buf);
             ctx->err_out->token_length = len;
+            ctx->err_out->diag_code = (int)code;
         }
         return false;
     }
@@ -596,7 +600,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
             }
 
             unsigned long dist = 0;
-            if (flen[3] > 0 && !tinydns_num_field(ctx, line_start, buf, f[3], flen[3], 65535, "Invalid MX distance in tinydns record (expected 0-65535)", &dist))
+            if (flen[3] > 0 && !tinydns_num_field(ctx, line_start, buf, f[3], flen[3], 65535, "Invalid MX distance in tinydns record (expected 0-65535)", DC_NONE, &dist))
                 return false;
 
             unsigned long ttl = TTL_POSITIVE;
@@ -858,7 +862,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
             }
 
             unsigned long type_num = 0;
-            if (!tinydns_num_field(ctx, line_start, buf, f[1], flen[1], 65535, "Prohibited or invalid RR type in tinydns generic record (expected a number from 1 to 65535)", &type_num))
+            if (!tinydns_num_field(ctx, line_start, buf, f[1], flen[1], 65535, "Prohibited or invalid RR type in tinydns generic record (expected a number from 1 to 65535)", DC_NONE, &type_num))
                 return false;
             // 禁止タイプ検証 (0, NS=2, CNAME=5, SOA=6, PTR=12, MX=15) and every meta-type (OPT, TKEY, TSIG, IXFR, AXFR,
             // MAILB/MAILA, ANY, NXNAME): the same is_meta_rrtype() the master-file parser uses, so a meta-type can not be
@@ -986,9 +990,9 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
             }
 
             unsigned long port = 0, weight = 0, priority = 0, ttl = TTL_POSITIVE;
-            if ((flen[3] > 0 && !tinydns_num_field(ctx, line_start, buf, f[3], flen[3], 65535, "Invalid SRV port in tinydns record (expected 0-65535)", &port)) ||
-                (flen[4] > 0 && !tinydns_num_field(ctx, line_start, buf, f[4], flen[4], 65535, "Invalid SRV weight in tinydns record (expected 0-65535)", &weight)) ||
-                (flen[5] > 0 && !tinydns_num_field(ctx, line_start, buf, f[5], flen[5], 65535, "Invalid SRV priority in tinydns record (expected 0-65535)", &priority)))
+            if ((flen[3] > 0 && !tinydns_num_field(ctx, line_start, buf, f[3], flen[3], 65535, "Invalid SRV port in tinydns record (expected 0-65535)", DC_ZONE_SRV_PORT_RANGE, &port)) ||
+                (flen[4] > 0 && !tinydns_num_field(ctx, line_start, buf, f[4], flen[4], 65535, "Invalid SRV weight in tinydns record (expected 0-65535)", DC_ZONE_SRV_WEIGHT_RANGE, &weight)) ||
+                (flen[5] > 0 && !tinydns_num_field(ctx, line_start, buf, f[5], flen[5], 65535, "Invalid SRV priority in tinydns record (expected 0-65535)", DC_ZONE_SRV_PRIORITY_RANGE, &priority)))
                 return false;
             if (flen[6] > 0 && !tinydns_ttl_field(ctx, line_start, buf, f[6], flen[6], &ttl)) return false;
 
@@ -1049,8 +1053,8 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
             }
 
             unsigned long order = 0, pref = 0, ttl = TTL_POSITIVE;
-            if ((flen[1] > 0 && !tinydns_num_field(ctx, line_start, buf, f[1], flen[1], 65535, "Invalid NAPTR order in tinydns record (expected 0-65535)", &order)) ||
-                (flen[2] > 0 && !tinydns_num_field(ctx, line_start, buf, f[2], flen[2], 65535, "Invalid NAPTR preference in tinydns record (expected 0-65535)", &pref)))
+            if ((flen[1] > 0 && !tinydns_num_field(ctx, line_start, buf, f[1], flen[1], 65535, "Invalid NAPTR order in tinydns record (expected 0-65535)", DC_ZONE_NAPTR_ORDER_RANGE, &order)) ||
+                (flen[2] > 0 && !tinydns_num_field(ctx, line_start, buf, f[2], flen[2], 65535, "Invalid NAPTR preference in tinydns record (expected 0-65535)", DC_ZONE_NAPTR_PREFERENCE_RANGE, &pref)))
                 return false;
             if (flen[7] > 0 && !tinydns_ttl_field(ctx, line_start, buf, f[7], flen[7], &ttl)) return false;
 
@@ -1069,7 +1073,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                 for (int s = 0; s < 3; s++)
                     if (nlen[s] > 255 || (nlen[s] > 0 && memchr(nstr[s], 0, nlen[s]))) {
                         tinydns_field_error(ctx, buf, f[3 + s], flen[3 + s], "Invalid NAPTR flags, service or regexp in tinydns record "
-                                            "(a NUL octet \\000, or longer than 255 octets)");
+                                            "(a NUL octet \\000, or longer than 255 octets)", DC_NONE);
                         return false;
                     }
 
@@ -1115,8 +1119,8 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
             }
 
             unsigned long alg = 0, fptype = 0, ttl = TTL_POSITIVE;
-            if ((flen[1] > 0 && !tinydns_num_field(ctx, line_start, buf, f[1], flen[1], 255, "Invalid SSHFP algorithm in tinydns record (expected 0-255)", &alg)) ||
-                (flen[2] > 0 && !tinydns_num_field(ctx, line_start, buf, f[2], flen[2], 255, "Invalid SSHFP fingerprint type in tinydns record (expected 0-255)", &fptype)))
+            if ((flen[1] > 0 && !tinydns_num_field(ctx, line_start, buf, f[1], flen[1], 255, "Invalid SSHFP algorithm in tinydns record (expected 0-255)", DC_ZONE_SSHFP_ALGORITHM_RANGE, &alg)) ||
+                (flen[2] > 0 && !tinydns_num_field(ctx, line_start, buf, f[2], flen[2], 255, "Invalid SSHFP fingerprint type in tinydns record (expected 0-255)", DC_ZONE_SSHFP_FPTYPE_RANGE, &fptype)))
                 return false;
             if (flen[4] > 0 && !tinydns_ttl_field(ctx, line_start, buf, f[4], flen[4], &ttl)) return false;
 
@@ -1133,7 +1137,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                     if (hex_char_to_val(fp_hex[k]) < 0) fp_ok = false;
                 if (!fp_ok) {
                     tinydns_field_error(ctx, buf, f[3], flen[3], "Invalid SSHFP fingerprint in tinydns record (expected an even number of "
-                                        "hexadecimal digits)");
+                                        "hexadecimal digits)", DC_ZONE_SSHFP_FINGERPRINT_HEX);
                     return false;
                 }
                 {   /* 0.7: the size of a SHA-1 / SHA-256 fingerprint (RFC 4255 3.1.3, RFC 6594 5), the rule of a ':' line, "\#" and the wire
@@ -1146,7 +1150,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                         wire[2 + k] = (uint8_t)((hex_char_to_val(fp_hex[2 * k]) << 4) | hex_char_to_val(fp_hex[2 * k + 1]));
                     const char *sw = NULL;
                     if (dns_rdata_structure_check(44, wire, 2 + flen[3] / 2, &sw) != DNS_RDF_OK) {
-                        tinydns_field_error(ctx, buf, f[3], flen[3], sw);
+                        tinydns_field_error(ctx, buf, f[3], flen[3], sw, DC_ZONE_SSHFP_FINGERPRINT_LENGTH);
                         return false;
                     }
                 }
@@ -1182,7 +1186,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                 return false;
             }
             if (flen[0] > 2) {   /* review Z-6: as the lo field of a record */
-                tinydns_field_error(ctx, buf, f[0], flen[0], "Invalid location code in tinydns % line (at most 2 characters)");
+                tinydns_field_error(ctx, buf, f[0], flen[0], "Invalid location code in tinydns % line (at most 2 characters)", DC_NONE);
                 return false;
             }
             tinydns_location_entry_t loc;
@@ -1197,7 +1201,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
             size_t pos = 0;
             while (octets < 4 && pos < flen[1] && f[1][pos] != '/') {
                 if (!tinydns_octet_scan(f[1], flen[1], &pos, &prefix[octets])) {
-                    tinydns_field_error(ctx, buf, f[1], flen[1], "Invalid IPv4 prefix in tinydns % line (expected decimal octets 0-255)");
+                    tinydns_field_error(ctx, buf, f[1], flen[1], "Invalid IPv4 prefix in tinydns % line (expected decimal octets 0-255)", DC_NONE);
                     return false;
                 }
                 octets++;
@@ -1205,7 +1209,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                 else break;
             }
             if (pos < flen[1] && f[1][pos] != '/') {
-                tinydns_field_error(ctx, buf, f[1], flen[1], "Invalid IPv4 prefix in tinydns % line (expected decimal octets 0-255)");
+                tinydns_field_error(ctx, buf, f[1], flen[1], "Invalid IPv4 prefix in tinydns % line (expected decimal octets 0-255)", DC_NONE);
                 return false;
             }
             // djbdns の接頭辞長はオクテット数 x 8。KariDNS 拡張として "/n" (0..32) を CIDR 長として受け付ける。
@@ -1224,6 +1228,8 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                         ctx->err_out->error_message = "Invalid location prefix length (expected /0 to /32)";
                         ctx->err_out->error_offset = (size_t)(line_start - buf);
                         ctx->err_out->token_length = 1;
+                        /* a length of digits past /32 is the zone check's zone.location.prefix; "/" or "/x" stays zone.syntax */
+                        ctx->err_out->diag_code = (pos != dstart && pos == flen[1]) ? (int)DC_ZONE_LOCATION_PREFIX : (int)DC_NONE;
                     }
                     return false;
                 }

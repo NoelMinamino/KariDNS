@@ -1380,7 +1380,9 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             }
         }
 
-        // Tinydns third-party patch syntax validations on raw lines
+        /* The raw lines of the data file.  The field checks of the 3 / 6, S, N and _ lines (ip6 hex, SRV / NAPTR / SSHFP numbers and the
+         * fingerprint) are the parser's (dns_tinydns_parser.c): it refuses such a line, with the code of the check (zone.tinydns.ipv6-hex,
+         * zone.srv.port-range, ...), before these checks run, and the record checks below see the SSHFP records of the lines it keeps. */
         size_t linestart = 0;
         size_t buflen = raw ? strlen(raw) : 0;
         unsigned long linenum = 1;
@@ -1388,143 +1390,9 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             dns_diag_set_line((long)linenum);       /* JSON mode: the messages below are about this line */
             size_t lineend = linestart;
             while (lineend < buflen && raw[lineend] != '\n') lineend++;
-            size_t linelen = lineend - linestart;
-            const char *line = raw + linestart;
-
-            while (linelen > 0 && (line[linelen - 1] == ' ' || line[linelen - 1] == '\t' ||
-                                   line[linelen - 1] == '\n' || line[linelen - 1] == '\r')) {
-                linelen--;
-            }
-
-            if (linelen > 0 && line[0] != '#' && line[0] != '-') {
-                char ch = line[0];
-                if (ch == '3' || ch == '6' || ch == 'S' || ch == 'N' || ch == '_') {
-                    // Extract fields separated by ':'
-                    char fld[12][256];
-                    size_t flen[12];
-                    int fcount = 0;
-                    size_t j = 1;
-                    while (fcount < 12 && j <= linelen) {
-                        size_t k = j;
-                        while (k < linelen && line[k] != ':') k++;
-                        size_t clen = k - j;
-                        if (clen >= sizeof(fld[fcount])) clen = sizeof(fld[fcount]) - 1;
-                        memcpy(fld[fcount], line + j, clen);
-                        fld[fcount][clen] = '\0';
-                        flen[fcount] = clen;
-                        fcount++;
-                        j = k + 1;
-                    }
-                    while (fcount < 12) {
-                        fld[fcount][0] = '\0';
-                        flen[fcount] = 0;
-                        fcount++;
-                    }
-
-                    if (ch == '3' || ch == '6') {
-                        // f[1] is ip6: must be 32 hex chars
-                        bool hex_ok = (flen[1] == 32);
-                        if (hex_ok) {
-                            for (size_t x = 0; x < 32; x++) {
-                                if (hex_char_to_val(fld[1][x]) < 0) {
-                                    hex_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!hex_ok) {
-                            kc_error(t, DC_ZONE_TINYDNS_IPV6_HEX, "Zone '%s' (line %lu): type '%c' requires a 32-character hexadecimal IPv6 address, got '%.*s'\n",
-                                    domain, linenum, ch, (int)flen[1], fld[1]);
-                        }
-                        if (ch == '6') {
-                            dns_diag(DIAG_INFO, DC_ZONE_TINYDNS_IP6INT, NULL, 0, "Zone '%s' (line %lu): type '6' generates deprecated PTR in 'ip6.int'; consider using type '3' with explicit '^' PTR record instead\n",
-                                    domain, linenum);
-                        }
-                    } else if (ch == 'S') {
-                        // Sfqdn:ip:x:port:weight:priority:ttl:timestamp:lo
-                        if (flen[3] > 0) {
-                            char *endp;
-                            unsigned long p = strtoul(fld[3], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[3][0])) || p > 65535) {
-                                kc_error(t, DC_ZONE_SRV_PORT_RANGE, "Zone '%s' (line %lu): SRV port '%s' out of range (0-65535)\n",
-                                        domain, linenum, fld[3]);
-                            }
-                        }
-                        if (flen[4] > 0) {
-                            char *endp;
-                            unsigned long w = strtoul(fld[4], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[4][0])) || w > 65535) {
-                                kc_error(t, DC_ZONE_SRV_WEIGHT_RANGE, "Zone '%s' (line %lu): SRV weight '%s' out of range (0-65535)\n",
-                                        domain, linenum, fld[4]);
-                            }
-                        }
-                        if (flen[5] > 0) {
-                            char *endp;
-                            unsigned long prio = strtoul(fld[5], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[5][0])) || prio > 65535) {
-                                kc_error(t, DC_ZONE_SRV_PRIORITY_RANGE, "Zone '%s' (line %lu): SRV priority '%s' out of range (0-65535)\n",
-                                        domain, linenum, fld[5]);
-                            }
-                        }
-                    } else if (ch == 'N') {
-                        // Nfqdn:order:pref:flags:service:regexp:replacement:ttl:timestamp:lo
-                        if (flen[1] > 0) {
-                            char *endp;
-                            unsigned long ord = strtoul(fld[1], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[1][0])) || ord > 65535) {
-                                kc_error(t, DC_ZONE_NAPTR_ORDER_RANGE, "Zone '%s' (line %lu): NAPTR order '%s' out of range (0-65535)\n",
-                                        domain, linenum, fld[1]);
-                            }
-                        }
-                        if (flen[2] > 0) {
-                            char *endp;
-                            unsigned long pref = strtoul(fld[2], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[2][0])) || pref > 65535) {
-                                kc_error(t, DC_ZONE_NAPTR_PREFERENCE_RANGE, "Zone '%s' (line %lu): NAPTR preference '%s' out of range (0-65535)\n",
-                                        domain, linenum, fld[2]);
-                            }
-                        }
-                    } else if (ch == '_') {
-                        // _fqdn:algorithm:fp_type:fingerprint:ttl:timestamp:lo
-                        if (flen[1] > 0) {
-                            char *endp;
-                            unsigned long alg = strtoul(fld[1], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[1][0])) || alg > 255) {
-                                kc_error(t, DC_ZONE_SSHFP_ALGORITHM_RANGE, "Zone '%s' (line %lu): SSHFP algorithm '%s' out of range (0-255)\n",
-                                        domain, linenum, fld[1]);
-                            } else if (alg == 0 || alg == 5 || alg > 6) {   /* 6 = Ed448, RFC 8709 */
-                                kc_warning(t, DC_ZONE_SSHFP_ALGORITHM_UNASSIGNED, "Zone '%s' (line %lu): SSHFP algorithm '%lu' is outside standard RFC assignments (1-4, 6)\n",
-                                        domain, linenum, alg);
-                            }
-                        }
-                        if (flen[2] > 0) {
-                            char *endp;
-                            unsigned long fpt = strtoul(fld[2], &endp, 10);
-                            if ((*endp != '\0' || !isdigit((unsigned char)fld[2][0])) || fpt > 255) {
-                                kc_error(t, DC_ZONE_SSHFP_FPTYPE_RANGE, "Zone '%s' (line %lu): SSHFP fp_type '%s' out of range (0-255)\n",
-                                        domain, linenum, fld[2]);
-                            } else if (fpt == 0 || fpt > 2) {
-                                kc_warning(t, DC_ZONE_SSHFP_FPTYPE_UNASSIGNED, "Zone '%s' (line %lu): SSHFP fp_type '%lu' is outside standard RFC assignments (1-2)\n",
-                                        domain, linenum, fpt);
-                            }
-                        }
-                        char *const fp_field[1] = { fld[3] };
-                        long fplen = hex_fields_octets(fp_field, 1);
-                        if (flen[3] == 0 || fplen <= 0) {
-                            kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_HEX, "Zone '%s' (line %lu): SSHFP invalid fingerprint hex string '%s'\n",
-                                    domain, linenum, fld[3]);
-                        } else if (flen[2] > 0) {
-                            /* RFC 4255 3.1.2 (SHA-1: 20 octets), RFC 6594 5 (SHA-256: 32) */
-                            char *endp;
-                            unsigned long fpt = strtoul(fld[2], &endp, 10);
-                            if (*endp == '\0' && isdigit((unsigned char)fld[2][0]) && (fpt == 1 || fpt == 2) && fplen != (fpt == 1 ? 20 : 32))
-                                kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_LENGTH, "Zone '%s' (line %lu): SSHFP fingerprint is %ld octets, a %s fingerprint is %d (RFC 4255 3.1.2, RFC 6594 5)\n",
-                                        domain, linenum, fplen, fpt == 1 ? "SHA-1" : "SHA-256", fpt == 1 ? 20 : 32);
-                        }
-                    }
-                }
-            }
-
+            if (raw[linestart] == '6')
+                dns_diag(DIAG_INFO, DC_ZONE_TINYDNS_IP6INT, NULL, 0, "Zone '%s' (line %lu): type '6' generates deprecated PTR in 'ip6.int'; consider using type '3' with explicit '^' PTR record instead\n",
+                        domain, linenum);
             linestart = lineend + 1;
             linenum++;
         }

@@ -47,6 +47,11 @@ struct zi_s {
 #define ZI_ERR(z, code, file, ...) zmsg_emit(&(z)->msg, DIAG_ERROR, (code), (file), __VA_ARGS__)
 #define ZI_WARN(z, code, file, ...) zmsg_emit(&(z)->msg, DIAG_WARNING, (code), (file), __VA_ARGS__)
 
+/* the code of a failed parse: zone.syntax, or the more specific one the parser gave (a tinydns field: zone.tinydns.ipv6-hex, ...) */
+static dns_diag_code_t zi_parse_code(const zrows_info_t *info) {
+    return info->diag_code > 0 && info->diag_code < DC__COUNT ? (dns_diag_code_t)info->diag_code : DC_ZONE_SYNTAX;
+}
+
 /* a record type token as the database stores it: letters, digits, '-', first character a letter, at most 32 (dns_pdns_reader.h row rule 3) */
 static bool zi_type_token_ok(const char *t) {
     size_t n = strlen(t);
@@ -2280,7 +2285,7 @@ int zi_import_zone(zi_t *z, const zi_input_t *in, const char *zone, zi_result_t 
     int status = ZI_FAIL;
     if (!zrows_load_zone_text(t.text, t.len, t.from_file ? t.shown : NULL, zone ? want : NULL, &arena, apex, sizeof(apex), &info, err,
                               sizeof(err))) {
-        ZI_ERR(z, info.include_refused ? DC_ZONE_INCLUDE_STDIN : DC_ZONE_SYNTAX, t.shown, "%s",
+        ZI_ERR(z, info.include_refused ? DC_ZONE_INCLUDE_STDIN : zi_parse_code(&info), t.shown, "%s",
                info.include_refused ? "$INCLUDE is refused in a zone read from standard input" : err);
     } else {
         /* The arena has its own copy of the text, and the checks of a BIND zone do not read the raw text (zone_lint_in_t.raw_text is for tinydns): a signed zone is
@@ -2315,7 +2320,7 @@ int zi_import_tinydns(zi_t *z, const zi_input_t *in, const char *zone, zi_result
     zrows_info_t info;
     memset(&info, 0, sizeof(info));
     if (!zrows_tinydns_apexes_text(t.text, t.len, path, t.mtime, &names, &nn, &info, err, sizeof(err))) {
-        ZI_ERR(z, DC_ZONE_SYNTAX, t.shown, "%s", err);
+        ZI_ERR(z, zi_parse_code(&info), t.shown, "%s", err);
         free(t.text);
         return ZI_FAIL;
     }
@@ -2331,7 +2336,7 @@ int zi_import_tinydns(zi_t *z, const zi_input_t *in, const char *zone, zi_result
         int status = ZI_FAIL;
         if (!zrows_load_tinydns_text(t.text, t.len, path, t.mtime, names[i], (const char *const *)names, nn, &arena, apex, sizeof(apex), &info, err,
                                      sizeof(err))) {
-            ZI_ERR(z, DC_ZONE_SYNTAX, t.shown, "%s", err);
+            ZI_ERR(z, zi_parse_code(&info), t.shown, "%s", err);
         } else {
             status = zi_import_arena(z, &arena, apex, &t, true, &info, &res);
             zone_arena_destroy(&arena);

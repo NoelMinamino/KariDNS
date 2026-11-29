@@ -253,7 +253,8 @@ KARIDNS_TOOL_FN void print_error_context(const char *root_file_path, const char 
     while (*line_end && *line_end != '\n' && *line_end != '\r') line_end++;
 
     const char *reason = err->error_message;
-    dns_diag_code_t code = DC_ZONE_SYNTAX;
+    /* a tinydns field the parser refuses for a reason a zone check has a code for (zone.tinydns.ipv6-hex, ...): that code, not zone.syntax */
+    dns_diag_code_t code = err->diag_code > 0 && err->diag_code < DC__COUNT ? (dns_diag_code_t)err->diag_code : DC_ZONE_SYNTAX;
     if (strcmp(file_path, KC_STDIN_NAME) == 0 && reason && strncmp(reason, "$INCLUDE is not available", 25) == 0) {
         code = DC_ZONE_INCLUDE_STDIN;                    /* a zone read from standard input has no directory to include from */
         reason = "$INCLUDE is refused in a zone read from standard input";

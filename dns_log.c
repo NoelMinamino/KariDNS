@@ -26,6 +26,7 @@
 #include "dns_priv_sandbox.h"
 #include "dns_log.h"
 #include "dns_log_state.h"
+#include "dns_spin.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -895,7 +896,7 @@ static bool klog_sink_post(int cat, int level, const char *msg) {
 void klog_set_sink_drainer(bool on) {
   atomic_store(&g_klog_sink_drainer, on);
   if (!on)
-    while (atomic_load(&g_klog_sink_posting) != 0) sched_yield();
+    SPIN_WAIT_WHILE(atomic_load(&g_klog_sink_posting) != 0);      /* (a poster may have lost its CPU: back off to naps, dns_spin.h) */
 }
 
 void klog_syslog_level(int level, const char *msg) { klog_syslog_text(klog_syslog_priority(level), msg); }

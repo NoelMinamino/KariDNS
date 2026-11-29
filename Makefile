@@ -231,151 +231,157 @@ $(DNSQPS_TARGET): $(DNSQPS_OBJS)
 
 # the two files that see HAVE_XDP; the other objects do not need the flags of libxdp
 tools/dnsqps_io.o: tools/dnsqps_io.c
-	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) -c tools/dnsqps_io.c -o $@
+	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) $(DEPFLAGS) -c tools/dnsqps_io.c -o $@
 
 tools/dnsqps_xdp.o: tools/dnsqps_xdp.c
-	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) -c tools/dnsqps_xdp.c -o $@
+	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) $(DEPFLAGS) -c tools/dnsqps_xdp.c -o $@
 
 karicheck: VERSION tools/karicheck.c dns_config_parser.o dns_zone_parser.o dns_tinydns_parser.o dns_wire.o dns_utils.o dns_cidr.o dns_tsig_acl.o dns_zone_lint.o dns_db_checkproto.o dns_mem_advice.o dns_diag.o
-	$(CC) $(CFLAGS) tools/karicheck.c dns_config_parser.o dns_zone_parser.o dns_tinydns_parser.o dns_wire.o dns_utils.o dns_cidr.o dns_tsig_acl.o dns_zone_lint.o dns_db_checkproto.o dns_mem_advice.o dns_diag.o -o karicheck $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) tools/karicheck.c dns_config_parser.o dns_zone_parser.o dns_tinydns_parser.o dns_wire.o dns_utils.o dns_cidr.o dns_tsig_acl.o dns_zone_lint.o dns_db_checkproto.o dns_mem_advice.o dns_diag.o -o karicheck $(LDFLAGS) -lcrypto
 
 # The test build of karicheck that logs the code of every message (KARICHECK_CODE_LOG, tests/run_karicheck_codes_test.sh).  The shipped
 # karicheck has no such code: this one is compiled from the sources with -DKARIDNS_DIAG_CODELOG, not from the shared objects.
 KARICHECK_CODELOG_SRCS = tools/karicheck.c dns_config_parser.c dns_zone_parser.c dns_tinydns_parser.c dns_wire.c dns_utils.c dns_cidr.c dns_tsig_acl.c dns_zone_lint.c dns_db_checkproto.c dns_mem_advice.c dns_diag.c
 karicheck-codelog: $(KARICHECK_CODELOG_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_DIAG_CODELOG $(KARICHECK_CODELOG_SRCS) -o karicheck-codelog $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_DIAG_CODELOG $(KARICHECK_CODELOG_SRCS) -o karicheck-codelog $(LDFLAGS) -lcrypto
 
-# Every object depends on every header (review Makefile [1]): coarse, but a change of a struct in any header rebuilds
-# what uses it (the list named 8 headers, and a stale object with an old struct layout links without a word).
-HDRS != ls *.h tools/*.h tests/*.h 2>/dev/null
+# Header dependencies: every rule that compiles one object passes $(DEPFLAGS), so the compiler writes X.d next to X.o (X.asan.d next to
+# X.asan.o, ...): the object and the headers it really includes, and (-MP) an empty rule per header, so a removed header is no error.  The
+# rules that compile and link many sources in one command run $(CC_DEPS) (tools/cc_deps.sh), which writes OUT.d next to the program (with VERSION).
+# The .d files are read at the end of this file.  A stale object with an old struct layout links without a word, so a header change rebuilds
+# exactly what includes it (this replaces the coarse "every object depends on every header" of review Makefile [1], which covered only the
+# objects and rebuilt all of them).  An object or program built before the .d files existed has none: run make clean once.  GNU make 3.81
+# (macOS; no `!=`) does not read the .d files.  DEPFLAGS= turns off the .d files of the objects.
+DEPFLAGS ?= -MMD -MP
+CC_DEPS = sh tools/cc_deps.sh $(CC)
+# VERSION: -DKARIDNS_VERSION comes from it, and a new number must not leave objects that print the old one.
 ALL_C != ls *.c tools/*.c tests/*.c tests/fuzz/*.c 2>/dev/null
-# VERSION too: -DKARIDNS_VERSION comes from it, and a new number must not leave objects that print the old one.
-$(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.c=.asan.o) $(ALL_C:.c=.tsan.o) $(ALL_C:.c=.ev.o): $(HDRS) VERSION
+$(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.c=.asan.o) $(ALL_C:.c=.tsan.o) $(ALL_C:.c=.ev.o): VERSION
 
 .SUFFIXES: .c .o
 
 .c.o:
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 dns_server_core.o: dns_server_core.c
-	$(CC) $(CFLAGS) -c dns_server_core.c -o dns_server_core.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_server_core.c -o dns_server_core.o
 
 dns_catalog_zone.o: dns_catalog_zone.c
-	$(CC) $(CFLAGS) -c dns_catalog_zone.c -o dns_catalog_zone.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_catalog_zone.c -o dns_catalog_zone.o
 
 dns_dnstap.o: dns_dnstap.c
-	$(CC) $(CFLAGS) -c dns_dnstap.c -o dns_dnstap.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_dnstap.c -o dns_dnstap.o
 
 dns_edns_ecs.o: dns_edns_ecs.c
-	$(CC) $(CFLAGS) -c dns_edns_ecs.c -o dns_edns_ecs.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_edns_ecs.c -o dns_edns_ecs.o
 
 dns_rrl.o: dns_rrl.c
-	$(CC) $(CFLAGS) -c dns_rrl.c -o dns_rrl.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_rrl.c -o dns_rrl.o
 
 dns_tsig_acl.o: dns_tsig_acl.c
-	$(CC) $(CFLAGS) -c dns_tsig_acl.c -o dns_tsig_acl.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_tsig_acl.c -o dns_tsig_acl.o
 
 dns_priv_sandbox.o: dns_priv_sandbox.c
-	$(CC) $(CFLAGS) -c dns_priv_sandbox.c -o dns_priv_sandbox.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_priv_sandbox.c -o dns_priv_sandbox.o
 
 dns_dynamic_update.o: dns_dynamic_update.c
-	$(CC) $(CFLAGS) -c dns_dynamic_update.c -o dns_dynamic_update.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_dynamic_update.c -o dns_dynamic_update.o
 
 dns_axfr_ixfr.o: dns_axfr_ixfr.c
-	$(CC) $(CFLAGS) -c dns_axfr_ixfr.c -o dns_axfr_ixfr.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_axfr_ixfr.c -o dns_axfr_ixfr.o
 
 dns_query_engine.o: dns_query_engine.c
-	$(CC) $(CFLAGS) -c dns_query_engine.c -o dns_query_engine.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_query_engine.c -o dns_query_engine.o
 
 dns_alias.o: dns_alias.c
-	$(CC) $(CFLAGS) -c dns_alias.c -o dns_alias.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_alias.c -o dns_alias.o
 
 dns_cookie_client.o: dns_cookie_client.c
-	$(CC) $(CFLAGS) -c dns_cookie_client.c -o dns_cookie_client.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_cookie_client.c -o dns_cookie_client.o
 
 dns_snapshot_rcu.o: dns_snapshot_rcu.c
-	$(CC) $(CFLAGS) -c dns_snapshot_rcu.c -o dns_snapshot_rcu.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_snapshot_rcu.c -o dns_snapshot_rcu.o
 
 dns_epoch_rcu.o: dns_epoch_rcu.c
-	$(CC) $(CFLAGS) -c dns_epoch_rcu.c -o dns_epoch_rcu.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_epoch_rcu.c -o dns_epoch_rcu.o
 
 dns_wire.o: dns_wire.c
-	$(CC) $(CFLAGS) -c dns_wire.c -o dns_wire.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_wire.c -o dns_wire.o
 
 dns_config_parser.o: dns_config_parser.c
-	$(CC) $(CFLAGS) -c dns_config_parser.c -o dns_config_parser.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_config_parser.c -o dns_config_parser.o
 
 dns_zone_parser.o: dns_zone_parser.c
-	$(CC) $(CFLAGS) -c dns_zone_parser.c -o dns_zone_parser.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_zone_parser.c -o dns_zone_parser.o
 
 dns_zone_image.o: dns_zone_image.c
-	$(CC) $(CFLAGS) -c dns_zone_image.c -o dns_zone_image.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_zone_image.c -o dns_zone_image.o
 
 dns_tinydns_parser.o: dns_tinydns_parser.c
-	$(CC) $(CFLAGS) -c dns_tinydns_parser.c -o dns_tinydns_parser.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_tinydns_parser.c -o dns_tinydns_parser.o
 
 dns_utils.o: dns_utils.c
-	$(CC) $(CFLAGS) -c dns_utils.c -o dns_utils.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_utils.c -o dns_utils.o
 
 dns_cidr.o: dns_cidr.c
-	$(CC) $(CFLAGS) -c dns_cidr.c -o dns_cidr.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c dns_cidr.c -o dns_cidr.o
 
 tools/dag.o: tools/dag.c tools/dag_internal.h tools/dag_output_yaml.h tools/dag_batch.h tools/dag_axfr_client.h tools/dag_trace.h tools/dag_iter.h tools/dag_tsig_client.h tools/dag_edns_client.h tools/dag_transport.h
-	$(CC) $(CFLAGS) -c tools/dag.c -o tools/dag.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag.c -o tools/dag.o
 
 tools/dag_output_yaml.o: tools/dag_output_yaml.c tools/dag_output_yaml.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_output_yaml.c -o tools/dag_output_yaml.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_output_yaml.c -o tools/dag_output_yaml.o
 
 tools/dag_batch.o: tools/dag_batch.c tools/dag_batch.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_batch.c -o tools/dag_batch.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_batch.c -o tools/dag_batch.o
 
 tools/dag_axfr_client.o: tools/dag_axfr_client.c tools/dag_axfr_client.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_axfr_client.c -o tools/dag_axfr_client.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_axfr_client.c -o tools/dag_axfr_client.o
 
 tools/dag_trace.o: tools/dag_trace.c tools/dag_trace.h tools/dag_trace_common.h tools/dag_internal.h tools/dag_output_yaml.h tools/dag_axfr_client.h
-	$(CC) $(CFLAGS) -c tools/dag_trace.c -o tools/dag_trace.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_trace.c -o tools/dag_trace.o
 
 tools/dag_trace_common.o: tools/dag_trace_common.c tools/dag_trace_common.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_trace_common.c -o tools/dag_trace_common.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_trace_common.c -o tools/dag_trace_common.o
 
 tools/dag_iter.o: tools/dag_iter.c tools/dag_iter.h tools/dag_roothints.h tools/dag_trace_common.h tools/dag_internal.h tools/dag_output_yaml.h tools/dag_axfr_client.h
-	$(CC) $(CFLAGS) -c tools/dag_iter.c -o tools/dag_iter.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_iter.c -o tools/dag_iter.o
 
 tools/dag_roothints.o: tools/dag_roothints.c tools/dag_roothints.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_roothints.c -o tools/dag_roothints.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_roothints.c -o tools/dag_roothints.o
 
 tools/dag_idn.o: tools/dag_idn.c tools/dag_idn.h
-	$(CC) $(CFLAGS) -c tools/dag_idn.c -o tools/dag_idn.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_idn.c -o tools/dag_idn.o
 
 tools/dag_tsig_client.o: tools/dag_tsig_client.c tools/dag_tsig_client.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_tsig_client.c -o tools/dag_tsig_client.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_tsig_client.c -o tools/dag_tsig_client.o
 
 tools/dag_edns_client.o: tools/dag_edns_client.c tools/dag_edns_client.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_edns_client.c -o tools/dag_edns_client.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_edns_client.c -o tools/dag_edns_client.o
 
 tools/dag_transport.o: tools/dag_transport.c tools/dag_transport.h tools/dag_internal.h tools/dag_http.h tools/dag_tls.h
-	$(CC) $(CFLAGS) -c tools/dag_transport.c -o tools/dag_transport.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_transport.c -o tools/dag_transport.o
 
 tools/dag_pcap_l4.o: tools/dag_pcap_l4.c tools/dag_pcap_l4.h
-	$(CC) $(CFLAGS) -c tools/dag_pcap_l4.c -o tools/dag_pcap_l4.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_pcap_l4.c -o tools/dag_pcap_l4.o
 
 tools/dag_tcp_reassembly.o: tools/dag_tcp_reassembly.c tools/dag_tcp_reassembly.h tools/dag_pcap_l4.h
-	$(CC) $(CFLAGS) -c tools/dag_tcp_reassembly.c -o tools/dag_tcp_reassembly.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_tcp_reassembly.c -o tools/dag_tcp_reassembly.o
 
 tools/dag_tls.o: tools/dag_tls.c tools/dag_tls.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_tls.c -o tools/dag_tls.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_tls.c -o tools/dag_tls.o
 
 tools/dag_http.o: tools/dag_http.c tools/dag_http.h tools/dag_internal.h
-	$(CC) $(CFLAGS) -c tools/dag_http.c -o tools/dag_http.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_http.c -o tools/dag_http.o
 
 tools/dag_replay.o: tools/dag_replay.c tools/dag_replay.h tools/dag_pcap_l4.h tools/dag_tcp_reassembly.h tools/dag_http.h tools/dag_tls.h
-	$(CC) $(CFLAGS) -c tools/dag_replay.c -o tools/dag_replay.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_replay.c -o tools/dag_replay.o
 
 tools/karictl.o: tools/karictl.c
-	$(CC) $(CFLAGS) -c tools/karictl.c -o tools/karictl.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/karictl.c -o tools/karictl.o
 
 # 0.6.2: the quiet syslog() of the unit tests (tests/test_syslog_quiet.c): their error paths do not fill the system log
 TEST_SYSLOG_QUIET = tests/test_syslog_quiet.c
@@ -448,32 +454,32 @@ TEST_FI_MISC_SRCS = tests/test_fi_misc.c $(FI_COMMON_SRCS) dns_dynamic_update.c 
 TEST_FI_DAG_SRCS = tests/test_fi_dag.c $(FI_COMMON_SRCS) $(DAG_MOD_SRCS) dns_wire.c dns_utils.c dns_zone_parser.c dns_cidr.c dns_config_parser.c dns_diag.c dns_tinydns_parser.c dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 
 test_db_stream: $(TEST_DBSTREAM_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DBSTREAM_SRCS) -o test_db_stream $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DBSTREAM_SRCS) -o test_db_stream $(LDFLAGS) -lcrypto
 
 db_stream_test: test_db_stream
 	./test_db_stream
 
 test_db_registry: $(TEST_DB_REGISTRY_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_REGISTRY_SRCS) -o test_db_registry $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_REGISTRY_SRCS) -o test_db_registry $(LDFLAGS) -lcrypto -lpthread -lm
 
 db_registry_test: test_db_registry
 	./test_db_registry
 
 test_zone_dir: $(TEST_ZONE_DIR_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_DIR_SRCS) -o test_zone_dir $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_DIR_SRCS) -o test_zone_dir $(LDFLAGS) -lcrypto -lpthread -lm
 
 zone_dir_test: test_zone_dir
 	./test_zone_dir
 
 # D1a: the concurrent directory test is also run under ThreadSanitizer (tests/run_rcu_tsan_test.sh)
 test_zone_dir-tsan: $(TEST_ZONE_DIR_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_DIR_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_DIR_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 # D1a milestone 2: the park table, the wake rings and the fetch rings (dns_park.c)
 TEST_PARK_SRCS = tests/test_park.c dns_park.c $(TEST_SYSLOG_QUIET)
 
 test_park: $(TEST_PARK_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_SRCS) -o test_park $(LDFLAGS) -lpthread
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_SRCS) -o test_park $(LDFLAGS) -lpthread
 
 park_test: test_park
 	./test_park
@@ -484,13 +490,13 @@ TEST_STORE_SRCS = tests/test_store.c dns_store.c dns_epoch_rcu.c $(TEST_SYSLOG_Q
 
 .PHONY: store_test
 test_store: $(TEST_STORE_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_STORE_SRCS) -o test_store $(LDFLAGS) -lpthread
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_STORE_SRCS) -o test_store $(LDFLAGS) -lpthread
 
 store_test: test_store
 	./test_store
 
 test_store-tsan: $(TEST_STORE_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
 
 test_store-asan: $(TEST_STORE_SRCS:.c=.uta.o)
 	$(CC) $(TEST_STORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lpthread
@@ -500,7 +506,7 @@ TEST_STORE_STATUS_SRCS = tests/test_store_status.c dns_store_status.c dns_store.
 
 .PHONY: store_status_test
 test_store_status: $(TEST_STORE_STATUS_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_STORE_STATUS_SRCS) -o test_store_status $(LDFLAGS) -lpthread
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_STORE_STATUS_SRCS) -o test_store_status $(LDFLAGS) -lpthread
 
 store_status_test: test_store_status
 	./test_store_status
@@ -512,99 +518,99 @@ test_store_status-asan: $(TEST_STORE_STATUS_SRCS:.c=.uta.o)
 FETCH_BACKEND_SRCS = tests/db/fetch_backend.c dns_db_stream.c dns_wire.c dns_utils.c dns_zone_parser.c dns_cidr.c
 
 fetch_backend: $(FETCH_BACKEND_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(FETCH_BACKEND_SRCS) -o fetch_backend $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(FETCH_BACKEND_SRCS) -o fetch_backend $(LDFLAGS) -lcrypto -lpthread -lm
 
 # a loader that sends bad zone images and bad streams (tests/run_db_hostile_loader_test.sh, tests/run_db_loader_lifecycle_test.sh); 0.7 M3: the images are made with the zone parser and
 # zone_image_freeze() (tests/db/zimg_msgs.h), the framing is written by hand
 FAKE_DBLOADER_SRCS = tests/db/fake_dbloader.c dns_db_stream.c dns_wire.c dns_utils.c dns_zone_parser.c dns_tinydns_parser.c dns_cidr.c dns_zone_image.c
 
 fake_dbloader: $(FAKE_DBLOADER_SRCS)
-	$(CC) $(CFLAGS) -I. $(FAKE_DBLOADER_SRCS) -o fake_dbloader $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -I. $(FAKE_DBLOADER_SRCS) -o fake_dbloader $(LDFLAGS) -lcrypto -lpthread -lm
 
 test_park-tsan: $(TEST_PARK_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
 
 # the Backend side of the fetch stream: the real ingest thread, the test is the loader (needs the whole server core, like test_server_core)
 TEST_DB_FETCH_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_db_fetch.c) $(TEST_SYSLOG_QUIET)
 
 test_db_fetch: $(TEST_DB_FETCH_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_FETCH_SRCS) -o test_db_fetch $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_FETCH_SRCS) -o test_db_fetch $(LDFLAGS) -lcrypto -lpthread -lm
 
 db_fetch_test: test_db_fetch
 	./test_db_fetch
 
 test_db_fetch-tsan: $(TEST_DB_FETCH_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_FETCH_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_FETCH_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 # 0.7 store S2: the zone store in the server (write-through, attach, accounting; MAP and COPY in two processes)
 TEST_DB_STORE_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_db_store.c) $(TEST_SYSLOG_QUIET)
 
 test_db_store: $(TEST_DB_STORE_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o test_db_store $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o test_db_store $(LDFLAGS) -lcrypto -lpthread -lm
 
 db_store_test: test_db_store
 	./test_db_store
 
 test_db_store-tsan: $(TEST_DB_STORE_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 # 0.7: the secondaries' copies in the zone store (dns_xfr_store.c, dns_xfr_state.c); the same objects as test_db_store
 TEST_XFR_STORE_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_xfr_store.c) $(TEST_SYSLOG_QUIET)
 test_xfr_store: $(TEST_XFR_STORE_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_XFR_STORE_SRCS) -o test_xfr_store $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_XFR_STORE_SRCS) -o test_xfr_store $(LDFLAGS) -lcrypto -lpthread -lm
 
 xfr_store_test: test_xfr_store
 	./test_xfr_store
 
 test_xfr_store-tsan: $(TEST_XFR_STORE_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_XFR_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_XFR_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 # the server core unit test (the logger threads, the transfer dispatch) under ThreadSanitizer (tests/run_rcu_tsan_test.sh part 1c)
 test_server_core-tsan: $(TEST_SERVER_CORE_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SERVER_CORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SERVER_CORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 # the zone directory registry, the stream reader and the PowerDNS reader also run under ThreadSanitizer (tests/run_rcu_tsan_test.sh part 1c)
 test_db_registry-tsan: $(TEST_DB_REGISTRY_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_REGISTRY_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_REGISTRY_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 test_db_stream-tsan: $(TEST_DBSTREAM_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DBSTREAM_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DBSTREAM_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 test_pdns_reader-tsan: $(TEST_PDNS_READER_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PDNS_READER_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PDNS_READER_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 # a worker parks a UDP query for a zone that is not in memory and answers it later (udp_one(), park_service() of dns_server_core.c)
 TEST_PARK_WORKER_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_park_worker.c) $(TEST_SYSLOG_QUIET)
 
 test_park_worker: $(TEST_PARK_WORKER_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_WORKER_SRCS) -o test_park_worker $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_WORKER_SRCS) -o test_park_worker $(LDFLAGS) -lcrypto -lpthread -lm
 
 park_worker_test: test_park_worker
 	./test_park_worker
 
 test_park_worker-tsan: $(TEST_PARK_WORKER_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_WORKER_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PARK_WORKER_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
 
 test_pdns_reader: $(TEST_PDNS_READER_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PDNS_READER_SRCS) -o test_pdns_reader $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PDNS_READER_SRCS) -o test_pdns_reader $(LDFLAGS) -lcrypto -lpthread -lm
 
 pdns_reader_test: test_pdns_reader
 	./test_pdns_reader
 
 test_presigned: $(TEST_PRESIGNED_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PRESIGNED_SRCS) -o test_presigned $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PRESIGNED_SRCS) -o test_presigned $(LDFLAGS) -lcrypto -lpthread -lm
 
 presigned_test: test_presigned
 	./test_presigned
 
 test_zone_text: $(TEST_ZONE_TEXT_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_TEXT_SRCS) -o test_zone_text $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_TEXT_SRCS) -o test_zone_text $(LDFLAGS) -lcrypto -lpthread -lm
 
 zone_text_test: test_zone_text
 	./test_zone_text
 
 test_db_supervisor: $(TEST_DB_SUPERVISOR_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_SUPERVISOR_SRCS) -o test_db_supervisor $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_SUPERVISOR_SRCS) -o test_db_supervisor $(LDFLAGS) -lcrypto -lpthread -lm
 
 db_supervisor_test: test_db_supervisor
 	./test_db_supervisor
@@ -612,7 +618,7 @@ db_supervisor_test: test_db_supervisor
 # 0.6.2: the checks of the manager <-> Backend plugin messages (dns_plugin_msg.c)
 TEST_PLUGIN_MSG_SRCS = tests/test_plugin_msg.c dns_plugin_msg.c dns_log_state.c $(TEST_SYSLOG_QUIET)
 test_plugin_msg: $(TEST_PLUGIN_MSG_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PLUGIN_MSG_SRCS) -o test_plugin_msg $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_PLUGIN_MSG_SRCS) -o test_plugin_msg $(LDFLAGS)
 
 plugin_msg_test: test_plugin_msg
 	./test_plugin_msg
@@ -622,14 +628,14 @@ ZONE2SQL_TARGET = tests/db/zone2sql
 ZONE2SQL_SRCS = tests/db/zone2sql.c tests/db/zone2sql_lib.c dns_zone_rows.c dns_presigned.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c
 
 zone2sql: $(ZONE2SQL_SRCS)
-	$(CC) $(CFLAGS) -I. $(ZONE2SQL_SRCS) -o $(ZONE2SQL_TARGET) $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(ZONE2SQL_SRCS) -o $(ZONE2SQL_TARGET) $(LDFLAGS) -lcrypto
 
 # reference stream for tests/run_db_dump_test.sh: zone files -> KDB1 exactly as the dump of the imported database must be
 ZONE2KDB_TARGET = tests/db/zone2kdb
 ZONE2KDB_SRCS = tests/db/zone2kdb.c dns_zone_rows.c dns_pdns_reader.c dns_presigned.c dns_db_stream.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_zone_image.c
 
 zone2kdb: $(ZONE2KDB_SRCS)
-	$(CC) $(CFLAGS) -I. $(ZONE2KDB_SRCS) -o $(ZONE2KDB_TARGET) $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(ZONE2KDB_SRCS) -o $(ZONE2KDB_TARGET) $(LDFLAGS) -lcrypto
 
 # --- karidns-dbloader (beta design 1.6, D3) ------------------------------------------------------------------------
 # DB_DRIVERS: any subset of "sqlite3 postgresql" (the packages of design 1.6 differ only in this binary).  Each driver
@@ -667,21 +673,21 @@ dbloader-check-drivers:
 	esac; done
 
 karidns-dbloader: dbloader-check-drivers $(DBLOADER_SRCS)
-	$(CC) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o $(DBLOADER_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o $(DBLOADER_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # B7a (carried over from B6b): the loader under ThreadSanitizer, same flags as karidns-tsan
 karidns-dbloader-tsan: dbloader-check-drivers $(DBLOADER_SRCS)
-	$(CC) $(TSAN_CFLAGS) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-tsan $(LDFLAGS) $(TSAN_LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(TSAN_CFLAGS) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-tsan $(LDFLAGS) $(TSAN_LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # B12: the loader under AddressSanitizer / UBSan (the check mode reads hostile database content; the shell tests of karicheck db run it
 # with LOADER=./karidns-dbloader-asan KC=./karicheck-asan)
 karidns-dbloader-asan: dbloader-check-drivers $(DBLOADER_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # 0.7 first-fill latency: the loader with the TEST-ONLY switches (-DKARIDNS_TEST_EVICT, as karidns-evict; ASan / UBSan): KARIDNS_TEST_FETCH_DELAY_MS, a slow database
 # (tests/run_db_firstfill_latency_test.sh).  Never installed; the instrumented loader of `make coverage` has the switches too.
 karidns-dbloader-evict: dbloader-check-drivers $(DBLOADER_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(BREW_CFLAGS) $(DARWIN_CFLAGS) -DKARIDNS_TEST_EVICT $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-evict $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(BREW_CFLAGS) $(DARWIN_CFLAGS) -DKARIDNS_TEST_EVICT $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-evict $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # 0.6.0 karidns-zone (docs/karidns-zone.md): the command line of the ZoneImporter / ZoneExporter.  It links the DB drivers of DB_DRIVERS like
 # karidns-dbloader and runs as an ordinary user.  make karidns-zone DB_DRIVERS="sqlite3 postgresql"
@@ -690,16 +696,16 @@ KARIDNS_ZONE_SRCS = tools/karidns_zone.c tools/dag_idn.c dns_zone_import.c dns_z
 KARIDNS_ZONE_HDRS = tools/dag_idn.h dns_db_driver.h dns_zone_import.h dns_zone_changes.h dns_zone_render.h dns_zone_export.h dns_zone_msg.h dns_zone_text.h dns_zone_rows.h dns_zone_lint.h dns_diag.h dns_diag_codes.h
 
 karidns-zone: dbloader-check-drivers $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
-	$(CC) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o $(KARIDNS_ZONE_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o $(KARIDNS_ZONE_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
 
 # the tool under AddressSanitizer / UBSan (tests/run_karidns_zone_test.sh with ZONE=./karidns-zone-asan)
 karidns-zone-asan: dbloader-check-drivers $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
-	$(CC) $(ASAN_CFLAGS) $(IDN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o karidns-zone-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(IDN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o karidns-zone-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
 
 TEST_DB_SQLITE3_SRCS = tests/test_db_sqlite3.c dns_db_sqlite3.c dns_pdns_reader.c dns_presigned.c dns_db_stream.c dns_db_checkproto.c dns_zone_lint.c dns_diag.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_zone_image.c $(TEST_SYSLOG_QUIET)
 
 test_db_sqlite3: $(TEST_DB_SQLITE3_SRCS) karidns_dbloader.c dns_db_driver.h
-	$(CC) $(CFLAGS) $(DBSQ_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_SQLITE3_SRCS) -o test_db_sqlite3 $(LDFLAGS) -lcrypto -lpthread -lm $(DBSQ_LIBS)
+	$(CC_DEPS) $(CFLAGS) $(DBSQ_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_SQLITE3_SRCS) -o test_db_sqlite3 $(LDFLAGS) -lcrypto -lpthread -lm $(DBSQ_LIBS)
 
 db_sqlite3_test: test_db_sqlite3
 	./test_db_sqlite3 tests/db
@@ -711,7 +717,7 @@ TEST_DB_PGSQL_SRCS = tests/test_db_pgsql.c $(TEST_SYSLOG_QUIET)
 test_db_pgsql: $(TEST_DB_PGSQL_SRCS) dns_db_pgsql.c dns_db_driver.h
 	@if [ -z "$(DBPG_HAVE)" ]; then echo "SKIP: libpq is not installed (test_db_pgsql is not built)"; rm -f test_db_pgsql; exit 0; fi; \
 	echo "$(CC) ... tests/test_db_pgsql.c -o test_db_pgsql"; \
-	$(CC) $(CFLAGS) -DKARIDNS_DB_POSTGRESQL $(DBPG_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_PGSQL_SRCS) -o test_db_pgsql $(LDFLAGS) $(DBPG_LIBS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_DB_POSTGRESQL $(DBPG_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_PGSQL_SRCS) -o test_db_pgsql $(LDFLAGS) $(DBPG_LIBS)
 
 db_pgsql_test: test_db_pgsql
 	@if [ -x ./test_db_pgsql ]; then ./test_db_pgsql tests/db; else echo "SKIP: test_db_pgsql is not built (no libpq)"; fi
@@ -719,19 +725,19 @@ db_pgsql_test: test_db_pgsql
 # 0.6.0 ZoneImporter / ZoneExporter (dns_zone_import.c, dns_zone_export.c): the import and export core on SQLite3 (always) and PostgreSQL (when
 # the build has the driver and KARIDNS_TEST_PG names a server; SKIP otherwise).  DB_DRIVERS decides which drivers are compiled in.
 test_zone_import: $(TEST_ZONE_IMPORT_BASE) $(DBLOADER_DRV_SRCS) dns_db_driver.h dns_zone_import.h dns_zone_export.h dns_zone_msg.h
-	$(CC) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_IMPORT_BASE) $(DBLOADER_DRV_SRCS) -o test_zone_import $(LDFLAGS) -lcrypto -lpthread -lm $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_IMPORT_BASE) $(DBLOADER_DRV_SRCS) -o test_zone_import $(LDFLAGS) -lcrypto -lpthread -lm $(DBLOADER_DRV_LIBS)
 
 zone_import_test: test_zone_import
 	./test_zone_import tests/db
 
 test_cidr: $(TEST_CIDR_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_CIDR_SRCS) -o test_cidr $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_CIDR_SRCS) -o test_cidr $(LDFLAGS) -lcrypto
 
 cidr_test: test_cidr
 	./test_cidr
 
 test_tinydns_parser: $(TEST_TINYDNS_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_TINYDNS_SRCS) -o test_tinydns_parser $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TINYDNS_SRCS) -o test_tinydns_parser $(LDFLAGS) -lcrypto
 
 tinydns_test: test_tinydns_parser
 	./test_tinydns_parser
@@ -749,25 +755,25 @@ extended_axfr_test: $(TARGET) $(DAG_TARGET) $(KARICTL_TARGET) karicheck
 	sh tests/run_extended_axfr_test.sh
 
 test_asan_overflow: $(TEST_ASAN_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_ASAN_SRCS) -o test_asan_overflow $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_ASAN_SRCS) -o test_asan_overflow $(LDFLAGS) -lcrypto
 
 asan_test: test_asan_overflow
 	./test_asan_overflow
 
 test_conf_include: $(TEST_CONF_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_CONF_SRCS) -o test_conf_include $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_CONF_SRCS) -o test_conf_include $(LDFLAGS) -lcrypto
 
 include_test: test_conf_include
 	./test_conf_include
 
 test_config_directives: $(TEST_CONFDIR_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_CONFDIR_SRCS) -o test_config_directives $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_CONFDIR_SRCS) -o test_config_directives $(LDFLAGS) -lcrypto
 
 config_directives_test: test_config_directives
 	./test_config_directives
 
 test_dns_diag: $(TEST_DNSDIAG_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_DNSDIAG_SRCS) -o test_dns_diag $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_DNSDIAG_SRCS) -o test_dns_diag $(LDFLAGS)
 
 dns_diag_test: test_dns_diag
 	./test_dns_diag
@@ -775,7 +781,7 @@ dns_diag_test: test_dns_diag
 TEST_MEMADV_SRCS = tests/test_mem_advice.c dns_mem_advice.c $(TEST_SYSLOG_QUIET)
 
 test_mem_advice: $(TEST_MEMADV_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_MEMADV_SRCS) -o test_mem_advice $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_MEMADV_SRCS) -o test_mem_advice $(LDFLAGS)
 
 mem_advice_test: test_mem_advice
 	./test_mem_advice
@@ -784,46 +790,46 @@ mem_advice_test: test_mem_advice
 TEST_SAID_ONCE_SRCS = tests/test_said_once.c
 
 test_said_once: $(TEST_SAID_ONCE_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_SAID_ONCE_SRCS) -o test_said_once $(LDFLAGS) -lpthread
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_SAID_ONCE_SRCS) -o test_said_once $(LDFLAGS) -lpthread
 
 said_once_test: test_said_once
 	./test_said_once
 
 test_said_once-tsan: $(TEST_SAID_ONCE_SRCS)
-	$(CC) $(TSAN_CFLAGS) -I. $(TEST_SAID_ONCE_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
+	$(CC_DEPS) $(TSAN_CFLAGS) -I. $(TEST_SAID_ONCE_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
 
 test_acl_match: $(TEST_ACLM_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_ACLM_SRCS) -o test_acl_match $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_ACLM_SRCS) -o test_acl_match $(LDFLAGS) -lcrypto
 
 acl_match_test: test_acl_match
 	./test_acl_match
 
 test_listen_on: $(TEST_LISTEN_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_LISTEN_SRCS) -o test_listen_on $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_LISTEN_SRCS) -o test_listen_on $(LDFLAGS) -lcrypto
 
 listen_on_test: test_listen_on
 	./test_listen_on
 
 test_xfr_opts: $(TEST_XFROPTS_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_XFROPTS_SRCS) -o test_xfr_opts $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_XFROPTS_SRCS) -o test_xfr_opts $(LDFLAGS) -lcrypto
 
 xfr_opts_test: test_xfr_opts
 	./test_xfr_opts
 
 test_server_stmt: $(TEST_SRVSTMT_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_SRVSTMT_SRCS) -o test_server_stmt $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_SRVSTMT_SRCS) -o test_server_stmt $(LDFLAGS) -lcrypto
 
 server_stmt_test: test_server_stmt
 	./test_server_stmt
 
 test_wire_helpers: $(TEST_WIREHELP_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_WIREHELP_SRCS) -o test_wire_helpers $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_WIREHELP_SRCS) -o test_wire_helpers $(LDFLAGS) -lcrypto
 
 wire_helpers_test: test_wire_helpers
 	./test_wire_helpers
 
 test_zone_image: $(TEST_ZONEIMAGE_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_ZONEIMAGE_SRCS) -o test_zone_image $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_ZONEIMAGE_SRCS) -o test_zone_image $(LDFLAGS) -lcrypto
 
 zone_image_test: test_zone_image
 	./test_zone_image
@@ -831,59 +837,59 @@ zone_image_test: test_zone_image
 # seeds for fuzz_zone_image_validate: the images of tests/zones and of a few hand-made zones (tests/fuzz/generate_zone_image_corpus.c)
 GEN_ZONE_IMAGE_CORPUS_SRCS = tests/fuzz/generate_zone_image_corpus.c dns_zone_image.c dns_config_parser.c dns_diag.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 tests/fuzz/generate_zone_image_corpus: $(GEN_ZONE_IMAGE_CORPUS_SRCS)
-	$(CC) $(CFLAGS) -I. $(GEN_ZONE_IMAGE_CORPUS_SRCS) -o $@ $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(GEN_ZONE_IMAGE_CORPUS_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
 test_zone_parser_paths: $(TEST_ZONEPATHS_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_ZONEPATHS_SRCS) -o test_zone_parser_paths $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_ZONEPATHS_SRCS) -o test_zone_parser_paths $(LDFLAGS) -lcrypto
 
 zone_parser_paths_test: test_zone_parser_paths
 	./test_zone_parser_paths
 
 test_tinydns_paths: $(TEST_TINYPATHS_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_TINYPATHS_SRCS) -o test_tinydns_paths $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TINYPATHS_SRCS) -o test_tinydns_paths $(LDFLAGS) -lcrypto
 
 tinydns_paths_test: test_tinydns_paths
 	./test_tinydns_paths
 
 test_sig0_sign: $(TEST_SIG0_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_SIG0_SRCS) -o test_sig0_sign $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_SIG0_SRCS) -o test_sig0_sign $(LDFLAGS) -lcrypto
 
 sig0_sign_test: test_sig0_sign
 	./test_sig0_sign
 
 test_snapshot_rebuild: $(TEST_SNAPREBUILD_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SNAPREBUILD_SRCS) -o test_snapshot_rebuild $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SNAPREBUILD_SRCS) -o test_snapshot_rebuild $(LDFLAGS) -lcrypto -lpthread -lm
 
 snapshot_rebuild_test: test_snapshot_rebuild
 	./test_snapshot_rebuild
 
 test_dnssec_proofs: $(TEST_DNSSECPROOFS_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSSECPROOFS_SRCS) -o test_dnssec_proofs $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSSECPROOFS_SRCS) -o test_dnssec_proofs $(LDFLAGS) -lcrypto -lpthread -lm
 
 dnssec_proofs_test: test_dnssec_proofs
 	./test_dnssec_proofs
 
 test_query_engine_protocol: $(TEST_QEPROTO_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_QEPROTO_SRCS) -o test_query_engine_protocol $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_QEPROTO_SRCS) -o test_query_engine_protocol $(LDFLAGS) -lcrypto -lpthread -lm
 
 qe_protocol_test: test_query_engine_protocol
 	./test_query_engine_protocol
 
 test_hash_table: $(TEST_HASH_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_HASH_SRCS) -o test_hash_table $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_HASH_SRCS) -o test_hash_table $(LDFLAGS) -lcrypto -lpthread -lm
 
 hash_test: test_hash_table
 	./test_hash_table
 
 test_epoch_rcu: $(TEST_EPOCH_RCU_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_EPOCH_RCU_SRCS) -o test_epoch_rcu $(LDFLAGS) -lpthread
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_EPOCH_RCU_SRCS) -o test_epoch_rcu $(LDFLAGS) -lpthread
 
 epoch_rcu_test: test_epoch_rcu
 	./test_epoch_rcu
 
 # R-25: the RCU unit test is also run under ThreadSanitizer (tests/run_rcu_tsan_test.sh)
 test_epoch_rcu-tsan: $(TEST_EPOCH_RCU_SRCS)
-	$(CC) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_EPOCH_RCU_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_EPOCH_RCU_SRCS) -o $@ $(TSAN_LDFLAGS) -lpthread
 
 # The unit tests that tests/run_rcu_tsan_units_test.sh runs under ThreadSanitizer, for one parallel make
 # (the test builds them with -j: one cc per binary, about 100 s one after the other on the build host)
@@ -893,173 +899,173 @@ tsan-test-bins: $(TSAN_TEST_BINS)
 
 TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat_core.c tools/dnstap_decode.c $(TEST_SYSLOG_QUIET)
 test_tapstat: $(TEST_TAPSTAT_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS)
 
 tapstat_test: test_tapstat
 	./test_tapstat
 
 test_dnstap_engine: $(TEST_DNSTAP_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSTAP_SRCS) -o test_dnstap_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSTAP_SRCS) -o test_dnstap_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 dnstap_test: test_dnstap_engine
 	./test_dnstap_engine
 
 test_edns_ecs_engine: $(TEST_EDNS_ECS_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_EDNS_ECS_SRCS) -o test_edns_ecs_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_EDNS_ECS_SRCS) -o test_edns_ecs_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 edns_ecs_test: test_edns_ecs_engine
 	./test_edns_ecs_engine
 
 test_rfc_vectors: $(TEST_RFC_VECTORS_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_RFC_VECTORS_SRCS) -o test_rfc_vectors $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_RFC_VECTORS_SRCS) -o test_rfc_vectors $(LDFLAGS) -lcrypto -lpthread -lm
 
 rfc_vectors_test: test_rfc_vectors
 	./test_rfc_vectors
 
 test_dynamic_update_engine: $(TEST_DYN_UPDATE_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DYN_UPDATE_SRCS) -o test_dynamic_update_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DYN_UPDATE_SRCS) -o test_dynamic_update_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 dynamic_update_test: test_dynamic_update_engine
 	./test_dynamic_update_engine
 
 test_axfr_ixfr_engine: $(TEST_AXFR_IXFR_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_AXFR_IXFR_SRCS) -o test_axfr_ixfr_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_AXFR_IXFR_SRCS) -o test_axfr_ixfr_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 axfr_ixfr_test: test_axfr_ixfr_engine
 	./test_axfr_ixfr_engine
 
 test_rrl_engine: $(TEST_RRL_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_RRL_SRCS) -o test_rrl_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_RRL_SRCS) -o test_rrl_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 rrl_test: test_rrl_engine
 	./test_rrl_engine
 
 test_query_engine_expanded: $(TEST_QUERY_EXP_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_QUERY_EXP_SRCS) -o test_query_engine_expanded $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_QUERY_EXP_SRCS) -o test_query_engine_expanded $(LDFLAGS) -lcrypto -lpthread -lm
 
 query_expanded_test: test_query_engine_expanded
 	./test_query_engine_expanded
 
 test_response_cache: $(RESPONSE_CACHE_TEST_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(RESPONSE_CACHE_TEST_SRCS) -o test_response_cache $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(RESPONSE_CACHE_TEST_SRCS) -o test_response_cache $(LDFLAGS) -lcrypto -lpthread -lm
 
 response_cache_test: test_response_cache
 	./test_response_cache
 
 test_vulnerability_fixes: $(VULN_TEST_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(VULN_TEST_SRCS) -o test_vulnerability_fixes $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(VULN_TEST_SRCS) -o test_vulnerability_fixes $(LDFLAGS) -lcrypto -lpthread -lm
 
 vulnerability_test: test_vulnerability_fixes
 	./test_vulnerability_fixes
 
 test_catalog_zone_engine: $(TEST_CATALOG_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_CATALOG_SRCS) -o test_catalog_zone_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_CATALOG_SRCS) -o test_catalog_zone_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 catalog_zone_test: test_catalog_zone_engine
 	./test_catalog_zone_engine
 
 test_snapshot_sandbox_engine: $(TEST_SANDBOX_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SANDBOX_SRCS) -o test_snapshot_sandbox_engine $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SANDBOX_SRCS) -o test_snapshot_sandbox_engine $(LDFLAGS) -lcrypto -lpthread -lm
 
 snapshot_sandbox_test: test_snapshot_sandbox_engine
 	./test_snapshot_sandbox_engine
 
 test_dag_tools: $(TEST_DAG_TOOLS_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DAG_TOOLS_SRCS) -o test_dag_tools $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DAG_TOOLS_SRCS) -o test_dag_tools $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
 
 dag_tools_test: test_dag_tools
 	./test_dag_tools
 
 test_dag_format: $(TEST_DAGFORMAT_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DAGFORMAT_SRCS) -o test_dag_format $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DAGFORMAT_SRCS) -o test_dag_format $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
 
 dag_format_test: test_dag_format
 	./test_dag_format
 
 test_dag_iter: $(TEST_DAG_ITER_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DAG_ITER_SRCS) -o test_dag_iter $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DAG_ITER_SRCS) -o test_dag_iter $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
 
 dag_iter_test: test_dag_iter
 	./test_dag_iter
 
 test_dnsqps: $(TEST_DNSQPS_SRCS)
-	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSQPS_SRCS) -o test_dnsqps $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
+	$(CC_DEPS) $(CFLAGS) $(DQ_XDP_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSQPS_SRCS) -o test_dnsqps $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
 
 dnsqps_test: test_dnsqps
 	./test_dnsqps
 
 test_coverage_sweep: $(TEST_COV_SWEEP_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_SRCS) -o test_coverage_sweep $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_SRCS) -o test_coverage_sweep $(LDFLAGS) -lcrypto -lpthread -lm
 
 coverage_sweep_test: test_coverage_sweep
 	./test_coverage_sweep
 
 test_coverage_sweep_dag: $(TEST_COV_SWEEP_DAG_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_DAG_SRCS) -o test_coverage_sweep_dag $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_DAG_SRCS) -o test_coverage_sweep_dag $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
 
 coverage_sweep_dag_test: test_coverage_sweep_dag
 	./test_coverage_sweep_dag
 
 test_coverage_sweep_net: $(TEST_COV_SWEEP_NET_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_NET_SRCS) -o test_coverage_sweep_net $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_NET_SRCS) -o test_coverage_sweep_net $(LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
 
 coverage_sweep_net_test: test_coverage_sweep_net
 	./test_coverage_sweep_net
 
 test_coverage_sweep_tools: $(TEST_COV_SWEEP_TOOLS_SRCS) tools/karicheck.c tools/karictl.c
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_TOOLS_SRCS) -o test_coverage_sweep_tools $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_TOOLS_SRCS) -o test_coverage_sweep_tools $(LDFLAGS) -lcrypto -lpthread -lm
 
 # the same with the code log, for tests/run_karicheck_codes_test.sh
 test_coverage_sweep_tools-codelog: $(TEST_COV_SWEEP_TOOLS_SRCS) tools/karicheck.c tools/karictl.c
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -DKARIDNS_DIAG_CODELOG -I. $(TEST_COV_SWEEP_TOOLS_SRCS) -o test_coverage_sweep_tools-codelog $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -DKARIDNS_DIAG_CODELOG -I. $(TEST_COV_SWEEP_TOOLS_SRCS) -o test_coverage_sweep_tools-codelog $(LDFLAGS) -lcrypto -lpthread -lm
 
 coverage_sweep_tools_test: test_coverage_sweep_tools
 	./test_coverage_sweep_tools
 
 test_dag_reassembly: $(TEST_DAGREASM_SRCS)
-	$(CC) $(CFLAGS) -I. $(TEST_DAGREASM_SRCS) -o test_dag_reassembly $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_DAGREASM_SRCS) -o test_dag_reassembly $(LDFLAGS)
 
 dag_reassembly_test: test_dag_reassembly
 	./test_dag_reassembly
 
 test_server_core: $(TEST_SERVER_CORE_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SERVER_CORE_SRCS) -o test_server_core $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_SERVER_CORE_SRCS) -o test_server_core $(LDFLAGS) -lcrypto -lpthread -lm
 
 server_core_test: test_server_core
 	./test_server_core
 
 test_fi_parsers: $(TEST_FI_PARSERS_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_PARSERS_SRCS) -o test_fi_parsers $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_PARSERS_SRCS) -o test_fi_parsers $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto
 
 fi_parsers_test: test_fi_parsers
 	./test_fi_parsers
 
 test_fi_wire: $(TEST_FI_WIRE_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_WIRE_SRCS) -o test_fi_wire $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_WIRE_SRCS) -o test_fi_wire $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto
 
 fi_wire_test: test_fi_wire
 	./test_fi_wire
 
 test_fi_snapshot: $(TEST_FI_SNAPSHOT_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_SNAPSHOT_SRCS) -o test_fi_snapshot $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_SNAPSHOT_SRCS) -o test_fi_snapshot $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto -lpthread -lm
 
 fi_snapshot_test: test_fi_snapshot
 	./test_fi_snapshot
 
 test_fi_xfr: $(TEST_FI_XFR_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_XFR_SRCS) -o test_fi_xfr $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_XFR_SRCS) -o test_fi_xfr $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto -lpthread -lm
 
 fi_xfr_test: test_fi_xfr
 	./test_fi_xfr
 
 test_fi_misc: $(TEST_FI_MISC_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_MISC_SRCS) -o test_fi_misc $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_MISC_SRCS) -o test_fi_misc $(LDFLAGS) $(FI_WRAP_LDFLAGS) -lcrypto -lpthread -lm
 
 fi_misc_test: test_fi_misc
 	./test_fi_misc
 
 test_fi_dag: $(TEST_FI_DAG_SRCS)
-	$(CC) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_DAG_SRCS) -o test_fi_dag $(LDFLAGS) $(FI_WRAP_LDFLAGS) $(FI_WRAP_SSL_LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_FI_DAG_SRCS) -o test_fi_dag $(LDFLAGS) $(FI_WRAP_LDFLAGS) $(FI_WRAP_SSL_LDFLAGS) -lssl -lcrypto -lpthread -lm -lz $(IDN_LDFLAGS)
 
 fi_dag_test: test_fi_dag
 	./test_fi_dag
@@ -1096,9 +1102,9 @@ UT_ASAN_LDFLAGS = -fsanitize=address,undefined -pthread -lm $(BREW_LDFLAGS) $(DA
 # compiling each binary from source rebuilt ~18 files per binary.
 .SUFFIXES: .uta.o .utn.o .c
 .c.uta.o:
-	$(CC) $(UT_ASAN_CFLAGS) $(DBSQ_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. -c $< -o $@
+	$(CC) $(UT_ASAN_CFLAGS) $(DBSQ_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(DEPFLAGS) -c $< -o $@
 .c.utn.o:
-	$(CC) $(UT_ASAN_CFLAGS) -I. -c $< -o $@
+	$(CC) $(UT_ASAN_CFLAGS) -I. $(DEPFLAGS) -c $< -o $@
 # test sources that #include a tool's .c file
 tests/test_dag_format.uta.o tests/test_dag_iter.uta.o tests/test_coverage_sweep_dag.uta.o tests/test_coverage_sweep_net.uta.o: tools/dag.c
 tests/test_coverage_sweep_tools.uta.o: tools/karicheck.c tools/karictl.c
@@ -1139,9 +1145,9 @@ test_zone_text-asan: $(TEST_ZONE_TEXT_SRCS:.c=.uta.o)
 
 # the importer test uses the PostgreSQL client library of the driver it is built with (DB_DRIVERS), so its objects carry the driver flags
 tests/test_zone_import.uta.o: tests/test_zone_import.c dns_zone_import.h dns_zone_export.h dns_db_driver.h
-	$(CC) $(UT_ASAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. -c tests/test_zone_import.c -o $@
+	$(CC) $(UT_ASAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(DEPFLAGS) -c tests/test_zone_import.c -o $@
 dns_db_pgsql.uta.o: dns_db_pgsql.c dns_db_driver.h
-	$(CC) $(UT_ASAN_CFLAGS) -DKARIDNS_DB_POSTGRESQL $(DBPG_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. -c dns_db_pgsql.c -o $@
+	$(CC) $(UT_ASAN_CFLAGS) -DKARIDNS_DB_POSTGRESQL $(DBPG_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(DEPFLAGS) -c dns_db_pgsql.c -o $@
 
 test_zone_import-asan: $(TEST_ZONE_IMPORT_BASE:.c=.uta.o) $(DBLOADER_DRV_SRCS:.c=.uta.o)
 	$(CC) $(TEST_ZONE_IMPORT_BASE:.c=.uta.o) $(DBLOADER_DRV_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto -lpthread -lm $(DBLOADER_DRV_LIBS)
@@ -1154,7 +1160,7 @@ test_plugin_msg-asan: $(TEST_PLUGIN_MSG_SRCS:.c=.uta.o)
 
 # B10: the PostgreSQL driver test includes the driver source, so one object; without libpq a stub that reports SKIP
 tests/test_db_pgsql.uta.o: tests/test_db_pgsql.c dns_db_pgsql.c dns_db_driver.h
-	$(CC) $(UT_ASAN_CFLAGS) -DKARIDNS_DB_POSTGRESQL $(DBPG_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. -c tests/test_db_pgsql.c -o $@
+	$(CC) $(UT_ASAN_CFLAGS) -DKARIDNS_DB_POSTGRESQL $(DBPG_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(DEPFLAGS) -c tests/test_db_pgsql.c -o $@
 
 test_db_pgsql-asan: tests/test_db_pgsql.c dns_db_pgsql.c dns_db_driver.h
 	@if [ -z "$(DBPG_HAVE)" ]; then printf '#!/bin/sh\necho "SKIP: libpq is not installed (test_db_pgsql-asan)"\n' > $@; chmod +x $@; exit 0; fi; \
@@ -1272,7 +1278,7 @@ test_dag_iter-asan: $(TEST_DAG_ITER_SRCS:.c=.uta.o)
 	$(CC) $(TEST_DAG_ITER_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lssl -lcrypto   -lz $(IDN_LDFLAGS)
 
 test_dnsqps-asan: $(TEST_DNSQPS_SRCS)
-	$(CC) $(UT_ASAN_CFLAGS) $(DQ_XDP_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSQPS_SRCS) -o $@ $(UT_ASAN_LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
+	$(CC_DEPS) $(UT_ASAN_CFLAGS) $(DQ_XDP_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DNSQPS_SRCS) -o $@ $(UT_ASAN_LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
 
 test_dag_format-asan: $(TEST_DAGFORMAT_SRCS:.c=.uta.o)
 	$(CC) $(TEST_DAGFORMAT_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lssl -lcrypto   -lz $(IDN_LDFLAGS)
@@ -1423,151 +1429,151 @@ COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_dag_iter_classify
 
 $(COV_FUZZ_DIR)/fuzz_dns_wire: $(FUZZ_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_dns_server_core: $(FUZZ_CORE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CORE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CORE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_query_engine: $(FUZZ_QUERY_ENGINE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_QUERY_ENGINE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_QUERY_ENGINE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_zone_image_validate: $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_xfr_packet: $(FUZZ_XFR_PACKET_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_XFR_PACKET_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_XFR_PACKET_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_db_stream: $(FUZZ_DB_STREAM_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_STREAM_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_STREAM_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_db_image_frames: $(FUZZ_DB_IMAGE_FRAMES_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_IMAGE_FRAMES_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_IMAGE_FRAMES_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_pdns_content: $(FUZZ_PDNS_CONTENT_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_PDNS_CONTENT_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_PDNS_CONTENT_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_nsec3_rebuild: $(FUZZ_NSEC3_REBUILD_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_NSEC3_REBUILD_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_NSEC3_REBUILD_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_alias_response: $(FUZZ_ALIAS_RESPONSE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ALIAS_RESPONSE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ALIAS_RESPONSE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_forward_response: $(FUZZ_FORWARD_RESPONSE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_FORWARD_RESPONSE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_FORWARD_RESPONSE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_db_logline: $(FUZZ_DB_LOGLINE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_LOGLINE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_LOGLINE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_plugin_msg: $(FUZZ_PLUGIN_MSG_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_PLUGIN_MSG_SRCS) $(COV_FUZZ_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_PLUGIN_MSG_SRCS) $(COV_FUZZ_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_db_checkline: $(FUZZ_DB_CHECKLINE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_CHECKLINE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DB_CHECKLINE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_pdns_metadata: $(FUZZ_PDNS_METADATA_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_PDNS_METADATA_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_PDNS_METADATA_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_dynamic_update: $(FUZZ_DYNAMIC_UPDATE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DYNAMIC_UPDATE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DYNAMIC_UPDATE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_zone_parser: $(FUZZ_ZONE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_zone_image: $(FUZZ_ZONE_IMAGE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_IMAGE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_IMAGE_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_xfr_state: $(FUZZ_XFR_STATE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_XFR_STATE_SRCS) $(COV_FUZZ_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_XFR_STATE_SRCS) $(COV_FUZZ_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_ipc_frame: $(FUZZ_IPC_FRAME_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_IPC_FRAME_SRCS) $(COV_FUZZ_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_IPC_FRAME_SRCS) $(COV_FUZZ_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_json_escape: $(FUZZ_JSON_ESCAPE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_JSON_ESCAPE_SRCS) $(COV_FUZZ_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_JSON_ESCAPE_SRCS) $(COV_FUZZ_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_zone_changes: $(FUZZ_ZONE_CHANGES_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_CHANGES_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_CHANGES_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lpthread -lm
 
 $(COV_FUZZ_DIR)/fuzz_zone_text: $(FUZZ_ZONE_TEXT_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_TEXT_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_ZONE_TEXT_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_conf_parser: $(FUZZ_CONF_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CONF_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CONF_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_tsig_sign: $(FUZZ_TSIG_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_TSIG_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_TSIG_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_dag_response: $(FUZZ_DAG_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_tsig_verify: $(FUZZ_TSIG_VERIFY_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_TSIG_VERIFY_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_TSIG_VERIFY_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_dag_iter_classify: $(FUZZ_DAG_ITER_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_ITER_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_ITER_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_hash: $(FUZZ_DAG_HASH_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_HASH_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_HASH_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_chunked_http: $(FUZZ_DAG_CHUNKED_HTTP_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_CHUNKED_HTTP_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_CHUNKED_HTTP_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_rdata_yaml: $(FUZZ_DAG_RDATA_YAML_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_RDATA_YAML_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_RDATA_YAML_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_axfr_stream: $(FUZZ_DAG_AXFR_STREAM_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_AXFR_STREAM_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_AXFR_STREAM_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_cli_args: $(FUZZ_DAG_CLI_ARGS_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_CLI_ARGS_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_CLI_ARGS_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_batch_file: $(FUZZ_DAG_BATCH_FILE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_BATCH_FILE_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_BATCH_FILE_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_replay_pcap_reader: $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_replay_diff: $(FUZZ_DAG_REPLAY_DIFF_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_REPLAY_DIFF_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_REPLAY_DIFF_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_dag_tcp_reassembly: $(FUZZ_DAG_TCP_REASSEMBLY_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_TCP_REASSEMBLY_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_DAG_TCP_REASSEMBLY_SRCS) $(COV_FUZZ_LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 coverage-fuzz-build: $(COV_FUZZ_BINS)
 
@@ -1687,10 +1693,10 @@ coverage:
 	$(MAKE) coverage-suite-check
 
 bench_serialize: tests/bench_serialize.c dns_wire.o dns_utils.o dns_zone_parser.o dns_tinydns_parser.o dns_config_parser.o dns_diag.o dns_cidr.o dns_tsig_acl.o
-	$(CC) $(CFLAGS) tests/bench_serialize.c dns_wire.o dns_utils.o dns_zone_parser.o dns_tinydns_parser.o dns_config_parser.o dns_diag.o dns_cidr.o dns_tsig_acl.o -o bench_serialize $(LDFLAGS) -lssl -lcrypto -lz
+	$(CC_DEPS) $(CFLAGS) tests/bench_serialize.c dns_wire.o dns_utils.o dns_zone_parser.o dns_tinydns_parser.o dns_config_parser.o dns_diag.o dns_cidr.o dns_tsig_acl.o -o bench_serialize $(LDFLAGS) -lssl -lcrypto -lz
 
 bench_rrl: tests/bench_rrl.c dns_rrl.o dns_config_parser.o dns_diag.o dns_zone_parser.o dns_tinydns_parser.o dns_wire.o dns_utils.o dns_cidr.o dns_tsig_acl.o
-	$(CC) $(CFLAGS) tests/bench_rrl.c dns_rrl.o dns_config_parser.o dns_diag.o dns_zone_parser.o dns_tinydns_parser.o dns_wire.o dns_utils.o dns_cidr.o dns_tsig_acl.o -o bench_rrl $(LDFLAGS) -lssl -lcrypto -lz
+	$(CC_DEPS) $(CFLAGS) tests/bench_rrl.c dns_rrl.o dns_config_parser.o dns_diag.o dns_zone_parser.o dns_tinydns_parser.o dns_wire.o dns_utils.o dns_cidr.o dns_tsig_acl.o -o bench_rrl $(LDFLAGS) -lssl -lcrypto -lz
 
 # --- Installation (0.7, docs/building.md "Installing") ----------------------------------------------------------------------------------
 # The one list of what is installed where: the package scripts (packaging/) stage through these targets with DESTDIR and take their file
@@ -1873,6 +1879,8 @@ clean: clean-fuzz coverage-clean
 	rm -f $(UT_ASAN_BINS)
 	rm -f *.uta.o *.utn.o tests/*.uta.o tests/*.utn.o tools/*.uta.o tools/*.utn.o
 	rm -f tests/fi/kari_fi_preload.so
+	@# the header dependencies of the objects and programs (DEPFLAGS, CC_DEPS)
+	rm -f *.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d
 
 # clean and the files ./configure wrote (docs/building.md)
 distclean: clean
@@ -1886,7 +1894,7 @@ run: $(TARGET)
 FUZZ_OBJ_CFLAGS = -O1 -g -fsanitize=fuzzer-no-link,address,undefined -fPIE -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED $(VERSION_DEF)
 .SUFFIXES: .fz.o .c
 .c.fz.o:
-	$(CC) $(FUZZ_OBJ_CFLAGS) -c $< -o $@
+	$(CC) $(FUZZ_OBJ_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 fuzz: $(FUZZ_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_TARGET) $(FUZZ_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
@@ -2046,7 +2054,7 @@ $(ASAN_TARGET): $(ASAN_OBJS)
 
 .SUFFIXES: .asan.o .c
 .c.asan.o:
-	$(CC) $(ASAN_CFLAGS) -c $< -o $@
+	$(CC) $(ASAN_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 TSAN_TARGET = karidns-tsan
 TSAN_CFLAGS = -O1 -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -g -fsanitize=thread -fPIE $(VERSION_DEF)
@@ -2060,7 +2068,7 @@ $(TSAN_TARGET): $(TSAN_OBJS)
 
 .SUFFIXES: .tsan.o .c
 .c.tsan.o:
-	$(CC) $(TSAN_CFLAGS) -c $< -o $@
+	$(CC) $(TSAN_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # D1a: karidns with the TEST-ONLY control command `evict <zone> [view]` (the state of an evicted DB zone: in the directory, no data in memory),
 # on the ASan/UBSan flags.  For tests/run_db_park_test.sh; never installed, and the command does not exist in any other build (the
@@ -2076,43 +2084,38 @@ $(EVICT_TARGET): $(EVICT_OBJS)
 
 .SUFFIXES: .ev.o .c
 .c.ev.o:
-	$(CC) $(EVICT_CFLAGS) -c $< -o $@
-
-# X-34: the suffix rules for the sanitizer, unit-test and fuzz objects (.asan.o, .tsan.o, .uta.o, .utn.o, .fz.o)
-# have no header dependencies, so a header change relinked stale objects. Each of these objects depends on every
-# project header: coarse (a header change rebuilds them all) but the same with BSD make and GNU make.
-PROJECT_HDRS = dns_alias.h dns_axfr_ixfr.h dns_db_driver.h dns_db_ingest.h dns_db_recon.h dns_db_store.h dns_park.h dns_mem_advice.h dns_db_install.h dns_db_stream.h dns_pdns_reader.h dns_presigned.h dns_zone_rows.h dns_zone_text.h dns_zone_changes.h dns_zone_render.h dns_zone_import.h dns_zone_export.h dns_zone_msg.h tests/db/zone2sql.h tests/db/zrows_feed.h tests/db/xfr_mocks.h tests/db/pdns_roundtrip.h tests/db/pdns_confcheck.h dns_catalog_zone.h dns_cidr.h dns_config_parser.h dns_dnstap.h dns_dynamic_update.h dns_edns_ecs.h dns_epoch_rcu.h dns_priv_sandbox.h dns_query_engine.h dns_rrl.h dns_server_internal.h dns_siphash.h dns_snapshot_rcu.h dns_tsig_acl.h dns_utils.h dns_wire.h dns_zone_parser.h dns_zone_lint.h dns_db_checkproto.h dns_diag.h dns_diag_codes.h tests/fi/kari_fi.h tests/sweep_watchdog.h tools/dag_axfr_client.h tools/dag_batch.h tools/dag_edns_client.h tools/dag_http.h tools/dag_internal.h tools/dag_iter.h tools/dag_output_yaml.h tools/dag_pcap_l4.h tools/dag_replay.h tools/dag_roothints.h tools/dag_tcp_reassembly.h tools/dag_tls.h tools/dag_trace.h tools/dag_trace_common.h tools/dag_transport.h tools/dag_tsig_client.h tools/dnstap_decode.h tools/tapstat_core.h tools/karidns_tool_linkage.h  dns_zone_image.h
-$(ASAN_OBJS) $(TSAN_OBJS) $(EVICT_OBJS): $(PROJECT_HDRS)
-$(TEST_TAPSTAT_SRCS:.c=.uta.o) $(TEST_ASAN_SRCS:.c=.utn.o) $(TEST_DNSDIAG_SRCS:.c=.utn.o) $(TEST_AXFR_IXFR_SRCS:.c=.uta.o) $(TEST_CATALOG_SRCS:.c=.uta.o) $(TEST_CIDR_SRCS:.c=.uta.o) $(TEST_CONFDIR_SRCS:.c=.utn.o) $(TEST_CONF_SRCS:.c=.utn.o) $(TEST_COV_SWEEP_DAG_SRCS:.c=.uta.o) $(TEST_COV_SWEEP_NET_SRCS:.c=.uta.o) $(TEST_COV_SWEEP_SRCS:.c=.uta.o) $(TEST_COV_SWEEP_TOOLS_SRCS:.c=.uta.o) $(TEST_DAGFORMAT_SRCS:.c=.uta.o) $(TEST_DAGREASM_SRCS:.c=.utn.o) $(TEST_DAG_ITER_SRCS:.c=.uta.o) $(TEST_DAG_TOOLS_SRCS:.c=.uta.o) $(TEST_DNSSECPROOFS_SRCS:.c=.uta.o) $(TEST_DNSTAP_SRCS:.c=.uta.o) $(TEST_DYN_UPDATE_SRCS:.c=.uta.o) $(TEST_EDNS_ECS_SRCS:.c=.uta.o) $(TEST_EPOCH_RCU_SRCS:.c=.uta.o) $(TEST_HASH_SRCS:.c=.uta.o) $(TEST_QEPROTO_SRCS:.c=.uta.o) $(TEST_QUERY_EXP_SRCS:.c=.uta.o) $(TEST_RFC_VECTORS_SRCS:.c=.uta.o) $(TEST_RRL_SRCS:.c=.uta.o) $(TEST_SANDBOX_SRCS:.c=.uta.o) $(TEST_SERVER_CORE_SRCS:.c=.uta.o) $(TEST_SIG0_SRCS:.c=.utn.o) $(TEST_SNAPREBUILD_SRCS:.c=.uta.o) $(TEST_TINYDNS_SRCS:.c=.utn.o) $(TEST_TINYPATHS_SRCS:.c=.utn.o) $(TEST_WIREHELP_SRCS:.c=.utn.o) $(TEST_ZONEIMAGE_SRCS:.c=.utn.o) $(TEST_ZONEPATHS_SRCS:.c=.utn.o) $(TEST_DBSTREAM_SRCS:.c=.uta.o) : $(PROJECT_HDRS)
-$(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(FUZZ_CONF_SRCS:.c=.fz.o) $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o) $(FUZZ_ZONE_TEXT_SRCS:.c=.fz.o) $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o) $(FUZZ_CORE_SRCS:.c=.fz.o) $(FUZZ_DAG_AXFR_STREAM_SRCS:.c=.fz.o) $(FUZZ_DAG_BATCH_FILE_SRCS:.c=.fz.o) $(FUZZ_DAG_CHUNKED_HTTP_SRCS:.c=.fz.o) $(FUZZ_DAG_CLI_ARGS_SRCS:.c=.fz.o) $(FUZZ_DAG_HASH_SRCS:.c=.fz.o) $(FUZZ_DAG_ITER_SRCS:.c=.fz.o) $(FUZZ_DAG_RDATA_YAML_SRCS:.c=.fz.o) $(FUZZ_DAG_REPLAY_DIFF_SRCS:.c=.fz.o) $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS:.c=.fz.o) $(FUZZ_DAG_SRCS:.c=.fz.o) $(FUZZ_DAG_TCP_REASSEMBLY_SRCS:.c=.fz.o) $(FUZZ_DYNAMIC_UPDATE_SRCS:.c=.fz.o) $(FUZZ_QUERY_ENGINE_SRCS:.c=.fz.o) $(FUZZ_SRCS:.c=.fz.o) $(FUZZ_TSIG_SRCS:.c=.fz.o) $(FUZZ_TSIG_VERIFY_SRCS:.c=.fz.o) $(FUZZ_XFR_PACKET_SRCS:.c=.fz.o) $(FUZZ_ZONE_SRCS:.c=.fz.o) $(FUZZ_ZONE_IMAGE_SRCS:.c=.fz.o) $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS:.c=.fz.o) $(FUZZ_DB_STREAM_SRCS:.c=.fz.o) $(FUZZ_XFR_STATE_SRCS:.c=.fz.o) $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o) $(FUZZ_DB_CHECKLINE_SRCS:.c=.fz.o) : $(PROJECT_HDRS)
+	$(CC) $(EVICT_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # --- ASan版ツール群 ---
 KARICHECK_ASAN_SRCS = tools/karicheck.c dns_config_parser.c dns_diag.c dns_zone_parser.c dns_tinydns_parser.c dns_wire.c dns_utils.c dns_cidr.c dns_tsig_acl.c dns_zone_lint.c dns_db_checkproto.c dns_mem_advice.c
 karicheck-asan: $(KARICHECK_ASAN_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(KARICHECK_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICHECK_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
 DAG_ASAN_SRCS = tools/dag.c $(DAG_MOD_SRCS) dns_wire.c dns_utils.c dns_zone_parser.c dns_cidr.c
 dag-asan: $(DAG_ASAN_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(DAG_ASAN_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(DAG_ASAN_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 dnsqps-asan: $(DNSQPS_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(BREW_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(BREW_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
 
 dnsqps-tsan: $(DNSQPS_SRCS)
-	$(CC) $(TSAN_CFLAGS) $(BREW_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm $(DQ_XDP_LIBS)
+	$(CC_DEPS) $(TSAN_CFLAGS) $(BREW_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm $(DQ_XDP_LIBS)
 
 KARICTL_ASAN_SRCS = tools/karictl.c dns_mem_advice.c
 karictl-asan: $(KARICTL_ASAN_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(KARICTL_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
+	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICTL_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
 TAPSTAT_ASAN_SRCS = $(TAPSTAT_SRCS)
 karidns-tapstat-asan: $(TAPSTAT_ASAN_SRCS)
-	$(CC) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ -fsanitize=address,undefined
+	$(CC_DEPS) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ -fsanitize=address,undefined
 
 .PHONY: tools-asan
 tools-asan: karicheck-asan dag-asan karictl-asan karidns-tapstat-asan dnsqps-asan
 
 # review Makefile [19]: targets that are no files (aliases, test runners, coverage steps)
 .PHONY: acl_match_test mem_advice_test said_once_test asan_test axfr_ixfr_test bind_ecs_subnet_test catalog_zone_test cidr_test config_directives_test coverage coverage-build coverage-clean coverage-fuzz coverage-fuzz-build coverage-fuzz-run coverage-report coverage-run coverage-shard-merge coverage-merge-shards coverage-suite-check coverage-suite-check-shards print-cov-bin-objs coverage_sweep_dag_test coverage_sweep_net_test coverage_sweep_test coverage_sweep_tools_test dag_format_test dag_iter_test dag_reassembly_test dag_tools_test db_fetch_test db_registry_test db_stream_test db_supervisor_test plugin_msg_test dns_diag_test dnssec_proofs_test dnstap_test dynamic_update_test edns_ecs_test epoch_rcu_test evict extended_axfr_test fi_dag_test fi_misc_test fi_parsers_test fi_snapshot_test fi_wire_test fi_xfr_test fuzz_all fuzz_conf fuzz_dag_all fuzz_dag_axfr_stream fuzz_dag_batch_file fuzz_dag_chunked_http fuzz_dag_cli_args fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_rdata_yaml fuzz_dag_replay_diff fuzz_dag_replay_pcap_reader fuzz_dag_tcp_reassembly fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_test fuzz_zone hash_test include_test karicheck_matrix_test listen_on_test park_test park_worker_test pdns_reader_test presigned_test qe_protocol_test query_expanded_test rfc_vectors_test rrl_test server_core_test server_stmt_test sig0_sign_test snapshot_rebuild_test snapshot_sandbox_test sweep-tests test test-all tinydns_location_test tinydns_paths_test tinydns_test tinydns_timestamp_test unit-test-bins unit-tests unit-tests-asan unit-tests-portable unit-tests-portable-asan vulnerability_test wire_helpers_test xfr_opts_test zone_dir_test zone_image_test zone_import_test zone_parser_paths_test zone_text_test tapstat_test karidns-tapstat-asan
-# review Makefile [2]: the test objects of the DB / ACL tests were missing, so they survived a header edit
-$(TEST_PRESIGNED_SRCS:.c=.uta.o) $(TEST_PDNS_READER_SRCS:.c=.uta.o) $(TEST_DB_SUPERVISOR_SRCS:.c=.uta.o) $(TEST_DB_SQLITE3_SRCS:.c=.uta.o) $(TEST_DB_REGISTRY_SRCS:.c=.uta.o) $(TEST_ACLM_SRCS:.c=.utn.o) $(TEST_LISTEN_SRCS:.c=.utn.o) : $(PROJECT_HDRS)
+
+# The header dependencies of the objects and programs (DEPFLAGS, CC_DEPS above).  Read last: the first rule of a .d file must not become the
+# default target.  Only the .d files that exist (the first build has none and needs none).
+DEP_FILES != ls *.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d $(COV_FUZZ_DIR)/*.d 2>/dev/null || true
+-include $(DEP_FILES)
