@@ -109,11 +109,14 @@ static void check_image(zone_arena_t *a, const char *apex) {
     if (!img) {
         /* every record serializes (drop_unencodable ran) and the builder is indexed, so the one reason left is a zone that
          * validate_zone_pdns_types() refuses on purpose (two CNAMEs on a name: BIND refuses them too, DNS_R_SINGLETON; ALIAS / LUA
-         * rules; NSEC3 iterations).  Such a zone is not published and that is correct; anything else is a bug. */
+         * rules; NSEC3 iterations), or one with a text record whose RDATA breaks the structure of its type (validate_zone_rdata(),
+         * 0.7 #338: a CDS digest of the wrong size for SHA-256, ...: the parser takes the text, the zone is refused at publish, as
+         * "\#", a tinydns ':' line and the wire refuse the same octets).  Such a zone is not published and that is correct;
+         * anything else is a bug. */
         parse_error_t pe;
         char why[400];
         memset(&pe, 0, sizeof(pe));
-        if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) == 0) fail();
+        if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) == 0 && validate_zone_rdata(a, &pe, why, sizeof(why)) == 0) fail();
         return;
     }
     if (img->n_rrs > 0) {
