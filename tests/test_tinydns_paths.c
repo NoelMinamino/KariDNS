@@ -357,6 +357,19 @@ static void test_structure_rules_agree(void) {
         { 64, "1 . alpn=h2", true },                 { 64, "1 . alpn=h2 mandatory=alpn", true },  { 64, "0 alias.example.com.", true },
         { 64, "1 . no-default-alpn", false },        { 64, "1 . mandatory=port alpn=h2", false }, { 64, "1 . key65000=abc", true },
         { 65, "1 . port=443 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1", true },
+        /* RFC 9460 Appendix D.3 (Figures 11-16): the failure cases are refused */
+        { 64, "1 foo.example.com. key123=abc key123=def", false }, { 64, "1 foo.example.com. mandatory", false },
+        { 64, "1 foo.example.com. alpn", false },      { 64, "1 foo.example.com. port", false },
+        { 64, "1 foo.example.com. ipv4hint", false },  { 64, "1 foo.example.com. ipv6hint", false },
+        { 64, "1 foo.example.com. no-default-alpn=abc", false }, { 64, "1 foo.example.com. mandatory=key123", false },
+        { 64, "1 foo.example.com. mandatory=mandatory", false },
+        { 64, "1 foo.example.com. mandatory=key123,key123 key123=abc", false },
+        /* and the presentation forms of D.1 / D.2 are taken */
+        { 65, "0 foo.example.com.", true },            { 64, "16 foo.example.com. port=53", true },
+        { 64, "1 foo.example.com. key667=hello", true }, { 64, "1 foo.example.com. key667=\"hello\\210qoo\"", true },
+        { 64, "1 foo.example.com. ipv6hint=\"2001:db8::1,2001:db8::53:1\"", true },
+        { 64, "1 example.com. ipv6hint=\"2001:db8:122:344::192.0.2.33\"", true },
+        { 64, "16 foo.example.org. alpn=h2,h3-19 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1", true },
         { 260, "10 0 0 .", true },                   { 260, "10 0 1 192.0.2.1", true },           { 260, "10 1 3 relay.example.com.", true },
         { 66, "CDS 1 5359 target.example.com.", true },
         { 58, "a.example.com. b.example.com.", true },
@@ -411,6 +424,16 @@ static void test_structure_rules_agree(void) {
         { 64, "00010000020000", false }, { 64, "0001000000000200030001000302 6832", false },
         { 64, "000100fde80003616263", true }, { 65, "00010000050003010203", true },
         { 65, "000100000000020001000100030268320003000201bb", true },
+        /* RFC 9460 Appendix D.1, D.2 (Figures 2-10): the wire forms of the RFC's own examples are taken */
+        { 65, "0000 03666f6f076578616d706c6503636f6d00", true },
+        { 64, "000100", true },
+        { 64, "0010 03666f6f076578616d706c6503636f6d00 000300020035", true },
+        { 64, "0001 03666f6f076578616d706c6503636f6d00 029b000568656c6c6f", true },
+        { 64, "0001 03666f6f076578616d706c6503636f6d00 029b000968656c6c6fd2716f6f", true },
+        { 64, "0001 03666f6f076578616d706c6503636f6d00 00060020 20010db8000000000000000000000001 20010db8000000000000000000530001", true },
+        { 64, "0001 076578616d706c6503636f6d00 00060010 20010db8012203440000 0000c0000221", true },
+        { 64, "0010 03666f6f076578616d706c65036f726700 000000040001 0004 000100090268320568332d3139 00040004c0000201", true },
+        { 64, "0010 03666f6f076578616d706c65036f726700 0001000c 08665c6f6f2c626172 026832", true },
         /* AMTRELAY (RFC 8777 4.2): an IPv4 relay of 3 octets, type 0 with a relay, a compressed name; type 9 is taken */
         { 260, "0a01c00002", false }, { 260, "0a00c0", false }, { 260, "0a03c00c", false }, { 260, "0a090102", true },
         /* DSYNC (RFC 9859 2.1): octets after the target, a cut target; TALINK: one name */
