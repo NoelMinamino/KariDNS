@@ -2296,6 +2296,15 @@ PROCESS_RECORD:
             }
             return -1;
         }
+    } else if (rec->type_code == 13) { // HINFO: CPU and OS (RFC 1035 3.3.2); a third string was dropped without a word
+        if (rec->rdata_count != 2) {
+            if (ctx && ctx->err_out) {
+                ctx->err_out->error_message = "HINFO requires exactly 2 parameters (RFC 1035 3.3.2)";
+                ctx->err_out->error_offset = rec->type - buf;
+                ctx->err_out->token_length = strlen(rec->type);
+            }
+            return -1;
+        }
     } else if (rec->type_code == 19) { // X25
         if (rec->rdata_count != 1) {
             if (ctx && ctx->err_out) {
@@ -3056,6 +3065,48 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
   free(ba);
   free(bb);
   return rc;
+}
+
+bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dns_rdata_fault_t *kind, const char **why) {
+  *kind = DNS_RDF_OK;
+  *why = NULL;
+  if (!r->name || r->generic_data) return false;     /* (RDATA octets were checked where they came in: "\#", tinydns ':', the wire) */
+  if (dns_rdata_structure_check(r->type_code, (const uint8_t *)"", 0, NULL) == DNS_RDF_OK) return false;   /* a type without rules */
+  /* (the text form of A, AAAA, NID, ... is written at its size, and that of a TXT as one string at least: the hot types of big zones) */
+  if (dns_rdata_fixed_len(r->type_code) || r->type_code == 16) return false;
+  long n = dns_record_canonical_rdata(r, buf, cap);
+  if (n < 0) return false;                           /* unencodable: zone_arena_drop_unencodable() says so */
+  *kind = dns_rdata_structure_check(r->type_code, buf, (size_t)n, why);
+  return *kind != DNS_RDF_OK;
+}
+
+int validate_zone_rdata(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap) {
+  if (!arena || !arena->records || arena->count == 0) return 0;
+  uint8_t *buf = malloc(65535);
+  if (!buf) {
+    snprintf(detail, detail_cap, "out of memory checking the RDATA");
+    goto fail;
+  }
+  for (size_t i = 0; i < arena->count; i++) {
+    const dns_record_t *r = &arena->records[i];
+    dns_rdata_fault_t kind;
+    const char *why;
+    if (zone_record_rdata_fault(r, buf, 65535, &kind, &why)) {
+      snprintf(detail, detail_cap, "record '%.300s' type %s: %s", r->name, r->type ? r->type : "?", why);
+      free(buf);
+      goto fail;
+    }
+  }
+  free(buf);
+  return 0;
+fail:
+  if (err) {
+    err->error_message = detail;
+    err->error_offset = 0;
+    err->token_length = 0;
+    err->file_path = NULL;
+  }
+  return -1;
 }
 
 int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap) {

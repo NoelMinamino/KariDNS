@@ -1917,6 +1917,30 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             }
         }
 
+        /* The structure of the RDATA (dns_rdata_structure_check(), through validate_zone_rdata()'s record level): the server does not
+         * publish a zone that breaks it, so each is an error.  A DS / CDS digest of a SHA-1, SHA-256 or SHA-384 type, an SSHFP
+         * fingerprint, a CAA tag and the digest of an apex ZONEMD of the SIMPLE scheme are reported by their own checks
+         * (check_ds_digest_type(), the SSHFP and CAA checks below, verify_zonemd()) and not twice here. */
+        {
+            uint8_t sbuf[65535];
+            dns_rdata_fault_t kind;
+            const char *why;
+            const dns_record_t *sr = &arena->records[i];
+            if (zone_record_rdata_fault(sr, sbuf, sizeof(sbuf), &kind, &why)) {
+                long sn = dns_record_canonical_rdata(sr, sbuf, sizeof(sbuf));
+                bool apex = domain_names_match_ci(sr->name, domain);
+                bool covered = kind == DNS_RDF_SSHFP_FP || kind == DNS_RDF_CAA_TAG ||
+                               (kind == DNS_RDF_DS_DIGEST && sn >= 5 && (sbuf[3] == 1 || sbuf[3] == 2 || sbuf[3] == 4)) ||
+                               (kind == DNS_RDF_ZONEMD_DIGEST && apex && sn >= 6 && sbuf[4] == 1 && (sbuf[5] == 1 || sbuf[5] == 2));
+                dns_diag_code_t code = kind == DNS_RDF_TLSA_DATA ? DC_ZONE_TLSA_DATA_LENGTH
+                                     : kind == DNS_RDF_DS_DIGEST ? DC_ZONE_DS_DIGEST_LENGTH
+                                     : kind == DNS_RDF_ZONEMD_DIGEST ? DC_ZONE_ZONEMD_DIGEST_LENGTH
+                                     : DC_ZONE_SYNTAX;     /* (the others: the zone parser refuses their text forms already) */
+                if (!covered)
+                    kc_error(t, code, "%s record '%s': %s; the server does not load this zone\n", sr->type ? sr->type : "?", sr->name, why);
+            }
+        }
+
         /* LP (107): RFC 6742 2.4.1.2, the FQDN "MUST NOT have the same value as the owner name".  A rule on the zone data;
          * the RFC gives a server that receives such an LP nothing to do (and section 3.1 leaves a server that does not know
          * the type to RFC 3597), so the server keeps it as it is and only this check reports it.  The FQDN is in the text

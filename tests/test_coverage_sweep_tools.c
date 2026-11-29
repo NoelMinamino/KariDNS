@@ -83,7 +83,7 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "$LOCATION-TAG office 10.0.0.0/8\n$LOCATION office\nx IN A 192.0.2.3\n$LOCATION nosuchtag\ny IN A 192.0.2.4\n",
     HDR("a.test.") "$ECS-SUBNET-TAG eu 198.51.100.0/24\n$ECS-SUBNET eu\ne IN A 192.0.2.5\n$ECS-SUBNET missing\nf IN A 192.0.2.6\n",
     HDR("a.test.") "svc IN SVCB 1 target.a.test alpn=h2\nhttps IN HTTPS 1 other.test alpn=h3\nsvc2 IN SVCB 0 alias.test.\n",
-    HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578\ngpos IN GPOS 1 2\nx25 IN X25 \\# 0\nisdn IN ISDN \"1\" \"2\" \"3\"\n",
+    HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578\ngpos IN GPOS 1 2\nisdn IN ISDN \"1\" \"2\" \"3\"\n",
     HDR("a.test.") "sub IN NS ns.sub.a.test.\nsub IN NS ns.other.test.\nsub2 IN NS ns.sub2.a.test.\nns.sub2 IN A 192.0.2.9\n"
                    "ns.other.test. IN A 192.0.2.10\nsub3 IN NS ns.sub3.a.test.\nns.sub3 IN AAAA not:an:ip\n",
     "$ORIGIN a.test.\n$TTL 300\n@ IN SOA mn.a.test. h.a.test. 1 2 3 4 5\n@ IN NS ns1.a.test.\nns1 IN A 192.0.2.1\nmn IN CNAME ns1.a.test.\n",

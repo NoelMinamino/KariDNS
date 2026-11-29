@@ -278,6 +278,7 @@ X (ZONE_SSHFP_FINGERPRINT_LENGTH, "zone.sshfp.fingerprint-length", 'E', "the fin
 X (ZONE_SOA_MNAME_CNAME, "zone.soa.mname-cname", 'W', "the SOA MNAME points to a CNAME")
 X (ZONE_META_TYPE, "zone.meta-type", 'E', "a meta-type appears as a standalone RRset")
 X (ZONE_DSYNC_TYPE_UNKNOWN, "zone.dsync.type-unknown", 'W', "a DSYNC record names an unknown RR type")
+X (ZONE_TLSA_DATA_LENGTH, "zone.tlsa.data-length", 'E', "the data of a TLSA or SMIMEA record does not have the size of its matching type (RFC 6698 section 2.1.3)")
 X (ZONE_LP_FQDN_OWNER, "zone.lp.fqdn-owner", 'W', "the FQDN of an LP record is its owner name (RFC 6742 section 2.4.1.2)")
 X (ZONE_RECORD_WIRE, "zone.record.wire", 'E', "a record cannot be serialized to wire format")
 X (ZONE_SOA_MISSING, "zone.soa.missing", 'E', "the zone has no SOA record at the apex")

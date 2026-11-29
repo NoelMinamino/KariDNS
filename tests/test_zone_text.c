@@ -664,7 +664,7 @@ static const char k_tdns[] =
     ":gen.t.test:65280:\\001\\002\\072colon:300:400000000000000a:ab\n"
     "Ssrv.t.test:192.0.2.9:sip.t.test:5060:1:10:300\n"
     "Nnaptr.t.test:100:10:s:SIP+D2U:!^.*$!sip\\072x!:.:300\n"
-    "_ssh.t.test:1:1:123456789abcdef0:300\n";
+    "_ssh.t.test:1:1:123456789abcdef0123456789abcdef012345678:300\n";
 
 static void test_tinydns(void) {
     printf("tinydns data file\n");
@@ -739,7 +739,7 @@ static void test_tinydns(void) {
     /* a zone of the BIND parser written as a data file: TXT strings that are not what the data file makes of the text, and the other
      * types, are generic lines; what cannot be written is refused */
     const char *in = "$ORIGIN t.test.\n$TTL 300\n@ SOA ns1 h 1 2 3 4 5\n@ NS ns1\nns1 A 192.0.2.1\nt TXT \"a\" \"b\"\nu TXT \"\"\nv TXT \"x\"\n"
-         "s SRV 1 2 5060 ns1\nm MX 10 ns1\nn NAPTR 1 2 \"s\" \"x\" \"\" ns1\nss SSHFP 1 1 aabb\nh HINFO \"a\" \"b c\"\n"
+         "s SRV 1 2 5060 ns1\nm MX 10 ns1\nn NAPTR 1 2 \"s\" \"x\" \"\" ns1\nss SSHFP 1 1 123456789abcdef0123456789abcdef012345678\nh HINFO \"a\" \"b c\"\n"
          "w TXT \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
          "x A \\# 4 c0000201\nl 7 AAAA 2001:db8::1\n";
     CHECK_MSG(parse_bind(in, &a, err, sizeof(err)), "%s", err);

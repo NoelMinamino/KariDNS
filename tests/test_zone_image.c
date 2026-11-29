@@ -1489,7 +1489,7 @@ static void m3_validate_ex(void) {
             "Zss.test:ns1.in.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300::in\n"
             "Zss.test:ns1.ex.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300::ex\n"
             "Zss.test:ns1.all.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300:\n"
-            "&ss.test::ns1.ss.test:300\n+ns1.ss.test:192.0.2.1:300\n'tx.ss.test:x:300\n";
+            "&ss.test::ns1.ss.test:300\n+ns1.ss.test:192.0.2.1:300\n'tx.ss.test:xxxxxxxxxxxxxxxxx\\000:300\n";   /* (19 octets, a root name at octet 18: the shape of an RRSIG once its type is changed below) */
         zone_image_t *s = m3_image_of(SET, "ss.test.", true, false);
         CHECK(s != NULL);
         if (s) {
@@ -2015,7 +2015,7 @@ static void run_tinydns(void) {
         "^ptr.tiny.test:target.tiny.test:600\n"
         "Calias.tiny.test:www.tiny.test:1200\n"
         "Zcustom.tiny.test:ns1.custom.tiny.test:admin.custom.tiny.test:2026090201:7200:3600:1209600:300:600\n"
-        ":ssh.tiny.test:44:\\002\\001\\001\\012\\023\\045:3600\n"
+        ":ssh.tiny.test:44:\\002\\011\\001\\012\\023\\045:3600\n"   /* (fingerprint type 9: any size; 1 would need 20 octets, RFC 4255 3.1.3) */
         "&sub.tiny.test:192.0.2.61:ns.sub.tiny.test:259200\n";
     zone_t z;
     if (!load_zone(&z, DATA, "tiny.test.", NULL, true)) { CHECK(!"tinydns data loads"); return; }
@@ -2345,14 +2345,14 @@ static void run_empty_rdata_wire(void) {
     g_label = "empty RDATA";
     static const char *text =
         "$ORIGIN e.test.\n$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
-        "empty IN TYPE65534 \\# 0\nempty IN TYPE65534 \\# 2 0102\nnul IN NULL \\# 0\nx25 IN X25 \\# 0\nlast IN TXT \"z\"\n";
+        "empty IN TYPE65534 \\# 0\nempty IN TYPE65534 \\# 2 0102\nnul IN NULL \\# 0\nlast IN TXT \"z\"\n";
     zone_t a;
     CHECK(load_zone(&a, text, "e.test.", ".", false));
     if (!a.ok) return;
     size_t n_empty = 0;
     for (size_t i = 0; i < a.a.count; i++)
         if (a.a.records[i].generic_data && a.a.records[i].generic_len == 0) n_empty++;
-    CHECK(n_empty == 3);
+    CHECK(n_empty == 2);
 
     /* the secondary: every RR written to the wire and read back the way AXFR-in does it */
     zone_arena_t b;
@@ -2384,7 +2384,7 @@ static void run_empty_rdata_wire(void) {
         CHECK(serialize_dns_record(wire2, sizeof(wire2), &off2, &rec, NULL, NULL, 0xFFFFFFFFu) == 0 && off2 == off &&
               memcmp(wire, wire2, off) == 0);
     }
-    CHECK(n_empty_b == 3);
+    CHECK(n_empty_b == 2);
     CHECK(zone_arena_drop_unencodable(&b, silent_report, NULL) == 0);       /* nothing is dropped any more */
     CHECK(b.count == a.a.count);
     /* an IXFR diff sees empty == empty and empty != a one-record-different RDATA */
@@ -2403,7 +2403,7 @@ static void run_empty_rdata_wire(void) {
             uint16_t ty = zone_image_rr_type(img, k);
             if ((ty == 65534 || ty == 10 || ty == 19) && zone_image_rr_rdlen(img, k) == 0) raw_empty++;
         }
-        CHECK(raw_empty == 3);
+        CHECK(raw_empty == 2);
         zone_arena_t c;
         zone_arena_init(&c);
         CHECK(zone_image_thaw(img, &c) == 0 && c.count == b.count);

@@ -1807,6 +1807,24 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   tinydns data file (`:name:type:rdata`): `:x.example:1:\001` (an A of one octet) is an error at that line. tinydns itself
   stores any octets there; KariDNS used to serve such RDATA as it was. Zero-length RDATA is legal for a type
   without a defined format (`TYPE65534 \# 0`) and is transferred (AXFR/IXFR) and served like any other record.
+- **The structure of the RDATA (0.7).** One rule holds for a record in its text form, as `\#`, as a tinydns `:` line, in a
+  transfer (AXFR/IXFR in), in an UPDATE and in a database zone; a zone file or a database zone that breaks it is not
+  loaded (the version in service stays), a transfer is rejected, an UPDATE gets FORMERR:
+  A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035 §3.4.1, RFC 3596 §2.2, RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1);
+  a DS, CDS, TA or DLV digest of type 1 (SHA-1) is 20 octets, of type 2 (SHA-256) 32 and of type 4 (SHA-384) 48 (RFC 4034 §5.1.4, RFC 4509 §2, RFC 6605 §5);
+  an SSHFP fingerprint of type 1 is 20 octets and of type 2 32 (RFC 4255 §3.1.3, RFC 6594 §5);
+  TLSA and SMIMEA data of matching type 1 (SHA-256) is 32 octets and of type 2 (SHA-512) 64 (RFC 6698 §2.1.3, RFC 8162 §2);
+  a ZONEMD digest is at least 12 octets, and with the SIMPLE scheme 48 for SHA384 and 64 for SHA512 (RFC 8976 §2.2.3, §2.2.4);
+  a CAA tag is 1 to 255 letters and digits (RFC 8659 §4.1); HINFO is two `<character-string>`s (RFC 1035 §3.3.2), X25 one,
+  ISDN one or two (RFC 1183 §3.1, §3.2), GPOS three (RFC 1712 §3), NINFO, SPF, AVC, RESINFO and WALLET one or more;
+  LOC version 0 is 16 octets (RFC 1876 §2); WKS, KEY, CERT, URI and CSYNC have their fixed fields (RFC 1035 §3.4.2,
+  RFC 2535 §3.1, RFC 4398 §2, RFC 7553 §4.5, RFC 7477 §2.1.1); the names in RRSIG and NSEC are not compressed (RFC 4034 §3.1.7,
+  §4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDNSKEY and DS have their RFC 4034 / RFC 5155 layout (before 0.7 a
+  transfer kept such a record as octets).
+  A digest type, fingerprint type, matching type, hash algorithm or LOC version that is not listed takes any size, and an
+  unknown type any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well (`ds_43.c`, `sshfp_44.c`, `caa_257.c`);
+  it does not check the TLSA / SMIMEA hash sizes, which KariDNS does. `karicheck zone` reports each (`zone.ds.digest-length`, `zone.sshfp.fingerprint-length`,
+  `zone.caa.tag-syntax`, `zone.zonemd.digest-length`, `zone.tlsa.data-length`; a text form the parser refuses is `zone.syntax`).
 - **`\# <length> <hex>`** (RFC 3597 §5): the hex digits may be split over any number of tokens, for every type, as far as the
   limit of a record line allows (512 fields; a line with more is a zone file error, use `( )` and fewer, longer tokens).
   The tokens are the RDATA octets whatever the type's own text form is, so the same record with 3 tokens or with 100 is

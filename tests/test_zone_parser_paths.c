@@ -148,6 +148,7 @@ static const char *const OK_LINES[] = {
     "IN RKEY 0 3 5 AQIDBAUG",
 };
 static const char *const PARSE_FAIL_LINES[] = {
+    "IN HINFO \"one\"", "IN HINFO \"a\" \"b\" \"c\"",   /* RFC 1035 3.3.2: CPU and OS (0.7; a third string was dropped) */
     "IN A 256.1.1.1",
     "IN A 1.2.3",
     "IN A 1.2.3.4.5",
@@ -190,7 +191,6 @@ static const char *const SERIALIZE_FAIL_LINES[] = {
     "IN TXT",
     "IN CAA 300 issue \"x\"",
     "IN CAA 0 \"x\"",
-    "IN HINFO \"one\"",
     "IN LOC 95 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m",
     "IN LOC garbage",
     "IN NSEC3PARAM 1 0 70000 -",
@@ -837,7 +837,6 @@ static void test_rfc3597_generic_form(void) {
         { "IN HINFO \\# 4 0161 0162", "01610162" },
         { "IN NULL \\# 0", "" },
         { "IN TYPE65534 \\# 0", "" },
-        { "IN X25 \\# 0", "" },
         { "IN RP \\# 2 0000", "0000" },
     };
     for (size_t i = 0; i < N(ok); i++) {
@@ -875,6 +874,10 @@ static void test_rfc3597_generic_form(void) {
         { "IN NID \\# 8 00144fffff20ee64",  "wrong length for this fixed-size" },
         { "IN L64 \\# 8 20010db811401000",  "wrong length for this fixed-size" },
         /* D15-2: RDATA that is not valid for a known type is refused (RFC 3597 5), not served as raw octets */
+        /* 0.7: the structure of the RDATA (dns_rdata_structure_check()) */
+        { "IN X25 \\# 0",                    "X25 RDATA must be one" },             /* RFC 1183 3.1: the PSDN address */
+        { "IN DS \\# 6 000108010aaa",        "DS digest does not have the size" },  /* RFC 4034 5.1.4: SHA-1 is 20 octets */
+        { "IN CAA \\# 4 00000178",           "CAA tag is empty" },                  /* RFC 8659 4.1 */
         { "IN PTR \\# 0",                    "not terminated" },
         { "IN CNAME \\# 0",                  "not terminated" },
         { "IN DNAME \\# 0",                  "not terminated" },
@@ -887,9 +890,9 @@ static void test_rfc3597_generic_form(void) {
         { "IN SOA \\# 5 036E733100",         "not terminated" },
         { "IN SOA \\# 11 036E73310004686F737400", "not valid for this record type" },   /* names, no timers */
         { "IN RP \\# 1 00",                  "not terminated" },
-        { "IN TXT \\# 2 0361",               "not valid for this record type" },       /* string longer than the RDATA */
+        { "IN TXT \\# 2 0361",               "runs past the end of the RDATA" },       /* string longer than the RDATA */
         { "IN NAPTR \\# 9 00010001000000C000", "compressed" },                         /* replacement is a pointer */
-        { "IN RRSIG \\# 3 000000",           "shorter than the fixed part" },
+        { "IN RRSIG \\# 3 000000",           "shorter than its fixed fields" },
         { "IN NSEC \\# 0",                   "not terminated" },
     };
     for (size_t i = 0; i < N(bad); i++) {
