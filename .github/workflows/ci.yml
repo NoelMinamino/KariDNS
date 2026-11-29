@@ -67,16 +67,14 @@ jobs:
         run: echo "v=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"   # the runner sets ImageVersion in the environment only; the env context does not have it
 
       # the .deb files of the packages below, so that an Ubuntu archive outage does not fail the job (apt-install.sh installs from here when the package
-      # lists cannot be fetched; flake row 109).  Key: runner image + package list; a hit from another image still serves what apt-get update accepts
+      # lists cannot be fetched; flake row 109).  Key: package list + runner image (the "--" keeps one list from being a prefix of a longer one); a restore-key hit comes from the same package list on another image only (the dpkg dry-run in apt-install.sh rejects .debs that no longer fit)
       - name: apt .deb cache (Linux)
         if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
           path: ~/apt-archives
-          key: apt-${{ matrix.os }}-${{ steps.apt-image.outputs.v }}-libssl-dev-zlib1g-dev-libidn2-dev
-          restore-keys: |
-            apt-${{ matrix.os }}-${{ steps.apt-image.outputs.v }}-
-            apt-${{ matrix.os }}-
+          key: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev--${{ steps.apt-image.outputs.v }}
+          restore-keys: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev--
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -269,16 +267,14 @@ jobs:
         run: echo "v=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"   # the runner sets ImageVersion in the environment only; the env context does not have it
 
       # the .deb files of the packages below, so that an Ubuntu archive outage does not fail the job (apt-install.sh installs from here when the package
-      # lists cannot be fetched; flake row 109).  Key: runner image + package list; a hit from another image still serves what apt-get update accepts
+      # lists cannot be fetched; flake row 109).  Key: package list + runner image (the "--" keeps one list from being a prefix of a longer one); a restore-key hit comes from the same package list on another image only (the dpkg dry-run in apt-install.sh rejects .debs that no longer fit)
       - name: apt .deb cache (Linux)
         if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
           path: ~/apt-archives
-          key: apt-${{ matrix.os }}-${{ steps.apt-image.outputs.v }}-libssl-dev-zlib1g-dev-libidn2-dev-libxdp-dev-libbpf-dev
-          restore-keys: |
-            apt-${{ matrix.os }}-${{ steps.apt-image.outputs.v }}-
-            apt-${{ matrix.os }}-
+          key: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev-libxdp-dev-libbpf-dev--${{ steps.apt-image.outputs.v }}
+          restore-keys: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev-libxdp-dev-libbpf-dev--
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
