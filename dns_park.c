@@ -6,6 +6,7 @@
  * the indexes.
  */
 #include "dns_park.h"
+#include "dns_spin.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -591,9 +592,10 @@ static bool key_set(park_key_t *k, uint64_t key, bool failed, bool retry, bool f
   return true;
 }
 
-/* (0.7 store S2: the ingest thread and the store threads both produce keys, so the producers take turns: a spin lock held for the copy of one key) */
+/* (0.7 store S2: the ingest thread and the store threads both produce keys, so the producers take turns: a spin lock held for the copy of one key; a waiter backs off to naps,
+ * dns_spin.h, flake row 103) */
 bool park_wake_push_ask(park_wake_ring_t *r, uint64_t key, bool failed, bool retry, bool fetch, uint8_t ask) {
-  while (atomic_exchange_explicit(&r->plock, true, memory_order_acquire)) {}
+  spin_lock(&r->plock);
   uint32_t head = atomic_load_explicit(&r->head, memory_order_relaxed);
   uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
   bool ok = true;
@@ -605,7 +607,7 @@ bool park_wake_push_ask(park_wake_ring_t *r, uint64_t key, bool failed, bool ret
     (void)key_set(&r->k[head % PARK_WAKE_RING], key, failed, retry, fetch, ask);
     atomic_store_explicit(&r->head, head + 1, memory_order_release);
   }
-  atomic_store_explicit(&r->plock, false, memory_order_release);
+  spin_unlock(&r->plock);
   return ok;
 }
 

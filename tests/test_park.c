@@ -1794,6 +1794,82 @@ static void test_lookup_claim_and_workers(void) {
   for (int w = 0; w < 5; w++) park_unregister_worker(w);
 }
 
+/* Flake row 103 (0.7): a producer of a wake ring that finds the producers' lock taken gives its CPU away (dns_spin.h).  It used to spin without bound; with the holder
+ * preempted on a busy host (the CI VM, 4 vCPU, the suite at -j4) the spinners kept the CPU from it for 1 to 3 s, and the ingest thread and the store threads, the producers,
+ * stalled every query that waited for them (names with no zone too).  The lock is held here for WL_HOLD_MS by the test (a holder that does not run): the producer waits that
+ * long, the key is in the ring after it, and the producer's own CPU time over the wait is a small part of it (a spin would use all of it). */
+#define WL_HOLD_MS 300
+#define WL_PRODUCERS 4
+#define WL_KEYS 20000
+static park_wake_ring_t g_wl_ring;
+static _Atomic int g_wl_phase;
+static _Atomic int64_t g_wl_cpu_ns, g_wl_wall_ns;
+static int64_t wl_ns(clockid_t c) {
+  struct timespec ts;
+  clock_gettime(c, &ts);
+  return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+static void *wl_waiter(void *arg) {
+  (void)arg;
+  const int64_t c0 = wl_ns(CLOCK_THREAD_CPUTIME_ID), w0 = wl_ns(CLOCK_MONOTONIC);
+  atomic_store(&g_wl_phase, 1);
+  (void)park_wake_push_key(&g_wl_ring, 42, false, false, false);
+  atomic_store(&g_wl_cpu_ns, wl_ns(CLOCK_THREAD_CPUTIME_ID) - c0);
+  atomic_store(&g_wl_wall_ns, wl_ns(CLOCK_MONOTONIC) - w0);
+  return NULL;
+}
+static void *wl_producer(void *arg) {
+  const uint64_t base = (uint64_t)(intptr_t)arg * WL_KEYS;
+  for (uint64_t i = 0; i < WL_KEYS; i++) (void)park_wake_push_key(&g_wl_ring, base + i + 1, false, false, false);
+  return NULL;
+}
+static uint8_t g_wl_seen[WL_PRODUCERS * WL_KEYS + 1];
+static uint64_t g_wl_got, g_wl_dup;                      /* (the consumer's; read after its join) */
+static void *wl_consumer(void *arg) {
+  (void)arg;
+  park_key_t k;
+  for (;;) {
+    const bool last = atomic_load(&g_wl_phase) == 1;     /* (read before the pops: a key pushed before the phase changed is taken by them) */
+    while (park_wake_pop(&g_wl_ring, &k)) {
+      if (k.key >= 1 && k.key <= (uint64_t)WL_PRODUCERS * WL_KEYS && g_wl_seen[k.key]++) g_wl_dup++;
+      g_wl_got++;
+    }
+    if (last) return NULL;
+  }
+}
+static void test_wake_ring_lock(void) {
+  printf("[a producer of a wake ring waits for a held lock without spinning; producers that take turns lose no key]\n");
+  memset(&g_wl_ring, 0, sizeof(g_wl_ring));
+  atomic_store(&g_wl_ring.plock, true);                  /* (the holder that does not run) */
+  pthread_t th;
+  pthread_create(&th, NULL, wl_waiter, NULL);
+  while (atomic_load(&g_wl_phase) == 0) usleep(1000);
+  usleep(WL_HOLD_MS * 1000);
+  CHECK(atomic_load(&g_wl_ring.head) == 0);             /* (it waited for the lock) */
+  atomic_store_explicit(&g_wl_ring.plock, false, memory_order_release);
+  pthread_join(th, NULL);
+  park_key_t k;
+  CHECK(park_wake_pop(&g_wl_ring, &k) && k.key == 42 && !atomic_load(&g_wl_ring.plock));
+  const int64_t cpu = atomic_load(&g_wl_cpu_ns), wall = atomic_load(&g_wl_wall_ns);
+  printf("  the producer waited %lld ms and used %lld ms of CPU\n", (long long)(wall / 1000000), (long long)(cpu / 1000000));
+  CHECK(wall >= (WL_HOLD_MS - 50) * 1000000ll);
+  CHECK(cpu < WL_HOLD_MS * 1000000ll / 4);               /* (a spin uses about WL_HOLD_MS of CPU) */
+  /* four producers at once, one consumer: every key is taken once or counted as dropped (a full ring) */
+  memset(&g_wl_ring, 0, sizeof(g_wl_ring));
+  pthread_t pr[WL_PRODUCERS];
+  atomic_store(&g_wl_phase, 0);
+  pthread_t co;
+  pthread_create(&co, NULL, wl_consumer, NULL);
+  for (long i = 0; i < WL_PRODUCERS; i++) pthread_create(&pr[i], NULL, wl_producer, (void *)(intptr_t)i);
+  for (int i = 0; i < WL_PRODUCERS; i++) pthread_join(pr[i], NULL);
+  atomic_store(&g_wl_phase, 1);                          /* (the consumer takes what is left, then ends) */
+  pthread_join(co, NULL);
+  const uint64_t got = g_wl_got, dup = g_wl_dup;
+  printf("  %llu keys taken, %llu dropped (a full ring), %llu twice\n", (unsigned long long)got, (unsigned long long)atomic_load(&g_wl_ring.dropped), (unsigned long long)dup);
+  CHECK(dup == 0 && got + atomic_load(&g_wl_ring.dropped) == (uint64_t)WL_PRODUCERS * WL_KEYS);
+  CHECK(!atomic_load(&g_wl_ring.plock));
+}
+
 int main(int argc, char **argv) {
   g_self = argv[0];
   if (argc > 1 && strcmp(argv[1], "parkmem") == 0) return park_mem_child();
@@ -1825,6 +1901,7 @@ int main(int argc, char **argv) {
   test_shed_names();
   test_lookup_pending();
   test_lookup_claim_and_workers();
+  test_wake_ring_lock();
 #ifdef __FreeBSD__
   test_wake_queue();
   test_sleep_protocol();
