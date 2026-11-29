@@ -93,8 +93,8 @@ static const char *const OK_LINES[] = {
     "IN RP mbox.example. txt.example.",
     "IN RT 10 rt.example.",
     "IN RRSIG A 13 2 3600 20300101000000 20200101000000 12345 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
-    "IN SMIMEA 3 1 1 AABBCCDDEEFF00112233445566778899",
-    "IN TLSA 3 1 1 AABBCCDDEEFF00112233445566778899",
+    "IN SMIMEA 3 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899",
+    "IN TLSA 3 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899",
     "IN SSHFP 1 1 AABBCCDDEEFF00112233445566778899AABBCCDD",
     "IN SPF \"v=spf1 -all\"",
     "IN TXT \"text\" \"second\"",
@@ -108,7 +108,7 @@ static const char *const OK_LINES[] = {
     "IN SIG A 13 2 3600 20300101000000 20200101000000 12345 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
     "IN TYPE65280 \\# 4 DEADBEEF",
     "IN A \\# 4 C0000201",
-    "IN TA 12345 13 2 AABBCCDD",
+    "IN TA 12345 13 2 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899",
     "IN EID \\# 2 0102",
     "IN NIMLOC \\# 2 0102",
     "IN DOA 1 2 3 \"text/plain\" AQIDBAUG",
@@ -148,6 +148,7 @@ static const char *const OK_LINES[] = {
     "IN RKEY 0 3 5 AQIDBAUG",
 };
 static const char *const PARSE_FAIL_LINES[] = {
+    "IN HINFO \"one\"", "IN HINFO \"a\" \"b\" \"c\"",   /* RFC 1035 3.3.2: CPU and OS (0.7; a third string was dropped) */
     "IN A 256.1.1.1",
     "IN A 1.2.3",
     "IN A 1.2.3.4.5",
@@ -190,7 +191,6 @@ static const char *const SERIALIZE_FAIL_LINES[] = {
     "IN TXT",
     "IN CAA 300 issue \"x\"",
     "IN CAA 0 \"x\"",
-    "IN HINFO \"one\"",
     "IN LOC 95 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m",
     "IN LOC garbage",
     "IN NSEC3PARAM 1 0 70000 -",
@@ -259,7 +259,7 @@ static const struct { const char *type; const char *rdata_hex; } EXPECTED_WIRE[]
     { "CAA", "0005697373756563612e6578616d706c652e74657374" },
     { "DS", "30390d02aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899" },
     { "HINFO", "025043054c696e7578" }, { "NSEC", "046e657874076578616d706c65000006400000000003" },
-    { "NSEC3PARAM", "0100000a04aabbccdd" }, { "TLSA", "030101aabbccddeeff00112233445566778899" },
+    { "NSEC3PARAM", "0100000a04aabbccdd" }, { "TLSA", "030101aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899" },
     { "EUI48", "00005e00532a" }, { "EUI64", "00005eef1000002a" }, { "APL", "00011802c0a80002208420010db8" }   /* RFC 3123 4.1: trailing zero octets of AFDPART are omitted (192.168.0.0/24 -> c0a8) */,
     { "AMTRELAY", "0a01c0000202" }, { "CSYNC", "000000420003000460000008" },
     { "RRSIG", "00010d0200000e1070dbd8805e0be1003039076578616d706c650099db2cc14cabdc33d6d77da63a2f15f71112584f234e8d1dc428e39e8a4a97e1aa271a555dc90701e17e2a4c4b6f120b7c32d44f4ac02bd894cf2d4be7778a19" },
@@ -837,7 +837,6 @@ static void test_rfc3597_generic_form(void) {
         { "IN HINFO \\# 4 0161 0162", "01610162" },
         { "IN NULL \\# 0", "" },
         { "IN TYPE65534 \\# 0", "" },
-        { "IN X25 \\# 0", "" },
         { "IN RP \\# 2 0000", "0000" },
     };
     for (size_t i = 0; i < N(ok); i++) {
@@ -875,6 +874,10 @@ static void test_rfc3597_generic_form(void) {
         { "IN NID \\# 8 00144fffff20ee64",  "wrong length for this fixed-size" },
         { "IN L64 \\# 8 20010db811401000",  "wrong length for this fixed-size" },
         /* D15-2: RDATA that is not valid for a known type is refused (RFC 3597 5), not served as raw octets */
+        /* 0.7: the structure of the RDATA (dns_rdata_structure_check()) */
+        { "IN X25 \\# 0",                    "X25 RDATA must be one" },             /* RFC 1183 3.1: the PSDN address */
+        { "IN DS \\# 6 000108010aaa",        "DS digest does not have the size" },  /* RFC 4034 5.1.4: SHA-1 is 20 octets */
+        { "IN CAA \\# 4 00000178",           "CAA tag is empty" },                  /* RFC 8659 4.1 */
         { "IN PTR \\# 0",                    "not terminated" },
         { "IN CNAME \\# 0",                  "not terminated" },
         { "IN DNAME \\# 0",                  "not terminated" },
@@ -887,9 +890,9 @@ static void test_rfc3597_generic_form(void) {
         { "IN SOA \\# 5 036E733100",         "not terminated" },
         { "IN SOA \\# 11 036E73310004686F737400", "not valid for this record type" },   /* names, no timers */
         { "IN RP \\# 1 00",                  "not terminated" },
-        { "IN TXT \\# 2 0361",               "not valid for this record type" },       /* string longer than the RDATA */
+        { "IN TXT \\# 2 0361",               "runs past the end of the RDATA" },       /* string longer than the RDATA */
         { "IN NAPTR \\# 9 00010001000000C000", "compressed" },                         /* replacement is a pointer */
-        { "IN RRSIG \\# 3 000000",           "shorter than the fixed part" },
+        { "IN RRSIG \\# 3 000000",           "shorter than its fixed fields" },
         { "IN NSEC \\# 0",                   "not terminated" },
     };
     for (size_t i = 0; i < N(bad); i++) {

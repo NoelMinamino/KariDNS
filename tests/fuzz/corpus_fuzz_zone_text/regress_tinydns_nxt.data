@@ -9,4 +9,4 @@ Cc.fuzz.test:www.fuzz.test:475
 ^ptr.fuzz.test:host.example.:300
 3ip6.fuzz.test:20010db8000000000000000000000001:300
 :gen.fuzz.test:30^.*$!sip\072x!:.:300
-_ssh.fuzz.test:1:1:123456789abcdef0:300
+_ssh.fuzz.test:1:1:123456789abcdef0123456789abcdef012345678:300

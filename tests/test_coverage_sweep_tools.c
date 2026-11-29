@@ -83,7 +83,7 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "$LOCATION-TAG office 10.0.0.0/8\n$LOCATION office\nx IN A 192.0.2.3\n$LOCATION nosuchtag\ny IN A 192.0.2.4\n",
     HDR("a.test.") "$ECS-SUBNET-TAG eu 198.51.100.0/24\n$ECS-SUBNET eu\ne IN A 192.0.2.5\n$ECS-SUBNET missing\nf IN A 192.0.2.6\n",
     HDR("a.test.") "svc IN SVCB 1 target.a.test alpn=h2\nhttps IN HTTPS 1 other.test alpn=h3\nsvc2 IN SVCB 0 alias.test.\n",
-    HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578\ngpos IN GPOS 1 2\nx25 IN X25 \\# 0\nisdn IN ISDN \"1\" \"2\" \"3\"\n",
+    HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578\ngpos IN GPOS 1 2\nisdn IN ISDN \"1\" \"2\" \"3\"\n",
     HDR("a.test.") "sub IN NS ns.sub.a.test.\nsub IN NS ns.other.test.\nsub2 IN NS ns.sub2.a.test.\nns.sub2 IN A 192.0.2.9\n"
                    "ns.other.test. IN A 192.0.2.10\nsub3 IN NS ns.sub3.a.test.\nns.sub3 IN AAAA not:an:ip\n",
     "$ORIGIN a.test.\n$TTL 300\n@ IN SOA mn.a.test. h.a.test. 1 2 3 4 5\n@ IN NS ns1.a.test.\nns1 IN A 192.0.2.1\nmn IN CNAME ns1.a.test.\n",
@@ -92,7 +92,8 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "@ IN DNSKEY 257 3 99 AwEAAQ==\n@ IN DS 1 13 0 00\n@ IN DS 1 13 9 AABB\n@ IN CDS 0 0 0 00\n@ IN CDS 1 13 0 AA\n@ IN RRSIG A 200 2 300 20300101000000 20200101000000 1 a.test. AAAA\n",
     HDR("a.test.") "@ IN ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n"
                    "@ IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n"
-                   "@ IN ZONEMD 2026092501 1 2 AABB\n@ IN ZONEMD 2026092501 2 1 AABB\n",
+                   "@ IN ZONEMD 2026092501 2 1 AABBCCDDEEFF001122334455\n",   /* (scheme 2: not verified; 12 octets, RFC 8976 2.2.4) */
+    HDR("a.test.") "@ IN ZONEMD 2026092501 1 2 AABB\n",   /* (a SHA512 digest of 2 octets: an error of the line since 0.7 #338) */
     HDR("a.test.") "a IN A 192.0.2.1\na IN CNAME b.a.test.\nc IN CNAME c.a.test.\n*.w IN CNAME x.test.\nd IN DNAME e.test.\nf.d IN A 192.0.2.1\n",
     HDR("a.test.") "t IN TXT \"" "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345" "\"\nmx IN MX 10 cname.a.test.\ncname IN CNAME www.a.test.\nsrv IN SRV 1 1 1 cname.a.test.\n",
     HDR("a.test.") "$INCLUDE inc_missing.zone\n",
@@ -111,7 +112,7 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "w IN WKS 192.0.2.1 zzz smtp\n",
     HDR("a.test.") "c IN CSYNC 1 0 A NOSUCHTYPE\n",
     HDR("a.test.") "@ IN ZONEMD 1 1\n",
-    HDR("a.test.") "sub IN ZONEMD 2026092501 1 1 AABB\n",
+    HDR("a.test.") "sub IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n",
     HDR("a.test.") "@ IN DNSKEY 257 3 5 AwEAAQ==\n@ IN CDNSKEY 0 3 0 AA==\n@ IN DNSKEY 256 3 1 AwEAAQ==\n@ IN RRSIG A 3 2 300 20300101000000 20200101000000 1 a.test. AAAA\n",
     HDR("a.test.") "@ IN DS 1 8 1 AABBCCDDEEFF00112233445566778899AABBCCDD\n@ IN CDS 1 5 3 AABB\n",
     HDR("a.test.") "sub IN NS ns.other.test.\nns.other.test. IN A 192.0.2.10\n",

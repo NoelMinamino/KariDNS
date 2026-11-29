@@ -25,4 +25,4 @@ Cc.fuzz.test:www.fuzz.test:300
 :gen.fuzz.test:65280:\001\002\072colon:300:400000000000000a:ab
 Ssrv.fuzz.test:192.0.2.9:sip.fuzz.test:5060:1:10:300
 Nnaptr.fuzz.test:100:10:s:SIP+D2U:!^.*$!sip\072x!:.:300
-_ssh.fuzz.test:1:1:123456789abcdef0:300
+_ssh.fuzz.test:1:1:123456789abcdef0123456789abcdef012345678:300

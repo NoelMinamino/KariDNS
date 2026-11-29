@@ -1151,7 +1151,7 @@ static size_t xfr_put_rr(uint8_t *p, size_t cap, size_t off, const char *owner, 
 /* S5 B-2: an RR of a transfer that cannot be written in wire format (a TXT with no RDATA) is dropped with a warning,
  * the rest of the zone is published. */
 static void test_handle_axfr_event_drops_unencodable(void) {
-    printf("[TEST] AXFR/IXFR: AXFR-in drops an RR that cannot be encoded and applies the rest...\n");
+    printf("[TEST] AXFR/IXFR: AXFR-in with a TXT without RDATA is refused...\n");
 
     zone_db_entry_t entry;
     memset(&entry, 0, sizeof(entry));
@@ -1189,20 +1189,19 @@ static void test_handle_axfr_event_drops_unencodable(void) {
     reset_mock_tcp_stream();
     push_mock_tcp_msg(p1, (uint16_t)off);
     session.query_id = 0x1123; session.query_type = 252;
-    assert(handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0) == 1);
-    assert(entry.serial == 200);
+    /* 0.7: a TXT with no <character-string> is not TXT RDATA (RFC 1035 3.3.14: one or more): the transfer is refused and the zone
+     * stays (it used to be dropped as unencodable and the rest applied; dns_rdata_structure_check()) */
+    assert(handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0) != 1);
+    assert(entry.serial == 100);
     zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
-    assert(cur->heap && cur->image != NULL);
-    assert(cur->image->n_rrs == 2);   /* SOA + www A; the TXT is gone */
-    assert(zone_image_find_name(cur->image, "www.drop.example.") != ZONE_IMAGE_NONE);
-    assert(zone_image_find_name(cur->image, "bad.drop.example.") == ZONE_IMAGE_NONE);
+    assert(cur == &test_zone_slot(&entry, 0)->ver);
     /* a published version holds no builder */
 
     zone_arena_destroy(test_zone_slot(&entry, 0));
     zone_arena_destroy(test_zone_slot(&entry, 1));
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
-    printf("  -> AXFR-in unencodable RR dropped passed.\n");
+    printf("  -> AXFR-in empty TXT refused passed.\n");
 }
 
 /* A fixed-size type (A, AAAA, NID, L32, L64, EUI48, EUI64: dns_rdata_fixed_len(), RFC 1035 3.4.1, RFC 3596 2.2,

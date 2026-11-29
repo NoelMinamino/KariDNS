@@ -272,11 +272,32 @@ static bool zone_line_ok(const char *rdtext, uint16_t type, uint8_t *wire_out, s
             *wire_len = r->generic_len;
         } else {
             long n = dns_record_canonical_rdata(r, wire_out, 65535);
-            assert(n >= 0);
-            *wire_len = (size_t)n;
+            if (n < 0) ok = false;          /* (a record the text form takes but that cannot be written: never published) */
+            else *wire_len = (size_t)n;
         }
     }
     zone_arena_destroy(&a);
+    return ok;
+}
+
+/* the wire decoder's verdict (parse_resource_record(): AXFR / IXFR in, UPDATE) on rd as the RDATA of an RR of the root */
+static bool wire_accepts(uint16_t type, const uint8_t *rd, size_t len) {
+    uint8_t *pkt = malloc(11 + len);
+    assert(pkt);
+    pkt[0] = 0;
+    pkt[1] = (uint8_t)(type >> 8); pkt[2] = (uint8_t)type; pkt[3] = 0; pkt[4] = 1;
+    pkt[5] = pkt[6] = pkt[7] = 0; pkt[8] = 60;
+    pkt[9] = (uint8_t)(len >> 8); pkt[10] = (uint8_t)len;
+    if (len) memcpy(pkt + 11, rd, len);
+    zone_arena_t a;
+    zone_arena_init(&a);
+    dns_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    size_t off = 0;
+    uint16_t t;
+    bool ok = parse_resource_record(pkt, 11 + len, &off, &a, &rec, &t) == 0 && off == 11 + len;
+    zone_arena_destroy(&a);
+    free(pkt);
     return ok;
 }
 
@@ -294,10 +315,106 @@ static bool generic_paths_agree(uint16_t type, const uint8_t *rd, size_t len, bo
     zone_arena_destroy(&a);
     bool zf_ok = zone_line_ok(hx, type, NULL, NULL);
     if (td_ok != zf_ok) fprintf(stderr, "  MISMATCH type %u, %zu octets: tinydns %s, \\# %s\n", (unsigned)type, len, td_ok ? "accepts" : "refuses", zf_ok ? "accepts" : "refuses");
+    /* the wire (an AXFR, an UPDATE): the same verdict for every type without names in its RDATA (a name may be compressed on
+     * the wire, RFC 1035 4.1.4, which the text forms cannot hold; those are compared by test_structure_rules_agree()) */
+    bool wire_ok = wire_accepts(type, rd, len);
+    bool wire_agrees = dns_rdata_name_layout(type) != NULL || wire_ok == td_ok;
+    if (!wire_agrees) fprintf(stderr, "  MISMATCH type %u, %zu octets: tinydns %s, the wire %s\n", (unsigned)type, len, td_ok ? "accepts" : "refuses", wire_ok ? "accepts" : "refuses");
     free(td);
     free(hx);
     *accepted = td_ok;
-    return td_ok == zf_ok;
+    return td_ok == zf_ok && wire_agrees;
+}
+
+/* The structure rules of dns_rdata_structure_check() (DS / CDS digest sizes, SSHFP fingerprints, TLSA / SMIMEA hashes, CAA tags,
+ * HINFO, X25, ISDN, GPOS, LOC, ZONEMD, ...): a record in its text form (published only when validate_zone_rdata() takes it, as
+ * zone_image_freeze() does), the same RDATA as "\#", as a tinydns ':' line and from the wire get one verdict, the one the RFC gives.
+ * An unknown digest type, fingerprint type, matching type or hash algorithm takes any size. */
+static void test_structure_rules_agree(void) {
+    printf("[TEST] tinydns / \\# / text / wire: one verdict on the structure of the RDATA...\n");
+#define H20 "0123456789abcdef0123456789abcdef01234567"
+#define H32 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    static const struct { uint16_t type; const char *text; bool ok; } C[] = {
+        { 43, "1 8 1 " H20, true },          { 43, "1 8 1 " H20 "aa", false },  { 43, "1 8 2 " H20, false },
+        { 43, "1 8 2 " H32, true },          { 43, "1 8 4 " H32, false },       { 43, "1 8 4 " H32 "0123456789abcdef0123456789abcdef", true },
+        { 43, "1 8 99 aa", true },           { 43, "1 8 3 aabb", true },        { 59, "1 8 2 " H20, false }, { 59, "1 8 2 0123456789abcdef0123", false },
+        { 32769, "1 8 1 aabb", false },      { 32768, "1 8 1 " H20, true },
+        { 44, "1 1 " H20, true },            { 44, "1 1 " H32, false },         { 44, "1 2 " H32, true },
+        { 44, "1 2 " H20, false },           { 44, "1 9 aabb", true },
+        { 52, "3 1 1 " H32, true },          { 52, "3 1 1 " H20, false },       { 52, "3 1 2 " H32 H32, true },
+        { 52, "3 1 2 " H32, false },         { 52, "3 1 0 aabb", true },        { 52, "3 1 7 aabb", true },
+        { 53, "3 1 1 aabb", false },         { 53, "3 1 1 " H32, true },
+        { 257, "0 issue \"ca.example\"", true }, { 257, "0 iss-ue \"ca.example\"", false }, { 257, "128 tbs \"x\"", true },
+        { 13, "\"cpu\" \"os\"", true },      { 13, "\"cpu\"", false },          { 13, "\"a\" \"b\" \"c\"", false },
+        { 19, "311061700956", true },        { 20, "\"150862028003217\" \"004\"", true },
+        { 27, "-32.6882 116.8652 10.0", true },
+        { 63, "1 1 1 " H32 "0123456789abcdef0123456789abcdef", true }, { 63, "1 1 1 " H32, false },
+        { 63, "1 1 240 aabbccddeeff00112233445566", true },          { 63, "1 1 240 aabb", false },
+    };
+    uint8_t *v = malloc(65536);
+    assert(v);
+    size_t bad = 0;
+    for (size_t i = 0; i < N(C); i++) {
+        size_t n = 0;
+        /* the zone loader's entry (parse_zone_fast()): a record that breaks a rule is an error of its line (the octets of such
+         * records are compared on the other paths by the octet cases below) */
+        if (!zone_line_ok(C[i].text, C[i].type, v, &n)) {
+            if (C[i].ok) { fprintf(stderr, "  type %u '%s': the zone parser refuses the text\n", (unsigned)C[i].type, C[i].text); bad++; }
+            continue;
+        }
+        if (!C[i].ok) {
+            fprintf(stderr, "  type %u '%s': the zone parser takes a record that the rules refuse\n", (unsigned)C[i].type, C[i].text);
+            bad++;
+            continue;
+        }
+        /* the text record as the server publishes it */
+        zone_arena_t a;
+        zone_arena_init(&a);
+        parse_error_t err;
+        memset(&err, 0, sizeof(err));
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
+        char line[512];
+        snprintf(line, sizeof(line), "x.example.com. 300 IN %s %s\n", dns_type_to_string(C[i].type), C[i].text);
+        char *buf = arena_strdup(&a, line);
+        assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0 && a.count == 1);
+        char why[400];
+        bool text_ok = validate_zone_rdata(&a, &err, why, sizeof(why)) == 0;
+        zone_arena_destroy(&a);
+        bool acc;
+        bool agree = generic_paths_agree(C[i].type, v, n, &acc);
+        bool wire_ok = wire_accepts(C[i].type, v, n);
+        if (!agree || acc != C[i].ok || text_ok != C[i].ok || wire_ok != C[i].ok) {
+            fprintf(stderr, "  type %u '%s': want %s; text %d, tinydns/\\# %d, wire %d\n", (unsigned)C[i].type, C[i].text,
+                    C[i].ok ? "accepted" : "refused", text_ok, acc, wire_ok);
+            bad++;
+        }
+    }
+    /* the octets that the text forms cannot write: a CAA tag of length 0 or past the end, an RRSIG signer and an NSEC next name
+     * compressed (RFC 4034 3.1.7, 4.1.1: MUST NOT), LOC version 0 of 15 octets, an empty X25 */
+    static const struct { uint16_t type; const char *hex; } W[] = {
+        { 257, "0000" }, { 257, "0009697373756561" }, { 46, "000108020000012c00000000000000003039c00c00" },
+        { 47, "c00c000140" }, { 29, "00121616898b0c1e80c4c5bb009896" }, { 19, "" }, { 11, "c0000201" },
+        /* the octets of the refused text cases above: a SHA-1 DS digest of 21 octets, a SHA-256 CDS digest of 10 (the fuzz_zone_image
+         * find), an SSHFP SHA-1 fingerprint of 2, TLSA SHA-256 data of 2, a CAA tag with '-', HINFO with three strings, a ZONEMD
+         * digest of 2 */
+        { 43, "303908010123456789012345678901234567890123456789aa" }, { 59, "303908020123456789abcdef0123" },
+        { 44, "0101aabb" }, { 52, "030101aabb" }, { 257, "00066973732d75656361" }, { 13, "016101620163" },
+        { 63, "000000010101aabb" },
+    };
+    for (size_t i = 0; i < N(W); i++) {
+        size_t n = strlen(W[i].hex) / 2;
+        for (size_t k = 0; k < n; k++) sscanf(W[i].hex + 2 * k, "%2hhx", &v[k]);
+        bool acc;
+        if (!generic_paths_agree(W[i].type, v, n, &acc) || acc || wire_accepts(W[i].type, v, n)) {
+            fprintf(stderr, "  type %u octets %s: not refused by every path\n", (unsigned)W[i].type, W[i].hex);
+            bad++;
+        }
+    }
+    free(v);
+    if (bad) { fprintf(stderr, "%zu cases wrong\n", bad); assert(0); }
+    printf("  -> %zu text cases and %zu octet cases: every path gives the RFC's verdict.\n", N(C), N(W));
+#undef H20
+#undef H32
 }
 
 /* fuzz_zone_text: ":<name>:104:" (NID, empty RDATA) was accepted, written as "NID \# 0", and that text was refused.  Every known type (a valid
@@ -475,6 +592,7 @@ int main(void) {
     test_fqdn_error_paths();
     test_generic_and_unknown();
     test_generic_known_types_agree();
+    test_structure_rules_agree();
     test_mutations();
     printf("=== All tinydns Parser Path Coverage Tests PASSED ===\n");
     return 0;

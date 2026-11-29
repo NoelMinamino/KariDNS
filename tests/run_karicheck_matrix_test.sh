@@ -124,7 +124,7 @@ zone_case naptr_flags 1 "must contain only [A-Za-z0-9] characters" 'n NAPTR 1 1 
 zone_case naptr_both  1 "sets both a regexp and a non-root replacement" 'n NAPTR 1 1 "u" "E2U+sip" "!^.*$!sip:a@b!" x.z.example.'
 zone_case caa_short   1 "CAA record requires 3 fields" 'c CAA 0 issue'
 zone_case caa_flags   1 "CAA flags '300' out of range (0-255)" 'c CAA 300 issue "x"'
-zone_case caa_tag     1 "does not match RFC 8659 syntax" 'c CAA 0 "bad tag!" "x"'
+zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 "bad tag!" "x"'
 zone_case caa_crit    1 "unknown tag 'foo' with the critical flag set" 'c CAA 128 foo "x"'
 zone_case sshfp_short 1 "SSHFP record requires 3 fields" 's SSHFP 1 1'
 zone_case sshfp_alg   1 "SSHFP algorithm '300' out of range (0-255)" 's SSHFP 300 1 AABB'
@@ -156,6 +156,9 @@ zone_case lp_owner    0 "LP record 'l.z.example.': the FQDN is the owner name it
 zone_case lp_owner_abs 0 "LP record 'l.z.example.': the FQDN is the owner name itself" 'l LP 10 L.Z.EXAMPLE.'
 zone_case lp_owner_gen 0 "LP record 'l.z.example.': the FQDN is the owner name itself" 'l LP \# 15 000a 016c 017a 076578616d706c65 00'
 zone_case lp_other    0 "0 error(s), 0 warning(s)" 'l LP 10 l64.z.example.'
+# 0.7: the structure of the RDATA (the server does not load such a zone)
+zone_case tlsa_len    1 "TLSA data does not have the size of its matching type" 't TLSA 3 1 1 AABB'
+zone_case hinfo_three 1 "HINFO requires exactly 2 parameters" 'h HINFO "a" "b" "c"'
 
 # ---- DNSSEC parameter errors -------------------------------------------------------------------------
 zone_case n3p_optout  1 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
@@ -241,7 +244,7 @@ td_case hex3       1 "Invalid IPv6 address in tinydns record" '3www.example.com:
 td_case hex6_info  0 "type '6' generates deprecated PTR" '6www.example.com:20010db8000000000000000000000001:300'
 td_case srv_range  1 "Invalid SRV port in tinydns record (expected 0-65535)" 'Sexample.com:5.srv.example.com:5060:70000:20:300'
 td_case naptr_pref 1 "Invalid NAPTR preference in tinydns record (expected 0-65535)" 'Nexample.com:1:70000:u:E2U+sip:!^.*$!sip\072a@b!:.:300'
-td_case sshfp_gen  1 "SSHFP record requires 3 fields" ':sshfp.example.com:44:\001\001\252\273:300'
+td_case sshfp_gen  1 "SSHFP fingerprint does not have the size of its type" ':sshfp.example.com:44:\001\001\252\273:300'
 td_case lp_owner   0 "LP record 'l.example.com.': the FQDN is the owner name itself" ':l.example.com:107:\000\012\001l\007example\003com\000:300'
 td_case loc_dup    0 "Duplicate location code 'lo'" '%lo:10.0
 %lo:10.1'

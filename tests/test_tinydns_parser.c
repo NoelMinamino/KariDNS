@@ -60,7 +60,7 @@ static void test_basic_records(void) {
         "^ptr.example.com:target.example.com:600\n" // PTR
         "Calias.example.com:www.example.com:1200\n" // CNAME
         "Zcustom.example.com:ns1.custom.example.com:admin.custom.example.com:2026090201:7200:3600:1209600:300:600\n" // Full SOA
-        ":ssh.example.com:44:\\002\\001\\001\\012\\023\\045:3600\n" // Generic RR (SSHFP type 44)
+        ":ssh.example.com:44:\\002\\011\\001\\012\\023\\045:3600\n" // Generic RR (SSHFP type 44; fingerprint type 9: any size)
         "%l1:192.168\n"; // location directive (a code is 1-2 characters: "loc1" is an error since review Z-6)
 
     char buf[4096];
@@ -332,7 +332,7 @@ static void test_strict_fields(void) {
     fp[160] = '\0';
     char text[512];
     snprintf(text, sizeof(text), "+h.example.com:192.0.2.1:300:400000003B9ACA00:i\n3h6.example.com:20010DB8000000000000000000000001:300::in\n"
-                                 "_s.example.com:1:2:%s:300\n", fp);
+                                 "_s.example.com:1:9:%s:300\n", fp);   /* (fingerprint type 9: any size; 1 and 2 have theirs) */
     TEST_ASSERT(tdns_parse_text(text, NULL, &arena) == 3, "valid strict fields");
     for (size_t i = 0; i < arena.count; i++) {
         dns_record_t *r = &arena.records[i];
@@ -701,7 +701,7 @@ static void test_location_directive_and_records(void) {
         ".example.com:192.168.1.1:a:259200::in\n"
         "&sub.example.com:192.168.1.2:ns1.sub:86400::in\n"
         "Zcustom.example.com:ns1.example.com:admin.example.com:1:7200:3600:1209600:300:600::in\n"
-        ":ssh.example.com:44:\\002\\001\\001\\012\\023\\045:3600::in\n";
+        ":ssh.example.com:44:\\002\\011\\001\\012\\023\\045:3600::in\n";
 
     char *buf = strdup(data);
     zone_arena_t arena;

@@ -1785,6 +1785,9 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             }
         }
 
+        /* (the structure of the RDATA, dns_rdata_structure_check(), is a parse error of the record's line since 0.7 #338, with the
+         * code of the rule: zone_text_rdata_check() in the zone parser) */
+
         /* LP (107): RFC 6742 2.4.1.2, the FQDN "MUST NOT have the same value as the owner name".  A rule on the zone data;
          * the RFC gives a server that receives such an LP nothing to do (and section 3.1 leaves a server that does not know
          * the type to RFC 3597), so the server keeps it as it is and only this check reports it.  The FQDN is in the text

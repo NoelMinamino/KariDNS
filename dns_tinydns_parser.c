@@ -1140,6 +1140,20 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                                         "hexadecimal digits)", DC_ZONE_SSHFP_FINGERPRINT_HEX);
                     return false;
                 }
+                {   /* 0.7: the size of a SHA-1 / SHA-256 fingerprint (RFC 4255 3.1.3, RFC 6594 5), the rule of a ':' line, "\#" and the wire
+                     * (dns_rdata_structure_check()); the line used to load and its zone file form was refused */
+                    uint8_t *wire = (uint8_t *)arena_alloc(arena, 2 + flen[3] / 2);
+                    if (!wire) return false;
+                    wire[0] = (uint8_t)alg;
+                    wire[1] = (uint8_t)fptype;
+                    for (size_t k = 0; k < flen[3] / 2; k++)
+                        wire[2 + k] = (uint8_t)((hex_char_to_val(fp_hex[2 * k]) << 4) | hex_char_to_val(fp_hex[2 * k + 1]));
+                    const char *sw = NULL;
+                    if (dns_rdata_structure_check(44, wire, 2 + flen[3] / 2, &sw) != DNS_RDF_OK) {
+                        tinydns_field_error(ctx, buf, f[3], flen[3], sw, DC_ZONE_SSHFP_FINGERPRINT_LENGTH);
+                        return false;
+                    }
+                }
 
                 dns_record_t *sshfp_rec = tinydns_new_record(arena, ctx, line_start, buf, owner,
                                                              "SSHFP", 44, ttl, f[5], flen[5], f[6], flen[6]);

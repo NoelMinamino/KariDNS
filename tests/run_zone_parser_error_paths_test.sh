@@ -137,7 +137,7 @@ check_generic "generic NS with a label that runs past the end" 'x IN NS \# 3 010
 check_generic "generic NS with a compressed name" 'x IN NS \# 2 C00C' 6 "compressed"
 check_generic "generic NS with a trailing octet" 'x IN NS \# 6 036E733100FF' 6 "trailing octets"
 check_generic "generic MX without an exchange" 'x IN MX \# 2 000A' 6 "not terminated"
-check_generic "generic TXT longer than its RDATA" 'x IN TXT \# 2 0361' 6 "not valid for this record type"
+check_generic "generic TXT longer than its RDATA" 'x IN TXT \# 2 0361' 6 "runs past the end of the RDATA"
 
 printf '$ORIGIN example.com.\n$TTL 300\n@ SOA ns host 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nok1 PTR \\# 5 036e733100\nok2 TYPE65534 \\# 0\nok3 MX \\# 7 000a036e733100\n' > "${TMP_ZONE_DIR}/generic_ok.zone"
 run_check_zone "valid generic RDATA of known types and an empty unknown type" "example.com." "${TMP_ZONE_DIR}/generic_ok.zone" 0
