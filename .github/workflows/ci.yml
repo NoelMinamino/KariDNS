@@ -451,7 +451,7 @@ jobs:
             echo "::group::📦 [Setup] perl5, sqlite3, libpq and libidn2"
             # libpq (postgresql17-client) decides the database drivers of the instrumented loader (COV_DB_DRIVERS: sqlite3 and postgresql, config.mk: DBPG_HAVE)
             # libidn2: dag +idnin / +idnout and karidns-zone idn (tests/run_dag_idn_test.sh, tests/run_karidns_zone_idn_test.sh; ./configure --with-idn2=yes)
-            pkg install -y perl5 sqlite3 postgresql17-client libidn2
+            sh .github/scripts/pkg-install.sh perl5 sqlite3 postgresql17-client libidn2
             echo "::endgroup::"
 
             echo "::group::🔨 [Coverage] make coverage-build"
@@ -544,12 +544,12 @@ jobs:
             # Base llvm-cov on FreeBSD 15 aborts in "show"; the llvmNN-lite package
             # provides llvm-covNN / llvm-profdataNN, which the Makefile picks up.
             V=$(cc --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
-            pkg install -y perl5 sqlite3 "llvm${V}-lite"
+            sh .github/scripts/pkg-install.sh perl5 sqlite3 "llvm${V}-lite"
             # the suite runs the karidns-signer tests (tests/run_signer_*.sh): Node.js, BIND tools, signer/node_modules and webadmin/node_modules (run_webadmin_*.sh), or they SKIP (shown as a note in the suite output)
             # curl: tests/run_release_roundtrip_test.sh talks to the karidns-webadmin API with it
             # bind920 (named, with bind-tools and libidn2): the differential checks against BIND (tests/run_bind_differential_test.sh,
             # tests/run_nsec3_owner_query_test.sh); ldns (ldns-signzone): tests/run_karicheck_zonemd_ldns_test.sh
-            pkg install -y node24 npm-node24 bind-tools bind920 ldns curl
+            sh .github/scripts/pkg-install.sh node24 npm-node24 bind-tools bind920 ldns curl
             (cd signer && npm ci --ignore-scripts)
             (cd webadmin && npm ci --ignore-scripts)
             echo "::endgroup::"
@@ -557,7 +557,7 @@ jobs:
             echo "::group::📦 [Setup] PostgreSQL for the PostgreSQL driver tier (test_db_pgsql) and the tests that use it"
             # No service: tests/run_all_suite.sh --pg-clusters starts a cluster per test slot as the user postgres (the package makes it).  libpq: the suite
             # builds the loader with the PostgreSQL driver only when pkg-config finds libpq, which is what the instrumented one has
-            pkg install -y postgresql17-server postgresql17-client
+            sh .github/scripts/pkg-install.sh postgresql17-server postgresql17-client
             export KARIDNS_TEST_PG_USER=postgres
             echo "::endgroup::"
 
@@ -685,7 +685,7 @@ jobs:
             # Base llvm-cov on FreeBSD 15 aborts in "show"; the llvmNN-lite package
             # provides llvm-covNN / llvm-profdataNN, which the Makefile picks up.
             V=$(cc --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
-            pkg install -y perl5 "llvm${V}-lite"
+            sh .github/scripts/pkg-install.sh perl5 "llvm${V}-lite"
             sh tests/coverage_pack.sh unpack cov-bins.tar.zst
             ls coverage_shards
             echo "::endgroup::"
