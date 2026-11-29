@@ -129,10 +129,16 @@ check_fail "A.1 with a second SHA-384 ZONEMD" "$TMP_DIR/a1_dup.zone" \
 out=$("$KARICHECK" zone example. "$TMP_DIR/a1_dup.zone" 2>&1 || true)
 if echo "$out" | grep -q "is VALID"; then fail "A.1 duplicate: a ZONEMD was reported VALID"; fi
 
-# RFC 8976 section 4 step 5d: a SHA-384 digest that is not 48 octets.
+# RFC 8976 section 2.2.3 / 4 step 5d: a SHA-384 digest that is not 48 octets.  Since 0.7 (#338) it is an error of the record's line
+# (the structure of the RDATA, zone.zonemd.digest-length), as for "\#" and the wire: the zone is not loaded.
 sed 's/777f98b8e730044c )/777f98b8 )/' tests/zones/zonemd_a1.zone > "$TMP_DIR/a1_short.zone"
-check_fail "A.1 with a 44-octet SHA-384 digest" "$TMP_DIR/a1_short.zone" \
-    "ZONEMD (Scheme 1, Hash 1) for 'example.': the digest is not 48 octets" "1 error(s), 0 warning(s)"
+echo "[+] A.1 with a 44-octet SHA-384 digest..."
+rc=0
+out=$("$KARICHECK" zone example. "$TMP_DIR/a1_short.zone" 2>&1) || rc=$?
+echo "$out"
+[ "$rc" -eq 1 ] || fail "A.1 short digest: exit status $rc, expected 1"
+echo "$out" | grep -qF "ZONEMD digest does not have the size of its hash algorithm (RFC 8976 2.2.3)" ||
+    fail "A.1 short digest: the error of the line is missing"
 
 # K-02: other errors do not stop the ZONEMD verification.
 { cat tests/zones/zonemd_a1.zone; echo 'example. 86400 IN NS ns3.example.'; } > "$TMP_DIR/a1_err.zone"
