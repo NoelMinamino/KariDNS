@@ -208,6 +208,10 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
+  `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
+  `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.
+
 - **Program and forward zones, review D-L8** (#287): `program-timeout` and `forward-timeout` are 1 to 30000 ms. They took 0 to
   2^31-1 (24 days), so a hung plugin or forwarder could hold an async thread and a reload's reader that long; 0 (which
   meant the default, 2000) and larger values are configuration errors now.
