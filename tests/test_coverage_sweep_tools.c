@@ -649,32 +649,20 @@ static void test_lint_messages(void) {
     lint_zone(&o, "", "", fix_tinydns);
     lint_expect("location /33", &o, "E Location prefix length /33 exceeds /32 for location 'ab' in zone 'a.test.'");
     lint_expect("duplicate location", &o, "W Duplicate location code 'cd' in zone 'a.test.' (lint.zone)");
+    /* the raw lines: their field checks are the parser's (dns_tinydns_parser.c refuses the line with the code of the check:
+     * tests/test_tinydns_parser.c, tests/run_karicheck_codes_test.sh tfix); the zone checks only note the ip6.int PTR of a 6 line
+     * (dns_diag, not the tally) and say nothing of these lines */
     lint_zone(&o,
               "",
               "-comment\r\n"
               "6x.a.test.:zz:300\r\n"
               "3v6.a.test.:2001:300\n"
               "Ss.a.test.:192.0.2.3:t:99999:70000:80000:300\n"
-              "Ssz.a.test.:192.0.2.3:t:80:10:10:300\n"
               "Nn.a.test.:70000:80000:u:E2U+sip:!x!y!:.:300\n"
               "_k.a.test.:300:9:0123\n"
-              "_k2.a.test.:1:1:zz\n"
-              "_k3.a.test.:1:1:\n",
+              "_k2.a.test.:1:1:zz\n",
               fix_tinydns);
-    lint_expect("type 6", &o, "(line 2): type '6' requires a 32-character hexadecimal IPv6 address, got 'zz'");
-    lint_expect("type 3", &o, "(line 3): type '3' requires a 32-character hexadecimal IPv6 address, got '2001'");
-    lint_expect("srv port", &o, "(line 4): SRV port '99999' out of range (0-65535)");
-    lint_expect("srv weight", &o, "(line 4): SRV weight '70000' out of range (0-65535)");
-    lint_expect("srv priority", &o, "(line 4): SRV priority '80000' out of range (0-65535)");
-    lint_expect("naptr order", &o, "(line 6): NAPTR order '70000' out of range (0-65535)");
-    lint_expect("naptr preference", &o, "(line 6): NAPTR preference '80000' out of range (0-65535)");
-    lint_expect("sshfp algorithm", &o, "(line 7): SSHFP algorithm '300' out of range (0-255)");
-    lint_expect("sshfp fp_type", &o, "(line 7): SSHFP fp_type '9' is outside standard RFC assignments (1-2)");
-    lint_expect("sshfp hex", &o, "(line 8): SSHFP invalid fingerprint hex string 'zz'");
-    lint_expect("sshfp empty", &o, "(line 9): SSHFP invalid fingerprint hex string ''");
-    lint_zone(&o, "", "_k.a.test.:0:300:0123\n", fix_tinydns);
-    lint_expect("sshfp fp_type range", &o, "SSHFP fp_type '300' out of range (0-255)");
-    lint_expect("sshfp algorithm 0", &o, "SSHFP algorithm '0' is outside standard RFC assignments (1-4, 6)");
+    assert(!strstr(o.text, "(line "));
 
     /* the apex SOA that no client sees */
     lint_zone(&o, "", "", fix_soa_restricted);
@@ -698,8 +686,6 @@ static void test_lint_messages(void) {
         lint_zone(&o, shapes[i].body, NULL, fix_mutate);
         lint_expect("record shape", &o, shapes[i].needle);
     }
-    lint_zone(&o, "", "6x.a.test.:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz:300\n", fix_tinydns);
-    lint_expect("type 6, 32 characters that are not hexadecimal", &o, "type '6' requires a 32-character hexadecimal IPv6 address, got 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'");
     /* review Z-6: the TTLs of an RRset of more than 64 RRs are all compared (the pairs of the first 64 only were); and an unrestricted and a
      * restricted RR with different TTLs past the 64th */
     {

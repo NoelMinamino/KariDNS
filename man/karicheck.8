@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-11-27" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-11-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -448,9 +448,21 @@ tinydns \fBdata\fR files (through a configuration file with \fBfile\-format
 tinydns;\fR): a malformed IPv4 or IPv6 address, location prefix, location code,
 time stamp, NAPTR string or SSHFP fingerprint is a \fBzone.syntax\fR error with
 its line (karidns(8) "TINYDNS ZONE FORMAT"; such lines used to be read loosely,
-as djbdns does, or left out); invalid location prefix lengths (\fB/n\fR above
-32, error), duplicate location codes, malformed IPv6 fields of \fB3\fR/\fB6\fR
-lines, and SRV/NAPTR/SSHFP field ranges of generic lines
+as djbdns does, or left out). The line is refused all the same, but where a zone
+check has a code for the cause, the error carries that code instead of
+\fBzone.syntax\fR: an \fBip6\fR field of a \fB3\fR / \fB6\fR line that is not 32
+hexadecimal digits is \fBzone.tinydns.ipv6\-hex\fR, a \fB%\fR prefix length
+above \fB/32\fR is \fBzone.location.prefix\fR, an SRV port, weight or priority
+or a NAPTR order or preference that is not a number 0-65535 is
+\fBzone.srv.port\-range\fR, \fBzone.srv.weight\-range\fR,
+\fBzone.srv.priority\-range\fR, \fBzone.naptr.order\-range\fR or
+\fBzone.naptr.preference\-range\fR, an SSHFP algorithm or fingerprint type that
+is not a number 0-255 is \fBzone.sshfp.algorithm\-range\fR or
+\fBzone.sshfp.fptype\-range\fR, and an SSHFP fingerprint that is not an even
+number of hexadecimal digits is \fBzone.sshfp.fingerprint\-hex\fR (also in the
+messages of \fBkaridns\-zone import\fR of a tinydns data file). Duplicate
+location codes are a warning, and the records of the lines that are kept get the
+record checks below (SSHFP algorithm and fingerprint, ...).
 .RE
 .IP 2. 4
 \fBZone Integrity & Structural Invariants\fR:
@@ -2039,7 +2051,8 @@ TTLs
 \fBzone.location.prefix\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a tinydns location prefix longer than /32
+\fIMeaning:\fR a tinydns location prefix longer than /32 (the parser refuses the
+% line)
 .TP 8
 \fBzone.location.duplicate\fR
 \fISeverity:\fR warning
@@ -2059,7 +2072,8 @@ TTLs
 \fBzone.tinydns.ipv6\-hex\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a tinydns line needs a 32-character hexadecimal IPv6 address
+\fIMeaning:\fR the ip6 field of a tinydns 3 or 6 line is not 32 hexadecimal
+digits (the parser refuses the line)
 .TP 8
 \fBzone.tinydns.ip6int\fR
 \fISeverity:\fR info

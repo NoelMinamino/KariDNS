@@ -300,6 +300,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **karicheck named a refused tinydns field `zone.syntax`** (#PR): the parser refuses a `3` / `6` line whose `ip6`
+  field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
+  fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
+  and `zone.location.prefix` were never printed for a real data file. The error now carries that code
+  (`zone.tinydns.ipv6-hex`, `zone.location.prefix`, `zone.srv.port-range`, ..., also in `karidns-zone import`); the
+  line is still refused. The zone checks of the raw lines that could no longer fire are gone; an empty `ip6` field
+  (no address, as documented) is no longer a `zone.tinydns.ipv6-hex` error.
 - **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of
