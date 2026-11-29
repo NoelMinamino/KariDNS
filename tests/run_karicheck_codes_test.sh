@@ -79,6 +79,7 @@ cfix conf.acl.entry 'options { ecs-trusted-resolvers { localnets-x; }; };'
 cfix conf.acl.list 'options { allow-transfer { nosuchacl; }; };'
 cfix conf.alias-resolver 'options { alias-resolver { 999.1.1.1; }; };'
 cfix conf.alias-max-refresh-time 'options { alias-max-refresh-time 2d; };'
+cfix conf.option.bind-unimplemented 'options { rfc2308-type1 yes; };'
 cfix conf.cookie.secret 'options { cookie-secret "xyz"; };'
 cfix conf.cookie.secret-count 'options { cookie-secret "00112233445566778899aabbccddee00"; cookie-secret "00112233445566778899aabbccddee01"; cookie-secret "00112233445566778899aabbccddee02"; cookie-secret "00112233445566778899aabbccddee03"; cookie-secret "00112233445566778899aabbccddee04"; };'
 cfix conf.cookie.algorithm 'options { cookie-algorithm aes; };'
@@ -290,7 +291,7 @@ io.stdin.read
 zone.zonemd.compute-failed
 EOF
 # printed only when the zone checks get records no zone file can hold (tests/test_coverage_sweep_tools.c, built as test_coverage_sweep_tools-codelog);
-# internal.oom: its allocation failures of the zone checks (zone_lint_test_nomem)
+# internal.oom: its allocation failures of the zone checks (zone_lint_test_nomem); zone.tinydns.ipv6-hex: a tinydns file with such a line is rejected by the parser (zone.syntax) before the zone check sees it
 cat > "$T/sweep.txt" <<'EOF'
 internal.oom
 conf.zone.program-args
@@ -317,6 +318,7 @@ zone.nsec3.iterations-high
 zone.soa.expired
 zone.soa.mname-cname
 zone.svcb.target-dot
+zone.tinydns.ipv6-hex
 zone.x25.fields
 zone.zonemd.digest-length
 zone.zonemd.fields
