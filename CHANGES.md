@@ -411,7 +411,7 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
 
 - `karictl store` shows the time the fill's limit was below its maximum (`store.ingest.fill_throttled_ms`), the part of it
   with a checkpoint as the only reason (`.fill_throttled_ck_ms`) and the limit used last (`.fill_limit`); docs: the
-  fill's share while held is a quarter of `fetch-concurrency` (4 by default), not 32 bodies (#PR).
+  fill's share while held is a quarter of `fetch-concurrency` (4 by default), not 32 bodies (#323).
 - dag prints type 128 as `NXNAME` (RFC 9824), also in NSEC type bit maps; dig 9.20 prints `TYPE128` (an intentional
   difference, docs/dag.md) (#293).
 - `karicheck zone` and `karidns-dbloader --check` (`dns_zone_lint.c`) warn about the NSEC chain (a duplicate NSEC, one
