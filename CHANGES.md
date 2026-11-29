@@ -320,7 +320,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A TXT with RDLENGTH 0 from a transfer or an UPDATE is refused** (#338): it is not TXT RDATA (RFC 1035 §3.3.14: one or
   more strings). The transfer is rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND; before, the record
   was dropped and the rest applied.
-- **APL, IPSECKEY, HIP, SVCB / HTTPS, AMTRELAY, DSYNC and TALINK are held to their structure too** (#PRNUM): APL items
+- **APL, IPSECKEY, HIP, SVCB / HTTPS, AMTRELAY, DSYNC and TALINK are held to their structure too** (#339): APL items
   (RFC 3123 §4), the IPSECKEY gateway (RFC 4025 §2), the HIP HIT, key and rendezvous servers (RFC 8005 §5), the AMTRELAY
   relay (RFC 8777 §4.2), the DSYNC target (RFC 9859 §2.1), the two TALINK names, and the SVCB / HTTPS SvcParams: key order,
   `mandatory`, `alpn`, `no-default-alpn`, `port`, the address hints, `ohttp` (RFC 9460 §2.2, §7, §8, RFC 9540 §4; unknown
