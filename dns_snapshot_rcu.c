@@ -10,6 +10,7 @@
 #include "dns_zone_image.h"
 #include "dns_wire.h"
 #include "dns_utils.h"
+#include "dns_said_once.h"
 #include "dns_tsig_acl.h"
 #include "dns_query_engine.h"
 #include "dns_alias.h"
@@ -1360,7 +1361,7 @@ static pthread_mutex_t g_gc_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_gc_have_tid;        /* g_gc_tid is a joinable thread that was not joined yet (g_gc_start_lock) */
 static pthread_t g_gc_tid;
 static _Atomic uint64_t g_gc_warnings;
-static int64_t g_gc_next_warn_ms; /* the reclaim thread's own */
+static _Atomic int64_t g_gc_warned_ms; /* the reclaim thread's own: the last report (dns_said_once_per()) */
 
 static size_t zone_retire_recount(void);
 
@@ -1485,8 +1486,7 @@ static void *gc_reclaim_thread(void *arg) {
     /* the head waits for a reader */
     int64_t now = burst_now_ms();
     int64_t age = now - g_gc_head->gc_retired_ms;
-    if (age >= g_gc_warn_ms && now >= g_gc_next_warn_ms) {
-      g_gc_next_warn_ms = now + GC_WARN_EVERY_MS;
+    if (age >= g_gc_warn_ms && dns_said_once_per(&g_gc_warned_ms, now, GC_WARN_EVERY_MS)) {
       uint64_t ep = g_gc_head->retire_epoch;
       int refs = atomic_load_explicit(&g_gc_head->reader_count, memory_order_relaxed);
       size_t waiting = atomic_load_explicit(&g_gc_count, memory_order_relaxed);
@@ -5293,7 +5293,7 @@ void dbreg_xfr_note(int kind) {
 #define CACHE_HIGH_PCT 95            /* above this many percent of the limit the manager starts to take zones out ... */
 #define CACHE_LOW_PCT 90             /* ... until it is at this many */
 static int64_t g_cache_last_age_ms;
-static int64_t g_cache_last_warn_ms;
+static _Atomic int64_t g_cache_last_warn_ms;
 
 static int64_t cache_mono_ms(void) {
     struct timespec ts;
@@ -5520,7 +5520,7 @@ static void cache_freq_halve(dbreg_zone_t *z) {
 
 /* 0.7 signer-wait: the zones held in memory for the signer (ZDIR_SIG_MEM) the walk saw in this cycle, and their bytes (in g_cycle_pinned too); the last whole cycle's, for dbstatus and the warning */
 static uint64_t g_cycle_sig_n, g_cycle_sig_bytes;
-static int64_t g_cache_sig_warn_ms;                /* (the manager thread's) the last warning that the holds keep memory-limit exceeded */
+static _Atomic int64_t g_cache_sig_warn_ms;                /* (the manager thread's) the last warning that the holds keep memory-limit exceeded */
 
 void dbreg_signer_pinned(uint64_t *zones, uint64_t *bytes) {
     *zones = *bytes = 0;
@@ -5843,15 +5843,13 @@ uint32_t dbreg_cache_round(void) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     (void)pinned_now;
     bool over_pinned = pinned_all >= limit && pressure;
-    if (over_pinned && now - g_cache_last_warn_ms > 60000) {
-        g_cache_last_warn_ms = now;
+    if (over_pinned && dns_said_once_per(&g_cache_last_warn_ms, now, 60000)) {
         syslog(LOG_WARNING, "[DB] the pinned database zones (%llu bytes) alone exceed memory-limit (%llu); every zone that is not pinned is taken out of memory",
                (unsigned long long)pinned_all, (unsigned long long)limit);
     }
     /* 0.7 signer-wait: the versions held for karidns-signer stay in memory whatever the limit (availability first: a zone is never served unsigned to make room) and are counted against it */
     const uint64_t sig_n = atomic_load_explicit(&g_cache_sig_n, memory_order_relaxed), sig_b = atomic_load_explicit(&g_cache_sig_bytes, memory_order_relaxed);
-    if (sig_n && used > limit && now - g_cache_sig_warn_ms >= 60000) {
-        g_cache_sig_warn_ms = now;
+    if (sig_n && used > limit && dns_said_once_per(&g_cache_sig_warn_ms, now, 60000)) {
         syslog(LOG_WARNING, "[DB] signer-wait: the database zones (%llu bytes) are above memory-limit (%llu) and %llu zone(s) of karidns-signer (%llu bytes) are held in memory until the signer "
                             "has signed their newer version; they are not taken out (`karictl dbstatus` lists the zones that wait)",
                (unsigned long long)used, (unsigned long long)limit, (unsigned long long)sig_n, (unsigned long long)sig_b);

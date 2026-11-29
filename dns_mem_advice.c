@@ -14,6 +14,7 @@
  */
 #include "dns_mem_advice.h"
 #include "dns_utils.h"
+#include "dns_said_once.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -346,8 +347,7 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
     }
     bool load = cap && util >= MA_UTIL_PCT;
     if (!load && over < MA_OVERLOAD_MIN) return 0;
-    if (st->last_warn_ms && in->now_ms - st->last_warn_ms < MA_WARN_EVERY_MS) return 0;
-    st->last_warn_ms = in->now_ms;
+    if (!dns_said_once_per(&st->last_warn_ms, in->now_ms, MA_WARN_EVERY_MS)) return 0;
     char lim[80], rec[32], wm[32];
     lim_text(lim, sizeof(lim), e);
     ma_fmt_limit(rec, sizeof(rec), e->recommended);

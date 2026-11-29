@@ -3,6 +3,7 @@
 #include "dns_zone_parser.h"
 #include "dns_config_parser.h"
 #include "dns_utils.h"
+#include "dns_said_once.h"
 #include "dns_siphash.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -5287,7 +5288,7 @@ static bool g_reload_pending_full = false; /* 延期したものに全ゾーン�
 _Atomic uint64_t g_reload_failures_total = 0;   /* karictl stats, alerts reload-failures-above: reloads that failed or left zones unloaded (the control thread writes it) */
 
 static bool g_reload_pending_db = false;   /* the postponed reload includes a full control-channel reload: ask the loader after it (B6a) */
-static time_t g_reload_pending_logged;     /* when the postponement or its last reminder was logged */
+static _Atomic int64_t g_reload_pending_logged;   /* when the postponement or its last reminder was logged (time(NULL)) */
 
 /* A reload, and what follows it when it is applied.  ask_db (a full control-channel `reload`): the database loader is asked to compare its sources
  * with the zones served (B6a, design 5.2); *db_rid (may be NULL) gets the request id, 0 = none.  retry: the control tick's retry of a postponed
@@ -5312,9 +5313,8 @@ static config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db
     if (!was_pending) {
       syslog(LOG_WARNING, "[Config] Reload postponed: readers of the previous configuration are still active; the server applies it when they have left");
       g_reload_pending_logged = now_s;
-    } else if (now_s - g_reload_pending_logged >= 60) {
+    } else if (dns_said_once_per(&g_reload_pending_logged, now_s, 60)) {
       syslog(LOG_NOTICE, "[Config] The postponed reload still waits for readers of the previous configuration");
-      g_reload_pending_logged = now_s;
     }
     g_reload_pending = true;
     g_reload_pending_full = full;

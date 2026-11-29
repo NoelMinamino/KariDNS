@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 /* ---- the constants, in bytes (W9) ---- */
 #define MA_FIXED_ALL        (35ull << 20)   /* the Backend without memory-limit, before any zone: 36 MB at 100 zones (W9 table 1) */
@@ -166,7 +167,7 @@ typedef struct {
 typedef struct {
     bool have_prev;
     ma_rt_in_t prev;            /* the start of the window */
-    int64_t last_warn_ms;       /* 0 = never */
+    _Atomic int64_t last_warn_ms;   /* 0 = never (dns_said_once_per()) */
     bool reported;              /* the inventory line was said once */
     uint64_t rep_zones, rep_limit;
     int rep_level, rep_basis;

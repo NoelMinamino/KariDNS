@@ -20,6 +20,7 @@
 #include "dns_db_store.h"
 #include "dns_epoch_rcu.h"
 #include "dns_log.h"
+#include "dns_said_once.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_utils.h"
@@ -377,8 +378,7 @@ static int xs_unbulk(store_t *st) {
     pthread_cond_broadcast(&X.cv);
     pthread_mutex_unlock(&X.mu);
   }
-  const int64_t now = mono_ms(), last = atomic_load_explicit(&X.unbulk_logged_ms, memory_order_relaxed);
-  if (now - last >= 60000 && atomic_compare_exchange_strong_explicit(&X.unbulk_logged_ms, &(int64_t){ last }, now, memory_order_relaxed, memory_order_relaxed))
+  if (dns_said_once_per(&X.unbulk_logged_ms, mono_ms(), 60000))
     syslog(LOG_NOTICE, "[Store] the copies of secondary zones are stored once the end of the unlogged fill of the store is on disk (%" PRIu64 " write(s) put off so far); the zones are served meanwhile",
            atomic_load_explicit(&X.put_off, memory_order_relaxed));
   return -EAGAIN;
@@ -509,9 +509,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
     atomic_fetch_add_explicit(&X.puts, 1, memory_order_relaxed);
   } else if (r == -ENOSPC || r == -EDQUOT) {
     atomic_fetch_add_explicit(&X.put_nospc, 1, memory_order_relaxed);
-    const int64_t now = mono_ms(), last = atomic_load_explicit(&X.nospc_logged_ms, memory_order_relaxed);
-    if (last == 0 || now - last >= 60000) {
-      atomic_store_explicit(&X.nospc_logged_ms, now, memory_order_relaxed);
+    if (dns_said_once_per(&X.nospc_logged_ms, mono_ms(), 60000)) {
       syslog(LOG_WARNING, "[Store] no room for the copy of secondary zone '%s' (view '%s'): the copy stored before (if any) and its state are kept, the next refresh stores it again "
                           "(xfr.put_nospc; after a restart in this state the zone may expire earlier than it would have)", e->domain, zone_vname(e));
     }

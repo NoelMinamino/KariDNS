@@ -1,6 +1,7 @@
 #include "dns_dnstap.h"
 #include "dns_server_internal.h"
 #include "dns_log.h"
+#include "dns_said_once.h"
 
 #ifdef __FreeBSD__
 #include <sys/capsicum.h> /* 再接続したソケットの権利を絞る (Capsicum は FreeBSD のみ) */
@@ -663,7 +664,8 @@ void *dnstap_sender_thread_func(void *arg) {
     int backoff_ms = 1000;
     /* 0.7: the ring-full losses are looked at once a second and logged at most once per DNSTAP_LOSS_LOG_INTERVAL_MS (the workers cannot
      * log; this thread can); the not-connected losses go into the line of the reconnect */
-    int64_t next_loss_check_ms = 0, loss_logged_ms = INT64_MIN / 2;
+    int64_t next_loss_check_ms = 0;
+    _Atomic int64_t loss_logged_ms = 0;
     uint64_t loss_reported = 0, not_connected_at_drop = dnstap_not_connected_total();
     while (1) {
         bool any_work = false;
@@ -671,11 +673,10 @@ void *dnstap_sender_thread_func(void *arg) {
         if (now_ms >= next_loss_check_ms) {
             next_loss_check_ms = now_ms + 1000;
             uint64_t full = dnstap_queue_full_total();
-            if (full != loss_reported && now_ms - loss_logged_ms >= DNSTAP_LOSS_LOG_INTERVAL_MS) {
+            if (full != loss_reported && dns_said_once_per(&loss_logged_ms, now_ms, DNSTAP_LOSS_LOG_INTERVAL_MS)) {
                 syslog(LOG_WARNING, "[dnstap] %llu messages dropped, the queue was full (the collector reads too slowly, or queue-size "
                        "is too small); %llu since the start", (unsigned long long)(full - loss_reported), (unsigned long long)full);
                 loss_reported = full;
-                loss_logged_ms = now_ms;
             }
         }
         bool connected = atomic_load_explicit(&g_dnstap_connected, memory_order_acquire);
