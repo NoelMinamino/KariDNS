@@ -8,6 +8,7 @@
 #include "dns_park.h"
 #include "dns_spin.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -879,6 +880,22 @@ bool park_attach_room(int w) {
   return head_room(r, &head);
 }
 
+/* 0.7 plan A C8: the attach requests that a query waits for, queued and not taken yet: every request of a worker's ring (a parked query, claimed or not, a cold name, an adopt) and the any-slots of
+ * priority 0 and 1 (a thread that cannot name the zone's id); not the engine's background attaches (priority 2, any-slots only).  One increment before the release store that publishes a request, one
+ * decrement right after the compare-and-swap that takes it, so a take always follows its increment.  A request that lost its waiters (park-timeout, a worker gave up) stays counted until a store
+ * thread takes it: no waiter record says when the last one left (dns_park.h).  Signed: a bug shows as a value below 0, not a wrap. */
+static _Atomic int64_t g_att_fg;
+static _Atomic uint64_t g_att_bg_requests, g_att_fg_drift;
+static void att_fg_inc(void) { atomic_fetch_add_explicit(&g_att_fg, 1, memory_order_relaxed); }
+static void att_fg_dec(void) {
+  const int64_t was = atomic_fetch_sub_explicit(&g_att_fg, 1, memory_order_relaxed);
+#ifdef KARIDNS_UNIT_TEST
+  assert(was >= 1);
+#else
+  (void)was;
+#endif
+}
+
 bool park_attach_adopt(int w, uint16_t sview, uint32_t zid) { return park_attach_zid(w, (uint16_t)(sview | PARK_ATT_ADOPT), zid); }
 
 bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms) {
@@ -889,6 +906,7 @@ bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64
   uint32_t head;
   if (!head_room(r, &head)) return false;                                 /* (full: the query stays parked and the worker asks again) */
   const uint64_t v = ATT_V_LIVE | (claimed ? ATT_V_CLAIMED : 0) | ((((uint64_t)now_ms >> 2) & ATT_V_TMASK) << ATT_V_TSHIFT) | ((uint64_t)sview << 32) | zid;
+  att_fg_inc();                                                           /* (C8: before the store that publishes it) */
   atomic_store_explicit(&r->q[head % PARK_ATTACH_RING], v, memory_order_release);
   atomic_store_explicit(&r->head, head + 1, memory_order_release);
   trigger_attach();
@@ -919,6 +937,8 @@ static bool attach_request_any(const char *view, const char *zone, uint8_t prio)
     memcpy(q->view, view, vl + 1);
     memcpy(q->zone, zone, zl + 1);
     q->prio = prio;
+    if (prio < KDB_FETCH_PRIO_BACKGROUND) att_fg_inc();                  /* (C8: a query waits for it; before the store that publishes it) */
+    else atomic_fetch_add_explicit(&g_att_bg_requests, 1, memory_order_relaxed);
     atomic_store_explicit(&g_att_st[i], 2, memory_order_release);
     trigger_attach();
     return true;
@@ -1054,23 +1074,60 @@ bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
 }
 bool park_cold_admit(const park_table_t *t) { return park_cold_admit_at(t, att_now_ms()); }
 
-/* 0.7 (plan A, the foreground pressure of the fill): the attach requests that wait for a store thread (*att: the slots in use of every worker's ring and the any-slots that are ready, background ones
- * included, as park_attach_pending() sees them) and whether the store threads are behind on some ring (*behind: att_ring_behind(), the same test as the cold admission).  Lock-free: the loads of the
- * readers that exist, and the tail settle any consumer may make. */
+/* 0.7 (plan A, the foreground pressure of the fill): the attach requests that a query waits for (*att: g_att_fg, C8; background ones are not counted, nor the slots that a newest-first take left behind a
+ * tail) and whether the store threads are behind on some ring (*behind: att_ring_behind(), the same test as the cold admission).  Lock-free: the loads of the readers that exist, and the tail settle
+ * any consumer may make. */
+static uint32_t att_fg_now(void) {
+  const int64_t n = atomic_load_explicit(&g_att_fg, memory_order_relaxed);
+  return n <= 0 ? 0 : (n > UINT32_MAX ? UINT32_MAX : (uint32_t)n);
+}
 void park_fg_attach_at(uint32_t *att, bool *behind, int64_t now_ms) {
-  uint64_t n = 0;
   bool b = false;
-  for (int k = 0; k < PARK_ATTACH_ANY_SLOTS; k++)
-    if (atomic_load_explicit(&g_att_st[k], memory_order_acquire) == 2) n++;
   const int wm = atomic_load_explicit(&g_attach_wmax, memory_order_relaxed);
-  for (int w = 0; w < wm; w++) {
-    uint32_t q = 0;
-    if (att_ring_behind(&g_attach[w], now_ms, &q)) b = true;
-    n += q;
-  }
-  *att = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+  for (int w = 0; w < wm && !b; w++)
+    if (att_ring_behind(&g_attach[w], now_ms, NULL)) b = true;
+  *att = att_fg_now();
   *behind = b;
 }
+bool park_fg_waiting(void) { return att_fg_now() > 0; }
+/* C8, stats only (no reset: a reset would hide the bug): a store thread about to sleep with nothing pending reads the counter; a value above 0 there is normal for a moment (a producer counts before it
+ * publishes), so only one seen at two such sleeps PARK_FG_DRIFT_MS apart, with nothing pending between them ... counts as a drift.  true: the first drift seen (the caller logs it, once). */
+#define PARK_FG_DRIFT_MS 10000
+static _Atomic int64_t g_att_fg_seen_ms;                 /* when a sleep with nothing pending first saw the counter above 0 (0: not seen, or 0 at a later sleep) */
+bool park_fg_drift_check(int64_t now_ms) {
+  if (att_fg_now() == 0) {
+    atomic_store_explicit(&g_att_fg_seen_ms, 0, memory_order_relaxed);
+    return false;
+  }
+  int64_t seen = atomic_load_explicit(&g_att_fg_seen_ms, memory_order_relaxed);
+  if (seen == 0) {
+    (void)atomic_compare_exchange_strong_explicit(&g_att_fg_seen_ms, &seen, now_ms > 0 ? now_ms : 1, memory_order_relaxed, memory_order_relaxed);
+    return false;
+  }
+  if (now_ms - seen < PARK_FG_DRIFT_MS || !atomic_compare_exchange_strong_explicit(&g_att_fg_seen_ms, &seen, now_ms > 0 ? now_ms : 1, memory_order_relaxed, memory_order_relaxed)) return false;
+  return atomic_fetch_add_explicit(&g_att_fg_drift, 1, memory_order_relaxed) == 0;
+}
+void park_fg_counts(uint64_t *waiting, uint64_t *bg_requests, uint64_t *drift) {
+  *waiting = att_fg_now();
+  *bg_requests = atomic_load_explicit(&g_att_bg_requests, memory_order_relaxed);
+  *drift = atomic_load_explicit(&g_att_fg_drift, memory_order_relaxed);
+}
+#ifdef KARIDNS_UNIT_TEST
+/* tests (single-threaded): the counter as it should be, counted from the rings and the any-slots: the live words between each tail and head, the ready any-slots of priority 0 and 1; and the counter */
+int64_t park_test_fg_recount(void) {
+  int64_t n = 0;
+  for (int k = 0; k < PARK_ATTACH_ANY_SLOTS; k++)
+    if (atomic_load_explicit(&g_att_st[k], memory_order_acquire) == 2 && g_att_q[k].prio < KDB_FETCH_PRIO_BACKGROUND) n++;
+  const int wm = atomic_load_explicit(&g_attach_wmax, memory_order_relaxed);
+  for (int w = 0; w < wm; w++) {
+    const uint32_t head = atomic_load_explicit(&g_attach[w].head, memory_order_acquire), tail = atomic_load_explicit(&g_attach[w].tail, memory_order_acquire);
+    for (uint32_t p = tail; p != head; p++)
+      if (atomic_load_explicit(&g_attach[w].q[p % PARK_ATTACH_RING], memory_order_acquire) & ATT_V_LIVE) n++;
+  }
+  return n;
+}
+int64_t park_test_fg_count(void) { return atomic_load_explicit(&g_att_fg, memory_order_relaxed); }
+#endif
 void park_fg_attach(uint32_t *att, bool *behind) { park_fg_attach_at(att, behind, att_now_ms()); }
 
 bool park_attach_request_any(const char *view, const char *zone) { return attach_request_any(view, zone, 0); }
@@ -1102,6 +1159,7 @@ static bool att_slot_take(att_ring_t *r, uint32_t p, uint64_t *v) {
   while (x & ATT_V_LIVE) {
     if (atomic_compare_exchange_weak_explicit(s, &x, 0, memory_order_acq_rel, memory_order_acquire)) {
       *v = x;
+      att_fg_dec();                                                       /* (C8: every ring request is counted; served, dropped as nobody waits, newest first or oldest) */
       return true;
     }
   }
@@ -1151,6 +1209,7 @@ bool park_attach_next_at(park_attach_req_t *out, int64_t now_ms) {
     uint8_t ready = 2;
     if (atomic_load_explicit(&g_att_st[k], memory_order_relaxed) != 2 || !atomic_compare_exchange_strong_explicit(&g_att_st[k], &ready, 3, memory_order_acquire, memory_order_relaxed)) continue;
     const park_fetch_req_t *q = &g_att_q[k];
+    if (q->prio < KDB_FETCH_PRIO_BACKGROUND) att_fg_dec();             /* (C8: the slot is this thread's after the 2 -> 3 compare-and-swap) */
     out->by_name = true;
     out->cold = false;
     out->adopt = false;

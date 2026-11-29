@@ -392,9 +392,13 @@ void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);  
  * parked to be answered too late: the worker stays free for the queries it can answer (warm zones, names with no zone), and the store threads keep answering what they were given in time.  A query
  * that joins a walk of its name already on the way is not asked about (it costs nothing). */
 bool park_cold_admit(const park_table_t *t);
-/* 0.7 (plan A): the attach side of the foreground pressure of the fill (dns_db_ingest.c): the attach requests that wait for a store thread (the slots in use of the workers' rings, the ready any-slots)
- * and whether the store threads are behind on some ring (the test of park_cold_admit(), PARK_ATT_BEHIND_MS) */
+/* 0.7 (plan A): the attach side of the foreground pressure of the fill (dns_db_ingest.c): the attach requests that a query waits for, queued and not taken yet (C8: a counter; the engine's background
+ * attaches of priority 2 are not counted; a request whose query left, at park-timeout or when its worker gave up, is counted until a store thread takes it, which is within PARK_ATT_BEHIND_MS while the
+ * store threads are not behind: no record says when the last waiter of a request left) and whether the store threads are behind on some ring (the test of park_cold_admit(), PARK_ATT_BEHIND_MS) */
 void park_fg_attach(uint32_t *att, bool *behind);
+bool park_fg_waiting(void);                     /* (an attach that a query waits for is queued: the bulk checkpoint's slowdown, store_set_ck_slow_fn()) */
+bool park_fg_drift_check(int64_t now_ms);       /* (a store thread about to sleep with nothing pending: true when the counter stayed above 0 for 10 s, the first time) */
+void park_fg_counts(uint64_t *waiting, uint64_t *bg_requests, uint64_t *drift);   /* store.attach.fg_waiting, .bg_requests, .fg_drift */
 void park_fg_attach_at(uint32_t *att, bool *behind, int64_t now_ms);     /* (the same with the time given: the tests) */
 bool park_cold_admit_at(const park_table_t *t, int64_t now_ms);     /* (the same with the time given: the tests) */
 bool park_attach_adopt(int w, uint16_t sview, uint32_t zid);

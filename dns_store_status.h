@@ -138,6 +138,7 @@ typedef struct store_extra {
   uint64_t hot_state, hot_listed, hot_attached, hot_skipped, hot_written;
   uint64_t hot_threads, hot_per_s;
   uint64_t att_shed, att_newest, att_queued;   /* 0.7: attach requests the store threads dropped unread because nobody waited for them, requests taken newest first (the store threads were behind), the slots of the workers' attach rings in use now (dns_park.h) */
+  uint64_t att_fg_waiting, att_bg_requests, att_fg_drift;   /* 0.7 plan A C8: attach requests a query waits for, queued now; background attach requests made (priority 2, the engine's CNAME and glue); times the first count stayed above 0 with none pending (a bug) */
   uint64_t cold_mincore, cold_cached, cold_pages, cold_asked, cold_stale, cold_walks, cold_found, cold_shed_admit;   /* 0.7: the workers' no-fault lookups (dns_store.h store_reader_nofault()): pages looked at with mincore, found in the per-thread cache, found not resident; names handed off, hand-offs dropped as torn, walks of the store threads, walks that found a zone, cold queries not admitted (park_cold_admit()) */
 } store_extra_t;
 void store_status_set_extra_fn(bool (*fn)(store_extra_t *out));

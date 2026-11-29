@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/types.h>
@@ -1383,6 +1384,123 @@ static void test_fg_attach(void) {
   park_free(&t);
 }
 
+/* 0.7 plan A C8: the count of the attach requests a query waits for (g_att_fg) against a recount of the rings and the any-slots.  The model: one thread, random pushes of every kind (unclaimed,
+ * claimed with no claim (dropped as nobody waits at the take), an adopt, a cold name with no table (dropped as stale at the take), an any-slot of a query, a background any-slot), random takes in time
+ * order and past PARK_ATT_BEHIND_MS (newest first), full rings; after every step the count is never below 0 and every 16 steps it equals the recount, and it is 0 when the rings are drained */
+extern int64_t park_test_fg_recount(void);
+extern int64_t park_test_fg_count(void);
+static uint64_t fgm_rand(uint64_t *x) { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; return *x; }
+static _Atomic bool g_fgt_stop;
+static _Atomic int g_fgt_any_ok;
+static void *fgt_producer(void *arg) {
+  const int w = (int)(intptr_t)arg;
+  for (uint32_t i = 0; !atomic_load(&g_fgt_stop); i++) {
+    if (i % 3 == 0) (void)park_attach_adopt(w, 6, i);
+    else (void)park_attach_zid(w, 6, i);
+    if (i % 64 == 0) sched_yield();
+  }
+  return NULL;
+}
+static void *fgt_any(void *arg) {
+  const bool bg = arg != NULL;
+  while (!atomic_load(&g_fgt_stop)) {
+    if (bg ? park_attach_request_bg("default", "bg.test.") : park_attach_request_any("default", "fg.test.")) atomic_fetch_add(&g_fgt_any_ok, 1);
+    sched_yield();
+  }
+  return NULL;
+}
+static void test_fg_count(void) {
+  printf("[the count of the attach requests that queries wait for: a model against a recount, threads, the drift check]\n");
+  park_attach_req_t q;
+  while (park_attach_next_at(&q, 0)) {}
+  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0);
+  /* a background any-slot is not counted; it is made and counted apart (store.attach.bg_requests); the one of a query is */
+  uint64_t wt0, bg0, dr0, wt, bg, dr;
+  park_fg_counts(&wt0, &bg0, &dr0);
+  uint32_t att;
+  bool behind;
+  CHECK(park_attach_request_bg("default", "bg.test."));
+  park_fg_attach_at(&att, &behind, 90000);
+  park_fg_counts(&wt, &bg, &dr);
+  CHECK(att == 0 && !park_fg_waiting() && wt == 0 && bg == bg0 + 1 && park_attach_pending());       /* (pending for the store threads and hot_defer(), not waited for) */
+  CHECK(park_attach_request_any("default", "fg.test."));
+  park_fg_attach_at(&att, &behind, 90000);
+  CHECK(att == 1 && park_fg_waiting());
+  while (park_attach_next_at(&q, 90000)) {}
+  CHECK(park_test_fg_count() == 0 && !park_fg_waiting());
+  /* the model */
+  const uint64_t seed = 0x5eed0c8ull;
+  uint64_t x = seed;
+  int64_t now = 100000;
+  long bad = -1, neg = -1;
+  int64_t badc = 0, badr = 0;
+  const long STEPS = 1000000;
+  for (long step = 0; step < STEPS; step++) {
+    const uint64_t r = fgm_rand(&x);
+    const int w = (int)(r % 4);
+    const uint32_t zid = (uint32_t)(r >> 8) & 0xFFFFFu;
+    switch ((r >> 40) % 14) {                                                                   /* (seven kinds of push, seven of take: the rings stay short, and a recount is cheap) */
+    case 0: case 1: (void)park_attach_zid_at(w, 6, zid, false, now); break;
+    case 2: (void)park_attach_zid_at(w, 6, zid, true, now); break;                            /* (claimed, with no claim: nobody waits, dropped at the take) */
+    case 3: (void)park_attach_adopt(w, 6, zid); break;
+    case 4: (void)park_attach_zid_at(w, (uint16_t)(PARK_ATT_COLD | 6), zid, false, now); break;  /* (a cold name with no table: dropped as stale at the take) */
+    case 5: (void)park_attach_request_any("default", "fg.test."); break;
+    case 6: (void)park_attach_request_bg("default", "bg.test."); break;
+    default: (void)park_attach_next_at(&q, now); break;
+    }
+    now += (int64_t)((r >> 50) % 9);
+    if ((r >> 58) == 0) now += PARK_ATT_BEHIND_MS + 40;                                           /* (now and then the store threads are behind: newest-first takes) */
+    const int64_t c = park_test_fg_count();
+    if (c < 0 && neg < 0) neg = step;
+    if (step % 16 == 15 && bad < 0) {                                  /* (a recount every 16 steps: a count that went wrong stays wrong, and a recount costs a scan of the rings) */
+      const int64_t rc = park_test_fg_recount();
+      if (c != rc) { bad = step; badc = c; badr = rc; }
+    }
+  }
+  if (bad >= 0 || neg >= 0) printf("  seed %#llx: count %lld against the recount %lld at step %ld; below 0 at step %ld\n", (unsigned long long)seed, (long long)badc, (long long)badr, bad, neg);
+  CHECK(bad < 0 && neg < 0);
+  while (park_attach_next_at(&q, now)) {}
+  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0);
+  /* threads: 8 producers on their own rings (the workers), one of queries' and one of background any-slots, 4 consumers (the store threads); drained at the end: 0 */
+  atomic_store(&g_fga_stop, false);
+  atomic_store(&g_fgt_stop, false);
+  pthread_t cons[4], prod[8], anyt[2];
+  for (int i = 0; i < 4; i++) pthread_create(&cons[i], NULL, fga_consumer, NULL);
+  for (int i = 0; i < 8; i++) pthread_create(&prod[i], NULL, fgt_producer, (void *)(intptr_t)(40 + i));
+  pthread_create(&anyt[0], NULL, fgt_any, NULL);
+  pthread_create(&anyt[1], NULL, fgt_any, (void *)1);
+  for (int i = 0; i < 30; i++) {
+    struct timespec ts = { 0, 100000000L };
+    nanosleep(&ts, NULL);
+    park_fg_attach(&att, &behind);                                                                /* (a reader beside them) */
+  }
+  atomic_store(&g_fgt_stop, true);
+  for (int i = 0; i < 8; i++) pthread_join(prod[i], NULL);
+  pthread_join(anyt[0], NULL);
+  pthread_join(anyt[1], NULL);
+  atomic_store(&g_fga_stop, true);
+  for (int i = 0; i < 4; i++) pthread_join(cons[i], NULL);
+  while (park_attach_next(&q)) {}
+  if (park_test_fg_count() != 0 || park_test_fg_recount() != 0) printf("  after the threads: count %lld, recount %lld\n", (long long)park_test_fg_count(), (long long)park_test_fg_recount());
+  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0);
+  CHECK(atomic_load(&g_fgt_any_ok) > 0);
+  /* the drift check: 0 resets it; above 0 at two sleeps 10 s apart is one drift, said once */
+  park_fg_counts(&wt0, &bg0, &dr0);
+  CHECK(!park_fg_drift_check(200000));
+  CHECK(park_attach_zid_at(3, 6, 7, false, 200000));
+  CHECK(!park_fg_drift_check(200000) && !park_fg_drift_check(209999));
+  park_fg_counts(&wt, &bg, &dr);
+  CHECK(dr == dr0 && wt == 1);
+  const bool first = park_fg_drift_check(210000);
+  park_fg_counts(&wt, &bg, &dr);
+  CHECK(dr == dr0 + 1 && first == (dr0 == 0));
+  CHECK(!park_fg_drift_check(215000));                                                            /* (10 s from the last one) */
+  CHECK(park_attach_next_at(&q, 215000) && park_test_fg_count() == 0 && !park_attach_next_at(&q, 215000));   /* (the second call settles the tail: the next test counts head - tail) */
+  CHECK(!park_fg_drift_check(216000) && !park_fg_drift_check(230000));                           /* (0: no drift, and the watch starts again) */
+  park_fg_counts(&wt, &bg, &dr);
+  CHECK(dr == dr0 + 1);
+}
+
 static void test_attach_shed_order(void) {
   printf("[attach requests: dropped when nobody waits; newest first when behind]\n");
   park_attach_req_t q;
@@ -1956,6 +2074,7 @@ int main(int argc, char **argv) {
   test_attach_adopt();
   test_cold_handoff();
   test_fg_attach();
+  test_fg_count();
   test_attach_shed_order();
   test_park_max_memory();
   test_claim_race();

@@ -5335,7 +5335,10 @@ pages are not in memory is no longer handed to them), or while a checkpoint of
 the store runs and an attach waits, the fill is held to its old share
 (\fBstore.ingest.fill_throttled\fR); a backlog the store threads keep up with
 only lowers it along the same curve, and a checkpoint with no attach waiting
-does not hold it. \fBkarictl store\fR shows what the ingest thread read last
+does not hold it. Only the attaches that a query waits for count: the background
+attach of a CNAME or glue target that is not in memory
+(\fBstore.attach.bg_requests\fR) neither holds the fill nor slows a
+checkpoint. \fBkarictl store\fR shows what the ingest thread read last
 (\fBstore.ingest.fgp.*\fR). The loader reads up to 16 requests of queries
 together (up to 64 while more than 16 of them queue) and up to 128 of the fill,
 and leaves one worker to the queries: \fBloader\-threads\fR - 1 workers read the

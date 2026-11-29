@@ -16,6 +16,8 @@
 # in a window says how many queries were not answered (KARIDNS_TEST_DBDOWN_LOG_S=2), not one line a query.
 # Phase 5 (0.7 plan A), the fill alone with bulk checkpoints every 500 ms (KARIDNS_TEST_STORE_BULK_MS): a checkpoint with no attach waiting does not hold the fill (store.checkpoint.count > 0,
 # store.ingest.fill_throttled_ms and .fill_throttled_ck_ms 0; before plan A every checkpoint held it), and store.ingest.fgp.* is reported.
+# Phase 6 (0.7 plan A C8), background attaches (CNAMEs of a front zone into stored zones) during a slow fill with bulk checkpoints: store.ingest.fill_throttled_ck_ms and
+# store.checkpoint.slow_bytes do not grow; queries that park for zones the fill has not reached raise store.ingest.fill_throttled_ms; store.attach.fg_drift stays 0.
 # Phase 3, a flood of queries stalls the fill (loader-threads 1) while bodies of the fill expire (KARIDNS_TEST_FETCH_TIMEOUT_MS=1500): a stall of the queries'
 # (store.ingest.fill_stalled_windows), not a failure.  Phase 4, the fill's reads fail (the test loader's KARIDNS_TEST_FILL_FAIL=1): store.ingest.fill_failed_windows, not a stall.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./dnsqps, ./karictl, the server and the loader with the test switches (./karidns and ./karidns-dbloader of `make coverage`,
@@ -71,9 +73,9 @@ PA=$(kari_port 0 $((23000 + $$ % 15000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"      # (the evict command leaks what it takes out of memory on purpose)
 
-PHASES=${FFL_PHASES:-1 5 3 4 2}              # (1: the fills, 5: checkpoints with no query, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
+PHASES=${FFL_PHASES:-1 5 6 3 4 2}            # (1: the fills, 5: checkpoints with no query, 6: background attaches, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
 mkdir "$T/db"
-case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*)
+case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*)
     echo "== the database: $NZ zones, the loader waits $DELAY ms before every read of its fetch pool"
     sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 11 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
     chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
@@ -329,6 +331,54 @@ echo "  $FTH"
     && pass "a checkpoint with no attach waiting does not hold the fill (fill_throttled, _ms, _ck_ms all 0)" || fail "the fill was held with no query: $FTH"
 echo "$FTH" | grep -Eq 'wait=[0-9]+ fly=[0-9]+ att=[0-9]+ behind=[01]$' && pass "karictl store reports the foreground pressure (store.ingest.fgp.*)" || fail "store.ingest.fgp.* missing: $FTH"
 stop_srv
+;; esac
+
+case " $PHASES " in *" 6 "*)
+# plan A C8: the count of the attach requests that queries wait for leaves out the engine's background attaches (a CNAME into a zone of the store that is not in memory, priority 2).  A front zone
+# whose names are CNAMEs into the stored zones is queried while a slow fill runs with bulk checkpoints every 500 ms: the background attaches it makes (store.attach.bg_requests) neither hold the fill
+# behind a checkpoint (store.ingest.fill_throttled_ck_ms) nor slow a checkpoint (store.checkpoint.slow_bytes); then queries that park for zones the fill has not reached do hold it
+echo "== background attaches during the fill: no hold, no slow checkpoint; a parked query holds it"
+mkdir -p "$T/db6"
+cp "$T/db/z.db" "$T/db6/z6.db"
+sqlite3 "$T/db6/z6.db" <<SQL
+INSERT INTO domains (name, type) VALUES ('f.test', 'NATIVE');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.example.test. host.example.test. 1 3600 600 86400 300', 300, 0, 0 FROM domains WHERE name = 'f.test';
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'ns1.example.test.', 300, 0, 0 FROM domains WHERE name = 'f.test';
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $NZ)
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT d.id, 'c' || n.i || '.f.test', 'CNAME', 'www.z' || n.i || '.test.', 300, 0, 0 FROM n, domains d WHERE d.name = 'f.test';
+SQL
+chown -R nobody "$T/db6"; chmod 600 "$T/db6/z6.db"*
+printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "${FFL_P6_DELAY_MS:-500}" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"     # (a slow fill, about 770 zones a second: it runs through both windows)
+rm -rf "$T/store"
+conf "$T/db6/z6.db" "loader-threads 4; store \"$T/store\"; memory-limit 4g;"
+SRV_ENV="KARIDNS_TEST_STORE_BULK_MS=500 KARIDNS_TEST_BG_ATTACH_US=20000"     # (a background attach takes 20 ms, as from a disk: its requests stay pending, and a count that took them would hold the fill)
+start_srv
+SRV_ENV=""
+waitfor 60 ctl_up || fail "the control channel did not answer"
+waitfor 60 sh -c "./dag @127.0.0.1 -p $PA c1.f.test CNAME +short +nohexdump +time=1 +tries=1 2>/dev/null | grep -q www" || fail "f.test is not served"
+# the front names whose targets the fill has stored already (in the store, not in memory: a background attach), looked at while the fill goes on; the phase waits for a fifth of the zones, at most
+# 4000 (it does not wait for the whole fill: the server is stopped when the checks are done)
+P6N=$((NZ / 5 < 4000 ? NZ / 5 : 4000))
+waitfor 120 sh -c "[ \"\$($KA store -k 2>/dev/null | sed -n 's/^store.zones.stored=//p')\" -ge $P6N ] 2>/dev/null" || fail "the fill did not reach $P6N zones: $(sf store.zones.stored)"
+stored_now=$(sf store.zones.stored)
+B0=$(sf store.attach.bg_requests); C0=$(sf store.ingest.fill_throttled_ck_ms); S0=$(sf store.checkpoint.slow_bytes); K0=$(sf store.checkpoint.count)
+awk -v n=6000 -v hi="$((stored_now / 2))" 'BEGIN { srand(66); for (i = 0; i < n; i++) printf "c%d.f.test A\n", 1 + int(rand() * hi) }' > "$T/qf_p6"
+./dnsqps -s 127.0.0.1 -p "$PA" -d "$T/qf_p6" -Q 1000 -l 6 -t 1 -T 1 --json > "$T/p6.json" 2>/dev/null
+B1=$(sf store.attach.bg_requests); C1=$(sf store.ingest.fill_throttled_ck_ms); S1=$(sf store.checkpoint.slow_bytes); K1=$(sf store.checkpoint.count); ST1=$(sf store.zones.stored)
+P6="bg_requests $B0 -> $B1, checkpoints $K0 -> $K1, fill_throttled_ck_ms $C0 -> $C1, checkpoint.slow_bytes $S0 -> $S1, stored $stored_now -> $ST1 of $NZ, fg_waiting=$(sf store.attach.fg_waiting) fg_drift=$(sf store.attach.fg_drift)"
+echo "  $P6"
+[ "${B1:-0}" -gt "${B0:-0}" ] 2>/dev/null && [ "${K1:-0}" -gt "${K0:-0}" ] 2>/dev/null && [ "${ST1:-0}" -lt "$NZ" ] 2>/dev/null \
+    && pass "the window had background attaches, checkpoints and a fill that still ran" || fail "the case is not tested (no background attach, no checkpoint, or the fill was over): $P6"
+[ "$C1" = "$C0" ] && [ "$S1" = "$S0" ] && pass "background attaches neither held the fill behind a checkpoint nor slowed one" || fail "background attaches held the fill or slowed a checkpoint: $P6"
+# a parked query (a zone the fill has not reached: read for the query) holds the fill: the limit goes below its maximum
+H0=$(sf store.ingest.fill_throttled_ms)
+awk -v n=600 -v lo="$((NZ - NZ / 10))" -v hi="$NZ" 'BEGIN { srand(67); for (i = 0; i < n; i++) printf "z%d.test SOA\n", lo + int(rand() * (hi - lo + 1)) }' > "$T/qf_p6b"
+./dnsqps -s 127.0.0.1 -p "$PA" -d "$T/qf_p6b" -Q 200 -l 3 -t 1 -T 1 --json > "$T/p6b.json" 2>/dev/null
+waitfor 15 sh -c "[ \"\$($KA store -k 2>/dev/null | sed -n 's/^store.ingest.fill_throttled_ms=//p')\" -gt ${H0:-0} ] 2>/dev/null" \
+    && pass "queries that park hold the fill (store.ingest.fill_throttled_ms $H0 -> $(sf store.ingest.fill_throttled_ms))" || fail "queries that park did not hold the fill: fill_throttled_ms ${H0:-?} -> $(sf store.ingest.fill_throttled_ms), stored $(sf store.zones.stored)"
+[ "$(sf store.attach.fg_drift)" = 0 ] && pass "no drift of the count (store.attach.fg_drift 0)" || fail "store.attach.fg_drift $(sf store.attach.fg_drift)"
+stop_srv
+printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$DELAY" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
 ;; esac
 
 case " $PHASES " in *" 3 "*)

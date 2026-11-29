@@ -653,6 +653,9 @@ static void add_extra(list_t *l) {
   U("store.attach.shed", x.att_shed);
   U("store.attach.newest_first", x.att_newest);
   U("store.attach.queued", x.att_queued);
+  U("store.attach.fg_waiting", x.att_fg_waiting);
+  U("store.attach.bg_requests", x.att_bg_requests);
+  U("store.attach.fg_drift", x.att_fg_drift);
   U("store.cold_page.mincore", x.cold_mincore);
   U("store.cold_page.cached", x.cold_cached);
   U("store.cold_page.not_resident", x.cold_pages);

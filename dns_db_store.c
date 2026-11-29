@@ -1818,6 +1818,7 @@ static bool extra_status_cb(store_extra_t *x) {
   x->hot_threads = atomic_load(&G.hot_nthr);
   x->hot_per_s = hot_rate(x->hot_attached);
   park_attach_counts(&x->att_shed, &x->att_newest, &x->att_queued);
+  park_fg_counts(&x->att_fg_waiting, &x->att_bg_requests, &x->att_fg_drift);
   store_nofault_counts(&x->cold_mincore, &x->cold_cached, &x->cold_pages);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
@@ -2684,13 +2685,15 @@ static bool attach_job_prep(const park_attach_req_t *q, att_job_t *j) {
 static _Atomic uint64_t g_cold_walks, g_cold_found;
 #ifdef KARIDNS_TEST_EVICT
 static uint32_t g_test_cold_walk_us;                          /* TEST ONLY (karidns-evict): KARIDNS_TEST_COLD_WALK_US, a walk that waits as for the disk (read at the store's open, before the store threads start) */
+static uint32_t g_test_bg_attach_us;                          /* TEST ONLY (karidns-evict): KARIDNS_TEST_BG_ATTACH_US, a background attach (priority 2) that waits as for the disk: its requests stay pending (run_db_firstfill_latency_test.sh phase 6) */
+static void test_nap_us(uint32_t us) {
+  struct timespec ts = { .tv_sec = us / 1000000u, .tv_nsec = (long)(us % 1000000u) * 1000L };
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
 #endif
 static void cold_job(const park_attach_req_t *q) {
 #ifdef KARIDNS_TEST_EVICT
-  if (g_test_cold_walk_us) {
-    struct timespec ts = { .tv_sec = g_test_cold_walk_us / 1000000u, .tv_nsec = (long)(g_test_cold_walk_us % 1000000u) * 1000L };
-    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
-  }
+  if (g_test_cold_walk_us) test_nap_us(g_test_cold_walk_us);
 #endif
   zref_t z;
   rcu_aux_read_lock();
@@ -2726,6 +2729,9 @@ void db_store_cold_counts(uint64_t *walks, uint64_t *found) {
 
 /* An attach request by the zone's name (the engine's background attach of a CNAME or glue target, a transfer thread, the sibling of a zone) */
 static void attach_job(const park_attach_req_t *q, unsigned fl) {
+#ifdef KARIDNS_TEST_EVICT
+  if (q->prio == 2 && g_test_bg_attach_us) test_nap_us(g_test_bg_attach_us);
+#endif
   attach_zone_x(q->view, q->zone, STORE_NONE, ATTF_SIB | fl | (q->prio == 2 /* park_attach_request_bg() */ ? ATTF_BG : 0));
 }
 
@@ -2768,6 +2774,8 @@ static void *attach_thread(void *arg) {
   while (!atomic_load_explicit(&G.astop, memory_order_acquire)) {
     if (attach_drain(jobs, ri)) park_wake_flush();
     if (park_attach_sleep_prepare()) continue;
+    if (park_fg_drift_check(mono_ns() / 1000000))                 /* (plan A C8: nothing is pending and the count of waited-for attaches stayed above 0 for 10 s: a bug, said once, store.attach.fg_drift) */
+      syslog(LOG_WARNING, "[Store] the count of attach requests that queries wait for stays above 0 with none pending (store.attach.fg_drift): the fill and the checkpoints are held for nothing; please report it");
     struct kevent ev;
     struct timespec to = { 0, 200000000L };
     (void)kevent(G.akq, NULL, 0, &ev, 1, &to);
@@ -4498,6 +4506,8 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     if (cp && *cp) atomic_store_explicit(&store_test_cold_pct, (uint32_t)strtoul(cp, NULL, 10), memory_order_relaxed);
     const char *cw = getenv("KARIDNS_TEST_COLD_WALK_US");      /* (... and walks that take this long: a ceiling of the walks that a short test can pass) */
     if (cw && *cw) g_test_cold_walk_us = (uint32_t)strtoul(cw, NULL, 10);
+    const char *ba = getenv("KARIDNS_TEST_BG_ATTACH_US");      /* (... and background attaches that take this long: their requests stay pending, plan A C8) */
+    if (ba && *ba) g_test_bg_attach_us = (uint32_t)strtoul(ba, NULL, 10);
   }
   o.mem_limit = dbreg_cache_limit();                        /* (0.7: the index delta of a first fill and the build of ix / sx stay within an eighth of memory-limit; the ticker follows a reload) */
 #endif
@@ -4533,7 +4543,7 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
   }
 #endif
   store_open_segments(st);                                   /* (0.7 fix 7: the worker's attach looks at pages of segments that are open) */
-  store_set_ck_slow_fn(st, park_attach_pending);             /* (0.7 first-fill latency, W2: a bulk checkpoint writes slowly while attaches of queries wait) */
+  store_set_ck_slow_fn(st, park_fg_waiting);                /* (0.7 first-fill latency, W2: a bulk checkpoint writes slowly while attaches of queries wait; plan A C8: only those a query waits for, not the engine's background ones) */
   set_load(g_dir.dirfd);                                     /* the settings texts: a zone that is not in memory is answered and attached with them */
   store_stats_t ss;
   store_stats(st, &ss);
