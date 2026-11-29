@@ -63,7 +63,7 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   its way; a fill that queries stall is counted (`store.ingest.fill_stalled_windows`, one WARNING a minute) and goes on
   by itself; one in which reads of the database fail is counted apart (`store.ingest.fill_failed_windows`). The loader
   drops a request of the fill that waited 30 s (the Backend gave it up), and a request it did not answer in time is
-  counted apart (`store.ingest.fetch_timeouts`), not as a failed read of the database. While attaches of queries queue up the fill is held to 32 in flight (`store.ingest.fill_throttled`).
+  counted apart (`store.ingest.fetch_timeouts`), not as a failed read of the database. While attaches of queries queue up the fill is held to a quarter of `fetch-concurrency` in flight (at most 32; `store.ingest.fill_throttled`).
 - **The unlogged first fill begins when the store opens empty** (#279), not at the first pass: under
   queries from the start the lookups used to make the store non-empty and the whole fill ran with its journal. With
   no pass in 10 minutes it is given up (logged fill). Secondary copies are never written in it (put off to its end).
@@ -409,6 +409,9 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
 
 ### Documentation / tools
 
+- `karictl store` shows the time the fill's limit was below its maximum (`store.ingest.fill_throttled_ms`), the part of it
+  with a checkpoint as the only reason (`.fill_throttled_ck_ms`) and the limit used last (`.fill_limit`); docs: the
+  fill's share while held is a quarter of `fetch-concurrency` (4 by default), not 32 bodies (#323).
 - dag prints type 128 as `NXNAME` (RFC 9824), also in NSEC type bit maps; dig 9.20 prints `TYPE128` (an intentional
   difference, docs/dag.md) (#293).
 - `karicheck zone` and `karidns-dbloader --check` (`dns_zone_lint.c`) warn about the NSEC chain (a duplicate NSEC, one

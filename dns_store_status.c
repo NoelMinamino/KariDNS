@@ -596,6 +596,9 @@ static void add_lookup(list_t *l) {
   U("store.park.drop.failed", k->drop_zone_failed);
   U("store.ingest.journal_wait_slices", k->jw_slices);
   U("store.ingest.fill_throttled", k->fill_throttled);
+  U("store.ingest.fill_throttled_ms", k->fill_throttled_ms);
+  U("store.ingest.fill_throttled_ck_ms", k->fill_throttled_ck_ms);
+  U("store.ingest.fill_limit", k->fill_limit);
   U("store.ingest.fill_stalled_windows", k->fill_stalls);
   U("store.ingest.fill_failed_windows", k->fill_failed_windows);
   U("store.ingest.fetch_timeouts", k->fetch_timeouts);
