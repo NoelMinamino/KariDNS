@@ -22,6 +22,27 @@ done
 # a call that has not ended after 10 minutes is killed: an update is then counted as a failed fetch, and an install goes to archive.ubuntu.com once more.
 APT="sudo timeout -k 30 600 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
 
+# APT_ARCHIVES=DIR (set by the workflow, restored and saved with actions/cache): the .deb files go to DIR instead of /var/cache/apt/archives.  apt-get
+# install uses a .deb found there instead of downloading it, and when the package lists cannot be fetched at all (an Ubuntu archive outage, flake
+# row 109: every mirror down for 18 minutes) the packages are installed from DIR with dpkg (install_cached below).
+CACHED=no
+if [ -n "${APT_ARCHIVES:-}" ]; then
+    sudo mkdir -p "$APT_ARCHIVES/partial"
+    APT="$APT -o Dir::Cache::archives=$APT_ARCHIVES"
+    # apt leaves partial/ (mode 700, owned by _apt) and lock behind; actions/cache runs as the runner user and must be able to read every file
+    trap 'sudo rm -rf "$APT_ARCHIVES/partial" "$APT_ARCHIVES/lock"; sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"' EXIT
+    ls "$APT_ARCHIVES"/*.deb >/dev/null 2>&1 && CACHED=yes
+    echo "apt-install.sh: .deb cache $APT_ARCHIVES ($CACHED = it holds files)"
+fi
+
+# Offline path: dpkg -i of every cached .deb.  The cache holds the .debs the earlier run downloaded for the same package list on the same runner image, so
+# dependencies that were missing then are in it.  dpkg --dry-run first: it checks the dependencies, so nothing is half-installed when one is missing.
+install_cached() {
+    [ "$CACHED" = yes ] || return 1
+    sudo dpkg -i --dry-run "$APT_ARCHIVES"/*.deb >/dev/null 2>&1 || return 1
+    sudo dpkg -i "$APT_ARCHIVES"/*.deb
+}
+
 use_archive() {
     echo "apt-install.sh: using http://archive.ubuntu.com/ubuntu/ instead of the runner's mirror list"
     if [ -f /etc/apt/apt-mirrors.txt ]; then
@@ -48,7 +69,14 @@ for try in 1 2 3; do
     [ "$try" -lt 3 ] && sleep 15
 done
 
-[ "$fetched" = no ] && use_archive
+if [ "$fetched" = no ]; then
+    if install_cached; then
+        echo "apt-install.sh: package lists could not be fetched; installed from the .deb cache ($APT_ARCHIVES), no download"
+        exit 0
+    fi
+    echo "apt-install.sh: package lists could not be fetched and the .deb cache is missing or incomplete; trying archive.ubuntu.com"
+    use_archive
+fi
 
 rc=0
 $APT install -y "$@" || rc=$?

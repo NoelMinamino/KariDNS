@@ -202,8 +202,20 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Runner image version
+        id: apt-image
+        run: echo "v=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: apt .deb cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-${{ runner.os }}-dpkg-dev--${{ steps.apt-image.outputs.v }}
+          restore-keys: apt-${{ runner.os }}-dpkg-dev--
+
       - name: Install Debian packaging tools on host
         run: |
+          export APT_ARCHIVES=$HOME/apt-archives
           sh .github/scripts/apt-install.sh dpkg-dev   # survives a mirror the runner cannot reach
 
       - name: Build binary and RPM in Rocky Linux 9 container (glibc 2.34 compatibility)
