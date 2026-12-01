@@ -304,6 +304,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A malformed Extended AXFR `TINYDNS_WRAP` record was stored without RDATA** (#PR): a secondary that received a 65406 record whose
+  wrapped RR did not parse, or did not fit 4096 octets, stored an RR of the wrapped type with no RDATA and served it (octets after the
+  wrapped RDATA were ignored). The transfer is now refused and the zone keeps its copy, as for any other malformed RR (log: `rejecting transfer: ... TINYDNS_WRAP ...`).
 - **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
