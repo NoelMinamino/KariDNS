@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-01" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -315,12 +315,19 @@ Send DNS NOTIFY messages for \fB<zone>\fR now: to the \fBalso\-notify\fR servers
 and to the addresses of the zone's apex NS hosts, except the host named in the
 SOA MNAME field (RFC 1996 \[u00A7]3.2). Zones served from a database are found
 too; one that is hidden by a configured zone or a catalog member of the same
-name answers \fBERROR zone is not served from the database ...\fR. A database
-zone of the zone store (0.7) that is not in memory is attached first (the answer
-is \fBOK (the zone is not in memory: it is attached first)\fR), and its NOTIFY
-is sent when it is there; if a name server of the zone is in another stored zone
-that is not in memory, that zone is asked for too and the NOTIFY waits for it
-for a second at the most.
+name answers \fBERROR zone is not served from the database ...\fR, and one with
+no version loaded (rejected before any was applied) \fBERROR the zone has no
+version loaded from the database ...\fR. A database zone whose data
+\fBmemory\-limit\fR took out of memory is sent from the apex the server keeps
+for it (the answer is \fBOK (the zone is not in memory: sent from its apex)\fR);
+a name server whose address the apex does not give is sent to once the zone that
+holds the address has been read, and a zone with no apex (more than 8 NS names)
+is read first (see "NOTIFY for a zone that is out of memory" in
+\fBkaridns(8)\fR). A database zone of the zone store (0.7) that is not in memory
+is attached first (the answer is \fBOK (the zone is not in memory: it is
+attached first)\fR), and its NOTIFY is sent when it is there; if a name server
+of the zone is in another stored zone that is not in memory, that zone is asked
+for too and the NOTIFY waits for it for a second at the most.
 .TP 8
 \fBretransfer <zone> [view]\fR
 For a secondary zone (including a catalog member zone), discard the current
@@ -376,9 +383,10 @@ to holds RRSIG or DNSKEY records. KariDNS cannot sign, and a new serial would
 leave the SOA with a signature that does not match. Roll back where the zone is
 signed, or use \fBlocal\fR.
 .IP \(bu 2
-\fBthe zone was taken out of memory; nothing to roll back\fR (a database zone
-whose data left memory, or one hidden by a zone of the same name). What a later
-reload does:
+\fBthe zone was taken out of memory; nothing to roll back ...\fR (a database
+zone whose data \fBmemory\-limit\fR took out of memory: the previous version
+goes with it), or \fBzone is not served from the database (hidden by another
+zone of the same name); nothing to roll back\fR. What a later reload does:
 .IP \(bu 2
 \fBZone file.\fR \fBreload <zone>\fR and a full \fBreload\fR keep the
 rolled-back version while the file is the one that was read (same modification
@@ -426,23 +434,26 @@ result=<applied|rejected|shadowed (hidden by ...)>\fR and the last error, if
 any; a zone of the zone store (0.7) that is not in memory shows the record of
 the store (its serial and id) and \fB(in the zone store, not in memory)\fR, or
 \fB(in the zone store without a body yet: ...)\fR for a zone the store knows and
-has not read from the database yet. A secondary that applies settings received
-from its primary (Extended AXFR version 3, see karidns(8)) adds
-\fBsettings=primary\fR (and \fBnote: ...\fR when part of them is not in force,
-e.g. a TSIG key the received \fBallow\-transfer\fR names is not defined here). A
-secondary (0.7: of karidns.conf, a catalog member, or a database secondary) adds
-lines: \fBStore: copy serial <n>, <bytes> bytes, saved <UTC>\fR (its copy in the
-zone store; when the primary sent settings with the zone, followed by \fB, the
-settings of the primary kept\fR or \fB, the settings of the primary not kept (a
-restart asks for the whole zone)\fR; or \fBStore: no copy\fR, \fBStore: off\fR
-without a store, \fBStore: restore pending\fR while the start has not looked at
-the copy yet, \fBStore: not kept (...)\fR for a zone whose copy cannot be
-named), \fBLast\-refresh: <UTC>  Last\-attempt: <UTC> [(failed)]  Expires:
-<UTC>\fR, and when the zone is expired \fBExpired: since <UTC> (<duration>),
-serving stale data (serve\-stale)\fR or \fBExpired: since <UTC> (<duration>),
-answering SERVFAIL (serve\-stale no | secondary\-stale\-max <d> reached)\fR
-(karidns(8) "Secondary zones: the copies in the zone store"). \fBkarictl
-store\fR lists the copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
+has not read from the database yet; without the store, a zone whose data
+\fBmemory\-limit\fR took out of memory shows the serial the server keeps for it
+and \fB(not in memory: memory\-limit; a query reads it)\fR (before 0.7: \fB(no
+version loaded)\fR). A secondary that applies settings received from its primary
+(Extended AXFR version 3, see karidns(8)) adds \fBsettings=primary\fR (and
+\fBnote: ...\fR when part of them is not in force, e.g. a TSIG key the received
+\fBallow\-transfer\fR names is not defined here). A secondary (0.7: of
+karidns.conf, a catalog member, or a database secondary) adds lines: \fBStore:
+copy serial <n>, <bytes> bytes, saved <UTC>\fR (its copy in the zone store; when
+the primary sent settings with the zone, followed by \fB, the settings of the
+primary kept\fR or \fB, the settings of the primary not kept (a restart asks for
+the whole zone)\fR; or \fBStore: no copy\fR, \fBStore: off\fR without a store,
+\fBStore: restore pending\fR while the start has not looked at the copy yet,
+\fBStore: not kept (...)\fR for a zone whose copy cannot be named),
+\fBLast\-refresh: <UTC>  Last\-attempt: <UTC> [(failed)]  Expires: <UTC>\fR, and
+when the zone is expired \fBExpired: since <UTC> (<duration>), serving stale
+data (serve\-stale)\fR or \fBExpired: since <UTC> (<duration>), answering
+SERVFAIL (serve\-stale no | secondary\-stale\-max <d> reached)\fR (karidns(8)
+"Secondary zones: the copies in the zone store"). \fBkarictl store\fR lists the
+copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
 .TP 8
 \fBobservatory [zone [view]]\fR
 Display per-zone statistics for all zones, or only for the given zone (and

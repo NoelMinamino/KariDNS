@@ -2566,6 +2566,7 @@ static zdir_apex_t *apex_from_begin(const kdb_zone_begin_t *zb, bool want_naddr)
   a->glue_len = zb->glue_len;
   a->naddr_len = naddr;
   a->n_ns = (uint8_t)n;
+  a->from_image = 0;
   memcpy(a->data, tmp, off);
   return a;
 }

@@ -781,6 +781,8 @@ typedef struct zdir_apex {
   uint32_t serial, soa_ttl, refresh, retry, expire, minimum, ns_ttl;
   uint16_t mname_len, rname_len, ns_len, glue_len, naddr_len;
   uint8_t n_ns;
+  uint8_t from_image;        /* 1: made from the image of the zone when it left memory (apex_from_image()): an image has no address of a name outside the zone, so naddr_len 0 does
+                              * not mean that the loader found none, and a NOTIFY looks for such an address in the zone that holds the name (notify_apex_targets()) */
   uint8_t data[];
 } zdir_apex_t;
 #define ZDIR_APEX_NS_MAX 8        /* NS targets of an apex (= KDB_APEX_NS_MAX, dns_db_stream.h; dns_db_ingest.c checks) */

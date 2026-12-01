@@ -552,7 +552,7 @@ static void *zv_thread(void *arg) {
 }
 
 zone_db_entry_t *glue_shared_entry(view_snapshot_t *view, const view_snapshot_t *owner, const char *domain);      /* (dns_snapshot_rcu.c) */
-void notify_zone_by_name(const char *view, const char *zone);               /* (dns_server_core.c: the control thread's NOTIFY of a zone by name) */
+bool notify_zone_by_name(const char *view, const char *zone);             /* (dns_server_core.c: the control thread's NOTIFY of a zone by name) */
 extern int g_notify_ipc[2];                                                  /* (dns_server_core.c: where the NOTIFY messages go to the Frontend; a test reads them) */
 extern int g_notify_test_fail;                                               /* (dns_dynamic_update.c: the next this many NOTIFY messages cannot be made) */
 

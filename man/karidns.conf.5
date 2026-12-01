@@ -6454,14 +6454,23 @@ zone that is new to the directory, or whose serial did not change, is not
 memory\fR whose NS host is in another zone of the view that is out of memory (a
 provider's zone) finds the address, besides in the image of a sibling that is in
 memory, in the glue of the apex of that zone when the host is one of its own NS
-hosts inside it (\fBns1.provider.test\fR of \fBprovider.test\fR); a host that is
-not an NS host of its own zone has no address for a zone in memory (the loader's
-addresses come with the summary of the zone that has the NS record, not with its
-body), so that zone gets no NOTIFY to that host, as before; \fBnotify\-delay\fR
-does not apply to a zone that is out of memory (there is no per-zone state to
-keep it in), and the observatory counts of \fBnotify_sent\fR are not kept for it
-(the log line \fB[Notify] zone '...' (data out of memory): NOTIFY to N
-address(es)\fR is).
+hosts inside it (\fBns1.provider.test\fR of \fBprovider.test\fR); for a host
+that is not an NS host of its own zone (\fBns2.provider.test\fR) that zone is
+read, as a query reads a sibling whose glue it needs, and the NOTIFY goes at
+once to the addresses it has and a little later to that host (a wait of at most
+about 8 seconds; each host gets one NOTIFY; before 0.7 that host got none). The
+same holds for a zone out of memory whose apex was made from its own image when
+memory-limit took it out (an image has no address of a host outside the zone,
+and the loader's addresses come with a summary, not with a body), and a zone out
+of memory with no apex of its version (more than 8 NS names, or an apex the
+loader could not give) is read itself, since its NS hosts are not known without
+it (a zone read for a NOTIFY stays in memory afterwards and leaves it as any
+other under \fBmemory\-limit\fR, as with the zone store); \fBkarictl notify\fR
+of a zone out of memory works the same way (0.7; before, it answered that the
+zone was hidden and sent nothing). \fBnotify\-delay\fR does not apply to a zone
+that is out of memory (there is no per-zone state to keep it in), and the
+observatory counts of \fBnotify_sent\fR are not kept for it (the log line
+\fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for
