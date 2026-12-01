@@ -1437,14 +1437,17 @@ read because the residency bitmap of the index called their page resident (one
 bit a page, no system call), the lookups that met a page not known resident
 (each ends a lookup: the name is handed to a store thread)
 .TP 8
-\fBstore.cold_page.res_ix_swept\fR, \fB.res_ix_found\fR, \fB.res_ix_gone\fR, \fB.res_ix_seeded\fR, \fB.res_ix_recorded\fR
+\fBstore.cold_page.res_ix_swept\fR, \fB.res_ix_found\fR, \fB.res_ix_gone\fR, \fB.res_ix_seeded\fR, \fB.res_ix_recorded\fR, \fB.res_ix_seeds\fR, \fB.res_ix_seed_us_last\fR, \fB.res_ix_seed_us_max\fR
 0.7: the residency bitmap of the name index (one bit a 4 KiB page; a 100M-zone
 index about 64 KB): the pages the residency thread's sweep looked at (at most
 65,536 a second, a pass at most once a second), the bits it set, the bits it
 cleared (a page that had left memory while the bitmap called it resident: a
 worker may have waited for the disk on it once), the bits set by the seed when
 an index generation is published or the store opened (the warm-up after a
-restart), the bits the store threads set for the slots they read
+restart), the bits the store threads set for the slots they read; the seeds
+made, and the time of the last one and of the longest (microseconds: one
+\fBmincore(2)\fR pass over the whole index, made by the thread that publishes it
+or opens the store, never a worker)
 .TP 8
 \fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_entries\fR
 0.7: the table of image pages the worker's attach reads instead of calling
