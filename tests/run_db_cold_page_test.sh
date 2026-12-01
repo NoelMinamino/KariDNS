@@ -167,7 +167,7 @@ conf ""
 start_srv
 snap A; load real $((CEIL / 2)) "$SECS"; waitfor 30 queue_empty; snap B
 [ "${SENT:-0}" -gt 0 ] && [ "${COMP:-0}" = "$SENT" ] && [ "${LATE:-1}" = 0 ] && [ "$(d A B attach_shed)" = 0 ] && pass "every query answered in time, nothing dropped (handed off $(d A B cold_page_handed_off): the pages a host keeps in memory)" || fail "defaults: $COMP of $SENT answered in time, $LATE late, shed $(d A B attach_shed)"
-echo "    store.cold_page: mincore $(sf store.cold_page.mincore), cached $(sf store.cold_page.cached), not resident $(sf store.cold_page.not_resident)"
+echo "    store.cold_page: mincore $(sf store.cold_page.mincore), cached $(sf store.cold_page.cached), not resident $(sf store.cold_page.not_resident); residency table: hit $(sf store.cold_page.res_hit), miss $(sf store.cold_page.res_miss), stale $(sf store.cold_page.res_stale), asked $(sf store.cold_page.res_asked), dropped $(sf store.cold_page.res_dropped), recorded $(sf store.cold_page.res_recorded), gone $(sf store.cold_page.res_gone)"
 stop_srv
 
 echo
