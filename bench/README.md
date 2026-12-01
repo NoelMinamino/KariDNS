@@ -52,6 +52,8 @@ Data: `gen.pl N` makes N domains `zK.test`, each SOA + 2 NS + 7 A (10 records), 
 | `cell.sh` | driver | one cell: start, ready, pre-flight, all knees, stop |
 | `knee.sh` | driver | one knee search (probe, gallop, bisect, latency run); appends `runs.tsv` |
 | `flags.pl`, `summ.pl` | driver | client-bound flags from `runs.tsv`; markdown summary table |
+| `sender.sh`, `sender_summ.pl` | driver | sender-capacity mode and its summary table ("Sender capacity") |
+| `server/reflect.sh` | server | the sink of the sender mode (`dnsqps --reflect`, socket or raw) |
 | `server/server.sh` | server | start / stop / check / pids / ready of every server |
 | `server/samp.pl` | server | per-second RSS and CPU of a process tree |
 | `server/gen.pl`, `server/gendb.sh` | server | zone files and query file; the same data as SQLite3 files and PostgreSQL databases |
@@ -95,6 +97,16 @@ Many source addresses stress the server's per-client paths (RRL, cookies, per-so
 2. On the server host add a **temporary** route that sends the range to the client: `route add -net 198.18.0.0/15 <CLIENT_IP>`; delete it afterwards and note the times. The range must lie inside 198.18.0.0/15 (RFC 2544) or `dnsqps` refuses it.
 3. First measure the sender's own ceiling with the one-address row (`SRC_PREFIX=<CLIENT_IP>/32`) and the `dnsqps --null-target` mode, so that no row is client-bound.
 4. `SRC_PREFIX=198.18.0.0/20 sh chain.sh` (4096 addresses) and `SRC_PREFIX=<CLIENT_IP>/32 sh chain.sh` (1 address). The label gets `_b20` / `_b32`. Set `CHAIN_SIZES` and `CHAIN_FORMS` to the rows you want.
+
+## Sender capacity
+
+`sender.sh` measures the other side: how many queries per second a load generator can **send**, so that the figures of `dnsqps` can be put next to those of `dnsperf` on the same hardware. No DNS server runs: the sink is `dnsqps --reflect` on the server host (`server/reflect.sh`), which answers every datagram, so no server's limit is in the figure.
+
+* **Sinks.** `sock`: a socket reflector on `SINK_IP:53` (one thread; for `dnsperf` and the socket paths). `raw`: a netmap reflector on `SINK_IFACE` (with `SINK_MAC`), which answers ARP as well, for the kernel-bypass paths; netmap takes the NIC away from the host's stack, so give it a NIC you do not log in through. Without `SINK_IFACE` the raw rows use the socket reflector and say so in the `sink` column. **If every point converges to one number, that number is the sink's**; read `completed` against `sent` too.
+* **Points** (groups of `sender.sh GROUP...`; the default is `dnsperf sendto mmsg netmap spread opts agents`): `dnsperf` (sockets) and `dnsqps --io=sendto` and `--io=mmsg` with `-T` 1, 2, 4, 6, 8; `netmap` raw frames with `-T` 1, 2, 4 (one queue: say where the ring is the limit); `spread`, netmap with a source range `-b` (the raw sink answers every source, so `completed` counts; with a socket sink it would need the route of "Source-address spread"); `opts`, the cost of per-query work: `+edns`, `+cookie=random` on mmsg and on netmap, and a 0x20 option if your `dnsqps` has one (`SENDER_0X20_OPT`; this one has none, so the row is not run); `agents`, a controller on the client host and an agent on `AGENT_SSH` (`--agents`; the merged report is the sum, the agent's own CPU is not sampled; the agent host needs `dnsqps` at the same paths); `xdp` on a Linux client (`--io=xdp`, `-T` of `SENDER_XDP_T`; with a one-queue NIC only 1). TCP mode: not in this `dnsqps`; the output says so.
+* **Run** each point `SENDER_SECS` (20) seconds, `SENDER_RUNS` (3) times, without `-Q` (as fast as the tool goes), `SENDER_FLOWS` (192) flows. For a Linux client use its own configuration file: `BENCH_CONF=/path/linux.conf sh deploy.sh`, then `BENCH_CONF=... SENDER_GROUPS="dnsperf sendto mmsg xdp" sh sender.sh`. `SENDER_DRYRUN=1` prints every command and runs nothing.
+* **What is recorded** per run (`results/sender/sender.tsv`): sent, completed, lost, loss %, sent qps, completed qps, the request size, the wire rate in Mbit/s (payload + 66 octets per frame: UDP, IP, Ethernet, FCS, preamble, gap; at least 84), the link's line rate in packets per second for that frame size (`LINK_MBIT`, 1000 for 1 GbE) and the sent rate as a share of it, and the sender's own RSS and CPU (mean and peak, sampled every second; on Linux from `/proc`). `perl sender_summ.pl results/sender` prints the table: one row per point, the median of its runs (the range of the sent rate in brackets).
+* A sent rate close to the line rate is the wire's limit, not the tool's. A VM's virtio path has its own ceiling; compare modes on the same machine only.
 
 ## A small VPS
 

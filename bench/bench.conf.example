@@ -60,3 +60,19 @@ CHAIN_TOOLS="dnsqps dnsperf"        # both tools on every row
 
 # ---- source-address spread mode (README "Many source addresses"; dnsqps only, netmap) ----
 # SRC_PREFIX=198.18.0.0/20          # uncomment or export per run: 4096 source addresses; use $CLIENT_IP/32 for the one-address control row
+
+# ---- sender-capacity mode (sender.sh; README "Sender capacity") ----
+# The sink is `dnsqps --reflect` on the server host ($SERVER_DIR/bin/dnsqps unless SINK_DNSQPS_BIN says otherwise); no DNS server runs for these rows.
+SINK_IP=$SERVER_IP                  # the address of the sink (port 53)
+SINK_IFACE=                         # server host NIC for the RAW (netmap) reflector; netmap takes it away from the host's stack: not the one you ssh through.  Empty: raw rows use the socket reflector
+SINK_MAC=                           # the MAC address of that NIC (the raw reflector answers to it)
+SINK_DNSQPS_BIN=                    # default $SERVER_DIR/bin/dnsqps
+LINK_MBIT=1000                      # line rate of the link, for "line %"
+CLIENT_SUDO=sudo                    # prefix of the raw rows (netmap, xdp need root); empty if the bench user is root
+# SENDER_SECS=20 SENDER_RUNS=3 SENDER_FLOWS=192 SENDER_SIZE=100          # per point; SENDER_SIZE must be in CHAIN_SIZES (deploy.sh makes its query file)
+# SENDER_T_LIST="1 2 4 6 8" SENDER_NETMAP_T="1 2 4" SENDER_XDP_T="1"      # thread counts; a one-queue NIC: raw rows with 1
+# SENDER_GROUPS="dnsperf sendto mmsg netmap spread opts agents"          # Linux client: "dnsperf sendto mmsg xdp"
+# SENDER_SPREAD_PREFIX=198.18.0.0/20   SENDER_OPT_T=4   SENDER_0X20_OPT=  SENDER_XDP_EXTRA="--xdp-mode skb"
+AGENT_SSH=                          # second client host (user@host) for the "agents" group; it needs dnsqps at the same DNSQPS_BIN and CLIENT_DIR paths
+AGENT_ADDR=                         # host:port the agent listens on and the controller connects to, e.g. 198.51.100.21:5301
+AGENT_SUDO=                         # prefix for the agent if it needs root (raw paths); the agent uses --io=mmsg

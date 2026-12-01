@@ -1,8 +1,9 @@
 # lib.sh -- sourced (not run) by the driver scripts: the configuration, the ssh helpers, the label suffix.
 # The driver runs on your workstation (any POSIX sh with ssh, scp, awk, sed, perl); the DNS servers and the load generators run on the two hosts.
 BD=$(cd "$(dirname "$0")" && pwd)
-[ -f "$BD/bench.conf" ] || { echo "$BD/bench.conf not found: copy bench.conf.example to bench.conf and edit it" >&2; exit 2; }
-. "$BD/bench.conf"
+CONF=${BENCH_CONF:-$BD/bench.conf}     # BENCH_CONF: another file, e.g. one per client host
+[ -f "$CONF" ] || { echo "$CONF not found: copy bench.conf.example to bench.conf and edit it" >&2; exit 2; }
+. "$CONF"
 RD=${RD:-$RESULTS_DIR}; case $RD in /*|?:*) ;; *) RD=$PWD/$RD;; esac; export RD     # raw data: never commit or publish it
 SO="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15 $SSH_EXTRA_OPTS"
 srv() { ssh $SO $SERVER_SSH "$@"; }
