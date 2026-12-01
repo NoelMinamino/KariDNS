@@ -68,7 +68,7 @@ trap cleanup EXIT INT TERM
 
 fail() {
     echo "[FAIL] $*"
-    for f in "$W"/diff.txt "$W"/primary.log "$W"/ext.log "$W"/ixfr.log "$W"/relay.log; do
+    for f in "$W"/diff.txt "$W"/noanswer.txt "$W"/primary.log "$W"/ext.log "$W"/ixfr.log "$W"/relay.log; do
         [ -s "$f" ] && { echo "=== $f ==="; tail -n 60 "$f"; }
     done
     exit 1
@@ -177,6 +177,7 @@ EOF
 
 {
     echo "options { port $PPORT; bind-address { 127.0.0.1; }; pid-file \"none\"; $USER_OPT };"
+    echo "control-channel { socket \"$W/primary.sock\"; algorithm hmac-sha256; secret \"ZG5zc2VjLXNlY29uZGFyeS10ZXN0LWtleS0wMDE=\"; };"
     for z in $ZONES; do
         echo "zone \"$z\" { type master; file \"$W/$z.signed\"; allow-transfer { 127.0.0.1; }; };"
     done
@@ -237,6 +238,19 @@ ask() {
         { print sec " " $0 | "sort" }'
 }
 
+# ask_diag NAME TYPE PORT KARICTL LOG CONF: ask, and when the query got no answer (CI flake row 104, 2026-11-24: one query to the primary timed out
+# in the 5 s of dag's one try while the secondary asked next answered) the host's UDP and netisr counters since the try, the server's ipcstats
+# and threads (tests/lib_proc.sh kari_noanswer_diag) into $W/noanswer.txt, which fail() prints: the next occurrence says where the datagram went
+PCTL="$KARICTL -s $W/primary.sock -f $W/karictl.conf"
+ask_diag() {
+    kari_try_snap "$W/na.$3" "$4" || true
+    ask "$1" "$2" "$3" > "$W/ask.out"
+    if grep -q 'timed out\|no servers could be reached' "$W/ask.out"; then
+        kari_noanswer_diag "$W/na.$3" "$4" "$5" "$3" "$1" "$2" "$6" >> "$W/noanswer.txt" 2>&1 || true
+    fi
+    cat "$W/ask.out"
+}
+
 QUERIES="@ SOA
 @ NS
 @ DNSKEY
@@ -269,8 +283,8 @@ compare() {
         printf '%s\n%s\n' "$QUERIES" "$3" | while read -r name type; do
             [ -n "$name" ] || continue
             if [ "$name" = "@" ]; then q=$z; else q=$name.$z; fi
-            ask "$q" "$type" $PPORT > "$W/p.txt"
-            ask "$q" "$type" "$2" > "$W/s.txt"
+            ask_diag "$q" "$type" $PPORT "$PCTL" "$W/primary.log" "$W/primary.conf" > "$W/p.txt"
+            ask_diag "$q" "$type" "$2" "" "" "" > "$W/s.txt"
             if ! diff "$W/p.txt" "$W/s.txt" > "$W/d.txt"; then
                 { echo "--- $q $type (< primary, > secondary port $2)"; cat "$W/d.txt"; } >> "$W/diff.txt"
             fi

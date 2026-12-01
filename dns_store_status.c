@@ -520,6 +520,7 @@ static void add_recon(list_t *l) {
   U("store.lock.records_holds_slow", r->rec_holds_slow);
   U("store.lock.records_hold_max_us", r->rec_hold_max_us);
   U("store.lock.records_hold_p999_us", store_status_fine_pct(r->rec_hold_fine, 999, r->rec_hold_max_us * 1000));
+  add_s(l, "store.lock.records_hold_max_site", r->rec_hold_max_site ? r->rec_hold_max_site : "-");
   U("store.recon.settle_errors", r->settle_errors);
   U("store.recon.batch_store_errors", r->batch_store_errors);
   U("store.recon.batch_store_last_error", r->batch_store_last < 0 ? -r->batch_store_last : 0);

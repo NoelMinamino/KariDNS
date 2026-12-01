@@ -308,9 +308,16 @@ static _Atomic unsigned g_rec_waiters;         /* threads that found the mutex t
 /* 0.7 fix A: every hold and every wait of the mutex is timed (store.lock.records_*): a hold that waits for the disk shows here */
 static int64_t g_rec_t0;                       /* (g_rec_mu) when the holder took it */
 static _Atomic uint64_t g_rec_holds, g_rec_slow, g_rec_hold_max_us, g_rec_wait_max_us;
-static void rec_max(_Atomic uint64_t *m, uint64_t v) {
+/* the function that took the mutex (g_rec_mu; a static string: __func__) and the one of the longest hold (store.lock.records_hold_max_site): CI flake row 53 saw a hold of
+ * 647 ms on a loaded host, and nothing said whose (the writer lock of the store names its site, this one did not) */
+static const char *g_rec_site;
+static _Atomic(const char *) g_rec_max_site;
+static bool rec_max(_Atomic uint64_t *m, uint64_t v) {   /* true: v is the new maximum */
   uint64_t c = atomic_load_explicit(m, memory_order_relaxed);
-  while (v > c && !atomic_compare_exchange_weak_explicit(m, &c, v, memory_order_relaxed, memory_order_relaxed)) {}
+  while (v > c) {
+    if (atomic_compare_exchange_weak_explicit(m, &c, v, memory_order_relaxed, memory_order_relaxed)) return true;
+  }
+  return false;
 }
 /* 0.7, the journal ring (store_defer()): the store calls of a thread inside the records lock do not wait for their journal record; the thread waits for them when it leaves
  * the lock (store_settle() in rec_unlock(), with no lock held), so that the records lock is never held while the journal is written.  The ingest and the reconcile threads defer
@@ -325,7 +332,8 @@ void db_store_defer_thread(bool on) {
   t_df_perm = on;
   if (st) (void)store_defer(st, on);                   /* (on: taken lazily by rec_lock() when the store comes later; off: before the thread ends, its slot is freed) */
 }
-static void rec_lock(void) {
+#define rec_lock() rec_lock_at(__func__)
+static void rec_lock_at(const char *site) {
   if (t_rec_depth++ != 0) return;
   t_df_st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (t_df_st) (void)store_defer(t_df_st, true);      /* (idempotent for a thread that defers for good; -EAGAIN without a flusher: the calls then wait as before) */
@@ -336,16 +344,18 @@ static void rec_lock(void) {
     atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     g_rec_t0 = mono_ns();
     rec_max(&g_rec_wait_max_us, (uint64_t)(g_rec_t0 - w0) / 1000u);
+    g_rec_site = site;
     return;
   }
   g_rec_t0 = mono_ns();
+  g_rec_site = site;
 }
 static void rec_unlock(void) {
   if (--t_rec_depth != 0) return;
   const uint64_t h = (uint64_t)(mono_ns() - g_rec_t0) / 1000u;
   atomic_fetch_add_explicit(&g_rec_holds, 1, memory_order_relaxed);
   if (h >= 1000) atomic_fetch_add_explicit(&g_rec_slow, 1, memory_order_relaxed);
-  rec_max(&g_rec_hold_max_us, h);
+  if (rec_max(&g_rec_hold_max_us, h)) atomic_store_explicit(&g_rec_max_site, g_rec_site, memory_order_relaxed);   /* (still under the mutex: a hold and its site go together) */
   atomic_fetch_add_explicit(&g_rec_fine[store_fine_bucket_us(h)], 1, memory_order_relaxed);
   pthread_mutex_unlock(&g_rec_mu);
   store_t *st = t_df_st;
@@ -3430,6 +3440,7 @@ void db_recon_status(db_recon_status_t *out) {
   out->rec_holds_slow = atomic_load_explicit(&g_rec_slow, memory_order_relaxed);
   out->rec_hold_max_us = atomic_load_explicit(&g_rec_hold_max_us, memory_order_relaxed);
   out->rec_wait_max_us = atomic_load_explicit(&g_rec_wait_max_us, memory_order_relaxed);
+  out->rec_hold_max_site = atomic_load_explicit(&g_rec_max_site, memory_order_relaxed);
   for (unsigned k = 0; k < STORE_FINE_BUCKETS; k++) out->rec_hold_fine[k] = atomic_load_explicit(&g_rec_fine[k], memory_order_relaxed);
   out->settle_errors = atomic_load_explicit(&g_settle_errors, memory_order_relaxed);
   out->batch_store_errors = atomic_load_explicit(&g_batch_store_errors, memory_order_relaxed);

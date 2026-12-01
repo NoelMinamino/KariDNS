@@ -108,6 +108,7 @@ typedef struct store_recon {
   uint64_t rt_busy_pct, rt_entries_per_s, rt_queued, rt_apply_ns_per_entry, rt_entries, rt_pages, rt_full_stops, rt_group_records, rt_group_entries, rt_loop_max_us, rt_stream_max_us;
   /* 0.7 fix A: the mutex of the writers of the records (dns_db_store.c g_rec_mu): holds since the start, those of 1 ms or more, the longest hold, the longest wait for it (microseconds) */
   uint64_t rec_holds, rec_holds_slow, rec_hold_max_us, rec_wait_max_us;
+  const char *rec_hold_max_site;  /* the function of the longest hold (a static string; NULL: no hold yet) */
   uint64_t rec_hold_fine[STORE_FINE_BUCKETS];   /* 0.7: every hold of the records lock (store.lock.records_hold_p999_us) */
   uint64_t settle_errors;        /* 0.7: settles after the records lock that found the journal full or failed (the calls had returned 0) */
   uint64_t batch_store_errors;   /* batch ends whose commit failed (the cursor stays where it was durable) */
