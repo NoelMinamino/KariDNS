@@ -304,6 +304,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **The summary of a fetch carried no NOTIFY addresses** (`memory-limit` without the zone store): `karidns-dbloader`
+  answered a summary request (`FETCH_REQ` mode 1) with the apex of the zone (`ZONE_BEGIN` tags 15 to 21) but not
+  with tag 22, the addresses of the NS targets outside the zone that it had looked up in the database; the
+  summaries of a batch carried them. The Backend asks for such summaries after a reload that makes zones out of
+  memory keep an apex (`notify no` to `yes`, an `allow-transfer` added). When such a summary brought a new serial
+  (the zone had changed in the database and was not reloaded yet), the NOTIFY sent from it reached none of the
+  name servers whose address is in another zone that is out of memory too, and the batch of the same serial
+  that followed sent none either: those secondaries found the change at their next refresh. Both kinds of
+  summary now go through one encoder of tags 15 to 22 (`kdb_enc_apex()`). Tests: `test_batches_07` in
+  `test_db_sqlite3` (the summary on the wire), `run_db_batch_reads_test.sh` (`naddr=18`, both drivers),
+  `run_db_notify_test.sh` (`notify no` to `yes` with a serial that was not reloaded).
 - **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`

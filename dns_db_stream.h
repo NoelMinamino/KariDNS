@@ -330,6 +330,10 @@ int kdb_enc_i64(kdb_enc_t *e, uint16_t tag, int64_t v);
 int kdb_enc_bytes(kdb_enc_t *e, uint16_t tag, const void *p, size_t n);   /* n <= 65535 */
 int kdb_enc_str(kdb_enc_t *e, uint16_t tag, const char *s);               /* NUL not sent; also used for text */
 int kdb_enc_name(kdb_enc_t *e, uint16_t tag, const char *name);           /* the caller passes the canonical form */
+/* D1a steps 6-7: the apex of a summary, tags 15..22 of ZONE_BEGIN (15..20 always, 21 the glue and 22 the NOTIFY addresses when not empty); ns_lf: the NS
+ * names separated by LF.  The one encoder of every summary the loader sends (of a batch, dns_pdns_reader.c, and of a fetch, karidns_dbloader.c). */
+int kdb_enc_apex(kdb_enc_t *e, const char *mname, const char *rname, uint32_t minimum, uint32_t soa_ttl, uint32_t ns_ttl, const char *ns_lf,
+                 const uint8_t *glue, size_t glue_len, const uint8_t *naddr, size_t naddr_len);
 int kdb_enc_nest_begin(kdb_enc_t *e, uint16_t tag);                       /* one level */
 int kdb_enc_nest_end(kdb_enc_t *e);
 int kdb_enc_end(kdb_enc_t *e);                    /* patches the length; fails if above the type's limit */
