@@ -4,7 +4,7 @@
  * bound: when the holder is preempted (a CPU shared with other work, a vCPU the host does not run), a waiter that only spun took the CPU the holder needed to
  * give the lock back.  Flake row 103 (0.7): the producers of a worker's wake ring (the ingest thread and the store threads) spun on its lock while the holder
  * waited for a CPU (the spinners, which had slept before, likely kept a better ULE priority than the busy holder) for 1 to 3 s, and every
- * query that waited for the ingest thread or a store thread (a cold walk, an attach, a fetch: names with no zone too) waited as long (measured on pc101 with
+ * query that waited for the ingest thread or a store thread (a cold walk, an attach, a fetch: names with no zone too) waited as long (measured on a FreeBSD VM with
  * the CPUs busy: a producer off its CPU for 3.3 s inside park_wake_push_ask(), store.cold.max_us 3.3 s). */
 #ifndef DNS_SPIN_H
 #define DNS_SPIN_H

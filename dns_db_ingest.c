@@ -1653,7 +1653,7 @@ static uint32_t bulk_reserve(void) { return bulk_reserve_for(atomic_load_explici
 #define ING_FILL_NFREQ_MAX 1024
 #define ING_FILL_BATCH 128          /* the loader's batch of the fill (DB_IN_MAX of dns_db_driver.h, FETCH_BG_BATCH_MAX of karidns_dbloader.c) */
 /* the fill's bodies in flight while no query waits: DB_IN_MAX for each worker of the loader that reads the fill (loader-threads - 1, at least one: fq_bg_limit() of the loader), between
- * ING_FILL_NFREQ_MIN and ING_FILL_NFREQ_MAX.  pc31, PostgreSQL 10M zones, loader-threads 8: 256 in flight gave 14 zones a read and 10.8k zones/s, 896 gave 112 zones a read and 13.8k zones/s
+ * ING_FILL_NFREQ_MIN and ING_FILL_NFREQ_MAX.  the 8-CPU Xeon test server, PostgreSQL 10M zones, loader-threads 8: 256 in flight gave 14 zones a read and 10.8k zones/s, 896 gave 112 zones a read and 13.8k zones/s
  * (PostgreSQL is CPU-bound: the statements and the parallel reads both count) */
 static uint32_t fill_max_for(uint32_t loader_threads) {
   const uint32_t w = loader_threads > 1 ? loader_threads - 1 : 1;
@@ -1672,7 +1672,7 @@ static uint32_t fill_limit_of(uint64_t p, bool sat, uint32_t conc, uint32_t fmax
   return l > r ? (uint32_t)l : r;
 }
 /* 0.7 first-fill latency (W2): the attaches of stored zones for queries wait behind the fill's writes (the store threads read the segments while the fill writes them and its checkpoints sync
- * them: pc31, PostgreSQL 10M zones under load, store.cold.p99 1.4 s).  0.7 plan A: one signal says what waits for the paths the fill shares, the foreground pressure (fgp_t, fgp_read()), and the
+ * them: the 8-CPU Xeon test server, PostgreSQL 10M zones under load, store.cold.p99 1.4 s).  0.7 plan A: one signal says what waits for the paths the fill shares, the foreground pressure (fgp_t, fgp_read()), and the
  * fill's limit falls with what waits (fill_limit_of(): the queries that wait for the ingest thread and the attaches), and it is held to its old share while the store threads are behind on an attach ring (the age of park_cold_admit(), PARK_ATT_BEHIND_MS: one rule), or
  * while a checkpoint of the store runs and an attach waits (the reads of the attaches wait behind its sync; with no attach waiting the checkpoint holds nothing).  store.ingest.fill_throttled counts
  * the times the limit went below its maximum. */

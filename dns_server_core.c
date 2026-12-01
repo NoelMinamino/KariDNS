@@ -2312,7 +2312,7 @@ STATIC_TEST int sendmmsg_skip_failed(int fd, struct mmsghdr *msgs, int n, const 
 
 /* Router -> clients (B3 phase 3 fix): the replies msgs[0 .. n) on the client UDP socket fd.  A full queue (ENOBUFS: the interface's transmit
  * queue, as em0's one queue under 600k+ replies a second; EAGAIN: the socket) is a moment's state, not a reason to drop the rest of the batch
- * at once as sendmmsg_skip_failed() does: measured on pc31 at 700k offered, 225 ENOBUFS a second cost 980 replies a second, about 4.4 replies
+ * at once as sendmmsg_skip_failed() does: measured on the 8-CPU Xeon test server at 700k offered, 225 ENOBUFS a second cost 980 replies a second, about 4.4 replies
  * dropped per refusal.  The unsent tail is sent again, in order (so the replies of one socket keep their order): at once, then after pauses of
  * ROUTER_TX_PAUSE_US, until it has gone or ROUTER_TX_BUDGET_US have passed since the first refusal; what is still left is dropped and counted
  * (IPCD_RCLI_FULL: replies finally dropped; IPCD_RCLI_ERR: a reply that failed for its own reason, skipped as before).  The bound: one batch
@@ -3176,7 +3176,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
 
 /* ---- 0.7: a lookup that would wait for the disk (the cold overload of a large store) ----
  * A worker's first lookup of a query reads the store's tables in the no-fault mode (store_reader_nofault()): a page of ix, zt, zc or nx that is not in memory ends the lookup with zref.cold instead
- * of a fault that holds the worker for the disk (on pc31 with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
+ * of a fault that holds the worker for the disk (on the 8-CPU Xeon test server with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
  * queries waited past their clients' time-out).  The query is parked by its name (the key of a lookup: the view and the name, lookup_name()) and the name is handed to the store threads (park_cold_ask()):
  * one of them walks it, taking the faults on its own thread (several at once), and wakes the name; the query runs again with faults allowed (once: it has waited) and is answered from what the walk
  * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first), the newest-first

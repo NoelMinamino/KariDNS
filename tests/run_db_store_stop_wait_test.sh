@@ -83,7 +83,7 @@ start() {
     return 0
 }
 # gone SECONDS: the server (SRV, the Manager) has ended within SECONDS; ELAPSED is the time it took, in whole seconds of the wall clock (a count of 0.1 s sleeps runs
-# slow on a busy host: 15 s were counted as 13.1 s on pc101 next to a fuzzer, 2026-11-26)
+# slow on a busy host: 15 s were counted as 13.1 s on a FreeBSD VM next to a fuzzer, 2026-11-26)
 gone() { _g0=$(date +%s); ELAPSED=0; while [ "$ELAPSED" -lt "$1" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; ELAPSED=$(($(date +%s) - _g0)); done; ELAPSED=$(($(date +%s) - _g0)); ! kill -0 "$SRV" 2>/dev/null; }
 backend_pid() { sed -n 's/^KariDNS \([0-9]*\) - - \[Backend\] Shutting down.*/\1/p' "$T/$1" | head -1; }
 

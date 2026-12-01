@@ -4562,7 +4562,7 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
 
 /* 0.7 first-fill latency: the unlogged first fill (store_bulk_begin()) of a store that is empty is begun when the store opens for a database, before any query is served.  Before, it began with
  * the first pass, and only while the store held no zone record: under queries from the start the lookups of the first seconds record zones (db_recon_lookup()) before the pass begins, and the
- * whole fill ran logged (pc31, PostgreSQL 10M zones under 2500 queries a second: 2.5 GB of journal, about 45 checkpoints of up to 33 s, and the attaches of queries stalled in them).  A crash goes
+ * whole fill ran logged (the 8-CPU Xeon test server, PostgreSQL 10M zones under 2500 queries a second: 2.5 GB of journal, about 45 checkpoints of up to 33 s, and the attaches of queries stalled in them).  A crash goes
  * back to the checkpoint that began it, as for any unlogged fill: what came after (the zones the lookups recorded too) is read again (store_bulk_cut()).  It ends as a fill begun by a pass does
  * (bulk_end_check()), at a clean stop it is kept for the next start, and when no pass begins in BULK_EARLY_MAX_MS (no loader comes, the database cannot be read) it is given up and the store
  * keeps its journal.  Not with secondaries whose copies the store keeps (nondb_writers): a copy written in an unlogged fill would not be durable (dns_xfr_store.c ends the fill before it writes
