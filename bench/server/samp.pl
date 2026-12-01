@@ -7,9 +7,18 @@ my ($out, $secs, @roots) = @ARGV;
 sub tm { my $t = shift; my $s = 0; for my $p (split /:/, $t) { $s = $s * 60 + $p } $s }   # [[H:]M:]SS.ss
 sub snap {
   my (%par, %rss, %cpu);
-  open my $p, "ps -ax -o pid= -o ppid= -o rss= -o usertime= -o systime= |" or die;
-  while (<$p>) { my ($pid, $pp, $r, $u, $s) = split; $par{$pid} = $pp; $rss{$pid} = $r; $cpu{$pid} = tm($u) + tm($s); }
-  close $p; my @res;
+  if (-r "/proc/self/stat") {   # Linux: /proc/PID/stat (utime, stime in 1/100 s; rss in 4 KiB pages)
+    for my $dir (glob "/proc/[0-9]*") {
+      open my $s, "<", "$dir/stat" or next; my $l = <$s>; close $s; next unless defined $l && $l =~ /^(\d+) \(.*\) \S (\d+) (.*)$/s;
+      my ($pid, $pp, @f) = ($1, $2, split ' ', $3);   # @f starts at field 5
+      $par{$pid} = $pp; $cpu{$pid} = ($f[9] + $f[10]) / 100; $rss{$pid} = $f[19] * 4;
+    }
+  } else {
+    open my $p, "ps -ax -o pid= -o ppid= -o rss= -o usertime= -o systime= |" or die;
+    while (<$p>) { my ($pid, $pp, $r, $u, $s) = split; $par{$pid} = $pp; $rss{$pid} = $r; $cpu{$pid} = tm($u) + tm($s); }
+    close $p;
+  }
+  my @res;
   for my $root (@roots) {
     my %in = ($root => 1); my $ch = 1;
     while ($ch) { $ch = 0; for my $q (keys %par) { if (!$in{$q} && $in{$par{$q}}) { $in{$q} = 1; $ch = 1 } } }
