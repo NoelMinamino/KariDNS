@@ -1368,7 +1368,7 @@ static void st_res_record(const void *p, size_t len) {
   if (!t || !len) return;
   const uintptr_t a = (uintptr_t)p >> ST_NF_PAGE_SHIFT, b = ((uintptr_t)p + len - 1) >> ST_NF_PAGE_SHIFT;
   for (uintptr_t pg = a; pg <= b; pg++) {
-    (void)*(const volatile uint8_t *)(pg == a ? p : (const void *)(pg << ST_NF_PAGE_SHIFT));     /* (the touch: a fault, if any, is taken here, on this thread) */
+    (void)__atomic_load_n((const uint8_t *)(pg == a ? p : (const void *)(pg << ST_NF_PAGE_SHIFT)), __ATOMIC_RELAXED);     /* (the touch: a fault, if any, is taken here, on this thread; atomic: the tables are written by atomics) */
     _Atomic uint64_t *sl = st_res_slot(t, pg);
     const uint64_t w = atomic_load_explicit(sl, memory_order_relaxed);
     if ((w >> 16) == (uint64_t)pg && !(w & ST_RES_ASKED) && (w & 0xFFFu) == t_st_rec_epoch) continue;
