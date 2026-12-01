@@ -448,6 +448,14 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   (PostgreSQL: three round trips a zone, also with an empty table). First fill of 100,000 zones x 10 records on
   PostgreSQL 17 (pc101, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
   2.1 s, loader CPU 4.7 to 3.9 s, wall 5.1 to 4.1 s; the store the same.
+- **The other per-zone reads of the loader in one statement per 128 zones** (#324 follow-ups): the lookups of a batch
+  (the view mapping of every candidate and the stamps of the answers), the names a batch of bodies misses (PostgreSQL:
+  one scan of `domains` with `lower()` instead of one per name), the apex of summaries (a summary fetch no longer reads
+  the apex rows and the tags of every zone of the source); and on PostgreSQL the scans of `domainmetadata`,
+  `cryptokeys` and the three extension tables are skipped in a snapshot where the table has no row (one statement asks
+  per snapshot; exact, a row written later is seen by the next snapshot). pc101, PostgreSQL 17, tmpfs, 100,000 zones x
+  10 records, 3 runs: first fill 26k statements to 14k, PostgreSQL server CPU 2.0 to 1.5 s; 4,000 lookups in rounds of
+  32 with two views 17.7k statements to 2.6k, PostgreSQL CPU 0.94 to 0.15 s; the answers and the store the same.
 - **Cold start of 10M zones on ZFS COPY** (#193, #194; 8 vCPU VM): 95 % of the steady rate after 4-5 s instead of
   7-17 s; with a 3 GiB ARC 239-340k qps against 129-182k.
 - **First fill** (#194, #195, #204, #206): the manifest pass under 400k qps load 110-125 s (was 287 s) at 10M zones on

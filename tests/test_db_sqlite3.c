@@ -5391,6 +5391,337 @@ static void test_fetch_pick(void) {
     CHECK_MSG(s.calls[1] > 1, "a line every FR_REPORT_MS while the reads go on: %llu", (unsigned long long)s.calls[1]);
 }
 
+/* ---- 0.7 (the follow-ups of #324): the lookups of a batch, the names a fetch batch misses and the apex of the summaries, one statement per DB_IN_MAX zones instead of one per zone ---- */
+static unsigned g_b7_nocase, g_b7_find, g_b7_apex_in, g_b7_apex_one, g_b7_man_in;
+static int b7_none_in(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud) {
+    (void)c; (void)names; (void)n; (void)cb; (void)ud;
+    return 0;                                                               /* (every name of the batch is missed) */
+}
+static int b7_nocase(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud) {
+    g_b7_nocase++;
+    return db_driver_sqlite3.find_zones_nocase_in(c, names, n, cb, ud);
+}
+static int b7_find(db_conn_t *c, const char *name, db_zone_cb cb, void *ud) {
+    g_b7_find++;
+    return db_driver_sqlite3.find_zone(c, name, cb, ud);
+}
+static int b7_apex_in(db_conn_t *c, const int64_t *ids, size_t n, db_apex_cb cb, void *ud) {
+    g_b7_apex_in++;
+    return db_driver_sqlite3.scan_apex_in(c, ids, n, cb, ud);
+}
+static int b7_apex_one(db_conn_t *c, const int64_t *id, db_apex_cb cb, void *ud) {
+    g_b7_apex_one++;
+    return db_driver_sqlite3.scan_apex(c, id, cb, ud);
+}
+static int b7_man_in(db_conn_t *c, const int64_t *ids, size_t n, db_manifest_cb cb, void *ud) {
+    g_b7_man_in++;
+    return db_driver_sqlite3.manifest_in(c, ids, n, cb, ud);
+}
+static int b7_stray_man(db_conn_t *c, const int64_t *ids, size_t n, db_manifest_cb cb, void *ud) {
+    (void)c; (void)ids; (void)n;
+    db_manifest_row_t r;
+    memset(&r, 0, sizeof(r));
+    r.id = 424242;                                                          /* a row of an id that was not asked for */
+    r.name = "x.test";
+    return cb(ud, &r) != 0 ? DB_STOPPED : 0;
+}
+static int b7_stray_apex(db_conn_t *c, const int64_t *ids, size_t n, db_apex_cb cb, void *ud) {
+    (void)c; (void)ids; (void)n;
+    db_apex_row_t a;
+    memset(&a, 0, sizeof(a));
+    a.domain_id = 424242;
+    a.is_soa = true;
+    a.content = "ns.x.test hostmaster.x.test 1 2 3 4 5";
+    return cb(ud, &a) != 0 ? DB_STOPPED : 0;
+}
+static int b7_man_collect(void *ud, const db_manifest_row_t *r) {
+    sig_add(ud, "%lld %s %s %d %llu %llu %u", (long long)r->id, r->name, r->type ? r->type : "-", r->has_state, (unsigned long long)r->stamp_gen,
+            (unsigned long long)r->stamp_time, r->nviews);
+    for (unsigned i = 0; i < r->nviews; i++) sig_add(ud, " %s", r->views[i]);
+    sig_add(ud, ";");
+    return 0;
+}
+static int b7_ap_text(void *ud, const db_apex_row_t *r) {
+    sig_add(ud, "%lld/%d/%d/%s/%s/%d/%lld;", (long long)r->domain_id, r->is_soa, r->addr_type, r->name ? r->name : "-", r->content ? r->content : "-", r->ttl_null, (long long)r->ttl);
+    return 0;
+}
+
+/* the apex a zone keeps for its summary, as text ("-": none) */
+static void b7_apex_text(const zinfo_t *z, sigbuf_t *g) {
+    if (!z->apex) {
+        sig_add(g, "%lld -;", (long long)z->id);
+        return;
+    }
+    const lapex_t *a = z->apex;
+    sig_add(g, "%lld %u/%u/%u %s %s [%s] %u+%u:", (long long)z->id, a->minimum, a->soa_ttl, a->ns_ttl, a->data, lapex_rname(a), lapex_ns(a), a->glue_len, a->naddr_len);
+    const uint8_t *b = lapex_glue(a);
+    for (size_t i = 0; i < (size_t)a->glue_len + a->naddr_len; i++) sig_add(g, "%02x", b[i]);
+    sig_add(g, ";");
+}
+
+/* the answers of the names qs[0..nq): one at a time (one find_zones_in and one lookup_pick each) or all together, as "id stamped gen at" per name */
+static bool b7_lookups(ctx_t *x, const db_schema_info_t *si, const char *const *qs, size_t nq, bool together, sigbuf_t *out) {
+    lk_pick_t pk[16];
+    const char *names[DB_LOOKUP_MAX];
+    for (size_t q = 0; q < nq; q++) {
+        if (!together || q == 0) {
+            ctx_view_reset(x);
+            size_t n = 0;
+            for (size_t k = together ? 0 : q; k < (together ? nq : q + 1); k++) n += lookup_names(qs[k], names + n, DB_LOOKUP_MAX - n);
+            if (n > 0 && x->drv->find_zones_in(x->conn, names, n, zone_cb, x) != 0) return false;
+            if (lookup_pick(x, si, together ? qs : &qs[q], together ? nq : 1, together ? pk : &pk[q]) != 0) return false;
+        }
+        const lk_pick_t *p = &pk[q];
+        sig_add(out, "%s=%lld/%d/%llu/%llu;", qs[q], p->z ? (long long)p->z->id : 0LL, p->stamped, (unsigned long long)p->gen, (unsigned long long)p->at);
+    }
+    return true;
+}
+
+/* the requests of a fetch batch after fetch_resolve(): the domain id each one reads, or F (answered with ZONE_FAILED) */
+static void b7_resolved(ctx_t *x, sigbuf_t *out) {
+    for (size_t i = 0; i < x->fb->n; i++) {
+        int64_t id = 0;
+        for (size_t j = 0; j < x->nz; j++)
+            if (x->zones[j].bidx == i + 1) id = x->zones[j].id;
+        sig_add(out, "%zu=%s%lld;", i, x->fb->done[i] ? "F" : "", (long long)id);
+    }
+}
+
+static void test_batches_07(void) {
+    printf("lookups, fetch misses, apex of summaries (0.7): one statement per DB_IN_MAX zones, the answers of one zone at a time\n");
+    signal(SIGPIPE, SIG_IGN);
+    char path[600], err[DB_ERRLEN];
+    sqlite3 *db = make_db("b07.db", path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) {
+        free(ext);
+        return;
+    }
+    raw_exec(db, ext);
+    free(ext);
+    add_simple_zone(db, 1, 10, "example.test");
+    add_simple_zone(db, 2, 20, "sub.example.test");
+    add_simple_zone(db, 3, 30, "a.sub.example.test");
+    add_simple_zone(db, 4, 40, "other.test");
+    add_zone(db, 6, "sec.example.test", "SLAVE");
+    add_simple_zone(db, 8, 80, "y.sec.example.test");
+    add_simple_zone(db, 9, 90, "UPPER.test");
+    add_zone(db, 10, "c1.test", "NATIVE");                                 /* an NS target in another zone (the addresses for NOTIFY) and one inside (glue) */
+    add_rec(db, 100, 10, "c1.test", "SOA", "ns.c1.test hostmaster.c1.test 5 7200 3600 1209600 300", 3600, -1, 0, NULL);
+    add_rec(db, 101, 10, "c1.test", "NS", "ns1.other.test.", 3600, -1, 0, NULL);
+    add_rec(db, 102, 10, "c1.test", "NS", "ns.c1.test", 1800, -1, 0, NULL);
+    add_rec(db, 103, 10, "ns.c1.test", "A", "192.0.2.5", 300, -1, 0, NULL);
+    add_rec(db, 104, 10, "ns.c1.test", "AAAA", "2001:db8::5", 300, -1, 0, NULL);
+    raw_exec(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (3, 'other'), (2, 'BETA'), (2, 'other'), (4, 'other'), (8, 'beta')");
+    raw_exec(db, "UPDATE karidns_zone_state SET generation = domain_id * 3, changed_at = 1700000000 + domain_id WHERE domain_id IN (2, 8)");
+    raw_exec(db, "DELETE FROM karidns_zone_state WHERE domain_id = 9");      /* (a zone without a stamp: the serial instead) */
+    db_conn_t *c = open_driver(path, 0, err, sizeof(err), NULL);
+    CHECK(c != NULL);
+    if (!c) {
+        sqlite3_close(db);
+        return;
+    }
+    db_schema_info_t si;
+    CHECK(db_driver_sqlite3.check_schema(c, &si) == 0 && si.has_zone_state && si.has_domain_views && si.has_ext);
+    CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    struct lio *io = calloc(1, sizeof(*io));
+    struct fbatch *fb = calloc(1, sizeof(*fb));
+    CHECK(io != NULL && fb != NULL);
+    if (!io || !fb) return;
+    io->fd = sv[0];
+    pthread_mutex_init(&io->wlock, NULL);
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    x.io = io;
+    x.fetch = true;
+    x.conn = c;
+    x.drv = &db_driver_sqlite3;
+    x.map_view = "beta";
+    kdb_enc_init(&x.enc);
+    db_driver_t fd;
+
+    /* the driver: manifest_in gives the rows of manifest_page(id - 1, 1) of every id (none for an id that is not there); scan_apex_in the rows of scan_apex(id) one zone after the other */
+    {
+        const int64_t ids[] = { 1, 2, 5, 8, 9, 10 };
+        sigbuf_t a = { 0 }, b = { 0 }, ap = { 0 }, bp = { 0 };
+        CHECK(db_driver_sqlite3.manifest_in(c, ids, 6, b7_man_collect, &a) == 0);
+        for (size_t i = 0; i < 6; i++) {
+            int64_t last = 0;
+            unsigned nr = 0;
+            CHECK(db_driver_sqlite3.manifest_page(c, ids[i] - 1, 1, mp_count, NULL, &last, &nr) == 0);
+            if (nr == 1 && last == ids[i]) CHECK(db_driver_sqlite3.manifest_page(c, ids[i] - 1, 1, b7_man_collect, &b, &last, &nr) == 0);
+        }
+        CHECK_MSG(a.s && b.s && strcmp(a.s, b.s) == 0, "manifest_in:\n%s\nmanifest_page one at a time:\n%s", a.s ? a.s : "", b.s ? b.s : "");
+        CHECK(a.s && strstr(a.s, "8 y.sec.example.test NATIVE 1 24 1700000008 1 beta;") && strstr(a.s, "9 UPPER.test NATIVE 0 0 0 0;") && !strstr(a.s, ";5 "));
+        CHECK(db_driver_sqlite3.scan_apex_in(c, ids, 6, b7_ap_text, &ap) == 0);
+        for (size_t i = 0; i < 6; i++) CHECK(db_driver_sqlite3.scan_apex(c, &ids[i], b7_ap_text, &bp) == 0);
+        CHECK_MSG(ap.s && bp.s && strcmp(ap.s, bp.s) == 0, "scan_apex_in:\n%s\none at a time:\n%s", ap.s ? ap.s : "", bp.s ? bp.s : "");
+        CHECK(ap.s && strstr(ap.s, "10/0/28/ns.c1.test/2001:db8::5/") && strstr(ap.s, "10/0/1/ns1.other.test/192.0.2.1/"));      /* (glue, and the address outside the zone) */
+        int64_t many[DB_IN_MAX + 1];
+        for (size_t i = 0; i < DB_IN_MAX + 1; i++) many[i] = (int64_t)i + 1;
+        sigbuf_t m = { 0 };
+        CHECK(db_driver_sqlite3.manifest_in(c, many, DB_IN_MAX, b7_man_collect, &m) == 0 && m.s && strcmp(m.s, a.s ? a.s : "") != 0);
+        CHECK(db_driver_sqlite3.manifest_in(c, many, 0, b7_man_collect, &m) == -1 && db_driver_sqlite3.manifest_in(c, many, DB_IN_MAX + 1, b7_man_collect, &m) == -1);
+        CHECK(db_driver_sqlite3.scan_apex_in(c, many, 0, b7_ap_text, &m) == -1 && db_driver_sqlite3.scan_apex_in(c, many, DB_IN_MAX + 1, b7_ap_text, &m) == -1);
+        CHECK(db_driver_sqlite3.scan_apex_in(c, many, DB_IN_MAX, b7_ap_text, &m) == 0);
+        free(a.s); free(b.s); free(ap.s); free(bp.s); free(m.s);
+    }
+
+    /* lookups: the answers of a batch are those of one name at a time, with manifest_in and without it (manifest_page per zone) */
+    static const char *const qs[] = { "www.a.sub.example.test.", "sub.example.test.", "mail.example.test.", "www.sec.example.test.", "www.y.sec.example.test.",
+                                      "www.other.test.", "nothing.invalid.", "www.upper.test.", "c1.test.", "sub.example.test." };
+    const size_t nq = sizeof(qs) / sizeof(qs[0]);
+    sigbuf_t one = { 0 }, all = { 0 }, nomi = { 0 };
+    CHECK(b7_lookups(&x, &si, qs, nq, false, &one));
+    fd = db_driver_sqlite3;
+    fd.manifest_in = b7_man_in;
+    x.drv = &fd;
+    g_b7_man_in = 0;
+    CHECK(b7_lookups(&x, &si, qs, nq, true, &all));
+    CHECK_MSG(g_b7_man_in == 1, "manifest_in calls for the batch: %u", g_b7_man_in);
+    fd.manifest_in = NULL;
+    CHECK(b7_lookups(&x, &si, qs, nq, true, &nomi));
+    CHECK_MSG(one.s && all.s && nomi.s && strcmp(one.s, all.s) == 0 && strcmp(one.s, nomi.s) == 0, "one at a time: %s\ntogether: %s\nwithout manifest_in: %s", one.s, all.s, nomi.s);
+    CHECK_MSG(one.s && strstr(one.s, "www.a.sub.example.test.=2/1/6/1700000002;") && strstr(one.s, "mail.example.test.=1/") && strstr(one.s, "www.sec.example.test.=0/") &&
+              strstr(one.s, "www.y.sec.example.test.=8/1/24/1700000008;") && strstr(one.s, "www.other.test.=0/") && strstr(one.s, "nothing.invalid.=0/") &&
+              strstr(one.s, "www.upper.test.=9/0/0/0;") && strstr(one.s, "c1.test.=10/"), "%s", one.s ? one.s : "");
+    /* more than DB_IN_MAX candidates: batch_mapped() asks for them DB_IN_MAX at a time; the answers stay those of lookup_mapped() */
+    {
+        zinfo_t *zz = calloc(300, sizeof(*zz));
+        zinfo_t **zp = calloc(300, sizeof(*zp));
+        bool *mm = calloc(300, sizeof(*mm));
+        CHECK(zz && zp && mm);
+        if (zz && zp && mm) {
+            for (int i = 0; i < 300; i++) {
+                zz[i].id = 300 - i;                                         /* (descending: the order does not matter) */
+                zp[i] = i % 7 == 3 ? NULL : &zz[i];
+            }
+            zp[299] = &zz[297];                                             /* (an id twice) */
+            x.drv = &db_driver_sqlite3;
+            CHECK(batch_mapped(&x, &si, zp, 300, mm) == 0);
+            for (int i = 0; i < 300; i++) {
+                bool want = true;
+                if (zp[i]) CHECK(lookup_mapped(&x, &si, zp[i]->id, &want) == 0);
+                CHECK_MSG(mm[i] == want, "zone %d (id %lld): %d, one by one %d", i, zp[i] ? (long long)zp[i]->id : 0LL, mm[i], want);
+            }
+            CHECK(!mm[299] && !mm[296] && mm[292]);                         /* (ids 3 and 4: other views only; 8: this view) */
+        }
+        free(zz);
+        free(zp);
+        free(mm);
+    }
+    /* a result row of an id that was not asked for is an error, no answer is picked */
+    fd = db_driver_sqlite3;
+    fd.manifest_in = b7_stray_man;
+    x.drv = &fd;
+    x.errtext[0] = '\0';
+    {
+        sigbuf_t s = { 0 };
+        CHECK(!b7_lookups(&x, &si, qs, nq, true, &s));
+        CHECK_MSG(strstr(x.errtext, "reading the version of a zone: the result has a row of domain id 424242, which was not asked for") != NULL, "%s", x.errtext);
+        free(s.s);
+    }
+    /* a plain schema (no zone state): no stamp, no manifest_in */
+    {
+        db_schema_info_t plain = si;
+        plain.has_zone_state = false;
+        g_b7_man_in = 0;
+        fd = db_driver_sqlite3;
+        fd.manifest_in = b7_man_in;
+        sigbuf_t s = { 0 };
+        CHECK(b7_lookups(&x, &plain, qs, nq, true, &s) && g_b7_man_in == 0);
+        CHECK(s.s && strstr(s.s, "www.y.sec.example.test.=8/0/0/0;"));
+        free(s.s);
+    }
+
+    /* the names a fetch batch misses: one find_zones_nocase_in() for all of them, the same zones as one find_zone() each */
+    x.map_view = NULL;
+    x.fb = fb;
+    fb->n = 0;
+    fb_req(fb, 1, KDB_FETCH_FULL, "a.sub.example.test.", 0);
+    fb_req(fb, 2, KDB_FETCH_FULL, "Upper.TEST.", 9);
+    fb_req(fb, 3, KDB_FETCH_FULL, "gone.test.", 0);
+    fb_req(fb, 4, KDB_FETCH_FULL, "c1.test", 0);
+    fb_req(fb, 5, KDB_FETCH_FULL, "a.sub.example.test.", 0);                /* (the same zone twice: the second one fails, as before) */
+    fb_req(fb, 6, KDB_FETCH_FULL, "example.test.", 77);                     /* (another domain id than the Backend's) */
+    sigbuf_t r0 = { 0 }, r1 = { 0 }, r2 = { 0 };
+    for (int variant = 0; variant < 3; variant++) {
+        fd = db_driver_sqlite3;
+        if (variant > 0) fd.find_zones_in = b7_none_in;                     /* (every name misses the first statement) */
+        fd.find_zones_nocase_in = variant == 2 ? NULL : b7_nocase;
+        fd.find_zone = b7_find;
+        x.drv = &fd;
+        g_b7_nocase = g_b7_find = 0;
+        ctx_view_reset(&x);
+        memset(fb->done, 0, sizeof(fb->done));
+        CHECK(fetch_resolve(&x, &si) == 0);
+        b7_resolved(&x, variant == 0 ? &r0 : variant == 1 ? &r1 : &r2);
+        CHECK_MSG(variant == 0 ? g_b7_nocase == 1 && g_b7_find == 0 : variant == 1 ? g_b7_nocase == 1 && g_b7_find == 0 : g_b7_nocase == 0 && g_b7_find == 5,
+                  "variant %d: %u find_zones_nocase_in, %u find_zone", variant, g_b7_nocase, g_b7_find);
+    }
+    CHECK_MSG(r0.s && r1.s && r2.s && strcmp(r0.s, r1.s) == 0 && strcmp(r0.s, r2.s) == 0, "together: %s\nmissed, at once: %s\nmissed, one by one: %s", r0.s, r1.s, r2.s);
+    CHECK_MSG(r0.s && strcmp(r0.s, "0=3;1=9;2=F0;3=10;4=F0;5=F0;") == 0, "%s", r0.s ? r0.s : "");
+    free(r0.s); free(r1.s); free(r2.s);
+
+    /* the apex of the summaries of a fetch: scan_apex_in for DB_IN_MAX zones, the same apex as zone by zone and as the scan of the table; a zone with tags gets none */
+    raw_exec(db, "INSERT INTO karidns_record_tags (record_id, location_tag, ecs_tag) VALUES (41, 'loc', NULL)");      /* (other.test) */
+    db_driver_sqlite3.end_snapshot(c);
+    CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
+    sigbuf_t a0 = { 0 }, a1 = { 0 }, a2 = { 0 };
+    x.fb = NULL;
+    for (int variant = 0; variant < 3; variant++) {
+        fd = db_driver_sqlite3;
+        fd.scan_apex_in = variant == 1 ? NULL : b7_apex_in;
+        fd.scan_apex = b7_apex_one;
+        x.drv = &fd;
+        x.fetch = variant != 2;                                             /* (2: a pass, the whole list: one scan of the table) */
+        g_b7_apex_in = g_b7_apex_one = 0;
+        ctx_view_reset(&x);
+        CHECK(fd.list_zones(c, zone_cb, &x) == 0);
+        x.has_ext = si.has_ext;
+        for (size_t i = 0; i < x.nz; i++) {
+            const int64_t id = x.zones[i].id;
+            x.zones[i].want = x.zones[i].summary = variant == 2 ? id != 6 : id == 1 || id == 4 || id == 9 || id == 10;
+        }
+        CHECK(apex_gather(&x) == 0);
+        sigbuf_t *g = variant == 0 ? &a0 : variant == 1 ? &a1 : &a2;
+        for (size_t i = 0; i < x.nz; i++) {
+            const int64_t id = x.zones[i].id;
+            if (id == 1 || id == 4 || id == 9 || id == 10) b7_apex_text(&x.zones[i], g);
+        }
+        CHECK_MSG(variant == 0 ? g_b7_apex_in == 1 && g_b7_apex_one == 0 : variant == 1 ? g_b7_apex_one == 4 : g_b7_apex_one == 1 && g_b7_apex_in == 0,
+                  "variant %d: %u scan_apex_in, %u scan_apex", variant, g_b7_apex_in, g_b7_apex_one);
+    }
+    CHECK_MSG(a0.s && a1.s && a2.s && strcmp(a0.s, a1.s) == 0 && strcmp(a0.s, a2.s) == 0, "at once: %s\nzone by zone: %s\nthe table: %s", a0.s, a1.s, a2.s);
+    CHECK_MSG(a0.s && strstr(a0.s, "4 -;") && strstr(a0.s, "1 300/3600/3600 ns1.example.test.") && strstr(a0.s, "10 300/3600/1800 ns.c1.test."), "%s", a0.s ? a0.s : "");
+    free(a0.s); free(a1.s); free(a2.s);
+    /* a row of a zone that was not asked for is an error */
+    fd = db_driver_sqlite3;
+    fd.scan_apex_in = b7_stray_apex;
+    x.drv = &fd;
+    x.fetch = true;
+    ctx_view_reset(&x);
+    CHECK(fd.list_zones(c, zone_cb, &x) == 0);
+    for (size_t i = 0; i < x.nz; i++) x.zones[i].want = x.zones[i].summary = x.zones[i].id == 1;
+    x.errtext[0] = '\0';
+    CHECK(apex_gather(&x) == EXIT_ERROR);
+    CHECK_MSG(strstr(x.errtext, "domain id 424242, which was not asked for") != NULL, "%s", x.errtext);
+
+    db_driver_sqlite3.end_snapshot(c);
+    ctx_view_reset(&x);
+    db_driver_sqlite3.close(c);
+    kdb_enc_free(&x.enc);
+    pthread_mutex_destroy(&io->wlock);
+    free(io);
+    free(fb);
+    close(sv[0]);
+    close(sv[1]);
+    sqlite3_close(db);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "tests/db";
     snprintf(g_schema, sizeof(g_schema), "%s/pdns_schema.sqlite3.sql", dir);
@@ -5452,6 +5783,7 @@ int main(int argc, char **argv) {
     test_find_zones_classes();
     test_fetch_batch();
     test_batch_mapped();
+    test_batches_07();
     test_fetch_take();
     test_fetch_pick();
     test_manifest_rate();
