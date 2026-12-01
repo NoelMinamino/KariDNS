@@ -1431,10 +1431,27 @@ pending, which is a bug (a WARNING says so once; it should always be 0)
 .TP 8
 \fBstore.cold_page.mincore\fR, \fB.cached\fR, \fB.not_resident\fR
 0.7: the workers' first lookup of a query reads no page of the store's name
-index that is not in memory: the pages looked at with \fBmincore(2)\fR, the
-pages a worker had found resident in the last second or so (16,384 remembered
-per worker, no system call), the pages found not resident (each ends a lookup:
-the name is handed to a store thread)
+index that is not known to be in memory: the pages the residency thread looked
+at with \fBmincore(2)\fR (a worker never calls it), the pages a worker had found
+resident in the last second or so (16,384 remembered per worker), the lookups
+that met a page not known resident (each ends a lookup: the name is handed to a
+store thread)
+.TP 8
+\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_entries\fR
+0.7: the residency table the workers read instead of calling \fBmincore(2)\fR
+(which waits for the process's page-table lock, the one every page fault and the
+page daemon take): looks that found a page seen resident in the last 0.5 to 1 s,
+an entry too old, no entry (both of the last are handed off and asked about);
+asks put on the residency thread's ring, asks dropped because the ring (4,096)
+was full; entries the residency thread wrote; pages that had left memory while
+the table still called them resident (a worker may have waited for the disk on
+such a page once); entries the store threads wrote for what they read; the size
+of the table (RAM / 64 KiB entries of 8 bytes, 16,384 to 4M)
+.TP 8
+\fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
+0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,
+since the start), and how many took 1 ms or more and 100 ms or more (a
+page-table lock held long under memory pressure; the workers do not wait for it)
 .TP 8
 \fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR
 The names handed to the store threads (one per name and worker; the queries that
