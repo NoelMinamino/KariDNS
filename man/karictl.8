@@ -1408,6 +1408,15 @@ taken out of order). A request that a query still waits for is never dropped. A
 stored zones are asked for than the store threads attach (\fBstore\-threads\fR,
 a larger \fBmemory\-limit\fR).
 .TP 8
+\fBstore.attach.fg_waiting\fR, \fB.bg_requests\fR, \fB.fg_drift\fR
+0.7: attach requests that a query waits for, queued now and not taken by a store
+thread yet (what holds the fill and slows a bulk checkpoint:
+\fBstore.ingest.fgp.att\fR; a request whose query left at \fBpark\-timeout\fR is
+counted until a store thread takes it); the background attach requests made (the
+zone of a CNAME or glue target that is not in memory, which nobody waits for and
+which hold nothing); times that count stayed above 0 for 10 s with no request
+pending, which is a bug (a WARNING says so once; it should always be 0)
+.TP 8
 \fBstore.cold_page.mincore\fR, \fB.cached\fR, \fB.not_resident\fR
 0.7: the workers' first lookup of a query reads no page of the store's name
 index that is not in memory: the pages looked at with \fBmincore(2)\fR, the
@@ -1499,10 +1508,13 @@ data is being loaded; zone transfers and UPDATE still get SERVFAIL + EDE 14)
 queries meanwhile
 .TP 8
 \fBstore.ingest.fill_throttled\fR, \fBstore.ingest.fill_stalled_windows\fR, \fBstore.ingest.fill_failed_windows\fR
-0.7: times the fill was held to its old share (a quarter of
-\fBfetch\-concurrency\fR, 1 to 32 bodies in flight: 4 with the defaults,
-\fBloader\-threads 1\fR) because attaches of queries waited or a checkpoint of
-the store ran; windows of a minute in which the fill had work and no body of it
+0.7: times the fill's limit of bodies in flight went below its maximum: while P
+requests of queries wait (for the ingest thread or for an attach) it is the
+maximum times 4 / (4 + P), not below its old share (a quarter of
+\fBfetch\-concurrency\fR, 1 to 32 bodies in flight: 4 with the defaults), and it
+is that share while the store threads are behind with the attaches of queries
+(an attach request waited 300 ms) or a checkpoint of the store runs while an
+attach waits; windows of a minute in which the fill had work and no body of it
 came (queries took the loader first: a WARNING says so, a NOTICE when it goes
 on); \fBfill_failed_windows\fR: windows without progress in which reads of the
 database failed (the fill's, or any), which the WARNING says instead ("reads of
@@ -1513,12 +1525,22 @@ stall of the queries
 \fBstore.ingest.fill_throttled_ms\fR, \fBstore.ingest.fill_throttled_ck_ms\fR, \fBstore.ingest.fill_limit\fR
 0.7: the time (ms) the fill's limit of bodies in flight was below its maximum
 (\fBloader\-threads\fR - 1 times 128, 256 to 1024), for any reason (queries or
-lookups waited, the attach rings were behind, a checkpoint ran); the part of it
-in which a checkpoint of the store was the only reason; and the limit the ingest
-thread used last (a gauge). The ingest thread adds the time when a hold ends and
-every 10 s while it lasts; while the fill does not ask for its limit (it waits 5
-s to retry failed reads, waits for the store's journal, or has no loader)
-nothing is counted
+lookups waited, the store threads were behind on the attach rings, a checkpoint
+ran while an attach waited); the part of it in which a checkpoint of the store
+was the only reason; and the limit the ingest thread used last (a gauge). The
+ingest thread adds the time when a hold ends and every 10 s while it lasts;
+while the fill does not ask for its limit (it waits 5 s to retry failed reads,
+waits for the store's journal, or has no loader) nothing is counted
+.TP 8
+\fBstore.ingest.fgp.wait\fR, \fBstore.ingest.fgp.fly\fR, \fBstore.ingest.fgp.att\fR, \fBstore.ingest.fgp.behind\fR
+0.7: the foreground pressure the ingest thread read when it last set the fill's
+limit (gauges): requests of queries and lookups it holds, fetches in flight at
+the loader that are not the fill's, attach requests a query waits for
+(\fBstore.attach.fg_waiting\fR: the engine's background attaches are not
+counted), and 1 while the store threads are behind on an attach ring. The fill's
+limit is its maximum times 4 / (4 + \fBwait\fR + \fBatt\fR), at least its old
+share, and that share while \fBbehind\fR is 1 or a checkpoint runs while
+\fBatt\fR is not 0
 .TP 8
 \fBstore.ingest.fetch_timeouts\fR
 0.7: fetches the loader did not answer within the time the ingest thread waits

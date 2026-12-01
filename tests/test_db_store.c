@@ -965,14 +965,47 @@ static int run_mode(const char *mode) {
         CHECK(park_att_take(sv, bogus) == PARK_ATT_ALL);                       /* (the claim was taken with it) */
     }
 
-    /* 0.7 first-fill latency: the fill takes no place of fetch-concurrency; its own limit of bodies in flight, 128 for each worker of the fill (loader-threads - 1), 256..1024, while no request of a query waits, and the old share
-     * (a quarter of fetch-concurrency, at least one, at most 32) while one waits in the wait queue or the lookup queue */
+    /* 0.7 first-fill latency: the fill takes no place of fetch-concurrency; its own limit of bodies in flight, 128 for each worker of the fill (loader-threads - 1), 256..1024, while no request of a query waits.
+     * Plan A C5: while P requests of queries wait it falls along max(R, fmax * FGP_HALF / (FGP_HALF + P)) (it fell to R at the first one), R the old share (a quarter of fetch-concurrency, at least one,
+     * at most 32), and it is R while the store threads are behind or a checkpoint runs while an attach waits (saturated) */
     {
-        extern uint32_t db_ingest_test_fill_limit(uint32_t nwq, uint32_t nlq, uint32_t conc, uint32_t lt);
-        CHECK(db_ingest_test_fill_limit(0, 0, 8, 1) == 256 && db_ingest_test_fill_limit(0, 0, 256, 3) == 256);      /* (at least 256) */
-        CHECK(db_ingest_test_fill_limit(0, 0, 16, 4) == 384 && db_ingest_test_fill_limit(0, 0, 16, 8) == 896 && db_ingest_test_fill_limit(0, 0, 16, 16) == 1024);   /* (128 for each worker of the fill, at most 1024) */
-        CHECK(db_ingest_test_fill_limit(1, 0, 8, 8) == 2 && db_ingest_test_fill_limit(0, 1, 8, 8) == 2);
-        CHECK(db_ingest_test_fill_limit(5, 5, 256, 8) == 32 && db_ingest_test_fill_limit(1, 0, 2, 1) == 1 && db_ingest_test_fill_limit(1, 0, 64, 1) == 16);
+        extern uint32_t db_ingest_test_fill_limit(uint64_t p, bool sat, uint32_t conc, uint32_t lt);
+        CHECK(db_ingest_test_fill_limit(0, false, 8, 1) == 256 && db_ingest_test_fill_limit(0, false, 256, 3) == 256);      /* (at least 256) */
+        CHECK(db_ingest_test_fill_limit(0, false, 16, 4) == 384 && db_ingest_test_fill_limit(0, false, 16, 8) == 896 && db_ingest_test_fill_limit(0, false, 16, 16) == 1024);   /* (128 for each worker of the fill, at most 1024) */
+        {   /* the table of the plan (fetch-concurrency 16, R = 4): lt = 1 (fmax 256) and lt = 8 (fmax 896) */
+            static const uint64_t P[] = { 0, 1, 2, 4, 8, 16, 32, 64, 252 };
+            static const uint32_t L1[] = { 256, 204, 170, 128, 85, 51, 28, 15, 4 }, L8[] = { 896, 716, 597, 448, 298, 179, 99, 52, 14 };
+            for (size_t i = 0; i < sizeof P / sizeof P[0]; i++) {
+                if (db_ingest_test_fill_limit(P[i], false, 16, 1) != L1[i] || db_ingest_test_fill_limit(P[i], false, 16, 8) != L8[i])
+                    printf("  fill limit at P=%llu: lt=1 %u (want %u), lt=8 %u (want %u)\n", (unsigned long long)P[i], db_ingest_test_fill_limit(P[i], false, 16, 1), L1[i], db_ingest_test_fill_limit(P[i], false, 16, 8), L8[i]);
+                CHECK(db_ingest_test_fill_limit(P[i], false, 16, 1) == L1[i] && db_ingest_test_fill_limit(P[i], false, 16, 8) == L8[i]);
+            }
+            CHECK(db_ingest_test_fill_limit(892, false, 16, 8) == 4 && db_ingest_test_fill_limit(0xFFFFFFFFull * 2, false, 16, 8) == 4);   /* (64-bit: no overflow) */
+            const uint32_t lts[] = { 1, 8, 16 };
+            for (size_t k = 0; k < 3; k++) {     /* (the curve never rises, and no step of P by one lowers it by more than fmax / 4) */
+                const uint32_t fmax = db_ingest_test_fill_limit(0, false, 16, lts[k]);
+                uint32_t prev = fmax, worst = 0;
+                bool up = false;
+                for (uint64_t p = 1; p <= 4096; p++) {
+                    const uint32_t l = db_ingest_test_fill_limit(p, false, 16, lts[k]);
+                    if (l > prev) up = true; else if (prev - l > worst) worst = prev - l;
+                    prev = l;
+                }
+                if (up || worst > fmax / 4) printf("  fill limit curve lt=%u: rises %d, largest step %u (fmax %u)\n", lts[k], up, worst, fmax);
+                CHECK(!up && worst <= fmax / 4 && prev == 4);
+            }
+        }
+        CHECK(db_ingest_test_fill_limit(0, true, 8, 8) == 2 && db_ingest_test_fill_limit(1, true, 8, 8) == 2 && db_ingest_test_fill_limit(0, true, 16, 1) == 4);   /* (saturated: R, whatever P is) */
+        CHECK(db_ingest_test_fill_limit(10, true, 256, 8) == 32 && db_ingest_test_fill_limit(1, true, 2, 1) == 1 && db_ingest_test_fill_limit(1, true, 64, 1) == 16);
+        CHECK(db_ingest_test_fill_limit(5000, false, 256, 8) == 32);                        /* (R is the floor of the curve: a quarter of fetch-concurrency, at most 32) */
+        {   /* the rule of the saturation (fill_hold_of(), plan A C4 and C5): the store threads behind on an attach ring, or a checkpoint while an attach waits; queries that wait lower the limit along the curve (C5), not to R */
+            extern bool db_ingest_test_fill_hold(uint32_t wait, uint32_t att, bool behind, bool ck);
+            CHECK(!db_ingest_test_fill_hold(0, 0, false, false) && !db_ingest_test_fill_hold(0, 40, false, false));   /* (a backlog of requests the store threads keep up with: on the curve, P = 40; was R at 32) */
+            CHECK(!db_ingest_test_fill_hold(1, 0, false, false) && !db_ingest_test_fill_hold(2, 0, false, true));    /* (queries waiting: on the curve; was R at the first one) */
+            CHECK(db_ingest_test_fill_hold(0, 0, true, false) && db_ingest_test_fill_hold(0, 1, true, false) && db_ingest_test_fill_hold(3, 0, true, false));
+            CHECK(!db_ingest_test_fill_hold(0, 0, false, true));                              /* (a checkpoint with no attach waiting holds nothing: it held before C4) */
+            CHECK(db_ingest_test_fill_hold(0, 1, false, true) && db_ingest_test_fill_hold(2, 1, false, true));
+        }
         {   /* the places the lookups may take (lk_share()): three quarters, but one place is always left to the fetches of zones (the share was all of the places at 1 to 3) */
             extern uint32_t db_ingest_test_lk_share(uint32_t conc);
             CHECK(db_ingest_test_lk_share(1) == 1 && db_ingest_test_lk_share(2) == 1 && db_ingest_test_lk_share(3) == 2 && db_ingest_test_lk_share(4) == 3 && db_ingest_test_lk_share(5) == 4);
@@ -2910,7 +2943,7 @@ static int run_hot(const char *dir, int phase) {
         }
         const uint64_t naps = atomic_load(&db_store_test_hot_naps);
         const uint64_t nbatches = (nwant + 31) / 32;
-        if (phase == 2) CHECK(naps >= 8 * nbatches);                                            /* (the whole moment, HOT_YIELD_US in naps of HOT_NAP_US, before every batch) */
+        if (phase == 2) CHECK(naps >= (HOT_YIELD_US / HOT_NAP_US) * nbatches);                                            /* (the whole moment, HOT_YIELD_US in naps of HOT_NAP_US, before every batch) */
         if (phase == 4) CHECK(naps >= nbatches && naps <= nbatches + 6);                        /* (one nap before every batch, and one for the thread that finds the end: nothing was served) */
         if (phase == 2 || phase == 4) {
             CHECK(c.hot_state == 2 && nseen == (int)nwant);                                      /* (2: done; every zone of the list was looked at once) */
