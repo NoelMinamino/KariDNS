@@ -2478,8 +2478,9 @@ static void *at_reader(void *arg) {
 #endif
 static _Atomic bool g_pp_hold;
 static _Atomic int g_pp_calls;
+static _Atomic int g_pp_where;                           /* where the thread is held: 0 after it has copied the table, 1 when it starts (before its read section) */
 static void prep_hold_hook(int where) {
-    (void)where;
+    if (where != atomic_load(&g_pp_where)) return;
     atomic_fetch_add(&g_pp_calls, 1);
     for (int t = 0; t < 20000 && atomic_load(&g_pp_hold); t++) usleep(1000);
 }
@@ -2669,6 +2670,37 @@ static void at_scenarios(const dbdir_ops_t *ops) {
     CHECK(at_scan_ok(ops) == live);
     at_drop_all(ops, ring, live);
     db_store_test_prep_hook = NULL;
+
+    /* E (flake 113): elements put and taken out after the thread was started but before it was in its read section, and freed after a grace period: that grace period does not wait for the thread (it
+     * has no section yet), so the log of the writers must not have them.  It had them: the log put g1 into the new table and the put of g2, whose slot is g1's (the same home slot in any table of up to
+     * 2^24 slots), read g1's id after its free (heap-use-after-free in att_zid() under ASan, as in the CI run of the churn of C above). */
+    atomic_store(&g_pp_where, 1);
+    atomic_store(&g_pp_hold, true);
+    atomic_store(&g_pp_calls, 0);
+    db_store_test_prep_hook = prep_hold_hook;
+    CHECK(at_fill_to_prep(ops, 9000000, &a, &n));
+    for (int t = 0; t < 20000 && atomic_load(&g_pp_calls) == 0; t++) usleep(1000);
+    CHECK(atomic_load(&g_pp_calls) == 1 && ops->counters(9) == 1);               /* (the thread is started and waits before its read section) */
+    const uint64_t bg4 = ops->counters(8);
+    const uint32_t id1 = 9900000;
+    const uint64_t h1 = (((uint64_t)id1 * 0x9E3779B97F4A7C15ull) >> 32) & 0xffffff;   /* (att_hash(): the home slot in a table of up to 2^24 slots) */
+    uint32_t id2 = id1 + 1;
+    while ((((uint64_t)id2 * 0x9E3779B97F4A7C15ull) >> 32 & 0xffffff) != h1) id2++;
+    zdir_elem_t *g1 = at_new(id1), *g2 = at_new(id2);
+    CHECK(at_put(ops, g1) && at_put(ops, g2));
+    ops->attach_remove(g2);
+    ops->attach_remove(g1);
+    CHECK(at_grace());                                                           /* (over at once: the thread holds no read section) */
+    free(g1);
+    free(g2);
+    atomic_store(&g_pp_hold, false);
+    CHECK(at_wait_prep(ops, false, 20000));
+    CHECK(ops->counters(8) == bg4 + 1);                                          /* (the prepared table was put in) */
+    CHECK(ops->attach_get(id1) == NULL && ops->attach_get(id2) == NULL);
+    CHECK(at_scan_ok(ops) == (size_t)n);
+    at_drop_all(ops, a, n);
+    db_store_test_prep_hook = NULL;
+    atomic_store(&g_pp_where, 0);
 }
 
 static _Atomic bool g_at_stopped;
