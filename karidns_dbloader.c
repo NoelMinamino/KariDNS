@@ -3337,8 +3337,9 @@ static int apply_mapping(ctx_t *x, const db_schema_info_t *si) {
  * owns the batch and calls this once per view.  Returns an exit status. */
 /* D1a, a summary fetch (FETCH_REQ mode 1): what the Backend's zone directory keeps of a zone that is not in memory, without reading its
  * records: the serial and the SOA timers from the domains row, the kind, and whether the zone is presigned (metadata PRESIGNED=1).  Sent as
- * ZONE_BEGIN with the summary flag (rr_count 0, a zero digest) and ZONE_END.  The settings text and the addresses of the name servers
- * (design 7, NOTIFY) come with the later milestones.  0, or an EXIT_* status with the reason in x->errtext. */
+ * ZONE_BEGIN with the summary flag (rr_count 0, a zero digest) and ZONE_END, with the apex (tags 15..21) and the NOTIFY addresses of the name servers
+ * outside the zone (tag 22, design 7) when apex_gather() made one.  The settings text is not sent (the Backend keeps the zone's own).  0, or an EXIT_*
+ * status with the reason in x->errtext. */
 static int fetch_summary(ctx_t *x) {
     const zinfo_t *zi = &x->zones[0];
     if (!zi->canon) {
@@ -3377,11 +3378,9 @@ static int fetch_summary(ctx_t *x) {
         kdb_enc_bytes(&x->enc, 8, zero, sizeof(zero)) != 0 || kdb_enc_u64(&x->enc, 11, x->fetch_req) != 0 ||
         (zi->has_timers && (kdb_enc_u32(&x->enc, 12, zi->t_refresh) != 0 || kdb_enc_u32(&x->enc, 13, zi->t_retry) != 0 ||
                             kdb_enc_u32(&x->enc, 14, zi->t_expire) != 0)) ||
-        (zi->has_timers && zi->apex &&
-         (kdb_enc_name(&x->enc, 15, zi->apex->data) != 0 || kdb_enc_name(&x->enc, 16, lapex_rname(zi->apex)) != 0 ||
-          kdb_enc_u32(&x->enc, 17, zi->apex->minimum) != 0 || kdb_enc_u32(&x->enc, 18, zi->apex->soa_ttl) != 0 || kdb_enc_u32(&x->enc, 19, zi->apex->ns_ttl) != 0 ||
-          kdb_enc_bytes(&x->enc, 20, (const uint8_t *)lapex_ns(zi->apex), strlen(lapex_ns(zi->apex))) != 0 ||
-          (zi->apex->glue_len > 0 && kdb_enc_bytes(&x->enc, 21, lapex_glue(zi->apex), zi->apex->glue_len) != 0))) ||
+        (zi->has_timers && zi->apex &&                    /* (tags 15..22: the same encoder as the summaries of a batch, so the NOTIFY addresses go too) */
+         kdb_enc_apex(&x->enc, zi->apex->data, lapex_rname(zi->apex), zi->apex->minimum, zi->apex->soa_ttl, zi->apex->ns_ttl, lapex_ns(zi->apex),
+                      lapex_glue(zi->apex), zi->apex->glue_len, lapex_naddr(zi->apex), zi->apex->naddr_len) != 0) ||
         kdb_enc_end(&x->enc) != 0)
         goto write_failed;
     fw_lock(x);                                           /* (D1a: ZONE_BEGIN and ZONE_END go out together) */

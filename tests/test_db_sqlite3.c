@@ -5720,6 +5720,51 @@ static void test_batches_07(void) {
     CHECK(apex_gather(&x) == EXIT_ERROR);
     CHECK_MSG(strstr(x.errtext, "domain id 424242, which was not asked for") != NULL, "%s", x.errtext);
 
+    /* the summary of a fetch (mode 1) sends the apex with the NOTIFY addresses (tag 22): c1.test names ns1.other.test, whose A record is in other.test.  Before
+     * 0.7 fetch_summary() sent tags 15..21 only, so a zone whose apex came from a fetch had no address for that name server. */
+    x.drv = &db_driver_sqlite3;
+    x.fetch = true;
+    x.fetch_req = 4711;
+    ctx_view_reset(&x);
+    {
+        int frc = db_driver_sqlite3.find_zone(c, "c1.test", zone_cb, &x);
+        CHECK((frc == 0 || frc == DB_STOPPED) && x.nz == 1 && x.zones[0].id == 10);
+    }
+    x.has_ext = si.has_ext;
+    if (x.nz == 1) {
+        x.zones[0].want = true;
+        {
+            uint8_t drain[4096];                                            /* (what the parts above wrote to the stream) */
+            while (recv(sv[1], drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+        }
+        CHECK(fetch_summary(&x) == 0);
+        const lapex_t *ap = x.zones[0].apex;
+        CHECK(ap != NULL && ap->naddr_len == 6);
+        static uint8_t sbody[KDB_MAX_BODY];
+        uint8_t sbuf[4096];
+        ssize_t got = recv(sv[1], sbuf, sizeof(sbuf), MSG_DONTWAIT);
+        CHECK(got > 0);
+        kdb_framer_t sfr;
+        kdb_framer_init(&sfr, KDB_FROM_LOADER, sbody, sizeof(sbody));
+        CHECK(got > 0 && kdb_framer_feed(&sfr, sbuf, (size_t)got) == KDB_OK);
+        kdb_frame_t f;
+        kdb_msg_t m;
+        char why[KDB_REASON_LEN] = "";
+        CHECK(kdb_framer_next(&sfr, &f) == KDB_OK && f.type == KDB_T_ZONE_BEGIN);
+        CHECK_MSG(kdb_decode(&f, KDB_VIEWS_ANY, &m, why, sizeof(why)) == KDB_OK, "decode: %s", why);
+        const kdb_zone_begin_t *zb = &m.u.zone_begin;
+        CHECK(zb->request_id == 4711 && (zb->flags & KDB_ZF_SUMMARY) && zb->has_apex && zb->ns_count == 2 && zb->glue_len == 2 * 6 + 4 + 16);
+        CHECK_MSG(zb->naddrs_len == 6 && zb->naddrs && ap && memcmp(zb->naddrs, lapex_naddr(ap), 6) == 0, "tag 22: %u octets", zb->naddrs_len);
+        if (zb->naddrs_len == 6 && zb->naddrs) {
+            /* index of ns1.other.test in tag 20 | type A | 192.0.2.1 */
+            const char *nl = memchr(zb->ns_names, '\n', zb->ns_names_len);
+            const unsigned want_idx = (nl && (size_t)(nl - zb->ns_names) == strlen("ns1.other.test.") && memcmp(zb->ns_names, "ns1.other.test.", 15) == 0) ? 0 : 1;
+            static const uint8_t v4[4] = { 192, 0, 2, 1 };
+            CHECK_MSG(zb->naddrs[0] == want_idx && zb->naddrs[1] == 1 && memcmp(zb->naddrs + 2, v4, 4) == 0, "tag 22: %02x %02x", zb->naddrs[0], zb->naddrs[1]);
+        }
+        CHECK(kdb_framer_next(&sfr, &f) == KDB_OK && f.type == KDB_T_ZONE_END);
+    }
+
     db_driver_sqlite3.end_snapshot(c);
     ctx_view_reset(&x);
     db_driver_sqlite3.close(c);
