@@ -137,7 +137,7 @@ jlat() { echo "$2" | sed -n "s/.*\"latency_s\":{[^}]*\"$1\":\([0-9.]*\).*/\1/p" 
 # the longest times of the server's own counters (diagnostics of a slow slice, flake row 103): only the ones this build reports
 max_counters() {
     out=""
-    for k in store.fetch.query.rtt.max_us store.ingest.loop_max_us store.cold.max_us store.attach.max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_dropped store.cold_page.res_gone; do
+    for k in store.fetch.query.rtt.max_us store.ingest.loop_max_us store.cold.max_us store.attach.max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_ix_gone; do
         v=$(sf "$k"); [ -n "$v" ] && out="$out $k=$v"
     done
     echo "  max:${out:- (none reported)}"
@@ -165,7 +165,7 @@ max_counters() {
 DIAG_DUMPS=${FFL_DIAG_DUMPS:-6}
 DIAG_PIDS=""
 DIAG_DT=""
-diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore store.cold_page.not_resident store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_miss store.cold_page.res_dropped store.cold_page.res_gone"
+diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore store.cold_page.not_resident store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_ix_swept store.cold_page.res_ix_gone store.cold_page.res_dropped"
 # the dtrace capture of long mutex waits and their owners (root, dtrace usable; FFL_DTRACE=0 turns it off)
 diag_dtrace_start() {
     DIAG_DT=""
@@ -383,7 +383,7 @@ case " $PHASES " in *" 7 "*)
 # do not call it (they read the residency table; one residency thread asks the kernel), so no query waits for it.  Before the table every worker's look at a page that was not in its
 # own cache did, and these loads lost queries (the PR of flake 103).  Gated as phase 1, and the windows were met (store.cold_page.mincore_slow_100ms > 0).
 p7_after() {
-    echo "  residency: hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) gone=$(sf store.cold_page.res_gone) mincore_max_us=$(sf store.cold_page.mincore_max_us)"
+    echo "  residency: cached=$(sf store.cold_page.cached) not_resident=$(sf store.cold_page.not_resident) ix_seeded=$(sf store.cold_page.res_ix_seeded) ix_swept=$(sf store.cold_page.res_ix_swept) ix_found=$(sf store.cold_page.res_ix_found) ix_gone=$(sf store.cold_page.res_ix_gone) ix_recorded=$(sf store.cold_page.res_ix_recorded) image hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) dropped=$(sf store.cold_page.res_dropped) mincore_max_us=$(sf store.cold_page.mincore_max_us)"
     [ "$(sf store.cold_page.mincore_slow_100ms)" -gt 0 ] 2>/dev/null && pass "$lab: mincore calls were held ($(sf store.cold_page.mincore_slow_100ms) over 100 ms, the longest $(sf store.cold_page.mincore_max_us) us)" || fail "$lab: no mincore call was held (the injection did not happen: mincore_slow_100ms=$(sf store.cold_page.mincore_slow_100ms))"
 }
 FR_AFTER=p7_after

@@ -503,18 +503,18 @@ bool     store_reader_busy_take(void);
  * store_reader_cold() says so until the mode is set again (each call clears it).  The answer of such a lookup is "not known without the disk": the worker hands the name to a
  * store thread and parks the query, it never treats the name as having no zone. */
 bool     store_reader_nofault(bool on);          /* the mode before the call */
-bool     store_reader_nofault_init(void);        /* the thread's cache of pages found resident (ST_NF_CACHE x 8 bytes, 128 KiB), made once at a worker's start, never on the query path; without it every page is looked at */
+bool     store_reader_nofault_init(void);        /* a worker at its start (kept for the callers: since flake 103 the no-fault lookups read the index bitmap and need nothing made per thread) */
 bool     store_reader_cold(void);
-void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* pages looked at with mincore, found in the per-thread cache, found not resident */
+void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* mincore calls (the residency thread and the seeds), index slots a no-fault lookup read (bit set), lookups that met a clear bit (handed off) */
 void     store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms);  /* the residency thread's mincore calls: the longest (us, since the start), how many took >= 1 ms, >= 100 ms */
-/* flake 103: the residency table (dns_store.c): the workers' no-fault lookups and store_image_resident() read it and never call mincore(); one thread per process (the first store_open() starts it)
- * answers their asks with mincore().  A store thread turns store_reader_record() on around a request: the pages of the tables and of the images it reads are noted as resident. */
+/* flake 103 (dns_store.c): the workers never call mincore().  The name index has a residency bitmap a generation (seeded by its publisher and store_open(), swept by one residency thread at a
+ * budget, set by the store threads in their record mode); the images of the worker's attach have a table of recent pages (the store threads' reads, the residency thread's answers to asks). */
 typedef struct {
-  uint64_t hit, stale, miss;           /* the workers' looks that found a fresh entry, an entry too old, none (a stale or missing page is asked about and handed off) */
-  uint64_t asked, dropped;             /* asks put on the ring; asks dropped (the ring was full) */
-  uint64_t refreshed, gone, recorded;  /* entries the residency thread wrote; pages that had left memory while trusted (a worker may have faulted on them); entries the store threads wrote */
-  uint64_t swept;                      /* resident pages of the name index the sweeps found (every ST_RES_SWEEP_MS) */
-  uint64_t entries;                    /* the size of the table (0: no store was opened) */
+  uint64_t hit, stale, miss;           /* images: the worker attach's looks that found a fresh entry, an entry too old, none (asked about, the zone left to the store threads) */
+  uint64_t asked, dropped;             /* images: asks put on the ring; asks dropped (the ring was full) */
+  uint64_t refreshed, gone, recorded;  /* images: entries the residency thread wrote; entries found gone while trusted; entries the store threads wrote */
+  uint64_t entries;                    /* images: the size of the table (0: no store was opened) */
+  uint64_t ix_swept, ix_found, ix_gone, ix_seeded, ix_recorded;   /* index bitmap: pages the sweeps looked at; bits they set; bits they cleared (a page that left while trusted); bits the seeds set; bits the store threads set */
 } store_residency_counts_t;
 void     store_residency_counts(store_residency_counts_t *c);
 unsigned store_residency_drain(void);           /* tests: answer the asks on the ring now (0 when the residency thread is at it, or nothing is asked) */
