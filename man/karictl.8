@@ -1437,16 +1437,18 @@ resident in the last second or so (16,384 remembered per worker), the lookups
 that met a page not known resident (each ends a lookup: the name is handed to a
 store thread)
 .TP 8
-\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_entries\fR
+\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_entries\fR
 0.7: the residency table the workers read instead of calling \fBmincore(2)\fR
 (which waits for the process's page-table lock, the one every page fault and the
 page daemon take): looks that found a page seen resident in the last 0.5 to 1 s,
 an entry too old, no entry (both of the last are handed off and asked about);
 asks put on the residency thread's ring, asks dropped because the ring (4,096)
-was full; entries the residency thread wrote; pages that had left memory while
-the table still called them resident (a worker may have waited for the disk on
-such a page once); entries the store threads wrote for what they read; the size
-of the table (RAM / 64 KiB entries of 8 bytes, 16,384 to 4M)
+was full; entries the residency thread wrote for an ask; pages that had left
+memory while the table still called them resident (a worker may have waited for
+the disk on such a page once); entries the store threads wrote for what they
+read; resident pages of the name index found by the residency thread's sweeps
+(the whole index every 250 ms); the size of the table (RAM / 64 KiB entries of 8
+bytes, 16,384 to 4M)
 .TP 8
 \fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
 0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,
