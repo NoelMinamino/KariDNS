@@ -12,6 +12,7 @@
 #   - notify explicit: only the also-notify list (ALSO-NOTIFY of the zone) is notified, not the NS hosts; notify no: nobody
 #   - notify no -> yes by `karictl reconfig` while c1.test has a new serial that was not reloaded: the walk after the reload fetches the summaries (mode 1); that of
 #     c1.test carries the new serial and the addresses of the NS hosts outside the zone (tag 22; before 0.7 it did not), and its NOTIFY reaches ns1.prov.test and ns2.prov.test
+#   - `karictl notify` of a zone out of memory sends from its apex (before 0.7: "ERROR ... hidden by another zone" and nothing sent)
 # With the zone store (DB_STORE=on, run_db_notify_store_test.sh) the zones are stored and not in memory after a restart on the store; a changed zone is read when `karictl reload <zone>` asks (the
 # new body is installed and the NOTIFY is sent from the zone in memory), the address of an NS host that is in another stored zone comes from that zone, which is attached for the NOTIFY (there is no
 # apex block and no address list of the loader), so those zones are in memory afterwards.  The NOTIFYs that are sent, and to whom, are the same in both modes.
@@ -279,6 +280,24 @@ else
     else fail "c1.test: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test) (the summary of a fetch without its NOTIFY addresses)"; fi
     oom c1.test && oom prov.test && pass "c1.test and prov.test are still out of memory" || fail "c1.test / prov.test were read"
 fi
+grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
+stop_srv
+: > "$T/l2"; : > "$T/l3"; : > "$T/l4"; : > "$T/l5"; : > "$T/l6"
+
+echo "== karictl notify of a zone out of memory"
+conf yes
+start_srv
+ensure_aliases
+# c2.test is out of memory (a summary, or a record of the store): `karictl notify` sends its NOTIFY (until 0.7 it answered "ERROR zone is not served from the database (hidden by
+# another zone of the same name)" without the store and sent nothing)
+OUT=$($KCTL notify c2.test 2>&1); RC=$?
+[ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^OK' && pass "karictl notify of c2.test (out of memory) is accepted: $OUT" || fail "karictl notify c2.test: rc $RC '$OUT'"
+wait_got 2 c2.test 10 && pass "c2.test: NOTIFY to ns1.prov.test (127.0.0.2)" || fail "c2.test: 127.0.0.2 got $(got 2 c2.test)"
+if [ "$STORE" != on ]; then
+    oom c2.test && pass "c2.test is still out of memory (the NOTIFY came from its apex)" || fail "c2.test was read for the NOTIFY"
+fi
+OUT=$($KCTL notify nothere.test 2>&1); RC=$?
+[ $RC -eq 3 ] && printf '%s\n' "$OUT" | grep -q '^ERROR zone not found' && pass "karictl notify of a zone nobody has: $OUT" || fail "karictl notify nothere.test: rc $RC '$OUT'"
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
 stop_srv
 

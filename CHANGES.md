@@ -315,6 +315,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   summary now go through one encoder of tags 15 to 22 (`kdb_enc_apex()`). Tests: `test_batches_07` in
   `test_db_sqlite3` (the summary on the wire), `run_db_batch_reads_test.sh` (`naddr=18`, both drivers),
   `run_db_notify_test.sh` (`notify no` to `yes` with a serial that was not reloaded).
+- **`karictl notify` refused a database zone that is out of memory** (`memory-limit` without the zone store): it
+  answered `ERROR zone is not served from the database (hidden by another zone of the same name)` and sent no
+  NOTIFY. It now sends from the apex the server keeps for the zone (`OK (the zone is not in memory: sent from its
+  apex)`), as when the zone changes there; a hidden zone keeps the old answer and a zone with no version loaded
+  gets `ERROR the zone has no version loaded from the database ...`. The siblings: `zonestatus` said `(no version
+  loaded)` for such a zone and now says `(not in memory: memory-limit; a query reads it)`; `rollback` tells a
+  hidden zone from one taken out of memory. Test: `run_db_notify_test.sh`.
 - **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
