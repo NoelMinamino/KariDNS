@@ -223,7 +223,8 @@ fi
 longpath=$T/$(printf 'a/%.0s' $(seq 1 400))x
 conf "$T/c.conf" "driver sqlite3; database-file \"$T/wal.db\"; loader-user \"$USER_OK\"; loader-path \"$longpath\";"
 out=$("$KC" db "$T/c.conf" 2>&1)
-if printf '%s\n' "$out" | grep -q "DB support is not installed" && printf '%s\n' "$out" | grep -q "a[.][.][.]'"; then ok "karicheck db shortens a very long loader-path in its message"; else bad "karicheck db and a very long loader-path" "$out"; fi
+# the cut falls after an "a" or after a "/" depending on the length of $T (TMPDIR): accept both; the end of the path ("/x") is gone
+if printf '%s\n' "$out" | grep -q "DB support is not installed" && printf '%s\n' "$out" | grep -q "/a/\{0,1\}[.][.][.]'" && ! printf '%s\n' "$out" | grep -q "/x'"; then ok "karicheck db shortens a very long loader-path in its message"; else bad "karicheck db and a very long loader-path" "$out"; fi
 
 # transfer-acl-match / update-acl-match only choose between the entries of an ACL (D14): without both kinds they have no effect
 acl_conf() {   # acl_conf ZONE-STATEMENTS

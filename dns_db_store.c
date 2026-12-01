@@ -935,6 +935,7 @@ static struct {
   size_t floor_cap;                  /* 0.7 M4: the smallest the table is made (att_presize()) */
   uint64_t tabgen;                   /* counts the tables that were put in */
   bool prep, prep_bad;               /* a bigger table is being made outside the lock (att_prep_thread()); the log of the writers could not be kept */
+  bool plog_on;                      /* the writers log what they do: set by the thread when it is in its read section (an element logged before it could be freed under it) */
   bool stopping;                     /* the store is stopping: no growth is started */
   uint64_t pgen;                     /* tabgen when it was started */
   att_plog_t *plog;                  /* what the writers did meanwhile */
@@ -1089,9 +1090,10 @@ static size_t att_cap_for(size_t live) {
 }
 
 /* what the writers do to the table while a bigger one is being made (att_prep_thread()), in the order they did it: the new table is brought up to date with this before it is put in.  A log of more than
- * ATT_PLOG_MAX (the thread has not got its read section: all 126 are taken), or one that cannot grow, drops the prepared table: the growth is made inside the lock, as it was. */
+ * ATT_PLOG_MAX (a very long copy), or one that cannot grow, drops the prepared table: the growth is made inside the lock, as it was.  The log starts only when the thread is in its read section (AT.plog_on):
+ * an element that was logged before, then taken out and freed after a grace period that did not wait for the thread (it had no section yet), would be read by the replay of the log (a use after free). */
 static void att_plog_locked(zdir_elem_t *el, uint32_t zid, bool put) {
-  if (!AT.prep || AT.prep_bad) return;
+  if (!AT.plog_on || AT.prep_bad) return;
   const bool inject = atomic_load_explicit(&db_store_test_plog_fail, memory_order_relaxed) > 0;            /* (tests: the log cannot grow) */
   if (inject) atomic_fetch_sub_explicit(&db_store_test_plog_fail, 1, memory_order_relaxed);
   if (inject || AT.plog_n == AT.plog_cap) {
@@ -1114,12 +1116,14 @@ static void att_plog_locked(zdir_elem_t *el, uint32_t zid, bool put) {
 /* 0.7 M4: a table that grows with the zones was rehashed at every doubling inside the registry's lock: 500,000 zones took 50 to 100 ms in which every attach, and every query that waited for one, stood still.
  * The growth is now prepared outside the lock.  When the table is three eighths full (it is made again at one half) a thread is started; it makes the table of the next size (or of the same size, without the
  * tombstones that a steady attach and eviction leave) from the one that readers and writers use, in a read section (the elements and the table it reads are not freed meanwhile), and the writers go on and write what
- * they do to the old table in a log.  The elements are read with no lock while the registry may be re-keying one: an element is taken over only when the old table finds it under the id that was read (an element that
+ * they do to the old table in a log, from the time the thread is in that section (att_plog_locked()).  The elements are read with no lock while the registry may be re-keying one: an element is taken over only when the old table finds it under the id that was read (an element that
  * is taken out and put back under another id is in the log, and a hidden one only taken out).  At the end the thread takes the lock, does the logged puts and removals on the new table (a few thousand), under the ids
  * they were logged with, and puts it in: a swap of a pointer inside the lock, as the readers' side was and stays (they take no lock, and a reader that has the old table finishes on it).  A table that was made again
  * meanwhile (a growth inside the lock, a shrink), a log that could not be kept, or a store that is stopping makes the prepared one useless: it is dropped. */
 static void *att_prep_thread(void *arg) {
   (void)arg;
+  void (*pre)(int) = atomic_load_explicit(&db_store_test_prep_hook, memory_order_acquire);
+  if (pre) pre(1);                                                /* (tests: the thread has not entered its read section yet) */
   rcu_aux_read_lock();
   pthread_mutex_lock(&AT.lock);
   att_tab_t *old = atomic_load_explicit(&AT.tab, memory_order_relaxed);
@@ -1128,6 +1132,8 @@ static void *att_prep_thread(void *arg) {
   if (old && AT.tabgen == gen && !AT.prep_bad && !AT.stopping) {
     want = att_cap_for(AT.live);
     if (want < old->cap) want = old->cap;
+    AT.plog_on = true;                                            /* (an element logged from here on was taken out after this read section began: it is not freed before the section ends) */
+    AT.plog_n = 0;
   }
   pthread_mutex_unlock(&AT.lock);
   att_tab_t *nt = want ? att_tab_new(want) : NULL;
@@ -1158,6 +1164,7 @@ static void *att_prep_thread(void *arg) {
   free(nt);
   free(spare);
   AT.prep = false;
+  AT.plog_on = false;
   AT.plog_n = 0;
   pthread_mutex_unlock(&AT.lock);
   rcu_aux_read_unlock();
@@ -1173,6 +1180,7 @@ static void att_prep_start_locked(void) {
   AT.prep = true;
   AT.prep_bad = false;
   AT.pgen = AT.tabgen;
+  AT.plog_on = false;                                             /* (the thread starts the log once it is in its read section) */
   AT.plog_n = 0;
   if (pthread_create(&th, &at, att_prep_thread, NULL) != 0) AT.prep = false;       /* (no thread: the growth is made inside the lock when the table is half full) */
   pthread_attr_destroy(&at);
