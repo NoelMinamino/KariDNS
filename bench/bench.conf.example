@@ -30,7 +30,8 @@ KNOT_BIN=/usr/local/sbin/knotd
 BIND_NAMED=/usr/local/sbin/named
 BIND_LIBDIR=                    # set to an LD_LIBRARY_PATH directory when named runs from an extracted package
 PDNS_BIN=/usr/local/sbin/pdns_server
-DIG=dig                         # used only to see that a server answers (ready)
+DAG_BIN=$SERVER_DIR/bin/dag       # KariDNS dag (a dig-compatible client): deploy.sh builds it from $SERVER_DIR/<DAG_BUILD_TAG>/src and installs it here; used only to see that a server answers (ready)
+DAG_BUILD_TAG=v07               # the tag whose tree deploy.sh runs `make dag` in
 # KariDNS builds: $SERVER_DIR/<tag>/src holds a built tree (karidns, karidns-dbloader and, for the DB rows, db/ and tests/db/ schemas).
 # A server name is k_<tag> (zone files), k_<tag>min (zone files, minimal-responses), k_<tag>sq (SQLite3), k_<tag>pg (PostgreSQL).
 DB_TAGS="v07"                   # KariDNS tags that get databases built by gendb.sh (they need the SQLite3/PostgreSQL drivers)

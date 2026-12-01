@@ -17,5 +17,7 @@ for sz in $CHAIN_SIZES; do
   srv "cat $SERVER_DIR/data$sz/q.txt" | cli "cat > $CLIENT_DIR/data/q$sz.txt" || exit 1
   echo "size $sz: zones on the server, q$sz.txt on the client"
 done
+# dag, the dig-compatible client of this repository, answers the "is the server up" question (server.sh ready): built with the server tree, no bind-tools needed
+srv "[ -x $DAG_BIN ] || { [ -d $SERVER_DIR/$DAG_BUILD_TAG/src ] && (cd $SERVER_DIR/$DAG_BUILD_TAG/src && make dag >/dev/null 2>&1 && mkdir -p $(dirname $DAG_BIN) && cp dag $DAG_BIN); }; [ -x $DAG_BIN ] || echo 'WARNING: $DAG_BIN missing: build dag (make dag) in the KariDNS tree and copy it there (server.sh ready needs it)'"
 cli "[ -x $DNSQPS_BIN ] || echo 'WARNING: $DNSQPS_BIN missing (build dnsqps from this repository and copy it there)'; command -v $DNSPERF_BIN >/dev/null || echo 'WARNING: $DNSPERF_BIN not found on the client'"
 echo deployed

@@ -91,6 +91,6 @@ pids) read NAME SIZE < $H/cur; C=$H/run/${NAME}_$SIZE; sudo cat $C/pid; echo; [ 
 # ready: the first, the middle and the last domain answer (the load of the zones is done); MAXHALFSECS polls of 0.5 s
 ready) SIZE=$2; MAXI=${3:-600}; i=0
  while [ $i -lt $MAXI ]; do ok=1
-  for n in 1 $((SIZE/2+1)) $SIZE; do a=$($DIG @$IP +short +time=1 +tries=1 www.z$n.test A 2>/dev/null); echo "$a" | grep -q "^192.0.2." || ok=0; done
+  for n in 1 $((SIZE/2+1)) $SIZE; do a=$(${DAG_BIN:-$H/bin/dag} @$IP -p 53 www.z$n.test A +short +nohexdump +time=1 +tries=1 2>/dev/null); echo "$a" | grep -q "^192.0.2." || ok=0; done
   [ $ok = 1 ] && { echo "ready after ~$((i/2)) s"; exit 0; }; sleep 0.5; i=$((i+1)); done; echo NOTREADY; exit 1 ;;
 esac
