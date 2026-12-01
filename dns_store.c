@@ -1209,7 +1209,7 @@ static st_res_cell_t g_res_ring[ST_RES_RING];
 static _Atomic uint64_t g_res_tail, g_res_head;
 static _Atomic bool g_res_draining;       /* (one drainer at a time: the residency thread, or a test's store_residency_drain()) */
 static _Atomic uint64_t g_res_hit, g_res_stale, g_res_miss, g_res_asked, g_res_dropped, g_res_refreshed, g_res_gone, g_res_recorded;
-static _Atomic uint64_t g_ix_swept, g_ix_found, g_ix_gone, g_ix_seeded, g_ix_recorded;
+static _Atomic uint64_t g_ix_swept, g_ix_found, g_ix_gone, g_ix_seeded, g_ix_recorded, g_ix_seeds, g_ix_seed_us_last, g_ix_seed_us_max;   /* (the seeds: how many, the time of the last one and of the longest) */
 static inline uint64_t st_res_epoch_now(void) { return ((st_now_us() / 1000u) >> ST_NF_EPOCH_SHIFT) & 0xFFFu; }
 static inline uint64_t st_res_age(uint64_t w, uint64_t e) { return (e - (w & 0xFFFu)) & 0xFFFu; }
 static inline _Atomic uint64_t *st_res_slot(_Atomic uint64_t *t, uintptr_t pg) {
@@ -1308,12 +1308,18 @@ static void ix_res_seed(ixgen_t *g) {
     g->res = calloc((size_t)((np + 63) / 64), sizeof(*g->res));
     if (!g->res) return;                                         /* (no bitmap: the workers read this generation as before 0.7, faults and all) */
   }
+  const uint64_t t0 = st_now_us();
   char vec[ST_RES_SCAN];
   for (uint64_t p = 0; p < np; p += ST_RES_SCAN) {
     const size_t n = (size_t)(np - p < ST_RES_SCAN ? np - p : ST_RES_SCAN);
-    if (st_mincore_timed((const uint8_t *)g->slots + (p << ST_NF_PAGE_SHIFT), n << ST_NF_PAGE_SHIFT, vec) != 0) return;
+    if (st_mincore_timed((const uint8_t *)g->slots + (p << ST_NF_PAGE_SHIFT), n << ST_NF_PAGE_SHIFT, vec) != 0) break;
     ix_res_apply(g, p, n, vec, true);
   }
+  const uint64_t d = st_now_us() - t0;
+  atomic_fetch_add_explicit(&g_ix_seeds, 1, memory_order_relaxed);
+  atomic_store_explicit(&g_ix_seed_us_last, d, memory_order_relaxed);
+  uint64_t m = atomic_load_explicit(&g_ix_seed_us_max, memory_order_relaxed);
+  while (d > m && !atomic_compare_exchange_weak_explicit(&g_ix_seed_us_max, &m, d, memory_order_relaxed, memory_order_relaxed)) {}
 }
 /* a store thread in its record mode read this slot: the page is resident and mapped now */
 static void ix_res_record(const ixgen_t *g, uint64_t pos) {
@@ -1521,6 +1527,9 @@ void store_residency_counts(store_residency_counts_t *c) {
   c->ix_gone = atomic_load_explicit(&g_ix_gone, memory_order_relaxed);
   c->ix_seeded = atomic_load_explicit(&g_ix_seeded, memory_order_relaxed);
   c->ix_recorded = atomic_load_explicit(&g_ix_recorded, memory_order_relaxed);
+  c->ix_seeds = atomic_load_explicit(&g_ix_seeds, memory_order_relaxed);
+  c->ix_seed_us_last = atomic_load_explicit(&g_ix_seed_us_last, memory_order_relaxed);
+  c->ix_seed_us_max = atomic_load_explicit(&g_ix_seed_us_max, memory_order_relaxed);
 }
 
 /* a store thread's record of what it read (store_reader_record()): the read comes first, so the page is resident and mapped when the entry says so */

@@ -514,6 +514,7 @@ typedef struct {
   uint64_t asked, dropped;             /* images: asks put on the ring; asks dropped (the ring was full) */
   uint64_t refreshed, gone, recorded;  /* images: entries the residency thread wrote; entries found gone while trusted; entries the store threads wrote */
   uint64_t entries;                    /* images: the size of the table (0: no store was opened) */
+  uint64_t ix_seeds, ix_seed_us_last, ix_seed_us_max;              /* index bitmap: the seeds made (a publish, a store_open()), the time of the last one and of the longest (us) */
   uint64_t ix_swept, ix_found, ix_gone, ix_seeded, ix_recorded;   /* index bitmap: pages the sweeps looked at; bits they set; bits they cleared (a page that left while trusted); bits the seeds set; bits the store threads set */
 } store_residency_counts_t;
 void     store_residency_counts(store_residency_counts_t *c);
