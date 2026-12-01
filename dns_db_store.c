@@ -1821,6 +1821,7 @@ static bool extra_status_cb(store_extra_t *x) {
   park_fg_counts(&x->att_fg_waiting, &x->att_bg_requests, &x->att_fg_drift);
   store_nofault_counts(&x->cold_mincore, &x->cold_cached, &x->cold_pages);
   store_mincore_times(&x->cold_mc_max_us, &x->cold_mc_slow1, &x->cold_mc_slow100);
+  store_residency_counts(&x->res);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;
@@ -2743,6 +2744,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
   size_t n = 0;
   while (park_attach_next(&q)) {
     any = true;
+    (void)store_reader_record(true);                           /* (flake 103: the pages this request reads are noted in the residency table, the workers' look at them) */
     if (q.adopt || q.by_name || q.cold) {                      /* (another kind of job, and a slow one: what is made waits for it no longer) */
       if (n) {
         (void)attach_batch_run(jobs, n, ri);
@@ -2763,6 +2765,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
     atomic_fetch_add_explicit(&G.att_served, 1, memory_order_relaxed);     /* (the request is in hand: its image is read, which is where a store thread waits when the cache is cold) */
   }
   if (n) (void)attach_batch_run(jobs, n, ri);
+  (void)store_reader_record(false);
   return any;
 }
 

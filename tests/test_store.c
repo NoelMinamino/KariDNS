@@ -2269,23 +2269,81 @@ static void test_reader_nofault(void) {
   CHECK(!store_reader_nofault(false));
   CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
   CHECK(!store_reader_cold());
-  /* on, every page resident (just written): the same answers; the pages are looked at with mincore once, then come from the cache */
+  /* on (flake 103): the worker never calls mincore().  A page the residency table does not know is "cold" (the hand-off) and asked about; once the residency thread (here the test, with the
+   * thread held) has answered, the same lookup reads it, and the next one takes it from the thread's own cache */
   uint64_t m0, c0, n0, m1, c1, n1;
-  store_nofault_counts(&m0, &c0, &n0);
+  store_residency_counts_t r0, r1;
   CHECK(store_reader_nofault_init());                                    /* (the cache of the thread: a worker makes it at its start) */
-  CHECK(!store_reader_nofault(true));
+  atomic_store(&store_test_res_hold, true);
+  usleep(40000);                                                         /* (the thread finishes a pass it may be in) */
+  (void)store_residency_drain();
+  store_nofault_counts(&m0, &c0, &n0);
+  store_residency_counts(&r0);
+  CHECK(r0.entries >= 16384);
+  bool warm = false;
+  (void)store_reader_nofault(true);
+  store_read_lock();
+  unsigned got = store_find_cand(s, 0, nm, strlen(nm), cand, 4);
+  store_read_unlock();
+  if (store_reader_cold()) {
+    CHECK_EQ(got, 0u);                                                   /* (cold: nothing of it was read, the caller hands the name off) */
+  } else {
+    warm = true;                                                         /* (the page was in the table already: another test's lookup of the same mapping) */
+  }
+  store_nofault_counts(&m1, &c1, &n1);
+  store_residency_counts(&r1);
+  CHECK_EQ(m1, m0);                                                      /* (no mincore on the worker's path) */
+  if (!warm) {
+    CHECK(r1.miss + r1.stale > r0.miss + r0.stale);
+    CHECK(r1.asked > r0.asked);
+    CHECK(n1 > n0);
+  }
+  CHECK(store_residency_drain() >= (warm ? 0u : 1u));                    /* (the residency thread's work: mincore() of the asked page) */
+  store_nofault_counts(&m1, &c1, &n1);
+  store_residency_counts(&r1);
+  if (!warm) {
+    CHECK(m1 > m0);
+    CHECK(r1.refreshed > r0.refreshed);
+  }
+  for (int k = 0; k < 8; k++) {                                          /* (a lookup can span another page of the index: each one is asked about in turn) */
+    (void)store_reader_nofault(true);
+    store_read_lock();
+    (void)store_find_cand(s, 0, nm, strlen(nm), cand, 4);
+    store_read_unlock();
+    if (!store_reader_cold()) break;
+    (void)store_residency_drain();
+  }
+  store_nofault_counts(&m1, &c1, &n1);
+  (void)store_reader_nofault(true);
   store_read_lock();
   CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
   CHECK(store_zid_is(s, z, 0, nm, strlen(nm)));
   CHECK_EQ(store_zone_get(s, z, &zz), 0);
   CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
-  CHECK(store_zid_is(s, z, 0, nm, strlen(nm)));
   store_read_unlock();
   CHECK(!store_reader_cold());
-  store_nofault_counts(&m1, &c1, &n1);
-  CHECK(m1 > m0);                                                       /* (the first look of each page) */
-  CHECK(c1 > c0);                                                       /* (the second lookup: remembered) */
-  CHECK_EQ(n1, n0);
+  store_nofault_counts(&m0, &c0, &n0);
+  CHECK(c0 > c1);                                                        /* (the second lookup: the thread's own cache) */
+  CHECK_EQ(m0, m1);
+  /* a store thread's read in its record mode notes the pages it read */
+  store_residency_counts(&r0);
+  (void)store_reader_nofault(false);
+  CHECK(!store_reader_record(true));
+  store_read_lock();
+  CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z);
+  store_read_unlock();
+  CHECK(store_reader_record(false));
+  store_residency_counts(&r1);
+  CHECK(r1.recorded >= r0.recorded);                                     /* (0 when the entry was fresh already: written once a period) */
+  /* the ring is bounded: asks beyond it are dropped and counted, nothing waits */
+  store_residency_counts(&r0);
+  atomic_store(&store_test_cold_pct, 0u);
+  for (uintptr_t k = 0; k < 5000; k++) store_test_residency_ask((uintptr_t)1 << 30 | k);
+  store_residency_counts(&r1);
+  CHECK(r1.dropped > r0.dropped);
+  CHECK(store_residency_drain() > 0);
+  atomic_store(&store_test_res_hold, false);
+  store_nofault_counts(&m0, &c0, &n0);
   /* every page taken for not resident: the name index gives up at once and says so (the caller, dns_db_store.c dir_find(), answers zref.cold, not "no such zone");
    * the zone cells are not looked at (0.7 gate: the lookup reads them a few microseconds after the index; checking them cost the warm queries more than their rare fault) */
   atomic_store(&store_test_cold_pct, 100u);
@@ -5591,12 +5649,15 @@ static bool resident_of(store_t *s, uint32_t zid) {
  * (an image read checksums every byte of the record through the mapping, which faults its pages in) and asks then; a page that left again in between is read once more (a few tries, never another answer). */
 static bool resident_touched(store_t *s, uint32_t zid) {
   bool ok = false;
-  for (int t = 0; t < 5 && !ok; t++) {
+  for (int t = 0; t < 50 && !ok; t++) {
     store_img_t im;
     store_read_lock();
     if (store_image_read(s, zid, &im) == 0) store_img_release(s, &im);
     store_read_unlock();
+    (void)resident_of(s, zid);                                          /* (flake 103: the pages the residency table does not know are asked about ...) */
+    (void)store_residency_drain();                                      /* (... and answered by mincore(): here, or by the residency thread meanwhile) */
     ok = resident_of(s, zid);
+    if (!ok) usleep(2000);
   }
   return ok;
 }
@@ -5619,6 +5680,24 @@ static void test_resident(int mode) {
   const bool yes_ok = fs_reports_written_pages(&d);
   if (yes_ok || mode != STORE_MODE_MAP)
     for (uint32_t i = 0; i < 40; i += 7) CHECK_EQ(resident_touched(s, zid[i]), mode == STORE_MODE_MAP);
+  /* flake 103: a store thread's image read in its record mode notes the record's pages: the worker's question is answered from the table, with no ask and no mincore() */
+  {
+    atomic_store(&store_test_res_hold, true);
+    usleep(40000);
+    uint64_t m0, c0, n0, m1, c1, n1;
+    store_nofault_counts(&m0, &c0, &n0);
+    CHECK(!store_reader_record(true));
+    store_img_t im;
+    store_read_lock();
+    CHECK_EQ(store_image_read(s, zid[3], &im), 0);
+    store_img_release(s, &im);
+    store_read_unlock();
+    CHECK(store_reader_record(false));
+    CHECK_EQ(resident_of(s, zid[3]), mode == STORE_MODE_MAP);
+    store_nofault_counts(&m1, &c1, &n1);
+    CHECK_EQ(m1, m0);
+    atomic_store(&store_test_res_hold, false);
+  }
   /* a zone with no image (known), and a zone id that is free, are not resident */
   {
     char nm[160];
