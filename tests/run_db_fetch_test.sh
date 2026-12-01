@@ -59,7 +59,7 @@ run() {   # run ITEM... : the harness output in $T/out, its status in $RC
     "$FB" "$LOADER" "$DB" "$@" > "$T/out" 2> "$T/err"
     RC=$?
 }
-has() { grep -Eq -- "$2" "$T/out" && pass "$1" || { fail "$1"; head -8 "$T/out" | sed 's/^/         /'; echo "         ..."; tail -4 "$T/out" | sed 's/^/         /'; }; }
+has() { grep -Eq -- "$2" "$T/out" && pass "$1" || { fail "$1"; head -8 "$T/out" | sed 's/^/         /'; echo "         ..."; tail -4 "$T/out" | sed 's/^/         /'; echo "         the loader said (last lines):"; tail -6 "$T/err" | sed 's/^/         /'; }; }
 hasnt() { grep -Eq -- "$2" "$T/out" && { fail "$1"; sed 's/^/         /' "$T/out" | head -20; } || pass "$1"; }
 
 echo "== a zone, a summary, a secondary, the refusals"
@@ -76,6 +76,10 @@ has "a PRODUCER zone: ZONE_FAILED with the reason" '^FAILED id=7 zone=producer.t
 has "a zone without SOA: ZONE_FAILED" '^FAILED id=8 zone=nosoa.test. reason=.*SOA'
 has "a range request: ZONE_FAILED, not silence" '^FAILED id=9 zone=small.test. reason=.*range'
 has "the loader ended well when the Backend closed the streams" '^DONE answers=9 loader=0$'
+# (flake 115: a Backend that closed the first stream while the loader waited for a BATCH_RESULT, or wrote a message on it, made the loader end with an error
+# status, though a close seen at the top of its loop ends it with 0.  A reload whose result never comes is such a batch, every time)
+run reload hold:500
+has "the loader ended well when the Backend closed the first stream during a batch" '^DONE answers=0 loader=0$'
 
 echo "== priorities: 0 before 1 before 2 while the thread is busy (aging switched off: the queue waits a long time here)"
 KARIDNS_FETCH_AGING_MS=3600000; export KARIDNS_FETCH_AGING_MS
