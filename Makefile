@@ -672,9 +672,10 @@ DBLOADER_SRCS = karidns_dbloader.c dns_pdns_reader.c dns_presigned.c dns_db_stre
 # them) is a prerequisite of every program that links a driver.  Its rule runs the check of the driver list (an unknown or empty list, libpq
 # missing), then removes the stamps of other lists and the programs built with them (DBLOADER_DRV_BINS), so they are linked again for the
 # list asked for, also when one goes back to an earlier list (a time stamp would not do: make may run twice in one second); with the same list
-# a second make links nothing.  (Before, these programs had the
+# a second make links nothing.  The sum is of the words (echo unquoted): pkg-config ends its flags with a blank that configure does not keep,
+# and config.mk must give the same stamp as the probes (tests/run_configure_test.sh).  (Before, these programs had the
 # phony dbloader-check-drivers as a prerequisite and were linked by every make.)  GNU make 3.81 (no !=) gets the name with an empty sum.
-DBLOADER_DRV_SUM != printf '%s|%s|%s' '$(DB_DRIVERS)' '$(DBLOADER_DRV_CFLAGS)' '$(DBLOADER_DRV_LIBS)' | cksum | sed 's/ .*//'
+DBLOADER_DRV_SUM != set -f; echo $(DB_DRIVERS) / $(DBLOADER_DRV_CFLAGS) / $(DBLOADER_DRV_LIBS) | cksum | sed 's/ .*//'
 DBLOADER_DRV_STAMP = dbloader-drivers-$(DBLOADER_DRV_SUM).stamp
 DBLOADER_DRV_BINS = karidns-dbloader karidns-dbloader-tsan karidns-dbloader-asan karidns-dbloader-evict karidns-zone karidns-zone-asan
 DBLOADER_CHECK_DRIVERS = set -e; if [ -z "$(DB_DRIVERS)" ]; then echo "make: DB_DRIVERS is empty: nothing to build (use DB_DRIVERS=sqlite3)" >&2; exit 1; fi; \
