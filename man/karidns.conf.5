@@ -4765,13 +4765,21 @@ zones read so far, as soon as they need more than three quarters of the RAM
 (checked every second) (\fB... the load has 320000 zone(s) in memory so far and
 the Backend about 810 MB ... of the 980 MB of RAM, and it goes on; ...\fR), so
 that the reason is in the log before the kernel kills the Backend. It is a log
-line only: the start goes on. In a jail or a host whose memory is limited below
-its RAM (\fBrctl\fR, a container), \fBhw.physmem\fR is the host's: write
-\fBmemory\-limit\fR there. \fBUpgrade (behaviour change):\fR a configuration
-with the store and without \fBmemory\-limit\fR that held more database zones in
-memory than the default now has the coldest ones taken out (and read again from
-the store when they are asked for); \fBmemory\-limit unlimited;\fR keeps the
-behaviour of 0.6.x and of the 0.7 builds before it (every zone stays in memory).
+line only: the start goes on. \fBThe run-time warning\fR \fBmemory\-limit ... is
+too small for the traffic: in the last 10 s N queries (N/s) had to wait for a
+zone that was not in memory ...\fR (WARNING, at most once a minute) says how
+those zones came: with the store \fBand N zones (N/s) were attached from the
+store\fR, preceded by \fBand N zones (N/s) were read from the database\fR only
+when the loader was asked for any; without the store the reads of the database
+(0.7.x; before, with the store it said \fB0 zones were read from the database\fR
+while the zones were being attached). In a jail or a host whose memory is
+limited below its RAM (\fBrctl\fR, a container), \fBhw.physmem\fR is the host's:
+write \fBmemory\-limit\fR there. \fBUpgrade (behaviour change):\fR a
+configuration with the store and without \fBmemory\-limit\fR that held more
+database zones in memory than the default now has the coldest ones taken out
+(and read again from the store when they are asked for); \fBmemory\-limit
+unlimited;\fR keeps the behaviour of 0.6.x and of the 0.7 builds before it
+(every zone stays in memory).
 .IP \(bu 2
 \fB\fBmemory\-limit\fB is not a limit on the size of the process (design
 8.1).\fR It counts what the zones in memory hold, not what the process holds on

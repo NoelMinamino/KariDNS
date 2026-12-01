@@ -5462,6 +5462,12 @@ static void ma_tick(uint64_t limit, int64_t now) {
   uint32_t rate = atomic_load_explicit(&g_fetch_rate, memory_order_relaxed);
   in.fetch_rate = rate >= 1000000000u ? 0 : rate;                  /* (0 and "unlimited" are no rate limit) */
   in.busy_pct = atomic_load_explicit(&g_ing_busy_pct, memory_order_relaxed);
+  if (dbdir()) {                                         /* audit L13: with the store the zones that are not in memory are attached from it */
+    store_attach_stats_t as;
+    store_status_snapshot(&as);
+    in.store = true;
+    in.attaches = as.attaches;
+  }
   char t[900];
   int prio = ma_rt_tick(&g_ma_rt, &in, &g_ma_est, t, sizeof(t));
   if (prio) syslog(prio, "[DB] %s", t);

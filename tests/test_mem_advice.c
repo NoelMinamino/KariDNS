@@ -556,6 +556,49 @@ static void test_default_limit(void) {
     CHECK(!e.limit_default, "unlimited is not a default");
 }
 
+/* audit L13: with the zone store the zones that are not in memory are attached from it: the run-time warning says the attaches, and the database's reads only when there were any */
+static void test_runtime_store(void) {
+    char t[1100];
+    ma_est_t e;
+    ma_in_t ein = mk(1000000, 11000000, 256ull << 20);
+    ma_estimate(&ein, &e);
+    ma_rt_t st;
+    memset(&st, 0, sizeof(st));
+    ma_rt_in_t a = rt0(0);
+    a.store = true;
+    a.attaches = 1000;
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    ma_rt_in_t b = rt0(10000);
+    b.store = true;
+    b.attaches = 1000 + 25000;                                   /* 2,500/s attached, none read from the database */
+    b.misses = 30000;
+    b.park_timeout = 20;
+    int p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "30000 queries (3000/s) had to wait for a zone that was not in memory and 25000 zones (2500/s) were attached from the store") &&
+          strstr(t, "read from the database") == NULL, "store, attaches only: %d %s", p, t);
+    /* both: the reads of the database are said, then the attaches */
+    memset(&st, 0, sizeof(st));
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.hist[1] = 400;
+    p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "and 400 zones (40/s) were read from the database and 25000 zones (2500/s) were attached from the store"), "store, both: %d %s", p, t);
+    /* no store: as before, the database part even when it is 0, and no attaches */
+    memset(&st, 0, sizeof(st));
+    a.store = false;
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.store = false;
+    b.hist[1] = 0;
+    p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "and 0 zones (0/s) were read from the database") && strstr(t, "attached") == NULL, "no store: %d %s", p, t);
+    /* a short buffer is cut, never overrun */
+    memset(&st, 0, sizeof(st));
+    a.store = b.store = true;
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    char small[40];
+    p = ma_rt_tick(&st, &b, &e, small, sizeof(small));
+    CHECK(p == LOG_WARNING && strlen(small) == sizeof(small) - 1, "short buffer: %zu", strlen(small));
+}
+
 /* audit L12: without the store and without memory-limit, the CRIT line when the Backend's estimate is above the RAM (after the load), or above three quarters of it (while it runs) */
 static void test_over_ram(void) {
     char t[1100];
@@ -602,6 +645,7 @@ static void test_over_ram(void) {
 }
 
 int main(void) {
+    test_runtime_store();
     test_over_ram();
     test_default_limit();
     test_arc();

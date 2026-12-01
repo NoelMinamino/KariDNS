@@ -166,6 +166,8 @@ typedef struct {
     uint32_t concurrency;       /* fetch-concurrency in force */
     uint32_t fetch_rate;        /* fetch-rate in force, 0 = no rate limit */
     uint32_t busy_pct;          /* the ingest thread's busy share of its last window */
+    bool store;                 /* 0.7.x (audit L13): the zone store is on: the zones that are not in memory are attached from it, not read from the database */
+    uint64_t attaches;          /* cumulative: zones attached from the store (store_status_snapshot()) */
 } ma_rt_in_t;
 
 typedef struct {

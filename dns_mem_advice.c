@@ -375,9 +375,19 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
     lim_text(lim, sizeof(lim), e);
     ma_fmt_limit(rec, sizeof(rec), e->recommended);
     ma_fmt_limit(wm, sizeof(wm), e->working_min);
-    int w = snprintf(buf, n, "memory-limit %s is too small for the traffic: in the last %" PRId64 " s %" PRIu64 " queries (%" PRIu64 "/s) had to wait for a zone that was not in memory and %" PRIu64
-                             " zones (%" PRIu64 "/s) were read from the database", lim, dt / 1000, misses, misses * 1000 / (uint64_t)dt, inst, inst_s);
+    int w = snprintf(buf, n, "memory-limit %s is too small for the traffic: in the last %" PRId64 " s %" PRIu64 " queries (%" PRIu64 "/s) had to wait for a zone that was not in memory",
+                     lim, dt / 1000, misses, misses * 1000 / (uint64_t)dt);
     size_t l = snprintf_len(w, n);
+    /* audit L13: with the zone store the zones that are not in memory are attached from it (the loader is not asked): the attaches are said, and the database's reads only when there were any */
+    if (!in->store || inst) {
+        w = snprintf(buf + l, n - l, " and %" PRIu64 " zones (%" PRIu64 "/s) were read from the database", inst, inst_s);
+        l += snprintf_len(w, n - l);
+    }
+    if (in->store) {
+        uint64_t att = delta(in->attaches, p.attaches);
+        w = snprintf(buf + l, n - l, " and %" PRIu64 " zones (%" PRIu64 "/s) were attached from the store", att, att * 1000 / (uint64_t)dt);
+        l += snprintf_len(w, n - l);
+    }
     if (cap) {
         w = snprintf(buf + l, n - l, ", %u%% of the fetch capacity of about %" PRIu64 "/s (fetch-concurrency %u, ingest thread busy %u%%%s)", util, cap, in->concurrency, in->busy_pct,
                      in->fetch_rate ? ", fetch-rate set" : "");
