@@ -471,6 +471,10 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
 
 ### Documentation / tools
 
+- **make**: `dag`, `dnsqps`, `dnsqps-asan`, `dnsqps-tsan`, `karidns-zone`, `karidns-dbloader` (and their `-asan` / `-tsan` / `-evict`
+  builds), `karicheck-codelog`, `karidns-tapstat-asan`, `tests/db/zone2kdb`, `tests/db/zone2sql` and the fuzz harnesses are file targets:
+  a second `make` with no change links nothing (the `fuzz_*` names stay as aliases). A change of `DB_DRIVERS` still relinks the loader
+  and `karidns-zone` (a stamp file per driver list, docs/building.md) (#PR).
 - `karictl store` shows the time the fill's limit was below its maximum (`store.ingest.fill_throttled_ms`), the part of it
   with a checkpoint as the only reason (`.fill_throttled_ck_ms`) and the limit used last (`.fill_limit`); docs: the
   fill's share while held is a quarter of `fetch-concurrency` (4 by default), not 32 bodies (#323).
