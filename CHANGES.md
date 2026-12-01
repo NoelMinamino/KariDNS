@@ -11,7 +11,99 @@ A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 The pull requests of this section are the ones merged after the 0.6.2 tag (#177), from #178 on. Figures are the
 ones the pull request bodies report; the host, load and method are in the pull request.
 
-### Upgrade notes / incompatible changes
+### Read before upgrading
+
+The changes an operator of 0.6 can notice, one line each; the reasons and the fixes are in "Behaviour changes" below and
+in [docs/UPGRADING.md](docs/UPGRADING.md).
+
+- **Some queries get no answer.** A cold query for a zone store larger than memory is dropped at once when the store
+  threads are behind (#325, #255), and while data is being loaded an unreadable zone is dropped, not answered SERVFAIL
+  (#279, `not-ready-answer`). Clients retry; monitoring that counts SERVFAIL no longer sees these.
+- **Stricter RDATA on every path** (#334, #335, #338, #339): a record of the wrong size or structure in a zone file or a
+  database zone fails its line / zone (with file:line and a `karicheck` code), an AXFR / IXFR carrying one is rejected
+  (the old zone is kept), an UPDATE gets FORMERR. This includes a TXT with RDLENGTH 0 (#338). Run `karicheck zones`
+  and `karicheck db` first.
+- **Stricter zone files and configuration** (#247, #248, #234, #211, #220, #287): values 0.6 accepted now stop the start
+  (`karicheck conf` finds them).
+- **The zone store is on by default** for a `database { }` block or secondary zones (#185, #203, #239): disk space
+  and a first fill; `store none;` / `zone-store none;` keep 0.6.
+- **`database { memory-limit }` has a default** with the store: half the RAM above 256 MB (#256).
+- **ANY, RRSIG and `minimal-any`** follow BIND 2026 (#266): ANY over UDP is TC=1 without a valid cookie, `minimal-any` is
+  `yes`, an RRSIG query is FORMERR; an NXNAME query is FORMERR (#293).
+- **ZFS hosts**: cap the ARC on a host with a large store (#319), set `logbias=throughput` on the store dataset (#318),
+  mind the disk cost of `store-align` (#259).
+- **The SQLite3 loader opens the database file read only** (#341): the loader user needs read permission on the
+  file and a writable directory (or `-wal` / `-shm`), not write permission on the file.
+- **Database schema SQL must be applied again** (#187), and the PostgreSQL role scripts for the `MAINTAIN` grant.
+- **Tools** (#257): `karictl` refuses a group- or world-readable `karictl.conf` that holds the secret; `dnsqps` agents and
+  controllers speak protocol v2; `dag +trace` with TSIG stops at a failed verification; `karictl` and `karidns` must be of one release.
+- **More threads by default, `udp-receive backend`, `store-threads 8`** (#220, #226, #227).
+- **0.6 cannot read a 0.7 configuration** that uses the new statements, and 0.7 does not migrate anything from 0.6: the
+  store is new (rolling back: docs/UPGRADING.md section 10).
+
+### Security
+
+Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
+
+- **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
+  `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
+  `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.
+- **Program and forward zones, review D-L8** (#287): `program-timeout` and `forward-timeout` are 1 to 30000 ms. They took 0 to
+  2^31-1 (24 days), so a hung plugin or forwarder could hold an async thread and a reload's reader that long; 0 (which
+  meant the default, 2000) and larger values are configuration errors now.
+- **Review leftovers, re-checked 2026-11-26** (#280, #281):
+  - a loader that announces a large zone image and sends little no longer makes the Backend allocate the announced
+    size: it is checked against `max-zone-bytes` and the buffer grows by doubling from at most 1 MiB (D-L1);
+  - the general syslog path has a rate limit per call site (200 lines/s, 20/s on the query path, 1000/s while
+    debugging) and says once a second how many lines like one were suppressed (`[Logging] N line(s) like "..."
+    suppressed`) (M-3);
+  - a failed `procctl(PROC_TRAPCAP_CTL)` is logged before `cap_enter()`;
+  - `karicheck zone` run by root reads the file as root, then drops for good to `nobody` (or `-u user`; `-u root`
+    keeps root) before it parses (T4-L4);
+  - `karidns-tapstat -u USER` (repeatable) admits only those senders by their peer credentials (T4-L5);
+  - the reconcile pass state of the store is read and written under its lock;
+  - WebAdmin: the login rate bucket of a user name is per (name, address), so guesses from one address no longer
+    lock the owner out from another (W2-L1, #281).
+- **Server core review, group 1** (#248): a TCP client that reads a few bytes now and then no longer holds a worker in
+  a send for ever (`tcp-idle-timeout` bounds the send of one answer, RFC 7766 section 6.2.3); a rollback check at
+  serial 0 (a secondary at serial 0 accepted an older first SOA); the dnstap socket rights are cut where it is
+  connected; a length from `snprintf()` is clamped before `write()` (loader child, supervisor, control channel,
+  karicheck, karictl, dag DoH request header); the Backend's IPC `addr_len` is clamped on every router use.
+- **Capsicum review, server core** (#260): every `cap_rights_limit()` of the server is checked: a start-up descriptor
+  that would keep wider rights (connect broker socket, worker IPC, NOTIFY pairs, control socket, standard I/O, the
+  zone store directory) refuses the start, a control connection is closed; a broker that cannot be started refuses
+  the start (transfers, forward zones and dnstap failed quietly before). A read-only request for a directory that the
+  cache held only as writable gets a read-only descriptor. The IPC socket pairs are `SOCK_CLOEXEC`. The IPC test
+  switches `KARIDNS_TEST_IPC_REPLY_*` exist only in the test build. The forwarder warnings are rate-limited event
+  lines. A zone that the loader begins and does not finish within 120 s closes its stream (the partial image is
+  freed). A secondary's stored copy is checked against the zone rules and the current `max-records` & co. before it
+  is restored, as a database zone's stored image is. A loader log line cannot pass for a server line (it always
+  carries `[DB] `) and is never above `LOG_ERR`. docs/karidns.md "Trust boundaries" describes what a compromised
+  process can still do.
+- **Zone parse, import and export review, group 2** (#247): `$GENERATE` amplification (a 350 KB file could ask for
+  10^9 records), NUL bytes, presigned-row empty non-terminals dropped silently, tinydns IPv4 parsing, and the low
+  items listed in the pull request.
+- **Database layer review, group 3** (#249, #250): the store sweep and rename paths delete the registry element
+  before they forget the entry, and a failed delete fails the pass; the PostgreSQL manifest page bounds its join; the
+  loader's pipe errors and hand-over failure are reported; `--dump` no longer truncates a symbolic link's target or
+  creates a 0666 temporary file.
+- **Audit leftovers and hardening** (#180, #183): the unsigned-transfer warning for secondaries with `primary-settings`,
+  the missing-proof report for signed zones, and the audit-hardening items of B1.
+- **DNS Cookies (RFC 7873) for the ALIAS resolvers and forwarders** (#234, #238, #243): protection against off-path
+  forging of upstream answers; a forward zone relays only this server's cookies, because a client holding the
+  forwarder's could forge the next answers; `alias-max-refresh-time` caps how long a forged long TTL stays (default
+  1 h, was up to about 16 h for a TTL of 86400). The behaviour is under "Behaviour changes".
+- **Backend and loader stay hostile-input boundaries**: zone images are the only way a database zone reaches the
+  Backend and are validated (`zone_image_validate_ex()`, libFuzzer target, hostile-loader test, #194); the debug level
+  and log records the Backend sends to the other processes are limited to appending to files the start-up
+  configuration used (#179).
+- **WebAdmin / API** (#187): private files are read once through a checked descriptor (TOCTOU), the unix socket is
+  made 0660 under a umask, `--check` reports group API tokens and half-applied upgrades, `rate-reload` limits the
+  reload endpoints per principal (default 6 a minute).
+- **No secret at any debug level** (#179): `tests/run_log_secrets_test.sh` at `-d 99` searches every channel for TSIG
+  keys, the control secret, `cookie-secret`, plugin arguments and a PostgreSQL password.
+
+### Behaviour changes
 
 What changes, what it breaks, and what to do. The step-by-step version is [docs/UPGRADING.md](docs/UPGRADING.md).
 
@@ -40,14 +132,23 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   (RAM - 1 GiB) pushes them out during a first fill and queries are lost. On a 16 GB host with 100M zones, an ARC
   capped at 4 GiB lost 5.3 % of the known-zone queries during the fill against 11.3 % uncapped (no swap against
   ~60 MB). `primarycache=metadata` on the store's dataset is no substitute (slower attaches, the loss stays).
-- **A query worker never waits for the disk on the store's tables** (docs/karidns.md "The workers never wait for
+- **The SQLite3 loader opens the database file read only** (#341; docs/karidns-dbloader.md): the loader user needs
+  read permission on the file (mode 0440 / 0444, owned by another user is fine) and a writable directory, or writable
+  `-wal` and `-shm`; it no longer needs write permission on the file, and `karicheck db` no longer reports a read-only
+  file. A loader started with a file it cannot write still works; one whose directory it cannot write is refused by
+  `karicheck db`. Only `karidns-zone` opens the file read-write.
+- **A query worker never waits for the disk on the store's tables** (#325; docs/karidns.md "The workers never wait for
   a page of the tables"). With a store larger than memory, a lookup of a cold name read pages of the name index and
   the zone cells that were not in memory, and the worker waited for each: at 100M zones on the build host the four
   workers were the whole ceiling of the queries for random names (6.9k a second at 20k offered, 0.8 % answered at
   50k). The worker now checks the pages (`mincore`) and hands such a name to a store thread, parks the query and goes
   on; new counters `store.cold_page.*`. Above what the disk
   gives a new cold query is dropped at once rather than queued (`store.cold_page.shed_admit`: the oldest request to
-  the store threads waits more than 300 ms); each worker keeps 128 KiB of pages it found resident.
+  the store threads waits more than 300 ms; no SERVFAIL); each worker keeps 128 KiB of pages it found resident.
+  Before it, with the store larger than memory, an attach that nobody waits for any more is dropped unread and the
+  store threads take the newest request first when the oldest is older than 400 ms (#255, `store.attach.shed`,
+  `store.attach.newest_first`): under twice the attach rate the service degrades (8G: 32k offered gave 3.6-4.3k
+  answers in time, 12-13k after) instead of collapsing.
 - **`fetch-rate` defaults to unlimited** (was 200 zones/s) and database zones are answered, not refused (#184).
   A query beyond `fetch-concurrency` or a configured rate waits (parked) instead of being shed. Under overload a
   query for a database zone is dropped and counted, not answered REFUSED or SERVFAIL (#194, #195).
@@ -204,72 +305,6 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 - **XoT and DoT are not supported**: the server has no TLS listener, so zone transfers over TLS (RFC 9103) and
   queries over TLS (RFC 7858) are planned for 0.8. dag, the client, does speak TLS and HTTPS.
 
-### Security
-
-Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
-
-- **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
-  `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
-  `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.
-
-- **Program and forward zones, review D-L8** (#287): `program-timeout` and `forward-timeout` are 1 to 30000 ms. They took 0 to
-  2^31-1 (24 days), so a hung plugin or forwarder could hold an async thread and a reload's reader that long; 0 (which
-  meant the default, 2000) and larger values are configuration errors now.
-
-- **Review leftovers, re-checked 2026-11-26** (#280, #281):
-  - a loader that announces a large zone image and sends little no longer makes the Backend allocate the announced
-    size: it is checked against `max-zone-bytes` and the buffer grows by doubling from at most 1 MiB (D-L1);
-  - the general syslog path has a rate limit per call site (200 lines/s, 20/s on the query path, 1000/s while
-    debugging) and says once a second how many lines like one were suppressed (`[Logging] N line(s) like "..."
-    suppressed`) (M-3);
-  - a failed `procctl(PROC_TRAPCAP_CTL)` is logged before `cap_enter()`;
-  - `karicheck zone` run by root reads the file as root, then drops for good to `nobody` (or `-u user`; `-u root`
-    keeps root) before it parses (T4-L4);
-  - `karidns-tapstat -u USER` (repeatable) admits only those senders by their peer credentials (T4-L5);
-  - the reconcile pass state of the store is read and written under its lock;
-  - WebAdmin: the login rate bucket of a user name is per (name, address), so guesses from one address no longer
-    lock the owner out from another (W2-L1, #281).
-
-- **Server core review, group 1** (#248): a TCP client that reads a few bytes now and then no longer holds a worker in
-  a send for ever (`tcp-idle-timeout` bounds the send of one answer, RFC 7766 section 6.2.3); a rollback check at
-  serial 0 (a secondary at serial 0 accepted an older first SOA); the dnstap socket rights are cut where it is
-  connected; a length from `snprintf()` is clamped before `write()` (loader child, supervisor, control channel,
-  karicheck, karictl, dag DoH request header); the Backend's IPC `addr_len` is clamped on every router use.
-- **Capsicum review, server core** (#260): every `cap_rights_limit()` of the server is checked: a start-up descriptor
-  that would keep wider rights (connect broker socket, worker IPC, NOTIFY pairs, control socket, standard I/O, the
-  zone store directory) refuses the start, a control connection is closed; a broker that cannot be started refuses
-  the start (transfers, forward zones and dnstap failed quietly before). A read-only request for a directory that the
-  cache held only as writable gets a read-only descriptor. The IPC socket pairs are `SOCK_CLOEXEC`. The IPC test
-  switches `KARIDNS_TEST_IPC_REPLY_*` exist only in the test build. The forwarder warnings are rate-limited event
-  lines. A zone that the loader begins and does not finish within 120 s closes its stream (the partial image is
-  freed). A secondary's stored copy is checked against the zone rules and the current `max-records` & co. before it
-  is restored, as a database zone's stored image is. A loader log line cannot pass for a server line (it always
-  carries `[DB] `) and is never above `LOG_ERR`. docs/karidns.md "Trust boundaries" describes what a compromised
-  process can still do.
-- **Zone parse, import and export review, group 2** (#247): `$GENERATE` amplification (a 350 KB file could ask for
-  10^9 records), NUL bytes, presigned-row empty non-terminals dropped silently, tinydns IPv4 parsing, and the low
-  items listed in the pull request.
-- **Database layer review, group 3** (#249, #250): the store sweep and rename paths delete the registry element
-  before they forget the entry, and a failed delete fails the pass; the PostgreSQL manifest page bounds its join; the
-  loader's pipe errors and hand-over failure are reported; `--dump` no longer truncates a symbolic link's target or
-  creates a 0666 temporary file.
-- **Audit leftovers and hardening** (#180, #183): the unsigned-transfer warning for secondaries with `primary-settings`,
-  the missing-proof report for signed zones, and the audit-hardening items of B1.
-- **DNS Cookies (RFC 7873) for the ALIAS resolvers and forwarders** (#234, #238, #243): protection against off-path
-  forging of upstream answers; `alias-max-refresh-time` caps how long a forged long TTL stays (default 1 h, was up to
-  about 16 h for a TTL of 86400).
-- **Backend and loader stay hostile-input boundaries**: zone images are the only way a database zone reaches the
-  Backend and are validated (`zone_image_validate_ex()`, libFuzzer target, hostile-loader test, #194); the debug level
-  and log records the Backend sends to the other processes are limited to appending to files the start-up
-  configuration used (#179).
-- **WebAdmin / API** (#187): private files are read once through a checked descriptor (TOCTOU), the unix socket is
-  made 0660 under a umask, `--check` reports group API tokens and half-applied upgrades, `rate-reload` limits the
-  reload endpoints per principal (default 6 a minute).
-- **No secret at any debug level** (#179): `tests/run_log_secrets_test.sh` at `-d 99` searches every channel for TSIG
-  keys, the control secret, `cookie-secret`, plugin arguments and a PostgreSQL password.
-- **A forward zone relays only this server's cookies** (#238): the forwarder's cookies are removed from the reply
-  because a client holding them could forge the next answers.
-
 ### New features
 
 - **The zone store** (#185, #191, #193, #194, #195, #199, #201, #204, #206, #209, #211): database zones are answered
@@ -292,8 +327,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   dnstap loss counters (#180); the debug level in force (`karidns -d`, `karictl trace` / `notrace`, `karidns.run`,
   63 debug messages, #179); reclaim and long-reader counters (#183); store, memory-advice and park diagnostics
   (#184, #195).
-- **DNS Cookie client**: for forwarders and ALIAS resolvers (#234, #238),
-  `alias-max-refresh-time` (#234).
+- **`alias-max-refresh-time`** (#234); the DNS Cookie client for forwarders and ALIAS resolvers is under "Behaviour
+  changes".
 - **WebAdmin** (#187, #188, #196): per-user idle sign-out (`PUT /auth/idle-timeout`), `--rotate-totp-key`,
   `rate-reload`, IDN names converted as dig does (`karidns-zone idn`, `GET /idn`), a refreshed look with a colour
   scheme choice (system / light / dark), links to ldns.jp.
@@ -340,7 +375,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   `mandatory`, `alpn`, `no-default-alpn`, `port`, the address hints, `ohttp` (RFC 9460 §2.2, §7, §8, RFC 9540 §4; unknown
   keys stay opaque). New `karicheck` code `zone.svcb.params`. SIG and NXT from the wire with compressed names are kept
   with the names written out (RFC 3597 §4); they used to keep the pointers.
-- **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
+- **Zones kept without an image stayed so after a full disk had room again** (#327): when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of
   the degraded state now starts the fetch of those zones again (no reload), the fill does not go through the store
@@ -400,8 +435,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   first fill, at worst to an empty store.
 - **NSEC3 Opt-Out**: below an empty non-terminal that exists only above an insecure delegation the server now uses
   the closest provable encloser (RFC 5155 section 7.2.1); NXDOMAIN and DS answers validate (#180).
-- **Cookies**: the server cookie checks now come before the forward / program dispatch and before every
-  REFUSED / SERVFAIL, and no answer carries BADCOOKIE's upper RCODE bits on another RCODE (wire RCODE 21 / 18) (#243).
+- **A preempted lock holder stalled the cold path** (#337): the producers of a worker's wake ring took turns with a
+  spin lock that spun without bound, so on a busy host (4 vCPU) a holder that lost its CPU left the others spinning
+  and cold queries (also for names in no zone) waited 1-2 s. The short spin locks back off to short naps.
+- **Cookies**: no answer carries BADCOOKIE's upper RCODE bits on another RCODE (wire RCODE 21 / 18) (#243).
 - **Router**: a refused batch is spilled to the next worker instead of dropped, and the socket buffer size is set
   correctly under a low `kern.ipc.maxsockbuf` (#224).
 - **Transfers and reload**: an outbound transfer no longer holds an RCU read section for its whole duration, so
@@ -457,10 +494,14 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   load of new names): images aligned to the record read 1.00 records per attach instead of 1.61 and the store
   attaches 26-27k zones/s instead of 20.6-21.9k (25k qps answered without loss, about 16k before); the eviction
   rounds no longer hold the registry lock for up to 2048 detaches: at 14k qps the client p99 29-46 ms to 7 ms.
+- **Store internals** (#202, #205): in COPY mode a record is read through the reading thread's buffer (attach build
+  19.0-23.0 to 16.0-16.5 us, hot list restart 233-283k to 307-316k zones/s, 8 vCPU VM); the blocks ahead and the next
+  segment file are made by threads of their own, so a slow disk no longer stalls the commit thread and the journal ring
+  (up to 11.3 s seen on a VM); new counter `store.attach.build_ns_per_zone`.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).
-- **Small hosts: about 6 MB less resident memory**: the Backend no longer clears its async I/O queue (4096 entries,
+- **Small hosts: about 6 MB less resident memory** (#321): the Backend no longer clears its async I/O queue (4096 entries,
   about 6 MB of BSS that is zero already) at start-up, which made all of it resident; Backend RSS on a minimal
   configuration 31.9 to 25.8 MB, anonymous resident memory 21.4 to 15.4 MB (pc101 VM).
 - **WebAdmin / karidns-zone**: the RRset page right after a bulk load 124-678 ms to 3-4 ms after the automatic
@@ -471,6 +512,7 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
 - `karictl store` shows the time the fill's limit was below its maximum (`store.ingest.fill_throttled_ms`), the part of it
   with a checkpoint as the only reason (`.fill_throttled_ck_ms`) and the limit used last (`.fill_limit`); docs: the
   fill's share while held is a quarter of `fetch-concurrency` (4 by default), not 32 bodies (#323).
+- dag names the EDE codes 25-29 of the IANA registry like dig 9.20.31 (RFC 8914 section 5.2) (#258).
 - dag prints type 128 as `NXNAME` (RFC 9824), also in NSEC type bit maps; dig 9.20 prints `TYPE128` (an intentional
   difference, docs/dag.md) (#293).
 - `karicheck zone` and `karidns-dbloader --check` (`dns_zone_lint.c`) warn about the NSEC chain (a duplicate NSEC, one
