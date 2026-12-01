@@ -10,6 +10,8 @@
 #     address of a host inside the zone (the glue of the apex); another zone is not notified; the zones stay out of memory
 #   - a zone in memory is notified as before (the NS host inside the zone)
 #   - notify explicit: only the also-notify list (ALSO-NOTIFY of the zone) is notified, not the NS hosts; notify no: nobody
+#   - notify no -> yes by `karictl reconfig` while c1.test has a new serial that was not reloaded: the walk after the reload fetches the summaries (mode 1); that of
+#     c1.test carries the new serial and the addresses of the NS hosts outside the zone (tag 22; before 0.7 it did not), and its NOTIFY reaches ns1.prov.test and ns2.prov.test
 # With the zone store (DB_STORE=on, run_db_notify_store_test.sh) the zones are stored and not in memory after a restart on the store; a changed zone is read when `karictl reload <zone>` asks (the
 # new body is installed and the NOTIFY is sent from the zone in memory), the address of an NS host that is in another stored zone comes from that zone, which is attached for the NOTIFY (there is no
 # apex block and no address list of the loader), so those zones are in memory afterwards.  The NOTIFYs that are sent, and to whom, are the same in both modes.
@@ -248,6 +250,35 @@ bump also.test 3
 bump inz.test 3
 sleep 5
 all_empty && pass "nothing is sent" || { fail "NOTIFY with notify no"; cat "$T"/l[2-6]; }
+
+echo "== notify no -> yes by reconfig: the apex comes from the summary of a fetch (mode 1), with the addresses of the NS hosts outside the zone"
+# notify no: the zones out of memory keep no apex.  c1.test changes in the database and nobody reloads it (no auto-reload): the directory still has serial 4.  After the
+# reconfig the Backend asks the loader for the summary of each zone out of memory (the walk); that of c1.test has serial 5, so the Backend notifies from it (RFC 1996
+# 3.2).  Until 0.7 the summary of a fetch carried tags 15..21 but not 22: c1.test had no address for ns1.prov.test / ns2.prov.test (prov.test is out of memory too) and
+# the NOTIFY reached nobody, and the batch of serial 5 that came later notified nobody either (the serial was not new any more).
+# With the store the zones are stored and keep no apex block, and the store learns of the change from a reload only: there is nothing to check.
+if [ "$STORE" = on ]; then
+    pass "(the zone store: no summary of a fetch, no apex walk for stored zones)"
+else
+    ensure_aliases
+    sqlite3 "$T/db/z.db" "UPDATE records SET content = 'ns0.c1.test host.c1.test 5 3600 600 86400 300' WHERE type = 'SOA' AND name = 'c1.test'"
+    W0=$($KCTL dbstatus 2>/dev/null | grep "^apex:" | sed -n 's/.*walks=\([0-9]*\).*/\1/p')
+    conf yes
+    $KCTL reconfig > /dev/null 2>&1
+    i=0
+    while [ $i -lt 300 ]; do
+        A=$($KCTL dbstatus 2>/dev/null | grep "^apex:")
+        AS=$(echo "$A" | sed -n 's/.*asked=\([0-9]*\).*/\1/p'); AN=$(echo "$A" | sed -n 's/.*answered=\([0-9]*\).*/\1/p'); AW=$(echo "$A" | sed -n 's/.*walking=\([0-9]*\).*/\1/p')
+        AK=$(echo "$A" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'); AQ=$(echo "$A" | sed -n 's/.*queued=\([0-9]*\).*/\1/p')
+        [ "${AK:-0}" -gt "${W0:-0}" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && break
+        sleep 0.1; i=$((i + 1))
+    done
+    [ "${AK:-0}" -gt "${W0:-0}" ] && [ "${AS:-0}" -gt 0 ] && [ "$AS" = "$AN" ] && pass "the walk after the reconfig asked for the summaries and got them ($A)" || fail "the walk: $A"
+    if wait_got 2 c1.test 10 && wait_got 3 c1.test 10; then
+        pass "c1.test (serial 5 in the summary of a fetch): NOTIFY to ns1.prov.test (127.0.0.2) and ns2.prov.test (127.0.0.3), the addresses of tag 22"
+    else fail "c1.test: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test) (the summary of a fetch without its NOTIFY addresses)"; fi
+    oom c1.test && oom prov.test && pass "c1.test and prov.test are still out of memory" || fail "c1.test / prov.test were read"
+fi
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
 stop_srv
 

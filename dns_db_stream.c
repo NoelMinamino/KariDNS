@@ -1011,6 +1011,16 @@ int kdb_enc_bytes(kdb_enc_t *e, uint16_t tag, const void *p, size_t n) { return 
 int kdb_enc_str(kdb_enc_t *e, uint16_t tag, const char *s) { return enc_tlv(e, tag, s, strlen(s)); }
 int kdb_enc_name(kdb_enc_t *e, uint16_t tag, const char *name) { return enc_tlv(e, tag, name, strlen(name)); }
 
+/* tags 15..22 of a summary (the layout in dns_db_stream.h).  Before 0.7 the summary of a fetch encoded them on its own and left tag 22 out. */
+int kdb_enc_apex(kdb_enc_t *e, const char *mname, const char *rname, uint32_t minimum, uint32_t soa_ttl, uint32_t ns_ttl, const char *ns_lf,
+                 const uint8_t *glue, size_t glue_len, const uint8_t *naddr, size_t naddr_len) {
+    if (kdb_enc_name(e, 15, mname) != 0 || kdb_enc_name(e, 16, rname) != 0 || kdb_enc_u32(e, 17, minimum) != 0 || kdb_enc_u32(e, 18, soa_ttl) != 0 ||
+        kdb_enc_u32(e, 19, ns_ttl) != 0 || kdb_enc_bytes(e, 20, ns_lf, strlen(ns_lf)) != 0 ||
+        (glue_len > 0 && kdb_enc_bytes(e, 21, glue, glue_len) != 0) || (naddr_len > 0 && kdb_enc_bytes(e, 22, naddr, naddr_len) != 0))
+        return -1;
+    return 0;
+}
+
 int kdb_enc_nest_begin(kdb_enc_t *e, uint16_t tag) {
     if (e->err || !e->open || e->nested) { e->err = true; return -1; }
     if (enc_tlv(e, tag, NULL, 0) != 0) return -1;

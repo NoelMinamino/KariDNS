@@ -2756,6 +2756,18 @@ static int apex_cb(void *ud, const db_apex_row_t *row) {
     return 0;
 }
 
+/* the rows of scan_apex_in(): untrusted, a row of a zone that was not asked for stops the scan (an error: the result is not the statement's) */
+typedef struct { apex_acc_t *a; const int64_t *ids; size_t n; bool stray; int64_t stray_id; } apex_in_t;
+static int apex_in_cb(void *ud, const db_apex_row_t *row) {
+    apex_in_t *t = ud;
+    if (!bsearch(&row->domain_id, t->ids, t->n, sizeof(*t->ids), cmp_i64)) {
+        t->stray = true;
+        t->stray_id = row->domain_id;
+        return 1;
+    }
+    return apex_cb(t->a, row);
+}
+
 /* The apex of the zones in zones[] that are sent as summaries and have none yet.  Zones with location tags or tinydns attributes (the extension
  * tables, B8) can answer differently for different clients: they get none (the Backend then reads the zone to answer an SOA question).
  * 0, or a db_err() status. */
@@ -2768,9 +2780,29 @@ static int apex_gather(ctx_t *x) {
     memset(&a, 0, sizeof(a));
     a.x = x;
     int rc = 0;
-    if (nsum * 4 >= x->nz) {                                     /* many zones: one scan of the table */
+    /* x->zones is the whole list of the source only in a pass; a fetch (one zone, a batch) has the zones it asked for, and a scan of the table for them would read
+     * the apex of every zone of the source (a summary fetch of one zone did, before 0.7) */
+    const bool whole = !x->fetch && !x->fb && !x->only_name;
+    if (whole && nsum * 4 >= x->nz) {                            /* many zones: one scan of the table */
         rc = x->drv->scan_apex(x->conn, NULL, apex_cb, &a);
         if (rc == 0) apex_flush(&a);
+    } else if (x->drv->scan_apex_in) {                           /* 0.7: DB_IN_MAX zones a statement (x->zones is in id order) */
+        int64_t ids[DB_IN_MAX];
+        size_t k = 0;
+        for (size_t i = 0; i <= x->nz && rc == 0 && !a.oom; i++) {
+            if (i < x->nz && x->zones[i].summary && x->zones[i].want && !x->zones[i].apex) ids[k++] = x->zones[i].id;
+            if (k == 0 || (k < DB_IN_MAX && i < x->nz)) continue;
+            apex_in_t t = { &a, ids, k, false, 0 };
+            a.have = false;
+            rc = x->drv->scan_apex_in(x->conn, ids, k, apex_in_cb, &t);
+            if (t.stray) {
+                lg(LOG_ERR, "reading the apex of the zones: the result has a row of domain id %lld, which was not asked for", (long long)t.stray_id);
+                snprintf(x->errtext, sizeof(x->errtext), "reading the apex of the zones: the result has a row of domain id %lld, which was not asked for", (long long)t.stray_id);
+                return a.oom ? (x->oom = true, EXIT_ERROR) : EXIT_ERROR;
+            }
+            if (rc == 0) apex_flush(&a);
+            k = 0;
+        }
     } else {
         for (size_t i = 0; i < x->nz && rc == 0 && !a.oom; i++) {
             if (!(x->zones[i].summary && x->zones[i].want && !x->zones[i].apex)) continue;
@@ -2784,7 +2816,18 @@ static int apex_gather(ctx_t *x) {
     if (x->has_ext) {
         eset_t ex;
         memset(&ex, 0, sizeof(ex));
-        rc = eset_load(x->drv, x->conn, NULL, &ex);
+        if (whole || !x->drv->scan_ext_in) {
+            rc = eset_load(x->drv, x->conn, NULL, &ex);
+        } else {                                                 /* 0.7: the tables of the zones that have an apex, not all of them (ascending ids: the sets stay sorted) */
+            int64_t ids[DB_IN_MAX];
+            size_t k = 0;
+            for (size_t i = 0; i <= x->nz && rc == 0; i++) {
+                if (i < x->nz && x->zones[i].apex) ids[k++] = x->zones[i].id;
+                if (k == 0 || (k < DB_IN_MAX && i < x->nz)) continue;
+                rc = eset_load_in(x->drv, x->conn, ids, k, &ex);
+                k = 0;
+            }
+        }
         if (rc != 0) {
             bool oom = ex.oom;
             eset_free(&ex);
@@ -3296,8 +3339,9 @@ static int apply_mapping(ctx_t *x, const db_schema_info_t *si) {
  * owns the batch and calls this once per view.  Returns an exit status. */
 /* D1a, a summary fetch (FETCH_REQ mode 1): what the Backend's zone directory keeps of a zone that is not in memory, without reading its
  * records: the serial and the SOA timers from the domains row, the kind, and whether the zone is presigned (metadata PRESIGNED=1).  Sent as
- * ZONE_BEGIN with the summary flag (rr_count 0, a zero digest) and ZONE_END.  The settings text and the addresses of the name servers
- * (design 7, NOTIFY) come with the later milestones.  0, or an EXIT_* status with the reason in x->errtext. */
+ * ZONE_BEGIN with the summary flag (rr_count 0, a zero digest) and ZONE_END, with the apex (tags 15..21) and the NOTIFY addresses of the name servers
+ * outside the zone (tag 22, design 7) when apex_gather() made one.  The settings text is not sent (the Backend keeps the zone's own).  0, or an EXIT_*
+ * status with the reason in x->errtext. */
 static int fetch_summary(ctx_t *x) {
     const zinfo_t *zi = &x->zones[0];
     if (!zi->canon) {
@@ -3336,11 +3380,9 @@ static int fetch_summary(ctx_t *x) {
         kdb_enc_bytes(&x->enc, 8, zero, sizeof(zero)) != 0 || kdb_enc_u64(&x->enc, 11, x->fetch_req) != 0 ||
         (zi->has_timers && (kdb_enc_u32(&x->enc, 12, zi->t_refresh) != 0 || kdb_enc_u32(&x->enc, 13, zi->t_retry) != 0 ||
                             kdb_enc_u32(&x->enc, 14, zi->t_expire) != 0)) ||
-        (zi->has_timers && zi->apex &&
-         (kdb_enc_name(&x->enc, 15, zi->apex->data) != 0 || kdb_enc_name(&x->enc, 16, lapex_rname(zi->apex)) != 0 ||
-          kdb_enc_u32(&x->enc, 17, zi->apex->minimum) != 0 || kdb_enc_u32(&x->enc, 18, zi->apex->soa_ttl) != 0 || kdb_enc_u32(&x->enc, 19, zi->apex->ns_ttl) != 0 ||
-          kdb_enc_bytes(&x->enc, 20, (const uint8_t *)lapex_ns(zi->apex), strlen(lapex_ns(zi->apex))) != 0 ||
-          (zi->apex->glue_len > 0 && kdb_enc_bytes(&x->enc, 21, lapex_glue(zi->apex), zi->apex->glue_len) != 0))) ||
+        (zi->has_timers && zi->apex &&                    /* (tags 15..22: the same encoder as the summaries of a batch, so the NOTIFY addresses go too) */
+         kdb_enc_apex(&x->enc, zi->apex->data, lapex_rname(zi->apex), zi->apex->minimum, zi->apex->soa_ttl, zi->apex->ns_ttl, lapex_ns(zi->apex),
+                      lapex_glue(zi->apex), zi->apex->glue_len, lapex_naddr(zi->apex), zi->apex->naddr_len) != 0) ||
         kdb_enc_end(&x->enc) != 0)
         goto write_failed;
     fw_lock(x);                                           /* (D1a: ZONE_BEGIN and ZONE_END go out together) */
@@ -4343,70 +4385,6 @@ static size_t lookup_names(const char *qname, const char **names, size_t cap) {
     return n;
 }
 
-/* the answer for qname from the zones in x->zones (what find_zones_in() gave for its candidates, the longest name first; more zones from other lookups of a batch do no harm: a zone
- * that is not an ancestor of the name is skipped) */
-static int lookup_pick(ctx_t *x, const db_schema_info_t *si, const char *qname) {
-    int rc;
-    for (size_t i = 0; i < x->nz; i++) {                      /* (the longest name first) */
-        const zinfo_t *z = &x->zones[i];
-        if (zone_type_reason(z->type) || !z->canon || !domain_name_is_at_or_below(qname, z->canon)) continue;        /* (a zone the pass does not offer, or a spelling that is no ancestor of the name: the next one) */
-        bool mapped;
-        if ((rc = lookup_mapped(x, si, z->id, &mapped)) != 0) return rc;
-        if (!mapped) continue;
-        if (zone_sec_kind(z->type) != KDB_ZK_PRIMARY) break;
-        bool stamped = false;
-        uint64_t gen = 0, at = 0;
-        if (si->has_zone_state) {                             /* the stamp of the version, from the manifest row of the id (a zone that is gone by now is none) */
-            st_look_t l;
-            if ((rc = st_lookup(x, z->id, &l)) != 0) return db_err(x, rc, "reading the version of a zone");
-            if (!l.found) break;
-            stamped = l.has_state;
-            gen = l.gen;
-            at = l.at;
-        }
-        return lookup_send(x, z->canon, z->id, zone_sec_kind(z->type), stamped, gen, at, !stamped && z->has_serial, z->serial);
-    }
-    return lookup_send(x, NULL, 0, 0, false, 0, 0, false, 0);
-}
-
-static int lookup_run(ctx_t *x, const db_schema_info_t *si, const char *qname) {
-    const char *names[DB_LOOKUP_MAX];
-    size_t n = lookup_names(qname, names, DB_LOOKUP_MAX);
-    if (n == 0) return lookup_send(x, NULL, 0, 0, false, 0, 0, false, 0);
-    x->only_name = NULL;                                    /* (zone_cb() keeps every row) */
-    int rc = x->drv->find_zones_in(x->conn, names, n, zone_cb, x);
-    if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "looking up the zone of a name");
-    return lookup_pick(x, si, qname);
-}
-
-/* 0.7: the lookups of a batch (x->fb, lookup): the candidates of all of them in ONE find_zones_in() (fetch_batch() took at most DB_LOOKUP_MAX names together), then the answer of each
- * from the zones that came back, in the order of the requests.  A request that has its LOOKUP_RESULT is done; for one whose zone was found the zone is kept for the body that follows a
- * KDB_FETCH_LOOKUP_FULL.  0, or an EXIT_* status (the requests that are not done are failed by the caller). */
-static int lookup_batch(ctx_t *x, const db_schema_info_t *si) {
-    struct fbatch *fb = x->fb;
-    const char *names[DB_LOOKUP_MAX];
-    size_t n = 0;
-    for (size_t i = 0; i < fb->n; i++) n += lookup_names(fb->rq[i].zone, names + n, DB_LOOKUP_MAX - n);
-    x->only_name = NULL;                                    /* (zone_cb() keeps every row) */
-    if (n > 0) {
-        int rc = x->drv->find_zones_in(x->conn, names, n, zone_cb, x);
-        if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "looking up the zone of a name");
-    }
-    for (size_t i = 0; i < fb->n; i++) {
-        x->fetch_req = fb->rq[i].id;
-        x->lk_found = false;
-        int rc = lookup_pick(x, si, fb->rq[i].zone);
-        if (rc != 0) return rc;
-        fb->done[i] = true;
-        fb->lk_found[i] = x->lk_found;
-        if (x->lk_found) {
-            fb->lk_id[i] = x->lk_id;
-            snprintf(fb->lk_name[i], sizeof(fb->lk_name[i]), "%s", x->lk_name);
-        }
-    }
-    return 0;
-}
-
 static int fetch_fail(ctx_t *x, const freq_t *r, const char *reason);
 static int cmp_zinfo_id(const void *a, const void *b) {
     int64_t x = ((const zinfo_t *)a)->id, y = ((const zinfo_t *)b)->id;
@@ -4420,7 +4398,7 @@ static int cmp_zinfo_id(const void *a, const void *b) {
  * that changed after the pass that offered the zone is the mapping of now (a zone moved to another view is ZONE_FAILED "not mapped to this view").  The rows are
  * untrusted: a row of a domain id that was not asked for is an error (the result is not the statement's); a view_name comes cut to DB_VIEWS_IN_NAME_MAX characters
  * by PostgreSQL, which cannot make it equal to a view name shorter than that (the caller checks). */
-typedef struct { const char *view; const int64_t *ids; size_t n; bool any[FB_MAX], mine[FB_MAX]; bool stray; int64_t stray_id; } bmap_t;
+typedef struct { const char *view; const int64_t *ids; size_t n; bool any[DB_IN_MAX], mine[DB_IN_MAX]; bool stray; int64_t stray_id; } bmap_t;
 static int bmap_cb(void *ud, int64_t did, const char *vn) {
     bmap_t *m = ud;
     const int64_t *p = bsearch(&did, m->ids, m->n, sizeof(*m->ids), cmp_i64);
@@ -4434,7 +4412,8 @@ static int bmap_cb(void *ud, int64_t did, const char *vn) {
     return 0;
 }
 
-/* mapped[i] for the zones zs[0..n) (NULL: no zone; then mapped[i] is true and not used), as lookup_mapped() gives it.  0, or an EXIT_* status. */
+/* mapped[i] for the zones zs[0..n) (NULL: no zone; then mapped[i] is true and not used), as lookup_mapped() gives it: one statement for every DB_IN_MAX distinct ids (a fetch
+ * batch is one; the candidates of the lookups of a batch may be more).  0, or an EXIT_* status. */
 static int batch_mapped(ctx_t *x, const db_schema_info_t *si, zinfo_t *const *zs, size_t n, bool *mapped) {
     for (size_t i = 0; i < n; i++) mapped[i] = true;
     if (!x->map_view || !si->has_domain_views) return 0;
@@ -4445,32 +4424,212 @@ static int batch_mapped(ctx_t *x, const db_schema_info_t *si, zinfo_t *const *zs
         }
         return 0;
     }
-    _Static_assert(FB_MAX <= DB_IN_MAX, "a batch is one scan_*_in statement");
-    int64_t ids[FB_MAX];
-    size_t nid = 0;
-    for (size_t i = 0; i < n && nid < FB_MAX; i++)
-        if (zs[i]) ids[nid++] = zs[i]->id;
-    if (nid == 0) return 0;
-    qsort(ids, nid, sizeof(ids[0]), cmp_i64);
-    size_t u = 1;                                         /* (strictly ascending: one id per zone) */
-    for (size_t i = 1; i < nid; i++)
-        if (ids[i] != ids[u - 1]) ids[u++] = ids[i];
-    bmap_t m;
-    memset(&m, 0, sizeof(m));
-    m.view = x->map_view;
-    m.ids = ids;
-    m.n = u;
-    int rc = x->drv->scan_domain_views_in(x->conn, ids, u, bmap_cb, &m);
-    if (m.stray) {
-        lg(LOG_ERR, "reading karidns_domain_views: the result has a row of domain id %lld, which was not asked for", (long long)m.stray_id);
-        snprintf(x->errtext, sizeof(x->errtext), "reading karidns_domain_views: the result has a row of domain id %lld, which was not asked for", (long long)m.stray_id);
+    int64_t *ids = malloc((n ? n : 1) * sizeof(*ids));
+    bmap_t *m = malloc(sizeof(*m));
+    if (!ids || !m) {
+        free(ids);
+        free(m);
+        lg(LOG_ERR, "out of memory");
+        x->oom = true;
         return EXIT_ERROR;
     }
-    if (rc != 0) return db_err(x, rc, "reading karidns_domain_views");
-    for (size_t i = 0; i < n; i++) {
-        if (!zs[i]) continue;
-        const int64_t *p = bsearch(&zs[i]->id, ids, u, sizeof(ids[0]), cmp_i64);
-        mapped[i] = !m.any[p - ids] || m.mine[p - ids];
+    size_t nid = 0;
+    for (size_t i = 0; i < n; i++)
+        if (zs[i]) ids[nid++] = zs[i]->id;
+    size_t u = nid ? 1 : 0;                               /* (strictly ascending: one id per zone) */
+    qsort(ids, nid, sizeof(ids[0]), cmp_i64);
+    for (size_t i = 1; i < nid; i++)
+        if (ids[i] != ids[u - 1]) ids[u++] = ids[i];
+    int ret = 0;
+    for (size_t pos = 0; pos < u && ret == 0; pos += DB_IN_MAX) {
+        const size_t k = u - pos > DB_IN_MAX ? DB_IN_MAX : u - pos;
+        memset(m, 0, sizeof(*m));
+        m->view = x->map_view;
+        m->ids = ids + pos;
+        m->n = k;
+        int rc = x->drv->scan_domain_views_in(x->conn, ids + pos, k, bmap_cb, m);
+        if (m->stray) {
+            lg(LOG_ERR, "reading karidns_domain_views: the result has a row of domain id %lld, which was not asked for", (long long)m->stray_id);
+            snprintf(x->errtext, sizeof(x->errtext), "reading karidns_domain_views: the result has a row of domain id %lld, which was not asked for", (long long)m->stray_id);
+            ret = EXIT_ERROR;
+            break;
+        }
+        if (rc != 0) {
+            ret = db_err(x, rc, "reading karidns_domain_views");
+            break;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const int64_t *p = zs[i] ? bsearch(&zs[i]->id, ids + pos, k, sizeof(ids[0]), cmp_i64) : NULL;
+            if (p) mapped[i] = !m->any[p - (ids + pos)] || m->mine[p - (ids + pos)];
+        }
+    }
+    free(ids);
+    free(m);
+    return ret;
+}
+
+/* ---- 0.7: the lookups of a batch, answered together ---- */
+typedef struct { const zinfo_t *z; bool stamped; uint64_t gen, at; } lk_pick_t;      /* z NULL: no zone answers the name */
+
+/* the stamps of the zones of the answers (manifest_in(): untrusted rows; a row of an id that was not asked for is an error, a second row of an id is ignored) */
+typedef struct { const int64_t *ids; size_t n; bool found[DB_IN_MAX], has_state[DB_IN_MAX]; uint64_t gen[DB_IN_MAX], at[DB_IN_MAX]; bool stray; int64_t stray_id; } lk_stamp_t;
+static int lk_stamp_cb(void *ud, const db_manifest_row_t *r) {
+    lk_stamp_t *s = ud;
+    const int64_t *p = bsearch(&r->id, s->ids, s->n, sizeof(*s->ids), cmp_i64);
+    if (!p) {
+        s->stray = true;
+        s->stray_id = r->id;
+        return 1;
+    }
+    size_t k = (size_t)(p - s->ids);
+    if (s->found[k]) return 0;
+    s->found[k] = true;
+    s->has_state[k] = r->has_state;
+    s->gen[k] = r->stamp_gen;
+    s->at[k] = r->stamp_time;
+    return 0;
+}
+
+/* The answers of the names qn[0..nq) from the zones in x->zones (what find_zones_in() gave for their candidates, the longest name first; a zone that is not an ancestor of a
+ * name is skipped for that name): for each name the first zone that is an ancestor, has a type and name the pass offers and is mapped to this view (the rule of apply_mapping()),
+ * if it is a primary one, with the stamp of its manifest row (a zone that is gone by now is no answer).  Before 0.7 every name asked for the mapping of each candidate and for the
+ * stamp of its answer on its own (PostgreSQL: four statements, ten round trips for a lookup); now the mapping of every candidate of all the names is one statement
+ * (batch_mapped(), DB_IN_MAX zones each) and the stamps of all the answers one more (manifest_in()), in the same snapshot, so the answers are the same.  0, or an EXIT_* status
+ * (a database error: no answer is sent). */
+static int lookup_pick(ctx_t *x, const db_schema_info_t *si, const char *const *qn, size_t nq, lk_pick_t *pk) {
+    for (size_t q = 0; q < nq; q++) memset(&pk[q], 0, sizeof(pk[q]));
+    zinfo_t **zs = malloc((x->nz ? x->nz : 1) * sizeof(*zs));
+    bool *mapped = malloc((x->nz ? x->nz : 1) * sizeof(*mapped));
+    int64_t *ids = malloc((nq ? nq : 1) * sizeof(*ids));
+    lk_stamp_t *s = malloc(sizeof(*s));
+    int ret = 0;
+    if (!zs || !mapped || !ids || !s) {
+        lg(LOG_ERR, "out of memory");
+        x->oom = true;
+        ret = EXIT_ERROR;
+        goto out;
+    }
+    for (size_t i = 0; i < x->nz; i++) {                      /* the candidates: zones the pass offers that are an ancestor of at least one of the names */
+        zinfo_t *z = &x->zones[i];
+        zs[i] = NULL;
+        if (zone_type_reason(z->type) || !z->canon) continue;
+        for (size_t q = 0; q < nq && !zs[i]; q++)
+            if (domain_name_is_at_or_below(qn[q], z->canon)) zs[i] = z;
+    }
+    if ((ret = batch_mapped(x, si, zs, x->nz, mapped)) != 0) goto out;
+    size_t nid = 0;
+    for (size_t q = 0; q < nq; q++) {
+        for (size_t i = 0; i < x->nz; i++) {                  /* (the longest name first) */
+            const zinfo_t *z = zs[i];
+            if (!z || !mapped[i] || !domain_name_is_at_or_below(qn[q], z->canon)) continue;     /* (no candidate, not this view's, or no ancestor of this name: the next one) */
+            if (zone_sec_kind(z->type) == KDB_ZK_PRIMARY) {
+                pk[q].z = z;
+                ids[nid++] = z->id;
+            }
+            break;
+        }
+    }
+    if (!si->has_zone_state || nid == 0) goto out;
+    qsort(ids, nid, sizeof(ids[0]), cmp_i64);                /* the stamps: from the manifest rows of the ids */
+    size_t u = 1;
+    for (size_t i = 1; i < nid; i++)
+        if (ids[i] != ids[u - 1]) ids[u++] = ids[i];
+    for (size_t pos = 0; pos < u && ret == 0; pos += DB_IN_MAX) {
+        const size_t k = u - pos > DB_IN_MAX ? DB_IN_MAX : u - pos;
+        memset(s, 0, sizeof(*s));
+        s->ids = ids + pos;
+        s->n = k;
+        int rc = 0;
+        if (x->drv->manifest_in) {
+            rc = x->drv->manifest_in(x->conn, ids + pos, k, lk_stamp_cb, s);
+        } else {
+            for (size_t j = 0; j < k && rc == 0; j++) {
+                st_look_t l;
+                if ((rc = st_lookup(x, ids[pos + j], &l)) == 0 && l.found) {
+                    s->found[j] = true;
+                    s->has_state[j] = l.has_state;
+                    s->gen[j] = l.gen;
+                    s->at[j] = l.at;
+                }
+            }
+        }
+        if (s->stray) {
+            lg(LOG_ERR, "reading the version of a zone: the result has a row of domain id %lld, which was not asked for", (long long)s->stray_id);
+            snprintf(x->errtext, sizeof(x->errtext), "reading the version of a zone: the result has a row of domain id %lld, which was not asked for", (long long)s->stray_id);
+            ret = EXIT_ERROR;
+            break;
+        }
+        if (rc != 0) {
+            ret = db_err(x, rc, "reading the version of a zone");
+            break;
+        }
+        for (size_t q = 0; q < nq; q++) {
+            const int64_t *p = pk[q].z ? bsearch(&pk[q].z->id, ids + pos, k, sizeof(ids[0]), cmp_i64) : NULL;
+            if (!p) continue;
+            const size_t j = (size_t)(p - (ids + pos));
+            if (!s->found[j]) {
+                pk[q].z = NULL;                               /* (a zone that is gone by now) */
+                continue;
+            }
+            pk[q].stamped = s->has_state[j];
+            pk[q].gen = s->gen[j];
+            pk[q].at = s->at[j];
+        }
+    }
+out:
+    free(zs);
+    free(mapped);
+    free(ids);
+    free(s);
+    return ret;
+}
+
+static int lookup_send_pick(ctx_t *x, const lk_pick_t *p) {
+    const zinfo_t *z = p->z;
+    if (!z) return lookup_send(x, NULL, 0, 0, false, 0, 0, false, 0);
+    return lookup_send(x, z->canon, z->id, zone_sec_kind(z->type), p->stamped, p->gen, p->at, !p->stamped && z->has_serial, z->serial);
+}
+
+static int lookup_run(ctx_t *x, const db_schema_info_t *si, const char *qname) {
+    const char *names[DB_LOOKUP_MAX];
+    size_t n = lookup_names(qname, names, DB_LOOKUP_MAX);
+    if (n == 0) return lookup_send(x, NULL, 0, 0, false, 0, 0, false, 0);
+    x->only_name = NULL;                                    /* (zone_cb() keeps every row) */
+    int rc = x->drv->find_zones_in(x->conn, names, n, zone_cb, x);
+    if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "looking up the zone of a name");
+    lk_pick_t pk;
+    if ((rc = lookup_pick(x, si, &qname, 1, &pk)) != 0) return rc;
+    return lookup_send_pick(x, &pk);
+}
+
+/* 0.7: the lookups of a batch (x->fb, lookup): the candidates of all of them in ONE find_zones_in() (fetch_batch() took at most DB_LOOKUP_MAX names together), the answers of all of
+ * them from the zones that came back (lookup_pick()), then sent in the order of the requests.  A request that has its LOOKUP_RESULT is done; for one whose zone was found the zone is kept
+ * for the body that follows a KDB_FETCH_LOOKUP_FULL.  0, or an EXIT_* status (the requests that are not done are failed by the caller; a database error fails all of them). */
+static int lookup_batch(ctx_t *x, const db_schema_info_t *si) {
+    struct fbatch *fb = x->fb;
+    const char *names[DB_LOOKUP_MAX];
+    size_t n = 0;
+    for (size_t i = 0; i < fb->n; i++) n += lookup_names(fb->rq[i].zone, names + n, DB_LOOKUP_MAX - n);
+    x->only_name = NULL;                                    /* (zone_cb() keeps every row) */
+    if (n > 0) {
+        int rc = x->drv->find_zones_in(x->conn, names, n, zone_cb, x);
+        if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "looking up the zone of a name");
+    }
+    const char *qn[FB_MAX];
+    lk_pick_t pk[FB_MAX];
+    for (size_t i = 0; i < fb->n; i++) qn[i] = fb->rq[i].zone;
+    int rc = lookup_pick(x, si, qn, fb->n, pk);
+    if (rc != 0) return rc;
+    for (size_t i = 0; i < fb->n; i++) {
+        x->fetch_req = fb->rq[i].id;
+        x->lk_found = false;
+        if ((rc = lookup_send_pick(x, &pk[i])) != 0) return rc;
+        fb->done[i] = true;
+        fb->lk_found[i] = x->lk_found;
+        if (x->lk_found) {
+            fb->lk_id[i] = x->lk_id;
+            snprintf(fb->lk_name[i], sizeof(fb->lk_name[i]), "%s", x->lk_name);
+        }
     }
     return 0;
 }
@@ -4492,8 +4651,20 @@ static int fetch_resolve(ctx_t *x, const db_schema_info_t *si) {
     x->only_name = NULL;                                    /* (zone_cb() keeps every row) */
     int rc = x->drv->find_zones_in ? x->drv->find_zones_in(x->conn, names, fb->n, zone_cb, x) : 0;
     if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "reading the zone list");
+    const char *miss[FB_MAX];
+    size_t nmiss = 0;
+    const bool batched = x->drv->find_zones_in && x->drv->find_zones_nocase_in;
+    for (size_t i = 0; i < fb->n; i++)
+        if (fb->rq[i].zone[0] && !fb_zone_of(x, i)) miss[nmiss++] = fb->rq[i].zone;
+    if (nmiss > 0 && batched) {
+        /* 0.7: the names find_zones_in() did not give back, compared as find_zone() compares them, in ONE statement (PostgreSQL: one scan of domains with lower() for all of them, not
+         * one each); fb_zone_of() then takes, as find_zone() did, the lowest id of the names that equal the request's.  (An empty name, which the IN calls leave out, is asked of find_zone().) */
+        _Static_assert(FB_MAX <= DB_LOOKUP_MAX, "the names of a batch are one find_zones_nocase_in()");
+        rc = x->drv->find_zones_nocase_in(x->conn, miss, nmiss, zone_cb, x);
+        if (rc != 0) return x->oom ? EXIT_ERROR : db_err(x, rc, "reading the zone list");
+    }
     for (size_t i = 0; i < fb->n; i++) {
-        if (fb_zone_of(x, i)) continue;
+        if (fb_zone_of(x, i) || (batched && fb->rq[i].zone[0])) continue;
         const size_t before = x->nz;
         x->only_name = fb->rq[i].zone;
         rc = x->drv->find_zone(x->conn, fb->rq[i].zone, zone_cb, x);

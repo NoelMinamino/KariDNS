@@ -1688,6 +1688,213 @@ static void test_domain_views_in(void) {
     Q("DROP SCHEMA karidns_test_dvin CASCADE");
 }
 
+/* ---- 0.7 (the follow-ups of #324): find_zones_nocase_in, scan_apex_in, manifest_in in one statement; the scans of tables that are empty in the snapshot ---- */
+static int sb_zone(void *ud, const db_zone_row_t *z) {
+    sb_add(ud, "Z %lld %s\n", (long long)z->id, z->name ? z->name : "-");
+    return 0;
+}
+static int sb_apex(void *ud, const db_apex_row_t *r) {
+    sb_add(ud, "A %lld %d %d %s %s %d %lld\n", (long long)r->domain_id, r->is_soa, r->addr_type, r->name ? r->name : "-", r->content ? r->content : "-", r->ttl_null,
+           (long long)r->ttl);
+    return 0;
+}
+static int sb_man(void *ud, const db_manifest_row_t *r) {
+    sb_add(ud, "M %lld %s %s %d %llu %llu %u", (long long)r->id, r->name, r->type ? r->type : "-", r->has_state, (unsigned long long)r->stamp_gen,
+           (unsigned long long)r->stamp_time, r->nviews);
+    for (unsigned i = 0; i < r->nviews; i++) sb_add(ud, " %s", r->views[i]);
+    sb_add(ud, "\n");
+    return 0;
+}
+static int b7_meta(void *ud, const db_meta_row_t *m) {
+    sb_add(ud, "D %lld %s\n", (long long)m->domain_id, m->kind ? m->kind : "-");
+    return 0;
+}
+static int sb_key(void *ud, int64_t id) {
+    sb_add(ud, "K %lld\n", (long long)id);
+    return 0;
+}
+static int sb_xtag(void *ud, int64_t d, const db_tag_row_t *r) {
+    sb_add(ud, "T %lld %lld\n", (long long)d, (long long)r->record_id);
+    return 0;
+}
+static int sb_xtd(void *ud, int64_t d, const db_tinydns_row_t *r) {
+    sb_add(ud, "N %lld %lld\n", (long long)d, (long long)r->record_id);
+    return 0;
+}
+static int sb_xdef(void *ud, int64_t d, const db_tagdef_row_t *r) {
+    sb_add(ud, "G %lld %s\n", (long long)d, r->tag ? r->tag : "-");
+    return 0;
+}
+static int sb_zone_stop(void *ud, const db_zone_row_t *z) { (void)ud; (void)z; return 1; }
+
+/* every row the scans of metadata, keys and the extension tables give for ids, at once (the *_in calls) */
+static char *b7_rows(db_conn_t *c, const int64_t *ids, size_t n, int *rc) {
+    sbuf_t b = { 0 };
+    db_ext_sink_t sink = { sb_xtag, sb_xtd, sb_xdef, &b };
+    *rc = D->scan_metadata_in(c, ids, n, b7_meta, &b);
+    if (*rc == 0) *rc = D->zones_with_keys_in(c, ids, n, sb_key, &b);
+    if (*rc == 0) *rc = D->scan_ext_in(c, ids, n, &sink);
+    if (*rc == 0) *rc = D->scan_metadata(c, &ids[0], b7_meta, &b);
+    if (*rc == 0) *rc = D->zones_with_keys(c, sb_key, &b);
+    if (*rc == 0) *rc = D->scan_ext(c, &ids[0], &sink);
+    return b.s ? b.s : strdup("");
+}
+
+static void test_batch_calls_07(void) {
+    printf("find_zones_nocase_in, scan_apex_in, manifest_in (0.7): the rows of the one-zone calls in one statement; empty tables are not scanned, per snapshot\n");
+    pg_scratch("karidns_test_b7", true);
+    Q("ALTER TABLE karidns_test_b7.domains DROP CONSTRAINT c_lowercase_name");
+    Q("ALTER TABLE karidns_test_b7.records DROP CONSTRAINT c_lowercase_name");
+    Q("INSERT INTO karidns_test_b7.domains (id, name, type) VALUES (3, 'Mix.Test', 'NATIVE'), (4, 'MIX.test.', 'NATIVE'), (5, 'q\"x.test', 'NATIVE'), "
+      "(6, 'big.test', 'NATIVE'), (7, 'out.test', 'NATIVE'), (8, 'manyviews.test', 'NATIVE')");
+    Q("INSERT INTO karidns_test_b7.records (id, domain_id, name, type, content, ttl, prio, disabled, ordername) VALUES "
+      "(60, 6, 'big.test', 'SOA', 'ns.big.test h.big.test 9 3600 600 86400 300', 3600, NULL, false, NULL),"
+      "(61, 6, 'BIG.test', 'NS', 'ns.big.test', NULL, NULL, false, NULL),"
+      "(62, 6, 'big.test', 'NS', 'ns1.out.test.', 600, NULL, false, NULL),"
+      "(63, 6, 'ns.big.test', 'A', '192.0.2.6', 300, NULL, false, NULL),"
+      "(64, 6, 'big.test', 'NS', 'ns-off.big.test', 600, NULL, true, NULL),"
+      "(70, 7, 'ns1.out.test', 'AAAA', '2001:db8::7', 300, NULL, false, NULL)");
+    Q("INSERT INTO karidns_test_b7.karidns_domain_views (domain_id, view_name) SELECT 8, 'v' || g FROM generate_series(1, 40) g");
+    Q("INSERT INTO karidns_test_b7.karidns_domain_views (domain_id, view_name) VALUES (6, 'zz'), (6, 'AA'), (3, 'va')");
+    db_conn_t *c = open_drv("karidns_test_b7");
+    if (c) {
+        db_schema_info_t si;
+        CHECK(D->check_schema(c, &si) == 0 && si.has_zone_state && si.has_domain_views && si.has_ext);
+        CHECK(D->begin_snapshot(c) == 0);
+        /* find_zones_nocase_in: the zones find_zone() gives for each name (the other capitalisations; a name a zone has exactly), in one statement */
+        const char *names[] = { "mix.test.", "gone.test", "Q\"X.TEST", "s1.test", "" };
+        sbuf_t one = { 0 }, all = { 0 };
+        for (size_t i = 0; i < 4; i++) CHECK(D->find_zone(c, names[i], sb_zone, &one) == 0);
+        CHECK(D->find_zones_nocase_in(c, names, 5, sb_zone, &all) == 0);
+        char *a = sorted_lines(one.s ? one.s : ""), *b = sorted_lines(all.s ? all.s : "");
+        CHECK_MSG(strcmp(a, b) == 0 && strstr(b, "Z 3 Mix.Test\n") && strstr(b, "Z 4 MIX.test.\n") && strstr(b, "Z 5 q\"x.test\n") && strstr(b, "Z 1 s1.test\n"),
+                  "find_zone one by one:\n%sat once:\n%s", a, b);
+        free(a);
+        free(b);
+        CHECK(D->find_zones_nocase_in(c, names, 0, sb_zone, &all) == -1);
+        CHECK_HAS(D->errmsg(c), "find_zones_nocase_in: 0 names");
+        const char *many[DB_LOOKUP_MAX + 1];
+        for (size_t i = 0; i <= DB_LOOKUP_MAX; i++) many[i] = "mix.test";
+        CHECK(D->find_zones_nocase_in(c, many, DB_LOOKUP_MAX + 1, sb_zone, &all) == -1);
+        CHECK(D->find_zones_nocase_in(c, many, DB_LOOKUP_MAX, sb_zone_stop, NULL) == DB_STOPPED);
+        CHECK(D->find_zones_in(c, names, 1, sb_zone, &all) == 0);           /* (the connection works after a stopped scan) */
+        free(one.s);
+        free(all.s);
+        /* scan_apex_in: the rows of scan_apex() of each id, one zone after the other (an NS target in another zone: its address; the NS owner in capitals) */
+        const int64_t ids[] = { 1, 2, 6, 7, 99 };
+        sbuf_t ap1 = { 0 }, apn = { 0 };
+        for (size_t i = 0; i < 5; i++) CHECK(D->scan_apex(c, &ids[i], sb_apex, &ap1) == 0);
+        CHECK(D->scan_apex_in(c, ids, 5, sb_apex, &apn) == 0);
+        CHECK_MSG(ap1.s && apn.s && strcmp(ap1.s, apn.s) == 0 && strstr(apn.s, "A 6 0 28 ns1.out.test 2001:db8::7") && strstr(apn.s, "A 6 0 1 ns.big.test 192.0.2.6") &&
+                  !strstr(apn.s, "ns-off"), "one by one:\n%sat once:\n%s", ap1.s ? ap1.s : "", apn.s ? apn.s : "");
+        CHECK(D->scan_apex_in(c, ids, 0, sb_apex, &apn) == -1);
+        int64_t big[DB_IN_MAX + 1];
+        for (size_t i = 0; i <= DB_IN_MAX; i++) big[i] = (int64_t)i + 1;
+        CHECK(D->scan_apex_in(c, big, DB_IN_MAX + 1, sb_apex, &apn) == -1);
+        free(ap1.s);
+        free(apn.s);
+        /* manifest_in: the rows of manifest_page(id - 1, 1) of each id that exists; the view rows of a domain bounded as there */
+        const int64_t mids[] = { 1, 2, 3, 6, 99 };
+        sbuf_t m1 = { 0 }, mn = { 0 };
+        for (size_t i = 0; i < 5; i++) {
+            int64_t last = 0;
+            unsigned nr = 0;
+            sbuf_t t = { 0 };
+            CHECK(D->manifest_page(c, mids[i] - 1, 1, sb_man, &t, &last, &nr) == 0);
+            if (nr == 1 && last == mids[i] && t.s) sb_add(&m1, "%s", t.s);
+            free(t.s);
+        }
+        CHECK(D->manifest_in(c, mids, 5, sb_man, &mn) == 0);
+        CHECK_MSG(m1.s && mn.s && strcmp(m1.s, mn.s) == 0 && strstr(mn.s, "M 6 big.test NATIVE 1 ") && strstr(mn.s, " 2 AA zz\n") && !strstr(mn.s, "M 99 "),
+                  "manifest_page one by one:\n%smanifest_in:\n%s", m1.s ? m1.s : "", mn.s ? mn.s : "");
+        const int64_t eight = 8;
+        int64_t last = 0;
+        unsigned nr = 0;
+        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == -1);
+        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == -1);                /* (more view rows than a row carries: the same error as a page) */
+        CHECK_HAS(D->errmsg(c), "domain 8: more karidns_domain_views rows");
+        CHECK(D->manifest_in(c, mids, 0, sb_man, &mn) == -1);
+        c->has_zone_state = false;
+        CHECK(D->manifest_in(c, mids, 1, sb_man, &mn) == DB_ERR_NEED_SCHEMA3);
+        c->has_zone_state = true;
+        free(m1.s);
+        free(mn.s);
+        D->end_snapshot(c);
+        D->close(c);
+    }
+    Q("DROP SCHEMA karidns_test_b7 CASCADE");
+
+    /* the tables that are empty in a snapshot: one statement says so at the first scan of the snapshot, the scans of the empty ones are skipped; rows written later are seen by the
+     * next snapshot, not by this one (REPEATABLE READ: neither would they be by the scan) */
+    pg_scratch("karidns_test_b7e", true);
+    Q("DELETE FROM karidns_test_b7e.karidns_record_tags; DELETE FROM karidns_test_b7e.karidns_record_tinydns; DELETE FROM karidns_test_b7e.karidns_zone_tagdefs; "
+      "DELETE FROM karidns_test_b7e.domainmetadata; DELETE FROM karidns_test_b7e.cryptokeys");
+    c = open_drv("karidns_test_b7e");
+    if (c) {
+        db_schema_info_t si;
+        CHECK(D->check_schema(c, &si) == 0 && si.has_ext);
+        const int64_t ids[] = { 1, 2 };
+        int rc = 0;
+        CHECK(D->scan_metadata(c, &ids[0], b7_meta, NULL) == -1);           /* outside a snapshot: the scan says why, as before */
+        CHECK_HAS(D->errmsg(c), "no snapshot is open");
+        CHECK(D->begin_snapshot(c) == 0);
+        CHECK(!c->empty_known);
+        char *r = b7_rows(c, ids, 2, &rc);
+        CHECK_MSG(rc == 0 && r[0] == '\0' && c->empty_known && c->empty == (EMPTY_META | EMPTY_KEYS | EMPTY_TAGS | EMPTY_TDNS | EMPTY_DEFS), "rc %d, rows %s, empty %u", rc, r, c->empty);
+        free(r);
+        Q("INSERT INTO karidns_test_b7e.domainmetadata (domain_id, kind, content) VALUES (1, 'ALSO-NOTIFY', '192.0.2.1');"
+          "INSERT INTO karidns_test_b7e.cryptokeys (domain_id, flags, active, content) VALUES (2, 257, true, 'x');"
+          "INSERT INTO karidns_test_b7e.karidns_record_tags (record_id, location_tag, ecs_tag) VALUES (11, 'lan', 'east');"
+          "INSERT INTO karidns_test_b7e.karidns_record_tinydns (record_id, ttd, loc, countdown) VALUES (12, 100, 'l2', false);"
+          "INSERT INTO karidns_test_b7e.karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (1, 'location', 'a', '192.0.2.0/24')");
+        r = b7_rows(c, ids, 2, &rc);                                        /* (the same snapshot: nothing yet) */
+        CHECK_MSG(rc == 0 && r[0] == '\0', "rc %d, rows %s", rc, r);
+        free(r);
+        CHECK(D->end_snapshot(c) == 0 && !c->empty_known);
+        CHECK(D->begin_snapshot(c) == 0);
+        r = b7_rows(c, ids, 2, &rc);                                        /* (the next snapshot sees every new row) */
+        CHECK_MSG(rc == 0 && c->empty == 0 && strstr(r, "D 1 ALSO-NOTIFY\n") && strstr(r, "K 2\n") && strstr(r, "T 1 11\n") && strstr(r, "N 1 12\n") && strstr(r, "G 1 a\n"),
+                  "rc %d, empty %u, rows:\n%s", rc, c->empty, r);
+        free(r);
+        D->end_snapshot(c);
+        Q("DELETE FROM karidns_test_b7e.karidns_record_tags; DELETE FROM karidns_test_b7e.cryptokeys");
+        CHECK(D->begin_snapshot(c) == 0);
+        r = b7_rows(c, ids, 2, &rc);
+        CHECK_MSG(rc == 0 && c->empty == (EMPTY_TAGS | EMPTY_KEYS) && strstr(r, "D 1 ALSO-NOTIFY\n") && !strstr(r, "K ") && !strstr(r, "T ") && strstr(r, "G 1 a\n"),
+                  "rc %d, empty %u, rows:\n%s", rc, c->empty, r);
+        free(r);
+        D->end_snapshot(c);
+        /* a table that goes away after the schema check: the scan fails with its own name (the statement that asks for the rows of all of them fails) */
+        Q("ALTER TABLE karidns_test_b7e.karidns_zone_tagdefs RENAME TO karidns_zone_tagdefs_gone");
+        CHECK(D->begin_snapshot(c) == 0);
+        CHECK(D->scan_metadata_in(c, ids, 2, b7_meta, NULL) == -1);
+        CHECK_HAS(D->errmsg(c), "scan_metadata");
+        D->end_snapshot(c);
+        Q("ALTER TABLE karidns_test_b7e.karidns_zone_tagdefs_gone RENAME TO karidns_zone_tagdefs");
+        D->close(c);
+    }
+    /* a write transaction sees its own rows: no skip there (the table was empty when it began) */
+    Q("DELETE FROM karidns_test_b7e.domainmetadata");
+    db_source_t src = { "postgresql", NULL, g_ci, "karidns_test_b7e", 300 };
+    char err[DB_ERRLEN];
+    db_conn_t *w = NULL;
+    CHECK(D->open_write(&w, &src, err, sizeof(err)) == 0);
+    if (w) {
+        db_schema_info_t si;
+        CHECK(D->check_schema(w, &si) == 0);
+        CHECK(D->w_begin(w, "s1.test") == 0);
+        sbuf_t b = { 0 };
+        const int64_t one = 1;
+        CHECK(D->scan_metadata(w, &one, b7_meta, &b) == 0 && b.s == NULL && !w->empty_known);
+        CHECK(D->w_insert_meta(w, 1, "SOA-EDIT", "INCEPTION-INCREMENT") == 0);
+        CHECK(D->scan_metadata(w, &one, b7_meta, &b) == 0 && b.s && strstr(b.s, "D 1 SOA-EDIT\n"));
+        CHECK(D->w_rollback(w) == 0);
+        free(b.s);
+        D->close(w);
+    }
+    Q("DROP SCHEMA karidns_test_b7e CASCADE");
+}
+
 /* ---- B11: reload requests and the status row ---- */
 typedef struct {
     int n;
@@ -2768,6 +2975,7 @@ int main(int argc, char **argv) {
     test_errors();
     test_scan_failures();
     test_domain_views_in();
+    test_batch_calls_07();
     test_requests();
     test_status();
     test_v1_and_migration();
