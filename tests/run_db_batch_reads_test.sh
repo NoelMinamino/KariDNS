@@ -84,8 +84,10 @@ check_bodies() {    # check_bodies NAME FILE
 check_sum() {    # check_sum NAME FILE ANSWERS
     has "$1: the harness ran to the end" "$2" "^DONE answers=$3 loader=0\$"
     has "$1: the summary of z7.test is sent" "$2" '^ANS id=31 zone=z7\.test\. kind=primary summary=1 '
-    has "$1: with its apex: 2 NS, the glue of the one inside" "$2" '^APEX id=31 ns=2 glue=10 naddr='
-    has "$1: the apex of z13.test" "$2" '^APEX id=32 ns=1 glue=10 naddr='
+    has "$1: with its apex: 2 NS, the glue of the one inside" "$2" '^APEX id=31 ns=2 glue=10 '
+    # tag 22: the AAAA of ns2.out.test (index, type, 16 octets); before the fix the summary of a fetch carried none (naddr=0)
+    has "$1: the NOTIFY address of the NS target outside the zone (tag 22)" "$2" '^APEX id=31 ns=2 glue=10 naddr=18$'
+    has "$1: the apex of z13.test, no NS target outside the zone" "$2" '^APEX id=32 ns=1 glue=10 naddr=0$'
 }
 
 KARIDNS_FETCH_AGING_MS=3600000; export KARIDNS_FETCH_AGING_MS

@@ -1922,12 +1922,9 @@ int pdns_zone_encode_kdb(pdns_zone_t *z, const pdns_kdb_params_t *p, pdns_emit_f
         (p->request_id && kdb_enc_u64(&enc, 11, p->request_id) != 0) ||
         (sum && z->sum_timers && (kdb_enc_u32(&enc, 12, z->sum_refresh) != 0 || kdb_enc_u32(&enc, 13, z->sum_retry) != 0 ||
                                   kdb_enc_u32(&enc, 14, z->sum_expire) != 0)) ||
-        (sum && z->sum_timers && z->sum_apex &&                       /* D1a step 6: the apex, for the answer to an SOA question while the zone is out of memory */
-         (kdb_enc_name(&enc, 15, z->sum_mname) != 0 || kdb_enc_name(&enc, 16, z->sum_rname) != 0 || kdb_enc_u32(&enc, 17, z->sum_minimum) != 0 ||
-          kdb_enc_u32(&enc, 18, z->sum_soa_ttl) != 0 || kdb_enc_u32(&enc, 19, z->sum_ns_ttl) != 0 ||
-          kdb_enc_bytes(&enc, 20, (const uint8_t *)z->sum_ns, strlen(z->sum_ns)) != 0 ||
-          (z->sum_glue_len > 0 && kdb_enc_bytes(&enc, 21, z->sum_glue, z->sum_glue_len) != 0) ||
-          (z->sum_naddr_len > 0 && kdb_enc_bytes(&enc, 22, z->sum_naddr, z->sum_naddr_len) != 0))) ||
+        (sum && z->sum_timers && z->sum_apex &&                       /* D1a steps 6-7: the apex, for the answer to an SOA question and the NOTIFY while the zone is out of memory */
+         kdb_enc_apex(&enc, z->sum_mname, z->sum_rname, z->sum_minimum, z->sum_soa_ttl, z->sum_ns_ttl, z->sum_ns, z->sum_glue, z->sum_glue_len,
+                      z->sum_naddr, z->sum_naddr_len) != 0) ||
         kdb_enc_end(&enc) != 0 ||
         emit_msg(&eu) != 0) {
         snprintf(err, errlen, "zone '%s': ZONE_BEGIN could not be encoded or sent", z->name);

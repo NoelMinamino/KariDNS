@@ -430,21 +430,22 @@ lower(<NS target>)\fR: an equality on the name index, one lookup per NS record;
 PowerDNS stores names in lower case, a name stored with capitals is not found),
 at most 8 for one target and 1152 bytes in all (the first ones in
 \fBrecords.id\fR order; more do not take the apex away, they are cut), as
-records of the NS index in tag 20, the type and the address. The Backend keeps
-them with the apex only for a zone that sends NOTIFY to its NS hosts (\fBnotify
-yes\fR or \fBprimary\-only\fR) and sends NOTIFY to them when the zone changes
-while its data is out of memory (\fBkaridns(8)\fR, "Zone transfers" and
-"NOTIFY"); it checks the list again (format, the index of a name outside the
-zone). A loader that does not send the tag costs the NOTIFY to those hosts,
-nothing else. The Backend answers an SOA question for a zone that is out of
-memory from it (\fBkaridns(8)\fR, "SOA questions for a zone that is out of
-memory"). After a reload that makes a zone keep an apex, the Backend asks for
-the summary of the zones out of memory that have none (mode 1, priority
-warm-up). Or \fBZONE_FAILED\fR with the request id and the reason (the zone is
-not in the database, its type is not supported, no SOA, the database could not
-be read, busy). Never silence. The Backend's state machine for this stream
-(\fBkdb_sm_init_fetch()\fR) accepts nothing else, and discards a zone it did not
-ask for.
+records of the NS index in tag 20, the type and the address; the summary of a
+fetch and the summaries of a batch carry them alike (before 0.7 the summary of a
+fetch left tag 22 out). The Backend keeps them with the apex only for a zone
+that sends NOTIFY to its NS hosts (\fBnotify yes\fR or \fBprimary\-only\fR) and
+sends NOTIFY to them when the zone changes while its data is out of memory
+(\fBkaridns(8)\fR, "Zone transfers" and "NOTIFY"); it checks the list again
+(format, the index of a name outside the zone). A loader that does not send the
+tag costs the NOTIFY to those hosts, nothing else. The Backend answers an SOA
+question for a zone that is out of memory from it (\fBkaridns(8)\fR, "SOA
+questions for a zone that is out of memory"). After a reload that makes a zone
+keep an apex, the Backend asks for the summary of the zones out of memory that
+have none (mode 1, priority warm-up). Or \fBZONE_FAILED\fR with the request id
+and the reason (the zone is not in the database, its type is not supported, no
+SOA, the database could not be read, busy). Never silence. The Backend's state
+machine for this stream (\fBkdb_sm_init_fetch()\fR) accepts nothing else, and
+discards a zone it did not ask for.
 .IP \(bu 2
 \fBThe end of the stream.\fR The fetch stream is as vital as the first one: when
 the Backend closes it (it does after a protocol error of the loader, a full send
@@ -459,8 +460,9 @@ flag (0 for a zone whose data was taken out of memory or left out because of
 that is not resident is not sent by a full comparison (no digest to compare); a
 zone that changed still is.
 .IP \(bu 2
-\fBNot in this milestone.\fR The settings text and the addresses of name servers
-outside the zone in the summary (design 7), and a request for a range of a zone.
+\fBNot in this milestone.\fR The settings text in the summary of a fetch (the
+Backend keeps the settings it has for the zone), and a request for a range of a
+zone.
 .SH THE HOT LIST AND THE STATE FILE
 D1a step 7. With \fB\-\-state\-file\fR the loader keeps, for the Backend, the
 list of the zones that are asked for most (see \fBkaridns.conf\fR,
