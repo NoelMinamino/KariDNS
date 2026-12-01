@@ -1359,7 +1359,8 @@ static pthread_t g_res_thr;
 static bool g_res_thr_on;
 static _Atomic bool g_res_stop;
 static pthread_mutex_t g_res_nap_mu = PTHREAD_MUTEX_INITIALIZER;   /* (the residency thread's nap and its end: the control path) */
-static pthread_cond_t g_res_nap_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_res_nap_cv;            /* (CLOCK_MONOTONIC, as the flusher's and the delta builder's: made by the first st_res_start()) */
+static bool g_res_nap_cv_made;
 #define ST_RES_STORES 8u                 /* (the open stores whose name index is swept: one in the server, a few in the tests) */
 #define ST_RES_BUDGET 65536u              /* pages of the name indexes the sweep looks at in a second, at most (a 100M-zone index: a pass in about 8 s, half a percent of a CPU) */
 #define ST_RES_TICK_MS 16u                /* (the sweep's slice: ST_RES_BUDGET * ST_RES_TICK_MS / 1000 pages) */
@@ -1440,7 +1441,7 @@ static void *st_res_main(void *arg) {
     /* (idle: 10 wake-ups a second, the asks wait at most that).  The nap is a timed wait that st_res_stop() ends at once: a store_close() does not wait for it (a close that waited up to
      * 100 ms here let the flusher make one more checkpoint first, test_store's superblock case) */
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_nsec += (long)(busy ? ST_RES_TICK_MS : 100u) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) {
       ts.tv_sec++;
@@ -1478,7 +1479,14 @@ static void st_res_start(store_t *s) {
       atomic_store_explicit(&g_res, t, memory_order_release);    /* (kept for the life of the process: reachable here) */
     }
   }
-  if (g_res_users++ == 0) {
+  if (!g_res_nap_cv_made) {
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    g_res_nap_cv_made = pthread_cond_init(&g_res_nap_cv, &ca) == 0;
+    pthread_condattr_destroy(&ca);
+  }
+  if (g_res_users++ == 0 && g_res_nap_cv_made) {
     atomic_store_explicit(&g_res_stop, false, memory_order_relaxed);
     g_res_thr_on = pthread_create(&g_res_thr, NULL, st_res_main, NULL) == 0;
   }
