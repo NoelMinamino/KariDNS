@@ -1358,7 +1358,9 @@ static unsigned g_res_users;
 static pthread_t g_res_thr;
 static bool g_res_thr_on;
 static _Atomic bool g_res_stop;
-#define ST_RES_STORES 8u                  /* (the open stores whose name index is swept: one in the server, a few in the tests) */
+static pthread_mutex_t g_res_nap_mu = PTHREAD_MUTEX_INITIALIZER;   /* (the residency thread's nap and its end: the control path) */
+static pthread_cond_t g_res_nap_cv = PTHREAD_COND_INITIALIZER;
+#define ST_RES_STORES 8u                 /* (the open stores whose name index is swept: one in the server, a few in the tests) */
 #define ST_RES_BUDGET 65536u              /* pages of the name indexes the sweep looks at in a second, at most (a 100M-zone index: a pass in about 8 s, half a percent of a CPU) */
 #define ST_RES_TICK_MS 16u                /* (the sweep's slice: ST_RES_BUDGET * ST_RES_TICK_MS / 1000 pages) */
 #define ST_RES_PASS_MS 1000u              /* a pass over an index starts at most this often */
@@ -1435,8 +1437,18 @@ static void *st_res_main(void *arg) {
         if (st_res_sweep_one(i, &cur[i], &budget)) busy = true;
       if (st_res_drain(1024)) busy = true;
     }
-    struct timespec ts = { 0, (long)(busy ? ST_RES_TICK_MS : 100u) * 1000000L };      /* (idle: 10 wake-ups a second, the asks wait at most that) */
-    nanosleep(&ts, NULL);
+    /* (idle: 10 wake-ups a second, the asks wait at most that).  The nap is a timed wait that st_res_stop() ends at once: a store_close() does not wait for it (a close that waited up to
+     * 100 ms here let the flusher make one more checkpoint first, test_store's superblock case) */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)(busy ? ST_RES_TICK_MS : 100u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec++;
+      ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_res_nap_mu);
+    if (!atomic_load_explicit(&g_res_stop, memory_order_acquire)) (void)pthread_cond_timedwait(&g_res_nap_cv, &g_res_nap_mu, &ts);
+    pthread_mutex_unlock(&g_res_nap_mu);
   }
   return NULL;
 }
@@ -1478,7 +1490,10 @@ static void st_res_stop(store_t *s) {
     if (g_res_st[i] == s) g_res_st[i] = NULL;
   if (g_res_users && --g_res_users == 0 && g_res_thr_on) {
     atomic_store_explicit(&g_res_stop, true, memory_order_release);
-    pthread_join(g_res_thr, NULL);                               /* (the thread only tries the mutex: it cannot wait for this one) */
+    pthread_mutex_lock(&g_res_nap_mu);
+    pthread_cond_broadcast(&g_res_nap_cv);
+    pthread_mutex_unlock(&g_res_nap_mu);
+    pthread_join(g_res_thr, NULL);                              /* (the thread only tries the mutex: it cannot wait for this one) */
     g_res_thr_on = false;
   }
   pthread_mutex_unlock(&g_res_mu);
