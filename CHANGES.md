@@ -322,6 +322,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   gets `ERROR the zone has no version loaded from the database ...`. The siblings: `zonestatus` said `(no version
   loaded)` for such a zone and now says `(not in memory: memory-limit; a query reads it)`; `rollback` tells a
   hidden zone from one taken out of memory. Test: `run_db_notify_test.sh`.
+- **NOTIFY missed name servers whose address is in a zone that is out of memory** (`memory-limit` without the zone
+  store): a zone in memory found such an address only in the glue of that zone's apex, so a host that is not an NS
+  host of its own zone (`ns2.provider.test` when `provider.test` is served by `ns1.provider.test`) got no NOTIFY;
+  a zone taken out of memory kept an apex made from its image, which has no address of a host outside the zone,
+  so its NOTIFY (`karictl notify`) reached none of them until the next change; and a zone out of memory with no
+  apex (more than 8 NS names) notified the `also-notify` list only. The zone that holds the address (or the zone
+  itself, when it has no apex) is now read as a query reads a sibling for its glue, and the NOTIFY waits for it
+  in the control thread's table of waiting NOTIFYs (at most about 8 seconds, one NOTIFY per host), as it did
+  already for the zones of the store. Behaviour note: a zone read for a NOTIFY stays in memory
+  afterwards and leaves it under `memory-limit` like any other, as with the zone store. Test:
+  `run_db_notify_test.sh` (with `karidns-evict`), `test_dynamic_update_engine`.
 - **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`

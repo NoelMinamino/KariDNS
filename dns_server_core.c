@@ -5927,7 +5927,9 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       static const char okmsg[] = "OK (the zone is not in memory: it is attached first)\n";
       (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
     } else if (notify_zone_by_name(zi->view, zone)) {
-      /* a zone whose data is out of memory (memory-limit, D1a): sent from the apex of its summary, as when it changes there (notify_send_nonresident()).  Until 0.7 the command answered that the zone was hidden and sent nothing */
+      /* a zone whose data is out of memory (memory-limit, D1a): sent from the apex of its summary, as when it changes there (notify_send_nonresident()).  A name server whose
+       * address the apex does not give (an apex made from the image of a zone that left memory, or none for this serial) waits for the zone that holds it, or for this zone, to
+       * be read as a query reads it (the control thread's wait table).  Until 0.7 the command answered that the zone was hidden and sent nothing */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: sent from its apex)", zone, zi->view);
       static const char okmsg[] = "OK (the zone is not in memory: sent from its apex)\n";
       (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
