@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-01" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -567,8 +567,10 @@ refused (RFC 8945 section 5.3.1: a primary signs at least every 100th message),
 and so is an IXFR whose difference sequences do not start from the secondary's
 serial and chain to the current one (RFC 1995 section 4; karidns then asks for
 an AXFR), and a transfer that carries a record of another class than IN (RFC
-5936 section 2.2.1). A zone may carry at most 4096 Extended AXFR
-\fBLOC_TAGDEF\fR and 4096 \fBECS_TAGDEF\fR records and 65536 CIDRs in them.
+5936 section 2.2.1), or an Extended AXFR \fBTINYDNS_WRAP\fR (65406) record that
+is cut, longer than its header says, or whose RR does not parse (0.7; before,
+such an RR was stored with no RDATA). A zone may carry at most 4096 Extended
+AXFR \fBLOC_TAGDEF\fR and 4096 \fBECS_TAGDEF\fR records and 65536 CIDRs in them.
 .TP 8
 \fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
 \fIDefault:\fR none

@@ -753,85 +753,67 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         (void)unpack_tinydns_loc_rdata(rec->generic_data, rec->generic_len, &standby->locations, &standby->location_count);
         continue;
       } else if (type == DNS_TYPE_KARIDNS_TINYDNS_WRAP) {
+        /* The wrapper of wrap_tinydns_wire(): a 21-octet header (the original TYPE, CLASS, TTL, the tinydns location, time stamp and flags, the
+         * RDLENGTH) and the RDATA of the original RR, which a primary writes in at most 4096 octets of wire format (wrap_tinydns_record(),
+         * wrap_tinydns_image_rr()).  A wrapper that is cut, longer than its header says, or whose RR does not parse refuses the transfer and
+         * the zone keeps its copy, as any other malformed RR of a transfer does (RFC 5936 section 2.2: the AXFR response is the zone's RRs).  It
+         * was stored before as a record of the original type with no RDATA, which the zone then served (or a lint of the zone could not read). */
         session->ext_wrapped++;
-        if (rec->generic_data && rec->generic_len >= 21) {
-          uint16_t orig_type = (rec->generic_data[0] << 8) | rec->generic_data[1];
-          uint16_t orig_class = (rec->generic_data[2] << 8) | rec->generic_data[3];
-          uint32_t orig_ttl = ((uint32_t)rec->generic_data[4] << 24) | ((uint32_t)rec->generic_data[5] << 16) | ((uint32_t)rec->generic_data[6] << 8) | rec->generic_data[7];
-          char loc[2] = { (char)rec->generic_data[8], (char)rec->generic_data[9] };
-          uint64_t ttd = 0;
-          for (int b = 0; b < 8; b++) {
-            ttd = (ttd << 8) | rec->generic_data[10 + b];
-          }
-          uint8_t flags = rec->generic_data[18];
-          uint16_t orig_rdlen = (rec->generic_data[19] << 8) | rec->generic_data[20];
-          if (21 + orig_rdlen <= rec->generic_len) {
-            uint8_t fake_wire[4096];
-            size_t fake_len = 0;
-            bool reconstructed = false;
-            /* 所有者名は表示形式 (\. や \DDD を含みうる)。ラベルのバイトをそのまま写すとエスケープが
-             * 壊れるので、ワイヤー形式に正しく直す (大文字小文字は保つ、RFC 4343) */
-            long nw = rec->name ? write_uncompressed_name_ext(fake_wire, 0, sizeof(fake_wire) - 100, rec->name, false) : -1;
-            bool name_ok = nw > 0;
-            fake_len = name_ok ? (size_t)nw : 1;
-            if (!name_ok) fake_wire[0] = 0;
-            fake_wire[fake_len++] = (orig_type >> 8) & 0xFF;
-            fake_wire[fake_len++] = orig_type & 0xFF;
-            fake_wire[fake_len++] = (orig_class >> 8) & 0xFF;
-            fake_wire[fake_len++] = orig_class & 0xFF;
-            fake_wire[fake_len++] = (orig_ttl >> 24) & 0xFF;
-            fake_wire[fake_len++] = (orig_ttl >> 16) & 0xFF;
-            fake_wire[fake_len++] = (orig_ttl >> 8) & 0xFF;
-            fake_wire[fake_len++] = orig_ttl & 0xFF;
-            fake_wire[fake_len++] = (orig_rdlen >> 8) & 0xFF;
-            fake_wire[fake_len++] = orig_rdlen & 0xFF;
-            /* SECURITY FIX: orig_rdlen comes from the wrapped rdata sent by the
-             * AXFR/IXFR peer and can be up to 65535, far larger than the fixed
-             * fake_wire[4096] stack buffer. Previously this was copied
-             * unconditionally, allowing a malicious/compromised zone-transfer
-             * source to overflow the stack. Verify it fits before copying, and
-             * fall back to the existing synthetic-record path otherwise. */
-            if (orig_rdlen > 0 && fake_len + (size_t)orig_rdlen <= sizeof(fake_wire)) {
-              memcpy(&fake_wire[fake_len], &rec->generic_data[21], orig_rdlen);
-              fake_len += orig_rdlen;
-            } else if (orig_rdlen > 0) {
-              fake_len = 0; /* force fallback below; do not attempt to parse */
-            }
-            if (!name_ok) fake_len = 0; /* 名前を直せない: 下の代替の経路 (root を所有者にしない) */
-            size_t fake_off = 0;
-            uint16_t parsed_t;
-            dns_record_t unwrapped;
-            memset(&unwrapped, 0, sizeof(unwrapped));
-            if (fake_len > 0 &&
-                parse_resource_record(fake_wire, fake_len, &fake_off, standby, &unwrapped, &parsed_t) == 0) {
-              *rec = unwrapped;
-              type = parsed_t;
-              reconstructed = true;
-              if (parsed_t == 6) wrapped_soa = true;
-            }
-            if (!reconstructed) {
-              rec->generic_data = NULL;
-              rec->generic_len = 0;
-              rec->type_code = orig_type;
-              rec->class_val = orig_class;
-              rec->ttl_value = orig_ttl > 0x7FFFFFFFu ? 0x7FFFFFFFu : orig_ttl; // RFC 8767 §4 (O-14)
-              rec->type = (char *)get_type_str(orig_type, standby);
-              rec->class_str = (char *)dns_class_literal(orig_class);
-              char *ttl_buf = arena_alloc(standby, 16);
-              if (ttl_buf) {
-                snprintf(ttl_buf, 16, "%u", rec->ttl_value);
-                rec->ttl = ttl_buf;
-              }
-              type = orig_type;
-            }
-          }
-          rec->tinydns_loc[0] = loc[0];
-          rec->tinydns_loc[1] = loc[1];
-          rec->tinydns_ttd = ttd;
-          rec->tinydns_ttl_countdown = (flags & 1) ? true : false;
-          /* B8t-2: a version 3 stream wraps an apex SOA RR also when it has no tinydns attribute (tags only, or none) */
-          if (loc[0] != 0 || loc[1] != 0 || ttd != 0 || (flags & 1)) standby->is_tinydns_format = true;
+        if (!rec->generic_data || rec->generic_len < 21)
+          return xfr_ext_reject(domain, "a TINYDNS_WRAP record shorter than its 21-octet header");
+        const uint8_t *w = rec->generic_data;
+        uint16_t orig_type = (uint16_t)((w[0] << 8) | w[1]);
+        uint16_t orig_class = (uint16_t)((w[2] << 8) | w[3]);
+        uint32_t orig_ttl = ((uint32_t)w[4] << 24) | ((uint32_t)w[5] << 16) | ((uint32_t)w[6] << 8) | w[7];
+        char loc[2] = { (char)w[8], (char)w[9] };
+        uint64_t ttd = 0;
+        for (int b = 0; b < 8; b++) {
+          ttd = (ttd << 8) | w[10 + b];
         }
+        uint8_t flags = w[18];
+        uint16_t orig_rdlen = (uint16_t)((w[19] << 8) | w[20]);
+        if (21 + (size_t)orig_rdlen != rec->generic_len)
+          return xfr_ext_reject(domain, "a TINYDNS_WRAP record whose RDATA length does not match its header");
+        /* the RR again in wire format: the owner (presentation text, \. and \DDD: written back as labels, case kept, RFC 4343), the fixed
+         * fields, the RDATA.  The RDATA may point into the owner (wrap_tinydns_wire() compressed it against a buffer that starts with it). */
+        uint8_t fake_wire[4096];
+        long nw = rec->name ? write_uncompressed_name_ext(fake_wire, 0, sizeof(fake_wire) - 100, rec->name, false) : -1;
+        if (nw <= 0 || (size_t)nw + 10 + orig_rdlen > sizeof(fake_wire)) {
+          syslog(LOG_WARNING, "[AXFR] zone '%s': rejecting transfer: the TINYDNS_WRAP record of '%s' (type %u) has %s", domain,
+                 rec->name ? rec->name : "", (unsigned)orig_type, nw <= 0 ? "an owner name that cannot be written" : "more than 4096 octets of wire format");
+          return -1;
+        }
+        size_t fake_len = (size_t)nw;
+        fake_wire[fake_len++] = (orig_type >> 8) & 0xFF;
+        fake_wire[fake_len++] = orig_type & 0xFF;
+        fake_wire[fake_len++] = (orig_class >> 8) & 0xFF;
+        fake_wire[fake_len++] = orig_class & 0xFF;
+        fake_wire[fake_len++] = (orig_ttl >> 24) & 0xFF;
+        fake_wire[fake_len++] = (orig_ttl >> 16) & 0xFF;
+        fake_wire[fake_len++] = (orig_ttl >> 8) & 0xFF;
+        fake_wire[fake_len++] = orig_ttl & 0xFF;
+        fake_wire[fake_len++] = (orig_rdlen >> 8) & 0xFF;
+        fake_wire[fake_len++] = orig_rdlen & 0xFF;
+        if (orig_rdlen > 0) memcpy(&fake_wire[fake_len], &w[21], orig_rdlen);
+        fake_len += orig_rdlen;
+        size_t fake_off = 0;
+        uint16_t parsed_t;
+        dns_record_t unwrapped;
+        memset(&unwrapped, 0, sizeof(unwrapped));
+        if (parse_resource_record(fake_wire, fake_len, &fake_off, standby, &unwrapped, &parsed_t) != 0 || fake_off != fake_len) {
+          syslog(LOG_WARNING, "[AXFR] zone '%s': rejecting transfer: the RR of type %u in the TINYDNS_WRAP record of '%s' cannot be parsed",
+                 domain, (unsigned)orig_type, rec->name ? rec->name : "");
+          return -1;
+        }
+        *rec = unwrapped;
+        type = parsed_t;
+        if (parsed_t == 6) wrapped_soa = true;
+        rec->tinydns_loc[0] = loc[0];
+        rec->tinydns_loc[1] = loc[1];
+        rec->tinydns_ttd = ttd;
+        rec->tinydns_ttl_countdown = (flags & 1) ? true : false;
+        /* B8t-2: a version 3 stream wraps an apex SOA RR also when it has no tinydns attribute (tags only, or none) */
+        if (loc[0] != 0 || loc[1] != 0 || ttd != 0 || (flags & 1)) standby->is_tinydns_format = true;
       }
     }
 

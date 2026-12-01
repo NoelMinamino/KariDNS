@@ -304,6 +304,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A malformed Extended AXFR `TINYDNS_WRAP` record was stored without RDATA** (#345): a secondary that received a 65406 record whose
+  wrapped RR did not parse, or did not fit 4096 octets, stored an RR of the wrapped type with no RDATA and served it (octets after the
+  wrapped RDATA were ignored). The transfer is now refused and the zone keeps its copy, as for any other malformed RR (log: `rejecting transfer: ... TINYDNS_WRAP ...`).
 - **The summary of a fetch carried no NOTIFY addresses** (`memory-limit` without the zone store): `karidns-dbloader`
   answered a summary request (`FETCH_REQ` mode 1) with the apex of the zone (`ZONE_BEGIN` tags 15 to 21) but not
   with tag 22, the addresses of the NS targets outside the zone that it had looked up in the database; the
@@ -487,6 +490,10 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
 
 ### Documentation / tools
 
+- **make**: `dag`, `dnsqps`, `dnsqps-asan`, `dnsqps-tsan`, `karidns-zone`, `karidns-dbloader` (and their `-asan` / `-tsan` / `-evict`
+  builds), `karicheck-codelog`, `karidns-tapstat-asan`, `tests/db/zone2kdb`, `tests/db/zone2sql` and the fuzz harnesses are file targets:
+  a second `make` with no change links nothing (the `fuzz_*` names stay as aliases). A change of `DB_DRIVERS` still relinks the loader
+  and `karidns-zone` (a stamp file per driver list, docs/building.md) (#345).
 - `karictl store` shows the time the fill's limit was below its maximum (`store.ingest.fill_throttled_ms`), the part of it
   with a checkpoint as the only reason (`.fill_throttled_ck_ms`) and the limit used last (`.fill_limit`); docs: the
   fill's share while held is a quarter of `fetch-concurrency` (4 by default), not 32 bodies (#323).

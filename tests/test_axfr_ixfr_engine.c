@@ -6356,32 +6356,19 @@ static void test_axfr_ixfr_feature_case_152(void) {
     printf("  -> Case 152 passed.\n");
 }
 
-static void test_axfr_ixfr_feature_case_153(void) {
-    printf("[TEST] AXFR/IXFR: Case 153 - Extended AXFR tinydns unwrap fallback when !reconstructed...\n");
-    zone_arena_t standby;
-    memset(&standby, 0, sizeof(standby));
-    zone_arena_init(&standby);
-
-    axfr_session_t session;
-    memset(&session, 0, sizeof(session));
-    session.is_extended_mode = true;
-    session.soa_count = 1;
-    session.initial_soa_serial = 100;
-    strlcpy(session.initial_soa_name, "example.com.", sizeof(session.initial_soa_name));
-
-    // Build wire packet containing DNS_TYPE_KARIDNS_TINYDNS_WRAP with invalid payload
-    uint8_t pkt[512] = {0};
+/* one TINYDNS_WRAP record (owner host.example.com.) whose header says orig_type A, class IN, TTL 3600, location "us", a countdown time stamp,
+ * RDLENGTH hdr_rdlen, followed by the rdata octets given; the RDLENGTH of the wrapper is what was written */
+static size_t case153_wrap_packet(uint8_t *pkt, size_t cap, uint16_t hdr_rdlen, const uint8_t *rdata, size_t rdata_len) {
+    memset(pkt, 0, cap);
     pkt[2] = 0x84; pkt[6] = 0; pkt[7] = 1; // ANCOUNT=1
     size_t off = 12;
-    off += write_uncompressed_name(pkt, off, sizeof(pkt), "host.example.com.");
+    off += write_uncompressed_name(pkt, off, cap, "host.example.com.");
     pkt[off++] = (DNS_TYPE_KARIDNS_TINYDNS_WRAP >> 8) & 0xFF;
     pkt[off++] = DNS_TYPE_KARIDNS_TINYDNS_WRAP & 0xFF;
     pkt[off++] = (DNS_CLASS_KARIDNS_EXT >> 8) & 0xFF;
     pkt[off++] = DNS_CLASS_KARIDNS_EXT & 0xFF;
     pkt[off++] = 0; pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0x2C; // TTL=300
-
     size_t rdlen_pos = off; off += 2;
-    // 21-byte header: orig_type=1(A), orig_class=1(IN), orig_ttl=3600, loc="us", ttd=1700000000, flags=1, orig_rdlen=0
     pkt[off++] = 0; pkt[off++] = 1; // orig_type = A
     pkt[off++] = 0; pkt[off++] = 1; // orig_class = IN
     pkt[off++] = 0; pkt[off++] = 0; pkt[off++] = 14; pkt[off++] = 0x10; // orig_ttl = 3600
@@ -6389,22 +6376,66 @@ static void test_axfr_ixfr_feature_case_153(void) {
     uint64_t ttd_val = 1700000000ULL;
     for (int k = 7; k >= 0; k--) pkt[off++] = (ttd_val >> (k * 8)) & 0xFF;
     pkt[off++] = 1; // flags
-    pkt[off++] = 0; pkt[off++] = 0; // orig_rdlen = 0 (forces reconstructed = false)
-
+    pkt[off++] = hdr_rdlen >> 8; pkt[off++] = hdr_rdlen & 0xFF;
+    if (rdata_len) memcpy(&pkt[off], rdata, rdata_len);
+    off += rdata_len;
     uint16_t rdlen = (uint16_t)(off - (rdlen_pos + 2));
     pkt[rdlen_pos] = rdlen >> 8; pkt[rdlen_pos + 1] = rdlen & 0xFF;
+    return off;
+}
 
-    int r = parse_xfr_packet(pkt, off, &standby, NULL, &session, "example.com.");
-    assert(r == 0);
-    assert(standby.count == 1);
-    assert(standby.records[0].type_code == 1);
-    assert(standby.records[0].class_val == 1);
-    assert(standby.records[0].ttl_value == 3600);
-    assert(standby.records[0].tinydns_loc[0] == 'u' && standby.records[0].tinydns_loc[1] == 's');
-    assert(standby.records[0].tinydns_ttd == 1700000000ULL);
-    assert(standby.records[0].tinydns_ttl_countdown == true);
-
-    zone_arena_destroy(&standby);
+static void test_axfr_ixfr_feature_case_153(void) {
+    printf("[TEST] AXFR/IXFR: Case 153 - Extended AXFR: a TINYDNS_WRAP whose RR cannot be parsed refuses the transfer...\n");
+    /* before, such a record was stored as an A record with no RDATA (and the zone served it); now the transfer is refused like any other
+     * malformed RR (RFC 5936 section 2.2), and a well-formed wrapper still gives the RR with its attributes */
+    static const struct { uint16_t hdr_rdlen; uint8_t rdata[6]; size_t rdata_len; int want; } cases[] = {
+        { 0, { 0 }, 0, -1 },                                  /* an A record with no RDATA: parse_resource_record() refuses it */
+        { 3, { 192, 0, 2 }, 3, -1 },                          /* 3 octets for an A record */
+        { 4, { 192, 0, 2, 1 }, 3, -1 },                       /* the header says 4 octets, 3 follow */
+        { 4, { 192, 0, 2, 1, 9 }, 5, -1 },                    /* the header says 4 octets, 5 follow */
+        { 4, { 192, 0, 2, 1 }, 4, 0 },                        /* well-formed */
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        zone_arena_t standby;
+        memset(&standby, 0, sizeof(standby));
+        zone_arena_init(&standby);
+        axfr_session_t session;
+        memset(&session, 0, sizeof(session));
+        session.is_extended_mode = true;
+        session.soa_count = 1;
+        session.initial_soa_serial = 100;
+        strlcpy(session.initial_soa_name, "example.com.", sizeof(session.initial_soa_name));
+        uint8_t pkt[512];
+        size_t off = case153_wrap_packet(pkt, sizeof(pkt), cases[c].hdr_rdlen, cases[c].rdata, cases[c].rdata_len);
+        int r = parse_xfr_packet(pkt, off, &standby, NULL, &session, "example.com.");
+        assert(r == cases[c].want);
+        if (r == 0) {
+            assert(standby.count == 1);
+            const dns_record_t *a = &standby.records[0];
+            assert(a->type_code == 1 && a->class_val == 1 && a->ttl_value == 3600);
+            assert(a->rdata_count == 1 && a->rdata[0] && strcmp(a->rdata[0], "192.0.2.1") == 0);
+            assert(a->tinydns_loc[0] == 'u' && a->tinydns_loc[1] == 's');
+            assert(a->tinydns_ttd == 1700000000ULL && a->tinydns_ttl_countdown == true);
+        }
+        zone_arena_destroy(&standby);
+    }
+    /* a wrapper shorter than its 21-octet header */
+    {
+        zone_arena_t standby;
+        memset(&standby, 0, sizeof(standby));
+        zone_arena_init(&standby);
+        axfr_session_t session;
+        memset(&session, 0, sizeof(session));
+        session.is_extended_mode = true;
+        session.soa_count = 1;
+        uint8_t pkt[512];
+        size_t off = case153_wrap_packet(pkt, sizeof(pkt), 0, NULL, 0);
+        /* cut the wrapper to 20 octets: RDLENGTH and message length one less */
+        size_t rdlen_pos = off - 21 - 2;
+        pkt[rdlen_pos] = 0; pkt[rdlen_pos + 1] = 20;
+        assert(parse_xfr_packet(pkt, off - 1, &standby, NULL, &session, "example.com.") == -1);
+        zone_arena_destroy(&standby);
+    }
     printf("  -> Case 153 passed.\n");
 }
 

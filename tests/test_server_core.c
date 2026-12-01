@@ -1329,6 +1329,49 @@ static void test_level_hook(int cat, int level, const char *msg) {
     g_ev_n++;
 }
 
+/* log_rate_admit() (the counting of logev_admit_at() and of the per-call-site limit of dns_log.c) from several threads at once, also under
+ * TSan (test_server_core-tsan): exactly `limit` messages of a second pass, every other one is counted once, and the first message of the next
+ * second takes the count.  The second is opened first, on this thread: the threads that race on the opening of a second may let a few more pass
+ * (the count is reset after the second is taken; documented as benign, a count and not a guarantee). */
+#define LRA_THREADS 4
+#define LRA_CALLS 5000
+static log_rate_t g_lra;
+static _Atomic int g_lra_passed;
+static void *lra_thread(void *arg) {
+    const int level = (int)(intptr_t)arg;
+    for (int i = 0; i < LRA_CALLS; i++) {
+        uint32_t rep = 0;
+        int rl = 0;
+        if (log_rate_admit(&g_lra, level, 100, 50, &rep, &rl)) atomic_fetch_add(&g_lra_passed, 1);
+        assert(rep == 0);
+        if (i % 512 == 0) {             /* the other budget, through the category API */
+            (void)logev_admit_at(LOGC_XFER_IN, level, 100, &rep, &rl);
+        }
+    }
+    return NULL;
+}
+
+static void test_log_rate_admit_threads(void) {
+    printf("[TEST] log_rate_admit(): one budget from %d threads...\n", LRA_THREADS);
+    memset(&g_lra, 0, sizeof(g_lra));
+    atomic_store(&g_lra_passed, 0);
+    logev_rate_reset();
+    uint32_t rep = 99;
+    int rl = 0;
+    assert(log_rate_admit(&g_lra, LOG_LVL_INFO, 100, 50, &rep, &rl) && rep == 0);       /* opens the second */
+    pthread_t th[LRA_THREADS];
+    for (int t = 0; t < LRA_THREADS; t++) assert(pthread_create(&th[t], NULL, lra_thread, (void *)(intptr_t)(t + 1)) == 0);
+    for (int t = 0; t < LRA_THREADS; t++) pthread_join(th[t], NULL);
+    assert(atomic_load(&g_lra_passed) == 49);                                          /* 50 in the second, one of them above */
+    rep = 99;
+    assert(log_rate_admit(&g_lra, LOG_LVL_INFO, 101, 50, &rep, &rl));
+    assert(rep == (uint32_t)(LRA_THREADS * LRA_CALLS - 49) && rl >= 1 && rl <= LRA_THREADS);  /* each dropped one counted once, at a level of a thread */
+    rep = 99;
+    assert(log_rate_admit(&g_lra, LOG_LVL_INFO, 101, 50, &rep, &rl) && rep == 0);        /* said once */
+    logev_rate_reset();
+    printf("  -> log_rate_admit() threads passed.\n");
+}
+
 static void test_logev_helpers(void) {
     printf("[TEST] Server Core: logev_name_text / logev_format_line / mask / rate limit...\n");
     char b[64];
@@ -9826,6 +9869,7 @@ int main(void) {
         test_response_logger_thread_func();
         test_query_logger_thread_func();
         test_logev_helpers();
+        test_log_rate_admit_threads();
         test_event_ring_and_logger();
         printf("=== Logging tests PASSED ===\n");
         return 0;
@@ -9856,6 +9900,7 @@ int main(void) {
     test_response_logger_thread_func();
     test_query_logger_thread_func();
     test_logev_helpers();
+    test_log_rate_admit_threads();
     test_event_ring_and_logger();
     test_control_socket_thread_and_commands();
     test_control_restricted_keys();
