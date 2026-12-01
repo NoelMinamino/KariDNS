@@ -36,12 +36,12 @@ one_run() {
   _cmd="$_su env TT=$_t TARGET_IP=$TARGET sh $CLIENT_DIR/client.sh $_tool $_tag 0 $FL $SZ $SECS $_x; cat $CLIENT_DIR/out/$_tag.json $CLIENT_DIR/out/$_tag.dp 2>/dev/null; echo ---; cat $CLIENT_DIR/out/$_tag.rc; cat $CLIENT_DIR/out/$_tag.snd"
   if [ -n "$SENDER_DRYRUN" ]; then log "DRY run $_r: cli $_cmd"; return; fi
   # the sink (and the agent host) are sampled every second while the client runs, like the server in knee.sh
-  cli "$_cmd" > $_res 2>&1 &
+  cli "$_cmd" > $_res 2>&1 < /dev/null &
   _cp=$!; sleep 1.5
-  srv "perl $SERVER_DIR/samp.pl /tmp/bench_$_tag $((SECS-3)) \$(cat $SERVER_DIR/reflect.pid); cat /tmp/bench_$_tag.sum; rm -f /tmp/bench_$_tag.*" > $RD/sender/$_tag.sink 2>&1 &
+  srv "perl $SERVER_DIR/samp.pl /tmp/bench_$_tag $((SECS-3)) \$(cat $SERVER_DIR/reflect.pid); cat /tmp/bench_$_tag.sum; rm -f /tmp/bench_$_tag.*" > $RD/sender/$_tag.sink 2>&1 < /dev/null &
   _sp=$!; _ap=""
   if [ $_g = agents ]; then
-    ssh $SO $AGENT_SSH "perl $CLIENT_DIR/samp.pl /tmp/bench_$_tag $((SECS-3)) \$(cat $CLIENT_DIR/out/agent.pid); cat /tmp/bench_$_tag.sum; rm -f /tmp/bench_$_tag.*" > $RD/sender/$_tag.agt 2>&1 & _ap=$!
+    ssh $SO $AGENT_SSH "perl $CLIENT_DIR/samp.pl /tmp/bench_$_tag $((SECS-3)) \$(cat $CLIENT_DIR/out/agent.pid); cat /tmp/bench_$_tag.sum; rm -f /tmp/bench_$_tag.*" > $RD/sender/$_tag.agt 2>&1 < /dev/null & _ap=$!
   fi
   wait $_cp; wait $_sp; [ -n "$_ap" ] && wait $_ap
   sent=""; comp=""; lost=""; sq=""; cq=""; pk=""
@@ -58,7 +58,9 @@ one_run() {
   _sk=$(sed -n 1p $RD/sender/$_tag.sink); _skr=$(kv "$_sk" rss_max_kib); _skm=$(kv "$_sk" cpu_mean_pct); _skp=$(kv "$_sk" cpu_peak_pct)
   _ag=""; [ -n "$_ap" ] && _ag=$(sed -n 1p $RD/sender/$_tag.agt); _agr=$(kv "$_ag" rss_max_kib); _agm=$(kv "$_ag" cpu_mean_pct); _agp=$(kv "$_ag" cpu_peak_pct)
   if [ -z "$sent" ]; then
-    log "$_tag: no result (rc=$_rc; the tool may not support these options): n/a"
+    _why=$(cli "grep -v libbpf $CLIENT_DIR/out/$_tag.err 2>/dev/null | tail -2" < /dev/null | tr "
+" " ")
+    log "$_tag: no result (rc=$_rc): $_why"
     tsv $_id $_g $SINKTYPE $_tool $_t "$_x" $_r "" "" "" "" "" "" "" "" "" "" "" "" "" "$_rc" "$_skm" "$_skp" "$_skr" "$_agr" "$_agm" "$_agp" >> $OUT; return
   fi
   # wire: DNS payload + UDP 8 + IP 20 + Ethernet 14 + FCS 4 + preamble 8 + gap 12 = payload + 66 octets, at least 84 (a 64-octet minimum frame)
