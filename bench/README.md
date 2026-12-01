@@ -1,0 +1,127 @@
+# KariDNS benchmark kit
+
+The scripts, templates and method of the KariDNS 0.7 benchmarks, so that you can repeat them on your own hardware. The raw data of our runs is **not published** and is not part of this directory: only the scripts, the configuration templates and this description are. Summaries of results (with their conditions) are in the documentation and the release notes, not here.
+
+This directory is **not part of the build or of CI**: no Makefile target uses it, `tests/run_all_suite.sh` does not run it, and the coverage gate does not count it. Nothing here runs by itself.
+
+All names and addresses in this directory are placeholders (`*.test`, `*.example`, RFC 5737 and RFC 3849 addresses). Put your own in `bench.conf`.
+
+## What is measured
+
+For every server, domain count and CPU form, with the same zone data and the same query file:
+
+* **The knee**: the highest query rate the server answers with at most 0.1 % lost queries. A rate passes when 2 of 3 runs of 30 s lose at most 0.1 %. The search walks a fixed rate ladder (gallop up from a start rate set by a 10 s probe, then bisect).
+* **Latency**: p50 and p99 in one 30 s run at 50 % of the knee.
+* **Server resources**: RSS right after the zones are loaded, the peak RSS in every run, CPU mean and peak (100 = one CPU, sampled every second over the whole process tree, PostgreSQL's tree as its own columns), the time from start to "answering", and the ZFS ARC size where there is one.
+* **Sender resources**: CPU mean and peak and RSS of `dnsqps` or `dnsperf`, sampled every second as their own columns (a row you cannot trust shows a busy sender).
+* **Both load generators on every row**, with the same query file and the same thread count: `dnsqps` (built from this repository, `make dnsqps`) and `dnsperf` 2.x. Two tools that agree show the number is the server's; two that disagree show a limit of a tool.
+
+Servers: KariDNS (zone files, `minimal-responses`, SQLite3, PostgreSQL), NSD (also with `minimal-responses`), Knot DNS, BIND 9, PowerDNS Authoritative (zone files through its BIND backend, SQLite3 `gsqlite3`, PostgreSQL `gpgsql`). Each runs in a plain configuration (templates below), logging off, no DNSSEC, with every zone loaded.
+
+Data: `gen.pl N` makes N domains `zK.test`, each SOA + 2 NS + 7 A (10 records), one zone file per domain, and 300 000 random `www.zK.test A` queries (fixed seed). The ladder of sizes is yours: the history of the 0.7 runs used 20 000, 100 and 1 domain; the small-VPS runs used 10 to 100 000.
+
+## Hardware and software assumptions
+
+* **Two machines on one link**: a server host and a client host, 1 GbE or faster, nothing else on the link, no router or firewall in between. A 1 GbE link carries on the order of a million small answers per second, so with enough CPUs the wire, not the server, is the limit: form B below is then "wire-bound", and form A (CPU-limited) is where servers differ.
+* **Server host**: FreeBSD 14 or 15, at least 8 CPUs for the two forms below, `sudo` without a password for the bench user, `daemon(8)`, `cpuset(1)`, `jail(8)` (only for old builds, see "Method"). Installed: the servers you compare (`nsd`, `knotd`, `named`, `pdns_server`), `dig`, `perl`, `sqlite3`, and PostgreSQL (`initdb`, `pg_ctl`, `psql`) for the database rows. The bench makes its **own private PostgreSQL cluster** under `SERVER_DIR` (UNIX socket only, no TCP, trust) and never touches an existing one.
+* **Client host**: FreeBSD (for the netmap path) or Linux with `dnsqps` and `dnsperf`; its CPUs must be able to out-send the server (see the client-bound rule). A tmpfs for `CLIENT_DIR` keeps the disk out of it.
+* **Login shell** of the bench user on both hosts: `sh`-compatible (the driver sends `VAR=value cmd` and `2>/dev/null`).
+* **Driver**: your workstation, any POSIX `sh` with `ssh`, `tar`, `awk`, `sed`, `perl`. It only drives the hosts; it does no load itself.
+* **Nothing else runs on the server host** during a run. The driver refuses to measure while a compiler, a load generator, a VM or a database dump is running there (`BUSY_PATTERN`, exit 3).
+
+## Method rules
+
+1. **Knee rule.** 30 s runs; a rate passes when 2 of 3 runs lose at most 0.1 % of the queries sent. The best passing rate on the ladder is the knee.
+2. **Client-bound rule** (one criterion for both tools). A run at a rate of at least `CB_MIN_RATE` (50 000 qps) whose sender sent less than `CB_FLAG_PCT` (99 %) of the asked rate is flagged: the load generator, not the server, was the limit. A knee is reported as sender-bound when any knee run at or above it is flagged. A run whose sender sent less than `CB_STOP_PCT` (93 %) counts as a client-bound failure at once and stops the search upward. Sender CPU is **not** a criterion; it is its own column. Below 50 kqps `dnsperf` under-sends by a few percent at any server, which is a note, not a flag. A reported knee must be server-bound: a flagged cell is run again with more sender threads (`chain.sh retry-cb`, `-T 6`), both tools; the first value stays as the sender limit at the original thread count.
+3. **CPU forms.** Form A holds the server to 4 CPUs with `cpuset -l` (the CPU, not the wire, decides; close to a small VPS); form B gives it all 8 (the wire decides). The CPU counts are variables (`FORM_A_CPUS`, `FORM_B_CPUS`). Servers with a worker-count setting get `FORM_x_NCPU` workers (`server-count`, `udp-workers`, `-n`, `receiver-threads`). KariDNS is started with the defaults.
+4. **A jail for servers that pin their own threads.** An old KariDNS build (tags listed in `PINNING_TAGS`) pins each worker to a CPU 0..7 itself, which escapes `cpuset -l`; a form A row of such a build would silently be a form B row. In a form that is not the full set these builds start inside a jail whose cpuset is the hard limit (`jail -c ... persist`, `cpuset -l CPUS -j NAME`), created at start and removed at stop (times in `SERVER_DIR/jail.log`).
+5. **Pre-flight.** After every start, before the first run, `server.sh check` looks at `cpuset -g -t` of **every thread** of the server's process tree; a thread outside the form's CPU list aborts the cell (exit 7). Do not measure a form you have not verified.
+6. **Sender threads.** `SENDER_THREADS=3` for both tools by default (`dnsqps -T`, `dnsperf -T`); the flows are sockets (`dnsqps -c FLOWS/T` per thread, `dnsperf -c FLOWS`). KariDNS itself is measured with the sender at 6 threads where 3 are client-bound.
+7. **One server at a time**, each started fresh for a cell (a cell = server x domain count x form; the four or more knees of its flows and tools run against the same process).
+8. **Same data, same queries, same tools** for every server and every row; the settings of every server are in `templates/` and are printed into `SERVER_DIR/run/<name>_<size>/` on every start (keep those files with your results).
+9. **Source-address spread** (optional rows; see below).
+
+## Layout
+
+| Path | Runs on | What |
+|---|---|---|
+| `bench.conf.example` | | all variables, documented; copy to `bench.conf` (git-ignored) |
+| `lib.sh` | driver | sourced: configuration, ssh helpers |
+| `deploy.sh` | driver | copies scripts and templates to both hosts, makes zones and query files |
+| `chain.sh` | driver | walks servers x sizes x forms (`run`), repeats client-bound cells (`retry-cb`) |
+| `cell.sh` | driver | one cell: start, ready, pre-flight, all knees, stop |
+| `knee.sh` | driver | one knee search (probe, gallop, bisect, latency run); appends `runs.tsv` |
+| `flags.pl`, `summ.pl` | driver | client-bound flags from `runs.tsv`; markdown summary table |
+| `server/server.sh` | server | start / stop / check / pids / ready of every server |
+| `server/samp.pl` | server | per-second RSS and CPU of a process tree |
+| `server/gen.pl`, `server/gendb.sh` | server | zone files and query file; the same data as SQLite3 files and PostgreSQL databases |
+| `client/client.sh` | client | one `dnsqps` or `dnsperf` run, with the sender's own RSS/CPU sampled |
+| `templates/` | server | the configuration of every server (`@NAME@` placeholders) |
+
+## Step by step
+
+1. **Prepare the hosts.** Create the bench user on both, with ssh key login (`SSH_KEY`) and passwordless `sudo` on the server host. Create `SERVER_DIR` and `CLIENT_DIR` owned by it. Install the servers you compare (packages are fine; BIND may also run from an extracted package if you set `BIND_LIBDIR`).
+2. **Build.** On the server host, build each KariDNS you want to measure in `SERVER_DIR/<tag>/src` (for example a checkout of the tag, then `./configure --with-db-drivers="sqlite3 postgresql" && make karidns karidns-dbloader`; see `docs/building.md`). The DB rows need the SQLite3 and PostgreSQL drivers and the `db/` and `tests/db/` schema files of that same tree. On the client host build `dnsqps` (`make dnsqps`) and install it as `DNSQPS_BIN`; install the `dnsperf` package.
+3. **Configure.** `cp bench.conf.example bench.conf` and edit: hosts, addresses, directories, `CHAIN_*`. Nothing in the scripts names a host.
+4. **Deploy.** `sh deploy.sh` copies the scripts and templates and makes `data<N>/zones` and `q<N>.txt`.
+5. **Try one cell** before the chain: `sh cell.sh k_v07 100 A`. Watch the log in `results/raw/` (one file per knee). The cell stops the server at the end.
+6. **Run the chain.** `sh chain.sh` (resumable: run it again after an interruption). It makes the databases for the DB rows once (`gendb.sh`). A full chain of the default list takes about a day; shorten `CHAIN_SERVERS`, `CHAIN_SIZES`, `CHAIN_FLOWS` or `CHAIN_TOOLS` to what you need.
+7. **Retry client-bound cells.** `sh chain.sh retry-cb`.
+8. **Summarise.** `perl flags.pl results/raw && perl summ.pl results/raw > summary.md`.
+9. **Clean up** on the hosts: `SERVER_DIR` (zones, databases, the PostgreSQL cluster, run state), `CLIENT_DIR`, any package you installed for the bench, any route you added.
+
+Exit codes of `cell.sh`: 3 the server host is busy, 5 not ready within 10 minutes, 6 a knee failed, 7 pre-flight failed. `chain.sh` stops on 3 and 7 and goes on after 5 and 6.
+
+## Reading the output
+
+`results/raw/` (all local):
+
+* `runs.tsv`, one line per run: `label tool flows size name form phase rate run sent completed lost lostpct sent_qps p50_ms p99_ms rss_max_kib cpu_mean cpu_peak pg_rss_kib pg_cpu_mean pg_cpu_peak arc_bytes snd_rss_kib snd_cpu_mean snd_cpu_peak client_bound_run`. `phase` is `probe` (10 s, high rate, sets the start), `knee` (the 30 s runs of the search) or `lat` (50 % of the knee). Percent columns are of one CPU (400 = four CPUs busy).
+* `knees.txt`: `label knee_qps client_bound_flag`; a knee of 0 means the server did not pass the lowest rate. `knees_cb.tsv`: the same, recomputed by `flags.pl` (authoritative).
+* `starts.tsv`: per cell, the pre-flight line (`CPUSET-OK n threads within CPUS`) and start time, RSS after the load.
+* `<label>.log` the log of each knee search; `runs/` the raw output of each run; `chain.log`.
+
+The label is `tool_server_size_form_fFLOWS[_T<threads>][_b<prefixlen>]`. `summ.pl` prints one markdown row per label: the knee in kqps (marked `sender-bound` when flagged), p50/p99 at half the knee, server CPU mean/peak, server RSS peak and after start, sender CPU and RSS, what the sender managed at the probe (a ceiling of the tool at that thread count) and what the server served of it, the start time and the ARC size.
+
+Read a row like this: if the two tools give the same knee and neither is flagged, it is the server's. If they differ or a flag is set, say so in the table and repeat with more sender threads before you quote it. Quote no figure without its conditions: server and version, form and CPU list, domain count, flows, tool and sender threads, host and link.
+
+## Source-address spread
+
+Many source addresses stress the server's per-client paths (RRL, cookies, per-source tables, flow hashing). `dnsqps` on netmap can send from a whole prefix (`docs/dnsqps.md`, "Many source addresses"); `dnsperf` has no source range, so these rows are `dnsqps` only.
+
+1. Give the client a NIC that is used for nothing else (netmap takes it over; never the one you ssh through), set `CLIENT_IFACE`, and `DNSQPS_EXTRA` (for example `--next-hop-mac`) if the ARP exchange needs help. A one-queue NIC needs `-T 1`: run with `SENDER_THREADS=1`.
+2. On the server host add a **temporary** route that sends the range to the client: `route add -net 198.18.0.0/15 <CLIENT_IP>`; delete it afterwards and note the times. The range must lie inside 198.18.0.0/15 (RFC 2544) or `dnsqps` refuses it.
+3. First measure the sender's own ceiling with the one-address row (`SRC_PREFIX=<CLIENT_IP>/32`) and the `dnsqps --null-target` mode, so that no row is client-bound.
+4. `SRC_PREFIX=198.18.0.0/20 sh chain.sh` (4096 addresses) and `SRC_PREFIX=<CLIENT_IP>/32 sh chain.sh` (1 address). The label gets `_b20` / `_b32`. Set `CHAIN_SIZES` and `CHAIN_FORMS` to the rows you want.
+
+## A small VPS
+
+To see what a small host does, run the same scripts against a guest: a bhyve (or any) virtual machine with 1 vCPU, 512 MB or 1 GB of RAM and a UFS root, reachable from the client over a bridged virtio network (say so in the conditions: the virtio path is part of the measurement). Make the guest the "server host": `SERVER_SSH`, `SERVER_IP`, `SERVER_DIR`, and
+
+```
+FORM_A_CPUS=0; FORM_A_NCPU=1; CHAIN_FORMS=A
+CHAIN_SIZES="10 100 1000 10000 100000"     # the domain ladder: go up until the server no longer fits
+```
+
+Per step also record what the guest shows: RSS of the server, its loader and PostgreSQL together, the start and first-load time, swap use and out-of-memory kills. The ladder ends where start, load or the run fails (a failed start is exit 5, and is itself a result: record it and stop). Keep the server host's other work off the VM's host while it runs. Build the guest's KariDNS and databases inside it; its UFS needs room for the zones.
+
+## Configuration templates
+
+`templates/*.in` are the configurations the 0.7 runs used, as `@NAME@` templates that `server.sh` fills (addresses, directories, worker counts) and extends with one zone line per domain (`zone-master.in`, `zone-primary.in`, `nsd.zone.in`, `knot.zone.in`):
+
+| Server | Files | Source |
+|---|---|---|
+| KariDNS | `karidns.conf.in`, `karidns-db.conf.in`, `karidns-db-*.src.in`, `zone-master.in` | the configuration measured |
+| NSD | `nsd.conf.in`, `nsd.zone.in` | the configuration measured |
+| Knot DNS | `knot.conf.in`, `knot.zone.in` | the configuration measured |
+| BIND | `bind.conf.in`, `zone-primary.in` | the configuration measured |
+| PowerDNS | `pdns.conf.in`, `pdns-backend-{bind,gsqlite3,gpgsql}.in`, `zone-master.in` | the configuration measured |
+
+All of them are the text the benchmark scripts generated for the measured runs, moved out of the shell code into files; none is a hand-written approximation. They are plain "usual" configurations, not tuned for any server. (If an older KariDNS build rejects `minimal-responses` or the `database` block, drop that row.) Tune a server only if you do so for all of them and say so.
+
+## Known limits
+
+* `server.sh` expects FreeBSD (`daemon`, `cpuset`, `jail`, `ps -H` and `cpuset -g -t` output). The ZFS ARC column is 0 elsewhere.
+* The data of `gendb.sh` duplicates the records of `gen.pl`; change both together.
+* `ready` checks that `www.z1.test`, the middle and the last domain answer an `A` in `192.0.2.0/24`; a server that answers early for part of the zones (a database zone that is still filling) is waited for by that check only for those three names, not for all zones.
+* The PostgreSQL rows need a build with the PostgreSQL driver and the loader role file `db/karidns_loader_role.pgsql.sql` of the same tree.

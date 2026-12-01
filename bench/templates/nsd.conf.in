@@ -1,0 +1,19 @@
+server:
+	ip-address: @IP@
+	port: 53
+	do-ip4: yes
+	do-ip6: no
+	server-count: @NCPU@
+	reuseport: yes
+	tcp-count: 64
+	verbosity: 0
+	hide-version: yes
+	chroot: ""
+	database: ""
+	pidfile: "@RUN@/nsd.pid"
+	zonesdir: "@ZONES@"
+	log-only-syslog: no
+	logfile: "/dev/null"
+@EXTRA@
+remote-control:
+	control-enable: no

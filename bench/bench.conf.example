@@ -1,0 +1,57 @@
+# bench.conf.example -- copy to bench/bench.conf and edit.  Plain /bin/sh syntax; the same file is read by the driver
+# (your workstation), by server/server.sh on the server host and by client/client.sh on the client host (deploy.sh copies it).
+# Every address below is a documentation address (RFC 5737, RFC 3849) and every name is under .test: replace them.
+# Paths that are used on the server or client host must be ABSOLUTE (they are not expanded on your workstation).
+
+# ---- the hosts (driver side) ----
+SERVER_SSH=bench@server.bench.test          # user@host of the machine that runs the DNS servers (passwordless sudo needed)
+CLIENT_SSH=bench@client.bench.test          # user@host of the machine that runs dnsqps / dnsperf
+SSH_KEY=$HOME/.ssh/bench_ed25519            # key authentication only
+SSH_EXTRA_OPTS=""                           # e.g. "-p 2222"
+SERVER_IP=198.51.100.10                     # the address the servers listen on and the clients query
+CLIENT_IP=198.51.100.20                     # the client's own address on the shared link
+CLIENT_NET=198.51.100.0/24                  # the network the server may answer (KariDNS loader acl-ceiling)
+SERVER_DIR=/srv/karidns-bench               # server host: scripts, zones, builds, databases, run state (owned by the bench user)
+CLIENT_DIR=/mnt/bench                       # client host: tools, query files, output (a tmpfs is best: no disk wear)
+RESULTS_DIR=./results                       # driver: raw data (runs.tsv, knees.txt, starts.tsv, logs).  NEVER commit or publish it
+
+# ---- CPU forms (see README "Method") ----
+FORM_A_CPUS=0-3     # form A: the server is held to 4 CPUs ...
+FORM_A_NCPU=4       # ... and gets 4 workers where it needs a count (nsd, knot, bind, pdns)
+FORM_B_CPUS=0-7     # form B: all CPUs of the server host (adjust to the machine; the wire should be the limit)
+FORM_B_NCPU=8
+JAIL_NAME=benchjail # KariDNS builds listed in PINNING_TAGS run in a jail with this name in forms other than the full one
+
+# ---- server host: what is installed ----
+KARIDNS_USER=nobody             # the user the KariDNS frontend and the loader drop to
+PINNING_TAGS=""                 # KariDNS tags (build dirs) that pin their own worker threads to CPUs 0..7, e.g. very old builds.  Empty for 0.6.2 and later
+NSD_BIN=/usr/local/sbin/nsd
+KNOT_BIN=/usr/local/sbin/knotd
+BIND_NAMED=/usr/local/sbin/named
+BIND_LIBDIR=                    # set to an LD_LIBRARY_PATH directory when named runs from an extracted package
+PDNS_BIN=/usr/local/sbin/pdns_server
+DIG=dig                         # used only to see that a server answers (ready)
+# KariDNS builds: $SERVER_DIR/<tag>/src holds a built tree (karidns, karidns-dbloader and, for the DB rows, db/ and tests/db/ schemas).
+# A server name is k_<tag> (zone files), k_<tag>min (zone files, minimal-responses), k_<tag>sq (SQLite3), k_<tag>pg (PostgreSQL).
+DB_TAGS="v07"                   # KariDNS tags that get databases built by gendb.sh (they need the SQLite3/PostgreSQL drivers)
+PDNS_DB_TAG=v07                 # PowerDNS (pdnssq, pdnspg) reads the databases of this tag
+PG_PORT=55461                   # the private PostgreSQL cluster of the bench ($SERVER_DIR/pgdata, UNIX socket $SERVER_DIR/pgsock)
+PG_USER=bench                   # its superuser (also the PowerDNS database user)
+BUSY_PATTERN='make|cc1|clang|bhyve|dnsperf|dnsqps|pg_dump'   # the run is refused while one of these runs on the server host
+
+# ---- client host ----
+DNSQPS_BIN=$CLIENT_DIR/bin/dnsqps   # built from this repository (make dnsqps)
+DNSPERF_BIN=dnsperf                 # dnsperf 2.x from the package
+SENDER_THREADS=3                    # -T of both tools; a cell whose knee is client-bound is repeated with 6 (chain.sh retry-cb)
+CLIENT_IFACE=em1                    # netmap interface of the client (source-spread mode only; a NIC the client does not need for ssh)
+DNSQPS_EXTRA=""                     # extra dnsqps options for every run, e.g. "--next-hop-mac 02:00:5e:00:53:01"
+
+# ---- what chain.sh walks ----
+CHAIN_SERVERS="k_v07 k_v07min nsd nsdmin knot bind pdns k_v07sq k_v07pg pdnssq pdnspg"
+CHAIN_SIZES="20000 100 1"           # domains per zone set (gen.pl); 1 domain = a fixed point near the old single-domain designs
+CHAIN_FORMS="A B"
+CHAIN_FLOWS="192 24"                # client flows (sockets / clients)
+CHAIN_TOOLS="dnsqps dnsperf"        # both tools on every row
+
+# ---- source-address spread mode (README "Many source addresses"; dnsqps only, netmap) ----
+# SRC_PREFIX=198.18.0.0/20          # uncomment or export per run: 4096 source addresses; use $CLIENT_IP/32 for the one-address control row

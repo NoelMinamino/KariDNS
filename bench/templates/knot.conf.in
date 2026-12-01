@@ -1,0 +1,19 @@
+server:
+  rundir: "@RUN@/run"
+  listen: @IP@@53
+  udp-workers: @NCPU@
+  tcp-workers: 2
+  background-workers: 2
+  version: ""
+log:
+  - target: "stderr"
+    any: "warning"
+database:
+  storage: "@RUN@/db"
+template:
+  - id: "default"
+    storage: "@ZONES@"
+    file: "%s.zone"
+    zonefile-load: "whole"
+    journal-content: "none"
+zone:
