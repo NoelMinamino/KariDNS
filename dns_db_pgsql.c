@@ -105,7 +105,10 @@ struct db_conn {
     db_mgroup_t mg;                 /* manifest_page: the row being assembled */
     bool have_actor;                /* w_set_actor(): every write transaction starts with SET LOCAL karidns.principal / karidns.change_set */
     char actor_pid[24], actor_cs[80];
+    bool empty_known;               /* 0.7: `empty` was read in the open read snapshot (pg_empty()); cleared when a snapshot begins or ends */
+    unsigned empty;                 /* bit EMPTY_* = that table has no row in the snapshot */
 };
+enum { EMPTY_META = 1u, EMPTY_KEYS = 2u, EMPTY_TAGS = 4u, EMPTY_TDNS = 8u, EMPTY_DEFS = 16u };
 static bool pg_has_soa_cover_index(db_conn_t *c);
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -765,6 +768,7 @@ static int pg_begin_snapshot(db_conn_t *c) {
     int rc = exec_cmd(c, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "begin snapshot");
     if (rc != 0) return rc;
     c->in_snapshot = true;
+    c->empty_known = false;
     /* the snapshot of a REPEATABLE READ transaction is taken by its first statement, which must not wait */
     PGresult *r = NULL;
     rc = exec_rows(c, "SELECT 1", 0, NULL, &r, "begin snapshot");
@@ -780,7 +784,8 @@ static int pg_begin_snapshot(db_conn_t *c) {
 static int pg_end_snapshot(db_conn_t *c) {
     if (!c->in_snapshot) return 0;
     c->in_snapshot = false;
-    return exec_cmd(c, "COMMIT", "end snapshot");      /* also ends an aborted transaction (the server answers ROLLBACK, which is OK) */
+    c->empty_known = false;
+    return exec_cmd(c, "COMMIT", "end snapshot");     /* also ends an aborted transaction (the server answers ROLLBACK, which is OK) */
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -835,6 +840,48 @@ static int pg_scan(db_conn_t *c, const char *what, const char *query, int np, co
         PQclear(r);
     }
     return ret;
+}
+
+/* 0.7: is the table of bit `which` (EMPTY_*) empty in the open read snapshot?  The batches of a fetch read metadata, cryptokeys and the three extension tables for every group of
+ * zones (a cursor each: DECLARE, FETCH, CLOSE), most of them empty in most databases (pc101, 100,000 zones: about a tenth of the server's CPU, more for the small batches of
+ * the lookups).  One statement, at the first such scan of a snapshot, says which tables have a row at all; a scan of an empty one is then skipped.  Exact, not a cache: a
+ * REPEATABLE READ snapshot sees the same rows in every statement, so a table that has no row for the EXISTS has none for the scan either; the answer goes with the snapshot
+ * (begin_snapshot() and end_snapshot() forget it), so a row written later is seen by the next snapshot, i.e. the next pass, poll or fetch.  Only in a read snapshot: a write
+ * transaction (w_begin) sees its own writes, *empty is false there, as it is outside a snapshot (the scan then says why it cannot run).  The EXISTS names a column the
+ * loader role may read (cryptokeys: column privileges only).  0 (*empty set), -1, DB_ERR_RETRY. */
+static int pg_empty(db_conn_t *c, unsigned which, const char *what, bool *empty) {
+    *empty = false;
+    if (!c->in_snapshot || c->in_wtxn) return 0;
+    if (!c->empty_known) {
+        char q[400];
+        snprintf(q, sizeof(q), "SELECT EXISTS (SELECT domain_id FROM domainmetadata), EXISTS (SELECT domain_id FROM cryptokeys)%s",
+                 c->has_ext ? ", EXISTS (SELECT record_id FROM karidns_record_tags), EXISTS (SELECT record_id FROM karidns_record_tinydns), "
+                              "EXISTS (SELECT domain_id FROM karidns_zone_tagdefs)" : "");
+        PGresult *r = NULL;
+        int rc = exec_rows(c, q, 0, NULL, &r, what);
+        if (rc != 0) return rc;
+        const int nf = c->has_ext ? 5 : 2;
+        if (PQntuples(r) != 1 || PQnfields(r) != nf) {
+            PQclear(r);
+            set_err(c, "%s: the result of the row check is not one row of %d columns", what, nf);
+            return -1;
+        }
+        c->empty = 0;
+        for (int k = 0; k < nf; k++)                      /* (only an explicit false skips a scan: anything else reads the table as before) */
+            if (!PQgetisnull(r, 0, k) && strcmp(PQgetvalue(r, 0, k), "f") == 0) c->empty |= 1u << k;
+        PQclear(r);
+        c->empty_known = true;
+    }
+    *empty = (c->empty & which) != 0;
+    return 0;
+}
+
+/* pg_scan() of a query that reads only rows of the table `which` (EMPTY_*): nothing to do when the table is empty in the snapshot */
+static int pg_scan_t(db_conn_t *c, unsigned which, const char *what, const char *query, int np, const char *const *pv, row_fn fn, void *ud) {
+    bool empty;
+    int rc = pg_empty(c, which, what, &empty);
+    if (rc != 0 || empty) return rc;
+    return pg_scan(c, what, query, np, pv, fn, ud);
 }
 
 /* ---- zones ---- */
@@ -942,17 +989,17 @@ static int pg_find_zone(db_conn_t *c, const char *name, db_zone_cb cb, void *ud)
     return ret;
 }
 
-/* 0.7: the zones that have one of the names, closest (longest name) first (dns_db_driver.h find_zones_in()).  The names go in as one text array parameter, each element quoted (a backslash and a double quote are
- * escaped, as the array literal of PostgreSQL wants), in both spellings; `d.name = ANY(...)` is a search of the index on domains.name for every element. */
-static int pg_find_zones_in(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud) {
+/* The names as one text array parameter of PostgreSQL, each element quoted (a backslash and a double quote are escaped, as the array literal wants), in both spellings (with and without one
+ * trailing dot); a name longer than any domain name is left out (it matches nothing).  NULL (c->err set) when n is out of range or memory runs out; the caller frees it. */
+static char *names_array(db_conn_t *c, const char *what, const char *const *names, size_t n) {
     if (n == 0 || n > DB_LOOKUP_MAX) {
-        set_err(c, "find_zones_in: %zu names (1 to %d)", n, DB_LOOKUP_MAX);
-        return -1;
+        set_err(c, "%s: %zu names (1 to %d)", what, n, DB_LOOKUP_MAX);
+        return NULL;
     }
     char *arr = malloc(2 * n * (2 * 1100 + 4) + 8);       /* (every character may be escaped; two spellings of at most 1100 bytes) */
     if (!arr) {
-        set_err(c, "find_zones_in: out of memory");
-        return -1;
+        set_err(c, "%s: out of memory", what);
+        return NULL;
     }
     size_t o = 0;
     arr[o++] = '{';
@@ -975,11 +1022,33 @@ static int pg_find_zones_in(db_conn_t *c, const char *const *names, size_t n, db
     }
     arr[o++] = '}';
     arr[o] = '\0';
+    return arr;
+}
+
+/* 0.7: the zones that have one of the names, closest (longest name) first (dns_db_driver.h find_zones_in()); `d.name = ANY(...)` is a search of the index on domains.name for every element. */
+static int pg_find_zones_in(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud) {
+    char *arr = names_array(c, "find_zones_in", names, n);
+    if (!arr) return -1;
     const char *pv[1] = { arr };
     char q[1100];
     zl_t z = { cb, ud, false, 0, false };
     snprintf(q, sizeof(q), "%sWHERE d.name = ANY($1::text[]) ORDER BY length(d.name) DESC, d.id, r.id", PG_ZONE_SELECT);
     int ret = pg_scan(c, "find_zones_in", q, 1, pv, zl_row, &z);
+    free(arr);
+    return ret;
+}
+
+/* 0.7: the zones of several names compared as find_zone() compares in its second query (lower() of both sides, which reads the whole of domains): the names of a fetch batch that
+ * find_zones_in() did not give back pay that read once, not once each (dns_db_driver.h find_zones_nocase_in()).  The exact spellings find_zone() asks first are those find_zones_in()
+ * asked already in the same snapshot, so they are not asked again. */
+static int pg_find_zones_nocase_in(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud) {
+    char *arr = names_array(c, "find_zones_nocase_in", names, n);
+    if (!arr) return -1;
+    const char *pv[1] = { arr };
+    char q[1100];
+    zl_t z = { cb, ud, false, 0, false };
+    snprintf(q, sizeof(q), "%sWHERE lower(d.name) = ANY (ARRAY(SELECT lower(x) FROM unnest($1::text[]) x)) ORDER BY d.id, r.id", PG_ZONE_SELECT);
+    int ret = pg_scan(c, "find_zones_nocase_in", q, 1, pv, zl_row, &z);
     free(arr);
     return ret;
 }
@@ -1064,6 +1133,19 @@ static int pg_scan_apex(db_conn_t *c, const int64_t *domain_id, db_apex_cb cb, v
     return pg_scan(c, "scan_apex", APEX_COLS "UNION ALL " APEX_GLUE APEX_IN_ZONE "UNION ALL " APEX_XADDR "ORDER BY 1, 5", 0, NULL, al_row, &l);
 }
 
+static int ids_literal(db_conn_t *c, const int64_t *ids, size_t n, char *out, size_t cap);
+#define IDS_BUF (DB_IN_MAX * 21 + 3)
+
+/* 0.7: scan_apex of several zones, one statement (the summaries of a fetch that are not most of the zones read, apex_gather() of the loader) */
+static int pg_scan_apex_in(db_conn_t *c, const int64_t *ids, size_t n, db_apex_cb cb, void *ud) {
+    char arr[IDS_BUF];
+    if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
+    al_t l = { cb, ud };
+    const char *pv[1] = { arr };
+    return pg_scan(c, "scan_apex", APEX_COLS "AND r.domain_id = ANY ($1::bigint[]) UNION ALL " APEX_GLUE "AND n.domain_id = ANY ($1::bigint[]) " APEX_IN_ZONE "UNION ALL " APEX_XADDR
+                   "AND n.domain_id = ANY ($1::bigint[]) ORDER BY 1, 5", 1, pv, al_row, &l);
+}
+
 static int pg_scan_records_range(db_conn_t *c, int64_t lo, int64_t hi, db_record_cb cb, void *ud) {
     rl_t l = { cb, ud };
     char p1[32], p2[32];
@@ -1095,10 +1177,10 @@ static int pg_scan_metadata(db_conn_t *c, const int64_t *domain_id, db_meta_cb c
         char p[32];
         snprintf(p, sizeof(p), "%lld", (long long)*domain_id);
         const char *pv[1] = { p };
-        return pg_scan(c, "scan_metadata", "SELECT domain_id, kind, content, id FROM domainmetadata WHERE domain_id = $1::bigint ORDER BY id", 1, pv,
+        return pg_scan_t(c, EMPTY_META, "scan_metadata", "SELECT domain_id, kind, content, id FROM domainmetadata WHERE domain_id = $1::bigint ORDER BY id", 1, pv,
                        ml_row, &l);
     }
-    return pg_scan(c, "scan_metadata", "SELECT domain_id, kind, content, id FROM domainmetadata ORDER BY domain_id, id", 0, NULL, ml_row, &l);
+    return pg_scan_t(c, EMPTY_META, "scan_metadata", "SELECT domain_id, kind, content, id FROM domainmetadata ORDER BY domain_id, id", 0, NULL, ml_row, &l);
 }
 
 /* ---- cryptokeys (existence only: the loader role has the column privilege SELECT (domain_id, active, published), D11) ---- */
@@ -1138,7 +1220,7 @@ static int pg_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
 
 static int pg_zones_with_keys(db_conn_t *c, db_key_cb cb, void *ud) {
     kl_t l = { cb, ud };
-    return pg_scan(c, "zones_with_keys", "SELECT DISTINCT domain_id FROM cryptokeys ORDER BY domain_id", 0, NULL, kl_row, &l);
+    return pg_scan_t(c, EMPTY_KEYS, "zones_with_keys", "SELECT DISTINCT domain_id FROM cryptokeys ORDER BY domain_id", 0, NULL, kl_row, &l);
 }
 
 /* ---- karidns_domain_views ---- */
@@ -1246,14 +1328,14 @@ static int pg_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
         snprintf(p, sizeof(p), "%lld", (long long)*domain_id);
         np = 1;
     }
-    int ret = pg_scan(c, "scan_ext (karidns_record_tags)",
+    int ret = pg_scan_t(c, EMPTY_TAGS, "scan_ext (karidns_record_tags)",
                       domain_id ? "SELECT r.domain_id, t.record_id, t.location_tag, t.ecs_tag FROM karidns_record_tags t JOIN records r ON r.id = t.record_id "
                                   "WHERE r.domain_id = $1::bigint ORDER BY t.record_id"
                                 : "SELECT r.domain_id, t.record_id, t.location_tag, t.ecs_tag FROM karidns_record_tags t JOIN records r ON r.id = t.record_id "
                                   "ORDER BY r.domain_id, t.record_id",
                       np, pv, xt_row, (void *)sink);
     if (ret != 0) return ret;
-    ret = pg_scan(c, "scan_ext (karidns_record_tinydns)",
+    ret = pg_scan_t(c, EMPTY_TDNS, "scan_ext (karidns_record_tinydns)",
                   domain_id ? "SELECT r.domain_id, t.record_id, t.ttd, t.loc::text, t.countdown FROM karidns_record_tinydns t JOIN records r ON r.id = t.record_id "
                               "WHERE r.domain_id = $1::bigint ORDER BY t.record_id"
                             : "SELECT r.domain_id, t.record_id, t.ttd, t.loc::text, t.countdown FROM karidns_record_tinydns t JOIN records r ON r.id = t.record_id "
@@ -1266,7 +1348,7 @@ static int pg_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
         snprintf(q, sizeof(q), "SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs WHERE domain_id = $1::bigint ORDER BY %s", ord);
     else
         snprintf(q, sizeof(q), "SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs ORDER BY domain_id, %s", ord);
-    return pg_scan(c, "scan_ext (karidns_zone_tagdefs)", q, np, pv, xg_row, (void *)sink);
+    return pg_scan_t(c, EMPTY_DEFS, "scan_ext (karidns_zone_tagdefs)", q, np, pv, xg_row, (void *)sink);
 }
 
 /* ---- several zones in one statement per table (scan_records_in, scan_metadata_in, scan_ext_in) ----
@@ -1286,7 +1368,6 @@ static int ids_literal(db_conn_t *c, const int64_t *ids, size_t n, char *out, si
     out[o] = '\0';
     return 0;
 }
-#define IDS_BUF (DB_IN_MAX * 21 + 3)
 
 static int pg_scan_records_in(db_conn_t *c, const int64_t *ids, size_t n, db_record_cb cb, void *ud) {
     char arr[IDS_BUF];
@@ -1326,7 +1407,7 @@ static int pg_scan_metadata_in(db_conn_t *c, const int64_t *ids, size_t n, db_me
     if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
     ml_t l = { cb, ud };
     const char *pv[1] = { arr };
-    return pg_scan(c, "scan_metadata", "SELECT domain_id, kind, content, id FROM domainmetadata WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id, id", 1,
+    return pg_scan_t(c, EMPTY_META, "scan_metadata", "SELECT domain_id, kind, content, id FROM domainmetadata WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id, id", 1,
                    pv, ml_row, &l);
 }
 
@@ -1335,7 +1416,7 @@ static int pg_zones_with_keys_in(db_conn_t *c, const int64_t *ids, size_t n, db_
     if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
     kl_t l = { cb, ud };
     const char *pv[1] = { arr };
-    return pg_scan(c, "zones_with_keys", "SELECT DISTINCT domain_id FROM cryptokeys WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id", 1, pv, kl_row, &l);
+    return pg_scan_t(c, EMPTY_KEYS, "zones_with_keys", "SELECT DISTINCT domain_id FROM cryptokeys WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id", 1, pv, kl_row, &l);
 }
 
 static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_ext_sink_t *sink) {
@@ -1346,12 +1427,12 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
     char arr[IDS_BUF];
     if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
     const char *pv[1] = { arr };
-    int ret = pg_scan(c, "scan_ext (karidns_record_tags)",
+    int ret = pg_scan_t(c, EMPTY_TAGS, "scan_ext (karidns_record_tags)",
                       "SELECT r.domain_id, t.record_id, t.location_tag, t.ecs_tag FROM karidns_record_tags t JOIN records r ON r.id = t.record_id "
                       "WHERE r.domain_id = ANY ($1::bigint[]) ORDER BY r.domain_id, t.record_id",
                       1, pv, xt_row, (void *)sink);
     if (ret != 0) return ret;
-    ret = pg_scan(c, "scan_ext (karidns_record_tinydns)",
+    ret = pg_scan_t(c, EMPTY_TDNS, "scan_ext (karidns_record_tinydns)",
                   "SELECT r.domain_id, t.record_id, t.ttd, t.loc::text, t.countdown FROM karidns_record_tinydns t JOIN records r ON r.id = t.record_id "
                   "WHERE r.domain_id = ANY ($1::bigint[]) ORDER BY r.domain_id, t.record_id",
                   1, pv, xd_row, (void *)sink);
@@ -1359,7 +1440,7 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
     char q[300];
     snprintf(q, sizeof(q), "SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs WHERE domain_id = ANY ($1::bigint[]) ORDER BY domain_id, %s",
              c->has_tagdef_id ? "id" : "ctid");
-    return pg_scan(c, "scan_ext (karidns_zone_tagdefs)", q, 1, pv, xg_row, (void *)sink);
+    return pg_scan_t(c, EMPTY_DEFS, "scan_ext (karidns_zone_tagdefs)", q, 1, pv, xg_row, (void *)sink);
 }
 
 
@@ -1469,7 +1550,7 @@ static int pg_changes_since(db_conn_t *c, uint64_t after, db_change_cb cb, void 
 /* session; no BEGIN / COMMIT round trips, nothing is held between pages.                                        */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-enum { RS_COUNT, RS_COUNT_VIEW, RS_MANIFEST, RS_CHANGES, RS_GAP };
+enum { RS_COUNT, RS_COUNT_VIEW, RS_MANIFEST, RS_CHANGES, RS_GAP, RS_MANIFEST_IN };
 
 static int rs_exec(db_conn_t *c, int idx, const char *sql, int np, const char *const *pv, PGresult **out, const char *what) {
     char name[16];
@@ -1518,8 +1599,9 @@ static int pg_count_domains(db_conn_t *c, const char *view, uint64_t *n) {
     return bad ? -1 : 0;
 }
 
+static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows);
 #ifdef KARIDNS_UNIT_TEST
-static unsigned pg_test_manifest_rows;                  /* the rows of the last manifest_page result (tests: the view rows are bounded) */
+static unsigned pg_test_manifest_rows;                 /* the rows of the last manifest_page result (tests: the view rows are bounded) */
 #endif
 static int pg_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows) {
     *last_id = after_id;
@@ -1559,6 +1641,44 @@ static int pg_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_m
 #ifdef KARIDNS_UNIT_TEST
     pg_test_manifest_rows = (unsigned)PQntuples(r);
 #endif
+    ret = mg_rows(c, r, cb, ud, last_id, nrows);
+    PQclear(r);
+    return ret;
+}
+
+/* 0.7: the manifest rows of the domains in ids (dns_db_driver.h manifest_in()): the statement of manifest_page() with the ids instead of the page; the view rows are bounded per domain
+ * the same way (review D-3), and only those of the ids are numbered. */
+static int pg_manifest_in(db_conn_t *c, const int64_t *ids, size_t n, db_manifest_cb cb, void *ud) {
+    if (!c->has_zone_state) return need_schema3(c, "manifest_in", "karidns_zone_state");
+    char arr[IDS_BUF];
+    if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
+    char sql[1000];
+    if (c->has_domain_views)
+        snprintf(sql, sizeof(sql),
+                 "SELECT d.id, d.name, d.type, s.generation, s.changed_at, v.view_name FROM domains d "
+                 "LEFT JOIN karidns_zone_state s ON s.domain_id = d.id "
+                 "LEFT JOIN (SELECT domain_id, view_name, row_number() OVER (PARTITION BY domain_id ORDER BY view_name COLLATE \"C\") AS rn FROM karidns_domain_views "
+                 "WHERE domain_id = ANY ($1::bigint[])) v ON v.domain_id = d.id AND v.rn <= %d "
+                 "WHERE d.id = ANY ($1::bigint[]) ORDER BY d.id, v.view_name COLLATE \"C\"",
+                 DB_MANIFEST_MAX_VIEWS + 1);
+    else
+        snprintf(sql, sizeof(sql),
+                 "SELECT d.id, d.name, d.type, s.generation, s.changed_at, NULL::text FROM domains d LEFT JOIN karidns_zone_state s ON s.domain_id = d.id "
+                 "WHERE d.id = ANY ($1::bigint[]) ORDER BY d.id");
+    const char *pv[1] = { arr };
+    PGresult *r = NULL;
+    int ret = rs_exec(c, RS_MANIFEST_IN, sql, 1, pv, &r, "manifest_in");
+    if (ret != 0) return ret;
+    int64_t last = 0;
+    unsigned nrows = 0;
+    ret = mg_rows(c, r, cb, ud, &last, &nrows);
+    PQclear(r);
+    return ret;
+}
+
+/* the rows of a manifest result (one per domain and view, ordered by domain) to cb, one db_manifest_row_t per domain.  *last_id and *nrows count the rows delivered. */
+static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows) {
+    int ret = 0;
     db_mgroup_t *g = &c->mg;
     g->open = false;
     for (int i = 0; i < PQntuples(r) && ret == 0; i++) {
@@ -1607,7 +1727,6 @@ static int pg_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_m
         if (cb(ud, &g->row) != 0) ret = DB_STOPPED;
     }
     g->open = false;
-    PQclear(r);
     return ret;
 }
 
@@ -2609,6 +2728,7 @@ const db_driver_t db_driver_postgresql = {
     .schema_findings = pg_schema_findings,      /* B12 */
     .find_zone = pg_find_zone,                  /* B13 */
     .find_zones_in = pg_find_zones_in,          /* 0.7: the lookup of a name */
+    .find_zones_nocase_in = pg_find_zones_nocase_in, .scan_apex_in = pg_scan_apex_in, .manifest_in = pg_manifest_in,      /* 0.7: fetch and lookup batches */
     .scan_records_in = pg_scan_records_in, .scan_metadata_in = pg_scan_metadata_in, .scan_ext_in = pg_scan_ext_in, .zones_with_keys_in = pg_zones_with_keys_in,      /* B13b */
     .scan_apex = pg_scan_apex,                  /* D1a step 6 */
     .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer at a start */
