@@ -20,7 +20,7 @@
 # store.checkpoint.slow_bytes do not grow; queries that park for zones the fill has not reached raise store.ingest.fill_throttled_ms; store.attach.fg_drift stays 0.
 # Phase 3, a flood of queries stalls the fill (loader-threads 1) while bodies of the fill expire (KARIDNS_TEST_FETCH_TIMEOUT_MS=1500): a stall of the queries'
 # (store.ingest.fill_stalled_windows), not a failure.  Phase 4, the fill's reads fail (the test loader's KARIDNS_TEST_FILL_FAIL=1): store.ingest.fill_failed_windows, not a stall.
-# Phase 7 (flake 103), phase 1's loads for FFL_STALL_S s of a loader-threads 4 fill while every mincore(2) of the server is held 1.5 s every 4 s (KARIDNS_TEST_MINCORE_STALL_MS): the
+# Phase 7 (flake 103), phase 1's loads for FFL_STALL_S s of a loader-threads 1 fill while every mincore(2) of the server is held 1.5 s every 4 s (KARIDNS_TEST_MINCORE_STALL_MS): the
 # workers read the residency table and never wait for it: nothing lost, nothing late.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./dnsqps, ./karictl, the server and the loader with the test switches (./karidns and ./karidns-dbloader of `make coverage`,
 # else ./karidns-evict and ./karidns-dbloader-evict: make evict karidns-dbloader-evict).  SKIP without them.
@@ -387,7 +387,7 @@ p7_after() {
     [ "$(sf store.cold_page.mincore_slow_100ms)" -gt 0 ] 2>/dev/null && pass "$lab: mincore calls were held ($(sf store.cold_page.mincore_slow_100ms) over 100 ms, the longest $(sf store.cold_page.mincore_max_us) us)" || fail "$lab: no mincore call was held (the injection did not happen: mincore_slow_100ms=$(sf store.cold_page.mincore_slow_100ms))"
 }
 FR_AFTER=p7_after
-fill_run 4 "mincore held" "${FFL_STALL_S:-30}" "KARIDNS_TEST_MINCORE_STALL_MS=1500 KARIDNS_TEST_MINCORE_STALL_EVERY_MS=4000"
+fill_run 1 "mincore held" "${FFL_STALL_S:-30}" "KARIDNS_TEST_MINCORE_STALL_MS=1500 KARIDNS_TEST_MINCORE_STALL_EVERY_MS=4000"
 FR_AFTER=""
 ;; esac
 
