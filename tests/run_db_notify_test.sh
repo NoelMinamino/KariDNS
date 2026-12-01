@@ -10,6 +10,11 @@
 #     address of a host inside the zone (the glue of the apex); another zone is not notified; the zones stay out of memory
 #   - a zone in memory is notified as before (the NS host inside the zone)
 #   - notify explicit: only the also-notify list (ALSO-NOTIFY of the zone) is notified, not the NS hosts; notify no: nobody
+#   - notify no -> yes by `karictl reconfig` while c1.test has a new serial that was not reloaded: the walk after the reload fetches the summaries (mode 1); that of
+#     c1.test carries the new serial and the addresses of the NS hosts outside the zone (tag 22; before 0.7 it did not), and its NOTIFY reaches ns1.prov.test and ns2.prov.test
+#   - `karictl notify` of a zone out of memory sends from its apex (before 0.7: "ERROR ... hidden by another zone" and nothing sent); a zone with no apex (nine NS names) is read
+#     first; with karidns-evict: a zone in memory whose NS host ns2.prov.test is in prov.test (out of memory, and not an NS host of prov.test, so not in its apex glue) has prov.test
+#     read for the address, and a zone taken out of memory (its apex made from its image, which has no address of a host outside the zone) does the same for `karictl notify`
 # With the zone store (DB_STORE=on, run_db_notify_store_test.sh) the zones are stored and not in memory after a restart on the store; a changed zone is read when `karictl reload <zone>` asks (the
 # new body is installed and the NOTIFY is sent from the zone in memory), the address of an NS host that is in another stored zone comes from that zone, which is attached for the NOTIFY (there is no
 # apex block and no address list of the loader), so those zones are in memory afterwards.  The NOTIFYs that are sent, and to whom, are the same in both modes.
@@ -83,7 +88,7 @@ sqlite3 "$T/db/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
 # c1, c2: customers whose NS hosts are in prov.test; prov.test: the provider; inz: a host inside the zone; res: the zone that a query loads (its host inside the zone);
 # res2: loaded by a query as well, its NS host is in prov.test (out of memory); also: ALSO-NOTIFY
 sqlite3 "$T/db/z.db" <<SQL
-INSERT INTO domains (name, type) VALUES ('c1.test', 'NATIVE'), ('c2.test', 'NATIVE'), ('prov.test', 'NATIVE'), ('inz.test', 'NATIVE'), ('res.test', 'NATIVE'), ('res2.test', 'NATIVE'), ('also.test', 'NATIVE');
+INSERT INTO domains (name, type) VALUES ('c1.test', 'NATIVE'), ('c2.test', 'NATIVE'), ('prov.test', 'NATIVE'), ('inz.test', 'NATIVE'), ('res.test', 'NATIVE'), ('res2.test', 'NATIVE'), ('also.test', 'NATIVE'), ('many.test', 'NATIVE');
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled)
   SELECT id, name, 'SOA', 'ns0.' || name || ' host.' || name || ' 1 3600 600 86400 300', 900, 0, 0 FROM domains;
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'ns1.prov.test', 3600, 0, 0 FROM domains WHERE name IN ('c1.test', 'c2.test', 'also.test', 'res2.test');
@@ -97,6 +102,9 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'ns1.res.test', 'A', '127.0.0.5', 600, 0, 0 FROM domains WHERE name = 'res.test';
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'www.' || name, 'A', '192.0.2.80', 300, 0, 0 FROM domains;
 INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALSO-NOTIFY', '127.0.0.6:$PORT' FROM domains WHERE name = 'also.test';
+-- many.test: nine NS names (more than an apex holds, ZDIR_APEX_NS_MAX 8): no apex while it is out of memory; every name server has the address 127.0.0.4
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT d.id, d.name, 'NS', 'ns' || n.i || '.many.test', 3600, 0, 0 FROM domains d, (SELECT 1 AS i UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) n WHERE d.name = 'many.test';
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT d.id, 'ns' || n.i || '.many.test', 'A', '127.0.0.4', 600, 0, 0 FROM domains d, (SELECT 1 AS i UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) n WHERE d.name = 'many.test';
 SQL
 chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
 install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
@@ -248,6 +256,96 @@ bump also.test 3
 bump inz.test 3
 sleep 5
 all_empty && pass "nothing is sent" || { fail "NOTIFY with notify no"; cat "$T"/l[2-6]; }
+
+echo "== notify no -> yes by reconfig: the apex comes from the summary of a fetch (mode 1), with the addresses of the NS hosts outside the zone"
+# notify no: the zones out of memory keep no apex.  c1.test changes in the database and nobody reloads it (no auto-reload): the directory still has serial 4.  After the
+# reconfig the Backend asks the loader for the summary of each zone out of memory (the walk); that of c1.test has serial 5, so the Backend notifies from it (RFC 1996
+# 3.2).  Until 0.7 the summary of a fetch carried tags 15..21 but not 22: c1.test had no address for ns1.prov.test / ns2.prov.test (prov.test is out of memory too) and
+# the NOTIFY reached nobody, and the batch of serial 5 that came later notified nobody either (the serial was not new any more).
+# With the store the zones are stored and keep no apex block, and the store learns of the change from a reload only: there is nothing to check.
+if [ "$STORE" = on ]; then
+    pass "(the zone store: no summary of a fetch, no apex walk for stored zones)"
+else
+    ensure_aliases
+    sqlite3 "$T/db/z.db" "UPDATE records SET content = 'ns0.c1.test host.c1.test 5 3600 600 86400 300' WHERE type = 'SOA' AND name = 'c1.test'"
+    W0=$($KCTL dbstatus 2>/dev/null | grep "^apex:" | sed -n 's/.*walks=\([0-9]*\).*/\1/p')
+    conf yes
+    $KCTL reconfig > /dev/null 2>&1
+    i=0
+    while [ $i -lt 300 ]; do
+        A=$($KCTL dbstatus 2>/dev/null | grep "^apex:")
+        AS=$(echo "$A" | sed -n 's/.*asked=\([0-9]*\).*/\1/p'); AN=$(echo "$A" | sed -n 's/.*answered=\([0-9]*\).*/\1/p'); AW=$(echo "$A" | sed -n 's/.*walking=\([0-9]*\).*/\1/p')
+        AK=$(echo "$A" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'); AQ=$(echo "$A" | sed -n 's/.*queued=\([0-9]*\).*/\1/p')
+        [ "${AK:-0}" -gt "${W0:-0}" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && break
+        sleep 0.1; i=$((i + 1))
+    done
+    [ "${AK:-0}" -gt "${W0:-0}" ] && [ "${AS:-0}" -gt 0 ] && [ "$AS" = "$AN" ] && pass "the walk after the reconfig asked for the summaries and got them ($A)" || fail "the walk: $A"
+    if wait_got 2 c1.test 10 && wait_got 3 c1.test 10; then
+        pass "c1.test (serial 5 in the summary of a fetch): NOTIFY to ns1.prov.test (127.0.0.2) and ns2.prov.test (127.0.0.3), the addresses of tag 22"
+    else fail "c1.test: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test) (the summary of a fetch without its NOTIFY addresses)"; fi
+    oom c1.test && oom prov.test && pass "c1.test and prov.test are still out of memory" || fail "c1.test / prov.test were read"
+fi
+grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
+stop_srv
+: > "$T/l2"; : > "$T/l3"; : > "$T/l4"; : > "$T/l5"; : > "$T/l6"
+
+echo "== karictl notify of a zone out of memory; a zone taken out of memory (its apex made from its image)"
+# the test hook (karictl evict) is in karidns-evict; this phase runs that build when the server of the run is another one
+has_hook() { [ -x "$1" ] && grep -q 'no such zone in memory' "$1" 2>/dev/null; }
+HOOKBIN=""
+if has_hook "$KARIDNS"; then HOOKBIN=$KARIDNS; elif has_hook ./karidns-evict; then HOOKBIN=./karidns-evict; fi
+conf yes
+KARIDNS_RUN=$KARIDNS
+[ -n "$HOOKBIN" ] && KARIDNS=$HOOKBIN
+start_srv
+KARIDNS=$KARIDNS_RUN
+ensure_aliases
+# c2.test is out of memory (a summary, or a record of the store): `karictl notify` sends its NOTIFY (until 0.7 it answered "ERROR zone is not served from the database (hidden by
+# another zone of the same name)" without the store and sent nothing)
+OUT=$($KCTL notify c2.test 2>&1); RC=$?
+[ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^OK' && pass "karictl notify of c2.test (out of memory) is accepted: $OUT" || fail "karictl notify c2.test: rc $RC '$OUT'"
+wait_got 2 c2.test 10 && pass "c2.test: NOTIFY to ns1.prov.test (127.0.0.2)" || fail "c2.test: 127.0.0.2 got $(got 2 c2.test)"
+if [ "$STORE" != on ]; then
+    oom c2.test && pass "c2.test is still out of memory (the NOTIFY came from its apex)" || fail "c2.test was read for the NOTIFY"
+fi
+# many.test has nine NS names: no apex describes it while it is out of memory, so its name servers are not known without its data; it is read (as a query reads it) and the NOTIFY
+# is sent from it (until 0.7 nothing but the also-notify list was sent for such a zone)
+OUT=$($KCTL notify many.test 2>&1); RC=$?
+[ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^OK' && pass "karictl notify of many.test (out of memory, no apex) is accepted: $OUT" || fail "karictl notify many.test: rc $RC '$OUT'"
+wait_got 4 many.test 10 && pass "many.test: NOTIFY to its name servers (127.0.0.4), once it was read" || fail "many.test: 127.0.0.4 got $(got 4 many.test)"
+OUT=$($KCTL notify nothere.test 2>&1); RC=$?
+[ $RC -eq 3 ] && printf '%s\n' "$OUT" | grep -q '^ERROR zone not found' && pass "karictl notify of a zone nobody has: $OUT" || fail "karictl notify nothere.test: rc $RC '$OUT'"
+if [ "$STORE" = on ]; then
+    pass "(the zone store: a zone that leaves memory keeps no apex; run_db_notify_store_test.sh covers the attach)"
+elif [ -z "$HOOKBIN" ]; then
+    echo "  [SKIP] the evicted zone: needs karidns-evict (make karidns-evict) for karictl evict"
+else
+    # c1.test comes into memory (a query), changes there, and is taken out again: its apex is made from the image, which has no address of ns1.prov.test / ns2.prov.test
+    # (they live in prov.test, out of memory).  A NOTIFY made from that apex must still reach both name servers.
+    [ "$(q www.c1.test)" = "192.0.2.80" ] && ! oom c1.test && pass "a query loads c1.test" || fail "c1.test was not loaded"
+    bump c1.test 6
+    if wait_got 2 c1.test 10 && wait_got 3 c1.test 10; then pass "c1.test (in memory, serial 6): NOTIFY to ns1.prov.test and ns2.prov.test"
+    else fail "c1.test in memory: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test)"; fi
+    # (prov.test was read for the address of ns2.prov.test, which is not an NS host of prov.test and so not in the glue of its apex; it is taken out again)
+    ! oom prov.test && pass "prov.test was read for the address of ns2.prov.test" || fail "prov.test is not in memory"
+    for z in c1.test prov.test; do
+        i=0; while [ $i -lt 50 ] && ! $KCTL evict $z. 2>&1 | grep -q '^OK'; do sleep 0.1; i=$((i + 1)); done
+    done
+    oom c1.test && oom prov.test && pass "karictl evict took c1.test and prov.test out of memory" || fail "c1.test or prov.test is still in memory"
+    sleep 1
+    : > "$T/l2"; : > "$T/l3"
+    OUT=$($KCTL notify c1.test 2>&1); RC=$?
+    [ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^OK' && pass "karictl notify of the evicted c1.test: $OUT" || fail "karictl notify c1.test: rc $RC '$OUT'"
+    if wait_got 2 c1.test 10 && wait_got 3 c1.test 10; then pass "c1.test (evicted, apex from its image): NOTIFY to ns1.prov.test (the glue of the apex of prov.test) and ns2.prov.test (prov.test is read for it)"
+    else fail "c1.test evicted: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test)"; fi
+    oom c1.test && pass "c1.test is still out of memory (its NOTIFY came from its apex)" || fail "c1.test was read for its NOTIFY"
+    sleep 1
+    [ "$(got 2 c1.test)" -eq 1 ] && [ "$(got 3 c1.test)" -eq 1 ] && pass "one NOTIFY each (the look after the wait does not send to ns1.prov.test again)" || fail "c1.test: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test) NOTIFY messages (one each expected)"
+    : > "$T/l2"; : > "$T/l3"
+    bump c1.test 7
+    if wait_got 2 c1.test 10 && wait_got 3 c1.test 10; then pass "c1.test (evicted, changed to serial 7): NOTIFY to ns1.prov.test and ns2.prov.test"
+    else fail "c1.test evicted and changed: 127.0.0.2 got $(got 2 c1.test), 127.0.0.3 got $(got 3 c1.test)"; fi
+fi
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
 stop_srv
 

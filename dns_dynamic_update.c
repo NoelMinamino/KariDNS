@@ -1010,12 +1010,39 @@ static bool notify_add_sibling_apex(const zdir_elem_t *pel, const char *name, no
   return found;
 }
 
+/* The NS host `name` is in the zone sz of the view, which one lookup found with no data in memory.  The address is taken from the glue of that zone's apex
+ * (notify_add_sibling_apex()) when it is there; else the zone is asked for in the background, as a query asks for a sibling whose glue it needs (D1a step 8; an attach
+ * for a zone of the store with an image, a fetch otherwise), and true says that the caller's NOTIFY waits for it and is made again a little later (notify_wait_add()):
+ * this thread, with a read section open, must not read or attach it itself (an attach retires what it replaces and may wait for the readers' grace period, this
+ * thread among them), and a NOTIFY that did not wait was sent without the address and never again (0.7: the address of a host that is not an NS host of its own zone
+ * was missed this way, unless the loader's addresses of the summary had it).  A zone that is on its way (LOADING) or whose store cell is being written (busy) is
+ * waited for with no request; one whose read failed (ERROR), the caller's own zone (self) and no zone at all are not.  The control thread, read section held. */
+static bool notify_sibling_out(const view_snapshot_t *view, const zref_t *sz, const zdir_elem_t *self, const char *name, notify_dest_t *targets, int *count, int max,
+                               const tsig_key_t *tkey, uint16_t port) {
+  if (sz->entry || !zref_present(sz) || (sz->el && sz->el == self)) return false;
+  if (sz->el && notify_add_sibling_apex(sz->el, name, targets, count, max, tkey, port)) return false;
+  if (sz->busy) return true;
+  const uint8_t st = zref_state(sz);
+  if (st == ZDIR_ST_ERROR) return false;
+  if (st == ZDIR_ST_ABSENT) {
+    const char *hv = sz->hview ? sz->hview : view->name;
+    if (!sz->el && sz->zstate == ZREF_ST_ABSENT) {
+      if (g_query_bg_attach) g_query_bg_attach(hv, zref_name(sz));
+    } else if (g_query_bg_fetch) {
+      g_query_bg_fetch(hv, zref_name(sz));
+    }
+  }
+  return true;
+}
+
 /* D1a step 7 (design 7): the NS hosts of a zone whose data is out of memory, from the apex block of its summary (zdir_apex_t), in the order send_notify_to_all() looks
  * for the addresses of a host of the zone in memory: the glue of the apex (hosts inside the zone), the address in a zone of the view that is in memory (a sibling),
- * and then the addresses the loader found in the database by name (hosts outside the zone, in a zone that may be out of memory too).  The apex must describe the
- * version the directory has (a block of another version is not used: its NS set may be another). */
+ * and then the addresses the loader found in the database by name (hosts outside the zone, in a zone that may be out of memory too).  An apex made from the image of
+ * the zone when it left memory has no addresses of the loader: a host outside the zone is then looked for in the zone of the view that holds it, as for a zone in
+ * memory (notify_sibling_out(); *wait: the NOTIFY waits for that zone).  The apex must describe the version the directory has (a block of another version is not used:
+ * its NS set may be another). */
 static void notify_apex_targets(const zdir_elem_t *el, const zdir_apex_t *ap, view_snapshot_t *view, bool notify_to_soa, const tsig_key_t *key, uint16_t ns_port,
-                                notify_dest_t *targets, int *count, int max) {
+                                notify_dest_t *targets, int *count, int max, bool *wait) {
   if (ap->serial != zdir_serial(el) || ap->n_ns == 0) return;
   char mname[DNS_NAME_TEXT_SIZE];
   size_t next;
@@ -1043,7 +1070,9 @@ static void notify_apex_targets(const zdir_elem_t *el, const zdir_apex_t *ap, vi
       g += 6 + al;
     }
     if (found) continue;
-    zone_db_entry_t *sib = view ? find_zone_in_view(view, tg) : NULL;      /* B. a sibling zone that is in memory */
+    zref_t sz;                                                 /* B. a sibling zone that is in memory (one lookup: it may come into memory or leave it at any moment) */
+    zref_clear(&sz);
+    zone_db_entry_t *sib = view ? find_zone_for_query_zref(view, tg, 0, &sz) : NULL;
     if (sib) {
       zone_version_t *sa = atomic_load_explicit(&sib->rcu.active, memory_order_acquire);
       if (sa && sa->image && notify_add_glue(sa->image, tg, targets, count, max, key, ns_port)) continue;
@@ -1051,10 +1080,14 @@ static void notify_apex_targets(const zdir_elem_t *el, const zdir_apex_t *ap, vi
     for (size_t g = 0; g + 2 <= ap->naddr_len;) {              /* C. the loader's addresses: records of ns index u8 | type u8 | address */
       size_t al = na[g + 1] == 1 ? 4 : 16;
       if (g + 2 + al > ap->naddr_len) break;
-      if (na[g] == k && inet_ntop(na[g + 1] == 1 ? AF_INET : AF_INET6, na + g + 2, ip, sizeof(ip)))
+      if (na[g] == k && inet_ntop(na[g + 1] == 1 ? AF_INET : AF_INET6, na + g + 2, ip, sizeof(ip))) {
         notify_add_target(targets, count, max, na[g + 1] == 1 ? AF_INET : AF_INET6, ip, ns_port, key, NULL);
+        found = true;
+      }
       g += 2 + al;
     }
+    /* D. an apex made from the image: the zone that holds the host, which is out of memory (its apex glue, else it is read and the NOTIFY waits) */
+    if (!found && !sib && ap->from_image && view && notify_sibling_out(view, &sz, el, tg, targets, count, max, key, ns_port)) *wait = true;
   }
 }
 
@@ -1260,7 +1293,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
 
   notify_dest_t targets[64];
   int ntargets = 0;
-  bool sib_wait = false;      /* a name server's address is in a zone of the store that is not in memory yet */
+  bool sib_wait = false;      /* a name server's address is in a zone that is not in memory yet (or the NS hosts are not known without this zone): the NOTIFY waits for it */
   g_notify_dropped = false;
 
   // 1. also-notify servers: the zone's list, else its view's, else options' (BIND 9.20 ARM).  An address with its own `key` is signed
@@ -1302,21 +1335,8 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
       zref_t sib_z;                                        /* (one lookup decides: the data of the zone may come into memory or leave it at any moment) */
       zref_clear(&sib_z);
       zone_db_entry_t *sib_entry = view ? find_zone_for_query_zref(view, ns_target, 0, &sib_z) : NULL;
-      if (!sib_entry) {                                    /* (a zone of the view that is out of memory: the glue of its apex, D1a step 7) */
-        if (entry && sib_z.el) {
-          (void)notify_add_sibling_apex(sib_z.el, ns_target, targets, &ntargets, 64, key, ns_port);
-        } else if (view && !sib_z.el && sib_z.zid != ZREF_NOZID) {
-          /* 0.7 S3: a zone of the store that is not in memory holds the address of this name server.  It is asked for in the background (an attach for a zone with an image, a fetch for one without)
-           * and this NOTIFY waits for it and is made again a little later (notify_wait_add() below): this thread, with a read section open, must not attach it itself (the attach retires what it
-           * replaces and may wait for the readers' grace period, this thread among them), and a NOTIFY that did not wait was sent without the address and never again.  A cell that is being written
-           * (busy) is "not known now": the same wait, no request. */
-          const char *hv = sib_z.hview ? sib_z.hview : view->name;
-          if (!sib_z.busy && sib_z.zstate == ZREF_ST_ABSENT && g_query_bg_attach) g_query_bg_attach(hv, zref_name(&sib_z));
-          else if (!sib_z.busy && sib_z.zstate == ZREF_ST_KNOWN && g_query_bg_fetch) g_query_bg_fetch(hv, zref_name(&sib_z));
-          sib_wait = true;
-        } else if (view && sib_z.busy) {
-          sib_wait = true;
-        }
+      if (!sib_entry) {                                    /* (a zone of the view that is out of memory: the glue of its apex, else it is read and the NOTIFY waits for it) */
+        if (view && notify_sibling_out(view, &sib_z, NULL, ns_target, targets, &ntargets, 64, key, ns_port)) sib_wait = true;
         continue;
       }
       if (sib_entry == entry) continue;
@@ -1327,7 +1347,15 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   }
   if (!entry && mode != NOTIFY_MODE_EXPLICIT) {
     const zdir_apex_t *ap = atomic_load_explicit(&((zdir_elem_t *)el)->apex, memory_order_acquire);
-    if (ap) notify_apex_targets(el, ap, view, eff.notify_to_soa, key, ns_port, targets, &ntargets, 64);
+    if (ap && ap->serial == zdir_serial(el)) {
+      notify_apex_targets(el, ap, view, eff.notify_to_soa, key, ns_port, targets, &ntargets, 64, &sib_wait);
+    } else {
+      /* no apex of this version (the loader could not give one, the image could not be described by one): the NS hosts are not known without the zone.  It is read as a
+       * query reads it, and the NOTIFY waits for it (the next look finds it in memory and sends from it); the also-notify list goes now */
+      const uint8_t st = atomic_load_explicit(&((zdir_elem_t *)el)->state, memory_order_acquire);
+      if (st == ZDIR_ST_ABSENT && g_query_bg_fetch) g_query_bg_fetch(wview, el->name);
+      if (st != ZDIR_ST_ERROR) sib_wait = true;
+    }
   }
 
   /* An address that is in a zone that is on its way into memory is not known yet: the NOTIFY goes now to the addresses that are, and again a little later (the control thread's wait table, notify_wait_pop()) to the
@@ -1405,11 +1433,11 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
 
   if (sib_wait) {
     if (wi >= 0 && nwait_resched(wi)) {
-      logev_post(LOGC_NOTIFY, 2, NULL, 0, "[Notify] zone '%s' (view '%s'): %d NOTIFY(s) sent now, %d earlier in this round; the others wait for a zone of the store that holds the address of a name server (look %d of %d)", domain, wview,
+      logev_post(LOGC_NOTIFY, 2, NULL, 0, "[Notify] zone '%s' (view '%s'): %d NOTIFY(s) sent now, %d earlier in this round; the others wait for a zone that holds the address of a name server (look %d of %d)", domain, wview,
                  nsent, ndup, (int)g_nwait[wi].tries, NOTIFY_WAIT_TRIES);
     } else {
       /* the tries are used up (nwait_resched() ended the entry), or the table of waits is full: what was known has been sent; the name servers in the zone that did not come into memory get none */
-      syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): a zone of the store that holds the address of a name server could not be brought into memory%s; that name server gets no NOTIFY "
+      syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): a zone that holds the address of a name server (or the NS hosts of this one) could not be brought into memory%s; that name server gets no NOTIFY "
                           "(it finds the change at its next refresh)", domain, wview, wi >= 0 ? " in time" : " (no room in the table of waiting NOTIFYs)");
     }
   } else if (wi >= 0) {

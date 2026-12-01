@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-01" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -567,8 +567,10 @@ refused (RFC 8945 section 5.3.1: a primary signs at least every 100th message),
 and so is an IXFR whose difference sequences do not start from the secondary's
 serial and chain to the current one (RFC 1995 section 4; karidns then asks for
 an AXFR), and a transfer that carries a record of another class than IN (RFC
-5936 section 2.2.1). A zone may carry at most 4096 Extended AXFR
-\fBLOC_TAGDEF\fR and 4096 \fBECS_TAGDEF\fR records and 65536 CIDRs in them.
+5936 section 2.2.1), or an Extended AXFR \fBTINYDNS_WRAP\fR (65406) record that
+is cut, longer than its header says, or whose RR does not parse (0.7; before,
+such an RR was stored with no RDATA). A zone may carry at most 4096 Extended
+AXFR \fBLOC_TAGDEF\fR and 4096 \fBECS_TAGDEF\fR records and 65536 CIDRs in them.
 .TP 8
 \fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
 \fIDefault:\fR none
@@ -5307,19 +5309,21 @@ parallel (one \fBIN\fR list per table; with 32 bodies spread over the loader's
 workers it read about 2 zones a statement, and PostgreSQL took five times as
 long as SQLite3 for the same 10M zones; measured on a 4-core host with
 \fBloader\-threads 8\fR, 10M zones: PostgreSQL 2556 s before, see the pull
-request for the figures now), and its old share, a quarter of
-\fBfetch\-concurrency\fR (at least one, at most 32), while a request of a query
-waits for a place: the fill makes no new request then, so a flood of queries
-does not stop the fill (the zones the queries ask for then come out of the
-fill's sequential reads, which are much cheaper than reading a zone by name) and
-the fill does not stop the queries. \fBWhat bounds the load of the database
-during a fill is \fBloader\-threads\fB\fR: the loader's workers read (each one
-statement at a time); the requests in flight only wait in the loader's queue
-(1280 requests; more are answered "busy"). The loader takes every request of a
-query (or of the warm-up) before one of the fill, however long that one waited
-(a query whose zone is on its way as a body of the fill does not wait for it:
-the Backend asks for the zone itself, and the second body is dropped as
-unchanged); a flood of queries can stall the fill, which is counted
+request for the figures now), and while requests of queries wait (for a place,
+or for an attach) it falls with their number P, to the maximum times 4 / (4 + P)
+(one waiting request: 204 of 256; four: 128), never below its old share, a
+quarter of \fBfetch\-concurrency\fR (at least one, at most 32): the fill makes
+no new request above it then, so a flood of queries does not stop the fill (the
+zones the queries ask for then come out of the fill's sequential reads, which
+are much cheaper than reading a zone by name) and the fill does not stop the
+queries. \fBWhat bounds the load of the database during a fill is
+\fBloader\-threads\fB\fR: the loader's workers read (each one statement at a
+time); the requests in flight only wait in the loader's queue (1280 requests;
+more are answered "busy"). The loader takes every request of a query (or of the
+warm-up) before one of the fill, however long that one waited (a query whose
+zone is on its way as a body of the fill does not wait for it: the Backend asks
+for the zone itself, and the second body is dropped as unchanged); a flood of
+queries can stall the fill, which is counted
 (\fBstore.ingest.fill_stalled_windows\fR) and said once a minute (\fB[DB] the
 fill of the store made no progress in the last 60 s ...\fR, WARNING), and the
 fill goes on by itself when the queries leave the loader room (a NOTICE says
@@ -5327,89 +5331,98 @@ so); a window without progress in which reads of the database failed is counted
 and said apart (\fBstore.ingest.fill_failed_windows\fR, "reads of the database
 failed"); bodies the loader answered busy or did not answer in time
 (\fBstore.ingest.fetch_timeouts\fR) leave it a stall of the queries. While the
-workers' attach rings hold 32 requests or more (the store threads are behind
-with the attaches of queries) the fill is held to its old share as while queries
-wait (\fBstore.ingest.fill_throttled\fR). The loader reads up to 16 requests of
-queries together (up to 64 while more than 16 of them queue) and up to 128 of
-the fill, and leaves one worker to the queries: \fBloader\-threads\fR - 1
-workers read the fill and the last one only the queries, the warm-up and the
-lookups; with \fBloader\-threads 1\fR (a small server) the one worker does both,
-and a batch of the fill is 128 zones only while no query came in the last
-second. A zone that a query waits for is not read again by the fill (the query's
-read brings it). The loader says how it read in one line a minute while it
-reads, and once when it stops (\fBfetch reads in 60 s: queries 120 reads 130
-zones, fill 400 reads 51200 zones (128.0 zones a read)\fR, LOG_INFO). The ingest
-thread waits for the store's journal at 4 times its limit (the disk is behind
-the fill's writes) in slices of 5 ms and makes the requests of queries between
-them, so a lookup or a fetch of a query never waits for a checkpoint
-(\fBstore.ingest.journal_wait_slices\fR counts the slices). \fBkarictl
-dbstatus\fR shows the share of the ingest thread the bodies of the fill took
-(\fBfill_busy=P%\fR in the \fBfetchq:\fR line, next to \fBingest_busy\fR). A
-name that no stored zone covers is the one thing the store cannot answer by
-itself: until the first pass has listed a zone (about a second at 100,000 zones,
-about a minute at ten million) the store does not know it.  So that such a query
-is not refused for a zone that is in the database, it is \fIlooked up\fR: the
-worker parks the query and asks the loader, on the fetch stream (which a pass on
-the first stream does not hold up), which zone of the view encloses the name
-(the name and its parent names, never the root; the longest one that the view
-serves and that is a primary zone); the loader finds it with one statement and
-answers, the Backend records the zone as a manifest entry would (a known zone,
-whose body is read as for any zone the fill has not brought yet), and the query
-is answered from it.  A name that no zone has is REFUSED, as for any name the
-server does not serve (also when the loader has no lookup); when the loader does
-not answer within \fBpark\-timeout\fR the query is dropped, and so is a query
-whose lookup failed (see below).  A loader that is away for a while (it was
-restarted, its stream broke) does not turn this into REFUSED: while the pass of
-the view is pending the lookup waits in the Backend's queue for the loader and
-is dropped when \fBpark\-timeout\fR is up; REFUSED is for a loader that has no
-lookup (its HELLO says so), a view that takes no database zones, and a pass that
-has ended.  The same holds for the moment after a start, before the first loader
-has said its HELLO: the Backend expects a loader that looks names up (the one of
-the package), so a query that comes in that moment waits for it as well (until
-then such queries were REFUSED for about the first second of a first start); a
-loader whose HELLO says it has no lookup ends the wait, and the queries are
-REFUSED as before.  A loader that answers "busy" is overload, and the queries
-are dropped, not answered SERVFAIL.  This is done only for a QUERY of the class
-IN, only while the first pass of that view has not ended and the loader offers
-it (after the pass an unknown name is REFUSED at once, with no round trip, so
-that random names never reach the database), once per query (a query that comes
-back with the answer of the lookup, or after its time was up, is not parked
-again; one that is woken without the answer, by the wake of every query after a
-wake ring that overflowed, is parked again for the lookup until its first
-deadline, so that a zone that exists is not refused for a lost wake-up).  A
-lookup is a fetch of the class of the queries' fetches: it takes a place of
-\fBfetch\-concurrency\fR like the fetch of a zone and waits for one in a queue
-of its own (until \fBpark\-timeout\fR) when there is none, so a query is not
-REFUSED for the lack of a place (the fixed window of 32 lookups of the first 0.7
-builds is gone): when the worker cannot make the request now, because its ring
-to the ingest thread is full, the query stays parked as pending and the worker
-asks again (\fBtake_fail\fR), as for the fetch of a zone.  What is bounded: the
-queries that wait for a lookup may take three quarters of a worker's park table
-(a query that finds no room is \fBdropped\fR and counted,
-\fBstore.lookup.drop.room\fR: nothing is answered, so a flood of names that no
-zone has cannot fill the table that the queries for zones need), the lookups out
-take three quarters of the places at most (the fetches of zones keep the rest,
-and a lookup that is answered "none" gives its place back at once), the queue of
-16,384 (a lookup that finds it full is dropped and counted as \fBshed\fR, and
-its queries as \fBstore.lookup.drop.queue\fR), and every wait by
-\fBpark\-timeout\fR (a query whose lookup was not answered in time is dropped,
-\fBstore.lookup.drop.timeout\fR; so is one whose lookup waited in the queue
-until its time was up, \fBexpired\fR). A name whose lookup was shed (the queue
-was full, it expired there, or the loader said it was busy) is \fBremembered\fR
-for \fBpark\-timeout\fR, in a table of 262,144 slots (2 MB of address space,
-touched as names are remembered) that the ingest thread writes and every worker
-reads without a lock: a query for a remembered name is dropped by its worker at
-once and asks nothing (\fBstore.lookup.reask_suppressed\fR; it is a drop, like
-the others), because the request would be shed again while the ingest thread is
-behind and the asks only fill the rings.  The names are forgotten early when the
-ingest thread has caught up (its queue is empty and a place is free; at most
-eight times in a \fBpark\-timeout\fR, \fBstore.lookup.remember_releases\fR), so
-that they are asked again as soon as there is room; a name that finds its window
-of eight slots full takes the place of the
-oldest.  \fBstore.lookup.remembered\fR counts the names put in the table.  The
-ingest thread takes the requests out of the workers' rings by a time slice of
-about 1 ms for each pass (it was 64 requests, which a loop that passes a few
-hundred times a second cannot keep up with at 400,000 queries a second);
+store threads are behind with the attaches of queries (the oldest request of an
+attach ring has waited 300 ms, the same age at which a query for a name whose
+pages are not in memory is no longer handed to them), or while a checkpoint of
+the store runs and an attach waits, the fill is held to its old share
+(\fBstore.ingest.fill_throttled\fR); a backlog the store threads keep up with
+only lowers it along the same curve, and a checkpoint with no attach waiting
+does not hold it. Only the attaches that a query waits for count: the background
+attach of a CNAME or glue target that is not in memory
+(\fBstore.attach.bg_requests\fR) neither holds the fill nor slows a
+checkpoint. \fBkarictl store\fR shows what the ingest thread read last
+(\fBstore.ingest.fgp.*\fR). The loader reads up to 16 requests of queries
+together (up to 64 while more than 16 of them queue) and up to 128 of the fill,
+and leaves one worker to the queries: \fBloader\-threads\fR - 1 workers read the
+fill and the last one only the queries, the warm-up and the lookups; with
+\fBloader\-threads 1\fR (a small server) the one worker does both, and a batch
+of the fill falls from 128 zones with the number of requests of queries waiting
+(\fB128 * 4 / (4 + P)\fR, at least 16), which the server sends with every
+request to the loader. A zone that a query waits for is not read again by the
+fill (the query's read brings it). The loader says how it read in one line a
+minute while it reads, and once when it stops (\fBfetch reads in 60 s: queries
+120 reads 130 zones, fill 400 reads 51200 zones (128.0 zones a read)\fR,
+LOG_INFO). The ingest thread waits for the store's journal at 4 times its limit
+(the disk is behind the fill's writes) in slices of 5 ms and makes the requests
+of queries between them, so a lookup or a fetch of a query never waits for a
+checkpoint (\fBstore.ingest.journal_wait_slices\fR counts the
+slices). \fBkarictl dbstatus\fR shows the share of the ingest thread the bodies
+of the fill took (\fBfill_busy=P%\fR in the \fBfetchq:\fR line, next to
+\fBingest_busy\fR). A name that no stored zone covers is the one thing the store
+cannot answer by itself: until the first pass has listed a zone (about a second
+at 100,000 zones, about a minute at ten million) the store does not know it.  So
+that such a query is not refused for a zone that is in the database, it is
+\fIlooked up\fR: the worker parks the query and asks the loader, on the fetch
+stream (which a pass on the first stream does not hold up), which zone of the
+view encloses the name (the name and its parent names, never the root; the
+longest one that the view serves and that is a primary zone); the loader finds
+it with one statement and answers, the Backend records the zone as a manifest
+entry would (a known zone, whose body is read as for any zone the fill has not
+brought yet), and the query is answered from it.  A name that no zone has is
+REFUSED, as for any name the server does not serve (also when the loader has no
+lookup); when the loader does not answer within \fBpark\-timeout\fR the query is
+dropped, and so is a query whose lookup failed (see below).  A loader that is
+away for a while (it was restarted, its stream broke) does not turn this into
+REFUSED: while the pass of the view is pending the lookup waits in the Backend's
+queue for the loader and is dropped when \fBpark\-timeout\fR is up; REFUSED is
+for a loader that has no lookup (its HELLO says so), a view that takes no
+database zones, and a pass that has ended.  The same holds for the moment after
+a start, before the first loader has said its HELLO: the Backend expects a
+loader that looks names up (the one of the package), so a query that comes in
+that moment waits for it as well (until then such queries were REFUSED for about
+the first second of a first start); a loader whose HELLO says it has no lookup
+ends the wait, and the queries are REFUSED as before.  A loader that answers
+"busy" is overload, and the queries are dropped, not answered SERVFAIL.  This is
+done only for a QUERY of the class IN, only while the first pass of that view
+has not ended and the loader offers it (after the pass an unknown name is
+REFUSED at once, with no round trip, so that random names never reach the
+database), once per query (a query that comes back with the answer of the
+lookup, or after its time was up, is not parked again; one that is woken without
+the answer, by the wake of every query after a wake ring that overflowed, is
+parked again for the lookup until its first deadline, so that a zone that exists
+is not refused for a lost wake-up).  A lookup is a fetch of the class of the
+queries' fetches: it takes a place of \fBfetch\-concurrency\fR like the fetch of
+a zone and waits for one in a queue of its own (until \fBpark\-timeout\fR) when
+there is none, so a query is not REFUSED for the lack of a place (the fixed
+window of 32 lookups of the first 0.7 builds is gone): when the worker cannot
+make the request now, because its ring to the ingest thread is full, the query
+stays parked as pending and the worker asks again (\fBtake_fail\fR), as for the
+fetch of a zone.  What is bounded: the queries that wait for a lookup may take
+three quarters of a worker's park table (a query that finds no room is
+\fBdropped\fR and counted, \fBstore.lookup.drop.room\fR: nothing is answered, so
+a flood of names that no zone has cannot fill the table that the queries for
+zones need), the lookups out take three quarters of the places at most (the
+fetches of zones keep the rest, and a lookup that is answered "none" gives its
+place back at once), the queue of 16,384 (a lookup that finds it full is dropped
+and counted as \fBshed\fR, and its queries as \fBstore.lookup.drop.queue\fR),
+and every wait by \fBpark\-timeout\fR (a query whose lookup was not answered in
+time is dropped, \fBstore.lookup.drop.timeout\fR; so is one whose lookup waited
+in the queue until its time was up, \fBexpired\fR). A name whose lookup was shed
+(the queue was full, it expired there, or the loader said it was busy) is
+\fBremembered\fR for \fBpark\-timeout\fR, in a table of 262,144 slots (2 MB of
+address space, touched as names are remembered) that the ingest thread writes
+and every worker reads without a lock: a query for a remembered name is dropped
+by its worker at once and asks nothing (\fBstore.lookup.reask_suppressed\fR; it
+is a drop, like the others), because the request would be shed again while the
+ingest thread is behind and the asks only fill the rings.  The names are
+forgotten early when the ingest thread has caught up (its queue is empty and a
+place is free; at most eight times in a \fBpark\-timeout\fR,
+\fBstore.lookup.remember_releases\fR), so that they are asked again as soon as
+there is room; a name that finds its window of eight slots full takes the place
+of the oldest.  \fBstore.lookup.remembered\fR counts the names put in the
+table.  The ingest thread takes the requests out of the workers' rings by a time
+slice of about 1 ms for each pass (it was 64 requests, which a loop that passes
+a few hundred times a second cannot keep up with at 400,000 queries a second);
 \fBstore.lookup.drain.passes\fR, \fB.drain.cut\fR (passes that ended at the
 slice with work left), \fB.drain.pass_max\fR and \fB.drain.pass_max_us\fR (the
 most requests, and the longest time, of one pass since the start) show it.  What
@@ -5934,15 +5947,15 @@ line from \fB/etc/sysctl.conf\fR to keep it). \fBA first fill under queries
 (ZFS, 0.7).\fR The bulk checkpoints of a first fill write the tables (about
 500-670 MB at 10M zones) and sync them, and that sync waits for the transaction
 group that also writes the fill's segments: the reads of the attaches of queries
-queue behind it (measured on pc31, 10M zones under 2,500 cold queries a second:
-about five store threads at a time in \fBzfs_read\fR waiting for the disk during
-checkpoints of 24-31 s, and 40-96 % of the queries of those seconds
-lost). KariDNS does three things about it: in an unlogged fill the checkpoint
-thread syncs the segments each time 128 MiB more were written
+queue behind it (measured on the 8-CPU Xeon test server, 10M zones under 2,500
+cold queries a second: about five store threads at a time in \fBzfs_read\fR
+waiting for the disk during checkpoints of 24-31 s, and 40-96 % of the queries
+of those seconds lost). KariDNS does three things about it: in an unlogged fill
+the checkpoint thread syncs the segments each time 128 MiB more were written
 (\fBstore.bulk.presyncs\fR), so that a bulk checkpoint's own sync finds little
-left; while a checkpoint runs the fill is held to its old share, a quarter of
-\fBfetch\-concurrency\fR (1 to 32 bodies in flight, 4 with the defaults;
-\fBstore.ingest.fill_throttled\fR, and the time held
+left; while a checkpoint runs and an attach of a query waits the fill is held to
+its old share, a quarter of \fBfetch\-concurrency\fR (1 to 32 bodies in flight,
+4 with the defaults; \fBstore.ingest.fill_throttled\fR, and the time held
 \fBstore.ingest.fill_throttled_ms\fR), and while the attach rings hold requests
 a bulk checkpoint writes its tables at 32 MiB/s instead of 256
 (\fBstore.checkpoint.slow_bytes\fR, \fB.slow_paced_us\fR; the checkpoint takes
@@ -6441,14 +6454,23 @@ zone that is new to the directory, or whose serial did not change, is not
 memory\fR whose NS host is in another zone of the view that is out of memory (a
 provider's zone) finds the address, besides in the image of a sibling that is in
 memory, in the glue of the apex of that zone when the host is one of its own NS
-hosts inside it (\fBns1.provider.test\fR of \fBprovider.test\fR); a host that is
-not an NS host of its own zone has no address for a zone in memory (the loader's
-addresses come with the summary of the zone that has the NS record, not with its
-body), so that zone gets no NOTIFY to that host, as before; \fBnotify\-delay\fR
-does not apply to a zone that is out of memory (there is no per-zone state to
-keep it in), and the observatory counts of \fBnotify_sent\fR are not kept for it
-(the log line \fB[Notify] zone '...' (data out of memory): NOTIFY to N
-address(es)\fR is).
+hosts inside it (\fBns1.provider.test\fR of \fBprovider.test\fR); for a host
+that is not an NS host of its own zone (\fBns2.provider.test\fR) that zone is
+read, as a query reads a sibling whose glue it needs, and the NOTIFY goes at
+once to the addresses it has and a little later to that host (a wait of at most
+about 8 seconds; each host gets one NOTIFY; before 0.7 that host got none). The
+same holds for a zone out of memory whose apex was made from its own image when
+memory-limit took it out (an image has no address of a host outside the zone,
+and the loader's addresses come with a summary, not with a body), and a zone out
+of memory with no apex of its version (more than 8 NS names, or an apex the
+loader could not give) is read itself, since its NS hosts are not known without
+it (a zone read for a NOTIFY stays in memory afterwards and leaves it as any
+other under \fBmemory\-limit\fR, as with the zone store); \fBkarictl notify\fR
+of a zone out of memory works the same way (0.7; before, it answered that the
+zone was hidden and sent nothing). \fBnotify\-delay\fR does not apply to a zone
+that is out of memory (there is no per-zone state to keep it in), and the
+observatory counts of \fBnotify_sent\fR are not kept for it (the log line
+\fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for

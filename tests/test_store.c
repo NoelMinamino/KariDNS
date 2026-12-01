@@ -2805,7 +2805,7 @@ static void test_private_tables(void) {
   CHECK(store_test_files_match(s));                                      /* (the writers were out: the files are the memory) */
   store_stats(s, &st);
   /* the changed pages were written by a checkpoint since the puts: this clean one, or the fuzzy one the growth of the index during the puts asked for (ck_want,
-   * rg_build() -> bg_signal()), which the checkpoint thread may begin while store_reserve() waits (it did on pc101, a KVM guest, every time: the clean one then
+   * rg_build() -> bg_signal()), which the checkpoint thread may begin while store_reserve() waits (it did on a FreeBSD VM, a KVM guest, every time: the clean one then
    * had nothing to write and its last_bytes was 0; under TSan it also ended before the stats above were read, and the pages it wrote were not given back yet).
    * The store was opened empty just before the puts: the checkpoints since then wrote table bytes, and the files are the memory (checked above) */
   CHECK(st.checkpoint_table_bytes > 0);
@@ -5553,7 +5553,7 @@ static void test_readahead_close(void) {
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (s) {
     /* (the thread is in its pass over the pages when the close comes: wait for its first page, up to 5 s; a fixed 0.1 s was not always enough on a busy
-     * host, pc31 2026-11-27: 2 of 5 runs with test_store running beside another one) */
+     * host, the 8-CPU Xeon test server 2026-11-27: 2 of 5 runs with test_store running beside another one) */
     for (int w = 0; w < 500 && atomic_load(&g_ra_calls) == 0; w++) usleep(10000);
     double t0 = mono_s();
     CHECK_EQ(store_close(s), 0);                                                       /* (before: gave up after 5 s with the thread still running over the unmapped table; the stop flag was looked at every 1 MiB) */
@@ -9908,7 +9908,7 @@ static void test_fb_growth(void) {
   atomic_store(&store_test_regrow_hook, ix_priv_hook);
   /* The puts stop once the build has begun, and the test waits for its hook: before, they went on until the hook fired, so on a loaded runner
    * (the build thread late to reach step 1) the index passed 3/4 and the builder grew it inside the mutex first; the bigger generations were
-   * then private at the hook (CI flake row 82: 57344 bytes at 1154 zones; 16384 at 545 zones when the build runs at once, pc101) */
+   * then private at the hook (CI flake row 82: 57344 bytes at 1154 zones; 16384 at 545 zones when the build runs at once, a FreeBSD VM) */
   uint32_t n = 0;
   for (; n < 20000 && !atomic_load(&g_ix_seen); n++) {
     CHECK_EQ(known_i(s, 0, n, 1), 0);
@@ -10366,7 +10366,7 @@ static void test_dx_hold(void) {
 }
 
 /* The stop of the server (db_store_stop()): store_checkpoint_clean(), then _exit() with the store open.  The build of a delta that ends after that clean checkpoint must not make the store
- * unclean on disk: the next start of an unlogged fill would take it for a crash and go back to the last bulk checkpoint (CI and pc31: a restart found a filled store empty) */
+ * unclean on disk: the next start of an unlogged fill would take it for a crash and go back to the last bulk checkpoint (CI and the 8-CPU Xeon test server: a restart found a filled store empty) */
 static void test_dx_clean_exit(void) {
   printf("[a clean checkpoint, then the build of the delta ends, then _exit(): the next open finds the fill as the clean stop left it]\n");
   tdir_t d;

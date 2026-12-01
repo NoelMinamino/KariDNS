@@ -210,6 +210,10 @@ tfix zone.sshfp.fptype-range '_h.td.test:4:256:0123:300' 'Invalid SSHFP fingerpr
 tfix zone.sshfp.fingerprint-hex '_h.td.test:4:2:012:300' 'Invalid SSHFP fingerprint in tinydns record (expected an even number of hexadecimal digits)'
 # ... and a cause no zone check has a code for stays zone.syntax
 tfix zone.syntax '+h.td.test:999.1.1.1:300' 'Invalid IPv4 address in tinydns record (expected four decimal octets 0-255, e.g. 192.0.2.1)'
+# a tinydns SOA whose countdown time stamp is over (TTL 0, TAI64 4000000000000001 = 1970-01-01 00:00:01 UTC): tinydns serves it to no client
+# and karicheck warns.  A real data file reaches this zone check; it was listed as sweep-only because no fixture had made one.
+printf 'Ztd.test:ns1.td.test.:h.td.test.:1:16384:2048:1048576:2560:0:4000000000000001\n&td.test::ns1.td.test.:300\n+ns1.td.test:192.0.2.1:300\n' > "$T/td.data"
+fx zone.soa.expired zone td.test "$T/td.conf"
 # a zone file with a NUL byte (review Z-2: the rest of the file went unchecked); zone.tinydns.skipped is retired (such a line is an error)
 printf '$ORIGIN nul.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n\000www IN A 192.0.2.1\n' > "$T/nul.zone"
 fx io.nul-byte zone nul.test "$T/nul.zone"
@@ -342,7 +346,6 @@ zone.meta-type
 zone.nsec3.flags-reserved
 zone.nsec3.hash-algorithm
 zone.nsec3.iterations-high
-zone.soa.expired
 zone.soa.mname-cname
 zone.svcb.target-dot
 zone.x25.fields

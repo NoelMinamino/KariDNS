@@ -368,6 +368,11 @@ typedef struct db_driver {
      * a lower() comparison would scan the table for every name that no zone has, which is what most lookups are): a zone stored with capitals is found by the pass, not by a lookup.  Inside a snapshot, 0 or an error
      * as list_zones; DB_STOPPED when the callback stopped it.  NULL = the driver cannot (the loader then does not say it does lookups). */
     int (*find_zones_in)(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud);
+    /* Optional (0.7): the zones whose name is one of names[0..n) (1..DB_LOOKUP_MAX) compared as find_zone() compares a name (ASCII case-insensitive, one optional trailing dot), in ONE statement, ordered by
+     * id (rows as find_zone() gives them; a name may match several zones).  For the names of a fetch batch that find_zones_in() did not give back (PostgreSQL: another capitalisation, or a zone that is gone):
+     * one statement for all of them instead of one find_zone() each (PostgreSQL: a scan of domains with lower() for each).  SQLite3: find_zones_in() compares that way already.  Inside a snapshot, 0 or an error
+     * as list_zones; DB_STOPPED when the callback stopped it.  NULL: the loader calls find_zone() for each name. */
+    int (*find_zones_nocase_in)(db_conn_t *c, const char *const *names, size_t n, db_zone_cb cb, void *ud);
     /* Optional (NULL = the loader reads zone by zone with scan_records / scan_metadata / scan_ext): the rows of the n zones in ids (at most
      * DB_IN_MAX, ascending domain ids) in one statement per table, with the order of the bulk scan: records and metadata ORDER BY
      * domain_id, id; scan_ext as scan_ext(NULL) but only for these domains.  For a driver where a statement costs a network round trip
@@ -384,6 +389,9 @@ typedef struct db_driver {
     /* D1a step 6: the apex SOA and NS rows (db_apex_row_t) of one zone (domain_id) or of all, ORDER BY domain_id, id; as scan_records in a snapshot.
      * NULL = the driver cannot tell: no apex goes with the summaries. */
     int (*scan_apex)(db_conn_t *c, const int64_t *domain_id, db_apex_cb cb, void *ud);
+    /* Optional (0.7): scan_apex of the n zones in ids (1..DB_IN_MAX, ascending) in ONE statement, ORDER BY domain_id, id: the rows scan_apex(&id) gives for each id, one zone after the
+     * other.  NULL: the loader asks zone by zone. */
+    int (*scan_apex_in)(db_conn_t *c, const int64_t *ids, size_t n, db_apex_cb cb, void *ud);
     /* 0.7 signer-wait: the zones that wait for karidns-signer, as the signer's state says it (db/karidns_ext.*.sql, karidns_signer_state; the rules of its catch-up
      * scan, signer/lib/db_*.js catchUp()): a zone with the metadata kind X-KARIDNS-SIGNER (any case; the loader checks the value, ids_are_signers()) and a row
      * in karidns_signer_state whose signed_serial is NULL (it failed before it ever signed), is not the serial of the zone's SOA now, or whose signed_at is
@@ -415,6 +423,10 @@ typedef struct db_driver {
      * Needs karidns_zone_state (D3): DB_ERR_NEED_SCHEMA3 on a plain PowerDNS schema, before anything is read.  karidns_domain_views is optional
      * (nviews is 0 without it).  Needs check_schema() first.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_NEED_SCHEMA3. */
     int (*manifest_page)(db_conn_t *c, int64_t after_id, unsigned limit, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows);
+    /* Optional (0.7): the manifest rows of the domains in ids (1..DB_IN_MAX, ascending, no repeats) in ONE statement, ascending id, each as manifest_page() gives it; an id that is
+     * not in `domains` gives no row.  The stamps of the zones that the lookups of a batch found (the loader's lookup_batch()), instead of one manifest_page(id - 1, 1) each.
+     * Inside a snapshot it reads that snapshot.  DB_ERR_NEED_SCHEMA3 without karidns_zone_state.  0, DB_STOPPED, -1, DB_ERR_RETRY.  NULL: one manifest_page() per id. */
+    int (*manifest_in)(db_conn_t *c, const int64_t *ids, size_t n, db_manifest_cb cb, void *ud);
 
     /* The change-log position to start following from, as a cursor (the one changes_max() returns: SQLite3 the highest seq, PostgreSQL the xmin of
      * the snapshot).  Take it BEFORE the first manifest page of a pass, and as the starting cursor of a source with no stored one.  Its value

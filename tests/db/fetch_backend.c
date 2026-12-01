@@ -6,7 +6,7 @@
  * It starts LOADER with the two streams (`-s 3 --fetch-fd 4`), answers the handshake of the first stream the way the Backend does (CONFIG for one
  * view "default" that reads DBFILE with the SQLite3 driver, an empty INVENTORY, BATCH_RESULT for every batch) and, once the startup batch is
  * through, runs the ITEMs on the fetch stream in order:
- *   req:ID:ZONE:PRIO:MODE   send FETCH_REQ (request id ID, view 0, zone ZONE, priority 0..2, mode 0 zone / 1 summary)
+ *   req:ID:ZONE:PRIO:MODE   send FETCH_REQ (request id ID, view 0, zone ZONE, priority 0..2, mode 0 zone / 1 summary / 2 the lookup of a name, ZONE the name)
  *   range:ID:ZONE:LO:HI     send FETCH_REQ with a range
  *   wait:N                  read until N answers (a whole zone or a ZONE_FAILED) have come
  *   begin:ID                read until the ZONE_BEGIN of request ID has come (the loader is busy with it; the stream is read byte by byte up to it, so the rest of the zone stays with the loader)
@@ -18,6 +18,8 @@
  * Every answer is checked by the state machine of the fetch stream (kdb_sm_init_fetch()) and printed, in the order it arrives:
  *   ANS id=ID zone=NAME kind=primary|secondary|catalog summary=0|1 presigned=0|1 serial=N rr=N (the RRs of the zone image) data=N (the ZONE_IMAGE messages) timers=R,T,E|-
  *   FAILED id=ID reason=TEXT
+ *   APEX id=ID ns=N glue=BYTES naddr=BYTES   (after the ANS line of a summary that carries the apex, 0.7)
+ *   LK id=ID found=0|1 source=ID name=NAME stamped=0|1 gen=N   (a LOOKUP_RESULT, mode 2; counted as an answer, 0.7)
  * and at the end `DONE answers=N loader=STATUS`.  A protocol error of the loader prints `PROTOCOL ERROR: ...` and ends with status 1.
  *
  * 0.7 WP7a, the store protocol (options before the items):
@@ -37,7 +39,7 @@
  *   state                   print the cursor the Backend would keep for every view (the last MANIFEST_END / CHANGES with last = 1)
  * Printed (store protocol): HELLO features=N; BB kind=K req=R; MB view=V count=N cursor=C valid=B ident=TEXT flags=F; ME view=V n=N seen=N skipped=N cursor=C valid=B
  * complete=B ident=TEXT ok=B (ok: the ids of the pages were strictly ascending and their number is n); CH view=V cursor=C last=B up=N del=N; ZD view=V id=I name=NAME;
- * BE zones=N failed=N deleted=N; BR batch=N store_error=E (the BATCH_RESULT sent); STATE view=V cursor=C valid=B ident=TEXT; at the end RSS kb=N (the peak of the loader process) before DONE.
+ * BE zones=N failed=N deleted=N; BR batch=N store_error=E (the BATCH_RESULT sent); STATE view=V cursor=C valid=B ident=TEXT; at the end RSS kb=N (the peak of the loader process) and CPU user=S sys=S (of the loader and of the commands of sh: items, 0.7) before DONE.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -320,6 +322,8 @@ static struct {
     unsigned data;
     bool timers;
     uint32_t tr, tt, te;
+    bool apex;
+    unsigned apex_ns, apex_glue, apex_naddr;
 } g_cur;
 
 static void fetch_msg(const kdb_msg_t *m) {
@@ -339,6 +343,10 @@ static void fetch_msg(const kdb_msg_t *m) {
         g_cur.tr = z->soa_refresh;
         g_cur.tt = z->soa_retry;
         g_cur.te = z->soa_expire;
+        g_cur.apex = z->has_apex;
+        g_cur.apex_ns = z->ns_count;
+        g_cur.apex_glue = z->glue_len;
+        g_cur.apex_naddr = z->naddrs_len;
         g_begin_seen[g_nbegin++ % (sizeof(g_begin_seen) / sizeof(g_begin_seen[0]))] = z->request_id;      /* (the last 64) */
         break;
     }
@@ -351,7 +359,15 @@ static void fetch_msg(const kdb_msg_t *m) {
         printf("ANS id=%llu zone=%s kind=%s summary=%d presigned=%d serial=%u rr=%llu data=%u timers=%s\n", (unsigned long long)g_cur.id, g_cur.zone,
                g_cur.kind == KDB_ZK_PRIMARY ? "primary" : g_cur.kind == KDB_ZK_SECONDARY ? "secondary" : "catalog", g_cur.summary ? 1 : 0,
                g_cur.presigned ? 1 : 0, g_cur.serial, (unsigned long long)g_cur.rr, g_cur.data, t);
+        if (g_cur.apex) printf("APEX id=%llu ns=%u glue=%u naddr=%u\n", (unsigned long long)g_cur.id, g_cur.apex_ns, g_cur.apex_glue, g_cur.apex_naddr);
         g_cur.open = false;
+        g_answers++;
+        break;
+    }
+    case KDB_T_LOOKUP_RESULT: {
+        const kdb_lookup_result_t *l = &m->u.lookup_result;
+        printf("LK id=%llu found=%d source=%lld name=%s stamped=%d gen=%llu\n", (unsigned long long)l->request_id, l->found ? 1 : 0, (long long)l->source_id,
+               l->found ? l->name : "-", l->stamped ? 1 : 0, (unsigned long long)l->stamp_gen);
         g_answers++;
         break;
     }
@@ -706,9 +722,11 @@ int main(int argc, char **argv) {
     }
     if (g_store) {
         struct rusage ru;
+        memset(&ru, 0, sizeof(ru));
         long kb = g_rss_max_kb;
         if (getrusage(RUSAGE_CHILDREN, &ru) == 0 && (long)ru.ru_maxrss > kb) kb = (long)ru.ru_maxrss;
         printf("RSS kb=%ld\n", kb);
+        printf("CPU user=%.3f sys=%.3f\n", (double)ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6, (double)ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6);
         print_state();
     }
     if (g_log) fclose(g_log);

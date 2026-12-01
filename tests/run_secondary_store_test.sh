@@ -58,7 +58,7 @@ SPID=""
 cleanup() {
     _st=$?
     set +e
-    # (a command that failed under set -e ends the script with no [FAIL] line: CI 2026-11-25 and main on pc31, 1 of 11 runs, after "D9 ... the counters".  Say where, and what the servers said)
+    # (a command that failed under set -e ends the script with no [FAIL] line: CI 2026-11-25 and main on the 8-CPU Xeon test server, 1 of 11 runs, after "D9 ... the counters".  Say where, and what the servers said)
     if [ "$_st" != 0 ] && [ -z "${FAILED:-}" ]; then
         echo "[FAIL] the script stopped with status $_st after the step \"${LASTPASS:-}\" (a command failed under set -e)"
         [ -f "$W/s.log" ] && tail -20 "$W/s.log" | sed 's/^/    s: /'

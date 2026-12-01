@@ -1122,7 +1122,7 @@ bool store_reader_busy_take(void) {
 }
 
 /* 0.7 cold lookups (planning: the cold overload at 100M zones): a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
- * workers that do that synchronously were the whole ceiling of the cold queries (measured on pc31, 100M zones: 88 % of the workers' time in faults on the tables at 20k cold queries a second,
+ * workers that do that synchronously were the whole ceiling of the cold queries (measured on the 8-CPU Xeon test server, 100M zones: 88 % of the workers' time in faults on the tables at 20k cold queries a second,
  * 6.9k answered).  With store_reader_nofault(true) the readers below look at every page of the tables before they read it (mincore(2): allowed in capability mode, no I/O) and give up on one
  * that is not resident: the lookup ends with "would wait for the disk" (store_reader_cold()), and the worker hands the name to a store thread instead of waiting (dns_server_core.c).  A page
  * that leaves memory between the look and the read costs one fault, as before.  The pages found resident lately are remembered per thread (ST_NF_CACHE pages, for ST_NF_EPOCH_SHIFT: up to
@@ -3324,7 +3324,7 @@ static void ck_drop_taken(store_t *s) {
  * 316 to 336 s, with no shorter hold.) */
 #define ST_CK_RATE (256ull << 20)
 /* 0.7 first-fill latency (W2): the table writes of a bulk checkpoint come in the transaction group that also flushes the fill's segment data, and on ZFS the reads of the attaches of queries
- * queued behind its sync (pc31, PostgreSQL 10M zones under load: bulk checkpoints of 24 and 31 s, 5 threads a sample in zfs_read -> zio_wait, 40-96 % of the queries lost in those windows).  While the
+ * queued behind its sync (the 8-CPU Xeon test server, PostgreSQL 10M zones under load: bulk checkpoints of 24 and 31 s, 5 threads a sample in zfs_read -> zio_wait, 40-96 % of the queries lost in those windows).  While the
  * owner says reads wait (ck_slow_fn: the workers' attach rings hold requests) a bulk checkpoint writes at ST_CK_RATE_SLOW, so that its pages come in smaller groups with the disk free between them;
  * the rate is the one of each run's moment.  The longer checkpoint is counted (store.checkpoint.slow_bytes, .slow_paced_us, and .last_us / .max_us as always): it is the range a crash makes the
  * fill read again. */
@@ -4008,7 +4008,7 @@ static void dx_mem_put(dmem_t *m, uint64_t h, uint32_t z, unsigned which) {
     if (++pos == n) pos = 0;
   }
 }
-/* the Bloom filter of the runs: 10 bits a key, one 64 B line a key (bloom_maybe()), at most a quarter of the bound of the private tables (pc31: 128 MiB; past its count the false positives
+/* the Bloom filter of the runs: 10 bits a key, one 64 B line a key (bloom_maybe()), at most a quarter of the bound of the private tables (the 8-CPU Xeon test server: 128 MiB; past its count the false positives
  * rise: a cost in speed, never in correctness) */
 static dbloom_t *dbloom_new(store_t *s, uint64_t keys) {
   const uint64_t capb = ix_budget(s) / 4 < 4096 ? 4096 : ix_budget(s) / 4;
@@ -7727,7 +7727,7 @@ int store_compact(store_t *s, uint64_t max_bytes, bool finish, store_compact_rep
 /* What the tick does besides the commit and the checkpoint: the cleaner, the removal of empty segments, the nx pass, the free space, the scrub.  Never inside a read section. */
 /* ---- THE RESIDENT TABLES (0.7, gate 2 of the ix / sx bulk build: 100M zones on 16 GB of RAM) ----
  * The store keeps file pages mapped: zt and zc (128 bytes a zone), nx, the generations of ix / sx, and the runs of an index delta.  A page that the process touches is active, and the
- * kernel's pager takes the anonymous memory of idle processes to swap before it frees an active file page (2026-11-26, 100M zones x 10 on pc31: zt 4.0 GB + zc 4.0 GB + the runs 3.0 GB
+ * kernel's pager takes the anonymous memory of idle processes to swap before it frees an active file page (2026-11-26, 100M zones x 10 on the 8-CPU Xeon test server: zt 4.0 GB + zc 4.0 GB + the runs 3.0 GB
  * resident, the ARC down from 4.3 to 0.7 GB, 90 MB swapped out).  So when what the store maps passes a budget, the ticker deactivates its pages a slice at a time, clock style:
  * madvise(MADV_DONTNEED), which on FreeBSD moves a clean page to the inactive queue and clears its reference bit and discards nothing; a page that is touched again is referenced and stays,
  * a cold one is the first the pager frees (it is read again from the file, or from the ARC, by the next touch).  Only clean pages: a private page (dmap_t.priv, a writer's copy that no
@@ -9684,7 +9684,7 @@ static void seg_pre_drop(store_t *s) {
   pthread_mutex_unlock(&s->pre_mu);
 }
 /* 0.7 first-fill latency (W2): no commit syncs anything in an unlogged fill, so each bulk checkpoint synced every segment byte written since the one before (about a gigabyte at 10M zones), and on
- * ZFS that sync (24 to 40 s on pc31) held the reads of the attaches of queries behind it.  The checkpoint thread now syncs the segments that are marked dirty each time ST_BULK_PRESYNC more segment
+ * ZFS that sync (24 to 40 s on the 8-CPU Xeon test server) held the reads of the attaches of queries behind it.  The checkpoint thread now syncs the segments that are marked dirty each time ST_BULK_PRESYNC more segment
  * bytes were written in the fill, outside any checkpoint: the bytes reach the disk in smaller groups and the checkpoint's own sync finds little to do.  The marks stay (the checkpoint's commit takes
  * them as before: a presync is an early fsync, it changes nothing a crash goes back to); io_hold keeps the descriptors.  Counted: store.bulk.presyncs, .presync_max_us. */
 #define ST_BULK_PRESYNC (128ull << 20)

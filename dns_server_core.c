@@ -2312,7 +2312,7 @@ STATIC_TEST int sendmmsg_skip_failed(int fd, struct mmsghdr *msgs, int n, const 
 
 /* Router -> clients (B3 phase 3 fix): the replies msgs[0 .. n) on the client UDP socket fd.  A full queue (ENOBUFS: the interface's transmit
  * queue, as em0's one queue under 600k+ replies a second; EAGAIN: the socket) is a moment's state, not a reason to drop the rest of the batch
- * at once as sendmmsg_skip_failed() does: measured on pc31 at 700k offered, 225 ENOBUFS a second cost 980 replies a second, about 4.4 replies
+ * at once as sendmmsg_skip_failed() does: measured on the 8-CPU Xeon test server at 700k offered, 225 ENOBUFS a second cost 980 replies a second, about 4.4 replies
  * dropped per refusal.  The unsent tail is sent again, in order (so the replies of one socket keep their order): at once, then after pauses of
  * ROUTER_TX_PAUSE_US, until it has gone or ROUTER_TX_BUDGET_US have passed since the first refusal; what is still left is dropped and counted
  * (IPCD_RCLI_FULL: replies finally dropped; IPCD_RCLI_ERR: a reply that failed for its own reason, skipped as before).  The bound: one batch
@@ -3176,7 +3176,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
 
 /* ---- 0.7: a lookup that would wait for the disk (the cold overload of a large store) ----
  * A worker's first lookup of a query reads the store's tables in the no-fault mode (store_reader_nofault()): a page of ix, zt, zc or nx that is not in memory ends the lookup with zref.cold instead
- * of a fault that holds the worker for the disk (on pc31 with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
+ * of a fault that holds the worker for the disk (on the 8-CPU Xeon test server with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
  * queries waited past their clients' time-out).  The query is parked by its name (the key of a lookup: the view and the name, lookup_name()) and the name is handed to the store threads (park_cold_ask()):
  * one of them walks it, taking the faults on its own thread (several at once), and wakes the name; the query runs again with faults allowed (once: it has waited) and is answered from what the walk
  * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first), the newest-first
@@ -5661,14 +5661,15 @@ static void control_db_results(void) {
 /* D1a step 7 (design 7): the zones the ingest thread queued for a NOTIFY (dbreg_notify_pop()): a zone whose serial changed while its data is out of memory (the
  * apex of the new summary is here), or whose data came into memory with another serial.  The zone is looked up in the current snapshot; one that is in memory is
  * sent from its entry, as a reload does, one that is not from its apex (notify_send_nonresident()).  At most 256 a tick; the NOTIFY rate decides the pace after
- * that.  The control thread, which owns the table of NOTIFYs awaiting an answer. */
-STATIC_TEST void notify_zone_by_name(const char *view, const char *zone) {
+ * that.  The control thread, which owns the table of NOTIFYs awaiting an answer.  false: the view serves no such zone (nothing was sent; karictl notify says so). */
+STATIC_TEST bool notify_zone_by_name(const char *view, const char *zone) {
+  bool found = false;
   rcu_aux_read_lock();
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   if (snap) {
     view_snapshot_t *v = snapshot_find_view(snap, view);
     zref_t zr;
-    const bool found = v && zref_find_exact(v, zone, &zr);
+    found = v && zref_find_exact(v, zone, &zr);
     zone_db_entry_t *e = found ? zr.entry : NULL;
     if (e) {
       send_notify_to_all(e);                              /* (it ends or renews the wait of the zone itself) */
@@ -5684,6 +5685,7 @@ STATIC_TEST void notify_zone_by_name(const char *view, const char *zone) {
       if (!notify_wait_add(view, zone))
         syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): no NOTIFY is sent: the zone is not in memory and could not be brought in (the secondaries find the change at their next refresh)", zone, view);
     } else {
+      found = false;
       notify_wait_drop(view, zone);                       /* (the zone is gone) */
     }
     release_zone_snapshot(snap);
@@ -5691,6 +5693,7 @@ STATIC_TEST void notify_zone_by_name(const char *view, const char *zone) {
     notify_wait_drop(view, zone);
   }
   rcu_aux_read_unlock();
+  return found;
 }
 
 static void control_zone_notify_queue(void) {
@@ -5850,8 +5853,12 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       /* a zone of the zone store that is not in memory: the version before the last one is kept with the zone in memory (the store holds the current image only), so there is nothing to go back to */
       static const char msg[] = "ERROR the zone is in the zone store and not in memory: it has no previous version to roll back to (read it with `karictl reload` or ask for it first; a rollback needs the version it replaced)\n";
       (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+    } else if (zi->shadowed) {
+      static const char msg[] = "ERROR zone is not served from the database (hidden by another zone of the same name); nothing to roll back\n";
+      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
     } else {
-      static const char msg[] = "ERROR the zone is not in memory (out of memory, or hidden by another zone of the same name); nothing to roll back\n";
+      /* memory-limit took the data out (D1a): the version it replaced went with it */
+      static const char msg[] = "ERROR the zone was taken out of memory; nothing to roll back (the previous version is kept with the zone in memory only)\n";
       (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
     }
     if (rbsnap) release_zone_snapshot(rbsnap);
@@ -5887,7 +5894,8 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       if (zsnap) release_zone_snapshot(zsnap);
     }
     const char *where = zi->has_entry ? "" : zi->store_state == 1 ? " (in the zone store, not in memory)"
-                                          : zi->store_state == 2 ? " (in the zone store without a body yet: it is read from the database when it is asked for)" : " (no version loaded)";
+                                          : zi->store_state == 2 ? " (in the zone store without a body yet: it is read from the database when it is asked for)"
+                                          : zi->last_result == DBREG_APPLIED && !zi->shadowed ? " (not in memory: memory-limit; a query reads it)" : " (no version loaded)";
     int l = snprintf(m, sizeof(m), "OK serial=%u refresh=%u source=database view=%s id=%lld result=%s%s%s%s%s%s\n", zi->serial,
                      zi->refresh, zi->view, (long long)zi->source_id, res, where,
                      zi->error[0] ? " last-error: " : "", zi->error, rx_on ? " settings=primary" : "", rbtxt);
@@ -5909,14 +5917,25 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       zone_notify_request(e);
       if (nheld) xfr_entry_release(e);
       (void)ctl_send_all(cfd, "OK\n", 3);
-    } else if (zi->store_state && !zi->shadowed) {
+    } else if (zi->shadowed) {
+      static const char msg[] = "ERROR zone is not served from the database (hidden by another zone of the same name)\n";
+      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+    } else if (zi->store_state) {
       /* a zone of the zone store that is not in memory: it is asked for in the background and its NOTIFY is sent when it is there (the wait table of the control thread, as for a NOTIFY whose zone was detached) */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: it is attached first)", zone, zi->view);
       notify_zone_by_name(zi->view, zone);
       static const char okmsg[] = "OK (the zone is not in memory: it is attached first)\n";
       (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
+    } else if (notify_zone_by_name(zi->view, zone)) {
+      /* a zone whose data is out of memory (memory-limit, D1a): sent from the apex of its summary, as when it changes there (notify_send_nonresident()).  A name server whose
+       * address the apex does not give (an apex made from the image of a zone that left memory, or none for this serial) waits for the zone that holds it, or for this zone, to
+       * be read as a query reads it (the control thread's wait table).  Until 0.7 the command answered that the zone was hidden and sent nothing */
+      syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: sent from its apex)", zone, zi->view);
+      static const char okmsg[] = "OK (the zone is not in memory: sent from its apex)\n";
+      (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
     } else {
-      static const char msg[] = "ERROR zone is not served from the database (hidden by another zone of the same name)\n";
+      /* the registry has a record of the zone but no version of it is served (rejected before one was applied) */
+      static const char msg[] = "ERROR the zone has no version loaded from the database (see 'karictl dbstatus <zone>'); nothing to notify\n";
       (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
     }
     if (snap) release_zone_snapshot(snap);

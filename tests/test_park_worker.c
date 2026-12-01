@@ -489,7 +489,7 @@ static void test_steal_concurrent(void) {
     CHECK(pthread_create(&th[0], NULL, st_owner, NULL) == 0);
     for (int i = 1; i <= ST_THIEVES; i++) CHECK(pthread_create(&th[i], NULL, st_thief, (void *)(intptr_t)i) == 0);
     /* the sender: at most ST_LEAD ahead of the readers.  Loopback hands every datagram to the IP input queue of netisr first (net.route.netisr_maxqlen, 256
-     * by default), which drops what does not fit: 4000 ahead lost about 400 of 20000 in 2 of 6 runs (pc101, 2026-11-27).  That queue is the host's, so
+     * by default), which drops what does not fit: 4000 ahead lost about 400 of 20000 in 2 of 6 runs (a FreeBSD VM, 2026-11-27).  That queue is the host's, so
      * other loopback traffic fills it too: 200 ahead still lost 21 in CI, where other tests run beside this one (PR #295, 2026-11-28).
      * A datagram that reached the socket cannot be lost by the protocol here: the owner polls it every 10 ms until the end (level-triggered) and reads
      * until a short batch.  So a missing number is checked against the kernel's drop counters (kernel_udp_drops()) and sent again, up to ST_ROUNDS
