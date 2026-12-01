@@ -206,7 +206,9 @@ jobs:
     name: Build and Test (${{ matrix.part }}) on FreeBSD ${{ inputs.release }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # 45, not 35 (as the coverage parts of ci.yml, CI flake row 112): 2026-12-01 run 46564777084, 14.4 part unit, the download of the build artifact
+    # took 25 min and the job was canceled after its tests had passed.  The suite's --test-timeout bounds a hung test; the job limit is the last guard
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -391,7 +393,7 @@ jobs:
     name: Functional tests on FreeBSD ${{ inputs.release }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45   # (as build-and-test: a slow artifact download or package mirror is not a failure of the tests)
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
