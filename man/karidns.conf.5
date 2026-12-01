@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-02" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -689,8 +689,9 @@ maximum stale timer of 1 to 3 days for a resolver's stale data. Also in
 \fBview\fR and \fBzone\fR. See "Secondary zones: the copies in the zone store".
 .TP 8
 \fBzone\-store "<dir>" | none;\fR
-\fIDefault:\fR \fB/var/db/karidns/store\fR when \fB/var/db/karidns\fR exists and
-there is a database block or a secondary zone; else none
+\fIDefault:\fR \fB/var/db/karidns/store\fR when there is a database block or a
+secondary zone (a start as root makes \fB/var/db/karidns\fR, root 0755, when it
+is missing; see \fBdatabase { store }\fR); else none
 .br
 \fIDescription:\fR 0.7, restart only: the zone store without a database block,
 for the copies of the secondary zones (a synonym of \fBdatabase { store }\fR;
@@ -3990,29 +3991,39 @@ asked for come first, the zones of the old list nobody asked for since stay
 behind them up to the size, so a quiet night does not empty the list.
 .TP 8
 \fBstore "<directory>";\fR \fBstore none;\fR
-\fIDefault:\fR \fB/var/db/karidns/store\fR, used when \fB/var/db/karidns\fR
-exists
+\fIDefault:\fR \fB/var/db/karidns/store\fR (a start as root makes
+\fB/var/db/karidns\fR when it is missing)
 .br
 \fIDescription:\fR 0.7, restart-only: the directory of the \fBzone store\fR,
 where every database zone that was installed is kept (see "The zone store"
-below). Without the option the store is on in \fB/var/db/karidns/store\fR \fBif
-\fB/var/db/karidns\fB exists\fR (the server makes the last component, mode 0700,
-owned by the user it runs as); if that parent is missing, or the directory
-cannot be used, the server logs why and runs without a store, as before 0.7. A
-directory that you name must be usable (its parent must exist: only the last
-component is made; owned by root or the user the server runs as; not writable by
-group or others; not locked by another server): otherwise the server \fBrefuses
-to start\fR. \fBstore none;\fR turns the store off. A relative path is taken
-from \fBoptions { directory }\fR. One store belongs to one server (a lock file
-inside it). The packages and \fBmake install\fR make \fB/var/db/karidns\fR
-(root, 0755), so the store is on by default as soon as a \fBdatabase { }\fR
-block is configured; the first start that makes it logs a NOTICE (\fB[Store] the
-zone store was created (first use) in /var/db/karidns/store (the default
-directory): directory mode 0700 ... \fRstore none;\fB in the database block
-turns it off\fR). Disk use: the compact image of every installed zone (about a
-kilobyte for a small zone, about as much as the zones take in memory), 64 bytes
-+ 64 bytes of tables for each zone, the index files (about 24 bytes a zone) and
-a journal of at most 100 MiB (400 MiB while the first fill of a large database
+below). Without the option the store is on in \fB/var/db/karidns/store\fR (the
+server makes the last component, mode 0700, owned by the user it runs as). When
+\fB/var/db/karidns\fR is missing (a binary installed by hand), a start as root
+makes it first, owned by root with mode 0755 as the package does, and logs a
+NOTICE (\fBmade /var/db/karidns (mode 0755) for the default zone store ...\fR);
+only that one level is made (\fB/var/db\fR must exist). If it cannot be made
+(the server was not started as root, or an error), or the directory cannot be
+used, the server logs why at \fBWARNING\fR, with the path and the fix
+(\fBinstall \-d \-o root \-m 0755 /var/db/karidns\fR, \fBstore "<directory>";\fR
+or \fBstore none;\fR), and runs without a store, as before 0.7. Without the
+store and without \fBmemory\-limit\fR every database zone is kept in memory, so
+this matters: 1,000,000 SQLite3 zones need about 2.4 GB of Backend without the
+store and ran at 209 MB with it on a 1 GB host, where the server without the
+store was killed by the kernel (see "Memory limit": the CRIT line). A directory
+that you name must be usable (its parent must exist: only the last component is
+made; owned by root or the user the server runs as; not writable by group or
+others; not locked by another server): otherwise the server \fBrefuses to
+start\fR. \fBstore none;\fR turns the store off. A relative path is taken from
+\fBoptions { directory }\fR. One store belongs to one server (a lock file inside
+it). The packages and \fBmake install\fR make \fB/var/db/karidns\fR (root,
+0755), so the store is on by default as soon as a \fBdatabase { }\fR block is
+configured; the first start that makes it logs a NOTICE (\fB[Store] the zone
+store was created (first use) in /var/db/karidns/store (the default directory):
+directory mode 0700 ... \fRstore none;\fB in the database block turns it
+off\fR). Disk use: the compact image of every installed zone (about a kilobyte
+for a small zone, about as much as the zones take in memory), 64 bytes + 64
+bytes of tables for each zone, the index files (about 24 bytes a zone) and a
+journal of at most 100 MiB (400 MiB while the first fill of a large database
 runs and the file system has 12.5 GiB or more free: \fBstore.journal.boost\fR in
 \fBkarictl.md\fR); \fBkarictl store\fR shows the figures. \fBkaricheck conf\fR
 reports a directory whose parent does not exist, and one that the start would
@@ -4734,18 +4745,33 @@ measurable: on a 1 vCPU / 1 GB virtual machine (UFS, 1,000 database zones and
 100 zone files) the processes held 76.9 MB with the default and 76.5 MB without
 a limit after every zone was asked for, the start took 87 and 88 ms, and the
 same zones were in memory before and after the queries. \fBWithout the store\fR
-(\fBstore none\fR, \fBzone\-store none\fR, or the default directory whose parent
-does not exist) an unset \fBmemory\-limit\fR stays no limit, as before: there a
-limit makes the loader send every zone the Backend does not have as a summary,
-so the start reads no zone until a query asks for it (measured: 1,000 zones out
-of memory after the start, each first query parked). In a jail or a host whose
-memory is limited below its RAM (\fBrctl\fR, a container), \fBhw.physmem\fR is
-the host's: write \fBmemory\-limit\fR there. \fBUpgrade (behaviour change):\fR a
-configuration with the store and without \fBmemory\-limit\fR that held more
-database zones in memory than the default now has the coldest ones taken out
-(and read again from the store when they are asked for); \fBmemory\-limit
-unlimited;\fR keeps the behaviour of 0.6.x and of the 0.7 builds before it
-(every zone stays in memory).
+(\fBstore none\fR, \fBzone\-store none\fR, or the default directory that could
+not be made or used: a WARNING at the start says so) an unset
+\fBmemory\-limit\fR stays no limit, as before: there a limit makes the loader
+send every zone the Backend does not have as a summary, so the start reads no
+zone until a query asks for it (measured: 1,000 zones out of memory after the
+start, each first query parked). Then every database zone is kept in memory, and
+a database larger than the host is a Backend the kernel kills (the Manager then
+stops the server: by design, a Backend that dies takes the server down). \fBThe
+CRIT line (0.7.x):\fR without the store and without \fBmemory\-limit\fR the
+server compares its own estimate with the RAM (\fBhw.physmem\fR) and logs at
+CRIT, naming the fix (\fBstore "<directory>";\fR in the database block, or
+\fBmemory\-limit\fR), when the Backend would need more: after the load, from
+every zone (\fBwithout the zone store and without memory\-limit every database
+zone is kept in memory: 1000000 zone(s) need a Backend of about 2.4 GB (zone
+data 2.1 GB), more than the 980 MB of RAM; ...\fR, the estimate of \fBkarictl
+dbstatus\fR's \fBmemory:\fR line), and while the first load runs, once, from the
+zones read so far, as soon as they need more than three quarters of the RAM
+(checked every second) (\fB... the load has 320000 zone(s) in memory so far and
+the Backend about 810 MB ... of the 980 MB of RAM, and it goes on; ...\fR), so
+that the reason is in the log before the kernel kills the Backend. It is a log
+line only: the start goes on. In a jail or a host whose memory is limited below
+its RAM (\fBrctl\fR, a container), \fBhw.physmem\fR is the host's: write
+\fBmemory\-limit\fR there. \fBUpgrade (behaviour change):\fR a configuration
+with the store and without \fBmemory\-limit\fR that held more database zones in
+memory than the default now has the coldest ones taken out (and read again from
+the store when they are asked for); \fBmemory\-limit unlimited;\fR keeps the
+behaviour of 0.6.x and of the 0.7 builds before it (every zone stays in memory).
 .IP \(bu 2
 \fB\fBmemory\-limit\fB is not a limit on the size of the process (design
 8.1).\fR It counts what the zones in memory hold, not what the process holds on
@@ -7612,14 +7638,14 @@ CONSUMER; see "Database secondaries" below).
 the \fBstore\fR of the database block; both written and different is an error),
 in a store view of its own named \fB_karidns\-xfr\fR; that name is reserved and
 refused as the name of a view. Without a \fBzone\-store\fR statement and without
-a database block the default directory \fB/var/db/karidns/store\fR is used when
-\fB/var/db/karidns\fR exists and the configuration has a secondary
-zone. \fBzone\-store none;\fR keeps the secondaries in memory only, as before
-0.7. A \fBzone\-store\fR of a server without a database block that cannot be
-used is an ERROR and the server starts without it (memory only); with a database
-block an unusable named directory refuses the start, as before. No file outside
-that directory is written (Capsicum: everything is beneath the directory the
-Frontend opened).
+a database block the default directory \fB/var/db/karidns/store\fR is used (a
+start as root makes \fB/var/db/karidns\fR when it is missing) and the
+configuration has a secondary zone. \fBzone\-store none;\fR keeps the
+secondaries in memory only, as before 0.7. A \fBzone\-store\fR of a server
+without a database block that cannot be used is an ERROR and the server starts
+without it (memory only); with a database block an unusable named directory
+refuses the start, as before. No file outside that directory is written
+(Capsicum: everything is beneath the directory the Frontend opened).
 .IP \(bu 2
 \fBWhat.\fR The frozen image of the version the zone serves and a 32-byte state:
 who the zone is (its kind, its name, the view, a member's unique-id), a digest
@@ -7760,24 +7786,25 @@ received settings: \fBxfr.rx_texts\fR, \fBxfr.rx_bytes\fR, \fBxfr.rx_capped\fR,
 .IP \(bu 2
 \fBUpgrade and downgrade.\fR From 0.6.x: a server with secondary zones and no
 \fBzone\-store\fR makes the default store directory
-(\fB/var/db/karidns/store\fR, when \fB/var/db/karidns\fR exists; a NOTICE says
-the store was created new) and its copies appear with the first refresh of each
-zone (an up-to-date answer stores the whole zone, so a zone that does not change
-is stored too); the first start after the upgrade transfers or checks every
-secondary as before. \fBzone\-store none;\fR keeps 0.6's behaviour. No store
-format changes (the store of a 0.7 server with a database keeps its zones; the
-view \fB_karidns\-xfr\fR is added at the first start and needs one of the 32
-view ids). Downgrade to an earlier 0.7 build: the copies are records of a view
-no configuration of that build names, so its reconcile, its inventory and its
-query path never use them, and the zones transfer as they did; a copy left
-without an image (a damaged one) makes that build ask its loader once per pass
-for a zone of a view it does not have (logged, harmless); a received settings
-text in \fBsettings.dat\fR is read by that build as the settings of a profile
-that no zone names (its first line is a comment of the settings syntax) and
-never used, so the ids after it stay the same. Downgrade to 0.6: no store is
-read; the directory can be removed. An upgrade to a release that changes the
-store's format, or a store that is quarantined, drops every copy (see "The store
-is the only copy" above); the release notes of such a release say so.
+(\fB/var/db/karidns/store\fR; a start as root makes \fB/var/db/karidns\fR when
+it is missing; a NOTICE says the store was created new) and its copies appear
+with the first refresh of each zone (an up-to-date answer stores the whole zone,
+so a zone that does not change is stored too); the first start after the upgrade
+transfers or checks every secondary as before. \fBzone\-store none;\fR keeps
+0.6's behaviour. No store format changes (the store of a 0.7 server with a
+database keeps its zones; the view \fB_karidns\-xfr\fR is added at the first
+start and needs one of the 32 view ids). Downgrade to an earlier 0.7 build: the
+copies are records of a view no configuration of that build names, so its
+reconcile, its inventory and its query path never use them, and the zones
+transfer as they did; a copy left without an image (a damaged one) makes that
+build ask its loader once per pass for a zone of a view it does not have
+(logged, harmless); a received settings text in \fBsettings.dat\fR is read by
+that build as the settings of a profile that no zone names (its first line is a
+comment of the settings syntax) and never used, so the ids after it stay the
+same. Downgrade to 0.6: no store is read; the directory can be removed. An
+upgrade to a release that changes the store's format, or a store that is
+quarantined, drops every copy (see "The store is the only copy" above); the
+release notes of such a release say so.
 .SS Secondary zones: Extended AXFR version 3 and the settings of the primary (milestone B8t-2)
 Between two KariDNS servers the transfer carries more than the RRs (EDNS option
 65153, see "Extended AXFR" in

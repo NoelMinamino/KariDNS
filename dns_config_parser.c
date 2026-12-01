@@ -6382,12 +6382,25 @@ bool db_store_wanted(const server_config_t *cfg) {
   const char *nodef = getenv("KARIDNS_NO_DEFAULT_STORE");
   if (nodef && strcmp(nodef, "1") == 0) return false;
   char parent[PATH_MAX];
+  return db_store_default_parent(path, geteuid() == 0, parent, sizeof(parent)) != DB_SDP_MISSING;
+}
+
+/* the part of `path` before its last '/' ("." without a slash, "/" for a name in the root) */
+static void sdp_parent_of(const char *path, char *out, size_t cap) {
+  const char *slash = strrchr(path, '/');
+  if (!slash) snprintf(out, cap, ".");
+  else if (slash == path) snprintf(out, cap, "/");
+  else snprintf(out, cap, "%.*s", (int)(slash - path), path);
+}
+
+int db_store_default_parent(const char *path, bool root, char *parent, size_t cap) {
   struct stat st;
-  const char *slash = strrchr(path, '/');           /* (the parent: "." without a slash, "/" for a name in the root) */
-  if (!slash) snprintf(parent, sizeof(parent), ".");
-  else if (slash == path) snprintf(parent, sizeof(parent), "/");
-  else snprintf(parent, sizeof(parent), "%.*s", (int)(slash - path), path);
-  return stat(parent, &st) == 0 && S_ISDIR(st.st_mode);
+  sdp_parent_of(path, parent, cap);
+  if (stat(parent, &st) == 0) return S_ISDIR(st.st_mode) ? DB_SDP_EXISTS : DB_SDP_MISSING;      /* (a file in its place: nothing is made over it) */
+  if (!root || errno != ENOENT) return DB_SDP_MISSING;
+  char gp[PATH_MAX];
+  sdp_parent_of(parent, gp, sizeof(gp));
+  return stat(gp, &st) == 0 && S_ISDIR(st.st_mode) ? DB_SDP_MAKE : DB_SDP_MISSING;            /* (one level only: /var/db/karidns, as the package makes it) */
 }
 
 /* ---- Batch 7: dnstap in the BIND 9.20 grammar (lib/isccfg/namedconf.c cfg_type_dnstap: a list of `<type> [query | response];` with type all, auth,

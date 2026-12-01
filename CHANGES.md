@@ -304,6 +304,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A binary installed by hand ran without the zone store, and a large database then took the server down** (audit L12): the
+  default store `/var/db/karidns/store` was used only when `/var/db/karidns` existed (the package and `make install` make it), and
+  otherwise the store was off with a NOTICE. Without the store and without `memory-limit` every database zone stays in memory: on a
+  1 GB host 1,000,000 SQLite3 zones made the kernel kill the Backend and the server stopped (with the store the same zones ran at
+  209 MB). A start as root now makes `/var/db/karidns` (root, 0755, as the package does; one level, in the Frontend before the
+  privileges are dropped) and the store is on by default; when it cannot be made (not root, an error) or the default directory
+  cannot be used, the line is a WARNING with the path and the fix. Without the store and without `memory-limit` the server also logs
+  at CRIT, naming `store "<directory>";` or `memory-limit`, when its estimate of the Backend is above the RAM (after the load), or,
+  during the first load, when the zones read so far need more than three quarters of the RAM. A log only: the start goes on.
 - **A malformed Extended AXFR `TINYDNS_WRAP` record was stored without RDATA** (#345): a secondary that received a 65406 record whose
   wrapped RR did not parse, or did not fit 4096 octets, stored an RR of the wrapped type with no RDATA and served it (octets after the
   wrapped RDATA were ignored). The transfer is now refused and the zone keeps its copy, as for any other malformed RR (log: `rejecting transfer: ... TINYDNS_WRAP ...`).

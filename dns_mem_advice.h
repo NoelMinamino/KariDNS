@@ -128,6 +128,10 @@ size_t ma_text_advice(char *buf, size_t n, const ma_est_t *e);
 /* the `memory:` line of `karictl dbstatus` (without the label) */
 size_t ma_text_status(char *buf, size_t n, const ma_est_t *e);
 const char *ma_level_name(int level);       /* "ok", "notice", "warning", "error" */
+/* 0.7.x (audit L12): without the zone store and without memory-limit every database zone stays in memory.  The CRIT text when the Backend that estimate gives (backend_all) is
+ * above the RAM (e->ram), or, while the first load runs (`loading`: the estimate is of the zones read so far), above three quarters of the RAM: the kernel kills the Backend
+ * when the RAM runs out, and the server stops.  0 bytes written when there is nothing to say (a store, a limit, the RAM not known, or it fits). */
+size_t ma_text_over_ram(char *buf, size_t n, const ma_est_t *e, bool store, bool loading);
 
 /* ---- ZFS (0.7 store design 3.6) ---- */
 /* On ZFS the images are read with pread() and the ARC is the cache of the store: the Backend's heap, the ARC (vfs.zfs.arc.max), the loader and about a gigabyte for the rest

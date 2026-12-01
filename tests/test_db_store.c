@@ -7571,7 +7571,7 @@ static int lock_tests(void) {
     const bool root = geteuid() == 0;
     const uid_t run_uid = root ? 65534 : (uid_t)-1;
     const gid_t run_gid = root ? 65534 : (gid_t)-1;
-    char victim[700], sdir[700], lock[800], msg[400];
+    char victim[700], sdir[700], lock[800], msg[1024];
     snprintf(victim, sizeof(victim), "%s/victim", base);
     snprintf(sdir, sizeof(sdir), "%s/s", base);
     snprintf(lock, sizeof(lock), "%s/lock", sdir);
@@ -7625,6 +7625,54 @@ static int lock_tests(void) {
         CHECK(db_store_frontend_open(&db, root, run_uid, run_gid, msg, sizeof(msg)) && db_store_dir_fd() >= 0);   /* (as the loop above: as root the directory is the run user's) */
         db_store_frontend_close();
         if (keep) { setenv("KARIDNS_NO_DEFAULT_STORE", keep, 1); free(keep); } else unsetenv("KARIDNS_NO_DEFAULT_STORE");
+    }
+    /* audit L12: the parent of the default store directory (/var/db/karidns/store needs /var/db/karidns), here under the test's directory: a start as root makes it (0755, as the
+     * package does) when its own parent exists; otherwise the store is off and the line is a WARNING that names the path and the fix */
+    {
+        printf("  the parent of the default store directory (audit L12)\n");
+        char dpath[800], dpar[800], deep[800], par[PATH_MAX], fpath[800];
+        snprintf(dpar, sizeof(dpar), "%s/vardb/karidns", base);
+        snprintf(dpath, sizeof(dpath), "%s/store", dpar);
+        snprintf(deep, sizeof(deep), "%s/no/such/karidns/store", base);
+        char vardb[800];
+        snprintf(vardb, sizeof(vardb), "%s/vardb", base);
+        CHECK(mkdir(vardb, 0755) == 0);
+        /* the decision */
+        CHECK(db_store_default_parent(dpath, false, par, sizeof(par)) == DB_SDP_MISSING && strcmp(par, dpar) == 0);
+        CHECK(db_store_default_parent(dpath, true, par, sizeof(par)) == DB_SDP_MAKE);
+        CHECK(db_store_default_parent(deep, true, par, sizeof(par)) == DB_SDP_MISSING);           /* (one level only) */
+        /* not root: nothing is made, WARNING with the path and the fix */
+        int level = -1;
+        msg[0] = '\0';
+        CHECK(!db_store_default_prepare(dpath, false, msg, sizeof(msg), &level) && level == LOG_WARNING);
+        CHECK(strstr(msg, "the zone store is off") && strstr(msg, dpath) && strstr(msg, dpar) && strstr(msg, "a start as root") && strstr(msg, "install -d -o root -m 0755") &&
+              strstr(msg, "store \"<directory>\";"));
+        struct stat sb;
+        CHECK(stat(dpar, &sb) != 0 && errno == ENOENT);
+        /* "root" (the test's directory is ours, so the mkdir works without root): made, mode 0755 whatever the umask, NOTICE */
+        mode_t um = umask(077);
+        level = -1;
+        CHECK(db_store_default_prepare(dpath, true, msg, sizeof(msg), &level) && level == LOG_NOTICE && strstr(msg, "made ") && strstr(msg, dpar));
+        umask(um);
+        CHECK(stat(dpar, &sb) == 0 && S_ISDIR(sb.st_mode) && (sb.st_mode & 07777) == 0755);
+        /* it exists now: nothing to say, the level is left alone */
+        level = -1;
+        msg[0] = '\0';
+        CHECK(db_store_default_prepare(dpath, true, msg, sizeof(msg), &level) && level == -1 && msg[0] == '\0');
+        CHECK(db_store_default_parent(dpath, false, par, sizeof(par)) == DB_SDP_EXISTS);
+        /* its own parent is missing: cannot be made, WARNING */
+        level = -1;
+        CHECK(!db_store_default_prepare(deep, true, msg, sizeof(msg), &level) && level == LOG_WARNING && strstr(msg, "nor does its parent"));
+        /* a file in its place: never replaced, WARNING */
+        snprintf(fpath, sizeof(fpath), "%s/file/store", base);
+        char fpar[800];
+        snprintf(fpar, sizeof(fpar), "%s/file", base);
+        int ffd = open(fpar, O_CREAT | O_WRONLY, 0600);
+        CHECK(ffd >= 0);
+        if (ffd >= 0) close(ffd);
+        level = -1;
+        CHECK(!db_store_default_prepare(fpath, true, msg, sizeof(msg), &level) && level == LOG_WARNING && strstr(msg, "is not a directory"));
+        CHECK(stat(fpar, &sb) == 0 && S_ISREG(sb.st_mode));
     }
     char cmd[800];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", base);

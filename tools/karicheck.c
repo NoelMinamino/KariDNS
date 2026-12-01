@@ -1994,7 +1994,7 @@ KARIDNS_TOOL_FN int kc_db_run_source(const server_config_t *cfg, const kc_dbsrc_
 /* 0.7 S6 (store design 3.6): when the store is on ZFS (the images are read with pread() and the ARC is their cache), the Backend's heap, vfs.zfs.arc.max, the loader and about a
  * gigabyte for the system have to fit in RAM together.  Said as an information line (a sum that is over RAM says so in its text); the server cannot read these values in its sandbox. */
 /* 0.7.x: will the server put the database zones in the zone store?  As the server decides it (db_store_wanted(), dns_config_parser.c): not with `store none` or
- * `zone-store none`; a directory that is named is used; the default one only when its parent exists and KARIDNS_NO_DEFAULT_STORE is not 1 (the tests).  The default
+ * `zone-store none`; a directory that is named is used; the default one when its parent exists or karicheck runs as root (a start as root makes it, audit L12) and KARIDNS_NO_DEFAULT_STORE is not 1 (the tests).  The default
  * memory-limit comes with the store only. */
 KARIDNS_TOOL_FN bool kc_db_uses_store(const server_config_t *cfg) {
     return db_uses_store(cfg) && db_store_wanted(cfg);

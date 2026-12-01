@@ -556,7 +556,53 @@ static void test_default_limit(void) {
     CHECK(!e.limit_default, "unlimited is not a default");
 }
 
+/* audit L12: without the store and without memory-limit, the CRIT line when the Backend's estimate is above the RAM (after the load), or above three quarters of it (while it runs) */
+static void test_over_ram(void) {
+    char t[1100];
+    ma_est_t e;
+    ma_in_t in = mk(1000000, 11000000, 0);                       /* 1M small zones: about 2.4 GB of Backend */
+    in.ram = 1ull << 30;
+    ma_estimate(&in, &e);
+    size_t l = ma_text_over_ram(t, sizeof(t), &e, false, false);
+    CHECK(l > 0 && strstr(t, "1000000 zone(s) need a Backend of about 2.") && strstr(t, "more than the 1.0 GB of RAM") && strstr(t, "`store \"<directory>\";`") && strstr(t, "memory-limit"),
+          "1M zones on 1 GB: %s", t);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, true, false) == 0 && t[0] == '\0', "the store is on: nothing");
+    in.ram = 4ull << 30;
+    ma_estimate(&in, &e);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, false) == 0, "it fits in 4 GB");
+    in.ram = 0;
+    ma_estimate(&in, &e);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, false) == 0, "the RAM is not known");
+    in = mk(1000000, 11000000, 512ull << 20);
+    in.ram = 1ull << 30;
+    ma_estimate(&in, &e);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, false) == 0, "a memory-limit: nothing");
+    /* while loading: the zones so far, against three quarters of the RAM (1 GB: 768 MB) */
+    ma_in_t ld;
+    memset(&ld, 0, sizeof(ld));
+    ld.ram = 1ull << 30;
+    ld.zones = ld.resident_zones = 250000;                       /* 250k zones of 2,300 counted bytes: about 670 MB of Backend, below 768 MB */
+    ld.resident_bytes = 250000ull * 2300;
+    ma_estimate(&ld, &e);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, true) == 0, "250k zones loaded on 1 GB: not yet (%llu MB)", (unsigned long long)(e.backend_all >> 20));
+    ld.zones = ld.resident_zones = 320000;                       /* about 810 MiB: above 768 MB, below the RAM */
+    ld.resident_bytes = 320000ull * 2300;
+    ma_estimate(&ld, &e);
+    l = ma_text_over_ram(t, sizeof(t), &e, false, true);
+    CHECK(l > 0 && strstr(t, "the load has 320000 zone(s) in memory so far") && strstr(t, "of the 1.0 GB of RAM"), "300k zones loaded on 1 GB: %s (%llu MB)", t, (unsigned long long)(e.backend_all >> 20));
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, false) == 0, "the same, after the load: below the RAM");
+    ld.ram = 200ull << 20;                                       /* 150 MB is three quarters of it */
+    ma_estimate(&ld, &e);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, true) > 0, "200 MB of RAM");
+    ld.zones = 0;
+    ma_estimate(&ld, &e);
+    CHECK(ma_text_over_ram(t, sizeof(t), &e, false, true) == 0, "no zone yet");
+    char small[16];
+    CHECK(ma_text_over_ram(small, sizeof(small), &(ma_est_t){ .zones = 1, .ram = 1, .backend_all = 2 }, false, false) == sizeof(small) - 1, "short buffer");
+}
+
 int main(void) {
+    test_over_ram();
     test_default_limit();
     test_arc();
     test_w9_points();
