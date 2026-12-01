@@ -4507,6 +4507,9 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     if (cp && *cp) atomic_store_explicit(&store_test_cold_pct, (uint32_t)strtoul(cp, NULL, 10), memory_order_relaxed);
     const char *cw = getenv("KARIDNS_TEST_COLD_WALK_US");      /* (... and walks that take this long: a ceiling of the walks that a short test can pass) */
     if (cw && *cw) g_test_cold_walk_us = (uint32_t)strtoul(cw, NULL, 10);
+    const char *ms = getenv("KARIDNS_TEST_MINCORE_STALL_MS"), *me = getenv("KARIDNS_TEST_MINCORE_STALL_EVERY_MS");   /* (... and mincore calls held as by a busy pmap mutex: flake 103) */
+    if (me && *me) atomic_store_explicit(&store_test_mincore_stall_every_ms, (uint32_t)strtoul(me, NULL, 10), memory_order_relaxed);
+    if (ms && *ms) atomic_store_explicit(&store_test_mincore_stall_ms, (uint32_t)strtoul(ms, NULL, 10), memory_order_relaxed);
     const char *ba = getenv("KARIDNS_TEST_BG_ATTACH_US");      /* (... and background attaches that take this long: their requests stay pending, plan A C8) */
     if (ba && *ba) g_test_bg_attach_us = (uint32_t)strtoul(ba, NULL, 10);
   }

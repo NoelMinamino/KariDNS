@@ -797,6 +797,7 @@ void (*_Atomic store_test_prewrite_hook)(store_t *s);
 _Atomic bool store_test_no_flusher;
 _Atomic uint32_t store_test_align_rs;
 _Atomic uint32_t store_test_cold_pct;           /* 0.7: tests (test_store.c; karidns-evict's KARIDNS_TEST_COLD_PCT): the share of the pages a no-fault lookup looks at that are taken for not resident */
+_Atomic uint32_t store_test_mincore_stall_ms, store_test_mincore_stall_every_ms;   /* flake 103: tests (karidns-evict's KARIDNS_TEST_MINCORE_STALL_MS / _EVERY_MS): mincore calls held as by a busy pmap mutex */
 static void st_hook(void (*_Atomic *h)(int), int step) {
   void (*f)(int) = atomic_load_explicit(h, memory_order_acquire);
   if (f) f(step);
@@ -1149,8 +1150,26 @@ static _Atomic uint64_t g_st_nf_mincore, g_st_nf_cached, g_st_nf_cold;
 /* the time of the workers' mincore(2) calls (flake row 103: under page reclaim a worker was seen in pmap_mincore() during a 1.3 s stall): the longest, and how many took 1 ms or more,
  * 100 ms or more (two clock reads around a system call; the readers of the tables and store_image_resident()) */
 static _Atomic uint64_t g_st_nf_mc_max_us, g_st_nf_mc_slow1, g_st_nf_mc_slow100;
+/* (tests, flake 103: a call inside a stall window waits until the window ends, as a caller of mincore waits for the pmap mutex that another thread holds; the windows start every every_ms
+ * from the first call, the first one after a whole period) */
+static void st_test_mincore_stall(uint32_t ms) {
+  static _Atomic uint64_t base;
+  uint32_t every = atomic_load_explicit(&store_test_mincore_stall_every_ms, memory_order_relaxed);
+  if (every <= ms) every = ms + 2500u;
+  const uint64_t now = st_now_ms();
+  uint64_t b = atomic_load_explicit(&base, memory_order_relaxed);
+  if (b == 0 && !atomic_compare_exchange_strong_explicit(&base, &b, now, memory_order_relaxed, memory_order_relaxed)) {}
+  if (b == 0) return;
+  const uint64_t rel = now - b, into = rel % every;
+  if (rel < every || into >= ms) return;
+  const uint64_t left = ms - into;
+  struct timespec ts = { .tv_sec = (time_t)(left / 1000u), .tv_nsec = (long)(left % 1000u) * 1000000L };
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
 static int st_mincore_timed(const void *a, size_t len, char *vec) {
   const uint64_t t0 = st_now_us();
+  const uint32_t stall = atomic_load_explicit(&store_test_mincore_stall_ms, memory_order_relaxed);
+  if (__builtin_expect(stall != 0, 0)) st_test_mincore_stall(stall);
   const int rc = mincore(a, len, vec);
   const uint64_t d = st_now_us() - t0;
   if (__builtin_expect(d >= 1000u, 0)) {
