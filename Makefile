@@ -677,7 +677,7 @@ karidns-dbloader: dbloader-check-drivers $(DBLOADER_SRCS)
 
 # B7a (carried over from B6b): the loader under ThreadSanitizer, same flags as karidns-tsan
 karidns-dbloader-tsan: dbloader-check-drivers $(DBLOADER_SRCS)
-	$(CC_DEPS) $(TSAN_CFLAGS) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-tsan $(LDFLAGS) $(TSAN_LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(TSAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-tsan $(LDFLAGS) $(TSAN_LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # B12: the loader under AddressSanitizer / UBSan (the check mode reads hostile database content; the shell tests of karicheck db run it
 # with LOADER=./karidns-dbloader-asan KC=./karicheck-asan)
@@ -687,7 +687,7 @@ karidns-dbloader-asan: dbloader-check-drivers $(DBLOADER_SRCS)
 # 0.7 first-fill latency: the loader with the TEST-ONLY switches (-DKARIDNS_TEST_EVICT, as karidns-evict; ASan / UBSan): KARIDNS_TEST_FETCH_DELAY_MS, a slow database
 # (tests/run_db_firstfill_latency_test.sh).  Never installed; the instrumented loader of `make coverage` has the switches too.
 karidns-dbloader-evict: dbloader-check-drivers $(DBLOADER_SRCS)
-	$(CC_DEPS) $(ASAN_CFLAGS) $(BREW_CFLAGS) $(DARWIN_CFLAGS) -DKARIDNS_TEST_EVICT $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-evict $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
+	$(CC_DEPS) $(ASAN_CFLAGS) -DKARIDNS_TEST_EVICT $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-evict $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # 0.6.0 karidns-zone (docs/karidns-zone.md): the command line of the ZoneImporter / ZoneExporter.  It links the DB drivers of DB_DRIVERS like
 # karidns-dbloader and runs as an ordinary user.  make karidns-zone DB_DRIVERS="sqlite3 postgresql"
@@ -2044,7 +2044,7 @@ clean-fuzz:
 	rm -f $(FUZZ_DAG_REPLAY_PCAP_READER_TARGET) $(FUZZ_DAG_REPLAY_DIFF_TARGET) $(FUZZ_DAG_TCP_REASSEMBLY_TARGET) $(FUZZ_DAG_ITER_TARGET) $(FUZZ_TAPSTAT_TARGET)
 
 ASAN_TARGET = karidns-asan
-ASAN_CFLAGS = -O1 -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -fPIE $(VERSION_DEF)
+ASAN_CFLAGS = -O1 -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS)
 ASAN_OBJS = $(SRCS:.c=.asan.o)
 
 asan: $(ASAN_TARGET)
@@ -2057,7 +2057,7 @@ $(ASAN_TARGET): $(ASAN_OBJS)
 	$(CC) $(ASAN_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 TSAN_TARGET = karidns-tsan
-TSAN_CFLAGS = -O1 -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -g -fsanitize=thread -fPIE $(VERSION_DEF)
+TSAN_CFLAGS = -O1 -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -g -fsanitize=thread -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS)
 TSAN_LDFLAGS = -fsanitize=thread -pie
 TSAN_OBJS = $(SRCS:.c=.tsan.o)
 
@@ -2096,10 +2096,10 @@ dag-asan: $(DAG_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(DAG_ASAN_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
 dnsqps-asan: $(DNSQPS_SRCS)
-	$(CC_DEPS) $(ASAN_CFLAGS) $(BREW_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS)
 
 dnsqps-tsan: $(DNSQPS_SRCS)
-	$(CC_DEPS) $(TSAN_CFLAGS) $(BREW_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm $(DQ_XDP_LIBS)
+	$(CC_DEPS) $(TSAN_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm $(DQ_XDP_LIBS)
 
 KARICTL_ASAN_SRCS = tools/karictl.c dns_mem_advice.c
 karictl-asan: $(KARICTL_ASAN_SRCS)

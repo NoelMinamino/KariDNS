@@ -333,6 +333,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   already for the zones of the store. Behaviour note: a zone read for a NOTIFY stays in memory
   afterwards and leaves it under `memory-limit` like any other, as with the zone store. Test:
   `run_db_notify_test.sh` (with `karidns-evict`), `test_dynamic_update_engine`.
+- **`make karidns-dbloader-asan` failed on FreeBSD with the SQLite3 driver only**: the sanitizer flags lacked the
+  `/usr/local/include` the normal build has, so `sqlite3.h` was not found (CI built it with libpq, whose include
+  directory is the same). `ASAN_CFLAGS` and `TSAN_CFLAGS` now carry the search paths of `CFLAGS` (every ASan /
+  TSan build, `karidns-zone-asan` too).
 - **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
