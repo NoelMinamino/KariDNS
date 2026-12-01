@@ -10,8 +10,8 @@
 #
 # A mock server on 127.0.0.1#PORT answers every query (QR AA, NOERROR, one A 192.0.2.1) and, at the first query, sends two strays from a second
 # socket (another port) to the client's port: one with an id no query has (40000) and one with the id of a query that is still to come or
-# pending (2).  Both clients must see every query answered once, nothing bad, and foreign=2.  The old clients fail it (received=42, answered=41,
-# unanswered=-1, bad=2).  About 2 s; needs perl, else SKIP.
+# pending (2).  Both clients must see every query answered once, nothing bad, and foreign=2.  The old clients fail it the way CI did: received=42,
+# answered=41, unanswered=-1, bad=3 (the stray with id 2 took the place of the real answer, which then counted as bad too).  About 3 s; needs perl, else SKIP.
 # ==============================================================================
 . "$(dirname "$0")/lib_proc.sh"
 set -u
