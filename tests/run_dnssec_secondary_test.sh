@@ -68,8 +68,10 @@ trap cleanup EXIT INT TERM
 
 fail() {
     echo "[FAIL] $*"
-    for f in "$W"/diff.txt "$W"/noanswer.txt "$W"/primary.log "$W"/ext.log "$W"/ixfr.log "$W"/relay.log; do
-        [ -s "$f" ] && { echo "=== $f ==="; tail -n 60 "$f"; }
+    [ -s "$W/noanswer.txt" ] && { echo "=== $W/noanswer.txt ==="; head -n 150 "$W/noanswer.txt"; }
+    for f in "$W"/diff.txt "$W"/primary.log "$W"/ext.log "$W"/ixfr.log "$W"/relay.log; do
+        # (without the karictl ipcstats lines of ask_diag(): one per query to the primary)
+        [ -s "$f" ] && { echo "=== $f ==="; grep -v '\[Control\] key "(main)": ipcstats$' "$f" | tail -n 60; }
     done
     exit 1
 }
