@@ -261,7 +261,7 @@ extern _Atomic int db_store_test_bits_fail;               /* the bit of the n-th
 extern _Atomic int db_store_test_un_delete_fail;          /* the n-th delete of a sweep of the zones the store cannot name fails (0: off) */
 extern _Atomic int db_store_test_ren_delete_fail;         /* the n-th registry delete of an old name (a renamed zone) or of a zone of the heap directory (an entry, a change's delete) fails (0: off) */
 extern _Atomic int db_store_test_plog_fail;                       /* the log of a growth of the attach table that is being prepared cannot grow (the number of times) */
-extern void (*_Atomic db_store_test_prep_hook)(int where);       /* the thread that prepares the growth of the attach table calls this (where 0) after it has copied the table and before it takes the lock */
+extern void (*_Atomic db_store_test_prep_hook)(int where);       /* the thread that prepares the growth of the attach table calls this when it starts, before its read section (where 1), and after it has copied the table, before it takes the lock (where 0) */
 struct dbdir_rec;
 extern void (*_Atomic db_store_test_batch_hook)(struct dbdir_rec *rec);   /* called for the record of every job of a batch of attaches just before the batch is registered */
 extern _Atomic bool db_store_test_hot_pending;                    /* the threads of hot.list see attach requests of queries that wait (tests: they are never starved by them) */
