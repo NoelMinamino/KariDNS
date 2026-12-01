@@ -6,7 +6,8 @@
 D=$(cd "$(dirname "$0")" && pwd); . "$D/bench.conf"
 H=$SERVER_DIR; PGP=$PG_PORT; PGS=$H/pgsock; PGD=$H/pgdata; export PGOPTIONS="-c client_min_messages=warning"
 mkdir -p $H/db $PGS; chmod 755 $H $H/db $PGS
-if [ ! -d $PGD ]; then
+HAVEPG=1; command -v initdb >/dev/null || { HAVEPG=0; echo "no initdb: the PostgreSQL databases are skipped (SQLite3 only)"; }
+if [ $HAVEPG = 1 ] && [ ! -d $PGD ]; then
   initdb -D $PGD -U $PG_USER --encoding=UTF8 --locale=C --auth=trust > $H/pg_initdb.log 2>&1 || exit 1
   cat >> $PGD/postgresql.conf <<X
 listen_addresses = ''
@@ -16,7 +17,7 @@ max_connections = 100
 shared_buffers = 512MB
 X
 fi
-pg_ctl -D $PGD -l $H/pg.log -w -t 60 start > /dev/null || exit 1
+[ $HAVEPG = 1 ] && { pg_ctl -D $PGD -l $H/pg.log -w -t 60 start > /dev/null || exit 1; }
 for N in ${SIZES:-$CHAIN_SIZES}; do
   perl -e '
     my $n = shift; my $c = 400; my (@d, @r); my $id = 0;
@@ -34,6 +35,7 @@ for N in ${SIZES:-$CHAIN_SIZES}; do
     S=$H/$V/src; DB=$H/db/${V}_$N.sqlite3; rm -f $DB
     sqlite3 $DB < $S/tests/db/pdns_schema.sqlite3.sql && sqlite3 $DB < $S/db/karidns_ext.sqlite3.sql && sqlite3 $DB < $H/data$N.sql || echo "sqlite FAILED $V $N"
     chmod 644 $DB; sudo chown $KARIDNS_USER $DB
+    if [ $HAVEPG = 0 ]; then echo "$V $N: sqlite domains=$(sqlite3 $DB 'select count(*) from domains') records=$(sqlite3 $DB 'select count(*) from records')"; continue; fi
     DBN=bench_${V}_$N; psql -X -q -At -U $PG_USER -h $PGS -p $PGP -d postgres -c "DROP DATABASE IF EXISTS $DBN" -c "CREATE DATABASE $DBN" || exit 1
     P="psql -X -q -At -v ON_ERROR_STOP=1 -U $PG_USER -h $PGS -p $PGP -d $DBN"
     $P -f $S/tests/db/pdns_schema.pgsql.sql >/dev/null && $P -f $S/db/karidns_ext.pgsql.sql >/dev/null && $P -f $H/data$N.sql >/dev/null || echo "pg FAILED $V $N"
@@ -43,5 +45,5 @@ for N in ${SIZES:-$CHAIN_SIZES}; do
     echo "$V $N: sqlite domains=$(sqlite3 $DB 'select count(*) from domains') records=$(sqlite3 $DB 'select count(*) from records') pg records=$($P -c 'select count(*) from records')"
   done
 done
-pg_ctl -D $PGD -m fast -w stop >/dev/null
+[ $HAVEPG = 1 ] && pg_ctl -D $PGD -m fast -w stop >/dev/null
 echo GENDB-DONE

@@ -53,5 +53,10 @@ CHAIN_FORMS="A B"
 CHAIN_FLOWS="192 24"                # client flows (sockets / clients)
 CHAIN_TOOLS="dnsqps dnsperf"        # both tools on every row
 
+# ---- shortening a run (smoke tests; not for results) ----
+# Set in the environment, not here:  KNEE_SECS=8 KNEE_LADDER="20 50 100 200 400" sh cell.sh k_v07 100 A
+# KNEE_SECS = seconds of every knee and latency run (default 30; the probe stays 10 s, at least 5);  KNEE_LADDER = the rate ladder in kqps
+# (default: the full ladder 1 .. 1100).  A knee equal to the top of a short ladder is only "at least".
+
 # ---- source-address spread mode (README "Many source addresses"; dnsqps only, netmap) ----
 # SRC_PREFIX=198.18.0.0/20          # uncomment or export per run: 4096 source addresses; use $CLIENT_IP/32 for the one-address control row

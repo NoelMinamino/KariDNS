@@ -9,15 +9,17 @@
 # is its own column, not a criterion.  A knee is reported client-bound when any knee-phase run at or above it has the flag (knees.txt).
 TOOL=$1; FL=$2; NAME=$3; SZ=$4; FORM=$5; START=$6
 . "$(dirname "$0")/lib.sh"; mkdir -p $RD/raw/runs
-CB_STOP_PCT=${CB_STOP_PCT:-93}; CB_FLAG_PCT=${CB_FLAG_PCT:-99}; CB_MIN_RATE=${CB_MIN_RATE:-50000}
+CB_STOP_PCT=${CB_STOP_PCT:-93}; CB_FLAG_PCT=${CB_FLAG_PCT:-99}; CB_MIN_RATE=${CB_MIN_RATE:-50000}; KNEE_SECS=${KNEE_SECS:-30}
 TAB=$(printf '\t')
 LAB=${TOOL}_${NAME}_${SZ}_${FORM}_f${FL}${SUF}; LOG=$RD/raw/$LAB.log; log() { echo "$*" | tee -a $LOG >&2; }
 [ -n "$SRC_PREFIX" ] && [ $TOOL = dnsperf ] && { echo "dnsperf has no source range: SRC_PREFIX is for dnsqps only" >&2; exit 2; }
-LAD="1 2 3 5 6 7 8 10 12 14 16 18 20 23 26 30 34 38 43 48 54 60 68 76 85 95 105 120 135 150 170 190 215 240 270 300 330 360 400 440 480 520 560 600 640 680 720 760 800 840 880 920 960 1000 1050 1100"
+LAD=${KNEE_LADDER:-"1 2 3 5 6 7 8 10 12 14 16 18 20 23 26 30 34 38 43 48 54 60 68 76 85 95 105 120 135 150 170 190 215 240 270 300 330 360 400 440 480 520 560 600 640 680 720 760 800 840 880 920 960 1000 1050 1100"}
 N=$(echo $LAD | awk '{print NF}'); ladv() { echo $LAD | awk -v i=$1 '{print $(i+1)}'; }      # ladv I = the I-th (0-based) rate of the ladder, in kqps
 PIDS=$(srv "$SRVSH pids" | tr '\n' ' ')
 jn() { sed -n "s/.*\"$1\":\([0-9.e+-]*\).*/\1/p" $2 | head -1; }
 dpn() { sed -n "s/^ *$1: *\([0-9.]*\).*/\1/p" $2 | head -1; }
+# dpct Q FILE: the Q-quantile (seconds, the upper edge of its bucket) of dnsperf's latency histogram (only the lat phase asks for it)
+dpct() { awk -v q=$1 '$2=="-" && $3 ~ /:$/ { h=$3; sub(/:/, "", h); n++; hi[n]=h+0; c[n]=$4+0; t+=c[n] } END { if (!t) exit; for (i=1; i<=n; i++) { s+=c[i]; if (s >= q*t) { printf "%.9f", hi[i]; exit } } }' $2; }
 tsv() { _o=$1; shift; for _a in "$@"; do _o=$_o$TAB$_a; done; printf '%s\n' "$_o"; }
 # run RATE PHASE RUNNO SECS -> sets PASS (1 pass, 0 lost > 0.1 %, 2 client-bound), and appends the TSV line
 run() {
@@ -31,7 +33,7 @@ run() {
   local F=$RD/raw/runs/$T.res sent comp lost sq p50 p99
   if [ "$TOOL" = dnsqps ]; then sent=$(jn sent $F); comp=$(jn completed $F); lost=$(jn lost $F); sq=$(jn sent_qps $F); p50=$(jn p50 $F); p99=$(jn p99 $F)
   else sent=$(dpn "Queries sent" $F); comp=$(sed -n 's/^ *Queries completed: *\([0-9]*\).*/\1/p' $F | head -1); lost=$(sed -n 's/^ *Queries lost: *\([0-9]*\).*/\1/p' $F | head -1)
-       sq=$(awk -v s=$sent -v t=$(dpn "Run time (s)" $F) 'BEGIN{printf "%.0f", (t>0? s/t : 0)}'); p50=""; p99=""; fi
+       sq=$(awk -v s=$sent -v t=$(dpn "Run time (s)" $F) 'BEGIN{printf "%.0f", (t>0? s/t : 0)}'); p50=$(dpct 0.50 $F); p99=$(dpct 0.99 $F); fi
   [ -z "$sent" ] && { log "no result for $T"; PASS=0; return; }
   local snd=$(grep snd_rss $F | tail -1); local srss scm scp
   srss=$(echo "$snd" | sed -En 's/.*snd_rss_max_kib=([0-9]+).*/\1/p'); scm=$(echo "$snd" | sed -En 's/.*snd_cpu_mean_pct=([0-9]+).*/\1/p'); scp=$(echo "$snd" | sed -En 's/.*snd_cpu_peak_pct=([0-9]+).*/\1/p')
@@ -53,7 +55,7 @@ evalrate() {
   local R=$1 ok=0 bad=0 cb=0 n
   for n in 1 2 3; do
     if [ $ok -ge 2 ] || [ $bad -ge 2 ]; then break; fi
-    run $R knee $n 30; case $PASS in 1) ok=$((ok+1));; 2) cb=1; bad=$((bad+1));; *) bad=$((bad+1));; esac
+    run $R knee $n $KNEE_SECS; case $PASS in 1) ok=$((ok+1));; 2) cb=1; bad=$((bad+1));; *) bad=$((bad+1));; esac
   done
   if [ $ok -ge 2 ]; then RES=pass; elif [ $cb = 1 ]; then RES=cbound; else RES=fail; fi
   log "RATE ${R} $RES ($ok of $((ok+bad)))"
@@ -87,6 +89,6 @@ if [ $lo -ge 0 ] && [ $hi -gt $lo ]; then
   done
 fi
 log "KNEE $LAB ${best} qps (client-bound=$CB)"
-if [ $best -gt 0 ]; then run $((best/2)) lat 1 30; fi
+if [ $best -gt 0 ]; then run $((best/2)) lat 1 $KNEE_SECS; fi
 CB=$(awk -F'\t' -v l=$LAB -v b=$best '$1==l && $7=="knee" && $8>=b && $27==1{f=1} END{print f+0}' $RD/raw/runs.tsv); echo "$LAB $best $CB" >> $RD/raw/knees.txt
 log "== done $(date)"

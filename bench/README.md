@@ -11,7 +11,7 @@ All names and addresses in this directory are placeholders (`*.test`, `*.example
 For every server, domain count and CPU form, with the same zone data and the same query file:
 
 * **The knee**: the highest query rate the server answers with at most 0.1 % lost queries. A rate passes when 2 of 3 runs of 30 s lose at most 0.1 %. The search walks a fixed rate ladder (gallop up from a start rate set by a 10 s probe, then bisect).
-* **Latency**: p50 and p99 in one 30 s run at 50 % of the knee.
+* **Latency**: p50 and p99 in one 30 s run at 50 % of the knee (`dnsqps` reports them; for `dnsperf` they are read from its latency histogram, the upper edge of the bucket that holds the quantile).
 * **Server resources**: RSS right after the zones are loaded, the peak RSS in every run, CPU mean and peak (100 = one CPU, sampled every second over the whole process tree, PostgreSQL's tree as its own columns), the time from start to "answering", and the ZFS ARC size where there is one.
 * **Sender resources**: CPU mean and peak and RSS of `dnsqps` or `dnsperf`, sampled every second as their own columns (a row you cannot trust shows a busy sender).
 * **Both load generators on every row**, with the same query file and the same thread count: `dnsqps` (built from this repository, `make dnsqps`) and `dnsperf` 2.x. Two tools that agree show the number is the server's; two that disagree show a limit of a tool.
@@ -60,11 +60,13 @@ Data: `gen.pl N` makes N domains `zK.test`, each SOA + 2 NS + 7 A (10 records), 
 
 ## Step by step
 
+Run the driver commands from this directory (`bench/`). If you interrupt a chain, the server of the running cell stays up; the next `cell.sh` stops it first (or run `sh server/server.sh stop` on the server host).
+
 1. **Prepare the hosts.** Create the bench user on both, with ssh key login (`SSH_KEY`) and passwordless `sudo` on the server host. Create `SERVER_DIR` and `CLIENT_DIR` owned by it. Install the servers you compare (packages are fine; BIND may also run from an extracted package if you set `BIND_LIBDIR`).
 2. **Build.** On the server host, build each KariDNS you want to measure in `SERVER_DIR/<tag>/src` (for example a checkout of the tag, then `./configure --with-db-drivers="sqlite3 postgresql" && make karidns karidns-dbloader`; see `docs/building.md`). The DB rows need the SQLite3 and PostgreSQL drivers and the `db/` and `tests/db/` schema files of that same tree. On the client host build `dnsqps` (`make dnsqps`) and install it as `DNSQPS_BIN`; install the `dnsperf` package.
 3. **Configure.** `cp bench.conf.example bench.conf` and edit: hosts, addresses, directories, `CHAIN_*`. Nothing in the scripts names a host.
 4. **Deploy.** `sh deploy.sh` copies the scripts and templates and makes `data<N>/zones` and `q<N>.txt`.
-5. **Try one cell** before the chain: `sh cell.sh k_v07 100 A`. Watch the log in `results/raw/` (one file per knee). The cell stops the server at the end.
+5. **Try one cell** before the chain: `sh cell.sh k_v07 100 A`. Watch the log in `results/raw/` (one file per knee). The cell stops the server at the end. To check the set-up in a few minutes (a smoke test, never a result): `KNEE_SECS=8 KNEE_LADDER="20 50 100 200 400" sh cell.sh k_v07 100 A` (8 s runs on a short ladder; a knee equal to the top of the ladder is only "at least").
 6. **Run the chain.** `sh chain.sh` (resumable: run it again after an interruption). It makes the databases for the DB rows once (`gendb.sh`). A full chain of the default list takes about a day; shorten `CHAIN_SERVERS`, `CHAIN_SIZES`, `CHAIN_FLOWS` or `CHAIN_TOOLS` to what you need.
 7. **Retry client-bound cells.** `sh chain.sh retry-cb`.
 8. **Summarise.** `perl flags.pl results/raw && perl summ.pl results/raw > summary.md`.
@@ -122,6 +124,7 @@ All of them are the text the benchmark scripts generated for the measured runs, 
 ## Known limits
 
 * `server.sh` expects FreeBSD (`daemon`, `cpuset`, `jail`, `ps -H` and `cpuset -g -t` output). The ZFS ARC column is 0 elsewhere.
+* `gendb.sh` skips the PostgreSQL databases (and says so) when `initdb` is not installed; the SQLite3 rows still work.
 * The data of `gendb.sh` duplicates the records of `gen.pl`; change both together.
 * `ready` checks that `www.z1.test`, the middle and the last domain answer an `A` in `192.0.2.0/24`; a server that answers early for part of the zones (a database zone that is still filling) is waited for by that check only for those three names, not for all zones.
 * The PostgreSQL rows need a build with the PostgreSQL driver and the loader role file `db/karidns_loader_role.pgsql.sql` of the same tree.
