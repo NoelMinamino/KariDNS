@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-02" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -1430,25 +1430,31 @@ which hold nothing); times that count stayed above 0 for 10 s with no request
 pending, which is a bug (a WARNING says so once; it should always be 0)
 .TP 8
 \fBstore.cold_page.mincore\fR, \fB.cached\fR, \fB.not_resident\fR
-0.7: the workers' first lookup of a query reads no page of the store's name
-index that is not known to be in memory: the pages the residency thread looked
-at with \fBmincore(2)\fR (a worker never calls it), the pages a worker had found
-resident in the last second or so (16,384 remembered per worker), the lookups
-that met a page not known resident (each ends a lookup: the name is handed to a
-store thread)
+0.7: the workers' first lookup of a query reads no slot of the store's name
+index whose page is not known to be in memory: the \fBmincore(2)\fR calls of the
+residency thread and of the seeds (a worker never calls it), the slots a worker
+read because the residency bitmap of the index called their page resident (one
+bit a page, no system call), the lookups that met a page not known resident
+(each ends a lookup: the name is handed to a store thread)
 .TP 8
-\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_entries\fR
-0.7: the residency table the workers read instead of calling \fBmincore(2)\fR
-(which waits for the process's page-table lock, the one every page fault and the
-page daemon take): looks that found a page seen resident in the last 0.5 to 1 s,
-an entry too old, no entry (both of the last are handed off and asked about);
-asks put on the residency thread's ring, asks dropped because the ring (4,096)
-was full; entries the residency thread wrote for an ask; pages that had left
-memory while the table still called them resident (a worker may have waited for
-the disk on such a page once); entries the store threads wrote for what they
-read; resident pages of the name index found by the residency thread's sweeps
-(the whole index every 250 ms); the size of the table (RAM / 64 KiB entries of 8
-bytes, 16,384 to 4M)
+\fBstore.cold_page.res_ix_swept\fR, \fB.res_ix_found\fR, \fB.res_ix_gone\fR, \fB.res_ix_seeded\fR, \fB.res_ix_recorded\fR
+0.7: the residency bitmap of the name index (one bit a 4 KiB page; a 100M-zone
+index about 64 KB): the pages the residency thread's sweep looked at (at most
+65,536 a second, a pass at most once a second), the bits it set, the bits it
+cleared (a page that had left memory while the bitmap called it resident: a
+worker may have waited for the disk on it once), the bits set by the seed when
+an index generation is published or the store opened (the warm-up after a
+restart), the bits the store threads set for the slots they read
+.TP 8
+\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_entries\fR
+0.7: the table of image pages the worker's attach reads instead of calling
+\fBmincore(2)\fR: looks that found a page seen resident in the last 0.5 to 1 s,
+an entry too old, no entry (both of the last leave the zone to the store
+threads' attach and ask about the page); asks put on the residency thread's
+ring, asks dropped because the ring (4,096) was full; entries the residency
+thread wrote for an ask; entries found gone while trusted; entries the store
+threads wrote for the images they read; the size of the table (RAM / 64 KiB
+entries of 8 bytes, 16,384 to 4M)
 .TP 8
 \fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
 0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,
