@@ -513,6 +513,7 @@ typedef struct {
   uint64_t hit, stale, miss;           /* the workers' looks that found a fresh entry, an entry too old, none (a stale or missing page is asked about and handed off) */
   uint64_t asked, dropped;             /* asks put on the ring; asks dropped (the ring was full) */
   uint64_t refreshed, gone, recorded;  /* entries the residency thread wrote; pages that had left memory while trusted (a worker may have faulted on them); entries the store threads wrote */
+  uint64_t swept;                      /* resident pages of the name index the sweeps found (every ST_RES_SWEEP_MS) */
   uint64_t entries;                    /* the size of the table (0: no store was opened) */
 } store_residency_counts_t;
 void     store_residency_counts(store_residency_counts_t *c);

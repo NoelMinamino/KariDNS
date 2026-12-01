@@ -2343,6 +2343,29 @@ static void test_reader_nofault(void) {
   CHECK(r1.dropped > r0.dropped);
   CHECK(store_residency_drain() > 0);
   atomic_store(&store_test_res_hold, false);
+  /* the sweep: the residency thread looks at the whole name index every 250 ms, so a resident page of it is known without an ask (a warm load over many zones is not handed off
+   * because its pages were not looked at in the last second); a zone just written is found by a worker's first lookup once a sweep has passed */
+  CHECK_EQ(put_i(s, 0, 11, 1, NULL), 0);
+  name_of(11, nm, sizeof(nm));
+  const uint32_t z11 = find_i(s, 0, 11);
+  store_residency_counts(&r0);
+  bool swept = false;
+  for (int k = 0; k < 200 && !swept; k++) {
+    usleep(10000);
+    store_residency_counts(&r1);
+    swept = r1.swept > r0.swept + 0 && k >= 30;                          /* (a sweep that started after the write: 300 ms at least) */
+  }
+  CHECK(swept);
+  store_nofault_counts(&m0, &c0, &n0);
+  store_residency_counts(&r0);
+  (void)store_reader_nofault(true);
+  store_read_lock();
+  CHECK(store_find_cand(s, 0, nm, strlen(nm), cand, 4) >= 1 && cand[0] == z11);
+  store_read_unlock();
+  CHECK(!store_reader_cold());
+  store_residency_counts(&r1);
+  CHECK_EQ(r1.miss + r1.stale, r0.miss + r0.stale);                      /* (no miss: the sweep knew the pages) */
+  name_of(4, nm, sizeof(nm));
   store_nofault_counts(&m0, &c0, &n0);
   /* every page taken for not resident: the name index gives up at once and says so (the caller, dns_db_store.c dir_find(), answers zref.cold, not "no such zone");
    * the zone cells are not looked at (0.7 gate: the lookup reads them a few microseconds after the index; checking them cost the warm queries more than their rare fault) */

@@ -671,6 +671,7 @@ static void add_extra(list_t *l) {
   U("store.cold_page.res_refreshed", x.res.refreshed);
   U("store.cold_page.res_gone", x.res.gone);
   U("store.cold_page.res_recorded", x.res.recorded);
+  U("store.cold_page.res_swept", x.res.swept);
   U("store.cold_page.res_entries", x.res.entries);
   U("store.cold_page.handed_off", x.cold_asked);
   U("store.cold_page.stale", x.cold_stale);

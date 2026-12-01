@@ -1263,7 +1263,7 @@ static void st_res_check(_Atomic uint64_t *t, uintptr_t pg) {
   }
   w = atomic_load_explicit(sl, memory_order_relaxed);
   if ((w >> 16) != (uint64_t)pg) return;
-  if (w & ST_RES_ASKED) atomic_fetch_add_explicit(&g_res_gone, 1, memory_order_relaxed);       /* (it left while the workers trusted it: a worker may have waited for the disk on it) */
+  if ((w & ST_RES_ASKED) || st_res_age(w, e) <= 1u) atomic_fetch_add_explicit(&g_res_gone, 1, memory_order_relaxed);       /* (it left while the workers trusted it: a worker may have waited for the disk on it) */
   (void)atomic_compare_exchange_strong_explicit(sl, &w, 0, memory_order_relaxed, memory_order_relaxed);
 }
 /* take up to max asks off the ring; 0 when another drainer runs or the ring is empty */
@@ -1294,11 +1294,72 @@ static unsigned g_res_users;
 static pthread_t g_res_thr;
 static bool g_res_thr_on;
 static _Atomic bool g_res_stop;
+#define ST_RES_STORES 8u                  /* (the open stores whose name index is swept: one in the server, a few in the tests) */
+#define ST_RES_SWEEP_MS 250u              /* the name index is looked at whole this often: its resident pages never age out while they stay resident */
+#define ST_RES_SWEEP_PAGES 1024u          /* pages a mincore() call of the sweep looks at (its vector is on the stack) */
+static store_t *g_res_st[ST_RES_STORES];  /* (under g_res_mu) */
+static _Atomic uint64_t g_res_swept;
+/* the sweep of one range: one mincore() for ST_RES_SWEEP_PAGES pages; a resident page gets a fresh entry, a page that is not resident loses its entry (counted as gone when it was trusted) */
+static void st_res_sweep_range(_Atomic uint64_t *t, uintptr_t base, size_t len) {
+  char vec[ST_RES_SWEEP_PAGES];
+  const uintptr_t first = base >> ST_NF_PAGE_SHIFT, end = (base + len + ((uintptr_t)1 << ST_NF_PAGE_SHIFT) - 1) >> ST_NF_PAGE_SHIFT;
+  for (uintptr_t pg = first; pg < end && !atomic_load_explicit(&g_res_stop, memory_order_relaxed); pg += ST_RES_SWEEP_PAGES) {
+    const size_t n = (size_t)(end - pg < ST_RES_SWEEP_PAGES ? end - pg : ST_RES_SWEEP_PAGES);
+    atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
+    if (st_mincore_timed((void *)(pg << ST_NF_PAGE_SHIFT), n << ST_NF_PAGE_SHIFT, vec) != 0) return;     /* (the mapping went: a newer generation is swept next time) */
+    const uint64_t e = st_res_epoch_now();
+    uint64_t in = 0;
+    for (size_t i = 0; i < n; i++) {
+      const uintptr_t p = pg + i;
+      _Atomic uint64_t *sl = st_res_slot(t, p);
+      uint64_t w = atomic_load_explicit(sl, memory_order_relaxed);
+      if (vec[i] & 1) {
+        in++;
+        if ((w >> 16) != (uint64_t)p || (w & ST_RES_ASKED) || (w & 0xFFFu) != e) atomic_store_explicit(sl, ((uint64_t)p << 16) | e, memory_order_relaxed);
+      } else if ((w >> 16) == (uint64_t)p) {
+        if (st_res_age(w, e) <= 1u) atomic_fetch_add_explicit(&g_res_gone, 1, memory_order_relaxed);
+        (void)atomic_compare_exchange_strong_explicit(sl, &w, 0, memory_order_relaxed, memory_order_relaxed);
+      }
+    }
+    atomic_fetch_add_explicit(&g_res_swept, in, memory_order_relaxed);
+  }
+}
+/* the name index of every open store (what the workers' no-fault lookups read: store_find_cand()); the ranges are taken in a read section and swept after it (a mincore() held by the
+ * kernel holds no grace period of the writers), and the registry's mutex is only tried (a store_close() that waits for this thread is never waited for) */
+static void st_res_sweep(void) {
+  _Atomic uint64_t *t = atomic_load_explicit(&g_res, memory_order_acquire);
+  if (!t || pthread_mutex_trylock(&g_res_mu) != 0) return;
+  uintptr_t base[ST_RES_STORES];
+  size_t len[ST_RES_STORES];
+  unsigned n = 0;
+  rcu_aux_read_lock();
+  for (unsigned i = 0; i < ST_RES_STORES; i++) {
+    const ixgen_t *g = g_res_st[i] ? atomic_load_explicit(&g_res_st[i]->ix, memory_order_acquire) : NULL;
+    if (g && g->slots && g->maplen) {
+      base[n] = (uintptr_t)g->slots;
+      len[n++] = g->maplen;
+    }
+  }
+  rcu_aux_read_unlock();
+  pthread_mutex_unlock(&g_res_mu);
+  for (unsigned i = 0; i < n; i++) st_res_sweep_range(t, base[i], len[i]);
+}
 static void *st_res_main(void *arg) {
   (void)arg;
   long nap_us = 1000;
+  uint64_t last_sweep = 0;
   while (!atomic_load_explicit(&g_res_stop, memory_order_acquire)) {
-    if (!atomic_load_explicit(&store_test_res_hold, memory_order_relaxed) && st_res_drain(1024)) {
+    if (atomic_load_explicit(&store_test_res_hold, memory_order_relaxed)) {
+      struct timespec ts = { 0, 1000000L };
+      nanosleep(&ts, NULL);
+      continue;
+    }
+    const uint64_t now = st_now_ms();
+    if (now - last_sweep >= ST_RES_SWEEP_MS) {
+      last_sweep = now;
+      st_res_sweep();
+    }
+    if (st_res_drain(1024)) {
       nap_us = 1000;
       continue;
     }
@@ -1316,10 +1377,15 @@ static uint64_t st_res_entries(uint64_t physmem) {
   while (n < want && n < (1u << 22)) n <<= 1;
   return n;
 }
-static void st_res_start(uint64_t physmem) {
+static void st_res_start(store_t *s) {
   pthread_mutex_lock(&g_res_mu);
+  for (unsigned i = 0; i < ST_RES_STORES; i++)
+    if (!g_res_st[i]) {
+      g_res_st[i] = s;
+      break;
+    }
   if (!atomic_load_explicit(&g_res, memory_order_relaxed)) {
-    const uint64_t n = st_res_entries(physmem);
+    const uint64_t n = st_res_entries(s->physmem);
     _Atomic uint64_t *t = calloc((size_t)n, sizeof(*t));
     if (t) {
       for (uint64_t i = 0; i < ST_RES_RING; i++) atomic_store_explicit(&g_res_ring[i].seq, i, memory_order_relaxed);
@@ -1333,8 +1399,10 @@ static void st_res_start(uint64_t physmem) {
   }
   pthread_mutex_unlock(&g_res_mu);
 }
-static void st_res_stop(void) {
+static void st_res_stop(store_t *s) {
   pthread_mutex_lock(&g_res_mu);
+  for (unsigned i = 0; i < ST_RES_STORES; i++)
+    if (g_res_st[i] == s) g_res_st[i] = NULL;
   if (g_res_users && --g_res_users == 0 && g_res_thr_on) {
     atomic_store_explicit(&g_res_stop, true, memory_order_release);
     pthread_join(g_res_thr, NULL);
@@ -1351,6 +1419,7 @@ void store_residency_counts(store_residency_counts_t *c) {
   c->refreshed = atomic_load_explicit(&g_res_refreshed, memory_order_relaxed);
   c->gone = atomic_load_explicit(&g_res_gone, memory_order_relaxed);
   c->recorded = atomic_load_explicit(&g_res_recorded, memory_order_relaxed);
+  c->swept = atomic_load_explicit(&g_res_swept, memory_order_relaxed);
   c->entries = atomic_load_explicit(&g_res, memory_order_relaxed) ? atomic_load_explicit(&g_res_mask, memory_order_relaxed) + 1u : 0;
 }
 
@@ -10244,7 +10313,7 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
     atomic_store_explicit(&s->ra_done, true, memory_order_release);
   }
   bg_start(s);                                        /* the flusher (0.7 fix A); without it the writers make the due commits and checkpoints after the mutex */
-  st_res_start(s->physmem);                           /* the residency table and its thread (flake 103) */
+  st_res_start(s);                                  /* the residency table and its thread (flake 103) */
   s->rec.open_us = st_now_us() - t0;
   if (s->rec.records_replayed || s->rec.rebuilt || s->rec.used_older_super)
     st_log(s, 4, "store: recovered: %" PRIu64 " journal records, rebuilt=%d, older superblock=%d", s->rec.records_replayed,
@@ -10281,7 +10350,7 @@ fail:
 
 int store_close(store_t *s) {
   if (!s) return -EINVAL;
-  st_res_stop();
+  st_res_stop(s);
   ra_stop_join(s);
   bg_stop_join(s);
   dx_stop_join(s);                                    /* (the delta stays for the clean checkpoint: SBF_BULK_CK, the next open rebuilds ix / sx: Q4) */
