@@ -506,6 +506,7 @@ bool     store_reader_nofault(bool on);          /* the mode before the call */
 bool     store_reader_nofault_init(void);        /* the thread's cache of pages found resident (ST_NF_CACHE x 8 bytes, 128 KiB), made once at a worker's start, never on the query path; without it every page is looked at */
 bool     store_reader_cold(void);
 void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* pages looked at with mincore, found in the per-thread cache, found not resident */
+void     store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms);  /* the workers' mincore calls: the longest (us, since the start), how many took >= 1 ms, >= 100 ms */
 /* zid by (source, domain id, view) from the source index, or STORE_NONE */
 uint32_t store_find_source(const store_t *s, uint16_t source, int64_t domain_id, uint16_t view);
 /* zt + zc fields of a zone.  0, -ENOENT (free / out of range), -EBADMSG (CRC of the record wrong: a damaged zone; a

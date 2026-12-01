@@ -1146,6 +1146,26 @@ bool store_reader_nofault_init(void) {
   return t_st_nf_cache != NULL;
 }
 static _Atomic uint64_t g_st_nf_mincore, g_st_nf_cached, g_st_nf_cold;
+/* the time of the workers' mincore(2) calls (flake row 103: under page reclaim a worker was seen in pmap_mincore() during a 1.3 s stall): the longest, and how many took 1 ms or more,
+ * 100 ms or more (two clock reads around a system call; the readers of the tables and store_image_resident()) */
+static _Atomic uint64_t g_st_nf_mc_max_us, g_st_nf_mc_slow1, g_st_nf_mc_slow100;
+static int st_mincore_timed(const void *a, size_t len, char *vec) {
+  const uint64_t t0 = st_now_us();
+  const int rc = mincore(a, len, vec);
+  const uint64_t d = st_now_us() - t0;
+  if (__builtin_expect(d >= 1000u, 0)) {
+    atomic_fetch_add_explicit(&g_st_nf_mc_slow1, 1, memory_order_relaxed);
+    if (d >= 100000u) atomic_fetch_add_explicit(&g_st_nf_mc_slow100, 1, memory_order_relaxed);
+  }
+  uint64_t m = atomic_load_explicit(&g_st_nf_mc_max_us, memory_order_relaxed);
+  while (d > m && !atomic_compare_exchange_weak_explicit(&g_st_nf_mc_max_us, &m, d, memory_order_relaxed, memory_order_relaxed)) {}
+  return rc;
+}
+void store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms) {
+  *max_us = atomic_load_explicit(&g_st_nf_mc_max_us, memory_order_relaxed);
+  *slow_1ms = atomic_load_explicit(&g_st_nf_mc_slow1, memory_order_relaxed);
+  *slow_100ms = atomic_load_explicit(&g_st_nf_mc_slow100, memory_order_relaxed);
+}
 static _Thread_local bool t_st_nf_epoch_set;   /* the epoch is read at the first page this mode looks at (a query whose lookup asks the store nothing reads no clock) */
 bool store_reader_nofault(bool on) {
   bool was = t_st_nofault;
@@ -1179,7 +1199,7 @@ static bool st_page_resident(uintptr_t pg) {
   }
   char v = 0;
   atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
-  if (mincore((void *)(pg << ST_NF_PAGE_SHIFT), (size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) return true;   /* (an address mincore cannot tell about: read as before) */
+  if (st_mincore_timed((void *)(pg << ST_NF_PAGE_SHIFT),(size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) return true;   /* (an address mincore cannot tell about: read as before) */
   if (!(v & 1)) return false;                                  /* (MINCORE_INCORE; Linux has no name for it) */
   if (c) *c = ((uint64_t)pg << 12) | e;
   return true;
@@ -8776,7 +8796,7 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
   const size_t np = (size_t)((span + s->pagesz - 1) / s->pagesz);
   char vec[ST_RES_PAGES];
   if (np == 0 || np > ST_RES_PAGES) return false;
-  if (mincore(g->map + first, np * s->pagesz, vec) != 0) return false;
+  if (st_mincore_timed(g->map + first, np * s->pagesz, vec) != 0) return false;
   for (size_t i = 0; i < np; i++)
     if (!(vec[i] & 1)) return false;
   return true;

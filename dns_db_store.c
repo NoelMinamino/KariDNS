@@ -1820,6 +1820,7 @@ static bool extra_status_cb(store_extra_t *x) {
   park_attach_counts(&x->att_shed, &x->att_newest, &x->att_queued);
   park_fg_counts(&x->att_fg_waiting, &x->att_bg_requests, &x->att_fg_drift);
   store_nofault_counts(&x->cold_mincore, &x->cold_cached, &x->cold_pages);
+  store_mincore_times(&x->cold_mc_max_us, &x->cold_mc_slow1, &x->cold_mc_slow100);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;

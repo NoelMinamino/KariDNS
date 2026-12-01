@@ -659,6 +659,9 @@ static void add_extra(list_t *l) {
   U("store.cold_page.mincore", x.cold_mincore);
   U("store.cold_page.cached", x.cold_cached);
   U("store.cold_page.not_resident", x.cold_pages);
+  U("store.cold_page.mincore_max_us", x.cold_mc_max_us);
+  U("store.cold_page.mincore_slow_1ms", x.cold_mc_slow1);
+  U("store.cold_page.mincore_slow_100ms", x.cold_mc_slow100);
   U("store.cold_page.handed_off", x.cold_asked);
   U("store.cold_page.stale", x.cold_stale);
   U("store.cold_page.walks", x.cold_walks);
