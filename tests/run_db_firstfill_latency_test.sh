@@ -147,10 +147,16 @@ max_counters() {
 #   - a stall watch (perl): a REFUSED probe every 0.1 s (nx names: the cold path of a name with no zone) and the oversleep of its own timed waits (a stall of the
 #     whole VM or host delays the client as well, a stall of the server does not).  When a probe has no answer after 0.3 s it dumps at once the kernel stacks of
 #     every thread of the server, the loader and the clients (procstat -kk; ps -H: a thread in state R with no kernel wait is running or waits for a CPU) and the busiest processes of the host, at most FFL_DIAG_DUMPS times, 5 s apart.
+#   The two stalls after the fix of #337 (CI 2026-11-29 run 46296119775 and 2026-12-01 run 46574088066, nx lost too) had the same shape: kern.cp_time
+#   sys grew by about 680-700 ticks in 2-3 s (2.5 CPUs in the kernel, normally 60), the page daemon was running, and the only server threads not asleep
+#   were in pmap_mincore() (the no-fault readers, dns_store.c st_page_resident()) and pmap_enter() (a fault).  So the sampler also records the
+#   mincore calls of those readers (store.cold_page.mincore, .not_resident) and the page daemon's work (v_pdpages, v_free_count), and a dump adds
+#   the page counters and the kernel stacks of the page daemon: the next stall says whether it is the page daemon's scan (pdpages jumps, its
+#   stack in pmap_*), a storm of mincore calls (the counter jumps), or neither.
 # diag_report T...: after a lost slice, what was seen around the slices that ended at T (the samples, the slow probes, the dumps).
 DIAG_DUMPS=${FFL_DIAG_DUMPS:-6}
 DIAG_PIDS=""
-diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us"
+diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore store.cold_page.not_resident"
 diag_start() {
     rm -f "$T"/diag.*
     : > "$T/diag.samp"; : > "$T/diag.watch"
@@ -162,7 +168,7 @@ diag_start() {
                 v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)
                 [ -n "$v" ] && line="$line ${k#store.}=$v"
             done
-            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
+            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
             echo "$line" >> "$T/diag.samp"
             sleep 2
         done
@@ -181,7 +187,7 @@ sub dump_now {
     my $f = "$dir/diag.dump.$nd";
     my @p = grep { $_ != $$ } map { chomp; $_ } `pgrep -f '$dir/'`;
     my ($pids, $plist) = (join(' ', @p), join(',', @p));
-    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; } > $f 2>&1");
+    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout vm.stats.vm.v_pdwakeups vm.stats.vm.v_pdpages vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count vm.stats.vm.v_laundry_count; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; echo '-- the page daemon:'; procstat -kk \$(pgrep -S -x pagedaemon); } > $f 2>&1");
     print $o "t=" . rel() . " dump $nd ($why)\n";
 }
 $SIG{TERM} = sub { printf $o "summary: %d probes, %d slow (over 0.25 s), the slowest %.0f ms at t=%s, the longest oversleep of the watch %.0f ms at t=%s, %d dumps\n", $n, $slow, $maxlat * 1000, $maxlat_t, $maxover * 1000, $maxover_t, $nd; exit 0; };

@@ -505,7 +505,11 @@ jobs:
     name: Coverage suite ${{ matrix.shard }}/4 (FreeBSD 15.1)
     needs: coverage-build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 45, not 30 (CI flake row 112, 2026-12-01 run 46565427372): part 4 takes 20-24 min, of which the VM and its packages about 5; a slow package
+    # mirror (a pkg upgrade that made every cached package stale, then 2 min for one package) took the setup to 16 min and the job was canceled in
+    # the suite.  A hung test is bounded by the suite's own --test-timeout; the job limit is only the last guard, so the cost of 45 is that a VM that
+    # hangs in its setup holds a runner 15 minutes longer
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

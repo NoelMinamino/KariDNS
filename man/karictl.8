@@ -1317,11 +1317,12 @@ the longest. A function appears with its first such hold; at most 24 functions
 are kept (\fB<function>\fR is cut at 24 characters). The distribution says
 whether \fB.writer_hold_max_us\fR was one event or a pattern
 .TP 8
-\fBstore.lock.records_holds\fR, \fB.records_holds_slow\fR, \fB.records_hold_max_us\fR, \fB.records_wait_max_us\fR
+\fBstore.lock.records_holds\fR, \fB.records_holds_slow\fR, \fB.records_hold_max_us\fR, \fB.records_wait_max_us\fR, \fB.records_hold_max_site\fR
 The mutex that orders the writers of the records (the reconcile, the commit of a
 body, a lookup's answer): holds since the start, those of 1 ms or more, the
-longest hold and the longest wait for it, in microseconds (the line is there
-when a loader is running)
+longest hold and the longest wait for it, in microseconds, and the function of
+the longest hold (\fB\-\fR before the first; 0.7) (the line is there when a
+loader is running)
 .TP 8
 \fBstore.lock.writer_hold_p50_us\fR, \fB.writer_hold_p99_us\fR, \fB.writer_hold_p999_us\fR, \fB.records_hold_p999_us\fR
 0.7: percentiles of every hold of the writer mutex (and the 99.9th of the
