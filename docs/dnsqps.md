@@ -119,8 +119,8 @@ On the raw paths every query of the table is built once, at start-up, as the who
 The answers to those addresses have to come back to this host. The client's NIC is taken over by the raw path, so the server needs a route that sends the range to the client's own address on the shared link, never through the default gateway (a static route on the server; the address of the client must resolve by ARP, which dnsqps's first request teaches the server, or by a static ARP entry):
 
 ```
-# on the server, FreeBSD (pc31 -> pc41 in the benchmarks)
-route add -net 198.18.0.0/15 192.168.20.41
+# on the server, FreeBSD (the Xeon test server -> the client host in the benchmarks)
+route add -net 198.18.0.0/15 198.51.100.41
 route delete -net 198.18.0.0/15            # afterwards
 ```
 

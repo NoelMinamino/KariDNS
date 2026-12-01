@@ -103,7 +103,7 @@ conf "memory-limit $ML; store-hot-list no; store-threads 1;"
 start_srv
 c0() { eval "$1=\$(sf $2)"; }
 c0 CFF store.cold.fetch; FF=$(fetches); FF=${FF:-0}   # (the first round's: no round may read a stored zone from the database)
-# One round of the flood at RATE.  Whether RATE overloads one store thread depends on the host: on pc101 (6 vCPU) one thread attaches about 30000 zones
+# One round of the flood at RATE.  Whether RATE overloads one store thread depends on the host: on a FreeBSD VM (6 vCPU) one thread attaches about 30000 zones
 # a second (p50 29-35 us), so 30000 random names a second never put it behind (flake row 52: shed=0 newest_first=0 every run, also alone).  A round that
 # did not put the thread behind (newest_first 0) is run again at twice the rate, up to 4 rounds (240000 a second); the checks below read the last round.
 # A store thread that never takes the newest first still fails: the last round's counters say so.

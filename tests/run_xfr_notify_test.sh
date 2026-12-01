@@ -143,7 +143,7 @@ $M xfr-primary --port $MX3 --zone x3.test --mode badid --log "$W/mx3.log" & PIDS
 $M xfr-primary --port $MX4 --zone x4.test --mode badq --log "$W/mx4.log" & PIDS="$PIDS $!"
 $M xfr-primary --port $MX5 --zone x5.test --mode badnid --log "$W/mx5.log" & PIDS="$PIDS $!"
 $M xfr-primary --port $MX6 --zone x6.test --mode nid --log "$W/mx6.log" & PIDS="$PIDS $!"
-# Every step waits for its condition with a bound (no fixed sleep): on a loaded host (pc31 -j 8, flake row 62) a fixed 2 + 3 s
+# Every step waits for its condition with a bound (no fixed sleep): on a loaded host (the Xeon test server with -j 8, flake row 62) a fixed 2 + 3 s
 # start and a 9 s window from the karictl calls lost NOTIFYs that came later.
 for f in sink1 sink2 sink3 sink4 mx1 mx2 mx3 mx4 mx5 mx6; do
     kari_wait_log "$W/$f.log" "READY port=" 15 || { fail "the mock of $f.log did not start"; exit 1; }

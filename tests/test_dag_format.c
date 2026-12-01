@@ -464,7 +464,7 @@ static void test_amtrelay_layout(void) {
 
 /* dig 9.18 compatibility: no quotes around ipv4hint/ipv6hint values; NID/L64 identifiers print like an
  * IPv6 address's low 64 bits, without leading zeros in each hextet group. */
-/* +idnin / +idnout as dig 9.20 (libidn2) does them: names and results measured on pc200 with dig 9.20.30 / libidn2 2.3.8 (tests/run_dag_idn_test.sh has the rest) */
+/* +idnin / +idnout as dig 9.20 (libidn2) does them: names and results measured on a FreeBSD jail host with dig 9.20.30 / libidn2 2.3.8 (tests/run_dag_idn_test.sh has the rest) */
 static void test_idn_like_dig(void) {
     bool alloc = true;
     const char *ascii = "WWW.Example.TEST";

@@ -632,7 +632,7 @@ typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int
 #define FETCH_BATCH_MAX 16
 #endif
 #define FETCH_BG_BATCH_MAX DB_IN_MAX
-/* 0.7 first-fill latency: while more than FETCH_BATCH_MAX requests of queries queue, their batches take up to FETCH_QUEUED_BATCH_MAX (a batch costs about one read whatever its size: pc31, PostgreSQL
+/* 0.7 first-fill latency: while more than FETCH_BATCH_MAX requests of queries queue, their batches take up to FETCH_QUEUED_BATCH_MAX (a batch costs about one read whatever its size: the 8-CPU Xeon test server, PostgreSQL
  * 10M zones under 2500 cold queries a second, the queries read about 7 zones a read and queued past park-timeout); with few queued they stay small (a query waits for its batch) */
 #define FETCH_QUEUED_BATCH_MAX 64
 struct fbatch {
@@ -647,7 +647,7 @@ struct fbatch {
 /* A request of a query or of the warm-up that has waited this long in fq goes before the priorities between them (the oldest first), so that neither starves the other;
  * a request of the fill (the background class) never goes before them, however long it waited (0.7 first-fill latency, fq_pick()).
  * KARIDNS_FETCH_AGING_MS in the environment replaces it (a test switch: the supervisor starts the loader with a cleared environment).
- * Why it is kept (measured 2026-11-29 on pc101: 60000 zones, a hot list of 8000, loader-threads 1, a test read delay of 5 ms, a sustained cold flood of 1000 qps): the warm-up went on at about
+ * Why it is kept (measured 2026-11-29 on a FreeBSD VM: 60000 zones, a hot list of 8000, loader-threads 1, a test read delay of 5 ms, a sustained cold flood of 1000 qps): the warm-up went on at about
  * 15 zones/s with the aging and about 1.5 zones/s without it, i.e. without it the warm-up starves for as long as the flood lasts.  It costs about 3 ms of the flood's p99 (14.7 ms
  * instead of 11.5 ms). */
 #define FQ_AGING_MS 200
@@ -4390,7 +4390,7 @@ static int cmp_zinfo_id(const void *a, const void *b) {
 }
 
 /* 0.7: the mapping of the zones of a fetch batch (fetch_resolve()) in ONE statement (scan_domain_views_in) instead of one scan_domain_views() per zone (PostgreSQL:
- * DECLARE, FETCH, CLOSE for every zone, also with an empty table; pc101, 100,000 zones: 3 of the 3.2 statements a zone, the PostgreSQL server's CPU 6.8 s -> 2.0 s).
+ * DECLARE, FETCH, CLOSE for every zone, also with an empty table; a FreeBSD VM, 100,000 zones: 3 of the 3.2 statements a zone, the PostgreSQL server's CPU 6.8 s -> 2.0 s).
  * The rule is lookup_mapped()'s for each zone: mapped = no row, or a row whose view_name is this view (strcasecmp(), so every spelling of it; a duplicate row or rows
  * of other views change nothing; a NULL view_name is no row, the drivers skip it).  It is read in the snapshot of the fetch, as lookup_mapped() reads it: a mapping
  * that changed after the pass that offered the zone is the mapping of now (a zone moved to another view is ZONE_FAILED "not mapped to this view").  The rows are
@@ -6209,7 +6209,7 @@ static void fetch_workers_stop(struct lio *io) {
  * `aging` ms goes first (see FQ_AGING_MS). */
 static size_t fq_pick_fg(const freq_t *fq, size_t n, int64_t now, int64_t aging);
 /* 0.7 first-fill latency: a request of the fill never goes before one of a query or of the warm-up, however long it waited (with up to 1024 bodies of the fill queued the oldest request was
- * nearly always one of the fill, and the queries waited behind it: pc31, PostgreSQL 10M zones under 2500 queries a second, 23 % lost).  The aging is kept between the queries and the
+ * nearly always one of the fill, and the queries waited behind it: the 8-CPU Xeon test server, PostgreSQL 10M zones under 2500 queries a second, 23 % lost).  The aging is kept between the queries and the
  * warm-up; a query never joins a body of the fill on its way (the Backend asks for the zone itself, dns_db_ingest.c), which is what the aging of a background request was for.  Under a flood
  * of queries the fill waits: queries first. */
 static size_t fq_pick(const freq_t *fq, size_t n, int64_t now, int64_t aging) {
@@ -6233,13 +6233,13 @@ static size_t fq_pick_fg(const freq_t *fq, size_t n, int64_t now, int64_t aging)
 }
 
 /* 0.7 first-fill latency: how many workers may read requests of the fill (the background class) at once, and the most requests one such batch takes.  The cost of a read of PostgreSQL is
- * mostly its statements (a batch of DB_IN_MAX zones is one statement per table) but PostgreSQL is CPU-bound and the reads in parallel count too: pc31, 10M zones, loader-threads 8, the Backend's
+ * mostly its statements (a batch of DB_IN_MAX zones is one statement per table) but PostgreSQL is CPU-bound and the reads in parallel count too: the 8-CPU Xeon test server, 10M zones, loader-threads 8, the Backend's
  * fill in flight 256: 7 workers on the fill 12.1k zones/s at 20 zones a read, 4 workers 11.2k at 41, 2 workers 8.9k at 127; 7 workers with 896 in flight 13.8k at 112.  So loader-threads - 1
  * workers read the fill (the Backend keeps DB_IN_MAX bodies in flight for each, fill_max_for()), and one only the queries, the warm-up and the lookups: a query never waits behind the fill while
  * loader-threads is 2 or more.  With a single worker (loader-threads 1, a small server) the batch of the
   * fill falls with the foreground pressure P the Backend sends on every FETCH_REQ (tag 9: the requests of queries it holds or has in flight), max(FETCH_BATCH_MAX,
  * DB_IN_MAX * FGP_HALF / (FGP_HALF + P)) (0.7 plan A; before, FETCH_BATCH_MAX for a second after any request of a query or the warm-up): a query waits behind a smaller read the more of
- * them wait (pc31: without the shrink the queries' p99 under the fill was 45-50 ms instead of 7-9 ms, 20k zones of 150 records).  A value older than KDB_FGP_STALE_MS counts as 0. */
+ * them wait (the 8-CPU Xeon test server: without the shrink the queries' p99 under the fill was 45-50 ms instead of 7-9 ms, 20k zones of 150 records).  A value older than KDB_FGP_STALE_MS counts as 0. */
 static size_t fq_bg_limit(size_t workers) { return workers <= 1 ? 1 : workers - 1; }
 /* the most requests of queries (or the warm-up, lookups) that one batch takes, with nfg of them queued: FETCH_BATCH_MAX, or FETCH_QUEUED_BATCH_MAX while more than that queue */
 static size_t fq_fg_cap_n(size_t nfg) { return nfg > FETCH_BATCH_MAX ? FETCH_QUEUED_BATCH_MAX : FETCH_BATCH_MAX; }
