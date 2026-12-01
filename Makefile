@@ -203,8 +203,8 @@ FUZZ_DAG_TCP_REASSEMBLY_TARGET = tests/fuzz/fuzz_dag_tcp_reassembly
 FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c dns_wire.c dns_utils.c dns_zone_parser.c dns_cidr.c
 
 .PHONY: distclean
-.PHONY: dnsqps dnsqps-asan dnsqps-tsan dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg
-.PHONY: set-version tapstat_test karicheck-codelog test_coverage_sweep_tools-codelog all clean run fuzz zone2kdb karidns-dbloader karidns-dbloader-tsan karidns-dbloader-asan karidns-dbloader-evict karidns-zone karidns-zone-asan dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify dag tools response_cache_test \
+.PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg
+.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \
 	fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file \
 	fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly \
 	fuzz_dag_all fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_all fuzz_test \
@@ -627,15 +627,19 @@ plugin_msg_test: test_plugin_msg
 ZONE2SQL_TARGET = tests/db/zone2sql
 ZONE2SQL_SRCS = tests/db/zone2sql.c tests/db/zone2sql_lib.c dns_zone_rows.c dns_presigned.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c
 
-zone2sql: $(ZONE2SQL_SRCS)
-	$(CC_DEPS) $(CFLAGS) -I. $(ZONE2SQL_SRCS) -o $(ZONE2SQL_TARGET) $(LDFLAGS) -lcrypto
+zone2sql: $(ZONE2SQL_TARGET)
+
+$(ZONE2SQL_TARGET): $(ZONE2SQL_SRCS)
+	$(CC_DEPS) $(CFLAGS) -I. $(ZONE2SQL_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
 # reference stream for tests/run_db_dump_test.sh: zone files -> KDB1 exactly as the dump of the imported database must be
 ZONE2KDB_TARGET = tests/db/zone2kdb
 ZONE2KDB_SRCS = tests/db/zone2kdb.c dns_zone_rows.c dns_pdns_reader.c dns_presigned.c dns_db_stream.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_zone_image.c
 
-zone2kdb: $(ZONE2KDB_SRCS)
-	$(CC_DEPS) $(CFLAGS) -I. $(ZONE2KDB_SRCS) -o $(ZONE2KDB_TARGET) $(LDFLAGS) -lcrypto
+zone2kdb: $(ZONE2KDB_TARGET)
+
+$(ZONE2KDB_TARGET): $(ZONE2KDB_SRCS)
+	$(CC_DEPS) $(CFLAGS) -I. $(ZONE2KDB_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
 # --- karidns-dbloader (beta design 1.6, D3) ------------------------------------------------------------------------
 # DB_DRIVERS: any subset of "sqlite3 postgresql" (the packages of design 1.6 differ only in this binary).  Each driver
@@ -664,29 +668,44 @@ DBSQ_LIBS != case " $(DB_DRIVERS) " in *" sqlite3 "*) printf -- '-lsqlite3' ;; e
 DBLOADER_TARGET = karidns-dbloader
 DBLOADER_SRCS = karidns_dbloader.c dns_pdns_reader.c dns_presigned.c dns_db_stream.c dns_db_checkproto.c dns_zone_lint.c dns_diag.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_zone_image.c $(DBLOADER_DRV_SRCS)
 
-dbloader-check-drivers:
-	@set -e; if [ -z "$(DB_DRIVERS)" ]; then echo "make: DB_DRIVERS is empty: nothing to build (use DB_DRIVERS=sqlite3)" >&2; exit 1; fi; \
+# The drivers a loader is built with are part of what it is made from: a stamp file named after DB_DRIVERS and the flags it gives (cksum of
+# them) is a prerequisite of every program that links a driver.  Its rule runs the check of the driver list (an unknown or empty list, libpq
+# missing), then removes the stamps of other lists and the programs built with them (DBLOADER_DRV_BINS), so they are linked again for the
+# list asked for, also when one goes back to an earlier list (a time stamp would not do: make may run twice in one second); with the same list
+# a second make links nothing.  The sum is of the words (echo unquoted): pkg-config ends its flags with a blank that configure does not keep,
+# and config.mk must give the same stamp as the probes (tests/run_configure_test.sh).  (Before, these programs had the
+# phony dbloader-check-drivers as a prerequisite and were linked by every make.)  GNU make 3.81 (no !=) gets the name with an empty sum.
+DBLOADER_DRV_SUM != set -f; echo $(DB_DRIVERS) / $(DBLOADER_DRV_CFLAGS) / $(DBLOADER_DRV_LIBS) | cksum | sed 's/ .*//'
+DBLOADER_DRV_STAMP = dbloader-drivers-$(DBLOADER_DRV_SUM).stamp
+DBLOADER_DRV_BINS = karidns-dbloader karidns-dbloader-tsan karidns-dbloader-asan karidns-dbloader-evict karidns-zone karidns-zone-asan
+DBLOADER_CHECK_DRIVERS = set -e; if [ -z "$(DB_DRIVERS)" ]; then echo "make: DB_DRIVERS is empty: nothing to build (use DB_DRIVERS=sqlite3)" >&2; exit 1; fi; \
 	for d in $(DB_DRIVERS); do case $$d in \
 	  sqlite3) ;; \
 	  postgresql) if [ -z "$(DBPG_HAVE)" ]; then echo "make: the postgresql driver needs libpq (pkg-config libpq or pg_config were not found)" >&2; exit 1; fi ;; \
 	  *) echo "make: unknown driver '$$d' in DB_DRIVERS (sqlite3 postgresql)" >&2; exit 1 ;; \
 	esac; done
 
-karidns-dbloader: dbloader-check-drivers $(DBLOADER_SRCS)
+dbloader-check-drivers:
+	@$(DBLOADER_CHECK_DRIVERS)
+
+$(DBLOADER_DRV_STAMP):
+	@$(DBLOADER_CHECK_DRIVERS); rm -f dbloader-drivers-*.stamp $(DBLOADER_DRV_BINS); printf '%s\n' '$(DB_DRIVERS)' > $@
+
+karidns-dbloader: $(DBLOADER_DRV_STAMP) $(DBLOADER_SRCS)
 	$(CC_DEPS) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o $(DBLOADER_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # B7a (carried over from B6b): the loader under ThreadSanitizer, same flags as karidns-tsan
-karidns-dbloader-tsan: dbloader-check-drivers $(DBLOADER_SRCS)
+karidns-dbloader-tsan: $(DBLOADER_DRV_STAMP) $(DBLOADER_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-tsan $(LDFLAGS) $(TSAN_LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # B12: the loader under AddressSanitizer / UBSan (the check mode reads hostile database content; the shell tests of karicheck db run it
 # with LOADER=./karidns-dbloader-asan KC=./karicheck-asan)
-karidns-dbloader-asan: dbloader-check-drivers $(DBLOADER_SRCS)
+karidns-dbloader-asan: $(DBLOADER_DRV_STAMP) $(DBLOADER_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # 0.7 first-fill latency: the loader with the TEST-ONLY switches (-DKARIDNS_TEST_EVICT, as karidns-evict; ASan / UBSan): KARIDNS_TEST_FETCH_DELAY_MS, a slow database
 # (tests/run_db_firstfill_latency_test.sh).  Never installed; the instrumented loader of `make coverage` has the switches too.
-karidns-dbloader-evict: dbloader-check-drivers $(DBLOADER_SRCS)
+karidns-dbloader-evict: $(DBLOADER_DRV_STAMP) $(DBLOADER_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) -DKARIDNS_TEST_EVICT $(DBLOADER_DRV_CFLAGS) -I. $(DBLOADER_SRCS) -o karidns-dbloader-evict $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS)
 
 # 0.6.0 karidns-zone (docs/karidns-zone.md): the command line of the ZoneImporter / ZoneExporter.  It links the DB drivers of DB_DRIVERS like
@@ -695,11 +714,11 @@ KARIDNS_ZONE_TARGET = karidns-zone
 KARIDNS_ZONE_SRCS = tools/karidns_zone.c tools/dag_idn.c dns_zone_import.c dns_zone_changes.c dns_zone_render.c dns_zone_export.c dns_zone_msg.c dns_zone_text.c dns_zone_rows.c dns_pdns_reader.c dns_presigned.c dns_db_stream.c dns_zone_lint.c dns_config_parser.c dns_tsig_acl.c dns_diag.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_zone_image.c $(DBLOADER_DRV_SRCS)
 KARIDNS_ZONE_HDRS = tools/dag_idn.h dns_db_driver.h dns_zone_import.h dns_zone_changes.h dns_zone_render.h dns_zone_export.h dns_zone_msg.h dns_zone_text.h dns_zone_rows.h dns_zone_lint.h dns_diag.h dns_diag_codes.h
 
-karidns-zone: dbloader-check-drivers $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
+karidns-zone: $(DBLOADER_DRV_STAMP) $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
 	$(CC_DEPS) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o $(KARIDNS_ZONE_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
 
 # the tool under AddressSanitizer / UBSan (tests/run_karidns_zone_test.sh with ZONE=./karidns-zone-asan)
-karidns-zone-asan: dbloader-check-drivers $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
+karidns-zone-asan: $(DBLOADER_DRV_STAMP) $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(IDN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o karidns-zone-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
 
 TEST_DB_SQLITE3_SRCS = tests/test_db_sqlite3.c dns_db_sqlite3.c dns_pdns_reader.c dns_presigned.c dns_db_stream.c dns_db_checkproto.c dns_zone_lint.c dns_diag.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c dns_cidr.c dns_zone_image.c $(TEST_SYSLOG_QUIET)
@@ -1881,6 +1900,7 @@ clean: clean-fuzz coverage-clean
 	rm -f tests/fi/kari_fi_preload.so
 	@# the header dependencies of the objects and programs (DEPFLAGS, CC_DEPS)
 	rm -f *.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d
+	rm -f dbloader-drivers-*.stamp
 
 # clean and the files ./configure wrote (docs/building.md)
 distclean: clean
@@ -1896,130 +1916,171 @@ FUZZ_OBJ_CFLAGS = -O1 -g -fsanitize=fuzzer-no-link,address,undefined -fPIE -std=
 .c.fz.o:
 	$(CC) $(FUZZ_OBJ_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-fuzz: $(FUZZ_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_TARGET) $(FUZZ_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz: $(FUZZ_TARGET)
+$(FUZZ_TARGET): $(FUZZ_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_core: $(FUZZ_CORE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_CORE_TARGET) $(FUZZ_CORE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_core: $(FUZZ_CORE_TARGET)
+$(FUZZ_CORE_TARGET): $(FUZZ_CORE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CORE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_zone: $(FUZZ_ZONE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_zone: $(FUZZ_ZONE_TARGET)
+$(FUZZ_ZONE_TARGET): $(FUZZ_ZONE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ZONE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_zone_image: $(FUZZ_ZONE_IMAGE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_zone_image: $(FUZZ_ZONE_IMAGE_TARGET)
+$(FUZZ_ZONE_IMAGE_TARGET): $(FUZZ_ZONE_IMAGE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ZONE_IMAGE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_zone_image_validate: $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_zone_image_validate: $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET)
+$(FUZZ_ZONE_IMAGE_VALIDATE_TARGET): $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ZONE_IMAGE_VALIDATE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_xfr_state: $(FUZZ_XFR_STATE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_XFR_STATE_TARGET) $(FUZZ_XFR_STATE_SRCS:.c=.fz.o) $(LDFLAGS)
+fuzz_xfr_state: $(FUZZ_XFR_STATE_TARGET)
+$(FUZZ_XFR_STATE_TARGET): $(FUZZ_XFR_STATE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_XFR_STATE_SRCS:.c=.fz.o) $(LDFLAGS)
 
 # B3 phase 3: the framing of the worker -> router replies (dns_ipc_frame.h, header only): the router's parser and the worker's packer
-fuzz_ipc_frame: $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_IPC_FRAME_TARGET) $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o) $(LDFLAGS)
+fuzz_ipc_frame: $(FUZZ_IPC_FRAME_TARGET)
+$(FUZZ_IPC_FRAME_TARGET): $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_json_escape: $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o) $(LDFLAGS)
+fuzz_json_escape: $(FUZZ_JSON_ESCAPE_TARGET)
+$(FUZZ_JSON_ESCAPE_TARGET): $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_zone_changes: $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_zone_changes: $(FUZZ_ZONE_CHANGES_TARGET)
+$(FUZZ_ZONE_CHANGES_TARGET): $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_zone_text: $(FUZZ_ZONE_TEXT_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_TEXT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_zone_text: $(FUZZ_ZONE_TEXT_TARGET)
+$(FUZZ_ZONE_TEXT_TARGET): $(FUZZ_ZONE_TEXT_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ZONE_TEXT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_conf: $(FUZZ_CONF_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_CONF_TARGET) $(FUZZ_CONF_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_conf: $(FUZZ_CONF_TARGET)
+$(FUZZ_CONF_TARGET): $(FUZZ_CONF_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CONF_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_tsig: $(FUZZ_TSIG_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_TSIG_TARGET) $(FUZZ_TSIG_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_tsig: $(FUZZ_TSIG_TARGET)
+$(FUZZ_TSIG_TARGET): $(FUZZ_TSIG_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TSIG_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_dag: $(FUZZ_DAG_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_TARGET) $(FUZZ_DAG_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag: $(FUZZ_DAG_TARGET)
+$(FUZZ_DAG_TARGET): $(FUZZ_DAG_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_tsig_verify: $(FUZZ_TSIG_VERIFY_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_TSIG_VERIFY_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_tsig_verify: $(FUZZ_TSIG_VERIFY_TARGET)
+$(FUZZ_TSIG_VERIFY_TARGET): $(FUZZ_TSIG_VERIFY_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TSIG_VERIFY_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
 # X-05: these harnesses had only coverage-build rules
-fuzz_query_engine: $(FUZZ_QUERY_ENGINE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_QUERY_ENGINE_TARGET) $(FUZZ_QUERY_ENGINE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_query_engine: $(FUZZ_QUERY_ENGINE_TARGET)
+$(FUZZ_QUERY_ENGINE_TARGET): $(FUZZ_QUERY_ENGINE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_QUERY_ENGINE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_xfr_packet: $(FUZZ_XFR_PACKET_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_XFR_PACKET_TARGET) $(FUZZ_XFR_PACKET_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_xfr_packet: $(FUZZ_XFR_PACKET_TARGET)
+$(FUZZ_XFR_PACKET_TARGET): $(FUZZ_XFR_PACKET_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_XFR_PACKET_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_db_stream: $(FUZZ_DB_STREAM_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DB_STREAM_TARGET) $(FUZZ_DB_STREAM_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_db_stream: $(FUZZ_DB_STREAM_TARGET)
+$(FUZZ_DB_STREAM_TARGET): $(FUZZ_DB_STREAM_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DB_STREAM_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_db_image_frames: $(FUZZ_DB_IMAGE_FRAMES_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DB_IMAGE_FRAMES_TARGET) $(FUZZ_DB_IMAGE_FRAMES_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_db_image_frames: $(FUZZ_DB_IMAGE_FRAMES_TARGET)
+$(FUZZ_DB_IMAGE_FRAMES_TARGET): $(FUZZ_DB_IMAGE_FRAMES_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DB_IMAGE_FRAMES_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_pdns_content: $(FUZZ_PDNS_CONTENT_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_CONTENT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_pdns_content: $(FUZZ_PDNS_CONTENT_TARGET)
+$(FUZZ_PDNS_CONTENT_TARGET): $(FUZZ_PDNS_CONTENT_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_PDNS_CONTENT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_nsec3_rebuild: $(FUZZ_NSEC3_REBUILD_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_NSEC3_REBUILD_TARGET) $(FUZZ_NSEC3_REBUILD_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_nsec3_rebuild: $(FUZZ_NSEC3_REBUILD_TARGET)
+$(FUZZ_NSEC3_REBUILD_TARGET): $(FUZZ_NSEC3_REBUILD_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_NSEC3_REBUILD_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_alias_response: $(FUZZ_ALIAS_RESPONSE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_ALIAS_RESPONSE_TARGET) $(FUZZ_ALIAS_RESPONSE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_alias_response: $(FUZZ_ALIAS_RESPONSE_TARGET)
+$(FUZZ_ALIAS_RESPONSE_TARGET): $(FUZZ_ALIAS_RESPONSE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ALIAS_RESPONSE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_forward_response: $(FUZZ_FORWARD_RESPONSE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_FORWARD_RESPONSE_TARGET) $(FUZZ_FORWARD_RESPONSE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_forward_response: $(FUZZ_FORWARD_RESPONSE_TARGET)
+$(FUZZ_FORWARD_RESPONSE_TARGET): $(FUZZ_FORWARD_RESPONSE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_FORWARD_RESPONSE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_pdns_metadata: $(FUZZ_PDNS_METADATA_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_PDNS_METADATA_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_pdns_metadata: $(FUZZ_PDNS_METADATA_TARGET)
+$(FUZZ_PDNS_METADATA_TARGET): $(FUZZ_PDNS_METADATA_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_PDNS_METADATA_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_db_logline: $(FUZZ_DB_LOGLINE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DB_LOGLINE_TARGET) $(FUZZ_DB_LOGLINE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_db_logline: $(FUZZ_DB_LOGLINE_TARGET)
+$(FUZZ_DB_LOGLINE_TARGET): $(FUZZ_DB_LOGLINE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DB_LOGLINE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_plugin_msg: $(FUZZ_PLUGIN_MSG_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_PLUGIN_MSG_TARGET) $(FUZZ_PLUGIN_MSG_SRCS:.c=.fz.o) $(LDFLAGS)
+fuzz_plugin_msg: $(FUZZ_PLUGIN_MSG_TARGET)
+$(FUZZ_PLUGIN_MSG_TARGET): $(FUZZ_PLUGIN_MSG_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_PLUGIN_MSG_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_db_checkline: $(FUZZ_DB_CHECKLINE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DB_CHECKLINE_TARGET) $(FUZZ_DB_CHECKLINE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+fuzz_db_checkline: $(FUZZ_DB_CHECKLINE_TARGET)
+$(FUZZ_DB_CHECKLINE_TARGET): $(FUZZ_DB_CHECKLINE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DB_CHECKLINE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
-fuzz_dynamic_update: $(FUZZ_DYNAMIC_UPDATE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DYNAMIC_UPDATE_TARGET) $(FUZZ_DYNAMIC_UPDATE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
+fuzz_dynamic_update: $(FUZZ_DYNAMIC_UPDATE_TARGET)
+$(FUZZ_DYNAMIC_UPDATE_TARGET): $(FUZZ_DYNAMIC_UPDATE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DYNAMIC_UPDATE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
 
-fuzz_dag_iter_classify: $(FUZZ_DAG_ITER_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_ITER_TARGET) $(FUZZ_DAG_ITER_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_iter_classify: $(FUZZ_DAG_ITER_TARGET)
+$(FUZZ_DAG_ITER_TARGET): $(FUZZ_DAG_ITER_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_ITER_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_hash: $(FUZZ_DAG_HASH_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_HASH_TARGET) $(FUZZ_DAG_HASH_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_hash: $(FUZZ_DAG_HASH_TARGET)
+$(FUZZ_DAG_HASH_TARGET): $(FUZZ_DAG_HASH_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_HASH_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_chunked_http: $(FUZZ_DAG_CHUNKED_HTTP_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_CHUNKED_HTTP_TARGET) $(FUZZ_DAG_CHUNKED_HTTP_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_chunked_http: $(FUZZ_DAG_CHUNKED_HTTP_TARGET)
+$(FUZZ_DAG_CHUNKED_HTTP_TARGET): $(FUZZ_DAG_CHUNKED_HTTP_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_CHUNKED_HTTP_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_rdata_yaml: $(FUZZ_DAG_RDATA_YAML_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_RDATA_YAML_TARGET) $(FUZZ_DAG_RDATA_YAML_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_rdata_yaml: $(FUZZ_DAG_RDATA_YAML_TARGET)
+$(FUZZ_DAG_RDATA_YAML_TARGET): $(FUZZ_DAG_RDATA_YAML_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_RDATA_YAML_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_axfr_stream: $(FUZZ_DAG_AXFR_STREAM_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_AXFR_STREAM_TARGET) $(FUZZ_DAG_AXFR_STREAM_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_axfr_stream: $(FUZZ_DAG_AXFR_STREAM_TARGET)
+$(FUZZ_DAG_AXFR_STREAM_TARGET): $(FUZZ_DAG_AXFR_STREAM_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_AXFR_STREAM_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_cli_args: $(FUZZ_DAG_CLI_ARGS_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_CLI_ARGS_TARGET) $(FUZZ_DAG_CLI_ARGS_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_cli_args: $(FUZZ_DAG_CLI_ARGS_TARGET)
+$(FUZZ_DAG_CLI_ARGS_TARGET): $(FUZZ_DAG_CLI_ARGS_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_CLI_ARGS_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_batch_file: $(FUZZ_DAG_BATCH_FILE_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_BATCH_FILE_TARGET) $(FUZZ_DAG_BATCH_FILE_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_batch_file: $(FUZZ_DAG_BATCH_FILE_TARGET)
+$(FUZZ_DAG_BATCH_FILE_TARGET): $(FUZZ_DAG_BATCH_FILE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_BATCH_FILE_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_replay_pcap_reader: $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_REPLAY_PCAP_READER_TARGET) $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_replay_pcap_reader: $(FUZZ_DAG_REPLAY_PCAP_READER_TARGET)
+$(FUZZ_DAG_REPLAY_PCAP_READER_TARGET): $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_REPLAY_PCAP_READER_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_replay_diff: $(FUZZ_DAG_REPLAY_DIFF_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_REPLAY_DIFF_TARGET) $(FUZZ_DAG_REPLAY_DIFF_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_replay_diff: $(FUZZ_DAG_REPLAY_DIFF_TARGET)
+$(FUZZ_DAG_REPLAY_DIFF_TARGET): $(FUZZ_DAG_REPLAY_DIFF_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_REPLAY_DIFF_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dag_tcp_reassembly: $(FUZZ_DAG_TCP_REASSEMBLY_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DAG_TCP_REASSEMBLY_TARGET) $(FUZZ_DAG_TCP_REASSEMBLY_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
+fuzz_dag_tcp_reassembly: $(FUZZ_DAG_TCP_REASSEMBLY_TARGET)
+$(FUZZ_DAG_TCP_REASSEMBLY_TARGET): $(FUZZ_DAG_TCP_REASSEMBLY_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DAG_TCP_REASSEMBLY_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS)
 
-fuzz_dnsqps_resp: $(FUZZ_DNSQPS_RESP_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DNSQPS_RESP_TARGET) $(FUZZ_DNSQPS_RESP_SRCS:.c=.fz.o) $(LDFLAGS)
+fuzz_dnsqps_resp: $(FUZZ_DNSQPS_RESP_TARGET)
+$(FUZZ_DNSQPS_RESP_TARGET): $(FUZZ_DNSQPS_RESP_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DNSQPS_RESP_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_dnsqps_args: $(FUZZ_DNSQPS_ARGS_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DNSQPS_ARGS_TARGET) $(FUZZ_DNSQPS_ARGS_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz
+fuzz_dnsqps_args: $(FUZZ_DNSQPS_ARGS_TARGET)
+$(FUZZ_DNSQPS_ARGS_TARGET): $(FUZZ_DNSQPS_ARGS_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DNSQPS_ARGS_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz
 
-fuzz_dnsqps_msg: $(FUZZ_DNSQPS_MSG_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_DNSQPS_MSG_TARGET) $(FUZZ_DNSQPS_MSG_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz
+fuzz_dnsqps_msg: $(FUZZ_DNSQPS_MSG_TARGET)
+$(FUZZ_DNSQPS_MSG_TARGET): $(FUZZ_DNSQPS_MSG_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DNSQPS_MSG_SRCS:.c=.fz.o) $(LDFLAGS) -lssl -lcrypto -lz
 
-fuzz_tapstat: $(FUZZ_TAPSTAT_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $(FUZZ_TAPSTAT_TARGET) $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS)
+fuzz_tapstat: $(FUZZ_TAPSTAT_TARGET)
+$(FUZZ_TAPSTAT_TARGET): $(FUZZ_TAPSTAT_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS)
 
 fuzz_dag_all: fuzz_tapstat fuzz_dag fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg
 
@@ -2042,6 +2103,7 @@ clean-fuzz:
 	rm -f $(FUZZ_TARGET) $(FUZZ_CORE_TARGET) $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) tests/fuzz/generate_zone_image_corpus $(FUZZ_CONF_TARGET) $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_TSIG_TARGET) $(FUZZ_DAG_TARGET) $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_DB_STREAM_TARGET) $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_DB_CHECKLINE_TARGET)
 	rm -f $(FUZZ_DAG_HASH_TARGET) $(FUZZ_DAG_CHUNKED_HTTP_TARGET) $(FUZZ_DAG_RDATA_YAML_TARGET) $(FUZZ_DAG_AXFR_STREAM_TARGET) $(FUZZ_DAG_CLI_ARGS_TARGET) $(FUZZ_DAG_BATCH_FILE_TARGET)
 	rm -f $(FUZZ_DAG_REPLAY_PCAP_READER_TARGET) $(FUZZ_DAG_REPLAY_DIFF_TARGET) $(FUZZ_DAG_TCP_REASSEMBLY_TARGET) $(FUZZ_DAG_ITER_TARGET) $(FUZZ_TAPSTAT_TARGET)
+	rm -f $(FUZZ_QUERY_ENGINE_TARGET) $(FUZZ_XFR_PACKET_TARGET) $(FUZZ_DB_IMAGE_FRAMES_TARGET) $(FUZZ_NSEC3_REBUILD_TARGET) $(FUZZ_DB_LOGLINE_TARGET) $(FUZZ_PLUGIN_MSG_TARGET) $(FUZZ_DYNAMIC_UPDATE_TARGET)
 
 ASAN_TARGET = karidns-asan
 ASAN_CFLAGS = -O1 -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS)
@@ -2113,7 +2175,7 @@ karidns-tapstat-asan: $(TAPSTAT_ASAN_SRCS)
 tools-asan: karicheck-asan dag-asan karictl-asan karidns-tapstat-asan dnsqps-asan
 
 # review Makefile [19]: targets that are no files (aliases, test runners, coverage steps)
-.PHONY: acl_match_test mem_advice_test said_once_test asan_test axfr_ixfr_test bind_ecs_subnet_test catalog_zone_test cidr_test config_directives_test coverage coverage-build coverage-clean coverage-fuzz coverage-fuzz-build coverage-fuzz-run coverage-report coverage-run coverage-shard-merge coverage-merge-shards coverage-suite-check coverage-suite-check-shards print-cov-bin-objs coverage_sweep_dag_test coverage_sweep_net_test coverage_sweep_test coverage_sweep_tools_test dag_format_test dag_iter_test dag_reassembly_test dag_tools_test db_fetch_test db_registry_test db_stream_test db_supervisor_test plugin_msg_test dns_diag_test dnssec_proofs_test dnstap_test dynamic_update_test edns_ecs_test epoch_rcu_test evict extended_axfr_test fi_dag_test fi_misc_test fi_parsers_test fi_snapshot_test fi_wire_test fi_xfr_test fuzz_all fuzz_conf fuzz_dag_all fuzz_dag_axfr_stream fuzz_dag_batch_file fuzz_dag_chunked_http fuzz_dag_cli_args fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_rdata_yaml fuzz_dag_replay_diff fuzz_dag_replay_pcap_reader fuzz_dag_tcp_reassembly fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_test fuzz_zone hash_test include_test karicheck_matrix_test listen_on_test park_test park_worker_test pdns_reader_test presigned_test qe_protocol_test query_expanded_test rfc_vectors_test rrl_test server_core_test server_stmt_test sig0_sign_test snapshot_rebuild_test snapshot_sandbox_test sweep-tests test test-all tinydns_location_test tinydns_paths_test tinydns_test tinydns_timestamp_test unit-test-bins unit-tests unit-tests-asan unit-tests-portable unit-tests-portable-asan vulnerability_test wire_helpers_test xfr_opts_test zone_dir_test zone_image_test zone_import_test zone_parser_paths_test zone_text_test tapstat_test karidns-tapstat-asan
+.PHONY: acl_match_test mem_advice_test said_once_test asan_test axfr_ixfr_test bind_ecs_subnet_test catalog_zone_test cidr_test config_directives_test coverage coverage-build coverage-clean coverage-fuzz coverage-fuzz-build coverage-fuzz-run coverage-report coverage-run coverage-shard-merge coverage-merge-shards coverage-suite-check coverage-suite-check-shards print-cov-bin-objs coverage_sweep_dag_test coverage_sweep_net_test coverage_sweep_test coverage_sweep_tools_test dag_format_test dag_iter_test dag_reassembly_test dag_tools_test db_fetch_test db_registry_test db_stream_test db_supervisor_test plugin_msg_test dns_diag_test dnssec_proofs_test dnstap_test dynamic_update_test edns_ecs_test epoch_rcu_test evict extended_axfr_test fi_dag_test fi_misc_test fi_parsers_test fi_snapshot_test fi_wire_test fi_xfr_test fuzz_all fuzz_conf fuzz_dag_all fuzz_dag_axfr_stream fuzz_dag_batch_file fuzz_dag_chunked_http fuzz_dag_cli_args fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_rdata_yaml fuzz_dag_replay_diff fuzz_dag_replay_pcap_reader fuzz_dag_tcp_reassembly fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_test fuzz_zone hash_test include_test karicheck_matrix_test listen_on_test park_test park_worker_test pdns_reader_test presigned_test qe_protocol_test query_expanded_test rfc_vectors_test rrl_test server_core_test server_stmt_test sig0_sign_test snapshot_rebuild_test snapshot_sandbox_test sweep-tests test test-all tinydns_location_test tinydns_paths_test tinydns_test tinydns_timestamp_test unit-test-bins unit-tests unit-tests-asan unit-tests-portable unit-tests-portable-asan vulnerability_test wire_helpers_test xfr_opts_test zone_dir_test zone_image_test zone_import_test zone_parser_paths_test zone_text_test tapstat_test
 
 # The header dependencies of the objects and programs (DEPFLAGS, CC_DEPS above).  Read last: the first rule of a .d file must not become the
 # default target.  Only the .d files that exist (the first build has none and needs none).

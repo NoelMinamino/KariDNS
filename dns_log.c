@@ -860,7 +860,7 @@ static void klog_sanitize(char *msg) {
  * category).  So a site's count is the query path's alone: there is no budget shared with the other threads to split.
  * A call site is its format string (a literal: its address names the site).  A fixed table, no allocation: a site takes a free slot near its
  * hash when it first logs (the slot is reserved, its label written, then the key published with release, so a reader that finds the key sees
- * the label); a site that finds none within a few probes shares the last slot.  The counting is logev_admit_at()'s, per slot; the limit a line
+ * the label); a site that finds none within a few probes shares the last slot.  The counting is log_rate_admit()'s (as logev_admit_at()'s), per slot; the limit a line
  * was counted against is kept with the slot, so that the report says that limit, whoever writes it (the query logger thread, mostly). */
 #define KLOG_SITES 512                      /* (a power of two) */
 #define KLOG_SITE_PROBES 8
@@ -869,10 +869,8 @@ static void klog_sanitize(char *msg) {
 typedef struct {
   _Atomic uintptr_t key;                    /* the format string, 0 = free, KLOG_SITE_BUSY = being taken */
   char label[KLOG_SITE_LABEL];              /* the start of the site's first line (for the report); written before the key is published */
-  _Atomic int64_t sec;                      /* the second being counted */
-  _Atomic uint32_t count;                   /* lines passed in it */
-  _Atomic uint32_t suppressed;              /* lines dropped since the last report */
-  _Atomic int level, cat;                   /* of the last line dropped (the report is made at that level, in that category) */
+  log_rate_t rl;                            /* the count of the second, the lines dropped since the last report and the level of the last one (dns_log.h) */
+  _Atomic int cat;                          /* of the last line dropped (the report is made in that category) */
   _Atomic uint32_t limit;                   /* the limit the last line dropped was counted against (the report says it) */
 } klog_site_t;
 static klog_site_t g_klog_sites[KLOG_SITES + 1] = { [KLOG_SITES] = { .key = KLOG_SITE_BUSY, .label = "(lines of several sites)" } };
@@ -904,9 +902,9 @@ void klog_syslog_level(int level, const char *msg) { klog_syslog_text(klog_syslo
 void klog_sites_reset(void) {
   for (int i = 0; i <= KLOG_SITES; i++) {
     if (i < KLOG_SITES) atomic_store(&g_klog_sites[i].key, 0);
-    atomic_store(&g_klog_sites[i].sec, 0);
-    atomic_store(&g_klog_sites[i].count, 0);
-    atomic_store(&g_klog_sites[i].suppressed, 0);
+    atomic_store(&g_klog_sites[i].rl.sec, 0);
+    atomic_store(&g_klog_sites[i].rl.count, 0);
+    atomic_store(&g_klog_sites[i].rl.suppressed, 0);
   }
   atomic_store(&g_klog_sites_flushed, 0);
 }
@@ -934,21 +932,10 @@ static uint32_t klog_site_limit(void) { return klog_debug_level() > 0 ? LOGEV_DE
 
 /* true = the line passes; *report = the lines of the site dropped in its last second (to be said once, at *report_level) */
 static bool klog_site_admit(klog_site_t *s, int cat, int level, int64_t now, uint32_t limit, uint32_t *report, int *report_level) {
-  *report = 0;
-  int64_t sec = atomic_load_explicit(&s->sec, memory_order_relaxed);
-  if (sec != now && atomic_compare_exchange_strong(&s->sec, &sec, now)) {
-    atomic_store_explicit(&s->count, 0, memory_order_relaxed);
-    *report = atomic_exchange_explicit(&s->suppressed, 0, memory_order_relaxed);
-    *report_level = atomic_load_explicit(&s->level, memory_order_relaxed);
-  }
-  if (atomic_load_explicit(&s->count, memory_order_relaxed) >= limit || atomic_fetch_add_explicit(&s->count, 1, memory_order_relaxed) >= limit) {
-    atomic_fetch_add_explicit(&s->suppressed, 1, memory_order_relaxed);
-    atomic_store_explicit(&s->level, level, memory_order_relaxed);
-    atomic_store_explicit(&s->cat, cat, memory_order_relaxed);
-    atomic_store_explicit(&s->limit, limit, memory_order_relaxed);
-    return false;
-  }
-  return true;
+  if (log_rate_admit(&s->rl, level, now, limit, report, report_level)) return true;
+  atomic_store_explicit(&s->cat, cat, memory_order_relaxed);
+  atomic_store_explicit(&s->limit, limit, memory_order_relaxed);
+  return false;
 }
 
 /* the report of a site: through this thread's sink when it has one (the query path never writes), else to the channels at once */
@@ -980,10 +967,10 @@ void klog_sites_flush(int64_t now) {
   const bool qp = logev_thread_has_sink();
   for (int i = 0; i <= KLOG_SITES; i++) {
     klog_site_t *s = &g_klog_sites[i];
-    if (atomic_load_explicit(&s->suppressed, memory_order_relaxed) == 0) continue;
-    if (atomic_load_explicit(&s->sec, memory_order_relaxed) == now) continue;      /* its second is not over */
-    const uint32_t n = atomic_exchange_explicit(&s->suppressed, 0, memory_order_relaxed);
-    if (n) klog_site_report(s, n, atomic_load_explicit(&s->level, memory_order_relaxed), qp);
+    if (atomic_load_explicit(&s->rl.suppressed, memory_order_relaxed) == 0) continue;
+    if (atomic_load_explicit(&s->rl.sec, memory_order_relaxed) == now) continue;      /* its second is not over */
+    const uint32_t n = atomic_exchange_explicit(&s->rl.suppressed, 0, memory_order_relaxed);
+    if (n) klog_site_report(s, n, atomic_load_explicit(&s->rl.level, memory_order_relaxed), qp);
   }
 }
 
