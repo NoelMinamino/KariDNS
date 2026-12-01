@@ -164,7 +164,7 @@ static bool extra_fn(store_extra_t *x) {
   x->folded = 11; x->fold_rows = 5; x->fold_replaced = 2; x->err_texts = 4; x->err_noted = 9; x->err_dropped = 1; x->sampled_detaches = 6; x->detach_lock_yields = 3;
   x->wa_ok = 100; x->wa_cold = 7; x->wa_over = 2; x->wa_claim = 3; x->wa_fail = 4; x->wa_decline = 5; x->wa_full = 6; x->wa_adopted = 98; x->wa_lost = 2; x->wa_ns = 1500000; x->build_n = 8; x->build_ns = 200000;
   x->hot_state = 2; x->hot_listed = 1000; x->hot_attached = 990; x->hot_skipped = 10; x->hot_written = 1234; x->hot_threads = 6; x->hot_per_s = 123456;
-  x->att_shed = 41; x->att_newest = 42; x->att_queued = 43;
+  x->att_shed = 41; x->att_newest = 42; x->att_queued = 43; x->att_fg_waiting = 44; x->att_bg_requests = 45; x->att_fg_drift = 46;
   x->cold_mincore = 44; x->cold_cached = 45; x->cold_pages = 46; x->cold_asked = 47; x->cold_stale = 48; x->cold_walks = 49; x->cold_found = 50; x->cold_shed_admit = 51;
   return true;
 }
@@ -337,7 +337,7 @@ static bool lookup_fn(store_lookup_t *o) {
   o->ready = true;
   o->asked = 90; o->found = 40; o->none = 45; o->failed = 2; o->pending = 3; o->peak = 17; o->in_flight = 5; o->take_fail = 6; o->body_inline = 38; o->bad_body = 1; o->refused = 4;
   o->same_name = 7; o->covered = 8; o->shed = 9; o->expired = 10;
-  o->drop_lk_room = 11; o->drop_lk_timeout = 12; o->drop_lk_queue = 13; o->drop_lk_failed = 14; o->drop_zone_room = 15; o->drop_zone_timeout = 16; o->drop_zone_queue = 17; o->drop_zone_failed = 18; o->jw_slices = 19; o->fill_throttled = 20; o->fill_throttled_ms = 2500; o->fill_throttled_ck_ms = 1500; o->fill_limit = 896; o->fill_stalls = 21; o->fill_failed_windows = 22; o->fetch_timeouts = 23;
+  o->drop_lk_room = 11; o->drop_lk_timeout = 12; o->drop_lk_queue = 13; o->drop_lk_failed = 14; o->drop_zone_room = 15; o->drop_zone_timeout = 16; o->drop_zone_queue = 17; o->drop_zone_failed = 18; o->jw_slices = 19; o->fill_throttled = 20; o->fill_throttled_ms = 2500; o->fill_throttled_ck_ms = 1500; o->fill_limit = 896; o->fgp_wait = 3; o->fgp_fly = 4; o->fgp_att = 5; o->fgp_behind = 1; o->fill_stalls = 21; o->fill_failed_windows = 22; o->fetch_timeouts = 23;
   o->remembered = 18; o->reask_suppressed = 19; o->remember_releases = 20; o->drain_passes = 21; o->drain_cut = 22; o->drain_pass_max = 23; o->drain_pass_max_ns = 24001;
   o->hist[10] = 90;                                                   /* (<= 1024 us) */
   o->max_ns = 1000000;
@@ -452,6 +452,10 @@ static void test_none(void) {
   CHECK_EQ(kv_num("store.ingest.fill_throttled_ms"), 2500);
   CHECK_EQ(kv_num("store.ingest.fill_throttled_ck_ms"), 1500);
   CHECK_EQ(kv_num("store.ingest.fill_limit"), 896);
+  CHECK_EQ(kv_num("store.ingest.fgp.wait"), 3);
+  CHECK_EQ(kv_num("store.ingest.fgp.fly"), 4);
+  CHECK_EQ(kv_num("store.ingest.fgp.att"), 5);
+  CHECK_EQ(kv_num("store.ingest.fgp.behind"), 1);
   CHECK_EQ(kv_num("store.ingest.fill_failed_windows"), 22);
   CHECK_EQ(kv_num("store.ingest.fetch_timeouts"), 23);
   CHECK_EQ(kv_num("store.ingest.fill_stalled_windows"), 21);
@@ -637,6 +641,9 @@ static void test_store(int mode, const char *base) {
   CHECK_EQ(kv_num("store.attach.shed"), 41);
   CHECK_EQ(kv_num("store.attach.newest_first"), 42);
   CHECK_EQ(kv_num("store.attach.queued"), 43);
+  CHECK_EQ(kv_num("store.attach.fg_waiting"), 44);
+  CHECK_EQ(kv_num("store.attach.bg_requests"), 45);
+  CHECK_EQ(kv_num("store.attach.fg_drift"), 46);
   CHECK_EQ(kv_num("store.cold_page.mincore"), 44);
   CHECK_EQ(kv_num("store.cold_page.cached"), 45);
   CHECK_EQ(kv_num("store.cold_page.not_resident"), 46);

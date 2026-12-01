@@ -242,7 +242,7 @@ static void test_text_mode(void) {
     dns_diag_set_line(0);
 
     /* a line that does not fit the buffer of one write comes out whole as well, and a tagged one with the tag */
-    char big[5000], want[5100], got[6000];
+    char big[2501], want[5100], got[6000];          /* (big holds the 2500 bytes it is filled with: gcc -Wformat-truncation sees that two of them fit want) */
     memset(big, 'y', 2500);
     big[2500] = '\0';
     cap_begin(&ce, 2);

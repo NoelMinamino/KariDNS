@@ -71,7 +71,7 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   its way; a fill that queries stall is counted (`store.ingest.fill_stalled_windows`, one WARNING a minute) and goes on
   by itself; one in which reads of the database fail is counted apart (`store.ingest.fill_failed_windows`). The loader
   drops a request of the fill that waited 30 s (the Backend gave it up), and a request it did not answer in time is
-  counted apart (`store.ingest.fetch_timeouts`), not as a failed read of the database. While attaches of queries queue up the fill is held to a quarter of `fetch-concurrency` in flight (at most 32; `store.ingest.fill_throttled`).
+  counted apart (`store.ingest.fetch_timeouts`), not as a failed read of the database. While the store threads are behind with the attaches of queries (an attach request waited 300 ms, the age of the cold admission), or a checkpoint runs while an attach waits, the fill is held to a quarter of `fetch-concurrency` in flight (at most 32; `store.ingest.fill_throttled`); one signal says what waits, shown as `store.ingest.fgp.*`. While P requests of queries wait the fill's limit falls along `max(share, maximum * 4 / (4 + P))` instead of dropping from 256..1024 to the share at the first one (`FGP_HALF`). With `loader-threads 1` the loader's batch of the fill falls along the same curve (`128 * 4 / (4 + P)`, at least 16), from the pressure the server sends on every FETCH_REQ (tag 9, only to a loader that says it reads it: HELLO feature 0x20), instead of 16 for a second after any request of a query. Only the attach requests a query waits for count (a counter, `store.attach.fg_waiting`; `.bg_requests` the engine's background attaches, which no longer hold the fill or slow a bulk checkpoint; `.fg_drift` must stay 0).
 - **The unlogged first fill begins when the store opens empty** (#279), not at the first pass: under
   queries from the start the lookups used to make the store non-empty and the whole fill ran with its journal. With
   no pass in 10 minutes it is given up (logged fill). Secondary copies are never written in it (put off to its end).
@@ -318,6 +318,28 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   summary now go through one encoder of tags 15 to 22 (`kdb_enc_apex()`). Tests: `test_batches_07` in
   `test_db_sqlite3` (the summary on the wire), `run_db_batch_reads_test.sh` (`naddr=18`, both drivers),
   `run_db_notify_test.sh` (`notify no` to `yes` with a serial that was not reloaded).
+- **`karictl notify` refused a database zone that is out of memory** (`memory-limit` without the zone store): it
+  answered `ERROR zone is not served from the database (hidden by another zone of the same name)` and sent no
+  NOTIFY. It now sends from the apex the server keeps for the zone (`OK (the zone is not in memory: sent from its
+  apex)`), as when the zone changes there; a hidden zone keeps the old answer and a zone with no version loaded
+  gets `ERROR the zone has no version loaded from the database ...`. The siblings: `zonestatus` said `(no version
+  loaded)` for such a zone and now says `(not in memory: memory-limit; a query reads it)`; `rollback` tells a
+  hidden zone from one taken out of memory. Test: `run_db_notify_test.sh`.
+- **NOTIFY missed name servers whose address is in a zone that is out of memory** (`memory-limit` without the zone
+  store): a zone in memory found such an address only in the glue of that zone's apex, so a host that is not an NS
+  host of its own zone (`ns2.provider.test` when `provider.test` is served by `ns1.provider.test`) got no NOTIFY;
+  a zone taken out of memory kept an apex made from its image, which has no address of a host outside the zone,
+  so its NOTIFY (`karictl notify`) reached none of them until the next change; and a zone out of memory with no
+  apex (more than 8 NS names) notified the `also-notify` list only. The zone that holds the address (or the zone
+  itself, when it has no apex) is now read as a query reads a sibling for its glue, and the NOTIFY waits for it
+  in the control thread's table of waiting NOTIFYs (at most about 8 seconds, one NOTIFY per host), as it did
+  already for the zones of the store. Behaviour note: a zone read for a NOTIFY stays in memory
+  afterwards and leaves it under `memory-limit` like any other, as with the zone store. Test:
+  `run_db_notify_test.sh` (with `karidns-evict`), `test_dynamic_update_engine`.
+- **`make karidns-dbloader-asan` failed on FreeBSD with the SQLite3 driver only**: the sanitizer flags lacked the
+  `/usr/local/include` the normal build has, so `sqlite3.h` was not found (CI built it with libpq, whose include
+  directory is the same). `ASAN_CFLAGS` and `TSAN_CFLAGS` now carry the search paths of `CFLAGS` (every ASan /
+  TSan build, `karidns-zone-asan` too).
 - **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
   field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
   fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
@@ -440,9 +462,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 ### Performance
 
 Numbers are from the pull request bodies. They are measurements on the project's lab hosts (FreeBSD 15.1; the
-server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on another host), not guarantees.
+server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM; the client on another host), not guarantees.
 
-- **Routers and workers** (#226, #227, #230; pc31, 8 CPUs, 20,000 zone-file domains, loss at most 0.1 %):
+- **Routers and workers** (#226, #227, #230; the 8-CPU Xeon test server, 8 CPUs, 20,000 zone-file domains, loss at most 0.1 %):
   - routers = half the CPUs: 550k qps (2:6, netmap) to a client-limited 650k offered with 4:4; sockets 475-480k to
     600k (`-T 3`) and 625k (`-T 4`) (#226);
   - one CPU (cpuset), 2 routers + 6 workers gave 90k qps against 175k with 1 + 1 (#220);
@@ -451,8 +473,8 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
     300k. Known: with packing the routers lose 0.13-0.23 % at 650k and above on the one-queue NIC (#230).
 - **Work stealing between workers** (#283; `udp-receive backend`, 2 or more workers, no option): an idle worker reads
   a batch at a time from the socket of a worker that is behind, so a few client flows no longer fill one worker's
-  socket while the others wait; `karictl ipcstats` shows `ipcworker.<w>.stolen` and `.lent`. pc31, default 4R+4W,
-  20,000 zone-file zones, `minimal-responses yes`, dnsqps from pc41, at most 0.1 % loss: 24 flows 800k to 1.0M qps;
+  socket while the others wait; `karictl ipcstats` shows `ipcworker.<w>.stolen` and `.lent`. the 8-CPU Xeon test server, default 4R+4W,
+  20,000 zone-file zones, `minimal-responses yes`, dnsqps from the client host, at most 0.1 % loss: 24 flows 800k to 1.0M qps;
   192 flows unchanged at 1.0M, about the 1 GbE wire for these answers. 4R+8W at 24 flows: 825k.
 - **No per-query lookup of the zone's configuration** (#275): the entry remembers its `zone { }` block for the
   configuration in force. Same setup as above: 192 flows 900k to 1.0M qps, 24 flows 775k to 800k.
@@ -460,14 +482,14 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   22 ms.
 - **The view mapping of a fetch batch in one statement** (#324): `karidns_domain_views` was read zone by zone
   (PostgreSQL: three round trips a zone, also with an empty table). First fill of 100,000 zones x 10 records on
-  PostgreSQL 17 (pc101, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
+  PostgreSQL 17 (a FreeBSD VM, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
   2.1 s, loader CPU 4.7 to 3.9 s, wall 5.1 to 4.1 s; the store the same.
 - **The other per-zone reads of the loader in one statement per 128 zones** (#324 follow-ups): the lookups of a batch
   (the view mapping of every candidate and the stamps of the answers), the names a batch of bodies misses (PostgreSQL:
   one scan of `domains` with `lower()` instead of one per name), the apex of summaries (a summary fetch no longer reads
   the apex rows and the tags of every zone of the source); and on PostgreSQL the scans of `domainmetadata`,
   `cryptokeys` and the three extension tables are skipped in a snapshot where the table has no row (one statement asks
-  per snapshot; exact, a row written later is seen by the next snapshot). pc101, PostgreSQL 17, tmpfs, 100,000 zones x
+  per snapshot; exact, a row written later is seen by the next snapshot). a FreeBSD VM, PostgreSQL 17, tmpfs, 100,000 zones x
   10 records, 3 runs: first fill 26k statements to 14k, PostgreSQL server CPU 2.0 to 1.5 s; 4,000 lookups in rounds of
   32 with two views 17.7k statements to 2.6k, PostgreSQL CPU 0.94 to 0.15 s; the answers and the store the same.
 - **Cold start of 10M zones on ZFS COPY** (#193, #194; 8 vCPU VM): 95 % of the steady rate after 4-5 s instead of
@@ -475,7 +497,7 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
 - **First fill** (#194, #195, #204, #206): the manifest pass under 400k qps load 110-125 s (was 287 s) at 10M zones on
   UFS; no REFUSED in the first second (180-273 before); writer hold maximum 1919 ms to 9.3 ms (#204); the unlogged
   bulk fill writes 4.27 GiB to the device instead of 23.3 GiB for 10M zones on ZFS, fill 410 s against 454 s (#206).
-- **Attaching zones from a ZFS store** (#259; pc31, SATA SSD, 10M zones x 100 records, memory-limit 2G, uniform
+- **Attaching zones from a ZFS store** (#259; the 8-CPU Xeon test server, SATA SSD, 10M zones x 100 records, memory-limit 2G, uniform
   load of new names): images aligned to the record read 1.00 records per attach instead of 1.61 and the store
   attaches 26-27k zones/s instead of 20.6-21.9k (25k qps answered without loss, about 16k before); the eviction
   rounds no longer hold the registry lock for up to 2048 detaches: at 14k qps the client p99 29-46 ms to 7 ms.
@@ -484,7 +506,7 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).
 - **Small hosts: about 6 MB less resident memory**: the Backend no longer clears its async I/O queue (4096 entries,
   about 6 MB of BSS that is zero already) at start-up, which made all of it resident; Backend RSS on a minimal
-  configuration 31.9 to 25.8 MB, anonymous resident memory 21.4 to 15.4 MB (pc101 VM).
+  configuration 31.9 to 25.8 MB, anonymous resident memory 21.4 to 15.4 MB (a FreeBSD VM).
 - **WebAdmin / karidns-zone**: the RRset page right after a bulk load 124-678 ms to 3-4 ms after the automatic
   `ANALYZE` (PostgreSQL 18, 100k records) (#187).
 

@@ -245,6 +245,9 @@ bool db_store_filling(void);
 /* 0.7 fix 8: a first fill whose first pass (the list of the zones) has not ended: the store does not know every zone yet (warm-before-serve holds the queries until it does) */
 bool db_store_directory_wait(void);
 void db_store_cold_counts(uint64_t *walks, uint64_t *found);   /* 0.7: the store threads' walks of cold names (dns_park.h park_cold_ask()), and those that found a zone */
+/* the background attach of hot.list: before each batch a thread lets the attach requests of queries that wait go first for at most HOT_YIELD_US, in naps of HOT_NAP_US (dns_db_store.c hot_defer(); the tests read the ratio) */
+#define HOT_YIELD_US 400
+#define HOT_NAP_US 50
 /* ... of one view (its id in the store, zref_view_sid(); a view that has none: false) */
 bool db_store_view_pending(int sid);
 /* in every build (dns_db_store.c: the coverage of the test programs and of karidns merges) */

@@ -692,9 +692,24 @@ static void test_notify_zone_out_of_memory(void) {
         if (round == 2) assert(got == 1 && also_seen);
         if (round == 3) assert(got == 0);
         if (round == 4) assert(got == 1 && also_seen);
+        /* 0.7: with no apex of its version the NS hosts are not known without the zone: it is asked for (no hook here) and the NOTIFY waits for it; the also-notify
+         * address went now and is marked done in the round, so the look after the wait does not send to it again.  explicit / no do not wait. */
+        int wtries = 0;
+        const int wdone = notify_wait_done("default", "nr.example.", &wtries);
+        if (round == 1 || round == 4) assert(wdone == 1);
+        else assert(wdone == -1);
+        notify_wait_drop("default", "nr.example.");
         ports_ok++;
     }
     assert(ports_ok == 5);
+    /* an element whose read failed (ERROR) is not waited for: nothing would bring it */
+    atomic_store(&el->state, ZDIR_ST_ERROR);
+    notify_send_nonresident(el, "default");
+    assert(notify_wait_done("default", "nr.example.", NULL) == -1);
+    for (;;) {
+        alignas(udp_ipc_t) uint8_t buf[2048];
+        if (recv(g_notify_ipc[0], buf, sizeof(buf), MSG_DONTWAIT) <= 0) break;
+    }
     close(g_notify_ipc[0]);
     close(g_notify_ipc[1]);
     g_notify_ipc[0] = -1;

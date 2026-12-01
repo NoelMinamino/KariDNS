@@ -9635,7 +9635,7 @@ static void test_query_engine_program_zone_reply_bounded_by_buffer(void) {
  * pass the plugin's reply on as written (program zones are for testing malformed replies). */
 /* The writer gives the plugin's replies once the query is on the plugin's stdin: dispatch_to_program_zone() writes it after it drained the
  * pipe, so the frames come after the drain and while the query waits.  (It slept 30 ms before: under load it woke before the drain, which
- * threw the frames away, or after the 150 ms timeout: CI flake row 40, pc31 -j 8.)  pz_drain() empties the stdin pipe of the queries
+ * threw the frames away, or after the 150 ms timeout: CI flake row 40, the Xeon test server with -j 8.)  pz_drain() empties the stdin pipe of the queries
  * before, so that only this query wakes the writer. */
 typedef struct { int fd; int in_fd; const uint8_t *data; size_t len; } pz_late_t;
 

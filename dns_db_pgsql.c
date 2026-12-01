@@ -843,7 +843,7 @@ static int pg_scan(db_conn_t *c, const char *what, const char *query, int np, co
 }
 
 /* 0.7: is the table of bit `which` (EMPTY_*) empty in the open read snapshot?  The batches of a fetch read metadata, cryptokeys and the three extension tables for every group of
- * zones (a cursor each: DECLARE, FETCH, CLOSE), most of them empty in most databases (pc101, 100,000 zones: about a tenth of the server's CPU, more for the small batches of
+ * zones (a cursor each: DECLARE, FETCH, CLOSE), most of them empty in most databases (a FreeBSD VM, 100,000 zones: about a tenth of the server's CPU, more for the small batches of
  * the lookups).  One statement, at the first such scan of a snapshot, says which tables have a row at all; a scan of an empty one is then skipped.  Exact, not a cache: a
  * REPEATABLE READ snapshot sees the same rows in every statement, so a table that has no row for the EXISTS has none for the scan either; the answer goes with the snapshot
  * (begin_snapshot() and end_snapshot() forget it), so a row written later is seen by the next snapshot, i.e. the next pass, poll or fetch.  Only in a read snapshot: a write

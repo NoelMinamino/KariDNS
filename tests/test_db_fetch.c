@@ -610,6 +610,7 @@ int main(void) {
         CHECK(elem_of("default", "r.test.") != NULL && zdir_entry(elem_of("default", "r.test.")) != NULL);
         CHECK(park_fetch_request(0, "default", "s.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
         CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, "s.test.") == 0);
+        CHECK_MSG(!m.u.fetch_req.has_fgp, "a loader without KDB_FEAT_FGP got FETCH_REQ tag 9 (%u): an older loader drops the stream on it", m.u.fetch_req.fg_pressure);     /* (0.7 plan A) */
         send_zone(f[0], &e, 0, "s.test.", 6, m.u.fetch_req.request_id, 12);
         CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "s.test.") && !k.failed);
         CHECK(zdir_entry(elem_of("default", "s.test.")) != NULL);
@@ -1928,7 +1929,7 @@ int main(void) {
         ch_init(&main6, a6[0], KDB_FROM_BACKEND);
         ch_init(&fetch6, f6[0], KDB_FROM_BACKEND);
         kdb_enc_begin(&e, KDB_T_HELLO);
-        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
         kdb_enc_end(&e);
         ch_send(a6[0], &e);
         CHECK(ch_next(&main6, &m, 5000) && m.type == KDB_T_CONFIG);
@@ -1943,6 +1944,7 @@ int main(void) {
         ch_send(a6[0], &e);
         CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
         CHECK(ch_next(&fetch6, &m, 5000) && m.type == KDB_T_FETCH_REQ);
+        CHECK_MSG(m.u.fetch_req.has_fgp && m.u.fetch_req.fg_pressure == 1, "a loader with KDB_FEAT_FGP: tag 9 %d, %u (want 1: the query's own fetch is in flight, nothing waits)", (int)m.u.fetch_req.has_fgp, m.u.fetch_req.fg_pressure);   /* (0.7 plan A) */
         zone_image_t *rimg = zi_zone("r.test.", 14, NULL, NULL, 0);
         CHECK(rimg && rimg->total_size > sizeof(zone_image_t));
         zi_begin(&e, 0, "r.test.", 11, 14, 14, 0, m.u.fetch_req.request_id, NULL, NULL, rimg->n_rrs, rimg->total_size);

@@ -4997,8 +4997,9 @@ static zdir_apex_t *apex_from_image(const zone_image_t *img) {
     a->rname_len = (uint16_t)rnl;
     a->ns_len = (uint16_t)ns_len;
     a->glue_len = (uint16_t)gl_len;
-    a->naddr_len = 0;                    /* (an image holds no address of a name outside the zone; the next summary brings them) */
+    a->naddr_len = 0;                    /* (an image holds no address of a name outside the zone: a NOTIFY looks in the zone that holds the name, or the next summary brings them) */
     a->n_ns = (uint8_t)n;
+    a->from_image = 1;
     memcpy(a->data, rd, ml + rnl);
     uint8_t *w = a->data + ml + rnl;
     for (size_t i = 0; i < n; i++) {
