@@ -11,7 +11,7 @@ figure without them is not quoted anywhere. Load generators: [dnsqps](dnsqps.md)
 
 | Role | Hardware | Notes |
 |---|---|---|
-| server | Intel Xeon E3-1225 v3 (Haswell, 8 logical CPUs as FreeBSD counts them), about 16 GB RAM, one SATA SSD (ZFS or UFS as the row says), 1 GbE NIC with one queue | FreeBSD 15.1; nothing else runs on it during a measurement |
+| server | Intel Xeon E3-1225 v3 (4 cores, 8 logical CPUs as reported by FreeBSD), about 16 GB RAM, one SATA SSD (ZFS or UFS as the row says), 1 GbE NIC with one queue | FreeBSD 15.1; nothing else runs on it during a measurement |
 | client | Intel Core i7-4770 (4 cores, 8 threads), 32 GB RAM, 1 GbE NIC with one queue | the load generator only; its CPU and RAM are recorded for every run |
 | network | 1 GbE, switched, no other traffic | the wire (about 1.0M minimal answers a second) bounds the highest rows |
 

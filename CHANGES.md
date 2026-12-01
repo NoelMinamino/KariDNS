@@ -463,9 +463,9 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 ### Performance
 
 Numbers are from the pull request bodies. They are measurements on the project's lab hosts (FreeBSD 15.1; the
-server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on another host), not guarantees.
+server on the server host with 8 CPUs and a one-queue em0, or on a VM; the client on another host), not guarantees.
 
-- **Routers and workers** (#226, #227, #230; pc31, 8 CPUs, 20,000 zone-file domains, loss at most 0.1 %):
+- **Routers and workers** (#226, #227, #230; the server host, 8 CPUs, 20,000 zone-file domains, loss at most 0.1 %):
   - routers = half the CPUs: 550k qps (2:6, netmap) to a client-limited 650k offered with 4:4; sockets 475-480k to
     600k (`-T 3`) and 625k (`-T 4`) (#226);
   - one CPU (cpuset), 2 routers + 6 workers gave 90k qps against 175k with 1 + 1 (#220);
@@ -474,8 +474,8 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
     300k. Known: with packing the routers lose 0.13-0.23 % at 650k and above on the one-queue NIC (#230).
 - **Work stealing between workers** (#283; `udp-receive backend`, 2 or more workers, no option): an idle worker reads
   a batch at a time from the socket of a worker that is behind, so a few client flows no longer fill one worker's
-  socket while the others wait; `karictl ipcstats` shows `ipcworker.<w>.stolen` and `.lent`. pc31, default 4R+4W,
-  20,000 zone-file zones, `minimal-responses yes`, dnsqps from pc41, at most 0.1 % loss: 24 flows 800k to 1.0M qps;
+  socket while the others wait; `karictl ipcstats` shows `ipcworker.<w>.stolen` and `.lent`. The server host, default 4R+4W,
+  20,000 zone-file zones, `minimal-responses yes`, dnsqps from the client host, at most 0.1 % loss: 24 flows 800k to 1.0M qps;
   192 flows unchanged at 1.0M, about the 1 GbE wire for these answers. 4R+8W at 24 flows: 825k.
 - **No per-query lookup of the zone's configuration** (#275): the entry remembers its `zone { }` block for the
   configuration in force. Same setup as above: 192 flows 900k to 1.0M qps, 24 flows 775k to 800k.
@@ -483,14 +483,14 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   22 ms.
 - **The view mapping of a fetch batch in one statement** (#324): `karidns_domain_views` was read zone by zone
   (PostgreSQL: three round trips a zone, also with an empty table). First fill of 100,000 zones x 10 records on
-  PostgreSQL 17 (pc101, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
+  PostgreSQL 17 (a test VM, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
   2.1 s, loader CPU 4.7 to 3.9 s, wall 5.1 to 4.1 s; the store the same.
 - **Cold start of 10M zones on ZFS COPY** (#193, #194; 8 vCPU VM): 95 % of the steady rate after 4-5 s instead of
   7-17 s; with a 3 GiB ARC 239-340k qps against 129-182k.
 - **First fill** (#194, #195, #204, #206): the manifest pass under 400k qps load 110-125 s (was 287 s) at 10M zones on
   UFS; no REFUSED in the first second (180-273 before); writer hold maximum 1919 ms to 9.3 ms (#204); the unlogged
   bulk fill writes 4.27 GiB to the device instead of 23.3 GiB for 10M zones on ZFS, fill 410 s against 454 s (#206).
-- **Attaching zones from a ZFS store** (#259; pc31, SATA SSD, 10M zones x 100 records, memory-limit 2G, uniform
+- **Attaching zones from a ZFS store** (#259; the server host, SATA SSD, 10M zones x 100 records, memory-limit 2G, uniform
   load of new names): images aligned to the record read 1.00 records per attach instead of 1.61 and the store
   attaches 26-27k zones/s instead of 20.6-21.9k (25k qps answered without loss, about 16k before); the eviction
   rounds no longer hold the registry lock for up to 2048 detaches: at 14k qps the client p99 29-46 ms to 7 ms.
@@ -503,7 +503,7 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).
 - **Small hosts: about 6 MB less resident memory** (#321): the Backend no longer clears its async I/O queue (4096 entries,
   about 6 MB of BSS that is zero already) at start-up, which made all of it resident; Backend RSS on a minimal
-  configuration 31.9 to 25.8 MB, anonymous resident memory 21.4 to 15.4 MB (pc101 VM).
+  configuration 31.9 to 25.8 MB, anonymous resident memory 21.4 to 15.4 MB (a test VM).
 - **WebAdmin / karidns-zone**: the RRset page right after a bulk load 124-678 ms to 3-4 ms after the automatic
   `ANALYZE` (PostgreSQL 18, 100k records) (#187).
 
