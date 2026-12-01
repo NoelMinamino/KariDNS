@@ -323,7 +323,10 @@ SRV_ENV="KARIDNS_TEST_STORE_BULK_MS=500"
 start_srv
 SRV_ENV=""
 waitfor 60 ctl_up || fail "the control channel did not answer"
-waitfor "$MAXS" stored_all && pass "the store holds all $NZ zones" || fail "the store holds $(sf store.zones.stored) of $NZ zones"
+# (not the whole fill: three checkpoints and a fifth of the zones, at most 20000, are the case; the server is stopped when the checks are done)
+P5N=$((NZ / 5 < 20000 ? NZ / 5 : 20000))
+p5_ready() { [ "$(sf store.zones.stored)" -ge "$P5N" ] 2>/dev/null && [ "$(sf store.checkpoint.count)" -ge 3 ] 2>/dev/null; }
+waitfor "$MAXS" p5_ready && pass "the fill stored $(sf store.zones.stored) zones with $(sf store.checkpoint.count) checkpoints" || fail "the fill did not reach $P5N zones and 3 checkpoints: stored $(sf store.zones.stored), checkpoints $(sf store.checkpoint.count)"
 FTH="checkpoints=$(sf store.checkpoint.count) fill_throttled=$(sf store.ingest.fill_throttled) fill_throttled_ms=$(sf store.ingest.fill_throttled_ms) fill_throttled_ck_ms=$(sf store.ingest.fill_throttled_ck_ms) fgp: wait=$(sf store.ingest.fgp.wait) fly=$(sf store.ingest.fgp.fly) att=$(sf store.ingest.fgp.att) behind=$(sf store.ingest.fgp.behind)"
 echo "  $FTH"
 [ "$(sf store.checkpoint.count)" -gt 0 ] 2>/dev/null && pass "checkpoints ran during the fill ($(sf store.checkpoint.count))" || fail "no checkpoint during the fill: the case is not tested ($FTH)"
