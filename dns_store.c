@@ -415,6 +415,7 @@ typedef struct ixgen {                 /* one generation of ix or sx */
   _Atomic uint64_t *slots;
   size_t   maplen;
   _Atomic bool needs_sync;              /* made by the file builder (fb_*): written with pwrite and not synced; the checkpoint that names it syncs the file (ck_io_tables()) */
+  _Atomic uint64_t *res;                 /* flake 103: one bit a 4 KiB page of the mapping, set while the page is known resident (ix only; ix_res_seed()) */
 } ixgen_t;
 
 typedef struct seg {
@@ -797,6 +798,8 @@ void (*_Atomic store_test_prewrite_hook)(store_t *s);
 _Atomic bool store_test_no_flusher;
 _Atomic uint32_t store_test_align_rs;
 _Atomic uint32_t store_test_cold_pct;           /* 0.7: tests (test_store.c; karidns-evict's KARIDNS_TEST_COLD_PCT): the share of the pages a no-fault lookup looks at that are taken for not resident */
+_Atomic bool store_test_res_hold;               /* flake 103: tests (test_store.c): the residency thread takes no ask */
+_Atomic uint32_t store_test_mincore_stall_ms, store_test_mincore_stall_every_ms;   /* flake 103: tests (karidns-evict's KARIDNS_TEST_MINCORE_STALL_MS / _EVERY_MS): mincore calls held as by a busy pmap mutex */
 static void st_hook(void (*_Atomic *h)(int), int step) {
   void (*f)(int) = atomic_load_explicit(h, memory_order_acquire);
   if (f) f(step);
@@ -1123,35 +1126,59 @@ bool store_reader_busy_take(void) {
 
 /* 0.7 cold lookups (planning: the cold overload at 100M zones): a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
  * workers that do that synchronously were the whole ceiling of the cold queries (measured on the 8-CPU Xeon test server, 100M zones: 88 % of the workers' time in faults on the tables at 20k cold queries a second,
- * 6.9k answered).  With store_reader_nofault(true) the readers below look at every page of the tables before they read it (mincore(2): allowed in capability mode, no I/O) and give up on one
- * that is not resident: the lookup ends with "would wait for the disk" (store_reader_cold()), and the worker hands the name to a store thread instead of waiting (dns_server_core.c).  A page
- * that leaves memory between the look and the read costs one fault, as before.  The pages found resident lately are remembered per thread (ST_NF_CACHE pages, for ST_NF_EPOCH_SHIFT: up to
- * about 256 ms), so the ix pages of the busy zones of a warm load do not cost a system call per query.  Other threads (store, ingest, transfer, control) never set the mode and read as before. */
+ * 6.9k answered).  With store_reader_nofault(true) the name index (ix) slots a lookup reads are looked at first in the generation's residency bitmap (below: no system call), and a page not known
+ * resident ends the lookup: "would wait for the disk" (store_reader_cold()), and the worker hands the name to a store thread instead of waiting (dns_server_core.c).  A page that leaves memory
+ * between its last look and the read costs one fault, as before.  Other threads (store, ingest, transfer, control) never set the mode and read as before. */
 #define ST_NF_PAGE_SHIFT 12u              /* (4 KiB: the base page; mincore() takes any address of a page) */
-#define ST_NF_CACHE 16384u                /* the pages one thread remembers: 128 KiB of thread-local storage, touched by a query worker only (0.7 gate: a 1M-zone warm load at 400k a second) */
-#define ST_NF_EPOCH_SHIFT 9u              /* the age a remembered page is trusted for: one or two periods of 512 ms (a warm name comes back within a second or two) */
+#define ST_NF_EPOCH_SHIFT 9u              /* the period of the image entries (512 ms): an entry is trusted in its period and the next one */
 static _Thread_local bool t_st_nofault;   /* store_reader_nofault() */
 static _Thread_local bool t_st_cold;      /* a lookup of this thread met a page of the tables that is not resident (store_reader_cold()) */
-static _Thread_local uint64_t t_st_nf_epoch;
-static _Thread_local uint64_t *t_st_nf_cache;   /* page number << 12 | epoch (12 bits) of a page found resident: ST_NF_CACHE words, made once by store_reader_nofault_init() (a query worker at its start; a static thread-local array would be zeroed in every thread of the process) */
-#define ST_NF_CACHES 256u                 /* (the caches stay reachable here for the life of the process: a worker's thread-local pointer is gone when its thread ends, LeakSanitizer would call that a leak) */
-static uint64_t *_Atomic g_st_nf_caches[ST_NF_CACHES];
-static _Atomic uint32_t g_st_nf_ncaches;
-bool store_reader_nofault_init(void) {
-  if (t_st_nf_cache) return true;
-  const uint32_t i = atomic_fetch_add_explicit(&g_st_nf_ncaches, 1, memory_order_relaxed);
-  if (i >= ST_NF_CACHES) return false;                     /* (more threads than that: the rest look at every page) */
-  t_st_nf_cache = calloc(ST_NF_CACHE, sizeof(*t_st_nf_cache));
-  atomic_store_explicit(&g_st_nf_caches[i], t_st_nf_cache, memory_order_relaxed);
-  return t_st_nf_cache != NULL;
-}
+static _Thread_local bool t_st_record;    /* store_reader_record(): a store thread notes the pages it reads */
+bool store_reader_nofault_init(void) { return true; }     /* (before flake 103 the thread's cache of mincore() answers; the bitmap needs none) */
 static _Atomic uint64_t g_st_nf_mincore, g_st_nf_cached, g_st_nf_cold;
-static _Thread_local bool t_st_nf_epoch_set;   /* the epoch is read at the first page this mode looks at (a query whose lookup asks the store nothing reads no clock) */
+/* the time of the residency thread's (and the publishers' seeds') mincore(2) calls (flake row 103: under page reclaim workers were seen spinning in pmap_mincore() during a 1.3 s stall, before
+ * the residency bitmap): the longest, and how many took 1 ms or more, 100 ms or more (two clock reads around a system call) */
+static _Atomic uint64_t g_st_nf_mc_max_us, g_st_nf_mc_slow1, g_st_nf_mc_slow100;
+/* (tests, flake 103: a call inside a stall window waits until the window ends, as a caller of mincore waits for the pmap mutex that another thread holds; the windows start every every_ms
+ * from the first call, the first one after a whole period) */
+static void st_test_mincore_stall(uint32_t ms) {
+  static _Atomic uint64_t base;
+  uint32_t every = atomic_load_explicit(&store_test_mincore_stall_every_ms, memory_order_relaxed);
+  if (every <= ms) every = ms + 2500u;
+  const uint64_t now = st_now_ms();
+  uint64_t b = atomic_load_explicit(&base, memory_order_relaxed);
+  if (b == 0 && !atomic_compare_exchange_strong_explicit(&base, &b, now, memory_order_relaxed, memory_order_relaxed)) {}
+  if (b == 0) return;
+  const uint64_t rel = now - b, into = rel % every;
+  if (rel < every || into >= ms) return;
+  const uint64_t left = ms - into;
+  struct timespec ts = { .tv_sec = (time_t)(left / 1000u), .tv_nsec = (long)(left % 1000u) * 1000000L };
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+static int st_mincore_timed(const void *a, size_t len, char *vec) {
+  const uint64_t t0 = st_now_us();
+  const uint32_t stall = atomic_load_explicit(&store_test_mincore_stall_ms, memory_order_relaxed);
+  if (__builtin_expect(stall != 0, 0)) st_test_mincore_stall(stall);
+  atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
+  const int rc = mincore(a, len, vec);
+  const uint64_t d = st_now_us() - t0;
+  if (__builtin_expect(d >= 1000u, 0)) {
+    atomic_fetch_add_explicit(&g_st_nf_mc_slow1, 1, memory_order_relaxed);
+    if (d >= 100000u) atomic_fetch_add_explicit(&g_st_nf_mc_slow100, 1, memory_order_relaxed);
+  }
+  uint64_t m = atomic_load_explicit(&g_st_nf_mc_max_us, memory_order_relaxed);
+  while (d > m && !atomic_compare_exchange_weak_explicit(&g_st_nf_mc_max_us, &m, d, memory_order_relaxed, memory_order_relaxed)) {}
+  return rc;
+}
+void store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms) {
+  *max_us = atomic_load_explicit(&g_st_nf_mc_max_us, memory_order_relaxed);
+  *slow_1ms = atomic_load_explicit(&g_st_nf_mc_slow1, memory_order_relaxed);
+  *slow_100ms = atomic_load_explicit(&g_st_nf_mc_slow100, memory_order_relaxed);
+}
 bool store_reader_nofault(bool on) {
   bool was = t_st_nofault;
   t_st_nofault = on;
   t_st_cold = false;
-  t_st_nf_epoch_set = false;
   return was;
 }
 bool store_reader_cold(void) { return t_st_cold; }
@@ -1160,38 +1187,371 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
   *cached = atomic_load_explicit(&g_st_nf_cached, memory_order_relaxed);
   *cold = atomic_load_explicit(&g_st_nf_cold, memory_order_relaxed);
 }
-static bool st_page_resident(uintptr_t pg) {
+/* ---- flake 103: residency without a system call on a worker ----
+ * A worker no longer asks the kernel whether a page is resident.  mincore(2) takes the process's vm_map lock (shared) and its pmap mutex, the lock every page fault of the process and the page daemon
+ * (pmap_ts_referenced(), pmap_remove_all()) take too; in two CI stalls of 1.3 s the workers were spinning on that mutex inside pmap_mincore() (planning/planing_0.7.x_flake103_mincore.md).
+ *   - The name index: every generation has a bitmap of its mapping, one bit a 4 KiB page (a 100M-zone index: about 64 KB), made by whoever publishes the generation, who also seeds it with
+ *     mincore() before the publish (and store_open(): the warm-up after a restart); the store threads set the bits of what they read (store_reader_record(): the walk of a cold name), and one
+ *     residency thread sweeps every index at a budget of ST_RES_BUDGET pages a second (a pass at most once a second), setting and clearing bits.  A worker reads one bit: set, it reads the
+ *     slot; clear (not resident at the last look), the name is handed off.
+ *   - The images (the worker's attach, store_image_resident()): a table of words (page << 16 | asked << 12 | epoch), direct-mapped by the page number, made once by the first store_open() and kept
+ *     for the life of the process, written by the store threads' reads and by the residency thread's answers to the workers' asks (a bounded lock-free ring: an ask that finds it full is
+ *     dropped, counted); an entry is trusted for one or two periods of 512 ms; a page it does not know goes to the store threads' attach, as before the worker's attach.
+ * No mincore(), lock or allocation on a worker: a residency thread held in the kernel stops the sweep, not the workers.  What is accepted: a bit set by the last look (at most a pass ago, about
+ * 8 s on a 100M index, a second on a small one) may stand for a page that has left memory since, and the worker that reads it waits for the disk once (store.cold_page.res_ix_gone counts the bits
+ * a sweep found standing for a page that had left). */
+#define ST_RES_ASKED (1ull << 12)
+#define ST_RES_RING 4096u                 /* the asks in flight (16 bytes each): what a burst of misses can queue; the rest are dropped, the zones are attached by the store threads all the same */
+static _Atomic uint64_t *_Atomic g_res;   /* the image table (NULL until the first store_open()) */
+static _Atomic uint64_t g_res_mask;
+typedef struct { _Atomic uint64_t seq, pg; } st_res_cell_t;
+static st_res_cell_t g_res_ring[ST_RES_RING];
+static _Atomic uint64_t g_res_tail, g_res_head;
+static _Atomic bool g_res_draining;       /* (one drainer at a time: the residency thread, or a test's store_residency_drain()) */
+static _Atomic uint64_t g_res_hit, g_res_stale, g_res_miss, g_res_asked, g_res_dropped, g_res_refreshed, g_res_gone, g_res_recorded;
+static _Atomic uint64_t g_ix_swept, g_ix_found, g_ix_gone, g_ix_seeded, g_ix_recorded, g_ix_seeds, g_ix_seed_us_last, g_ix_seed_us_max;   /* (the seeds: how many, the time of the last one and of the longest) */
+static inline uint64_t st_res_epoch_now(void) { return ((st_now_us() / 1000u) >> ST_NF_EPOCH_SHIFT) & 0xFFFu; }
+static inline uint64_t st_res_age(uint64_t w, uint64_t e) { return (e - (w & 0xFFFu)) & 0xFFFu; }
+static inline _Atomic uint64_t *st_res_slot(_Atomic uint64_t *t, uintptr_t pg) {
+  return &t[(pg ^ (pg >> 10) ^ (pg >> 22)) & atomic_load_explicit(&g_res_mask, memory_order_relaxed)];
+}
+/* a worker's ask (lock free, bounded: a ring that stays full after a few tries drops it) */
+static void st_res_ask(uintptr_t pg) {
+  uint64_t pos = atomic_load_explicit(&g_res_tail, memory_order_relaxed);
+  for (int t = 0; t < 8; t++) {
+    st_res_cell_t *c = &g_res_ring[pos & (ST_RES_RING - 1u)];
+    const uint64_t seq = atomic_load_explicit(&c->seq, memory_order_acquire);
+    const int64_t dif = (int64_t)(seq - pos);
+    if (dif == 0) {
+      if (atomic_compare_exchange_weak_explicit(&g_res_tail, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+        atomic_store_explicit(&c->pg, (uint64_t)pg, memory_order_relaxed);
+        atomic_store_explicit(&c->seq, pos + 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_res_asked, 1, memory_order_relaxed);
+        return;
+      }
+    } else if (dif < 0) {
+      break;                                                      /* (full) */
+    } else {
+      pos = atomic_load_explicit(&g_res_tail, memory_order_relaxed);
+    }
+  }
+  atomic_fetch_add_explicit(&g_res_dropped, 1, memory_order_relaxed);
+}
+/* the drainer's look at one asked page: mincore() */
+static void st_res_check(_Atomic uint64_t *t, uintptr_t pg) {
+  _Atomic uint64_t *sl = st_res_slot(t, pg);
+  const uint64_t e = st_res_epoch_now();
+  uint64_t w = atomic_load_explicit(sl, memory_order_relaxed);
+  if ((w >> 16) == (uint64_t)pg && !(w & ST_RES_ASKED) && st_res_age(w, e) == 0) return;      /* (fresh already: another ask, or a store thread's record) */
+  char v = 0;
+  if (st_mincore_timed((void *)(pg << ST_NF_PAGE_SHIFT), (size_t)1 << ST_NF_PAGE_SHIFT, &v) == 0 && (v & 1)) {      /* (MINCORE_INCORE; Linux has no name for it) */
+    atomic_store_explicit(sl, ((uint64_t)pg << 16) | e, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_res_refreshed, 1, memory_order_relaxed);
+    return;
+  }
+  w = atomic_load_explicit(sl, memory_order_relaxed);
+  if ((w >> 16) != (uint64_t)pg) return;
+  if ((w & ST_RES_ASKED) || st_res_age(w, e) <= 1u) atomic_fetch_add_explicit(&g_res_gone, 1, memory_order_relaxed);       /* (it left while the workers trusted it) */
+  (void)atomic_compare_exchange_strong_explicit(sl, &w, 0, memory_order_relaxed, memory_order_relaxed);
+}
+/* take up to max asks off the ring; 0 when another drainer runs or the ring is empty */
+static unsigned st_res_drain(unsigned max) {
+  _Atomic uint64_t *t = atomic_load_explicit(&g_res, memory_order_acquire);
+  if (!t || atomic_exchange_explicit(&g_res_draining, true, memory_order_acquire)) return 0;
+  unsigned n = 0;
+  uint64_t pos = atomic_load_explicit(&g_res_head, memory_order_relaxed);
+  while (n < max) {
+    st_res_cell_t *c = &g_res_ring[pos & (ST_RES_RING - 1u)];
+    if (atomic_load_explicit(&c->seq, memory_order_acquire) != pos + 1) break;       /* (empty, or a worker between its claim and its write: the next pass) */
+    const uintptr_t pg = (uintptr_t)atomic_load_explicit(&c->pg, memory_order_relaxed);
+    atomic_store_explicit(&c->seq, pos + ST_RES_RING, memory_order_release);
+    pos++;
+    atomic_store_explicit(&g_res_head, pos, memory_order_relaxed);
+    st_res_check(t, pg);
+    n++;
+  }
+  atomic_store_explicit(&g_res_draining, false, memory_order_release);
+  return n;
+}
+unsigned store_residency_drain(void) { return st_res_drain(UINT32_MAX); }
+void store_test_residency_ask(uintptr_t pg) { st_res_ask(pg); }
+
+/* ---- the bitmap of a name index generation ---- */
+#define ST_RES_SCAN 1024u                 /* pages one mincore() of a seed or a sweep looks at (its vector is on the stack) */
+static inline uint64_t ix_res_pages(const ixgen_t *g) { return ((uint64_t)g->maplen + ((uint64_t)1 << ST_NF_PAGE_SHIFT) - 1) >> ST_NF_PAGE_SHIFT; }
+/* the answer of a mincore() for pages [from, from + n) into the bits; seed: no bit was trusted before (nothing counted as gone) */
+static void ix_res_apply(ixgen_t *g, uint64_t from, size_t n, const char *vec, bool seed) {
+  uint64_t found = 0, gone = 0;
+  for (size_t i = 0; i < n; i++) {
+    const uint64_t p = from + i, bit = 1ull << (p & 63);
+    _Atomic uint64_t *w = &g->res[p >> 6];
+    const bool was = (atomic_load_explicit(w, memory_order_relaxed) & bit) != 0;
+    if (vec[i] & 1) {
+      if (!was) {
+        atomic_fetch_or_explicit(w, bit, memory_order_relaxed);
+        found++;
+      }
+    } else if (was) {
+      atomic_fetch_and_explicit(w, ~bit, memory_order_relaxed);
+      gone++;
+    }
+  }
+  atomic_fetch_add_explicit(seed ? &g_ix_seeded : &g_ix_found, found, memory_order_relaxed);
+  if (!seed) atomic_fetch_add_explicit(&g_ix_gone, gone, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_ix_swept, n, memory_order_relaxed);
+}
+/* the publisher of a generation (and store_open()): its bitmap, seeded from mincore() before the workers can see it.  Not a worker's path. */
+static void ix_res_seed(ixgen_t *g) {
+  if (!g || !g->slots || !g->maplen) return;
+  const uint64_t np = ix_res_pages(g);
+  if (!g->res) {
+    g->res = calloc((size_t)((np + 63) / 64), sizeof(*g->res));
+    if (!g->res) return;                                         /* (no bitmap: the workers read this generation as before 0.7, faults and all) */
+  }
+  const uint64_t t0 = st_now_us();
+  char vec[ST_RES_SCAN];
+  for (uint64_t p = 0; p < np; p += ST_RES_SCAN) {
+    const size_t n = (size_t)(np - p < ST_RES_SCAN ? np - p : ST_RES_SCAN);
+    if (st_mincore_timed((const uint8_t *)g->slots + (p << ST_NF_PAGE_SHIFT), n << ST_NF_PAGE_SHIFT, vec) != 0) break;
+    ix_res_apply(g, p, n, vec, true);
+  }
+  const uint64_t d = st_now_us() - t0;
+  atomic_fetch_add_explicit(&g_ix_seeds, 1, memory_order_relaxed);
+  atomic_store_explicit(&g_ix_seed_us_last, d, memory_order_relaxed);
+  uint64_t m = atomic_load_explicit(&g_ix_seed_us_max, memory_order_relaxed);
+  while (d > m && !atomic_compare_exchange_weak_explicit(&g_ix_seed_us_max, &m, d, memory_order_relaxed, memory_order_relaxed)) {}
+}
+/* a store thread in its record mode read this slot: the page is resident and mapped now */
+static void ix_res_record(const ixgen_t *g, uint64_t pos) {
+  if (!g->res) return;
+  (void)atomic_load_explicit(&g->slots[pos], memory_order_relaxed);        /* (the touch: a fault, if any, is taken here, on this thread) */
+  const uint64_t p = (pos * sizeof(g->slots[0])) >> ST_NF_PAGE_SHIFT, bit = 1ull << (p & 63);
+  if (!(atomic_load_explicit(&g->res[p >> 6], memory_order_relaxed) & bit)) {
+    atomic_fetch_or_explicit(&g->res[p >> 6], bit, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ix_recorded, 1, memory_order_relaxed);
+  }
+}
+/* may this thread read slot pos of the index generation g now?  Always, outside the no-fault mode (a store thread in its record mode notes the page); in it, when the page's bit is set */
+static inline bool st_ix_ok(const ixgen_t *g, uint64_t pos) {
+  if (__builtin_expect(!t_st_nofault, 1)) {
+    if (__builtin_expect(t_st_record, 0)) ix_res_record(g, pos);
+    return true;
+  }
   const uint32_t tpct = atomic_load_explicit(&store_test_cold_pct, memory_order_relaxed);
-  if (__builtin_expect(tpct != 0, 0)) {                          /* (tests: a page is "not resident" this often, remembered or not; one taken for resident is not remembered, so the next look draws again) */
+  bool ok;
+  if (__builtin_expect(tpct != 0, 0)) {                          /* (tests: a page is "not resident" this often) */
     static _Thread_local uint64_t x = 0x9E3779B97F4A7C15ull;
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-    return x % 100u >= tpct;
+    ok = x % 100u >= tpct;
+  } else if (!g->res) {
+    ok = true;                                                   /* (no bitmap: read as before) */
+  } else {
+    const uint64_t p = (pos * sizeof(g->slots[0])) >> ST_NF_PAGE_SHIFT;
+    ok = (atomic_load_explicit(&g->res[p >> 6], memory_order_relaxed) >> (p & 63)) & 1u;
   }
-  if (!t_st_nf_epoch_set) {
-    t_st_nf_epoch = (st_now_us() / 1000u) >> ST_NF_EPOCH_SHIFT;
-    t_st_nf_epoch_set = true;
-  }
-  const uint64_t e = t_st_nf_epoch & 0xFFFu;
-  uint64_t *c = t_st_nf_cache ? &t_st_nf_cache[(pg ^ (pg >> 10)) & (ST_NF_CACHE - 1u)] : NULL;      /* (no cache: a thread that did not call store_reader_nofault_init()) */
-  if (c && (*c >> 12) == (uint64_t)pg && ((e - (*c & 0xFFFu)) & 0xFFFu) <= 1u) {
+  if (ok) {
     atomic_fetch_add_explicit(&g_st_nf_cached, 1, memory_order_relaxed);
     return true;
   }
-  char v = 0;
-  atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
-  if (mincore((void *)(pg << ST_NF_PAGE_SHIFT), (size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) return true;   /* (an address mincore cannot tell about: read as before) */
-  if (!(v & 1)) return false;                                  /* (MINCORE_INCORE; Linux has no name for it) */
-  if (c) *c = ((uint64_t)pg << 12) | e;
-  return true;
-}
-/* may this thread read [p, p + len) of a table now?  Always, outside the no-fault mode; in it, only when every page of it is resident (len spans at most two pages: a cell, a slot, a name) */
-static inline bool st_nf_ok(const void *p, size_t len) {
-  if (__builtin_expect(!t_st_nofault, 1)) return true;
-  const uintptr_t a = (uintptr_t)p >> ST_NF_PAGE_SHIFT, b = ((uintptr_t)p + (len ? len - 1 : 0)) >> ST_NF_PAGE_SHIFT;
-  if (st_page_resident(a) && (b == a || st_page_resident(b))) return true;
   t_st_cold = true;
   atomic_fetch_add_explicit(&g_st_nf_cold, 1, memory_order_relaxed);
   return false;
+}
+
+/* the residency thread: one per process, started by the first store_open() and stopped by the last store_close() (the control path: a mutex there, none on a reader's path) */
+static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_res_users;
+static pthread_t g_res_thr;
+static bool g_res_thr_on;
+static _Atomic bool g_res_stop;
+static pthread_mutex_t g_res_nap_mu = PTHREAD_MUTEX_INITIALIZER;   /* (the residency thread's nap and its end: the control path) */
+static pthread_cond_t g_res_nap_cv;            /* (CLOCK_MONOTONIC, as the flusher's and the delta builder's: made by the first st_res_start()) */
+static bool g_res_nap_cv_made;
+#define ST_RES_STORES 8u                 /* (the open stores whose name index is swept: one in the server, a few in the tests) */
+#define ST_RES_BUDGET 65536u              /* pages of the name indexes the sweep looks at in a second, at most (a 100M-zone index: a pass in about 8 s, half a percent of a CPU) */
+#define ST_RES_TICK_MS 16u                /* (the sweep's slice: ST_RES_BUDGET * ST_RES_TICK_MS / 1000 pages) */
+#define ST_RES_PASS_MS 1000u              /* a pass over an index starts at most this often */
+static store_t *g_res_st[ST_RES_STORES];  /* (under g_res_mu) */
+static uint64_t g_res_st_seq[ST_RES_STORES];
+typedef struct { const ixgen_t *g; uint32_t gen; uint64_t seq, cursor, pass_ms; } st_res_cur_t;   /* (the residency thread's own) */
+/* one slice of the sweep of store i: up to *budget pages from its cursor; true when it has pages to look at now */
+static bool st_res_sweep_one(unsigned i, st_res_cur_t *c, uint64_t *budget) {
+  if (pthread_mutex_trylock(&g_res_mu) != 0) return true;
+  store_t *s = g_res_st[i];
+  const uint64_t seq = g_res_st_seq[i];
+  if (!s) {
+    pthread_mutex_unlock(&g_res_mu);
+    c->g = NULL;
+    return false;
+  }
+  const uint64_t now = st_now_ms();
+  rcu_aux_read_lock();
+  const ixgen_t *g = atomic_load_explicit(&s->ix, memory_order_acquire);
+  bool more = false;
+  uintptr_t base = 0;
+  uint64_t from = 0;
+  size_t n = 0;
+  uint32_t gen = 0;
+  if (g && g->res && g->slots) {
+    if (g != c->g || g->gen != c->gen || seq != c->seq) {
+      c->g = g; c->gen = g->gen; c->seq = seq; c->cursor = 0; c->pass_ms = now;
+    }
+    const uint64_t np = ix_res_pages(g);
+    if (c->cursor >= np && now - c->pass_ms >= ST_RES_PASS_MS) {
+      c->cursor = 0;
+      c->pass_ms = now;
+    }
+    if (c->cursor < np) {
+      n = (size_t)(np - c->cursor < *budget ? np - c->cursor : *budget);
+      if (n > ST_RES_SCAN) n = ST_RES_SCAN;
+      base = (uintptr_t)g->slots;
+      from = c->cursor;
+      gen = g->gen;
+      more = true;
+    }
+  }
+  rcu_aux_read_unlock();
+  pthread_mutex_unlock(&g_res_mu);
+  if (!n) return more;
+  char vec[ST_RES_SCAN];
+  c->cursor = from + n;
+  *budget -= n;
+  if (st_mincore_timed((const void *)(base + (from << ST_NF_PAGE_SHIFT)), n << ST_NF_PAGE_SHIFT, vec) != 0) {
+    c->cursor = UINT64_MAX;                                      /* (the mapping went: the next generation is swept from its start) */
+    c->g = NULL;
+    return true;
+  }
+  /* the bits are written for the generation the answer was for: the store is still the one registered, its index still this generation (a read section keeps it until the writes are done) */
+  if (pthread_mutex_trylock(&g_res_mu) != 0) return true;
+  if (g_res_st[i] == s && g_res_st_seq[i] == seq) {
+    rcu_aux_read_lock();
+    ixgen_t *cur = atomic_load_explicit(&s->ix, memory_order_acquire);
+    if (cur == c->g && cur->gen == gen && cur->res && from + n <= ix_res_pages(cur)) ix_res_apply(cur, from, n, vec, false);
+    rcu_aux_read_unlock();
+  }
+  pthread_mutex_unlock(&g_res_mu);
+  return true;
+}
+static void *st_res_main(void *arg) {
+  (void)arg;
+  st_res_cur_t cur[ST_RES_STORES];
+  memset(cur, 0, sizeof(cur));
+  while (!atomic_load_explicit(&g_res_stop, memory_order_acquire)) {
+    bool busy = false;
+    if (!atomic_load_explicit(&store_test_res_hold, memory_order_relaxed)) {
+      uint64_t budget = (uint64_t)ST_RES_BUDGET * ST_RES_TICK_MS / 1000u;
+      for (unsigned i = 0; i < ST_RES_STORES && budget; i++)
+        if (st_res_sweep_one(i, &cur[i], &budget)) busy = true;
+      if (st_res_drain(1024)) busy = true;
+    }
+    /* (idle: 10 wake-ups a second, the asks wait at most that).  The nap is a timed wait that st_res_stop() ends at once: a store_close() does not wait for it (a close that waited up to
+     * 100 ms here let the flusher make one more checkpoint first, test_store's superblock case) */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += (long)(busy ? ST_RES_TICK_MS : 100u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec++;
+      ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_res_nap_mu);
+    if (!atomic_load_explicit(&g_res_stop, memory_order_acquire)) (void)pthread_cond_timedwait(&g_res_nap_cv, &g_res_nap_mu, &ts);
+    pthread_mutex_unlock(&g_res_nap_mu);
+  }
+  return NULL;
+}
+/* the size of the image table: physmem / 4 KiB / 16 entries, a power of two from 16384 (128 KiB: a 512 MB - 1 GB host) to 4M (32 MiB); 65536 when the RAM is not known */
+static uint64_t st_res_entries(uint64_t physmem) {
+  if (physmem == 0) return 65536u;
+  const uint64_t want = physmem / 4096u / 16u;
+  uint64_t n = 16384u;
+  while (n < want && n < (1u << 22)) n <<= 1;
+  return n;
+}
+static void st_res_start(store_t *s) {
+  ix_res_seed(atomic_load_explicit(&s->ix, memory_order_relaxed));     /* (the warm-up of a restart: what the open's prefetch brought in is known before the first query) */
+  pthread_mutex_lock(&g_res_mu);
+  for (unsigned i = 0; i < ST_RES_STORES; i++)
+    if (!g_res_st[i]) {
+      g_res_st[i] = s;
+      g_res_st_seq[i]++;
+      break;
+    }
+  if (!atomic_load_explicit(&g_res, memory_order_relaxed)) {
+    const uint64_t n = st_res_entries(s->physmem);
+    _Atomic uint64_t *t = calloc((size_t)n, sizeof(*t));
+    if (t) {
+      for (uint64_t i = 0; i < ST_RES_RING; i++) atomic_store_explicit(&g_res_ring[i].seq, i, memory_order_relaxed);
+      atomic_store_explicit(&g_res_mask, n - 1u, memory_order_relaxed);
+      atomic_store_explicit(&g_res, t, memory_order_release);    /* (kept for the life of the process: reachable here) */
+    }
+  }
+  if (!g_res_nap_cv_made) {
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    g_res_nap_cv_made = pthread_cond_init(&g_res_nap_cv, &ca) == 0;
+    pthread_condattr_destroy(&ca);
+  }
+  if (g_res_users++ == 0 && g_res_nap_cv_made) {
+    atomic_store_explicit(&g_res_stop, false, memory_order_relaxed);
+    g_res_thr_on = pthread_create(&g_res_thr, NULL, st_res_main, NULL) == 0;
+  }
+  pthread_mutex_unlock(&g_res_mu);
+}
+static void st_res_stop(store_t *s) {
+  pthread_mutex_lock(&g_res_mu);
+  for (unsigned i = 0; i < ST_RES_STORES; i++)
+    if (g_res_st[i] == s) g_res_st[i] = NULL;
+  if (g_res_users && --g_res_users == 0 && g_res_thr_on) {
+    atomic_store_explicit(&g_res_stop, true, memory_order_release);
+    pthread_mutex_lock(&g_res_nap_mu);
+    pthread_cond_broadcast(&g_res_nap_cv);
+    pthread_mutex_unlock(&g_res_nap_mu);
+    pthread_join(g_res_thr, NULL);                              /* (the thread only tries the mutex: it cannot wait for this one) */
+    g_res_thr_on = false;
+  }
+  pthread_mutex_unlock(&g_res_mu);
+}
+void store_residency_counts(store_residency_counts_t *c) {
+  c->hit = atomic_load_explicit(&g_res_hit, memory_order_relaxed);
+  c->stale = atomic_load_explicit(&g_res_stale, memory_order_relaxed);
+  c->miss = atomic_load_explicit(&g_res_miss, memory_order_relaxed);
+  c->asked = atomic_load_explicit(&g_res_asked, memory_order_relaxed);
+  c->dropped = atomic_load_explicit(&g_res_dropped, memory_order_relaxed);
+  c->refreshed = atomic_load_explicit(&g_res_refreshed, memory_order_relaxed);
+  c->gone = atomic_load_explicit(&g_res_gone, memory_order_relaxed);
+  c->recorded = atomic_load_explicit(&g_res_recorded, memory_order_relaxed);
+  c->entries = atomic_load_explicit(&g_res, memory_order_relaxed) ? atomic_load_explicit(&g_res_mask, memory_order_relaxed) + 1u : 0;
+  c->ix_swept = atomic_load_explicit(&g_ix_swept, memory_order_relaxed);
+  c->ix_found = atomic_load_explicit(&g_ix_found, memory_order_relaxed);
+  c->ix_gone = atomic_load_explicit(&g_ix_gone, memory_order_relaxed);
+  c->ix_seeded = atomic_load_explicit(&g_ix_seeded, memory_order_relaxed);
+  c->ix_recorded = atomic_load_explicit(&g_ix_recorded, memory_order_relaxed);
+  c->ix_seeds = atomic_load_explicit(&g_ix_seeds, memory_order_relaxed);
+  c->ix_seed_us_last = atomic_load_explicit(&g_ix_seed_us_last, memory_order_relaxed);
+  c->ix_seed_us_max = atomic_load_explicit(&g_ix_seed_us_max, memory_order_relaxed);
+}
+
+/* a store thread's record of what it read (store_reader_record()): the read comes first, so the page is resident and mapped when the entry says so */
+static _Thread_local uint64_t t_st_rec_epoch;
+bool store_reader_record(bool on) {
+  const bool was = t_st_record;
+  t_st_record = on;
+  if (on) t_st_rec_epoch = st_res_epoch_now();
+  return was;
+}
+static void st_res_record(const void *p, size_t len) {
+  _Atomic uint64_t *t = atomic_load_explicit(&g_res, memory_order_acquire);
+  if (!t || !len) return;
+  const uintptr_t a = (uintptr_t)p >> ST_NF_PAGE_SHIFT, b = ((uintptr_t)p + len - 1) >> ST_NF_PAGE_SHIFT;
+  for (uintptr_t pg = a; pg <= b; pg++) {
+    (void)__atomic_load_n((const uint8_t *)(pg == a ? p : (const void *)(pg << ST_NF_PAGE_SHIFT)), __ATOMIC_RELAXED);     /* (the touch: a fault, if any, is taken here, on this thread) */
+    _Atomic uint64_t *sl = st_res_slot(t, pg);
+    const uint64_t w = atomic_load_explicit(sl, memory_order_relaxed);
+    if ((w >> 16) == (uint64_t)pg && !(w & ST_RES_ASKED) && (w & 0xFFFu) == t_st_rec_epoch) continue;
+    atomic_store_explicit(sl, ((uint64_t)pg << 16) | t_st_rec_epoch, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_res_recorded, 1, memory_order_relaxed);
+  }
 }
 static bool seq_wait(seqwait_t *w) {
   if (t_st_nosleep) {                     /* a query worker never yields or sleeps here: a bounded spin, then "not now" (the caller falls back to the slow path) */
@@ -1692,6 +2052,7 @@ static void st_name_ix(char *buf, size_t n, const char *base, uint32_t gen) { sn
 static void ixgen_free(ixgen_t *g) {
   if (!g) return;
   if (g->slots) munmap((void *)g->slots, g->maplen);
+  free((void *)g->res);
   if (g->fd >= 0) close(g->fd);
   dm_free(&g->d);
   free(g);
@@ -2205,6 +2566,7 @@ static int switch_gen(store_t *s, uint32_t which, uint32_t gen, uint64_t nslots)
   int r = ixgen_open(s, which == 0 ? FK_IX : FK_SX, gen, nslots, &g);
   if (r < 0) return r;
   _Atomic(ixgen_t *) *slot = which == 0 ? &s->ix : &s->sx;
+  if (which == 0) ix_res_seed(g);                    /* (flake 103: its bitmap before the workers can read it) */
   ixgen_t *old = atomic_exchange_explicit(slot, g, memory_order_acq_rel);
   if (which == 0) s->ix_gen = gen; else s->sx_gen = gen;
   s->tabgen++;
@@ -4911,6 +5273,7 @@ static uint64_t ix_slots_for(uint64_t live) {
 
 static int index_publish(store_t *s, uint32_t which, ixgen_t *g) {
   _Atomic(ixgen_t *) *slot = which == 0 ? &s->ix : &s->sx;
+  if (which == 0) ix_res_seed(g);                    /* (flake 103: its bitmap before the workers can read it) */
   ixgen_t *old = atomic_exchange_explicit(slot, g, memory_order_acq_rel);
   if (which == 0) s->ix_gen = g->gen; else s->sx_gen = g->gen;
   s->tabgen++;
@@ -8033,7 +8396,7 @@ unsigned store_find_cand(const store_t *s, uint16_t view, const char *fname, siz
   uint64_t n = g->nslots, pos = st_pos(h, n);
   unsigned got = 0;
   for (uint64_t i = 0; i < n && got < max; i++) {
-    if (!st_nf_ok(&g->slots[pos], sizeof(g->slots[pos]))) return 0;      /* (0.7: no-fault mode: the caller sees store_reader_cold(), not "no zone") */
+    if (!st_ix_ok(g, pos)) return 0;      /* (0.7: no-fault mode: the caller sees store_reader_cold(), not "no zone") */
     uint64_t v = atomic_load_explicit(&g->slots[pos], memory_order_acquire);
     if (v == 0) break;
     uint32_t z = (uint32_t)v;
@@ -8399,6 +8762,7 @@ int store_image_read(const store_t *cs, uint32_t zid, store_img_t *img) {
   sum = st_sum64(rec + ST_RHDR, np, sum);
   sum = st_sum64(rec + ST_RHDR + np, t.img_len, sum);
   if (sum != want) goto bad;
+  if (t_st_record && !copy) st_res_record(rec, (size_t)rlen);     /* (MAP mode, a store thread: the record's pages were just read through the mapping) */
   img->data = rec + ST_RHDR + np;
   img->len = t.img_len;
   img->zid = zid;
@@ -8774,12 +9138,26 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
   if (off < ST_SEGHDR || off + rlen > g->maplen) return false;
   const uint64_t first = off & ~(uint64_t)(s->pagesz - 1), span = off + rlen - first;
   const size_t np = (size_t)((span + s->pagesz - 1) / s->pagesz);
-  char vec[ST_RES_PAGES];
   if (np == 0 || np > ST_RES_PAGES) return false;
-  if (mincore(g->map + first, np * s->pagesz, vec) != 0) return false;
-  for (size_t i = 0; i < np; i++)
-    if (!(vec[i] & 1)) return false;
-  return true;
+  /* (flake 103: no mincore() on the worker: the residency table says, and the pages it does not know are asked about; the store thread's attach that follows records them, store_image_read()) */
+  _Atomic uint64_t *t = atomic_load_explicit(&g_res, memory_order_acquire);
+  if (!t) return false;
+  const uint64_t e = st_res_epoch_now();
+  const uintptr_t a = (uintptr_t)(g->map + off) >> ST_NF_PAGE_SHIFT, b = (uintptr_t)(g->map + off + rlen - 1) >> ST_NF_PAGE_SHIFT;
+  bool all = true;
+  for (uintptr_t pg = a; pg <= b; pg++) {
+    _Atomic uint64_t *sl = st_res_slot(t, pg);
+    uint64_t w = atomic_load_explicit(sl, memory_order_relaxed);
+    if ((w >> 16) == (uint64_t)pg && st_res_age(w, e) <= 1u) {
+      atomic_fetch_add_explicit(&g_res_hit, 1, memory_order_relaxed);
+      if (st_res_age(w, e) == 1u && !(w & ST_RES_ASKED) && atomic_compare_exchange_strong_explicit(sl, &w, w | ST_RES_ASKED, memory_order_relaxed, memory_order_relaxed)) st_res_ask(pg);
+      continue;
+    }
+    atomic_fetch_add_explicit((w >> 16) == (uint64_t)pg ? &g_res_stale : &g_res_miss, 1, memory_order_relaxed);
+    st_res_ask(pg);
+    all = false;
+  }
+  return all;
 }
 
 /* ---- 0.7 (fix 8): hot.list, the zone ids that were in memory at a clean stop, the most used first ----
@@ -9987,6 +10365,7 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
     atomic_store_explicit(&s->ra_done, true, memory_order_release);
   }
   bg_start(s);                                        /* the flusher (0.7 fix A); without it the writers make the due commits and checkpoints after the mutex */
+  st_res_start(s);                                  /* the residency table and its thread (flake 103) */
   s->rec.open_us = st_now_us() - t0;
   if (s->rec.records_replayed || s->rec.rebuilt || s->rec.used_older_super)
     st_log(s, 4, "store: recovered: %" PRIu64 " journal records, rebuilt=%d, older superblock=%d", s->rec.records_replayed,
@@ -10023,6 +10402,7 @@ fail:
 
 int store_close(store_t *s) {
   if (!s) return -EINVAL;
+  st_res_stop(s);
   ra_stop_join(s);
   bg_stop_join(s);
   dx_stop_join(s);                                    /* (the delta stays for the clean checkpoint: SBF_BULK_CK, the next open rebuilds ix / sx: Q4) */

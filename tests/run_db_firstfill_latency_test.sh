@@ -20,6 +20,8 @@
 # store.checkpoint.slow_bytes do not grow; queries that park for zones the fill has not reached raise store.ingest.fill_throttled_ms; store.attach.fg_drift stays 0.
 # Phase 3, a flood of queries stalls the fill (loader-threads 1) while bodies of the fill expire (KARIDNS_TEST_FETCH_TIMEOUT_MS=1500): a stall of the queries'
 # (store.ingest.fill_stalled_windows), not a failure.  Phase 4, the fill's reads fail (the test loader's KARIDNS_TEST_FILL_FAIL=1): store.ingest.fill_failed_windows, not a stall.
+# Phase 7 (flake 103), phase 1's loads for FFL_STALL_S s of a loader-threads 1 fill while every mincore(2) of the server is held 1.5 s every 4 s (KARIDNS_TEST_MINCORE_STALL_MS): the
+# workers read the residency table and never wait for it: nothing lost, nothing late.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./dnsqps, ./karictl, the server and the loader with the test switches (./karidns and ./karidns-dbloader of `make coverage`,
 # else ./karidns-evict and ./karidns-dbloader-evict: make evict karidns-dbloader-evict).  SKIP without them.
 . "$(dirname "$0")/lib_proc.sh"
@@ -60,8 +62,9 @@ QPIDS=""
 cleanup() {
     set +e
     for p in $QPIDS; do kill "$p" 2>/dev/null; done
-    for p in ${DIAG_PIDS:-}; do kill "$p" 2>/dev/null; done
+    for p in ${DIAG_PIDS:-} ${DIAG_DT:-}; do kill "$p" 2>/dev/null; done
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
+    [ "${DT_MOD_BEFORE:-1}" = 0 ] && kldstat -q -n dtraceall 2>/dev/null && kldunload dtraceall 2>/dev/null      # (the capture loaded dtrace: the host is left as it was)
     kari_kill_conf "$T/a.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
@@ -73,9 +76,9 @@ PA=$(kari_port 0 $((23000 + $$ % 15000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"      # (the evict command leaks what it takes out of memory on purpose)
 
-PHASES=${FFL_PHASES:-1 5 6 3 4 2}            # (1: the fills, 5: checkpoints with no query, 6: background attaches, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
+PHASES=${FFL_PHASES:-1 7 5 6 3 4 2}          # (1: the fills, 7: the fill while mincore is held, 5: checkpoints with no query, 6: background attaches, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
 mkdir "$T/db"
-case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*)
+case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*|*" 7 "*)
     echo "== the database: $NZ zones, the loader waits $DELAY ms before every read of its fetch pool"
     sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 11 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
     chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
@@ -134,7 +137,7 @@ jlat() { echo "$2" | sed -n "s/.*\"latency_s\":{[^}]*\"$1\":\([0-9.]*\).*/\1/p" 
 # the longest times of the server's own counters (diagnostics of a slow slice, flake row 103): only the ones this build reports
 max_counters() {
     out=""
-    for k in store.fetch.query.rtt.max_us store.ingest.loop_max_us store.cold.max_us store.attach.max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us; do
+    for k in store.fetch.query.rtt.max_us store.ingest.loop_max_us store.cold.max_us store.attach.max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_ix_gone; do
         v=$(sf "$k"); [ -n "$v" ] && out="$out $k=$v"
     done
     echo "  max:${out:- (none reported)}"
@@ -153,10 +156,55 @@ max_counters() {
 #   mincore calls of those readers (store.cold_page.mincore, .not_resident) and the page daemon's work (v_pdpages, v_free_count), and a dump adds
 #   the page counters and the kernel stacks of the page daemon: the next stall says whether it is the page daemon's scan (pdpages jumps, its
 #   stack in pmap_*), a storm of mincore calls (the counter jumps), or neither.
+#   Both dumps showed the threads spinning on the server's pmap mutex (pmap_mincore+0x359 and pmap_enter+0xf7c are the returns of __mtx_lock_sleep), the owner
+#   unknown.  The workers no longer call mincore (the residency table); to name the owner of the next long hold: the sampler adds the residency counters, the pv
+#   entry counters and v_free_reserved; a dump adds the kernel stacks of every thread of the host that is not asleep (procstat -kk -a, the owner if it runs); and
+#   as root with a working dtrace, $T/diag.d records every wait of a server thread on an adaptive mutex over 50 ms (the waiter's stack) and samples, while such a
+#   wait lasts, the stack and name of the thread that owns the mutex (FFL_DTRACE=0: off; no dtrace: skipped, nothing fails).
 # diag_report T...: after a lost slice, what was seen around the slices that ended at T (the samples, the slow probes, the dumps).
 DIAG_DUMPS=${FFL_DIAG_DUMPS:-6}
 DIAG_PIDS=""
-diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore store.cold_page.not_resident"
+DIAG_DT=""
+diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore store.cold_page.not_resident store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_ix_swept store.cold_page.res_ix_gone store.cold_page.res_dropped"
+# the dtrace capture of long mutex waits and their owners (root, dtrace usable; FFL_DTRACE=0 turns it off)
+diag_dtrace_start() {
+    DIAG_DT=""
+    [ "${FFL_DTRACE:-1}" = 0 ] && return 0
+    command -v dtrace > /dev/null 2>&1 || return 0
+    [ -n "${DT_MOD_BEFORE:-}" ] || { kldstat -q -n dtraceall 2>/dev/null && DT_MOD_BEFORE=1 || DT_MOD_BEFORE=0; }
+    cat > "$T/diag.d" <<'EOF'
+#pragma D option quiet
+#pragma D option dynvarsize=4m
+/* a server thread waits for an adaptive mutex (__mtx_lock_sleep: only a contended lock comes here): the first waiter's lock is watched */
+fbt::__mtx_lock_sleep:entry /execname == "karidns" || execname == "karidns-evict"/ { self->lk = arg0; self->t0 = timestamp; }
+fbt::__mtx_lock_sleep:entry /self->lk && wlk == 0/ { wlk = self->lk; wts = timestamp; self->mine = 1; }
+fbt::__mtx_lock_sleep:return /self->lk && timestamp - self->t0 > 50000000/ {
+  printf("%Y wait %d ms tid %d lock %p\n", walltimestamp, (timestamp - self->t0) / 1000000, tid, self->lk); stack(12); printf("\n");
+}
+fbt::__mtx_lock_sleep:return /self->mine/ { wlk = 0; self->mine = 0; }
+fbt::__mtx_lock_sleep:return /self->lk/ { self->lk = 0; self->t0 = 0; }
+/* while the watched wait is over 50 ms: whoever runs holding that lock */
+profile-997 /wlk && timestamp - wts > 50000000 && (*(uintptr_t *)wlk & ~7ul) == (uintptr_t)curthread/ {
+  @own[execname, tid, stack(16)] = count();
+}
+END { printf("== the owners of the watched lock seen running (samples at 997 Hz while a server thread waited over 50 ms):\n"); printa(@own); }
+EOF
+    dtrace -s "$T/diag.d" -o "$T/diag.dt" > "$T/diag.dterr" 2>&1 &
+    DIAG_DT=$!
+    sleep 2
+    if ! kill -0 "$DIAG_DT" 2>/dev/null; then
+        echo "  (dtrace capture not available: $(head -1 "$T/diag.dterr" 2>/dev/null))"
+        DIAG_DT=""
+    fi
+}
+diag_dtrace_stop() {
+    [ -n "$DIAG_DT" ] || return 0
+    kill -TERM "$DIAG_DT" 2>/dev/null
+    i=0; while [ $i -lt 50 ] && kill -0 "$DIAG_DT" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    kill -KILL "$DIAG_DT" 2>/dev/null
+    DIAG_DT=""
+    echo "  dtrace: $(grep -c ' wait [0-9]* ms tid ' "$T/diag.dt" 2>/dev/null) waits of a server thread on a mutex over 50 ms"
+}
 diag_start() {
     rm -f "$T"/diag.*
     : > "$T/diag.samp"; : > "$T/diag.watch"
@@ -168,7 +216,7 @@ diag_start() {
                 v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)
                 [ -n "$v" ] && line="$line ${k#store.}=$v"
             done
-            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
+            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) free_reserved=$(sysctl -n vm.stats.vm.v_free_reserved 2>/dev/null) pv_entries=$(sysctl -n vm.pmap.pv_entry_count 2>/dev/null) pv_pages=$(sysctl -n vm.pmap.pv_page_count 2>/dev/null) pc_tryfail=$(sysctl -n vm.pmap.pc_chunk_tryfail 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
             echo "$line" >> "$T/diag.samp"
             sleep 2
         done
@@ -187,7 +235,7 @@ sub dump_now {
     my $f = "$dir/diag.dump.$nd";
     my @p = grep { $_ != $$ } map { chomp; $_ } `pgrep -f '$dir/'`;
     my ($pids, $plist) = (join(' ', @p), join(',', @p));
-    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout vm.stats.vm.v_pdwakeups vm.stats.vm.v_pdpages vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count vm.stats.vm.v_laundry_count; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; echo '-- the page daemon:'; procstat -kk \$(pgrep -S -x pagedaemon); } > $f 2>&1");
+    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout vm.stats.vm.v_pdwakeups vm.stats.vm.v_pdpages vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count vm.stats.vm.v_laundry_count; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; echo '-- the page daemon:'; procstat -kk \$(pgrep -S -x pagedaemon); procstat -kk -a > $f.all 2>&1; echo '-- every thread of the host not asleep (procstat -kk -a; the owner of a held lock if it runs):'; grep -v -e 'mi_switch' -e ' - *\$' $f.all | head -60; } > $f 2>&1");
     print $o "t=" . rel() . " dump $nd ($why)\n";
 }
 $SIG{TERM} = sub { printf $o "summary: %d probes, %d slow (over 0.25 s), the slowest %.0f ms at t=%s, the longest oversleep of the watch %.0f ms at t=%s, %d dumps\n", $n, $slow, $maxlat * 1000, $maxlat_t, $maxover * 1000, $maxover_t, $nd; exit 0; };
@@ -215,11 +263,13 @@ while (1) {
 EOF
     perl "$T/diag.pl" "$PA" "$T/diag.watch" "$T0" "$T" "$DIAG_DUMPS" &
     DIAG_PIDS="$DIAG_PIDS $!"
+    diag_dtrace_start
 }
 diag_stop() {
     for p in $DIAG_PIDS; do kill "$p" 2>/dev/null; done
     for p in $DIAG_PIDS; do wait "$p" 2>/dev/null; done
     DIAG_PIDS=""
+    diag_dtrace_stop
     grep '^summary:' "$T/diag.watch" 2>/dev/null | sed 's/^/  stall watch: /'
 }
 diag_report() {   # diag_report T...: the slices that lost ended at T (a slice covers [T - SLICE, T])
@@ -232,18 +282,22 @@ diag_report() {   # diag_report T...: the slices that lost ended at T (a slice c
     for f in "$T"/diag.dump.1 "$T"/diag.dump.2; do
         [ -f "$f" ] && { echo "  $(basename "$f"):"; sed 's/^/    /' "$f" | head -400; }
     done
-    grep -h '^== ' "$T"/diag.dump.* 2>/dev/null | sed 's/^/  (dump) /'
+    grep -h '^== ' "$T"/diag.dump.? 2>/dev/null | sed 's/^/  (dump) /'
+    [ -s "$T/diag.dt" ] && { echo "  dtrace (mutex waits over 50 ms, the owners seen running):"; sed 's/^/    /' "$T/diag.dt" | head -300; }
     :
 }
 
-fill_run() {   # fill_run LT: a first fill with loader-threads LT under the three loads
+fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads LT under the three loads (NAME: a variant whose loads end after SECS s, the server started with ENV)
     lt=$1
-    echo "== the first fill, loader-threads $lt, with queries from the start"
+    lab="lt=$lt${2:+ $2}"
+    echo "== the first fill, loader-threads $lt${2:+ ($2)}, with queries from the start"
     rm -rf "$T/store" "$T/fill.over"
     conf "$T/db/z.db" "loader-threads $lt; store \"$T/store\"; memory-limit 4g;"
     T0=$(now_ms)
+    SRV_ENV="${4:-}"
     start_srv
-    waitfor 60 ctl_up || { fail "lt=$lt: the control channel did not answer"; tail -20 "$T/a.log"; stop_srv; return; }
+    SRV_ENV=""
+    waitfor 60 ctl_up || { fail "$lab: the control channel did not answer"; tail -20 "$T/a.log"; stop_srv; return; }
     # the first answer: when the sockets answer at all (printed, not gated: the kernel queues what comes before)
     i=0; FIRST=""
     while [ $i -lt 300 ]; do
@@ -256,10 +310,13 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
     qloop known "$Q_KNOWN" 1 "$NZ" & QPIDS="$QPIDS $!"
     qloop late "$Q_LATE" $((NZ - NZ / 10)) "$NZ" & QPIDS="$QPIDS $!"
     qloop nx "$Q_NX" 0 0 & QPIDS="$QPIDS $!"
-    if waitfor "$MAXS" stored_all; then
-        pass "lt=$lt: the store holds all $NZ zones after $(( ($(now_ms) - T0) / 1000 )) s"
+    if [ -n "${3:-}" ]; then
+        waitfor "$3" stored_all
+        pass "$lab: the loads ran $(( ($(now_ms) - T0) / 1000 )) s with the fill ($(sf store.zones.stored) of $NZ zones stored)"
+    elif waitfor "$MAXS" stored_all; then
+        pass "$lab: the store holds all $NZ zones after $(( ($(now_ms) - T0) / 1000 )) s"
     else
-        fail "lt=$lt: the store holds $(sf store.zones.stored) of $NZ zones after $MAXS s"
+        fail "$lab: the store holds $(sf store.zones.stored) of $NZ zones after $MAXS s"
     fi
     touch "$T/fill.over"
     for p in $QPIDS; do wait "$p" 2>/dev/null; done
@@ -280,13 +337,13 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
         done < "$T/q_$c"
     done
     echo "  queries: $sent sent, $lost lost at 1 s, $late answered after 1 s (unmatched), $sfail SERVFAIL"
-    [ "$sent" -gt 0 ] && [ "$bad" = 0 ] && pass "lt=$lt: the loads ran ($sent queries in $(cat "$T/q_known" "$T/q_late" "$T/q_nx" | wc -l | tr -d ' ') slices)" || fail "lt=$lt: $bad slices without a report, $sent queries"
-    [ "$lost" = 0 ] && pass "lt=$lt: no query lost at 1 s" || fail "lt=$lt: $lost queries lost at 1 s"
-    [ "$late" = 0 ] && pass "lt=$lt: no answer came after 1 s" || fail "lt=$lt: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)"
-    [ "$sfail" = 0 ] && pass "lt=$lt: no SERVFAIL" || fail "lt=$lt: $sfail SERVFAIL"
+    [ "$sent" -gt 0 ] && [ "$bad" = 0 ] && pass "$lab: the loads ran ($sent queries in $(cat "$T/q_known" "$T/q_late" "$T/q_nx" | wc -l | tr -d ' ') slices)" || fail "$lab: $bad slices without a report, $sent queries"
+    [ "$lost" = 0 ] && pass "$lab: no query lost at 1 s" || fail "$lab: $lost queries lost at 1 s"
+    [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || fail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)"
+    [ "$sfail" = 0 ] && pass "$lab: no SERVFAIL" || fail "$lab: $sfail SERVFAIL"
     DROPS=$($KA store -k 2>/dev/null | grep -E '^store\.(park|lookup)\.drop\.' | tr '\n' ' ')
     NZD=$(echo "$DROPS" | tr ' ' '\n' | grep -v '=0$' | grep -c .)
-    [ "$NZD" = 0 ] && pass "lt=$lt: the server dropped nothing (store.park.drop.*, store.lookup.drop.* all 0)" || fail "lt=$lt: drops: $DROPS"
+    [ "$NZD" = 0 ] && pass "$lab: the server dropped nothing (store.park.drop.*, store.lookup.drop.* all 0)" || fail "$lab: drops: $DROPS"
     if [ "$lost" != 0 ] || [ "$late" != 0 ] || [ "$sfail" != 0 ] || [ "$NZD" != 0 ]; then
         echo "  $($KA dbstatus 2>/dev/null | grep -E '^(fetchq|lookup of names)' | sed 's/ hist=.*//')"
         echo "  store.lookup.rtt.p99_us=$(sf store.lookup.rtt.p99_us) store.cold.p99=$(sf store.cold.p99_us) journal_wait_slices=$(sf store.ingest.journal_wait_slices)"
@@ -298,7 +355,8 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
     # the time the fill was held (printed, not gated: the baseline of plan A's gate) and its last limit
     FTH="fill_throttled=$(sf store.ingest.fill_throttled) fill_throttled_ms=$(sf store.ingest.fill_throttled_ms) fill_throttled_ck_ms=$(sf store.ingest.fill_throttled_ck_ms) fill_limit=$(sf store.ingest.fill_limit) checkpoints=$(sf store.checkpoint.count)"
     echo "  $FTH"
-    echo "$FTH" | grep -Eq 'fill_throttled_ms=[0-9]+ fill_throttled_ck_ms=[0-9]+ fill_limit=[0-9]+ ' && pass "lt=$lt: karictl store reports the hold time and the limit of the fill" || fail "lt=$lt: the hold counters are missing: $FTH"
+    echo "$FTH" | grep -Eq 'fill_throttled_ms=[0-9]+ fill_throttled_ck_ms=[0-9]+ fill_limit=[0-9]+ ' && pass "$lab: karictl store reports the hold time and the limit of the fill" || fail "$lab: the hold counters are missing: $FTH"
+    [ -n "${FR_AFTER:-}" ] && $FR_AFTER        # (the checks of a variant, before the stop)
     stop_srv
 }
 
@@ -318,6 +376,19 @@ ZPR=$(echo "$FR" | sed -n 's/.*(\([0-9.]*\) zones a read).*/\1/p')
 echo "  loader: $FR"
 perl -e "exit(!(${ZPR:-0} >= 32))" && pass "the fill reads ${ZPR} zones a read (at least 32: before, about 2)" || fail "the fill reads ${ZPR:-?} zones a read"
 stop_srv
+;; esac
+
+case " $PHASES " in *" 7 "*)
+# flake 103: every mincore(2) of the server waits for the end of a 1.5 s window that starts every 4 s (KARIDNS_TEST_MINCORE_STALL_MS: a pmap mutex another thread holds).  The workers
+# do not call it (they read the residency table; one residency thread asks the kernel), so no query waits for it.  Before the table every worker's look at a page that was not in its
+# own cache did, and these loads lost queries (the PR of flake 103).  Gated as phase 1, and the windows were met (store.cold_page.mincore_slow_100ms > 0).
+p7_after() {
+    echo "  residency: cached=$(sf store.cold_page.cached) not_resident=$(sf store.cold_page.not_resident) ix_seeded=$(sf store.cold_page.res_ix_seeded) ix_swept=$(sf store.cold_page.res_ix_swept) ix_found=$(sf store.cold_page.res_ix_found) ix_gone=$(sf store.cold_page.res_ix_gone) ix_recorded=$(sf store.cold_page.res_ix_recorded) image hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) dropped=$(sf store.cold_page.res_dropped) mincore_max_us=$(sf store.cold_page.mincore_max_us)"
+    [ "$(sf store.cold_page.mincore_slow_100ms)" -gt 0 ] 2>/dev/null && pass "$lab: mincore calls were held ($(sf store.cold_page.mincore_slow_100ms) over 100 ms, the longest $(sf store.cold_page.mincore_max_us) us)" || fail "$lab: no mincore call was held (the injection did not happen: mincore_slow_100ms=$(sf store.cold_page.mincore_slow_100ms))"
+}
+FR_AFTER=p7_after
+fill_run 1 "mincore held" "${FFL_STALL_S:-30}" "KARIDNS_TEST_MINCORE_STALL_MS=1500 KARIDNS_TEST_MINCORE_STALL_EVERY_MS=4000"
+FR_AFTER=""
 ;; esac
 
 case " $PHASES " in *" 5 "*)

@@ -1838,6 +1838,8 @@ static bool extra_status_cb(store_extra_t *x) {
   park_attach_counts(&x->att_shed, &x->att_newest, &x->att_queued);
   park_fg_counts(&x->att_fg_waiting, &x->att_bg_requests, &x->att_fg_drift);
   store_nofault_counts(&x->cold_mincore, &x->cold_cached, &x->cold_pages);
+  store_mincore_times(&x->cold_mc_max_us, &x->cold_mc_slow1, &x->cold_mc_slow100);
+  store_residency_counts(&x->res);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;
@@ -2419,7 +2421,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
 /* A query for a zone of the store that is not in memory used to wait for a store thread: the worker parks it, asks through a ring, the thread reads the image, makes the entry, takes the registry's lock
  * and wakes the worker, which looks the query up again (8 to 16 ms at 200,000 first touches a second, the rings full).  Now a worker that finds the zone's image in the page cache does the whole of it
  * itself, in the read section it is in, and answers at once:
- *   - MAP mode and mincore() say the pages of the record are resident (store_image_resident()); COPY mode (ZFS: pread blocks) and an image that is not resident are the store threads', as before;
+ *   - MAP mode and the residency table say the pages of the record are resident (store_image_resident(): no system call on the worker, flake 103); COPY mode (ZFS: pread blocks) and an image that is not resident are the store threads', as before;
  *   - the zone's claim (park_att_claim(), the one that keeps the workers from asking twice) is taken: a worker that does not get it joins the claim of the other and parks, as before;
  *   - the image is read and validated and the entry made (attach_build(), what a store thread does: the checksum, zone_image_validate()); a zone whose name server targets are stored zones that are not in
  *     memory is left to the store threads (they attach those first, for the glue of the first answer), and so is anything above the hard line of memory-limit (they make room);
@@ -2428,7 +2430,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
  *     comes before the registration (a new version, a delete) does not see the zone: the registration finds the record changed or the zone in memory, and drops the staged element; the queries that were
  *     answered meanwhile were answered by the version the record had (as a query in a read section that a writer passes).
  * What this does that "a worker never sleeps and never allocates" does not allow, and why it is kept: it allocates (the entry, the version, the staged element: a few hundred bytes from the allocator's thread
- * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between mincore() and the first touch (the cache is under pressure):
+ * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between its last look (up to a second before, the residency table) and the first touch (the cache is under pressure):
  * the worker then reads that page from the disk, once, as it does when a lookup touches a page of the tables (the name index, the zone table) that was evicted.  That risk is the one MAP mode has on
  * every lookup, bounded by what is touched here (a record of about a kilobyte, one or two pages), and it is the reason COPY mode does not do this at all (docs/karidns.md, "The zone store"). */
 static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx) {
@@ -2760,6 +2762,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
   size_t n = 0;
   while (park_attach_next(&q)) {
     any = true;
+    (void)store_reader_record(true);                           /* (flake 103: the pages this request reads are noted in the residency table, the workers' look at them) */
     if (q.adopt || q.by_name || q.cold) {                      /* (another kind of job, and a slow one: what is made waits for it no longer) */
       if (n) {
         (void)attach_batch_run(jobs, n, ri);
@@ -2780,6 +2783,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
     atomic_fetch_add_explicit(&G.att_served, 1, memory_order_relaxed);     /* (the request is in hand: its image is read, which is where a store thread waits when the cache is cold) */
   }
   if (n) (void)attach_batch_run(jobs, n, ri);
+  (void)store_reader_record(false);
   return any;
 }
 
@@ -4525,6 +4529,9 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     if (cp && *cp) atomic_store_explicit(&store_test_cold_pct, (uint32_t)strtoul(cp, NULL, 10), memory_order_relaxed);
     const char *cw = getenv("KARIDNS_TEST_COLD_WALK_US");      /* (... and walks that take this long: a ceiling of the walks that a short test can pass) */
     if (cw && *cw) g_test_cold_walk_us = (uint32_t)strtoul(cw, NULL, 10);
+    const char *ms = getenv("KARIDNS_TEST_MINCORE_STALL_MS"), *me = getenv("KARIDNS_TEST_MINCORE_STALL_EVERY_MS");   /* (... and mincore calls held as by a busy pmap mutex: flake 103) */
+    if (me && *me) atomic_store_explicit(&store_test_mincore_stall_every_ms, (uint32_t)strtoul(me, NULL, 10), memory_order_relaxed);
+    if (ms && *ms) atomic_store_explicit(&store_test_mincore_stall_ms, (uint32_t)strtoul(ms, NULL, 10), memory_order_relaxed);
     const char *ba = getenv("KARIDNS_TEST_BG_ATTACH_US");      /* (... and background attaches that take this long: their requests stay pending, plan A C8) */
     if (ba && *ba) g_test_bg_attach_us = (uint32_t)strtoul(ba, NULL, 10);
   }

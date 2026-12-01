@@ -503,9 +503,24 @@ bool     store_reader_busy_take(void);
  * store_reader_cold() says so until the mode is set again (each call clears it).  The answer of such a lookup is "not known without the disk": the worker hands the name to a
  * store thread and parks the query, it never treats the name as having no zone. */
 bool     store_reader_nofault(bool on);          /* the mode before the call */
-bool     store_reader_nofault_init(void);        /* the thread's cache of pages found resident (ST_NF_CACHE x 8 bytes, 128 KiB), made once at a worker's start, never on the query path; without it every page is looked at */
+bool     store_reader_nofault_init(void);        /* a worker at its start (kept for the callers: since flake 103 the no-fault lookups read the index bitmap and need nothing made per thread) */
 bool     store_reader_cold(void);
-void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* pages looked at with mincore, found in the per-thread cache, found not resident */
+void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* mincore calls (the residency thread and the seeds), index slots a no-fault lookup read (bit set), lookups that met a clear bit (handed off) */
+void     store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms);  /* the residency thread's mincore calls: the longest (us, since the start), how many took >= 1 ms, >= 100 ms */
+/* flake 103 (dns_store.c): the workers never call mincore().  The name index has a residency bitmap a generation (seeded by its publisher and store_open(), swept by one residency thread at a
+ * budget, set by the store threads in their record mode); the images of the worker's attach have a table of recent pages (the store threads' reads, the residency thread's answers to asks). */
+typedef struct {
+  uint64_t hit, stale, miss;           /* images: the worker attach's looks that found a fresh entry, an entry too old, none (asked about, the zone left to the store threads) */
+  uint64_t asked, dropped;             /* images: asks put on the ring; asks dropped (the ring was full) */
+  uint64_t refreshed, gone, recorded;  /* images: entries the residency thread wrote; entries found gone while trusted; entries the store threads wrote */
+  uint64_t entries;                    /* images: the size of the table (0: no store was opened) */
+  uint64_t ix_seeds, ix_seed_us_last, ix_seed_us_max;              /* index bitmap: the seeds made (a publish, a store_open()), the time of the last one and of the longest (us) */
+  uint64_t ix_swept, ix_found, ix_gone, ix_seeded, ix_recorded;   /* index bitmap: pages the sweeps looked at; bits they set; bits they cleared (a page that left while trusted); bits the seeds set; bits the store threads set */
+} store_residency_counts_t;
+void     store_residency_counts(store_residency_counts_t *c);
+unsigned store_residency_drain(void);           /* tests: answer the asks on the ring now (0 when the residency thread is at it, or nothing is asked) */
+void     store_test_residency_ask(uintptr_t pg); /* tests: a worker's ask about page number pg (the ring's bound) */
+bool     store_reader_record(bool on);          /* a store thread around a request: note what it reads; the mode before the call */
 /* zid by (source, domain id, view) from the source index, or STORE_NONE */
 uint32_t store_find_source(const store_t *s, uint16_t source, int64_t domain_id, uint16_t view);
 /* zt + zc fields of a zone.  0, -ENOENT (free / out of range), -EBADMSG (CRC of the record wrong: a damaged zone; a
@@ -729,6 +744,8 @@ extern _Atomic bool store_test_no_flusher;
 /* the record size the stores opened while this is set align their images to (0.7 attach-align): 0 = by the file system (ZFS in COPY mode), UINT32_MAX = no alignment */
 extern _Atomic uint32_t store_test_align_rs;
 extern _Atomic uint32_t store_test_cold_pct;    /* 0.7 tests: the share (percent) of the pages a no-fault lookup takes for not resident (store_reader_nofault()) */
+extern _Atomic bool store_test_res_hold;        /* flake 103 tests: the residency thread takes no ask (the test drains the ring itself: store_residency_drain()) */
+extern _Atomic uint32_t store_test_mincore_stall_ms, store_test_mincore_stall_every_ms;   /* flake 103 tests: every mincore(2) of the store inside a window of stall_ms that starts every every_ms (default 4000) waits to its end (a held pmap mutex) */
 /* COPY mode reads a record into the image's buffer directly, not through the reading thread's buffer (0.7, store_image_read()) */
 extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST

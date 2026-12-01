@@ -604,16 +604,19 @@ static bool dbreg_test_evict_default(const char *zone) { return dbreg_test_evict
 static void warm_zone(const char *zone) {
     zref_t zr;
     store_t *st = db_store_handle();
-    if (!zref_of(zone, &zr) || zr.zid == ZREF_NOZID || !st) return;
-    store_img_t im;
-    store_read_lock();
-    if (store_image_read(st, zr.zid, &im) == 0) {
-        volatile uint8_t sink = 0;
-        for (size_t i = 0; i < im.len; i += 64) sink ^= ((const uint8_t *)im.data)[i];
-        (void)sink;
-        store_img_release(st, &im);
+    const bool was = store_reader_record(true);                   /* (flake 103: as a store thread's walk, the pages read are noted in the residency table the worker's lookup reads) */
+    if (zref_of(zone, &zr) && zr.zid != ZREF_NOZID && st) {
+        store_img_t im;
+        store_read_lock();
+        if (store_image_read(st, zr.zid, &im) == 0) {
+            volatile uint8_t sink = 0;
+            for (size_t i = 0; i < im.len; i += 64) sink ^= ((const uint8_t *)im.data)[i];
+            (void)sink;
+            store_img_release(st, &im);
+        }
+        store_read_unlock();
     }
-    store_read_unlock();
+    (void)store_reader_record(was);
 }
 static void *wa_thread(void *p) {
     struct wa_arg *a = p;
