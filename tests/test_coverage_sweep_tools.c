@@ -83,7 +83,7 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "$LOCATION-TAG office 10.0.0.0/8\n$LOCATION office\nx IN A 192.0.2.3\n$LOCATION nosuchtag\ny IN A 192.0.2.4\n",
     HDR("a.test.") "$ECS-SUBNET-TAG eu 198.51.100.0/24\n$ECS-SUBNET eu\ne IN A 192.0.2.5\n$ECS-SUBNET missing\nf IN A 192.0.2.6\n",
     HDR("a.test.") "svc IN SVCB 1 target.a.test alpn=h2\nhttps IN HTTPS 1 other.test alpn=h3\nsvc2 IN SVCB 0 alias.test.\n",
-    HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578\ngpos IN GPOS 1 2\nx25 IN X25 \\# 0\nisdn IN ISDN \"1\" \"2\" \"3\"\n",
+    HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578\ngpos IN GPOS 1 2\nisdn IN ISDN \"1\" \"2\" \"3\"\n",
     HDR("a.test.") "sub IN NS ns.sub.a.test.\nsub IN NS ns.other.test.\nsub2 IN NS ns.sub2.a.test.\nns.sub2 IN A 192.0.2.9\n"
                    "ns.other.test. IN A 192.0.2.10\nsub3 IN NS ns.sub3.a.test.\nns.sub3 IN AAAA not:an:ip\n",
     "$ORIGIN a.test.\n$TTL 300\n@ IN SOA mn.a.test. h.a.test. 1 2 3 4 5\n@ IN NS ns1.a.test.\nns1 IN A 192.0.2.1\nmn IN CNAME ns1.a.test.\n",
@@ -92,7 +92,8 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "@ IN DNSKEY 257 3 99 AwEAAQ==\n@ IN DS 1 13 0 00\n@ IN DS 1 13 9 AABB\n@ IN CDS 0 0 0 00\n@ IN CDS 1 13 0 AA\n@ IN RRSIG A 200 2 300 20300101000000 20200101000000 1 a.test. AAAA\n",
     HDR("a.test.") "@ IN ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n"
                    "@ IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n"
-                   "@ IN ZONEMD 2026092501 1 2 AABB\n@ IN ZONEMD 2026092501 2 1 AABB\n",
+                   "@ IN ZONEMD 2026092501 2 1 AABBCCDDEEFF001122334455\n",   /* (scheme 2: not verified; 12 octets, RFC 8976 2.2.4) */
+    HDR("a.test.") "@ IN ZONEMD 2026092501 1 2 AABB\n",   /* (a SHA512 digest of 2 octets: an error of the line since 0.7 #338) */
     HDR("a.test.") "a IN A 192.0.2.1\na IN CNAME b.a.test.\nc IN CNAME c.a.test.\n*.w IN CNAME x.test.\nd IN DNAME e.test.\nf.d IN A 192.0.2.1\n",
     HDR("a.test.") "t IN TXT \"" "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345" "\"\nmx IN MX 10 cname.a.test.\ncname IN CNAME www.a.test.\nsrv IN SRV 1 1 1 cname.a.test.\n",
     HDR("a.test.") "$INCLUDE inc_missing.zone\n",
@@ -111,7 +112,7 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "w IN WKS 192.0.2.1 zzz smtp\n",
     HDR("a.test.") "c IN CSYNC 1 0 A NOSUCHTYPE\n",
     HDR("a.test.") "@ IN ZONEMD 1 1\n",
-    HDR("a.test.") "sub IN ZONEMD 2026092501 1 1 AABB\n",
+    HDR("a.test.") "sub IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n",
     HDR("a.test.") "@ IN DNSKEY 257 3 5 AwEAAQ==\n@ IN CDNSKEY 0 3 0 AA==\n@ IN DNSKEY 256 3 1 AwEAAQ==\n@ IN RRSIG A 3 2 300 20300101000000 20200101000000 1 a.test. AAAA\n",
     HDR("a.test.") "@ IN DS 1 8 1 AABBCCDDEEFF00112233445566778899AABBCCDD\n@ IN CDS 1 5 3 AABB\n",
     HDR("a.test.") "sub IN NS ns.other.test.\nns.other.test. IN A 192.0.2.10\n",
@@ -649,32 +650,20 @@ static void test_lint_messages(void) {
     lint_zone(&o, "", "", fix_tinydns);
     lint_expect("location /33", &o, "E Location prefix length /33 exceeds /32 for location 'ab' in zone 'a.test.'");
     lint_expect("duplicate location", &o, "W Duplicate location code 'cd' in zone 'a.test.' (lint.zone)");
+    /* the raw lines: their field checks are the parser's (dns_tinydns_parser.c refuses the line with the code of the check:
+     * tests/test_tinydns_parser.c, tests/run_karicheck_codes_test.sh tfix); the zone checks only note the ip6.int PTR of a 6 line
+     * (dns_diag, not the tally) and say nothing of these lines */
     lint_zone(&o,
               "",
               "-comment\r\n"
               "6x.a.test.:zz:300\r\n"
               "3v6.a.test.:2001:300\n"
               "Ss.a.test.:192.0.2.3:t:99999:70000:80000:300\n"
-              "Ssz.a.test.:192.0.2.3:t:80:10:10:300\n"
               "Nn.a.test.:70000:80000:u:E2U+sip:!x!y!:.:300\n"
               "_k.a.test.:300:9:0123\n"
-              "_k2.a.test.:1:1:zz\n"
-              "_k3.a.test.:1:1:\n",
+              "_k2.a.test.:1:1:zz\n",
               fix_tinydns);
-    lint_expect("type 6", &o, "(line 2): type '6' requires a 32-character hexadecimal IPv6 address, got 'zz'");
-    lint_expect("type 3", &o, "(line 3): type '3' requires a 32-character hexadecimal IPv6 address, got '2001'");
-    lint_expect("srv port", &o, "(line 4): SRV port '99999' out of range (0-65535)");
-    lint_expect("srv weight", &o, "(line 4): SRV weight '70000' out of range (0-65535)");
-    lint_expect("srv priority", &o, "(line 4): SRV priority '80000' out of range (0-65535)");
-    lint_expect("naptr order", &o, "(line 6): NAPTR order '70000' out of range (0-65535)");
-    lint_expect("naptr preference", &o, "(line 6): NAPTR preference '80000' out of range (0-65535)");
-    lint_expect("sshfp algorithm", &o, "(line 7): SSHFP algorithm '300' out of range (0-255)");
-    lint_expect("sshfp fp_type", &o, "(line 7): SSHFP fp_type '9' is outside standard RFC assignments (1-2)");
-    lint_expect("sshfp hex", &o, "(line 8): SSHFP invalid fingerprint hex string 'zz'");
-    lint_expect("sshfp empty", &o, "(line 9): SSHFP invalid fingerprint hex string ''");
-    lint_zone(&o, "", "_k.a.test.:0:300:0123\n", fix_tinydns);
-    lint_expect("sshfp fp_type range", &o, "SSHFP fp_type '300' out of range (0-255)");
-    lint_expect("sshfp algorithm 0", &o, "SSHFP algorithm '0' is outside standard RFC assignments (1-4, 6)");
+    assert(!strstr(o.text, "(line "));
 
     /* the apex SOA that no client sees */
     lint_zone(&o, "", "", fix_soa_restricted);
@@ -698,8 +687,6 @@ static void test_lint_messages(void) {
         lint_zone(&o, shapes[i].body, NULL, fix_mutate);
         lint_expect("record shape", &o, shapes[i].needle);
     }
-    lint_zone(&o, "", "6x.a.test.:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz:300\n", fix_tinydns);
-    lint_expect("type 6, 32 characters that are not hexadecimal", &o, "type '6' requires a 32-character hexadecimal IPv6 address, got 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'");
     /* review Z-6: the TTLs of an RRset of more than 64 RRs are all compared (the pairs of the first 64 only were); and an unrestricted and a
      * restricted RR with different TTLs past the 64th */
     {

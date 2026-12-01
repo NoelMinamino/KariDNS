@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-01" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -117,12 +117,13 @@ untrusted input that the shared reader validates. What it sends is untrusted for
 the Backend, which validates the stream again and stays in capability mode: all
 descriptors are opened by the manager at start, the Backend opens nothing new.
 .IP \(bu 2
-It reads only. The SQLite3 driver opens the file read-write (a reader of a WAL
-database must write the \fB\-shm\fR file) but sets \fBPRAGMA query_only=1\fR, so
-no statement of the connection can change data; PostgreSQL transactions are
-\fBREAD ONLY\fR and the role should have no more than
-\fBdb/karidns_loader_role.pgsql.sql\fR gives it. The one thing the PostgreSQL
-loader writes is its own row in \fBkaridns_server_status\fR.
+It reads only. The SQLite3 driver opens the file read only
+(\fBSQLITE_OPEN_READONLY\fR) and also sets \fBPRAGMA query_only=1\fR, so the
+loader needs no write permission on the database file and no statement of the
+connection can change data (only \fBkaridns\-zone\fR opens it read-write);
+PostgreSQL transactions are \fBREAD ONLY\fR and the role should have no more
+than \fBdb/karidns_loader_role.pgsql.sql\fR gives it. The one thing the
+PostgreSQL loader writes is its own row in \fBkaridns_server_status\fR.
 .IP \(bu 2
 \fBloader\-path\fR (default \fB/usr/local/libexec/karidns\-dbloader\fR, or
 \fBDIR/karidns\-dbloader\fR for a build with \fB./configure
@@ -132,11 +133,17 @@ or others; \fBkaridns\fR checks this at start and before every
 restart. \fBkaricheck conf\fR reports a problem in advance.
 .IP \(bu 2
 \fBSQLite3:\fR the database must be in WAL mode (\fBPRAGMA journal_mode =
-WAL\fR). A reader of a WAL database still writes the \fB\-shm\fR file, so
-\fBloader\-user\fR needs read and write permission on the database file and on
-its directory (to create \fB\-wal\fR and \fB\-shm\fR), and the file should not
-be readable by everyone. \fBPostgreSQL:\fR the \fBconninfo\-file\fR has mode
-0600 or 0400 and belongs to \fBloader\-user\fR; use a UNIX socket or
+WAL\fR). \fBloader\-user\fR needs only read permission on the database file (it
+may be owned by someone else, mode 0440 or 0444), and the file should not be
+readable by everyone. A reader of a WAL database still writes the \fB\-shm\fR
+file (SQLite opens it read-write whatever the mode of the main file), so the
+directory of the database must be writable by \fBloader\-user\fR (to create
+\fB\-wal\fR and \fB\-shm\fR), or \fB\-wal\fR and \fB\-shm\fR must exist and be
+writable by it; \fBkaricheck db\fR reports the missing permission. Without that
+a read-only reader works only while another connection keeps the WAL database
+open and no recovery is needed (SQLite 3.22 and later), which the loader does
+not rely on. \fBPostgreSQL:\fR the \fBconninfo\-file\fR has mode 0600 or 0400
+and belongs to \fBloader\-user\fR; use a UNIX socket or
 \fBsslmode=verify\-full\fR.
 .IP \(bu 2
 \fBkaricheck db\fR checks all of this in advance, from the same code (below).
@@ -362,22 +369,37 @@ the other of the two, and the fill never goes before them. The queue holds 1280
 requests (more are answered "busy"): the Backend keeps up to 128 bodies of a
 fill in flight for each worker of the fill (at least 256, at most 1024) beside
 the requests of queries. A batch of bodies is one snapshot, one
-\fBfind_zones_in()\fR for the zones (\fBfind_zone()\fR for a name that statement
-did not give back: the other capitalisation on PostgreSQL, a zone that is not
-there), the keys and the profiles once, the view mapping of all the zones in one
+\fBfind_zones_in()\fR for the zones (and one \fBfind_zones_nocase_in()\fR for
+all the names that statement did not give back, compared as \fBfind_zone()\fR
+compares one: the other capitalisation on PostgreSQL, a zone that is not there;
+it was one \fBfind_zone()\fR each before, on PostgreSQL a scan of \fBdomains\fR
+each), the keys and the profiles once, the view mapping of all the zones in one
 statement (\fBscan_domain_views_in()\fR: the rows of \fBkaridns_domain_views\fR
 of the batch's ids, judged by the rule of a single zone, in the batch's
 snapshot, so a zone moved to another view after the pass is "not mapped to this
 view"; PostgreSQL asked three round trips a zone for it before), and one
 statement per table for the metadata, the records and the extension rows
-(\fBscan_*_in()\fR, the zones in \fBdomains.id\fR order); each request is then
-checked as a single one is (the zone is there and mapped to the view, it is the
-domain id the Backend has) and answered with its own id, \fBZONE_FAILED\fR for
-the ones that cannot be read; a request that got no answer because the batch
-failed (the database could not be read) is answered \fBZONE_FAILED\fR with the
-reason, never left waiting. A batch of lookups is one \fBfind_zones_in()\fR for
-the candidate names of all of them (at most 128 together) and one
-\fBLOOKUP_RESULT\fR for each; the lookups of mode 3 that found a zone are
+(\fBscan_*_in()\fR, the zones in \fBdomains.id\fR order; on PostgreSQL the first
+of those scans in a snapshot asks once, with one statement, which of
+\fBdomainmetadata\fR, \fBcryptokeys\fR, \fBkaridns_record_tags\fR,
+\fBkaridns_record_tinydns\fR and \fBkaridns_zone_tagdefs\fR have a row at all,
+and the scans of the empty ones are skipped for the rest of that snapshot: the
+snapshot sees the same rows in every statement, so this skips nothing a scan
+would have found, and a row written later is seen by the next snapshot, the next
+batch, pass or poll; most databases have no rows in most of them, and each scan
+is three round trips); each request is then checked as a single one is (the zone
+is there and mapped to the view, it is the domain id the Backend has) and
+answered with its own id, \fBZONE_FAILED\fR for the ones that cannot be read; a
+request that got no answer because the batch failed (the database could not be
+read) is answered \fBZONE_FAILED\fR with the reason, never left waiting. A batch
+of lookups is one \fBfind_zones_in()\fR for the candidate names of all of them
+(at most 128 together), one \fBscan_domain_views_in()\fR for the view mapping of
+every candidate zone and one \fBmanifest_in()\fR for the stamps of the zones
+that answer (each lookup asked, before, for the mapping of each candidate and
+for the stamp of its answer on its own: on PostgreSQL four statements and ten
+round trips a lookup), all in the batch's snapshot, so the answers are those of
+one lookup at a time; a database error fails every request of the batch; then
+one \fBLOOKUP_RESULT\fR for each; the lookups of mode 3 that found a zone are
 followed by the bodies of those zones as a batch with the same request ids. The
 loader writes one line a minute while its workers read, and one when they stop
 (LOG_INFO): \fBfetch reads in 60 s: queries 120 reads 130 zones, fill 400 reads
@@ -398,22 +420,27 @@ attributes also carries its \fBapex\fR (ZONE_BEGIN tags 15 to 21; the same in
 the summaries of a batch): the SOA's names, minimum and TTL, the NS targets (at
 most 8, the lowest TTL of the RRset) and the A / AAAA records of the NS targets
 that are inside the zone (at most 8 for a name, in the order of the zone, the
-lowest TTL of the records of one type), read with \fBscan_apex\fR; a zone with
-more than that sends no apex. With them goes tag 22, the \fBNOTIFY addresses\fR
-(D1a step 7): the A and AAAA records, in \fBany zone of the same source\fR,
-whose name is an NS target that is \fIoutside\fR the zone (found by name,
-\fBrecords.name = lower(<NS target>)\fR: an equality on the name index, one
-lookup per NS record; PowerDNS stores names in lower case, a name stored with
-capitals is not found), at most 8 for one target and 1152 bytes in all (the
-first ones in \fBrecords.id\fR order; more do not take the apex away, they are
-cut), as records of the NS index in tag 20, the type and the address. The
-Backend keeps them with the apex only for a zone that sends NOTIFY to its NS
-hosts (\fBnotify yes\fR or \fBprimary\-only\fR) and sends NOTIFY to them when
-the zone changes while its data is out of memory (\fBkaridns(8)\fR, "Zone
-transfers" and "NOTIFY"); it checks the list again (format, the index of a name
-outside the zone). A loader that does not send the tag costs the NOTIFY to those
-hosts, nothing else. The Backend answers an SOA question for a zone that is out
-of memory from it (\fBkaridns(8)\fR, "SOA questions for a zone that is out of
+lowest TTL of the records of one type), read with \fBscan_apex\fR (a pass that
+sends summaries for a quarter of its zones or more scans the table once;
+otherwise, and always for a fetch, the zones are read 128 at a time with
+\fBscan_apex_in\fR, and their location tags and tinydns attributes with
+\fBscan_ext_in\fR: a fetch of summaries used to read the apex rows and the
+extension tables of every zone of the source); a zone with more than that sends
+no apex. With them goes tag 22, the \fBNOTIFY addresses\fR (D1a step 7): the A
+and AAAA records, in \fBany zone of the same source\fR, whose name is an NS
+target that is \fIoutside\fR the zone (found by name, \fBrecords.name =
+lower(<NS target>)\fR: an equality on the name index, one lookup per NS record;
+PowerDNS stores names in lower case, a name stored with capitals is not found),
+at most 8 for one target and 1152 bytes in all (the first ones in
+\fBrecords.id\fR order; more do not take the apex away, they are cut), as
+records of the NS index in tag 20, the type and the address. The Backend keeps
+them with the apex only for a zone that sends NOTIFY to its NS hosts (\fBnotify
+yes\fR or \fBprimary\-only\fR) and sends NOTIFY to them when the zone changes
+while its data is out of memory (\fBkaridns(8)\fR, "Zone transfers" and
+"NOTIFY"); it checks the list again (format, the index of a name outside the
+zone). A loader that does not send the tag costs the NOTIFY to those hosts,
+nothing else. The Backend answers an SOA question for a zone that is out of
+memory from it (\fBkaridns(8)\fR, "SOA questions for a zone that is out of
 memory"). After a reload that makes a zone keep an apex, the Backend asks for
 the summary of the zones out of memory that have none (mode 1, priority
 warm-up). Or \fBZONE_FAILED\fR with the request id and the reason (the zone is

@@ -99,24 +99,27 @@ H48=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 zone_case ds_sha1_ok    0 "!digest is" "k DS 1 8 1 $H20"
 zone_case ds_sha256_ok  0 "!digest is" "k DS 1 8 2 $H32"
 zone_case ds_sha384_ok  0 "!digest is" "k DS 1 8 4 $H48"
-zone_case ds_sha1_len   1 "a SHA-1 digest is 20 octets, found 4" "k DS 1 8 1 AABBCCDD"
-zone_case ds_sha256_len 1 "a SHA-256 digest is 32 octets, found 20" "k DS 1 8 2 $H20"
-zone_case ds_sha384_len 1 "a SHA-384 digest is 48 octets, found 32" "k DS 1 8 4 $H32"
-zone_case cds_len       1 "CDS 'k.z.example.': a SHA-256 digest is 32 octets, found 20" "k CDS 1 8 2 $H20"
+zone_case ds_sha1_len   1 "DS digest does not have the size of its digest type" "k DS 1 8 1 AABBCCDD"
+zone_case ds_sha256_len 1 "DS digest does not have the size of its digest type" "k DS 1 8 2 $H20"
+zone_case ds_sha384_len 1 "DS digest does not have the size of its digest type" "k DS 1 8 4 $H32"
+zone_case cds_len       1 "DS digest does not have the size of its digest type" "k CDS 1 8 2 $H20"
 zone_case cds_delete    0 "!digest is" "k CDS 0 0 0 00"
 zone_case ds_split_ok   0 "!digest is" "k DS 1 8 2 0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef"
 
 # ---- SSHFP -----------------------------------------------------------------------------------------------
 zone_case sshfp_sha1_ok   0 "!fingerprint for" "s SSHFP 1 1 $H20"
 zone_case sshfp_sha256_ok 0 "!fingerprint for" "s SSHFP 4 2 $H32"
-zone_case sshfp_sha1_len  1 "SSHFP fingerprint for 's.z.example.' is 4 octets, a SHA-1 fingerprint is 20" "s SSHFP 1 1 AABBCCDD"
-zone_case sshfp_256_len   1 "is 20 octets, a SHA-256 fingerprint is 32" "s SSHFP 4 2 $H20"
+zone_case sshfp_sha1_len  1 "SSHFP fingerprint does not have the size of its type" "s SSHFP 1 1 AABBCCDD"
+zone_case sshfp_256_len   1 "SSHFP fingerprint does not have the size of its type" "s SSHFP 4 2 $H20"
 zone_case sshfp_alg6      0 "!outside standard RFC assignments" "s SSHFP 6 2 $H32"
 zone_case sshfp_alg5      0 "SSHFP record for 's.z.example.' uses algorithm '5'" "s SSHFP 5 2 $H32"
 td_case   td_sshfp_alg6   0 "!outside standard RFC assignments" "_s.example.com:6:2:$H32:300"
-td_case   td_sshfp_alg9   0 "SSHFP algorithm '9' is outside standard RFC assignments (1-4, 6)" "_s.example.com:9:2:$H32:300"
-td_case   td_sshfp_len    1 "SSHFP fingerprint is 20 octets, a SHA-256 fingerprint is 32" "_s.example.com:4:2:$H20:300"
-td_case   td_sshfp_ok     0 "!fingerprint is" "_s.example.com:4:1:$H20:300"
+# a tinydns SSHFP gets the record checks (one message: the checks of the raw line that repeated them are gone)
+td_case   td_sshfp_alg9   0 "SSHFP record for 's.example.com.' uses algorithm '9' which is outside standard RFC assignments" "_s.example.com:9:2:$H32:300"
+td_case   td_sshfp_alg9b  0 "1 warning(s)" "_s.example.com:9:2:$H32:300"
+# 0.7 (#338): a fingerprint of the wrong size for its type is an error of the line (RFC 4255 3.1.3, RFC 6594 5), as for ':' and "\#"
+td_case   td_sshfp_len    1 "SSHFP fingerprint does not have the size of its type" "_s.example.com:4:2:$H20:300"
+td_case   td_sshfp_ok     0 "!fingerprint for" "_s.example.com:4:1:$H20:300"
 
 # ---- DNSSEC algorithm numbers ------------------------------------------------------------------------------
 K='AwEAAQ=='

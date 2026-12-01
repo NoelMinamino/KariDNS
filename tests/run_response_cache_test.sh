@@ -3,19 +3,13 @@ set -e
 
 echo "=== Running Shared Response Cache Tests ==="
 
-CC="${CC:-clang}"
-CFLAGS="${CFLAGS:--O1 -g -fsanitize=address,undefined -I.}"
-LDFLAGS="${LDFLAGS:--lcrypto -lpthread -lm}"
+# Run from the repository root (the Makefile and the prebuilt binary live there).
+cd "$(dirname "$0")/.."
+. tests/lib_proc.sh
 
-SRCS="tests/test_response_cache.c dns_query_engine.c dns_snapshot_rcu.c dns_epoch_rcu.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_config_parser.c dns_cidr.c dns_tsig_acl.c dns_utils.c dns_rrl.c dns_priv_sandbox.c dns_catalog_zone.c dns_dnstap.c dns_edns_ecs.c dns_dynamic_update.c dns_axfr_ixfr.c dns_zone_image.c"
-
-if [ -x ./test_response_cache ]; then
-    ./test_response_cache
-elif [ -x ./test_response_cache_bin ]; then
-    ./test_response_cache_bin
-else
-    $CC $CFLAGS $SRCS $LDFLAGS -o test_response_cache_bin
-    ./test_response_cache_bin
-fi
+# CI hands over a prebuilt test_response_cache.  Without one, build it with the Makefile rule, the single source of truth for the
+# source list and flags (a list written here went stale: dns_alias.c and others were missing).
+[ -x ./test_response_cache ] || kari_make test_response_cache
+./test_response_cache
 
 echo "=== Shared Response Cache Tests: ALL PASSED ==="

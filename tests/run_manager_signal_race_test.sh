@@ -76,7 +76,7 @@ EOF
 chmod 644 "$TMP_DIR"/*.zone "$TMP_DIR/karidns.conf"
 
 start_server() { # $1 = KARI_FI_SPEC
-    rm -f "$TMP_DIR/fired.log" "$TMP_DIR/karidns.pid"
+    rm -f "$TMP_DIR/fired.log" "$TMP_DIR/karidns.pid" "$TMP_DIR/router_at_bind"
     env LD_PRELOAD="$SHIM" KARI_FI_SPEC="$1" KARI_FI_LOG="$TMP_DIR/fired.log" \
         "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
     SERVER_PID=$!
@@ -91,10 +91,11 @@ wait_answer() { # up to 10 s
     return 1
 }
 
-wait_exit() { # $1 = limit in tenths of a second; sets RC and ELAPSED (tenths); returns 1 on timeout
+wait_exit() { # $1 = limit in tenths of a second (counted by the loop: under load it is at least that long); sets RC and ELAPSED_S (clock seconds); returns 1 on timeout
     i=0
+    T0=$(date +%s)
     while [ $i -lt "$1" ] && kill -0 "$SERVER_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
-    ELAPSED=$i
+    ELAPSED_S=$(($(date +%s) - T0))
     if kill -0 "$SERVER_PID" 2>/dev/null; then
         kari_kill_tree "$SERVER_PID"
         wait "$SERVER_PID" 2>/dev/null
@@ -108,14 +109,16 @@ wait_exit() { # $1 = limit in tenths of a second; sets RC and ELAPSED (tenths); 
 }
 
 # 1. the Backend dies while the routers start
-start_server "pthread_create@1:child,bind@1:delay=3000:child"
+# the Backend fails only after a router reached its (delayed) bind: the shim's touch= / waitfor= are the ordering signal, not a sleep (a router
+# that the manager stopped before its first bind never fired the delay: CI flake 111)
+start_server "pthread_create@1:child:waitfor=router_at_bind,bind@1:delay=3000:child:touch=router_at_bind"
 if wait_exit 300; then
-    pass "start-up failure: the manager ended by itself after $((ELAPSED / 10)) s"
+    pass "start-up failure: the manager ended by itself after $ELAPSED_S s"
 else
     fail "start-up failure: the manager is still running after 30 s (hang)"
 fi
 grep -q "pthread_create@1" "$TMP_DIR/fired.log" 2>/dev/null || fail "start-up failure: the Backend was not faulted"
-grep -q "bind@1" "$TMP_DIR/fired.log" 2>/dev/null || fail "start-up failure: the router start-up was not delayed"
+grep -q "bind@1" "$TMP_DIR/fired.log" 2>/dev/null || { fail "start-up failure: the router start-up was not delayed"; sed 's/^/    fired.log: /' "$TMP_DIR/fired.log" 2>/dev/null; }
 [ "$RC" = 1 ] && pass "start-up failure: exit status 1" || fail "start-up failure: exit status $RC (expected 1)"
 [ ! -e "$TMP_DIR/karidns.pid" ] && pass "start-up failure: pid file removed" || fail "start-up failure: pid file left behind"
 
@@ -124,8 +127,10 @@ start_server "_exit@1:delay=60000:child"
 if wait_answer; then
     kill -TERM "$SERVER_PID"
     if wait_exit 250; then
-        pass "stuck Backend: the manager ended after about $((ELAPSED / 10)) s"
-        [ "$ELAPSED" -ge 90 ] && pass "stuck Backend: not before the 10 s wait" || fail "stuck Backend: ended after $ELAPSED/10 s (< 9 s)"
+        pass "stuck Backend: the manager ended after about $ELAPSED_S s"
+        # clock seconds, not loop turns: under load a turn of sleep 0.1 takes longer, which counted 8.2 s for a 10 s wait (CI-like hog run).  The wall clock is read in whole
+        # seconds, so a wait of 10 s shows as 9 at least
+        [ "$ELAPSED_S" -ge 9 ] && pass "stuck Backend: not before the 10 s wait" || fail "stuck Backend: ended after $ELAPSED_S s (< 9 s)"
     else
         fail "stuck Backend: the manager did not end within 25 s"
     fi

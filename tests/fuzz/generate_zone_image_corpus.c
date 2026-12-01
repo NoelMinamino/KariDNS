@@ -161,7 +161,7 @@ static const struct { const char *name, *origin; bool tinydns; const char *text;
       "@tiny.test:192.168.1.30:mx1.tiny.test:10:1800\n'txt.tiny.test:Hello\\040World:300\n^ptr.tiny.test:target.tiny.test:600\n"
       "Calias.tiny.test:www.tiny.test:1200\n"
       "Zcustom.tiny.test:ns1.custom.tiny.test:admin.custom.tiny.test:2026090201:7200:3600:1209600:300:600\n"
-      ":ssh.tiny.test:44:\\002\\001\\001\\012\\023\\045:3600\n&sub.tiny.test:192.0.2.61:ns.sub.tiny.test:259200\n" },
+      ":ssh.tiny.test:44:\\002\\011\\001\\012\\023\\045:3600\n&sub.tiny.test:192.0.2.61:ns.sub.tiny.test:259200\n" },
     { "tags", "tag.test.", false,
       "$ORIGIN tag.test.\n$TTL 300\n"
       "@ IN SOA ns1 host 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"

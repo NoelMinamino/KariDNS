@@ -208,6 +208,10 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
+  `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
+  `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.
+
 - **Program and forward zones, review D-L8** (#287): `program-timeout` and `forward-timeout` are 1 to 30000 ms. They took 0 to
   2^31-1 (24 days), so a hung plugin or forwarder could hold an async thread and a reload's reader that long; 0 (which
   meant the default, 2000) and larger values are configuration errors now.
@@ -300,6 +304,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **karicheck named a refused tinydns field `zone.syntax`** (#333): the parser refuses a `3` / `6` line whose `ip6`
+  field is not 32 hexadecimal digits, a `%` prefix above `/32`, and SRV / NAPTR / SSHFP numbers or an SSHFP
+  fingerprint that are not valid, before the zone checks that have a code for them run, so `zone.tinydns.ipv6-hex`
+  and `zone.location.prefix` were never printed for a real data file. The error now carries that code
+  (`zone.tinydns.ipv6-hex`, `zone.location.prefix`, `zone.srv.port-range`, ..., also in `karidns-zone import`); the
+  line is still refused. The zone checks of the raw lines that could no longer fire are gone, and a tinydns SSHFP
+  record gets its algorithm / fingerprint finding once, not twice. Behaviour note: an empty `ip6` field of a `3` / `6`
+  line is accepted (no address, no record: docs/karidns.md and the parser); `karicheck` no longer reports it as a
+  `zone.tinydns.ipv6-hex` error.
 - **A tinydns `:` line took an NID, L32, L64, EUI48 or EUI64 of the wrong size** (#334): `:x.example:104:` (an NID
   without RDATA) was loaded, and the zone file it was exported to (`NID \# 0`) did not load. The `:` line now follows the
   one rule of `\# <length> <hex>` in a zone file, the type's RFC wire format (RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1).
@@ -308,6 +321,25 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   (A and AAAA included). Now the one table of fixed sizes refuses them on every path: the transfer is rejected and the
   old zone kept, an UPDATE gets FORMERR, a loader image fails its zone. `karicheck zone` and `karidns-dbloader --check`
   warn about an LP whose FQDN is its owner name (`zone.lp.fqdn-owner`, RFC 6742 §2.4.1.2).
+- **The structure of the RDATA is one rule for every path** (#338): a DS digest, an SSHFP fingerprint or TLSA data of
+  the wrong size for a known digest / fingerprint / matching type, a ZONEMD digest of the wrong size, a CAA tag that is
+  not 1-255 letters and digits, an HINFO that is not two strings, and the other rules of karidns(8) "The structure of
+  the RDATA" were served from a zone file (`karicheck` reported some) and kept from a transfer, so the zone failed when
+  it was written out and read again. Now such a record is an error of its line (with the karicheck code of the rule) and
+  the zone file or database zone is not loaded, a transfer is
+  rejected and an UPDATE gets FORMERR, as BIND does (BIND does not check the TLSA sizes). A malformed RRSIG, NSEC, NSEC3,
+  DNSKEY or DS from a transfer is refused too (it was kept as octets). A third HINFO string is a syntax error (it was dropped), and so is a tinydns `_` line whose
+  SHA-1 / SHA-256 fingerprint has another size. New `karicheck` code
+  `zone.tlsa.data-length`.
+- **A TXT with RDLENGTH 0 from a transfer or an UPDATE is refused** (#338): it is not TXT RDATA (RFC 1035 §3.3.14: one or
+  more strings). The transfer is rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND; before, the record
+  was dropped and the rest applied.
+- **APL, IPSECKEY, HIP, SVCB / HTTPS, AMTRELAY, DSYNC and TALINK are held to their structure too** (#339): APL items
+  (RFC 3123 §4), the IPSECKEY gateway (RFC 4025 §2), the HIP HIT, key and rendezvous servers (RFC 8005 §5), the AMTRELAY
+  relay (RFC 8777 §4.2), the DSYNC target (RFC 9859 §2.1), the two TALINK names, and the SVCB / HTTPS SvcParams: key order,
+  `mandatory`, `alpn`, `no-default-alpn`, `port`, the address hints, `ohttp` (RFC 9460 §2.2, §7, §8, RFC 9540 §4; unknown
+  keys stay opaque). New `karicheck` code `zone.svcb.params`. SIG and NXT from the wire with compressed names are kept
+  with the names written out (RFC 3597 §4); they used to keep the pointers.
 - **Zones kept without an image stayed so after a full disk had room again**: when the zone store's file system was
   full, the first fill (or the fetch of changed zones) kept zones without an image and ended; when room came back the
   store only logged it, and those zones were read from the database for every query until `karictl reload`. The end of
@@ -416,6 +448,14 @@ server on pc31 with 8 CPUs and a one-queue em0, or on a VM; the client on anothe
   (PostgreSQL: three round trips a zone, also with an empty table). First fill of 100,000 zones x 10 records on
   PostgreSQL 17 (pc101, tmpfs, `loader-threads 4`, 3 runs): 322k statements to 26k, PostgreSQL server CPU 6.9 to
   2.1 s, loader CPU 4.7 to 3.9 s, wall 5.1 to 4.1 s; the store the same.
+- **The other per-zone reads of the loader in one statement per 128 zones** (#324 follow-ups): the lookups of a batch
+  (the view mapping of every candidate and the stamps of the answers), the names a batch of bodies misses (PostgreSQL:
+  one scan of `domains` with `lower()` instead of one per name), the apex of summaries (a summary fetch no longer reads
+  the apex rows and the tags of every zone of the source); and on PostgreSQL the scans of `domainmetadata`,
+  `cryptokeys` and the three extension tables are skipped in a snapshot where the table has no row (one statement asks
+  per snapshot; exact, a row written later is seen by the next snapshot). pc101, PostgreSQL 17, tmpfs, 100,000 zones x
+  10 records, 3 runs: first fill 26k statements to 14k, PostgreSQL server CPU 2.0 to 1.5 s; 4,000 lookups in rounds of
+  32 with two views 17.7k statements to 2.6k, PostgreSQL CPU 0.94 to 0.15 s; the answers and the store the same.
 - **Cold start of 10M zones on ZFS COPY** (#193, #194; 8 vCPU VM): 95 % of the steady rate after 4-5 s instead of
   7-17 s; with a 3 GiB ARC 239-340k qps against 129-182k.
 - **First fill** (#194, #195, #204, #206): the manifest pass under 400k qps load 110-125 s (was 287 s) at 10M zones on

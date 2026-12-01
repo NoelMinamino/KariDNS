@@ -272,11 +272,32 @@ static bool zone_line_ok(const char *rdtext, uint16_t type, uint8_t *wire_out, s
             *wire_len = r->generic_len;
         } else {
             long n = dns_record_canonical_rdata(r, wire_out, 65535);
-            assert(n >= 0);
-            *wire_len = (size_t)n;
+            if (n < 0) ok = false;          /* (a record the text form takes but that cannot be written: never published) */
+            else *wire_len = (size_t)n;
         }
     }
     zone_arena_destroy(&a);
+    return ok;
+}
+
+/* the wire decoder's verdict (parse_resource_record(): AXFR / IXFR in, UPDATE) on rd as the RDATA of an RR of the root */
+static bool wire_accepts(uint16_t type, const uint8_t *rd, size_t len) {
+    uint8_t *pkt = malloc(11 + len);
+    assert(pkt);
+    pkt[0] = 0;
+    pkt[1] = (uint8_t)(type >> 8); pkt[2] = (uint8_t)type; pkt[3] = 0; pkt[4] = 1;
+    pkt[5] = pkt[6] = pkt[7] = 0; pkt[8] = 60;
+    pkt[9] = (uint8_t)(len >> 8); pkt[10] = (uint8_t)len;
+    if (len) memcpy(pkt + 11, rd, len);
+    zone_arena_t a;
+    zone_arena_init(&a);
+    dns_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    size_t off = 0;
+    uint16_t t;
+    bool ok = parse_resource_record(pkt, 11 + len, &off, &a, &rec, &t) == 0 && off == 11 + len;
+    zone_arena_destroy(&a);
+    free(pkt);
     return ok;
 }
 
@@ -294,10 +315,177 @@ static bool generic_paths_agree(uint16_t type, const uint8_t *rd, size_t len, bo
     zone_arena_destroy(&a);
     bool zf_ok = zone_line_ok(hx, type, NULL, NULL);
     if (td_ok != zf_ok) fprintf(stderr, "  MISMATCH type %u, %zu octets: tinydns %s, \\# %s\n", (unsigned)type, len, td_ok ? "accepts" : "refuses", zf_ok ? "accepts" : "refuses");
+    /* the wire (an AXFR, an UPDATE): the same verdict for every type without names in its RDATA (a name may be compressed on
+     * the wire, RFC 1035 4.1.4, which the text forms cannot hold; those are compared by test_structure_rules_agree()) */
+    bool wire_ok = wire_accepts(type, rd, len);
+    bool wire_agrees = dns_rdata_name_layout(type) != NULL || wire_ok == td_ok;
+    if (!wire_agrees) fprintf(stderr, "  MISMATCH type %u, %zu octets: tinydns %s, the wire %s\n", (unsigned)type, len, td_ok ? "accepts" : "refuses", wire_ok ? "accepts" : "refuses");
     free(td);
     free(hx);
     *accepted = td_ok;
-    return td_ok == zf_ok;
+    return td_ok == zf_ok && wire_agrees;
+}
+
+/* The structure rules of dns_rdata_structure_check() (DS / CDS digest sizes, SSHFP fingerprints, TLSA / SMIMEA hashes, CAA tags,
+ * HINFO, X25, ISDN, GPOS, LOC, ZONEMD, ...): a record in its text form (published only when validate_zone_rdata() takes it, as
+ * zone_image_freeze() does), the same RDATA as "\#", as a tinydns ':' line and from the wire get one verdict, the one the RFC gives.
+ * An unknown digest type, fingerprint type, matching type or hash algorithm takes any size. */
+static void test_structure_rules_agree(void) {
+    printf("[TEST] tinydns / \\# / text / wire: one verdict on the structure of the RDATA...\n");
+#define H20 "0123456789abcdef0123456789abcdef01234567"
+#define H32 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    static const struct { uint16_t type; const char *text; bool ok; } C[] = {
+        { 43, "1 8 1 " H20, true },          { 43, "1 8 1 " H20 "aa", false },  { 43, "1 8 2 " H20, false },
+        { 43, "1 8 2 " H32, true },          { 43, "1 8 4 " H32, false },       { 43, "1 8 4 " H32 "0123456789abcdef0123456789abcdef", true },
+        { 43, "1 8 99 aa", true },           { 43, "1 8 3 aabb", true },        { 59, "1 8 2 " H20, false }, { 59, "1 8 2 0123456789abcdef0123", false },
+        { 32769, "1 8 1 aabb", false },      { 32768, "1 8 1 " H20, true },
+        { 44, "1 1 " H20, true },            { 44, "1 1 " H32, false },         { 44, "1 2 " H32, true },
+        { 44, "1 2 " H20, false },           { 44, "1 9 aabb", true },
+        { 52, "3 1 1 " H32, true },          { 52, "3 1 1 " H20, false },       { 52, "3 1 2 " H32 H32, true },
+        { 52, "3 1 2 " H32, false },         { 52, "3 1 0 aabb", true },        { 52, "3 1 7 aabb", true },
+        { 53, "3 1 1 aabb", false },         { 53, "3 1 1 " H32, true },
+        { 257, "0 issue \"ca.example\"", true }, { 257, "0 iss-ue \"ca.example\"", false }, { 257, "128 tbs \"x\"", true },
+        { 13, "\"cpu\" \"os\"", true },      { 13, "\"cpu\"", false },          { 13, "\"a\" \"b\" \"c\"", false },
+        { 19, "311061700956", true },        { 20, "\"150862028003217\" \"004\"", true },
+        { 27, "-32.6882 116.8652 10.0", true },
+        { 63, "1 1 1 " H32 "0123456789abcdef0123456789abcdef", true }, { 63, "1 1 1 " H32, false },
+        { 63, "1 1 240 aabbccddeeff00112233445566", true },          { 63, "1 1 240 aabb", false },
+        { 42, "1:192.168.0.0/16 !2:2001:db8::/32", true },           { 42, "1:192.168.0.0/33", false },
+        { 45, "10 1 2 192.0.2.38 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==", true },
+        { 45, "10 3 2 gw.example.com. AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==", true },
+        { 55, "2 200100107B1A74DF365639CC39F1D578 AwEAAQ== rvs.example.com.", true },
+        { 64, "1 . alpn=h2", true },                 { 64, "1 . alpn=h2 mandatory=alpn", true },  { 64, "0 alias.example.com.", true },
+        { 64, "1 . no-default-alpn", false },        { 64, "1 . mandatory=port alpn=h2", false }, { 64, "1 . key65000=abc", true },
+        { 65, "1 . port=443 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1", true },
+        /* RFC 9460 Appendix D.3 (Figures 11-16): the failure cases are refused */
+        { 64, "1 foo.example.com. key123=abc key123=def", false }, { 64, "1 foo.example.com. mandatory", false },
+        { 64, "1 foo.example.com. alpn", false },      { 64, "1 foo.example.com. port", false },
+        { 64, "1 foo.example.com. ipv4hint", false },  { 64, "1 foo.example.com. ipv6hint", false },
+        { 64, "1 foo.example.com. no-default-alpn=abc", false }, { 64, "1 foo.example.com. mandatory=key123", false },
+        { 64, "1 foo.example.com. mandatory=mandatory", false },
+        { 64, "1 foo.example.com. mandatory=key123,key123 key123=abc", false },
+        /* and the presentation forms of D.1 / D.2 are taken */
+        { 65, "0 foo.example.com.", true },            { 64, "16 foo.example.com. port=53", true },
+        { 64, "1 foo.example.com. key667=hello", true }, { 64, "1 foo.example.com. key667=\"hello\\210qoo\"", true },
+        { 64, "1 foo.example.com. ipv6hint=\"2001:db8::1,2001:db8::53:1\"", true },
+        { 64, "1 example.com. ipv6hint=\"2001:db8:122:344::192.0.2.33\"", true },
+        { 64, "16 foo.example.org. alpn=h2,h3-19 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1", true },
+        { 260, "10 0 0 .", true },                   { 260, "10 0 1 192.0.2.1", true },           { 260, "10 1 3 relay.example.com.", true },
+        { 66, "CDS 1 5359 target.example.com.", true },
+        { 58, "a.example.com. b.example.com.", true },
+    };
+    uint8_t *v = malloc(65536);
+    assert(v);
+    size_t bad = 0;
+    for (size_t i = 0; i < N(C); i++) {
+        size_t n = 0;
+        /* the zone loader's entry (parse_zone_fast()): a record that breaks a rule is an error of its line (the octets of such
+         * records are compared on the other paths by the octet cases below) */
+        if (!zone_line_ok(C[i].text, C[i].type, v, &n)) {
+            if (C[i].ok) { fprintf(stderr, "  type %u '%s': the zone parser refuses the text\n", (unsigned)C[i].type, C[i].text); bad++; }
+            continue;
+        }
+        if (!C[i].ok) {
+            fprintf(stderr, "  type %u '%s': the zone parser takes a record that the rules refuse\n", (unsigned)C[i].type, C[i].text);
+            bad++;
+            continue;
+        }
+        /* the text record as the server publishes it */
+        zone_arena_t a;
+        zone_arena_init(&a);
+        parse_error_t err;
+        memset(&err, 0, sizeof(err));
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
+        char line[512];
+        snprintf(line, sizeof(line), "x.example.com. 300 IN %s %s\n", dns_type_to_string(C[i].type), C[i].text);
+        char *buf = arena_strdup(&a, line);
+        assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0 && a.count == 1);
+        char why[400];
+        bool text_ok = validate_zone_rdata(&a, &err, why, sizeof(why)) == 0;
+        zone_arena_destroy(&a);
+        bool acc;
+        bool agree = generic_paths_agree(C[i].type, v, n, &acc);
+        bool wire_ok = wire_accepts(C[i].type, v, n);
+        if (!agree || acc != C[i].ok || text_ok != C[i].ok || wire_ok != C[i].ok) {
+            fprintf(stderr, "  type %u '%s': want %s; text %d, tinydns/\\# %d, wire %d\n", (unsigned)C[i].type, C[i].text,
+                    C[i].ok ? "accepted" : "refused", text_ok, acc, wire_ok);
+            bad++;
+        }
+    }
+    /* the octets that the text forms cannot write: a CAA tag of length 0 or past the end, an RRSIG signer and an NSEC next name
+     * compressed (RFC 4034 3.1.7, 4.1.1: MUST NOT), LOC version 0 of 15 octets, an empty X25 */
+    static const struct { uint16_t type; const char *hex; bool ok; } W[] = {
+        { 257, "0000", false }, { 257, "0009697373756561", false }, { 46, "000108020000012c00000000000000003039c00c00", false },
+        { 47, "c00c000140", false }, { 29, "00121616898b0c1e80c4c5bb009896", false }, { 19, "", false }, { 11, "c0000201", false },
+        /* APL (RFC 3123 4): a trailing zero octet, AFDLENGTH 5 for IPv4, prefix 33, a cut item; another family takes any AFDPART */
+        { 42, "00011802c0a8", true }, { 42, "00011002c000", false }, { 42, "000120050102030405", false }, { 42, "0001210101", false },
+        { 42, "000118", false }, { 42, "0003080200ff", true },
+        /* IPSECKEY (RFC 4025 2): a compressed gateway name, a short IPv4 gateway; gateway type 9 is taken */
+        { 45, "0a0302c00c", false }, { 45, "0a0102c000", false }, { 45, "0a0902aabbcc", true },
+        /* HIP (RFC 8005 5): an empty HIT, a compressed rendezvous server */
+        { 55, "000200010aaa", false }, { 55, "010200010aaac00c", false }, { 55, "010200010aaa0372767300", true },
+        /* SVCB (RFC 9460 2.2, 7, 8): keys out of order, twice, mandatory with key 0, an empty alpn-id, a 3-octet port,
+         * no-default-alpn without alpn, mandatory naming a missing key, an unknown key (opaque, taken), ech (opaque) */
+        { 64, "00010000030002 01bb0001000302 6832", false }, { 64, "0001000003000201bb0003000201bb", false },
+        { 64, "000100000000020000", false }, { 64, "00010000010001 00", false }, { 64, "0001000003000301bb00", false },
+        { 64, "00010000020000", false }, { 64, "0001000000000200030001000302 6832", false },
+        { 64, "000100fde80003616263", true }, { 65, "00010000050003010203", true },
+        { 65, "000100000000020001000100030268320003000201bb", true },
+        /* RFC 9460 Appendix D.1, D.2 (Figures 2-10): the wire forms of the RFC's own examples are taken */
+        { 65, "0000 03666f6f076578616d706c6503636f6d00", true },
+        { 64, "000100", true },
+        { 64, "0010 03666f6f076578616d706c6503636f6d00 000300020035", true },
+        { 64, "0001 03666f6f076578616d706c6503636f6d00 029b000568656c6c6f", true },
+        { 64, "0001 03666f6f076578616d706c6503636f6d00 029b000968656c6c6fd2716f6f", true },
+        { 64, "0001 03666f6f076578616d706c6503636f6d00 00060020 20010db8000000000000000000000001 20010db8000000000000000000530001", true },
+        { 64, "0001 076578616d706c6503636f6d00 00060010 20010db8012203440000 0000c0000221", true },
+        { 64, "0010 03666f6f076578616d706c65036f726700 000000040001 0004 000100090268320568332d3139 00040004c0000201", true },
+        { 64, "0010 03666f6f076578616d706c65036f726700 0001000c 08665c6f6f2c626172 026832", true },
+        /* AMTRELAY (RFC 8777 4.2): an IPv4 relay of 3 octets, type 0 with a relay, a compressed name; type 9 is taken */
+        { 260, "0a01c00002", false }, { 260, "0a00c0", false }, { 260, "0a03c00c", false }, { 260, "0a090102", true },
+        /* DSYNC (RFC 9859 2.1): octets after the target, a cut target; TALINK: one name */
+        { 66, "003b0114e900ff", false }, { 66, "003b0114e903", false }, { 66, "003b0114e900", true }, { 58, "00", false }, { 58, "0000", true },
+        /* the octets of the refused text cases above: a SHA-1 DS digest of 21 octets, a SHA-256 CDS digest of 10 (the fuzz_zone_image
+         * find), an SSHFP SHA-1 fingerprint of 2, TLSA SHA-256 data of 2, a CAA tag with '-', HINFO with three strings, a ZONEMD
+         * digest of 2 */
+        { 43, "303908010123456789012345678901234567890123456789aa", false }, { 59, "303908020123456789abcdef0123", false },
+        { 44, "0101aabb", false }, { 52, "030101aabb", false }, { 257, "00066973732d75656361", false }, { 13, "016101620163", false },
+        { 63, "000000010101aabb", false },
+    };
+    for (size_t i = 0; i < N(W); i++) {
+        size_t n = 0;
+        for (const char *h = W[i].hex; h[0] && h[1];) {
+            if (*h == ' ') { h++; continue; }
+            sscanf(h, "%2hhx", &v[n++]);
+            h += 2;
+        }
+        bool acc;
+        if (!generic_paths_agree(W[i].type, v, n, &acc) || acc != W[i].ok || wire_accepts(W[i].type, v, n) != W[i].ok) {
+            fprintf(stderr, "  type %u octets %s: want %s by every path\n", (unsigned)W[i].type, W[i].hex, W[i].ok ? "accepted" : "refused");
+            bad++;
+        }
+    }
+    /* SIG and NXT (RFC 3597 4: a receiver SHOULD decompress them): a compressed name from the wire is taken and kept written out in
+     * full; "\#" cannot hold a pointer and refuses it */
+    {
+        static const uint8_t nxt[] = { 0, 0, 30, 0, 1, 0, 0, 0, 60, 0, 4, 0xc0, 0x00, 0x00, 0x40 };   /* NXT, next name -> the owner (root) */
+        zone_arena_t a;
+        zone_arena_init(&a);
+        dns_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        size_t off = 0;
+        uint16_t t;
+        bool ok = parse_resource_record(nxt, sizeof(nxt), &off, &a, &rec, &t) == 0 && off == sizeof(nxt) && rec.generic_data &&
+                  rec.generic_len == 3 && rec.generic_data[0] == 0 && rec.generic_data[1] == 0 && rec.generic_data[2] == 0x40;
+        if (!ok) { fprintf(stderr, "  NXT with a compressed name: not taken and expanded\n"); bad++; }
+        if (dns_generic_rdata_check(30, nxt + 11, 4) == NULL) { fprintf(stderr, "  NXT \\# with a pointer accepted\n"); bad++; }
+        zone_arena_destroy(&a);
+    }
+    free(v);
+    if (bad) { fprintf(stderr, "%zu cases wrong\n", bad); assert(0); }
+    printf("  -> %zu text cases and %zu octet cases: every path gives the RFC's verdict.\n", N(C), N(W));
+#undef H20
+#undef H32
 }
 
 /* fuzz_zone_text: ":<name>:104:" (NID, empty RDATA) was accepted, written as "NID \# 0", and that text was refused.  Every known type (a valid
@@ -475,6 +663,7 @@ int main(void) {
     test_fqdn_error_paths();
     test_generic_and_unknown();
     test_generic_known_types_agree();
+    test_structure_rules_agree();
     test_mutations();
     printf("=== All tinydns Parser Path Coverage Tests PASSED ===\n");
     return 0;

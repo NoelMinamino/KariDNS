@@ -85,6 +85,7 @@ typedef struct {
     size_t unencodable;
     char first_unencodable[DNS_NAME_TEXT_SIZE + 24];
     bool include_refused;
+    int diag_code;      /* the code of a failed parse more specific than zone.syntax (parse_error_t.diag_code), 0 = zone.syntax */
 } zrows_info_t;
 bool zrows_load_zone_text(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                           size_t apex_cap, zrows_info_t *info, char *err, size_t errlen);

@@ -373,7 +373,7 @@ static void test_handle_dynamic_update_pipeline(void) {
 /* S5 B-2: an RR of an UPDATE that cannot be written in wire format (a TXT with no RDATA, RFC 1035 §3.3.14 wants at
  * least one character-string) is dropped with a warning and the rest of the UPDATE is applied. */
 static void test_handle_dynamic_update_drops_unencodable(void) {
-    printf("[TEST] Dynamic Update: an RR that cannot be encoded is dropped, the rest is applied...\n");
+    printf("[TEST] Dynamic Update: a TXT without RDATA is FORMERR, nothing is applied...\n");
 
     zone_db_entry_t entry;
     memset(&entry, 0, sizeof(entry));
@@ -408,14 +408,12 @@ static void test_handle_dynamic_update_drops_unencodable(void) {
     pkt[off++] = 0; pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0x2C;
     pkt[off++] = 0; pkt[off++] = 0;
 
-    assert(handle_dynamic_update(pkt, off, &entry, "127.0.0.1", "key") == 0);
-    assert(atomic_load_explicit(&entry.serial, memory_order_acquire) == 1001);
+    /* 0.7: a TXT without a <character-string> (RFC 1035 3.3.14: one or more) is not TXT RDATA: FORMERR, nothing applied
+     * (it used to be dropped as unencodable and the rest applied) */
+    assert(handle_dynamic_update(pkt, off, &entry, "127.0.0.1", "key") == 1);
+    assert(atomic_load_explicit(&entry.serial, memory_order_acquire) == 1000);
     zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
-    assert(cur != &test_zone_slot(&entry, 0)->ver && cur->heap && cur->image != NULL);
-    assert(cur->image->n_rrs == 2);   /* SOA + www A: the TXT was dropped, the A applied */
-    uint32_t id = zone_image_find_name(cur->image, "www.example.com.");
-    assert(id != ZONE_IMAGE_NONE && zone_image_rrset_next(cur->image, id, 1, zone_image_name_first_rr(cur->image, id)) != ZONE_IMAGE_NONE);
-    assert(zone_image_find_name(cur->image, "bad.example.com.") == ZONE_IMAGE_NONE);
+    assert(cur == &test_zone_slot(&entry, 0)->ver);
 
     /* 3. an UPDATE whose only addition cannot be encoded changes nothing: no serial bump, nothing published
      * (RFC 2136 §3.6) */
@@ -428,7 +426,7 @@ static void test_handle_dynamic_update_drops_unencodable(void) {
     pkt[off2++] = 0; pkt[off2++] = 0; pkt[off2++] = 1; pkt[off2++] = 0x2C;
     pkt[off2++] = 0; pkt[off2++] = 0;
     uint32_t serial_before = atomic_load_explicit(&entry.serial, memory_order_acquire);
-    assert(handle_dynamic_update(pkt, off2, &entry, "127.0.0.1", "key") == 0);
+    assert(handle_dynamic_update(pkt, off2, &entry, "127.0.0.1", "key") == 1);
     assert(atomic_load_explicit(&entry.serial, memory_order_acquire) == serial_before);
     assert(atomic_load_explicit(&entry.rcu.active, memory_order_acquire) == cur);
 
@@ -436,7 +434,7 @@ static void test_handle_dynamic_update_drops_unencodable(void) {
     zone_arena_destroy(test_zone_slot(&entry, 1));
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
-    printf("  -> unencodable UPDATE RR dropped passed.\n");
+    printf("  -> empty TXT refused passed.\n");
 }
 
 static void test_send_notify_to_all_comprehensive(void) {

@@ -440,6 +440,26 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
  * dns_generic_rdata_check() ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's own row check) and
  * zone_image_validate() (zone images from the loader and from the stores). */
 size_t dns_rdata_fixed_len(uint16_t type);
+/* The structure of the RDATA of a known type whose RDATA the wire decoder keeps as octets: the fixed sizes above, the
+ * <character-string> counts (HINFO, X25, ISDN, GPOS, the TXT-like types), the digest / fingerprint / hash sizes of the
+ * known DS, SSHFP, TLSA and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, KEY, CERT, URI, CSYNC, and the names
+ * of RRSIG and NSEC.  An unknown type, digest type or algorithm is never refused.  DNS_RDF_OK, or the kind of fault with a
+ * static reason in *why (karicheck maps the kind to its code).  The one check of RDATA from outside: dns_generic_rdata_check()
+ * ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's row check) and validate_zone_rdata() (zone
+ * files, text records). */
+typedef enum {
+    DNS_RDF_OK = 0,
+    DNS_RDF_FIXED_SIZE,     /* A, AAAA, NID, L32, L64, EUI48, EUI64 of another size */
+    DNS_RDF_DS_DIGEST,      /* DS, CDS, TA, DLV */
+    DNS_RDF_SSHFP_FP,
+    DNS_RDF_TLSA_DATA,      /* TLSA, SMIMEA */
+    DNS_RDF_CAA_TAG,
+    DNS_RDF_HINFO,
+    DNS_RDF_ZONEMD_DIGEST,
+    DNS_RDF_SVCB_PARAMS,     /* SVCB, HTTPS: the target and the SvcParams (RFC 9460 2.2, 7, 8) */
+    DNS_RDF_OTHER
+} dns_rdata_fault_t;
+dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why);
 /* RFC 3597 5: NULL if rd[0..len) is valid RDATA for `type` (the decoder a secondary applies to it accepts it and the
  * record writes back as the same octets, no compression; a fixed-size type has its size), else a static reason.
  * Types without a decoder or a fixed size accept any octets.  The one rule for "\#" in a master file and for a

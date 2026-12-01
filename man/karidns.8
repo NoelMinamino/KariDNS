@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-11-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -1075,6 +1075,60 @@ was. Zero-length RDATA is legal for a type without a defined format
 (\fBTYPE65534 \e# 0\fR) and is transferred (AXFR/IXFR) and served like any other
 record.
 .IP \(bu 2
+\fBThe structure of the RDATA (0.7).\fR One rule holds for a record in its text
+form, as \fB\e#\fR, as a tinydns \fB:\fR line, in a transfer (AXFR/IXFR in), in
+an UPDATE and in a database zone; a record of a zone file or a database row that
+breaks it is an error of its line, and the zone is not loaded (the version in
+service stays), a transfer is rejected, an UPDATE gets FORMERR: A 4 octets, AAAA
+16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035 \[u00A7]3.4.1, RFC 3596
+\[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043 \[u00A7]3.1, \[u00A7]4.1); a DS,
+CDS, TA or DLV digest of type 1 (SHA-1) is 20 octets, of type 2 (SHA-256) 32 and
+of type 4 (SHA-384) 48 (RFC 4034 \[u00A7]5.1.4, RFC 4509 \[u00A7]2, RFC 6605
+\[u00A7]5); an SSHFP fingerprint of type 1 is 20 octets and of type 2 32 (RFC
+4255 \[u00A7]3.1.3, RFC 6594 \[u00A7]5); TLSA and SMIMEA data of matching type 1
+(SHA-256) is 32 octets and of type 2 (SHA-512) 64 (RFC 6698 \[u00A7]2.1.3, RFC
+8162 \[u00A7]2); a ZONEMD digest is at least 12 octets, and with the SIMPLE
+scheme 48 for SHA384 and 64 for SHA512 (RFC 8976 \[u00A7]2.2.3, \[u00A7]2.2.4);
+a CAA tag is 1 to 255 letters and digits (RFC 8659 \[u00A7]4.1); HINFO is two
+\fB<character\-string>\fRs (RFC 1035 \[u00A7]3.3.2), X25 one, ISDN one or two
+(RFC 1183 \[u00A7]3.1, \[u00A7]3.2), GPOS three (RFC 1712 \[u00A7]3), NINFO,
+SPF, AVC, RESINFO and WALLET one or more; LOC version 0 is 16 octets (RFC 1876
+\[u00A7]2); WKS, KEY, CERT, URI and CSYNC have their fixed fields (RFC 1035
+\[u00A7]3.4.2, RFC 2535 \[u00A7]3.1, RFC 4398 \[u00A7]2, RFC 7553 \[u00A7]4.5,
+RFC 7477 \[u00A7]2.1.1); the names in RRSIG and NSEC are not compressed (RFC
+4034 \[u00A7]3.1.7, \[u00A7]4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY,
+CDNSKEY and DS have their RFC 4034 / RFC 5155 layout (before 0.7 a transfer kept
+such a record as octets). APL items fill the RDATA, with a prefix of 0-32 and at
+most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero octet (RFC
+3123 \[u00A7]4); the IPSECKEY gateway has its type's size or is an uncompressed
+name (RFC 4025 \[u00A7]2); HIP has a HIT and a public key, and its rendezvous
+servers are uncompressed names (RFC 8005 \[u00A7]5); the AMTRELAY relay has its
+type's size or is an uncompressed name (RFC 8777 \[u00A7]4.2); DSYNC is RRtype,
+scheme, port and one uncompressed target (RFC 9859 \[u00A7]2.1); TALINK is two
+uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 \[u00A7]3,
+expired); SVCB and HTTPS have an uncompressed target and SvcParams in strictly
+increasing key order, \fBmandatory\fR lists keys that are in the record and not
+itself, \fBalpn\fR holds non-empty alpn-ids, \fBno\-default\-alpn\fR is empty
+and needs \fBalpn\fR, \fBport\fR is 2 octets, \fBipv4hint\fR / \fBipv6hint\fR
+non-empty lists of addresses, \fBohttp\fR empty (RFC 9460 \[u00A7]2.2,
+\[u00A7]7, \[u00A7]8, RFC 9540 \[u00A7]4; \fBech\fR, \fBdohpath\fR and unknown
+keys are opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an APL
+address family that is not defined takes any octets. A TXT with RDLENGTH 0 in a
+transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035
+\[u00A7]3.3.14): the transfer is rejected and the old zone kept, the UPDATE gets
+FORMERR, as in BIND (before 0.7 it was dropped and the rest applied). SIG and
+NXT from the wire may have compressed names (RFC 3597 \[u00A7]4: a receiver
+SHOULD decompress them): they are written out in full and kept so; as \fB\e#\fR
+a pointer is an error. A digest type, fingerprint type, matching type, hash
+algorithm or LOC version that is not listed takes any size, and an unknown type
+any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well
+(\fBds_43.c\fR, \fBsshfp_44.c\fR, \fBcaa_257.c\fR); it does not check the TLSA /
+SMIMEA hash sizes, which KariDNS does. \fBkaricheck zone\fR reports each
+(\fBzone.ds.digest\-length\fR, \fBzone.sshfp.fingerprint\-length\fR,
+\fBzone.caa.tag\-syntax\fR, \fBzone.zonemd.digest\-length\fR,
+\fBzone.tlsa.data\-length\fR; a text form the parser refuses is
+\fBzone.syntax\fR).
+.IP \(bu 2
 \fB\fB\e# <length> <hex>\fB\fR (RFC 3597 \[u00A7]5): the hex digits may be split
 over any number of tokens, for every type, as far as the limit of a record line
 allows (512 fields; a line with more is a zone file error, use \fB( )\fR and
@@ -1255,8 +1309,11 @@ with a warning when the zone is loaded (\fBkaricheck\fR reports it as
 \fBImportant:\fR \fBMalformed fields are errors (0.7).\fR djbdns reads several
 fields loosely and KariDNS used to do the same; a line with such a field now
 fails the load of the data file (the version in service stays, \fBkaricheck\fR
-reports \fBzone.syntax\fR, and \fBkaridns\-zone import\fR writes nothing), with
-the field and its line:
+reports \fBzone.syntax\fR, or the code of the check where it has one:
+\fBzone.tinydns.ipv6\-hex\fR for the \fBip6\fR field, \fBzone.location.prefix\fR
+for a \fB/n\fR above 32, \fBzone.srv.port\-range\fR,
+\fBzone.sshfp.fingerprint\-hex\fR, ... (karicheck(8)); and \fBkaridns\-zone
+import\fR writes nothing), with the field and its line:
 .IP \(bu 2
 an IPv4 address (\fB+\fR, \fB=\fR, \fB.\fR, \fB&\fR, \fB@\fR, \fBS\fR): exactly
 four decimal octets 0-255 and nothing else. djbdns kept the low 8 bits of an

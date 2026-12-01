@@ -10,6 +10,7 @@
 #include "test_zext.h"
 #include "../dns_zone_parser.h"
 #include "../dns_utils.h"
+#include "../dns_diag.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -59,7 +60,7 @@ static void test_basic_records(void) {
         "^ptr.example.com:target.example.com:600\n" // PTR
         "Calias.example.com:www.example.com:1200\n" // CNAME
         "Zcustom.example.com:ns1.custom.example.com:admin.custom.example.com:2026090201:7200:3600:1209600:300:600\n" // Full SOA
-        ":ssh.example.com:44:\\002\\001\\001\\012\\023\\045:3600\n" // Generic RR (SSHFP type 44)
+        ":ssh.example.com:44:\\002\\011\\001\\012\\023\\045:3600\n" // Generic RR (SSHFP type 44; fingerprint type 9: any size)
         "%l1:192.168\n"; // location directive (a code is 1-2 characters: "loc1" is an error since review Z-6)
 
     char buf[4096];
@@ -202,6 +203,7 @@ static void test_txt_127_byte_chunking(void) {
 }
 
 /* one tinydns text: the parse result; *msg the error message (or NULL) */
+static int g_tdns_code;   /* parse_error_t.diag_code of the last tdns_parse_text() */
 static int tdns_parse_text(const char *text, const char **msg, zone_arena_t *arena) {
     static char buf[4096];
     static parse_error_t err;
@@ -211,6 +213,7 @@ static int tdns_parse_text(const char *text, const char **msg, zone_arena_t *are
     parse_context_t ctx = { .default_origin = "example.com.", .err_out = &err };
     int rc = parse_tinydns_data(buf, strlen(buf), arena, &ctx);
     if (msg) *msg = err.error_message;
+    g_tdns_code = err.diag_code;
     return rc;
 }
 
@@ -265,6 +268,39 @@ static void test_loose_ip4_scan(void) {
     zone_arena_destroy(&arena);
 }
 
+/* Test 3c: a field refused for a cause a zone check of karicheck has a code for carries that code (parse_error_t.diag_code), so that karicheck
+ * names it instead of zone.syntax (dns_zone_lint.c never sees the line); the line is refused all the same.  Other causes keep 0 (zone.syntax). */
+static void test_field_codes(void) {
+    printf("--- Test 3c: the codes of refused fields ---\n");
+    static const struct { const char *line; int code; } cases[] = {
+        { "3h.example.com:20010db80000000000000000000000zz:3600\n", DC_ZONE_TINYDNS_IPV6_HEX },
+        { "6h.example.com:20010db801:3600\n", DC_ZONE_TINYDNS_IPV6_HEX },
+        { "%ab:10.0.0.0/33\n", DC_ZONE_LOCATION_PREFIX },
+        { "%ab:10.0.0.0/x\n", DC_NONE },
+        { "Ssip.example.com::t.example.com:70000:1:2:300\n", DC_ZONE_SRV_PORT_RANGE },
+        { "Ssip.example.com::t.example.com:5060:70000:2:300\n", DC_ZONE_SRV_WEIGHT_RANGE },
+        { "Ssip.example.com::t.example.com:5060:1:x:300\n", DC_ZONE_SRV_PRIORITY_RANGE },
+        { "Nexample.com:70000:10:u:E2U+sip:!x!y!:.:300\n", DC_ZONE_NAPTR_ORDER_RANGE },
+        { "Nexample.com:10:70000:u:E2U+sip:!x!y!:.:300\n", DC_ZONE_NAPTR_PREFERENCE_RANGE },
+        { "_h.example.com:256:2:0123:300\n", DC_ZONE_SSHFP_ALGORITHM_RANGE },
+        { "_h.example.com:4:256:0123:300\n", DC_ZONE_SSHFP_FPTYPE_RANGE },
+        { "_h.example.com:4:2:012:300\n", DC_ZONE_SSHFP_FINGERPRINT_HEX },
+        { "+h.example.com:999.1.1.1:300\n", DC_NONE },
+        { "@example.com::mx.example.com:70000:300\n", DC_NONE },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        zone_arena_t arena;
+        int rc = tdns_parse_text(cases[i].line, NULL, &arena);
+        if (rc >= 0 || g_tdns_code != cases[i].code) printf("  line '%s': rc %d, code %d (want %d)\n", cases[i].line, rc, g_tdns_code, cases[i].code);
+        TEST_ASSERT(rc < 0 && g_tdns_code == cases[i].code, "a refused field carries the code of its check");
+        zone_arena_destroy(&arena);
+    }
+    /* an empty ip6 field is no address (docs/karidns.md "TINYDNS ZONE FORMAT"): no AAAA, no error */
+    zone_arena_t arena;
+    TEST_ASSERT(tdns_parse_text("3h.example.com::3600\n", NULL, &arena) == 0 && g_tdns_code == 0, "an empty ip6 field: no record, no error");
+    zone_arena_destroy(&arena);
+}
+
 /* ============================================================================
  * Test 3b: the other fields that djbdns reads loosely (review Z-6): IPv6, location code, time stamp, NAPTR strings, SSHFP fingerprint
  * ============================================================================ */
@@ -296,7 +332,7 @@ static void test_strict_fields(void) {
     fp[160] = '\0';
     char text[512];
     snprintf(text, sizeof(text), "+h.example.com:192.0.2.1:300:400000003B9ACA00:i\n3h6.example.com:20010DB8000000000000000000000001:300::in\n"
-                                 "_s.example.com:1:2:%s:300\n", fp);
+                                 "_s.example.com:1:9:%s:300\n", fp);   /* (fingerprint type 9: any size; 1 and 2 have theirs) */
     TEST_ASSERT(tdns_parse_text(text, NULL, &arena) == 3, "valid strict fields");
     for (size_t i = 0; i < arena.count; i++) {
         dns_record_t *r = &arena.records[i];
@@ -665,7 +701,7 @@ static void test_location_directive_and_records(void) {
         ".example.com:192.168.1.1:a:259200::in\n"
         "&sub.example.com:192.168.1.2:ns1.sub:86400::in\n"
         "Zcustom.example.com:ns1.example.com:admin.example.com:1:7200:3600:1209600:300:600::in\n"
-        ":ssh.example.com:44:\\002\\001\\001\\012\\023\\045:3600::in\n";
+        ":ssh.example.com:44:\\002\\011\\001\\012\\023\\045:3600::in\n";
 
     char *buf = strdup(data);
     zone_arena_t arena;
@@ -1107,6 +1143,7 @@ int main(void) {
     test_txt_127_byte_chunking();
     test_loose_ip4_scan();
     test_strict_fields();
+    test_field_codes();
     test_generic_record_prohibited_types();
     test_zone_filtering_and_parent_child();
     test_config_file_format();

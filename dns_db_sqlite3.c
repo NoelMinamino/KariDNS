@@ -3,10 +3,12 @@
  * "sqlite3" is listed in DB_DRIVERS (-DKARIDNS_DB_SQLITE3).  The interface and its contract are dns_db_driver.h.
  *
  * Opening (design 2.2, 4.17):
- *   - sqlite3_open_v2(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX): never SQLITE_OPEN_URI, so a path is a file
+ *   - sqlite3_open_v2(path, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX): never SQLITE_OPEN_URI, so a path is a file
  *     name byte for byte and '%XX' in it is literal.  A library built with SQLITE_USE_URI=1 would read a name that
- *     starts with "file:" as a URI, so such a name is refused.  READWRITE because a WAL reader must be able to write
- *     the -shm file; PRAGMA query_only=1 makes every statement of this connection read only.
+ *     starts with "file:" as a URI, so such a name is refused.  READONLY: the loader needs no write permission on the
+ *     database file.  A WAL reader still writes the -shm file, but SQLite opens that file read-write on its own
+ *     (O_RDWR, independent of the flag of the main file), so READONLY does not change that; PRAGMA query_only=1 stays as a second guard.
+ *     open_write() uses SQLITE_OPEN_READWRITE.
  *   - busy_timeout 5 s (db_source_t.busy_timeout_ms); SQLITE_BUSY after it is DB_ERR_RETRY.
  *   - journal_mode must already be wal: only WAL lets a reader and the writers (PowerDNS, the operator) run at the same
  *     time, and a snapshot is then a WAL read transaction.  The loader does not change the mode.
@@ -68,7 +70,7 @@ struct db_conn {
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
-    sqlite3_stmt *st_in[7][7];  /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in x size class (2 << i ids), kept */
+    sqlite3_stmt *st_in[10][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views) x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
     db_mgroup_t mg;             /* the manifest row being assembled */
     bool has_domain_views;
@@ -237,7 +239,7 @@ static int sq_open_mode(db_conn_t **out, const db_source_t *src, char *err, size
         snprintf(err, errlen, "sqlite3: out of memory");
         return -1;
     }
-    int rc = sqlite3_open_v2(path, &c->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, NULL);
+    int rc = sqlite3_open_v2(path, &c->db, (write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY) | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
         snprintf(err, errlen, "sqlite3: cannot open the database file: %s%s", c->db ? sqlite3_errmsg(c->db) : "out of memory",
                  rc_is_busy(rc) ? " (retry later)" : "");
@@ -855,6 +857,7 @@ static int sq_scan_records(db_conn_t *c, const int64_t *domain_id, db_record_cb 
     return rec_loop(c, st, cb, ud);
 }
 
+static int apex_loop(db_conn_t *c, sqlite3_stmt *st, db_apex_cb cb, void *ud);
 /* D1a step 6: the enabled SOA and NS records at the apex (the record's name is the domain's name), one zone or all */
 static int sq_scan_apex(db_conn_t *c, const int64_t *domain_id, db_apex_cb cb, void *ud) {
     sqlite3_stmt **slot = domain_id ? &c->st_apex_one : &c->st_apex_all;
@@ -879,6 +882,12 @@ static int sq_scan_apex(db_conn_t *c, const int64_t *domain_id, db_apex_cb cb, v
     sqlite3_stmt *st = *slot;
     rearm(st);
     if (domain_id) bi64(c, st, 1, *domain_id);
+    return apex_loop(c, st, cb, ud);
+}
+
+/* the rows of a bound apex statement to the callback; the statement is reset at the end */
+static int apex_loop(db_conn_t *c, sqlite3_stmt *st, db_apex_cb cb, void *ud) {
+    int ret = 0;
     for (;;) {
         int rc = bstep(c, st);
         if (rc == SQLITE_DONE) break;
@@ -1216,6 +1225,7 @@ static int mg_flush(db_manifest_cb cb, void *ud, db_mgroup_t *g, int64_t *last_i
     return cb(ud, &g->row) != 0 ? DB_STOPPED : 0;
 }
 
+static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err_id, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows);
 static int sq_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows) {
     *last_id = after_id;
     *nrows = 0;
@@ -1238,17 +1248,24 @@ static int sq_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_m
     rearm(st);
     bi64(c, st, 1, after_id);
     bi64(c, st, 2, limit);
+    return mg_rows(c, st, "manifest_page", after_id, cb, ud, last_id, nrows);
+}
+
+/* the rows of a bound manifest statement (one per domain and view, ordered by domain) to cb, one db_manifest_row_t per domain; the statement is reset at the end.  *last_id and
+ * *nrows count the rows delivered; err_id: the id an error of the id column names */
+static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err_id, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows) {
+    int ret = 0;
     db_mgroup_t *g = &c->mg;
     g->open = false;
     for (;;) {
         int rc = bstep(c, st);
         if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_ROW) {
-            ret = sql_fail(c, rc, "manifest_page");
+            ret = sql_fail(c, rc, what);
             break;
         }
         bool bad = false;
-        int64_t id = col_int(c, st, 0, "domains", after_id, "id", &bad);
+        int64_t id = col_int(c, st, 0, "domains", err_id, "id", &bad);
         if (bad) {
             ret = -1;
             break;
@@ -1508,7 +1525,7 @@ static int sq_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
  * has an IN list; its text depends on how many ids there are, so there is one kept statement for each table and size class (2, 4, ... 128 = DB_IN_MAX ids; parsed at
  * the first use of the class); the placeholders a call does not need are bound NULL, which is equal to no id.  Where a one-zone statement is a few microseconds,
  * a fetch of 64 zones asks the database seven times instead of about 450. */
-enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_KINDS };
+enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_KINDS };
 _Static_assert(IN_KINDS == sizeof(((db_conn_t *)0)->st_in) / sizeof(((db_conn_t *)0)->st_in[0]), "st_in has a row for every kind");
 
 static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t n, int *err) {
@@ -1525,21 +1542,37 @@ static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t 
     }
     sqlite3_stmt **slot = &c->st_in[kind][cls];
     if (!*slot) {
-        static const struct { const char *head, *col, *tail; } k_in[IN_KINDS] = {
-            [IN_REC] = { "SELECT domain_id, id, name, type, content, ttl, prio, disabled, ordername FROM records WHERE domain_id IN (", "", ") ORDER BY domain_id, id" },
-            [IN_META] = { "SELECT domain_id, kind, content, id FROM domainmetadata WHERE domain_id IN (", "", ") ORDER BY domain_id, id" },
-            [IN_XT] = { "SELECT r.domain_id, t.record_id, t.location_tag, t.ecs_tag FROM karidns_record_tags t JOIN records r ON r.id = t.record_id "
-                        "WHERE r.domain_id IN (", "", ") ORDER BY r.domain_id, t.record_id" },
-            [IN_XD] = { "SELECT r.domain_id, t.record_id, t.ttd, t.loc, t.countdown FROM karidns_record_tinydns t JOIN records r ON r.id = t.record_id "
-                        "WHERE r.domain_id IN (", "", ") ORDER BY r.domain_id, t.record_id" },
-            [IN_XG] = { "SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs WHERE domain_id IN (", "", ") ORDER BY domain_id, rowid" },
-            [IN_KEY] = { "SELECT DISTINCT domain_id FROM cryptokeys WHERE domain_id IN (", "", ") ORDER BY domain_id" },
-            [IN_DV] = { "SELECT domain_id, view_name FROM karidns_domain_views WHERE domain_id IN (", "", ") ORDER BY domain_id" },
+        /* the id list (?1, ... ?cap) goes between two parts that follow each other; a kind with more than one list repeats the same placeholders */
+        static const struct { const char *part[4]; } k_in[IN_KINDS] = {
+            [IN_REC] = { { "SELECT domain_id, id, name, type, content, ttl, prio, disabled, ordername FROM records WHERE domain_id IN (", ") ORDER BY domain_id, id" } },
+            [IN_META] = { { "SELECT domain_id, kind, content, id FROM domainmetadata WHERE domain_id IN (", ") ORDER BY domain_id, id" } },
+            [IN_XT] = { { "SELECT r.domain_id, t.record_id, t.location_tag, t.ecs_tag FROM karidns_record_tags t JOIN records r ON r.id = t.record_id "
+                          "WHERE r.domain_id IN (", ") ORDER BY r.domain_id, t.record_id" } },
+            [IN_XD] = { { "SELECT r.domain_id, t.record_id, t.ttd, t.loc, t.countdown FROM karidns_record_tinydns t JOIN records r ON r.id = t.record_id "
+                          "WHERE r.domain_id IN (", ") ORDER BY r.domain_id, t.record_id" } },
+            [IN_XG] = { { "SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs WHERE domain_id IN (", ") ORDER BY domain_id, rowid" } },
+            [IN_KEY] = { { "SELECT DISTINCT domain_id FROM cryptokeys WHERE domain_id IN (", ") ORDER BY domain_id" } },
+            [IN_DV] = { { "SELECT domain_id, view_name FROM karidns_domain_views WHERE domain_id IN (", ") ORDER BY domain_id" } },
+            /* scan_apex_in: the statement of scan_apex(one zone) with the list for each of its three parts */
+            [IN_APEX] = { { AX_SOA_NS "AND r.domain_id IN (", ") UNION ALL " AX_GLUE_1 "AND n.domain_id IN (", ") " AX_IN_ZONE "UNION ALL " AX_XADDR "AND n.domain_id IN (",
+                            ") ORDER BY 1, 5" } },
+            /* manifest_in: the join of manifest_page() for the listed domains, with and without karidns_domain_views */
+            [IN_MAN] = { { "SELECT d.id, d.name, d.type, s.generation, s.changed_at, v.view_name FROM domains d LEFT JOIN karidns_zone_state s ON s.domain_id = d.id "
+                           "LEFT JOIN karidns_domain_views v ON v.domain_id = d.id WHERE d.id IN (", ") ORDER BY d.id, v.view_name" } },
+            [IN_MAN_NV] = { { "SELECT d.id, d.name, d.type, s.generation, s.changed_at, NULL FROM domains d LEFT JOIN karidns_zone_state s ON s.domain_id = d.id WHERE d.id IN (",
+                              ") ORDER BY d.id" } },
         };
-        char sql[1600];
-        size_t o = (size_t)snprintf(sql, sizeof(sql), "%s", k_in[kind].head);
-        for (size_t i = 0; i < cap; i++) o += (size_t)snprintf(sql + o, sizeof(sql) - o, "%s?%zu", i ? "," : "", i + 1);
-        snprintf(sql + o, sizeof(sql) - o, "%s", k_in[kind].tail);
+        char sql[4096];
+        size_t o = (size_t)snprintf(sql, sizeof(sql), "%s", k_in[kind].part[0]);
+        for (int p = 1; p < 4 && k_in[kind].part[p] && o < sizeof(sql); p++) {
+            for (size_t i = 0; i < cap && o < sizeof(sql); i++) o += (size_t)snprintf(sql + o, sizeof(sql) - o, "%s?%zu", i ? "," : "", i + 1);
+            if (o < sizeof(sql)) o += (size_t)snprintf(sql + o, sizeof(sql) - o, "%s", k_in[kind].part[p]);
+        }
+        if (o >= sizeof(sql)) {                                    /* (the statements are static and fit; the guard for the day one grows) */
+            set_err(c, "scan_*_in: the statement is too long");
+            *err = -1;
+            return NULL;
+        }
         if ((*err = prep(c, slot, sql)) != 0) return NULL;
     }
     sqlite3_stmt *st = *slot;
@@ -1593,6 +1626,23 @@ static int sq_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
     if (!st || (err = xd_loop(c, st, sink)) != 0) return err;
     st = in_stmt(c, IN_XG, ids, n, &err);
     return st ? xg_loop(c, st, sink) : err;
+}
+
+/* 0.7: scan_apex of several zones in one statement (dns_db_driver.h scan_apex_in) */
+static int sq_scan_apex_in(db_conn_t *c, const int64_t *ids, size_t n, db_apex_cb cb, void *ud) {
+    int err;
+    sqlite3_stmt *st = in_stmt(c, IN_APEX, ids, n, &err);
+    return st ? apex_loop(c, st, cb, ud) : err;
+}
+
+/* 0.7: the manifest rows of the listed domains in one statement (dns_db_driver.h manifest_in) */
+static int sq_manifest_in(db_conn_t *c, const int64_t *ids, size_t n, db_manifest_cb cb, void *ud) {
+    if (!c->has_zone_state) return need_schema3(c, "manifest_in", "karidns_zone_state");
+    int err;
+    sqlite3_stmt *st = in_stmt(c, c->has_domain_views ? IN_MAN : IN_MAN_NV, ids, n, &err);
+    int64_t last = 0;
+    unsigned nrows = 0;
+    return st ? mg_rows(c, st, "manifest_in", 0, cb, ud, &last, &nrows) : err;
 }
 
 /* B9: PRAGMA data_version on the persistent connection (it reports commits of other connections only; the loader never
@@ -2176,6 +2226,7 @@ const db_driver_t db_driver_sqlite3 = {
     .schema_findings = sq_schema_findings,      /* B12 */
     .find_zone = sq_find_zone,                  /* B13 */
     .find_zones_in = sq_find_zones_in,          /* 0.7: the lookup of a name */
+    .find_zones_nocase_in = sq_find_zones_in, .scan_apex_in = sq_scan_apex_in, .manifest_in = sq_manifest_in,      /* 0.7 (find_zones_in compares without regard to case already) */
     .scan_records_in = sq_scan_records_in, .scan_metadata_in = sq_scan_metadata_in, .scan_ext_in = sq_scan_ext_in, .zones_with_keys_in = sq_zones_with_keys_in,      /* B13b; SQLite3 since 0.7: the statements of a fetch of many zones */
     .scan_apex = sq_scan_apex,                  /* D1a step 6 */
     .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer at a start */

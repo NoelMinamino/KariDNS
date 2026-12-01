@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-11-29" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-11-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -448,9 +448,21 @@ tinydns \fBdata\fR files (through a configuration file with \fBfile\-format
 tinydns;\fR): a malformed IPv4 or IPv6 address, location prefix, location code,
 time stamp, NAPTR string or SSHFP fingerprint is a \fBzone.syntax\fR error with
 its line (karidns(8) "TINYDNS ZONE FORMAT"; such lines used to be read loosely,
-as djbdns does, or left out); invalid location prefix lengths (\fB/n\fR above
-32, error), duplicate location codes, malformed IPv6 fields of \fB3\fR/\fB6\fR
-lines, and SRV/NAPTR/SSHFP field ranges of generic lines
+as djbdns does, or left out). The line is refused all the same, but where a zone
+check has a code for the cause, the error carries that code instead of
+\fBzone.syntax\fR: an \fBip6\fR field of a \fB3\fR / \fB6\fR line that is not 32
+hexadecimal digits is \fBzone.tinydns.ipv6\-hex\fR, a \fB%\fR prefix length
+above \fB/32\fR is \fBzone.location.prefix\fR, an SRV port, weight or priority
+or a NAPTR order or preference that is not a number 0-65535 is
+\fBzone.srv.port\-range\fR, \fBzone.srv.weight\-range\fR,
+\fBzone.srv.priority\-range\fR, \fBzone.naptr.order\-range\fR or
+\fBzone.naptr.preference\-range\fR, an SSHFP algorithm or fingerprint type that
+is not a number 0-255 is \fBzone.sshfp.algorithm\-range\fR or
+\fBzone.sshfp.fptype\-range\fR, and an SSHFP fingerprint that is not an even
+number of hexadecimal digits is \fBzone.sshfp.fingerprint\-hex\fR (also in the
+messages of \fBkaridns\-zone import\fR of a tinydns data file). Duplicate
+location codes are a warning, and the records of the lines that are kept get the
+record checks below (SSHFP algorithm and fingerprint, ...).
 .RE
 .IP 2. 4
 \fBZone Integrity & Structural Invariants\fR:
@@ -547,6 +559,20 @@ required, and group TXT records without a member PTR record give warnings
 .IP \(bu 2
 A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS,
 GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
+.IP \(bu 2
+The structure of the RDATA (0.7, errors of the record's line, as the parser
+reports them: the server does not load such a zone; karidns(8) "The structure of
+the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
+(\fBzone.ds.digest\-length\fR), SSHFP fingerprint sizes
+(\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
+(\fBzone.caa.tag\-syntax\fR), ZONEMD digest sizes
+(\fBzone.zonemd.digest\-length\fR), TLSA / SMIMEA data of matching type 1 and 2
+(\fBzone.tlsa.data\-length\fR), the SVCB / HTTPS SvcParams
+(\fBzone.svcb.params\fR); a text form with another number of strings (HINFO two,
+X25 one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as
+in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
+by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
+SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
 .IP \(bu 2
 LP (0.7, warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself,
 in the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
@@ -692,9 +718,10 @@ The first \fB[INFO]\fR line of each database names the rights used. When the
 database file or the \fBconninfo\-file\fR cannot be used with them, the message
 names the file and the missing permission (\fBis not readable by the user ...:
 it needs read permission\fR, \fBhas no search (x) permission on the
-directory ...\fR, SQLite3: \fBis not writable by the user ...\fR because even a
-reader of a WAL database writes the \fB\-shm\fR file, and its directory or the
-\fB\-wal\fR / \fB\-shm\fR files must be writable), and no zone is read.
+directory ...\fR, SQLite3: the directory of the file, or both \fB\-wal\fR and
+\fB\-shm\fR, must be writable by the user, because even a reader of a WAL
+database writes the \fB\-shm\fR file; the database file itself is opened read
+only and needs no write permission), and no zone is read.
 .PP
 Every database gets a line \fB[RESULT] Database ...: N zone(s) read, E error(s),
 W warning(s)\fR followed by \fB[OK]\fR or \fB[FAIL]\fR, then one summary line. A
@@ -2045,7 +2072,8 @@ TTLs
 \fBzone.location.prefix\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a tinydns location prefix longer than /32
+\fIMeaning:\fR a tinydns location prefix longer than /32 (the parser refuses the
+% line)
 .TP 8
 \fBzone.location.duplicate\fR
 \fISeverity:\fR warning
@@ -2065,7 +2093,8 @@ TTLs
 \fBzone.tinydns.ipv6\-hex\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a tinydns line needs a 32-character hexadecimal IPv6 address
+\fIMeaning:\fR the ip6 field of a tinydns 3 or 6 line is not 32 hexadecimal
+digits (the parser refuses the line)
 .TP 8
 \fBzone.tinydns.ip6int\fR
 \fISeverity:\fR info
@@ -2272,6 +2301,18 @@ its fingerprint type
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR a DSYNC record names an unknown RR type
+.TP 8
+\fBzone.svcb.params\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the SvcParams of an SVCB or HTTPS record break RFC 9460 (order,
+mandatory, a value of a known key)
+.TP 8
+\fBzone.tlsa.data\-length\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the data of a TLSA or SMIMEA record does not have the size of its
+matching type (RFC 6698 section 2.1.3)
 .TP 8
 \fBzone.lp.fqdn\-owner\fR
 \fISeverity:\fR warning

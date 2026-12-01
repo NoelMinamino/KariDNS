@@ -632,6 +632,16 @@ static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_le
     uint32_t ttl = ((uint32_t)packet[*offset + 4] << 24) | ((uint32_t)packet[*offset + 5] << 16) | ((uint32_t)packet[*offset + 6] << 8) | packet[*offset + 7];
     uint16_t rdlen = (packet[*offset + 8] << 8) | packet[*offset + 9]; *offset += 10;
     if (*offset + rdlen > packet_len) { syslog(LOG_ERR, "RR from wire: rdlen %u goes out of bounds (len=%zu)", rdlen, packet_len); return -1; }
+    {   /* The structure of the RDATA of a known type (dns_rdata_structure_check(): the fixed sizes, the digest and hash sizes
+         * of the known DS / SSHFP / TLSA / ZONEMD types, the CAA tag, the <character-string> counts, ...): RDATA that is not
+         * that type's RDATA, written as "\#", is text the zone parser refuses (RFC 3597 5, dns_generic_rdata_check()), and
+         * BIND refuses it on the wire as well (FORMERR).  Class 65302 records have their own type codes (65xxx). */
+        const char *sw = NULL;
+        if (dns_rdata_structure_check(type, &packet[*offset], rdlen, &sw) != DNS_RDF_OK) {
+            syslog(LOG_ERR, "RR from wire: type %u, %u octets: %s", (unsigned)type, rdlen, sw);
+            return -1;
+        }
+    }
 
     *type_out = type; rec->type_code = type;
     rec->class_str = (class_val == DNS_CLASS_KARIDNS_EXT) ? "KARIDNS" : (char *)dns_class_literal(class_val);
@@ -820,15 +830,33 @@ static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_le
         char *ip6_buf = arena_alloc(arena, INET6_ADDRSTRLEN); if (!ip6_buf) return -1;
         inet_ntop(AF_INET6, &packet[*offset], ip6_buf, INET6_ADDRSTRLEN);
         rec->rdata[0] = ip6_buf; rec->rdata_count = 1;
-    } else {
-        /* A fixed-size type kept as octets (NID, L32, L64, EUI48, EUI64; dns_rdata_fixed_len()) must have its size, as A and
-         * AAAA above: RDATA of another length is not that type's RDATA, and written as "\#" it is text the zone parser
-         * refuses (RFC 3597 5, dns_generic_rdata_check()).  Class 65302 records have their own type codes (65xxx). */
-        size_t fixed = dns_rdata_fixed_len(type);
-        if (fixed && rdlen != fixed) {
-            syslog(LOG_ERR, "RR from wire: type %u rdlen %u, the type has %zu octets", (unsigned)type, rdlen, fixed);
+    } else if (type == 24 || type == 30) {
+        /* SIG (RFC 2535 4.1: 18 octets, the Signer's Name, the signature) and NXT (RFC 2535 5.2: the Next Domain Name, the type bit
+         * map).  RFC 3597 4: a receiver SHOULD decompress the names in the RDATA of these types.  The RDATA is kept as octets with
+         * the name written out in full (case kept), so that it can be served, transferred and written as "\#" without the
+         * message it pointed into. */
+        size_t skip = type == 24 ? 18 : 0;
+        if (rdlen < skip + 1) { syslog(LOG_ERR, "RR from wire: %s RDATA is shorter than its fixed fields", type == 24 ? "SIG" : "NXT"); return -1; }
+        char nm[DNS_NAME_TEXT_SIZE];
+        size_t nend = 0;
+        if (expand_wire_name_to_buffer(packet, packet_len, *offset + skip, &nend, nm, sizeof(nm)) < 0 || nend > *offset + rdlen) {
+            syslog(LOG_ERR, "RR from wire: the name in the %s RDATA does not end inside it", type == 24 ? "SIG" : "NXT");
             return -1;
         }
+        uint8_t wn[256];
+        long wl = write_uncompressed_name(wn, 0, sizeof(wn), nm);
+        size_t rest = *offset + rdlen - nend;
+        if (wl <= 0 || skip + (size_t)wl + rest > 65535) return -1;
+        size_t nl = skip + (size_t)wl + rest;
+        uint8_t *blob = (uint8_t *)arena_alloc(arena, nl);
+        if (!blob) return -1;
+        memcpy(blob, &packet[*offset], skip);
+        memcpy(blob + skip, wn, (size_t)wl);
+        if (rest) memcpy(blob + skip + (size_t)wl, &packet[nend], rest);
+        rec->generic_data = blob;
+        rec->generic_len = (uint16_t)nl;
+        rec->rdata_count = 0;
+    } else {
         uint8_t *blob = NULL;
         if (rdlen > 0) {
             blob = (uint8_t *)arena_alloc(arena, rdlen);
@@ -844,9 +872,12 @@ static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_le
         int rc = decode_dnssec_rdata(&packet[*offset], rdlen, arena, rec);
         if (rc == -2) return -1;
         if (rc != 0) {
+            /* RDATA of RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDNSKEY or DS that does not have the RFC 4034 / RFC 5155
+             * layout (fixed fields, Hash Length, type bit maps): refused, as BIND does (it was kept as opaque octets, and
+             * its "\#" text was then refused by the zone parser) */
             rec->rdata_count = 0;
-            syslog(LOG_WARNING, "RR from wire: %s %s: malformed RDATA (%u octets); kept as opaque data, not used for DNSSEC",
-                   rec->name, rec->type ? rec->type : "?", rdlen);
+            syslog(LOG_ERR, "RR from wire: %s %s: malformed RDATA (%u octets)", rec->name, rec->type ? rec->type : "?", rdlen);
+            return -1;
         }
     }
     dns_record_preparse_cache(arena, rec);
@@ -884,6 +915,291 @@ size_t dns_rdata_fixed_len(uint16_t type) {
     }
 }
 
+/* the number of <character-string>s (RFC 1035 3.3) that fill rd[0..len) exactly, or -1 */
+static int rdata_char_strings(const uint8_t *rd, size_t len) {
+    int n = 0;
+    for (size_t p = 0; p < len; n++) {
+        size_t l = rd[p++];
+        if (len - p < l) return -1;
+        p += l;
+    }
+    return n;
+}
+
+/* an uncompressed domain name at rd[*p] that ends inside the RDATA (RFC 3597 4) */
+static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
+    for (;;) {
+        if (*p >= len) return "domain name in RDATA is not terminated";
+        uint8_t l = rd[(*p)++];
+        if (l == 0) return NULL;
+        if (l > 63) return "domain name in RDATA is compressed or has an extended label (RFC 3597 4)";
+        if (len - *p < l) return "domain name in RDATA runs past the end of the RDATA";
+        *p += l;
+    }
+}
+
+/* The SvcParams of SVCB / HTTPS (RFC 9460 2.2): key 2, length 2, value, filling the RDATA; keys in strictly increasing order (so
+ * none twice).  The values of the keys with a defined format: mandatory (8: two-octet keys in increasing order, at least one, not
+ * key 0, each present in the RR), alpn (7.1.1: one or more non-empty alpn-ids filling the value), no-default-alpn (7.1.1: empty,
+ * and alpn present), port (7.2: 2 octets), ipv4hint / ipv6hint (7.3: a non-empty list of 4 / 16 octet addresses), ohttp
+ * (RFC 9540 4: empty).  ech (5), dohpath (7, RFC 9461) and unknown keys are opaque. */
+static const char *svcb_params_check(const uint8_t *s, size_t len) {
+    long prev = -1;
+    bool have_alpn = false, have_nda = false;
+    size_t mand_off = 0, mand_len = 0;
+    bool have_mand = false;
+    for (size_t p = 0; p < len;) {
+        if (len - p < 4) return "SvcParam is cut short (RFC 9460 2.2)";
+        unsigned key = (unsigned)((s[p] << 8) | s[p + 1]);
+        size_t vl = (size_t)((s[p + 2] << 8) | s[p + 3]);
+        p += 4;
+        if (len - p < vl) return "SvcParam value runs past the end of the RDATA (RFC 9460 2.2)";
+        if ((long)key <= prev) return "SvcParamKeys are not in strictly increasing order (RFC 9460 2.2)";
+        prev = (long)key;
+        const uint8_t *v = s + p;
+        switch (key) {
+        case 0:
+            if (vl == 0 || vl % 2) return "mandatory value is not a non-empty list of keys (RFC 9460 8)";
+            for (size_t i = 0; i < vl; i += 2) {
+                unsigned k = (unsigned)((v[i] << 8) | v[i + 1]);
+                if (k == 0) return "mandatory lists the key mandatory (RFC 9460 8: MUST NOT)";
+                if (i && k <= (unsigned)((v[i - 2] << 8) | v[i - 1])) return "mandatory keys are not in strictly increasing order (RFC 9460 8)";
+            }
+            have_mand = true; mand_off = p; mand_len = vl;
+            break;
+        case 1:
+            if (vl == 0) return "alpn value is empty (RFC 9460 7.1.1)";
+            for (size_t i = 0; i < vl;) {
+                size_t l = v[i++];
+                if (l == 0 || vl - i < l) return "alpn value is not a list of non-empty alpn-ids (RFC 9460 7.1.1)";
+                i += l;
+            }
+            have_alpn = true;
+            break;
+        case 2:
+            if (vl != 0) return "no-default-alpn value is not empty (RFC 9460 7.1.1)";
+            have_nda = true;
+            break;
+        case 3:
+            if (vl != 2) return "port value is not 2 octets (RFC 9460 7.2)";
+            break;
+        case 4:
+            if (vl == 0 || vl % 4) return "ipv4hint value is not a list of IPv4 addresses (RFC 9460 7.3)";
+            break;
+        case 6:
+            if (vl == 0 || vl % 16) return "ipv6hint value is not a list of IPv6 addresses (RFC 9460 7.3)";
+            break;
+        case 8:
+            if (vl != 0) return "ohttp value is not empty (RFC 9540 4)";
+            break;
+        default:
+            break;
+        }
+        p += vl;
+    }
+    if (have_nda && !have_alpn) return "no-default-alpn without alpn (RFC 9460 7.1.1)";
+    if (have_mand) {
+        /* every key that mandatory lists is in the RR (RFC 9460 8) */
+        for (size_t i = 0; i < mand_len; i += 2) {
+            unsigned k = (unsigned)((s[mand_off + i] << 8) | s[mand_off + i + 1]);
+            bool found = false;
+            for (size_t p = 0; p + 4 <= len && !found;) {
+                unsigned key = (unsigned)((s[p] << 8) | s[p + 1]);
+                size_t vl = (size_t)((s[p + 2] << 8) | s[p + 3]);
+                if (key == k) found = true;
+                p += 4 + vl;
+            }
+            if (!found) return "mandatory lists a key that the RR does not have (RFC 9460 8)";
+        }
+    }
+    return NULL;
+}
+
+dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why) {
+    const char *w = NULL;
+    dns_rdata_fault_t f = DNS_RDF_OTHER;
+    size_t fixed = dns_rdata_fixed_len(type);
+    if (fixed) {
+        if (len != fixed) { w = "RDATA has the wrong length for this fixed-size record type"; f = DNS_RDF_FIXED_SIZE; }
+        goto out;
+    }
+    switch (type) {
+    case 13: {   /* HINFO: CPU and OS, two <character-string>s (RFC 1035 3.3.2) */
+        if (rdata_char_strings(rd, len) != 2) { w = "HINFO RDATA must be exactly two <character-string>s (RFC 1035 3.3.2)"; f = DNS_RDF_HINFO; }
+        break;
+    }
+    case 19:     /* X25: one <character-string>, the PSDN address (RFC 1183 3.1) */
+        if (rdata_char_strings(rd, len) != 1) w = "X25 RDATA must be one <character-string> (RFC 1183 3.1)";
+        break;
+    case 20: {   /* ISDN: the ISDN address and an optional subaddress (RFC 1183 3.2) */
+        int n = rdata_char_strings(rd, len);
+        if (n != 1 && n != 2) w = "ISDN RDATA must be one or two <character-string>s (RFC 1183 3.2)";
+        break;
+    }
+    case 27:     /* GPOS: longitude, latitude, altitude (RFC 1712 3) */
+        if (rdata_char_strings(rd, len) != 3) w = "GPOS RDATA must be three <character-string>s (RFC 1712 3)";
+        break;
+    case 16: case 56: case 99: case 258: case 261: case 262:
+        /* TXT and the TXT-like types (NINFO, SPF, AVC, RESINFO, WALLET): one or more <character-string>s that fill the RDATA
+         * (RFC 1035 3.3.14; RFC 7208 3, RFC 9606 4; BIND generic_fromwire_txt()) */
+        if (len == 0) w = "RDATA must hold at least one <character-string> (RFC 1035 3.3.14)";
+        else if (rdata_char_strings(rd, len) < 0) w = "<character-string> runs past the end of the RDATA (RFC 1035 3.3.14)";
+        break;
+    case 11:     /* WKS: a 32-bit address, an 8-bit protocol, a bit map (RFC 1035 3.4.2) */
+        if (len < 5) w = "WKS RDATA is shorter than an address and a protocol (RFC 1035 3.4.2)";
+        break;
+    case 29:     /* LOC: version 0 has 16 octets (RFC 1876 2); another version is not defined, its RDATA is taken as it is */
+        if (len < 1) w = "LOC RDATA is empty (RFC 1876 2)";
+        else if (rd[0] == 0 && len != 16) w = "LOC version 0 RDATA must be 16 octets (RFC 1876 2)";
+        break;
+    case 25:     /* KEY: flags 2, protocol 1, algorithm 1, then the key (RFC 2535 3.1, RFC 3445) */
+        if (len < 4) w = "KEY RDATA is shorter than its flags, protocol and algorithm (RFC 2535 3.1)";
+        break;
+    case 46: {   /* RRSIG: 18 octets of fixed fields, the Signer's Name (MUST NOT be compressed, RFC 4034 3.1.7), the signature */
+        if (len < 18) { w = "RRSIG RDATA is shorter than its fixed fields (RFC 4034 3.1)"; break; }
+        size_t p = 18;
+        w = rdata_plain_name(rd, len, &p);
+        break;
+    }
+    case 47: {   /* NSEC: the Next Domain Name (MUST NOT be compressed, RFC 4034 4.1.1) and the type bit maps */
+        size_t p = 0;
+        w = rdata_plain_name(rd, len, &p);
+        break;
+    }
+    case 43: case 59: case 32768: case 32769: {
+        /* DS, CDS (RFC 7344 3.1), TA, DLV (RFC 4431 2): key tag 2, algorithm 1, digest type 1, the digest (RFC 4034 5.1).
+         * The digest of a known type has its size: SHA-1 20 (RFC 4034 5.1.4), SHA-256 32 (RFC 4509 2), SHA-384 48
+         * (RFC 6605 5); another digest type (GOST, RFC 5933, and unassigned ones) takes any non-empty digest, as BIND 9.20
+         * generic_fromwire_ds() */
+        if (len < 5) { w = "DS RDATA is shorter than its fixed fields and one octet of digest (RFC 4034 5.1)"; f = DNS_RDF_DS_DIGEST; break; }
+        size_t want = rd[3] == 1 ? 20 : rd[3] == 2 ? 32 : rd[3] == 4 ? 48 : 0;
+        if (want && len - 4 != want) { w = "DS digest does not have the size of its digest type (RFC 4034 5.1.4, RFC 4509 2, RFC 6605 5)"; f = DNS_RDF_DS_DIGEST; }
+        break;
+    }
+    case 44: {   /* SSHFP: algorithm 1, fingerprint type 1, the fingerprint: SHA-1 20 octets (RFC 4255 3.1.3), SHA-256 32 (RFC 6594 5) */
+        if (len < 2) { w = "SSHFP RDATA is shorter than its algorithm and fingerprint type (RFC 4255 3.1)"; f = DNS_RDF_SSHFP_FP; break; }
+        size_t want = rd[1] == 1 ? 20 : rd[1] == 2 ? 32 : 0;
+        if (want && len - 2 != want) { w = "SSHFP fingerprint does not have the size of its type (RFC 4255 3.1.3, RFC 6594 5)"; f = DNS_RDF_SSHFP_FP; }
+        break;
+    }
+    case 52: case 53: {
+        /* TLSA, SMIMEA (RFC 8162 2): usage, selector, matching type, then the data (RFC 6698 2.1): matching type 1 is a
+         * SHA-256 hash, 32 octets, 2 a SHA-512 hash, 64 (RFC 6698 2.1.3); 0 and others any non-empty data (BIND
+         * generic_fromwire_tlsa() takes 4 octets at least and checks no hash size) */
+        if (len < 4) { w = "TLSA RDATA is shorter than its three fields and one octet of data (RFC 6698 2.1)"; f = DNS_RDF_TLSA_DATA; break; }
+        size_t want = rd[2] == 1 ? 32 : rd[2] == 2 ? 64 : 0;
+        if (want && len - 3 != want) { w = "TLSA data does not have the size of its matching type (RFC 6698 2.1.3)"; f = DNS_RDF_TLSA_DATA; }
+        break;
+    }
+    case 257: {  /* CAA: flags 1, tag length 1, the tag (at least 1 octet, letters and digits), the value (RFC 8659 4.1) */
+        f = DNS_RDF_CAA_TAG;
+        if (len < 2 || rd[1] == 0) { w = "CAA tag is empty (RFC 8659 4.1: the tag length MUST be at least 1)"; break; }
+        if ((size_t)rd[1] > len - 2) { w = "CAA tag runs past the end of the RDATA (RFC 8659 4.1)"; break; }
+        for (size_t i = 0; i < rd[1]; i++) {
+            uint8_t c = rd[2 + i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+                w = "CAA tag has a character other than a letter or a digit (RFC 8659 4.1)";
+                break;
+            }
+        }
+        break;
+    }
+    case 37:     /* CERT: type 2, key tag 2, algorithm 1, then the certificate (RFC 4398 2) */
+        if (len < 5) w = "CERT RDATA is shorter than its fixed fields (RFC 4398 2)";
+        break;
+    case 256:    /* URI: priority 2, weight 2, the target (RFC 7553 4.5) */
+        if (len < 4) w = "URI RDATA is shorter than its priority and weight (RFC 7553 4.5)";
+        break;
+    case 62:     /* CSYNC: SOA serial 4, flags 2, the type bit map (RFC 7477 2.1.1) */
+        if (len < 6) w = "CSYNC RDATA is shorter than its serial and flags (RFC 7477 2.1.1)";
+        break;
+    case 63: {   /* ZONEMD: serial 4, scheme 1, hash algorithm 1, the digest: at least 12 octets (RFC 8976 2.2.4); SHA384 48,
+                  * SHA512 64 (RFC 8976 2.2.3) */
+        if (len < 6 + 12) { w = "ZONEMD digest is shorter than 12 octets (RFC 8976 2.2.4)"; f = DNS_RDF_ZONEMD_DIGEST; break; }
+        size_t want = rd[4] != 1 ? 0 : rd[5] == 1 ? 48 : rd[5] == 2 ? 64 : 0;   /* (sizes of the SIMPLE scheme: RFC 8976 A.3 has scheme 241 with SHA384 and 20 octets) */
+        if (want && len - 6 != want) { w = "ZONEMD digest does not have the size of its hash algorithm (RFC 8976 2.2.3)"; f = DNS_RDF_ZONEMD_DIGEST; }
+        break;
+    }
+    case 42: {   /* APL: items of ADDRESSFAMILY 2, PREFIX 1, N + AFDLENGTH 1, AFDPART (RFC 3123 4).  Family 1: PREFIX 0-32, AFDPART 0-4
+                  * octets; family 2: PREFIX 0-128, 0-16 octets; "MUST NOT include trailing zero octets in the AFDPART" (4.1, 4.2).
+                  * Another family: its AFDPART is taken as it is (RFC 3123 7 leaves it to the application) */
+        for (size_t p = 0; p < len && !w;) {
+            if (len - p < 4) { w = "APL item is shorter than its fixed fields (RFC 3123 4)"; break; }
+            uint16_t fam = (uint16_t)((rd[p] << 8) | rd[p + 1]);
+            uint8_t prefix = rd[p + 2];
+            size_t afd = rd[p + 3] & 0x7F;
+            p += 4;
+            if (len - p < afd) { w = "APL AFDPART runs past the end of the RDATA (RFC 3123 4)"; break; }
+            if ((fam == 1 && (prefix > 32 || afd > 4)) || (fam == 2 && (prefix > 128 || afd > 16)))
+                w = "APL prefix or AFDLENGTH out of range for the address family (RFC 3123 4.1, 4.2)";
+            else if ((fam == 1 || fam == 2) && afd > 0 && rd[p + afd - 1] == 0)
+                w = "APL AFDPART ends in a zero octet (RFC 3123 4.1, 4.2: MUST NOT)";
+            p += afd;
+        }
+        break;
+    }
+    case 45: {   /* IPSECKEY: precedence 1, gateway type 1, algorithm 1, the gateway (type 0 none, 1 IPv4, 2 IPv6, 3 an uncompressed
+                  * name: RFC 4025 2.3, 2.5), the public key.  Another gateway type has a gateway of unknown size: taken as it is */
+        if (len < 3) { w = "IPSECKEY RDATA is shorter than its fixed fields (RFC 4025 2)"; break; }
+        size_t p = 3;
+        if (rd[1] == 1 && len < 3 + 4) w = "IPSECKEY IPv4 gateway is cut short (RFC 4025 2.5)";
+        else if (rd[1] == 2 && len < 3 + 16) w = "IPSECKEY IPv6 gateway is cut short (RFC 4025 2.5)";
+        else if (rd[1] == 3) w = rdata_plain_name(rd, len, &p);
+        break;
+    }
+    case 55: {   /* HIP: HIT length 1, PK algorithm 1, PK length 2, the HIT, the public key (both REQUIRED, RFC 8005 5), then rendezvous
+                  * servers: uncompressed names ("MUST NOT be compressed", 5.6) that fill the RDATA */
+        if (len < 4) { w = "HIP RDATA is shorter than its fixed fields (RFC 8005 5)"; break; }
+        size_t hit = rd[0], pk = (size_t)((rd[2] << 8) | rd[3]);
+        if (hit == 0 || pk == 0) { w = "HIP HIT or public key is empty (RFC 8005 5: REQUIRED)"; break; }
+        if (len - 4 < hit + pk) { w = "HIP HIT or public key runs past the end of the RDATA (RFC 8005 5)"; break; }
+        for (size_t p = 4 + hit + pk; p < len && !w;) w = rdata_plain_name(rd, len, &p);
+        break;
+    }
+    case 58: {   /* TALINK: two uncompressed names, the previous and the next (draft-ietf-dnsop-dnssec-trust-history-02 3, expired) */
+        size_t p = 0;
+        w = rdata_plain_name(rd, len, &p);
+        if (!w) w = rdata_plain_name(rd, len, &p);
+        if (!w && p != len) w = "TALINK RDATA has octets after its two names";
+        break;
+    }
+    case 64: case 65: {   /* SVCB, HTTPS (RFC 9460 2.2) */
+        size_t p = 2;
+        if (len < 3) { w = "SVCB RDATA is shorter than its priority and target (RFC 9460 2.2)"; break; }
+        w = rdata_plain_name(rd, len, &p);
+        if (!w) w = svcb_params_check(rd + p, len - p);
+        if (w) f = DNS_RDF_SVCB_PARAMS;
+        break;
+    }
+    case 66: {   /* DSYNC: RRtype 2, scheme 1, port 2, the target, an uncompressed name (RFC 9859 2.1) */
+        if (len < 6) { w = "DSYNC RDATA is shorter than its fixed fields (RFC 9859 2.1)"; break; }
+        size_t p = 5;
+        w = rdata_plain_name(rd, len, &p);
+        if (!w && p != len) w = "DSYNC RDATA has octets after its target (RFC 9859 2.1)";
+        break;
+    }
+    case 260: {  /* AMTRELAY: precedence 1, D + type 1, the relay (type 0 none, 1 IPv4 4, 2 IPv6 16, 3 an uncompressed name: RFC 8777
+                  * 4.2.3, 4.2.4).  Another type is taken as it is (receivers SHOULD NOT use it, 4.2.3) */
+        if (len < 2) { w = "AMTRELAY RDATA is shorter than its fixed fields (RFC 8777 4.2)"; break; }
+        unsigned t = rd[1] & 0x7F;
+        size_t p = 2;
+        if (t == 0 && len != 2) w = "AMTRELAY of type 0 has a relay (RFC 8777 4.2.4)";
+        else if (t == 1 && len != 2 + 4) w = "AMTRELAY IPv4 relay is not 4 octets (RFC 8777 4.2.4)";
+        else if (t == 2 && len != 2 + 16) w = "AMTRELAY IPv6 relay is not 16 octets (RFC 8777 4.2.4)";
+        else if (t == 3) {
+            w = rdata_plain_name(rd, len, &p);
+            if (!w && p != len) w = "AMTRELAY RDATA has octets after its relay name (RFC 8777 4.2.4)";
+        }
+        break;
+    }
+    default:
+        break;
+    }
+out:
+    if (why) *why = w;
+    return w ? f : DNS_RDF_OK;
+}
+
 /* D15-2.  RFC 3597 §5: "\# <length> <hex>" is only another way to write the RDATA, and a known type written that way is processed as the known type afterwards (RFC 3597 5; the RFC does not say
  * "invalid RDATA is an error" outright, but type-specific processing needs valid RDATA), so the RDATA of a type the server
  * knows must be valid for that type.  The test is the decoder a secondary applies to the same bytes
@@ -895,31 +1211,15 @@ size_t dns_rdata_fixed_len(uint16_t type) {
 const char *dns_generic_rdata_check(uint16_t type, const uint8_t *rd, size_t len) {
     if (len > 65535) return "RDATA is longer than 65535 octets";
     /* The decoder below refuses these too (parse_resource_record()); tested first for the clearer reason. */
-    size_t fixed = dns_rdata_fixed_len(type);
-    if (fixed && len != fixed) return "RDATA has the wrong length for this fixed-size record type";
+    const char *sw = NULL;
+    if (dns_rdata_structure_check(type, rd, len, &sw) != DNS_RDF_OK) return sw;
     const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(type);
     if (lay) {
         size_t p = lay->skip;
         if (p > len) return "RDATA is shorter than the fixed part of this type";
         for (unsigned n = 0; n < lay->nnames; n++) {
-            for (;;) {
-                if (p >= len) return "domain name in RDATA is not terminated";
-                uint8_t l = rd[p++];
-                if (l == 0) break;
-                if (l > 63) return "domain name in RDATA is compressed or has an extended label (RFC 3597 4)";
-                if (len - p < l) return "domain name in RDATA runs past the end of the RDATA";
-                p += l;
-            }
-        }
-    }
-    if (type == 56 || type == 99 || type == 258 || type == 261 || type == 262) {
-        /* TXT-like (NINFO, SPF, AVC, RESINFO, WALLET): BIND generic_fromwire_txt() takes one or more <character-string>s
-         * that fill the RDATA exactly (TXT, 16, gets the same test from the decoder below) */
-        if (len == 0) return "RDATA must hold at least one <character-string> (RFC 1035 3.3.14)";
-        for (size_t p = 0; p < len;) {
-            size_t l = rd[p++];
-            if (len - p < l) return "<character-string> runs past the end of the RDATA (RFC 1035 3.3.14)";
-            p += l;
+            const char *nw = rdata_plain_name(rd, len, &p);
+            if (nw) return nw;
         }
     }
     uint8_t *pkt = malloc(11 + len);
@@ -4740,9 +5040,10 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         } else {
             return 1; // FORMERR
         }
-        /* RDATA of a fixed-size type (A, AAAA, NID, L32, L64, EUI48, EUI64) with another length is not that type's RDATA:
-         * FORMERR here, before anything changes (the decoder below refuses it too, parse_resource_record()) */
-        if (class_val != 255 && dns_rdata_fixed_len(type) && rdlen != dns_rdata_fixed_len(type)) return 1;
+        /* RDATA that does not have the structure of its type (dns_rdata_structure_check(): a fixed-size type of another
+         * length, a DS digest of the wrong size, a CAA tag that is no tag, ...) is not that type's RDATA: FORMERR here, before
+         * anything changes (the decoder below refuses it too, parse_resource_record()) */
+        if (class_val != 255 && dns_rdata_structure_check(type, req + offset - rdlen, rdlen, NULL) != DNS_RDF_OK) return 1;
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {
             if (class_val == 255 && type == 255) {

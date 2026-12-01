@@ -267,6 +267,12 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
             syslog(LOG_ERR, "[Image] freeze: %s", why);
             return NULL;
         }
+        /* the structure of the RDATA of text records (a zone file, a database row, an UPDATE that was thawed): the rule the
+         * octets of "\#", a tinydns ':' line and the wire were held to (dns_rdata_structure_check(); BIND refuses such a zone) */
+        if (validate_zone_rdata(a, &pe, why, sizeof(why)) != 0) {
+            syslog(LOG_ERR, "[Image] freeze: %s", why);
+            return NULL;
+        }
     }
 
     zone_image_t *img = NULL;
@@ -1655,6 +1661,11 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
              * parser, tinydns ':', parse_resource_record()); an image that has one (a hostile loader stream) is refused. */
             const size_t fixed = dns_rdata_fixed_len(r->type);
             if (fixed && r->rdata_len != fixed) BAD("RR %u (type %u): RDATA of %u octets, the type has %zu", k, r->type, r->rdata_len, fixed);
+            {   /* the rest of the structure rules every builder applies (dns_rdata_structure_check(): DS digest sizes, CAA tags, ...) */
+                const char *sw = NULL;
+                if (dns_rdata_structure_check(r->type, r->rdata_len ? vs.s + r->rdata_off : (const uint8_t *)"", r->rdata_len, &sw) != DNS_RDF_OK)
+                    BAD("RR %u (type %u): %s", k, r->type, sw);
+            }
             if (r->type == 2) has_ns = true;
             else if (r->type == 39) has_dname = true;
             else if (r->type == 47) has_nsec = true;

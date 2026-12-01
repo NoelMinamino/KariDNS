@@ -30,6 +30,8 @@ typedef struct {
     int is_noop;
     int child_only;   /* ":child": count only in forked children, not the first process */
     int delay_ms;     /* "delay=MS": sleep that long on the Nth call, then let the call through */
+    char touch[32];   /* "touch=NAME": on the Nth call create NAME in the directory of KARI_FI_LOG (an ordering signal for another process) */
+    char waitfor[32]; /* "waitfor=NAME": before the Nth call wait (20 s at most) until NAME exists there */
     int call_count;
 } fi_spec_item_t;
 
@@ -38,6 +40,7 @@ static fi_spec_item_t g_specs[MAX_PRELOAD_SPECS];
 static int g_num_specs = 0;
 static char g_fi_log_path[512];
 static int g_fi_log_fd = -1;
+static int g_fi_dir_fd = -1;   /* the directory of KARI_FI_LOG, kept open: touch= and waitfor= also work in a Capsicum sandbox */
 static pid_t g_fi_root_pid = 0;
 
 static int parse_errno_str(const char *s) {
@@ -81,6 +84,18 @@ static void init_preload_hooks(void) {
             int hi = fcntl(fd, F_DUPFD_CLOEXEC, 900);
             if (hi >= 0) { close(fd); fd = hi; }
             g_fi_log_fd = fd;
+        }
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", logp);
+        char *sl = strrchr(dir, '/');
+        if (sl) {
+            *(sl == dir ? sl + 1 : sl) = '\0';
+            int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                int hi = fcntl(dfd, F_DUPFD_CLOEXEC, 900);
+                if (hi >= 0) { close(dfd); dfd = hi; }
+                g_fi_dir_fd = dfd;
+            }
         }
     }
 
@@ -126,6 +141,18 @@ static void init_preload_hooks(void) {
             if (delay_sub) {
                 it->delay_ms = atoi(delay_sub + 6);
             }
+            char *touch_sub = strstr(rest, "touch=");
+            if (touch_sub) {
+                snprintf(it->touch, sizeof(it->touch), "%s", touch_sub + 6);
+                char *e = strchr(it->touch, ':');
+                if (e) *e = '\0';
+            }
+            char *wait_sub = strstr(rest, "waitfor=");
+            if (wait_sub) {
+                snprintf(it->waitfor, sizeof(it->waitfor), "%s", wait_sub + 8);
+                char *e = strchr(it->waitfor, ':');
+                if (e) *e = '\0';
+            }
             char *nth_sub = strstr(rest, "nth=");
             if (nth_sub) {
                 it->nth = atoi(nth_sub + 4);
@@ -162,6 +189,14 @@ static bool check_and_trigger_fi(const char *name, int *out_errno, int *out_noop
             /* hooks run on many threads: count atomically */
             int c = __atomic_add_fetch(&g_specs[i].call_count, 1, __ATOMIC_SEQ_CST);
             if (c == g_specs[i].nth) {
+                if (g_specs[i].waitfor[0] && g_fi_dir_fd >= 0) {
+                    struct stat st;
+                    for (int w = 0; w < 2000 && fstatat(g_fi_dir_fd, g_specs[i].waitfor, &st, 0) != 0; w++) usleep(10000);
+                }
+                if (g_specs[i].touch[0] && g_fi_dir_fd >= 0) {
+                    int tfd = openat(g_fi_dir_fd, g_specs[i].touch, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+                    if (tfd >= 0) close(tfd);
+                }
                 if (g_specs[i].delay_ms > 0) {
                     log_fired(name, c);
                     usleep((useconds_t)g_specs[i].delay_ms * 1000);

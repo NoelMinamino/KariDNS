@@ -124,13 +124,21 @@ static void roundtrip(const zone_arena_t *a, dzt_format_t fmt, bool tinydns) {
     free(out.p);
 }
 
+/* a zone the server publishes: the structure of the RDATA of its text records holds (validate_zone_rdata(), what zone_image_freeze()
+ * checks; a zone that breaks it is never written out) */
+static bool publishable(const zone_arena_t *a) {
+    char why[400];
+    parse_error_t pe;
+    return validate_zone_rdata(a, &pe, why, sizeof(why)) == 0;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size == 0 || size > 65536) return 0;
     zone_arena_t a;
     int rc;
 
     parse_text((const char *)data, size, false, &a, &rc);
-    if (rc >= 0) {
+    if (rc >= 0 && publishable(&a)) {
         zone_arena_drop_unencodable(&a, NULL, NULL);
         roundtrip(&a, DZT_BIND, false);
         zone_arena_drop_out_of_zone(&a, APEX, NULL, NULL);              /* the data file parser leaves them out */
@@ -139,7 +147,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     zone_arena_destroy(&a);
 
     parse_text((const char *)data, size, true, &a, &rc);
-    if (rc >= 0) {
+    if (rc >= 0 && publishable(&a)) {
         zone_arena_drop_unencodable(&a, NULL, NULL);
         roundtrip(&a, DZT_AUTO, true);
         roundtrip(&a, DZT_BIND, false);

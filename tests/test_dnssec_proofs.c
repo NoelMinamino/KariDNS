@@ -1151,20 +1151,23 @@ static uint8_t *dw_make_rr(uint16_t type, const uint8_t *rd, size_t rdlen, size_
     return p;
 }
 
-/* Decodes the RR; returns the number of text fields. The RR is always accepted and its RDATA kept. */
+/* Decodes the RR; returns the number of text fields, or -1 when it is refused.  0.7 (#338): RDATA without the RFC 4034 /
+ * RFC 5155 layout is refused, as BIND does (it was kept as opaque octets, and its "\#" text was then refused by the zone
+ * parser); a well-formed RR keeps its RDATA octets. */
 static int dw_decode(uint16_t type, const uint8_t *rd, size_t rdlen, zone_arena_t *arena, dns_record_t *rec) {
     size_t len, pos = 0;
     uint16_t t;
     uint8_t *p = dw_make_rr(type, rd, rdlen, &len);
     memset(rec, 0, sizeof(*rec));
-    assert(parse_resource_record(p, len, &pos, arena, rec, &t) == 0 && pos == len);
+    if (parse_resource_record(p, len, &pos, arena, rec, &t) != 0) { free(p); return -1; }
+    assert(pos == len);
     assert(rec->generic_len == rdlen && (rdlen == 0 || memcmp(rec->generic_data, rd, rdlen) == 0));
     free(p);
     return rec->rdata_count;
 }
 
 static void test_dnssec_wire_decode_malformed(void) {
-    printf("[TEST] DNSSEC: malformed DNSSEC RDATA is kept opaque, never read out of bounds (R-33)...\n");
+    printf("[TEST] DNSSEC: malformed DNSSEC RDATA is refused, never read out of bounds (R-33)...\n");
     zone_arena_t a;
     zone_arena_init(&a);
     dns_record_t r;
@@ -1174,15 +1177,15 @@ static void test_dnssec_wire_decode_malformed(void) {
     assert(dw_decode(46, sig, 30, &a, &r) == 9);
     assert(strcmp(r.rdata[0], "A") == 0 && strcmp(r.rdata[6], "12345") == 0 && strcmp(r.rdata[7], "dw.test.") == 0);
     assert(strcmp(r.rdata[4], "20290718054952") == 0 && strcmp(r.rdata[5], "20210114082536") == 0 && strcmp(r.rdata[8], "qrvM") == 0);
-    assert(dw_decode(46, sig, 17, &a, &r) == 0);          /* fixed part truncated */
-    assert(dw_decode(46, sig, 22, &a, &r) == 0);          /* signer runs past RDLENGTH */
+    assert(dw_decode(46, sig, 17, &a, &r) == -1);         /* fixed part truncated */
+    assert(dw_decode(46, sig, 22, &a, &r) == -1);         /* signer runs past RDLENGTH */
     assert(dw_decode(46, sig, 27, &a, &r) == 9);          /* empty signature: well formed */
     uint8_t csig[20];
     memcpy(csig, sig, 18);
     csig[18] = 0xC0; csig[19] = 0x0C;                      /* compressed signer (RFC 4034 §3.1.7) */
-    assert(dw_decode(46, csig, 20, &a, &r) == 0);
+    assert(dw_decode(46, csig, 20, &a, &r) == -1);
     csig[18] = 0x40; csig[19] = 0;                         /* reserved label type */
-    assert(dw_decode(46, csig, 20, &a, &r) == 0);
+    assert(dw_decode(46, csig, 20, &a, &r) == -1);
 
     /* NSEC: next name "b.dw.test." + bitmap */
     uint8_t nsec[128] = { 1, 'b', 2, 'd', 'w', 4, 't', 'e', 's', 't', 0 };
@@ -1199,12 +1202,12 @@ static void test_dnssec_wire_decode_malformed(void) {
         { bad_short, sizeof(bad_short) }, { bad_hdr, sizeof(bad_hdr) } };
     for (size_t i = 0; i < sizeof(bads) / sizeof(bads[0]); i++) {
         memcpy(nsec + nb, bads[i].p, bads[i].n);
-        assert(dw_decode(47, nsec, nb + bads[i].n, &a, &r) == 0);
+        assert(dw_decode(47, nsec, nb + bads[i].n, &a, &r) == -1);   /* RFC 4034 4.1.2: the type bit map rules */
     }
     nsec[0] = 0xC0; nsec[1] = 0;                           /* compressed next name (RFC 4034 §4.1.1) */
-    assert(dw_decode(47, nsec, 2, &a, &r) == 0);
+    assert(dw_decode(47, nsec, 2, &a, &r) == -1);
     nsec[0] = 1; nsec[1] = 'b';
-    assert(dw_decode(47, nsec, 5, &a, &r) == 0);           /* next name truncated */
+    assert(dw_decode(47, nsec, 5, &a, &r) == -1);          /* next name truncated */
     /* a bitmap with more types than rdata[] holds: fixed field + MAX_RDATA - 1 types, RDATA kept */
     uint8_t big[11 + 2 + 32];
     memcpy(big, nsec, 11);
@@ -1222,30 +1225,30 @@ static void test_dnssec_wire_decode_malformed(void) {
     assert(strcmp(r.rdata[2], "10") == 0 && strcmp(r.rdata[3], "AABB") == 0 && strlen(r.rdata[4]) == 32 &&
            strcmp(r.rdata[5], "A") == 0);
     assert(dw_decode(50, n3, 28, &a, &r) == 5);            /* empty bitmap (RFC 6840 §6.4) */
-    assert(dw_decode(50, n3, 4, &a, &r) == 0);             /* fixed part truncated */
+    assert(dw_decode(50, n3, 4, &a, &r) == -1);            /* fixed part truncated */
     n3[4] = 30;
-    assert(dw_decode(50, n3, 31, &a, &r) == 0);            /* salt length past RDLENGTH */
+    assert(dw_decode(50, n3, 31, &a, &r) == -1);           /* salt length past RDLENGTH */
     n3[4] = 2; n3[7] = 0;
-    assert(dw_decode(50, n3, 31, &a, &r) == 0);            /* hash length 0 */
+    assert(dw_decode(50, n3, 31, &a, &r) == -1);           /* hash length 0 */
     n3[7] = 40;
-    assert(dw_decode(50, n3, 31, &a, &r) == 0);            /* hash past RDLENGTH */
+    assert(dw_decode(50, n3, 31, &a, &r) == -1);           /* hash past RDLENGTH */
     n3[7] = 20;
-    assert(dw_decode(50, n3, 7, &a, &r) == 0);             /* no hash length octet */
+    assert(dw_decode(50, n3, 7, &a, &r) == -1);            /* no hash length octet */
 
     /* NSEC3PARAM: exactly 5 + salt length octets (RFC 5155 §4.2) */
     const uint8_t p3[] = { 1, 0, 0, 0, 0, 0 };
     assert(dw_decode(51, p3, 5, &a, &r) == 4 && strcmp(r.rdata[3], "-") == 0);
-    assert(dw_decode(51, p3, 6, &a, &r) == 0);
-    assert(dw_decode(51, p3, 4, &a, &r) == 0);
+    assert(dw_decode(51, p3, 6, &a, &r) == -1);
+    assert(dw_decode(51, p3, 4, &a, &r) == -1);
 
     /* DNSKEY / DS: 4 fixed octets */
     const uint8_t k[] = { 1, 1, 3, 13, 0xFF };
     assert(dw_decode(48, k, 5, &a, &r) == 4 && strcmp(r.rdata[0], "257") == 0 && strcmp(r.rdata[3], "/w==") == 0);
-    assert(dw_decode(48, k, 3, &a, &r) == 0);
-    assert(dw_decode(43, k, 5, &a, &r) == 4 && strcmp(r.rdata[3], "FF") == 0);
-    assert(dw_decode(43, k, 0, &a, &r) == 0);
+    assert(dw_decode(48, k, 3, &a, &r) == -1);
+    assert(dw_decode(43, k, 5, &a, &r) == 4 && strcmp(r.rdata[3], "FF") == 0);   /* (digest type 13: not a known size) */
+    assert(dw_decode(43, k, 0, &a, &r) == -1);
     zone_arena_destroy(&a);
-    printf("  -> malformed RDATA stays opaque; well-formed edge cases decode.\n");
+    printf("  -> malformed RDATA is refused; well-formed edge cases decode.\n");
 }
 
 /* ------------------------------------------------------------------------------------------------
