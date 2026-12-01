@@ -1199,7 +1199,7 @@ static bool st_page_resident(uintptr_t pg) {
   }
   char v = 0;
   atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
-  if (st_mincore_timed((void *)(pg << ST_NF_PAGE_SHIFT),(size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) return true;   /* (an address mincore cannot tell about: read as before) */
+  if (st_mincore_timed((void *)(pg << ST_NF_PAGE_SHIFT), (size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) return true;   /* (an address mincore cannot tell about: read as before) */
   if (!(v & 1)) return false;                                  /* (MINCORE_INCORE; Linux has no name for it) */
   if (c) *c = ((uint64_t)pg << 12) | e;
   return true;
