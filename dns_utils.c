@@ -1091,12 +1091,7 @@ uint32_t logev_rate_limit(int cat) {
  * second of its notices and errors.  A category whose lines are all at one kind of level (query-errors without the query log: debug only) is
  * limited exactly as before; one with both may write the limit of each.  A suppressed report is made at the level of the last line its budget
  * dropped, so it is itself a line of that budget's kind. */
-static struct {
-  _Atomic int64_t sec;            /* the second being counted */
-  _Atomic uint32_t count;         /* messages passed in it */
-  _Atomic uint32_t suppressed;    /* messages dropped since the last report */
-  _Atomic int level;              /* the level of the last one dropped (the report is made at it) */
-} g_logev_rl[LOGC_COUNT][2];
+static log_rate_t g_logev_rl[LOGC_COUNT][2];
 
 void logev_rate_reset(void) {
   for (int i = 0; i < LOGC_COUNT; i++)
@@ -1108,23 +1103,27 @@ void logev_rate_reset(void) {
     }
 }
 
-bool logev_admit_at(int cat, int level, int64_t now, uint32_t *report, int *report_level) {
+bool log_rate_admit(log_rate_t *r, int level, int64_t now, uint32_t limit, uint32_t *report, int *report_level) {
   *report = 0;
-  if (cat < 0 || cat >= LOGC_COUNT) return false;
-  const int b = level > 0;
-  int64_t s = atomic_load_explicit(&g_logev_rl[cat][b].sec, memory_order_relaxed);
-  if (s != now && atomic_compare_exchange_strong(&g_logev_rl[cat][b].sec, &s, now)) {   /* the first message of a new second */
-    atomic_store_explicit(&g_logev_rl[cat][b].count, 0, memory_order_relaxed);
-    *report = atomic_exchange_explicit(&g_logev_rl[cat][b].suppressed, 0, memory_order_relaxed);
-    *report_level = atomic_load_explicit(&g_logev_rl[cat][b].level, memory_order_relaxed);
+  int64_t s = atomic_load_explicit(&r->sec, memory_order_relaxed);
+  if (s != now && atomic_compare_exchange_strong(&r->sec, &s, now)) {   /* the first message of a new second */
+    atomic_store_explicit(&r->count, 0, memory_order_relaxed);
+    *report = atomic_exchange_explicit(&r->suppressed, 0, memory_order_relaxed);
+    *report_level = atomic_load_explicit(&r->level, memory_order_relaxed);
   }
-  if (atomic_load_explicit(&g_logev_rl[cat][b].count, memory_order_relaxed) >= logev_rate_limit(cat) ||
-      atomic_fetch_add_explicit(&g_logev_rl[cat][b].count, 1, memory_order_relaxed) >= logev_rate_limit(cat)) {
-    atomic_fetch_add_explicit(&g_logev_rl[cat][b].suppressed, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_logev_rl[cat][b].level, level, memory_order_relaxed);
+  /* (the load first: a flood past the limit does not keep incrementing the count) */
+  if (atomic_load_explicit(&r->count, memory_order_relaxed) >= limit || atomic_fetch_add_explicit(&r->count, 1, memory_order_relaxed) >= limit) {
+    atomic_fetch_add_explicit(&r->suppressed, 1, memory_order_relaxed);
+    atomic_store_explicit(&r->level, level, memory_order_relaxed);
     return false;
   }
   return true;
+}
+
+bool logev_admit_at(int cat, int level, int64_t now, uint32_t *report, int *report_level) {
+  *report = 0;
+  if (cat < 0 || cat >= LOGC_COUNT) return false;
+  return log_rate_admit(&g_logev_rl[cat][level > 0], level, now, logev_rate_limit(cat), report, report_level);
 }
 
 /* hand a finished record to the thread's sink, or format and route it here */

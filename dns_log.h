@@ -108,6 +108,17 @@ void logev_name_text(const char *name, char *out, size_t n);
  * number of messages the second before dropped (to be said once); logev_flush_suppressed() is called by the query logger thread about every
  * 10 ms so that a report is not left waiting for the next message. */
 bool logev_admit_at(int cat, int level, int64_t now, uint32_t *report, int *report_level);
+/* The counting of one budget, shared by logev_admit_at() (per category and kind of level) and the per-call-site limit of the query path
+ * (dns_log.c klog_site_admit()): at most `limit` messages in the second `now`; the others are counted, with the level of the last one.  The first
+ * message of a new second takes the count of the second before into *report (0: none dropped) and its level into *report_level.  Lock-free
+ * (relaxed atomics: a count, not an ordering of data). */
+typedef struct {
+  _Atomic int64_t sec;            /* the second being counted */
+  _Atomic uint32_t count;         /* messages passed in it */
+  _Atomic uint32_t suppressed;    /* messages dropped since the last report */
+  _Atomic int level;              /* the level of the last one dropped (the report is made at it) */
+} log_rate_t;
+bool log_rate_admit(log_rate_t *r, int level, int64_t now, uint32_t limit, uint32_t *report, int *report_level);
 /* 0.7 M3 (D-5): the limit of every category, of each of its two budgets, while the debug level in force is above 0 (BIND has none; a debug session at level 3 wants one line per
  * message, and the 10-50 lines a second of level 0 would hide most of them).  Why 1000: a worker's event ring has 1024 records at the least (4096 by
  * default: query-log-buffer-size / 8, 0.7) and the query logger thread empties it every 1 ms while there is work and every 10 ms when idle; a debug record
