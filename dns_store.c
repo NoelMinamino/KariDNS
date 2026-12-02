@@ -1431,7 +1431,7 @@ static unsigned st_res_drain(unsigned max, uint64_t *tok) {
     if (r < 0) break;
     if (skip) {
       atomic_fetch_add_explicit(&g_res_ask_skipped, 1, memory_order_relaxed);
-    } else {
+    } else if (r > 0) {                                          /* (an ask of a store or a segment that is gone looked at nothing) */
       atomic_fetch_add_explicit(&g_res_ask_looks, 1, memory_order_relaxed);
       *tok -= *tok < (uint64_t)r ? *tok : (uint64_t)r;
     }

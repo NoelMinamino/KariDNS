@@ -5873,7 +5873,9 @@ static void test_image_residency_bits(void) {
   store_residency_counts(&r1);
   CHECK(r1.recorded > r0.recorded);
   CHECK(resident_of(s, zid[2]));
-  /* asks of a slot with no store, of segment 0, of a page past a bitmap: nothing is looked at, nothing breaks */
+  /* asks of a slot with no store, of segment 0, of a page past a bitmap: nothing is looked at, nothing breaks (the ring emptied first: the read above asks about its chunk when that
+   * was looked at more than a second ago, wherever zid[2] lies) */
+  (void)store_residency_drain();
   store_residency_counts(&r0);
   store_nofault_counts(&m0, &c0, &n0);
   store_test_residency_ask((uintptr_t)7 << 61 | (uintptr_t)1 << 50);
@@ -5904,7 +5906,7 @@ static void test_image_residency_bits(void) {
     uint64_t p1, l1;
     img_page_of(s, zid[1], &sn1, &p1, &l1);
     CHECK(store_test_seg_bit(s, sn1, p1, 2) != 1 || store_test_seg_bit(s, sn1, p1, -1) == 1);     /* (the bit of a page the kernel calls mapped stays) */
-    /* page reclaim: 16 or more bits of trusted chunks found gone in a second (and one in 64 of the trusted pages looked at) withdraw the trust for a while (res_pressed_s, the residency
+    /* page reclaim: 16 or more bits of trusted chunks found gone in a second (and at least one in 1,024 of the set bits of the trusted chunks looked at) withdraw the trust for a while (res_pressed_s, the residency
      * thread's count once a second: it runs while held).  Gone bits of chunks nobody trusted do not count: first the same holes in chunks not looked at for long */
     unsigned holes = 0;
     for (uint64_t q = 255; q > last + 1 && holes < 20; q--)

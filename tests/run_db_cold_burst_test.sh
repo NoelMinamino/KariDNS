@@ -273,18 +273,27 @@ start_srv
 [ "$(sf store.zones.attached)" -le $((NZ / 5)) ] 2>/dev/null && pass "store-hot-list no: nothing is attached before a query asks ($(sf store.zones.attached))" || fail "store-hot-list no: $(sf store.zones.attached) zones attached"
 # the TCP path of a worker attaches a zone too (the first touch of a stored zone over TCP)
 tcp_eight() {   # tcp_eight FIRST: eight first-touch queries over TCP from zone NZ / 8 + FIRST
-    W0=$(sf store.attach.worker.ok); W0=${W0:-0}; PR0=$(pressed_s)
+    W0=$(sf store.attach.worker.ok); W0=${W0:-0}; PR0=$(pressed_s); CW0=$(sf store.cold_page.walks); CW0=${CW0:-0}
     TBAD=0
     for k in $(seq "$1" $(($1 + 7))); do            # (eight zones in a row: a page whose residency bit is not set yet sends its first touch to a store thread, whose read sets it; a neighbour on it is attached by a worker)
         TOUT=$(perl tests/db/tcp_query.pl "$PA" "www.z$((NZ / 8 + k)).test" A 2>&1)
         [ "$TOUT" = "rcode=0 answers=1" ] || { TBAD=$((TBAD + 1)); echo "  TCP: $TOUT"; }
     done
-    W1=$(sf store.attach.worker.ok); W1=${W1:-0}; PR1=$(pressed_s)
+    W1=$(sf store.attach.worker.ok); W1=${W1:-0}; PR1=$(pressed_s); CW1=$(sf store.cold_page.walks); CW1=${CW1:-0}
 }
+# A first touch is attached by the worker only when the pages of the tables that lead to the zone are known resident (flake 103: a worker never waits for one).  When they are not (the page
+# cache was emptied around the server, e.g. by a large read beside the test), the name goes to a store thread (store.cold_page.walks), whose walk attaches the zone too: the worker attaches
+# nothing, by design.  The eight queries are then made again once with other zones; a second time fails, with the reason.
+cold_why() { [ "$2" -gt "$1" ] 2>/dev/null && echo " (the store threads walked $(($2 - $1)) cold name(s) and attached their zones: pages of the tables were not resident, also on the second try)"; }
 tcp_eight 7
-if [ "$(sf store.mode)" = map ] && [ "$W1" -le "$W0" ] && RETRY=0 RETRIED=0 && reclaim_retry "the TCP queries" "$PR0" "$PR1"; then RETRIED=1; tcp_eight $((NZ / 8 + 7)); fi
+[ "$W1" -gt "$W0" ] || echo "  (the worker attached none: $($KA store -k 2>/dev/null | grep -E '^store\.(attach\.worker\.|cold_page\.(handed_off|stale|walks|walks_found|not_resident|cached|res_pressed_s)=|zones\.attached=)' | sed 's/^store\.//' | tr '\n' ' '))"
+if [ "$(sf store.mode)" = map ] && [ "$W1" -le "$W0" ] && RETRY=0 RETRIED=0 && reclaim_retry "the TCP queries" "$PR0" "$PR1"; then RETRIED=1; tcp_eight $((NZ / 8 + 7))
+elif [ "$(sf store.mode)" = map ] && [ "$W1" -le "$W0" ] && [ "$CW1" -gt "$CW0" ]; then
+    echo "  (the store threads walked $((CW1 - CW0)) cold name(s) and attached their zones: pages of the tables were not resident; the TCP queries run again once)"
+    tcp_eight $((NZ / 8 + 7))
+fi
 [ "$TBAD" = 0 ] && pass "eight first-touch queries over TCP are answered" || fail "$TBAD of eight first-touch queries over TCP failed"
-if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1$(reclaim_why "$PR0" "$PR1"); not_resident=$(sf store.attach.worker.not_resident) hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) found=$(sf store.cold_page.res_found))"; fi
+if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1$(reclaim_why "$PR0" "$PR1")$(cold_why "$CW0" "$CW1"); not_resident=$(sf store.attach.worker.not_resident) hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) found=$(sf store.cold_page.res_found))"; fi
 stop_srv
 
 # 0.7 fix 8: a first fill with the queries in parallel
