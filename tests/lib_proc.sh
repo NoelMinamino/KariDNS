@@ -451,6 +451,27 @@ kari_noanswer_diag() {
     esac
 }
 
+# kari_kernel_lost DIR [KARICTL] : status 0 when a query that got no answer since kari_try_snap DIR was lost in the host's loopback IP input queue and not by the
+# server, so that a test whose client makes one try may ask it again once (CI flake row 104, 2026-11-24: one query of 72 to the primary got no answer in dag's one
+# try while the next query to the secondary was answered; reproduced on a loaded FreeBSD host 2026-12-02: three loopback flooders beside 200000 sequential
+# queries lost 8 to 23 of them, 6 of 8 never read by a worker and 2 read but their replies lost, ipcstats counting no drop, net.inet.ip.intr_queue_drops +2.4 M).
+# Loopback hands every datagram, a query and a reply alike, to the one netisr queue of the host (maxlen 256) and a datagram dropped there reaches no socket and
+# is told to nobody but that counter.  The verdict needs both: net.inet.ip.intr_queue_drops grew since the snapshot (the queue dropped something in the time
+# of the try; host-wide, so another test's flood counts) and, with KARICTL, the server counts no drop of its own (ipc.dropped.total is 0: everything the
+# server drops between a worker and a router is counted there).  Neither alone: a try that fails with the queue quiet is the server's (or a stalled host's)
+# and stays a failure; a counted drop of the server stays one even if the queue dropped too.  Without the sysctl (not FreeBSD): never.
+kari_kernel_lost() {
+    _kl_q0=$(cat "$1/iqd" 2>/dev/null) || return 1
+    _kl_q1=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) || return 1
+    case $_kl_q0$_kl_q1 in ""|*[!0-9]*) return 1 ;; esac
+    [ "$_kl_q1" -gt "$_kl_q0" ] || return 1
+    if [ -n "${2:-}" ]; then
+        _kl_d=$($2 ipcstats 2>/dev/null | sed -n 's/^ipc\.dropped\.total=//p' | head -1)
+        [ "$_kl_d" = 0 ] || return 1                  # (a counted drop of the server, or no answer from karictl: not the kernel's)
+    fi
+    return 0
+}
+
 # kari_noanswer_script FILE DIR KARICTL LOG PORT [PROC] : writes a sh script FILE for a test program that is not sh (webadmin/test/it_versions.mjs, IT_LOST_DIAG):
 # `sh FILE snap` before a query, `sh FILE diag NAME TYPE` when it got no answer (kari_try_snap, kari_noanswer_diag above, with these arguments)
 kari_noanswer_script() {
