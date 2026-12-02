@@ -159,9 +159,11 @@ bool db_store_default_prepare(const char *path, bool root, char *msg, size_t msg
   }
   int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct stat st;
-  if (pfd < 0 || fstat(pfd, &st) != 0 || !S_ISDIR(st.st_mode) || ((st.st_mode & 07777) != 0755 && fchmod(pfd, 0755) != 0)) {    /* (the umask may have taken bits off) */
-    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which could not be made a directory of mode 0755 (%s); %s", path, parent,
-             pfd < 0 ? strerror(errno) : "not a directory, or fchmod() failed", fixed);
+  /* (re-audit Info: our own directory only, root's in a start as root, as the store directory's checks want an owner they trust; one that appeared between the
+   * stat and the mkdir and belongs to another user is not taken over and chmod-ed) */
+  if (pfd < 0 || fstat(pfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || ((st.st_mode & 07777) != 0755 && fchmod(pfd, 0755) != 0)) {    /* (the umask may have taken bits off) */
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which could not be made a directory of ours of mode 0755 (%s); %s", path, parent,
+             pfd < 0 ? strerror(errno) : "not a directory, owned by another user, or fchmod() failed", fixed);
     if (pfd >= 0) close(pfd);
     return false;
   }

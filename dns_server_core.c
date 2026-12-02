@@ -3359,7 +3359,7 @@ static void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined) {
  * waiting for the disk as before; -1: dropped (no room in the park table, or its time is up) and counted: the caller answers nothing */
 static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_t *pel, const char *qname, uint16_t qtype, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
   char lname[DNS_NAME_TEXT_SIZE];
-  if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || pel->sview < 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, view->name, lname)) return 0;
+  if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, pel->sview, view->name, lname)) return 0;
   const int64_t now = park_now_ms();
   const int64_t left = w->woken ? w->woken_deadline_ms - now : (int64_t)w->park_timeout_ms;
   if (left <= 0) {
@@ -4912,7 +4912,7 @@ process_tcp_client: ;
               char lname[DNS_NAME_TEXT_SIZE];
               const int64_t pnow = park_now_ms();
               uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
-              if (route.view && route.view->name && park_timeout_ms != 0 && pel.sview >= 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, route.view->name, lname)) {
+              if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, pel.sview, route.view->name, lname)) {
                 const bool joined = park_has_wait(&park, route.view->name, lname);
                 if (!joined && !park_cold_admit(&park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
                   tcp_drop_message(ctx_tcp);
