@@ -21,7 +21,6 @@ categories: [
     "net",
     "sysutils"
 ]
-conflicts: [ __CONFLICTS__ ]
 provides: [ __PROVIDES__ ]
 scripts: {
     pre-install: <<EOD
