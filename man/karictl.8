@@ -1877,7 +1877,14 @@ Images refused by that check (the zone is rejected, \fBkarictl dbstatus
 <zone>\fR says why); images of a zone that was not in memory, which went to the
 store as they are (a background fill: no entry, no registry change; the zone is
 attached from its record when the first query comes); images installed as the
-zone's version in memory
+zone's version in memory.  \fB.resident\fR counts only these installs (the
+images a query fetched before the fill brought the zone, and zones that cannot
+go store-only), not the zones the fill has done: a zone that went store-only is
+attached from the store when queried and never counts in \fB.resident\fR, so
+\fB.resident\fR stops rising once the fill is complete.  Progress of a first
+fill is \fBstore.zones.stored\fR (zones with an image in the store; it reaches
+the zone count when the fill is complete), or \fB.store_only\fR +
+\fB.resident\fR against the number of zones, never \fB.resident\fR alone
 .TP 8
 \fBxfr.view\fR, \fBxfr.records\fR, \fBxfr.image_bytes\fR, \fBxfr.puts\fR, \fBxfr.puts_uptodate\fR, \fBxfr.put_nospc\fR, \fBxfr.put_errors\fR, \fBxfr.state_writes\fR, \fBxfr.state_stale\fR, \fBxfr.state_skipped\fR, \fBxfr.orphans_deleted\fR, \fBxfr.unstorable\fR, \fBxfr.restored\fR, \fBxfr.restored_expired\fR, \fBxfr.file_won\fR, \fBxfr.restore_bad\fR, \fBxfr.restore_identity\fR, \fBxfr.restore_pending\fR, \fBxfr.restore_ms\fR, \fBxfr.restore_timeouts\fR, \fBxfr.gc_deleted\fR, \fBxfr.stale_capped\fR
 0.7, the \fBsecondaries:\fR part of the text form: the copies of the secondary
