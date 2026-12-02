@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$SCRIPT_DIR/.."
 ZONES_DIR="$SCRIPT_DIR/zones"
 T=$(mktemp -d "${TMPDIR:-/tmp}/kari_paren.XXXXXX") || exit 1   # (the karicheck outputs: not in the tree, which run as root they would stay in)
-trap 'rm -rf "$T"' EXIT
+trap 'rm -rf "$T" || true' EXIT
 
 echo "[*] Building required binary (karicheck)..."
 [ -x "$BIN_DIR/karicheck" ] || make -C "$BIN_DIR" karicheck
