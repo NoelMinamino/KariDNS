@@ -59,7 +59,7 @@ jobs:
             name: macOS 15 (ARM64)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Runner image version (Linux)
         if: runner.os == 'Linux'
@@ -70,7 +70,7 @@ jobs:
       # lists cannot be fetched; flake row 109).  Key: package list + runner image (the "--" keeps one list from being a prefix of a longer one); a restore-key hit comes from the same package list on another image only (the dpkg dry-run in apt-install.sh rejects .debs that no longer fit)
       - name: apt .deb cache (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/apt-archives
           key: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev--${{ steps.apt-image.outputs.v }}
@@ -123,7 +123,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -148,7 +148,7 @@ jobs:
 
       - name: Set up Node.js 24
         if: steps.paths.outputs.run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -192,7 +192,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -217,7 +217,7 @@ jobs:
 
       - name: Set up Node.js 24
         if: steps.paths.outputs.run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -261,7 +261,7 @@ jobs:
             name: macOS 26 (ARM64)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Runner image version (Linux)
         if: runner.os == 'Linux'
@@ -272,7 +272,7 @@ jobs:
       # lists cannot be fetched; flake row 109).  Key: package list + runner image (the "--" keeps one list from being a prefix of a longer one); a restore-key hit comes from the same package list on another image only (the dpkg dry-run in apt-install.sh rejects .debs that no longer fit)
       - name: apt .deb cache (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/apt-archives
           key: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev-libxdp-dev-libbpf-dev--${{ steps.apt-image.outputs.v }}
@@ -335,7 +335,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # setup-msys2 up to 3 times: on 2026-12-02 one runner's link to mirror.msys2.org stalled in the database sync ("Operation too slow") and
       # failed the job before any build, 3 times in an hour, while other runners fetched fine (CI flake row 119).  The action itself is retried
@@ -461,19 +461,19 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # the caches (tests/ci_cache_env.sh) before the VM step: the VM action copies the workspace into the VM when its step starts.  The packages
       # are the ones the build job of FreeBSD 15.1 saves (freebsd.yml); the compiler cache is this job's own (other flags, other objects)
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
           restore-keys: freebsd-pkg-15.1-
 
       - name: Restore the compiler cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/ccache
           key: ccache-15.1-cov-${{ github.run_id }}-${{ github.run_attempt }}
@@ -526,7 +526,7 @@ jobs:
             echo "::endgroup::"
 
       - name: Upload the instrumented build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cov-bins-attempt-${{ github.run_attempt }}
           path: cov-bins.tar.zst
@@ -536,7 +536,7 @@ jobs:
 
       - name: Save the compiler cache
         if: env.CI_SAVE_CACHE == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache/ccache
           key: ccache-15.1-cov-${{ github.run_id }}-${{ github.run_attempt }}
@@ -562,16 +562,16 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Download the instrumented build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cov-bins-attempt-${{ needs.coverage-build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
@@ -657,7 +657,7 @@ jobs:
 
       - name: Upload the results of this part
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cov-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: shard-out
@@ -682,10 +682,10 @@ jobs:
       pages: ${{ steps.pages.outputs.ready }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the instrumented build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cov-bins-attempt-${{ needs.coverage-build.outputs.attempt }}
 
@@ -693,7 +693,7 @@ jobs:
       # cov-shard-N-attempt-M, and the artifacts of the earlier attempts of the run stay: after a re-run the pattern finds them all, and with
       # merge-multiple the files of an old attempt could win (PR #277: the gate of attempt 2 read the failed status of attempt 1 of part 4)
       - name: Download the results of the parts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: cov-shard-*
           path: coverage_parts
@@ -713,7 +713,7 @@ jobs:
           ls -l coverage_shards
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
@@ -792,7 +792,7 @@ jobs:
 
       - name: Upload HTML coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-html
           path: coverage_html
@@ -813,7 +813,7 @@ jobs:
 
       - name: Upload the GitHub Pages site
         if: always() && steps.pages.outputs.ready == 'true'
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
@@ -833,7 +833,7 @@ jobs:
 
       - name: Upload the times of the tests
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: suite-durations
           path: durations
@@ -858,4 +858,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,22 @@
+name: Release test build
+
+# A test build of every release package (release-build.yml), started by hand: the packages stay artifacts of the run.
+# Nothing is published: no release is created and the Homebrew tap is not touched (that is the job of release.yml, on a pushed tag),
+# so this workflow gets read-only permissions and no secret.  docs/RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version of the test build (a number other than the file VERSION only gives a warning)'
+        required: true
+        default: '0.0.1'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & test the packages
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: ${{ inputs.version }}

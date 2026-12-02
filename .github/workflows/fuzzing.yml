@@ -33,10 +33,10 @@ jobs:
         shard: [0, 1, 2, 3]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Restore Fuzzer Corpus Cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: tests/fuzz/corpus_*
           key: fuzzer-corpus-freebsd-15-shard${{ matrix.shard }}-${{ github.run_id }}
@@ -66,7 +66,7 @@ jobs:
 
       - name: Upload logs and crash inputs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-shard-${{ matrix.shard }}
           path: fuzz_out/
@@ -75,7 +75,7 @@ jobs:
 
       - name: Save Updated Fuzzer Corpus Cache
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: tests/fuzz/corpus_*
           key: fuzzer-corpus-freebsd-15-shard${{ matrix.shard }}-${{ github.run_id }}

@@ -1,455 +1,37 @@
 name: KariDNS & Tools Multi-Platform Release
 
+# A pushed version tag builds and tests the packages of every platform (release-build.yml) and publishes them as a draft release.
+# A manual test build of the same packages, which publishes nothing, is release-test.yml (docs/RELEASING.md).
 on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version (for debugging/testing)'
-        required: true
-        default: '0.0.1'
 
-env:
-  RELEASE_VER: ${{ inputs.version || github.ref_name || '0.0.1' }}
+permissions:
+  contents: read
 
 jobs:
-  # The tag must name the number of the file VERSION (docs/RELEASING.md: `make set-version V=x.y.z`, commit, then the tag vx.y.z), and every file
-  # that keeps a copy of it must agree (tests/run_version_test.sh).  A manual run (workflow_dispatch) is a test build: a different number only warns.
-  version-check:
-    name: Check the tag against the file VERSION
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Compare the tag, VERSION and its copies
-        run: |
-          sh tests/run_version_test.sh
-          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"
-          FILE_VER=$(tr -d ' \r\n' < VERSION)
-          if [ "$TAG_VER" = "$FILE_VER" ]; then echo "version $FILE_VER"; exit 0; fi
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "::error::the tag says $TAG_VER, the file VERSION says $FILE_VER (make set-version V=$TAG_VER, commit, and tag that commit)"
-            exit 1
-          fi
-          echo "::warning::test build $TAG_VER; the file VERSION says $FILE_VER"
-
-  build-and-test-freebsd:
-    name: Build & Test FreeBSD ${{ matrix.release }} Package (.pkg)
-    needs: version-check
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        release: ['14.4', '15.1']
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Build and Test FreeBSD pkg inside FreeBSD VM (${{ matrix.release }})
-        uses: vmactions/freebsd-vm@v1.4.8
-        with:
-          release: ${{ matrix.release }}
-          run: |
-            set -e
-            # No "openssl" package: the binaries must link the base system OpenSSL.
-            # The ports OpenSSL (/usr/local/lib/libcrypto.so.12) is not a package
-            # dependency, so a pkg linked against it fails to install elsewhere
-            # ("Missing shlib libcrypto.so.12"). build_pkg.sh refuses such a build.
-            sh .github/scripts/pkg-install.sh pkgconf libidn2
-            # in case the VM image ships it preinstalled
-            if pkg info -e openssl; then pkg delete -fy openssl; fi
-            mkdir -p dist
-            TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
-            chmod +x packaging/freebsd/build_pkg.sh
-            ./packaging/freebsd/build_pkg.sh "$TAG_VER" ./dist
-
-            echo "::group::🧪 [Verification] Test installing generated FreeBSD pkg on ${{ matrix.release }}"
-            # Install the way users do (pkg add) with the build-only tools removed,
-            # so a shlib that only the build VM provides makes this step fail.
-            pkg delete -y pkgconf
-            pkg add dist/karidns-*.pkg
-            pkg info -d karidns
-            for b in /usr/local/sbin/karidns /usr/local/bin/karictl /usr/local/bin/karicheck /usr/local/bin/karidns-tapstat /usr/local/bin/dnsqps /usr/local/bin/dag; do
-              echo "== ldd $b"; ldd "$b"
-              if ldd "$b" | grep -E 'lib(crypto|ssl)[.]so' | grep -q '/usr/local/'; then
-                echo "::error::$b links the ports OpenSSL"; exit 1
-              fi
-              # AVX-512 code means the build host CPU leaked in (-march=native):
-              # such a binary dies with SIGILL on CPUs without AVX-512
-              if objdump -d "$b" | grep -q '%zmm'; then
-                echo "::error::$b contains AVX-512 instructions (built with -march=native?)"; exit 1
-              fi
-            done
-            
-            # Verify installed binaries and files
-            test -x /usr/local/sbin/karidns
-            test -x /usr/local/bin/karictl
-            test -x /usr/local/bin/karicheck
-            test -x /usr/local/bin/karidns-tapstat
-            test -x /usr/local/bin/dag
-            test -f /usr/local/etc/karidns/karidns.conf.sample
-            test -f /usr/local/etc/karidns/zones/example.test.zone.sample
-            test -x /usr/local/etc/rc.d/karidns
-            
-            # Smoke test dag query
-            echo "Testing dag against Google DNS..."
-            /usr/local/bin/dag www.google.com A @8.8.8.8
-            /usr/local/bin/dag google.com TXT @8.8.8.8 +tcp
-            echo "FreeBSD ${{ matrix.release }} package installation & verification test passed!"
-            echo "::endgroup::"
-
-      - name: Upload FreeBSD ${{ matrix.release }} Package Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: freebsd-${{ matrix.release }}-packages
-          path: dist/karidns-*.pkg*
-
-      # The packages with a database loader (docs/distribution.md 2.5): karidns-sqlite3, karidns-postgresql, karidns-db.
-      # Built in their own directory (dist-db), so that "pkg add dist/karidns-*.pkg" above stays the plain package only
-      # (the four packages conflict with each other).
-      - name: Build FreeBSD ${{ matrix.release }} Database Packages inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.4.8
-        with:
-          release: ${{ matrix.release }}
-          run: |
-            set -e
-            # sqlite3: libsqlite3 for the SQLite3 driver; postgresql17-client: libpq for the PostgreSQL driver
-            # (the same version as the coverage job of ci.yml; build_pkg.sh takes the dependency from the libpq it linked)
-            sh .github/scripts/pkg-install.sh pkgconf libidn2 sqlite3 postgresql17-client node24 npm-node24 bind-tools
-            # (node24, npm-node24 and bind-tools: for the packages karidns-signer and karidns-webadmin, built below; the latter needs no bind-tools)
-            # the binaries must link the base system OpenSSL (see the step above)
-            if pkg info -e openssl; then pkg delete -fy openssl; fi
-            mkdir -p dist-db
-            TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
-            chmod +x packaging/freebsd/build_pkg.sh
-            ./packaging/freebsd/build_pkg.sh --db sqlite3 "$TAG_VER" ./dist-db
-            ./packaging/freebsd/build_pkg.sh --db postgresql "$TAG_VER" ./dist-db
-            ./packaging/freebsd/build_pkg.sh --db both "$TAG_VER" ./dist-db
-            sh packaging/freebsd/build_signer_pkg.sh "$TAG_VER" ./dist-db
-            sh packaging/freebsd/build_webadmin_pkg.sh "$TAG_VER" ./dist-db
-            ls -l dist-db
-
-            echo "::group::🧪 [Verification] Test installing the database packages on ${{ matrix.release }}"
-            # the plain package of the step above is still installed (the same VM): it conflicts with these
-            if pkg info -e karidns; then pkg delete -y karidns; fi
-            # one at a time: the four packages install the same files
-            for spec in "karidns-sqlite3:sqlite3" "karidns-postgresql:postgresql" "karidns-db:sqlite3 postgresql"; do
-              name="${spec%%:*}"; want="${spec#*:}"
-              pkg add dist-db/${name}-[0-9]*.pkg
-              pkg info -d "$name"
-              test -x /usr/local/libexec/karidns-dbloader
-              got=$(/usr/local/libexec/karidns-dbloader --drivers | tr '\n' ' ' | sed 's/ $//')
-              if [ "$got" != "$want" ]; then
-                echo "::error::$name: karidns-dbloader has the drivers '$got', expected '$want'"; exit 1
-              fi
-              if ldd /usr/local/libexec/karidns-dbloader | grep -E 'lib(crypto|ssl)[.]so' | grep -q '/usr/local/'; then
-                echo "::error::$name: karidns-dbloader links the ports OpenSSL"; exit 1
-              fi
-              test -x /usr/local/bin/karidns-zone
-              gotz=$(/usr/local/bin/karidns-zone --version | sed -n 's/.*(drivers: \(.*\))$/\1/p' | tr -d ',')
-              if [ "$gotz" != "$want" ]; then
-                echo "::error::$name: karidns-zone has the drivers '$gotz', expected '$want'"; exit 1
-              fi
-              if ldd /usr/local/bin/karidns-zone | grep -E 'lib(crypto|ssl)[.]so' | grep -q '/usr/local/'; then
-                echo "::error::$name: karidns-zone links the ports OpenSSL"; exit 1
-              fi
-              pkg delete -y "$name"
-            done
-            # karidns-signer: needs karidns-zone from a database package; the wrapper, the program with its dependency, the rc script and the user
-            pkg add dist-db/karidns-sqlite3-[0-9]*.pkg
-            pkg add dist-db/karidns-signer-[0-9]*.pkg
-            pkg info -d karidns-signer
-            test -x /usr/local/sbin/karidns-signer
-            test -x /usr/local/libexec/karidns-signer/signer/bin/karidns-signer.js
-            test -d /usr/local/libexec/karidns-signer/node_modules/pg
-            test -x /usr/local/etc/rc.d/karidns_signer
-            pw usershow karidns-signer > /dev/null
-            /usr/local/sbin/karidns-signer --version
-            pkg delete -y karidns-signer karidns-sqlite3
-            # karidns-webadmin: needs karidns-zone and karicheck from a database package; the wrapper, the program with its dependency and the code it shares with the
-            # signer, the rc script, the sample configuration and the manuals, and the user
-            pkg add dist-db/karidns-sqlite3-[0-9]*.pkg
-            pkg add dist-db/karidns-webadmin-[0-9]*.pkg
-            pkg info -d karidns-webadmin
-            test -x /usr/local/sbin/karidns-webadmin
-            test -x /usr/local/libexec/karidns-webadmin/webadmin/bin/karidns-webadmin.js
-            test -f /usr/local/libexec/karidns-webadmin/webadmin/ui/index.html
-            test -f /usr/local/libexec/karidns-webadmin/node/lib/run.js
-            test -d /usr/local/libexec/karidns-webadmin/node_modules/pg
-            test -x /usr/local/etc/rc.d/karidns_webadmin
-            test -f /usr/local/etc/karidns/karidns-webadmin.conf.sample
-            test -f /usr/local/share/doc/karidns/karidns-webadmin.md
-            test -f /usr/local/share/doc/karidns/karidns-webadmin-gui.md
-            pw usershow karidns-webadmin > /dev/null
-            /usr/local/sbin/karidns-webadmin --version
-            pkg delete -y karidns-webadmin karidns-sqlite3
-            echo "::endgroup::"
-
-      - name: Upload FreeBSD ${{ matrix.release }} Database Package Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: freebsd-${{ matrix.release }}-db-packages
-          path: dist-db/karidns-*.pkg*
-
-  # x86_64 on ubuntu-latest and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
-  build-and-test-linux:
-    name: Build & Test Linux Packages (RPM, DEB, tar.gz) ${{ matrix.arch }}
-    needs: version-check
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Runner image version
-        id: apt-image
-        run: echo "v=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-
-      - name: apt .deb cache
-        uses: actions/cache@v4
-        with:
-          path: ~/apt-archives
-          key: apt-${{ matrix.os }}-dpkg-dev--${{ steps.apt-image.outputs.v }}
-          restore-keys: apt-${{ matrix.os }}-dpkg-dev--
-
-      - name: Install Debian packaging tools on host
-        run: |
-          export APT_ARCHIVES=$HOME/apt-archives
-          sh .github/scripts/apt-install.sh dpkg-dev   # survives a mirror the runner cannot reach
-
-      - name: Build binary and RPM in Rocky Linux 9 container (glibc 2.34 compatibility)
-        run: |
-          mkdir -p dist
-          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
-          chmod +x packaging/linux/build_linux_pkgs.sh
-          docker run --rm -v "${GITHUB_WORKSPACE}:/src" -w /src rockylinux:9 sh -c "
-            set -e
-            dnf install -y gcc make openssl-devel zlib-devel libidn2-devel rpm-build
-            ./configure --march=none --with-db-drivers=none
-            make clean
-            make VERSION=\"$TAG_VER\" dag
-            make VERSION=\"$TAG_VER\" DQ_XDP_CFLAGS= dnsqps   # no AF_XDP path: the packages need no libxdp or libbpf
-            chmod +x ./packaging/linux/build_linux_pkgs.sh
-            ./packaging/linux/build_linux_pkgs.sh \"$TAG_VER\" /src/dist
-            chmod -R a+rwX /src/dist /src/dag /src/dnsqps
-          "
-
-      - name: Build DEB and Tarball packages on host
-        run: |
-          sudo chown -R $USER:$USER "${GITHUB_WORKSPACE}"
-          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
-          chmod +x packaging/linux/build_linux_pkgs.sh
-          ./packaging/linux/build_linux_pkgs.sh "$TAG_VER" ./dist
-
-      - name: Test DEB installation on Ubuntu runner
-        run: |
-          echo "::group::🧪 [Verification] Test installing DEB package on Ubuntu"
-          sudo dpkg -i dist/dag_*.deb
-          command -v dag
-          command -v dnsqps
-          dnsqps --version
-          man -w dnsqps
-          dag --help || true
-          dag www.google.com A @8.8.8.8
-          dag google.com TXT @8.8.8.8 +tcp
-          echo "DEB package installation test passed!"
-          echo "::endgroup::"
-
-      - name: Test RPM installation in Rocky Linux container
-        run: |
-          echo "::group::🧪 [Verification] Test installing RPM package in Rocky Linux 9 container"
-          docker run --rm -v "$(pwd)/dist:/dist" rockylinux:9 sh -c "
-            set -e
-            RPM_FILE=\$(ls /dist/dag-*.rpm | head -n 1)
-            dnf install -y openssl zlib \"\$RPM_FILE\"
-            command -v dag
-            command -v dnsqps
-            dnsqps --version
-            dag --help || true
-            dag www.google.com A @8.8.8.8
-            dag google.com TXT @8.8.8.8 +tcp
-            echo 'RPM package installation test passed!'
-          "
-          echo "::endgroup::"
-
-      - name: Upload Linux Package Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-packages-${{ matrix.arch }}
-          path: dist/dag*
-
-  build-and-test-macos:
-    name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)
-    needs: version-check
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-26]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: |
-          brew install openssl@3 libidn2
-
-      - name: Build macOS Package
-        run: |
-          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
-          chmod +x packaging/macos/build_dmg.sh
-          ./packaging/macos/build_dmg.sh "$TAG_VER" ./dist
-
-      - name: Test DMG mount and execution on macOS runner
-        run: |
-          echo "::group::🧪 [Verification] Test mounting DMG and executing dag"
-          DMG_FILE=$(ls dist/dag-*-macos-*.dmg | head -n 1)
-          hdiutil attach "$DMG_FILE" -mountpoint /Volumes/DAG_TEST
-          
-          test -x /Volumes/DAG_TEST/bin/dag
-          test -x /Volumes/DAG_TEST/bin/dnsqps
-          /Volumes/DAG_TEST/bin/dnsqps --version
-          /Volumes/DAG_TEST/bin/dag --help || true
-          /Volumes/DAG_TEST/bin/dag www.google.com A @8.8.8.8
-          /Volumes/DAG_TEST/bin/dag google.com TXT @8.8.8.8 +tcp
-          
-          hdiutil detach /Volumes/DAG_TEST
-          echo "DMG mount and execution test passed!"
-          echo "::endgroup::"
-
-      - name: Test tar.gz extraction and execution
-        run: |
-          echo "::group::🧪 [Verification] Test extracting tar.gz and executing dag"
-          TAR_FILE=$(ls dist/dag-*-macos-*.tar.gz | head -n 1)
-          mkdir -p test_tar
-          tar -xzf "$TAR_FILE" -C test_tar
-          ./test_tar/dag-*/dag www.google.com A @8.8.8.8
-          ./test_tar/dag-*/dnsqps --version
-          echo "Tarball extraction & execution test passed!"
-          echo "::endgroup::"
-
-      - name: Upload macOS Package Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.os }}-packages
-          path: dist/dag*
-
-  build-and-test-windows:
-    name: Build & Test dag (Windows x86_64)
-    needs: version-check
-    runs-on: windows-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      # setup-msys2 up to 3 times: on 2026-12-02 one runner's link to mirror.msys2.org stalled in the database sync ("Operation too slow") and
-      # failed the job before any build, 3 times in an hour, while other runners fetched fine (CI flake row 119).  The action itself is retried
-      # (not pacman in a step of ours): its update restarts MSYS2 after a core upgrade (pacman, msys2-runtime), which a plain step cannot survive.
-      - name: Setup MSYS2 and MinGW-w64 toolchain (try 1)
-        id: msys2_1
-        continue-on-error: true
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-libidn2
-            make
-            zip
-      - name: Pause before the next MSYS2 try
-        if: steps.msys2_1.outcome == 'failure'
-        shell: pwsh
-        run: Start-Sleep -Seconds 30
-      - name: Setup MSYS2 and MinGW-w64 toolchain (try 2)
-        id: msys2_2
-        if: steps.msys2_1.outcome == 'failure'
-        continue-on-error: true
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-libidn2
-            make
-            zip
-      - name: Pause before the next MSYS2 try
-        if: steps.msys2_1.outcome == 'failure' && steps.msys2_2.outcome == 'failure'
-        shell: pwsh
-        run: Start-Sleep -Seconds 60
-      - name: Setup MSYS2 and MinGW-w64 toolchain (try 3)
-        id: msys2_3
-        if: steps.msys2_1.outcome == 'failure' && steps.msys2_2.outcome == 'failure'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-libidn2
-            make
-            zip
-
-      - name: Build dag.exe and ZIP package in MSYS2
-        shell: msys2 {0}
-        run: |
-          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
-          mkdir -p dist
-          ./configure --march=none --with-db-drivers=none
-          make clean
-          make VERSION="$TAG_VER" dag dnsqps
-          chmod +x packaging/windows/build_windows_zip.sh
-          ./packaging/windows/build_windows_zip.sh "$TAG_VER" ./dist
-
-      - name: Test dag.exe execution in MSYS2
-        shell: msys2 {0}
-        run: |
-          echo "::group::🧪 [Verification] Test running dag.exe on Windows"
-          ./dag.exe --help || true
-          ./dnsqps.exe --version
-          ./dag.exe www.google.com A @8.8.8.8
-          ./dag.exe google.com TXT @8.8.8.8 +tcp
-          echo "Windows dag.exe execution test passed!"
-          echo "::endgroup::"
-
-      - name: Upload Windows Package Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-packages
-          path: dist/dag-*-windows-x86_64.zip
+  build:
+    name: Build & test the packages
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: ${{ github.ref_name }}
 
   publish-draft-release:
     name: Publish Draft GitHub Release & Homebrew Formula
-    needs: [build-and-test-freebsd, build-and-test-linux, build-and-test-macos, build-and-test-windows]
-    # Only a pushed version tag publishes (the draft release and the push of Formula/dag.rb to the Homebrew tap).  A manual run
-    # (workflow_dispatch) is a test build of every package and must not touch the tap or create a release.
+    needs: build
+    # Only a pushed version tag publishes (the draft release and the push of Formula/dag.rb to the Homebrew tap).  The manual test build
+    # (release-test.yml) is another workflow, with no write permission and no secret; the guard keeps the job from running in any other event.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: all-dist
           merge-multiple: true
@@ -459,7 +41,7 @@ jobs:
           mkdir -p release-assets
           cp all-dist/* release-assets/ 2>/dev/null || true
           
-          TAG_VER="${{ env.RELEASE_VER }}"   # the tag itself (v0.6.0): the formula downloads the archive of the tag
+          TAG_VER="${{ github.ref_name }}"   # the tag itself (v0.6.0): the formula downloads the archive of the tag
           
           # Generate SHA256SUMS.txt
           cd release-assets
@@ -487,7 +69,7 @@ jobs:
           if git diff --staged --quiet; then
             echo "No changes in Formula/dag.rb"
           else
-            git commit -m "feat(dag): release ${{ env.RELEASE_VER }}"
+            git commit -m "feat(dag): release ${{ github.ref_name }}"
             git push origin main || git push origin master
             echo "Successfully updated NoelMinamino/homebrew-tap!"
           fi
@@ -495,10 +77,10 @@ jobs:
           rm -rf tap-repo
 
       - name: Create Draft GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ env.RELEASE_VER }}
-          name: Release ${{ env.RELEASE_VER }}
+          tag_name: ${{ github.ref_name }}
+          name: Release ${{ github.ref_name }}
           draft: true
           prerelease: false
           generate_release_notes: true
