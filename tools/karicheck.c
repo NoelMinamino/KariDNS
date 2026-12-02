@@ -861,8 +861,19 @@ KARIDNS_TOOL_FN int kc_check_database(const server_config_t *cfg) {
 
     /* D1a step 7 (design 8.4): the hot list is made from the frequencies the cache manager keeps, which it does only with memory-limit
      * (0.7.x: an unset memory-limit is the default from the RAM when the zones go to the store; `memory-limit unlimited`, or no memory-limit without the store, is none) */
-    const bool no_limit = db->memory_limit == 0 && (db->memory_limit_unlimited || !kc_db_uses_store(cfg));
+    const bool no_limit = db->memory_limit == 0 && !db->memory_limit_auto && !db->memory_limit_pct && (db->memory_limit_unlimited || !kc_db_uses_store(cfg));
     const char *why = db->memory_limit_unlimited ? "memory-limit unlimited" : "no memory-limit and no zone store";
+    /* 0.7.x: memory-limit <N>% of the RAM of this host (the one the server is assumed to run on) below the least the server uses: raised to it */
+    if (db->memory_limit_pct) {
+        const uint64_t ram = ma_host_ram();
+        ma_limit_t ml;
+        ma_limit_resolve(0, false, false, db->memory_limit_pct, kc_db_uses_store(cfg), ram, &ml);
+        if (ml.raised) {
+            char d[400];
+            ma_text_limit(d, sizeof(d), &ml, ram);
+            kc_warning(&t, DC_CONF_DATABASE_MEMORY_PCT, "database: %s (the RAM of this host)\n", d);
+        }
+    }
     if (db->loader_state_file && no_limit)
         kc_warning(&t, DC_CONF_DATABASE_STATE_FILE, "database: loader-state-file has no effect without memory-limit (%s: every zone stays in memory, so there is no hot list to warm from)\n", why);
     if (db->warm_before_serve && no_limit)
@@ -2051,11 +2062,15 @@ KARIDNS_TOOL_FN void kc_db_memory(const server_config_t *cfg, const kc_msum_t *m
     in.have_records = true;
     in.records = ms->records;
     in.ram = ma_host_ram();                             /* (0.7.x: an unset memory-limit is the default from the RAM of the host the server runs on; this one is assumed to be it) */
-    in.limit = ma_effective_limit(db->memory_limit, db->memory_limit_unlimited, kc_db_uses_store(cfg), in.ram, &in.limit_default);
-    if (in.limit_default) {
+    ma_limit_t lim;
+    ma_limit_resolve(db->memory_limit, db->memory_limit_unlimited, db->memory_limit_auto, db->memory_limit_pct, kc_db_uses_store(cfg), in.ram, &lim);
+    in.limit = lim.limit;
+    in.limit_default = lim.is_default;
+    in.limit_auto = lim.is_auto;
+    in.limit_pct = lim.pct;
+    {                                                   /* (the default, `auto`, `<N>%`: what the server computes from the RAM, here from this host's) */
         char d[400];
-        ma_text_default(d, sizeof(d), in.limit, in.ram);
-        dns_diag(DIAG_INFO, DC_DB_MEMORY_ESTIMATE, NULL, 0, "%s (the RAM of this host)\n", d);
+        if (ma_text_limit(d, sizeof(d), &lim, in.ram) > 0) dns_diag(DIAG_INFO, DC_DB_MEMORY_ESTIMATE, NULL, 0, "%s (the RAM of this host)\n", d);
     }
     in.fetch_conc = db->fetch_concurrency ? db->fetch_concurrency : (db->loader_threads ? db->loader_threads : 1) * KARIDNS_DB_FETCH_CONC_PER_THREAD;
     if (kc_db_uses_store(cfg)) in.store_mode = db->store_mode == 1 ? MA_STORE_MAP : db->store_mode == 2 ? MA_STORE_COPY : kc_db_store_on_zfs(cfg) ? MA_STORE_COPY : MA_STORE_MAP;      /* (0.7 D6: the store is the directory; the loader keeps no table) */

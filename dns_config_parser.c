@@ -6667,11 +6667,9 @@ static int db_take_string(token_ctx_t *ctx, const char *scope, const char *key, 
 
 /* "<key> <number>;" with an optional K/M/G suffix (1024 based) when allow_suffix.  Digits only, lo..hi. */
 /* word: a keyword ("unlimited") that stands for `word_value` (NULL: none) */
-static int db_take_uint_word(token_ctx_t *ctx, const char *key, bool allow_suffix, uint64_t lo, uint64_t hi, const char *word, uint64_t word_value,
-                             uint64_t *out) {
-  conf_token_t tok = get_next_token(ctx);
-  if (tok.type != TOKEN_STRING || !tok.value) { free_token(&tok); return -1; }
-  const char *s = tok.value;
+/* the value of db_take_uint_word() from its text `s` (reported when it is bad): 0 and *out, or -1 */
+static int db_uint_word_value(token_ctx_t *ctx, const char *key, const char *s, bool allow_suffix, uint64_t lo, uint64_t hi, const char *word, uint64_t word_value,
+                              uint64_t *out) {
   bool ok = false;
   uint64_t v = 0;
   if (word && strcasecmp(s, word) == 0) {
@@ -6697,10 +6695,20 @@ static int db_take_uint_word(token_ctx_t *ctx, const char *key, bool allow_suffi
     snprintf(expected, sizeof(expected), "%llu..%llu%s", (unsigned long long)lo, (unsigned long long)hi,
              allow_suffix ? ", K/M/G suffix allowed" : "");
     report_bad_value(ctx, NULL, key, s, expected);
-    free_token(&tok);
     return -1;
   }
+  *out = v;
+  return 0;
+}
+
+static int db_take_uint_word(token_ctx_t *ctx, const char *key, bool allow_suffix, uint64_t lo, uint64_t hi, const char *word, uint64_t word_value,
+                             uint64_t *out) {
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type != TOKEN_STRING || !tok.value) { free_token(&tok); return -1; }
+  uint64_t v = 0;
+  int rc = db_uint_word_value(ctx, key, tok.value, allow_suffix, lo, hi, word, word_value, &v);
   free_token(&tok);
+  if (rc != 0) return -1;
   tok = get_next_token(ctx);
   if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
   free_token(&tok);
@@ -6863,9 +6871,36 @@ static int parse_database_option(token_ctx_t *ctx, database_config_t *db, const 
     return 0;
   }
   if (strcmp(key, "memory-limit") == 0) {     /* K, M, G suffixes (up to 1024G) or `unlimited` (every database zone stays in memory); unset = the default from the RAM (0.7.x, dns_mem_advice.h) */
-    if (db_take_uint_word(ctx, key, true, KARIDNS_DB_MEMORY_LIMIT_MIN, KARIDNS_DB_MEMORY_LIMIT_MAX, "unlimited", 0, &u) != 0) return -1;
-    db->memory_limit = u;
-    db->memory_limit_unlimited = u == 0;
+    db->memory_limit = 0;
+    db->memory_limit_unlimited = db->memory_limit_auto = false;
+    db->memory_limit_pct = 0;
+    /* 0.7.x: `auto` (the default formula, written) and `<N>%` (N percent of the RAM, 1..100) besides a size and `unlimited` */
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type != TOKEN_STRING || !tok.value) { free_token(&tok); return -1; }
+    const char *s = tok.value;
+    const size_t sl = strlen(s);
+    int rc = 0;
+    if (strcasecmp(s, "auto") == 0) {
+      db->memory_limit_auto = true;
+    } else if (sl >= 1 && s[sl - 1] == '%') {
+      unsigned p = 0;
+      size_t i = 0;
+      for (; i + 1 < sl && isdigit((unsigned char)s[i]) && p <= 100; i++) p = p * 10 + (unsigned)(s[i] - '0');
+      if (i == 0 || i + 1 != sl || p < 1 || p > 100) {
+        report_bad_value(ctx, NULL, key, s, "1%..100% of the RAM, a size (1048576..1099511627776, K/M/G suffix allowed), unlimited or auto");
+        rc = -1;
+      } else {
+        db->memory_limit_pct = (uint8_t)p;
+      }
+    } else if ((rc = db_uint_word_value(ctx, key, s, true, KARIDNS_DB_MEMORY_LIMIT_MIN, KARIDNS_DB_MEMORY_LIMIT_MAX, "unlimited", 0, &u)) == 0) {
+      db->memory_limit = u;
+      db->memory_limit_unlimited = u == 0;
+    }
+    free_token(&tok);
+    if (rc != 0) return -1;
+    tok = get_next_token(ctx);
+    if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
+    free_token(&tok);
     return 0;
   }
   if (strcmp(key, "acl-ceiling") == 0) {

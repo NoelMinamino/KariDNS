@@ -347,3 +347,8 @@
 "90m"
 "1h"
 "1d"
+"database"
+"memory-limit"
+"auto"
+"25%"
+"100%"

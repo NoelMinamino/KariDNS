@@ -556,7 +556,90 @@ static void test_default_limit(void) {
     CHECK(!e.limit_default, "unlimited is not a default");
 }
 
+/* 0.7.x: memory-limit auto and <N>%: the value from the RAM, the minimum, the start line, and how the sizing lines, the status and the advice name them */
+static void test_auto_pct(void) {
+    char t[1100];
+    ma_limit_t l;
+    const uint64_t G = 1ull << 30, M = 1ull << 20;
+    ma_limit_resolve(0, false, true, 0, true, G, &l);
+    CHECK(l.limit == 384 * M && l.is_auto && !l.is_default && !l.pct && !l.raised, "auto, 1 GB: %llu", (unsigned long long)l.limit);
+    ma_limit_resolve(0, false, true, 0, false, G, &l);
+    CHECK(l.limit == 384 * M && l.is_auto, "auto without the store: the formula all the same (written)");
+    ma_limit_resolve(0, false, true, 0, true, 0, &l);
+    CHECK(l.limit == 384 * M, "auto, the RAM not known: as for 1 GB");
+    ma_limit_resolve(0, false, false, 25, true, 4 * G, &l);
+    CHECK(l.limit == G && l.pct == 25 && !l.raised && l.share == G, "25%% of 4 GB: %llu", (unsigned long long)l.limit);
+    ma_limit_resolve(0, false, false, 25, false, 4 * G, &l);
+    CHECK(l.limit == G, "25%% without the store");
+    ma_limit_resolve(0, false, false, 33, true, 1000 * M + 12345, &l);
+    CHECK(l.limit == 330 * M && (l.limit & (M - 1)) == 0, "rounded down to a MiB: %llu", (unsigned long long)l.limit);
+    ma_limit_resolve(0, false, false, 100, true, 16 * G, &l);
+    CHECK(l.limit == 16 * G, "100%%");
+    ma_limit_resolve(0, false, false, 100, true, 4096 * G, &l);
+    CHECK(l.limit == 1024 * G, "at most 1 TiB");
+    ma_limit_resolve(0, false, false, 5, true, G, &l);
+    CHECK(l.limit == MA_DEFAULT_MIN && l.raised && l.share == 51 * M, "5%% of 1 GB = 51M, raised to 64M: %llu %llu", (unsigned long long)l.limit, (unsigned long long)l.share);
+    ma_limit_resolve(0, false, false, 50, true, 0, &l);
+    CHECK(l.limit == 512 * M, "50%%, the RAM not known: of 1 GB");
+    ma_limit_resolve(0, false, false, 25, true, UINT64_MAX, &l);
+    CHECK(l.limit == 1024 * G, "no overflow at the largest RAM");
+    /* the other forms are ma_effective_limit()'s */
+    ma_limit_resolve(512 * M, false, false, 0, true, G, &l);
+    CHECK(l.limit == 512 * M && !l.is_default && !l.is_auto && !l.pct, "a size");
+    ma_limit_resolve(0, true, false, 0, true, G, &l);
+    CHECK(l.limit == 0, "unlimited");
+    ma_limit_resolve(0, false, false, 0, true, G, &l);
+    CHECK(l.limit == 384 * M && l.is_default, "not written, store");
+    ma_limit_resolve(0, false, false, 0, false, G, &l);
+    CHECK(l.limit == 0 && !l.is_default, "not written, no store: none (unchanged)");
+    /* the start lines */
+    ma_limit_resolve(0, false, true, 0, true, G, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, G) > 0 && strstr(t, "memory-limit auto: 384M is used (half of the 1.0 GB of RAM above 256 MB, at least 64M)"), "auto line: %s", t);
+    ma_limit_resolve(0, false, false, 25, true, 4 * G, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, 4 * G) > 0 && strstr(t, "memory-limit 25%: 1G is used (25% of the 4.0 GB of RAM)"), "pct line: %s", t);
+    ma_limit_resolve(0, false, false, 5, true, G, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, G) > 0 && strstr(t, "memory-limit 5%: 5% of the 1.0 GB of RAM is 51M, below the minimum of 64M: 64M is used"), "raised line: %s", t);
+    ma_limit_resolve(0, false, false, 50, true, 0, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, 0) > 0 && strstr(t, "the RAM is not known: 1 GB is assumed"), "pct, RAM unknown: %s", t);
+    ma_limit_resolve(0, false, false, 0, true, G, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, G) > 0 && strstr(t, "memory-limit is not set: 384M is used"), "the default line as before: %s", t);
+    ma_limit_resolve(512 * M, false, false, 0, true, G, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, G) == 0 && t[0] == '\0', "a size: no line");
+    ma_limit_resolve(0, true, false, 0, true, G, &l);
+    CHECK(ma_text_limit(t, sizeof(t), &l, G) == 0, "unlimited: no line");
+    /* the sizing lines, the status and the advice: the form, and the recommendation as a share of the RAM */
+    ma_est_t e;
+    ma_in_t in = mk(1000000, 11000000, G);
+    in.ram = 4 * G;
+    in.limit_pct = 25;
+    ma_estimate(&in, &e);
+    ma_text_estimate(t, sizeof(t), &e);
+    CHECK(strstr(t, "memory-limit 1G (25% of 4.0 GB of RAM) keeps") != NULL, "estimate names the share: %s", t);
+    ma_text_status(t, sizeof(t), &e);
+    CHECK(strstr(t, "memory-limit=1G (25%) fit=") != NULL, "status: %s", t);
+    ma_text_advice(t, sizeof(t), &e);
+    CHECK(e.level >= MA_LEVEL_NOTICE && strstr(t, "recommended 2688M or 66%") != NULL, "advice gives the share: %s", t);
+    in.limit_pct = 0;
+    in.limit_auto = true;
+    ma_estimate(&in, &e);
+    ma_text_estimate(t, sizeof(t), &e);
+    CHECK(strstr(t, "memory-limit 1G (auto from 4.0 GB of RAM) keeps") != NULL, "estimate names auto: %s", t);
+    ma_text_status(t, sizeof(t), &e);
+    CHECK(strstr(t, "memory-limit=1G (auto) fit=") != NULL, "status auto: %s", t);
+    in.limit_auto = false;
+    in.ram = G;                                                  /* the recommendation is above the RAM: no share */
+    ma_estimate(&in, &e);
+    ma_text_advice(t, sizeof(t), &e);
+    CHECK(strstr(t, "recommended 2688M (") != NULL && strstr(t, "2688M or") == NULL, "no share above the RAM: %s", t);
+    in.limit = 0;                                                /* (no limit: nothing is auto or a share) */
+    in.limit_auto = true;
+    in.limit_pct = 10;
+    ma_estimate(&in, &e);
+    CHECK(!e.limit_auto && e.limit_pct == 0, "no limit: no form");
+}
+
 int main(void) {
+    test_auto_pct();
     test_default_limit();
     test_arc();
     test_w9_points();
