@@ -54,18 +54,18 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # the caches (tests/ci_cache_env.sh) before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: freebsd-pkg-${{ inputs.release }}-
 
       - name: Restore the compiler cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/ccache
           key: ccache-${{ inputs.release }}-build-${{ github.run_id }}-${{ github.run_attempt }}
@@ -170,7 +170,7 @@ jobs:
             echo "::endgroup::"
 
       - name: Upload the build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ github.run_attempt }}
           path: freebsd-bins.tar.zst
@@ -180,14 +180,14 @@ jobs:
 
       - name: Save the package cache
         if: env.CI_SAVE_CACHE == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save the compiler cache
         if: env.CI_SAVE_CACHE == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache/ccache
           key: ccache-${{ inputs.release }}-build-${{ github.run_id }}-${{ github.run_attempt }}
@@ -215,16 +215,16 @@ jobs:
         part: [unit, asan]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Download the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
@@ -335,15 +335,15 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
@@ -396,15 +396,15 @@ jobs:
     timeout-minutes: 45   # (as build-and-test: a slow artifact download or package mirror is not a failure of the tests)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
@@ -511,7 +511,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -532,13 +532,13 @@ jobs:
 
       - name: Download the build
         if: steps.paths.outputs.run == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
         if: steps.paths.outputs.run == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
