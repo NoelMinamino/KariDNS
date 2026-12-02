@@ -337,19 +337,20 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup MSYS2 and MinGW-w64 toolchain
+      # MSYS2 itself (its package cache is kept by the action, cache: true); the package databases and the packages come in the next step, with
+      # retries: a stalled link from one runner to mirror.msys2.org ("Operation too slow") failed the whole job twice on 2026-12-02 (CI flake row 119)
+      - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          update: true
-          install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-libidn2
-            mingw-w64-x86_64-pkgconf
-            make
-            perl
+          update: false
+          cache: true
+
+      - name: Install the MinGW-w64 toolchain (pacman, retried)
+        shell: msys2 {0}
+        run: |
+          sh tests/ci_pacman_install.sh mingw-w64-x86_64-gcc mingw-w64-x86_64-openssl mingw-w64-x86_64-zlib mingw-w64-x86_64-libidn2 \
+            mingw-w64-x86_64-pkgconf make perl
 
       # --with-idn2=yes: dag must convert IDNs as dig does on every OS; without pkgconf ./configure did not find libidn2 and built dag without it
       - name: Build dag.exe

@@ -352,18 +352,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup MSYS2 and MinGW-w64 toolchain
+      # (as in ci.yml: the databases and packages with retries, CI flake row 119)
+      - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          update: true
-          install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-libidn2
-            make
-            zip
+          update: false
+          cache: true
+
+      - name: Install the MinGW-w64 toolchain (pacman, retried)
+        shell: msys2 {0}
+        run: |
+          sh tests/ci_pacman_install.sh mingw-w64-x86_64-gcc mingw-w64-x86_64-openssl mingw-w64-x86_64-zlib mingw-w64-x86_64-libidn2 make zip
 
       - name: Build dag.exe and ZIP package in MSYS2
         shell: msys2 {0}
