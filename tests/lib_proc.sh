@@ -133,6 +133,17 @@ kari_test_conf() {
         /^control-channel[ \t]*\{/ { print "    socket \"" sock "\";" }' "$1" > "$2"
 }
 
+# kari_private_zones ROOT DIR : a private copy of the zone files for a test that edits them (a serial, an appended $INCLUDE): DIR/zones is a copy of ROOT/tests/zones (readable by every
+# user: the server runs as nobody) and DIR/karidns.conf is ROOT/tests/karidns-test.conf with the zone files of ./tests/zones/ read from there.  A test must never edit the tracked
+# files in the tree: run as root it leaves them root-owned (an edit that is put back by mv of a copy made by root) or changed (a test that was killed).  DIR is a directory under TMPDIR.
+kari_private_zones() {
+    mkdir -p "$2/zones" || return 1
+    cp -R "$1/tests/zones/." "$2/zones/" || return 1
+    chmod 755 "$2" "$2/zones" && chmod -R a+rX "$2/zones" || return 1
+    sed "s#\"[.]/tests/zones/#\"$2/zones/#" "$1/tests/karidns-test.conf" > "$2/karidns.conf"
+    chmod 644 "$2/karidns.conf"
+}
+
 # kari_ctl_conf SRC DST SOCKET : the karictl.conf SRC (tests/karictl-test.conf) with the `socket` of the test's server
 # (mode 0600, as karictl wants it).
 kari_ctl_conf() {

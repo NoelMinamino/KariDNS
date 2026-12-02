@@ -44,11 +44,14 @@ GENERATE_BAD_WIDTH="tests/zones/generate_bad_width.zone"
 FUZZ_RUNS="${FUZZ_RUNS-1000}"          # Default runs per fuzz target for quick CI smoke test
 FUZZ_SMOKE_SECONDS="${FUZZ_SMOKE_SECONDS:-5}" # Time limit per target (used if FUZZ_RUNS is empty)
 
+# Every log and scratch file of this test goes to OUT (a directory under TMPDIR), never into the source tree (a test run as root would leave root-owned files there).
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/kari_san_smoke.XXXXXX") || exit 1
 FAILED=0
 log_fail() { echo "  -> FAIL: $1"; FAILED=1; }
 log_ok()   { echo "  -> OK: $1"; }
 
 cleanup() {
+    if [ "${FAILED:-0}" = 0 ]; then rm -rf "$OUT"; else echo "(logs kept in $OUT)"; fi
     kari_kill_tree "${KARIDNS_PID:-}"
     kari_kill_conf "$SERVER_CONF"
 }
@@ -67,9 +70,9 @@ echo ""
 echo "=========================================="
 echo "Step 0.5: karictl tsig-keygen"
 echo "=========================================="
-./karictl tsig-keygen smoke-test-key > tsig_keygen.log 2>&1
-if ! grep -q 'key "smoke-test-key"' tsig_keygen.log || ! grep -q "algorithm hmac-sha256" tsig_keygen.log; then
-    log_fail "karictl tsig-keygen produced unexpected output (see tsig_keygen.log)"
+./karictl tsig-keygen smoke-test-key > $OUT/tsig_keygen.log 2>&1
+if ! grep -q 'key "smoke-test-key"' $OUT/tsig_keygen.log || ! grep -q "algorithm hmac-sha256" $OUT/tsig_keygen.log; then
+    log_fail "karictl tsig-keygen produced unexpected output (see $OUT/tsig_keygen.log)"
 else
     log_ok "karictl tsig-keygen"
 fi
@@ -78,38 +81,38 @@ echo ""
 echo "=========================================="
 echo "Step 0.6: karictl-asan secret overflow protection (400+ chars base64 secret)"
 echo "=========================================="
-cat << 'EOF' > karictl_overflow_test.conf
+cat << 'EOF' > $OUT/karictl_overflow_test.conf
 key "karictl" {
     algorithm hmac-sha256;
     secret "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 };
 EOF
-chmod 600 karictl_overflow_test.conf   # karictl refuses a karictl.conf with the secret that others can read
+chmod 600 $OUT/karictl_overflow_test.conf   # karictl refuses a karictl.conf with the secret that others can read
 
-./karictl-asan -f karictl_overflow_test.conf status > karictl_overflow.log 2>&1 || true
-if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" karictl_overflow.log; then
-    log_fail "karictl-asan stack-buffer-overflow on oversized secret (see karictl_overflow.log)"
-    tail -n 30 karictl_overflow.log
-elif ! grep -q "Secret in config too long" karictl_overflow.log; then
-    log_fail "karictl-asan did not reject oversized secret properly (see karictl_overflow.log)"
-    cat karictl_overflow.log
+./karictl-asan -f $OUT/karictl_overflow_test.conf status > $OUT/karictl_overflow.log 2>&1 || true
+if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" $OUT/karictl_overflow.log; then
+    log_fail "karictl-asan stack-buffer-overflow on oversized secret (see $OUT/karictl_overflow.log)"
+    tail -n 30 $OUT/karictl_overflow.log
+elif ! grep -q "Secret in config too long" $OUT/karictl_overflow.log; then
+    log_fail "karictl-asan did not reject oversized secret properly (see $OUT/karictl_overflow.log)"
+    cat $OUT/karictl_overflow.log
 else
     log_ok "karictl-asan oversized secret safely rejected without ASan error"
 fi
-rm -f karictl_overflow_test.conf karictl_overflow.log
+rm -f $OUT/karictl_overflow_test.conf $OUT/karictl_overflow.log
 
 echo ""
 echo "=========================================="
 echo "Step 1: Unit-level ASan/UBSan (dns_wire / dns_zone_parser / dns_config_parser)"
 echo "=========================================="
 if [ -x test_asan_overflow ]; then
-    ./test_asan_overflow > unit_asan.log 2>&1
+    ./test_asan_overflow > $OUT/unit_asan.log 2>&1
 else
-    kari_make asan_test > unit_asan.log 2>&1
+    kari_make asan_test > $OUT/unit_asan.log 2>&1
 fi
-if [ $? -ne 0 ] || grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" unit_asan.log; then
-    log_fail "make asan_test (see unit_asan.log)"
-    tail -n 40 unit_asan.log
+if [ $? -ne 0 ] || grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" $OUT/unit_asan.log; then
+    log_fail "make asan_test (see $OUT/unit_asan.log)"
+    tail -n 40 $OUT/unit_asan.log
 else
     log_ok "make asan_test"
 fi
@@ -119,9 +122,9 @@ echo "=========================================="
 echo "Step 2: karicheck-asan (conf / zone / \$INCLUDE)"
 echo "=========================================="
 if [ -f "$CONF_FILE" ]; then
-    ./karicheck-asan conf "$CONF_FILE" > karicheck_conf_asan.log 2>&1
-    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" karicheck_conf_asan.log; then
-        log_fail "karicheck-asan conf (see karicheck_conf_asan.log)"
+    ./karicheck-asan conf "$CONF_FILE" > $OUT/karicheck_conf_asan.log 2>&1
+    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" $OUT/karicheck_conf_asan.log; then
+        log_fail "karicheck-asan conf (see $OUT/karicheck_conf_asan.log)"
     else
         log_ok "karicheck-asan conf"
     fi
@@ -142,10 +145,10 @@ for pair in "$ZONE_FILE:$ZONE_NAME:normal" \
     zname=$(echo "$pair" | cut -d: -f2)
     label=$(echo "$pair" | cut -d: -f3)
     if [ -f "$zfile" ]; then
-        ./karicheck-asan zone "$zname" "$zfile" > karicheck_zone_asan.log 2>&1
-        if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" karicheck_zone_asan.log; then
-            log_fail "karicheck-asan zone [$label] (see karicheck_zone_asan.log)"
-            tail -n 40 karicheck_zone_asan.log
+        ./karicheck-asan zone "$zname" "$zfile" > $OUT/karicheck_zone_asan.log 2>&1
+        if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" $OUT/karicheck_zone_asan.log; then
+            log_fail "karicheck-asan zone [$label] (see $OUT/karicheck_zone_asan.log)"
+            tail -n 40 $OUT/karicheck_zone_asan.log
         else
             log_ok "karicheck-asan zone [$label] (ASan clean; pass/reject judged separately by karicheck's own exit code)"
         fi
@@ -162,12 +165,12 @@ echo "=========================================="
 if command -v sqlite3 >/dev/null 2>&1; then
     [ -x karidns-zone-asan ] || make karidns-zone-asan DB_DRIVERS="sqlite3 postgresql" >/dev/null 2>&1 || make karidns-zone-asan DB_DRIVERS="sqlite3" >/dev/null 2>&1
     if [ -x karidns-zone-asan ]; then
-        ZONE=./karidns-zone-asan sh tests/run_karidns_zone_test.sh > karidns_zone_asan.log 2>&1
+        ZONE=./karidns-zone-asan sh tests/run_karidns_zone_test.sh > $OUT/karidns_zone_asan.log 2>&1
         if [ $? -eq 0 ]; then
             log_ok "karidns-zone-asan (tests/run_karidns_zone_test.sh)"
         else
-            log_fail "karidns-zone-asan (see karidns_zone_asan.log)"
-            tail -5 karidns_zone_asan.log
+            log_fail "karidns-zone-asan (see $OUT/karidns_zone_asan.log)"
+            tail -5 $OUT/karidns_zone_asan.log
         fi
     else
         echo "  -> SKIP: karidns-zone-asan could not be built (no SQLite3 library?)"
@@ -182,7 +185,7 @@ echo "Step 3: karidns-asan / karidns-tsan quick start-query-stop"
 echo "=========================================="
 for variant in asan tsan; do
     bin="./karidns-$variant"
-    logf="server_${variant}_smoke.log"
+    logf="$OUT/server_${variant}_smoke.log"
     if [ ! -x "$bin" ]; then
         echo "  -> SKIP: $bin not built"
         continue
@@ -199,28 +202,28 @@ for variant in asan tsan; do
     ./karictl-asan -f "$CTL_CONF" reload >/dev/null 2>&1
 
     # status/notify/retransfer/zonestatus のIPCコマンドも一通り実行しておく
-    ./karictl-asan -f "$CTL_CONF" status > "karictl_status_${variant}.log" 2>&1
-    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "karictl_status_${variant}.log"; then
-        log_fail "$variant karictl status (see karictl_status_${variant}.log)"
+    ./karictl-asan -f "$CTL_CONF" status > "$OUT/karictl_status_${variant}.log" 2>&1
+    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "$OUT/karictl_status_${variant}.log"; then
+        log_fail "$variant karictl status (see $OUT/karictl_status_${variant}.log)"
     fi
-    if ! grep -q "version: KariDNS" "karictl_status_${variant}.log"; then
+    if ! grep -q "version: KariDNS" "$OUT/karictl_status_${variant}.log"; then
         log_fail "$variant karictl status did not return expected output"
-        cat "karictl_status_${variant}.log"
+        cat "$OUT/karictl_status_${variant}.log"
     fi
 
-    ./karictl-asan -f "$CTL_CONF" zonestatus "$ZONE_NAME" > "karictl_zonestatus_${variant}.log" 2>&1
-    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "karictl_zonestatus_${variant}.log"; then
-        log_fail "$variant karictl zonestatus (see karictl_zonestatus_${variant}.log)"
+    ./karictl-asan -f "$CTL_CONF" zonestatus "$ZONE_NAME" > "$OUT/karictl_zonestatus_${variant}.log" 2>&1
+    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "$OUT/karictl_zonestatus_${variant}.log"; then
+        log_fail "$variant karictl zonestatus (see $OUT/karictl_zonestatus_${variant}.log)"
     fi
 
-    ./karictl-asan -f "$CTL_CONF" notify "$ZONE_NAME" > "karictl_notify_${variant}.log" 2>&1
-    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "karictl_notify_${variant}.log"; then
-        log_fail "$variant karictl notify (see karictl_notify_${variant}.log)"
+    ./karictl-asan -f "$CTL_CONF" notify "$ZONE_NAME" > "$OUT/karictl_notify_${variant}.log" 2>&1
+    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "$OUT/karictl_notify_${variant}.log"; then
+        log_fail "$variant karictl notify (see $OUT/karictl_notify_${variant}.log)"
     fi
 
-    ./karictl-asan -f "$CTL_CONF" retransfer "$ZONE_NAME" > "karictl_retransfer_${variant}.log" 2>&1
-    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "karictl_retransfer_${variant}.log"; then
-        log_fail "$variant karictl retransfer (see karictl_retransfer_${variant}.log)"
+    ./karictl-asan -f "$CTL_CONF" retransfer "$ZONE_NAME" > "$OUT/karictl_retransfer_${variant}.log" 2>&1
+    if grep -qE "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "$OUT/karictl_retransfer_${variant}.log"; then
+        log_fail "$variant karictl retransfer (see $OUT/karictl_retransfer_${variant}.log)"
     fi
     ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 +tcp +short >/dev/null 2>&1 &
     PID1=$!
@@ -283,9 +286,9 @@ for target in $FUZZ_ALL_TARGETS; do
     fi
     mkdir -p "$FUZZ_NEW_DIR/$target"
     if [ -n "${FUZZ_RUNS:-}" ] && [ "$FUZZ_RUNS" -gt 0 ]; then
-        "$bin" -runs="$FUZZ_RUNS" -close_fd_mask=3 "$FUZZ_NEW_DIR/$target" "$corpus" > "fuzz_${target}.log" 2>&1 &
+        "$bin" -runs="$FUZZ_RUNS" -close_fd_mask=3 "$FUZZ_NEW_DIR/$target" "$corpus" > "$OUT/fuzz_${target}.log" 2>&1 &
     else
-        "$bin" -max_total_time="${FUZZ_SMOKE_SECONDS:-5}" -close_fd_mask=3 "$FUZZ_NEW_DIR/$target" "$corpus" > "fuzz_${target}.log" 2>&1 &
+        "$bin" -max_total_time="${FUZZ_SMOKE_SECONDS:-5}" -close_fd_mask=3 "$FUZZ_NEW_DIR/$target" "$corpus" > "$OUT/fuzz_${target}.log" 2>&1 &
     fi
     pids="$pids $target:$!"
 done
@@ -295,8 +298,8 @@ for tp in $pids; do
     pid="${tp##*:}"
     wait $pid
     if [ $? -ne 0 ]; then
-        log_fail "$target (see fuzz_${target}.log)"
-        tail -n 40 "fuzz_${target}.log"
+        log_fail "$target (see $OUT/fuzz_${target}.log)"
+        tail -n 40 "$OUT/fuzz_${target}.log"
     else
         if [ -n "${FUZZ_RUNS:-}" ] && [ "$FUZZ_RUNS" -gt 0 ]; then
             log_ok "$target (${FUZZ_RUNS} runs, no crash)"

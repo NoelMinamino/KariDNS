@@ -151,11 +151,17 @@ burst() {   # burst LABEL "database statements"
     echo "  attach: count=$(sf store.attach.count) p50=$(sf store.attach.p50_us) us p99=$(sf store.attach.p99_us) us; cold: attach=$(sf store.cold.attach) fetch=$(sf store.cold.fetch) timeout=$(sf store.cold.timeout) p50=$(sf store.cold.p50_us) us p99=$(sf store.cold.p99_us) us"
     WOK=$(sf store.attach.worker.ok); WOK=${WOK:-0}
     echo "  worker attach: ok=$WOK mean=$(sf store.attach.worker.mean_us) us not_resident=$(sf store.attach.worker.not_resident) claimed=$(sf store.attach.worker.claimed) failed=$(sf store.attach.worker.failed) declined=$(sf store.attach.worker.declined) full=$(sf store.attach.worker.full) registered=$(sf store.attach.worker.registered) dropped=$(sf store.attach.worker.dropped); parked: $($KA dbstatus | grep '^queries:')"
+    echo "  residency table: hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) entries=$(sf store.cold_page.res_entries)"
     MODE=$(sf store.mode)
     PARKED=$($KA dbstatus 2>/dev/null | sed -n 's/^queries: .* parked=\([0-9]*\) .*/\1/p' | head -1); PARKED=${PARKED:-0}
     if [ "$MODE" = map ]; then
         [ "$WOK" -ge $((NZ / 2)) ] && pass "$label: the workers attached $WOK of the $NZ zones themselves (MAP mode, the images are in the page cache)" || fail "$label: only $WOK zones were attached by the workers (not_resident=$(sf store.attach.worker.not_resident))"
-        [ "$PARKED" -le $((NZ / 5)) ] && pass "$label: $PARKED queries parked (the burst was answered without parking)" || fail "$label: $PARKED of $NZ queries parked"
+        # Since flake 103 a worker asks the kernel nothing (no mincore()): the residency table knows an image page only after a store thread has read it (or the residency thread has looked at it, on
+        # its next tick), so the FIRST query that touches an image page of a restarted server goes to a store thread; the other zones of that page (about four of a 4 KiB page here) are attached by the
+        # workers.  The floor of parked queries is the number of image pages (segments.used_bytes / page size), not zero.  The bound has room for the records that straddle a page.
+        PAGES=$(( $(sf store.segments.used_bytes) / $(getconf PAGESIZE) ))
+        echo "  image pages: $PAGES (segments.used_bytes $(sf store.segments.used_bytes))"
+        [ "$PARKED" -le $((PAGES + PAGES / 5 + NZ / 100)) ] && pass "$label: $PARKED queries parked (the first touch of each of the $PAGES image pages; the rest was attached by the workers)" || fail "$label: $PARKED of $NZ queries parked (the $PAGES image pages hold fewer first touches)"
         [ "$(sf store.attach.worker.registered)" -ge $((WOK - WOK / 100 - 5)) ] 2>/dev/null && pass "$label: the store threads registered the zones the workers attached ($(sf store.attach.worker.registered) of $WOK)" || fail "$label: registered=$(sf store.attach.worker.registered) of $WOK"
     else
         [ "$WOK" = 0 ] && pass "$label: $MODE mode: the workers attached nothing (the store threads did)" || fail "$label: $MODE mode, but the workers attached $WOK zones"
@@ -205,12 +211,12 @@ start_srv
 # the TCP path of a worker attaches a zone too (the first touch of a stored zone over TCP)
 W0=$(sf store.attach.worker.ok); W0=${W0:-0}
 TBAD=0
-for k in 7 1007 2007 3007 4007 5007; do      # (a few zones: the pages of a record that mincore() does not call resident go to a store thread, a few in a hundred)
+for k in 7 8 9 10 11 12 13 14; do            # (eight zones in a row: the first touch of an image page goes to a store thread, which makes the page known to the residency table; a neighbour on it is attached by a worker)
     TOUT=$(perl tests/db/tcp_query.pl "$PA" "www.z$((NZ / 8 + k)).test" A 2>&1)
     [ "$TOUT" = "rcode=0 answers=1" ] || { TBAD=$((TBAD + 1)); echo "  TCP: $TOUT"; }
 done
 W1=$(sf store.attach.worker.ok); W1=${W1:-0}
-[ "$TBAD" = 0 ] && pass "six first-touch queries over TCP are answered" || fail "$TBAD of six first-touch queries over TCP failed"
+[ "$TBAD" = 0 ] && pass "eight first-touch queries over TCP are answered" || fail "$TBAD of eight first-touch queries over TCP failed"
 if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1; not_resident=$(sf store.attach.worker.not_resident))"; fi
 stop_srv
 

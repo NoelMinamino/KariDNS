@@ -91,7 +91,7 @@ mkdir -p "${LOG_DIR}"
 # git operation, a run as the normal user would fail on it).  as_user runs a command line as the user who ran sudo (like root, without sudo);
 # fix_tree_owner gives the files the suite writes itself (tests/.test_logs) back to that user, and, as a safety net, whatever else a test left
 # in the tree as root (the output files that tests write to the working directory: karidns.trace, *.log).  The tests themselves restore
-# or remove what they touch (run_capsicum_axfr_test.sh), build through kari_make (tests/lib_proc.sh) or use a directory under TMPDIR.
+# write only to a directory under TMPDIR (kari_private_zones in tests/lib_proc.sh for a test that edits zone files), build through kari_make (tests/lib_proc.sh) or use a directory under TMPDIR.
 as_user() {
     if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
         su -m "${SUDO_USER}" -c "$1"
@@ -559,8 +559,8 @@ register_test "unit" "bin" "test_fi_misc" "Fault Injection: Dynamic update, cata
 register_test "unit" "bin" "test_fi_dag" "Fault Injection: dag client query packet build and YAML formatting sweeps"
 
 # 2. Zone Transfer / Redundancy (AXFR / IXFR)
-register_test "xfr" "sh" "tests/run_capsicum_axfr_test.sh" "Capsicum sandbox capability mode AXFR" "serial"   # edits tests/zones/example.com.zone (read by other tests) and uses tests/karidns-test.conf
-register_test "xfr" "sh" "tests/run_ixfr_roundtrip_test.sh" "RFC 1995 IXFR incremental diff roundtrip" "serial"   # edits tests/zones/example.com.zone (read by other tests) and uses tests/karidns-test.conf
+register_test "xfr" "sh" "tests/run_capsicum_axfr_test.sh" "Capsicum sandbox capability mode AXFR" "serial"   # fixed port 10053 (tests/karidns-test.conf); the zone files it edits are a private copy under TMPDIR
+register_test "xfr" "sh" "tests/run_ixfr_roundtrip_test.sh" "RFC 1995 IXFR incremental diff roundtrip" "serial"   # fixed port 10053 (tests/karidns-test.conf); the zone files it edits are a private copy under TMPDIR
 register_test "xfr" "sh" "tests/run_xfr_out_of_zone_test.sh" "Out-of-zone records ignored by loader/karicheck; KariDNS primary -> secondary transfer (R-27)"
 register_test "xfr" "sh" "tests/run_xfr_notify_test.sh" "Outbound NOTIFY retransmission/TSIG/reload, transfer client checks and IXFR->AXFR fallback, IXFR serials, OPT in AXFR, retransfer, catalog group change, IXFR between KariDNS servers (R-15, R-16, R-17, D-09, R-19, R-21, R-28, O-06, X-19, X-24)"
 register_test "core" "sh" "tests/run_zone_file_compat_test.sh" "BIND-compatible zone files: case-insensitive mnemonics, CLASSnn/HS, omitted TTL, relative ORIGIN, GENERATE for any type, SINK/ATMA/IPSECKEY gateway 0, tinydns with more than 256 zones (R-22, D-18, D-08, O-11)"

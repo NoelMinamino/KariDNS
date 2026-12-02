@@ -3,6 +3,8 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$(dirname "$0")/lib_proc.sh"
+ROOT="$(cd "$DIR/.." && pwd)"
+cd "$ROOT" || exit 1
 BIN="$DIR/../karidns-asan"
 KARICTL="$DIR/../karictl-asan"
 DAG="$DIR/../dag-asan"
@@ -17,17 +19,19 @@ if [ ! -x "$KARICTL" ]; then
     make karictl-asan
 fi
 
-CONF_FILE="$DIR/karidns-test.conf"
+# The test edits the zone (the serial, one record) and writes the server's log: a private directory under TMPDIR holds a copy of tests/zones and of the configuration, so that the tracked
+# zone file in the tree is never touched (run as root, the old copy-back with mv left it root-owned).
+T=$(mktemp -d "${TMPDIR:-/tmp}/kari_ixfr_rt.XXXXXX") || exit 1
+kari_private_zones "$ROOT" "$T" || { echo "[FAIL] cannot copy the zone files"; exit 1; }
+CONF_FILE="$T/karidns.conf"
+SRV_LOG="$T/server_ixfr.log"
 CTL_CONF="$DIR/karictl-test.conf"
 chmod 0600 "$CTL_CONF" 2>/dev/null || true
-ZONE_FILE="$DIR/zones/example.com.zone"
+ZONE_FILE="$T/zones/example.com.zone"
 TEST_ZONE="$ZONE_FILE"
 
-# Backup original zone
-cp "$ZONE_FILE" "${ZONE_FILE}.orig"
-
 echo "[*] Starting KariDNS..."
-$BIN -f "$CONF_FILE" > server_ixfr.log 2>&1 &
+$BIN -f "$CONF_FILE" > "$SRV_LOG" 2>&1 &
 SERVER_PID=$!
 kari_wait_answer "$DAG" 10053 example.com 20 || true
 
@@ -35,15 +39,14 @@ cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     echo "[*] Stopping KariDNS (PID $SERVER_PID)..."
     kari_kill_tree "${SERVER_PID:-}"
-    # Restore original zone
-    mv "${ZONE_FILE}.orig" "$ZONE_FILE" 2>/dev/null || true
+    rm -rf "$T"
 }
 trap cleanup EXIT INT TERM
 
 check_asan_log() {
-    if grep -qE "(AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:)" server_ixfr.log; then
-        echo "[FAIL] AddressSanitizer/UndefinedBehaviorSanitizer error detected in server_ixfr.log:"
-        cat server_ixfr.log
+    if grep -qE "(AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:)" "$SRV_LOG"; then
+        echo "[FAIL] AddressSanitizer/UndefinedBehaviorSanitizer error detected in the server log:"
+        cat "$SRV_LOG"
         exit 1
     fi
 }
