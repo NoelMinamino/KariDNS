@@ -132,7 +132,7 @@ WH=$(sf store.lock.writer_hold_max_us); RH=$(sf store.lock.records_hold_max_us);
 WH_RAW=$WH
 WS=$(sf store.lock.writer_hold_max_site)
 if [ "$WS" = store_open ]; then
-    WH=$($KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $1 != "store.lock.site.store_open.max_us" { if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
+    WH=$($KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ { seen = 1; if ($1 != "store.lock.site.store_open.max_us" && $2 + 0 > m) m = $2 + 0 } END { if (seen) print m + 0 }')      # (no site key at all: empty, a failure)
 fi
 [ -n "$WS" ] || { fail "store.lock.writer_hold_max_site cannot be read from karictl store -k"; WH=; }
 # what explains a long hold: a store call inside the records lock that waited for room in the journal ring (a disk stall longer than the ring: wr_admit() waits with

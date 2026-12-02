@@ -391,14 +391,24 @@ static void rec_lock_staged(const char *site) {
         nanosleep(&nap, NULL);
         got = pthread_mutex_trylock(&g_rec_mu) == 0;
       } while (!got && mono_ns() < dl);
-      atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+      if (got) atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     }
     if (got) {
       rec_took(site, w0);
       return;
     }
+    /* the lock stayed taken: the stage is given up and the wait goes on as rec_lock() waits (still a waiter), and the wait counts from the first try (records_wait_max_us) */
+    store_put_stage_giveup();                          /* (counted: store.writes.stage_fallbacks) */
+    if (!w0) {                                         /* (cannot be: the first trylock failed) */
+      w0 = mono_ns();
+      atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+    }
+    pthread_mutex_lock(&g_rec_mu);
+    atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+    rec_took(site, w0);
+    return;
   }
-  store_put_stage_giveup();                            /* (counted: store.writes.stage_fallbacks; no stage when the thread is nested, nothing then) */
+  store_put_stage_giveup();                            /* (a nested thread has no stage: nothing counted) */
   rec_lock_at(site);
 }
 static void rec_unlock(void) {
@@ -423,23 +433,24 @@ static void rec_unlock(void) {
 #ifdef KARIDNS_UNIT_TEST
 static pthread_t g_test_hold_th;
 static _Atomic bool g_test_hold_has, g_test_hold_in;
-static _Atomic int g_test_hold_ms;
+static _Atomic bool g_test_hold_release;
 static void *test_hold_main(void *arg) {
   (void)arg;
   rec_lock();
   atomic_store(&g_test_hold_in, true);
-  usleep((useconds_t)atomic_load(&g_test_hold_ms) * 1000u);
+  for (int i = 0; i < 30000 && !atomic_load(&g_test_hold_release); i++) usleep(1000);      /* (the test releases it; 30 s at most) */
   rec_unlock();
   return NULL;
 }
-void db_store_test_rec_hold_start(int ms) {
-  atomic_store(&g_test_hold_ms, ms);
+void db_store_test_rec_hold_start(void) {
+  atomic_store(&g_test_hold_release, false);
   atomic_store(&g_test_hold_in, false);
   if (pthread_create(&g_test_hold_th, NULL, test_hold_main, NULL) != 0) return;
   atomic_store(&g_test_hold_has, true);
   while (!atomic_load(&g_test_hold_in)) usleep(1000);
 }
-void db_store_test_rec_hold_join(void) {
+void db_store_test_rec_hold_release_join(void) {
+  atomic_store(&g_test_hold_release, true);
   if (atomic_exchange(&g_test_hold_has, false)) pthread_join(g_test_hold_th, NULL);
 }
 #endif

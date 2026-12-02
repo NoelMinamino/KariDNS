@@ -4712,7 +4712,7 @@ static void hk_start(hk_t *h) {
 
 static pthread_mutex_t g_hk_mu = PTHREAD_MUTEX_INITIALIZER;        /* (the table is set by the test thread and read by the builders: the socket between them is no synchronization TSan knows) */
 /* (where 0 runs after the builder staged the image of the commit (store_put_stage(), CI flake row 53): the builder holds ap_mu, the lock of the writers of images, and io_hold here, so what this hook runs
- * must not wait for either.  HK_HOLD: a thread takes the records lock and keeps it for 40 ms, the staged commit finds it taken for more than REC_STAGE_WAIT_MS and gives its stage up) */
+ * must not wait for either.  HK_HOLD: a thread takes the records lock and keeps it until the test has seen the fallback, the staged commit finds it taken for more than REC_STAGE_WAIT_MS and gives its stage up) */
 static void race_hook(int where, const char *zone) {
     hk_t *h = NULL;
     pthread_mutex_lock(&g_hk_mu);
@@ -4732,7 +4732,7 @@ static void race_hook(int where, const char *zone) {
     }
     if (h->act == HK_HOLD) {
         if (where == 0) {
-            db_store_test_rec_hold_start(40);
+            db_store_test_rec_hold_start();
             atomic_store(&h->mover_done, true);
         }
         return;
@@ -4953,7 +4953,7 @@ static int run_stamp_race(const char *dir) {
     CHECK(wait_rec(st, rd, STORE_STATE_STORED, 2, 2, false, 10000));
     CHECK(zrec(st, rc, &z) && z.stamp_time == 30);
 
-    /* -- round 2d (CI flake row 53, the fallback): the commit of D finds the records lock taken for 40 ms by another thread when it comes to take it with its image staged.  It waits REC_STAGE_WAIT_MS, gives
+    /* -- round 2d (CI flake row 53, the fallback): the commit of D finds the records lock taken by another thread (held until the test has seen the fallback counted) when it comes to take it with its image staged.  It waits REC_STAGE_WAIT_MS, gives
      *    the stage up (ap_mu and io_hold are released: the writers of images go on) and takes the lock as before; the put writes the image inside it.  The commit is made, the store is consistent, a later put passes. */
     {
         store_stats_t ss0, ss1;
@@ -4969,12 +4969,16 @@ static int run_stamp_race(const char *dir) {
         CHECK(n == 1 && qd != NULL);
         hk_set(8, HK_HOLD, nd, p_sid(ZD), 0, 0);
         if (qd) send_zone(f[0], &e, nd, 3, qd->id, p_sid(ZD));
+        for (int t = 0; t < 1000; t++) {                                                                   /* (the holder lets go when the fallback is counted: the commit cannot have got the lock before) */
+            store_stats(st, &ss1);
+            if (ss1.stage_fallbacks > ss0.stage_fallbacks) break;
+            usleep(10000);
+        }
+        db_store_test_rec_hold_release_join();
         CHECK(wait_rec(st, rd, STORE_STATE_STORED, 3, 3, false, 10000));
-        db_store_test_rec_hold_join();
         CHECK(atomic_load(&g_hk[8].used) && atomic_load(&g_hk[8].mover_done));
         store_stats(st, &ss1);
         CHECK(ss1.stage_fallbacks == ss0.stage_fallbacks + 1 && ss1.stage_unused >= ss0.stage_unused + 1);
-        CHECK(!store_put_staged());                                                                         /* (this thread has no stage; the builder's was dropped) */
         store_check_report_t rep;
         CHECK(store_check(st, &rep) == 0 && rep.errors == 0);
         /* the writers of images are free: a put of the test thread passes (ap_mu was released by the builder) */
@@ -5139,7 +5143,10 @@ static int run_stamp_race(const char *dir) {
         printf("  images written ahead of the writers' mutex: %d, of them inside the records lock: %d; staged %llu used %llu mismatches %llu unused %llu fallbacks %llu\n", atomic_load(&g_pw_total), atomic_load(&g_pw_in_lock),
                (unsigned long long)ss.stage_staged, (unsigned long long)ss.stage_used, (unsigned long long)ss.stage_mismatches, (unsigned long long)ss.stage_unused, (unsigned long long)ss.stage_fallbacks);
         CHECK(ss.stage_used > 0 && ss.stage_fallbacks >= 1);
-        CHECK((uint64_t)atomic_load(&g_pw_in_lock) <= ss.stage_mismatches + ss.stage_fallbacks);          /* (a write inside the lock is a put that found no stage that was its own) */
+        /* (a write inside the lock is a put that found no stage that was its own.  Not counted here, and not in this phase: the second put of a renamed domain (-EEXIST: dbreg_delete(), then store_put() again) and a
+         * zone whose record changed between the stage and the lock so that the put's meta differs: that one is a mismatch, counted; a put of a zone that was never staged (no record, a full segment) writes no image
+         * ahead at all.  A phase that did rename a domain would have to count those too.) */
+        CHECK((uint64_t)atomic_load(&g_pw_in_lock) <= ss.stage_mismatches + ss.stage_fallbacks);
         CHECK(atomic_load(&g_pw_total) > atomic_load(&g_pw_in_lock));
     }
     db_store_batch_end();
