@@ -64,7 +64,8 @@ cleanup() {
     for p in $QPIDS; do kill "$p" 2>/dev/null; done
     for p in ${DIAG_PIDS:-} ${DIAG_DT:-}; do kill "$p" 2>/dev/null; done
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
-    [ "${DT_MOD_BEFORE:-1}" = 0 ] && kldstat -q -n dtraceall 2>/dev/null && kldunload dtraceall 2>/dev/null      # (the capture loaded dtrace: the host is left as it was)
+    # (dtrace's modules stay loaded: on a busy FreeBSD 15.1 host `kldunload dtraceall` with no consumer panicked the kernel, a double fault in a call of
+    #  dtrace.ko`dtrace_trap, the trap hook, once its text was gone)
     kari_kill_conf "$T/a.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
@@ -179,10 +180,9 @@ diag_dtrace_start() {
     DIAG_DT=""
     [ "${FFL_DTRACE:-1}" = 0 ] && return 0
     command -v dtrace > /dev/null 2>&1 || return 0
-    [ -n "${DT_MOD_BEFORE:-}" ] || { kldstat -q -n dtraceall 2>/dev/null && DT_MOD_BEFORE=1 || DT_MOD_BEFORE=0; }
     # Safe probes only: the lockstat provider (hooks compiled into the lock code; they fire when a wait ends, with the time spun or slept) and
     # profile.  The first version put fbt probes on __mtx_lock_sleep: a breakpoint trap in every contended mutex of the whole kernel, on whatever
-    # stack it was; a build host panicked while it was loaded (double fault, kernel stack overflow, the recursion in dtrace.ko`dtrace_trap).
+    # stack it was (a build host had two double faults recursing in dtrace.ko`dtrace_trap around these runs; the second followed a kldunload alone).
     cat > "$T/diag.d" <<'EOF'
 #pragma D option quiet
 #pragma D option dynvarsize=4m
