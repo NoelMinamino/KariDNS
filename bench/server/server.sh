@@ -87,6 +87,9 @@ check) CL=$2; read NAME SIZE < $H/cur; C=$H/run/${NAME}_$SIZE; R=$(sudo cat $C/p
    for c in $m; do case " $ALLOW" in *" $c "*) ;; *) bad=$((bad+1)); echo "VIOLATION lwp $l mask $m not within $CL";; esac; done
  done
  [ $bad = 0 ] && [ $n -gt 0 ] && echo "CPUSET-OK $n threads within $CL" || exit 1 ;;
+tree) read NAME SIZE < $H/cur; C=$H/run/${NAME}_$SIZE; R=$(sudo cat $C/pid)   # the PIDs of the server and its descendants: a change between two runs = a restart
+ ps -ax -o pid= -o ppid= | awk -v r=$R '{p[$1]=$2} END{in_[r]=1; for(k=0;k<8;k++) for(q in p) if(p[q] in in_) in_[q]=1; for(q in in_) print q}' | sort -n | tr "
+" " "; echo ;;
 pids) read NAME SIZE < $H/cur; C=$H/run/${NAME}_$SIZE; sudo cat $C/pid; echo; [ "$(cat $C/withpg 2>/dev/null)" = 1 ] && head -1 $PGD/postmaster.pid ;;
 # ready: the first, the middle and the last domain answer (the load of the zones is done); MAXHALFSECS polls of 0.5 s
 ready) SIZE=$2; MAXI=${3:-600}; i=0

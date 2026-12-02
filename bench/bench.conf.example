@@ -47,6 +47,8 @@ SENDER_THREADS=3                    # -T of both tools; a cell whose knee is cli
 CLIENT_IFACE=em1                    # netmap interface of the client (source-spread mode only; a NIC the client does not need for ssh)
 DNSQPS_EXTRA=""                     # extra dnsqps options for every run, e.g. "--next-hop-mac 02:00:5e:00:53:01"
 
+# PROBE_MAX=400000  PRE_WAIT=120   (environment) the highest rate of the probe run; seconds the driver waits for the server to answer before each run
+
 # ---- what chain.sh walks ----
 CHAIN_SERVERS="k_v07 k_v07min nsd nsdmin knot bind pdns k_v07sq k_v07pg pdnssq pdnspg"
 CHAIN_SIZES="20000 100 1"           # domains per zone set (gen.pl); 1 domain = a fixed point near the old single-domain designs

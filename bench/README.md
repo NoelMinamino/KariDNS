@@ -39,7 +39,9 @@ Data: `gen.pl N` makes N domains `zK.test`, each SOA + 2 NS + 7 A (10 records), 
 6. **Sender threads.** `SENDER_THREADS=3` for both tools by default (`dnsqps -T`, `dnsperf -T`); the flows are sockets (`dnsqps -c FLOWS/T` per thread, `dnsperf -c FLOWS`). KariDNS itself is measured with the sender at 6 threads where 3 are client-bound.
 7. **One server at a time**, each started fresh for a cell (a cell = server x domain count x form; the four or more knees of its flows and tools run against the same process).
 8. **Same data, same queries, same tools** for every server and every row; the settings of every server are in `templates/` and are printed into `SERVER_DIR/run/<name>_<size>/` on every start (keep those files with your results).
-9. **Source-address spread** (optional rows; see below).
+9. **The server must answer, and must not restart.** The probe offers at most `PROBE_MAX` qps (default 400 000, well below the line rate; for a slow server set it much lower, for example 50 000): a flood made PowerDNS overflow its distributor queue and respawn, and it then re-read 20 000 zones for about 80 s, so every following knee run measured a server that did not answer (a false knee of 0). Before **every** run (probe, knee, latency) the driver sends the server a few `dag` queries (the ready check) and waits up to `PRE_WAIT` seconds (120) for answers, saying how long it waited; with no answer it aborts with a clear message (exit 4). It also notes the server's process tree before and after each run; a change is flagged (`restart` = 1, last column of `runs.tsv`) and aborts the cell (exit 4): rerun it, with a lower `PROBE_MAX` if the probe did it.
+10. **Answer size.** Read the knee rows together with the size of the answer. The servers do not answer the same bytes: PowerDNS and BIND answer about 46 octets for the bench's `A` query, KariDNS by default about 90, with the authority section. Compare KariDNS with its `minimal-responses` rows (`k_<tag>min`; `nsdmin` for NSD) before you compare it with a server that answers minimal responses by default; the wire rate (and so the knee at the line rate) depends on it.
+11. **Source-address spread** (optional rows; see below).
 
 ## Layout
 
@@ -74,13 +76,13 @@ Run the driver commands from this directory (`bench/`). If you interrupt a chain
 8. **Summarise.** `perl flags.pl results/raw && perl summ.pl results/raw > summary.md`.
 9. **Clean up** on the hosts: `SERVER_DIR` (zones, databases, the PostgreSQL cluster, run state), `CLIENT_DIR`, any package you installed for the bench, any route you added.
 
-Exit codes of `cell.sh`: 3 the server host is busy, 5 not ready within 10 minutes, 6 a knee failed, 7 pre-flight failed. `chain.sh` stops on 3 and 7 and goes on after 5 and 6.
+Exit codes of `cell.sh`: 3 the server host is busy, 5 not ready within 10 minutes, 6 a knee failed (including exit 4 of `knee.sh`: the server stopped answering or restarted during a run), 7 pre-flight failed. `chain.sh` stops on 3 and 7 and goes on after 5 and 6.
 
 ## Reading the output
 
 `results/raw/` (all local):
 
-* `runs.tsv`, one line per run: `label tool flows size name form phase rate run sent completed lost lostpct sent_qps p50_ms p99_ms rss_max_kib cpu_mean cpu_peak pg_rss_kib pg_cpu_mean pg_cpu_peak arc_bytes snd_rss_kib snd_cpu_mean snd_cpu_peak client_bound_run`. `phase` is `probe` (10 s, high rate, sets the start), `knee` (the 30 s runs of the search) or `lat` (50 % of the knee). Percent columns are of one CPU (400 = four CPUs busy).
+* `runs.tsv`, one line per run: `label tool flows size name form phase rate run sent completed lost lostpct sent_qps p50_ms p99_ms rss_max_kib cpu_mean cpu_peak pg_rss_kib pg_cpu_mean pg_cpu_peak arc_bytes snd_rss_kib snd_cpu_mean snd_cpu_peak client_bound_run restart`. `phase` is `probe` (10 s, high rate, sets the start), `knee` (the 30 s runs of the search) or `lat` (50 % of the knee). Percent columns are of one CPU (400 = four CPUs busy).
 * `knees.txt`: `label knee_qps client_bound_flag`; a knee of 0 means the server did not pass the lowest rate. `knees_cb.tsv`: the same, recomputed by `flags.pl` (authoritative).
 * `starts.tsv`: per cell, the pre-flight line (`CPUSET-OK n threads within CPUS`) and start time, RSS after the load.
 * `<label>.log` the log of each knee search; `runs/` the raw output of each run; `chain.log`.
