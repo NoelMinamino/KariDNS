@@ -5363,17 +5363,22 @@ kernel's page-table lock). One residency thread asks the kernel
 (\fBmincore()\fR, which only sees the pages the process has mapped; the segments
 are mapped with \fBMAP_PREFAULT_READ\fR at the start, which maps the pages that
 are in the cache then) about the used pages of every segment once after the
-start, and then again, in the background, about the pages it knows resident (at
-least 65,536 pages a second, more to end a pass in about 4 s, at most about a
-million); the store threads set the bits of the records they read, and a page
-the worker found without a bit is asked about and set within 100 ms. A bit has
-no age: a zone that leaves memory under \fBmemory\-limit\fR and is asked again
-is attached again by the worker as long as its pages stay mapped (before, the
-knowledge of a page lasted a second, and on a small host whose
-\fBmemory\-limit\fR holds a quarter of the zones about a quarter of the queries
-parked). The page left between the residency thread's last look and the touch is
-the case above (\fBstore.cold_page.res_gone\fR counts the bits a look found
-standing for a page that had left).
+start, and then again, in the background, about the chunks of 4 MiB in which it
+knows a resident page (at least 65,536 pages a second, more to end a pass in
+about 4 s, at most about a million: a pass takes longer when more than about 4
+million image pages, 16 GB, are mapped); the store threads set the bits of the
+records they read. The worker trusts a bit while its chunk was looked at within
+2 s, and asks for a look (without leaving the zone) when that was more than a
+second ago, so the chunks in use stay trusted; a page without a bit, or in a
+chunk not looked at within 2 s, leaves the zone to the store threads and is
+looked at within about 100 ms. So a zone that leaves memory under
+\fBmemory\-limit\fR and is asked again is attached again by the worker as long
+as its pages stay mapped (before, the knowledge of a page lasted a second, and
+on a small host whose \fBmemory\-limit\fR holds a quarter of the zones about a
+quarter of the queries parked), and a page that left memory is trusted at most 2
+s after the last look that found it: that is the case above
+(\fBstore.cold_page.res_gone\fR counts the bits a look found standing for a page
+that had left).
 .PP
 \fBThe first fill and the queries (0.7).\fR A first start (an empty store) or a
 store whose pages are not in the page cache is served while it is built: the

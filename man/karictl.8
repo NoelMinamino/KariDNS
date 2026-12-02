@@ -1478,22 +1478,28 @@ made, and the time of the last one and of the longest (microseconds: one
 \fBmincore(2)\fR pass over the whole index, made by the thread that publishes it
 or opens the store, never a worker)
 .TP 8
-\fBstore.cold_page.res_hit\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_found\fR, \fB.res_entries\fR, \fB.res_cpu_us\fR
+\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_found\fR, \fB.res_entries\fR, \fB.res_cpu_us\fR
 0.7: the residency bitmaps of the segments (one bit a 4 KiB page of the stored
-images) that the worker's attach reads instead of calling \fBmincore(2)\fR:
-looks at a page whose bit was set, and clear (the zone is left to the store
-threads' attach and the page asked about); asks put on the residency thread's
-ring, asks dropped because the ring (4,096) was full; bits the residency thread
-set for an ask (a page that was mapped though its bit was clear); bits cleared
-because a look found the page gone (it had left memory while its bit said
-resident: a worker may have waited for the disk on it once); bits the store
-threads set for the images they read; the pages the residency thread's sweep
-looked at (the pages with a bit set, and once the used part of each segment: at
-least 65,536 a second, more to end a pass in about 4 s, at most 1,048,576 a
-second; a pass at most once a second), the bits it set; the pages the bitmaps
-cover; the CPU time of the residency thread in microseconds (index and images,
-sweeps and asks). A bit has no age: it stays set until a look finds the page
-gone
+images, and for each chunk of 1,024 pages the time the residency thread last
+looked at it) that the worker's attach reads instead of calling
+\fBmincore(2)\fR: looks at a page whose bit was set and whose chunk was looked
+at within 2 s; set, but the chunk not looked at within 2 s; clear (both of the
+last leave the zone to the store threads' attach and ask for a look at the
+chunk); asks put on the residency thread's ring (one a chunk until it is looked
+at; a worker also asks, without leaving the zone, for a chunk looked at more
+than a second ago), asks dropped because the ring (4,096) was full; bits the
+residency thread set when it looked at a chunk that was asked about (a page that
+was mapped though its bit was clear); bits cleared because a look found the page
+gone (it had left memory while its bit said resident: a worker may have waited
+for the disk on it once, within the 2 s); bits the store threads set for the
+images they read; the pages the residency thread looked at (the sweep: the
+chunks with a bit set, and once the used part of each segment, at least 65,536
+pages a second, more to end a pass in about 4 s, at most 1,048,576 a second, a
+pass at most once a second, so a store with more than about 4 million mapped
+image pages takes longer than 4 s and its chunks that the workers do not ask
+about lose their trust in between; and the asks), the bits the sweep set; the
+pages the bitmaps cover; the CPU time of the residency thread in microseconds
+(index and images, sweeps and asks)
 .TP 8
 \fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
 0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,

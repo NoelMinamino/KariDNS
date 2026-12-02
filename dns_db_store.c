@@ -2595,7 +2595,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
  *     comes before the registration (a new version, a delete) does not see the zone: the registration finds the record changed or the zone in memory, and drops the staged element; the queries that were
  *     answered meanwhile were answered by the version the record had (as a query in a read section that a writer passes).
  * What this does that "a worker never sleeps and never allocates" does not allow, and why it is kept: it allocates (the entry, the version, the staged element: a few hundred bytes from the allocator's thread
- * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between its last look (the residency thread's sweep: up to a pass before, about 4 s at most when its budget keeps up) and the first touch (the cache is under pressure):
+ * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between its last look (the residency thread's look at its chunk: at most 2 s before, store_image_resident()) and the first touch (the cache is under pressure):
  * the worker then reads that page from the disk, once, as it does when a lookup touches a page of the tables (the name index, the zone table) that was evicted.  That risk is the one MAP mode has on
  * every lookup, bounded by what is touched here (a record of about a kilobyte, one or two pages), and it is the reason COPY mode does not do this at all (docs/karidns.md, "The zone store"). */
 static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx) {

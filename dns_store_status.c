@@ -664,6 +664,7 @@ static void add_extra(list_t *l) {
   U("store.cold_page.mincore_slow_1ms", x.cold_mc_slow1);
   U("store.cold_page.mincore_slow_100ms", x.cold_mc_slow100);
   U("store.cold_page.res_hit", x.res.hit);
+  U("store.cold_page.res_stale", x.res.stale);
   U("store.cold_page.res_miss", x.res.miss);
   U("store.cold_page.res_asked", x.res.asked);
   U("store.cold_page.res_dropped", x.res.dropped);

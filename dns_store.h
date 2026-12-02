@@ -510,12 +510,14 @@ void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_
 void     store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms);  /* the residency thread's mincore calls: the longest (us, since the start), how many took >= 1 ms, >= 100 ms */
 /* flake 103 (dns_store.c): the workers never call mincore().  The name index has a residency bitmap a generation (seeded by its publisher and store_open(), swept by one residency thread at a
  * budget, set by the store threads in their record mode); the images of the worker's attach have a bitmap a segment (0.7 fix B: seeded and swept by the residency thread, set by the store threads'
- * reads and by the residency thread's answers to the workers' asks; a bit has no age, only a look that finds the page gone clears it). */
+ * reads and by the residency thread's looks at the chunks the workers ask about; only a look that finds the page gone clears a bit, and a worker trusts it while its chunk of 4 MiB was looked
+ * at within 2 s). */
 typedef struct {
-  uint64_t hit, miss;                 /* images: the worker attach's looks at a page whose bit was set; clear (asked about, the zone left to the store threads) */
-  uint64_t asked, dropped;             /* images: asks put on the ring; asks dropped (the ring was full, or the registry busy) */
+  uint64_t hit, stale, miss;          /* images: the worker attach's looks at a page whose bit was set and whose chunk was looked at within 2 s; set, but the chunk not looked at lately; clear (the last two:
+                                        * the chunk asked about, the zone left to the store threads) */
+  uint64_t asked, dropped;             /* images: asks put on the ring (one a chunk at a time); asks dropped (the ring was full) */
   uint64_t refreshed, gone, recorded;  /* images: bits the residency thread set for an ask; bits cleared by a look that found the page gone (it left while the bit said resident); bits the store threads set */
-  uint64_t swept, found;               /* images: pages the residency thread's sweep (and seed) looked at; bits it set */
+  uint64_t swept, found;               /* images: pages the residency thread looked at (sweep, seed and asks); bits the sweep and the seed set */
   uint64_t entries;                    /* images: the pages the bitmaps of the open segments cover (0: none) */
   uint64_t cpu_us;                     /* the residency thread's CPU time (us, the thread that runs now; 0 before its first round) */
   uint64_t ix_seeds, ix_seed_us_last, ix_seed_us_max;              /* index bitmap: the seeds made (a publish, a store_open()), the time of the last one and of the longest (us) */
@@ -780,7 +782,7 @@ extern _Atomic long store_test_fail_map;
 extern _Atomic long store_test_fail_release;
 /* the bytes of the table files (zt, zc, nx, the current ix and sx) equal the memory of the store: true after a checkpoint with the writers kept out (store_checkpoint_clean()) */
 bool store_test_files_match(store_t *s);
-/* fix B: the residency bit of page `page` of segment sn (MAP mode): its value before the call (-1: no such bitmap); set 1 sets it, 0 clears it, -1 only reads it; 2: mincore()'s answer for the page instead (1 mapped and resident) */
+/* fix B: the residency bit of page `page` of segment sn (MAP mode): its value before the call (-1: no such bitmap); set 1 sets it, 0 clears it, -1 only reads it; 2: mincore()'s answer for the page instead (1 mapped and resident); 3: its chunk is made as if not looked at for a long time (returns 0) */
 int store_test_seg_bit(store_t *s, uint32_t sn, uint64_t page, int set);
 /* a hold of the writer mutex by the function `site` that lasted `us` microseconds (its start is set back): the counters of the holds as for a real one */
 void store_test_hold(store_t *s, const char *site, uint64_t us);

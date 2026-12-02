@@ -186,8 +186,10 @@ burst "without memory-limit" "store-hot-list no;"
 # were mapped (a quarter of the queries at 100k zones, 80m, 50k qps).  Checked over the second half of the run: evictions happened, and at most STEADY_PARK_PERMIL of the queries parked.
 STEADY_QPS=${COLD_STEADY_QPS:-20000}
 STEADY_S=${COLD_STEADY_S:-30}
+# the limit: 0.8 KB a zone (80m for 100k zones), about a quarter of what the zones of tests/db/gen_sqlite3_zones.sh (11 records) take in memory (~2.3 KB a zone, karictl dbstatus "memory:")
 STEADY_LIMIT=${COLD_STEADY_LIMIT:-$((NZ * 8 / 10000))m}
 STEADY_PARK_PERMIL=${COLD_STEADY_PARK_PERMIL:-50}
+[ "$STEADY_S" -ge 6 ] || STEADY_S=6                  # (the halves below need a few seconds each)
 dbv() { $KA dbstatus 2>/dev/null | sed -n "s/^$1 .* $2=\([0-9]*\).*/\1/p" | head -1; }          # dbv LINE-PREFIX FIELD: a number of a line of dbstatus
 udpq() { $KA stats 2>/dev/null | sed -n 's/^karidns_queries_total{proto="udp"} //p' | head -1; }
 steady() {
@@ -253,7 +255,7 @@ start_srv
 # the TCP path of a worker attaches a zone too (the first touch of a stored zone over TCP)
 W0=$(sf store.attach.worker.ok); W0=${W0:-0}
 TBAD=0
-for k in 7 8 9 10 11 12 13 14; do            # (eight zones in a row: the first touch of an image page goes to a store thread, which makes the page known to the residency table; a neighbour on it is attached by a worker)
+for k in 7 8 9 10 11 12 13 14; do            # (eight zones in a row: a page whose residency bit is not set yet sends its first touch to a store thread, whose read sets it; a neighbour on it is attached by a worker)
     TOUT=$(perl tests/db/tcp_query.pl "$PA" "www.z$((NZ / 8 + k)).test" A 2>&1)
     [ "$TOUT" = "rcode=0 answers=1" ] || { TBAD=$((TBAD + 1)); echo "  TCP: $TOUT"; }
 done

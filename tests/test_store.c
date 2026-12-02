@@ -5724,7 +5724,7 @@ static bool resident_touched(store_t *s, uint32_t zid) {
     store_read_lock();
     if (store_image_read(s, zid, &im) == 0) store_img_release(s, &im);
     store_read_unlock();
-    (void)resident_of(s, zid);                                          /* (flake 103: the pages the residency table does not know are asked about ...) */
+    (void)resident_of(s, zid);                                          /* (flake 103: the chunks of pages the residency bitmap does not vouch for are asked about ...) */
     (void)store_residency_drain();                                      /* (... and answered by mincore(): here, or by the residency thread meanwhile) */
     ok = resident_of(s, zid);
     if (!ok) usleep(2000);
@@ -5771,7 +5771,7 @@ static void test_image_residency_bits(void) {
   uint32_t zid[16];
   for (uint32_t i = 0; i < 16; i++) CHECK_EQ(put_i(s, 0, i, 1, &zid[i]), 0);
   atomic_store(&store_test_res_hold, true);
-  usleep(40000);                                                         /* (the thread finishes a slice it may be in) */
+  usleep(150000);                                                        /* (the thread finishes a slice it may be in) */
   store_residency_counts_t r0, r1;
   uint64_t m0, c0, n0, m1, c1, n1;
   /* a clear bit: not resident, counted, asked about; no mincore() on the asking thread */
@@ -5797,16 +5797,57 @@ static void test_image_residency_bits(void) {
     if (!set) usleep(2000);
   }
   CHECK(set);
-  /* no age: the bit still says resident a second and a half later, with no look in between and no ask */
-  usleep(1500000);
+  /* a set bit is trusted while its chunk was looked at within 2 s: 1.3 s later it still is (before fix B: a second), and the chunk is asked about once, with no park, so that a chunk in use
+   * stays trusted whatever a pass of the sweep takes ... */
+  usleep(1300000);
   store_residency_counts(&r0);
   store_nofault_counts(&m0, &c0, &n0);
   CHECK(resident_of(s, zid[1]));
+  CHECK(resident_of(s, zid[1]));
   store_residency_counts(&r1);
   store_nofault_counts(&m1, &c1, &n1);
-  CHECK_EQ(r1.asked, r0.asked);
   CHECK(r1.hit > r0.hit);
+  CHECK_EQ(r1.asked, r0.asked + 1);                                       /* (one ask a chunk until it is looked at) */
   CHECK_EQ(m1, m0);
+  /* ... and with no look (the residency thread is held) it is not trusted 2.5 s after the look: "stale", the zone is the store threads' (the bound of a page that left memory meanwhile) */
+  usleep(1200000);
+  store_residency_counts(&r0);
+  CHECK(!resident_of(s, zid[1]));
+  store_residency_counts(&r1);
+  CHECK(r1.stale > r0.stale);
+  CHECK_EQ(r1.asked, r0.asked);                                           /* (asked already) */
+  /* the look the ask was for makes it trusted again; a chunk made old by the test (as after a long pass) is asked about once and trusted after its look */
+  set = false;
+  for (int t = 0; t < 50 && !set; t++) {
+    img_read(s, zid[1]);
+    (void)resident_of(s, zid[1]);
+    (void)store_residency_drain();
+    set = resident_of(s, zid[1]);
+    if (!set) usleep(2000);
+  }
+  CHECK(set);
+  {
+    uint32_t sn1;
+    uint64_t p1, l1;
+    img_page_of(s, zid[1], &sn1, &p1, &l1);
+    CHECK_EQ(store_test_seg_bit(s, sn1, p1, 3), 0);
+    store_residency_counts(&r0);
+    CHECK(!resident_of(s, zid[1]));
+    CHECK(!resident_of(s, zid[1]));
+    store_residency_counts(&r1);
+    CHECK(r1.stale > r0.stale);
+    CHECK_EQ(r1.asked, r0.asked + 1);
+    CHECK(store_residency_drain() >= 1);
+    set = false;
+    for (int t = 0; t < 50 && !set; t++) {
+      img_read(s, zid[1]);
+      (void)resident_of(s, zid[1]);
+      (void)store_residency_drain();
+      set = resident_of(s, zid[1]);
+      if (!set) usleep(2000);
+    }
+    CHECK(set);
+  }
   /* a store thread's read in its record mode sets the bits of what it read (res_recorded), with no ask */
   img_bits(s, zid[2], 0);
   store_residency_counts(&r0);
@@ -5817,10 +5858,17 @@ static void test_image_residency_bits(void) {
   CHECK(r1.recorded > r0.recorded);
   CHECK(resident_of(s, zid[2]));
   /* asks of a slot with no store, of segment 0, of a page past a bitmap: nothing is looked at, nothing breaks */
+  store_residency_counts(&r0);
+  store_nofault_counts(&m0, &c0, &n0);
   store_test_residency_ask((uintptr_t)7 << 61 | (uintptr_t)1 << 50);
   store_test_residency_ask((uintptr_t)0 << 61 | (uintptr_t)0 << 50 | 3u);
   store_test_residency_ask((uintptr_t)0 << 61 | (uintptr_t)1 << 50 | ((uintptr_t)1 << 40));
-  (void)store_residency_drain();
+  CHECK_EQ(store_residency_drain(), 3u);
+  store_residency_counts(&r1);
+  store_nofault_counts(&m1, &c1, &n1);
+  CHECK_EQ(m1, m0);
+  CHECK_EQ(r1.refreshed, r0.refreshed);
+  CHECK_EQ(r1.swept, r0.swept);
   /* the sweep: a bit set for a page that is not mapped (a page of the segment past its records that the kernel calls not resident) is cleared and counted gone; the bits of the mapped pages stay */
   uint32_t sn;
   uint64_t p, last, hole = 0;
@@ -5839,6 +5887,10 @@ static void test_image_residency_bits(void) {
     CHECK(cleared);
     store_residency_counts(&r1);
     CHECK(r1.gone > r0.gone);
+    uint32_t sn1;
+    uint64_t p1, l1;
+    img_page_of(s, zid[1], &sn1, &p1, &l1);
+    CHECK(store_test_seg_bit(s, sn1, p1, 2) != 1 || store_test_seg_bit(s, sn1, p1, -1) == 1);     /* (the bit of a page the kernel calls mapped stays) */
   } else {
     printf("  (every page of the segment is mapped here: the clearing of a bit is not checked)\n");
     usleep(1500000);
@@ -5863,11 +5915,53 @@ static void test_image_residency_bits(void) {
       found = r1.found > r0.found;
     }
     CHECK(found);
-    CHECK(resident_of(s, zid[4]) || r1.gone > r0.gone);                  /* (set by the seed, unless the page cache let it go meanwhile) */
+    CHECK(resident_touched(s, zid[4]));                                   /* (and the zone is resident for the workers: by the seed, or after a look the ask is for) */
     CHECK_EQ(store_close(s), 0);
   }
   atomic_store(&store_test_res_hold, false);
   tdir_free(&d);
+}
+
+/* fix B review (S2): a store that has no place in the residency thread's registry (more stores open than it looks after) would keep bits nobody clears: its index gets no bitmap (a no-fault
+ * lookup reads the slots as before 0.7) and store_image_resident() says no, also after a store thread's read */
+static void test_image_residency_no_slot(void) {
+  printf("[image residency: a store the residency thread does not look after]\n");
+  enum { NS = 9 };
+  tdir_t d[NS];
+  store_t *st[NS] = { 0 };
+  store_opts_t o;
+  small_opts(&o);
+  o.scrub_interval_s = UINT32_MAX;
+  for (int k = 0; k < NS; k++) {
+    char nm[32];
+    snprintf(nm, sizeof(nm), "noslot%d", k);
+    tdir_new(&d[k], nm);
+    CHECK_EQ(store_open(d[k].fd, &o, &st[k]), 0);
+    if (st[k]) store_view_add(st[k], "default");
+  }
+  store_t *s = st[NS - 1];                                               /* (the registry has 8 places: one store at most is open in the tests before this one) */
+  if (s) {
+    uint32_t z;
+    CHECK_EQ(put_i(s, 0, 5, 1, &z), 0);
+    CHECK(!store_reader_record(true));
+    img_read(s, z);
+    CHECK(store_reader_record(false));
+    CHECK(!resident_of(s, z));
+    char nm[160];
+    uint32_t cand[4];
+    name_of(5, nm, sizeof(nm));
+    (void)store_reader_nofault(true);
+    store_read_lock();
+    const unsigned got = store_find_cand(s, 0, nm, strlen(nm), cand, 4);
+    store_read_unlock();
+    CHECK(!store_reader_cold());                                         /* (no bitmap: the slot is read) */
+    (void)store_reader_nofault(false);
+    CHECK(got >= 1 && cand[0] == z);
+  }
+  for (int k = 0; k < NS; k++) {
+    if (st[k]) CHECK_EQ(store_close(st[k]), 0);
+    tdir_free(&d[k]);
+  }
 }
 
 static void test_resident(int mode) {
@@ -10962,7 +11056,7 @@ int main(void) {
   if (WANT("errring")) { test_err_ring(); test_err_index(); }
   if (WANT("badimg")) test_bad_image_hook();
   if (WANT("raclose")) test_readahead_close();
-  if (WANT("resident")) { test_resident(STORE_MODE_MAP); test_resident(STORE_MODE_COPY); test_image_residency_bits(); test_hot_list(); }
+  if (WANT("resident")) { test_resident(STORE_MODE_MAP); test_resident(STORE_MODE_COPY); test_image_residency_bits(); test_image_residency_no_slot(); test_hot_list(); }
   if (WANT("rbuf")) test_rbuf();
   if (WANT("align")) test_align();
   if (WANT("smallfs") && getenv("KARIDNS_STORE_SMALLFS")) test_smallfs(getenv("KARIDNS_STORE_SMALLFS"));

@@ -167,7 +167,7 @@ static bool extra_fn(store_extra_t *x) {
   x->att_shed = 41; x->att_newest = 42; x->att_queued = 43; x->att_fg_waiting = 44; x->att_bg_requests = 45; x->att_fg_drift = 46;
   x->cold_mincore = 44; x->cold_cached = 45; x->cold_pages = 46; x->cold_asked = 47; x->cold_stale = 48; x->cold_walks = 49; x->cold_found = 50; x->cold_shed_admit = 51;
   x->cold_mc_max_us = 52; x->cold_mc_slow1 = 53; x->cold_mc_slow100 = 54;
-  x->res.hit = 55; x->res.swept = 56; x->res.miss = 57; x->res.found = 71; x->res.cpu_us = 72; x->res.asked = 58; x->res.dropped = 59; x->res.refreshed = 60; x->res.gone = 61; x->res.recorded = 62; x->res.entries = 16384; x->res.ix_swept = 63; x->res.ix_found = 64; x->res.ix_gone = 65; x->res.ix_seeded = 66; x->res.ix_recorded = 67; x->res.ix_seeds = 68; x->res.ix_seed_us_last = 69; x->res.ix_seed_us_max = 70;
+  x->res.hit = 55; x->res.stale = 73; x->res.swept = 56; x->res.miss = 57; x->res.found = 71; x->res.cpu_us = 72; x->res.asked = 58; x->res.dropped = 59; x->res.refreshed = 60; x->res.gone = 61; x->res.recorded = 62; x->res.entries = 16384; x->res.ix_swept = 63; x->res.ix_found = 64; x->res.ix_gone = 65; x->res.ix_seeded = 66; x->res.ix_recorded = 67; x->res.ix_seeds = 68; x->res.ix_seed_us_last = 69; x->res.ix_seed_us_max = 70;
   return true;
 }
 static bool g_mem_ok = true;
@@ -661,7 +661,7 @@ static void test_store(int mode, const char *base) {
   CHECK_EQ(kv_num("store.cold_page.res_swept"), 56);
   CHECK_EQ(kv_num("store.cold_page.res_found"), 71);
   CHECK_EQ(kv_num("store.cold_page.res_cpu_us"), 72);
-  CHECK(kv_get("store.cold_page.res_stale") == NULL);                    /* (0.7 fix B: the image bits have no age) */
+  CHECK_EQ(kv_num("store.cold_page.res_stale"), 73);
   CHECK_EQ(kv_num("store.cold_page.res_miss"), 57);
   CHECK_EQ(kv_num("store.cold_page.res_asked"), 58);
   CHECK_EQ(kv_num("store.cold_page.res_dropped"), 59);
