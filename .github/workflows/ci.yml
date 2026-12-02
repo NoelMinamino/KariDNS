@@ -253,6 +253,8 @@ jobs:
         include:
           - os: ubuntu-latest
             name: Linux (Ubuntu)
+          - os: ubuntu-24.04-arm
+            name: Linux (Ubuntu, ARM64)
           - os: macos-15
             name: macOS 15 (ARM64)
           - os: macos-26
@@ -316,7 +318,7 @@ jobs:
 
       # AF_XDP end to end on a veth pair in generic XDP mode, two network namespaces (tests/run_dnsqps_xdp_test.sh); a SKIP is a failure
       - name: dnsqps AF_XDP on a veth pair
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |
           sudo DNSQPS_TEST_REQUIRE=1 sh tests/run_dnsqps_xdp_test.sh
 

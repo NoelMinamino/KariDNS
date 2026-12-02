@@ -194,10 +194,19 @@ jobs:
           name: freebsd-${{ matrix.release }}-db-packages
           path: dist-db/karidns-*.pkg*
 
+  # x86_64 on ubuntu-latest and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
   build-and-test-linux:
-    name: Build & Test Linux Packages (RPM, DEB, tar.gz)
+    name: Build & Test Linux Packages (RPM, DEB, tar.gz) ${{ matrix.arch }}
     needs: version-check
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -210,8 +219,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/apt-archives
-          key: apt-${{ runner.os }}-dpkg-dev--${{ steps.apt-image.outputs.v }}
-          restore-keys: apt-${{ runner.os }}-dpkg-dev--
+          key: apt-${{ matrix.os }}-dpkg-dev--${{ steps.apt-image.outputs.v }}
+          restore-keys: apt-${{ matrix.os }}-dpkg-dev--
 
       - name: Install Debian packaging tools on host
         run: |
@@ -276,7 +285,7 @@ jobs:
       - name: Upload Linux Package Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: linux-packages
+          name: linux-packages-${{ matrix.arch }}
           path: dist/dag*
 
   build-and-test-macos:
