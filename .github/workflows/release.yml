@@ -229,9 +229,10 @@ jobs:
             ./configure --march=none --with-db-drivers=none
             make clean
             make VERSION=\"$TAG_VER\" dag
+            make VERSION=\"$TAG_VER\" DQ_XDP_CFLAGS= dnsqps   # no AF_XDP path: the packages need no libxdp or libbpf
             chmod +x ./packaging/linux/build_linux_pkgs.sh
             ./packaging/linux/build_linux_pkgs.sh \"$TAG_VER\" /src/dist
-            chmod -R a+rwX /src/dist /src/dag
+            chmod -R a+rwX /src/dist /src/dag /src/dnsqps
           "
 
       - name: Build DEB and Tarball packages on host
@@ -246,6 +247,9 @@ jobs:
           echo "::group::🧪 [Verification] Test installing DEB package on Ubuntu"
           sudo dpkg -i dist/dag_*.deb
           command -v dag
+          command -v dnsqps
+          dnsqps --version
+          man -w dnsqps
           dag --help || true
           dag www.google.com A @8.8.8.8
           dag google.com TXT @8.8.8.8 +tcp
@@ -260,6 +264,8 @@ jobs:
             RPM_FILE=\$(ls /dist/dag-*.rpm | head -n 1)
             dnf install -y openssl zlib \"\$RPM_FILE\"
             command -v dag
+            command -v dnsqps
+            dnsqps --version
             dag --help || true
             dag www.google.com A @8.8.8.8
             dag google.com TXT @8.8.8.8 +tcp
@@ -302,6 +308,8 @@ jobs:
           hdiutil attach "$DMG_FILE" -mountpoint /Volumes/DAG_TEST
           
           test -x /Volumes/DAG_TEST/bin/dag
+          test -x /Volumes/DAG_TEST/bin/dnsqps
+          /Volumes/DAG_TEST/bin/dnsqps --version
           /Volumes/DAG_TEST/bin/dag --help || true
           /Volumes/DAG_TEST/bin/dag www.google.com A @8.8.8.8
           /Volumes/DAG_TEST/bin/dag google.com TXT @8.8.8.8 +tcp
@@ -317,6 +325,7 @@ jobs:
           mkdir -p test_tar
           tar -xzf "$TAR_FILE" -C test_tar
           ./test_tar/dag-*/dag www.google.com A @8.8.8.8
+          ./test_tar/dag-*/dnsqps --version
           echo "Tarball extraction & execution test passed!"
           echo "::endgroup::"
 
@@ -354,7 +363,7 @@ jobs:
           mkdir -p dist
           ./configure --march=none --with-db-drivers=none
           make clean
-          make VERSION="$TAG_VER" dag
+          make VERSION="$TAG_VER" dag dnsqps
           chmod +x packaging/windows/build_windows_zip.sh
           ./packaging/windows/build_windows_zip.sh "$TAG_VER" ./dist
 
@@ -363,6 +372,7 @@ jobs:
         run: |
           echo "::group::🧪 [Verification] Test running dag.exe on Windows"
           ./dag.exe --help || true
+          ./dnsqps.exe --version
           ./dag.exe www.google.com A @8.8.8.8
           ./dag.exe google.com TXT @8.8.8.8 +tcp
           echo "Windows dag.exe execution test passed!"

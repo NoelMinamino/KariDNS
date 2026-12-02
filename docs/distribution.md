@@ -13,12 +13,12 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 | OS / Platform | Artifact | Included Binaries / Assets | Installation Method |
 |---|---|---|---|
 | **FreeBSD** 14.x / 15.x (amd64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`; with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
-| **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dag(1)` | `dnf install` / `rpm -ivh` |
-| **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dag(1)` | `dpkg -i` |
-| **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag` (standalone binary), `dag.1` | Extract & copy to `/usr/local/bin` |
-| **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag` (arm64 binary), `dag.1` | Mount DMG / extract tarball |
-| **Homebrew** (macOS, Linux) | Formula `dag.rb` in `NoelMinamino/homebrew-tap` | `dag` (built from the source tarball), `dag(1)` | `brew install NoelMinamino/tap/dag` |
-| **Windows** x86_64 | `dag-?.?.?-windows-x86_64.zip` | `dag.exe` and the MinGW runtime DLLs it needs | Extract & copy to a directory in `%PATH%` |
+| **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dnf install` / `rpm -ivh` |
+| **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dpkg -i` |
+| **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps` (standalone binaries), `dag.1`, `dnsqps.1` | Extract & copy to `/usr/local/bin` |
+| **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps` (arm64 binaries), `dag.1`, `dnsqps.1` | Mount DMG / extract tarball |
+| **Homebrew** (macOS, Linux) | Formula `dag.rb` in `NoelMinamino/homebrew-tap` | `dag`, `dnsqps` (built from the source tarball), `dag(1)`, `dnsqps(1)` | `brew install NoelMinamino/tap/dag` |
+| **Windows** x86_64 | `dag-?.?.?-windows-x86_64.zip` | `dag.exe`, `dnsqps.exe` and the MinGW runtime DLLs they need | Extract & copy to a directory in `%PATH%` |
 
 Each release also contains `SHA256SUMS.txt` (see [§7](#7-verifying-downloads)).
 
@@ -180,7 +180,7 @@ sudo dpkg -i dag_?.?.?_amd64.deb
 ```
 
 ### 3.3 Tarball (Generic Linux)
-The rpm and the deb install `dag` in `/usr/bin` and its manual page in `/usr/share/man/man1` (`man dag`). The tarball contains a `dag-?.?.?/` directory with `dag`, the manual page `dag.1`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`:
+The rpm and the deb install `dag` and `dnsqps` in `/usr/bin` and their manual pages in `/usr/share/man/man1` (`man dag`, `man dnsqps`). `dnsqps` is built without the AF_XDP path in the packages (so they need no `libxdp` or `libbpf`); `dnsqps --io=xdp` is an error there and `--io=auto` uses sockets: build from source (`make dnsqps` with `libxdp-dev libbpf-dev`) for AF_XDP. The tarball contains a `dag-?.?.?/` directory with `dag`, the manual page `dag.1`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`:
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-linux-x86_64.tar.gz
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
@@ -200,8 +200,8 @@ sudo cp dag-?.?.?/dag /usr/local/bin/
 
 ### 4.2 Standalone DMG (.dmg)
 1. Download `dag-?.?.?-macos-arm64.dmg` from GitHub Releases.
-2. Double click to mount the DMG (volume name `DAG`). It contains `bin/dag`, the manual page `dag.1`, `INSTALL.txt`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`.
-3. Copy `bin/dag` to `/usr/local/bin` and the page to `/usr/local/share/man/man1`:
+2. Double click to mount the DMG (volume name `DAG`). It contains `bin/dag`, `bin/dnsqps`, the manual pages `dag.1` and `dnsqps.1`, `INSTALL.txt`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`.
+3. Copy `bin/dag` and `bin/dnsqps` to `/usr/local/bin` and the page to `/usr/local/share/man/man1`:
    ```sh
    sudo cp /Volumes/DAG/bin/dag /usr/local/bin/
    sudo mkdir -p /usr/local/share/man/man1 && sudo cp /Volumes/DAG/dag.1 /usr/local/share/man/man1/
@@ -219,7 +219,7 @@ brew install NoelMinamino/tap/dag
 ## 5. Windows Installation (`dag.exe`)
 
 1. Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
-2. Extract the archive. The `dag-?.?.?-windows-x86_64` folder contains `dag.exe`, the MinGW runtime DLLs it needs, `README.md`, `LICENSE` and `docs/`. Keep the DLLs next to `dag.exe` and add that folder to your `%PATH%` (or copy all of them into a directory in `%PATH%`).
+2. Extract the archive. The `dag-?.?.?-windows-x86_64` folder contains `dag.exe`, `dnsqps.exe`, the MinGW runtime DLLs they need, `README.md`, `LICENSE` and `docs/`. Keep the DLLs next to `dag.exe` and add that folder to your `%PATH%` (or copy all of them into a directory in `%PATH%`).
 3. Test query in Command Prompt or PowerShell:
    ```cmd
    dag.exe example.com A @192.0.2.53

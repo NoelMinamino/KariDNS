@@ -9,12 +9,12 @@ server 0555 ${PREFIX}/sbin/karidns
 server 0555 ${PREFIX}/bin/karictl
 server 0555 ${PREFIX}/bin/karicheck
 server 0555 ${PREFIX}/bin/karidns-tapstat
-server 0555 ${PREFIX}/bin/dnsqps
 server 0555 ${PREFIX}/etc/rc.d/karidns packaging/freebsd/rc.d/karidns
 server 0644 ${SYSCONFDIR}/karidns/karidns.conf.sample
 server 0644 ${SYSCONFDIR}/karidns/karictl.conf.sample
 server 0644 ${SYSCONFDIR}/karidns/zones/example.test.zone.sample packaging/freebsd/zones/example.test.zone.sample
 dag 0555 ${PREFIX}/bin/dag
+dag 0555 ${PREFIX}/bin/dnsqps
 db 0555 ${LIBEXECDIR}/karidns-dbloader
 db 0555 ${PREFIX}/bin/karidns-zone
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext.sqlite3.sql db/karidns_ext.sqlite3.sql
@@ -54,9 +54,9 @@ man-server 0444 ${PREFIX}/share/man/man5/karidns.conf.5
 man-server 0444 ${PREFIX}/share/man/man8/karictl.8
 man-server 0444 ${PREFIX}/share/man/man8/karicheck.8
 man-server 0444 ${PREFIX}/share/man/man1/karidns-tapstat.1
-man-server 0444 ${PREFIX}/share/man/man1/dnsqps.1
 man-dag 0444 ${PREFIX}/share/man/man1/dag-replay.1
 man-dag 0444 ${PREFIX}/share/man/man1/dag.1
+man-dag 0444 ${PREFIX}/share/man/man1/dnsqps.1
 man-db 0444 ${PREFIX}/share/man/man8/karidns-dbloader.8
 man-db 0444 ${PREFIX}/share/man/man8/karidns-zone.8
 man-signer 0444 ${PREFIX}/share/man/man8/karidns-signer.8
@@ -65,9 +65,9 @@ docs-server 0444 ${PREFIX}/share/doc/karidns/karidns.md docs/karidns.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karictl.md docs/karictl.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karicheck.md docs/karicheck.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-tapstat.md docs/karidns-tapstat.md
-docs-server 0444 ${PREFIX}/share/doc/karidns/dnsqps.md docs/dnsqps.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag.md docs/dag.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag_replay.md docs/dag_replay.md
+docs-dag 0444 ${PREFIX}/share/doc/karidns/dnsqps.md docs/dnsqps.md
 docs-db 0444 ${PREFIX}/share/doc/karidns/karidns-dbloader.md docs/karidns-dbloader.md
 docs-db 0444 ${PREFIX}/share/doc/karidns/karidns-zone.md docs/karidns-zone.md
 docs-signer 0444 ${PREFIX}/share/doc/karidns/karidns-signer.md docs/karidns-signer.md
