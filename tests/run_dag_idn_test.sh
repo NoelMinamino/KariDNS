@@ -20,6 +20,10 @@ if "$DAG" +idnin +qr +nohexdump +tries=1 +timeout=1 -p 1 @127.0.0.1 -q "$(printf
     echo "SKIP: dag was built without libidn2"
     exit 0
 fi
+# libidn2 before 2.3.8 maps U+1E9E to "ss" (the table was made with 2.3.8: xn--zca; Ubuntu 24.04 ships 2.3.7); dag passes the name through the library, as dig does
+OLD_IDN=0
+IDNV=$(pkg-config --modversion libidn2 2>/dev/null)
+if [ -n "$IDNV" ] && [ "$(printf '%s\n%s\n' "$IDNV" 2.3.8 | sort -V | head -n 1)" != 2.3.8 ]; then OLD_IDN=1; fi
 WITH_DIG=0
 if [ "${KARIDNS_TEST_NO_DIG:-0}" != 1 ] && command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q 'DiG 9\.\(1[89]\|2[0-9]\)'; then WITH_DIG=1; fi
 pass=0
@@ -28,6 +32,7 @@ TAB=$(printf '\t')
 CR=$(printf '\r')
 while IFS="$TAB" read -r dir name want; do
     want=${want%"$CR"}   # a checkout with CRLF line ends (Windows, core.autocrlf)
+    [ $OLD_IDN = 1 ] && [ "$name" = "ẞ.example" ] && want=ss.example.
     case $dir in in) opts='+idnin +noidnout' ;; out) opts='+noidnin +idnout' ;; *) continue ;; esac
     # shellcheck disable=SC2086
     got=$("$DAG" $opts +qr +nohexdump +tries=1 +timeout=1 -p 1 @127.0.0.1 -q "$name" A 2>/dev/null | q)
