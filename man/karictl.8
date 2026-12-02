@@ -1877,61 +1877,76 @@ Images refused by that check (the zone is rejected, \fBkarictl dbstatus
 <zone>\fR says why); images of a zone that was not in memory, which went to the
 store as they are (a background fill: no entry, no registry change; the zone is
 attached from its record when the first query comes); images installed as the
-zone's version in memory
-.TP 8
-\fBxfr.view\fR, \fBxfr.records\fR, \fBxfr.image_bytes\fR, \fBxfr.puts\fR, \fBxfr.puts_uptodate\fR, \fBxfr.put_nospc\fR, \fBxfr.put_errors\fR, \fBxfr.state_writes\fR, \fBxfr.state_stale\fR, \fBxfr.state_skipped\fR, \fBxfr.orphans_deleted\fR, \fBxfr.unstorable\fR, \fBxfr.restored\fR, \fBxfr.restored_expired\fR, \fBxfr.file_won\fR, \fBxfr.restore_bad\fR, \fBxfr.restore_identity\fR, \fBxfr.restore_pending\fR, \fBxfr.restore_ms\fR, \fBxfr.restore_timeouts\fR, \fBxfr.gc_deleted\fR, \fBxfr.stale_capped\fR
-0.7, the \fBsecondaries:\fR part of the text form: the copies of the secondary
-zones in the store's view \fB_karidns\-xfr\fR (none: \fBxfr.view = none\fR) and
-what the writes after a refresh, the restore at the start and the GC did since
-the start; karidns(8) "Secondary zones: the copies in the zone store"
-.TP 8
-\fBxfr.rx_texts\fR, \fBxfr.rx_bytes\fR, \fBxfr.rx_capped\fR, \fBxfr.rx_restored\fR, \fBxfr.rx_lost\fR
-0.7: the settings that primaries sent (Extended AXFR version 3) kept in
-\fBsettings.dat\fR: the texts there and the octets of their records (at most
-131,072 texts and 16 MiB), the new texts not kept because that cap was reached,
-the restores that put a zone's received settings in force again, and the
-restores that found them not kept (the zone asks for the whole zone at its first
-refresh)
-.TP 8
-\fBsecondary.expired_zones\fR, \fB.expired_stale\fR, \fB.expired_servfail\fR, \fB.stale_answers\fR, \fB.expire_events\fR
-0.7: the secondaries past their expire deadline (the control thread's last walk
-of the secondaries), of them those answered from stale data (serve-stale, EDE 3)
-and those answered SERVFAIL (EDE 24); the answers given from stale data, and the
-\fBexpired\fR events since the start
-.TP 8
-\fBstore.recon.guard.held_views\fR
-Views whose sweep the mass-delete guard holds back (0 normally). With 1 or more:
-\fB.view\fR, \fB.unlisted\fR (zones the pass did not list), \fB.total\fR,
-\fB.since_unix\fR and \fB.release\fR (\fBkarictl reload \-force\fR)
-.TP 8
-\fBstore.zone.name\fR, \fB.view\fR, \fB.zid\fR, \fB.state\fR
-With \fBzone <name>\fR: the record of one zone (only these keys, besides
-\fBschema\fR and \fBstore.time.*\fR): name, view, zone id, \fBstored\fR or
-\fBknown\fR
-.TP 8
-\fBstore.zone.serial\fR, \fB.flags\fR, \fB.source\fR, \fB.source_id\fR, \fB.stamp_gen\fR, \fB.stamp_time\fR, \fB.settings\fR
-SOA serial of the stored version, flag bits, source number and the zone's id in
-that database, version stamp, settings id
-.TP 8
-\fBstore.zone.image_bytes\fR, \fB.segment\fR, \fB.offset\fR, \fB.digest\fR
+zone's version in memory.  \fB.resident\fR counts only these installs (the
+images a query fetched before the fill brought the zone, and zones that cannot
+go store-only), not the zones the fill has done: a zone that went store-only is
+attached from the store when queried and never counts in \fB.resident\fR, so
+\fB.resident\fR stops rising once the fill is complete.  Progress of a first
+fill is \fBstore.zones.stored\fR (zones with an image in the store; it reaches
+the zone count when the fill is complete), or \fB.store_only\fR +
+\fB.resident\fR against the number of zones, never \fB.resident\fR alone
+.PP
+| \fBxfr.view\fR, \fBxfr.records\fR, \fBxfr.image_bytes\fR, \fBxfr.puts\fR,
+\fBxfr.puts_uptodate\fR, \fBxfr.put_nospc\fR, \fBxfr.put_errors\fR,
+\fBxfr.state_writes\fR, \fBxfr.state_stale\fR, \fBxfr.state_skipped\fR,
+\fBxfr.orphans_deleted\fR, \fBxfr.unstorable\fR, \fBxfr.restored\fR,
+\fBxfr.restored_expired\fR, \fBxfr.file_won\fR, \fBxfr.restore_bad\fR,
+\fBxfr.restore_identity\fR, \fBxfr.restore_pending\fR, \fBxfr.restore_ms\fR,
+\fBxfr.restore_timeouts\fR, \fBxfr.gc_deleted\fR, \fBxfr.stale_capped\fR | 0.7,
+the \fBsecondaries:\fR part of the text form: the copies of the secondary zones
+in the store's view \fB_karidns\-xfr\fR (none: \fBxfr.view = none\fR) and what
+the writes after a refresh, the restore at the start and the GC did since the
+start; karidns(8) "Secondary zones: the copies in the zone store" |
+.PP
+| \fBxfr.rx_texts\fR, \fBxfr.rx_bytes\fR, \fBxfr.rx_capped\fR,
+\fBxfr.rx_restored\fR, \fBxfr.rx_lost\fR | 0.7: the settings that primaries sent
+(Extended AXFR version 3) kept in \fBsettings.dat\fR: the texts there and the
+octets of their records (at most 131,072 texts and 16 MiB), the new texts not
+kept because that cap was reached, the restores that put a zone's received
+settings in force again, and the restores that found them not kept (the zone
+asks for the whole zone at its first refresh) |
+.PP
+| \fBsecondary.expired_zones\fR, \fB.expired_stale\fR, \fB.expired_servfail\fR,
+\fB.stale_answers\fR, \fB.expire_events\fR | 0.7: the secondaries past their
+expire deadline (the control thread's last walk of the secondaries), of them
+those answered from stale data (serve-stale, EDE 3) and those answered SERVFAIL
+(EDE 24); the answers given from stale data, and the \fBexpired\fR events since
+the start |
+.PP
+| \fBstore.recon.guard.held_views\fR | Views whose sweep the mass-delete guard
+holds back (0 normally). With 1 or more: \fB.view\fR, \fB.unlisted\fR (zones the
+pass did not list), \fB.total\fR, \fB.since_unix\fR and \fB.release\fR
+(\fBkarictl reload \-force\fR) |
+.PP
+| \fBstore.zone.name\fR, \fB.view\fR, \fB.zid\fR, \fB.state\fR | With \fBzone
+<name>\fR: the record of one zone (only these keys, besides \fBschema\fR and
+\fBstore.time.*\fR): name, view, zone id, \fBstored\fR or \fBknown\fR |
+.PP
+| \fBstore.zone.serial\fR, \fB.flags\fR, \fB.source\fR, \fB.source_id\fR,
+\fB.stamp_gen\fR, \fB.stamp_time\fR, \fB.settings\fR | SOA serial of the stored
+version, flag bits, source number and the zone's id in that database, version
+stamp, settings id |
+.PP
+| \fBstore.zone.image_bytes\fR, \fB.segment\fR, \fB.offset\fR, \fB.digest\fR |
 Size of the image, where it lies (segment and byte offset; not for a known
-zone), digest of the zone content (hex)
-.TP 8
-\fBstore.zone.attached\fR
-1 when the zone is attached now (where the server can tell)
-.TP 8
-\fBstore.zone.elem\fR, \fB.resident\fR, \fB.staged\fR, \fB.elem_state\fR
+zone), digest of the zone content (hex) |
+.PP
+| \fBstore.zone.attached\fR | 1 when the zone is attached now (where the server
+can tell) |
+.PP
+| \fBstore.zone.elem\fR, \fB.resident\fR, \fB.staged\fR, \fB.elem_state\fR |
 0.7, for a zone that does not answer: the attach table has an element for the
 zone, the element has its data, a worker's attach of it is in the staging table
 and not registered yet, the element's state (\fBresident\fR, \fBloading\fR,
-\fBerror\fR, \fBabsent\fR; \fBnone\fR without an element). Read only
-.TP 8
-\fBstore.zone.att_claim\fR, \fB.att_claim_req\fR, \fB.att_claim_workers\fR, \fB.fetch_claim\fR
-0.7: a claim for the attach of the zone is held (the workers that waited for a
-store thread joined it), its request is in a ring, the workers that wait (a bit
-set: bit n is worker n, bit 15 every worker from 15 up), and the claim for the
-fetch of the zone from the database is held. A claim that stays held while
-nothing is attached or fetched is a request that was lost
+\fBerror\fR, \fBabsent\fR; \fBnone\fR without an element). Read only |
+.PP
+| \fBstore.zone.att_claim\fR, \fB.att_claim_req\fR, \fB.att_claim_workers\fR,
+\fB.fetch_claim\fR | 0.7: a claim for the attach of the zone is held (the
+workers that waited for a store thread joined it), its request is in a ring, the
+workers that wait (a bit set: bit n is worker n, bit 15 every worker from 15
+up), and the claim for the fetch of the zone from the database is held. A claim
+that stays held while nothing is attached or fetched is a request that was lost
+|
 .PP
 A bad argument, a zone that is not in the store (\fBERROR zone not found\fR), a
 name in several views without a view, or \fBzone\fR without a store are answered
