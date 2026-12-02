@@ -60,10 +60,10 @@ trap cleanup EXIT INT TERM
 echo "=========================================="
 echo "Step 0: Build"
 echo "=========================================="
-[ -x karidns ] && [ -x dag ] && [ -x karictl ] && [ -x karicheck ] || make all >/dev/null || { log_fail "make all"; exit 1; }
-[ -x karidns-asan ] || make asan >/dev/null || { log_fail "make asan"; exit 1; }
-[ -x karidns-tsan ] || make tsan >/dev/null || { log_fail "make tsan"; exit 1; }
-[ -x karicheck-asan ] && [ -x dag-asan ] && [ -x karictl-asan ] || make tools-asan >/dev/null || { log_fail "make tools-asan (karicheck-asan/dag-asan/karictl-asan)"; exit 1; }
+[ -x karidns ] && [ -x dag ] && [ -x karictl ] && [ -x karicheck ] || kari_make all >/dev/null || { log_fail "make all"; exit 1; }
+[ -x karidns-asan ] || kari_make asan >/dev/null || { log_fail "make asan"; exit 1; }
+[ -x karidns-tsan ] || kari_make tsan >/dev/null || { log_fail "make tsan"; exit 1; }
+[ -x karicheck-asan ] && [ -x dag-asan ] && [ -x karictl-asan ] || kari_make tools-asan >/dev/null || { log_fail "make tools-asan (karicheck-asan/dag-asan/karictl-asan)"; exit 1; }
 log_ok "build"
 
 echo ""
@@ -163,7 +163,7 @@ echo "Step 2b: karidns-zone-asan (import / export of a SQLite3 database)"
 echo "=========================================="
 # the whole CLI test of karidns-zone on the ASan/UBSan build; a sanitizer error ends the tool with status 99, which no case expects
 if command -v sqlite3 >/dev/null 2>&1; then
-    [ -x karidns-zone-asan ] || make karidns-zone-asan DB_DRIVERS="sqlite3 postgresql" >/dev/null 2>&1 || make karidns-zone-asan DB_DRIVERS="sqlite3" >/dev/null 2>&1
+    [ -x karidns-zone-asan ] || kari_make karidns-zone-asan DB_DRIVERS="sqlite3 postgresql" >/dev/null 2>&1 || kari_make karidns-zone-asan DB_DRIVERS="sqlite3" >/dev/null 2>&1
     if [ -x karidns-zone-asan ]; then
         ZONE=./karidns-zone-asan sh tests/run_karidns_zone_test.sh > $OUT/karidns_zone_asan.log 2>&1
         if [ $? -eq 0 ]; then
@@ -269,7 +269,7 @@ else
     echo "Step 4: Fuzzer smoke run (${FUZZ_SMOKE_SECONDS:-5}s per target)"
 fi
 echo "=========================================="
-[ -x tests/fuzz/fuzz_dns_wire ] && [ -x tests/fuzz/fuzz_dynamic_update ] || make fuzz_all >/dev/null 2>&1
+[ -x tests/fuzz/fuzz_dns_wire ] && [ -x tests/fuzz/fuzz_dynamic_update ] || kari_make fuzz_all >/dev/null 2>&1
 
 pids=""
 # new inputs go to a scratch directory (the first one given to libFuzzer); the corpus in git is only read
