@@ -757,6 +757,8 @@ typedef struct {
   uint32_t park_timeout_ms;    /* D1a: how long a parked query waits for the zone, 10..60000 ms (0 = the default, 1500) */
   uint64_t memory_limit;       /* D1a step 5: bytes the database zones may hold in memory (resident + retired, not freed yet); 0 = not written (0.7.x: the default from the RAM, ma_default_limit()) or `unlimited`. 1M..1T */
   bool memory_limit_unlimited; /* `memory-limit unlimited;`: no limit, every database zone stays in memory (what an unset memory-limit meant before 0.7.x) */
+  bool memory_limit_auto;      /* 0.7.x: `memory-limit auto;`: the default formula from the RAM (ma_default_limit()), written: in force with or without the store */
+  uint8_t memory_limit_pct;    /* 0.7.x: `memory-limit <N>%;` (1..100): N percent of the RAM the server sees (ma_limit_resolve()); 0 = not that form */
   uint32_t fetch_rate;         /* D1a: zones read from the database for queries per second, 1..100000; a token bucket with a burst of one second.  0 = unlimited, the default (0.7 P-A; `fetch-rate unlimited` or `fetch-rate 0`) */
   uint32_t fetch_concurrency;  /* D1a: fetches in flight to the loader while memory-limit is set, 2..256 (0 = loader-threads x 16, at least 16): a request over it waits (0.7 P-B), it is not refused */
   uint32_t transfer_fetch_timeout_ms;   /* D1a step 7: how long an AXFR / IXFR of a zone that is not in memory waits for the zone, 100..600000 ms (0 = the default, 10000) */

@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-11-30" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-02" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -1570,6 +1570,12 @@ enabled
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR warm-before-serve has no effect without memory-limit
+.TP 8
+\fBconf.database.memory\-pct\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR memory-limit <N>% of the RAM of this host is below the minimum
+(64M): the server raises it
 .TP 8
 \fBconf.database.acl\-ceiling\fR
 \fISeverity:\fR warning

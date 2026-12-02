@@ -182,7 +182,7 @@ W=$(grep "is too small for the traffic" "$T/srv.log" | tail -1)
 echo "  $W" | cut -c1-700
 echo "$W" | grep -q "memory-limit 1M is too small for the traffic" && echo "$W" | grep -q "queries (" && echo "$W" | grep -q "had to wait for a zone" && pass "it names the limit and the queries that waited" || fail "text: $W"
 echo "$W" | grep -q "were not answered for overload" && echo "$W" | grep -q "park-timeout" && echo "$W" | grep -q "refused" && pass "... and the queries that were not answered for overload, with the counters" || fail "overload text: $W"
-echo "$W" | grep -q "recommended [0-9]*[MG] (every zone in memory" && pass "... and the recommended memory-limit" || fail "recommendation: $W"
+echo "$W" | grep -q "recommended [0-9]*[MG]\( or [0-9]*%\)\{0,1\} (every zone in memory" && pass "... and the recommended memory-limit" || fail "recommendation: $W"
 perl "$T/burst.pl" "$PORT" $NZ 300 14
 [ -n "$LP" ] && kill -CONT "$LP"
 [ "$(count "is too small for the traffic")" = $((NW + 1)) ] && pass "not said again within a minute while it lasts" || fail "said $(count "is too small for the traffic") times"

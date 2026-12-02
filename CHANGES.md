@@ -272,6 +272,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### New features
 
+- **`memory-limit auto;` and `memory-limit <N>%;`** in `database { }`: `auto` writes the default out (half of the RAM above
+  256 MB, at least `64M`) and `<N>%` (1..100) is that share of the RAM the server sees (`hw.physmem`), rounded down to a MiB; both
+  are in force with or without the zone store. A share below `64M` is raised to it, with a WARNING at the start and a
+  `karicheck conf` warning (`conf.database.memory-pct`). The start line, the sizing lines, `karictl dbstatus` (`memory-limit=245M
+  (25%)`) and `karicheck db` name the form, and the advice also gives its recommendation as a share of the RAM. An unset
+  `memory-limit` is unchanged: the default with the store, no limit without it.
 - **The zone store** (#185, #191, #193, #194, #195, #199, #201, #204, #206, #209, #211): database zones are answered
   from a mapped zone image store owned by the Backend, so the Backend's and the loader's memory are nearly independent
   of the number of zones (loader about 15 MB at 1M zones, was about 600 MB). Redo journal with group commit, fuzzy

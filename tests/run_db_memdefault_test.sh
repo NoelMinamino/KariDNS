@@ -11,6 +11,8 @@
 #   C  `store none` and no memory-limit: no default (a limit makes a start without the store lazy): cache: no memory-limit, no NOTICE about a default, no CRIT (the zones fit).
 #   C2 the same with 100 MB of RAM (KARIDNS_TEST_PHYSMEM): the CRIT line of audit L12 after the load (`store "<directory>";`, memory-limit), the line of the load at most once, the server still runs.
 #   D  karicheck db says the default it computes from the RAM of this host ("memory-limit is not set: ... (the RAM of this host)").
+#   E  (0.7.x) `memory-limit 5%;`: 15M of 300 MB is raised to 64M (WARNING at the start); a reconfig to 25%: 75M in the cache: line, `memory-limit=75M (25%)` in the memory:
+#      line and store.memory.limit_bytes in `karictl store -k`; a reconfig to `auto`: 64M, `(auto)`; `store none; memory-limit 25%;`: in force without the store too.
 # Needs root (the loader runs as nobody).  SKIP without karidns, karictl, karidns-dbloader (SQLite3), sqlite3 or perl; D without karicheck.
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -174,6 +176,28 @@ else
 fi
 [ "$(count "the load has .* zone(s) in memory so far")" -le 1 ] && pass "the line of the load is said at most once ($(count "the load has .* zone(s) in memory so far"))" || fail "the line of the load more than once"
 $KCTL dbstatus > /dev/null 2>&1 && pass "the server still runs (a log only)" || fail "the server does not answer karictl after the CRIT line"
+stop_srv
+
+echo "== E: memory-limit <N>% and auto (0.7.x), from the same 300 MB of RAM"
+conf "memory-limit 5%;"
+start_srv
+waitlog "memory-limit 5%: 5% of the 300 MB of RAM is 15M, below the minimum of 64M: 64M is used" 10 && pass "5%: raised to 64M, said" || fail "5%: $(grep "memory-limit 5%" "$T/srv.log" | head -1)"
+waitcache "limit=$LIM " 5 && pass "5%: the cache holds to 64M" || fail "5%: $(cacheline)"
+reconf "memory-limit 25%;" && {
+    waitcache "limit=78643200 " 5 && pass "25%: 75M after a reconfig" || fail "25%: $(cacheline)"
+    M=$(memline)
+    echo "$M" | grep -q "memory-limit=75M (25%)" && pass "dbstatus memory: memory-limit=75M (25%)" || fail "memory line: $M"
+    [ "$($KCTL store -k 2>/dev/null | sed -n 's/^store\.memory\.limit_bytes=//p')" = 78643200 ] && pass "karictl store -k: store.memory.limit_bytes=78643200" || fail "store -k: $($KCTL store -k 2>/dev/null | grep '^store\.memory\.limit')"
+}
+reconf "memory-limit auto;" && {
+    waitcache "limit=$LIM " 5 && memline | grep -q "memory-limit=64M (auto)" && pass "auto: 64M, dbstatus says (auto)" || fail "auto: $(cacheline); $(memline)"
+}
+stop_srv
+conf "memory-limit 25%;"
+sed 's|store "[^"]*";|store none;|' "$T/k.conf" > "$T/k2.conf" && mv "$T/k2.conf" "$T/k.conf"
+start_srv
+waitlog "memory-limit 25%: 75M is used (25% of the 300 MB of RAM)" 10 && pass "25% without the store: in force, said at the start" || fail "25%, store none: $(grep "memory-limit" "$T/srv.log" | head -2)"
+cacheline | grep -q "limit=78643200 " && pass "25% without the store: the cache holds to it" || fail "25%, store none: $(cacheline)"
 stop_srv
 
 echo "== D: karicheck db"

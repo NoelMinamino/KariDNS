@@ -97,6 +97,7 @@ typedef struct {
   uint64_t max_zone_records, max_zone_bytes;
   uint64_t memory_limit;
   bool limit_default;          /* memory_limit is the default from the RAM (0.7.x: memory-limit not written) */
+  ma_limit_t lim;              /* 0.7.x: how memory_limit was found (the default, auto, <N>%; ma_limit_resolve()) */
   uint32_t fetch_rate;
   uint32_t park_timeout_ms;    /* park-timeout: how long a request waits for room */
   uint32_t fetch_concurrency, loader_threads;
@@ -641,9 +642,15 @@ static bool limit_ctrl_rights(int fd) {
 /* 0.7.x: the RAM (hw.physmem) read before the sandbox, by db_ingest_start(); the default memory-limit is derived from it (dns_mem_advice.h) */
 static uint64_t g_ram;
 static _Atomic bool g_limit_default;   /* the limit in force is the default (the sizing lines and dbstatus say so) */
+static _Atomic bool g_limit_auto;      /* 0.7.x: ... it is `memory-limit auto` */
+static _Atomic uint32_t g_limit_pct;   /* 0.7.x: ... it is `memory-limit <N>%` (N; 0: not that form) */
 
-uint64_t db_ingest_memory_limit(const server_config_t *cfg, bool *is_default) {
-  return ma_effective_limit(cfg->database.memory_limit, cfg->database.memory_limit_unlimited, db_store_enabled(), g_ram, is_default);   /* (the store that opened: the default directory is used only when its parent exists, db_store_start() runs first) */
+uint64_t db_ingest_memory_limit(const server_config_t *cfg, ma_limit_t *out) {
+  const database_config_t *d = &cfg->database;
+  ma_limit_t l;
+  ma_limit_resolve(d->memory_limit, d->memory_limit_unlimited, d->memory_limit_auto, d->memory_limit_pct, db_store_enabled(), g_ram, &l);   /* (the store that opened: the default directory is used only when it could be used, db_store_start() runs first) */
+  if (out) *out = l;
+  return l.limit;
 }
 
 static void fill_snap(const server_config_t *cfg, ing_cfg_t *c) {
@@ -655,7 +662,8 @@ static void fill_snap(const server_config_t *cfg, ing_cfg_t *c) {
     for (const view_config_t *v = cfg->views; v; v = v->next) c->nviews++;
     c->max_zone_records = cfg->database.max_zone_records;
     c->max_zone_bytes = cfg->database.max_zone_bytes;
-    c->memory_limit = db_ingest_memory_limit(cfg, &c->limit_default);
+    c->memory_limit = db_ingest_memory_limit(cfg, &c->lim);
+    c->limit_default = c->lim.is_default;
     c->fetch_rate = cfg->database.fetch_rate;
     c->park_timeout_ms = cfg->database.park_timeout_ms ? cfg->database.park_timeout_ms : PARK_DEFAULT_TIMEOUT_MS;
     c->fetch_concurrency = cfg->database.fetch_concurrency;
@@ -5389,6 +5397,8 @@ static void ma_inputs(ma_in_t *in, const dbreg_residency_t *rs, uint64_t limit) 
   in->resident_bytes = zdb.resident;
   in->limit = limit;
   in->limit_default = limit && atomic_load_explicit(&g_limit_default, memory_order_relaxed);
+  in->limit_auto = limit && atomic_load_explicit(&g_limit_auto, memory_order_relaxed);
+  in->limit_pct = limit ? atomic_load_explicit(&g_limit_pct, memory_order_relaxed) : 0;
   in->ram = g_ram;
   in->fetch_conc = atomic_load_explicit(&g_fetch_conc, memory_order_relaxed);
   if (dbdir()) db_store_ma_inputs(in);                  /* the mode, and the size of the images the store holds */
@@ -5485,6 +5495,8 @@ static void *cache_thread(void *arg) {
     uint64_t lim = c.enabled ? c.memory_limit : 0;
     dbreg_cache_apply_limit(lim);
     atomic_store_explicit(&g_limit_default, c.enabled && c.limit_default, memory_order_relaxed);
+    atomic_store_explicit(&g_limit_auto, c.enabled && c.lim.is_auto, memory_order_relaxed);
+    atomic_store_explicit(&g_limit_pct, c.enabled ? c.lim.pct : 0, memory_order_relaxed);
     set_fetch_limits(&c);
     atomic_store_explicit(&g_xfr_timeout_ms, c.xfr_timeout_ms ? c.xfr_timeout_ms : KARIDNS_DB_XFR_FETCH_TIMEOUT_DEFAULT, memory_order_relaxed);
     if (c.enabled) ma_tick(lim, now_ms());                  /* 0.7 P-F: the sizing lines and the run-time warning */
@@ -5794,9 +5806,7 @@ static void *ingest_thread(void *arg) {
 
 bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   ing_t *g = &g_ing;
-  g_ram = ma_host_ram();                                   /* (before the sandbox: the Backend cannot read hw.physmem in capability mode) */
-  const char *tram = getenv("KARIDNS_TEST_PHYSMEM");       /* test switch (tests/run_db_memdefault_test.sh): the RAM the default memory-limit is derived from, in bytes */
-  if (tram && *tram) g_ram = strtoull(tram, NULL, 10);
+  g_ram = ma_host_ram();                                   /* (before the sandbox: the Backend cannot read hw.physmem in capability mode; KARIDNS_TEST_PHYSMEM for the tests) */
 #ifdef KARIDNS_TEST_EVICT
   {
     const char *dd = getenv("KARIDNS_TEST_DBDOWN_LOG_S");  /* (the test builds only: the window of dd_tick() in seconds, tests/run_db_firstfill_latency_test.sh) */
@@ -5891,10 +5901,11 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   park_fetch_set_notify(g->kq);
   dbreg_cache_apply_limit(snap.memory_limit);              /* before the first batch: the startup load already keeps within it */
   atomic_store_explicit(&g_limit_default, snap.limit_default, memory_order_relaxed);
-  if (snap.limit_default) {                          /* 0.7.x: a database block without memory-limit gets one from the RAM (docs/karidns.md, "Memory limit") */
+  atomic_store_explicit(&g_limit_auto, snap.lim.is_auto, memory_order_relaxed);
+  atomic_store_explicit(&g_limit_pct, snap.lim.pct, memory_order_relaxed);
+  {                                                  /* 0.7.x: a database block without memory-limit gets one from the RAM, and `auto` or `<N>%` are computed from it (docs/karidns.md, "Memory limit") */
     char t[400];
-    ma_text_default(t, sizeof(t), snap.memory_limit, g_ram);
-    syslog(LOG_NOTICE, "[DB] %s", t);
+    if (ma_text_limit(t, sizeof(t), &snap.lim, g_ram) > 0) syslog(snap.lim.raised ? LOG_WARNING : LOG_NOTICE, "[DB] %s", t);
   }
   if (snap.warm_wait) {                              /* warm-before-serve: the workers wait for the hot list to be read, at most this long (db_ingest_hold_queries) */
     g->hold = true;

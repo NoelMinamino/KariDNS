@@ -18,6 +18,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 #if defined(__FreeBSD__)
@@ -40,7 +41,56 @@ uint64_t ma_effective_limit(uint64_t configured, bool unlimited, bool store, uin
     return ma_default_limit(ram);
 }
 
+void ma_limit_resolve(uint64_t configured, bool unlimited, bool is_auto, uint32_t pct, bool store, uint64_t ram, ma_limit_t *o) {
+    memset(o, 0, sizeof(*o));
+    if (configured || unlimited || (!is_auto && !pct)) {
+        o->limit = ma_effective_limit(configured, unlimited, store, ram, &o->is_default);
+        return;
+    }
+    if (is_auto) {
+        o->is_auto = true;
+        o->limit = ma_default_limit(ram);
+        return;
+    }
+    o->pct = pct > 100 ? 100 : pct;                                    /* (the parser takes 1..100) */
+    const uint64_t r = ram ? ram : MA_DEFAULT_RAM_UNKNOWN;
+    uint64_t v = r / 100 * o->pct + r % 100 * o->pct / 100;            /* (no overflow for any RAM) */
+    v &= ~((1ull << 20) - 1);
+    o->share = v;
+    if (v < MA_DEFAULT_MIN) {
+        v = MA_DEFAULT_MIN;
+        o->raised = true;
+    }
+    if (v > (1ull << 40)) v = 1ull << 40;                              /* (KARIDNS_DB_MEMORY_LIMIT_MAX) */
+    o->limit = v;
+}
+
+size_t ma_text_limit(char *buf, size_t n, const ma_limit_t *l, uint64_t ram) {
+    if (l->is_default) return ma_text_default(buf, n, l->limit, ram);
+    char lim[32], r[32], res[32], mn[32], sh[32];
+    ma_fmt_limit(lim, sizeof(lim), l->limit);
+    ma_fmt_limit(mn, sizeof(mn), MA_DEFAULT_MIN);
+    ma_fmt_size(r, sizeof(r), ram ? ram : MA_DEFAULT_RAM_UNKNOWN);
+    ma_fmt_size(res, sizeof(res), MA_DEFAULT_RESERVE);
+    const char *assumed = ram ? "" : " (the RAM is not known: 1 GB is assumed)";
+    int w;
+    if (l->is_auto)
+        w = snprintf(buf, n, "memory-limit auto: %s is used (half of the %s of RAM above %s, at least %s)%s", lim, r, res, mn, assumed);
+    else if (l->pct && l->raised) {
+        ma_fmt_limit(sh, sizeof(sh), l->share);
+        w = snprintf(buf, n, "memory-limit %u%%: %u%% of the %s of RAM is %s, below the minimum of %s: %s is used%s", l->pct, l->pct, r, sh, mn, lim, assumed);
+    } else if (l->pct)
+        w = snprintf(buf, n, "memory-limit %u%%: %s is used (%u%% of the %s of RAM)%s", l->pct, lim, l->pct, r, assumed);
+    else {
+        if (n) buf[0] = '\0';
+        return 0;
+    }
+    return snprintf_len(w, n);
+}
+
 uint64_t ma_host_ram(void) {
+    const char *t = getenv("KARIDNS_TEST_PHYSMEM");                    /* test switch (tests/run_db_memdefault_test.sh, run_karicheck_codes_test.sh): the RAM, in bytes */
+    if (t && *t) return strtoull(t, NULL, 10);
 #if defined(__FreeBSD__)
     uint64_t v = 0;
     size_t l = sizeof(v);
@@ -76,6 +126,8 @@ void ma_estimate(const ma_in_t *in, ma_est_t *e) {
     e->zones = in->zones;
     e->limit = in->limit;
     e->limit_default = in->limit && in->limit_default;
+    e->limit_auto = in->limit && in->limit_auto;
+    e->limit_pct = in->limit ? in->limit_pct : 0;
     e->ram = in->ram;
     const bool st = in->store_mode != MA_STORE_NONE;
     uint64_t avg_image = 0;                                    /* the store knows it (stored images / stored bytes) */
@@ -174,13 +226,13 @@ static const char *basis_text(const ma_est_t *e, char *b, size_t n) {
 static const char *lim_text(char *b, size_t n, const ma_est_t *e) {
     char v[32], r[32];
     ma_fmt_limit(v, sizeof(v), e->limit);
-    if (!e->limit_default) snprintf(b, n, "%s", v);
-    else if (e->ram) {
-        ma_fmt_size(r, sizeof(r), e->ram);
-        snprintf(b, n, "%s (the default from %s of RAM)", v, r);
-    } else {
-        snprintf(b, n, "%s (the default)", v);
-    }
+    ma_fmt_size(r, sizeof(r), e->ram);
+    const char *form = e->limit_default ? "the default" : e->limit_auto ? "auto" : NULL;
+    if (e->limit_pct && e->ram) snprintf(b, n, "%s (%u%% of %s of RAM)", v, e->limit_pct, r);           /* (0.7.x: memory-limit <N>%) */
+    else if (e->limit_pct) snprintf(b, n, "%s (%u%%)", v, e->limit_pct);
+    else if (!form) snprintf(b, n, "%s", v);
+    else if (e->ram) snprintf(b, n, "%s (%s from %s of RAM)", v, form, r);
+    else snprintf(b, n, "%s (%s)", v, form);
     return b;
 }
 
@@ -207,6 +259,16 @@ size_t ma_text_estimate(char *buf, size_t n, const ma_est_t *e) {
     return snprintf_len(w, n);
 }
 
+/* 0.7.x: a recommended memory-limit, "640M", and its share of the RAM when that is known and holds it, "640M or 63%" (memory-limit <N>% takes it; rounded up) */
+static const char *rec_text(char *b, size_t n, uint64_t bytes, uint64_t ram) {
+    char v[32];
+    ma_fmt_limit(v, sizeof(v), bytes);
+    const uint64_t k = ram >> 10;
+    if (k && bytes <= ram) snprintf(b, n, "%s or %" PRIu64 "%%", v, ((bytes >> 10) * 100 + k - 1) / k);
+    else snprintf(b, n, "%s", v);
+    return b;
+}
+
 size_t ma_text_advice(char *buf, size_t n, const ma_est_t *e) {
     char lim[80], rec[32], wm[32], fm[32], data[32], av[32];
     if (e->level == MA_LEVEL_INFO || !e->limit) {
@@ -214,7 +276,7 @@ size_t ma_text_advice(char *buf, size_t n, const ma_est_t *e) {
         return 0;
     }
     lim_text(lim, sizeof(lim), e);
-    ma_fmt_limit(rec, sizeof(rec), e->recommended);
+    rec_text(rec, sizeof(rec), e->recommended, e->ram);
     ma_fmt_limit(wm, sizeof(wm), e->working_min);
     ma_fmt_size(fm, sizeof(fm), e->fit_min);
     ma_fmt_size(av, sizeof(av), e->avg_zone);
@@ -248,7 +310,11 @@ size_t ma_text_status(char *buf, size_t n, const ma_est_t *e) {
         ma_fmt_limit(lim, sizeof(lim), e->limit);
         ma_fmt_size(bl, sizeof(bl), e->backend_limit);
         ma_fmt_size(ll, sizeof(ll), e->loader_limit);
-        w = snprintf(buf + l, n - l, "memory-limit=%s%s fit=%u%% backend=%s loader=%s | recommended=%s (half of the zones: at least %s) | status=%s", lim, e->limit_default ? " (default)" : "", e->fit_pct, bl, ll, rec, wm,
+        char form[16] = "";
+        if (e->limit_default) snprintf(form, sizeof(form), " (default)");
+        else if (e->limit_auto) snprintf(form, sizeof(form), " (auto)");
+        else if (e->limit_pct) snprintf(form, sizeof(form), " (%u%%)", e->limit_pct);
+        w = snprintf(buf + l, n - l, "memory-limit=%s%s fit=%u%% backend=%s loader=%s | recommended=%s (half of the zones: at least %s) | status=%s", lim, form, e->fit_pct, bl, ll, rec, wm,
                      ma_level_name(e->level));
     } else {
         w = snprintf(buf + l, n - l, "no memory-limit | recommended=%s | status=%s", rec, ma_level_name(e->level));
@@ -373,7 +439,7 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
     if (!dns_said_once_per(&st->last_warn_ms, in->now_ms, MA_WARN_EVERY_MS)) return 0;
     char lim[80], rec[32], wm[32];
     lim_text(lim, sizeof(lim), e);
-    ma_fmt_limit(rec, sizeof(rec), e->recommended);
+    rec_text(rec, sizeof(rec), e->recommended, e->ram);
     ma_fmt_limit(wm, sizeof(wm), e->working_min);
     int w = snprintf(buf, n, "memory-limit %s is too small for the traffic: in the last %" PRId64 " s %" PRIu64 " queries (%" PRIu64 "/s) had to wait for a zone that was not in memory",
                      lim, dt / 1000, misses, misses * 1000 / (uint64_t)dt);

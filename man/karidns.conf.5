@@ -3951,14 +3951,17 @@ they do not wait: one that finds none is dropped, counted as
 \fBrate=unlimited\fR or \fBrate=N/s\fR. Since 0.6.2 a loader thread reads about
 4,400 zones per second (SQLite3, 1M zones of 11 records, 8 vCPU).
 .TP 8
-\fBmemory\-limit <size>;\fR \fBmemory\-limit unlimited;\fR
+\fBmemory\-limit <size>;\fR \fBmemory\-limit unlimited;\fR \fBmemory\-limit auto;\fR \fBmemory\-limit <N>%;\fR
 \fIDefault:\fR with the zone store: half of the RAM above 256 MB, at least
 \fB64M\fR (0.7.x); without the store: none
 .br
 \fIDescription:\fR D1a: how much memory the zones of the database may hold;
 zones that do not fit are read when a query needs them and taken out
 again. \fBunlimited\fR keeps every zone in memory (what an unset
-\fBmemory\-limit\fR did before 0.7.x). See "Memory limit" below, "The default".
+\fBmemory\-limit\fR did before 0.7.x). \fBauto\fR (0.7.x) is the default formula
+written out, \fB<N>%\fR (0.7.x, 1..100) that share of the RAM the server sees;
+both are in force with or without the store. See "Memory limit" below, "The
+default" and "\fBauto\fR and a share of the RAM".
 .TP 8
 \fBloader\-state\-file "<path>";\fR
 \fIDefault:\fR none
@@ -4689,38 +4692,38 @@ checks"). \fBkaricheck conf\fR still checks the block without a connection.
 .SS Memory limit (D1a)
 \fBdatabase { memory\-limit <size>; }\fR (\fBK\fR, \fBM\fR, \fBG\fR suffixes, 1M
 to 1024G, or \fBunlimited\fR: no limit, every database zone stays in memory and
-nothing in this section applies; unset = the default below) is a target for what
-the zones of the database hold in memory, not a hard limit: the versions in use,
-the previous versions kept for rollback, \fBand\fR the ones that were replaced
-or taken out but are not freed yet -- except, since 0.7, retired versions that a
-reader or a transfer holds (\fBheld\fR, see below): taking zones out cannot free
-them, so they are not weighed against the limit. Since 0.7 it counts what a zone
-holds while it is in memory: its version (the image and the glue block, each at
-the size the allocator really holds, not the size asked for), the IXFR
-differences, \fBand what the zone's entry costs by itself\fR -- the entry (about
-0.65 KB with the allocator's rounding), the lock it makes (about 0.1 KB on
-FreeBSD) and, for a database zone, its settings block: about 0.85 KB per zone,
-which is about 40% of a zone of eleven records (before 0.7 the limit counted
-only the version and the image, 1.3 KB of the 3.2 KB such a zone needs). The
-entry's share is counted with the zone's first version and goes with it when the
-zone is taken out of memory. It does not count the directory (every zone of the
-database, about 0.45 KB each, listed by \fBkarictl dbstatus\fR), the park tables
-or the loader's process. \fBWith the zone store it also counts the store's
-tables (0.7):\fR the pages of \fBzt\fR, \fBzc\fR, \fBnx\fR, \fBix\fR and
-\fBsx\fR that the server changed and no checkpoint gave back to the page cache
-yet are memory of the process that the kernel cannot drop (see "The tables in
-memory" under the zone store), at most about \fBstore.tables.private_max\fR (a
-32nd of the RAM, 64 MiB to 1 GiB) plus, during the listing pass of a first fill,
-its index delta and, after the pass, the window of the build of the indexes
-(0.7, \fBstore.index.delta.bytes\fR, \fBstore.index.build.bytes\fR: together
-within an eighth of the limit; before, the indexes grew with the names, about
-165 bytes per name at 100 million zones), shown as
-\fBstore.tables.private_bytes\fR by \fBkarictl store\fR; the zones in memory get
-the limit less those bytes, and at least a tenth of the limit. Raise
-\fBmemory\-limit\fR by that much when you move to the store; a WARNING says so
-(at most once an hour) while the tables hold half of the limit or more. A reload
-of \fBkaridns.conf\fR changes it: within 50 ms when a limit is set, within a
-second when there was none.
+nothing in this section applies; \fBauto\fR or \fB<N>%\fR: computed from the
+RAM, see below; unset = the default below) is a target for what the zones of the
+database hold in memory, not a hard limit: the versions in use, the previous
+versions kept for rollback, \fBand\fR the ones that were replaced or taken out
+but are not freed yet -- except, since 0.7, retired versions that a reader or a
+transfer holds (\fBheld\fR, see below): taking zones out cannot free them, so
+they are not weighed against the limit. Since 0.7 it counts what a zone holds
+while it is in memory: its version (the image and the glue block, each at the
+size the allocator really holds, not the size asked for), the IXFR differences,
+\fBand what the zone's entry costs by itself\fR -- the entry (about 0.65 KB with
+the allocator's rounding), the lock it makes (about 0.1 KB on FreeBSD) and, for
+a database zone, its settings block: about 0.85 KB per zone, which is about 40%
+of a zone of eleven records (before 0.7 the limit counted only the version and
+the image, 1.3 KB of the 3.2 KB such a zone needs). The entry's share is counted
+with the zone's first version and goes with it when the zone is taken out of
+memory. It does not count the directory (every zone of the database, about 0.45
+KB each, listed by \fBkarictl dbstatus\fR), the park tables or the loader's
+process. \fBWith the zone store it also counts the store's tables (0.7):\fR the
+pages of \fBzt\fR, \fBzc\fR, \fBnx\fR, \fBix\fR and \fBsx\fR that the server
+changed and no checkpoint gave back to the page cache yet are memory of the
+process that the kernel cannot drop (see "The tables in memory" under the zone
+store), at most about \fBstore.tables.private_max\fR (a 32nd of the RAM, 64 MiB
+to 1 GiB) plus, during the listing pass of a first fill, its index delta and,
+after the pass, the window of the build of the indexes (0.7,
+\fBstore.index.delta.bytes\fR, \fBstore.index.build.bytes\fR: together within an
+eighth of the limit; before, the indexes grew with the names, about 165 bytes
+per name at 100 million zones), shown as \fBstore.tables.private_bytes\fR by
+\fBkarictl store\fR; the zones in memory get the limit less those bytes, and at
+least a tenth of the limit. Raise \fBmemory\-limit\fR by that much when you move
+to the store; a WARNING says so (at most once an hour) while the tables hold
+half of the limit or more. A reload of \fBkaridns.conf\fR changes it: within 50
+ms when a limit is set, within a second when there was none.
 .IP \(bu 2
 \fBThe default (0.7.x).\fR A database block whose zones go to the zone store
 (\fBstore\fR, the default of a production server) and that does not write
@@ -4786,6 +4789,31 @@ database zones in memory than the default now has the coldest ones taken out
 (and read again from the store when they are asked for); \fBmemory\-limit
 unlimited;\fR keeps the behaviour of 0.6.x and of the 0.7 builds before it
 (every zone stays in memory).
+.IP \(bu 2
+\fB\fBauto\fB and a share of the RAM (0.7.x).\fR \fBmemory\-limit auto;\fR
+writes the default out: the same formula (half of the RAM above 256 MB, at least
+\fB64M\fR), but, being written, it is in force \fBwith or without the zone
+store\fR (without the store an unset \fBmemory\-limit\fR is still no limit, and
+a limit makes the start read no zone until a query asks for it, see
+above). \fBmemory\-limit <N>%;\fR (an integer from 1 to 100, no space before
+\fB%\fR) is N percent of the RAM the server sees (\fBhw.physmem\fR, read at the
+start, before the sandbox; 1 GB when it cannot be read), rounded down to a MiB,
+at most \fB1024G\fR, and also with or without the store. A share that comes to
+less than \fB64M\fR, the least the default uses, is raised to \fB64M\fR and the
+start says so at WARNING (\fBmemory\-limit 5%: 5% of the 980 MB of RAM is 49M,
+below the minimum of 64M: 64M is used\fR); \fBkaricheck conf\fR warns about it
+from the RAM of the host it runs on (\fBconf.database.memory\-pct\fR). Otherwise
+the start says the value at NOTICE: \fBmemory\-limit auto: 362M is used (half of
+the 980 MB of RAM above 256 MB, at least 64M)\fR, \fBmemory\-limit 25%: 245M is
+used (25% of the 980 MB of RAM)\fR. The sizing lines name the form
+(\fBmemory\-limit 245M (25% of 980 MB of RAM)\fR, \fBmemory\-limit 362M (auto
+from 980 MB of RAM)\fR), the \fBmemory:\fR line of \fBkarictl dbstatus\fR says
+\fBmemory\-limit=245M (25%)\fR or \fB(auto)\fR, and \fBkarictl store\fR has the
+value in \fBstore.memory.limit_bytes\fR. A reload (\fBkarictl reconfig\fR)
+computes it again from the RAM read at the start. When the RAM is known, the
+advice gives its recommendation as a share too (\fBrecommended 2688M or 66%\fR),
+when that fits in the RAM. In a jail or a container whose memory is limited
+below the host's RAM, \fBhw.physmem\fR is the host's: write a size there.
 .IP \(bu 2
 \fB\fBmemory\-limit\fB is not a limit on the size of the process (design
 8.1).\fR It counts what the zones in memory hold, not what the process holds on
