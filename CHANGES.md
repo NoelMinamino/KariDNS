@@ -310,7 +310,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   its rings exclusively: a second dnsqps (sender or `--reflect`) on the same ring pair or VALE port is refused with
   `EBUSY` and a message, instead of sharing the receive ring and reading corrupted answers. The netmap reflector
   (`--reflect --io netmap`) no longer stops answering for good once its transmit ring was full at a high rate.
-- **Linux aarch64 (arm64) packages of the client tools** (#PRNUM): the release workflow builds the rpm, deb and tar.gz of `dag` and `dnsqps` natively on GitHub's `ubuntu-24.04-arm` runner (as for x86_64, with the Rocky Linux 9 image of that architecture), and the CI job "Build & Smoke Test dag" runs there too.
+- **Linux aarch64 (arm64) packages of the client tools** (#369): the release workflow builds the rpm, deb and tar.gz of `dag` and `dnsqps` natively on GitHub's `ubuntu-24.04-arm` runner (as for x86_64, with the Rocky Linux 9 image of that architecture), and the CI job "Build & Smoke Test dag" runs there too.
 - **dnsqps installed** (#368): `make install` puts `dnsqps`, `dnsqps(1)` and `docs/dnsqps.md` where `dag` goes (`install-dag`, `install-man-dag`, `install-docs-dag`), so the FreeBSD package and the dag packages of Linux (deb, rpm, tar.gz), macOS (dmg, tar.gz), Windows (zip) and Homebrew ship it; the Linux packages are built without the AF_XDP path (no libxdp or libbpf dependency).
 
 ### Bug fixes
