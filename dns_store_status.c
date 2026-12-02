@@ -685,6 +685,7 @@ static void add_extra(list_t *l) {
   U("store.cold_page.res_ix_seed_us_max", x.res.ix_seed_us_max);
   U("store.cold_page.res_entries", x.res.entries);
   U("store.cold_page.res_cpu_us", x.res.cpu_us);
+  U("store.cold_page.res_pressed_s", x.res.pressed_s);
   U("store.cold_page.handed_off", x.cold_asked);
   U("store.cold_page.stale", x.cold_stale);
   U("store.cold_page.walks", x.cold_walks);

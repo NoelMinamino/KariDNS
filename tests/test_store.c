@@ -5715,6 +5715,16 @@ static bool resident_of(store_t *s, uint32_t zid) {
   return ok;
 }
 
+/* fix B: make the chunk of the zone's record as if the residency thread had not looked at it for long (a clear bit is asked about only then: a chunk looked at in the last second is not
+ * looked at again for it, the store thread's read sets the bit); MAP mode (COPY has no bitmaps: nothing happens) */
+static void age_chunk_of(store_t *s, uint32_t zid) {
+  store_zone_t z;
+  store_read_lock();
+  const bool ok = store_zone_get(s, zid, &z) == 0;
+  store_read_unlock();
+  if (ok) (void)store_test_seg_bit(s, (uint32_t)(z.loc >> 36), ((z.loc & ((1ull << 36) - 1)) * 64) >> 12, 3);
+}
+
 /* Residency is a hint: memory pressure on a CI VM can evict a page between the write (or the open) and the question.  The test checks the store, not the page cache: it makes the record resident first
  * (an image read checksums every byte of the record through the mapping, which faults its pages in) and asks then; a page that left again in between is read once more (a few tries, never another answer). */
 static bool resident_touched(store_t *s, uint32_t zid) {
@@ -5724,6 +5734,7 @@ static bool resident_touched(store_t *s, uint32_t zid) {
     store_read_lock();
     if (store_image_read(s, zid, &im) == 0) store_img_release(s, &im);
     store_read_unlock();
+    age_chunk_of(s, zid);
     (void)resident_of(s, zid);                                          /* (flake 103: the chunks of pages the residency bitmap does not vouch for are asked about ...) */
     (void)store_residency_drain();                                      /* (... and answered by mincore(): here, or by the residency thread meanwhile) */
     ok = resident_of(s, zid);
@@ -5774,8 +5785,9 @@ static void test_image_residency_bits(void) {
   usleep(150000);                                                        /* (the thread finishes a slice it may be in) */
   store_residency_counts_t r0, r1;
   uint64_t m0, c0, n0, m1, c1, n1;
-  /* a clear bit: not resident, counted, asked about; no mincore() on the asking thread */
+  /* a clear bit: not resident, counted, asked about (its chunk not looked at in the last second); no mincore() on the asking thread */
   img_bits(s, zid[1], 0);
+  age_chunk_of(s, zid[1]);
   store_residency_counts(&r0);
   store_nofault_counts(&m0, &c0, &n0);
   CHECK(!resident_of(s, zid[1]));
@@ -5789,6 +5801,8 @@ static void test_image_residency_bits(void) {
   bool set = false;
   for (int t = 0; t < 50 && !set; t++) {
     img_read(s, zid[1]);
+    img_bits(s, zid[1], 0);
+    age_chunk_of(s, zid[1]);
     store_residency_counts(&r0);
     (void)resident_of(s, zid[1]);
     (void)store_residency_drain();
@@ -5869,53 +5883,75 @@ static void test_image_residency_bits(void) {
   CHECK_EQ(m1, m0);
   CHECK_EQ(r1.refreshed, r0.refreshed);
   CHECK_EQ(r1.swept, r0.swept);
-  /* the sweep: a bit set for a page that is not mapped (a page of the segment past its records that the kernel calls not resident) is cleared and counted gone; the bits of the mapped pages stay */
+  /* the sweep (one pass on this thread, store_test_residency_sweep(): the residency thread stays held, no timing): a bit set for a page that is not mapped (a page of the segment past its
+   * records that the kernel calls not resident) is cleared and counted gone; the bit of a mapped page stays */
   uint32_t sn;
   uint64_t p, last, hole = 0;
   img_page_of(s, zid[3], &sn, &p, &last);
   for (uint64_t q = 255; q > last + 1 && !hole; q--)
     if (store_test_seg_bit(s, sn, q, 2) == 0) hole = q;
   store_residency_counts(&r0);
-  atomic_store(&store_test_res_hold, false);
   if (hole) {
     CHECK_EQ(store_test_seg_bit(s, sn, hole, 1), 0);
-    bool cleared = false;
-    for (int k = 0; k < 400 && !cleared; k++) {
-      usleep(10000);
-      cleared = store_test_seg_bit(s, sn, hole, -1) == 0;
-    }
-    CHECK(cleared);
+    (void)store_test_seg_bit(s, sn, hole, 3);
+    CHECK(store_test_residency_sweep() > 0);
+    CHECK_EQ(store_test_seg_bit(s, sn, hole, -1), 0);
     store_residency_counts(&r1);
     CHECK(r1.gone > r0.gone);
     uint32_t sn1;
     uint64_t p1, l1;
     img_page_of(s, zid[1], &sn1, &p1, &l1);
     CHECK(store_test_seg_bit(s, sn1, p1, 2) != 1 || store_test_seg_bit(s, sn1, p1, -1) == 1);     /* (the bit of a page the kernel calls mapped stays) */
+    /* page reclaim: 16 or more bits found gone in a second make the trust short for a while (res_pressed_s, the residency thread's count once a second: it runs while held) */
+    unsigned holes = 0;
+    for (uint64_t q = 255; q > last + 1 && holes < 20; q--)
+      if (store_test_seg_bit(s, sn, q, 2) == 0 && store_test_seg_bit(s, sn, q, 1) == 0) holes++;
+    if (holes >= 16) {
+      store_residency_counts(&r0);
+      (void)store_test_seg_bit(s, sn, last + 2, 3);                    /* (the sweep skips a chunk looked at lately) */
+      CHECK(store_test_residency_sweep() > 0);
+      bool pressed = false;
+      for (int k = 0; k < 1000 && !pressed; k++) {                     /* (the thread's next count, within about a second; 10 s at most on a loaded host) */
+        usleep(10000);
+        store_residency_counts(&r1);
+        pressed = r1.pressed_s > r0.pressed_s;
+      }
+      CHECK(pressed);
+    }
   } else {
     printf("  (every page of the segment is mapped here: the clearing of a bit is not checked)\n");
-    usleep(1500000);
+    (void)store_test_seg_bit(s, sn, p, 3);
+    CHECK(store_test_residency_sweep() > 0);
     store_residency_counts(&r1);
   }
   CHECK(r1.swept > r0.swept);
-  /* the seed and the sweep find a mapped page whose bit is clear with nobody asking (the first look at the used part of a segment after the open) */
-  atomic_store(&store_test_res_hold, true);
+  /* the seed finds a mapped page whose bit is clear with nobody asking (the first look at the used part of a segment after the open), and the zone is resident for the workers then */
   CHECK_EQ(store_close(s), 0);
   o.create = false;
   s = NULL;
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (s) {
     store_open_segments(s);
-    img_read(s, zid[4]);                                                 /* (mapped, no bit: the seed has not looked yet) */
-    store_residency_counts(&r0);
-    atomic_store(&store_test_res_hold, false);
+    /* (memory pressure can take the page away between the read and the look: the look then finds it gone, as it should, and the test reads it again; after the first look the seed is
+     * done, and a bit set on a page of the chunk that is not mapped makes the sweep look at the chunk again) */
+    uint32_t sn4;
+    uint64_t p4, l4;
+    img_page_of(s, zid[4], &sn4, &p4, &l4);
     bool found = false;
-    for (int k = 0; k < 300 && !found; k++) {
-      usleep(10000);
+    for (int t = 0; t < 50 && !found; t++) {
+      img_read(s, zid[4]);                                               /* (mapped, no bit: nothing has looked yet) */
+      if (t) {
+        for (uint64_t q = 255; q > l4 + 1; q--)
+          if (store_test_seg_bit(s, sn4, q, 2) == 0) { (void)store_test_seg_bit(s, sn4, q, 1); break; }
+        (void)store_test_seg_bit(s, sn4, p4, 3);
+      }
+      store_residency_counts(&r0);
+      (void)store_test_residency_sweep();
       store_residency_counts(&r1);
       found = r1.found > r0.found;
     }
     CHECK(found);
-    CHECK(resident_touched(s, zid[4]));                                   /* (and the zone is resident for the workers: by the seed, or after a look the ask is for) */
+    CHECK(resident_touched(s, zid[4]));
     CHECK_EQ(store_close(s), 0);
   }
   atomic_store(&store_test_res_hold, false);
@@ -5982,12 +6018,13 @@ static void test_resident(int mode) {
   const bool yes_ok = fs_reports_written_pages(&d);
   if (yes_ok || mode != STORE_MODE_MAP)
     for (uint32_t i = 0; i < 40; i += 7) CHECK_EQ(resident_touched(s, zid[i]), mode == STORE_MODE_MAP);
-  /* flake 103: a store thread's image read in its record mode notes the record's pages: the worker's question is answered from the table, with no ask and no mincore() */
+  /* flake 103: a store thread's image read in its record mode sets the bits of the record's pages; the worker trusts them once their chunk was looked at lately: the read asked for that look
+   * when the chunk had not had one in the last second (on a file system whose written pages are not mapped, ZFS, nothing looked at it yet), and the look is the residency thread's (here the
+   * test's drain, the thread being held).  The worker's question itself calls no mincore() */
   {
     atomic_store(&store_test_res_hold, true);
-    usleep(40000);
+    usleep(150000);
     uint64_t m0, c0, n0, m1, c1, n1;
-    store_nofault_counts(&m0, &c0, &n0);
     CHECK(!store_reader_record(true));
     store_img_t im;
     store_read_lock();
@@ -5995,6 +6032,8 @@ static void test_resident(int mode) {
     store_img_release(s, &im);
     store_read_unlock();
     CHECK(store_reader_record(false));
+    (void)store_residency_drain();
+    store_nofault_counts(&m0, &c0, &n0);
     CHECK_EQ(resident_of(s, zid[3]), mode == STORE_MODE_MAP);
     store_nofault_counts(&m1, &c1, &n1);
     CHECK_EQ(m1, m0);

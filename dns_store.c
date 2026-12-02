@@ -1214,7 +1214,8 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
  *     park, and the ask sets the bit (res_refreshed).
  * No mincore(), lock or allocation on a worker: a residency thread held in the kernel stops the sweep, not the workers.  What is accepted: a bit set by the last look may stand for a page that has
  * left memory since, and the worker that reads it waits for the disk once: for the name index for up to a pass of the sweep (about 8 s on a 100M index, a second on a small one), for the images
- * for up to ST_RES_TRUST (res_ix_gone / res_gone count the bits a look found standing for a page that had left).  Without a running residency thread, or for a store that has no place in its
+ * for up to ST_RES_TRUST, ST_RES_TRUST_PRESSED while the looks find pages leaving (st_res_pressure(): under page reclaim the workers park as before fix B rather than wait for the disk) (res_ix_gone
+ * / res_gone count the bits a look found standing for a page that had left).  Without a running residency thread, or for a store that has no place in its
  * registry, nothing would clear a bit: the index gets no bitmap (its slots are read as before 0.7) and store_image_resident() says no (the store threads attach). */
 #define ST_RES_RING 4096u                 /* the asks in flight (16 bytes each): what a burst of misses can queue; the rest are dropped, the zones are attached by the store threads all the same */
 #define ST_RES_SCAN 1024u                 /* pages one mincore() of a seed, a sweep or an ask looks at (its vector is on the stack): a chunk of an image bitmap */
@@ -1223,6 +1224,8 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
 #define ST_RES_SEEN_MASK 0x7FFFFFFFu
 #define ST_RES_SEEN_ASKED 0x80000000u
 #define ST_RES_TRUST 8u                   /* a set bit of an image page is trusted while its chunk was looked at within this many units (2 s) */
+#define ST_RES_TRUST_PRESSED 1u           /* ... and within one unit (0.25 to 0.5 s) while the kernel takes image pages away (ST_RES_GONE_PRESSURE) */
+#define ST_RES_GONE_PRESSURE 16u          /* bits found standing for a page that had left, in a second, that make the trust short for the next two seconds */
 /* an ask: the store's slot in the residency thread's registry, the segment number, the page of the segment (ST_MAXSEG < 2^11; a page of a segment < 2^50) */
 #define ST_RES_ASK(slot, n, p) ((uint64_t)(slot) << 61 | (uint64_t)(n) << 50 | (uint64_t)(p))
 _Static_assert(ST_MAXSEG < (1u << 11) && ST_RES_STORES <= 8u, "ST_RES_ASK");
@@ -1232,6 +1235,8 @@ static _Atomic uint64_t g_res_tail, g_res_head;
 static _Atomic bool g_res_ring_made;      /* (the cells' sequence numbers: the first st_res_start()) */
 static _Atomic bool g_res_draining;       /* (one drainer at a time: the residency thread, or a test's store_residency_drain()) */
 static _Atomic bool g_res_live;           /* the residency thread runs (st_res_start() / st_res_stop()) */
+static _Atomic uint32_t g_res_trust = ST_RES_TRUST;   /* the trust of an image bit now (units of 256 ms): short under page reclaim, st_res_pressure() */
+static _Atomic uint64_t g_res_pressed_s;  /* seconds the trust was short (store.cold_page.res_pressed_s) */
 static _Atomic uint64_t g_res_hit, g_res_stale, g_res_miss, g_res_asked, g_res_dropped, g_res_refreshed, g_res_gone, g_res_recorded, g_res_swept, g_res_found, g_res_img_pages, g_res_cpu_us;
 static _Atomic uint64_t g_ix_swept, g_ix_found, g_ix_gone, g_ix_seeded, g_ix_recorded, g_ix_seeds, g_ix_seed_us_last, g_ix_seed_us_max;   /* (the seeds: how many, the time of the last one and of the longest) */
 static _Atomic uint64_t g_seg_uid;        /* (seg_t.uid: the residency thread's check that a segment it looked at is still the one it found) */
@@ -1619,11 +1624,14 @@ static bool st_res_sweep_img(unsigned i, st_res_cur_t *c) {
         continue;
       }
       const uint64_t used = seg_res_used(s, g);
+      _Atomic uint32_t *const seen = atomic_load_explicit(&((seg_t *)g)->seen, memory_order_acquire);
+      const uint32_t snow = st_seen_now();
       uint64_t p = c->img_p & ~(uint64_t)(ST_RES_SCAN - 1u);
       while (p < g->res_pages && words < ST_RES_IMG_WORDS) {
         const uint64_t end = p + ST_RES_SCAN < g->res_pages ? p + ST_RES_SCAN : g->res_pages;
         bool look = end > g->res_seeded && p < used;           /* (the seed: used pages not looked at yet) */
-        for (uint64_t w = p >> 6; !look && w < (end + 63) >> 6; w++) {
+        const bool recent = !look && st_seen_age(atomic_load_explicit(&seen[p / ST_RES_SCAN], memory_order_relaxed), snow) < 2u;   /* (looked at for an ask lately) */
+        for (uint64_t w = p >> 6; !look && !recent && w < (end + 63) >> 6; w++) {
           words++;
           look = atomic_load_explicit(&ST_BITS(g)[w], memory_order_relaxed) != 0;
         }
@@ -1650,6 +1658,20 @@ static bool st_res_sweep_img(unsigned i, st_res_cur_t *c) {
   }
   return more;
 }
+/* the trust of an image bit (the residency thread, once a second): short (ST_RES_TRUST_PRESSED) for two seconds after a second in which the looks found ST_RES_GONE_PRESSURE or more bits standing
+ * for pages that had left memory.  Under page reclaim a page looked at a second ago may have left since, and a worker that trusts it waits for the disk; then the workers park as before fix B */
+static void st_res_pressure(void) {
+  static uint64_t last_ms, last_gone, until_ms;
+  const uint64_t now = st_now_ms();
+  if (now - last_ms < 1000u) return;
+  const uint64_t gone = atomic_load_explicit(&g_res_gone, memory_order_relaxed);
+  if (last_ms && gone - last_gone >= ST_RES_GONE_PRESSURE) until_ms = now + 2000u;
+  const bool pressed = now < until_ms;
+  if (pressed && last_ms) atomic_fetch_add_explicit(&g_res_pressed_s, (now - last_ms + 500u) / 1000u, memory_order_relaxed);
+  atomic_store_explicit(&g_res_trust, pressed ? ST_RES_TRUST_PRESSED : ST_RES_TRUST, memory_order_relaxed);
+  last_ms = now;
+  last_gone = gone;
+}
 static void *st_res_main(void *arg) {
   (void)arg;
   st_res_cur_t cur[ST_RES_STORES];
@@ -1664,6 +1686,7 @@ static void *st_res_main(void *arg) {
         if (st_res_sweep_img(i, &cur[i])) busy = true;
       if (st_res_drain(1024)) busy = true;
     }
+    st_res_pressure();
     struct timespec cpu;                                         /* (the thread's CPU time: store.cold_page.res_cpu_us) */
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) == 0) atomic_store_explicit(&g_res_cpu_us, (uint64_t)cpu.tv_sec * 1000000u + (uint64_t)cpu.tv_nsec / 1000u, memory_order_relaxed);
     /* (idle: 10 wake-ups a second, the asks wait at most that).  The nap is a timed wait that st_res_stop() ends at once: a store_close() does not wait for it (a close that waited up to
@@ -1739,6 +1762,7 @@ void store_residency_counts(store_residency_counts_t *c) {
   c->found = atomic_load_explicit(&g_res_found, memory_order_relaxed);
   c->entries = atomic_load_explicit(&g_res_img_pages, memory_order_relaxed);
   c->cpu_us = atomic_load_explicit(&g_res_cpu_us, memory_order_relaxed);
+  c->pressed_s = atomic_load_explicit(&g_res_pressed_s, memory_order_relaxed);
   c->ix_swept = atomic_load_explicit(&g_ix_swept, memory_order_relaxed);
   c->ix_found = atomic_load_explicit(&g_ix_found, memory_order_relaxed);
   c->ix_gone = atomic_load_explicit(&g_ix_gone, memory_order_relaxed);
@@ -9424,8 +9448,9 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
   const uint64_t first = off & ~(uint64_t)(s->pagesz - 1), span = off + rlen - first;
   const size_t np = (size_t)((span + s->pagesz - 1) / s->pagesz);
   if (np == 0 || np > ST_RES_PAGES) return false;
-  /* (flake 103, fix B: no mincore() on the worker.  A page is resident when its bit is set and its chunk was looked at within ST_RES_TRUST; a clear bit or a chunk not looked at lately is "no", and
-   * the chunk is asked about (once: its ASKED flag): the residency thread looks at it within a tick, and the store thread's attach that follows records the pages it reads, store_image_read().
+  /* (flake 103, fix B: no mincore() on the worker.  A page is resident when its bit is set and its chunk was looked at within the trust (ST_RES_TRUST, 2 s; ST_RES_TRUST_PRESSED while the kernel
+   * takes image pages away, st_res_pressure()); a clear bit or a chunk not looked at lately is "no", and a chunk not looked at within a second is asked about (once: its ASKED flag): the residency
+   * thread looks at it within a tick, and the store thread's attach that follows records the pages it reads, store_image_read().  At most a look a second a chunk, also under page reclaim.
    * A chunk trusted but half way to ST_RES_TRUST is asked about too, with no park: the chunks the workers use stay trusted whatever the pass of the sweep takes.  Nobody clears a bit of a store
    * the residency thread does not look at: then "no", the store threads attach) */
   _Atomic uint64_t *const res = ST_BITS(g);
@@ -9433,28 +9458,41 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
   if (!res || !seen || !st_res_live(s)) return false;
   const uint64_t a = off >> ST_NF_PAGE_SHIFT, b = (off + rlen - 1) >> ST_NF_PAGE_SHIFT;
   if (b >= g->res_pages) return false;
-  const uint32_t now = st_seen_now();
+  const uint32_t now = st_seen_now(), trust = atomic_load_explicit(&g_res_trust, memory_order_relaxed);
   bool all = true;
   for (uint64_t p = a; p <= b; p++) {
     const uint64_t c = p / ST_RES_SCAN;
     const uint32_t age = st_seen_age(atomic_load_explicit(&seen[c], memory_order_relaxed), now);
     if ((atomic_load_explicit(&res[p >> 6], memory_order_relaxed) >> (p & 63)) & 1u) {
-      if (age <= ST_RES_TRUST) {
+      if (age <= trust) {
         atomic_fetch_add_explicit(&g_res_hit, 1, memory_order_relaxed);
-        if (age > ST_RES_TRUST / 2) seg_res_ask_chunk(s, g, sn, c);
+        if (age > ST_RES_TRUST / 2 && trust == ST_RES_TRUST) seg_res_ask_chunk(s, g, sn, c);
         continue;
       }
       atomic_fetch_add_explicit(&g_res_stale, 1, memory_order_relaxed);
     } else {
       atomic_fetch_add_explicit(&g_res_miss, 1, memory_order_relaxed);
     }
-    seg_res_ask_chunk(s, g, sn, c);
+    if (age > ST_RES_TRUST / 2) seg_res_ask_chunk(s, g, sn, c);   /* (a chunk looked at within a second is not looked at again for a clear bit: the store thread's read sets it) */
     all = false;
   }
   return all;
 }
 
 #ifdef KARIDNS_UNIT_TEST
+/* tests: one pass of the image sweep on the calling thread, as the residency thread makes it (the test holds that thread: store_test_res_hold), for every registered store; the pages looked at */
+uint64_t store_test_residency_sweep(void) {
+  static st_res_cur_t cur[ST_RES_STORES];
+  const uint64_t s0 = atomic_load_explicit(&g_res_swept, memory_order_relaxed);
+  for (unsigned i = 0; i < ST_RES_STORES; i++) {
+    cur[i].img_n = ST_MAXSEG + 1;                                /* (a new pass now) */
+    cur[i].img_pass_ms = st_now_ms() - ST_RES_PASS_MS;
+    cur[i].img_pass_pages = 0;
+    for (int k = 0; k < 100000 && st_res_sweep_img(i, &cur[i]); k++)
+      if (cur[i].img_n > ST_MAXSEG) break;
+  }
+  return atomic_load_explicit(&g_res_swept, memory_order_relaxed) - s0;
+}
 int store_test_seg_bit(store_t *s, uint32_t sn, uint64_t page, int set) {
   if (sn == 0 || sn > ST_MAXSEG) return -1;
   seg_t *g = atomic_load_explicit(&s->segs[sn], memory_order_acquire);

@@ -194,10 +194,11 @@ dbv() { $KA dbstatus 2>/dev/null | sed -n "s/^$1 .* $2=\([0-9]*\).*/\1/p" | head
 udpq() { $KA stats 2>/dev/null | sed -n 's/^karidns_queries_total{proto="udp"} //p' | head -1; }
 steady() {
     echo "== the steady state under memory-limit $STEADY_LIMIT: $STEADY_QPS queries a second over the $NZ zones for $STEADY_S s"
-    if [ ! -x ./dnsqps ]; then echo "  (SKIP: ./dnsqps is not built)"; return; fi
-    conf "memory-limit $STEADY_LIMIT; store-hot-list no;"
+    [ -x ./dnsqps ] || make dnsqps > /dev/null 2>&1 || { echo "  (SKIP: ./dnsqps is not built and cannot be made)"; return; }
+    # store-mode map: the check is of MAP mode (the worker's attach), also where the default is copy (a ZFS runner: the pages are then mapped from the ARC, kept twice; fine for a test)
+    conf "memory-limit $STEADY_LIMIT; store-hot-list no; store-mode map;"
     start_srv
-    if [ "$(sf store.mode)" != map ]; then echo "  (SKIP: $(sf store.mode) mode: the workers attach nothing, the store threads do)"; stop_srv; return; fi
+    if [ "$(sf store.mode)" != map ]; then fail "steady state: store-mode map gave $(sf store.mode) mode"; stop_srv; return; fi
     i=1; while [ $i -le "$NZ" ]; do echo "www.z$i.test"; i=$((i + 1)); done > "$T/names.txt"
     ./dnsqps -s 127.0.0.1 -p "$PA" -z "$T/names.txt" --zipf 0 -Q "$STEADY_QPS" -l "$STEADY_S" -T 1 --json > "$T/steady.json" 2> "$T/steady.err" &
     QP=$!
