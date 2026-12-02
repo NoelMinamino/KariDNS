@@ -632,6 +632,7 @@ struct store {
   _Atomic uint64_t n_jswitch;                         /* switches of the journal file by a commit (store.journal.commit_switches) */
   pthread_mutex_t ap_mu;                              /* the writers of image records (store_put(), the cleaner): ap_mu before the writer mutex */
   const struct prew *prew;                            /* (the mutex) the record store_put() wrote before the mutex, for its put_locked() */
+  _Atomic uint64_t n_stage, n_stage_used, n_stage_mismatch, n_stage_unused, n_stage_fallback;   /* store_put_stage(): staged; used by the put; dropped as not the put's (mismatch); given up with no put (unused), of which because the records lock stayed taken (fallback) (store.writes.stage_*) */
   _Atomic uint64_t n_prew, n_prew_miss;               /* records written before the mutex that the change took; those it wrote again (store.writes.prewrites, .prewrite_misses) */
   uint32_t jnext_gen;
   struct {                                            /* (ck_busy) the checkpoint being made */
@@ -7329,6 +7330,57 @@ static int check_name_args(store_t *s, uint16_t view, const char *name, size_t n
   return 0;
 }
 
+/* ---- 0.7 (CI flake row 53): a record written ahead of the caller's lock (store_put_stage(), dns_store.h) ----
+ * The records lock of the Backend (dns_db_store.c) is held from the check of a commit to its end, and the write of the image inside it met the file system: on UFS under parallel I/O the pwritev() of an
+ * image waited 25 to 125 ms for the vnode lock of its segment or for a buffer (measured on FreeBSD 15.1: every slow hold of that lock was this write, its CPU time under 0.1 ms, one or two voluntary
+ * switches, no page fault), 647 ms in the CI failure, and every thread that waits for the lock waited with it.  The caller now stages the write before it
+ * takes that lock; the put that follows finds the record in place.  One stage per thread; it holds ap_mu, as store_put_ex() does from its write to its end. */
+typedef struct {
+  store_t *s;                                          /* NULL: no stage */
+  prew_t pw;
+  uint16_t view;
+  size_t nlen, ilen;
+  char name[STORE_NAME_MAX + 1];
+  store_meta_t meta;
+  const void *image;
+} stage_t;
+static _Thread_local stage_t t_stage;
+
+static void stage_drop(int why) {                      /* why: 0 no put followed, 1 the put is not for it (mismatch), 2 the records lock stayed taken (fallback) */
+  store_t *const s = t_stage.s;
+  if (!s) return;
+  t_stage.s = NULL;
+  atomic_fetch_add_explicit(why == 1 ? &s->n_stage_mismatch : &s->n_stage_unused, 1, memory_order_relaxed);
+  if (why == 2) atomic_fetch_add_explicit(&s->n_stage_fallback, 1, memory_order_relaxed);
+  atomic_fetch_sub_explicit(&s->io_hold, 1, memory_order_acq_rel);
+  t_ap_held = false;
+  pthread_mutex_unlock(&s->ap_mu);
+}
+void store_put_unstage(void) { stage_drop(0); }
+void store_put_stage_giveup(void) { stage_drop(2); }
+bool store_put_staged(void) { return t_stage.s != NULL; }
+
+int store_put_stage(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image, size_t image_len) {
+  if (!s || !name || !meta || !image || image_len == 0 || image_len > 0x7fffffffu || len > STORE_NAME_MAX) return 0;
+  if (t_stage.s || t_ap_held || check_name_args(s, view, name, len, meta) < 0) return 0;
+  pthread_mutex_lock(&s->ap_mu);
+  t_ap_held = true;
+  if (!st_prewrite(s, view, name, len, meta, image, image_len, &t_stage.pw)) {
+    t_ap_held = false;
+    pthread_mutex_unlock(&s->ap_mu);
+    return 0;
+  }
+  atomic_fetch_add_explicit(&s->n_stage, 1, memory_order_relaxed);
+  t_stage.s = s;
+  t_stage.view = view;
+  t_stage.nlen = len;
+  t_stage.ilen = image_len;
+  memcpy(t_stage.name, name, len);
+  memcpy(&t_stage.meta, meta, sizeof(*meta));
+  t_stage.image = image;
+  return 1;
+}
+
 int store_put(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image,
               size_t image_len, uint32_t *zid) {
   return store_put_ex(s, view, name, len, meta, image, image_len, 0, zid);
@@ -7339,10 +7391,20 @@ int store_put_ex(store_t *s, uint16_t view, const char *name, size_t len, const 
   ST_FAULT("put", STORE_NONE);
   int r = check_name_args(s, view, name, len, meta);
   if (r < 0) return r;
-  pthread_mutex_lock(&s->ap_mu);                     /* (the writers of images, one at a time: the place st_prewrite() takes is the end of the open segment) */
-  t_ap_held = true;
   prew_t pw;
-  const bool pre = st_prewrite(s, view, name, len, meta, image, image_len, &pw);
+  bool pre;
+  if (t_stage.s == s && t_stage.view == view && t_stage.nlen == len && t_stage.ilen == image_len && t_stage.image == image && memcmp(t_stage.name, name, len) == 0 &&
+      memcmp(&t_stage.meta, meta, sizeof(*meta)) == 0) {
+    pw = t_stage.pw;                                 /* (store_put_stage(): the record is written, ap_mu is held, t_ap_held is set) */
+    pre = true;
+    atomic_fetch_add_explicit(&s->n_stage_used, 1, memory_order_relaxed);
+    t_stage.s = NULL;
+  } else {
+    stage_drop(1);                                   /* (a stage that is not for this put: given up, the put goes the old way) */
+    pthread_mutex_lock(&s->ap_mu);                   /* (the writers of images, one at a time: the place st_prewrite() takes is the end of the open segment) */
+    t_ap_held = true;
+    pre = st_prewrite(s, view, name, len, meta, image, image_len, &pw);
+  }
   uint64_t my = 0, t = 0;
   bool locked = false;
   if ((r = wr_lock(s)) < 0) goto out;
@@ -9037,6 +9099,11 @@ void store_stats(const store_t *s, store_stats_t *o) {
   o->index_build_carries = LD(n_fb_carry);
 #undef LD
   o->journal_commit_switches = atomic_load_explicit(&s->n_jswitch, memory_order_relaxed);
+  o->stage_staged = atomic_load_explicit(&s->n_stage, memory_order_relaxed);
+  o->stage_used = atomic_load_explicit(&s->n_stage_used, memory_order_relaxed);
+  o->stage_mismatches = atomic_load_explicit(&s->n_stage_mismatch, memory_order_relaxed);
+  o->stage_unused = atomic_load_explicit(&s->n_stage_unused, memory_order_relaxed);
+  o->stage_fallbacks = atomic_load_explicit(&s->n_stage_fallback, memory_order_relaxed);
   o->image_prewrites = atomic_load_explicit(&s->n_prew, memory_order_relaxed);
   o->image_prewrite_misses = atomic_load_explicit(&s->n_prew_miss, memory_order_relaxed);
   o->ahead_allocs = atomic_load_explicit(&s->n_ah_allocs, memory_order_relaxed);

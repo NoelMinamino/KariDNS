@@ -1336,6 +1336,7 @@ static void job_execute(ing_job_t *j) {
       goto rejected;
     }
     db_stamp_t swant = { j->iv_st_gen, j->iv_st_time };
+    db_store_commit_stage_img(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);      /* (the image is written before the records lock, not inside it) */
     const int sgd = db_store_commit_begin(j->view_name, j->zone, j->iv_st_valid ? &swant : NULL);
     int so = DBREG_STORE_ENTRY;
     if (sgd == DBC_OK) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
@@ -1410,6 +1411,7 @@ static void job_execute(ing_job_t *j) {
    * (db_store_commit_begin()): a body for another stamp is not put under the newer one (the record is wanted and the scan asks for it again, fetch_complete()), and a zone that is gone does not come
    * back.  A zone that is in memory was updated in place already: it is registered (it serves what it has until the body for the new stamp comes) but the store takes no version from it. */
   db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
+  if (dbdir()) db_store_commit_stage_entry(j->view_name, j->zone, entry, j->source_id, serial_now, j->digest);      /* (the image is written before the records lock, not inside it) */
   const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
   if (gd == DBC_GONE || (gd == DBC_STALE && created)) {
     db_store_commit_end();

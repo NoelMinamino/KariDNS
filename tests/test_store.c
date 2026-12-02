@@ -4029,6 +4029,84 @@ static void test_compact_pinned(void) {
   tdir_free(&d);
 }
 
+/* 0.7 (CI flake row 53): store_put_stage() writes the image of the next put ahead of the caller's lock.  The put of the same name, meta and image goes on from the written record (stage_used, no second
+ * write); a put that is another one drops the stage and writes its own (stage_mismatches); no put at all (store_put_unstage(), stage_unused) and a caller that gave the stage up because its lock stayed
+ * taken (store_put_stage_giveup(), stage_fallbacks) release ap_mu: the next put of any thread passes.  The store stays consistent through all of them. */
+static void test_stage(void) {
+  printf("[stage: an image written ahead of the caller's lock]\n");
+  tdir_t d;
+  tdir_new(&d, "stage");
+  store_opts_t o;
+  small_opts(&o);
+  o.compact_rate = UINT64_MAX;
+  o.scrub_interval_s = UINT32_MAX;
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { tdir_free(&d); return; }
+  store_view_add(s, "default");
+  for (uint32_t i = 0; i < 20; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+  char nm[160];
+  name_of(7, nm, sizeof(nm));
+  const size_t nlen = strlen(nm);
+  store_stats_t a, b;
+  store_stats(s, &a);
+  size_t n2 = img_len(7, 2), n3 = img_len(7, 3);
+  uint8_t *i2 = malloc(n2), *i3 = malloc(n3);
+  img_fill(i2, n2, 7, 2);
+  img_fill(i3, n3, 7, 3);
+  const store_meta_t m2 = meta_of(7, 2), m3 = meta_of(7, 3);
+  CHECK(!store_put_staged());
+  /* a stage and the put it is for */
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m2, i2, n2), 1);
+  CHECK(store_put_staged());
+  CHECK_EQ(store_put(s, 0, nm, nlen, &m2, i2, n2, NULL), 0);
+  CHECK(!store_put_staged());
+  store_stats(s, &b);
+  CHECK(b.stage_staged == a.stage_staged + 1 && b.stage_used == a.stage_used + 1 && b.stage_mismatches == a.stage_mismatches && b.stage_unused == a.stage_unused);
+  CHECK(b.image_prewrites == a.image_prewrites + 1 && b.image_prewrite_misses == a.image_prewrite_misses);      /* (the put did not write the image again) */
+  /* a stage for one meta and a put with another: the stage is dropped, the put writes its own */
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m2, i2, n2), 1);
+  CHECK_EQ(store_put(s, 0, nm, nlen, &m3, i3, n3, NULL), 0);
+  CHECK(!store_put_staged());
+  store_stats(s, &a);
+  CHECK(a.stage_mismatches == b.stage_mismatches + 1 && a.stage_used == b.stage_used);
+  /* a stage for another name: dropped too */
+  char nm2[160];
+  name_of(8, nm2, sizeof(nm2));
+  const store_meta_t m83 = meta_of(8, 3);
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m3, i3, n3), 1);
+  CHECK_EQ(store_put(s, 0, nm2, strlen(nm2), &m83, i3, n3, NULL), 0);
+  store_stats(s, &b);
+  CHECK(b.stage_mismatches == a.stage_mismatches + 1);
+  /* no put follows: unstage; a second stage while one is pending is refused (no stage is made twice) */
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m3, i3, n3), 1);
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m3, i3, n3), 0);
+  store_put_unstage();
+  CHECK(!store_put_staged());
+  store_put_unstage();                                                                                  /* (nothing staged: nothing happens) */
+  CHECK_EQ(put_i(s, 0, 9, 4, NULL), 0);                                                                 /* (ap_mu is free) */
+  /* the caller gave the stage up on its lock */
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m3, i3, n3), 1);
+  store_put_stage_giveup();
+  store_put_stage_giveup();                                                                             /* (no stage: nothing counted) */
+  CHECK(!store_put_staged());
+  CHECK_EQ(store_put(s, 0, nm, nlen, &m3, i3, n3, NULL), 0);
+  store_stats(s, &a);
+  CHECK(a.stage_unused == b.stage_unused + 2 && a.stage_fallbacks == b.stage_fallbacks + 1 && a.stage_staged == b.stage_staged + 2);
+  /* no stage for a zone that is not there (the record is made inside the mutex), a name that is too long or an image of no bytes */
+  CHECK_EQ(store_put_stage(s, 0, "new.zone.test", 13, &m2, i2, n2), 0);
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, &m2, i2, 0), 0);
+  CHECK_EQ(store_put_stage(s, 0, nm, STORE_NAME_MAX + 1, &m2, i2, n2), 0);
+  CHECK_EQ(store_put_stage(s, 0, nm, nlen, NULL, i2, n2), 0);
+  CHECK_EQ(store_put_stage(NULL, 0, nm, nlen, &m2, i2, n2), 0);
+  CHECK(!store_put_staged());
+  check_consistent(s, "stage");
+  free(i2);
+  free(i3);
+  CHECK_EQ(store_close(s), 0);
+  tdir_free(&d);
+}
+
 /* a store whose zones are all replaced again and again has one big open segment that is almost all dead: it is closed and cleaned (a segment of 8 MiB, 200 zones, 150 rounds) */
 static void test_compact_open_segment(void) {
   printf("[cleaner: the open segment is the dead one]\n");
@@ -10736,6 +10814,7 @@ int main(void) {
   if (WANT("growfail")) test_growth_sync_fails();
   if (WANT("cleanck")) { test_clean_checkpoint(); test_clean_then_growth(); }
   if (WANT("full")) test_disk_full();
+  if (WANT("stage")) test_stage();
   if (WANT("compact")) { test_compact(STORE_MODE_MAP); test_compact(STORE_MODE_COPY); test_compact_pinned(); test_compact_tick(); test_compact_open_segment(); test_nx_reclaim(); }
   if (WANT("space")) { test_space(STORE_MODE_MAP); test_space(STORE_MODE_COPY); test_append_fault(); }
   if (WANT("xfrw")) test_xfr_writers();

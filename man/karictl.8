@@ -1201,6 +1201,16 @@ change inside it only records where they are), and those it wrote again inside
 the mutex because the zone, its record or the open segment changed in between. A
 new zone and a full segment are written inside the mutex
 .TP 8
+\fBstore.writes.stage_staged\fR, \fB.stage_used\fR, \fB.stage_mismatches\fR, \fB.stage_unused\fR, \fB.stage_fallbacks\fR
+0.7: the images that a builder wrote to the store before it took the records
+lock of the Backend (\fBstore_put_stage()\fR): written ahead
+(\fBstage_staged\fR), used by the put that followed (\fBstage_used\fR), dropped
+because the put was another (\fBstage_mismatches\fR: the put wrote its own image
+inside the lock), given up with no put (\fBstage_unused\fR), of which because
+the records lock stayed taken for 2 ms (\fBstage_fallbacks\fR: the put then
+writes inside the lock). \fBstage_used\fR is most of \fBstage_staged\fR when the
+writes of the store keep up
+.TP 8
 \fBstore.ahead.allocs\fR, \fB.alloc_us\fR, \fB.alloc_max_us\fR, \fB.thread_max_us\fR, \fB.errors\fR
 0.7: the allocation of the blocks ahead of the tables (\fBzt\fR, \fBzc\fR,
 \fBnx\fR: \fBposix_fallocate()\fR when what is in use nears the end of what is

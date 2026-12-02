@@ -202,6 +202,13 @@ enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was as
  * commit a new entry, and does not commit anything for DBC_GONE). */
 int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *expect);
 void db_store_commit_end(void);
+/* 0.7 (CI flake row 53): before db_store_commit_begin(), the write of the image that the commit's put makes (so that the wait for the file system is not inside the records lock): the body as it goes to the
+ * store (zone_image_t, the call of dbreg_commit_store_only()) or the version of the entry (the call of dbreg_commit()).  Nothing when no put can follow; db_store_commit_end() gives up a stage that no put used. */
+struct zone_db_entry_s;
+struct zone_image_s;
+void db_store_commit_stage_img(const char *view, const char *zone, const struct zone_image_s *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared);
+void db_store_commit_stage_entry(const char *view, const char *zone, struct zone_db_entry_s *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32]);
+bool db_store_rec_held(void);   /* tests: this thread is inside the records lock */
 /* 0.7 signer-wait.  db_store_signer_keeps(): the zone's record is held for the signer by this loader (STORE_F_SIGNER_HELD since the loader connected): the version in memory is the one the hold keeps,
  * and a fetched body does not replace it.  db_store_signer_commit(), inside db_store_commit_begin() .. _end() after DBC_OK: the body is committed for a held record anyway (nothing signed was here to
  * keep: a query asked for a zone that had no image and no version in memory): the record is marked STORE_F_SIGNER_UNSIGNED and a WARNING says so (rate-limited, once for a hold). */
@@ -213,6 +220,9 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
 extern void (*db_store_test_commit_hook)(int where, const char *zone);
+/* a thread of the test takes the records lock and keeps it until the test releases it (CI flake row 53: a staged commit that finds the lock taken for more than REC_STAGE_WAIT_MS gives its stage up); _start returns when it holds it, _release_join lets it go and joins it */
+void db_store_test_rec_hold_start(void);
+void db_store_test_rec_hold_release_join(void);
 #endif
 
 /* ---- 0.7 P3 (planing_0.7.x_secondary_store.md 3.3, 4.4): what dns_xfr_store.c needs of the database for the copies of the database secondaries ---- */
