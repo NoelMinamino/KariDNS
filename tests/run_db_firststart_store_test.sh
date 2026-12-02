@@ -127,9 +127,14 @@ SM=$(sf store.ingest.stream_max_us); LM=$(sf store.ingest.loop_max_us)
 [ -n "$SM" ] && [ "$SM" -le "$STREAM_US" ] 2>/dev/null && pass "the stream thread was not kept more than ${STREAM_US} us by a frame (store.ingest.stream_max_us=$SM; the loop of the thread: store.ingest.loop_max_us=$LM)" || fail "store.ingest.stream_max_us=$SM (limit $STREAM_US), loop_max_us=$LM"
 WH=$(sf store.lock.writer_hold_max_us); RH=$(sf store.lock.records_hold_max_us); RW=$(sf store.lock.records_wait_max_us)
 # The writer mutex is held by store_open() for its fsyncs of the new files before any other thread uses the store (0.8 to 1.2 s on UFS under parallel I/O: CI flake row 53 side finding), and no thread waited for
-# those holds: the longest hold that counts is the longest of the other functions (store.lock.site.<function>.max_us, the holds of 1 ms or more), the raw maximum is kept for the message
+# those holds.  When the longest hold is the open's (store.lock.writer_hold_max_site is store_open) the longest hold that counts is the longest of the other functions (store.lock.site.<function>.max_us, the
+# holds of 1 ms or more); any other site: the raw maximum counts.  No readable site is a failure, not a pass (karictl that fails must not make the check pass).
 WH_RAW=$WH
-WH=$($KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $1 != "store.lock.site.store_open.max_us" { if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
+WS=$(sf store.lock.writer_hold_max_site)
+if [ "$WS" = store_open ]; then
+    WH=$($KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $1 != "store.lock.site.store_open.max_us" { if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
+fi
+[ -n "$WS" ] || { fail "store.lock.writer_hold_max_site cannot be read from karictl store -k"; WH=; }
 # what explains a long hold: a store call inside the records lock that waited for room in the journal ring (a disk stall longer than the ring: wr_admit() waits with
 # no store lock held, but the records lock of the caller is), the ring drained inside the writer mutex, and the site of the writer's longest hold and of the records lock's
 # (flake row 53: a records hold of 647 ms on a loaded UFS host, not the journal; the site names the function that held it)

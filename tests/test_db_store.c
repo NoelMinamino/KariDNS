@@ -4671,7 +4671,7 @@ static int run_fixes(const char *dir) {
  * said "current" and nothing fetched the zone again), and a zone that was deleted in between was written back.  The test hook of db_store_commit_begin() runs the other writer in the window, in a thread of its
  * own, while two builders have a body each in hand: the newer stamp always wins, a zone that was deleted stays deleted, a body that was dropped is asked for again, and a writer that comes while the commit holds
  * the step waits for it.  The same for a zone the store cannot name (the root zone: a zone of the heap directory). */
-enum { HK_UPSERT = 1, HK_DELETE, HK_INNER, HK_FAULT };
+enum { HK_UPSERT = 1, HK_DELETE, HK_INNER, HK_FAULT, HK_HOLD };
 typedef struct {
     const char *zone;                   /* with the trailing dot */
     int act;
@@ -4680,7 +4680,7 @@ typedef struct {
     _Atomic bool used, mover_done, started, blocked_seen;
     pthread_t th;
 } hk_t;
-#define HK_MAX 8
+#define HK_MAX 16
 static hk_t g_hk[HK_MAX];
 static int g_hk_n;
 static _Atomic int g_hk_arrived, g_hk_expect;
@@ -4711,6 +4711,8 @@ static void hk_start(hk_t *h) {
 }
 
 static pthread_mutex_t g_hk_mu = PTHREAD_MUTEX_INITIALIZER;        /* (the table is set by the test thread and read by the builders: the socket between them is no synchronization TSan knows) */
+/* (where 0 runs after the builder staged the image of the commit (store_put_stage(), CI flake row 53): the builder holds ap_mu, the lock of the writers of images, and io_hold here, so what this hook runs
+ * must not wait for either.  HK_HOLD: a thread takes the records lock and keeps it for 40 ms, the staged commit finds it taken for more than REC_STAGE_WAIT_MS and gives its stage up) */
 static void race_hook(int where, const char *zone) {
     hk_t *h = NULL;
     pthread_mutex_lock(&g_hk_mu);
@@ -4724,6 +4726,13 @@ static void race_hook(int where, const char *zone) {
     if (h->act == HK_FAULT) {                                            /* (S5 leftover c: the record of the zone cannot be read when the builder takes the step: a damaged cell) */
         if (where == 0) {
             atomic_store(&db_store_test_rec_fault_zone, h->zone);
+            atomic_store(&h->mover_done, true);
+        }
+        return;
+    }
+    if (h->act == HK_HOLD) {
+        if (where == 0) {
+            db_store_test_rec_hold_start(40);
             atomic_store(&h->mover_done, true);
         }
         return;
@@ -4944,6 +4953,42 @@ static int run_stamp_race(const char *dir) {
     CHECK(wait_rec(st, rd, STORE_STATE_STORED, 2, 2, false, 10000));
     CHECK(zrec(st, rc, &z) && z.stamp_time == 30);
 
+    /* -- round 2d (CI flake row 53, the fallback): the commit of D finds the records lock taken for 40 ms by another thread when it comes to take it with its image staged.  It waits REC_STAGE_WAIT_MS, gives
+     *    the stage up (ap_mu and io_hold are released: the writers of images go on) and takes the lock as before; the put writes the image inside it.  The commit is made, the store is consistent, a later put passes. */
+    {
+        store_stats_t ss0, ss1;
+        store_stats(st, &ss0);
+        memset(c, 0, sizeof(c));
+        c[0] = (pc_t){ .sid = p_sid(ZD), .op = KDB_CH_UPSERT, .has_name = true, .stamped = true, .gen = 3, .time = 30 };  snprintf(c[0].name, sizeof(c[0].name), "%s", nd);
+        p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+        p_changes(a[0], &e, bid, ++cur, true, c, 1);
+        p_batch_end(a[0], &e, bid++, 1, 0);
+        CHECK(p_result(&mainc, &m, 10000));
+        n = rq_collect(&fetchc, rq, 16, 1500);
+        qd = rq_find(rq, n, nd);
+        CHECK(n == 1 && qd != NULL);
+        hk_set(8, HK_HOLD, nd, p_sid(ZD), 0, 0);
+        if (qd) send_zone(f[0], &e, nd, 3, qd->id, p_sid(ZD));
+        CHECK(wait_rec(st, rd, STORE_STATE_STORED, 3, 3, false, 10000));
+        db_store_test_rec_hold_join();
+        CHECK(atomic_load(&g_hk[8].used) && atomic_load(&g_hk[8].mover_done));
+        store_stats(st, &ss1);
+        CHECK(ss1.stage_fallbacks == ss0.stage_fallbacks + 1 && ss1.stage_unused >= ss0.stage_unused + 1);
+        CHECK(!store_put_staged());                                                                         /* (this thread has no stage; the builder's was dropped) */
+        store_check_report_t rep;
+        CHECK(store_check(st, &rep) == 0 && rep.errors == 0);
+        /* the writers of images are free: a put of the test thread passes (ap_mu was released by the builder) */
+        store_meta_t pm;
+        memset(&pm, 0, sizeof(pm));
+        pm.serial = 77;
+        pm.source = 0;
+        uint32_t pz = 0;
+        char big[64];
+        memset(big, 'x', sizeof(big));
+        CHECK(store_put(st, 0, "ap-free.test", 12, &pm, big, sizeof(big), &pz) == 0);
+        CHECK(store_delete(st, pz) == 0);
+    }
+
     /* -- round 3: a zone the store cannot name (the root zone) is a zone of the heap directory; its stamp is the entry's in the list of the Backend.  The same two cases. */
     {
         pc_t rc0[1];
@@ -5087,8 +5132,16 @@ static int run_stamp_race(const char *dir) {
     }
     gc_snapshot_wait_idle();                                             /* (the reclaim thread that the last delta started: joined, not left to the exit) */
     atomic_store(&store_test_prewrite_hook, NULL);
-    printf("  images written ahead of the writers' mutex: %d, of them inside the records lock: %d\n", atomic_load(&g_pw_total), atomic_load(&g_pw_in_lock));
-    CHECK(atomic_load(&g_pw_total) > 0 && atomic_load(&g_pw_in_lock) == 0);
+    {
+        /* the images written inside the records lock are the ones the stage did not cover: dropped as another put's (mismatch) or given up on the lock (fallback, round 2d) */
+        store_stats_t ss;
+        store_stats(st, &ss);
+        printf("  images written ahead of the writers' mutex: %d, of them inside the records lock: %d; staged %llu used %llu mismatches %llu unused %llu fallbacks %llu\n", atomic_load(&g_pw_total), atomic_load(&g_pw_in_lock),
+               (unsigned long long)ss.stage_staged, (unsigned long long)ss.stage_used, (unsigned long long)ss.stage_mismatches, (unsigned long long)ss.stage_unused, (unsigned long long)ss.stage_fallbacks);
+        CHECK(ss.stage_used > 0 && ss.stage_fallbacks >= 1);
+        CHECK((uint64_t)atomic_load(&g_pw_in_lock) <= ss.stage_mismatches + ss.stage_fallbacks);          /* (a write inside the lock is a put that found no stage that was its own) */
+        CHECK(atomic_load(&g_pw_total) > atomic_load(&g_pw_in_lock));
+    }
     db_store_batch_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);

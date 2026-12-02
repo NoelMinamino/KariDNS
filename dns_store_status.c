@@ -837,6 +837,11 @@ static void add_store(list_t *l, const store_t *s, const store_attach_stats_t *a
   U("store.journal.retries", st->leader_retries);
   U("store.journal.ck_waits", st->checkpoint_journal_waits);
   U("store.journal.defer_busy", st->defer_busy);
+  U("store.writes.stage_staged", st->stage_staged);
+  U("store.writes.stage_used", st->stage_used);
+  U("store.writes.stage_mismatches", st->stage_mismatches);
+  U("store.writes.stage_unused", st->stage_unused);
+  U("store.writes.stage_fallbacks", st->stage_fallbacks);
   U("store.writes.prewrites", st->image_prewrites);
   U("store.writes.prewrite_misses", st->image_prewrite_misses);
   U("store.ahead.allocs", st->ahead_allocs);

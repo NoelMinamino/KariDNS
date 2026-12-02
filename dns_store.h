@@ -363,6 +363,7 @@ typedef struct store_stats {
   uint64_t index_build_written_bytes;   /* bytes it wrote (windows of the generation files, buckets) */
   uint64_t index_build_buckets, index_build_carries;   /* bucket files it made; entries carried into the next window */
   uint64_t journal_commit_switches; /* the journal file switched by a commit (0.7: the writers append to a file that no sync holds) */
+  uint64_t stage_staged, stage_used, stage_mismatches, stage_unused, stage_fallbacks;   /* store_put_stage(): images written ahead of the caller's lock; used by the put; dropped because the put was another (it wrote its own inside); given up with no put, of which because the caller's lock stayed taken */
   uint64_t image_prewrites;         /* image records store_put() wrote before the writer mutex and the change took (0.7) */
   uint64_t image_prewrite_misses;   /* ... that the change wrote again inside the mutex (the zone, its record or the open segment changed in between) */
   /* ---- 0.7 round 15: the allocations ahead are not the commit thread's and not the writer mutex's ---- */
@@ -569,7 +570,8 @@ int  store_put_ex(store_t *s, uint16_t view, const char *name, size_t len, const
  * when no put follows (db_store_commit_end()).  Nothing is staged (0) for a zone that has no record yet, a full segment, or an error: the put then goes the old way.  1: staged.
  * store_put_staged(): this thread has a stage.  A test hook, store_test_prewrite_hook, runs after the write of a staged record too. */
 int  store_put_stage(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image, size_t image_len);
-void store_put_unstage(void);
+void store_put_unstage(void);        /* no put followed (counted: stage_unused) */
+void store_put_stage_giveup(void);   /* the caller's lock stayed taken: the stage is given up and the put writes inside (stage_unused and stage_fallbacks) */
 bool store_put_staged(void);
 /* 0.7: the digest, the settings id and the flags (set, then clear) of the zone (view, name), only if its serial is expect_serial: the zone is looked up again under the writer mutex (a zone id
  * kept from a lookup may have been freed and given to another zone).  The image, the stamp and the state stay.  0; -ENOENT: no such zone; -ESTALE: it has another serial (replaced meanwhile). */
