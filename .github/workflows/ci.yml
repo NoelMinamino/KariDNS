@@ -337,20 +337,63 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # MSYS2 itself (its package cache is kept by the action, cache: true); the package databases and the packages come in the next step, with
-      # retries: a stalled link from one runner to mirror.msys2.org ("Operation too slow") failed the whole job twice on 2026-12-02 (CI flake row 119)
-      - name: Setup MSYS2
+      # setup-msys2 up to 3 times: on 2026-12-02 one runner's link to mirror.msys2.org stalled in the database sync ("Operation too slow") and
+      # failed the job before any build, 3 times in an hour, while other runners fetched fine (CI flake row 119).  The action itself is retried
+      # (not pacman in a step of ours): its update restarts MSYS2 after a core upgrade (pacman, msys2-runtime), which a plain step cannot survive.
+      - name: Setup MSYS2 and MinGW-w64 toolchain (try 1)
+        id: msys2_1
+        continue-on-error: true
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          update: false
-          cache: true
-
-      - name: Install the MinGW-w64 toolchain (pacman, retried)
-        shell: msys2 {0}
-        run: |
-          sh tests/ci_pacman_install.sh mingw-w64-x86_64-gcc mingw-w64-x86_64-openssl mingw-w64-x86_64-zlib mingw-w64-x86_64-libidn2 \
-            mingw-w64-x86_64-pkgconf make perl
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-libidn2
+            mingw-w64-x86_64-pkgconf
+            make
+            perl
+      - name: Pause before the next MSYS2 try
+        if: steps.msys2_1.outcome == 'failure'
+        shell: pwsh
+        run: Start-Sleep -Seconds 30
+      - name: Setup MSYS2 and MinGW-w64 toolchain (try 2)
+        id: msys2_2
+        if: steps.msys2_1.outcome == 'failure'
+        continue-on-error: true
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-libidn2
+            mingw-w64-x86_64-pkgconf
+            make
+            perl
+      - name: Pause before the next MSYS2 try
+        if: steps.msys2_1.outcome == 'failure' && steps.msys2_2.outcome == 'failure'
+        shell: pwsh
+        run: Start-Sleep -Seconds 60
+      - name: Setup MSYS2 and MinGW-w64 toolchain (try 3)
+        id: msys2_3
+        if: steps.msys2_1.outcome == 'failure' && steps.msys2_2.outcome == 'failure'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-libidn2
+            mingw-w64-x86_64-pkgconf
+            make
+            perl
 
       # --with-idn2=yes: dag must convert IDNs as dig does on every OS; without pkgconf ./configure did not find libidn2 and built dag without it
       - name: Build dag.exe
