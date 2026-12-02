@@ -212,12 +212,22 @@ int dq_netmap_reflect(const dq_cfg_t *c, const atomic_bool *stop, char *err, siz
         ioctl(NETMAP_FD(d), NIOCRXSYNC, NULL);
         struct nm_pkthdr h;
         const uint8_t *b;
-        bool any = false;
+        /* The transmit ring gets its sent slots back only by NIOCTXSYNC (netmap(4): the kernel reclaims completed slots on txsync; poll() reclaims them
+         * only when it waits for POLLOUT, which this loop does not).  It used to sync only after a batch in which an nm_inject() succeeded: once a batch
+         * found the ring full, every inject failed, no sync came, and the ring stayed full for good -- the process ran on (CPU busy reading) and answered
+         * nothing, from the second high-rate run on (found on a 1 GbE em(4) sink near 1.2 Mpps; VALE drains the ring at every sync, so it never showed).
+         * Now a full ring is synced and the frame tried once more (as nm_tx_raw() does), and every batch that tried to send ends with a sync. */
+        bool tried = false;
         while ((b = nm_nextpkt(d, &h)) != NULL) {
             size_t n = dq_frame_reflect(b, h.caplen, fam == 2, ip, mac, (uint16_t)port, out, sizeof out);
-            if (n && nm_inject(d, out, n)) any = true;
+            if (!n) continue;
+            tried = true;
+            if (nm_inject(d, out, n) == 0) {
+                ioctl(NETMAP_FD(d), NIOCTXSYNC, NULL);
+                (void)nm_inject(d, out, n);        /* (still full: the answer is dropped, like a reflector that is too slow) */
+            }
         }
-        if (any) ioctl(NETMAP_FD(d), NIOCTXSYNC, NULL);
+        if (tried) ioctl(NETMAP_FD(d), NIOCTXSYNC, NULL);
     }
     nm_close(d);
     return 0;
