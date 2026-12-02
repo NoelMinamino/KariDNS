@@ -9,7 +9,7 @@ mkdir -p "${OUT_DIR}"
 
 echo "==> Building / packaging dag for Windows (x86_64, version ${VERSION})..."
 
-# Find or build the dag and dnsqps binaries (MinGW: dag.exe and dnsqps.exe)
+# Find or build the dag and dnsqps binaries (MSYS2 UCRT64: dag.exe and dnsqps.exe)
 if [ -f "dag.exe" ] && [ -f "dnsqps.exe" ]; then
     DAG_BIN="dag.exe"; QPS_BIN="dnsqps.exe"
 elif [ -f "dag" ] && [ -f "dnsqps" ]; then
