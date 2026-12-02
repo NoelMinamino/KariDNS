@@ -5902,7 +5902,7 @@ static void test_image_residency_bits(void) {
     uint64_t p1, l1;
     img_page_of(s, zid[1], &sn1, &p1, &l1);
     CHECK(store_test_seg_bit(s, sn1, p1, 2) != 1 || store_test_seg_bit(s, sn1, p1, -1) == 1);     /* (the bit of a page the kernel calls mapped stays) */
-    /* page reclaim: 16 or more bits found gone in a second make the trust short for a while (res_pressed_s, the residency thread's count once a second: it runs while held) */
+    /* page reclaim: 16 or more bits found gone in a second withdraw the trust for a while (res_pressed_s, the residency thread's count once a second: it runs while held) */
     unsigned holes = 0;
     for (uint64_t q = 255; q > last + 1 && holes < 20; q--)
       if (store_test_seg_bit(s, sn, q, 2) == 0 && store_test_seg_bit(s, sn, q, 1) == 0) holes++;
@@ -5917,6 +5917,9 @@ static void test_image_residency_bits(void) {
         pressed = r1.pressed_s > r0.pressed_s;
       }
       CHECK(pressed);
+      CHECK(!resident_of(s, zid[1]));                                    /* (no bit is trusted while pressed: the store threads attach) */
+      for (int k = 0; k < 1000 && store_test_res_pressed(); k++) usleep(10000);     /* (two seconds without pages leaving: trusted again) */
+      CHECK(!store_test_res_pressed());
     }
   } else {
     printf("  (every page of the segment is mapped here: the clearing of a bit is not checked)\n");

@@ -5376,8 +5376,8 @@ looked at within about 100 ms. So a zone that leaves memory under
 as its pages stay mapped (before, the knowledge of a page lasted a second, and
 on a small host whose \fBmemory\-limit\fR holds a quarter of the zones about a
 quarter of the queries parked), and a page that left memory is trusted at most 2
-s after the last look that found it (0.25 to 0.5 s while the looks find pages
-leaving memory, page reclaim: then the workers leave most zones to the store
+s after the last look that found it (and not at all while the looks find pages
+leaving memory, page reclaim: then the workers leave the zones to the store
 threads, as before): that is the case above (\fBstore.cold_page.res_gone\fR
 counts the bits a look found standing for a page that had left).
 .PP

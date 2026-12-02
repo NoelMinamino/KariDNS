@@ -1215,7 +1215,7 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
  *     park, and the ask sets the bit (res_refreshed).
  * No mincore(), lock or allocation on a worker: a residency thread held in the kernel stops the sweep, not the workers.  What is accepted: a bit set by the last look may stand for a page that has
  * left memory since, and the worker that reads it waits for the disk once: for the name index for up to a pass of the sweep (about 8 s on a 100M index, a second on a small one), for the images
- * for up to ST_RES_TRUST, ST_RES_TRUST_PRESSED while the looks find pages leaving (st_res_pressure(): under page reclaim the workers park as before fix B rather than wait for the disk) (res_ix_gone
+ * for up to ST_RES_TRUST, and not at all while the looks find pages leaving (st_res_pressure(): under page reclaim the workers leave the zones to the store threads rather than wait for the disk) (res_ix_gone
  * / res_gone count the bits a look found standing for a page that had left).  Without a running residency thread, or for a store that has no place in its
  * registry, nothing would clear a bit: the index gets no bitmap (its slots are read as before 0.7) and store_image_resident() says no (the store threads attach). */
 #define ST_RES_RING 4096u                 /* the asks in flight (16 bytes each): what a burst of misses can queue; the rest are dropped, the zones are attached by the store threads all the same */
@@ -1225,7 +1225,7 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
 #define ST_RES_SEEN_MASK 0x7FFFFFFFu
 #define ST_RES_SEEN_ASKED 0x80000000u
 #define ST_RES_TRUST 8u                   /* a set bit of an image page is trusted while its chunk was looked at within this many units (2 s) */
-#define ST_RES_TRUST_PRESSED 1u           /* ... and within one unit (0.25 to 0.5 s) while the kernel takes image pages away (ST_RES_GONE_PRESSURE) */
+#define ST_RES_TRUST_PRESSED 0u           /* ... and not at all while the kernel takes image pages away (ST_RES_GONE_PRESSURE): the store threads attach, no worker waits for the disk */
 #define ST_RES_GONE_PRESSURE 16u          /* bits found standing for a page that had left, in a second, that make the trust short for the next two seconds */
 /* an ask: the store's slot in the residency thread's registry, the segment number, the page of the segment (ST_MAXSEG < 2^11; a page of a segment < 2^50) */
 #define ST_RES_ASK(slot, n, p) ((uint64_t)(slot) << 61 | (uint64_t)(n) << 50 | (uint64_t)(p))
@@ -1671,7 +1671,7 @@ static bool st_res_sweep_img(unsigned i, st_res_cur_t *c) {
   }
   return more;
 }
-/* the trust of an image bit (the residency thread, once a second): short (ST_RES_TRUST_PRESSED) for two seconds after a second in which the looks found ST_RES_GONE_PRESSURE or more bits standing
+/* the trust of an image bit (the residency thread, once a second): none (ST_RES_TRUST_PRESSED) for two seconds after a second in which the looks found ST_RES_GONE_PRESSURE or more bits standing
  * for pages that had left memory.  Under page reclaim a page looked at a second ago may have left since, and a worker that trusts it waits for the disk; then the workers park as before fix B */
 static void st_res_pressure(void) {
   static uint64_t last_ms, last_gone, until_ms;
@@ -9465,7 +9465,7 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
   const size_t np = (size_t)((span + s->pagesz - 1) / s->pagesz);
   if (np == 0 || np > ST_RES_PAGES) return false;
   /* (flake 103, fix B: no mincore() on the worker.  A page is resident when its bit is set and its chunk was looked at within the trust (ST_RES_TRUST, 2 s; ST_RES_TRUST_PRESSED while the kernel
-   * takes image pages away, st_res_pressure()); a clear bit or a chunk not looked at lately is "no", and a chunk not looked at within a second is asked about (once: its ASKED flag): the residency
+   * takes image pages away, st_res_pressure(): none then); a clear bit or a chunk not looked at lately is "no", and a chunk not looked at within a second is asked about (once: its ASKED flag): the residency
    * thread looks at it within a tick, and the store thread's attach that follows records the pages it reads, store_image_read().  At most a look a second a chunk, also under page reclaim.
    * A chunk trusted but half way to ST_RES_TRUST is asked about too, with no park: the chunks the workers use stay trusted whatever the pass of the sweep takes.  Nobody clears a bit of a store
    * the residency thread does not look at: then "no", the store threads attach) */
@@ -9474,7 +9474,12 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
   if (!res || !seen || !st_res_live(s)) return false;
   const uint64_t a = off >> ST_NF_PAGE_SHIFT, b = (off + rlen - 1) >> ST_NF_PAGE_SHIFT;
   if (b >= g->res_pages) return false;
-  const uint32_t now = st_seen_now(), trust = atomic_load_explicit(&g_res_trust, memory_order_relaxed);
+  const uint32_t trust = atomic_load_explicit(&g_res_trust, memory_order_relaxed);
+  if (trust == ST_RES_TRUST_PRESSED) {                         /* (page reclaim: no image bit is trusted, the zone is the store threads'; no ask either) */
+    atomic_fetch_add_explicit(&g_res_stale, b - a + 1, memory_order_relaxed);
+    return false;
+  }
+  const uint32_t now = st_seen_now();
   bool all = true;
   for (uint64_t p = a; p <= b; p++) {
     const uint64_t c = p / ST_RES_SCAN;
@@ -9496,6 +9501,8 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
 }
 
 #ifdef KARIDNS_UNIT_TEST
+/* tests: is the trust of the image bits withdrawn now (page reclaim, st_res_pressure())? */
+bool store_test_res_pressed(void) { return atomic_load_explicit(&g_res_trust, memory_order_relaxed) == ST_RES_TRUST_PRESSED; }
 /* tests: one pass of the image sweep on the calling thread, as the residency thread makes it (the test holds that thread: store_test_res_hold), for every registered store; the pages looked at */
 uint64_t store_test_residency_sweep(void) {
   static st_res_cur_t cur[ST_RES_STORES];
