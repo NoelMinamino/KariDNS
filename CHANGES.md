@@ -44,10 +44,12 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   a page of the tables"). With a store larger than memory, a lookup of a cold name read pages of the name index and
   the zone cells that were not in memory, and the worker waited for each: at 100M zones on the build host the four
   workers were the whole ceiling of the queries for random names (6.9k a second at 20k offered, 0.8 % answered at
-  50k). The worker now checks the pages (`mincore`) and hands such a name to a store thread, parks the query and goes
-  on; new counters `store.cold_page.*`. Above what the disk
-  gives a new cold query is dropped at once rather than queued (`store.cold_page.shed_admit`: the oldest request to
-  the store threads waits more than 300 ms); each worker keeps 128 KiB of pages it found resident.
+  50k). The worker now checks the pages and hands such a name to a store thread, parks the query and goes on; new
+  counters `store.cold_page.*`. The check is one bit of a residency bitmap of the name index (and, for the attach on
+  the worker, of each segment, #376): a worker never calls `mincore` (under page reclaim it waited for the kernel's
+  page-table lock, flake 103); one residency thread per process seeds and sweeps the bitmaps at a budget, and the
+  store threads set the bits of what they read. Above what the disk gives a new cold query is dropped at once
+  rather than queued (`store.cold_page.shed_admit`: the oldest request to the store threads waits more than 300 ms).
 - **`fetch-rate` defaults to unlimited** (was 200 zones/s) and database zones are answered, not refused (#184).
   A query beyond `fetch-concurrency` or a configured rate waits (parked) instead of being shed. Under overload a
   query for a database zone is dropped and counted, not answered REFUSED or SERVFAIL (#194, #195).
