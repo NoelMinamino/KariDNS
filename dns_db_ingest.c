@@ -5409,6 +5409,7 @@ static void ma_say(const ma_est_t *e) {
   syslog(LOG_INFO, "[DB] %s", t);
   if (ma_text_advice(t, sizeof(t), e) > 0)
     syslog(e->level == MA_LEVEL_ERROR ? LOG_ERR : e->level == MA_LEVEL_WARNING ? LOG_WARNING : LOG_NOTICE, "[DB] %s", t);
+  if (ma_text_over_ram(t, sizeof(t), e, dbdir() != NULL, false) > 0) syslog(LOG_CRIT, "[DB] %s", t);      /* audit L12: a log only, the start goes on */
 }
 static void ma_check(uint64_t limit, bool event) {
   dbreg_residency_t rs;
@@ -5418,6 +5419,28 @@ static void ma_check(uint64_t limit, bool event) {
   ma_estimate(&in, &g_ma_est);
   if (in.zones > 0 && ma_rt_report_due(&g_ma_rt, &g_ma_est, event)) ma_say(&g_ma_est);
 }
+/* audit L12: while the first load runs without the zone store and without memory-limit, the zones read so far (cheap counters: no walk of the registry) are compared with the
+ * RAM every second, so that the CRIT line is in the log before the kernel kills a Backend that does not fit (after the load ma_say() says it for every zone).  Once a start. */
+static void ma_load_over_ram(uint64_t limit, int64_t now) {
+  static bool said;
+  static int64_t next;
+  if (said || limit || dbdir() || !g_ram || now < next || atomic_load_explicit(&g_ma_loaded, memory_order_relaxed)) return;
+  next = now + 1000;
+  zone_bytes_t zdb;
+  zone_bytes_get(ZBYTES_DB, &zdb);
+  ma_in_t in;
+  memset(&in, 0, sizeof(in));
+  in.zones = in.resident_zones = atomic_load_explicit(&g_st.tot_applied, memory_order_relaxed);
+  in.resident_bytes = zdb.resident;
+  in.ram = g_ram;
+  ma_est_t e;
+  ma_estimate(&in, &e);
+  char t[900];
+  if (ma_text_over_ram(t, sizeof(t), &e, false, true) > 0) {
+    syslog(LOG_CRIT, "[DB] %s", t);
+    said = true;
+  }
+}
 static void ma_tick(uint64_t limit, int64_t now) {
   static int64_t next_check, next_rt;
   bool ev = atomic_exchange_explicit(&g_ma_event, false, memory_order_relaxed);
@@ -5425,6 +5448,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
     ma_check(limit, ev);
     next_check = now + 10000 + (int64_t)g_ma_est.zones / 20;       /* (10 s and 50 us a zone: the count walks the registry, 60 s at a million zones) */
   }
+  ma_load_over_ram(limit, now);
   if (!limit || now < next_rt) return;
   next_rt = now + MA_WINDOW_MS;
   if (db_store_filling()) {                             /* 0.7 D9: a first fill is the load: the zones are read for the store, not for the traffic, and the queries it makes wait for the zones all the same; the window starts again when it is over */
@@ -5448,6 +5472,12 @@ static void ma_tick(uint64_t limit, int64_t now) {
   uint32_t rate = atomic_load_explicit(&g_fetch_rate, memory_order_relaxed);
   in.fetch_rate = rate >= 1000000000u ? 0 : rate;                  /* (0 and "unlimited" are no rate limit) */
   in.busy_pct = atomic_load_explicit(&g_ing_busy_pct, memory_order_relaxed);
+  if (dbdir()) {                                         /* audit L13: with the store the zones that are not in memory are attached from it */
+    store_attach_stats_t as;
+    store_status_snapshot(&as);
+    in.store = true;
+    in.attaches = as.attaches;
+  }
   char t[900];
   int prio = ma_rt_tick(&g_ma_rt, &in, &g_ma_est, t, sizeof(t));
   if (prio) syslog(prio, "[DB] %s", t);

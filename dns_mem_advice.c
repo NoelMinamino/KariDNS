@@ -322,6 +322,29 @@ size_t ma_text_status(char *buf, size_t n, const ma_est_t *e) {
     return l + snprintf_len(w, n - l);   /* F-2: n == 0 (n - l - 1 underflowed) */
 }
 
+size_t ma_text_over_ram(char *buf, size_t n, const ma_est_t *e, bool store, bool loading) {
+    if (n) buf[0] = '\0';
+    if (store || e->limit || !e->ram || !e->zones) return 0;
+    const uint64_t cap = loading ? e->ram / 4 * 3 : e->ram;           /* (while loading: a quarter of the RAM is left for the zones still to come, the loader and the system) */
+    if (e->backend_all <= cap) return 0;
+    char be[32], ram[32], data[32];
+    ma_fmt_size(be, sizeof(be), e->backend_all);
+    ma_fmt_size(ram, sizeof(ram), e->ram);
+    ma_fmt_size(data, sizeof(data), e->counted_all);
+    int w;
+    if (loading)
+        w = snprintf(buf, n, "without the zone store and without memory-limit every database zone is kept in memory: the load has %" PRIu64 " zone(s) in memory so far and the Backend "
+                             "about %s (zone data %s) of the %s of RAM, and it goes on; when the RAM runs out the kernel kills the Backend and the server stops answering: give the database "
+                             "block `store \"<directory>\";` (the zone store keeps the zones that are not asked for on disk) or set memory-limit",
+                     e->zones, be, data, ram);
+    else
+        w = snprintf(buf, n, "without the zone store and without memory-limit every database zone is kept in memory: %" PRIu64 " zone(s) need a Backend of about %s (zone data %s), "
+                             "more than the %s of RAM; the kernel kills the Backend when the RAM runs out and the server stops answering: give the database block "
+                             "`store \"<directory>\";` (the zone store keeps the zones that are not asked for on disk) or set memory-limit",
+                     e->zones, be, data, ram);
+    return snprintf_len(w, n);
+}
+
 /* ---------------------------------------------------------------- ZFS */
 
 void ma_arc_sum(uint64_t backend_heap, uint64_t arc_max, uint64_t loader, uint64_t ram, ma_arc_t *a) {
@@ -418,9 +441,19 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
     lim_text(lim, sizeof(lim), e);
     rec_text(rec, sizeof(rec), e->recommended, e->ram);
     ma_fmt_limit(wm, sizeof(wm), e->working_min);
-    int w = snprintf(buf, n, "memory-limit %s is too small for the traffic: in the last %" PRId64 " s %" PRIu64 " queries (%" PRIu64 "/s) had to wait for a zone that was not in memory and %" PRIu64
-                             " zones (%" PRIu64 "/s) were read from the database", lim, dt / 1000, misses, misses * 1000 / (uint64_t)dt, inst, inst_s);
+    int w = snprintf(buf, n, "memory-limit %s is too small for the traffic: in the last %" PRId64 " s %" PRIu64 " queries (%" PRIu64 "/s) had to wait for a zone that was not in memory",
+                     lim, dt / 1000, misses, misses * 1000 / (uint64_t)dt);
     size_t l = snprintf_len(w, n);
+    /* audit L13: with the zone store the zones that are not in memory are attached from it (the loader is not asked): the attaches are said, and the database's reads only when there were any */
+    if (!in->store || inst) {
+        w = snprintf(buf + l, n - l, " and %" PRIu64 " zones (%" PRIu64 "/s) were read from the database", inst, inst_s);
+        l += snprintf_len(w, n - l);
+    }
+    if (in->store) {
+        uint64_t att = delta(in->attaches, p.attaches);
+        w = snprintf(buf + l, n - l, " and %" PRIu64 " zones (%" PRIu64 "/s) were attached from the store", att, att * 1000 / (uint64_t)dt);
+        l += snprintf_len(w, n - l);
+    }
     if (cap) {
         w = snprintf(buf + l, n - l, ", %u%% of the fetch capacity of about %" PRIu64 "/s (fetch-concurrency %u, ingest thread busy %u%%%s)", util, cap, in->concurrency, in->busy_pct,
                      in->fetch_rate ? ", fetch-rate set" : "");

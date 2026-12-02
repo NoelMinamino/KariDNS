@@ -57,22 +57,12 @@ static struct {
   int dirfd, lockfd;
 } g_dir = { -1, -1 };
 
-static void parent_of(const char *path, char *out, size_t cap);
-
 int db_store_dir_fd(void) { return g_dir.dirfd; }
 
 void db_store_frontend_close(void) {
   if (g_dir.dirfd >= 0) close(g_dir.dirfd);
   if (g_dir.lockfd >= 0) close(g_dir.lockfd);
   g_dir.dirfd = g_dir.lockfd = -1;
-}
-
-/* the part of `path` before its last '/' ("." when there is none, "/" for a file in the root) */
-static void parent_of(const char *path, char *out, size_t cap) {
-  const char *slash = strrchr(path, '/');
-  if (!slash) snprintf(out, cap, ".");
-  else if (slash == path) snprintf(out, cap, "/");
-  else snprintf(out, cap, "%.*s", (int)(slash - path), path);
 }
 
 /* The lock file.  The directory belongs to the user the server runs as (or to root), so that user can put anything under the name "lock" before the start: a hard link to
@@ -120,7 +110,7 @@ static int lock_file_open(int dfd, bool privileged, uid_t uid, gid_t gid, char *
   return -1;
 }
 
-static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen);
+static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level);
 
 bool db_store_frontend_open(const database_config_t *db, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen) {
   if (msg && msglen) msg[0] = '\0';
@@ -128,7 +118,7 @@ bool db_store_frontend_open(const database_config_t *db, bool privileged, uid_t 
   bool dflt = false;
   const char *path = db_store_dir_of(db, &dflt);
   if (!path) return true;                                       /* no database block, or `store none;` */
-  return frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen);
+  return frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen, NULL);
 }
 
 bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level) {
@@ -138,7 +128,7 @@ bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid
   bool dflt = false, soft = false;
   const char *path = db_store_dir_cfg(cfg, &dflt, &soft);
   if (!path) return true;                                       /* no store wanted, or `store none;` / `zone-store none;` */
-  if (frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen)) return true;
+  if (frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen, level)) return true;
   if (!soft) return false;
   /* D1: a zone-store of a server without a database block that cannot be used is not fatal: the secondaries are kept in memory only, as before 0.7 */
   char why[512];
@@ -148,12 +138,43 @@ bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid
   return true;
 }
 
-static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen) {
+bool db_store_default_prepare(const char *path, bool root, char *msg, size_t msglen, int *level) {
+  char parent[PATH_MAX];
+  int sdp = db_store_default_parent(path, root, parent, sizeof(parent));
+  if (sdp == DB_SDP_EXISTS) return true;
+  char fixed[PATH_MAX + 400];
+  snprintf(fixed, sizeof(fixed), "make it as the package does (install -d -o root -m 0755 %s), give `store \"<directory>\";` in the database block (or `zone-store \"<directory>\";` in "
+                                 "options) to keep the store elsewhere, or `store none;` to run without it", parent);
+  if (level) *level = LOG_WARNING;          /* (audit L12: without the store a database that does not fit in memory is a Backend the kernel kills; a NOTICE was easy to miss) */
+  if (sdp == DB_SDP_MISSING) {
+    struct stat pst;
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which %s; %s", path, parent,
+             stat(parent, &pst) == 0 ? "is not a directory" : root ? "does not exist, nor does its parent" : "does not exist and is made only by a start as root", fixed);
+    return false;
+  }
+  /* DB_SDP_MAKE: the Frontend as root, before the privileges are dropped and long before the Backend's capability mode (dns_server_core.c) */
+  if (mkdir(parent, 0755) != 0 && errno != EEXIST) {
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which does not exist and cannot be made (%s); %s", path, parent, strerror(errno), fixed);
+    return false;
+  }
+  int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  if (pfd < 0 || fstat(pfd, &st) != 0 || !S_ISDIR(st.st_mode) || ((st.st_mode & 07777) != 0755 && fchmod(pfd, 0755) != 0)) {    /* (the umask may have taken bits off) */
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which could not be made a directory of mode 0755 (%s); %s", path, parent,
+             pfd < 0 ? strerror(errno) : "not a directory, or fchmod() failed", fixed);
+    if (pfd >= 0) close(pfd);
+    return false;
+  }
+  close(pfd);
+  if (level) *level = LOG_NOTICE;
+  snprintf(msg, msglen, "made %s (mode 0755) for the default zone store %s, as the package does", parent, path);
+  return true;
+}
+
+static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level) {
   int dfd = -1, lfd = -1;
   char why[320] = "";
   struct stat st;
-  char parent[PATH_MAX];
-  parent_of(path, parent, sizeof(parent));
   /* KARIDNS_NO_DEFAULT_STORE=1 (exported by tests/lib_proc.sh and tests/run_all_suite.sh): the default directory is not used, as if its parent did not exist, so
    * that a test whose database block names no store runs the same whether or not the host has /var/db/karidns; a store that is named is not affected */
   const char *nodef = getenv("KARIDNS_NO_DEFAULT_STORE");
@@ -161,11 +182,7 @@ static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid
     snprintf(msg, msglen, "the zone store is off: KARIDNS_NO_DEFAULT_STORE=1 keeps it out of its default directory %s", path);
     return true;
   }
-  if (dflt && (stat(parent, &st) != 0 || !S_ISDIR(st.st_mode))) {
-    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which does not exist (give `store \"<directory>\";` in the database block to keep one elsewhere, or `store none;`)",
-             path, parent);
-    return true;
-  }
+  if (dflt && !db_store_default_prepare(path, privileged && geteuid() == 0, msg, msglen, level)) return true;
   if (mkdir(path, 0700) != 0 && errno != EEXIST) {
     snprintf(why, sizeof(why), "cannot make the directory %s: %s", path, strerror(errno));
     goto bad;
@@ -220,6 +237,7 @@ bad:
   if (dfd >= 0) close(dfd);
   if (lfd >= 0) close(lfd);
   if (dflt) {
+    if (level) *level = LOG_WARNING;                  /* (audit L12) */
     snprintf(msg, msglen, "the zone store is off: %s (the default directory is not used; give `store \"<directory>\";` or `store none;`)", why);
     return true;
   }

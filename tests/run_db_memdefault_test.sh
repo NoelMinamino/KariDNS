@@ -8,7 +8,8 @@
 #      the zones in memory stay under it (resident within 115% of the limit + 256 KB, as tests/run_db_cache_test.sh accepts), zones were taken out, every
 #      answer was right, and the sizing lines name the default ("memory-limit 64M (the default from 300 MB of RAM)").
 #   B  a reconfig to `memory-limit unlimited;`: no limit (cache: no memory-limit); a reconfig without memory-limit again: the default is back (limit_default=1).
-#   C  `store none` and no memory-limit: no default (a limit makes a start without the store lazy): cache: no memory-limit, no NOTICE about a default.
+#   C  `store none` and no memory-limit: no default (a limit makes a start without the store lazy): cache: no memory-limit, no NOTICE about a default, no CRIT (the zones fit).
+#   C2 the same with 100 MB of RAM (KARIDNS_TEST_PHYSMEM): the CRIT line of audit L12 after the load (`store "<directory>";`, memory-limit), the line of the load at most once, the server still runs.
 #   D  karicheck db says the default it computes from the RAM of this host ("memory-limit is not set: ... (the RAM of this host)").
 #   E  (0.7.x) `memory-limit 5%;`: 15M of 300 MB is raised to 64M (WARNING at the start); a reconfig to 25%: 75M in the cache: line, `memory-limit=75M (25%)` in the memory:
 #      line and store.memory.limit_bytes in `karictl store -k`; a reconfig to `auto`: 64M, `(auto)`; `store none; memory-limit 25%;`: in force without the store too.
@@ -158,6 +159,23 @@ EOF
 start_srv
 cacheline | grep -q "^cache: no memory-limit" && pass "without the store an unset memory-limit is no limit" || fail "store none: $(cacheline)"
 [ "$(count "memory-limit is not set")" = 0 ] && pass "no line about a default" || fail "a default without the store: $(grep "memory-limit is not set" "$T/srv.log" | head -1)"
+waitlog "memory sizing" 30 || true
+[ "$(count "without the zone store and without memory-limit")" = 0 ] && pass "no CRIT: the zones (about 140 MB of Backend) fit in 300 MB" || fail "a CRIT line: $(grep "without the zone store" "$T/srv.log" | head -1 | cut -c1-300)"
+stop_srv
+
+echo "== C2: store none, no memory-limit, 100 MB of RAM: the CRIT line (audit L12), the start goes on"
+RAM_KEEP=$RAM; RAM=104857600
+start_srv
+RAM=$RAM_KEEP
+if waitlog "need a Backend of about .* more than the 100 MB of RAM" 30; then
+    L=$(grep "need a Backend of about" "$T/srv.log" | head -1)
+    echo "  $L" | cut -c1-300
+    echo "$L" | grep -q "store \"<directory>\";" && echo "$L" | grep -q "memory-limit" && pass "CRIT after the load, naming store \"<directory>\"; and memory-limit" || fail "CRIT text: $L"
+else
+    fail "no CRIT line after the load: $(grep "memory sizing" "$T/srv.log" | head -1 | cut -c1-300)"
+fi
+[ "$(count "the load has .* zone(s) in memory so far")" -le 1 ] && pass "the line of the load is said at most once ($(count "the load has .* zone(s) in memory so far"))" || fail "the line of the load more than once"
+$KCTL dbstatus > /dev/null 2>&1 && pass "the server still runs (a log only)" || fail "the server does not answer karictl after the CRIT line"
 stop_srv
 
 echo "== E: memory-limit <N>% and auto (0.7.x), from the same 300 MB of RAM"

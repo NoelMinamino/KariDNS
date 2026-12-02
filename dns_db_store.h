@@ -12,8 +12,8 @@
  *     Backend yet) opens or makes the store directory, checks who owns it and who can write to it, takes an exclusive lock on it (one server per
  *     store) and hands the descriptor to the Backend by fork().  The Backend limits the rights of the descriptor (cap_rights_limit()) and the
  *     store opens its files beneath it (openat(), also in capability mode).  `database { store "<dir>" | none; }` names the directory; without it
- *     the default /var/db/karidns/store is used when /var/db/karidns exists (and the server runs without a store, as before, when it does not or
- *     cannot use it); an explicit directory that cannot be used refuses the start.
+ *     the default /var/db/karidns/store is used when /var/db/karidns exists (0.7.x, audit L12: a start as root makes /var/db/karidns, root 0755, as the
+ *     package does, when /var/db exists; the server runs without a store, with a WARNING, when it cannot make or use it); an explicit directory that cannot be used refuses the start.
  *
  *   - S3: the store is the directory of the database zones.  db_store_start() installs the operations of g_dbdir (dns_server_internal.h): the lookup of
  *     the query path asks the store's name index at every suffix after the heap directory, a zone that is in memory (attached) has a registry element that
@@ -63,6 +63,9 @@ void db_store_frontend_close(void);
 /* (db_store_dir_of(), db_store_dir_cfg(), db_store_wanted(): dns_config_parser.h, shared with karicheck) */
 /* db_store_frontend_open() for the whole configuration (db_store_dir_cfg()); *level: the syslog level of msg (LOG_ERR for a soft failure, the start goes on) */
 bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level);
+/* 0.7.x (audit L12): the parent of the default store directory `path` (db_store_default_parent()): true when it exists, or `root` made it (root, 0755; msg then says so,
+ * *level LOG_NOTICE); false: the default store is off, msg says why and how to fix it, *level LOG_WARNING.  Called by the Frontend before the privileges are dropped. */
+bool db_store_default_prepare(const char *path, bool root, char *msg, size_t msglen, int *level);
 
 /* ---- the Backend ---- */
 
