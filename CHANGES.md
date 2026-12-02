@@ -531,9 +531,9 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
   residency thread, set by the store threads' reads), trusted while its chunk of 4 MiB was looked at within 2 s and
   kept fresh by the workers' own asks; before, the knowledge of an image page lasted a second from the last read of
   that page, so under `memory-limit` evictions a zone asked again later parked although its pages were mapped. 100k
-  zones, `memory-limit 80m` (a quarter of the zones fit), 50k qps uniform on a 6-vCPU VM: parked 8,122 to 8 a
-  second, answered 27k to 46.6k a second, p99 0.87 s to 0.15 s; a burst of first queries after a restart parks
-  3.3 % instead of about 25 %. New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`;
+  zones, `memory-limit 80m` (a quarter of the zones fit), 50k qps uniform on a 6-vCPU VM: parked 11,059 to 17 a
+  second, p99 0.43 to 0.08 ms, p99.9 0.92 to 0.22 ms; a burst of first queries after a restart parks about 1.3 %
+  instead of about 25 % (66 % on a Raspberry Pi 4). New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`;
   `.res_stale` now counts set bits whose chunk was not looked at within 2 s.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
