@@ -141,6 +141,8 @@ fi
 hold_diag() {
     for k in store.lock.records_hold_p999_us store.lock.records_holds_slow store.journal.ring_waits store.journal.ring_wait_max_us store.journal.ring_full_in_lock \
              store.journal.ring_peak_bytes store.journal.ring_bytes store.lock.writer_hold_max_site store.lock.records_hold_max_site; do printf '%s=%s ' "$k" "$(sf "$k")"; done
+    printf 'writer holds of 10 ms or more by function: '
+    $KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $2 + 0 >= 10000 { n = $1; sub(/^store[.]lock[.]site[.]/, "", n); sub(/[.]max_us$/, "", n); printf "%s=%s ", n, $2 }'
 }
 [ -n "$WH" ] && [ -n "$RH" ] && [ "$WH" -le "$HOLD_US" ] 2>/dev/null && [ "$RH" -le "$HOLD_US" ] 2>/dev/null && pass "no lock was held more than ${HOLD_US} us (the writer mutex outside store_open $WH, store.lock.writer_hold_max_us=$WH_RAW, records_hold_max_us=$RH, records_wait_max_us=$RW, writer holds of 1 ms or more $(sf store.lock.writer_holds_slow))" || fail "store.lock.writer_hold_max_us=$WH_RAW (outside store_open $WH) records_hold_max_us=$RH (limit $HOLD_US; $(hold_diag))"
 RS=$(sf store.lock.records_hold_max_site)

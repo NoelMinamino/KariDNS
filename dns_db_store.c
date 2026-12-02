@@ -372,22 +372,25 @@ static void rec_lock_at(const char *site) {
   rec_took(site, w0);
 }
 /* The records lock for a thread that holds the lock of the writers of images (a staged image, store_put_stage()): such a thread must not wait long for the lock, since a holder of it may wait for
- * the writers' lock (dir_put() under rec_lock() calls store_put()).  It waits at most REC_STAGE_WAIT_MS (a clock, not a count of tries), as a waiter (g_rec_waiters: the reconcile thread gives it a turn
- * between its groups), and when the lock stays taken it gives the stage up (the put then writes the image itself, inside the lock) and waits as rec_lock() does. */
+ * the writers' lock (dir_put() under rec_lock() calls store_put()).  It waits at most REC_STAGE_WAIT_MS by the monotonic clock, as a waiter (g_rec_waiters: the reconcile thread gives it a turn
+ * between its groups), and when the lock stays taken it gives the stage up (the put then writes the image itself, inside the lock) and waits as rec_lock() does.  The wait is a poll (trylock, then
+ * a nap of REC_STAGE_POLL_US): FreeBSD 15.1 has no pthread_mutex_clocklock(), and pthread_mutex_timedlock() takes a deadline of the realtime clock, which a step back of the clock (NTP) would stretch
+ * to the size of the step while the thread holds ap_mu and an io_hold; nanosleep() and the deadline here are CLOCK_MONOTONIC. */
 #define REC_STAGE_WAIT_MS 2
+#define REC_STAGE_POLL_US 50
 static void rec_lock_staged(const char *site) {
   if (t_rec_depth == 0) {
     int64_t w0 = 0;
     bool got = pthread_mutex_trylock(&g_rec_mu) == 0;
     if (!got) {
       w0 = mono_ns();
-      struct timespec dl;
-      clock_gettime(CLOCK_REALTIME, &dl);              /* (pthread_mutex_timedlock() takes the realtime clock) */
-      dl.tv_nsec += REC_STAGE_WAIT_MS * 1000000L;
-      dl.tv_sec += dl.tv_nsec / 1000000000L;
-      dl.tv_nsec %= 1000000000L;
+      const int64_t dl = w0 + (int64_t)REC_STAGE_WAIT_MS * 1000000;
       atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
-      got = pthread_mutex_timedlock(&g_rec_mu, &dl) == 0;
+      do {
+        const struct timespec nap = { 0, REC_STAGE_POLL_US * 1000L };
+        nanosleep(&nap, NULL);
+        got = pthread_mutex_trylock(&g_rec_mu) == 0;
+      } while (!got && mono_ns() < dl);
       atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     }
     if (got) {
