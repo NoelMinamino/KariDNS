@@ -99,6 +99,17 @@ server_refusals() { echo "park_full=$(fqv park_full) park_timeout=$(fqv park_tim
 fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
 waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
+# Page reclaim (0.7 fix B): while the kernel takes image pages away (store.cold_page.res_pressed_s grows) no worker trusts an image page and the store threads attach every zone, so the checks
+# of the workers' attach cannot hold then.  A phase whose worker checks fail while res_pressed_s grew says so and runs again once (RETRY=1); a second failure fails, with the reason.
+pressed_s() { v=$(sf store.cold_page.res_pressed_s); echo "${v:-0}"; }
+RETRY=0; RETRIED=0
+reclaim_retry() {   # reclaim_retry WHAT PR0 PR1: true (and RETRY=1) when the checks of WHAT may be run again: the first try, and the pressure grew
+    [ "$3" -gt "$2" ] 2>/dev/null || return 1
+    [ "$RETRIED" = 0 ] || return 1
+    echo "  (page reclaim during $1: res_pressed_s $2 -> $3, the workers trusted no image page for that time and the store threads attached; $1 runs again once)"
+    RETRY=1
+}
+reclaim_why() { [ "$2" -gt "$1" ] 2>/dev/null && echo " (page reclaim: res_pressed_s $1 -> $2, also on the second try)"; }
 
 echo "== the first fill: the zones go from the database into the store"
 conf "memory-limit 4g;"
@@ -111,6 +122,7 @@ burst() {   # burst LABEL "database statements"
     echo "== the burst, $label"
     conf "$2"
     start_srv
+    PR0=$(pressed_s)
     [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null && pass "$label: the restart found $(sf store.zones.stored) stored zones" || fail "$label: the store has $(sf store.zones.stored) zones after the restart"
     A0=$(sf store.zones.attached); A0=${A0:-0}
     F0=$(fetches); F0=${F0:-0}
@@ -156,15 +168,17 @@ burst() {   # burst LABEL "database statements"
     echo "  residency bitmaps: hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) swept=$(sf store.cold_page.res_swept) found=$(sf store.cold_page.res_found) gone=$(sf store.cold_page.res_gone) entries=$(sf store.cold_page.res_entries)"
     MODE=$(sf store.mode)
     PARKED=$($KA dbstatus 2>/dev/null | sed -n 's/^queries: .* parked=\([0-9]*\) .*/\1/p' | head -1); PARKED=${PARKED:-0}
+    PR1=$(pressed_s)
     if [ "$MODE" = map ]; then
-        [ "$WOK" -ge $((NZ / 2)) ] && pass "$label: the workers attached $WOK of the $NZ zones themselves (MAP mode, the images are in the page cache)" || fail "$label: only $WOK zones were attached by the workers (not_resident=$(sf store.attach.worker.not_resident))"
+        PAGES=$(( $(sf store.segments.used_bytes) / $(getconf PAGESIZE) ))
+        if { [ "$WOK" -lt $((NZ / 2)) ] || [ "$PARKED" -gt $((PAGES + PAGES / 5 + NZ / 100)) ]; } && reclaim_retry "the burst ($label)" "$PR0" "$PR1"; then stop_srv; return; fi
+        [ "$WOK" -ge $((NZ / 2)) ] && pass "$label: the workers attached $WOK of the $NZ zones themselves (MAP mode, the images are in the page cache)" || fail "$label: only $WOK zones were attached by the workers (not_resident=$(sf store.attach.worker.not_resident))$(reclaim_why "$PR0" "$PR1")"
         # Since flake 103 a worker asks the kernel nothing (no mincore()): it reads the residency bit of each image page.  Since fix B the residency thread seeds the bits after the start (the
         # pages MAP_PREFAULT_READ mapped, those in the page cache), so most of the burst is attached by the workers; a page whose bit is not set yet sends its FIRST query to a store thread, and the
         # other zones of that page (about four of a 4 KiB page here) are attached by the workers.  The bound (one park per image page, segments.used_bytes / page size) holds either way; it has room
         # for the records that straddle a page.
-        PAGES=$(( $(sf store.segments.used_bytes) / $(getconf PAGESIZE) ))
         echo "  image pages: $PAGES (segments.used_bytes $(sf store.segments.used_bytes))"
-        [ "$PARKED" -le $((PAGES + PAGES / 5 + NZ / 100)) ] && pass "$label: $PARKED queries parked (the first touch of each of the $PAGES image pages; the rest was attached by the workers)" || fail "$label: $PARKED of $NZ queries parked (the $PAGES image pages hold fewer first touches)"
+        [ "$PARKED" -le $((PAGES + PAGES / 5 + NZ / 100)) ] && pass "$label: $PARKED queries parked (the first touch of each of the $PAGES image pages; the rest was attached by the workers)" || fail "$label: $PARKED of $NZ queries parked (the $PAGES image pages hold fewer first touches)$(reclaim_why "$PR0" "$PR1")"
         [ "$(sf store.attach.worker.registered)" -ge $((WOK - WOK / 100 - 5)) ] 2>/dev/null && pass "$label: the store threads registered the zones the workers attached ($(sf store.attach.worker.registered) of $WOK)" || fail "$label: registered=$(sf store.attach.worker.registered) of $WOK"
     else
         [ "$WOK" = 0 ] && pass "$label: $MODE mode: the workers attached nothing (the store threads did)" || fail "$label: $MODE mode, but the workers attached $WOK zones"
@@ -177,8 +191,10 @@ burst() {   # burst LABEL "database statements"
 }
 # (0.7 M4: without the hot list.  The threads of the list attach the zones of the last run at once, with no rate cap, so a restart with the list has most of the zones in memory before the burst comes
 # and the workers have nothing to attach; the bursts here are of the attach itself: the workers in MAP mode, the store threads in COPY mode.  The list has its own part below.)
-burst "with memory-limit" "memory-limit 4g; store-hot-list no;"
-burst "without memory-limit" "store-hot-list no;"
+# once more after page reclaim (reclaim_retry)
+burst_once() { RETRY=0; RETRIED=0; burst "$@"; if [ "$RETRY" = 1 ]; then RETRIED=1; burst "$@"; fi; RETRY=0; RETRIED=0; }
+burst_once "with memory-limit" "memory-limit 4g; store-hot-list no;"
+burst_once "without memory-limit" "store-hot-list no;"
 
 # 0.7 fix B: the steady state under memory-limit evictions, the normal state of a small host (the default memory-limit with a store is (RAM - 256M) / 2).  Uniform queries over every zone at
 # STEADY_QPS for STEADY_S seconds with a memory-limit that holds about a quarter of the zones: zones leave memory and are attached again all the time.  In MAP mode a zone whose image pages are
@@ -200,6 +216,7 @@ steady() {
     start_srv
     if [ "$(sf store.mode)" != map ]; then fail "steady state: store-mode map gave $(sf store.mode) mode"; stop_srv; return; fi
     i=1; while [ $i -le "$NZ" ]; do echo "www.z$i.test"; i=$((i + 1)); done > "$T/names.txt"
+    PR0=$(pressed_s)
     ./dnsqps -s 127.0.0.1 -p "$PA" -z "$T/names.txt" --zipf 0 -Q "$STEADY_QPS" -l "$STEADY_S" -T 1 --json > "$T/steady.json" 2> "$T/steady.err" &
     QP=$!
     sleep $((STEADY_S / 2))
@@ -210,9 +227,10 @@ steady() {
     echo "  dnsqps: $(sed -n 's/.*"sent":\([0-9]*\),"completed":\([0-9]*\),"lost":\([0-9]*\).*/sent=\1 completed=\2 lost=\3/p' "$T/steady.json")$(sed -n 's/.*"p99":\([0-9.]*\),"p999":\([0-9.]*\),"max":\([0-9.]*\).*/ p99=\1 s p99.9=\2 s max=\3 s/p' "$T/steady.json")"
     echo "  second half: queries $((${Q1:-0} - ${Q0:-0})), parked $((${P1:-0} - ${P0:-0})), evictions $((${E1:-0} - ${E0:-0})), worker attaches $((${W1:-0} - ${W0:-0})), image bits found gone $((${G1:-0} - ${G0:-0}))"
     echo "  residency: hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) swept=$(sf store.cold_page.res_swept) found=$(sf store.cold_page.res_found) gone=$(sf store.cold_page.res_gone) cpu_us=$(sf store.cold_page.res_cpu_us)"
-    DQ=$((${Q1:-0} - ${Q0:-0})); DP=$((${P1:-0} - ${P0:-0}))
+    DQ=$((${Q1:-0} - ${Q0:-0})); DP=$((${P1:-0} - ${P0:-0})); PR1=$(pressed_s)
+    if { [ "$DQ" -le 0 ] || [ $((DP * 1000)) -gt $((DQ * STEADY_PARK_PERMIL)) ]; } && reclaim_retry "the steady state" "$PR0" "$PR1"; then stop_srv; return; fi
     [ $((${E1:-0} - ${E0:-0})) -gt 0 ] && pass "steady state: zones left memory ($((${E1:-0} - ${E0:-0})) evictions in the second half)" || fail "steady state: no eviction (memory-limit $STEADY_LIMIT holds every zone: the check says nothing)"
-    [ "$DQ" -gt 0 ] && [ $((DP * 1000)) -le $((DQ * STEADY_PARK_PERMIL)) ] && pass "steady state: $DP of $DQ queries parked (at most $STEADY_PARK_PERMIL per mille: the zones whose pages are mapped were attached again by the workers)" || fail "steady state: $DP of $DQ queries parked (more than $STEADY_PARK_PERMIL per mille)"
+    [ "$DQ" -gt 0 ] && [ $((DP * 1000)) -le $((DQ * STEADY_PARK_PERMIL)) ] && pass "steady state: $DP of $DQ queries parked (at most $STEADY_PARK_PERMIL per mille: the zones whose pages are mapped were attached again by the workers)" || fail "steady state: $DP of $DQ queries parked (more than $STEADY_PARK_PERMIL per mille)$(reclaim_why "$PR0" "$PR1")"
     SR0=$(server_refusals)
     case "$SR0" in
     "park_full=0 park_timeout=0 queue_full=0 queue_dropped=0 table_full=0") pass "steady state: the server refused no stored zone on its own account" ;;
@@ -220,7 +238,7 @@ steady() {
     esac
     stop_srv
 }
-steady
+RETRY=0; RETRIED=0; steady; if [ "$RETRY" = 1 ]; then RETRIED=1; steady; fi; RETRY=0; RETRIED=0
 
 # 0.7 M4: a run that leaves hot.list: the zones that are in memory at a clean stop are written to it (the two bursts above were with store-hot-list no: they wrote none)
 echo "== a run that leaves hot.list"
@@ -254,15 +272,19 @@ start_srv
 [ "$(sf store.hot.state)" = off ] && [ "$(sf store.hot.listed)" = 0 ] && pass "store-hot-list no: the list is not read" || fail "store-hot-list no: state $(sf store.hot.state)"
 [ "$(sf store.zones.attached)" -le $((NZ / 5)) ] 2>/dev/null && pass "store-hot-list no: nothing is attached before a query asks ($(sf store.zones.attached))" || fail "store-hot-list no: $(sf store.zones.attached) zones attached"
 # the TCP path of a worker attaches a zone too (the first touch of a stored zone over TCP)
-W0=$(sf store.attach.worker.ok); W0=${W0:-0}
-TBAD=0
-for k in 7 8 9 10 11 12 13 14; do            # (eight zones in a row: a page whose residency bit is not set yet sends its first touch to a store thread, whose read sets it; a neighbour on it is attached by a worker)
-    TOUT=$(perl tests/db/tcp_query.pl "$PA" "www.z$((NZ / 8 + k)).test" A 2>&1)
-    [ "$TOUT" = "rcode=0 answers=1" ] || { TBAD=$((TBAD + 1)); echo "  TCP: $TOUT"; }
-done
-W1=$(sf store.attach.worker.ok); W1=${W1:-0}
+tcp_eight() {   # tcp_eight FIRST: eight first-touch queries over TCP from zone NZ / 8 + FIRST
+    W0=$(sf store.attach.worker.ok); W0=${W0:-0}; PR0=$(pressed_s)
+    TBAD=0
+    for k in $(seq "$1" $(($1 + 7))); do            # (eight zones in a row: a page whose residency bit is not set yet sends its first touch to a store thread, whose read sets it; a neighbour on it is attached by a worker)
+        TOUT=$(perl tests/db/tcp_query.pl "$PA" "www.z$((NZ / 8 + k)).test" A 2>&1)
+        [ "$TOUT" = "rcode=0 answers=1" ] || { TBAD=$((TBAD + 1)); echo "  TCP: $TOUT"; }
+    done
+    W1=$(sf store.attach.worker.ok); W1=${W1:-0}; PR1=$(pressed_s)
+}
+tcp_eight 7
+if [ "$(sf store.mode)" = map ] && [ "$W1" -le "$W0" ] && RETRY=0 RETRIED=0 && reclaim_retry "the TCP queries" "$PR0" "$PR1"; then RETRIED=1; tcp_eight $((NZ / 8 + 7)); fi
 [ "$TBAD" = 0 ] && pass "eight first-touch queries over TCP are answered" || fail "$TBAD of eight first-touch queries over TCP failed"
-if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1; not_resident=$(sf store.attach.worker.not_resident) hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) found=$(sf store.cold_page.res_found))"; fi
+if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1$(reclaim_why "$PR0" "$PR1"); not_resident=$(sf store.attach.worker.not_resident) hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) found=$(sf store.cold_page.res_found))"; fi
 stop_srv
 
 # 0.7 fix 8: a first fill with the queries in parallel

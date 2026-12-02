@@ -5783,7 +5783,7 @@ static void test_image_residency_bits(void) {
   for (uint32_t i = 0; i < 16; i++) CHECK_EQ(put_i(s, 0, i, 1, &zid[i]), 0);
   atomic_store(&store_test_res_hold, true);
   usleep(150000);                                                        /* (the thread finishes a slice it may be in) */
-  store_residency_counts_t r0, r1;
+  store_residency_counts_t r0, r1, r2;
   uint64_t m0, c0, n0, m1, c1, n1;
   /* a clear bit: not resident, counted, asked about (its chunk not looked at in the last second); no mincore() on the asking thread */
   img_bits(s, zid[1], 0);
@@ -5811,20 +5811,22 @@ static void test_image_residency_bits(void) {
     if (!set) usleep(2000);
   }
   CHECK(set);
-  /* a set bit is trusted while its chunk was looked at within 2 s: 1.3 s later it still is (before fix B: a second), and the chunk is asked about once, with no park, so that a chunk in use
-   * stays trusted whatever a pass of the sweep takes ... */
-  usleep(1300000);
+  /* a set bit is trusted while its chunk was looked at within 2 s: 1.25 s after the look it still is (before fix B: a second), and the chunk is asked about once, with no park, so that a
+   * chunk in use stays trusted whatever a pass of the sweep takes ... (the time of the look is set by the test: no sleep, no margin) */
+  img_bits(s, zid[1], 4 + 5);
   store_residency_counts(&r0);
   store_nofault_counts(&m0, &c0, &n0);
   CHECK(resident_of(s, zid[1]));
+  store_residency_counts(&r2);
   CHECK(resident_of(s, zid[1]));
   store_residency_counts(&r1);
   store_nofault_counts(&m1, &c1, &n1);
   CHECK(r1.hit > r0.hit);
-  CHECK_EQ(r1.asked, r0.asked + 1);                                       /* (one ask a chunk until it is looked at) */
+  CHECK(r2.asked > r0.asked);
+  CHECK_EQ(r1.asked, r2.asked);                                           /* (one ask a chunk until it is looked at) */
   CHECK_EQ(m1, m0);
   /* ... and with no look (the residency thread is held) it is not trusted 2.5 s after the look: "stale", the zone is the store threads' (the bound of a page that left memory meanwhile) */
-  usleep(1200000);
+  img_bits(s, zid[1], 4 + 10);
   store_residency_counts(&r0);
   CHECK(!resident_of(s, zid[1]));
   store_residency_counts(&r1);
@@ -5902,13 +5904,30 @@ static void test_image_residency_bits(void) {
     uint64_t p1, l1;
     img_page_of(s, zid[1], &sn1, &p1, &l1);
     CHECK(store_test_seg_bit(s, sn1, p1, 2) != 1 || store_test_seg_bit(s, sn1, p1, -1) == 1);     /* (the bit of a page the kernel calls mapped stays) */
-    /* page reclaim: 16 or more bits found gone in a second withdraw the trust for a while (res_pressed_s, the residency thread's count once a second: it runs while held) */
+    /* page reclaim: 16 or more bits of trusted chunks found gone in a second (and one in 64 of the trusted pages looked at) withdraw the trust for a while (res_pressed_s, the residency
+     * thread's count once a second: it runs while held).  Gone bits of chunks nobody trusted do not count: first the same holes in chunks not looked at for long */
     unsigned holes = 0;
     for (uint64_t q = 255; q > last + 1 && holes < 20; q--)
-      if (store_test_seg_bit(s, sn, q, 2) == 0 && store_test_seg_bit(s, sn, q, 1) == 0) holes++;
+      if (store_test_seg_bit(s, sn, q, 2) == 0 && store_test_seg_bit(s, sn, q, 1) == 0) {
+        (void)store_test_seg_bit(s, sn, q, 3);
+        holes++;
+      }
     if (holes >= 16) {
       store_residency_counts(&r0);
-      (void)store_test_seg_bit(s, sn, last + 2, 3);                    /* (the sweep skips a chunk looked at lately) */
+      CHECK(store_test_residency_sweep() > 0);
+      usleep(2200000);                                                   /* (two counts of the residency thread) */
+      store_residency_counts(&r1);
+      CHECK(r1.gone >= r0.gone + 16);
+      CHECK_EQ(r1.pressed_s, r0.pressed_s);
+      CHECK(!store_test_res_pressed());
+      holes = 0;
+      for (uint64_t q = 255; q > last + 1 && holes < 20; q--)
+        if (store_test_seg_bit(s, sn, q, 2) == 0 && store_test_seg_bit(s, sn, q, 1) == 0) {
+          (void)store_test_seg_bit(s, sn, q, 4 + 5);                    /* (looked at 1.25 s ago: trusted, and not so lately that the sweep skips it) */
+          holes++;
+        }
+      CHECK(holes >= 16);
+      store_residency_counts(&r0);
       CHECK(store_test_residency_sweep() > 0);
       bool pressed = false;
       for (int k = 0; k < 1000 && !pressed; k++) {                     /* (the thread's next count, within about a second; 10 s at most on a loaded host) */

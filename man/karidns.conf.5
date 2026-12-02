@@ -5363,14 +5363,16 @@ kernel's page-table lock). One residency thread asks the kernel
 (\fBmincore()\fR, which only sees the pages the process has mapped; the segments
 are mapped with \fBMAP_PREFAULT_READ\fR at the start, which maps the pages that
 are in the cache then) about the used pages of every segment once after the
-start, and then again, in the background, about the chunks of 4 MiB in which it
-knows a resident page (at least 65,536 pages a second, more to end a pass in
-about 4 s, at most about a million: a pass takes longer when more than about 4
-million image pages, 16 GB, are mapped); the store threads set the bits of the
-records they read. The worker trusts a bit while its chunk was looked at within
-2 s, and asks for a look (without leaving the zone) when that was more than a
-second ago, so the chunks in use stay trusted; a page without a bit, or in a
-chunk not looked at within 2 s, leaves the zone to the store threads and is
+start, and then again, in the background, about the chunks of 64 pages (256 KiB)
+in which it knows a resident page (at least 65,536 pages a second, more to end a
+pass in about 4 s; with the looks the workers ask for, at most 1,048,576 pages a
+second: a pass takes longer when more than about 4 million image pages, 16 GB,
+are mapped, and the workers' asks come first: those of parked queries while the
+budget lasts, the others up to half of it); the store threads set the bits of
+the records they read. The worker trusts a bit while its chunk was looked at
+within 2 s, and asks for a look (without leaving the zone) when that was more
+than a second ago, so the chunks in use stay trusted; a page without a bit, or
+in a chunk not looked at within 2 s, leaves the zone to the store threads and is
 looked at within about 100 ms. So a zone that leaves memory under
 \fBmemory\-limit\fR and is asked again is attached again by the worker as long
 as its pages stay mapped (before, the knowledge of a page lasted a second, and
@@ -5379,8 +5381,12 @@ quarter of the queries parked), and a page that left memory is trusted at most 2
 s after the last look that found it (and not at all while the looks find pages
 leaving memory, page reclaim, and for 10 s after: then the workers leave the
 zones to the store threads, as before, and a chunk is trusted again only after a
-new look): that is the case above (\fBstore.cold_page.res_gone\fR counts the
-bits a look found standing for a page that had left).
+new look; page reclaim is a second in which the looks at chunks that were
+trusted found 16 or more such pages and at least one in 64 of the pages they
+looked at: the turnover of the cache in chunks nobody trusted, which a pass over
+a large store finds many seconds late, does not count): that is the case above
+(\fBstore.cold_page.res_gone\fR counts the bits a look found standing for a page
+that had left).
 .PP
 \fBThe first fill and the queries (0.7).\fR A first start (an empty store) or a
 store whose pages are not in the page cache is served while it is built: the
