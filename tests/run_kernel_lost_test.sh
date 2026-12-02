@@ -38,5 +38,28 @@ snap lower 9;      SYSCTL_NOW=5;  check 1 "the counter went down (a reboot): not
 snap nosysctl 5;   SYSCTL_NOW=none; check 1 "the host has no such counter (not FreeBSD): never" "$T/nosysctl"
 snap junk x;       SYSCTL_NOW=9;  check 1 "a snapshot that is no number: not decided" "$T/junk"
 
+# kari_dag_retry: a query stub that is silent on its first run (the counter in $T/runs) and answers on the second
+echo "=== kari_dag_retry ==="
+cat > "$T/q.sh" <<'QEOF'
+#!/bin/sh
+n=$(cat "$QDIR/runs" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$QDIR/runs"
+if [ "$n" -le "${SILENT:-1}" ]; then echo ";; communications error to 127.0.0.1#53: timed out"; echo ";; no servers could be reached"; exit 9; fi
+echo "status: NOERROR"; exit 0
+QEOF
+chmod 755 "$T/q.sh"
+QDIR=$T; export QDIR
+retry_case() {   # retry_case NAME SILENT-RUNS SYSCTL-STEP WANT-RUNS WANT-OUT
+    rm -f "$T/runs" "$T/kari_dr.$$/n"; SILENT=$2; export SILENT; SYSCTL_STEP=$3; SYSCTL_CNT=100; export SYSCTL_STEP SYSCTL_CNT
+    out=$(kari_dag_retry "$T/q.sh" 2>/dev/null | tr '
+' ' '); runs=$(cat "$T/runs")
+    if [ "$runs" = "$4" ] && [ "$out" = "$5" ]; then echo "  [ OK ] $1"; else echo "  [FAIL] $1: runs $runs out '$out', want $4 '$5'"; FAILS=$((FAILS + 1)); fi
+}
+sysctl() { SYSCTL_CNT=$((SYSCTL_CNT + SYSCTL_STEP)); echo "$SYSCTL_CNT"; }
+export TMPDIR=$T
+retry_case "silent once while the queue dropped: asked again, answered" 1 5 2 "status: NOERROR "
+retry_case "silent once, the queue quiet: not asked again, the silence is passed on" 1 0 1 ";; communications error to 127.0.0.1#53: timed out ;; no servers could be reached "
+retry_case "silent twice while the queue dropped: one retry only, the silence is passed on" 2 5 2 ";; communications error to 127.0.0.1#53: timed out ;; no servers could be reached "
+retry_case "answered at once: one run" 0 5 1 "status: NOERROR "
+
 if [ "$FAILS" = 0 ]; then echo "[PASS] kari_kernel_lost"; exit 0; fi
 echo "[FAIL] $FAILS case(s)"; exit 1

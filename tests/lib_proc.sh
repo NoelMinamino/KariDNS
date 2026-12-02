@@ -472,6 +472,31 @@ kari_kernel_lost() {
     return 0
 }
 
+# kari_dag_retry COMMAND [ARGS...] : runs COMMAND (a dag query of one try) and, when its output says it got no answer ("communications error ... timed out",
+# "no servers could be reached") and kari_kernel_lost says the host's loopback IP queue dropped datagrams during the try, runs it once more and tells the
+# reason on stderr (CI flake row 104, Rule 4: every test whose one-try query compares or checks an answer has the same exposure).  stdout and stderr of the last
+# run are passed on, the status is its status.  At most 3 retries per test process ($$).  No karictl: only the host's counter decides, so a test that has a
+# server's own drop counter should use kari_kernel_lost with it (tests/run_dnssec_secondary_test.sh ask_diag()).
+kari_dag_retry() {
+    _kr_d="${TMPDIR:-/tmp}/kari_dr.$$"
+    mkdir -p "$_kr_d" 2>/dev/null
+    sysctl -n net.inet.ip.intr_queue_drops > "$_kr_d/iqd" 2>/dev/null || rm -f "$_kr_d/iqd"
+    "$@" > "$_kr_d/out" 2> "$_kr_d/err"
+    _kr_rc=$?
+    _kr_n=$(cat "$_kr_d/n" 2>/dev/null || echo 0)
+    if [ "$_kr_n" -lt 3 ] && grep -q 'communications error.*timed out\|no servers could be reached' "$_kr_d/out" "$_kr_d/err" 2>/dev/null && kari_kernel_lost "$_kr_d"; then
+        echo "$((_kr_n + 1))" > "$_kr_d/n"
+        echo "  [retry] a query got no answer while net.inet.ip.intr_queue_drops grew ($(cat "$_kr_d/iqd") -> $(sysctl -n net.inet.ip.intr_queue_drops)): lost in the loopback IP queue, asked once more: $*" >&2
+        "$@" > "$_kr_d/out" 2> "$_kr_d/err"
+        _kr_rc=$?
+    fi
+    cat "$_kr_d/out"
+    cat "$_kr_d/err" >&2
+    rm -f "$_kr_d/out" "$_kr_d/err" "$_kr_d/iqd"
+    [ -f "$_kr_d/n" ] || rmdir "$_kr_d" 2>/dev/null
+    return $_kr_rc
+}
+
 # kari_noanswer_script FILE DIR KARICTL LOG PORT [PROC] : writes a sh script FILE for a test program that is not sh (webadmin/test/it_versions.mjs, IT_LOST_DIAG):
 # `sh FILE snap` before a query, `sh FILE diag NAME TYPE` when it got no answer (kari_try_snap, kari_noanswer_diag above, with these arguments)
 kari_noanswer_script() {

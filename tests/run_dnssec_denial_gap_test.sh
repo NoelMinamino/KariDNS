@@ -131,7 +131,7 @@ done
 # ask NAME TYPE: the status of a DO=1 answer
 ask() {
     kari_try_snap "$W/noanswer"
-    _ask=$("$DAG" "$1" "$2" @127.0.0.1 -p $PORT +dnssec +norec +nohexdump +tries=1 +time=2 2>/dev/null | sed -n 's/.*status: \([A-Z]*\),.*/\1/p')
+    _ask=$(kari_dag_retry "$DAG" "$1" "$2" @127.0.0.1 -p $PORT +dnssec +norec +nohexdump +tries=1 +time=2 2>/dev/null | sed -n 's/.*status: \([A-Z]*\),.*/\1/p')
     # (no status: no answer in 2 s; CI 2026-11-22 #249, gap.test beside run_db_cold_burst_test: the host's counters say where it was lost; the check is the caller's)
     [ -n "$_ask" ] || kari_noanswer_diag "$W/noanswer" "" "$W/server.log" "$PORT" "$1" "$2" "$W/k.conf" >&2
     printf '%s\n' "$_ask"
@@ -139,7 +139,7 @@ ask() {
 
 # the owner hashes of the NSEC3 RRs in the Authority section of a DO=1 answer (upper case, one per line)
 n3_owners() {
-    "$DAG" "$1" "$2" @127.0.0.1 -p $PORT +dnssec +norec +nohexdump +tries=1 +time=2 2>/dev/null |
+    kari_dag_retry "$DAG" "$1" "$2" @127.0.0.1 -p $PORT +dnssec +norec +nohexdump +tries=1 +time=2 2>/dev/null |
         awk '$4 == "NSEC3" { h = toupper($1); sub(/\..*/, "", h); print h }' | sort -u
 }
 h3() { nsec3hash - 1 0 "$1" | awk '{ print toupper($1) }'; }
