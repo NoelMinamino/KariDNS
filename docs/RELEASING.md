@@ -51,7 +51,7 @@ sh tests/run_md2man_test.sh       # fresh pages, mandoc -T lint, the converter's
 | Linux (x86_64 on `ubuntu-latest`, aarch64 on the native `ubuntu-24.04-arm` runner, no emulation) | `packaging/linux/build_linux_pkgs.sh` (tar.gz, deb, rpm with `packaging/linux/dag.spec`) | `make dag dnsqps` (dnsqps with `DQ_XDP_CFLAGS=`: no AF_XDP, no libxdp dependency); the deb and the rpm with `make install-dag install-man-dag DESTDIR=...` |
 | macOS | `packaging/macos/build_dmg.sh` (dmg, tar.gz) | `make dag dnsqps`; both programs, `man/dag.1`, `man/dnsqps.1` and the manuals copied |
 | Homebrew | `packaging/homebrew/update_formula.sh <tag>` (writes `Formula/dag.rb` from `dag.rb.template`) | the tag's source tarball; the formula runs `./configure`, `make dag` and `make dnsqps` |
-| Windows | `packaging/windows/build_windows_zip.sh` | `make dag dnsqps` (MinGW) |
+| Windows | `packaging/windows/build_windows_zip.sh` | `make dag dnsqps` (MSYS2 UCRT64) |
 
 What goes where is the `Makefile`'s list (docs/building.md "INSTALLING"); a file that a package should hold is added there, and `tests/install_manifest.txt` with it. The release workflow builds every package on its platform and checks it:
 

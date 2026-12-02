@@ -21,7 +21,7 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 | **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps` (standalone binaries), `dag.1`, `dnsqps.1` | Extract & copy to `/usr/local/bin` |
 | **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps` (arm64 binaries), `dag.1`, `dnsqps.1` | Mount DMG / extract tarball |
 | **Homebrew** (macOS, Linux) | Formula `dag.rb` in `NoelMinamino/homebrew-tap` | `dag`, `dnsqps` (built from the source tarball), `dag(1)`, `dnsqps(1)` | `brew install NoelMinamino/tap/dag` |
-| **Windows** x86_64 | `dag-?.?.?-windows-x86_64.zip` | `dag.exe`, `dnsqps.exe` and the MinGW runtime DLLs they need | Extract & copy to a directory in `%PATH%` |
+| **Windows** x86_64 | `dag-?.?.?-windows-x86_64.zip` | `dag.exe`, `dnsqps.exe` and the MinGW-w64 (UCRT64) runtime DLLs, if any they need | Extract & copy to a directory in `%PATH%` |
 
 Each release also contains `SHA256SUMS.txt` (see [§7](#7-verifying-downloads)).
 
@@ -222,7 +222,7 @@ brew install NoelMinamino/tap/dag
 ## 5. Windows Installation (`dag.exe`)
 
 1. Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
-2. Extract the archive. The `dag-?.?.?-windows-x86_64` folder contains `dag.exe`, `dnsqps.exe`, the MinGW runtime DLLs they need, `README.md`, `LICENSE` and `docs/`. Keep the DLLs next to `dag.exe` and add that folder to your `%PATH%` (or copy all of them into a directory in `%PATH%`).
+2. Extract the archive. The `dag-?.?.?-windows-x86_64` folder contains `dag.exe`, `dnsqps.exe`, the MinGW-w64 (UCRT64) runtime DLLs, if any they need, `README.md`, `LICENSE` and `docs/`. Keep the DLLs next to `dag.exe` and add that folder to your `%PATH%` (or copy all of them into a directory in `%PATH%`).
 3. Test query in Command Prompt or PowerShell:
    ```cmd
    dag.exe example.com A @192.0.2.53
