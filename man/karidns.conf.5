@@ -5382,11 +5382,11 @@ s after the last look that found it (and not at all while the looks find pages
 leaving memory, page reclaim, and for 10 s after: then the workers leave the
 zones to the store threads, as before, and a chunk is trusted again only after a
 new look; page reclaim is a second in which the looks at chunks that were
-trusted found 16 or more such pages and at least one in 64 of the pages they
-looked at: the turnover of the cache in chunks nobody trusted, which a pass over
-a large store finds many seconds late, does not count): that is the case above
-(\fBstore.cold_page.res_gone\fR counts the bits a look found standing for a page
-that had left).
+trusted found 16 or more such pages among their set bits and at least one in
+1,024 of those bits: the turnover of the cache in chunks nobody trusted, which a
+pass over a large store finds many seconds late, does not count): that is the
+case above (\fBstore.cold_page.res_gone\fR counts the bits a look found standing
+for a page that had left).
 .PP
 \fBThe first fill and the queries (0.7).\fR A first start (an empty store) or a
 store whose pages are not in the page cache is served while it is built: the

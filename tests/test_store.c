@@ -5955,7 +5955,7 @@ static void test_image_residency_bits(void) {
   if (s) {
     store_open_segments(s);
     /* (memory pressure can take the page away between the read and the look: the look then finds it gone, as it should, and the test reads it again; after the first look the seed is
-     * done, and a bit set on a page of the chunk that is not mapped makes the sweep look at the chunk again) */
+     * done, and a bit set on another page of the chunk of 64 pages, which the test makes as if not looked at for long, makes the sweep look at the chunk again) */
     uint32_t sn4;
     uint64_t p4, l4;
     img_page_of(s, zid[4], &sn4, &p4, &l4);
@@ -5963,14 +5963,17 @@ static void test_image_residency_bits(void) {
     for (int t = 0; t < 50 && !found; t++) {
       img_read(s, zid[4]);                                               /* (mapped, no bit: nothing has looked yet) */
       if (t) {
-        for (uint64_t q = 255; q > l4 + 1; q--)
-          if (store_test_seg_bit(s, sn4, q, 2) == 0) { (void)store_test_seg_bit(s, sn4, q, 1); break; }
+        (void)store_test_seg_bit(s, sn4, p4, 0);
+        (void)store_test_seg_bit(s, sn4, p4 ^ 1u, 1);
         (void)store_test_seg_bit(s, sn4, p4, 3);
       }
       store_residency_counts(&r0);
-      (void)store_test_residency_sweep();
+      const uint64_t sw = store_test_residency_sweep();
       store_residency_counts(&r1);
       found = r1.found > r0.found;
+      if (!found)
+        printf("  (try %d: the sweep looked at %llu pages, found %llu, gone %llu; page %llu of segment %u: kernel %d, bit %d)\n", t, (unsigned long long)sw,
+               (unsigned long long)(r1.found - r0.found), (unsigned long long)(r1.gone - r0.gone), (unsigned long long)p4, sn4, store_test_seg_bit(s, sn4, p4, 2), store_test_seg_bit(s, sn4, p4, -1));
     }
     CHECK(found);
     CHECK(resident_touched(s, zid[4]));
@@ -11118,6 +11121,7 @@ int main(void) {
   if (WANT("badimg")) test_bad_image_hook();
   if (WANT("raclose")) test_readahead_close();
   if (WANT("resident")) { test_resident(STORE_MODE_MAP); test_resident(STORE_MODE_COPY); test_image_residency_bits(); test_image_residency_no_slot(); test_hot_list(); }
+  else if (WANT("imgbits")) test_image_residency_bits();               /* (the image bitmaps alone: loops of the test under load) */
   if (WANT("rbuf")) test_rbuf();
   if (WANT("align")) test_align();
   if (WANT("smallfs") && getenv("KARIDNS_STORE_SMALLFS")) test_smallfs(getenv("KARIDNS_STORE_SMALLFS"));

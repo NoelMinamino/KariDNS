@@ -1230,7 +1230,7 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
 #define ST_RES_TRUST_PRESSED 0u           /* ... and not at all while the kernel takes image pages away (ST_RES_GONE_PRESSURE): the store threads attach, no worker waits for the disk */
 #define ST_RES_PRESSURE_HOLD_MS 10000u    /* the trust stays withdrawn this long after the last second of page reclaim (ST_RES_GONE_PRESSURE) */
 #define ST_RES_GONE_PRESSURE 16u          /* page reclaim: in a second, at least this many bits of trusted chunks found standing for a page that had left ... */
-#define ST_RES_GONE_SHARE 64u             /* ... and at least one in this many of the pages of trusted chunks looked at */
+#define ST_RES_GONE_SHARE 1024u           /* ... and at least one in this many of the set bits of trusted chunks looked at (the share of the pages a worker trusted that it would have waited for) */
 /* an ask: the store's slot in the residency thread's registry, the segment number, a refresh (a chunk still trusted, nobody waits for the look: ST_RES_ASK_REFRESH) and the page of the segment
  * (ST_MAXSEG < 2^11; a page of a segment < 2^49) */
 #define ST_RES_ASK_REFRESH (1ull << 49)
@@ -1248,7 +1248,7 @@ static _Atomic uint32_t g_res_trust = ST_RES_TRUST;   /* the trust of an image b
 static _Atomic uint64_t g_res_pressed_s;  /* seconds the trust was short (store.cold_page.res_pressed_s) */
 static _Atomic uint64_t g_res_hit, g_res_stale, g_res_miss, g_res_asked, g_res_dropped, g_res_refreshed, g_res_gone, g_res_recorded, g_res_swept, g_res_found, g_res_img_pages, g_res_cpu_us;
 static _Atomic uint64_t g_res_ask_looks, g_res_ask_skipped;   /* asks looked at; refresh asks left to the sweep (over their share of the budget) */
-static _Atomic uint64_t g_res_tlooked, g_res_tgone;           /* (st_res_pressure(): pages of trusted chunks looked at, and the bits of them found gone) */
+static _Atomic uint64_t g_res_tset, g_res_tgone;              /* set bits of trusted chunks looked at, and those found gone (st_res_pressure(); res_trusted_gone) */
 static _Atomic uint64_t g_ix_swept, g_ix_found, g_ix_gone, g_ix_seeded, g_ix_recorded, g_ix_seeds, g_ix_seed_us_last, g_ix_seed_us_max;   /* (the seeds: how many, the time of the last one and of the longest) */
 static _Atomic uint64_t g_seg_uid;        /* (seg_t.uid: the residency thread's check that a segment it looked at is still the one it found) */
 /* the registry of the stores the residency thread looks at (the control path: the mutex is taken by store_open() and store_close(), and only tried by the residency thread; no reader takes it) */
@@ -1322,19 +1322,19 @@ static void seg_res_ask_chunk(const store_t *s, const seg_t *g, uint32_t sn, uin
 }
 /* the answer of a mincore() for pages [from, from + n) of segment g into its bits (the residency thread, g_res_mu held, in a read section).  snap: the bitmap's words before the mincore(): a bit
  * is cleared only if it was set then (a store thread may have set it since, after its own read: it stays, and res_gone counts only bits that stood for a page that had left).  sv: the chunks'
- * seen[] before the mincore(), t: the time taken before it.  Page reclaim (st_res_pressure()) is judged by the chunks that were trusted when looked at (looked at within ST_RES_TRUST, after the
- * floor): a bit of a chunk nobody trusted could have gone long ago (a pass of the sweep over a large store takes many seconds), and no worker waited for it */
+ * seen[] before the mincore(), t: the time taken before it.  Page reclaim (st_res_pressure()) is judged by the set bits of the chunks that were trusted when looked at (looked at within
+ * ST_RES_TRUST, after the floor): what share of the bits a worker would have trusted stood for a page that had left.  A bit of a chunk nobody trusted could have gone long ago (a pass of the
+ * sweep over a large store takes many seconds), and no worker waited for it */
 static void seg_res_apply(seg_t *g, uint64_t from, size_t n, const char *vec, const uint64_t *snap, const uint32_t *sv, uint32_t t, bool sweep) {
   _Atomic uint64_t *const res = ST_BITS(g);
   const uint32_t floor = atomic_load_explicit(&g_res_floor, memory_order_relaxed);
-  uint64_t found = 0, gone = 0, tlooked = 0, tgone = 0;
+  uint64_t found = 0, gone = 0, tset = 0, tgone = 0;
   for (size_t i = 0; i < n; i++) {
     const uint64_t p = from + i, bit = 1ull << (p & 63);
     const size_t k = (size_t)((p >> 6) - (from >> 6));
     const bool trusted = st_seen_trust_age(sv[k], t, floor) <= ST_RES_TRUST;
     _Atomic uint64_t *w = &res[p >> 6];
     const bool was = (atomic_load_explicit(w, memory_order_relaxed) & bit) != 0;
-    tlooked += trusted;
     if (vec[i] & 1) {                                            /* (MINCORE_INCORE; Linux has no name for it) */
       if (!was) {
         atomic_fetch_or_explicit(w, bit, memory_order_relaxed);
@@ -1345,11 +1345,12 @@ static void seg_res_apply(seg_t *g, uint64_t from, size_t n, const char *vec, co
       gone++;
       tgone += trusted;
     }
+    tset += trusted && (snap[k] & bit);
   }
   atomic_fetch_add_explicit(sweep ? &g_res_found : &g_res_refreshed, found, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_res_gone, gone, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_res_swept, n, memory_order_relaxed);
-  atomic_fetch_add_explicit(&g_res_tlooked, tlooked, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_res_tset, tset, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_res_tgone, tgone, memory_order_relaxed);
 }
 /* the residency thread's look at pages of segment sn of the store in slot i: the sweep's ST_RES_SCAN pages from `from`, an ask's chunk of ST_RES_CHUNK pages that holds page `from`, or with
@@ -1741,9 +1742,12 @@ static bool st_res_sweep_img(unsigned i, st_res_cur_t *c, uint64_t *tok) {
   return more;
 }
 /* the trust of an image bit (the residency thread, once a second): none (ST_RES_TRUST_PRESSED) for ST_RES_PRESSURE_HOLD_MS after a second of page reclaim: the looks at chunks that were trusted
- * (looked at within ST_RES_TRUST, whatever the trust is now) found ST_RES_GONE_PRESSURE or more bits standing for pages that had left memory, and at least one in ST_RES_GONE_SHARE of the pages of
- * those chunks they looked at.  Only trusted chunks count: a pass of the sweep over a large store takes many seconds, and it finds what the cache turned over meanwhile in chunks nobody trusted
- * (no worker waited for those pages), also long after a reclaim ended; the share keeps a store whose chunks are looked at by the million from being pressed by a few pages.  Under page reclaim a page
+ * (looked at within ST_RES_TRUST, whatever the trust is now) found ST_RES_GONE_PRESSURE or more of their set bits standing for pages that had left memory, and at least one in ST_RES_GONE_SHARE of
+ * their set bits.  Only trusted chunks count: a pass of the sweep over a large store takes many seconds, and it finds what the cache turned over meanwhile in chunks nobody trusted (no worker
+ * waited for those pages), also long after a reclaim ended; the share keeps a store whose trusted bits are looked at by the million from being pressed by a few pages, and is small because a
+ * worker that trusts a page that left waits for the disk, and the queries behind it on its socket with it (10M zones of which the page cache holds two thirds, uniform queries at 5k qps: one
+ * in 190 of the trusted bits went within the 2 s; with a share of one in 64 the trust stayed on and the workers waited up to 0.45 s, lost queries and all; measured for #376).  Under page
+ * reclaim a page
  * looked at a second ago may have left since, and a worker that trusts it waits for the disk; then the workers park as before fix B, and the store threads' reads ask for no look
  * (seg_res_record()).  The hold is long: a short one let the trust come back while the kernel was still taking pages.  When it ends, the looks made during the reclaim vouch for nothing
  * (g_res_floor): a chunk is trusted again once it is looked at after the end */
@@ -1751,7 +1755,7 @@ static void st_res_pressure(void) {
   static uint64_t last_ms, last_gone, last_looked, until_ms;
   const uint64_t now = st_now_ms();
   if (now - last_ms < 1000u) return;
-  const uint64_t gone = atomic_load_explicit(&g_res_tgone, memory_order_relaxed), looked = atomic_load_explicit(&g_res_tlooked, memory_order_relaxed);
+  const uint64_t gone = atomic_load_explicit(&g_res_tgone, memory_order_relaxed), looked = atomic_load_explicit(&g_res_tset, memory_order_relaxed);
   if (last_ms && gone - last_gone >= ST_RES_GONE_PRESSURE && (gone - last_gone) * ST_RES_GONE_SHARE >= looked - last_looked) until_ms = now + ST_RES_PRESSURE_HOLD_MS;
   const bool pressed = now < until_ms;
   if (pressed && last_ms) atomic_fetch_add_explicit(&g_res_pressed_s, (now - last_ms + 500u) / 1000u, memory_order_relaxed);
@@ -1860,6 +1864,8 @@ void store_residency_counts(store_residency_counts_t *c) {
   c->pressed_s = atomic_load_explicit(&g_res_pressed_s, memory_order_relaxed);
   c->ask_looks = atomic_load_explicit(&g_res_ask_looks, memory_order_relaxed);
   c->ask_skipped = atomic_load_explicit(&g_res_ask_skipped, memory_order_relaxed);
+  c->trusted_set = atomic_load_explicit(&g_res_tset, memory_order_relaxed);
+  c->trusted_gone = atomic_load_explicit(&g_res_tgone, memory_order_relaxed);
   c->ix_swept = atomic_load_explicit(&g_ix_swept, memory_order_relaxed);
   c->ix_found = atomic_load_explicit(&g_ix_found, memory_order_relaxed);
   c->ix_gone = atomic_load_explicit(&g_ix_gone, memory_order_relaxed);
