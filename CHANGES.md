@@ -308,7 +308,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **dnsqps** (#210, #228, #233, #236): a new multi-platform DNS load generator written from scratch (sendto, mmsg,
   AF_XDP, netmap; open and closed loop; agent / controller mode); manual `docs/dnsqps.md`. The netmap path binds
   its rings exclusively: a second dnsqps (sender or `--reflect`) on the same ring pair or VALE port is refused with
-  `EBUSY` and a message, instead of sharing the receive ring and reading corrupted answers.
+  `EBUSY` and a message, instead of sharing the receive ring and reading corrupted answers. The netmap reflector
+  (`--reflect --io netmap`) no longer stops answering for good once its transmit ring was full at a high rate.
 
 ### Bug fixes
 
