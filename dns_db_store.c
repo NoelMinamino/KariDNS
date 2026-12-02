@@ -293,6 +293,7 @@ static struct {
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
+  _Atomic uint64_t wa_max_ns, wa_slow;  /* the longest worker attach, and those of 1 ms or more (a page that had left memory: the worker waited for the disk, #376) */
   /* 0.7 fix 8 (hot.list) */
   pthread_t hthr[HOT_THREADS_MAX];
   int hot_nstarted;
@@ -547,6 +548,8 @@ void db_store_counters(db_store_counters_t *o) {
   o->wa_adopted = atomic_load(&G.wa_adopted);
   o->wa_lost = atomic_load(&G.wa_lost);
   o->wa_ns = atomic_load(&G.wa_ns);
+  o->wa_max_ns = atomic_load(&G.wa_max_ns);
+  o->wa_slow = atomic_load(&G.wa_slow);
   o->hot_state = atomic_load(&G.hot_state);
   o->hot_listed = atomic_load(&G.hot_listed);
   o->hot_attached = atomic_load(&G.hot_attached);
@@ -1982,6 +1985,8 @@ static bool extra_status_cb(store_extra_t *x) {
   x->wa_adopted = atomic_load(&G.wa_adopted);
   x->wa_lost = atomic_load(&G.wa_lost);
   x->wa_ns = atomic_load(&G.wa_ns);
+  x->wa_max_ns = atomic_load(&G.wa_max_ns);
+  x->wa_slow = atomic_load(&G.wa_slow);
   x->build_n = atomic_load(&G.build_n);
   x->build_ns = atomic_load(&G.build_ns);
   x->hot_state = atomic_load(&G.hot_state);
@@ -2654,6 +2659,9 @@ static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx
   const uint64_t ns = (uint64_t)(mono_ns() - t0);
   atomic_fetch_add_explicit(&G.wa_ok, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&G.wa_ns, ns, memory_order_relaxed);
+  if (ns >= 1000000u) atomic_fetch_add_explicit(&G.wa_slow, 1, memory_order_relaxed);
+  uint64_t mx = atomic_load_explicit(&G.wa_max_ns, memory_order_relaxed);
+  while (ns > mx && !atomic_compare_exchange_weak_explicit(&G.wa_max_ns, &mx, ns, memory_order_relaxed, memory_order_relaxed)) {}
   store_status_note_attach(ns, STORE_ATT_OK);
   const uint32_t others = ws == PARK_ATT_ALL ? 0 : (widx < 15 ? ws & ~(1u << widx) : ws);
   if (others) {

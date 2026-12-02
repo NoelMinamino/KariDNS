@@ -643,6 +643,8 @@ static void add_extra(list_t *l) {
   U("store.attach.build_ns_per_zone", x.build_n ? x.build_ns / x.build_n : 0);
   U("store.attach.worker.ok", x.wa_ok);
   U("store.attach.worker.mean_us", x.wa_ok ? x.wa_ns / x.wa_ok / 1000 : 0);
+  U("store.attach.worker.max_us", x.wa_max_ns / 1000);
+  U("store.attach.worker.slow_1ms", x.wa_slow);
   U("store.attach.worker.not_resident", x.wa_cold);
   U("store.attach.worker.over_limit", x.wa_over);
   U("store.attach.worker.claimed", x.wa_claim);

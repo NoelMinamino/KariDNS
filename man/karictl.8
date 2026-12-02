@@ -1418,10 +1418,11 @@ the attaches back)
 record and image read, the checks, the entry made; not the registration), in
 nanoseconds, timed for one attach in eight
 .TP 8
-\fBstore.attach.worker.ok\fR, \fB.mean_us\fR
+\fBstore.attach.worker.ok\fR, \fB.mean_us\fR, \fB.max_us\fR, \fB.slow_1ms\fR
 0.7: zones that a worker attached itself and answered from (MAP mode, the image
-in the page cache; also in \fBstore.attach.count\fR), and the mean time that
-took in microseconds
+in the page cache; also in \fBstore.attach.count\fR), the mean time that took in
+microseconds, the longest, and how many took 1 ms or more (a page that had left
+memory since the residency thread's last look: the worker waited for the disk)
 .TP 8
 \fBstore.attach.worker.not_resident\fR, \fB.over_limit\fR, \fB.claimed\fR, \fB.failed\fR, \fB.declined\fR, \fB.full\fR
 Why a worker did not: the pages of the image were not in the page cache (or COPY
