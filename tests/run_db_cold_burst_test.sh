@@ -261,7 +261,7 @@ for k in 7 8 9 10 11 12 13 14; do            # (eight zones in a row: a page who
 done
 W1=$(sf store.attach.worker.ok); W1=${W1:-0}
 [ "$TBAD" = 0 ] && pass "eight first-touch queries over TCP are answered" || fail "$TBAD of eight first-touch queries over TCP failed"
-if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1; not_resident=$(sf store.attach.worker.not_resident))"; fi
+if [ "$(sf store.mode)" = map ]; then [ "$W1" -gt "$W0" ] && pass "... by the worker that took it (worker attaches $W0 -> $W1)" || fail "the TCP query was not attached by the worker ($W0 -> $W1; not_resident=$(sf store.attach.worker.not_resident) hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) found=$(sf store.cold_page.res_found))"; fi
 stop_srv
 
 # 0.7 fix 8: a first fill with the queries in parallel

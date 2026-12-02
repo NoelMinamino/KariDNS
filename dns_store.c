@@ -1587,7 +1587,7 @@ static bool st_res_sweep_img(unsigned i, st_res_cur_t *c) {
       c->img_seq = seq; c->img_n = ST_MAXSEG + 1; c->img_pass_ms = now - ST_RES_PASS_MS; c->img_pass_pages = 0; c->img_rate = ST_RES_IMG_MIN;
     }
     if (c->img_n > ST_MAXSEG) {                                  /* (a pass ended: the next one starts a second after the last one started, at a budget that ends it in ST_RES_IMG_PASS_MS) */
-      if (now - c->img_pass_ms < ST_RES_PASS_MS) {
+      if (now - c->img_pass_ms < ST_RES_PASS_MS && c->img_pass_pages) {     /* (a pass that found nothing to look at, the segments not open yet: the next one at once, for the seed) */
         rcu_aux_read_unlock();
         pthread_mutex_unlock(&g_res_mu);
         return more;
