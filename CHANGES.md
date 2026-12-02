@@ -300,7 +300,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Installation** (#181): `make install` / `uninstall` (`PREFIX`, `SYSCONFDIR`, `LIBEXECDIR`, `DESTDIR`), manual
   pages (11 pages) generated from the Markdown manuals by `make man`.
 - **dnsqps** (#210, #228, #233, #236): a new multi-platform DNS load generator written from scratch (sendto, mmsg,
-  AF_XDP, netmap; open and closed loop; agent / controller mode); manual `docs/dnsqps.md`.
+  AF_XDP, netmap; open and closed loop; agent / controller mode); manual `docs/dnsqps.md`. The netmap path binds
+  its rings exclusively: a second dnsqps (sender or `--reflect`) on the same ring pair or VALE port is refused with
+  `EBUSY` and a message, instead of sharing the receive ring and reading corrupted answers.
 
 ### Bug fixes
 

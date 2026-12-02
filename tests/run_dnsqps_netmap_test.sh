@@ -68,7 +68,7 @@ COMMON="-s 10.88.0.2 -p 5300 -b 10.88.0.1 --io netmap --iface vale0:c --src-mac 
 run "netmap, --next-hop-mac" 4900 $COMMON --next-hop-mac "$RMAC" -d "$T/q.txt" -N 5000 -T 1
 # the next hop resolved by an ARP request that the reflector answers
 run "netmap, ARP" 19000 $COMMON -d "$T/q.txt" -N 20000 -T 1 -c 2
-grep -q '^\[Status\] netmap vale0:c: tx ring 0-0 of 1 (' "$T/out.err" || { fail "netmap: no status line with the rings"; grep Status "$T/out.err"; }
+grep -q '^\[Status\] netmap vale0:c/x: tx ring 0-0 of 1 (' "$T/out.err" || { fail "netmap: no status line with the rings (bound exclusively: /x)"; grep Status "$T/out.err"; }
 # generated queries, an open loop
 run "netmap generated, open loop" 1900 $COMMON --next-hop-mac "$RMAC" -z "$T/q.txt" --miss 0.2 -Q 2000 -l 1.5 -T 1
 # pre-built frames with a source prefix and a cookie per query: the raw reflector drops a frame whose IPv4 or UDP checksum is wrong, so every answer proves
@@ -82,6 +82,14 @@ out=$("$DQ" -r -s 10.88.0.2 -p 5300 -b 192.0.2.0/24 --io netmap --iface vale0:c 
 out=$("$DQ" -r -s 10.88.0.9 -p 5300 -b 10.88.0.1 --io netmap --iface vale0:c --src-mac "$CMAC" -d "$T/q.txt" -N 5 2>&1 >/dev/null); rc=$?
 # (the switch floods the request, the reflector ignores it: the resolution runs out)
 [ "$rc" -eq 2 ] && echo "$out" | grep -q 'next-hop-mac' || fail "no ARP answer: exit $rc ($out)"
+# the rings are bound exclusively (NR_EXCLUSIVE): a second reflector on the port of the running one, or a sender on it, is refused with EBUSY and says why,
+# instead of sharing the receive ring with it (both read the ring, one releases slots the other still reads: answers corrupted, runs stalled)
+out=$(timeout 10 "$DQ" -r --reflect 10.88.0.2:5300 --io netmap --iface vale0:r --src-mac "$RMAC" 2>&1); rc=$?
+[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && echo "$out" | grep -q "another process has this ring pair" || fail "a second reflector on vale0:r: exit $rc ($out)"
+out=$("$DQ" -r -s 10.88.0.2 -p 5300 -b 10.88.0.1 --io netmap --iface vale0:r --src-mac "$CMAC" --next-hop-mac "$RMAC" -d "$T/q.txt" -N 5 2>&1 >/dev/null); rc=$?
+[ "$rc" -ne 0 ] && echo "$out" | grep -q "another process has this ring pair" || fail "a sender on the reflector's port vale0:r: exit $rc ($out)"
+kill -0 "$REFL" 2>/dev/null || fail "the first reflector died when a second one tried its port"
+run "netmap, after the refused openers: the first reflector still answers" 4900 $COMMON --next-hop-mac "$RMAC" -d "$T/q.txt" -N 5000 -T 1
 # no MAC for a port that is not an interface
 out=$("$DQ" -r -s 10.88.0.2 -p 5300 -b 10.88.0.1 --io netmap --iface vale0:c -d "$T/q.txt" -N 5 2>&1 >/dev/null); rc=$?
 [ "$rc" -eq 2 ] && echo "$out" | grep -q 'src-mac' || fail "no --src-mac for a switch port: exit $rc ($out)"
