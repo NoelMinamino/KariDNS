@@ -31,7 +31,7 @@ KARICHECK="$ROOT_DIR/karicheck"
 
 [ -x "$ROOT_DIR/karidns" ] && [ -x "$ROOT_DIR/karictl" ] && [ -x "$ROOT_DIR/dag" ] && [ -x "$ROOT_DIR/karicheck" ] || {
     echo "=== Building karidns, karictl, dag, and karicheck with make ==="
-    make -C "$ROOT_DIR" karidns karictl dag karicheck
+    kari_make -C "$ROOT_DIR" karidns karictl dag karicheck
 }
 
 FAILED=0

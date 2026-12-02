@@ -2,12 +2,13 @@
 # Test zone parser parenthesis balance and nesting checks via karicheck
 set -e
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$SCRIPT_DIR/.."
 ZONES_DIR="$SCRIPT_DIR/zones"
 
 echo "[*] Building required binary (karicheck)..."
-[ -x "$BIN_DIR/karicheck" ] || make -C "$BIN_DIR" karicheck
+[ -x "$BIN_DIR/karicheck" ] || kari_make -C "$BIN_DIR" karicheck
 
 echo "[+] 1. Testing unclosed parenthesis zone (should fail with Unbalanced parenthesis)..."
 set +e

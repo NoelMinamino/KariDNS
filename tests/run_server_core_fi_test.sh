@@ -26,7 +26,7 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "SKIP: run_server_core_fi_test.sh needs root (privilege drop)"
     exit 0
 fi
-[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || make -C "$ROOT" karidns dag karictl >/dev/null
+[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || kari_make -C "$ROOT" karidns dag karictl >/dev/null
 # The sweep relies on the shim's KARI_FI_LOG / ":child" support; an older
 # kari_fi_preload.c injects nothing this test can observe.
 if ! grep -q "KARI_FI_LOG" "$SHIM_SRC" || ! grep -q "child_only" "$SHIM_SRC"; then

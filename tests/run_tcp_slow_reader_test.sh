@@ -22,8 +22,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl is not installed"; exit 0; }
-[ -x "$ROOT_DIR/karidns" ] || make -C "$ROOT_DIR" karidns
-[ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+[ -x "$ROOT_DIR/karidns" ] || kari_make -C "$ROOT_DIR" karidns
+[ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 KARIDNS=${KARIDNS:-$ROOT_DIR/karidns}
 DAG="$ROOT_DIR/dag"
 

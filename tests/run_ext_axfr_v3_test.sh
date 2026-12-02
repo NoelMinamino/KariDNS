@@ -31,7 +31,7 @@ DAG="${DAG:-$BIN_DIR/dag}"
 PROBE="$SCRIPT_DIR/lib_xfr_ext_probe.pl"
 AXPROBE="$SCRIPT_DIR/lib_axfr_probe.pl"
 
-[ -x "$KARIDNS" ] && [ -x "$KARICHECK" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || (cd "$BASE_DIR" && make karidns karicheck karictl dag) || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICHECK" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || (cd "$BASE_DIR" && kari_make karidns karicheck karictl dag) || exit 1
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl not found"; exit 0; }
 
 TMP_DIR="$(mktemp -d /tmp/karidns_extv3.XXXXXX)"

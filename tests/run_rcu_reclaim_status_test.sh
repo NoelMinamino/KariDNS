@@ -21,15 +21,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl is not installed"; exit 0; }
-[ -x "$ROOT_DIR/karictl" ] || make -C "$ROOT_DIR" karictl
-[ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+[ -x "$ROOT_DIR/karictl" ] || kari_make -C "$ROOT_DIR" karictl
+[ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 # the server: one with the test hook (part 2) when there is one, else ./karidns (part 1 only)
 has_hook() { [ -x "$1" ] && grep -q 'ERROR bad hold' "$1" 2>/dev/null; }
 if [ -z "${KARIDNS:-}" ]; then
     if has_hook "$ROOT_DIR/karidns"; then KARIDNS=$ROOT_DIR/karidns
     elif has_hook "$ROOT_DIR/karidns-evict"; then KARIDNS=$ROOT_DIR/karidns-evict
     else
-        [ -x "$ROOT_DIR/karidns" ] || make -C "$ROOT_DIR" karidns
+        [ -x "$ROOT_DIR/karidns" ] || kari_make -C "$ROOT_DIR" karidns
         KARIDNS=$ROOT_DIR/karidns
     fi
 fi

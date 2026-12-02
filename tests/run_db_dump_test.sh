@@ -9,7 +9,7 @@
 # (and PRESIGNED=1 lets it through), the exit statuses and error messages, and that every example of --help runs.
 #
 # SKIP (exit 0) when the sqlite3 CLI is missing or the loader was built without the SQLite3 driver.
-# A missing binary is built with make (as $SUDO_USER when run by root).
+# A missing binary is built with make (as the owner of the tree when run by root).
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,11 +22,7 @@ fi
 
 build() {
     for t in "$@"; do
-        if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-            su -m "$SUDO_USER" -c "make $t" > "/tmp/run_db_dump_build.$$.log" 2>&1
-        else
-            make "$t" > "/tmp/run_db_dump_build.$$.log" 2>&1
-        fi
+        kari_make "$t" > "/tmp/run_db_dump_build.$$.log" 2>&1
         if [ $? -ne 0 ]; then
             echo "[FAIL] make $t failed:"
             tail -20 "/tmp/run_db_dump_build.$$.log"

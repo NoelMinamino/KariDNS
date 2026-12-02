@@ -74,7 +74,7 @@ while (1) {
 SRV_PID=$!
 trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
-sleep 0.1
+kari_wait_port "$PORT_MALFORMED_TEST" || true
 
 # Test 1: Trailing garbage bytes detection without +besteffort (default settings)
 echo -n "Testing trailing garbage bytes in default mode ... "

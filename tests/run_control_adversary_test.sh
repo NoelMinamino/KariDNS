@@ -13,9 +13,9 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 . "${SCRIPT_DIR}/lib_proc.sh"
 cd "${ROOT_DIR}"
 
-[ -x ./karidns ] || make karidns
-[ -x ./karictl ] || make karictl
-[ -x ./dag ] || make dag
+[ -x ./karidns ] || kari_make karidns
+[ -x ./karictl ] || kari_make karictl
+[ -x ./dag ] || kari_make dag
 
 TMP_DIR="$(mktemp -d /tmp/karidns_ctrl_adv.XXXXXX)"
 chmod 755 "${TMP_DIR}"

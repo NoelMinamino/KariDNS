@@ -40,8 +40,8 @@ for t in dnssec-keygen dnssec-signzone; do
     fi
 done
 
-[ -x "$DAG" ] || make -C "$BASE_DIR" dag >/dev/null || exit 1
-[ -x "$KARIDNS" ] || make -C "$BASE_DIR" karidns-asan >/dev/null || exit 1
+[ -x "$DAG" ] || kari_make -C "$BASE_DIR" dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] || kari_make -C "$BASE_DIR" karidns-asan >/dev/null || exit 1
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/karidns_n3owner.XXXXXX")"
 chmod 755 "$TMP_DIR"

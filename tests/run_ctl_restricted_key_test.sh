@@ -27,7 +27,7 @@ KARIDNS="${KARIDNS:-${ROOT_DIR}/karidns}"
 KARICTL="${KARICTL:-${ROOT_DIR}/karictl}"
 KARICHECK="${KARICHECK:-${ROOT_DIR}/karicheck}"
 DAG="${DAG:-${ROOT_DIR}/dag}"
-[ -x "${KARIDNS}" ] && [ -x "${KARICTL}" ] && [ -x "${KARICHECK}" ] && [ -x "${DAG}" ] || make karidns karictl karicheck dag >/dev/null || exit 1
+[ -x "${KARIDNS}" ] && [ -x "${KARICTL}" ] && [ -x "${KARICHECK}" ] && [ -x "${DAG}" ] || kari_make karidns karictl karicheck dag >/dev/null || exit 1
 command -v openssl >/dev/null 2>&1 || { echo "SKIP: openssl is needed to make the test secrets"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl is needed for the raw control client"; exit 0; }
 perl -MDigest::SHA -MMIME::Base64 -MIO::Socket::UNIX -e 1 2>/dev/null || { echo "SKIP: perl modules Digest::SHA, MIME::Base64, IO::Socket::UNIX are needed"; exit 0; }

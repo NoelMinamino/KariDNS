@@ -30,7 +30,7 @@ FAIL=0
 
 [ -x "$BIN" ] && [ -x "$ROOT/dag" ] || {
     echo "[*] Building targets..."
-    make -C "$ROOT" karidns dag || exit 1
+    kari_make -C "$ROOT" karidns dag || exit 1
 }
 [ -x "$DAG_BIN" ] || { echo "[FAIL] $DAG_BIN not found"; exit 1; }
 

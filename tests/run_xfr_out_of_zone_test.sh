@@ -18,7 +18,7 @@ SPORT=$(kari_port 100 15442)
 echo "=== Out-of-zone data: loader, karicheck, primary -> secondary transfer (R-27) ==="
 
 [ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICHECK" ] || \
-    make -C "$BASE_DIR" karidns dag karicheck >/dev/null || exit 1
+    kari_make -C "$BASE_DIR" karidns dag karicheck >/dev/null || exit 1
 
 TMP_DIR="$(mktemp -d /tmp/karidns_ooz.XXXXXX)"
 chmod 755 "$TMP_DIR"

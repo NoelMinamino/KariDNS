@@ -8,13 +8,13 @@ KARICTL="$DIR/../karictl-asan"
 DAG="$DIR/../dag-asan"
 
 if [ ! -x "$DAG" ]; then
-    make dag-asan
+    kari_make dag-asan
 fi
 if [ ! -x "$BIN" ]; then
-    make asan
+    kari_make asan
 fi
 if [ ! -x "$KARICTL" ]; then
-    make karictl-asan
+    kari_make karictl-asan
 fi
 
 CONF_FILE="$DIR/karidns-test.conf"

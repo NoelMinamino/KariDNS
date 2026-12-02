@@ -8,7 +8,7 @@ restore_zone() { cat tests/zones/example.com.zone.bak > tests/zones/example.com.
 # 1. 本番ビルドでサーバーとdagを構築 (Capsicumを有効にするため)
 [ -f tests/zones/example.com.zone.bak ] && restore_zone 2>/dev/null || true
 rm -rf tests/zones/capsicum_include_test || true
-[ -x karidns ] && [ -x dag ] && [ -x karictl ] || make karidns dag karictl
+[ -x karidns ] && [ -x dag ] && [ -x karictl ] || kari_make karidns dag karictl
 
 # 1.5. テスト用ディレクトリを事前に作成・キャッシュさせるための準備
 mkdir -p tests/zones/capsicum_include_test/dir1

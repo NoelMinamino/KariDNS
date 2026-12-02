@@ -92,17 +92,27 @@ mkdir -p "${LOG_DIR}"
 # fix_tree_owner gives the files the suite writes itself (tests/.test_logs) back to that user, and, as a safety net, whatever else a test left
 # in the tree as root (the output files that tests write to the working directory: karidns.trace, *.log).  The tests themselves restore
 # or remove what they touch (run_capsicum_axfr_test.sh), build through kari_make (tests/lib_proc.sh) or use a directory under TMPDIR.
+# TREE_USER: that user, or (a root shell without sudo: sudo -i, su -) the owner of the Makefile when that is not root; empty when not root or root owns the tree
+TREE_USER=""
+if [ "$(id -u)" = "0" ]; then
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        TREE_USER="${SUDO_USER}"
+    else
+        TREE_USER=$(stat -f %Su "${ROOT_DIR}/Makefile" 2>/dev/null || stat -c %U "${ROOT_DIR}/Makefile" 2>/dev/null || true)
+        [ "${TREE_USER}" = "root" ] && TREE_USER=""
+    fi
+fi
 as_user() {
-    if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-        su -m "${SUDO_USER}" -c "$1"
+    if [ -n "${TREE_USER}" ]; then
+        su -m "${TREE_USER}" -c "$1"
     else
         sh -c "$1"
     fi
 }
 fix_tree_owner() {
-    if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-        _fo_grp=$(id -g "${SUDO_USER}")
-        chown -R "${SUDO_USER}:${_fo_grp}" "${LOG_DIR}" 2>/dev/null || true
+    if [ -n "${TREE_USER}" ]; then
+        _fo_grp=$(id -g "${TREE_USER}")
+        chown -R "${TREE_USER}:${_fo_grp}" "${LOG_DIR}" 2>/dev/null || true
         # $1 = warn: first list every root-owned file (a test that starts creating them must stay visible) into $2, one path per line
         [ "${1:-}" = "start" ] && return 0   # at the start only the log directory (files left by an earlier run are not this run's)
         if [ "${1:-}" = "warn" ]; then
@@ -111,7 +121,7 @@ fix_tree_owner() {
                 echo "${C_YELLOW}WARN: root-owned file left in the tree by a test: ${_fo_f}${C_RESET}"
             done < "$2"
         fi
-        find "${ROOT_DIR}" -xdev -name .git -prune -o -user 0 -exec chown -h "${SUDO_USER}:${_fo_grp}" {} + 2>/dev/null || true
+        find "${ROOT_DIR}" -xdev -name .git -prune -o -user 0 -exec chown -h "${TREE_USER}:${_fo_grp}" {} + 2>/dev/null || true
     fi
 }
 fix_tree_owner start
@@ -1870,7 +1880,7 @@ printf "  Checks counted       : %d (%d \"N checks\" lines in the logs of this r
 printf "  Total Execution Time : %ds (jobs: %d)\n" "${TOTAL_DURATION}" "${JOBS}"
 echo "${C_BOLD}======================================================================${C_RESET}"
 if [ -s "${ROOT_FILES_LIST}" ]; then
-    echo "${C_YELLOW}WARN: $(wc -l < "${ROOT_FILES_LIST}" | tr -d ' ') root-owned file(s) were left in the tree by the tests (chowned back to ${SUDO_USER}; the suite result is not affected):${C_RESET}"
+    echo "${C_YELLOW}WARN: $(wc -l < "${ROOT_FILES_LIST}" | tr -d ' ') root-owned file(s) were left in the tree by the tests (chowned back to ${TREE_USER}; the suite result is not affected):${C_RESET}"
     sed 's/^/  - /' "${ROOT_FILES_LIST}"
 fi
 

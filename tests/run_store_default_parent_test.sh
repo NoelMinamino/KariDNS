@@ -20,7 +20,7 @@ ROOT="$(cd "$DIR/.." && pwd)"
 [ "$(id -u)" = 0 ] || { echo "SKIP: needs root (only a start as root makes /var/db/karidns)"; exit 0; }
 [ -d /var/db ] || { echo "SKIP: no /var/db"; exit 0; }
 if [ -e /var/db/karidns ] || [ -L /var/db/karidns ]; then echo "SKIP: /var/db/karidns exists (not touched)"; exit 0; fi
-[ -x "$ROOT/karidns" ] || make -C "$ROOT" karidns
+[ -x "$ROOT/karidns" ] || kari_make -C "$ROOT" karidns
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/storeparent.XXXXXX")"

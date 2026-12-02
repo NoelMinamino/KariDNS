@@ -38,9 +38,9 @@ for t in dnssec-keygen dnssec-signzone perl; do
     fi
 done
 
-[ -x "$DAG" ] || make -C "$ROOT" dag
-[ -x "$KARICTL" ] || make -C "$ROOT" karictl
-[ -x "$BIN" ] || make -C "$ROOT" karidns-asan
+[ -x "$DAG" ] || kari_make -C "$ROOT" dag
+[ -x "$KARICTL" ] || kari_make -C "$ROOT" karictl
+[ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
 
 PPORT=$(kari_port 0 15511)    # primary
 EPORT=$(kari_port 100 15512)    # secondary "ext"

@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -144,7 +144,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_special_chars_server.pl" "$PORT" &
     SRV_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT" || true
 
     run_expect_ok "Query special characters TXT with +yaml" @127.0.0.1 -p $PORT txt-spec.example.com TXT +yaml
 
@@ -209,7 +209,7 @@ PL_EOF
     MISMATCH_PORT=$(kari_port 300 $((38000 + $$ % 5000)))
     perl "$TMP_DIR/mock_txid_mismatch_server.pl" "$MISMATCH_PORT" &
     SRV_PID=$!
-    sleep 0.3
+    kari_wait_port "$MISMATCH_PORT" || true
 
     run_expect_fail "Discard mismatched TXID packet and timeout safely" @127.0.0.1 -p $MISMATCH_PORT example.com A +timeout=1 +tries=1
 

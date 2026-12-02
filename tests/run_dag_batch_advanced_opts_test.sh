@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 [ -x "$ROOT_DIR/dag" ] || {
     echo "=== Building dag with make ==="
-    make -C "$ROOT_DIR" dag
+    kari_make -C "$ROOT_DIR" dag
 }
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -141,7 +141,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_ns_server.pl" "$PORT" &
 MOCK_PID=$!
-sleep 0.5
+kari_wait_port "$PORT" || true
 
 echo "=== 1. Testing +nssearch In-Bailiwick Glue Utilization ==="
 echo -n "Test: +nssearch +glue resolves SOA using in-bailiwick Glue without system resolver ... "
