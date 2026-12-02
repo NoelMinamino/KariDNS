@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -435,6 +436,7 @@ static pthread_t g_test_hold_th;
 static _Atomic bool g_test_hold_has, g_test_hold_in;
 static _Atomic bool g_test_hold_release;
 static void *test_hold_main(void *arg) {
+  dns_thread_name("kd-testhold");
   (void)arg;
   rec_lock();
   atomic_store(&g_test_hold_in, true);
@@ -1207,6 +1209,7 @@ static void att_plog_locked(zdir_elem_t *el, uint32_t zid, bool put) {
  * they were logged with, and puts it in: a swap of a pointer inside the lock, as the readers' side was and stays (they take no lock, and a reader that has the old table finishes on it).  A table that was made again
  * meanwhile (a growth inside the lock, a shrink), a log that could not be kept, or a store that is stopping makes the prepared one useless: it is dropped. */
 static void *att_prep_thread(void *arg) {
+  dns_thread_name("kd-attprep");
   (void)arg;
   void (*pre)(int) = atomic_load_explicit(&db_store_test_prep_hook, memory_order_acquire);
   if (pre) pre(1);                                                /* (tests: the thread has not entered its read section yet) */
@@ -2107,6 +2110,7 @@ static void bulk_end_check(store_t *st) {
 
 /* the time of the store: group commit and checkpoint, once a second */
 static void *ticker_thread(void *arg) {
+  dns_thread_name("kd-ticker");
   (void)arg;
   rcu_aux_thread_pin();
   _Atomic int64_t warned_ms = 0;
@@ -3159,6 +3163,7 @@ void db_store_hot_start(void) {
       atomic_fetch_sub(&G.hot_live, 1);
       break;
     }
+    dns_thread_set_namef(G.hthr[started], "kd-hot", (unsigned)started);
     started++;
   }
   atomic_store(&G.hot_nthr, (uint32_t)started);
@@ -4893,6 +4898,7 @@ bool db_store_start(const server_config_t *cfg) {
   att_prep_stop(false);
   for (int i = 0; i < n; i++) {
     if (pthread_create(&G.athr[G.nathr], NULL, attach_thread, NULL) != 0) break;
+    dns_thread_set_namef(G.athr[G.nathr], "kd-attach", (unsigned)G.nathr);
     G.nathr++;
   }
   if (G.nathr == 0) {

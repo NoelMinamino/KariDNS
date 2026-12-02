@@ -1,4 +1,5 @@
 #include "dns_dnstap.h"
+#include "dns_thread_name.h"
 #include "dns_server_internal.h"
 #include "dns_log.h"
 #include "dns_said_once.h"
@@ -658,6 +659,7 @@ static int64_t dnstap_now_ms(void) {
 }
 
 void *dnstap_sender_thread_func(void *arg) {
+  dns_thread_name("kd-dnstap");
     (void)arg;
     static uint8_t g_dnstap_scratch_buf[DNSTAP_FRAME_BUF_SIZE]; // 送信スレッドは1本のみなので競合しない
     int64_t next_retry_ms = 0;
