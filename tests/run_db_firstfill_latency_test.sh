@@ -166,10 +166,9 @@ max_counters() {
 #   while it scanned the active queue of a 6 GB runner whose RAM was full (free pages at the free target, swap used before); every fault of the server
 #   (vm_fault -> pmap_enter) waited 51-719 ms.  The sampler therefore also records the memory of the host (active, inactive, wired, the free target) and
 #   the resident size of the server, and the fill prints the host's memory and its largest processes when it starts.
-# Host reclaim (diag_host_reclaim): a lost or late slice is not a failure of the server only when the capture proves that the server waited for the kernel
-#   (a server thread waited at least FFL_RECLAIM_WAIT_MS on a kernel mutex in that slice), that every owner seen running during those waits was the page
-#   daemon, and that the page daemon scanned at least FFL_RECLAIM_PAGES pages around it; the evidence is printed.  Without the capture (no root dtrace) or with any
-#   other owner, a lost slice fails as before.  SERVFAIL and the server's own drops are never excused.
+# Host reclaim (diag_host_reclaim, a diagnosis only: a lost or late query fails whatever its cause): next to the failure, a slice is said to be host page
+#   reclaim when the capture shows that a server thread waited at least FFL_RECLAIM_WAIT_MS on a kernel mutex in that slice, that every owner seen running during
+#   those waits was the page daemon, and that the page daemon scanned at least FFL_RECLAIM_PAGES pages around it; otherwise what is missing is printed.
 # diag_report T...: after a lost slice, what was seen around the slices that ended at T (the samples, the slow probes, the dumps).
 DIAG_DUMPS=${FFL_DIAG_DUMPS:-6}
 DIAG_PIDS=""
@@ -287,6 +286,29 @@ host_mem() {
     echo "  host memory: physmem=$(( $(sysctl -n hw.physmem 2>/dev/null || echo 0) / 1048576 ))M$m swap used=$(swapinfo -k 2>/dev/null | awk 'NR > 1 { u = $3 } END { print int(u / 1024) "M" }')"      # (the last line: the device, or the Total of several)
     echo "  largest processes (RSS KB): $(ps -ax -o rss= -o comm= 2>/dev/null | sort -rn | head -6 | awk '{ printf "%s %s; ", $2, $1 }')"
 }
+# Room for the fill (flake row 103b).  A fill of 200000 zones adds about 1 GB to the host (measured: the server's RSS up to 490 MB, of which 270 MB the mapped
+# store; the store files 275 MB and the database 290 MB in the page cache).  On a host whose RAM is full (the page cache of the tests before: FreeBSD keeps
+# the free pages at v_free_target) the page daemon then reclaims during the fill, and on a CI runner its scan held the server's pmap mutex up to 0.7 s.
+# So before a fill the test asks the kernel for FFL_ROOM_MB above the free target: a process touches that much memory and exits (the page daemon takes it
+# from the page cache, or the swap, now and not during the fill).  A host that cannot give it fails here, with its memory, before any query is sent.
+ROOM_MB=${FFL_ROOM_MB:-1300}
+host_room() {   # host_room LABEL: true when the free pages are ROOM_MB above the free target (made so if needed)
+    pg=$(sysctl -n hw.pagesize 2>/dev/null) || return 0              # (no vm.stats: nothing is checked)
+    fr() { echo $(( ($(sysctl -n vm.stats.vm.v_free_count) - $(sysctl -n vm.stats.vm.v_free_target)) * pg / 1048576 )); }
+    room=$(fr)
+    [ "$room" -ge "$ROOM_MB" ] && { echo "  room for the fill: ${room} MB free above the free target"; return 0; }
+    # (no more than the memory that is not wired, less 512 MB: the room is taken from the page cache and idle processes, never from the kernel)
+    cap=$(( ($(sysctl -n hw.physmem) / 1048576) - $(sysctl -n vm.stats.vm.v_wire_count) * pg / 1048576 - 512 ))
+    want=$(( ROOM_MB + 64 )); [ "$want" -le "$cap" ] || want=$cap      # (all of it: the process takes the free pages first, and what it gives back at its end is what it held)
+    t0=$(now_ms)
+    [ "$want" -gt 0 ] && perl -e '$x = chr(1) x ($ARGV[0] * 1048576); 1' "$want" 2>/dev/null
+    room2=$(fr)
+    echo "  room for the fill: $room MB free above the free target; $want MB asked of the kernel in $(( $(now_ms) - t0 )) ms: $room2 MB"
+    [ "$room2" -ge "$ROOM_MB" ] && return 0
+    fail "$1: host memory below $ROOM_MB MB above the free target before the test ($room2 MB after asking the kernel for $want MB): the fill would run into page reclaim, not run"
+    host_mem
+    return 1
+}
 diag_stop() {
     for p in $DIAG_PIDS; do kill "$p" 2>/dev/null; done
     for p in $DIAG_PIDS; do wait "$p" 2>/dev/null; done
@@ -296,9 +318,10 @@ diag_stop() {
 }
 RECL_WAIT=${FFL_RECLAIM_WAIT_MS:-250}
 RECL_PAGES=${FFL_RECLAIM_PAGES:-20000}
-# diag_host_reclaim T...: true when every slice that ended at T lost its queries to the host's page reclaim (the rule above); prints the evidence or the reason
+# diag_host_reclaim T...: true when every slice that ended at T lost its queries while the host's page daemon held the server (the rule above); prints the
+# evidence or what is missing (a diagnosis only)
 diag_host_reclaim() {
-    if [ ! -s "$T/diag.dt" ]; then echo "  host reclaim: not shown (no dtrace capture: root and dtrace needed)"; return 1; fi
+    if [ ! -s "$T/diag.dt" ]; then echo "  diagnosis: host reclaim not shown (no dtrace capture: root and dtrace needed)"; return 1; fi
     rc=0
     for t in "$@"; do
         lo=$((T0 / 1000 + t - SLICE - 1)); hi=$((T0 / 1000 + t + 1))
@@ -312,9 +335,9 @@ diag_host_reclaim() {
         [ -z "$other" ] || why="${why:+$why; }owners other than the page daemon: $own"
         [ "${pd:-0}" -ge "$RECL_PAGES" ] || why="${why:+$why; }the page daemon scanned ${pd:-0} pages (under $RECL_PAGES)"
         if [ -z "$why" ]; then
-            echo "  host reclaim at t=${t}s: a server thread waited $w ms on a kernel mutex held by the page daemon (samples: ${own% }), which scanned $pd pages then"
+            echo "  diagnosis: host page reclaim at t=${t}s: a server thread waited $w ms on a kernel mutex held by the page daemon (samples: ${own% }), which scanned $pd pages then"
         else
-            echo "  not host reclaim at t=${t}s: $why"
+            echo "  diagnosis: not host page reclaim at t=${t}s: $why"
             rc=1
         fi
     done
@@ -341,6 +364,8 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
     echo "== the first fill, loader-threads $lt${2:+ ($2)}, with queries from the start"
     rm -rf "$T/store" "$T/fill.over"
     conf "$T/db/z.db" "loader-threads $lt; store \"$T/store\"; memory-limit 4g;"
+    host_mem
+    host_room "$lab" || return
     T0=$(now_ms)
     SRV_ENV="${4:-}"
     start_srv
@@ -353,7 +378,6 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
         i=$((i + 1))
     done
     echo "  the first answer $FIRST ms after the start"
-    host_mem
     diag_start
     QPIDS=""
     qloop known "$Q_KNOWN" 1 "$NZ" & QPIDS="$QPIDS $!"
@@ -387,17 +411,12 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
     done
     echo "  queries: $sent sent, $lost lost at 1 s, $late answered after 1 s (unmatched), $sfail SERVFAIL"
     [ "$sent" -gt 0 ] && [ "$bad" = 0 ] && pass "$lab: the loads ran ($sent queries in $(cat "$T/q_known" "$T/q_late" "$T/q_nx" | wc -l | tr -d ' ') slices)" || fail "$lab: $bad slices without a report, $sent queries"
-    RECL=""
+    RECL=""      # (a diagnosis next to the failure: a lost or late query fails whatever its cause)
     if [ "$lost" != 0 ] || [ "$late" != 0 ]; then
-        diag_host_reclaim $(for x in $LOSS_T; do echo "$x"; done | sort -nu) > "$T/reclaim.txt" && RECL=1
-        cat "$T/reclaim.txt"
+        diag_host_reclaim $(for x in $LOSS_T; do echo "$x"; done | sort -nu) && RECL=" (diagnosis: host page reclaim, above)"
     fi
-    if [ -n "$RECL" ]; then
-        pass "$lab: $lost queries lost and $late answered after 1 s, all while the host's page daemon held the server's pmap mutex (host memory reclaim, shown above; not a stall of the server)"
-    else
-        [ "$lost" = 0 ] && pass "$lab: no query lost at 1 s" || fail "$lab: $lost queries lost at 1 s"
-        [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || fail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)"
-    fi
+    [ "$lost" = 0 ] && pass "$lab: no query lost at 1 s" || fail "$lab: $lost queries lost at 1 s$RECL"
+    [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || fail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)$RECL"
     [ "$sfail" = 0 ] && pass "$lab: no SERVFAIL" || fail "$lab: $sfail SERVFAIL"
     DROPS=$($KA store -k 2>/dev/null | grep -E '^store\.(park|lookup)\.drop\.' | tr '\n' ' ')
     NZD=$(echo "$DROPS" | tr ' ' '\n' | grep -v '=0$' | grep -c .)

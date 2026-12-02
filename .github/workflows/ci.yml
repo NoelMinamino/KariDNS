@@ -587,6 +587,8 @@ jobs:
             grep -h -E '^=== run_(dag|karidns_zone)_idn_test:|a wrong password: exit 4|BIND differential tests matched|equal to BIND named for|karicheck ZONEMD vs ldns: all checks passed' tests/.test_logs/test_*.log || true
             # a query to a test's server that got no answer on a try, in a test that passed (tests/lib_proc.sh kari_noanswer_diag: CI flake rows 9, 90)
             grep -h -E -A70 '^ *(\(note: [0-9]+ of the tries|\[no answer diag\])' tests/.test_logs/test_*.log | grep -v '^ *\[ OK \]' | head -400 || true
+            # the memory of the runner before each first fill of run_db_firstfill_latency_test and the room made for it (CI flake row 103b)
+            grep -h -E '^ *(== the first fill|host memory:|largest processes|room for the fill)' tests/.test_logs/test_*.log || true
             echo "::endgroup::"
 
             echo "::group::📦 [Result] the profile data and the status of this part"
