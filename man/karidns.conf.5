@@ -5333,11 +5333,8 @@ off. \fBkarictl store\fR shows \fBstore.hot.*\fR (\fBstore.hot.threads\fR, and
 not in memory used to wait for a store thread (the worker parks it, asks through
 a ring, a store thread reads the image, makes the entry, takes the registry's
 lock and wakes the worker). In MAP mode a worker that finds that the pages of
-the zone's record are in the page cache (\fBmincore()\fR on the record's range;
-the segments are mapped with \fBMAP_PREFAULT_READ\fR at the start, which maps
-the pages that are in the cache then, because \fBmincore()\fR only sees the
-pages that the process has mapped) now attaches the zone itself, inside the read
-section it is in, and answers at once (about 10 to 20 microseconds;
+the zone's record are in the page cache now attaches the zone itself, inside the
+read section it is in, and answers at once (about 10 to 20 microseconds;
 \fBstore.attach.worker.*\fR). It takes no lock of the registry: it publishes the
 zone for the lookup in a small table with a compare-and-swap and a store thread
 registers it a moment later (a delete or a new version that comes in between is
@@ -5358,7 +5355,25 @@ worker reads it from the disk, once, as it does when a lookup touches a page of
 the name index or the zone table that was evicted (the record is about a
 kilobyte, one or two pages: MAP mode has this risk on every lookup already, and
 COPY mode does not use the attach on the worker for that
-reason). \fBstore.attach.worker.not_resident\fR counts the checks that said no.
+reason). \fBstore.attach.worker.not_resident\fR counts the checks that said
+no. \fBHow the worker knows the pages are there (0.7):\fR the segments have a
+residency bit for each 4 KiB page, which the worker reads without a system call
+(a worker never calls \fBmincore(2)\fR: under page reclaim it waits for the
+kernel's page-table lock). One residency thread asks the kernel
+(\fBmincore()\fR, which only sees the pages the process has mapped; the segments
+are mapped with \fBMAP_PREFAULT_READ\fR at the start, which maps the pages that
+are in the cache then) about the used pages of every segment once after the
+start, and then again, in the background, about the pages it knows resident (at
+least 65,536 pages a second, more to end a pass in about 4 s, at most about a
+million); the store threads set the bits of the records they read, and a page
+the worker found without a bit is asked about and set within 100 ms. A bit has
+no age: a zone that leaves memory under \fBmemory\-limit\fR and is asked again
+is attached again by the worker as long as its pages stay mapped (before, the
+knowledge of a page lasted a second, and on a small host whose
+\fBmemory\-limit\fR holds a quarter of the zones about a quarter of the queries
+parked). The page left between the residency thread's last look and the touch is
+the case above (\fBstore.cold_page.res_gone\fR counts the bits a look found
+standing for a page that had left).
 .PP
 \fBThe first fill and the queries (0.7).\fR A first start (an empty store) or a
 store whose pages are not in the page cache is served while it is built: the

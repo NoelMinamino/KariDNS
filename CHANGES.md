@@ -524,6 +524,14 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
   load of new names): images aligned to the record read 1.00 records per attach instead of 1.61 and the store
   attaches 26-27k zones/s instead of 20.6-21.9k (25k qps answered without loss, about 16k before); the eviction
   rounds no longer hold the registry lock for up to 2048 detaches: at 14k qps the client p99 29-46 ms to 7 ms.
+- **Stored zones that leave memory are attached again by the worker** (#PRNUM; MAP mode). The worker's check that a
+  zone's image is in the page cache now reads a residency bit per page of the segments that has no age (seeded and
+  swept by the residency thread, set by the store threads' reads); before, the knowledge of an image page lasted a
+  second, so under `memory-limit` evictions a zone asked again later parked although its pages were mapped. 100k
+  zones, `memory-limit 80m` (a quarter of the zones fit), 50k qps uniform on a 6-vCPU VM: parked 8,122 to 8 a
+  second, answered 27k to 46.6k a second, p99 0.87 s to 0.15 s; a burst of first queries after a restart parks
+  3.3 % instead of about 25 %. New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`;
+  `.res_stale` is gone.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).

@@ -1478,15 +1478,22 @@ made, and the time of the last one and of the longest (microseconds: one
 \fBmincore(2)\fR pass over the whole index, made by the thread that publishes it
 or opens the store, never a worker)
 .TP 8
-\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_entries\fR
-0.7: the table of image pages the worker's attach reads instead of calling
-\fBmincore(2)\fR: looks that found a page seen resident in the last 0.5 to 1 s,
-an entry too old, no entry (both of the last leave the zone to the store
-threads' attach and ask about the page); asks put on the residency thread's
-ring, asks dropped because the ring (4,096) was full; entries the residency
-thread wrote for an ask; entries found gone while trusted; entries the store
-threads wrote for the images they read; the size of the table (RAM / 64 KiB
-entries of 8 bytes, 16,384 to 4M)
+\fBstore.cold_page.res_hit\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_found\fR, \fB.res_entries\fR, \fB.res_cpu_us\fR
+0.7: the residency bitmaps of the segments (one bit a 4 KiB page of the stored
+images) that the worker's attach reads instead of calling \fBmincore(2)\fR:
+looks at a page whose bit was set, and clear (the zone is left to the store
+threads' attach and the page asked about); asks put on the residency thread's
+ring, asks dropped because the ring (4,096) was full; bits the residency thread
+set for an ask (a page that was mapped though its bit was clear); bits cleared
+because a look found the page gone (it had left memory while its bit said
+resident: a worker may have waited for the disk on it once); bits the store
+threads set for the images they read; the pages the residency thread's sweep
+looked at (the pages with a bit set, and once the used part of each segment: at
+least 65,536 a second, more to end a pass in about 4 s, at most 1,048,576 a
+second; a pass at most once a second), the bits it set; the pages the bitmaps
+cover; the CPU time of the residency thread in microseconds (index and images,
+sweeps and asks). A bit has no age: it stays set until a look finds the page
+gone
 .TP 8
 \fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
 0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,

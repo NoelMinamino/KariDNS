@@ -5732,6 +5732,144 @@ static bool resident_touched(store_t *s, uint32_t zid) {
   return ok;
 }
 
+/* 0.7 fix B: the image pages have a bitmap a segment; a bit has no age (before fix B an entry was trusted for 0.5 to 1 s, and a zone attached again later parked though its page was mapped).
+ * The bit is set by an ask's answer, a store thread's read in its record mode, the residency thread's first look at the used part of a segment (the seed); only a look that finds the page gone
+ * clears it.  The worker's look calls no mincore(). */
+static void img_page_of(store_t *s, uint32_t zid, uint32_t *sn, uint64_t *page, uint64_t *last) {
+  store_zone_t z;
+  store_read_lock();
+  CHECK_EQ(store_zone_get(s, zid, &z), 0);
+  store_read_unlock();
+  const uint64_t off = (z.loc & ((1ull << 36) - 1)) * 64;
+  *sn = (uint32_t)(z.loc >> 36);
+  *page = off >> 12;
+  *last = (off + 64u + z.klen + z.img_len) >> 12;                       /* (a bound: the record's header and key are small) */
+}
+static void img_read(store_t *s, uint32_t zid) {                         /* (a reader that is not in the record mode: the pages are mapped, no bit is set) */
+  store_img_t im;
+  store_read_lock();
+  if (store_image_read(s, zid, &im) == 0) store_img_release(s, &im);
+  store_read_unlock();
+}
+static void img_bits(store_t *s, uint32_t zid, int set) {
+  uint32_t sn;
+  uint64_t p, last;
+  img_page_of(s, zid, &sn, &p, &last);
+  for (; p <= last; p++) (void)store_test_seg_bit(s, sn, p, set);
+}
+static void test_image_residency_bits(void) {
+  printf("[image residency bitmaps (fix B)]\n");
+  tdir_t d;
+  tdir_new(&d, "imgres");
+  store_opts_t o;
+  small_opts(&o);
+  o.scrub_interval_s = UINT32_MAX;
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { tdir_free(&d); return; }
+  store_view_add(s, "default");
+  uint32_t zid[16];
+  for (uint32_t i = 0; i < 16; i++) CHECK_EQ(put_i(s, 0, i, 1, &zid[i]), 0);
+  atomic_store(&store_test_res_hold, true);
+  usleep(40000);                                                         /* (the thread finishes a slice it may be in) */
+  store_residency_counts_t r0, r1;
+  uint64_t m0, c0, n0, m1, c1, n1;
+  /* a clear bit: not resident, counted, asked about; no mincore() on the asking thread */
+  img_bits(s, zid[1], 0);
+  store_residency_counts(&r0);
+  store_nofault_counts(&m0, &c0, &n0);
+  CHECK(!resident_of(s, zid[1]));
+  store_residency_counts(&r1);
+  store_nofault_counts(&m1, &c1, &n1);
+  CHECK_EQ(m1, m0);
+  CHECK(r1.miss > r0.miss);
+  CHECK(r1.asked > r0.asked);
+  CHECK(r1.entries >= 256u);                                              /* (a segment of 1 MiB: 256 pages) */
+  /* the page mapped by a read that notes nothing (another thread, fault-around): the ask's answer sets the bit (res_refreshed) */
+  bool set = false;
+  for (int t = 0; t < 50 && !set; t++) {
+    img_read(s, zid[1]);
+    store_residency_counts(&r0);
+    (void)resident_of(s, zid[1]);
+    (void)store_residency_drain();
+    store_residency_counts(&r1);
+    set = resident_of(s, zid[1]) && r1.refreshed > r0.refreshed;
+    if (!set) usleep(2000);
+  }
+  CHECK(set);
+  /* no age: the bit still says resident a second and a half later, with no look in between and no ask */
+  usleep(1500000);
+  store_residency_counts(&r0);
+  store_nofault_counts(&m0, &c0, &n0);
+  CHECK(resident_of(s, zid[1]));
+  store_residency_counts(&r1);
+  store_nofault_counts(&m1, &c1, &n1);
+  CHECK_EQ(r1.asked, r0.asked);
+  CHECK(r1.hit > r0.hit);
+  CHECK_EQ(m1, m0);
+  /* a store thread's read in its record mode sets the bits of what it read (res_recorded), with no ask */
+  img_bits(s, zid[2], 0);
+  store_residency_counts(&r0);
+  CHECK(!store_reader_record(true));
+  img_read(s, zid[2]);
+  CHECK(store_reader_record(false));
+  store_residency_counts(&r1);
+  CHECK(r1.recorded > r0.recorded);
+  CHECK(resident_of(s, zid[2]));
+  /* asks of a slot with no store, of segment 0, of a page past a bitmap: nothing is looked at, nothing breaks */
+  store_test_residency_ask((uintptr_t)7 << 61 | (uintptr_t)1 << 50);
+  store_test_residency_ask((uintptr_t)0 << 61 | (uintptr_t)0 << 50 | 3u);
+  store_test_residency_ask((uintptr_t)0 << 61 | (uintptr_t)1 << 50 | ((uintptr_t)1 << 40));
+  (void)store_residency_drain();
+  /* the sweep: a bit set for a page that is not mapped (a page of the segment past its records that the kernel calls not resident) is cleared and counted gone; the bits of the mapped pages stay */
+  uint32_t sn;
+  uint64_t p, last, hole = 0;
+  img_page_of(s, zid[3], &sn, &p, &last);
+  for (uint64_t q = 255; q > last + 1 && !hole; q--)
+    if (store_test_seg_bit(s, sn, q, 2) == 0) hole = q;
+  store_residency_counts(&r0);
+  atomic_store(&store_test_res_hold, false);
+  if (hole) {
+    CHECK_EQ(store_test_seg_bit(s, sn, hole, 1), 0);
+    bool cleared = false;
+    for (int k = 0; k < 400 && !cleared; k++) {
+      usleep(10000);
+      cleared = store_test_seg_bit(s, sn, hole, -1) == 0;
+    }
+    CHECK(cleared);
+    store_residency_counts(&r1);
+    CHECK(r1.gone > r0.gone);
+  } else {
+    printf("  (every page of the segment is mapped here: the clearing of a bit is not checked)\n");
+    usleep(1500000);
+    store_residency_counts(&r1);
+  }
+  CHECK(r1.swept > r0.swept);
+  /* the seed and the sweep find a mapped page whose bit is clear with nobody asking (the first look at the used part of a segment after the open) */
+  atomic_store(&store_test_res_hold, true);
+  CHECK_EQ(store_close(s), 0);
+  o.create = false;
+  s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s) {
+    store_open_segments(s);
+    img_read(s, zid[4]);                                                 /* (mapped, no bit: the seed has not looked yet) */
+    store_residency_counts(&r0);
+    atomic_store(&store_test_res_hold, false);
+    bool found = false;
+    for (int k = 0; k < 300 && !found; k++) {
+      usleep(10000);
+      store_residency_counts(&r1);
+      found = r1.found > r0.found;
+    }
+    CHECK(found);
+    CHECK(resident_of(s, zid[4]) || r1.gone > r0.gone);                  /* (set by the seed, unless the page cache let it go meanwhile) */
+    CHECK_EQ(store_close(s), 0);
+  }
+  atomic_store(&store_test_res_hold, false);
+  tdir_free(&d);
+}
+
 static void test_resident(int mode) {
   printf("[store_image_resident: %s mode]\n", mode == STORE_MODE_MAP ? "map" : "copy");
   tdir_t d;
@@ -10824,7 +10962,7 @@ int main(void) {
   if (WANT("errring")) { test_err_ring(); test_err_index(); }
   if (WANT("badimg")) test_bad_image_hook();
   if (WANT("raclose")) test_readahead_close();
-  if (WANT("resident")) { test_resident(STORE_MODE_MAP); test_resident(STORE_MODE_COPY); test_hot_list(); }
+  if (WANT("resident")) { test_resident(STORE_MODE_MAP); test_resident(STORE_MODE_COPY); test_image_residency_bits(); test_hot_list(); }
   if (WANT("rbuf")) test_rbuf();
   if (WANT("align")) test_align();
   if (WANT("smallfs") && getenv("KARIDNS_STORE_SMALLFS")) test_smallfs(getenv("KARIDNS_STORE_SMALLFS"));

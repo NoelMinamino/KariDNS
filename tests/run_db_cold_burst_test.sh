@@ -12,6 +12,8 @@
 #     they attach nothing (the store threads do);
 #   - 0.7 fix 8: a first fill (an empty store) with the burst in parallel, `warm-before-serve` holding the queries until the first pass has listed the zones: every query is answered (0 SERVFAIL, 0
 #     lost, 0 REFUSED) while the store is filled, and the store ends up with every zone; and a restart with hot.list attaches the zones of the last stop in the background (`store.hot.*`).
+#   - 0.7 fix B: the steady state under memory-limit evictions (uniform queries with dnsqps, a limit that holds about a quarter of the zones): few queries park, because the image pages of
+#     the store have residency bits with no age (MAP mode; SKIP without ./dnsqps).
 # Needs root (the loader runs as nobody), sqlite3, perl, the binaries.  SKIP without them.  COLD_ZONES=20000 makes a quick run (still more queries than the rings hold).
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -151,14 +153,15 @@ burst() {   # burst LABEL "database statements"
     echo "  attach: count=$(sf store.attach.count) p50=$(sf store.attach.p50_us) us p99=$(sf store.attach.p99_us) us; cold: attach=$(sf store.cold.attach) fetch=$(sf store.cold.fetch) timeout=$(sf store.cold.timeout) p50=$(sf store.cold.p50_us) us p99=$(sf store.cold.p99_us) us"
     WOK=$(sf store.attach.worker.ok); WOK=${WOK:-0}
     echo "  worker attach: ok=$WOK mean=$(sf store.attach.worker.mean_us) us not_resident=$(sf store.attach.worker.not_resident) claimed=$(sf store.attach.worker.claimed) failed=$(sf store.attach.worker.failed) declined=$(sf store.attach.worker.declined) full=$(sf store.attach.worker.full) registered=$(sf store.attach.worker.registered) dropped=$(sf store.attach.worker.dropped); parked: $($KA dbstatus | grep '^queries:')"
-    echo "  residency table: hit=$(sf store.cold_page.res_hit) stale=$(sf store.cold_page.res_stale) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) entries=$(sf store.cold_page.res_entries)"
+    echo "  residency bitmaps: hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) dropped=$(sf store.cold_page.res_dropped) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) swept=$(sf store.cold_page.res_swept) found=$(sf store.cold_page.res_found) gone=$(sf store.cold_page.res_gone) entries=$(sf store.cold_page.res_entries)"
     MODE=$(sf store.mode)
     PARKED=$($KA dbstatus 2>/dev/null | sed -n 's/^queries: .* parked=\([0-9]*\) .*/\1/p' | head -1); PARKED=${PARKED:-0}
     if [ "$MODE" = map ]; then
         [ "$WOK" -ge $((NZ / 2)) ] && pass "$label: the workers attached $WOK of the $NZ zones themselves (MAP mode, the images are in the page cache)" || fail "$label: only $WOK zones were attached by the workers (not_resident=$(sf store.attach.worker.not_resident))"
-        # Since flake 103 a worker asks the kernel nothing (no mincore()): the residency table knows an image page only after a store thread has read it (or the residency thread has looked at it, on
-        # its next tick), so the FIRST query that touches an image page of a restarted server goes to a store thread; the other zones of that page (about four of a 4 KiB page here) are attached by the
-        # workers.  The floor of parked queries is the number of image pages (segments.used_bytes / page size), not zero.  The bound has room for the records that straddle a page.
+        # Since flake 103 a worker asks the kernel nothing (no mincore()): it reads the residency bit of each image page.  Since fix B the residency thread seeds the bits after the start (the
+        # pages MAP_PREFAULT_READ mapped, those in the page cache), so most of the burst is attached by the workers; a page whose bit is not set yet sends its FIRST query to a store thread, and the
+        # other zones of that page (about four of a 4 KiB page here) are attached by the workers.  The bound (one park per image page, segments.used_bytes / page size) holds either way; it has room
+        # for the records that straddle a page.
         PAGES=$(( $(sf store.segments.used_bytes) / $(getconf PAGESIZE) ))
         echo "  image pages: $PAGES (segments.used_bytes $(sf store.segments.used_bytes))"
         [ "$PARKED" -le $((PAGES + PAGES / 5 + NZ / 100)) ] && pass "$label: $PARKED queries parked (the first touch of each of the $PAGES image pages; the rest was attached by the workers)" || fail "$label: $PARKED of $NZ queries parked (the $PAGES image pages hold fewer first touches)"
@@ -176,6 +179,45 @@ burst() {   # burst LABEL "database statements"
 # and the workers have nothing to attach; the bursts here are of the attach itself: the workers in MAP mode, the store threads in COPY mode.  The list has its own part below.)
 burst "with memory-limit" "memory-limit 4g; store-hot-list no;"
 burst "without memory-limit" "store-hot-list no;"
+
+# 0.7 fix B: the steady state under memory-limit evictions, the normal state of a small host (the default memory-limit with a store is (RAM - 256M) / 2).  Uniform queries over every zone at
+# STEADY_QPS for STEADY_S seconds with a memory-limit that holds about a quarter of the zones: zones leave memory and are attached again all the time.  In MAP mode a zone whose image pages are
+# mapped is attached again by the worker that has its query; before fix B the image pages were trusted for a second after their last look, and a zone asked again later parked although its pages
+# were mapped (a quarter of the queries at 100k zones, 80m, 50k qps).  Checked over the second half of the run: evictions happened, and at most STEADY_PARK_PERMIL of the queries parked.
+STEADY_QPS=${COLD_STEADY_QPS:-20000}
+STEADY_S=${COLD_STEADY_S:-30}
+STEADY_LIMIT=${COLD_STEADY_LIMIT:-$((NZ * 8 / 10000))m}
+STEADY_PARK_PERMIL=${COLD_STEADY_PARK_PERMIL:-50}
+dbv() { $KA dbstatus 2>/dev/null | sed -n "s/^$1 .* $2=\([0-9]*\).*/\1/p" | head -1; }          # dbv LINE-PREFIX FIELD: a number of a line of dbstatus
+udpq() { $KA stats 2>/dev/null | sed -n 's/^karidns_queries_total{proto="udp"} //p' | head -1; }
+steady() {
+    echo "== the steady state under memory-limit $STEADY_LIMIT: $STEADY_QPS queries a second over the $NZ zones for $STEADY_S s"
+    if [ ! -x ./dnsqps ]; then echo "  (SKIP: ./dnsqps is not built)"; return; fi
+    conf "memory-limit $STEADY_LIMIT; store-hot-list no;"
+    start_srv
+    if [ "$(sf store.mode)" != map ]; then echo "  (SKIP: $(sf store.mode) mode: the workers attach nothing, the store threads do)"; stop_srv; return; fi
+    i=1; while [ $i -le "$NZ" ]; do echo "www.z$i.test"; i=$((i + 1)); done > "$T/names.txt"
+    ./dnsqps -s 127.0.0.1 -p "$PA" -z "$T/names.txt" --zipf 0 -Q "$STEADY_QPS" -l "$STEADY_S" -T 1 --json > "$T/steady.json" 2> "$T/steady.err" &
+    QP=$!
+    sleep $((STEADY_S / 2))
+    P0=$(dbv queries: parked); Q0=$(udpq); E0=$(dbv cache: evictions); W0=$(sf store.attach.worker.ok); G0=$(sf store.cold_page.res_gone)
+    sleep $((STEADY_S / 2 - 2))
+    P1=$(dbv queries: parked); Q1=$(udpq); E1=$(dbv cache: evictions); W1=$(sf store.attach.worker.ok); G1=$(sf store.cold_page.res_gone)
+    wait $QP
+    echo "  dnsqps: $(sed -n 's/.*"sent":\([0-9]*\),"completed":\([0-9]*\),"lost":\([0-9]*\).*/sent=\1 completed=\2 lost=\3/p' "$T/steady.json")$(sed -n 's/.*"p99":\([0-9.]*\),"p999":\([0-9.]*\),"max":\([0-9.]*\).*/ p99=\1 s p99.9=\2 s max=\3 s/p' "$T/steady.json")"
+    echo "  second half: queries $((${Q1:-0} - ${Q0:-0})), parked $((${P1:-0} - ${P0:-0})), evictions $((${E1:-0} - ${E0:-0})), worker attaches $((${W1:-0} - ${W0:-0})), image bits found gone $((${G1:-0} - ${G0:-0}))"
+    echo "  residency: hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) asked=$(sf store.cold_page.res_asked) refreshed=$(sf store.cold_page.res_refreshed) recorded=$(sf store.cold_page.res_recorded) swept=$(sf store.cold_page.res_swept) found=$(sf store.cold_page.res_found) gone=$(sf store.cold_page.res_gone) cpu_us=$(sf store.cold_page.res_cpu_us)"
+    DQ=$((${Q1:-0} - ${Q0:-0})); DP=$((${P1:-0} - ${P0:-0}))
+    [ $((${E1:-0} - ${E0:-0})) -gt 0 ] && pass "steady state: zones left memory ($((${E1:-0} - ${E0:-0})) evictions in the second half)" || fail "steady state: no eviction (memory-limit $STEADY_LIMIT holds every zone: the check says nothing)"
+    [ "$DQ" -gt 0 ] && [ $((DP * 1000)) -le $((DQ * STEADY_PARK_PERMIL)) ] && pass "steady state: $DP of $DQ queries parked (at most $STEADY_PARK_PERMIL per mille: the zones whose pages are mapped were attached again by the workers)" || fail "steady state: $DP of $DQ queries parked (more than $STEADY_PARK_PERMIL per mille)"
+    SR0=$(server_refusals)
+    case "$SR0" in
+    "park_full=0 park_timeout=0 queue_full=0 queue_dropped=0 table_full=0") pass "steady state: the server refused no stored zone on its own account" ;;
+    *) fail "steady state: the server answered SERVFAIL for stored zones itself: $SR0" ;;
+    esac
+    stop_srv
+}
+steady
 
 # 0.7 M4: a run that leaves hot.list: the zones that are in memory at a clean stop are written to it (the two bursts above were with store-hot-list no: they wrote none)
 echo "== a run that leaves hot.list"
