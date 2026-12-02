@@ -631,8 +631,27 @@ replies after it in that datagram are lost and their number is not known). A
 datagram, not a reply, so not in \fBipc.dropped.total\fR. It stays 0 unless the
 Backend sends something broken
 .TP 8
+\fBipc.worker.admit.paused\fR, \fBipc.worker.admit.paused_ms\fR
+reply admission (0.7): the times a worker stopped reading queries, and the
+milliseconds it did not read, because the oldest reply in its queue to the
+router had waited 200 ms or more (a router starved of CPU, for example on a
+small VM under host CPU steal). The queries then wait in the kernel's socket
+buffer, which drops what does not fit; no reply that was made is dropped. The
+worker looks again every millisecond and reads on when the oldest reply waits
+less than 200 ms. Not a loss, not in \fBipc.dropped.total\fR; 0 on a server
+whose routers keep up
+.TP 8
+\fBipc.worker.admit.dropped_stale\fR
+reply admission (0.7): queries that waited 500 ms or more in a socket (or a
+router's queue) that the worker had stopped reading: when it reads again it
+reads them without an answer, as one that late would reach its client after the
+client's time-out (and keep the queue of replies full). Only after a pause of
+the admission, never on a server whose routers keep up. A loss, in
 \fBipc.dropped.total\fR
-the sum of all of them but \fBspilled\fR, \fBcut\fR and the two \fBretried\fR
+.TP 8
+\fBipc.dropped.total\fR
+the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
+\fBadmit.paused\fR / \fBadmit.paused_ms\fR
 .PP
 After the totals come the queries that each Frontend router read from its UDP
 sockets and handed to the workers, as lines \fBipcrouter.<n>.queries=<number>\fR

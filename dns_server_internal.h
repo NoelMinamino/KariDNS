@@ -334,6 +334,18 @@ struct worker_ctx {
 /* D1a milestone 2: what one pass over a batch of UDP requests needs besides the request (udp_one() in dns_server_core.c): the worker's state, and
  * how a request that was parked comes back (the park table is dns_park.h's) */
 struct park_table;
+/* 0.7 reply admission (dns_server_core.c reply_admit()): one source of queries of a worker (its UDP socket of a listen address, or the queue of a router) */
+typedef struct {
+  uint32_t drained_ms;               /* when the worker last read it empty (0: not yet) */
+  bool waiting;                      /* not read to the end because the replies waited for the router: read again when they no longer wait */
+  bool paused;                       /* left unread by the admission since it was last read empty (only then are its queries looked at for their age) */
+} admit_src_t;
+/* 0.7 reply admission: a thread's side of one queue to a router (its sends on descriptor fd1 - 1): last_ms, its last send; first_ms, its first send
+ * since it last saw the router take everything (0: none); closed_ms, when the admission closed (0: open) */
+typedef struct {
+  int fd1;
+  uint32_t last_ms, first_ms, closed_ms;
+} reply_age_t;
 typedef struct {
   worker_ctx_t *ctx;
   udp_batch_ctx_t *batch;
@@ -353,6 +365,11 @@ typedef struct {
   uint8_t expired;                   /* 0.7: the time of the request was up (1: it waited for a zone, 2: for the lookup of its name): looked at again, it is answered if the zone is there, and dropped and counted if it is not */
   bool lookup_failed;                /* ... and it was the lookup of the name that failed: the zone is not known, the answer is built for a name with no zone (0.7, udp_one()) */
   int park_drop;                     /* udp_park() could not park the request because of overload: the PARK_CNT_* (plus one) to count, and the request is dropped (0.7) */
+  /* 0.7 reply admission: the sources this worker reads (udp-receive backend: its sockets; frontend: the routers' queues), and how many wait */
+  admit_src_t adm_udp[MAX_BIND_ADDRS];
+  admit_src_t adm_ipc[KARIDNS_ROUTER_THREADS_MAX];
+  int adm_nwait;
+  uint32_t adm_now;                  /* the time of the last admission check (ms, reply_admit()) */
 } udp_pass_t;
 
 extern _Atomic(worker_ctx_t *) g_worker_ctxs;
@@ -2024,6 +2041,9 @@ typedef enum {
   IPCD_RREP_CUT,        /* router (B3 phase 3): datagrams of a worker whose frames it stopped reading at a bad frame that was not the first (the bad frame is counted by RREP_SHORT / RREP_BADLEN; the replies behind it are lost, their number unknown: not in ipc.dropped.total) */
   IPCD_RCLI_RETRIED,    /* router (B3 phase 3): replies the client socket refused for a moment (ENOBUFS / EAGAIN) and took when sent again (router_send_clients()): not a loss, not in ipc.dropped.total */
   IPCD_WREP_RETRIED,    /* worker (0.7): replies the queue to the router refused for a moment (full) and took when sent again after a wait (ipc_reply_flush()): not a loss, not in ipc.dropped.total */
+  IPCD_WADMIT_PAUSED,   /* worker (0.7, reply admission): the times a worker stopped reading queries because its replies waited REPLY_ADMIT_MS (200) or more for the router (reply_admit()): not a loss */
+  IPCD_WADMIT_PAUSED_MS,/* worker (0.7, reply admission): the milliseconds it did not read (summed over the workers): not a loss */
+  IPCD_WADMIT_STALE,    /* worker (0.7, reply admission): queries read and not answered because they waited QUERY_ADMIT_MS (500) or more in the socket while it was not read (admit_stale_drop()) */
   IPCD_COUNT
 } ipcd_t;
 typedef struct {
@@ -2038,6 +2058,7 @@ void ipcd_wrecv_add(int worker, uint64_t n);   /* udp-receive backend: the queri
 uint64_t ipcd_wrecv(int worker);
 uint64_t ipcd_total(ipcd_t c);
 size_t ipcd_format(char *buf, size_t cap);
+bool ipcd_is_loss(ipcd_t c);   /* a counter that ipc.dropped.total adds up */
 enum { SOCKBUF_IPC = 0, SOCKBUF_UDP = 1 };   /* sockbuf_note(): the queues between the routers and the workers, the UDP sockets of the routers */
 /* dns_server_core.c log_rl_ok(): a log line about what comes at the rate of the packets, at most one a second per thread */
 typedef struct { time_t last; unsigned long held; } log_rl_t;
@@ -2093,6 +2114,12 @@ int ipc_reply_flush(int fd, struct iovec *iov, int n);
 extern long g_ipc_reply_budget_us;
 extern ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int);
 extern size_t g_ipc_pack_max;
+extern bool g_reply_admit;
+uint32_t admit_now_ms(void);
+uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now);
+void reply_seen_publish(int f, int w, uint32_t sent_ms);
+bool reply_admit(udp_pass_t *pass, int fd, int f);
+bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
 bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);
 size_t auxlog_rec_cap(void);
 int router_send_clients(int fd, struct mmsghdr *msgs, int n, bool *stuck);
