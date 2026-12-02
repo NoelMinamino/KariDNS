@@ -56,8 +56,9 @@ cp -R webadmin/bin webadmin/lib webadmin/ui webadmin/package.json webadmin/packa
 cp -R node/lib node/package.json "$S/node/"
 COMPS=""
 SERVER_BINS="karidns karictl karicheck karidns-tapstat"
+DAG_BINS="dag dnsqps"
 have() { for b in "$@"; do [ -x "$b" ] || return 1; done; }
-if have $SERVER_BINS dag; then COMPS="server dag"; cp -p $SERVER_BINS dag "$S/"; elif have dag; then COMPS="dag"; cp -p dag "$S/"; fi
+if have $SERVER_BINS $DAG_BINS; then COMPS="server dag"; cp -p $SERVER_BINS $DAG_BINS "$S/"; elif have $DAG_BINS; then COMPS="dag"; cp -p $DAG_BINS "$S/"; fi
 [ -n "$COMPS" ] || { echo "SKIP: neither the server nor dag is built (make all)"; exit 0; }
 case " $COMPS " in *" server "*) ;; *) note "the server is not built: only dag is installed (make all for the rest)" ;; esac
 HAVE_DB=no
@@ -290,7 +291,7 @@ printf '#!/bin/sh\necho stub\n' > "$out" && chmod 755 "$out"
 EOF
 chmod 755 "$T/cc"
 cd "$B" || exit 1
-if sh ./configure > "$T/cfg.out" 2>&1 && make CC="$T/cc" > "$T/mk.out" 2>&1; then ok "./configure; make (stub compiler): $(for b in $SERVER_BINS dag; do [ -x "$b" ] && printf '%s ' "$b"; done)"; else bad "./configure; make" "$(tail -5 "$T/cfg.out" "$T/mk.out")"; fi
+if sh ./configure > "$T/cfg.out" 2>&1 && make CC="$T/cc" > "$T/mk.out" 2>&1; then ok "./configure; make (stub compiler): $(for b in $SERVER_BINS $DAG_BINS; do [ -x "$b" ] && printf '%s ' "$b"; done)"; else bad "./configure; make" "$(tail -5 "$T/cfg.out" "$T/mk.out")"; fi
 BDRV=$(sed -n 's/^DB_DRIVERS = //p' config.mk)
 D=$T/stage-doc
 if [ -n "$BDRV" ]; then

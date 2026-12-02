@@ -9,20 +9,20 @@ mkdir -p "${OUT_DIR}"
 
 echo "==> Building / packaging dag for Windows (x86_64, version ${VERSION})..."
 
-# Find or build dag binary
-if [ -f "dag.exe" ]; then
-    DAG_BIN="dag.exe"
-elif [ -f "dag" ]; then
-    DAG_BIN="dag"
+# Find or build the dag and dnsqps binaries (MinGW: dag.exe and dnsqps.exe)
+if [ -f "dag.exe" ] && [ -f "dnsqps.exe" ]; then
+    DAG_BIN="dag.exe"; QPS_BIN="dnsqps.exe"
+elif [ -f "dag" ] && [ -f "dnsqps" ]; then
+    DAG_BIN="dag"; QPS_BIN="dnsqps"
 else
-    echo "==> Compiling dag..."
+    echo "==> Compiling dag and dnsqps..."
     ./configure --march=none --with-db-drivers=none
     make clean
-    make VERSION="${VERSION}" dag
+    make VERSION="${VERSION}" dag dnsqps
     if [ -f "dag.exe" ]; then
-        DAG_BIN="dag.exe"
+        DAG_BIN="dag.exe"; QPS_BIN="dnsqps.exe"
     else
-        DAG_BIN="dag"
+        DAG_BIN="dag"; QPS_BIN="dnsqps"
     fi
 fi
 
@@ -32,15 +32,17 @@ PKG_DIR="${STAGING_DIR}/dag-${VERSION}-windows-x86_64"
 mkdir -p "${PKG_DIR}"
 
 cp "${DAG_BIN}" "${PKG_DIR}/dag.exe"
+cp "${QPS_BIN}" "${PKG_DIR}/dnsqps.exe"
 [ -f "README.md" ] && cp "README.md" "${PKG_DIR}/"
 [ -f "LICENSE" ] && cp "LICENSE" "${PKG_DIR}/"
 mkdir -p "${PKG_DIR}/docs"
 [ -f "docs/dag.md" ] && cp "docs/dag.md" "${PKG_DIR}/docs/"
 [ -f "docs/dag_replay.md" ] && cp "docs/dag_replay.md" "${PKG_DIR}/docs/"
+[ -f "docs/dnsqps.md" ] && cp "docs/dnsqps.md" "${PKG_DIR}/docs/"
 
 # Auto-bundle non-system runtime DLLs if dynamically linked
 if command -v ldd >/dev/null 2>&1; then
-    for dll in $(ldd "${DAG_BIN}" 2>/dev/null | grep -iE 'mingw|msys|ucrt|clang' | awk '{print $3}' | grep -v '^/c/Windows'); do
+    for dll in $(for b in "${DAG_BIN}" "${QPS_BIN}"; do ldd "$b" 2>/dev/null; done | grep -iE 'mingw|msys|ucrt|clang' | awk '{print $3}' | grep -v "^/c/Windows" | sort -u); do
         if [ -f "$dll" ]; then
             echo "==> Bundling dependent DLL: $dll"
             cp "$dll" "${PKG_DIR}/" 2>/dev/null || true

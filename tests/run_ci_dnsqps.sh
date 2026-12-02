@@ -32,4 +32,5 @@ if [ "$UNIT" = "1" ]; then
 fi
 [ -x ./dnsqps.exe ] && export DNSQPS=./dnsqps.exe
 sh tests/run_dnsqps_test.sh || exit 1
+"${DNSQPS:-./dnsqps}" --version || { echo "FAIL: dnsqps --version"; exit 1; }
 echo "PASS: dnsqps CI step"

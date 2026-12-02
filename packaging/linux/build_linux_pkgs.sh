@@ -16,13 +16,15 @@ case "$ARCH" in
     *)       DEB_ARCH="$ARCH"; RPM_ARCH="$ARCH" ;;
 esac
 
-if [ ! -f dag ]; then
+if [ ! -f dag ] || [ ! -f dnsqps ]; then
     echo "==> Building dag binary for Linux (${ARCH}, version ${VERSION})..."
     ./configure --march=none --with-db-drivers=none
     make clean || true
     make VERSION="${VERSION}" dag
+    # dnsqps without the AF_XDP path (DQ_XDP_CFLAGS empty): the packages must not need libxdp and libbpf at run time (docs/distribution.md)
+    make VERSION="${VERSION}" DQ_XDP_CFLAGS= dnsqps
 else
-    echo "==> Using existing dag binary for Linux (${ARCH}, version ${VERSION})..."
+    echo "==> Using existing dag and dnsqps binaries for Linux (${ARCH}, version ${VERSION})..."
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -32,12 +34,15 @@ echo "==> Packaging tar.gz release..."
 TAR_DIR="$(mktemp -d -t dag-tar-XXXXXX)"
 mkdir -p "${TAR_DIR}/dag-${VERSION}"
 cp dag "${TAR_DIR}/dag-${VERSION}/"
+cp dnsqps "${TAR_DIR}/dag-${VERSION}/"
 cp LICENSE "${TAR_DIR}/dag-${VERSION}/" 2>/dev/null || true
 cp README.md "${TAR_DIR}/dag-${VERSION}/" 2>/dev/null || true
 cp docs/dag.md "${TAR_DIR}/dag-${VERSION}/" 2>/dev/null || true
 cp docs/dag_replay.md "${TAR_DIR}/dag-${VERSION}/" 2>/dev/null || true
+cp docs/dnsqps.md "${TAR_DIR}/dag-${VERSION}/" 2>/dev/null || true
 cp man/dag-replay.1 "${TAR_DIR}/dag-${VERSION}/"               # dag --replay (from docs/dag_replay.md)
 cp man/dag.1 "${TAR_DIR}/dag-${VERSION}/"                      # the manual page (generated from docs/dag.md: make man)
+cp man/dnsqps.1 "${TAR_DIR}/dag-${VERSION}/"                 # dnsqps(1), generated from docs/dnsqps.md
 tar -czf "${OUT_DIR}/dag-${VERSION}-linux-${RPM_ARCH}.tar.gz" -C "${TAR_DIR}" "dag-${VERSION}"
 rm -rf "${TAR_DIR}"
 
@@ -48,10 +53,11 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     mkdir -p "${DEB_DIR}/DEBIAN"
     mkdir -p "${DEB_DIR}/usr/share/doc/dag"
 
-    # /usr/bin/dag and /usr/share/man/man1/dag.1.gz, from the list of the Makefile (docs/building.md "Installing")
+    # /usr/bin/dag, /usr/bin/dnsqps and /usr/share/man/man1/dag.1.gz, dnsqps.1.gz, from the list of the Makefile (docs/building.md "Installing")
     make install-dag install-man-dag DESTDIR="${DEB_DIR}" PREFIX=/usr BINMODE=0755 MANCOMPRESS=yes
     cp LICENSE "${DEB_DIR}/usr/share/doc/dag/copyright" 2>/dev/null || true
     cp docs/dag.md "${DEB_DIR}/usr/share/doc/dag/README.md" 2>/dev/null || true
+cp docs/dnsqps.md "${DEB_DIR}/usr/share/doc/dag/dnsqps.md" 2>/dev/null || true
 
     cat <<EOF > "${DEB_DIR}/DEBIAN/control"
 Package: dag
@@ -62,6 +68,7 @@ Architecture: ${DEB_ARCH}
 Maintainer: Noel Minamino <NoelMinamino@users.noreply.github.com>
 Description: DNS Anomaly Generator - High-performance DNS query tool and fuzzer
  DAG is a lightweight and powerful DNS testing and query inspection client.
+ This package also holds dnsqps, a DNS query load generator.
 EOF
 
     dpkg-deb --build "${DEB_DIR}" "${OUT_DIR}/dag_${VERSION}_${DEB_ARCH}.deb"

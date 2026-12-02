@@ -21,6 +21,10 @@ class Dag < Formula
 
     system "./configure", *args
     system "make", "dag"
+    system "make", "dnsqps", "DQ_XDP_CFLAGS="   # no AF_XDP path (Linux): the formula needs no libxdp or libbpf
+    bin.install "dnsqps"
+    man1.install "man/dnsqps.1" if File.exist?("man/dnsqps.1")
+    doc.install "docs/dnsqps.md" if File.exist?("docs/dnsqps.md")
     bin.install "dag"
     man1.install "man/dag.1" if File.exist?("man/dag.1")      # generated from docs/dag.md
     man1.install "man/dag-replay.1" if File.exist?("man/dag-replay.1")   # dag --replay, from docs/dag_replay.md (make man; 0.7 and later)
@@ -29,5 +33,6 @@ class Dag < Formula
 
   test do
     assert_match "dag", shell_output("#{bin}/dag --help 2>&1", 0)
+    assert_match "dnsqps", shell_output("#{bin}/dnsqps --version 2>&1", 0)
   end
 end

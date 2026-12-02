@@ -1730,7 +1730,7 @@ bench_rrl: tests/bench_rrl.c dns_rrl.o dns_config_parser.o dns_diag.o dns_zone_p
 #   make install            the server and the tools (install-server, install-dag), and, when DB_DRIVERS is not empty, install-db; the
 #                           manual pages and the manuals of the same programs (install-man, install-docs)
 #   make install-server     karidns, karictl, karicheck, karidns-tapstat, the rc script, the sample configuration and zone
-#   make install-dag        dag alone (the dag packages of Linux, macOS and Homebrew)
+#   make install-dag        dag and dnsqps (the client tools; the dag packages of Linux, macOS and Homebrew)
 #   make install-db         karidns-dbloader, karidns-zone and the SQL files of the drivers in DB_DRIVERS
 #   make install-signer     karidns-signer, install-webadmin: karidns-webadmin (Node.js; npm ci --omit=dev --ignore-scripts in signer/ or
 #                           webadmin/ first); not part of make install
@@ -1762,7 +1762,7 @@ INST_SERVER = $(INST_VARDB) $(BINMODE):karidns:$(SBINDIR)/karidns $(BINMODE):kar
 	$(BINMODE):karidns-tapstat:$(BINDIR)/karidns-tapstat $(BINMODE):packaging/freebsd/rc.d/karidns:$(RCDIR)/karidns \
 	0644:karidns.conf.sample:$(SYSCONFDIR)/karidns/karidns.conf.sample 0644:karictl.conf.sample:$(SYSCONFDIR)/karidns/karictl.conf.sample \
 	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample
-INST_DAG = $(BINMODE):dag:$(BINDIR)/dag
+INST_DAG = $(BINMODE):dag:$(BINDIR)/dag $(BINMODE):dnsqps:$(BINDIR)/dnsqps
 INST_DB = $(BINMODE):karidns-dbloader:$(LIBEXECDIR)/karidns-dbloader $(BINMODE):karidns-zone:$(BINDIR)/karidns-zone
 INST_DB_SQLITE3 = 0444:db/karidns_ext.sqlite3.sql:$(DATADIR)/db/karidns_ext.sqlite3.sql \
 	0444:db/karidns_ext_v1_to_v2.sqlite3.sql:$(DATADIR)/db/karidns_ext_v1_to_v2.sqlite3.sql \
@@ -1785,13 +1785,13 @@ INST_WEBADMIN = $(BINMODE):packaging/freebsd/karidns-webadmin:$(SBINDIR)/karidns
 	0444:node/package.json:$(LIBEXECDIR)/karidns-webadmin/node/package.json tree:webadmin/node_modules:$(LIBEXECDIR)/karidns-webadmin/node_modules
 INST_MAN_SERVER = man:man/karidns.8:$(MANDIR)/man8/karidns.8 man:man/karidns.conf.5:$(MANDIR)/man5/karidns.conf.5 man:man/karictl.8:$(MANDIR)/man8/karictl.8 \
 	man:man/karicheck.8:$(MANDIR)/man8/karicheck.8 man:man/karidns-tapstat.1:$(MANDIR)/man1/karidns-tapstat.1
-INST_MAN_DAG = man:man/dag.1:$(MANDIR)/man1/dag.1 man:man/dag-replay.1:$(MANDIR)/man1/dag-replay.1
+INST_MAN_DAG = man:man/dag.1:$(MANDIR)/man1/dag.1 man:man/dag-replay.1:$(MANDIR)/man1/dag-replay.1 man:man/dnsqps.1:$(MANDIR)/man1/dnsqps.1
 INST_MAN_DB = man:man/karidns-dbloader.8:$(MANDIR)/man8/karidns-dbloader.8 man:man/karidns-zone.8:$(MANDIR)/man8/karidns-zone.8
 INST_MAN_SIGNER = man:man/karidns-signer.8:$(MANDIR)/man8/karidns-signer.8
 INST_MAN_WEBADMIN = man:man/karidns-webadmin.8:$(MANDIR)/man8/karidns-webadmin.8
 INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md \
 	0444:docs/karidns-tapstat.md:$(DOCDIR)/karidns-tapstat.md
-INST_DOCS_DAG = 0444:docs/dag.md:$(DOCDIR)/dag.md 0444:docs/dag_replay.md:$(DOCDIR)/dag_replay.md
+INST_DOCS_DAG = 0444:docs/dag.md:$(DOCDIR)/dag.md 0444:docs/dag_replay.md:$(DOCDIR)/dag_replay.md 0444:docs/dnsqps.md:$(DOCDIR)/dnsqps.md
 INST_DOCS_DB = 0444:docs/karidns-dbloader.md:$(DOCDIR)/karidns-dbloader.md 0444:docs/karidns-zone.md:$(DOCDIR)/karidns-zone.md
 INST_DOCS_SIGNER = 0444:docs/karidns-signer.md:$(DOCDIR)/karidns-signer.md
 INST_DOCS_WEBADMIN = 0444:docs/karidns-webadmin.md:$(DOCDIR)/karidns-webadmin.md 0444:docs/karidns-api.md:$(DOCDIR)/karidns-api.md \

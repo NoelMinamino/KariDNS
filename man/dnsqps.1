@@ -1,0 +1,520 @@
+.TH DNSQPS 1 "2026-12-02" "KariDNS" "KariDNS Manual"
+.\" Generated from docs/dnsqps.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
+.SH NAME
+dnsqps \- a DNS query load generator
+.SH SYNOPSIS
+.RS 2
+.nf
+dnsqps [@server] [options] [+query\-options]
+dnsqps \-\-reflect [ADDR:]PORT
+dnsqps \-\-agent ADDR:PORT [\-\-agent\-key FILE | \-\-agent\-no\-key] [options]
+dnsqps \-\-agents HOST:PORT[,HOST:PORT...] [options]
+.fi
+.RE
+.PP
+Examples:
+.PP
+.RS 2
+.nf
+dnsqps @192.0.2.53 \-d queries.txt \-l 10              # 10 seconds from a query file, as fast as the server answers
+dnsqps \-s 192.0.2.53 \-d queries.txt \-n 1 \-Q 50k \-\-json   # one pass over the file at 50 000 queries per second, JSON report
+dnsqps \-z names.txt \-\-miss 0.1 \-\-qtypes A:80,AAAA:15,MX:5 \-N 2000000 \-S 5
+dnsqps \-d queries.txt +dnssec +bufsize=1232 +nsid \-n 3   # EDNS with DO, the buffer size and an NSID request
+dnsqps \-z names.txt \-\-null\-target \-l 5 \-T 2          # the ceiling of this machine, no server
+dnsqps \-\-reflect 127.0.0.1:15300 \-l 2                # a reflector, for ceiling runs and tests
+.fi
+.RE
+.SH DESCRIPTION
+\fBdnsqps\fR sends DNS queries at a server as fast as the machine it runs on
+can, or at a rate you set, and reports what came back: queries sent, completed
+and lost, the queries per second, the latency (average, median, 99th and 99.9th
+percentile, maximum) and the response codes. It is a tool of its own (it is not
+a mode of \fBdag\fR, and its options need not be dig-compatible), built from
+this repository's sources on FreeBSD, Linux, macOS and Windows (MinGW). It was
+written for the benchmarks of KariDNS: a client that tops out at a few hundred
+thousand queries per second cannot show where a server tops out, so dnsqps has
+kernel-bypass paths (AF_XDP on Linux, netmap on FreeBSD) next to the portable
+ones, and a way to measure its own ceiling.
+.PP
+\fBdnsqps\fR takes the behaviour and the report format of \fBdnsperf\fR and
+\fBresperf\fR as a model only; none of their code is used.
+.SH BUILDING
+\fBmake dnsqps\fR (also part of \fBmake all\fR). The AF_XDP path is built when
+\fBpkg\-config\fR finds \fBlibxdp\fR and \fBlibbpf\fR (Debian and Ubuntu:
+\fBlibxdp\-dev libbpf\-dev\fR); without them \fB\-\-io=xdp\fR says so and
+\fB\-\-io=auto\fR uses sockets. The netmap path is built on FreeBSD
+(\fBnet/netmap_user.h\fR is in the base system). \fBdnsqps \-\-version\fR lists
+the I/O paths of the build.
+.SH QUERIES
+\fBA query file\fR (\fB\-d FILE\fR): one query per line, \fBname [type]
+[+option ...]\fR. The type defaults to \fBA\fR; \fBTYPEnnn\fR is accepted; a
+line that starts with \fB#\fR or \fB;\fR is a comment. The options on a line
+(the dig-style \fB+options\fR below) override the command line's for that line
+only. Every line is checked when the file is read, and a bad one is named
+(\fBline 17: ...\fR). The file is read once into memory; the wire form of every
+name is kept once and a query is put together from it, so nothing is allocated
+per query. With several threads the entries of a pass are shared by stride
+(thread \fIk\fR of \fIn\fR takes entries \fIk\fR, \fIk+n\fR, ...); \fB\-n N\fR
+is the number of passes over the whole file, without \fB\-n\fR the file is used
+again and again until the time or count limit.
+.PP
+\fBGenerated queries\fR (\fB\-z FILE\fR): the file lists names (the first field
+of each line, so a zone file's owner column or a plain list both work). Each
+query draws a name with a Zipf-like popularity (\fB\-\-zipf S\fR, default 1.0; 0
+is uniform; the most popular name is the first of the list, the others are
+spread over the list), a type from \fB\-\-qtypes A:70,AAAA:20,MX:10\fR (weights,
+default \fBA\fR) and, with probability \fB\-\-miss F\fR, a name that does not
+exist instead: \fBnx<i>.<a name of the list>\fR for one of \fB\-\-miss\-pool
+N\fR (default 65 536) different \fBi\fR, so the answer is NXDOMAIN from a zone
+that is served (a name of the list must therefore be under a zone of the server
+for the share of NXDOMAIN to be what you set). \fB\-\-seed N\fR makes a run
+repeatable (the same seed, the same queries, thread by thread).
+.PP
+\fBQuery options\fR, in dig's spelling; the default is a query without EDNS and
+with RD set, as \fBdig +noedns\fR (and \fBdnsperf\fR):
+.PP
+.TS
+lb lbw(53)
+l lw(53).
+\&Option	\&Effect
+_
+\&\fB+edns\fR, \fB+noedns\fR	\&send or do not send an OPT record (RFC 6891)
+\&\fB+bufsize=N\fR	T{
+the UDP payload size announced (default 1232); asks for EDNS
+T}
+\&\fB+dnssec\fR	\&the DO bit (RFC 3225); asks for EDNS
+\&\fB+nsid\fR	\&an NSID request (RFC 5001); asks for EDNS
+\&\fB+cookie\fR	T{
+a client cookie (RFC 7873 4.1, 8 octets, no server cookie), the same for the
+whole run; asks for EDNS
+T}
+\&\fB+cookie=random\fR	T{
+a new random client cookie in every query (dnsqps's own spelling: dig's
+\fB+cookie=VALUE\fR takes hex digits, so there is no clash); the cookie is part
+of the query, so each one is a client the server has not seen: it measures the
+COOKIE path without a valid cookie
+T}
+\&\fB+cookie=HEX16\fR	T{
+this client cookie, 16 hex digits (dig's \fB+cookie=VALUE\fR for a client
+cookie)
+T}
+\&\fB+padding=N\fR	T{
+pad the message to a multiple of N octets (RFC 7830, RFC 8467); 1-512
+T}
+\&\fB+subnet=ADDR[/LEN]\fR	T{
+EDNS Client Subnet (RFC 7871); the address is cut to the prefix
+T}
+\&\fB+rd\fR, \fB+nord\fR	\&the RD flag (default on)
+\&\fB+cd\fR, \fB+ad\fR, \fB+aa\fR	\&the CD, AD and AA flags (off by default)
+\&\fB+opcode=N\fR	\&the opcode, 0-15 (for tests)
+\&\fB+class=IN\fR/\fBCH\fR/\fBHS\fR/N	\&the query class (dnsqps's own option)
+.TE
+.PP
+\fB+no\fR forms exist for each (\fB+nocd\fR, \fB+noedns\fR,
+\fB+nosubnet\fR, ...). A line of the query file may use all of them; at most 32
+different option sets are kept per file.
+.SH LOAD
+.TS
+lb lbw(36)
+l lw(36).
+\&Option	\&Meaning
+_
+\&\fB\-s ADDR\fR, \fB@ADDR\fR	T{
+the server (default 127.0.0.1); \fB\-p N\fR the port (default 53)
+T}
+\&\fB\-b ADDR\fR	T{
+the source address (needed on a host with several addresses; required by the
+kernel-bypass paths)
+T}
+\&\fB\-b ADDR/LEN\fR	T{
+a source prefix, raw paths only: the source address of every query is drawn from
+the range (see "Many source addresses")
+T}
+\&\fB\-\-frame\-mem MB\fR	T{
+memory for the pre-built frames of the raw paths (default 1024)
+T}
+\&\fB\-\-agent ADDR:PORT\fR, \fB\-\-agents H:P,H:P\fR	T{
+several client hosts in one run (see "SEVERAL CLIENT HOSTS")
+T}
+\&\fB\-l SEC\fR	T{
+run time; without \fB\-l\fR, \fB\-n\fR and \fB\-N\fR the default is 30 seconds
+T}
+\&\fB\-n N\fR, \fB\-N N\fR	T{
+passes over the query file, total number of queries; the run ends at whichever
+limit is reached first
+T}
+\&\fB\-Q N\fR	T{
+\fBopen loop\fR: N queries per second in all (suffixes \fBk\fR, \fBM\fR,
+\fBG\fR), a token bucket in every thread
+T}
+\&\fB\-q N\fR	T{
+\fBclosed loop\fR: N queries in flight in all, shared by the threads (default
+256 per thread); with \fB\-Q\fR it caps the queries in flight
+T}
+\&\fB\-T N\fR	T{
+worker threads (default: the CPUs, at most 4); each pins itself to a CPU where
+the OS allows it (\fB\-\-no\-pin\fR, \fB\-\-cpu\-base N\fR)
+T}
+\&\fB\-c N\fR	T{
+channels per thread: sockets (source ports) on the socket paths, UDP source
+ports on the raw paths (default 1)
+T}
+\&\fB\-t SEC\fR	T{
+a query without an answer after this is counted lost (default 5; fractions
+allowed)
+T}
+\&\fB\-B N\fR	T{
+datagrams per system call or ring pass (default 64)
+T}
+.TE
+.PP
+How the engine matches answers: every thread owns its channels and, per channel,
+65 536 outstanding-query slots; the 16-bit ID of a query is its slot, handed out
+in order, so the oldest outstanding query is always at one end and a timeout is
+found without a scan. An answer counts when it is an answer (QR set), comes on
+the channel (the connected socket, or the source address, port and destination
+port on a raw path) and its ID is outstanding; a second answer to the same ID,
+or an answer after the timeout, is counted as \fIunmatched\fR; a datagram that
+is too short or has QR clear is counted \fImalformed\fR, and so is an answer
+whose records are cut. The answer is read with every offset checked (RFC 1035
+4.1; the extended RCODE comes from the OPT record, RFC 6891 6.1.3).
+.PP
+The run time in the report is the time from the first send to the last send or
+last answer, so the seconds spent waiting for the timeout of lost queries do not
+lower the rate.
+.SH I/O PATHS
+One small interface (send a batch of datagrams on a channel, receive a batch)
+sits between the engine and the network; \fB\-\-io\fR chooses the path:
+.PP
+.TS
+lb lb lbw(40)
+l l lw(40).
+\&\fB\-\-io\fR	\&OS	\&How
+_
+\&\fBsendto\fR	\&all	T{
+one connected UDP socket per channel, \fBsend\fR and \fBrecv\fR, poll when idle
+T}
+\&\fBmmsg\fR	\&Linux, FreeBSD	T{
+the same sockets with \fBsendmmsg\fR / \fBrecvmmsg\fR in batches
+T}
+\&\fBxdp\fR	\&Linux	T{
+AF_XDP (libxdp), one XDP socket per thread on a NIC queue
+T}
+\&\fBnetmap\fR	\&FreeBSD	T{
+netmap, one descriptor per thread on a ring pair of the NIC
+T}
+\&\fBauto\fR (default)	\&all	T{
+\fBxdp\fR (Linux) or \fBnetmap\fR (FreeBSD) when \fB\-\-iface\fR is given and
+the path is available, else \fBmmsg\fR, else \fBsendto\fR; the choice is printed
+on the first line
+T}
+.TE
+.PP
+When a path is not available (not built, not this OS, no privileges, the
+interface does not open) an explicit \fB\-\-io\fR stops with a message (exit 2);
+\fBauto\fR says why and falls back to sockets. The Windows Registered I/O path
+and a kqueue path for macOS are not there yet; Windows and macOS use
+\fBsendto\fR.
+.SS The kernel-bypass paths
+They build the Ethernet, IPv4 or IPv6 and UDP headers themselves, with the
+checksums (RFC 1071, RFC 768, RFC 8200 8.1), and read the answers from the
+receive ring, so they need:
+.IP \(bu 2
+\fBroot\fR (or \fBCAP_NET_RAW\fR and \fBCAP_BPF\fR);
+.IP \(bu 2
+\fB\-b ADDR\fR, the source address (of the server's family), and the interface:
+\fB\-\-iface NAME\fR, or, on Linux and FreeBSD, the interface that holds
+\fB\-b\fR;
+.IP \(bu 2
+the next hop's MAC: \fB\-\-next\-hop\-mac M\fR, or, by default, resolved by an
+ARP request (RFC 826) or a neighbor solicitation (RFC 4861) that dnsqps sends
+and reads through the path itself; \fB\-\-next\-hop IP\fR names the gateway to
+ask for when the server is not on the interface's network;
+.IP \(bu 2
+a source MAC read from the interface, or \fB\-\-src\-mac M\fR;
+.IP \(bu 2
+\fB\-\-queue N\fR: the first NIC queue; thread \fIk\fR uses queue \fIN + k\fR;
+\fB\-\-sport\-base N\fR (default 40000): the first UDP source port, thread
+\fIk\fR's channel \fIc\fR uses \fBN + k * channels + c\fR.
+.PP
+The traffic of a NIC queue that a kernel-bypass thread has opened does not reach
+the host's own stack: use a NIC (or a port or VF) the machine does not need for
+anything else, never the one you are logged in on. The answers have to arrive on
+the queue of the thread that sent the query: on a NIC with several queues steer
+them (\fBethtool \-N IFACE flow\-type udp4 dst\-port P action Q\fR, or set the
+number of queues to the number of threads and let RSS spread, and check
+\fBforeign\fR/\fBunmatched\fR in the report; one thread on one queue needs
+nothing).
+.PP
+\fBAF_XDP\fR (Linux, libxdp): the default XDP program of libxdp redirects every
+frame of the queue to the socket. \fB\-\-xdp\-mode skb\fR forces generic (skb)
+mode for a NIC or virtual device without native XDP (veth: the test of this
+repository), \fBdrv\fR the driver mode, \fBauto\fR lets the kernel choose; copy
+or zero-copy is the kernel's choice. A status line shows what the kernel gave:
+\fB[Status] xdp drv, zero\-copy\fR (the attach mode of the interface's XDP
+program: \fBdrv\fR, \fBskb\fR or \fBhw\fR, and whether the first thread's socket
+is \fBzero\-copy\fR or \fBcopy\fR). With \fB\-\-xdp\-mode drv\fR and a program
+in another mode, the line is a warning: generic mode and copy mode send far
+fewer frames than the driver can. Frames are 2 KiB in a UMEM of 4 096 frames per
+thread; \fBXDP_USE_NEED_WAKEUP\fR is on.
+.PP
+\fBnetmap\fR (FreeBSD): \fB\-\-iface em1\fR opens the ring pair
+\fBnetmap:em1\-N\fR per thread; a name with a colon (\fBvale0:c\fR) is used as
+it is, which is how the test of this repository runs on a VALE switch without
+taking a NIC over. The rings are bound exclusively (the \fBx\fR flag,
+\fBNR_EXCLUSIVE\fR; the names become \fBnetmap:em1\-N/x\fR, \fBvale0:c/x\fR):
+while one dnsqps (sender or \fB\-\-reflect\fR) holds a ring pair or a switch
+port, a second one is refused with \fBEBUSY\fR and a message instead of sharing
+the receive ring, where both would read the same slots and answers would come
+back corrupted. If that message appears, stop the leftover process of an earlier
+run. Load the module first if needed (\fBkldload netmap\fR; it is in GENERIC). A
+status line shows the rings thread 0 got: \fB[Status] netmap netmap:em1\-0/x: tx
+ring 0\-0 of 4 (1024 slots), rx rings 4\fR. A NIC with one queue (em(4) on many
+boards) has one ring pair, so one thread (\fB\-T 1\fR; ring 1 does not
+open). The ring depth is the driver's: on iflib drivers the loader tunables
+\fBdev.em.0.iflib.override_ntxds\fR / \fBoverride_nrxds\fR, not an option of
+dnsqps.
+.PP
+\fBdnsqps \-\-reflect [ADDR:]PORT\fR answers every datagram with QR set (on
+sockets); with \fB\-\-io=netmap \-\-iface NAME \-\-src\-mac M\fR it is a raw
+reflector on a netmap port that also answers ARP; these are what the tests use
+as a peer.
+.SS Pre-built frames
+On the raw paths every query of the table is built once, at start-up, as the
+whole Ethernet / IP / UDP / DNS frame (a query file: one frame per line;
+generated mode: one per name and type of the mix, the misses included). A send
+copies the frame into the transmit ring (netmap) or the UMEM frame (AF_XDP) and
+patches only what differs between queries: the DNS ID, the UDP source port (the
+channel), with \fB\-b ADDR/LEN\fR the source address, and with
+\fB+cookie=random\fR the 8 cookie bytes. The IPv4 header checksum and the UDP
+checksum are updated from the patched words, not computed again (RFC 1624 3,
+eqn. 3: HC' = ~(~HC + ~m + m')); IPv6 has no header checksum, its UDP checksum
+is mandatory (RFC 8200 8.1), and a computed UDP checksum of zero goes out as
+0xFFFF (RFC 768). Nothing is allocated per query; the unit tests compare every
+patched frame with a full recomputation, the zero case included.
+.PP
+\fIMemory.\fR The table is shared by the threads and read only. A frame costs 12
+octets of bookkeeping (the offset and a 4-octet header) plus the headers (42
+octets over IPv4, 62 over IPv6) plus the DNS message (12 + the name + 4 + the
+OPT record and padding the options ask for): about 90 octets for an \fBA\fR
+query without EDNS and a 20-octet name, so a million names cost about 90 MB, a
+generated table with three types about 270 MB. \fB\-\-frame\-mem MB\fR (default
+1024) is the limit: a table that needs more is not pre-built, and every query is
+composed and framed when it is sent (the status line says so: "frames built per
+query"); the patching is the same. A very large name list with several types is
+therefore slower on the raw path, not refused.
+.SS Many source addresses
+\fB\-b 198.18.0.0/16\fR (or \fB\-b 2001:db8::/48\fR) makes the source address of
+every query a uniformly random address of the range (the network bits kept, the
+host bits drawn by the same fast generator as the cookies, one or two 64-bit
+draws per query). A given address, \fB\-b 198.18.0.7/32\fR, is one address; the
+host bits of the address you write are cleared. Any prefix length is accepted,
+\fB/0\fR to \fB/32\fR (\fB/128\fR), but a range that is not wholly inside
+\fB198.18.0.0/15\fR (RFC 2544, the benchmark range), \fB240.0.0.0/4\fR or
+\fB2001:db8::/32\fR (RFC 3849) is refused unless \fB\-\-allow\-any\-source\fR is
+given: the server answers each of those addresses, and answers to real addresses
+would leave through the router as backscatter and reach hosts that never
+asked. A prefix needs \fB\-\-io=netmap|xdp\fR and \fB\-\-iface\fR; sockets
+cannot send from addresses the host does not have.
+.PP
+The answers to those addresses have to come back to this host. The client's NIC
+is taken over by the raw path, so the server needs a route that sends the range
+to the client's own address on the shared link, never through the default
+gateway (a static route on the server; the address of the client must resolve by
+ARP, which dnsqps's first request teaches the server, or by a static ARP entry):
+.PP
+.RS 2
+.nf
+# on the server, FreeBSD (the Xeon test server \-> the client host in the benchmarks)
+route add \-net 198.18.0.0/15 198.51.100.41
+route delete \-net 198.18.0.0/15            # afterwards
+.fi
+.RE
+.PP
+The receive side takes a UDP datagram addressed to any address of the prefix, on
+one of the thread's source ports, from the server's address and port; those
+answers are counted like any other (the ID decides, the destination address does
+not). The sender address of the ARP or neighbor request that resolves the next
+hop is the interface's own address (\fBgetifaddrs\fR), or the first address of
+the prefix when the interface has none (a VALE port).
+.SH SEVERAL CLIENT HOSTS
+One client host may not be enough (\fBforeign\fR and \fBunmatched\fR stay at
+zero and the server is still not saturated). One dnsqps can drive others over
+TCP:
+.PP
+.RS 2
+.nf
+host2$ dnsqps \-\-agent 192.0.2.42:5301 \-\-agent\-key /etc/dnsqps.key
+host1$ dnsqps \-\-agents 192.0.2.42:5301,192.0.2.43:5301 \-\-agent\-key /etc/dnsqps.key \e
+         \-s 192.0.2.53 \-d queries.txt \-Q 600k \-l 20 \-b 198.18.0.0/16 \-\-io=netmap \-\-iface em1
+.fi
+.RE
+.IP \(bu 2
+An \fBagent\fR (\fB\-\-agent ADDR:PORT\fR) listens on that one address of its
+host (a wildcard address is refused: it must not listen on every interface); off
+loopback it needs \fB\-\-agent\-key FILE\fR, or \fB\-\-agent\-no\-key\fR on a
+private network where every host may control it, serves one controller at a time
+and, after each run, waits for the next. It takes the controller's options,
+except \fB\-\-agent\fR, \fB\-\-agents\fR, \fB\-\-agent\-key\fR,
+\fB\-\-agent\-no\-key\fR, \fB\-\-no\-local\fR, \fB\-\-reflect\fR, \fB\-h\fR and
+\fB\-V\fR; no option of dnsqps writes a file or runs a command, but a controller
+can make an agent send a load wherever it likes and read the query files the
+agent can read, so only a controller you trust should be able to connect (see
+the key below). Files named by \fB\-d\fR and \fB\-z\fR are read \fBon the
+agent\fR: put them on every host.
+.IP \(bu 2
+The \fBcontroller\fR is an ordinary dnsqps run with \fB\-\-agents
+HOST:PORT,...\fR (at most 16). It connects to every agent, sends it the command
+line (without the controller-only options and without the rc file, which is not
+sent), and does its own set-up at the same time; it then waits until every agent
+says READY (the query table loaded, the frames built, the NIC open), sends GO to
+all, and the senders start within the round trip of the network, which on a LAN
+is well under a millisecond. The controller is a sender too, unless
+\fB\-\-no\-local\fR is given.
+.IP \(bu 2
+The load is \fBshared\fR: \fB\-Q\fR, \fB\-N\fR and \fB\-q\fR are divided evenly
+among the senders (the remainder to the first), a \fB\-b\fR prefix is cut into
+disjoint equal sub-prefixes (a \fB/16\fR among three senders becomes three
+\fB/18\fR, one left unused), and every sender gets its own seed. \fB\-l\fR, the
+query options and the query-file paths are the same on all of them, so the hosts
+need the same paths. \fBThe sending path is each host's own\fR: an agent ignores
+the controller's \fB\-\-io\fR, \fB\-\-iface\fR, \fB\-\-src\-mac\fR,
+\fB\-\-next\-hop\-mac\fR, \fB\-\-next\-hop\fR, \fB\-\-xdp\-mode\fR, \fB\-b
+ADDR\fR (an address, not a prefix), \fB\-T\fR, \fB\-c\fR, \fB\-B\fR,
+\fB\-\-queue\fR, \fB\-\-sport\-base\fR, \fB\-\-cpu\-base\fR, \fB\-\-no\-pin\fR
+and \fB\-\-frame\-mem\fR and uses those of its own command line (and its rc
+file), so a netmap controller can drive an agent on the socket paths and the
+hosts may name their NICs differently. netmap takes its interface from the host
+stack while it runs (netmap(4)), so a sender with netmap on the interface that
+carries the control connection is refused on both sides (exit 2): give the
+control connection another interface, or loopback when both ends are on one
+host.
+.IP \(bu 2
+While it runs each agent sends its totals once a second; the controller adds
+them to its own for the \fB\-S\fR lines. At the end each agent sends its result,
+the counters and the \fBlatency histogram\fR (the same 976 log buckets
+everywhere), which the controller adds to its own: the sums and the percentiles
+of the merged report are exact for the histogram's resolution. The text (or
+\fB\-\-json\fR) report is the usual one for the whole run, with the sender count
+in the server field and one \fB[Agent HOST:PORT]\fR line each (and
+\fB[Local]\fR) before it; the run time is the longest of the senders.
+.IP \(bu 2
+\fBFailures stop the run.\fR An agent that cannot connect, does not answer
+HELLO, refuses the run (a bad option, a missing query file, a NIC that does not
+open), is not READY within \fB\-\-agent\-timeout\fR seconds (default 60), sends
+a malformed or inconsistent message, or whose connection drops during the run
+makes the controller send ABORT to the others, stop its own load, print the
+reason and exit with status 2 (before GO) or 3 (after it); no merged report is
+printed, because a partial one would pass for the whole. An agent whose
+controller goes away stops its load too.
+.IP \(bu 2
+\fBTrust.\fR Every message is untrusted on both sides: a length prefix of at
+most 256 KiB, at most 600 \fBkey=value\fR lines, keys of \fB[a\-z0\-9_.\-]\fR,
+numbers of decimal digits only and below 2^58 (so the sums cannot overflow), the
+histogram buckets in rising order, and a result whose counts do not add up
+(completed above sent, response codes that do not sum to completed, ...) is
+refused. With \fB\-\-agent\-key FILE\fR (16 to 255 characters, the same file on
+both sides) each side sends a random nonce (the agent in its HELLO, the
+controller in its RUN) and every later message, in both directions, ends with an
+HMAC-SHA256 (RFC 2104, OpenSSL's \fBHMAC\fR) over the message, bound to the
+other side's nonce, the direction and a sequence number: the options of the RUN
+cannot be changed on the path, the agent's READY, progress and RESULT cannot be
+forged, and no message can be replayed, dropped or sent back. An agent with a
+key refuses a controller without it, and a controller with a key refuses an
+agent without one. The agent takes several connections at once while it waits
+for a RUN, each for 5 s at most, so a peer that connects and says nothing cannot
+keep the controller out. Nothing is encrypted: an attacker on the path still
+sees the options and the results. \fBKeep the control port on a private
+network\fR and bind the agent to the LAN address.
+.PP
+The time the senders wait for each other is the set-up of the slowest one, so
+give \fB\-\-agent\-timeout\fR room when the query table is big. The merge is
+exact only when every sender ran with the same options; the controller does not
+check that the agents' I/O paths are the same (it prints \fBmixed\fR when they
+are not).
+.SH MEASURING THE CEILING
+\fB\-\-null\-target\fR sends to a reflector inside the process, on loopback
+(\fB\-\-null\-target=reflect\fR, the default: one reflector thread per worker
+thread, using the same batch system calls), or to a socket that is never read
+(\fB\-\-null\-target=sink\fR: nothing is answered, nothing is tracked, and the
+report shows the send rate only). The reflector costs about what the client
+does, so the figure of the reflect mode is a bound on the machine and the path
+(client plus reflector), the sink figure the cost of sending alone. For a
+client-only figure with the reflector on another machine, start \fBdnsqps
+\-\-reflect ADDR:PORT\fR there (or any discard service) and run dnsqps against
+it. A run against the real server is meaningful when its figure is clearly below
+the ceiling; say "client ceiling X, server reached Y" with both numbers from the
+same host, path and thread count.
+.SH OUTPUT
+The text report is modelled on \fBdnsperf\fR's:
+.PP
+.RS 2
+.nf
+[Status] dnsqps 0.7.0: 192.0.2.53 port 53, I/O path mmsg (auto), 4 thread(s) x 1 socket(s), closed loop
+\&
+Statistics:
+\&
+  Queries sent:         3181200
+  Queries completed:    3181200 (100.00%)
+  Queries lost:         0 (0.00%)
+\&
+  Response codes:       NOERROR 2863080 (90.00%), NXDOMAIN 318120 (10.00%)
+  Average packet size:  request 41, response 97
+  Run time (s):         10.002
+  Queries per second:   318056.5 (sent 318056.5)
+\&
+  Average Latency (s):  0.000812 (min 0.000041, max 0.012339)
+  Latency percentiles (s): p50 0.000720, p90 0.001240, p99 0.003100, p99.9 0.007900
+\&
+  I/O path: mmsg, 4 thread(s) x 1 socket(s), server 192.0.2.53:53
+.fi
+.RE
+.PP
+A line \fBTruncated (TC=1): N (P%)\fR follows the response codes when answers
+had TC set (an answer too big for UDP without EDNS, or a slip of response rate
+limiting: RRL answers a share of the limited queries with an empty TC=1 answer);
+such an answer still counts as completed and under its RCODE, and
+\fB"truncated"\fR in the JSON always holds the number. dnsqps does not ask again
+over TCP.
+.PP
+The percentiles come from a log histogram (16 steps per power of two, about 6 %
+wide): they are the upper edge of the bucket, never above the maximum. \fB\-S
+SEC\fR prints a line \fB[Interval]
+t=... sent=... completed=... lost=... qps=... avg_latency=...\fR every SEC
+seconds. \fB\-\-json\fR prints one JSON object instead of the text report (the
+status and interval lines then go to standard error):
+.PP
+.RS 2
+.nf
+{"tool":"dnsqps","io":"mmsg","server":"192.0.2.53:53","threads":4,"sockets":1,"null_sink":false,"run_s":10.002,"sent":3181200,"completed":3181200,"lost":0,"qps":318056.5,"sent_qps":318056.5,"malformed":0,"unmatched":0,"foreign":0,"send_errors":0,"recv_errors":0,"truncated":0,"sent_bytes":130429200,"recv_bytes":308576400,"latency_s":{"avg":0.000812,"min":0.000041,"p50":0.00072,"p90":0.00124,"p99":0.0031,"p999":0.0079,"max":0.012339},"rcodes":{"NOERROR":2863080,"NXDOMAIN":318120}}
+.fi
+.RE
+.PP
+Exit status: 0 when the run was done and at least one answer came, 1 when
+queries were sent and none was answered, 2 for a usage or setup error (a
+controller: also an agent that failed before GO), 3 an agent lost during the
+run. Interrupt (Ctrl-C) stops the sending and waits for the outstanding queries
+(at most the timeout).
+.SH THE RC FILE
+\fB~/.dnsqpsrc\fR (\fB%USERPROFILE%\fR on Windows) holds default options, the
+same words as the command line, one or more per line; \fB#\fR starts a comment,
+a word may be quoted with \fB'\fR or \fB"\fR. It is read first, the command line
+after it. \fB\-r\fR (\fB\-\-ignore\-rc\fR) does not read it. A bad file is an
+error that names the file and says so.
+.SH TESTS
+\fBtests/test_dnsqps.c\fR (unit: encoder, options, table, generator, parser,
+histogram, reports, frames, socket paths), \fBtests/run_dnsqps_test.sh\fR (every
+platform: the engine against the reflector, every example of \fB\-\-help\fR),
+\fBtests/run_dnsqps_karidns_test.sh\fR (against karidns),
+\fBtests/run_dnsqps_xdp_test.sh\fR (AF_XDP on a veth pair in generic mode),
+\fBtests/run_dnsqps_netmap_test.sh\fR (netmap on a VALE switch, with pre-built
+frames, a source prefix and a cookie per query),
+\fBtests/run_dnsqps_cookie_test.sh\fR (the cookies a server sees: random, fixed,
+per-line), \fBtests/run_dnsqps_agent_test.sh\fR (a controller and two agents on
+loopback, against karidns where there is one: the merge, an agent killed in the
+run, an agent that is not ready, a wrong key, bad messages); the libFuzzer
+harnesses \fBfuzz_dnsqps_resp\fR (answers and frames from the network) and
+\fBfuzz_dnsqps_args\fR (options, rc file, query-file lines). The veth and VALE
+tests check correctness; they say nothing about the rate of a NIC.
+.SH SEE ALSO
+\fBdag(1)\fR, \fBkaridns(8)\fR, \fBdnsperf(1)\fR, \fBresperf(1)\fR.

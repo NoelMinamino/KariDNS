@@ -67,7 +67,7 @@ if [ "$BUILD" = yes ]; then
     fi
 else
     echo "==> Packaging the KariDNS binaries of the tree (${ARCH}, version ${VERSION}, package ${PKG_NAME}; --no-build)..."
-    for b in karidns karictl karicheck karidns-tapstat dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
+    for b in karidns karictl karicheck karidns-tapstat dnsqps dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
         [ -x "$b" ] || { echo "ERROR: $b is not built (--no-build)" >&2; exit 1; }
     done
 fi
@@ -90,7 +90,7 @@ fi
 # dependency, so a package linked against it fails to install on hosts without
 # it ("Missing shlib libcrypto.so.12"). Set ALLOW_PORTS_OPENSSL=1 to override.
 if [ "${ALLOW_PORTS_OPENSSL:-0}" != "1" ]; then
-    for b in karidns karictl karicheck karidns-tapstat dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
+    for b in karidns karictl karicheck karidns-tapstat dnsqps dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
         if ldd "$b" 2>/dev/null | grep -E 'lib(crypto|ssl)\.so' | grep -q '/usr/local/'; then
             echo "ERROR: $b links the ports OpenSSL:" >&2
             ldd "$b" | grep -E 'lib(crypto|ssl)\.so' >&2
