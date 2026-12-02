@@ -5918,7 +5918,7 @@ static void test_image_residency_bits(void) {
       }
       CHECK(pressed);
       CHECK(!resident_of(s, zid[1]));                                    /* (no bit is trusted while pressed: the store threads attach) */
-      for (int k = 0; k < 1000 && store_test_res_pressed(); k++) usleep(10000);     /* (two seconds without pages leaving: trusted again) */
+      for (int k = 0; k < 2500 && store_test_res_pressed(); k++) usleep(10000);     /* (ten seconds without pages leaving: trusted again) */
       CHECK(!store_test_res_pressed());
     }
   } else {

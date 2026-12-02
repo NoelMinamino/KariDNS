@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-02" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -1500,13 +1500,14 @@ pass at most once a second, so a store with more than about 4 million mapped
 image pages takes longer than 4 s and its chunks that the workers do not ask
 about lose their trust in between; and the asks), the bits the sweep set; the
 pages the bitmaps cover; the CPU time of the residency thread in microseconds
-(index and images, sweeps and asks); the seconds in which no bit was trusted (in
-the second before, the looks had found 16 or more bits standing for pages that
-had left memory: page reclaim, when a worker trusting such a page would wait for
-the disk; the store threads attach the zones then, as without the worker's
-attach). A chunk is looked at for the workers at most once a second; a clear bit
-in a chunk looked at within the last second is not asked about (the store
-thread's read sets it)
+(index and images, sweeps and asks); the seconds in which no bit was trusted
+(for 10 s after a second in which the looks had found 16 or more bits standing
+for pages that had left memory: page reclaim, when a worker trusting such a page
+would wait for the disk; the store threads attach the zones then, as without the
+worker's attach, and a chunk is trusted again only after a look made once the
+reclaim is over). A chunk is looked at for the workers at most once a second; a
+clear bit in a chunk looked at within the last second is not asked about (the
+store thread's read sets it)
 .TP 8
 \fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
 0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,

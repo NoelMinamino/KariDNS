@@ -1226,6 +1226,7 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
 #define ST_RES_SEEN_ASKED 0x80000000u
 #define ST_RES_TRUST 8u                   /* a set bit of an image page is trusted while its chunk was looked at within this many units (2 s) */
 #define ST_RES_TRUST_PRESSED 0u           /* ... and not at all while the kernel takes image pages away (ST_RES_GONE_PRESSURE): the store threads attach, no worker waits for the disk */
+#define ST_RES_PRESSURE_HOLD_MS 10000u    /* the trust stays withdrawn this long after the last second with ST_RES_GONE_PRESSURE pages found gone */
 #define ST_RES_GONE_PRESSURE 16u          /* bits found standing for a page that had left, in a second, that make the trust short for the next two seconds */
 /* an ask: the store's slot in the residency thread's registry, the segment number, the page of the segment (ST_MAXSEG < 2^11; a page of a segment < 2^50) */
 #define ST_RES_ASK(slot, n, p) ((uint64_t)(slot) << 61 | (uint64_t)(n) << 50 | (uint64_t)(p))
@@ -1236,6 +1237,7 @@ static _Atomic uint64_t g_res_tail, g_res_head;
 static _Atomic bool g_res_ring_made;      /* (the cells' sequence numbers: the first st_res_start()) */
 static _Atomic bool g_res_draining;       /* (one drainer at a time: the residency thread, or a test's store_residency_drain()) */
 static _Atomic bool g_res_live;           /* the residency thread runs (st_res_start() / st_res_stop()) */
+static _Atomic uint32_t g_res_floor;      /* seen[] units: a chunk looked at before this (the end of the last page reclaim) is not trusted until it is looked at again */
 static _Atomic uint32_t g_res_trust = ST_RES_TRUST;   /* the trust of an image bit now (units of 256 ms): short under page reclaim, st_res_pressure() */
 static _Atomic uint64_t g_res_pressed_s;  /* seconds the trust was short (store.cold_page.res_pressed_s) */
 static _Atomic uint64_t g_res_hit, g_res_stale, g_res_miss, g_res_asked, g_res_dropped, g_res_refreshed, g_res_gone, g_res_recorded, g_res_swept, g_res_found, g_res_img_pages, g_res_cpu_us;
@@ -1406,7 +1408,8 @@ static void seg_res_record(const store_t *s, const seg_t *g, uint32_t sn, uint64
       atomic_fetch_or_explicit(&res[p >> 6], bit, memory_order_relaxed);
       atomic_fetch_add_explicit(&g_res_recorded, 1, memory_order_relaxed);
     }
-    if (st_seen_age(atomic_load_explicit(&seen[p / ST_RES_SCAN], memory_order_relaxed), now) > ST_RES_TRUST / 2) seg_res_ask_chunk(s, g, sn, p / ST_RES_SCAN);
+    if (atomic_load_explicit(&g_res_trust, memory_order_relaxed) != ST_RES_TRUST_PRESSED &&      /* (no look for the workers during a reclaim: they trust nothing then) */
+        st_seen_age(atomic_load_explicit(&seen[p / ST_RES_SCAN], memory_order_relaxed), now) > ST_RES_TRUST / 2) seg_res_ask_chunk(s, g, sn, p / ST_RES_SCAN);
   }
 }
 
@@ -1671,17 +1674,22 @@ static bool st_res_sweep_img(unsigned i, st_res_cur_t *c) {
   }
   return more;
 }
-/* the trust of an image bit (the residency thread, once a second): none (ST_RES_TRUST_PRESSED) for two seconds after a second in which the looks found ST_RES_GONE_PRESSURE or more bits standing
- * for pages that had left memory.  Under page reclaim a page looked at a second ago may have left since, and a worker that trusts it waits for the disk; then the workers park as before fix B */
+/* the trust of an image bit (the residency thread, once a second): none (ST_RES_TRUST_PRESSED) for ST_RES_PRESSURE_HOLD_MS after a second in which the looks found
+ * ST_RES_GONE_PRESSURE or more bits standing for pages that had left memory.  Under page reclaim a page looked at a second ago may have left since, and a worker that trusts it waits for the disk;
+ * then the workers park as before fix B, and the store threads' reads ask for no look (seg_res_record()).  The hold is long: a short one let the trust come back while the kernel was still
+ * taking pages.  When it ends,
+ * the looks made during the reclaim vouch for nothing (g_res_floor): a chunk is trusted again once it is looked at after the end */
 static void st_res_pressure(void) {
   static uint64_t last_ms, last_gone, until_ms;
   const uint64_t now = st_now_ms();
   if (now - last_ms < 1000u) return;
   const uint64_t gone = atomic_load_explicit(&g_res_gone, memory_order_relaxed);
-  if (last_ms && gone - last_gone >= ST_RES_GONE_PRESSURE) until_ms = now + 2000u;
+  if (last_ms && gone - last_gone >= ST_RES_GONE_PRESSURE) until_ms = now + ST_RES_PRESSURE_HOLD_MS;
   const bool pressed = now < until_ms;
   if (pressed && last_ms) atomic_fetch_add_explicit(&g_res_pressed_s, (now - last_ms + 500u) / 1000u, memory_order_relaxed);
-  atomic_store_explicit(&g_res_trust, pressed ? ST_RES_TRUST_PRESSED : ST_RES_TRUST, memory_order_relaxed);
+  if (!pressed && atomic_load_explicit(&g_res_trust, memory_order_relaxed) == ST_RES_TRUST_PRESSED)
+    atomic_store_explicit(&g_res_floor, st_seen_now(), memory_order_relaxed);     /* (the looks made during the reclaim vouch for nothing now) */
+  atomic_store_explicit(&g_res_trust, pressed ? ST_RES_TRUST_PRESSED : ST_RES_TRUST, memory_order_release);
   last_ms = now;
   last_gone = gone;
 }
@@ -9479,11 +9487,13 @@ bool store_image_resident(const store_t *cs, const store_zone_t *z) {
     atomic_fetch_add_explicit(&g_res_stale, b - a + 1, memory_order_relaxed);
     return false;
   }
-  const uint32_t now = st_seen_now();
+  const uint32_t now = st_seen_now(), floor = atomic_load_explicit(&g_res_floor, memory_order_relaxed);
   bool all = true;
   for (uint64_t p = a; p <= b; p++) {
     const uint64_t c = p / ST_RES_SCAN;
-    const uint32_t age = st_seen_age(atomic_load_explicit(&seen[c], memory_order_relaxed), now);
+    const uint32_t sv = atomic_load_explicit(&seen[c], memory_order_relaxed);
+    /* (a look before the floor, made during a reclaim, counts as no look) */
+    const uint32_t bf = st_seen_age(sv, floor), age = bf != 0 && bf < 0x40000000u ? ST_RES_SEEN_MASK : st_seen_age(sv, now);
     if ((atomic_load_explicit(&res[p >> 6], memory_order_relaxed) >> (p & 63)) & 1u) {
       if (age <= trust) {
         atomic_fetch_add_explicit(&g_res_hit, 1, memory_order_relaxed);
