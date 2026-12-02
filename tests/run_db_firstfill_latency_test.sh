@@ -64,6 +64,7 @@ cleanup() {
     for p in $QPIDS; do kill "$p" 2>/dev/null; done
     for p in ${DIAG_PIDS:-} ${DIAG_DT:-}; do kill "$p" 2>/dev/null; done
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
+    [ -n "${ARC_MAX0:-}" ] && sysctl vfs.zfs.arc.max="$ARC_MAX0" > /dev/null 2>&1      # (host_room lowered it: the host's value back)
     # (dtrace's modules stay loaded: on a busy FreeBSD 15.1 host `kldunload dtraceall` with no consumer panicked the kernel, a double fault in a call of
     #  dtrace.ko`dtrace_trap, the trap hook, once its text was gone)
     kari_kill_conf "$T/a.conf"
@@ -276,7 +277,8 @@ EOF
     DIAG_PIDS="$DIAG_PIDS $!"
     diag_dtrace_start
 }
-# the memory of the host (pages of vm.stats.vm, swap) and its largest processes: who holds the RAM when a fill starts (printed, not gated)
+# the memory of the host and who holds it when a fill starts (printed, not gated): the page counts and swap, the largest processes, and what wires memory
+# outside the processes: the ZFS ARC, tmpfs and md(4) disks, System V shared memory, the largest UMA zones of the kernel
 host_mem() {
     pg=$(sysctl -n hw.pagesize 2>/dev/null); pg=${pg:-4096}
     m=""
@@ -285,27 +287,52 @@ host_mem() {
     done
     echo "  host memory: physmem=$(( $(sysctl -n hw.physmem 2>/dev/null || echo 0) / 1048576 ))M$m swap used=$(swapinfo -k 2>/dev/null | awk 'NR > 1 { u = $3 } END { print int(u / 1024) "M" }')"      # (the last line: the device, or the Total of several)
     echo "  largest processes (RSS KB): $(ps -ax -o rss= -o comm= 2>/dev/null | sort -rn | head -6 | awk '{ printf "%s %s; ", $2, $1 }')"
+    a=$(sysctl -n kstat.zfs.misc.arcstats.size 2>/dev/null) && a="zfs arc=$((a / 1048576))M arc.max=$(( $(sysctl -n vfs.zfs.arc.max 2>/dev/null || echo 0) / 1048576 ))M c_max=$(( $(sysctl -n kstat.zfs.misc.arcstats.c_max 2>/dev/null || echo 0) / 1048576 ))M"
+    echo "  host memory detail: ${a:-zfs none}; tmpfs: $(df -k -t tmpfs 2>/dev/null | awk 'NR > 1 { printf "%s %dM; ", $6, $3 / 1024 }')md: $(mdconfig -l -v 2>/dev/null | awk '$1 ~ /^md[0-9]/ { printf "%s %s %s; ", $1, $2, $3 }')shm: $(ipcs -mb 2>/dev/null | awk '$1 == "m" { s += $7 } END { print int(s / 1048576) "M" }'); uma: $(vmstat -z 2>/dev/null | awk -F '[:,] *' 'NR > 1 { printf "%d=%s\n", $2 * $4 / 1048576, $1 }' | sort -rn | head -4 | awk -F = '{ printf "%s %sM; ", $2, $1 }')tmpdir ${TMPDIR:-/tmp}: $(du -sk "${TMPDIR:-/tmp}" 2>/dev/null | awk '{ print int($1 / 1024) "M" }')"
 }
 # Room for the fill (flake row 103b).  A fill of 200000 zones adds about 1 GB to the host (measured: the server's RSS up to 490 MB, of which 270 MB the mapped
-# store; the store files 275 MB and the database 290 MB in the page cache).  On a host whose RAM is full (the page cache of the tests before: FreeBSD keeps
-# the free pages at v_free_target) the page daemon then reclaims during the fill, and on a CI runner its scan held the server's pmap mutex up to 0.7 s.
-# So before a fill the test asks the kernel for FFL_ROOM_MB above the free target: a process touches that much memory and exits (the page daemon takes it
-# from the page cache, or the swap, now and not during the fill).  A host that cannot give it fails here, with its memory, before any query is sent.
+# store; the store files 275 MB and the database 290 MB in the page cache).  With the RAM full the page daemon reclaims during the fill, and on a CI runner its
+# scan held the server's pmap mutex up to 0.7 s.  The CI runners (6 GB, ZFS) had 5 GB wired before this test: the ARC, whose default maximum is the RAM less
+# 1 GB, grown by the tests before.  So before a fill the test makes FFL_ROOM_MB free above the free target: it lowers vfs.zfs.arc.max by what is missing
+# (not below the ARC's minimum; the value of the host is put back at the end of the test), then a process touches the room and exits, up to 4
+# times (the ARC and the page cache give their memory back now, not during the fill).  A host that still cannot give it fails here, with its memory, before
+# any query is sent.
 ROOM_MB=${FFL_ROOM_MB:-1300}
+ARC_MAX0=""
 host_room() {   # host_room LABEL: true when the free pages are ROOM_MB above the free target (made so if needed)
     pg=$(sysctl -n hw.pagesize 2>/dev/null) || return 0              # (no vm.stats: nothing is checked)
     fr() { echo $(( ($(sysctl -n vm.stats.vm.v_free_count) - $(sysctl -n vm.stats.vm.v_free_target)) * pg / 1048576 )); }
     room=$(fr)
     [ "$room" -ge "$ROOM_MB" ] && { echo "  room for the fill: ${room} MB free above the free target"; return 0; }
-    # (no more than the memory that is not wired, less 512 MB: the room is taken from the page cache and idle processes, never from the kernel)
-    cap=$(( ($(sysctl -n hw.physmem) / 1048576) - $(sysctl -n vm.stats.vm.v_wire_count) * pg / 1048576 - 512 ))
-    want=$(( ROOM_MB + 64 )); [ "$want" -le "$cap" ] || want=$cap      # (all of it: the process takes the free pages first, and what it gives back at its end is what it held)
     t0=$(now_ms)
-    [ "$want" -gt 0 ] && perl -e '$x = chr(1) x ($ARGV[0] * 1048576); 1' "$want" 2>/dev/null
+    arc=$(sysctl -n kstat.zfs.misc.arcstats.size 2>/dev/null); amin=$(sysctl -n kstat.zfs.misc.arcstats.c_min 2>/dev/null)
+    how=""
+    floor=$(( ${amin:-0} + 67108864 ))      # (the ARC's minimum and 64 MB: a maximum at the minimum is refused)
+    if [ -n "$arc" ] && [ -n "$amin" ] && [ "$arc" -gt $((floor + 67108864)) ]; then
+        [ -n "$ARC_MAX0" ] || ARC_MAX0=$(sysctl -n vfs.zfs.arc.max)
+        nmax=$(( arc - (ROOM_MB + 256 - room) * 1048576 )); [ "$nmax" -ge "$floor" ] || nmax=$floor
+        if sysctl vfs.zfs.arc.max="$nmax" > /dev/null 2>&1; then
+            i=0; while [ $i -lt 20 ] && [ "$(sysctl -n kstat.zfs.misc.arcstats.size)" -gt $((nmax + 67108864)) ]; do sleep 0.1; i=$((i + 1)); done      # (up to 2 s: the ARC gives most back only under the pressure of the touch below)
+            how="the ZFS ARC limited to $((nmax / 1048576)) MB (it held $((arc / 1048576)) MB, now $(( $(sysctl -n kstat.zfs.misc.arcstats.size) / 1048576 )) MB); "
+        else
+            how="(vfs.zfs.arc.max=$nmax refused) "
+        fi
+    fi
+    # A process touches the room and exits: no more than the memory that is not wired, less 512 MB, so it never takes from the kernel.  The ARC gives its
+    # memory back under that pressure (and the kernel's caches with it, which lowers the wired count), so up to 4 rounds, each with the wired count of then.
+    k=0; touched=""
+    while [ $k -lt 4 ] && [ "$(fr)" -lt "$ROOM_MB" ]; do
+        cap=$(( ($(sysctl -n hw.physmem) / 1048576) - $(sysctl -n vm.stats.vm.v_wire_count) * pg / 1048576 - 512 ))
+        want=$(( ROOM_MB + 64 )); [ "$want" -le "$cap" ] || want=$cap      # (all of it: the process takes the free pages first, and what it gives back at its end is what it held)
+        [ "$want" -gt 0 ] || break
+        perl -e '$x = chr(1) x ($ARGV[0] * 1048576); 1' "$want" 2>/dev/null
+        touched="$touched${touched:+ + }$want MB"
+        k=$((k + 1))
+    done
     room2=$(fr)
-    echo "  room for the fill: $room MB free above the free target; $want MB asked of the kernel in $(( $(now_ms) - t0 )) ms: $room2 MB"
+    echo "  room for the fill: $room MB free above the free target; ${how}touched ${touched:-nothing}: $room2 MB, in $(( $(now_ms) - t0 )) ms"
     [ "$room2" -ge "$ROOM_MB" ] && return 0
-    fail "$1: host memory below $ROOM_MB MB above the free target before the test ($room2 MB after asking the kernel for $want MB): the fill would run into page reclaim, not run"
+    fail "$1: host memory below $ROOM_MB MB above the free target before the test ($room2 MB after making room): the fill would run into page reclaim, not run"
     host_mem
     return 1
 }

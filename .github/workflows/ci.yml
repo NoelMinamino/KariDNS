@@ -577,6 +577,9 @@ jobs:
             # --skip-allow tests/ci_skip_allow.txt: a SKIP line that the list does not name fails its test (what this suite checks is fixed there);
             # KARIDNS_TEST_REQUIRE=1: the tests that know it fail instead of SKIPping (libidn2, mandoc)
             export KARIDNS_TEST_REQUIRE=1
+            # the ZFS ARC of the 6 GB VM at most 2 GB: by default it grows to the RAM less 1 GB, wired, and was 5 GB of 6 when the first fill of
+            # tests/run_db_firstfill_latency_test.sh started (CI flake row 103b: the fill ran into page reclaim; the test now fails such a host at once)
+            sysctl vfs.zfs.arc.max=2147483648 || true
             RUN=0
             make coverage-run COV_SHARD="$SHARD/4" COV_SUITE_OPTS="--skip-allow tests/ci_skip_allow.txt" < /dev/null || RUN=$?
             echo "make coverage-run took $(( $(date +%s) - START ))s (exit $RUN)"
@@ -588,7 +591,7 @@ jobs:
             # a query to a test's server that got no answer on a try, in a test that passed (tests/lib_proc.sh kari_noanswer_diag: CI flake rows 9, 90)
             grep -h -E -A70 '^ *(\(note: [0-9]+ of the tries|\[no answer diag\])' tests/.test_logs/test_*.log | grep -v '^ *\[ OK \]' | head -400 || true
             # the memory of the runner before each first fill of run_db_firstfill_latency_test and the room made for it (CI flake row 103b)
-            grep -h -E '^ *(== the first fill|host memory:|largest processes|room for the fill)' tests/.test_logs/test_*.log || true
+            grep -h -E '^ *(== the first fill|host memory:|host memory detail:|largest processes|room for the fill|.FAIL. .*host memory below)' tests/.test_logs/test_*.log || true
             echo "::endgroup::"
 
             echo "::group::📦 [Result] the profile data and the status of this part"
