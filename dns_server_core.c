@@ -2097,6 +2097,14 @@ typedef struct {
 } stopshare_t;
 static stopshare_t g_stopshare_fallback;
 static stopshare_t *g_stopshare = &g_stopshare_fallback;
+/* 0.7 reply admission (reply_admit()): for each router f and worker w, the sent_ms of the last reply frame router f took from w's queue and sent on to
+ * its client (0: none yet).  Written by the router (one writer per entry), read by the worker, both relaxed: it is a time, nothing is ordered by it.
+ * In the shared area of ipcd_init(), mapped before the fork (no descriptor, no right in the sandbox), released with the processes. */
+typedef struct {
+  _Atomic uint32_t ms[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
+} replyseen_t;
+static replyseen_t g_replyseen_fallback;
+static replyseen_t *g_replyseen = &g_replyseen_fallback;
 
 /* The value of a numeric sysctl for a log line, -1 when it cannot be read. */
 static long long sysctl_num(const char *name) {
@@ -2167,6 +2175,7 @@ static const char *const g_ipcd_names[IPCD_COUNT] = {
   "router.reply.short", "router.reply.bad_length", "router.reply.bad_socket", "router.client.dropped_full", "router.client.dropped_error",
   "worker.rx.short", "worker.rx.bad_length", "worker.reply.dropped_full", "worker.reply.dropped_error", "worker.async.dropped_full",
   "worker.udp.truncated", "worker.udp.short", "router.reply.cut", "router.client.retried", "worker.reply.retried",
+  "worker.admit.paused", "worker.admit.paused_ms", "worker.admit.dropped_stale",
 };
 _Static_assert(sizeof(g_ipcd_names) / sizeof(g_ipcd_names[0]) == IPCD_COUNT, "a name for every IPC counter");
 /* udp-receive backend: the queries each worker read from its own UDP sockets (ipcworker.<w>.queries).  The workers are threads of the Backend, which
@@ -2175,7 +2184,8 @@ static struct { alignas(64) _Atomic uint64_t n; } g_ipcd_wrecv[KARIDNS_WORKER_TH
 
 STATIC_TEST void ipcd_init(void) {
   if (g_ipcd_slots) return;
-  void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+  void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t) + sizeof(replyseen_t), PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANON, -1, 0);
   if (p == MAP_FAILED) {
     syslog(LOG_WARNING, "[IPC] cannot map the shared drop counters (%m): what the routers drop is not counted in karictl ipcstats");
     return;
@@ -2183,6 +2193,7 @@ STATIC_TEST void ipcd_init(void) {
   g_ipcd_slots = p;                  /* (zero filled) */
   g_sockbuf_sizes = (sockbuf_sizes_t *)(g_ipcd_slots + IPCD_SLOTS);
   g_stopshare = (stopshare_t *)(g_sockbuf_sizes + 1);
+  g_replyseen = (replyseen_t *)(g_stopshare + 1);
   g_ipcd_self = &g_ipcd_slots[IPCD_BACKEND_SLOT];
 }
 
@@ -2220,6 +2231,11 @@ uint64_t ipcd_total(ipcd_t c) {
   return t;
 }
 
+/* A counter of ipc.dropped.total: not a spill or a retry (served), a cut (a datagram: its bad frame is counted), a pause of the admission (nothing dropped) */
+bool ipcd_is_loss(ipcd_t c) {
+  return c != IPCD_RTW_SPILLED && c != IPCD_RREP_CUT && c != IPCD_RCLI_RETRIED && c != IPCD_WREP_RETRIED && c != IPCD_WADMIT_PAUSED && c != IPCD_WADMIT_PAUSED_MS;
+}
+
 /* The reply of `karictl ipcstats`: "ipc.<name>=<n>" lines, then ipc.dropped.total (every counter but the spills: a spilled query was served by
  * another worker).  Text, so that a karictl of another version still reads it. */
 size_t ipcd_format(char *buf, size_t cap) {
@@ -2227,7 +2243,7 @@ size_t ipcd_format(char *buf, size_t cap) {
   uint64_t dropped = 0;
   for (int i = 0; i < IPCD_COUNT; i++) {
     const uint64_t v = ipcd_total((ipcd_t)i);
-    if (i != IPCD_RTW_SPILLED && i != IPCD_RREP_CUT && i != IPCD_RCLI_RETRIED && i != IPCD_WREP_RETRIED) dropped += v;   /* (a spill and a retry are served; a cut is a datagram, its bad frame is counted) */
+    if (ipcd_is_loss((ipcd_t)i)) dropped += v;
     int w = snprintf(buf + len, cap - len, "ipc.%s=%llu\n", g_ipcd_names[i], (unsigned long long)v);
     if (w < 0 || (size_t)w >= cap - len) return len;
     len += (size_t)w;
@@ -2449,6 +2465,155 @@ static int ipc_send_frames_wait(int fd, struct iovec *iov, int cnt, ipc_wait_t *
   return e;
 }
 
+/* ---- 0.7 reply admission: a worker takes no query whose reply would wait too long for its router ----
+ * Found on a 1 vCPU VPS under host CPU steal (2026-12-02): the router, starved, sent ~2-2.5k replies/s; the worker went on answering into its queue to
+ * the router (the sender's SO_SNDBUF, udp-sndbuf-size: 4 MB), which then held seconds of replies, and every reply left after its client's 1 s time-out:
+ * goodput ~0 at 10k-40k qps although ~5k/s could be answered in time.  A queue sized in octets cannot say how long it is in time, so the worker
+ * measures the time: each reply frame carries the time the worker sent it (udp_ipc_t.sent_ms), the router publishes the sent_ms of the last frame it
+ * took and sent on to the client (g_replyseen, shared area), and the worker, which knows when it sent what (reply_age_t), has the age of the oldest
+ * reply still waiting in its queue (reply_age_ms()).  While that age is REPLY_ADMIT_MS or more the worker reads no query whose reply would go into
+ * that queue (its UDP sockets, the router's queue of queries, the sockets of the others it would steal from): the queries stay in the kernel's socket
+ * buffer, which drops what does not fit -- overload is decided at admission, and an answer that was made is never dropped for being late.  It looks
+ * again every IPC_REPLY_PAUSE_US (the worker's kevent() wait) and reads on when the age is below REPLY_ADMIT_MS.
+ * What waited in the socket while it was not read is old: a source the admission left unread and that has not been read empty for QUERY_ADMIT_MS
+ * or more is read empty without an answer when reading resumes (admit_stale_drop(), counted as worker.admit.dropped_stale): answering a query that
+ * already waited that long in our own buffer only adds a late answer and keeps the queue of replies full; the queries that come after it are fresh.
+ * It never happens without a preceding pause, so a busy worker whose router keeps up never drops a query here.
+ * REPLY_ADMIT_MS = 200: a router that keeps up holds a reply for microseconds to a millisecond, and the existing wait for a full queue
+ * (IPC_REPLY_BUDGET_US, 50 ms) handles a burst in octets below it.  QUERY_ADMIT_MS = 500: a query that waited less can still be answered inside the
+ * client's 1 s (its reply then waits at most REPLY_ADMIT_MS, and the router and the network need a margin), so a router held for a few hundred ms
+ * (or the 100-200 ms stop of tests/run_ipc_drops_test.sh E2) costs no query; one value for both would drop those that could still be answered.  Nothing changes when the router keeps up: one clock read and one load of the shared entry per batch.
+ * Rule 2: no descriptor, no new right: the shared area exists since the start (ipcd_init()), the reads and the recv() are on the worker's own sockets. */
+#define REPLY_ADMIT_MS 200
+#define QUERY_ADMIT_MS 500
+STATIC_TEST bool g_reply_admit;         /* on in the Backend when the shared area exists (backend main, before the workers start): off in a unit test */
+
+STATIC_TEST uint32_t admit_now_ms(void) {
+  struct timespec ts;
+#ifdef CLOCK_MONOTONIC_FAST
+  clock_gettime(CLOCK_MONOTONIC_FAST, &ts);   /* (the tick: enough for 200 ms, and cheaper than CLOCK_MONOTONIC) */
+#else
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+  const uint32_t v = (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+  return v ? v : 1;                             /* (0 is "none") */
+}
+
+/* (reply_age_t: dns_server_internal.h) */
+static _Thread_local reply_age_t t_reply_age[KARIDNS_ROUTER_THREADS_MAX];
+
+static reply_age_t *reply_age_of(int fd) {
+  reply_age_t *free_slot = NULL;
+  for (int i = 0; i < KARIDNS_ROUTER_THREADS_MAX; i++) {
+    if (t_reply_age[i].fd1 == fd + 1) return &t_reply_age[i];
+    if (!free_slot && t_reply_age[i].fd1 == 0) free_slot = &t_reply_age[i];
+  }
+  if (free_slot) free_slot->fd1 = fd + 1;     /* (a worker has at most one queue per router; an asynchronous thread that sends on more is never asked) */
+  return free_slot;
+}
+
+/* The age in ms of the oldest reply of this queue that the router has not taken, given seen (the router's g_replyseen entry) and now.  The queue is
+ * FIFO: everything sent up to seen is taken.  Nothing sent after seen: 0, and first_ms is cleared.  Else the oldest waiting reply was sent at the
+ * later of first_ms and seen (first_ms: no send of this thread before it is waiting, the earlier ones were taken).  ms times compare modulo 2^32. */
+STATIC_TEST uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now) {
+  if (a->last_ms == 0) return 0;
+  if (seen != 0 && (int32_t)(a->last_ms - seen) <= 0) {
+    a->first_ms = 0;
+    return 0;
+  }
+  uint32_t head = a->first_ms ? a->first_ms : a->last_ms;
+  if (seen != 0 && (int32_t)(seen - head) > 0) head = seen;
+  const int32_t d = (int32_t)(now - head);
+  return d > 0 ? (uint32_t)d : 0;
+}
+
+/* A send of this thread on fd at now (ipc_reply_flush()) */
+static void reply_age_sent(int fd, uint32_t now) {
+  reply_age_t *a = reply_age_of(fd);
+  if (!a) return;
+  if (a->first_ms == 0) a->first_ms = now;
+  a->last_ms = now;
+}
+
+/* The router f took the frames up to sent_ms of worker w's queue and sent them on (the router's IPC read loop) */
+STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
+  if (sent_ms == 0 || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
+  _Atomic uint32_t *p = &g_replyseen->ms[f][w];
+  if (atomic_load_explicit(p, memory_order_relaxed) != sent_ms) atomic_store_explicit(p, sent_ms, memory_order_relaxed);   /* (a store per ms at most) */
+}
+
+/* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
+STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
+  if (!g_reply_admit) return true;
+  const int w = pass->worker_idx;
+  if (fd < 0 || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return true;
+  reply_age_t *a = reply_age_of(fd);
+  const uint32_t now = admit_now_ms();
+  pass->adm_now = now;
+  if (!a) return true;
+  const bool open = reply_age_ms(a, atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed), now) < REPLY_ADMIT_MS;
+  if (!open && a->closed_ms == 0) {
+    a->closed_ms = now;
+    ipcd_add(IPCD_WADMIT_PAUSED, 1);
+  } else if (open && a->closed_ms != 0) {
+    ipcd_add(IPCD_WADMIT_PAUSED_MS, (uint64_t)(uint32_t)(now - a->closed_ms));
+    a->closed_ms = 0;
+  }
+  return open;
+}
+
+/* A source that waited QUERY_ADMIT_MS or more unread is read empty without an answer (see above); bounded, as datagrams may come as fast as they
+ * are read: what comes during it is fresh.  recv() on the worker's own descriptor (CAP_RECV); a datagram longer than the buffer is dropped whole */
+#define ADMIT_STALE_MAX (UDP_BATCH_SIZE * 1024)
+static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
+  uint64_t n = 0;
+  uint8_t *const buf = pass->batch->rx_buffers[0];
+  while (n < ADMIT_STALE_MAX) {
+    const ssize_t r = recv(fd, buf, sizeof(pass->batch->rx_buffers[0]), MSG_DONTWAIT);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    n++;
+  }
+  ipcd_add(IPCD_WADMIT_STALE, n);
+  s->drained_ms = pass->adm_now;
+  s->paused = false;
+}
+
+/* Before a batch of the source s (descriptor in_fd) whose replies go on reply_fd (router f's queue): true = read it.  false: it is left waiting (the
+ * worker looks again every IPC_REPLY_PAUSE_US, worker_admit_resume()) */
+STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd) {
+  if (!reply_admit(pass, reply_fd, f)) {
+    if (!s->waiting) {
+      s->waiting = true;
+      pass->adm_nwait++;
+    }
+    if (!s->paused && s->drained_ms == 0) s->drained_ms = pass->adm_now;   /* (never read empty yet: from now) */
+    s->paused = true;
+    return false;
+  }
+  if (s->waiting) {
+    s->waiting = false;
+    pass->adm_nwait--;
+  }
+  if (s->paused && (int32_t)(pass->adm_now - s->drained_ms) >= QUERY_ADMIT_MS) admit_stale_drop(pass, s, in_fd);
+  return true;
+}
+
+/* The source s was read empty (a short batch) */
+static void admit_src_drained(udp_pass_t *pass, admit_src_t *s) {
+  if (!g_reply_admit) return;
+  s->drained_ms = pass->adm_now;
+  s->paused = false;
+}
+
+/* TEST ONLY switch (KARIDNS_TEST_ROUTER_REPLY_US, setup_ipc_tables() of the test build): the router sleeps this long per reply it sends on, a router
+ * starved of CPU (tests/run_reply_admission_test.sh).  0 in a release build */
+STATIC_TEST long g_test_router_reply_us;
+/* TEST ONLY switch (KARIDNS_TEST_REPLY_ADMIT=0, the test build): the admission off, the worker as before it (the same test shows the collapse) */
+STATIC_TEST bool g_test_reply_admit_off;
+
 /* The replies iov[0 .. n) of a worker (iov[i]: the udp_ipc_t header and the reply, batch->tx_iov for a batch) to its router on fd, packed into as
  * few datagrams as fit under g_ipc_pack_max (udp_ipc_pack(): no copy, the iovecs are gathered).  A full queue (EAGAIN / ENOBUFS) is waited for
  * (above); what still cannot go is dropped and counted in replies, not datagrams, as sendmmsg_skip_failed() counts them: a queue still full after
@@ -2458,6 +2623,8 @@ static int ipc_send_frames_wait(int fd, struct iovec *iov, int cnt, ipc_wait_t *
 STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   if (n <= 0) return 0;
   if (n > UDP_BATCH_SIZE) n = UDP_BATCH_SIZE;
+  const uint32_t now_ms = g_reply_admit ? admit_now_ms() : 0;      /* (reply admission: the time each frame was sent, for the router to hand back) */
+  for (int i = 0; i < n; i++) ((udp_ipc_t *)iov[i].iov_base)->sent_ms = now_ms;
   udp_ipc_group_t g[UDP_BATCH_SIZE];
   const int ng = udp_ipc_pack(iov, n, g_ipc_pack_max, g);
   int full = 0, hard = 0, last_err = 0, retried = 0;
@@ -2494,6 +2661,7 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
     hard += g[k].count;
   }
 done:
+  if (now_ms != 0 && full + hard < n) reply_age_sent(fd, now_ms);
   if (full == 0 && t_ipc_nmarked > 0 && fd >= 0) {          /* (a whole batch went: the queue is waited for again) */
     const int s = ipc_mark_slot(fd);
     if (s >= 0) {
@@ -3711,12 +3879,16 @@ static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, in
 int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   if (sock_idx < 0 || sock_idx >= g_be_udp_count || sock_idx >= MAX_BIND_ADDRS) return 0;
   int total = 0, full = 0;
-  while (1) {
+  admit_src_t *const s = &pass->adm_udp[sock_idx];
+  const int f = be_udp_reply_router(pass->worker_idx, g_num_frontend_routers);
+  while (admit_src_take(pass, s, reply_fd, f, fd)) {    /* (0.7 reply admission: no batch while the replies wait for the router) */
     int served;
     const int n_recv = udp_rx_batch(pass, fd, sock_idx, reply_fd, &served);
-    if (n_recv <= 0) break;
-    total += served;
-    if (udp_batch_drained(n_recv)) break;                /* (as the router and the IPC read loop) */
+    if (n_recv > 0) total += served;
+    if (n_recv <= 0 || udp_batch_drained(n_recv)) {     /* (as the router and the IPC read loop) */
+      admit_src_drained(pass, s);
+      break;
+    }
     (void)steal_owner_note(pass->worker_idx, sock_idx, ++full, false);
   }
   (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
@@ -3848,6 +4020,7 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   if (victim < 0 || victim >= g_steal_workers || victim == self || self < 0 || self >= g_steal_workers || a < 0 || a >= g_be_udp_count ||
       a >= MAX_BIND_ADDRS || g_be_udp_fds[victim][a] < 0)
     return 0;
+  if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return 0;   /* (0.7: this worker's replies wait for its router) */
   int served;
   const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
   if (served > 0) {
@@ -3864,6 +4037,75 @@ uint64_t steal_stolen(int w) {
 
 uint64_t steal_lent(int w) {
   return w >= 0 && w < KARIDNS_WORKER_THREADS_MAX ? atomic_load_explicit(&g_steal[w].lent, memory_order_relaxed) : 0;
+}
+
+/* udp-receive frontend: the queries a router sent on this worker's queue active_fd (its end of the pair), batch after batch until one comes back
+ * short; the replies go back on the same pair.  0.7 reply admission: no batch while the replies of that pair wait for the router (admit_src_take()) */
+static void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
+  udp_batch_ctx_t *batch = pass->batch;
+  const int w = pass->worker_idx;
+  int f = -1;
+  for (int r = 0; r < g_num_frontend_routers && r < KARIDNS_ROUTER_THREADS_MAX && w >= 0 && w < KARIDNS_WORKER_THREADS_MAX; r++)
+    if (g_ipc_fds[r][w][1] == active_fd) f = r;
+  admit_src_t *const s = f >= 0 ? &pass->adm_ipc[f] : NULL;
+  while (!s || admit_src_take(pass, s, active_fd, f, active_fd)) {
+    for (int k = 0; k < UDP_BATCH_SIZE; k++) {
+      batch->rx_iov[k].iov_len = sizeof(batch->rx_buffers[k]);
+    }
+    int n_recv = recvmmsg(active_fd, batch->rx_msgs, UDP_BATCH_SIZE, MSG_DONTWAIT, NULL);
+    if (n_recv <= 0) {
+      if (n_recv == 0) {
+        atomic_store(&g_frontend_alive, false);
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        atomic_store(&g_frontend_alive, false);
+      }
+      if (s) admit_src_drained(pass, s);
+      break;
+    }
+
+    pass->active_fd = active_fd;
+    pass->n_tx = 0;
+    pass->woken = false;
+    int n_served = 0;                  /* (the messages that were run: not the ones dropped below) */
+    for (int p = 0; p < n_recv; p++) {
+      ssize_t received = (ssize_t)batch->rx_msgs[p].msg_len;
+      if (received < (ssize_t)sizeof(udp_ipc_t)) {
+        ipcd_add(IPCD_WRX_SHORT, 1);
+        continue;
+      }
+
+      udp_ipc_t *ipc_msg = (udp_ipc_t *)batch->rx_buffers[p];
+      if (ipc_msg->payload_len > received - (ssize_t)sizeof(udp_ipc_t) ||
+          ipc_msg->payload_len < DNS_HEADER_SIZE) {
+        ipcd_add(IPCD_WRX_BADLEN, 1);
+        continue;
+      }
+      udp_one(pass, ipc_msg, batch->rx_buffers[p] + sizeof(udp_ipc_t), ipc_msg->payload_len);
+      n_served++;
+    }
+    atomic_fetch_add_explicit(&pass->ctx->query_count, (uint64_t)n_served, memory_order_relaxed);
+    if (pass->n_tx > 0) {
+      ipc_reply_flush(active_fd, batch->tx_iov, pass->n_tx);
+      pass->n_tx = 0;
+    }
+    if (udp_batch_drained(n_recv)) {
+      if (s) admit_src_drained(pass, s);
+      break;   // the queue was emptied by this batch (EV_CLEAR: a message that comes later raises the event again), as in the router
+    }
+  }
+}
+
+/* 0.7 reply admission: the sources the admission left waiting are read again (the worker's loop calls this after each kevent() while some wait;
+ * each one looks at the age of its replies again first).  Returns the queries of its own UDP sockets that were run */
+static int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
+  const int w = pass->worker_idx;
+  int own = 0;
+  if (w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return 0;
+  for (int a = 0; a < g_be_udp_count && a < MAX_BIND_ADDRS && pass->adm_nwait > 0; a++)
+    if (pass->adm_udp[a].waiting) own += worker_udp_rx(pass, g_be_udp_fds[w][a], a, be_reply_fd);
+  for (int f = 0; f < g_num_frontend_routers && f < KARIDNS_ROUTER_THREADS_MAX && pass->adm_nwait > 0; f++)
+    if (pass->adm_ipc[f].waiting) worker_ipc_rx(pass, g_ipc_fds[f][w][1]);
+  return own;
 }
 
 void *worker_thread_func(void *arg) {
@@ -4061,6 +4303,13 @@ worker_startup_success:;
         park_tp = &steal_ts;
       }
     }
+    /* 0.7 reply admission: while a source waits for the router to take the replies, the worker looks again every IPC_REPLY_PAUSE_US */
+    struct timespec adm_ts;
+    if (pass.adm_nwait > 0 && (!park_tp || park_tp->tv_sec > 0 || park_tp->tv_nsec > IPC_REPLY_PAUSE_US * 1000L)) {
+      adm_ts.tv_sec = 0;
+      adm_ts.tv_nsec = IPC_REPLY_PAUSE_US * 1000L;
+      park_tp = &adm_ts;
+    }
     int n_events = kevent(kq, NULL, 0, ev_list, MAX_EVENTS, park_tp);
     if (steal_active) steal_awake(w);
     if (n_events < 0) {
@@ -4119,49 +4368,7 @@ worker_startup_success:;
         tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
       } else if (ev_list[i].udata == (void *)1) {
         // UDP (IPC経由: recvmmsg / sendmmsg によるバッチ送受信)
-        int active_fd = ev_list[i].ident; // my_ipc_fd
-        while (1) {
-          for (int k = 0; k < UDP_BATCH_SIZE; k++) {
-            batch->rx_iov[k].iov_len = sizeof(batch->rx_buffers[k]);
-          }
-          int n_recv = recvmmsg(active_fd, batch->rx_msgs, UDP_BATCH_SIZE, MSG_DONTWAIT, NULL);
-          if (n_recv <= 0) {
-            if (n_recv == 0) {
-              atomic_store(&g_frontend_alive, false);
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-              atomic_store(&g_frontend_alive, false);
-            }
-            break;
-          }
-
-          pass.active_fd = active_fd;
-          pass.n_tx = 0;
-          pass.woken = false;
-          int n_served = 0;                  /* (the messages that were run: not the ones dropped below) */
-          for (int p = 0; p < n_recv; p++) {
-            ssize_t received = (ssize_t)batch->rx_msgs[p].msg_len;
-            if (received < (ssize_t)sizeof(udp_ipc_t)) {
-              ipcd_add(IPCD_WRX_SHORT, 1);
-              continue;
-            }
-
-            udp_ipc_t *ipc_msg = (udp_ipc_t *)batch->rx_buffers[p];
-            if (ipc_msg->payload_len > received - (ssize_t)sizeof(udp_ipc_t) ||
-                ipc_msg->payload_len < DNS_HEADER_SIZE) {
-              ipcd_add(IPCD_WRX_BADLEN, 1);
-              continue;
-            }
-            udp_one(&pass, ipc_msg, batch->rx_buffers[p] + sizeof(udp_ipc_t), ipc_msg->payload_len);
-            n_served++;
-          }
-          atomic_fetch_add_explicit(&ctx->query_count, (uint64_t)n_served, memory_order_relaxed);
-          if (pass.n_tx > 0) {
-            ipc_reply_flush(active_fd, batch->tx_iov, pass.n_tx);
-            pass.n_tx = 0;
-          }
-          if (udp_batch_drained(n_recv))
-            break;   // the queue was emptied by this batch (EV_CLEAR: a message that comes later raises the event again), as in the router
-        }
+        worker_ipc_rx(&pass, (int)ev_list[i].ident);
       } else if (ev_list[i].filter == EVFILT_READ && (uintptr_t)ev_list[i].udata >= WORKER_UDP_UDATA &&
                  (uintptr_t)ev_list[i].udata < WORKER_UDP_UDATA + MAX_BIND_ADDRS) {
         // UDP (udp-receive backend: this worker's own socket of one listen address; the replies go to a router over the IPC)
@@ -4982,6 +5189,7 @@ process_tcp_client: ;
         }
       }
     }
+    if (pass.adm_nwait > 0) own_udp += worker_admit_resume(&pass, be_reply_fd);   /* (0.7 reply admission: what was left waiting, if the replies no longer wait) */
     if (steal_active && own_udp >= UDP_BATCH_SIZE) {
       /* 0.7 work stealing: this turn read a full batch or more of its own: it has its own work and does not look at the others (with many flows
        * every worker is here near saturation, and pays nothing for the others' marks).  Not "no own query at all": a worker with a few flows of its
@@ -8313,6 +8521,8 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           int cur_sock_idx = -1;
           int cur_fd = -1;
           int tx_count = 0;
+          uint32_t seen_ms = 0;              /* (0.7 reply admission: the sent_ms of the last reply frame of the batch, handed back to the worker) */
+          long n_rep = 0;
 
           for (int k = 0; k < n_recv; k++) {
             /* B3 phase 3: a datagram of a worker holds one or more frames (dns_ipc_frame.h), each a reply as one datagram used to be; every
@@ -8345,11 +8555,13 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
             /* the socket the reply leaves from (hostile input: an index that names no socket of this router, or the socket of a worker whose replies go
              * to another router, is dropped and counted; udp-receive backend: the replying worker's socket of that listen address) */
+            if (msg->sent_ms != 0) seen_ms = msg->sent_ms;  /* (a time the Backend wrote: only handed back to it, never acted on here) */
             const int sfd = router_reply_fd(worker_idx, msg->sock_fd_idx, local_udp_fds, local_num_udp_fds);
             if (sfd < 0) {
               ipcd_add(IPCD_RREP_BADSOCK, 1);
               continue;
             }
+            n_rep++;
 
             /* (a batch of client sends is one socket's, and at most UDP_BATCH_SIZE: one datagram of a worker can hold more replies than that) */
             if (tx_count > 0 && (msg->sock_fd_idx != cur_sock_idx || tx_count == UDP_BATCH_SIZE)) {
@@ -8421,6 +8633,12 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             router_send_clients(cur_fd, fctx->cli_tx_msgs, tx_count, &tx_stuck[cur_sock_idx]);
             tx_count = 0;
           }
+          if (g_test_router_reply_us > 0 && n_rep > 0) {   /* (TEST ONLY: a router starved of CPU, see g_test_router_reply_us) */
+            const long us = g_test_router_reply_us * n_rep;
+            const struct timespec d = { us / 1000000L, (us % 1000000L) * 1000L };
+            nanosleep(&d, NULL);
+          }
+          reply_seen_publish(router_id, worker_idx, seen_ms);   /* (0.7 reply admission: after the replies were sent on to the clients) */
           if (udp_batch_drained(n_recv))
             break;   // (as for the UDP sockets above)
         }
@@ -8689,6 +8907,10 @@ STATIC_TEST void setup_ipc_tables(int num_workers) {
    * receiver's SO_RCVBUF does not limit it, measured on 15.1) */
   const char *tb = getenv("KARIDNS_TEST_IPC_REPLY_BUDGET_US"), *tq = getenv("KARIDNS_TEST_IPC_REPLY_QUEUE");
   if (tb && *tb) g_ipc_reply_budget_us = atol(tb);
+  const char *trr = getenv("KARIDNS_TEST_ROUTER_REPLY_US");   /* (0.7 reply admission: tests/run_reply_admission_test.sh, a slow router) */
+  if (trr && atol(trr) > 0) g_test_router_reply_us = atol(trr);
+  const char *tra = getenv("KARIDNS_TEST_REPLY_ADMIT");
+  if (tra && strcmp(tra, "0") == 0) g_test_reply_admit_off = true;
   if (tq && atoi(tq) > 0) {
     const int q = atoi(tq);
     for (int f = 0; f < g_num_frontend_routers; f++)
@@ -10169,6 +10391,7 @@ int main(int argc, char **argv) {
   if (pthread_create(&control_thread, NULL, control_thread_func, NULL) != 0)
     backend_exit(1);
 
+  g_reply_admit = g_ipcd_slots != NULL && g_num_frontend_routers > 0 && !g_test_reply_admit_off;   /* (0.7 reply admission: the routers hand the times back in the shared area) */
   for (int i = 0; i < num_workers; i++) {
     if (pthread_create(&threads[i], NULL, worker_thread_func, &ctxs[i]) != 0)
       backend_exit(EXIT_FAILURE);

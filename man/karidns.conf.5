@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-02" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -384,7 +384,13 @@ receiver's \fBSO_RCVBUF\fR does not limit it), so this is the size of the queue
 of the replies of each worker to its router (and of the queries of a router to a
 worker). A worker whose queue is full waits for its router (pauses of 1 ms) for
 at most 50 ms per batch before it drops (0.7; \fBipc.worker.reply.retried\fR in
-\fBkarictl ipcstats\fR).
+\fBkarictl ipcstats\fR). Because a queue sized in octets can hold seconds of
+replies when the router is short of CPU (a small VM under host CPU steal), a
+worker also measures how long its oldest reply has waited for the router: from
+200 ms on it reads no new query until the router has caught up, and a socket it
+had stopped reading for 500 ms or more is read without an answer when it reads
+again (0.7 reply admission: a query that waits so long would be answered after
+the client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl ipcstats\fR).
 .TP 8
 \fBtcp\-mss <n>;\fR
 \fIDefault:\fR not set (OS default)

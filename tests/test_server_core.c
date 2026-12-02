@@ -2962,6 +2962,109 @@ static void test_ipc_reply_backpressure(void) {
     printf("  -> ipc_reply_flush backpressure passed.\n");
 }
 
+/* 0.7 reply admission: the age of the oldest reply the router has not taken (reply_age_ms()), the decision (reply_admit(): closed at REPLY_ADMIT_MS
+ * = 200, open again when the router hands back the time of the last frame), the stamp each frame carries (ipc_reply_flush()), and a source left
+ * unread (admit_src_take(): waiting, read again, and read empty without an answer only when it was paused and not read empty for 500 ms) */
+static void test_reply_admission(void) {
+    printf("[TEST] Server Core: reply admission: the age of the replies that wait for the router decides whether the worker reads queries...\n");
+    /* the age, with times given */
+    reply_age_t a;
+    memset(&a, 0, sizeof(a));
+    assert(reply_age_ms(&a, 0, 5000) == 0);                                  /* (nothing sent) */
+    a.first_ms = a.last_ms = 1000;
+    assert(reply_age_ms(&a, 0, 1100) == 100 && reply_age_ms(&a, 0, 1300) == 300);   /* (no frame taken yet: from the first send) */
+    assert(reply_age_ms(&a, 999, 1300) == 300);                              /* (an older frame taken) */
+    assert(reply_age_ms(&a, 1000, 9000) == 0 && a.first_ms == 0);           /* (everything taken: 0 however late, and the first send forgotten) */
+    a.first_ms = 5000; a.last_ms = 5100;                                     /* (sends at 5000 .. 5100 after an idle time) */
+    assert(reply_age_ms(&a, 1000, 5150) == 150);                            /* (the old frame taken: the age is from 5000, not from 1000) */
+    assert(reply_age_ms(&a, 5050, 5300) == 250);                            /* (taken up to 5050: from there) */
+    assert(reply_age_ms(&a, 5100, 5300) == 0);
+    a.first_ms = a.last_ms = 0xFFFFFF00u;                                    /* (the ms counter wraps) */
+    assert(reply_age_ms(&a, 0, 0x40u) == 0x140u && reply_age_ms(&a, 0xFFFFFF00u, 0x40u) == 0);
+    a.first_ms = 0; a.last_ms = 7000;                                        /* (no first send known: from the last) */
+    assert(reply_age_ms(&a, 6000, 7100) == 100);
+
+    /* the decision on a real pair: worker 3, router 1 */
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
+    udp_batch_ctx_t *b = malloc(sizeof(*b));
+    assert(b);
+    udp_pass_t pass;
+    memset(&pass, 0, sizeof(pass));
+    pass.batch = b;
+    pass.worker_idx = 3;
+    static alignas(8) uint8_t rb[UDP_IPC_BUFFER_SIZE];
+    const bool on0 = g_reply_admit;
+    /* off (a unit test, a Backend without the shared area): always open, and the frames carry no time */
+    g_reply_admit = false;
+    b->tx_iov[0].iov_base = b->tx_buffers[0];
+    b->tx_iov[0].iov_len = ipcf_put(b->tx_buffers[0], 0, 0, 20);
+    ((udp_ipc_t *)b->tx_buffers[0])->sent_ms = 77;
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0 && ((const udp_ipc_t *)rb)->sent_ms == 0);
+    assert(reply_admit(&pass, sv[0], 1));
+    g_reply_admit = true;
+    reply_seen_publish(1, 3, 0);                                             /* (0: no change) */
+    const uint64_t p0 = ipcd_total(IPCD_WADMIT_PAUSED), pm0 = ipcd_total(IPCD_WADMIT_PAUSED_MS), st0 = ipcd_total(IPCD_WADMIT_STALE);
+    /* a reply sent: it carries the time; at once the age is small, open */
+    const uint32_t t0 = admit_now_ms();
+    b->tx_iov[0].iov_len = ipcf_put(b->tx_buffers[0], 0, 0, 20);
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p0);
+    /* the router does not take it for 250 ms: closed, one pause counted (and only one while it stays closed) */
+    usleep(250000);
+    assert(!reply_admit(&pass, sv[0], 1) && !reply_admit(&pass, sv[0], 1));
+    assert(ipcd_total(IPCD_WADMIT_PAUSED) == p0 + 1);
+    usleep(100000);                                                          /* (closed for 100 ms) */
+    /* the router takes it and hands its time back (what the router reads from the frame): open, the time of the pause counted */
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    const uint32_t sent = ((const udp_ipc_t *)rb)->sent_ms;
+    assert(sent != 0 && (int32_t)(sent - t0) >= 0 && (int32_t)(sent - t0) < 100);
+    reply_seen_publish(1, 3, sent);
+    reply_seen_publish(-1, 3, sent); reply_seen_publish(1, KARIDNS_WORKER_THREADS_MAX, sent);   /* (out of range: ignored) */
+    assert(reply_admit(&pass, sv[0], 1));
+    assert(ipcd_total(IPCD_WADMIT_PAUSED_MS) >= pm0 + 80 && ipcd_total(IPCD_WADMIT_PAUSED_MS) < pm0 + 5000);
+    /* another router's entry is not this queue's */
+    assert(reply_admit(&pass, sv[0], -1) && reply_admit(&pass, -1, 1));
+
+    /* a source left unread: waiting while closed, read again when open, its queries read empty without an answer only when paused and not read empty for 500 ms */
+    int in[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, in) == 0);
+    fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL, 0) | O_NONBLOCK);
+    admit_src_t s;
+    memset(&s, 0, sizeof(s));
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);                       /* (a reply the router does not take) */
+    usleep(250000);
+    assert(!admit_src_take(&pass, &s, sv[0], 1, in[1]) && s.waiting && s.paused && pass.adm_nwait == 1 && s.drained_ms == pass.adm_now);
+    assert(!admit_src_take(&pass, &s, sv[0], 1, in[1]) && pass.adm_nwait == 1);
+    for (int i = 0; i < 3; i++) assert(send(in[0], "q", 1, 0) == 1);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, ((const udp_ipc_t *)rb)->sent_ms);
+    s.drained_ms -= 600;                                                     /* (not read empty for 600 ms) */
+    assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && !s.waiting && !s.paused && pass.adm_nwait == 0);
+    assert(ipcd_total(IPCD_WADMIT_STALE) == st0 + 3 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) < 0);
+    /* not paused: queries are never dropped, however long since it was read empty */
+    for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
+    s.drained_ms = pass.adm_now - 5000;
+    assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);
+    /* paused, not read empty for 300 ms (under 500): kept too */
+    s.paused = true;
+    s.drained_ms = pass.adm_now - 300;
+    assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);
+    assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
+    /* the counters in ipcstats: the pauses are not losses, the stale queries are */
+    char out[8192];
+    const size_t ol = ipcd_format(out, sizeof(out));
+    out[ol < sizeof(out) ? ol : sizeof(out) - 1] = '\0';
+    assert(!ipcd_is_loss(IPCD_WADMIT_PAUSED) && !ipcd_is_loss(IPCD_WADMIT_PAUSED_MS) && ipcd_is_loss(IPCD_WADMIT_STALE) && !ipcd_is_loss(IPCD_WREP_RETRIED));
+    assert(strstr(out, "ipc.worker.admit.paused=") && strstr(out, "ipc.worker.admit.paused_ms=") && strstr(out, "ipc.worker.admit.dropped_stale="));
+    g_reply_admit = on0;
+    close(in[0]); close(in[1]); close(sv[0]); close(sv[1]);
+    free(b);
+    printf("  -> reply admission passed.\n");
+}
+
 // ----------------------------------------------------------------------------
 // ipc_send_spill (0.7): a worker whose queue is full does not lose the batch; the counters say what was lost
 // ----------------------------------------------------------------------------
@@ -3172,7 +3275,7 @@ static void test_ipcd_counters(void) {
     assert(dt != NULL);
     uint64_t sum = 0;
     for (int i = 0; i < IPCD_COUNT; i++)
-        if (i != IPCD_RTW_SPILLED && i != IPCD_RREP_CUT && i != IPCD_RCLI_RETRIED && i != IPCD_WREP_RETRIED) sum += ipcd_total((ipcd_t)i);
+        if (ipcd_is_loss((ipcd_t)i)) sum += ipcd_total((ipcd_t)i);
     assert(strtoull(dt + strlen("ipc.dropped.total="), NULL, 10) == sum);   // the spills are not losses
     // a buffer that is too small is cut at a line: no overflow
     for (size_t cap = 1; cap < 80; cap += 7) {
@@ -3213,7 +3316,7 @@ static void test_ipcd_counters(void) {
     dt = strstr(buf, "ipc.dropped.total=");
     sum = 0;
     for (int i = 0; i < IPCD_COUNT; i++)
-        if (i != IPCD_RTW_SPILLED && i != IPCD_RREP_CUT && i != IPCD_RCLI_RETRIED && i != IPCD_WREP_RETRIED) sum += ipcd_total((ipcd_t)i);
+        if (ipcd_is_loss((ipcd_t)i)) sum += ipcd_total((ipcd_t)i);
     assert(dt != NULL && strtoull(dt + strlen("ipc.dropped.total="), NULL, 10) == sum);   // (the routed queries are not drops)
     g_num_frontend_routers = saved_routers;
     for (size_t cap = 1; cap < 1500; cap += 37) {   // (the router lines are cut at a line as well)
@@ -3635,7 +3738,7 @@ static void test_router_reply_fd_and_budget(void) {
     const char *dt = strstr(fb, "ipc.dropped.total=");
     uint64_t sum = 0;
     for (int i = 0; i < IPCD_COUNT; i++)
-        if (i != IPCD_RTW_SPILLED && i != IPCD_RREP_CUT && i != IPCD_RCLI_RETRIED && i != IPCD_WREP_RETRIED) sum += ipcd_total((ipcd_t)i);
+        if (ipcd_is_loss((ipcd_t)i)) sum += ipcd_total((ipcd_t)i);
     assert(dt && strtoull(dt + strlen("ipc.dropped.total="), NULL, 10) == sum);   /* (the worker queries are not drops; the new drops are) */
     g_num_workers = KARIDNS_WORKER_THREADS_MAX;                                 /* (the reply of 128 workers fits the control thread's buffer) */
     fl = ipcd_format(fb, sizeof(fb));
@@ -9916,6 +10019,7 @@ int main(void) {
     test_ipc_frame_parse_pack();
     test_ipc_reply_flush();
     test_ipc_reply_backpressure();
+    test_reply_admission();
     test_router_send_clients();
     test_ipc_send_spill();
     test_sockbuf_set();
