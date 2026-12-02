@@ -126,7 +126,7 @@ change the options that need a restart (`OK reloaded (restart needed for: ...)`)
 
 | What | 0.6 | 0.7 | Keep the old behaviour |
 |---|---|---|---|
-| Zone store | none | on in `/var/db/karidns/store` when `/var/db/karidns` exists and there is a `database { }` block or a secondary zone (#185, #203) | `store none;` in `database { }`, `zone-store none;` in `options` |
+| Zone store | none | on in `/var/db/karidns/store` when there is a `database { }` block or a secondary zone (#185, #203); a start as root makes `/var/db/karidns` (root, 0755) when it is missing | `store none;` in `database { }`, `zone-store none;` in `options` |
 | `fetch-rate` | 200 zones/s | `unlimited` (#184) | `fetch-rate 200;` |
 | Requests over `fetch-concurrency` or `fetch-rate` | shed | wait in an ordered queue (#184) | none |
 | Query for a database zone under overload | REFUSED / SERVFAIL | dropped and counted (#194, #195) | none |

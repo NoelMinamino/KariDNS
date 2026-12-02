@@ -1052,8 +1052,14 @@ const char *db_store_dir_of(const database_config_t *db, bool *is_default);
  * a database block or at least one secondary zone; NULL: no store (`store none;`, `zone-store none;`, nothing that wants one).  *soft: a directory that cannot be used is an
  * ERROR and a start without the store (no database block), not a refused start.  The one resolution of the server (dns_db_store.c) and of karicheck. */
 const char *db_store_dir_cfg(const server_config_t *cfg, bool *is_default, bool *soft);
-/* will the start open a store (the default directory only when its parent exists and KARIDNS_NO_DEFAULT_STORE is not 1)?  The supervisor asks before the initial load */
+/* will the start open a store (the default directory only when its parent exists, or a start as root makes it (db_store_default_parent()), and KARIDNS_NO_DEFAULT_STORE is
+ * not 1)?  The supervisor asks before the initial load */
 bool db_store_wanted(const server_config_t *cfg);
+/* 0.7.x (audit L12): the parent of the default store directory (/var/db/karidns), written to `parent`.  DB_SDP_EXISTS: it is a directory; DB_SDP_MAKE: it does not exist,
+ * its own parent does and `root` (a start as root) makes it (root, 0755, as the package does: db_store_frontend_open()); DB_SDP_MISSING: the default store is off (not
+ * root, a deeper part of the path missing, or something that is not a directory in its place) */
+enum { DB_SDP_MISSING = 0, DB_SDP_EXISTS = 1, DB_SDP_MAKE = 2 };
+int db_store_default_parent(const char *path, bool root, char *parent, size_t cap);
 /* 0.7.x: do the database zones go to the zone store?  Not with database { store none; } nor with options { zone-store none; } (the parser refuses the two
  * saying different things); karicheck adds the check of the default directory (db_store_wanted()) */
 static inline bool db_uses_store(const server_config_t *c) {
