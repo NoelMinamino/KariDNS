@@ -99,7 +99,8 @@ if [ "$(id -u)" = "0" ]; then
         TREE_USER="${SUDO_USER}"
     else
         TREE_USER=$(stat -f %Su "${ROOT_DIR}/Makefile" 2>/dev/null || stat -c %U "${ROOT_DIR}/Makefile" 2>/dev/null || true)
-        [ "${TREE_USER}" = "root" ] && TREE_USER=""
+        # no account here (a CI VM whose checkout belongs to the runner's uid on the host: stat prints the number): build as the caller
+        if [ "${TREE_USER}" = "root" ] || ! id -u "${TREE_USER}" >/dev/null 2>&1; then TREE_USER=""; fi
     fi
 fi
 as_user() {

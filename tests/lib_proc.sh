@@ -219,12 +219,13 @@ kari_ask_retry() {
 }
 
 # kari_tree_user [DIR] : the user a build in DIR (default .) runs as when the test runs as root: the user who ran sudo, else (a root shell without sudo:
-# sudo -i, su -, ssh root@) the owner of DIR/Makefile.  Prints nothing and returns 1 when the build runs as the caller: not root, or a tree that root owns.
+# sudo -i, su -, ssh root@) the owner of DIR/Makefile when that account exists here.  Prints nothing and returns 1 when the build runs as the caller: not root, or a tree that root owns.
 kari_tree_user() {
     [ "$(id -u)" = "0" ] || return 1
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return 0; fi
     _kt_u=$(stat -f %Su "${1:-.}/Makefile" 2>/dev/null || stat -c %U "${1:-.}/Makefile" 2>/dev/null) || return 1
-    [ -n "$_kt_u" ] && [ "$_kt_u" != root ] || return 1
+    # an owner without an account here (a CI VM whose checkout belongs to the runner's uid on the host: stat prints the number) is nobody to su to
+    [ -n "$_kt_u" ] && [ "$_kt_u" != root ] && id -u "$_kt_u" >/dev/null 2>&1 || return 1
     echo "$_kt_u"
 }
 
