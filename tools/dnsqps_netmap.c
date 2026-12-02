@@ -28,10 +28,24 @@ typedef struct {
     char name[96];                                    /* what nm_open() was given */
 } nmio_t;
 
-/* "vale0:a" is used as it is; an interface becomes "netmap:IFNAME-RING" */
+/* "vale0:a" is used as it is; an interface becomes "netmap:IFNAME-RING".  Either way the rings are bound exclusively (the "x" flag of nm_open(), NR_EXCLUSIVE in
+ * net/netmap.h): without it a second process on the same ring pair (a reflector or sender left over from an earlier run) is accepted, both read the one receive
+ * ring, and one releases slots the other is still reading -- answers come back as other queries' bytes and runs stall, silently.  With it the second nm_open()
+ * fails (EBUSY).  The flag goes after the "/" of a name that already has flags, else before its "@memid", else at the end. */
 static void nm_name(char *out, size_t n, const char *iface, unsigned ring) {
-    if (strncmp(iface, "vale", 4) == 0 || strncmp(iface, "netmap:", 7) == 0 || strchr(iface, ':')) snprintf(out, n, "%s", iface);
-    else snprintf(out, n, "netmap:%s-%u", iface, ring);
+    char base[96];
+    if (strncmp(iface, "vale", 4) == 0 || strncmp(iface, "netmap:", 7) == 0 || strchr(iface, ':')) snprintf(base, sizeof base, "%s", iface);
+    else snprintf(base, sizeof base, "netmap:%s-%u", iface, ring);
+    const char *sl = strchr(base, '/'), *at = strchr(base, '@');
+    if (sl && (!at || sl < at)) snprintf(out, n, "%.*sx%s", (int)(sl - base + 1), base, sl + 1);
+    else if (at) snprintf(out, n, "%.*s/x%s", (int)(at - base), base, at);
+    else snprintf(out, n, "%s/x", base);
+}
+
+/* errno of a failed nm_open(): EBUSY is the exclusive binding refused, i.e. another process has these rings */
+static const char *nm_open_hint(int e) {
+    return e == EBUSY ? " (another process has this ring pair or port: a dnsqps or reflector of an earlier run still running?)"
+                      : " (needs root and the netmap module: kldload netmap; the interface must exist)";
 }
 
 static int nm_tx_raw(void *ctx, const uint8_t *f, unsigned len) {
@@ -74,7 +88,8 @@ static int nm_open_io(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigne
     nm_name(name, sizeof x->name, tg->ifname, c->queue + worker);
     x->d = nm_open(name, NULL, 0, NULL);
     if (!x->d) {
-        snprintf(err, errlen, "nm_open(%.60s) failed: %s (needs root and the netmap module: kldload netmap; the interface must exist)", name, strerror(errno));
+        int e = errno;
+        snprintf(err, errlen, "nm_open(%.60s) failed: %s%s", name, strerror(e), nm_open_hint(e));
         free(x);
         return -1;
     }
@@ -188,7 +203,7 @@ int dq_netmap_reflect(const dq_cfg_t *c, const atomic_bool *stop, char *err, siz
     char name[96];
     nm_name(name, sizeof name, c->iface, c->queue);
     struct nm_desc *d = nm_open(name, NULL, 0, NULL);
-    if (!d) { snprintf(err, errlen, "nm_open(%.60s) failed: %s", name, strerror(errno)); return -1; }
+    if (!d) { int e = errno; snprintf(err, errlen, "nm_open(%.60s) failed: %s%s", name, strerror(e), nm_open_hint(e)); return -1; }
     uint8_t out[2048];
     fprintf(stderr, "dnsqps: reflecting on %s port %d (netmap %s)\n", host, port, name);
     while (!atomic_load_explicit(stop, memory_order_relaxed)) {
