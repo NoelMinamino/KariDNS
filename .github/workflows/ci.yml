@@ -330,7 +330,7 @@ jobs:
           sh tests/run_install_test.sh
 
   build-dag-windows:
-    name: Build & Smoke Test dag on Windows (MinGW-w64)
+    name: Build & Smoke Test dag on Windows (MSYS2 UCRT64)
     if: github.event_name != 'schedule' && github.event.action != 'labeled'
     runs-on: windows-latest
     steps:
