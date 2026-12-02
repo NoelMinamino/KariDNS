@@ -15,6 +15,9 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 | **FreeBSD** 14.x / 15.x (amd64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`; with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dpkg -i` |
+| **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
+| **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `dpkg -i` |
+| **Linux (Generic)** aarch64 | `dag-?.?.?-linux-aarch64.tar.gz` | as the x86_64 tarball | Extract & copy to `/usr/local/bin` |
 | **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps` (standalone binaries), `dag.1`, `dnsqps.1` | Extract & copy to `/usr/local/bin` |
 | **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps` (arm64 binaries), `dag.1`, `dnsqps.1` | Mount DMG / extract tarball |
 | **Homebrew** (macOS, Linux) | Formula `dag.rb` in `NoelMinamino/homebrew-tap` | `dag`, `dnsqps` (built from the source tarball), `dag(1)`, `dnsqps(1)` | `brew install NoelMinamino/tap/dag` |
@@ -163,7 +166,7 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 
 ## 3. Linux Installation (`dag`)
 
-The RPM is built in a Rocky Linux 9 container (glibc 2.34); the DEB and the tarball are built on the Ubuntu release runner.
+The RPM is built in a Rocky Linux 9 container (glibc 2.34); the DEB and the tarball are built on the Ubuntu release runner. The aarch64 (arm64) packages are built the same way, natively on GitHub's ARM runner (`ubuntu-24.04-arm`); the file names carry `aarch64` (tarball, rpm) or `arm64` (deb) instead of `x86_64`/`amd64`.
 
 ### 3.1 RPM-based (RHEL 9, Rocky Linux 9, AlmaLinux 9, Fedora)
 ```sh
