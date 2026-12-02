@@ -1244,7 +1244,17 @@ static _Atomic uint64_t g_seg_uid;        /* (seg_t.uid: the residency thread's 
 static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;
 static store_t *g_res_st[ST_RES_STORES];  /* (under g_res_mu) */
 static uint64_t g_res_st_seq[ST_RES_STORES];
-static inline uint32_t st_seen_now(void) { return (uint32_t)(st_now_ms() >> ST_RES_SEEN_SHIFT) & ST_RES_SEEN_MASK; }
+/* the time in units of 256 ms: read once a worker's attach (store_image_resident(), only for a zone that is not in memory: never on the path of a query answered from memory), with the
+ * kernel's tick clock where there is one (no counter read; a tick of error is nothing against 256 ms) */
+static inline uint32_t st_seen_now(void) {
+  struct timespec ts;
+#ifdef CLOCK_MONOTONIC_FAST
+  clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+  return (uint32_t)(((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u) >> ST_RES_SEEN_SHIFT) & ST_RES_SEEN_MASK;
+}
 static inline uint32_t st_seen_age(uint32_t seen, uint32_t now) { return (now - (seen & ST_RES_SEEN_MASK)) & ST_RES_SEEN_MASK; }
 /* the bitmaps assume 4 KiB pages (a mincore() vector entry a 4 KiB page): on another page size there is none, and the store behaves as without them (the index read as before 0.7, the images the
  * store threads') */
