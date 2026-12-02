@@ -68,6 +68,7 @@ trap cleanup EXIT INT TERM
 
 fail() {
     echo "[FAIL] $*"
+    [ -s "$W/retries.txt" ] && { echo "=== $W/retries.txt ==="; cat "$W/retries.txt"; }
     [ -s "$W/noanswer.txt" ] && { echo "=== $W/noanswer.txt ==="; head -n 150 "$W/noanswer.txt"; }
     for f in "$W"/diff.txt "$W"/primary.log "$W"/ext.log "$W"/ixfr.log "$W"/relay.log; do
         # (without the karictl ipcstats lines of ask_diag(): one per query to the primary)
@@ -242,13 +243,28 @@ ask() {
 
 # ask_diag NAME TYPE PORT KARICTL LOG CONF: ask, and when the query got no answer (CI flake row 104, 2026-11-24: one query to the primary timed out
 # in the 5 s of dag's one try while the secondary asked next answered) the host's UDP and netisr counters since the try, the server's ipcstats
-# and threads (tests/lib_proc.sh kari_noanswer_diag) into $W/noanswer.txt, which fail() prints: the next occurrence says where the datagram went
+# and threads (tests/lib_proc.sh kari_noanswer_diag) into $W/noanswer.txt, which fail() prints.
+# Loopback datagrams, queries and replies, pass the host's one netisr IP queue (maxlen 256), where another test's flood in the parallel suite drops them
+# unseen (reproduced 2026-12-02 on a loaded host: tests/lib_proc.sh kari_kernel_lost).  When net.inet.ip.intr_queue_drops grew during the try and the
+# server counts no drop of its own, the query is asked once more and the loss is told (retries.txt, printed at the end and by fail()); at most
+# MAX_KLOST such queries in the test.  Any other silence is a failure as before: the queue quiet (a stalled server or host), a drop the server counted,
+# the second try silent too, or more than MAX_KLOST (a host that loses queries all the time is not a quiet one).
 PCTL="$KARICTL -s $W/primary.sock -f $W/karictl.conf"
+MAX_KLOST=3
 ask_diag() {
     kari_try_snap "$W/na.$3" "$4" || true
     ask "$1" "$2" "$3" > "$W/ask.out"
     if grep -q 'timed out\|no servers could be reached' "$W/ask.out"; then
+        # (the verdict first: the diag below takes seconds and the queue's counter must be read at the end of the try)
+        _nl=$(cat "$W/klost.count" 2>/dev/null || echo 0)
+        _kl=1
+        if [ "$_nl" -lt "$MAX_KLOST" ] && kari_kernel_lost "$W/na.$3" "$4"; then
+            _kl=0
+            echo "$((_nl + 1))" > "$W/klost.count"
+            echo "  [retry] $1 $2 to 127.0.0.1#$3 got no answer, net.inet.ip.intr_queue_drops $(cat "$W/na.$3/iqd") -> $(sysctl -n net.inet.ip.intr_queue_drops) during the try and the server counts no drop of its own: lost in the loopback IP queue, asked once more" >> "$W/retries.txt"
+        fi
         kari_noanswer_diag "$W/na.$3" "$4" "$5" "$3" "$1" "$2" "$6" >> "$W/noanswer.txt" 2>&1 || true
+        [ "$_kl" -ne 0 ] || ask "$1" "$2" "$3" > "$W/ask.out"
     fi
     cat "$W/ask.out"
 }
@@ -295,9 +311,10 @@ compare() {
     [ ! -s "$W/diff.txt" ] || { cat "$W/diff.txt"; fail "$1: primary and secondary (port $2) answers differ"; }
 }
 
-# has NAME TYPE PORT PATTERN WHAT: the DO=1 answer contains an RR line matching PATTERN (extended regex)
+# has NAME TYPE PORT PATTERN WHAT: the DO=1 answer contains an RR line matching PATTERN (extended regex); a query that got no answer is asked as in compare()
 has() {
-    ask "$1" "$2" "$3" | grep -Eq "$4" || { ask "$1" "$2" "$3"; fail "$5"; }
+    ask_diag "$1" "$2" "$3" "" "" "" > "$W/has.out"
+    grep -Eq "$4" "$W/has.out" || { cat "$W/has.out"; fail "$5"; }
 }
 
 # Positive checks on a secondary, so that equality is not reached by both servers omitting the records.
@@ -360,6 +377,7 @@ has new.n3.test A $IPORT '^ANSWER .*RRSIG[[:space:]]+A ' "IXFR: new.n3.test A ha
 echo "[OK] after the re-signing: DO=1 answers of the primary and both secondaries are equal"
 
 check_asan_log
+[ ! -s "$W/retries.txt" ] || { echo "[NOTE] queries lost in the host's loopback IP queue and asked again:"; cat "$W/retries.txt"; }
 for p in "$PRIMARY_PID" "$EXT_PID" "$IXFR_PID"; do
     kill -0 "$p" 2>/dev/null || fail "a server exited"
 done
