@@ -51,6 +51,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <sched.h>
 #include <stdatomic.h>
 #include <fcntl.h>
@@ -2393,6 +2394,7 @@ static int run_pool(ctx_t *x, const db_source_t *src, bool bulk, size_t n_want, 
         w->dud = p;
         rc_create = pthread_create(&p->tid[i], NULL, worker_main, w);       /* (returns the error; errno is not set) */
         if (rc_create != 0) break;
+        dns_thread_set_namef(p->tid[i], "kd-ldwork", (unsigned)i);
         started++;
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
@@ -6337,6 +6339,7 @@ static void fetch_take(struct lio *io, struct fbatch *fb, const freq_t *r, size_
 static void *fetch_worker(void *arg) {
     fw_arg_t *a = arg;
     struct lio *io = a->io;
+    dns_thread_namef("kd-ldfetch", a->idx);
     ctx_t x;
     memset(&x, 0, sizeof(x));
     x.io = io;
@@ -6463,6 +6466,7 @@ static void fr_report(fr_state_t *s, int64_t now) {
 /* the thread that owns the fetch stream: reads the requests into the queue (a request beyond FQ_MAX is answered "busy"), keeps the pool at loader-threads
  * workers (started when a request finds none idle) and ends them when the stream is gone */
 static void *fetch_main(void *arg) {
+    dns_thread_name("kd-ldio");
     int fd = (int)(intptr_t)arg;
     struct lio *io = calloc(1, sizeof(*io));
     uint8_t *body = malloc(KDB_MAX_BODY);
@@ -7751,6 +7755,7 @@ static bool parse_uint(const char *s, unsigned long min, unsigned long max, unsi
 }
 
 int main(int argc, char **argv) {
+    dns_thread_name("kd-loader");
     static const struct option longopts[] = {
         { "dump", required_argument, NULL, 'd' },          { "driver", required_argument, NULL, 'D' },
         { "database-file", required_argument, NULL, 'f' }, { "conninfo-file", required_argument, NULL, 'c' },

@@ -19,7 +19,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -255,7 +255,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_tcp_oversize.pl" "$PORT_TCP" &
     TCP_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_TCP" || true
 
     run_check "TCP oversized length prefix terminates safely without crash" \
         "$DAG @127.0.0.1 -p $PORT_TCP example.com A +tcp +timeout=2" \
@@ -337,7 +337,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_doh_server.pl" "$PORT_DOH" &
     DOH_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_DOH" || true
 
     if [ "$DAG" = "dig" ]; then
         run_skip "Local Plain HTTP DoH (+http-plain)" "dig requires HTTP/2 cleartext framing for plain HTTP"
@@ -388,7 +388,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_malformed_rdata.pl" "$PORT_UDP" &
     UDP_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_UDP" || true
 
     run_check "Malformed SOA with truncated RDATA is handled safely" \
         "$DAG @127.0.0.1 -p $PORT_UDP example.com SOA +timeout=2" \
@@ -429,7 +429,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_short_ttl.pl" "$PORT_SHORT" &
     SHORT_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_SHORT" || true
 
     run_check "+short alone prints only RDATA" \
         "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +timeout=2" \
@@ -487,7 +487,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_loc.pl" "$PORT_LOC" &
     LOC_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_LOC" || true
 
     run_check "LOC with VERSION != 0 falls back to unknown format (\\# 16)" \
         "$DAG @127.0.0.1 -p $PORT_LOC example.com LOC +timeout=2" \
@@ -533,7 +533,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_tcp.pl" "$PORT_TLS" &
     TLS_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_TLS" || true
 
     run_check "+tls-ca with non-existent file reports error" \
         "$DAG @127.0.0.1 -p $PORT_TLS example.com A +tls +tls-ca=/tmp/nonexistent_ca_file.crt +timeout=1" \
@@ -572,7 +572,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_caa.pl" "$PORT_CAA" &
     CAA_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_CAA" || true
 
     run_check "CAA Value double quotes are properly escaped in output" \
         "$DAG @127.0.0.1 -p $PORT_CAA example.com CAA +timeout=2" \
@@ -624,7 +624,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_apl.pl" "$PORT_APL" &
     APL_PID=$!
-    sleep 0.3
+    kari_wait_port "$PORT_APL" || true
 
     run_check "APL oversized afdlength=127 does not crash and reports error" \
         "$DAG @127.0.0.1 -p $PORT_APL example.com APL +timeout=2" \

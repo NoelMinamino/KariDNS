@@ -5,12 +5,13 @@ set -e
 # KariDNS karicheck(8) Deep Static Lint Rules Test Suite
 # ==============================================================================
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/karicheck" ]; then
     echo "=== Building karicheck with make ==="
-    [ -x "$ROOT_DIR/karicheck" ] || make -C "$ROOT_DIR" karicheck
+    [ -x "$ROOT_DIR/karicheck" ] || kari_make -C "$ROOT_DIR" karicheck
 fi
 
 KARICHECK="${1:-${KARICHECK:-$ROOT_DIR/karicheck}}"

@@ -19,7 +19,7 @@ set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$DIR/.."
 . "$DIR/lib_proc.sh"
-[ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] || make -C "$ROOT" karidns dag >/dev/null
+[ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] || kari_make -C "$ROOT" karidns dag >/dev/null
 
 TMP="$(mktemp -d /tmp/karidns_nonroot.XXXXXX)"
 chmod 755 "$TMP"

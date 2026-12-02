@@ -9,7 +9,7 @@ BIN="$ROOT/karidns"
 
 [ -x "$ROOT/karidns" ] || {
     echo "[*] Building targets..."
-    [ -x "$ROOT/karidns" ] || make -C "$ROOT" karidns
+    [ -x "$ROOT/karidns" ] || kari_make -C "$ROOT" karidns
 }
 
 CONF="$DIR/rrl_window_test.conf"

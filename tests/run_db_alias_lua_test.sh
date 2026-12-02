@@ -300,7 +300,7 @@ fi
 echo "== 2. expansion (alias-resolver)"
 perl "$ROOT/tests/mock_alias_upstream.pl" --port "$P_UP" --data "$T/upstream.data" --down "$T/upstream.down" --log "$T/upstream.log" > "$T/upstream.out" 2>&1 &
 PIDS="$PIDS $!"
-sleep 0.5
+kari_wait_port "$P_UP" || true
 conf_file "$T/exp.conf" "$P_EXP" "alias-resolver { 127.0.0.1 port $P_UP; };"
 if start_karidns exp "$T/exp.conf" "$P_EXP"; then pass "karidns starts with alias-resolver"; else fail "karidns (expansion) did not start"; sed 's/^/         /' "$T/exp.log" | tail -5; fi
 PID_EXP=$LAST_PID

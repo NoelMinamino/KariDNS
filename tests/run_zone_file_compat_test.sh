@@ -20,7 +20,7 @@ PORT=$(kari_port 0 15451)
 echo "=== Zone file compatibility: R-22, D-18, D-08, O-11 ==="
 
 [ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICHECK" ] || \
-    make -C "$BASE_DIR" karidns dag karicheck >/dev/null || exit 1
+    kari_make -C "$BASE_DIR" karidns dag karicheck >/dev/null || exit 1
 
 if sockstat -4 -l 2>/dev/null | grep -q "127.0.0.1:$PORT "; then
     echo "[SKIP] port $PORT is in use"

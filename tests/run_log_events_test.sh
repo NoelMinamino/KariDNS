@@ -20,7 +20,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$DIR/.."
 KARIDNS="${KARIDNS:-$ROOT/karidns}"
 DAG="${DAG:-$ROOT/dag}"
-[ -x "$KARIDNS" ] && [ -x "$DAG" ] || make -C "$ROOT" karidns dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$DAG" ] || kari_make -C "$ROOT" karidns dag >/dev/null || exit 1
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-logev.XXXXXX")"
 chmod 755 "$W"

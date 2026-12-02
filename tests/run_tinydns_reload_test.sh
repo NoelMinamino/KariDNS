@@ -14,7 +14,7 @@ BIN_DIR="${BIN_DIR:-$BASE_DIR}"
 KARIDNS="$BIN_DIR/karidns"
 KARICTL="$BIN_DIR/karictl"
 DAG="$BIN_DIR/dag"
-[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || (cd "$BASE_DIR" && make karidns karictl dag) || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || (cd "$BASE_DIR" && kari_make karidns karictl dag) || exit 1
 
 TMP_DIR="$(mktemp -d /tmp/karidns_tinyreload.XXXXXX)"
 chmod 755 "$TMP_DIR"

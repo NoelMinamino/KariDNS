@@ -8,6 +8,7 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1084,6 +1085,7 @@ void alias_notify(void) { atomic_fetch_add_explicit(&g_dirty, 1, memory_order_re
 uint64_t alias_scan_count(void) { return atomic_load_explicit(&g_scans, memory_order_relaxed); }
 
 static void *alias_thread(void *arg) {
+  dns_thread_name("kd-alias");
     (void)arg;
     uint64_t seen_dirty = (uint64_t)-1, seen_gen = (uint64_t)-1;
     /* runs until the Backend ends with _exit(); nothing joins or stops it */

@@ -57,11 +57,11 @@ echo "=== Running dag --replay --compare-recorded Test Suite ==="
 # Build binaries
 [ -x ./karidns ] || {
     echo "[+] Building karidns..."
-    make karidns
+    kari_make karidns
 }
 [ -x ./dag ] || {
     echo "[+] Building dag..."
-    make dag
+    kari_make dag
 }
 
 # Prepare Zone

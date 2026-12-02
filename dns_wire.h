@@ -460,6 +460,10 @@ typedef enum {
     DNS_RDF_OTHER
 } dns_rdata_fault_t;
 dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why);
+/* true for a type that dns_rdata_structure_check() has a rule for (the other types: any RDATA is DNS_RDF_OK).  The text paths
+ * (zone_text_rdata_check(), zone_record_rdata_fault()) skip the other types with it; an empty RDATA is no probe of it: an APL
+ * of no items is valid (RFC 3123 4, re-audit L-2) */
+bool dns_rdata_has_structure_rule(uint16_t type);
 /* RFC 3597 5: NULL if rd[0..len) is valid RDATA for `type` (the decoder a secondary applies to it accepts it and the
  * record writes back as the same octets, no compression; a fixed-size type has its size), else a static reason.
  * Types without a decoder or a fixed size accept any octets.  The one rule for "\#" in a master file and for a

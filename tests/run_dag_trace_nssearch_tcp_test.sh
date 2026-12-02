@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ] || [ ! -x "$ROOT_DIR/karidns" ]; then
     echo "=== Building dag and karidns with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag karidns
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag karidns
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -122,7 +122,7 @@ EOF
 
 "$KARIDNS" -f "$CONF_FILE" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
-sleep 0.5
+kari_wait_port "$PORT" || true
 
 # Test that querying karidns with +nssearch +tcp resolves SOA from zone nameservers (identical output on dig and dag)
 run_check "+nssearch +tcp queries nameservers for SOA" "$DAG @127.0.0.1 -p $PORT example.com +nssearch +tcp +timeout=2" "SOA\s+localhost\.\s+hostmaster\.example\.com\..*from server"

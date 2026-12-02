@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1078,6 +1079,7 @@ static uint64_t pass_run(void) {
 
 static void db_start_scan(store_t *st, uint16_t vid);
 static void *restore_thread(void *arg) {
+  dns_thread_name("kd-xfrrestore");
   (void)arg;
   rcu_aux_thread_pin();
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);

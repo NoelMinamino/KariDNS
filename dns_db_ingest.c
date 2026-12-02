@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -5489,6 +5490,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
  * zones with the lowest frequency per byte are taken out of memory when the database zones are above the high mark.  Without a limit it only
  * looks at the configuration once a second. */
 static void *cache_thread(void *arg) {
+  dns_thread_name("kd-cache");
   (void)arg;
   rcu_aux_thread_pin();
   for (;;) {
@@ -5688,6 +5690,7 @@ static void ing_journal_wait(ing_t *g) {
 }
 
 static void *ingest_thread(void *arg) {
+  dns_thread_name("kd-ingest");
   ing_t *g = arg;
   rcu_aux_thread_pin();
   db_store_defer_thread(true);                          /* 0.7: its store calls do not wait for the journal; the commit at the end of a batch does (db_store_batch_end()) */
@@ -5892,6 +5895,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
         syslog(LOG_ERR, "[DB] cannot create a builder thread");
         return false;
       }
+      dns_thread_set_namef(g->builders[i].tid, "kd-build", i);
       pthread_detach(g->builders[i].tid);
       g->nbuilders = i + 1;
     }

@@ -16,7 +16,7 @@ make distclean        # make clean, and remove config.mk and config.log
 
 ## DESCRIPTION
 
-`configure` is a hand-written POSIX `sh` script in the top directory (no autoconf, no m4). It runs on the `sh` of FreeBSD, Linux (dash, bash) and macOS, and in MSYS2 (MinGW is used for `dag` only). It builds in the source tree. It writes two files:
+`configure` is a hand-written POSIX `sh` script in the top directory (no autoconf, no m4). It runs on the `sh` of FreeBSD, Linux (dash, bash) and macOS, and in MSYS2 (MinGW-w64 UCRT64 is used for `dag` and `dnsqps` only). It builds in the source tree. It writes two files:
 
 - **`config.mk`**: plain `NAME = value` lines that every `make` reads (`-include config.mk` at the top of the `Makefile`);
 - **`config.log`**: every command it ran to test a library, and what the compiler said.

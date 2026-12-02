@@ -160,7 +160,7 @@ kari_soa_status() {
     shift 3; [ $# -gt 0 ] && shift
     _ks_i=0
     while [ "$_ks_i" -lt $((_ks_secs * 2)) ]; do
-        _ks_out=$("$_ks_dag" @127.0.0.1 -p "$_ks_port" "$_ks_name" SOA +nohexdump +time=1 +tries=1 +noall +comments +answer "$@" 2>/dev/null)
+        _ks_out=$("$_ks_dag" @127.0.0.1 -p "$_ks_port" "$_ks_name" SOA +nohexdump +time=1 +tries=1 +noall +comments +answer "$@" 2>/dev/null || true)
         _ks_st=$(printf '%s\n' "$_ks_out" | sed -n 's/.*status: \([A-Z]*\),.*/\1/p' | head -1)
         if [ -n "$_ks_st" ]; then
             _ks_ser=$(printf '%s\n' "$_ks_out" | awk '$4 == "SOA" && $7 ~ /^[0-9]+$/ { print $7; exit }')
@@ -189,6 +189,23 @@ kari_wait_answer() {
     return 1
 }
 
+# kari_wait_port PORT [SECONDS]: wait until something listens on (TCP) or is bound to (UDP) local port PORT, at most SECONDS (default 10), polling every 0.1 s.
+# For a test that starts a mock server (or karidns) in the background and queries it at once: a fixed `sleep 0.1` is shorter than the time a perl mock needs
+# to load its modules on a busy or slow host (dag then got "connection refused" before the one-shot mock had called listen).  It looks at the socket table
+# (netstat, else ss) and never connects, so a mock that serves one connection is not used up by the probe.  A listening or bound socket has a wildcard
+# foreign address; a connection has not.  Without netstat and ss it sleeps 1 s.  Returns 1 (and says so on stderr) when the port did not appear.
+kari_wait_port() {
+    if ! command -v netstat >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then sleep 1; return 0; fi
+    _kp_i=0
+    while [ "$_kp_i" -lt $(( ${2:-10} * 10 )) ]; do
+        { netstat -an 2>/dev/null || ss -an 2>/dev/null; } | grep -Eq "[.:]$1[[:space:]]+[^[:space:]]*[*]" && return 0
+        sleep 0.1
+        _kp_i=$((_kp_i + 1))
+    done
+    echo "kari_wait_port: nothing is listening on port $1 after ${2:-10} s" >&2
+    return 1
+}
+
 # kari_ask_retry DAG PORT NAME EXPECT [TRIES]: ask 127.0.0.1:PORT for NAME (A) until the answer contains EXPECT, at most TRIES times (default 25), 0.2 s apart.
 # A query for a database zone that is out of memory is refused at once (SERVFAIL with EDE 14, Not Ready) while the zones in memory are above 110% of memory-limit:
 # the cache manager takes zones out every 50 ms (not the ones that came in less than 100 ms ago), and the client asks again, as a resolver does.  How many zones
@@ -212,13 +229,25 @@ kari_ask_retry() {
     return 1
 }
 
-# kari_make TARGET... : make as the user who ran sudo.  A test run as root (sudo sh tests/run_all_suite.sh) that runs a plain make leaves
-# root-owned objects and binaries in the tree, which the next build as the normal user cannot replace.  Without sudo it is a plain make.
+# kari_tree_user [DIR] : the user a build in DIR (default .) runs as when the test runs as root: the user who ran sudo, else (a root shell without sudo:
+# sudo -i, su -, ssh root@) the owner of DIR/Makefile when that account exists here.  Prints nothing and returns 1 when the build runs as the caller: not root, or a tree that root owns.
+kari_tree_user() {
+    [ "$(id -u)" = "0" ] || return 1
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return 0; fi
+    _kt_u=$(stat -f %Su "${1:-.}/Makefile" 2>/dev/null || stat -c %U "${1:-.}/Makefile" 2>/dev/null) || return 1
+    # an owner without an account here (a CI VM whose checkout belongs to the runner's uid on the host: stat prints the number) is nobody to su to
+    [ -n "$_kt_u" ] && [ "$_kt_u" != root ] && id -u "$_kt_u" >/dev/null 2>&1 || return 1
+    echo "$_kt_u"
+}
+
+# kari_make [-C DIR] TARGET... : make as the owner of the tree (kari_tree_user).  A test run as root (sudo sh tests/run_all_suite.sh, or a root shell) that runs
+# a plain make leaves root-owned objects and binaries in the tree, which the next build as the normal user cannot replace.  Not root: a plain make.
 kari_make() {
-    if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+    if [ "${1:-}" = "-C" ]; then _km_dir=${2:-.}; else _km_dir=.; fi
+    if _km_user=$(kari_tree_user "$_km_dir"); then
         _km_args=""
         for _km_a in "$@"; do _km_args="$_km_args '$_km_a'"; done
-        su -m "${SUDO_USER}" -c "make $_km_args"
+        su -m "$_km_user" -c "make $_km_args"
     else
         make "$@"
     fi

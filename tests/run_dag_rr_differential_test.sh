@@ -6,12 +6,13 @@
 # ==============================================================================
 
 set -u
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 cd "$(dirname "$0")/.."
 
 DAG="${DAG:-./dag}"
 
 if [ ! -x "$DAG" ]; then
-    [ -x ./dag ] || make dag >/dev/null 2>&1 || true
+    [ -x ./dag ] || kari_make dag >/dev/null 2>&1 || true
 fi
 
 if [ ! -x "$DAG" ]; then

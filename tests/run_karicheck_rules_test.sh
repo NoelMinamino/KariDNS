@@ -6,11 +6,12 @@
 # (0: valid, warnings only; 1: errors) are checked.
 set -eu
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 
-[ -x ./karicheck ] || make karicheck
+[ -x ./karicheck ] || kari_make karicheck
 
 TMP_DIR="$(mktemp -d /tmp/karicheck_rules.XXXXXX)"
 FAILED=0

@@ -35,7 +35,7 @@ for t in dnsperf dnssec-keygen dnssec-signzone; do
     fi
 done
 
-[ -x "$KARIDNS" ] && [ -x "$DAG" ] || make -C "$BASE_DIR" karidns dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$DAG" ] || kari_make -C "$BASE_DIR" karidns dag >/dev/null || exit 1
 
 TMP_DIR="$(mktemp -d /tmp/karidns_n3perf.XXXXXX)"
 chmod 755 "$TMP_DIR"

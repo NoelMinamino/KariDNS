@@ -800,7 +800,7 @@ dns_diag_test: test_dns_diag
 TEST_MEMADV_SRCS = tests/test_mem_advice.c dns_mem_advice.c $(TEST_SYSLOG_QUIET)
 
 test_mem_advice: $(TEST_MEMADV_SRCS)
-	$(CC_DEPS) $(CFLAGS) -I. $(TEST_MEMADV_SRCS) -o test_mem_advice $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_MEMADV_SRCS) -o test_mem_advice $(LDFLAGS)
 
 mem_advice_test: test_mem_advice
 	./test_mem_advice
@@ -1203,8 +1203,8 @@ test_conf_include-asan: $(TEST_CONF_SRCS:.c=.utn.o)
 test_dns_diag-asan: $(TEST_DNSDIAG_SRCS:.c=.utn.o)
 	$(CC) $(TEST_DNSDIAG_SRCS:.c=.utn.o) -o $@  $(UT_ASAN_LDFLAGS)
 
-test_mem_advice-asan: $(TEST_MEMADV_SRCS:.c=.utn.o)
-	$(CC) $(TEST_MEMADV_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS)
+test_mem_advice-asan: $(TEST_MEMADV_SRCS:.c=.uta.o)
+	$(CC) $(TEST_MEMADV_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS)
 
 test_said_once-asan: $(TEST_SAID_ONCE_SRCS:.c=.utn.o)
 	$(CC) $(TEST_SAID_ONCE_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS) -lpthread

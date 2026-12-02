@@ -14,7 +14,7 @@ LOG="$T/server_capsicum.log"
 TRACE="$T/karidns.trace"
 
 # 1. 本番ビルドでサーバーとdagを構築 (Capsicumを有効にするため)
-[ -x karidns ] && [ -x dag ] && [ -x karictl ] || make karidns dag karictl
+[ -x karidns ] && [ -x dag ] && [ -x karictl ] || kari_make karidns dag karictl
 
 # 1.5. テスト用ディレクトリを事前に作成・キャッシュさせるための準備
 mkdir -p "$ZD/capsicum_include_test/dir1"

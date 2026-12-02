@@ -131,6 +131,13 @@ if kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 20; then pass "the 
 grep -q "initial load complete: $NZ zone(s) served from the database" "$T/srv.log" && pass "the log counts $NZ zones" || fail "the log does not count $NZ zones"
 grep -q "\[DB\] batch 1 complete: $NZ zone(s) received ($NZ installed, 0 hidden by karidns.conf, 0 rejected)" "$T/srv.log" && pass "batch 1: $NZ installed, none rejected" || fail "the batch line is wrong"
 grep -q "zone 'db1.test.' (view '[_a-z]*'): installed, serial 10" "$T/srv.log" && pass "log: db1.test installed with serial 10" || fail "no install line for db1.test"
+# thread names (dns_thread_name.h, docs/karidns.md "Thread names"): the loader's main thread and the Backend's ingest thread say what they are
+if command -v procstat >/dev/null 2>&1; then
+    LN=$(procstat -t "$(loader_pid)" 2>/dev/null | awk 'NR > 1 { print $4 }')
+    BN=$(for p in $(pgrep -P "$SRV"); do procstat -t "$p" 2>/dev/null | awk 'NR > 1 { print $4 }'; done)
+    echo "$LN" | grep -qx kd-loader && pass "thread names: the loader's main thread is kd-loader" || fail "the loader has no kd-loader thread (names: $(echo $LN))"
+    echo "$BN" | grep -qx kd-ingest && pass "thread names: the Backend has a kd-ingest thread" || fail "the Backend has no kd-ingest thread"
+fi
 
 echo "== answers"
 check_ans "db1.test SOA" "ns1.db1.test. host.db1.test. 10 3600 600 86400 300" db1.test SOA

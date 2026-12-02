@@ -74,7 +74,7 @@ for (1..2) {
 SRV_PID=$!
 trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
-sleep 0.1
+kari_wait_port "$PORT_DNS64_TEST" || true
 
 OUT=$($DAG @127.0.0.1 -p $PORT_DNS64_TEST ipv4only.arpa AAAA +dns64prefix +timeout=2 2>&1 || true)
 

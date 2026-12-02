@@ -8,13 +8,14 @@
 #   in the [RESULT] line (RFC 8976 section 4, K-04).
 set -e
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 KARICHECK="./karicheck"
 if [ ! -x "$KARICHECK" ]; then
     if [ -x "./tools/karicheck" ]; then
         KARICHECK="./tools/karicheck"
     else
         echo "[+] Building karicheck..."
-        make karicheck
+        kari_make karicheck
     fi
 fi
 

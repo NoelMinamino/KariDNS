@@ -22,6 +22,7 @@
 #include <openssl/sha.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <sched.h>
 #ifdef __FreeBSD__
 #include <sys/param.h>
@@ -224,6 +225,7 @@ static _Atomic int g_test_xfr_fail;
  * run_rcu_reclaim_status_test.sh).  The command answers once the thread is inside its section. */
 static _Atomic int g_test_rcu_hold_in;
 static void *test_rcu_hold_thread(void *arg) {
+  dns_thread_name("kd-testrcu");
   const uint32_t ms = (uint32_t)(uintptr_t)arg;
   rcu_aux_read_lock();
   atomic_store_explicit(&g_test_rcu_hold_in, 1, memory_order_release);
@@ -406,6 +408,7 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
     return false;
   }
   if (pid == 0) {
+    dns_thread_name("kd-broker");
     klog_set_role(KLOG_ROLE_AUX);
     close(sv[0]);
     /* the PID file is locked before the broker is started (M4): its lock must go with the manager, as in the other children */
@@ -1370,6 +1373,7 @@ _Atomic bool g_test_threads_stop;
 #endif
 
 void *response_logger_thread_func(void *arg) {
+    dns_thread_name("kd-rsplog");
     (void)arg;
     while (!TEST_THREADS_STOPPING()) {
         uint64_t h = atomic_load_explicit(&g_resp_log_head, memory_order_relaxed);
@@ -1582,6 +1586,7 @@ static bool qlog_drain_event_ring(log_runtime_t *rt, qlog_ring_t *ring) {
 }
 
 void *query_logger_thread_func(void *arg) {
+    dns_thread_name("kd-qlog");
     (void)arg;
     static klog_batch_t batches[LOG_ROUTE_MAX];   /* one per channel of the category: the lines of a drain of the rings, written at once */
     time_t chan_sec[LOG_ROUTE_MAX] = { 0 };       /* per channel: the second being counted and the lines written in it (qlog_rate_admit()) */
@@ -2719,6 +2724,7 @@ STATIC_TEST bool enqueue_async_io_task(const async_io_task_t *task) {
 }
 
 STATIC_TEST void *async_io_worker_func(void *arg) {
+  dns_thread_namef("kd-aio", (unsigned)(uintptr_t)arg);
   int thread_idx = (int)(uintptr_t)arg;
   if (thread_idx < 0 || thread_idx >= MAX_ASYNC_IO_RCU_WORKERS) {
     thread_idx = 0;
@@ -3359,7 +3365,7 @@ static void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined) {
  * waiting for the disk as before; -1: dropped (no room in the park table, or its time is up) and counted: the caller answers nothing */
 static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_t *pel, const char *qname, uint16_t qtype, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
   char lname[DNS_NAME_TEXT_SIZE];
-  if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || pel->sview < 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, view->name, lname)) return 0;
+  if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, pel->sview, view->name, lname)) return 0;
   const int64_t now = park_now_ms();
   const int64_t left = w->woken ? w->woken_deadline_ms - now : (int64_t)w->park_timeout_ms;
   if (left <= 0) {
@@ -4110,6 +4116,7 @@ static int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
 
 void *worker_thread_func(void *arg) {
   worker_ctx_t *ctx = (worker_ctx_t *)arg;
+  dns_thread_namef("kd-worker", (unsigned)ctx->thread_id);
   logev_set_thread_sink(qlog_event_sink, ctx);    // batch 14: the event messages of this thread go into its ring
   store_reader_nosleep(true);                     /* 0.7 S3: the zone store is looked at on the query path: a cell that is being written is waited for by a bounded spin, never by a yield or a sleep (the lookup then asks a store thread) */
   (void)store_reader_nofault_init();           /* 0.7: the cache of the no-fault lookups (dns_store.h store_reader_nofault()): made here, once, never on the query path */
@@ -4912,7 +4919,7 @@ process_tcp_client: ;
               char lname[DNS_NAME_TEXT_SIZE];
               const int64_t pnow = park_now_ms();
               uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
-              if (route.view && route.view->name && park_timeout_ms != 0 && pel.sview >= 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, route.view->name, lname)) {
+              if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, pel.sview, route.view->name, lname)) {
                 const bool joined = park_has_wait(&park, route.view->name, lname);
                 if (!joined && !park_cold_admit(&park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
                   tcp_drop_message(ctx_tcp);
@@ -6635,6 +6642,7 @@ STATIC_TEST void alerts_tick(time_t now) {
 
 void *control_thread_func(void *arg) {
   (void)arg;
+  dns_thread_name("kd-control");
   /* 制御スレッドは設定・ゾーン DB・arena の writer で、ロックを持ったまま
    * 読み取り区間に入るので、スロットを常時確保しておく (空き待ちを起こさない)。
    * 設定の writer はこのスレッドだけなので、ここでの設定の読み取りは区間不要。*/
@@ -9971,6 +9979,7 @@ int main(int argc, char **argv) {
 
   if (backend_pid > 0) {
     // === Parent Process (Process Manager / Supervisor) ===
+    dns_thread_name("kd-manager");
     klog_set_role(KLOG_ROLE_AUX);   // the Backend rolls the log files; this process appends to them by name
     db_sup_after_fork_supervisor(&dbsup); // the Backend's ends of the loader sockets belong to the Backend
     db_store_frontend_close();            // 0.7 store S2: the store directory is the Backend's (the routers and the loader do not get it)
@@ -10016,6 +10025,7 @@ int main(int argc, char **argv) {
       }
       if (rpid == 0) {
         // Frontend Router Process
+        dns_thread_namef("kd-router", (unsigned)r);
         klog_set_role(KLOG_ROLE_AUX);
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
@@ -10260,6 +10270,7 @@ int main(int argc, char **argv) {
   }
 
   // === Backend Process (backend_pid == 0) ===
+  dns_thread_name("kd-backend");
   gc_snapshot_detach_only();
   query_engine_key_redraw();   /* K-9: a key of its own (not the manager's), before its first thread and its first query */
   struct sigaction b_sa;

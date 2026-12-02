@@ -10,13 +10,13 @@ KARICTL="$DIR/../karictl-asan"
 DAG="$DIR/../dag-asan"
 
 if [ ! -x "$DAG" ]; then
-    make dag-asan
+    kari_make dag-asan
 fi
 if [ ! -x "$BIN" ]; then
-    make asan
+    kari_make asan
 fi
 if [ ! -x "$KARICTL" ]; then
-    make karictl-asan
+    kari_make karictl-asan
 fi
 
 # The test edits the zone (the serial, one record) and writes the server's log: a private directory under TMPDIR holds a copy of tests/zones and of the configuration, so that the tracked

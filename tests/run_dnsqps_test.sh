@@ -11,7 +11,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 DQ="${DNSQPS:-./dnsqps}"
-[ -x "$DQ" ] || make dnsqps >/dev/null 2>&1 || { echo "FAIL: no $DQ"; exit 1; }
+[ -x "$DQ" ] || kari_make dnsqps >/dev/null 2>&1 || { echo "FAIL: no $DQ"; exit 1; }
 DQ="$(cd "$(dirname "$DQ")" && pwd)/$(basename "$DQ")"   # absolute: the examples run in the test directory
 PORT="${PORT:-$(kari_port 0 17653)}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_test.XXXXXX") || exit 1

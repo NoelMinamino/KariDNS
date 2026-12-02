@@ -10,7 +10,7 @@ KARICTL="$ROOT/karictl"
 
 [ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] && [ -x "$ROOT/karictl" ] || {
     echo "[*] Building targets..."
-    make -C "$ROOT" karidns dag karictl
+    kari_make -C "$ROOT" karidns dag karictl
 }
 
 CONF="$DIR/notify_source_test.conf"

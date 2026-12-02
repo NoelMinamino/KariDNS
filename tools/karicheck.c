@@ -151,8 +151,15 @@ KARIDNS_TOOL_FN int kc_drop_privileges(const char *user) {
                  (unsigned)uid, (unsigned)gid);
         return -1;
     }
-    if (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid || setuid(0) == 0) {
-        dns_diag(DIAG_ERROR, DC_IO_PRIVILEGE_DROP, NULL, 0, "karicheck: could not drop root to the user '%s': %s\n", kc_pr(user), strerror(errno));
+    /* (re-audit Info: errno is said only for the call that failed; a check of the ids after the calls has no errno of its own) */
+    const char *step = setgroups(0, NULL) != 0 ? "setgroups" : setgid(gid) != 0 ? "setgid" : setuid(uid) != 0 ? "setuid" : NULL;
+    if (step) {
+        dns_diag(DIAG_ERROR, DC_IO_PRIVILEGE_DROP, NULL, 0, "karicheck: could not drop root to the user '%s': %s: %s\n", kc_pr(user), step, strerror(errno));
+        return -1;
+    }
+    if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid || setuid(0) == 0) {
+        dns_diag(DIAG_ERROR, DC_IO_PRIVILEGE_DROP, NULL, 0, "karicheck: could not drop root to the user '%s': the ids are uid %u/%u gid %u/%u after the drop, or root could be taken back\n",
+                 kc_pr(user), (unsigned)getuid(), (unsigned)geteuid(), (unsigned)getgid(), (unsigned)getegid());
         return -1;
     }
     return 0;
@@ -660,8 +667,10 @@ KARIDNS_TOOL_FN pid_t kc_loader_spawn(const char *lp, const char *const *argv, b
         _exit(126);
     }
     if (drop) {
-        if (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid) {
-            int n = snprintf(msg, sizeof(msg), "cannot drop to the loader user: %s\n", strerror(errno));
+        const char *step = setgroups(0, NULL) != 0 ? "setgroups" : setgid(gid) != 0 ? "setgid" : setuid(uid) != 0 ? "setuid" : NULL;
+        if (step || getuid() != uid || geteuid() != uid) {
+            int n = step ? snprintf(msg, sizeof(msg), "cannot drop to the loader user: %s: %s\n", step, strerror(errno))
+                         : snprintf(msg, sizeof(msg), "cannot drop to the loader user: the uid is %u/%u after the drop\n", (unsigned)getuid(), (unsigned)geteuid());
             (void)!write(2, msg, snprintf_len(n, sizeof(msg)));
             _exit(126);
         }

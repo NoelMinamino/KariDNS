@@ -13,6 +13,7 @@
 
 set -e
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
@@ -21,7 +22,7 @@ echo "=== Running karicheck Semantic Lint Test Suite ==="
 
 # Build karicheck
 echo "[+] Building karicheck..."
-[ -x karicheck ] || make karicheck
+[ -x karicheck ] || kari_make karicheck
 
 FAILED=0
 

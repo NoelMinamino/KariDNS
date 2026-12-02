@@ -18,6 +18,7 @@
 # ==============================================================================
 set -u
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
@@ -25,7 +26,7 @@ cd "$ROOT_DIR"
 KC="${KARICHECK:-./karicheck}"
 if [ ! -x "$KC" ]; then
     echo "[+] Building karicheck..."
-    make karicheck >/dev/null 2>&1 || { echo "FAIL: cannot build karicheck"; exit 1; }
+    kari_make karicheck >/dev/null 2>&1 || { echo "FAIL: cannot build karicheck"; exit 1; }
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/karicheck_matrix.XXXXXX")"

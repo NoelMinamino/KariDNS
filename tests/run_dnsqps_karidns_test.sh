@@ -12,7 +12,7 @@ BIN="./karidns"
 DQ="./dnsqps"
 DAG="./dag"
 [ -x "$BIN" ] || { echo "SKIP: no $BIN"; exit 0; }
-[ -x "$DQ" ] || make dnsqps >/dev/null 2>&1 || { echo "FAIL: no dnsqps"; exit 1; }
+[ -x "$DQ" ] || kari_make dnsqps >/dev/null 2>&1 || { echo "FAIL: no dnsqps"; exit 1; }
 
 PORT=$(kari_port 0 15611)
 W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_kari.XXXXXX")

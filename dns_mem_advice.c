@@ -89,8 +89,17 @@ size_t ma_text_limit(char *buf, size_t n, const ma_limit_t *l, uint64_t ram) {
 }
 
 uint64_t ma_host_ram(void) {
-    const char *t = getenv("KARIDNS_TEST_PHYSMEM");                    /* test switch (tests/run_db_memdefault_test.sh, run_karicheck_codes_test.sh): the RAM, in bytes */
-    if (t && *t) return strtoull(t, NULL, 10);
+#if defined(KARIDNS_TEST_EVICT) || defined(KARIDNS_UNIT_TEST) || defined(KARIDNS_DIAG_CODELOG)
+    /* test switch (tests/run_db_memdefault_test.sh, run_karicheck_codes_test.sh): the RAM, in bytes.  The test builds only (karidns-evict, the instrumented
+     * binaries of `make coverage`, karicheck-codelog, the unit tests): a shipped binary never takes its RAM from the environment.  Digits only, 16 MiB .. 1 PiB;
+     * anything else is ignored and the host is asked (re-audit L-1) */
+    const char *t = getenv("KARIDNS_TEST_PHYSMEM");
+    if (t && *t) {
+        char *end = NULL;
+        unsigned long long v = (*t >= '0' && *t <= '9') ? strtoull(t, &end, 10) : 0;
+        if (end && *end == '\0' && v >= (16ull << 20) && v <= (1ull << 50)) return (uint64_t)v;
+    }
+#endif
 #if defined(__FreeBSD__)
     uint64_t v = 0;
     size_t l = sizeof(v);

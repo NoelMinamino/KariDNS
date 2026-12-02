@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <sched.h>
 #include "dns_log.h"
 #include <unistd.h>
@@ -1465,6 +1466,7 @@ static void gc_warn_stuck(uint64_t retire_epoch, int refs, int64_t age_ms, size_
 }
 
 static void *gc_reclaim_thread(void *arg) {
+  dns_thread_name("kd-gc");
   (void)arg;
   pthread_mutex_lock(&g_gc_lock);
   for (;;) {
@@ -2529,6 +2531,7 @@ void zone_glue_refresh_dependents(bool force) {
 static pthread_t g_glue_tid;
 static bool g_glue_started;
 static void *glue_thread(void *arg) {
+  dns_thread_name("kd-glue");
   (void)arg;
   rcu_aux_thread_pin();
   for (;;) {                                        /* runs until the Backend ends with _exit(); nothing joins or stops it */

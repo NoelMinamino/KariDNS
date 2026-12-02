@@ -1629,6 +1629,37 @@ Since 0.7 the processes on the path of an answer never sleep that long:
 
 `tests/run_aux_wake_test.sh` checks the wake-ups. A program-zone plugin is an external process that the operator runs, and the same FreeBSD 14 swap-out applies to it: a plugin that answers queries should not sleep longer than 2 s either (a timeout of a second on its wait is enough).
 
+### Thread names (0.7)
+
+Every process of the server and every thread has a short name that says its role, so that `procstat -t <pid>`, `ps -H -o tdname -p <pid>`, `top -H` (the `-H` threads view) and dtrace (`curthread->td_name`) can tell them apart. The names are set by the thread itself when it starts (`dns_thread_name.h`), also in the Backend: `thr_set_name(2)` is allowed in capability mode. `ps` leaves `tdname` empty for a process with one thread (the manager, the broker, the routers, the loader before it starts threads); `procstat -t` shows it. A name has at most 15 characters. A number counts from 0.
+
+| Name | Where | Role |
+|---|---|---|
+| `kd-manager` | manager process | supervises the children, relays signals and the plugins' UP messages |
+| `kd-broker` | connect broker process | opens the sockets that the Backend may not open (transfers, NOTIFY over TCP, forward zones, dnstap) |
+| `kd-router`*N* | one process per router | UDP router: moves the queries to the workers and the replies to the clients |
+| `kd-backend` | Backend process, main thread | starts the threads below, then waits for the end |
+| `kd-worker`*N* | Backend | worker: parses a query and builds the answer |
+| `kd-control` | Backend | control channel (`karictl`), reloads, the writer of the configuration and of the zones |
+| `kd-aio`*N* | Backend | asynchronous I/O task pool |
+| `kd-qlog`, `kd-rsplog` | Backend | writers of the query log and the response log |
+| `kd-dnstap` | Backend | dnstap sender |
+| `kd-gc`, `kd-glue` | Backend | RCU snapshot reclaim, glue rebuild |
+| `kd-alias` | Backend | PowerDNS ALIAS expansion refresh |
+| `kd-axfr`, `kd-axfrbg` | Backend | one zone transfer to a client, background transfer from a primary |
+| `kd-notify` | Backend | NOTIFY over TCP (one thread per job) |
+| `kd-xfrrestore` | Backend | restore of the transfer store after a start |
+| `kd-ingest`, `kd-build`*N*, `kd-cache` | Backend (database zones) | the zone stream from the loader, the builders of the zone images, the memory-limit manager |
+| `kd-recon` | Backend (database zones) | reconcile pass: decodes the manifest pages from the loader |
+| `kd-attprep`, `kd-attach`*N*, `kd-hot`*N*, `kd-ticker` | Backend (database zones) | zone registry: next table prepared outside the lock, attach of zones, hot-zone loading, end of the first fill |
+| `kd-resid`, `kd-readahead`, `kd-spill`, `kd-regrow` | Backend (zone store) | residency bits, background read of the zone table, spill of a delta, regrow of the index |
+| `kd-commit`, `kd-ckpt`, `kd-fltab`, `kd-flseg` | Backend (zone store) | the flusher threads: journal commit, checkpoint, table and segment preallocation |
+| `kd-loader` | `karidns-dbloader` main thread | reads the database and streams the zones |
+| `kd-ldwork`*N*, `kd-ldfetch`*N*, `kd-ldio` | `karidns-dbloader` | database reader threads, fetch workers, the fetch stream |
+| `kd-testhold`, `kd-testrcu` | Backend | test hooks only (`karictl` test commands) |
+
+`tests/run_thread_names_test.sh` checks the names on a running server.
+
 ## ROLLBACK (`karictl rollback`)
 
 A reload with a mistake in the zone file, or a bad change in the database, is served at once. `karictl rollback <zone> [view] [local]` puts the zone back to what it served before. It is for **primary zones** (a zone file or a database zone); a secondary gets its data from its primary, and catalog zones and `program` zones are refused with an `ERROR`.
