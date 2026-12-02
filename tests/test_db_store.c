@@ -718,6 +718,7 @@ static bool wk_wait_answer(wk_t *k, uint8_t *out, int *len, int ms) {
 
 static const char *g_self = "";
 extern _Atomic bool db_store_test_no_early_bulk;
+extern _Atomic bool db_store_test_no_tables_charge;
 static int run_mode(const char *mode) {
     printf("[the zone store is the directory of the database zones: %s mode]\n", mode);
     atomic_store(&db_store_test_no_early_bulk, true);       /* (0.7 first-fill latency: the zones here are installed without passes, the scrub and the cleaner are tested: no unlogged fill from the start) */
@@ -5802,7 +5803,11 @@ static int run_s5(const char *mode) {
         for (int i = 0; i < 60; i++) (void)ask_engine(&g_wctx, &g_cc, nm[100], 6, out);              /* (the hot zone) */
         CHECK(zref_of(nm[200], &zr) && zr.el);
         dbreg_test_pin("default", nm[200], true);                                                   /* (the pinned zone: counted in the pinned total like a zone whose settings pin it) */
+        atomic_store(&db_store_test_no_tables_charge, true);                                        /* (the limit below is the zones': not less the store's tables, which change with the writes and a checkpoint) */
+        dbreg_cache_set_fixed(0);
         usleep(300000);                                                                             /* (older than the minimum residency) */
+        usleep(1200000);                                                                            /* (a pass of the ticker that read the flag before it was set has ended: it ticks every second) */
+        dbreg_cache_set_fixed(0);
         const uint64_t res0 = resident_bytes();
         const uint64_t cap0 = dbdir()->counters(5);
         CHECK(res0 > 0 && cap0 >= 1024);
@@ -5826,6 +5831,7 @@ static int run_s5(const char *mode) {
             usleep(20000);
         }
         if (waiter) dbreg_test_reg_waiter(-1);
+        atomic_store(&db_store_test_no_tables_charge, false);
         dbreg_cache_set_limit(0);
         wait_retired();
         dbreg_cache_stats(&cs1);

@@ -1898,6 +1898,15 @@ static const dbdir_ops_t g_ops = {
   .worker_attach = worker_attach,
 };
 
+/* tests that set an absolute memory-limit and count the zones it takes out of memory (test_db_store.c S5, CI flake "s5 copy"): the zones get the limit less the bytes of the store's tables
+ * (tables_charge()), which grow with the writes of the test and fall at a checkpoint, so under load the effective limit fell to a tenth of the one set (cache_lim_eff()) and the round took out nearly
+ * every zone, the hot one with them.  While this is set the ticker charges nothing and the zones get the limit as set. */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic bool db_store_test_no_tables_charge;
+#define TABLES_CHARGE_ON() (!atomic_load_explicit(&db_store_test_no_tables_charge, memory_order_relaxed))
+#else
+#define TABLES_CHARGE_ON() true
+#endif
 /* 0.7: the store's tables are private memory (store.tables.private_bytes), counted in memory-limit (dbreg_cache_set_fixed()); a WARNING (once an hour at most) when they take half of the
  * limit or more: the zones get what is left, at least a tenth of the limit */
 static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned_ms) {
@@ -1978,7 +1987,7 @@ static void *ticker_thread(void *arg) {
       bulk_end_check(st);
       store_stats_t ss;
       store_stats(st, &ss);
-      tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
+      if (TABLES_CHARGE_ON()) tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
       pthread_mutex_lock(&G.wlock);
     }
   }
