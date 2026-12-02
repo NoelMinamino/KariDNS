@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1892,6 +1893,7 @@ static int xfr_try_primary(void *arg, int idx) {
 }
 
 void *axfr_bg_thread_func(void *arg) {
+  dns_thread_name("kd-axfrbg");
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
   axfr_bg_ctx_t *ctx = (axfr_bg_ctx_t *)arg;
   zone_db_snapshot_t *bg_snap = ctx->snap;
@@ -2971,6 +2973,7 @@ static bool xfr_recheck_acl(const axfr_worker_args_t *a, zone_db_entry_t *entry)
 }
 
 void *axfr_worker_thread(void *arg) {
+  dns_thread_name("kd-axfr");
 
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
   axfr_worker_args_t *args = (axfr_worker_args_t *)arg;

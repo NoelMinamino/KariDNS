@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -388,6 +389,7 @@ static void rt_status(db_recon_status_t *o) {
 }
 
 static void *rt_main(void *arg) {
+  dns_thread_name("kd-recon");
   (void)arg;
   rcu_aux_thread_pin();
   db_store_defer_thread(true);                          /* 0.7: its store calls do not wait for the journal; the commit at the end of the batch does (after sync_all()) */

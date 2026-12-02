@@ -229,6 +229,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -1434,6 +1435,7 @@ static bool st_res_sweep_one(unsigned i, st_res_cur_t *c, uint64_t *budget) {
   return true;
 }
 static void *st_res_main(void *arg) {
+  dns_thread_name("kd-resid");
   (void)arg;
   st_res_cur_t cur[ST_RES_STORES];
   memset(cur, 0, sizeof(cur));
@@ -4804,6 +4806,7 @@ static void dx_cleanup(store_t *s, dx_t *x, bool locked) {
 }
 /* the spill thread of one delta: spills and merges when kicked (and a second after a failed write); a retired delta is cleaned up here, and the thread ends */
 static void *dx_main(void *arg) {
+  dns_thread_name("kd-spill");
   dx_t *x = arg;
   store_t *s = x->s;
   for (;;) {
@@ -5581,6 +5584,7 @@ static int rg_build(store_t *s) {
   return r;
 }
 static void *rg_main(void *arg) {
+  dns_thread_name("kd-regrow");
   store_t *s = arg;
   (void)rg_build(s);
   atomic_fetch_sub_explicit(&s->rg_live, 1, memory_order_release);      /* (the last touch of the store: store_close() waits for it) */
@@ -9879,6 +9883,7 @@ static void ix_prefetch(store_t *s) {
   atomic_store_explicit(&s->ra_ix_us, st_now_us() - t0, memory_order_relaxed);
 }
 static void *ra_main(void *arg) {
+  dns_thread_name("kd-readahead");
   store_t *s = arg;
   uint64_t t0 = st_now_us();
   const uint64_t want = (VG(s, V_HWM) * ST_REC + s->pagesz - 1) & ~((uint64_t)s->pagesz - 1);
@@ -9966,6 +9971,7 @@ static void tables_ahead(store_t *s, uint64_t zones) {
  * about a millisecond while it is not in a commit's sync (fl_ckpt_main() writes them too, at the rule-T waits of a checkpoint), and in JW_NOSPACE it alone tries the write
  * again (jw_retry(), 100 ms to 1 s apart, outside any commit and without the baton: every other wait fails at once meanwhile).  The state's log line is said from here once a minute. */
 static void *fl_commit_main(void *arg) {
+  dns_thread_name("kd-commit");
   store_t *s = arg;
   uint64_t retry_ms = 100, next_retry = 0;
   pthread_mutex_lock(&s->bg_mu);
@@ -10024,6 +10030,7 @@ static void *fl_commit_main(void *arg) {
  * extends the file to the size of its position (ck_write_tab(): a delay of the checkpoint, which has its own thread, and the same ENOSPC / EIO handling as for any growth), so a lagging thread costs the
  * early warning of a full disk and a longer checkpoint, never a wrong answer (store.ahead.unallocated_growths counts the growths that found the blocks missing). */
 static void *fl_tab_main(void *arg) {
+  dns_thread_name("kd-fltab");
   store_t *s = arg;
   while (ahead_wait(&s->ah_tab, 1000, NULL)) {
     const uint64_t t0 = st_now_us();
@@ -10103,6 +10110,7 @@ static void seg_pre_make(store_t *s, bool asked) {
   pthread_mutex_unlock(&s->pre_mu);
 }
 static void *fl_seg_main(void *arg) {
+  dns_thread_name("kd-flseg");
   store_t *s = arg;
   bool kicked = false;
   while (ahead_wait(&s->ah_seg, 1000, &kicked)) seg_pre_make(s, kicked);
@@ -10157,6 +10165,7 @@ static void bulk_presync(store_t *s) {
   while (us > m && !atomic_compare_exchange_weak_explicit(&s->presync_max_us, &m, us, memory_order_relaxed, memory_order_relaxed)) {}
 }
 static void *fl_ckpt_main(void *arg) {
+  dns_thread_name("kd-ckpt");
   store_t *s = arg;
   pthread_mutex_lock(&s->bg_mu);
   for (;;) {
