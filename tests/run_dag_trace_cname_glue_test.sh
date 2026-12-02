@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -197,7 +197,7 @@ PL_EOF
 QUERY_LOG="$TMP_DIR/queries.log"
 perl "$TMP_DIR/mock_trace_server.pl" "$PORT" "$QUERY_LOG" &
 MOCK_PID=$!
-sleep 0.5
+kari_wait_port "$PORT" || true
 
 echo "=== 1. Testing +trace with Out-of-Bailiwick Delegation (No Glue Fallback) ==="
 echo -n "Test: Trace succeeds through glue resolution and stops at the CNAME like dig ... "
@@ -376,7 +376,7 @@ AUTH_LOG="$TMP_DIR/auth_queries.log"
 : > "$AUTH_LOG"
 perl "$TMP_DIR/mock_trace_server.pl" "$AUTH_PORT" "$AUTH_LOG" authonly &
 AUTH_PID=$!
-sleep 0.5
+kari_wait_port "$AUTH_PORT" || true
 OUT=$("$DAG" @127.0.0.1 -p $AUTH_PORT example.com A +trace +timeout=1 +tries=1 2>&1 || true)
 kill -9 "$AUTH_PID" 2>/dev/null || true
 if echo "$OUT" | grep -q "couldn't get address for 'ns\.root\.invalid'" && ! grep -q "^ns\.root\.invalid\." "$AUTH_LOG" && ! echo "$OUT" | grep -q "from 127\.0\.0\.1#$AUTH_PORT\$"; then

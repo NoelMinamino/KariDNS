@@ -11,10 +11,11 @@
 # ==============================================================================
 set -u
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 KARICTL="${KARICTL:-$ROOT_DIR/karictl}"
-[ -x "$KARICTL" ] || make -C "$ROOT_DIR" karictl >/dev/null 2>&1 || { echo "FAIL: cannot build karictl"; exit 1; }
+[ -x "$KARICTL" ] || kari_make -C "$ROOT_DIR" karictl >/dev/null 2>&1 || { echo "FAIL: cannot build karictl"; exit 1; }
 perl -MIO::Socket::UNIX -e 1 2>/dev/null || { echo "SKIP: perl with IO::Socket::UNIX is not available"; exit 0; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/karictl_timeout.XXXXXX")"

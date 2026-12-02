@@ -35,7 +35,7 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "SKIP: run_server_core_matrix_test.sh needs root (privilege drop)"
     exit 0
 fi
-[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || make -C "$ROOT" karidns dag karictl >/dev/null
+[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || kari_make -C "$ROOT" karidns dag karictl >/dev/null
 
 TMP="$(mktemp -d /tmp/karidns_matrix.XXXXXX)"
 chmod 755 "$TMP"

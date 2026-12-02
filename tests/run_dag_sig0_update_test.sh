@@ -5,12 +5,13 @@ set -e
 # KariDNS dag(1) RFC 3007 / RFC 2931 SIG(0) Client-Side Transaction Signing Test Suite
 # ==============================================================================
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building tools/dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"

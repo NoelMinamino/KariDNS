@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ] || [ ! -x "$ROOT_DIR/karidns" ]; then
     echo "=== Building dag and karidns with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag karidns
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag karidns
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -106,7 +106,7 @@ EOF
 
 "$KARIDNS" -f "$CONF_FILE" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
-sleep 0.5
+kari_wait_port "$PORT" || true
 
 echo "=== 3. Testing +keepopen Multi-Query Tuple Execution (RFC 7766) ==="
 # Test executing 3 consecutive queries in one invocation over TCP with +keepopen

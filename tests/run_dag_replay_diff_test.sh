@@ -64,11 +64,11 @@ echo "=== Running dag DNS Replay & Differential Testing Suite ==="
 # Build binaries
 [ -x ./karidns ] || {
     echo "[+] Building karidns..."
-    make karidns
+    kari_make karidns
 }
 [ -x ./dag ] || {
     echo "[+] Building dag..."
-    make dag
+    kari_make dag
 }
 
 # 1. Prepare Zones

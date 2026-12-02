@@ -35,8 +35,8 @@ for t in dnssec-keygen dnssec-signzone nsec3hash; do
         exit 0
     fi
 done
-[ -x "$DAG" ] || make -C "$ROOT" dag
-[ -x "$BIN" ] || make -C "$ROOT" karidns-asan
+[ -x "$DAG" ] || kari_make -C "$ROOT" dag
+[ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
 
 PORT=$(kari_port 0 15541)
 W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-denialgap.XXXXXX")

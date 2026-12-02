@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib_proc.sh"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="${BIN_DIR:-$ROOT_DIR}"
-[ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/dag" ] || make -C "$ROOT_DIR" karidns dag
+[ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/dag" ] || kari_make -C "$ROOT_DIR" karidns dag
 KARIDNS="$BIN_DIR/karidns"
 DAG="$BIN_DIR/dag"
 TQ="perl $SCRIPT_DIR/tsig_query.pl"

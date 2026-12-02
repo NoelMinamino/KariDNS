@@ -16,8 +16,8 @@ BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 KARIDNS="${KARIDNS:-$BASE_DIR/karidns}"
 DAG="${DAG:-$BASE_DIR/dag}"
 
-[ -x "$KARIDNS" ] || make -C "$BASE_DIR" karidns >/dev/null 2>&1
-[ -x "$DAG" ] || make -C "$BASE_DIR" dag >/dev/null 2>&1
+[ -x "$KARIDNS" ] || kari_make -C "$BASE_DIR" karidns >/dev/null 2>&1
+[ -x "$DAG" ] || kari_make -C "$BASE_DIR" dag >/dev/null 2>&1
 if ! command -v perl >/dev/null 2>&1; then
     echo "SKIP: perl is not installed"
     exit 0

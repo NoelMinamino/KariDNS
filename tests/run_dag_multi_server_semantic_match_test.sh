@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -171,7 +171,7 @@ perl "$TMP_DIR/mock_srv3.pl" "$PORT3" &
 SRV3_PID=$!
 perl "$TMP_DIR/mock_srv4.pl" "$PORT4" &
 SRV4_PID=$!
-sleep 0.3
+for _p in "$PORT1" "$PORT2" "$PORT3" "$PORT4"; do kari_wait_port "$_p" || true; done
 
 echo "=== 1. Testing Multi-Server Summary Comparison Matrix ([BASE], MATCH_EXACT, MATCH_SEMANTIC, [DIFF]) ==="
 OUT=$($DAG msg.size.tcpreply.test @127.0.0.1#$PORT1,127.0.0.1#$PORT2,127.0.0.1#$PORT3,127.0.0.1#$PORT4 2>&1 || true)

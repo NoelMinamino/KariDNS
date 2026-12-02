@@ -11,7 +11,7 @@ ZONES_DIR="$SCRIPT_DIR/zones"
 # the workspace is under TMPDIR, not in the tree: karidns runs as root in the suite and its files would be left behind root-owned
 
 echo "[*] Building required binaries (karidns, karictl, dag, karicheck)..."
-[ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/karictl" ] && [ -x "$BIN_DIR/dag" ] && [ -x "$BIN_DIR/karicheck" ] || make -C "$BIN_DIR" karidns karictl dag karicheck
+[ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/karictl" ] && [ -x "$BIN_DIR/dag" ] && [ -x "$BIN_DIR/karicheck" ] || kari_make -C "$BIN_DIR" karidns karictl dag karicheck
 
 # Setup workspace (readable by "nobody", which the server drops to)
 TEST_DIR_ABS=$(mktemp -d "${TMPDIR:-/tmp}/karidns-catalog.XXXXXX")

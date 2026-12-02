@@ -29,8 +29,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/lib_proc.sh"
 
-[ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
-[ -x "$ROOT_DIR/karidns" ] || make -C "$ROOT_DIR" karidns
+[ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
+[ -x "$ROOT_DIR/karidns" ] || kari_make -C "$ROOT_DIR" karidns
 
 DAG="$ROOT_DIR/dag"
 KARIDNS="$ROOT_DIR/karidns"

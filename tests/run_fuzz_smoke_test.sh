@@ -10,7 +10,7 @@
 #   sh tests/run_fuzz_smoke_test.sh karidns  # Test all KariDNS server fuzzers
 #   sh tests/run_fuzz_smoke_test.sh all      # Test all fuzzers (default; tests/run_all_suite.sh uses it)
 #
-# A harness that is not built is built with make first (as $SUDO_USER when the script runs under sudo, so the
+# A harness that is not built is built with make first (as the owner of the tree when the script runs as root, so the
 # tree does not get root-owned objects); a harness that cannot be built is a failure, not a skip (X-06).
 #
 # Options:
@@ -18,6 +18,7 @@
 #   FUZZ_SMOKE_SECONDS=5    # Time limit per target (used if FUZZ_RUNS is empty, e.g. FUZZ_RUNS= , or 0)
 
 set -u
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 cd "$(dirname "$0")/.."
 . tests/fuzz/targets.sh
 
@@ -53,11 +54,7 @@ make_target_of() {
 build_fuzzer() {
     t=$(make_target_of "$1")
     echo "  -> building $1 (make $t)"
-    if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-        su -m "$SUDO_USER" -c "make $t" > "fuzz_build_$1.log" 2>&1
-    else
-        make "$t" > "fuzz_build_$1.log" 2>&1
-    fi
+    kari_make "$t" > "fuzz_build_$1.log" 2>&1
 }
 
 run_fuzz_group() {

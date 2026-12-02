@@ -26,7 +26,7 @@ DQ=./dnsqps
 for b in "$KARIDNS" ./karictl "$LOADER" ./dag; do
     [ -x "$b" ] || { echo "SKIP: $b is not built (make evict karidns-dbloader dag)"; exit 0; }
 done
-[ -x "$DQ" ] || make dnsqps >/dev/null 2>&1 || { echo "SKIP: no dnsqps"; exit 0; }
+[ -x "$DQ" ] || kari_make dnsqps >/dev/null 2>&1 || { echo "SKIP: no dnsqps"; exit 0; }
 command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: the sqlite3 command line tool is not installed"; exit 0; }
 "$LOADER" --drivers | grep -qx sqlite3 || { echo "SKIP: $LOADER has no SQLite3 driver"; exit 0; }
 id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }

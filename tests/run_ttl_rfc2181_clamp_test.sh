@@ -17,7 +17,7 @@ KARICHECK="$ROOT/karicheck"
 
 [ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] && [ -x "$KARICHECK" ] || {
     echo "[*] Building targets..."
-    make -C "$ROOT" karidns dag karicheck
+    kari_make -C "$ROOT" karidns dag karicheck
 }
 
 CONF="$DIR/ttl_clamp_test.conf"

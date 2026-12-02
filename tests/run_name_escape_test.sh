@@ -27,7 +27,7 @@ SPORT=$(kari_port 100 15462)
 
 echo "=== Escaped owner names: BIND/tinydns zones, AXFR, NSEC3 (R-29, R-23, O-08) ==="
 
-[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || make -C "$BASE_DIR" karidns dag karictl >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || kari_make -C "$BASE_DIR" karidns dag karictl >/dev/null || exit 1
 
 TMP_DIR="$(mktemp -d /tmp/karidns_esc.XXXXXX)"
 chmod 755 "$TMP_DIR"

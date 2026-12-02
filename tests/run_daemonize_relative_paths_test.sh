@@ -20,7 +20,7 @@ ROOT="$DIR/.."
 KARIDNS="${KARIDNS:-$ROOT/karidns}"
 DAG="${DAG:-$ROOT/dag}"
 KARICTL="${KARICTL:-$ROOT/karictl}"
-[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || make -C "$ROOT" karidns dag karictl >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] || kari_make -C "$ROOT" karidns dag karictl >/dev/null || exit 1
 case "$KARIDNS" in /*) ;; *) KARIDNS="$(cd "$(dirname "$KARIDNS")" && pwd)/$(basename "$KARIDNS")" ;; esac
 case "$DAG" in /*) ;; *) DAG="$(cd "$(dirname "$DAG")" && pwd)/$(basename "$DAG")" ;; esac
 case "$KARICTL" in /*) ;; *) KARICTL="$(cd "$(dirname "$KARICTL")" && pwd)/$(basename "$KARICTL")" ;; esac

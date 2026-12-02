@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -72,7 +72,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_udp.pl" "$PORT" &
 SRV_PID=$!
-sleep 0.3
+kari_wait_port "$PORT" || true
 
 echo "=== 1. Testing YAML Output Stream is Free of Resolution Errors ==="
 echo -n "Test: No 'Cannot resolve server' errors in output during YAML mode ... "

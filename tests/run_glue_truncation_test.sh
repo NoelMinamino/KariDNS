@@ -2,7 +2,7 @@
 set -e
 . "$(dirname "$0")/lib_proc.sh"
 
-[ -x karidns-asan ] && [ -x dag-asan ] || make karidns-asan dag-asan
+[ -x karidns-asan ] && [ -x dag-asan ] || kari_make karidns-asan dag-asan
 
 # own port and control socket: the shared tests/karidns-test.conf binds 10053 and the default control socket
 PORT=$(kari_port 0 10053)

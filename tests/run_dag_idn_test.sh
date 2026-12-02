@@ -5,10 +5,11 @@
 # point IDNA2008 disallows, an ASCII name as typed, the UTF-8 octets (\DDD) when the name has no IDNA2008 form, and the U-labels of +idnout.
 # When dig is installed the rows are also asked of it (KARIDNS_TEST_NO_DIG=1 skips that).  SKIP when dag was built without libidn2.
 set -u
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DAG=${DAG:-$ROOT/dag}
 VEC=$ROOT/tests/dag_idn_vectors.tsv
-[ -x "$DAG" ] || make -C "$ROOT" dag >/dev/null || { echo "FAIL: cannot build dag"; exit 1; }
+[ -x "$DAG" ] || kari_make -C "$ROOT" dag >/dev/null || { echo "FAIL: cannot build dag"; exit 1; }
 for l in C.UTF-8 en_US.UTF-8; do
     if LC_ALL=$l locale charmap 2>/dev/null | grep -qi 'utf-\?8'; then LC_ALL=$l; break; fi
 done
