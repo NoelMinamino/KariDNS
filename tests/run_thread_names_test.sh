@@ -62,8 +62,11 @@ if [ "$WN" -ge 1 ] && [ "$WMAX" = $((WN - 1)) ]; then ok "$WN worker name(s), nu
 # every name is short enough for Linux's 15 too (FreeBSD cuts at MAXCOMLEN, 19); none of the threads is still called "karidns"
 LONG=$(echo "$NAMES" | awk 'length($0) > 15')
 if [ -z "$LONG" ]; then ok "no name is longer than 15 characters"; else bad "names longer than 15 characters" "$LONG"; fi
-OTHER=$(echo "$NAMES" | grep -v '^kd-' | sort -u)
-if [ -z "$OTHER" ]; then ok "every thread has a kd- role name"; else bad "threads without a role name" "$OTHER
+# (ThreadSanitizer adds a background thread without a name, procstat shows "-", to every process: at most one per process, the manager, the broker, the
+# Backend and the routers)
+OTHER=$(echo "$NAMES" | grep -v '^kd-' | grep -v '^-$' | sort -u)
+NONAME=$(echo "$NAMES" | grep -c '^-$')
+if [ -z "$OTHER" ] && [ "$NONAME" -le $((NR + 3)) ]; then ok "every thread has a kd- role name"; else bad "threads without a role name" "$OTHER
 thread names: $ALL"; fi
 if [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=2 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then ok "the server still answers"; else bad "no answer after the names were read"; fi
 
