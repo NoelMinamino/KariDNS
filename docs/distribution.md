@@ -55,6 +55,7 @@ The packages are staged with `make install` (docs/building.md "INSTALLING") and 
   - `/usr/local/bin/karictl` (Control channel client)
   - `/usr/local/bin/karicheck` (Configuration & zone syntax checker)
   - `/usr/local/bin/karidns-tapstat` (dnstap query statistics, see `karidns-tapstat.md`)
+  - `/usr/local/bin/dnsqps` (the DNS query load generator, see `dnsqps.md`)
   - `/usr/local/bin/dag` (DNS query client & fuzzer)
 - **Configuration & Zones:**
   - `/usr/local/etc/karidns/karidns.conf.sample`
@@ -63,9 +64,9 @@ The packages are staged with `make install` (docs/building.md "INSTALLING") and 
 - **Service Management:**
   - `/usr/local/etc/rc.d/karidns`
 - **Manual pages** (`man karidns`, generated from the Markdown manuals):
-  - `/usr/local/share/man/man8/karidns.8.gz`, `man5/karidns.conf.5.gz` (the configuration file), `man8/karictl.8.gz`, `man8/karicheck.8.gz`, `man1/karidns-tapstat.1.gz`, `man1/dag.1.gz`
+  - `/usr/local/share/man/man8/karidns.8.gz`, `man5/karidns.conf.5.gz` (the configuration file), `man8/karictl.8.gz`, `man8/karicheck.8.gz`, `man1/karidns-tapstat.1.gz`, `man1/dnsqps.1.gz`, `man1/dag.1.gz`
 - **Manuals:**
-  - `/usr/local/share/doc/karidns/` (`karidns.md`, `karictl.md`, `karicheck.md`, `karidns-tapstat.md`, `dag.md`, `dag_replay.md`)
+  - `/usr/local/share/doc/karidns/` (`karidns.md`, `karictl.md`, `karicheck.md`, `karidns-tapstat.md`, `dnsqps.md`, `dag.md`, `dag_replay.md`)
 - **Created by the package** (not in its file list): the user and group `karidns` and the directories `/var/run/karidns` and `/var/log/named` (§2.4), and `/var/db/karidns` (root:wheel, 0755). The last one is what makes **the zone store** work by default: with a `database { }` block and no `store` option the server keeps a copy of the zone images of the database in `/var/db/karidns/store` (made by the server at the first start, mode 0700, owned by the user it runs as; the start logs a NOTICE that names it; a binary installed without the package, started as root, makes `/var/db/karidns` itself, root 0755). It takes about as much disk as the zones take in memory (the compact images, a kilobyte or so for a small zone) plus about 150 bytes of tables and indexes per zone and a journal of at most 100 MiB (400 MiB while the first fill of a large database runs; see `store.journal.boost` in `karictl.md`); `karictl store` shows the figures. `store none;` in the `database { }` block turns it off, `store "<directory>";` puts it elsewhere (`karidns.md`, "The zone store"). `make install` makes `/var/db/karidns` too (`VARDB`); `pkg delete` and `make uninstall` leave it, as the database files may be in it.
 - **Database packages only** (§2.5):
   - `/usr/local/libexec/karidns-dbloader` (the database loader, root:wheel, 0555)

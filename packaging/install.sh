@@ -96,7 +96,7 @@ tree_files() {
 hint() {
     case $1 in
         karidns-dbloader|karidns-zone) echo "make karidns-dbloader karidns-zone (or leave the database parts out: DB_DRIVERS=)" ;;
-        karidns|karictl|karicheck|karidns-tapstat) echo "make all" ;;
+        karidns|karictl|karicheck|karidns-tapstat|dnsqps) echo "make all" ;;
         dag) echo "make dag (or make all)" ;;
         man/*) echo "make man" ;;
         signer/node_modules) echo "npm ci --omit=dev --ignore-scripts in signer/" ;;

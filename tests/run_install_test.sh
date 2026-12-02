@@ -55,7 +55,7 @@ cp -R signer/bin signer/lib signer/package.json signer/package-lock.json "$S/sig
 cp -R webadmin/bin webadmin/lib webadmin/ui webadmin/package.json webadmin/package-lock.json "$S/webadmin/"
 cp -R node/lib node/package.json "$S/node/"
 COMPS=""
-SERVER_BINS="karidns karictl karicheck karidns-tapstat"
+SERVER_BINS="karidns karictl karicheck karidns-tapstat dnsqps"
 have() { for b in "$@"; do [ -x "$b" ] || return 1; done; }
 if have $SERVER_BINS dag; then COMPS="server dag"; cp -p $SERVER_BINS dag "$S/"; elif have dag; then COMPS="dag"; cp -p dag "$S/"; fi
 [ -n "$COMPS" ] || { echo "SKIP: neither the server nor dag is built (make all)"; exit 0; }

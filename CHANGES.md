@@ -310,6 +310,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   its rings exclusively: a second dnsqps (sender or `--reflect`) on the same ring pair or VALE port is refused with
   `EBUSY` and a message, instead of sharing the receive ring and reading corrupted answers. The netmap reflector
   (`--reflect --io netmap`) no longer stops answering for good once its transmit ring was full at a high rate.
+- **dnsqps installed** (#PRNUM): `make install` and the FreeBSD package put `dnsqps`, its manual page `dnsqps(1)` and `docs/dnsqps.md` where `dag` goes.
 
 ### Bug fixes
 
