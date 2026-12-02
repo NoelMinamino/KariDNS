@@ -368,6 +368,28 @@ static void rec_lock_at(const char *site) {
   g_rec_t0 = mono_ns();
   g_rec_site = site;
 }
+/* The records lock for a thread that holds the lock of the writers of images (a staged image, store_put_stage()): such a thread must not wait for the lock, since a holder of it may wait for the writers' lock
+ * (dir_put() under rec_lock() calls store_put()).  It tries a few times, 100 us apart, and when the lock stays taken it gives the stage up (the put then writes the image itself, inside) and waits as
+ * rec_lock() does. */
+#define REC_STAGE_TRIES 100
+static void rec_lock_staged(const char *site) {
+  if (t_rec_depth == 0) {
+    for (int i = 0; i < REC_STAGE_TRIES; i++) {
+      if (pthread_mutex_trylock(&g_rec_mu) == 0) {
+        t_rec_depth = 1;
+        t_df_st = atomic_load_explicit(&G.st, memory_order_acquire);
+        if (t_df_st) (void)store_defer(t_df_st, true);
+        g_rec_t0 = mono_ns();
+        g_rec_site = site;
+        return;
+      }
+      const struct timespec d = { 0, 100000L };
+      nanosleep(&d, NULL);
+    }
+  }
+  store_put_unstage();
+  rec_lock_at(site);
+}
 static void rec_unlock(void) {
   if (--t_rec_depth != 0) return;
   const uint64_t h = (uint64_t)(mono_ns() - g_rec_t0) / 1000u;
@@ -1594,17 +1616,23 @@ static uint16_t image_store_flags(const zone_image_t *img) {
   return flags;
 }
 
-/* An image goes to the store (0.7 M3: the loader built it, the stream thread validated it; there is no entry for a zone that a bulk fetch brings).  *zid: the zone's id.
- * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records). */
-static int dir_put_img_locked(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid_out) {
-  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+/* The record a put of img makes (the name, the view, the meta with the stamp of the record that is there) and whether the store has this version already.  The same for the put itself and for the stage
+ * of its image before the records lock (db_store_commit_stage_img()).  0, or a negative errno; -ENOTSUP: not a zone the store can hold. */
+typedef struct {
   char name[DBS_NAME_MAX];
   size_t nlen;
-  if (!st) return -ENODEV;
-  if (t_put_refuse) return -ECANCELED;                     /* (the commit was refused: the body is not for the record's stamp any more, db_store_commit_begin()) */
-  if (!store_name(zone, name, sizeof(name), &nlen)) return -ENOTSUP;
+  int vid;
+  store_meta_t m;
+  bool same;
+  uint16_t cflags;
+  uint32_t zid;
+} dir_put_t;
+static int dir_put_prepare(store_t *st, const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, dir_put_t *pp) {
+  char *const name = pp->name;
+  size_t nlen;
+  if (!store_name(zone, name, sizeof(pp->name), &nlen)) return -ENOTSUP;
   if (img->n_rrs == 0) return -ENOTSUP;
-  int vid = view_ensure(st, view);
+  const int vid = view_ensure(st, view);
   if (vid < 0) return vid;
   const uint16_t flags = image_store_flags(img);
   store_meta_t m;
@@ -1634,6 +1662,32 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
     cflags = cur.flags;
   }
   store_read_unlock();
+  pp->nlen = nlen;
+  pp->vid = vid;
+  memcpy(&pp->m, &m, sizeof(m));                          /* (a copy of the bytes, the padding too: store_put_ex() compares the meta of a stage with the one of the put by memcmp()) */
+  pp->same = same;
+  pp->cflags = cflags;
+  pp->zid = zid;
+  return 0;
+}
+
+/* An image goes to the store (0.7 M3: the loader built it, the stream thread validated it; there is no entry for a zone that a bulk fetch brings).  *zid: the zone's id.
+ * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records). */
+static int dir_put_img_locked(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid_out) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return -ENODEV;
+  if (t_put_refuse) return -ECANCELED;                     /* (the commit was refused: the body is not for the record's stamp any more, db_store_commit_begin()) */
+  dir_put_t pp;
+  const int pr = dir_put_prepare(st, view, zone, img, source_id, serial, digest, settings, &pp);
+  if (pr != 0) return pr;
+  const char *const name = pp.name;
+  const size_t nlen = pp.nlen;
+  const int vid = pp.vid;
+  store_meta_t m;
+  memcpy(&m, &pp.m, sizeof(m));
+  const bool same = pp.same;
+  const uint16_t cflags = pp.cflags;
+  uint32_t zid = pp.zid;
   if (same) {
     atomic_fetch_add(&G.wt_skipped, 1);
     if (cflags & (STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD)) (void)store_set_flags(st, zid, 0, STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD);       /* (the body that was asked for is this version) */
@@ -1666,6 +1720,41 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   return r;
 }
 
+
+/* 0.7 (CI flake row 53): the image of a commit is written to the store BEFORE the records lock is taken (store_put_stage(), dns_store.c).  Inside the lock that write waited on UFS, under parallel I/O,
+ * for the vnode lock of the segment or for a buffer, 25 to 125 ms at a time here and 647 ms in the CI failure (every slow hold of the lock was it), and the ingest thread, which answers the lookups, waited
+ * behind it.  The builder calls one of these before db_store_commit_begin(); the put that follows inside the step finds the record written (the same meta, name and image: otherwise it writes it itself,
+ * as before), and db_store_commit_end() gives the stage up when no put followed (a refused commit, a zone that is in memory, a version the store has).  No stage inside a records lock or with one pending. */
+static void commit_stage_img(store_t *st, const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings) {
+  dir_put_t pp;
+  if (dir_put_prepare(st, view, zone, img, source_id, serial, digest, settings, &pp) != 0 || pp.same) return;
+  (void)store_put_stage(st, (uint16_t)pp.vid, pp.name, pp.nlen, &pp.m, img, img->total_size);
+}
+
+/* a body that goes to the store as it is (the call of dbreg_commit_store_only()) */
+void db_store_commit_stage_img(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !img || t_rec_depth != 0 || store_put_staged()) return;
+  commit_stage_img(st, view, zone, img, source_id, serial, digest, dir_settings_id(shared));
+}
+
+/* the version of the entry (the call of dir_put_locked(): the version is pinned while its image is read) */
+void db_store_commit_stage_entry(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32]) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !entry || t_rec_depth != 0 || store_put_staged()) return;
+  zone_version_t *v = NULL;
+  bool pinned = false;
+  rcu_aux_read_lock();
+  v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
+  if (v && v->image && v->image->n_rrs > 0 && atomic_load_explicit(&entry->serial, memory_order_relaxed) == serial) {
+    atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+    pinned = true;
+  }
+  rcu_aux_read_unlock();
+  if (!pinned) return;
+  commit_stage_img(st, view, zone, v->image, source_id, serial, digest, db_store_settings_id_of(entry));
+  atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+}
 
 /* The version of the entry goes to the store (the install of the loader's zone has made the entry and published its version; the registry commit follows).  *zid: the zone's id.
  * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records, another serial by now). */
@@ -4446,7 +4535,8 @@ int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *
 #ifdef KARIDNS_UNIT_TEST
   if (db_store_test_commit_hook) db_store_test_commit_hook(0, zone);      /* (before the step: another writer may come in) */
 #endif
-  rec_lock();
+  if (store_put_staged()) rec_lock_staged(__func__);        /* (a staged image: the lock is tried, never waited for, with the writers' lock held) */
+  else rec_lock();
   int rc = DBC_OK;
   if (expect) {
     db_stamp_t cur;
@@ -4462,8 +4552,12 @@ int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *
 
 void db_store_commit_end(void) {
   t_put_refuse = false;
+  store_put_unstage();                                       /* (no put followed: the stage is given up) */
   rec_unlock();
 }
+
+/* tests: this thread is inside the records lock (the hook of the write of a staged image checks that it is not) */
+bool db_store_rec_held(void) { return t_rec_depth != 0; }
 
 bool db_store_signer_keeps(const char *view, const char *zone) {
   dbdir_rec_t r;

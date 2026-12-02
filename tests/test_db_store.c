@@ -4795,6 +4795,16 @@ static bool attach_mem(const char *zone, int ms) {
     return wait_mem(zone, ms);
 }
 
+/* 0.7 (CI flake row 53): the image of a commit is written before the records lock, not inside it.  On UFS under parallel I/O that write waited 25 to 647 ms inside the lock (every slow hold of it was the
+ * pwritev(), CPU time under 0.1 ms).  The hook of the store runs after every write of an image ahead of the writers' mutex; the builders' commits (db_store_commit_stage_*(), then _begin()) must not be
+ * inside the records lock then.  Before the fix every one of them was. */
+static _Atomic int g_pw_total, g_pw_in_lock;
+static void pw_lock_hook(store_t *s) {
+    (void)s;
+    atomic_fetch_add(&g_pw_total, 1);
+    if (db_store_rec_held()) atomic_fetch_add(&g_pw_in_lock, 1);
+}
+
 static int run_stamp_race(const char *dir) {
     printf("[the store protocol: a fetched body is installed only for the stamp it was asked for (phase 6)]\n");
     atomic_store(&db_store_test_no_early_bulk, true);       /* (0.7 first-fill latency: the journal faults below need a logged store) */
@@ -4818,6 +4828,7 @@ static int run_stamp_race(const char *dir) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET, 0, cs) == 0);
     int ends[3] = { a[1], f[1], cs[1] };
     for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
+    atomic_store(&store_test_prewrite_hook, pw_lock_hook);
     park_register_worker(0, -1);
     db_store_test_commit_hook = race_hook;                              /* (before the builders exist: the hook does nothing for a zone that has no case) */
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
@@ -5075,6 +5086,9 @@ static int run_stamp_race(const char *dir) {
       store_test_jw_fault = NULL;
     }
     gc_snapshot_wait_idle();                                             /* (the reclaim thread that the last delta started: joined, not left to the exit) */
+    atomic_store(&store_test_prewrite_hook, NULL);
+    printf("  images written ahead of the writers' mutex: %d, of them inside the records lock: %d\n", atomic_load(&g_pw_total), atomic_load(&g_pw_in_lock));
+    CHECK(atomic_load(&g_pw_total) > 0 && atomic_load(&g_pw_in_lock) == 0);
     db_store_batch_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);

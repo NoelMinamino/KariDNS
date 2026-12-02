@@ -7329,6 +7329,53 @@ static int check_name_args(store_t *s, uint16_t view, const char *name, size_t n
   return 0;
 }
 
+/* ---- 0.7 (CI flake row 53): a record written ahead of the caller's lock (store_put_stage(), dns_store.h) ----
+ * The records lock of the Backend (dns_db_store.c) is held from the check of a commit to its end, and the write of the image inside it met the file system: on UFS under parallel I/O the pwritev() of an
+ * image waited 25 to 125 ms for the vnode lock of its segment or for a buffer (measured on FreeBSD 15.1: every slow hold of that lock was this write, its CPU time under 0.1 ms, one or two voluntary
+ * switches, no page fault), 647 ms in the CI failure, and the threads that wait for the lock (the ingest thread: the answers of lookups) waited with it.  The caller now stages the write before it
+ * takes that lock; the put that follows finds the record in place.  One stage per thread; it holds ap_mu, as store_put_ex() does from its write to its end. */
+typedef struct {
+  store_t *s;                                          /* NULL: no stage */
+  prew_t pw;
+  uint16_t view;
+  size_t nlen, ilen;
+  char name[STORE_NAME_MAX + 1];
+  store_meta_t meta;
+  const void *image;
+} stage_t;
+static _Thread_local stage_t t_stage;
+
+static void stage_drop(void) {
+  store_t *const s = t_stage.s;
+  if (!s) return;
+  t_stage.s = NULL;
+  atomic_fetch_sub_explicit(&s->io_hold, 1, memory_order_acq_rel);
+  t_ap_held = false;
+  pthread_mutex_unlock(&s->ap_mu);
+}
+void store_put_unstage(void) { stage_drop(); }
+bool store_put_staged(void) { return t_stage.s != NULL; }
+
+int store_put_stage(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image, size_t image_len) {
+  if (!s || !name || !meta || !image || image_len == 0 || image_len > 0x7fffffffu || len > STORE_NAME_MAX) return 0;
+  if (t_stage.s || t_ap_held || check_name_args(s, view, name, len, meta) < 0) return 0;
+  pthread_mutex_lock(&s->ap_mu);
+  t_ap_held = true;
+  if (!st_prewrite(s, view, name, len, meta, image, image_len, &t_stage.pw)) {
+    t_ap_held = false;
+    pthread_mutex_unlock(&s->ap_mu);
+    return 0;
+  }
+  t_stage.s = s;
+  t_stage.view = view;
+  t_stage.nlen = len;
+  t_stage.ilen = image_len;
+  memcpy(t_stage.name, name, len);
+  memcpy(&t_stage.meta, meta, sizeof(*meta));
+  t_stage.image = image;
+  return 1;
+}
+
 int store_put(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image,
               size_t image_len, uint32_t *zid) {
   return store_put_ex(s, view, name, len, meta, image, image_len, 0, zid);
@@ -7339,10 +7386,19 @@ int store_put_ex(store_t *s, uint16_t view, const char *name, size_t len, const 
   ST_FAULT("put", STORE_NONE);
   int r = check_name_args(s, view, name, len, meta);
   if (r < 0) return r;
-  pthread_mutex_lock(&s->ap_mu);                     /* (the writers of images, one at a time: the place st_prewrite() takes is the end of the open segment) */
-  t_ap_held = true;
   prew_t pw;
-  const bool pre = st_prewrite(s, view, name, len, meta, image, image_len, &pw);
+  bool pre;
+  if (t_stage.s == s && t_stage.view == view && t_stage.nlen == len && t_stage.ilen == image_len && t_stage.image == image && memcmp(t_stage.name, name, len) == 0 &&
+      memcmp(&t_stage.meta, meta, sizeof(*meta)) == 0) {
+    pw = t_stage.pw;                                 /* (store_put_stage(): the record is written, ap_mu is held, t_ap_held is set) */
+    pre = true;
+    t_stage.s = NULL;
+  } else {
+    stage_drop();                                    /* (a stage that is not for this put: given up, the put goes the old way) */
+    pthread_mutex_lock(&s->ap_mu);                   /* (the writers of images, one at a time: the place st_prewrite() takes is the end of the open segment) */
+    t_ap_held = true;
+    pre = st_prewrite(s, view, name, len, meta, image, image_len, &pw);
+  }
   uint64_t my = 0, t = 0;
   bool locked = false;
   if ((r = wr_lock(s)) < 0) goto out;

@@ -562,6 +562,15 @@ int  store_put(store_t *s, uint16_t view, const char *name, size_t len, const st
 #define STORE_PUT_NO_DEGRADE 0x1u
 int  store_put_ex(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta,
                   const void *image, size_t image_len, unsigned flags, uint32_t *zid);
+/* 0.7 (CI flake row 53): the image of a put written ahead of the caller's own lock.  store_put_stage() does what store_put_ex() does first: takes the lock of the writers of images and writes the
+ * record at the end of the open segment (st_prewrite()), but keeps the lock, and the record, for the NEXT store_put_ex() of this thread; that call finds the stage (the same store, view, name,
+ * meta and image: anything else and the stage is dropped and the put goes the old way) and goes on from the written record.  The thread holds the writers' lock between the two calls: it must
+ * not wait for any lock that a holder of it can wait for (db_store_commit_begin() tries the records lock a few times and drops the stage when it does not get it), and it calls store_put_unstage()
+ * when no put follows (db_store_commit_end()).  Nothing is staged (0) for a zone that has no record yet, a full segment, or an error: the put then goes the old way.  1: staged.
+ * store_put_staged(): this thread has a stage.  A test hook, store_test_prewrite_hook, runs after the write of a staged record too. */
+int  store_put_stage(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image, size_t image_len);
+void store_put_unstage(void);
+bool store_put_staged(void);
 /* 0.7: the digest, the settings id and the flags (set, then clear) of the zone (view, name), only if its serial is expect_serial: the zone is looked up again under the writer mutex (a zone id
  * kept from a lookup may have been freed and given to another zone).  The image, the stamp and the state stay.  0; -ENOENT: no such zone; -ESTALE: it has another serial (replaced meanwhile). */
 int  store_set_digest(store_t *s, uint16_t view, const char *name, size_t len, uint32_t expect_serial, uint32_t settings,
