@@ -1575,7 +1575,9 @@ static uint64_t seg_res_used(const store_t *s, const seg_t *g) {
 /* one slice of the image sweep of store i (fix B): from its cursor, the chunks of ST_RES_SCAN pages that have a bit set, or that hold used pages not seeded yet; true when it has more to do now */
 static bool st_res_sweep_img(unsigned i, st_res_cur_t *c) {
   if (c->img_rate < ST_RES_IMG_MIN) c->img_rate = ST_RES_IMG_MIN;
-  uint64_t budget = c->img_rate * ST_RES_TICK_MS / 1000u;
+  /* (under page reclaim the trust is too short for a pass to keep chunks trusted, and each mincore() competes with the page daemon for the page-table lock: the least budget then) */
+  const bool pressed = atomic_load_explicit(&g_res_trust, memory_order_relaxed) != ST_RES_TRUST;
+  uint64_t budget = (pressed ? ST_RES_IMG_MIN : c->img_rate) * ST_RES_TICK_MS / 1000u;
   bool more = false;
   while (budget) {
     if (pthread_mutex_trylock(&g_res_mu) != 0) return true;
