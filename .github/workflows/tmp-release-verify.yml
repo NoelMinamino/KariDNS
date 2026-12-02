@@ -1,0 +1,11 @@
+name: TMP release build verify
+on:
+  push:
+    branches: ['ci/release-split-actions']
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: 0.6.2
