@@ -525,6 +525,21 @@ static void test_default_limit(void) {
 #else
     CHECK(ma_host_ram() == 0, "no hw.physmem here");
 #endif
+#if !defined(_WIN32)
+    {   /* re-audit L-1: KARIDNS_TEST_PHYSMEM (this test is built with KARIDNS_UNIT_TEST) is taken only when it is a plain number of bytes in 16 MiB .. 1 PiB */
+        const uint64_t host = ma_host_ram();
+        setenv("KARIDNS_TEST_PHYSMEM", "314572800", 1);
+        CHECK(ma_host_ram() == 314572800ull, "KARIDNS_TEST_PHYSMEM 300 MB: %llu", (unsigned long long)ma_host_ram());
+        static const char *const bad[] = { "", "abc", "-1", " 314572800", "314572800x", "1048576", "99999999999999999999", "1125899906842625", "+314572800" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            setenv("KARIDNS_TEST_PHYSMEM", bad[i], 1);
+            CHECK(ma_host_ram() == host, "KARIDNS_TEST_PHYSMEM \"%s\" is ignored: %llu", bad[i], (unsigned long long)ma_host_ram());
+        }
+        setenv("KARIDNS_TEST_PHYSMEM", "1125899906842624", 1);
+        CHECK(ma_host_ram() == (1ull << 50), "KARIDNS_TEST_PHYSMEM 1 PiB is the ceiling");
+        unsetenv("KARIDNS_TEST_PHYSMEM");
+    }
+#endif
     char t[600];
     size_t l = ma_text_default(t, sizeof(t), 384ull << 20, 1ull << 30);
     CHECK(l == strlen(t) && strstr(t, "memory-limit is not set: 384M is used") && strstr(t, "half of the 1.0 GB of RAM above 256 MB, at least 64M") && strstr(t, "memory-limit unlimited"), "default text: %s", t);

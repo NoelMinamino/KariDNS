@@ -27,7 +27,7 @@
  * what is above MA_DEFAULT_RESERVE, at least MA_DEFAULT_MIN (ma_default_limit()); without the store (`store none`) it keeps none, as before; `memory-limit unlimited;` keeps every zone in memory as before.
  * `memory-limit auto;` names that formula (0.7.x: in force with or without the store, as a written size is) and `memory-limit <N>%;` is N percent of the RAM, rounded down
  * to a MiB and raised to MA_DEFAULT_MIN (ma_limit_resolve()).  The server reads
- * hw.physmem before the sandbox, karicheck on the host it runs on (ma_host_ram(), the one function of this file that asks the system).  KARIDNS_TEST_PHYSMEM (bytes) stands in for hw.physmem (tests).
+ * hw.physmem before the sandbox, karicheck on the host it runs on (ma_host_ram(), the one function of this file that asks the system).  KARIDNS_TEST_PHYSMEM (bytes) stands in for hw.physmem in the test builds only (tests).
 
  */
 

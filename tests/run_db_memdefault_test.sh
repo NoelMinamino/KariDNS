@@ -14,17 +14,24 @@
 #   E  (0.7.x) `memory-limit 5%;`: 15M of 300 MB is raised to 64M (WARNING at the start); a reconfig to 25%: 75M in the cache: line, `memory-limit=75M (25%)` in the memory:
 #      line and store.memory.limit_bytes in `karictl store -k`; a reconfig to `auto`: 64M, `(auto)`; `store none; memory-limit 25%;`: in force without the store too.
 # Needs root (the loader runs as nobody).  SKIP without karidns, karictl, karidns-dbloader (SQLite3), sqlite3 or perl; D without karicheck.
+# KARIDNS_TEST_PHYSMEM exists only in the test builds (re-audit L-1): ./karidns when it is the instrumented one of `make coverage`, else ./karidns-evict
+# (make evict); SKIP when neither has it.
 . "$(dirname "$0")/lib_proc.sh"
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 
 if [ "$(id -u)" != "0" ]; then echo "SKIP: needs root (the loader runs as another user)"; exit 0; fi
-KARIDNS=${KARIDNS:-./karidns}
+has_physmem_knob() { [ -x "$1" ] && grep -q KARIDNS_TEST_PHYSMEM "$1" 2>/dev/null; }
+if [ -z "${KARIDNS:-}" ]; then
+    if has_physmem_knob ./karidns; then KARIDNS=./karidns; else KARIDNS=./karidns-evict; fi
+fi
 LOADER=${LOADER:-./karidns-dbloader}
 for b in "$KARIDNS" ./karictl "$LOADER"; do
     [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }
 done
+has_physmem_knob "$KARIDNS" || { echo "SKIP: $KARIDNS has no test switches (make evict)"; exit 0; }
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:abort_on_error=0}"     # (karidns-evict is an ASan build)
 command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: the sqlite3 command line tool is not installed"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl is not installed"; exit 0; }
 "$LOADER" --drivers | grep -qx sqlite3 || { echo "SKIP: $LOADER has no SQLite3 driver"; exit 0; }
