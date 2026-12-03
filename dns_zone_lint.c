@@ -1363,7 +1363,9 @@ typedef struct { const char *owner; char *out; size_t cap; char level; } explain
 static void explain_sink(void *ud, char level, dns_diag_code_t code, const char *text) {
     explain_ud_t *e = ud;
     if (code == DC_ZONE_RECORD_WIRE) return;                                          /* (that is the question: the finding that names a rule is wanted) */
-    if ((level != 'E' && level != 'W') || !strstr(text, e->owner)) return;       /* (a finding about this record: the zone-level ones of a zone of one record do not name it) */
+    if ((level != 'E' && level != 'W') || !strstr(text, e->owner)) return;
+    const char *zp = strstr(text, "explain.invalid.");
+    if (zp && (zp < text + 10 || strncmp(zp - 10, " in zone '", 10) != 0)) return;      /* (a finding about the zone, not about the record: "... is not at the zone apex 'explain.invalid.'") */       /* (a finding about this record: the zone-level ones of a zone of one record do not name it) */
     if (e->level == 'E' || (e->level == 'W' && level == 'W')) return;           /* the first error, else the first warning */
     snprintf(e->out, e->cap, "%s", text);
     char *zn = strstr(e->out, " in zone 'explain.invalid.'");                         /* (the zone is not known to the rules here) */

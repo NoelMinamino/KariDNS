@@ -42,5 +42,6 @@ zonemd_a2.zone
 zonemd_a3.zone
 zonemd_a4.zone
 zonemd_a5.zone
+zonemd_invalid_halg.zone
 zonemd_invalid_val.zone
 zonemd_short_rdata.zone

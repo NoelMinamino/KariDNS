@@ -259,6 +259,8 @@ static struct {
     uint8_t res[4096];
 } g_gr;
 
+static const char *g_gr_salt_override;      /* NSEC3PARAM salt written into the records after the parse (the parser refuses such a salt as text) */
+
 static void gr_setup(const char *origin, const char *zone_text) {
     memset(&g_gr, 0, sizeof(g_gr));
     zone_arena_init(&g_gr.arena);
@@ -269,7 +271,13 @@ static void gr_setup(const char *origin, const char *zone_text) {
     // live as long as the arena: give it arena lifetime instead of free()ing it.
     char *buf = arena_strdup(&g_gr.arena, zone_text);
     assert(buf != NULL);
-    assert(parse_zone_fast(buf, strlen(buf), &g_gr.arena, &ctx) >= 0);
+    if (parse_zone_fast(buf, strlen(buf), &g_gr.arena, &ctx) < 0) {
+        fprintf(stderr, "gr_setup: the parser refuses the zone text: %s (offset %zu)\n", err.error_message ? err.error_message : "?", err.error_offset);
+        assert(0);
+    }
+    if (g_gr_salt_override)
+        for (size_t i = 0; i < g_gr.arena.count; i++)
+            if (g_gr.arena.records[i].type_code == 51 && g_gr.arena.records[i].rdata_count >= 4) g_gr.arena.records[i].rdata[3] = (char *)g_gr_salt_override;
     /* like the loader (X-32): a record that cannot be written in wire format (an NSEC3PARAM with a 256-octet salt)
      * is dropped before the index and the image are built, and so is never selected as the NSEC3 parameter */
     (void)zone_arena_drop_unencodable(&g_gr.arena, NULL, NULL);
@@ -1562,11 +1570,18 @@ static void test_nsec3_params_selection(void) {
     zone_arena_destroy(&g_gr.arena);
 
     /* no usable NSEC3PARAM (only Flags 1; a 256-octet salt; an odd-length salt; hash algorithm 2): no NSEC3 proof */
-    const char *const unusable[] = { "@ NSEC3PARAM 1 1 0 %s\n", "@ NSEC3PARAM 1 0 0 %sCD\n", "@ NSEC3PARAM 1 0 0 ABC\n",
+    /* (a 256-octet and an odd-length salt are no text the parser takes, zone.rdata.unencodable: the records are changed after the parse) */
+    char salt256[513];
+    for (int i = 0; i < 256; i++) memcpy(salt256 + 2 * i, "CD", 2);
+    salt256[512] = '\0';
+    const char *const unusable[] = { "@ NSEC3PARAM 1 1 0 %s\n", "@ NSEC3PARAM 1 0 0 AA11\n", "@ NSEC3PARAM 1 0 0 AA11\n",
                                      "@ NSEC3PARAM 2 0 0 %s\n" };
+    const char *const unusable_salt[] = { NULL, salt256, "ABC", NULL };
     for (size_t i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
         p9_s255_zone(zone, sizeof(zone), unusable[i]);
+        g_gr_salt_override = unusable_salt[i];
         gr_setup("s255.test.", zone);
+        g_gr_salt_override = NULL;
         assert(a->param == NULL);
         gr_resp_t r;
         gr_query("nx.s255.test.", 1, true, &r);
