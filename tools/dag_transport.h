@@ -16,6 +16,13 @@ int connect_udp(const char *server, int port, int pref_family, const char *bind_
 int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeout_sec);
 void close_cached_tcp(void);
 
+/* The error of the last socket call and its text: errno, or on Windows the Winsock code (Winsock does not set errno, and strerror() does not know its codes) */
+int dag_sockerr(void);
+const char *dag_sockerr_text(int e, char *buf, size_t n);   /* buf is for the Windows message; POSIX returns strerror(e) */
+void dag_sockerr_print(const char *what);                    /* perror() for a socket call */
+bool dag_sockerr_is_timeout(int e);   /* the receive or send timeout ran out */
+bool dag_sockerr_is_refused(int e);   /* the peer refused: ECONNREFUSED; on Windows also WSAECONNRESET, which is what an ICMP port unreachable gives a UDP socket */
+
 bool tcp_send_all(int sock, const void *buf, size_t len);   /* every byte of buf, or false */
 int do_tcp_send_request(const char *server, int port, const query_opts_t *qo,
                         const uint8_t *pkt, size_t pkt_len, int timeout_sec);

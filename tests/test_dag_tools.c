@@ -3954,6 +3954,35 @@ static void test_dag_tools_feature_case_210(void) {
     assert(*line == '\0');
 }
 
+/* the socket error helpers (Winsock codes on Windows, errno elsewhere), and a connect that is refused: it fails at once, with the reason, not after the timeout */
+static void test_dag_tools_feature_case_211(void) {
+    printf("[TEST] dag: socket error helpers and a refused TCP connect...\n");
+    char eb[256];
+    assert(dag_sockerr_is_timeout(EAGAIN) && dag_sockerr_is_timeout(EWOULDBLOCK) && !dag_sockerr_is_timeout(ECONNREFUSED));
+    assert(dag_sockerr_is_refused(ECONNREFUSED) && !dag_sockerr_is_refused(EAGAIN) && !dag_sockerr_is_refused(0));
+    assert(strlen(dag_sockerr_text(ECONNREFUSED, eb, sizeof eb)) > 3);
+    errno = ENOENT;
+    assert(dag_sockerr() == ENOENT);
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    assert(ls >= 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(ls, (struct sockaddr *)&a, sizeof a) == 0);
+    socklen_t al = sizeof a;
+    assert(getsockname(ls, (struct sockaddr *)&a, &al) == 0);
+    int port = ntohs(a.sin_port);
+    close(ls);   /* nobody listens on it now */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int s = connect_tcp("127.0.0.1", port, NULL, 10);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    assert(s < 0);
+    assert(t1.tv_sec - t0.tv_sec < 5);   /* (a timeout of 10 s is not what ended it) */
+    printf("  -> passed.\n");
+}
+
 int main(void) {
     printf("=== Starting DAG Tools Unit Tests ===\n");
     zone_arena_init(&g_dag_arena);
@@ -4180,6 +4209,7 @@ int main(void) {
     test_dag_tools_feature_case_205();
     test_dag_tools_feature_case_206();
     test_dag_tools_feature_case_210();
+    test_dag_tools_feature_case_211();
     printf("=== All DAG Tools Unit Tests PASSED ===\n");
     return 0;
 }

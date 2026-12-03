@@ -111,6 +111,47 @@ size_t build_proxyv2_header(uint8_t *buf, size_t buf_cap, const query_opts_t *qo
     return off;
 }
 
+int dag_sockerr(void) {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+const char *dag_sockerr_text(int e, char *buf, size_t n) {
+#ifdef _WIN32
+    if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)e, 0, buf, (DWORD)n, NULL)) snprintf(buf, n, "error %d", e);
+    size_t l = strlen(buf);
+    while (l > 0 && (buf[l - 1] == '\r' || buf[l - 1] == '\n' || buf[l - 1] == ' ' || buf[l - 1] == '.')) buf[--l] = '\0';
+    return buf;
+#else
+    (void)buf; (void)n;
+    return strerror(e);
+#endif
+}
+
+void dag_sockerr_print(const char *what) {
+    char eb[256];
+    fprintf(stderr, "%s: %s\n", what, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
+}
+
+bool dag_sockerr_is_timeout(int e) {
+#ifdef _WIN32
+    return e == WSAETIMEDOUT || e == WSAEWOULDBLOCK;
+#else
+    return e == EAGAIN || e == EWOULDBLOCK;
+#endif
+}
+
+bool dag_sockerr_is_refused(int e) {
+#ifdef _WIN32
+    return e == WSAECONNREFUSED || e == WSAECONNRESET;
+#else
+    return e == ECONNREFUSED;
+#endif
+}
+
 /* T1-L1: send() on a stream socket may take only part of the buffer (POSIX send(2): a signal, a send timeout); the rest is
  * sent until all of it is out.  false = the connection failed before that (a length prefix without all of its message would
  * leave the stream out of step, RFC 7766 §8). */
@@ -233,7 +274,7 @@ int connect_udp(const char *server, int port, int pref_family, const char *bind_
     if (!resolve_server_addr(server, port, pref_family, dest, dest_len, &family, true)) return -1;
     g_last_socket_family = family;
     int sock = socket(family, SOCK_DGRAM, 0);
-    if (sock < 0) { perror("socket"); return -1; }
+    if (sock < 0) { dag_sockerr_print("socket"); return -1; }
     if (bind_addr && bind_addr[0] != '\0') {
         struct sockaddr_storage baddr; socklen_t blen; int bfam = family;
         if (!resolve_server_addr(bind_addr, bind_port, AF_UNSPEC, &baddr, &blen, &bfam, false)) {
@@ -250,7 +291,8 @@ int connect_udp(const char *server, int port, int pref_family, const char *bind_
             return -1;
         }
         if (bind(sock, (struct sockaddr *)&baddr, blen) != 0) {
-            fprintf(stderr, ";; UDP setup with %s#%d(%s) failed: %s.\n", server, port, server, strerror(errno));
+            char eb[256];
+            fprintf(stderr, ";; UDP setup with %s#%d(%s) failed: %s.\n", server, port, server, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
             close(sock);
             return -1;
         }
@@ -261,7 +303,8 @@ int connect_udp(const char *server, int port, int pref_family, const char *bind_
      * incoming UDP datagrams originating from unauthorized sources/ports.
      */
     if (connect(sock, (struct sockaddr *)dest, *dest_len) != 0) {
-        fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, strerror(errno));
+        char eb[256];
+        fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
         close(sock);
         return -1;
     }
@@ -276,7 +319,7 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
     if (!resolve_server_addr(server, port, pref_family, (struct sockaddr_storage *)&dest, &dest_len, &family, true)) return -1;
     g_last_socket_family = family;
     int sock = socket(family, SOCK_STREAM, 0);
-    if (sock < 0) { perror("socket"); return -1; }
+    if (sock < 0) { dag_sockerr_print("socket"); return -1; }
 
     if (qo && qo->tcp_mss > 0) {
         int mss = qo->tcp_mss;
@@ -306,7 +349,7 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
             return -1;
         }
         if (bind(sock, (struct sockaddr *)&baddr, blen) != 0) {
-            perror("bind (tcp)");
+            dag_sockerr_print("bind (tcp)");
             close(sock);
             return -1;
         }
@@ -322,28 +365,33 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
 
     int res = connect(sock, (struct sockaddr *)&dest, dest_len);
     if (res != 0) {
+        char eb[256];
+        int cerr = dag_sockerr();
         bool in_progress = false;
 #ifdef _WIN32
-        int err = WSAGetLastError();
-        if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) in_progress = true;
+        if (cerr == WSAEWOULDBLOCK || cerr == WSAEINPROGRESS) in_progress = true;
 #else
-        if (errno == EINPROGRESS) in_progress = true;
+        if (cerr == EINPROGRESS) in_progress = true;
 #endif
         if (in_progress) {
-            fd_set wfds; FD_ZERO(&wfds); FD_SET(sock, &wfds);
+            /* a connect that failed is reported by select() in the write set on POSIX and in the EXCEPT set on Windows (a refused connect used to wait the whole timeout there) */
+            fd_set wfds, efds;
+            FD_ZERO(&wfds); FD_SET(sock, &wfds);
+            FD_ZERO(&efds); FD_SET(sock, &efds);
             struct timeval tv = { .tv_sec = (timeout_sec > 0) ? timeout_sec : 5, .tv_usec = 0 };
-            int sel = select(sock + 1, NULL, &wfds, NULL, &tv);
+            int sel = select(sock + 1, NULL, &wfds, &efds, &tv);
             if (sel <= 0) {
                 fprintf(stderr, ";; connection to %s#%d timed out after %ds\n", server, port, (timeout_sec > 0) ? timeout_sec : 5);
                 close(sock); return -1;
             }
             int sock_err = 0; socklen_t err_len = sizeof(sock_err);
-            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&sock_err, &err_len) < 0 || sock_err != 0) {
-                fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, strerror(sock_err ? sock_err : errno));
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&sock_err, &err_len) < 0) sock_err = dag_sockerr();
+            if (sock_err != 0) {
+                fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, dag_sockerr_text(sock_err, eb, sizeof eb));
                 close(sock); return -1;
             }
         } else {
-            fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, strerror(errno));
+            fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, dag_sockerr_text(cerr, eb, sizeof eb));
             close(sock); return -1;
         }
     }
@@ -398,7 +446,8 @@ ssize_t do_udp_exchange(const char *server, int port, const query_opts_t *qo,
         free(wire_buf);
     }
     if (send_rc < 0) {
-        fprintf(stderr, ";; UDP setup with %s#%d(%s) failed: %s\n", server, port, server, strerror(errno));
+        char eb[256];
+        fprintf(stderr, ";; UDP setup with %s#%d(%s) failed: %s\n", server, port, server, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
         close(sock); return -1;
     }
 
@@ -437,7 +486,7 @@ ssize_t do_udp_exchange(const char *server, int port, const query_opts_t *qo,
 
         ssize_t n = recv(sock, resp, resp_cap, 0);
         if (n < 0) {
-            bool refused = (errno == ECONNREFUSED);
+            bool refused = dag_sockerr_is_refused(dag_sockerr());
             if (refused) {
                 printf(";; communications error to %s#%d: connection refused\n", server, port);
             }
@@ -541,7 +590,7 @@ int do_tcp_send_request(const char *server, int port, const query_opts_t *qo, co
 
     uint8_t len_prefix[2] = { prefix_value >> 8, prefix_value & 0xFF };
     set_socket_timeouts(sock, timeout_sec);   /* (before the sends: a peer that takes nothing does not hold dag for ever) */
-    if (!tcp_send_all(sock, len_prefix, 2)) { perror("send(len prefix)"); close(sock); return -1; }
+    if (!tcp_send_all(sock, len_prefix, 2)) { dag_sockerr_print("send(len prefix)"); close(sock); return -1; }
 
     if (idle_hold) {
         printf(";; --break tcp-idle-hold: sent only the length prefix, holding connection open for up to %lds...\n", idle_secs);
@@ -569,7 +618,7 @@ int do_tcp_send_request(const char *server, int port, const query_opts_t *qo, co
     if (zero_len_break) {
         /* prefix already claims 0 bytes; send no body at all */
     } else if (!(too_short && body_len == 0)) {
-        if (!tcp_send_all(sock, pkt, body_len)) { perror("send(body)"); close(sock); return -1; }
+        if (!tcp_send_all(sock, pkt, body_len)) { dag_sockerr_print("send(body)"); close(sock); return -1; }
     }
 
     return sock;
