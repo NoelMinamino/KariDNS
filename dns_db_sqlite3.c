@@ -2223,8 +2223,39 @@ static int sq_w_insert_version_rrset(db_conn_t *c, int64_t version_id, const cha
     return wstep1(c, st, "w_insert_version_rrset");
 }
 
+/* the warm-up of the indexes (L7 experiment): covering scans of name_index and records_lookup_id_idx, cut by a progress handler at the budget */
+struct sq_warm { struct timespec end; uint64_t steps; bool cut; };
+static int sq_warm_progress(void *arg) {
+    struct sq_warm *w = arg;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    w->steps++;
+    if (now.tv_sec > w->end.tv_sec || (now.tv_sec == w->end.tv_sec && now.tv_nsec >= w->end.tv_nsec)) { w->cut = true; return 1; }
+    return 0;
+}
+static int sq_warm_indexes(db_conn_t *c, unsigned budget_ms, uint64_t *steps) {
+    static const char *const q[] = { "SELECT count(*) FROM domains INDEXED BY name_index", "SELECT count(*) FROM records INDEXED BY records_lookup_id_idx" };
+    struct sq_warm w = { .steps = 0, .cut = false };
+    clock_gettime(CLOCK_MONOTONIC, &w.end);
+    w.end.tv_sec += budget_ms / 1000u;
+    w.end.tv_nsec += (long)(budget_ms % 1000u) * 1000000L;
+    if (w.end.tv_nsec >= 1000000000L) { w.end.tv_sec++; w.end.tv_nsec -= 1000000000L; }
+    sqlite3_progress_handler(c->db, 1000, sq_warm_progress, &w);
+    int ret = 0;
+    for (size_t i = 0; i < sizeof(q) / sizeof(q[0]) && !w.cut; i++) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(c->db, q[i], -1, &st, NULL) != SQLITE_OK) { ret = -1; continue; }   /* (no such index: another schema) */
+        while (sqlite3_step(st) == SQLITE_ROW) {}
+        sqlite3_finalize(st);
+    }
+    sqlite3_progress_handler(c->db, 0, NULL, NULL);
+    if (steps) *steps = w.steps * 1000u;
+    return w.cut ? 1 : ret;
+}
+
 const db_driver_t db_driver_sqlite3 = {
     .name = "sqlite3",
+    .warm_indexes = sq_warm_indexes,
     .open = sq_open, .close = sq_close, .errmsg = sq_errmsg, .check_schema = sq_check_schema,
     .begin_snapshot = sq_begin_snapshot, .end_snapshot = sq_end_snapshot, .list_zones = sq_list_zones,
     .scan_records = sq_scan_records, .scan_metadata = sq_scan_metadata, .zones_with_keys = sq_zones_with_keys,

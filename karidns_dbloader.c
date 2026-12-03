@@ -6544,6 +6544,43 @@ out:
     return NULL;
 }
 
+/* L7 experiment: the indexes the reads of the queries go through are read once, in the background, when the fetch stream starts (KARIDNS_LOADER_WARM_MS: the budget,
+ * default 20000; 0: none).  It does not hold up the queries: it reads beside them, sequentially, so that the pages their random reads need are in the page cache sooner. */
+static void *warm_main(void *arg) {
+    (void)arg;
+    dns_thread_namef("kd-ldwarm", 0);
+    const char *e = getenv("KARIDNS_LOADER_WARM_MS");
+    const unsigned budget = e && *e ? (unsigned)strtoul(e, NULL, 10) : 20000u;
+    if (budget == 0) return NULL;
+    char drvname[40], files[8][PATH_MAX];
+    size_t nf = 0;
+    pthread_mutex_lock(&g_fcfg_lock);
+    snprintf(drvname, sizeof(drvname), "%s", g_fcfg.driver);
+    for (size_t i = 0; i < g_fcfg.nviews && nf < 8; i++) {
+        const char *f = g_fcfg.views[i].source;
+        if (!f) continue;
+        bool dup = false;
+        for (size_t k = 0; k < nf; k++) dup |= strcmp(files[k], f) == 0;
+        if (!dup) snprintf(files[nf++], sizeof(files[0]), "%s", f);
+    }
+    pthread_mutex_unlock(&g_fcfg_lock);
+    const db_driver_t *drv = drvname[0] ? driver_find(drvname) : NULL;
+    if (!drv || !drv->warm_indexes || strcmp(drv->name, "sqlite3") != 0) return NULL;
+    for (size_t k = 0; k < nf; k++) {
+        db_source_t src = { drv->name, files[k], NULL, NULL, 0 };
+        db_conn_t *c = NULL;
+        char err[DB_ERRLEN];
+        if (drv->open(&c, &src, err, sizeof(err)) != 0) continue;
+        const int64_t t0 = now_ms();
+        uint64_t steps = 0;
+        const int r = drv->warm_indexes(c, budget, &steps);
+        lg(LOG_INFO, "the indexes of %s were read in %lld ms (%s, %llu steps)", files[k], (long long)(now_ms() - t0), r == 1 ? "cut by the budget" : r < 0 ? "an index is missing" : "whole",
+           (unsigned long long)steps);
+        drv->close(c);
+    }
+    return NULL;
+}
+
 /* start the thread (once, when the first CONFIG is in use); a stream that is not a stream socket is refused */
 static void fetch_thread_start(void) {
     if (g_fetch_fd < 0 || g_fetch_started) return;
@@ -6558,6 +6595,14 @@ static void fetch_thread_start(void) {
     }
     g_fetch_started = true;
     lg(LOG_INFO, "fetch stream on descriptor %d: the fetch thread is running", g_fetch_fd);
+    {
+        pthread_t wt;
+        sigset_t all2, old2;
+        sigfillset(&all2);
+        pthread_sigmask(SIG_BLOCK, &all2, &old2);
+        if (pthread_create(&wt, NULL, warm_main, NULL) == 0) pthread_detach(wt);
+        pthread_sigmask(SIG_SETMASK, &old2, NULL);
+    }
 }
 
 static void fetch_thread_stop(void) {

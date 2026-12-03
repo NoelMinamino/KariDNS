@@ -566,6 +566,9 @@ typedef struct db_driver {
      * else ANALYZE (SKIP_LOCKED) records: DB_ANALYZE_DONE, or DB_ANALYZE_SKIPPED when another session held a conflicting lock (a running
      * VACUUM or ANALYZE; ANALYZE does not wait for it, and so never cancels an autovacuum).  0 (*res set), -1, DB_ERR_RETRY. */
     int (*w_analyze)(db_conn_t *c, uint64_t changed, db_analyze_t *res);
+    /* Optional (0.7, L7 experiment): read the indexes the reads of the queries go through (the names of the domains, the records by domain_id) from start to end, so
+     * that their pages are in the page cache before the queries need them; stops after budget_ms.  0 done, 1 stopped by the budget, -1 an error (not fatal). */
+    int (*warm_indexes)(db_conn_t *c, unsigned budget_ms, uint64_t *steps);
 } db_driver_t;
 
 #define DB_IN_MAX 128u        /* the most zones of one scan_*_in call */
