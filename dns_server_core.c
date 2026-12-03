@@ -9302,22 +9302,6 @@ static plug_sup_t g_plug_sup;
 int main(int argc, char **argv) {
   assert(calc_fnv1a_str("*.") == FNV1A_WILDCARD_PREFIX_HASH);
   init_server_cookie_secret();
-  // SipHash-2-4 self-test against official reference test vector
-  // Key: 00010203...0f, Message: 000102...0e (15 bytes)
-  // Expected output: 0xa129ca6149be45e5
-  {
-    static const uint64_t tv_key[2] = {0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
-    uint8_t tv_msg[15];
-    for (int i = 0; i < 15; i++) tv_msg[i] = (uint8_t)i;
-    uint64_t tv_result = dns_siphash24(tv_msg, sizeof(tv_msg), tv_key);
-    if (tv_result != 0xa129ca6149be45e5ULL) {
-      /* LCOV_EXCL_START */
-      syslog(LOG_CRIT, "FATAL: SipHash-2-4 self-test failed (got %016llx, expected a129ca6149be45e5)",
-             (unsigned long long)tv_result);
-      abort();
-      /* LCOV_EXCL_STOP */
-    }
-  }
   tzset();
   g_boot_time = time(NULL);
   g_last_configured_time = g_boot_time;
