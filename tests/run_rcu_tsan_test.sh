@@ -337,6 +337,7 @@ echo "--- part 4: karidns-tsan with a memory limit (D1a step 5): the cache manag
 if [ "$(id -u)" = "0" ] && loader_ok; then
     out=$(env KARIDNS=./karidns-tsan CACHE_TEST_DELAY_MS=10 CACHE_TEST_QUERIES=800 sh tests/run_db_cache_test.sh 2>&1)
     cr=$?
+    echo "$out" | grep -F "[FAIL]"                       # (the checks that failed, wherever they are in the output: CI flake row 122 showed only the counts)
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_db_cache_test.sh with karidns-tsan"
@@ -350,6 +351,7 @@ echo "--- part 5: karidns-tsan with zone transfers of zones that are out of memo
 if [ "$(id -u)" = "0" ] && loader_ok; then
     out=$(env KARIDNS=./karidns-tsan XFER_TEST_SECONDS=10 XFER_TEST_DELAY_MS=10 XFER_TEST_QUERIES=600 sh tests/run_db_xfer_test.sh 2>&1)
     cr=$?
+    echo "$out" | grep -F "[FAIL]"                       # (the checks that failed, wherever they are in the output: CI flake row 122 showed only the counts)
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_db_xfer_test.sh with karidns-tsan"
@@ -363,6 +365,7 @@ echo "--- part 6: karidns-tsan and karidns-dbloader-tsan: the loader's pool of f
 if [ "$(id -u)" = "0" ] && loader_ok && loader_tsan_ok; then
     out=$(env KARIDNS=./karidns-tsan LOADER=./karidns-dbloader-tsan FETCHCONC_STRESS_ROUNDS=2 sh tests/run_db_fetchconc_test.sh 2>&1)
     cr=$?
+    echo "$out" | grep -F "[FAIL]"                       # (the checks that failed, wherever they are in the output: CI flake row 122 showed only the counts)
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_db_fetchconc_test.sh with karidns-tsan and karidns-dbloader-tsan"
@@ -377,6 +380,7 @@ if [ -x ./karidns-tsan ]; then
     # (the child test's port window lies above the ones of parts 2 and 3; the time bounds are scaled for TSan)
     out=$(env KARIDNS=./karidns-tsan STALL_TEST_TIME_MULT=5 ${KARI_PORT_BASE:+KARI_PORT_BASE=$((KARI_PORT_BASE + 300))} sh tests/run_axfr_stall_reload_test.sh 2>&1)
     cr=$?
+    echo "$out" | grep -F "[FAIL]"                       # (the checks that failed, wherever they are in the output: CI flake row 122 showed only the counts)
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_axfr_stall_reload_test.sh with karidns-tsan"
