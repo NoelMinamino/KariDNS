@@ -71,6 +71,10 @@ run "netmap, ARP" 19000 $COMMON -d "$T/q.txt" -N 20000 -T 1 -c 2
 grep -q '^\[Status\] netmap vale0:c/x: tx ring 0-0 of 1 (' "$T/out.err" || { fail "netmap: no status line with the rings (bound exclusively: /x)"; grep Status "$T/out.err"; }
 # generated queries, an open loop
 run "netmap generated, open loop" 1900 $COMMON --next-hop-mac "$RMAC" -z "$T/q.txt" --miss 0.2 -Q 2000 -l 1.5 -T 1
+# -Q is the rate over the whole run: 4 s at 20000 queries per second sends 80000 queries, within 1 % (the start of the clock follows the open, which waits for a NIC's link)
+"$DQ" -r $COMMON --next-hop-mac "$RMAC" -d "$T/q.txt" -Q 20000 -l 4 -T 1 -c 64 --json > "$T/rate.json" 2> "$T/rate.err"
+s=$(jnum sent < "$T/rate.json")
+{ [ "${s:-0}" -ge 79200 ] && [ "${s:-0}" -le 80800 ]; } && echo "ok: netmap, -Q 20000 -l 4 sent $s" || { fail "netmap -Q 20000 -l 4 sent ${s:-?}, expected 79200 to 80800"; head -5 "$T/rate.err"; }
 # pre-built frames with a source prefix and a cookie per query: the raw reflector drops a frame whose IPv4 or UDP checksum is wrong, so every answer proves
 # the incremental update (RFC 1624) of the source address, the port, the ID and the cookie; the answers go to addresses of the prefix and are still counted
 run "netmap, source prefix, cookie=random" 4900 -s 10.88.0.2 -p 5300 -b 198.18.0.0/24 --io netmap --iface vale0:c --src-mac $CMAC --next-hop-mac "$RMAC" -d "$T/q.txt" -N 5000 -T 1 -c 3 +edns +cookie=random

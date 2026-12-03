@@ -62,6 +62,13 @@ out=$("$DQ" -r -d "$T/queries.txt" -z "$T/names.txt" 2>&1 >/dev/null); [ $? -eq 
 out=$("$DQ" -r -d "$T/no-such-file" 2>&1 >/dev/null); [ $? -eq 2 ] && echo "$out" | grep -q 'cannot open' || fail "a query file that does not exist"
 printf 'bad..name A\n' > "$T/bad.txt"
 out=$("$DQ" -r -d "$T/bad.txt" 2>&1 >/dev/null); [ $? -eq 2 ] && echo "$out" | grep -q 'line 1' || fail "a bad line of the query file is named"
+# a refused value says what is allowed (-c is per thread: 192 sockets is not 3 threads' worth but 64 per thread)
+out=$("$DQ" -r -d "$T/queries.txt" -c 192 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "bad value '192' for --sockets (1 to 64 sockets (source ports) per thread" || fail "-c 192 names the limit (exit $rc: $out)"
+out=$("$DQ" -r -d "$T/queries.txt" -T 0 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "for --threads (1 to 256" || fail "-T 0 names the range (exit $rc: $out)"
+out=$("$DQ" -r -d "$T/queries.txt" -p 70000 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "for --port (1 to 65535" || fail "-p 70000 names the range (exit $rc: $out)"
 ok "help, version, usage errors"
 
 # ---------------------------------------------------------------- 2. the rc file and -r

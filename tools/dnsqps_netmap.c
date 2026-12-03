@@ -15,6 +15,10 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <net/if.h>
+#include <net/if_media.h>
+#include <sys/sockio.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #define NETMAP_WITH_LIBS
 #include <net/netmap_user.h>
 
@@ -81,6 +85,25 @@ static void nm_close_io(dq_io_t *p) {
     free(x);
 }
 
+/* A NIC that goes into netmap mode is reset by its driver and its link drops for a few seconds (an em(4) took 2.5 s: a 20 s run at -Q 100000 sent 87.4 % of
+ * that, and 200000 the same share, because the frames queued while the link was down are lost and a token bucket does not catch up).  The run clock starts after
+ * the open, so the open waits here until the link is up (SIOCGIFMEDIA, up to DQ_LINK_WAIT_S seconds).  An interface without media status, a VALE port or a
+ * pipe ("name:port") has no link to wait for.  Not up in time: the run starts anyway (the user may have a cable that is really unplugged: the answers say so). */
+#define DQ_LINK_WAIT_S 15
+static void nm_wait_link(const char *ifname) {
+    if (strchr(ifname, ':')) return;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    for (unsigned i = 0; i < DQ_LINK_WAIT_S * 10; i++) {
+        struct ifmediareq ifm;
+        memset(&ifm, 0, sizeof ifm);
+        snprintf(ifm.ifm_name, sizeof ifm.ifm_name, "%s", ifname);
+        if (ioctl(s, SIOCGIFMEDIA, &ifm) < 0 || !(ifm.ifm_status & IFM_AVALID) || (ifm.ifm_status & IFM_ACTIVE)) break;
+        usleep(100000);
+    }
+    close(s);
+}
+
 static int nm_open_io(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned worker, unsigned nchan, char *err, size_t errlen) {
     nmio_t *x = calloc(1, sizeof *x);
     if (!x) { snprintf(err, errlen, "out of memory"); return -1; }
@@ -101,6 +124,7 @@ static int nm_open_io(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigne
         nm_close_io((dq_io_t *)x);
         return -1;
     }
+    nm_wait_link(tg->ifname);
     x->nchan = nchan;
     x->v6 = tg->v6;
     x->sport0 = (uint16_t)(tg->sport_base + worker * nchan);

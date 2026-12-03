@@ -24,7 +24,6 @@
 #define KARIDNS_VERSION "dev"
 #endif
 
-#define SLOTS 65536u
 
 static atomic_bool g_stop, g_go, g_refl_stop, g_quit;
 static FILE *g_st;   /* the status lines */
@@ -37,12 +36,6 @@ static void on_signal(int sig) {
 }
 
 typedef struct {
-    uint64_t *sent_ns;   /* by ID; 0 = free */
-    uint32_t next, tail; /* IDs handed out, and the oldest slot that may still be busy (both count up, the slot is the low 16 bits) */
-    unsigned inflight;
-} chan_t;
-
-typedef struct {
     const dq_cfg_t *cfg;
     const dq_qtab_t *tab;
     const dq_io_ops_t *ops;
@@ -51,7 +44,7 @@ typedef struct {
     unsigned hlen;                 /* the Ethernet + IP + UDP headers of a frame */
     dq_io_t *io;
     unsigned id, nchan;
-    chan_t chan[DQ_MAXCHAN];
+    dq_chan_t chan[DQ_MAXCHAN];
     uint64_t count_limit, timeout_ns, prng;
     double rate_w;
     unsigned inflight_w;
@@ -68,22 +61,7 @@ typedef struct {
 } worker_t;
 
 static void reap(worker_t *w, uint64_t now) {
-    for (unsigned c = 0; c < w->nchan; c++) {
-        chan_t *ch = &w->chan[c];
-        while (ch->tail != ch->next) {
-            uint64_t st = ch->sent_ns[ch->tail & (SLOTS - 1)];
-            if (st == 0) {
-                ch->tail++;
-            } else if (now > st && now - st > w->timeout_ns) {
-                ch->sent_ns[ch->tail & (SLOTS - 1)] = 0;
-                ch->inflight--;
-                w->cnt.lost++;
-                ch->tail++;
-            } else {
-                break;
-            }
-        }
-    }
+    for (unsigned c = 0; c < w->nchan; c++) w->cnt.lost += dq_chan_reap(&w->chan[c], now, w->timeout_ns);
 }
 
 static unsigned total_inflight(const worker_t *w) {
@@ -107,7 +85,7 @@ static void handle_answers(worker_t *w, int g, uint64_t now) {
         int pr = dq_resp_parse(r->buf, r->len, &rp);
         if (pr < 0) { w->cnt.malformed++; continue; }
         if (r->chan >= w->nchan) { w->cnt.foreign++; continue; }
-        chan_t *ch = &w->chan[r->chan];
+        dq_chan_t *ch = &w->chan[r->chan];
         uint64_t st = ch->sent_ns[rp.id];
         if (st == 0) { w->cnt.unmatched++; continue; }   /* a late answer (counted lost already) or a duplicate */
         ch->sent_ns[rp.id] = 0;
@@ -189,14 +167,10 @@ static void *worker_main(void *arg) {
                 if (room < cap) cap = room;
             }
             if (w->count_limit && w->count_limit - w->cnt.sent < cap) cap = w->count_limit - w->cnt.sent;
-            chan_t *ch = &w->chan[rr % w->nchan];
+            dq_chan_t *ch = &w->chan[rr % w->nchan];
             unsigned c = rr % w->nchan;
             rr++;
-            if (!fire) {
-                uint32_t used = ch->next - ch->tail;
-                uint64_t free_ids = used < SLOTS ? SLOTS - used : 0;
-                if (free_ids < cap) cap = free_ids;
-            }
+            if (!fire) cap = dq_chan_room(ch, cap);
             n = (unsigned)cap;
             dq_cur_t saved = cur;
             unsigned built = 0;
@@ -227,12 +201,12 @@ static void *worker_main(void *arg) {
             if (n) {
                 uint64_t ts = dq_now_ns();
                 if (!fire)
-                    for (unsigned i = 0; i < n; i++) ch->sent_ns[(ch->next + i) & (SLOTS - 1)] = ts;
+                    for (unsigned i = 0; i < n; i++) ch->sent_ns[(ch->next + i) & (DQ_SLOTS - 1)] = ts;
                 int r = raw ? w->ops->send_frames(w->io, c, w->fx, n) : w->ops->send(w->io, c, w->tx, n);
                 if (r < 0) { w->cnt.send_errs++; r = 0; }
                 sent = (unsigned)r;
                 if (!fire)
-                    for (unsigned i = sent; i < n; i++) ch->sent_ns[(ch->next + i) & (SLOTS - 1)] = 0;
+                    for (unsigned i = sent; i < n; i++) ch->sent_ns[(ch->next + i) & (DQ_SLOTS - 1)] = 0;
                 if (sent < n) {   /* not all taken: those queries are asked again, from where the cursor was */
                     /* (inline, not a function: only a full send queue reaches it, so a test run may not, and function coverage is 100 %) */
                     dq_pick_t rp;
@@ -318,7 +292,7 @@ static void usage(FILE *f) {
 "  -Q, --rate N          open loop: N queries per second in all (k and M suffixes: 500k)\n"
 "  -q, --inflight N      closed loop: N queries in flight in all (default 256 per thread); with -Q a cap\n"
 "  -T, --threads N       worker threads (default: the CPUs, at most 4)\n"
-"  -c, --sockets N       sockets (source ports) per thread (default 1)\n"
+"  -c, --sockets N       sockets (source ports) per thread, 1 to 64 (default 1)\n"
 "  -t, --timeout SEC     a query without an answer after this is lost (default 5)\n"
 "  -B, --batch N         datagrams per system call or ring pass (default 64)\n"
 "      --no-pin          do not pin the threads to CPUs;  --cpu-base N: first CPU\n"
@@ -538,7 +512,7 @@ raw_failed:
         w->count_limit = cfg->count ? cfg->count / nthr + (i < cfg->count % nthr ? 1 : 0) : 0;
         w->rate_w = (double)cfg->rate / nthr;
         w->inflight_w = (unsigned)((inflight_total + nthr - 1) / nthr);
-        if (w->inflight_w > SLOTS - 1) w->inflight_w = SLOTS - 1;
+        if (w->inflight_w > DQ_SLOTS - 1) w->inflight_w = DQ_SLOTS - 1;
         dq_hist_init(&w->hist);
         w->txbuf = malloc((size_t)cfg->batch * DQ_MAXQ);
         w->tx = calloc(cfg->batch, sizeof *w->tx);
@@ -551,7 +525,7 @@ raw_failed:
         }
         for (unsigned c = 0; c < nchan && okmem; c++) {
             if (!cfg->null_sink) {
-                w->chan[c].sent_ns = calloc(SLOTS, sizeof(uint64_t));
+                w->chan[c].sent_ns = calloc(DQ_SLOTS, sizeof(uint64_t));
                 okmem = w->chan[c].sent_ns != NULL;
             }
         }

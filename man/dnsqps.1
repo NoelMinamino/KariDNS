@@ -157,7 +157,8 @@ the OS allows it (\fB\-\-no\-pin\fR, \fB\-\-cpu\-base N\fR)
 T}
 \&\fB\-c N\fR	T{
 channels per thread: sockets (source ports) on the socket paths, UDP source
-ports on the raw paths (default 1)
+ports on the raw paths (default 1; 1 to 64 per thread, \fB\-T 3 \-c 64\fR is 192
+in all)
 T}
 \&\fB\-t SEC\fR	T{
 a query without an answer after this is counted lost (default 5; fractions
@@ -168,16 +169,25 @@ datagrams per system call or ring pass (default 64)
 T}
 .TE
 .PP
+\fBHow many channels.\fR One channel is enough for the rate a thread can send:
+the default 1 and \fB\-c 16\fR both sent the full 90 kqps for 12 s on one thread
+of a Raspberry Pi 4B. More channels spread the answers over more sockets and,
+with a server that balances by source port or a NIC with several queues, over
+more of its queues.
+.PP
 How the engine matches answers: every thread owns its channels and, per channel,
 65 536 outstanding-query slots; the 16-bit ID of a query is its slot, handed out
-in order, so the oldest outstanding query is always at one end and a timeout is
-found without a scan. An answer counts when it is an answer (QR set), comes on
-the channel (the connected socket, or the source address, port and destination
-port on a raw path) and its ID is outstanding; a second answer to the same ID,
-or an answer after the timeout, is counted as \fIunmatched\fR; a datagram that
-is too short or has QR clear is counted \fImalformed\fR, and so is an answer
-whose records are cut. The answer is read with every offset checked (RFC 1035
-4.1; the extended RCODE comes from the OPT record, RFC 6891 6.1.3).
+in order of sending, skipping a slot a query is still holding (a query whose
+answer is lost holds its ID until the timeout, 5 s by default, and the sender
+goes on with the IDs around it), and a timeout is found by walking the slots in
+the order they were handed out, without a scan of all of them. An answer counts
+when it is an answer (QR set), comes on the channel (the connected socket, or
+the source address, port and destination port on a raw path) and its ID is
+outstanding; a second answer to the same ID, or an answer after the timeout, is
+counted as \fIunmatched\fR; a datagram that is too short or has QR clear is
+counted \fImalformed\fR, and so is an answer whose records are cut. The answer
+is read with every offset checked (RFC 1035 4.1; the extended RCODE comes from
+the OPT record, RFC 6891 6.1.3).
 .PP
 The run time in the report is the time from the first send to the last send or
 last answer, so the seconds spent waiting for the timeout of lost queries do not
@@ -291,13 +301,17 @@ while one dnsqps (sender or \fB\-\-reflect\fR) holds a ring pair or a switch
 port, a second one is refused with \fBEBUSY\fR and a message instead of sharing
 the receive ring, where both would read the same slots and answers would come
 back corrupted. If that message appears, stop the leftover process of an earlier
-run. Load the module first if needed (\fBkldload netmap\fR; it is in GENERIC). A
-status line shows the rings thread 0 got: \fB[Status] netmap netmap:em1\-0/x: tx
-ring 0\-0 of 4 (1024 slots), rx rings 4\fR. A NIC with one queue (em(4) on many
-boards) has one ring pair, so one thread (\fB\-T 1\fR; ring 1 does not
-open). The ring depth is the driver's: on iflib drivers the loader tunables
-\fBdev.em.0.iflib.override_ntxds\fR / \fBoverride_nrxds\fR, not an option of
-dnsqps.
+run. On a NIC the open waits, up to 15 s, for the link to be up again
+(\fBSIOCGIFMEDIA\fR): the driver resets the NIC when it goes into netmap mode
+and the link drops for a few seconds (2.5 s on an em(4)), and the run clock must
+not count that time (a 20 s run at \fB\-Q 100000\fR sent 87.4 % of the queries
+before, at 200000 the same share). Load the module first if needed (\fBkldload
+netmap\fR; it is in GENERIC). A status line shows the rings thread 0 got:
+\fB[Status] netmap netmap:em1\-0/x: tx ring 0\-0 of 4 (1024 slots), rx rings
+4\fR. A NIC with one queue (em(4) on many boards) has one ring pair, so one
+thread (\fB\-T 1\fR; ring 1 does not open). The ring depth is the driver's: on
+iflib drivers the loader tunables \fBdev.em.0.iflib.override_ntxds\fR /
+\fBoverride_nrxds\fR, not an option of dnsqps.
 .PP
 \fBdnsqps \-\-reflect [ADDR:]PORT\fR answers every datagram with QR set (on
 sockets); with \fB\-\-io=netmap \-\-iface NAME \-\-src\-mac M\fR it is a raw
