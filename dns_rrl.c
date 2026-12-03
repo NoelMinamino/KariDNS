@@ -131,12 +131,8 @@ static bool rrl_is_exempt(const struct sockaddr *client_addr, const rate_limit_c
       if (cidr_entry_match_sockaddr(&cfg->exempt_clients_parsed[i], (const struct sockaddr_storage *)(const void *)client_addr)) return true;
     }
   } else if (cfg->exempt_clients_count > 0 && cfg->exempt_clients) {
-    char ip_str[INET6_ADDRSTRLEN] = {0};
-    if (client_addr->sa_family == AF_INET) {
-      inet_ntop(AF_INET, &((const struct sockaddr_in *)client_addr)->sin_addr, ip_str, INET_ADDRSTRLEN);
-    } else if (client_addr->sa_family == AF_INET6) {
-      inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)client_addr)->sin6_addr, ip_str, INET6_ADDRSTRLEN);
-    }
+    char ip_str[IP_TEXT_SIZE];
+    (void)client_ip_text(client_addr, ip_str);   /* (no sprintf, and match_cidr() of it parses back without inet_pton: dns_cidr.h) */
     for (int i = 0; i < cfg->exempt_clients_count; i++) {
       if (match_cidr(ip_str, cfg->exempt_clients[i].ip)) return true;
     }
@@ -359,17 +355,13 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
   }
 
   if (cfg->log_only && !allow) {
-    char ip_str[INET6_ADDRSTRLEN] = {0};
-    if (client_addr->sa_family == AF_INET) {
-      inet_ntop(AF_INET, &((const struct sockaddr_in *)client_addr)->sin_addr, ip_str, INET_ADDRSTRLEN);
-    } else {
-      inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)client_addr)->sin6_addr, ip_str, INET6_ADDRSTRLEN);
-    }
     /* BIND logs once per limit episode, not once per response: at most one line a second here
      * (log-only mode only; the line carries the number of lines left out) */
     static _Atomic int64_t last_log_ms;
     static _Atomic uint64_t suppressed = 0;
     if (dns_said_once_per(&last_log_ms, now_ms, 1000)) {
+      char ip_str[IP_TEXT_SIZE];                 /* (made for the line only, not for each response held back) */
+      (void)client_ip_text(client_addr, ip_str);
       uint64_t skipped = atomic_exchange_explicit(&suppressed, 0, memory_order_relaxed);
       syslog(LOG_INFO, "[RRL] would rate-limit %s (log-only, %llu more since the last line)", ip_str,
              (unsigned long long)skipped);
@@ -387,9 +379,8 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
   }
   /* 0.7 M3, debug 3: one line per limited response (the worker's ring and the category's rate limit carry it; nothing for a response that passes) */
   if (!allow && logev_wanted(LOGC_RATE_LIMIT, 3)) {
-    char ip_str[INET6_ADDRSTRLEN] = "?";
-    inet_ntop(client_addr->sa_family, client_addr->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)client_addr)->sin_addr
-                                                                         : (const void *)&((const struct sockaddr_in6 *)client_addr)->sin6_addr, ip_str, sizeof(ip_str));
+    char ip_str[IP_TEXT_SIZE];
+    if (client_ip_text(client_addr, ip_str) == 0) snprintf(ip_str, sizeof(ip_str), "?");
     logev_post(LOGC_RATE_LIMIT, 3, ip_str, 0, "[RRL] response class %d: %s (%s, window %u s)", (int)key->cls, *out_slip ? "slipped (TC=1)" : "dropped",
                rate > 0 && cfg->all_per_second > 0 ? "responses-per-second or all-per-second" : rate > 0 ? "the rate of its class" : "all-per-second", window_sec);
   }
