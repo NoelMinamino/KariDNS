@@ -3485,6 +3485,13 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               const bool nf = w->park && !w->woken && !nf_off;      /* (0.7: the first lookup of a query never waits for a page of the store's tables; a query that comes back has waited, and reads them) */
               if (nf) (void)store_reader_nofault(true);
               route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((req_buf[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+              if (route.entry) {                /* EXPERIMENT (form A profile): the lines of the entry every query reads, fetched while the request is parsed */
+                const char *pe = (const char *)route.entry;
+                __builtin_prefetch(pe);
+                __builtin_prefetch(pe + 64);
+                __builtin_prefetch(pe + 128);
+                __builtin_prefetch(pe + 192);
+              }
               if (nf) (void)store_reader_nofault(false);
             }
             if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: the name's zone is not known without the disk: a store thread walks it (udp_park_cold()) */
