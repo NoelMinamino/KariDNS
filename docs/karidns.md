@@ -1876,6 +1876,8 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   unknown type any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well (`ds_43.c`, `sshfp_44.c`, `caa_257.c`);
   it does not check the TLSA / SMIMEA hash sizes, which KariDNS does. `karicheck zone` reports each (`zone.ds.digest-length`, `zone.sshfp.fingerprint-length`,
   `zone.caa.tag-syntax`, `zone.zonemd.digest-length`, `zone.tlsa.data-length`; a text form the parser refuses is `zone.syntax`).
+  A text APL item that is not `[!]family:address/prefix` (family 1 or 2, a prefix in range, RFC 3123 §5) is an error of its line, `zone.apl.item`, as the same RDATA is
+  refused in the other forms; an APL with no items is valid.
 - **`\# <length> <hex>`** (RFC 3597 §5): the hex digits may be split over any number of tokens, for every type, as far as the
   limit of a record line allows (512 fields; a line with more is a zone file error, use `( )` and fewer, longer tokens).
   The tokens are the RDATA octets whatever the type's own text form is, so the same record with 3 tokens or with 100 is
