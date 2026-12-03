@@ -1276,16 +1276,27 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
   if (!rec || rec->generic_data || !dns_rdata_has_structure_rule(rec->type_code)) return 0;
   uint8_t *sb = malloc(65535);
   if (!sb) return 0;   /* (the publish step, validate_zone_rdata(), checks it again) */
-  dns_rdata_fault_t kind;
-  const char *why;
-  bool bad = zone_record_rdata_fault(rec, sb, 65535, &kind, &why);
+  dns_rdata_fault_t kind = DNS_RDF_OK;
+  const char *why = NULL;
+  int apl_code = 0;
+  bool bad;
+  if (rec->type_code == 42 && dns_record_canonical_rdata(rec, sb, 65535) < 0) {
+    /* APL (RFC 3123 section 5): the text form is "[!]afi:address/prefix" with afi 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128), as the wire, "\#" and tinydns ':' paths
+     * refuse a malformed item (section 4); here the encoder says no, and the record is an error of its line instead of being dropped at publish.  No item is valid (section 4). */
+    bad = true;
+    why = "APL item is not [!]family:address/prefix with family 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128) (RFC 3123 section 5)";
+    apl_code = (int)DC_ZONE_APL_ITEM;
+  } else {
+    bad = zone_record_rdata_fault(rec, sb, 65535, &kind, &why);
+  }
   free(sb);
   if (!bad) return 0;
   if (ctx && ctx->err_out) {
     ctx->err_out->error_message = why;
     ctx->err_out->error_offset = err_off;
     ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
-    ctx->err_out->diag_code = kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
+    ctx->err_out->diag_code = apl_code ? apl_code
+                            : kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
                             : kind == DNS_RDF_SSHFP_FP ? (int)DC_ZONE_SSHFP_FINGERPRINT_LENGTH
                             : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
                             : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX

@@ -316,6 +316,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A malformed APL in the text of a zone file is an error of its line** (re-audit L-2; PR number to be added): a text item that is not `[!]family:address/prefix`
+  with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
+  dropped later with a warning, while the wire, `#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
+  no items stays valid (RFC 3123 §4).
 - **A binary installed by hand ran without the zone store, and a large database then took the server down** (audit L12): the
   default store `/var/db/karidns/store` was used only when `/var/db/karidns` existed (the package and `make install` make it), and
   otherwise the store was off with a NOTICE. Without the store and without `memory-limit` every database zone stays in memory: on a

@@ -22,6 +22,7 @@
 
 #include "dns_utils.h"
 #include "dns_wire.h"
+#include "dns_diag.h"
 #include "dns_zone_parser.h"
 
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
@@ -148,6 +149,7 @@ static const char *const OK_LINES[] = {
     "IN RKEY 0 3 5 AQIDBAUG",
 };
 static const char *const PARSE_FAIL_LINES[] = {
+    "IN APL 1:192.168.0.0/99", "IN APL 3:1.2.3.4/8", "IN APL garbage",   /* RFC 3123 5: a malformed APL item is an error of its line (zone.apl.item) */
     "IN HINFO \"one\"", "IN HINFO \"a\" \"b\" \"c\"",   /* RFC 1035 3.3.2: CPU and OS (0.7; a third string was dropped) */
     "IN A 256.1.1.1",
     "IN A 1.2.3",
@@ -197,9 +199,6 @@ static const char *const SERIALIZE_FAIL_LINES[] = {
     "IN RRSIG A 13 2 3600 20300101000000 20200101000000 12345 example. !!!",
     "IN DNSKEY 257 3 13 !!!",
     "IN DNSKEY 70000 3 13 AAAA",
-    "IN APL 1:192.168.0.0/99",
-    "IN APL 3:1.2.3.4/8",
-    "IN APL garbage",
     "IN AMTRELAY 10 0 9 192.0.2.2",
     "IN AMTRELAY 10 2 1 192.0.2.2",
     "IN EUI48 00-00-5e-00-53",
@@ -1593,13 +1592,6 @@ static void test_x38_wks_port_names(void) {
 
 /* re-audit L-2: the text paths ask dns_rdata_has_structure_rule() whether a type has rules, not an empty RDATA (an APL of no items is valid,
  * RFC 3123 4, so APL was skipped).  The predicate and the switch of dns_rdata_structure_check() agree for every type; text APL is checked */
-static int g_unencodable_reports_l2;
-static void count_unencodable_l2(const dns_record_t *rec, void *ud) {
-    (void)ud;
-    assert(rec->name && strcasecmp(rec->name, "bad.example.") == 0 && rec->type_code == 42);
-    g_unencodable_reports_l2++;
-}
-
 static void test_reaudit_l2_structure_rule(void) {
     printf("[TEST] re-audit L-2: the types with RDATA structure rules...\n");
     static const uint8_t one[1] = { 0 };
@@ -1628,16 +1620,21 @@ static void test_reaudit_l2_structure_rule(void) {
     const char *why;
     assert(!zone_record_rdata_fault(&z.arena.records[z.arena.count - 1], buf, sizeof(buf), &kind, &why) && kind == DNS_RDF_OK);
     zt_free(&z);
-    /* bad APL text (a prefix out of range, a family without a text form): never served; the text encoder refuses them, and the record is dropped
-     * with a report at publish (zone_arena_drop_unencodable()), as BIND refuses the zone (karicheck: the dry-run serialization) */
-    static const char *const bad[] = { "IN APL 1:192.0.2.0/33", "IN APL 2:2001:db8::/129", "IN APL 3:192.0.2.0/8", "IN APL 1:192.0.2.0", "IN APL 1:192.0.2.256/24" };
+    /* the empty APL is valid (RFC 3123 4: "zero or more items"), as text and on the wire */
+    expect_rdata("IN APL", (const uint8_t *)"", 0);
+    /* bad APL text (a prefix out of range, a family without a text form, an address of the other family, a missing prefix, an item that is not family:address/prefix, one bad
+     * item among good ones): an error of its line with the code zone.apl.item, as the wire, "\#" and tinydns ':' paths refuse the RDATA (RFC 3123 4, 5).  It was dropped at publish
+     * with a report (zone_arena_drop_unencodable()), after the zone had been accepted */
+    static const char *const bad[] = { "IN APL 1:192.0.2.0/33", "IN APL 2:2001:db8::/129", "IN APL 3:192.0.2.0/8", "IN APL 1:192.0.2.0", "IN APL 1:192.0.2.256/24",
+                                       "IN APL 2:192.0.2.0/24", "IN APL 1:2001:db8::/24", "IN APL 0:192.0.2.0/24", "IN APL garbage", "IN APL !:192.0.2.0/24",
+                                       "IN APL 1:192.0.2.0/24 !2:2001:db8::/32 1:192.0.2.0/99", "IN APL 1:192.0.2.0/-1", "IN APL 1:192.0.2.0/256" };
     for (size_t i = 0; i < N(bad); i++) {
         char text[512];
         snprintf(text, sizeof(text), "%sbad %s\n", SOA_HEAD, bad[i]);
         zt_load(&z, text);
-        if (z.rc >= 0) {
-            g_unencodable_reports_l2 = 0;
-            assert(zone_arena_drop_unencodable(&z.arena, count_unencodable_l2, NULL) == 1 && g_unencodable_reports_l2 == 1);
+        if (z.rc >= 0 || z.err.diag_code != (int)DC_ZONE_APL_ITEM || !z.err.error_message || !strstr(z.err.error_message, "RFC 3123")) {
+            fprintf(stderr, "'%s': rc %d, code %d, message '%s'\n", bad[i], z.rc, z.err.diag_code, z.err.error_message ? z.err.error_message : "");
+            assert(0);
         }
         zt_free(&z);
     }

@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-02" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -1237,7 +1237,10 @@ SMIMEA hash sizes, which KariDNS does. \fBkaricheck zone\fR reports each
 (\fBzone.ds.digest\-length\fR, \fBzone.sshfp.fingerprint\-length\fR,
 \fBzone.caa.tag\-syntax\fR, \fBzone.zonemd.digest\-length\fR,
 \fBzone.tlsa.data\-length\fR; a text form the parser refuses is
-\fBzone.syntax\fR).
+\fBzone.syntax\fR). A text APL item that is not \fB[!]family:address/prefix\fR
+(family 1 or 2, a prefix in range, RFC 3123 \[u00A7]5) is an error of its line,
+\fBzone.apl.item\fR, as the same RDATA is refused in the other forms; an APL
+with no items is valid.
 .IP \(bu 2
 \fB\fB\e# <length> <hex>\fB\fR (RFC 3597 \[u00A7]5): the hex digits may be split
 over any number of tokens, for every type, as far as the limit of a record line

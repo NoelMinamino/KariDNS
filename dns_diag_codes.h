@@ -280,6 +280,7 @@ X (ZONE_SOA_MNAME_CNAME, "zone.soa.mname-cname", 'W', "the SOA MNAME points to a
 X (ZONE_META_TYPE, "zone.meta-type", 'E', "a meta-type appears as a standalone RRset")
 X (ZONE_DSYNC_TYPE_UNKNOWN, "zone.dsync.type-unknown", 'W', "a DSYNC record names an unknown RR type")
 X (ZONE_SVCB_PARAMS, "zone.svcb.params", 'E', "the SvcParams of an SVCB or HTTPS record break RFC 9460 (order, mandatory, a value of a known key)")
+X (ZONE_APL_ITEM, "zone.apl.item", 'E', "an item of an APL record is not [!]family:address/prefix with family 1 or 2 and a prefix in range (RFC 3123 section 5)")
 X (ZONE_TLSA_DATA_LENGTH, "zone.tlsa.data-length", 'E', "the data of a TLSA or SMIMEA record does not have the size of its matching type (RFC 6698 section 2.1.3)")
 X (ZONE_LP_FQDN_OWNER, "zone.lp.fqdn-owner", 'W', "the FQDN of an LP record is its owner name (RFC 6742 section 2.4.1.2)")
 X (ZONE_RECORD_WIRE, "zone.record.wire", 'E', "a record cannot be serialized to wire format")
