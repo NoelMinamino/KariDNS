@@ -5851,6 +5851,7 @@ static bool ctrl_store_memory(ma_est_t *out) {
   in.resident_zones = rs.resident;
   in.resident_bytes = zdb.resident;
   in.limit = dbreg_cache_limit();
+  in.ram = db_ingest_ram();                              /* 0.7.x (audit L18): the store's page cache against the RAM */
   if (dbdir()) db_store_ma_inputs(&in);                  /* 0.7 D6: the store's mode and the size of its images */
   ma_estimate(&in, out);
   return true;

@@ -323,6 +323,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   microseconds) instead of spinning on the clock. On a Raspberry Pi 4B (FreeBSD 15.1, sender on 2 CPUs, server on the other 2, -T 3): -Q 20k used 1.99 CPUs and
   reached 17.9 kqps, now 0.65 CPU and 20.0 kqps; -Q 50k used 1.96 CPUs and reached 42 kqps, now 1.04 CPUs and 50.0 kqps; at 50k the p99 of the latency 1.0 ms -> 0.1 ms. At 200 kqps
   (slots of 15 microseconds) it spins as before and the figures are the same.
+- **A malformed APL in the text of a zone file is an error of its line** (#381, re-audit L-2): a text item that is not `[!]family:address/prefix`
+  with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
+  dropped later with a warning, while the wire, `\#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
+  no items stays valid (RFC 3123 §4).
 - **`karictl evict` (test builds) and the SQLite3 loader say why** (#380): `karictl evict` answered "no such zone in memory" for every refusal; it now names what holds the
   zone (a zone transfer, a pin / dynamic UPDATE / signer wait, a queued NOTIFY, a reader), says why a view cannot be used (no database block, no such view, several views and
   none named), and keeps the old text for a zone that is not in memory. `karidns-dbloader` on a SQLite3 database in a directory its user cannot write (no `-wal` / `-shm`
@@ -339,6 +343,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **The run-time memory warning said "0 zones were read from the database" while zones were attached from the store** (audit
   L13): the warning `memory-limit ... is too small for the traffic` counted only the loader's installs. With the store it now says
   `N zones (N/s) were attached from the store`, and the reads of the database only when there were any.
+- **The memory advice ignored the page cache a zone store in `map` mode needs, and asked for a higher `memory-limit` even above
+  the RAM** (audit L18, #382): queries read the store's tables and their zones' image pages whether the zone is attached or not, so
+  the RAM must hold those pages beside the Backend's heap, and a higher limit only takes page cache for heap (a 10 GB VM with
+  1,000,000 zones paged in 1.4-2.1 million pages per 120 s once a memory hog left about 2.2 GB). The `map` estimate now counts
+  what was measured (image + 440 B a zone, 0.9 KB of heap) and charges the tables only up to `store.tables.private_max`; when the
+  store's pages, the heap, the loader and the system need more than the RAM the start says so at WARNING (`karicheck db`:
+  `db.memory.ram-small`; `karictl dbstatus` `memory:` `| ram: ... status=short`; `store.memory.ram_*`), and at run time a Backend
+  that keeps faulting pages in from the disk (64 faults a second or more) is told that a higher `memory-limit` does not help. The default formula is
+  unchanged (karidns(8) "The RAM for the store's pages" has the sizing rule).
 - **A malformed Extended AXFR `TINYDNS_WRAP` record was stored without RDATA** (#345): a secondary that received a 65406 record whose
   wrapped RR did not parse, or did not fit 4096 octets, stored an RR of the wrapped type with no RDATA and served it (octets after the
   wrapped RDATA were ignored). The transfer is now refused and the zone keeps its copy, as for any other malformed RR (log: `rejecting transfer: ... TINYDNS_WRAP ...`).
@@ -546,6 +559,9 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
   instead of about 25 % (66 % on a Raspberry Pi 4). New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`,
   `.res_pressed_s`, `.res_ask_looks`, `.res_ask_skipped`, `.res_trusted_set`, `.res_trusted_gone`; `.res_stale` now
   counts set bits whose chunk was not looked at within 2 s, and the misses while page reclaim withdraws the trust.
+  FreeBSD's `mincore(2)` reports a mapped page as not resident when another thread changes the process's map during the
+  call (kern_mincore() restarts its scan and zeroes what it had written): such a page is asked about again alone, up to
+  four times, before its bit is cleared (`.res_mincore_retry`); this lowers the odds of a false "gone" and does not rule it out.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).
