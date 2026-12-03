@@ -102,7 +102,7 @@ perl "$TMP_DIR/stall.pl" "$PORT" "$TMP_DIR/stall.out" 2> "$TMP_DIR/stall.err" &
 CLIENT_PID=$!
 i=0; while [ ! -s "$TMP_DIR/stall.out" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 [ -s "$TMP_DIR/stall.out" ] && pass "the client sent its queries and reads nothing" || { fail "the client: $(cat "$TMP_DIR/stall.err")"; }
-sleep 1
+sleep 1      # (not a wait for a port: the server is up already.  It is time for the 40 answers to fill the client's 2 KB receive window and the send buffer, so the connection is blocked in a write when the reloads start; no counter says when)
 
 ctl() { "$KARICTL" -s "$TMP_DIR/ctl.sock" -f "$TMP_DIR/ctl.conf" "$@" 2>&1; }
 T0=$(date +%s)

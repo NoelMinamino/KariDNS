@@ -97,7 +97,7 @@ perl -MIO::Socket::INET -e '
     }
 ' >/dev/null 2>&1 &
 MOCK_TLS_PID=$!
-sleep 1
+kari_wait_port "$MOCK_TLS_PORT" || true
 
 if [ "$IS_DIG" -eq 1 ]; then
     # BIND 9 dig outputs ";; communications error to ...: end of file" or "TLS error" or connection failure
@@ -193,7 +193,7 @@ perl -MIO::Socket::INET -e '
     }
 ' >/dev/null 2>&1 &
 MOCK_DOH_PID=$!
-sleep 1
+kari_wait_port "$MOCK_DOH_PORT" || true
 
 # Both dag and BIND 9.20+ dig support +http-plain
 run_check "P3-4: DoH chunked transfer decode and assemble ($CLIENT_NAME)" \

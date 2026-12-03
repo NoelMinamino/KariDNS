@@ -192,7 +192,7 @@ EOF
 
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$KARIDNS_PORT" || true
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "ERROR: KariDNS failed to start. Log output:"
     cat "$TMP_DIR/karidns.log"
@@ -217,7 +217,7 @@ SERVER_PID=""
 # ------------------------------------------------------------------------------
 perl "$PLUGIN_SCRIPT" --host 127.0.0.1 --port "$MOCK_PORT" > "$TMP_DIR/mock.log" 2>&1 &
 MOCK_PID=$!
-sleep 1
+kari_wait_port "$MOCK_PORT" || true
 if ! kill -0 "$MOCK_PID" 2>/dev/null; then
     echo "ERROR: mock server failed to start. Log output:"
     cat "$TMP_DIR/mock.log"
