@@ -236,8 +236,6 @@ static const char *const LENIENT_LINES[] = {
     "IN NSEC3PARAM 1 0 10 abc",
     "IN SSHFP 1 1 XYZ",
     "IN RRSIG A 13 2 3600 bogus bogus 12345 example. AAAA",
-    "IN RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 example. AAAA",
-    "IN CSYNC 66 3 BOGUSTYPE",
     "IN HTTPS 1 . alpn",
     "IN ZONEMD 2018031500 1 1 XYZ",
     "IN GPOS a b c",
@@ -1592,6 +1590,45 @@ static void test_x38_wks_port_names(void) {
 
 /* re-audit L-2: the text paths ask dns_rdata_has_structure_rule() whether a type has rules, not an empty RDATA (an APL of no items is valid,
  * RFC 3123 4, so APL was skipped).  The predicate and the switch of dns_rdata_structure_check() agree for every type; text APL is checked */
+/* Text RDATA that the encoder took although it is not what the text form of its type allows (X25 with other than digits, GPOS that is no number, a type name that
+ * is none, an A6 without its prefix name): an error of the line with the karicheck code of the rule, and the good forms stay good */
+static void test_text_rdata_invalid_codes(void) {
+    printf("[TEST] Zone parser: text RDATA that is accepted but invalid is refused at its line...\n");
+    static const struct { const char *line; int code; } bad[] = {
+        { "IN X25 \"31106abc\"", DC_ZONE_X25_ADDRESS }, { "IN X25 \"\"", DC_ZONE_X25_ADDRESS }, { "IN X25 \"123\"", DC_ZONE_X25_ADDRESS },
+        { "IN GPOS x y z", DC_ZONE_GPOS_COORDINATE }, { "IN GPOS 1 2.3.4 0", DC_ZONE_GPOS_COORDINATE }, { "IN GPOS - 0 0", DC_ZONE_GPOS_COORDINATE },
+        { "IN GPOS 1 2 3a", DC_ZONE_GPOS_COORDINATE }, { "IN GPOS 1 2 ''", DC_ZONE_GPOS_COORDINATE },
+        { "IN RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 example. AAAA", DC_ZONE_RDATA_TYPE_NAME },
+        { "IN NSEC next.example. A BOGUSTYPE", DC_ZONE_RDATA_TYPE_NAME }, { "IN NSEC next.example. TYPEX", DC_ZONE_RDATA_TYPE_NAME }, { "IN NSEC next.example. TYPE", DC_ZONE_RDATA_TYPE_NAME },
+        { "IN NSEC3 1 0 10 aabbccdd 2t7b4g4vsa5smi47k61mv5bv1a22bojr A BOGUSTYPE", DC_ZONE_RDATA_TYPE_NAME },
+        { "IN CSYNC 66 3 BOGUSTYPE", DC_ZONE_RDATA_TYPE_NAME }, { "IN CSYNC 66 3 A NS XX", DC_ZONE_RDATA_TYPE_NAME },
+        { "IN A6 64 ::1:2:3:4", DC_ZONE_A6_FIELDS }, { "IN A6 128", DC_ZONE_A6_FIELDS }, { "IN A6 0 2001:db8::1 extra.example.", DC_ZONE_A6_FIELDS },
+        { "IN A6 128 prefix.example. extra", DC_ZONE_A6_FIELDS },
+    };
+    zt_t z;
+    for (size_t i = 0; i < N(bad); i++) {
+        char text[512];
+        snprintf(text, sizeof(text), "%sbad %s\n", SOA_HEAD, bad[i].line);
+        zt_load(&z, text);
+        if (z.rc >= 0 || z.err.diag_code != bad[i].code || !z.err.error_message) {
+            fprintf(stderr, "'%s': rc %d, code %d (want %d)\n", bad[i].line, z.rc, z.err.diag_code, bad[i].code);
+            assert(0);
+        }
+        zt_free(&z);
+    }
+    /* the forms that stay valid, and what they encode to (an A6 with a prefix of 128 has its name in the second field) */
+    static const uint8_t a6_128[] = { 0x80, 6, 'p', 'r', 'e', 'f', 'i', 'x', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
+    expect_rdata("IN A6 128 prefix.example.", a6_128, sizeof(a6_128));
+    const char *const good[] = { "IN X25 \"311061700956\"", "IN GPOS -32.6882 116.8652 10.0", "IN GPOS 0 0 0", "IN GPOS +180 -90.0 -12", "IN NSEC next.example. A TYPE65534 RRSIG", "IN NSEC next.example. A TYPE0",
+                                 "IN CSYNC 66 3 A TYPE99", "IN A6 0 2001:db8::1", "IN A6 64 ::1:2:3:4 prefix.example.", "IN A6 128 ::1", "IN X25 \"1234\"" };
+    for (size_t i = 0; i < N(good); i++) {
+        zt_load_line(&z, good[i]);
+        ASSERT_PARSED(&z);
+        zt_free(&z);
+    }
+    printf("  -> X25, GPOS, type names and A6 passed.\n");
+}
+
 static void test_reaudit_l2_structure_rule(void) {
     printf("[TEST] re-audit L-2: the types with RDATA structure rules...\n");
     static const uint8_t one[1] = { 0 };
@@ -2807,6 +2844,7 @@ int main(void) {
     test_x37_rdata_name_case();
     test_x38_wks_port_names();
     test_reaudit_l2_structure_rule();
+    test_text_rdata_invalid_codes();
     test_x32_drop_unencodable();
     test_x16_x25_compare_records();
     test_d08_readme_types();

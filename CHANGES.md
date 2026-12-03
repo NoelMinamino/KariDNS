@@ -316,6 +316,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Text RDATA that was accepted although it is invalid is an error of its line** (re-audit L-2, follow-up of #381): an X25 address that is not decimal
+  digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
+  NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without
+  its address suffix or prefix name (RFC 2874 §3.1.1) were served as they were; `karicheck zone` and the server now refuse them (`zone.x25.address`,
+  `zone.gpos.coordinate`, `zone.rdata.type-name`, `zone.a6.fields`). An A6 with a prefix length of 128 was also served with the prefix name `.` instead of the
+  name written in the line.
 - **A malformed APL in the text of a zone file is an error of its line** (#381, re-audit L-2): a text item that is not `[!]family:address/prefix`
   with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
   dropped later with a warning, while the wire, `#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
