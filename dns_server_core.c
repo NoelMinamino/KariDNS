@@ -2880,7 +2880,6 @@ bool init_async_io_pool(void) {
   return true;
 }
 
-
 /* セカンダリゾーンがマスターから転送を受ける TCP 接続の値。ゾーン指定
  * (zone-tcp-mss / zone-tcp-window / zone-tcp-sndbuf) があればそれを、なければ
  * グローバルの tcp-mss / tcp-window を使う。受信側なので rcvbuf が主に効く。 */
