@@ -156,7 +156,7 @@ EOF
 echo "=== Starting Mock DNS Server on port $PORT ==="
 perl "$TMP_DIR/mock_ede_server.pl" $PORT &
 MOCK_PID=$!
-kari_wait_port "$PORT" || true
+sleep 1
 
 # 1. Test full EDE 0..29 parsing (Task 1)
 echo "=== 1. Testing EDE 0..29 Full Range Display (Task 1) ==="

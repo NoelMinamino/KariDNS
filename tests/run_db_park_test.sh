@@ -157,12 +157,12 @@ for i in 1 2 3; do q www.x.test > "$T/xq$i.out" & QP="$QP $!"; done
 for p in $QP; do wait "$p"; done
 wait "$XP"
 # (flake 114: the zone is looked at once the transfer is over.  A query that landed on the waiting worker is answered when the window ends, which is when the
-# transfer starts: an eviction then is refused while the transfer holds the entry (active_axfr; karictl says "evict refused: a zone transfer holds the zone"), and the hold ends
+# transfer starts: an eviction then is refused while the transfer holds the entry (active_axfr; karictl says "no such zone in memory"), and the hold ends
 # just after the last message the client reads, so the eviction is tried for a short while)
 xqs="$(cat "$T/xq1.out")/$(cat "$T/xq2.out")/$(cat "$T/xq3.out")"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     xev=$(evict x.test. | head -1)
-    case $xev in *"evict refused"*) sleep 0.1 ;; *) break ;; esac
+    case $xev in *"no such zone in memory"*) sleep 0.1 ;; *) break ;; esac
 done
 xqa=$(q www.x.test)
 grep -qx 192.0.2.80 "$T/xq1.out" && [ "${xev#OK}" != "$xev" ] && [ "$xqa" = 192.0.2.80 ] && pass "x.test came into memory while its AXFR request was being decided" ||

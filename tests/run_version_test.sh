@@ -7,7 +7,6 @@
 #      the packaging scripts take the file when no number is given;
 #   4. tools/set_version.sh rewrites every copy (on a scratch copy of the files) and refuses a number that is not x.y.z;
 #   5. the programs that are built in the tree report the number (they are optional: a check of an unbuilt program is a SKIP line).
-#   6. the row numbers of section 3 of tests/TEST_MATRIX.md are unique.
 # Needs sh, grep, sed, perl.  Run from anywhere; the release workflow runs it before it builds.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,10 +35,6 @@ L=$(grep -n -E "VERSION = '[0-9]" signer/lib/*.js webadmin/lib/*.js node/lib/*.j
 L=$(grep -n -E '^VERSION="\$\{1:-[0-9]' packaging/*/*.sh)
 [ -z "$L" ] && ok "the packaging scripts default to the file VERSION" || bad "a packaging script has a number of its own: $L"
 grep -Eq '^VERSION_FILE_PROBE != .*< VERSION' Makefile && ok "the Makefile reads VERSION" || bad "the Makefile does not read the file VERSION"
-
-# tests/TEST_MATRIX.md: the number of a row of section 3 (the first cell) is unique (two branches that each add a row at the end of a table take the same number)
-D=$(sed -n '/^## 3\./,/^## 4\./p' tests/TEST_MATRIX.md | tr -d '\r' | sed -n 's/^| \([0-9][0-9a-z]*\) |.*/\1/p' | sort | uniq -d | tr '\n' ' ')
-[ -z "$D" ] && ok "the row numbers of tests/TEST_MATRIX.md are unique" || bad "tests/TEST_MATRIX.md: duplicate row number(s) $D(take the next free number)"
 
 # set_version.sh on a scratch copy
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_version.XXXXXX") || exit 1

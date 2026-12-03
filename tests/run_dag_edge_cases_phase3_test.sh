@@ -86,7 +86,7 @@ EOF
 echo "=== Starting KariDNS Server on port $PORT ==="
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+sleep 1
 
 run_check "Query LOC record with fractional seconds and altitude" \
     "$DAG @127.0.0.1 -p $PORT loc1.example.com LOC +udp" \

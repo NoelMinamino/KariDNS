@@ -291,17 +291,6 @@ static int sq_open_mode(db_conn_t **out, const db_source_t *src, char *err, size
             ret = -1;
         } else {
             ret = sql_fail(c, rc, "PRAGMA journal_mode");
-            if (ret != 0 && !write && (rc & 0xFF) == SQLITE_READONLY) {
-                /* The first read of a WAL database makes the -shm (and -wal) file next to it: a directory that the user of the loader cannot write, and no such files, ends here
-                 * (SQLITE_READONLY, whatever the mode of the database file).  Name the directory and the way out (L8; the same check as karicheck db / --check). */
-                char dir[PATH_MAX];
-                snprintf(dir, sizeof(dir), "%s", path);
-                char *sl = strrchr(dir, '/');
-                if (sl) *(sl == dir ? sl + 1 : sl) = '\0';
-                else snprintf(dir, sizeof(dir), ".");
-                set_err(c, "sqlite3 PRAGMA journal_mode: %s: this user cannot write '%s-wal' and '%s-shm' (a reader of a WAL database needs them): make '%s' writable for loader-user, or create both files writable for it",
-                        sqlite3_errmsg(c->db), path, path, dir);
-            }
         }
         sqlite3_finalize(st);
     }

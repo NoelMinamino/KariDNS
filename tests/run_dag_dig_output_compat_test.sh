@@ -76,7 +76,7 @@ zone "example.com" { type master; file "$TMP_DIR/example.com.zone"; };
 EOF
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+sleep 1
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "FAIL: karidns did not start"; cat "$TMP_DIR/karidns.log"; exit 1
 fi

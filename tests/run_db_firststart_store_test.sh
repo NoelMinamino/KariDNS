@@ -44,6 +44,7 @@ NQ=${FIRSTSTART_QUERIES:-5000}
 KZ=${FIRSTSTART_KILL_ZONES:-60000}
 STREAM_US=${FIRSTSTART_STREAM_US:-250000}
 HOLD_US=${FIRSTSTART_HOLD_US:-500000}
+BULK_HOLD_US=${FIRSTSTART_BULK_HOLD_US:-2000000}     # the hold of store_bulk_begin(): its checkpoint's fsync, before any writer uses the store (below)
 [ "$NQ" -gt "$NZ" ] && NQ=$NZ
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_firststart.XXXXXX") || exit 1
 chmod 755 "$T"
@@ -121,26 +122,40 @@ kari_wait_log "$T/a.log" "the manifest pass is over" 60 && pass "the pass ended"
 waitfor 120 stored_n "$NZ" && pass "the store holds all $NZ zones" || fail "the store holds $(sf store.zones.stored) of $NZ zones (known $(sf store.zones.known))"
 [ "$(sf store.recon.thread)" = 1 ] && pass "the reconcile thread runs (store.recon.thread=1)" || fail "store.recon.thread=$(sf store.recon.thread)"
 [ "$(sf store.recon.thread_entries)" = "$NZ" ] && [ "$(sf store.recon.pass.entries)" = "$NZ" ] && pass "the thread applied the $NZ entries of the pass (store.recon.thread_entries, pages $(sf store.recon.thread_pages))" || fail "thread_entries=$(sf store.recon.thread_entries) pass.entries=$(sf store.recon.pass.entries)"
-GE=$(sf store.recon.group_entries); GR=$(sf store.recon.group_records)
-[ "${GE:-0}" -ge "$NZ" ] 2>/dev/null && [ "${GR:-0}" -ge $((NZ / 32)) ] 2>/dev/null && [ "${GR:-0}" -le $((NZ / 32 + NZ / 200 + 10)) ] 2>/dev/null && pass "the entries were recorded in groups: $GE entries in $GR journal records (32 a record at most)" || fail "group_entries=$GE group_records=$GR"
+# The entries of the pass are recorded in groups of at most 32 (store_set_known_n()) when no record of the zone exists (dns_db_store.c db_recon_apply_n()).  A zone the burst asked for
+# before the pass listed it is looked up by name and stored with its body (store.lookup.found); the pass then finds it the same (store.recon.pass.same) and writes nothing, or, when the
+# lookup's record came while the pass looked at the name, decides it on its own (counted created, not in a group); the calls of the pass that skip such zones carry fewer entries.  On a
+# fast disk the pass outruns the burst (same 0, 30000 entries in 938 records); on UFS beside a dd/sync loop the burst came first for 3009 to 5000 zones (25000 entries in 782 records,
+# 26239 in 1727; in 3 of about 60 runs 7 to 10 entries were neither in a group nor the same, every zone stored all the same).  So: every entry of the pass is decided (none failed or skipped), the groups hold the created
+# entries but those a lookup had a record of, 32 at most a record, and the records are no more than the calls of 32 plus one for each zone the lookups brought.
+grp_read() {
+    GE=$(sf store.recon.group_entries); GR=$(sf store.recon.group_records); GS=$(sf store.recon.pass.same); GC=$(sf store.recon.pass.created); GL=$(sf store.lookup.found)
+    GD=$(( ${GC:-0} + ${GS:-0} + $(sf store.recon.pass.changed) + $(sf store.recon.pass.renamed) + $(sf store.recon.pass.pending) + $(sf store.recon.pass.kept) ))
+    [ "$GD" -eq "$NZ" ] 2>/dev/null && [ "${GE:-0}" -le "${GC:-0}" ] 2>/dev/null
+}
+waitfor 10 grp_read || :                     # (the counts of the pass and of the store's groups are read apart: up to 10 s for them to agree)
+[ "$GD" -eq "$NZ" ] 2>/dev/null && [ "$(sf store.recon.pass.entries)" = "$NZ" ] && [ "${GE:-0}" -le "${GC:-0}" ] 2>/dev/null && [ $(( ${GC:-0} - ${GE:-0} )) -le "${GL:-0}" ] 2>/dev/null &&
+    [ "$((${GR:-0} * 32))" -ge "${GE:-1}" ] 2>/dev/null && [ "${GR:-0}" -le $((NZ / 32 + ${GS:-0} + ${GL:-0} + NZ / 200 + 10)) ] 2>/dev/null &&
+    pass "the entries were recorded in groups: $GE of the $GC created entries in $GR journal records (32 a record at most); $GS zones the queries had brought before the pass listed them were the same (lookups found $GL)" ||
+    fail "the groups of the pass: group_entries=$GE group_records=$GR pass.created=$GC pass.same=$GS decided=$GD of $NZ lookup.found=$GL changed=$(sf store.recon.pass.changed) pending=$(sf store.recon.pass.pending) kept=$(sf store.recon.pass.kept) skipped=$(sf store.recon.pass.skipped) zones.stored=$(sf store.zones.stored)"
 SM=$(sf store.ingest.stream_max_us); LM=$(sf store.ingest.loop_max_us)
 [ -n "$SM" ] && [ "$SM" -le "$STREAM_US" ] 2>/dev/null && pass "the stream thread was not kept more than ${STREAM_US} us by a frame (store.ingest.stream_max_us=$SM; the loop of the thread: store.ingest.loop_max_us=$LM)" || fail "store.ingest.stream_max_us=$SM (limit $STREAM_US), loop_max_us=$LM"
 WH=$(sf store.lock.writer_hold_max_us); RH=$(sf store.lock.records_hold_max_us); RW=$(sf store.lock.records_wait_max_us)
-# The writer mutex is held by store_open() for its fsyncs of the new files before any other thread uses the store (0.8 to 1.2 s on UFS under parallel I/O: CI flake row 53 side finding), and no thread waited for
-# those holds.  When the longest hold is the open's (store.lock.writer_hold_max_site is store_open) the longest hold that counts is the longest of the other functions (store.lock.site.<function>.max_us, the
-# holds of 1 ms or more, so on a fast file system there may be none besides the open's: that is 0, a pass); any other site: the raw maximum counts.  A karictl that fails, or a missing
-# writer_hold_max_site key, is a failure and not a pass.
+# Two holds of the writer mutex are fsyncs before any writer uses the store, which no thread waits for: store_open()'s of the new files (0.8 to 1.2 s on UFS under parallel I/O: CI flake
+# row 53 side finding) and store_bulk_begin()'s checkpoint of the superblock that says BULK when the fill of the empty store begins (86 to 93 ms on UFS beside a dd/sync loop, the 81 ms hold
+# of flake row 53).  They are printed, store_bulk_begin()'s bounded by BULK_HOLD_US (store_open()'s is not: a slow disk at the open is no fault; up to 3 s under a 300 ms fsync shim); the bound HOLD_US is for the longest hold of every other function (store.lock.site.<function>.max_us, the holds of 1 ms
+# or more, so on a fast file system there may be none: that is 0, a pass).  A karictl that fails, or a missing writer_hold_max_site key, is a failure and not a pass.
 WH_RAW=$WH
 WS=$(sf store.lock.writer_hold_max_site)
+OH=$(sf store.lock.site.store_open.max_us); BH=$(sf store.lock.site.store_bulk_begin.max_us)
 if [ -z "$WS" ]; then
     fail "store.lock.writer_hold_max_site cannot be read from karictl store -k"; WH=
-elif [ "$WS" = store_open ]; then
-    if KOUT=$($KA store -k 2>/dev/null); then
-        WH=$(echo "$KOUT" | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $1 != "store.lock.site.store_open.max_us" && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }')
-    else
-        fail "karictl store -k failed (exit $?) while the other writer holds were read"; WH=
-    fi
+elif KOUT=$($KA store -k 2>/dev/null); then
+    WH=$(echo "$KOUT" | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $1 != "store.lock.site.store_open.max_us" && $1 != "store.lock.site.store_bulk_begin.max_us" && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }')
+else
+    fail "karictl store -k failed (exit $?) while the writer holds by function were read"; WH=
 fi
+[ "${BH:-0}" -le "$BULK_HOLD_US" ] 2>/dev/null && pass "the checkpoint at the start of the fill held the writer mutex at most ${BULK_HOLD_US} us (store_bulk_begin ${BH:-0} us; store_open ${OH:-0} us, not bounded)" || fail "store_bulk_begin held the writer mutex ${BH:-0} us (limit $BULK_HOLD_US; store_open ${OH:-0} us)"
 # what explains a long hold: a store call inside the records lock that waited for room in the journal ring (a disk stall longer than the ring: wr_admit() waits with
 # no store lock held, but the records lock of the caller is), the ring drained inside the writer mutex, and the site of the writer's longest hold and of the records lock's
 # (flake row 53: a records hold of 647 ms on a loaded UFS host, not the journal; the site names the function that held it)
@@ -150,7 +165,7 @@ hold_diag() {
     printf 'writer holds of 10 ms or more by function: '
     $KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $2 + 0 >= 10000 { n = $1; sub(/^store[.]lock[.]site[.]/, "", n); sub(/[.]max_us$/, "", n); printf "%s=%s ", n, $2 }'
 }
-[ -n "$WH" ] && [ -n "$RH" ] && [ "$WH" -le "$HOLD_US" ] 2>/dev/null && [ "$RH" -le "$HOLD_US" ] 2>/dev/null && pass "no lock was held more than ${HOLD_US} us (the writer mutex outside store_open $WH, store.lock.writer_hold_max_us=$WH_RAW, records_hold_max_us=$RH, records_wait_max_us=$RW, writer holds of 1 ms or more $(sf store.lock.writer_holds_slow))" || fail "store.lock.writer_hold_max_us=$WH_RAW (outside store_open $WH) records_hold_max_us=$RH (limit $HOLD_US; $(hold_diag))"
+[ -n "$WH" ] && [ -n "$RH" ] && [ "$WH" -le "$HOLD_US" ] 2>/dev/null && [ "$RH" -le "$HOLD_US" ] 2>/dev/null && pass "no lock was held more than ${HOLD_US} us (the writer mutex outside store_open and store_bulk_begin $WH, store.lock.writer_hold_max_us=$WH_RAW, records_hold_max_us=$RH, records_wait_max_us=$RW, writer holds of 1 ms or more $(sf store.lock.writer_holds_slow))" || fail "store.lock.writer_hold_max_us=$WH_RAW (outside store_open and store_bulk_begin $WH) records_hold_max_us=$RH (limit $HOLD_US; $(hold_diag))"
 RS=$(sf store.lock.records_hold_max_site)
 case $RS in ""|-|*[!A-Za-z0-9_]*) fail "store.lock.records_hold_max_site='$RS': want the function of the longest hold of the records lock" ;; *) pass "the longest hold of the records lock is named: $RS" ;; esac
 DR=0

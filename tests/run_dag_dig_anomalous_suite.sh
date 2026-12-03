@@ -74,7 +74,7 @@ EOF
 echo "Starting KariDNS with Anomalous Plugin Zone on port $PORT..."
 "$KARIDNS" -f "$TMP_DIR/karidns_anomalous.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+sleep 1
 
 # Check if KariDNS is alive
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
