@@ -218,6 +218,21 @@ The run time in the report is the time from the first send to the last send or
 last answer, so the seconds spent waiting for the timeout of lost queries do not
 lower the rate.
 .PP
+\fBSocket buffers (Linux).\fR dnsqps asks for a 4 MiB receive and send buffer on
+every socket, the sender's and the \fB\-\-reflect\fR reflector's. Linux caps the
+request at \fBnet.core.rmem_max\fR / \fBnet.core.wmem_max\fR (default 212992,
+208 KiB), so with the default a sender or a reflector on Linux loses datagrams
+at a rate far below what the CPUs could do: a \fB\-\-reflect \-T 2\fR reflector
+on a 4 vCPU VM, fed by a bare-metal sender, was clean (loss 0.1 % or less) up to
+100 to 150 kqps with the default, and up to 250 kqps after \fBsysctl \-w
+net.core.rmem_max=8388608\fR (the receive CPU was 0.6 to 0.85 core in
+both). Raise it on the host that sends or reflects (\fBsysctl \-w
+net.core.rmem_max=8388608 net.core.wmem_max=8388608\fR, runtime;
+\fB/etc/sysctl.d/\fR to keep it). FreeBSD grants the 4 MiB up to
+\fBkern.ipc.maxsockbuf\fR (8 MiB by default), so there the same reflector was
+clean up to 300 kqps with no change. The server under test has its own buffers
+to size (\fBSO_RCVBUF\fR of its listeners).
+.PP
 \fBCPU use of an open loop run.\fR With \fB\-Q\fR a worker that has nothing to
 send yet waits for the next send slot in its receive call (\fBppoll()\fR on
 Linux and FreeBSD, so an answer wakes it at once), when the next send slot is 50
