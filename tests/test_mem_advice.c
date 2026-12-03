@@ -741,7 +741,149 @@ static void test_over_ram(void) {
     CHECK(ma_text_over_ram(small, sizeof(small), &(ma_est_t){ .zones = 1, .ram = 1, .backend_all = 2 }, false, false) == sizeof(small) - 1, "short buffer");
 }
 
+/* audit L18: MAP mode with the store's figures (1M zones of 11 records: 1,151,936,064 image bytes measured): the counted bytes and the heap of a MAP-attached zone, the tables charged up to
+ * store.tables.private_max, and the page cache the store needs against the RAM */
+static ma_in_t mkmap(uint64_t zones, uint64_t limit, uint64_t ram) {
+    ma_in_t in;
+    memset(&in, 0, sizeof(in));
+    in.zones = in.stored_zones = zones;
+    in.stored_image_bytes = zones * 1151;
+    in.store_mode = MA_STORE_MAP;
+    in.limit = limit;
+    in.ram = ram;
+    in.fetch_conc = 16;
+    return in;
+}
+
+static void test_map_ram(void) {
+    char t[1400];
+    ma_est_t e;
+    /* 1M zones, memory-limit 1000M, 10 GB of RAM (the fix-B runs of the audit): 1,598 B counted per zone measured (image 1,152 + entry 446), heap 654 MB at 619,885 zones */
+    ma_in_t in = mkmap(1000000, 1000ull << 20, 10ull << 30);
+    ma_estimate(&in, &e);
+    CHECK(e.avg_zone == 1151 + MA_MAP_ZONE_BASE && within(e.avg_zone, 1598, 3), "MAP counts %llu B a zone", (unsigned long long)e.avg_zone);
+    CHECK(e.tables_charged == e.tables && e.tables == 200000000ull, "10 GB: private_max 320 MiB holds the 200 MB of tables (%llu)", (unsigned long long)e.tables_charged);
+    CHECK(within(e.backend_limit, 70ull * 1048576 + 500000ull * MA_MAP_HEAP_ZONE, 5), "the heap: about 70 MB + 0.9 KB x the zones kept (%llu MB)", (unsigned long long)(e.backend_limit >> 20));
+    CHECK(e.fit_pct >= 45 && e.fit_pct <= 55, "fit %u%% (the tables charged in full; 62%% were in memory with none private)", e.fit_pct);
+    CHECK(!e.ram_short && e.store_pages == 200000000ull + 1000000ull * (1151 + MA_STORE_IMAGE_HDR) && e.ram_fit_zones == 1000000, "10 GB holds the 1.4 GB store: short %d", e.ram_short);
+    CHECK(ma_text_ram(t, sizeof(t), &e) == 0 && t[0] == '\0', "no RAM line when it fits");
+    ma_text_status(t, sizeof(t), &e);
+    CHECK(strstr(t, " | ram: store_pages=1.3 GB need=") && strstr(t, "fit_zones=1000000 (100%) status=ok"), "status: %s", t);
+    /* the same zones on a 1 GB VM (980 MB reported), the default limit 362M (audit L13: uniform queries paged in at 20-29 MB/s) */
+    in = mkmap(1000000, 362ull << 20, 980ull << 20);
+    ma_estimate(&in, &e);
+    CHECK(e.tables_charged == MA_PRIV_MAX_MIN, "980 MB: the tables are charged up to 64 MiB (%llu)", (unsigned long long)e.tables_charged);
+    CHECK(e.ram_short && e.ram_fit_zones > 80000 && e.ram_fit_zones < 110000, "1 GB: short %d, the pages of %llu zones fit", e.ram_short, (unsigned long long)e.ram_fit_zones);
+    CHECK(e.ram_limit >= MA_DEFAULT_MIN && e.ram_limit < (362ull << 20) && e.ram_limit % MA_ROUND == 0, "the limit that keeps them: %llu MB", (unsigned long long)(e.ram_limit >> 20));
+    size_t l = ma_text_ram(t, sizeof(t), &e);
+    CHECK(l > 0 && strstr(t, "the RAM is too small for the zone store: queries for every one of the 1000000 zones read about 1.3 GB of the store's pages") &&
+          strstr(t, "more than the 980 MB of RAM") && strstr(t, "memory-limit does not bound these pages"), "1 GB RAM line: %s", t);
+    l = ma_text_advice(t, sizeof(t), &e);
+    CHECK(l > 0 && strstr(t, "; but the RAM of this host holds the store's pages of only about"), "1 GB advice: %s", t);
+    ma_text_status(t, sizeof(t), &e);
+    CHECK(strstr(t, "status=short") != NULL, "status short: %s", t);
+    char small[24];
+    CHECK(ma_text_ram(small, sizeof(small), &e) == sizeof(small) - 1, "short buffer");
+    /* 100,000 zones: 1 GB (the default 362M) and 512 MB (490 MB reported: 111M; audit L10 measured no page-ins) hold them */
+    in = mkmap(100000, 362ull << 20, 980ull << 20);
+    ma_estimate(&in, &e);
+    CHECK(!e.ram_short && e.fit_pct == 100, "100k on 1 GB: short %d fit %u need %llu MB", e.ram_short, e.fit_pct, (unsigned long long)(e.ram_need >> 20));
+    in = mkmap(100000, ma_default_limit(490ull << 20), 490ull << 20);
+    ma_estimate(&in, &e);
+    CHECK(!e.ram_short, "100k on 512 MB: need %llu MB of 490", (unsigned long long)(e.ram_need >> 20));
+    /* memory-limit unlimited: every zone's heap beside the store's pages */
+    in = mkmap(1000000, 0, 980ull << 20);
+    ma_estimate(&in, &e);
+    ma_text_status(t, sizeof(t), &e);
+    CHECK(e.ram_short && e.ram_need == e.ram_need_all && strstr(t, "no memory-limit") && strstr(t, "status=short") && ma_text_ram(t, sizeof(t), &e) > 0 &&
+          strstr(t, "(memory-limit unlimited)") == NULL && strstr(t, "at memory-limit unlimited"), "unlimited: %s", t);
+    /* COPY mode and an unknown RAM: no page-cache figures */
+    in = mkmap(1000000, 362ull << 20, 980ull << 20);
+    in.store_mode = MA_STORE_COPY;
+    ma_estimate(&in, &e);
+    CHECK(!e.ram_short && e.ram_need == 0 && ma_text_ram(t, sizeof(t), &e) == 0, "COPY: no RAM line");
+    in = mkmap(1000000, 362ull << 20, 0);
+    ma_estimate(&in, &e);
+    CHECK(!e.ram_short && e.ram_need == 0 && e.tables_charged == e.tables, "RAM not known: nothing, the tables charged in full");
+    /* the records (karicheck db): MAP takes half of the heap-mode size as the image */
+    ma_in_t r = mk(1000000, 11000000, 362ull << 20);
+    r.store_mode = MA_STORE_MAP;
+    r.ram = 980ull << 20;
+    ma_estimate(&r, &e);
+    CHECK(within(e.avg_zone, 1598, 5) && e.ram_short, "records, MAP: %llu B a zone, short %d", (unsigned long long)e.avg_zone, e.ram_short);
+}
+
+/* audit L18: the run-time warning when the Backend reads the store from the disk again and again (page faults) */
+static void test_runtime_pagein(void) {
+    char t[1400];
+    ma_est_t e;
+    ma_in_t ein = mkmap(1000000, 362ull << 20, 980ull << 20);
+    ma_estimate(&ein, &e);
+    const uint64_t sp_pages = e.store_pages / MA_PAGE;
+    ma_rt_t st;
+    memset(&st, 0, sizeof(st));
+    ma_rt_in_t a = rt0(0);
+    a.store = true;
+    a.store_pages = e.store_pages;
+    a.majflt = sp_pages;                                          /* the store was read once */
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    ma_rt_in_t b = a;
+    b.now_ms = 10000;
+    b.majflt = sp_pages + 60000;                                  /* 6,000 pages a second, no fetch load */
+    int p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "the zone store is read from the disk again and again: in the last 10 s the Backend read 60000 pages (23 MB/s)") &&
+          strstr(t, "a higher memory-limit does not help"), "page-ins alone: %d %s", p, t);
+    /* the first read of a cold page cache (fewer pages than the store since the start): nothing */
+    memset(&st, 0, sizeof(st));
+    a.majflt = 0;
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.majflt = 60000;
+    CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "a cold start is not it");
+    /* a slow rate, or a scrub: nothing */
+    memset(&st, 0, sizeof(st));
+    a.majflt = sp_pages;
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.majflt = sp_pages + 5000;
+    CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "500 pages a second: below the mark");
+    memset(&st, 0, sizeof(st));
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.majflt = sp_pages + 60000;
+    b.quiet = true;
+    CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "a scrub runs");
+    b.quiet = false;
+    /* with the overload warning: the page-ins are said and no higher memory-limit is asked for */
+    memset(&st, 0, sizeof(st));
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.misses = 30000;
+    b.park_timeout = 20;
+    b.attaches = 25000;
+    p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "had to wait for a zone that was not in memory") && strstr(t, "; the Backend read 23 MB/s of the zone store from the disk") &&
+          strstr(t, "set memory-limit to at least") == NULL, "overload and page-ins: %s", t);
+    /* without them the old advice stays */
+    memset(&st, 0, sizeof(st));
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.majflt = sp_pages;
+    p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "set memory-limit to at least") && strstr(t, "from the disk") == NULL, "overload alone: %s", t);
+    /* memory-limit unlimited: the page-ins are judged, the overload is not (every zone stays in memory) */
+    ein.limit = 0;
+    ma_estimate(&ein, &e);
+    memset(&st, 0, sizeof(st));
+    a.store_pages = b.store_pages = e.store_pages;
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == 0, "unlimited, overload counters but no page-ins: nothing (%d %s)", p, t);
+    memset(&st, 0, sizeof(st));
+    ma_rt_tick(&st, &a, &e, t, sizeof(t));
+    b.majflt = sp_pages + 60000;
+    p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+    CHECK(p == LOG_WARNING && strstr(t, "the zone store is read from the disk again and again") && strstr(t, "(memory-limit unlimited)"), "unlimited, page-ins: %d %s", p, t);
+}
+
 int main(void) {
+    test_map_ram();
+    test_runtime_pagein();
     test_auto_pct();
     test_runtime_store();
     test_over_ram();

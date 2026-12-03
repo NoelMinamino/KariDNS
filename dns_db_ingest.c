@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/capsicum.h>
 #include <sys/event.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -642,6 +643,7 @@ static bool limit_ctrl_rights(int fd) {
 
 /* 0.7.x: the RAM (hw.physmem) read before the sandbox, by db_ingest_start(); the default memory-limit is derived from it (dns_mem_advice.h) */
 static uint64_t g_ram;
+uint64_t db_ingest_ram(void) { return g_ram; }
 static _Atomic bool g_limit_default;   /* the limit in force is the default (the sizing lines and dbstatus say so) */
 static _Atomic bool g_limit_auto;      /* 0.7.x: ... it is `memory-limit auto` */
 static _Atomic uint32_t g_limit_pct;   /* 0.7.x: ... it is `memory-limit <N>%` (N; 0: not that form) */
@@ -5407,12 +5409,13 @@ static void ma_inputs(ma_in_t *in, const dbreg_residency_t *rs, uint64_t limit) 
   if (dbdir()) db_store_ma_inputs(in);                  /* the mode, and the size of the images the store holds */
 }
 static void ma_say(const ma_est_t *e) {
-  char t[900];
+  char t[1400];
   ma_text_estimate(t, sizeof(t), e);
   syslog(LOG_INFO, "[DB] %s", t);
   if (ma_text_advice(t, sizeof(t), e) > 0)
     syslog(e->level == MA_LEVEL_ERROR ? LOG_ERR : e->level == MA_LEVEL_WARNING ? LOG_WARNING : LOG_NOTICE, "[DB] %s", t);
   if (ma_text_over_ram(t, sizeof(t), e, dbdir() != NULL, false) > 0) syslog(LOG_CRIT, "[DB] %s", t);      /* audit L12: a log only, the start goes on */
+  if (ma_text_ram(t, sizeof(t), e) > 0) syslog(LOG_WARNING, "[DB] %s", t);                                 /* audit L18: the store's pages do not fit in the RAM */
 }
 static void ma_check(uint64_t limit, bool event) {
   dbreg_residency_t rs;
@@ -5438,7 +5441,7 @@ static void ma_load_over_ram(uint64_t limit, int64_t now) {
   in.ram = g_ram;
   ma_est_t e;
   ma_estimate(&in, &e);
-  char t[900];
+  char t[1400];
   if (ma_text_over_ram(t, sizeof(t), &e, false, true) > 0) {
     syslog(LOG_CRIT, "[DB] %s", t);
     said = true;
@@ -5452,7 +5455,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
     next_check = now + 10000 + (int64_t)g_ma_est.zones / 20;       /* (10 s and 50 us a zone: the count walks the registry, 60 s at a million zones) */
   }
   ma_load_over_ram(limit, now);
-  if (!limit || now < next_rt) return;
+  if ((!limit && !g_ma_est.store_pages) || now < next_rt) return;     /* (audit L18: without a limit the page-ins of the store are still judged) */
   next_rt = now + MA_WINDOW_MS;
   if (db_store_filling()) {                             /* 0.7 D9: a first fill is the load: the zones are read for the store, not for the traffic, and the queries it makes wait for the zones all the same; the window starts again when it is over */
     g_ma_rt.have_prev = false;
@@ -5480,8 +5483,12 @@ static void ma_tick(uint64_t limit, int64_t now) {
     store_status_snapshot(&as);
     in.store = true;
     in.attaches = as.attaches;
+    struct rusage ru;                                    /* audit L18: the Backend's page faults that read from the disk (getrusage() is allowed in capability mode) */
+    if (getrusage(RUSAGE_SELF, &ru) == 0) in.majflt = (uint64_t)ru.ru_majflt;
+    in.store_pages = g_ma_est.store_pages;
+    in.quiet = db_store_scrub_running();
   }
-  char t[900];
+  char t[1400];
   int prio = ma_rt_tick(&g_ma_rt, &in, &g_ma_est, t, sizeof(t));
   if (prio) syslog(prio, "[DB] %s", t);
 }
@@ -6518,7 +6525,7 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
       {                                                  /* 0.7 P-F: what the database needs in memory, and what memory-limit does about it (dns_mem_advice.c) */
         ma_in_t mi;
         ma_est_t me;
-        char mt[700];
+        char mt[900];
         ma_inputs(&mi, &rs, dbreg_cache_limit());
         mi.resident_bytes = rs_bytes;                    /* the bytes of the moment of the count (residency_cached) */
         ma_estimate(&mi, &me);

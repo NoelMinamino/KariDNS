@@ -11,6 +11,9 @@
 #   C  `store none` and no memory-limit: no default (a limit makes a start without the store lazy): cache: no memory-limit, no NOTICE about a default, no CRIT (the zones fit).
 #   C2 the same with 100 MB of RAM (KARIDNS_TEST_PHYSMEM): the CRIT line of audit L12 after the load (`store "<directory>";`, memory-limit), the line of the load at most once, the server still runs.
 #   D  karicheck db says the default it computes from the RAM of this host ("memory-limit is not set: ... (the RAM of this host)").
+#   F  (0.7.x, audit L18) the store with 150 MB of RAM: the store's pages, the heap and the system need more than the RAM: the start says the RAM line at WARNING ("the RAM is too
+#      small for the zone store ... memory-limit does not bound these pages"), the memory: line of dbstatus ends with "status=short" and `karictl store -k` has
+#      store.memory.ram_short=1 with store.memory.ram_need_bytes above the RAM; part A checks that the memory: line has the ram: part (300 MB is about what these zones need).
 #   E  (0.7.x) `memory-limit 5%;`: 15M of 300 MB is raised to 64M (WARNING at the start); a reconfig to 25%: 75M in the cache: line, `memory-limit=75M (25%)` in the memory:
 #      line and store.memory.limit_bytes in `karictl store -k`; a reconfig to `auto`: 64M, `(auto)`; `store none; memory-limit 25%;`: in force without the store too.
 # Needs root (the loader runs as nobody).  SKIP without karidns, karictl, karidns-dbloader (SQLite3), sqlite3 or perl; D without karicheck.
@@ -145,6 +148,7 @@ echo "  $RS"
 RES=$(field "$RS" resident)
 [ -n "$RES" ] && [ "$RES" -lt $NZ ] && pass "not every zone is in memory ($RES of $NZ)" || fail "residency: $RS"
 waitlog "memory-limit 64M (the default from 300 MB of RAM)" 30 && pass "the sizing lines name the default" || fail "sizing: $(grep "memory sizing\|keeps only\|below what" "$T/srv.log" | tail -2 | cut -c1-300)"
+memline | grep -q " | ram: store_pages=.* need=.* of 300 MB fit_zones=" && pass "dbstatus memory: the store's pages against the RAM (ram: ...)" || fail "memory line (ram): $(memline)"
 
 echo "== B: memory-limit unlimited, then unset again"
 reconf "memory-limit unlimited;" && {
@@ -183,6 +187,24 @@ else
 fi
 [ "$(count "the load has .* zone(s) in memory so far")" -le 1 ] && pass "the line of the load is said at most once ($(count "the load has .* zone(s) in memory so far"))" || fail "the line of the load more than once"
 $KCTL dbstatus > /dev/null 2>&1 && pass "the server still runs (a log only)" || fail "the server does not answer karictl after the CRIT line"
+stop_srv
+
+echo "== F: the store with 150 MB of RAM: the store's pages do not fit (audit L18)"
+conf ""
+RAM_KEEP=$RAM; RAM=157286400
+start_srv
+RAM=$RAM_KEEP
+if waitlog "the RAM is too small for the zone store" 30; then
+    L=$(grep "the RAM is too small for the zone store" "$T/srv.log" | head -1)
+    echo "  $L" | cut -c1-300
+    echo "$L" | grep -q "more than the 150 MB of RAM" && echo "$L" | grep -q "memory-limit does not bound these pages" && pass "the RAM line at the start" || fail "RAM line text: $L"
+else
+    fail "no RAM line: $(grep "memory sizing" "$T/srv.log" | head -1 | cut -c1-300)"
+fi
+memline | grep -q "status=short" && pass "dbstatus memory: ... status=short" || fail "memory line: $(memline)"
+K=$($KCTL store -k 2>/dev/null)
+NEED=$(echo "$K" | sed -n 's/^store\.memory\.ram_need_bytes=//p')
+[ "$(echo "$K" | sed -n 's/^store\.memory\.ram_short=//p')" = 1 ] && [ "${NEED:-0}" -gt 157286400 ] && pass "store -k: ram_short=1, ram_need_bytes=$NEED" || fail "store -k: $(echo "$K" | grep '^store\.memory\.ram')"
 stop_srv
 
 echo "== E: memory-limit <N>% and auto (0.7.x), from the same 300 MB of RAM"
