@@ -570,6 +570,16 @@ struct zone_db_entry_s {
   _Atomic bool restore_pending;
   uint8_t xfr_origin;             /* 0.7: where the active version of a secondary came from (XFR_ORIGIN_*), written under writer_lock */
   zone_rcu_t rcu;
+  /* experiment (0.7 form A profile): the fields every query reads or counts, next to rcu, so that they share one or two cache lines */
+  /* source == ZONE_SRC_DB のゾーンの設定 (それ以外は NULL)。読むのは zone_entry_config() だけ。
+   * 差し替えは新しい物を公開してから、古い物を zone_retire_object() で積む */
+  _Atomic(const zone_config_t *) dbcfg;
+  _Atomic(time_t) last_successful_transfer;
+  /* RFC 7314 §4: セカンダリの expire タイマーが切れる時刻。0 なら
+   * last_successful_transfer + expire (従来どおり SOA EXPIRE で数える)。 */
+  _Atomic(time_t) expire_at;
+  _Atomic(zone_x_t *) ext;      /* NULL until the zone needs it: zone_x(), zone_x_need() */
+  _Atomic uint32_t ctr[ZCTR_N];   /* 0.7 S5: queries, the rcode classes, TCP, DO (zone_ctr_inc(), zone_ctr_get()) */
   pthread_mutex_t writer_lock;
   _Atomic(uint32_t) serial;
   _Atomic(uint32_t) refresh;
@@ -578,22 +588,13 @@ struct zone_db_entry_s {
   _Atomic(int) active_axfr;
   _Atomic int snapshot_refs;
   _Atomic uint32_t fixed_charged; /* 0.7 (B1): what the entry itself costs (zone_entry_fixed_now()), counted in the zone memory totals with the first version that is resident (zone_publish_ex()) and given back when the entry is freed, or, evicted, moved to the retired total with the version (the writer's: the cache manager reads it) */
-  _Atomic uint32_t ctr[ZCTR_N];   /* 0.7 S5: queries, the rcode classes, TCP, DO (zone_ctr_inc(), zone_ctr_get()) */
   _Atomic(time_t) next_check;
   size_t evicted_bytes;           /* D1a step 5: the bytes of the version served that were moved to the retired total when the zone was evicted (0: not evicted) */
   ixfr_history_t ixfr_history;
-  /* source == ZONE_SRC_DB のゾーンの設定 (それ以外は NULL)。読むのは zone_entry_config() だけ。
-   * 差し替えは新しい物を公開してから、古い物を zone_retire_object() で積む */
-  _Atomic(const zone_config_t *) dbcfg;
-  _Atomic(time_t) last_successful_transfer;
-  /* RFC 7314 §4: セカンダリの expire タイマーが切れる時刻。0 なら
-   * last_successful_transfer + expire (従来どおり SOA EXPIRE で数える)。 */
-  _Atomic(time_t) expire_at;
   /* エントリごとに一意 (アドレスの再利用と区別する)。グルーの作り直しの判定に使う */
   uint64_t id;
   /* 最後に公開したときの全体の公開カウンタ */
   _Atomic uint64_t publish_order;
-  _Atomic(zone_x_t *) ext;      /* NULL until the zone needs it: zone_x(), zone_x_need() */
 };
 /* 制御チャネルで送る統計 (dns_wire.h、karictl も読む) も同じ長さで view 名を持つ */
 _Static_assert(sizeof(((zone_observatory_snapshot_t *)0)->view_name) == KARIDNS_VIEW_NAME_MAX,
