@@ -251,8 +251,22 @@ static void acl_hot_cold(char **acl, int n, const struct sockaddr_storage *ss) {
     (void)client_ip_note(&o);
     const bool cold = check_acl_bin(ip, parsed, n);
     const bool legacy = check_acl(ip, acl, n);
+    /* the oracle, independent of ip_text_parse(): the text through inet_pton() as the code did before audit L19, then the first match */
+    uint8_t a[16];
+    int fam = 0;
+    if (inet_pton(AF_INET, ip, a) == 1) fam = AF_INET;
+    else if (inet_pton(AF_INET6, ip, a) == 1) fam = AF_INET6;
+    bool oracle = false;
+    for (int i = 0; fam && parsed && i < n; i++) {
+        if (!parsed[i].cidr.valid) continue;
+        if (cidr_entry_match(&parsed[i].cidr, fam, a)) {
+            oracle = !parsed[i].is_deny;
+            break;
+        }
+    }
     free(parsed);
-    TEST_ASSERT(hot == cold && cold == legacy, "check_acl_bin hot %d cold %d check_acl %d for %s", hot, cold, legacy, ip);
+    TEST_ASSERT(hot == oracle && cold == oracle && legacy == oracle, "check_acl_bin hot %d cold %d check_acl %d, inet_pton oracle %d for %s", hot, cold,
+                legacy, oracle, ip);
 }
 
 static void test_acl_hot_cold(void) {

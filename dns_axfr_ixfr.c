@@ -455,18 +455,12 @@ static void xfr_log_c(int level, const char *client_ip, int client_port, const c
 
 /* the client of a connection as text; the port (0: not an IP address) */
 static int xfr_client_text(const struct sockaddr_storage *a, char *ip, size_t n) {
-  ip[0] = '\0';
-  if (!a) return 0;
-  if (n < IP_TEXT_SIZE) return 0;
-  if (a->ss_family == AF_INET) {
-    (void)client_ip_text(a, ip);                 /* (no sprintf: dns_cidr.h) */
-    return ntohs(((const struct sockaddr_in *)a)->sin_port);
-  }
-  if (a->ss_family == AF_INET6) {
-    (void)client_ip_text(a, ip);
-    return ntohs(((const struct sockaddr_in6 *)a)->sin6_port);
-  }
-  return 0;
+  if (n) ip[0] = '\0';
+  if (!a || (a->ss_family != AF_INET && a->ss_family != AF_INET6)) return 0;
+  char t[IP_TEXT_SIZE];
+  (void)client_ip_text(a, t);                    /* (no sprintf: dns_cidr.h) */
+  if (n) snprintf(ip, n, "%s", t);
+  return a->ss_family == AF_INET ? ntohs(((const struct sockaddr_in *)a)->sin_port) : ntohs(((const struct sockaddr_in6 *)a)->sin6_port);
 }
 
 void xfr_log_denied(const char *client_ip, int client_port, const char *zone, uint16_t qclass, uint16_t qtype, int why, uint32_t limit) {

@@ -51,8 +51,11 @@ bool cidr_entry_match_sockaddr(const cidr_entry_t *net, const struct sockaddr_st
 /* Match client IP string (e.g. "192.0.2.1", "2001:db8::1") against parsed CIDR (ip_text_parse()) */
 bool cidr_entry_match_str(const cidr_entry_t *net, const char *addr_str);
 
-/* The text of an address, the size of INET6_ADDRSTRLEN */
+/* The text of an address: the longest is "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255" and its NUL.  Buffers of INET6_ADDRSTRLEN octets (46 on
+ * FreeBSD, glibc and macOS, 65 on Windows) are written with ip_text() too, so they must hold it. */
 #define IP_TEXT_SIZE 46
+_Static_assert(IP_TEXT_SIZE == sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"), "IP_TEXT_SIZE holds the longest address text");
+_Static_assert(INET6_ADDRSTRLEN >= IP_TEXT_SIZE, "an INET6_ADDRSTRLEN buffer holds an ip_text() text");
 
 /* inet_ntop(af, addr, dst, IP_TEXT_SIZE) byte for byte (RFC 5952 compression, the IPv4-compatible and IPv4-mapped forms, lowercase), without
  * sprintf: the length; "" and 0 for a family other than AF_INET / AF_INET6.  No allocation. */

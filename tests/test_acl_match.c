@@ -561,6 +561,44 @@ static void test_text_paths_agree(void) {
     }
 }
 
+/* audit L19: aml_allows_ip() with no address (NULL, or a text that is no address): the `any`-first shortcut and the walk must agree with a
+ * subject that has no address (only `any` and key elements can match) */
+static void test_no_address_text(void) {
+    printf("[TEST] audit L19: aml_allows_ip() without an address
+");
+    static const char *const lists[] = { "any;", "!any;", "none;", "none; any;", "192.0.2.0/24; any;", "!192.0.2.0/24; any;", "key k1;",
+                                         "!key k1; any;", "{ any; };", "!{ any; }; any;", "localhost; any;" };
+    static const char *const texts[] = { NULL, "", "not-an-address", "192.0.2.1x", "::g" };
+    static const char *const keys[] = { NULL, "k1" };
+    for (size_t li = 0; li < sizeof(lists) / sizeof(lists[0]); li++) {
+        char txt[1024];
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "options { allow-query { %s }; };", lists[li]);
+        if (!parse_cfg(txt, &cfg)) {
+            CHECK(!"the list parses");
+            continue;
+        }
+        const aml_t *l = config_acl_for(&cfg, NULL, NULL, AML_ACL_QUERY);
+        CHECK(l != NULL);
+        for (size_t ti = 0; l && ti < sizeof(texts) / sizeof(texts[0]); ti++) {
+            for (size_t ki = 0; ki < sizeof(keys) / sizeof(keys[0]); ki++) {
+                aml_subject_t s = { 0 };
+                s.key = keys[ki];
+                const bool want = aml_match(l, &s) > 0;
+                const bool got = aml_allows_ip(l, texts[ti], keys[ki]);
+                g_checks++;
+                if (got != want) {
+                    g_failed++;
+                    printf("  [FAIL] { %s } text %s key %s: aml_allows_ip %d, no-address subject %d
+", lists[li], texts[ti] ? texts[ti] : "(null)",
+                           keys[ki] ? keys[ki] : "-", got, want);
+                }
+            }
+        }
+        free_server_config_fields(&cfg);
+    }
+}
+
 int main(void) {
     printf("=== BIND address match list tests ===\n");
     test_first_match();
@@ -571,6 +609,7 @@ int main(void) {
     test_inheritance();
     test_flat_and_refs();
     test_text_paths_agree();
+    test_no_address_text();
     printf("[*] %d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) {
         printf("=== BIND address match list tests FAILED ===\n");
