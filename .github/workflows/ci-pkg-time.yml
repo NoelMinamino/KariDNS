@@ -1,0 +1,40 @@
+name: pkg time probe (temporary, branch fix/ci-pkg-time)
+
+on:
+  push:
+    branches:
+      - 'fix/ci-pkg-time'
+
+jobs:
+  probe:
+    name: pkg install timing, script ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [old, new]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: The script of the variant
+        run: |
+          if [ "${{ matrix.variant }}" = old ]; then git show origin/main:.github/scripts/pkg-install.sh > .probe-pkg-install.sh
+          else cp .github/scripts/pkg-install.sh .probe-pkg-install.sh; fi
+      - name: Install the packages of the build job inside FreeBSD VM
+        uses: vmactions/freebsd-vm@v1.4.8
+        with:
+          release: '14.4'
+          run: |
+            date -u; pkg --version
+            pkg -vv | sed -n '/^Repositories:/,$p' | head -30
+            host -t SRV _http._tcp.pkg.freebsd.org 2>&1 | head -5 || true
+            T0=$(date +%s)
+            sh .probe-pkg-install.sh perl5
+            sh .probe-pkg-install.sh sqlite3
+            sh .probe-pkg-install.sh node24 npm-node24 bind-tools curl
+            sh .probe-pkg-install.sh postgresql17-server postgresql17-client
+            echo "pkg-time: variant ${{ matrix.variant }}: all installs took $(( $(date +%s) - T0 )) s"
+            date -u

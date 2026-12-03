@@ -18,7 +18,10 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # a pull request run is cancelled by the next push to the branch; a run of main is NOT: it saves the package and compiler caches at its end (CI_SAVE_CACHE), and
+  # with a merge every few minutes every run of main was cancelled before that, so the caches were never refreshed and each job downloaded all its packages
+  # from the mirror (40 minutes on 2026-12-03, flake row 121 / PR #384).  A newer push waits (only the newest waiting run is kept).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # ---------------------------------------------------------------------------

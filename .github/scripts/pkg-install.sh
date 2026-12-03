@@ -26,10 +26,28 @@ MARK=${PKG_UPDATE_MARK:-/var/tmp/karidns-pkg-updated}
 OVERRIDE="$PKG_REPOS_DIR/zz-karidns-ci-mirror.conf"
 log() { echo "pkg-install.sh: $*"; }
 
+# The pkg of the VM image (2.7.5) is older than the one of the repository (2.9.4): the first pkg install upgrades pkg itself, and the new pkg cannot read the catalogue
+# of the old one ("need to re-create repo ... 'pkg update' required"), so the whole catalogue (and the files database of pkg 2.9) was fetched twice: 5 minutes on a
+# mirror of 100 KB/s.  The new pkg is put in before the first catalogue is fetched (pkg bootstrap -f takes pkg itself from the repository, no catalogue needed).
+bootstrap_pkg() {
+    [ -f "$MARK" ] && return 0
+    [ -f "$MARK.pkg" ] && return 0
+    : > "$MARK.pkg"
+    t0=$(date +%s)
+    if timeout -k 15 "$PKG_TIMEOUT" pkg bootstrap -f -y; then
+        log "pkg is $(pkg --version) now ($(( $(date +%s) - t0 )) s)"
+    else
+        log "pkg bootstrap -f failed after $(( $(date +%s) - t0 )) s; pkg is $(pkg --version), the install will upgrade it as before"
+    fi
+}
+
 # pkg update, three tries
 update_pkg() {
+    bootstrap_pkg
     for try in 1 2 3; do
+        t0=$(date +%s)
         if timeout -k 15 "$PKG_TIMEOUT" pkg update $force; then
+            log "pkg update took $(( $(date +%s) - t0 )) s"
             : > "$MARK"
             return 0
         fi
@@ -102,8 +120,9 @@ fi
 # 2026-11-29), and the new pkg cannot open the old catalogue ("need to re-create repo ... 'pkg update' required", "wrong packagesite").
 export REPO_AUTOUPDATE=NO
 for try in 1 2 3; do
+    t0=$(date +%s)
     if pkg install -y "$@"; then
-        log "installed $* (repositories: $path)"
+        log "installed $* in $(( $(date +%s) - t0 )) s (repositories: $path)"
         exit 0
     fi
     log "pkg install $* failed (try $try of 3)"
