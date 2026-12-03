@@ -595,6 +595,14 @@ struct zone_db_entry_s {
   _Atomic uint64_t publish_order;
   _Atomic(zone_x_t *) ext;      /* NULL until the zone needs it: zone_x(), zone_x_need() */
 };
+/* 0.7 form A profile: the four cache lines of an entry that a query reads (its kind and configuration, rcu, the counters, the expire fields and the
+ * extension), asked for right after the zone lookup so that they come while the request is parsed (20000 zones: they are not in the cache).  A hint
+ * only: no load, no fault.  NULL: nothing. */
+static inline void zone_entry_prefetch(const zone_db_entry_t *e) {
+  if (!e) return;
+  const char *p = (const char *)e;
+  for (size_t off = 0; off < sizeof(*e); off += 64) __builtin_prefetch(p + off);
+}
 /* 制御チャネルで送る統計 (dns_wire.h、karictl も読む) も同じ長さで view 名を持つ */
 _Static_assert(sizeof(((zone_observatory_snapshot_t *)0)->view_name) == KARIDNS_VIEW_NAME_MAX,
                "view name buffers must match KARIDNS_VIEW_NAME_MAX");
