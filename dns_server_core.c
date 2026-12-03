@@ -691,13 +691,17 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr,
 size_t resolve_ip_port_to_sockaddr(const char *ip, int port,
                                    struct sockaddr_storage *out) {
   memset(out, 0, sizeof(*out));
-  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)out)->sin_addr) == 1) {
+  uint8_t a[16];
+  const int fam = ip_text_parse(ip, a);           /* (inet_pton() AF_INET, then AF_INET6; the client's text on the query path without it: dns_cidr.h) */
+  if (fam == AF_INET) {
     out->ss_family = AF_INET;
+    memcpy(&((struct sockaddr_in *)out)->sin_addr, a, 4);
     ((struct sockaddr_in *)out)->sin_port = htons(port > 0 ? port : 53);
     return sizeof(struct sockaddr_in);
   }
-  if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)out)->sin6_addr) == 1) {
+  if (fam == AF_INET6) {
     out->ss_family = AF_INET6;
+    memcpy(&((struct sockaddr_in6 *)out)->sin6_addr, a, 16);
     ((struct sockaddr_in6 *)out)->sin6_port = htons(port > 0 ? port : 53);
     return sizeof(struct sockaddr_in6);
   }
@@ -1674,11 +1678,11 @@ void *query_logger_thread_func(void *arg) {
                     int client_port = 0;
                     if (ev->client_addr.ss_family == AF_INET) {
                         struct sockaddr_in *sin = (struct sockaddr_in *)&ev->client_addr;
-                        inet_ntop(AF_INET, &sin->sin_addr, client_ip, sizeof(client_ip));
+                        ip_text(AF_INET, &sin->sin_addr, client_ip);
                         client_port = ntohs(sin->sin_port);
                     } else if (ev->client_addr.ss_family == AF_INET6) {
                         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ev->client_addr;
-                        inet_ntop(AF_INET6, &sin6->sin6_addr, client_ip, sizeof(client_ip));
+                        ip_text(AF_INET6, &sin6->sin6_addr, client_ip);
                         client_port = ntohs(sin6->sin6_port);
                     }
 
@@ -2876,25 +2880,6 @@ bool init_async_io_pool(void) {
   return true;
 }
 
-void fast_ipv4_to_str(uint32_t ip_be, char *dst) {
-  uint8_t *p = (uint8_t *)&ip_be;
-  for (int i = 0; i < 4; i++) {
-    uint8_t v = p[i];
-    if (v >= 100) {
-      *dst++ = '0' + (v / 100);
-      v %= 100;
-      *dst++ = '0' + (v / 10);
-      *dst++ = '0' + (v % 10);
-    } else if (v >= 10) {
-      *dst++ = '0' + (v / 10);
-      *dst++ = '0' + (v % 10);
-    } else {
-      *dst++ = '0' + v;
-    }
-    if (i < 3) *dst++ = '.';
-  }
-  *dst = '\0';
-}
 
 /* セカンダリゾーンがマスターから転送を受ける TCP 接続の値。ゾーン指定
  * (zone-tcp-mss / zone-tcp-window / zone-tcp-sndbuf) があればそれを、なければ
@@ -3420,16 +3405,12 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               return;
             }
 
-            char client_ip[INET6_ADDRSTRLEN] = "";
+            char client_ip[IP_TEXT_SIZE];
             rcu_reader_enter(ctx);
             zone_db_snapshot_t *snap = acquire_zone_snapshot();
-            if (__builtin_expect(client_addr->ss_family == AF_INET, 1)) {
-              fast_ipv4_to_str(client_addr->sin.sin_addr.s_addr, client_ip);
-            } else if (client_addr->ss_family == AF_INET6) {
-              inet_ntop(AF_INET6,
-                        &client_addr->sin6.sin6_addr,
-                        client_ip, INET6_ADDRSTRLEN);
-            }
+            /* audit L19: the text without sprintf (libc inet_ntop6() was a sixth of a worker for IPv6 clients), and the thread remembers it, so
+             * the view, ACL, cookie and server lookups below get the address back without inet_pton() (dns_cidr.h ip_text_parse()) */
+            (void)client_ip_text(client_addr, client_ip);
 
             // --- 高速ワンパス走査 ---
             /* B3 phase 3: only the first octet is cleared (the initialiser wrote all 1025 per query): parse_query_question_fast() ends
@@ -4466,13 +4447,7 @@ worker_startup_success:;
             ctx_tcp->server_len = slen;
             ctx_tcp->has_server_addr = true;
           }
-          if (client_addr.ss_family == AF_INET)
-            inet_ntop(AF_INET, &((struct sockaddr_in *)&client_addr)->sin_addr,
-                      ctx_tcp->client_ip, INET6_ADDRSTRLEN);
-          else if (client_addr.ss_family == AF_INET6)
-            inet_ntop(AF_INET6,
-                      &((struct sockaddr_in6 *)&client_addr)->sin6_addr,
-                      ctx_tcp->client_ip, INET6_ADDRSTRLEN);
+          (void)client_ip_text(&client_addr, ctx_tcp->client_ip);   /* (no sprintf: dns_cidr.h) */
           struct kevent ev_client;
           EV_SET(&ev_client, client_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0,
                  ctx_tcp);
@@ -4602,6 +4577,7 @@ process_tcp_client: ;
            * check of the TSIG against that view's key ring when it was made, so the transfer below does not verify the MAC twice */
           tsig_request_t xfr_tsig;
           bool xfr_tsig_done;
+          (void)client_ip_note(&ctx_tcp->client_addr);
           view_snapshot_t *xfr_view = select_view_req(snap, cfg, ctx_tcp->client_ip, msg, msg_len, &xfr_tsig, &xfr_tsig_done);
           const zone_config_t *zcfg = xfr_view
               ? find_zone_config_in_view(cfg, xfr_view->name, qname)
@@ -4902,6 +4878,7 @@ process_tcp_client: ;
             query_route_t route;
             tsig_request_t route_tsig;   /* as in the UDP path above */
             bool route_tsig_done;
+            (void)client_ip_note(&ctx_tcp->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
             route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, msg, msg_len, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
             zref_t pel;

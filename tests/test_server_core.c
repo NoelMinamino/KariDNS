@@ -80,35 +80,9 @@ bool check_unix_socket_path(const char *path, const char *what);
 bool validate_program_zone_users(server_config_t *cfg);
 bool preflight_listen_ports(server_config_t *cfg);
 
-// ----------------------------------------------------------------------------
-// 1. fast_ipv4_to_str Test
-// ----------------------------------------------------------------------------
-static void test_fast_ipv4_to_str(void) {
-    printf("[TEST] Server Core: fast_ipv4_to_str conversion...\n");
-    const char *test_ips[] = {
-        "0.0.0.0",
-        "127.0.0.1",
-        "10.0.0.1",
-        "192.168.1.254",
-        "255.255.255.255",
-        "192.0.2.4",
-        "198.51.100.99",
-        "198.51.100.8",
-        "203.0.113.1",
-        "100.64.0.1"
-    };
-    size_t count = sizeof(test_ips) / sizeof(test_ips[0]);
-
-    for (size_t i = 0; i < count; i++) {
-        struct in_addr addr;
-        int res = inet_pton(AF_INET, test_ips[i], &addr);
-        assert(res == 1);
-
-        char out[INET_ADDRSTRLEN];
-        fast_ipv4_to_str(addr.s_addr, out);
-        assert(strcmp(out, test_ips[i]) == 0);
-    }
-    printf("  -> fast_ipv4_to_str passed for %zu IPs.\n", count);
+/* the IPv4 text of a network-order address (ip_text(), dns_cidr.h; the server's fast_ipv4_to_str() before audit L19) */
+static void fast_ipv4_to_str(uint32_t ip_be, char *dst) {
+    ip_text(AF_INET, &ip_be, dst);
 }
 
 // ----------------------------------------------------------------------------
@@ -7126,17 +7100,6 @@ static void test_tcp_client_high_water_atomic_cas_race(void) {
     printf("  -> TCP watermark CAS passed.\n");
 }
 
-static void test_fast_ipv4_to_str_boundary_addresses(void) {
-    printf("[TEST] Server Core: fast_ipv4_to_str boundary IP addresses...\n");
-    char buf[INET_ADDRSTRLEN];
-    fast_ipv4_to_str(0x00000000, buf);
-    assert(strcmp(buf, "0.0.0.0") == 0);
-    fast_ipv4_to_str(0xFFFFFFFF, buf);
-    assert(strcmp(buf, "255.255.255.255") == 0);
-    fast_ipv4_to_str(htonl(0x7F000001), buf);
-    assert(strcmp(buf, "127.0.0.1") == 0);
-    printf("  -> fast_ipv4_to_str boundaries passed.\n");
-}
 
 static void test_escape_qname_for_log_embedded_nulls_and_newlines(void) {
     printf("[TEST] Server Core: escape_qname_for_log special control characters...\n");
@@ -9979,7 +9942,6 @@ int main(void) {
     }
 
     test_crypto_prewarm_survives_capability_mode();
-    test_fast_ipv4_to_str();
     test_escape_qname_for_log();
     test_resolve_ip_port_to_sockaddr();
     test_tcp_client_tracking();
@@ -10054,7 +10016,6 @@ int main(void) {
     test_control_socket_partial_writes();
     test_tcp_client_tracking_overflow_underflow();
     test_tcp_client_high_water_atomic_cas_race();
-    test_fast_ipv4_to_str_boundary_addresses();
     test_escape_qname_for_log_embedded_nulls_and_newlines();
     test_escape_qname_for_log_buffer_exact_size();
     test_resolve_ip_port_to_sockaddr_ipv6_scope();

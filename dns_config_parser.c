@@ -1668,7 +1668,11 @@ bool match_cidr(const char *client_ip_str, const char *cidr_str) {
   }
   struct in_addr client_addr_v4, net_addr_v4;
   struct in6_addr client_addr_v6, net_addr_v6;
-  if (inet_pton(AF_INET, client_ip_str, &client_addr_v4) == 1 &&
+  uint8_t ca[16];
+  const int cfam = ip_text_parse(client_ip_str, ca);   /* (the client's text without inet_pton on the query path: dns_cidr.h) */
+  if (cfam == AF_INET) memcpy(&client_addr_v4, ca, 4);
+  if (cfam == AF_INET6) memcpy(&client_addr_v6, ca, 16);
+  if (cfam == AF_INET &&
       inet_pton(AF_INET, cidr_copy, &net_addr_v4) == 1) {
     if (prefix == -1)
       prefix = 32;
@@ -1677,7 +1681,7 @@ bool match_cidr(const char *client_ip_str, const char *cidr_str) {
     uint32_t mask = prefix == 0 ? 0 : (~0U) << (32 - prefix);
     mask = htonl(mask);
     return (client_addr_v4.s_addr & mask) == (net_addr_v4.s_addr & mask);
-  } else if (inet_pton(AF_INET6, client_ip_str, &client_addr_v6) == 1 &&
+  } else if (cfam == AF_INET6 &&
              inet_pton(AF_INET6, cidr_copy, &net_addr_v6) == 1) {
     if (prefix == -1)
       prefix = 128;
@@ -4768,9 +4772,8 @@ const server_stmt_t *config_server_find(const server_config_t *cfg, const char *
 const server_stmt_t *config_server_find_ip(const server_config_t *cfg, const char *view_name, const char *ip) {
   uint8_t a[16];
   if (!ip) return NULL;
-  if (inet_pton(AF_INET, ip, a) == 1) return config_server_find(cfg, view_name, AF_INET, a);
-  if (inet_pton(AF_INET6, ip, a) == 1) return config_server_find(cfg, view_name, AF_INET6, a);
-  return NULL;
+  const int fam = ip_text_parse(ip, a);           /* (the client's text on the query path: no inet_pton, dns_cidr.h) */
+  return fam ? config_server_find(cfg, view_name, fam, a) : NULL;
 }
 
 const server_stmt_t *config_server_find_sa(const server_config_t *cfg, const char *view_name, const struct sockaddr *sa) {

@@ -27,16 +27,9 @@ void init_server_cookie_secret(void) {
 /* The client address as the octets RFC 9018 §4.4 hashes (4 or 16); 0 = not an IP literal (logged).  Parsed once per cookie operation, not once per
  * secret that is tried. */
 static size_t cookie_client_addr(const char *client_ip, uint8_t out[16]) {
-    struct in_addr a4;
-    struct in6_addr a6;
-    if (client_ip && inet_pton(AF_INET, client_ip, &a4) == 1) {
-        memcpy(out, &a4, 4);
-        return 4;
-    }
-    if (client_ip && inet_pton(AF_INET6, client_ip, &a6) == 1) {
-        memcpy(out, &a6, 16);
-        return 16;
-    }
+    const int fam = ip_text_parse(client_ip, out);   /* (the client's text: no inet_pton on the query path, dns_cidr.h) */
+    if (fam == AF_INET) return 4;
+    if (fam == AF_INET6) return 16;
     syslog(LOG_WARNING, "[Cookie] client_ip could not be parsed as IPv4/IPv6; refusing to bind cookie to address");
     return 0;
 }
@@ -338,7 +331,7 @@ static bool ecs_cidr_step(const char *cidr_text, const cidr_entry_t *parsed, int
         /* 解析できなかった定義は文字列で照合する。範囲が分からないので、
          * この定義が判定に関わる場合は FAMILY の全ビットを SCOPE にする。 */
         char ip_buf[INET6_ADDRSTRLEN];
-        if (inet_ntop(af, addr, ip_buf, sizeof(ip_buf)) && match_cidr(ip_buf, cidr_text)) {
+        if (ip_text(af, addr, ip_buf) > 0 && match_cidr(ip_buf, cidr_text)) {
             *scope = family_bits;
             return true;
         }
@@ -420,19 +413,9 @@ const char *resolve_bind_location_tag(const zone_image_t *zone, const server_con
         if (!tags || tag_count == 0) return NULL;
     }
 
-    struct in_addr addr4;
-    struct in6_addr addr6;
-    int af = 0;
-    const uint8_t *addr_bytes = NULL;
-    if (inet_pton(AF_INET, client_ip, &addr4) == 1) {
-        af = AF_INET;
-        addr_bytes = (const uint8_t *)&addr4.s_addr;
-    } else if (inet_pton(AF_INET6, client_ip, &addr6) == 1) {
-        af = AF_INET6;
-        addr_bytes = (const uint8_t *)&addr6.s6_addr;
-    } else {
-        return NULL;
-    }
+    uint8_t addr_bytes[16];
+    const int af = ip_text_parse(client_ip, addr_bytes);
+    if (af == 0) return NULL;
 
     if (zit.left > 0) {
         zone_image_tag_t zt;
@@ -502,9 +485,9 @@ void tinydns_resolve_client_location(const zone_image_t *zone, const char *clien
     const tinydns_location_entry_t *locations = zone_image_locations(zone, &location_count);
     if (location_count == 0 || !client_ip) return;
 
-    struct in_addr addr;
-    if (inet_pton(AF_INET, client_ip, &addr) != 1) return; /* IPv6は非対応(仕様通り) */
-    uint32_t ip = ntohl(addr.s_addr);
+    uint8_t a[16];
+    if (ip_text_parse(client_ip, a) != AF_INET) return; /* IPv6は非対応(仕様通り) */
+    uint32_t ip = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
 
     /* 最長一致 (同じ長さなら先に定義された方)。prefix[] は読込時にマスク済み。 */
     int best = -1;
