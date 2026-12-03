@@ -6248,6 +6248,16 @@ static size_t fq_pick_fg(const freq_t *fq, size_t n, int64_t now, int64_t aging)
  * DB_IN_MAX * FGP_HALF / (FGP_HALF + P)) (0.7 plan A; before, FETCH_BATCH_MAX for a second after any request of a query or the warm-up): a query waits behind a smaller read the more of
  * them wait (the 8-CPU Xeon test server: without the shrink the queries' p99 under the fill was 45-50 ms instead of 7-9 ms, 20k zones of 150 records).  A value older than KDB_FGP_STALE_MS counts as 0. */
 static size_t fq_bg_limit(size_t workers) { return workers <= 1 ? 1 : workers - 1; }
+/* The fill's workers while queries wait (0.7, L7): with loader-threads 2 or more and a foreground pressure the Backend sent within KDB_FGP_STALE_MS (tag 9: queries it holds or has in flight),
+ * one worker reads the fill instead of loader-threads - 1.  On a host whose page cache does not hold the database the reads of the fill and of the queries go to the same disk: a 6-vCPU VM, 1M
+ * zones of SQLite3 beside a 6.5 GB wired hog, loader-threads 4: each of the four workers spent 68 % of its time in pread() at the start of the fill (about 1,700 disk reads a second in all, the
+ * disk's limit), and 322 to 2,401 queries of the first seconds were answered after 1 s (fetch.query.rtt up to 1.2 s), although one worker reads only the queries.  The fill goes on with one
+ * worker (its batch shrinks with the pressure, fq_bg_cap(), as with loader-threads 1), so it still ends; with no pressure it has its workers back within KDB_FGP_STALE_MS. */
+static size_t fq_bg_limit_now(const struct lio *io, int64_t tnow) {
+    const size_t lim = fq_bg_limit(io->fq_allowed);
+    if (lim <= 1 || io->fq_fgp == 0 || io->fq_fgp_at == 0 || tnow - io->fq_fgp_at >= KDB_FGP_STALE_MS) return lim;
+    return 1;
+}
 /* the most requests of queries (or the warm-up, lookups) that one batch takes, with nfg of them queued: FETCH_BATCH_MAX, or FETCH_QUEUED_BATCH_MAX while more than that queue */
 static size_t fq_fg_cap_n(size_t nfg) { return nfg > FETCH_BATCH_MAX ? FETCH_QUEUED_BATCH_MAX : FETCH_BATCH_MAX; }
 static size_t fq_fg_cap(const struct lio *io) {          /* (fq_lock held) */
@@ -6285,9 +6295,9 @@ static size_t fq_drop_stale(struct lio *io, int64_t now) {
     return n0 - j;
 }
 /* may a worker take a request now: one of a query (or the warm-up, a lookup), or one of the fill while fewer than fq_bg_limit() workers read the fill (fq_lock held) */
-static bool fq_takeable(const struct lio *io) {
+static bool fq_takeable(const struct lio *io, int64_t tnow) {
     if (io->nfq == 0) return false;
-    if (io->fq_bg_active < fq_bg_limit(io->fq_allowed)) return true;
+    if (io->fq_bg_active < fq_bg_limit_now(io, tnow)) return true;
     for (size_t i = 0; i < io->nfq; i++)
         if (io->fq[i].prio < KDB_FETCH_PRIO_BACKGROUND) return true;
     return false;
@@ -6351,9 +6361,17 @@ static void *fetch_worker(void *arg) {
     struct fbatch *fb = calloc(1, sizeof(*fb));            /* (NULL: no batches, every request is read alone) */
     for (;;) {
         pthread_mutex_lock(&io->fq_lock);
-        while (!atomic_load(&io->wstop) && !(a->idx < io->fq_allowed && (fq_drop_stale(io, now_ms()), fq_takeable(io)))) {      /* (review #279, 2: a request of the fill the Backend gave up is not read) */
+        while (!atomic_load(&io->wstop) && !(a->idx < io->fq_allowed && (fq_drop_stale(io, now_ms()), fq_takeable(io, now_ms())))) {      /* (review #279, 2: a request of the fill the Backend gave up is not read) */
             io->fq_idle++;
-            pthread_cond_wait(&io->fq_cond, &io->fq_lock);
+            if (io->nfq > 0) {                                    /* (requests of the fill wait while queries keep the fill to one worker: the pressure ends without a wake-up, KDB_FGP_STALE_MS) */
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 100L * 1000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                (void)pthread_cond_timedwait(&io->fq_cond, &io->fq_lock, &ts);
+            } else {
+                pthread_cond_wait(&io->fq_cond, &io->fq_lock);
+            }
             io->fq_idle--;
         }
         if (atomic_load(&io->wstop)) {
@@ -6361,7 +6379,7 @@ static void *fetch_worker(void *arg) {
             break;
         }
         const int64_t tnow = now_ms();
-        const bool fill_ok = io->fq_bg_active < fq_bg_limit(io->fq_allowed);
+        const bool fill_ok = io->fq_bg_active < fq_bg_limit_now(io, tnow);
         const size_t best = fill_ok ? fq_pick(io->fq, io->nfq, tnow, g_fq_aging_ms) : fq_pick_fg(io->fq, io->nfq, tnow, g_fq_aging_ms);
         freq_t r = io->fq[best];                                  /* (fq_takeable(): there is one) */
         const size_t queued = io->nfq;

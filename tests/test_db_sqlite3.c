@@ -5349,14 +5349,34 @@ static void test_fetch_pick(void) {
             io2->fq_allowed = 2;
             io2->nfq = 1;
             io2->fq[0] = q[0];                                     /* (the fill only) */
-            CHECK(fq_takeable(io2));
+            CHECK(fq_takeable(io2, 0));
             io2->fq_bg_active = 1;
-            CHECK(!fq_takeable(io2));                              /* (the one worker of the fill is busy: the other waits for a query) */
+            CHECK(!fq_takeable(io2, 0));                              /* (the one worker of the fill is busy: the other waits for a query) */
             io2->fq[1] = q[2];
             io2->nfq = 2;
-            CHECK(fq_takeable(io2));
+            CHECK(fq_takeable(io2, 0));
             io2->nfq = 0;
-            CHECK(!fq_takeable(io2));
+            CHECK(!fq_takeable(io2, 0));
+            /* (L7) with loader-threads 2 or more the fill has one worker while queries wait (a fresh tag 9 > 0), its loader-threads - 1 again when the pressure is stale or 0 */
+            io2->fq_allowed = 4;
+            io2->nfq = 1;
+            io2->fq[0] = q[0];
+            io2->fq_bg_active = 1;
+            CHECK(fq_bg_limit_now(io2, 5000) == 3 && fq_takeable(io2, 5000));            /* (no pressure ever came) */
+            io2->fq_fgp = 3;
+            io2->fq_fgp_at = 5000;
+            CHECK(fq_bg_limit_now(io2, 5000) == 1 && !fq_takeable(io2, 5000));           /* (queries wait: the one worker of the fill is busy) */
+            CHECK(fq_bg_limit_now(io2, 5000 + KDB_FGP_STALE_MS - 1) == 1);
+            CHECK(fq_bg_limit_now(io2, 5000 + KDB_FGP_STALE_MS) == 3 && fq_takeable(io2, 5000 + KDB_FGP_STALE_MS));   /* (stale: the workers come back) */
+            io2->fq_fgp = 0;
+            CHECK(fq_bg_limit_now(io2, 5000) == 3);                                       /* (a pressure of 0: none) */
+            io2->fq_fgp = 3;
+            io2->fq_allowed = 1;
+            CHECK(fq_bg_limit_now(io2, 5000) == 1);                                       /* (loader-threads 1: as before, the batch shrinks instead, fq_bg_cap()) */
+            io2->fq_allowed = 2;
+            io2->fq_fgp = 0;
+            io2->fq_fgp_at = 0;
+            io2->fq_bg_active = 0;
             /* (review #279, 2) the requests of the fill that waited FQ_BG_STALE_MS are dropped (the Backend gave them up); the queries' and the younger ones of the fill stay, in order */
             for (int i = 0; i < 6; i++) {
                 io2->fq[i] = q[0];
