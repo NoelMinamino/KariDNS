@@ -76,6 +76,8 @@ How the engine matches answers: every thread owns its channels and, per channel,
 
 The run time in the report is the time from the first send to the last send or last answer, so the seconds spent waiting for the timeout of lost queries do not lower the rate.
 
+**CPU use of an open loop run.** With `-Q` a worker that has nothing to send yet waits for the next send slot in its receive call (`ppoll()` on Linux and FreeBSD, so an answer wakes it at once), when the next send slot is 50 microseconds or more away (a rate of up to 20 kqps per thread, 60 kqps with the default 3 threads); a nearer slot is spun for, as before, because a wait that short wakes late under load and the queries that pile up are sent as one burst. The rate asked for is kept (the queries earned while the thread waits go out at the next wake-up) and the latency of the answers is not changed. Before this a slot shorter than 200 microseconds (above about 5 kqps per thread) was waited for by spinning, which used a whole CPU per thread even at 50 kqps. On macOS and Windows the wait is `poll()` in milliseconds and only a wait of 200 microseconds or more is taken, as before: there a run above that rate still uses the CPUs it is given. On a host that also runs the server, give the sender its own CPUs (`cpuset`, `taskset`, `--no-pin` with them) or lower `-T`. The kernel-bypass paths (`--io=xdp|netmap`) poll for their rings as before.
+
 ## I/O PATHS
 
 One small interface (send a batch of datagrams on a channel, receive a batch) sits between the engine and the network; `--io` chooses the path:
