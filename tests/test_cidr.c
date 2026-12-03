@@ -122,6 +122,175 @@ static void test_ecs_family_mapping(void) {
         "ECS family 1 -> AF_INET mismatch");
 }
 
+/* ---- audit L19: ip_text() is inet_ntop() byte for byte; ip_text_parse() is inet_pton(AF_INET) then inet_pton(AF_INET6) ---- */
+static uint64_t g_rng = 0x9e3779b97f4a7c15ull;
+static uint64_t rng_next(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 7;
+    g_rng ^= g_rng << 17;
+    return g_rng;
+}
+
+static int g_text_mismatch = 0;
+/* one address: ip_text() against inet_ntop(), and the text back through inet_pton() and ip_text_parse() (cold, then from the thread's
+ * client after client_ip_text() of a sockaddr) */
+static void ip_text_check(int af, const uint8_t *a) {
+    char mine[IP_TEXT_SIZE], ref[INET6_ADDRSTRLEN];
+    const size_t n = ip_text(af, a, mine);
+    const char *r = inet_ntop(af, a, ref, sizeof(ref));
+    const size_t alen = af == AF_INET ? 4 : 16;
+    bool ok = r && strcmp(mine, ref) == 0 && n == strlen(ref);
+    uint8_t back[16], hot[16];
+    int fam_cold = ip_text_parse(mine, back);                      /* (the thread's client is another address here: inet_pton) */
+    ok = ok && fam_cold == af && memcmp(back, a, alen) == 0;
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (sa_family_t)af;
+    if (af == AF_INET) memcpy(&((struct sockaddr_in *)&ss)->sin_addr, a, 4);
+    else memcpy(&((struct sockaddr_in6 *)&ss)->sin6_addr, a, 16);
+    char viaclient[IP_TEXT_SIZE];
+    ok = ok && client_ip_text(&ss, viaclient) == n && strcmp(viaclient, mine) == 0;
+    int fam_hot = ip_text_parse(mine, hot);                        /* (from the thread's client) */
+    ok = ok && fam_hot == fam_cold && memcmp(hot, back, alen) == 0;
+    /* the other family's client must not answer for this text: prime with a different address and parse again */
+    uint8_t other[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77 };
+    struct sockaddr_in6 s6;
+    memset(&s6, 0, sizeof(s6));
+    s6.sin6_family = AF_INET6;
+    memcpy(&s6.sin6_addr, other, 16);
+    ok = ok && client_ip_note(&s6);
+    if (!(af == AF_INET6 && memcmp(a, other, 16) == 0)) {
+        int fam_again = ip_text_parse(mine, hot);
+        ok = ok && fam_again == af && memcmp(hot, a, alen) == 0;
+    }
+    if (!ok && g_text_mismatch++ < 10) {
+        char hex[40];
+        for (size_t i = 0; i < alen; i++) snprintf(hex + 2 * i, 3, "%02x", a[i]);
+        fprintf(stderr, "[FAIL] ip_text af=%d %s: mine '%s' inet_ntop '%s' cold=%d hot=%d\n", af, hex, mine, r ? r : "(null)", fam_cold, fam_hot);
+    }
+    TEST_ASSERT(ok, "ip_text / ip_text_parse agree with inet_ntop / inet_pton");
+}
+
+static void test_ip_text(void) {
+    printf("[*] ip_text() against inet_ntop(): edge cases and 1,000,000 random addresses of each family\n");
+    static const char *const v6[] = {
+        "::", "::1", "::2", "1::", "1::1", "::ffff:0:0", "::ffff:192.0.2.1", "::ffff:0.0.0.0", "::192.0.2.1", "::0.0.0.2", "::0.1.0.0",
+        "::1:0:0", "::ffff:1:0", "0:0:0:0:0:fffe:c000:201", "::1:ffff:c000:201", "64:ff9b::192.0.2.1", "fe80::1", "fe80::1:2:3:4",
+        "2001:db8::", "2001:db8::1", "2001:db8:0:1::1", "2001:db8:0:0:1::1", "2001:db8::1:0:0:1", "2001:db8:0:0:1:0:0:1",
+        "2001:0:0:1::1", "1:0:0:2::3", "1:0:2:0:0:3:0:4", "1:0:0:2:0:0:3:4", "0:1:0:0:0:0:0:0", "0:0:1:0:0:0:0:0", "1:0:1:0:1:0:1:0",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "a:b:c:d:e:f:1:2", "abcd:ef01:2345:6789:abcd:ef01:2345:6789", "1:22:333:4444:0:1:0:1",
+        "::ffff:ffff:ffff", "0:0:0:0:0:0:ffff:1", "1::ffff:192.0.2.1", "::fffe:192.0.2.1", "0:0:0:0:1:ffff:c000:201",
+    };
+    for (size_t i = 0; i < sizeof(v6) / sizeof(v6[0]); i++) {
+        uint8_t a[16];
+        TEST_ASSERT(inet_pton(AF_INET6, v6[i], a) == 1, "corpus address %s parses", v6[i]);
+        ip_text_check(AF_INET6, a);
+    }
+    static const char *const v4[] = { "0.0.0.0", "255.255.255.255", "127.0.0.1", "10.0.0.1", "192.0.2.4", "198.51.100.99", "203.0.113.1",
+                                      "1.2.3.4", "9.10.99.100", "100.64.0.1", "0.0.0.255", "255.0.0.0" };
+    for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) {
+        uint8_t a[4];
+        TEST_ASSERT(inet_pton(AF_INET, v4[i], a) == 1, "corpus address %s parses", v4[i]);
+        ip_text_check(AF_INET, a);
+    }
+    /* every pattern of zero groups (2^8) with random non-zero groups, and the two embedded-IPv4 prefixes with random tails */
+    for (unsigned mask = 0; mask < 256; mask++) {
+        for (int rep = 0; rep < 8; rep++) {
+            uint8_t a[16];
+            for (int w = 0; w < 8; w++) {
+                unsigned v = (mask >> w) & 1 ? 0 : (unsigned)(rng_next() % 0xffff) + 1;
+                a[2 * w] = (uint8_t)(v >> 8);
+                a[2 * w + 1] = (uint8_t)v;
+            }
+            ip_text_check(AF_INET6, a);
+        }
+    }
+    for (int i = 0; i < 1000000; i++) {
+        uint8_t a[16];
+        const uint64_t r = rng_next();
+        for (int w = 0; w < 8; w++) {
+            const unsigned kind = (unsigned)(rng_next() & 7);   /* zero half the time; else 1 to 4 hex digits */
+            unsigned v = kind < 4 ? 0 : (unsigned)(rng_next() % (1u << (4 * (kind - 3))));   /* (kind 4..7: up to 1..4 hex digits) */
+            if (kind >= 4 && v == 0) v = 1;
+            a[2 * w] = (uint8_t)(v >> 8);
+            a[2 * w + 1] = (uint8_t)v;
+        }
+        if ((r & 15) == 0) {                         /* ::ffff:a.b.c.d */
+            memset(a, 0, 10);
+            a[10] = a[11] = 0xff;
+        } else if ((r & 15) == 1) {                  /* ::a.b.c.d */
+            memset(a, 0, 12);
+        } else if ((r & 15) == 2) {                  /* fully random */
+            for (int k = 0; k < 16; k++) a[k] = (uint8_t)rng_next();
+        }
+        ip_text_check(AF_INET6, a);
+        uint8_t b4[4];
+        const uint64_t q = rng_next();
+        memcpy(b4, &q, 4);
+        ip_text_check(AF_INET, b4);
+    }
+    char o[IP_TEXT_SIZE] = "x";
+    uint8_t z[16] = { 0 };
+    TEST_ASSERT(ip_text(AF_UNIX, z, o) == 0 && o[0] == '\0', "another family: empty text");
+    TEST_ASSERT(client_ip_text(NULL, o) == 0 && o[0] == '\0' && !client_ip_note(NULL), "no address: empty text, nothing remembered");
+    TEST_ASSERT(ip_text_parse(NULL, z) == 0 && ip_text_parse("", z) == 0 && ip_text_parse("192.0.2.1x", z) == 0 && ip_text_parse("::g", z) == 0,
+                "texts that are no address");
+}
+
+/* check_acl_bin() decides the same with the client's text answered from the thread's client and with inet_pton(), and as the string
+ * list check_acl() does */
+static void acl_hot_cold(char **acl, int n, const struct sockaddr_storage *ss) {
+    char ip[IP_TEXT_SIZE];
+    (void)client_ip_text(ss, ip);
+    acl_entry_t *parsed = acl_list_parse(acl, n);
+    const bool hot = check_acl_bin(ip, parsed, n);
+    struct sockaddr_in o;                                          /* another client: the text is parsed with inet_pton() */
+    memset(&o, 0, sizeof(o));
+    o.sin_family = AF_INET;
+    o.sin_addr.s_addr = htonl(0xc6336401);
+    (void)client_ip_note(&o);
+    const bool cold = check_acl_bin(ip, parsed, n);
+    const bool legacy = check_acl(ip, acl, n);
+    /* the oracle, independent of ip_text_parse(): the text through inet_pton() as the code did before audit L19, then the first match */
+    uint8_t a[16];
+    int fam = 0;
+    if (inet_pton(AF_INET, ip, a) == 1) fam = AF_INET;
+    else if (inet_pton(AF_INET6, ip, a) == 1) fam = AF_INET6;
+    bool oracle = false;
+    for (int i = 0; fam && parsed && i < n; i++) {
+        if (!parsed[i].cidr.valid) continue;
+        if (cidr_entry_match(&parsed[i].cidr, fam, a)) {
+            oracle = !parsed[i].is_deny;
+            break;
+        }
+    }
+    free(parsed);
+    TEST_ASSERT(hot == oracle && cold == oracle && legacy == oracle, "check_acl_bin hot %d cold %d check_acl %d, inet_pton oracle %d for %s", hot, cold,
+                legacy, oracle, ip);
+}
+
+static void test_acl_hot_cold(void) {
+    printf("[*] ACL decisions: the client's text from the thread's client against inet_pton() and the string lists\n");
+    char *l1[] = { "!192.0.2.50", "192.0.2.0/24", "!2001:db8::1", "2001:db8::/32", "10.0.0.0/8" };
+    char *l2[] = { "any" };
+    char *l3[] = { "!any" };
+    char *l4[] = { "::ffff:192.0.2.0/120", "192.0.2.0/24" };
+    char *l5[] = { "!::ffff:0:0/96", "::/0" };
+    char *l6[] = { "bogus", "!2001:db8::/48", "any" };
+    char **lists[] = { l1, l2, l3, l4, l5, l6 };
+    const int counts[] = { 5, 1, 1, 2, 2, 3 };
+    static const char *const addrs[] = { "192.0.2.50", "192.0.2.51", "10.1.2.3", "172.16.1.1", "2001:db8::1", "2001:db8::2", "2001:db8:1::1",
+                                         "::ffff:192.0.2.50", "::ffff:198.51.100.1", "::192.0.2.1", "::1", "::", "fe80::1", "2001:db9::1" };
+    for (size_t a = 0; a < sizeof(addrs) / sizeof(addrs[0]); a++) {
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        if (inet_pton(AF_INET, addrs[a], &((struct sockaddr_in *)&ss)->sin_addr) == 1) ss.ss_family = AF_INET;
+        else if (inet_pton(AF_INET6, addrs[a], &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1) ss.ss_family = AF_INET6;
+        TEST_ASSERT(ss.ss_family != 0, "corpus address %s", addrs[a]);
+        for (size_t l = 0; l < sizeof(lists) / sizeof(lists[0]); l++) acl_hot_cold(lists[l], counts[l], &ss);
+    }
+}
+
 int main(void) {
     printf("[*] Starting CIDR binary optimization test suite...\n");
 
@@ -185,6 +354,10 @@ int main(void) {
     test_acl_parity(acl_sample1, 5, "2001:db8::2");   /* Allowed by /32 -> true */
     test_acl_parity(acl_sample1, 5, "10.1.2.3");      /* Allowed by /8 -> true */
     test_acl_parity(acl_sample1, 5, "172.16.1.1");    /* Not in ACL -> false */
+
+    /* 7b. audit L19: the address text and the ACL decisions of the client's text */
+    test_ip_text();
+    test_acl_hot_cold();
 
     /* 8. TSIG Key lookup by name */
     server_config_t cfg;

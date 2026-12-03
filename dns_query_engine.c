@@ -90,6 +90,7 @@ void query_set_local_addr(const void *sa) {
 
 void query_set_client_addr(const void *sa) {
   t_qacl.client_valid = qacl_copy_addr(&t_qacl.client, sa);
+  (void)client_ip_note(sa);   /* (audit L19: the client text the transport made parses back from here, without inet_pton: dns_cidr.h) */
 }
 
 /* batch 14, category query-errors (BIND lib/ns/query.c log_queryerror()): why an error answer was made.  The reason is the text the site gives
@@ -3500,7 +3501,7 @@ static size_t edns_udp_limit(edns_info_t *edns, bool is_tcp, const server_config
   if (is_tcp) return max_res_len;
   uint16_t server_udp_size = edns->server_udp_size ? edns->server_udp_size : KARIDNS_UDP_BUFSIZE_DEFAULT;
   /* the server statement of the client can set the limit (batch 5; BIND ns client.c: max-udp-size of the peer replaces the view's
-   * for this client, 512..4096).  Only looked for when some statement writes it; no allocation (inet_pton on the text address). */
+   * for this client, 512..4096).  Only looked for when some statement writes it; no allocation (the client's text parses back without inet_pton: dns_cidr.h ip_text_parse()). */
   if (cfg && cfg->any_server_max_udp) {
     const server_stmt_t *psrv = config_server_find_ip(cfg, view ? view->name : NULL, client_ip);
     if (psrv && (psrv->set & SV_MAX_UDP_SIZE)) server_udp_size = (uint16_t)psrv->max_udp_size;
@@ -4987,11 +4988,8 @@ void dnstap_fill_query_zone(dnstap_event_meta_t *meta, const uint8_t *wire, size
     uint16_t qtype = 0, qclass = 0;
     size_t qend = 0;
     if (!parse_query_question_fast(wire, wire_len, qname, sizeof(qname), &qtype, &qclass, &qend)) return;
-    char client_ip[INET6_ADDRSTRLEN] = "";
-    if (meta->client_addr.ss_family == AF_INET)
-        inet_ntop(AF_INET, &((const struct sockaddr_in *)&meta->client_addr)->sin_addr, client_ip, sizeof(client_ip));
-    else if (meta->client_addr.ss_family == AF_INET6)
-        inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&meta->client_addr)->sin6_addr, client_ip, sizeof(client_ip));
+    char client_ip[IP_TEXT_SIZE];
+    (void)client_ip_text(&meta->client_addr, client_ip);   /* (no sprintf, and the view lookup gets it back without inet_pton: dns_cidr.h) */
 
     /* 応答を作ったときと同じく、クライアントのビューで QNAME を含む最も近いゾーンを引く。
      * 送信時点のスナップショットなので、その間にリロードがあれば新しいゾーン構成で決まる。 */
