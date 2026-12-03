@@ -690,6 +690,7 @@ static void add_extra(list_t *l) {
   U("store.cold_page.res_ask_skipped", x.res.ask_skipped);
   U("store.cold_page.res_trusted_set", x.res.trusted_set);
   U("store.cold_page.res_trusted_gone", x.res.trusted_gone);
+  U("store.cold_page.res_mincore_retry", x.res.mc_retry);
   U("store.cold_page.handed_off", x.cold_asked);
   U("store.cold_page.stale", x.cold_stale);
   U("store.cold_page.walks", x.cold_walks);

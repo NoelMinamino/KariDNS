@@ -1169,6 +1169,7 @@ static int st_mincore_timed(const void *a, size_t len, char *vec) {
   if (__builtin_expect(stall != 0, 0)) st_test_mincore_stall(stall);
   atomic_fetch_add_explicit(&g_st_nf_mincore, 1, memory_order_relaxed);
   const int rc = mincore(a, len, vec);
+  const int e = errno;                                           /* (the callers look at it: ENOMEM, st_mincore_page()) */
   const uint64_t d = st_now_us() - t0;
   if (__builtin_expect(d >= 1000u, 0)) {
     atomic_fetch_add_explicit(&g_st_nf_mc_slow1, 1, memory_order_relaxed);
@@ -1176,7 +1177,53 @@ static int st_mincore_timed(const void *a, size_t len, char *vec) {
   }
   uint64_t m = atomic_load_explicit(&g_st_nf_mc_max_us, memory_order_relaxed);
   while (d > m && !atomic_compare_exchange_weak_explicit(&g_st_nf_mc_max_us, &m, d, memory_order_relaxed, memory_order_relaxed)) {}
+  errno = e;
   return rc;
+}
+/* mincore(2) on FreeBSD reports a mapped page as not resident when the process's map changes during the call.  kern_mincore() (sys/vm/vm_mmap.c; 15.1 and main: the label RestartScan at
+ * line 857, "lastvecindex = -1" at 870, the loop that writes 0 for skipped entries at 1005, "goto RestartScan" at 1029 and 1060, the zeroing of the last entries at 1044; stable/14: 834,
+ * 847, 982, 1006 and 1037, 1021) starts its scan again from the page it is at when map->timestamp changed (any mmap(), munmap(), mprotect() ... of another thread: the allocator's, the store's
+ * own mappings), with lastvecindex reset, so the entries it wrote before are written again as 0; a change seen after the last page zeroes the whole vector, one page as well, and a restart
+ * at the end of a mapping that borders on a hole fails with ENOMEM.  Only "not resident" is ever wrong.  Measured on FreeBSD 15.1 (UFS and ZFS) beside a thread that maps and unmaps in a
+ * loop: 72-84 % of calls of 256 mapped pages reported some of them not resident, and 4 % of one-page calls; ORing more looks of the same range lowers the odds and does not close them (1, 2,
+ * 3, 4, 8 looks: 40,876, 25,537, 20,299, 17,625, 12,718 of 76,800 mapped pages still "not resident"), one-page looks of the pages a range call reported not resident leave 15 %, 4 %, 1.3 %
+ * after 1, 2, 3 of them (planning/results/2026-12-02_fixB_image_residency/mincore_restart).  So an answer of "not resident" for a page whose bit was set (a page that would be counted gone)
+ * is asked about again by one-page calls, up to ST_MC_CONFIRM of them, and the page stays when one says resident; ENOMEM is tried again later.  This lowers the odds of a false "gone" by
+ * orders of magnitude where the map changes now and then (a server), and does not close them: a page can still be counted gone that was not, which costs a look and, when many do in a second,
+ * a withdrawn trust; it never makes a worker trust a page that is not mapped. */
+#define ST_MC_CONFIRM 4u
+static _Atomic uint64_t g_res_mc_retry;   /* answers corrected by a one-page look and calls tried again after ENOMEM (store.cold_page.res_mincore_retry) */
+/* is the page at a mapped in this process?  1 when one of up to ST_MC_CONFIRM one-page calls says so, 0 when they all say not, -1 when none could be made (no mapping there) */
+static int st_mincore_page(const void *a) {
+  bool any = false;
+  for (unsigned k = 0; k < ST_MC_CONFIRM; k++) {
+    char v = 0;
+    if (st_mincore_timed(a, (size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) continue;
+    any = true;
+    if (v & 1) return 1;
+  }
+  return any ? 0 : -1;
+}
+/* the answer vec of a call for pages [from, from + n) at base: every page reported not resident whose bit was set (words: the bitmap's words of the range, words[0] the one of page from &
+ * ~63) is asked about again alone; one that is mapped after all is set in vec.  When any was (the call met a change of the map), the range is asked about once more and ORed, for the pages
+ * whose bit was clear.  Returns the answers corrected */
+static unsigned st_mc_confirm(const uint8_t *base, uint64_t from, size_t n, char *vec, const uint64_t *words) {
+  unsigned fixed = 0;
+  for (size_t i = 0; i < n; i++) {
+    const uint64_t p = from + i;
+    if ((vec[i] & 1) || !((words[(p >> 6) - (from >> 6)] >> (p & 63)) & 1u)) continue;
+    if (st_mincore_page(base + (i << ST_NF_PAGE_SHIFT)) == 1) {
+      vec[i] |= 1;
+      fixed++;
+    }
+  }
+  if (fixed) {
+    char v2[1024];                                               /* (ST_RES_SCAN at most, below) */
+    if (n <= sizeof(v2) && st_mincore_timed(base, n << ST_NF_PAGE_SHIFT, v2) == 0)
+      for (size_t i = 0; i < n; i++) vec[i] |= v2[i] & 1;
+    atomic_fetch_add_explicit(&g_res_mc_retry, fixed, memory_order_relaxed);
+  }
+  return fixed;
 }
 void store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms) {
   *max_us = atomic_load_explicit(&g_st_nf_mc_max_us, memory_order_relaxed);
@@ -1237,6 +1284,7 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
 #define ST_RES_ASK(slot, n, p, refresh) ((uint64_t)(slot) << 61 | (uint64_t)(n) << 50 | ((refresh) ? ST_RES_ASK_REFRESH : 0) | (uint64_t)(p))
 _Static_assert(ST_MAXSEG < (1u << 11) && ST_RES_STORES <= 8u, "ST_RES_ASK");
 _Static_assert(ST_RES_CHUNK == 64u && ST_RES_SCAN % ST_RES_CHUNK == 0, "a chunk is a word of the bitmap");
+_Static_assert(ST_RES_SCAN <= 1024u, "st_mc_confirm()'s second look");
 typedef struct { _Atomic uint64_t seq, pg; } st_res_cell_t;
 static st_res_cell_t g_res_ring[ST_RES_RING];
 static _Atomic uint64_t g_res_tail, g_res_head;
@@ -1397,7 +1445,12 @@ static int st_img_look(unsigned i, uint32_t sn, uint64_t from, bool sweep, bool 
   if (!g) return 0;
   char vec[ST_RES_SCAN];
   const uint32_t t = st_seen_now();                              /* (before the mincore(): a look vouches for the pages from the time it began) */
-  if (st_mincore_timed(base, n << ST_NF_PAGE_SHIFT, vec) != 0) return 0;      /* (the mapping went meanwhile: a closed store, a removed segment) */
+  if (st_mincore_timed(base, n << ST_NF_PAGE_SHIFT, vec) != 0) {
+    if (errno != ENOMEM) return 0;                               /* (the mapping went meanwhile: a closed store, a removed segment) */
+    atomic_fetch_add_explicit(&g_res_mc_retry, 1, memory_order_relaxed);
+    return -1;                                                   /* (ENOMEM: gone, or kern_mincore() restarted at the edge of the mapping; the next try checks the registry again) */
+  }
+  (void)st_mc_confirm(base, from, n, vec, snap);                 /* (a "not resident" for a set bit is asked about again: st_mc_confirm()) */
   if (pthread_mutex_trylock(&g_res_mu) != 0) return -1;
   if (g_res_st[i] == s && g_res_st_seq[i] == seq) {
     rcu_aux_read_lock();
@@ -1604,6 +1657,7 @@ static bool st_res_sweep_one(unsigned i, st_res_cur_t *c, uint64_t *budget) {
   uint64_t from = 0;
   size_t n = 0;
   uint32_t gen = 0;
+  uint64_t snap[ST_RES_SCAN / 64 + 1];                           /* (the bitmap's words of the range: st_mc_confirm()) */
   if (g && ST_BITS(g) && g->slots) {
     if (g != c->g || g->gen != c->gen || seq != c->seq) {
       c->g = g; c->gen = g->gen; c->seq = seq; c->cursor = 0; c->pass_ms = now;
@@ -1620,6 +1674,7 @@ static bool st_res_sweep_one(unsigned i, st_res_cur_t *c, uint64_t *budget) {
       from = c->cursor;
       gen = g->gen;
       more = true;
+      for (uint64_t w = from >> 6; w <= (from + n - 1) >> 6; w++) snap[w - (from >> 6)] = atomic_load_explicit(&ST_BITS(g)[w], memory_order_relaxed);
     }
   }
   rcu_aux_read_unlock();
@@ -1629,10 +1684,16 @@ static bool st_res_sweep_one(unsigned i, st_res_cur_t *c, uint64_t *budget) {
   c->cursor = from + n;
   *budget -= n;
   if (st_mincore_timed((const void *)(base + (from << ST_NF_PAGE_SHIFT)), n << ST_NF_PAGE_SHIFT, vec) != 0) {
+    if (errno == ENOMEM) {                                       /* (kern_mincore() restarted at the edge of the mapping, or the mapping went: the same pages next tick, after the checks above) */
+      atomic_fetch_add_explicit(&g_res_mc_retry, 1, memory_order_relaxed);
+      c->cursor = from;
+      return true;
+    }
     c->cursor = UINT64_MAX;                                      /* (the mapping went: the next generation is swept from its start) */
     c->g = NULL;
     return true;
   }
+  (void)st_mc_confirm((const uint8_t *)(base + (from << ST_NF_PAGE_SHIFT)), from, n, vec, snap);     /* (as st_img_look(): a "not resident" for a set bit is asked about again) */
   /* the bits are written for the generation the answer was for: the store is still the one registered, its index still this generation (a read section keeps it until the writes are done) */
   if (pthread_mutex_trylock(&g_res_mu) != 0) return true;
   if (g_res_st[i] == s && g_res_st_seq[i] == seq) {
@@ -1864,6 +1925,7 @@ void store_residency_counts(store_residency_counts_t *c) {
   c->pressed_s = atomic_load_explicit(&g_res_pressed_s, memory_order_relaxed);
   c->ask_looks = atomic_load_explicit(&g_res_ask_looks, memory_order_relaxed);
   c->ask_skipped = atomic_load_explicit(&g_res_ask_skipped, memory_order_relaxed);
+  c->mc_retry = atomic_load_explicit(&g_res_mc_retry, memory_order_relaxed);
   c->trusted_set = atomic_load_explicit(&g_res_tset, memory_order_relaxed);
   c->trusted_gone = atomic_load_explicit(&g_res_tgone, memory_order_relaxed);
   c->ix_swept = atomic_load_explicit(&g_ix_swept, memory_order_relaxed);
@@ -4338,7 +4400,9 @@ static int rel_run(store_t *s, uint8_t *base, int fd, uint64_t off, uint64_t len
   if (p != MAP_FAILED) return 0;
   const int e = errno;
   char v[1];
-  if (mincore(at, s->pagesz, (void *)v) != 0 && errno == ENOMEM) {          /* (the old pages are gone: the run is made again from its file, as private pages; their marks stay) */
+  unsigned gone = 0;                                             /* (ENOMEM in every one of a few calls: a change of the map during one call can make kern_mincore() fail with ENOMEM, st_mincore_page()) */
+  while (gone < ST_MC_CONFIRM && mincore(at, s->pagesz, (void *)v) != 0 && errno == ENOMEM) gone++;
+  if (gone == ST_MC_CONFIRM) {                                   /* (the old pages are gone: the run is made again from its file, as private pages; their marks stay) */
     if (mmap(at, (size_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON | ST_NOCORE, -1, 0) == MAP_FAILED || st_pread_all(fd, at, (size_t)len, (off_t)(ST_HDR_PAGE + off)) < 0)
       st_log(s, 3, "store: a run of a table could not be made again after a failed mapping (%s): the store stops here", strerror(errno));
   }
@@ -9518,10 +9582,16 @@ int store_resident_sample(const store_t *cs, unsigned pages, uint64_t seed, uint
       if (pick >= np) { pick -= np; continue; }
       seg_t *g = seg_get(s, n);
       if (!g || !g->map || (pick + 1) * s->pagesz > g->maplen) break;
-      char vec = 0;
-      if (mincore(g->map + pick * s->pagesz, s->pagesz, &vec) != 0) return *sampled ? 0 : -errno;
+      const int in = st_res_pages_ok() ? st_mincore_page(g->map + pick * s->pagesz) : -1;    /* (one-page looks: a change of the map makes mincore() say "not resident", st_mincore_page()) */
+      if (in < 0) {
+        char vec = 0;
+        if (mincore(g->map + pick * s->pagesz, s->pagesz, &vec) != 0) return *sampled ? 0 : -errno;
+        (*sampled)++;
+        if (vec & 1) (*resident)++;
+        break;
+      }
       (*sampled)++;
-      if (vec & 1) (*resident)++;
+      *resident += (uint64_t)in;
       break;
     }
   }
@@ -9622,8 +9692,7 @@ int store_test_seg_bit(store_t *s, uint32_t sn, uint64_t page, int set) {
     return 0;
   }
   if (set == 2) {                                               /* (the kernel's answer for the page: mapped and resident or not) */
-    char v = 0;
-    return mincore(g->map + (page << ST_NF_PAGE_SHIFT), (size_t)1 << ST_NF_PAGE_SHIFT, &v) == 0 ? (v & 1) : -1;
+    return st_mincore_page(g->map + (page << ST_NF_PAGE_SHIFT));
   }
   const uint64_t bit = 1ull << (page & 63);
   const uint64_t w = set > 0 ? atomic_fetch_or_explicit(&ST_BITS(g)[page >> 6], bit, memory_order_relaxed)

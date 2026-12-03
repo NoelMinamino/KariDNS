@@ -522,6 +522,7 @@ typedef struct {
   uint64_t cpu_us;                     /* the residency thread's CPU time (us, the thread that runs now; 0 before its first round) */
   uint64_t pressed_s;                  /* images: seconds no bit was trusted (the store threads attached) because looks found pages that had left memory */
   uint64_t ask_looks, ask_skipped;     /* images: asks the residency thread looked at (a chunk of 64 pages each); refresh asks left to the sweep (over their share of the budget) */
+  uint64_t mc_retry;                   /* answers of mincore() a one-page look corrected (a mapped page reported not resident: the call met a change of the process's map, FreeBSD's kern_mincore()) and calls tried again after ENOMEM */
   uint64_t trusted_set, trusted_gone;  /* images: set bits of chunks that were trusted when looked at (within 2 s), and those found standing for a page that had left (page reclaim) */
   uint64_t ix_seeds, ix_seed_us_last, ix_seed_us_max;              /* index bitmap: the seeds made (a publish, a store_open()), the time of the last one and of the longest (us) */
   uint64_t ix_swept, ix_found, ix_gone, ix_seeded, ix_recorded;   /* index bitmap: pages the sweeps looked at; bits they set; bits they cleared (a page that left while trusted); bits the seeds set; bits the store threads set */

@@ -5956,8 +5956,10 @@ static void test_image_residency_bits(void) {
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (s) {
     store_open_segments(s);
-    /* (memory pressure can take the page away between the read and the look: the look then finds it gone, as it should, and the test reads it again; after the first look the seed is
-     * done, and a bit set on another page of the chunk of 64 pages, which the test makes as if not looked at for long, makes the sweep look at the chunk again) */
+    /* (the seed's look can report the page not resident although it is mapped: right after the open the store's threads change the process's map, and FreeBSD's kern_mincore() then
+     * writes "not resident" for pages it had found mapped (dns_store.c, st_mc_confirm(); seen in most runs on ZFS, where the open maps more).  Only a "not resident" for a set bit is
+     * asked about again; a clear bit stays clear, which costs a park in the server and a try here: memory pressure can also take the page away between the read and the look.  After the
+     * first look the seed is done, and a bit set on another page of the chunk of 64 pages, which the test makes as if not looked at for long, makes the sweep look at the chunk again) */
     uint32_t sn4;
     uint64_t p4, l4;
     img_page_of(s, zid[4], &sn4, &p4, &l4);
@@ -5987,6 +5989,70 @@ static void test_image_residency_bits(void) {
 
 /* fix B review (S2): a store that has no place in the residency thread's registry (more stores open than it looks after) would keep bits nobody clears: its index gets no bitmap (a no-fault
  * lookup reads the slots as before 0.7) and store_image_resident() says no, also after a store thread's read */
+/* FreeBSD's kern_mincore() writes "not resident" for mapped pages when the process's map changes during the call (dns_store.c, st_mc_confirm()).  A thread maps and unmaps memory beside
+ * the residency sweep (a server's allocator and the store's own mappings do that all the time): the sweep must not clear the bit of a page that stays mapped, and count it gone.  Before
+ * the fix the sweep counted such pages "gone" here in most rounds. */
+static atomic_bool g_mc_stop;
+static void *mc_churn_main(void *a) {
+  (void)a;
+  while (!atomic_load(&g_mc_stop)) {
+    void *p = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (p != MAP_FAILED) munmap(p, 65536);
+    usleep(20);
+  }
+  return NULL;
+}
+static void test_image_residency_mincore_restart(void) {
+  printf("[image residency: mincore() beside a thread that changes the map (FreeBSD kern_mincore() restarts)]\n");
+  tdir_t d;
+  tdir_new(&d, "mcrestart");
+  store_opts_t o;
+  small_opts(&o);
+  o.scrub_interval_s = UINT32_MAX;
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { tdir_free(&d); return; }
+  store_view_add(s, "default");
+  uint32_t zid[16];
+  for (uint32_t i = 0; i < 16; i++) CHECK_EQ(put_i(s, 0, i, 1, &zid[i]), 0);
+  atomic_store(&store_test_res_hold, true);
+  usleep(150000);
+  uint32_t sn;
+  uint64_t p0, last;
+  img_page_of(s, zid[15], &sn, &p0, &last);
+  for (uint32_t i = 0; i < 16; i++) img_read(s, zid[i]);                 /* (the used pages mapped in this process) */
+  (void)store_test_residency_sweep();                                   /* (the seed: their bits set) */
+  unsigned mapped = 0;
+  bool map_at[256] = { false };
+  CHECK(last < 256);
+  for (uint64_t q = 0; q <= last && q < 256; q++) mapped += map_at[q] = store_test_seg_bit(s, sn, q, 2) == 1 && store_test_seg_bit(s, sn, q, -1) == 1;
+  CHECK(mapped >= 1);
+  store_residency_counts_t r0, r1;
+  store_residency_counts(&r0);
+  atomic_store(&g_mc_stop, false);
+  pthread_t th;
+  CHECK_EQ(pthread_create(&th, NULL, mc_churn_main, NULL), 0);
+  for (int k = 0; k < 400; k++) {
+    for (uint64_t q = 0; q <= last && q < 256; q++)
+      if (map_at[q]) (void)store_test_seg_bit(s, sn, q, 1);                 /* (the bits of the mapped pages set again: every round asks about each of them) */
+    for (uint64_t q = 0; q <= last; q += 64) (void)store_test_seg_bit(s, sn, q, 3);     /* (every chunk as if not looked at for long: the sweep looks at all of them) */
+    (void)store_test_residency_sweep();
+  }
+  atomic_store(&g_mc_stop, true);
+  pthread_join(th, NULL);
+  store_residency_counts(&r1);
+  unsigned kept = 0;
+  for (uint64_t q = 0; q <= last && q < 256; q++) kept += map_at[q] && store_test_seg_bit(s, sn, q, -1) == 1;
+  printf("  %u mapped pages with their bits set; 400 sweeps beside the thread: %llu looked at, %llu counted gone, %llu answers corrected (res_mincore_retry), bits set after: %u\n", mapped,
+         (unsigned long long)(r1.swept - r0.swept), (unsigned long long)(r1.gone - r0.gone), (unsigned long long)(r1.mc_retry - r0.mc_retry), kept);
+  CHECK(r1.swept > r0.swept);
+  CHECK_EQ(r1.gone, r0.gone);                                           /* (no page that stayed mapped is counted gone) */
+  CHECK(kept >= mapped);
+  atomic_store(&store_test_res_hold, false);
+  CHECK_EQ(store_close(s), 0);
+  tdir_free(&d);
+}
+
 static void test_image_residency_no_slot(void) {
   printf("[image residency: a store the residency thread does not look after]\n");
   enum { NS = 9 };
@@ -11124,6 +11190,7 @@ int main(void) {
   if (WANT("raclose")) test_readahead_close();
   if (WANT("resident")) { test_resident(STORE_MODE_MAP); test_resident(STORE_MODE_COPY); test_image_residency_bits(); test_image_residency_no_slot(); test_hot_list(); }
   else if (WANT("imgbits")) test_image_residency_bits();               /* (the image bitmaps alone: loops of the test under load) */
+  if (WANT("resident") || WANT("mcrestart")) test_image_residency_mincore_restart();
   if (WANT("rbuf")) test_rbuf();
   if (WANT("align")) test_align();
   if (WANT("smallfs") && getenv("KARIDNS_STORE_SMALLFS")) test_smallfs(getenv("KARIDNS_STORE_SMALLFS"));
