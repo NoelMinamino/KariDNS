@@ -84,6 +84,18 @@ int dq_tcp_rx_next(dq_tcp_rx_t *r, const uint8_t **msg, size_t *mlen) {
 
 bool dq_tcp_rx_partial(const dq_tcp_rx_t *r) { return r->len > r->pos; }
 
+/* the text of a socket error: strerror() for errno, the Winsock message for a WSA code */
+static const char *sockerr(int e, char *buf, size_t n) {
+#ifdef _WIN32
+    if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)e, 0, buf, (DWORD)n, NULL)) snprintf(buf, n, "error %d", e);
+    for (char *p = buf; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+    return buf;
+#else
+    (void)buf; (void)n;
+    return strerror(e);
+#endif
+}
+
 /* ---------------------------------------------------------------- the connections */
 enum { TS_IDLE = 0, TS_CONNECTING, TS_READY };
 
@@ -91,8 +103,9 @@ typedef struct {
     dq_sock_t s;
     uint8_t st;
     bool queued;                /* on the stack of the connections to start now */
-    unsigned out;               /* queries sent on this connection and not answered (the pipeline: 1 with one query per connection) */
-    unsigned fails;             /* connects that failed in a row */
+    bool answered;              /* an answer came on this connection (a server that accepts and closes does not get an immediate new one) */
+    bool eof;                   /* the server closed it: when the answers that are buffered are given out, it is closed here */
+    unsigned fails;             /* connects, and connections that gave no answer, that failed in a row */
     uint64_t t_conn, retry_at, t_prog;   /* t_prog: the last answer, or the first query into an empty pipeline */
     dq_tcp_rx_t rx;
     uint8_t *tx;
@@ -103,6 +116,8 @@ typedef struct {
     tconn_t *c;
     dq_pollfd *pf;
     uint32_t *idle;             /* the connections to start now */
+    uint32_t *dropq;            /* the connections that were closed since the last look: their outstanding queries are given up at the next call (the answers that were just given out are the worker's to take first) */
+    unsigned ndrop;
     unsigned n, nidle, nconnecting, nready, batch, pipe;   /* pipe: the queries outstanding per connection */
     bool keep, backlog;
     struct sockaddr_storage dst;
@@ -113,9 +128,15 @@ typedef struct {
     uint8_t *rxbuf;
     dq_counts_t cnt;            /* connects, failures, resets, closes, short reads, malformed lengths */
     int last_errno;
+    /* what the worker knows of each channel (the queries outstanding on it are its ID slots), and how to tell it that a connection took its queries with it */
+    dq_chan_t *chans;
+    void (*drop)(void *ctx, unsigned chan);
+    void *drop_ctx;
 } tcpio_t;
 
 #define TX_HIGH 65536u          /* a connection with more than this unsent is not offered another query */
+
+static unsigned inflight_of(const tcpio_t *io, unsigned i) { return io->chans ? io->chans[i].inflight : 0; }
 
 static void pf_set(tcpio_t *io, unsigned i, dq_sock_t fd, short ev) {
     io->pf[i].fd = fd;
@@ -130,15 +151,19 @@ static void conn_queue(tcpio_t *io, unsigned i) {
     io->idle[io->nidle++] = i;
 }
 
-/* the connection is over (the socket is closed, the buffers are empty); it is started again at once, or at retry_at */
+/* the connection is over (the socket is closed, the buffers are empty); it is started again at once, or at retry_at.  The queries that were outstanding on it
+ * will not be answered: the worker is told (at the next call, see service()) and counts them lost then, not after the timeout */
 static void conn_close(tcpio_t *io, unsigned i, uint64_t retry_at) {
     tconn_t *c = &io->c[i];
     if (c->s != DQ_BADSOCK) dq_close(c->s);
     c->s = DQ_BADSOCK;
     if (c->st == TS_CONNECTING) io->nconnecting--;
-    if (c->st == TS_READY) io->nready--;
+    if (c->st == TS_READY) {
+        io->nready--;
+        io->dropq[io->ndrop++] = i;
+    }
     c->st = TS_IDLE;
-    c->out = 0;
+    c->eof = false;
     c->txlen = c->txoff = 0;
     c->rx.pos = c->rx.len = 0;
     c->retry_at = retry_at;
@@ -146,12 +171,26 @@ static void conn_close(tcpio_t *io, unsigned i, uint64_t retry_at) {
     if (retry_at == 0) conn_queue(io, i);   /* (otherwise the periodic scan queues it when it is time) */
 }
 
+/* the wait before the next try of a connection that did not work: 5 ms, doubling, 1.3 s at most */
+static uint64_t backoff_ns(unsigned *fails) {
+    uint64_t back = (uint64_t)5000000 << (*fails < 8 ? *fails : 8);
+    (*fails)++;
+    return back;
+}
+
 static void conn_failed(tcpio_t *io, unsigned i, uint64_t now) {
-    tconn_t *c = &io->c[i];
     io->cnt.connect_fails++;
-    uint64_t back = (uint64_t)5000000 << (c->fails < 8 ? c->fails : 8);   /* 5 ms, doubling, 1.3 s at most */
-    c->fails++;
-    conn_close(io, i, now + back);
+    conn_close(io, i, now + backoff_ns(&io->c[i].fails));
+}
+
+/* a connection that the server ended (FIN or RST): at once again when it had given answers, after the wait of a failure when it had not (a server that accepts and
+ * closes, or resets, would get a reconnect storm) */
+static void conn_ended(tcpio_t *io, unsigned i, uint64_t now) {
+    tconn_t *c = &io->c[i];
+    bool answered = c->answered;
+    if (answered) conn_close(io, i, 0);
+    else conn_close(io, i, now + backoff_ns(&c->fails));
+    c->answered = false;
 }
 
 static void conn_start(tcpio_t *io, unsigned i, uint64_t now) {
@@ -183,6 +222,7 @@ static void conn_start(tcpio_t *io, unsigned i, uint64_t now) {
     c->s = s;
     c->st = TS_CONNECTING;
     c->t_conn = now;
+    c->answered = false;
     io->nconnecting++;
     pf_set(io, i, s, POLLOUT);
 }
@@ -199,7 +239,6 @@ static void conn_done(tcpio_t *io, unsigned i, uint64_t now) {
         return;
     }
     c->st = TS_READY;
-    c->fails = 0;
     io->nconnecting--;
     io->nready++;
     io->cnt.connects++;
@@ -210,8 +249,12 @@ static void conn_done(tcpio_t *io, unsigned i, uint64_t now) {
     pf_set(io, i, c->s, POLLIN);
 }
 
-/* starts the connections that are due, and every 10 ms looks for the ones whose wait after a failure is over and for the connects that hang */
+/* starts the connections that are due, and every 10 ms looks for the ones whose wait after a failure is over, for the connects that hang and for the
+ * connections that have been given queries and have not answered for a whole timeout */
 static void service(tcpio_t *io, uint64_t now) {
+    for (unsigned k = 0; k < io->ndrop; k++)
+        if (io->drop && inflight_of(io, io->dropq[k])) io->drop(io->drop_ctx, io->dropq[k]);
+    io->ndrop = 0;
     if (io->nready) io->t_ready = now;
     else if (now - io->t_ready > io->timeout_ns) io->dead = true;   /* (a server that is gone, or does not take connections any more) */
     if (now - io->last_scan >= 10000000) {
@@ -220,7 +263,7 @@ static void service(tcpio_t *io, uint64_t now) {
             tconn_t *c = &io->c[i];
             if (c->st == TS_IDLE && !c->queued && now >= c->retry_at) conn_queue(io, i);
             else if (c->st == TS_CONNECTING && now - c->t_conn > io->timeout_ns) { io->last_errno = ETIMEDOUT; conn_failed(io, i, now); }
-            else if (c->st == TS_READY && c->out && now - c->t_prog > io->timeout_ns) conn_close(io, i, 0);   /* nothing came for a whole timeout: the queries are lost (the worker counts them), the connection is not used again */
+            else if (c->st == TS_READY && inflight_of(io, i) && now - c->t_prog > io->timeout_ns) conn_close(io, i, 0);   /* nothing came for a whole timeout: the queries are lost, the connection is not used again */
         }
     }
     unsigned budget = 256;   /* (a connect is a system call: a thousand at once would hold the loop) */
@@ -231,8 +274,9 @@ static void service(tcpio_t *io, uint64_t now) {
     }
 }
 
-static bool conn_ready(const tcpio_t *io, const tconn_t *c) {
-    return c->st == TS_READY && c->out < io->pipe && c->txlen - c->txoff < TX_HIGH;
+static bool conn_ready(const tcpio_t *io, unsigned i) {
+    const tconn_t *c = &io->c[i];
+    return c->st == TS_READY && !c->eof && inflight_of(io, i) < io->pipe && c->txlen - c->txoff < TX_HIGH;
 }
 
 static int tcp_pick(dq_io_t *p, unsigned start) {
@@ -240,9 +284,16 @@ static int tcp_pick(dq_io_t *p, unsigned start) {
     if (io->dead) return -2;   /* the worker stops sending */
     for (unsigned k = 0; k < io->n; k++) {
         unsigned i = (start + k) % io->n;
-        if (conn_ready(io, &io->c[i])) return (int)i;
+        if (conn_ready(io, i)) return (int)i;
     }
     return -1;
+}
+
+static void tcp_bind(dq_io_t *p, dq_chan_t *chans, void (*drop)(void *ctx, unsigned chan), void *ctx) {
+    tcpio_t *io = (tcpio_t *)p;
+    io->chans = chans;
+    io->drop = drop;
+    io->drop_ctx = ctx;
 }
 
 /* writes what is queued; 0 = ok (or the rest waits for POLLOUT), -1 = the connection is gone */
@@ -264,8 +315,9 @@ static int conn_flush(tcpio_t *io, unsigned i) {
 static int tcp_send(dq_io_t *p, unsigned chan, const dq_tx_t *pk, unsigned n) {
     tcpio_t *io = (tcpio_t *)p;
     tconn_t *c = &io->c[chan];
-    if (!conn_ready(io, c)) return 0;
-    if (n > io->pipe - c->out) n = io->pipe - c->out;
+    if (!conn_ready(io, chan)) return 0;
+    unsigned room = io->pipe - inflight_of(io, chan);
+    if (n > room) n = room;
     size_t need = 0;
     for (unsigned k = 0; k < n; k++) need += 2 + (size_t)pk[k].len;
     if (c->txlen + need > c->txcap) {
@@ -284,15 +336,45 @@ static int tcp_send(dq_io_t *p, unsigned chan, const dq_tx_t *pk, unsigned n) {
     }
     if (conn_flush(io, chan) < 0) {   /* the peer is gone: nothing was taken */
         io->cnt.resets++;
-        conn_close(io, chan, 0);
+        conn_ended(io, chan, dq_now_ns());
         return 0;
     }
-    if (c->out == 0) c->t_prog = dq_now_ns();
-    c->out += n;
+    if (inflight_of(io, chan) == 0) c->t_prog = dq_now_ns();
     return (int)n;
 }
 
-/* reads what connection i has; the complete answers are added to out[*got ..] */
+/* the complete messages of connection i, to out[*got ..]: one place for the read and for the backlog (a call that was full leaves messages in the buffer) */
+static void conn_deliver(tcpio_t *io, unsigned i, dq_rx_t *out, unsigned *got, unsigned max) {
+    tconn_t *c = &io->c[i];
+    const uint8_t *m;
+    size_t ml;
+    bool answered = false;
+    while (*got < max && dq_tcp_rx_next(&c->rx, &m, &ml)) {
+        if (ml < 12) { io->cnt.malformed++; continue; }   /* not even a header: skipped, the framing is not lost */
+        size_t cp = ml < DQ_RXMAX ? ml : DQ_RXMAX;       /* (an answer beyond DQ_RXMAX octets is looked at by its first DQ_RXMAX; wire says how long it was) */
+        uint8_t *b = io->rxbuf + (size_t)*got * DQ_RXMAX;
+        memcpy(b, m, cp);
+        out[*got].buf = b;
+        out[*got].len = (uint16_t)cp;
+        out[*got].wire = ml > DQ_RXMAX ? (uint16_t)ml : 0;
+        out[*got].chan = (uint16_t)i;
+        (*got)++;
+        answered = true;
+    }
+    if (answered) {
+        c->answered = true;
+        c->fails = 0;
+        c->t_prog = dq_now_ns();
+    }
+    if (*got == max) io->backlog = true;   /* (more may be buffered: they are looked for before the next wait) */
+    if (c->eof) {   /* the server closed it: when everything it had sent is given out, it is over (the FIN is a close that came after answers, or not) */
+        if (*got < max) conn_ended(io, i, dq_now_ns());
+    } else if (answered && !io->keep) {
+        conn_close(io, i, 0);   /* one query per connection: this one is done */
+    }
+}
+
+/* reads what connection i has */
 static void conn_read(tcpio_t *io, unsigned i, dq_rx_t *out, unsigned *got, unsigned max) {
     tconn_t *c = &io->c[i];
     size_t av;
@@ -302,34 +384,19 @@ static void conn_read(tcpio_t *io, unsigned i, dq_rx_t *out, unsigned *got, unsi
     if (r < 0) {
         if (would_block()) return;
         io->cnt.resets++;
-        conn_close(io, i, 0);
+        conn_ended(io, i, dq_now_ns());
         return;
     }
-    if (r == 0) {   /* the server closed: RFC 7766 6.2.3 allows it after any answer */
+    if (r == 0) {   /* the server closed: RFC 7766 6.2.3 allows it after any answer; what is buffered is given out first */
         if (dq_tcp_rx_partial(&c->rx)) io->cnt.short_reads++;
         io->cnt.server_closes++;
-        conn_close(io, i, 0);
+        c->eof = true;
+        pf_set(io, i, DQ_BADSOCK, 0);   /* (nothing more to wait for on it) */
+        conn_deliver(io, i, out, got, max);
         return;
     }
     dq_tcp_rx_commit(&c->rx, (size_t)r);
-    const uint8_t *m;
-    size_t ml;
-    bool answered = false;
-    while (*got < max && dq_tcp_rx_next(&c->rx, &m, &ml)) {
-        if (ml < 12) { io->cnt.malformed++; continue; }   /* not even a header: skipped, the framing is not lost */
-        size_t cp = ml < DQ_RXMAX ? ml : DQ_RXMAX;
-        uint8_t *b = io->rxbuf + (size_t)*got * DQ_RXMAX;
-        memcpy(b, m, cp);
-        out[*got].buf = b;
-        out[*got].len = (uint16_t)cp;
-        out[*got].chan = (uint16_t)i;
-        (*got)++;
-        answered = true;
-        if (c->out) c->out--;
-        c->t_prog = dq_now_ns();
-    }
-    if (*got == max) io->backlog = true;   /* (more may be buffered: they are looked for before the next wait) */
-    if (answered && !io->keep) conn_close(io, i, 0);   /* one query per connection: this one is done (a close that follows the server's is the same) */
+    conn_deliver(io, i, out, got, max);
 }
 
 /* complete answers still buffered on connections after a call that was full */
@@ -337,21 +404,8 @@ static void drain_backlog(tcpio_t *io, dq_rx_t *out, unsigned *got, unsigned max
     io->backlog = false;
     for (unsigned i = 0; i < io->n && *got < max; i++) {
         tconn_t *c = &io->c[i];
-        const uint8_t *m;
-        size_t ml;
         if (c->st != TS_READY) continue;
-        while (*got < max && dq_tcp_rx_next(&c->rx, &m, &ml)) {
-            if (ml < 12) { io->cnt.malformed++; continue; }
-            size_t cp = ml < DQ_RXMAX ? ml : DQ_RXMAX;
-            uint8_t *b = io->rxbuf + (size_t)*got * DQ_RXMAX;
-            memcpy(b, m, cp);
-            out[*got].buf = b;
-            out[*got].len = (uint16_t)cp;
-            out[*got].chan = (uint16_t)i;
-            (*got)++;
-            if (c->out) c->out--;
-        }
-        if (*got == max) io->backlog = true;
+        conn_deliver(io, i, out, got, max);
     }
 }
 
@@ -376,7 +430,7 @@ static int tcp_recv(dq_io_t *p, dq_rx_t *out, unsigned max, unsigned wait_us) {
             continue;
         }
         if (ev & POLLOUT) {
-            if (conn_flush(io, i) < 0) { io->cnt.resets++; conn_close(io, i, 0); continue; }
+            if (conn_flush(io, i) < 0) { io->cnt.resets++; conn_ended(io, i, now); continue; }
         }
         if (ev & (POLLIN | POLLERR | POLLHUP)) conn_read(io, i, out, &got, max);
     }
@@ -409,6 +463,7 @@ static void tcp_close(dq_io_t *p) {
     }
     free(io->pf);
     free(io->idle);
+    free(io->dropq);
     free(io->rxbuf);
     free(io);
 }
@@ -428,8 +483,9 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
     io->c = calloc(nchan, sizeof *io->c);
     io->pf = calloc(nchan, sizeof *io->pf);
     io->idle = malloc(sizeof(uint32_t) * nchan);
+    io->dropq = malloc(sizeof(uint32_t) * nchan);
     io->rxbuf = malloc((size_t)c->batch * DQ_RXMAX);
-    if (!io->c || !io->pf || !io->idle || !io->rxbuf) { snprintf(err, errlen, "out of memory"); tcp_close((dq_io_t *)io); return -1; }
+    if (!io->c || !io->pf || !io->idle || !io->dropq || !io->rxbuf) { snprintf(err, errlen, "out of memory"); tcp_close((dq_io_t *)io); return -1; }
     for (unsigned i = 0; i < nchan; i++) {
         io->c[i].s = DQ_BADSOCK;
         dq_tcp_rx_init(&io->c[i].rx);
@@ -453,9 +509,8 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
         }
     }
     if (io->cnt.connects == 0) {
-        char host[64] = "";
-        snprintf(err, errlen, "cannot connect to the server over TCP: %s (%u attempt(s) failed)", io->last_errno ? strerror(io->last_errno) : "no answer in time", (unsigned)io->cnt.connect_fails);
-        (void)host;
+        char eb[256];
+        snprintf(err, errlen, "cannot connect to the server over TCP: %s (%u attempt(s) failed)", io->last_errno ? sockerr(io->last_errno, eb, sizeof eb) : "no answer in time", (unsigned)io->cnt.connect_fails);
         tcp_close((dq_io_t *)io);
         return -1;
     }
@@ -465,25 +520,26 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
     return 0;
 }
 
-const dq_io_ops_t dq_io_tcp = { "tcp", tcp_open, tcp_send, tcp_recv, tcp_close, NULL, NULL, tcp_pick, tcp_stats };
+const dq_io_ops_t dq_io_tcp = { "tcp", tcp_open, tcp_send, tcp_recv, tcp_close, NULL, NULL, tcp_pick, tcp_stats, tcp_bind };
+
 
 /* ---------------------------------------------------------------- the TCP reflector */
 int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *out, int *bound_port, char *err, size_t errlen) {
     struct addrinfo hints, *res = NULL;
-    char ps[8];
+    char ps[8], eb[256];
     memset(&hints, 0, sizeof hints);
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
     snprintf(ps, sizeof ps, "%d", port);
     if (getaddrinfo(addr, ps, &hints, &res) != 0 || !res) { snprintf(err, errlen, "'%.60s' is not an address", addr); return -1; }
     dq_sock_t s = socket(res->ai_family, SOCK_STREAM, 0);
-    if (s == DQ_BADSOCK) { freeaddrinfo(res); snprintf(err, errlen, "socket() failed: %s", strerror(errno)); return -1; }
+    if (s == DQ_BADSOCK) { freeaddrinfo(res); snprintf(err, errlen, "socket() failed: %s", sockerr(DQ_ERRNO(), eb, sizeof eb)); return -1; }
 #ifndef _WIN32
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
 #endif
     if (bind(s, res->ai_addr, (socklen_t)res->ai_addrlen) < 0 || listen(s, 1024) < 0) {
-        snprintf(err, errlen, "cannot listen on %.60s port %d: %s", addr, port, strerror(errno));
+        snprintf(err, errlen, "cannot listen on %.60s port %d: %s", addr, port, sockerr(DQ_ERRNO(), eb, sizeof eb));
         freeaddrinfo(res);
         dq_close(s);
         return -1;
@@ -547,6 +603,8 @@ void dq_reflect_tcp_loop(dq_sock_t ls, const atomic_bool *stop, unsigned close_a
                     dq_pollfd *npf = realloc(pf, ((size_t)nc + 1) * sizeof *pf);
                     if (!npf) { dq_close(s); break; }
                     pf = npf;
+                    memset(cs + cap, 0, (size_t)(nc - cap) * sizeof *cs);   /* (the new entries are read before they are written) */
+                    memset(pf + cap + 1, 0, (size_t)(nc - cap) * sizeof *pf);
                     cap = nc;
                 }
                 set_nonblock(s);
@@ -557,6 +615,9 @@ void dq_reflect_tcp_loop(dq_sock_t ls, const atomic_bool *stop, unsigned close_a
                 cs[n].s = s;
                 cs[n].answered = 0;
                 dq_tcp_rx_init(&cs[n].rx);
+                pf[n + 1].fd = s;
+                pf[n + 1].events = POLLIN;
+                pf[n + 1].revents = 0;   /* (this round's poll() did not look at it) */
                 n++;
             }
         }

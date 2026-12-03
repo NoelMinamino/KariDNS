@@ -1031,6 +1031,9 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
         snprintf(rep.io_buf, sizeof rep.io_buf, "%s", same_io ? iob : "mixed");
         rep.io_name = rep.io_buf;
         rep.sockets = c->sockets;
+        rep.tcp = c->qo.tcp;   /* (the senders ran the controller's options: the report says what they did) */
+        rep.keepopen = c->qo.keepopen;
+        rep.pipeline = c->pipeline;
         snprintf(rep.server, sizeof rep.server, "%.200s:%d, %u senders", c->server, c->port, nsend);
         for (unsigned i = 0; i < x.n; i++) {
             const dq_report_t *r = &x.ag[i].rep;
@@ -1044,7 +1047,7 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
         if (c->json) dq_print_json(stdout, &rep);
         else dq_print_text(stdout, &rep);
         fflush(stdout);
-        rcx = (rep.c.sent > 0 && rep.c.completed == 0) ? 1 : 0;
+        rcx = ((rep.c.sent > 0 || rep.c.connect_fails > 0) && rep.c.completed == 0) ? 1 : 0;
         if (rcx) fprintf(stderr, "dnsqps: no answer at all (is the server up at %s:%d?)\n", c->server, c->port);
         goto done;
     }

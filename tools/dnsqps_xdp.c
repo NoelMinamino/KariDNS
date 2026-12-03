@@ -247,7 +247,7 @@ static bool xdp_describe(dq_io_t *p, char *buf, size_t len) {
     return !x->want_drv || !strcmp(attach, "drv");
 }
 
-const dq_io_ops_t dq_io_xdp = { "xdp", xdp_open, NULL, xdp_recv, xdp_close, xdp_send_frames, xdp_describe, NULL, NULL };
+const dq_io_ops_t dq_io_xdp = { "xdp", xdp_open, NULL, xdp_recv, xdp_close, xdp_send_frames, xdp_describe, NULL, NULL, NULL };
 #else
 typedef int dq_xdp_not_built;
 #endif

@@ -72,6 +72,14 @@ static void reap(worker_t *w, uint64_t now) {
     }
 }
 
+/* a TCP connection was lost with queries outstanding on it: they will not be answered (dnsqps_tcp.c calls this at its next call) */
+static void chan_drop_cb(void *ctx, unsigned c) {
+    worker_t *w = ctx;
+    unsigned n = dq_chan_drop(&w->chan[c]);
+    w->cnt.lost += n;
+    w->inflight_all -= n;
+}
+
 static unsigned total_inflight(const worker_t *w) {
     return w->inflight_all;
 }
@@ -92,16 +100,13 @@ static void handle_answers(worker_t *w, int g, uint64_t now) {
         if (pr < 0) { w->cnt.malformed++; continue; }
         if (r->chan >= w->nchan) { w->cnt.foreign++; continue; }
         dq_chan_t *ch = &w->chan[r->chan];
-        if (rp.id > ch->mask) { w->cnt.unmatched++; continue; }   /* an ID this channel never gave out */
-        uint64_t st = ch->sent_ns[rp.id];
-        if (st == 0) { w->cnt.unmatched++; continue; }   /* a late answer (counted lost already) or a duplicate */
-        ch->sent_ns[rp.id] = 0;
-        ch->inflight--;
+        uint64_t st;
+        if (!dq_chan_take(ch, rp.id, &st)) { w->cnt.unmatched++; continue; }   /* an ID nobody waits for: an answer after the timeout (counted lost already), a second answer, an ID this channel never gave out */
         w->inflight_all--;
         uint64_t lat = now > st ? now - st : 0;
         w->cnt.completed++;
-        w->cnt.recv_bytes += r->len;
-        if (pr == 1) w->cnt.malformed++;
+        w->cnt.recv_bytes += r->wire ? r->wire : r->len;   /* (a TCP answer that was kept in part: the bytes it had) */
+        if (pr == 1 && !r->wire) w->cnt.malformed++;      /* (cut records of an answer we cut are not the server's fault) */
         if (rp.tc) w->cnt.truncated++;   /* still a completed answer (its RCODE counted too); an RRL slip is one of these (TC=1, nothing else) */
         w->cnt.rcode[rp.rcode <= 15 ? rp.rcode : 16]++;
         dq_hist_add(&w->hist, lat);
@@ -265,7 +270,12 @@ static void *worker_main(void *arg) {
 }
 
 /* ---------------------------------------------------------------- the reflector threads and the timer */
-typedef struct { dq_sock_t s; bool mmsg, tcp; unsigned close_after; pthread_t th; const atomic_bool *stop; } refl_t;
+typedef struct { dq_sock_t s; bool mmsg, tcp, started; unsigned close_after; pthread_t th; const atomic_bool *stop; } refl_t;
+
+static void refl_join(refl_t *r, unsigned n) {
+    for (unsigned i = 0; i < n; i++)
+        if (r[i].started) { pthread_join(r[i].th, NULL); r[i].started = false; }
+}
 
 static void *refl_main(void *arg) {
     refl_t *r = arg;
@@ -392,7 +402,8 @@ static int check_chan_limit(const dq_io_ops_t *ops, const dq_cfg_t *cfg, unsigne
     }
     uint64_t lim = dq_fd_limit(), need = total + nthr + (cfg->null_target ? nthr + (cfg->qo.tcp ? total : 0) : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
     if (need > lim) {
-        uint64_t most = lim > 32 + 2ull * nthr ? (lim - 32 - 2ull * nthr) / nthr : 0;
+        uint64_t fixed = 32 + nthr + (cfg->null_target ? nthr : 0), per = (uint64_t)nthr * (cfg->null_target && cfg->qo.tcp ? 2 : 1);   /* (a TCP reflector in this process holds the other end of every connection) */
+        uint64_t most = lim > fixed ? (lim - fixed) / per : 0;
         snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " sockets need about %" PRIu64 " open files, the limit is %" PRIu64 " (RLIMIT_NOFILE, ulimit -n; the hard limit is as far as dnsqps raises it): at most -c %" PRIu64 " with -T %u",
                  nthr, nchan, total, need, lim, most, nthr);
         return -1;
@@ -448,6 +459,9 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
                 refl[i].tcp = cfg->qo.tcp;
                 refl[i].close_after = cfg->reflect_close_after;
                 nrefl++;
+                /* a TCP reflector accepts from the start: the connections of -c are made when the I/O path opens, before the run, and a listen backlog is
+                 * short (FreeBSD kern.ipc.soacceptqueue 128) */
+                if (cfg->qo.tcp && pthread_create(&refl[i].th, NULL, refl_main, &refl[i]) == 0) refl[i].started = true;
             }
         }
         snprintf(cfg->server, sizeof cfg->server, "127.0.0.1");
@@ -583,6 +597,7 @@ raw_failed:
             }
         }
         if (!okmem) { snprintf(err, errlen, "out of memory"); goto out; }
+        if (ops->bind) ops->bind(w->io, w->chan, chan_drop_cb, w);
     }
 
     const char *mode = cfg->rate ? "open loop" : "closed loop";
@@ -607,8 +622,9 @@ raw_failed:
     if (hooks && hooks->ready && hooks->ready(hooks->ctx) < 0) { snprintf(err, errlen, "the run was not started"); goto out; }
 
     for (unsigned i = 0; i < nrefl; i++) {
+        if (refl[i].started) continue;
         refl[i].mmsg = strcmp(ops->name, "mmsg") == 0;
-        pthread_create(&refl[i].th, NULL, refl_main, &refl[i]);
+        if (pthread_create(&refl[i].th, NULL, refl_main, &refl[i]) == 0) refl[i].started = true;
     }
     unsigned started = 0;
     for (unsigned i = 0; i < nthr; i++) {
@@ -620,7 +636,7 @@ raw_failed:
         atomic_store(&g_go, true);
         for (unsigned i = 0; i < started; i++) pthread_join(ws[i].th, NULL);
         atomic_store(&rstop, true);
-        for (unsigned i = 0; i < nrefl; i++) pthread_join(refl[i].th, NULL);
+        refl_join(refl, nrefl);
         snprintf(err, errlen, "cannot start the worker threads");
         goto out;
     }
@@ -676,7 +692,7 @@ raw_failed:
     if (cfg->null_target) snprintf(rep->server, sizeof rep->server, "null target (%s)", cfg->null_sink ? "sink" : "reflector");
     else snprintf(rep->server, sizeof rep->server, "%s:%d", cfg->server, cfg->port);
     atomic_store(&rstop, true);
-    for (unsigned i = 0; i < nrefl; i++) pthread_join(refl[i].th, NULL);
+    refl_join(refl, nrefl);
     rc = 0;
 out:
     atomic_store(&rstop, true);
@@ -684,6 +700,7 @@ out:
         for (unsigned i = 0; i < nthr; i++) free_worker(&ws[i], ops, i < nopen);
         free(ws);
     }
+    refl_join(refl, nrefl);   /* (a reflector that was started early must stop before its socket is closed) */
     for (unsigned i = 0; i < nrefl; i++) dq_close(refl[i].s);
     if (sink_s != DQ_BADSOCK) dq_close(sink_s);
     free(refl);

@@ -205,8 +205,8 @@ until grep -q 'reflecting' "$T/refl_tcp2.log" 2>/dev/null; do
     sleep 0.1
 done
 "$DQ" -r -s 127.0.0.1 -p "$TPORT" -z "$T/names.txt" +tcp +keepopen -N 3000 -T 1 -c 2 --json > "$T/t4.json" 2>"$T/t4.err"; rc=$?
-d=$(jnum completed < "$T/t4.json"); sc=$(jnum server_closes < "$T/t4.json"); lo=$(jnum lost < "$T/t4.json")
-[ "$rc" -eq 0 ] && [ "$((${d:-0} + ${lo:-0}))" -eq 3000 ] && [ "${lo:-3000}" -le 150 ] && [ "${sc:-0}" -ge 20 ] 2>/dev/null || fail "a server that closes: exit $rc, completed ${d:-?}, lost ${lo:-?}, closed by the server ${sc:-?} ($(head -1 "$T/t4.err"))"
+d=$(jnum completed < "$T/t4.json"); sc=$(jnum server_closes < "$T/t4.json"); rs=$(jnum resets < "$T/t4.json"); lo=$(jnum lost < "$T/t4.json")
+[ "$rc" -eq 0 ] && [ "$((${d:-0} + ${lo:-0}))" -eq 3000 ] && [ "${lo:-3000}" -le 150 ] && [ "$((${sc:-0} + ${rs:-0}))" -ge 20 ] 2>/dev/null || fail "a server that closes: exit $rc, completed ${d:-?}, lost ${lo:-?}, closed by the server ${sc:-?} ($(head -1 "$T/t4.err"))"
 kill "$TREFL2" 2>/dev/null
 wait "$TREFL2" 2>/dev/null
 # nobody listens: a clear message
@@ -224,7 +224,9 @@ wait "$TREFL3" 2>/dev/null
 [ "$((t1 - t0))" -le 20 ] && grep -q 'giving up' "$T/t5.err" || fail "a TCP server that goes away: the run took $((t1 - t0)) s, message: $(head -1 "$T/t5.err")"
 # the refusals
 out=$("$DQ" -r -d "$T/queries.txt" +tcp --io netmap 2>&1 >/dev/null); rc=$?
-[ "$rc" -eq 2 ] && echo "$out" | grep -q '+tcp runs on sockets' || fail "+tcp with --io netmap: exit $rc ($out)"
+[ "$rc" -eq 2 ] && echo "$out" | grep -q '+tcp runs on stream sockets' || fail "+tcp with --io netmap: exit $rc ($out)"
+out=$("$DQ" -r -d "$T/queries.txt" +tcp --io mmsg 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q '+tcp runs on stream sockets' || fail "+tcp with --io mmsg: exit $rc ($out)"
 out=$("$DQ" -r -d "$T/queries.txt" +keepopen 2>&1 >/dev/null); rc=$?
 [ "$rc" -eq 2 ] && echo "$out" | grep -q 'needs +tcp' || fail "+keepopen without +tcp: exit $rc ($out)"
 out=$("$DQ" -r -d "$T/queries.txt" +tcp --pipeline 4 2>&1 >/dev/null); rc=$?

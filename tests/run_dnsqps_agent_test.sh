@@ -100,6 +100,21 @@ l0=$(sed -n 's/^\[Local\] sent \([0-9]*\),.*/\1/p' "$W/r1.err")
 grep -q '"p99":' "$W/r1.json" || fail "no merged latency"
 echo "ok: controller + 2 agents ($TARGET): sent $sent, completed $done_, shares $l0/$a1/$a2"
 
+# DNS over TCP shared among the senders: the senders run the controller's options, so the merged report is a TCP report (the line, the connects of all of them)
+if [ "$TARGET" = "the reflector" ]; then
+    "$DQ" -r --reflect "127.0.0.1:$PORT" +tcp > "$W/refl_tcp.log" 2>&1 &
+    PIDS="$PIDS $!"
+    kari_wait_log "$W/refl_tcp.log" reflecting 10 || fail "the TCP reflector did not start"
+fi
+# shellcheck disable=SC2086
+"$DQ" -r --agents "127.0.0.1:$A1,127.0.0.1:$A2" $CTL +tcp -N 3000 --json > "$W/r1t.json" 2> "$W/r1t.err"; rc=$?
+sent=$(jnum sent < "$W/r1t.json"); done_=$(jnum completed < "$W/r1t.json"); cn=$(jnum connects < "$W/r1t.json")
+[ "$rc" -eq 0 ] && [ "${sent:-0}" = "3000" ] && [ "${done_:-0}" -ge 2900 ] && [ "${cn:-0}" -ge 100 ] && grep -q '"tcp":{"keepopen":false' "$W/r1t.json" || fail "TCP with two agents: exit $rc, sent ${sent:-?}, completed ${done_:-?}, connects ${cn:-?}, $(head -c 300 "$W/r1t.json")"
+# shellcheck disable=SC2086
+"$DQ" -r --agents "127.0.0.1:$A1,127.0.0.1:$A2" $CTL +tcp +keepopen -N 3000 > "$W/r1k.out" 2> "$W/r1k.err"; rc=$?
+[ "$rc" -eq 0 ] && grep -q 'TCP:                  connections kept open' "$W/r1k.out" || fail "TCP report of the merged run: exit $rc, $(grep 'TCP' "$W/r1k.out")"
+echo "ok: TCP through the controller and 2 agents ($TARGET): sent $sent, completed $done_, connects $cn"
+
 # the text report, an open loop shared among the senders (-Q 3000: 1000 each), interval lines of the sum
 # shellcheck disable=SC2086
 "$DQ" -r --agents "127.0.0.1:$A1,127.0.0.1:$A2" $CTL -Q 3000 -l 3.5 -S 1 > "$W/r2.out" 2> "$W/r2.err"; rc=$?

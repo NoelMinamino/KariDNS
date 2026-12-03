@@ -234,6 +234,11 @@ typedef struct {
 } dq_chan_t;
 /* slots per channel for n channels (a power of two, DQ_SLOTS for a few channels, at least 1024) */
 uint32_t dq_chan_slots(unsigned nchan);
+/* an answer with this ID came: true when a query of ours is waiting for it (the slot is freed, sent_ns is when it was sent), false for an ID nobody waits for (a late or a
+ * second answer, or an ID this channel never gave out) */
+bool dq_chan_take(dq_chan_t *ch, uint32_t id, uint64_t *sent_ns);
+/* gives up every query outstanding on the channel (its connection is gone); how many */
+unsigned dq_chan_drop(dq_chan_t *ch);
 /* the slots next+from .. next+to-1 (the low bits, mask) get ts: a send stamps its queries, a send that took fewer clears the rest with ts = 0 */
 void dq_chan_mark(dq_chan_t *ch, unsigned from, unsigned to, uint64_t ts);
 uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want);   /* up to `want` free slots in a row from ch->next (after skipping the busy ones): the IDs of the next batch; 0 when all are busy */
@@ -331,7 +336,7 @@ typedef struct {
 } dq_target_t;
 
 typedef struct { const uint8_t *buf; uint16_t len; } dq_tx_t;
-typedef struct { const uint8_t *buf; uint16_t len; uint16_t chan; } dq_rx_t;
+typedef struct { const uint8_t *buf; uint16_t len; uint16_t chan; uint16_t wire; } dq_rx_t;   /* wire: the length of the message on the wire when more than len octets were kept (a TCP answer beyond DQ_RXMAX), else 0 */
 typedef struct dq_io dq_io_t;
 
 typedef struct {
@@ -351,6 +356,9 @@ typedef struct {
     int (*pick)(dq_io_t *io, unsigned start);
     /* TCP only: adds what the connections did to the counters (at the end of the run) */
     void (*stats)(dq_io_t *io, dq_counts_t *c);
+    /* TCP only: the channels' ID slots (the queries outstanding on a connection are what the worker has in its slots), and a function to call when a connection was lost with queries
+     * on it: the worker gives those up at once (counts them lost, frees the slots) instead of at the timeout */
+    void (*bind)(dq_io_t *io, dq_chan_t *chans, void (*drop)(void *ctx, unsigned chan), void *ctx);
 } dq_io_ops_t;
 
 extern const dq_io_ops_t dq_io_sendto, dq_io_mmsg, dq_io_xdp, dq_io_netmap, dq_io_tcp;

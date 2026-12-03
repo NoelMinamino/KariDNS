@@ -532,8 +532,8 @@ int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {
         return -1;
     }
     if (c->qo.tcp) {   /* RFC 7766: DNS over TCP runs on stream sockets, whatever the kernel-bypass paths do with datagrams */
-        if (c->io == DQ_IO_XDP || c->io == DQ_IO_NETMAP || c->srcpfx.on || (c->io == DQ_IO_AUTO && c->iface[0])) {
-            snprintf(err, errlen, "+tcp runs on sockets: the kernel-bypass paths (--io=xdp, --io=netmap, --iface, -b ADDR/LEN) send UDP only");
+        if (c->io != DQ_IO_AUTO || c->iface[0] || c->srcpfx.on) {   /* (--io=sendto|mmsg would be taken and ignored: refused too) */
+            snprintf(err, errlen, "+tcp runs on stream sockets of its own: --io, --iface and -b ADDR/LEN choose a datagram path and do not apply (the kernel-bypass paths send UDP only)");
             return -1;
         }
         if (c->null_sink) { snprintf(err, errlen, "--null-target=sink takes no TCP: a sink never answers or closes (use --null-target=reflect)"); return -1; }

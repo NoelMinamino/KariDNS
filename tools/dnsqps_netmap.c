@@ -214,7 +214,7 @@ static bool nm_describe(dq_io_t *p, char *buf, size_t len) {
     return true;
 }
 
-const dq_io_ops_t dq_io_netmap = { "netmap", nm_open_io, NULL, nm_recv, nm_close_io, nm_send_frames, nm_describe, NULL, NULL };
+const dq_io_ops_t dq_io_netmap = { "netmap", nm_open_io, NULL, nm_recv, nm_close_io, nm_send_frames, nm_describe, NULL, NULL, NULL };
 
 /* the raw reflector of the tests: --reflect ADDR:PORT --io=netmap --iface vale0:r --src-mac MAC */
 int dq_netmap_reflect(const dq_cfg_t *c, const atomic_bool *stop, char *err, size_t errlen) {

@@ -36,6 +36,27 @@ void dq_chan_mark(dq_chan_t *ch, unsigned from, unsigned to, uint64_t ts) {
     for (unsigned i = from; i < to; i++) ch->sent_ns[(ch->next + i) & ch->mask] = ts;
 }
 
+bool dq_chan_take(dq_chan_t *ch, uint32_t id, uint64_t *sent_ns) {
+    if (id > ch->mask) return false;
+    uint64_t st = ch->sent_ns[id];
+    if (st == 0) return false;
+    ch->sent_ns[id] = 0;
+    ch->inflight--;
+    *sent_ns = st;
+    return true;
+}
+
+unsigned dq_chan_drop(dq_chan_t *ch) {
+    unsigned n = 0;
+    for (uint32_t i = 0; i <= ch->mask && ch->inflight; i++) {
+        if (!ch->sent_ns[i]) continue;
+        ch->sent_ns[i] = 0;
+        ch->inflight--;
+        n++;
+    }
+    return n;
+}
+
 uint32_t dq_chan_slots(unsigned nchan) {
     /* 4 Mi slots (32 MiB) for the worker at most, but each channel keeps 1024 (8 KiB: 60000 channels are about 470 MiB) */
     uint32_t s = DQ_SLOTS;

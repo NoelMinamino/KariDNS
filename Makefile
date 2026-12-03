@@ -79,7 +79,7 @@ FUZZ_DNSQPS_RESP_SRCS = tests/fuzz/fuzz_dnsqps_resp.c tools/dnsqps_resp.c tools/
 FUZZ_DNSQPS_ARGS_TARGET = tests/fuzz/fuzz_dnsqps_args
 FUZZ_DNSQPS_ARGS_SRCS = tests/fuzz/fuzz_dnsqps_args.c tools/dnsqps_opts.c tools/dnsqps_query.c tools/dnsqps_frame.c tools/dnsqps_plat.c $(DNSQPS_LIB_SRCS)
 FUZZ_DNSQPS_TCP_TARGET = tests/fuzz/fuzz_dnsqps_tcp
-FUZZ_DNSQPS_TCP_SRCS = tests/fuzz/fuzz_dnsqps_tcp.c tools/dnsqps_tcp.c tools/dnsqps_resp.c tools/dnsqps_frame.c tools/dnsqps_plat.c
+FUZZ_DNSQPS_TCP_SRCS = tests/fuzz/fuzz_dnsqps_tcp.c tools/dnsqps_resp.c tools/dnsqps_frame.c tools/dnsqps_plat.c
 FUZZ_DNSQPS_MSG_TARGET = tests/fuzz/fuzz_dnsqps_msg
 FUZZ_DNSQPS_MSG_SRCS = tests/fuzz/fuzz_dnsqps_msg.c tools/dnsqps_agent.c tools/dnsqps_stats.c tools/dnsqps_opts.c tools/dnsqps_query.c tools/dnsqps_frame.c tools/dnsqps_plat.c $(DNSQPS_LIB_SRCS)
 
