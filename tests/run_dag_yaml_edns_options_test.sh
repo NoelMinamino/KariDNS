@@ -96,7 +96,7 @@ EOF
 
 "$KARIDNS" -f "$CONF_FILE" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" || true
 
 echo "=== 1. Testing YAML Output with EDNS COOKIE ==="
 run_check "YAML output contains COOKIE CLIENT and STATUS" \
