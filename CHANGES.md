@@ -541,6 +541,9 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
   instead of about 25 % (66 % on a Raspberry Pi 4). New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`,
   `.res_pressed_s`, `.res_ask_looks`, `.res_ask_skipped`, `.res_trusted_set`, `.res_trusted_gone`; `.res_stale` now
   counts set bits whose chunk was not looked at within 2 s, and the misses while page reclaim withdraws the trust.
+  FreeBSD's `mincore(2)` reports a mapped page as not resident when another thread changes the process's map during the
+  call (kern_mincore() restarts its scan and zeroes what it had written): such a page is asked about again alone, up to
+  four times, before its bit is cleared (`.res_mincore_retry`); this lowers the odds of a false "gone" and does not rule it out.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).
