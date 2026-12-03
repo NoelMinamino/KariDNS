@@ -75,6 +75,8 @@ run() {
 count() { grep -c "^pkg $1" "$T/log"; }
 
 run ok perl5 sqlite3
+# pkg itself first (pkg bootstrap -f), before the first catalogue is fetched: the catalogue is not fetched a second time for the new pkg's schema
+[ "$(sed -n 1p "$T/log")" = "pkg bootstrap -f -y" ] && [ "$(count bootstrap)" = 1 ] && ok "pkg is brought up to date before the first update, once" || { bad "pkg bootstrap first"; cat "$T/log"; }
 [ $RC = 0 ] && [ "$(count update)" = 1 ] && [ "$(count 'install -y perl5 sqlite3')" = 1 ] && [ ! -f "$T/repos/zz-karidns-ci-mirror.conf" ] \
     && ok "configured mirrors: one update, one install, no override" || { bad "configured mirrors (rc $RC)"; cat "$T/out"; }
 
