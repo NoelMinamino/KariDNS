@@ -1878,6 +1878,15 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   `zone.caa.tag-syntax`, `zone.zonemd.digest-length`, `zone.tlsa.data-length`; a text form the parser refuses is `zone.syntax`).
   A text APL item that is not `[!]family:address/prefix` (family 1 or 2, a prefix in range, RFC 3123 §5) is an error of its line, `zone.apl.item`, as the same RDATA is
   refused in the other forms; an APL with no items is valid.
+  More generally, a text record whose RDATA cannot be written in wire form for its type (an MX without a name, a TXT without a string, TLSA data that is not hex, a number
+  out of range, ...) is an error of its line, `zone.rdata.unencodable` (BIND refuses such a zone too). At the first start the zone is not loaded and answers SERVFAIL
+  until it is reloaded; at a reload the version served before stays, `karictl reload` says that the zone failed, and the log names the zone and `file:line`
+  (`offset=` is the byte offset in that file). Before 0.7.0 such a record was left out with a warning and the rest of the zone was served. tinydns data lines do not pass
+  the text parser and still leave such a record out; an UPDATE or a transfer with such an RR is refused as a whole.
+  Text RDATA that the encoder used to take although its type does not allow it is an error of its line too: an X25 address that is not decimal digits
+  (`zone.x25.address`, RFC 1183 §3.1), a GPOS longitude, latitude or altitude that is not a decimal number (`zone.gpos.coordinate`,
+  RFC 1712 §3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (`zone.rdata.type-name`, RFC 4034 §3.2, §4.2,
+  RFC 3597 §5), and an A6 without its address suffix or prefix name (`zone.a6.fields`, RFC 2874 §3.1.1).
 - **`\# <length> <hex>`** (RFC 3597 §5): the hex digits may be split over any number of tokens, for every type, as far as the
   limit of a record line allows (512 fields; a line with more is a zone file error, use `( )` and fewer, longer tokens).
   The tokens are the RDATA octets whatever the type's own text form is, so the same record with 3 tokens or with 100 is

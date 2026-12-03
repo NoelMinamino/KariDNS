@@ -297,7 +297,7 @@ EOF
 same "...no version was written" "$(q "SELECT count(*) FROM karidns_zone_versions")" "$v0"
 printf 'rr z.example.test. 60 MX 10\n' > "$CH"
 aexp "an MX without a target" 1 --changes "$CH" example.test
-errhas "...refused before anything is written" "No records found"
+errhas "...refused before anything is written" "cannot be encoded in wire format"
 aexp "a change file that is not there" 1 --changes "$T/nope.txt" example.test
 printf 'rr www.nozone.test. 60 A 192.0.2.1\n' > "$CH"
 aexp "a zone that is not there" 1 --changes "$CH" nozone.test

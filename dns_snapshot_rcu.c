@@ -2564,20 +2564,13 @@ static void log_out_of_zone_record(const dns_record_t *rec, void *ud) {
          rec->name ? rec->name : "", rec->type ? rec->type : "");
 }
 
-static void log_unencodable_record(const dns_record_t *rec, void *ud) {
-  out_of_zone_log_t *l = ud;
-  if (l->logged >= OUT_OF_ZONE_LOG_MAX) return;
-  l->logged++;
-  syslog(LOG_WARNING, "[Zone] zone '%s': ignoring record '%s' %s: its RDATA cannot be encoded "
-         "(karicheck shows the reason)", l->zone, rec->name ? rec->name : "", rec->type ? rec->type : "");
-}
-
 /* X-32, S5 B-2: 書けないレコードを 1 件ずつ除き (警告は 1 回に OUT_OF_ZONE_LOG_MAX 行まで、残りは件数)、残りで続ける。
  * ゾーンファイルの読み込みも、AXFR/IXFR で受けたゾーンも、UPDATE を当てたゾーンも同じ扱い (公開するイメージには
  * serialize_dns_record() で書けないレコードを入れられない)。build_zone_index() の前に呼ぶ。除いた件数を返す。 */
 size_t zone_drop_unencodable_logged(zone_arena_t *a, const char *zone, const char *from) {
-  out_of_zone_log_t bad = { zone, 0 };
-  size_t bad_count = zone_arena_drop_unencodable(a, log_unencodable_record, &bad);
+  /* A text record whose RDATA cannot be encoded is refused by the parser (zone_text_rdata_check()), the tinydns parser checks its numeric fields, and an RR of a transfer or an
+   * UPDATE is checked on the wire (dns_rdata_structure_check()): no record is known that reaches this guard, so it only counts. */
+  size_t bad_count = zone_arena_drop_unencodable(a, NULL, NULL);
   if (bad_count > 0)
     syslog(LOG_WARNING, "[Zone] zone '%s': ignored %zu record(s) that cannot be encoded from %s", zone, bad_count, from);
   return bad_count;
@@ -2727,10 +2720,10 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
       if (parse_err.error_message) {
-          syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s': %s (offset=%zu, file=%s)",
+          syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s': %s (%s:%zu, offset=%zu)",
                  entry->domain, file, parse_err.error_message,
-                 parse_err.error_offset,
-                 parse_err.file_path ? parse_err.file_path : file);
+                 parse_err.file_path ? parse_err.file_path : file, parse_err.error_line,
+                 parse_err.error_offset);
       } else {
           syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s'", entry->domain, file);
       }

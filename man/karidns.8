@@ -1240,7 +1240,24 @@ SMIMEA hash sizes, which KariDNS does. \fBkaricheck zone\fR reports each
 \fBzone.syntax\fR). A text APL item that is not \fB[!]family:address/prefix\fR
 (family 1 or 2, a prefix in range, RFC 3123 \[u00A7]5) is an error of its line,
 \fBzone.apl.item\fR, as the same RDATA is refused in the other forms; an APL
-with no items is valid.
+with no items is valid. More generally, a text record whose RDATA cannot be
+written in wire form for its type (an MX without a name, a TXT without a string,
+TLSA data that is not hex, a number out of range, ...) is an error of its line,
+\fBzone.rdata.unencodable\fR (BIND refuses such a zone too). At the first start
+the zone is not loaded and answers SERVFAIL until it is reloaded; at a reload
+the version served before stays, \fBkarictl reload\fR says that the zone failed,
+and the log names the zone and \fBfile:line\fR (\fBoffset=\fR is the byte offset
+in that file). Before 0.7.0 such a record was left out with a warning and the
+rest of the zone was served. tinydns data lines do not pass the text parser and
+still leave such a record out; an UPDATE or a transfer with such an RR is
+refused as a whole. Text RDATA that the encoder used to take although its type
+does not allow it is an error of its line too: an X25 address that is not
+decimal digits (\fBzone.x25.address\fR, RFC 1183 \[u00A7]3.1), a GPOS longitude,
+latitude or altitude that is not a decimal number (\fBzone.gpos.coordinate\fR,
+RFC 1712 \[u00A7]3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a
+mnemonic nor \fBTYPEnnn\fR (\fBzone.rdata.type\-name\fR, RFC 4034 \[u00A7]3.2,
+\[u00A7]4.2, RFC 3597 \[u00A7]5), and an A6 without its address suffix or prefix
+name (\fBzone.a6.fields\fR, RFC 2874 \[u00A7]3.1.1).
 .IP \(bu 2
 \fB\fB\e# <length> <hex>\fB\fR (RFC 3597 \[u00A7]5): the hex digits may be split
 over any number of tokens, for every type, as far as the limit of a record line

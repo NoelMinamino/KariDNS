@@ -82,8 +82,6 @@ typedef struct {
     char first_tinydns_out_of_zone[DNS_NAME_TEXT_SIZE];
     /* records dropped because their RDATA cannot be written in wire format (the server leaves them out with a warning; the importer
      * refuses the zone: karicheck reports them as errors), and the owner and type of the first */
-    size_t unencodable;
-    char first_unencodable[DNS_NAME_TEXT_SIZE + 24];
     bool include_refused;
     int diag_code;      /* the code of a failed parse more specific than zone.syntax (parse_error_t.diag_code), 0 = zone.syntax */
 } zrows_info_t;

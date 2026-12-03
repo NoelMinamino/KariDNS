@@ -28,6 +28,7 @@ fail() {
 }
 
 echo "[+] Testing invalid ZONEMD scheme and halg range checks in karicheck..."
+# (a text line with a scheme or a hash algorithm above 255 is a parse error since 0.7, so each value has a zone file of its own and karicheck refuses the zone)
 
 OUT=$("$KARICHECK" zone example. tests/zones/zonemd_invalid_val.zone 2>&1 || true)
 echo "$OUT"
@@ -39,6 +40,8 @@ else
     fail "Expected scheme warning exactly 1 time, got $SCHEME_WARN_COUNT."
 fi
 
+OUT=$("$KARICHECK" zone example. tests/zones/zonemd_invalid_halg.zone 2>&1 || true)
+echo "$OUT"
 HALG_WARN_COUNT=$(echo "$OUT" | grep -c "ZONEMD hash algorithm '257' is not a valid number (0-255)" || true)
 if [ "$HALG_WARN_COUNT" -eq 1 ]; then
     echo "[+] Hash algorithm range check warning confirmed (exactly 1 time)."

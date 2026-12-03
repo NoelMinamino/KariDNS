@@ -141,7 +141,7 @@ zone_case aaaa_bad    1 "Syntax error in" 'x AAAA gggg::1'
 zone_case gpos_bad    1 "Syntax error in" 'g GPOS 1 2'
 zone_case cname_soa   1 "coexists with other record type 'SOA'" '@ CNAME x.z.example.'
 # an RDATA problem that is also unserializable must say so (the server would drop the record)
-zone_case unserial    1 "cannot be serialized to wire format" '_s._tcp SRV 1 2 70000 ns.z.example.'
+zone_case unserial    1 "SRV port '70000' out of range (0-65535)" '_s._tcp SRV 1 2 70000 ns.z.example.'
 
 # ---- lint warnings: reported, exit status stays 0 ----------------------------------------------------
 zone_case caa_bits    0 "sets undefined flag bits (0x01)" 'c CAA 1 issue "x"'
@@ -151,7 +151,7 @@ zone_case n3p_alg     0 "only 1 (SHA-1) is defined (RFC 5155 section 4.1.1)" '@ 
 zone_case n3p_salt    0 "uses salt AABB; operators SHOULD NOT use a salt (RFC 9276 section 3.1)" '@ NSEC3PARAM 1 0 0 AABB'
 zone_case n3p_nochain 0 "has no NSEC3 RRs with the parameters of the NSEC3PARAM the server uses" '@ NSEC3PARAM 1 0 0 -'
 zone_case zonemd_apex 0 "is not at the zone apex" 'zm ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899'
-zone_case csync_type  0 "CSYNC record contains unknown type 'BOGUS'" '@ CSYNC 66 3 A BOGUS'
+zone_case csync_type  1 "CSYNC type bit map names a type" '@ CSYNC 66 3 A BOGUS'   # (a warning, and the record served without the type, before the parser refused it)
 # RFC 6742 2.4.1.2: the FQDN of an LP MUST NOT be its owner name (text form, relative and absolute, and the "\#" form)
 zone_case lp_owner    0 "LP record 'l.z.example.': the FQDN is the owner name itself" 'l LP 10 l'
 zone_case lp_owner_abs 0 "LP record 'l.z.example.': the FQDN is the owner name itself" 'l LP 10 L.Z.EXAMPLE.'
@@ -167,6 +167,14 @@ zone_case apl_family  1 "(RFC 3123 section 5)" 'a APL 3:192.0.2.0/8'
 zone_case apl_garbage 1 "APL item is not [!]family:address/prefix" 'a APL 1:192.0.2.0/24 garbage'
 zone_case apl_good    0 "0 error(s), 0 warning(s)" 'a APL 1:192.0.2.0/24 !2:2001:db8::/32'
 zone_case apl_empty   0 "0 error(s), 0 warning(s)" 'a APL'
+# invalid data that the text form used to take (RFC 1183 3.1, RFC 1712 3, RFC 4034 3.2 / 4.2, RFC 7477 2.1.1, RFC 2874 3.1.1)
+zone_case x25_alpha   1 "X25 needs one address of at least 4 decimal digits" 'a X25 "31106abc"'
+zone_case gpos_text   1 "GPOS needs three decimal numbers" 'a GPOS x y z'
+zone_case gpos_range  0 "0 error(s)" 'a GPOS -32.6882 116.8652 10.0'   # (the example of RFC 1712 has no range to refuse)
+zone_case nsec_type   1 "NSEC type bit map names a type" 'a NSEC next.z.example. A BOGUSTYPE'
+zone_case rrsig_type  1 "RRSIG type covered is not a type mnemonic" 'a RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
+zone_case a6_noname   1 "A6 needs the prefix length" 'a A6 64 ::1:2:3:4'
+zone_case a6_good     0 "0 error(s)" 'a A6 128 prefix.z.example.'
 
 # ---- DNSSEC parameter errors -------------------------------------------------------------------------
 zone_case n3p_optout  1 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
@@ -212,8 +220,8 @@ u WKS 192.0.2.1 udp 53
 s WKS 192.0.2.1 TCP smtp HTTP 443
 d WKS 192.0.2.1 UDP domain biff'
 # a port the server cannot encode: warning for the port and error for the record (the server leaves it out)
-zone_case wks_port    1 "1 error(s), 1 warning(s)" 'w WKS 192.0.2.1 TCP smtp 70000'
-zone_case wks_badname 1 "1 error(s), 1 warning(s)" 'w WKS 192.0.2.1 UDP exec'
+zone_case wks_port    1 "WKS record port '70000' for name 'w.z.example.' is neither a number" 'w WKS 192.0.2.1 TCP smtp 70000'
+zone_case wks_badname 1 "WKS record port 'exec' for name 'w.z.example.' is neither a number" 'w WKS 192.0.2.1 UDP exec'
 
 # ---- counting (K-04): warnings that were printed but not counted before ----------------------------------
 zone_case count_ds    0 "0 error(s), 1 warning(s)" 'k DS 1 8 1 0123456789abcdef0123456789abcdef01234567'

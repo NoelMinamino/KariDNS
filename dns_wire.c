@@ -4212,7 +4212,10 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 }
                 // プレフィックス名 (prefix_len > 0 のとき必須, 非圧縮)
                 if (prefix_len > 0) {
-                    const char *pfx_name = (rec->rdata_count >= 3) ? rec->rdata[2] : ".";
+                    /* (the text is "len suffix name"; with a prefix of 128 there is no suffix: "len name") */
+                    const int ni = suffix_bytes > 0 ? 2 : 1;
+                    if (rec->rdata_count <= ni) return -1;
+                    const char *pfx_name = rec->rdata[ni];
                     long w = write_uncompressed_name_ext(res, offset, max_res_len, pfx_name, false);   /* D17-4 */
                     if (w < 0) return -1;
                     offset += (size_t)w;
