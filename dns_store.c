@@ -1226,14 +1226,19 @@ static unsigned st_mc_confirm(const uint8_t *base, uint64_t from, size_t n, char
   for (size_t i = 0; i < n; i++) {
     const uint64_t p = from + i;
     if ((vec[i] & 1) || !((words[(p >> 6) - (from >> 6)] >> (p & 63)) & 1u)) continue;
-    const unsigned tries = st_mc_take(ST_MC_CONFIRM);          /* (ST_MC_CONFIRM_RATE a second: past it, "not resident" stands) */
-    if (tries == 0) {
-      atomic_fetch_add_explicit(&g_res_mc_capped, 1, memory_order_relaxed);
-      continue;
+    bool in = false, capped = false;
+    for (unsigned k = 0; k < ST_MC_CONFIRM && !in; k++) {     /* (each call takes one of the second's ST_MC_CONFIRM_RATE: past them, "not resident" stands) */
+      if (!st_mc_take(1)) {
+        capped = true;
+        break;
+      }
+      in = st_mincore_page_n(base + (i << ST_NF_PAGE_SHIFT), 1) == 1;
     }
-    if (st_mincore_page_n(base + (i << ST_NF_PAGE_SHIFT), tries) == 1) {
+    if (in) {
       vec[i] |= 1;
       fixed++;
+    } else if (capped) {
+      atomic_fetch_add_explicit(&g_res_mc_capped, 1, memory_order_relaxed);
     }
   }
   if (fixed && st_mc_take(1)) {

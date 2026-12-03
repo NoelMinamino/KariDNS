@@ -6021,11 +6021,18 @@ static void test_image_residency_mincore_restart(void) {
   uint64_t p0, last;
   img_page_of(s, zid[15], &sn, &p0, &last);
   for (uint32_t i = 0; i < 16; i++) img_read(s, zid[i]);                 /* (the used pages mapped in this process) */
-  (void)store_test_residency_sweep();                                   /* (the seed: their bits set) */
+  (void)store_test_residency_sweep();                                   /* (the seed, done before the thread starts) */
+  /* the bits of the pages the kernel calls mapped are set by the test, not left to the seed: the seed's look sets a bit only for a page it found mapped, and that look itself can meet a
+   * change of the map (the store's threads after the open) and report the pages not resident: only a set bit is asked about again (st_mc_confirm()); a clear one costs a park */
   unsigned mapped = 0;
   bool map_at[256] = { false };
   CHECK(last < 256);
-  for (uint64_t q = 0; q <= last && q < 256; q++) mapped += map_at[q] = store_test_seg_bit(s, sn, q, 2) == 1 && store_test_seg_bit(s, sn, q, -1) == 1;
+  for (uint64_t q = 0; q <= last && q < 256; q++)
+    if (store_test_seg_bit(s, sn, q, 2) == 1) {
+      (void)store_test_seg_bit(s, sn, q, 1);
+      map_at[q] = true;
+      mapped++;
+    }
   CHECK(mapped >= 1);
   store_residency_counts_t r0, r1;
   store_residency_counts(&r0);
@@ -6037,6 +6044,7 @@ static void test_image_residency_mincore_restart(void) {
       if (map_at[q]) (void)store_test_seg_bit(s, sn, q, 1);                 /* (the bits of the mapped pages set again: every round asks about each of them) */
     for (uint64_t q = 0; q <= last; q += 64) (void)store_test_seg_bit(s, sn, q, 3);     /* (every chunk as if not looked at for long: the sweep looks at all of them) */
     (void)store_test_residency_sweep();
+    usleep(16000);                                                       /* (a slice of the residency thread a tick, as it runs: the re-checks stay within their calls of a second) */
   }
   atomic_store(&g_mc_stop, true);
   pthread_join(th, NULL);
