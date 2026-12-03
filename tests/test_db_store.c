@@ -604,7 +604,7 @@ static bool dbreg_test_evict_default(const char *zone) { return dbreg_test_evict
 static void warm_zone(const char *zone) {
     zref_t zr;
     store_t *st = db_store_handle();
-    const bool was = store_reader_record(true);                   /* (flake 103: as a store thread's walk, the pages read are noted in the residency table the worker's lookup reads) */
+    const bool was = store_reader_record(true);                   /* (flake 103: as a store thread's walk, the pages read are noted in the residency bitmap the worker's lookup reads) */
     if (zref_of(zone, &zr) && zr.zid != ZREF_NOZID && st) {
         store_img_t im;
         store_read_lock();

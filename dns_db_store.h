@@ -307,7 +307,7 @@ typedef struct {
   /* 0.7 fix 7, the worker's attach: ok = attached and answered on the worker; the others are why not (cold: the pages are not in the page cache or the mode is COPY; over: above the hard line of memory-limit; claim: another
    * worker or a store thread has the zone; fail: the image or the entry could not be made (the store threads try and fall back); decline: a name server zone of the zone has to be attached too, or a view shared by in-view; full: the staging table or
    * the ring was full); adopted / lost: the staged zones that a store thread registered / found already in memory, changed or gone */
-  uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost, wa_ns;
+  uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost, wa_ns, wa_max_ns, wa_slow;
   /* 0.7 fix 8, hot.list: state 0 none, 1 attaching, 2 done, 3 stopped at the high mark of memory-limit, 4 off; listed: the ids that were read at the start; attached / skipped: the zones it attached / that were in memory or not stored; written: the ids written at the last stop */
   uint64_t hot_state, hot_listed, hot_attached, hot_skipped, hot_written;
   uint64_t hot_threads, hot_per_s;   /* 0.7 M4: the threads of the list, and the zones a second they attached (from the start of the list to now, or to its end) */
