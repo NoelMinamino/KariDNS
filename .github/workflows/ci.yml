@@ -450,7 +450,7 @@ jobs:
   coverage-build:
     name: Coverage build (FreeBSD 15.1)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45   # (30 was reached with the VM still in pkg-install.sh on a slow package mirror: flake row 121; as the coverage shards, #352)
     # actions: write: the compiler cache is saved and the older one of this ref deleted (main / schedule / dispatch runs only)
     permissions:
       contents: read

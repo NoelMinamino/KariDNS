@@ -318,6 +318,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A malformed APL in the text of a zone file is an error of its line** (#381, re-audit L-2): a text item that is not `[!]family:address/prefix`
+  with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
+  dropped later with a warning, while the wire, `\#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
+  no items stays valid (RFC 3123 §4).
 - **`karictl evict` (test builds) and the SQLite3 loader say why** (#380): `karictl evict` answered "no such zone in memory" for every refusal; it now names what holds the
   zone (a zone transfer, a pin / dynamic UPDATE / signer wait, a queued NOTIFY, a reader), says why a view cannot be used (no database block, no such view, several views and
   none named), and keeps the old text for a zone that is not in memory. `karidns-dbloader` on a SQLite3 database in a directory its user cannot write (no `-wal` / `-shm`
