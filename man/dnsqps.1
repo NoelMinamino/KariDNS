@@ -1,4 +1,4 @@
-.TH DNSQPS 1 "2026-12-03" "KariDNS" "KariDNS Manual"
+.TH DNSQPS 1 "2026-12-04" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dnsqps.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dnsqps \- a DNS query load generator
@@ -243,11 +243,16 @@ short wakes late under load and the queries that pile up are sent as one
 burst. The rate asked for is kept (the queries earned while the thread waits go
 out at the next wake-up) and the latency of the answers is not changed. Before
 this a slot shorter than 200 microseconds (above about 5 kqps per thread) was
-waited for by spinning, which used a whole CPU per thread even at 50 kqps. On
-macOS and Windows the wait is \fBpoll()\fR in milliseconds and only a wait of
-200 microseconds or more is taken, as before: there a run above that rate still
-uses the CPUs it is given. On a host that also runs the server, give the sender
-its own CPUs (\fBcpuset\fR, \fBtaskset\fR, \fB\-\-no\-pin\fR with them) or lower
+waited for by spinning, which used a whole CPU per thread even at 50
+kqps. \fBOver TCP\fR (\fB+tcp\fR) the same: on Linux and FreeBSD a wait of 50
+microseconds or more is a \fBppoll()\fR in nanoseconds (in all three modes: a
+query per connection, kept connections, pipelined), so 10 kqps on two threads
+uses about 0.15 core, not two; on macOS and Windows a TCP wait is \fBpoll()\fR
+in milliseconds, so a wait under 1 millisecond is spun for there. On macOS and
+Windows the wait is \fBpoll()\fR in milliseconds and only a wait of 200
+microseconds or more is taken, as before: there a run above that rate still uses
+the CPUs it is given. On a host that also runs the server, give the sender its
+own CPUs (\fBcpuset\fR, \fBtaskset\fR, \fB\-\-no\-pin\fR with them) or lower
 \fB\-T\fR. The kernel-bypass paths (\fB\-\-io=xdp|netmap\fR) poll for their
 rings as before. Above about 20 kqps per thread dnsqps spins on purpose, for the
 precision of the send times (a wait that short wakes late under load and the

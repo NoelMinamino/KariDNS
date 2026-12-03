@@ -316,6 +316,7 @@ static int tcp_send(dq_io_t *p, unsigned chan, const dq_tx_t *pk, unsigned n) {
     tcpio_t *io = (tcpio_t *)p;
     tconn_t *c = &io->c[chan];
     if (!conn_ready(io, chan)) return 0;
+    size_t b0 = c->txlen;   /* where this batch starts in the queue: the bytes before it are earlier batches */
     unsigned room = io->pipe - inflight_of(io, chan);
     if (n > room) n = room;
     size_t need = 0;
@@ -334,10 +335,11 @@ static int tcp_send(dq_io_t *p, unsigned chan, const dq_tx_t *pk, unsigned n) {
         memcpy(c->tx + c->txlen, pk[k].buf, pk[k].len);
         c->txlen += pk[k].len;
     }
-    if (conn_flush(io, chan) < 0) {   /* the peer is gone: nothing was taken */
+    if (conn_flush(io, chan) < 0) {   /* the peer is gone */
+        bool left = c->txoff > b0;     /* some bytes of this batch were written before the error: the server may have them (and answer, or see a second copy if they were sent again): they count as sent, and as lost when the connection's queries are given up */
         io->cnt.resets++;
         conn_ended(io, chan, dq_now_ns());
-        return 0;
+        return left ? (int)n : 0;
     }
     if (inflight_of(io, chan) == 0) c->t_prog = dq_now_ns();
     return (int)n;
@@ -416,8 +418,18 @@ static int tcp_recv(dq_io_t *p, dq_rx_t *out, unsigned max, unsigned wait_us) {
     unsigned got = 0;
     if (io->backlog) drain_backlog(io, out, &got, max);
     if (got) return (int)got;
+    int k;
+#if defined(__linux__) || defined(__FreeBSD__)
+    if (wait_us >= DQ_IDLE_MIN_US) {   /* the wait in nanoseconds, as the UDP path does: a worker whose next send slot is 50 us or more away sleeps for it (an answer wakes it at once); it used to spin, a whole CPU per thread at 10 kqps */
+        struct timespec ts = { .tv_sec = wait_us / 1000000, .tv_nsec = (long)(wait_us % 1000000) * 1000 };
+        k = ppoll(io->pf, io->n, &ts, NULL);
+    } else {
+        k = ppoll(io->pf, io->n, &(struct timespec){ 0, 0 }, NULL);
+    }
+#else
     int ms = wait_us >= 1000 ? (int)((wait_us + 999) / 1000) : 0;   /* (poll() counts in milliseconds; a shorter wait is a look and no wait) */
-    int k = dq_pollfn(io->pf, io->n, ms);
+    k = dq_pollfn(io->pf, io->n, ms);
+#endif
     if (k <= 0) return 0;
     now = dq_now_ns();
     for (unsigned i = 0; i < io->n && k > 0; i++) {
