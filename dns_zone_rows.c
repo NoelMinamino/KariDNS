@@ -198,8 +198,14 @@ bool zrows_load_zone_text(const char *text, size_t len, const char *path, const 
     }
     snprintf(apex_out, apex_cap, "%s", apex);
     zone_arena_drop_out_of_zone(arena, apex_out, info ? zrows_report_ooz : NULL, info);
-    /* (a record whose RDATA cannot be encoded is refused by the parser, zone_text_rdata_check(); the guard is for the records nothing but the text could have made) */
-    zone_arena_drop_unencodable(arena, NULL, NULL);
+    /* (a record whose RDATA cannot be encoded is refused by the parser, zone_text_rdata_check(); no path is known that reaches this guard.  Should one, the load is
+     * refused with the count, not thinned out in silence) */
+    const size_t unenc = zone_arena_drop_unencodable(arena, NULL, NULL);
+    if (unenc > 0) {
+        zone_arena_destroy(arena);
+        snprintf(err, errlen, "%s: %zu record(s) cannot be encoded in wire format", shown, unenc);
+        return false;
+    }
     return true;
 }
 
@@ -306,8 +312,13 @@ bool zrows_load_tinydns_text(const char *text, size_t len, const char *path, tim
     if (!zrows_tdns_parse(text, len, path ? path : "standard input", mtime, apex, zones, nzones, arena, info, err, errlen)) return false;
     snprintf(apex_out, apex_cap, "%s", apex);
     zone_arena_drop_out_of_zone(arena, apex_out, NULL, NULL);
-    /* (the tinydns parser checks the numeric fields of its lines, so no record is left for the guard: nothing reports) */
-    zone_arena_drop_unencodable(arena, NULL, NULL);
+    /* (the tinydns parser checks the numeric fields of its lines, so no record is left for the guard; should one be, the load is refused with the count) */
+    const size_t unenc = zone_arena_drop_unencodable(arena, NULL, NULL);
+    if (unenc > 0) {
+        zone_arena_destroy(arena);
+        snprintf(err, errlen, "%s: %zu record(s) cannot be encoded in wire format", path ? path : "standard input", unenc);
+        return false;
+    }
     return true;
 }
 

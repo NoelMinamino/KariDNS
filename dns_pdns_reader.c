@@ -1735,7 +1735,15 @@ int pdns_zone_finish(pdns_zone_t *z) {
         zfail(z, false, 0, "internal error: %zu rows gave %zu records", z->n_rows, z->arena.count);
         return -1;
     }
-    /* (a record the wire format cannot carry (X-32) fails the row at the parse above, zone_text_rdata_check(): there is no unencodable record left to drop here) */
+    /* (a record the wire format cannot carry (X-32) fails the row at the parse above, zone_text_rdata_check(): no path is known that leaves one here; should one, the zone fails
+     * with its count, it is not thinned out in silence) */
+    {
+        const size_t unenc = zone_arena_drop_unencodable(&z->arena, NULL, NULL);
+        if (unenc > 0) {
+            zfail(z, false, 0, "internal error: %zu record(s) cannot be encoded in wire format", unenc);
+            return -1;
+        }
+    }
     {
         size_t bad = 0;
         const char *why = "";
