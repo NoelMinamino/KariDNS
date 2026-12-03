@@ -192,7 +192,7 @@ static const char *ROUNDTRIP_LINES[] = {
     "IN X25 \"311061700956\"",
     "IN ZONEMD 2018031500 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899",
     "IN NXT next.example. A",
-    "IN SINK 1 1 AQIDBAUG",
+    "IN SINK 1 2 3 AQIDBAUG",
     "IN TALINK a.example. b.example.",
     "IN SIG A 13 2 3600 20300101000000 20200101000000 12345 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
     "IN TYPE65280 \\# 4 DEADBEEF",
@@ -367,7 +367,7 @@ static void test_round_trip_all_types(void) {
     size_t checked = 0, unreadable = 0;
     for (size_t i = 0; i < N(ROUNDTRIP_LINES); i++) {
         zone_arena_t a;
-        assert(parse_line(&a, ROUNDTRIP_LINES[i]));
+        if (!parse_line(&a, ROUNDTRIP_LINES[i])) { fprintf(stderr, "the parser refuses the form of the test: %s\n", ROUNDTRIP_LINES[i]); assert(0); }
         uint8_t rd[4096]; size_t rdlen; uint16_t type;
         if (!wire_rdata(&a, rd, sizeof(rd), &rdlen, &type)) { zone_arena_destroy(&a); continue; }
         char mn[32]; strlcpy(mn, type_mnemonic(ROUNDTRIP_LINES[i]), sizeof(mn));
