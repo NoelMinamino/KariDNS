@@ -215,6 +215,17 @@ typedef struct {
     bool sink;
 } dq_report_t;
 
+/* The query IDs of one socket (channel): a slot per 16-bit ID, holding the time the query was sent (0 = free).  A query is given the next free slot, so a lost
+ * query keeps its ID only until it times out (reap) and the sender goes on at once with the IDs around it. */
+#define DQ_SLOTS 65536u
+typedef struct {
+    uint64_t *sent_ns;   /* by ID; 0 = free */
+    uint32_t next, tail; /* where the next ID is looked for, and the oldest slot that may still be busy (both count up, the slot is the low 16 bits) */
+    unsigned inflight;   /* the busy slots */
+} dq_chan_t;
+uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want);   /* up to `want` free slots in a row from ch->next (after skipping the busy ones): the IDs of the next batch; 0 when all are busy */
+unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns);   /* frees the slots of the queries older than the timeout; how many */
+
 void dq_hist_init(dq_hist_t *h);
 void dq_hist_add(dq_hist_t *h, uint64_t ns);
 void dq_hist_merge(dq_hist_t *d, const dq_hist_t *s);

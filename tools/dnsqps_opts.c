@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -268,6 +269,18 @@ static int bad(char *err, size_t n, const char *opt, const char *val) {
     return -1;
 }
 
+/* the same, with the range the option takes (a value that is refused must say what is allowed) */
+static int badr(char *err, size_t n, const char *opt, const char *val, const char *range, ...) __attribute__((format(printf, 5, 6)));
+static int badr(char *err, size_t n, const char *opt, const char *val, const char *range, ...) {
+    char r[200];
+    va_list ap;
+    va_start(ap, range);
+    vsnprintf(r, sizeof r, range, ap);
+    va_end(ap);
+    snprintf(err, n, "bad value '%.60s' for --%s (%s)", val ? val : "", opt, r);
+    return -1;
+}
+
 static bool cpy(char *dst, size_t n, const char *src) {
     if (strlen(src) >= n) return false;
     strcpy(dst, src);
@@ -279,7 +292,7 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     double x = 0;
     switch (d->id) {
     case O_SERVER: if (!*val || !cpy(c->server, sizeof c->server, val)) return bad(err, errlen, d->lname, val); break;
-    case O_PORT: if (!dq_parse_u64(val, &u, 65535) || u == 0) return bad(err, errlen, d->lname, val); c->port = (int)u; break;
+    case O_PORT: if (!dq_parse_u64(val, &u, 65535) || u == 0) return badr(err, errlen, d->lname, val, "1 to 65535"); c->port = (int)u; break;
     case O_BIND:
         if (strchr(val, '/')) {   /* ADDR/LEN: a source prefix (the raw paths) */
             if (!dq_parse_prefix(val, &c->srcpfx)) return bad(err, errlen, d->lname, val);
@@ -291,16 +304,16 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
         break;
     case O_FILE: if (!*val || !cpy(c->qfile, sizeof c->qfile, val)) return bad(err, errlen, d->lname, val); break;
     case O_ZONES: if (!*val || !cpy(c->zfile, sizeof c->zfile, val)) return bad(err, errlen, d->lname, val); break;
-    case O_TIME: if (!dq_parse_dbl(val, &x, 0.001, 31536000)) return bad(err, errlen, d->lname, val); c->duration = x; break;
-    case O_RUNS: if (!dq_parse_u64(val, &u, 1000000000) || u == 0) return bad(err, errlen, d->lname, val); c->runs = u; break;
-    case O_COUNT: if (!dq_parse_u64(val, &u, UINT64_MAX / 2) || u == 0) return bad(err, errlen, d->lname, val); c->count = u; break;
-    case O_THREADS: if (!dq_parse_u64(val, &u, 256) || u == 0) return bad(err, errlen, d->lname, val); c->threads = (unsigned)u; break;
-    case O_SOCKETS: if (!dq_parse_u64(val, &u, DQ_MAXCHAN) || u == 0) return bad(err, errlen, d->lname, val); c->sockets = (unsigned)u; break;
-    case O_INFLIGHT: if (!dq_parse_u64(val, &u, 100000000) || u == 0) return bad(err, errlen, d->lname, val); c->inflight = u; break;
-    case O_RATE: if (!dq_parse_u64(val, &u, 1000000000000ull) || u == 0) return bad(err, errlen, d->lname, val); c->rate = u; break;
-    case O_TIMEOUT: if (!dq_parse_dbl(val, &x, 0.001, 3600)) return bad(err, errlen, d->lname, val); c->timeout = x; break;
-    case O_INTERVAL: if (!dq_parse_dbl(val, &x, 0.1, 3600)) return bad(err, errlen, d->lname, val); c->interval = x; break;
-    case O_BATCH: if (!dq_parse_u64(val, &u, DQ_MAXBATCH) || u == 0) return bad(err, errlen, d->lname, val); c->batch = (unsigned)u; break;
+    case O_TIME: if (!dq_parse_dbl(val, &x, 0.001, 31536000)) return badr(err, errlen, d->lname, val, "0.001 to 31536000 seconds"); c->duration = x; break;
+    case O_RUNS: if (!dq_parse_u64(val, &u, 1000000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 1000000000"); c->runs = u; break;
+    case O_COUNT: if (!dq_parse_u64(val, &u, UINT64_MAX / 2) || u == 0) return badr(err, errlen, d->lname, val, "1 or more"); c->count = u; break;
+    case O_THREADS: if (!dq_parse_u64(val, &u, 256) || u == 0) return badr(err, errlen, d->lname, val, "1 to 256 worker threads"); c->threads = (unsigned)u; break;
+    case O_SOCKETS: if (!dq_parse_u64(val, &u, DQ_MAXCHAN) || u == 0) return badr(err, errlen, d->lname, val, "1 to %d sockets (source ports) per thread: -T threads times -c sockets in all", DQ_MAXCHAN); c->sockets = (unsigned)u; break;
+    case O_INFLIGHT: if (!dq_parse_u64(val, &u, 100000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 100000000"); c->inflight = u; break;
+    case O_RATE: if (!dq_parse_u64(val, &u, 1000000000000ull) || u == 0) return badr(err, errlen, d->lname, val, "1 to 1000000000000 queries per second in all"); c->rate = u; break;
+    case O_TIMEOUT: if (!dq_parse_dbl(val, &x, 0.001, 3600)) return badr(err, errlen, d->lname, val, "0.001 to 3600 seconds"); c->timeout = x; break;
+    case O_INTERVAL: if (!dq_parse_dbl(val, &x, 0.1, 3600)) return badr(err, errlen, d->lname, val, "0.1 to 3600 seconds"); c->interval = x; break;
+    case O_BATCH: if (!dq_parse_u64(val, &u, DQ_MAXBATCH) || u == 0) return badr(err, errlen, d->lname, val, "1 to %d datagrams per call", DQ_MAXBATCH); c->batch = (unsigned)u; break;
     case O_IO:
         if (!strcmp(val, "auto")) c->io = DQ_IO_AUTO;
         else if (!strcmp(val, "sendto")) c->io = DQ_IO_SENDTO;
@@ -322,9 +335,9 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
         if (!dq_split_hostport(val, h, sizeof h, &p) || !cpy(c->reflect, sizeof c->reflect, val)) return bad(err, errlen, d->lname, val);
         break;
     }
-    case O_ZIPF: if (!dq_parse_dbl(val, &x, 0, 8)) return bad(err, errlen, d->lname, val); c->zipf = x; break;
-    case O_MISS: if (!dq_parse_dbl(val, &x, 0, 1)) return bad(err, errlen, d->lname, val); c->miss = x; break;
-    case O_MISSPOOL: if (!dq_parse_u64(val, &u, 16000000) || u == 0) return bad(err, errlen, d->lname, val); c->miss_pool = (unsigned)u; break;
+    case O_ZIPF: if (!dq_parse_dbl(val, &x, 0, 8)) return badr(err, errlen, d->lname, val, "0 to 8"); c->zipf = x; break;
+    case O_MISS: if (!dq_parse_dbl(val, &x, 0, 1)) return badr(err, errlen, d->lname, val, "0 to 1"); c->miss = x; break;
+    case O_MISSPOOL: if (!dq_parse_u64(val, &u, 16000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 16000000"); c->miss_pool = (unsigned)u; break;
     case O_QTYPES: {
         uint16_t t[DQ_MAXTYPES];
         uint32_t w[DQ_MAXTYPES];
@@ -333,23 +346,23 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     }
     case O_SEED: if (!dq_parse_u64(val, &u, UINT64_MAX)) return bad(err, errlen, d->lname, val); c->seed = u; break;
     case O_NOPIN: c->no_pin = true; break;
-    case O_CPUBASE: if (!dq_parse_u64(val, &u, 4096)) return bad(err, errlen, d->lname, val); c->cpu_base = (unsigned)u; break;
+    case O_CPUBASE: if (!dq_parse_u64(val, &u, 4096)) return badr(err, errlen, d->lname, val, "0 to 4096"); c->cpu_base = (unsigned)u; break;
     case O_IFACE: if (!*val || !cpy(c->iface, sizeof c->iface, val)) return bad(err, errlen, d->lname, val); break;
     case O_SRCMAC: { uint8_t m[6]; if (!dq_parse_mac(val, m) || !cpy(c->src_mac, sizeof c->src_mac, val)) return bad(err, errlen, d->lname, val); break; }
     case O_HOPMAC: { uint8_t m[6]; if (!dq_parse_mac(val, m) || !cpy(c->next_hop_mac, sizeof c->next_hop_mac, val)) return bad(err, errlen, d->lname, val); break; }
     case O_HOP: { uint8_t ip[16]; if (!dq_parse_ip(val, ip, NULL) || !cpy(c->next_hop, sizeof c->next_hop, val)) return bad(err, errlen, d->lname, val); break; }
-    case O_QUEUE: if (!dq_parse_u64(val, &u, 4096)) return bad(err, errlen, d->lname, val); c->queue = (unsigned)u; break;
-    case O_SPORT: if (!dq_parse_u64(val, &u, 65000) || u < 1024) return bad(err, errlen, d->lname, val); c->sport_base = (unsigned)u; break;
+    case O_QUEUE: if (!dq_parse_u64(val, &u, 4096)) return badr(err, errlen, d->lname, val, "0 to 4096"); c->queue = (unsigned)u; break;
+    case O_SPORT: if (!dq_parse_u64(val, &u, 65000) || u < 1024) return badr(err, errlen, d->lname, val, "1024 to 65000"); c->sport_base = (unsigned)u; break;
     case O_XDPMODE:
         if (strcmp(val, "auto") && strcmp(val, "skb") && strcmp(val, "drv")) { snprintf(err, errlen, "--xdp-mode: '%.30s' is not auto, skb or drv", val); return -1; }
         cpy(c->xdp_mode, sizeof c->xdp_mode, val);
         break;
     case O_ALLOWANY: c->allow_any_source = true; break;
-    case O_FRAMEMEM: if (!dq_parse_u64(val, &u, 1048576)) return bad(err, errlen, d->lname, val); c->frame_mem_mb = (unsigned)u; break;
+    case O_FRAMEMEM: if (!dq_parse_u64(val, &u, 1048576)) return badr(err, errlen, d->lname, val, "0 to 1048576 megabytes"); c->frame_mem_mb = (unsigned)u; break;
     case O_AGENT: if (!*val || !cpy(c->agent, sizeof c->agent, val)) return bad(err, errlen, d->lname, val); break;
     case O_AGENTS: if (!*val || !cpy(c->agents, sizeof c->agents, val)) return bad(err, errlen, d->lname, val); break;
     case O_AGENTKEY: if (!*val || !cpy(c->agent_key, sizeof c->agent_key, val)) return bad(err, errlen, d->lname, val); break;
-    case O_AGENTTO: if (!dq_parse_dbl(val, &x, 0.1, 3600)) return bad(err, errlen, d->lname, val); c->agent_timeout = x; break;
+    case O_AGENTTO: if (!dq_parse_dbl(val, &x, 0.1, 3600)) return badr(err, errlen, d->lname, val, "0.1 to 3600 seconds"); c->agent_timeout = x; break;
     case O_NOLOCAL: c->no_local = true; break;
     case O_AGENTNOKEY: c->agent_no_key = true; break;
     case O_VERBOSE: c->verbose = true; break;

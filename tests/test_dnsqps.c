@@ -206,6 +206,37 @@ static void test_hist(void) {
     }
 }
 
+/* the ID slots of a channel: a query whose answer never comes holds its slot until the timeout, and the IDs go on around it */
+static void test_chan(void) {
+    dq_chan_t ch;
+    memset(&ch, 0, sizeof ch);
+    ch.sent_ns = calloc(DQ_SLOTS, sizeof(uint64_t));
+    CHECK(ch.sent_ns != NULL);
+    /* slot 0 is sent at t = 1000 and never answered; the next 65535 queries are answered at once */
+    CHECK(dq_chan_room(&ch, 1) == 1);
+    ch.sent_ns[0] = 1000;
+    ch.next = 1;
+    ch.inflight = 1;
+    for (unsigned i = 1; i < DQ_SLOTS; i++) {
+        CHECK(dq_chan_room(&ch, 1) == 1);
+        ch.next++;   /* sent and answered: the slot stays free */
+    }
+    /* the IDs have come round to the lost query: it is skipped, not waited for (next is 65536 now, slot 0) */
+    CHECK(ch.next == DQ_SLOTS && (ch.next & (DQ_SLOTS - 1)) == 0);
+    uint64_t room = dq_chan_room(&ch, 32);
+    CHECK(room == 32 && ch.next == DQ_SLOTS + 1);   /* a batch of 32 free slots from slot 1 */
+    CHECK(dq_chan_reap(&ch, 1000 + 5000000, 5000000) == 0 && ch.inflight == 1);   /* not older than the timeout yet */
+    CHECK(dq_chan_reap(&ch, 1000 + 5000001, 5000000) == 1 && ch.inflight == 0 && ch.sent_ns[0] == 0);
+    /* a run stops at the next busy slot */
+    ch.sent_ns[(ch.next + 3) & (DQ_SLOTS - 1)] = 77;
+    ch.inflight = 1;
+    CHECK(dq_chan_room(&ch, 32) == 3);
+    /* every slot busy: no room, and no looking for one */
+    ch.inflight = DQ_SLOTS;
+    CHECK(dq_chan_room(&ch, 32) == 0);
+    free(ch.sent_ns);
+}
+
 static void test_opts(void) {
     dq_cfg_t c;
     char err[300];
@@ -1346,6 +1377,7 @@ int main(void) {
     test_compose();
     test_resp();
     test_hist();
+    test_chan();
     test_opts();
     test_table();
     test_generated();
