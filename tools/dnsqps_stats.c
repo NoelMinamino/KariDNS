@@ -32,8 +32,12 @@ uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want) {
     return run;
 }
 
+void dq_chan_mark(dq_chan_t *ch, unsigned from, unsigned to, uint64_t ts) {
+    for (unsigned i = from; i < to; i++) ch->sent_ns[(ch->next + i) & ch->mask] = ts;
+}
+
 uint32_t dq_chan_slots(unsigned nchan) {
-    /* 4 Mi slots (32 MiB) for the worker at most, but each channel keeps 1024 */
+    /* 4 Mi slots (32 MiB) for the worker at most, but each channel keeps 1024 (8 KiB: 60000 channels are about 470 MiB) */
     uint32_t s = DQ_SLOTS;
     while (s > 1024 && (uint64_t)nchan * s > ((uint64_t)4 << 20)) s >>= 1;
     return s;

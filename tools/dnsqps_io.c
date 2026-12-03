@@ -22,11 +22,11 @@
 #include <net/if_dl.h>
 #endif
 #endif
-#ifdef __linux__
+#if defined(__linux__) && !defined(DQ_FORCE_POLL)   /* DQ_FORCE_POLL: the poll() readiness set on any OS (a test build) */
 #include <sys/epoll.h>
 #include <sys/syscall.h>
 #define DQ_EPOLL 1
-#elif defined(__FreeBSD__) || defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#elif !defined(DQ_FORCE_POLL) && (defined(__FreeBSD__) || defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__))
 #include <sys/event.h>
 #include <sys/time.h>
 #define DQ_KQUEUE 1
@@ -250,14 +250,19 @@ nomem:
 static unsigned ready_wait(sockio_t *io, unsigned wait_us) {
 #ifdef DQ_EPOLL
     struct epoll_event *ev = io->evs;
-    int k = -1;
+    int k;
 #ifdef SYS_epoll_pwait2
+    bool done = false;
+    k = -1;
     if (wait_us) {   /* the wait in nanoseconds (Linux 5.11): a wait of 50 us stays 50 us */
         struct timespec ts = { .tv_sec = wait_us / 1000000, .tv_nsec = (long)(wait_us % 1000000) * 1000 };
         k = (int)syscall(SYS_epoll_pwait2, io->ep, ev, (int)io->nrdy_max, &ts, NULL, 0);
+        if (k >= 0) done = true;
+        else if (errno != ENOSYS && errno != EINVAL && errno != EPERM) return 0;   /* (an old kernel, or a filter that does not know it: epoll_wait below; anything else, e.g. EINTR: look again) */
     }
+    if (!done)
 #endif
-    if (k < 0 && (wait_us == 0 || errno == ENOSYS || errno == EINVAL || errno == EPERM)) k = epoll_wait(io->ep, ev, (int)io->nrdy_max, wait_us ? (int)((wait_us + 999) / 1000) : 0);
+        k = epoll_wait(io->ep, ev, (int)io->nrdy_max, wait_us ? (int)((wait_us + 999) / 1000) : 0);
     if (k < 0) return 0;
     for (int i = 0; i < k; i++) io->rdy[i] = ev[i].data.u32;
     return (unsigned)k;
@@ -276,8 +281,12 @@ static unsigned ready_wait(sockio_t *io, unsigned wait_us) {
     int k = poll(io->pfs, io->n, (int)((wait_us + 999) / 1000));
 #endif
     if (k <= 0) return 0;
-    unsigned m = 0;
-    for (unsigned i = 0; i < io->n && m < io->nrdy_max; i++) if (io->pfs[i].revents) io->rdy[m++] = i;
+    unsigned m = 0, st = io->rr;   /* (from a start that moves, so that the first ones are not always taken first) */
+    io->rr = (io->rr + 1) % io->n;
+    for (unsigned j = 0; j < io->n && m < io->nrdy_max; j++) {
+        unsigned i = (st + j) % io->n;
+        if (io->pfs[i].revents) io->rdy[m++] = i;
+    }
     return m;
 #endif
 }

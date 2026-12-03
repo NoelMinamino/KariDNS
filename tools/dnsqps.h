@@ -229,11 +229,13 @@ typedef struct {
 typedef struct {
     uint64_t *sent_ns;   /* by ID; 0 = free */
     uint32_t next, tail; /* where the next ID is looked for, and the oldest slot that may still be busy (both count up, the slot is the low bits, mask) */
-    uint32_t mask;       /* the slots are mask + 1, a power of two up to DQ_SLOTS: fewer with many channels, so that a worker's slots stay a few tens of megabytes */
+    uint32_t mask;       /* the slots are mask + 1, a power of two up to DQ_SLOTS: fewer with many channels: a worker's slots are 32 MiB at most up to 4096 channels, then 1024 (8 KiB) each */
     unsigned inflight;   /* the busy slots */
 } dq_chan_t;
 /* slots per channel for n channels (a power of two, DQ_SLOTS for a few channels, at least 1024) */
 uint32_t dq_chan_slots(unsigned nchan);
+/* the slots next+from .. next+to-1 (the low bits, mask) get ts: a send stamps its queries, a send that took fewer clears the rest with ts = 0 */
+void dq_chan_mark(dq_chan_t *ch, unsigned from, unsigned to, uint64_t ts);
 uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want);   /* up to `want` free slots in a row from ch->next (after skipping the busy ones): the IDs of the next batch; 0 when all are busy */
 unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns);   /* frees the slots of the queries older than the timeout; how many */
 
