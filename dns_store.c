@@ -1192,11 +1192,24 @@ static int st_mincore_timed(const void *a, size_t len, char *vec) {
  * orders of magnitude where the map changes now and then (a server), and does not close them: a page can still be counted gone that was not, which costs a look and, when many do in a second,
  * a withdrawn trust; it never makes a worker trust a page that is not mapped. */
 #define ST_MC_CONFIRM 4u
+/* the re-checks' one-page calls a second, at most (about 1 us each: under 2 % of a CPU).  Under page reclaim most pages a look finds "not resident" are gone indeed, by the thousand a
+ * second; past the cap a page is taken for gone as the look said, unchecked: its bit is cleared, which is the safe side (no worker trusts it; a page that was mapped after all costs a park) */
+#define ST_MC_CONFIRM_RATE 16384u
 static _Atomic uint64_t g_res_mc_retry;   /* answers corrected by a one-page look and calls tried again after ENOMEM (store.cold_page.res_mincore_retry) */
-/* is the page at a mapped in this process?  1 when one of up to ST_MC_CONFIRM one-page calls says so, 0 when they all say not, -1 when none could be made (no mapping there) */
-static int st_mincore_page(const void *a) {
+static _Atomic uint64_t g_res_mc_capped;  /* pages taken for gone unchecked: the re-checks had used their calls of the second (store.cold_page.res_mincore_capped) */
+static _Atomic uint64_t g_mc_sec, g_mc_used;
+/* up to want of the second's ST_MC_CONFIRM_RATE calls; the calls granted (the residency thread, and a test's drain or sweep while that thread is held) */
+static unsigned st_mc_take(unsigned want) {
+  const uint64_t sec = st_now_ms() / 1000u;
+  uint64_t s0 = atomic_load_explicit(&g_mc_sec, memory_order_relaxed);
+  if (s0 != sec && atomic_compare_exchange_strong_explicit(&g_mc_sec, &s0, sec, memory_order_relaxed, memory_order_relaxed)) atomic_store_explicit(&g_mc_used, 0, memory_order_relaxed);
+  const uint64_t u = atomic_fetch_add_explicit(&g_mc_used, want, memory_order_relaxed);
+  return u >= ST_MC_CONFIRM_RATE ? 0u : (unsigned)(ST_MC_CONFIRM_RATE - u < want ? ST_MC_CONFIRM_RATE - u : want);
+}
+/* is the page at a mapped in this process?  1 when one of up to tries one-page calls says so, 0 when they all say not, -1 when none could be made (no mapping there) */
+static int st_mincore_page_n(const void *a, unsigned tries) {
   bool any = false;
-  for (unsigned k = 0; k < ST_MC_CONFIRM; k++) {
+  for (unsigned k = 0; k < tries; k++) {
     char v = 0;
     if (st_mincore_timed(a, (size_t)1 << ST_NF_PAGE_SHIFT, &v) != 0) continue;
     any = true;
@@ -1204,6 +1217,7 @@ static int st_mincore_page(const void *a) {
   }
   return any ? 0 : -1;
 }
+static int st_mincore_page(const void *a) { return st_mincore_page_n(a, ST_MC_CONFIRM); }
 /* the answer vec of a call for pages [from, from + n) at base: every page reported not resident whose bit was set (words: the bitmap's words of the range, words[0] the one of page from &
  * ~63) is asked about again alone; one that is mapped after all is set in vec.  When any was (the call met a change of the map), the range is asked about once more and ORed, for the pages
  * whose bit was clear.  Returns the answers corrected */
@@ -1212,12 +1226,17 @@ static unsigned st_mc_confirm(const uint8_t *base, uint64_t from, size_t n, char
   for (size_t i = 0; i < n; i++) {
     const uint64_t p = from + i;
     if ((vec[i] & 1) || !((words[(p >> 6) - (from >> 6)] >> (p & 63)) & 1u)) continue;
-    if (st_mincore_page(base + (i << ST_NF_PAGE_SHIFT)) == 1) {
+    const unsigned tries = st_mc_take(ST_MC_CONFIRM);          /* (ST_MC_CONFIRM_RATE a second: past it, "not resident" stands) */
+    if (tries == 0) {
+      atomic_fetch_add_explicit(&g_res_mc_capped, 1, memory_order_relaxed);
+      continue;
+    }
+    if (st_mincore_page_n(base + (i << ST_NF_PAGE_SHIFT), tries) == 1) {
       vec[i] |= 1;
       fixed++;
     }
   }
-  if (fixed) {
+  if (fixed && st_mc_take(1)) {
     char v2[1024];                                               /* (ST_RES_SCAN at most, below) */
     if (n <= sizeof(v2) && st_mincore_timed(base, n << ST_NF_PAGE_SHIFT, v2) == 0)
       for (size_t i = 0; i < n; i++) vec[i] |= v2[i] & 1;
@@ -1926,6 +1945,7 @@ void store_residency_counts(store_residency_counts_t *c) {
   c->ask_looks = atomic_load_explicit(&g_res_ask_looks, memory_order_relaxed);
   c->ask_skipped = atomic_load_explicit(&g_res_ask_skipped, memory_order_relaxed);
   c->mc_retry = atomic_load_explicit(&g_res_mc_retry, memory_order_relaxed);
+  c->mc_capped = atomic_load_explicit(&g_res_mc_capped, memory_order_relaxed);
   c->trusted_set = atomic_load_explicit(&g_res_tset, memory_order_relaxed);
   c->trusted_gone = atomic_load_explicit(&g_res_tgone, memory_order_relaxed);
   c->ix_swept = atomic_load_explicit(&g_ix_swept, memory_order_relaxed);

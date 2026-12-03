@@ -6048,6 +6048,29 @@ static void test_image_residency_mincore_restart(void) {
   CHECK(r1.swept > r0.swept);
   CHECK_EQ(r1.gone, r0.gone);                                           /* (no page that stayed mapped is counted gone) */
   CHECK(kept >= mapped);
+  /* the re-checks are bounded (16,384 one-page calls a second): bits set for pages that are not mapped (the segment past its records) and asked about over and over use the calls up, and
+   * past them a page is taken for gone unchecked (res_mincore_capped), its bit cleared */
+  unsigned holes = 0;
+  bool hole_at[256] = { false };
+  for (uint64_t q = last + 2; q < 256; q++) holes += hole_at[q] = store_test_seg_bit(s, sn, q, 2) == 0;
+  if (holes >= 32) {
+    store_residency_counts(&r0);
+    for (int k = 0; k < 2000; k++) {
+      for (uint64_t q = 0; q < 256; q++)
+        if (hole_at[q]) (void)store_test_seg_bit(s, sn, q, 1);
+      for (uint64_t q = 0; q < 256; q += 64) (void)store_test_seg_bit(s, sn, q, 3);
+      (void)store_test_residency_sweep();
+      store_residency_counts(&r1);
+      if (r1.mc_capped > r0.mc_capped) break;
+    }
+    printf("  %u pages not mapped with their bits set, asked about until the cap: %llu taken for gone unchecked, %llu gone in all\n", holes, (unsigned long long)(r1.mc_capped - r0.mc_capped),
+           (unsigned long long)(r1.gone - r0.gone));
+    CHECK(r1.mc_capped > r0.mc_capped);
+    for (uint64_t q = 0; q < 256; q++)
+      if (hole_at[q]) CHECK_EQ(store_test_seg_bit(s, sn, q, -1), 0);   /* (a page past the cap is cleared all the same) */
+  } else {
+    printf("  (fewer than 32 pages of the segment are not mapped here: the cap is not checked)\n");
+  }
   atomic_store(&store_test_res_hold, false);
   CHECK_EQ(store_close(s), 0);
   tdir_free(&d);
