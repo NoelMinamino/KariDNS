@@ -205,6 +205,7 @@ Every database gets a line `[RESULT] Database ...: N zone(s) read, E error(s), W
 | the zones and the records the loaders counted (`karidns-dbloader --check` prints an `M` line), what they need in memory (the Backend with every zone resident, the loader) and the `memory-limit` that keeps every zone, with the share of zones that fit under the `memory-limit` in force (the same figures and lines the server says in syslog at its start; `db.memory.estimate`); with the zone store and no `memory-limit`, the default the server will use, computed from the RAM of the host karicheck runs on (`memory-limit is not set: 384M is used ...`, see karidns(8) "Memory limit"); with `memory-limit unlimited` (or no limit without the store) the estimate is all it says | info |
 | `memory-limit` is below what every zone needs (`db.memory.limit-below-all`) | note |
 | `memory-limit` keeps less than half of the zones in memory (`db.memory.limit-low`): counted in the warnings | warning |
+| with the zone store in `map` mode (0.7.x, audit L18): the store's pages that queries for every zone read (its tables and every image), the Backend's heap, the loader and the system need more than the RAM of the host karicheck runs on (`db.memory.ram-small`): traffic spread over more zones than the RAM holds the pages of reads the store from the disk again and again, and a higher `memory-limit` does not help; the line says how many zones the RAM holds and the RAM every zone needs (see karidns(8) "The RAM for the store's pages"): counted in the warnings | warning |
 | `memory-limit` cannot hold the zones of the reads in flight, 4 x `fetch-concurrency` (`db.memory.limit-tiny`): counted in the errors, exit status 1 | error |
 | **Zones of `karidns.conf` and views** | |
 | a zone of the same name in the view of the configuration hides the database zone: with `file` / `type master` (D-PRIO), `type program` / `type forward` (D-PROG) | warning |
@@ -581,6 +582,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `db.memory.estimate` | info | what the database needs in memory, computed from its zone and record counts: the Backend, the loader, and the memory-limit that keeps every zone |
 | `db.memory.limit-below-all` | note | memory-limit is below what every zone needs: the share of zones that fit, and the recommended memory-limit |
 | `db.memory.limit-low` | warning | memory-limit keeps less than half of the zones in memory: most queries will wait for a read of the database |
+| `db.memory.ram-small` | warning | the zone store's pages, the Backend's heap and the system need more than the RAM: queries spread over more zones read the store from the disk again and again |
 | `db.memory.limit-tiny` | error | memory-limit cannot hold the zones of the reads that run at once (fetch-concurrency): nearly every query for a database zone waits or fails |
 | `db.disabled` | error | the configuration has no database block |
 | `db.loader-missing` | error | the database loader is not installed |

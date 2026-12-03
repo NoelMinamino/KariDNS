@@ -840,6 +840,9 @@ note
 \fBmemory\-limit\fR keeps less than half of the zones in memory (\fBdb.memory.limit\-low\fR): counted in the warnings
 warning
 .TP 8
+with the zone store in \fBmap\fR mode (0.7.x, audit L18): the store's pages that queries for every zone read (its tables and every image), the Backend's heap, the loader and the system need more than the RAM of the host karicheck runs on (\fBdb.memory.ram\-small\fR): traffic spread over more zones than the RAM holds the pages of reads the store from the disk again and again, and a higher \fBmemory\-limit\fR does not help; the line says how many zones the RAM holds and the RAM every zone needs (see karidns(8) "The RAM for the store's pages"): counted in the warnings
+warning
+.TP 8
 \fBmemory\-limit\fR cannot hold the zones of the reads in flight, 4 x \fBfetch\-concurrency\fR (\fBdb.memory.limit\-tiny\fR): counted in the errors, exit status 1
 error
 .TP 8
@@ -2475,6 +2478,13 @@ that fit, and the recommended memory-limit
 .br
 \fIMeaning:\fR memory-limit keeps less than half of the zones in memory: most
 queries will wait for a read of the database
+.TP 8
+\fBdb.memory.ram\-small\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the zone store's pages, the Backend's heap and the system need
+more than the RAM: queries spread over more zones read the store from the disk
+again and again
 .TP 8
 \fBdb.memory.limit\-tiny\fR
 \fISeverity:\fR error

@@ -2282,6 +2282,7 @@ void db_store_ma_inputs(ma_in_t *in) {
   store_stats_t ss;
   store_stats(st, &ss);
   in->store_mode = ss.mode == STORE_MODE_COPY ? MA_STORE_COPY : MA_STORE_MAP;
+  in->tables_private_max = ss.table_private_max;              /* (0.7.x: memory-limit counts the private table pages up to this bound) */
   /* (0.7, secondary store 2.2: the secondaries' copies in the reserved view are no zones of the database: a restored copy is a heap version, counted where the secondary's version is) */
   const int xv = xfr_store_vid();
   in->stored_zones = ss.zones_stored;
@@ -2289,6 +2290,14 @@ void db_store_ma_inputs(ma_in_t *in) {
   in->stored_image_bytes = 0;
   for (uint32_t i = 0; i < ss.nviews && i < STORE_MAX_VIEWS; i++)
     if ((int)i != xv) in->stored_image_bytes += ss.views[i].image_bytes;
+}
+
+bool db_store_scrub_running(void) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return false;
+  store_stats_t ss;
+  store_stats(st, &ss);
+  return ss.scrub_running;
 }
 
 /* 0.7 fix 8: is the list of the zones of a database view still being made (a first fill whose first pass has not ended)?  A query for a zone that the pass has not listed yet is refused as for any name
