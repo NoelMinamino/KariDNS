@@ -169,7 +169,8 @@ if [ "$rc" -eq 2 ] && grep -q 'open files' "$T/c1.err"; then echo "SKIP: -c 600 
 else
     d=$(jnum completed < "$T/c1.json"); [ "$rc" -eq 0 ] && [ "${d:-0}" -ge 5900 ] 2>/dev/null || fail "-c 600: exit $rc, completed ${d:-?} of 6000 ($(head -1 "$T/c1.err"))"
 fi
-out=$( (ulimit -n 64 2>/dev/null || exit 9; "$DQ" -r -z "$T/names.txt" --null-target -N 100 -T 1 -c 500 2>&1 >/dev/null) ); rc=$?
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ulimit_ok=0 ;; *) ulimit_ok=1 ;; esac   # (Winsock has no table of descriptors to limit)
+out=$( (ulimit -n 64 2>/dev/null && [ "$ulimit_ok" = 1 ] || exit 9; "$DQ" -r -z "$T/names.txt" --null-target -N 100 -T 1 -c 500 2>&1 >/dev/null) ); rc=$?
 if [ "$rc" -ne 9 ]; then
     [ "$rc" -eq 2 ] && echo "$out" | grep -q 'RLIMIT_NOFILE' && echo "$out" | grep -q -- '-c 500' || fail "-c 500 with 64 open files: exit $rc ($out)"
 fi
