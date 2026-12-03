@@ -22,6 +22,20 @@ static uint8_t g_server_cookie_secret[SERVER_COOKIE_SECRET_LEN];
 
 void init_server_cookie_secret(void) {
   arc4random_buf(g_server_cookie_secret, sizeof(g_server_cookie_secret));
+  /* SipHash-2-4 self-test against the official reference test vector (key 00010203...0f, message 000102...0e, 15 bytes).  It runs here, not in main() of
+   * dns_server_core.c, so that the SipHash helpers of dns_siphash.h are used in every binary that links this file: in a unit-test build of dns_server_core.c
+   * (no main) the helpers of that translation unit were unused, and llvm-cov reports "mismatched data" for a function that is used in one binary and unused in
+   * another (the coverage gate log: 6 functions). */
+  static const uint64_t tv_key[2] = {0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
+  uint8_t tv_msg[15];
+  for (int i = 0; i < 15; i++) tv_msg[i] = (uint8_t)i;
+  uint64_t tv_result = dns_siphash24(tv_msg, sizeof(tv_msg), tv_key);
+  if (tv_result != 0xa129ca6149be45e5ULL) {
+    /* LCOV_EXCL_START */
+    syslog(LOG_CRIT, "FATAL: SipHash-2-4 self-test failed (got %016llx, expected a129ca6149be45e5)", (unsigned long long)tv_result);
+    abort();
+    /* LCOV_EXCL_STOP */
+  }
 }
 
 /* The client address as the octets RFC 9018 §4.4 hashes (4 or 16); 0 = not an IP literal (logged).  Parsed once per cookie operation, not once per

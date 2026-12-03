@@ -3533,6 +3533,17 @@ static void test_udp_batch_drained(void) {
     assert(bind(rx, (struct sockaddr *)&a, sizeof(a)) == 0);
     socklen_t al = sizeof(a);
     assert(getsockname(rx, (struct sockaddr *)&a, &al) == 0);
+    /* this test needs a working UDP loopback on 127.0.0.1: say so, instead of an assert deep in batch_drain_check() (a login class with a non-default routing table, `setfib`,
+     * has no route to lo0: sendto() fails with EADDRNOTAVAIL, as seen on a host that ran the tests under fib 1) */
+    if (sendto(tx, "p", 1, 0, (const struct sockaddr *)&a, sizeof(a)) != 1) {   /* LCOV_EXCL_START */
+        fprintf(stderr, "test_udp_batch_drained needs a UDP loopback on 127.0.0.1 (sendto: %s); is the process in a routing table (setfib) without a route to lo0?\n", strerror(errno));
+        abort();
+    }   /* LCOV_EXCL_STOP */
+    {
+        char drain[8];
+        usleep(5000);
+        (void)recv(rx, drain, sizeof(drain), MSG_DONTWAIT);   /* (the probe datagram is not part of the test) */
+    }
     int big = 1 << 20;
     setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
     fcntl(rx, F_SETFL, fcntl(rx, F_GETFL, 0) | O_NONBLOCK);
