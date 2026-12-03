@@ -13,6 +13,12 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **A text record that cannot be encoded refuses the zone, it is no longer dropped** (#386, re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
+  TLSA that is not hex, a WKS port that is none, a number out of range and the like were left out with a warning (`ignoring record ... its RDATA cannot be encoded`) and the
+  zone was loaded without them. They are an error of the line now, as in BIND (`zone.rdata.unencodable`; `zone.apl.item` for APL): at the first start the zone is not loaded
+  (SERVFAIL until it is reloaded), at a reload the version served before stays and `karictl reload` answers `ERROR configuration applied, but N zone(s) failed to load`
+  where it used to answer `OK reloaded`. `karicheck zone` reports the line. The parse error in the log now says `file:line` (and `offset=`). Run `karicheck zone` on
+  your zone files before the upgrade. tinydns data lines are not parsed as text and still leave such a record out.
 What changes, what it breaks, and what to do. The step-by-step version is [docs/UPGRADING.md](docs/UPGRADING.md).
 
 - **The zone store is on by default** (#185, #203, #239). A configuration with a `database { }` block, or with
@@ -318,6 +324,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal
+  digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
+  NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without
+  its address suffix or prefix name (RFC 2874 §3.1.1) were served as they were; `karicheck zone` and the server now refuse them (`zone.x25.address`,
+  `zone.gpos.coordinate`, `zone.rdata.type-name`, `zone.a6.fields`). An A6 with a prefix length of 128 was also served with the prefix name `.` instead of the
+  name written in the line.
 - **`dnsqps` with `-Q` no longer spins a CPU per thread at moderate rates** (#387): a worker with a send slot of 50 microseconds or more (up to 20 kqps per
   thread, 60 kqps with the default 3 threads) waits for the next slot in `ppoll()` (Linux, FreeBSD; `poll()` in milliseconds elsewhere, which keeps the old limit of 200
   microseconds) instead of spinning on the clock. On a Raspberry Pi 4B (FreeBSD 15.1, sender on 2 CPUs, server on the other 2, -T 3): -Q 20k used 1.99 CPUs and
