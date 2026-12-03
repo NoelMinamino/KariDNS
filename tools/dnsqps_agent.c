@@ -269,6 +269,14 @@ int dq_result_put(dq_msgb_t *b, const dq_report_t *r) {
     dq_msgb_u64(b, "send_errs", c->send_errs); dq_msgb_u64(b, "recv_errs", c->recv_errs);
     dq_msgb_u64(b, "sent_bytes", c->sent_bytes); dq_msgb_u64(b, "recv_bytes", c->recv_bytes);
     dq_msgb_u64(b, "truncated", c->truncated);
+    if (r->tcp) {   /* (only a TCP run: an agent without TCP sends none, a controller without TCP ignores them) */
+        dq_msgb_u64(b, "tcp", 1);
+        dq_msgb_u64(b, "keepopen", r->keepopen);
+        dq_msgb_u64(b, "pipeline", r->pipeline);
+        dq_msgb_u64(b, "t_connects", c->connects); dq_msgb_u64(b, "t_connect_fails", c->connect_fails); dq_msgb_u64(b, "t_resets", c->resets);
+        dq_msgb_u64(b, "t_server_closes", c->server_closes); dq_msgb_u64(b, "t_short_reads", c->short_reads);
+        dq_msgb_u64(b, "t_conn_sum", c->conn_sum_ns); dq_msgb_u64(b, "t_conn_cnt", c->conn_cnt); dq_msgb_u64(b, "t_conn_max", c->conn_max_ns);
+    }
     char rc[DQ_NRCODE * 21];
     size_t n = 0;
     for (int i = 0; i < DQ_NRCODE; i++) n += (size_t)snprintf(rc + n, sizeof rc - n, "%s%" PRIu64, i ? "," : "", c->rcode[i]);
@@ -326,6 +334,22 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
     dq_msg_u64(m, "hsum", &r->h.sum_ns);
     /* "truncated" is newer than the other fields: an agent built before it does not send it (0); one that does must send a number */
     if (dq_msg_get(m, "truncated") && !dq_msg_u64(m, "truncated", &c->truncated)) { mset(err, errlen, "a result field is not a number"); return -1; }
+    {   /* the TCP fields: each present one must be a number (the agent is not trusted); they are counts, nothing to add up with the rest */
+        uint64_t tv = 0, kv = 0, pv = 0;
+        if (dq_msg_get(m, "tcp")) {
+            if (!dq_msg_u64(m, "tcp", &tv) || (dq_msg_get(m, "keepopen") && !dq_msg_u64(m, "keepopen", &kv)) || (dq_msg_get(m, "pipeline") && !dq_msg_u64(m, "pipeline", &pv)) ||
+                (dq_msg_get(m, "t_connects") && !dq_msg_u64(m, "t_connects", &c->connects)) || (dq_msg_get(m, "t_connect_fails") && !dq_msg_u64(m, "t_connect_fails", &c->connect_fails)) ||
+                (dq_msg_get(m, "t_resets") && !dq_msg_u64(m, "t_resets", &c->resets)) || (dq_msg_get(m, "t_server_closes") && !dq_msg_u64(m, "t_server_closes", &c->server_closes)) ||
+                (dq_msg_get(m, "t_short_reads") && !dq_msg_u64(m, "t_short_reads", &c->short_reads)) || (dq_msg_get(m, "t_conn_sum") && !dq_msg_u64(m, "t_conn_sum", &c->conn_sum_ns)) ||
+                (dq_msg_get(m, "t_conn_cnt") && !dq_msg_u64(m, "t_conn_cnt", &c->conn_cnt)) || (dq_msg_get(m, "t_conn_max") && !dq_msg_u64(m, "t_conn_max", &c->conn_max_ns))) {
+                mset(err, errlen, "a result field is not a number");
+                return -1;
+            }
+            r->tcp = tv != 0;
+            r->keepopen = kv != 0;
+            r->pipeline = (unsigned)(pv > 65535 ? 65535 : pv);
+        }
+    }
     if (c->completed > c->sent || c->lost > c->sent || rsum != c->completed || c->truncated > c->completed || hcount > c->completed || (hcount && hmin > hmax)) {
         mset(err, errlen, "the counts of a result do not add up");
         return -1;

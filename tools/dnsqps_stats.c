@@ -94,6 +94,14 @@ uint64_t dq_hist_pct(const dq_hist_t *h, double p) {
 
 void dq_counts_add(dq_counts_t *d, const dq_counts_t *s) {
     d->sent += s->sent;
+    d->connects += s->connects;
+    d->connect_fails += s->connect_fails;
+    d->resets += s->resets;
+    d->server_closes += s->server_closes;
+    d->short_reads += s->short_reads;
+    d->conn_sum_ns += s->conn_sum_ns;
+    d->conn_cnt += s->conn_cnt;
+    if (s->conn_max_ns > d->conn_max_ns) d->conn_max_ns = s->conn_max_ns;
     d->completed += s->completed;
     d->lost += s->lost;
     d->malformed += s->malformed;
@@ -142,6 +150,12 @@ void dq_print_text(FILE *f, const dq_report_t *r) {
     if (c->malformed || c->unmatched || c->foreign || c->send_errs || c->recv_errs)
         fprintf(f, "  Malformed answers:    %" PRIu64 ", unmatched (late or duplicate): %" PRIu64 ", not ours: %" PRIu64 ", send errors: %" PRIu64
                    ", receive errors: %" PRIu64 "\n", c->malformed, c->unmatched, c->foreign, c->send_errs, c->recv_errs);
+    if (r->tcp) {
+        fprintf(f, "  TCP:                  %s; connections made %" PRIu64 ", failed %" PRIu64 ", reset %" PRIu64 ", closed by the server %" PRIu64 ", closed in an answer %" PRIu64 "\n",
+                r->keepopen ? "connections kept open" : "one query per connection", c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
+        if (c->conn_cnt) fprintf(f, "  Connect time (s):     avg %.6f, max %.6f (not in the latency below: a latency is from the send to the answer)\n", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
+        if (r->keepopen) fprintf(f, "  Pipeline:             up to %u queries outstanding per connection\n", r->pipeline);
+    }
     fprintf(f, "  Average packet size:  request %" PRIu64 ", response %" PRIu64 "\n", c->sent ? c->sent_bytes / c->sent : 0,
             c->completed ? c->recv_bytes / c->completed : 0);
     fprintf(f, "  Run time (s):         %.3f\n", r->run_s);
@@ -182,6 +196,11 @@ void dq_print_json(FILE *f, const dq_report_t *r) {
     fprintf(f, ",\"malformed\":%" PRIu64 ",\"unmatched\":%" PRIu64 ",\"foreign\":%" PRIu64 ",\"send_errors\":%" PRIu64 ",\"recv_errors\":%" PRIu64,
             c->malformed, c->unmatched, c->foreign, c->send_errs, c->recv_errs);
     fprintf(f, ",\"truncated\":%" PRIu64, c->truncated);
+    if (r->tcp) {
+        fprintf(f, ",\"tcp\":{\"keepopen\":%s,\"pipeline\":%u,\"connects\":%" PRIu64 ",\"connect_failures\":%" PRIu64 ",\"resets\":%" PRIu64 ",\"server_closes\":%" PRIu64 ",\"short_reads\":%" PRIu64, r->keepopen ? "true" : "false", r->pipeline, c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
+        if (c->conn_cnt) fprintf(f, ",\"connect_s\":{\"avg\":%.9f,\"max\":%.9f}", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
+        fprintf(f, "}");
+    }
     fprintf(f, ",\"sent_bytes\":%" PRIu64 ",\"recv_bytes\":%" PRIu64, c->sent_bytes, c->recv_bytes);
     fprintf(f, ",\"latency_s\":{");
     if (h->count)

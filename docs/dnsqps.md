@@ -50,6 +50,8 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 | `+rd`, `+nord` | the RD flag (default on) |
 | `+cd`, `+ad`, `+aa` | the CD, AD and AA flags (off by default) |
 | `+opcode=N` | the opcode, 0-15 (for tests) |
+| `+tcp`, `+vc`, `+notcp` | DNS over TCP (RFC 7766), a connection per query (dig's `+tcp`); for the whole run, not a query-file line; see DNS OVER TCP |
+| `+keepopen`, `+nokeepopen` | with `+tcp`: the connections stay open and carry many queries (dig's `+keepopen`) |
 | `+class=IN`/`CH`/`HS`/N | the query class (dnsqps's own option) |
 
 `+no` forms exist for each (`+nocd`, `+noedns`, `+nosubnet`, ...). A line of the query file may use all of them; at most 32 different option sets are kept per file.
@@ -71,6 +73,7 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 | `-c N` | channels per thread: sockets (source ports) on the socket paths, UDP source ports on the raw paths (default 1; 1 to 60000 per thread, `-T 3 -c 64` is 192 in all) |
 | `-t SEC` | a query without an answer after this is counted lost (default 5; fractions allowed) |
 | `-B N` | datagrams per system call or ring pass (default 64) |
+| `--pipeline N` | with `+tcp +keepopen`: up to N queries outstanding on each connection (default 1; RFC 7766 6.2.1.1) |
 
 **How many channels.** One channel is enough for the rate a thread can send: the default 1 and `-c 16` both sent the full 90 kqps for 12 s on one thread of a Raspberry Pi 4B. More channels spread the answers over more sockets and, with a server that balances by source port or a NIC with several queues, over more of its queues (more client flows for its `SO_REUSEPORT_LB` or RSS hash), not more sending speed: on a Raspberry Pi 4B, `-T 1` sent 94 to 97 kqps (asked 150 kqps) with 1, 16, 64, 256 or 1024 sockets alike, and at 60 kqps with 1 to 4096 sockets every query was sent and answered (loss 0); at 15 kqps the thread used 0.29 core with 1 socket and 0.33 with 4096. The number of sockets is bound by the open-file limit (`ulimit -n`; dnsqps raises the soft limit to the hard one; the error names the limit and the largest `-c` that fits) and, on the raw paths, by the source ports above `--sport-base`. With more than 4 sockets a thread asks the kernel which are ready (epoll on Linux, kqueue on FreeBSD and macOS, `poll` elsewhere), so the cost of a wait follows the sockets that have an answer, not all of them; the outstanding-query slots of a channel (a 16-bit ID each) shrink from 65536 to 4096 at 1024 channels and 1024 at 4096 and more, to keep a thread's slots at 32 MiB.
 
@@ -131,6 +134,19 @@ route delete -net 198.18.0.0/15            # afterwards
 ```
 
 The receive side takes a UDP datagram addressed to any address of the prefix, on one of the thread's source ports, from the server's address and port; those answers are counted like any other (the ID decides, the destination address does not). The sender address of the ARP or neighbor request that resolves the next hop is the interface's own address (`getifaddrs`), or the first address of the prefix when the interface has none (a VALE port).
+
+## DNS OVER TCP
+
+`+tcp` (or `+vc`) sends the queries over TCP (RFC 7766; each message is a two-octet length and that many octets, RFC 1035 4.2.2). The queries are the same; `-c` is the number of connections per thread (`-T` times `-c` in all, bound by the open-file limit as for sockets); `-Q`, `-q`, `-N`, `-l` and the rest mean what they mean for UDP. It is a setting of the whole run: `+tcp` in a line of a query file is refused. The kernel-bypass paths send UDP only: `+tcp` with `--io=xdp|netmap`, `--iface` or `-b ADDR/LEN` is refused (exit 2).
+
+Two modes, as in dig:
+
+* `+tcp`: **a connection per query**. Each connection is made, carries one query and is closed after its answer (RFC 7766 6.2.3 lets the server close it first: the close is counted, not an error). The rate is bounded by how fast connections are made, and a client that closes first leaves a TIME_WAIT socket per query on its side: a long run at a high rate can run out of source ports (`net.ipv4.ip_local_port_range`, FreeBSD `net.inet.ip.portrange`; `net.ipv4.tcp_tw_reuse` on Linux). The connection counts in the report are this mode's figures.
+* `+tcp +keepopen`: **connections that stay**, made before the run starts and used for the whole of it. `--pipeline N` sends up to N queries on a connection without waiting for the answers (RFC 7766 6.2.1.1; the answers may come in any order, the ID matches them); the default 1 is one query at a time per connection. `--pipeline` without `+tcp +keepopen` is refused. A server that closes a connection (an idle timeout, a limit of queries per connection) is not an error: the connection is made again, with a wait that doubles after each failure up to 1.3 s, and the queries that were written to it and not answered are lost: dnsqps counts them after the timeout and does not send them again (a client may resend, RFC 7766 6.2.1; a load generator that did would hide the loss).
+
+What is counted: the latency is from the write of a query to the complete answer, the connect time is **not** in it (the report has its own line, average and maximum, per connection made during the run; the connections made before the run starts are not counted). The rate of `-Q` is the rate of queries written, as for UDP. The report adds `connections made`, `failed` (refused, reset at connect, timed out), `reset` (an RST while the connection was in use), `closed by the server` and `closed in an answer` (the server closed the connection in the middle of an answer): in the JSON a `"tcp"` object with `keepopen`, `pipeline`, `connects`, `connect_failures`, `resets`, `server_closes`, `short_reads` and `connect_s`. A message shorter than a DNS header is counted malformed and skipped; the framing is not lost. If no connection can be made for a whole `-t` timeout the run gives up (`no TCP connection to the server for N s`) and exits 1 when nothing was answered.
+
+`dnsqps --reflect ADDR:PORT +tcp` is a TCP reflector (one thread, an answer per message with QR set); `--reflect-close-after N` makes it close a connection after N answers, to try a client against a server that does. `--null-target +tcp` runs one in the process on loopback.
 
 ## SEVERAL CLIENT HOSTS
 
@@ -195,7 +211,7 @@ Exit status: 0 when the run was done and at least one answer came, 1 when querie
 
 ## TESTS
 
-`tests/test_dnsqps.c` (unit: encoder, options, table, generator, parser, histogram, reports, frames, socket paths), `tests/run_dnsqps_test.sh` (every platform: the engine against the reflector, every example of `--help`), `tests/run_dnsqps_karidns_test.sh` (against karidns), `tests/run_dnsqps_xdp_test.sh` (AF_XDP on a veth pair in generic mode), `tests/run_dnsqps_netmap_test.sh` (netmap on a VALE switch, with pre-built frames, a source prefix and a cookie per query), `tests/run_dnsqps_cookie_test.sh` (the cookies a server sees: random, fixed, per-line), `tests/run_dnsqps_agent_test.sh` (a controller and two agents on loopback, against karidns where there is one: the merge, an agent killed in the run, an agent that is not ready, a wrong key, bad messages); the libFuzzer harnesses `fuzz_dnsqps_resp` (answers and frames from the network) and `fuzz_dnsqps_args` (options, rc file, query-file lines). The veth and VALE tests check correctness; they say nothing about the rate of a NIC.
+`tests/test_dnsqps.c` (unit: encoder, options, table, generator, parser, histogram, reports, frames, socket paths, the TCP stream assembler and connections), `tests/run_dnsqps_test.sh` (every platform: the engine against the reflector, every example of `--help`), `tests/run_dnsqps_karidns_test.sh` (against karidns), `tests/run_dnsqps_xdp_test.sh` (AF_XDP on a veth pair in generic mode), `tests/run_dnsqps_netmap_test.sh` (netmap on a VALE switch, with pre-built frames, a source prefix and a cookie per query), `tests/run_dnsqps_cookie_test.sh` (the cookies a server sees: random, fixed, per-line), `tests/run_dnsqps_agent_test.sh` (a controller and two agents on loopback, against karidns where there is one: the merge, an agent killed in the run, an agent that is not ready, a wrong key, bad messages); the libFuzzer harnesses `fuzz_dnsqps_resp` (answers and frames from the network), `fuzz_dnsqps_tcp` (a TCP stream cut in chunks of any size, and the answers in it) and `fuzz_dnsqps_args` (options, rc file, query-file lines). The veth and VALE tests check correctness; they say nothing about the rate of a NIC.
 
 ## SEE ALSO
 

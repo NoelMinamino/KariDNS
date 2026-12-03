@@ -6,6 +6,7 @@
  *   dnsqps_stats.c  the counters, the latency histogram, the text and JSON reports
  *   dnsqps_frame.c  Ethernet / ARP / IPv4 / IPv6 / UDP frames for the kernel-bypass paths (portable, no I/O)
  *   dnsqps_io.c     the I/O interface, the sendto and sendmmsg paths, the loopback reflector
+ *   dnsqps_tcp.c    DNS over TCP (RFC 7766): the framing, the connections, the TCP reflector
  *   dnsqps_xdp.c    AF_XDP (Linux, libxdp)        dnsqps_netmap.c  netmap (FreeBSD)
  *   dnsqps_plat.c   clock, threads, CPU pinning, Winsock start-up
  * Everything here is written for this tool on top of dns_utils (type and rcode names); no code of dnsperf or resperf. */
@@ -48,6 +49,7 @@ const char *dns_rcode_name(unsigned rcode);
 
 /* ---------------------------------------------------------------- query options (dig-style) */
 typedef struct {
+    bool tcp, keepopen;   /* +tcp / +vc: the queries go over TCP, one per connection; +keepopen: the connections stay and carry many (the whole run, not one query: not in a query-file line) */
     bool edns, dnssec, nsid, cookie, cookie_rand, cookie_set, rd, cd, ad, aa, subnet;   /* cookie_rand: a new client cookie per query; cookie_set: cookie_val was given (+cookie=HEX) */
     uint16_t bufsize, padding, qclass;
     uint8_t opcode, sn_family, sn_prefix;
@@ -101,6 +103,8 @@ typedef struct {
     double duration, timeout, interval, zipf, miss;
     uint64_t runs, count, rate, inflight, seed;
     unsigned threads, sockets, batch, miss_pool, queue, sport_base, cpu_base, frame_mem_mb;
+    unsigned pipeline;            /* --pipeline N: queries outstanding per TCP connection (+tcp +keepopen; default 1) */
+    unsigned reflect_close_after; /* --reflect-close-after N: the TCP reflector closes a connection after N answers (0 = never; for tests) */
     dq_srcpfx_t srcpfx;           /* -b with a /LEN */
     bool allow_any_source;
     char agent[128], agents[512], agent_key[512];   /* --agent ADDR:PORT, --agents H:P,H:P, --agent-key FILE */
@@ -197,6 +201,7 @@ typedef struct {
 } dq_hist_t;
 
 typedef struct {
+    uint64_t connects, connect_fails, resets, server_closes, short_reads, conn_sum_ns, conn_cnt, conn_max_ns;   /* TCP: connections made, refused or timed out, reset (RST), closed by the server, closed in the middle of an answer; the time of the connects */
     uint64_t sent, completed, lost, malformed, unmatched, foreign, send_errs, recv_errs, sent_bytes, recv_bytes, truncated;   /* truncated: completed answers with TC=1 (an RRL slip, an answer too big for UDP) */
     uint64_t rcode[DQ_NRCODE];
 } dq_counts_t;
@@ -214,6 +219,8 @@ typedef struct {
     char server[300];
     char io_buf[24];             /* the I/O path name of a merged or received report (io_name points here) */
     bool sink;
+    bool tcp, keepopen;          /* TCP: the queries went over connections (one per query, or kept) */
+    unsigned pipeline;
 } dq_report_t;
 
 /* The query IDs of one socket (channel): a slot per 16-bit ID, holding the time the query was sent (0 = free).  A query is given the next free slot, so a lost
@@ -338,14 +345,34 @@ typedef struct {
     int (*send_frames)(dq_io_t *io, unsigned chan, const dq_fsend_t *p, unsigned n);
     /* what the kernel gave the path (xdp: the attach mode and copy or zero-copy; netmap: the rings and slots), for the status line; false when it is not what was asked (NULL: nothing to say) */
     bool (*describe)(dq_io_t *io, char *buf, size_t len);
+    /* TCP only (NULL on the datagram paths): the first channel from start on (round the ring) that can take a query now (connected, not busy), -1 when none, -2 when the path cannot go on (no connection for a whole timeout) */
+    int (*pick)(dq_io_t *io, unsigned start);
+    /* TCP only: adds what the connections did to the counters (at the end of the run) */
+    void (*stats)(dq_io_t *io, dq_counts_t *c);
 } dq_io_ops_t;
 
-extern const dq_io_ops_t dq_io_sendto, dq_io_mmsg, dq_io_xdp, dq_io_netmap;
+extern const dq_io_ops_t dq_io_sendto, dq_io_mmsg, dq_io_xdp, dq_io_netmap, dq_io_tcp;
 /* the path for cfg->io: ops for a mode (NULL = not available here, why in *why) */
 const dq_io_ops_t *dq_io_for(int mode, const char **why);
 /* the loopback reflector (--null-target, --reflect): answers every datagram it gets with QR set; runs until *stop */
 int dq_reflect_socket(const char *addr, int port, dq_sock_t *s, int *bound_port, char *err, size_t errlen);
 void dq_reflect_loop(dq_sock_t s, const atomic_bool *stop, bool mmsg);
+/* ---------------------------------------------------------------- DNS over TCP (dnsqps_tcp.c; RFC 7766, RFC 1035 4.2.2: a message is a two-octet length and that many octets) */
+/* The bytes of a TCP stream cut into messages.  Feed what recv() gave (space / commit), take the complete messages (next).  A message shorter than a DNS header
+ * (12 octets, 0 included) is returned as it is: the caller counts it malformed and goes on, the framing is not lost.  The buffer never holds more than one
+ * message and a read: at most 2 + 65535 + DQ_TCP_READ octets. */
+#define DQ_TCP_READ 4096
+typedef struct { uint8_t *buf; size_t len, cap, pos; } dq_tcp_rx_t;
+void dq_tcp_rx_init(dq_tcp_rx_t *r);
+void dq_tcp_rx_free(dq_tcp_rx_t *r);
+uint8_t *dq_tcp_rx_space(dq_tcp_rx_t *r, size_t *avail);   /* where the next read goes (at least DQ_TCP_READ octets), NULL when out of memory; makes the message returned by the last next() invalid */
+void dq_tcp_rx_commit(dq_tcp_rx_t *r, size_t n);
+int dq_tcp_rx_next(dq_tcp_rx_t *r, const uint8_t **msg, size_t *mlen);   /* 1 = a message (valid until space()), 0 = not complete yet */
+bool dq_tcp_rx_partial(const dq_tcp_rx_t *r);              /* octets of an unfinished message are held */
+/* the TCP reflector (--reflect ADDR:PORT +tcp, --null-target +tcp): answers every message with QR set; close_after > 0: closes a connection after that many answers */
+int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *s, int *bound_port, char *err, size_t errlen);
+void dq_reflect_tcp_loop(dq_sock_t s, const atomic_bool *stop, unsigned close_after);
+
 /* "10.0.0.1" / "[2001:db8::1]:53" / "53" for the --reflect option; false when not of that form */
 bool dq_split_hostport(const char *s, char *host, size_t hostlen, int *port);
 /* resolve and fill in the parts of a target every path needs */

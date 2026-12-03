@@ -16,9 +16,11 @@ DQ="$(cd "$(dirname "$DQ")" && pwd)/$(basename "$DQ")"   # absolute: the example
 PORT="${PORT:-$(kari_port 0 17653)}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_test.XXXXXX") || exit 1
 REFL_PID=""
+TREFL_PID=""
 FAILED=0
 cleanup() {
     [ -n "$REFL_PID" ] && kill "$REFL_PID" 2>/dev/null
+    [ -n "$TREFL_PID" ] && kill "$TREFL_PID" 2>/dev/null
     rm -rf "$T"
 }
 trap cleanup EXIT INT TERM
@@ -85,6 +87,15 @@ i=0
 until grep -q 'reflecting' "$T/refl.log" 2>/dev/null; do
     i=$((i + 1))
     [ "$i" -le 50 ] || { cat "$T/refl.log"; fail "the reflector did not start"; exit 1; }
+    sleep 0.1
+done
+# the TCP reflector on the same port number (TCP and UDP ports are apart): the TCP examples of --help use it
+"$DQ" --reflect "127.0.0.1:$PORT" +tcp > "$T/refl_tcp.log" 2>&1 &
+TREFL_PID=$!
+i=0
+until grep -q 'reflecting' "$T/refl_tcp.log" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { cat "$T/refl_tcp.log"; fail "the TCP reflector did not start"; exit 1; }
     sleep 0.1
 done
 sed -n '/^Examples:/,/^$/p' "$T/help.out" | grep '^  dnsqps ' | sed 's/^  dnsqps //' > "$T/examples.txt"
@@ -167,6 +178,60 @@ d=$(jnum completed < "$T/n1.json"); [ "${d:-0}" -ge 4500 ] 2>/dev/null || fail "
 "$DQ" -r -z "$T/names.txt" --null-target=sink -N 5000 -T 1 > "$T/n2.out" 2>&1 || fail "null target sink: exit $?"
 grep -q 'Queries sent:         5000' "$T/n2.out" && grep -q 'n/a' "$T/n2.out" || fail "null target sink: report"
 ok "null target: reflector and sink"
+
+# ---------------------------------------------------------------- 9b. DNS over TCP (RFC 7766)
+# one query per connection (dig's +tcp): every query has its own connection, the report says so and counts the connects
+"$DQ" -r -z "$T/names.txt" --null-target +tcp -N 3000 -T 1 -c 8 --json > "$T/t1.json" 2>"$T/t1.err"; rc=$?
+d=$(jnum completed < "$T/t1.json"); cn=$(jnum connects < "$T/t1.json")
+[ "$rc" -eq 0 ] && [ "${d:-0}" -ge 2900 ] 2>/dev/null && [ "${cn:-0}" -ge 100 ] 2>/dev/null && grep -q '"tcp":{"keepopen":false' "$T/t1.json" || fail "+tcp, a query per connection: exit $rc, completed ${d:-?}, connects ${cn:-?} ($(head -1 "$T/t1.err"))"
+"$DQ" -r -z "$T/names.txt" --null-target +tcp -N 300 -T 1 -c 4 > "$T/t1.out" 2>&1
+grep -q 'TCP:                  one query per connection; connections made' "$T/t1.out" && grep -q 'Connect time (s):' "$T/t1.out" || fail "+tcp text report: no TCP and Connect time lines"
+# connections that stay, many queries outstanding on each (RFC 7766 6.2.1.1)
+"$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen --pipeline 16 -N 20000 -T 2 -c 4 --json > "$T/t2.json" 2>"$T/t2.err"; rc=$?
+d=$(jnum completed < "$T/t2.json")
+[ "$rc" -eq 0 ] && [ "${d:-0}" -ge 19000 ] 2>/dev/null && grep -q '"keepopen":true,"pipeline":16' "$T/t2.json" || fail "+tcp +keepopen --pipeline 16: exit $rc, completed ${d:-?} ($(head -1 "$T/t2.err"))"
+# open loop over TCP: the rate is kept
+"$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen -Q 2000 -l 1.5 -T 1 -c 2 --json > "$T/t3.json" 2>/dev/null
+s=$(jnum sent < "$T/t3.json"); [ "${s:-0}" -ge 2800 ] && [ "${s:-0}" -le 3200 ] || fail "+tcp open loop: sent ${s:-?} for 2000/s over 1.5 s"
+# a server that closes a connection after 50 answers: the connection is made again; the query that was written to a connection the server was closing is lost (RFC 7766 6.2.1: dnsqps counts it, it does not send it again), every other is answered
+TPORT=$((PORT + 1))
+"$DQ" --reflect "127.0.0.1:$TPORT" +tcp --reflect-close-after 50 -l 60 > "$T/refl_tcp2.log" 2>&1 &
+TREFL2=$!
+i=0
+until grep -q 'reflecting' "$T/refl_tcp2.log" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { cat "$T/refl_tcp2.log"; fail "the closing TCP reflector did not start"; break; }
+    sleep 0.1
+done
+"$DQ" -r -s 127.0.0.1 -p "$TPORT" -z "$T/names.txt" +tcp +keepopen -N 3000 -T 1 -c 2 --json > "$T/t4.json" 2>"$T/t4.err"; rc=$?
+d=$(jnum completed < "$T/t4.json"); sc=$(jnum server_closes < "$T/t4.json"); lo=$(jnum lost < "$T/t4.json")
+[ "$rc" -eq 0 ] && [ "$((${d:-0} + ${lo:-0}))" -eq 3000 ] && [ "${lo:-3000}" -le 150 ] && [ "${sc:-0}" -ge 20 ] 2>/dev/null || fail "a server that closes: exit $rc, completed ${d:-?}, lost ${lo:-?}, closed by the server ${sc:-?} ($(head -1 "$T/t4.err"))"
+kill "$TREFL2" 2>/dev/null
+wait "$TREFL2" 2>/dev/null
+# nobody listens: a clear message
+out=$("$DQ" -r -s 127.0.0.1 -p "$TPORT" -z "$T/names.txt" +tcp -N 5 -t 0.5 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q 'cannot connect to the server over TCP' || fail "no TCP listener: exit $rc ($out)"
+# a server that goes away in the middle of the run: the run ends (a timeout without a connection), it does not wait for ever
+"$DQ" --reflect "127.0.0.1:$TPORT" +tcp -l 2 > "$T/refl_tcp3.log" 2>&1 &
+TREFL3=$!
+i=0
+until grep -q 'reflecting' "$T/refl_tcp3.log" 2>/dev/null; do i=$((i + 1)); [ "$i" -le 50 ] || break; sleep 0.1; done
+t0=$(date +%s)
+"$DQ" -r -s 127.0.0.1 -p "$TPORT" -z "$T/names.txt" +tcp +keepopen -Q 200 -N 100000 -T 1 -c 2 -t 1 > "$T/t5.out" 2> "$T/t5.err"; rc=$?
+t1=$(date +%s)
+wait "$TREFL3" 2>/dev/null
+[ "$((t1 - t0))" -le 20 ] && grep -q 'giving up' "$T/t5.err" || fail "a TCP server that goes away: the run took $((t1 - t0)) s, message: $(head -1 "$T/t5.err")"
+# the refusals
+out=$("$DQ" -r -d "$T/queries.txt" +tcp --io netmap 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q '+tcp runs on sockets' || fail "+tcp with --io netmap: exit $rc ($out)"
+out=$("$DQ" -r -d "$T/queries.txt" +keepopen 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q 'needs +tcp' || fail "+keepopen without +tcp: exit $rc ($out)"
+out=$("$DQ" -r -d "$T/queries.txt" +tcp --pipeline 4 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q '+tcp +keepopen' || fail "--pipeline without +keepopen: exit $rc ($out)"
+printf 'www.example.test A +tcp\n' > "$T/tcpline.txt"
+out=$("$DQ" -r -d "$T/tcpline.txt" -N 1 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q 'whole run' || fail "+tcp in a query-file line: exit $rc ($out)"
+ok "DNS over TCP: a query per connection, kept connections with a pipeline, a closing server, the refusals"
 
 # ---------------------------------------------------------------- 10. a target that does not answer
 HOME="$T/home" "$DQ" -d "$T/queries.txt" -N 5 -t 0.3 -p $((PORT + 1)) > "$T/dead.out" 2>&1; rc=$?

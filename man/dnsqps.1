@@ -74,8 +74,8 @@ repeatable (the same seed, the same queries, thread by thread).
 with RD set, as \fBdig +noedns\fR (and \fBdnsperf\fR):
 .PP
 .TS
-lb lbw(53)
-l lw(53).
+lb lbw(49)
+l lw(49).
 \&Option	\&Effect
 _
 \&\fB+edns\fR, \fB+noedns\fR	\&send or do not send an OPT record (RFC 6891)
@@ -107,6 +107,14 @@ T}
 \&\fB+rd\fR, \fB+nord\fR	\&the RD flag (default on)
 \&\fB+cd\fR, \fB+ad\fR, \fB+aa\fR	\&the CD, AD and AA flags (off by default)
 \&\fB+opcode=N\fR	\&the opcode, 0-15 (for tests)
+\&\fB+tcp\fR, \fB+vc\fR, \fB+notcp\fR	T{
+DNS over TCP (RFC 7766), a connection per query (dig's \fB+tcp\fR); for the
+whole run, not a query-file line; see DNS OVER TCP
+T}
+\&\fB+keepopen\fR, \fB+nokeepopen\fR	T{
+with \fB+tcp\fR: the connections stay open and carry many queries (dig's
+\fB+keepopen\fR)
+T}
 \&\fB+class=IN\fR/\fBCH\fR/\fBHS\fR/N	\&the query class (dnsqps's own option)
 .TE
 .PP
@@ -166,6 +174,10 @@ allowed)
 T}
 \&\fB\-B N\fR	T{
 datagrams per system call or ring pass (default 64)
+T}
+\&\fB\-\-pipeline N\fR	T{
+with \fB+tcp +keepopen\fR: up to N queries outstanding on each connection
+(default 1; RFC 7766 6.2.1.1)
 T}
 .TE
 .PP
@@ -388,6 +400,58 @@ answers are counted like any other (the ID decides, the destination address does
 not). The sender address of the ARP or neighbor request that resolves the next
 hop is the interface's own address (\fBgetifaddrs\fR), or the first address of
 the prefix when the interface has none (a VALE port).
+.SH DNS OVER TCP
+\fB+tcp\fR (or \fB+vc\fR) sends the queries over TCP (RFC 7766; each message is
+a two-octet length and that many octets, RFC 1035 4.2.2). The queries are the
+same; \fB\-c\fR is the number of connections per thread (\fB\-T\fR times
+\fB\-c\fR in all, bound by the open-file limit as for sockets); \fB\-Q\fR,
+\fB\-q\fR, \fB\-N\fR, \fB\-l\fR and the rest mean what they mean for UDP. It is
+a setting of the whole run: \fB+tcp\fR in a line of a query file is refused. The
+kernel-bypass paths send UDP only: \fB+tcp\fR with \fB\-\-io=xdp|netmap\fR,
+\fB\-\-iface\fR or \fB\-b ADDR/LEN\fR is refused (exit 2).
+.PP
+Two modes, as in dig:
+.IP \(bu 2
+\fB+tcp\fR: \fBa connection per query\fR. Each connection is made, carries one
+query and is closed after its answer (RFC 7766 6.2.3 lets the server close it
+first: the close is counted, not an error). The rate is bounded by how fast
+connections are made, and a client that closes first leaves a TIME_WAIT socket
+per query on its side: a long run at a high rate can run out of source ports
+(\fBnet.ipv4.ip_local_port_range\fR, FreeBSD \fBnet.inet.ip.portrange\fR;
+\fBnet.ipv4.tcp_tw_reuse\fR on Linux). The connection counts in the report are
+this mode's figures.
+.IP \(bu 2
+\fB+tcp +keepopen\fR: \fBconnections that stay\fR, made before the run starts
+and used for the whole of it. \fB\-\-pipeline N\fR sends up to N queries on a
+connection without waiting for the answers (RFC 7766 6.2.1.1; the answers may
+come in any order, the ID matches them); the default 1 is one query at a time
+per connection. \fB\-\-pipeline\fR without \fB+tcp +keepopen\fR is refused. A
+server that closes a connection (an idle timeout, a limit of queries per
+connection) is not an error: the connection is made again, with a wait that
+doubles after each failure up to 1.3 s, and the queries that were written to it
+and not answered are lost: dnsqps counts them after the timeout and does not
+send them again (a client may resend, RFC 7766 6.2.1; a load generator that did
+would hide the loss).
+.PP
+What is counted: the latency is from the write of a query to the complete
+answer, the connect time is \fBnot\fR in it (the report has its own line,
+average and maximum, per connection made during the run; the connections made
+before the run starts are not counted). The rate of \fB\-Q\fR is the rate of
+queries written, as for UDP. The report adds \fBconnections made\fR,
+\fBfailed\fR (refused, reset at connect, timed out), \fBreset\fR (an RST while
+the connection was in use), \fBclosed by the server\fR and \fBclosed in an
+answer\fR (the server closed the connection in the middle of an answer): in the
+JSON a \fB"tcp"\fR object with \fBkeepopen\fR, \fBpipeline\fR, \fBconnects\fR,
+\fBconnect_failures\fR, \fBresets\fR, \fBserver_closes\fR, \fBshort_reads\fR and
+\fBconnect_s\fR. A message shorter than a DNS header is counted malformed and
+skipped; the framing is not lost. If no connection can be made for a whole
+\fB\-t\fR timeout the run gives up (\fBno TCP connection to the server for N
+s\fR) and exits 1 when nothing was answered.
+.PP
+\fBdnsqps \-\-reflect ADDR:PORT +tcp\fR is a TCP reflector (one thread, an
+answer per message with QR set); \fB\-\-reflect\-close\-after N\fR makes it
+close a connection after N answers, to try a client against a server that
+does. \fB\-\-null\-target +tcp\fR runs one in the process on loopback.
 .SH SEVERAL CLIENT HOSTS
 One client host may not be enough (\fBforeign\fR and \fBunmatched\fR stay at
 zero and the server is still not saturated). One dnsqps can drive others over
@@ -554,8 +618,9 @@ after it. \fB\-r\fR (\fB\-\-ignore\-rc\fR) does not read it. A bad file is an
 error that names the file and says so.
 .SH TESTS
 \fBtests/test_dnsqps.c\fR (unit: encoder, options, table, generator, parser,
-histogram, reports, frames, socket paths), \fBtests/run_dnsqps_test.sh\fR (every
-platform: the engine against the reflector, every example of \fB\-\-help\fR),
+histogram, reports, frames, socket paths, the TCP stream assembler and
+connections), \fBtests/run_dnsqps_test.sh\fR (every platform: the engine against
+the reflector, every example of \fB\-\-help\fR),
 \fBtests/run_dnsqps_karidns_test.sh\fR (against karidns),
 \fBtests/run_dnsqps_xdp_test.sh\fR (AF_XDP on a veth pair in generic mode),
 \fBtests/run_dnsqps_netmap_test.sh\fR (netmap on a VALE switch, with pre-built
@@ -564,8 +629,9 @@ frames, a source prefix and a cookie per query),
 per-line), \fBtests/run_dnsqps_agent_test.sh\fR (a controller and two agents on
 loopback, against karidns where there is one: the merge, an agent killed in the
 run, an agent that is not ready, a wrong key, bad messages); the libFuzzer
-harnesses \fBfuzz_dnsqps_resp\fR (answers and frames from the network) and
-\fBfuzz_dnsqps_args\fR (options, rc file, query-file lines). The veth and VALE
-tests check correctness; they say nothing about the rate of a NIC.
+harnesses \fBfuzz_dnsqps_resp\fR (answers and frames from the network),
+\fBfuzz_dnsqps_tcp\fR (a TCP stream cut in chunks of any size, and the answers
+in it) and \fBfuzz_dnsqps_args\fR (options, rc file, query-file lines). The veth
+and VALE tests check correctness; they say nothing about the rate of a NIC.
 .SH SEE ALSO
 \fBdag(1)\fR, \fBkaridns(8)\fR, \fBdnsperf(1)\fR, \fBresperf(1)\fR.
