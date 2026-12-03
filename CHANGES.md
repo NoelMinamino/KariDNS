@@ -318,7 +318,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **`dnsqps` with `-Q` no longer spins a CPU per thread at moderate rates** (PR number to be added): a worker with a send slot of 50 microseconds or more (up to 20 kqps per
+- **`dnsqps` with `-Q` no longer spins a CPU per thread at moderate rates** (#387): a worker with a send slot of 50 microseconds or more (up to 20 kqps per
   thread, 60 kqps with the default 3 threads) waits for the next slot in `ppoll()` (Linux, FreeBSD; `poll()` in milliseconds elsewhere, which keeps the old limit of 200
   microseconds) instead of spinning on the clock. On a Raspberry Pi 4B (FreeBSD 15.1, sender on 2 CPUs, server on the other 2, -T 3): -Q 20k used 1.99 CPUs and
   reached 17.9 kqps, now 0.65 CPU and 20.0 kqps; -Q 50k used 1.96 CPUs and reached 42 kqps, now 1.04 CPUs and 50.0 kqps; at 50k the p99 of the latency 1.0 ms -> 0.1 ms. At 200 kqps
