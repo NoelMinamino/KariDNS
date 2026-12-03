@@ -553,6 +553,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.meta-type` | error | a meta-type appears as a standalone RRset |
 | `zone.dsync.type-unknown` | warning | a DSYNC record names an unknown RR type |
 | `zone.svcb.params` | error | the SvcParams of an SVCB or HTTPS record break RFC 9460 (order, mandatory, a value of a known key) |
+| `zone.rdata.unencodable` | error | the RDATA of a record in its text form cannot be written in wire format (a field is missing, out of range or not of the form its type needs) |
 | `zone.x25.address` | error | the address of an X25 record is not a string of at least 4 decimal digits (RFC 1183 section 3.1, BIND) |
 | `zone.gpos.coordinate` | error | a GPOS longitude, latitude or altitude is not a decimal number (RFC 1712 section 3) |
 | `zone.rdata.type-name` | error | a type of an RRSIG, NSEC, NSEC3 or CSYNC record is not a type mnemonic or TYPEnnn (RFC 4034 sections 3.2 and 4.2, RFC 3597 section 5) |

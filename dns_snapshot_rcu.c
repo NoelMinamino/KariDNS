@@ -2727,10 +2727,10 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
       if (parse_err.error_message) {
-          syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s': %s (offset=%zu, file=%s)",
+          syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s': %s (%s:%zu, offset=%zu)",
                  entry->domain, file, parse_err.error_message,
-                 parse_err.error_offset,
-                 parse_err.file_path ? parse_err.file_path : file);
+                 parse_err.file_path ? parse_err.file_path : file, parse_err.error_line,
+                 parse_err.error_offset);
       } else {
           syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s'", entry->domain, file);
       }

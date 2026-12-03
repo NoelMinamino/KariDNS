@@ -459,14 +459,11 @@ static void test_rejection_tables(void) {
         zt_free(&z);
     }
     for (size_t i = 0; i < N(SERIALIZE_FAIL_LINES); i++) {
+        /* RDATA that cannot be written in wire form: an error of the line (it was accepted and left out at publish), with a code and a message */
         zt_t z;
         zt_load_line(&z, SERIALIZE_FAIL_LINES[i]);
-        assert(z.rc >= 0);                                     /* loader accepts it ... */
-        uint8_t wire[4096];
-        uint16_t off = 0;
-        int rc = serialize_dns_record(wire, sizeof(wire), &off, &z.arena.records[z.arena.count - 1], NULL, NULL, 0xFFFFFFFF);
-        if (rc == 0) { fprintf(stderr, "must fail to serialize: %s\n", SERIALIZE_FAIL_LINES[i]); assert(0); }
-        zt_free(&z);                                           /* ... karicheck's dry-run serialization rejects it */
+        if (z.rc >= 0 || !z.err.error_message || !z.err.error_message[0]) { fprintf(stderr, "must be rejected at parse time: %s\n", SERIALIZE_FAIL_LINES[i]); assert(0); }
+        zt_free(&z);
     }
     for (size_t i = 0; i < N(LENIENT_LINES); i++) {            /* robustness only */
         zt_t z;
@@ -725,6 +722,7 @@ static void test_include(void) {
     snprintf(p, sizeof(p), "%s/self.inc", dir); write_file(p, "$INCLUDE self.inc\n");
     snprintf(p, sizeof(p), "%s/ttl.inc", dir); write_file(p, "$TTL 77\nt77 A 192.0.2.14\n");
     snprintf(p, sizeof(p), "%s/empty.inc", dir); write_file(p, "");
+    snprintf(p, sizeof(p), "%s/unenc.inc", dir); write_file(p, "good A 192.0.2.20\n\nbad MX 10\n");
 
     zt_t z;
     zt_load_in(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n"
@@ -755,6 +753,10 @@ static void test_include(void) {
         zt_free(&z);                                       /* path traversal must not crash (verdict is policy) */
     }
     /* cleanup */
+    /* RDATA that cannot be encoded in an $INCLUDE file is an error of that file's line (zone.rdata.unencodable): file_path says which file, error_line the line in it */
+    zt_load_in(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n$INCLUDE unenc.inc\n", "example.", dir);
+    assert(z.rc < 0 && z.err.diag_code == (int)DC_ZONE_RDATA_UNENCODABLE && z.err.error_line == 3 && z.err.file_path && strstr(z.err.file_path, "unenc.inc"));
+    zt_free(&z);
     snprintf(p, sizeof(p), "rm -rf %s", dir);
     assert(system(p) == 0);
     printf("  -> $INCLUDE passed.\n");
@@ -1685,17 +1687,50 @@ static void count_unencodable(const dns_record_t *rec, void *ud) {
     g_unencodable_reports++;
 }
 
+/* The parser refuses such a line (zone_text_rdata_check(): zone.rdata.unencodable); zone_arena_drop_unencodable() is the guard of the paths that build records without it (tinydns
+ * data lines, zone images, UPDATE).  The records are made unencodable after the parse here. */
+static void test_unencodable_text_is_a_parse_error(void) {
+    printf("[TEST] text RDATA that cannot be encoded is an error of its line (zone.rdata.unencodable), also in $INCLUDE and $GENERATE...\n");
+    static const char *const lines[] = {
+        "IN MX 10", "IN MX 70000 mail.example.", "IN TXT", "IN SPF", "IN SOA ns.example. h.example. x 2 3 4 5", "IN TLSA 3 1 1 ZZ", "IN DS 1 2 3 ZZ", "IN WKS 192.0.2.1 TCP 99999",
+        "IN LOC garbage", "IN CERT 1 2 3 !!!", "IN KEY x y z w", "IN DNSKEY 256 3 8 !!!", "IN IPSECKEY 10 1 2 notanip AQNR", "IN NSEC3PARAM 1 0 70000 -", "IN EUI48 zz", "IN NID 1 2",
+        "IN SRV 10 60 70000 sip.example.", "IN SVCB 1 svc.example. bogus=1", "IN ZONEMD 1 1 1 ZZ", "IN DSYNC CDS NOTIFY 99999 t.example.", "IN AMTRELAY 10 0 9 192.0.2.2",
+        "IN URI x y z", "IN PX x y z", "IN DHCID !!!", "IN OPENPGPKEY !!!", "IN AFSDB x y", "IN RT x y", "IN KX x y", "IN MINFO x", "IN TALINK", "IN NINFO",
+    };
+    zt_t z;
+    for (size_t i = 0; i < N(lines); i++) {
+        char text[512];
+        snprintf(text, sizeof(text), "%sbad %s\n", SOA_HEAD, lines[i]);
+        zt_load(&z, text);
+        if (z.rc >= 0 || !z.err.error_message || !z.err.error_message[0]) { fprintf(stderr, "must be rejected at parse time: %s\n", lines[i]); assert(0); }
+        zt_free(&z);
+    }
+    /* the code of the generic case, and the line of the record in the zone text */
+    zt_load(&z, "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 3600 600 86400 300\nok IN A 192.0.2.1\nbad IN MX 10\n");
+    assert(z.rc < 0 && z.err.diag_code == (int)DC_ZONE_RDATA_UNENCODABLE && z.err.error_line == 5 && strstr(z.err.error_message, "cannot be encoded in wire format"));
+    zt_free(&z);
+    zt_load(&z, "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 3600 600 86400 300\n$GENERATE 1-2 g$ IN MX 10\n");
+    assert(z.rc < 0 && z.err.diag_code == (int)DC_ZONE_RDATA_UNENCODABLE);          /* (every record a $GENERATE makes goes through the same check) */
+    zt_free(&z);
+    printf("  -> unencodable text is a parse error passed.\n");
+}
+
 static void test_x32_drop_unencodable(void) {
-    printf("[TEST] X-32: records that cannot be encoded are dropped one by one...\n");
+    printf("[TEST] X-32: records that cannot be encoded are dropped one by one (the guard)...\n");
     zt_t z;
     char text[1024];
     snprintf(text, sizeof(text), "%s"
              "a1 IN A 192.0.2.11\n"
-             "bad IN IPSECKEY 10 1 2 not-an-address AQNR\n"
-             "bad IN WKS 192.0.2.21 TCP nosuchservice 25\n"
+             "bad IN IPSECKEY 10 1 2 192.0.2.77 AQNR\n"
+             "bad IN WKS 192.0.2.21 TCP 25\n"
              "a2 IN A 192.0.2.12\n", SOA_HEAD);
     zt_load(&z, text);
     ASSERT_PARSED(&z);
+    for (size_t i = 0; i < z.arena.count; i++) {
+        dns_record_t *r = &z.arena.records[i];
+        if (r->type_code == 45) r->rdata[3] = (char *)"not-an-address";        /* IPSECKEY: a gateway of type 1 that is no IPv4 address */
+        if (r->type_code == 11) r->rdata[2] = (char *)"nosuchservice";          /* WKS: a port name that is none */
+    }
     size_t before = z.arena.count;
     g_unencodable_reports = 0;
     assert(zone_arena_drop_unencodable(&z.arena, count_unencodable, &g_unencodable_reports) == 2);
@@ -2179,15 +2214,11 @@ static void test_bind_rr_types_batch9(void) {
         exp[0] = 255; memset(exp + 1, 'x', 255); exp[256] = 45; memset(exp + 257, 'x', 45);
         expect_rdata(text, exp, 302);
     }
-    /* RESINFO is "one or more" strings: none is refused when the record is written out (the lint pass, like TXT) */
+    /* RESINFO is "one or more" strings: none is an error of the line (it was refused when the record was written out, as TXT was) */
     {
         zt_t z;
         zt_load_line(&z, "IN RESINFO");
-        ASSERT_PARSED(&z);
-        uint8_t wire[512];
-        const uint8_t *rd;
-        size_t rdlen;
-        assert(ser_rdata(&z.arena.records[z.arena.count - 1], wire, sizeof(wire), &rd, &rdlen) != 0);
+        assert(z.rc < 0 && z.err.diag_code == (int)DC_ZONE_RDATA_UNENCODABLE);
         zt_free(&z);
     }
 
@@ -2845,6 +2876,7 @@ int main(void) {
     test_x38_wks_port_names();
     test_reaudit_l2_structure_rule();
     test_text_rdata_invalid_codes();
+    test_unencodable_text_is_a_parse_error();
     test_x32_drop_unencodable();
     test_x16_x25_compare_records();
     test_d08_readme_types();

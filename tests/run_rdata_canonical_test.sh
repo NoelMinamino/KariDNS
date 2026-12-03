@@ -2,7 +2,7 @@
 # RDATA handling at the server (FIX_REPORTS phase 15b):
 # - X-37: names in the RDATA of types outside the RFC 4034 §6.2 item 3 list (IPSECKEY, TALINK) keep their case.
 # - X-38: WKS port mnemonics (RFC 1035 §3.4.2) are encoded.
-# - X-32: a record whose RDATA cannot be encoded is left out with a warning; AXFR still sends the whole zone.
+# - X-32: a text record whose RDATA cannot be encoded is an error of its line: the zone is not loaded (it was left out with a warning), the other zone is served.
 # - X-16: UPDATE compares names in RDATA case-insensitively (RFC 2136 §1.1.1, §1.1.2): delete, prerequisite,
 #   duplicate add.
 # - X-25: UPDATE can delete a DNSSEC record loaded from the zone file (text vs wire form).
@@ -53,15 +53,24 @@ mail IN A   192.0.2.3
 ip   IN IPSECKEY 10 3 2 Gw.Case.Test. AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==
 ta   IN TALINK Prev.Case.Test. Next.Case.Test.
 w    IN WKS 192.0.2.20 TCP smtp http 443
-bad  IN WKS 192.0.2.21 TCP nosuchservice 25
 www  IN A   192.0.2.80
 www  IN RRSIG A 13 3 300 20300101000000 20200101000000 12345 case.test. AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==
 zz   IN A   192.0.2.99
 EOF
 
+cat > "$W/bad.zone" <<'EOF'
+$ORIGIN bad.test.
+$TTL 300
+@    IN SOA ns1 hostmaster 1 7200 3600 1209600 300
+@    IN NS  ns1.bad.test.
+ns1  IN A   192.0.2.1
+bad  IN WKS 192.0.2.21 TCP nosuchservice 25
+EOF
+
 cat > "$W/k.conf" <<EOF
 options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; answer-rrsig-queries yes; $USER_OPT };   # (X-25 reads the RRSIG with an RRSIG question)
 zone "case.test" { type master; file "$W/case.zone"; allow-update { 127.0.0.1; }; allow-transfer { 127.0.0.1; }; };
+zone "bad.test" { type master; file "$W/bad.zone"; };
 EOF
 
 "$BIN" -f "$W/k.conf" > "$W/server.log" 2>&1 &
@@ -88,13 +97,14 @@ got=$(short w.case.test WKS)
 echo "[OK] X-38: WKS port names encoded"
 
 # X-32
-[ "$(status bad.case.test WKS)" = "NXDOMAIN" ] || fail "X-32: bad.case.test (only the unencodable record) is not NXDOMAIN"
-grep -q "ignoring record 'bad.case.test.' WKS: its RDATA cannot be encoded" "$W/server.log" || fail "X-32: no warning in the log"
+[ "$(status bad.test SOA)" = "SERVFAIL" ] || fail "X-32: bad.test (a zone with an unencodable record) is not SERVFAIL"
+grep -q "Parse error reloading zone 'bad.test.'.*cannot be encoded in wire format" "$W/server.log" || fail "X-32: no parse error in the log"
+grep -Eq "bad.zone:[0-9]+, offset=" "$W/server.log" || fail "X-32: the parse error does not say file:line"
 $D case.test AXFR > "$W/out.txt" 2>&1 || true
 [ "$(grep -c '^case.test\..*SOA' "$W/out.txt")" = "2" ] || fail "X-32: AXFR does not end with the SOA"
 grep -q '^zz.case.test\.' "$W/out.txt" || fail "X-32: AXFR lacks the record after the bad one"
 grep -q '^w.case.test\..*WKS' "$W/out.txt" || fail "X-32: AXFR lacks the WKS record"
-echo "[OK] X-32: unencodable record left out with a warning, AXFR complete"
+echo "[OK] X-32: a zone with an unencodable record is refused with its file:line, the other zone is served"
 
 # X-16: delete with different case
 [ "$(status case.test --update-del-exact 'case.test 0 IN NS NS2.CASE.TEST.')" = "NOERROR" ] || fail "X-16 delete status"

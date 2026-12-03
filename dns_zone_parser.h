@@ -12,6 +12,7 @@
 typedef struct {
     const char *error_message;
     size_t error_offset;
+    size_t error_line;     // the line of the record the error is in (1 = the first line of the file named by file_path); 0 = not known
     size_t token_length;
     const char *file_path; // the file the error is in (for an $INCLUDE file); NULL = the file the caller parsed
     char detail[512];      // text of error_message when it has to carry a path ($INCLUDE outside the opened directories)

@@ -528,7 +528,11 @@ static void lint_zone(lint_out_t *o, const char *body, const char *raw, void (*f
     ctx.err_out = &err;
     ctx.is_standalone_mode = true;
     char *buf = arena_strdup(&a, text);
-    assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0);
+    assert(buf);
+    if (parse_zone_fast(buf, strlen(buf), &a, &ctx) < 0) {
+        fprintf(stderr, "lint_zone: the parser refused the zone: %s\n%s\n", err.error_message ? err.error_message : "?", body);
+        assert(0);
+    }
     build_zone_index(&a, true);
     if (fix) fix(&a);
     kc_tally_t t = { 0, 0, lint_sink, o };
@@ -568,6 +572,12 @@ static void lint_expect(const char *label, const lint_out_t *o, const char *need
         fprintf(stderr, "lint: %s: no \"%s\" in\n%s", label, needle, o->text);
         assert(0);
     }
+}
+
+/* a key that is not base64: the parser refuses such a line (zone.rdata.unencodable), so the record is changed after the parse */
+static void fix_key_not_base64(zone_arena_t *a) {
+    for (size_t i = 0; i < a->count; i++)
+        if (a->records[i].type_code == 48 && a->records[i].rdata_count == 4) a->records[i].rdata[3] = (char *)"!!!!";
 }
 
 static void fix_tinydns(zone_arena_t *a) {
@@ -633,7 +643,7 @@ static void test_lint_messages(void) {
     lint_expect("mldsa key", &o, "algorithm 18 (MLDSA44) public key must be 1312 octets, found 4");
     lint_zone(&o, "@ IN RRSIG A 18 2 300 20300101000000 20200101000000 1 a.test. AwEAAQ==\n", NULL, NULL);
     lint_expect("mldsa signature", &o, "algorithm 18 (MLDSA44) signature must be 2420 octets, found 4");
-    lint_zone(&o, "@ IN DNSKEY 257 3 18 !!!!\n", NULL, NULL);
+    lint_zone(&o, "@ IN DNSKEY 257 3 18 AwEAAQ==\n", NULL, fix_key_not_base64);
     lint_expect("mldsa base64", &o, "public key is not valid base64");
     /* NSEC3 chains the server does not use or that are unwise (RFC 5155, RFC 9276) */
     lint_zone(&o, "@ IN NSEC3 2 0 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
