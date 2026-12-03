@@ -4,7 +4,7 @@
 # Run inside the VM (vmactions/freebsd-vm).  The default repositories use mirror_type SRV: pkg asks the DNS for the mirrors of pkg.FreeBSD.org and
 # talks to pkgmir.geo.freebsd.org and the like.  When those answer "Unknown HTTP error" pkg update ends in "Error updating repositories!" and the
 # job fails before its tests (flake row 110, 2026-11-29).  So:
-#   1. pkg update, up to three times, each bounded by PKG_TIMEOUT seconds (default 300);
+#   1. pkg update, up to three times, each bounded by PKG_TIMEOUT seconds (default 600: pkg 2.9 fetches the catalogue and then the "files" database, and on a slow mirror one pass took more than 5 minutes; a try that is killed starts again from nothing, the next one finding the catalogue database half written, "attempt to write a readonly database", and fetching all of it again; CI run 47009381442, 2026-12-03, flake row 121);
 #   2. if that failed, a repository override in $PKG_REPOS_DIR/ (default /usr/local/etc/pkg/repos) points every repository of pkg.FreeBSD.org at
 #      http://pkg.FreeBSD.org/ itself, with mirror_type NONE (no SRV lookup): the same ABI and branch (latest, kmods_quarterly_N, quarterly
 #      after the sed of the browser job) as the configured URL says, read from "pkg -vv".  The override stays for later pkg calls of the step;
@@ -19,7 +19,7 @@ if [ "${1:-}" = -f ]; then
     force=-f
     shift
 fi
-PKG_TIMEOUT=${PKG_TIMEOUT:-300}
+PKG_TIMEOUT=${PKG_TIMEOUT:-600}
 PKG_RETRY_SLEEP=${PKG_RETRY_SLEEP:-15}
 PKG_REPOS_DIR=${PKG_REPOS_DIR:-/usr/local/etc/pkg/repos}
 MARK=${PKG_UPDATE_MARK:-/var/tmp/karidns-pkg-updated}
