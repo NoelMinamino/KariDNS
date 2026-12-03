@@ -197,11 +197,16 @@ s=$(jnum sent < "$T/t3.json"); [ "${s:-0}" -ge 2800 ] && [ "${s:-0}" -le 3200 ] 
 # the wait for the next send slot is a sleep, not a spin: 2000 qps over TCP on one thread uses a small part of a CPU (on Linux and FreeBSD, where the wait is in nanoseconds)
 case "$(uname -s)" in
 Linux|FreeBSD)
-    cpu=$(perl -e 'system("@ARGV >/dev/null 2>&1"); @t = times; printf "%.2f", $t[2] + $t[3]' "$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen -Q 2000 -l 3 -T 1 -c 2 -t 1 2>/dev/null)
-    [ "$(echo "$cpu 1.5" | awk '{ if ($1 < $2) print 1; else print 0 }')" = 1 ] || fail "+tcp at 2000 qps for 3 s used ${cpu:-?} s of CPU (a waiting worker sleeps)"
-    # the rate asked for is the rate sent: 5000 qps for 4 s is 20000 queries, within 2 %
+    # (perl runs it as a list, not through a shell, and says how it ended: a dnsqps that failed at once would use no CPU, and pass for the wrong reason)
+    perl -e '$o = shift; $c = shift; open(STDOUT, ">", $o) or die; open(STDERR, ">", "/dev/null"); $rc = system(@ARGV); @t = times; open(C, ">", $c) or die; printf C "%.2f %d\n", $t[2] + $t[3], $rc >> 8; close C' \
+        "$T/cpu.json" "$T/cpu.txt" "$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen -Q 2000 -l 3 -T 1 -c 2 -t 1 --json
+    read -r cpu cpurc < "$T/cpu.txt"
+    s=$(jnum sent < "$T/cpu.json")
+    [ "${cpurc:-1}" = 0 ] && [ "${s:-0}" -ge 5400 ] && [ "${s:-0}" -le 6600 ] || fail "+tcp at 2000 qps for 3 s: exit ${cpurc:-?}, sent ${s:-?}, expected about 6000"
+    [ "$(echo "${cpu:-9} 1.5" | awk '{ if ($1 < $2) print 1; else print 0 }')" = 1 ] || fail "+tcp at 2000 qps for 3 s used ${cpu:-?} s of CPU (a waiting worker sleeps)"
+    # the rate asked for is the rate sent: 5000 qps for 4 s is 20000 queries, within 5 % (a stall of the host loses tokens: the bucket holds 10 ms)
     "$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen --pipeline 8 -Q 5000 -l 4 -T 2 -c 4 --json > "$T/t6.json" 2>/dev/null
-    s=$(jnum sent < "$T/t6.json"); [ "${s:-0}" -ge 19600 ] && [ "${s:-0}" -le 20400 ] || fail "+tcp -Q 5000 -l 4: sent ${s:-?}, expected 20000 +-2 %"
+    s=$(jnum sent < "$T/t6.json"); [ "${s:-0}" -ge 19000 ] && [ "${s:-0}" -le 21000 ] || fail "+tcp -Q 5000 -l 4: sent ${s:-?}, expected 20000 +-5 %"
     ;;
 esac
 # a server that closes a connection after 50 answers: the connection is made again; the query that was written to a connection the server was closing is lost (RFC 7766 6.2.1: dnsqps counts it, it does not send it again), every other is answered
