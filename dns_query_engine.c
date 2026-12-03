@@ -4200,8 +4200,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (opcode == 4) { // NOTIFY
     if (db_entry && view) {
       const zone_config_t *zc = zone_cfg_any;
-      if (zc && zc->type && (strcasecmp(zc->type, "program") == 0 ||
-                              strcasecmp(zc->type, "forward") == 0)) {
+      if (zc && zc->type && (dns_ascii_case_eq(zc->type, "program") ||
+                              dns_ascii_case_eq(zc->type, "forward"))) {
         /* R-12: 要求の本体は返さず質問セクションで切り、OPT と EDE 21 (RFC 8914 §4.22) を付ける。
          * RD=0、CD=0 (dns_init_response_header(): QUERY 以外の応答)。 */
         add_ede(&edns, send_ede, 21, "NOTIFY and UPDATE are not supported for this zone type");
@@ -4262,8 +4262,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (opcode == 5) { // UPDATE
     if (db_entry && view) {
       const zone_config_t *zc = zone_cfg_any;
-      if (zc && zc->type && (strcasecmp(zc->type, "program") == 0 ||
-                              strcasecmp(zc->type, "forward") == 0)) {
+      if (zc && zc->type && (dns_ascii_case_eq(zc->type, "program") ||
+                              dns_ascii_case_eq(zc->type, "forward"))) {
         /* R-12: 要求の本体は返さず質問セクションで切り、OPT と EDE 21 (RFC 8914 §4.22) を付ける。
          * RD=0、CD=0 (dns_init_response_header(): QUERY 以外の応答)。 */
         add_ede(&edns, send_ede, 21, "NOTIFY and UPDATE are not supported for this zone type");
@@ -4295,7 +4295,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (zone_rcode == 0) {
       const zone_config_t *zcfg = zone_cfg_any; /* zone_rcode == 0: db_entry and view are set */
       if (zcfg) {
-        if (zcfg->type && (strcasecmp(zcfg->type, "master") == 0 || strcasecmp(zcfg->type, "primary") == 0)) {
+        if (zcfg->type && (dns_ascii_case_eq(zcfg->type, "master") || dns_ascii_case_eq(zcfg->type, "primary"))) {
           zone_is_master = true;
         }
       }
@@ -4363,9 +4363,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   /* 0.7: nocookie-udp-size (BIND 9.20 lib/ns/client.c client_allocsendbuf(); RFC 7873 §5.2): a UDP answer to a query without a valid server
    * cookie is no larger than it, with the other UDP limits above (the smallest wins); larger answers are truncated (TC=1) as for those.  Not
    * for TCP, and not for a forward or program zone (their answers are relayed as they come, qe_relayed_zone()). */
-  if (!is_tcp && !server_cookie_ok && !qe_relayed_zone(zone_cfg_any)) {
+  if (!is_tcp && !server_cookie_ok) {
     const size_t nc = config_nocookie_udp_size(cfg, view ? view->name : NULL);
-    if (max_res_len > nc) max_res_len = nc;
+    if (max_res_len > nc && !qe_relayed_zone(zone_cfg_any)) max_res_len = nc;   /* (the zone's type only when the limit would apply: its string is a cache miss per query, 0.7 form A profile) */
   }
   /* RFC 8945 §5.3: 署名する応答は、上限から TSIG RR の分を空けて組み立てる (切り詰めは TC=1 で表す) */
   if (tsig) {
@@ -4498,8 +4498,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
   if (db_entry && view) {
     const zone_config_t *zcfg = zone_cfg_any;
-    const bool fwd_zone = zcfg && zcfg->type && strcasecmp(zcfg->type, "forward") == 0;
-    const bool prog_zone = zcfg && zcfg->type && strcasecmp(zcfg->type, "program") == 0;
+    const bool fwd_zone = zcfg && zcfg->type && dns_ascii_case_eq(zcfg->type, "forward");
+    const bool prog_zone = zcfg && zcfg->type && dns_ascii_case_eq(zcfg->type, "program");
     if ((qtype == 252 || qtype == 251) && (fwd_zone || prog_zone)) {
       /* A transfer question for a program or forward zone: the TCP dispatch (dns_server_core.c) leaves these zones to this path, so the checks it makes
        * on the request are made here, before anything is relayed.  A QCLASS other than IN has no zone (RFC 5936 §2.1.2, RFC 1995 §3), and a forward
