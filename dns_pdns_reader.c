@@ -1518,15 +1518,6 @@ static bool build_settings(pdns_zone_t *z) {
 /* finish: parse, check, index                                                                                    */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-typedef struct { const pdns_zone_t *z; size_t first_idx; bool any; } unenc_ud_t;
-
-static void unenc_report(const dns_record_t *rec, void *ud) {
-    unenc_ud_t *u = ud;
-    size_t idx = (size_t)(rec - u->z->arena.records);
-    if (!u->any) u->first_idx = idx;
-    u->any = true;
-}
-
 /* The wire decoder (parse_resource_record(): what an AXFR and an UPDATE are read with) refuses some RDATA that the zone file parser took; in a zone image such a record would be served as
  * opaque data (a target that is no name, never followed or compressed), where the stream of an earlier version failed the zone at the Backend.  A record it refuses rejected the
  * whole zone message.  The zone file parser used to accept some RDATA the wire decoder refuses (D15-2; the RFC 3597 generic form
@@ -1744,14 +1735,7 @@ int pdns_zone_finish(pdns_zone_t *z) {
         zfail(z, false, 0, "internal error: %zu rows gave %zu records", z->n_rows, z->arena.count);
         return -1;
     }
-    /* a record the wire format cannot carry (X-32) fails the row, like any other parser rejection (design D7) */
-    unenc_ud_t ud = { z, 0, false };
-    zone_arena_drop_unencodable(&z->arena, unenc_report, &ud);
-    if (ud.any) {
-        zfail(z, true, z->line_id[ud.first_idx < z->n_rows ? ud.first_idx : 0],
-              "RDATA does not fit the record type (cannot be encoded in wire format)");
-        return -1;
-    }
+    /* (a record the wire format cannot carry (X-32) fails the row at the parse above, zone_text_rdata_check(): there is no unencodable record left to drop here) */
     {
         size_t bad = 0;
         const char *why = "";

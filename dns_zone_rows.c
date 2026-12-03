@@ -118,12 +118,6 @@ static void zrows_report_ooz(const dns_record_t *rec, void *ud) {
     if (info->out_of_zone++ == 0) snprintf(info->first_out_of_zone, sizeof(info->first_out_of_zone), "%s", rec->name ? rec->name : "");
 }
 
-static void zrows_report_unenc(const dns_record_t *rec, void *ud) {
-    zrows_info_t *info = ud;
-    if (info->unencodable++ == 0)
-        snprintf(info->first_unencodable, sizeof(info->first_unencodable), "%s %s", rec->name ? rec->name : "", rec->type ? rec->type : "");
-}
-
 /* what the importer warns about, from the parse context (karicheck's warnings) */
 static void zrows_info_from_ctx(zrows_info_t *info, const parse_context_t *ctx) {
     if (!info) return;
@@ -204,7 +198,8 @@ bool zrows_load_zone_text(const char *text, size_t len, const char *path, const 
     }
     snprintf(apex_out, apex_cap, "%s", apex);
     zone_arena_drop_out_of_zone(arena, apex_out, info ? zrows_report_ooz : NULL, info);
-    zone_arena_drop_unencodable(arena, info ? zrows_report_unenc : NULL, info);   /* (review Z-2 sibling: was dropped without a word) */
+    /* (a record whose RDATA cannot be encoded is refused by the parser, zone_text_rdata_check(); the guard is for the records nothing but the text could have made) */
+    zone_arena_drop_unencodable(arena, NULL, NULL);
     return true;
 }
 
@@ -311,7 +306,8 @@ bool zrows_load_tinydns_text(const char *text, size_t len, const char *path, tim
     if (!zrows_tdns_parse(text, len, path ? path : "standard input", mtime, apex, zones, nzones, arena, info, err, errlen)) return false;
     snprintf(apex_out, apex_cap, "%s", apex);
     zone_arena_drop_out_of_zone(arena, apex_out, NULL, NULL);
-    zone_arena_drop_unencodable(arena, info ? zrows_report_unenc : NULL, info);
+    /* (the tinydns parser checks the numeric fields of its lines, so no record is left for the guard: nothing reports) */
+    zone_arena_drop_unencodable(arena, NULL, NULL);
     return true;
 }
 

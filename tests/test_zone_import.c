@@ -649,6 +649,7 @@ static void t_metadata_ext(void) {
     qs(b, sizeof(b), "SELECT content FROM domainmetadata WHERE kind = 'X-KARIDNS-FORMAT'");
     CHECK_MSG(strcmp(b, "tinydns") == 0, "format %s", b);
     zi_close(z);
+
 }
 
 static int names_cb(void *ud, const char *n) {
