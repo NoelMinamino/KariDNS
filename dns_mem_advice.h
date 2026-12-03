@@ -24,8 +24,11 @@
  *   ERROR    memory-limit cannot hold the zones of fetch-concurrency reads at once: nearly every query for a database zone waits or is refused.
  *
  * The default (0.7.x, docs/karidns.md "Memory limit"): a database block with the zone store and without memory-limit gets one derived from the RAM, half of
- * what is above MA_DEFAULT_RESERVE, at least MA_DEFAULT_MIN (ma_default_limit()); without the store (`store none`) it keeps none, as before; `memory-limit unlimited;` keeps every zone in memory as before.  The server reads
- * hw.physmem before the sandbox, karicheck on the host it runs on (ma_host_ram(), the one function of this file that asks the system).
+ * what is above MA_DEFAULT_RESERVE, at least MA_DEFAULT_MIN (ma_default_limit()); without the store (`store none`) it keeps none, as before; `memory-limit unlimited;` keeps every zone in memory as before.
+ * `memory-limit auto;` names that formula (0.7.x: in force with or without the store, as a written size is) and `memory-limit <N>%;` is N percent of the RAM, rounded down
+ * to a MiB and raised to MA_DEFAULT_MIN (ma_limit_resolve()).  The server reads
+ * hw.physmem before the sandbox, karicheck on the host it runs on (ma_host_ram(), the one function of this file that asks the system).  KARIDNS_TEST_PHYSMEM (bytes) stands in for hw.physmem in the test builds only (tests).
+
  */
 
 #include <stdint.h>
@@ -80,6 +83,8 @@ typedef struct {
     uint64_t stored_zones;      /* the zones with an image in the store and the bytes of those images (the store counts them: the size of a zone without reading a record) */
     uint64_t stored_image_bytes;
     bool limit_default;         /* the limit is the default from the RAM (memory-limit not written) */
+    bool limit_auto;            /* 0.7.x: `memory-limit auto;` */
+    uint32_t limit_pct;         /* 0.7.x: `memory-limit <N>%;` (0: not that form) */
     uint64_t ram;               /* the RAM it was derived from (bytes; 0 = not known) */
 } ma_in_t;
 
@@ -104,6 +109,8 @@ typedef struct {
     uint64_t loader_limit;      /* the loader under the limit (0 without a limit) */
     int level;                  /* MA_LEVEL_* (always INFO without a limit) */
     bool limit_default;         /* from ma_in_t: the limit is the default from the RAM */
+    bool limit_auto;            /* from ma_in_t */
+    uint32_t limit_pct;
     uint64_t ram;
 } ma_est_t;
 
@@ -118,6 +125,23 @@ uint64_t ma_host_ram(void);
 /* the start line of the server and the information line of karicheck: "memory-limit is not set: 384M is used (half of the 1.0 GB of RAM above 256 MB) ..." */
 size_t ma_text_default(char *buf, size_t n, uint64_t limit, uint64_t ram);
 
+/* 0.7.x: memory-limit in all its forms.  ma_limit_resolve(): `configured` (a size, not 0) as written; `unlimited` no limit; `is_auto` the default formula
+ * (ma_default_limit()) and `pct` (1..100) that share of the RAM (MA_DEFAULT_RAM_UNKNOWN when the RAM is not known), rounded down to a MiB, at least
+ * MA_DEFAULT_MIN (raised: the share was below it) and at most 1 TiB, both whether or not the store is on; nothing written: ma_effective_limit(). */
+typedef struct {
+    uint64_t limit;             /* 0 = no limit */
+    bool is_default;            /* not written: the default from the RAM */
+    bool is_auto;               /* `memory-limit auto;` */
+    uint32_t pct;               /* `memory-limit <pct>%;` (0: not that form) */
+    bool raised;                /* the share of the RAM (`share`) was below MA_DEFAULT_MIN: MA_DEFAULT_MIN is used */
+    uint64_t share;             /* pct: the share before it was raised */
+} ma_limit_t;
+void ma_limit_resolve(uint64_t configured, bool unlimited, bool is_auto, uint32_t pct, bool store, uint64_t ram, ma_limit_t *out);
+/* the start line for a limit that is not a written size (0 bytes for one that is, or for none): "memory-limit is not set: ..." (ma_text_default()),
+ * "memory-limit auto: 384M is used (half of the 1.0 GB of RAM above 256 MB, at least 64M)", "memory-limit 25%: 256M is used (25% of the 1.0 GB of RAM)",
+ * "memory-limit 5%: 5% of the 1.0 GB of RAM is 51M, below the minimum of 64M: 64M is used".  The caller says it at NOTICE, at WARNING when raised. */
+size_t ma_text_limit(char *buf, size_t n, const ma_limit_t *l, uint64_t ram);
+
 /* "512M", "3G", "2688M": a value memory-limit accepts (K, M, G suffix), the exact value when it is a multiple of 1 MiB */
 size_t ma_fmt_limit(char *buf, size_t n, uint64_t bytes);
 /* "36 MB", "2.5 GB" for the text of a message */
@@ -128,6 +152,10 @@ size_t ma_text_advice(char *buf, size_t n, const ma_est_t *e);
 /* the `memory:` line of `karictl dbstatus` (without the label) */
 size_t ma_text_status(char *buf, size_t n, const ma_est_t *e);
 const char *ma_level_name(int level);       /* "ok", "notice", "warning", "error" */
+/* 0.7.x (audit L12): without the zone store and without memory-limit every database zone stays in memory.  The CRIT text when the Backend that estimate gives (backend_all) is
+ * above the RAM (e->ram), or, while the first load runs (`loading`: the estimate is of the zones read so far), above three quarters of the RAM: the kernel kills the Backend
+ * when the RAM runs out, and the server stops.  0 bytes written when there is nothing to say (a store, a limit, the RAM not known, or it fits). */
+size_t ma_text_over_ram(char *buf, size_t n, const ma_est_t *e, bool store, bool loading);
 
 /* ---- ZFS (0.7 store design 3.6) ---- */
 /* On ZFS the images are read with pread() and the ARC is the cache of the store: the Backend's heap, the ARC (vfs.zfs.arc.max), the loader and about a gigabyte for the rest
@@ -162,6 +190,8 @@ typedef struct {
     uint32_t concurrency;       /* fetch-concurrency in force */
     uint32_t fetch_rate;        /* fetch-rate in force, 0 = no rate limit */
     uint32_t busy_pct;          /* the ingest thread's busy share of its last window */
+    bool store;                 /* 0.7.x (audit L13): the zone store is on: the zones that are not in memory are attached from it, not read from the database */
+    uint64_t attaches;          /* cumulative: zones attached from the store (store_status_snapshot()) */
 } ma_rt_in_t;
 
 typedef struct {

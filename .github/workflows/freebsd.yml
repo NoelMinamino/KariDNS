@@ -54,18 +54,18 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # the caches (tests/ci_cache_env.sh) before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: freebsd-pkg-${{ inputs.release }}-
 
       - name: Restore the compiler cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/ccache
           key: ccache-${{ inputs.release }}-build-${{ github.run_id }}-${{ github.run_attempt }}
@@ -170,7 +170,7 @@ jobs:
             echo "::endgroup::"
 
       - name: Upload the build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ github.run_attempt }}
           path: freebsd-bins.tar.zst
@@ -180,14 +180,14 @@ jobs:
 
       - name: Save the package cache
         if: env.CI_SAVE_CACHE == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save the compiler cache
         if: env.CI_SAVE_CACHE == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache/ccache
           key: ccache-${{ inputs.release }}-build-${{ github.run_id }}-${{ github.run_attempt }}
@@ -206,23 +206,25 @@ jobs:
     name: Build and Test (${{ matrix.part }}) on FreeBSD ${{ inputs.release }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # 45, not 35 (as the coverage parts of ci.yml, CI flake row 112): 2026-12-01 run 46564777084, 14.4 part unit, the download of the build artifact
+    # took 25 min and the job was canceled after its tests had passed.  The suite's --test-timeout bounds a hung test; the job limit is the last guard
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         part: [unit, asan]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Download the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
@@ -333,15 +335,15 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
@@ -391,18 +393,18 @@ jobs:
     name: Functional tests on FreeBSD ${{ inputs.release }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45   # (as build-and-test: a slow artifact download or package mirror is not a failure of the tests)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
@@ -464,7 +466,7 @@ jobs:
               run_karictl_observatory_test,run_axfr_multikey_tsig_test,run_config_duplicate_rejection_test,run_cve_coo_test,\
               run_dag_batch_advanced_opts_test,run_dag_fuzzer_test,run_dnssec_negative_soa_rrsig_test,run_domain_length_rfc1035_test,\
               run_ds_delegation_test,run_karictl_reload_reconfig_test,run_logging_channel_validation_test,run_mx_srv_glue_test,\
-              run_notify_source_test,run_privilege_drop_root_test,run_nonroot_startup_test,run_aux_wake_test,run_query_log_rate_limit_test,\
+              run_notify_source_test,run_privilege_drop_root_test,run_nonroot_startup_test,run_aux_wake_test,run_thread_names_test,run_query_log_rate_limit_test,\
               run_response_cache_test,run_rrl_window_test,run_tinydns_timestamp_test,run_ttl_harmonization_test,\
               run_ttl_harmonization_update_test,run_ttl_rfc2181_clamp_test,run_update_secondary_refused_test,\
               run_zone_oom_partial_load_test,run_zone_type_secondary_test,\
@@ -509,7 +511,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -530,13 +532,13 @@ jobs:
 
       - name: Download the build
         if: steps.paths.outputs.run == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freebsd-bins-${{ inputs.release }}-attempt-${{ needs.build.outputs.attempt }}
 
       - name: Restore the package cache
         if: steps.paths.outputs.run == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}

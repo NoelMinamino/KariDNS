@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -97,6 +98,7 @@ typedef struct {
   uint64_t max_zone_records, max_zone_bytes;
   uint64_t memory_limit;
   bool limit_default;          /* memory_limit is the default from the RAM (0.7.x: memory-limit not written) */
+  ma_limit_t lim;              /* 0.7.x: how memory_limit was found (the default, auto, <N>%; ma_limit_resolve()) */
   uint32_t fetch_rate;
   uint32_t park_timeout_ms;    /* park-timeout: how long a request waits for room */
   uint32_t fetch_concurrency, loader_threads;
@@ -641,9 +643,15 @@ static bool limit_ctrl_rights(int fd) {
 /* 0.7.x: the RAM (hw.physmem) read before the sandbox, by db_ingest_start(); the default memory-limit is derived from it (dns_mem_advice.h) */
 static uint64_t g_ram;
 static _Atomic bool g_limit_default;   /* the limit in force is the default (the sizing lines and dbstatus say so) */
+static _Atomic bool g_limit_auto;      /* 0.7.x: ... it is `memory-limit auto` */
+static _Atomic uint32_t g_limit_pct;   /* 0.7.x: ... it is `memory-limit <N>%` (N; 0: not that form) */
 
-uint64_t db_ingest_memory_limit(const server_config_t *cfg, bool *is_default) {
-  return ma_effective_limit(cfg->database.memory_limit, cfg->database.memory_limit_unlimited, db_store_enabled(), g_ram, is_default);   /* (the store that opened: the default directory is used only when its parent exists, db_store_start() runs first) */
+uint64_t db_ingest_memory_limit(const server_config_t *cfg, ma_limit_t *out) {
+  const database_config_t *d = &cfg->database;
+  ma_limit_t l;
+  ma_limit_resolve(d->memory_limit, d->memory_limit_unlimited, d->memory_limit_auto, d->memory_limit_pct, db_store_enabled(), g_ram, &l);   /* (the store that opened: the default directory is used only when it could be used, db_store_start() runs first) */
+  if (out) *out = l;
+  return l.limit;
 }
 
 static void fill_snap(const server_config_t *cfg, ing_cfg_t *c) {
@@ -655,7 +663,8 @@ static void fill_snap(const server_config_t *cfg, ing_cfg_t *c) {
     for (const view_config_t *v = cfg->views; v; v = v->next) c->nviews++;
     c->max_zone_records = cfg->database.max_zone_records;
     c->max_zone_bytes = cfg->database.max_zone_bytes;
-    c->memory_limit = db_ingest_memory_limit(cfg, &c->limit_default);
+    c->memory_limit = db_ingest_memory_limit(cfg, &c->lim);
+    c->limit_default = c->lim.is_default;
     c->fetch_rate = cfg->database.fetch_rate;
     c->park_timeout_ms = cfg->database.park_timeout_ms ? cfg->database.park_timeout_ms : PARK_DEFAULT_TIMEOUT_MS;
     c->fetch_concurrency = cfg->database.fetch_concurrency;
@@ -1328,6 +1337,7 @@ static void job_execute(ing_job_t *j) {
       goto rejected;
     }
     db_stamp_t swant = { j->iv_st_gen, j->iv_st_time };
+    db_store_commit_stage_img(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);      /* (the image is written before the records lock, not inside it) */
     const int sgd = db_store_commit_begin(j->view_name, j->zone, j->iv_st_valid ? &swant : NULL);
     int so = DBREG_STORE_ENTRY;
     if (sgd == DBC_OK) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
@@ -1402,6 +1412,7 @@ static void job_execute(ing_job_t *j) {
    * (db_store_commit_begin()): a body for another stamp is not put under the newer one (the record is wanted and the scan asks for it again, fetch_complete()), and a zone that is gone does not come
    * back.  A zone that is in memory was updated in place already: it is registered (it serves what it has until the body for the new stamp comes) but the store takes no version from it. */
   db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
+  if (dbdir()) db_store_commit_stage_entry(j->view_name, j->zone, entry, j->source_id, serial_now, j->digest);      /* (the image is written before the records lock, not inside it) */
   const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
   if (gd == DBC_GONE || (gd == DBC_STALE && created)) {
     db_store_commit_end();
@@ -5389,6 +5400,8 @@ static void ma_inputs(ma_in_t *in, const dbreg_residency_t *rs, uint64_t limit) 
   in->resident_bytes = zdb.resident;
   in->limit = limit;
   in->limit_default = limit && atomic_load_explicit(&g_limit_default, memory_order_relaxed);
+  in->limit_auto = limit && atomic_load_explicit(&g_limit_auto, memory_order_relaxed);
+  in->limit_pct = limit ? atomic_load_explicit(&g_limit_pct, memory_order_relaxed) : 0;
   in->ram = g_ram;
   in->fetch_conc = atomic_load_explicit(&g_fetch_conc, memory_order_relaxed);
   if (dbdir()) db_store_ma_inputs(in);                  /* the mode, and the size of the images the store holds */
@@ -5399,6 +5412,7 @@ static void ma_say(const ma_est_t *e) {
   syslog(LOG_INFO, "[DB] %s", t);
   if (ma_text_advice(t, sizeof(t), e) > 0)
     syslog(e->level == MA_LEVEL_ERROR ? LOG_ERR : e->level == MA_LEVEL_WARNING ? LOG_WARNING : LOG_NOTICE, "[DB] %s", t);
+  if (ma_text_over_ram(t, sizeof(t), e, dbdir() != NULL, false) > 0) syslog(LOG_CRIT, "[DB] %s", t);      /* audit L12: a log only, the start goes on */
 }
 static void ma_check(uint64_t limit, bool event) {
   dbreg_residency_t rs;
@@ -5408,6 +5422,28 @@ static void ma_check(uint64_t limit, bool event) {
   ma_estimate(&in, &g_ma_est);
   if (in.zones > 0 && ma_rt_report_due(&g_ma_rt, &g_ma_est, event)) ma_say(&g_ma_est);
 }
+/* audit L12: while the first load runs without the zone store and without memory-limit, the zones read so far (cheap counters: no walk of the registry) are compared with the
+ * RAM every second, so that the CRIT line is in the log before the kernel kills a Backend that does not fit (after the load ma_say() says it for every zone).  Once a start. */
+static void ma_load_over_ram(uint64_t limit, int64_t now) {
+  static bool said;
+  static int64_t next;
+  if (said || limit || dbdir() || !g_ram || now < next || atomic_load_explicit(&g_ma_loaded, memory_order_relaxed)) return;
+  next = now + 1000;
+  zone_bytes_t zdb;
+  zone_bytes_get(ZBYTES_DB, &zdb);
+  ma_in_t in;
+  memset(&in, 0, sizeof(in));
+  in.zones = in.resident_zones = atomic_load_explicit(&g_st.tot_applied, memory_order_relaxed);
+  in.resident_bytes = zdb.resident;
+  in.ram = g_ram;
+  ma_est_t e;
+  ma_estimate(&in, &e);
+  char t[900];
+  if (ma_text_over_ram(t, sizeof(t), &e, false, true) > 0) {
+    syslog(LOG_CRIT, "[DB] %s", t);
+    said = true;
+  }
+}
 static void ma_tick(uint64_t limit, int64_t now) {
   static int64_t next_check, next_rt;
   bool ev = atomic_exchange_explicit(&g_ma_event, false, memory_order_relaxed);
@@ -5415,6 +5451,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
     ma_check(limit, ev);
     next_check = now + 10000 + (int64_t)g_ma_est.zones / 20;       /* (10 s and 50 us a zone: the count walks the registry, 60 s at a million zones) */
   }
+  ma_load_over_ram(limit, now);
   if (!limit || now < next_rt) return;
   next_rt = now + MA_WINDOW_MS;
   if (db_store_filling()) {                             /* 0.7 D9: a first fill is the load: the zones are read for the store, not for the traffic, and the queries it makes wait for the zones all the same; the window starts again when it is over */
@@ -5438,6 +5475,12 @@ static void ma_tick(uint64_t limit, int64_t now) {
   uint32_t rate = atomic_load_explicit(&g_fetch_rate, memory_order_relaxed);
   in.fetch_rate = rate >= 1000000000u ? 0 : rate;                  /* (0 and "unlimited" are no rate limit) */
   in.busy_pct = atomic_load_explicit(&g_ing_busy_pct, memory_order_relaxed);
+  if (dbdir()) {                                         /* audit L13: with the store the zones that are not in memory are attached from it */
+    store_attach_stats_t as;
+    store_status_snapshot(&as);
+    in.store = true;
+    in.attaches = as.attaches;
+  }
   char t[900];
   int prio = ma_rt_tick(&g_ma_rt, &in, &g_ma_est, t, sizeof(t));
   if (prio) syslog(prio, "[DB] %s", t);
@@ -5447,6 +5490,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
  * zones with the lowest frequency per byte are taken out of memory when the database zones are above the high mark.  Without a limit it only
  * looks at the configuration once a second. */
 static void *cache_thread(void *arg) {
+  dns_thread_name("kd-cache");
   (void)arg;
   rcu_aux_thread_pin();
   for (;;) {
@@ -5455,6 +5499,8 @@ static void *cache_thread(void *arg) {
     uint64_t lim = c.enabled ? c.memory_limit : 0;
     dbreg_cache_apply_limit(lim);
     atomic_store_explicit(&g_limit_default, c.enabled && c.limit_default, memory_order_relaxed);
+    atomic_store_explicit(&g_limit_auto, c.enabled && c.lim.is_auto, memory_order_relaxed);
+    atomic_store_explicit(&g_limit_pct, c.enabled ? c.lim.pct : 0, memory_order_relaxed);
     set_fetch_limits(&c);
     atomic_store_explicit(&g_xfr_timeout_ms, c.xfr_timeout_ms ? c.xfr_timeout_ms : KARIDNS_DB_XFR_FETCH_TIMEOUT_DEFAULT, memory_order_relaxed);
     if (c.enabled) ma_tick(lim, now_ms());                  /* 0.7 P-F: the sizing lines and the run-time warning */
@@ -5644,6 +5690,7 @@ static void ing_journal_wait(ing_t *g) {
 }
 
 static void *ingest_thread(void *arg) {
+  dns_thread_name("kd-ingest");
   ing_t *g = arg;
   rcu_aux_thread_pin();
   db_store_defer_thread(true);                          /* 0.7: its store calls do not wait for the journal; the commit at the end of a batch does (db_store_batch_end()) */
@@ -5764,9 +5811,7 @@ static void *ingest_thread(void *arg) {
 
 bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   ing_t *g = &g_ing;
-  g_ram = ma_host_ram();                                   /* (before the sandbox: the Backend cannot read hw.physmem in capability mode) */
-  const char *tram = getenv("KARIDNS_TEST_PHYSMEM");       /* test switch (tests/run_db_memdefault_test.sh): the RAM the default memory-limit is derived from, in bytes */
-  if (tram && *tram) g_ram = strtoull(tram, NULL, 10);
+  g_ram = ma_host_ram();                                   /* (before the sandbox: the Backend cannot read hw.physmem in capability mode; KARIDNS_TEST_PHYSMEM for the tests) */
 #ifdef KARIDNS_TEST_EVICT
   {
     const char *dd = getenv("KARIDNS_TEST_DBDOWN_LOG_S");  /* (the test builds only: the window of dd_tick() in seconds, tests/run_db_firstfill_latency_test.sh) */
@@ -5850,6 +5895,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
         syslog(LOG_ERR, "[DB] cannot create a builder thread");
         return false;
       }
+      dns_thread_set_namef(g->builders[i].tid, "kd-build", i);
       pthread_detach(g->builders[i].tid);
       g->nbuilders = i + 1;
     }
@@ -5861,10 +5907,11 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   park_fetch_set_notify(g->kq);
   dbreg_cache_apply_limit(snap.memory_limit);              /* before the first batch: the startup load already keeps within it */
   atomic_store_explicit(&g_limit_default, snap.limit_default, memory_order_relaxed);
-  if (snap.limit_default) {                          /* 0.7.x: a database block without memory-limit gets one from the RAM (docs/karidns.md, "Memory limit") */
+  atomic_store_explicit(&g_limit_auto, snap.lim.is_auto, memory_order_relaxed);
+  atomic_store_explicit(&g_limit_pct, snap.lim.pct, memory_order_relaxed);
+  {                                                  /* 0.7.x: a database block without memory-limit gets one from the RAM, and `auto` or `<N>%` are computed from it (docs/karidns.md, "Memory limit") */
     char t[400];
-    ma_text_default(t, sizeof(t), snap.memory_limit, g_ram);
-    syslog(LOG_NOTICE, "[DB] %s", t);
+    if (ma_text_limit(t, sizeof(t), &snap.lim, g_ram) > 0) syslog(snap.lim.raised ? LOG_WARNING : LOG_NOTICE, "[DB] %s", t);
   }
   if (snap.warm_wait) {                              /* warm-before-serve: the workers wait for the hot list to be read, at most this long (db_ingest_hold_queries) */
     g->hold = true;

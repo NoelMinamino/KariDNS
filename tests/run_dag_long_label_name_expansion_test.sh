@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -88,7 +88,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_long_label.pl" "$PORT" &
 SRV_PID=$!
-sleep 0.3
+kari_wait_port "$PORT" || true
 
 echo "=== 1. Testing 63-byte Long Label Name Expansion ==="
 echo -n "Test: Name with 63-byte label is parsed without (unparsable name) ... "

@@ -23,7 +23,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if ! command -v cpuset >/dev/null 2>&1; then echo "SKIP: cpuset(1) is not available"; exit 0; fi
 [ -x "$ROOT_DIR/karidns" ] && [ -x "$ROOT_DIR/karictl" ] && [ -x "$ROOT_DIR/karicheck" ] || \
-    make -C "$ROOT_DIR" karidns karictl karicheck
+    kari_make -C "$ROOT_DIR" karidns karictl karicheck
 
 KARIDNS="$ROOT_DIR/karidns"
 KARICTL="$ROOT_DIR/karictl"

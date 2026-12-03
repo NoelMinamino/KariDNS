@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 [ -x "$ROOT_DIR/karidns" ] && [ -x "$ROOT_DIR/dag" ] && [ -x "$ROOT_DIR/karidns-tapstat" ] || \
-    make -C "$ROOT_DIR" karidns dag karidns-tapstat
+    kari_make -C "$ROOT_DIR" karidns dag karidns-tapstat
 KARIDNS="$ROOT_DIR/karidns"
 DAG="$ROOT_DIR/dag"
 TAPSTAT="${TAPSTAT:-$ROOT_DIR/karidns-tapstat}"

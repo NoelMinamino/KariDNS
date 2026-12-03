@@ -59,7 +59,7 @@ jobs:
             name: macOS 15 (ARM64)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Runner image version (Linux)
         if: runner.os == 'Linux'
@@ -70,7 +70,7 @@ jobs:
       # lists cannot be fetched; flake row 109).  Key: package list + runner image (the "--" keeps one list from being a prefix of a longer one); a restore-key hit comes from the same package list on another image only (the dpkg dry-run in apt-install.sh rejects .debs that no longer fit)
       - name: apt .deb cache (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/apt-archives
           key: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev--${{ steps.apt-image.outputs.v }}
@@ -123,7 +123,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -148,7 +148,7 @@ jobs:
 
       - name: Set up Node.js 24
         if: steps.paths.outputs.run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -192,7 +192,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -217,7 +217,7 @@ jobs:
 
       - name: Set up Node.js 24
         if: steps.paths.outputs.run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -253,13 +253,15 @@ jobs:
         include:
           - os: ubuntu-latest
             name: Linux (Ubuntu)
+          - os: ubuntu-24.04-arm
+            name: Linux (Ubuntu, ARM64)
           - os: macos-15
             name: macOS 15 (ARM64)
           - os: macos-26
             name: macOS 26 (ARM64)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Runner image version (Linux)
         if: runner.os == 'Linux'
@@ -270,7 +272,7 @@ jobs:
       # lists cannot be fetched; flake row 109).  Key: package list + runner image (the "--" keeps one list from being a prefix of a longer one); a restore-key hit comes from the same package list on another image only (the dpkg dry-run in apt-install.sh rejects .debs that no longer fit)
       - name: apt .deb cache (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/apt-archives
           key: apt-${{ matrix.os }}-libssl-dev-zlib1g-dev-libidn2-dev-libxdp-dev-libbpf-dev--${{ steps.apt-image.outputs.v }}
@@ -316,7 +318,7 @@ jobs:
 
       # AF_XDP end to end on a veth pair in generic XDP mode, two network namespaces (tests/run_dnsqps_xdp_test.sh); a SKIP is a failure
       - name: dnsqps AF_XDP on a veth pair
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |
           sudo DNSQPS_TEST_REQUIRE=1 sh tests/run_dnsqps_xdp_test.sh
 
@@ -328,24 +330,68 @@ jobs:
           sh tests/run_install_test.sh
 
   build-dag-windows:
-    name: Build & Smoke Test dag on Windows (MinGW-w64)
+    name: Build & Smoke Test dag on Windows (MSYS2 UCRT64)
     if: github.event_name != 'schedule' && github.event.action != 'labeled'
     runs-on: windows-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup MSYS2 and MinGW-w64 toolchain
+      # setup-msys2 up to 3 times: on 2026-12-02 one runner's link to mirror.msys2.org stalled in the database sync ("Operation too slow") and
+      # failed the job before any build, 3 times in an hour, while other runners fetched fine (CI flake row 119).  The action itself is retried
+      # (not pacman in a step of ours): its update restarts MSYS2 after a core upgrade (pacman, msys2-runtime), which a plain step cannot survive.
+      - name: Setup MSYS2 and MinGW-w64 toolchain (try 1)
+        id: msys2_1
+        continue-on-error: true
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-libidn2
-            mingw-w64-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-libidn2
+            mingw-w64-ucrt-x86_64-pkgconf
+            make
+            perl
+      - name: Pause before the next MSYS2 try
+        if: steps.msys2_1.outcome == 'failure'
+        shell: pwsh
+        run: Start-Sleep -Seconds 30
+      - name: Setup MSYS2 and MinGW-w64 toolchain (try 2)
+        id: msys2_2
+        if: steps.msys2_1.outcome == 'failure'
+        continue-on-error: true
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-libidn2
+            mingw-w64-ucrt-x86_64-pkgconf
+            make
+            perl
+      - name: Pause before the next MSYS2 try
+        if: steps.msys2_1.outcome == 'failure' && steps.msys2_2.outcome == 'failure'
+        shell: pwsh
+        run: Start-Sleep -Seconds 60
+      - name: Setup MSYS2 and MinGW-w64 toolchain (try 3)
+        id: msys2_3
+        if: steps.msys2_1.outcome == 'failure' && steps.msys2_2.outcome == 'failure'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-libidn2
+            mingw-w64-ucrt-x86_64-pkgconf
             make
             perl
 
@@ -415,19 +461,19 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # the caches (tests/ci_cache_env.sh) before the VM step: the VM action copies the workspace into the VM when its step starts.  The packages
       # are the ones the build job of FreeBSD 15.1 saves (freebsd.yml); the compiler cache is this job's own (other flags, other objects)
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
           restore-keys: freebsd-pkg-15.1-
 
       - name: Restore the compiler cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/ccache
           key: ccache-15.1-cov-${{ github.run_id }}-${{ github.run_attempt }}
@@ -480,7 +526,7 @@ jobs:
             echo "::endgroup::"
 
       - name: Upload the instrumented build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cov-bins-attempt-${{ github.run_attempt }}
           path: cov-bins.tar.zst
@@ -490,7 +536,7 @@ jobs:
 
       - name: Save the compiler cache
         if: env.CI_SAVE_CACHE == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache/ccache
           key: ccache-15.1-cov-${{ github.run_id }}-${{ github.run_attempt }}
@@ -505,23 +551,27 @@ jobs:
     name: Coverage suite ${{ matrix.shard }}/4 (FreeBSD 15.1)
     needs: coverage-build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 45, not 30 (CI flake row 112, 2026-12-01 run 46565427372): part 4 takes 20-24 min, of which the VM and its packages about 5; a slow package
+    # mirror (a pkg upgrade that made every cached package stale, then 2 min for one package) took the setup to 16 min and the job was canceled in
+    # the suite.  A hung test is bounded by the suite's own --test-timeout; the job limit is only the last guard, so the cost of 45 is that a VM that
+    # hangs in its setup holds a runner 15 minutes longer
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Download the instrumented build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cov-bins-attempt-${{ needs.coverage-build.outputs.attempt }}
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
@@ -573,6 +623,9 @@ jobs:
             # --skip-allow tests/ci_skip_allow.txt: a SKIP line that the list does not name fails its test (what this suite checks is fixed there);
             # KARIDNS_TEST_REQUIRE=1: the tests that know it fail instead of SKIPping (libidn2, mandoc)
             export KARIDNS_TEST_REQUIRE=1
+            # the ZFS ARC of the 6 GB VM at most 2 GB: by default it grows to the RAM less 1 GB, wired, and was 5 GB of 6 when the first fill of
+            # tests/run_db_firstfill_latency_test.sh started (CI flake row 103b: the fill ran into page reclaim; the test now fails such a host at once)
+            sysctl vfs.zfs.arc.max=2147483648 || true
             RUN=0
             make coverage-run COV_SHARD="$SHARD/4" COV_SUITE_OPTS="--skip-allow tests/ci_skip_allow.txt" < /dev/null || RUN=$?
             echo "make coverage-run took $(( $(date +%s) - START ))s (exit $RUN)"
@@ -583,6 +636,8 @@ jobs:
             grep -h -E '^=== run_(dag|karidns_zone)_idn_test:|a wrong password: exit 4|BIND differential tests matched|equal to BIND named for|karicheck ZONEMD vs ldns: all checks passed' tests/.test_logs/test_*.log || true
             # a query to a test's server that got no answer on a try, in a test that passed (tests/lib_proc.sh kari_noanswer_diag: CI flake rows 9, 90)
             grep -h -E -A70 '^ *(\(note: [0-9]+ of the tries|\[no answer diag\])' tests/.test_logs/test_*.log | grep -v '^ *\[ OK \]' | head -400 || true
+            # the memory of the runner before each first fill of run_db_firstfill_latency_test and the room made for it (CI flake row 103b)
+            grep -h -E '^ *(== the first fill|host memory:|host memory detail:|largest processes|room for the fill|.FAIL. .*host memory below)' tests/.test_logs/test_*.log || true
             echo "::endgroup::"
 
             echo "::group::📦 [Result] the profile data and the status of this part"
@@ -602,7 +657,7 @@ jobs:
 
       - name: Upload the results of this part
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cov-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: shard-out
@@ -627,10 +682,10 @@ jobs:
       pages: ${{ steps.pages.outputs.ready }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the instrumented build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cov-bins-attempt-${{ needs.coverage-build.outputs.attempt }}
 
@@ -638,7 +693,7 @@ jobs:
       # cov-shard-N-attempt-M, and the artifacts of the earlier attempts of the run stay: after a re-run the pattern finds them all, and with
       # merge-multiple the files of an old attempt could win (PR #277: the gate of attempt 2 read the failed status of attempt 1 of part 4)
       - name: Download the results of the parts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: cov-shard-*
           path: coverage_parts
@@ -658,7 +713,7 @@ jobs:
           ls -l coverage_shards
 
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
@@ -737,7 +792,7 @@ jobs:
 
       - name: Upload HTML coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-html
           path: coverage_html
@@ -758,7 +813,7 @@ jobs:
 
       - name: Upload the GitHub Pages site
         if: always() && steps.pages.outputs.ready == 'true'
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
@@ -778,7 +833,7 @@ jobs:
 
       - name: Upload the times of the tests
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: suite-durations
           path: durations
@@ -803,4 +858,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

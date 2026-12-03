@@ -12,8 +12,8 @@
  *     Backend yet) opens or makes the store directory, checks who owns it and who can write to it, takes an exclusive lock on it (one server per
  *     store) and hands the descriptor to the Backend by fork().  The Backend limits the rights of the descriptor (cap_rights_limit()) and the
  *     store opens its files beneath it (openat(), also in capability mode).  `database { store "<dir>" | none; }` names the directory; without it
- *     the default /var/db/karidns/store is used when /var/db/karidns exists (and the server runs without a store, as before, when it does not or
- *     cannot use it); an explicit directory that cannot be used refuses the start.
+ *     the default /var/db/karidns/store is used when /var/db/karidns exists (0.7.x, audit L12: a start as root makes /var/db/karidns, root 0755, as the
+ *     package does, when /var/db exists; the server runs without a store, with a WARNING, when it cannot make or use it); an explicit directory that cannot be used refuses the start.
  *
  *   - S3: the store is the directory of the database zones.  db_store_start() installs the operations of g_dbdir (dns_server_internal.h): the lookup of
  *     the query path asks the store's name index at every suffix after the heap directory, a zone that is in memory (attached) has a registry element that
@@ -63,6 +63,9 @@ void db_store_frontend_close(void);
 /* (db_store_dir_of(), db_store_dir_cfg(), db_store_wanted(): dns_config_parser.h, shared with karicheck) */
 /* db_store_frontend_open() for the whole configuration (db_store_dir_cfg()); *level: the syslog level of msg (LOG_ERR for a soft failure, the start goes on) */
 bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level);
+/* 0.7.x (audit L12): the parent of the default store directory `path` (db_store_default_parent()): true when it exists, or `root` made it (root, 0755; msg then says so,
+ * *level LOG_NOTICE); false: the default store is off, msg says why and how to fix it, *level LOG_WARNING.  Called by the Frontend before the privileges are dropped. */
+bool db_store_default_prepare(const char *path, bool root, char *msg, size_t msglen, int *level);
 
 /* ---- the Backend ---- */
 
@@ -199,6 +202,13 @@ enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was as
  * commit a new entry, and does not commit anything for DBC_GONE). */
 int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *expect);
 void db_store_commit_end(void);
+/* 0.7 (CI flake row 53): before db_store_commit_begin(), the write of the image that the commit's put makes (so that the wait for the file system is not inside the records lock): the body as it goes to the
+ * store (zone_image_t, the call of dbreg_commit_store_only()) or the version of the entry (the call of dbreg_commit()).  Nothing when no put can follow; db_store_commit_end() gives up a stage that no put used. */
+struct zone_db_entry_s;
+struct zone_image_s;
+void db_store_commit_stage_img(const char *view, const char *zone, const struct zone_image_s *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared);
+void db_store_commit_stage_entry(const char *view, const char *zone, struct zone_db_entry_s *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32]);
+bool db_store_rec_held(void);   /* tests: this thread is inside the records lock */
 /* 0.7 signer-wait.  db_store_signer_keeps(): the zone's record is held for the signer by this loader (STORE_F_SIGNER_HELD since the loader connected): the version in memory is the one the hold keeps,
  * and a fetched body does not replace it.  db_store_signer_commit(), inside db_store_commit_begin() .. _end() after DBC_OK: the body is committed for a held record anyway (nothing signed was here to
  * keep: a query asked for a zone that had no image and no version in memory): the record is marked STORE_F_SIGNER_UNSIGNED and a WARNING says so (rate-limited, once for a hold). */
@@ -210,6 +220,9 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
 extern void (*db_store_test_commit_hook)(int where, const char *zone);
+/* a thread of the test takes the records lock and keeps it until the test releases it (CI flake row 53: a staged commit that finds the lock taken for more than REC_STAGE_WAIT_MS gives its stage up); _start returns when it holds it, _release_join lets it go and joins it */
+void db_store_test_rec_hold_start(void);
+void db_store_test_rec_hold_release_join(void);
 #endif
 
 /* ---- 0.7 P3 (planing_0.7.x_secondary_store.md 3.3, 4.4): what dns_xfr_store.c needs of the database for the copies of the database secondaries ---- */
@@ -261,7 +274,7 @@ extern _Atomic int db_store_test_bits_fail;               /* the bit of the n-th
 extern _Atomic int db_store_test_un_delete_fail;          /* the n-th delete of a sweep of the zones the store cannot name fails (0: off) */
 extern _Atomic int db_store_test_ren_delete_fail;         /* the n-th registry delete of an old name (a renamed zone) or of a zone of the heap directory (an entry, a change's delete) fails (0: off) */
 extern _Atomic int db_store_test_plog_fail;                       /* the log of a growth of the attach table that is being prepared cannot grow (the number of times) */
-extern void (*_Atomic db_store_test_prep_hook)(int where);       /* the thread that prepares the growth of the attach table calls this (where 0) after it has copied the table and before it takes the lock */
+extern void (*_Atomic db_store_test_prep_hook)(int where);       /* the thread that prepares the growth of the attach table calls this when it starts, before its read section (where 1), and after it has copied the table, before it takes the lock (where 0) */
 struct dbdir_rec;
 extern void (*_Atomic db_store_test_batch_hook)(struct dbdir_rec *rec);   /* called for the record of every job of a batch of attaches just before the batch is registered */
 extern _Atomic bool db_store_test_hot_pending;                    /* the threads of hot.list see attach requests of queries that wait (tests: they are never starved by them) */
@@ -294,7 +307,7 @@ typedef struct {
   /* 0.7 fix 7, the worker's attach: ok = attached and answered on the worker; the others are why not (cold: the pages are not in the page cache or the mode is COPY; over: above the hard line of memory-limit; claim: another
    * worker or a store thread has the zone; fail: the image or the entry could not be made (the store threads try and fall back); decline: a name server zone of the zone has to be attached too, or a view shared by in-view; full: the staging table or
    * the ring was full); adopted / lost: the staged zones that a store thread registered / found already in memory, changed or gone */
-  uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost, wa_ns;
+  uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost, wa_ns, wa_max_ns, wa_slow;
   /* 0.7 fix 8, hot.list: state 0 none, 1 attaching, 2 done, 3 stopped at the high mark of memory-limit, 4 off; listed: the ids that were read at the start; attached / skipped: the zones it attached / that were in memory or not stored; written: the ids written at the last stop */
   uint64_t hot_state, hot_listed, hot_attached, hot_skipped, hot_written;
   uint64_t hot_threads, hot_per_s;   /* 0.7 M4: the threads of the list, and the zones a second they attached (from the start of the list to now, or to its end) */

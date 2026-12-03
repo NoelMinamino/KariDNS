@@ -6,9 +6,10 @@
 # of its corpus (libFuzzer -runs=0: execute the inputs, no mutation), so each
 # stored reproducer and seed is checked against the current code under ASan/UBSan.
 # Mutation runs are done by tests/run_fuzz_smoke_test.sh (TEST_MATRIX #160).
-# A harness that is not built is built with "make fuzz_dag_all" (as $SUDO_USER
-# under sudo, so the tree gets no root-owned objects); a build failure fails.
+# A harness that is not built is built with "make fuzz_dag_all" (as the owner of
+# the tree when run by root, so the tree gets no root-owned objects); a build failure fails.
 set -u
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 cd "$(dirname "$0")/.."
 
 TARGETS=$(ls tests/fuzz/fuzz_dag_*.c | sed 's|tests/fuzz/||; s|\.c$||')
@@ -18,11 +19,7 @@ for t in $TARGETS; do
 done
 if [ "$missing" -eq 1 ]; then
     echo "[+] Building the dag fuzzers (make fuzz_dag_all)..."
-    if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-        su -m "$SUDO_USER" -c "make fuzz_dag_all" > /tmp/run_dag_fuzzer_build.$$.log 2>&1
-    else
-        make fuzz_dag_all > /tmp/run_dag_fuzzer_build.$$.log 2>&1
-    fi
+    kari_make fuzz_dag_all > /tmp/run_dag_fuzzer_build.$$.log 2>&1
     rc=$?
     if [ "$rc" -ne 0 ]; then
         tail -n 30 /tmp/run_dag_fuzzer_build.$$.log

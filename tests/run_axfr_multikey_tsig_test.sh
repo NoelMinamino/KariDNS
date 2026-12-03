@@ -9,7 +9,7 @@ DAG="$ROOT/dag"
 PORT=$(kari_port 0 15492)
 
 echo "[*] Building karidns and dag..."
-[ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] || make -C "$ROOT" karidns dag
+[ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] || kari_make -C "$ROOT" karidns dag
 
 CONF_FILE="$DIR/axfr_multikey_test.conf"
 ZONE_FILE="$DIR/axfr_multikey_test.zone"

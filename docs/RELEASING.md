@@ -48,12 +48,12 @@ sh tests/run_md2man_test.sh       # fresh pages, mandoc -T lint, the converter's
 | Platform | Script | Built from |
 |---|---|---|
 | FreeBSD | `packaging/freebsd/build_pkg.sh [--db none\|sqlite3\|postgresql\|both]`, `build_signer_pkg.sh`, `build_webadmin_pkg.sh` | `./configure --march=none`, `make`, then `make install-... DESTDIR=<stage>`; the package lists every staged file with its mode and root:wheel (`packaging/freebsd/pkg_files.sh`) |
-| Linux | `packaging/linux/build_linux_pkgs.sh` (tar.gz, deb, rpm with `packaging/linux/dag.spec`) | `make dag`; the deb and the rpm with `make install-dag install-man-dag DESTDIR=...` |
-| macOS | `packaging/macos/build_dmg.sh` (dmg, tar.gz) | `make dag`; `dag`, `man/dag.1` and the manuals copied |
-| Homebrew | `packaging/homebrew/update_formula.sh <tag>` (writes `Formula/dag.rb` from `dag.rb.template`) | the tag's source tarball; the formula runs `./configure` and `make dag` |
-| Windows | `packaging/windows/build_windows_zip.sh` | `make dag` (MinGW) |
+| Linux (x86_64 on `ubuntu-latest`, aarch64 on the native `ubuntu-24.04-arm` runner, no emulation) | `packaging/linux/build_linux_pkgs.sh` (tar.gz, deb, rpm with `packaging/linux/dag.spec`) | `make dag dnsqps` (dnsqps with `DQ_XDP_CFLAGS=`: no AF_XDP, no libxdp dependency); the deb and the rpm with `make install-dag install-man-dag DESTDIR=...` |
+| macOS | `packaging/macos/build_dmg.sh` (dmg, tar.gz) | `make dag dnsqps`; both programs, `man/dag.1`, `man/dnsqps.1` and the manuals copied |
+| Homebrew | `packaging/homebrew/update_formula.sh <tag>` (writes `Formula/dag.rb` from `dag.rb.template`) | the tag's source tarball; the formula runs `./configure`, `make dag` and `make dnsqps` |
+| Windows | `packaging/windows/build_windows_zip.sh` | `make dag dnsqps` (MSYS2 UCRT64) |
 
-What goes where is the `Makefile`'s list (docs/building.md "INSTALLING"); a file that a package should hold is added there, and `tests/install_manifest.txt` with it. The release workflow builds every package on its platform and checks it:
+What goes where is the `Makefile`'s list (docs/building.md "INSTALLING"); a file that a package should hold is added there, and `tests/install_manifest.txt` with it. The release build (`.github/workflows/release-build.yml`, see MAKING A RELEASE) builds every package on its platform and checks it:
 
 - **FreeBSD** (14 and 15, in a VM): the plain package is installed with `pkg add` (the libraries are the base system's OpenSSL, no AVX-512, the files are there, `dag` answers); the three database packages one after the other (the loader and `karidns-zone` report the drivers of the package); the signer and the WebAdmin on top of `karidns-sqlite3` (the user, the wrapper, `--version`).
 - **Linux**: the rpm in a Rocky Linux container, the deb and the tarball on Ubuntu, each installed and run.
@@ -80,10 +80,10 @@ To look at a package without installing it: `pkg info -F <file>`, `pkg info -l -
    git push origin vx.y.z
    ```
 
-3. The release workflow (`.github/workflows/release.yml`) starts with the job "Check the tag against the file VERSION": it runs `tests/run_version_test.sh` and **refuses a tag that is not `v` + the number of `VERSION`** (the fix is `make set-version`, a new commit, and the tag on that commit). Then it builds and tests the packages of every platform with the number without its `v` (each build runs `./configure --march=none`: the baseline instruction set, not the CPU of the build host), and publishes a draft release with the files and `SHA256SUMS.txt`.
+3. The release workflow (`.github/workflows/release.yml`, started by the pushed tag only) calls the reusable build `.github/workflows/release-build.yml`, which starts with the job "Check the tag against the file VERSION": it runs `tests/run_version_test.sh` and **refuses a tag that is not `v` + the number of `VERSION`** (the fix is `make set-version`, a new commit, and the tag on that commit). Then it builds and tests the packages of every platform with the number without its `v` (each build runs `./configure --march=none`: the baseline instruction set, not the CPU of the build host), and then `release.yml` publishes a draft release with the files and `SHA256SUMS.txt` and pushes the formula to the Homebrew tap (the only job with `contents: write` and the tap token).
 4. Check the draft release and publish it.
 
-A manual run of the release workflow (`workflow_dispatch`, with a version typed in) is a test build: a number other than `VERSION` only gives a warning.
+**A test build of the packages** is the workflow `.github/workflows/release-test.yml` (Actions, "Release test build", Run workflow; or `gh workflow run release-test.yml --ref <branch> -f version=0.0.1`). It calls the same `release-build.yml` with the version typed in, keeps the packages as the artifacts of the run (`freebsd-*-packages`, `freebsd-*-db-packages`, `linux-packages-x86_64`, `linux-packages-aarch64`, `macos-*-packages`, `windows-packages`; download them with `gh run download <run-id>`) and publishes nothing: it has read-only permissions and no secret, so it creates no release and does not touch the Homebrew tap. A number other than `VERSION` only gives a warning. GitHub starts a workflow by hand only when its file is on the default branch: a change to `release-test.yml` or `release-build.yml` is tried right after it was merged, from `main`.
 
 **The zone store's format.** A release that changes the format of the zone store (`STORE_FORMAT_VERSION` in `dns_store.h`) or of `settings.dat` says so in its release notes and its upgrade notes: the first start quarantines the old store, so the secondaries lose their stored copies, their expire clocks and the settings their primaries sent (they start as before 0.7: their file or nothing, then a transfer), and the database zones are read from the database again (karidns(8) "Secondary zones: the copies in the zone store", "The store is the only copy").
 

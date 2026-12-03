@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -93,7 +93,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_opts_server.pl" "$PORT" &
 MOCK_PID=$!
-sleep 0.5
+kari_wait_port "$PORT" || true
 
 # Test packet: ID=1234, RD=0, QD=1, QNAME=example.com, QTYPE=A (1)
 CUSTOM_HEX="123400000001000000000000076578616d706c6503636f6d0000010001"

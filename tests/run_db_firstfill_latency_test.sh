@@ -20,6 +20,8 @@
 # store.checkpoint.slow_bytes do not grow; queries that park for zones the fill has not reached raise store.ingest.fill_throttled_ms; store.attach.fg_drift stays 0.
 # Phase 3, a flood of queries stalls the fill (loader-threads 1) while bodies of the fill expire (KARIDNS_TEST_FETCH_TIMEOUT_MS=1500): a stall of the queries'
 # (store.ingest.fill_stalled_windows), not a failure.  Phase 4, the fill's reads fail (the test loader's KARIDNS_TEST_FILL_FAIL=1): store.ingest.fill_failed_windows, not a stall.
+# Phase 7 (flake 103), phase 1's loads for FFL_STALL_S s of a loader-threads 1 fill while every mincore(2) of the server is held 1.5 s every 4 s (KARIDNS_TEST_MINCORE_STALL_MS): the
+# workers read the residency bitmaps and never wait for it: nothing lost, nothing late.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./dnsqps, ./karictl, the server and the loader with the test switches (./karidns and ./karidns-dbloader of `make coverage`,
 # else ./karidns-evict and ./karidns-dbloader-evict: make evict karidns-dbloader-evict).  SKIP without them.
 . "$(dirname "$0")/lib_proc.sh"
@@ -60,8 +62,11 @@ QPIDS=""
 cleanup() {
     set +e
     for p in $QPIDS; do kill "$p" 2>/dev/null; done
-    for p in ${DIAG_PIDS:-}; do kill "$p" 2>/dev/null; done
+    for p in ${DIAG_PIDS:-} ${DIAG_DT:-}; do kill "$p" 2>/dev/null; done
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
+    [ -n "${ARC_MAX0:-}" ] && sysctl vfs.zfs.arc.max="$ARC_MAX0" > /dev/null 2>&1      # (host_room lowered it: the host's value back)
+    # (dtrace's modules stay loaded: on a busy FreeBSD 15.1 host `kldunload dtraceall` with no consumer panicked the kernel, a double fault in a call of
+    #  dtrace.ko`dtrace_trap, the trap hook, once its text was gone)
     kari_kill_conf "$T/a.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
@@ -73,9 +78,9 @@ PA=$(kari_port 0 $((23000 + $$ % 15000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"      # (the evict command leaks what it takes out of memory on purpose)
 
-PHASES=${FFL_PHASES:-1 5 6 3 4 2}            # (1: the fills, 5: checkpoints with no query, 6: background attaches, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
+PHASES=${FFL_PHASES:-1 7 5 6 3 4 2}          # (1: the fills, 7: the fill while mincore is held, 5: checkpoints with no query, 6: background attaches, 3: a flood that stalls the fill, 4: the fill's reads fail, 2: the database that cannot be read)
 mkdir "$T/db"
-case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*)
+case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*|*" 7 "*)
     echo "== the database: $NZ zones, the loader waits $DELAY ms before every read of its fetch pool"
     sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 11 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
     chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
@@ -134,7 +139,7 @@ jlat() { echo "$2" | sed -n "s/.*\"latency_s\":{[^}]*\"$1\":\([0-9.]*\).*/\1/p" 
 # the longest times of the server's own counters (diagnostics of a slow slice, flake row 103): only the ones this build reports
 max_counters() {
     out=""
-    for k in store.fetch.query.rtt.max_us store.ingest.loop_max_us store.cold.max_us store.attach.max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us; do
+    for k in store.fetch.query.rtt.max_us store.ingest.loop_max_us store.cold.max_us store.attach.max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_ix_gone; do
         v=$(sf "$k"); [ -n "$v" ] && out="$out $k=$v"
     done
     echo "  max:${out:- (none reported)}"
@@ -147,10 +152,71 @@ max_counters() {
 #   - a stall watch (perl): a REFUSED probe every 0.1 s (nx names: the cold path of a name with no zone) and the oversleep of its own timed waits (a stall of the
 #     whole VM or host delays the client as well, a stall of the server does not).  When a probe has no answer after 0.3 s it dumps at once the kernel stacks of
 #     every thread of the server, the loader and the clients (procstat -kk; ps -H: a thread in state R with no kernel wait is running or waits for a CPU) and the busiest processes of the host, at most FFL_DIAG_DUMPS times, 5 s apart.
+#   The two stalls after the fix of #337 (CI 2026-11-29 run 46296119775 and 2026-12-01 run 46574088066, nx lost too) had the same shape: kern.cp_time
+#   sys grew by about 680-700 ticks in 2-3 s (2.5 CPUs in the kernel, normally 60), the page daemon was running, and the only server threads not asleep
+#   were in pmap_mincore() (the no-fault readers, dns_store.c st_page_resident()) and pmap_enter() (a fault).  So the sampler also records the
+#   mincore calls of those readers (store.cold_page.mincore, .not_resident) and the page daemon's work (v_pdpages, v_free_count), and a dump adds
+#   the page counters and the kernel stacks of the page daemon: the next stall says whether it is the page daemon's scan (pdpages jumps, its
+#   stack in pmap_*), a storm of mincore calls (the counter jumps), or neither.
+#   Both dumps showed the threads spinning on the server's pmap mutex (pmap_mincore+0x359 and pmap_enter+0xf7c are the returns of __mtx_lock_sleep), the owner
+#   unknown.  The workers no longer call mincore (the residency bitmaps); to name the owner of the next long hold: the sampler adds the residency counters, the pv
+#   entry counters and v_free_reserved; a dump adds the kernel stacks of every thread of the host that is not asleep (procstat -kk -a, the owner if it runs); and
+#   as root with a working dtrace, $T/diag.d records every wait of a server thread on an adaptive mutex over 50 ms (the waiter's stack) and samples, for 2 s
+#   after such a wait, the stack and name of the thread that owns that mutex (FFL_DTRACE=0: off; no dtrace: skipped, nothing fails).
+#   CI 2026-12-02 (flake row 103b) named the owner: the page daemon (vm_pageout_worker -> pmap_ts_referenced -> TLB shootdown IPIs) held the server's pmap mutex
+#   while it scanned the active queue of a 6 GB runner whose RAM was full (free pages at the free target, swap used before); every fault of the server
+#   (vm_fault -> pmap_enter) waited 51-719 ms.  The sampler therefore also records the memory of the host (active, inactive, wired, the free target) and
+#   the resident size of the server, and the fill prints the host's memory and its largest processes when it starts.
+# Host reclaim (diag_host_reclaim, a diagnosis only: a lost or late query fails whatever its cause): next to the failure, a slice is said to be host page
+#   reclaim when the capture shows that a server thread waited at least FFL_RECLAIM_WAIT_MS on a kernel mutex in that slice, that every owner seen running during
+#   those waits was the page daemon, and that the page daemon scanned at least FFL_RECLAIM_PAGES pages around it; otherwise what is missing is printed.
 # diag_report T...: after a lost slice, what was seen around the slices that ended at T (the samples, the slow probes, the dumps).
 DIAG_DUMPS=${FFL_DIAG_DUMPS:-6}
 DIAG_PIDS=""
-diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us"
+DIAG_DT=""
+diag_keys="store.fetch.query.rtt.max_us store.cold.max_us store.attach.max_us store.lookup.drain.pass_max_us store.lock.records_hold_max_us store.lock.records_wait_max_us store.ingest.loop_max_us store.lock.writer_hold_max_us store.checkpoint.max_us store.bulk.presync_max_us store.cold_page.mincore store.cold_page.not_resident store.cold_page.mincore_max_us store.cold_page.mincore_slow_100ms store.cold_page.res_ix_swept store.cold_page.res_ix_gone store.cold_page.res_dropped"
+# the dtrace capture of long mutex waits and their owners (root, dtrace usable; FFL_DTRACE=0 turns it off)
+diag_dtrace_start() {
+    DIAG_DT=""
+    [ "${FFL_DTRACE:-1}" = 0 ] && return 0
+    command -v dtrace > /dev/null 2>&1 || return 0
+    # Safe probes only: the lockstat provider (hooks compiled into the lock code; they fire when a wait ends, with the time spun or slept) and
+    # profile.  The first version put fbt probes on __mtx_lock_sleep: a breakpoint trap in every contended mutex of the whole kernel, on whatever
+    # stack it was (a build host had two double faults recursing in dtrace.ko`dtrace_trap around these runs; the second followed a kldunload alone).
+    cat > "$T/diag.d" <<'EOF'
+#pragma D option quiet
+#pragma D option dynvarsize=4m
+/* a server thread waited over 50 ms for an adaptive mutex (spun or slept: up to two records for one wait); its lock is watched for the next 2 s */
+lockstat:::adaptive-spin, lockstat:::adaptive-block /(execname == "karidns" || execname == "karidns-evict") && arg1 > 50000000/ {
+  printf("%Y wait %d ms tid %d lock %p (%s) at %d\n", walltimestamp, arg1 / 1000000, tid, arg0, probename, walltimestamp / 1000000000); stack(12); printf("\n");
+  wlk = arg0; wuntil = timestamp + 2000000000;
+}
+/* whoever runs holding that lock (a storm of waits on one lock: the owner during the next ones) */
+profile-997 /wlk && timestamp < wuntil && (*(uintptr_t *)wlk & ~7ul) == (uintptr_t)curthread/ {
+  @own[execname, tid, stack(16)] = count();
+  @ownsec[walltimestamp / 1000000000, execname] = count();
+}
+END {
+  printf("== the owners of the watched lock seen running (samples at 997 Hz for 2 s after a server thread waited over 50 ms):\n"); printa(@own);
+  printa("owner at %d %s %@d\n", @ownsec);
+}
+EOF
+    dtrace -s "$T/diag.d" -o "$T/diag.dt" > "$T/diag.dterr" 2>&1 &
+    DIAG_DT=$!
+    sleep 2
+    if ! kill -0 "$DIAG_DT" 2>/dev/null; then
+        echo "  (dtrace capture not available: $(head -1 "$T/diag.dterr" 2>/dev/null))"
+        DIAG_DT=""
+    fi
+}
+diag_dtrace_stop() {
+    [ -n "$DIAG_DT" ] || return 0
+    kill -TERM "$DIAG_DT" 2>/dev/null
+    i=0; while [ $i -lt 50 ] && kill -0 "$DIAG_DT" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    kill -KILL "$DIAG_DT" 2>/dev/null
+    DIAG_DT=""
+    echo "  dtrace: $(grep -c ' wait [0-9]* ms tid ' "$T/diag.dt" 2>/dev/null) waits of a server thread on a mutex over 50 ms"
+}
 diag_start() {
     rm -f "$T"/diag.*
     : > "$T/diag.samp"; : > "$T/diag.watch"
@@ -162,7 +228,7 @@ diag_start() {
                 v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)
                 [ -n "$v" ] && line="$line ${k#store.}=$v"
             done
-            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
+            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) free_reserved=$(sysctl -n vm.stats.vm.v_free_reserved 2>/dev/null) free_target=$(sysctl -n vm.stats.vm.v_free_target 2>/dev/null) active=$(sysctl -n vm.stats.vm.v_active_count 2>/dev/null) inactive=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null) wired=$(sysctl -n vm.stats.vm.v_wire_count 2>/dev/null) srv_rss_kb=$(ps -ax -o rss= -o command= 2>/dev/null | awk -v c="$T/a.conf" 'index($0, c) { s += $1 } END { print s + 0 }') pv_entries=$(sysctl -n vm.pmap.pv_entry_count 2>/dev/null) pv_pages=$(sysctl -n vm.pmap.pv_page_count 2>/dev/null) pc_tryfail=$(sysctl -n vm.pmap.pc_chunk_tryfail 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
             echo "$line" >> "$T/diag.samp"
             sleep 2
         done
@@ -181,7 +247,7 @@ sub dump_now {
     my $f = "$dir/diag.dump.$nd";
     my @p = grep { $_ != $$ } map { chomp; $_ } `pgrep -f '$dir/'`;
     my ($pids, $plist) = (join(' ', @p), join(',', @p));
-    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; } > $f 2>&1");
+    system("{ echo '== t=" . rel() . " s: $why'; sysctl kern.cp_time vm.loadavg vm.stats.vm.v_swappgsin vm.stats.vm.v_swappgsout vm.stats.vm.v_pdwakeups vm.stats.vm.v_pdpages vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count vm.stats.vm.v_laundry_count; ps -ax -r -o pid,%cpu,state,time,comm | head -12; ps -H -o pid,lwp,state,%cpu,wchan,comm -p $plist; procstat -kk $pids; echo '-- the page daemon:'; procstat -kk \$(pgrep -S -x pagedaemon); procstat -kk -a > $f.all 2>&1; echo '-- every thread of the host not asleep (procstat -kk -a; the owner of a held lock if it runs):'; grep -v -e 'mi_switch' -e ' - *\$' $f.all | head -60; } > $f 2>&1");
     print $o "t=" . rel() . " dump $nd ($why)\n";
 }
 $SIG{TERM} = sub { printf $o "summary: %d probes, %d slow (over 0.25 s), the slowest %.0f ms at t=%s, the longest oversleep of the watch %.0f ms at t=%s, %d dumps\n", $n, $slow, $maxlat * 1000, $maxlat_t, $maxover * 1000, $maxover_t, $nd; exit 0; };
@@ -209,12 +275,100 @@ while (1) {
 EOF
     perl "$T/diag.pl" "$PA" "$T/diag.watch" "$T0" "$T" "$DIAG_DUMPS" &
     DIAG_PIDS="$DIAG_PIDS $!"
+    diag_dtrace_start
+}
+# the memory of the host and who holds it when a fill starts (printed, not gated): the page counts and swap, the largest processes, and what wires memory
+# outside the processes: the ZFS ARC, tmpfs and md(4) disks, System V shared memory, the largest UMA zones of the kernel
+host_mem() {
+    pg=$(sysctl -n hw.pagesize 2>/dev/null); pg=${pg:-4096}
+    m=""
+    for k in v_free_count v_free_target v_inactive_count v_active_count v_wire_count v_laundry_count; do
+        v=$(sysctl -n vm.stats.vm.$k 2>/dev/null) && m="$m ${k#v_}=$((v * pg / 1048576))M"
+    done
+    echo "  host memory: physmem=$(( $(sysctl -n hw.physmem 2>/dev/null || echo 0) / 1048576 ))M$m swap used=$(swapinfo -k 2>/dev/null | awk 'NR > 1 { u = $3 } END { print int(u / 1024) "M" }')"      # (the last line: the device, or the Total of several)
+    echo "  largest processes (RSS KB): $(ps -ax -o rss= -o comm= 2>/dev/null | sort -rn | head -6 | awk '{ printf "%s %s; ", $2, $1 }')"
+    a=$(sysctl -n kstat.zfs.misc.arcstats.size 2>/dev/null) && a="zfs arc=$((a / 1048576))M arc.max=$(( $(sysctl -n vfs.zfs.arc.max 2>/dev/null || echo 0) / 1048576 ))M c_max=$(( $(sysctl -n kstat.zfs.misc.arcstats.c_max 2>/dev/null || echo 0) / 1048576 ))M"
+    echo "  host memory detail: ${a:-zfs none}; tmpfs: $(df -k -t tmpfs 2>/dev/null | awk 'NR > 1 { printf "%s %dM; ", $6, $3 / 1024 }')md: $(mdconfig -l -v 2>/dev/null | awk '$1 ~ /^md[0-9]/ { printf "%s %s %s; ", $1, $2, $3 }')shm: $(ipcs -mb 2>/dev/null | awk '$1 == "m" { s += $7 } END { print int(s / 1048576) "M" }'); uma: $(vmstat -z 2>/dev/null | awk -F '[:,] *' 'NR > 1 { printf "%d=%s\n", $2 * $4 / 1048576, $1 }' | sort -rn | head -4 | awk -F = '{ printf "%s %sM; ", $2, $1 }')tmpdir ${TMPDIR:-/tmp}: $(du -sk "${TMPDIR:-/tmp}" 2>/dev/null | awk '{ print int($1 / 1024) "M" }')"
+}
+# Room for the fill (flake row 103b).  A fill of 200000 zones adds about 1 GB to the host (measured: the server's RSS up to 490 MB, of which 270 MB the mapped
+# store; the store files 275 MB and the database 290 MB in the page cache).  With the RAM full the page daemon reclaims during the fill, and on a CI runner its
+# scan held the server's pmap mutex up to 0.7 s.  The CI runners (6 GB, ZFS) had 5 GB wired before this test: the ARC, whose default maximum is the RAM less
+# 1 GB, grown by the tests before.  So before a fill the test makes FFL_ROOM_MB free above the free target: it lowers vfs.zfs.arc.max by what is missing
+# (not below the ARC's minimum; the value of the host is put back at the end of the test), then a process touches the room and exits, up to 4
+# times (the ARC and the page cache give their memory back now, not during the fill).  A host that still cannot give it fails here, with its memory, before
+# any query is sent.
+ROOM_MB=${FFL_ROOM_MB:-1300}
+ARC_MAX0=""
+host_room() {   # host_room LABEL: true when the free pages are ROOM_MB above the free target (made so if needed)
+    pg=$(sysctl -n hw.pagesize 2>/dev/null) || return 0              # (no vm.stats: nothing is checked)
+    fr() { echo $(( ($(sysctl -n vm.stats.vm.v_free_count) - $(sysctl -n vm.stats.vm.v_free_target)) * pg / 1048576 )); }
+    room=$(fr)
+    [ "$room" -ge "$ROOM_MB" ] && { echo "  room for the fill: ${room} MB free above the free target"; return 0; }
+    t0=$(now_ms)
+    arc=$(sysctl -n kstat.zfs.misc.arcstats.size 2>/dev/null); amin=$(sysctl -n kstat.zfs.misc.arcstats.c_min 2>/dev/null)
+    how=""
+    floor=$(( ${amin:-0} + 67108864 ))      # (the ARC's minimum and 64 MB: a maximum at the minimum is refused)
+    if [ -n "$arc" ] && [ -n "$amin" ] && [ "$arc" -gt $((floor + 67108864)) ]; then
+        [ -n "$ARC_MAX0" ] || ARC_MAX0=$(sysctl -n vfs.zfs.arc.max)
+        nmax=$(( arc - (ROOM_MB + 256 - room) * 1048576 )); [ "$nmax" -ge "$floor" ] || nmax=$floor
+        if sysctl vfs.zfs.arc.max="$nmax" > /dev/null 2>&1; then
+            i=0; while [ $i -lt 20 ] && [ "$(sysctl -n kstat.zfs.misc.arcstats.size)" -gt $((nmax + 67108864)) ]; do sleep 0.1; i=$((i + 1)); done      # (up to 2 s: the ARC gives most back only under the pressure of the touch below)
+            how="the ZFS ARC limited to $((nmax / 1048576)) MB (it held $((arc / 1048576)) MB, now $(( $(sysctl -n kstat.zfs.misc.arcstats.size) / 1048576 )) MB); "
+        else
+            how="(vfs.zfs.arc.max=$nmax refused) "
+        fi
+    fi
+    # A process touches the room and exits: no more than the memory that is not wired, less 512 MB, so it never takes from the kernel.  The ARC gives its
+    # memory back under that pressure (and the kernel's caches with it, which lowers the wired count), so up to 4 rounds, each with the wired count of then.
+    k=0; touched=""
+    while [ $k -lt 4 ] && [ "$(fr)" -lt "$ROOM_MB" ]; do
+        cap=$(( ($(sysctl -n hw.physmem) / 1048576) - $(sysctl -n vm.stats.vm.v_wire_count) * pg / 1048576 - 512 ))
+        want=$(( ROOM_MB + 64 )); [ "$want" -le "$cap" ] || want=$cap      # (all of it: the process takes the free pages first, and what it gives back at its end is what it held)
+        [ "$want" -gt 0 ] || break
+        perl -e '$x = chr(1) x ($ARGV[0] * 1048576); 1' "$want" 2>/dev/null
+        touched="$touched${touched:+ + }$want MB"
+        k=$((k + 1))
+    done
+    room2=$(fr)
+    echo "  room for the fill: $room MB free above the free target; ${how}touched ${touched:-nothing}: $room2 MB, in $(( $(now_ms) - t0 )) ms"
+    [ "$room2" -ge "$ROOM_MB" ] && return 0
+    fail "$1: host memory below $ROOM_MB MB above the free target before the test ($room2 MB after making room): the fill would run into page reclaim, not run"
+    host_mem
+    return 1
 }
 diag_stop() {
     for p in $DIAG_PIDS; do kill "$p" 2>/dev/null; done
     for p in $DIAG_PIDS; do wait "$p" 2>/dev/null; done
     DIAG_PIDS=""
+    diag_dtrace_stop
     grep '^summary:' "$T/diag.watch" 2>/dev/null | sed 's/^/  stall watch: /'
+}
+RECL_WAIT=${FFL_RECLAIM_WAIT_MS:-250}
+RECL_PAGES=${FFL_RECLAIM_PAGES:-20000}
+# diag_host_reclaim T...: true when every slice that ended at T lost its queries while the host's page daemon held the server (the rule above); prints the
+# evidence or what is missing (a diagnosis only)
+diag_host_reclaim() {
+    if [ ! -s "$T/diag.dt" ]; then echo "  diagnosis: host reclaim not shown (no dtrace capture: root and dtrace needed)"; return 1; fi
+    rc=0
+    for t in "$@"; do
+        lo=$((T0 / 1000 + t - SLICE - 1)); hi=$((T0 / 1000 + t + 1))
+        w=$(awk -v lo=$lo -v hi=$hi '/ wait [0-9]+ ms tid .* at [0-9]+$/ { s = $NF + 0; if (s < lo || s > hi) next; ms = $0; sub(/.* wait /, "", ms); ms += 0; if (ms > m) m = ms } END { print m + 0 }' "$T/diag.dt")
+        own=$(awk -v lo=$lo -v hi=$((hi + 2)) '$1 == "owner" && $2 == "at" && $3 + 0 >= lo && $3 + 0 <= hi { n[$4] += $5 } END { for (k in n) printf "%s=%d ", k, n[k] }' "$T/diag.dt")
+        pd=$(awk -v lo=$((t - SLICE - 3)) -v hi=$((t + 3)) '{ split($1, a, "="); if (a[2] + 0 < lo || a[2] + 0 > hi) next; for (i = 2; i <= NF; i++) if ($i ~ /^pdpages=[0-9]/) { v = substr($i, 9) + 0; if (mn == "" || v < mn) mn = v; if (v > mx) mx = v } } END { print mx - mn }' "$T/diag.samp")
+        why=""
+        [ "$w" -ge "$RECL_WAIT" ] || why="the longest wait of a server thread on a kernel mutex was $w ms (under $RECL_WAIT)"
+        [ -n "$own" ] || why="${why:+$why; }no owner of that mutex was seen running"
+        other=$(echo "$own" | tr ' ' '\n' | grep -v -e '^$' -e '^pagedaemon=')
+        [ -z "$other" ] || why="${why:+$why; }owners other than the page daemon: $own"
+        [ "${pd:-0}" -ge "$RECL_PAGES" ] || why="${why:+$why; }the page daemon scanned ${pd:-0} pages (under $RECL_PAGES)"
+        if [ -z "$why" ]; then
+            echo "  diagnosis: host page reclaim at t=${t}s: a server thread waited $w ms on a kernel mutex held by the page daemon (samples: ${own% }), which scanned $pd pages then"
+        else
+            echo "  diagnosis: not host page reclaim at t=${t}s: $why"
+            rc=1
+        fi
+    done
+    return $rc
 }
 diag_report() {   # diag_report T...: the slices that lost ended at T (a slice covers [T - SLICE, T])
     for t in "$@"; do
@@ -226,18 +380,24 @@ diag_report() {   # diag_report T...: the slices that lost ended at T (a slice c
     for f in "$T"/diag.dump.1 "$T"/diag.dump.2; do
         [ -f "$f" ] && { echo "  $(basename "$f"):"; sed 's/^/    /' "$f" | head -400; }
     done
-    grep -h '^== ' "$T"/diag.dump.* 2>/dev/null | sed 's/^/  (dump) /'
+    grep -h '^== ' "$T"/diag.dump.? 2>/dev/null | sed 's/^/  (dump) /'
+    [ -s "$T/diag.dt" ] && { echo "  dtrace (mutex waits over 50 ms, the owners seen running):"; sed 's/^/    /' "$T/diag.dt" | head -300; }
     :
 }
 
-fill_run() {   # fill_run LT: a first fill with loader-threads LT under the three loads
+fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads LT under the three loads (NAME: a variant whose loads end after SECS s, the server started with ENV)
     lt=$1
-    echo "== the first fill, loader-threads $lt, with queries from the start"
+    lab="lt=$lt${2:+ $2}"
+    echo "== the first fill, loader-threads $lt${2:+ ($2)}, with queries from the start"
     rm -rf "$T/store" "$T/fill.over"
     conf "$T/db/z.db" "loader-threads $lt; store \"$T/store\"; memory-limit 4g;"
+    host_mem
+    host_room "$lab" || return
     T0=$(now_ms)
+    SRV_ENV="${4:-}"
     start_srv
-    waitfor 60 ctl_up || { fail "lt=$lt: the control channel did not answer"; tail -20 "$T/a.log"; stop_srv; return; }
+    SRV_ENV=""
+    waitfor 60 ctl_up || { fail "$lab: the control channel did not answer"; tail -20 "$T/a.log"; stop_srv; return; }
     # the first answer: when the sockets answer at all (printed, not gated: the kernel queues what comes before)
     i=0; FIRST=""
     while [ $i -lt 300 ]; do
@@ -250,10 +410,13 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
     qloop known "$Q_KNOWN" 1 "$NZ" & QPIDS="$QPIDS $!"
     qloop late "$Q_LATE" $((NZ - NZ / 10)) "$NZ" & QPIDS="$QPIDS $!"
     qloop nx "$Q_NX" 0 0 & QPIDS="$QPIDS $!"
-    if waitfor "$MAXS" stored_all; then
-        pass "lt=$lt: the store holds all $NZ zones after $(( ($(now_ms) - T0) / 1000 )) s"
+    if [ -n "${3:-}" ]; then
+        waitfor "$3" stored_all
+        pass "$lab: the loads ran $(( ($(now_ms) - T0) / 1000 )) s with the fill ($(sf store.zones.stored) of $NZ zones stored)"
+    elif waitfor "$MAXS" stored_all; then
+        pass "$lab: the store holds all $NZ zones after $(( ($(now_ms) - T0) / 1000 )) s"
     else
-        fail "lt=$lt: the store holds $(sf store.zones.stored) of $NZ zones after $MAXS s"
+        fail "$lab: the store holds $(sf store.zones.stored) of $NZ zones after $MAXS s"
     fi
     touch "$T/fill.over"
     for p in $QPIDS; do wait "$p" 2>/dev/null; done
@@ -274,13 +437,17 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
         done < "$T/q_$c"
     done
     echo "  queries: $sent sent, $lost lost at 1 s, $late answered after 1 s (unmatched), $sfail SERVFAIL"
-    [ "$sent" -gt 0 ] && [ "$bad" = 0 ] && pass "lt=$lt: the loads ran ($sent queries in $(cat "$T/q_known" "$T/q_late" "$T/q_nx" | wc -l | tr -d ' ') slices)" || fail "lt=$lt: $bad slices without a report, $sent queries"
-    [ "$lost" = 0 ] && pass "lt=$lt: no query lost at 1 s" || fail "lt=$lt: $lost queries lost at 1 s"
-    [ "$late" = 0 ] && pass "lt=$lt: no answer came after 1 s" || fail "lt=$lt: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)"
-    [ "$sfail" = 0 ] && pass "lt=$lt: no SERVFAIL" || fail "lt=$lt: $sfail SERVFAIL"
+    [ "$sent" -gt 0 ] && [ "$bad" = 0 ] && pass "$lab: the loads ran ($sent queries in $(cat "$T/q_known" "$T/q_late" "$T/q_nx" | wc -l | tr -d ' ') slices)" || fail "$lab: $bad slices without a report, $sent queries"
+    RECL=""      # (a diagnosis next to the failure: a lost or late query fails whatever its cause)
+    if [ "$lost" != 0 ] || [ "$late" != 0 ]; then
+        diag_host_reclaim $(for x in $LOSS_T; do echo "$x"; done | sort -nu) && RECL=" (diagnosis: host page reclaim, above)"
+    fi
+    [ "$lost" = 0 ] && pass "$lab: no query lost at 1 s" || fail "$lab: $lost queries lost at 1 s$RECL"
+    [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || fail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)$RECL"
+    [ "$sfail" = 0 ] && pass "$lab: no SERVFAIL" || fail "$lab: $sfail SERVFAIL"
     DROPS=$($KA store -k 2>/dev/null | grep -E '^store\.(park|lookup)\.drop\.' | tr '\n' ' ')
     NZD=$(echo "$DROPS" | tr ' ' '\n' | grep -v '=0$' | grep -c .)
-    [ "$NZD" = 0 ] && pass "lt=$lt: the server dropped nothing (store.park.drop.*, store.lookup.drop.* all 0)" || fail "lt=$lt: drops: $DROPS"
+    [ "$NZD" = 0 ] && pass "$lab: the server dropped nothing (store.park.drop.*, store.lookup.drop.* all 0)" || fail "$lab: drops: $DROPS"
     if [ "$lost" != 0 ] || [ "$late" != 0 ] || [ "$sfail" != 0 ] || [ "$NZD" != 0 ]; then
         echo "  $($KA dbstatus 2>/dev/null | grep -E '^(fetchq|lookup of names)' | sed 's/ hist=.*//')"
         echo "  store.lookup.rtt.p99_us=$(sf store.lookup.rtt.p99_us) store.cold.p99=$(sf store.cold.p99_us) journal_wait_slices=$(sf store.ingest.journal_wait_slices)"
@@ -292,7 +459,8 @@ fill_run() {   # fill_run LT: a first fill with loader-threads LT under the thre
     # the time the fill was held (printed, not gated: the baseline of plan A's gate) and its last limit
     FTH="fill_throttled=$(sf store.ingest.fill_throttled) fill_throttled_ms=$(sf store.ingest.fill_throttled_ms) fill_throttled_ck_ms=$(sf store.ingest.fill_throttled_ck_ms) fill_limit=$(sf store.ingest.fill_limit) checkpoints=$(sf store.checkpoint.count)"
     echo "  $FTH"
-    echo "$FTH" | grep -Eq 'fill_throttled_ms=[0-9]+ fill_throttled_ck_ms=[0-9]+ fill_limit=[0-9]+ ' && pass "lt=$lt: karictl store reports the hold time and the limit of the fill" || fail "lt=$lt: the hold counters are missing: $FTH"
+    echo "$FTH" | grep -Eq 'fill_throttled_ms=[0-9]+ fill_throttled_ck_ms=[0-9]+ fill_limit=[0-9]+ ' && pass "$lab: karictl store reports the hold time and the limit of the fill" || fail "$lab: the hold counters are missing: $FTH"
+    [ -n "${FR_AFTER:-}" ] && $FR_AFTER        # (the checks of a variant, before the stop)
     stop_srv
 }
 
@@ -312,6 +480,19 @@ ZPR=$(echo "$FR" | sed -n 's/.*(\([0-9.]*\) zones a read).*/\1/p')
 echo "  loader: $FR"
 perl -e "exit(!(${ZPR:-0} >= 32))" && pass "the fill reads ${ZPR} zones a read (at least 32: before, about 2)" || fail "the fill reads ${ZPR:-?} zones a read"
 stop_srv
+;; esac
+
+case " $PHASES " in *" 7 "*)
+# flake 103: every mincore(2) of the server waits for the end of a 1.5 s window that starts every 4 s (KARIDNS_TEST_MINCORE_STALL_MS: a pmap mutex another thread holds).  The workers
+# do not call it (they read the residency bitmaps; one residency thread asks the kernel), so no query waits for it.  Before the table every worker's look at a page that was not in its
+# own cache did, and these loads lost queries (the PR of flake 103).  Gated as phase 1, and the windows were met (store.cold_page.mincore_slow_100ms > 0).
+p7_after() {
+    echo "  residency: cached=$(sf store.cold_page.cached) not_resident=$(sf store.cold_page.not_resident) ix_seeded=$(sf store.cold_page.res_ix_seeded) ix_swept=$(sf store.cold_page.res_ix_swept) ix_found=$(sf store.cold_page.res_ix_found) ix_gone=$(sf store.cold_page.res_ix_gone) ix_recorded=$(sf store.cold_page.res_ix_recorded) image hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) dropped=$(sf store.cold_page.res_dropped) mincore_max_us=$(sf store.cold_page.mincore_max_us)"
+    [ "$(sf store.cold_page.mincore_slow_100ms)" -gt 0 ] 2>/dev/null && pass "$lab: mincore calls were held ($(sf store.cold_page.mincore_slow_100ms) over 100 ms, the longest $(sf store.cold_page.mincore_max_us) us)" || fail "$lab: no mincore call was held (the injection did not happen: mincore_slow_100ms=$(sf store.cold_page.mincore_slow_100ms))"
+}
+FR_AFTER=p7_after
+fill_run 1 "mincore held" "${FFL_STALL_S:-30}" "KARIDNS_TEST_MINCORE_STALL_MS=1500 KARIDNS_TEST_MINCORE_STALL_EVERY_MS=4000"
+FR_AFTER=""
 ;; esac
 
 case " $PHASES " in *" 5 "*)

@@ -14,10 +14,13 @@ cd "$(dirname "$0")/.."
 CONF_FILE="tests/karidns-test.conf"
 # Absolute path on the server command line, so cleanup and the leftover checks
 # see only this instance and not other karidns processes on the host.
-SERVER_CONF="$(pwd)/$CONF_FILE"
+# The test edits the zone for 60 s and writes its logs: they live in a private directory under TMPDIR (a copy of tests/zones and of the configuration), never in the tree.
+T=$(mktemp -d "${TMPDIR:-/tmp}/kari_stress.XXXXXX") || exit 1
+kari_private_zones "$(pwd)" "$T" || { echo "Error: cannot copy the zone files"; exit 1; }
+SERVER_CONF="$T/karidns.conf"
 CTL_CONF="tests/karictl-test.conf"
 chmod 0600 "$CTL_CONF" 2>/dev/null || true
-ZONE_FILE="tests/zones/example.com.zone"
+ZONE_FILE="$T/zones/example.com.zone"
 ZONE_NAME="example.com"
 
 if [ ! -f "$CONF_FILE" ]; then
@@ -39,6 +42,7 @@ cleanup() {
     # X-08: only the dnsperf this test started (another dnsperf on the host must survive)
     [ -n "${DNSPERF_PID:-}" ] && kill -9 "$DNSPERF_PID" 2>/dev/null
     [ -n "${IXFR_CLIENT_PID:-}" ] && kill -9 "$IXFR_CLIENT_PID" 2>/dev/null
+    rm -rf "$T"
     return 0
 }
 trap cleanup EXIT INT TERM
@@ -52,24 +56,20 @@ if [ ! -f "./karidns-tsan" ]; then
     exit 1
 fi
 
-# ゾーンファイルのバックアップを作成
-cp "$ZONE_FILE" "${ZONE_FILE}.orig"
-
-./karidns-tsan -f "$SERVER_CONF" 2> tsan_error.log &
+./karidns-tsan -f "$SERVER_CONF" 2> "$T/tsan_error.log" &
 TSAN_PID=$!
 sleep 2
 
 # バックグラウンドで猛烈なクエリ負荷をかける
-dnsperf -s 127.0.0.1 -p 10053 -d tests/test_queries.txt -l 60 > dnsperf_tsan.log 2>&1 &
+dnsperf -s 127.0.0.1 -p 10053 -d tests/test_queries.txt -l 60 > "$T/dnsperf_tsan.log" 2>&1 &
 DNSPERF_PID=$!
 
-# 並行してIXFR/AXFRを要求するクライアント（dig）を回す
+# 並行してIXFR/AXFRを要求するクライアント（dag）を回す
 (
   i=0
   while kill -0 $DNSPERF_PID 2>/dev/null; do
     OLD_SERIAL=$((2024010100 + (i % 40)))
-    # NOTE: 意図的に外部の `dig` を使い、自作 `dag` との相互検証を行っている
-    dig +tcp "@127.0.0.1" -p 10053 "$ZONE_NAME" "ixfr=$OLD_SERIAL" >/dev/null 2>&1
+    ./dag +tcp +nohexdump "@127.0.0.1" -p 10053 "$ZONE_NAME" "ixfr=$OLD_SERIAL" >/dev/null 2>&1
     i=$((i + 1))
   done
 ) &
@@ -97,9 +97,9 @@ wait $DNSPERF_PID 2>/dev/null
 kill $IXFR_CLIENT_PID 2>/dev/null
 
 # dnsperfの完了率をチェック (100%または90%台の完了を許容)
-if ! grep -E -q "Queries completed:.*(100(\.00)?%|9[0-9]\.)" dnsperf_tsan.log; then
+if ! grep -E -q "Queries completed:.*(100(\.00)?%|9[0-9]\.)" "$T/dnsperf_tsan.log"; then
     echo "TSan Test WARNING: dnsperf completion rate looks low; the server may have hung."
-    grep "Queries completed" dnsperf_tsan.log
+    grep "Queries completed" "$T/dnsperf_tsan.log"
 fi
 
 echo "Stopping karidns cleanly via karictl stop..."
@@ -125,15 +125,12 @@ LEFT=$(kari_conf_pids "$SERVER_CONF")
 if [ -n "$LEFT" ]; then
     echo "TSan Test FAILED: a karidns-tsan process is still running after shutdown."
     for p in $LEFT; do ps -ww -o pid=,command= -p "$p"; done
-    mv "${ZONE_FILE}.orig" "$ZONE_FILE"
     exit 1
 fi
 
-mv "${ZONE_FILE}.orig" "$ZONE_FILE"
-
-if grep -q "WARNING: ThreadSanitizer: data race" tsan_error.log; then
+if grep -q "WARNING: ThreadSanitizer: data race" "$T/tsan_error.log"; then
     echo "TSan Test FAILED: Data race detected."
-    cat tsan_error.log
+    cat "$T/tsan_error.log"
     exit 1
 else
     echo "TSan Test PASSED."
@@ -149,7 +146,7 @@ if [ ! -f "./karidns-asan" ]; then
     exit 1
 fi
 
-./karidns-asan -f "$SERVER_CONF" 2> asan_error.log &
+./karidns-asan -f "$SERVER_CONF" 2> "$T/asan_error.log" &
 ASAN_PID=$!
 sleep 2
 
@@ -168,7 +165,7 @@ sleep 2
 
 if ! kill -0 $ASAN_PID 2>/dev/null; then
     echo "ASan Test FAILED: Process crashed."
-    cat asan_error.log
+    cat "$T/asan_error.log"
     exit 1
 fi
 
@@ -195,9 +192,9 @@ if [ -n "$LEFT" ]; then
     exit 1
 fi
 
-if grep -E -q "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" asan_error.log; then
+if grep -E -q "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)" "$T/asan_error.log"; then
     echo "ASan/UBSan Test FAILED: issue detected."
-    cat asan_error.log
+    cat "$T/asan_error.log"
     exit 1
 else
     echo "ASan/UBSan Test PASSED."

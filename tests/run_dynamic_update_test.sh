@@ -7,9 +7,9 @@ BIN="$DIR/../karidns-asan"
 KARICTL="$DIR/../karictl-asan"
 DAG="$DIR/../dag"
 
-[ -x dag ] || make dag
-[ -x karidns-asan ] || make asan
-[ -x karictl-asan ] || make karictl-asan
+[ -x dag ] || kari_make dag
+[ -x karidns-asan ] || kari_make asan
+[ -x karictl-asan ] || kari_make karictl-asan
 if [ ! -x "$BIN" ]; then
     echo "failed: karidns-asan not found."
     exit 1

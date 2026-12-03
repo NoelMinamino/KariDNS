@@ -131,7 +131,7 @@ stat() { $KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\
 issued() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* issued=\([0-9]*\).*/\1/p' | tail -1; }
 xstat() { $KCTL dbstatus 2>/dev/null | grep '^transfers of zones out of memory:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
 oom() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
-q() { ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=5 +tries=1 2>/dev/null | head -1; }
+q() { kari_dag_retry ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=5 +tries=1 2>/dev/null | head -1; }
 wait_oom() {   # wait_oom ZONE SECONDS: the zone's data leaves memory (the cache manager)
     i=0; while [ $i -lt $(($2 * 10)) ] && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
     oom "$1"

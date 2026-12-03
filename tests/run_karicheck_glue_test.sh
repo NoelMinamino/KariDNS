@@ -1,12 +1,13 @@
 #!/bin/sh
 set -e
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 echo "=== Running karicheck Delegation & Glue Verification Tests ==="
 
 # Check karicheck binary exists, if not build it
 if [ ! -f ./karicheck ]; then
     echo "[+] Building karicheck..."
-    [ -x karicheck ] || make karicheck
+    [ -x karicheck ] || kari_make karicheck
 fi
 
 # Test 1: missing_glue.zone: one counted [ERROR] for the NS target without A/AAAA (K-02, K-04: no second,

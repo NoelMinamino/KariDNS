@@ -1015,6 +1015,18 @@ static const char *svcb_params_check(const uint8_t *s, size_t len) {
     return NULL;
 }
 
+bool dns_rdata_has_structure_rule(uint16_t type) {
+    if (dns_rdata_fixed_len(type)) return true;
+    switch (type) {   /* the types of the switch of dns_rdata_structure_check() (tests/test_zone_parser_paths.c checks that the two agree) */
+    case 11: case 13: case 16: case 19: case 20: case 25: case 27: case 29: case 37: case 42: case 43: case 44: case 45: case 46: case 47:
+    case 52: case 53: case 55: case 56: case 58: case 59: case 62: case 63: case 64: case 65: case 66: case 99: case 256: case 257: case 258:
+    case 260: case 261: case 262: case 32768: case 32769:
+        return true;
+    default:
+        return false;
+    }
+}
+
 dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why) {
     const char *w = NULL;
     dns_rdata_fault_t f = DNS_RDF_OTHER;

@@ -8,7 +8,7 @@ BIN="$ROOT/karidns"
 
 [ -x "$ROOT/karidns" ] || {
     echo "[*] Building karidns..."
-    [ -x "$ROOT/karidns" ] || make -C "$ROOT" karidns
+    [ -x "$ROOT/karidns" ] || kari_make -C "$ROOT" karidns
 }
 
 CONF_NO_USER="$DIR/conf_no_user.conf"

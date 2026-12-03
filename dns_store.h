@@ -363,6 +363,7 @@ typedef struct store_stats {
   uint64_t index_build_written_bytes;   /* bytes it wrote (windows of the generation files, buckets) */
   uint64_t index_build_buckets, index_build_carries;   /* bucket files it made; entries carried into the next window */
   uint64_t journal_commit_switches; /* the journal file switched by a commit (0.7: the writers append to a file that no sync holds) */
+  uint64_t stage_staged, stage_used, stage_mismatches, stage_unused, stage_fallbacks;   /* store_put_stage(): images written ahead of the caller's lock; used by the put; dropped because the put was another (it wrote its own inside); given up with no put, of which because the caller's lock stayed taken */
   uint64_t image_prewrites;         /* image records store_put() wrote before the writer mutex and the change took (0.7) */
   uint64_t image_prewrite_misses;   /* ... that the change wrote again inside the mutex (the zone, its record or the open segment changed in between) */
   /* ---- 0.7 round 15: the allocations ahead are not the commit thread's and not the writer mutex's ---- */
@@ -503,9 +504,32 @@ bool     store_reader_busy_take(void);
  * store_reader_cold() says so until the mode is set again (each call clears it).  The answer of such a lookup is "not known without the disk": the worker hands the name to a
  * store thread and parks the query, it never treats the name as having no zone. */
 bool     store_reader_nofault(bool on);          /* the mode before the call */
-bool     store_reader_nofault_init(void);        /* the thread's cache of pages found resident (ST_NF_CACHE x 8 bytes, 128 KiB), made once at a worker's start, never on the query path; without it every page is looked at */
+bool     store_reader_nofault_init(void);        /* a worker at its start (kept for the callers: since flake 103 the no-fault lookups read the index bitmap and need nothing made per thread) */
 bool     store_reader_cold(void);
-void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* pages looked at with mincore, found in the per-thread cache, found not resident */
+void     store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *cold);   /* mincore calls (the residency thread and the seeds), index slots a no-fault lookup read (bit set), lookups that met a clear bit (handed off) */
+void     store_mincore_times(uint64_t *max_us, uint64_t *slow_1ms, uint64_t *slow_100ms);  /* the residency thread's mincore calls: the longest (us, since the start), how many took >= 1 ms, >= 100 ms */
+/* flake 103 (dns_store.c): the workers never call mincore().  The name index has a residency bitmap a generation (seeded by its publisher and store_open(), swept by one residency thread at a
+ * budget, set by the store threads in their record mode); the images of the worker's attach have a bitmap a segment (0.7 fix B: seeded and swept by the residency thread, set by the store threads'
+ * reads and by the residency thread's looks at the chunks the workers ask about; only a look that finds the page gone clears a bit, and a worker trusts it while its chunk of 64 pages was looked
+ * at within 2 s). */
+typedef struct {
+  uint64_t hit, stale, miss;          /* images: the worker attach's looks at a page whose bit was set and whose chunk was looked at within 2 s; set, but the chunk not looked at lately; clear (the last two:
+                                        * the chunk asked about, the zone left to the store threads) */
+  uint64_t asked, dropped;             /* images: asks put on the ring (one a chunk at a time); asks dropped (the ring was full) */
+  uint64_t refreshed, gone, recorded;  /* images: bits the residency thread set for an ask; bits cleared by a look that found the page gone (it left while the bit said resident); bits the store threads set */
+  uint64_t swept, found;               /* images: pages the residency thread looked at (sweep, seed and asks); bits the sweep and the seed set */
+  uint64_t entries;                    /* images: the pages the bitmaps of the open segments cover (0: none) */
+  uint64_t cpu_us;                     /* the residency thread's CPU time (us, the thread that runs now; 0 before its first round) */
+  uint64_t pressed_s;                  /* images: seconds no bit was trusted (the store threads attached) because looks found pages that had left memory */
+  uint64_t ask_looks, ask_skipped;     /* images: asks the residency thread looked at (a chunk of 64 pages each); refresh asks left to the sweep (over their share of the budget) */
+  uint64_t trusted_set, trusted_gone;  /* images: set bits of chunks that were trusted when looked at (within 2 s), and those found standing for a page that had left (page reclaim) */
+  uint64_t ix_seeds, ix_seed_us_last, ix_seed_us_max;              /* index bitmap: the seeds made (a publish, a store_open()), the time of the last one and of the longest (us) */
+  uint64_t ix_swept, ix_found, ix_gone, ix_seeded, ix_recorded;   /* index bitmap: pages the sweeps looked at; bits they set; bits they cleared (a page that left while trusted); bits the seeds set; bits the store threads set */
+} store_residency_counts_t;
+void     store_residency_counts(store_residency_counts_t *c);
+unsigned store_residency_drain(void);           /* tests: answer the asks on the ring now (0 when the residency thread is at it, or nothing is asked) */
+void     store_test_residency_ask(uintptr_t pg); /* tests: a worker's ask, encoded as dns_store.c's ST_RES_ASK(slot, segment, page) (the ring's bound) */
+bool     store_reader_record(bool on);          /* a store thread around a request: note what it reads; the mode before the call */
 /* zid by (source, domain id, view) from the source index, or STORE_NONE */
 uint32_t store_find_source(const store_t *s, uint16_t source, int64_t domain_id, uint16_t view);
 /* zt + zc fields of a zone.  0, -ENOENT (free / out of range), -EBADMSG (CRC of the record wrong: a damaged zone; a
@@ -547,6 +571,16 @@ int  store_put(store_t *s, uint16_t view, const char *name, size_t len, const st
 #define STORE_PUT_NO_DEGRADE 0x1u
 int  store_put_ex(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta,
                   const void *image, size_t image_len, unsigned flags, uint32_t *zid);
+/* 0.7 (CI flake row 53): the image of a put written ahead of the caller's own lock.  store_put_stage() does what store_put_ex() does first: takes the lock of the writers of images and writes the
+ * record at the end of the open segment (st_prewrite()), but keeps the lock, and the record, for the NEXT store_put_ex() of this thread; that call finds the stage (the same store, view, name,
+ * meta and image: anything else and the stage is dropped and the put goes the old way) and goes on from the written record.  The thread holds the writers' lock between the two calls: it must
+ * not wait for any lock that a holder of it can wait for (db_store_commit_begin() tries the records lock a few times and drops the stage when it does not get it), and it calls store_put_unstage()
+ * when no put follows (db_store_commit_end()).  Nothing is staged (0) for a zone that has no record yet, a full segment, or an error: the put then goes the old way.  1: staged.
+ * store_put_staged(): this thread has a stage.  A test hook, store_test_prewrite_hook, runs after the write of a staged record too. */
+int  store_put_stage(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image, size_t image_len);
+void store_put_unstage(void);        /* no put followed (counted: stage_unused) */
+void store_put_stage_giveup(void);   /* the caller's lock stayed taken: the stage is given up and the put writes inside (stage_unused and stage_fallbacks) */
+bool store_put_staged(void);
 /* 0.7: the digest, the settings id and the flags (set, then clear) of the zone (view, name), only if its serial is expect_serial: the zone is looked up again under the writer mutex (a zone id
  * kept from a lookup may have been freed and given to another zone).  The image, the stamp and the state stay.  0; -ENOENT: no such zone; -ESTALE: it has another serial (replaced meanwhile). */
 int  store_set_digest(store_t *s, uint16_t view, const char *name, size_t len, uint32_t expect_serial, uint32_t settings,
@@ -729,6 +763,8 @@ extern _Atomic bool store_test_no_flusher;
 /* the record size the stores opened while this is set align their images to (0.7 attach-align): 0 = by the file system (ZFS in COPY mode), UINT32_MAX = no alignment */
 extern _Atomic uint32_t store_test_align_rs;
 extern _Atomic uint32_t store_test_cold_pct;    /* 0.7 tests: the share (percent) of the pages a no-fault lookup takes for not resident (store_reader_nofault()) */
+extern _Atomic bool store_test_res_hold;        /* flake 103 tests: the residency thread takes no ask (the test drains the ring itself: store_residency_drain()) */
+extern _Atomic uint32_t store_test_mincore_stall_ms, store_test_mincore_stall_every_ms;   /* flake 103 tests: every mincore(2) of the store inside a window of stall_ms that starts every every_ms (default 4000) waits to its end (a held pmap mutex) */
 /* COPY mode reads a record into the image's buffer directly, not through the reading thread's buffer (0.7, store_image_read()) */
 extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST
@@ -749,6 +785,11 @@ extern _Atomic long store_test_fail_map;
 extern _Atomic long store_test_fail_release;
 /* the bytes of the table files (zt, zc, nx, the current ix and sx) equal the memory of the store: true after a checkpoint with the writers kept out (store_checkpoint_clean()) */
 bool store_test_files_match(store_t *s);
+/* fix B: the residency bit of page `page` of segment sn (MAP mode): its value before the call (-1: no such bitmap); set 1 sets it, 0 clears it, -1 only reads it; 2: mincore()'s answer for the page instead (1 mapped and resident); 3: its chunk is made as if not looked at for a long time (returns 0) */
+int store_test_seg_bit(store_t *s, uint32_t sn, uint64_t page, int set);
+/* fix B: one pass of the image sweep on the calling thread (with store_test_res_hold set, the residency thread makes none); the pages it looked at */
+uint64_t store_test_residency_sweep(void);
+bool store_test_res_pressed(void);              /* fix B: no image bit is trusted now (page reclaim seen by the residency thread) */
 /* a hold of the writer mutex by the function `site` that lasted `us` microseconds (its start is set back): the counters of the holds as for a real one */
 void store_test_hold(store_t *s, const char *site, uint64_t us);
 /* is the writer mutex not held by the calling thread?  and: called before each retired index generation or segment is released (its memory unmapped, its descriptor closed) */

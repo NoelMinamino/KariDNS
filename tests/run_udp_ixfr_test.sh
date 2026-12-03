@@ -12,10 +12,10 @@ BIN="$ROOT_DIR/karidns-asan"
 DAG="$ROOT_DIR/dag-asan"
 
 if [ ! -x "$DAG" ]; then
-    make -C "$ROOT_DIR" dag-asan
+    kari_make -C "$ROOT_DIR" dag-asan
 fi
 if [ ! -x "$BIN" ]; then
-    make -C "$ROOT_DIR" asan
+    kari_make -C "$ROOT_DIR" asan
 fi
 
 ZONE_FILE="$DIR/zones/example.com.zone"

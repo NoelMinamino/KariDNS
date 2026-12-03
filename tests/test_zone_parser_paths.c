@@ -1591,6 +1591,59 @@ static void test_x38_wks_port_names(void) {
     printf("  -> WKS port names passed.\n");
 }
 
+/* re-audit L-2: the text paths ask dns_rdata_has_structure_rule() whether a type has rules, not an empty RDATA (an APL of no items is valid,
+ * RFC 3123 4, so APL was skipped).  The predicate and the switch of dns_rdata_structure_check() agree for every type; text APL is checked */
+static int g_unencodable_reports_l2;
+static void count_unencodable_l2(const dns_record_t *rec, void *ud) {
+    (void)ud;
+    assert(rec->name && strcasecmp(rec->name, "bad.example.") == 0 && rec->type_code == 42);
+    g_unencodable_reports_l2++;
+}
+
+static void test_reaudit_l2_structure_rule(void) {
+    printf("[TEST] re-audit L-2: the types with RDATA structure rules...\n");
+    static const uint8_t one[1] = { 0 };
+    for (uint32_t t = 0; t <= 0xFFFF; t++) {
+        bool any_fault = dns_rdata_structure_check((uint16_t)t, (const uint8_t *)"", 0, NULL) != DNS_RDF_OK ||
+                         dns_rdata_structure_check((uint16_t)t, one, sizeof(one), NULL) != DNS_RDF_OK;
+        if (any_fault != dns_rdata_has_structure_rule((uint16_t)t)) {
+            fprintf(stderr, "type %u: dns_rdata_has_structure_rule() is %d, the check %s\n", t, (int)dns_rdata_has_structure_rule((uint16_t)t),
+                    any_fault ? "has a rule" : "has none");
+            assert(0);
+        }
+    }
+    assert(dns_rdata_has_structure_rule(42) && dns_rdata_structure_check(42, (const uint8_t *)"", 0, NULL) == DNS_RDF_OK);   /* APL: no items is valid */
+    /* good APL text: accepted at parse and at publish (validate_zone_rdata()), the wire as BIND writes it (RFC 3123 4: no trailing zero octets) */
+    static const uint8_t apl[] = { 0x00, 0x01, 24, 0x03, 192, 0, 2,   0x00, 0x02, 32, 0x84, 0x20, 0x01, 0x0d, 0xb8,   0x00, 0x01, 0, 0x00 };
+    expect_rdata("IN APL 1:192.0.2.0/24 !2:2001:db8::/32 1:0.0.0.0/0", apl, sizeof(apl));
+    zt_t z;
+    zt_load_line(&z, "IN APL 1:192.0.2.0/24 !2:2001:db8::/32 1:0.0.0.0/0");
+    assert(z.rc >= 0);
+    char detail[512];
+    parse_error_t pe;
+    memset(&pe, 0, sizeof(pe));
+    assert(validate_zone_rdata(&z.arena, &pe, detail, sizeof(detail)) == 0);
+    uint8_t buf[512];
+    dns_rdata_fault_t kind;
+    const char *why;
+    assert(!zone_record_rdata_fault(&z.arena.records[z.arena.count - 1], buf, sizeof(buf), &kind, &why) && kind == DNS_RDF_OK);
+    zt_free(&z);
+    /* bad APL text (a prefix out of range, a family without a text form): never served; the text encoder refuses them, and the record is dropped
+     * with a report at publish (zone_arena_drop_unencodable()), as BIND refuses the zone (karicheck: the dry-run serialization) */
+    static const char *const bad[] = { "IN APL 1:192.0.2.0/33", "IN APL 2:2001:db8::/129", "IN APL 3:192.0.2.0/8", "IN APL 1:192.0.2.0", "IN APL 1:192.0.2.256/24" };
+    for (size_t i = 0; i < N(bad); i++) {
+        char text[512];
+        snprintf(text, sizeof(text), "%sbad %s\n", SOA_HEAD, bad[i]);
+        zt_load(&z, text);
+        if (z.rc >= 0) {
+            g_unencodable_reports_l2 = 0;
+            assert(zone_arena_drop_unencodable(&z.arena, count_unencodable_l2, NULL) == 1 && g_unencodable_reports_l2 == 1);
+        }
+        zt_free(&z);
+    }
+    printf("  -> structure rule predicate and text APL passed.\n");
+}
+
 static int g_unencodable_reports;
 static void count_unencodable(const dns_record_t *rec, void *ud) {
     assert(ud == &g_unencodable_reports);
@@ -2756,6 +2809,7 @@ int main(void) {
     test_blank_and_comment_lines();
     test_x37_rdata_name_case();
     test_x38_wks_port_names();
+    test_reaudit_l2_structure_rule();
     test_x32_drop_unencodable();
     test_x16_x25_compare_records();
     test_d08_readme_types();

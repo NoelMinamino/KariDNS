@@ -380,10 +380,11 @@ bool park_attach_room(int w);
  * view's id in the store, the entry and 12 bits of the slot's counter).  A store thread takes it as any request (newest first when behind), reads the name (a slot written again since, for another
  * query of the entry, is that query's name: a request that waits, or, torn, dropped and counted), walks the name with the faults its thread may take, and wakes the name in the worker's ring;
  * the query runs again (with faults allowed, once: it waited already) on the pages the store thread brought in.
- *   park_cold_fits(): may this table hand off (view, name)?  park_cold_ask(): the slot of entry idx is written and the request made: 1; 0: the ring is full (the slot holds the name:
+ *   park_cold_fits(): may this table hand off (view, name) of the view with id sid in the store?  park_cold_ask(): the slot of entry idx is written and the request made: 1; 0: the ring is full (the slot holds the name:
  *   park_cold_push() makes the request again, park_ask_again()) */
 #define PARK_ATT_COLD 0x4000u
-bool park_cold_fits(const park_table_t *t, const char *view, const char *name);
+#define PARK_COLD_SID_MAX 0x4000   /* the view ids a hand-off can carry: 14 bits beside PARK_ATT_COLD and PARK_ATT_ADOPT in the request word (cold_word()) */
+bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char *name);
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
 bool park_cold_push(park_table_t *t, int32_t idx);
 void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests that were torn and dropped, the cold queries not admitted (park_cold_admit()) */

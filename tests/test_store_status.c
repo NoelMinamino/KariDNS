@@ -162,10 +162,12 @@ static bool extra_fn(store_extra_t *x) {
   x->pool_used = 7; x->pool_slabs = 1; x->pool_slab_bytes = 2u << 20; x->pool_slot_bytes = 256; x->pool_free_slots = 100;
   x->attach_slots = 2048; x->attach_grows = 3; x->attach_shrinks = 1;
   x->folded = 11; x->fold_rows = 5; x->fold_replaced = 2; x->err_texts = 4; x->err_noted = 9; x->err_dropped = 1; x->sampled_detaches = 6; x->detach_lock_yields = 3;
-  x->wa_ok = 100; x->wa_cold = 7; x->wa_over = 2; x->wa_claim = 3; x->wa_fail = 4; x->wa_decline = 5; x->wa_full = 6; x->wa_adopted = 98; x->wa_lost = 2; x->wa_ns = 1500000; x->build_n = 8; x->build_ns = 200000;
+  x->wa_ok = 100; x->wa_cold = 7; x->wa_over = 2; x->wa_claim = 3; x->wa_fail = 4; x->wa_decline = 5; x->wa_full = 6; x->wa_adopted = 98; x->wa_lost = 2; x->wa_ns = 1500000; x->wa_max_ns = 2500000; x->wa_slow = 9; x->build_n = 8; x->build_ns = 200000;
   x->hot_state = 2; x->hot_listed = 1000; x->hot_attached = 990; x->hot_skipped = 10; x->hot_written = 1234; x->hot_threads = 6; x->hot_per_s = 123456;
   x->att_shed = 41; x->att_newest = 42; x->att_queued = 43; x->att_fg_waiting = 44; x->att_bg_requests = 45; x->att_fg_drift = 46;
   x->cold_mincore = 44; x->cold_cached = 45; x->cold_pages = 46; x->cold_asked = 47; x->cold_stale = 48; x->cold_walks = 49; x->cold_found = 50; x->cold_shed_admit = 51;
+  x->cold_mc_max_us = 52; x->cold_mc_slow1 = 53; x->cold_mc_slow100 = 54;
+  x->res.hit = 55; x->res.stale = 73; x->res.swept = 56; x->res.miss = 57; x->res.found = 71; x->res.cpu_us = 72; x->res.pressed_s = 74; x->res.ask_looks = 75; x->res.ask_skipped = 76; x->res.trusted_set = 78; x->res.trusted_gone = 79; x->res.asked = 58; x->res.dropped = 59; x->res.refreshed = 60; x->res.gone = 61; x->res.recorded = 62; x->res.entries = 16384; x->res.ix_swept = 63; x->res.ix_found = 64; x->res.ix_gone = 65; x->res.ix_seeded = 66; x->res.ix_recorded = 67; x->res.ix_seeds = 68; x->res.ix_seed_us_last = 69; x->res.ix_seed_us_max = 70;
   return true;
 }
 static bool g_mem_ok = true;
@@ -630,6 +632,8 @@ static void test_store(int mode, const char *base) {
   CHECK_EQ(kv_num("store.attach.build_ns_per_zone"), 25000);              /* (200,000 ns over 8 timed attaches) */
   CHECK_EQ(kv_num("store.attach.worker.ok"), 100);
   CHECK_EQ(kv_num("store.attach.worker.mean_us"), 15);                  /* (1,500,000 ns over 100 attaches) */
+  CHECK_EQ(kv_num("store.attach.worker.max_us"), 2500);
+  CHECK_EQ(kv_num("store.attach.worker.slow_1ms"), 9);
   CHECK_EQ(kv_num("store.attach.worker.not_resident"), 7);
   CHECK_EQ(kv_num("store.attach.worker.over_limit"), 2);
   CHECK_EQ(kv_num("store.attach.worker.claimed"), 3);
@@ -652,6 +656,34 @@ static void test_store(int mode, const char *base) {
   CHECK_EQ(kv_num("store.cold_page.walks"), 49);
   CHECK_EQ(kv_num("store.cold_page.walks_found"), 50);
   CHECK_EQ(kv_num("store.cold_page.shed_admit"), 51);
+  CHECK_EQ(kv_num("store.cold_page.mincore_max_us"), 52);
+  CHECK_EQ(kv_num("store.cold_page.mincore_slow_1ms"), 53);
+  CHECK_EQ(kv_num("store.cold_page.mincore_slow_100ms"), 54);
+  CHECK_EQ(kv_num("store.cold_page.res_hit"), 55);
+  CHECK_EQ(kv_num("store.cold_page.res_swept"), 56);
+  CHECK_EQ(kv_num("store.cold_page.res_found"), 71);
+  CHECK_EQ(kv_num("store.cold_page.res_cpu_us"), 72);
+  CHECK_EQ(kv_num("store.cold_page.res_pressed_s"), 74);
+  CHECK_EQ(kv_num("store.cold_page.res_ask_looks"), 75);
+  CHECK_EQ(kv_num("store.cold_page.res_ask_skipped"), 76);
+  CHECK_EQ(kv_num("store.cold_page.res_trusted_set"), 78);
+  CHECK_EQ(kv_num("store.cold_page.res_trusted_gone"), 79);
+  CHECK_EQ(kv_num("store.cold_page.res_stale"), 73);
+  CHECK_EQ(kv_num("store.cold_page.res_miss"), 57);
+  CHECK_EQ(kv_num("store.cold_page.res_asked"), 58);
+  CHECK_EQ(kv_num("store.cold_page.res_dropped"), 59);
+  CHECK_EQ(kv_num("store.cold_page.res_refreshed"), 60);
+  CHECK_EQ(kv_num("store.cold_page.res_gone"), 61);
+  CHECK_EQ(kv_num("store.cold_page.res_recorded"), 62);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_swept"), 63);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_found"), 64);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_gone"), 65);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_seeded"), 66);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_recorded"), 67);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_seeds"), 68);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_seed_us_last"), 69);
+  CHECK_EQ(kv_num("store.cold_page.res_ix_seed_us_max"), 70);
+  CHECK_EQ(kv_num("store.cold_page.res_entries"), 16384);
   CHECK(strcmp(kv_str("store.hot.state"), "done") == 0);
   CHECK_EQ(kv_num("store.hot.listed"), 1000);
   CHECK_EQ(kv_num("store.hot.attached"), 990);

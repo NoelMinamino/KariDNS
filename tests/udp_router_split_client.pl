@@ -8,8 +8,12 @@
 # the query went to (a wildcard socket of the server has to answer from the address the query came to, a socket bound to an address from that address).
 # Usage: perl udp_router_split_client.pl PORT N NSOCK WINDOW WAIT_S IP[,IP...] [BATCH [PAUSE_MS [LOST_S]]]
 #   LOST_S (default 3): a query unanswered this long is given up (tests/run_db_warm_test.sh: queries held by warm-before-serve wait longer).
-# Output (one line): "sent=S received=R answered=A unanswered=U bad=B socks=K secs=T senderr=E"
-#   bad = answers that failed a check above; socks = the sockets that were answered at least once.
+# A datagram from a port other than PORT is not an answer of the server under test: the sockets are unconnected and bound to ephemeral ports, which the
+# other tests of a parallel suite used a moment ago, so a late reply of another test's server to such a port lands here (CI flake row 98: 2026-11-27
+# run 46060950405 "received=20001 answered=20001" for 20000 queries, an id no query had; 2026-11-28 "bad=1" with answered=300 although one query
+# was given up).  It is counted as foreign and told on stderr, never as received, answered or bad.  A datagram from PORT and a wrong address is still bad.
+# Output (one line): "sent=S received=R answered=A unanswered=U bad=B socks=K secs=T foreign=F"
+#   bad = answers that failed a check above; socks = the sockets that were answered at least once; foreign = datagrams from another port.
 #   On stderr: one line per query given up and per bad answer (the first 10), with the check that failed (the source address and port seen and wanted,
 #   the id and the socket), so that one failure says what came.
 #   senderr = sends the kernel refused at first (tried again, every 5 ms, up to 200 times).  The client waits WAIT_S seconds after the last send for the answers (a bound).
@@ -52,7 +56,7 @@ my %sent_at;                                   # id => the time it was sent (a q
 my $lost_s = $lost_arg || 3;
 my %given_up;                                  # id => the socket of a query given up
 my $n_given_up = 0;                            # (the first 10 are told on stderr, and the number at the end)
-my ($sent, $received, $answered, $bad, $senderr) = (0, 0, 0, 0, 0);
+my ($sent, $received, $answered, $bad, $senderr, $foreign) = (0, 0, 0, 0, 0, 0);
 my (%seen, %socks_ok);
 my $t0 = time;                                 # (the times in the stderr lines are since here)
 my $buf;
@@ -64,10 +68,16 @@ sub drain {
         next unless vec($rout, fileno($sock[$k]), 1);
         while (defined(my $from = recv($sock[$k], $buf, 4096, 0))) {
             $got++;
+            my ($fport, $faddr) = sockaddr_in($from);
+            if ($fport != $port) {                            # (not the server under test: see the head of this file)
+                $foreign++;
+                printf STDERR "foreign datagram: on socket %d (port %d) from %s:%d, %d bytes, id %d; t=%.2f s\n", $k, (sockaddr_in(getsockname($sock[$k])))[0],
+                    inet_ntoa($faddr), $fport, length($buf), length($buf) >= 2 ? unpack("n", $buf) : -1, time - $t0 if $foreign <= 10;
+                next;
+            }
             $received++;
             if (length($buf) < 12) { $bad++; next; }
             my ($id, $fl, $qd, $an) = unpack("nnnn", $buf);
-            my ($fport, $faddr) = sockaddr_in($from);
             my $want = $pending{$id} // $given_up{$id};       # (a late answer to a query given up is still checked and counted)
             # (the A record 192.0.2.1 is in the answer: RDLENGTH 4 and the address; the datagram comes from the address the query went to, at the server's port)
             my @why;
@@ -129,5 +139,6 @@ while (1) {
 for (my $q0 = time; time - $q0 < 1; ) { $q0 = time if drain(); sleep(0.01); }
 my $secs = time - $t0;
 printf STDERR "given up: %d queries in all\n", $n_given_up if $n_given_up > 10;
-printf("sent=%d received=%d answered=%d unanswered=%d bad=%d socks=%d secs=%.2f\n", $sent, $received, $answered, $n - $answered, $bad, scalar(keys %socks_ok), $secs);
+printf STDERR "foreign datagram: %d in all\n", $foreign if $foreign > 10;
+printf("sent=%d received=%d answered=%d unanswered=%d bad=%d socks=%d secs=%.2f foreign=%d\n", $sent, $received, $answered, $n - $answered, $bad, scalar(keys %socks_ok), $secs, $foreign);
 exit(0);

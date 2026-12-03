@@ -21,7 +21,7 @@ ROOT="$DIR/.."
 KARIDNS="${KARIDNS:-$ROOT/karidns}"
 KARICHECK="${KARICHECK:-$ROOT/karicheck}"
 DAG="${DAG:-$ROOT/dag}"
-[ -x "$KARIDNS" ] && [ -x "$KARICHECK" ] && [ -x "$DAG" ] || make -C "$ROOT" karidns karicheck dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICHECK" ] && [ -x "$DAG" ] || kari_make -C "$ROOT" karidns karicheck dag >/dev/null || exit 1
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-optval.XXXXXX")"
 chmod 755 "$W"

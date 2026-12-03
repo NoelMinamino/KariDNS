@@ -154,7 +154,7 @@ start_srv() {
 issued() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* issued=\([0-9]*\).*/\1/p' | tail -1; }
 oom() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
 # D SRC ARGS...: dag from the address SRC (127.0.0.1 = v1, 127.0.0.2 = v2, 127.0.0.3 = v3)
-D() { s=$1; shift; ./dag -b "$s" @127.0.0.1 -p "$PORT" "$@" 2>/dev/null; }
+D() { s=$1; shift; kari_dag_retry ./dag -b "$s" @127.0.0.1 -p "$PORT" "$@" 2>/dev/null; }
 ans() { s=$1; shift; D "$s" "$@" +short +nohexdump +time=5 +tries=1 | head -1; }
 rcode() { s=$1; shift; D "$s" "$@" +nohexdump +time=5 +tries=1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 addl() { s=$1; shift; D "$s" "$@" +noall +additional +nohexdump +time=5 +tries=1 | awk '{ print $4 }' | tr '\n' ' '; }

@@ -31,7 +31,7 @@ DAG="${DAG:-$BIN_DIR/dag}"
 PROBE="$SCRIPT_DIR/lib_xfr_ext_probe.pl"
 AXPROBE="$SCRIPT_DIR/lib_axfr_probe.pl"
 
-[ -x "$KARIDNS" ] && [ -x "$KARICHECK" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || (cd "$BASE_DIR" && make karidns karicheck karictl dag) || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICHECK" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || (cd "$BASE_DIR" && kari_make karidns karicheck karictl dag) || exit 1
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl not found"; exit 0; }
 
 TMP_DIR="$(mktemp -d /tmp/karidns_extv3.XXXXXX)"
@@ -197,6 +197,8 @@ zone "old.test" { type master; file "$TMP_DIR/old.test.zone"; allow-transfer { 1
 zone "oldt.test" { type master; file "$TMP_DIR/oldt.data"; file-format tinydns; allow-transfer { 127.0.0.1; }; };
 EOZ
 chmod 644 "$TMP_DIR/old.test.zone" "$TMP_DIR/oldt.data" "$TMP_DIR/old.conf"
+# karictl refuses a configuration with the control secret that group or others can read (must be private to its owner), and the old primary (user nobody) must read old.conf: karictl gets a private copy
+cp "$TMP_DIR/old.conf" "$TMP_DIR/oc.conf"; chmod 600 "$TMP_DIR/oc.conf"
 fi
 
 # P's configuration (kept in a function: the test rewrites it)
@@ -464,7 +466,7 @@ if [ -n "$OLD" ]; then
     reject "old.test: no settings from a version 2 primary" "$OUT" "settings=primary"
     mk_old_serial() { sed 's/( 5 3600/( 6 3600/' "$TMP_DIR/old.test.zone" > "$TMP_DIR/old.new" && mv "$TMP_DIR/old.new" "$TMP_DIR/old.test.zone"; chmod 644 "$TMP_DIR/old.test.zone"; }
     mk_old_serial; sleep 1; touch "$TMP_DIR/old.test.zone"
-    "$KARICTL" -f "$TMP_DIR/old.conf" reload old.test > /dev/null 2>&1; sleep 0.5
+    "$KARICTL" -f "$TMP_DIR/oc.conf" reload old.test > /dev/null 2>&1; sleep 0.5
     SC retransfer old.test > /dev/null
     wait_zone old.test 6 && ok "a later transfer (version 2 asked for directly) works" || bad "old.test did not follow serial 6"
     [ "$(grep -c "zone old.test.: .*answered a version 3 request with a standard transfer" "$TMP_DIR/s.log")" -le 1 ] && ok "version 3 is not tried again at every transfer" || bad "version 3 probe repeated"

@@ -1273,7 +1273,7 @@ static bool zone_rdata_name_field(uint16_t type, int j) {
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
 static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, size_t err_off) {
-  if (!rec || rec->generic_data || dns_rdata_structure_check(rec->type_code, (const uint8_t *)"", 0, NULL) == DNS_RDF_OK) return 0;
+  if (!rec || rec->generic_data || !dns_rdata_has_structure_rule(rec->type_code)) return 0;
   uint8_t *sb = malloc(65535);
   if (!sb) return 0;   /* (the publish step, validate_zone_rdata(), checks it again) */
   dns_rdata_fault_t kind;
@@ -3101,7 +3101,7 @@ bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dn
   *kind = DNS_RDF_OK;
   *why = NULL;
   if (!r->name || r->generic_data) return false;     /* (RDATA octets were checked where they came in: "\#", tinydns ':', the wire) */
-  if (dns_rdata_structure_check(r->type_code, (const uint8_t *)"", 0, NULL) == DNS_RDF_OK) return false;   /* a type without rules */
+  if (!dns_rdata_has_structure_rule(r->type_code)) return false;   /* a type without rules */
   /* (the text form of A, AAAA, NID, ... is written at its size, and that of a TXT as one string at least: the hot types of big zones) */
   if (dns_rdata_fixed_len(r->type_code) || r->type_code == 16) return false;
   long n = dns_record_canonical_rdata(r, buf, cap);

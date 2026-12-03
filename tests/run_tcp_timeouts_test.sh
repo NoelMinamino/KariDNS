@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib_proc.sh"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-[ -x "$ROOT_DIR/karidns" ] || make -C "$ROOT_DIR" karidns
+[ -x "$ROOT_DIR/karidns" ] || kari_make -C "$ROOT_DIR" karidns
 KARIDNS="$ROOT_DIR/karidns"
 
 PORT=$(kari_port 0 $((26000 + $$ % 4000)))

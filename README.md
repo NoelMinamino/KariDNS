@@ -330,7 +330,7 @@ For complete packaging details and checksum verification, see the **[Distributio
 ## Building from Source
 
 ### Prerequisites
-- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 MinGW-w64) (for `dag` client)
+- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for `dag` client)
 - **Compiler:** Clang or GCC (C11 support required)
 - **Libraries:** OpenSSL (`libcrypto`, `libssl`), `zlib`, `libidn2` (optional, for IDN support), `pthread`
 

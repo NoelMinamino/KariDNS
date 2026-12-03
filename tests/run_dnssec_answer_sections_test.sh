@@ -38,8 +38,8 @@ done
 HAVE_DELV=0
 command -v delv >/dev/null 2>&1 && HAVE_DELV=1
 
-[ -x "$DAG" ] || make -C "$ROOT" dag
-[ -x "$BIN" ] || make -C "$ROOT" karidns-asan
+[ -x "$DAG" ] || kari_make -C "$ROOT" dag
+[ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
 
 PORT=$(kari_port 0 15521)
 W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-dnssecans.XXXXXX")

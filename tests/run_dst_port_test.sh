@@ -24,7 +24,7 @@ KARIDNS="${KARIDNS:-$ROOT/karidns}"
 KARICTL="${KARICTL:-$ROOT/karictl}"
 KARICHECK="${KARICHECK:-$ROOT/karicheck}"
 DAG="${DAG:-$ROOT/dag}"
-[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$KARICHECK" ] && [ -x "$DAG" ] || make -C "$ROOT" karidns karictl karicheck dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$KARICHECK" ] && [ -x "$DAG" ] || kari_make -C "$ROOT" karidns karictl karicheck dag >/dev/null || exit 1
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl not found"; exit 0; }
 perl -MDigest::SHA -MMIME::Base64 -MIO::Select -e 1 2>/dev/null || { echo "SKIP: perl modules Digest::SHA, MIME::Base64, IO::Select missing"; exit 0; }
 

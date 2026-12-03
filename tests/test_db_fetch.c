@@ -2458,11 +2458,11 @@ int main(void) {
                 dbreg_cache_test_room_pause(true);
                 unsigned long long sh0 = ST("cache", "shed"), wt0 = ST("cache", "room_waits");
                 CHECK(worker_ask(0, COLD_EL(16), "default", cz[16], KDB_FETCH_FULL) == 1 && worker_ask(0, COLD_EL(17), "default", cz[17], KDB_FETCH_FULL) == 1);
-                usleep(30000);
+                for (int i = 0; i < 400 && ST("fetchq", "queued") != 2; i++) usleep(5000);          /* (the thread takes the rings and the transfer slots in turns, not in the order of the asks: one request at a time reaches it, so that the queue has the order below) */
                 CHECK(worker_ask(1, COLD_EL(18), "default", cz[18], KDB_FETCH_FULL) == 1);
-                usleep(30000);
+                for (int i = 0; i < 400 && ST("fetchq", "queued") != 3; i++) usleep(5000);
                 CHECK(park_fetch_request_any("default", cz[19], KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
-                for (int i = 0; i < 200 && ST("fetchq", "queued") != 4; i++) usleep(5000);
+                for (int i = 0; i < 400 && ST("fetchq", "queued") != 4; i++) usleep(5000);
                 CHECK(ST("fetchq", "queued") == 4 && ST("cache", "room_waiting") >= 1 && ST("cache", "room_waits") >= wt0 + 1 && park_places_used() == 0 && ST("cache", "shed") == sh0);
                 drain_wakes();
                 dbreg_cache_test_room_pause(false);

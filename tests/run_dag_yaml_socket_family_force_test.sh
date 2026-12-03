@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ ! -x "$ROOT_DIR/dag" ]; then
     echo "=== Building dag with make ==="
-    [ -x "$ROOT_DIR/dag" ] || make -C "$ROOT_DIR" dag
+    [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" dag
 fi
 
 DAG="${1:-${DAG:-$ROOT_DIR/dag}}"
@@ -74,7 +74,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_udp4.pl" "$PORT4" &
 SRV4_PID=$!
-sleep 0.3
+kari_wait_port "$PORT4" || true
 
 echo "=== 1. Testing Explicit -4 +yaml Forces socket_family: INET ==="
 echo -n "Test: -4 option reports socket_family: INET ... "

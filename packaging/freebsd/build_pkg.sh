@@ -15,7 +15,7 @@ set -e
 #
 # The files are staged with `make install-... DESTDIR=<stage>` (the Makefile is the one list of what goes where) and the package lists what
 # was staged, with its modes and the owner root:wheel (packaging/freebsd/pkg_files.sh).  The four packages hold the same files and conflict
-# with each other: `pkg add` refuses the second one because of the overlap of the files (pkg 2.8 does not act on the `conflicts` the manifest lists); the database packages provide karidns-zone, which karidns-signer
+# with each other: `pkg add` refuses the second one because of the overlap of the files (the manifest lists no `conflicts`: pkg 2.8 does not act on them and pkg 2.9 fails to register a package whose `conflicts` name one that is not installed); the database packages provide karidns-zone, which karidns-signer
 # and karidns-webadmin require.  The packages create the user and group karidns (pre-install, no login, no home) and the directory
 # /var/run/karidns (root:wheel 0755; /var/log/named is made by the rc script for the user of the configuration); the user is left when the package is removed
 # (docs/distribution.md "The user karidns").  NN of postgresqlNN-client is the version of the package that provides the libpq the loader
@@ -67,7 +67,7 @@ if [ "$BUILD" = yes ]; then
     fi
 else
     echo "==> Packaging the KariDNS binaries of the tree (${ARCH}, version ${VERSION}, package ${PKG_NAME}; --no-build)..."
-    for b in karidns karictl karicheck karidns-tapstat dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
+    for b in karidns karictl karicheck karidns-tapstat dnsqps dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
         [ -x "$b" ] || { echo "ERROR: $b is not built (--no-build)" >&2; exit 1; }
     done
 fi
@@ -90,7 +90,7 @@ fi
 # dependency, so a package linked against it fails to install on hosts without
 # it ("Missing shlib libcrypto.so.12"). Set ALLOW_PORTS_OPENSSL=1 to override.
 if [ "${ALLOW_PORTS_OPENSSL:-0}" != "1" ]; then
-    for b in karidns karictl karicheck karidns-tapstat dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
+    for b in karidns karictl karicheck karidns-tapstat dnsqps dag $( [ -n "$DRIVERS" ] && echo karidns-dbloader karidns-zone ); do
         if ldd "$b" 2>/dev/null | grep -E 'lib(crypto|ssl)\.so' | grep -q '/usr/local/'; then
             echo "ERROR: $b links the ports OpenSSL:" >&2
             ldd "$b" | grep -E 'lib(crypto|ssl)\.so' >&2
@@ -151,11 +151,7 @@ TARGETS="install-server install-dag install-man-server install-man-dag install-d
 # shellcheck disable=SC2086
 pkg_stage "${STAGE_DIR}" DB_DRIVERS="${DRIVERS}" $TARGETS
 
-# metadata: the other three packages conflict; the database packages provide karidns-zone (karidns-signer and karidns-webadmin require it)
-CONFLICTS=""
-for p in karidns karidns-sqlite3 karidns-postgresql karidns-db; do
-    [ "$p" = "$PKG_NAME" ] || CONFLICTS="${CONFLICTS}${CONFLICTS:+, }\"$p\""
-done
+# metadata: no `conflicts` (pkg 2.9 fails to register one that names a package which is not installed, "NOT NULL constraint failed: pkg_conflicts.conflict_id"; the shared files keep the four packages apart); the database packages provide karidns-zone (karidns-signer and karidns-webadmin require it)
 PROVIDES="\"karicheck\""
 DB_DESC=""
 if [ -n "$DRIVERS" ]; then
@@ -170,7 +166,6 @@ printf '%s\n' "$DB_DESC" | sed '/^$/d' > "${MANIFEST_DIR}/dbdesc.txt"
 sed -e "s/__VERSION__/${VERSION}/g" \
     -e "s/__ARCH__/${ARCH}/g" \
     -e "s/__NAME__/${PKG_NAME}/g" \
-    -e "s/__CONFLICTS__/${CONFLICTS}/g" \
     -e "s/__PROVIDES__/${PROVIDES}/g" \
     packaging/freebsd/MANIFEST.in | tr -d '\r' | awk -v dd="${MANIFEST_DIR}/deps.txt" -v ff="${MANIFEST_DIR}/files.txt" -v dc="${MANIFEST_DIR}/dbdesc.txt" '
     function put(f,   l) { while ((getline l < f) > 0) print l; close(f) }

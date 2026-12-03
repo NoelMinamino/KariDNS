@@ -19,7 +19,7 @@ ROOT="$(cd "$DIR/.." && pwd)"
 . "$DIR/lib_proc.sh"
 
 for b in karicheck karidns dag; do
-    [ -x "$ROOT/$b" ] || make -C "$ROOT" "$b"
+    [ -x "$ROOT/$b" ] || kari_make -C "$ROOT" "$b"
 done
 KARICHECK="$ROOT/karicheck"
 KARIDNS="$ROOT/karidns"

@@ -297,9 +297,22 @@ wait_for() {   # wait_for TEXT SECONDS
 for a in "alert: qps-above on server" "alert: qps-above on zone a.example.test" "alert: transfer-failures-above on server" "alert: reload-failures-above on server"; do
     if wait_for "$a" 30; then ok "raised: $a"; else bad "not raised within 30 s: $a" "$(tail -8 "$LOG" 2>/dev/null)"; fi
 done
-ctl stats > "$T/during.prom"
-a1=$(getv 'karidns_alerts_active' "$T/during.prom")
-[ "${a1:-0}" -ge 4 ] 2>/dev/null && ok "karidns_alerts_active counts the raised alerts ($a1)" || bad "karidns_alerts_active: $a1"
+# karidns_alerts_active is the number raised at the LAST check (every 10 s), not the number of "raised" lines.  The four alerts are raised by one check
+# during part B; on a slow host (Raspberry Pi 4: part B takes more than 10 s) the next check has already cleared the two failure alerts by now, so the
+# gauge is compared with the log (lines raised minus lines cleared), not with a fixed 4.  A check that writes its lines between two reads is read again.
+alerts_in_log() { echo $(( $(count '\] alert: ') - $(count '\] alert cleared: ') )); }
+t=0
+while :; do
+    e1=$(alerts_in_log)
+    ctl stats > "$T/during.prom"
+    a1=$(getv 'karidns_alerts_active' "$T/during.prom")
+    e2=$(alerts_in_log)
+    { [ "$e1" = "$e2" ] && [ "${a1:-x}" = "$e2" ]; } && break
+    t=$((t + 1))
+    [ "$t" -ge 5 ] && break
+    sleep 1
+done
+[ "${a1:-x}" = "$e2" ] && ok "karidns_alerts_active is what the log says is raised ($a1: raised minus cleared lines)" || bad "karidns_alerts_active: $a1, the log says $e2"
 # the load ran for 12 s: the next check (about 10 s later) sees the value still above the limit and must write nothing
 sleep 12
 for a in "alert: qps-above on server" "alert: qps-above on zone a.example.test"; do

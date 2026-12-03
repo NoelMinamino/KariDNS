@@ -36,10 +36,10 @@ ROOT="$(cd "$DIR/.." && pwd)"
 # of `make coverage` has them too), never into the release binary (-DKARIDNS_TEST_EVICT)
 has_hook() { [ -x "$1" ] && grep -q 'KARIDNS_TEST_XFR_RESTORE_HOLD_MS' "$1" 2>/dev/null; }
 for b in karicheck dag karictl; do
-    [ -x "$ROOT/$b" ] || make -C "$ROOT" "$b"
+    [ -x "$ROOT/$b" ] || kari_make -C "$ROOT" "$b"
 done
 if has_hook "$ROOT/karidns"; then KARIDNS="$ROOT/karidns"; else
-    [ -x "$ROOT/karidns-evict" ] || make -C "$ROOT" karidns-evict
+    [ -x "$ROOT/karidns-evict" ] || kari_make -C "$ROOT" karidns-evict
     KARIDNS="$ROOT/karidns-evict"
 fi
 has_hook "$KARIDNS" || { echo "SKIP: $KARIDNS has no test knobs (make evict)"; exit 0; }
@@ -218,7 +218,7 @@ stop_secondary() { _ss=$SPID; [ -n "$SPID" ] && kari_kill_tree "$SPID"; SPID="";
 
 q() { # name type [dag options]
     _n=$1; _t=$2; shift 2
-    "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=1 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
+    kari_dag_retry "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=1 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
 }
 serial_of() { q "$1" SOA; awk -v z="$1." '$4 == "SOA" && $1 == z { print $7 }' "$W/q.txt"; }
 wait_serial() { # zone serial seconds

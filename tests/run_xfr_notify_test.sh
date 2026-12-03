@@ -23,7 +23,7 @@ ROOT="$DIR/.."
 KARIDNS="${KARIDNS:-$ROOT/karidns}"
 KARICTL="${KARICTL:-$ROOT/karictl}"
 DAG="${DAG:-$ROOT/dag}"
-[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || make -C "$ROOT" karidns karictl dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || kari_make -C "$ROOT" karidns karictl dag >/dev/null || exit 1
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl not found"; exit 0; }
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-xfrnotify.XXXXXX")"

@@ -6,7 +6,7 @@
  *      its payload_len octets inside the datagram, a reply frame holds at least one octet, the offsets only grow and stay aligned, and a result
  *      other than a frame leaves the offset at the end (the loop ends);
  *   2. udp_ipc_pack() of frames whose lengths and limit come from the input groups them in order, every frame once, no group over the limit but a
- *      frame alone; each group gathered into one datagram parses back into exactly its frames, header and payload unchanged, with zero padding.
+ *      frame alone; each group gathered into one datagram parses back into exactly its frames, header (sent_ms too) and payload unchanged, with zero padding.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -74,6 +74,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     memset(&h, 0, sizeof(h));
     h.sock_fd_idx = i;
     h.payload_len = (uint16_t)pl;
+    h.sent_ms = (uint32_t)data[size - 1] << 24 | (uint32_t)i;  /* (0.7 reply admission: the worker's send time, carried unchanged in the header) */
     memcpy(fb[i], &h, sizeof(h));
     for (size_t k = 0; k < pl; k++) fb[i][sizeof(udp_ipc_t) + k] = (uint8_t)(i * 31 + k);
     fr[i].iov_base = fb[i];

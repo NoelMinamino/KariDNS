@@ -7,6 +7,8 @@
 # Output (one line): "sent=S received=R answered=A unanswered=U resent=X sendfail=F secs=T"
 #   sent = every datagram the kernel took (the resends included; sendfail = the ones it refused); received = every datagram that came back (a late answer of a resent query too);
 #   answered = the queries that got at least one answer; unanswered = N - answered.  sent - received is what the server and the kernel lost.
+#   foreign = datagrams from a port other than PORT, counted apart and never as received: the socket is unconnected on an ephemeral port that another
+#   test of a parallel suite may have used a moment ago, whose server's late reply then lands here (CI flake row 98, the same client class).
 use strict;
 use warnings;
 use Socket;
@@ -34,14 +36,15 @@ sub pkt {
 }
 
 my %pending;                                   # id => time of the last send
-my ($sent, $received, $answered, $resent, $sendfail) = (0, 0, 0, 0, 0);
+my ($sent, $received, $answered, $resent, $sendfail, $foreign) = (0, 0, 0, 0, 0, 0);
 # xsend: a datagram counts as sent only when the kernel took it (a refused one, ENOBUFS, is counted apart: it was never on the wire)
 sub xsend { my ($p) = @_; if (defined(send($s, $p, 0, $dest))) { $sent++; return 1; } $sendfail++; return 0; }
 my %seen;
 my $buf;
 sub drain {
     my $got = 0;
-    while (defined(recv($s, $buf, 4096, 0))) {
+    while (defined(my $from = recv($s, $buf, 4096, 0))) {
+        if ((sockaddr_in($from))[0] != $port) { $foreign++; next; }
         next if length($buf) < 12;
         my ($id, $fl) = unpack("nn", $buf);
         next unless $fl & 0x8000;
@@ -90,5 +93,5 @@ while (1) {
 # the answers that are still on their way (a resent query is answered twice, the second one may be late) are counted too: the test adds up every datagram
 for (my $q0 = time; time - $q0 < 2; ) { $q0 = time if drain(); sleep(0.01); }
 my $secs = time - $t0;
-printf("sent=%d received=%d answered=%d unanswered=%d resent=%d sendfail=%d secs=%.2f\n", $sent, $received, $answered, $n - $answered, $resent, $sendfail, $secs);
+printf("sent=%d received=%d answered=%d unanswered=%d resent=%d sendfail=%d secs=%.2f foreign=%d\n", $sent, $received, $answered, $n - $answered, $resent, $sendfail, $secs, $foreign);
 exit(0);

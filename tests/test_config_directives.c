@@ -749,6 +749,37 @@ static void test_database_block(void) {
         free_server_config_fields(&cfg);
     }
     expect_reject("memory-limit unlimit", DBP "memory-limit unlimit; }; };");
+    /* 0.7.x: `auto` (the default formula, written) and `<N>%` of the RAM (1..100); the last memory-limit wins, whatever its form */
+    if (parse_ok(DBP "memory-limit auto; }; };", &cfg)) {
+        CHECK(cfg.database.memory_limit_auto && cfg.database.memory_limit == 0 && !cfg.database.memory_limit_unlimited && cfg.database.memory_limit_pct == 0);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(DBP "memory-limit AUTO; memory-limit 25%; }; };", &cfg)) {
+        CHECK(cfg.database.memory_limit_pct == 25 && !cfg.database.memory_limit_auto && cfg.database.memory_limit == 0);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(DBP "memory-limit 1%; memory-limit 100%; }; };", &cfg)) {
+        CHECK(cfg.database.memory_limit_pct == 100);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(DBP "memory-limit 40%; memory-limit 512m; }; };", &cfg)) {
+        CHECK(cfg.database.memory_limit == 512ull << 20 && cfg.database.memory_limit_pct == 0);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(DBP "memory-limit 40%; memory-limit unlimited; }; };", &cfg)) {
+        CHECK(cfg.database.memory_limit_unlimited && cfg.database.memory_limit_pct == 0);
+        free_server_config_fields(&cfg);
+    }
+    expect_reject("memory-limit 0%", DBP "memory-limit 0%; }; };");
+    expect_reject("memory-limit 101%", DBP "memory-limit 101%; }; };");
+    expect_reject("memory-limit 1000%", DBP "memory-limit 1000%; }; };");
+    expect_reject("memory-limit %", DBP "memory-limit %; }; };");
+    expect_reject("memory-limit 25%%", DBP "memory-limit 25%%; }; };");
+    expect_reject("memory-limit 2.5%", DBP "memory-limit 2.5%; }; };");
+    expect_reject("memory-limit -5%", DBP "memory-limit -5%; }; };");
+    expect_reject("memory-limit 25 %", DBP "memory-limit 25 %; }; };");
+    expect_reject("memory-limit autox", DBP "memory-limit autox; }; };");
+    expect_reject("memory-limit auto (no ;)", DBP "memory-limit auto }; };");
     expect_reject("transfer-fetch-timeout 99", DBP "transfer-fetch-timeout 99; }; };");
     expect_reject("transfer-fetch-timeout 600001", DBP "transfer-fetch-timeout 600001; }; };");
     expect_reject("transfer-fetch-timeout abc", DBP "transfer-fetch-timeout abc; }; };");

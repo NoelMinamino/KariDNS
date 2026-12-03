@@ -1,13 +1,14 @@
 #!/bin/sh
 set -e
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$DIR/.."
 KARICHECK="$ROOT/karicheck"
 
 [ -x "$ROOT/karicheck" ] || {
     echo "[*] Building karicheck..."
-    [ -x "$ROOT/karicheck" ] || make -C "$ROOT" karicheck
+    [ -x "$ROOT/karicheck" ] || kari_make -C "$ROOT" karicheck
 }
 
 BAD_LABEL_ZONE="$DIR/zones/bad_label_len.zone"
