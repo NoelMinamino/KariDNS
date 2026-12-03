@@ -3485,6 +3485,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               const bool nf = w->park && !w->woken && !nf_off;      /* (0.7: the first lookup of a query never waits for a page of the store's tables; a query that comes back has waited, and reads them) */
               if (nf) (void)store_reader_nofault(true);
               route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((req_buf[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+              zone_entry_prefetch(route.entry);   /* (0.7 form A: its lines are fetched while the request is parsed; 1-1.5 % of a worker at 20000 zones) */
               if (nf) (void)store_reader_nofault(false);
             }
             if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: the name's zone is not known without the disk: a store thread walks it (udp_park_cold()) */
@@ -4630,8 +4631,8 @@ process_tcp_client: ;
             }
           }
           bool is_synthetic_zone = (zcfg && zcfg->type &&
-                                    (strcasecmp(zcfg->type, "program") == 0 ||
-                                     strcasecmp(zcfg->type, "forward") == 0));
+                                    (dns_ascii_case_eq(zcfg->type, "program") ||
+                                     dns_ascii_case_eq(zcfg->type, "forward")));
 
           /* zone-tcp-*: zcfg は QNAME がゾーン頂点と一致したときだけ見つかるので
            * (AXFR/IXFR 用)、それ以外は QNAME を含む最も近いゾーンを引き直す。
@@ -4889,6 +4890,7 @@ process_tcp_client: ;
               const bool nf = park_on && ctx_tcp->park_deadline_ms == 0 && !nf_off;      /* (0.7: as udp_one(): the first lookup never waits for a page of the store's tables) */
               if (nf) (void)store_reader_nofault(true);
               route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((msg[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+              zone_entry_prefetch(route.entry);   /* (0.7 form A: its lines are fetched while the request is parsed; 1-1.5 % of a worker at 20000 zones) */
               if (nf) (void)store_reader_nofault(false);
             }
             if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: as udp_park_cold(): the connection is parked by the name and a store thread walks it */
@@ -5422,8 +5424,8 @@ STATIC_TEST int reload_readers_wait_ms(const server_config_t *cfg) {
     for (const zone_config_t *z = v->zones; z; z = z->next) {
       if (!z->type) continue;
       uint32_t t = 0;
-      if (strcasecmp(z->type, "program") == 0) t = zext(z)->program_timeout_ms > 0 ? zext(z)->program_timeout_ms : 2000;        /* (dns_plugin_sup.c) */
-      else if (strcasecmp(z->type, "forward") == 0) t = zext(z)->forward_timeout_ms > 0 ? zext(z)->forward_timeout_ms : 2000;  /* (dispatch_forward_zone()) */
+      if (dns_ascii_case_eq(z->type, "program")) t = zext(z)->program_timeout_ms > 0 ? zext(z)->program_timeout_ms : 2000;        /* (dns_plugin_sup.c) */
+      else if (dns_ascii_case_eq(z->type, "forward")) t = zext(z)->forward_timeout_ms > 0 ? zext(z)->forward_timeout_ms : 2000;  /* (dispatch_forward_zone()) */
       if (t > longest) longest = t;
     }
   uint64_t ms = (uint64_t)longest + RELOAD_WAIT_MARGIN_MS;

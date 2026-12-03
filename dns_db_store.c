@@ -1522,7 +1522,7 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
     zdir_elem_t *el = dir_attach_get(cand[i]);
     if (!el) el = stg_get(cand[i]);                            /* (a zone that a worker attached and a store thread has not registered yet) */
     if (el) {
-      if (el->sview == (uint16_t)sid && el->klen == len && strncasecmp(el->name, fname, len) == 0) {
+      if (el->sview == (uint16_t)sid && el->klen == len && dns_ascii_ncase_eq(el->name, fname, len)) {
         /* an element of the attach table whose entry is not there (yet, or any more): the zone is known and its data is not in memory.  The answer is that, not "no such zone": the worker parks the
          * query for it (a lookup that skipped the element sent a query or a NOTIFY in that window to REFUSED / no zone, and nothing waited) */
         out->el = el;
@@ -2629,7 +2629,7 @@ static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx
   const uint16_t sview = (uint16_t)pel->sview;
   store_zone_t sz;
   if (store_zone_get(st, pel->zid, &sz) != 0 || sz.state != STORE_STATE_STORED || (sz.flags & STORE_F_NONSTORE) || sz.view != sview || (size_t)sz.klen + 1 != strlen(pel->name) ||
-      strncasecmp(sz.name, pel->name, sz.klen) != 0)
+      !dns_ascii_ncase_eq(sz.name, pel->name, sz.klen))
     return false;
   bool resident = store_image_resident(st, &sz);
   if (atomic_load_explicit(&db_store_test_resident, memory_order_relaxed)) resident = true;

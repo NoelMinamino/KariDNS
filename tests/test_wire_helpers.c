@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <limits.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -512,6 +513,43 @@ static void test_split_path(void) {
     memset(huge, 'a', sizeof(huge) - 1);
     huge[sizeof(huge) - 1] = '\0';
     CHECK(!split_path_for_openat(huge, dir, sizeof(dir), base, sizeof(base)));                              /* >= PATH_MAX   */
+}
+
+/* 0.7 form A: dns_ascii_ncase_eq() / dns_ascii_case_eq() are strncasecmp() / strcasecmp() == 0 of the C locale: every pair of octets (A-Z fold,
+ * every other octet, 0x80-0xFF included, as it is: RFC 4343 section 3), and random strings with an early NUL and every length bound */
+static void test_ascii_case_eq(void) {
+    printf("[TEST] dns_ascii_ncase_eq / dns_ascii_case_eq against strncasecmp / strcasecmp (C locale)...\n");
+    long bad = 0;
+    for (int x = 0; x < 256; x++) {
+        for (int y = 0; y < 256; y++) {
+            char a[3] = { (char)x, 'q', 0 }, b[3] = { (char)y, 'Q', 0 };
+            for (size_t n = 0; n <= 3; n++)
+                if (dns_ascii_ncase_eq(a, b, n) != (strncasecmp(a, b, n) == 0)) bad++;
+            if (dns_ascii_case_eq(a, b) != (strcasecmp(a, b) == 0)) bad++;
+        }
+    }
+    uint32_t r = 2463534242u;
+    for (int it = 0; it < 200000; it++) {
+        char a[12], b[12];
+        for (int k = 0; k < 11; k++) {
+            r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+            const unsigned v = r & 0xff;
+            const char pool[] = "aAzZ09.-\\_";
+            a[k] = (r >> 8) & 3 ? pool[v % 10] : (char)v;
+        }
+        a[11] = 0;
+        memcpy(b, a, sizeof(b));
+        for (int k = 0; k < 11; k++) {
+            r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+            if ((r & 7) == 0) b[k] = (char)(r >> 8);                                   /* another octet */
+            else if ((r & 7) == 1 && ((b[k] >= 'a' && b[k] <= 'z') || (b[k] >= 'A' && b[k] <= 'Z'))) b[k] ^= 0x20;   /* the other case */
+        }
+        for (size_t n = 0; n <= 12; n++)
+            if (dns_ascii_ncase_eq(a, b, n) != (strncasecmp(a, b, n) == 0)) bad++;
+        if (dns_ascii_case_eq(a, b) != (strcasecmp(a, b) == 0)) bad++;
+    }
+    CHECK(bad == 0);
+    printf("  -> %ld differences.\n", bad);
 }
 
 static void test_domain_names_match_ci(void) {
@@ -3585,6 +3623,7 @@ int main(void) {
     test_strchr_unescaped();
     test_split_path();
     test_domain_names_match_ci();
+    test_ascii_case_eq();
     test_parse_query_question_fast();
     test_packet_has_tsig();
     test_skip_wire_name();

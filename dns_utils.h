@@ -131,6 +131,26 @@ static inline size_t dns_name_len_no_root(const char *name, size_t len) {
     return len;
 }
 
+/* strncasecmp(a, b, n) == 0 and strcasecmp(a, b) == 0 of the C locale, without the locale (libc strncasecmp_l() looks the locale's table up
+ * on every call: with __runes_for_locale() it was 6 % of a worker's time in the zone lookup; 0.7 form A profile).  Only A-Z fold to a-z: DNS
+ * names compare case-insensitively for ASCII letters only, every other octet as it is (RFC 4343 §3). */
+static inline bool dns_ascii_ncase_eq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca != cb) {
+            if (ca >= 'A' && ca <= 'Z') ca |= 0x20;
+            if (cb >= 'A' && cb <= 'Z') cb |= 0x20;
+            if (ca != cb) return false;
+        } else if (ca == '\0') {
+            return true;
+        }
+    }
+    return true;
+}
+static inline bool dns_ascii_case_eq(const char *a, const char *b) {
+    return dns_ascii_ncase_eq(a, b, (size_t)-1);
+}
+
 /* 2 つの名前 (正規形) が DNS 名として同じか。末尾ドットの有無は問わない。
  * 正規形では英字が必ずそのまま書かれるので、大文字小文字を無視した文字列比較が
  * RFC 4343 §2 の比較と一致する。 */

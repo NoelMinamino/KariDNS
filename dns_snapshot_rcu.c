@@ -134,6 +134,14 @@ static inline uint32_t zdir_name_hash(const char *name) {
 }
 
 static void zone_entry_unref(zone_db_entry_t *e);
+static unsigned zref_labels(const char *name, size_t len);
+
+/* the table's depth (zdir_tab.dmax) covers e: raised before e is put in a slot, so a reader that loads the slot and then reads dmax
+ * sees the new depth; a reader that read dmax first and so does not probe the deeper suffix is one that ran before the insertion */
+static void zdir_tab_cover(zdir_tab_t *t, const zdir_elem_t *e) {
+  const unsigned d = zref_labels(e->name, e->klen);
+  if (d > atomic_load_explicit(&t->dmax, memory_order_relaxed)) atomic_store_explicit(&t->dmax, d, memory_order_release);
+}
 
 /* a removed slot: readers walk over it; a real element is never at this address */
 static zdir_elem_t zdir_tomb_obj;
@@ -158,7 +166,7 @@ static zdir_elem_t *zdir_tab_find(const zdir_tab_t *t, uint32_t hash, const char
   for (;;) {
     zdir_elem_t *s = atomic_load_explicit(&t->slot[i], memory_order_acquire);
     if (!s) return NULL;
-    if (s != ZDIR_TOMB && s->hash == hash && s->klen == klen && strncasecmp(s->name, key, klen) == 0) return s;
+    if (s != ZDIR_TOMB && s->hash == hash && s->klen == klen && dns_ascii_ncase_eq(s->name, key, klen)) return s;
     i = (i + 1) & t->mask;
   }
 }
@@ -336,6 +344,7 @@ static bool zdir_reserve(zdir_t *d, size_t extra) {
     burst_yield(&by);
     size_t j = e->hash & nt->mask;
     while (atomic_load_explicit(&nt->slot[j], memory_order_relaxed)) j = (j + 1) & nt->mask;
+    zdir_tab_cover(nt, e);
     atomic_store_explicit(&nt->slot[j], e, memory_order_relaxed);
     n++;
   }
@@ -366,7 +375,8 @@ static zdir_elem_t *zdir_insert(zdir_t *d, zdir_elem_t *e) {
       if (tomb == (size_t)-1) tomb = i;
     } else if (s == e) {
       return NULL;
-    } else if (s->hash == e->hash && s->klen == e->klen && strncasecmp(s->name, e->name, e->klen) == 0) {
+    } else if (s->hash == e->hash && s->klen == e->klen && dns_ascii_ncase_eq(s->name, e->name, e->klen)) {
+      zdir_tab_cover(t, e);
       atomic_store_explicit(&t->slot[i], e, memory_order_release);
       zdir_count_flags(d, s, -1);
       zdir_count_flags(d, e, 1);
@@ -379,6 +389,7 @@ static zdir_elem_t *zdir_insert(zdir_t *d, zdir_elem_t *e) {
   } else {
     d->used++;
   }
+  zdir_tab_cover(t, e);
   atomic_store_explicit(&t->slot[i], e, memory_order_release);
   zdir_count_flags(d, e, 1);
   return NULL;
@@ -579,7 +590,7 @@ static zdir_elem_t *zdir_ivdb_find(const view_snapshot_t *view, uint32_t hash, c
   for (;;) {
     const zdir_ivdb_t *l = &view->ivdb[i];
     if (!l->name) return NULL;
-    if (l->hash == hash && l->klen == klen && strncasecmp(l->name, key, klen) == 0) {
+    if (l->hash == hash && l->klen == klen && dns_ascii_ncase_eq(l->name, key, klen)) {
       const zdir_tab_t *st = zdir_tab_of(l->src);
       return st ? zdir_tab_find(st, hash, key, klen) : NULL;
     }
@@ -600,7 +611,7 @@ bool view_ivdb_add(view_snapshot_t *view, const char *name, const view_snapshot_
   uint32_t h = calc_fnv1a_strn(copy, klen);
   size_t i = h & (view->ivdb_cap - 1);
   while (view->ivdb[i].name) {
-    if (view->ivdb[i].hash == h && view->ivdb[i].klen == klen && strncasecmp(view->ivdb[i].name, copy, klen) == 0) {     /* (a name written twice: the first stays) */
+    if (view->ivdb[i].hash == h && view->ivdb[i].klen == klen && dns_ascii_ncase_eq(view->ivdb[i].name, copy, klen)) {     /* (a name written twice: the first stays) */
       free(copy);
       return true;
     }
@@ -637,7 +648,7 @@ static const char *zdir_ivdb_owner(const view_snapshot_t *view, const char *name
   for (;;) {
     const zdir_ivdb_t *l = &view->ivdb[i];
     if (!l->name) return NULL;
-    if (l->hash == h && l->klen == klen && strncasecmp(l->name, name, klen) == 0) return l->src->name;
+    if (l->hash == h && l->klen == klen && dns_ascii_ncase_eq(l->name, name, klen)) return l->src->name;
     i = (i + 1) & (view->ivdb_cap - 1);
   }
 }
@@ -651,7 +662,7 @@ const char *zdir_holder_view(const view_snapshot_t *view, const zdir_elem_t *el)
   for (;;) {
     const zdir_ivdb_t *l = &view->ivdb[i];
     if (!l->name) return view->name;
-    if (l->hash == el->hash && l->klen == el->klen && strncasecmp(l->name, el->name, el->klen) == 0) return l->src->name ? l->src->name : view->name;
+    if (l->hash == el->hash && l->klen == el->klen && dns_ascii_ncase_eq(l->name, el->name, el->klen)) return l->src->name ? l->src->name : view->name;
     i = (i + 1) & (view->ivdb_cap - 1);
   }
 }
@@ -814,7 +825,7 @@ static const view_snapshot_t *zdir_ivdb_src(const view_snapshot_t *view, uint32_
   for (;;) {
     const zdir_ivdb_t *l = &view->ivdb[i];
     if (!l->name) return NULL;
-    if (l->hash == hash && l->klen == klen && strncasecmp(l->name, key, klen) == 0) return l->src;
+    if (l->hash == hash && l->klen == klen && dns_ascii_ncase_eq(l->name, key, klen)) return l->src;
     i = (i + 1) & (view->ivdb_cap - 1);
   }
 }
@@ -865,7 +876,10 @@ static bool zref_probe_sid(int sid, zref_walk_t *w, const char *qname, const cha
   if (!w->fold_done && remaining > 0) {                                                     /* (the folded name is made once, on the first suffix that has to ask the store) */
     size_t n = zone_key_len(qname);
     if (n > sizeof(w->fn) - 1) n = sizeof(w->fn) - 1;
-    for (size_t i = 0; i < n; i++) w->fn[i] = (char)tolower((unsigned char)qname[i]);
+    for (size_t i = 0; i < n; i++) {                                                        /* (ASCII folding, as the store keeps the names: no locale lookup per octet) */
+      const unsigned char c = (unsigned char)qname[i];
+      w->fn[i] = (char)(c >= 'A' && c <= 'Z' ? c | 0x20 : c);
+    }
     w->fn[n] = 0;
     w->fn_len = n;
     w->fold_done = true;
@@ -890,14 +904,19 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
   const dbdir_ops_t *ops = dbdir();
   const bool iv = view->ivdb_n != 0;
   if (!t && !iv && !ops) return false;
-  zref_walk_t w = { .ops = ops, .fold_done = false };
+  zref_walk_t w;                 /* (not zero-filled: fn[] is 1 KiB and is read only up to fn_len after fold_done; the memset was 2 % of a worker, 0.7 form A profile) */
+  w.ops = ops;
+  w.fn_len = 0;
+  w.fold_done = false;
   size_t q_len = zone_key_len(qname);
-  unsigned labels = ops ? zref_labels(qname, q_len) : 0;
+  unsigned labels = zref_labels(qname, q_len);
+  const unsigned tdmax = t ? atomic_load_explicit(&t->dmax, memory_order_acquire) : 0;
   const char *cursor = qname;
   size_t remaining = q_len;
   while (remaining > 0) {
-    uint32_t h = calc_fnv1a_strn(cursor, remaining);
-    zdir_elem_t *hit = t ? zdir_tab_find(t, h, cursor, remaining) : NULL;
+    const bool heap = t && labels <= tdmax;                  /* (0.7: a suffix deeper than every name of the table is not probed: zdir_tab.dmax) */
+    const uint32_t h = heap || iv ? calc_fnv1a_strn(cursor, remaining) : 0;
+    zdir_elem_t *hit = heap ? zdir_tab_find(t, h, cursor, remaining) : NULL;
     if (hit) {
       zref_from_elem(out, hit, view->name);
       return true;
@@ -952,7 +971,10 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
 bool zref_store_walk(int sid, const char *qname, zref_t *out) {
   const dbdir_ops_t *ops = dbdir();
   if (!ops || sid < 0 || !qname) return false;
-  zref_walk_t w = { .ops = ops, .fold_done = false };
+  zref_walk_t w;                 /* (not zero-filled: fn[] is 1 KiB and is read only up to fn_len after fold_done; the memset was 2 % of a worker, 0.7 form A profile) */
+  w.ops = ops;
+  w.fn_len = 0;
+  w.fold_done = false;
   const size_t q_len = zone_key_len(qname);
   unsigned labels = zref_labels(qname, q_len);
   const char *cursor = qname;
@@ -983,7 +1005,10 @@ bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *ou
     zref_from_elem(out, hit, view->name);
     return true;
   }
-  zref_walk_t w = { .ops = ops, .fold_done = false };
+  zref_walk_t w;                 /* (not zero-filled: fn[] is 1 KiB and is read only up to fn_len after fold_done; the memset was 2 % of a worker, 0.7 form A profile) */
+  w.ops = ops;
+  w.fn_len = 0;
+  w.fold_done = false;
   const view_snapshot_t *src = view->ivdb_n ? zdir_ivdb_src(view, h, domain, klen) : NULL;       /* (an in-view name hides a zone of the view's own database: D-PRIO) */
   if (src) {
     const zdir_tab_t *st = zdir_tab_of(src);
