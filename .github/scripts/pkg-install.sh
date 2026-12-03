@@ -122,7 +122,8 @@ export REPO_AUTOUPDATE=NO
 for try in 1 2 3; do
     t0=$(date +%s)
     if pkg install -y "$@"; then
-        log "installed $* in $(( $(date +%s) - t0 )) s (repositories: $path)"
+        log "pkg install took $(( $(date +%s) - t0 )) s"
+        log "installed $* (repositories: $path)"
         exit 0
     fi
     log "pkg install $* failed (try $try of 3)"
