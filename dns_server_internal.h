@@ -1649,6 +1649,7 @@ uint64_t dbreg_evictions(void);                                  /* zones evicte
 uint64_t dbreg_evict_inflight(void);                              /* bytes of evicted zones whose entries are not freed yet (in the retired total) */
 #if defined(KARIDNS_TEST_EVICT) || defined(KARIDNS_UNIT_TEST)
 bool dbreg_test_evict(const char *view, const char *name);        /* TEST ONLY, see dns_snapshot_rcu.c */
+const char *dbreg_test_evict_why(const char *view, const char *name);   /* NULL: evicted; else the reason (karictl evict) */
 #endif
 /* D1a milestone 2: the fetch of a zone whose element is in the directory without its data.  dbreg_fetch_begin(): ABSENT -> LOADING under the
  * registry lock (DBREG_FETCH_STARTED: the caller asks the loader), or why not: the zone is in memory, a fetch is on its way, it is not in the

@@ -79,7 +79,7 @@ EOF
 echo "=== Starting KariDNS Server on port $PORT1 ==="
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT1" || true
 
 # Non-responding port (PORT2 is not listening)
 echo "=== Testing Multi-Server Query with One Non-Responding Server ==="
