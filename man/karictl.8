@@ -857,21 +857,26 @@ the limit cannot hold the zones of the reads in flight). With no limit in force
 (\fBmemory\-limit unlimited\fR, or none written without the zone store): \fB| no
 memory\-limit | recommended=R | status=ok\fR; with the default from the RAM
 (0.7, no \fBmemory\-limit\fR written and the zone store) \fBmemory\-limit=L
-(default)\fR. The same figures are in syslog at every start and reload
-(docs/karidns.md, "Memory limit"). These lines come after the \fBzone
-directory:\fR line; the lines before keep their form. Then, the totals since the
-server started, and the last protocol error of the loader link. With a zone name
-(and optionally a view): that zone's view, database id, SOA serial, status
-(\fBapplied\fR, \fBrejected\fR or \fBshadowed\fR) and the last error, then, for
-a \fBSLAVE\fR or \fBCONSUMER\fR zone (B7b), its type, masters and TSIG key and
-the last successful transfer with the serial (with the zone store, 0.7, \fBa
-copy is kept in the zone store; a restart restores it\fR, without it \fBkept in
-memory only; a restart transfers it again\fR; \fBsettings from the primary: in
-force\fR when the primary sent settings, B8t-2) and (0.7) the lines
-\fBStore:\fR, \fBLast\-refresh:\fR and \fBExpired:\fR of \fBzonestatus\fR,
-indented, then (B7a) the settings it runs with: where they come from
-(\fBprofile 'name'\fR with the zone's own metadata overriding it, \fBthe zone's
-own metadata\fR, or \fBnone\fR), its \fBallow\-transfer\fR and
+(default)\fR. With the zone store in \fBmap\fR mode and the RAM known (0.7.x,
+audit L18) the line ends with \fB| ram: store_pages=X need=X of RAM fit_zones=N
+(P%) status=ok|short\fR: the store's pages that queries for every zone read,
+what they need with the system, the loader and the Backend's heap, the zones
+whose pages the RAM holds when the queries are spread over the store, and
+\fBshort\fR when the need is above the RAM. The same figures are in syslog at
+every start and reload (docs/karidns.md, "Memory limit"). These lines come after
+the \fBzone directory:\fR line; the lines before keep their form. Then, the
+totals since the server started, and the last protocol error of the loader
+link. With a zone name (and optionally a view): that zone's view, database id,
+SOA serial, status (\fBapplied\fR, \fBrejected\fR or \fBshadowed\fR) and the
+last error, then, for a \fBSLAVE\fR or \fBCONSUMER\fR zone (B7b), its type,
+masters and TSIG key and the last successful transfer with the serial (with the
+zone store, 0.7, \fBa copy is kept in the zone store; a restart restores it\fR,
+without it \fBkept in memory only; a restart transfers it again\fR; \fBsettings
+from the primary: in force\fR when the primary sent settings, B8t-2) and (0.7)
+the lines \fBStore:\fR, \fBLast\-refresh:\fR and \fBExpired:\fR of
+\fBzonestatus\fR, indented, then (B7a) the settings it runs with: where they
+come from (\fBprofile 'name'\fR with the zone's own metadata overriding it,
+\fBthe zone's own metadata\fR, or \fBnone\fR), its \fBallow\-transfer\fR and
 \fBallow\-update\fR entries with their match mode, the entries
 \fBacl\-ceiling\fR cuts away (\fBlies outside acl\-ceiling\fR, \fBis narrowed by
 acl\-ceiling\fR, or \fBno acl\-ceiling is configured: these ACLs refuse
@@ -1839,6 +1844,21 @@ the Backend and the loader under it
 \fBstore.memory.level\fR
 \fBok\fR, \fBnotice\fR, \fBwarning\fR or \fBerror\fR: what the server says in
 syslog about \fBmemory\-limit\fR
+.TP 8
+\fBstore.memory.tables_charged_bytes\fR
+0.7.x: the share of the store's tables the estimate charges to
+\fBmemory\-limit\fR (their private pages, at most
+\fBstore.tables.private_max\fR)
+.TP 8
+\fBstore.memory.store_pages_bytes\fR, \fB.ram_bytes\fR, \fB.ram_need_bytes\fR, \fB.ram_need_all_bytes\fR, \fB.ram_fit_zones\fR, \fB.ram_short\fR
+0.7.x (audit L18), \fBmap\fR mode with the RAM known (0 otherwise): the store's
+pages that queries for every zone read (the tables and every image with its
+record header), the RAM (\fBhw.physmem\fR), what queries for every zone need
+(the system, the loader, the Backend's heap at the limit and those pages) and
+the same with every zone in memory, the zones whose pages the RAM holds when the
+queries are spread over the store (about a page each), and 1 when the need is
+above the RAM (the server then says so at WARNING; see "The RAM for the store's
+pages" in \fBkaridns(8)\fR)
 .TP 8
 \fBstore.recon.available\fR
 1 when the figures below are there (the Backend has a loader that speaks the

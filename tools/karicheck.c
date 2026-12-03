@@ -2085,10 +2085,14 @@ KARIDNS_TOOL_FN void kc_db_memory(const server_config_t *cfg, const kc_msum_t *m
     if (kc_db_uses_store(cfg)) in.store_mode = db->store_mode == 1 ? MA_STORE_MAP : db->store_mode == 2 ? MA_STORE_COPY : kc_db_store_on_zfs(cfg) ? MA_STORE_COPY : MA_STORE_MAP;      /* (0.7 D6: the store is the directory; the loader keeps no table) */
     ma_est_t e;
     ma_estimate(&in, &e);
-    char t[900];
+    char t[1400];
     ma_text_estimate(t, sizeof(t), &e);
     dns_diag(DIAG_INFO, DC_DB_MEMORY_ESTIMATE, NULL, 0, "%s\n", t);
     kc_db_zfs_memory(cfg, &e);
+    if (ma_text_ram(t, sizeof(t), &e) > 0) {             /* audit L18: the store's pages that the queries read do not fit in the RAM of this host */
+        dns_diag(DIAG_WARNING, DC_DB_MEMORY_RAM_SMALL, NULL, 0, "%s\n", t);
+        (*total_warn)++;
+    }
     if (ma_text_advice(t, sizeof(t), &e) == 0) return;
     if (e.level == MA_LEVEL_ERROR) {
         dns_diag(DIAG_ERROR, DC_DB_MEMORY_LIMIT_TINY, NULL, 0, "%s\n", t);
