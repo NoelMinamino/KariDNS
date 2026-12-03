@@ -6233,15 +6233,26 @@ void dbreg_test_pin(const char *view, const char *name, bool pin) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
 
-bool dbreg_test_evict(const char *view, const char *name) {
-    bool ok = false;
+/* NULL: the zone was taken out of memory.  Otherwise the reason, for karictl evict: "no such zone in memory" is a zone that is unknown or has no data in memory
+ * already; the others say what holds it (dbreg_evict_locked() and store_detach_x_locked() return 0 for all of them and for the ones that are not listed: "busy"). */
+const char *dbreg_test_evict_why(const char *view, const char *name) {
+    const char *why = NULL;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
-    if (z && dbreg_evict_locked(rv, z)) ok = true;
+    zone_db_entry_t *e = z ? zdir_entry(z) : NULL;
+    if (!z || !e || atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_RESIDENT) why = "no such zone in memory";
+    else if (!dbreg_evict_locked(rv, z)) {
+        if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) why = "evict refused: a zone transfer holds the zone";
+        else if ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) why = "evict refused: the zone is pinned (a dynamic UPDATE changed it, or the signer waits)";
+        else if (nrn_pending_locked(rv->name, z->name)) why = "evict refused: a NOTIFY for the zone is queued";
+        else if (atomic_load_explicit(&e->snapshot_refs, memory_order_acquire) != 1) why = "evict refused: a reader or another view still holds the zone";
+        else why = "evict refused: the zone is busy (not a primary database zone, or its writer lock is held)";
+    }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
-    return ok;
+    return why;
 }
+bool dbreg_test_evict(const char *view, const char *name) { return dbreg_test_evict_why(view, name) == NULL; }
 #endif
 
 int dbreg_delete(const char *view, const char *name, int64_t source_id) {

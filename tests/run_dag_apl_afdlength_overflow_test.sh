@@ -62,7 +62,7 @@ log_ok "build"
 echo "Step 2: Start mock DNS server"
 perl tests/mock_dns_server.pl --port "$PORT" --host 127.0.0.1 > "$MOCK_LOG" 2>&1 &
 MOCK_PID=$!
-sleep 1
+kari_wait_port "$PORT" || true
 if ! kill -0 "$MOCK_PID" 2>/dev/null; then
     log_fail "mock DNS server failed to start (see $MOCK_LOG)"
     exit 1

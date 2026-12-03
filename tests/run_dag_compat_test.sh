@@ -48,7 +48,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-sleep 1
+kari_wait_port "$PORT" || true
 
 FAILED=0
 run_check() {
