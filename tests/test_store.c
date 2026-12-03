@@ -4108,8 +4108,15 @@ static void test_stage(void) {
 }
 
 /* a store whose zones are all replaced again and again has one big open segment that is almost all dead: it is closed and cleaned (a segment of 8 MiB, 200 zones, 150 rounds) */
-static void test_compact_open_segment(void) {
-  printf("[cleaner: the open segment is the dead one]\n");
+/* late: the thread that makes the next segment's file ahead is held (the hook, site 2) until the writer has filled the first segment and made the second itself, as a loaded host or a
+ * slow disk can hold it: the segment numbers are then 3 with one free, deterministically (without the hook the thread is usually in time: 2) */
+static _Atomic int g_open_seg_release;
+static void open_seg_hold_hook(store_t *s, int site) {
+  (void)s;
+  for (int i = 0; site == 2 && i < 20000 && !atomic_load(&g_open_seg_release); i++) usleep(1000);
+}
+static void test_compact_open_segment(bool late) {
+  printf("[cleaner: the open segment is the dead one%s]\n", late ? ", the next segment made ahead too late" : "");
   tdir_t d;
   tdir_new(&d, "copen");
   store_opts_t o;
@@ -4121,11 +4128,25 @@ static void test_compact_open_segment(void) {
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (!s) { tdir_free(&d); return; }
   store_view_add(s, "default");
+  if (late) {
+    atomic_store(&g_open_seg_release, 0);
+    atomic_store(&store_test_ahead_hook, open_seg_hold_hook);
+  }
   for (int round = 1; round <= 60; round++)
     for (uint32_t i = 0; i < 200; i++) CHECK_EQ(put_i(s, 0, i, (uint64_t)round, NULL), 0);
   store_stats_t st;
   store_stats(s, &st);
-  CHECK(st.seg_count == 2 || st.seg_count == 1);
+  if (late) {
+    CHECK(st.seg_count == 3 && st.seg_free_numbers == 1);
+    atomic_store(&g_open_seg_release, 1);
+    atomic_store(&store_test_ahead_hook, NULL);
+  }
+  /* The segments in use: 1 or 2 (about 9 MB written into segments of 8 MiB).  Not seg_count: it is the highest segment number made, and the thread that makes the next segment's file
+   * ahead (seg_pre_make(), asked at half full) may still hold number 2 when the first segment is full; seg_place() then takes number 3 and leaves 2 free (flake row 120: seg_count
+   * 3, one free number, on a loaded host).  The number does not matter to the cleaner or the readers; what the test is about is the data in one or two segments. */
+  const uint32_t in_use = st.seg_count - st.seg_free_numbers;
+  if (st.seg_count > 2) printf("  (segment numbers %u, free numbers %u: the next segment was being made ahead when the first one was full)\n", st.seg_count, st.seg_free_numbers);
+  CHECK(st.seg_count <= 3 && (in_use == 2 || in_use == 1));
   uint64_t used0 = st.seg_used_bytes;
   CHECK(st.seg_used_bytes > 4u << 20);
   for (int k = 0; k < 4; k++) CHECK_EQ(store_compact(s, 0, true, NULL), 0);
@@ -10815,7 +10836,7 @@ int main(void) {
   if (WANT("cleanck")) { test_clean_checkpoint(); test_clean_then_growth(); }
   if (WANT("full")) test_disk_full();
   if (WANT("stage")) test_stage();
-  if (WANT("compact")) { test_compact(STORE_MODE_MAP); test_compact(STORE_MODE_COPY); test_compact_pinned(); test_compact_tick(); test_compact_open_segment(); test_nx_reclaim(); }
+  if (WANT("compact")) { test_compact(STORE_MODE_MAP); test_compact(STORE_MODE_COPY); test_compact_pinned(); test_compact_tick(); test_compact_open_segment(false); test_compact_open_segment(true); test_nx_reclaim(); }
   if (WANT("space")) { test_space(STORE_MODE_MAP); test_space(STORE_MODE_COPY); test_append_fault(); }
   if (WANT("xfrw")) test_xfr_writers();
   if (WANT("xfrbig")) test_xfr_big();

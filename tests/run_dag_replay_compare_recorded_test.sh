@@ -101,7 +101,7 @@ chmod 644 "$CONF1" "$ZONE1"
 echo "[+] Starting karidns on 127.0.0.1:$PORT1..."
 ./karidns -f -c "$CONF1" > "$LOG1" 2>&1 &
 PID1=$!
-sleep 1
+kari_wait_port "$PORT1" || true
 
 if ! kill -0 "$PID1" 2>/dev/null; then
     echo "FAIL: Server 1 failed to start. Log:"
