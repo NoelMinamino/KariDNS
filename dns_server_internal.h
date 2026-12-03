@@ -623,6 +623,7 @@ static inline zone_x_t *zone_x_need(zone_db_entry_t *e) {
  * attach has none, and its counter wraps at 2^32 answers -- the entry is a cache entry, its counters are "since it was attached", and are folded into the totals of the view when it leaves memory).
  * zone_ctr_get() is exact for an entry with an extension: bit 31 of the counter says how many crossings there were (odd or even), so a crossing whose carry is not added yet is seen. */
 static inline void zone_ctr_inc(zone_db_entry_t *e, int k) {
+  (void)e; (void)k; return;   /* EXPERIMENT ONLY: the upper bound of what the per-query counters cost (not to be merged) */
   const uint32_t v = atomic_fetch_add_explicit(&e->ctr[k], 1, memory_order_relaxed) + 1u;
   if (__builtin_expect((v & 0x7FFFFFFFu) == 0, 0)) {
     zone_x_t *x = zone_x(e);
@@ -664,7 +665,7 @@ static inline void zone_obs_read(const zone_db_entry_t *e, zone_obs_view_t *o) {
   o->last_notify_time = atomic_load_explicit(&x->obs.last_notify_time, memory_order_relaxed);
 }
 /* A counter of the extension's statistics for the zones that have an extension (a light attach does not count these): add n to the counter. */
-#define ZONE_OBS_ADD(e, field, n) do { zone_x_t *zx_ = zone_x(e); if (zx_) atomic_fetch_add_explicit(&zx_->obs.field, (n), memory_order_relaxed); } while (0)
+#define ZONE_OBS_ADD(e, field, n) do { (void)(e); (void)(n); } while (0)   /* EXPERIMENT ONLY (not to be merged) */
 
 /* the name of a view, interned: one copy for the process (view names are the configuration's, a few); never freed */
 const char *zone_view_name(const char *name);
