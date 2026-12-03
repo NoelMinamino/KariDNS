@@ -8393,10 +8393,15 @@ static void test_ahead_segments(int mode) {
   uint32_t k = 0;
   store_stats_t st;
   store_stats(s, &st);
-  /* 1. the first segment is made inside the mutex (nothing is made ahead of the first); each of the next ones is taken: the puts stop at the half of the open segment, where the thread is asked, until
-   * the file is there (a loaded host may make the thread late: it is waited for, not raced), then go on to the roll */
+  /* 1. the first segment of the empty store is made ahead too (the thread's round after the open: waited for, not raced); each of the next ones is taken: the puts stop at the half of the
+   * open segment, where the thread is asked, until the file is there (a loaded host may make the thread late: it is waited for, not raced), then go on to the roll */
+  CHECK(ah_wait_stat(s, &st, 30000, ah_p_ready));
+  CHECK_EQ(st.seg_count, 0);                                                          /* (made, not taken: no counter names it yet) */
   CHECK_EQ(put_i(s, 0, k % AH_ZONES, 1 + k / AH_ZONES, NULL), 0);
   k++;
+  store_stats(s, &st);
+  CHECK_EQ(st.segment_inline_creates, 0);                                             /* (the first image took the file made ahead) */
+  CHECK_EQ(st.segment_precreated, 1);
   for (int roll = 0; roll < 5; roll++) {
     store_stats(s, &st);
     const uint32_t seg0 = st.seg_count;
@@ -8418,8 +8423,8 @@ static void test_ahead_segments(int mode) {
   CHECK_EQ(st.seg_count, 6);
   CHECK_EQ(st.segment_precreated + st.segment_inline_creates, st.seg_count);          /* (every segment was made one way or the other) */
   CHECK_EQ((uint64_t)atomic_load(&g_ah_in3), st.segment_inline_creates);               /* (the hook inside the mutex saw each file made there) */
-  CHECK_EQ(st.segment_inline_creates, 1);                                             /* (the first segment: nothing is made ahead of the first) */
-  CHECK_EQ(st.segment_precreated, 5);
+  CHECK_EQ(st.segment_inline_creates, 0);                                             /* (the first segment too was made ahead) */
+  CHECK_EQ(st.segment_precreated, 6);
   CHECK_EQ(st.segment_precreate_errors, 0);
   /* 2. the thread is held in its file: the writers go on, the segment fills, the writer makes the file itself and leaves the number the thread has */
   atomic_store(&g_ah_held, 0);

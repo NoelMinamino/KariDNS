@@ -6524,6 +6524,7 @@ int store_bulk_begin(store_t *s) {
     }
   }
   (void)wr_unlock_ck(s);
+  if (r == 0 && s->fl_on) ahead_kick(&s->ah_seg, NULL);           /* (the first segment is made ahead now, outside the mutex, not by the first image of the fill: seg_pre_make()) */
   return r;
 }
 
@@ -10554,12 +10555,13 @@ static void seg_pre_drop(store_t *s);
 static void seg_pre_make(store_t *s, bool asked) {
   if (atomic_load_explicit(&s->pre_state, memory_order_relaxed) == PRE_STALE) seg_pre_drop(s);
   if (atomic_load_explicit(&s->pre_state, memory_order_relaxed) != PRE_NONE) return;
+  /* (the first segment of an empty store too: before, the first image of a fill made seg.1 inside the writer mutex, 11 to 38 ms on UFS beside a dd/sync loop, the other writers waiting) */
   uint32_t cur = (uint32_t)VG(s, V_CUR_SEG);
-  if (cur == 0 || (!asked && VG(s, V_SEG(cur, 0)) < s->seg_size / 2)) return;       /* (asked: the writer that crossed the half has not made its counters real yet; a timed round looks at them) */
+  if (!(cur == 0 && VG(s, V_NSEGS) == 0) && (cur == 0 || (!asked && VG(s, V_SEG(cur, 0)) < s->seg_size / 2))) return;   /* (asked: the writer that crossed the half has not made its counters real yet; a timed round looks at them) */
   uint32_t n = 0;
   wr_lock_raw(s);
   cur = (uint32_t)VG(s, V_CUR_SEG);
-  if (cur != 0 && (asked || VG(s, V_SEG(cur, 0)) >= s->seg_size / 2) && atomic_load_explicit(&s->pre_state, memory_order_relaxed) == PRE_NONE) {
+  if (((cur == 0 && VG(s, V_NSEGS) == 0) || (cur != 0 && (asked || VG(s, V_SEG(cur, 0)) >= s->seg_size / 2))) && atomic_load_explicit(&s->pre_state, memory_order_relaxed) == PRE_NONE) {
     const uint32_t nsegs = (uint32_t)VG(s, V_NSEGS);
     bool found = false;
     for (uint32_t i = 1; i <= nsegs && i <= ST_MAXSEG; i++) {

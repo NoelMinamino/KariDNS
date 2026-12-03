@@ -151,6 +151,9 @@ hold_diag() {
     $KA store -k 2>/dev/null | awk -F= '$1 ~ /^store[.]lock[.]site[.].*[.]max_us$/ && $2 + 0 >= 10000 { n = $1; sub(/^store[.]lock[.]site[.]/, "", n); sub(/[.]max_us$/, "", n); printf "%s=%s ", n, $2 }'
 }
 [ -n "$WH" ] && [ -n "$RH" ] && [ "$WH" -le "$HOLD_US" ] 2>/dev/null && [ "$RH" -le "$HOLD_US" ] 2>/dev/null && pass "no lock was held more than ${HOLD_US} us (the writer mutex outside store_open $WH, store.lock.writer_hold_max_us=$WH_RAW, records_hold_max_us=$RH, records_wait_max_us=$RW, writer holds of 1 ms or more $(sf store.lock.writer_holds_slow))" || fail "store.lock.writer_hold_max_us=$WH_RAW (outside store_open $WH) records_hold_max_us=$RH (limit $HOLD_US; $(hold_diag))"
+# the first segment of the empty store is made ahead (seg_pre_make(), kicked by store_bulk_begin()), not by the first image inside the writer mutex (11 to 38 ms on UFS beside a dd/sync loop)
+SI=$(sf store.segment.inline_creates); SP=$(sf store.segment.precreated)
+[ "${SI:-x}" = 0 ] && [ "${SP:-0}" -ge 1 ] 2>/dev/null && pass "no segment was made inside the writer mutex (store.segment.inline_creates=0, precreated=$SP)" || fail "store.segment.inline_creates=$SI precreated=$SP (want 0 made inside the mutex)"
 RS=$(sf store.lock.records_hold_max_site)
 case $RS in ""|-|*[!A-Za-z0-9_]*) fail "store.lock.records_hold_max_site='$RS': want the function of the longest hold of the records lock" ;; *) pass "the longest hold of the records lock is named: $RS" ;; esac
 DR=0
