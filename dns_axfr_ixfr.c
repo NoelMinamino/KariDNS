@@ -455,19 +455,12 @@ static void xfr_log_c(int level, const char *client_ip, int client_port, const c
 
 /* the client of a connection as text; the port (0: not an IP address) */
 static int xfr_client_text(const struct sockaddr_storage *a, char *ip, size_t n) {
-  ip[0] = '\0';
-  if (!a) return 0;
-  if (a->ss_family == AF_INET) {
-    const struct sockaddr_in *s4 = (const struct sockaddr_in *)a;
-    inet_ntop(AF_INET, &s4->sin_addr, ip, (socklen_t)n);
-    return ntohs(s4->sin_port);
-  }
-  if (a->ss_family == AF_INET6) {
-    const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)a;
-    inet_ntop(AF_INET6, &s6->sin6_addr, ip, (socklen_t)n);
-    return ntohs(s6->sin6_port);
-  }
-  return 0;
+  if (n) ip[0] = '\0';
+  if (!a || (a->ss_family != AF_INET && a->ss_family != AF_INET6)) return 0;
+  char t[IP_TEXT_SIZE];
+  (void)client_ip_text(a, t);                    /* (no sprintf: dns_cidr.h) */
+  if (n) snprintf(ip, n, "%s", t);
+  return a->ss_family == AF_INET ? ntohs(((const struct sockaddr_in *)a)->sin_port) : ntohs(((const struct sockaddr_in6 *)a)->sin6_port);
 }
 
 void xfr_log_denied(const char *client_ip, int client_port, const char *zone, uint16_t qclass, uint16_t qtype, int why, uint32_t limit) {
@@ -2563,11 +2556,8 @@ void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
    * RRs is sent as before. */
   frame_rr = soa_rr;
   if (!is_extended_axfr && (current_zone->flags & ZONE_IMAGE_F_VIEW)) {
-    char vip[INET6_ADDRSTRLEN] = "";
-    if (client_addr && client_addr->ss_family == AF_INET)
-      inet_ntop(AF_INET, &((const struct sockaddr_in *)client_addr)->sin_addr, vip, sizeof(vip));
-    else if (client_addr && client_addr->ss_family == AF_INET6)
-      inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)client_addr)->sin6_addr, vip, sizeof(vip));
+    char vip[IP_TEXT_SIZE];
+    (void)client_ip_text(client_addr, vip);      /* ("" for no address; zone_client_view() gets it back without inet_pton: dns_cidr.h) */
     server_config_t *vcfg = acquire_config_snapshot();
     const zone_config_t *vzcfg = vcfg ? zone_entry_config(vcfg, entry) : NULL;
     zone_client_view(current_zone, vcfg, vzcfg, vip, false, NULL, 0, &xview, NULL);

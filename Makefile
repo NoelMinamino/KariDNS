@@ -150,6 +150,8 @@ FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c dns_catalo
 
 FUZZ_JSON_ESCAPE_TARGET = tests/fuzz/fuzz_json_escape
 FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c dns_diag.c
+FUZZ_IP_TEXT_TARGET = tests/fuzz/fuzz_ip_text
+FUZZ_IP_TEXT_SRCS = tests/fuzz/fuzz_ip_text.c dns_cidr.c dns_tsig_acl.c dns_config_parser.c dns_diag.c dns_wire.c dns_zone_parser.c dns_tinydns_parser.c dns_utils.c
 FUZZ_XFR_STATE_TARGET = tests/fuzz/fuzz_xfr_state
 FUZZ_XFR_STATE_SRCS = tests/fuzz/fuzz_xfr_state.c dns_xfr_state.c
 FUZZ_IPC_FRAME_TARGET = tests/fuzz/fuzz_ipc_frame
@@ -206,7 +208,7 @@ FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag_tc
 
 .PHONY: distclean
 .PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
-.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \
+.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_ip_text clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \
 	fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file \
 	fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly \
 	fuzz_dag_all fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_all fuzz_test \
@@ -1411,7 +1413,7 @@ COV_SHARD_DATA ?= $(COV_SHARD_DIR)/*.profdata
 COV_FROM_SHARDS ?=
 
 COV_FUZZ_DIR = coverage_fuzz
-COV_FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping -DKARIDNS_COVERAGE_LINKAGE -O0 -g -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -Wall -Wextra -std=c11 -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS)
+COV_FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping -DKARIDNS_COVERAGE_LINKAGE -DKARIDNS_TEST_EVICT -O0 -g -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -Wall -Wextra -std=c11 -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS)
 COV_FUZZ_LDFLAGS = -fsanitize=fuzzer,address,undefined -fprofile-instr-generate $(LDFLAGS)
 
 COV_FUZZ_BINS  = $(COV_FUZZ_DIR)/fuzz_dns_wire $(COV_FUZZ_DIR)/fuzz_dns_server_core
@@ -1421,7 +1423,7 @@ COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_db_stream $(COV_FUZZ_DIR)/fuzz_db_image_fr
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_pdns_content $(COV_FUZZ_DIR)/fuzz_pdns_metadata $(COV_FUZZ_DIR)/fuzz_nsec3_rebuild
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_alias_response $(COV_FUZZ_DIR)/fuzz_db_checkline $(COV_FUZZ_DIR)/fuzz_db_logline $(COV_FUZZ_DIR)/fuzz_plugin_msg
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_forward_response
-COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_xfr_state $(COV_FUZZ_DIR)/fuzz_ipc_frame
+COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_xfr_state $(COV_FUZZ_DIR)/fuzz_ipc_frame $(COV_FUZZ_DIR)/fuzz_ip_text
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_json_escape $(COV_FUZZ_DIR)/fuzz_zone_changes $(COV_FUZZ_DIR)/fuzz_zone_text $(COV_FUZZ_DIR)/fuzz_zone_parser $(COV_FUZZ_DIR)/fuzz_conf_parser $(COV_FUZZ_DIR)/fuzz_zone_image
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_tsig_sign $(COV_FUZZ_DIR)/fuzz_dag_response
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_tsig_verify $(COV_FUZZ_DIR)/fuzz_dag_hash
@@ -1438,7 +1440,7 @@ COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_db_stream -object=$(COV_FUZZ_DIR)/
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_pdns_content -object=$(COV_FUZZ_DIR)/fuzz_pdns_metadata -object=$(COV_FUZZ_DIR)/fuzz_nsec3_rebuild
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_alias_response -object=$(COV_FUZZ_DIR)/fuzz_db_checkline -object=$(COV_FUZZ_DIR)/fuzz_db_logline -object=$(COV_FUZZ_DIR)/fuzz_plugin_msg
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_forward_response
-COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_xfr_state -object=$(COV_FUZZ_DIR)/fuzz_ipc_frame
+COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_xfr_state -object=$(COV_FUZZ_DIR)/fuzz_ipc_frame -object=$(COV_FUZZ_DIR)/fuzz_ip_text
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_json_escape -object=$(COV_FUZZ_DIR)/fuzz_zone_changes -object=$(COV_FUZZ_DIR)/fuzz_zone_text -object=$(COV_FUZZ_DIR)/fuzz_zone_parser -object=$(COV_FUZZ_DIR)/fuzz_conf_parser -object=$(COV_FUZZ_DIR)/fuzz_zone_image
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_tsig_sign -object=$(COV_FUZZ_DIR)/fuzz_dag_response
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_tsig_verify -object=$(COV_FUZZ_DIR)/fuzz_dag_hash
@@ -1531,6 +1533,10 @@ $(COV_FUZZ_DIR)/fuzz_ipc_frame: $(FUZZ_IPC_FRAME_SRCS)
 $(COV_FUZZ_DIR)/fuzz_json_escape: $(FUZZ_JSON_ESCAPE_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
 	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_JSON_ESCAPE_SRCS) $(COV_FUZZ_LDFLAGS)
+
+$(COV_FUZZ_DIR)/fuzz_ip_text: $(FUZZ_IP_TEXT_SRCS)
+	@mkdir -p $(COV_FUZZ_DIR)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_IP_TEXT_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
 
 $(COV_FUZZ_DIR)/fuzz_zone_changes: $(FUZZ_ZONE_CHANGES_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
@@ -1951,6 +1957,11 @@ fuzz_json_escape: $(FUZZ_JSON_ESCAPE_TARGET)
 $(FUZZ_JSON_ESCAPE_TARGET): $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_JSON_ESCAPE_SRCS:.c=.fz.o) $(LDFLAGS)
 
+# audit L19: the address text of the query path (ip_text() = inet_ntop(), ip_text_parse() = inet_pton()) and the ACL decisions on it
+fuzz_ip_text: $(FUZZ_IP_TEXT_TARGET)
+$(FUZZ_IP_TEXT_TARGET): $(FUZZ_IP_TEXT_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_IP_TEXT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+
 fuzz_zone_changes: $(FUZZ_ZONE_CHANGES_TARGET)
 $(FUZZ_ZONE_CHANGES_TARGET): $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_ZONE_CHANGES_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lpthread -lm
@@ -2093,7 +2104,7 @@ fuzz_dag_all: fuzz_tapstat fuzz_dag fuzz_dag_hash fuzz_dag_iter_classify fuzz_da
 fuzz_dag_test: fuzz_dag_all
 	@sh tests/run_fuzz_smoke_test.sh dag
 
-fuzz_karidns: fuzz fuzz_core fuzz_zone fuzz_zone_image fuzz_zone_image_validate fuzz_conf fuzz_tsig fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame
+fuzz_karidns: fuzz fuzz_core fuzz_zone fuzz_zone_image fuzz_zone_image_validate fuzz_conf fuzz_tsig fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_ip_text
 
 fuzz_karidns_test: fuzz_karidns
 	@sh tests/run_fuzz_smoke_test.sh karidns
@@ -2105,7 +2116,7 @@ fuzz_test: fuzz_all
 
 clean-fuzz:
 	rm -f *.fz.o tests/fuzz/*.fz.o tools/*.fz.o
-	rm -f $(FUZZ_XFR_STATE_TARGET) $(FUZZ_IPC_FRAME_TARGET) $(FUZZ_ALIAS_RESPONSE_TARGET) $(FUZZ_FORWARD_RESPONSE_TARGET)
+	rm -f $(FUZZ_XFR_STATE_TARGET) $(FUZZ_IPC_FRAME_TARGET) $(FUZZ_IP_TEXT_TARGET) $(FUZZ_ALIAS_RESPONSE_TARGET) $(FUZZ_FORWARD_RESPONSE_TARGET)
 	rm -f $(FUZZ_TARGET) $(FUZZ_CORE_TARGET) $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) tests/fuzz/generate_zone_image_corpus $(FUZZ_CONF_TARGET) $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_TSIG_TARGET) $(FUZZ_DAG_TARGET) $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_DB_STREAM_TARGET) $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_DB_CHECKLINE_TARGET)
 	rm -f $(FUZZ_DAG_HASH_TARGET) $(FUZZ_DAG_CHUNKED_HTTP_TARGET) $(FUZZ_DAG_RDATA_YAML_TARGET) $(FUZZ_DAG_AXFR_STREAM_TARGET) $(FUZZ_DAG_CLI_ARGS_TARGET) $(FUZZ_DAG_BATCH_FILE_TARGET)
 	rm -f $(FUZZ_DAG_REPLAY_PCAP_READER_TARGET) $(FUZZ_DAG_REPLAY_DIFF_TARGET) $(FUZZ_DAG_TCP_REASSEMBLY_TARGET) $(FUZZ_DAG_ITER_TARGET) $(FUZZ_TAPSTAT_TARGET)

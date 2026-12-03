@@ -48,7 +48,30 @@ bool cidr_entry_match(const cidr_entry_t *net, int family, const uint8_t *addr_b
 /* Match sockaddr / sockaddr_storage / ipc_sockaddr against parsed CIDR */
 bool cidr_entry_match_sockaddr(const cidr_entry_t *net, const struct sockaddr_storage *sa);
 
-/* Match client IP string (e.g. "192.0.2.1", "2001:db8::1") against parsed CIDR */
+/* Match client IP string (e.g. "192.0.2.1", "2001:db8::1") against parsed CIDR (ip_text_parse()) */
 bool cidr_entry_match_str(const cidr_entry_t *net, const char *addr_str);
+
+/* The text of an address: the longest is "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255" and its NUL.  Buffers of INET6_ADDRSTRLEN octets (46 on
+ * FreeBSD, glibc and macOS, 65 on Windows) are written with ip_text() too, so they must hold it. */
+#define IP_TEXT_SIZE 46
+_Static_assert(IP_TEXT_SIZE == sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"), "IP_TEXT_SIZE holds the longest address text");
+_Static_assert(INET6_ADDRSTRLEN >= IP_TEXT_SIZE, "an INET6_ADDRSTRLEN buffer holds an ip_text() text");
+
+/* inet_ntop(af, addr, dst, IP_TEXT_SIZE) byte for byte (RFC 5952 compression, the IPv4-compatible and IPv4-mapped forms, lowercase), without
+ * sprintf: the length; "" and 0 for a family other than AF_INET / AF_INET6.  No allocation. */
+size_t ip_text(int af, const void *addr, char dst[IP_TEXT_SIZE]);
+
+/* The address of a client's sockaddr (sockaddr_in / sockaddr_in6, as received) as ip_text(); the thread remembers it, so that
+ * ip_text_parse() of the same text (the ACL, view, cookie and server lookups of the same request) needs no inet_pton().  "" and 0 for
+ * another family or NULL. */
+size_t client_ip_text(const void *sa, char dst[IP_TEXT_SIZE]);
+
+/* client_ip_text() without the copy: the thread remembers the client of the request it works on (the engine's query_set_client_addr()
+ * calls it, for the transports that made the text elsewhere).  false (nothing remembered) for another family or NULL. */
+bool client_ip_note(const void *sa);
+
+/* An address text as inet_pton(AF_INET) and then inet_pton(AF_INET6) take it: the family (AF_INET with 4 octets in out, AF_INET6 with
+ * 16) or 0 when neither does.  The text of this thread's last client_ip_text() is answered from the address it was made from. */
+int ip_text_parse(const char *ip, uint8_t out[16]);
 
 #endif /* KARIDNS_DNS_CIDR_H */

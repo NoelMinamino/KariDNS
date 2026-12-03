@@ -485,6 +485,118 @@ static void test_flat_and_refs(void) {
     free_server_config_fields(&cfg);
 }
 
+/* audit L19: the decisions of a list for a client's text are the same whether the text is parsed with inet_pton() (the path before the
+ * change, written out here), answered from the thread's client (client_ip_text(), the query path), parsed cold (another client on the
+ * thread), or taken from the binary sockaddr (aml_subject_from_sockaddr()); aml_allows_ip()'s `any` first included */
+static int pton_match(const aml_t *l, const char *ip, const char *key) {
+    aml_subject_t s;
+    uint8_t b[16];
+    s.key = key;
+    s.addr = NULL;
+    s.family = 0;
+    if (inet_pton(AF_INET, ip, b) == 1) s.family = AF_INET;
+    else if (inet_pton(AF_INET6, ip, b) == 1) s.family = AF_INET6;
+    if (s.family) s.addr = b;
+    return aml_match(l, &s);
+}
+
+static void test_text_paths_agree(void) {
+    printf("[TEST] audit L19: inet_pton, the thread's client, cold parse and sockaddr give the same decisions\n");
+    static const char *const lists[] = {
+        "any;", "!any;", "none;", "none; any;", "any; !192.0.2.5;", "!192.0.2.5; any;", "192.0.2.0/24;", "!192.0.2.0/25; 192.0.2.0/24;",
+        "2001:db8::/32;", "!2001:db8::1; 2001:db8::/32;", "::ffff:192.0.2.0/120;", "!::ffff:0:0/96; any;", "::/0;", "0.0.0.0/0;",
+        "key k1;", "!key k1; any;", "key k1; 192.0.2.0/24;", "{ !192.0.2.5; any; };", "!{ 192.0.2.0/24; }; any;", "{ key k1; 2001:db8::/32; };",
+        "localhost;", "localnets;", "!localhost; any;", "x;", "!x; any;", "{ x; !2001:db8:1::/48; }; 2001:db8::/32;",
+    };
+    static const char *const addrs[] = { "192.0.2.5", "192.0.2.6", "192.0.2.200", "198.51.100.1", "10.1.2.3", "127.0.0.1", "2001:db8::1",
+                                         "2001:db8::2", "2001:db8:1::5", "2001:db8:1::99", "2001:db9::1", "::ffff:192.0.2.5", "::ffff:198.51.100.1",
+                                         "::192.0.2.5", "::1", "::", "fe80::1" };
+    static const char *const keys[] = { NULL, "k1", "k2" };
+    for (size_t li = 0; li < sizeof(lists) / sizeof(lists[0]); li++) {
+        char txt[2048];
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "acl x { 192.0.2.0/26; !2001:db8::2; key k2; }; options { allow-query { %s }; };", lists[li]);
+        if (!parse_cfg(txt, &cfg)) {
+            CHECK(!"the list parses");
+            printf("  (%s)\n", lists[li]);
+            continue;
+        }
+        const aml_t *l = config_acl_for(&cfg, NULL, NULL, AML_ACL_QUERY);
+        CHECK(l != NULL);
+        for (size_t ai = 0; l && ai < sizeof(addrs) / sizeof(addrs[0]); ai++) {
+            struct sockaddr_storage ss;
+            memset(&ss, 0, sizeof(ss));
+            if (inet_pton(AF_INET, addrs[ai], &((struct sockaddr_in *)&ss)->sin_addr) == 1) ss.ss_family = AF_INET;
+            else if (inet_pton(AF_INET6, addrs[ai], &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1) ss.ss_family = AF_INET6;
+            CHECK(ss.ss_family != 0);
+            for (size_t ki = 0; ki < sizeof(keys) / sizeof(keys[0]); ki++) {
+                const char *key = keys[ki];
+                char ip[IP_TEXT_SIZE];
+                (void)client_ip_text(&ss, ip);
+                const int want = pton_match(l, ip, key);
+                const bool hot = aml_allows_ip(l, ip, key);
+                aml_subject_t sb;
+                aml_subject_from_sockaddr(&sb, &ss, key);
+                const int bin = aml_match(l, &sb);
+                struct sockaddr_in o;
+                memset(&o, 0, sizeof(o));
+                o.sin_family = AF_INET;
+                o.sin_addr.s_addr = htonl(0xcb007101);
+                (void)client_ip_note(&o);
+                const bool cold = aml_allows_ip(l, ip, key);
+                uint8_t b[16];
+                aml_subject_t sc;
+                const bool parsed = aml_subject_from_ip(&sc, b, ip, key);
+                const int coldm = parsed ? aml_match(l, &sc) : 99;
+                const bool ok = hot == (want > 0) && cold == (want > 0) && bin == want && coldm == want;
+                g_checks++;
+                if (!ok) {
+                    g_failed++;
+                    printf("  [FAIL] { %s } %s key %s: inet_pton %d, client %d, cold %d, sockaddr %d, subject %d\n", lists[li], ip, key ? key : "-",
+                           want, hot, cold, bin, coldm);
+                }
+            }
+        }
+        free_server_config_fields(&cfg);
+    }
+}
+
+/* audit L19: aml_allows_ip() with no address (NULL, or a text that is no address): the `any`-first shortcut and the walk must agree with a
+ * subject that has no address (only `any` and key elements can match) */
+static void test_no_address_text(void) {
+    printf("[TEST] audit L19: aml_allows_ip() without an address\n");
+    static const char *const lists[] = { "any;", "!any;", "none;", "none; any;", "192.0.2.0/24; any;", "!192.0.2.0/24; any;", "key k1;",
+                                         "!key k1; any;", "{ any; };", "!{ any; }; any;", "localhost; any;" };
+    static const char *const texts[] = { NULL, "", "not-an-address", "192.0.2.1x", "::g" };
+    static const char *const keys[] = { NULL, "k1" };
+    for (size_t li = 0; li < sizeof(lists) / sizeof(lists[0]); li++) {
+        char txt[1024];
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "options { allow-query { %s }; };", lists[li]);
+        if (!parse_cfg(txt, &cfg)) {
+            CHECK(!"the list parses");
+            continue;
+        }
+        const aml_t *l = config_acl_for(&cfg, NULL, NULL, AML_ACL_QUERY);
+        CHECK(l != NULL);
+        for (size_t ti = 0; l && ti < sizeof(texts) / sizeof(texts[0]); ti++) {
+            for (size_t ki = 0; ki < sizeof(keys) / sizeof(keys[0]); ki++) {
+                aml_subject_t s = { 0 };
+                s.key = keys[ki];
+                const bool want = aml_match(l, &s) > 0;
+                const bool got = aml_allows_ip(l, texts[ti], keys[ki]);
+                g_checks++;
+                if (got != want) {
+                    g_failed++;
+                    printf("  [FAIL] { %s } text %s key %s: aml_allows_ip %d, no-address subject %d\n", lists[li], texts[ti] ? texts[ti] : "(null)",
+                           keys[ki] ? keys[ki] : "-", got, want);
+                }
+            }
+        }
+        free_server_config_fields(&cfg);
+    }
+}
+
 int main(void) {
     printf("=== BIND address match list tests ===\n");
     test_first_match();
@@ -494,6 +606,8 @@ int main(void) {
     test_errors();
     test_inheritance();
     test_flat_and_refs();
+    test_text_paths_agree();
+    test_no_address_text();
     printf("[*] %d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) {
         printf("=== BIND address match list tests FAILED ===\n");

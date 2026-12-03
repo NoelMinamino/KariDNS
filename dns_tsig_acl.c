@@ -36,23 +36,15 @@ bool check_acl(const char *client_ip, char **acl_list, int acl_count) {
 
 bool check_acl_bin(const char *client_ip, const acl_entry_t *parsed, int count) {
     if (!client_ip || !parsed || count <= 0) return false;
-    struct in_addr addr4;
-    struct in6_addr addr6;
-    int family = 0;
-    const uint8_t *addr_bytes = NULL;
-    if (inet_pton(AF_INET, client_ip, &addr4) == 1) {
-        family = AF_INET;
-        addr_bytes = (const uint8_t *)&addr4.s_addr;
-    } else if (inet_pton(AF_INET6, client_ip, &addr6) == 1) {
-        family = AF_INET6;
-        addr_bytes = (const uint8_t *)&addr6.s6_addr;
-    } else {
-        return false;
-    }
-
+    uint8_t a[16];
+    int family = -1;                        /* (-1: not parsed yet: a list without a valid entry needs no text) */
     for (int i = 0; i < count; i++) {
         if (!parsed[i].cidr.valid) continue;
-        if (cidr_entry_match(&parsed[i].cidr, family, addr_bytes)) {
+        if (family < 0) {
+            family = ip_text_parse(client_ip, a);
+            if (family == 0) return false;   /* (as before: a text that is no address matches nothing, `any` included) */
+        }
+        if (cidr_entry_match(&parsed[i].cidr, family, a)) {
             return !parsed[i].is_deny;
         }
     }
@@ -495,17 +487,9 @@ bool aml_subject_from_ip(aml_subject_t *s, uint8_t buf[16], const char *ip, cons
     s->addr = NULL;
     s->family = 0;
     if (!ip) return false;
-    struct in_addr a4;
-    struct in6_addr a6;
-    if (inet_pton(AF_INET, ip, &a4) == 1) {
-        memcpy(buf, &a4, 4);
-        s->family = AF_INET;
-    } else if (inet_pton(AF_INET6, ip, &a6) == 1) {
-        memcpy(buf, &a6, 16);
-        s->family = AF_INET6;
-    } else {
-        return false;
-    }
+    const int fam = ip_text_parse(ip, buf);
+    if (fam == 0) return false;
+    s->family = fam;
     s->addr = buf;
     return true;
 }
@@ -662,6 +646,8 @@ bool aml_allows_addr(const aml_t *l, const aml_subject_t *s) {
 }
 
 bool aml_allows_ip(const aml_t *l, const char *ip, const char *key) {
+    /* a list that starts with `any` (or `!any`) is decided by it, whatever the address (aml_match_depth(): the first element that matches) */
+    if (l && l->count > 0 && l->elems[0].kind == AML_E_ANY) return !l->elems[0].neg;
     aml_subject_t s;
     uint8_t b[16];
     (void)aml_subject_from_ip(&s, b, ip, key);   /* an address that does not parse leaves the subject without one: only `any` and key elements match */

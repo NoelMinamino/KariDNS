@@ -1807,7 +1807,6 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr
 size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out);
 
 void escape_qname_for_log(const char *src, char *dst, size_t dst_size);
-void fast_ipv4_to_str(uint32_t ip_be, char *dst);
 uint32_t get_effective_query_log_max_qps(const server_config_t *cfg);
 void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct tm *tm_info);
 void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg, zone_observatory_snapshot_t *out);
