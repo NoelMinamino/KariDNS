@@ -349,9 +349,6 @@ static bool zi_check_zone(zi_t *z, zone_arena_t *arena, const char *apex, const 
     if (info->tinydns_out_of_zone > 0)
         kc_warning(&t, DC_ZONE_TINYDNS_OUT_OF_ZONE, "Zone '%s': %zu tinydns record(s) belong to no zone of the data file and are ignored (first: '%s')\n", apex,
                    info->tinydns_out_of_zone, info->first_tinydns_out_of_zone);
-    if (info->unencodable > 0)   /* karicheck: zone.record.wire errors; the server would leave them out (review Z sibling: they were dropped silently) */
-        kc_error(&t, DC_ZONE_RECORD_WIRE, "Zone '%s': %zu record(s) cannot be written in wire format (first: '%s'); `karicheck zone` shows why\n", apex,
-                 info->unencodable, info->first_unencodable);
     zone_lint_ttl(arena, "zone file", &t);
     if (info->no_ttl > 0 && !tinydns)
         kc_warning(&t, DC_ZONE_TTL_MISSING, "Zone '%s': %s:%zu: no TTL specified for '%s' (no $TTL, no earlier TTL, no SOA to take one from); %zu record(s) are served "

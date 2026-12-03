@@ -1355,57 +1355,65 @@ static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
 
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
+bool (*zone_unencodable_explainer)(const dns_record_t *rec, char *out, size_t cap);
+
 static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, size_t err_off) {
-  if (!rec || rec->generic_data) return 0;
-  {
-    const char *inv_why = NULL;
-    const int inv = zone_text_rdata_invalid(rec, &inv_why);
-    if (inv) {
-      if (ctx && ctx->err_out) {
-        ctx->err_out->error_message = inv_why;
-        ctx->err_out->error_offset = err_off;
-        ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
-        ctx->err_out->diag_code = inv;
-      }
-      return -1;
-    }
-  }
-  if (!dns_rdata_has_structure_rule(rec->type_code)) return 0;
-  uint8_t *sb = malloc(65535);
-  if (!sb) return 0;   /* (the publish step, validate_zone_rdata(), checks it again) */
+  if (!rec || rec->generic_data) return 0;   /* (the octets of "\#" were checked where they came in) */
   dns_rdata_fault_t kind = DNS_RDF_OK;
   const char *why = NULL;
-  int apl_code = 0;
-  bool bad;
-  if (rec->type_code == 42 && dns_record_canonical_rdata(rec, sb, 65535) < 0) {
-    /* APL (RFC 3123 section 5): the text form is "[!]afi:address/prefix" with afi 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128), as the wire, "\#" and tinydns ':' paths
-     * refuse a malformed item (section 4); here the encoder says no, and the record is an error of its line instead of being dropped at publish.  No item is valid (section 4). */
-    bad = true;
-    why = "APL item is not [!]family:address/prefix with family 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128) (RFC 3123 section 5)";
-    apl_code = (int)DC_ZONE_APL_ITEM;
-  } else {
-    bad = zone_record_rdata_fault(rec, sb, 65535, &kind, &why);
+  int code = zone_text_rdata_invalid(rec, &why);
+  if (!code) {
+    /* The RDATA must write in wire form, for every type: a text record that does not (MX without a name, a TXT without a string, a TLSA that is not hex, a number out of range, ...)
+     * is an error of its line, as BIND refuses the zone, and the same RDATA is refused from "\#", a tinydns ':' line and the wire.  It was left out at publish with a warning,
+     * which let the zone load without the record (zone_arena_drop_unencodable() stays as the guard of the paths that build records without this parser: tinydns data lines,
+     * zone images, the records of an UPDATE). */
+    uint8_t *sb = malloc(65535);
+    if (!sb) return 0;   /* (the publish step checks it again) */
+    const long n = dns_record_canonical_rdata(rec, sb, 65535);
+    if (n < 0) {
+      if (rec->type_code == 42) {
+        /* APL (RFC 3123 section 5): the text form is "[!]afi:address/prefix" with afi 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128).  No item is valid (section 4). */
+        why = "APL item is not [!]family:address/prefix with family 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128) (RFC 3123 section 5)";
+        code = (int)DC_ZONE_APL_ITEM;
+      } else {
+        why = "RDATA does not fit the record type (cannot be encoded in wire format)";
+        code = (int)DC_ZONE_RDATA_UNENCODABLE;
+      }
+    } else if (rec->name && dns_rdata_has_structure_rule(rec->type_code) && !dns_rdata_fixed_len(rec->type_code) && rec->type_code != 16) {
+      kind = dns_rdata_structure_check(rec->type_code, sb, (size_t)n, &why);   /* (the hot types of big zones are written at their size: no check) */
+      code = kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
+           : kind == DNS_RDF_SSHFP_FP ? (int)DC_ZONE_SSHFP_FINGERPRINT_LENGTH
+           : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
+           : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX
+           : kind == DNS_RDF_ZONEMD_DIGEST ? (int)DC_ZONE_ZONEMD_DIGEST_LENGTH
+           : kind == DNS_RDF_SVCB_PARAMS ? (int)DC_ZONE_SVCB_PARAMS
+           : 0;
+    }
+    free(sb);
+    if (kind == DNS_RDF_OK && !code) return 0;
   }
-  free(sb);
-  if (!bad) return 0;
   if (ctx && ctx->err_out) {
+    if (code == (int)DC_ZONE_RDATA_UNENCODABLE) {
+      /* the reason in the words of the rules of karicheck zone when a program that has them is running (error path only); else the type and what was written */
+      if (zone_unencodable_explainer && zone_unencodable_explainer(rec, ctx->err_out->detail, sizeof(ctx->err_out->detail))) {
+        why = ctx->err_out->detail;
+      } else {
+        size_t o = (size_t)snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "RDATA of the %s record does not fit its type (cannot be encoded in wire format):", rec->type ? rec->type : "?");
+        for (int i = 0; i < rec->rdata_count && o + 2 < 240; i++)
+          o += (size_t)snprintf(ctx->err_out->detail + o, sizeof(ctx->err_out->detail) - o, " %.60s", rec->rdata[i] ? rec->rdata[i] : "");
+        why = ctx->err_out->detail;
+      }
+    }
     ctx->err_out->error_message = why;
     ctx->err_out->error_offset = err_off;
     ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
-    ctx->err_out->diag_code = apl_code ? apl_code
-                            : kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
-                            : kind == DNS_RDF_SSHFP_FP ? (int)DC_ZONE_SSHFP_FINGERPRINT_LENGTH
-                            : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
-                            : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX
-                            : kind == DNS_RDF_ZONEMD_DIGEST ? (int)DC_ZONE_ZONEMD_DIGEST_LENGTH
-                            : kind == DNS_RDF_SVCB_PARAMS ? (int)DC_ZONE_SVCB_PARAMS
-                            : 0;
+    ctx->err_out->diag_code = code;
   }
   return -1;
 }
 
-static int parse_zone_buffer(char *buf, size_t size, zone_arena_t *arena, parse_context_t *ctx,
-                             const zone_parse_state_t *st, bool finalize) {
+static int parse_zone_buffer_run(char *buf, size_t size, zone_arena_t *arena, parse_context_t *ctx,
+                                 const zone_parse_state_t *st, bool finalize) {
   char *prev_owner = NULL;
   char **prev_owner_io = &prev_owner;
   char **origin_io = st->origin_io;
@@ -1425,6 +1433,7 @@ STATE_START_LINE:
   if (p >= end)
     goto DONE;
   rec_line = line_no;
+  if (ctx && !ctx->in_generate) ctx->cur_line = rec_line;   /* (the line of the record being read: an error says it, parse_zone_buffer()) */
   field_idx = 0;
   in_quotes = 0;
   is_tag_def_line = false;
@@ -2483,6 +2492,15 @@ DONE:
   return arena->count;
 }
 
+/* Every parse error of the zone text says its line: the line the record being read starts on, in the file being parsed (an $INCLUDE file: its own line, set by the call that
+ * parsed it first; the lines of a $GENERATE statement: the statement's).  parse_error_t.error_offset stays. */
+static int parse_zone_buffer(char *buf, size_t size, zone_arena_t *arena, parse_context_t *ctx,
+                             const zone_parse_state_t *st, bool finalize) {
+  const int rc = parse_zone_buffer_run(buf, size, arena, ctx, st, finalize);
+  if (rc < 0 && ctx && ctx->err_out && ctx->err_out->error_message && ctx->err_out->error_line == 0) ctx->err_out->error_line = ctx->cur_line;
+  return rc;
+}
+
 void zone_arena_init(zone_arena_t *arena) {
   if (!arena) return;
   memset(arena, 0, sizeof(*arena));
@@ -3213,7 +3231,7 @@ bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dn
   /* (the text form of A, AAAA, NID, ... is written at its size, and that of a TXT as one string at least: the hot types of big zones) */
   if (dns_rdata_fixed_len(r->type_code) || r->type_code == 16) return false;
   long n = dns_record_canonical_rdata(r, buf, cap);
-  if (n < 0) return false;                           /* unencodable: zone_arena_drop_unencodable() says so */
+  if (n < 0) return false;                           /* unencodable: the parser refused the line (zone_text_rdata_check()); zone_arena_drop_unencodable() is the last guard */
   *kind = dns_rdata_structure_check(r->type_code, buf, (size_t)n, why);
   return *kind != DNS_RDF_OK;
 }

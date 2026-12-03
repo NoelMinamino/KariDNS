@@ -141,7 +141,7 @@ zone_case aaaa_bad    1 "Syntax error in" 'x AAAA gggg::1'
 zone_case gpos_bad    1 "Syntax error in" 'g GPOS 1 2'
 zone_case cname_soa   1 "coexists with other record type 'SOA'" '@ CNAME x.z.example.'
 # an RDATA problem that is also unserializable must say so (the server would drop the record)
-zone_case unserial    1 "cannot be serialized to wire format" '_s._tcp SRV 1 2 70000 ns.z.example.'
+zone_case unserial    1 "SRV port '70000' out of range (0-65535)" '_s._tcp SRV 1 2 70000 ns.z.example.'
 
 # ---- lint warnings: reported, exit status stays 0 ----------------------------------------------------
 zone_case caa_bits    0 "sets undefined flag bits (0x01)" 'c CAA 1 issue "x"'
@@ -220,8 +220,8 @@ u WKS 192.0.2.1 udp 53
 s WKS 192.0.2.1 TCP smtp HTTP 443
 d WKS 192.0.2.1 UDP domain biff'
 # a port the server cannot encode: warning for the port and error for the record (the server leaves it out)
-zone_case wks_port    1 "1 error(s), 1 warning(s)" 'w WKS 192.0.2.1 TCP smtp 70000'
-zone_case wks_badname 1 "1 error(s), 1 warning(s)" 'w WKS 192.0.2.1 UDP exec'
+zone_case wks_port    1 "WKS record port '70000' for name 'w.z.example.' is neither a number" 'w WKS 192.0.2.1 TCP smtp 70000'
+zone_case wks_badname 1 "WKS record port 'exec' for name 'w.z.example.' is neither a number" 'w WKS 192.0.2.1 UDP exec'
 
 # ---- counting (K-04): warnings that were printed but not counted before ----------------------------------
 zone_case count_ds    0 "0 error(s), 1 warning(s)" 'k DS 1 8 1 0123456789abcdef0123456789abcdef01234567'

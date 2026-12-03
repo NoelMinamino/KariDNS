@@ -1355,6 +1355,46 @@ static void lint_catalog_members(const char *domain, const zone_arena_t *arena, 
     free(tab);
 }
 
+void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_tally_t *t);
+
+/* ---- the reason a text record cannot be encoded (the parser asks on its error path, zone_unencodable_explainer) ---- */
+typedef struct { const char *owner; char *out; size_t cap; char level; } explain_ud_t;
+
+static void explain_sink(void *ud, char level, dns_diag_code_t code, const char *text) {
+    explain_ud_t *e = ud;
+    if (code == DC_ZONE_RECORD_WIRE) return;                                          /* (that is the question: the finding that names a rule is wanted) */
+    if ((level != 'E' && level != 'W') || !strstr(text, e->owner)) return;
+    const char *zp = strstr(text, "explain.invalid.");
+    if (zp && (zp < text + 10 || strncmp(zp - 10, " in zone '", 10) != 0)) return;      /* (a finding about the zone, not about the record: "... is not at the zone apex 'explain.invalid.'") */       /* (a finding about this record: the zone-level ones of a zone of one record do not name it) */
+    if (e->level == 'E' || (e->level == 'W' && level == 'W')) return;           /* the first error, else the first warning */
+    snprintf(e->out, e->cap, "%s", text);
+    char *zn = strstr(e->out, " in zone 'explain.invalid.'");                         /* (the zone is not known to the rules here) */
+    if (zn) memmove(zn, zn + strlen(" in zone 'explain.invalid.'"), strlen(zn + strlen(" in zone 'explain.invalid.'")) + 1);
+    size_t l = strlen(e->out);
+    while (l > 0 && (e->out[l - 1] == '\n' || e->out[l - 1] == ' ')) e->out[--l] = '\0';
+    e->level = level;
+}
+
+/* the rules of zone_lint_records() on a zone of this one record (a copy of it: the strings are the parser's) */
+static bool lint_explain_record(const dns_record_t *rec, char *out, size_t cap) {
+    if (!rec || !rec->name || cap == 0) return false;
+    dns_record_t copy = *rec;
+    zone_arena_t a;
+    memset(&a, 0, sizeof(a));
+    a.records = &copy;
+    a.count = 1;
+    explain_ud_t e = { rec->name, out, cap, 0 };
+    kc_tally_t t = { 0, 0, explain_sink, &e };
+    zone_lint_in_t in;
+    memset(&in, 0, sizeof(in));
+    in.domain = "explain.invalid.";
+    in.src = "";
+    zone_lint_records(&a, &in, &t);
+    return e.level != 0;
+}
+
+static void __attribute__((constructor)) lint_register_explainer(void) { zone_unencodable_explainer = lint_explain_record; }
+
 void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_tally_t *t) {
     const char *domain = in->domain;
     const char *raw = in->raw_text;

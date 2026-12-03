@@ -13,6 +13,12 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **A text record that cannot be encoded refuses the zone, it is no longer dropped** (#386, re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
+  TLSA that is not hex, a WKS port that is none, a number out of range and the like were left out with a warning (`ignoring record ... its RDATA cannot be encoded`) and the
+  zone was loaded without them. They are an error of the line now, as in BIND (`zone.rdata.unencodable`; `zone.apl.item` for APL): at the first start the zone is not loaded
+  (SERVFAIL until it is reloaded), at a reload the version served before stays and `karictl reload` answers `ERROR configuration applied, but N zone(s) failed to load`
+  where it used to answer `OK reloaded`. `karicheck zone` reports the line. The parse error in the log now says `file:line` (and `offset=`). Run `karicheck zone` on
+  your zone files before the upgrade. tinydns data lines are not parsed as text and still leave such a record out.
 What changes, what it breaks, and what to do. The step-by-step version is [docs/UPGRADING.md](docs/UPGRADING.md).
 
 - **The zone store is on by default** (#185, #203, #239). A configuration with a `database { }` block, or with

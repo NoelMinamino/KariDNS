@@ -528,7 +528,11 @@ static void lint_zone(lint_out_t *o, const char *body, const char *raw, void (*f
     ctx.err_out = &err;
     ctx.is_standalone_mode = true;
     char *buf = arena_strdup(&a, text);
-    assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0);
+    assert(buf);
+    if (parse_zone_fast(buf, strlen(buf), &a, &ctx) < 0) {
+        fprintf(stderr, "lint_zone: the parser refused the zone: %s\n%s\n", err.error_message ? err.error_message : "?", body);
+        assert(0);
+    }
     build_zone_index(&a, true);
     if (fix) fix(&a);
     kc_tally_t t = { 0, 0, lint_sink, o };
@@ -568,6 +572,12 @@ static void lint_expect(const char *label, const lint_out_t *o, const char *need
         fprintf(stderr, "lint: %s: no \"%s\" in\n%s", label, needle, o->text);
         assert(0);
     }
+}
+
+/* a key that is not base64: the parser refuses such a line (zone.rdata.unencodable), so the record is changed after the parse */
+static void fix_key_not_base64(zone_arena_t *a) {
+    for (size_t i = 0; i < a->count; i++)
+        if (a->records[i].type_code == 48 && a->records[i].rdata_count == 4) a->records[i].rdata[3] = (char *)"!!!!";
 }
 
 static void fix_tinydns(zone_arena_t *a) {
@@ -620,7 +630,9 @@ static void fix_mutate(zone_arena_t *a) {
         case 7: if (r->type_code == 19) r->rdata_count = 0; break;
         case 8: if (r->type_code == 20) r->rdata_count = 0; break;
         case 9: if (r->type_code == 1) r->type_code = 251; break;
-        case 10: if (r->type_code == 62) r->rdata[3] = (char *)"NOSUCHTYPE"; break;     /* (the parser refuses such a type name now) */
+        case 10: if (r->type_code == 62) r->rdata[3] = (char *)"NOSUCHTYPE"; break;
+        case 11: if (r->type_code == 63) r->rdata[1] = (char *)"300"; break;                 /* ZONEMD scheme and hash algorithm: a text line with 300 is refused by the parser */
+        case 12: if (r->type_code == 63) r->rdata[2] = (char *)"300"; break;     /* (the parser refuses such a type name now) */
         }
     }
 }
@@ -633,7 +645,7 @@ static void test_lint_messages(void) {
     lint_expect("mldsa key", &o, "algorithm 18 (MLDSA44) public key must be 1312 octets, found 4");
     lint_zone(&o, "@ IN RRSIG A 18 2 300 20300101000000 20200101000000 1 a.test. AwEAAQ==\n", NULL, NULL);
     lint_expect("mldsa signature", &o, "algorithm 18 (MLDSA44) signature must be 2420 octets, found 4");
-    lint_zone(&o, "@ IN DNSKEY 257 3 18 !!!!\n", NULL, NULL);
+    lint_zone(&o, "@ IN DNSKEY 257 3 18 AwEAAQ==\n", NULL, fix_key_not_base64);
     lint_expect("mldsa base64", &o, "public key is not valid base64");
     /* NSEC3 chains the server does not use or that are unwise (RFC 5155, RFC 9276) */
     lint_zone(&o, "@ IN NSEC3 2 0 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
@@ -682,6 +694,8 @@ static void test_lint_messages(void) {
         { 8, "x IN ISDN \"150862028003217\"\n", "W ISDN record requires 1 or 2 fields for name 'x.a.test.'" },
         { 9, "x IN A 192.0.2.7\n", "E type 251 is a meta-type and must not appear as a standalone RRset in zone 'a.test.'" },
         { 10, "x IN CSYNC 1 0 A NS\n", "CSYNC record contains unknown type 'NOSUCHTYPE'" },
+        { 11, "x IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n", "ZONEMD scheme '300' is not a valid number (0-255)" },
+        { 12, "x IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n", "ZONEMD hash algorithm '300' is not a valid number (0-255)" },
     };
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         g_mut = shapes[i].mut;

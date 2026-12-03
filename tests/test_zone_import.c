@@ -649,6 +649,7 @@ static void t_metadata_ext(void) {
     qs(b, sizeof(b), "SELECT content FROM domainmetadata WHERE kind = 'X-KARIDNS-FORMAT'");
     CHECK_MSG(strcmp(b, "tinydns") == 0, "format %s", b);
     zi_close(z);
+
 }
 
 static int names_cb(void *ud, const char *n) {
@@ -795,10 +796,10 @@ static void t_bad_input(void) {
         CHECK_HAS(er, "NUL byte");
         if (loaded) zone_arena_destroy(&za);
     }
-    /* a record whose RDATA cannot be written in wire format: the zone checks refuse it (it was dropped without a word, the import went on) */
+    /* a record whose RDATA cannot be written in wire format: the parser refuses the line (it was dropped without a word, the import went on) */
     log_reset();
     CHECK(imp_zone(&o, "example.test", 13, "wks IN WKS 192.0.2.1 TCP nosuchservice 25\n", &r) == ZI_FAIL);
-    LOG_HAS("zone.record.wire");
+    LOG_HAS("zone.rdata.unencodable");
     CHECK(nrec("example.test") == before && serial_of("example.test") == 12);
 }
 
@@ -2169,7 +2170,7 @@ static void t_signer(void) {
         char *bad = signed_text(11, "20300231000000", "20300601000000", K_SOA_TAIL);
         log_reset();
         CHECK(imp_signed(&o, bad, &r) == ZI_FAIL);
-        LOG_HAS("zone.record.wire");
+        LOG_HAS("zone.rdata.unencodable");
         CHECK(meta_n("example.test", "PRESIGNED") == 0);
         free(bad);
     }
