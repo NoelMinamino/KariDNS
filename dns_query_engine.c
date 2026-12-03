@@ -3293,7 +3293,7 @@ static cookie_check_t qe_cookie_check(server_config_t *cfg, const char *client_i
 /* 0.7: a forward or a program zone: the queries for it are relayed to the forwarders or answered by the plugin, so the ANY / RRSIG rules
  * of this server's own answers (TC=1 for ANY over UDP, FORMERR for RRSIG) and nocookie-udp-size do not apply to them */
 static bool qe_relayed_zone(const zone_config_t *z) {
-  return z && z->type && (strcasecmp(z->type, "forward") == 0 || strcasecmp(z->type, "program") == 0);
+  return z && z->type && (dns_ascii_case_eq(z->type, "forward") || dns_ascii_case_eq(z->type, "program"));   /* (no locale lookup: 0.7 form A profile) */
 }
 
 static int build_any_udp_tc_response(uint8_t *res, size_t max_res_len, uint16_t q_offset, edns_info_t *edns, server_config_t *cfg) {

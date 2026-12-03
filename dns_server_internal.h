@@ -872,6 +872,8 @@ enum { DBREG_SH_NONE = 0, DBREG_SH_CONFIG = 1, DBREG_SH_CATALOG = 2 };
 struct zdir_tab {
   zdir_tab_t *gnext;           /* garbage list */
   size_t cap, mask;
+  _Atomic uint32_t dmax;       /* 0.7: no name in the table has more labels than this (raised before an element is put in a slot, never lowered in a table): a lookup
+                                * does not probe a longer suffix of the query name (zref_find_suffix(); "www.z1.test" asks only "z1.test" of a table of two-label zones) */
   _Atomic(zdir_elem_t *) slot[];
 };
 /* the elements the control thread's one-second tick must look at (zone_entry_ticks(): secondaries and catalog members, for their
