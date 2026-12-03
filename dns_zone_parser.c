@@ -1270,10 +1270,107 @@ static bool zone_rdata_name_field(uint16_t type, int j) {
 
 /* finalize: 最上位のファイルの読み込みの最後に、全レコードの前処理キャッシュを作る。
  * $INCLUDE と $GENERATE の行は最上位がまとめて処理するので false で呼ぶ。 */
+/* Text RDATA that encodes to a valid-looking wire form but is not what its type's text form allows: the encoder takes it (a type name it does not know is skipped, a
+ * prefix name that is missing becomes the root) and the record would be served with other data than the zone file says.  zone_text_rdata_invalid() returns the karicheck
+ * code of the rule that is broken and sets *why, or 0. */
+static bool zone_text_decimal(const char *s, bool sign) {
+  if (!s) return false;
+  const char *p = s;
+  if (sign && (*p == '+' || *p == '-')) p++;
+  size_t digits = 0;
+  while (*p >= '0' && *p <= '9') { p++; digits++; }
+  if (sign && *p == '.') {
+    p++;
+    while (*p >= '0' && *p <= '9') { p++; digits++; }
+  }
+  return digits > 0 && *p == 0;
+}
+static bool zone_text_type_names(char *const *names, int n) {
+  for (int i = 0; i < n; i++) {
+    if (!names[i]) return false;
+    if (get_type_code(names[i]) != 0) continue;
+    /* a mnemonic or TYPEnnn; TYPE0 is taken as BIND takes it (RFC 4034 does not forbid it in a bit map; the encoder leaves it out) */
+    if (strncasecmp(names[i], "TYPE", 4) != 0 || names[i][4] == '\0') return false;
+    for (const char *p = names[i] + 4; *p; p++)
+      if (*p != '0') return false;
+  }
+  return true;
+}
+static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
+  switch (rec->type_code) {
+    case 19:   /* X25: one <character-string>, the PSDN address, a string of decimal digits (RFC 1183 section 3.1); at least 4 of them, as BIND (x25_19.c) requires (the RFC
+                * says only that it begins with the 3 digit DNIC) */
+      if (rec->rdata_count != 1 || !zone_text_decimal(rec->rdata[0], false) || strlen(rec->rdata[0]) < 4) {
+        *why = "X25 needs one address of at least 4 decimal digits (RFC 1183 section 3.1)";
+        return (int)DC_ZONE_X25_ADDRESS;
+      }
+      return 0;
+    case 27:   /* GPOS: longitude, latitude, altitude, each a decimal number (RFC 1712 section 3).  No range: the RFC's own example ("-32.6882 116.8652 10.0", Perth) has the
+                * latitude first (RFC 1712 section 3 gives the ranges and this order of fields, the example breaks both), so a range check would refuse the RFC's own example; BIND checks nothing; errata of RFC 1712: not checked */
+      if (rec->rdata_count == 3 && (!zone_text_decimal(rec->rdata[0], true) || !zone_text_decimal(rec->rdata[1], true) || !zone_text_decimal(rec->rdata[2], true))) {
+        *why = "GPOS needs three decimal numbers (RFC 1712 section 3)";
+        return (int)DC_ZONE_GPOS_COORDINATE;
+      }
+      return 0;
+    case 46:   /* RRSIG: the type covered is a mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5) */
+      if (rec->rdata_count >= 1 && !zone_text_type_names(rec->rdata, 1)) {
+        *why = "RRSIG type covered is not a type mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5)";
+        return (int)DC_ZONE_RDATA_TYPE_NAME;
+      }
+      return 0;
+    case 47:   /* NSEC: the next name, then the types of the bit maps (RFC 4034 section 4.2) */
+      if (rec->rdata_count >= 2 && !zone_text_type_names(rec->rdata + 1, rec->rdata_count - 1)) {
+        *why = "NSEC type bit map names a type that is not a type mnemonic or TYPEnnn (RFC 4034 section 4.2, RFC 3597 section 5)";
+        return (int)DC_ZONE_RDATA_TYPE_NAME;
+      }
+      return 0;
+    case 50:   /* NSEC3: five fields, then the types (RFC 5155 section 3.2) */
+      if (rec->rdata_count >= 6 && !zone_text_type_names(rec->rdata + 5, rec->rdata_count - 5)) {
+        *why = "NSEC3 type bit map names a type that is not a type mnemonic or TYPEnnn (RFC 5155 section 3.2, RFC 3597 section 5)";
+        return (int)DC_ZONE_RDATA_TYPE_NAME;
+      }
+      return 0;
+    case 62:   /* CSYNC: serial, flags, the types of the bit map (RFC 7477 section 2.1.1) */
+      if (rec->rdata_count >= 3 && !zone_text_type_names(rec->rdata + 2, rec->rdata_count - 2)) {
+        *why = "CSYNC type bit map names a type that is not a type mnemonic or TYPEnnn (RFC 7477 section 2.1.1, RFC 3597 section 5)";
+        return (int)DC_ZONE_RDATA_TYPE_NAME;
+      }
+      return 0;
+    case 38: { /* A6: prefix length, the address suffix unless the prefix is 128, the prefix name unless the prefix is 0 (RFC 2874 section 3.1.1; Historic, RFC 6563) */
+      char *end = NULL;
+      unsigned long pl = rec->rdata_count >= 1 ? strtoul(rec->rdata[0], &end, 10) : 0;
+      if (rec->rdata_count >= 1 && end && *end == '\0' && pl <= 128) {
+        const int want = 1 + (pl < 128 ? 1 : 0) + (pl > 0 ? 1 : 0);
+        if (rec->rdata_count != want) {
+          *why = "A6 needs the prefix length, then the address suffix (not for a prefix of 128) and the prefix name (not for a prefix of 0) (RFC 2874 section 3.1.1)";
+          return (int)DC_ZONE_A6_FIELDS;
+        }
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
+}
+
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
 static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, size_t err_off) {
-  if (!rec || rec->generic_data || !dns_rdata_has_structure_rule(rec->type_code)) return 0;
+  if (!rec || rec->generic_data) return 0;
+  {
+    const char *inv_why = NULL;
+    const int inv = zone_text_rdata_invalid(rec, &inv_why);
+    if (inv) {
+      if (ctx && ctx->err_out) {
+        ctx->err_out->error_message = inv_why;
+        ctx->err_out->error_offset = err_off;
+        ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
+        ctx->err_out->diag_code = inv;
+      }
+      return -1;
+    }
+  }
+  if (!dns_rdata_has_structure_rule(rec->type_code)) return 0;
   uint8_t *sb = malloc(65535);
   if (!sb) return 0;   /* (the publish step, validate_zone_rdata(), checks it again) */
   dns_rdata_fault_t kind = DNS_RDF_OK;

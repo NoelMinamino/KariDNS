@@ -1878,6 +1878,10 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   `zone.caa.tag-syntax`, `zone.zonemd.digest-length`, `zone.tlsa.data-length`; a text form the parser refuses is `zone.syntax`).
   A text APL item that is not `[!]family:address/prefix` (family 1 or 2, a prefix in range, RFC 3123 §5) is an error of its line, `zone.apl.item`, as the same RDATA is
   refused in the other forms; an APL with no items is valid.
+  Text RDATA that the encoder used to take although its type does not allow it is an error of its line too: an X25 address that is not decimal digits
+  (`zone.x25.address`, RFC 1183 §3.1), a GPOS longitude, latitude or altitude that is not a decimal number (`zone.gpos.coordinate`,
+  RFC 1712 §3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (`zone.rdata.type-name`, RFC 4034 §3.2, §4.2,
+  RFC 3597 §5), and an A6 without its address suffix or prefix name (`zone.a6.fields`, RFC 2874 §3.1.1).
 - **`\# <length> <hex>`** (RFC 3597 §5): the hex digits may be split over any number of tokens, for every type, as far as the
   limit of a record line allows (512 fields; a line with more is a zone file error, use `( )` and fewer, longer tokens).
   The tokens are the RDATA octets whatever the type's own text form is, so the same record with 3 tokens or with 100 is

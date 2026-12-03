@@ -110,7 +110,6 @@ static const char *BIND_ZONES[] = {
     HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAb\n",
     HDR("a.test.") "hip IN HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAQ== rvs.a.test.\n",
     HDR("a.test.") "w IN WKS 192.0.2.1 zzz smtp\n",
-    HDR("a.test.") "c IN CSYNC 1 0 A NOSUCHTYPE\n",
     HDR("a.test.") "@ IN ZONEMD 1 1\n",
     HDR("a.test.") "sub IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n",
     HDR("a.test.") "@ IN DNSKEY 257 3 5 AwEAAQ==\n@ IN CDNSKEY 0 3 0 AA==\n@ IN DNSKEY 256 3 1 AwEAAQ==\n@ IN RRSIG A 3 2 300 20300101000000 20200101000000 1 a.test. AAAA\n",
@@ -621,6 +620,7 @@ static void fix_mutate(zone_arena_t *a) {
         case 7: if (r->type_code == 19) r->rdata_count = 0; break;
         case 8: if (r->type_code == 20) r->rdata_count = 0; break;
         case 9: if (r->type_code == 1) r->type_code = 251; break;
+        case 10: if (r->type_code == 62) r->rdata[3] = (char *)"NOSUCHTYPE"; break;     /* (the parser refuses such a type name now) */
         }
     }
 }
@@ -681,6 +681,7 @@ static void test_lint_messages(void) {
         { 7, "x IN X25 12345\n", "W X25 record requires at least 1 field for name 'x.a.test.'" },
         { 8, "x IN ISDN \"150862028003217\"\n", "W ISDN record requires 1 or 2 fields for name 'x.a.test.'" },
         { 9, "x IN A 192.0.2.7\n", "E type 251 is a meta-type and must not appear as a standalone RRset in zone 'a.test.'" },
+        { 10, "x IN CSYNC 1 0 A NS\n", "CSYNC record contains unknown type 'NOSUCHTYPE'" },
     };
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         g_mut = shapes[i].mut;

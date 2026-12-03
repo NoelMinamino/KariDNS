@@ -570,12 +570,16 @@ the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
 (\fBzone.tlsa.data\-length\fR), the SVCB / HTTPS SvcParams
 (\fBzone.svcb.params\fR), a text APL item that is not
 \fB[!]family:address/prefix\fR with family 1 or 2 and a prefix in range (RFC
-3123 \[u00A7]5, \fBzone.apl.item\fR; an APL with no items is valid); a text form
-with another number of strings (HINFO two, X25 one, ISDN one or two, GPOS three)
-is a syntax error (\fBzone.syntax\fR), as in BIND. The same octets as \fB\e#\fR
-or as a tinydns \fB:\fR line are refused by the parser (\fBzone.syntax\fR), and
-over the wire by the server. As BIND: DS, SSHFP, CAA (BIND errors too); KariDNS
-only: the TLSA / SMIMEA hash sizes
+3123 \[u00A7]5, \fBzone.apl.item\fR; an APL with no items is valid), an X25
+address that is not at least 4 decimal digits (\fBzone.x25.address\fR), a GPOS
+value that is not a decimal number (\fBzone.gpos.coordinate\fR), a type name in
+an RRSIG, NSEC, NSEC3 or CSYNC that is not a mnemonic or \fBTYPEnnn\fR
+(\fBzone.rdata.type\-name\fR), an A6 without its suffix or prefix name
+(\fBzone.a6.fields\fR); a text form with another number of strings (HINFO two,
+X25 one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as
+in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
+by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
+SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
 .IP \(bu 2
 LP (0.7, warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself,
 in the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
@@ -2319,6 +2323,30 @@ its fingerprint type
 .br
 \fIMeaning:\fR the SvcParams of an SVCB or HTTPS record break RFC 9460 (order,
 mandatory, a value of a known key)
+.TP 8
+\fBzone.x25.address\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the address of an X25 record is not a string of at least 4
+decimal digits (RFC 1183 section 3.1, BIND)
+.TP 8
+\fBzone.gpos.coordinate\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a GPOS longitude, latitude or altitude is not a decimal number
+(RFC 1712 section 3)
+.TP 8
+\fBzone.rdata.type\-name\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a type of an RRSIG, NSEC, NSEC3 or CSYNC record is not a type
+mnemonic or TYPEnnn (RFC 4034 sections 3.2 and 4.2, RFC 3597 section 5)
+.TP 8
+\fBzone.a6.fields\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR an A6 record lacks its address suffix or its prefix name, or has
+more fields (RFC 2874 section 3.1.1)
 .TP 8
 \fBzone.apl.item\fR
 \fISeverity:\fR error

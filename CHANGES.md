@@ -318,6 +318,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal
+  digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
+  NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without
+  its address suffix or prefix name (RFC 2874 §3.1.1) were served as they were; `karicheck zone` and the server now refuse them (`zone.x25.address`,
+  `zone.gpos.coordinate`, `zone.rdata.type-name`, `zone.a6.fields`). An A6 with a prefix length of 128 was also served with the prefix name `.` instead of the
+  name written in the line.
 - **`dnsqps` with `-Q` no longer spins a CPU per thread at moderate rates** (#387): a worker with a send slot of 50 microseconds or more (up to 20 kqps per
   thread, 60 kqps with the default 3 threads) waits for the next slot in `ppoll()` (Linux, FreeBSD; `poll()` in milliseconds elsewhere, which keeps the old limit of 200
   microseconds) instead of spinning on the clock. On a Raspberry Pi 4B (FreeBSD 15.1, sender on 2 CPUs, server on the other 2, -T 3): -Q 20k used 1.99 CPUs and
