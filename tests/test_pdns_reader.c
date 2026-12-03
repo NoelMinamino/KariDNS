@@ -588,6 +588,9 @@ static void test_rejections(void) {
     reject("NULL content", R(0, "x.z.test", "A", NULL, 300, 0), "empty content");
     /* RFC 5155 3.1.6: Hash Length 1 to 255; "0" decodes to no octet (fuzz_pdns_content: the zone failed at its encoding, not at the row) */
     reject("NSEC3 next hash of no octet", R(0, "x.z.test", "NSEC3", "1 0 5 AABB 0 A", 300, 0), "cannot be encoded in wire format");
+    /* RFC 3123 5: a text APL item that is not [!]family:address/prefix fails the row at the parser (zone.apl.item), as the wire forms do */
+    reject("APL prefix of 33", R(0, "x.z.test", "APL", "1:192.0.2.0/33", 300, 0), "APL item is not");
+    reject("APL family 3", R(0, "x.z.test", "APL", "3:192.0.2.0/8", 300, 0), "RFC 3123");
     {
         char *big = malloc(PDNS_MAX_CONTENT + 10);
         memset(big, 'a', PDNS_MAX_CONTENT + 9);
