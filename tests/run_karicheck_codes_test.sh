@@ -170,8 +170,7 @@ ZM='AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF
 zfix zone.zonemd.mismatch zm.test '' "@ ZONEMD 1 1 1 $ZM"
 zfix zone.zonemd.duplicate zmd.test '' "@ ZONEMD 1 1 1 $ZM
 @ ZONEMD 1 1 1 $ZM"
-zfix zone.zonemd.hash-invalid zmh.test '' '@ ZONEMD 1 1 300 AABB'
-zfix zone.zonemd.scheme-invalid zms.test '' '@ ZONEMD 1 300 1 AABB'
+# (zone.zonemd.hash-invalid, zone.zonemd.scheme-invalid and zone.csync.type-unknown: a text line with such a value is a parse error since 0.7, zone.rdata.unencodable; the sweep test makes the records)
 zfix zone.wildcard.non-terminal ck.test 'check-dup-records warn; check-wildcard yes; check-mx warn; check-names primary warn;' 'dup A 192.0.2.9
 dup A 192.0.2.9
 a.*.w A 192.0.2.8
@@ -328,6 +327,9 @@ EOF
 # internal.oom: its allocation failures of the zone checks (zone_lint_test_nomem)
 cat > "$T/sweep.txt" <<'EOF'
 internal.oom
+zone.zonemd.hash-invalid
+zone.zonemd.scheme-invalid
+zone.csync.type-unknown
 conf.zone.program-args
 conf.zone.program-user-root
 zone.a.address

@@ -630,7 +630,9 @@ static void fix_mutate(zone_arena_t *a) {
         case 7: if (r->type_code == 19) r->rdata_count = 0; break;
         case 8: if (r->type_code == 20) r->rdata_count = 0; break;
         case 9: if (r->type_code == 1) r->type_code = 251; break;
-        case 10: if (r->type_code == 62) r->rdata[3] = (char *)"NOSUCHTYPE"; break;     /* (the parser refuses such a type name now) */
+        case 10: if (r->type_code == 62) r->rdata[3] = (char *)"NOSUCHTYPE"; break;
+        case 11: if (r->type_code == 63) r->rdata[1] = (char *)"300"; break;                 /* ZONEMD scheme and hash algorithm: a text line with 300 is refused by the parser */
+        case 12: if (r->type_code == 63) r->rdata[2] = (char *)"300"; break;     /* (the parser refuses such a type name now) */
         }
     }
 }
@@ -692,6 +694,8 @@ static void test_lint_messages(void) {
         { 8, "x IN ISDN \"150862028003217\"\n", "W ISDN record requires 1 or 2 fields for name 'x.a.test.'" },
         { 9, "x IN A 192.0.2.7\n", "E type 251 is a meta-type and must not appear as a standalone RRset in zone 'a.test.'" },
         { 10, "x IN CSYNC 1 0 A NS\n", "CSYNC record contains unknown type 'NOSUCHTYPE'" },
+        { 11, "x IN ZONEMD 1 1 1 AABB\n", "ZONEMD scheme '300' is not a valid number (0-255)" },
+        { 12, "x IN ZONEMD 1 1 1 AABB\n", "ZONEMD hash algorithm '300' is not a valid number (0-255)" },
     };
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         g_mut = shapes[i].mut;
