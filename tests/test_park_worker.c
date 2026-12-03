@@ -826,19 +826,42 @@ int main(void) {
                 memset(fr + sizeof(fh), 0, 20);
                 struct iovec fv = { fr, sizeof(fr) };
                 const bool adm0 = g_reply_admit;
+                const uint64_t stale0 = ipcd_total(IPCD_WADMIT_STALE);
                 g_reply_admit = true;
                 CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);                  /* a reply the router does not take ... */
                 usleep(250000);                                              /* ... for 250 ms: the admission closes */
                 QUEUE(3, 0x6450);
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);                 /* paused: nothing read */
                 CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* still busy: worker 0 may read it */
-                g_reply_admit = adm0;
+                /* a thief whose own replies wait for its router (here the same pair) cannot help: it says so, and waits as a paused worker does */
+                w.worker_idx = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED);
+                /* the router takes the reply (its stamp handed back for both workers' entries): worker 0 steals the 3 and reads the socket empty
+                 * after the owner's pause began more than QUERY_ADMIT_MS ago; then 2 more come */
                 uint8_t rf[512];
-                CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);        /* (the router's frame, taken) */
+                CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
+                const uint32_t st = ((const udp_ipc_t *)rf)->sent_ms;
+                CHECK(st != 0);
+                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, st);
+                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st);
+                usleep(600000);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);
+                FRAMES(3);
+                QUEUE(2, 0x6460);
+                /* the owner open again: the thieves kept the socket read, so its 2 queries are fresh, answered, not dropped as stale; short: cleared */
+                w.worker_idx = 1;
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
+                FRAMES(2);
+                CHECK(steal_pick(0, &sa) == -1);
+                g_reply_admit = adm0;
             }
-            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 3);                     /* open again: read short, the mark cleared */
-            FRAMES(3);
-            CHECK(steal_pick(0, &sa) == -1);
+            /* a worker that exits while marked takes its marks with it (nobody polls for it) */
+            CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1);
+            steal_owner_reset(1);
+            CHECK(steal_pick(0, &sa) == -1 && steal_may_sleep(0));
+            steal_awake(0);
+            steal_owner_reset(1);                                            /* (nothing marked: nothing to do) */
+            steal_owner_reset(-1);
             w.worker_idx = 0;
 
             /* a stolen query for the zone that is not in memory parks in the thief's table, with the thief's pair; after the wake-up its answer goes out

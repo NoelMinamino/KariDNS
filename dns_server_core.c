@@ -2549,15 +2549,25 @@ static void reply_age_sent(int fd, uint32_t now) {
  * (async_io_worker_func(): task.active_fd), each stamping its frames when its flush begins, so their frames can reach the queue out of stamp order.  The
  * entry therefore keeps the latest stamp taken, never an older one: an older stamp taken after a newer one would tell the worker that its newer
  * replies still wait, and a paused worker sends nothing that could correct it (re-audit R-I7).  The other way round (a newer stamp taken before the
- * worker's older frame) says "taken" one frame early: at most one batch more is read.  A stamp more than REPLY_SEEN_BACK_MS behind the entry is not a
- * reordering but an entry from long ago (ms times wrap every 49.7 days): it is stored. */
-#define REPLY_SEEN_BACK_MS 10000
+ * worker's older frame) says "taken" one frame early: at most one batch more is read. */
+#define REPLY_SEEN_STALE_MS 10000
+
+/* true: sent_ms replaces the entry cur.  A later stamp (ms times compare modulo 2^32) always; an earlier one never while the entry is live, so a
+ * reordering in a stream can never move it back.  now != 0 (the router's own clock, the same monotonic clock the stamps come from): an entry older
+ * than REPLY_SEEN_STALE_MS is from an idle time and takes any stamp (an entry idle for 24.8 days or more would otherwise look "later" than every new
+ * stamp until the counter came round again).  now == 0: never back (the frames of one batch). */
+STATIC_TEST bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now) {
+  if (sent_ms == 0) return false;
+  if (cur == 0 || (int32_t)(sent_ms - cur) > 0) return true;
+  return now != 0 && (int32_t)(now - cur) > REPLY_SEEN_STALE_MS;
+}
+
 STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
   if (sent_ms == 0 || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
   _Atomic uint32_t *p = &g_replyseen->ms[f][w];
   const uint32_t cur = atomic_load_explicit(p, memory_order_relaxed);
-  const int32_t d = (int32_t)(sent_ms - cur);
-  if (cur == 0 || d > 0 || d < -REPLY_SEEN_BACK_MS) atomic_store_explicit(p, sent_ms, memory_order_relaxed);   /* (a store per ms at most) */
+  if (cur == sent_ms) return;                                       /* (a store per ms at most) */
+  if (reply_stamp_later(cur, sent_ms, admit_now_ms())) atomic_store_explicit(p, sent_ms, memory_order_relaxed);
 }
 
 /* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
@@ -3878,6 +3888,7 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   bool drained = false;
   admit_src_t *const s = &pass->adm_udp[sock_idx];
   const int f = be_udp_reply_router(pass->worker_idx, g_num_frontend_routers);
+  steal_emptied_take(pass->worker_idx, sock_idx, s);    /* (the thieves read it while this worker was paused) */
   while (admit_src_take(pass, s, reply_fd, f, fd)) {    /* (0.7 reply admission: no batch while the replies wait for the router) */
     int served;
     const int n_recv = udp_rx_batch(pass, fd, sock_idx, reply_fd, &served);
@@ -3911,6 +3922,7 @@ typedef struct {
   _Atomic int kq1;
   _Atomic bool cold;
   alignas(64) _Atomic uint64_t lent;
+  _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* (reply admission on) when a thief last read this worker's socket a empty: written by the thieves */
 } steal_slot_t;
 static steal_slot_t g_steal[KARIDNS_WORKER_THREADS_MAX];
 static _Atomic int g_steal_nbusy;
@@ -3925,6 +3937,22 @@ bool steal_on(void) { return g_steal_workers >= 2; }
 
 void steal_register(int w, int kq) {
   if (w >= 0 && w < g_steal_workers) atomic_store_explicit(&g_steal[w].kq1, kq >= 0 ? kq + 1 : 0, memory_order_release);
+}
+
+/* At the worker's exit: a mark can outlive a call of worker_udp_rx() (an admission pause leaves it), so the exit clears it, or g_steal_nbusy would
+ * stay above 0 and keep every other worker polling */
+void steal_owner_reset(int w) {
+  if (w < 0 || w >= g_steal_workers) return;
+  if (atomic_exchange_explicit(&g_steal[w].busy, 0, memory_order_relaxed) != 0) atomic_fetch_sub_explicit(&g_steal_nbusy, 1, memory_order_seq_cst);
+}
+
+/* The owner before its batches of socket a: while it was paused its mark stayed and the thieves read the socket; their last empty read is as good
+ * as its own (admit_src_take() drops a paused source's queries only when nobody read it empty for QUERY_ADMIT_MS: queries that the thieves kept
+ * fresh are not stale) */
+void steal_emptied_take(int w, int a, admit_src_t *s) {
+  if (!g_reply_admit || !s->paused || w < 0 || w >= g_steal_workers || a < 0 || a >= MAX_BIND_ADDRS) return;
+  const uint32_t e = atomic_load_explicit(&g_steal[w].emptied_ms[a], memory_order_relaxed);
+  if (e != 0 && (int32_t)(e - s->drained_ms) > 0) s->drained_ms = e;
 }
 
 /* The cold flag of slot s is cleared if it was set (and the count follows): true when this call cleared it */
@@ -4020,9 +4048,11 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   if (victim < 0 || victim >= g_steal_workers || victim == self || self < 0 || self >= g_steal_workers || a < 0 || a >= g_be_udp_count ||
       a >= MAX_BIND_ADDRS || g_be_udp_fds[victim][a] < 0)
     return 0;
-  if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return 0;   /* (0.7: this worker's replies wait for its router) */
+  if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return STEAL_ADMIT_CLOSED;   /* (0.7: this worker's replies wait for its router) */
   int served;
   const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
+  if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv)))      /* (read empty: the owner, paused, need not drop what comes after) */
+    atomic_store_explicit(&g_steal[victim].emptied_ms[a], pass->adm_now ? pass->adm_now : admit_now_ms(), memory_order_relaxed);
   if (served > 0) {
     steal_slot_t *me = &g_steal[self];
     atomic_store_explicit(&me->stolen, atomic_load_explicit(&me->stolen, memory_order_relaxed) + (uint64_t)served, memory_order_relaxed);
@@ -4297,7 +4327,7 @@ worker_startup_success:;
      * so that a worker that falls behind can wake it (steal_may_sleep() false: one became busy meanwhile) */
     struct timespec steal_ts;
     if (steal_active && (steal_mode != STEAL_BLOCK || !steal_may_sleep(w))) {
-      const long steal_ns = steal_mode == STEAL_WARM ? (long)STEAL_POLL_US * 1000L : 0L;
+      const long steal_ns = steal_mode == STEAL_WARM ? (long)STEAL_POLL_US * 1000L : steal_mode == STEAL_ADMIT ? IPC_REPLY_PAUSE_US * 1000L : 0L;
       if (!park_tp || park_tp->tv_sec > 0 || park_tp->tv_nsec > steal_ns) {
         steal_ts.tv_sec = 0;
         steal_ts.tv_nsec = steal_ns;
@@ -5199,7 +5229,8 @@ process_tcp_client: ;
       int steal_addr = -1, got = 0;
       const int victim = steal_pick(w, &steal_addr);
       if (victim >= 0) got = worker_udp_steal(&pass, victim, steal_addr, be_reply_fd);   /* (the pass's flags: this turn's snapshot, above) */
-      steal_mode = steal_thief_step(&steal_thief, w, got);
+      /* (its own replies wait for its router: it cannot help now, and polling every STEAL_POLL_US would take CPU from that router: review of R-I6) */
+      steal_mode = got == STEAL_ADMIT_CLOSED ? STEAL_ADMIT : steal_thief_step(&steal_thief, w, got);
     }
     if (park_on) park_service(&pass, kq);        /* D1a: wake-ups, deadlines, the parked requests that are done */
   }
@@ -5207,7 +5238,10 @@ process_tcp_client: ;
     park_unregister_worker(ctx->thread_id);
     park_free(&park);
   }
-  if (steal_active) steal_register(w, -1);       /* (no wake-up goes to the kqueue once it is closed) */
+  if (steal_active) {
+    steal_owner_reset(w);                        /* (its marks: nobody polls for a worker that is gone) */
+    steal_register(w, -1);                       /* (no wake-up goes to the kqueue once it is closed) */
+  }
   close(kq);
   free(tcp_res_buf);
   pthread_exit(NULL);
@@ -8562,7 +8596,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             /* the socket the reply leaves from (hostile input: an index that names no socket of this router, or the socket of a worker whose replies go
              * to another router, is dropped and counted; udp-receive backend: the replying worker's socket of that listen address) */
             /* (a time the Backend wrote: only handed back to it, never acted on here; the latest of the batch, as reply_seen_publish() keeps it) */
-            if (msg->sent_ms != 0 && (seen_ms == 0 || (int32_t)(msg->sent_ms - seen_ms) > 0)) seen_ms = msg->sent_ms;
+            if (reply_stamp_later(seen_ms, msg->sent_ms, 0)) seen_ms = msg->sent_ms;
             const int sfd = router_reply_fd(worker_idx, msg->sock_fd_idx, local_udp_fds, local_num_udp_fds);
             if (sfd < 0) {
               ipcd_add(IPCD_RREP_BADSOCK, 1);

@@ -3012,11 +3012,17 @@ static void test_reply_admission(void) {
     reply_seen_publish(1, 3, newer - 40);                                    /* (the thread's frame, stamped 40 ms earlier, taken last) */
     usleep(250000);
     assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1);
-    /* an entry far behind (more than REPLY_SEEN_BACK_MS: from long ago, not a reordering) is replaced: the worker's reply counts as waiting */
+    /* however far back the stamp (a sender stalled for long): a live entry never goes back, so the worker is not left paused */
     reply_seen_publish(1, 3, newer - 20000);
-    assert(!reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1 + 1);
-    reply_seen_publish(1, 3, newer);
-    assert(reply_admit(&pass, sv[0], 1));
+    assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1);
+    /* the rule itself (reply_stamp_later(cur, sent, now)): later always, ms times modulo 2^32; earlier never while the entry is live by the router's
+     * clock; an entry idle for more than 10 s takes any stamp (an entry idle for 24.8 days or more looks "later" than every new stamp); now 0 (the
+     * frames of one batch): never back; a stamp 0 (no time: admission off) never */
+    assert(reply_stamp_later(0, 5, 0) && reply_stamp_later(100, 101, 0) && !reply_stamp_later(100, 100, 0) && !reply_stamp_later(100, 99, 0));
+    assert(reply_stamp_later(0xFFFFFFF0u, 0x10u, 0) && !reply_stamp_later(0x10u, 0xFFFFFFF0u, 0));
+    assert(!reply_stamp_later(5000, 4000, 5100) && !reply_stamp_later(5000, 4000, 15000));
+    assert(reply_stamp_later(5000, 4000, 15001) && reply_stamp_later(5000, 4000, 5000u + 0x80000000u));
+    assert(!reply_stamp_later(5000, 0, 99999) && !reply_stamp_later(0, 0, 0));
 
     /* a source left unread: waiting while closed, read again when open, its queries read empty without an answer only when paused and not read empty for 500 ms */
     int in[2];

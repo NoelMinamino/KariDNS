@@ -1949,17 +1949,21 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd);
 #define STEAL_POLL_US 100u                   /* a warm thief looks again after this while some worker is busy */
 #define STEAL_LINGER_POLLS 5                 /* ... and for this many looks after the last busy one, then sleeps until woken */
 #define STEAL_WAKE_IDENT 0x7374656cu         /* "stel": EVFILT_USER on a sleeping worker's kqueue (a worker became busy) */
-enum { STEAL_BLOCK = 0, STEAL_WARM = 1, STEAL_NOW = 2 };   /* steal_thief_step(): how the next kevent() waits */
+enum { STEAL_BLOCK = 0, STEAL_WARM = 1, STEAL_NOW = 2, STEAL_ADMIT = 3 };   /* how the next kevent() waits (steal_thief_step(); STEAL_ADMIT: the thief's own
+                                                                             * replies wait for its router: it looks again after IPC_REPLY_PAUSE_US) */
+#define STEAL_ADMIT_CLOSED (-1)            /* worker_udp_steal(): this worker's replies wait for its router, nothing read */
 typedef struct { int linger; } steal_thief_t;
 void steal_setup(int workers);               /* the Backend before the workers start: on with udp-receive backend and 2 or more workers */
 bool steal_on(void);
 void steal_register(int w, int kq);          /* the worker's kqueue, for the wake-up (-1: none, at the worker's exit) */
+void steal_owner_reset(int w);               /* at the worker's exit: its busy marks cleared (they outlive a call since R-I6) */
+void steal_emptied_take(int w, int a, admit_src_t *s);   /* the owner before its batches of socket a: a thief's later empty read counts as its own */
 int steal_owner_note(int w, int a, int full_batches, bool drained);   /* the owner after a batch of its socket a; returns the workers woken (0 or 1) */
 int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 */
 bool steal_may_sleep(int self);              /* before a kevent() without a timeout: false = a worker is busy, do not sleep */
 void steal_awake(int self);                  /* after the kevent() */
 int steal_thief_step(steal_thief_t *t, int self, int got);   /* after a steal round that read `got` datagrams: STEAL_* */
-int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* one batch of worker victim's socket a: the datagrams read */
+int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* one batch of worker victim's socket a: the datagrams read (STEAL_ADMIT_CLOSED) */
 uint64_t steal_stolen(int w);                /* the queries worker w ran from other workers' sockets (ipcworker.<w>.stolen) */
 uint64_t steal_lent(int w);                  /* the queries other workers ran from worker w's sockets (ipcworker.<w>.lent) */
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
@@ -2128,6 +2132,7 @@ extern size_t g_ipc_pack_max;
 extern bool g_reply_admit;
 uint32_t admit_now_ms(void);
 uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now);
+bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);
 void reply_seen_publish(int f, int w, uint32_t sent_ms);
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
