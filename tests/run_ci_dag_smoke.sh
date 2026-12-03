@@ -46,6 +46,20 @@ check "multiple UDP queries" "MULTI-SERVER COMPARISON" ttl-test.example A @127.0
 check "multiple TCP queries" "MULTI-SERVER COMPARISON" ttl-test.example A @127.0.0.1,127.0.0.1 -p "$PORT" +tcp
 check "zone transfer" "XFR size" axfr.example AXFR @127.0.0.1 -p "$PORT"
 
+# a port nobody listens on: the refusal is reported at once, with the reason, on every OS (Windows: the failed connect is in select()'s except set, and
+# the errors are Winsock codes, not errno), not after the 10 s that +time=10 allows
+DEADPORT=$((PORT + 7))
+for tr in "+tcp" ""; do
+    t0=$(date +%s)
+    out=$("$DAG" ttl-test.example A @127.0.0.1 -p "$DEADPORT" $tr +time=10 +tries=1 +nohexdump 2>&1)
+    t1=$(date +%s)
+    printf '%s\n' "$out"
+    if [ "$((t1 - t0))" -gt 6 ] || ! printf '%s\n' "$out" | grep -qi "refused\|actively refused\|no connection could be made"; then
+        echo "FAIL: a refused ${tr:-UDP} query: $((t1 - t0)) s, no 'refused' in the output"
+        FAILED=1
+    fi
+done
+
 if [ "$FAILED" -ne 0 ]; then
     echo "FAIL: dag CI smoke test"
     exit 1

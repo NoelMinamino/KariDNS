@@ -3146,9 +3146,12 @@ static int dag_tcp_check_answer(int sock, const uint8_t *pkt, size_t pkt_len, ui
         dag_dump_discarded(resp, (size_t)*n, "TCP", server, port);
         if (((pkt[2] >> 3) & 0x0F) == ((resp[2] >> 3) & 0x0F)) return 1; /* question mismatch */
         errno = 0;
+#ifdef _WIN32
+        WSASetLastError(0);
+#endif
         *n = sock >= 0 ? do_tcp_recv_response(sock, resp, resp_cap) : -1;
         if (*n <= 0) {
-            bool timed_out = (errno == EAGAIN || errno == EWOULDBLOCK);
+            bool timed_out = dag_sockerr_is_timeout(dag_sockerr());
             printf(";; communications error to %s#%d: %s\n", g_last_server_ip[0] ? g_last_server_ip : server, port,
                    timed_out ? "timed out" : "end of file");
             return -1;
