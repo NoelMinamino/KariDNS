@@ -176,7 +176,8 @@ PID1=$!
 echo "[+] Starting Server 2 on 127.0.0.1:$PORT2..."
 ./karidns -f -c "$CONF2" > "$LOG2" 2>&1 &
 PID2=$!
-sleep 1
+kari_wait_port "$PORT1" || true
+kari_wait_port "$PORT2" || true
 
 if ! kill -0 "$PID1" 2>/dev/null; then
     echo "FAIL: Server 1 failed to start. Log:"
