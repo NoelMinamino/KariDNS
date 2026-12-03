@@ -126,7 +126,8 @@ waitfor 120 stored_n "$NZ" && pass "the store holds all $NZ zones" || fail "the 
 # before the pass listed it is looked up by name and stored with its body (store.lookup.found); the pass then finds it the same (store.recon.pass.same) and writes nothing, or, when the
 # lookup's record came while the pass looked at the name, decides it on its own (counted created, not in a group); the calls of the pass that skip such zones carry fewer entries.  On a
 # fast disk the pass outruns the burst (same 0, 30000 entries in 938 records); on UFS beside a dd/sync loop the burst came first for 3009 to 5000 zones (25000 entries in 782 records,
-# 26239 in 1727; in 3 of about 60 runs 7 to 10 entries were neither in a group nor the same, every zone stored all the same).  So: every entry of the pass is decided (none failed or skipped), the groups hold the created
+# 26239 in 1727).  A lookup answered before the pass began is not marked for it (lk_mark() marks only during a pass): when the pass reaches the zone before the lookup's body is committed, the
+# record is KNOWN with the entry's stamp and the pass counts it pending (store.recon.pass.pending: 1 to 11 entries in 15 of 75 runs on UFS beside dd, every zone stored all the same).  So: every entry of the pass is decided (none failed or skipped), the groups hold the created
 # entries but those a lookup had a record of, 32 at most a record, and the records are no more than the calls of 32 plus one for each zone the lookups brought.
 grp_read() {
     GE=$(sf store.recon.group_entries); GR=$(sf store.recon.group_records); GS=$(sf store.recon.pass.same); GC=$(sf store.recon.pass.created); GL=$(sf store.lookup.found)
