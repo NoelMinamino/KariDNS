@@ -14,7 +14,7 @@
 
 enum { O_SERVER = 1, O_PORT, O_BIND, O_FILE, O_ZONES, O_TIME, O_RUNS, O_COUNT, O_THREADS, O_SOCKETS, O_INFLIGHT, O_RATE, O_TIMEOUT, O_INTERVAL,
        O_BATCH, O_IO, O_JSON, O_NULL, O_REFLECT, O_ZIPF, O_MISS, O_MISSPOOL, O_QTYPES, O_SEED, O_NOPIN, O_CPUBASE, O_IFACE, O_SRCMAC, O_HOPMAC,
-       O_HOP, O_QUEUE, O_SPORT, O_XDPMODE, O_VERBOSE, O_HELP, O_VERSION, O_NORC, O_ALLOWANY, O_FRAMEMEM, O_AGENT, O_AGENTS, O_AGENTKEY, O_AGENTTO, O_NOLOCAL, O_AGENTNOKEY };
+       O_HOP, O_QUEUE, O_SPORT, O_XDPMODE, O_VERBOSE, O_HELP, O_VERSION, O_NORC, O_ALLOWANY, O_FRAMEMEM, O_AGENT, O_AGENTS, O_AGENTKEY, O_AGENTTO, O_NOLOCAL, O_AGENTNOKEY, O_PIPELINE, O_REFLCLOSE };
 
 typedef struct { const char *lname; char sname; int has_arg; int id; } optdef_t;   /* has_arg: 0 none, 1 required, 2 only as --name=value */
 
@@ -30,6 +30,7 @@ static const optdef_t OPTS[] = {
     {"ignore-rc", 'r', 0, O_NORC},
     {"allow-any-source", 0, 0, O_ALLOWANY}, {"frame-mem", 0, 1, O_FRAMEMEM}, {"agent", 0, 1, O_AGENT}, {"agents", 0, 1, O_AGENTS},
     {"agent-key", 0, 1, O_AGENTKEY}, {"agent-timeout", 0, 1, O_AGENTTO}, {"no-local", 0, 0, O_NOLOCAL}, {"agent-no-key", 0, 0, O_AGENTNOKEY},
+    {"pipeline", 0, 1, O_PIPELINE}, {"reflect-close-after", 0, 1, O_REFLCLOSE},
 };
 
 /* ---------------------------------------------------------------- small parsers */
@@ -238,6 +239,7 @@ void dq_cfg_default(dq_cfg_t *c) {
     c->timeout = 5;
     c->zipf = 1.0;
     c->sockets = 1;
+    c->pipeline = 1;
     c->batch = 64;
     c->sport_base = 40000;
     c->frame_mem_mb = 1024;
@@ -308,7 +310,7 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     case O_RUNS: if (!dq_parse_u64(val, &u, 1000000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 1000000000"); c->runs = u; break;
     case O_COUNT: if (!dq_parse_u64(val, &u, UINT64_MAX / 2) || u == 0) return badr(err, errlen, d->lname, val, "1 or more"); c->count = u; break;
     case O_THREADS: if (!dq_parse_u64(val, &u, 256) || u == 0) return badr(err, errlen, d->lname, val, "1 to 256 worker threads"); c->threads = (unsigned)u; break;
-    case O_SOCKETS: if (!dq_parse_u64(val, &u, DQ_MAXCHAN) || u == 0) return badr(err, errlen, d->lname, val, "1 to %d sockets (source ports) per thread: -T threads times -c sockets in all", DQ_MAXCHAN); c->sockets = (unsigned)u; break;
+    case O_SOCKETS: if (!dq_parse_u64(val, &u, DQ_MAXSOCK) || u == 0) return badr(err, errlen, d->lname, val, "1 to %d sockets (source ports) per thread; -T threads times -c sockets must also fit the open-file limit", DQ_MAXSOCK); c->sockets = (unsigned)u; break;
     case O_INFLIGHT: if (!dq_parse_u64(val, &u, 100000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 100000000"); c->inflight = u; break;
     case O_RATE: if (!dq_parse_u64(val, &u, 1000000000000ull) || u == 0) return badr(err, errlen, d->lname, val, "1 to 1000000000000 queries per second in all"); c->rate = u; break;
     case O_TIMEOUT: if (!dq_parse_dbl(val, &x, 0.001, 3600)) return badr(err, errlen, d->lname, val, "0.001 to 3600 seconds"); c->timeout = x; break;
@@ -362,6 +364,8 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     case O_AGENT: if (!*val || !cpy(c->agent, sizeof c->agent, val)) return bad(err, errlen, d->lname, val); break;
     case O_AGENTS: if (!*val || !cpy(c->agents, sizeof c->agents, val)) return bad(err, errlen, d->lname, val); break;
     case O_AGENTKEY: if (!*val || !cpy(c->agent_key, sizeof c->agent_key, val)) return bad(err, errlen, d->lname, val); break;
+    case O_PIPELINE: if (!dq_parse_u64(val, &u, 65535) || u == 0) return badr(err, errlen, d->lname, val, "1 to 65535 queries outstanding per TCP connection"); c->pipeline = (unsigned)u; break;
+    case O_REFLCLOSE: if (!dq_parse_u64(val, &u, 1000000000)) return badr(err, errlen, d->lname, val, "0 (never) to 1000000000 answers"); c->reflect_close_after = (unsigned)u; break;
     case O_AGENTTO: if (!dq_parse_dbl(val, &x, 0.1, 3600)) return badr(err, errlen, d->lname, val, "0.1 to 3600 seconds"); c->agent_timeout = x; break;
     case O_NOLOCAL: c->no_local = true; break;
     case O_AGENTNOKEY: c->agent_no_key = true; break;
@@ -479,7 +483,11 @@ int dq_load_rc(dq_cfg_t *c, char *err, size_t errlen) {
 
 int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {
     if (c->help || c->version) return 0;
-    if (c->reflect[0]) return 0;
+    if (c->reflect[0]) {
+        if (c->reflect_close_after && !c->qo.tcp) { snprintf(err, errlen, "--reflect-close-after is for the TCP reflector: --reflect ADDR:PORT +tcp"); return -1; }
+        return 0;
+    }
+    if (c->reflect_close_after) { snprintf(err, errlen, "--reflect-close-after belongs to --reflect ADDR:PORT +tcp"); return -1; }
     char hb[160];
     int hp;
     if (c->agent[0]) {   /* an agent takes its work from the controller */
@@ -517,6 +525,18 @@ int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {
     if (c->null_target && (c->io == DQ_IO_XDP || c->io == DQ_IO_NETMAP)) {
         snprintf(err, errlen, "--null-target runs on loopback: use --io=sendto or mmsg (a kernel-bypass path needs a real interface; see docs/dnsqps.md)");
         return -1;
+    }
+    if (c->qo.keepopen && !c->qo.tcp) { snprintf(err, errlen, "+keepopen keeps TCP connections open: it needs +tcp"); return -1; }
+    if (c->pipeline > 1 && !(c->qo.tcp && c->qo.keepopen)) {
+        snprintf(err, errlen, "--pipeline %u: queries wait on a connection only with +tcp +keepopen (with +tcp alone every query has its own connection)", c->pipeline);
+        return -1;
+    }
+    if (c->qo.tcp) {   /* RFC 7766: DNS over TCP runs on stream sockets, whatever the kernel-bypass paths do with datagrams */
+        if (c->io != DQ_IO_AUTO || c->iface[0] || c->srcpfx.on) {   /* (--io=sendto|mmsg would be taken and ignored: refused too) */
+            snprintf(err, errlen, "+tcp runs on stream sockets of its own: --io, --iface and -b ADDR/LEN choose a datagram path and do not apply (the kernel-bypass paths send UDP only)");
+            return -1;
+        }
+        if (c->null_sink) { snprintf(err, errlen, "--null-target=sink takes no TCP: a sink never answers or closes (use --null-target=reflect)"); return -1; }
     }
     if (c->srcpfx.on) {
         if (c->null_target || c->io == DQ_IO_SENDTO || c->io == DQ_IO_MMSG || (c->io == DQ_IO_AUTO && !c->iface[0])) {

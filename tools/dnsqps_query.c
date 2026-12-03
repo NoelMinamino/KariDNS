@@ -53,6 +53,8 @@ static bool parse_subnet(dq_qopts_t *o, const char *v) {
 }
 
 static bool *bool_field(dq_qopts_t *o, const char *k) {
+    if (!strcmp(k, "tcp") || !strcmp(k, "vc")) return &o->tcp;   /* dig's +tcp / +vc: the whole run, not a query-file line */
+    if (!strcmp(k, "keepopen")) return &o->keepopen;
     if (!strcmp(k, "edns")) return &o->edns;
     if (!strcmp(k, "dnssec")) return &o->dnssec;
     if (!strcmp(k, "nsid")) return &o->nsid;
@@ -342,6 +344,7 @@ static int add_line(dq_qtab_t *t, const dq_cfg_t *c, char *line, size_t lineno, 
         char e2[120];
         if (dq_qopts_parse_tok(&o, toks[i], e2, sizeof e2) < 0) { snprintf(err, errlen, "line %zu: %s", lineno, e2); return -1; }
     }
+    if (o.tcp != c->qo.tcp || o.keepopen != c->qo.keepopen) { snprintf(err, errlen, "line %zu: +tcp and +keepopen are for the whole run (the command line), not for a query", lineno); return -1; }
     dq_prof_t pr;
     if (!dq_prof_make(&pr, &o)) { snprintf(err, errlen, "line %zu: the options do not fit", lineno); return -1; }
     int pi = find_prof(t, &pr);

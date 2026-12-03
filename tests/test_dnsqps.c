@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -211,6 +213,7 @@ static void test_chan(void) {
     dq_chan_t ch;
     memset(&ch, 0, sizeof ch);
     ch.sent_ns = calloc(DQ_SLOTS, sizeof(uint64_t));
+    ch.mask = DQ_SLOTS - 1;
     CHECK(ch.sent_ns != NULL);
     /* slot 0 is sent at t = 1000 and never answered; the next 65535 queries are answered at once */
     CHECK(dq_chan_room(&ch, 1) == 1);
@@ -235,6 +238,58 @@ static void test_chan(void) {
     ch.inflight = DQ_SLOTS;
     CHECK(dq_chan_room(&ch, 32) == 0);
     free(ch.sent_ns);
+    /* a channel of a worker with many: fewer slots, the same rules (an ID is the slot) */
+    CHECK(dq_chan_slots(1) == DQ_SLOTS && dq_chan_slots(64) == DQ_SLOTS && dq_chan_slots(1024) == 4096 && dq_chan_slots(60000) == 1024);
+    memset(&ch, 0, sizeof ch);
+    ch.sent_ns = calloc(1024, sizeof(uint64_t));
+    ch.mask = 1023;
+    CHECK(ch.sent_ns != NULL && dq_chan_room(&ch, 8) == 8);
+    for (unsigned i = 0; i < 1023; i++) ch.sent_ns[i] = 5;   /* all busy but slot 1023 */
+    ch.inflight = 1023;
+    CHECK(dq_chan_room(&ch, 8) == 1 && (ch.next & ch.mask) == 1023);
+    ch.sent_ns[1023] = 5;
+    ch.inflight = 1024;
+    CHECK(dq_chan_room(&ch, 8) == 0);
+    free(ch.sent_ns);
+    /* the stamps of a send wrap with the channel's own mask (a worker with 128 channels has 32768 slots each, not 65536: the stamps used to be written with the
+     * mask of 65536 slots, past the array, after 32768 queries on a channel); the array is exactly its slots long, so a write beyond it is for ASan to find */
+    memset(&ch, 0, sizeof ch);
+    ch.mask = dq_chan_slots(128) - 1;
+    CHECK(ch.mask == 32767);
+    ch.sent_ns = calloc((size_t)ch.mask + 1, sizeof(uint64_t));
+    CHECK(ch.sent_ns != NULL);
+    ch.next = 32760;
+    dq_chan_mark(&ch, 0, 16, 77);
+    CHECK(ch.sent_ns[32760] == 77 && ch.sent_ns[32767] == 77 && ch.sent_ns[0] == 77 && ch.sent_ns[7] == 77 && ch.sent_ns[8] == 0);
+    dq_chan_mark(&ch, 10, 16, 0);   /* a send that took 10 of 16: the six after them are cleared again */
+    CHECK(ch.sent_ns[32769 & ch.mask] == 77 && ch.sent_ns[(32760 + 10) & ch.mask] == 0 && ch.sent_ns[7] == 0);
+    ch.next = 0xFFFFFFF8u;   /* the counter wraps too */
+    ch.mask = 1023;
+    free(ch.sent_ns);
+    ch.sent_ns = calloc(1024, sizeof(uint64_t));
+    dq_chan_mark(&ch, 0, 16, 5);
+    CHECK(ch.sent_ns[1023 & 0xFFFFFFF8u] == 5 && ch.sent_ns[7] == 5);
+    free(ch.sent_ns);
+    /* answers of a pipeline come in any order, and a second answer to an ID is nobody's */
+    memset(&ch, 0, sizeof ch);
+    ch.mask = 1023;
+    ch.sent_ns = calloc(1024, sizeof(uint64_t));
+    for (uint32_t id = 10; id < 14; id++) ch.sent_ns[id] = 100 + id;
+    ch.inflight = 4;
+    uint64_t st = 0;
+    CHECK(dq_chan_take(&ch, 12, &st) && st == 112 && ch.inflight == 3);
+    CHECK(dq_chan_take(&ch, 10, &st) && st == 110);
+    CHECK(!dq_chan_take(&ch, 12, &st) && ch.inflight == 2);   /* a duplicate */
+    CHECK(!dq_chan_take(&ch, 500, &st) && !dq_chan_take(&ch, 1024, &st) && !dq_chan_take(&ch, 65535, &st));   /* an ID that is free, or was never given out */
+    CHECK(dq_chan_take(&ch, 13, &st) && dq_chan_take(&ch, 11, &st) && ch.inflight == 0);
+    /* a connection lost with queries on it: all of them are given up */
+    ch.sent_ns[3] = ch.sent_ns[900] = 7;
+    ch.inflight = 2;
+    CHECK(dq_chan_drop(&ch) == 2 && ch.inflight == 0 && ch.sent_ns[3] == 0 && ch.sent_ns[900] == 0 && dq_chan_drop(&ch) == 0);
+    free(ch.sent_ns);
+    CHECK(dq_fd_limit() >= 16);
+
+
 }
 
 static void test_opts(void) {
@@ -256,7 +311,7 @@ static void test_opts(void) {
     char *bad[][3] = { { "-Z", NULL, NULL }, { "--rate", NULL, NULL }, { "-Q", "0", NULL }, { "+bogus", NULL, NULL }, { "--io", "rio", NULL }, { "-p", "70000", NULL },
                        { "--rate=", NULL, NULL }, { "--json=1", NULL, NULL }, { "-jv", NULL, NULL }, { "stray", NULL, NULL }, { "--xdp-mode", "fast", NULL },
                        { "--next-hop-mac", "zz", NULL }, { "--qtypes", "A:0", NULL }, { "--qtypes", "NOSUCH", NULL }, { "--null-target=x", NULL, NULL },
-                       { "--reflect", "70000", NULL }, { "-t", "-1", NULL }, { "--time", "nan", NULL }, { "-T", "0", NULL }, { "-c", "65", NULL }, { "-B", "1025", NULL },
+                       { "--reflect", "70000", NULL }, { "-t", "-1", NULL }, { "--time", "nan", NULL }, { "-T", "0", NULL }, { "-c", "60001", NULL }, { "-B", "1025", NULL },
                        { "@", NULL, NULL }, { "--miss", "1.5", NULL }, { "--sport-base", "80", NULL }, { "-q", NULL, NULL } };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         int n = bad[i][1] ? 2 : 1;
@@ -1371,6 +1426,383 @@ static void test_result_msgs(void) {
     free(txt);
 }
 
+/* ---------------------------------------------------------------- DNS over TCP (RFC 7766, RFC 1035 4.2.2) */
+/* a stream of messages (a header-sized answer, a longer one, a length of 0, a message shorter than a header) in the chunks of every size: the same messages */
+static size_t tcp_stream(uint8_t *out) {
+    static const uint8_t m1[12] = { 0x12, 0x34, 0x81, 0x80, 0, 1 }, m2[100] = { 0x56, 0x78, 0x81, 0x80 }, m4[5] = { 1, 2, 3, 4, 5 };
+    size_t n = 0;
+    out[n++] = 0; out[n++] = 12; memcpy(out + n, m1, 12); n += 12;
+    out[n++] = 0; out[n++] = 100; memcpy(out + n, m2, 100); n += 100;
+    out[n++] = 0; out[n++] = 0;
+    out[n++] = 0; out[n++] = 5; memcpy(out + n, m4, 5); n += 5;
+    return n;
+}
+
+static void tcp_feed(const uint8_t *s, size_t n, size_t chunk, unsigned *nmsg, size_t lens[8]) {
+    dq_tcp_rx_t rx;
+    dq_tcp_rx_init(&rx);
+    *nmsg = 0;
+    for (size_t off = 0; off < n; ) {
+        size_t c = n - off < chunk ? n - off : chunk, av;
+        uint8_t *sp = dq_tcp_rx_space(&rx, &av);
+        CHECK(sp != NULL && av >= DQ_TCP_READ);
+        memcpy(sp, s + off, c);
+        dq_tcp_rx_commit(&rx, c);
+        off += c;
+        const uint8_t *m;
+        size_t ml;
+        while (dq_tcp_rx_next(&rx, &m, &ml)) {
+            if (*nmsg < 8) lens[*nmsg] = ml;
+            if (ml == 100) CHECK(m[0] == 0x56 && m[1] == 0x78);
+            (*nmsg)++;
+        }
+    }
+    CHECK(!dq_tcp_rx_partial(&rx));
+    dq_tcp_rx_free(&rx);
+}
+
+typedef struct { dq_sock_t s; atomic_bool stop; unsigned close_after; } tcp_refl_arg_t;
+
+static void *tcp_refl_thread(void *p) {
+    tcp_refl_arg_t *a = p;
+    dq_reflect_tcp_loop(a->s, &a->stop, a->close_after);
+    return NULL;
+}
+
+/* what the worker keeps for the connections: the queries outstanding on each channel (inflight), and the drop it is called back with */
+typedef struct { dq_chan_t ch[8]; unsigned dropped[8], ndrops; } tcp_world_t;
+
+static void tw_drop(void *ctx, unsigned chan) {
+    tcp_world_t *w = ctx;
+    w->dropped[chan] += w->ch[chan].inflight;
+    w->ch[chan].inflight = 0;
+    w->ndrops++;
+}
+
+/* sends n queries on chan the way the worker does: the slots are counted after the send */
+static int tw_send(tcp_world_t *w, dq_io_t *io, unsigned chan, const dq_tx_t *tx, unsigned n) {
+    int r = dq_io_tcp.send(io, chan, tx, n);
+    if (r > 0) w->ch[chan].inflight += (unsigned)r;
+    return r;
+}
+
+static int tw_recv(tcp_world_t *w, dq_io_t *io, dq_rx_t *rx, unsigned max, unsigned wait_us) {
+    int g = dq_io_tcp.recv(io, rx, max, wait_us);
+    for (int i = 0; i < g; i++) if (w->ch[rx[i].chan].inflight) w->ch[rx[i].chan].inflight--;
+    return g;
+}
+
+static void run_tcp_io(bool keep, unsigned close_after) {
+    tcp_refl_arg_t ra;
+    char err[200];
+    int port;
+    ra.close_after = close_after;
+    atomic_init(&ra.stop, false);
+    CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ra.s, &port, err, sizeof err) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, tcp_refl_thread, &ra);
+    dq_cfg_t c;
+    dq_cfg_default(&c);
+    c.batch = 16;
+    c.qo.tcp = true;
+    c.qo.keepopen = keep;
+    c.pipeline = 8;
+    dq_target_t tg;
+    CHECK(dq_target_resolve(&tg, &c, "127.0.0.1", port, err, sizeof err) == 0);
+    dq_io_t *io = NULL;
+    tcp_world_t w;
+    memset(&w, 0, sizeof w);
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 2, err, sizeof err) == 0);
+    if (io) {
+        dq_io_tcp.bind(io, w.ch, tw_drop, &w);
+        uint8_t pk[8][40];
+        dq_tx_t tx[8];
+        for (int i = 0; i < 8; i++) {
+            memset(pk[i], 0, sizeof pk[i]);
+            pk[i][1] = (uint8_t)(i + 1);
+            pk[i][5] = 1;
+            tx[i].buf = pk[i];
+            tx[i].len = 40;
+        }
+        dq_rx_t rx[16];
+        unsigned got = 0;
+        dq_counts_t cn;
+        memset(&cn, 0, sizeof cn);
+        CHECK(dq_io_tcp.pick(io, 1) == 1 && dq_io_tcp.pick(io, 0) == 0);
+        if (close_after) {   /* the reflector closes the connection after 3 answers: of 5 queries on it, 2 are never answered, and the worker is told */
+            CHECK(tw_send(&w, io, 1, tx, 5) == 5);
+            for (int tries = 0; tries < 200 && got < 3; tries++) { int g = tw_recv(&w, io, rx, 16, 50000); got += g > 0 ? (unsigned)g : 0; }
+            CHECK(got == 3);
+            int pc = -1;
+            for (int tries = 0; tries < 400 && pc != 1; tries++) {   /* (the close is read, the connect is made: both in recv) */
+                tw_recv(&w, io, rx, 16, 20000);
+                dq_counts_t t2;
+                memset(&t2, 0, sizeof t2);
+                dq_io_tcp.stats(io, &t2);
+                cn.server_closes += t2.server_closes;
+                cn.connects += t2.connects;
+                pc = cn.server_closes ? dq_io_tcp.pick(io, 1) : -1;
+            }
+            CHECK(pc == 1 && cn.server_closes >= 1);
+            CHECK(w.dropped[1] == 2 && w.ch[1].inflight == 0 && w.dropped[0] == 0);   /* the two that were lost are given up at once, nothing else */
+            CHECK(tw_send(&w, io, 1, tx, 1) == 1);
+            got = 0;
+            for (int tries = 0; tries < 200 && got < 1; tries++) { int g = tw_recv(&w, io, rx, 16, 50000); got += g > 0 ? (unsigned)g : 0; }
+            CHECK(got == 1);
+        } else {
+            unsigned want;
+            if (keep) {
+                CHECK(tw_send(&w, io, 1, tx, 8) == 8);   /* the whole pipeline in one write */
+                CHECK(tw_send(&w, io, 1, tx, 1) == 0);   /* ... and no room for a ninth */
+                CHECK(tw_send(&w, io, 0, tx, 2) == 2);
+                want = 10;
+            } else {
+                CHECK(tw_send(&w, io, 1, tx, 8) == 1);   /* one query per connection */
+                CHECK(tw_send(&w, io, 1, tx, 1) == 0);
+                CHECK(tw_send(&w, io, 0, tx, 2) == 1);
+                want = 2;
+            }
+            for (int tries = 0; tries < 200 && got < want; tries++) {
+                int g = tw_recv(&w, io, rx, 16, 50000);
+                CHECK(g >= 0);
+                for (int i = 0; i < g; i++) CHECK(rx[i].len == 40 && rx[i].wire == 0 && (rx[i].buf[2] & 0x80) && rx[i].buf[1] >= 1 && rx[i].buf[1] <= 8 && rx[i].chan < 2);
+                got += g > 0 ? (unsigned)g : 0;
+            }
+            CHECK(got == want);
+            if (keep) {   /* an answer longer than DQ_RXMAX: its first DQ_RXMAX octets are kept, wire says how long it was */
+                static uint8_t big[6000];
+                memset(big, 0, sizeof big);
+                big[1] = 99;
+                big[5] = 1;
+                dq_tx_t bt = { big, sizeof big };
+                CHECK(tw_send(&w, io, 0, &bt, 1) == 1);
+                got = 0;
+                for (int tries = 0; tries < 200 && got < 1; tries++) {
+                    int g = tw_recv(&w, io, rx, 16, 50000);
+                    for (int i = 0; i < g; i++) CHECK(rx[i].len == DQ_RXMAX && rx[i].wire == 6000 && rx[i].buf[1] == 99 && (rx[i].buf[2] & 0x80));
+                    got += g > 0 ? (unsigned)g : 0;
+                }
+                CHECK(got == 1);
+            }
+            if (!keep) {   /* each connection is closed after its answer and made again */
+                for (int tries = 0; tries < 200 && cn.connects < 2; tries++) {
+                    tw_recv(&w, io, rx, 16, 20000);
+                    dq_counts_t t2;
+                    memset(&t2, 0, sizeof t2);
+                    dq_io_tcp.stats(io, &t2);
+                    cn.connects += t2.connects;
+                }
+                CHECK(cn.connects >= 2);
+            }
+            CHECK(w.ndrops == (keep ? 0u : w.ndrops) && w.dropped[0] == 0 && w.dropped[1] == 0);   /* nothing was lost with a connection */
+        }
+        dq_io_tcp.close(io);
+    }
+    atomic_store(&ra.stop, true);
+    pthread_join(th, NULL);
+    close(ra.s);
+}
+
+/* one query per connection, more answers ready than one call takes (-B): the answers of the backlog end their connection too (a second query must not go on it) */
+static void run_tcp_backlog(void) {
+    tcp_refl_arg_t ra;
+    char err[200];
+    int port;
+    ra.close_after = 0;
+    atomic_init(&ra.stop, false);
+    CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ra.s, &port, err, sizeof err) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, tcp_refl_thread, &ra);
+    dq_cfg_t c;
+    dq_cfg_default(&c);
+    c.batch = 2;
+    c.qo.tcp = true;
+    dq_target_t tg;
+    CHECK(dq_target_resolve(&tg, &c, "127.0.0.1", port, err, sizeof err) == 0);
+    dq_io_t *io = NULL;
+    tcp_world_t w;
+    memset(&w, 0, sizeof w);
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 6, err, sizeof err) == 0);
+    if (io) {
+        dq_io_tcp.bind(io, w.ch, tw_drop, &w);
+        uint8_t pk[40];
+        memset(pk, 0, sizeof pk);
+        pk[5] = 1;
+        dq_tx_t tx = { pk, 40 };
+        for (unsigned i = 0; i < 6; i++) { pk[1] = (uint8_t)(i + 1); CHECK(tw_send(&w, io, i, &tx, 1) == 1); }
+        usleep(100000);   /* (all six answers are on their sockets: a call takes two) */
+        dq_rx_t rx[2];
+        unsigned got = 0, ready_after = 0;
+        for (int tries = 0; tries < 50 && got < 6; tries++) {
+            int g = tw_recv(&w, io, rx, 2, 20000);
+            for (int i = 0; i < g; i++) {
+                /* the channel of an answer taken is not offered a query on the connection it came on: the connection is closed (a new one is not up yet) */
+                if (dq_io_tcp.pick(io, rx[i].chan) == (int)rx[i].chan) ready_after++;
+            }
+            got += g > 0 ? (unsigned)g : 0;
+        }
+        CHECK(got == 6);
+        CHECK(ready_after == 0);
+        dq_io_tcp.close(io);
+    }
+    atomic_store(&ra.stop, true);
+    pthread_join(th, NULL);
+    close(ra.s);
+}
+
+/* a server that accepts and closes at once: the client does not reconnect as fast as it can (the wait of a failure doubles) */
+static void *tcp_accept_close_thread(void *p) {
+    tcp_refl_arg_t *a = p;
+    while (!atomic_load(&a->stop)) {
+        struct timeval tv = { 0, 5000 };
+        fd_set fs;
+        FD_ZERO(&fs);
+        FD_SET(a->s, &fs);
+        if (select(a->s + 1, &fs, NULL, NULL, &tv) > 0) {
+            int s = accept(a->s, NULL, NULL);
+            if (s >= 0) { a->close_after++; close(s); }   /* (close_after counts the accepts here) */
+        }
+    }
+    return NULL;
+}
+
+static void run_tcp_storm(void) {
+    tcp_refl_arg_t ra;
+    char err[200];
+    int port;
+    ra.close_after = 0;
+    atomic_init(&ra.stop, false);
+    CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ra.s, &port, err, sizeof err) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, tcp_accept_close_thread, &ra);
+    dq_cfg_t c;
+    dq_cfg_default(&c);
+    c.qo.tcp = true;
+    c.qo.keepopen = true;
+    c.timeout = 5;
+    dq_target_t tg;
+    CHECK(dq_target_resolve(&tg, &c, "127.0.0.1", port, err, sizeof err) == 0);
+    dq_io_t *io = NULL;
+    tcp_world_t w;
+    memset(&w, 0, sizeof w);
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 1, err, sizeof err) == 0);
+    if (io) {
+        dq_io_tcp.bind(io, w.ch, tw_drop, &w);
+        dq_rx_t rx[4];
+        dq_counts_t cn;
+        memset(&cn, 0, sizeof cn);
+        for (int i = 0; i < 40; i++) {   /* 400 ms */
+            tw_recv(&w, io, rx, 4, 10000);
+            usleep(1000);
+        }
+        dq_io_tcp.stats(io, &cn);
+        /* with waits of 5, 10, 20, 40, 80, 160 ms about seven connections fit in 400 ms; without them there would be hundreds */
+        CHECK(cn.connects + 1 <= 12);
+        dq_io_tcp.close(io);
+    }
+    atomic_store(&ra.stop, true);
+    pthread_join(th, NULL);
+    close(ra.s);
+}
+
+static void test_tcp(void) {
+    uint8_t s[400];
+    size_t n = tcp_stream(s), lens[8];
+    unsigned nm;
+    static const size_t chunks[] = { 1, 2, 3, 7, 13, 64, 400 };
+    for (size_t i = 0; i < sizeof chunks / sizeof chunks[0]; i++) {
+        tcp_feed(s, n, chunks[i], &nm, lens);
+        CHECK(nm == 4 && lens[0] == 12 && lens[1] == 100 && lens[2] == 0 && lens[3] == 5);   /* a zero length and a short one come back as they are: the caller counts them */
+    }
+    /* an unfinished message is partial, and is whole when the rest comes */
+    dq_tcp_rx_t rx;
+    dq_tcp_rx_init(&rx);
+    size_t av;
+    uint8_t *sp = dq_tcp_rx_space(&rx, &av);
+    CHECK(sp && !dq_tcp_rx_partial(&rx));
+    sp[0] = 0; sp[1] = 20; memset(sp + 2, 7, 5);
+    dq_tcp_rx_commit(&rx, 7);
+    const uint8_t *m;
+    size_t ml;
+    CHECK(dq_tcp_rx_partial(&rx) && dq_tcp_rx_next(&rx, &m, &ml) == 0 && dq_tcp_rx_partial(&rx));
+    sp = dq_tcp_rx_space(&rx, &av);
+    memset(sp, 8, 15);
+    dq_tcp_rx_commit(&rx, 15);
+    CHECK(dq_tcp_rx_next(&rx, &m, &ml) == 1 && ml == 20 && m[0] == 7 && m[5] == 8 && !dq_tcp_rx_partial(&rx));
+    /* the largest message, 65535 octets, in reads of 4096 */
+    for (size_t off = 0, total = 2 + 65535; off < total; ) {
+        sp = dq_tcp_rx_space(&rx, &av);
+        CHECK(sp != NULL);
+        size_t c = total - off < 4096 ? total - off : 4096;
+        for (size_t k = 0; k < c; k++) sp[k] = off + k < 2 ? 0xFF : (uint8_t)((off + k) & 0xFF);
+        dq_tcp_rx_commit(&rx, c);
+        off += c;
+        if (off < total) CHECK(dq_tcp_rx_next(&rx, &m, &ml) == 0);
+    }
+    CHECK(dq_tcp_rx_next(&rx, &m, &ml) == 1 && ml == 65535 && !dq_tcp_rx_partial(&rx));
+    dq_tcp_rx_free(&rx);
+
+    /* the options */
+    dq_qopts_t o;
+    char err[200];
+    dq_qopts_default(&o);
+    CHECK(!o.tcp && !o.keepopen);
+    CHECK(dq_qopts_parse_tok(&o, "+tcp", err, sizeof err) == 0 && o.tcp);
+    CHECK(dq_qopts_parse_tok(&o, "+notcp", err, sizeof err) == 0 && !o.tcp);
+    CHECK(dq_qopts_parse_tok(&o, "+vc", err, sizeof err) == 0 && o.tcp);
+    CHECK(dq_qopts_parse_tok(&o, "+keepopen", err, sizeof err) == 0 && o.keepopen);
+    CHECK(dq_qopts_parse_tok(&o, "+tcp=1", err, sizeof err) < 0);
+    dq_cfg_t c;
+    char *good[] = { "-d", "q.txt", "+tcp", "+keepopen", "--pipeline", "16", "-c", "4000" };
+    dq_cfg_default(&c);
+    CHECK(dq_parse_args(&c, 8, good, err, sizeof err) == 0 && dq_cfg_check(&c, err, sizeof err) == 0 && c.qo.tcp && c.qo.keepopen && c.pipeline == 16 && c.sockets == 4000);
+    char *bad1[] = { "-d", "q.txt", "+keepopen" };
+    char *bad2[] = { "-d", "q.txt", "+tcp", "--pipeline", "4" };
+    char *bad3[] = { "-d", "q.txt", "+tcp", "--io", "netmap" };
+    char *bad9[] = { "-d", "q.txt", "+tcp", "--io", "mmsg" };
+    char *bad4[] = { "-d", "q.txt", "+tcp", "--iface", "em0" };
+    char *bad5[] = { "-d", "q.txt", "+tcp", "-b", "198.18.0.0/24", "--io", "netmap", "--iface", "em0" };
+    char *bad6[] = { "-d", "q.txt", "+tcp", "--null-target=sink" };
+    char *bad7[] = { "-d", "q.txt", "--reflect-close-after", "3" };
+    char *bad8[] = { "-d", "q.txt", "+tcp", "--pipeline", "0" };
+    char **bads[] = { bad1, bad2, bad3, bad4, bad5, bad6, bad7, bad8, bad9 };
+    int nb[] = { 3, 5, 5, 5, 9, 4, 4, 5, 5 };
+    for (size_t i = 0; i < sizeof bads / sizeof bads[0]; i++) {
+        dq_cfg_default(&c);
+        err[0] = '\0';
+        CHECK(dq_parse_args(&c, nb[i], bads[i], err, sizeof err) < 0 || dq_cfg_check(&c, err, sizeof err) < 0);
+        CHECK(err[0]);
+    }
+    /* +tcp is for the whole run: a query-file line may not change it */
+    dq_cfg_default(&c);
+    dq_qtab_t t;
+    CHECK(dq_qtab_from_lines(&t, &c, "a.example.test A +tcp\n", 22, err, sizeof err) < 0 && strstr(err, "whole run"));
+    CHECK(dq_qtab_from_lines(&t, &c, "a.example.test A +dnssec\n", 25, err, sizeof err) == 0);
+    dq_qtab_free(&t);
+    c.qo.tcp = true;   /* the run is TCP: a line that says +tcp too says nothing new */
+    CHECK(dq_qtab_from_lines(&t, &c, "a.example.test A +tcp\n", 22, err, sizeof err) == 0);
+    dq_qtab_free(&t);
+
+    /* the connections: against the TCP reflector, one query per connection and kept open, and a reflector that closes after 3 answers */
+    run_tcp_io(false, 0);
+    run_tcp_io(true, 0);
+    run_tcp_io(true, 3);
+    run_tcp_backlog();
+    run_tcp_storm();
+    /* nobody listens: the open says so */
+    dq_sock_t ls;
+    int port;
+    CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ls, &port, err, sizeof err) == 0);
+    dq_target_t tg;
+    dq_cfg_default(&c);
+    c.qo.tcp = true;
+    c.timeout = 0.5;
+    CHECK(dq_target_resolve(&tg, &c, "127.0.0.1", port, err, sizeof err) == 0);
+    close(ls);
+    dq_io_t *io = NULL;
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 2, err, sizeof err) < 0 && strstr(err, "cannot connect"));
+}
+
 int main(void) {
     dq_net_init();
     test_names();
@@ -1384,6 +1816,7 @@ int main(void) {
     test_frames();
     test_resolve();
     test_io();
+    test_tcp();
     test_emit();
     test_prefix();
     test_cookie_and_frames();

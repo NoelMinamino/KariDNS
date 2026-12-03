@@ -44,7 +44,9 @@ typedef struct {
     unsigned hlen;                 /* the Ethernet + IP + UDP headers of a frame */
     dq_io_t *io;
     unsigned id, nchan;
-    dq_chan_t chan[DQ_MAXCHAN];
+    dq_chan_t *chan;               /* nchan channels */
+    unsigned inflight_all;         /* the busy slots of all channels (kept, not summed: with thousands of channels a sum per loop is too much) */
+    uint64_t last_reap;
     uint64_t count_limit, timeout_ns, prng;
     double rate_w;
     unsigned inflight_w;
@@ -61,13 +63,25 @@ typedef struct {
 } worker_t;
 
 static void reap(worker_t *w, uint64_t now) {
-    for (unsigned c = 0; c < w->nchan; c++) w->cnt.lost += dq_chan_reap(&w->chan[c], now, w->timeout_ns);
+    if (now - w->last_reap < 1000000) return;   /* the timeout is seconds: once per millisecond is enough, and a pass over thousands of channels is not for every loop */
+    w->last_reap = now;
+    for (unsigned c = 0; c < w->nchan; c++) {
+        unsigned n = dq_chan_reap(&w->chan[c], now, w->timeout_ns);
+        w->cnt.lost += n;
+        w->inflight_all -= n;
+    }
+}
+
+/* a TCP connection was lost with queries outstanding on it: they will not be answered (dnsqps_tcp.c calls this at its next call) */
+static void chan_drop_cb(void *ctx, unsigned c) {
+    worker_t *w = ctx;
+    unsigned n = dq_chan_drop(&w->chan[c]);
+    w->cnt.lost += n;
+    w->inflight_all -= n;
 }
 
 static unsigned total_inflight(const worker_t *w) {
-    unsigned n = 0;
-    for (unsigned c = 0; c < w->nchan; c++) n += w->chan[c].inflight;
-    return n;
+    return w->inflight_all;
 }
 
 static void publish(worker_t *w) {
@@ -86,14 +100,13 @@ static void handle_answers(worker_t *w, int g, uint64_t now) {
         if (pr < 0) { w->cnt.malformed++; continue; }
         if (r->chan >= w->nchan) { w->cnt.foreign++; continue; }
         dq_chan_t *ch = &w->chan[r->chan];
-        uint64_t st = ch->sent_ns[rp.id];
-        if (st == 0) { w->cnt.unmatched++; continue; }   /* a late answer (counted lost already) or a duplicate */
-        ch->sent_ns[rp.id] = 0;
-        ch->inflight--;
+        uint64_t st;
+        if (!dq_chan_take(ch, rp.id, &st)) { w->cnt.unmatched++; continue; }   /* an ID nobody waits for: an answer after the timeout (counted lost already), a second answer, an ID this channel never gave out */
+        w->inflight_all--;
         uint64_t lat = now > st ? now - st : 0;
         w->cnt.completed++;
-        w->cnt.recv_bytes += r->len;
-        if (pr == 1) w->cnt.malformed++;
+        w->cnt.recv_bytes += r->wire ? r->wire : r->len;   /* (a TCP answer that was kept in part: the bytes it had) */
+        if (pr == 1 && !r->wire) w->cnt.malformed++;      /* (cut records of an answer we cut are not the server's fault) */
         if (rp.tc) w->cnt.truncated++;   /* still a completed answer (its RCODE counted too); an RRL slip is one of these (TC=1, nothing else) */
         w->cnt.rcode[rp.rcode <= 15 ? rp.rcode : 16]++;
         dq_hist_add(&w->hist, lat);
@@ -167,9 +180,18 @@ static void *worker_main(void *arg) {
                 if (room < cap) cap = room;
             }
             if (w->count_limit && w->count_limit - w->cnt.sent < cap) cap = w->count_limit - w->cnt.sent;
-            dq_chan_t *ch = &w->chan[rr % w->nchan];
             unsigned c = rr % w->nchan;
-            rr++;
+            if (w->ops->pick) {   /* TCP: a connection that is up and has room; none now: nothing is sent this time (an answer or a connect wakes the receive call) */
+                int pc = w->ops->pick(w->io, c);
+                if (pc == -2) {   /* TCP: no connection for a whole timeout; what is outstanding is waited for, nothing more is sent */
+                    fprintf(stderr, "dnsqps: no TCP connection to the server for %.1f s: giving up (%" PRIu64 " queries sent)\n", cfg->timeout, w->cnt.sent);
+                    sending = false;
+                    cap = 0;
+                } else if (pc < 0) cap = 0;
+                else c = (unsigned)pc;
+            }
+            rr = c + 1;
+            dq_chan_t *ch = &w->chan[c];
             if (!fire) cap = dq_chan_room(ch, cap);
             n = (unsigned)cap;
             dq_cur_t saved = cur;
@@ -177,7 +199,7 @@ static void *worker_main(void *arg) {
             for (; built < n; built++) {
                 dq_pick_t pk;
                 if (!dq_next_pick(w->tab, &cur, &pk, cfg->runs)) break;
-                uint16_t id = (uint16_t)(ch->next + built);
+                uint16_t id = (uint16_t)((ch->next + built) & ch->mask);
                 if (raw) {
                     if (!fill_frame(w, &pk, built, id)) break;
                 } else {
@@ -200,13 +222,11 @@ static void *worker_main(void *arg) {
             }
             if (n) {
                 uint64_t ts = dq_now_ns();
-                if (!fire)
-                    for (unsigned i = 0; i < n; i++) ch->sent_ns[(ch->next + i) & (DQ_SLOTS - 1)] = ts;
+                if (!fire) dq_chan_mark(ch, 0, n, ts);
                 int r = raw ? w->ops->send_frames(w->io, c, w->fx, n) : w->ops->send(w->io, c, w->tx, n);
                 if (r < 0) { w->cnt.send_errs++; r = 0; }
                 sent = (unsigned)r;
-                if (!fire)
-                    for (unsigned i = sent; i < n; i++) ch->sent_ns[(ch->next + i) & (DQ_SLOTS - 1)] = 0;
+                if (!fire) dq_chan_mark(ch, sent, n, 0);
                 if (sent < n) {   /* not all taken: those queries are asked again, from where the cursor was */
                     /* (inline, not a function: only a full send queue reaches it, so a test run may not, and function coverage is 100 %) */
                     dq_pick_t rp;
@@ -216,7 +236,7 @@ static void *worker_main(void *arg) {
                 }
                 for (unsigned i = 0; i < sent; i++) w->cnt.sent_bytes += raw ? w->fx[i].plen : w->tx[i].len;
                 ch->next += sent;
-                if (!fire) ch->inflight += sent;
+                if (!fire) { ch->inflight += sent; w->inflight_all += sent; }
                 w->cnt.sent += sent;
                 tokens -= sent;
                 if (sent) w->t_last = ts;
@@ -243,17 +263,24 @@ static void *worker_main(void *arg) {
         }
         publish(w);
     }
+    if (w->ops->stats) w->ops->stats(w->io, &w->cnt);
     publish(w);
     atomic_store(&w->done, true);
     return NULL;
 }
 
 /* ---------------------------------------------------------------- the reflector threads and the timer */
-typedef struct { dq_sock_t s; bool mmsg; pthread_t th; const atomic_bool *stop; } refl_t;
+typedef struct { dq_sock_t s; bool mmsg, tcp, started; unsigned close_after; pthread_t th; const atomic_bool *stop; } refl_t;
+
+static void refl_join(refl_t *r, unsigned n) {
+    for (unsigned i = 0; i < n; i++)
+        if (r[i].started) { pthread_join(r[i].th, NULL); r[i].started = false; }
+}
 
 static void *refl_main(void *arg) {
     refl_t *r = arg;
-    dq_reflect_loop(r->s, r->stop, r->mmsg);
+    if (r->tcp) dq_reflect_tcp_loop(r->s, r->stop, r->close_after);
+    else dq_reflect_loop(r->s, r->stop, r->mmsg);
     return NULL;
 }
 
@@ -292,7 +319,7 @@ static void usage(FILE *f) {
 "  -Q, --rate N          open loop: N queries per second in all (k and M suffixes: 500k)\n"
 "  -q, --inflight N      closed loop: N queries in flight in all (default 256 per thread); with -Q a cap\n"
 "  -T, --threads N       worker threads (default: the CPUs, at most 4)\n"
-"  -c, --sockets N       sockets (source ports) per thread, 1 to 64 (default 1)\n"
+"  -c, --sockets N       sockets (source ports) per thread (default 1; the open-file limit and, on a raw path, the source ports bound it)\n"
 "  -t, --timeout SEC     a query without an answer after this is lost (default 5)\n"
 "  -B, --batch N         datagrams per system call or ring pass (default 64)\n"
 "      --no-pin          do not pin the threads to CPUs;  --cpu-base N: first CPU\n"
@@ -317,6 +344,7 @@ static void usage(FILE *f) {
 "Ceiling:\n"
 "      --null-target[=reflect|sink]   send to a reflector (default) or a sink inside this process on loopback\n"
 "      --reflect [ADDR:]PORT          run only a reflector (answers every datagram with QR set); -l SEC stops it\n"
+"                                     with +tcp a TCP reflector (--reflect-close-after N: closes a connection after N answers)\n"
 "\n"
 "Output:\n"
 "  -S, --interval SEC    a line of figures every SEC seconds\n"
@@ -326,6 +354,8 @@ static void usage(FILE *f) {
 "Query options (dig spelling; the default is no EDNS, RD set):\n"
 "  +edns +noedns +bufsize=N +dnssec +nsid +cookie[=random|HEX16] +padding=N +subnet=ADDR[/LEN]\n"
 "  +rd +nord +cd +ad +aa +opcode=N +class=IN|CH|HS\n"
+"  +tcp (+vc): DNS over TCP (RFC 7766), a connection per query; +keepopen: the connections stay, --pipeline N queries outstanding on each\n"
+"                (for the whole run, not a query-file line; sockets only; -c is the connections per thread, -T x -c in all)\n"
 "\n"
 "Examples:\n"
 "  dnsqps @127.0.0.1 -d queries.txt -l 2\n"
@@ -335,6 +365,7 @@ static void usage(FILE *f) {
 "  dnsqps -z names.txt --null-target -l 2 -T 2\n"
 "  dnsqps --reflect 127.0.0.1:15300 -l 2\n"
 "  dnsqps -d queries.txt +edns +cookie=random -N 1000\n"
+"  dnsqps -d queries.txt +tcp +keepopen --pipeline 8 -c 4 -N 500\n"
 "\n"
 "Kernel bypass (root, a NIC the machine does not need otherwise; see docs/dnsqps.md):\n"
 "  dnsqps -s 198.51.100.2 -b 198.51.100.1 --io=xdp --iface eth1 -z names.txt -l 30\n"
@@ -353,8 +384,31 @@ static int die(const char *msg) {
 
 static void free_worker(worker_t *w, const dq_io_ops_t *ops, bool opened) {
     if (opened && w->io) ops->close(w->io);
-    for (unsigned c = 0; c < DQ_MAXCHAN; c++) free(w->chan[c].sent_ns);
+    for (unsigned c = 0; c < w->nchan; c++) free(w->chan[c].sent_ns);
+    free(w->chan);
     free(w->txbuf); free(w->fscratch); free(w->tx); free(w->fx); free(w->rx);
+}
+
+/* -T x -c y channels must fit what the path has: descriptors for sockets (RLIMIT_NOFILE), source ports for the raw paths */
+static int check_chan_limit(const dq_io_ops_t *ops, const dq_cfg_t *cfg, unsigned nthr, unsigned nchan, char *err, size_t errlen) {
+    uint64_t total = (uint64_t)nthr * nchan;
+    if (ops->send_frames) {
+        uint64_t room = cfg->sport_base < 65536 ? 65536 - cfg->sport_base : 0;
+        if (total > room) {
+            snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " source ports from --sport-base %u: at most %" PRIu64 " fit below 65536", nthr, nchan, total, cfg->sport_base, room);
+            return -1;
+        }
+        return 0;
+    }
+    uint64_t lim = dq_fd_limit(), need = total + nthr + (cfg->null_target ? nthr + (cfg->qo.tcp ? total : 0) : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
+    if (need > lim) {
+        uint64_t fixed = 32 + nthr + (cfg->null_target ? nthr : 0), per = (uint64_t)nthr * (cfg->null_target && cfg->qo.tcp ? 2 : 1);   /* (a TCP reflector in this process holds the other end of every connection) */
+        uint64_t most = lim > fixed ? (lim - fixed) / per : 0;
+        snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " sockets need about %" PRIu64 " open files, the limit is %" PRIu64 " (RLIMIT_NOFILE, ulimit -n; the hard limit is as far as dnsqps raises it): at most -c %" PRIu64 " with -T %u",
+                 nthr, nchan, total, need, lim, most, nthr);
+        return -1;
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- one run */
@@ -400,9 +454,14 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
             if (!refl) { snprintf(err, errlen, "out of memory"); goto out; }
             for (unsigned i = 0; i < nthr; i++) {
                 int p;
-                if (dq_reflect_socket("127.0.0.1", 0, &refl[i].s, &p, err, errlen) < 0) goto out;
+                if ((cfg->qo.tcp ? dq_reflect_tcp_socket("127.0.0.1", 0, &refl[i].s, &p, err, errlen) : dq_reflect_socket("127.0.0.1", 0, &refl[i].s, &p, err, errlen)) < 0) goto out;
                 refl[i].stop = &rstop;
+                refl[i].tcp = cfg->qo.tcp;
+                refl[i].close_after = cfg->reflect_close_after;
                 nrefl++;
+                /* a TCP reflector accepts from the start: the connections of -c are made when the I/O path opens, before the run, and a listen backlog is
+                 * short (FreeBSD kern.ipc.soacceptqueue 128) */
+                if (cfg->qo.tcp && pthread_create(&refl[i].th, NULL, refl_main, &refl[i]) == 0) refl[i].started = true;
             }
         }
         snprintf(cfg->server, sizeof cfg->server, "127.0.0.1");
@@ -419,7 +478,9 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
     const char *why = "";
     bool raw_try = false;
     const char *auto_note = "";
-    if (cfg->io == DQ_IO_AUTO) {
+    if (cfg->qo.tcp) {   /* DNS over TCP (RFC 7766): stream sockets; the checks of the command line kept the kernel-bypass options away */
+        ops = &dq_io_tcp;
+    } else if (cfg->io == DQ_IO_AUTO) {
         if (cfg->iface[0] && !cfg->null_target) {
 #if defined(__linux__)
             ops = dq_io_for(DQ_IO_XDP, &why);
@@ -437,6 +498,7 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
         if (!ops) { snprintf(err, errlen, "--io: not available here: %s", why); goto out; }
         raw_try = cfg->io == DQ_IO_XDP || cfg->io == DQ_IO_NETMAP;
     }
+    if (check_chan_limit(ops, cfg, nthr, nchan, err, errlen) < 0) goto out;
     ws = calloc(nthr, sizeof *ws);
     if (!ws) { snprintf(err, errlen, "out of memory"); goto out; }
     bool opened_ok = false;
@@ -474,6 +536,7 @@ raw_failed:
         ops = dq_io_for(DQ_IO_MMSG, &why);
         if (!ops) ops = &dq_io_sendto;
         auto_note = " (auto, fell back)";
+        if (check_chan_limit(ops, cfg, nthr, nchan, err, errlen) < 0) goto out;
     }
     if (!opened_ok) goto out;
     if (cfg->srcpfx.on && !ops->send_frames) {   /* an automatic fall-back to sockets: the source prefix cannot be kept */
@@ -523,13 +586,18 @@ raw_failed:
             okmem = okmem && w->fx;
             if (!pf.n) { w->fscratch = malloc((size_t)cfg->batch * DQ_FRMAX); okmem = okmem && w->fscratch; }
         }
+        w->chan = calloc(nchan, sizeof *w->chan);
+        okmem = okmem && w->chan;
+        uint32_t slots = dq_chan_slots(nchan);
         for (unsigned c = 0; c < nchan && okmem; c++) {
+            w->chan[c].mask = slots - 1;
             if (!cfg->null_sink) {
-                w->chan[c].sent_ns = calloc(DQ_SLOTS, sizeof(uint64_t));
+                w->chan[c].sent_ns = calloc(slots, sizeof(uint64_t));
                 okmem = w->chan[c].sent_ns != NULL;
             }
         }
         if (!okmem) { snprintf(err, errlen, "out of memory"); goto out; }
+        if (ops->bind) ops->bind(w->io, w->chan, chan_drop_cb, w);
     }
 
     const char *mode = cfg->rate ? "open loop" : "closed loop";
@@ -537,6 +605,8 @@ raw_failed:
     if (cfg->null_target) fprintf(st, "loopback");
     else fprintf(st, "%s port %d", cfg->server, cfg->port);
     fprintf(st, ", I/O path %s%s, %u thread(s) x %u socket(s), %s", ops->name, auto_note, nthr, nchan, mode);
+    if (cfg->qo.tcp) fprintf(st, ", %s", cfg->qo.keepopen ? "connections kept open" : "one query per connection");
+    if (cfg->qo.tcp && cfg->qo.keepopen) fprintf(st, ", pipeline %u", cfg->pipeline);
     if (cfg->rate) fprintf(st, " %" PRIu64 " qps", cfg->rate);
     if (cfg->null_target) fprintf(st, ", null target (%s)", cfg->null_sink ? "sink" : "reflector");
     if (cfg->srcpfx.on) { char pb[80]; dq_prefix_format(&cfg->srcpfx, pb, sizeof pb); fprintf(st, ", source %s", pb); }
@@ -552,8 +622,9 @@ raw_failed:
     if (hooks && hooks->ready && hooks->ready(hooks->ctx) < 0) { snprintf(err, errlen, "the run was not started"); goto out; }
 
     for (unsigned i = 0; i < nrefl; i++) {
+        if (refl[i].started) continue;
         refl[i].mmsg = strcmp(ops->name, "mmsg") == 0;
-        pthread_create(&refl[i].th, NULL, refl_main, &refl[i]);
+        if (pthread_create(&refl[i].th, NULL, refl_main, &refl[i]) == 0) refl[i].started = true;
     }
     unsigned started = 0;
     for (unsigned i = 0; i < nthr; i++) {
@@ -565,7 +636,7 @@ raw_failed:
         atomic_store(&g_go, true);
         for (unsigned i = 0; i < started; i++) pthread_join(ws[i].th, NULL);
         atomic_store(&rstop, true);
-        for (unsigned i = 0; i < nrefl; i++) pthread_join(refl[i].th, NULL);
+        refl_join(refl, nrefl);
         snprintf(err, errlen, "cannot start the worker threads");
         goto out;
     }
@@ -615,10 +686,13 @@ raw_failed:
     rep->threads = nthr;
     rep->sockets = nchan;
     rep->sink = cfg->null_sink;
+    rep->tcp = cfg->qo.tcp;
+    rep->keepopen = cfg->qo.keepopen;
+    rep->pipeline = cfg->pipeline;
     if (cfg->null_target) snprintf(rep->server, sizeof rep->server, "null target (%s)", cfg->null_sink ? "sink" : "reflector");
     else snprintf(rep->server, sizeof rep->server, "%s:%d", cfg->server, cfg->port);
     atomic_store(&rstop, true);
-    for (unsigned i = 0; i < nrefl; i++) pthread_join(refl[i].th, NULL);
+    refl_join(refl, nrefl);
     rc = 0;
 out:
     atomic_store(&rstop, true);
@@ -626,6 +700,7 @@ out:
         for (unsigned i = 0; i < nthr; i++) free_worker(&ws[i], ops, i < nopen);
         free(ws);
     }
+    refl_join(refl, nrefl);   /* (a reflector that was started early must stop before its socket is closed) */
     for (unsigned i = 0; i < nrefl; i++) dq_close(refl[i].s);
     if (sink_s != DQ_BADSOCK) dq_close(sink_s);
     free(refl);
@@ -676,15 +751,16 @@ int main(int argc, char **argv) {
             char host[128];
             int port, bound;
             dq_sock_t s;
-            if (!dq_split_hostport(cfg.reflect, host, sizeof host, &port) || dq_reflect_socket(host, port, &s, &bound, err, sizeof err) < 0) {
+            if (!dq_split_hostport(cfg.reflect, host, sizeof host, &port) || (cfg.qo.tcp ? dq_reflect_tcp_socket(host, port, &s, &bound, err, sizeof err) : dq_reflect_socket(host, port, &s, &bound, err, sizeof err)) < 0) {
                 atomic_store(&g_refl_stop, true);
                 if (have_timer) pthread_join(tm, NULL);
                 return die(err[0] ? err : "bad --reflect address");
             }
             const char *why;
             bool mm = cfg.io != DQ_IO_SENDTO && dq_io_for(DQ_IO_MMSG, &why) != NULL;
-            fprintf(stderr, "dnsqps: reflecting on %s port %d\n", host, bound);
-            dq_reflect_loop(s, &g_refl_stop, mm);
+            fprintf(stderr, "dnsqps: reflecting on %s port %d%s\n", host, bound, cfg.qo.tcp ? " (TCP)" : "");
+            if (cfg.qo.tcp) dq_reflect_tcp_loop(s, &g_refl_stop, cfg.reflect_close_after);
+            else dq_reflect_loop(s, &g_refl_stop, mm);
         }
         atomic_store(&g_refl_stop, true);
         if (have_timer) pthread_join(tm, NULL);
@@ -700,7 +776,7 @@ int main(int argc, char **argv) {
     if (cfg.json) dq_print_json(stdout, &rep);
     else dq_print_text(stdout, &rep);
     fflush(stdout);
-    int rc = (!cfg.null_sink && rep.c.sent > 0 && rep.c.completed == 0) ? 1 : 0;
+    int rc = (!cfg.null_sink && (rep.c.sent > 0 || rep.c.connect_fails > 0) && rep.c.completed == 0) ? 1 : 0;
     if (rc) fprintf(stderr, "dnsqps: no answer at all (is the server up at %s?)\n", rep.server);
     return rc;
 }

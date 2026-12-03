@@ -22,24 +22,56 @@ uint64_t dq_hist_bucket_hi(size_t idx) {
 }
 
 uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want) {
-    if (ch->inflight >= DQ_SLOTS) return 0;
+    if (ch->inflight > ch->mask) return 0;
     /* A lost query holds its slot for the whole timeout (5 s by default).  The IDs used to be handed out in strict order, so one lost answer stopped the sender as soon as
      * the IDs came round to it: at 90000 queries per second on a single socket that is 0.7 s, and the run sent nothing for the rest of the 5 s (and lost the same
      * on every further loss).  Skipping the busy slots needs a free one: inflight < DQ_SLOTS. */
-    while (ch->sent_ns[ch->next & (DQ_SLOTS - 1)] != 0) ch->next++;
+    while (ch->sent_ns[ch->next & ch->mask] != 0) ch->next++;
     uint64_t run = 0;
-    while (run < want && ch->sent_ns[(ch->next + run) & (DQ_SLOTS - 1)] == 0) run++;
+    while (run < want && ch->sent_ns[(ch->next + run) & ch->mask] == 0) run++;
     return run;
+}
+
+void dq_chan_mark(dq_chan_t *ch, unsigned from, unsigned to, uint64_t ts) {
+    for (unsigned i = from; i < to; i++) ch->sent_ns[(ch->next + i) & ch->mask] = ts;
+}
+
+bool dq_chan_take(dq_chan_t *ch, uint32_t id, uint64_t *sent_ns) {
+    if (id > ch->mask) return false;
+    uint64_t st = ch->sent_ns[id];
+    if (st == 0) return false;
+    ch->sent_ns[id] = 0;
+    ch->inflight--;
+    *sent_ns = st;
+    return true;
+}
+
+unsigned dq_chan_drop(dq_chan_t *ch) {
+    unsigned n = 0;
+    for (uint32_t i = 0; i <= ch->mask && ch->inflight; i++) {
+        if (!ch->sent_ns[i]) continue;
+        ch->sent_ns[i] = 0;
+        ch->inflight--;
+        n++;
+    }
+    return n;
+}
+
+uint32_t dq_chan_slots(unsigned nchan) {
+    /* 4 Mi slots (32 MiB) for the worker at most, but each channel keeps 1024 (8 KiB: 60000 channels are about 470 MiB) */
+    uint32_t s = DQ_SLOTS;
+    while (s > 1024 && (uint64_t)nchan * s > ((uint64_t)4 << 20)) s >>= 1;
+    return s;
 }
 
 unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns) {
     unsigned lost = 0;
     while (ch->tail != ch->next) {
-        uint64_t st = ch->sent_ns[ch->tail & (DQ_SLOTS - 1)];
+        uint64_t st = ch->sent_ns[ch->tail & ch->mask];
         if (st == 0) {
             ch->tail++;
         } else if (now > st && now - st > timeout_ns) {
-            ch->sent_ns[ch->tail & (DQ_SLOTS - 1)] = 0;
+            ch->sent_ns[ch->tail & ch->mask] = 0;
             ch->inflight--;
             lost++;
             ch->tail++;
@@ -87,6 +119,14 @@ uint64_t dq_hist_pct(const dq_hist_t *h, double p) {
 
 void dq_counts_add(dq_counts_t *d, const dq_counts_t *s) {
     d->sent += s->sent;
+    d->connects += s->connects;
+    d->connect_fails += s->connect_fails;
+    d->resets += s->resets;
+    d->server_closes += s->server_closes;
+    d->short_reads += s->short_reads;
+    d->conn_sum_ns += s->conn_sum_ns;
+    d->conn_cnt += s->conn_cnt;
+    if (s->conn_max_ns > d->conn_max_ns) d->conn_max_ns = s->conn_max_ns;
     d->completed += s->completed;
     d->lost += s->lost;
     d->malformed += s->malformed;
@@ -135,6 +175,12 @@ void dq_print_text(FILE *f, const dq_report_t *r) {
     if (c->malformed || c->unmatched || c->foreign || c->send_errs || c->recv_errs)
         fprintf(f, "  Malformed answers:    %" PRIu64 ", unmatched (late or duplicate): %" PRIu64 ", not ours: %" PRIu64 ", send errors: %" PRIu64
                    ", receive errors: %" PRIu64 "\n", c->malformed, c->unmatched, c->foreign, c->send_errs, c->recv_errs);
+    if (r->tcp) {
+        fprintf(f, "  TCP:                  %s; connections made %" PRIu64 ", failed %" PRIu64 ", reset %" PRIu64 ", closed by the server %" PRIu64 ", closed in an answer %" PRIu64 "\n",
+                r->keepopen ? "connections kept open" : "one query per connection", c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
+        if (c->conn_cnt) fprintf(f, "  Connect time (s):     avg %.6f, max %.6f (not in the latency below: a latency is from the send to the answer)\n", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
+        if (r->keepopen) fprintf(f, "  Pipeline:             up to %u queries outstanding per connection\n", r->pipeline);
+    }
     fprintf(f, "  Average packet size:  request %" PRIu64 ", response %" PRIu64 "\n", c->sent ? c->sent_bytes / c->sent : 0,
             c->completed ? c->recv_bytes / c->completed : 0);
     fprintf(f, "  Run time (s):         %.3f\n", r->run_s);
@@ -175,6 +221,11 @@ void dq_print_json(FILE *f, const dq_report_t *r) {
     fprintf(f, ",\"malformed\":%" PRIu64 ",\"unmatched\":%" PRIu64 ",\"foreign\":%" PRIu64 ",\"send_errors\":%" PRIu64 ",\"recv_errors\":%" PRIu64,
             c->malformed, c->unmatched, c->foreign, c->send_errs, c->recv_errs);
     fprintf(f, ",\"truncated\":%" PRIu64, c->truncated);
+    if (r->tcp) {
+        fprintf(f, ",\"tcp\":{\"keepopen\":%s,\"pipeline\":%u,\"connects\":%" PRIu64 ",\"connect_failures\":%" PRIu64 ",\"resets\":%" PRIu64 ",\"server_closes\":%" PRIu64 ",\"short_reads\":%" PRIu64, r->keepopen ? "true" : "false", r->pipeline, c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
+        if (c->conn_cnt) fprintf(f, ",\"connect_s\":{\"avg\":%.9f,\"max\":%.9f}", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
+        fprintf(f, "}");
+    }
     fprintf(f, ",\"sent_bytes\":%" PRIu64 ",\"recv_bytes\":%" PRIu64, c->sent_bytes, c->recv_bytes);
     fprintf(f, ",\"latency_s\":{");
     if (h->count)
