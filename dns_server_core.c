@@ -5851,6 +5851,7 @@ static bool ctrl_store_memory(ma_est_t *out) {
   in.resident_zones = rs.resident;
   in.resident_bytes = zdb.resident;
   in.limit = dbreg_cache_limit();
+  in.ram = db_ingest_ram();                              /* 0.7.x (audit L18): the store's page cache against the RAM */
   if (dbdir()) db_store_ma_inputs(&in);                  /* 0.7 D6: the store's mode and the size of its images */
   ma_estimate(&in, out);
   return true;
@@ -7445,10 +7446,16 @@ void *control_thread_func(void *arg) {
 #ifdef KARIDNS_TEST_EVICT
             } else if (strcmp(cmd, "evict") == 0 && arg) {
               /* TEST ONLY (karidns-evict, never a production build): take the data of a DB zone out of memory, as eviction will (D1a) */
-              char ev_view[KARIDNS_VIEW_NAME_MAX], ev_why[200];
-              if (db_ingest_pick_view(view_arg, ev_view, sizeof(ev_view), ev_why, sizeof(ev_why)) && ev_view[0] && dbreg_test_evict(ev_view, arg))
-                (void)ctl_send_all(cfd, "OK\n", 3);
-              else (void)ctl_send_all(cfd, "ERROR no such zone in memory\n", 29);
+              char ev_view[KARIDNS_VIEW_NAME_MAX], ev_why[200], ev_msg[300];
+              const char *ev_reason;
+              if (!db_ingest_pick_view(view_arg, ev_view, sizeof(ev_view), ev_why, sizeof(ev_why))) ev_reason = ev_why;      /* (no database block, no such view) */
+              else if (!ev_view[0]) ev_reason = "several views take zones from the database: name the view";
+              else ev_reason = dbreg_test_evict_why(ev_view, arg);       /* (NULL: evicted; "no such zone in memory", or what holds the zone: a transfer, a pin, a queued NOTIFY, a reader) */
+              if (!ev_reason) (void)ctl_send_all(cfd, "OK\n", 3);
+              else {
+                const int ev_n = snprintf(ev_msg, sizeof(ev_msg), "ERROR %s\n", ev_reason);
+                (void)ctl_send_all(cfd, ev_msg, snprintf_len(ev_n, sizeof(ev_msg)));
+              }
             } else if (strcmp(cmd, "xfr-delay") == 0 && arg) {
               /* TEST ONLY (as evict): the wait of the TCP zone transfer dispatch after it has read the zone (xfr_test_delay()), in ms, at most 10 s */
               char *end = NULL;

@@ -253,6 +253,7 @@ bool db_store_name_ok(const char *zone);
 void db_store_attach_zone(const char *view, const char *zone);
 /* 0.7 D6: what the store tells the memory advice (dns_mem_advice.h): its mode and the size of the images it holds (the size of a zone is measured, not assumed); nothing is changed when there is no store */
 void db_store_ma_inputs(ma_in_t *in);
+bool db_store_scrub_running(void);      /* 0.7.x (audit L18): a scrub pass reads the store (its page faults are not the traffic's) */
 /* a first fill is going on: the reconcile has zones without an image and a pass or the background fetch of their bodies is running.  The server's own notices about the traffic ("memory-limit is too small") wait for it. */
 bool db_store_filling(void);
 /* 0.7 fix 8: a first fill whose first pass (the list of the zones) has not ended: the store does not know every zone yet (warm-before-serve holds the queries until it does) */

@@ -9,6 +9,8 @@
 #   - the file is opened with O_RDONLY (ktrace, where it is available; the SQLite3 fallback of READWRITE to read only for a file
 #     without write permission would pass the checks above too);
 #   - a database in a directory that nobody cannot write, with no -wal and -shm yet: a clear error (nothing is created, nothing hangs).
+#     --check says it from its own look at the permissions; the loader (--dump, as the supervisor runs it) names the -wal and -shm files, the
+#     directory and loader-user in its error (L8: it was only SQLite's "attempt to write a readonly database" at PRAGMA journal_mode).
 #
 # Needs root (su to nobody).  SKIP otherwise, and without karidns-dbloader (SQLite3 driver), zone2sql or the sqlite3 CLI.
 . "$(dirname "$0")/lib_proc.sh"
@@ -86,6 +88,15 @@ RC=$?
 if [ $RC -ne 0 ] && grep -q "is not writable by the user nobody" "$T/d.out"; then pass "an error that says why (exit $RC)"
 else fail "exit $RC: $(head -3 "$T/d.out")"; fi
 [ ! -e "$T/ro/z.db-wal" ] && [ ! -e "$T/ro/z.db-shm" ] && pass "nothing was created" || fail "-wal or -shm appeared"
+# the loader itself (what the supervisor starts: --dump reads the same way) has no check of its own before the open: SQLite says "attempt to write a readonly database" at
+# PRAGMA journal_mode, and the loader's message must name the files, the directory and the way out (L8)
+mkdir "$T/out2"; chown nobody "$T/out2"
+as_nobody "'$LOADER' --dump '$T/out2/ro.kdb' --driver sqlite3 --database-file '$T/ro/z.db'" > "$T/d2.out" 2>&1
+RC=$?
+if [ $RC -ne 0 ] && grep -q "PRAGMA journal_mode: attempt to write a readonly database" "$T/d2.out" && grep -q "cannot write '$T/ro/z.db-wal' and '$T/ro/z.db-shm'" "$T/d2.out" &&
+   grep -q "make '$T/ro' writable for loader-user" "$T/d2.out"; then pass "the loader names the files, the directory and the fix (exit $RC)"
+else fail "exit $RC: $(head -3 "$T/d2.out")"; fi
+[ ! -e "$T/ro/z.db-wal" ] && [ ! -e "$T/ro/z.db-shm" ] && pass "... and created nothing" || fail "-wal or -shm appeared"
 
 echo "Passed: $PASS Failed: $FAILS"
 [ "$FAILS" -eq 0 ]

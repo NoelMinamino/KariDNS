@@ -416,6 +416,13 @@ static void add_memory(list_t *l) {
   U("store.memory.directory_bytes", m.directory);
   U("store.memory.tables_bytes", m.tables);
   U("store.memory.mapped_bytes", m.mapped);
+  U("store.memory.tables_charged_bytes", m.tables_charged);
+  U("store.memory.store_pages_bytes", m.store_pages);         /* 0.7.x (audit L18): the page cache of the store, MAP mode with the RAM known (0 otherwise) */
+  U("store.memory.ram_bytes", m.ram);
+  U("store.memory.ram_need_bytes", m.ram_need);
+  U("store.memory.ram_need_all_bytes", m.ram_need_all);
+  U("store.memory.ram_fit_zones", m.ram_fit_zones);
+  U("store.memory.ram_short", m.ram_short ? 1 : 0);
   U("store.memory.copy_mode", m.copy_mode ? 1 : 0);
   U("store.memory.recommended_limit_bytes", m.recommended);
   U("store.memory.working_min_bytes", m.working_min);
@@ -690,6 +697,8 @@ static void add_extra(list_t *l) {
   U("store.cold_page.res_ask_skipped", x.res.ask_skipped);
   U("store.cold_page.res_trusted_set", x.res.trusted_set);
   U("store.cold_page.res_trusted_gone", x.res.trusted_gone);
+  U("store.cold_page.res_mincore_retry", x.res.mc_retry);
+  U("store.cold_page.res_mincore_capped", x.res.mc_capped);
   U("store.cold_page.handed_off", x.cold_asked);
   U("store.cold_page.stale", x.cold_stale);
   U("store.cold_page.walks", x.cold_walks);

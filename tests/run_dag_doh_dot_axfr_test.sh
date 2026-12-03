@@ -132,7 +132,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_axfr_server.pl" "$PORT_AXFR" &
 TCP_PID=$!
-sleep 1
+kari_wait_port "$PORT_AXFR" || true
 
 echo "=== 1. Testing Multi-Message AXFR Stream Reading ==="
 run_check "AXFR multi-message stream reading (receives records from both packets)" \
@@ -219,7 +219,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_http_server.pl" "$PORT_HTTP" &
 HTTP_PID=$!
-sleep 1
+kari_wait_port "$PORT_HTTP" || true
 
 echo "=== 2. Testing Plain-HTTP DoH (+http-plain) Resolution ==="
 run_check "+http-plain DoH query response resolution" \
