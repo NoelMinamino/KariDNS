@@ -136,6 +136,13 @@ Per step also record what the guest shows: RSS of the server, its loader and Pos
 
 All of them are the text the benchmark scripts generated for the measured runs, moved out of the shell code into files; none is a hand-written approximation. They are plain "usual" configurations, not tuned for any server. (If an older KariDNS build rejects `minimal-responses` or the `database` block, drop that row.) Tune a server only if you do so for all of them and say so.
 
+## Server and load generator on one host
+
+Two machines are the method (above). If you only have one (a smoke test), keep two things in mind; they were measured with `knotd`, 20 000 domains, 192 flows, 15 s per point, on an 8-CPU FreeBSD host, the sender reaching the server over the loopback path:
+
+* **Separate the CPUs.** Pin the server and the sender to disjoint CPU sets (`cpuset -l 0-3 ...` for the server, `cpuset -l 4-7 ...` for the sender). Without it `dnsqps` (3 sender threads) lost 25-27 % of its queries at 150, 300 and 450 kqps although the host was far from out of CPU (the server used 53-141 %, the sender about 290 %); every lost query was a "dropped due to full socket buffers" of the server's UDP sockets (the loss and the counter agree to the packet). With the CPUs separated the same points lost nothing up to 450 kqps. `dnsperf` lost about 1.2 % at 450 kqps in both cases and needed more CPUs than `dnsqps` to reach the same rate. The cause is scheduling: the loopback delivers the datagram inside the sender's context, and the woken server thread has to wait for a CPU that a busy sender thread holds, while a receive buffer of the default size is small.
+* **The load generator is not free.** `dnsqps` keeps its sender threads busy-polling: about 3 CPUs at 50 kqps with `-T 3`. Count them against the CPUs you give the server, and never read a one-host figure as the server's own knee. The scripts of this kit assume two hosts (the "nothing else runs on the server host" check would also stop on it); for a one-host test run the cells by hand with disjoint `cpuset` lists, and check `netstat -s -p udp` ("dropped due to full socket buffers") before and after: a rise means the figure is the host's, not the server's.
+
 ## Known limits
 
 * `server.sh` expects FreeBSD (`daemon`, `cpuset`, `jail`, `ps -H` and `cpuset -g -t` output). The ZFS ARC column is 0 elsewhere.
