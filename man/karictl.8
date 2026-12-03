@@ -1238,11 +1238,13 @@ and a later warning about a full disk, never a wrong answer)
 .TP 8
 \fBstore.segment.precreated\fR, \fB.inline_creates\fR, \fB.precreate_ready\fR
 0.7: the file of the next segment (\fBseg.N\fR) is made ahead by a thread of the
-flusher once the open segment is half full, outside every lock, so that the
-writer mutex does not wait for the file system to make a 256 MiB file. How many
-segments were taken from the file made ahead, how many files were made inside
-the writer mutex instead (the first segment, a fill faster than the disk, a
-failure of the thread: the old behaviour), and 1 while a file waits
+flusher once the open segment is half full (the first segment of an empty store
+as soon as the store is open or a first fill begins), outside every lock, so
+that the writer mutex does not wait for the file system to make a 256 MiB
+file. How many segments were taken from the file made ahead, how many files were
+made inside the writer mutex instead (a first image that came before the thread
+made the first segment, a fill faster than the disk, a failure of the thread:
+the old behaviour), and 1 while a file waits
 .TP 8
 \fBstore.segment.precreate_errors\fR, \fB.precreate_us\fR, \fB.precreate_max_us\fR, \fB.inline_create_max_us\fR
 0.7: files the thread could not make (the writer makes it then and meets the
