@@ -208,13 +208,11 @@ static void *worker_main(void *arg) {
             }
             if (n) {
                 uint64_t ts = dq_now_ns();
-                if (!fire)
-                    for (unsigned i = 0; i < n; i++) ch->sent_ns[(ch->next + i) & (DQ_SLOTS - 1)] = ts;
+                if (!fire) dq_chan_mark(ch, 0, n, ts);
                 int r = raw ? w->ops->send_frames(w->io, c, w->fx, n) : w->ops->send(w->io, c, w->tx, n);
                 if (r < 0) { w->cnt.send_errs++; r = 0; }
                 sent = (unsigned)r;
-                if (!fire)
-                    for (unsigned i = sent; i < n; i++) ch->sent_ns[(ch->next + i) & (DQ_SLOTS - 1)] = 0;
+                if (!fire) dq_chan_mark(ch, sent, n, 0);
                 if (sent < n) {   /* not all taken: those queries are asked again, from where the cursor was */
                     /* (inline, not a function: only a full send queue reaches it, so a test run may not, and function coverage is 100 %) */
                     dq_pick_t rp;

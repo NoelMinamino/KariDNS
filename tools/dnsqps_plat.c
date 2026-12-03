@@ -7,6 +7,9 @@
 #else
 #include <unistd.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -27,6 +30,11 @@ unsigned dq_fd_limit(void) {
         struct rlimit up = rl;
         up.rlim_cur = rl.rlim_max;
         if (up.rlim_cur > (rlim_t)1048576) up.rlim_cur = (rlim_t)1048576;
+#ifdef __APPLE__   /* (the limit macOS accepts is kern.maxfilesperproc, not the hard limit: that one may be RLIM_INFINITY) */
+        int mx = 0;
+        size_t ml = sizeof mx;
+        if (sysctlbyname("kern.maxfilesperproc", &mx, &ml, NULL, 0) == 0 && mx > 0 && up.rlim_cur > (rlim_t)mx) up.rlim_cur = (rlim_t)mx;
+#endif
         if (setrlimit(RLIMIT_NOFILE, &up) == 0) rl = up;
     }
     return rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (rlim_t)1048576 ? 1048576u : (unsigned)rl.rlim_cur;

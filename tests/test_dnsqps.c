@@ -249,7 +249,27 @@ static void test_chan(void) {
     ch.inflight = 1024;
     CHECK(dq_chan_room(&ch, 8) == 0);
     free(ch.sent_ns);
+    /* the stamps of a send wrap with the channel's own mask (a worker with 128 channels has 32768 slots each, not 65536: the stamps used to be written with the
+     * mask of 65536 slots, past the array, after 32768 queries on a channel); the array is exactly its slots long, so a write beyond it is for ASan to find */
+    memset(&ch, 0, sizeof ch);
+    ch.mask = dq_chan_slots(128) - 1;
+    CHECK(ch.mask == 32767);
+    ch.sent_ns = calloc((size_t)ch.mask + 1, sizeof(uint64_t));
+    CHECK(ch.sent_ns != NULL);
+    ch.next = 32760;
+    dq_chan_mark(&ch, 0, 16, 77);
+    CHECK(ch.sent_ns[32760] == 77 && ch.sent_ns[32767] == 77 && ch.sent_ns[0] == 77 && ch.sent_ns[7] == 77 && ch.sent_ns[8] == 0);
+    dq_chan_mark(&ch, 10, 16, 0);   /* a send that took 10 of 16: the six after them are cleared again */
+    CHECK(ch.sent_ns[32769 & ch.mask] == 77 && ch.sent_ns[(32760 + 10) & ch.mask] == 0 && ch.sent_ns[7] == 0);
+    ch.next = 0xFFFFFFF8u;   /* the counter wraps too */
+    ch.mask = 1023;
+    free(ch.sent_ns);
+    ch.sent_ns = calloc(1024, sizeof(uint64_t));
+    dq_chan_mark(&ch, 0, 16, 5);
+    CHECK(ch.sent_ns[1023 & 0xFFFFFFF8u] == 5 && ch.sent_ns[7] == 5);
+    free(ch.sent_ns);
     CHECK(dq_fd_limit() >= 16);
+
 }
 
 static void test_opts(void) {
