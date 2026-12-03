@@ -308,7 +308,7 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     case O_RUNS: if (!dq_parse_u64(val, &u, 1000000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 1000000000"); c->runs = u; break;
     case O_COUNT: if (!dq_parse_u64(val, &u, UINT64_MAX / 2) || u == 0) return badr(err, errlen, d->lname, val, "1 or more"); c->count = u; break;
     case O_THREADS: if (!dq_parse_u64(val, &u, 256) || u == 0) return badr(err, errlen, d->lname, val, "1 to 256 worker threads"); c->threads = (unsigned)u; break;
-    case O_SOCKETS: if (!dq_parse_u64(val, &u, DQ_MAXCHAN) || u == 0) return badr(err, errlen, d->lname, val, "1 to %d sockets (source ports) per thread: -T threads times -c sockets in all", DQ_MAXCHAN); c->sockets = (unsigned)u; break;
+    case O_SOCKETS: if (!dq_parse_u64(val, &u, DQ_MAXSOCK) || u == 0) return badr(err, errlen, d->lname, val, "1 to %d sockets (source ports) per thread; -T threads times -c sockets must also fit the open-file limit", DQ_MAXSOCK); c->sockets = (unsigned)u; break;
     case O_INFLIGHT: if (!dq_parse_u64(val, &u, 100000000) || u == 0) return badr(err, errlen, d->lname, val, "1 to 100000000"); c->inflight = u; break;
     case O_RATE: if (!dq_parse_u64(val, &u, 1000000000000ull) || u == 0) return badr(err, errlen, d->lname, val, "1 to 1000000000000 queries per second in all"); c->rate = u; break;
     case O_TIMEOUT: if (!dq_parse_dbl(val, &x, 0.001, 3600)) return badr(err, errlen, d->lname, val, "0.001 to 3600 seconds"); c->timeout = x; break;

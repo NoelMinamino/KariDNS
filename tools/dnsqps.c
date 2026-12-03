@@ -44,7 +44,9 @@ typedef struct {
     unsigned hlen;                 /* the Ethernet + IP + UDP headers of a frame */
     dq_io_t *io;
     unsigned id, nchan;
-    dq_chan_t chan[DQ_MAXCHAN];
+    dq_chan_t *chan;               /* nchan channels */
+    unsigned inflight_all;         /* the busy slots of all channels (kept, not summed: with thousands of channels a sum per loop is too much) */
+    uint64_t last_reap;
     uint64_t count_limit, timeout_ns, prng;
     double rate_w;
     unsigned inflight_w;
@@ -61,13 +63,17 @@ typedef struct {
 } worker_t;
 
 static void reap(worker_t *w, uint64_t now) {
-    for (unsigned c = 0; c < w->nchan; c++) w->cnt.lost += dq_chan_reap(&w->chan[c], now, w->timeout_ns);
+    if (now - w->last_reap < 1000000) return;   /* the timeout is seconds: once per millisecond is enough, and a pass over thousands of channels is not for every loop */
+    w->last_reap = now;
+    for (unsigned c = 0; c < w->nchan; c++) {
+        unsigned n = dq_chan_reap(&w->chan[c], now, w->timeout_ns);
+        w->cnt.lost += n;
+        w->inflight_all -= n;
+    }
 }
 
 static unsigned total_inflight(const worker_t *w) {
-    unsigned n = 0;
-    for (unsigned c = 0; c < w->nchan; c++) n += w->chan[c].inflight;
-    return n;
+    return w->inflight_all;
 }
 
 static void publish(worker_t *w) {
@@ -86,10 +92,12 @@ static void handle_answers(worker_t *w, int g, uint64_t now) {
         if (pr < 0) { w->cnt.malformed++; continue; }
         if (r->chan >= w->nchan) { w->cnt.foreign++; continue; }
         dq_chan_t *ch = &w->chan[r->chan];
+        if (rp.id > ch->mask) { w->cnt.unmatched++; continue; }   /* an ID this channel never gave out */
         uint64_t st = ch->sent_ns[rp.id];
         if (st == 0) { w->cnt.unmatched++; continue; }   /* a late answer (counted lost already) or a duplicate */
         ch->sent_ns[rp.id] = 0;
         ch->inflight--;
+        w->inflight_all--;
         uint64_t lat = now > st ? now - st : 0;
         w->cnt.completed++;
         w->cnt.recv_bytes += r->len;
@@ -177,7 +185,7 @@ static void *worker_main(void *arg) {
             for (; built < n; built++) {
                 dq_pick_t pk;
                 if (!dq_next_pick(w->tab, &cur, &pk, cfg->runs)) break;
-                uint16_t id = (uint16_t)(ch->next + built);
+                uint16_t id = (uint16_t)((ch->next + built) & ch->mask);
                 if (raw) {
                     if (!fill_frame(w, &pk, built, id)) break;
                 } else {
@@ -216,7 +224,7 @@ static void *worker_main(void *arg) {
                 }
                 for (unsigned i = 0; i < sent; i++) w->cnt.sent_bytes += raw ? w->fx[i].plen : w->tx[i].len;
                 ch->next += sent;
-                if (!fire) ch->inflight += sent;
+                if (!fire) { ch->inflight += sent; w->inflight_all += sent; }
                 w->cnt.sent += sent;
                 tokens -= sent;
                 if (sent) w->t_last = ts;
@@ -292,7 +300,7 @@ static void usage(FILE *f) {
 "  -Q, --rate N          open loop: N queries per second in all (k and M suffixes: 500k)\n"
 "  -q, --inflight N      closed loop: N queries in flight in all (default 256 per thread); with -Q a cap\n"
 "  -T, --threads N       worker threads (default: the CPUs, at most 4)\n"
-"  -c, --sockets N       sockets (source ports) per thread, 1 to 64 (default 1)\n"
+"  -c, --sockets N       sockets (source ports) per thread (default 1; the open-file limit and, on a raw path, the source ports bound it)\n"
 "  -t, --timeout SEC     a query without an answer after this is lost (default 5)\n"
 "  -B, --batch N         datagrams per system call or ring pass (default 64)\n"
 "      --no-pin          do not pin the threads to CPUs;  --cpu-base N: first CPU\n"
@@ -353,8 +361,30 @@ static int die(const char *msg) {
 
 static void free_worker(worker_t *w, const dq_io_ops_t *ops, bool opened) {
     if (opened && w->io) ops->close(w->io);
-    for (unsigned c = 0; c < DQ_MAXCHAN; c++) free(w->chan[c].sent_ns);
+    for (unsigned c = 0; c < w->nchan; c++) free(w->chan[c].sent_ns);
+    free(w->chan);
     free(w->txbuf); free(w->fscratch); free(w->tx); free(w->fx); free(w->rx);
+}
+
+/* -T x -c y channels must fit what the path has: descriptors for sockets (RLIMIT_NOFILE), source ports for the raw paths */
+static int check_chan_limit(const dq_io_ops_t *ops, const dq_cfg_t *cfg, unsigned nthr, unsigned nchan, char *err, size_t errlen) {
+    uint64_t total = (uint64_t)nthr * nchan;
+    if (ops->send_frames) {
+        uint64_t room = cfg->sport_base < 65536 ? 65536 - cfg->sport_base : 0;
+        if (total > room) {
+            snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " source ports from --sport-base %u: at most %" PRIu64 " fit below 65536", nthr, nchan, total, cfg->sport_base, room);
+            return -1;
+        }
+        return 0;
+    }
+    uint64_t lim = dq_fd_limit(), need = total + nthr + (cfg->null_target ? nthr : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
+    if (need > lim) {
+        uint64_t most = lim > 32 + 2ull * nthr ? (lim - 32 - 2ull * nthr) / nthr : 0;
+        snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " sockets need about %" PRIu64 " open files, the limit is %" PRIu64 " (RLIMIT_NOFILE, ulimit -n; the hard limit is as far as dnsqps raises it): at most -c %" PRIu64 " with -T %u",
+                 nthr, nchan, total, need, lim, most, nthr);
+        return -1;
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- one run */
@@ -437,6 +467,7 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
         if (!ops) { snprintf(err, errlen, "--io: not available here: %s", why); goto out; }
         raw_try = cfg->io == DQ_IO_XDP || cfg->io == DQ_IO_NETMAP;
     }
+    if (check_chan_limit(ops, cfg, nthr, nchan, err, errlen) < 0) goto out;
     ws = calloc(nthr, sizeof *ws);
     if (!ws) { snprintf(err, errlen, "out of memory"); goto out; }
     bool opened_ok = false;
@@ -474,6 +505,7 @@ raw_failed:
         ops = dq_io_for(DQ_IO_MMSG, &why);
         if (!ops) ops = &dq_io_sendto;
         auto_note = " (auto, fell back)";
+        if (check_chan_limit(ops, cfg, nthr, nchan, err, errlen) < 0) goto out;
     }
     if (!opened_ok) goto out;
     if (cfg->srcpfx.on && !ops->send_frames) {   /* an automatic fall-back to sockets: the source prefix cannot be kept */
@@ -523,9 +555,13 @@ raw_failed:
             okmem = okmem && w->fx;
             if (!pf.n) { w->fscratch = malloc((size_t)cfg->batch * DQ_FRMAX); okmem = okmem && w->fscratch; }
         }
+        w->chan = calloc(nchan, sizeof *w->chan);
+        okmem = okmem && w->chan;
+        uint32_t slots = dq_chan_slots(nchan);
         for (unsigned c = 0; c < nchan && okmem; c++) {
+            w->chan[c].mask = slots - 1;
             if (!cfg->null_sink) {
-                w->chan[c].sent_ns = calloc(DQ_SLOTS, sizeof(uint64_t));
+                w->chan[c].sent_ns = calloc(slots, sizeof(uint64_t));
                 okmem = w->chan[c].sent_ns != NULL;
             }
         }

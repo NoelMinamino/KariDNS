@@ -211,6 +211,7 @@ static void test_chan(void) {
     dq_chan_t ch;
     memset(&ch, 0, sizeof ch);
     ch.sent_ns = calloc(DQ_SLOTS, sizeof(uint64_t));
+    ch.mask = DQ_SLOTS - 1;
     CHECK(ch.sent_ns != NULL);
     /* slot 0 is sent at t = 1000 and never answered; the next 65535 queries are answered at once */
     CHECK(dq_chan_room(&ch, 1) == 1);
@@ -235,6 +236,20 @@ static void test_chan(void) {
     ch.inflight = DQ_SLOTS;
     CHECK(dq_chan_room(&ch, 32) == 0);
     free(ch.sent_ns);
+    /* a channel of a worker with many: fewer slots, the same rules (an ID is the slot) */
+    CHECK(dq_chan_slots(1) == DQ_SLOTS && dq_chan_slots(64) == DQ_SLOTS && dq_chan_slots(1024) == 4096 && dq_chan_slots(60000) == 1024);
+    memset(&ch, 0, sizeof ch);
+    ch.sent_ns = calloc(1024, sizeof(uint64_t));
+    ch.mask = 1023;
+    CHECK(ch.sent_ns != NULL && dq_chan_room(&ch, 8) == 8);
+    for (unsigned i = 0; i < 1023; i++) ch.sent_ns[i] = 5;   /* all busy but slot 1023 */
+    ch.inflight = 1023;
+    CHECK(dq_chan_room(&ch, 8) == 1 && (ch.next & ch.mask) == 1023);
+    ch.sent_ns[1023] = 5;
+    ch.inflight = 1024;
+    CHECK(dq_chan_room(&ch, 8) == 0);
+    free(ch.sent_ns);
+    CHECK(dq_fd_limit() >= 16);
 }
 
 static void test_opts(void) {
@@ -256,7 +271,7 @@ static void test_opts(void) {
     char *bad[][3] = { { "-Z", NULL, NULL }, { "--rate", NULL, NULL }, { "-Q", "0", NULL }, { "+bogus", NULL, NULL }, { "--io", "rio", NULL }, { "-p", "70000", NULL },
                        { "--rate=", NULL, NULL }, { "--json=1", NULL, NULL }, { "-jv", NULL, NULL }, { "stray", NULL, NULL }, { "--xdp-mode", "fast", NULL },
                        { "--next-hop-mac", "zz", NULL }, { "--qtypes", "A:0", NULL }, { "--qtypes", "NOSUCH", NULL }, { "--null-target=x", NULL, NULL },
-                       { "--reflect", "70000", NULL }, { "-t", "-1", NULL }, { "--time", "nan", NULL }, { "-T", "0", NULL }, { "-c", "65", NULL }, { "-B", "1025", NULL },
+                       { "--reflect", "70000", NULL }, { "-t", "-1", NULL }, { "--time", "nan", NULL }, { "-T", "0", NULL }, { "-c", "60001", NULL }, { "-B", "1025", NULL },
                        { "@", NULL, NULL }, { "--miss", "1.5", NULL }, { "--sport-base", "80", NULL }, { "-q", NULL, NULL } };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         int n = bad[i][1] ? 2 : 1;

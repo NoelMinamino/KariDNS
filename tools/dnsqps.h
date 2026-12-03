@@ -33,7 +33,8 @@ typedef int dq_sock_t;
 #define DQ_RXMAX     4096   /* the room for one answer */
 #define DQ_TAILMAX   96     /* the OPT record of a profile, without the padding option */
 #define DQ_MAXPROF   32     /* the distinct option sets of a query file */
-#define DQ_MAXCHAN   64     /* sockets (source ports) of a worker */
+#define DQ_MAXSOCK   60000  /* the most channels (sockets, source ports) of a worker the option takes; the open-file limit and the source ports left bound it further */
+#define DQ_SMALLCHAN 4      /* up to this many sockets a worker scans them all for answers; with more it asks the kernel which are ready (epoll, kqueue, poll) */
 /* the shortest wait of an open loop worker that has nothing to send yet (microseconds): a thread whose send slots are shorter than this spins */
 #define DQ_IDLE_MIN_US 50
 #define DQ_MAXBATCH  1024
@@ -217,12 +218,15 @@ typedef struct {
 
 /* The query IDs of one socket (channel): a slot per 16-bit ID, holding the time the query was sent (0 = free).  A query is given the next free slot, so a lost
  * query keeps its ID only until it times out (reap) and the sender goes on at once with the IDs around it. */
-#define DQ_SLOTS 65536u
+#define DQ_SLOTS 65536u   /* the most slots of a channel (16-bit IDs) */
 typedef struct {
     uint64_t *sent_ns;   /* by ID; 0 = free */
-    uint32_t next, tail; /* where the next ID is looked for, and the oldest slot that may still be busy (both count up, the slot is the low 16 bits) */
+    uint32_t next, tail; /* where the next ID is looked for, and the oldest slot that may still be busy (both count up, the slot is the low bits, mask) */
+    uint32_t mask;       /* the slots are mask + 1, a power of two up to DQ_SLOTS: fewer with many channels, so that a worker's slots stay a few tens of megabytes */
     unsigned inflight;   /* the busy slots */
 } dq_chan_t;
+/* slots per channel for n channels (a power of two, DQ_SLOTS for a few channels, at least 1024) */
+uint32_t dq_chan_slots(unsigned nchan);
 uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want);   /* up to `want` free slots in a row from ch->next (after skipping the busy ones): the IDs of the next batch; 0 when all are busy */
 unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns);   /* frees the slots of the queries older than the timeout; how many */
 
@@ -299,6 +303,8 @@ int dq_net_init(void);
 uint64_t dq_now_ns(void);
 void dq_sleep_us(unsigned us);
 unsigned dq_ncpus(void);
+/* how many file descriptors the process may open (the soft limit, raised to the hard one when it can be): 1 << 20 at most; Windows: a fixed 16384 */
+unsigned dq_fd_limit(void);
 int dq_pin_thread(unsigned nth);   /* the nth CPU of the allowed set; 0 = pinned, -1 = not possible here */
 
 /* ---------------------------------------------------------------- the I/O interface */

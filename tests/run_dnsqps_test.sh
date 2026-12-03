@@ -62,9 +62,9 @@ out=$("$DQ" -r -d "$T/queries.txt" -z "$T/names.txt" 2>&1 >/dev/null); [ $? -eq 
 out=$("$DQ" -r -d "$T/no-such-file" 2>&1 >/dev/null); [ $? -eq 2 ] && echo "$out" | grep -q 'cannot open' || fail "a query file that does not exist"
 printf 'bad..name A\n' > "$T/bad.txt"
 out=$("$DQ" -r -d "$T/bad.txt" 2>&1 >/dev/null); [ $? -eq 2 ] && echo "$out" | grep -q 'line 1' || fail "a bad line of the query file is named"
-# a refused value says what is allowed (-c is per thread: 192 sockets is not 3 threads' worth but 64 per thread)
-out=$("$DQ" -r -d "$T/queries.txt" -c 192 2>&1 >/dev/null); rc=$?
-[ "$rc" -eq 2 ] && echo "$out" | grep -q "bad value '192' for --sockets (1 to 64 sockets (source ports) per thread" || fail "-c 192 names the limit (exit $rc: $out)"
+# a refused value says what is allowed (-c is per thread: -T threads times -c sockets in all)
+out=$("$DQ" -r -d "$T/queries.txt" -c 70000 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "bad value '70000' for --sockets (1 to 60000 sockets (source ports) per thread" || fail "-c 70000 names the limit (exit $rc: $out)"
 out=$("$DQ" -r -d "$T/queries.txt" -T 0 2>&1 >/dev/null); rc=$?
 [ "$rc" -eq 2 ] && echo "$out" | grep -q "for --threads (1 to 256" || fail "-T 0 names the range (exit $rc: $out)"
 out=$("$DQ" -r -d "$T/queries.txt" -p 70000 2>&1 >/dev/null); rc=$?
@@ -152,6 +152,16 @@ HOME="$T/home" "$DQ" -d "$T/queries.txt" --miss 0.3 2>/dev/null; [ $? -eq 2 ] ||
 ok "generated mode"
 
 # ---------------------------------------------------------------- 9. the null target
+# many sockets per thread: answers are found with the readiness set (epoll / kqueue / poll), not by trying every socket; the path stops with the limit named
+"$DQ" -r -z "$T/names.txt" --null-target -N 6000 -T 1 -c 600 --json > "$T/c1.json" 2>"$T/c1.err"; rc=$?
+if [ "$rc" -eq 2 ] && grep -q 'open files' "$T/c1.err"; then echo "SKIP: -c 600 does not fit the open-file limit here ($(head -1 "$T/c1.err"))"
+else
+    d=$(jnum completed < "$T/c1.json"); [ "$rc" -eq 0 ] && [ "${d:-0}" -ge 5900 ] 2>/dev/null || fail "-c 600: exit $rc, completed ${d:-?} of 6000 ($(head -1 "$T/c1.err"))"
+fi
+out=$( (ulimit -n 64 2>/dev/null || exit 9; "$DQ" -r -z "$T/names.txt" --null-target -N 100 -T 1 -c 500 2>&1 >/dev/null) ); rc=$?
+if [ "$rc" -ne 9 ]; then
+    [ "$rc" -eq 2 ] && echo "$out" | grep -q 'RLIMIT_NOFILE' && echo "$out" | grep -q -- '-c 500' || fail "-c 500 with 64 open files: exit $rc ($out)"
+fi
 "$DQ" -r -z "$T/names.txt" --null-target -N 5000 -T 2 --json > "$T/n1.json" 2>/dev/null || fail "null target: exit $?"
 d=$(jnum completed < "$T/n1.json"); [ "${d:-0}" -ge 4500 ] 2>/dev/null || fail "null target reflector: completed ${d:-?} of 5000"
 "$DQ" -r -z "$T/names.txt" --null-target=sink -N 5000 -T 1 > "$T/n2.out" 2>&1 || fail "null target sink: exit $?"

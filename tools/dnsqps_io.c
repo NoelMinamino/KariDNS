@@ -22,6 +22,15 @@
 #include <net/if_dl.h>
 #endif
 #endif
+#ifdef __linux__
+#include <sys/epoll.h>
+#include <sys/syscall.h>
+#define DQ_EPOLL 1
+#elif defined(__FreeBSD__) || defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#include <sys/event.h>
+#include <sys/time.h>
+#define DQ_KQUEUE 1
+#endif
 #if defined(__linux__) || defined(__FreeBSD__)
 #define DQ_HAVE_PPOLL 1   /* ppoll(): a wait in nanoseconds */
 #define DQ_HAVE_MMSG 1
@@ -157,28 +166,135 @@ int dq_raw_prepare(dq_target_t *tg, const dq_cfg_t *c, char *err, size_t errlen)
 
 /* ---------------------------------------------------------------- sockets */
 typedef struct {
-    dq_sock_t s[DQ_MAXCHAN];
+    dq_sock_t *s;
     unsigned n, batch, rr;
     bool mmsg, sink;
     struct sockaddr_storage dst;
     socklen_t dlen;
     uint8_t *rxbuf;
+    /* more than DQ_SMALLCHAN sockets: which are ready is asked of the kernel (epoll, kqueue; poll elsewhere), so that a wait costs the number of ready
+     * sockets and not of all of them (a thousand sockets per thread are scanned one recv() each otherwise) */
+    unsigned *rdy, nrdy_max;
+    int ep;
+    void *evs;
+#if !defined(DQ_EPOLL) && !defined(DQ_KQUEUE)
+    struct pollfd *pfs;
+#endif
 #ifdef DQ_HAVE_MMSG
     struct mmsghdr *rmh, *smh;
     struct iovec *riov, *siov;
 #endif
 } sockio_t;
 
+static void sock_free(sockio_t *io) {
+    if (io->s) {
+        for (unsigned i = 0; i < io->n; i++) if (io->s[i] != DQ_BADSOCK) dq_close(io->s[i]);
+        free(io->s);
+    }
+#ifdef DQ_EPOLL
+    if (io->ep >= 0) close(io->ep);
+#elif defined(DQ_KQUEUE)
+    if (io->ep >= 0) close(io->ep);
+#else
+    free(io->pfs);
+#endif
+    free(io->rdy);
+    free(io->evs);
+    free(io->rxbuf);
+#ifdef DQ_HAVE_MMSG
+    free(io->rmh); free(io->smh); free(io->riov); free(io->siov);
+#endif
+    free(io);
+}
+
+/* the readiness set of a worker with many sockets: one descriptor (epoll / kqueue) holding them all */
+static int ready_setup(sockio_t *io, char *err, size_t errlen) {
+    io->ep = -1;
+    io->nrdy_max = io->n < 256 ? io->n : 256;
+    io->rdy = malloc(sizeof(unsigned) * io->nrdy_max);
+    if (!io->rdy) goto nomem;
+#ifdef DQ_EPOLL
+    io->evs = malloc(sizeof(struct epoll_event) * io->nrdy_max);
+    if (!io->evs) goto nomem;
+    io->ep = epoll_create1(0);
+    if (io->ep < 0) { snprintf(err, errlen, "epoll_create1() failed: %s", strerror(errno)); return -1; }
+    for (unsigned i = 0; i < io->n; i++) {
+        struct epoll_event e;
+        memset(&e, 0, sizeof e);
+        e.events = EPOLLIN;
+        e.data.u32 = i;
+        if (epoll_ctl(io->ep, EPOLL_CTL_ADD, io->s[i], &e) < 0) { snprintf(err, errlen, "epoll_ctl() failed: %s", strerror(errno)); return -1; }
+    }
+#elif defined(DQ_KQUEUE)
+    io->evs = malloc(sizeof(struct kevent) * io->nrdy_max);
+    if (!io->evs) goto nomem;
+    io->ep = kqueue();
+    if (io->ep < 0) { snprintf(err, errlen, "kqueue() failed: %s", strerror(errno)); return -1; }
+    for (unsigned i = 0; i < io->n; i++) {
+        struct kevent k;
+        EV_SET(&k, (uintptr_t)io->s[i], EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)i);
+        if (kevent(io->ep, &k, 1, NULL, 0, NULL) < 0) { snprintf(err, errlen, "kevent() failed: %s", strerror(errno)); return -1; }
+    }
+#else
+    io->pfs = calloc(io->n, sizeof *io->pfs);
+    if (!io->pfs) goto nomem;
+    for (unsigned i = 0; i < io->n; i++) { io->pfs[i].fd = io->s[i]; io->pfs[i].events = POLLIN; }
+#endif
+    return 0;
+nomem:
+    snprintf(err, errlen, "out of memory");
+    return -1;
+}
+
+/* the sockets that have an answer waiting, in io->rdy; waits up to wait_us for the first.  Returns how many (at most nrdy_max: level-triggered, the rest next time) */
+static unsigned ready_wait(sockio_t *io, unsigned wait_us) {
+#ifdef DQ_EPOLL
+    struct epoll_event *ev = io->evs;
+    int k = -1;
+#ifdef SYS_epoll_pwait2
+    if (wait_us) {   /* the wait in nanoseconds (Linux 5.11): a wait of 50 us stays 50 us */
+        struct timespec ts = { .tv_sec = wait_us / 1000000, .tv_nsec = (long)(wait_us % 1000000) * 1000 };
+        k = (int)syscall(SYS_epoll_pwait2, io->ep, ev, (int)io->nrdy_max, &ts, NULL, 0);
+    }
+#endif
+    if (k < 0 && (wait_us == 0 || errno == ENOSYS || errno == EINVAL || errno == EPERM)) k = epoll_wait(io->ep, ev, (int)io->nrdy_max, wait_us ? (int)((wait_us + 999) / 1000) : 0);
+    if (k < 0) return 0;
+    for (int i = 0; i < k; i++) io->rdy[i] = ev[i].data.u32;
+    return (unsigned)k;
+#elif defined(DQ_KQUEUE)
+    struct kevent *ev = io->evs;
+    struct timespec ts = { .tv_sec = wait_us / 1000000, .tv_nsec = (long)(wait_us % 1000000) * 1000 };
+    int k = kevent(io->ep, NULL, 0, ev, (int)io->nrdy_max, &ts);
+    if (k < 0) return 0;
+    for (int i = 0; i < k; i++) io->rdy[i] = (unsigned)(uintptr_t)ev[i].udata;
+    return (unsigned)k;
+#else
+    for (unsigned i = 0; i < io->n; i++) io->pfs[i].revents = 0;
+#ifdef _WIN32
+    int k = WSAPoll(io->pfs, io->n, (int)((wait_us + 999) / 1000));
+#else
+    int k = poll(io->pfs, io->n, (int)((wait_us + 999) / 1000));
+#endif
+    if (k <= 0) return 0;
+    unsigned m = 0;
+    for (unsigned i = 0; i < io->n && m < io->nrdy_max; i++) if (io->pfs[i].revents) io->rdy[m++] = i;
+    return m;
+#endif
+}
+
 static int sock_open_common(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned nchan, bool mmsg, char *err, size_t errlen) {
     sockio_t *io = calloc(1, sizeof *io);
     if (!io) { snprintf(err, errlen, "out of memory"); return -1; }
+    io->ep = -1;
     io->n = nchan;
     io->batch = c->batch;
     io->mmsg = mmsg;
     io->sink = c->null_sink;
     io->dst = tg->dst;
     io->dlen = tg->dlen;
-    for (unsigned i = 0; i < DQ_MAXCHAN; i++) io->s[i] = DQ_BADSOCK;
+    io->s = malloc(sizeof(dq_sock_t) * nchan);
+    if (!io->s) { snprintf(err, errlen, "out of memory"); goto fail; }
+    for (unsigned i = 0; i < nchan; i++) io->s[i] = DQ_BADSOCK;
     io->rxbuf = malloc((size_t)c->batch * DQ_RXMAX);
 #ifdef DQ_HAVE_MMSG
     io->rmh = calloc(c->batch, sizeof *io->rmh);
@@ -190,7 +306,7 @@ static int sock_open_common(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, u
     if (!io->rxbuf) { snprintf(err, errlen, "out of memory"); goto fail; }
     for (unsigned i = 0; i < nchan; i++) {
         dq_sock_t s = socket(tg->dst.ss_family, SOCK_DGRAM, 0);
-        if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s", strerror(errno)); goto fail; }
+        if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s (socket %u of %u: the open-file limit?)", strerror(errno), i + 1, nchan); goto fail; }
         io->s[i] = s;
         bigbuf(s);
         if (set_nonblock(s) < 0) { snprintf(err, errlen, "cannot make the socket non-blocking"); goto fail; }
@@ -207,15 +323,11 @@ static int sock_open_common(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, u
         }
         if (!io->sink && connect(s, (struct sockaddr *)&tg->dst, tg->dlen) < 0) { snprintf(err, errlen, "connect() failed: %s", strerror(errno)); goto fail; }
     }
+    if (nchan > DQ_SMALLCHAN && ready_setup(io, err, errlen) < 0) goto fail;
     *out = (dq_io_t *)io;
     return 0;
 fail:
-    for (unsigned i = 0; i < DQ_MAXCHAN; i++) if (io->s[i] != DQ_BADSOCK) dq_close(io->s[i]);
-    free(io->rxbuf);
-#ifdef DQ_HAVE_MMSG
-    free(io->rmh); free(io->smh); free(io->riov); free(io->siov);
-#endif
-    free(io);
+    sock_free(io);
     return -1;
 }
 
@@ -225,13 +337,7 @@ static int sendto_open(dq_io_t **io, const dq_cfg_t *c, dq_target_t *tg, unsigne
 }
 
 static void sock_close(dq_io_t *p) {
-    sockio_t *io = (sockio_t *)p;
-    for (unsigned i = 0; i < io->n; i++) dq_close(io->s[i]);
-    free(io->rxbuf);
-#ifdef DQ_HAVE_MMSG
-    free(io->rmh); free(io->smh); free(io->riov); free(io->siov);
-#endif
-    free(io);
+    sock_free((sockio_t *)p);
 }
 
 static int sendto_send(dq_io_t *p, unsigned chan, const dq_tx_t *pk, unsigned n) {
@@ -247,58 +353,73 @@ static int sendto_send(dq_io_t *p, unsigned chan, const dq_tx_t *pk, unsigned n)
     return (int)n;
 }
 
-/* answers waiting on the sockets, without blocking */
+/* the answers waiting on one socket, without blocking, added to p[*got ..] */
+static void scan_sock(sockio_t *io, unsigned idx, dq_rx_t *p, unsigned *got, unsigned max) {
+#ifdef DQ_HAVE_MMSG
+    if (io->mmsg) {
+        unsigned want = max - *got;
+        for (unsigned j = 0; j < want; j++) {
+            io->riov[j].iov_base = io->rxbuf + (size_t)(*got + j) * DQ_RXMAX;
+            io->riov[j].iov_len = DQ_RXMAX;
+            memset(&io->rmh[j].msg_hdr, 0, sizeof io->rmh[j].msg_hdr);
+            io->rmh[j].msg_hdr.msg_iov = &io->riov[j];
+            io->rmh[j].msg_hdr.msg_iovlen = 1;
+        }
+        int r = (int)recvmmsg(io->s[idx], io->rmh, want, MSG_DONTWAIT, NULL);
+        for (int j = 0; j < r; j++) {
+            size_t l = (size_t)io->rmh[j].msg_len;
+            p[*got].buf = io->rxbuf + (size_t)*got * DQ_RXMAX;
+            p[*got].len = (uint16_t)(l > DQ_RXMAX ? DQ_RXMAX : l);
+            p[*got].chan = (uint16_t)idx;
+            (*got)++;
+        }
+        return;
+    }
+#endif
+    while (*got < max) {
+        uint8_t *b = io->rxbuf + (size_t)*got * DQ_RXMAX;
+        int r = (int)recv(io->s[idx], (char *)b, DQ_RXMAX, 0);
+        if (r < 0) break;   /* nothing waiting, or an ICMP error of an earlier datagram: not an answer */
+        p[*got].buf = b;
+        p[*got].len = (uint16_t)r;
+        p[*got].chan = (uint16_t)idx;
+        (*got)++;
+    }
+}
+
+/* answers waiting on the sockets, without blocking (a few sockets: all of them are tried) */
 static int sock_scan(sockio_t *io, dq_rx_t *p, unsigned max) {
     unsigned got = 0;
-    for (unsigned k = 0; k < io->n && got < max; k++) {
-        unsigned idx = (io->rr + k) % io->n;
-#ifdef DQ_HAVE_MMSG
-        if (io->mmsg) {
-            unsigned want = max - got;
-            for (unsigned j = 0; j < want; j++) {
-                io->riov[j].iov_base = io->rxbuf + (size_t)(got + j) * DQ_RXMAX;
-                io->riov[j].iov_len = DQ_RXMAX;
-                memset(&io->rmh[j].msg_hdr, 0, sizeof io->rmh[j].msg_hdr);
-                io->rmh[j].msg_hdr.msg_iov = &io->riov[j];
-                io->rmh[j].msg_hdr.msg_iovlen = 1;
-            }
-            int r = (int)recvmmsg(io->s[idx], io->rmh, want, MSG_DONTWAIT, NULL);
-            for (int j = 0; j < r; j++) {
-                size_t l = (size_t)io->rmh[j].msg_len;
-                p[got].buf = io->rxbuf + (size_t)got * DQ_RXMAX;
-                p[got].len = (uint16_t)(l > DQ_RXMAX ? DQ_RXMAX : l);
-                p[got].chan = (uint16_t)idx;
-                got++;
-            }
-            continue;
-        }
-#endif
-        while (got < max) {
-            uint8_t *b = io->rxbuf + (size_t)got * DQ_RXMAX;
-            int r = (int)recv(io->s[idx], (char *)b, DQ_RXMAX, 0);
-            if (r < 0) break;   /* nothing waiting, or an ICMP error of an earlier datagram: not an answer */
-            p[got].buf = b;
-            p[got].len = (uint16_t)r;
-            p[got].chan = (uint16_t)idx;
-            got++;
-        }
-    }
+    for (unsigned k = 0; k < io->n && got < max; k++) scan_sock(io, (io->rr + k) % io->n, p, &got, max);
     io->rr = (io->rr + 1) % io->n;
+    return (int)got;
+}
+
+/* the same for the sockets the kernel says are ready */
+static int sock_scan_ready(sockio_t *io, unsigned nrdy, dq_rx_t *p, unsigned max) {
+    unsigned got = 0;
+    for (unsigned k = 0; k < nrdy && got < max; k++) scan_sock(io, io->rdy[k], p, &got, max);
     return (int)got;
 }
 
 static int sock_recv(dq_io_t *p, dq_rx_t *pk, unsigned max, unsigned wait_us) {
     sockio_t *io = (sockio_t *)p;
-    int got = sock_scan(io, pk, max);
 #ifdef DQ_HAVE_PPOLL
-    if (got > 0 || wait_us < DQ_IDLE_MIN_US) return got;
+    const unsigned wait_min = DQ_IDLE_MIN_US;
 #else
-    if (got > 0 || wait_us < 200) return got;   /* (poll() counts in milliseconds: a shorter wait would be a whole one) */
+    const unsigned wait_min = 200;   /* (poll() counts in milliseconds: a shorter wait would be a whole one) */
 #endif
+    if (io->n > DQ_SMALLCHAN) {
+        unsigned k = ready_wait(io, 0);
+        if (k == 0 && wait_us >= wait_min) k = ready_wait(io, wait_us);
+        return sock_scan_ready(io, k, pk, max);
+    }
+    int got = sock_scan(io, pk, max);
+    if (got > 0 || wait_us < wait_min) return got;
 #ifdef _WIN32
-    WSAPOLLFD pf[DQ_MAXCHAN];
+    WSAPOLLFD pf[DQ_SMALLCHAN];
 #else
-    struct pollfd pf[DQ_MAXCHAN];
+    struct pollfd pf[DQ_SMALLCHAN];
 #endif
     for (unsigned i = 0; i < io->n; i++) { pf[i].fd = io->s[i]; pf[i].events = POLLIN; pf[i].revents = 0; }
 #ifdef _WIN32

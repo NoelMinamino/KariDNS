@@ -157,8 +157,8 @@ the OS allows it (\fB\-\-no\-pin\fR, \fB\-\-cpu\-base N\fR)
 T}
 \&\fB\-c N\fR	T{
 channels per thread: sockets (source ports) on the socket paths, UDP source
-ports on the raw paths (default 1; 1 to 64 per thread, \fB\-T 3 \-c 64\fR is 192
-in all)
+ports on the raw paths (default 1; 1 to 60000 per thread, \fB\-T 3 \-c 64\fR is
+192 in all)
 T}
 \&\fB\-t SEC\fR	T{
 a query without an answer after this is counted lost (default 5; fractions
@@ -173,7 +173,20 @@ T}
 the default 1 and \fB\-c 16\fR both sent the full 90 kqps for 12 s on one thread
 of a Raspberry Pi 4B. More channels spread the answers over more sockets and,
 with a server that balances by source port or a NIC with several queues, over
-more of its queues.
+more of its queues (more client flows for its \fBSO_REUSEPORT_LB\fR or RSS
+hash), not more sending speed: on a Raspberry Pi 4B, \fB\-T 1\fR sent 94 to 97
+kqps (asked 150 kqps) with 1, 16, 64, 256 or 1024 sockets alike, and at 60 kqps
+with 1 to 4096 sockets every query was sent and answered (loss 0); at 15 kqps
+the thread used 0.29 core with 1 socket and 0.33 with 4096. The number of
+sockets is bound by the open-file limit (\fBulimit \-n\fR; dnsqps raises the
+soft limit to the hard one; the error names the limit and the largest \fB\-c\fR
+that fits) and, on the raw paths, by the source ports above
+\fB\-\-sport\-base\fR. With more than 4 sockets a thread asks the kernel which
+are ready (epoll on Linux, kqueue on FreeBSD and macOS, \fBpoll\fR elsewhere),
+so the cost of a wait follows the sockets that have an answer, not all of them;
+the outstanding-query slots of a channel (a 16-bit ID each) shrink from 65536 to
+4096 at 1024 channels and 1024 at 4096 and more, to keep a thread's slots at 32
+MiB.
 .PP
 How the engine matches answers: every thread owns its channels and, per channel,
 65 536 outstanding-query slots; the 16-bit ID of a query is its slot, handed out

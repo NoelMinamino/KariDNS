@@ -22,24 +22,31 @@ uint64_t dq_hist_bucket_hi(size_t idx) {
 }
 
 uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want) {
-    if (ch->inflight >= DQ_SLOTS) return 0;
+    if (ch->inflight > ch->mask) return 0;
     /* A lost query holds its slot for the whole timeout (5 s by default).  The IDs used to be handed out in strict order, so one lost answer stopped the sender as soon as
      * the IDs came round to it: at 90000 queries per second on a single socket that is 0.7 s, and the run sent nothing for the rest of the 5 s (and lost the same
      * on every further loss).  Skipping the busy slots needs a free one: inflight < DQ_SLOTS. */
-    while (ch->sent_ns[ch->next & (DQ_SLOTS - 1)] != 0) ch->next++;
+    while (ch->sent_ns[ch->next & ch->mask] != 0) ch->next++;
     uint64_t run = 0;
-    while (run < want && ch->sent_ns[(ch->next + run) & (DQ_SLOTS - 1)] == 0) run++;
+    while (run < want && ch->sent_ns[(ch->next + run) & ch->mask] == 0) run++;
     return run;
+}
+
+uint32_t dq_chan_slots(unsigned nchan) {
+    /* 4 Mi slots (32 MiB) for the worker at most, but each channel keeps 1024 */
+    uint32_t s = DQ_SLOTS;
+    while (s > 1024 && (uint64_t)nchan * s > ((uint64_t)4 << 20)) s >>= 1;
+    return s;
 }
 
 unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns) {
     unsigned lost = 0;
     while (ch->tail != ch->next) {
-        uint64_t st = ch->sent_ns[ch->tail & (DQ_SLOTS - 1)];
+        uint64_t st = ch->sent_ns[ch->tail & ch->mask];
         if (st == 0) {
             ch->tail++;
         } else if (now > st && now - st > timeout_ns) {
-            ch->sent_ns[ch->tail & (DQ_SLOTS - 1)] = 0;
+            ch->sent_ns[ch->tail & ch->mask] = 0;
             ch->inflight--;
             lost++;
             ch->tail++;
