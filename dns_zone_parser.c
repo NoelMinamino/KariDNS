@@ -1355,6 +1355,8 @@ static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
 
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
+bool (*zone_unencodable_explainer)(const dns_record_t *rec, char *out, size_t cap);
+
 static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, size_t err_off) {
   if (!rec || rec->generic_data) return 0;   /* (the octets of "\#" were checked where they came in) */
   dns_rdata_fault_t kind = DNS_RDF_OK;
@@ -1391,11 +1393,16 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
     if (kind == DNS_RDF_OK && !code) return 0;
   }
   if (ctx && ctx->err_out) {
-    if (code == (int)DC_ZONE_RDATA_UNENCODABLE) {   /* (which type and what was written: the reason is in the rules of that type, karicheck zone has them as findings of other records) */
-      size_t o = (size_t)snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "RDATA of the %s record does not fit its type (cannot be encoded in wire format):", rec->type ? rec->type : "?");
-      for (int i = 0; i < rec->rdata_count && o + 2 < 240; i++)
-        o += (size_t)snprintf(ctx->err_out->detail + o, sizeof(ctx->err_out->detail) - o, " %.60s", rec->rdata[i] ? rec->rdata[i] : "");
-      why = ctx->err_out->detail;
+    if (code == (int)DC_ZONE_RDATA_UNENCODABLE) {
+      /* the reason in the words of the rules of karicheck zone when a program that has them is running (error path only); else the type and what was written */
+      if (zone_unencodable_explainer && zone_unencodable_explainer(rec, ctx->err_out->detail, sizeof(ctx->err_out->detail))) {
+        why = ctx->err_out->detail;
+      } else {
+        size_t o = (size_t)snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "RDATA of the %s record does not fit its type (cannot be encoded in wire format):", rec->type ? rec->type : "?");
+        for (int i = 0; i < rec->rdata_count && o + 2 < 240; i++)
+          o += (size_t)snprintf(ctx->err_out->detail + o, sizeof(ctx->err_out->detail) - o, " %.60s", rec->rdata[i] ? rec->rdata[i] : "");
+        why = ctx->err_out->detail;
+      }
     }
     ctx->err_out->error_message = why;
     ctx->err_out->error_offset = err_off;

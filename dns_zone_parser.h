@@ -321,6 +321,9 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
  * true when r breaks it (*kind, *why), buf (cap >= 65535) is scratch; records with RDATA octets and types without rules
  * are not looked at. */
 int validate_zone_rdata(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap);
+/* The reason a text record cannot be encoded, in the words of the rules of karicheck zone ("SRV priority '70000' out of range (0-65535) ..."): set by dns_zone_lint.c when a
+ * program links it (karicheck, karidns-dbloader, karidns-zone); NULL in the server, which says only that the RDATA does not fit.  Returns false when no rule names a reason. */
+extern bool (*zone_unencodable_explainer)(const dns_record_t *rec, char *out, size_t cap);
 bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dns_rdata_fault_t *kind, const char **why);
 /* the RDATA rules of PowerDNS ALIAS (one uncompressed domain name filling the RDATA) and LUA (a 16-bit type and character-strings), also checked on a zone image (dns_zone_image.c) */
 bool pdns_alias_rdata_ok(const uint8_t *rd, size_t len);
