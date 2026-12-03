@@ -21,7 +21,7 @@
 # Phase 3, a flood of queries stalls the fill (loader-threads 1) while bodies of the fill expire (KARIDNS_TEST_FETCH_TIMEOUT_MS=1500): a stall of the queries'
 # (store.ingest.fill_stalled_windows), not a failure.  Phase 4, the fill's reads fail (the test loader's KARIDNS_TEST_FILL_FAIL=1): store.ingest.fill_failed_windows, not a stall.
 # Phase 7 (flake 103), phase 1's loads for FFL_STALL_S s of a loader-threads 1 fill while every mincore(2) of the server is held 1.5 s every 4 s (KARIDNS_TEST_MINCORE_STALL_MS): the
-# workers read the residency table and never wait for it: nothing lost, nothing late.
+# workers read the residency bitmaps and never wait for it: nothing lost, nothing late.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./dnsqps, ./karictl, the server and the loader with the test switches (./karidns and ./karidns-dbloader of `make coverage`,
 # else ./karidns-evict and ./karidns-dbloader-evict: make evict karidns-dbloader-evict).  SKIP without them.
 . "$(dirname "$0")/lib_proc.sh"
@@ -159,7 +159,7 @@ max_counters() {
 #   the page counters and the kernel stacks of the page daemon: the next stall says whether it is the page daemon's scan (pdpages jumps, its
 #   stack in pmap_*), a storm of mincore calls (the counter jumps), or neither.
 #   Both dumps showed the threads spinning on the server's pmap mutex (pmap_mincore+0x359 and pmap_enter+0xf7c are the returns of __mtx_lock_sleep), the owner
-#   unknown.  The workers no longer call mincore (the residency table); to name the owner of the next long hold: the sampler adds the residency counters, the pv
+#   unknown.  The workers no longer call mincore (the residency bitmaps); to name the owner of the next long hold: the sampler adds the residency counters, the pv
 #   entry counters and v_free_reserved; a dump adds the kernel stacks of every thread of the host that is not asleep (procstat -kk -a, the owner if it runs); and
 #   as root with a working dtrace, $T/diag.d records every wait of a server thread on an adaptive mutex over 50 ms (the waiter's stack) and samples, for 2 s
 #   after such a wait, the stack and name of the thread that owns that mutex (FFL_DTRACE=0: off; no dtrace: skipped, nothing fails).
@@ -484,7 +484,7 @@ stop_srv
 
 case " $PHASES " in *" 7 "*)
 # flake 103: every mincore(2) of the server waits for the end of a 1.5 s window that starts every 4 s (KARIDNS_TEST_MINCORE_STALL_MS: a pmap mutex another thread holds).  The workers
-# do not call it (they read the residency table; one residency thread asks the kernel), so no query waits for it.  Before the table every worker's look at a page that was not in its
+# do not call it (they read the residency bitmaps; one residency thread asks the kernel), so no query waits for it.  Before the table every worker's look at a page that was not in its
 # own cache did, and these loads lost queries (the PR of flake 103).  Gated as phase 1, and the windows were met (store.cold_page.mincore_slow_100ms > 0).
 p7_after() {
     echo "  residency: cached=$(sf store.cold_page.cached) not_resident=$(sf store.cold_page.not_resident) ix_seeded=$(sf store.cold_page.res_ix_seeded) ix_swept=$(sf store.cold_page.res_ix_swept) ix_found=$(sf store.cold_page.res_ix_found) ix_gone=$(sf store.cold_page.res_ix_gone) ix_recorded=$(sf store.cold_page.res_ix_recorded) image hit=$(sf store.cold_page.res_hit) miss=$(sf store.cold_page.res_miss) dropped=$(sf store.cold_page.res_dropped) mincore_max_us=$(sf store.cold_page.mincore_max_us)"
