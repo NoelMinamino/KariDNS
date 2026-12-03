@@ -213,9 +213,17 @@ size_t ma_text_arc(char *buf, size_t n, const ma_arc_t *a);
 #define MA_OVERLOAD_MIN     10              /* ... or this many queries in a window got SERVFAIL + EDE 14 because of overload */
 #define MA_RELOG_PCT        10              /* the inventory is said again when the zone count moved by this much */
 #define MA_FIT_MIN_INSTALLS 20              /* the capacity is not judged from fewer fetches in a window */
-/* 0.7.x (audit L18): the store is read from the disk again and again when the Backend faulted in more pages than the store has (since the start) and at this rate in the window: 1,024
- * pages (4 MiB) a second; measured: about 0 a second with the store in the page cache, 20-29 MB/s on a 1 GB VM with 1,000,000 zones, 50-70 MB/s in the thrash of a 10 GB VM */
-#define MA_PAGEIN_WARN      1024
+/* 0.7.x (audit L18): the store is read from the disk again and again.  Judged in faults (getrusage ru_majflt), not in pages: a fault on a mapped file reads a cluster whose size depends on the
+ * file system, its settings and the access pattern (measured on FreeBSD 15.1 UFS: 8.6 vnode pages a fault), so no page count is derived from it.  Measured (1,000,000 zones, 30k queries/s
+ * over 100,000 scattered zones): 185 faults a second in a thrash (p99 0.87 s, 95,140 page-ins in 60 s), 0 to 0.1 a second with the store in the page cache.  The warning: at least
+ * MA_FAULT_WARN faults a second in a window, and either more faults since the start than the store has pages (a cold read of the store cannot need more) or MA_FAULT_WINDOWS windows in a row
+ * (a cold page cache that is read once settles within that). */
+#define MA_FAULT_WARN       64
+#define MA_FAULT_WINDOWS    6
+/* The page cache a hot zone takes when the hot zones are spread over the store: its image's pages and the pages the fault read-around brings with them, which stay resident while the zone is
+ * asked for.  An estimate from the same measurement (UFS defaults): 50,000 and 100,000 scattered hot zones of a 1,000,000-zone store (one in 20 and one in 10) kept the whole 1.27 GB of
+ * the store's pages resident, so about 8 pages a hot zone, at most the whole store. */
+#define MA_HOT_ZONE_PAGES   8
 
 typedef struct {
     int64_t now_ms;
@@ -237,6 +245,7 @@ typedef struct {
     bool have_prev;
     ma_rt_in_t prev;            /* the start of the window */
     _Atomic int64_t last_warn_ms;   /* 0 = never (dns_said_once_per()) */
+    uint32_t fault_windows;     /* 0.7.x (audit L18): windows in a row with at least MA_FAULT_WARN faults a second */
     bool reported;              /* the inventory line was said once */
     uint64_t rep_zones, rep_limit;
     int rep_level, rep_basis;

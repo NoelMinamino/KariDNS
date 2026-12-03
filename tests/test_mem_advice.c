@@ -773,7 +773,7 @@ static void test_map_ram(void) {
     in = mkmap(1000000, 362ull << 20, 980ull << 20);
     ma_estimate(&in, &e);
     CHECK(e.tables_charged == MA_PRIV_MAX_MIN, "980 MB: the tables are charged up to 64 MiB (%llu)", (unsigned long long)e.tables_charged);
-    CHECK(e.ram_short && e.ram_fit_zones > 80000 && e.ram_fit_zones < 110000, "1 GB: short %d, the pages of %llu zones fit", e.ram_short, (unsigned long long)e.ram_fit_zones);
+    CHECK(e.ram_short && e.ram_fit_zones > 10000 && e.ram_fit_zones < 20000, "1 GB: short %d, the pages of %llu zones fit", e.ram_short, (unsigned long long)e.ram_fit_zones);
     CHECK(e.ram_limit >= MA_DEFAULT_MIN && e.ram_limit < (362ull << 20) && e.ram_limit % MA_ROUND == 0, "the limit that keeps them: %llu MB", (unsigned long long)(e.ram_limit >> 20));
     size_t l = ma_text_ram(t, sizeof(t), &e);
     CHECK(l > 0 && strstr(t, "the RAM is too small for the zone store: queries for every one of the 1000000 zones read about 1.3 GB of the store's pages") &&
@@ -819,66 +819,70 @@ static void test_runtime_pagein(void) {
     ma_est_t e;
     ma_in_t ein = mkmap(1000000, 362ull << 20, 980ull << 20);
     ma_estimate(&ein, &e);
-    const uint64_t sp_pages = e.store_pages / MA_PAGE;
+    const uint64_t sp = e.store_pages / MA_PAGE;                 /* more faults than this since the start: not a cold read */
     ma_rt_t st;
     memset(&st, 0, sizeof(st));
     ma_rt_in_t a = rt0(0);
     a.store = true;
     a.store_pages = e.store_pages;
-    a.majflt = sp_pages;                                          /* the store was read once */
+    a.majflt = sp;
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
     ma_rt_in_t b = a;
     b.now_ms = 10000;
-    b.majflt = sp_pages + 60000;                                  /* 6,000 pages a second, no fetch load */
+    b.majflt = sp + 1850;                                         /* 185 faults a second (the thrash measured), no fetch load */
     int p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
-    CHECK(p == LOG_WARNING && strstr(t, "the zone store is read from the disk again and again: in the last 10 s the Backend read 60000 pages (23 MB/s)") &&
-          strstr(t, "a higher memory-limit does not help"), "page-ins alone: %d %s", p, t);
-    /* the first read of a cold page cache (fewer pages than the store since the start): nothing */
+    CHECK(p == LOG_WARNING && strstr(t, "the zone store is read from the disk again and again: in the last 10 s the Backend had 1850 page faults that read from the disk (185/s") &&
+          strstr(t, "a higher memory-limit does not help"), "faults alone: %d %s", p, t);
+    /* a cold start: fewer faults since the start than the store has pages: only after MA_FAULT_WINDOWS windows in a row */
     memset(&st, 0, sizeof(st));
-    a.majflt = 0;
-    ma_rt_tick(&st, &a, &e, t, sizeof(t));
-    b.majflt = 60000;
-    CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "a cold start is not it");
+    ma_rt_in_t c = a;
+    c.majflt = 0;
+    ma_rt_tick(&st, &c, &e, t, sizeof(t));
+    int said = 0, at = 0;
+    for (int i = 1; i <= MA_FAULT_WINDOWS + 1; i++) {
+        c.now_ms = i * 10000;
+        c.majflt = (uint64_t)i * 1850;
+        if (ma_rt_tick(&st, &c, &e, t, sizeof(t)) && !said) { said = 1; at = i; }
+    }
+    CHECK(said && at == MA_FAULT_WINDOWS && strstr(t, "6 windows of 10 s in a row"), "a cold start is said after %d windows only (at %d): %s", MA_FAULT_WINDOWS, at, t);
     /* a slow rate, or a scrub: nothing */
     memset(&st, 0, sizeof(st));
-    a.majflt = sp_pages;
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
-    b.majflt = sp_pages + 5000;
-    CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "500 pages a second: below the mark");
+    b.majflt = sp + 600;
+    CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "60 faults a second: below the mark");
     memset(&st, 0, sizeof(st));
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
-    b.majflt = sp_pages + 60000;
+    b.majflt = sp + 1850;
     b.quiet = true;
     CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "a scrub runs");
     b.quiet = false;
-    /* with the overload warning: the page-ins are said and no higher memory-limit is asked for */
+    /* with the overload warning: the faults are said and no higher memory-limit is asked for */
     memset(&st, 0, sizeof(st));
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
     b.misses = 30000;
     b.park_timeout = 20;
     b.attaches = 25000;
     p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
-    CHECK(p == LOG_WARNING && strstr(t, "had to wait for a zone that was not in memory") && strstr(t, "; the Backend read 23 MB/s of the zone store from the disk") &&
-          strstr(t, "set memory-limit to at least") == NULL, "overload and page-ins: %s", t);
+    CHECK(p == LOG_WARNING && strstr(t, "had to wait for a zone that was not in memory") && strstr(t, "; the Backend had 185 page faults a second that read the zone store from the disk") &&
+          strstr(t, "set memory-limit to at least") == NULL, "overload and faults: %s", t);
     /* without them the old advice stays */
     memset(&st, 0, sizeof(st));
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
-    b.majflt = sp_pages;
+    b.majflt = sp;
     p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
     CHECK(p == LOG_WARNING && strstr(t, "set memory-limit to at least") && strstr(t, "from the disk") == NULL, "overload alone: %s", t);
-    /* memory-limit unlimited: the page-ins are judged, the overload is not (every zone stays in memory) */
+    /* memory-limit unlimited: the faults are judged, the overload is not (every zone stays in memory) */
     ein.limit = 0;
     ma_estimate(&ein, &e);
     memset(&st, 0, sizeof(st));
-    a.store_pages = b.store_pages = e.store_pages;
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
     p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
-    CHECK(p == 0, "unlimited, overload counters but no page-ins: nothing (%d %s)", p, t);
+    CHECK(p == 0, "unlimited, overload counters but no faults: nothing (%d %s)", p, t);
     memset(&st, 0, sizeof(st));
     ma_rt_tick(&st, &a, &e, t, sizeof(t));
-    b.majflt = sp_pages + 60000;
+    b.majflt = sp + 1850;
     p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
-    CHECK(p == LOG_WARNING && strstr(t, "the zone store is read from the disk again and again") && strstr(t, "(memory-limit unlimited)"), "unlimited, page-ins: %d %s", p, t);
+    CHECK(p == LOG_WARNING && strstr(t, "the zone store is read from the disk again and again") && strstr(t, "(memory-limit unlimited)"), "unlimited, faults: %d %s", p, t);
 }
 
 int main(void) {

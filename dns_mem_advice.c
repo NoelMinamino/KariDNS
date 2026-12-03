@@ -144,7 +144,7 @@ static void ram_need(ma_est_t *e, bool map, uint64_t mimg) {
     if (e->ram_short) {
         /* each zone its heap and its image's pages; the tables either whole (they fit: every lookup reads them), or, for a store whose tables alone are larger than what is left, the
          * pages of the zone's records in zt and zc (two more pages a zone; the store deactivates the rest, store-table-memory) */
-        const uint64_t base = e->system + loader + MA_FIXED_LIMIT, per = MA_MAP_HEAP_ZONE + round_up(mimg + MA_STORE_IMAGE_HDR, MA_PAGE);
+        const uint64_t base = e->system + loader + MA_FIXED_LIMIT, per = MA_MAP_HEAP_ZONE + round_up(mimg + MA_STORE_IMAGE_HDR, MA_PAGE) + (MA_HOT_ZONE_PAGES - 1) * MA_PAGE;
         const uint64_t k1 = e->ram > base + e->tables ? (e->ram - base - e->tables) / per : 0;
         const uint64_t k2 = e->ram > base ? (e->ram - base) / (per + 2 * MA_PAGE) : 0;
         const uint64_t k = k1 > k2 ? k1 : k2;
@@ -535,9 +535,11 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
         load = false;
         over = 0;
     }
-    /* audit L18: page-ins of the store's pages at MA_PAGEIN_WARN a second, after more pages than the store has were read since the start (the first reads of a cold page cache are not it) */
+    /* audit L18: the Backend's faults that read from the disk (MA_FAULT_WARN: in faults, see dns_mem_advice.h) */
     const uint64_t pf = delta(in->majflt, p.majflt), pf_s = pf * 1000 / (uint64_t)dt;
-    const bool thrash = in->store && in->store_pages && !in->quiet && pf_s >= MA_PAGEIN_WARN && in->majflt * MA_PAGE >= in->store_pages;
+    const bool hot = in->store && in->store_pages && !in->quiet && pf_s >= MA_FAULT_WARN;
+    st->fault_windows = hot ? st->fault_windows + 1 : 0;
+    const bool thrash = hot && (in->majflt >= in->store_pages / MA_PAGE || st->fault_windows >= MA_FAULT_WINDOWS);
     if (!load && over < MA_OVERLOAD_MIN && !thrash) return 0;
     if (!dns_said_once_per(&st->last_warn_ms, in->now_ms, MA_WARN_EVERY_MS)) return 0;
     char lim[80], rec[32], wm[32], sp[32];
@@ -549,10 +551,10 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
     size_t l;
     if (thrash && !load && over < MA_OVERLOAD_MIN) {
         ma_fmt_size(sp, sizeof(sp), in->store_pages);
-        w = snprintf(buf, n, "the zone store is read from the disk again and again: in the last %" PRId64 " s the Backend read %" PRIu64 " pages (%" PRIu64 " MB/s) by page faults, %" PRIu64
-                             " MB since the start, more than the %s of the store's pages; the RAM does not hold the pages the queries need beside the Backend's heap (memory-limit %s), "
-                             "so answers wait for the disk: a higher memory-limit does not help (it takes page cache for heap); add RAM, or keep the traffic on fewer zones",
-                     dt / 1000, pf, (uint64_t)(pf_s * MA_PAGE >> 20), (uint64_t)(in->majflt * MA_PAGE >> 20), sp, lim);
+        w = snprintf(buf, n, "the zone store is read from the disk again and again: in the last %" PRId64 " s the Backend had %" PRIu64 " page faults that read from the disk (%" PRIu64
+                             "/s, %u windows of %d s in a row, %" PRIu64 " since the start; the store has %s of pages); the RAM does not hold the pages the queries need beside the Backend's heap "
+                             "(memory-limit %s), so answers wait for the disk: a higher memory-limit does not help (it takes page cache for heap); add RAM, or keep the traffic on fewer zones",
+                     dt / 1000, pf, pf_s, st->fault_windows, MA_WINDOW_MS / 1000, in->majflt, sp, lim);
         return LOG_WARNING;
     }
     w = snprintf(buf, n, "memory-limit %s is too small for the traffic: in the last %" PRId64 " s %" PRIu64 " queries (%" PRIu64 "/s) had to wait for a zone that was not in memory",
@@ -580,8 +582,8 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
         l += snprintf_len(w, n - l);
     }
     if (thrash && l < n) {
-        snprintf(buf + l, n - l, "; the Backend read %" PRIu64 " MB/s of the zone store from the disk (page faults): the RAM does not hold the pages these zones need beside the Backend's heap, so a "
-                                 "higher memory-limit does not help (it takes page cache for heap); add RAM, or keep the traffic on fewer zones", (uint64_t)(pf_s * MA_PAGE >> 20));
+        snprintf(buf + l, n - l, "; the Backend had %" PRIu64 " page faults a second that read the zone store from the disk: the RAM does not hold the pages these zones need beside the Backend's "
+                                 "heap, so a higher memory-limit does not help (it takes page cache for heap); add RAM, or keep the traffic on fewer zones", pf_s);
         return LOG_WARNING;
     }
     if (l < n)
