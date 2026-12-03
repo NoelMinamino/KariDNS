@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -357,31 +357,35 @@ queued (queued / workers, rounded up), so that the other workers of the pool
 still find requests; a batch of the fill (the background class, priority 2)
 takes up to 128 (\fBDB_IN_MAX\fR, one \fBIN\fR statement per table), and only
 \fBloader\-threads\fR - 1 workers read the fill at a time, so that one is always
-free for a query (it waits for a request that is not of the fill); and with a
-single worker (\fBloader\-threads 1\fR) a batch of the fill falls with the
-number P of requests of queries the server holds or has in flight at the loader,
-which the server sends with every request (0.7): \fB128 * 4 / (4 + P)\fR, at
-least 16 (P = 1: 102, P = 4: 64, 28 or more: 16; 128 when nothing came from the
-server for a second); with one request alone nothing changes. Which request a
-worker takes: priority 0 (a query) before 1 (the warm-up) before 2 (the fill),
-the oldest first; a query or warm-up request that has waited 200 ms goes before
-the other of the two, and the fill never goes before them. The queue holds 1280
-requests (more are answered "busy"): the Backend keeps up to 128 bodies of a
-fill in flight for each worker of the fill (at least 256, at most 1024) beside
-the requests of queries. A batch of bodies is one snapshot, one
-\fBfind_zones_in()\fR for the zones (and one \fBfind_zones_nocase_in()\fR for
-all the names that statement did not give back, compared as \fBfind_zone()\fR
-compares one: the other capitalisation on PostgreSQL, a zone that is not there;
-it was one \fBfind_zone()\fR each before, on PostgreSQL a scan of \fBdomains\fR
-each), the keys and the profiles once, the view mapping of all the zones in one
-statement (\fBscan_domain_views_in()\fR: the rows of \fBkaridns_domain_views\fR
-of the batch's ids, judged by the rule of a single zone, in the batch's
-snapshot, so a zone moved to another view after the pass is "not mapped to this
-view"; PostgreSQL asked three round trips a zone for it before), and one
-statement per table for the metadata, the records and the extension rows
-(\fBscan_*_in()\fR, the zones in \fBdomains.id\fR order; on PostgreSQL the first
-of those scans in a snapshot asks once, with one statement, which of
-\fBdomainmetadata\fR, \fBcryptokeys\fR, \fBkaridns_record_tags\fR,
+free for a query (it waits for a request that is not of the fill), and only one
+while the server reports requests of queries (a P above 0 within the last
+second: on a host whose page cache does not hold the database the fill's reads
+and the queries' go to the same disk, and the queries' wait for its turn; the
+fill goes on with one worker and has its workers back a second after the queries
+stop); and with a single worker (\fBloader\-threads 1\fR) a batch of the fill
+falls with the number P of requests of queries the server holds or has in flight
+at the loader, which the server sends with every request (0.7): \fB128 * 4 / (4
++ P)\fR, at least 16 (P = 1: 102, P = 4: 64, 28 or more: 16; 128 when nothing
+came from the server for a second); with one request alone nothing
+changes. Which request a worker takes: priority 0 (a query) before 1 (the
+warm-up) before 2 (the fill), the oldest first; a query or warm-up request that
+has waited 200 ms goes before the other of the two, and the fill never goes
+before them. The queue holds 1280 requests (more are answered "busy"): the
+Backend keeps up to 128 bodies of a fill in flight for each worker of the fill
+(at least 256, at most 1024) beside the requests of queries. A batch of bodies
+is one snapshot, one \fBfind_zones_in()\fR for the zones (and one
+\fBfind_zones_nocase_in()\fR for all the names that statement did not give back,
+compared as \fBfind_zone()\fR compares one: the other capitalisation on
+PostgreSQL, a zone that is not there; it was one \fBfind_zone()\fR each before,
+on PostgreSQL a scan of \fBdomains\fR each), the keys and the profiles once, the
+view mapping of all the zones in one statement (\fBscan_domain_views_in()\fR:
+the rows of \fBkaridns_domain_views\fR of the batch's ids, judged by the rule of
+a single zone, in the batch's snapshot, so a zone moved to another view after
+the pass is "not mapped to this view"; PostgreSQL asked three round trips a zone
+for it before), and one statement per table for the metadata, the records and
+the extension rows (\fBscan_*_in()\fR, the zones in \fBdomains.id\fR order; on
+PostgreSQL the first of those scans in a snapshot asks once, with one statement,
+which of \fBdomainmetadata\fR, \fBcryptokeys\fR, \fBkaridns_record_tags\fR,
 \fBkaridns_record_tinydns\fR and \fBkaridns_zone_tagdefs\fR have a row at all,
 and the scans of the empty ones are skipped for the rest of that snapshot: the
 snapshot sees the same rows in every statement, so this skips nothing a scan
