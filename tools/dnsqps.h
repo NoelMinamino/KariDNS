@@ -34,6 +34,8 @@ typedef int dq_sock_t;
 #define DQ_TAILMAX   96     /* the OPT record of a profile, without the padding option */
 #define DQ_MAXPROF   32     /* the distinct option sets of a query file */
 #define DQ_MAXCHAN   64     /* sockets (source ports) of a worker */
+/* the shortest wait of an open loop worker that has nothing to send yet (microseconds): a thread whose send slots are shorter than this spins */
+#define DQ_IDLE_MIN_US 50
 #define DQ_MAXBATCH  1024
 #define DQ_MAXTYPES  16
 #define DQ_NRCODE    18     /* RCODE 0-15, 16 = an extended RCODE, 17 = no valid header */
@@ -312,7 +314,7 @@ typedef struct {
     int (*open)(dq_io_t **io, const dq_cfg_t *c, dq_target_t *tg, unsigned worker, unsigned nchan, char *err, size_t errlen);
     /* up to n datagrams on one channel; returns how many were taken (0 = no room now, -1 = error) */
     int (*send)(dq_io_t *io, unsigned chan, const dq_tx_t *p, unsigned n);
-    /* up to max answers; waits up to wait_us when none is ready; the buffers stay valid until the next call */
+    /* up to max answers; waits up to wait_us when none is ready (a backend that cannot wait that short may return at once); the buffers stay valid until the next call */
     int (*recv)(dq_io_t *io, dq_rx_t *p, unsigned max, unsigned wait_us);
     void (*close)(dq_io_t *io);
     /* the raw paths: send pre-built frames instead of send() (NULL on the socket paths) */

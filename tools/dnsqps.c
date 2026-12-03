@@ -254,7 +254,11 @@ static void *worker_main(void *arg) {
                 wait_us = 1000;
                 if (sending && open_loop && w->rate_w > 0 && tokens < 1.0) {
                     double us = (1.0 - tokens) / w->rate_w * 1e6;
-                    if (us < 1000) wait_us = (unsigned)us;
+                    /* A thread whose send slot (1 / its rate) is at least DQ_IDLE_MIN_US long waits for the next one in the receive call (it wakes at once when an answer comes),
+                     * at least DQ_IDLE_MIN_US, instead of spinning on the clock (a slot of 60 us, 50 kqps with 3 threads, used a whole CPU each); the tokens earned while it waits
+                     * go out at the next wake-up.  With shorter slots it spins as before: a wait that short wakes late under load and the queries that pile up are sent as one
+                     * burst (200 kqps with 3 threads on 2 CPUs lost 3 % of the queries at the server and sent a third less) */
+                    if (us < 1000) wait_us = 1e6 / w->rate_w < DQ_IDLE_MIN_US ? 0 : us < DQ_IDLE_MIN_US ? DQ_IDLE_MIN_US : (unsigned)us;
                 }
             }
             int g = w->ops->recv(w->io, w->rx, batch, wait_us);

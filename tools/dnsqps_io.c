@@ -13,6 +13,7 @@
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #define dq_close close
 #ifdef __linux__
@@ -22,6 +23,7 @@
 #endif
 #endif
 #if defined(__linux__) || defined(__FreeBSD__)
+#define DQ_HAVE_PPOLL 1   /* ppoll(): a wait in nanoseconds */
 #define DQ_HAVE_MMSG 1
 #include <sys/uio.h>
 #endif
@@ -288,18 +290,24 @@ static int sock_scan(sockio_t *io, dq_rx_t *p, unsigned max) {
 static int sock_recv(dq_io_t *p, dq_rx_t *pk, unsigned max, unsigned wait_us) {
     sockio_t *io = (sockio_t *)p;
     int got = sock_scan(io, pk, max);
-    if (got > 0 || wait_us < 200) return got;
+#ifdef DQ_HAVE_PPOLL
+    if (got > 0 || wait_us < DQ_IDLE_MIN_US) return got;
+#else
+    if (got > 0 || wait_us < 200) return got;   /* (poll() counts in milliseconds: a shorter wait would be a whole one) */
+#endif
 #ifdef _WIN32
     WSAPOLLFD pf[DQ_MAXCHAN];
 #else
     struct pollfd pf[DQ_MAXCHAN];
 #endif
     for (unsigned i = 0; i < io->n; i++) { pf[i].fd = io->s[i]; pf[i].events = POLLIN; pf[i].revents = 0; }
-    int ms = (int)((wait_us + 999) / 1000);
 #ifdef _WIN32
-    WSAPoll(pf, io->n, ms);
+    WSAPoll(pf, io->n, (int)((wait_us + 999) / 1000));
+#elif defined(DQ_HAVE_PPOLL)
+    struct timespec ts = { .tv_sec = wait_us / 1000000, .tv_nsec = (long)(wait_us % 1000000) * 1000 };
+    ppoll(pf, io->n, &ts, NULL);
 #else
-    poll(pf, io->n, ms);
+    poll(pf, io->n, (int)((wait_us + 999) / 1000));
 #endif
     return sock_scan(io, pk, max);
 }
