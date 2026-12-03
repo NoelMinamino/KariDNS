@@ -337,7 +337,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   what was measured (image + 440 B a zone, 0.9 KB of heap) and charges the tables only up to `store.tables.private_max`; when the
   store's pages, the heap, the loader and the system need more than the RAM the start says so at WARNING (`karicheck db`:
   `db.memory.ram-small`; `karictl dbstatus` `memory:` `| ram: ... status=short`; `store.memory.ram_*`), and at run time a Backend
-  that faults pages in from the disk at 4 MiB/s or more is told that a higher `memory-limit` does not help. The default formula is
+  that keeps faulting pages in from the disk (64 faults a second or more) is told that a higher `memory-limit` does not help. The default formula is
   unchanged (karidns(8) "The RAM for the store's pages" has the sizing rule).
 - **A malformed Extended AXFR `TINYDNS_WRAP` record was stored without RDATA** (#345): a secondary that received a 65406 record whose
   wrapped RR did not parse, or did not fit 4096 octets, stored an RR of the wrapped type with no RDATA and served it (octets after the
