@@ -812,6 +812,33 @@ int main(void) {
             FRAMES(20);
             CHECK(kevent(stk, NULL, 0, &kev, 1, &zero) == 0);
             steal_awake(0);
+
+            /* an admission pause ends the owner's loop without a short read: the mark stays, so the others go on reading the socket while the owner
+             * may not (re-audit R-I6); the owner's next short read clears it */
+            CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 2);
+            {
+                static _Alignas(8) uint8_t fr[sizeof(udp_ipc_t) + 20];
+                udp_ipc_t fh;
+                memset(&fh, 0, sizeof(fh));
+                fh.sock_fd_idx = 2;
+                fh.payload_len = 20;
+                memcpy(fr, &fh, sizeof(fh));
+                memset(fr + sizeof(fh), 0, 20);
+                struct iovec fv = { fr, sizeof(fr) };
+                const bool adm0 = g_reply_admit;
+                g_reply_admit = true;
+                CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);                  /* a reply the router does not take ... */
+                usleep(250000);                                              /* ... for 250 ms: the admission closes */
+                QUEUE(3, 0x6450);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);                 /* paused: nothing read */
+                CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* still busy: worker 0 may read it */
+                g_reply_admit = adm0;
+                uint8_t rf[512];
+                CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);        /* (the router's frame, taken) */
+            }
+            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 3);                     /* open again: read short, the mark cleared */
+            FRAMES(3);
+            CHECK(steal_pick(0, &sa) == -1);
             w.worker_idx = 0;
 
             /* a stolen query for the zone that is not in memory parks in the thief's table, with the thief's pair; after the wake-up its answer goes out

@@ -363,7 +363,7 @@ fi
 
 echo "--- part 6: karidns-tsan and karidns-dbloader-tsan: the loader's pool of fetch workers under bursts, eviction and reloads (D1a; tests/run_db_fetchconc_test.sh; root, SQLite3)"
 if [ "$(id -u)" = "0" ] && loader_ok && loader_tsan_ok; then
-    out=$(env KARIDNS=./karidns-tsan LOADER=./karidns-dbloader-tsan FETCHCONC_STRESS_ROUNDS=2 sh tests/run_db_fetchconc_test.sh 2>&1)
+    out=$(env KARIDNS=./karidns-tsan LOADER=./karidns-dbloader-tsan FETCHCONC_STRESS_ROUNDS=2 FETCHCONC_PARK_MS=12000 sh tests/run_db_fetchconc_test.sh 2>&1)
     cr=$?
     echo "$out" | grep -F "[FAIL]"                       # (the checks that failed, wherever they are in the output: CI flake row 122 showed only the counts)
     echo "$out" | tail -5

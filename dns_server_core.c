@@ -2544,11 +2544,20 @@ static void reply_age_sent(int fd, uint32_t now) {
   a->last_ms = now;
 }
 
-/* The router f took the frames up to sent_ms of worker w's queue and sent them on (the router's IPC read loop) */
+/* The router f took the frames up to sent_ms of worker w's queue and sent them on (the router's IPC read loop; router f is the only writer of the
+ * entry).  A queue can have two senders: the worker, and an asynchronous thread that answers a program or forward zone on the worker's pair
+ * (async_io_worker_func(): task.active_fd), each stamping its frames when its flush begins, so their frames can reach the queue out of stamp order.  The
+ * entry therefore keeps the latest stamp taken, never an older one: an older stamp taken after a newer one would tell the worker that its newer
+ * replies still wait, and a paused worker sends nothing that could correct it (re-audit R-I7).  The other way round (a newer stamp taken before the
+ * worker's older frame) says "taken" one frame early: at most one batch more is read.  A stamp more than REPLY_SEEN_BACK_MS behind the entry is not a
+ * reordering but an entry from long ago (ms times wrap every 49.7 days): it is stored. */
+#define REPLY_SEEN_BACK_MS 10000
 STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
   if (sent_ms == 0 || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
   _Atomic uint32_t *p = &g_replyseen->ms[f][w];
-  if (atomic_load_explicit(p, memory_order_relaxed) != sent_ms) atomic_store_explicit(p, sent_ms, memory_order_relaxed);   /* (a store per ms at most) */
+  const uint32_t cur = atomic_load_explicit(p, memory_order_relaxed);
+  const int32_t d = (int32_t)(sent_ms - cur);
+  if (cur == 0 || d > 0 || d < -REPLY_SEEN_BACK_MS) atomic_store_explicit(p, sent_ms, memory_order_relaxed);   /* (a store per ms at most) */
 }
 
 /* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
@@ -3866,6 +3875,7 @@ static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, in
 int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   if (sock_idx < 0 || sock_idx >= g_be_udp_count || sock_idx >= MAX_BIND_ADDRS) return 0;
   int total = 0, full = 0;
+  bool drained = false;
   admit_src_t *const s = &pass->adm_udp[sock_idx];
   const int f = be_udp_reply_router(pass->worker_idx, g_num_frontend_routers);
   while (admit_src_take(pass, s, reply_fd, f, fd)) {    /* (0.7 reply admission: no batch while the replies wait for the router) */
@@ -3874,11 +3884,14 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
     if (n_recv > 0) total += served;
     if (n_recv <= 0 || udp_batch_drained(n_recv)) {     /* (as the router and the IPC read loop) */
       admit_src_drained(pass, s);
+      drained = true;
       break;
     }
     (void)steal_owner_note(pass->worker_idx, sock_idx, ++full, false);
   }
-  (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
+  /* only a short batch clears the mark: a loop ended by an admission pause leaves it, so that the other workers go on reading the socket while this
+   * one may not (re-audit R-I6; docs/karidns.md "busy for that address until a read comes back short") */
+  if (drained) (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
   return total;
 }
 
@@ -8548,7 +8561,8 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
             /* the socket the reply leaves from (hostile input: an index that names no socket of this router, or the socket of a worker whose replies go
              * to another router, is dropped and counted; udp-receive backend: the replying worker's socket of that listen address) */
-            if (msg->sent_ms != 0) seen_ms = msg->sent_ms;  /* (a time the Backend wrote: only handed back to it, never acted on here) */
+            /* (a time the Backend wrote: only handed back to it, never acted on here; the latest of the batch, as reply_seen_publish() keeps it) */
+            if (msg->sent_ms != 0 && (seen_ms == 0 || (int32_t)(msg->sent_ms - seen_ms) > 0)) seen_ms = msg->sent_ms;
             const int sfd = router_reply_fd(worker_idx, msg->sock_fd_idx, local_udp_fds, local_num_udp_fds);
             if (sfd < 0) {
               ipcd_add(IPCD_RREP_BADSOCK, 1);

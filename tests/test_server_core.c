@@ -3002,6 +3002,22 @@ static void test_reply_admission(void) {
     /* another router's entry is not this queue's */
     assert(reply_admit(&pass, sv[0], -1) && reply_admit(&pass, -1, 1));
 
+    /* two senders on one queue (the worker and an asynchronous thread on its pair, re-audit R-I7): the thread's older frame taken after the
+     * worker's newer one does not move the entry back, so the worker does not take its own replies for waiting (it stays open, not paused) */
+    const uint64_t p1 = ipcd_total(IPCD_WADMIT_PAUSED);
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    const uint32_t newer = ((const udp_ipc_t *)rb)->sent_ms;
+    reply_seen_publish(1, 3, newer);
+    reply_seen_publish(1, 3, newer - 40);                                    /* (the thread's frame, stamped 40 ms earlier, taken last) */
+    usleep(250000);
+    assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1);
+    /* an entry far behind (more than REPLY_SEEN_BACK_MS: from long ago, not a reordering) is replaced: the worker's reply counts as waiting */
+    reply_seen_publish(1, 3, newer - 20000);
+    assert(!reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1 + 1);
+    reply_seen_publish(1, 3, newer);
+    assert(reply_admit(&pass, sv[0], 1));
+
     /* a source left unread: waiting while closed, read again when open, its queries read empty without an answer only when paused and not read empty for 500 ms */
     int in[2];
     assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, in) == 0);
