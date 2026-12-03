@@ -44,10 +44,12 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   a page of the tables"). With a store larger than memory, a lookup of a cold name read pages of the name index and
   the zone cells that were not in memory, and the worker waited for each: at 100M zones on the build host the four
   workers were the whole ceiling of the queries for random names (6.9k a second at 20k offered, 0.8 % answered at
-  50k). The worker now checks the pages (`mincore`) and hands such a name to a store thread, parks the query and goes
-  on; new counters `store.cold_page.*`. Above what the disk
-  gives a new cold query is dropped at once rather than queued (`store.cold_page.shed_admit`: the oldest request to
-  the store threads waits more than 300 ms); each worker keeps 128 KiB of pages it found resident.
+  50k). The worker now checks the pages and hands such a name to a store thread, parks the query and goes on; new
+  counters `store.cold_page.*`. The check is one bit of a residency bitmap of the name index (and, for the attach on
+  the worker, of each segment, #376): a worker never calls `mincore` (under page reclaim it waited for the kernel's
+  page-table lock, flake 103); one residency thread per process seeds and sweeps the bitmaps at a budget, and the
+  store threads set the bits of what they read. Above what the disk gives a new cold query is dropped at once
+  rather than queued (`store.cold_page.shed_admit`: the oldest request to the store threads waits more than 300 ms).
 - **`fetch-rate` defaults to unlimited** (was 200 zones/s) and database zones are answered, not refused (#184).
   A query beyond `fetch-concurrency` or a configured rate waits (parked) instead of being shed. Under overload a
   query for a database zone is dropped and counted, not answered REFUSED or SERVFAIL (#194, #195).
@@ -316,7 +318,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not decimal
+- **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal
   digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
   NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without
   its address suffix or prefix name (RFC 2874 §3.1.1) were served as they were; `karicheck zone` and the server now refuse them (`zone.x25.address`,
@@ -324,7 +326,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   name written in the line.
 - **A malformed APL in the text of a zone file is an error of its line** (#381, re-audit L-2): a text item that is not `[!]family:address/prefix`
   with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
-  dropped later with a warning, while the wire, `#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
+  dropped later with a warning, while the wire, `\#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
   no items stays valid (RFC 3123 §4).
 - **A binary installed by hand ran without the zone store, and a large database then took the server down** (audit L12): the
   default store `/var/db/karidns/store` was used only when `/var/db/karidns` existed (the package and `make install` make it), and
@@ -535,6 +537,16 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
   load of new names): images aligned to the record read 1.00 records per attach instead of 1.61 and the store
   attaches 26-27k zones/s instead of 20.6-21.9k (25k qps answered without loss, about 16k before); the eviction
   rounds no longer hold the registry lock for up to 2048 detaches: at 14k qps the client p99 29-46 ms to 7 ms.
+- **Stored zones that leave memory are attached again by the worker** (#376; MAP mode). The worker's check that a
+  zone's image is in the page cache now reads a residency bit per page of the segments (seeded and swept by the
+  residency thread, set by the store threads' reads), trusted while its chunk of 64 pages was looked at within 2 s and
+  kept fresh by the workers' own asks; before, the knowledge of an image page lasted a second from the last read of
+  that page, so under `memory-limit` evictions a zone asked again later parked although its pages were mapped. 100k
+  zones, `memory-limit 80m` (a quarter of the zones fit), 50k qps uniform on a 6-vCPU VM: parked 11,059 to 17 a
+  second, p99 0.43 to 0.08 ms, p99.9 0.92 to 0.22 ms; a burst of first queries after a restart parks about 1.3 %
+  instead of about 25 % (66 % on a Raspberry Pi 4). New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`,
+  `.res_pressed_s`, `.res_ask_looks`, `.res_ask_skipped`, `.res_trusted_set`, `.res_trusted_gone`; `.res_stale` now
+  counts set bits whose chunk was not looked at within 2 s, and the misses while page reclaim withdraws the trust.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).

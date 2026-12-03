@@ -296,6 +296,7 @@ static struct {
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
+  _Atomic uint64_t wa_max_ns, wa_slow;  /* the longest worker attach, and those of 1 ms or more (a page that had left memory: the worker waited for the disk, #376) */
   /* 0.7 fix 8 (hot.list) */
   pthread_t hthr[HOT_THREADS_MAX];
   int hot_nstarted;
@@ -551,6 +552,8 @@ void db_store_counters(db_store_counters_t *o) {
   o->wa_adopted = atomic_load(&G.wa_adopted);
   o->wa_lost = atomic_load(&G.wa_lost);
   o->wa_ns = atomic_load(&G.wa_ns);
+  o->wa_max_ns = atomic_load(&G.wa_max_ns);
+  o->wa_slow = atomic_load(&G.wa_slow);
   o->hot_state = atomic_load(&G.hot_state);
   o->hot_listed = atomic_load(&G.hot_listed);
   o->hot_attached = atomic_load(&G.hot_attached);
@@ -1987,6 +1990,8 @@ static bool extra_status_cb(store_extra_t *x) {
   x->wa_adopted = atomic_load(&G.wa_adopted);
   x->wa_lost = atomic_load(&G.wa_lost);
   x->wa_ns = atomic_load(&G.wa_ns);
+  x->wa_max_ns = atomic_load(&G.wa_max_ns);
+  x->wa_slow = atomic_load(&G.wa_slow);
   x->build_n = atomic_load(&G.build_n);
   x->build_ns = atomic_load(&G.build_ns);
   x->hot_state = atomic_load(&G.hot_state);
@@ -2592,7 +2597,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
 /* A query for a zone of the store that is not in memory used to wait for a store thread: the worker parks it, asks through a ring, the thread reads the image, makes the entry, takes the registry's lock
  * and wakes the worker, which looks the query up again (8 to 16 ms at 200,000 first touches a second, the rings full).  Now a worker that finds the zone's image in the page cache does the whole of it
  * itself, in the read section it is in, and answers at once:
- *   - MAP mode and the residency table say the pages of the record are resident (store_image_resident(): no system call on the worker, flake 103); COPY mode (ZFS: pread blocks) and an image that is not resident are the store threads', as before;
+ *   - MAP mode and the segment's residency bitmap say the pages of the record are resident (store_image_resident(): no system call on the worker, flake 103 and fix B); COPY mode (ZFS: pread blocks) and an image that is not resident are the store threads', as before;
  *   - the zone's claim (park_att_claim(), the one that keeps the workers from asking twice) is taken: a worker that does not get it joins the claim of the other and parks, as before;
  *   - the image is read and validated and the entry made (attach_build(), what a store thread does: the checksum, zone_image_validate()); a zone whose name server targets are stored zones that are not in
  *     memory is left to the store threads (they attach those first, for the glue of the first answer), and so is anything above the hard line of memory-limit (they make room);
@@ -2601,7 +2606,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
  *     comes before the registration (a new version, a delete) does not see the zone: the registration finds the record changed or the zone in memory, and drops the staged element; the queries that were
  *     answered meanwhile were answered by the version the record had (as a query in a read section that a writer passes).
  * What this does that "a worker never sleeps and never allocates" does not allow, and why it is kept: it allocates (the entry, the version, the staged element: a few hundred bytes from the allocator's thread
- * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between its last look (up to a second before, the residency table) and the first touch (the cache is under pressure):
+ * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between its last look (the residency thread's look at its chunk: at most 2 s before, store_image_resident()) and the first touch (the cache is under pressure):
  * the worker then reads that page from the disk, once, as it does when a lookup touches a page of the tables (the name index, the zone table) that was evicted.  That risk is the one MAP mode has on
  * every lookup, bounded by what is touched here (a record of about a kilobyte, one or two pages), and it is the reason COPY mode does not do this at all (docs/karidns.md, "The zone store"). */
 static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx) {
@@ -2660,6 +2665,9 @@ static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx
   const uint64_t ns = (uint64_t)(mono_ns() - t0);
   atomic_fetch_add_explicit(&G.wa_ok, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&G.wa_ns, ns, memory_order_relaxed);
+  if (ns >= 1000000u) atomic_fetch_add_explicit(&G.wa_slow, 1, memory_order_relaxed);
+  uint64_t mx = atomic_load_explicit(&G.wa_max_ns, memory_order_relaxed);
+  while (ns > mx && !atomic_compare_exchange_weak_explicit(&G.wa_max_ns, &mx, ns, memory_order_relaxed, memory_order_relaxed)) {}
   store_status_note_attach(ns, STORE_ATT_OK);
   const uint32_t others = ws == PARK_ATT_ALL ? 0 : (widx < 15 ? ws & ~(1u << widx) : ws);
   if (others) {
@@ -2933,7 +2941,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
   size_t n = 0;
   while (park_attach_next(&q)) {
     any = true;
-    (void)store_reader_record(true);                           /* (flake 103: the pages this request reads are noted in the residency table, the workers' look at them) */
+    (void)store_reader_record(true);                           /* (flake 103: the pages this request reads are noted in the residency bitmaps, the workers' look at them) */
     if (q.adopt || q.by_name || q.cold) {                      /* (another kind of job, and a slow one: what is made waits for it no longer) */
       if (n) {
         (void)attach_batch_run(jobs, n, ri);

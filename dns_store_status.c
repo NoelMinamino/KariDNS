@@ -643,6 +643,8 @@ static void add_extra(list_t *l) {
   U("store.attach.build_ns_per_zone", x.build_n ? x.build_ns / x.build_n : 0);
   U("store.attach.worker.ok", x.wa_ok);
   U("store.attach.worker.mean_us", x.wa_ok ? x.wa_ns / x.wa_ok / 1000 : 0);
+  U("store.attach.worker.max_us", x.wa_max_ns / 1000);
+  U("store.attach.worker.slow_1ms", x.wa_slow);
   U("store.attach.worker.not_resident", x.wa_cold);
   U("store.attach.worker.over_limit", x.wa_over);
   U("store.attach.worker.claimed", x.wa_claim);
@@ -671,6 +673,8 @@ static void add_extra(list_t *l) {
   U("store.cold_page.res_refreshed", x.res.refreshed);
   U("store.cold_page.res_gone", x.res.gone);
   U("store.cold_page.res_recorded", x.res.recorded);
+  U("store.cold_page.res_swept", x.res.swept);
+  U("store.cold_page.res_found", x.res.found);
   U("store.cold_page.res_ix_swept", x.res.ix_swept);
   U("store.cold_page.res_ix_found", x.res.ix_found);
   U("store.cold_page.res_ix_gone", x.res.ix_gone);
@@ -680,6 +684,12 @@ static void add_extra(list_t *l) {
   U("store.cold_page.res_ix_seed_us_last", x.res.ix_seed_us_last);
   U("store.cold_page.res_ix_seed_us_max", x.res.ix_seed_us_max);
   U("store.cold_page.res_entries", x.res.entries);
+  U("store.cold_page.res_cpu_us", x.res.cpu_us);
+  U("store.cold_page.res_pressed_s", x.res.pressed_s);
+  U("store.cold_page.res_ask_looks", x.res.ask_looks);
+  U("store.cold_page.res_ask_skipped", x.res.ask_skipped);
+  U("store.cold_page.res_trusted_set", x.res.trusted_set);
+  U("store.cold_page.res_trusted_gone", x.res.trusted_gone);
   U("store.cold_page.handed_off", x.cold_asked);
   U("store.cold_page.stale", x.cold_stale);
   U("store.cold_page.walks", x.cold_walks);
