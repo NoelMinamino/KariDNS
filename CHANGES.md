@@ -316,7 +316,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **Text RDATA that was accepted although it is invalid is an error of its line** (re-audit L-2, follow-up of #381): an X25 address that is not decimal
+- **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not decimal
   digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
   NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without
   its address suffix or prefix name (RFC 2874 §3.1.1) were served as they were; `karicheck zone` and the server now refuse them (`zone.x25.address`,
