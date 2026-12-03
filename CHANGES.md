@@ -13,7 +13,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
-- **A text record that cannot be encoded refuses the zone, it is no longer dropped** (re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
+- **A text record that cannot be encoded refuses the zone, it is no longer dropped** (#386, re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
   TLSA that is not hex, a WKS port that is none, a number out of range and the like were left out with a warning (`ignoring record ... its RDATA cannot be encoded`) and the
   zone was loaded without them. They are an error of the line now, as in BIND (`zone.rdata.unencodable`; `zone.apl.item` for APL): at the first start the zone is not loaded
   (SERVFAIL until it is reloaded), at a reload the version served before stays and `karictl reload` answers `ERROR configuration applied, but N zone(s) failed to load`
