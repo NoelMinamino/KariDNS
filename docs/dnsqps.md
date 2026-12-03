@@ -1,18 +1,20 @@
 # dnsqps - a DNS query load generator
 
-`dnsqps` sends DNS queries at a server as fast as the machine it runs on can, or at a rate you set, and reports what came back: queries sent, completed and lost, the queries per second, the latency (average, median, 99th and 99.9th percentile, maximum) and the response codes. It is a tool of its own (it is not a mode of [`dag`](dag.md), and its options need not be dig-compatible), built from this repository's sources on FreeBSD, Linux, macOS and Windows (MinGW). It was written for the benchmarks of KariDNS: a client that tops out at a few hundred thousand queries per second cannot show where a server tops out, so dnsqps has kernel-bypass paths (AF_XDP on Linux, netmap on FreeBSD) next to the portable ones, and a way to measure its own ceiling.
+`dnsqps` sends DNS queries at a server as fast as the machine it runs on can, or at a rate you set, and reports what came back: queries sent, completed and lost, the queries per second, the latency (average, median, 99th and 99.9th percentile, maximum) and the response codes. It is a tool of its own (it is not a mode of [`dag`](dag.md), and its options need not be dig-compatible), built from this repository's sources on FreeBSD, Linux, macOS and Windows (MSYS2 UCRT64). It was written for the benchmarks of KariDNS: a client that tops out at a few hundred thousand queries per second cannot show where a server tops out, so dnsqps has kernel-bypass paths (AF_XDP on Linux, netmap on FreeBSD) next to the portable ones, and a way to measure its own ceiling.
 
 `dnsqps` takes the behaviour and the report format of `dnsperf` and `resperf` as a model only; none of their code is used.
 
-## Building
+## BUILDING
 
 `make dnsqps` (also part of `make all`). The AF_XDP path is built when `pkg-config` finds `libxdp` and `libbpf` (Debian and Ubuntu: `libxdp-dev libbpf-dev`); without them `--io=xdp` says so and `--io=auto` uses sockets. The netmap path is built on FreeBSD (`net/netmap_user.h` is in the base system). `dnsqps --version` lists the I/O paths of the build.
 
-## Synopsis
+## SYNOPSIS
 
 ```
 dnsqps [@server] [options] [+query-options]
 dnsqps --reflect [ADDR:]PORT
+dnsqps --agent ADDR:PORT [--agent-key FILE | --agent-no-key] [options]
+dnsqps --agents HOST:PORT[,HOST:PORT...] [options]
 ```
 
 Examples:
@@ -26,7 +28,7 @@ dnsqps -z names.txt --null-target -l 5 -T 2          # the ceiling of this machi
 dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling runs and tests
 ```
 
-## Queries
+## QUERIES
 
 **A query file** (`-d FILE`): one query per line, `name [type] [+option ...]`. The type defaults to `A`; `TYPEnnn` is accepted; a line that starts with `#` or `;` is a comment. The options on a line (the dig-style `+options` below) override the command line's for that line only. Every line is checked when the file is read, and a bad one is named (`line 17: ...`). The file is read once into memory; the wire form of every name is kept once and a query is put together from it, so nothing is allocated per query. With several threads the entries of a pass are shared by stride (thread *k* of *n* takes entries *k*, *k+n*, ...); `-n N` is the number of passes over the whole file, without `-n` the file is used again and again until the time or count limit.
 
@@ -52,7 +54,7 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 
 `+no` forms exist for each (`+nocd`, `+noedns`, `+nosubnet`, ...). A line of the query file may use all of them; at most 32 different option sets are kept per file.
 
-## Load
+## LOAD
 
 | Option | Meaning |
 |---|---|
@@ -60,7 +62,7 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 | `-b ADDR` | the source address (needed on a host with several addresses; required by the kernel-bypass paths) |
 | `-b ADDR/LEN` | a source prefix, raw paths only: the source address of every query is drawn from the range (see "Many source addresses") |
 | `--frame-mem MB` | memory for the pre-built frames of the raw paths (default 1024) |
-| `--agent ADDR:PORT`, `--agents H:P,H:P` | several client hosts in one run (see "Several client hosts") |
+| `--agent ADDR:PORT`, `--agents H:P,H:P` | several client hosts in one run (see "SEVERAL CLIENT HOSTS") |
 | `-l SEC` | run time; without `-l`, `-n` and `-N` the default is 30 seconds |
 | `-n N`, `-N N` | passes over the query file, total number of queries; the run ends at whichever limit is reached first |
 | `-Q N` | **open loop**: N queries per second in all (suffixes `k`, `M`, `G`), a token bucket in every thread |
@@ -74,7 +76,7 @@ How the engine matches answers: every thread owns its channels and, per channel,
 
 The run time in the report is the time from the first send to the last send or last answer, so the seconds spent waiting for the timeout of lost queries do not lower the rate.
 
-## I/O paths
+## I/O PATHS
 
 One small interface (send a batch of datagrams on a channel, receive a batch) sits between the engine and the network; `--io` chooses the path:
 
@@ -102,7 +104,7 @@ The traffic of a NIC queue that a kernel-bypass thread has opened does not reach
 
 **AF_XDP** (Linux, libxdp): the default XDP program of libxdp redirects every frame of the queue to the socket. `--xdp-mode skb` forces generic (skb) mode for a NIC or virtual device without native XDP (veth: the test of this repository), `drv` the driver mode, `auto` lets the kernel choose; copy or zero-copy is the kernel's choice. A status line shows what the kernel gave: `[Status] xdp drv, zero-copy` (the attach mode of the interface's XDP program: `drv`, `skb` or `hw`, and whether the first thread's socket is `zero-copy` or `copy`). With `--xdp-mode drv` and a program in another mode, the line is a warning: generic mode and copy mode send far fewer frames than the driver can. Frames are 2 KiB in a UMEM of 4 096 frames per thread; `XDP_USE_NEED_WAKEUP` is on.
 
-**netmap** (FreeBSD): `--iface em1` opens the ring pair `netmap:em1-N` per thread; a name with a colon (`vale0:c`) is used as it is, which is how the test of this repository runs on a VALE switch without taking a NIC over. Load the module first if needed (`kldload netmap`; it is in GENERIC). A status line shows the rings thread 0 got: `[Status] netmap netmap:em1-0: tx ring 0-0 of 4 (1024 slots), rx rings 4`. A NIC with one queue (em(4) on many boards) has one ring pair, so one thread (`-T 1`; ring 1 does not open). The ring depth is the driver's: on iflib drivers the loader tunables `dev.em.0.iflib.override_ntxds` / `override_nrxds`, not an option of dnsqps.
+**netmap** (FreeBSD): `--iface em1` opens the ring pair `netmap:em1-N` per thread; a name with a colon (`vale0:c`) is used as it is, which is how the test of this repository runs on a VALE switch without taking a NIC over. The rings are bound exclusively (the `x` flag, `NR_EXCLUSIVE`; the names become `netmap:em1-N/x`, `vale0:c/x`): while one dnsqps (sender or `--reflect`) holds a ring pair or a switch port, a second one is refused with `EBUSY` and a message instead of sharing the receive ring, where both would read the same slots and answers would come back corrupted. If that message appears, stop the leftover process of an earlier run. Load the module first if needed (`kldload netmap`; it is in GENERIC). A status line shows the rings thread 0 got: `[Status] netmap netmap:em1-0/x: tx ring 0-0 of 4 (1024 slots), rx rings 4`. A NIC with one queue (em(4) on many boards) has one ring pair, so one thread (`-T 1`; ring 1 does not open). The ring depth is the driver's: on iflib drivers the loader tunables `dev.em.0.iflib.override_ntxds` / `override_nrxds`, not an option of dnsqps.
 
 `dnsqps --reflect [ADDR:]PORT` answers every datagram with QR set (on sockets); with `--io=netmap --iface NAME --src-mac M` it is a raw reflector on a netmap port that also answers ARP; these are what the tests use as a peer.
 
@@ -126,7 +128,7 @@ route delete -net 198.18.0.0/15            # afterwards
 
 The receive side takes a UDP datagram addressed to any address of the prefix, on one of the thread's source ports, from the server's address and port; those answers are counted like any other (the ID decides, the destination address does not). The sender address of the ARP or neighbor request that resolves the next hop is the interface's own address (`getifaddrs`), or the first address of the prefix when the interface has none (a VALE port).
 
-## Several client hosts
+## SEVERAL CLIENT HOSTS
 
 One client host may not be enough (`foreign` and `unmatched` stay at zero and the server is still not saturated). One dnsqps can drive others over TCP:
 
@@ -145,11 +147,11 @@ host1$ dnsqps --agents 192.0.2.42:5301,192.0.2.43:5301 --agent-key /etc/dnsqps.k
 
 The time the senders wait for each other is the set-up of the slowest one, so give `--agent-timeout` room when the query table is big. The merge is exact only when every sender ran with the same options; the controller does not check that the agents' I/O paths are the same (it prints `mixed` when they are not).
 
-## Measuring the ceiling
+## MEASURING THE CEILING
 
 `--null-target` sends to a reflector inside the process, on loopback (`--null-target=reflect`, the default: one reflector thread per worker thread, using the same batch system calls), or to a socket that is never read (`--null-target=sink`: nothing is answered, nothing is tracked, and the report shows the send rate only). The reflector costs about what the client does, so the figure of the reflect mode is a bound on the machine and the path (client plus reflector), the sink figure the cost of sending alone. For a client-only figure with the reflector on another machine, start `dnsqps --reflect ADDR:PORT` there (or any discard service) and run dnsqps against it. A run against the real server is meaningful when its figure is clearly below the ceiling; say "client ceiling X, server reached Y" with both numbers from the same host, path and thread count.
 
-## Output
+## OUTPUT
 
 The text report is modelled on `dnsperf`'s:
 
@@ -183,10 +185,14 @@ The percentiles come from a log histogram (16 steps per power of two, about 6 % 
 
 Exit status: 0 when the run was done and at least one answer came, 1 when queries were sent and none was answered, 2 for a usage or setup error (a controller: also an agent that failed before GO), 3 an agent lost during the run. Interrupt (Ctrl-C) stops the sending and waits for the outstanding queries (at most the timeout).
 
-## The rc file
+## THE RC FILE
 
 `~/.dnsqpsrc` (`%USERPROFILE%` on Windows) holds default options, the same words as the command line, one or more per line; `#` starts a comment, a word may be quoted with `'` or `"`. It is read first, the command line after it. `-r` (`--ignore-rc`) does not read it. A bad file is an error that names the file and says so.
 
-## Tests
+## TESTS
 
 `tests/test_dnsqps.c` (unit: encoder, options, table, generator, parser, histogram, reports, frames, socket paths), `tests/run_dnsqps_test.sh` (every platform: the engine against the reflector, every example of `--help`), `tests/run_dnsqps_karidns_test.sh` (against karidns), `tests/run_dnsqps_xdp_test.sh` (AF_XDP on a veth pair in generic mode), `tests/run_dnsqps_netmap_test.sh` (netmap on a VALE switch, with pre-built frames, a source prefix and a cookie per query), `tests/run_dnsqps_cookie_test.sh` (the cookies a server sees: random, fixed, per-line), `tests/run_dnsqps_agent_test.sh` (a controller and two agents on loopback, against karidns where there is one: the merge, an agent killed in the run, an agent that is not ready, a wrong key, bad messages); the libFuzzer harnesses `fuzz_dnsqps_resp` (answers and frames from the network) and `fuzz_dnsqps_args` (options, rc file, query-file lines). The veth and VALE tests check correctness; they say nothing about the rate of a NIC.
+
+## SEE ALSO
+
+[`dag(1)`](dag.md), [`karidns(8)`](karidns.md), `dnsperf(1)`, `resperf(1)`.

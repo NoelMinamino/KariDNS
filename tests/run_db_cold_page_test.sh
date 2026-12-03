@@ -26,7 +26,7 @@ DQ=./dnsqps
 for b in "$KARIDNS" ./karictl "$LOADER" ./dag; do
     [ -x "$b" ] || { echo "SKIP: $b is not built (make evict karidns-dbloader dag)"; exit 0; }
 done
-[ -x "$DQ" ] || make dnsqps >/dev/null 2>&1 || { echo "SKIP: no dnsqps"; exit 0; }
+[ -x "$DQ" ] || kari_make dnsqps >/dev/null 2>&1 || { echo "SKIP: no dnsqps"; exit 0; }
 command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: the sqlite3 command line tool is not installed"; exit 0; }
 "$LOADER" --drivers | grep -qx sqlite3 || { echo "SKIP: $LOADER has no SQLite3 driver"; exit 0; }
 id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
@@ -167,7 +167,7 @@ conf ""
 start_srv
 snap A; load real $((CEIL / 2)) "$SECS"; waitfor 30 queue_empty; snap B
 [ "${SENT:-0}" -gt 0 ] && [ "${COMP:-0}" = "$SENT" ] && [ "${LATE:-1}" = 0 ] && [ "$(d A B attach_shed)" = 0 ] && pass "every query answered in time, nothing dropped (handed off $(d A B cold_page_handed_off): the pages a host keeps in memory)" || fail "defaults: $COMP of $SENT answered in time, $LATE late, shed $(d A B attach_shed)"
-echo "    store.cold_page: mincore $(sf store.cold_page.mincore), cached $(sf store.cold_page.cached), not resident $(sf store.cold_page.not_resident)"
+echo "    store.cold_page: mincore $(sf store.cold_page.mincore), cached $(sf store.cold_page.cached), not resident $(sf store.cold_page.not_resident); index bitmap: seeded $(sf store.cold_page.res_ix_seeded), swept $(sf store.cold_page.res_ix_swept), found $(sf store.cold_page.res_ix_found), gone $(sf store.cold_page.res_ix_gone), recorded $(sf store.cold_page.res_ix_recorded); images: hit $(sf store.cold_page.res_hit), miss $(sf store.cold_page.res_miss), dropped $(sf store.cold_page.res_dropped)"
 stop_srv
 
 echo

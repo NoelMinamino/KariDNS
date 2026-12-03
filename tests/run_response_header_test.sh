@@ -14,8 +14,8 @@ ROOT="$DIR/.."
 BIN="$ROOT/karidns-asan"
 DAG="$ROOT/dag"
 
-[ -x "$DAG" ] || make -C "$ROOT" dag
-[ -x "$BIN" ] || make -C "$ROOT" karidns-asan
+[ -x "$DAG" ] || kari_make -C "$ROOT" dag
+[ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
 
 PPORT=$(kari_port 0 15491)
 SPORT=$(kari_port 100 15492)

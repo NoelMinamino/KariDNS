@@ -53,7 +53,7 @@ run_check() {
 }
 
 echo "=== Building dag and karidns ==="
-[ -x "$BASE_DIR/dag" ] && [ -x "$BASE_DIR/karidns" ] || (cd "$BASE_DIR" && make -j4 dag karidns)
+[ -x "$BASE_DIR/dag" ] && [ -x "$BASE_DIR/karidns" ] || (cd "$BASE_DIR" && kari_make -j4 dag karidns)
 
 # 1. LOC Record Parsing Under Non-C Locale (Task 1)
 echo "=== 1. Testing LOC Record Formatting and Locale Independence (Task 1) ==="
@@ -86,7 +86,7 @@ EOF
 echo "=== Starting KariDNS Server on port $PORT ==="
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" || true
 
 run_check "Query LOC record with fractional seconds and altitude" \
     "$DAG @127.0.0.1 -p $PORT loc1.example.com LOC +udp" \

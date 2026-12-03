@@ -151,8 +151,15 @@ KARIDNS_TOOL_FN int kc_drop_privileges(const char *user) {
                  (unsigned)uid, (unsigned)gid);
         return -1;
     }
-    if (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid || setuid(0) == 0) {
-        dns_diag(DIAG_ERROR, DC_IO_PRIVILEGE_DROP, NULL, 0, "karicheck: could not drop root to the user '%s': %s\n", kc_pr(user), strerror(errno));
+    /* (re-audit Info: errno is said only for the call that failed; a check of the ids after the calls has no errno of its own) */
+    const char *step = setgroups(0, NULL) != 0 ? "setgroups" : setgid(gid) != 0 ? "setgid" : setuid(uid) != 0 ? "setuid" : NULL;
+    if (step) {
+        dns_diag(DIAG_ERROR, DC_IO_PRIVILEGE_DROP, NULL, 0, "karicheck: could not drop root to the user '%s': %s: %s\n", kc_pr(user), step, strerror(errno));
+        return -1;
+    }
+    if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid || setuid(0) == 0) {
+        dns_diag(DIAG_ERROR, DC_IO_PRIVILEGE_DROP, NULL, 0, "karicheck: could not drop root to the user '%s': the ids are uid %u/%u gid %u/%u after the drop, or root could be taken back\n",
+                 kc_pr(user), (unsigned)getuid(), (unsigned)geteuid(), (unsigned)getgid(), (unsigned)getegid());
         return -1;
     }
     return 0;
@@ -660,8 +667,10 @@ KARIDNS_TOOL_FN pid_t kc_loader_spawn(const char *lp, const char *const *argv, b
         _exit(126);
     }
     if (drop) {
-        if (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid) {
-            int n = snprintf(msg, sizeof(msg), "cannot drop to the loader user: %s\n", strerror(errno));
+        const char *step = setgroups(0, NULL) != 0 ? "setgroups" : setgid(gid) != 0 ? "setgid" : setuid(uid) != 0 ? "setuid" : NULL;
+        if (step || getuid() != uid || geteuid() != uid) {
+            int n = step ? snprintf(msg, sizeof(msg), "cannot drop to the loader user: %s: %s\n", step, strerror(errno))
+                         : snprintf(msg, sizeof(msg), "cannot drop to the loader user: the uid is %u/%u after the drop\n", (unsigned)getuid(), (unsigned)geteuid());
             (void)!write(2, msg, snprintf_len(n, sizeof(msg)));
             _exit(126);
         }
@@ -861,8 +870,19 @@ KARIDNS_TOOL_FN int kc_check_database(const server_config_t *cfg) {
 
     /* D1a step 7 (design 8.4): the hot list is made from the frequencies the cache manager keeps, which it does only with memory-limit
      * (0.7.x: an unset memory-limit is the default from the RAM when the zones go to the store; `memory-limit unlimited`, or no memory-limit without the store, is none) */
-    const bool no_limit = db->memory_limit == 0 && (db->memory_limit_unlimited || !kc_db_uses_store(cfg));
+    const bool no_limit = db->memory_limit == 0 && !db->memory_limit_auto && !db->memory_limit_pct && (db->memory_limit_unlimited || !kc_db_uses_store(cfg));
     const char *why = db->memory_limit_unlimited ? "memory-limit unlimited" : "no memory-limit and no zone store";
+    /* 0.7.x: memory-limit <N>% of the RAM of this host (the one the server is assumed to run on) below the least the server uses: raised to it */
+    if (db->memory_limit_pct) {
+        const uint64_t ram = ma_host_ram();
+        ma_limit_t ml;
+        ma_limit_resolve(0, false, false, db->memory_limit_pct, kc_db_uses_store(cfg), ram, &ml);
+        if (ml.raised) {
+            char d[400];
+            ma_text_limit(d, sizeof(d), &ml, ram);
+            kc_warning(&t, DC_CONF_DATABASE_MEMORY_PCT, "database: %s (the RAM of this host)\n", d);
+        }
+    }
     if (db->loader_state_file && no_limit)
         kc_warning(&t, DC_CONF_DATABASE_STATE_FILE, "database: loader-state-file has no effect without memory-limit (%s: every zone stays in memory, so there is no hot list to warm from)\n", why);
     if (db->warm_before_serve && no_limit)
@@ -1994,7 +2014,7 @@ KARIDNS_TOOL_FN int kc_db_run_source(const server_config_t *cfg, const kc_dbsrc_
 /* 0.7 S6 (store design 3.6): when the store is on ZFS (the images are read with pread() and the ARC is their cache), the Backend's heap, vfs.zfs.arc.max, the loader and about a
  * gigabyte for the system have to fit in RAM together.  Said as an information line (a sum that is over RAM says so in its text); the server cannot read these values in its sandbox. */
 /* 0.7.x: will the server put the database zones in the zone store?  As the server decides it (db_store_wanted(), dns_config_parser.c): not with `store none` or
- * `zone-store none`; a directory that is named is used; the default one only when its parent exists and KARIDNS_NO_DEFAULT_STORE is not 1 (the tests).  The default
+ * `zone-store none`; a directory that is named is used; the default one when its parent exists or karicheck runs as root (a start as root makes it, audit L12) and KARIDNS_NO_DEFAULT_STORE is not 1 (the tests).  The default
  * memory-limit comes with the store only. */
 KARIDNS_TOOL_FN bool kc_db_uses_store(const server_config_t *cfg) {
     return db_uses_store(cfg) && db_store_wanted(cfg);
@@ -2051,20 +2071,28 @@ KARIDNS_TOOL_FN void kc_db_memory(const server_config_t *cfg, const kc_msum_t *m
     in.have_records = true;
     in.records = ms->records;
     in.ram = ma_host_ram();                             /* (0.7.x: an unset memory-limit is the default from the RAM of the host the server runs on; this one is assumed to be it) */
-    in.limit = ma_effective_limit(db->memory_limit, db->memory_limit_unlimited, kc_db_uses_store(cfg), in.ram, &in.limit_default);
-    if (in.limit_default) {
+    ma_limit_t lim;
+    ma_limit_resolve(db->memory_limit, db->memory_limit_unlimited, db->memory_limit_auto, db->memory_limit_pct, kc_db_uses_store(cfg), in.ram, &lim);
+    in.limit = lim.limit;
+    in.limit_default = lim.is_default;
+    in.limit_auto = lim.is_auto;
+    in.limit_pct = lim.pct;
+    {                                                   /* (the default, `auto`, `<N>%`: what the server computes from the RAM, here from this host's) */
         char d[400];
-        ma_text_default(d, sizeof(d), in.limit, in.ram);
-        dns_diag(DIAG_INFO, DC_DB_MEMORY_ESTIMATE, NULL, 0, "%s (the RAM of this host)\n", d);
+        if (ma_text_limit(d, sizeof(d), &lim, in.ram) > 0) dns_diag(DIAG_INFO, DC_DB_MEMORY_ESTIMATE, NULL, 0, "%s (the RAM of this host)\n", d);
     }
     in.fetch_conc = db->fetch_concurrency ? db->fetch_concurrency : (db->loader_threads ? db->loader_threads : 1) * KARIDNS_DB_FETCH_CONC_PER_THREAD;
     if (kc_db_uses_store(cfg)) in.store_mode = db->store_mode == 1 ? MA_STORE_MAP : db->store_mode == 2 ? MA_STORE_COPY : kc_db_store_on_zfs(cfg) ? MA_STORE_COPY : MA_STORE_MAP;      /* (0.7 D6: the store is the directory; the loader keeps no table) */
     ma_est_t e;
     ma_estimate(&in, &e);
-    char t[900];
+    char t[1400];
     ma_text_estimate(t, sizeof(t), &e);
     dns_diag(DIAG_INFO, DC_DB_MEMORY_ESTIMATE, NULL, 0, "%s\n", t);
     kc_db_zfs_memory(cfg, &e);
+    if (ma_text_ram(t, sizeof(t), &e) > 0) {             /* audit L18: the store's pages that the queries read do not fit in the RAM of this host */
+        dns_diag(DIAG_WARNING, DC_DB_MEMORY_RAM_SMALL, NULL, 0, "%s\n", t);
+        (*total_warn)++;
+    }
     if (ma_text_advice(t, sizeof(t), &e) == 0) return;
     if (e.level == MA_LEVEL_ERROR) {
         dns_diag(DIAG_ERROR, DC_DB_MEMORY_LIMIT_TINY, NULL, 0, "%s\n", t);

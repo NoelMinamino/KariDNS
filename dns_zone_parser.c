@@ -1273,19 +1273,30 @@ static bool zone_rdata_name_field(uint16_t type, int j) {
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
 static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, size_t err_off) {
-  if (!rec || rec->generic_data || dns_rdata_structure_check(rec->type_code, (const uint8_t *)"", 0, NULL) == DNS_RDF_OK) return 0;
+  if (!rec || rec->generic_data || !dns_rdata_has_structure_rule(rec->type_code)) return 0;
   uint8_t *sb = malloc(65535);
   if (!sb) return 0;   /* (the publish step, validate_zone_rdata(), checks it again) */
-  dns_rdata_fault_t kind;
-  const char *why;
-  bool bad = zone_record_rdata_fault(rec, sb, 65535, &kind, &why);
+  dns_rdata_fault_t kind = DNS_RDF_OK;
+  const char *why = NULL;
+  int apl_code = 0;
+  bool bad;
+  if (rec->type_code == 42 && dns_record_canonical_rdata(rec, sb, 65535) < 0) {
+    /* APL (RFC 3123 section 5): the text form is "[!]afi:address/prefix" with afi 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128), as the wire, "\#" and tinydns ':' paths
+     * refuse a malformed item (section 4); here the encoder says no, and the record is an error of its line instead of being dropped at publish.  No item is valid (section 4). */
+    bad = true;
+    why = "APL item is not [!]family:address/prefix with family 1 (IPv4, prefix 0-32) or 2 (IPv6, prefix 0-128) (RFC 3123 section 5)";
+    apl_code = (int)DC_ZONE_APL_ITEM;
+  } else {
+    bad = zone_record_rdata_fault(rec, sb, 65535, &kind, &why);
+  }
   free(sb);
   if (!bad) return 0;
   if (ctx && ctx->err_out) {
     ctx->err_out->error_message = why;
     ctx->err_out->error_offset = err_off;
     ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
-    ctx->err_out->diag_code = kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
+    ctx->err_out->diag_code = apl_code ? apl_code
+                            : kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
                             : kind == DNS_RDF_SSHFP_FP ? (int)DC_ZONE_SSHFP_FINGERPRINT_LENGTH
                             : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
                             : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX
@@ -3101,7 +3112,7 @@ bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dn
   *kind = DNS_RDF_OK;
   *why = NULL;
   if (!r->name || r->generic_data) return false;     /* (RDATA octets were checked where they came in: "\#", tinydns ':', the wire) */
-  if (dns_rdata_structure_check(r->type_code, (const uint8_t *)"", 0, NULL) == DNS_RDF_OK) return false;   /* a type without rules */
+  if (!dns_rdata_has_structure_rule(r->type_code)) return false;   /* a type without rules */
   /* (the text form of A, AAAA, NID, ... is written at its size, and that of a TXT as one string at least: the hot types of big zones) */
   if (dns_rdata_fixed_len(r->type_code) || r->type_code == 16) return false;
   long n = dns_record_canonical_rdata(r, buf, cap);

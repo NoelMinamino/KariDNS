@@ -83,7 +83,7 @@ if ($client_addr && length($query) >= 12) {
 SRV_PID=$!
 trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
-sleep 0.1
+kari_wait_port "$PORT_COOKIE_TEST" || true
 
 OUT=$($DAG @127.0.0.1 -p $PORT_COOKIE_TEST www.example.com A +cookie +timeout=2 2>&1 || true)
 

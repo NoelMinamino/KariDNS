@@ -23,7 +23,7 @@ if ! ifconfig lo0 2>/dev/null | grep -q "inet6 ::1 "; then
 fi
 
 [ -x "$KARIDNS" ] && [ -x "$DAG" ] && [ -x "$KARICTL" ] && [ -x "$KARICHECK" ] || \
-    make -C "$BASE_DIR" karidns dag karictl karicheck >/dev/null || exit 1
+    kari_make -C "$BASE_DIR" karidns dag karictl karicheck >/dev/null || exit 1
 
 TMP_DIR="$(mktemp -d /tmp/karidns_view.XXXXXX)"
 chmod 755 "$TMP_DIR"

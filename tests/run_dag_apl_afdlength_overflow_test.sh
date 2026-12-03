@@ -52,7 +52,7 @@ echo "APL (TYPE 42) afdlength overflow regression"
 echo "=========================================="
 
 echo "Step 1: Build dag-asan"
-[ -x dag-asan ] || make dag-asan >/dev/null 2>"$BUILD_LOG"
+[ -x dag-asan ] || kari_make dag-asan >/dev/null 2>"$BUILD_LOG"
 if [ ! -x ./dag-asan ]; then
     log_fail "could not build dag-asan (see $BUILD_LOG)"
     exit 1
@@ -62,7 +62,7 @@ log_ok "build"
 echo "Step 2: Start mock DNS server"
 perl tests/mock_dns_server.pl --port "$PORT" --host 127.0.0.1 > "$MOCK_LOG" 2>&1 &
 MOCK_PID=$!
-sleep 1
+kari_wait_port "$PORT" || true
 if ! kill -0 "$MOCK_PID" 2>/dev/null; then
     log_fail "mock DNS server failed to start (see $MOCK_LOG)"
     exit 1

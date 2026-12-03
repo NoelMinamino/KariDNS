@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-11-30" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -568,11 +568,14 @@ the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
 (\fBzone.caa.tag\-syntax\fR), ZONEMD digest sizes
 (\fBzone.zonemd.digest\-length\fR), TLSA / SMIMEA data of matching type 1 and 2
 (\fBzone.tlsa.data\-length\fR), the SVCB / HTTPS SvcParams
-(\fBzone.svcb.params\fR); a text form with another number of strings (HINFO two,
-X25 one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as
-in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
-by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
-SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
+(\fBzone.svcb.params\fR), a text APL item that is not
+\fB[!]family:address/prefix\fR with family 1 or 2 and a prefix in range (RFC
+3123 \[u00A7]5, \fBzone.apl.item\fR; an APL with no items is valid); a text form
+with another number of strings (HINFO two, X25 one, ISDN one or two, GPOS three)
+is a syntax error (\fBzone.syntax\fR), as in BIND. The same octets as \fB\e#\fR
+or as a tinydns \fB:\fR line are refused by the parser (\fBzone.syntax\fR), and
+over the wire by the server. As BIND: DS, SSHFP, CAA (BIND errors too); KariDNS
+only: the TLSA / SMIMEA hash sizes
 .IP \(bu 2
 LP (0.7, warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself,
 in the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
@@ -831,6 +834,9 @@ info
 note
 .TP 8
 \fBmemory\-limit\fR keeps less than half of the zones in memory (\fBdb.memory.limit\-low\fR): counted in the warnings
+warning
+.TP 8
+with the zone store in \fBmap\fR mode (0.7.x, audit L18): the store's pages that queries for every zone read (its tables and every image), the Backend's heap, the loader and the system need more than the RAM of the host karicheck runs on (\fBdb.memory.ram\-small\fR): traffic spread over more zones than the RAM holds the pages of reads the store from the disk again and again, and a higher \fBmemory\-limit\fR does not help; the line says how many zones the RAM holds and the RAM every zone needs (see karidns(8) "The RAM for the store's pages"): counted in the warnings
 warning
 .TP 8
 \fBmemory\-limit\fR cannot hold the zones of the reads in flight, 4 x \fBfetch\-concurrency\fR (\fBdb.memory.limit\-tiny\fR): counted in the errors, exit status 1
@@ -1571,6 +1577,12 @@ enabled
 .br
 \fIMeaning:\fR warm-before-serve has no effect without memory-limit
 .TP 8
+\fBconf.database.memory\-pct\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR memory-limit <N>% of the RAM of this host is below the minimum
+(64M): the server raises it
+.TP 8
 \fBconf.database.acl\-ceiling\fR
 \fISeverity:\fR warning
 .br
@@ -2308,6 +2320,12 @@ its fingerprint type
 \fIMeaning:\fR the SvcParams of an SVCB or HTTPS record break RFC 9460 (order,
 mandatory, a value of a known key)
 .TP 8
+\fBzone.apl.item\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR an item of an APL record is not [!]family:address/prefix with
+family 1 or 2 and a prefix in range (RFC 3123 section 5)
+.TP 8
 \fBzone.tlsa.data\-length\fR
 \fISeverity:\fR error
 .br
@@ -2432,6 +2450,13 @@ that fit, and the recommended memory-limit
 .br
 \fIMeaning:\fR memory-limit keeps less than half of the zones in memory: most
 queries will wait for a read of the database
+.TP 8
+\fBdb.memory.ram\-small\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the zone store's pages, the Backend's heap and the system need
+more than the RAM: queries spread over more zones read the store from the disk
+again and again
 .TP 8
 \fBdb.memory.limit\-tiny\fR
 \fISeverity:\fR error

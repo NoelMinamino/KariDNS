@@ -44,10 +44,12 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
   a page of the tables"). With a store larger than memory, a lookup of a cold name read pages of the name index and
   the zone cells that were not in memory, and the worker waited for each: at 100M zones on the build host the four
   workers were the whole ceiling of the queries for random names (6.9k a second at 20k offered, 0.8 % answered at
-  50k). The worker now checks the pages (`mincore`) and hands such a name to a store thread, parks the query and goes
-  on; new counters `store.cold_page.*`. Above what the disk
-  gives a new cold query is dropped at once rather than queued (`store.cold_page.shed_admit`: the oldest request to
-  the store threads waits more than 300 ms); each worker keeps 128 KiB of pages it found resident.
+  50k). The worker now checks the pages and hands such a name to a store thread, parks the query and goes on; new
+  counters `store.cold_page.*`. The check is one bit of a residency bitmap of the name index (and, for the attach on
+  the worker, of each segment, #376): a worker never calls `mincore` (under page reclaim it waited for the kernel's
+  page-table lock, flake 103); one residency thread per process seeds and sweeps the bitmaps at a budget, and the
+  store threads set the bits of what they read. Above what the disk gives a new cold query is dropped at once
+  rather than queued (`store.cold_page.shed_admit`: the oldest request to the store threads waits more than 300 ms).
 - **`fetch-rate` defaults to unlimited** (was 200 zones/s) and database zones are answered, not refused (#184).
   A query beyond `fetch-concurrency` or a configured rate waits (parked) instead of being shed. Under overload a
   query for a database zone is dropped and counted, not answered REFUSED or SERVFAIL (#194, #195).
@@ -272,6 +274,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### New features
 
+- **`memory-limit auto;` and `memory-limit <N>%;`** in `database { }`: `auto` writes the default out (half of the RAM above
+  256 MB, at least `64M`) and `<N>%` (1..100) is that share of the RAM the server sees (`hw.physmem`), rounded down to a MiB; both
+  are in force with or without the zone store. A share below `64M` is raised to it, with a WARNING at the start and a
+  `karicheck conf` warning (`conf.database.memory-pct`). The start line, the sizing lines, `karictl dbstatus` (`memory-limit=245M
+  (25%)`) and `karicheck db` name the form, and the advice also gives its recommendation as a share of the RAM. An unset
+  `memory-limit` is unchanged: the default with the store, no limit without it.
 - **The zone store** (#185, #191, #193, #194, #195, #199, #201, #204, #206, #209, #211): database zones are answered
   from a mapped zone image store owned by the Backend, so the Backend's and the loader's memory are nearly independent
   of the number of zones (loader about 15 MB at 1M zones, was about 600 MB). Redo journal with group commit, fuzzy
@@ -300,10 +308,45 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Installation** (#181): `make install` / `uninstall` (`PREFIX`, `SYSCONFDIR`, `LIBEXECDIR`, `DESTDIR`), manual
   pages (11 pages) generated from the Markdown manuals by `make man`.
 - **dnsqps** (#210, #228, #233, #236): a new multi-platform DNS load generator written from scratch (sendto, mmsg,
-  AF_XDP, netmap; open and closed loop; agent / controller mode); manual `docs/dnsqps.md`.
+  AF_XDP, netmap; open and closed loop; agent / controller mode); manual `docs/dnsqps.md`. The netmap path binds
+  its rings exclusively: a second dnsqps (sender or `--reflect`) on the same ring pair or VALE port is refused with
+  `EBUSY` and a message, instead of sharing the receive ring and reading corrupted answers. The netmap reflector
+  (`--reflect --io netmap`) no longer stops answering for good once its transmit ring was full at a high rate.
+- **Linux aarch64 (arm64) packages of the client tools** (#369): the release workflow builds the rpm, deb and tar.gz of `dag` and `dnsqps` natively on GitHub's `ubuntu-24.04-arm` runner (as for x86_64, with the Rocky Linux 9 image of that architecture), and the CI job "Build & Smoke Test dag" runs there too.
+- **dnsqps installed** (#368): `make install` puts `dnsqps`, `dnsqps(1)` and `docs/dnsqps.md` where `dag` goes (`install-dag`, `install-man-dag`, `install-docs-dag`), so the FreeBSD package and the dag packages of Linux (deb, rpm, tar.gz), macOS (dmg, tar.gz), Windows (zip) and Homebrew ship it; the Linux packages are built without the AF_XDP path (no libxdp or libbpf dependency).
+- **Windows builds on MSYS2 UCRT64** (CI and the release workflow): `dag.exe` and `dnsqps.exe` are built with the `mingw-w64-ucrt-x86_64-*` packages, as the MINGW64 environment of MSYS2 is deprecated (#377).
 
 ### Bug fixes
 
+- **A malformed APL in the text of a zone file is an error of its line** (#381, re-audit L-2): a text item that is not `[!]family:address/prefix`
+  with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
+  dropped later with a warning, while the wire, `\#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
+  no items stays valid (RFC 3123 §4).
+- **`karictl evict` (test builds) and the SQLite3 loader say why** (#380): `karictl evict` answered "no such zone in memory" for every refusal; it now names what holds the
+  zone (a zone transfer, a pin / dynamic UPDATE / signer wait, a queued NOTIFY, a reader), says why a view cannot be used (no database block, no such view, several views and
+  none named), and keeps the old text for a zone that is not in memory. `karidns-dbloader` on a SQLite3 database in a directory its user cannot write (no `-wal` / `-shm`
+  yet) printed only "PRAGMA journal_mode: attempt to write a readonly database"; it now names the two files, the directory and `loader-user`.
+- **A binary installed by hand ran without the zone store, and a large database then took the server down** (audit L12): the
+  default store `/var/db/karidns/store` was used only when `/var/db/karidns` existed (the package and `make install` make it), and
+  otherwise the store was off with a NOTICE. Without the store and without `memory-limit` every database zone stays in memory: on a
+  1 GB host 1,000,000 SQLite3 zones made the kernel kill the Backend and the server stopped (with the store the same zones ran at
+  209 MB). A start as root now makes `/var/db/karidns` (root, 0755, as the package does; one level, in the Frontend before the
+  privileges are dropped) and the store is on by default; when it cannot be made (not root, an error) or the default directory
+  cannot be used, the line is a WARNING with the path and the fix. Without the store and without `memory-limit` the server also logs
+  at CRIT, naming `store "<directory>";` or `memory-limit`, when its estimate of the Backend is above the RAM (after the load), or,
+  during the first load, when the zones read so far need more than three quarters of the RAM. A log only: the start goes on.
+- **The run-time memory warning said "0 zones were read from the database" while zones were attached from the store** (audit
+  L13): the warning `memory-limit ... is too small for the traffic` counted only the loader's installs. With the store it now says
+  `N zones (N/s) were attached from the store`, and the reads of the database only when there were any.
+- **The memory advice ignored the page cache a zone store in `map` mode needs, and asked for a higher `memory-limit` even above
+  the RAM** (audit L18, #382): queries read the store's tables and their zones' image pages whether the zone is attached or not, so
+  the RAM must hold those pages beside the Backend's heap, and a higher limit only takes page cache for heap (a 10 GB VM with
+  1,000,000 zones paged in 1.4-2.1 million pages per 120 s once a memory hog left about 2.2 GB). The `map` estimate now counts
+  what was measured (image + 440 B a zone, 0.9 KB of heap) and charges the tables only up to `store.tables.private_max`; when the
+  store's pages, the heap, the loader and the system need more than the RAM the start says so at WARNING (`karicheck db`:
+  `db.memory.ram-small`; `karictl dbstatus` `memory:` `| ram: ... status=short`; `store.memory.ram_*`), and at run time a Backend
+  that keeps faulting pages in from the disk (64 faults a second or more) is told that a higher `memory-limit` does not help. The default formula is
+  unchanged (karidns(8) "The RAM for the store's pages" has the sizing rule).
 - **A malformed Extended AXFR `TINYDNS_WRAP` record was stored without RDATA** (#345): a secondary that received a 65406 record whose
   wrapped RR did not parse, or did not fit 4096 octets, stored an RR of the wrapped type with no RDATA and served it (octets after the
   wrapped RDATA were ignored). The transfer is now refused and the zone keeps its copy, as for any other malformed RR (log: `rejecting transfer: ... TINYDNS_WRAP ...`).
@@ -501,6 +544,19 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
   load of new names): images aligned to the record read 1.00 records per attach instead of 1.61 and the store
   attaches 26-27k zones/s instead of 20.6-21.9k (25k qps answered without loss, about 16k before); the eviction
   rounds no longer hold the registry lock for up to 2048 detaches: at 14k qps the client p99 29-46 ms to 7 ms.
+- **Stored zones that leave memory are attached again by the worker** (#376; MAP mode). The worker's check that a
+  zone's image is in the page cache now reads a residency bit per page of the segments (seeded and swept by the
+  residency thread, set by the store threads' reads), trusted while its chunk of 64 pages was looked at within 2 s and
+  kept fresh by the workers' own asks; before, the knowledge of an image page lasted a second from the last read of
+  that page, so under `memory-limit` evictions a zone asked again later parked although its pages were mapped. 100k
+  zones, `memory-limit 80m` (a quarter of the zones fit), 50k qps uniform on a 6-vCPU VM: parked 11,059 to 17 a
+  second, p99 0.43 to 0.08 ms, p99.9 0.92 to 0.22 ms; a burst of first queries after a restart parks about 1.3 %
+  instead of about 25 % (66 % on a Raspberry Pi 4). New counters `store.cold_page.res_swept`, `.res_found`, `.res_cpu_us`,
+  `.res_pressed_s`, `.res_ask_looks`, `.res_ask_skipped`, `.res_trusted_set`, `.res_trusted_gone`; `.res_stale` now
+  counts set bits whose chunk was not looked at within 2 s, and the misses while page reclaim withdraws the trust.
+  FreeBSD's `mincore(2)` reports a mapped page as not resident when another thread changes the process's map during the
+  call (kern_mincore() restarts its scan and zeroes what it had written): such a page is asked about again alone, up to
+  four times, before its bit is cleared (`.res_mincore_retry`); this lowers the odds of a false "gone" and does not rule it out.
 - **Clean open** of the store: 9 ms at 1M zones, 23 ms at 10M (#185).
 - **Backend heap**: a small attached zone 739 B (was 1128 B) (#185); `zone_db_entry_t` 1032 to 584 bytes (#184); the
   Backend's virtual size on a 512 MB host 5.9 GB to 1.0 GB (#211).

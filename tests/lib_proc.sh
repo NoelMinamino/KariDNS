@@ -133,6 +133,17 @@ kari_test_conf() {
         /^control-channel[ \t]*\{/ { print "    socket \"" sock "\";" }' "$1" > "$2"
 }
 
+# kari_private_zones ROOT DIR : a private copy of the zone files for a test that edits them (a serial, an appended $INCLUDE): DIR/zones is a copy of ROOT/tests/zones (readable by every
+# user: the server runs as nobody) and DIR/karidns.conf is ROOT/tests/karidns-test.conf with the zone files of ./tests/zones/ read from there.  A test must never edit the tracked
+# files in the tree: run as root it leaves them root-owned (an edit that is put back by mv of a copy made by root) or changed (a test that was killed).  DIR is a directory under TMPDIR.
+kari_private_zones() {
+    mkdir -p "$2/zones" || return 1
+    cp -R "$1/tests/zones/." "$2/zones/" || return 1
+    chmod 755 "$2" "$2/zones" && chmod -R a+rX "$2/zones" || return 1
+    sed "s#\"[.]/tests/zones/#\"$2/zones/#" "$1/tests/karidns-test.conf" > "$2/karidns.conf"
+    chmod 644 "$2/karidns.conf"
+}
+
 # kari_ctl_conf SRC DST SOCKET : the karictl.conf SRC (tests/karictl-test.conf) with the `socket` of the test's server
 # (mode 0600, as karictl wants it).
 kari_ctl_conf() {
@@ -149,7 +160,7 @@ kari_soa_status() {
     shift 3; [ $# -gt 0 ] && shift
     _ks_i=0
     while [ "$_ks_i" -lt $((_ks_secs * 2)) ]; do
-        _ks_out=$("$_ks_dag" @127.0.0.1 -p "$_ks_port" "$_ks_name" SOA +nohexdump +time=1 +tries=1 +noall +comments +answer "$@" 2>/dev/null)
+        _ks_out=$("$_ks_dag" @127.0.0.1 -p "$_ks_port" "$_ks_name" SOA +nohexdump +time=1 +tries=1 +noall +comments +answer "$@" 2>/dev/null || true)
         _ks_st=$(printf '%s\n' "$_ks_out" | sed -n 's/.*status: \([A-Z]*\),.*/\1/p' | head -1)
         if [ -n "$_ks_st" ]; then
             _ks_ser=$(printf '%s\n' "$_ks_out" | awk '$4 == "SOA" && $7 ~ /^[0-9]+$/ { print $7; exit }')
@@ -178,6 +189,23 @@ kari_wait_answer() {
     return 1
 }
 
+# kari_wait_port PORT [SECONDS]: wait until something listens on (TCP) or is bound to (UDP) local port PORT, at most SECONDS (default 10), polling every 0.1 s.
+# For a test that starts a mock server (or karidns) in the background and queries it at once: a fixed `sleep 0.1` is shorter than the time a perl mock needs
+# to load its modules on a busy or slow host (dag then got "connection refused" before the one-shot mock had called listen).  It looks at the socket table
+# (netstat, else ss) and never connects, so a mock that serves one connection is not used up by the probe.  A listening or bound socket has a wildcard
+# foreign address; a connection has not.  Without netstat and ss it sleeps 1 s.  Returns 1 (and says so on stderr) when the port did not appear.
+kari_wait_port() {
+    if ! command -v netstat >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then sleep 1; return 0; fi
+    _kp_i=0
+    while [ "$_kp_i" -lt $(( ${2:-10} * 10 )) ]; do
+        { netstat -an 2>/dev/null || ss -an 2>/dev/null; } | grep -Eq "[.:]$1[[:space:]]+[^[:space:]]*[*]" && return 0
+        sleep 0.1
+        _kp_i=$((_kp_i + 1))
+    done
+    echo "kari_wait_port: nothing is listening on port $1 after ${2:-10} s" >&2
+    return 1
+}
+
 # kari_ask_retry DAG PORT NAME EXPECT [TRIES]: ask 127.0.0.1:PORT for NAME (A) until the answer contains EXPECT, at most TRIES times (default 25), 0.2 s apart.
 # A query for a database zone that is out of memory is refused at once (SERVFAIL with EDE 14, Not Ready) while the zones in memory are above 110% of memory-limit:
 # the cache manager takes zones out every 50 ms (not the ones that came in less than 100 ms ago), and the client asks again, as a resolver does.  How many zones
@@ -201,13 +229,25 @@ kari_ask_retry() {
     return 1
 }
 
-# kari_make TARGET... : make as the user who ran sudo.  A test run as root (sudo sh tests/run_all_suite.sh) that runs a plain make leaves
-# root-owned objects and binaries in the tree, which the next build as the normal user cannot replace.  Without sudo it is a plain make.
+# kari_tree_user [DIR] : the user a build in DIR (default .) runs as when the test runs as root: the user who ran sudo, else (a root shell without sudo:
+# sudo -i, su -, ssh root@) the owner of DIR/Makefile when that account exists here.  Prints nothing and returns 1 when the build runs as the caller: not root, or a tree that root owns.
+kari_tree_user() {
+    [ "$(id -u)" = "0" ] || return 1
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return 0; fi
+    _kt_u=$(stat -f %Su "${1:-.}/Makefile" 2>/dev/null || stat -c %U "${1:-.}/Makefile" 2>/dev/null) || return 1
+    # an owner without an account here (a CI VM whose checkout belongs to the runner's uid on the host: stat prints the number) is nobody to su to
+    [ -n "$_kt_u" ] && [ "$_kt_u" != root ] && id -u "$_kt_u" >/dev/null 2>&1 || return 1
+    echo "$_kt_u"
+}
+
+# kari_make [-C DIR] TARGET... : make as the owner of the tree (kari_tree_user).  A test run as root (sudo sh tests/run_all_suite.sh, or a root shell) that runs
+# a plain make leaves root-owned objects and binaries in the tree, which the next build as the normal user cannot replace.  Not root: a plain make.
 kari_make() {
-    if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+    if [ "${1:-}" = "-C" ]; then _km_dir=${2:-.}; else _km_dir=.; fi
+    if _km_user=$(kari_tree_user "$_km_dir"); then
         _km_args=""
         for _km_a in "$@"; do _km_args="$_km_args '$_km_a'"; done
-        su -m "${SUDO_USER}" -c "make $_km_args"
+        su -m "$_km_user" -c "make $_km_args"
     else
         make "$@"
     fi
@@ -449,6 +489,52 @@ kari_noanswer_diag() {
                 kari_proc_state "$_kn_proc"
             fi ;;
     esac
+}
+
+# kari_kernel_lost DIR [KARICTL] : status 0 when a query that got no answer since kari_try_snap DIR was lost in the host's loopback IP input queue and not by the
+# server, so that a test whose client makes one try may ask it again once (CI flake row 104, 2026-11-24: one query of 72 to the primary got no answer in dag's one
+# try while the next query to the secondary was answered; reproduced on a loaded FreeBSD host 2026-12-02: three loopback flooders beside 200000 sequential
+# queries lost 8 to 23 of them, 6 of 8 never read by a worker and 2 read but their replies lost, ipcstats counting no drop, net.inet.ip.intr_queue_drops +2.4 M).
+# Loopback hands every datagram, a query and a reply alike, to the one netisr queue of the host (maxlen 256) and a datagram dropped there reaches no socket and
+# is told to nobody but that counter.  The verdict needs both: net.inet.ip.intr_queue_drops grew since the snapshot (the queue dropped something in the time
+# of the try; host-wide, so another test's flood counts) and, with KARICTL, the server counts no drop of its own (ipc.dropped.total is 0: everything the
+# server drops between a worker and a router is counted there).  Neither alone: a try that fails with the queue quiet is the server's (or a stalled host's)
+# and stays a failure; a counted drop of the server stays one even if the queue dropped too.  Without the sysctl (not FreeBSD): never.
+kari_kernel_lost() {
+    _kl_q0=$(cat "$1/iqd" 2>/dev/null) || return 1
+    _kl_q1=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) || return 1
+    case $_kl_q0$_kl_q1 in ""|*[!0-9]*) return 1 ;; esac
+    [ "$_kl_q1" -gt "$_kl_q0" ] || return 1
+    if [ -n "${2:-}" ]; then
+        _kl_d=$($2 ipcstats 2>/dev/null | sed -n 's/^ipc\.dropped\.total=//p' | head -1)
+        [ "$_kl_d" = 0 ] || return 1                  # (a counted drop of the server, or no answer from karictl: not the kernel's)
+    fi
+    return 0
+}
+
+# kari_dag_retry COMMAND [ARGS...] : runs COMMAND (a dag query of one try) and, when its output says it got no answer ("communications error ... timed out",
+# "no servers could be reached") and kari_kernel_lost says the host's loopback IP queue dropped datagrams during the try, runs it once more and tells the
+# reason on stderr (CI flake row 104, Rule 4: every test whose one-try query compares or checks an answer has the same exposure).  stdout and stderr of the last
+# run are passed on, the status is its status.  At most 3 retries per test process ($$).  No karictl: only the host's counter decides, so a test that has a
+# server's own drop counter should use kari_kernel_lost with it (tests/run_dnssec_secondary_test.sh ask_diag()).
+kari_dag_retry() {
+    _kr_d="${TMPDIR:-/tmp}/kari_dr.$$"
+    mkdir -p "$_kr_d" 2>/dev/null
+    sysctl -n net.inet.ip.intr_queue_drops > "$_kr_d/iqd" 2>/dev/null || rm -f "$_kr_d/iqd"
+    "$@" > "$_kr_d/out" 2> "$_kr_d/err"
+    _kr_rc=$?
+    _kr_n=$(cat "$_kr_d/n" 2>/dev/null || echo 0)
+    if [ "$_kr_n" -lt 3 ] && grep -q 'communications error.*timed out\|no servers could be reached' "$_kr_d/out" "$_kr_d/err" 2>/dev/null && kari_kernel_lost "$_kr_d"; then
+        echo "$((_kr_n + 1))" > "$_kr_d/n"
+        echo "  [retry] a query got no answer while net.inet.ip.intr_queue_drops grew ($(cat "$_kr_d/iqd") -> $(sysctl -n net.inet.ip.intr_queue_drops)): lost in the loopback IP queue, asked once more: $*" >&2
+        "$@" > "$_kr_d/out" 2> "$_kr_d/err"
+        _kr_rc=$?
+    fi
+    cat "$_kr_d/out"
+    cat "$_kr_d/err" >&2
+    rm -f "$_kr_d/out" "$_kr_d/err" "$_kr_d/iqd"
+    [ -f "$_kr_d/n" ] || rmdir "$_kr_d" 2>/dev/null
+    return $_kr_rc
 }
 
 # kari_noanswer_script FILE DIR KARICTL LOG PORT [PROC] : writes a sh script FILE for a test program that is not sh (webadmin/test/it_versions.mjs, IT_LOST_DIAG):

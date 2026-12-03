@@ -49,11 +49,11 @@ DAG="$ROOT_DIR/dag"
 # Build binaries
 [ -x "$KARIDNS" ] || {
     echo "[+] Building karidns..."
-    make -C "$ROOT_DIR" karidns
+    kari_make -C "$ROOT_DIR" karidns
 }
 [ -x "$DAG" ] || {
     echo "[+] Building dag..."
-    make -C "$ROOT_DIR" dag
+    kari_make -C "$ROOT_DIR" dag
 }
 
 # 1. Create Zone File

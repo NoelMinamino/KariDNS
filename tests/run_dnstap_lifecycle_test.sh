@@ -22,7 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 [ -x "$ROOT_DIR/karidns" ] && [ -x "$ROOT_DIR/dag" ] && [ -x "$ROOT_DIR/karictl" ] || \
-    make -C "$ROOT_DIR" karidns dag karictl
+    kari_make -C "$ROOT_DIR" karidns dag karictl
 KARIDNS="$ROOT_DIR/karidns"
 DAG="$ROOT_DIR/dag"
 KARICTL="$ROOT_DIR/karictl"

@@ -31,7 +31,7 @@ KARIDNS="${KARIDNS:-$ROOT/karidns}"
 KARICTL="${KARICTL:-$ROOT/karictl}"
 KARICHECK="${KARICHECK:-$ROOT/karicheck}"
 DAG="${DAG:-$ROOT/dag}"
-[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] && [ -x "$KARICHECK" ] || make -C "$ROOT" karidns karictl dag karicheck >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] && [ -x "$KARICHECK" ] || kari_make -C "$ROOT" karidns karictl dag karicheck >/dev/null || exit 1
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl not found"; exit 0; }
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-logging.XXXXXX")"

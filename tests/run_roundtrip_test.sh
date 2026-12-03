@@ -3,7 +3,7 @@ set -e
 . "$(dirname "$0")/lib_proc.sh"
 
 # 1. ASanビルドでサーバーとdagを構築(メモリ破壊系のバグを最大限検出するため)
-[ -x karidns-asan ] && [ -x dag-asan ] || make karidns-asan dag-asan
+[ -x karidns-asan ] && [ -x dag-asan ] || kari_make karidns-asan dag-asan
 
 # 2. tests/karidns-test.conf (example.com.zoneを読み込む既存の設定) でサーバーを起動
 # own port and control socket: the shared tests/karidns-test.conf binds 10053 and the default control socket

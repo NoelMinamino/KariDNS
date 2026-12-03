@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,22 +58,12 @@ static struct {
   int dirfd, lockfd;
 } g_dir = { -1, -1 };
 
-static void parent_of(const char *path, char *out, size_t cap);
-
 int db_store_dir_fd(void) { return g_dir.dirfd; }
 
 void db_store_frontend_close(void) {
   if (g_dir.dirfd >= 0) close(g_dir.dirfd);
   if (g_dir.lockfd >= 0) close(g_dir.lockfd);
   g_dir.dirfd = g_dir.lockfd = -1;
-}
-
-/* the part of `path` before its last '/' ("." when there is none, "/" for a file in the root) */
-static void parent_of(const char *path, char *out, size_t cap) {
-  const char *slash = strrchr(path, '/');
-  if (!slash) snprintf(out, cap, ".");
-  else if (slash == path) snprintf(out, cap, "/");
-  else snprintf(out, cap, "%.*s", (int)(slash - path), path);
 }
 
 /* The lock file.  The directory belongs to the user the server runs as (or to root), so that user can put anything under the name "lock" before the start: a hard link to
@@ -120,7 +111,7 @@ static int lock_file_open(int dfd, bool privileged, uid_t uid, gid_t gid, char *
   return -1;
 }
 
-static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen);
+static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level);
 
 bool db_store_frontend_open(const database_config_t *db, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen) {
   if (msg && msglen) msg[0] = '\0';
@@ -128,7 +119,7 @@ bool db_store_frontend_open(const database_config_t *db, bool privileged, uid_t 
   bool dflt = false;
   const char *path = db_store_dir_of(db, &dflt);
   if (!path) return true;                                       /* no database block, or `store none;` */
-  return frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen);
+  return frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen, NULL);
 }
 
 bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level) {
@@ -138,7 +129,7 @@ bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid
   bool dflt = false, soft = false;
   const char *path = db_store_dir_cfg(cfg, &dflt, &soft);
   if (!path) return true;                                       /* no store wanted, or `store none;` / `zone-store none;` */
-  if (frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen)) return true;
+  if (frontend_open_path(path, dflt, privileged, uid, gid, msg, msglen, level)) return true;
   if (!soft) return false;
   /* D1: a zone-store of a server without a database block that cannot be used is not fatal: the secondaries are kept in memory only, as before 0.7 */
   char why[512];
@@ -148,12 +139,45 @@ bool db_store_frontend_open_cfg(const server_config_t *cfg, bool privileged, uid
   return true;
 }
 
-static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen) {
+bool db_store_default_prepare(const char *path, bool root, char *msg, size_t msglen, int *level) {
+  char parent[PATH_MAX];
+  int sdp = db_store_default_parent(path, root, parent, sizeof(parent));
+  if (sdp == DB_SDP_EXISTS) return true;
+  char fixed[PATH_MAX + 400];
+  snprintf(fixed, sizeof(fixed), "make it as the package does (install -d -o root -m 0755 %s), give `store \"<directory>\";` in the database block (or `zone-store \"<directory>\";` in "
+                                 "options) to keep the store elsewhere, or `store none;` to run without it", parent);
+  if (level) *level = LOG_WARNING;          /* (audit L12: without the store a database that does not fit in memory is a Backend the kernel kills; a NOTICE was easy to miss) */
+  if (sdp == DB_SDP_MISSING) {
+    struct stat pst;
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which %s; %s", path, parent,
+             stat(parent, &pst) == 0 ? "is not a directory" : root ? "does not exist, nor does its parent" : "does not exist and is made only by a start as root", fixed);
+    return false;
+  }
+  /* DB_SDP_MAKE: the Frontend as root, before the privileges are dropped and long before the Backend's capability mode (dns_server_core.c) */
+  if (mkdir(parent, 0755) != 0 && errno != EEXIST) {
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which does not exist and cannot be made (%s); %s", path, parent, strerror(errno), fixed);
+    return false;
+  }
+  int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  /* (re-audit Info: our own directory only, root's in a start as root, as the store directory's checks want an owner they trust; one that appeared between the
+   * stat and the mkdir and belongs to another user is not taken over and chmod-ed) */
+  if (pfd < 0 || fstat(pfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || ((st.st_mode & 07777) != 0755 && fchmod(pfd, 0755) != 0)) {    /* (the umask may have taken bits off) */
+    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which could not be made a directory of ours of mode 0755 (%s); %s", path, parent,
+             pfd < 0 ? strerror(errno) : "not a directory, owned by another user, or fchmod() failed", fixed);
+    if (pfd >= 0) close(pfd);
+    return false;
+  }
+  close(pfd);
+  if (level) *level = LOG_NOTICE;
+  snprintf(msg, msglen, "made %s (mode 0755) for the default zone store %s, as the package does", parent, path);
+  return true;
+}
+
+static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid_t uid, gid_t gid, char *msg, size_t msglen, int *level) {
   int dfd = -1, lfd = -1;
   char why[320] = "";
   struct stat st;
-  char parent[PATH_MAX];
-  parent_of(path, parent, sizeof(parent));
   /* KARIDNS_NO_DEFAULT_STORE=1 (exported by tests/lib_proc.sh and tests/run_all_suite.sh): the default directory is not used, as if its parent did not exist, so
    * that a test whose database block names no store runs the same whether or not the host has /var/db/karidns; a store that is named is not affected */
   const char *nodef = getenv("KARIDNS_NO_DEFAULT_STORE");
@@ -161,11 +185,7 @@ static bool frontend_open_path(const char *path, bool dflt, bool privileged, uid
     snprintf(msg, msglen, "the zone store is off: KARIDNS_NO_DEFAULT_STORE=1 keeps it out of its default directory %s", path);
     return true;
   }
-  if (dflt && (stat(parent, &st) != 0 || !S_ISDIR(st.st_mode))) {
-    snprintf(msg, msglen, "the zone store is off: its default directory %s needs %s, which does not exist (give `store \"<directory>\";` in the database block to keep one elsewhere, or `store none;`)",
-             path, parent);
-    return true;
-  }
+  if (dflt && !db_store_default_prepare(path, privileged && geteuid() == 0, msg, msglen, level)) return true;
   if (mkdir(path, 0700) != 0 && errno != EEXIST) {
     snprintf(why, sizeof(why), "cannot make the directory %s: %s", path, strerror(errno));
     goto bad;
@@ -220,6 +240,7 @@ bad:
   if (dfd >= 0) close(dfd);
   if (lfd >= 0) close(lfd);
   if (dflt) {
+    if (level) *level = LOG_WARNING;                  /* (audit L12) */
     snprintf(msg, msglen, "the zone store is off: %s (the default directory is not used; give `store \"<directory>\";` or `store none;`)", why);
     return true;
   }
@@ -275,6 +296,7 @@ static struct {
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
+  _Atomic uint64_t wa_max_ns, wa_slow;  /* the longest worker attach, and those of 1 ms or more (a page that had left memory: the worker waited for the disk, #376) */
   /* 0.7 fix 8 (hot.list) */
   pthread_t hthr[HOT_THREADS_MAX];
   int hot_nstarted;
@@ -308,9 +330,16 @@ static _Atomic unsigned g_rec_waiters;         /* threads that found the mutex t
 /* 0.7 fix A: every hold and every wait of the mutex is timed (store.lock.records_*): a hold that waits for the disk shows here */
 static int64_t g_rec_t0;                       /* (g_rec_mu) when the holder took it */
 static _Atomic uint64_t g_rec_holds, g_rec_slow, g_rec_hold_max_us, g_rec_wait_max_us;
-static void rec_max(_Atomic uint64_t *m, uint64_t v) {
+/* the function that took the mutex (g_rec_mu; a static string: __func__) and the one of the longest hold (store.lock.records_hold_max_site): CI flake row 53 saw a hold of
+ * 647 ms on a loaded host, and nothing said whose (the writer lock of the store names its site, this one did not) */
+static const char *g_rec_site;
+static _Atomic(const char *) g_rec_max_site;
+static bool rec_max(_Atomic uint64_t *m, uint64_t v) {   /* true: v is the new maximum */
   uint64_t c = atomic_load_explicit(m, memory_order_relaxed);
-  while (v > c && !atomic_compare_exchange_weak_explicit(m, &c, v, memory_order_relaxed, memory_order_relaxed)) {}
+  while (v > c) {
+    if (atomic_compare_exchange_weak_explicit(m, &c, v, memory_order_relaxed, memory_order_relaxed)) return true;
+  }
+  return false;
 }
 /* 0.7, the journal ring (store_defer()): the store calls of a thread inside the records lock do not wait for their journal record; the thread waits for them when it leaves
  * the lock (store_settle() in rec_unlock(), with no lock held), so that the records lock is never held while the journal is written.  The ingest and the reconcile threads defer
@@ -325,27 +354,73 @@ void db_store_defer_thread(bool on) {
   t_df_perm = on;
   if (st) (void)store_defer(st, on);                   /* (on: taken lazily by rec_lock() when the store comes later; off: before the thread ends, its slot is freed) */
 }
-static void rec_lock(void) {
-  if (t_rec_depth++ != 0) return;
+#define rec_lock() rec_lock_at(__func__)
+/* what a thread that took the mutex does next (the mutex is held): the depth, the deferral of its journal calls, the start of the hold and its site; w0: when it began to wait (0: it did not) */
+static void rec_took(const char *site, int64_t w0) {
+  t_rec_depth = 1;
   t_df_st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (t_df_st) (void)store_defer(t_df_st, true);      /* (idempotent for a thread that defers for good; -EAGAIN without a flusher: the calls then wait as before) */
+  g_rec_t0 = mono_ns();
+  if (w0) rec_max(&g_rec_wait_max_us, (uint64_t)(g_rec_t0 - w0) / 1000u);
+  g_rec_site = site;
+}
+static void rec_lock_at(const char *site) {
+  if (t_rec_depth++ != 0) return;
+  int64_t w0 = 0;
   if (pthread_mutex_trylock(&g_rec_mu) != 0) {
-    const int64_t w0 = mono_ns();
+    w0 = mono_ns();
     atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     pthread_mutex_lock(&g_rec_mu);
     atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
-    g_rec_t0 = mono_ns();
-    rec_max(&g_rec_wait_max_us, (uint64_t)(g_rec_t0 - w0) / 1000u);
+  }
+  rec_took(site, w0);
+}
+/* The records lock for a thread that holds the lock of the writers of images (a staged image, store_put_stage()): such a thread must not wait long for the lock, since a holder of it may wait for
+ * the writers' lock (dir_put() under rec_lock() calls store_put()).  It waits at most REC_STAGE_WAIT_MS by the monotonic clock, as a waiter (g_rec_waiters: the reconcile thread gives it a turn
+ * between its groups), and when the lock stays taken it gives the stage up (the put then writes the image itself, inside the lock) and waits as rec_lock() does.  The wait is a poll (trylock, then
+ * a nap of REC_STAGE_POLL_US): FreeBSD 15.1 has no pthread_mutex_clocklock(), and pthread_mutex_timedlock() takes a deadline of the realtime clock, which a step back of the clock (NTP) would stretch
+ * to the size of the step while the thread holds ap_mu and an io_hold; nanosleep() and the deadline here are CLOCK_MONOTONIC. */
+#define REC_STAGE_WAIT_MS 2
+#define REC_STAGE_POLL_US 50
+static void rec_lock_staged(const char *site) {
+  if (t_rec_depth == 0) {
+    int64_t w0 = 0;
+    bool got = pthread_mutex_trylock(&g_rec_mu) == 0;
+    if (!got) {
+      w0 = mono_ns();
+      const int64_t dl = w0 + (int64_t)REC_STAGE_WAIT_MS * 1000000;
+      atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+      do {
+        const struct timespec nap = { 0, REC_STAGE_POLL_US * 1000L };
+        nanosleep(&nap, NULL);
+        got = pthread_mutex_trylock(&g_rec_mu) == 0;
+      } while (!got && mono_ns() < dl);
+      if (got) atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+    }
+    if (got) {
+      rec_took(site, w0);
+      return;
+    }
+    /* the lock stayed taken: the stage is given up and the wait goes on as rec_lock() waits (still a waiter), and the wait counts from the first try (records_wait_max_us) */
+    store_put_stage_giveup();                          /* (counted: store.writes.stage_fallbacks) */
+    if (!w0) {                                         /* (cannot be: the first trylock failed) */
+      w0 = mono_ns();
+      atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+    }
+    pthread_mutex_lock(&g_rec_mu);
+    atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
+    rec_took(site, w0);
     return;
   }
-  g_rec_t0 = mono_ns();
+  store_put_stage_giveup();                            /* (a nested thread has no stage: nothing counted) */
+  rec_lock_at(site);
 }
 static void rec_unlock(void) {
   if (--t_rec_depth != 0) return;
   const uint64_t h = (uint64_t)(mono_ns() - g_rec_t0) / 1000u;
   atomic_fetch_add_explicit(&g_rec_holds, 1, memory_order_relaxed);
   if (h >= 1000) atomic_fetch_add_explicit(&g_rec_slow, 1, memory_order_relaxed);
-  rec_max(&g_rec_hold_max_us, h);
+  if (rec_max(&g_rec_hold_max_us, h)) atomic_store_explicit(&g_rec_max_site, g_rec_site, memory_order_relaxed);   /* (still under the mutex: a hold and its site go together) */
   atomic_fetch_add_explicit(&g_rec_fine[store_fine_bucket_us(h)], 1, memory_order_relaxed);
   pthread_mutex_unlock(&g_rec_mu);
   store_t *st = t_df_st;
@@ -358,6 +433,32 @@ static void rec_unlock(void) {
     (void)store_defer(st, false);
   }
 }
+
+#ifdef KARIDNS_UNIT_TEST
+static pthread_t g_test_hold_th;
+static _Atomic bool g_test_hold_has, g_test_hold_in;
+static _Atomic bool g_test_hold_release;
+static void *test_hold_main(void *arg) {
+  dns_thread_name("kd-testhold");
+  (void)arg;
+  rec_lock();
+  atomic_store(&g_test_hold_in, true);
+  for (int i = 0; i < 30000 && !atomic_load(&g_test_hold_release); i++) usleep(1000);      /* (the test releases it; 30 s at most) */
+  rec_unlock();
+  return NULL;
+}
+void db_store_test_rec_hold_start(void) {
+  atomic_store(&g_test_hold_release, false);
+  atomic_store(&g_test_hold_in, false);
+  if (pthread_create(&g_test_hold_th, NULL, test_hold_main, NULL) != 0) return;
+  atomic_store(&g_test_hold_has, true);
+  while (!atomic_load(&g_test_hold_in)) usleep(1000);
+}
+void db_store_test_rec_hold_release_join(void) {
+  atomic_store(&g_test_hold_release, true);
+  if (atomic_exchange(&g_test_hold_has, false)) pthread_join(g_test_hold_th, NULL);
+}
+#endif
 
 /* 0.7 signer-wait, since the start (store.recon.signer.*): versions held for karidns-signer while a signed one keeps serving, of those the ones that only the version in memory keeps (the record has no
  * image), and versions served although the signer has not signed them (STORE_F_SIGNER_UNSIGNED: no signed version was here) */
@@ -451,6 +552,8 @@ void db_store_counters(db_store_counters_t *o) {
   o->wa_adopted = atomic_load(&G.wa_adopted);
   o->wa_lost = atomic_load(&G.wa_lost);
   o->wa_ns = atomic_load(&G.wa_ns);
+  o->wa_max_ns = atomic_load(&G.wa_max_ns);
+  o->wa_slow = atomic_load(&G.wa_slow);
   o->hot_state = atomic_load(&G.hot_state);
   o->hot_listed = atomic_load(&G.hot_listed);
   o->hot_attached = atomic_load(&G.hot_attached);
@@ -925,6 +1028,7 @@ static struct {
   size_t floor_cap;                  /* 0.7 M4: the smallest the table is made (att_presize()) */
   uint64_t tabgen;                   /* counts the tables that were put in */
   bool prep, prep_bad;               /* a bigger table is being made outside the lock (att_prep_thread()); the log of the writers could not be kept */
+  bool plog_on;                      /* the writers log what they do: set by the thread when it is in its read section (an element logged before it could be freed under it) */
   bool stopping;                     /* the store is stopping: no growth is started */
   uint64_t pgen;                     /* tabgen when it was started */
   att_plog_t *plog;                  /* what the writers did meanwhile */
@@ -1079,9 +1183,10 @@ static size_t att_cap_for(size_t live) {
 }
 
 /* what the writers do to the table while a bigger one is being made (att_prep_thread()), in the order they did it: the new table is brought up to date with this before it is put in.  A log of more than
- * ATT_PLOG_MAX (the thread has not got its read section: all 126 are taken), or one that cannot grow, drops the prepared table: the growth is made inside the lock, as it was. */
+ * ATT_PLOG_MAX (a very long copy), or one that cannot grow, drops the prepared table: the growth is made inside the lock, as it was.  The log starts only when the thread is in its read section (AT.plog_on):
+ * an element that was logged before, then taken out and freed after a grace period that did not wait for the thread (it had no section yet), would be read by the replay of the log (a use after free). */
 static void att_plog_locked(zdir_elem_t *el, uint32_t zid, bool put) {
-  if (!AT.prep || AT.prep_bad) return;
+  if (!AT.plog_on || AT.prep_bad) return;
   const bool inject = atomic_load_explicit(&db_store_test_plog_fail, memory_order_relaxed) > 0;            /* (tests: the log cannot grow) */
   if (inject) atomic_fetch_sub_explicit(&db_store_test_plog_fail, 1, memory_order_relaxed);
   if (inject || AT.plog_n == AT.plog_cap) {
@@ -1104,12 +1209,15 @@ static void att_plog_locked(zdir_elem_t *el, uint32_t zid, bool put) {
 /* 0.7 M4: a table that grows with the zones was rehashed at every doubling inside the registry's lock: 500,000 zones took 50 to 100 ms in which every attach, and every query that waited for one, stood still.
  * The growth is now prepared outside the lock.  When the table is three eighths full (it is made again at one half) a thread is started; it makes the table of the next size (or of the same size, without the
  * tombstones that a steady attach and eviction leave) from the one that readers and writers use, in a read section (the elements and the table it reads are not freed meanwhile), and the writers go on and write what
- * they do to the old table in a log.  The elements are read with no lock while the registry may be re-keying one: an element is taken over only when the old table finds it under the id that was read (an element that
+ * they do to the old table in a log, from the time the thread is in that section (att_plog_locked()).  The elements are read with no lock while the registry may be re-keying one: an element is taken over only when the old table finds it under the id that was read (an element that
  * is taken out and put back under another id is in the log, and a hidden one only taken out).  At the end the thread takes the lock, does the logged puts and removals on the new table (a few thousand), under the ids
  * they were logged with, and puts it in: a swap of a pointer inside the lock, as the readers' side was and stays (they take no lock, and a reader that has the old table finishes on it).  A table that was made again
  * meanwhile (a growth inside the lock, a shrink), a log that could not be kept, or a store that is stopping makes the prepared one useless: it is dropped. */
 static void *att_prep_thread(void *arg) {
+  dns_thread_name("kd-attprep");
   (void)arg;
+  void (*pre)(int) = atomic_load_explicit(&db_store_test_prep_hook, memory_order_acquire);
+  if (pre) pre(1);                                                /* (tests: the thread has not entered its read section yet) */
   rcu_aux_read_lock();
   pthread_mutex_lock(&AT.lock);
   att_tab_t *old = atomic_load_explicit(&AT.tab, memory_order_relaxed);
@@ -1118,6 +1226,8 @@ static void *att_prep_thread(void *arg) {
   if (old && AT.tabgen == gen && !AT.prep_bad && !AT.stopping) {
     want = att_cap_for(AT.live);
     if (want < old->cap) want = old->cap;
+    AT.plog_on = true;                                            /* (an element logged from here on was taken out after this read section began: it is not freed before the section ends) */
+    AT.plog_n = 0;
   }
   pthread_mutex_unlock(&AT.lock);
   att_tab_t *nt = want ? att_tab_new(want) : NULL;
@@ -1148,6 +1258,7 @@ static void *att_prep_thread(void *arg) {
   free(nt);
   free(spare);
   AT.prep = false;
+  AT.plog_on = false;
   AT.plog_n = 0;
   pthread_mutex_unlock(&AT.lock);
   rcu_aux_read_unlock();
@@ -1163,6 +1274,7 @@ static void att_prep_start_locked(void) {
   AT.prep = true;
   AT.prep_bad = false;
   AT.pgen = AT.tabgen;
+  AT.plog_on = false;                                             /* (the thread starts the log once it is in its read section) */
   AT.plog_n = 0;
   if (pthread_create(&th, &at, att_prep_thread, NULL) != 0) AT.prep = false;       /* (no thread: the growth is made inside the lock when the table is half full) */
   pthread_attr_destroy(&at);
@@ -1558,17 +1670,23 @@ static uint16_t image_store_flags(const zone_image_t *img) {
   return flags;
 }
 
-/* An image goes to the store (0.7 M3: the loader built it, the stream thread validated it; there is no entry for a zone that a bulk fetch brings).  *zid: the zone's id.
- * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records). */
-static int dir_put_img_locked(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid_out) {
-  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+/* The record a put of img makes (the name, the view, the meta with the stamp of the record that is there) and whether the store has this version already.  The same for the put itself and for the stage
+ * of its image before the records lock (db_store_commit_stage_img()).  0, or a negative errno; -ENOTSUP: not a zone the store can hold. */
+typedef struct {
   char name[DBS_NAME_MAX];
   size_t nlen;
-  if (!st) return -ENODEV;
-  if (t_put_refuse) return -ECANCELED;                     /* (the commit was refused: the body is not for the record's stamp any more, db_store_commit_begin()) */
-  if (!store_name(zone, name, sizeof(name), &nlen)) return -ENOTSUP;
+  int vid;
+  store_meta_t m;
+  bool same;
+  uint16_t cflags;
+  uint32_t zid;
+} dir_put_t;
+static int dir_put_prepare(store_t *st, const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, bool create, dir_put_t *pp) {
+  char *const name = pp->name;
+  size_t nlen;
+  if (!store_name(zone, name, sizeof(pp->name), &nlen)) return -ENOTSUP;
   if (img->n_rrs == 0) return -ENOTSUP;
-  int vid = view_ensure(st, view);
+  const int vid = create ? view_ensure(st, view) : store_view_id(st, view);      /* (the stage before the lock makes no view: that is a write of the store, made inside the lock by the put) */
   if (vid < 0) return vid;
   const uint16_t flags = image_store_flags(img);
   store_meta_t m;
@@ -1598,6 +1716,32 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
     cflags = cur.flags;
   }
   store_read_unlock();
+  pp->nlen = nlen;
+  pp->vid = vid;
+  memcpy(&pp->m, &m, sizeof(m));                          /* (a copy of the bytes, the padding too: store_put_ex() compares the meta of a stage with the one of the put by memcmp()) */
+  pp->same = same;
+  pp->cflags = cflags;
+  pp->zid = zid;
+  return 0;
+}
+
+/* An image goes to the store (0.7 M3: the loader built it, the stream thread validated it; there is no entry for a zone that a bulk fetch brings).  *zid: the zone's id.
+ * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records). */
+static int dir_put_img_locked(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid_out) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return -ENODEV;
+  if (t_put_refuse) return -ECANCELED;                     /* (the commit was refused: the body is not for the record's stamp any more, db_store_commit_begin()) */
+  dir_put_t pp;
+  const int pr = dir_put_prepare(st, view, zone, img, source_id, serial, digest, settings, true, &pp);
+  if (pr != 0) return pr;
+  const char *const name = pp.name;
+  const size_t nlen = pp.nlen;
+  const int vid = pp.vid;
+  store_meta_t m;
+  memcpy(&m, &pp.m, sizeof(m));
+  const bool same = pp.same;
+  const uint16_t cflags = pp.cflags;
+  uint32_t zid = pp.zid;
   if (same) {
     atomic_fetch_add(&G.wt_skipped, 1);
     if (cflags & (STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD)) (void)store_set_flags(st, zid, 0, STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD);       /* (the body that was asked for is this version) */
@@ -1630,6 +1774,44 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   return r;
 }
 
+
+/* 0.7 (CI flake row 53): the image of a commit is written to the store BEFORE the records lock is taken (store_put_stage(), dns_store.c).  Inside the lock that write waited on UFS, under parallel I/O,
+ * for the vnode lock of the segment or for a buffer, 25 to 125 ms at a time here and 647 ms in the CI failure (every slow hold of the lock was it), and every other thread that waits for the lock waited
+ * behind it (in store mode the ingest thread commits its own bodies too, so the gain is for the other waiters: the reconcile thread, the lookups' answers, the other builders).  The builder calls one of
+ * these before db_store_commit_begin(); the put that follows inside the step finds the record written (the same meta, name and image: otherwise it writes it itself, as before), and
+ * db_store_commit_end() gives the stage up when no put followed (a refused commit, a zone that is in memory, a version the store has).  The window is the write and the wait for the lock (at most
+ * REC_STAGE_WAIT_MS), during which the thread holds ap_mu (the other writers of images wait) and an io_hold.  No stage inside a records lock or with one pending, and none for a view the store does not
+ * have yet (the put makes it inside the lock). */
+static void commit_stage_img(store_t *st, const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings) {
+  dir_put_t pp;
+  if (dir_put_prepare(st, view, zone, img, source_id, serial, digest, settings, false, &pp) != 0 || pp.same) return;
+  (void)store_put_stage(st, (uint16_t)pp.vid, pp.name, pp.nlen, &pp.m, img, img->total_size);
+}
+
+/* a body that goes to the store as it is (the call of dbreg_commit_store_only()) */
+void db_store_commit_stage_img(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !img || t_rec_depth != 0 || store_put_staged()) return;
+  commit_stage_img(st, view, zone, img, source_id, serial, digest, dir_settings_id(shared));
+}
+
+/* the version of the entry (the call of dir_put_locked(): the version is pinned while its image is read) */
+void db_store_commit_stage_entry(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32]) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !entry || t_rec_depth != 0 || store_put_staged()) return;
+  zone_version_t *v = NULL;
+  bool pinned = false;
+  rcu_aux_read_lock();
+  v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
+  if (v && v->image && v->image->n_rrs > 0 && atomic_load_explicit(&entry->serial, memory_order_relaxed) == serial) {
+    atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+    pinned = true;
+  }
+  rcu_aux_read_unlock();
+  if (!pinned) return;
+  commit_stage_img(st, view, zone, v->image, source_id, serial, digest, db_store_settings_id_of(entry));
+  atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+}
 
 /* The version of the entry goes to the store (the install of the loader's zone has made the entry and published its version; the registry commit follows).  *zid: the zone's id.
  * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records, another serial by now). */
@@ -1808,6 +1990,8 @@ static bool extra_status_cb(store_extra_t *x) {
   x->wa_adopted = atomic_load(&G.wa_adopted);
   x->wa_lost = atomic_load(&G.wa_lost);
   x->wa_ns = atomic_load(&G.wa_ns);
+  x->wa_max_ns = atomic_load(&G.wa_max_ns);
+  x->wa_slow = atomic_load(&G.wa_slow);
   x->build_n = atomic_load(&G.build_n);
   x->build_ns = atomic_load(&G.build_ns);
   x->hot_state = atomic_load(&G.hot_state);
@@ -1820,6 +2004,8 @@ static bool extra_status_cb(store_extra_t *x) {
   park_attach_counts(&x->att_shed, &x->att_newest, &x->att_queued);
   park_fg_counts(&x->att_fg_waiting, &x->att_bg_requests, &x->att_fg_drift);
   store_nofault_counts(&x->cold_mincore, &x->cold_cached, &x->cold_pages);
+  store_mincore_times(&x->cold_mc_max_us, &x->cold_mc_slow1, &x->cold_mc_slow100);
+  store_residency_counts(&x->res);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;
@@ -1860,6 +2046,15 @@ static const dbdir_ops_t g_ops = {
   .worker_attach = worker_attach,
 };
 
+/* tests that set an absolute memory-limit and count the zones it takes out of memory (test_db_store.c S5, CI flake "s5 copy"): the zones get the limit less the bytes of the store's tables
+ * (tables_charge()), which grow with the writes of the test and fall at a checkpoint, so under load the effective limit fell to a tenth of the one set (cache_lim_eff()) and the round took out nearly
+ * every zone, the hot one with them.  While this is set the ticker charges nothing and the zones get the limit as set. */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic bool db_store_test_no_tables_charge;
+#define TABLES_CHARGE_ON() (!atomic_load_explicit(&db_store_test_no_tables_charge, memory_order_relaxed))
+#else
+#define TABLES_CHARGE_ON() true
+#endif
 /* 0.7: the store's tables are private memory (store.tables.private_bytes), counted in memory-limit (dbreg_cache_set_fixed()); a WARNING (once an hour at most) when they take half of the
  * limit or more: the zones get what is left, at least a tenth of the limit */
 static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned_ms) {
@@ -1922,6 +2117,7 @@ static void bulk_end_check(store_t *st) {
 
 /* the time of the store: group commit and checkpoint, once a second */
 static void *ticker_thread(void *arg) {
+  dns_thread_name("kd-ticker");
   (void)arg;
   rcu_aux_thread_pin();
   _Atomic int64_t warned_ms = 0;
@@ -1940,7 +2136,7 @@ static void *ticker_thread(void *arg) {
       bulk_end_check(st);
       store_stats_t ss;
       store_stats(st, &ss);
-      tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
+      if (TABLES_CHARGE_ON()) tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
       pthread_mutex_lock(&G.wlock);
     }
   }
@@ -2086,6 +2282,7 @@ void db_store_ma_inputs(ma_in_t *in) {
   store_stats_t ss;
   store_stats(st, &ss);
   in->store_mode = ss.mode == STORE_MODE_COPY ? MA_STORE_COPY : MA_STORE_MAP;
+  in->tables_private_max = ss.table_private_max;              /* (0.7.x: memory-limit counts the private table pages up to this bound) */
   /* (0.7, secondary store 2.2: the secondaries' copies in the reserved view are no zones of the database: a restored copy is a heap version, counted where the secondary's version is) */
   const int xv = xfr_store_vid();
   in->stored_zones = ss.zones_stored;
@@ -2093,6 +2290,14 @@ void db_store_ma_inputs(ma_in_t *in) {
   in->stored_image_bytes = 0;
   for (uint32_t i = 0; i < ss.nviews && i < STORE_MAX_VIEWS; i++)
     if ((int)i != xv) in->stored_image_bytes += ss.views[i].image_bytes;
+}
+
+bool db_store_scrub_running(void) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return false;
+  store_stats_t ss;
+  store_stats(st, &ss);
+  return ss.scrub_running;
 }
 
 /* 0.7 fix 8: is the list of the zones of a database view still being made (a first fill whose first pass has not ended)?  A query for a zone that the pass has not listed yet is refused as for any name
@@ -2401,7 +2606,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
 /* A query for a zone of the store that is not in memory used to wait for a store thread: the worker parks it, asks through a ring, the thread reads the image, makes the entry, takes the registry's lock
  * and wakes the worker, which looks the query up again (8 to 16 ms at 200,000 first touches a second, the rings full).  Now a worker that finds the zone's image in the page cache does the whole of it
  * itself, in the read section it is in, and answers at once:
- *   - MAP mode and mincore() say the pages of the record are resident (store_image_resident()); COPY mode (ZFS: pread blocks) and an image that is not resident are the store threads', as before;
+ *   - MAP mode and the segment's residency bitmap say the pages of the record are resident (store_image_resident(): no system call on the worker, flake 103 and fix B); COPY mode (ZFS: pread blocks) and an image that is not resident are the store threads', as before;
  *   - the zone's claim (park_att_claim(), the one that keeps the workers from asking twice) is taken: a worker that does not get it joins the claim of the other and parks, as before;
  *   - the image is read and validated and the entry made (attach_build(), what a store thread does: the checksum, zone_image_validate()); a zone whose name server targets are stored zones that are not in
  *     memory is left to the store threads (they attach those first, for the glue of the first answer), and so is anything above the hard line of memory-limit (they make room);
@@ -2410,7 +2615,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
  *     comes before the registration (a new version, a delete) does not see the zone: the registration finds the record changed or the zone in memory, and drops the staged element; the queries that were
  *     answered meanwhile were answered by the version the record had (as a query in a read section that a writer passes).
  * What this does that "a worker never sleeps and never allocates" does not allow, and why it is kept: it allocates (the entry, the version, the staged element: a few hundred bytes from the allocator's thread
- * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between mincore() and the first touch (the cache is under pressure):
+ * cache, no system call) and takes the entry pool's lock (a few instructions).  The residual risk is that a page can leave the page cache between its last look (the residency thread's look at its chunk: at most 2 s before, store_image_resident()) and the first touch (the cache is under pressure):
  * the worker then reads that page from the disk, once, as it does when a lookup touches a page of the tables (the name index, the zone table) that was evicted.  That risk is the one MAP mode has on
  * every lookup, bounded by what is touched here (a record of about a kilobyte, one or two pages), and it is the reason COPY mode does not do this at all (docs/karidns.md, "The zone store"). */
 static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx) {
@@ -2469,6 +2674,9 @@ static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx
   const uint64_t ns = (uint64_t)(mono_ns() - t0);
   atomic_fetch_add_explicit(&G.wa_ok, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&G.wa_ns, ns, memory_order_relaxed);
+  if (ns >= 1000000u) atomic_fetch_add_explicit(&G.wa_slow, 1, memory_order_relaxed);
+  uint64_t mx = atomic_load_explicit(&G.wa_max_ns, memory_order_relaxed);
+  while (ns > mx && !atomic_compare_exchange_weak_explicit(&G.wa_max_ns, &mx, ns, memory_order_relaxed, memory_order_relaxed)) {}
   store_status_note_attach(ns, STORE_ATT_OK);
   const uint32_t others = ws == PARK_ATT_ALL ? 0 : (widx < 15 ? ws & ~(1u << widx) : ws);
   if (others) {
@@ -2742,6 +2950,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
   size_t n = 0;
   while (park_attach_next(&q)) {
     any = true;
+    (void)store_reader_record(true);                           /* (flake 103: the pages this request reads are noted in the residency bitmaps, the workers' look at them) */
     if (q.adopt || q.by_name || q.cold) {                      /* (another kind of job, and a slow one: what is made waits for it no longer) */
       if (n) {
         (void)attach_batch_run(jobs, n, ri);
@@ -2762,6 +2971,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
     atomic_fetch_add_explicit(&G.att_served, 1, memory_order_relaxed);     /* (the request is in hand: its image is read, which is where a store thread waits when the cache is cold) */
   }
   if (n) (void)attach_batch_run(jobs, n, ri);
+  (void)store_reader_record(false);
   return any;
 }
 
@@ -2972,6 +3182,7 @@ void db_store_hot_start(void) {
       atomic_fetch_sub(&G.hot_live, 1);
       break;
     }
+    dns_thread_set_namef(G.hthr[started], "kd-hot", (unsigned)started);
     started++;
   }
   atomic_store(&G.hot_nthr, (uint32_t)started);
@@ -3430,6 +3641,7 @@ void db_recon_status(db_recon_status_t *out) {
   out->rec_holds_slow = atomic_load_explicit(&g_rec_slow, memory_order_relaxed);
   out->rec_hold_max_us = atomic_load_explicit(&g_rec_hold_max_us, memory_order_relaxed);
   out->rec_wait_max_us = atomic_load_explicit(&g_rec_wait_max_us, memory_order_relaxed);
+  out->rec_hold_max_site = atomic_load_explicit(&g_rec_max_site, memory_order_relaxed);
   for (unsigned k = 0; k < STORE_FINE_BUCKETS; k++) out->rec_hold_fine[k] = atomic_load_explicit(&g_rec_fine[k], memory_order_relaxed);
   out->settle_errors = atomic_load_explicit(&g_settle_errors, memory_order_relaxed);
   out->batch_store_errors = atomic_load_explicit(&g_batch_store_errors, memory_order_relaxed);
@@ -4405,7 +4617,8 @@ int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *
 #ifdef KARIDNS_UNIT_TEST
   if (db_store_test_commit_hook) db_store_test_commit_hook(0, zone);      /* (before the step: another writer may come in) */
 #endif
-  rec_lock();
+  if (store_put_staged()) rec_lock_staged(__func__);        /* (a staged image: the lock is tried, never waited for, with the writers' lock held) */
+  else rec_lock();
   int rc = DBC_OK;
   if (expect) {
     db_stamp_t cur;
@@ -4421,8 +4634,12 @@ int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *
 
 void db_store_commit_end(void) {
   t_put_refuse = false;
+  store_put_unstage();                                       /* (no put followed: the stage is given up) */
   rec_unlock();
 }
+
+/* tests: this thread is inside the records lock (the hook of the write of a staged image checks that it is not) */
+bool db_store_rec_held(void) { return t_rec_depth != 0; }
 
 bool db_store_signer_keeps(const char *view, const char *zone) {
   dbdir_rec_t r;
@@ -4506,6 +4723,9 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     if (cp && *cp) atomic_store_explicit(&store_test_cold_pct, (uint32_t)strtoul(cp, NULL, 10), memory_order_relaxed);
     const char *cw = getenv("KARIDNS_TEST_COLD_WALK_US");      /* (... and walks that take this long: a ceiling of the walks that a short test can pass) */
     if (cw && *cw) g_test_cold_walk_us = (uint32_t)strtoul(cw, NULL, 10);
+    const char *ms = getenv("KARIDNS_TEST_MINCORE_STALL_MS"), *me = getenv("KARIDNS_TEST_MINCORE_STALL_EVERY_MS");   /* (... and mincore calls held as by a busy pmap mutex: flake 103) */
+    if (me && *me) atomic_store_explicit(&store_test_mincore_stall_every_ms, (uint32_t)strtoul(me, NULL, 10), memory_order_relaxed);
+    if (ms && *ms) atomic_store_explicit(&store_test_mincore_stall_ms, (uint32_t)strtoul(ms, NULL, 10), memory_order_relaxed);
     const char *ba = getenv("KARIDNS_TEST_BG_ATTACH_US");      /* (... and background attaches that take this long: their requests stay pending, plan A C8) */
     if (ba && *ba) g_test_bg_attach_us = (uint32_t)strtoul(ba, NULL, 10);
   }
@@ -4697,6 +4917,7 @@ bool db_store_start(const server_config_t *cfg) {
   att_prep_stop(false);
   for (int i = 0; i < n; i++) {
     if (pthread_create(&G.athr[G.nathr], NULL, attach_thread, NULL) != 0) break;
+    dns_thread_set_namef(G.athr[G.nathr], "kd-attach", (unsigned)G.nathr);
     G.nathr++;
   }
   if (G.nathr == 0) {

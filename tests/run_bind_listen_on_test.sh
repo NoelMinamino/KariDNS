@@ -19,7 +19,7 @@ KARIDNS="${KARIDNS:-$ROOT/karidns}"
 KARICTL="${KARICTL:-$ROOT/karictl}"
 KARICHECK="${KARICHECK:-$ROOT/karicheck}"
 DAG="${DAG:-$ROOT/dag}"
-[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$KARICHECK" ] && [ -x "$DAG" ] || make -C "$ROOT" karidns karictl karicheck dag >/dev/null || exit 1
+[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$KARICHECK" ] && [ -x "$DAG" ] || kari_make -C "$ROOT" karidns karictl karicheck dag >/dev/null || exit 1
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-listen.XXXXXX")"
 chmod 755 "$W" # readable after the privilege drop when run as root

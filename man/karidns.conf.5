@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -384,7 +384,13 @@ receiver's \fBSO_RCVBUF\fR does not limit it), so this is the size of the queue
 of the replies of each worker to its router (and of the queries of a router to a
 worker). A worker whose queue is full waits for its router (pauses of 1 ms) for
 at most 50 ms per batch before it drops (0.7; \fBipc.worker.reply.retried\fR in
-\fBkarictl ipcstats\fR).
+\fBkarictl ipcstats\fR). Because a queue sized in octets can hold seconds of
+replies when the router is short of CPU (a small VM under host CPU steal), a
+worker also measures how long its oldest reply has waited for the router: from
+200 ms on it reads no new query until the router has caught up, and a socket it
+had stopped reading for 500 ms or more is read without an answer when it reads
+again (0.7 reply admission: a query that waits so long would be answered after
+the client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl ipcstats\fR).
 .TP 8
 \fBtcp\-mss <n>;\fR
 \fIDefault:\fR not set (OS default)
@@ -689,8 +695,9 @@ maximum stale timer of 1 to 3 days for a resolver's stale data. Also in
 \fBview\fR and \fBzone\fR. See "Secondary zones: the copies in the zone store".
 .TP 8
 \fBzone\-store "<dir>" | none;\fR
-\fIDefault:\fR \fB/var/db/karidns/store\fR when \fB/var/db/karidns\fR exists and
-there is a database block or a secondary zone; else none
+\fIDefault:\fR \fB/var/db/karidns/store\fR when there is a database block or a
+secondary zone (a start as root makes \fB/var/db/karidns\fR, root 0755, when it
+is missing; see \fBdatabase { store }\fR); else none
 .br
 \fIDescription:\fR 0.7, restart only: the zone store without a database block,
 for the copies of the secondary zones (a synonym of \fBdatabase { store }\fR;
@@ -3944,14 +3951,17 @@ they do not wait: one that finds none is dropped, counted as
 \fBrate=unlimited\fR or \fBrate=N/s\fR. Since 0.6.2 a loader thread reads about
 4,400 zones per second (SQLite3, 1M zones of 11 records, 8 vCPU).
 .TP 8
-\fBmemory\-limit <size>;\fR \fBmemory\-limit unlimited;\fR
+\fBmemory\-limit <size>;\fR \fBmemory\-limit unlimited;\fR \fBmemory\-limit auto;\fR \fBmemory\-limit <N>%;\fR
 \fIDefault:\fR with the zone store: half of the RAM above 256 MB, at least
 \fB64M\fR (0.7.x); without the store: none
 .br
 \fIDescription:\fR D1a: how much memory the zones of the database may hold;
 zones that do not fit are read when a query needs them and taken out
 again. \fBunlimited\fR keeps every zone in memory (what an unset
-\fBmemory\-limit\fR did before 0.7.x). See "Memory limit" below, "The default".
+\fBmemory\-limit\fR did before 0.7.x). \fBauto\fR (0.7.x) is the default formula
+written out, \fB<N>%\fR (0.7.x, 1..100) that share of the RAM the server sees;
+both are in force with or without the store. See "Memory limit" below, "The
+default" and "\fBauto\fR and a share of the RAM".
 .TP 8
 \fBloader\-state\-file "<path>";\fR
 \fIDefault:\fR none
@@ -3990,29 +4000,39 @@ asked for come first, the zones of the old list nobody asked for since stay
 behind them up to the size, so a quiet night does not empty the list.
 .TP 8
 \fBstore "<directory>";\fR \fBstore none;\fR
-\fIDefault:\fR \fB/var/db/karidns/store\fR, used when \fB/var/db/karidns\fR
-exists
+\fIDefault:\fR \fB/var/db/karidns/store\fR (a start as root makes
+\fB/var/db/karidns\fR when it is missing)
 .br
 \fIDescription:\fR 0.7, restart-only: the directory of the \fBzone store\fR,
 where every database zone that was installed is kept (see "The zone store"
-below). Without the option the store is on in \fB/var/db/karidns/store\fR \fBif
-\fB/var/db/karidns\fB exists\fR (the server makes the last component, mode 0700,
-owned by the user it runs as); if that parent is missing, or the directory
-cannot be used, the server logs why and runs without a store, as before 0.7. A
-directory that you name must be usable (its parent must exist: only the last
-component is made; owned by root or the user the server runs as; not writable by
-group or others; not locked by another server): otherwise the server \fBrefuses
-to start\fR. \fBstore none;\fR turns the store off. A relative path is taken
-from \fBoptions { directory }\fR. One store belongs to one server (a lock file
-inside it). The packages and \fBmake install\fR make \fB/var/db/karidns\fR
-(root, 0755), so the store is on by default as soon as a \fBdatabase { }\fR
-block is configured; the first start that makes it logs a NOTICE (\fB[Store] the
-zone store was created (first use) in /var/db/karidns/store (the default
-directory): directory mode 0700 ... \fRstore none;\fB in the database block
-turns it off\fR). Disk use: the compact image of every installed zone (about a
-kilobyte for a small zone, about as much as the zones take in memory), 64 bytes
-+ 64 bytes of tables for each zone, the index files (about 24 bytes a zone) and
-a journal of at most 100 MiB (400 MiB while the first fill of a large database
+below). Without the option the store is on in \fB/var/db/karidns/store\fR (the
+server makes the last component, mode 0700, owned by the user it runs as). When
+\fB/var/db/karidns\fR is missing (a binary installed by hand), a start as root
+makes it first, owned by root with mode 0755 as the package does, and logs a
+NOTICE (\fBmade /var/db/karidns (mode 0755) for the default zone store ...\fR);
+only that one level is made (\fB/var/db\fR must exist). If it cannot be made
+(the server was not started as root, or an error), or the directory cannot be
+used, the server logs why at \fBWARNING\fR, with the path and the fix
+(\fBinstall \-d \-o root \-m 0755 /var/db/karidns\fR, \fBstore "<directory>";\fR
+or \fBstore none;\fR), and runs without a store, as before 0.7. Without the
+store and without \fBmemory\-limit\fR every database zone is kept in memory, so
+this matters: 1,000,000 SQLite3 zones need about 2.4 GB of Backend without the
+store and ran at 209 MB with it on a 1 GB host, where the server without the
+store was killed by the kernel (see "Memory limit": the CRIT line). A directory
+that you name must be usable (its parent must exist: only the last component is
+made; owned by root or the user the server runs as; not writable by group or
+others; not locked by another server): otherwise the server \fBrefuses to
+start\fR. \fBstore none;\fR turns the store off. A relative path is taken from
+\fBoptions { directory }\fR. One store belongs to one server (a lock file inside
+it). The packages and \fBmake install\fR make \fB/var/db/karidns\fR (root,
+0755), so the store is on by default as soon as a \fBdatabase { }\fR block is
+configured; the first start that makes it logs a NOTICE (\fB[Store] the zone
+store was created (first use) in /var/db/karidns/store (the default directory):
+directory mode 0700 ... \fRstore none;\fB in the database block turns it
+off\fR). Disk use: the compact image of every installed zone (about a kilobyte
+for a small zone, about as much as the zones take in memory), 64 bytes + 64
+bytes of tables for each zone, the index files (about 24 bytes a zone) and a
+journal of at most 100 MiB (400 MiB while the first fill of a large database
 runs and the file system has 12.5 GiB or more free: \fBstore.journal.boost\fR in
 \fBkarictl.md\fR); \fBkarictl store\fR shows the figures. \fBkaricheck conf\fR
 reports a directory whose parent does not exist, and one that the start would
@@ -4672,38 +4692,38 @@ checks"). \fBkaricheck conf\fR still checks the block without a connection.
 .SS Memory limit (D1a)
 \fBdatabase { memory\-limit <size>; }\fR (\fBK\fR, \fBM\fR, \fBG\fR suffixes, 1M
 to 1024G, or \fBunlimited\fR: no limit, every database zone stays in memory and
-nothing in this section applies; unset = the default below) is a target for what
-the zones of the database hold in memory, not a hard limit: the versions in use,
-the previous versions kept for rollback, \fBand\fR the ones that were replaced
-or taken out but are not freed yet -- except, since 0.7, retired versions that a
-reader or a transfer holds (\fBheld\fR, see below): taking zones out cannot free
-them, so they are not weighed against the limit. Since 0.7 it counts what a zone
-holds while it is in memory: its version (the image and the glue block, each at
-the size the allocator really holds, not the size asked for), the IXFR
-differences, \fBand what the zone's entry costs by itself\fR -- the entry (about
-0.65 KB with the allocator's rounding), the lock it makes (about 0.1 KB on
-FreeBSD) and, for a database zone, its settings block: about 0.85 KB per zone,
-which is about 40% of a zone of eleven records (before 0.7 the limit counted
-only the version and the image, 1.3 KB of the 3.2 KB such a zone needs). The
-entry's share is counted with the zone's first version and goes with it when the
-zone is taken out of memory. It does not count the directory (every zone of the
-database, about 0.45 KB each, listed by \fBkarictl dbstatus\fR), the park tables
-or the loader's process. \fBWith the zone store it also counts the store's
-tables (0.7):\fR the pages of \fBzt\fR, \fBzc\fR, \fBnx\fR, \fBix\fR and
-\fBsx\fR that the server changed and no checkpoint gave back to the page cache
-yet are memory of the process that the kernel cannot drop (see "The tables in
-memory" under the zone store), at most about \fBstore.tables.private_max\fR (a
-32nd of the RAM, 64 MiB to 1 GiB) plus, during the listing pass of a first fill,
-its index delta and, after the pass, the window of the build of the indexes
-(0.7, \fBstore.index.delta.bytes\fR, \fBstore.index.build.bytes\fR: together
-within an eighth of the limit; before, the indexes grew with the names, about
-165 bytes per name at 100 million zones), shown as
-\fBstore.tables.private_bytes\fR by \fBkarictl store\fR; the zones in memory get
-the limit less those bytes, and at least a tenth of the limit. Raise
-\fBmemory\-limit\fR by that much when you move to the store; a WARNING says so
-(at most once an hour) while the tables hold half of the limit or more. A reload
-of \fBkaridns.conf\fR changes it: within 50 ms when a limit is set, within a
-second when there was none.
+nothing in this section applies; \fBauto\fR or \fB<N>%\fR: computed from the
+RAM, see below; unset = the default below) is a target for what the zones of the
+database hold in memory, not a hard limit: the versions in use, the previous
+versions kept for rollback, \fBand\fR the ones that were replaced or taken out
+but are not freed yet -- except, since 0.7, retired versions that a reader or a
+transfer holds (\fBheld\fR, see below): taking zones out cannot free them, so
+they are not weighed against the limit. Since 0.7 it counts what a zone holds
+while it is in memory: its version (the image and the glue block, each at the
+size the allocator really holds, not the size asked for), the IXFR differences,
+\fBand what the zone's entry costs by itself\fR -- the entry (about 0.65 KB with
+the allocator's rounding), the lock it makes (about 0.1 KB on FreeBSD) and, for
+a database zone, its settings block: about 0.85 KB per zone, which is about 40%
+of a zone of eleven records (before 0.7 the limit counted only the version and
+the image, 1.3 KB of the 3.2 KB such a zone needs). The entry's share is counted
+with the zone's first version and goes with it when the zone is taken out of
+memory. It does not count the directory (every zone of the database, about 0.45
+KB each, listed by \fBkarictl dbstatus\fR), the park tables or the loader's
+process. \fBWith the zone store it also counts the store's tables (0.7):\fR the
+pages of \fBzt\fR, \fBzc\fR, \fBnx\fR, \fBix\fR and \fBsx\fR that the server
+changed and no checkpoint gave back to the page cache yet are memory of the
+process that the kernel cannot drop (see "The tables in memory" under the zone
+store), at most about \fBstore.tables.private_max\fR (a 32nd of the RAM, 64 MiB
+to 1 GiB) plus, during the listing pass of a first fill, its index delta and,
+after the pass, the window of the build of the indexes (0.7,
+\fBstore.index.delta.bytes\fR, \fBstore.index.build.bytes\fR: together within an
+eighth of the limit; before, the indexes grew with the names, about 165 bytes
+per name at 100 million zones), shown as \fBstore.tables.private_bytes\fR by
+\fBkarictl store\fR; the zones in memory get the limit less those bytes, and at
+least a tenth of the limit. Raise \fBmemory\-limit\fR by that much when you move
+to the store; a WARNING says so (at most once an hour) while the tables hold
+half of the limit or more. A reload of \fBkaridns.conf\fR changes it: within 50
+ms when a limit is set, within a second when there was none.
 .IP \(bu 2
 \fBThe default (0.7.x).\fR A database block whose zones go to the zone store
 (\fBstore\fR, the default of a production server) and that does not write
@@ -4715,37 +4735,87 @@ when the server starts, before the sandbox; 512 MB of RAM: \fB128M\fR; 1 GB:
 kernel, the routers, the loader, the zones of \fBkaridns.conf\fR and the rest of
 a small host; the half leaves room for the overshoot of the limit (up to about
 1.5 times with batches, see "The limit is a target") and for the page cache or
-the ARC that the store reads its images from. The start says it at NOTICE:
-\fBmemory\-limit is not set: 362M is used (the default: half of the 980 MB of
-RAM above 256 MB, at least 64M); set memory\-limit to change it, or
-memory\-limit unlimited; to keep every database zone in memory\fR; the sizing
-lines name it \fBmemory\-limit 362M (the default from 980 MB of RAM)\fR, the
-\fBmemory:\fR line of \fBkarictl dbstatus\fR says \fBmemory\-limit=362M
-(default)\fR, its \fBcache:\fR line ends with \fBlimit_default=1\fR, and
-\fBkaricheck db\fR says the same from the RAM of the host it runs on (it assumes
-the server runs there). A reload that removes \fBmemory\-limit\fR goes back to
-the default. \fBWhy:\fR without a limit every zone that a query attaches stays
-in memory, so a database larger than the host is a server the kernel kills: on a
-16 GB host with 10 million zones of 100 records (104 GB of zone data, which the
-sizing line said) the Backend grew from 2 to 14.7 GB in 70 seconds of queries,
-where \fBmemory\-limit 8G\fR served the same traffic with the Backend at 10.3 GB
-(planning, 1B run). \fBWhat it costs when every zone fits:\fR nothing
-measurable: on a 1 vCPU / 1 GB virtual machine (UFS, 1,000 database zones and
-100 zone files) the processes held 76.9 MB with the default and 76.5 MB without
-a limit after every zone was asked for, the start took 87 and 88 ms, and the
-same zones were in memory before and after the queries. \fBWithout the store\fR
-(\fBstore none\fR, \fBzone\-store none\fR, or the default directory whose parent
-does not exist) an unset \fBmemory\-limit\fR stays no limit, as before: there a
-limit makes the loader send every zone the Backend does not have as a summary,
-so the start reads no zone until a query asks for it (measured: 1,000 zones out
-of memory after the start, each first query parked). In a jail or a host whose
-memory is limited below its RAM (\fBrctl\fR, a container), \fBhw.physmem\fR is
-the host's: write \fBmemory\-limit\fR there. \fBUpgrade (behaviour change):\fR a
-configuration with the store and without \fBmemory\-limit\fR that held more
-database zones in memory than the default now has the coldest ones taken out
-(and read again from the store when they are asked for); \fBmemory\-limit
-unlimited;\fR keeps the behaviour of 0.6.x and of the 0.7 builds before it
-(every zone stays in memory).
+the ARC that the store reads its images from (how much page cache a store needs,
+and the warning when the RAM cannot hold it: "The RAM for the store's pages"
+under the zone store; no \fBmemory\-limit\fR makes a store fit that the RAM
+cannot hold). The start says it at NOTICE: \fBmemory\-limit is not set: 362M is
+used (the default: half of the 980 MB of RAM above 256 MB, at least 64M); set
+memory\-limit to change it, or memory\-limit unlimited; to keep every database
+zone in memory\fR; the sizing lines name it \fBmemory\-limit 362M (the default
+from 980 MB of RAM)\fR, the \fBmemory:\fR line of \fBkarictl dbstatus\fR says
+\fBmemory\-limit=362M (default)\fR, its \fBcache:\fR line ends with
+\fBlimit_default=1\fR, and \fBkaricheck db\fR says the same from the RAM of the
+host it runs on (it assumes the server runs there). A reload that removes
+\fBmemory\-limit\fR goes back to the default. \fBWhy:\fR without a limit every
+zone that a query attaches stays in memory, so a database larger than the host
+is a server the kernel kills: on a 16 GB host with 10 million zones of 100
+records (104 GB of zone data, which the sizing line said) the Backend grew from
+2 to 14.7 GB in 70 seconds of queries, where \fBmemory\-limit 8G\fR served the
+same traffic with the Backend at 10.3 GB (planning, 1B run). \fBWhat it costs
+when every zone fits:\fR nothing measurable: on a 1 vCPU / 1 GB virtual machine
+(UFS, 1,000 database zones and 100 zone files) the processes held 76.9 MB with
+the default and 76.5 MB without a limit after every zone was asked for, the
+start took 87 and 88 ms, and the same zones were in memory before and after the
+queries. \fBWithout the store\fR (\fBstore none\fR, \fBzone\-store none\fR, or
+the default directory that could not be made or used: a WARNING at the start
+says so) an unset \fBmemory\-limit\fR stays no limit, as before: there a limit
+makes the loader send every zone the Backend does not have as a summary, so the
+start reads no zone until a query asks for it (measured: 1,000 zones out of
+memory after the start, each first query parked). Then every database zone is
+kept in memory, and a database larger than the host is a Backend the kernel
+kills (the Manager then stops the server: by design, a Backend that dies takes
+the server down). \fBThe CRIT line (0.7.x):\fR without the store and without
+\fBmemory\-limit\fR the server compares its own estimate with the RAM
+(\fBhw.physmem\fR) and logs at CRIT, naming the fix (\fBstore "<directory>";\fR
+in the database block, or \fBmemory\-limit\fR), when the Backend would need
+more: after the load, from every zone (\fBwithout the zone store and without
+memory\-limit every database zone is kept in memory: 1000000 zone(s) need a
+Backend of about 2.4 GB (zone data 2.1 GB), more than the 980 MB of RAM; ...\fR,
+the estimate of \fBkarictl dbstatus\fR's \fBmemory:\fR line), and while the
+first load runs, once, from the zones read so far, as soon as they need more
+than three quarters of the RAM (checked every second) (\fB... the load has
+320000 zone(s) in memory so far and the Backend about 810 MB ... of the 980 MB
+of RAM, and it goes on; ...\fR), so that the reason is in the log before the
+kernel kills the Backend. It is a log line only: the start goes on. \fBThe
+run-time warning\fR \fBmemory\-limit ... is too small for the traffic: in the
+last 10 s N queries (N/s) had to wait for a zone that was not in memory ...\fR
+(WARNING, at most once a minute) says how those zones came: with the store
+\fBand N zones (N/s) were attached from the store\fR, preceded by \fBand N zones
+(N/s) were read from the database\fR only when the loader was asked for any;
+without the store the reads of the database (0.7.x; before, with the store it
+said \fB0 zones were read from the database\fR while the zones were being
+attached). In a jail or a host whose memory is limited below its RAM
+(\fBrctl\fR, a container), \fBhw.physmem\fR is the host's: write
+\fBmemory\-limit\fR there. \fBUpgrade (behaviour change):\fR a configuration
+with the store and without \fBmemory\-limit\fR that held more database zones in
+memory than the default now has the coldest ones taken out (and read again from
+the store when they are asked for); \fBmemory\-limit unlimited;\fR keeps the
+behaviour of 0.6.x and of the 0.7 builds before it (every zone stays in memory).
+.IP \(bu 2
+\fB\fBauto\fB and a share of the RAM (0.7.x).\fR \fBmemory\-limit auto;\fR
+writes the default out: the same formula (half of the RAM above 256 MB, at least
+\fB64M\fR), but, being written, it is in force \fBwith or without the zone
+store\fR (without the store an unset \fBmemory\-limit\fR is still no limit, and
+a limit makes the start read no zone until a query asks for it, see
+above). \fBmemory\-limit <N>%;\fR (an integer from 1 to 100, no space before
+\fB%\fR) is N percent of the RAM the server sees (\fBhw.physmem\fR, read at the
+start, before the sandbox; 1 GB when it cannot be read), rounded down to a MiB,
+at most \fB1024G\fR, and also with or without the store. A share that comes to
+less than \fB64M\fR, the least the default uses, is raised to \fB64M\fR and the
+start says so at WARNING (\fBmemory\-limit 5%: 5% of the 980 MB of RAM is 49M,
+below the minimum of 64M: 64M is used\fR); \fBkaricheck conf\fR warns about it
+from the RAM of the host it runs on (\fBconf.database.memory\-pct\fR). Otherwise
+the start says the value at NOTICE: \fBmemory\-limit auto: 362M is used (half of
+the 980 MB of RAM above 256 MB, at least 64M)\fR, \fBmemory\-limit 25%: 245M is
+used (25% of the 980 MB of RAM)\fR. The sizing lines name the form
+(\fBmemory\-limit 245M (25% of 980 MB of RAM)\fR, \fBmemory\-limit 362M (auto
+from 980 MB of RAM)\fR), the \fBmemory:\fR line of \fBkarictl dbstatus\fR says
+\fBmemory\-limit=245M (25%)\fR or \fB(auto)\fR, and \fBkarictl store\fR has the
+value in \fBstore.memory.limit_bytes\fR. A reload (\fBkarictl reconfig\fR)
+computes it again from the RAM read at the start. When the RAM is known, the
+advice gives its recommendation as a share too (\fBrecommended 2688M or 66%\fR),
+when that fits in the RAM. In a jail or a container whose memory is limited
+below the host's RAM, \fBhw.physmem\fR is the host's: write a size there.
 .IP \(bu 2
 \fB\fBmemory\-limit\fB is not a limit on the size of the process (design
 8.1).\fR It counts what the zones in memory hold, not what the process holds on
@@ -5265,11 +5335,8 @@ off. \fBkarictl store\fR shows \fBstore.hot.*\fR (\fBstore.hot.threads\fR, and
 not in memory used to wait for a store thread (the worker parks it, asks through
 a ring, a store thread reads the image, makes the entry, takes the registry's
 lock and wakes the worker). In MAP mode a worker that finds that the pages of
-the zone's record are in the page cache (\fBmincore()\fR on the record's range;
-the segments are mapped with \fBMAP_PREFAULT_READ\fR at the start, which maps
-the pages that are in the cache then, because \fBmincore()\fR only sees the
-pages that the process has mapped) now attaches the zone itself, inside the read
-section it is in, and answers at once (about 10 to 20 microseconds;
+the zone's record are in the page cache now attaches the zone itself, inside the
+read section it is in, and answers at once (about 10 to 20 microseconds;
 \fBstore.attach.worker.*\fR). It takes no lock of the registry: it publishes the
 zone for the lookup in a small table with a compare-and-swap and a store thread
 registers it a moment later (a delete or a new version that comes in between is
@@ -5290,7 +5357,38 @@ worker reads it from the disk, once, as it does when a lookup touches a page of
 the name index or the zone table that was evicted (the record is about a
 kilobyte, one or two pages: MAP mode has this risk on every lookup already, and
 COPY mode does not use the attach on the worker for that
-reason). \fBstore.attach.worker.not_resident\fR counts the checks that said no.
+reason). \fBstore.attach.worker.not_resident\fR counts the checks that said
+no. \fBHow the worker knows the pages are there (0.7):\fR the segments have a
+residency bit for each 4 KiB page, which the worker reads without a system call
+(a worker never calls \fBmincore(2)\fR: under page reclaim it waits for the
+kernel's page-table lock). One residency thread asks the kernel
+(\fBmincore()\fR, which only sees the pages the process has mapped; the segments
+are mapped with \fBMAP_PREFAULT_READ\fR at the start, which maps the pages that
+are in the cache then) about the used pages of every segment once after the
+start, and then again, in the background, about the chunks of 64 pages (256 KiB)
+in which it knows a resident page (at least 65,536 pages a second, more to end a
+pass in about 4 s; with the looks the workers ask for, at most 1,048,576 pages a
+second: a pass takes longer when more than about 4 million image pages, 16 GB,
+are mapped, and the workers' asks come first: those of parked queries while the
+budget lasts, the others up to half of it); the store threads set the bits of
+the records they read. The worker trusts a bit while its chunk was looked at
+within 2 s, and asks for a look (without leaving the zone) when that was more
+than a second ago, so the chunks in use stay trusted; a page without a bit, or
+in a chunk not looked at within 2 s, leaves the zone to the store threads and is
+looked at within about 100 ms. So a zone that leaves memory under
+\fBmemory\-limit\fR and is asked again is attached again by the worker as long
+as its pages stay mapped (before, the knowledge of a page lasted a second, and
+on a small host whose \fBmemory\-limit\fR holds a quarter of the zones about a
+quarter of the queries parked), and a page that left memory is trusted at most 2
+s after the last look that found it (and not at all while the looks find pages
+leaving memory, page reclaim, and for 10 s after: then the workers leave the
+zones to the store threads, as before, and a chunk is trusted again only after a
+new look; page reclaim is a second in which the looks at chunks that were
+trusted found 16 or more such pages among their set bits and at least one in
+1,024 of those bits: the turnover of the cache in chunks nobody trusted, which a
+pass over a large store finds many seconds late, does not count): that is the
+case above (\fBstore.cold_page.res_gone\fR counts the bits a look found standing
+for a page that had left).
 .PP
 \fBThe first fill and the queries (0.7).\fR A first start (an empty store) or a
 store whose pages are not in the page cache is served while it is built: the
@@ -6017,87 +6115,185 @@ the four workers spent 88 % of their time in those waits at 20,000 queries a
 second for random names: 6,900 a second were answered, and above that the
 queries waited past their clients' time-out (0.8 % answered at 50,000). A
 worker's first lookup of a query therefore looks at each page of the name index
-before it reads it (\fBmincore(2)\fR, about 0.1 \[u00B5]s, allowed in the
-sandbox; each worker remembers 16,384 pages it found resident, 128 KiB a worker,
-for about a second; the zone cells that follow in the same lookup are read
-without a look, a fault there is rare). When a page is not in memory the worker
-parks the query and hands the name to a store thread, which looks the name up,
-takes the waits on its own thread (\fBstore\-threads\fR of them read at once)
-and attaches the zone it finds, then wakes the query, which is answered from
-it. The worker goes on with the next query meanwhile. Above what the disk gives
-(a flood of cold names) a new cold query is not handed off but dropped at once
-and counted (\fBstore.cold_page.shed_admit\fR) while the oldest request of the
-worker's queue to the store threads is more than 300 ms old: the store threads
-keep answering in time what they were given, and the workers stay free for the
-warm zones and the names that no zone has. The lookups inside an answer (a CNAME
-into another zone, glue) read the tables as before. Measured on the same host
-with this: 9,350 queries a second for random names answered in time at 20,000
-(6,900 before) and 1,730 at 50,000 (405), every query right after a first fill
-answered in time at 2,000 a second (18.8 % before), a warm load of 200,000 a
-second answered at 99.4 % during a cold flood of 20,000 (84.9 % before), and a
-warm load of 400,000 a second as fast as before (p50 0.12 ms, p99 0.23
-ms). Counters: \fBstore.cold_page.*\fR (\fBkarictl store \-k\fR). \fBScrub.\fR
-Every \fBstore\-scrub\-interval\fR the store reads every record, at 16 MiB a
-second at the most: the table record (its CRC), the way the name and source
-indexes lead to the zone, and for a stored zone the whole image: its checksum
-and the structure check that is made at every attach. A zone whose image is bad
-becomes known without an image and is read from the database again (the log says
-which zone; \fBstore.scrub.bad_images\fR); the cleaner does the same for a
-record that fails its checksum when it is to be copied. A zone that is in memory
-with that image (the store is in MAP mode: the zone serves the mapped pages) is
-taken out of memory too, even when it is pinned, so that it is read again and
-does not go on serving damaged pages (when a reader or a transfer holds it, the
-store tries again at the next tick). A table record that is damaged or an index
-entry that does not lead to its zone is repaired at the end of the pass: the
-indexes are built again from the zone table, and a record that cannot be read is
-dropped and comes again with the next pass of the loader. \fBkarictl store scrub
-start\fR starts a pass now, \fBstore scrub stop\fR ends it. \fBError ring.\fR
-\fBerr.ring\fR (14 MB, sparse until used) keeps the last 65,536 texts of zones
-that were refused or failed (which zone id, which version, when, why), written
-in place and wrapped; it is not journaled and holds no heap
-(\fBstore.errors.total\fR). The server keeps the last 512 texts in memory as
-well (\fBzonestatus\fR asks the memory first, then the file): a rejected zone of
-the store has no registry element, so after a text is pushed out of memory, or
-after a restart, the file still has it, by zone id. A text is forgotten when a
-version of the zone is registered. A zone id is reused after a delete, so a text
-is only shown for a zone whose record is still the one it was made for. The
-NOTIFY that is due for a zone is a flag of its record (\fBNOTIFY_DUE\fR,
-journaled, so a NOTIFY that was due at a crash is due after the
-restart). \fBWhat a zone in memory costs.\fR A zone that is attached takes one
-slot of 256 octets of the pool of zone entries (a light entry: name, serial and
-timers, the zone's version, the settings, counters; what a zone seldom needs,
-such as transfer state, an IXFR ring or the full per-zone statistics, is made
-when it is first needed) plus its image: measured, about 739 octets of heap for
-a small attached zone in \fBmap\fR mode (the image is a pointer into the mapped
-segment, and counted by \fBmemory\-limit\fR) and about 1,251 octets in
-\fBcopy\fR mode (the image is a copy). \fBkarictl dbstatus\fR has the line
-\fBzone entries:\fR (slots in use, slabs and their size, the octets of a slot,
-the zones that left memory and kept their counters, the rejection texts in
-memory) and \fBkarictl store\fR the same as \fBstore.entries.*\fR,
-\fBstore.fold.*\fR and \fBstore.errors.memory_*\fR. The statistics of a zone are
-counted \fBsince it was attached\fR (32-bit counters: queries, the answers by
-RCODE, TCP, DO); when a zone is taken out of memory its counters are added to
-the totals of its view, and the zones with the most queries that are not in
-memory are kept as rows of a small table of top zones (\fBdbstatus\fR,
-\fBobservatory\fR), so a cold zone has no counters of its own. A zone that was
-attached by a light entry does not count the EDNS, ECS, RRL and wire-cache
-counters of the observatory until the zone has its extension (a transfer,
-\fBzone\-statistics full\fR, an UPDATE and so on make one); the server totals
-count them as before. \fBStart.\fR The Backend reads the two copies of the
-superblock and maps the tables (microseconds), reads the name index once from
-its beginning so that a lookup never waits for the disk in it, and answers; a
-thread then reads the zone table into memory in the background, and a segment is
-opened when the first zone in it is attached (\fBstore.open.*\fR has the
-times). After \fBkill \-9\fR the journal is replayed first (it is cut at 100
-MiB, about a second of replay), and after a crash of the host the derived tables
-are rebuilt as well (seconds at ten million zones). Measured on a virtual
-machine with 8 CPUs and 10 GB of RAM (UFS, \fBmap\fR mode, zones of 1.1 KB):
-with 1,000,000 zones the clean open took 9 ms to the first answer (1 ms of it
-reading the index) and 100 ms after \fBkill \-9\fR with a journal of 1,000
-records; with 10,000,000 zones (a store of 12 GB, filled in 79 s) 23 ms, of
-which 12 ms reading the index (a read of the index that is not in the page cache
-takes about half a second), and the zone table of 640 MB was read ahead in the
-background in 1.1 s (70 ms when it was in memory); after \fBkill \-9\fR 310 ms.
+before it reads it: one bit of a residency bitmap of the index (one bit a 4 KiB
+page, about 64 KB at 100M zones), with no system call; the zone cells that
+follow in the same lookup are read without a look, a fault there is rare. A
+worker never calls \fBmincore(2)\fR itself (under page reclaim that call waits
+for the kernel's page-table lock, which held the workers of a CI run for over a
+second): one residency thread per process asks the kernel. The bitmap of an
+index generation is seeded by the thread that publishes the generation (and by
+the open of the store), the store threads set the bits of the pages they read,
+and the residency thread sweeps every index at up to 65,536 pages a second (a
+pass at most once a second; a 100M-zone index in about 8 s), setting and
+clearing bits. The images of the attach on the worker have the same kind of
+bitmap per segment (above). What is accepted: a bit set by the last look can
+stand for a page that has left memory since; the worker that reads it waits for
+the disk once (\fBstore.cold_page.res_ix_gone\fR / \fB.res_gone\fR count the
+bits a look found standing for a page that had left). When a page is not in
+memory the worker parks the query and hands the name to a store thread, which
+looks the name up, takes the waits on its own thread (\fBstore\-threads\fR of
+them read at once) and attaches the zone it finds, then wakes the query, which
+is answered from it. The worker goes on with the next query meanwhile. Above
+what the disk gives (a flood of cold names) a new cold query is not handed off
+but dropped at once and counted (\fBstore.cold_page.shed_admit\fR) while the
+oldest request of the worker's queue to the store threads is more than 300 ms
+old: the store threads keep answering in time what they were given, and the
+workers stay free for the warm zones and the names that no zone has. The lookups
+inside an answer (a CNAME into another zone, glue) read the tables as
+before. Measured on the same host with this: 9,350 queries a second for random
+names answered in time at 20,000 (6,900 before) and 1,730 at 50,000 (405), every
+query right after a first fill answered in time at 2,000 a second (18.8 %
+before), a warm load of 200,000 a second answered at 99.4 % during a cold flood
+of 20,000 (84.9 % before), and a warm load of 400,000 a second as fast as before
+(p50 0.12 ms, p99 0.23 ms). Counters: \fBstore.cold_page.*\fR (\fBkarictl store
+\-k\fR). \fBScrub.\fR Every \fBstore\-scrub\-interval\fR the store reads every
+record, at 16 MiB a second at the most: the table record (its CRC), the way the
+name and source indexes lead to the zone, and for a stored zone the whole image:
+its checksum and the structure check that is made at every attach. A zone whose
+image is bad becomes known without an image and is read from the database again
+(the log says which zone; \fBstore.scrub.bad_images\fR); the cleaner does the
+same for a record that fails its checksum when it is to be copied. A zone that
+is in memory with that image (the store is in MAP mode: the zone serves the
+mapped pages) is taken out of memory too, even when it is pinned, so that it is
+read again and does not go on serving damaged pages (when a reader or a transfer
+holds it, the store tries again at the next tick). A table record that is
+damaged or an index entry that does not lead to its zone is repaired at the end
+of the pass: the indexes are built again from the zone table, and a record that
+cannot be read is dropped and comes again with the next pass of the
+loader. \fBkarictl store scrub start\fR starts a pass now, \fBstore scrub
+stop\fR ends it. \fBError ring.\fR \fBerr.ring\fR (14 MB, sparse until used)
+keeps the last 65,536 texts of zones that were refused or failed (which zone id,
+which version, when, why), written in place and wrapped; it is not journaled and
+holds no heap (\fBstore.errors.total\fR). The server keeps the last 512 texts in
+memory as well (\fBzonestatus\fR asks the memory first, then the file): a
+rejected zone of the store has no registry element, so after a text is pushed
+out of memory, or after a restart, the file still has it, by zone id. A text is
+forgotten when a version of the zone is registered. A zone id is reused after a
+delete, so a text is only shown for a zone whose record is still the one it was
+made for. The NOTIFY that is due for a zone is a flag of its record
+(\fBNOTIFY_DUE\fR, journaled, so a NOTIFY that was due at a crash is due after
+the restart). \fBThe RAM for the store's pages (MAP mode, 0.7.x, audit L18).\fR
+In \fBmap\fR mode (the default on UFS) the store is served from the page cache:
+every query reads the store's tables (the name index, \fBzt\fR, \fBzc\fR), and
+the pages of its zone's image whether the zone is attached (the zone serves the
+mapped pages) or not (the attach reads them). So the RAM must hold, beside the
+system and the Backend's heap, the store's pages that the traffic touches: with
+queries for every zone that is \fBthe whole store\fR (the tables, about 200
+bytes a zone, and every image with its 64-byte record header, about 1.2 KB for a
+zone of 11 records: 1.35 GB at 1,000,000 such zones); with queries spread over
+part of the zones about \fB8 pages (32 KiB) for each zone asked for, at most the
+whole store\fR: the images lie in the segments in the order they were written,
+not by popularity, and a page fault on a mapped file reads the pages around it
+too (an estimate from one measurement on UFS with the default settings: 50,000
+and 100,000 scattered hot zones of a 1,000,000-zone store kept all 1.27 GB of
+the store's pages resident, and a fault read 8.6 pages on average; another file
+system or other read-ahead settings change it). \fBmemory\-limit\fR does not
+bound these pages: it counts the image bytes of the zones in memory, which are
+the same pages, and a zone that is taken out of memory is attached again from
+them. A higher limit only takes RAM from the page cache for heap (about 0.9 KB a
+zone in memory). When the pages do not fit, the store is read from the disk
+again and again: answers wait for the disk (a worker that faults on the page of
+an attached zone waits with its queue), late answers and losses follow. Measured
+(FreeBSD 15.1, UFS, zones of 11 records): a 10 GB VM with 1,000,000 zones and
+\fBmemory\-limit 1000M\fR held 654 MB of heap and 1.26 GB of the store's pages;
+with a wired memory hog of 6,700 MB nothing was read from the disk (p99 1-3 ms),
+from 7,000 MB on (about 2.2 GB left to everything else) the vnode page-ins were
+1.4 to 2.1 million per 120 s and p99 hundreds of ms, with the same boundary for
+every build; with 30,000 queries a second over 100,000 scattered zones of the
+same store and \fBmemory\-limit 362M\fR, the Backend held 1.27 GB of the store's
+pages and 0.15 GB of heap, and when about 0.8 GB was left to them it had 185
+page faults a second (8.6 pages each), lost 52,000 of 1.8 million queries and
+p99 was 0.87 s, where with 1.2 GB or more left it had none and p99 was 24-35 us;
+a 1 GB VM with the same zones and the default \fB362M\fR paged in 20 to 29 MB/s
+under queries spread over every zone (audit L13); a 512 MB VM with 100,000 zones
+(default \fB111M\fR) read nothing from the disk (audit L10). The per-zone
+figures were measured on the same kind of VM without memory pressure (100,000
+and 1,000,000 zones, \fBmemory\-limit 362M\fR): \fBresident\fR / zones in memory
+1,583 and 1,598 B, anonymous memory of the Backend 222 MB at 172,790 zones in
+memory.
+.PP
+\fBThe sizing rule.\fR RAM \[u2265] the system (about 96 MB + an eighth of the
+RAM: wired kernel memory, the page daemon's free target, the other processes) +
+the loader (20 MB) + the Backend's heap (70 MB + 0.9 KB for each zone in memory)
++ the store's pages the queries touch (all of the tables, about 0.2 KB a zone,
+and the images: about 1.2 KB a zone of 11 records when every zone is asked for,
+about 32 KiB for each zone asked for when the queries go to a part of them, at
+most the whole store). The server says it when the queries for every zone would
+not fit: the start's sizing lines add, at WARNING, \fBthe RAM is too small for
+the zone store: queries for every one of the 1000000 zones read about 1.3 GB of
+the store's pages (tables 191 MB, the rest images), which must stay in the page
+cache beside the Backend's heap (...), the loader and about 218 MB for the
+system: about 1.8 GB, more than the 980 MB of RAM; this host holds the pages of
+about 16820 zones in memory (1%; memory\-limit 64M keeps that many) when the
+queries are spread over the store, ...\fR, the advice of a \fBmemory\-limit\fR
+below what every zone needs ends with \fB; but the RAM of this host holds the
+store's pages of only about N zones in memory ...\fR instead of only asking for
+a higher limit, \fBkaricheck db\fR says it from the RAM of the host it runs on
+(\fBdb.memory.ram\-small\fR, a warning), the \fBmemory:\fR line of \fBkarictl
+dbstatus\fR ends with \fB| ram: store_pages=... need=... of ... fit_zones=N (P%)
+status=ok|short\fR, and \fBkarictl store\fR has
+\fBstore.memory.store_pages_bytes\fR, \fB.ram_bytes\fR, \fB.ram_need_bytes\fR,
+\fB.ram_need_all_bytes\fR, \fB.ram_fit_zones\fR, \fB.ram_short\fR (0 in
+\fBcopy\fR mode and when the RAM is not known; \fB.tables_charged_bytes\fR is
+the share of the tables the estimate charges to \fBmemory\-limit\fR, at most
+\fBstore.tables.private_max\fR). At run time, when the Backend has at least 64
+page faults a second that read from the disk over a window of 10 s
+(\fBgetrusage()\fR on the cache thread; counted in faults, because the pages a
+fault reads depend on the file system and its settings; measured: 185 a second
+in the thrash above, 0 with the store in the page cache), and either more faults
+since the start than the store has pages or 6 such windows in a row (the first
+read of a cold page cache settles sooner; not while a scrub runs), the run-time
+warning says \fBthe zone store is read from the disk again and again: in the
+last 10 s the Backend had N page faults that read from the disk (N/s, ...): a
+higher memory\-limit does not help (it takes page cache for heap); add RAM, or
+keep the traffic on fewer zones\fR, and the overload warning
+(\fBmemory\-limit ... is too small for the traffic ...\fR) then ends the same
+way instead of asking for a higher limit. With the default \fBmemory\-limit\fR
+and zones of 11 records, queries spread over every zone fit in: 512 MB of RAM up
+to about 140,000 zones, 1 GB up to about 380,000, 2 GB 830,000, 4 GB 1.7
+million, 16 GB 7.3 million, 64 GB 29 million (the estimate's figures; larger
+zones need more: their images are larger); with more zones only the traffic that
+goes to fewer zones than the RAM holds (an estimate with the 32 KiB above: 1 GB:
+about 17,000 of 1,000,000; 16 GB: about 370,000 of 10 million, 350,000 of 100
+million; a hot set packed in fewer pages needs less) is answered from
+memory. The small-VPS targets (512 MB to 1 GB, up to 100,000 zones) fit with the
+default.
+.PP
+\fBWhat a zone in memory costs.\fR A zone that is attached takes one slot of 256
+octets of the pool of zone entries (a light entry: name, serial and timers, the
+zone's version, the settings, counters; what a zone seldom needs, such as
+transfer state, an IXFR ring or the full per-zone statistics, is made when it is
+first needed) plus its image: measured, about 739 octets of heap for a small
+attached zone in \fBmap\fR mode (the image is a pointer into the mapped segment,
+and counted by \fBmemory\-limit\fR) and about 1,251 octets in \fBcopy\fR mode
+(the image is a copy). \fBkarictl dbstatus\fR has the line \fBzone entries:\fR
+(slots in use, slabs and their size, the octets of a slot, the zones that left
+memory and kept their counters, the rejection texts in memory) and \fBkarictl
+store\fR the same as \fBstore.entries.*\fR, \fBstore.fold.*\fR and
+\fBstore.errors.memory_*\fR. The statistics of a zone are counted \fBsince it
+was attached\fR (32-bit counters: queries, the answers by RCODE, TCP, DO); when
+a zone is taken out of memory its counters are added to the totals of its view,
+and the zones with the most queries that are not in memory are kept as rows of a
+small table of top zones (\fBdbstatus\fR, \fBobservatory\fR), so a cold zone has
+no counters of its own. A zone that was attached by a light entry does not count
+the EDNS, ECS, RRL and wire-cache counters of the observatory until the zone has
+its extension (a transfer, \fBzone\-statistics full\fR, an UPDATE and so on make
+one); the server totals count them as before. \fBStart.\fR The Backend reads the
+two copies of the superblock and maps the tables (microseconds), reads the name
+index once from its beginning so that a lookup never waits for the disk in it,
+and answers; a thread then reads the zone table into memory in the background,
+and a segment is opened when the first zone in it is attached
+(\fBstore.open.*\fR has the times). After \fBkill \-9\fR the journal is replayed
+first (it is cut at 100 MiB, about a second of replay), and after a crash of the
+host the derived tables are rebuilt as well (seconds at ten million
+zones). Measured on a virtual machine with 8 CPUs and 10 GB of RAM (UFS,
+\fBmap\fR mode, zones of 1.1 KB): with 1,000,000 zones the clean open took 9 ms
+to the first answer (1 ms of it reading the index) and 100 ms after \fBkill
+\-9\fR with a journal of 1,000 records; with 10,000,000 zones (a store of 12 GB,
+filled in 79 s) 23 ms, of which 12 ms reading the index (a read of the index
+that is not in the page cache takes about half a second), and the zone table of
+640 MB was read ahead in the background in 1.1 s (70 ms when it was in memory);
+after \fBkill \-9\fR 310 ms.
 .RE
 .IP \(bu 2
 \fB\fBkarictl dbstatus\fB shows it.\fR \fBresidency: directory=N resident=N
@@ -7612,14 +7808,14 @@ CONSUMER; see "Database secondaries" below).
 the \fBstore\fR of the database block; both written and different is an error),
 in a store view of its own named \fB_karidns\-xfr\fR; that name is reserved and
 refused as the name of a view. Without a \fBzone\-store\fR statement and without
-a database block the default directory \fB/var/db/karidns/store\fR is used when
-\fB/var/db/karidns\fR exists and the configuration has a secondary
-zone. \fBzone\-store none;\fR keeps the secondaries in memory only, as before
-0.7. A \fBzone\-store\fR of a server without a database block that cannot be
-used is an ERROR and the server starts without it (memory only); with a database
-block an unusable named directory refuses the start, as before. No file outside
-that directory is written (Capsicum: everything is beneath the directory the
-Frontend opened).
+a database block the default directory \fB/var/db/karidns/store\fR is used (a
+start as root makes \fB/var/db/karidns\fR when it is missing) and the
+configuration has a secondary zone. \fBzone\-store none;\fR keeps the
+secondaries in memory only, as before 0.7. A \fBzone\-store\fR of a server
+without a database block that cannot be used is an ERROR and the server starts
+without it (memory only); with a database block an unusable named directory
+refuses the start, as before. No file outside that directory is written
+(Capsicum: everything is beneath the directory the Frontend opened).
 .IP \(bu 2
 \fBWhat.\fR The frozen image of the version the zone serves and a 32-byte state:
 who the zone is (its kind, its name, the view, a member's unique-id), a digest
@@ -7760,24 +7956,25 @@ received settings: \fBxfr.rx_texts\fR, \fBxfr.rx_bytes\fR, \fBxfr.rx_capped\fR,
 .IP \(bu 2
 \fBUpgrade and downgrade.\fR From 0.6.x: a server with secondary zones and no
 \fBzone\-store\fR makes the default store directory
-(\fB/var/db/karidns/store\fR, when \fB/var/db/karidns\fR exists; a NOTICE says
-the store was created new) and its copies appear with the first refresh of each
-zone (an up-to-date answer stores the whole zone, so a zone that does not change
-is stored too); the first start after the upgrade transfers or checks every
-secondary as before. \fBzone\-store none;\fR keeps 0.6's behaviour. No store
-format changes (the store of a 0.7 server with a database keeps its zones; the
-view \fB_karidns\-xfr\fR is added at the first start and needs one of the 32
-view ids). Downgrade to an earlier 0.7 build: the copies are records of a view
-no configuration of that build names, so its reconcile, its inventory and its
-query path never use them, and the zones transfer as they did; a copy left
-without an image (a damaged one) makes that build ask its loader once per pass
-for a zone of a view it does not have (logged, harmless); a received settings
-text in \fBsettings.dat\fR is read by that build as the settings of a profile
-that no zone names (its first line is a comment of the settings syntax) and
-never used, so the ids after it stay the same. Downgrade to 0.6: no store is
-read; the directory can be removed. An upgrade to a release that changes the
-store's format, or a store that is quarantined, drops every copy (see "The store
-is the only copy" above); the release notes of such a release say so.
+(\fB/var/db/karidns/store\fR; a start as root makes \fB/var/db/karidns\fR when
+it is missing; a NOTICE says the store was created new) and its copies appear
+with the first refresh of each zone (an up-to-date answer stores the whole zone,
+so a zone that does not change is stored too); the first start after the upgrade
+transfers or checks every secondary as before. \fBzone\-store none;\fR keeps
+0.6's behaviour. No store format changes (the store of a 0.7 server with a
+database keeps its zones; the view \fB_karidns\-xfr\fR is added at the first
+start and needs one of the 32 view ids). Downgrade to an earlier 0.7 build: the
+copies are records of a view no configuration of that build names, so its
+reconcile, its inventory and its query path never use them, and the zones
+transfer as they did; a copy left without an image (a damaged one) makes that
+build ask its loader once per pass for a zone of a view it does not have
+(logged, harmless); a received settings text in \fBsettings.dat\fR is read by
+that build as the settings of a profile that no zone names (its first line is a
+comment of the settings syntax) and never used, so the ids after it stay the
+same. Downgrade to 0.6: no store is read; the directory can be removed. An
+upgrade to a release that changes the store's format, or a store that is
+quarantined, drops every copy (see "The store is the only copy" above); the
+release notes of such a release say so.
 .SS Secondary zones: Extended AXFR version 3 and the settings of the primary (milestone B8t-2)
 Between two KariDNS servers the transfer carries more than the RRs (EDNS option
 65153, see "Extended AXFR" in

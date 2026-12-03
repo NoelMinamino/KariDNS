@@ -25,14 +25,16 @@
 #include <stdint.h>
 
 #include "dns_server_internal.h"
+#include "dns_mem_advice.h"
 
 /* Limit the rights of the two descriptors and start the thread (and the builder threads).  Call before
  * enter_capsicum_sandbox().  stream_fd may be -1 (the loader is not connected yet); ctrl_fd is the Backend end of
  * pair C.  false: could not start. */
 bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd);
-/* 0.7.x: the memory-limit in force for a database block: the one written, 0 for `memory-limit unlimited` or without the zone store, else the default from the RAM that
- * db_ingest_start() read (dns_mem_advice.h, ma_default_limit(); *is_default true, may be NULL).  Before db_ingest_start() the RAM is not known: the default for 1 GB. */
-uint64_t db_ingest_memory_limit(const server_config_t *cfg, bool *is_default);
+/* 0.7.x: the memory-limit in force for a database block: the size written, 0 for `memory-limit unlimited` or (not written) without the zone store, else the default,
+ * `auto` or `<N>%` from the RAM that db_ingest_start() read (dns_mem_advice.h, ma_limit_resolve(); `out` says which, may be NULL).  Before db_ingest_start() the RAM is
+ * not known: 1 GB is assumed. */
+uint64_t db_ingest_memory_limit(const server_config_t *cfg, ma_limit_t *out);
 /* D1a: fetch_fd is the Backend end of the second stream (design 6.1), -1 without one.  The thread also reads the fetch requests the workers push
  * (dns_park.h) and sends them to the loader on it; what comes back wakes the parked queries. */
 
@@ -47,6 +49,7 @@ void db_ingest_debug_changed(void);
  * kernel queues the UDP datagrams and the TCP connections wait in the listen queue (a client retries as it does for any slow server; no SERVFAIL is sent, a
  * resolver would hold that against the server); the control channel is not held.  Any thread; no lock. */
 bool db_ingest_hold_queries(void);
+uint64_t db_ingest_ram(void);           /* 0.7.x: the RAM the memory figures are computed from (hw.physmem read before the sandbox; 0 = not known) */
 /* 0.7: does the loader answer a lookup of a name (FETCH_REQ mode KDB_FETCH_LOOKUP: which zone of the view encloses it?) and is the store protocol on?  A query for a name that no stored zone covers, while a view's first
  * pass has not listed every zone, is parked for a lookup only when this is true; otherwise it is refused at once.  Any thread; no lock. */
 bool db_ingest_lookup_ready(void);

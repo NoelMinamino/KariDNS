@@ -51,7 +51,9 @@ typedef struct {
   uint16_t addr_len;
   uint16_t payload_len;
   bool has_source_addr;
-  uint8_t reserved[7];
+  uint8_t reserved[3];
+  uint32_t sent_ms;     /* worker -> router (0.7, reply admission): when the worker sent the frame, CLOCK_MONOTONIC_FAST in ms (0: none; dns_server_core.c
+                         * reply_admit()).  The router only hands the value back to the Backend; it does not act on it.  Unused router -> worker */
   alignas(8) ipc_sockaddr_t client_addr;
   alignas(8) ipc_sockaddr_t source_addr;
 } udp_ipc_t;
@@ -59,6 +61,7 @@ typedef struct {
 /* the layout is the format between the Frontend and the Backend (one binary, two processes): a change has to be deliberate */
 _Static_assert(sizeof(ipc_sockaddr_t) == 32, "ipc_sockaddr_t: 28 octets of sockaddr_in6, 8-aligned");
 _Static_assert(sizeof(udp_ipc_t) == 80, "udp_ipc_t: 16 octets of header and two ipc_sockaddr_t");
+_Static_assert(offsetof(udp_ipc_t, sent_ms) == 12, "sent_ms: in the octets that were reserved, the layout of the rest unchanged");
 
 /* sock_fd_idx values that are no socket: -2 on the notify pair is the Backend's stop command; UDP_IPC_LOGSTATE on a worker's pair (the Backend
  * to a router) carries a KLS1 record as the payload: the debug level and the logging runtime (dns_log_state.h, 0.7 M2) */

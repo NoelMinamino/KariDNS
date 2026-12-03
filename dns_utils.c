@@ -1106,7 +1106,10 @@ void logev_rate_reset(void) {
 bool log_rate_admit(log_rate_t *r, int level, int64_t now, uint32_t limit, uint32_t *report, int *report_level) {
   *report = 0;
   int64_t s = atomic_load_explicit(&r->sec, memory_order_relaxed);
-  if (s != now && atomic_compare_exchange_strong(&r->sec, &s, now)) {   /* the first message of a new second */
+  /* the first message of a new second.  One second back is not a new one (re-audit Info: a thread that read the clock just before another opened the
+   * next second would roll the window back and reset the count, and the next thread forward again, letting through a limit each time); a clock
+   * stepped further back starts a window at once, so that the lines do not stop until it catches up */
+  if (s != now && (now > s || now < s - 1) && atomic_compare_exchange_strong(&r->sec, &s, now)) {
     atomic_store_explicit(&r->count, 0, memory_order_relaxed);
     *report = atomic_exchange_explicit(&r->suppressed, 0, memory_order_relaxed);
     *report_level = atomic_load_explicit(&r->level, memory_order_relaxed);

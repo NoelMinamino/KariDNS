@@ -156,6 +156,8 @@ dbconf() {          # dbconf EXTRA [LOADER-PATH [LOADER-USER]]
 dbconf 'acl-ceiling { 192.0.2.0/24; }; acl-ceiling-match all;'; fx conf.database.acl-ceiling-match conf "$T/f.conf"
 dbconf 'loader-state-file "'"$DBD"'/state"; warm-before-serve 5; memory-limit unlimited;'; fx conf.database.state-file conf "$T/f.conf"; fx conf.database.warm conf "$T/f.conf"
 dbconf ''; fx conf.database.loader-answer conf "$T/f.conf"
+# 0.7.x: memory-limit 5% of 1 GB (KARIDNS_TEST_PHYSMEM stands in for the RAM of this host) is 51M, below the 64M the server uses at the least
+dbconf 'memory-limit 5%;'; export KARIDNS_TEST_PHYSMEM=1073741824; fx conf.database.memory-pct conf "$T/f.conf"; unset KARIDNS_TEST_PHYSMEM
 dbconf '' "$DBD/noanswer" root; fx conf.database.identity-root conf "$T/f.conf"
 
 # zone checks
@@ -254,6 +256,7 @@ fx db.protocol.settings db "$T/f.conf"
 printf 'options {\n  user "%s";\n  database { driver sqlite3; database-file "%s/x.db"; loader-user "%s"; loader-path "%s/fake"; };\n};\nview "a" { database none; match-clients { any; }; };\n' "$LU" "$DBD" "$LU" "$DBD" > "$T/none.conf"
 fx db.nothing db "$T/none.conf"
 # 0.7 P-F: the loader's M line (1000 zones, 1,000,000 records: about 104 MB of zone data) against memory-limit: all fit, 58%, 29%, less than the reads in flight
+# (`store none`: the figures of the heap; with the store in map mode a zone counts about half, and whether the default directory exists depends on the host)
 cat > "$DBD/fakem" <<'EOFAKE'
 #!/bin/sh
 case "$1" in --drivers) echo sqlite3; exit 0;; esac
@@ -262,9 +265,11 @@ printf 'M\t1000\t1000000\n'
 printf 'R\t1\t0\t0\n'
 EOFAKE
 chmod 755 "$DBD/fakem"; [ $IS_ROOT = 1 ] && chown 0:0 "$DBD/fakem"
-dbconf 'memory-limit 64m;' "$DBD/fakem"; fx db.memory.estimate db "$T/f.conf"; fx db.memory.limit-below-all db "$T/f.conf"
-dbconf 'memory-limit 32m;' "$DBD/fakem"; fx db.memory.limit-low db "$T/f.conf"
-dbconf 'memory-limit 1m;' "$DBD/fakem"; fx db.memory.limit-tiny db "$T/f.conf"
+dbconf 'memory-limit 64m; store none;' "$DBD/fakem"; fx db.memory.estimate db "$T/f.conf"; fx db.memory.limit-below-all db "$T/f.conf"
+dbconf 'memory-limit 32m; store none;' "$DBD/fakem"; fx db.memory.limit-low db "$T/f.conf"
+dbconf 'memory-limit 1m; store none;' "$DBD/fakem"; fx db.memory.limit-tiny db "$T/f.conf"
+# 0.7.x (audit L18): the store in map mode on a host of 100 MB of RAM (KARIDNS_TEST_PHYSMEM): the store's pages of the 1000 zones (about 50 MB) and the system do not fit
+dbconf 'memory-limit 64m; store "'"$DBD"'/st"; store-mode map;' "$DBD/fakem"; export KARIDNS_TEST_PHYSMEM=104857600; fx db.memory.ram-small db "$T/f.conf"; unset KARIDNS_TEST_PHYSMEM
 
 # only a run by root prints these (the loader is never run as root; the user is looked up first)
 if [ $IS_ROOT = 1 ]; then

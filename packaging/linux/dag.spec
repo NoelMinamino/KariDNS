@@ -26,18 +26,21 @@ wire hexdump analysis, TSIG signing/verification, EDNS options, and intentional 
 
 %build
 test -f dag || make dag
+test -f dnsqps || make DQ_XDP_CFLAGS= dnsqps   # no AF_XDP path: the package needs no libxdp or libbpf
 
 %install
 rm -rf %{buildroot}
-# dag and its manual page, from the list of the Makefile (docs/building.md "Installing"); rpmbuild compresses the page
+# dag, dnsqps and their manual pages, from the list of the Makefile (docs/building.md "Installing"); rpmbuild compresses the page
 make install-dag install-man-dag DESTDIR=%{buildroot} PREFIX=%{_prefix} BINDIR=%{_bindir} MANDIR=%{_mandir} BINMODE=0755 MANCOMPRESS=no
 
 %files
 %license LICENSE
-%doc README.md docs/dag.md
+%doc README.md docs/dag.md docs/dnsqps.md
 %{_bindir}/dag
+%{_bindir}/dnsqps
 %{_mandir}/man1/dag-replay.1*
 %{_mandir}/man1/dag.1*
+%{_mandir}/man1/dnsqps.1*
 
 %changelog
 * Sun Aug 23 2026 Noel Minamino <NoelMinamino@users.noreply.github.com> - 1.0.0-1

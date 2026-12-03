@@ -45,7 +45,7 @@ run_check() {
 }
 
 echo "=== Building dag ==="
-[ -x "$BASE_DIR/dag" ] || (cd "$BASE_DIR" && make -j4 dag)
+[ -x "$BASE_DIR/dag" ] || (cd "$BASE_DIR" && kari_make -j4 dag)
 
 # Create Mock Perl Server responding with EDE 0-29 and UDP TC=1
 cat << 'EOF' > "$TMP_DIR/mock_ede_server.pl"
@@ -156,7 +156,7 @@ EOF
 echo "=== Starting Mock DNS Server on port $PORT ==="
 perl "$TMP_DIR/mock_ede_server.pl" $PORT &
 MOCK_PID=$!
-sleep 1
+kari_wait_port "$PORT" || true
 
 # 1. Test full EDE 0..29 parsing (Task 1)
 echo "=== 1. Testing EDE 0..29 Full Range Display (Task 1) ==="

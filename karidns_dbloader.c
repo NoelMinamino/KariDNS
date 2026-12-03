@@ -51,6 +51,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <sched.h>
 #include <stdatomic.h>
 #include <fcntl.h>
@@ -2393,6 +2394,7 @@ static int run_pool(ctx_t *x, const db_source_t *src, bool bulk, size_t n_want, 
         w->dud = p;
         rc_create = pthread_create(&p->tid[i], NULL, worker_main, w);       /* (returns the error; errno is not set) */
         if (rc_create != 0) break;
+        dns_thread_set_namef(p->tid[i], "kd-ldwork", (unsigned)i);
         started++;
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
@@ -5723,6 +5725,10 @@ static void io_pump(struct lio *io) {
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (errno == ECONNRESET && !io->is_fetch) {           /* (the Backend closed the first stream with bytes of the loader unread: the end, as a read of 0) */
+                io->eof = true;
+                return;
+            }
             lg(LOG_ERR, "cannot read the stream: %s", strerror(errno));
             io->failed = true;
             return;
@@ -5790,6 +5796,7 @@ static int stream_write(ctx_t *x, const uint8_t *msg, size_t len) {
             }
             continue;
         }
+        if (n < 0 && !x->fetch && (errno == EPIPE || errno == ECONNRESET)) io->eof = true;      /* (the Backend closed the first stream: the end of the loader, as a read of its end would say) */
         return -1;
     }
     return 0;
@@ -6332,6 +6339,7 @@ static void fetch_take(struct lio *io, struct fbatch *fb, const freq_t *r, size_
 static void *fetch_worker(void *arg) {
     fw_arg_t *a = arg;
     struct lio *io = a->io;
+    dns_thread_namef("kd-ldfetch", a->idx);
     ctx_t x;
     memset(&x, 0, sizeof(x));
     x.io = io;
@@ -6458,6 +6466,7 @@ static void fr_report(fr_state_t *s, int64_t now) {
 /* the thread that owns the fetch stream: reads the requests into the queue (a request beyond FQ_MAX is answered "busy"), keeps the pool at loader-threads
  * workers (started when a request finds none idle) and ends them when the stream is gone */
 static void *fetch_main(void *arg) {
+    dns_thread_name("kd-ldio");
     int fd = (int)(intptr_t)arg;
     struct lio *io = calloc(1, sizeof(*io));
     uint8_t *body = malloc(KDB_MAX_BODY);
@@ -7490,7 +7499,9 @@ static int run_stream(int fd) {
             rw_collect_begin(io);
             int rc = do_load(&x, io, startup_done ? KDB_BATCH_DIFF : KDB_BATCH_STARTUP, -1, NULL, load_req, lforce, reconcile);
             if (rc < 0) {
-                if (g_stop) goto stopped;
+                /* (the Backend closed the first stream while a batch waited for its result or a message was being written (EPIPE, stream_write()): the end of the loader as at the
+                 * top of the loop, not an error; the same for the steps below) */
+                if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;
                 goto done;
             }
@@ -7510,7 +7521,7 @@ static int run_stream(int fd) {
         if (startup_done && !io->warm_sent && !io->have_newcfg) {          /* D1a step 7: the zones of the state file, once, between batches */
             io->warm_sent = true;
             if (warm_send(&x, io) != 0) {
-                if (g_stop) goto stopped;
+                if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;
                 goto done;
             }
@@ -7518,24 +7529,24 @@ static int run_stream(int fd) {
         for (size_t i = 0; i < io->nreq && !g_stop; i++) {
             lreq_t r = io->req[i];
             if (do_load(&x, io, KDB_BATCH_ZONE, r.view, r.zone, r.id, r.force, false) < 0) {
-                if (g_stop) goto stopped;
+                if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;
                 goto done;
             }
         }
         io->nreq = 0;
         if (startup_done && auto_run(&x, io) != 0) {
-            if (g_stop) goto stopped;
+            if (g_stop || io->eof) goto stopped;
             status = EXIT_ERROR;
             goto done;
         }
         if (startup_done && hot_run(&x, io) != 0) {
-            if (g_stop) goto stopped;
+            if (g_stop || io->eof) goto stopped;
             status = EXIT_ERROR;
             goto done;
         }
         if (startup_done && (rw_run(&x, io) != 0 || status_flush(&x, io) != 0)) {
-            if (g_stop) goto stopped;
+            if (g_stop || io->eof) goto stopped;
             status = EXIT_ERROR;
             goto done;
         }
@@ -7744,6 +7755,7 @@ static bool parse_uint(const char *s, unsigned long min, unsigned long max, unsi
 }
 
 int main(int argc, char **argv) {
+    dns_thread_name("kd-loader");
     static const struct option longopts[] = {
         { "dump", required_argument, NULL, 'd' },          { "driver", required_argument, NULL, 'D' },
         { "database-file", required_argument, NULL, 'f' }, { "conninfo-file", required_argument, NULL, 'c' },

@@ -8,6 +8,7 @@
 
 set -u
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
@@ -17,7 +18,7 @@ echo "=== Running Zone Parser Error Paths & Negative Test Suite ==="
 # Build karicheck if needed
 if [ ! -x "./karicheck" ]; then
     echo "[+] Building karicheck..."
-    make karicheck >/dev/null 2>&1 || true
+    kari_make karicheck >/dev/null 2>&1 || true
 fi
 
 FAILED=0

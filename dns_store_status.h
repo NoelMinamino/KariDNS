@@ -108,6 +108,7 @@ typedef struct store_recon {
   uint64_t rt_busy_pct, rt_entries_per_s, rt_queued, rt_apply_ns_per_entry, rt_entries, rt_pages, rt_full_stops, rt_group_records, rt_group_entries, rt_loop_max_us, rt_stream_max_us;
   /* 0.7 fix A: the mutex of the writers of the records (dns_db_store.c g_rec_mu): holds since the start, those of 1 ms or more, the longest hold, the longest wait for it (microseconds) */
   uint64_t rec_holds, rec_holds_slow, rec_hold_max_us, rec_wait_max_us;
+  const char *rec_hold_max_site;  /* the function of the longest hold (a static string; NULL: no hold yet) */
   uint64_t rec_hold_fine[STORE_FINE_BUCKETS];   /* 0.7: every hold of the records lock (store.lock.records_hold_p999_us) */
   uint64_t settle_errors;        /* 0.7: settles after the records lock that found the journal full or failed (the calls had returned 0) */
   uint64_t batch_store_errors;   /* batch ends whose commit failed (the cursor stays where it was durable) */
@@ -133,13 +134,15 @@ typedef struct store_extra {
   /* 0.7 fix 7 / 8: the worker's attach (ok: attached and answered on the worker; cold: the pages were not in the page cache, or COPY mode; over: above the hard line of memory-limit; claim: another thread has the zone; fail: the
    * image or the entry could not be made; declined: a name server zone has to be attached first; full: the staging table or the ring was full; adopted / lost: staged zones that were registered / found in memory, changed or gone)
    * and hot.list (state 0 none, 1 attaching, 2 done, 3 stopped at the high mark, 4 off) */
-  uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost, wa_ns;
+  uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost, wa_ns, wa_max_ns, wa_slow;
   uint64_t build_n, build_ns;     /* 0.7: the first half of the store threads' attaches (read, check, entry), timed for one in 8: count and nanoseconds */
   uint64_t hot_state, hot_listed, hot_attached, hot_skipped, hot_written;
   uint64_t hot_threads, hot_per_s;
   uint64_t att_shed, att_newest, att_queued;   /* 0.7: attach requests the store threads dropped unread because nobody waited for them, requests taken newest first (the store threads were behind), the slots of the workers' attach rings in use now (dns_park.h) */
   uint64_t att_fg_waiting, att_bg_requests, att_fg_drift;   /* 0.7 plan A C8: attach requests a query waits for, queued now; background attach requests made (priority 2, the engine's CNAME and glue); times the first count stayed above 0 with none pending (a bug) */
   uint64_t cold_mincore, cold_cached, cold_pages, cold_asked, cold_stale, cold_walks, cold_found, cold_shed_admit;   /* 0.7: the workers' no-fault lookups (dns_store.h store_reader_nofault()): pages looked at with mincore, found in the per-thread cache, found not resident; names handed off, hand-offs dropped as torn, walks of the store threads, walks that found a zone, cold queries not admitted (park_cold_admit()) */
+  uint64_t cold_mc_max_us, cold_mc_slow1, cold_mc_slow100;   /* the residency thread's mincore calls: the longest (us), how many took >= 1 ms, >= 100 ms (store_mincore_times()) */
+  store_residency_counts_t res;                              /* flake 103: the residency bitmaps (store_residency_counts()) */
 } store_extra_t;
 void store_status_set_extra_fn(bool (*fn)(store_extra_t *out));
 

@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_thread_name.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -652,6 +653,7 @@ static bool notify_tcp_attempt(notify_pending_t *p, unsigned *rcode, char *why, 
 }
 
 static void *notify_tcp_thread(void *arg) {
+  dns_thread_name("kd-notify");
   notify_tcp_job_t *job = arg;
   notify_pending_t *p = &job->p;
   char a[INET6_ADDRSTRLEN + 16];

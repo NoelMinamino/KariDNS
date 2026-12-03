@@ -4,11 +4,12 @@
 # Also the usage errors, a line that is no request, and the example of --help.  A karidns-zone built without libidn2 must say db.idn.unavailable (the rest
 # is then skipped with a SKIP line; KARIDNS_TEST_REQUIRE=1 makes that a failure).  SKIP without perl.
 set -u
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ZONE=${ZONE:-$ROOT/karidns-zone}
 VEC=$ROOT/webadmin/test/idn_dig_vectors.json
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl is not installed"; exit 0; }
-[ -x "$ZONE" ] || make -C "$ROOT" karidns-zone >/dev/null || { echo "FAIL: cannot build karidns-zone"; exit 1; }
+[ -x "$ZONE" ] || kari_make -C "$ROOT" karidns-zone >/dev/null || { echo "FAIL: cannot build karidns-zone"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_zone_idn.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 pass=0

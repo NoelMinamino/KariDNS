@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -631,8 +631,27 @@ replies after it in that datagram are lost and their number is not known). A
 datagram, not a reply, so not in \fBipc.dropped.total\fR. It stays 0 unless the
 Backend sends something broken
 .TP 8
+\fBipc.worker.admit.paused\fR, \fBipc.worker.admit.paused_ms\fR
+reply admission (0.7): the times a worker stopped reading queries, and the
+milliseconds it did not read, because the oldest reply in its queue to the
+router had waited 200 ms or more (a router starved of CPU, for example on a
+small VM under host CPU steal). The queries then wait in the kernel's socket
+buffer, which drops what does not fit; no reply that was made is dropped. The
+worker looks again every millisecond and reads on when the oldest reply waits
+less than 200 ms. Not a loss, not in \fBipc.dropped.total\fR; 0 on a server
+whose routers keep up
+.TP 8
+\fBipc.worker.admit.dropped_stale\fR
+reply admission (0.7): queries that waited 500 ms or more in a socket (or a
+router's queue) that the worker had stopped reading: when it reads again it
+reads them without an answer, as one that late would reach its client after the
+client's time-out (and keep the queue of replies full). Only after a pause of
+the admission, never on a server whose routers keep up. A loss, in
 \fBipc.dropped.total\fR
-the sum of all of them but \fBspilled\fR, \fBcut\fR and the two \fBretried\fR
+.TP 8
+\fBipc.dropped.total\fR
+the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
+\fBadmit.paused\fR / \fBadmit.paused_ms\fR
 .PP
 After the totals come the queries that each Frontend router read from its UDP
 sockets and handed to the workers, as lines \fBipcrouter.<n>.queries=<number>\fR
@@ -838,21 +857,26 @@ the limit cannot hold the zones of the reads in flight). With no limit in force
 (\fBmemory\-limit unlimited\fR, or none written without the zone store): \fB| no
 memory\-limit | recommended=R | status=ok\fR; with the default from the RAM
 (0.7, no \fBmemory\-limit\fR written and the zone store) \fBmemory\-limit=L
-(default)\fR. The same figures are in syslog at every start and reload
-(docs/karidns.md, "Memory limit"). These lines come after the \fBzone
-directory:\fR line; the lines before keep their form. Then, the totals since the
-server started, and the last protocol error of the loader link. With a zone name
-(and optionally a view): that zone's view, database id, SOA serial, status
-(\fBapplied\fR, \fBrejected\fR or \fBshadowed\fR) and the last error, then, for
-a \fBSLAVE\fR or \fBCONSUMER\fR zone (B7b), its type, masters and TSIG key and
-the last successful transfer with the serial (with the zone store, 0.7, \fBa
-copy is kept in the zone store; a restart restores it\fR, without it \fBkept in
-memory only; a restart transfers it again\fR; \fBsettings from the primary: in
-force\fR when the primary sent settings, B8t-2) and (0.7) the lines
-\fBStore:\fR, \fBLast\-refresh:\fR and \fBExpired:\fR of \fBzonestatus\fR,
-indented, then (B7a) the settings it runs with: where they come from
-(\fBprofile 'name'\fR with the zone's own metadata overriding it, \fBthe zone's
-own metadata\fR, or \fBnone\fR), its \fBallow\-transfer\fR and
+(default)\fR. With the zone store in \fBmap\fR mode and the RAM known (0.7.x,
+audit L18) the line ends with \fB| ram: store_pages=X need=X of RAM fit_zones=N
+(P%) status=ok|short\fR: the store's pages that queries for every zone read,
+what they need with the system, the loader and the Backend's heap, the zones
+whose pages the RAM holds when the queries are spread over the store, and
+\fBshort\fR when the need is above the RAM. The same figures are in syslog at
+every start and reload (docs/karidns.md, "Memory limit"). These lines come after
+the \fBzone directory:\fR line; the lines before keep their form. Then, the
+totals since the server started, and the last protocol error of the loader
+link. With a zone name (and optionally a view): that zone's view, database id,
+SOA serial, status (\fBapplied\fR, \fBrejected\fR or \fBshadowed\fR) and the
+last error, then, for a \fBSLAVE\fR or \fBCONSUMER\fR zone (B7b), its type,
+masters and TSIG key and the last successful transfer with the serial (with the
+zone store, 0.7, \fBa copy is kept in the zone store; a restart restores it\fR,
+without it \fBkept in memory only; a restart transfers it again\fR; \fBsettings
+from the primary: in force\fR when the primary sent settings, B8t-2) and (0.7)
+the lines \fBStore:\fR, \fBLast\-refresh:\fR and \fBExpired:\fR of
+\fBzonestatus\fR, indented, then (B7a) the settings it runs with: where they
+come from (\fBprofile 'name'\fR with the zone's own metadata overriding it,
+\fBthe zone's own metadata\fR, or \fBnone\fR), its \fBallow\-transfer\fR and
 \fBallow\-update\fR entries with their match mode, the entries
 \fBacl\-ceiling\fR cuts away (\fBlies outside acl\-ceiling\fR, \fBis narrowed by
 acl\-ceiling\fR, or \fBno acl\-ceiling is configured: these ACLs refuse
@@ -1182,6 +1206,16 @@ change inside it only records where they are), and those it wrote again inside
 the mutex because the zone, its record or the open segment changed in between. A
 new zone and a full segment are written inside the mutex
 .TP 8
+\fBstore.writes.stage_staged\fR, \fB.stage_used\fR, \fB.stage_mismatches\fR, \fB.stage_unused\fR, \fB.stage_fallbacks\fR
+0.7: the images that a builder wrote to the store before it took the records
+lock of the Backend (\fBstore_put_stage()\fR): written ahead
+(\fBstage_staged\fR), used by the put that followed (\fBstage_used\fR), dropped
+because the put was another (\fBstage_mismatches\fR: the put wrote its own image
+inside the lock), given up with no put (\fBstage_unused\fR), of which because
+the records lock stayed taken for 2 ms (\fBstage_fallbacks\fR: the put then
+writes inside the lock). \fBstage_used\fR is most of \fBstage_staged\fR when the
+writes of the store keep up
+.TP 8
 \fBstore.ahead.allocs\fR, \fB.alloc_us\fR, \fB.alloc_max_us\fR, \fB.thread_max_us\fR, \fB.errors\fR
 0.7: the allocation of the blocks ahead of the tables (\fBzt\fR, \fBzc\fR,
 \fBnx\fR: \fBposix_fallocate()\fR when what is in use nears the end of what is
@@ -1317,11 +1351,12 @@ the longest. A function appears with its first such hold; at most 24 functions
 are kept (\fB<function>\fR is cut at 24 characters). The distribution says
 whether \fB.writer_hold_max_us\fR was one event or a pattern
 .TP 8
-\fBstore.lock.records_holds\fR, \fB.records_holds_slow\fR, \fB.records_hold_max_us\fR, \fB.records_wait_max_us\fR
+\fBstore.lock.records_holds\fR, \fB.records_holds_slow\fR, \fB.records_hold_max_us\fR, \fB.records_wait_max_us\fR, \fB.records_hold_max_site\fR
 The mutex that orders the writers of the records (the reconcile, the commit of a
 body, a lookup's answer): holds since the start, those of 1 ms or more, the
-longest hold and the longest wait for it, in microseconds (the line is there
-when a loader is running)
+longest hold and the longest wait for it, in microseconds, and the function of
+the longest hold (\fB\-\fR before the first; 0.7) (the line is there when a
+loader is running)
 .TP 8
 \fBstore.lock.writer_hold_p50_us\fR, \fB.writer_hold_p99_us\fR, \fB.writer_hold_p999_us\fR, \fB.records_hold_p999_us\fR
 0.7: percentiles of every hold of the writer mutex (and the 99.9th of the
@@ -1388,10 +1423,13 @@ the attaches back)
 record and image read, the checks, the entry made; not the registration), in
 nanoseconds, timed for one attach in eight
 .TP 8
-\fBstore.attach.worker.ok\fR, \fB.mean_us\fR
+\fBstore.attach.worker.ok\fR, \fB.mean_us\fR, \fB.max_us\fR, \fB.slow_1ms\fR
 0.7: zones that a worker attached itself and answered from (MAP mode, the image
-in the page cache; also in \fBstore.attach.count\fR), and the mean time that
-took in microseconds
+in the page cache; also in \fBstore.attach.count\fR), the mean time that took in
+microseconds, the longest, and how many took 1 ms or more (the attaches that
+succeeded; one of 1 ms or more is a page that had left memory since the
+residency thread's last look, the worker waiting for the disk, or a worker the
+kernel preempted meanwhile)
 .TP 8
 \fBstore.attach.worker.not_resident\fR, \fB.over_limit\fR, \fB.claimed\fR, \fB.failed\fR, \fB.declined\fR, \fB.full\fR
 Why a worker did not: the pages of the image were not in the page cache (or COPY
@@ -1429,11 +1467,74 @@ which hold nothing); times that count stayed above 0 for 10 s with no request
 pending, which is a bug (a WARNING says so once; it should always be 0)
 .TP 8
 \fBstore.cold_page.mincore\fR, \fB.cached\fR, \fB.not_resident\fR
-0.7: the workers' first lookup of a query reads no page of the store's name
-index that is not in memory: the pages looked at with \fBmincore(2)\fR, the
-pages a worker had found resident in the last second or so (16,384 remembered
-per worker, no system call), the pages found not resident (each ends a lookup:
-the name is handed to a store thread)
+0.7: the workers' first lookup of a query reads no slot of the store's name
+index whose page is not known to be in memory: the \fBmincore(2)\fR calls of the
+residency thread and of the seeds (a worker never calls it), the slots a worker
+read because the residency bitmap of the index called their page resident (one
+bit a page, no system call), the lookups that met a page not known resident
+(each ends a lookup: the name is handed to a store thread)
+.TP 8
+\fBstore.cold_page.res_ix_swept\fR, \fB.res_ix_found\fR, \fB.res_ix_gone\fR, \fB.res_ix_seeded\fR, \fB.res_ix_recorded\fR, \fB.res_ix_seeds\fR, \fB.res_ix_seed_us_last\fR, \fB.res_ix_seed_us_max\fR
+0.7: the residency bitmap of the name index (one bit a 4 KiB page; a 100M-zone
+index about 64 KB): the pages the residency thread's sweep looked at (at most
+65,536 a second, a pass at most once a second), the bits it set, the bits it
+cleared (a page that had left memory while the bitmap called it resident: a
+worker may have waited for the disk on it once), the bits set by the seed when
+an index generation is published or the store opened (the warm-up after a
+restart), the bits the store threads set for the slots they read; the seeds
+made, and the time of the last one and of the longest (microseconds: one
+\fBmincore(2)\fR pass over the whole index, made by the thread that publishes it
+or opens the store, never a worker)
+.TP 8
+\fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_found\fR, \fB.res_entries\fR, \fB.res_cpu_us\fR, \fB.res_pressed_s\fR, \fB.res_ask_looks\fR, \fB.res_ask_skipped\fR, \fB.res_trusted_set\fR, \fB.res_trusted_gone\fR, \fB.res_mincore_retry\fR, \fB.res_mincore_capped\fR
+0.7: the residency bitmaps of the segments (one bit a 4 KiB page of the stored
+images, and for each chunk of 64 pages the time the residency thread last looked
+at it) that the worker's attach reads instead of calling \fBmincore(2)\fR: looks
+at a page whose bit was set and whose chunk was looked at within 2 s; set, but
+the chunk not looked at within 2 s; clear (both of the last leave the zone to
+the store threads' attach and ask for a look at the chunk); asks put on the
+residency thread's ring (one a chunk until it is looked at; a worker also asks,
+without leaving the zone, for a chunk looked at more than a second ago), asks
+dropped because the ring (4,096) was full; bits the residency thread set when it
+looked at a chunk that was asked about (a page that was mapped though its bit
+was clear); bits cleared because a look found the page gone (it had left memory
+while its bit said resident: a worker may have waited for the disk on it once,
+within the 2 s); bits the store threads set for the images they read; the pages
+the residency thread looked at (the sweep: the chunks with a bit set, and once
+the used part of each segment, at least 65,536 pages a second, more to end a
+pass in about 4 s, a pass at most once a second, so a store with more than about
+4 million mapped image pages takes longer than 4 s and its chunks that the
+workers do not ask about lose their trust in between; and the asks, 64 pages
+each; the asks and the sweep together look at most at 1,048,576 pages a second,
+the asks first), the bits the sweep set; the pages the bitmaps cover; the CPU
+time of the residency thread in microseconds (index and images, sweeps and
+asks); the seconds in which no bit was trusted (for 10 s after a second in which
+the looks at chunks that were trusted, looked at within 2 s, had found 16 or
+more of their set bits standing for pages that had left memory, and at least one
+in 1,024 of their set bits: page reclaim, when a worker trusting such a page
+would wait for the disk; the store threads attach the zones then, as without the
+worker's attach, and a chunk is trusted again only after a look made once the
+reclaim is over); the asks the residency thread looked at; the asks of chunks
+still trusted (a worker's refresh, a store thread's read) that it left to the
+sweep because they had used their half of the budget of the moment; the set bits
+of chunks that were trusted when looked at, and those of them found standing for
+a page that had left (the share that decides page reclaim); the answers of
+\fBmincore(2)\fR that a one-page look corrected and the calls tried again after
+\fBENOMEM\fR (FreeBSD's \fBmincore(2)\fR reports a mapped page as not resident,
+or fails, when another thread of the process changes its memory map during the
+call: a page reported gone whose bit was set is asked about again, up to four
+times, and kept when one look finds it mapped; this lowers the odds of a false
+"gone" and does not rule it out); the pages taken for gone without that check
+because the checks had used their 16,384 one-page calls of the second (under
+page reclaim most such pages are gone indeed; the bit is cleared, the safe
+side). A chunk is looked at for the workers at most once a second; a clear bit
+in a chunk looked at within the last second is not asked about (the store
+thread's read sets it)
+.TP 8
+\fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
+0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,
+since the start), and how many took 1 ms or more and 100 ms or more (a
+page-table lock held long under memory pressure; the workers do not wait for it)
 .TP 8
 \fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR
 The names handed to the store threads (one per name and worker; the queries that
@@ -1744,6 +1845,21 @@ the Backend and the loader under it
 \fBok\fR, \fBnotice\fR, \fBwarning\fR or \fBerror\fR: what the server says in
 syslog about \fBmemory\-limit\fR
 .TP 8
+\fBstore.memory.tables_charged_bytes\fR
+0.7.x: the share of the store's tables the estimate charges to
+\fBmemory\-limit\fR (their private pages, at most
+\fBstore.tables.private_max\fR)
+.TP 8
+\fBstore.memory.store_pages_bytes\fR, \fB.ram_bytes\fR, \fB.ram_need_bytes\fR, \fB.ram_need_all_bytes\fR, \fB.ram_fit_zones\fR, \fB.ram_short\fR
+0.7.x (audit L18), \fBmap\fR mode with the RAM known (0 otherwise): the store's
+pages that queries for every zone read (the tables and every image with its
+record header), the RAM (\fBhw.physmem\fR), what queries for every zone need
+(the system, the loader, the Backend's heap at the limit and those pages) and
+the same with every zone in memory, the zones whose pages the RAM holds when the
+queries are spread over the store (about a page each), and 1 when the need is
+above the RAM (the server then says so at WARNING; see "The RAM for the store's
+pages" in \fBkaridns(8)\fR)
+.TP 8
 \fBstore.recon.available\fR
 1 when the figures below are there (the Backend has a loader that speaks the
 store protocol)
@@ -1829,7 +1945,14 @@ Images refused by that check (the zone is rejected, \fBkarictl dbstatus
 <zone>\fR says why); images of a zone that was not in memory, which went to the
 store as they are (a background fill: no entry, no registry change; the zone is
 attached from its record when the first query comes); images installed as the
-zone's version in memory
+zone's version in memory.  \fB.resident\fR counts only these installs (the
+images a query fetched before the fill brought the zone, and zones that cannot
+go store-only), not the zones the fill has done: a zone that went store-only is
+attached from the store when queried and never counts in \fB.resident\fR, so
+\fB.resident\fR stops rising once the fill is complete.  Progress of a first
+fill is \fBstore.zones.stored\fR (zones with an image in the store; it reaches
+the zone count when the fill is complete), or \fB.store_only\fR +
+\fB.resident\fR against the number of zones, never \fB.resident\fR alone
 .TP 8
 \fBxfr.view\fR, \fBxfr.records\fR, \fBxfr.image_bytes\fR, \fBxfr.puts\fR, \fBxfr.puts_uptodate\fR, \fBxfr.put_nospc\fR, \fBxfr.put_errors\fR, \fBxfr.state_writes\fR, \fBxfr.state_stale\fR, \fBxfr.state_skipped\fR, \fBxfr.orphans_deleted\fR, \fBxfr.unstorable\fR, \fBxfr.restored\fR, \fBxfr.restored_expired\fR, \fBxfr.file_won\fR, \fBxfr.restore_bad\fR, \fBxfr.restore_identity\fR, \fBxfr.restore_pending\fR, \fBxfr.restore_ms\fR, \fBxfr.restore_timeouts\fR, \fBxfr.gc_deleted\fR, \fBxfr.stale_capped\fR
 0.7, the \fBsecondaries:\fR part of the text form: the copies of the secondary

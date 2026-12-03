@@ -11,7 +11,7 @@ TEST_DIR="ttl_suffix_test_dir"
 
 [ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/dag" ] && [ -x "$BIN_DIR/karicheck" ] || {
     echo "[*] Building required binaries (karidns, dag, karicheck)..."
-    [ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/dag" ] && [ -x "$BIN_DIR/karicheck" ] || make -C "$BIN_DIR" karidns dag karicheck
+    [ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/dag" ] && [ -x "$BIN_DIR/karicheck" ] || kari_make -C "$BIN_DIR" karidns dag karicheck
 }
 
 rm -rf "$SCRIPT_DIR/$TEST_DIR"

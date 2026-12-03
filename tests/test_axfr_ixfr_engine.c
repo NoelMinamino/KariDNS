@@ -1150,8 +1150,8 @@ static size_t xfr_put_rr(uint8_t *p, size_t cap, size_t off, const char *owner, 
 
 /* S5 B-2: an RR of a transfer that cannot be written in wire format (a TXT with no RDATA) is dropped with a warning,
  * the rest of the zone is published. */
-static void test_handle_axfr_event_drops_unencodable(void) {
-    printf("[TEST] AXFR/IXFR: AXFR-in with a TXT without RDATA is refused...\n");
+static void axfr_refuses_rr(const char *what, uint16_t type, const uint8_t *bad_rd, uint16_t bad_len) {
+    printf("[TEST] AXFR/IXFR: AXFR-in with %s is refused...\n", what);
 
     zone_db_entry_t entry;
     memset(&entry, 0, sizeof(entry));
@@ -1179,7 +1179,7 @@ static void test_handle_axfr_event_drops_unencodable(void) {
     p1[off++] = 0; p1[off++] = 252; p1[off++] = 0; p1[off++] = 1;
     off = xfr_put_rr(p1, sizeof(p1), off, "drop.example.", 6, soa_rd, (uint16_t)sl);
     off = xfr_put_rr(p1, sizeof(p1), off, "www.drop.example.", 1, a_rd, 4);
-    off = xfr_put_rr(p1, sizeof(p1), off, "bad.drop.example.", 16, NULL, 0);
+    off = xfr_put_rr(p1, sizeof(p1), off, "bad.drop.example.", type, bad_rd, bad_len);
     off = xfr_put_rr(p1, sizeof(p1), off, "drop.example.", 6, soa_rd, (uint16_t)sl);
 
     tcp_stream_ctx_t stream_ctx;
@@ -1201,7 +1201,13 @@ static void test_handle_axfr_event_drops_unencodable(void) {
     zone_arena_destroy(test_zone_slot(&entry, 1));
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
-    printf("  -> AXFR-in empty TXT refused passed.\n");
+    printf("  -> AXFR-in %s refused passed.\n", what);
+}
+
+static void test_handle_axfr_event_drops_unencodable(void) {
+    axfr_refuses_rr("a TXT without RDATA", 16, NULL, 0);
+    static const uint8_t apl_bad[] = { 0x00, 0x01, 33, 0x01, 0x01 };     /* RFC 3123 4: IPv4 prefix 0-32 */
+    axfr_refuses_rr("an APL with a prefix of 33 for IPv4", 42, apl_bad, sizeof(apl_bad));
 }
 
 /* A fixed-size type (A, AAAA, NID, L32, L64, EUI48, EUI64: dns_rdata_fixed_len(), RFC 1035 3.4.1, RFC 3596 2.2,

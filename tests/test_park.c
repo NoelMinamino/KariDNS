@@ -1255,10 +1255,12 @@ static void test_cold_handoff(void) {
   uint8_t pay[64];
   memset(pay, 0x5A, sizeof(pay));
   udp_ipc_t ipc = mk_ipc(3);
-  CHECK(!park_cold_fits(&t, "default", "www.c1.test."));           /* (no worker yet: no table of names) */
+  CHECK(!park_cold_fits(&t, 5, "default", "www.c1.test."));        /* (no worker yet: no table of names) */
   park_set_worker(&t, 13);
-  CHECK(park_cold_fits(&t, "default", "www.c1.test."));
-  CHECK(!park_cold_fits(&t, "", "www.c1.test.") && !park_cold_fits(&t, "default", ""));
+  CHECK(park_cold_fits(&t, 5, "default", "www.c1.test.") && park_cold_fits(&t, 0, "default", "www.c1.test.") && park_cold_fits(&t, PARK_COLD_SID_MAX - 1, "default", "www.c1.test."));
+  /* re-audit L-3: a view id park_cold_ask() cannot carry is no hand-off here either (the query is looked up again, waiting for the disk, not parked to wait out park-timeout) */
+  CHECK(!park_cold_fits(&t, PARK_COLD_SID_MAX, "default", "www.c1.test.") && !park_cold_fits(&t, -1, "default", "www.c1.test.") && !park_cold_fits(&t, 0xFFFF, "default", "www.c1.test."));
+  CHECK(!park_cold_fits(&t, 5, "", "www.c1.test.") && !park_cold_fits(&t, 5, "default", ""));
   uint64_t asked0, stale0, asked, stale, shed0_, shed_;
   park_cold_counts(&asked0, &stale0, &shed0_);
   park_attach_req_t q;

@@ -13,8 +13,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 KARIDNS="${KARIDNS:-$BASE_DIR/karidns}"
 DAG="${DAG:-$BASE_DIR/dag}"
-[ -x "$KARIDNS" ] || make -C "$BASE_DIR" karidns >/dev/null 2>&1
-[ -x "$DAG" ] || make -C "$BASE_DIR" dag >/dev/null 2>&1
+[ -x "$KARIDNS" ] || kari_make -C "$BASE_DIR" karidns >/dev/null 2>&1
+[ -x "$DAG" ] || kari_make -C "$BASE_DIR" dag >/dev/null 2>&1
 
 TMP_DIR="$(mktemp -d /tmp/dag_output_compat.XXXXXX)"
 PORT=$(kari_port 0 $((38000 + $$ % 5000)))
@@ -76,7 +76,7 @@ zone "example.com" { type master; file "$TMP_DIR/example.com.zone"; };
 EOF
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" || true
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "FAIL: karidns did not start"; cat "$TMP_DIR/karidns.log"; exit 1
 fi

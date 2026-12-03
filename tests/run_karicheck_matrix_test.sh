@@ -18,6 +18,7 @@
 # ==============================================================================
 set -u
 
+. "$(cd "$(dirname "$0")" && pwd)/lib_proc.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
@@ -25,7 +26,7 @@ cd "$ROOT_DIR"
 KC="${KARICHECK:-./karicheck}"
 if [ ! -x "$KC" ]; then
     echo "[+] Building karicheck..."
-    make karicheck >/dev/null 2>&1 || { echo "FAIL: cannot build karicheck"; exit 1; }
+    kari_make karicheck >/dev/null 2>&1 || { echo "FAIL: cannot build karicheck"; exit 1; }
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/karicheck_matrix.XXXXXX")"
@@ -160,6 +161,12 @@ zone_case lp_other    0 "0 error(s), 0 warning(s)" 'l LP 10 l64.z.example.'
 zone_case tlsa_len    1 "TLSA data does not have the size of its matching type" 't TLSA 3 1 1 AABB'
 zone_case hinfo_three 1 "HINFO requires exactly 2 parameters" 'h HINFO "a" "b" "c"'
 zone_case svcb_nda    1 "no-default-alpn without alpn (RFC 9460 7.1.1)" 's SVCB 1 . no-default-alpn'
+# RFC 3123 5: a malformed text APL is an error of its line (it was dropped at publish); no items is valid
+zone_case apl_prefix  1 "APL item is not [!]family:address/prefix" 'a APL 1:192.0.2.0/33'
+zone_case apl_family  1 "(RFC 3123 section 5)" 'a APL 3:192.0.2.0/8'
+zone_case apl_garbage 1 "APL item is not [!]family:address/prefix" 'a APL 1:192.0.2.0/24 garbage'
+zone_case apl_good    0 "0 error(s), 0 warning(s)" 'a APL 1:192.0.2.0/24 !2:2001:db8::/32'
+zone_case apl_empty   0 "0 error(s), 0 warning(s)" 'a APL'
 
 # ---- DNSSEC parameter errors -------------------------------------------------------------------------
 zone_case n3p_optout  1 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'

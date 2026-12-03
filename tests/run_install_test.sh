@@ -22,7 +22,7 @@
 #      compiled by a stub compiler (CC=, which writes each -o file), so that nothing real is compiled;
 #   7. (FreeBSD with pkg) build_pkg.sh --no-build, for karidns and for the database package of the drivers the built loader has, lists exactly the
 #      files make install stages for its targets, with the same modes and root:wheel, also when the environment sets BINDIR, MANDIR, BINMODE,
-#      ... (pkg_stage passes every one); conflicts with the three other server packages, provides karicheck (and karidns-zone), creates the user
+#      ... (pkg_stage passes every one); no `conflicts` (pkg 2.9 cannot register one that names a package which is not installed), provides karicheck (and karidns-zone), creates the user
 #      karidns before it installs and /var/run/karidns after (not /var/log/named: the rc script makes it for the user of the configuration);
 #      with npm, node24 and bind-tools the signer and WebAdmin packages likewise (their requires); no user is created here: no package is
 #      installed.
@@ -56,8 +56,9 @@ cp -R webadmin/bin webadmin/lib webadmin/ui webadmin/package.json webadmin/packa
 cp -R node/lib node/package.json "$S/node/"
 COMPS=""
 SERVER_BINS="karidns karictl karicheck karidns-tapstat"
+DAG_BINS="dag dnsqps"
 have() { for b in "$@"; do [ -x "$b" ] || return 1; done; }
-if have $SERVER_BINS dag; then COMPS="server dag"; cp -p $SERVER_BINS dag "$S/"; elif have dag; then COMPS="dag"; cp -p dag "$S/"; fi
+if have $SERVER_BINS $DAG_BINS; then COMPS="server dag"; cp -p $SERVER_BINS $DAG_BINS "$S/"; elif have $DAG_BINS; then COMPS="dag"; cp -p $DAG_BINS "$S/"; fi
 [ -n "$COMPS" ] || { echo "SKIP: neither the server nor dag is built (make all)"; exit 0; }
 case " $COMPS " in *" server "*) ;; *) note "the server is not built: only dag is installed (make all for the rest)" ;; esac
 HAVE_DB=no
@@ -290,7 +291,7 @@ printf '#!/bin/sh\necho stub\n' > "$out" && chmod 755 "$out"
 EOF
 chmod 755 "$T/cc"
 cd "$B" || exit 1
-if sh ./configure > "$T/cfg.out" 2>&1 && make CC="$T/cc" > "$T/mk.out" 2>&1; then ok "./configure; make (stub compiler): $(for b in $SERVER_BINS dag; do [ -x "$b" ] && printf '%s ' "$b"; done)"; else bad "./configure; make" "$(tail -5 "$T/cfg.out" "$T/mk.out")"; fi
+if sh ./configure > "$T/cfg.out" 2>&1 && make CC="$T/cc" > "$T/mk.out" 2>&1; then ok "./configure; make (stub compiler): $(for b in $SERVER_BINS $DAG_BINS; do [ -x "$b" ] && printf '%s ' "$b"; done)"; else bad "./configure; make" "$(tail -5 "$T/cfg.out" "$T/mk.out")"; fi
 BDRV=$(sed -n 's/^DB_DRIVERS = //p' config.mk)
 D=$T/stage-doc
 if [ -n "$BDRV" ]; then
@@ -341,8 +342,7 @@ grep -q 'install -d -o root -g wheel -m 0755 /var/run/karidns' "$M" && ok "post-
 grep -q 'install -d -o root -g wheel -m 0755 /var/db/karidns' "$M" && ok "post-install makes /var/db/karidns (the default zone store is made in it)" || bad "post-install: no /var/db/karidns"
 grep -o '"post-install":"[^"]*"' "$M" | grep -q 'log/named' && bad "post-install makes /var/log/named (the rc script makes it, for the user of the configuration)" || ok "...and leaves /var/log/named to the rc script"
 pkg info -R -F "$P"/out/karidns-9.9.9-*.pkg > "$T/raw" 2> /dev/null
-for c in karidns-sqlite3 karidns-postgresql karidns-db; do grep -q "\"$c\"" "$T/raw" || bad "karidns does not conflict with $c"; done
-sed -n '/^conflicts/,/]/p' "$T/raw" | grep -q '"karidns"' && bad "karidns conflicts with itself" || ok "karidns conflicts with the three database packages"
+grep -q "^conflicts" "$T/raw" && bad "the manifest of karidns lists conflicts (pkg 2.9 fails to add a package whose conflicts name one that is not installed)" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "karidns lists no conflicts (the shared files keep the four packages apart)"
 sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karicheck"' && ! sed -n '/^provides/,/]/p' "$T/raw" | grep -q karidns-zone && ok "...provides karicheck, not karidns-zone" || bad "provides of karidns" "$(sed -n '/^provides/,/]/p' "$T/raw")"
 grep -q 'type: "remove"' "$T/raw" && grep -q 'pw userdel karidns' "$T/raw" && ok "...and says on removal that the user karidns is left" || bad "no removal message"
 case $("$ROOT/karidns-dbloader" --drivers 2> /dev/null | tr '\n' ' ') in
@@ -360,7 +360,7 @@ if [ $HAVE_DB = yes ] && [ -n "$V" ]; then
     pkgcheck "$N" "$(ls "$P"/out/$N-9.9.9-*.pkg)" "$P/s2"
     pkg info -R -F "$P"/out/$N-9.9.9-*.pkg > "$T/raw" 2> /dev/null
     sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-zone"' && ok "$N provides karidns-zone" || bad "$N does not provide karidns-zone"
-    sed -n '/^conflicts/,/]/p' "$T/raw" | grep -q '"karidns"' && ! sed -n '/^conflicts/,/]/p' "$T/raw" | grep -q "\"$N\"" && ok "$N conflicts with karidns and not with itself" || bad "conflicts of $N" "$(sed -n '/^conflicts/,/]/p' "$T/raw")"
+    grep -q "^conflicts" "$T/raw" && bad "the manifest of $N lists conflicts" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "$N lists no conflicts"
 else
     note "the built loader has no drivers of a package: the database package"
 fi

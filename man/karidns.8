@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-03" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -449,6 +449,116 @@ The Backend always has threads that nap for milliseconds.
 an external process that the operator runs, and the same FreeBSD 14 swap-out
 applies to it: a plugin that answers queries should not sleep longer than 2 s
 either (a timeout of a second on its wait is enough).
+.SS Thread names (0.7)
+Every process of the server and every thread has a short name that says its
+role, so that \fBprocstat \-t <pid>\fR, \fBps \-H \-o tdname \-p <pid>\fR,
+\fBtop \-H\fR (the \fB\-H\fR threads view) and dtrace
+(\fBcurthread\->td_name\fR) can tell them apart. The names are set by the thread
+itself when it starts (\fBdns_thread_name.h\fR), also in the Backend:
+\fBthr_set_name(2)\fR is allowed in capability mode. \fBps\fR leaves
+\fBtdname\fR empty for a process with one thread (the manager, the broker, the
+routers, the loader before it starts threads); \fBprocstat \-t\fR shows it. A
+name has at most 15 characters. A number counts from 0.
+.PP
+.TS
+lbw(22) lbw(23) lbw(23)
+lw(22) lw(23) lw(23).
+\&Name	\&Where	\&Role
+_
+\&\fBkd\-manager\fR	\&manager process	T{
+supervises the children, relays signals and the plugins' UP messages
+T}
+\&\fBkd\-broker\fR	\&connect broker process	T{
+opens the sockets that the Backend may not open (transfers, NOTIFY over TCP,
+forward zones, dnstap)
+T}
+\&\fBkd\-router\fR*N*	\&one process per router	T{
+UDP router: moves the queries to the workers and the replies to the clients
+T}
+\&\fBkd\-backend\fR	T{
+Backend process, main thread
+T}	T{
+starts the threads below, then waits for the end
+T}
+\&\fBkd\-worker\fR*N*	\&Backend	T{
+worker: parses a query and builds the answer
+T}
+\&\fBkd\-control\fR	\&Backend	T{
+control channel (\fBkarictl\fR), reloads, the writer of the configuration and of
+the zones
+T}
+\&\fBkd\-aio\fR*N*	\&Backend	T{
+asynchronous I/O task pool
+T}
+\&\fBkd\-qlog\fR, \fBkd\-rsplog\fR	\&Backend	T{
+writers of the query log and the response log
+T}
+\&\fBkd\-dnstap\fR	\&Backend	\&dnstap sender
+\&\fBkd\-gc\fR, \fBkd\-glue\fR	\&Backend	T{
+RCU snapshot reclaim, glue rebuild
+T}
+\&\fBkd\-alias\fR	\&Backend	T{
+PowerDNS ALIAS expansion refresh
+T}
+\&\fBkd\-axfr\fR, \fBkd\-axfrbg\fR	\&Backend	T{
+one zone transfer to a client, background transfer from a primary
+T}
+\&\fBkd\-notify\fR	\&Backend	T{
+NOTIFY over TCP (one thread per job)
+T}
+\&\fBkd\-xfrrestore\fR	\&Backend	T{
+restore of the transfer store after a start
+T}
+T{
+\fBkd\-ingest\fR, \fBkd\-build\fR*N*, \fBkd\-cache\fR
+T}	T{
+Backend (database zones)
+T}	T{
+the zone stream from the loader, the builders of the zone images, the
+memory-limit manager
+T}
+\&\fBkd\-recon\fR	T{
+Backend (database zones)
+T}	T{
+reconcile pass: decodes the manifest pages from the loader
+T}
+T{
+\fBkd\-attprep\fR, \fBkd\-attach\fR*N*, \fBkd\-hot\fR*N*, \fBkd\-ticker\fR
+T}	T{
+Backend (database zones)
+T}	T{
+zone registry: next table prepared outside the lock, attach of zones, hot-zone
+loading, end of the first fill
+T}
+T{
+\fBkd\-resid\fR, \fBkd\-readahead\fR, \fBkd\-spill\fR, \fBkd\-regrow\fR
+T}	\&Backend (zone store)	T{
+residency bits, background read of the zone table, spill of a delta, regrow of
+the index
+T}
+T{
+\fBkd\-commit\fR, \fBkd\-ckpt\fR, \fBkd\-fltab\fR, \fBkd\-flseg\fR
+T}	\&Backend (zone store)	T{
+the flusher threads: journal commit, checkpoint, table and segment preallocation
+T}
+\&\fBkd\-loader\fR	T{
+\fBkaridns\-dbloader\fR main thread
+T}	T{
+reads the database and streams the zones
+T}
+T{
+\fBkd\-ldwork\fR*N*, \fBkd\-ldfetch\fR*N*, \fBkd\-ldio\fR
+T}	\&\fBkaridns\-dbloader\fR	T{
+database reader threads, fetch workers, the fetch stream
+T}
+T{
+\fBkd\-testhold\fR, \fBkd\-testrcu\fR
+T}	\&Backend	T{
+test hooks only (\fBkarictl\fR test commands)
+T}
+.TE
+.PP
+\fBtests/run_thread_names_test.sh\fR checks the names on a running server.
 .SH ROLLBACK (karictl rollback)
 A reload with a mistake in the zone file, or a bad change in the database, is
 served at once. \fBkarictl rollback <zone> [view] [local]\fR puts the zone back
@@ -1127,7 +1237,10 @@ SMIMEA hash sizes, which KariDNS does. \fBkaricheck zone\fR reports each
 (\fBzone.ds.digest\-length\fR, \fBzone.sshfp.fingerprint\-length\fR,
 \fBzone.caa.tag\-syntax\fR, \fBzone.zonemd.digest\-length\fR,
 \fBzone.tlsa.data\-length\fR; a text form the parser refuses is
-\fBzone.syntax\fR).
+\fBzone.syntax\fR). A text APL item that is not \fB[!]family:address/prefix\fR
+(family 1 or 2, a prefix in range, RFC 3123 \[u00A7]5) is an error of its line,
+\fBzone.apl.item\fR, as the same RDATA is refused in the other forms; an APL
+with no items is valid.
 .IP \(bu 2
 \fB\fB\e# <length> <hex>\fB\fR (RFC 3597 \[u00A7]5): the hex digits may be split
 over any number of tokens, for every type, as far as the limit of a record line

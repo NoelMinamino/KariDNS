@@ -986,10 +986,11 @@ static void cold_words_get(const _Atomic uint64_t *src, char *dst, size_t words)
   }
 }
 
-bool park_cold_fits(const park_table_t *t, const char *view, const char *name) {
+bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char *name) {
   size_t vl, zl;
   const int w = t->att_w;
-  return w >= 0 && w < PARK_MAX_WORKERS && atomic_load_explicit(&g_cold[w], memory_order_acquire) != NULL && key_fits(view, name, &vl, &zl);
+  return w >= 0 && w < PARK_MAX_WORKERS && sid >= 0 && sid < PARK_COLD_SID_MAX && atomic_load_explicit(&g_cold[w], memory_order_acquire) != NULL &&
+         key_fits(view, name, &vl, &zl);   /* (re-audit L-3: the limits of park_cold_ask(), so that a query it would not hand off is not parked to wait out park-timeout) */
 }
 
 static uint64_t cold_word(int32_t idx, uint64_t seq, uint16_t sid) {
@@ -1012,7 +1013,7 @@ int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const
   size_t vl, zl;
   const int w = t->att_w;
   cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
-  if (!tab || idx < 0 || (uint32_t)idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) || sid < 0 || sid >= 0x4000 || !key_fits(view, name, &vl, &zl)) return 1;     /* (no hand-off: the query waits for its deadline; park_cold_fits() said so before) */
+  if (!tab || idx < 0 || (uint32_t)idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) || sid < 0 || sid >= PARK_COLD_SID_MAX || !key_fits(view, name, &vl, &zl)) return 1;     /* (no hand-off: the query waits for its deadline; park_cold_fits() said so before) */
   cold_slot_t *s = &tab[idx];
   const uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
   atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);                   /* odd: being written */

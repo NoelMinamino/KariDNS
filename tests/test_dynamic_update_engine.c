@@ -372,8 +372,8 @@ static void test_handle_dynamic_update_pipeline(void) {
 
 /* S5 B-2: an RR of an UPDATE that cannot be written in wire format (a TXT with no RDATA, RFC 1035 §3.3.14 wants at
  * least one character-string) is dropped with a warning and the rest of the UPDATE is applied. */
-static void test_handle_dynamic_update_drops_unencodable(void) {
-    printf("[TEST] Dynamic Update: a TXT without RDATA is FORMERR, nothing is applied...\n");
+static void update_refuses_rr(const char *what, uint16_t type, const uint8_t *bad_rd, uint16_t bad_len) {
+    printf("[TEST] Dynamic Update: %s is FORMERR, nothing is applied...\n", what);
 
     zone_db_entry_t entry;
     memset(&entry, 0, sizeof(entry));
@@ -401,12 +401,13 @@ static void test_handle_dynamic_update_drops_unencodable(void) {
     pkt[off++] = 0; pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0x2C;
     pkt[off++] = 0; pkt[off++] = 4;
     pkt[off++] = 192; pkt[off++] = 0; pkt[off++] = 2; pkt[off++] = 7;
-    // 2. add bad.example.com. TXT with RDLENGTH 0
+    // 2. add bad.example.com. with RDATA that is not RDATA of its type
     pkt[off++] = 3; memcpy(&pkt[off], "bad", 3); off += 3;
     memcpy(&pkt[off], zname, sizeof(zname)); off += sizeof(zname);
-    pkt[off++] = 0; pkt[off++] = 16; pkt[off++] = 0; pkt[off++] = 1;
+    pkt[off++] = (uint8_t)(type >> 8); pkt[off++] = (uint8_t)type; pkt[off++] = 0; pkt[off++] = 1;
     pkt[off++] = 0; pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0x2C;
-    pkt[off++] = 0; pkt[off++] = 0;
+    pkt[off++] = (uint8_t)(bad_len >> 8); pkt[off++] = (uint8_t)bad_len;
+    if (bad_len) { memcpy(&pkt[off], bad_rd, bad_len); off += bad_len; }
 
     /* 0.7: a TXT without a <character-string> (RFC 1035 3.3.14: one or more) is not TXT RDATA: FORMERR, nothing applied
      * (it used to be dropped as unencodable and the rest applied) */
@@ -422,9 +423,10 @@ static void test_handle_dynamic_update_drops_unencodable(void) {
     size_t off2 = 12 + sizeof(zname) + 4;
     pkt[off2++] = 3; memcpy(&pkt[off2], "bad", 3); off2 += 3;
     memcpy(&pkt[off2], zname, sizeof(zname)); off2 += sizeof(zname);
-    pkt[off2++] = 0; pkt[off2++] = 16; pkt[off2++] = 0; pkt[off2++] = 1;
+    pkt[off2++] = (uint8_t)(type >> 8); pkt[off2++] = (uint8_t)type; pkt[off2++] = 0; pkt[off2++] = 1;
     pkt[off2++] = 0; pkt[off2++] = 0; pkt[off2++] = 1; pkt[off2++] = 0x2C;
-    pkt[off2++] = 0; pkt[off2++] = 0;
+    pkt[off2++] = (uint8_t)(bad_len >> 8); pkt[off2++] = (uint8_t)bad_len;
+    if (bad_len) { memcpy(&pkt[off2], bad_rd, bad_len); off2 += bad_len; }
     uint32_t serial_before = atomic_load_explicit(&entry.serial, memory_order_acquire);
     assert(handle_dynamic_update(pkt, off2, &entry, "127.0.0.1", "key") == 1);
     assert(atomic_load_explicit(&entry.serial, memory_order_acquire) == serial_before);
@@ -434,7 +436,14 @@ static void test_handle_dynamic_update_drops_unencodable(void) {
     zone_arena_destroy(test_zone_slot(&entry, 1));
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
-    printf("  -> empty TXT refused passed.\n");
+    printf("  -> %s refused passed.\n", what);
+}
+
+static void test_handle_dynamic_update_drops_unencodable(void) {
+    update_refuses_rr("a TXT without RDATA", 16, NULL, 0);
+    /* APL (RFC 3123 4): family 1 with a prefix of 33, and AFDLENGTH 1 with the AFDPART "01" (a zero octet last would be refused too) */
+    static const uint8_t apl_bad[] = { 0x00, 0x01, 33, 0x01, 0x01 };
+    update_refuses_rr("an APL with a prefix of 33 for IPv4", 42, apl_bad, sizeof(apl_bad));
 }
 
 static void test_send_notify_to_all_comprehensive(void) {
