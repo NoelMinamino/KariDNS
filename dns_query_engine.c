@@ -3211,8 +3211,8 @@ void build_zone_response_cache(zone_version_t *arena, server_config_t *cfg, cons
   if (zcfg) {
     if (zext(zcfg)->location_tags != NULL && zext(zcfg)->location_tag_count > 0) return;
     if (zext(zcfg)->ecs_tags != NULL && zext(zcfg)->ecs_tag_count > 0) return;
-    if (zcfg->type && strcasecmp(zcfg->type, "master") != 0 && strcasecmp(zcfg->type, "primary") != 0 &&
-        strcasecmp(zcfg->type, "slave") != 0 && strcasecmp(zcfg->type, "secondary") != 0) return;
+    if (zcfg->type && !dns_ascii_case_eq(zcfg->type, "master") && !dns_ascii_case_eq(zcfg->type, "primary") &&
+        !dns_ascii_case_eq(zcfg->type, "slave") && !dns_ascii_case_eq(zcfg->type, "secondary")) return;
   }
   if (cfg) {
     if (cfg->location_tags != NULL && cfg->location_tag_count > 0) return;

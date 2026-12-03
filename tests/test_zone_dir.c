@@ -45,6 +45,9 @@ static int g_checks = 0, g_failed = 0;
 
 static _Atomic bool g_stop;
 static _Atomic long g_reads, g_bad;
+/* 0.7: the deep zone the writer adds once during the run and never deletes (set after its snapshot is published) */
+#define STABLE_ZONE "s5.s4.s3.stable.test."
+static _Atomic bool g_stable_in;
 static pthread_barrier_t g_start;
 
 static void zname(int i, char *buf, size_t n) { snprintf(buf, n, "z%d.test.", i); }
@@ -59,6 +62,7 @@ static void *reader(void *arg) {
     static __thread void *seen[WALK_MAX];
     pthread_barrier_wait(&g_start);
     for (unsigned loop = 0; !atomic_load(&g_stop); loop++) {
+        const bool stable_in = atomic_load_explicit(&g_stable_in, memory_order_acquire);   /* (before the snapshot: one taken after it has the zone) */
         rcu_aux_read_lock();
         zone_db_snapshot_t *snap = acquire_zone_snapshot();
         view_snapshot_t *view = snapshot_find_view(snap, "default");
@@ -79,6 +83,22 @@ static void *reader(void *arg) {
                 /* the zone that holds www.sub.zN.test. is zN.test. itself (there is no other zone above it) */
                 if (!en || !domain_names_match_ci(en->domain, nm)) atomic_fetch_add(&g_bad, 1);
             }
+            /* 0.7: the query path's lookup (zref_find_suffix(), with the depth skip of the heap table) under the 3- and 5-label zones the
+             * writer adds and deletes (c.zN.test., a.b.c.zN.test.): what it finds is a zone of the name, and the deep zone that stays is always found */
+            char dq[160];
+            snprintf(dq, sizeof(dq), "www.a.b.c.%s", nm);
+            zref_t zr;
+            if (zref_find_suffix(view, dq, &zr)) {
+                char c3[96], c5[112];
+                snprintf(c3, sizeof(c3), "c.%s", nm);
+                snprintf(c5, sizeof(c5), "a.b.c.%s", nm);
+                const char *zn = zr.el ? zr.el->name : NULL;
+                if (!zn || !zr.entry || !(domain_names_match_ci(zn, nm) || domain_names_match_ci(zn, c3) || domain_names_match_ci(zn, c5)) ||
+                    !domain_names_match_ci(zr.entry->domain, zn))
+                    atomic_fetch_add(&g_bad, 1);
+            }
+            if (stable_in && (!zref_find_suffix(view, "www.q." STABLE_ZONE, &zr) || !zr.el || !domain_names_match_ci(zr.el->name, STABLE_ZONE)))
+                atomic_fetch_add(&g_bad, 1);
             atomic_fetch_add(&g_reads, 1);
         }
         if (view && loop % 4 == 0) {
@@ -239,6 +259,49 @@ static void test_depth_skip(void) {
         if (g_depth_live[i]) depth_set(i, false);
     (void)snapshot_apply_db_delta();
     depth_check_all("all deleted");
+
+    /* zdir_elem.klen is one octet: every source refuses a zone name of more than 255 characters of text (the configuration, a catalog member, the
+     * loader stream and the registry), so the longest name the directory gets is 255 characters with its dot (klen 254).  It is found; one more
+     * character is refused by the registry (and never put in the directory with a cut klen). */
+    for (int extra = 0; extra <= 1; extra++) {
+        char ln[300], q[320];
+        size_t k = 0;
+        for (int lab = 0; lab < 2; lab++) {
+            for (int i = 0; i < 60; i++) {
+                ln[k++] = '\\';
+                ln[k++] = '.';
+            }
+            ln[k++] = '.';
+        }
+        const char *tail = extra ? "longtestnamex." : "longtestname.";
+        memcpy(ln + k, tail, strlen(tail) + 1);
+        CHECK(strlen(ln) == (size_t)(255 + extra));
+        snprintf(q, sizeof(q), "www.%s", ln);
+        zone_db_entry_t *e = mk_named(ln);
+        CHECK(e != NULL);
+        if (!e) continue;
+        uint8_t dg[32] = { 9 };
+        const int rc = dbreg_commit("default", ln, e, true, 7000 + extra, 1, dg, NULL);
+        if (extra) {
+            CHECK(rc != 0);                                        /* (refused: no element with a cut klen) */
+            if (rc != 0) free_zone_db_entry(e);
+            continue;
+        }
+        CHECK(rc == 0);
+        if (rc != 0) {
+            free_zone_db_entry(e);
+            continue;
+        }
+        (void)snapshot_apply_db_delta();
+        rcu_aux_read_lock();
+        view_snapshot_t *view = snapshot_find_view(acquire_zone_snapshot(), "default");
+        zref_t z;
+        CHECK(view && zref_find_suffix(view, q, &z) && z.el && domain_names_match_ci(z.el->name, ln) && z.el->klen == 254);
+        CHECK(view && zref_find_suffix(view, ln, &z) && z.el && domain_names_match_ci(z.el->name, ln));
+        rcu_aux_read_unlock();
+        CHECK(dbreg_delete("default", ln, 7000) == 1);
+        (void)snapshot_apply_db_delta();
+    }
 }
 
 int main(void) {
@@ -253,7 +316,7 @@ int main(void) {
     for (long i = 0; i < READERS; i++) pthread_create(&th[i], NULL, reader, (void *)(i + 1));
     pthread_barrier_wait(&g_start);
 
-    static bool live[NZ];
+    static bool live[NZ], deep3[NZ], deep5[NZ];
     uint8_t dg[32] = { 1 };
     unsigned seed = 12345;
     long ops = 0, deltas = 0;
@@ -279,6 +342,33 @@ int main(void) {
                 CHECK(dbreg_delete("default", nm, 1000 + j) == 1);
                 live[j] = false;
             }
+            /* 0.7: deep zones under some of them come and go (the table's depth rises during the readers' lookups, and stays an upper bound) */
+            if (j % 7 == 0) {
+                char d3[96], d5[112];
+                snprintf(d3, sizeof(d3), "c.%s", nm);
+                snprintf(d5, sizeof(d5), "a.b.c.%s", nm);
+                const bool w3 = ((seed >> 13) & 1) != 0, w5 = ((seed >> 14) & 1) != 0;
+                if (w3 != deep3[j]) {
+                    if (w3) {
+                        zone_db_entry_t *e = mk_named(d3);
+                        if (e && dbreg_commit("default", d3, e, true, 3000 + j, 1, dg, NULL) == 0) deep3[j] = true;
+                        else if (e) free_zone_db_entry(e);
+                    } else {
+                        CHECK(dbreg_delete("default", d3, 3000 + j) == 1);
+                        deep3[j] = false;
+                    }
+                }
+                if (w5 != deep5[j]) {
+                    if (w5) {
+                        zone_db_entry_t *e = mk_named(d5);
+                        if (e && dbreg_commit("default", d5, e, true, 4000 + j, 1, dg, NULL) == 0) deep5[j] = true;
+                        else if (e) free_zone_db_entry(e);
+                    } else {
+                        CHECK(dbreg_delete("default", d5, 4000 + j) == 1);
+                        deep5[j] = false;
+                    }
+                }
+            }
             ops++;
             if (ops % 37 == 0) {
                 (void)snapshot_apply_db_delta();
@@ -287,6 +377,12 @@ int main(void) {
         }
         (void)snapshot_apply_db_delta();
         deltas++;
+        if (round == 5) {                                  /* the deep zone that stays: committed and published, then the readers expect it */
+            zone_db_entry_t *e = mk_named(STABLE_ZONE);
+            CHECK(e && dbreg_commit("default", STABLE_ZONE, e, true, 9000, 1, dg, NULL) == 0);
+            (void)snapshot_apply_db_delta();
+            atomic_store_explicit(&g_stable_in, true, memory_order_release);
+        }
         if (round % 10 == 9) {
             gc_snapshot_wait_idle();                       /* the older snapshots are drained: their garbage is freed while readers run */
             zone_retire_process(false);
@@ -294,6 +390,16 @@ int main(void) {
     }
     atomic_store(&g_stop, true);
     for (int i = 0; i < READERS; i++) pthread_join(th[i], NULL);
+    /* the deep zones leave (the count at the end is of zN.test. and static.test.) */
+    for (int j = 0; j < NZ; j++) {
+        char nm[64], d3[96], d5[112];
+        zname(j, nm, sizeof(nm));
+        snprintf(d3, sizeof(d3), "c.%s", nm);
+        snprintf(d5, sizeof(d5), "a.b.c.%s", nm);
+        if (deep3[j]) CHECK(dbreg_delete("default", d3, 3000 + j) == 1);
+        if (deep5[j]) CHECK(dbreg_delete("default", d5, 4000 + j) == 1);
+    }
+    CHECK(dbreg_delete("default", STABLE_ZONE, 9000) == 1);
     printf("  %ld operations, %ld deltas, %ld lookups by %d readers, %ld inconsistencies\n", ops, deltas, atomic_load(&g_reads), READERS,
            atomic_load(&g_bad));
     CHECK(atomic_load(&g_bad) == 0);

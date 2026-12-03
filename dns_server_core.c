@@ -4631,8 +4631,8 @@ process_tcp_client: ;
             }
           }
           bool is_synthetic_zone = (zcfg && zcfg->type &&
-                                    (strcasecmp(zcfg->type, "program") == 0 ||
-                                     strcasecmp(zcfg->type, "forward") == 0));
+                                    (dns_ascii_case_eq(zcfg->type, "program") ||
+                                     dns_ascii_case_eq(zcfg->type, "forward")));
 
           /* zone-tcp-*: zcfg は QNAME がゾーン頂点と一致したときだけ見つかるので
            * (AXFR/IXFR 用)、それ以外は QNAME を含む最も近いゾーンを引き直す。
@@ -5424,8 +5424,8 @@ STATIC_TEST int reload_readers_wait_ms(const server_config_t *cfg) {
     for (const zone_config_t *z = v->zones; z; z = z->next) {
       if (!z->type) continue;
       uint32_t t = 0;
-      if (strcasecmp(z->type, "program") == 0) t = zext(z)->program_timeout_ms > 0 ? zext(z)->program_timeout_ms : 2000;        /* (dns_plugin_sup.c) */
-      else if (strcasecmp(z->type, "forward") == 0) t = zext(z)->forward_timeout_ms > 0 ? zext(z)->forward_timeout_ms : 2000;  /* (dispatch_forward_zone()) */
+      if (dns_ascii_case_eq(z->type, "program")) t = zext(z)->program_timeout_ms > 0 ? zext(z)->program_timeout_ms : 2000;        /* (dns_plugin_sup.c) */
+      else if (dns_ascii_case_eq(z->type, "forward")) t = zext(z)->forward_timeout_ms > 0 ? zext(z)->forward_timeout_ms : 2000;  /* (dispatch_forward_zone()) */
       if (t > longest) longest = t;
     }
   uint64_t ms = (uint64_t)longest + RELOAD_WAIT_MARGIN_MS;

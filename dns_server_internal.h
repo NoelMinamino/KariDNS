@@ -595,13 +595,14 @@ struct zone_db_entry_s {
   _Atomic uint64_t publish_order;
   _Atomic(zone_x_t *) ext;      /* NULL until the zone needs it: zone_x(), zone_x_need() */
 };
-/* 0.7 form A profile: the four cache lines of an entry that a query reads (its kind and configuration, rcu, the counters, the expire fields and the
- * extension), asked for right after the zone lookup so that they come while the request is parsed (20000 zones: they are not in the cache).  A hint
- * only: no load, no fault.  NULL: nothing. */
+/* 0.7 form A profile: the cache lines of an entry that a query reads (its kind and configuration, rcu, the counters, the expire fields and the
+ * extension: the whole struct, 224 octets on amd64, so 4 or 5 lines as the allocator places it), asked for right after the zone lookup so that
+ * they come while the request is parsed (20000 zones: they are not in the cache).  From the line of the first octet to the line of the last (an
+ * entry is not 64-byte aligned).  A hint only: no load, no fault.  NULL: nothing. */
 static inline void zone_entry_prefetch(const zone_db_entry_t *e) {
   if (!e) return;
-  const char *p = (const char *)e;
-  for (size_t off = 0; off < sizeof(*e); off += 64) __builtin_prefetch(p + off);
+  const uintptr_t first = (uintptr_t)e & ~(uintptr_t)63, last = ((uintptr_t)e + sizeof(*e) - 1) & ~(uintptr_t)63;
+  for (uintptr_t a = first; a <= last; a += 64) __builtin_prefetch((const void *)a);
 }
 /* 制御チャネルで送る統計 (dns_wire.h、karictl も読む) も同じ長さで view 名を持つ */
 _Static_assert(sizeof(((zone_observatory_snapshot_t *)0)->view_name) == KARIDNS_VIEW_NAME_MAX,
