@@ -324,6 +324,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   its address suffix or prefix name (RFC 2874 §3.1.1) were served as they were; `karicheck zone` and the server now refuse them (`zone.x25.address`,
   `zone.gpos.coordinate`, `zone.rdata.type-name`, `zone.a6.fields`). An A6 with a prefix length of 128 was also served with the prefix name `.` instead of the
   name written in the line.
+- **`dnsqps` with `-Q` no longer spins a CPU per thread at moderate rates** (#387): a worker with a send slot of 50 microseconds or more (up to 20 kqps per
+  thread, 60 kqps with the default 3 threads) waits for the next slot in `ppoll()` (Linux, FreeBSD; `poll()` in milliseconds elsewhere, which keeps the old limit of 200
+  microseconds) instead of spinning on the clock. On a Raspberry Pi 4B (FreeBSD 15.1, sender on 2 CPUs, server on the other 2, -T 3): -Q 20k used 1.99 CPUs and
+  reached 17.9 kqps, now 0.65 CPU and 20.0 kqps; -Q 50k used 1.96 CPUs and reached 42 kqps, now 1.04 CPUs and 50.0 kqps; at 50k the p99 of the latency 1.0 ms -> 0.1 ms. At 200 kqps
+  (slots of 15 microseconds) it spins as before and the figures are the same.
 - **A malformed APL in the text of a zone file is an error of its line** (#381, re-audit L-2): a text item that is not `[!]family:address/prefix`
   with family 1 or 2 and a prefix in range (RFC 3123 §5), such as a prefix of 33 for IPv4, family 3 or an address of the other family, was accepted and the record
   dropped later with a warning, while the wire, `\#` and tinydns `:` forms refused it. `karicheck zone` and the server now refuse the line (`zone.apl.item`); an APL with
