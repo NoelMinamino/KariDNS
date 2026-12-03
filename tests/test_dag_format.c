@@ -369,7 +369,8 @@ static void test_round_trip_all_types(void) {
         zone_arena_t a;
         if (!parse_line(&a, ROUNDTRIP_LINES[i])) { fprintf(stderr, "the parser refuses the form of the test: %s\n", ROUNDTRIP_LINES[i]); assert(0); }
         uint8_t rd[4096]; size_t rdlen; uint16_t type;
-        if (!wire_rdata(&a, rd, sizeof(rd), &rdlen, &type)) { zone_arena_destroy(&a); continue; }
+        /* every form of the table must encode: a line that the parser takes but the encoder cannot write tested nothing (this was a silent skip) */
+        if (!wire_rdata(&a, rd, sizeof(rd), &rdlen, &type)) { fprintf(stderr, "the form of the test cannot be encoded: %s\n", ROUNDTRIP_LINES[i]); assert(0); }
         char mn[32]; strlcpy(mn, type_mnemonic(ROUNDTRIP_LINES[i]), sizeof(mn));
         zone_arena_destroy(&a);
 
@@ -402,7 +403,7 @@ static void test_round_trip_all_types(void) {
         zone_arena_destroy(&b);
     }
     fprintf(stderr, "round trip: %zu identical, %zu different/unreadable\n", checked, unreadable);
-    assert(checked + unreadable >= 85);
+    assert(checked + unreadable == N(ROUNDTRIP_LINES));
     assert(unreadable == 0);
     printf("  -> %zu forms round-trip identically.\n", checked);
 }
@@ -413,11 +414,11 @@ static void test_truncation_robustness(void) {
     size_t runs = 0;
     for (size_t i = 0; i < N(ROUNDTRIP_LINES); i++) {
         zone_arena_t a;
-        assert(parse_line(&a, ROUNDTRIP_LINES[i]));
+        if (!parse_line(&a, ROUNDTRIP_LINES[i])) { fprintf(stderr, "the parser refuses the form of the test: %s\n", ROUNDTRIP_LINES[i]); assert(0); }
         uint8_t rd[4096]; size_t rdlen; uint16_t type;
         bool ok = wire_rdata(&a, rd, sizeof(rd), &rdlen, &type);
         zone_arena_destroy(&a);
-        if (!ok) continue;
+        if (!ok) { fprintf(stderr, "the form of the test cannot be encoded: %s\n", ROUNDTRIP_LINES[i]); assert(0); }
         for (size_t cut = 0; cut <= rdlen; cut++) {
             uint8_t *exact = malloc(cut ? cut : 1);            /* exact-size heap block: ASan flags any over-read */
             memcpy(exact, rd, cut);
