@@ -564,8 +564,7 @@ static void test_text_paths_agree(void) {
 /* audit L19: aml_allows_ip() with no address (NULL, or a text that is no address): the `any`-first shortcut and the walk must agree with a
  * subject that has no address (only `any` and key elements can match) */
 static void test_no_address_text(void) {
-    printf("[TEST] audit L19: aml_allows_ip() without an address
-");
+    printf("[TEST] audit L19: aml_allows_ip() without an address\n");
     static const char *const lists[] = { "any;", "!any;", "none;", "none; any;", "192.0.2.0/24; any;", "!192.0.2.0/24; any;", "key k1;",
                                          "!key k1; any;", "{ any; };", "!{ any; }; any;", "localhost; any;" };
     static const char *const texts[] = { NULL, "", "not-an-address", "192.0.2.1x", "::g" };
@@ -589,8 +588,7 @@ static void test_no_address_text(void) {
                 g_checks++;
                 if (got != want) {
                     g_failed++;
-                    printf("  [FAIL] { %s } text %s key %s: aml_allows_ip %d, no-address subject %d
-", lists[li], texts[ti] ? texts[ti] : "(null)",
+                    printf("  [FAIL] { %s } text %s key %s: aml_allows_ip %d, no-address subject %d\n", lists[li], texts[ti] ? texts[ti] : "(null)",
                            keys[ki] ? keys[ki] : "-", got, want);
                 }
             }
