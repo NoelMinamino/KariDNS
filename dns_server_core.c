@@ -2108,10 +2108,16 @@ static stopshare_t g_stopshare_fallback;
 static stopshare_t *g_stopshare = &g_stopshare_fallback;
 /* 0.7 reply admission (reply_admit()): for each router f and worker w, the sent_ms of the last reply frame router f took from w's queue and sent on to
  * its client (0: none yet).  Written by the router (one writer per entry), read by the worker, both relaxed: it is a time, nothing is ordered by it.
- * In the shared area of ipcd_init(), mapped before the fork (no descriptor, no right in the sandbox), released with the processes. */
+ * In the shared area of ipcd_init(), mapped before the fork (no descriptor, no right in the sandbox), released with the processes.
+ * seq (depth-bounded admission, reply_seq_publish()): sent_ms << 32 | the 24-bit sequence number of the last frame of the worker thread that router f
+ * took from w's queue (0: none), one 64-bit store so that the number and its time are read together.  8-byte aligned (ipcd_init() rounds the offset
+ * up: the struct follows stopshare_t, 4 octets; a 64-bit atomic at 4 mod 8 is undefined behaviour and may straddle a cache line). */
 typedef struct {
+  _Atomic uint64_t seq[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
   _Atomic uint32_t ms[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
 } replyseen_t;
+_Static_assert(_Alignof(replyseen_t) == 8 && _Alignof(_Atomic uint64_t) == 8, "replyseen_t: 64-bit atomics, placed at an 8-byte boundary by ipcd_init()");
+#define IPCD_REPLYSEEN_ALIGN 8
 static replyseen_t g_replyseen_fallback;
 static replyseen_t *g_replyseen = &g_replyseen_fallback;
 
@@ -2193,8 +2199,8 @@ static struct { alignas(64) _Atomic uint64_t n; } g_ipcd_wrecv[KARIDNS_WORKER_TH
 
 STATIC_TEST void ipcd_init(void) {
   if (g_ipcd_slots) return;
-  void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t) + sizeof(replyseen_t), PROT_READ | PROT_WRITE,
-                 MAP_SHARED | MAP_ANON, -1, 0);
+  void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t) + IPCD_REPLYSEEN_ALIGN + sizeof(replyseen_t),
+                 PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
   if (p == MAP_FAILED) {
     syslog(LOG_WARNING, "[IPC] cannot map the shared drop counters (%m): what the routers drop is not counted in karictl ipcstats");
     return;
@@ -2202,7 +2208,7 @@ STATIC_TEST void ipcd_init(void) {
   g_ipcd_slots = p;                  /* (zero filled) */
   g_sockbuf_sizes = (sockbuf_sizes_t *)(g_ipcd_slots + IPCD_SLOTS);
   g_stopshare = (stopshare_t *)(g_sockbuf_sizes + 1);
-  g_replyseen = (replyseen_t *)(g_stopshare + 1);
+  g_replyseen = (replyseen_t *)(((uintptr_t)(g_stopshare + 1) + IPCD_REPLYSEEN_ALIGN - 1) & ~(uintptr_t)(IPCD_REPLYSEEN_ALIGN - 1));   /* (replyseen_t) */
   g_ipcd_self = &g_ipcd_slots[IPCD_BACKEND_SLOT];
 }
 
@@ -2491,7 +2497,7 @@ static int ipc_send_frames_wait(int fd, struct iovec *iov, int cnt, ipc_wait_t *
  * REPLY_ADMIT_MS = 200: a router that keeps up holds a reply for microseconds to a millisecond, and the existing wait for a full queue
  * (IPC_REPLY_BUDGET_US, 50 ms) handles a burst in octets below it.  QUERY_ADMIT_MS = 500: a query that waited less can still be answered inside the
  * client's 1 s (its reply then waits at most REPLY_ADMIT_MS, and the router and the network need a margin), so a router held for a few hundred ms
- * (or the 100-200 ms stop of tests/run_ipc_drops_test.sh E2) costs no query; one value for both would drop those that could still be answered.  Nothing changes when the router keeps up: one clock read and one load of the shared entry per batch.
+ * (or the 100-200 ms stop of tests/run_ipc_drops_test.sh E2) costs no query; one value for both would drop those that could still be answered.  Nothing changes when the router keeps up: one clock read and two loads of the shared entries per batch (the second: the depth, below).
  * Rule 2: no descriptor, no new right: the shared area exists since the start (ipcd_init()), the reads and the recv() are on the worker's own sockets. */
 #define REPLY_ADMIT_MS 200
 #define QUERY_ADMIT_MS 500
@@ -2511,7 +2517,7 @@ STATIC_TEST uint32_t admit_now_ms(void) {
 /* (reply_age_t: dns_server_internal.h) */
 static _Thread_local reply_age_t t_reply_age[KARIDNS_ROUTER_THREADS_MAX];
 
-static reply_age_t *reply_age_of(int fd) {
+STATIC_TEST reply_age_t *reply_age_of(int fd) {
   reply_age_t *free_slot = NULL;
   for (int i = 0; i < KARIDNS_ROUTER_THREADS_MAX; i++) {
     if (t_reply_age[i].fd1 == fd + 1) return &t_reply_age[i];
@@ -2575,6 +2581,92 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
   if (reply_stamp_later(cur, sent_ms, 0) || reply_stamp_later(cur, sent_ms, admit_now_ms())) atomic_store_explicit(p, sent_ms, memory_order_relaxed);
 }
 
+/* ---- 0.7 depth-bounded reply admission ----
+ * The age of the oldest waiting reply bounds how long the head of the queue has waited, not how much waits behind it: with a backlog to read (its
+ * socket after a pause, or a paused worker's socket it steals from) a worker could put seconds of its router's work into its queue within one
+ * REPLY_ADMIT_MS, and every answer then left after the client's 1 s (measured 2026-12-04: 3227 reply frames waiting on average against 716, the
+ * router taking ~1000 a second; planning/results/2026-12-04_pr402_load (c)).  So the worker also counts what waits: each frame of a worker thread
+ * carries a 24-bit number (udp_ipc_t.seq, ipc_reply_flush()), the router hands back the number of the last one it took beside seen_ms
+ * (reply_seq_publish(); the router only stores it), and the depth is what the worker sent after it (reply_seq_depth()).  The rate at which the router
+ * takes this queue is measured by the worker (reply_depth_wait()): over windows of REPLY_RATE_WIN_MS or more in which frames waited at every check (a
+ * check more than REPLY_RATE_GAP_MS after the last one starts a new window: the queue may have emptied unseen), each sample at least REPLY_RATE_MIN
+ * frames a second, averaged 3/4 old + 1/4 new.  reply_admit() also closes once the oldest reply has waited REPLY_DEPTH_AGE_MS when depth / rate
+ * (the wait of the last frame) is REPLY_ADMIT_MS or more (below that age a burst the router is taking is not judged).  The router's number is the
+ * worker's hostile input: one "ahead" of what it sent is no frame of its own (depth 0: fails open, the age rule still holds) and a depth is never more
+ * than it sent.  The asynchronous threads (program and forward zones) send on a worker's pair with number 0: not counted.  Measured with router
+ * fairness and the pause-class steal mark (planning/results/2026-12-04_pr402_load (g)): under a starved router in time 931-946 k of 1.2 M against
+ * 836-844 k without it, late answers 0.9-1.9 k; equal at 760k qps (+0.4 % worker CPU, within the noise).  Cost per admission check: one relaxed
+ * 64-bit load and a few operations; 3 octets of each frame that were reserved. */
+#define REPLY_SEQ_MASK 0xFFFFFFu
+#define REPLY_SEQ_HALF 0x800000u
+#define REPLY_DEPTH_AGE_MS 20
+#define REPLY_RATE_WIN_MS 50
+#define REPLY_RATE_GAP_MS 10
+#define REPLY_RATE_MIN 100u
+STATIC_TEST _Thread_local bool t_reply_seq_on;      /* this thread numbers its frames: a worker thread (worker_thread_func()) */
+
+/* true: the 24-bit number s is later than cur (modulo 2^24, as the ms times modulo 2^32) */
+STATIC_TEST bool reply_seq_later(uint32_t cur, uint32_t s) {
+  const uint32_t d = (s - cur) & REPLY_SEQ_MASK;
+  return d != 0 && d < REPLY_SEQ_HALF;
+}
+
+/* Router f took worker w's frames up to number seq (sent at ms), after reply_seen_publish() (router f is the only writer of the entry).  Never back,
+ * as the time: an earlier number does not replace the entry, except with a later ms (a new life of the sender, numbering from 1 again) or an entry
+ * REPLY_SEEN_STALE_MS ahead of the router's clock (reply_stamp_later()) */
+STATIC_TEST void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms) {
+  if (seq == 0 || seq > REPLY_SEQ_MASK || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
+  _Atomic uint64_t *p = &g_replyseen->seq[f][w];
+  const uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
+  const uint32_t cs = (uint32_t)(cur & REPLY_SEQ_MASK), cm = (uint32_t)(cur >> 32);
+  if (cur != 0 && cs == seq) return;                                /* (a store per batch at most) */
+  if (cur == 0 || reply_seq_later(cs, seq) || reply_stamp_later(cm, ms, 0) || reply_stamp_later(cm, ms, admit_now_ms()))
+    atomic_store_explicit(p, ((uint64_t)ms << 32) | seq, memory_order_relaxed);
+}
+
+#ifdef KARIDNS_UNIT_TEST
+uint64_t reply_seq_seen(int f, int w) {
+  return atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed);
+}
+#endif
+
+/* The frames of the queue a (a worker thread's) that the router has not taken, given the number it handed back: what was sent after it.  A number
+ * "ahead" of the last one sent: 0; never more than were sent */
+STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
+  const uint32_t d = (a->seq - (seen & REPLY_SEQ_MASK)) & REPLY_SEQ_MASK;
+  if (d >= REPLY_SEQ_HALF) return 0;
+  return d > a->sent ? a->sent : d;
+}
+
+/* An admission check of the queue a (router f's of worker w) at now: the rate window (above), and the predicted wait in ms of what waits (0: nothing
+ * waits, or the rate is not known yet) */
+STATIC_TEST uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now) {
+  if (a->sent == 0) return 0;                                       /* (not a worker thread's queue, or nothing sent yet) */
+  const uint64_t v = atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed);
+  const uint32_t depth = reply_seq_depth(a, (uint32_t)v);
+  const uint32_t taken = (a->seq - depth) & REPLY_SEQ_MASK;         /* (the router's number, held to what was sent) */
+  const bool gap = a->chk_ms == 0 || (int32_t)(now - a->chk_ms) > REPLY_RATE_GAP_MS;
+  a->chk_ms = now;
+  if (depth == 0 || v == 0) {
+    a->win = false;
+  } else if (!a->win || gap) {
+    a->win = true;
+    a->win_ms = now;
+    a->win_seen = taken;
+  } else if ((int32_t)(now - a->win_ms) >= REPLY_RATE_WIN_MS) {
+    const uint32_t ds = (taken - a->win_seen) & REPLY_SEQ_MASK;
+    if (ds < REPLY_SEQ_HALF) {
+      uint64_t smp = (uint64_t)ds * 1000u / (uint32_t)(now - a->win_ms);
+      if (smp < REPLY_RATE_MIN) smp = REPLY_RATE_MIN;
+      if (smp > UINT32_MAX / 4) smp = UINT32_MAX / 4;
+      a->rate = a->rate ? (uint32_t)(((uint64_t)a->rate * 3 + smp) / 4) : (uint32_t)smp;
+    }
+    a->win_ms = now;
+    a->win_seen = taken;
+  }
+  return a->rate && depth ? (uint32_t)(((uint64_t)depth * 1000u + a->rate - 1) / a->rate) : 0;
+}
+
 /* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
 STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
   if (!g_reply_admit) return true;
@@ -2584,7 +2676,9 @@ STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
   const uint32_t now = admit_now_ms();
   pass->adm_now = now;
   if (!a) return true;
-  const bool open = reply_age_ms(a, atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed), now) < REPLY_ADMIT_MS;
+  const uint32_t age = reply_age_ms(a, atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed), now);
+  const uint32_t wait = reply_depth_wait(a, f, w, now);             /* (every check: the rate window) */
+  const bool open = age < REPLY_ADMIT_MS && (age < REPLY_DEPTH_AGE_MS || wait < REPLY_ADMIT_MS);
   if (!open && a->closed_ms == 0) {
     a->closed_ms = now;
     ipcd_add(IPCD_WADMIT_PAUSED, 1);
@@ -2669,7 +2763,14 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   if (n <= 0) return 0;
   if (n > UDP_BATCH_SIZE) n = UDP_BATCH_SIZE;
   const uint32_t now_ms = g_reply_admit ? admit_now_ms() : 0;      /* (reply admission: the time each frame was sent, for the router to hand back) */
-  for (int i = 0; i < n; i++) ((udp_ipc_t *)iov[i].iov_base)->sent_ms = now_ms;
+  /* (depth-bounded admission: a worker thread numbers its frames after the last one that went; any other thread, or the admission off: 0) */
+  reply_age_t *const sq = now_ms != 0 && t_reply_seq_on && fd >= 0 ? reply_age_of(fd) : NULL;
+  const uint32_t seq0 = sq ? sq->seq : 0;
+  for (int i = 0; i < n; i++) {
+    udp_ipc_t *const h = (udp_ipc_t *)iov[i].iov_base;
+    h->sent_ms = now_ms;
+    udp_ipc_seq_put(h, sq ? (seq0 + (uint32_t)i + 1u) & REPLY_SEQ_MASK : 0);
+  }
   udp_ipc_group_t g[UDP_BATCH_SIZE];
   const int ng = udp_ipc_pack(iov, n, g_ipc_pack_max, g);
   int full = 0, hard = 0, last_err = 0, retried = 0;
@@ -2707,6 +2808,11 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   }
 done:
   if (now_ms != 0 && full + hard < n) reply_age_sent(fd, now_ms);
+  if (sq) {                                                          /* (the tail a full queue refused never went: its numbers are used again) */
+    const uint32_t went = (uint32_t)(n - full);
+    sq->seq = (seq0 + went) & REPLY_SEQ_MASK;
+    sq->sent = sq->sent > REPLY_SEQ_MASK - went ? REPLY_SEQ_MASK : sq->sent + went;
+  }
   if (full == 0 && t_ipc_nmarked > 0 && fd >= 0) {          /* (a whole batch went: the queue is waited for again) */
     const int s = ipc_mark_slot(fd);
     if (s >= 0) {
@@ -4287,6 +4393,7 @@ void *worker_thread_func(void *arg) {
   /* udp-receive backend (B3 phase 2): this worker's own UDP sockets, one per listen address (receive only: the Backend limited them before the threads
    * started).  A socket that is not watched would keep its share of the clients unanswered: the start fails instead (X-33) */
   const int be_reply_fd = g_be_udp_count > 0 && g_num_frontend_routers > 0 ? g_ipc_fds[be_udp_reply_router(w, g_num_frontend_routers)][w][1] : -1;
+  t_reply_seq_on = true;                       /* (0.7 depth-bounded admission: this thread's reply frames are numbered, ipc_reply_flush()) */
   for (int a = 0; a < g_be_udp_count; a++) {
     struct kevent ev_udp;
     EV_SET(&ev_udp, g_be_udp_fds[w][a], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)(WORKER_UDP_UDATA + a));
@@ -8665,6 +8772,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           int cur_fd = -1;
           int tx_count = 0;
           uint32_t seen_ms = 0;              /* (0.7 reply admission: the sent_ms of the last reply frame of the batch, handed back to the worker) */
+          uint32_t seen_seq = 0, seen_seq_ms = 0;   /* (depth-bounded admission: the latest frame number of the batch and its sent_ms) */
           long n_rep = 0;
 
           for (int k = 0; k < n_recv; k++) {
@@ -8700,6 +8808,11 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
              * to another router, is dropped and counted; udp-receive backend: the replying worker's socket of that listen address) */
             /* (a time the Backend wrote: only handed back to it, never acted on here; the latest of the batch, as reply_seen_publish() keeps it) */
             if (reply_stamp_later(seen_ms, msg->sent_ms, 0)) seen_ms = msg->sent_ms;
+            const uint32_t fseq = udp_ipc_seq_get(msg);   /* (a number the Backend wrote: likewise only handed back) */
+            if (fseq != 0 && (seen_seq == 0 || reply_seq_later(seen_seq, fseq))) {
+              seen_seq = fseq;
+              seen_seq_ms = msg->sent_ms;
+            }
             const int sfd = router_reply_fd(worker_idx, msg->sock_fd_idx, local_udp_fds, local_num_udp_fds);
             if (sfd < 0) {
               ipcd_add(IPCD_RREP_BADSOCK, 1);
@@ -8783,6 +8896,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             nanosleep(&d, NULL);
           }
           reply_seen_publish(router_id, worker_idx, seen_ms);   /* (0.7 reply admission: after the replies were sent on to the clients) */
+          reply_seq_publish(router_id, worker_idx, seen_seq, seen_seq_ms);
           if (udp_batch_drained(n_recv))
             break;   // (as for the UDP sockets above)
           if (++fair_batches >= ROUTER_FAIR_BATCHES) {

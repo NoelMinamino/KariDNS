@@ -346,6 +346,13 @@ typedef struct {
 typedef struct {
   int fd1;
   uint32_t last_ms, first_ms, closed_ms;
+  /* depth-bounded admission (dns_server_core.c reply_depth_wait()), a worker thread's own frames only: seq, the 24-bit number of its last frame that
+   * went (0: none yet); sent, the frames that went (held at 2^24: the bound of a depth); rate, the frames per second the router took from this queue
+   * (a moving average; 0: not known yet); the window it is measured over: since win_ms, from the router's number win_seen, while every check
+   * (the last at chk_ms) saw frames waiting */
+  uint32_t seq, sent, rate;
+  uint32_t win_ms, win_seen, chk_ms;
+  bool win;
 } reply_age_t;
 typedef struct {
   worker_ctx_t *ctx;
@@ -2154,6 +2161,13 @@ uint32_t admit_now_ms(void);
 uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now);
 bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);
 void reply_seen_publish(int f, int w, uint32_t sent_ms);
+extern _Thread_local bool t_reply_seq_on;
+reply_age_t *reply_age_of(int fd);
+bool reply_seq_later(uint32_t cur, uint32_t s);
+void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms);
+uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
+uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);
+uint64_t reply_seq_seen(int f, int w);   /* (the entry the router published: tests) */
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
 bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);
