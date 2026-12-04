@@ -104,7 +104,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_cookie_server.pl" "$PORT" &
 SRV_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 echo "=== 1. Testing YAML Cookie Matching Status (STATUS: good) ==="
 echo -n "Test: Matching client cookie produces STATUS: good ... "

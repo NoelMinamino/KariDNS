@@ -150,7 +150,7 @@ start_karidns() {   # start_karidns NAME CONF PORT   (sets PID_<NAME> in LAST_PI
     PIDS="$PIDS $LAST_PID"
     i=0
     while [ $i -lt 200 ]; do
-        case $(q "$3" alias.test SOA) in 'NOERROR|'*) return 0 ;; esac
+        case $(q "$3" alias.test SOA) in 'NOERROR|'*) kari_wait_tcp_port "$3" 10 && return 0; break ;; esac
         kill -0 "$LAST_PID" 2>/dev/null || break
         sleep 0.1; i=$((i + 1))
     done
@@ -300,7 +300,7 @@ fi
 echo "== 2. expansion (alias-resolver)"
 perl "$ROOT/tests/mock_alias_upstream.pl" --port "$P_UP" --data "$T/upstream.data" --down "$T/upstream.down" --log "$T/upstream.log" > "$T/upstream.out" 2>&1 &
 PIDS="$PIDS $!"
-kari_wait_port "$P_UP" || true
+kari_wait_tcp_port "$P_UP" || true
 conf_file "$T/exp.conf" "$P_EXP" "alias-resolver { 127.0.0.1 port $P_UP; };"
 if start_karidns exp "$T/exp.conf" "$P_EXP"; then pass "karidns starts with alias-resolver"; else fail "karidns (expansion) did not start"; sed 's/^/         /' "$T/exp.log" | tail -5; fi
 PID_EXP=$LAST_PID

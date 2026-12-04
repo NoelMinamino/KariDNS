@@ -122,7 +122,7 @@ EOF
 
 "$KARIDNS" -f "$CONF_FILE" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 # Test that querying karidns with +nssearch +tcp resolves SOA from zone nameservers (identical output on dig and dag)
 run_check "+nssearch +tcp queries nameservers for SOA" "$DAG @127.0.0.1 -p $PORT example.com +nssearch +tcp +timeout=2" "SOA\s+localhost\.\s+hostmaster\.example\.com\..*from server"

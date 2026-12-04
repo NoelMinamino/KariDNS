@@ -106,7 +106,7 @@ EOF
 
 "$KARIDNS" -f "$CONF_FILE" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || { echo "Error: karidns does not listen on TCP port $PORT"; cat "$LOG_FILE"; exit 1; }
 
 echo "=== 3. Testing +keepopen Multi-Query Tuple Execution (RFC 7766) ==="
 # Test executing 3 consecutive queries in one invocation over TCP with +keepopen

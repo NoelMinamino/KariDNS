@@ -114,7 +114,7 @@ if (select(my $rout = $rin, undef, undef, 5.0) > 0) {
 SRV_PID=$!
 trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
-kari_wait_port "$PORT_AXFR" || true
+kari_wait_tcp_port "$PORT_AXFR" || true
 
 OUT=$($DAG @127.0.0.1 -p $PORT_AXFR example.com AXFR -y "${KEY_ALG}:${KEY_NAME}:${KEY_SECRET}" +timeout=3 2>&1 || true)
 

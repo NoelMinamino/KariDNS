@@ -118,7 +118,7 @@ EOF
 
 "$KARIDNS" -f "$CONF_FILE" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 # 3.1 +allcompare header test (multi-server comparison summary)
 if [ "$DAG" = "dig" ]; then

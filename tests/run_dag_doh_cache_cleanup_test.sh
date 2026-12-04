@@ -103,7 +103,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_doh_server.pl" "$PORT" &
 MOCK_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 # Test 1: Invalid chunk error causes cache invalidation and does not desync subsequent queries
 cat << EOF > "$TMP_DIR/batch.txt"

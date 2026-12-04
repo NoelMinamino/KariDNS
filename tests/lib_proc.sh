@@ -198,13 +198,22 @@ kari_wait_port() {
     if ! command -v netstat >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then sleep 1; return 0; fi
     _kp_i=0
     while [ "$_kp_i" -lt $(( ${2:-10} * 10 )) ]; do
-        { netstat -an 2>/dev/null || ss -an 2>/dev/null; } | grep -Eq "[.:]$1[[:space:]]+[^[:space:]]*[*]" && return 0
+        if [ "${3:-}" = tcp ]; then
+            { netstat -an 2>/dev/null || ss -an 2>/dev/null; } | grep -E "[.:]$1[[:space:]]" | grep -q LISTEN && return 0
+        else
+            { netstat -an 2>/dev/null || ss -an 2>/dev/null; } | grep -Eq "[.:]$1[[:space:]]+[^[:space:]]*[*]" && return 0
+        fi
         sleep 0.1
         _kp_i=$((_kp_i + 1))
     done
-    echo "kari_wait_port: nothing is listening on port $1 after ${2:-10} s" >&2
+    echo "kari_wait_port: nothing is ${3:+TCP }listening on port $1 after ${2:-10} s" >&2
     return 1
 }
+
+# kari_wait_tcp_port PORT [SECONDS]: like kari_wait_port, but then also waits for a TCP socket in LISTEN state (a server with both sockets is ready for both).  kari_wait_port also matches the UDP socket of the same
+# port (its foreign address is `*.*` too), and karidns binds UDP before it listens on TCP: a test whose first query is TCP (+tcp, +vc, +keepopen, AXFR/IXFR,
+# DoT, DoH, karictl, +trace over TCP) got "Connection refused" in the gap (CI flake 123).  Use this one there, and do not ignore a time-out (`|| true`).
+kari_wait_tcp_port() { kari_wait_port "$1" "${2:-10}" && kari_wait_port "$1" "${2:-10}" tcp; }
 
 # kari_ask_retry DAG PORT NAME EXPECT [TRIES]: ask 127.0.0.1:PORT for NAME (A) until the answer contains EXPECT, at most TRIES times (default 25), 0.2 s apart.
 # A query for a database zone that is out of memory is refused at once (SERVFAIL with EDE 14, Not Ready) while the zones in memory are above 110% of memory-limit:

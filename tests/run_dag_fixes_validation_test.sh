@@ -255,7 +255,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_tcp_oversize.pl" "$PORT_TCP" &
     TCP_PID=$!
-    kari_wait_port "$PORT_TCP" || true
+    kari_wait_tcp_port "$PORT_TCP" || true
 
     run_check "TCP oversized length prefix terminates safely without crash" \
         "$DAG @127.0.0.1 -p $PORT_TCP example.com A +tcp +timeout=2" \
@@ -337,7 +337,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_doh_server.pl" "$PORT_DOH" &
     DOH_PID=$!
-    kari_wait_port "$PORT_DOH" || true
+    kari_wait_tcp_port "$PORT_DOH" || true
 
     if [ "$DAG" = "dig" ]; then
         run_skip "Local Plain HTTP DoH (+http-plain)" "dig requires HTTP/2 cleartext framing for plain HTTP"
@@ -533,7 +533,7 @@ PL_EOF
 
     perl "$TMP_DIR/mock_tcp.pl" "$PORT_TLS" &
     TLS_PID=$!
-    kari_wait_port "$PORT_TLS" || true
+    kari_wait_tcp_port "$PORT_TLS" || true
 
     run_check "+tls-ca with non-existent file reports error" \
         "$DAG @127.0.0.1 -p $PORT_TLS example.com A +tls +tls-ca=/tmp/nonexistent_ca_file.crt +timeout=1" \
