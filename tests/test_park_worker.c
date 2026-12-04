@@ -846,12 +846,16 @@ int main(void) {
                 reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st);
                 usleep(600000);
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);
-                FRAMES(3);
                 QUEUE(2, 0x6460);
-                /* the owner open again: the thieves kept the socket read, so its 2 queries are fresh, answered, not dropped as stale; short: cleared */
+                /* the router takes the stolen replies too (the time handed back: now); the owner open again: the thieves kept the socket read, so its
+                 * 2 queries are fresh, answered, not dropped as stale; read short: the mark cleared.  (No wait between the steal and the owner's read:
+                 * the thieves' empty reads are what keeps the owner's queries fresh, as they are every STEAL_POLL_US on a live server.) */
+                const uint32_t tk = admit_now_ms();
+                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, tk);
+                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, tk);
                 w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
-                FRAMES(2);
+                FRAMES(5);
                 CHECK(steal_pick(0, &sa) == -1);
                 g_reply_admit = adm0;
             }

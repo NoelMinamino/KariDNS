@@ -2553,13 +2553,15 @@ static void reply_age_sent(int fd, uint32_t now) {
 #define REPLY_SEEN_STALE_MS 10000
 
 /* true: sent_ms replaces the entry cur.  A later stamp (ms times compare modulo 2^32) always; an earlier one never while the entry is live, so a
- * reordering in a stream can never move it back.  now != 0 (the router's own clock, the same monotonic clock the stamps come from): an entry older
- * than REPLY_SEEN_STALE_MS is from an idle time and takes any stamp (an entry idle for 24.8 days or more would otherwise look "later" than every new
- * stamp until the counter came round again).  now == 0: never back (the frames of one batch). */
+ * reordering in a stream can never move it back.  now != 0 (the router's own clock, the same monotonic clock the stamps come from): an entry more
+ * than REPLY_SEEN_STALE_MS from now, either way, is from an idle time and takes any stamp (after 24.8 days modulo 2^32 an old entry looks "later"
+ * than every new stamp, and than now, until the counter comes round again).  now == 0: never back (the frames of one batch). */
 STATIC_TEST bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now) {
   if (sent_ms == 0) return false;
   if (cur == 0 || (int32_t)(sent_ms - cur) > 0) return true;
-  return now != 0 && (int32_t)(now - cur) > REPLY_SEEN_STALE_MS;
+  if (now == 0) return false;
+  const int32_t age = (int32_t)(now - cur);
+  return age > REPLY_SEEN_STALE_MS || age < -REPLY_SEEN_STALE_MS;
 }
 
 STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {

@@ -3020,7 +3020,7 @@ static void test_reply_admission(void) {
      * frames of one batch): never back; a stamp 0 (no time: admission off) never */
     assert(reply_stamp_later(0, 5, 0) && reply_stamp_later(100, 101, 0) && !reply_stamp_later(100, 100, 0) && !reply_stamp_later(100, 99, 0));
     assert(reply_stamp_later(0xFFFFFFF0u, 0x10u, 0) && !reply_stamp_later(0x10u, 0xFFFFFFF0u, 0));
-    assert(!reply_stamp_later(5000, 4000, 5100) && !reply_stamp_later(5000, 4000, 15000));
+    assert(!reply_stamp_later(5000, 4000, 5100) && !reply_stamp_later(5000, 4000, 15000) && !reply_stamp_later(5000, 4000, 4995));
     assert(reply_stamp_later(5000, 4000, 15001) && reply_stamp_later(5000, 4000, 5000u + 0x80000000u));
     assert(!reply_stamp_later(5000, 0, 99999) && !reply_stamp_later(0, 0, 0));
 
