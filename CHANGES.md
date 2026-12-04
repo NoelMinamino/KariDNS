@@ -335,23 +335,26 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all. A pause now marks the
     socket busy and paused until the worker reads it again. A paused socket is read only by workers whose replies go to another router (one of the
     same router would only add to the router that is behind), only while their own replies would wait at most 50 ms with one more batch, and what
-    waited in it 500 ms or more is read without an answer, as its own worker would (`worker.admit.dropped_stale`); their empty reads count for the
-    paused worker, so its queries are not dropped as stale when it opens again.
+    waited in it 500 ms or more is read without an answer, as its own worker would (`worker.admit.dropped_stale`), by one of them only and never
+    after its worker started reading it again; their empty reads count for the paused worker, so its queries are not dropped as stale when it
+    opens again.
   - The admission looked only at the age of the oldest reply that waits for the router, so a worker with a backlog to read could put seconds of its
     router's work into its queue within one 200 ms window, and those answers left after the client's 1 s. Each reply now carries a number, the
     router hands back the last one it took, and the worker also stops reading from 20 ms on when what waits would take the router 200 ms or more at
-    the rate it has been taking them.
+    the rate it has been taking them (a rate not measured for 2 s is forgotten, so a low rate of an earlier load does not stop it after the load
+    changed).
   - A router read one worker's queue of replies until it was empty, so a worker that kept it fed held the router while the replies of its other
     workers aged; it now reads at most 4 batches from one queue (or one of its sockets) and serves the others before it comes back.
   - A pause that begins right after the socket was read empty counts the age of what waits from its start; it counted from the last empty read, so
     the first pause after more than 500 ms of idle dropped every query that came in as stale when the worker read again, fresh ones too. After full
-    batches the last empty read stays the bound, as the socket may hold queries of any age (a receive time per query would be exact but cost 4 to
-    10 % more worker CPU per query).
+    batches the socket may hold queries of any age (a receive time per query would be exact but cost 4 to 10 % more worker CPU per query), so the
+    count starts at the last empty read, but at most 200 ms before the pause: a worker reading at its capacity may not read its socket empty for
+    seconds while it holds a moment of queries, and its first pause would have dropped those.
   - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
     an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
     now keeps the latest time, however far behind it is (only an entry idle for 24.8 days or more, which looks later than any new time, takes any).
-  - A worker whose own replies wait for its router looks at the others' sockets every 1 ms instead of every 100 µs, and a worker that ends clears
-    its marks.
+  - A worker whose own replies wait for its router, or that finds only paused sockets it may not read, looks at the others' sockets every 1 ms
+    instead of every 100 µs, and a worker that ends clears its marks.
   - With several listen addresses marked busy (IPv4 and IPv6), the thieves read the address that they read longest ago (one never read first)
     instead of always the lowest, so neither an empty address nor a flooded one holds them while the other one is left unread until its queries are
     stale.

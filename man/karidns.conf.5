@@ -390,12 +390,15 @@ worker also measures how long its oldest reply has waited for the router: from
 200 ms on it reads no new query until the router has caught up, and it stops
 already from 20 ms on when the replies that wait would take the router 200 ms or
 more at the rate it has been taking them (each reply carries a number, and the
-router hands back the last one it took). A socket it stopped reading is read
-without an answer when it reads again if it was not read empty for 500 ms or
-more (counted from the pause when the socket had been read empty just before it,
-else from the last empty read: after full batches it may hold queries of any
-age) (0.7 reply admission: a query that waits so long would be answered after
-the client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl ipcstats\fR).
+router hands back the last one it took; a rate not measured for 2 s is
+forgotten). A socket it stopped reading is read without an answer when it reads
+again if it was not read empty for 500 ms or more (counted from the pause when
+the socket had been read empty just before it; after full batches it may hold
+queries of any age, so from the last empty read, but from at most 200 ms before
+the pause: a worker that reads at its capacity may not read its socket empty for
+long while the socket holds only a moment of queries) (0.7 reply admission: a
+query that waits so long would be answered after the client's time-out;
+\fBipc.worker.admit.*\fR in \fBkarictl ipcstats\fR).
 .TP 8
 \fBtcp\-mss <n>;\fR
 \fIDefault:\fR not set (OS default)

@@ -54,9 +54,11 @@ listen address. A socket left unread by the reply admission is read only by
 workers whose replies go to another router (one of the same router would only
 add to the router that is behind), only while their own replies would wait at
 most 50 ms with one more batch, and what waited in it 500 ms or more is read
-without an answer, as its own worker would. Every socket of an address has the
-same local address and port, so the reply leaves from the address and port the
-query went to (RFC 1035 section 4.2.1), and a router still sends only on the
+without an answer, as its own worker would (by one of them, and not once its own
+worker reads it again); a worker that finds only such sockets it may not read
+looks again every 1 ms, not every 100 \[u00B5]s. Every socket of an address has
+the same local address and port, so the reply leaves from the address and port
+the query went to (RFC 1035 section 4.2.1), and a router still sends only on the
 sockets of the worker whose pair the reply came on. A worker that sleeps is
 woken by the one that falls behind; with no worker behind the cost is a few
 memory accesses per wake-up, and with one worker it is off. The replies of one
