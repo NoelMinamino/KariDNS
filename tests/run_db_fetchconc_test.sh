@@ -70,14 +70,12 @@ key "karictl" { algorithm hmac-sha256; secret "$SECRET"; };
 EOF
 chmod 600 "$T/karictl.conf"
 KCTL="./karictl -c $T/karictl.conf"
-PARKMS=${FETCHCONC_PARK_MS:-4000}   # park-timeout of every server here; tests/run_rcu_tsan_test.sh sets it higher (a TSan server and loader fetch several times slower: CI flake row 122)
-DAGT=$((PARKMS / 1000 + 2))          # the wait of a burst query: longer than park-timeout, so a late answer is seen and counted as late, not lost
 FRATE="fetch-rate 5000;"   # the fetch-rate statement of conf(); FRATE="" leaves it out (the default: unlimited)
 conf() {   # conf "EXTRA database statements" [MEMORY-LIMIT]
     cat > "$T/k.conf" <<EOF
 options {
     user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT; notify no;
-    database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; $(store_stmt "$T") ${FRATE-fetch-rate 5000;} park-timeout $PARKMS;
+    database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; $(store_stmt "$T") ${FRATE-fetch-rate 5000;} park-timeout 4000;
                acl-ceiling { 127.0.0.1; }; memory-limit ${2:-64m}; $1 };
 };
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
@@ -106,15 +104,15 @@ udp_burst() {   # udp_burst N: one query for www.<zone> of N zones, all sent at 
         for my $i (0 .. $n - 1) { $s->send(pack("nnnnnn", $i + 1, 0x0100, 1, 0, 0, 0) . join("", map { chr(length $_) . $_ } ("www", sprintf("c%04d", $i), "test")) . chr(0) . pack("nn", 1, 1)); }
         select(undef, undef, undef, 0.2)' "$PORT" "$1"
 }
-settle() {   # wait until no fetch is in flight, every place is back and nothing waits (at most 15 s; the places are given back after in_flight drops, CI flake row 122)
-    i=0; while [ $i -lt 150 ] && { [ "$(fq in_flight)" != "0" ] || [ "$(fq places)" != "0" ] || [ "$(fq queued)" != "0" ]; }; do sleep 0.1; i=$((i + 1)); done
+settle() {   # wait until no fetch is in flight (at most 15 s)
+    i=0; while [ $i -lt 150 ] && [ "$(fq in_flight)" != "0" ]; do sleep 0.1; i=$((i + 1)); done
 }
 wq_sum() { $KCTL ipcstats 2>/dev/null | sed -n 's/^ipcworker\.[0-9]*\.queries=//p' | awk '{ s += $1 } END { print s + 0 }'; }   # queries read by the workers
 iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0; }   # datagrams the loopback netisr IP queue dropped, host-wide
 burst() {   # burst OUTFILE: one query for www.<zone> of every zone, 60 at a time; "name answer" per line
     perl -e 'for $i (0..'"$((NZ - 1))"') { printf "www.c%04d.test\n", $i }' > "$T/names"
     _bw0=$(wq_sum); _bi0=$(iqd)
-    xargs -P 60 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time='"$DAGT"' +tries=1 2>/dev/null | head -1)"' < "$T/names" | sort > "$1"
+    xargs -P 60 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=6 +tries=1 2>/dev/null | head -1)"' < "$T/names" | sort > "$1"
     BURST_INFO="the workers read $(( $(wq_sum) - _bw0 )) queries during the burst of $NZ (one try each; a lost try is not asked again), net.inet.ip.intr_queue_drops +$(( $(iqd) - _bi0 ))"
 }
 # burst_diag OUT EXPECTED: what tells a query lost in the kernel (fewer read by the workers than sent, the netisr queue dropped some) from one the
@@ -167,7 +165,7 @@ if [ "$STORE" = on ]; then
 else
     [ "$(fq waited)" -gt 0 ] 2>/dev/null && [ "$(fq queue_peak)" -ge 1 ] 2>/dev/null && pass "requests waited ($(fq waited), at most $(fq queue_peak) at once): the limit is the one in the configuration" || fail "nothing waited with fetch-concurrency 2: waited='$(fq waited)' queue_peak='$(fq queue_peak)'"
 fi
-if cmp -s "$T/out2" "$T/expected"; then pass "all $NZ queries were answered, and with the right address"; else fail "wrong or missing answers: $(diff "$T/expected" "$T/out2" | head -5 | tr '\n' ' ')"; burst_diag "$T/out2" "$T/expected"; echo "  park-timeout ${PARKMS} ms; $($KCTL dbstatus 2>/dev/null | grep '^fetchq:')"; fi
+if cmp -s "$T/out2" "$T/expected"; then pass "all $NZ queries were answered, and with the right address"; else fail "wrong or missing answers: $(diff "$T/expected" "$T/out2" | head -5 | tr '\n' ' ')"; burst_diag "$T/out2" "$T/expected"; fi
 settle
 FQ=$($KCTL dbstatus 2>/dev/null | grep '^fetchq:')
 case "$FQ" in
