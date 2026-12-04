@@ -749,7 +749,7 @@ int main(void) {
             CHECK(steal_owner_note(1, 2, 1, false) == 0 && steal_pick(0, &sa) == -1);
             CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 2);   /* (nobody sleeps: nobody woken) */
             CHECK(steal_owner_note(1, 2, 3, false) == 0 && steal_pick(1, &sa) == -1);            /* (set already; a worker never picks itself) */
-            CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 6);   /* (6 was never read empty, 2 was above) */
+            CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 6);   /* (no thief read 6 yet, 2 was read above) */
             CHECK(steal_owner_note(1, 2, 0, true) == 0 && steal_pick(0, &sa) == 1 && sa == 6);
             CHECK(steal_owner_note(1, 6, 0, true) == 0 && steal_pick(0, &sa) == -1);
             CHECK(steal_owner_note(1, 6, 0, true) == 0);                    /* (cleared already) */
@@ -871,23 +871,50 @@ int main(void) {
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
                 FRAMES(1);
                 CHECK(steal_pick(0, &sa) == -1);
-                /* two marked addresses (1 and 2): the thieves read the one that was read empty longest ago, not always the lowest, so the other
-                 * address does not wait until its queries are stale (re-audit R-I6).  Address 2 was read empty above; address 1 never */
+                /* two marked addresses (0 and 1): the thieves read the one they read longest ago (any read: full, short or empty), not always the
+                 * lowest and not the one read empty longest ago, so neither an empty address nor a flooded one that never reads empty holds them while
+                 * the other waits until its queries are stale (re-audit R-I6).  The thief reads both through the test socket; its frames (indexes 0
+                 * and 1) are counted here, not by FRAMES() */
+                #define FRAMES_ANY(want) do { int nf_ = 0; uint8_t fb_[65536]; for (int t_ = 0; t_ < 100 && nf_ < (want); t_++) { \
+                    struct pollfd fp_ = { sk[1], POLLIN, 0 }; if (poll(&fp_, 1, 20) != 1) continue; ssize_t fn_ = recv(sk[1], fb_, sizeof(fb_), 0); \
+                    size_t fo_ = 0; const udp_ipc_t *fm_; while (fn_ > 0 && udp_ipc_frame_next(fb_, (size_t)fn_, &fo_, &fm_) == UDP_IPC_FRAME_OK) nf_++; } \
+                    CHECK(nf_ == (want)); if (nf_ != (want)) printf("    frames %d (want %d)\n", nf_, (want)); } while (0)
+                /* the next read is stamped later than the last one: the clock is the tick (CLOCK_MONOTONIC_FAST: 10 ms at kern.hz=100), not 1 ms */
+                #define NEXT_TICK() do { const uint32_t t0_ = admit_now_ms(); for (int i_ = 0; i_ < 1000 && admit_now_ms() == t0_; i_++) usleep(1000); } while (0)
                 reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, admit_now_ms());   /* (the router took the replies: the thief's may go) */
-                const int fd1 = g_be_udp_fds[1][1];
-                g_be_udp_fds[1][1] = us;                                     /* (an empty socket for the thief's read) */
+                const int fd0 = g_be_udp_fds[1][0], fd1 = g_be_udp_fds[1][1];
+                const bool wild0 = g_be_udp_wild[0], wild1 = g_be_udp_wild[1];
+                const router_src_t src0 = g_be_udp_src[0], src1 = g_be_udp_src[1];
+                g_be_udp_fds[1][0] = g_be_udp_fds[1][1] = us;
+                g_be_udp_wild[0] = g_be_udp_wild[1] = g_be_udp_wild[2];
+                g_be_udp_src[0] = g_be_udp_src[1] = g_be_udp_src[2];
                 w.worker_idx = 0;
-                CHECK(steal_owner_note(1, 1, 2, false) == 0 && steal_owner_note(1, 2, 2, false) == 0);
-                CHECK(steal_pick(0, &sa) == 1 && sa == 1);                   /* (1: never read empty goes first) */
-                CHECK(worker_udp_steal(&w, 1, 1, sk[0]) == 0);               /* (read empty now) */
-                CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* (2 was read empty earlier: not the lowest) */
-                usleep(3000);
-                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
-                CHECK(steal_pick(0, &sa) == 1 && sa == 1);                   /* (back to 1, left unread longest) */
-                CHECK(steal_owner_note(1, 0, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 0);   /* (0: never read empty) */
-                CHECK(steal_owner_note(1, 0, 0, true) == 0 && steal_owner_note(1, 1, 0, true) == 0 && steal_owner_note(1, 2, 0, true) == 0);
+                CHECK(steal_owner_note(1, 0, 2, false) == 0 && steal_owner_note(1, 1, 2, false) == 0);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 0);                   /* (neither read by a thief yet: the lowest) */
+                QUEUE(UDP_BATCH_SIZE, 0x6480);
+                CHECK(worker_udp_steal(&w, 1, 0, sk[0]) == UDP_BATCH_SIZE);  /* (a full batch: a flood would never read empty) */
+                FRAMES_ANY(UDP_BATCH_SIZE);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 1);                   /* (1: never read goes first, though 0 was never read empty) */
+                NEXT_TICK();
+                QUEUE(3, 0x64a0);
+                CHECK(worker_udp_steal(&w, 1, 1, sk[0]) == 3);               /* (short) */
+                FRAMES_ANY(3);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 0);                   /* (back to 0, read longest ago) */
+                NEXT_TICK();
+                CHECK(worker_udp_steal(&w, 1, 0, sk[0]) == 0);               /* (empty) */
+                CHECK(steal_pick(0, &sa) == 1 && sa == 1);
+                CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 6);   /* (6: never read by a thief) */
+                CHECK(steal_owner_note(1, 0, 0, true) == 0 && steal_owner_note(1, 1, 0, true) == 0 && steal_owner_note(1, 6, 0, true) == 0);
                 CHECK(steal_pick(0, &sa) == -1);
+                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, admit_now_ms());
+                g_be_udp_fds[1][0] = fd0;
                 g_be_udp_fds[1][1] = fd1;
+                g_be_udp_wild[0] = wild0;
+                g_be_udp_wild[1] = wild1;
+                g_be_udp_src[0] = src0;
+                g_be_udp_src[1] = src1;
+                #undef FRAMES_ANY
+                #undef NEXT_TICK
                 w.worker_idx = 1;
                 g_reply_admit = adm0;
             }
