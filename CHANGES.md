@@ -336,7 +336,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     for the paused worker, so its queries are not dropped as stale when it opens again (`worker.admit.dropped_stale`).
   - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
     an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
-    now keeps the latest time (an entry idle for more than 10 s takes any).
+    now keeps the latest time, however far behind it is (only an entry idle for 24.8 days or more, which looks later than any new time, takes any).
   - A worker whose own replies wait for its router looks at the others' sockets every 1 ms instead of every 100 µs, and a worker that ends clears
     its marks.
 - **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal

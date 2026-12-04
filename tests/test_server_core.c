@@ -3016,12 +3016,14 @@ static void test_reply_admission(void) {
     reply_seen_publish(1, 3, newer - 20000);
     assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1);
     /* the rule itself (reply_stamp_later(cur, sent, now)): later always, ms times modulo 2^32; earlier never while the entry is live by the router's
-     * clock; an entry idle for more than 10 s takes any stamp (an entry idle for 24.8 days or more looks "later" than every new stamp); now 0 (the
-     * frames of one batch): never back; a stamp 0 (no time: admission off) never */
+     * clock, however old (a router more than 10 s behind takes frames stamped long ago: their order still holds); an entry more than 10 s ahead of
+     * the router's clock (idle for 24.8 days or more: it looks "later" than every new stamp) takes any stamp; now 0 (the frames of one batch): never
+     * back; a stamp 0 (no time: admission off) never */
     assert(reply_stamp_later(0, 5, 0) && reply_stamp_later(100, 101, 0) && !reply_stamp_later(100, 100, 0) && !reply_stamp_later(100, 99, 0));
     assert(reply_stamp_later(0xFFFFFFF0u, 0x10u, 0) && !reply_stamp_later(0x10u, 0xFFFFFFF0u, 0));
     assert(!reply_stamp_later(5000, 4000, 5100) && !reply_stamp_later(5000, 4000, 15000) && !reply_stamp_later(5000, 4000, 4995));
-    assert(reply_stamp_later(5000, 4000, 15001) && reply_stamp_later(5000, 4000, 5000u + 0x80000000u));
+    assert(!reply_stamp_later(5000, 4000, 15001) && !reply_stamp_later(100, 95, 10200) && !reply_stamp_later(5000, 4000, 5000u + 0x7FFF0000u));
+    assert(reply_stamp_later(5000, 4000, 5000u + 0x80000000u) && reply_stamp_later(5000, 4000, 5000u - 10001u) && !reply_stamp_later(5000, 4000, 5000u - 10000u));
     assert(!reply_stamp_later(5000, 0, 99999) && !reply_stamp_later(0, 0, 0));
 
     /* a source left unread: waiting while closed, read again when open, its queries read empty without an answer only when paused and not read empty for 500 ms */
