@@ -124,7 +124,11 @@ run() {
     if [ "$(kv "$OUT" intime)" != 5 ]; then bad "$1: the server does not answer" "$OUT
 $(tail -5 "$LOG")"; stop_server; return 1; fi
     OUT=$(perl "$CLIENT" "$PORT" "${3:-$RATE}" "${4:-$SECS}" "${5:-4}" "${6:-example.test}")
-    SNAP=$(ctl ipcstats 2>/dev/null)          # (one snapshot: the totals and the per-worker lines are read together)
+    # (one snapshot: the totals and the per-worker lines read together, taken again until two in a row are equal: a drop that lands between the
+    #  totals and the per-worker lines of one read, e.g. a late async task, would make the sums differ from the totals for a moment)
+    _adm() { printf '%s\n' "$1" | grep -E '^ipc\.worker\.(admit|async|reply)\.|^ipcworker\.[0-9]+\.(admit_|async_dropped|reply_dropped)'; }   # (only these lines: other counters may move)
+    SNAP=$(ctl ipcstats 2>/dev/null); _sn=0
+    while [ $_sn -lt 20 ]; do _s2=$(ctl ipcstats 2>/dev/null); [ "$(_adm "$_s2")" = "$(_adm "$SNAP")" ] && break; SNAP=$_s2; _sn=$((_sn + 1)); sleep 0.2; done
     PAUSED=$(snapv ipc.worker.admit.paused); STALE=$(snapv ipc.worker.admit.dropped_stale); FULL=$(snapv ipc.worker.reply.dropped_full)
     PMS=$(snapv ipc.worker.admit.paused_ms); ALATE=$(snapv ipc.worker.async.dropped_late); ABEHIND=$(snapv ipc.worker.async.dropped_behind)
     echo "  $1: $OUT; worker.admit.paused=$PAUSED paused_ms=$PMS dropped_stale=$STALE worker.reply.dropped_full=$FULL async.dropped_late=$ALATE async.dropped_behind=$ABEHIND"
