@@ -3905,9 +3905,12 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
     }
     (void)steal_owner_note(pass->worker_idx, sock_idx, ++full, false);
   }
-  /* only a short batch clears the mark: a loop ended by an admission pause leaves it, so that the other workers go on reading the socket while this
-   * one may not (re-audit R-I6; docs/karidns.md "busy for that address until a read comes back short") */
+  /* only a short batch clears the mark (docs/karidns.md "busy for that address until a read comes back short").  A loop ended by an admission pause
+   * (the only other way out) leaves the socket unread with queries in it (it was readable, or left waiting by an earlier pause), so it marks the
+   * socket busy, also when the pause came before a second full batch or before any read: the other workers read it while this one may not
+   * (re-audit R-I6).  The mark stays until this worker, open again, reads the socket short. */
   if (drained) (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
+  else (void)steal_owner_note(pass->worker_idx, sock_idx, 2, false);
   return total;
 }
 

@@ -857,6 +857,20 @@ int main(void) {
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
                 FRAMES(5);
                 CHECK(steal_pick(0, &sa) == -1);
+                /* a pause that comes before any read (no second full batch, so no mark yet) marks the socket too: its queries are not left unread
+                 * while the owner may not read (re-audit R-I6); the owner open again reads it short and clears the mark */
+                CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);
+                usleep(250000);
+                QUEUE(1, 0x6470);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 2);
+                CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
+                const uint32_t st2 = ((const udp_ipc_t *)rf)->sent_ms;
+                CHECK(st2 != 0);
+                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st2);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
+                FRAMES(1);
+                CHECK(steal_pick(0, &sa) == -1);
                 g_reply_admit = adm0;
             }
             /* a worker that exits while marked takes its marks with it (nobody polls for it) */

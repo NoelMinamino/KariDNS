@@ -332,7 +332,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 - **A worker paused by the reply admission is no longer left alone with its socket** (#PR, re-audit R-I6 and R-I7; `udp-receive backend`):
   - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
-    its socket exactly while it could not; the mark now stays until a read comes back short (as docs/karidns.md says), and their empty reads count
+    its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all; an admission pause now
+    marks the socket, the mark stays until a read comes back short (as docs/karidns.md says), and their empty reads count
     for the paused worker, so its queries are not dropped as stale when it opens again (`worker.admit.dropped_stale`).
   - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
     an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
