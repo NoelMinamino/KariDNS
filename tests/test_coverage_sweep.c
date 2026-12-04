@@ -1075,6 +1075,38 @@ static void test_program_zone_emulated(void) {
     uint8_t req[512], res[512];
     size_t len = sw_build(req, 1, 1, 0, "a.prog.test.", 1, 1, 0);
     assert(dispatch_to_program_zone("", "none.test.", req, len, res, sizeof(res), sizeof(res), NULL, false) > 0);
+    {   /* 0.7 #402: an async thread whose query has less than 100 ms of its budget left (it waited for the plugin's lock) drops it unanswered: nothing is
+         * written to the plugin and it is no failure of the plugin; t_async_late tells the async thread to count it as worker.async.dropped_late */
+        int in_p[2], out_p[2];
+        assert(pipe(in_p) == 0 && pipe(out_p) == 0);
+        static program_plugin_t lp;
+        memset(&lp, 0, sizeof(lp));
+        strcpy(lp.domain, "late.test.");
+        lp.pid = -1;
+        lp.stdin_fd = in_p[1];
+        lp.stdout_fd = out_p[0];
+        pthread_mutex_init(&lp.lock, NULL);
+        lp.timeout_ms = 3000;
+        lp.max_failures = 5;
+        program_plugins_set_for_test(&lp, 1);
+        size_t ll = sw_build(req, 2, 1, 0, "a.late.test.", 1, 1, 0);
+        t_async_deadline_ms = monotonic_ms() + ASYNC_MIN_CALL_MS - 10;
+        assert(dispatch_to_program_zone("", "late.test.", req, ll, res, sizeof(res), sizeof(res), NULL, false) == 0);
+        t_async_deadline_ms = 0;
+        fcntl(in_p[0], F_SETFL, O_NONBLOCK);
+        uint8_t junk[8];
+        assert(read(in_p[0], junk, sizeof(junk)) < 0 && atomic_load(&lp.consecutive_failures) == 0 && t_async_late);
+        t_async_late = false;
+        /* the same query with the time: sent to the plugin (the budget is only a cap) */
+        t_async_deadline_ms = monotonic_ms() + 3000;
+        lp.timeout_ms = 50;
+        (void)dispatch_to_program_zone("", "late.test.", req, ll, res, sizeof(res), sizeof(res), NULL, false);
+        t_async_deadline_ms = 0;
+        assert(read(in_p[0], junk, sizeof(junk)) > 0 && !t_async_late);
+        program_plugins_set_for_test(NULL, 0);
+        pthread_mutex_destroy(&lp.lock);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+    }
     assert(find_program_plugin("", NULL) == NULL);
     assert(build_synthetic_servfail(req, 5, res, sizeof(res)) == 0);
     assert(build_synthetic_servfail(req, len, res, 5) == 0);

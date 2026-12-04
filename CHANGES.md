@@ -340,9 +340,26 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     opens again.
   - The admission looked only at the age of the oldest reply that waits for the router, so a worker with a backlog to read could put seconds of its
     router's work into its queue within one 200 ms window, and those answers left after the client's 1 s. Each reply now carries a number, the
-    router hands back the last one it took, and the worker also stops reading from 20 ms on when what waits would take the router 200 ms or more at
-    the rate it has been taking them (a rate not measured for 2 s is forgotten, so a low rate of an earlier load does not stop it after the load
-    changed).
+    router hands back the last one it took, and the worker also stops reading when what waits would take the router 200 ms or more at the rate it
+    has been taking them, whatever the age of the oldest (a rate not measured for 2 s is forgotten, so a low rate of an earlier load does not stop
+    it after the load changed).
+  - On a VM whose clock ticks every 10 ms (kern.hz=100) a burst of replies carries one time stamp, and the router's "taken up to this time" made the
+    whole burst look taken after its first reply: the worker read on while ~930 of 1000 replies waited and answered late (flake 124 of
+    run_reply_admission_test.sh: 10-1409 late answers in 3 of 10 runs). Replies the router's number says still wait now count as waiting, and the
+    depth rule applies at any age (it was judged only from 20 ms on, which a 10 ms tick kept a waiting burst below): 0 late in 10 of 10 runs.
+  - **A parked query for a database zone is answered within 800 ms of its park or not at all** (any load phase: answer within 1 s or stay silent).
+    `park-timeout` defaults to 800 (was 1500) and a larger value acts as 800 for the query (the database read it asked for may still wait up to
+    `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not
+    work (that wait restarted the park-timeout) and for a query parked again after a wake-up. With a loader slower than the demand, 82 % of the
+    parked answers came after 1 s with 1500; with 800 none, and as many were answered.
+  - **Behaviour change: `forward-timeout` and `program-timeout` default to 3000 ms (was 2000) and count from when the worker read the query**: the time
+    it waited in the queue of the asynchronous threads comes off what the forwarders or the plugin get. With the routers behind, 36-44 % of the
+    forward answers left 1-3.5 s late while the admission never closed (it counted only the workers' own replies). A program or forward query is
+    now dropped without an answer when it cannot be answered within its budget (the queue predicts too long a wait, or less than 100 ms is left
+    when a thread takes it: `ipc.worker.async.dropped_late`) and when the program and forward replies already waiting for the router are 200 ms
+    old (they have their own account in that shared queue, so they cannot hold the other zones' answers behind them:
+    `ipc.worker.async.dropped_behind`); a WARNING is logged at most once a second while drops go on. A time-out at the forwarders or the plugin is
+    still answered SERVFAIL.
   - A router read one worker's queue of replies until it was empty, so a worker that kept it fed held the router while the replies of its other
     workers aged; it now reads at most 4 batches from one queue (or one of its sockets) and serves the others before it comes back.
   - A pause that begins right after the socket was read empty counts the age of what waits from its start; it counted from the last empty read, so

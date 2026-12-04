@@ -2029,7 +2029,15 @@ typedef struct {
   size_t question_end;
   zone_db_snapshot_t *snap;
   uint32_t tcp_send_limit_ms;   /* TCP: how long the answer has to leave (tcp-idle-timeout of the worker, S-1) */
+  /* 0.7 (#402): the zone's budget (program-timeout / forward-timeout) ends at deadline_ms (monotonic_ms(), counted from when the worker read the query;
+   * 0: no budget, a task of a test); UDP: the reply goes on router rf's queue of worker rw (-1: not known), whose waiting async replies are counted
+   * (dns_server_core.c async_io_admit()) */
+  int64_t deadline_ms;
+  int16_t rf, rw;
 } async_io_task_t;
+/* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
+enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL };
+#define ASYNC_MIN_CALL_MS 100   /* the least of its budget a program / forward query must have left to be run (why 100: dns_server_core.c) */
 
 typedef struct {
   async_io_task_t queue[ASYNC_IO_QUEUE_CAPACITY];
@@ -2090,6 +2098,8 @@ typedef enum {
   IPCD_WADMIT_PAUSED,   /* worker (0.7, reply admission): the times a worker stopped reading queries because its replies waited REPLY_ADMIT_MS (200) or more for the router (reply_admit()): not a loss */
   IPCD_WADMIT_PAUSED_MS,/* worker (0.7, reply admission): the milliseconds it did not read (summed over the workers): not a loss */
   IPCD_WADMIT_STALE,    /* worker (0.7, reply admission): queries read and not answered because they waited QUERY_ADMIT_MS (500) or more in the socket while it was not read (admit_stale_drop()) */
+  IPCD_WASYNC_LATE,     /* worker (0.7 #402): program / forward zone queries dropped unanswered because their zone's budget (program-timeout / forward-timeout, from when the worker read them) could not be kept: the queue of the asynchronous threads predicted too long a wait, or less than ASYNC_MIN_CALL_MS was left when a thread took the query (async_io_admit()) */
+  IPCD_WASYNC_BEHIND,   /* worker (0.7 #402): program / forward zone queries dropped unanswered because the async replies already waiting in the queue to the router were REPLY_ADMIT_MS (200) old (async_io_admit()): more would hold the normal zones' answers behind them */
   IPCD_COUNT
 } ipcd_t;
 typedef struct {
@@ -2124,7 +2134,13 @@ extern volatile sig_atomic_t g_supervisor_should_exit;
 extern volatile sig_atomic_t g_supervisor_got_sighup;
 extern _Atomic int g_backend_should_exit;
 
-bool enqueue_async_io_task(const async_io_task_t *task);
+int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
+int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued);
+void async_seen_sent(int f, int w, uint32_t s);
+uint32_t async_seen_age(int f, int w, uint32_t now);
+void async_svc_note(uint32_t ms);
+extern _Atomic uint32_t g_async_svc_ms;
+void async_drop_note(int why);
 void *async_io_worker_func(void *arg);
 config_reload_result_t reload_all_zones(void);
 config_reload_result_t perform_config_reload(void);
@@ -2163,7 +2179,7 @@ extern size_t g_ipc_pack_max;
 extern bool g_reply_admit;
 extern _Atomic uint32_t g_test_now_ms;   /* (admit_now_ms() returns it while it is not 0) */
 uint32_t admit_now_ms(void);
-uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now);
+uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint64_t seqv, uint32_t now);
 bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);
 void reply_seen_publish(int f, int w, uint32_t sent_ms);
 extern _Thread_local bool t_reply_seq_on;

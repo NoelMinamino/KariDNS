@@ -44,7 +44,22 @@
 #define PARK_VIEW_MAX 63             /* longest view name (KARIDNS_VIEW_NAME_MAX - 1) */
 #define PARK_UDP_MAX 4096            /* the biggest request that is parked; a bigger one gets the "not ready" answer at once (design 4.1) */
 #define PARK_DEFAULT_MAX 16384       /* entries per worker (database { park-max }); 0.7: 1024 before the O(1) table, whose entries cost about 0.4 KB (park_bytes()) */
-#define PARK_DEFAULT_TIMEOUT_MS 1500 /* database { park-timeout }: shorter than a resolver's retry */
+/* 0.7 (#402): the longest a parked query waits, whatever park-timeout says: during any load phase a query is answered within 1 s of its receipt or not
+ * at all (an answer after the client's time-out only adds work; it has asked again or given up).  The park starts within milliseconds of the receipt
+ * (the worker parks the query it just read), and the answer then still passes the queue to the router, which the reply admission holds to
+ * REPLY_ADMIT_MS (200 ms, dns_server_core.c): 800 + 200 = 1000.  Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (j), a loader slower than
+ * the demand, fetch-rate 100): with park-timeout 1500, 82 % of the parked answers came after 1 s (1.0-1.5 s); with 800, none, and as many queries
+ * were answered (2178 against 2179 of 4000: the fetch queue is FIFO, so a longer wait only made the same answers late); 1000 left 15 late.  A
+ * parked query whose time is up is not answered (not-ready-answer drop, the default; SERVFAIL + EDE 14 only with not-ready-answer servfail).  The
+ * deadline of an entry is park-timeout from its park, held to PARK_ANSWER_BUDGET_MS from it (park_take()); a new deadline (park_retry_key()) is held
+ * to that too, and a query parked again keeps its first deadline (park_limit()). */
+#define PARK_ANSWER_BUDGET_MS 800
+#define PARK_DEFAULT_TIMEOUT_MS 800  /* database { park-timeout }: shorter than a resolver's retry; 0.7 (#402): 800 (was 1500), = PARK_ANSWER_BUDGET_MS */
+/* park-timeout as the workers and the ingest thread use it: the configured value (0: the default), at most PARK_ANSWER_BUDGET_MS */
+static inline uint32_t park_timeout_effective(uint32_t cfg_ms) {
+  const uint32_t t = cfg_ms ? cfg_ms : PARK_DEFAULT_TIMEOUT_MS;
+  return t < PARK_ANSWER_BUDGET_MS ? t : PARK_ANSWER_BUDGET_MS;
+}
 #define PARK_MAX_WORKERS 128         /* as MAX_WORKERS of dns_server_core.c */
 #define PARK_WAKE_RING 4096
 #define PARK_FETCH_RING 128
@@ -81,6 +96,7 @@ typedef struct park_entry {
   int fd;                            /* UDP: the descriptor the request came in on (the answer goes out on it); TCP: the client's */
   uint32_t ctx_idx, ctx_gen;         /* TCP: the slot of tcp_stream_ctx_t and its generation: a context is reused for another connection */
   int64_t deadline_ms;               /* CLOCK_MONOTONIC */
+  int64_t limit_ms;                  /* 0.7 (#402): the latest deadline_ms may become: its park + PARK_ANSWER_BUDGET_MS, or a query parked again: its first deadline (park_limit()) */
   int64_t t_park_ns;                 /* attach parks only: CLOCK_MONOTONIC in ns when the query was parked */
   uint64_t key;                      /* park_name_key(view, zone) */
   uint64_t preq;                     /* PARK_PEND_ATTACH_ZID: the zone (store view << 32 | zone id) */
@@ -149,7 +165,11 @@ uint32_t park_fail(park_table_t *t, const char *view, const char *zone);
 uint32_t park_fail_key(park_table_t *t, uint64_t key);
 /* WAIT -> TIMEOUT with the end PARK_END_DROP for them (the lookup queue or the wait queue of the ingest thread is full or ran out of time): the worker drops the queries and counts them.  Returns how many. */
 uint32_t park_drop_key(park_table_t *t, uint64_t key);
-/* 0.7 store S2: the queries that wait for the zone stay parked, with a new deadline (the attach did not work and the zone is fetched now: the park-timeout runs from here).  Returns how many. */
+/* A query that is parked again (woken without its zone or its lookup's answer) keeps the deadline it had: the entry idx (just made by park_udp() / park_tcp()) gets limit_ms as its
+ * limit, and its deadline is held to it (0.7, #402: so a new deadline of park_retry_key() cannot carry it past the first one) */
+void park_limit(park_table_t *t, int32_t idx, int64_t limit_ms);
+/* 0.7 store S2: the queries that wait for the zone stay parked, with a new deadline (the attach did not work and the zone is fetched now: the park-timeout runs from here, held to each
+ * entry's limit_ms: 0.7 #402).  Returns how many. */
 uint32_t park_retry(park_table_t *t, const char *view, const char *zone, int64_t new_deadline_ms);
 uint32_t park_retry_key(park_table_t *t, uint64_t key, int64_t new_deadline_ms);
 /* 0.7 store: the entry waits for the attach of the stored zone (sview, zid) (park_ask_fetch_zid() finds it by the id) */

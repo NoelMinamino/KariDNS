@@ -209,14 +209,17 @@ grep -q "fetch worker\|protocol error" "$T/srv.log" && fail "the log mentions a 
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
 stop_srv
 
-echo "== fetch-rate 20: a burst of 40 queries for zones out of memory is answered, the ones over the rate wait"
+# (0.7 #402: a parked query is answered within 800 ms or not at all; the zones over the rate come later than that, so their first query is dropped,
+# while the read it asked for waits for the bucket (park-timeout 4000): the client's next try, a second later, is answered from memory; dag prints a
+# ";; communications error" line for each try that timed out)
+echo "== fetch-rate 20: a burst of 40 queries for zones out of memory is answered (the ones over the rate at the client's next try), the reads over the rate wait"
 FRATE="fetch-rate 20;"
 conf "loader-threads 1;"
 start_srv
 [ "$(rate)" = "20/s" ] && pass "dbstatus shows rate=20/s" || fail "rate: '$(rate)'"
 perl -e 'for $i (0..39) { printf "www.c%04d.test\n", $i }' > "$T/names"
 T0=$(date +%s)
-xargs -P 40 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1)"' < "$T/names" | sort > "$T/outr"
+xargs -P 40 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=1 +tries=4 2>/dev/null | grep -v "^;;" | head -1)"' < "$T/names" | sort > "$T/outr"
 T1=$(date +%s)
 head -40 "$T/expected" > "$T/expected40"
 if cmp -s "$T/outr" "$T/expected40"; then pass "all 40 queries were answered, with the right address, in $((T1 - T0)) s"; else fail "wrong or missing answers: $(diff "$T/expected40" "$T/outr" | head -5 | tr '\n' ' ')"; fi

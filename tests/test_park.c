@@ -64,8 +64,9 @@ static void test_table(void) {
   CHECK(a == 0 && t.nwait == 1 && t.nfree == 3);
   park_entry_t *ea = park_get(&t, a, t.e[a].gen);
   CHECK(ea && ea->state == PARK_WAIT && ea->kind == PARK_UDP && strcmp(park_entry_view(ea), "v2") == 0 && strcmp(park_entry_zone(ea), "a.test.") == 0 && ea->zlen == 7);
-  CHECK(ea->deadline_ms == 2500 && ea->udp_len == 40 && park_entry_ipc(ea)->sock_fd_idx == 7 && park_entry_req(ea)[39] == 0xA5 && ea->fd == 3);
-  CHECK(park_next_deadline_ms(&t, 1000) == 1500 && park_next_deadline_ms(&t, 3000) == 0);
+  /* (0.7 #402: a park-timeout of 1500 is held to the answer budget, PARK_ANSWER_BUDGET_MS = 800 from the park: b21495d gave 2500) */
+  CHECK(ea->deadline_ms == 1800 && ea->limit_ms == 1800 && ea->udp_len == 40 && park_entry_ipc(ea)->sock_fd_idx == 7 && park_entry_req(ea)[39] == 0xA5 && ea->fd == 3);
+  CHECK(park_next_deadline_ms(&t, 1000) == 800 && park_next_deadline_ms(&t, 3000) == 0);
 
   /* refused: a request that is too big, an empty zone name, a zone name that does not fit (and nothing was taken) */
   CHECK(park_udp(&t, 1000, 1500, "v0", "b.test.", 3, &ipc, pay, PARK_UDP_MAX + 1) == -1 && t.n_toobig == 1);
@@ -121,8 +122,8 @@ static void test_table(void) {
   CHECK(d && d->state == PARK_TIMEOUT && strcmp(park_entry_zone(d), "c.test.") == 0);
   CHECK(park_wake(&t, "v0", "c.test.") == 0);                                       /* a timed out entry is not woken */
   park_release(&t, d);
-  CHECK(park_next_deadline_ms(&t, 1200) == 1300);                                /* a.test. 2500, the rest 2500 */
-  CHECK(park_expire(&t, 2500) == 3 && t.nwait == 0 && t.nready == 3);
+  CHECK(park_next_deadline_ms(&t, 1200) == 600);                                 /* a.test. 1800, the rest 1800 (park-timeout 1500 held to the budget) */
+  CHECK(park_expire(&t, 1799) == 0 && park_expire(&t, 1800) == 3 && t.nwait == 0 && t.nready == 3);
   CHECK(park_next_deadline_ms(&t, 3000) == -1);
   uint32_t served = 0;
   while ((d = park_next_done(&t))) {
@@ -979,7 +980,7 @@ static void test_indexed_table(void) {
     served++;
   }
   CHECK(served == N / 2 && t.nfree == N / 2);
-  CHECK(park_expire(&t, 2500) == N / 2 && t.nwait == 0 && t.nready == N / 2);                 /* (the rest run out of time, in one pass over the wheel) */
+  CHECK(park_expire(&t, 1800) == N / 2 && t.nwait == 0 && t.nready == N / 2);                 /* (the rest run out of time, in one pass over the wheel) */
   while ((d = park_next_done(&t))) park_release(&t, d);
   CHECK(t.nfree == N && t.nready == 0);
   const double took = mono_s() - t0;
@@ -987,13 +988,13 @@ static void test_indexed_table(void) {
   CHECK(took < 3.0);
   park_free(&t);
 
-  /* a long deadline does not wrap round the wheel: the park-timeout is at most 60 s, a wheel slot is a millisecond */
+  /* the longest park-timeout (60 s) is held to the answer budget (0.7 #402: 800 ms from the park; b21495d: 60 s); a wheel slot is a millisecond */
   CHECK(park_init(&t, 8));
   CHECK(park_udp(&t, 1000, 60000, "v0", "far.test.", 3, &ipc, pay, 20) >= 0 && park_udp(&t, 1000, 10, "v0", "near.test.", 3, &ipc, pay, 20) >= 0);
   CHECK(park_next_deadline_ms(&t, 1000) == 10 && park_expire(&t, 1009) == 0 && park_expire(&t, 1010) == 1);
-  CHECK(park_next_deadline_ms(&t, 1010) == 60000 - 10 && park_expire(&t, 60999) == 0 && t.nwait == 1);
-  CHECK(park_expire(&t, 61000) == 1 && t.nwait == 0);                        /* (a gap longer than the wheel: every slot is looked at once) */
-  CHECK(park_expire(&t, 61000 + 3 * 65536) == 0);
+  CHECK(park_next_deadline_ms(&t, 1010) == PARK_ANSWER_BUDGET_MS - 10 && park_expire(&t, 1000 + PARK_ANSWER_BUDGET_MS - 1) == 0 && t.nwait == 1);
+  CHECK(park_expire(&t, 1000 + PARK_ANSWER_BUDGET_MS) == 1 && t.nwait == 0);
+  CHECK(park_expire(&t, 1000 + PARK_ANSWER_BUDGET_MS + 3 * 65536) == 0);     /* (a gap longer than the wheel: every slot is looked at once) */
   while ((d = park_next_done(&t))) park_release(&t, d);
   /* a query that is parked after a long time with nothing parked starts the wheel at its own tick */
   CHECK(park_udp(&t, 1000000, 5, "v0", "late.test.", 3, &ipc, pay, 20) >= 0 && park_next_deadline_ms(&t, 1000000) == 5 && park_expire(&t, 1000005) == 1);
@@ -1178,7 +1179,7 @@ static void test_att_group_and_ask(void) {
   CHECK(park_init(&t, 16));
   udp_ipc_t ipc = mk_ipc(1);
   uint8_t pay[20] = { 0 };
-  const int64_t dl = 5000;
+  const int64_t dl = 600;
   int32_t a = park_udp(&t, 0, 200, "v1", "ask.test.", 3, &ipc, pay, 20), b = park_udp(&t, 0, 200, "v1", "ask.test.", 3, &ipc, pay, 20), c = park_udp(&t, 0, 200, "v1", "other.test.", 3, &ipc, pay, 20);
   CHECK(a >= 0 && b >= 0 && c >= 0);
   park_fetch_req_t q;
@@ -1199,6 +1200,19 @@ static void test_att_group_and_ask(void) {
   for (int i = 0; i < PARK_FETCH_RING; i++) CHECK(park_fetch_request(13, "v1", "fill.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
   CHECK(park_ask_fetch_key(&t, 13, park_name_key("v1", "full.test."), dl) == 1 && t.e[d].pend == PARK_PEND_FETCH && t.nunsent == 1 && t.e[d].state == PARK_WAIT && t.e[d].deadline_ms == dl);
   while (park_fetch_next(&q)) {}
+  /* 0.7 #402: a new deadline is held to the entry's answer budget, 800 ms from its park (b21495d: 5000), and never moves back */
+  CHECK(park_retry_key(&t, park_name_key("v1", "ask.test."), 5000) == 2 && t.e[a].deadline_ms == PARK_ANSWER_BUDGET_MS && t.e[b].deadline_ms == PARK_ANSWER_BUDGET_MS);
+  CHECK(park_retry_key(&t, park_name_key("v1", "ask.test."), 100) == 2 && t.e[a].deadline_ms == PARK_ANSWER_BUDGET_MS);
+  /* a query parked again keeps its first deadline (park_limit()): its limit and deadline go down to it, never up; a later new deadline is held to it */
+  const int32_t r = park_udp(&t, 100, 500, "v1", "again.test.", 3, &ipc, pay, 20);
+  CHECK(r >= 0 && t.e[r].deadline_ms == 600 && t.e[r].limit_ms == 100 + PARK_ANSWER_BUDGET_MS);
+  park_limit(&t, r, 400);
+  CHECK(t.e[r].deadline_ms == 400 && t.e[r].limit_ms == 400);
+  park_limit(&t, r, 700);
+  park_limit(&t, -1, 1); park_limit(&t, 9999, 1);                                         /* (out of range: nothing) */
+  CHECK(t.e[r].deadline_ms == 400 && t.e[r].limit_ms == 400);
+  CHECK(park_retry_key(&t, park_name_key("v1", "again.test."), 5000) == 1 && t.e[r].deadline_ms == 400);
+  CHECK(park_expire(&t, 399) == 0 && park_expire(&t, 400) == 1 && t.e[r].state == PARK_TIMEOUT);
   park_free(&t);
   park_unregister_worker(12);
   park_unregister_worker(13);
@@ -1812,11 +1826,11 @@ static void test_end_and_counters(void) {
   udp_ipc_t ipc = mk_ipc(7);
   uint8_t pay[40];
   memset(pay, 1, sizeof(pay));
-  const int32_t a = park_udp(&t, 1000, 1500, "v1", "a.late.test.", 3, &ipc, pay, 40), b = park_udp(&t, 1000, 3000, "v1", "b.late.test.", 3, &ipc, pay, 40),
-                c = park_udp(&t, 1000, 3000, "v1", "c.zone.test.", 3, &ipc, pay, 40), d = park_udp(&t, 1000, 3000, "v1", "d.zone.test.", 3, &ipc, pay, 40);
+  const int32_t a = park_udp(&t, 1000, 300, "v1", "a.late.test.", 3, &ipc, pay, 40), b = park_udp(&t, 1000, 700, "v1", "b.late.test.", 3, &ipc, pay, 40),
+                c = park_udp(&t, 1000, 700, "v1", "c.zone.test.", 3, &ipc, pay, 40), d = park_udp(&t, 1000, 700, "v1", "d.zone.test.", 3, &ipc, pay, 40);
   CHECK(a >= 0 && b >= 0 && c >= 0 && d >= 0);
   park_mark_lookup(&t, b);
-  CHECK(park_expire(&t, 2600) == 1 && t.e[a].state == PARK_TIMEOUT && t.e[a].end == PARK_END_TIME);      /* (the time is up) */
+  CHECK(park_expire(&t, 1400) == 1 && t.e[a].state == PARK_TIMEOUT && t.e[a].end == PARK_END_TIME);      /* (the time is up) */
   CHECK(park_drop_key(&t, park_name_key("v1", "b.late.test.")) == 1 && t.e[b].state == PARK_TIMEOUT && t.e[b].end == PARK_END_DROP && t.e[b].lookup);   /* (dropped: the lookup queue was full) */
   CHECK(park_drop_key(&t, park_name_key("v1", "c.zone.test.")) == 1 && t.e[c].state == PARK_TIMEOUT && t.e[c].end == PARK_END_DROP);      /* (a wait queue that was full, for a zone) */
   CHECK(park_drop_key(&t, park_name_key("v1", "c.zone.test.")) == 0 && park_drop_key(&t, park_name_key("v1", "nobody.test.")) == 0);
@@ -1917,13 +1931,13 @@ static void test_lookup_pending(void) {
   udp_ipc_t ipc = mk_ipc(7);
   uint8_t pay[40];
   memset(pay, 1, sizeof(pay));
-  const int32_t p1 = park_udp(&t, 1000, 1500, "v1", "p.late.test.", 3, &ipc, pay, 40), p2 = park_udp(&t, 1000, 3000, "v1", "p.late.test.", 3, &ipc, pay, 40);
+  const int32_t p1 = park_udp(&t, 1000, 300, "v1", "p.late.test.", 3, &ipc, pay, 40), p2 = park_udp(&t, 1000, 700, "v1", "p.late.test.", 3, &ipc, pay, 40);
   CHECK(p1 >= 0 && p2 >= 0);
   park_mark_lookup(&t, p1);
   park_mark_lookup(&t, p2);
   park_pending_set(&t, &t.e[p1], PARK_PEND_LOOKUP, 0, 0);
   CHECK(t.nunsent == 1 && park_pending_head(&t) == &t.e[p1] && t.e[p1].pend == PARK_PEND_LOOKUP && t.e[p2].pend == PARK_PEND_NONE);
-  CHECK(park_expire(&t, 2600) == 1 && t.e[p1].state == PARK_TIMEOUT && t.nunsent == 0);     /* (the first entry's time is up: it is not asked for any more ...) */
+  CHECK(park_expire(&t, 1400) == 1 && t.e[p1].state == PARK_TIMEOUT && t.nunsent == 0);     /* (the first entry's time is up: it is not asked for any more ...) */
   park_entry_t *e = park_next_done(&t);
   CHECK(e == &t.e[p1]);
   park_release(&t, e);                                                            /* (... and the entry that waits for the same name takes its request over) */

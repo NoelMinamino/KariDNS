@@ -279,13 +279,16 @@ typedef struct {
 static uint8_t g_raw[4096];                       /* the last answer read, as it came */
 static size_t g_raw_len;
 
-static ans_t read_answer(int fd) {
+/* The answer on fd, waited for up to wait_ms.  0 for "no answer" checks: the worker's answers are sent on the socketpair by this thread before the
+ * call that makes them returns, so nothing comes later; a wait of a second there let the time of a parked query run out (0.7 #402: a parked query
+ * waits at most PARK_ANSWER_BUDGET_MS, 800 ms) */
+static ans_t read_answer_ms(int fd, int wait_ms) {
     ans_t a;
     memset(&a, 0, sizeof(a));
     a.ede = -1;
     uint8_t buf[sizeof(udp_ipc_t) + 4096];
     struct pollfd p = { fd, POLLIN, 0 };
-    if (poll(&p, 1, 1000) <= 0) return a;
+    if (poll(&p, 1, wait_ms) <= 0) return a;
     ssize_t n = recv(fd, buf, sizeof(buf), 0);
     if (n < (ssize_t)sizeof(udp_ipc_t) + 12) return a;
     const udp_ipc_t *ipc = (const udp_ipc_t *)buf;
@@ -327,6 +330,7 @@ static ans_t read_answer(int fd) {
     }
     return a;
 }
+static ans_t read_answer(int fd) { return read_answer_ms(fd, 1000); }
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;
@@ -779,7 +783,7 @@ int main(void) {
           q.prio == KDB_FETCH_PRIO_QUERY && q.mode == KDB_FETCH_FULL);
     SEND_QUERY(0x2002, true, 0);
     CHECK(w.n_tx == 0 && table.nwait == 2 && !park_fetch_pop(park_fetch_ring(0), &q));
-    CHECK(!read_answer(sk[1]).got);                                    /* nothing was sent */
+    CHECK(!read_answer_ms(sk[1], 0).got);                                    /* nothing was sent */
 
     /* -- the zone is back and the ingest thread says so: both are answered, on their socket, with their IDs */
     atomic_store(&el->entry, entry);
@@ -790,7 +794,7 @@ int main(void) {
     CHECK(a1.got && a2.got && a1.sock_idx == 7 && a2.sock_idx == 7);
     CHECK((a1.id == 0x2001 && a2.id == 0x2002) || (a1.id == 0x2002 && a2.id == 0x2001));
     CHECK(a1.rcode == 0 && a1.ancount == 1 && a2.rcode == 0 && a2.ancount == 1);
-    CHECK(!read_answer(sk[1]).got);                                    /* once */
+    CHECK(!read_answer_ms(sk[1], 0).got);                                    /* once */
 
     /* -- 0.7 B3 phase 2, udp-receive backend: the query comes in on the worker's own UDP socket (worker_udp_rx(): the header from msg_name and the
      *    address the socket is bound to, socket index 2), is answered on the pair to the router with that index and the client's address; one for the
@@ -839,7 +843,7 @@ int main(void) {
         UDP_IN(0x6102);
         CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && table.nwait == 1);
         CHECK(park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "park.test.") == 0);
-        CHECK(!read_answer(sk[1]).got);
+        CHECK(!read_answer_ms(sk[1], 0).got);
         atomic_store(&el->entry, entry);
         CHECK(park_wake_push(park_wake_ring(0), "default", "park.test.", false));
         w.active_fd = -1;                                            /* (the parked entry knows the pair; the pass's is not used) */
@@ -849,7 +853,7 @@ int main(void) {
         RAW_ANSWER(rh, rid);
         CHECK(rid == 0x6102 && rh.sock_fd_idx == 2 && rh.client_addr.sin.sin_port == ucl.sin_port && rh.has_source_addr &&
               rh.source_addr.sin.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
-        CHECK(!read_answer(sk[1]).got);                              /* once */
+        CHECK(!read_answer_ms(sk[1], 0).got);                              /* once */
 
         /* a datagram shorter than a DNS header and one larger than the buffer (cut: MSG_TRUNC) are dropped and counted, never run */
         CHECK(udp_send_queued(uc, &ua, us, "short", 5));
@@ -862,7 +866,7 @@ int main(void) {
             usleep(10000);
         }
         CHECK(runs == 0 && ipcd_total(IPCD_WURX_SHORT) == short0 + 1 && ipcd_total(IPCD_WURX_TRUNC) == trunc0 + 1);
-        CHECK(!read_answer(sk[1]).got);
+        CHECK(!read_answer_ms(sk[1], 0).got);
         CHECK(atomic_load(&wctx.query_count) == q0 + 2 && ipcd_wrecv(0) == r0 + 2);
         /* a socket index the Backend does not have reads nothing */
         UDP_IN(0x6103);
@@ -898,7 +902,7 @@ int main(void) {
                 size_t fo_ = 0; const udp_ipc_t *fm_; while (fn_ > 0 && udp_ipc_frame_next(fb_, (size_t)fn_, &fo_, &fm_) == UDP_IPC_FRAME_OK) { nf_++; \
                 if (fm_->sock_fd_idx != 2 || fm_->client_addr.sin.sin_port != ucl.sin_port) bad_++; } } \
                 CHECK(nf_ == (want) && bad_ == 0); if (nf_ != (want) || bad_) printf("    frames %d (want %d), bad %d\n", nf_, (want), bad_); \
-                CHECK(!read_answer(sk[1]).got); } while (0)
+                CHECK(!read_answer_ms(sk[1], 0).got); } while (0)
 
             const uint64_t s0 = steal_stolen(0), l1 = steal_lent(1), r0w = ipcd_wrecv(0), q0w = atomic_load(&wctx.query_count);
             QUEUE(40, 0x6200);
@@ -1114,7 +1118,7 @@ int main(void) {
                 AT(3750);
                 w.worker_idx = 0;
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
-                CHECK(!read_answer(sk[1]).got);
+                CHECK(!read_answer_ms(sk[1], 0).got);
                 reply_seen_publish(f1, 1, st8);                               /* (the stamp taken, not the clock) */
                 w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
@@ -1256,7 +1260,7 @@ int main(void) {
             QUEUE(1, 0x6501);
             CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 1 && table.nwait == 1);
             CHECK(park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "park.test.") == 0);
-            CHECK(!read_answer(sk[1]).got);
+            CHECK(!read_answer_ms(sk[1], 0).got);
             atomic_store(&el->entry, entry);
             CHECK(park_wake_push(park_wake_ring(0), "default", "park.test.", false));
             w.active_fd = -1;
@@ -1265,7 +1269,7 @@ int main(void) {
             CHECK(table.nwait == 0 && table.nready == 0);
             RAW_ANSWER(rh, rid);
             CHECK(rid == 0x6501 && rh.sock_fd_idx == 2 && rh.client_addr.sin.sin_port == ucl.sin_port);
-            CHECK(!read_answer(sk[1]).got);
+            CHECK(!read_answer_ms(sk[1], 0).got);
             #undef QUEUE
             #undef FRAMES
             g_be_udp_fds[1][2] = -1;
@@ -1288,13 +1292,13 @@ int main(void) {
     atomic_store(&el->state, ZDIR_ST_LOADING);
     CHECK(park_wake_push(park_wake_ring(0), "default", "park.test.", false));
     park_service(&w, -1);
-    CHECK(table.nwait == 1 && !park_fetch_pop(park_fetch_ring(0), &q) && !read_answer(sk[1]).got);
+    CHECK(table.nwait == 1 && !park_fetch_pop(park_fetch_ring(0), &q) && !read_answer_ms(sk[1], 0).got);
     CHECK(park_next_deadline_ms(&table, 0) == d0);
     /* ... and asked again when nothing is on its way: the zone was taken out of memory again before the request could use it (the cache manager) */
     atomic_store(&el->state, ZDIR_ST_ABSENT);
     CHECK(park_wake_push(park_wake_ring(0), "default", "park.test.", false));
     park_service(&w, -1);
-    CHECK(table.nwait == 1 && park_fetch_pop(park_fetch_ring(0), &q) && !park_fetch_pop(park_fetch_ring(0), &q) && !read_answer(sk[1]).got);
+    CHECK(table.nwait == 1 && park_fetch_pop(park_fetch_ring(0), &q) && !park_fetch_pop(park_fetch_ring(0), &q) && !read_answer_ms(sk[1], 0).got);
     CHECK(park_next_deadline_ms(&table, 0) == d0);
     atomic_store(&el->entry, entry);
     CHECK(park_wake_push(park_wake_ring(0), "default", "park.test.", false));
@@ -1324,6 +1328,23 @@ int main(void) {
     CHECK(a.got && a.id == 0x4002 && a.rcode == 2 && a.ede == 14 && table.nwait == 0 && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt0 + 2);
     cfg.not_ready_answer = NOT_READY_DROP;
     w.park_timeout_ms = 5000;
+
+    /* -- 0.7 #402: a parked query is answered within 1 s or not at all: with park-timeout 5000 (above the budget) and a new deadline from the store (an
+     *    attach that did not work: park_retry_key() with now + 5000), its time is still up PARK_ANSWER_BUDGET_MS (800 ms) after the park, and it is
+     *    dropped without an answer and counted (b21495d: still parked 850 ms later) */
+    {
+        const uint64_t zt1 = park_cnt_get(PARK_CNT_ZONE_TIMEOUT);
+        SEND_QUERY(0x4003, true, 0);
+        CHECK(table.nwait == 1);
+        (void)park_fetch_pop(park_fetch_ring(0), &q);
+        CHECK(park_wake_push_ex(park_wake_ring(0), "default", "park.test.", false, true));
+        park_service(&w, -1);
+        CHECK(table.nwait == 1 && !read_answer_ms(sk[1], 0).got);
+        usleep((PARK_ANSWER_BUDGET_MS + 50) * 1000);
+        park_service(&w, -1);
+        a = read_answer(sk[1]);
+        CHECK(!a.got && table.nwait == 0 && table.nready == 0 && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt1 + 1);
+    }
 
     /* -- a failed fetch: not answered (0.7 first-fill latency: never SERVFAIL while the data is being loaded), counted at once */
     uint64_t zfd = park_cnt_get(PARK_CNT_ZONE_FAILED);
@@ -1408,7 +1429,7 @@ int main(void) {
         /* the spurious wake: parked again with the first deadline, the request is made again, nothing is answered */
         atomic_store(&park_wake_ring(0)->overflow, true);
         park_service(&w, -1);
-        CHECK(table.nwait == 1 && table.nready == 0 && !read_answer(sk[1]).got && table.nlook == 1);
+        CHECK(table.nwait == 1 && table.nready == 0 && !read_answer_ms(sk[1], 0).got && table.nlook == 1);
         CHECK(park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "www.late.test.") == 0 && q.mode == KDB_FETCH_LOOKUP);
         CHECK(park_next_deadline_ms(&table, 0) <= dl && park_next_deadline_ms(&table, 0) >= dl - 3);
         /* ... as often as it happens; and when the worker's ring to the ingest thread is full the request cannot be made: the query is parked all the same (it is not refused), the request is pending (PARK_PEND_LOOKUP)
@@ -1416,9 +1437,9 @@ int main(void) {
         while (park_fetch_push(park_fetch_ring(0), "default", "other.test.", KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_SUMMARY)) {}
         atomic_store(&park_wake_ring(0)->overflow, true);
         park_service(&w, -1);
-        CHECK(table.nwait == 1 && table.nready == 0 && !read_answer(sk[1]).got && table.nunsent == 1 && table.e[park_pending_head(&table) - table.e].pend == PARK_PEND_LOOKUP && park_lookup_take_fails() == tf0 + 1);
+        CHECK(table.nwait == 1 && table.nready == 0 && !read_answer_ms(sk[1], 0).got && table.nunsent == 1 && table.e[park_pending_head(&table) - table.e].pend == PARK_PEND_LOOKUP && park_lookup_take_fails() == tf0 + 1);
         park_service(&w, -1);                                                                      /* (the ring is still full: it waits) */
-        CHECK(table.nwait == 1 && table.nunsent == 1 && !read_answer(sk[1]).got);
+        CHECK(table.nwait == 1 && table.nunsent == 1 && !read_answer_ms(sk[1], 0).got);
         while (park_fetch_pop(park_fetch_ring(0), &q)) {}                                          /* (the ingest thread took them: there is room) */
         park_service(&w, -1);
         CHECK(table.nwait == 1 && table.nunsent == 0 && park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "www.late.test.") == 0 && q.mode == KDB_FETCH_LOOKUP && q.prio == KDB_FETCH_PRIO_QUERY &&
@@ -1496,7 +1517,8 @@ int main(void) {
             park_shed_set_ttl(60000);
             park_shed_remember(park_lookup_claim_key("default", "www.late.test."), t_ms);
             SEND_LK(0x7140);
-            CHECK(w.n_tx == 0 && table.nwait == 0 && table.nlook == 0 && !park_fetch_pop(park_fetch_ring(0), &q) && !read_answer(sk[1]).got && park_cnt_get(PARK_CNT_LK_REMEMBERED) == rk0 + 1);
+            CHECK(w.n_tx == 0 && table.nwait == 0 && table.nlook == 0 && !park_fetch_pop(park_fetch_ring(0), &q) && !read_answer_ms(sk[1], 0).got && park_cnt_get(PARK_CNT_LK_REMEMBERED) == rk0 + 1);
+            usleep(2000);                                                                         /* (a release frees what was stamped before its millisecond) */
             clock_gettime(CLOCK_MONOTONIC, &tn);                                                  /* (released: the next query for the name parks and asks) */
             park_shed_release((int64_t)tn.tv_sec * 1000 + tn.tv_nsec / 1000000);
             SEND_LK(0x7141);
@@ -1564,9 +1586,9 @@ int main(void) {
      *    worker makes it again, at every pass, until the ring has room (0.7: a full ring is never a SERVFAIL) */
     while (park_fetch_push(park_fetch_ring(0), "default", "other.test.", KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_SUMMARY)) {}
     SEND_QUERY(0x7101, true, 0);
-    CHECK(w.n_tx == 0 && table.nwait == 1 && table.nunsent == 1 && !read_answer(sk[1]).got);
+    CHECK(w.n_tx == 0 && table.nwait == 1 && table.nunsent == 1 && !read_answer_ms(sk[1], 0).got);
     park_service(&w, -1);                                                        /* (the ring is still full: it waits) */
-    CHECK(w.n_tx == 0 && table.nwait == 1 && table.nunsent == 1 && !read_answer(sk[1]).got);
+    CHECK(w.n_tx == 0 && table.nwait == 1 && table.nunsent == 1 && !read_answer_ms(sk[1], 0).got);
     while (park_fetch_pop(park_fetch_ring(0), &q)) {}                           /* (the ingest thread took them: there is room) */
     park_service(&w, -1);
     CHECK(table.nwait == 1 && table.nunsent == 0 && park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "park.test.") == 0 && q.prio == KDB_FETCH_PRIO_QUERY && !park_fetch_pop(park_fetch_ring(0), &q));

@@ -668,7 +668,7 @@ static void fill_snap(const server_config_t *cfg, ing_cfg_t *c) {
     c->memory_limit = db_ingest_memory_limit(cfg, &c->lim);
     c->limit_default = c->lim.is_default;
     c->fetch_rate = cfg->database.fetch_rate;
-    c->park_timeout_ms = cfg->database.park_timeout_ms ? cfg->database.park_timeout_ms : PARK_DEFAULT_TIMEOUT_MS;
+    c->park_timeout_ms = cfg->database.park_timeout_ms ? cfg->database.park_timeout_ms : PARK_DEFAULT_TIMEOUT_MS;   /* (0.7 #402: not held to PARK_ANSWER_BUDGET_MS here: this is how long a request waits for a place, not an answer; a zone it brings late still answers the client's retry) */
     c->fetch_concurrency = cfg->database.fetch_concurrency;
     c->loader_threads = cfg->database.loader_threads;
     c->xfr_timeout_ms = cfg->database.transfer_fetch_timeout_ms;

@@ -62,7 +62,7 @@ Unlike traditional CGI-like designs, KariDNS **does not fork or execute a new pr
    - Access to each plugin's STDIN and STDOUT is serialized with a per-plugin mutex, ensuring request and response stream order integrity across concurrent pool threads. A plugin therefore handles one query at a time; a slow plugin ties up pool threads, not the query workers.
 
 3. **Fault Tolerance and Deadline Monitoring**
-   - Each query is assigned a single deadline based on `program-timeout` (default: 2000 ms), shared by all reads and writes of that exchange. If the plugin does not respond within this deadline, KariDNS stops waiting and synthesizes a `SERVFAIL` response to the client.
+   - Each query is assigned a single deadline based on `program-timeout` (default: 3000 ms since 0.7, was 2000; counted from when KariDNS read the query, so the time the query waited in KariDNS's queue of asynchronous threads comes off the plugin's share, and a query with less than 100 ms of it left is dropped without an answer), shared by all reads and writes of that exchange. If the plugin does not respond within this deadline, KariDNS stops waiting and synthesizes a `SERVFAIL` response to the client.
    - Every failed exchange (timeout, broken pipe, a declared response length above 65,535) increments a counter of consecutive failures, and a successful exchange resets it. When the counter reaches `program-max-failures` (default: 5), KariDNS kills the process (`SIGKILL`) and marks the zone dead: it answers `SERVFAIL` until the manager has started the plugin again, with the same waits as for a plugin that exited (see Restarts above).
 
 4. **Transparent Binary Wire Passthrough & Truncation**
@@ -602,7 +602,7 @@ func main() {
 
 ### 1. KariDNS Returns `SERVFAIL` / Query Timeouts
 - **Missing Output Flush**: By default, standard libraries buffer stdout when connected to a pipe. Ensure that `flush()` or equivalent unbuffered mode is enabled.
-- **External Network or Database Latency**: If your plugin performs external network requests or database queries synchronously, slow queries can exceed `program-timeout` (default: 2000 ms). Utilize in-memory caching (e.g., Redis or local shared memory) to keep response times under 10 ms.
+- **External Network or Database Latency**: If your plugin performs external network requests or database queries synchronously, slow queries can exceed `program-timeout` (default: 3000 ms). Utilize in-memory caching (e.g., Redis or local shared memory) to keep response times under 10 ms.
 - **A Plugin That Keeps Exiting**: the log shows `the plugin (pid N) exited with status S` and `starting the plugin again in N s` for the zone, with growing waits. Run the plugin by hand (see below) to see why it ends; an exit status of 127 means that `program` could not be executed.
 
 ### 2. Standalone CLI Testing (Piping Without KariDNS)

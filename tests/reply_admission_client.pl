@@ -1,8 +1,9 @@
 #!/usr/bin/perl
-# reply_admission_client.pl - the load of tests/run_reply_admission_test.sh: RATE queries a second for SECS seconds to 127.0.0.1#PORT (q<i>.example.test. A,
+# reply_admission_client.pl - the load of tests/run_reply_admission_test.sh: RATE queries a second for SECS seconds to 127.0.0.1#PORT (q<i>.ZONE. A, ZONE
+# example.test unless given,
 # DNS id = i & 0xffff, so RATE * SECS <= 65536), each sent once, as a client with a time-out of 1 s sees them: an answer within 1 s of its query is
 # in time, a later one is late.  After the last query it waits WAIT_S seconds more for the late ones.
-# Usage: perl reply_admission_client.pl PORT RATE SECS [WAIT_S]
+# Usage: perl reply_admission_client.pl PORT RATE SECS [WAIT_S [ZONE]]
 # Output (one line): "sent=S intime=I late=L unanswered=U sendfail=F"
 use strict;
 use warnings;
@@ -10,7 +11,8 @@ use Socket;
 use Fcntl;
 use Time::HiRes qw(time sleep);
 
-my ($port, $rate, $secs, $wait_s) = @ARGV;
+my ($port, $rate, $secs, $wait_s, $zone) = @ARGV;
+$zone //= "example.test";
 die "usage: reply_admission_client.pl PORT RATE SECS [WAIT_S]\n" unless $port && $rate && $secs;
 $wait_s //= 3;
 my $n = int($rate * $secs);
@@ -24,7 +26,7 @@ fcntl($s, F_SETFL, fcntl($s, F_GETFL, 0) | O_NONBLOCK);
 
 sub pkt {
     my ($i) = @_;
-    my $q = join('', map { chr(length($_)) . $_ } ("q$i", "example", "test")) . "\0";
+    my $q = join('', map { chr(length($_)) . $_ } ("q$i", split(/\./, $zone))) . "\0";
     return pack("nnnnnn", $i & 0xffff, 0x0100, 1, 0, 0, 0) . $q . pack("nn", 1, 1);
 }
 
