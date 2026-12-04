@@ -141,7 +141,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_ns_server.pl" "$PORT" &
 MOCK_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 echo "=== 1. Testing +nssearch In-Bailiwick Glue Utilization ==="
 echo -n "Test: +nssearch +glue resolves SOA using in-bailiwick Glue without system resolver ... "

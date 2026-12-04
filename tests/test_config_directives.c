@@ -703,7 +703,7 @@ static void test_database_block(void) {
         CHECK(d->signer_wait);                                                        /* 0.6.0 item C: signer-wait defaults to yes */
         CHECK(d->bulk_threshold == 25 && d->max_zone_records == 10000000ull && d->max_zone_bytes == 1ull << 30);
         CHECK(d->db_reload_timeout == 30 && d->ingest_threads == 1 && d->loader_threads == 1);
-        CHECK(d->park_max == 0 && d->park_timeout_ms == 0);                          /* (0: the worker's defaults, 16384 and 1500 ms) */
+        CHECK(d->park_max == 0 && d->park_timeout_ms == 0);                          /* (0: the worker's defaults, 16384 and 800 ms) */
         CHECK(d->store_hot_list && d->store_threads == 0);                           /* 0.7: hot.list is on by default; 0: the default number of store threads (8) */
         CHECK(d->store_align);                                                        /* (0.7 attach-align: on by default) */
         CHECK(KARIDNS_DB_STORE_THREADS_DEFAULT == 8 && KARIDNS_DB_STORE_THREADS_MAX == 32);

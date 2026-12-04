@@ -50,7 +50,7 @@ zone "anomaly.test" { type program; program "$TMP_DIR/mock.pl"; $PROG_USER_OPT
 CONF
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "FAIL: karidns did not start"
     cat "$TMP_DIR/karidns.log"

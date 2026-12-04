@@ -2108,10 +2108,16 @@ static stopshare_t g_stopshare_fallback;
 static stopshare_t *g_stopshare = &g_stopshare_fallback;
 /* 0.7 reply admission (reply_admit()): for each router f and worker w, the sent_ms of the last reply frame router f took from w's queue and sent on to
  * its client (0: none yet).  Written by the router (one writer per entry), read by the worker, both relaxed: it is a time, nothing is ordered by it.
- * In the shared area of ipcd_init(), mapped before the fork (no descriptor, no right in the sandbox), released with the processes. */
+ * In the shared area of ipcd_init(), mapped before the fork (no descriptor, no right in the sandbox), released with the processes.
+ * seq (depth-bounded admission, reply_seq_publish()): sent_ms << 32 | the 24-bit sequence number of the last frame of the worker thread that router f
+ * took from w's queue (0: none), one 64-bit store so that the number and its time are read together.  8-byte aligned (ipcd_init() rounds the offset
+ * up: the struct follows stopshare_t, 4 octets; a 64-bit atomic at 4 mod 8 is undefined behaviour and may straddle a cache line). */
 typedef struct {
+  _Atomic uint64_t seq[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
   _Atomic uint32_t ms[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
 } replyseen_t;
+_Static_assert(_Alignof(replyseen_t) == 8 && _Alignof(_Atomic uint64_t) == 8, "replyseen_t: 64-bit atomics, placed at an 8-byte boundary by ipcd_init()");
+#define IPCD_REPLYSEEN_ALIGN 8
 static replyseen_t g_replyseen_fallback;
 static replyseen_t *g_replyseen = &g_replyseen_fallback;
 
@@ -2184,7 +2190,7 @@ static const char *const g_ipcd_names[IPCD_COUNT] = {
   "router.reply.short", "router.reply.bad_length", "router.reply.bad_socket", "router.client.dropped_full", "router.client.dropped_error",
   "worker.rx.short", "worker.rx.bad_length", "worker.reply.dropped_full", "worker.reply.dropped_error", "worker.async.dropped_full",
   "worker.udp.truncated", "worker.udp.short", "router.reply.cut", "router.client.retried", "worker.reply.retried",
-  "worker.admit.paused", "worker.admit.paused_ms", "worker.admit.dropped_stale",
+  "worker.admit.paused", "worker.admit.paused_ms", "worker.admit.dropped_stale", "worker.async.dropped_late", "worker.async.dropped_behind",
 };
 _Static_assert(sizeof(g_ipcd_names) / sizeof(g_ipcd_names[0]) == IPCD_COUNT, "a name for every IPC counter");
 /* udp-receive backend: the queries each worker read from its own UDP sockets (ipcworker.<w>.queries).  The workers are threads of the Backend, which
@@ -2193,8 +2199,8 @@ static struct { alignas(64) _Atomic uint64_t n; } g_ipcd_wrecv[KARIDNS_WORKER_TH
 
 STATIC_TEST void ipcd_init(void) {
   if (g_ipcd_slots) return;
-  void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t) + sizeof(replyseen_t), PROT_READ | PROT_WRITE,
-                 MAP_SHARED | MAP_ANON, -1, 0);
+  void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t) + IPCD_REPLYSEEN_ALIGN + sizeof(replyseen_t),
+                 PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
   if (p == MAP_FAILED) {
     syslog(LOG_WARNING, "[IPC] cannot map the shared drop counters (%m): what the routers drop is not counted in karictl ipcstats");
     return;
@@ -2202,7 +2208,7 @@ STATIC_TEST void ipcd_init(void) {
   g_ipcd_slots = p;                  /* (zero filled) */
   g_sockbuf_sizes = (sockbuf_sizes_t *)(g_ipcd_slots + IPCD_SLOTS);
   g_stopshare = (stopshare_t *)(g_sockbuf_sizes + 1);
-  g_replyseen = (replyseen_t *)(g_stopshare + 1);
+  g_replyseen = (replyseen_t *)(((uintptr_t)(g_stopshare + 1) + IPCD_REPLYSEEN_ALIGN - 1) & ~(uintptr_t)(IPCD_REPLYSEEN_ALIGN - 1));   /* (replyseen_t) */
   g_ipcd_self = &g_ipcd_slots[IPCD_BACKEND_SLOT];
 }
 
@@ -2491,13 +2497,21 @@ static int ipc_send_frames_wait(int fd, struct iovec *iov, int cnt, ipc_wait_t *
  * REPLY_ADMIT_MS = 200: a router that keeps up holds a reply for microseconds to a millisecond, and the existing wait for a full queue
  * (IPC_REPLY_BUDGET_US, 50 ms) handles a burst in octets below it.  QUERY_ADMIT_MS = 500: a query that waited less can still be answered inside the
  * client's 1 s (its reply then waits at most REPLY_ADMIT_MS, and the router and the network need a margin), so a router held for a few hundred ms
- * (or the 100-200 ms stop of tests/run_ipc_drops_test.sh E2) costs no query; one value for both would drop those that could still be answered.  Nothing changes when the router keeps up: one clock read and one load of the shared entry per batch.
+ * (or the 100-200 ms stop of tests/run_ipc_drops_test.sh E2) costs no query; one value for both would drop those that could still be answered.  Nothing changes when the router keeps up: one clock read and two loads of the shared entries per batch (the second: the depth, below).
  * Rule 2: no descriptor, no new right: the shared area exists since the start (ipcd_init()), the reads and the recv() are on the worker's own sockets. */
 #define REPLY_ADMIT_MS 200
 #define QUERY_ADMIT_MS 500
+#define ADMIT_STALE_BACK_MS REPLY_ADMIT_MS   /* (admit_src_take(): the oldest a pause's stale clock starts before the pause) */
 STATIC_TEST bool g_reply_admit;         /* on in the Backend when the shared area exists (backend main, before the workers start): off in a unit test */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t g_test_now_ms;         /* (unit tests only: a clock the test sets, so that no check depends on how long a step took; 0: the real one) */
+#endif
 
 STATIC_TEST uint32_t admit_now_ms(void) {
+#ifdef KARIDNS_UNIT_TEST
+  const uint32_t tv = atomic_load_explicit(&g_test_now_ms, memory_order_relaxed);
+  if (tv) return tv;
+#endif
   struct timespec ts;
 #ifdef CLOCK_MONOTONIC_FAST
   clock_gettime(CLOCK_MONOTONIC_FAST, &ts);   /* (the tick: enough for 200 ms, and cheaper than CLOCK_MONOTONIC) */
@@ -2511,7 +2525,7 @@ STATIC_TEST uint32_t admit_now_ms(void) {
 /* (reply_age_t: dns_server_internal.h) */
 static _Thread_local reply_age_t t_reply_age[KARIDNS_ROUTER_THREADS_MAX];
 
-static reply_age_t *reply_age_of(int fd) {
+STATIC_TEST reply_age_t *reply_age_of(int fd) {
   reply_age_t *free_slot = NULL;
   for (int i = 0; i < KARIDNS_ROUTER_THREADS_MAX; i++) {
     if (t_reply_age[i].fd1 == fd + 1) return &t_reply_age[i];
@@ -2521,12 +2535,24 @@ static reply_age_t *reply_age_of(int fd) {
   return free_slot;
 }
 
-/* The age in ms of the oldest reply of this queue that the router has not taken, given seen (the router's g_replyseen entry) and now.  The queue is
- * FIFO: everything sent up to seen is taken.  Nothing sent after seen: 0, and first_ms is cleared.  Else the oldest waiting reply was sent at the
- * later of first_ms and seen (first_ms: no send of this thread before it is waiting, the earlier ones were taken).  ms times compare modulo 2^32. */
-STATIC_TEST uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now) {
+/* The age in ms of the oldest reply of this queue that the router has not taken, given seen (the router's g_replyseen entry), seqv (its number entry,
+ * g_replyseen->seq: 0 when not known) and now.  The queue is FIFO: everything sent up to seen is taken.  Nothing sent after seen: 0, and first_ms is
+ * cleared.  Else the oldest waiting reply was sent at the later of first_ms and seen (first_ms: no send of this thread before it is waiting, the
+ * earlier ones were taken).  ms times compare modulo 2^32.
+ * The stamp is the clock's tick (CLOCK_MONOTONIC_FAST: 10 ms on a VM with kern.hz=100), so the frames of a burst share one stamp, and "sent up to
+ * seen" cannot tell the first frame of the last stamp from its last: with seen equal to the last send the age read 0 while ~930 of a burst of 1000
+ * frames still waited, the worker read on, and its answers left after the client's 1 s (flake 124, 2026-12-04, pc101: 10-1409 late answers per run
+ * of run_reply_admission_test.sh part B; 0 in 10 of 10 runs with this rule and the depth rule at any age).  So while the router's number says
+ * frames of this thread still wait (reply_seq_depth() > 0) and the last frame it took carries the stamp of this thread's last send, the waiting
+ * frames all carry that stamp: the age is from it.  (A number entry with an older stamp is the case above: the age from first_ms / seen.) */
+STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);   /* (below) */
+STATIC_TEST uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint64_t seqv, uint32_t now) {
   if (a->last_ms == 0) return 0;
   if (seen != 0 && (int32_t)(a->last_ms - seen) <= 0) {
+    if (seqv != 0 && (uint32_t)(seqv >> 32) == a->last_ms && reply_seq_depth(a, (uint32_t)seqv) > 0) {
+      const int32_t d = (int32_t)(now - a->last_ms);
+      return d > 0 ? (uint32_t)d : 0;
+    }
     a->first_ms = 0;
     return 0;
   }
@@ -2544,11 +2570,142 @@ static void reply_age_sent(int fd, uint32_t now) {
   a->last_ms = now;
 }
 
-/* The router f took the frames up to sent_ms of worker w's queue and sent them on (the router's IPC read loop) */
+/* The router f took the frames up to sent_ms of worker w's queue and sent them on (the router's IPC read loop; router f is the only writer of the
+ * entry).  A queue can have two senders: the worker, and an asynchronous thread that answers a program or forward zone on the worker's pair
+ * (async_io_worker_func(): task.active_fd), each stamping its frames when its flush begins, so their frames can reach the queue out of stamp order.  The
+ * entry therefore keeps the latest stamp taken, never an older one: an older stamp taken after a newer one would tell the worker that its newer
+ * replies still wait, and a paused worker sends nothing that could correct it (re-audit R-I7).  The other way round (a newer stamp taken before the
+ * worker's older frame) says "taken" early: the worker sees its waiting frames as taken until it sends again (reply_age_sent() starts a new
+ * first_ms), so it may read on while they wait; it fails open (no pause, no drop), never closed. */
+#define REPLY_SEEN_STALE_MS 10000
+
+/* true: sent_ms replaces the entry cur.  A later stamp (ms times compare modulo 2^32) always; an earlier one never, however old the entry, so a
+ * reordering in a stream can never move it back.  (The age of the entry tells nothing here: cur is the sender's stamp, not when the router took the
+ * frame, so a router more than any bound behind would see every entry as old and take an older stamp: the permanent pause of R-I7.)  now != 0 (the
+ * router's own clock, the same monotonic clock the stamps come from): an entry more than REPLY_SEEN_STALE_MS ahead of now cannot be a stamp taken
+ * before now; it is an entry idle for 24.8 days or more, which modulo 2^32 looks "later" than every new stamp, and it takes any stamp.  now == 0:
+ * never back (the frames of one batch). */
+STATIC_TEST bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now) {
+  if (sent_ms == 0) return false;
+  if (cur == 0 || (int32_t)(sent_ms - cur) > 0) return true;
+  if (now == 0) return false;
+  return (int32_t)(now - cur) < -REPLY_SEEN_STALE_MS;
+}
+
 STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
   if (sent_ms == 0 || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
   _Atomic uint32_t *p = &g_replyseen->ms[f][w];
-  if (atomic_load_explicit(p, memory_order_relaxed) != sent_ms) atomic_store_explicit(p, sent_ms, memory_order_relaxed);   /* (a store per ms at most) */
+  const uint32_t cur = atomic_load_explicit(p, memory_order_relaxed);
+  if (cur == sent_ms) return;                                       /* (a store per ms at most) */
+  /* (the router's clock is read only for an earlier stamp: the usual later one needs none) */
+  if (reply_stamp_later(cur, sent_ms, 0) || reply_stamp_later(cur, sent_ms, admit_now_ms())) atomic_store_explicit(p, sent_ms, memory_order_relaxed);
+}
+
+/* ---- 0.7 depth-bounded reply admission ----
+ * The age of the oldest waiting reply bounds how long the head of the queue has waited, not how much waits behind it: with a backlog to read (its
+ * socket after a pause, or a paused worker's socket it steals from) a worker could put seconds of its router's work into its queue within one
+ * REPLY_ADMIT_MS, and every answer then left after the client's 1 s (measured 2026-12-04: 3227 reply frames waiting on average against 716, the
+ * router taking ~1000 a second; planning/results/2026-12-04_pr402_load (c)).  So the worker also counts what waits: each frame of a worker thread
+ * carries a 24-bit number (udp_ipc_t.seq, ipc_reply_flush()), the router hands back the number of the last one it took beside seen_ms
+ * (reply_seq_publish(); the router only stores it), and the depth is what the worker sent after it (reply_seq_depth()).  The rate at which the router
+ * takes this queue is measured by the worker (reply_depth_wait()): over windows of REPLY_RATE_WIN_MS or more in which frames waited at every check (a
+ * check more than REPLY_RATE_GAP_MS after the last one starts a new window: the queue may have emptied unseen), each sample at least REPLY_RATE_MIN
+ * frames a second, averaged 3/4 old + 1/4 new; a rate not sampled for REPLY_RATE_TTL_MS is forgotten (not known: the age rule alone decides until a
+ * new window ends), so a low rate measured under an earlier load cannot close the admission after the load changed (a router that keeps up rarely
+ * leaves frames waiting for a whole window, so its rate would never be measured again).  reply_admit() also closes when depth / rate
+ * (the wait of the last frame) is REPLY_ADMIT_MS or more, at any age of the oldest reply.  (Until flake 124 this was judged only from an age of 20 ms
+ * on, so that a burst the router was taking was not judged; with a 10 ms clock tick the age of a waiting burst read 0-10 ms (reply_age_ms()), the
+ * worker read on at a predicted wait of 1-4.5 s and those answers were late; with this rule and the age rule of
+ * reply_age_ms(): 0 late in 10 of 10 runs, 73-93 pauses a run.)  The router's number is the
+ * worker's hostile input: one "ahead" of what it sent is no frame of its own (depth 0: fails open, the age rule still holds) and a depth is never more
+ * than it sent.  The asynchronous threads (program and forward zones) send on a worker's pair with number 0: not counted.  Measured with router
+ * fairness and the pause-class steal mark (planning/results/2026-12-04_pr402_load (g)): under a starved router in time 931-946 k of 1.2 M against
+ * 836-844 k without it, late answers 0.9-1.9 k; equal at 760k qps (+0.4 % worker CPU, within the noise).  Cost per admission check: one relaxed
+ * 64-bit load and a few operations; 3 octets of each frame that were reserved. */
+#define REPLY_SEQ_MASK 0xFFFFFFu
+#define REPLY_SEQ_HALF 0x800000u
+#define REPLY_RATE_WIN_MS 50
+#define REPLY_RATE_GAP_MS 10
+#define REPLY_RATE_MIN 100u
+#define REPLY_RATE_TTL_MS 2000          /* (40 windows; twice the client's 1 s: a rate that old describes a load that has ended) */
+STATIC_TEST _Thread_local bool t_reply_seq_on;      /* this thread numbers its frames: a worker thread (worker_thread_func()) */
+
+/* true: the 24-bit number s is later than cur (modulo 2^24, as the ms times modulo 2^32) */
+STATIC_TEST bool reply_seq_later(uint32_t cur, uint32_t s) {
+  const uint32_t d = (s - cur) & REPLY_SEQ_MASK;
+  return d != 0 && d < REPLY_SEQ_HALF;
+}
+
+/* Router f took worker w's frames up to number seq (sent at ms), after reply_seen_publish() (router f is the only writer of the entry).  Never back,
+ * as the time: an earlier number does not replace the entry, except with a later ms (a new life of the sender, numbering from 1 again) or an entry
+ * REPLY_SEEN_STALE_MS ahead of the router's clock (reply_stamp_later()) */
+STATIC_TEST void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms) {
+  if (seq == 0 || seq > REPLY_SEQ_MASK || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
+  _Atomic uint64_t *p = &g_replyseen->seq[f][w];
+  const uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
+  const uint32_t cs = (uint32_t)(cur & REPLY_SEQ_MASK), cm = (uint32_t)(cur >> 32);
+  if (cur != 0 && cs == seq) return;                                /* (a store per batch at most) */
+  if (cur == 0 || reply_seq_later(cs, seq) || reply_stamp_later(cm, ms, 0) || reply_stamp_later(cm, ms, admit_now_ms()))
+    atomic_store_explicit(p, ((uint64_t)ms << 32) | seq, memory_order_relaxed);
+}
+
+#ifdef KARIDNS_UNIT_TEST
+uint64_t reply_seq_seen(int f, int w) {
+  return atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed);
+}
+#endif
+
+/* The frames of the queue a (a worker thread's) that the router has not taken, given the number it handed back: what was sent after it.  A number
+ * "ahead" of the last one sent: 0; never more than were sent */
+STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
+  const uint32_t d = (a->seq - (seen & REPLY_SEQ_MASK)) & REPLY_SEQ_MASK;
+  if (d >= REPLY_SEQ_HALF) return 0;
+  return d > a->sent ? a->sent : d;
+}
+
+/* An admission check of the queue a (router f's of worker w) at now: the rate window (above), and the predicted wait in ms of what waits and of the
+ * owed answers (0: nothing waits or is owed, or the rate is not known yet).  owed (0.7 #402): the worker's parked UDP queries (park_table_t.nudp),
+ * whose answers join the queue when their zones come.  Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (l)): with every router behind
+ * (cold burst, 2 routers / 4 workers, KARIDNS_TEST_ROUTER_REPLY_US=1000) a worker read on while its queue was short, as the queries it read parked and
+ * left nothing in it; their zones came in tens of ms and the answers joined the queue together: 384 frames waiting at 467 a second, answers 0.7-0.84 s
+ * in the queue after a park of 20 ms (254 answers after 1 s in one run of (k)).  Counted, a worker reads no more queries while the replies that
+ * wait and the answers it owes would wait REPLY_ADMIT_MS or more, as for its own replies: the parked answers then wait at most that long, which
+ * PARK_ANSWER_BUDGET_MS counts on (dns_park.h).  The rate window still looks at the frames that wait only.  A slow loader with a router that keeps
+ * up changes nothing (no rate is measured: a router that keeps up leaves no frames waiting); with a router behind, parked queries that wait for a
+ * slow zone hold back the reading of others until their park-timeout ends them (at most PARK_ANSWER_BUDGET_MS): what is read then could not be
+ * answered in time either.  A worker with queues to several routers (udp-receive frontend) counts every parked UDP query against each of them
+ * (the table does not say which queue an entry answers on): it may pause earlier, never later. */
+static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t now, uint32_t owed) {   /* (v: the router's number entry, read once by reply_admit()) */
+  if (a->sent == 0) return 0;                                       /* (not a worker thread's queue, or nothing sent yet) */
+  if (a->rate != 0 && (int32_t)(now - a->rate_ms) >= REPLY_RATE_TTL_MS) a->rate = 0;   /* (expired: not known) */
+  const uint32_t depth = reply_seq_depth(a, (uint32_t)v);
+  const uint32_t taken = (a->seq - depth) & REPLY_SEQ_MASK;         /* (the router's number, held to what was sent) */
+  const bool gap = a->chk_ms == 0 || (int32_t)(now - a->chk_ms) > REPLY_RATE_GAP_MS;
+  a->chk_ms = now;
+  if (depth == 0 || v == 0) {
+    a->win = false;
+  } else if (!a->win || gap) {
+    a->win = true;
+    a->win_ms = now;
+    a->win_seen = taken;
+  } else if ((int32_t)(now - a->win_ms) >= REPLY_RATE_WIN_MS) {
+    const uint32_t ds = (taken - a->win_seen) & REPLY_SEQ_MASK;
+    if (ds < REPLY_SEQ_HALF) {
+      uint64_t smp = (uint64_t)ds * 1000u / (uint32_t)(now - a->win_ms);
+      if (smp < REPLY_RATE_MIN) smp = REPLY_RATE_MIN;
+      if (smp > UINT32_MAX / 4) smp = UINT32_MAX / 4;
+      a->rate = a->rate ? (uint32_t)(((uint64_t)a->rate * 3 + smp) / 4) : (uint32_t)smp;
+      a->rate_ms = now;
+    }
+    a->win_ms = now;
+    a->win_seen = taken;
+  }
+  const uint64_t n = (uint64_t)depth + owed;
+  return a->rate && n ? (uint32_t)((n * 1000u + a->rate - 1) / a->rate) : 0;
+}
+
+STATIC_TEST uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now) {
+  return reply_depth_wait_v(a, atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed), now, 0);
 }
 
 /* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
@@ -2560,7 +2717,10 @@ STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
   const uint32_t now = admit_now_ms();
   pass->adm_now = now;
   if (!a) return true;
-  const bool open = reply_age_ms(a, atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed), now) < REPLY_ADMIT_MS;
+  const uint64_t v = atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed);
+  const uint32_t age = reply_age_ms(a, atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed), v, now);
+  const uint32_t wait = reply_depth_wait_v(a, v, now, pass->park ? pass->park->nudp : 0);   /* (every check: the rate window; 0.7 #402: with the answers owed) */
+  const bool open = age < REPLY_ADMIT_MS && wait < REPLY_ADMIT_MS;
   if (!open && a->closed_ms == 0) {
     a->closed_ms = now;
     ipcd_add(IPCD_WADMIT_PAUSED, 1);
@@ -2574,7 +2734,7 @@ STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
 /* A source that waited QUERY_ADMIT_MS or more unread is read empty without an answer (see above); bounded, as datagrams may come as fast as they
  * are read: what comes during it is fresh.  recv() on the worker's own descriptor (CAP_RECV); a datagram longer than the buffer is dropped whole */
 #define ADMIT_STALE_MAX (UDP_BATCH_SIZE * 1024)
-static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
+static void admit_stale_read(udp_pass_t *pass, int fd) {   /* (also a thief's, on a paused worker's socket: worker_udp_steal()) */
   uint64_t n = 0;
   uint8_t *const buf = pass->batch->rx_buffers[0];
   while (n < ADMIT_STALE_MAX) {
@@ -2586,6 +2746,10 @@ static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
     n++;
   }
   ipcd_add(IPCD_WADMIT_STALE, n);
+}
+
+static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
+  admit_stale_read(pass, fd);
   s->drained_ms = pass->adm_now;
   s->paused = false;
 }
@@ -2598,7 +2762,30 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
       s->waiting = true;
       pass->adm_nwait++;
     }
-    if (!s->paused && s->drained_ms == 0) s->drained_ms = pass->adm_now;   /* (never read empty yet: from now) */
+    /* The stale clock of a pause that begins (it then holds until the source is read empty: a pause that ends and comes back keeps it, so under
+     * sustained overload with many short pauses what waits is still dropped QUERY_ADMIT_MS after the clock).  The age of what waits in the source
+     * cannot be read at no cost (a receive time per query, SO_TIMESTAMP, cost +4 to +10 % worker CPU at 760k qps and lowered the capacity,
+     * planning/results/2026-12-04_pr402_load (f); FIONREAD would need a new right in the sandbox), so it is bounded:
+     * - Its last batch came back short (or it was never read): it was emptied then, and what came since raised the event that brought the worker here
+     *   (EV_CLEAR), so it is about as old as this pause: counted from now.  An idle socket's first query is not stale because the last empty read
+     *   lay long back.
+     * - Its last batch was full (taken): it holds a backlog, whose head is at most as old as the last empty read (or a thief's,
+     *   steal_emptied_take()) -- but that bound alone lies arbitrarily far back: a worker (with its thieves) that reads at its capacity may not read
+     *   its socket short for seconds while the socket holds a millisecond of queries, and the first resume after any pause then dropped those
+     *   fresh queries (review of #402, 2026-12-04; the depth rule makes such pauses frequent).  So the clock is the later of that read and
+     *   ADMIT_STALE_BACK_MS (REPLY_ADMIT_MS) before the pause: a backlog up to that old at the pause still makes the client's 1 s (it waits at most
+     *   QUERY_ADMIT_MS - ADMIT_STALE_BACK_MS more, its reply at most REPLY_ADMIT_MS: 200 + 300 + 200 ms), and one older than that, which built
+     *   up while the worker read full batches without a pause (its own CPU the limit, not the router: no admission involved), is dropped 300 ms
+     *   into the pause instead of at once.  Counted from the pause itself (#402's first rule) assumed no backlog at all; measured, it was not
+     *   worse than before #402 ((c): oC1), and the depth-bounded rule was measured with it ((g)). */
+    if (!s->paused) {
+      if (!s->taken || s->drained_ms == 0) {
+        s->drained_ms = pass->adm_now;                  /* (never read empty yet: from now) */
+      } else {
+        const uint32_t back = pass->adm_now - ADMIT_STALE_BACK_MS;
+        if ((int32_t)(back - s->drained_ms) > 0) s->drained_ms = back ? back : 1;   /* (0 is "never") */
+      }
+    }
     s->paused = true;
     return false;
   }
@@ -2607,11 +2794,13 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
     pass->adm_nwait--;
   }
   if (s->paused && (int32_t)(pass->adm_now - s->drained_ms) >= QUERY_ADMIT_MS) admit_stale_drop(pass, s, in_fd);
+  s->taken = true;                                      /* (until the batch comes back short: admit_src_drained()) */
   return true;
 }
 
 /* The source s was read empty (a short batch) */
 static void admit_src_drained(udp_pass_t *pass, admit_src_t *s) {
+  s->taken = false;
   if (!g_reply_admit) return;
   s->drained_ms = pass->adm_now;
   s->paused = false;
@@ -2633,7 +2822,14 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   if (n <= 0) return 0;
   if (n > UDP_BATCH_SIZE) n = UDP_BATCH_SIZE;
   const uint32_t now_ms = g_reply_admit ? admit_now_ms() : 0;      /* (reply admission: the time each frame was sent, for the router to hand back) */
-  for (int i = 0; i < n; i++) ((udp_ipc_t *)iov[i].iov_base)->sent_ms = now_ms;
+  /* (depth-bounded admission: a worker thread numbers its frames after the last one that went; any other thread, or the admission off: 0) */
+  reply_age_t *const sq = now_ms != 0 && t_reply_seq_on && fd >= 0 ? reply_age_of(fd) : NULL;
+  const uint32_t seq0 = sq ? sq->seq : 0;
+  for (int i = 0; i < n; i++) {
+    udp_ipc_t *const h = (udp_ipc_t *)iov[i].iov_base;
+    h->sent_ms = now_ms;
+    udp_ipc_seq_put(h, sq ? (seq0 + (uint32_t)i + 1u) & REPLY_SEQ_MASK : 0);
+  }
   udp_ipc_group_t g[UDP_BATCH_SIZE];
   const int ng = udp_ipc_pack(iov, n, g_ipc_pack_max, g);
   int full = 0, hard = 0, last_err = 0, retried = 0;
@@ -2671,6 +2867,11 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   }
 done:
   if (now_ms != 0 && full + hard < n) reply_age_sent(fd, now_ms);
+  if (sq) {                                                          /* (the tail a full queue refused never went: its numbers are used again) */
+    const uint32_t went = (uint32_t)(n - full);
+    sq->seq = (seq0 + went) & REPLY_SEQ_MASK;
+    sq->sent = sq->sent > REPLY_SEQ_MASK - went ? REPLY_SEQ_MASK : sq->sent + went;
+  }
   if (full == 0 && t_ipc_nmarked > 0 && fd >= 0) {          /* (a whole batch went: the queue is waited for again) */
     const int s = ipc_mark_slot(fd);
     if (s >= 0) {
@@ -2713,18 +2914,133 @@ STATIC_TEST int ipc_send_spill(int (*fds)[2], int nw, int *rr, struct mmsghdr *m
 
 async_io_pool_t g_async_io_pool;
 
-STATIC_TEST bool enqueue_async_io_task(const async_io_task_t *task) {
+/* ---- 0.7 (#402): program and forward zones (the asynchronous threads) under overload ----
+ * Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (j)): with the routers behind, 36-44 % of the forward zone answers left more than 1 s
+ * after the query (up to 3.5 s) while the reply admission never closed: a forward query waits in the queue of the asynchronous threads (4096 tasks)
+ * and then its reply waits in the worker's queue to the router, and the admission counts only the worker's own replies (their frames carry
+ * the worker's numbers; an async reply carries number 0 and is stamped by the async thread, whose reply_age_t no worker reads).
+ * The rules:
+ * - A program or forward zone answers within its own budget, program-timeout / forward-timeout (default 3000 ms, 1..30000), counted from when the
+ *   worker read the query: the time it waited in KariDNS comes off what the plugin or the forwarders get (t_async_deadline_ms, dns_query_engine.h).
+ *   What happens when that time runs out at the plugin or the forwarders is unchanged: SERVFAIL (dispatch_forward_zone(), the plugin exchange).
+ * - A query that cannot be answered within the budget is dropped without an answer, never queued to be late: at the enqueue, when the tasks ahead
+ *   of it (the queue's count) at the measured time a thread spends on one (g_async_svc_ms, a moving average) over ASYNC_IO_POOL_SIZE threads leave
+ *   less than ASYNC_MIN_CALL_MS of the budget; and when a thread takes it with less than that left (async_io_admit(): worker.async.dropped_late).
+ *   ASYNC_MIN_CALL_MS = 100: a forwarder on the LAN answers in about a millisecond, one across the Internet in tens of ms; with less than 100 ms
+ *   left the call mostly ends in the SERVFAIL of a time-out, which the client gets after it has waited nearly the whole budget, and the forward
+ *   loop splits what is left among the forwarders (D-20).  The drop costs the upstream nothing.
+ * - Isolation from the normal zones (the replies share the worker's queue to the router, FIFO): an async reply that waits there holds every normal
+ *   answer behind it, so the async replies may hold that queue only as long as the worker's own may (REPLY_ADMIT_MS): their own account per queue,
+ *   g_async_seen (the stamp of the first waiting and of the last async reply, against the router's g_replyseen time entry; async_seen_age()), and a
+ *   query whose reply would join async replies 200 ms old is dropped (at the enqueue and when a thread takes it: worker.async.dropped_behind).  The
+ *   async replies are not added to the worker's depth (B): a worker pauses only when its own replies wait (their age and number include the time
+ *   the async replies ahead of them took), so a forward backlog cannot pause the normal zones beyond the 200 ms of queue it may hold, and normal
+ *   load cannot starve forward zones beyond their budget: each side holds at most REPLY_ADMIT_MS of the shared queue, and the router takes it FIFO.
+ *   So a forward zone's budget is spent in the async queue and at the forwarders, not in the queue to the router.  A separate IPC pair per worker for
+ *   async replies would need new descriptors made before the sandbox, the router's event loop and fairness over twice the queues, and would not give
+ *   the router more capacity: not done (design note of #402).  An async reply's stamp equal to the router's time entry counts as taken (the tick of
+ *   CLOCK_MONOTONIC_FAST, as reply_age_ms() before flake 124): fails open by at most the async replies of one tick.
+ * - Visibility: ipcstats worker.async.dropped_late / dropped_behind (losses), and a warning at most once a second per thread while drops go on.
+ * Rule 1: nothing here allocates; the worker's cost is one clock read and the zone's settings per program / forward query.  Rule 2: no new I/O. */
+typedef struct {
+  _Atomic uint32_t last_ms;          /* the stamp of the last async reply sent on the queue (0: none yet) */
+  _Atomic uint32_t first_ms;         /* the stamp of the oldest one that may still wait (0: none) */
+} async_seen_t;
+static async_seen_t g_async_seen[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
+STATIC_TEST _Atomic uint32_t g_async_svc_ms;     /* the time an async thread spends on one query, ms, moving average 7/8 old + 1/8 new (0: none measured) */
+
+/* An async reply stamped s (udp_ipc_t.sent_ms) went on router f's queue of worker w.  Several async threads send on one queue: compare-exchange */
+STATIC_TEST void async_seen_sent(int f, int w, uint32_t s) {
+  if (s == 0 || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return;
+  async_seen_t *q = &g_async_seen[f][w];
+  const uint32_t seen = atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed);
+  uint32_t lm = atomic_load_explicit(&q->last_ms, memory_order_relaxed);
+  uint32_t fm = atomic_load_explicit(&q->first_ms, memory_order_relaxed);
+  /* (no async reply known to wait: the first one taken already, or none yet: this one is the first, unless some sent after seen still wait: from seen) */
+  while (fm == 0 || (seen != 0 && (int32_t)(seen - fm) >= 0)) {
+    const uint32_t nf = (lm != 0 && seen != 0 && (int32_t)(lm - seen) > 0) ? seen : s;
+    if (atomic_compare_exchange_weak_explicit(&q->first_ms, &fm, nf, memory_order_relaxed, memory_order_relaxed)) break;
+  }
+  while ((lm == 0 || (int32_t)(s - lm) > 0) && !atomic_compare_exchange_weak_explicit(&q->last_ms, &lm, s, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+/* The age in ms of the oldest async reply that waits in router f's queue of worker w (0: none waits) */
+STATIC_TEST uint32_t async_seen_age(int f, int w, uint32_t now) {
+  if (f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return 0;
+  const async_seen_t *q = &g_async_seen[f][w];
+  const uint32_t lm = atomic_load_explicit(&q->last_ms, memory_order_relaxed);
+  if (lm == 0) return 0;
+  const uint32_t seen = atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed);
+  if (seen != 0 && (int32_t)(lm - seen) <= 0) return 0;                     /* (every async reply taken) */
+  const uint32_t fm = atomic_load_explicit(&q->first_ms, memory_order_relaxed);
+  uint32_t head = fm ? fm : lm;
+  if (seen != 0 && (int32_t)(seen - head) > 0) head = seen;
+  const int32_t d = (int32_t)(now - head);
+  return d > 0 ? (uint32_t)d : 0;
+}
+
+/* One query took ms of an async thread (from its take to its answer) */
+STATIC_TEST void async_svc_note(uint32_t ms) {
+  if (ms == 0) ms = 1;
+  const uint32_t o = atomic_load_explicit(&g_async_svc_ms, memory_order_relaxed);
+  atomic_store_explicit(&g_async_svc_ms, o ? (uint32_t)(((uint64_t)o * 7 + ms) / 8) : ms, memory_order_relaxed);   /* (a lost update between threads costs one sample) */
+}
+
+/* May the task be run (queued: the tasks ahead of it, 0 when a thread takes it; now_ms: monotonic_ms())?  ASYNC_ADMIT_*; see above */
+STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued) {
+  if (t->deadline_ms != 0) {
+    const uint64_t wait = (uint64_t)queued * atomic_load_explicit(&g_async_svc_ms, memory_order_relaxed) / ASYNC_IO_POOL_SIZE;
+    if (now_ms + (int64_t)wait + ASYNC_MIN_CALL_MS > t->deadline_ms) return ASYNC_ADMIT_LATE;
+  }
+  if (!t->is_tcp && g_reply_admit && async_seen_age(t->rf, t->rw, admit_now_ms()) >= REPLY_ADMIT_MS) return ASYNC_ADMIT_BEHIND;
+  return ASYNC_ADMIT_OK;
+}
+
+/* A program / forward query dropped for why (ASYNC_ADMIT_*): counted, and a warning at most once a second per thread */
+STATIC_TEST void async_drop_note(int why) {
+  ipcd_add(why == ASYNC_ADMIT_LATE ? IPCD_WASYNC_LATE : why == ASYNC_ADMIT_BEHIND ? IPCD_WASYNC_BEHIND : IPCD_WASYNC_FULL, 1);
+  static _Thread_local log_rl_t rl;
+  unsigned long held = 0;
+  if (!log_rl_ok(&rl, 1, &held)) return;
+  syslog(LOG_WARNING, "[Async] a program / forward zone query was dropped unanswered: %s (+%lu suppressed in the last second; karictl ipcstats: ipc.worker.async.*)",
+         why == ASYNC_ADMIT_LATE ? "its program-timeout / forward-timeout could not be kept (the asynchronous threads are behind)"
+         : why == ASYNC_ADMIT_BEHIND ? "the program / forward replies wait 200 ms or more for the router" : "the queue of the asynchronous threads is full",
+         held);
+}
+
+/* The router whose queue fd (this worker's end) is: -1 when none (the forward / program path only) */
+static int reply_router_of(int w, int fd) {
+  for (int r = 0; r < g_num_frontend_routers && r < KARIDNS_ROUTER_THREADS_MAX && w >= 0 && w < KARIDNS_WORKER_THREADS_MAX; r++)
+    if (g_ipc_fds[r][w][1] == fd) return r;
+  return -1;
+}
+
+/* The budget of a program or forward zone's query, ms: program-timeout / forward-timeout */
+static uint32_t async_zone_budget_ms(const zone_db_entry_t *e) {
+  const zone_config_t *z = e ? zone_entry_config(acquire_config_snapshot(), e) : NULL;
+  const uint32_t t = !z ? 0 : e->kind == ZONE_KIND_PROGRAM ? zext(z)->program_timeout_ms : zext(z)->forward_timeout_ms;
+  return t ? t : KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS;
+}
+
+/* ASYNC_ADMIT_OK: queued; else why not (ASYNC_ADMIT_FULL: the queue is full or the pool is stopped) */
+STATIC_TEST int enqueue_async_io_task(const async_io_task_t *task) {
+  const int64_t now = task->deadline_ms ? monotonic_ms() : 0;
   pthread_mutex_lock(&g_async_io_pool.lock);
   if (!g_async_io_pool.running || g_async_io_pool.count >= ASYNC_IO_QUEUE_CAPACITY) {
     pthread_mutex_unlock(&g_async_io_pool.lock);
-    return false;
+    return ASYNC_ADMIT_FULL;
+  }
+  const int adm = async_io_admit(task, now, g_async_io_pool.count);
+  if (adm != ASYNC_ADMIT_OK) {
+    pthread_mutex_unlock(&g_async_io_pool.lock);
+    return adm;
   }
   g_async_io_pool.queue[g_async_io_pool.tail] = *task;
   g_async_io_pool.tail = (g_async_io_pool.tail + 1) % ASYNC_IO_QUEUE_CAPACITY;
   g_async_io_pool.count++;
   pthread_cond_signal(&g_async_io_pool.cond_not_empty);
   pthread_mutex_unlock(&g_async_io_pool.lock);
-  return true;
+  return ASYNC_ADMIT_OK;
 }
 
 STATIC_TEST void *async_io_worker_func(void *arg) {
@@ -2751,6 +3067,21 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
     g_async_io_pool.count--;
     pthread_mutex_unlock(&g_async_io_pool.lock);
 
+    /* 0.7 (#402): run only within the zone's budget and while the async replies do not hold the queue to the router (async_io_admit()); the
+     * plugin or the forwarders get what is left of the budget (t_async_deadline_ms) */
+    const int64_t t_take = monotonic_ms();
+    const int adm = async_io_admit(&task, t_take, 0);
+    if (adm != ASYNC_ADMIT_OK) {
+      free(task.req_buf);
+      release_zone_snapshot(task.snap);
+      if (task.is_tcp) {
+        close(task.client_fd);
+        dec_tcp_clients();
+      }
+      async_drop_note(adm);
+      continue;
+    }
+    t_async_deadline_ms = task.deadline_ms;
     rcu_slot_reader_enter(&g_async_io_rcu_ctxs[thread_idx]);
     if (!task.is_tcp) {
       // UDP async resolution
@@ -2785,7 +3116,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           *res_msg = task.ipc_hdr;
           res_msg->payload_len = res_len;
           struct iovec rv = { res_buf_full, sizeof(udp_ipc_t) + (size_t)res_len };
-          (void)ipc_reply_flush(task.active_fd, &rv, 1);         /* (a full queue is waited for, as the workers' batches are) */
+          if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, res_msg->sent_ms);   /* (a full queue is waited for, as the workers' batches are) */
         } else if (slip_triggered) {
           submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
                               res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
@@ -2798,7 +3129,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           *res_msg = task.ipc_hdr;
           res_msg->payload_len = qlen;
           struct iovec rv = { res_buf_full, sizeof(udp_ipc_t) + (size_t)qlen };
-          (void)ipc_reply_flush(task.active_fd, &rv, 1);
+          if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, res_msg->sent_ms);
         } else {
           submit_response_log(LOG_ACT_DROP_RRL, task.client_ip, task.client_port, task.qname,
                               task.qclass, task.qtype, res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
@@ -2808,6 +3139,10 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       }
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
       release_zone_snapshot(task.snap);
+      t_async_deadline_ms = 0;
+      if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE);
+      t_async_late = false;
+      async_svc_note((uint32_t)(monotonic_ms() - t_take));
     } else {
       // TCP async resolution
       uint8_t *tcp_res = malloc(65535);
@@ -2843,6 +3178,10 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       }
       close(task.client_fd);
       dec_tcp_clients();
+      t_async_deadline_ms = 0;
+      if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE);
+      t_async_late = false;
+      async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
   }
   return NULL;
@@ -3227,15 +3566,34 @@ static void park_ask_again(park_table_t *pt, int widx) {
   }
 }
 
+/* 0.7 #402: how long a query that parks now may wait for its zone (ms; <= 0: its time is up: dropped and counted), and in *budget the latest its deadline
+ * may become later (park_limit(): park_retry_key() and the other new deadlines are held to it).  A woken query (parked again): what is left of its
+ * first deadline.  A first run: park-timeout, held to what is left of PARK_ANSWER_BUDGET_MS after the time the query may have waited unread in its
+ * source: a batch the admission had left unread (w->rx_clock_ms, the stale clock of the source: what waited longer than QUERY_ADMIT_MS by it was
+ * dropped before the read) holds queries up to now - rx_clock_ms old, and their answers must still leave within the client's 1 s.  Measured 2026-12-04
+ * (planning/results/2026-12-04_pr402_load (l), cold burst with every router behind): parked queries had waited up to 490 ms unread, by a clock that
+ * was never exceeded; with the budget counted from the park, that wait came on top of the park and of the queue to the router.  The ingest thread's
+ * wait queue keeps park-timeout (a zone it brings late still answers the client's retry). */
+STATIC_TEST int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budget) {
+  if (w->woken) return *budget = w->woken_deadline_ms - now;
+  int64_t b = PARK_ANSWER_BUDGET_MS;
+  if (w->rx_clock_ms != 0) {
+    const int32_t waited = (int32_t)((uint32_t)now - w->rx_clock_ms);    /* (admit_now_ms()'s clock: CLOCK_MONOTONIC in ms modulo 2^32, as park_now_ms()) */
+    if (waited > 0) b -= waited;
+  }
+  *budget = b;
+  return (int64_t)w->park_timeout_ms < b ? (int64_t)w->park_timeout_ms : b;
+}
+
 /* Park the UDP request for the zone of `pel`.  true: parked (the caller answers nothing now). false: not parked (no park table, the time is
  * up, the table is full, the request too big): the caller answers "not ready". */
 static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *pel, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
   w->park_drop = 0;
   if (!w->park || !view->name) return false;
-  int64_t now = park_now_ms();
-  int64_t left = w->woken ? w->woken_deadline_ms - now : (int64_t)w->park_timeout_ms;
+  int64_t now = park_now_ms(), budget;
+  int64_t left = park_left_ms(w, now, &budget);
   if (left <= 0) {
-    w->park_drop = PARK_CNT_ZONE_TIMEOUT + 1;           /* (0.7: the time of a query that was woken without its zone is up: it is dropped, not answered "not ready") */
+    w->park_drop = PARK_CNT_ZONE_TIMEOUT + 1;           /* (0.7: the time of a query that was woken without its zone is up, or #402 a first run's unread wait took its answer budget: it is dropped, not answered "not ready") */
     return false;
   }
   park_plan_t pp = park_plan(w->park, view, pel, w->woken);
@@ -3244,6 +3602,7 @@ static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *p
   const int gate = pp.gate;
   const uint64_t full0 = w->park->n_full;
   int32_t pi = park_udp(w->park, now, (uint32_t)left, hv, zname, w->active_fd, ipc, req, len);
+  if (pi >= 0) park_limit(w->park, pi, now + budget);      /* (0.7 #402: parked again, it keeps its first deadline; a first run, its budget) */
   if (pi < 0) {
     if (gate == FETCH_GATE_TAKEN) park_claim_release(hv, zname);
     if (w->park->n_full != full0) w->park_drop = PARK_CNT_ZONE_ROOM + 1;       /* (0.7: no room in the park table is overload: the query is dropped and counted, not answered; one that is too big is answered "not ready" as before) */
@@ -3307,7 +3666,8 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
   char lname[DNS_NAME_TEXT_SIZE];
   if (!w->park || !view->name || w->park_timeout_ms == 0 || !lookup_name(qname, qtype, lname, sizeof(lname))) return 0;
   const int64_t now = park_now_ms();
-  const int64_t left = w->woken ? w->woken_deadline_ms - now : (int64_t)w->park_timeout_ms;      /* (a query that is parked again keeps its first deadline) */
+  int64_t budget;
+  const int64_t left = park_left_ms(w, now, &budget);      /* (a query that is parked again keeps its first deadline; 0.7 #402: a first run, the answer budget) */
   if (left <= 0) {
     park_cnt_note(PARK_CNT_LK_TIMEOUT);
     return -1;
@@ -3323,6 +3683,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
   const bool joined = park_has_wait(w->park, view->name, lname);
   const uint64_t full0 = w->park->n_full;
   const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
+  if (pi >= 0) park_limit(w->park, pi, now + budget);      /* (0.7 #402: parked again, it keeps its first deadline; a first run, its budget) */
   if (pi < 0) {
     if (w->park->n_full == full0) return 0;              /* (a request that is too big: the normal answer) */
     park_cnt_note(PARK_CNT_LK_ROOM);
@@ -3351,7 +3712,8 @@ static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_
   char lname[DNS_NAME_TEXT_SIZE];
   if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, pel->sview, view->name, lname)) return 0;
   const int64_t now = park_now_ms();
-  const int64_t left = w->woken ? w->woken_deadline_ms - now : (int64_t)w->park_timeout_ms;
+  int64_t budget;
+  const int64_t left = park_left_ms(w, now, &budget);      /* (as udp_park()) */
   if (left <= 0) {
     park_cnt_note(PARK_CNT_ZONE_TIMEOUT);
     return -1;
@@ -3360,6 +3722,7 @@ static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_
   if (!joined && !park_cold_admit(w->park)) return -1;   /* (0.7: the store threads are behind: dropped now, counted (store.cold_page.shed_admit), rather than answered after its client gave up) */
   const uint64_t full0 = w->park->n_full;
   const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
+  if (pi >= 0) park_limit(w->park, pi, now + budget);      /* (0.7 #402: parked again, it keeps its first deadline; a first run, its budget) */
   if (pi < 0) {
     if (w->park->n_full == full0) return 0;              /* (a request that is too big) */
     park_cnt_note(PARK_CNT_ZONE_ROOM);
@@ -3589,11 +3952,16 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               task.dnssec_ok = dnssec_ok;
               task.question_end = question_end;
               task.snap = acquire_zone_snapshot();
+              /* (0.7 #402: the zone's budget from now, the time the worker read it; the queue its reply takes, for the async replies' account) */
+              task.deadline_ms = monotonic_ms() + (int64_t)async_zone_budget_ms(route.entry);
+              task.rw = (int16_t)w->worker_idx;
+              task.rf = (int16_t)reply_router_of(w->worker_idx, active_fd);
               retain_zone_snapshot(task.snap);
-              if (!enqueue_async_io_task(&task)) {
+              const int enq = enqueue_async_io_task(&task);
+              if (enq != ASYNC_ADMIT_OK) {
                 release_zone_snapshot(task.snap);
                 free(task.req_buf);
-                ipcd_add(IPCD_WASYNC_FULL, 1);
+                async_drop_note(enq);
                 if (rlog_enabled) {
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, 2, has_edns, dnssec_ok);
                 }
@@ -3866,24 +4234,42 @@ static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, in
 int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   if (sock_idx < 0 || sock_idx >= g_be_udp_count || sock_idx >= MAX_BIND_ADDRS) return 0;
   int total = 0, full = 0;
+  bool drained = false;
   admit_src_t *const s = &pass->adm_udp[sock_idx];
   const int f = be_udp_reply_router(pass->worker_idx, g_num_frontend_routers);
+  steal_emptied_take(pass->worker_idx, sock_idx, s);    /* (the thieves read it while this worker was paused) */
   while (admit_src_take(pass, s, reply_fd, f, fd)) {    /* (0.7 reply admission: no batch while the replies wait for the router) */
+    pass->rx_clock_ms = s->paused ? s->drained_ms : 0;  /* (0.7 #402: a resumed source's queries may be as old as its stale clock: park_left_ms(); */
+    steal_clock_note(pass->worker_idx, sock_idx, pass->rx_clock_ms);   /*  for the thieves too, before the paused mark goes) */
+    steal_paused_note(pass->worker_idx, sock_idx, 0);   /* (reading again: no longer paused) */
     int served;
     const int n_recv = udp_rx_batch(pass, fd, sock_idx, reply_fd, &served);
     if (n_recv > 0) total += served;
     if (n_recv <= 0 || udp_batch_drained(n_recv)) {     /* (as the router and the IPC read loop) */
       admit_src_drained(pass, s);
+      drained = true;
       break;
     }
     (void)steal_owner_note(pass->worker_idx, sock_idx, ++full, false);
   }
-  (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
+  /* only a short batch clears the mark (docs/karidns.md "busy for that address until a read comes back short").  A loop ended by an admission pause
+   * (the only other way out) leaves the socket unread with queries in it (it was readable, or left waiting by an earlier pause), so it marks the
+   * socket busy, also when the pause came before a second full batch or before any read (re-audit R-I6), and paused with its stale clock (the
+   * paused mark, before the busy one: a thief that sees the busy bit through g_steal_nbusy sees it too): only a worker of another router may read
+   * it then, within its own reply budget (steal_pick(), worker_udp_steal()).  The marks stay until this worker, open again, reads the socket. */
+  if (drained) {
+    steal_clock_note(pass->worker_idx, sock_idx, 0);
+    (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
+  } else {
+    steal_paused_note(pass->worker_idx, sock_idx, s->drained_ms ? s->drained_ms : pass->adm_now);
+    (void)steal_owner_note(pass->worker_idx, sock_idx, 2, false);
+  }
   return total;
 }
 
 /* ---- 0.7 work stealing (dns_server_internal.h; planning: planing_0.7.x_worker_steal.md) ----
- * One slot per worker.  busy: the owner's addresses that are behind (one writer, the owner; MAX_BIND_ADDRS = 64 bits).  stolen: written by the worker
+ * One slot per worker.  busy: the owner's addresses that are behind (one writer, the owner; MAX_BIND_ADDRS = 64 bits); paused: those of them that
+ * the owner's reply admission left unread (its router is behind: read only by thieves of another router, steal_pick()).  stolen: written by the worker
  * itself.  cold: the worker sleeps in kevent() without a timeout; a waker takes it with an exchange, so one worker is woken once.  kq1: the worker's
  * kqueue + 1 (0: none), for the EVFILT_USER wake-up.  These are the worker's own (and on the line the thieves read for busy); lent, added to by the
  * thieves once per stolen batch, has a line of its own.
@@ -3894,10 +4280,22 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
 _Static_assert(MAX_BIND_ADDRS <= 64, "one busy bit per listen address");
 typedef struct {
   alignas(64) _Atomic uint64_t busy;
+  _Atomic uint64_t paused;                       /* the busy addresses the owner left unread because its replies wait for its router (one writer, the
+                                                  * owner; read with busy): steal_paused_note() */
   _Atomic uint64_t stolen;
   _Atomic int kq1;
   _Atomic bool cold;
   alignas(64) _Atomic uint64_t lent;
+  _Atomic uint32_t read_ms[MAX_BIND_ADDRS];      /* when a thief last read this worker's socket a, whatever it got (0: never): written by the thieves, in
+                                                  * every mode; steal_pick() reads the address left unread longest */
+  _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* (reply admission on) when a thief last read this worker's socket a empty: written by the thieves (a
+                                                  * stale read of a paused socket claims it by a compare-exchange, worker_udp_steal()), read by
+                                                  * steal_emptied_take() for the owner's pause */
+  _Atomic uint32_t paused_from[MAX_BIND_ADDRS];  /* the owner's stale clock of its paused socket a (admit_src_t.drained_ms at the pause; 0: not paused):
+                                                  * written by the owner, read by the thieves (worker_udp_steal()) */
+  _Atomic uint32_t clock_ms[MAX_BIND_ADDRS];     /* 0.7 #402: the owner's stale clock of socket a while it reads the backlog a pause left (admit_src_t.paused:
+                                                  * from the resume to a short read; 0: none), when the paused mark is cleared already: a thief that reads the
+                                                  * socket meanwhile reads queries that old (measured: up to 430 ms), and its parks count it (park_left_ms()) */
 } steal_slot_t;
 static steal_slot_t g_steal[KARIDNS_WORKER_THREADS_MAX];
 static _Atomic int g_steal_nbusy;
@@ -3912,6 +4310,62 @@ bool steal_on(void) { return g_steal_workers >= 2; }
 
 void steal_register(int w, int kq) {
   if (w >= 0 && w < g_steal_workers) atomic_store_explicit(&g_steal[w].kq1, kq >= 0 ? kq + 1 : 0, memory_order_release);
+}
+
+/* At the worker's exit: a mark can outlive a call of worker_udp_rx() (an admission pause leaves it), so the exit clears it, or g_steal_nbusy would
+ * stay above 0 and keep every other worker polling; the paused marks with them.  read_ms and emptied_ms stay (the thieves may still be storing
+ * them): an old read_ms only makes that address go first, and an emptied_ms older than a pause's start is not taken (steal_emptied_take()); a
+ * paused_from without its paused bit is not read */
+void steal_owner_reset(int w) {
+  if (w < 0 || w >= g_steal_workers) return;
+  if (atomic_load_explicit(&g_steal[w].paused, memory_order_relaxed) != 0) atomic_store_explicit(&g_steal[w].paused, 0, memory_order_relaxed);
+  for (int a = 0; a < MAX_BIND_ADDRS; a++)
+    if (atomic_load_explicit(&g_steal[w].clock_ms[a], memory_order_relaxed) != 0) atomic_store_explicit(&g_steal[w].clock_ms[a], 0, memory_order_relaxed);
+  if (atomic_exchange_explicit(&g_steal[w].busy, 0, memory_order_relaxed) != 0) atomic_fetch_sub_explicit(&g_steal_nbusy, 1, memory_order_seq_cst);
+}
+
+/* The owner w marks its socket a paused, with its stale clock from (!= 0), or clears the mark (0): before the busy mark of the pause, and after each
+ * batch the admission lets it read.  Relaxed, like busy: advisory (a thief that reads a stale value takes, or leaves, one batch); a store only on a
+ * change (the line is the owner's, the thieves read it) */
+void steal_paused_note(int w, int a, uint32_t from) {
+  if (w < 0 || w >= g_steal_workers || a < 0 || a >= MAX_BIND_ADDRS) return;
+  steal_slot_t *s = &g_steal[w];
+  const uint64_t bit = 1ull << a, cur = atomic_load_explicit(&s->paused, memory_order_relaxed);
+  if (from == 0) {
+    if (!(cur & bit)) return;
+    atomic_store_explicit(&s->paused, cur & ~bit, memory_order_relaxed);
+    atomic_store_explicit(&s->paused_from[a], 0, memory_order_relaxed);
+    return;
+  }
+  if (atomic_load_explicit(&s->paused_from[a], memory_order_relaxed) != from) atomic_store_explicit(&s->paused_from[a], from, memory_order_relaxed);
+  if (!(cur & bit)) atomic_store_explicit(&s->paused, cur | bit, memory_order_relaxed);
+}
+
+/* 0.7 #402: the owner w publishes the stale clock c of its socket a for the batch it reads now (pass->rx_clock_ms; 0: a fresh source, or read
+ * short).  Relaxed and advisory, as the marks; a store only on a change */
+void steal_clock_note(int w, int a, uint32_t c) {
+  if (w < 0 || w >= g_steal_workers || a < 0 || a >= MAX_BIND_ADDRS) return;
+  if (atomic_load_explicit(&g_steal[w].clock_ms[a], memory_order_relaxed) != c) atomic_store_explicit(&g_steal[w].clock_ms[a], c, memory_order_relaxed);
+}
+
+#ifdef KARIDNS_UNIT_TEST
+uint32_t steal_clock_get(int w, int a) {
+  return atomic_load_explicit(&g_steal[w].clock_ms[a], memory_order_relaxed);
+}
+
+uint64_t steal_paused_mask(int w, int a, uint32_t *from) {
+  *from = atomic_load_explicit(&g_steal[w].paused_from[a], memory_order_relaxed);
+  return atomic_load_explicit(&g_steal[w].paused, memory_order_relaxed);
+}
+#endif
+
+/* The owner before its batches of socket a: while it was paused its mark stayed and the thieves read the socket; their last empty read is as good
+ * as its own (admit_src_take() drops a paused source's queries only when nobody read it empty for QUERY_ADMIT_MS: queries that the thieves kept
+ * fresh are not stale) */
+void steal_emptied_take(int w, int a, admit_src_t *s) {
+  if (!g_reply_admit || !s->paused || w < 0 || w >= g_steal_workers || a < 0 || a >= MAX_BIND_ADDRS) return;
+  const uint32_t e = atomic_load_explicit(&g_steal[w].emptied_ms[a], memory_order_relaxed);
+  if (e != 0 && (int32_t)(e - s->drained_ms) > 0) s->drained_ms = e;
 }
 
 /* The cold flag of slot s is cleared if it was set (and the count follows): true when this call cleared it */
@@ -3959,17 +4413,56 @@ int steal_owner_note(int w, int a, int full_batches, bool drained) {
   return steal_wake_one(w);
 }
 
+/* Of victim v's addresses b (set bits), the one that the thieves read longest ago (any read: full, short or empty), so that neither an empty address
+ * nor a flooded one that never reads empty holds every thief while another (IPv6 beside IPv4) is left unread until its queries are stale.  An
+ * address that no thief read yet (read_ms 0; admit_now_ms() is never 0) goes first; equal times: the lowest address.  The times are compared modulo
+ * 2^32, as elsewhere (int32_t difference) */
+static int steal_pick_addr(int v, uint64_t b) {
+  int best = __builtin_ctzll(b);
+  uint32_t best_ms = atomic_load_explicit(&g_steal[v].read_ms[best], memory_order_relaxed);
+  for (b &= b - 1; b && best_ms != 0; b &= b - 1) {      /* (only the set bits: 1 to 3 as a rule) */
+    const int a = __builtin_ctzll(b);
+    const uint32_t e = atomic_load_explicit(&g_steal[v].read_ms[a], memory_order_relaxed);
+    if (e == 0 || (int32_t)(e - best_ms) < 0) {
+      best = a;
+      best_ms = e;
+    }
+  }
+  return best;
+}
+
+/* The victim is the next worker (round the workers) with a busy address that is not paused (steal_pick_addr()).  Only when there is none, a paused
+ * one, and only of a worker whose replies go to another router than the thief's: a socket is paused because its owner's router is behind, and a
+ * thief of the same router would only add to that router's queue (measured 2026-12-04, planning/results/2026-12-04_pr402_load (c): with every pause
+ * open to every thief, the thieves pulled the paused sockets' backlog into their own queues at CPU speed and most answers left after the client's
+ * 1 s).  Whether the thief's own queue has room for it is worker_udp_steal()'s (the thief's reply budget).  -1: nothing busy; STEAL_PICK_PAUSED:
+ * busy sockets, all paused and of the thief's own router (one router, or the other router's sockets not paused): nothing this thief may read, and
+ * no wake-up says when that changes (an owner that reads again clears its paused mark, and reading on it sets nothing new), so the thief looks again
+ * at the admission's pace, not every STEAL_POLL_US (steal_thief_step()): polling would take CPU from the router that is behind */
 int steal_pick(int self, int *addr) {
   if (self < 0 || self >= g_steal_workers || atomic_load_explicit(&g_steal_nbusy, memory_order_acquire) <= 0) return -1;
+  const int rs = be_udp_reply_router(self, g_num_frontend_routers);
+  int pv = -1;
+  bool any = false;
+  uint64_t pb = 0;
   for (int k = 1; k < g_steal_workers; k++) {
     const int v = (self + k) % g_steal_workers;          /* (from the next one: thieves start on different victims) */
     const uint64_t b = atomic_load_explicit(&g_steal[v].busy, memory_order_relaxed);
-    if (b) {
-      *addr = __builtin_ctzll(b);
+    if (!b) continue;
+    any = true;
+    const uint64_t p = b & atomic_load_explicit(&g_steal[v].paused, memory_order_relaxed);
+    if (b & ~p) {
+      *addr = steal_pick_addr(v, b & ~p);
       return v;
     }
+    if (pv < 0 && be_udp_reply_router(v, g_num_frontend_routers) != rs) {
+      pv = v;
+      pb = p;
+    }
   }
-  return -1;
+  if (pv < 0) return any ? STEAL_PICK_PAUSED : -1;
+  *addr = steal_pick_addr(pv, pb);
+  return pv;
 }
 
 bool steal_may_sleep(int self) {
@@ -3986,6 +4479,7 @@ void steal_awake(int self) {
 }
 
 int steal_thief_step(steal_thief_t *t, int self, int got) {
+  if (got < 0) return STEAL_ADMIT;                       /* (STEAL_ADMIT_CLOSED: nothing it may read now; the linger is left as it was) */
   if (got >= UDP_BATCH_SIZE) {                           /* (a full batch: more is probably there, and one more sleeping worker may help) */
     t->linger = STEAL_LINGER_POLLS;
     (void)steal_wake_one(self);
@@ -4002,14 +4496,78 @@ int steal_thief_step(steal_thief_t *t, int self, int got) {
   return STEAL_BLOCK;
 }
 
+/* May a thief whose replies go on fd (router f's queue of worker w) take one batch of a paused worker's socket (depth-bounded admission)?  Its own queue
+ * with one more batch must wait at most STEAL_PAUSED_BUDGET_MS at the rate its router takes it; with the rate not known yet, only an empty queue.  A
+ * pause says the owner's router is behind, so the queries of such a socket are old already: their answers have to leave at once.  (Measured in place
+ * of a gate "the thief's queue is empty and it was not paused itself within 1 s": in time 931-946 k against 836-844 k of 1.2 M under a starved
+ * router, late answers 0.9-1.9 k against 1.3-1.4 k; planning/results/2026-12-04_pr402_load (g).)  reply_admit() ran just before: the rate is this
+ * check's */
+#define STEAL_PAUSED_BUDGET_MS 50
+#ifdef KARIDNS_UNIT_TEST
+void (*g_test_steal_stale_hook)(int self);   /* (unit tests only: called by a thief between its stale decision and the read, worker_udp_steal()) */
+#endif
+static bool steal_paused_budget(int fd, int f, int w, uint32_t owed) {   /* (owed: the thief's parked UDP queries, as reply_admit()) */
+  reply_age_t *a = fd >= 0 ? reply_age_of(fd) : NULL;
+  if (!a || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return false;
+  const uint32_t depth = reply_seq_depth(a, (uint32_t)atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed)) + owed;
+  if (a->rate == 0) return depth == 0;
+  return ((uint64_t)depth + UDP_BATCH_SIZE) * 1000u <= (uint64_t)STEAL_PAUSED_BUDGET_MS * a->rate;
+}
+
 int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   const int self = pass->worker_idx;
   if (victim < 0 || victim >= g_steal_workers || victim == self || self < 0 || self >= g_steal_workers || a < 0 || a >= g_be_udp_count ||
       a >= MAX_BIND_ADDRS || g_be_udp_fds[victim][a] < 0)
     return 0;
-  if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return 0;   /* (0.7: this worker's replies wait for its router) */
+  const int f = be_udp_reply_router(self, g_num_frontend_routers);
+  const bool paused = (atomic_load_explicit(&g_steal[victim].paused, memory_order_relaxed) & (1ull << a)) != 0;
+  if (paused && be_udp_reply_router(victim, g_num_frontend_routers) == f) return 0;   /* (steal_pick() offers none: a stale pick) */
+  if (!reply_admit(pass, reply_fd, f)) return STEAL_ADMIT_CLOSED;   /* (0.7: this worker's replies wait for its router) */
+  const uint32_t t = g_reply_admit && pass->adm_now ? pass->adm_now : admit_now_ms();   /* (admission on: reply_admit() read the clock just now) */
+  _Atomic uint32_t *const r = &g_steal[victim].read_ms[a];
+  pass->rx_clock_ms = 0;                                 /* (0.7 #402: a paused owner's socket: its stale clock, below) */
+  if (paused) {
+    /* A paused owner's socket: only within this thief's reply budget (steal_paused_budget(); without it this thief cannot help and waits at the
+     * admission's pace, STEAL_ADMIT_CLOSED), and what waited in it unread for QUERY_ADMIT_MS by the owner's stale clock (or since a thief last read
+     * it empty) is read empty without an answer, as the owner would on resume (admit_src_take()); the owner takes the empty read as its own
+     * (steal_emptied_take()) */
+    if (!steal_paused_budget(reply_fd, f, self, pass->park ? pass->park->nudp : 0)) return STEAL_ADMIT_CLOSED;
+    const uint32_t pf = atomic_load_explicit(&g_steal[victim].paused_from[a], memory_order_relaxed);
+    uint32_t e = atomic_load_explicit(&g_steal[victim].emptied_ms[a], memory_order_relaxed), from = pf;
+    if (from != 0 && e != 0 && (int32_t)(e - from) > 0) from = e;
+    if (from != 0 && (int32_t)(t - from) >= QUERY_ADMIT_MS) {
+#ifdef KARIDNS_UNIT_TEST
+      if (g_test_steal_stale_hook) g_test_steal_stale_hook(self);
+#endif
+      /* The marks are the owner's and change under the thief: looked at again just before the read, and the read claimed by moving emptied_ms from
+       * the value the decision saw to now.  An owner that resumed meanwhile (its read clears the paused mark and the clock first,
+       * steal_paused_note()) or another thief that read the socket empty since keeps this thief from dropping the queries they are answering or
+       * that came after: one thief drops one stale backlog.  (Advisory, as the marks: what is left is the moment between this look and the
+       * recv() calls, against the whole steal round before.) */
+      if (!(atomic_load_explicit(&g_steal[victim].paused, memory_order_relaxed) & (1ull << a)) ||
+          atomic_load_explicit(&g_steal[victim].paused_from[a], memory_order_relaxed) != pf ||
+          !atomic_compare_exchange_strong_explicit(&g_steal[victim].emptied_ms[a], &e, t, memory_order_relaxed, memory_order_relaxed))
+        return 0;
+      admit_stale_read(pass, g_be_udp_fds[victim][a]);
+      if (atomic_load_explicit(r, memory_order_relaxed) != t) atomic_store_explicit(r, t, memory_order_relaxed);
+      return 0;
+    }
+    pass->rx_clock_ms = from;                            /* (what it holds waited unread since the owner's stale clock, or a thief's later empty read, at most) */
+  } else {
+    /* (an owner that resumed reads the backlog of its pause: its clock, or a thief's later empty read) */
+    const uint32_t c = atomic_load_explicit(&g_steal[victim].clock_ms[a], memory_order_relaxed);
+    if (c != 0) {
+      const uint32_t e = atomic_load_explicit(&g_steal[victim].emptied_ms[a], memory_order_relaxed);
+      pass->rx_clock_ms = e != 0 && (int32_t)(e - c) > 0 ? e : c;
+    }
+  }
   int served;
   const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
+  if (atomic_load_explicit(r, memory_order_relaxed) != t) atomic_store_explicit(r, t, memory_order_relaxed);   /* (steal_pick() rotates over the addresses by it; a store per ms at most: thieves share the line) */
+  if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv))) {    /* (read empty: the owner, paused, need not drop what comes after) */
+    _Atomic uint32_t *const e = &g_steal[victim].emptied_ms[a];
+    if (atomic_load_explicit(e, memory_order_relaxed) != t) atomic_store_explicit(e, t, memory_order_relaxed);
+  }
   if (served > 0) {
     steal_slot_t *me = &g_steal[self];
     atomic_store_explicit(&me->stolen, atomic_load_explicit(&me->stolen, memory_order_relaxed) + (uint64_t)served, memory_order_relaxed);
@@ -4053,6 +4611,7 @@ static void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
     pass->active_fd = active_fd;
     pass->n_tx = 0;
     pass->woken = false;
+    pass->rx_clock_ms = s && s->paused ? s->drained_ms : 0;   /* (0.7 #402: as worker_udp_rx()) */
     int n_served = 0;                  /* (the messages that were run: not the ones dropped below) */
     for (int p = 0; p < n_recv; p++) {
       ssize_t received = (ssize_t)batch->rx_msgs[p].msg_len;
@@ -4123,7 +4682,7 @@ void *worker_thread_func(void *arg) {
   server_config_t *active_cfg = acquire_config_snapshot();
   int bind_count = active_cfg ? active_cfg->listen_count : 0;
   if (active_cfg && active_cfg->database.enabled) {     /* only a database zone can be out of memory; park-max and park-timeout are read once */
-    if (active_cfg->database.park_timeout_ms) park_timeout_ms = active_cfg->database.park_timeout_ms;
+    park_timeout_ms = park_timeout_effective(active_cfg->database.park_timeout_ms);   /* (0.7 #402: at most PARK_ANSWER_BUDGET_MS, dns_park.h) */
     park_on = park_init(&park, active_cfg->database.park_max ? active_cfg->database.park_max : PARK_DEFAULT_MAX);
     if (park_on) {
       struct kevent ev_park;
@@ -4202,6 +4761,7 @@ void *worker_thread_func(void *arg) {
   /* udp-receive backend (B3 phase 2): this worker's own UDP sockets, one per listen address (receive only: the Backend limited them before the threads
    * started).  A socket that is not watched would keep its share of the clients unanswered: the start fails instead (X-33) */
   const int be_reply_fd = g_be_udp_count > 0 && g_num_frontend_routers > 0 ? g_ipc_fds[be_udp_reply_router(w, g_num_frontend_routers)][w][1] : -1;
+  t_reply_seq_on = true;                       /* (0.7 depth-bounded admission: this thread's reply frames are numbered, ipc_reply_flush()) */
   for (int a = 0; a < g_be_udp_count; a++) {
     struct kevent ev_udp;
     EV_SET(&ev_udp, g_be_udp_fds[w][a], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)(WORKER_UDP_UDATA + a));
@@ -4284,7 +4844,7 @@ worker_startup_success:;
      * so that a worker that falls behind can wake it (steal_may_sleep() false: one became busy meanwhile) */
     struct timespec steal_ts;
     if (steal_active && (steal_mode != STEAL_BLOCK || !steal_may_sleep(w))) {
-      const long steal_ns = steal_mode == STEAL_WARM ? (long)STEAL_POLL_US * 1000L : 0L;
+      const long steal_ns = steal_mode == STEAL_WARM ? (long)STEAL_POLL_US * 1000L : steal_mode == STEAL_ADMIT ? IPC_REPLY_PAUSE_US * 1000L : 0L;
       if (!park_tp || park_tp->tv_sec > 0 || park_tp->tv_nsec > steal_ns) {
         steal_ts.tv_sec = 0;
         steal_ts.tv_nsec = steal_ns;
@@ -4980,6 +5540,7 @@ process_tcp_client: ;
                 const uint64_t full0 = park.n_full;
                 int32_t pi = park_tcp(&park, pnow, (uint32_t)left, route.view->name, lname, client_fd, cidx, ctx_tcp->gen);
                 if (pi >= 0) {
+                  if (again) park_limit(&park, pi, pnow + left);      /* (0.7 #402: parked again, it keeps its first deadline) */
                   lookup_ask(&park, ctx->thread_id, pi, joined);
                   ctx_tcp->park_deadline_ms = pnow + left;
                   ctx_tcp->park_idx = pi;
@@ -5019,6 +5580,7 @@ process_tcp_client: ;
                   continue;
                 }
                 if (pi >= 0) {
+                  if (ctx_tcp->park_deadline_ms != 0) park_limit(&park, pi, pnow + left);      /* (0.7 #402: parked again, it keeps its first deadline) */
                   if (attach) park_mark_attach(&park, pi, park_now_ns());
                   if (pp.ask) park_ask(&park, ctx->thread_id, pi, &pp, &pel);
                   if (ctx_tcp->park_deadline_ms == 0) dbreg_cache_note_miss();
@@ -5084,16 +5646,20 @@ process_tcp_client: ;
               task.dnssec_ok = dnssec_ok;
               task.question_end = 0;
               task.snap = snap;
+              task.deadline_ms = monotonic_ms() + (int64_t)async_zone_budget_ms(route.entry);   /* (0.7 #402; no queue to a router: rf / rw -1) */
+              task.rf = task.rw = -1;
               retain_zone_snapshot(task.snap);
               /* fd は非同期 I/O スレッドのもの。kevent は上で外してある */
               tcp_client_forget(client_fd, ctx_tcp, ev_list, i, n_events);
 
               rcu_reader_exit(ctx);
-              if (!enqueue_async_io_task(&task)) {
+              const int enq = enqueue_async_io_task(&task);
+              if (enq != ASYNC_ADMIT_OK) {             /* (not run: the connection is closed, as for a full queue before) */
                 release_zone_snapshot(task.snap);
                 free(task.req_buf);
                 close(client_fd);
                 dec_tcp_clients();
+                async_drop_note(enq);
               }
               client_closed = true;
               break;
@@ -5186,6 +5752,9 @@ process_tcp_client: ;
       int steal_addr = -1, got = 0;
       const int victim = steal_pick(w, &steal_addr);
       if (victim >= 0) got = worker_udp_steal(&pass, victim, steal_addr, be_reply_fd);   /* (the pass's flags: this turn's snapshot, above) */
+      else if (victim == STEAL_PICK_PAUSED) got = STEAL_ADMIT_CLOSED;   /* (only paused sockets it may not read: as below) */
+      /* (its own replies wait for its router, or nothing it may read: it cannot help now, and polling every STEAL_POLL_US would take CPU from the
+       * router that is behind: review of R-I6, of #402) */
       steal_mode = steal_thief_step(&steal_thief, w, got);
     }
     if (park_on) park_service(&pass, kq);        /* D1a: wake-ups, deadlines, the parked requests that are done */
@@ -5194,7 +5763,10 @@ process_tcp_client: ;
     park_unregister_worker(ctx->thread_id);
     park_free(&park);
   }
-  if (steal_active) steal_register(w, -1);       /* (no wake-up goes to the kqueue once it is closed) */
+  if (steal_active) {
+    steal_owner_reset(w);                        /* (its marks: nobody polls for a worker that is gone) */
+    steal_register(w, -1);                       /* (no wake-up goes to the kqueue once it is closed) */
+  }
   close(kq);
   free(tcp_res_buf);
   pthread_exit(NULL);
@@ -5424,8 +5996,8 @@ STATIC_TEST int reload_readers_wait_ms(const server_config_t *cfg) {
     for (const zone_config_t *z = v->zones; z; z = z->next) {
       if (!z->type) continue;
       uint32_t t = 0;
-      if (dns_ascii_case_eq(z->type, "program")) t = zext(z)->program_timeout_ms > 0 ? zext(z)->program_timeout_ms : 2000;        /* (dns_plugin_sup.c) */
-      else if (dns_ascii_case_eq(z->type, "forward")) t = zext(z)->forward_timeout_ms > 0 ? zext(z)->forward_timeout_ms : 2000;  /* (dispatch_forward_zone()) */
+      if (dns_ascii_case_eq(z->type, "program")) t = zext(z)->program_timeout_ms > 0 ? zext(z)->program_timeout_ms : KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS;        /* (dns_plugin_sup.c) */
+      else if (dns_ascii_case_eq(z->type, "forward")) t = zext(z)->forward_timeout_ms > 0 ? zext(z)->forward_timeout_ms : KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS;  /* (dispatch_forward_zone()) */
       if (t > longest) longest = t;
     }
   uint64_t ms = (uint64_t)longest + RELOAD_WAIT_MARGIN_MS;
@@ -7969,6 +8541,49 @@ int be_udp_reply_router(int worker, int routers) {
   return routers > 0 && worker >= 0 ? worker % routers : 0;
 }
 
+/* ---- 0.7 router fairness (dns_server_internal.h router_fair_t) ----
+ * A router read one worker's reply queue until a read came back short.  A worker that keeps its queue fed (a thief whose admission is open, or one
+ * reading a backlog) held its router that way, and the other workers of that router aged past REPLY_ADMIT_MS and paused (measured 2026-12-04 under
+ * a starved router, 2 routers / 4 workers: late answers 2.6-5.5 k with the cap against 34-52 k without, in time 822-840 k against 780-793 k of 1.2 M;
+ * no visible cost at 760k qps).  Four batches per queue per turn: 1, 2 and 8 were measured too and were no better (planning/results/
+ * 2026-12-04_pr402_load (e), on main before #402; the gain held with #402's other changes in (g)).  The turn counter wraps after 2^32 turns: a queue then skipped for one turn is read in the next */
+void router_fair_init(router_fair_t *rf, int workers) {
+  memset(rf, 0, sizeof(*rf));
+  rf->lim = MAX_BIND_ADDRS + (workers < 0 ? 0 : workers < KARIDNS_WORKER_THREADS_MAX ? workers : KARIDNS_WORKER_THREADS_MAX);
+}
+
+bool router_fair_turn(router_fair_t *rf) {
+  rf->turn++;
+  return rf->npend > 0;
+}
+
+void router_fair_take(router_fair_t *rf, uintptr_t ud) {
+  if (ud >= (uintptr_t)rf->lim) return;
+  rf->served[ud] = rf->turn;
+  if (rf->pend[ud]) {
+    rf->pend[ud] = false;
+    rf->npend--;
+  }
+}
+
+void router_fair_cut(router_fair_t *rf, uintptr_t ud) {
+  if (ud >= (uintptr_t)rf->lim || rf->pend[ud]) return;
+  rf->pend[ud] = true;
+  rf->npend++;
+}
+
+int router_fair_next(router_fair_t *rf) {
+  if (rf->npend <= 0 || rf->lim <= 0) return -1;
+  for (int s = 0; s < rf->lim; s++) {
+    const int u = (rf->cur + s) % rf->lim;
+    if (rf->pend[u] && rf->served[u] != rf->turn) {
+      rf->cur = (u + 1) % rf->lim;
+      return u;
+    }
+  }
+  return -1;
+}
+
 /* The descriptor a router sends a worker's reply on.  sock_fd_idx comes from the Backend, which the router does not trust: an index outside the router's
  * table, a worker that does not exist, or the socket of a worker whose replies go to another router (the router closed that descriptor) gives -1, and
  * the caller drops the reply and counts it (IPCD_RREP_BADSOCK).  With udp-receive backend the first g_be_udp_count indices are the listen addresses
@@ -8238,6 +8853,8 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   int rr = 0; // ラウンドロビン分配用
   ipcd_set_self(router_id);   // 0.7: what this router drops is counted in its own slot of the shared area
   struct kevent ev_list[128];
+  router_fair_t fair;                 /* 0.7: at most ROUTER_FAIR_BATCHES batches per queue per turn (router_fair_t) */
+  router_fair_init(&fair, g_num_workers);
   syslog(LOG_NOTICE, "[Frontend %d] UDP Router process started.", router_id);
   char router_who[24];
   snprintf(router_who, sizeof(router_who), "Frontend %d", router_id);
@@ -8251,15 +8868,25 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
      * (seen on the 14.4 CI runners: STAT W, free memory 300 MB); the replies of its workers then waited in the IPC until the swapper read it back from the disk, seconds on a
      * busy disk.  A router that wakes every second is never asleep that long.  (FreeBSD 15 no longer swaps out processes.)  The cost: one empty kevent() a second. */
     const struct timespec aux_wake = { KARIDNS_AUX_WAKE_MS / 1000, (KARIDNS_AUX_WAKE_MS % 1000) * 1000000L };
-    int n = kevent(kq, NULL, 0, ev_list, 128, &aux_wake);
+    static const struct timespec no_wait = { 0, 0 };
+    int n = kevent(kq, NULL, 0, ev_list, 128, router_fair_turn(&fair) ? &no_wait : &aux_wake);   /* (a queue cut short: no new event will come for it) */
     if (n < 0) {
       if (errno == EINTR)
         continue;
       break;
     }
 
-    for (int i = 0; i < n; i++) {
-      uintptr_t ud = (uintptr_t)ev_list[i].udata;
+    /* the turn's events, then the queues cut short and not read in this turn (router_fair_next()) */
+    for (int i = 0;; i++) {
+      uintptr_t ud;
+      if (i < n) {
+        ud = (uintptr_t)ev_list[i].udata;
+      } else {
+        const int u = router_fair_next(&fair);
+        if (u < 0) break;
+        ud = (uintptr_t)u;
+      }
+      router_fair_take(&fair, ud);
       if (ud == 1000) {
         if (router_id == 0) {
           while (1) {
@@ -8287,6 +8914,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
         /* only a wildcard socket is given room for the destination cmsg (open_router_udp_sockets() asked for it there only) */
         const bool want_dst = local_udp_is_wildcard[ud];
         const router_src_t *const bound_src = &local_udp_src[ud];
+        int fair_batches = 0;
         while (1) {
           for (int k = 0; k < UDP_BATCH_SIZE; k++) {
             udp_ipc_t *msg = (udp_ipc_t *)fctx->rx_buffers[k];
@@ -8319,6 +8947,10 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           }
           if (udp_batch_drained(n_recv))
             break;   // the queue was emptied by this batch (EV_CLEAR: a datagram that comes later raises the event again)
+          if (++fair_batches >= ROUTER_FAIR_BATCHES) {
+            router_fair_cut(&fair, ud);   /* (0.7: the other queues first; data left raises no new event: remembered) */
+            break;
+          }
         }
       } else if (ud == 999 && router_id == 0) {
         // (2) Notify Outbound -> Pre-opened UDP Sockets (Capsicum safe)
@@ -8503,6 +9135,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
         // (3) IPC Inbound from Backend -> UDP Outbound (recvmmsg / sendmmsg バッチ化)
         int worker_idx = ud - MAX_BIND_ADDRS;
         int fd = g_ipc_fds[router_id][worker_idx][0];
+        int fair_batches = 0;
         while (1) {
           for (int k = 0; k < UDP_BATCH_SIZE; k++) {
             fctx->ipc_rx_iov[k].iov_len = sizeof(fctx->ipc_rx_buffers[k]);
@@ -8515,6 +9148,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           int cur_fd = -1;
           int tx_count = 0;
           uint32_t seen_ms = 0;              /* (0.7 reply admission: the sent_ms of the last reply frame of the batch, handed back to the worker) */
+          uint32_t seen_seq = 0, seen_seq_ms = 0;   /* (depth-bounded admission: the latest frame number of the batch and its sent_ms) */
           long n_rep = 0;
 
           for (int k = 0; k < n_recv; k++) {
@@ -8548,7 +9182,13 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
             /* the socket the reply leaves from (hostile input: an index that names no socket of this router, or the socket of a worker whose replies go
              * to another router, is dropped and counted; udp-receive backend: the replying worker's socket of that listen address) */
-            if (msg->sent_ms != 0) seen_ms = msg->sent_ms;  /* (a time the Backend wrote: only handed back to it, never acted on here) */
+            /* (a time the Backend wrote: only handed back to it, never acted on here; the latest of the batch, as reply_seen_publish() keeps it) */
+            if (reply_stamp_later(seen_ms, msg->sent_ms, 0)) seen_ms = msg->sent_ms;
+            const uint32_t fseq = udp_ipc_seq_get(msg);   /* (a number the Backend wrote: likewise only handed back) */
+            if (fseq != 0 && (seen_seq == 0 || reply_seq_later(seen_seq, fseq))) {
+              seen_seq = fseq;
+              seen_seq_ms = msg->sent_ms;
+            }
             const int sfd = router_reply_fd(worker_idx, msg->sock_fd_idx, local_udp_fds, local_num_udp_fds);
             if (sfd < 0) {
               ipcd_add(IPCD_RREP_BADSOCK, 1);
@@ -8632,8 +9272,13 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             nanosleep(&d, NULL);
           }
           reply_seen_publish(router_id, worker_idx, seen_ms);   /* (0.7 reply admission: after the replies were sent on to the clients) */
+          reply_seq_publish(router_id, worker_idx, seen_seq, seen_seq_ms);
           if (udp_batch_drained(n_recv))
             break;   // (as for the UDP sockets above)
+          if (++fair_batches >= ROUTER_FAIR_BATCHES) {
+            router_fair_cut(&fair, ud);   /* (as for the UDP sockets above) */
+            break;
+          }
         }
       }
     }

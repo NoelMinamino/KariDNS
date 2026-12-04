@@ -2404,6 +2404,14 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
     pthread_mutex_unlock(&plugin->lock);
     return build_synthetic_servfail(req, req_len, res, max_res_len);
   }
+  /* 0.7 #402: the plugin takes one query at a time, so this thread may have waited for the lock; with less than ASYNC_MIN_CALL_MS of the query's
+   * budget left it is dropped unanswered (t_async_late: the async thread counts it as worker.async.dropped_late), not sent to the plugin: an
+   * exchange with no time would fail and count as a failure of the plugin (consecutive_failures: max failures kill it), though it did nothing wrong */
+  if (t_async_deadline_ms != 0 && t_async_deadline_ms - monotonic_ms() < ASYNC_MIN_CALL_MS) {
+    pthread_mutex_unlock(&plugin->lock);
+    t_async_late = true;
+    return 0;
+  }
   /* after a failure (a timeout) the pipe may hold the rest of a reply that came too late: drop what is there before
    * the query, and check the reply of this query (below) */
   bool strict = plugin->resync;
@@ -2417,7 +2425,7 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
 
   // H-3: 1クエリ全体で共有する絶対締切。以降の全I/O呼び出しは
   // 「plugin->timeout_ms」ではなく「この締切までの残り時間」を使う。
-  int64_t deadline = monotonic_ms() + plugin->timeout_ms;
+  int64_t deadline = async_deadline_cap(monotonic_ms() + plugin->timeout_ms);   /* (0.7 #402: less the time the query waited in KariDNS) */
 
   char header[80];
   int hlen = snprintf(header, sizeof(header), "QUERY %s %s\n",
@@ -2641,6 +2649,8 @@ STATIC_TEST ssize_t forward_via_tcp(const struct sockaddr_storage *ss, size_t ss
 }
 
 _Thread_local query_rrl_info_t t_query_rrl_info;
+_Thread_local int64_t t_async_deadline_ms;   /* (dns_query_engine.h) */
+_Thread_local bool t_async_late;
 /* Server-wide response counters (karictl stats, alerts): every response by RCODE, those of queries no zone answered, and the TCP ones.  The zone
  * observatory counters would need a walk of all zones to be summed.  Each thread adds to its own slot (64-byte aligned, 320 bytes long: no two
  * threads share a cache line unless there are more than SRV_SLOTS of them) and the control thread sums them. */
@@ -2789,8 +2799,8 @@ static int dispatch_forward_zone_ck(const zone_config_t *zcfg, const uint8_t *re
 
   // H-3: 1クエリ全体で共有する絶対締切。以降の全I/O呼び出しは
   // 各フォワーダーにフル分与せず、この締切までの残り時間を使う。
-  uint32_t total_budget = x->forward_timeout_ms > 0 ? x->forward_timeout_ms : 2000;
-  int64_t deadline = monotonic_ms() + total_budget;
+  uint32_t total_budget = x->forward_timeout_ms > 0 ? x->forward_timeout_ms : KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS;
+  int64_t deadline = async_deadline_cap(monotonic_ms() + total_budget);   /* (0.7 #402: less the time the query waited in KariDNS) */
   uint16_t fresh_id = (uint16_t)(arc4random() & 0xFFFF);
 
   /* the COOKIE option of the reply to the client: this server's own cookies for it (RFC 7873 section 5.2.1-5.2.4, made by the caller) */

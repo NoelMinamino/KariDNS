@@ -339,12 +339,20 @@ typedef struct {
   uint32_t drained_ms;               /* when the worker last read it empty (0: not yet) */
   bool waiting;                      /* not read to the end because the replies waited for the router: read again when they no longer wait */
   bool paused;                       /* left unread by the admission since it was last read empty (only then are its queries looked at for their age) */
+  bool taken;                        /* a batch was taken from it and it was not read empty since (a pause that begins then keeps drained_ms) */
 } admit_src_t;
 /* 0.7 reply admission: a thread's side of one queue to a router (its sends on descriptor fd1 - 1): last_ms, its last send; first_ms, its first send
  * since it last saw the router take everything (0: none); closed_ms, when the admission closed (0: open) */
 typedef struct {
   int fd1;
   uint32_t last_ms, first_ms, closed_ms;
+  /* depth-bounded admission (dns_server_core.c reply_depth_wait()), a worker thread's own frames only: seq, the 24-bit number of its last frame that
+   * went (0: none yet); sent, the frames that went (held at 2^24: the bound of a depth); rate, the frames per second the router took from this queue
+   * (a moving average; 0: not known yet), last sampled at rate_ms; the window it is measured over: since win_ms, from the router's number win_seen,
+   * while every check (the last at chk_ms) saw frames waiting */
+  uint32_t seq, sent, rate, rate_ms;
+  uint32_t win_ms, win_seen, chk_ms;
+  bool win;
 } reply_age_t;
 typedef struct {
   worker_ctx_t *ctx;
@@ -370,6 +378,9 @@ typedef struct {
   admit_src_t adm_ipc[KARIDNS_ROUTER_THREADS_MAX];
   int adm_nwait;
   uint32_t adm_now;                  /* the time of the last admission check (ms, reply_admit()) */
+  uint32_t rx_clock_ms;              /* 0.7 #402: the batch being run came from a source the admission had left unread (paused): its stale clock (admit_src_t.drained_ms; a
+                                      * thief's: the owner's, worker_udp_steal()), admit_now_ms() time; its queries may have waited unread since then, and a query parked
+                                      * on its first run has that much less of PARK_ANSWER_BUDGET_MS (park_left_ms()).  0: read without a pause */
 } udp_pass_t;
 
 extern _Atomic(worker_ctx_t *) g_worker_ctxs;
@@ -1936,6 +1947,25 @@ enum { UDP_RX_OK = 0, UDP_RX_TRUNC = 1, UDP_RX_SHORT = 2 };
 int udp_ipc_from_recv(udp_ipc_t *msg, const struct msghdr *mh, size_t len, int32_t sock_idx, bool want_dst, const router_src_t *bound_src);
 int router_reply_fd(int worker_idx, int32_t sock_idx, const int *local_fds, int num_local);
 int be_udp_reply_router(int worker, int routers);
+/* 0.7 router fairness (run_frontend_router()): a router reads at most ROUTER_FAIR_BATCHES batches from one worker's reply queue, or from one of its own
+ * UDP sockets (udp-receive frontend), per turn of its event loop; a queue cut short is remembered (its descriptor is EV_CLEAR: data left raises no new
+ * event) and read again, round the queues, after the turn's events, and the next kevent() does not block while one is remembered.  Index: the
+ * kevent udata (a socket < MAX_BIND_ADDRS, worker w's queue MAX_BIND_ADDRS + w).  On the router's stack: no allocation */
+#define ROUTER_FAIR_BATCHES 4
+#define ROUTER_FAIR_N (MAX_BIND_ADDRS + KARIDNS_WORKER_THREADS_MAX)
+typedef struct {
+  uint32_t turn;                     /* the turn of the event loop (router_fair_turn()) */
+  int lim;                           /* the indexes in use: MAX_BIND_ADDRS + the workers */
+  int cur;                           /* where the next round of remembered queues starts */
+  int npend;                         /* the queues remembered */
+  bool pend[ROUTER_FAIR_N];          /* cut short with data left */
+  uint32_t served[ROUTER_FAIR_N];    /* the turn it was last read in */
+} router_fair_t;
+void router_fair_init(router_fair_t *rf, int workers);
+bool router_fair_turn(router_fair_t *rf);                 /* a new turn: true = a queue is remembered (kevent() must not block) */
+void router_fair_take(router_fair_t *rf, uintptr_t ud);   /* queue ud is read in this turn (an event, or router_fair_next()) */
+void router_fair_cut(router_fair_t *rf, uintptr_t ud);    /* ... and was cut short after ROUTER_FAIR_BATCHES with data left */
+int router_fair_next(router_fair_t *rf);                  /* a remembered queue not read in this turn yet (round the queues), or -1 */
 bool be_udp_budget(int workers, int addrs, int routers, long long nofile, char *err, size_t errlen);
 bool open_backend_udp_sockets(server_config_t *cfg, int num_workers, char *err, size_t errlen);
 void be_udp_close_all(void);
@@ -1949,17 +1979,26 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd);
 #define STEAL_POLL_US 100u                   /* a warm thief looks again after this while some worker is busy */
 #define STEAL_LINGER_POLLS 5                 /* ... and for this many looks after the last busy one, then sleeps until woken */
 #define STEAL_WAKE_IDENT 0x7374656cu         /* "stel": EVFILT_USER on a sleeping worker's kqueue (a worker became busy) */
-enum { STEAL_BLOCK = 0, STEAL_WARM = 1, STEAL_NOW = 2 };   /* steal_thief_step(): how the next kevent() waits */
+enum { STEAL_BLOCK = 0, STEAL_WARM = 1, STEAL_NOW = 2, STEAL_ADMIT = 3 };   /* how the next kevent() waits (steal_thief_step(); STEAL_ADMIT: the thief's own
+                                                                             * replies wait for its router, or only paused sockets it may not read
+                                                                             * are busy: it looks again after IPC_REPLY_PAUSE_US) */
+#define STEAL_ADMIT_CLOSED (-1)            /* worker_udp_steal(): this worker's replies wait for its router (its admission, or its reply budget for a
+                                            * paused socket), nothing read; steal_thief_step() then waits as STEAL_ADMIT */
+#define STEAL_PICK_PAUSED (-2)             /* steal_pick(): workers are busy, but only on paused sockets this worker may not read */
 typedef struct { int linger; } steal_thief_t;
 void steal_setup(int workers);               /* the Backend before the workers start: on with udp-receive backend and 2 or more workers */
 bool steal_on(void);
 void steal_register(int w, int kq);          /* the worker's kqueue, for the wake-up (-1: none, at the worker's exit) */
+void steal_owner_reset(int w);               /* at the worker's exit: its busy and paused marks cleared (they outlive a call since R-I6) */
+void steal_paused_note(int w, int a, uint32_t from);   /* the owner: its socket a paused by the admission, stale clock from (0: no longer paused) */
+void steal_emptied_take(int w, int a, admit_src_t *s);   /* the owner before its batches of socket a: a thief's later empty read counts as its own */
+void steal_clock_note(int w, int a, uint32_t c);   /* 0.7 #402: the owner: the stale clock of the backlog of its socket a it reads now (0: none), for the thieves (park_left_ms()) */
 int steal_owner_note(int w, int a, int full_batches, bool drained);   /* the owner after a batch of its socket a; returns the workers woken (0 or 1) */
-int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 */
+int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 (none busy), or STEAL_PICK_PAUSED */
 bool steal_may_sleep(int self);              /* before a kevent() without a timeout: false = a worker is busy, do not sleep */
 void steal_awake(int self);                  /* after the kevent() */
-int steal_thief_step(steal_thief_t *t, int self, int got);   /* after a steal round that read `got` datagrams: STEAL_* */
-int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* one batch of worker victim's socket a: the datagrams read */
+int steal_thief_step(steal_thief_t *t, int self, int got);   /* after a steal round that read `got` datagrams (STEAL_ADMIT_CLOSED: none it may read): STEAL_* */
+int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* one batch of worker victim's socket a: the datagrams read (STEAL_ADMIT_CLOSED) */
 uint64_t steal_stolen(int w);                /* the queries worker w ran from other workers' sockets (ipcworker.<w>.stolen) */
 uint64_t steal_lent(int w);                  /* the queries other workers ran from worker w's sockets (ipcworker.<w>.lent) */
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
@@ -1994,7 +2033,15 @@ typedef struct {
   size_t question_end;
   zone_db_snapshot_t *snap;
   uint32_t tcp_send_limit_ms;   /* TCP: how long the answer has to leave (tcp-idle-timeout of the worker, S-1) */
+  /* 0.7 (#402): the zone's budget (program-timeout / forward-timeout) ends at deadline_ms (monotonic_ms(), counted from when the worker read the query;
+   * 0: no budget, a task of a test); UDP: the reply goes on router rf's queue of worker rw (-1: not known), whose waiting async replies are counted
+   * (dns_server_core.c async_io_admit()) */
+  int64_t deadline_ms;
+  int16_t rf, rw;
 } async_io_task_t;
+/* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
+enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL };
+#define ASYNC_MIN_CALL_MS 100   /* the least of its budget a program / forward query must have left to be run (why 100: dns_server_core.c) */
 
 typedef struct {
   async_io_task_t queue[ASYNC_IO_QUEUE_CAPACITY];
@@ -2055,6 +2102,8 @@ typedef enum {
   IPCD_WADMIT_PAUSED,   /* worker (0.7, reply admission): the times a worker stopped reading queries because its replies waited REPLY_ADMIT_MS (200) or more for the router (reply_admit()): not a loss */
   IPCD_WADMIT_PAUSED_MS,/* worker (0.7, reply admission): the milliseconds it did not read (summed over the workers): not a loss */
   IPCD_WADMIT_STALE,    /* worker (0.7, reply admission): queries read and not answered because they waited QUERY_ADMIT_MS (500) or more in the socket while it was not read (admit_stale_drop()) */
+  IPCD_WASYNC_LATE,     /* worker (0.7 #402): program / forward zone queries dropped unanswered because their zone's budget (program-timeout / forward-timeout, from when the worker read them) could not be kept: the queue of the asynchronous threads predicted too long a wait, or less than ASYNC_MIN_CALL_MS was left when a thread took the query (async_io_admit()) */
+  IPCD_WASYNC_BEHIND,   /* worker (0.7 #402): program / forward zone queries dropped unanswered because the async replies already waiting in the queue to the router were REPLY_ADMIT_MS (200) old (async_io_admit()): more would hold the normal zones' answers behind them */
   IPCD_COUNT
 } ipcd_t;
 typedef struct {
@@ -2089,7 +2138,13 @@ extern volatile sig_atomic_t g_supervisor_should_exit;
 extern volatile sig_atomic_t g_supervisor_got_sighup;
 extern _Atomic int g_backend_should_exit;
 
-bool enqueue_async_io_task(const async_io_task_t *task);
+int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
+int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued);
+void async_seen_sent(int f, int w, uint32_t s);
+uint32_t async_seen_age(int f, int w, uint32_t now);
+void async_svc_note(uint32_t ms);
+extern _Atomic uint32_t g_async_svc_ms;
+void async_drop_note(int why);
 void *async_io_worker_func(void *arg);
 config_reload_result_t reload_all_zones(void);
 config_reload_result_t perform_config_reload(void);
@@ -2126,9 +2181,22 @@ extern long g_ipc_reply_budget_us;
 extern ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int);
 extern size_t g_ipc_pack_max;
 extern bool g_reply_admit;
+extern _Atomic uint32_t g_test_now_ms;   /* (admit_now_ms() returns it while it is not 0) */
 uint32_t admit_now_ms(void);
-uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now);
+uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint64_t seqv, uint32_t now);
+bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);
 void reply_seen_publish(int f, int w, uint32_t sent_ms);
+extern _Thread_local bool t_reply_seq_on;
+reply_age_t *reply_age_of(int fd);
+bool reply_seq_later(uint32_t cur, uint32_t s);
+void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms);
+uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
+uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);
+uint64_t reply_seq_seen(int f, int w);   /* (the entry the router published: tests) */
+uint64_t steal_paused_mask(int w, int a, uint32_t *from);   /* (worker w's paused mask and the stale clock of its address a: tests) */
+uint32_t steal_clock_get(int w, int a);   /* (the clock of steal_clock_note(): tests) */
+int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budget);   /* (0.7 #402: the wait of a query that parks now, and its budget: tests) */
+extern void (*g_test_steal_stale_hook)(int self);           /* (worker_udp_steal(): between a thief's stale decision and its read) */
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
 bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);

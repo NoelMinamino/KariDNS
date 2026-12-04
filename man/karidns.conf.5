@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-03" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-04" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -387,10 +387,27 @@ at most 50 ms per batch before it drops (0.7; \fBipc.worker.reply.retried\fR in
 \fBkarictl ipcstats\fR). Because a queue sized in octets can hold seconds of
 replies when the router is short of CPU (a small VM under host CPU steal), a
 worker also measures how long its oldest reply has waited for the router: from
-200 ms on it reads no new query until the router has caught up, and a socket it
-had stopped reading for 500 ms or more is read without an answer when it reads
-again (0.7 reply admission: a query that waits so long would be answered after
-the client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl ipcstats\fR).
+200 ms on it reads no new query until the router has caught up, and it stops at
+any age when the replies that wait, together with the answers it owes for its
+parked UDP queries (database zones out of memory, whose answers join the queue
+when their zones come), would take the router 200 ms or more at the rate it has
+been taking them (each reply carries a number, and the router hands back the
+last one it took; a rate not measured for 2 s is forgotten; the replies the
+number says still wait are counted as waiting even when they carry the same
+clock tick as the last reply taken, which matters on a VM whose clock ticks
+every 10 ms). The replies of program and forward zones (sent by the asynchronous
+threads on the same queue) have an account of their own: a program or forward
+query is dropped without an answer when the program and forward replies already
+waiting in that queue are 200 ms old, so that they cannot hold the other zones'
+answers behind them (see \fBforward\-timeout\fR). A socket it stopped reading is
+read without an answer when it reads again if it was not read empty for 500 ms
+or more (counted from the pause when the socket had been read empty just before
+it; after full batches it may hold queries of any age, so from the last empty
+read, but from at most 200 ms before the pause: a worker that reads at its
+capacity may not read its socket empty for long while the socket holds only a
+moment of queries) (0.7 reply admission: a query that waits so long would be
+answered after the client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl
+ipcstats\fR).
 .TP 8
 \fBtcp\-mss <n>;\fR
 \fIDefault:\fR not set (OS default)
@@ -4137,7 +4154,7 @@ the zones (a query for a zone the store does not know yet is REFUSED). See
 "Warm-up" and "The zone store" below.
 .TP 8
 \fBpark\-max <n>;\fR \fBpark\-timeout <ms>;\fR
-\fIDefault:\fR \fB16384\fR, \fB1500\fR
+\fIDefault:\fR \fB16384\fR, \fB800\fR
 .br
 \fIDescription:\fR D1a, queries for database zones that are not in
 memory. \fBpark\-max\fR (1..65536, read when the server starts): how many such
@@ -4156,34 +4173,51 @@ per query of the zone, whatever the size; a query beyond that is \fBdropped\fR
 (0.7: nothing is answered, \fBstore.park.drop.room\fR counts it; the client
 retries, as for a query that \fBrate\-limit\fR drops), one longer than 4096
 bytes is dropped at once and counted
-(\fBstore.park.drop.failed\fR). \fBpark\-timeout\fR (10..60000 milliseconds):
-how long a parked query waits; when the time is up and the zone is not there the
-query is \fBdropped\fR and counted (0.7: \fBstore.park.drop.timeout\fR; a cold
-query that cannot be served in time is overload, and overload is never answered
-REFUSED or SERVFAIL for a zone that the database may have; on TCP only that
-message is discarded: the connection stays open and the queries behind it, for
-zones in memory, are answered). When the fetch of the zone, or the lookup of a
-name, \fBfailed\fR (the database or the loader), an ordinary query is not
-answered either (0.7 first-fill latency: never SERVFAIL while the data of the
-answer is being loaded, at a first fill or any time later, unless
-\fBnot\-ready\-answer servfail;\fR; \fBstore.park.drop.failed\fR,
-\fBstore.lookup.drop.failed\fR, and one WARNING a minute, see "A database that
-cannot be read" under "The first fill and the queries"); zone transfers (AXFR,
-IXFR) and UPDATE, which are not ordinary queries, get SERVFAIL with Extended DNS
-Error 14, Not Ready (RFC 8914 4.15), signed with the key of a validly signed
-request (RFC 8945 5.3). \fBallow\-query\fR (and \fBallow\-query\-on\fR) is
-evaluated first, with the same chain as for a zone in memory, before a query
-parks or the zone is asked for: a client that may not ask gets REFUSED + EDE 18,
-uses no entry of the park table, makes the server read nothing and learns
-nothing about the zone. A query that cannot park (a worker without a park table)
-is dropped and counted the same way (REFUSED for a client that may not ask). A
-DB zone's own settings cannot contain \fBallow\-query\fR, so for a zone out of
-memory the view's and options' statements decide. With no limit in force
-(\fBmemory\-limit unlimited\fR, or none written without the zone store; 0.7:
-with the store an unset \fBmemory\-limit\fR is the default from the RAM) nothing
-takes a zone out of memory, so no query parks for that and these options change
-nothing (see "Memory limit" below and \fBkaridns\-dbloader(8)\fR, "The fetch
-stream").
+(\fBstore.park.drop.failed\fR). \fBpark\-timeout\fR (10..60000 milliseconds;
+default 800 since 0.7, was 1500): how long a parked query waits, counted from
+when it parked, which is within milliseconds of its arrival unless its socket
+was left unread (below). \fBA parked query is answered within 800 ms of its park
+or not at all\fR, whatever \fBpark\-timeout\fR says (0.7: a larger value acts as
+800, also for the new wait a query gets when the attach of its zone did not work
+and the zone is read from the database instead, and for a query that parks again
+after it was woken; a UDP query read from a socket that the reply admission had
+left unread (its router was behind) may have waited there up to 500 ms, and that
+time, by the socket's stale clock, comes off the 800 ms: with nothing left it is
+dropped and counted as for a time-out; the answer then still passes the queue to
+the router, which the reply admission keeps under 200 ms, counting the parked
+UDP queries as answers the worker owes that queue, so it leaves within the
+client's 1 s. Measured with a loader slower than the queries for cold zones:
+with 1500, 82 % of the parked answers came after 1 s; with 800 none did, and as
+many queries were answered); a value below 800 still shortens the wait; the read
+from the database that the query asked for may wait for a place of
+\fBfetch\-concurrency\fR or \fBfetch\-rate\fR up to the whole
+\fBpark\-timeout\fR, so the zone it brings answers the client's next try. When
+the time is up and the zone is not there the query is \fBdropped\fR and counted
+(0.7: \fBstore.park.drop.timeout\fR; a cold query that cannot be served in time
+is overload, and overload is never answered REFUSED or SERVFAIL for a zone that
+the database may have; on TCP only that message is discarded: the connection
+stays open and the queries behind it, for zones in memory, are answered). When
+the fetch of the zone, or the lookup of a name, \fBfailed\fR (the database or
+the loader), an ordinary query is not answered either (0.7 first-fill latency:
+never SERVFAIL while the data of the answer is being loaded, at a first fill or
+any time later, unless \fBnot\-ready\-answer servfail;\fR;
+\fBstore.park.drop.failed\fR, \fBstore.lookup.drop.failed\fR, and one WARNING a
+minute, see "A database that cannot be read" under "The first fill and the
+queries"); zone transfers (AXFR, IXFR) and UPDATE, which are not ordinary
+queries, get SERVFAIL with Extended DNS Error 14, Not Ready (RFC 8914 4.15),
+signed with the key of a validly signed request (RFC 8945
+5.3). \fBallow\-query\fR (and \fBallow\-query\-on\fR) is evaluated first, with
+the same chain as for a zone in memory, before a query parks or the zone is
+asked for: a client that may not ask gets REFUSED + EDE 18, uses no entry of the
+park table, makes the server read nothing and learns nothing about the zone. A
+query that cannot park (a worker without a park table) is dropped and counted
+the same way (REFUSED for a client that may not ask). A DB zone's own settings
+cannot contain \fBallow\-query\fR, so for a zone out of memory the view's and
+options' statements decide. With no limit in force (\fBmemory\-limit
+unlimited\fR, or none written without the zone store; 0.7: with the store an
+unset \fBmemory\-limit\fR is the default from the RAM) nothing takes a zone out
+of memory, so no query parks for that and these options change nothing (see
+"Memory limit" below and \fBkaridns\-dbloader(8)\fR, "The fetch stream").
 .PP
 | \fBserver\-id "<id>";\fR | the host name | postgresql (milestone B11): the
 name under which this server writes its row of \fBkaridns_server_status\fR
@@ -7645,16 +7679,31 @@ address with its own port keeps it.
 \fBforward\-timeout <ms>;\fR
 \fIApplies to:\fR forward
 .br
-\fIDescription:\fR Total time budget in milliseconds (default 2000), 1 to 30000
-(0.7; 0 and larger values are configuration errors), shared by the forwarders:
-each one gets the remaining time divided by the number of forwarders not tried
-yet.
+\fIDescription:\fR Total time budget in milliseconds (default 3000 since 0.7,
+was 2000), 1 to 30000 (0.7; 0 and larger values are configuration errors),
+shared by the forwarders: each one gets the remaining time divided by the number
+of forwarders not tried yet. 0.7: the budget counts from when the worker read
+the query, so the time it waited inside the server (the queue of the
+asynchronous threads that ask the forwarders and run the plugins of program
+zones, shared by all forward and program zones) comes off what the forwarders
+get. A query is dropped without an answer (as an overloaded server drops it; the
+client asks again) when it cannot be answered within the budget: when the queue
+predicts a wait that leaves less than 100 ms of it, or less than 100 ms is left
+when a thread takes it (\fBipc.worker.async.dropped_late\fR in \fBkarictl
+ipcstats\fR), and when the replies of program and forward zones already waiting
+for the router are 200 ms old, so that they cannot hold the answers of the other
+zones behind them (\fBipc.worker.async.dropped_behind\fR); a WARNING is logged
+at most once a second while such drops go on. When the forwarders do not answer
+within the rest of the budget the answer is SERVFAIL, as before.
 .TP 8
 \fBprogram "<path>";\fR, \fBprogram\-args { "<arg>"; ... };\fR, \fBprogram\-user "<user>";\fR, \fBprogram\-timeout <ms>;\fR, \fBprogram\-max\-failures <n>;\fR, \fBprogram\-reload\-line yes|no;\fR
 \fIApplies to:\fR program
 .br
 \fIDescription:\fR See PROGRAM ZONE PLUGINS. \fBprogram\-timeout\fR is 1 to
-30000 ms (0.7; 0 and larger values are configuration errors).
+30000 ms (0.7; 0 and larger values are configuration errors; default 3000 since
+0.7, was 2000), counted and enforced as \fBforward\-timeout\fR: from when the
+worker read the query, the time in the server's queue included, with the same
+drops.
 .SH TRANSPORT TUNING (TCP MSS / WINDOW, UDP PAYLOAD SIZE)
 These directives correspond to \fBdag\fR's \fB+tcp\-mss\fR, \fB+tcp\-window\fR
 and \fB+bufsize\fR. Each has a server-wide form in \fBoptions {}\fR and a

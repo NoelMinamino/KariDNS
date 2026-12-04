@@ -107,7 +107,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_tcp_server.pl" "$PORT" &
 SRV_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 echo "=== 1. Testing First Query Timeout on Partial TCP Read ==="
 echo -n "Test: Query 1 handles partial receive and times out ... "

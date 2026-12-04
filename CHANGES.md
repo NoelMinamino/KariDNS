@@ -330,6 +330,59 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A worker paused by the reply admission is no longer left alone with its socket, and the admission also bounds how much waits for the router** (#402, re-audit R-I6 and R-I7; `udp-receive backend`):
+  - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
+    its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all. A pause now marks the
+    socket busy and paused until the worker reads it again. A paused socket is read only by workers whose replies go to another router (one of the
+    same router would only add to the router that is behind), only while their own replies would wait at most 50 ms with one more batch, and what
+    waited in it 500 ms or more is read without an answer, as its own worker would (`worker.admit.dropped_stale`), by one of them only and never
+    after its worker started reading it again; their empty reads count for the paused worker, so its queries are not dropped as stale when it
+    opens again.
+  - The admission looked only at the age of the oldest reply that waits for the router, so a worker with a backlog to read could put seconds of its
+    router's work into its queue within one 200 ms window, and those answers left after the client's 1 s. Each reply now carries a number, the
+    router hands back the last one it took, and the worker also stops reading when what waits would take the router 200 ms or more at the rate it
+    has been taking them, whatever the age of the oldest (a rate not measured for 2 s is forgotten, so a low rate of an earlier load does not stop
+    it after the load changed).
+  - On a VM whose clock ticks every 10 ms (kern.hz=100) a burst of replies carries one time stamp, and the router's "taken up to this time" made the
+    whole burst look taken after its first reply: the worker read on while ~930 of 1000 replies waited and answered late (flake 124 of
+    run_reply_admission_test.sh: 10-1409 late answers in 3 of 10 runs). Replies the router's number says still wait now count as waiting, and the
+    depth rule applies at any age (it was judged only from 20 ms on, which a 10 ms tick kept a waiting burst below): 0 late in 10 of 10 runs.
+  - **A parked query for a database zone is answered within 800 ms of its park or not at all** (any load phase: answer within 1 s or stay silent).
+    `park-timeout` defaults to 800 (was 1500) and a larger value acts as 800 for the query (the database read it asked for may still wait up to
+    `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not
+    work (that wait restarted the park-timeout) and for a query parked again after a wake-up. With a loader slower than the demand, 82 % of the
+    parked answers came after 1 s with 1500; with 800 none, and as many were answered.
+    With every router behind, a cold burst still had answers after 1 s (up to 1.3 s in 2 of 10 runs): a worker read on while its queue to the
+    router was short, because the queries it read parked and left nothing in it, and when their zones came tens of ms later the answers joined the
+    queue together (up to 640 frames, 1.14 s of the router's work); and a query read after an admission pause had already waited up to 490 ms in
+    the socket before its 800 ms began. The admission now counts the parked UDP queries as answers the worker owes that queue (it stops reading
+    when what waits and what is owed would take the router 200 ms), and a query read from a socket the admission had left unread, by its own
+    worker or by another that reads it, parks only for what is left of the 800 ms after the time it may have waited there (by the socket's stale
+    clock; nothing left: dropped and counted as `store.park.drop.timeout`). Measured: 0 late in 3 of 3 runs (max 566 ms, 8.5 k of 12 k answered
+    against 8.6-8.8 k with 0-254 late before).
+  - **Behaviour change: `forward-timeout` and `program-timeout` default to 3000 ms (was 2000) and count from when the worker read the query**: the time
+    it waited in the queue of the asynchronous threads comes off what the forwarders or the plugin get. With the routers behind, 36-44 % of the
+    forward answers left 1-3.5 s late while the admission never closed (it counted only the workers' own replies). A program or forward query is
+    now dropped without an answer when it cannot be answered within its budget (the queue predicts too long a wait, or less than 100 ms is left
+    when a thread takes it: `ipc.worker.async.dropped_late`) and when the program and forward replies already waiting for the router are 200 ms
+    old (they have their own account in that shared queue, so they cannot hold the other zones' answers behind them:
+    `ipc.worker.async.dropped_behind`); a WARNING is logged at most once a second while drops go on. A time-out at the forwarders or the plugin is
+    still answered SERVFAIL.
+  - A router read one worker's queue of replies until it was empty, so a worker that kept it fed held the router while the replies of its other
+    workers aged; it now reads at most 4 batches from one queue (or one of its sockets) and serves the others before it comes back.
+  - A pause that begins right after the socket was read empty counts the age of what waits from its start; it counted from the last empty read, so
+    the first pause after more than 500 ms of idle dropped every query that came in as stale when the worker read again, fresh ones too. After full
+    batches the socket may hold queries of any age (a receive time per query would be exact but cost 4 to 10 % more worker CPU per query), so the
+    count starts at the last empty read, but at most 200 ms before the pause: a worker reading at its capacity may not read its socket empty for
+    seconds while it holds a moment of queries, and its first pause would have dropped those.
+  - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
+    an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
+    now keeps the latest time, however far behind it is (only an entry idle for 24.8 days or more, which looks later than any new time, takes any).
+  - A worker whose own replies wait for its router, or that finds only paused sockets it may not read, looks at the others' sockets every 1 ms
+    instead of every 100 µs, and a worker that ends clears its marks.
+  - With several listen addresses marked busy (IPv4 and IPv6), the thieves read the address that they read longest ago (one never read first)
+    instead of always the lowest, so neither an empty address nor a flooded one holds them while the other one is left unread until its queries are
+    stale.
 - **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal
   digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
   NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without

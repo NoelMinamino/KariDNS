@@ -51,7 +51,9 @@ typedef struct {
   uint16_t addr_len;
   uint16_t payload_len;
   bool has_source_addr;
-  uint8_t reserved[3];
+  uint8_t seq[3];       /* worker -> router (0.7, depth-bounded reply admission): the 24-bit number of the reply frame in its worker thread's queue, little
+                         * endian (0: none: a frame of another thread, or the admission off; dns_server_core.c reply_seq_publish()).  Handed back like
+                         * sent_ms, never acted on by the router.  0 router -> worker */
   uint32_t sent_ms;     /* worker -> router (0.7, reply admission): when the worker sent the frame, CLOCK_MONOTONIC_FAST in ms (0: none; dns_server_core.c
                          * reply_admit()).  The router only hands the value back to the Backend; it does not act on it.  Unused router -> worker */
   alignas(8) ipc_sockaddr_t client_addr;
@@ -62,6 +64,17 @@ typedef struct {
 _Static_assert(sizeof(ipc_sockaddr_t) == 32, "ipc_sockaddr_t: 28 octets of sockaddr_in6, 8-aligned");
 _Static_assert(sizeof(udp_ipc_t) == 80, "udp_ipc_t: 16 octets of header and two ipc_sockaddr_t");
 _Static_assert(offsetof(udp_ipc_t, sent_ms) == 12, "sent_ms: in the octets that were reserved, the layout of the rest unchanged");
+_Static_assert(offsetof(udp_ipc_t, seq) == 9 && sizeof(((udp_ipc_t *)0)->seq) == 3, "seq: the three octets that were reserved");
+
+/* the frame's 24-bit sequence number (seq, little endian) */
+static inline uint32_t udp_ipc_seq_get(const udp_ipc_t *m) {
+  return (uint32_t)m->seq[0] | ((uint32_t)m->seq[1] << 8) | ((uint32_t)m->seq[2] << 16);
+}
+static inline void udp_ipc_seq_put(udp_ipc_t *m, uint32_t s) {
+  m->seq[0] = (uint8_t)s;
+  m->seq[1] = (uint8_t)(s >> 8);
+  m->seq[2] = (uint8_t)(s >> 16);
+}
 
 /* sock_fd_idx values that are no socket: -2 on the notify pair is the Backend's stop command; UDP_IPC_LOGSTATE on a worker's pair (the Backend
  * to a router) carries a KLS1 record as the payload: the debug level and the logging runtime (dns_log_state.h, 0.7 M2) */

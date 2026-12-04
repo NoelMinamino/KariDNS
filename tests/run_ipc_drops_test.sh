@@ -158,7 +158,7 @@ fi
 OUT=$(perl "$CLIENT" "$PORT" 1 1 1 5)
 [ "$(kv "$OUT" answered)" = 1 ] && ok "the server answers a query (the load generator works)" || bad "no answer to the first query" "$OUT"
 ctl ipcstats > "$T/ipc0.txt" 2>&1
-want="router.worker.spilled router.worker.dropped_full router.worker.dropped_error router.rx.truncated router.rx.short router.reply.short router.reply.bad_length router.reply.bad_socket router.client.dropped_full router.client.dropped_error worker.rx.short worker.rx.bad_length worker.reply.dropped_full worker.reply.dropped_error worker.async.dropped_full worker.udp.truncated worker.udp.short router.reply.cut router.client.retried worker.reply.retried worker.admit.paused worker.admit.paused_ms worker.admit.dropped_stale dropped.total"
+want="router.worker.spilled router.worker.dropped_full router.worker.dropped_error router.rx.truncated router.rx.short router.reply.short router.reply.bad_length router.reply.bad_socket router.client.dropped_full router.client.dropped_error worker.rx.short worker.rx.bad_length worker.reply.dropped_full worker.reply.dropped_error worker.async.dropped_full worker.udp.truncated worker.udp.short router.reply.cut router.client.retried worker.reply.retried worker.admit.paused worker.admit.paused_ms worker.admit.dropped_stale worker.async.dropped_late worker.async.dropped_behind dropped.total"
 missing=""
 for k in $want; do grep -q "^ipc\\.$k=[0-9]*\$" "$T/ipc0.txt" || missing="$missing $k"; done
 [ -z "$missing" ] && ok "karictl ipcstats lists all 24 counters" || bad "karictl ipcstats lacks:$missing" "$(cat "$T/ipc0.txt")"

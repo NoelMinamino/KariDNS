@@ -718,7 +718,7 @@ static program_plugin_t *obj_new(const zone_config_t *z, const char *view, uint3
   p->pid = -1;
   p->proc_fd = p->stdin_fd = p->stdout_fd = -1;
   pthread_mutex_init(&p->lock, NULL);
-  p->timeout_ms = x->program_timeout_ms > 0 ? x->program_timeout_ms : 2000;
+  p->timeout_ms = x->program_timeout_ms > 0 ? x->program_timeout_ms : KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS;
   p->max_failures = x->program_max_failures > 0 ? x->program_max_failures : 5;
   p->disable_auto_tc_flag = x->disable_auto_tc_flag;
   p->reload_line = x->program_reload_line;

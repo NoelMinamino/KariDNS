@@ -228,7 +228,8 @@ static park_entry_t *park_take(park_table_t *t, int64_t now_ms, uint32_t timeout
   e->vlen = (uint8_t)vl;
   e->gen = gen;
   e->blk = ((uint32_t)cls << 31) | bi;
-  e->deadline_ms = now_ms + (int64_t)timeout_ms;
+  e->limit_ms = now_ms + PARK_ANSWER_BUDGET_MS;           /* (0.7 #402: answered within 1 s or not at all, dns_park.h) */
+  e->deadline_ms = now_ms + (int64_t)(timeout_ms < PARK_ANSWER_BUDGET_MS ? timeout_ms : PARK_ANSWER_BUDGET_MS);
   e->key = name_key(view, zone);
   e->pl = t->blk[cls] + (size_t)bi * t->bsize[cls];
   memcpy(e->pl, zone, zl + 1);
@@ -251,6 +252,7 @@ int32_t park_udp(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const cha
   int32_t idx;
   park_entry_t *e = park_take(t, now_ms, timeout_ms, view, zone, PARK_UDP, len, &idx);
   if (!e) return -1;
+  t->nudp++;
   e->udp_len = (uint16_t)len;
   e->fd = fd;
   uint8_t *ip = (uint8_t *)(uintptr_t)park_entry_ipc(e);
@@ -368,9 +370,10 @@ uint32_t park_retry_key(park_table_t *t, uint64_t key, int64_t new_deadline_ms) 
   for (uint32_t r = t->bucket[key & t->bmask]; r; r = ENT(t, r)->hnext) {
     park_entry_t *e = ENT(t, r);
     if (e->key != key) continue;
-    if (new_deadline_ms > e->deadline_ms) {
+    const int64_t d = new_deadline_ms < e->limit_ms ? new_deadline_ms : e->limit_ms;   /* (0.7 #402: never past the entry's answer budget) */
+    if (d > e->deadline_ms) {
       wheel_remove(t, e);
-      e->deadline_ms = new_deadline_ms;
+      e->deadline_ms = d;
       wheel_add(t, e);
     }
     e->attach = 0;                                       /* (it waits for a fetch now: its time is not an attach's) */
@@ -378,6 +381,18 @@ uint32_t park_retry_key(park_table_t *t, uint64_t key, int64_t new_deadline_ms) 
     n++;
   }
   return n;
+}
+
+void park_limit(park_table_t *t, int32_t idx, int64_t limit_ms) {
+  if (!t->e || idx < 0 || (uint32_t)idx >= t->cap) return;
+  park_entry_t *e = &t->e[idx];
+  if (e->state != PARK_WAIT || limit_ms >= e->limit_ms) return;
+  e->limit_ms = limit_ms;
+  if (e->deadline_ms > limit_ms) {
+    wheel_remove(t, e);
+    e->deadline_ms = limit_ms;
+    wheel_add(t, e);
+  }
 }
 
 uint32_t park_retry(park_table_t *t, const char *view, const char *zone, int64_t new_deadline_ms) {
@@ -532,6 +547,7 @@ void park_release(park_table_t *t, park_entry_t *e) {
     done_remove(t, e);
     t->nready--;
   }
+  if (e->kind == PARK_UDP && t->nudp > 0) t->nudp--;
   const uint32_t cls = e->blk >> 31, bi = e->blk & 0x7FFFFFFFu;
   t->bfree[cls][t->bnfree[cls]++] = bi;
   e->state = PARK_FREE;

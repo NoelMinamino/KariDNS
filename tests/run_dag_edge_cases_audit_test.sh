@@ -244,7 +244,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_audit_server.pl" "$PORT" "$TMP_DIR/queries.log" &
 MOCK_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 TSIG_KEY="hmac-sha256:test-key:C+Cxy/p+lR2oHn+o8K2ZlJ2C/lH1X4Q+N/k/mN9mN2Y="
 

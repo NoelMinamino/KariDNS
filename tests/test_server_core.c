@@ -32,6 +32,7 @@
 #endif
 
 #include "dns_server_internal.h"
+#include "dns_park.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_wire.h"
 #include "dns_zone_parser.h"
@@ -2820,6 +2821,7 @@ static void test_ipc_reply_flush(void) {
  * are in fq_order (their sock_fd_idx), fq_calls counts the calls. */
 static int fq_take, fq_refuse, fq_errno, fq_calls, fq_emsg, fq_n;
 static int fq_order[64];
+static uint32_t fq_seq[64];                /* (the frames' numbers, udp_ipc_t.seq: the depth-bounded admission) */
 static ssize_t fq_sendmsg(int fd, const struct msghdr *m, int flags) {
     (void)fd; (void)flags;
     fq_calls++;
@@ -2834,7 +2836,10 @@ static ssize_t fq_sendmsg(int fd, const struct msghdr *m, int flags) {
     for (int i = 0; i < (int)m->msg_iovlen; i++) {
         udp_ipc_t h;
         memcpy(&h, m->msg_iov[i].iov_base, sizeof(h));
-        if (fq_n < 64) fq_order[fq_n++] = h.sock_fd_idx;
+        if (fq_n < 64) {
+            fq_seq[fq_n] = udp_ipc_seq_get(&h);
+            fq_order[fq_n++] = h.sock_fd_idx;
+        }
         len += m->msg_iov[i].iov_len;
     }
     return (ssize_t)len;
@@ -2944,19 +2949,27 @@ static void test_reply_admission(void) {
     /* the age, with times given */
     reply_age_t a;
     memset(&a, 0, sizeof(a));
-    assert(reply_age_ms(&a, 0, 5000) == 0);                                  /* (nothing sent) */
+    assert(reply_age_ms(&a, 0, 0, 5000) == 0);                                  /* (nothing sent) */
     a.first_ms = a.last_ms = 1000;
-    assert(reply_age_ms(&a, 0, 1100) == 100 && reply_age_ms(&a, 0, 1300) == 300);   /* (no frame taken yet: from the first send) */
-    assert(reply_age_ms(&a, 999, 1300) == 300);                              /* (an older frame taken) */
-    assert(reply_age_ms(&a, 1000, 9000) == 0 && a.first_ms == 0);           /* (everything taken: 0 however late, and the first send forgotten) */
+    assert(reply_age_ms(&a, 0, 0, 1100) == 100 && reply_age_ms(&a, 0, 0, 1300) == 300);   /* (no frame taken yet: from the first send) */
+    assert(reply_age_ms(&a, 999, 0, 1300) == 300);                              /* (an older frame taken) */
+    assert(reply_age_ms(&a, 1000, 0, 9000) == 0 && a.first_ms == 0);           /* (everything taken: 0 however late, and the first send forgotten) */
     a.first_ms = 5000; a.last_ms = 5100;                                     /* (sends at 5000 .. 5100 after an idle time) */
-    assert(reply_age_ms(&a, 1000, 5150) == 150);                            /* (the old frame taken: the age is from 5000, not from 1000) */
-    assert(reply_age_ms(&a, 5050, 5300) == 250);                            /* (taken up to 5050: from there) */
-    assert(reply_age_ms(&a, 5100, 5300) == 0);
+    assert(reply_age_ms(&a, 1000, 0, 5150) == 150);                            /* (the old frame taken: the age is from 5000, not from 1000) */
+    assert(reply_age_ms(&a, 5050, 0, 5300) == 250);                            /* (taken up to 5050: from there) */
+    assert(reply_age_ms(&a, 5100, 0, 5300) == 0);
     a.first_ms = a.last_ms = 0xFFFFFF00u;                                    /* (the ms counter wraps) */
-    assert(reply_age_ms(&a, 0, 0x40u) == 0x140u && reply_age_ms(&a, 0xFFFFFF00u, 0x40u) == 0);
+    assert(reply_age_ms(&a, 0, 0, 0x40u) == 0x140u && reply_age_ms(&a, 0xFFFFFF00u, 0, 0x40u) == 0);
     a.first_ms = 0; a.last_ms = 7000;                                        /* (no first send known: from the last) */
-    assert(reply_age_ms(&a, 6000, 7100) == 100);
+    assert(reply_age_ms(&a, 6000, 0, 7100) == 100);
+    /* flake 124: the stamp is the clock's tick, so a burst of 1000 frames shares the stamp 8000 and the router took 70 of them (seen = the last
+     * send): the router's number says 930 still wait, and its entry carries the same stamp, so the age is from 8000, not 0 (b21495d: 0); all taken
+     * by the number: 0, and the first send forgotten; a number entry with an older stamp (the frame at 8000 seen was another sender's): as before */
+    a.first_ms = 0; a.last_ms = 8000; a.seq = 1000; a.sent = 1000;
+    assert(reply_age_ms(&a, 8000, ((uint64_t)8000 << 32) | 70, 8250) == 250 && reply_age_ms(&a, 8010, ((uint64_t)8000 << 32) | 70, 8250) == 250);
+    assert(reply_age_ms(&a, 8000, ((uint64_t)7990 << 32) | 70, 8250) == 0);
+    assert(reply_age_ms(&a, 8000, ((uint64_t)8000 << 32) | 1000, 8250) == 0 && a.first_ms == 0);
+    memset(&a, 0, sizeof(a));
 
     /* the decision on a real pair: worker 3, router 1 */
     int sv[2];
@@ -2985,6 +2998,7 @@ static void test_reply_admission(void) {
     const uint32_t t0 = admit_now_ms();
     b->tx_iov[0].iov_len = ipcf_put(b->tx_buffers[0], 0, 0, 20);
     assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    const uint32_t t1 = admit_now_ms();
     assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p0);
     /* the router does not take it for 250 ms: closed, one pause counted (and only one while it stays closed) */
     usleep(250000);
@@ -2994,13 +3008,37 @@ static void test_reply_admission(void) {
     /* the router takes it and hands its time back (what the router reads from the frame): open, the time of the pause counted */
     assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
     const uint32_t sent = ((const udp_ipc_t *)rb)->sent_ms;
-    assert(sent != 0 && (int32_t)(sent - t0) >= 0 && (int32_t)(sent - t0) < 100);
+    assert(sent != 0 && (int32_t)(sent - t0) >= 0 && (int32_t)(t1 - sent) >= 0);   /* (the time it was sent: between the clock read before and after) */
     reply_seen_publish(1, 3, sent);
     reply_seen_publish(-1, 3, sent); reply_seen_publish(1, KARIDNS_WORKER_THREADS_MAX, sent);   /* (out of range: ignored) */
     assert(reply_admit(&pass, sv[0], 1));
     assert(ipcd_total(IPCD_WADMIT_PAUSED_MS) >= pm0 + 80 && ipcd_total(IPCD_WADMIT_PAUSED_MS) < pm0 + 5000);
     /* another router's entry is not this queue's */
     assert(reply_admit(&pass, sv[0], -1) && reply_admit(&pass, -1, 1));
+
+    /* two senders on one queue (the worker and an asynchronous thread on its pair, re-audit R-I7): the thread's older frame taken after the
+     * worker's newer one does not move the entry back, so the worker does not take its own replies for waiting (it stays open, not paused) */
+    const uint64_t p1 = ipcd_total(IPCD_WADMIT_PAUSED);
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    const uint32_t newer = ((const udp_ipc_t *)rb)->sent_ms;
+    reply_seen_publish(1, 3, newer);
+    reply_seen_publish(1, 3, newer - 40);                                    /* (the thread's frame, stamped 40 ms earlier, taken last) */
+    usleep(250000);
+    assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1);
+    /* however far back the stamp (a sender stalled for long): a live entry never goes back, so the worker is not left paused */
+    reply_seen_publish(1, 3, newer - 20000);
+    assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p1);
+    /* the rule itself (reply_stamp_later(cur, sent, now)): later always, ms times modulo 2^32; earlier never while the entry is live by the router's
+     * clock, however old (a router more than 10 s behind takes frames stamped long ago: their order still holds); an entry more than 10 s ahead of
+     * the router's clock (idle for 24.8 days or more: it looks "later" than every new stamp) takes any stamp; now 0 (the frames of one batch): never
+     * back; a stamp 0 (no time: admission off) never */
+    assert(reply_stamp_later(0, 5, 0) && reply_stamp_later(100, 101, 0) && !reply_stamp_later(100, 100, 0) && !reply_stamp_later(100, 99, 0));
+    assert(reply_stamp_later(0xFFFFFFF0u, 0x10u, 0) && !reply_stamp_later(0x10u, 0xFFFFFFF0u, 0));
+    assert(!reply_stamp_later(5000, 4000, 5100) && !reply_stamp_later(5000, 4000, 15000) && !reply_stamp_later(5000, 4000, 4995));
+    assert(!reply_stamp_later(5000, 4000, 15001) && !reply_stamp_later(100, 95, 10200) && !reply_stamp_later(5000, 4000, 5000u + 0x7FFF0000u));
+    assert(reply_stamp_later(5000, 4000, 5000u + 0x80000000u) && reply_stamp_later(5000, 4000, 5000u - 10001u) && !reply_stamp_later(5000, 4000, 5000u - 10000u));
+    assert(!reply_stamp_later(5000, 0, 99999) && !reply_stamp_later(0, 0, 0));
 
     /* a source left unread: waiting while closed, read again when open, its queries read empty without an answer only when paused and not read empty for 500 ms */
     int in[2];
@@ -3027,6 +3065,63 @@ static void test_reply_admission(void) {
     s.drained_ms = pass.adm_now - 300;
     assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);
     assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
+    /* the stale clock of a pause that begins (the admission's clock is the test's from here, g_test_now_ms: no check depends on how long a step
+     * took).  After a full batch (taken, not read empty since) the source may hold a backlog of unknown age: the clock is the later of its last
+     * empty read and REPLY_ADMIT_MS (200 ms) before the pause, so a last empty read 1 s back does not make the first resume drop what came in a
+     * moment ago (review of #402): kept on a resume 10 ms later; the clock holds through a second pause, and what waits is dropped once it is
+     * QUERY_ADMIT_MS old.  A last empty read less than 200 ms before the pause stays the clock.  After a short read (or none) the pause counts
+     * from its start */
+    const uint32_t T = admit_now_ms();
+    atomic_store(&g_test_now_ms, T);
+    admit_src_t c;
+    memset(&c, 0, sizeof(c));
+    c.drained_ms = T - 1000;                                                  /* (read empty 1 s ago) */
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && c.taken && c.drained_ms == T - 1000);   /* (open: a batch taken; it came back full) */
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);                       /* (a reply the router does not take) */
+    atomic_store(&g_test_now_ms, T + 250);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && pass.adm_now == T + 250 && c.drained_ms == T + 50 && pass.adm_nwait == 1);
+    for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0 && ((const udp_ipc_t *)rb)->sent_ms == T);
+    reply_seen_publish(1, 3, T);
+    atomic_store(&g_test_now_ms, T + 260);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && pass.adm_nwait == 0 && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);   /* (210 ms: kept) */
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);                       /* (it reads a full batch and answers; the router falls behind again) */
+    atomic_store(&g_test_now_ms, T + 549);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == T + 50);   /* (a second pause: the clock holds) */
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, T + 260);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);   /* (499 ms: kept) */
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    atomic_store(&g_test_now_ms, T + 800);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.drained_ms == T + 50);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, T + 549);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && c.drained_ms == T + 800 && pass.adm_nwait == 0);   /* (750 ms: dropped) */
+    assert(ipcd_total(IPCD_WADMIT_STALE) == st0 + 5 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) < 0);
+    /* a last empty read 50 ms before the pause (the frame that keeps the router behind was sent before it): that read is the clock */
+    memset(&c, 0, sizeof(c));
+    atomic_store(&g_test_now_ms, T + 1000);
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    c.drained_ms = T + 1150;
+    c.taken = true;
+    atomic_store(&g_test_now_ms, T + 1200);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == T + 1150);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, T + 1000);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && pass.adm_nwait == 0);
+    /* after a short read (nothing taken since), 400 ms back: from the pause */
+    memset(&c, 0, sizeof(c));
+    c.drained_ms = T + 1100;
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    atomic_store(&g_test_now_ms, T + 1500);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == T + 1500);   /* (from now) */
+    for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, T + 1200);
+    atomic_store(&g_test_now_ms, T + 1999);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 5);   /* (paused 499 ms: kept) */
+    assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
+    atomic_store(&g_test_now_ms, 0);
     /* the counters in ipcstats: the pauses are not losses, the stale queries are */
     char out[8192];
     const size_t ol = ipcd_format(out, sizeof(out));
@@ -3037,6 +3132,338 @@ static void test_reply_admission(void) {
     close(in[0]); close(in[1]); close(sv[0]); close(sv[1]);
     free(b);
     printf("  -> reply admission passed.\n");
+}
+
+/* 0.7 depth-bounded reply admission: the numbers a worker thread's frames carry (ipc_reply_flush()), what the router hands back (reply_seq_publish():
+ * never back, modulo 2^24), the depth the worker derives from it (reply_seq_depth(): the router's number is hostile input), the rate it measures
+ * (reply_depth_wait()), and reply_admit() closing on the predicted wait before the age reaches REPLY_ADMIT_MS */
+static void test_reply_depth(void) {
+    printf("[TEST] Server Core: depth-bounded reply admission: frame numbers, the depth and rate of the queue, the predicted wait...\n");
+    /* the order modulo 2^24 */
+    assert(reply_seq_later(5, 6) && !reply_seq_later(6, 5) && !reply_seq_later(7, 7));
+    assert(reply_seq_later(0xFFFFFFu, 1) && !reply_seq_later(1, 0xFFFFFFu) && reply_seq_later(0, 0x7FFFFFu) && !reply_seq_later(0, 0x800000u));
+
+    /* the router's publication (router 2, worker 5): never back; 0, a number of more than 24 bits and entries out of range ignored; a later time (a
+     * new life of the sender, numbering from 1) replaces; across the wrap a later number replaces */
+    reply_seq_publish(2, 5, 100, 5000);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)5000 << 32 | 100));
+    reply_seq_publish(2, 5, 90, 5000);
+    reply_seq_publish(2, 5, 0, 6000);
+    reply_seq_publish(2, 5, 0x1000064u, 6000);
+    reply_seq_publish(-1, 5, 200, 6000); reply_seq_publish(KARIDNS_ROUTER_THREADS_MAX, 5, 200, 6000); reply_seq_publish(2, KARIDNS_WORKER_THREADS_MAX, 200, 6000);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)5000 << 32 | 100));
+    reply_seq_publish(2, 5, 3, 6000);
+    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
+    reply_seq_publish(2, 5, 2, 6000);
+    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
+    reply_seq_publish(2, 5, 0xFFFFFEu, 7000);
+    reply_seq_publish(2, 5, 2, 7000);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)7000 << 32 | 2));
+    /* an entry more than 10 s ahead of the router's clock (idle 24.8 days: it looks later than every new time) takes any number */
+    const uint32_t now0 = admit_now_ms();
+    reply_seq_publish(2, 6, 50, now0 + 20000);
+    reply_seq_publish(2, 6, 10, now0);
+    assert(reply_seq_seen(2, 6) == ((uint64_t)now0 << 32 | 10));
+
+    /* the depth: what was sent after the router's number; one "ahead" of the last sent is no frame of this thread (0); never more than were sent */
+    reply_age_t a;
+    memset(&a, 0, sizeof(a));
+    a.seq = 10; a.sent = 10;
+    assert(reply_seq_depth(&a, 0) == 10 && reply_seq_depth(&a, 4) == 6 && reply_seq_depth(&a, 10) == 0);
+    assert(reply_seq_depth(&a, 11) == 0 && reply_seq_depth(&a, 500) == 0 && reply_seq_depth(&a, 0xFFFFFFu) == 10);
+    a.seq = 3; a.sent = 1000;
+    assert(reply_seq_depth(&a, 0xFFFFFEu) == 5);                               /* (across the wrap) */
+    a.sent = 2;
+    assert(reply_seq_depth(&a, 0xFFFFFEu) == 2);
+    memset(&a, 0, sizeof(a));
+    assert(reply_seq_depth(&a, 7) == 0 && reply_depth_wait(&a, 3, 7, 1000) == 0);   /* (nothing sent: nothing waits, not a worker thread's queue) */
+
+    /* the numbering: a worker thread numbers its frames 1, 2, 3, then 4; a full queue's tail never went and its numbers are used again; any other
+     * thread, and the admission off, write 0 */
+    udp_batch_ctx_t *b = malloc(sizeof(*b));
+    assert(b);
+    for (int i = 0; i < 3; i++) {
+        b->tx_iov[i].iov_base = b->tx_buffers[i];
+        b->tx_iov[i].iov_len = ipcf_put(b->tx_buffers[i], 0, i, 20);
+    }
+    const bool on0 = g_reply_admit;
+    const size_t saved_max = g_ipc_pack_max;
+    const long budget0 = g_ipc_reply_budget_us;
+    ssize_t (*saved)(int, const struct msghdr *, int) = g_ipc_sendmsg_fn;
+    g_ipc_sendmsg_fn = fq_sendmsg;
+    g_ipc_pack_max = UDP_IPC_PACK_DEFAULT;
+    fq_emsg = 0;
+    g_reply_admit = true;
+    t_reply_seq_on = true;
+    const int qfd = 77;                                                        /* (fq_sendmsg() does not use it: a slot of its own) */
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 3) == 0 && fq_n == 3 && fq_seq[0] == 1 && fq_seq[1] == 2 && fq_seq[2] == 3);
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_n == 1 && fq_seq[0] == 4);
+    g_ipc_reply_budget_us = 0;
+    fq_set(0, -1, ENOBUFS);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 2) == 2);                           /* (refused: dropped, counted) */
+    reply_age_t *qa = reply_age_of(qfd);
+    assert(qa && qa->seq == 4 && qa->sent == 4);
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 2) == 0 && fq_n == 2 && fq_seq[0] == 5 && fq_seq[1] == 6 && qa->seq == 6 && qa->sent == 6);
+    t_reply_seq_on = false;
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_seq[0] == 0 && qa->seq == 6);
+    t_reply_seq_on = true;
+    g_reply_admit = false;
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_seq[0] == 0 && qa->seq == 6);
+    g_reply_admit = true;
+    memset(qa, 0, sizeof(*qa));
+    g_ipc_sendmsg_fn = saved;
+    g_ipc_pack_max = saved_max;
+    g_ipc_reply_budget_us = budget0;
+
+    /* the rate (router 3, worker 7): 30 sent, the router took up to 10; the window starts at the first check with frames waiting, a sample after 50 ms
+     * of checks no more than 10 ms apart: nothing taken = the floor of 100 frames/s; then 10 taken in 50 ms = 200/s, averaged 3/4 old + 1/4 new:
+     * 125/s, so the 10 still waiting take 80 ms */
+    memset(&a, 0, sizeof(a));
+    a.seq = 30; a.sent = 30;
+    assert(reply_depth_wait(&a, 3, 7, 1000) == 0 && !a.win);                  /* (the router took nothing yet: no window, no rate) */
+    reply_seq_publish(3, 7, 10, 1000);
+    assert(reply_depth_wait(&a, 3, 7, 1000) == 0 && a.win && a.win_seen == 10);
+    for (uint32_t t = 1010; t < 1050; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 0 && a.rate == 0);
+    assert(reply_depth_wait(&a, 3, 7, 1050) == 200 && a.rate == 100);   /* (the floor; 20 waiting at 100/s) */
+    reply_seq_publish(3, 7, 20, 1060);
+    for (uint32_t t = 1060; t < 1100; t += 10) (void)reply_depth_wait(&a, 3, 7, t);
+    assert(a.rate == 100);
+    assert(reply_depth_wait(&a, 3, 7, 1100) == 80 && a.rate == 125);
+    /* a check more than 10 ms after the last one starts a new window (the queue may have emptied meanwhile): no sample */
+    assert(reply_depth_wait(&a, 3, 7, 1120) == 80 && a.win_ms == 1120 && a.rate == 125);
+    /* the router's number ahead of what was sent (not this thread's frames): nothing waits, the window ends; the rate stays */
+    reply_seq_publish(3, 7, 40, 1130);
+    assert(reply_depth_wait(&a, 3, 7, 1130) == 0 && !a.win && a.rate == 125);
+    /* a number far behind what was sent: the depth is held to what was sent */
+    a.seq = 0x500000u + 40; a.sent = 25;
+    assert(reply_depth_wait(&a, 3, 7, 1140) == 200 && a.win && a.rate_ms == 1100);   /* (25 at 125/s) */
+    /* a rate not sampled for 2 s is forgotten (review of #402: a low rate of an earlier load must not close the admission after it changed): known
+     * at 1100 + 1999, not known at 1100 + 2000 (nothing waits by it); the next window gives a new rate of its own, not averaged with the old one */
+    assert(reply_depth_wait(&a, 3, 7, 3099) == 200 && a.rate == 125 && a.win_ms == 3099);
+    assert(reply_depth_wait(&a, 3, 7, 3100) == 0 && a.rate == 0);
+    for (uint32_t t = 3110; t < 3149; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 0);
+    assert(reply_depth_wait(&a, 3, 7, 3149) == 250 && a.rate == 100 && a.rate_ms == 3149);   /* (nothing taken in 50 ms: the floor) */
+
+    /* reply_admit() on a real pair (worker 9, router 2), on the test's clock (g_test_now_ms: the ages are exact, whatever a slow machine does
+     * between two steps): 32 frames sent and not taken at a known rate of 100/s = 320 ms: closed at once, an age of 1 ms (flake 124: b21495d judged
+     * the depth only from an age of 20 ms on, and a 10 ms clock tick kept a waiting burst's age under that) -- the age alone, under 200 ms, would
+     * read on; open when the router has taken all but 4 (40 ms); a rate not known yet: the age alone decides; a rate last sampled 2 s ago is not
+     * known any more (review of #402) */
+    const uint32_t T = admit_now_ms();
+    atomic_store(&g_test_now_ms, T);
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
+    udp_pass_t pass;
+    memset(&pass, 0, sizeof(pass));
+    pass.batch = b;
+    pass.worker_idx = 9;
+    for (int i = 0; i < UDP_BATCH_SIZE; i++) {
+        b->tx_iov[i].iov_base = b->tx_buffers[i];
+        b->tx_iov[i].iov_len = ipcf_put(b->tx_buffers[i], 0, i, 20);
+    }
+    assert(ipc_reply_flush(sv[0], b->tx_iov, UDP_BATCH_SIZE) == 0 && ipc_reply_flush(sv[0], b->tx_iov, UDP_BATCH_SIZE) == 0);
+    reply_age_t *ra = reply_age_of(sv[0]);
+    assert(ra && ra->seq == 32 && ra->sent == 32);
+    ra->rate = 100;
+    ra->rate_ms = T;
+    const uint64_t p0 = ipcd_total(IPCD_WADMIT_PAUSED);
+    atomic_store(&g_test_now_ms, T + 1);
+    assert(!reply_admit(&pass, sv[0], 2) && ipcd_total(IPCD_WADMIT_PAUSED) == p0 + 1);   /* (age 1 ms, predicted 320 ms) */
+    atomic_store(&g_test_now_ms, T + 40);
+    assert(!reply_admit(&pass, sv[0], 2) && ipcd_total(IPCD_WADMIT_PAUSED) == p0 + 1);
+    ra->rate = 0;
+    assert(reply_admit(&pass, sv[0], 2));
+    ra->rate = 100;
+    assert(!reply_admit(&pass, sv[0], 2));
+    ra->rate_ms = T + 40 - 2000;                                               /* (sampled 2 s ago: forgotten, open) */
+    assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
+    ra->rate = 100;
+    ra->rate_ms = T + 40;
+    assert(!reply_admit(&pass, sv[0], 2));
+    static alignas(8) uint8_t rb[UDP_IPC_BUFFER_SIZE];
+    uint32_t sent28 = 0;
+    for (int d = 0; d < 2; d++) {
+        const ssize_t rn = recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT);
+        assert(rn > 0);
+        size_t off = 0;
+        const udp_ipc_t *m;
+        while (udp_ipc_frame_next(rb, (size_t)rn, &off, &m) == UDP_IPC_FRAME_OK)
+            if (udp_ipc_seq_get(m) == 28) sent28 = m->sent_ms;
+    }
+    assert(sent28 != 0);
+    reply_seq_publish(2, 9, 28, sent28);                                       /* (what the router hands back: the number and time of frame 28) */
+    assert(reply_admit(&pass, sv[0], 2) && ra->rate == 100);
+    /* 0.7 #402: the worker's parked UDP queries are answers it owes this queue (park_table_t.nudp): 4 waiting + 16 owed at 100/s = 200 ms: closed
+     * (7a0923b: 40 ms, open, and the parked answers joined the queue together when their zones came: up to 1.14 s there); 4 + 15 = 190 ms: open;
+     * owed answers with the rate not known: the age alone decides (open); the rate window still counts the frames that wait only */
+    {
+        park_table_t pt;
+        memset(&pt, 0, sizeof(pt));
+        pass.park = &pt;
+        pt.nudp = 16;
+        assert(!reply_admit(&pass, sv[0], 2) && ra->rate == 100);
+        pt.nudp = 15;
+        assert(reply_admit(&pass, sv[0], 2));
+        pt.nudp = 1000;
+        ra->rate = 0;
+        assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
+        ra->rate = 100;
+        ra->rate_ms = T + 40;
+        pass.park = NULL;
+        assert(reply_admit(&pass, sv[0], 2));
+    }
+    /* flake 124: every frame carries the stamp T (one tick) and the router's time entry says T was taken: the 4 frames that still wait by its number
+     * are 250 ms old at T + 250, so closed with the rate not known (b21495d: age 0, open); open once the router has taken all 32 */
+    reply_seen_publish(2, 9, sent28);
+    ra->rate = 0;
+    atomic_store(&g_test_now_ms, T + 250);
+    assert(!reply_admit(&pass, sv[0], 2));
+    reply_seq_publish(2, 9, 32, sent28);
+    assert(reply_admit(&pass, sv[0], 2) && ra->first_ms == 0);
+    g_reply_admit = false;                                                     /* (off: always open) */
+    ra->seq += 1000; ra->sent += 1000;
+    assert(reply_admit(&pass, sv[0], 2));
+    g_reply_admit = on0;
+    t_reply_seq_on = false;
+    memset(ra, 0, sizeof(*ra));
+    atomic_store(&g_test_now_ms, 0);
+    close(sv[0]); close(sv[1]);
+    free(b);
+    printf("  -> depth-bounded reply admission passed.\n");
+}
+
+/* 0.7 (#402): program and forward zones under overload (async_io_admit()): the zone's budget less the predicted wait in the queue of the asynchronous
+ * threads must leave ASYNC_MIN_CALL_MS (100); the async replies waiting in a queue to the router (their own account, async_seen_*) may be at most
+ * REPLY_ADMIT_MS (200) old; the drops are counted in ipcstats as losses.  Every check here fails on b21495d (none of it existed: every task was queued) */
+static void test_async_admit(void) {
+    printf("[TEST] Server Core: program / forward zones: the budget, the async queue's wait, the async replies' account, the counters...\n");
+    async_io_task_t t;
+    memset(&t, 0, sizeof(t));
+    t.rf = 1; t.rw = 5;
+    const uint32_t svc0 = atomic_load(&g_async_svc_ms);
+    atomic_store(&g_async_svc_ms, 0);
+    assert(async_io_admit(&t, 1000, 4000) == ASYNC_ADMIT_OK);                 /* (no budget: a test's task) */
+    t.deadline_ms = 1000 + 3000;                                               /* (forward-timeout 3000 from the worker's read at 1000) */
+    assert(async_io_admit(&t, 1000, 4000) == ASYNC_ADMIT_OK);                 /* (the time a task takes not measured yet: no wait predicted) */
+    assert(async_io_admit(&t, 3900, 0) == ASYNC_ADMIT_OK && async_io_admit(&t, 3901, 0) == ASYNC_ADMIT_LATE);   /* (100 ms left: run; 99: dropped) */
+    /* the time a task takes, 7/8 old + 1/8 new; 0 counts as 1 */
+    async_svc_note(80);
+    assert(atomic_load(&g_async_svc_ms) == 80);
+    async_svc_note(160);
+    assert(atomic_load(&g_async_svc_ms) == 90);
+    async_svc_note(0);
+    assert(atomic_load(&g_async_svc_ms) == 78);
+    /* 290 tasks ahead at 160 ms over 16 threads = 2900 ms: 1000 + 2900 + 100 = the deadline, queued; 291: dropped */
+    atomic_store(&g_async_svc_ms, 160);
+    assert(async_io_admit(&t, 1000, 290) == ASYNC_ADMIT_OK && async_io_admit(&t, 1000, 291) == ASYNC_ADMIT_LATE);
+    atomic_store(&g_async_svc_ms, 0);
+    /* the async replies of router 1's queue of worker 5 (the test's clock): stamped from 5000, the router took up to 4990: 199 ms old, run; 200: dropped
+     * (only with the admission on, and never for TCP: no router) */
+    const bool on0 = g_reply_admit;
+    g_reply_admit = true;
+    t.deadline_ms = 0;
+    reply_seen_publish(1, 5, 4990);
+    assert(async_seen_age(1, 5, 9999) == 0);                                   /* (none sent yet) */
+    async_seen_sent(1, 5, 5000);
+    async_seen_sent(1, 5, 5005);
+    atomic_store(&g_test_now_ms, 5199);
+    assert(async_seen_age(1, 5, 5199) == 199 && async_io_admit(&t, 0, 0) == ASYNC_ADMIT_OK);
+    atomic_store(&g_test_now_ms, 5200);
+    assert(async_io_admit(&t, 0, 0) == ASYNC_ADMIT_BEHIND);
+    t.is_tcp = true;
+    assert(async_io_admit(&t, 0, 0) == ASYNC_ADMIT_OK);
+    t.is_tcp = false;
+    g_reply_admit = false;
+    assert(async_io_admit(&t, 0, 0) == ASYNC_ADMIT_OK);
+    g_reply_admit = true;
+    assert(async_seen_age(0, 5, 5200) == 0 && async_seen_age(-1, 5, 5200) == 0 && async_seen_age(1, KARIDNS_WORKER_THREADS_MAX, 5200) == 0);   /* (another queue; out of range) */
+    /* the router took them all: nothing waits; after an idle time a new reply is the first (its age is not from 5000) */
+    reply_seen_publish(1, 5, 5005);
+    assert(async_seen_age(1, 5, 5200) == 0 && async_io_admit(&t, 0, 0) == ASYNC_ADMIT_OK);
+    async_seen_sent(1, 5, 9000);
+    assert(async_seen_age(1, 5, 9100) == 100);
+    /* taken up to 9000, one at 9050 waits: from 9000 (the oldest that may wait was sent after it) */
+    async_seen_sent(1, 5, 9050);
+    reply_seen_publish(1, 5, 9000);
+    assert(async_seen_age(1, 5, 9300) == 300);
+    async_seen_sent(1, 5, 9040);                                               /* (an older stamp of another thread, sent later: the last stays 9050) */
+    reply_seen_publish(1, 5, 9050);
+    assert(async_seen_age(1, 5, 9300) == 0);
+    async_seen_sent(-1, 5, 1); async_seen_sent(1, 5, 0);                       /* (out of range, no stamp: nothing) */
+    atomic_store(&g_test_now_ms, 0);
+    g_reply_admit = on0;
+    /* the counters: losses, in ipc.dropped.total, by name */
+    const uint64_t l0 = ipcd_total(IPCD_WASYNC_LATE), b0 = ipcd_total(IPCD_WASYNC_BEHIND), f0 = ipcd_total(IPCD_WASYNC_FULL);
+    async_drop_note(ASYNC_ADMIT_LATE);
+    async_drop_note(ASYNC_ADMIT_BEHIND);
+    async_drop_note(ASYNC_ADMIT_BEHIND);
+    async_drop_note(ASYNC_ADMIT_FULL);
+    assert(ipcd_total(IPCD_WASYNC_LATE) == l0 + 1 && ipcd_total(IPCD_WASYNC_BEHIND) == b0 + 2 && ipcd_total(IPCD_WASYNC_FULL) == f0 + 1);
+    assert(ipcd_is_loss(IPCD_WASYNC_LATE) && ipcd_is_loss(IPCD_WASYNC_BEHIND));
+    char out[8192];
+    const size_t ol = ipcd_format(out, sizeof(out));
+    out[ol < sizeof(out) ? ol : sizeof(out) - 1] = '\0';
+    assert(strstr(out, "ipc.worker.async.dropped_late=") && strstr(out, "ipc.worker.async.dropped_behind="));
+    atomic_store(&g_async_svc_ms, svc0);
+    printf("  -> program / forward zone admission passed.\n");
+}
+
+/* 0.7 router fairness (router_fair_t): the bookkeeping of the router's event loop.  A turn reads the queues that have an event, then each queue cut short
+ * (after ROUTER_FAIR_BATCHES batches with data left) that was not read in this turn, round the queues; the next kevent() must not block while one is
+ * remembered; a queue read again and emptied is forgotten.  (The loop itself: run_reply_admission_test.sh and the load tests.) */
+static void test_router_fair(void) {
+    printf("[TEST] Server Core: router fairness: the queues cut short are remembered and read round the queues...\n");
+    static router_fair_t rf;
+    router_fair_init(&rf, 4);
+    assert(rf.lim == MAX_BIND_ADDRS + 4 && rf.npend == 0);
+    assert(!router_fair_turn(&rf) && router_fair_next(&rf) == -1);           /* (nothing remembered: kevent() may block) */
+    const uintptr_t q0 = MAX_BIND_ADDRS, q1 = MAX_BIND_ADDRS + 1, q3 = MAX_BIND_ADDRS + 3;
+    /* turn 1: events for queues 0 and 1 and socket 2; queue 0 and socket 2 are cut short */
+    router_fair_take(&rf, q0); router_fair_cut(&rf, q0);
+    router_fair_take(&rf, q1);
+    router_fair_take(&rf, 2); router_fair_cut(&rf, 2);
+    router_fair_cut(&rf, 2);                                                 /* (twice: once) */
+    assert(rf.npend == 2);
+    assert(router_fair_next(&rf) == -1);                                     /* (both read in this turn already: not twice in one turn) */
+    /* turn 2: no event (kevent() did not block); the two remembered ones are read in index order from where the round stands */
+    assert(router_fair_turn(&rf));
+    int u = router_fair_next(&rf);
+    assert(u == 2);
+    router_fair_take(&rf, (uintptr_t)u);                                     /* (emptied: forgotten) */
+    u = router_fair_next(&rf);
+    assert(u == (int)q0);
+    router_fair_take(&rf, (uintptr_t)u); router_fair_cut(&rf, (uintptr_t)u);  /* (cut short again) */
+    assert(router_fair_next(&rf) == -1 && rf.npend == 1);
+    /* turn 3: an event for queue 3 that is cut short too; then queue 0 (remembered) after the event; the round goes on after 0 */
+    assert(router_fair_turn(&rf));
+    router_fair_take(&rf, q3); router_fair_cut(&rf, q3);
+    assert(router_fair_next(&rf) == (int)q0);
+    router_fair_take(&rf, q0);
+    assert(router_fair_next(&rf) == -1 && rf.npend == 1);
+    /* turn 4: queue 3 has an event as well as being remembered: read once; nothing left */
+    assert(router_fair_turn(&rf));
+    router_fair_take(&rf, q3);
+    assert(router_fair_next(&rf) == -1 && rf.npend == 0 && !router_fair_turn(&rf));
+    /* the round: three remembered, read from after the last one read */
+    router_fair_cut(&rf, 1); router_fair_cut(&rf, q1); router_fair_cut(&rf, q3);
+    rf.cur = (int)q1;
+    assert(router_fair_turn(&rf));
+    assert(router_fair_next(&rf) == (int)q1 && router_fair_next(&rf) == (int)q3 && router_fair_next(&rf) == 1);
+    /* indexes that are no queue (the router's other events: 999, 1000, 1001; a worker that does not exist) are left alone */
+    router_fair_init(&rf, 4);
+    router_fair_take(&rf, 999); router_fair_cut(&rf, 999); router_fair_cut(&rf, MAX_BIND_ADDRS + 4); router_fair_cut(&rf, 1000);
+    assert(rf.npend == 0 && !router_fair_turn(&rf));
+    router_fair_init(&rf, KARIDNS_WORKER_THREADS_MAX + 5);
+    assert(rf.lim == ROUTER_FAIR_N);
+    router_fair_init(&rf, -1);
+    assert(rf.lim == MAX_BIND_ADDRS);
+    printf("  -> router fairness passed.\n");
 }
 
 // ----------------------------------------------------------------------------
@@ -3223,6 +3650,9 @@ static void test_ipcd_counters(void) {
     printf("[TEST] Server Core: the shared IPC drop counters add up across processes...\n");
     ipcd_init();                                   // the mapping the Backend and the routers share (a test process is the Backend)
     ipcd_init();                                   // (again: nothing changes)
+    /* the routers' frame numbers (64-bit atomics) in the mapping: at an 8-byte boundary (UBSan: misaligned access is fatal in the -asan build) */
+    reply_seq_publish(4, 11, 7, 1234);
+    assert(reply_seq_seen(4, 11) == ((uint64_t)1234 << 32 | 7));
     const uint64_t t0 = ipcd_total(IPCD_RRX_TRUNC), s0 = ipcd_total(IPCD_RREP_BADSOCK);
     pid_t pid = fork();
     assert(pid >= 0);
@@ -4370,7 +4800,7 @@ static void test_async_io_pool_and_tasks(void) {
     udp_task.qclass = 1;
     udp_task.snap = &snap;
 
-    bool enq_ok = enqueue_async_io_task(&udp_task);
+    bool enq_ok = enqueue_async_io_task(&udp_task) == ASYNC_ADMIT_OK;
     assert(enq_ok == true);
 
     // Wait and read response from sp_udp[1]
@@ -4409,7 +4839,7 @@ static void test_async_io_pool_and_tasks(void) {
     tcp_task.qclass = 1;
     tcp_task.snap = &snap;
 
-    enq_ok = enqueue_async_io_task(&tcp_task);
+    enq_ok = enqueue_async_io_task(&tcp_task) == ASYNC_ADMIT_OK;
     assert(enq_ok == true);
 
     // The worker sends the 2-byte length prefix and the message with separate
@@ -4430,6 +4860,21 @@ static void test_async_io_pool_and_tasks(void) {
     assert(tcp_got > 2); // 2-byte prefix + DNS message
     assert(tcp_got == 2 + (((size_t)tcp_rx[0] << 8) | tcp_rx[1]));
     close(sp_tcp[1]);
+
+    /* 0.7 #402: a task whose zone budget is already over (it waited in KariDNS) is not queued: ASYNC_ADMIT_LATE, nothing taken (b21495d: queued and
+     * answered late) */
+    pthread_mutex_lock(&g_async_io_pool.lock);
+    const size_t cnt0 = g_async_io_pool.count;
+    pthread_mutex_unlock(&g_async_io_pool.lock);
+    async_io_task_t late_task = udp_task;
+    late_task.req_buf = NULL;
+    late_task.deadline_ms = monotonic_ms() + ASYNC_MIN_CALL_MS - 1;
+    assert(enqueue_async_io_task(&late_task) == ASYNC_ADMIT_LATE);
+    late_task.is_tcp = true;
+    assert(enqueue_async_io_task(&late_task) == ASYNC_ADMIT_LATE);
+    pthread_mutex_lock(&g_async_io_pool.lock);
+    assert(g_async_io_pool.count == cnt0);
+    pthread_mutex_unlock(&g_async_io_pool.lock);
 
     // Stop pool
     pthread_mutex_lock(&g_async_io_pool.lock);
@@ -6460,7 +6905,7 @@ static void test_reload_readers_wait_ms(void) {
     assert(reload_readers_wait_ms(NULL) == 1000);
     static const struct { const char *conf; int ms; } c[] = {
         { "zone \"p.test\" { type master; file \"p.zone\"; };\n", 1000 },
-        { "options { allow-program-zones yes; };\nzone \"p.test\" { type program; program \"/bin/cat\"; };\n", 2500 },
+        { "options { allow-program-zones yes; };\nzone \"p.test\" { type program; program \"/bin/cat\"; };\n", 3500 },   /* (the default program-timeout, 3000 since 0.7 #402, + 500) */
         { "options { allow-program-zones yes; };\nzone \"p.test\" { type program; program \"/bin/cat\"; program-timeout 3000; };\n"
           "zone \"f.test\" { type forward; forwarders { 192.0.2.1; }; forward-timeout 1200; };\n", 3500 },
         { "zone \"f.test\" { type forward; forwarders { 192.0.2.1; }; forward-timeout 100; };\n", 1000 },
@@ -9993,6 +10438,9 @@ int main(void) {
     test_ipc_reply_flush();
     test_ipc_reply_backpressure();
     test_reply_admission();
+    test_reply_depth();
+    test_async_admit();
+    test_router_fair();
     test_router_send_clients();
     test_ipc_send_spill();
     test_sockbuf_set();

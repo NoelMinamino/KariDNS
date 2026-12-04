@@ -101,7 +101,7 @@ PL_EOF
 
 perl "$TMP_DIR/mock_ixfr_server.pl" "$PORT" &
 MOCK_PID=$!
-kari_wait_port "$PORT" || true
+kari_wait_tcp_port "$PORT" || true
 
 CURRENT_SERIAL="2026090101"
 

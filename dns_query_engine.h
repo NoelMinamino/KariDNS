@@ -246,5 +246,14 @@ uint32_t find_covering_nsec(const zone_image_t *img, const char *name);
 void record_observatory_response(zone_db_entry_t *entry, uint8_t rcode, uint16_t ancount);
 #endif
 
+int64_t monotonic_ms(void);   /* (CLOCK_MONOTONIC in ms) */
+/* 0.7 (#402): the absolute deadline (monotonic_ms()) of the query an asynchronous thread runs now, set by it around the query (dns_server_core.c
+ * async_io_worker_func()); 0: none.  A program or forward zone's budget is held to it (async_deadline_cap()) */
+extern _Thread_local int64_t t_async_deadline_ms;
+extern _Thread_local bool t_async_late;   /* set when a program zone query was dropped for that (dispatch_to_program_zone(): the plugin's lock took the time) */
+static inline int64_t async_deadline_cap(int64_t deadline) {
+  return (t_async_deadline_ms != 0 && t_async_deadline_ms < deadline) ? t_async_deadline_ms : deadline;
+}
+
 #endif /* DNS_QUERY_ENGINE_H */
 

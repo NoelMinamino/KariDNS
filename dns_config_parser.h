@@ -6,6 +6,9 @@
 /* view 名の上限 (NUL 込みのバイト数)。zone_db_entry_t などが view 名をこの長さの配列で持つ */
 #define KARIDNS_VIEW_NAME_MAX 64
 #define KARIDNS_ZONE_WAIT_MAX_MS 30000   /* program-timeout and forward-timeout (ms): the most a query may wait for a plugin or the forwarders (0.7, review D-L8) */
+/* program-timeout and forward-timeout when not set (ms).  0.7 (#402): 3000 (was 2000), and the budget counts from when the worker read the query: the
+ * time it waited in KariDNS (the queue of the asynchronous threads) comes off what the plugin or the forwarders get (dns_server_core.c async_io_admit()) */
+#define KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS 3000
 #define KARIDNS_KEY_NAME_MAX 255   /* the longest name of a TSIG key (a DNS name: 255 bytes on the wire); a longer one is a configuration error */
 
 /* tcp-mss / tcp-window / udp-bufsize と zone-tcp-* / zone-udp-bufsize の許容範囲 */
@@ -413,7 +416,7 @@ typedef struct zone_ext {
   char **program_args;         /* argv[1]以降。シェル展開はしない */
   int program_args_count;
   char *program_user;          /* 追加の権限降格先ユーザ(省略可) */
-  uint32_t program_timeout_ms; /* 1クエリの応答待ちタイムアウト(既定 2000) */
+  uint32_t program_timeout_ms; /* 1クエリの応答待ちタイムアウト(既定 KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS = 3000、0.7 #402 から。KariDNS 内で待った時間を含む) */
   uint32_t program_max_failures; /* 連続失敗許容回数(既定 5) */
   bool program_reload_line;    /* program-reload-line yes: a reload writes the line "RELOAD" to the plugin (0.6.2; default no) */
   /* --- ここまで追加 --- */
@@ -421,7 +424,7 @@ typedef struct zone_ext {
   /* --- type "forward" 用 --- */
   ip_port_t *forwarders;
   int forwarders_count;
-  uint32_t forward_timeout_ms; /* 既定 2000ms。フォワーダー1台あたりの待ち時間 */
+  uint32_t forward_timeout_ms; /* 既定 KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS (3000ms、0.7 #402 から)。1クエリ全体の予算 (フォワーダーで等分、KariDNS 内で待った時間を含む) */
 
   /* --- ゾーンファイルのフォーマット指定 --- */
   char *file_format; /* NULL(既定) は "bind" 扱い。他に "tinydns" を受け付ける */
@@ -754,7 +757,7 @@ typedef struct {
   uint32_t ingest_threads;     /* 1..16 */
   uint32_t loader_threads;     /* 1..16 */
   uint32_t park_max;           /* D1a: queries one worker parks for a zone that is not in memory, 1..65536 (0 = the default, 1024); restart-only */
-  uint32_t park_timeout_ms;    /* D1a: how long a parked query waits for the zone, 10..60000 ms (0 = the default, 1500) */
+  uint32_t park_timeout_ms;    /* D1a: how long a parked query waits for the zone, 10..60000 ms (0 = the default, 800; 0.7 #402: at most 800 in effect, dns_park.h PARK_ANSWER_BUDGET_MS) */
   uint64_t memory_limit;       /* D1a step 5: bytes the database zones may hold in memory (resident + retired, not freed yet); 0 = not written (0.7.x: the default from the RAM, ma_default_limit()) or `unlimited`. 1M..1T */
   bool memory_limit_unlimited; /* `memory-limit unlimited;`: no limit, every database zone stays in memory (what an unset memory-limit meant before 0.7.x) */
   bool memory_limit_auto;      /* 0.7.x: `memory-limit auto;`: the default formula from the RAM (ma_default_limit()), written: in force with or without the store */
