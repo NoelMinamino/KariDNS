@@ -330,7 +330,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A worker paused by the reply admission is no longer left alone with its socket** (#PR, re-audit R-I6 and R-I7; `udp-receive backend`):
+- **A worker paused by the reply admission is no longer left alone with its socket** (#402, re-audit R-I6 and R-I7; `udp-receive backend`):
   - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
     its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all; an admission pause now
     marks the socket, the mark stays until a read comes back short (as docs/karidns.md says), and their empty reads count
@@ -338,6 +338,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
     an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
     now keeps the latest time, however far behind it is (only an entry idle for 24.8 days or more, which looks later than any new time, takes any).
+  - A pause counts the age of what waits in the socket from the pause's start; it counted from the last empty read, so the first pause after more
+    than 500 ms of idle (or of full batches) dropped every query that came in as stale when the worker read again, fresh ones too.
   - A worker whose own replies wait for its router looks at the others' sockets every 1 ms instead of every 100 µs, and a worker that ends clears
     its marks.
   - With several listen addresses marked busy (IPv4 and IPv6), the thieves read the address that they read longest ago (one never read first)
