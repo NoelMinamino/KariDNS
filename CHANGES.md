@@ -340,6 +340,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     now keeps the latest time, however far behind it is (only an entry idle for 24.8 days or more, which looks later than any new time, takes any).
   - A worker whose own replies wait for its router looks at the others' sockets every 1 ms instead of every 100 µs, and a worker that ends clears
     its marks.
+  - With several listen addresses marked busy (IPv4 and IPv6), the thieves read the address that was read empty longest ago (one never read empty
+    first) instead of always the lowest, so an empty address no longer holds them while the other one is left unread until its queries are stale.
 - **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal
   digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
   NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without

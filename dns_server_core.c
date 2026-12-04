@@ -2622,7 +2622,10 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
       s->waiting = true;
       pass->adm_nwait++;
     }
-    if (!s->paused && s->drained_ms == 0) s->drained_ms = pass->adm_now;   /* (never read empty yet: from now) */
+    /* A pause that begins counts from now, not from the last empty read: the socket was read (or empty) up to now, so what waits in it is younger
+     * than this pause.  Counted from an empty read that lay long back (an idle socket, a long run of full batches), the first pause of any length
+     * dropped everything that came during it as stale, the queries of the first 500 ms too. */
+    if (!s->paused) s->drained_ms = pass->adm_now;
     s->paused = true;
     return false;
   }
@@ -3930,7 +3933,8 @@ typedef struct {
   _Atomic int kq1;
   _Atomic bool cold;
   alignas(64) _Atomic uint64_t lent;
-  _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* (reply admission on) when a thief last read this worker's socket a empty: written by the thieves */
+  _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* when a thief last read this worker's socket a empty (0: never): written by the thieves, in every mode;
+                                                  * steal_pick() reads the address left unread longest, steal_emptied_take() the owner's pause */
 } steal_slot_t;
 static steal_slot_t g_steal[KARIDNS_WORKER_THREADS_MAX];
 static _Atomic int g_steal_nbusy;
@@ -4008,15 +4012,28 @@ int steal_owner_note(int w, int a, int full_batches, bool drained) {
   return steal_wake_one(w);
 }
 
+/* The victim is the next worker (round the workers) with a busy address; of its busy addresses the one that the thieves read empty longest ago, so
+ * that an empty address does not hold every thief while another (IPv6 beside IPv4) is left unread until its queries are stale.  An address that
+ * no thief read empty yet (emptied_ms 0) goes first (it was never read; a real time of 0 ms only makes that address go first once more); equal
+ * times: the lowest address.  The times are compared modulo 2^32, as elsewhere (int32_t difference) */
 int steal_pick(int self, int *addr) {
   if (self < 0 || self >= g_steal_workers || atomic_load_explicit(&g_steal_nbusy, memory_order_acquire) <= 0) return -1;
   for (int k = 1; k < g_steal_workers; k++) {
     const int v = (self + k) % g_steal_workers;          /* (from the next one: thieves start on different victims) */
-    const uint64_t b = atomic_load_explicit(&g_steal[v].busy, memory_order_relaxed);
-    if (b) {
-      *addr = __builtin_ctzll(b);
-      return v;
+    uint64_t b = atomic_load_explicit(&g_steal[v].busy, memory_order_relaxed);
+    if (!b) continue;
+    int best = __builtin_ctzll(b);
+    uint32_t best_ms = atomic_load_explicit(&g_steal[v].emptied_ms[best], memory_order_relaxed);
+    for (b &= b - 1; b && best_ms != 0; b &= b - 1) {    /* (only the set bits: 1 to 3 as a rule) */
+      const int a = __builtin_ctzll(b);
+      const uint32_t e = atomic_load_explicit(&g_steal[v].emptied_ms[a], memory_order_relaxed);
+      if (e == 0 || (int32_t)(e - best_ms) < 0) {
+        best = a;
+        best_ms = e;
+      }
     }
+    *addr = best;
+    return v;
   }
   return -1;
 }
@@ -4059,7 +4076,7 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return STEAL_ADMIT_CLOSED;   /* (0.7: this worker's replies wait for its router) */
   int served;
   const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
-  if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv))) {    /* (read empty: the owner, paused, need not drop what comes after) */
+  if (n_recv <= 0 || udp_batch_drained(n_recv)) {    /* (read empty: the owner, paused, need not drop what comes after; steal_pick() rotates over the addresses by it) */
     _Atomic uint32_t *const e = &g_steal[victim].emptied_ms[a];
     const uint32_t t = pass->adm_now ? pass->adm_now : admit_now_ms();
     if (atomic_load_explicit(e, memory_order_relaxed) != t) atomic_store_explicit(e, t, memory_order_relaxed);   /* (a store per ms at most: thieves share the line) */

@@ -749,7 +749,7 @@ int main(void) {
             CHECK(steal_owner_note(1, 2, 1, false) == 0 && steal_pick(0, &sa) == -1);
             CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 2);   /* (nobody sleeps: nobody woken) */
             CHECK(steal_owner_note(1, 2, 3, false) == 0 && steal_pick(1, &sa) == -1);            /* (set already; a worker never picks itself) */
-            CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 2);
+            CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 6);   /* (6 was never read empty, 2 was above) */
             CHECK(steal_owner_note(1, 2, 0, true) == 0 && steal_pick(0, &sa) == 1 && sa == 6);
             CHECK(steal_owner_note(1, 6, 0, true) == 0 && steal_pick(0, &sa) == -1);
             CHECK(steal_owner_note(1, 6, 0, true) == 0);                    /* (cleared already) */
@@ -871,6 +871,24 @@ int main(void) {
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
                 FRAMES(1);
                 CHECK(steal_pick(0, &sa) == -1);
+                /* two marked addresses (1 and 2): the thieves read the one that was read empty longest ago, not always the lowest, so the other
+                 * address does not wait until its queries are stale (re-audit R-I6).  Address 2 was read empty above; address 1 never */
+                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, admit_now_ms());   /* (the router took the replies: the thief's may go) */
+                const int fd1 = g_be_udp_fds[1][1];
+                g_be_udp_fds[1][1] = us;                                     /* (an empty socket for the thief's read) */
+                w.worker_idx = 0;
+                CHECK(steal_owner_note(1, 1, 2, false) == 0 && steal_owner_note(1, 2, 2, false) == 0);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 1);                   /* (1: never read empty goes first) */
+                CHECK(worker_udp_steal(&w, 1, 1, sk[0]) == 0);               /* (read empty now) */
+                CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* (2 was read empty earlier: not the lowest) */
+                usleep(3000);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 1);                   /* (back to 1, left unread longest) */
+                CHECK(steal_owner_note(1, 0, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 0);   /* (0: never read empty) */
+                CHECK(steal_owner_note(1, 0, 0, true) == 0 && steal_owner_note(1, 1, 0, true) == 0 && steal_owner_note(1, 2, 0, true) == 0);
+                CHECK(steal_pick(0, &sa) == -1);
+                g_be_udp_fds[1][1] = fd1;
+                w.worker_idx = 1;
                 g_reply_admit = adm0;
             }
             /* a worker that exits while marked takes its marks with it (nobody polls for it) */
