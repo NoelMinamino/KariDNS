@@ -9,8 +9,12 @@
 #   A  the admission off (KARIDNS_TEST_REPLY_ADMIT=0, the worker as before): the replies pile up in the queue, most answers are late
 #   B  the admission on (the default): the in-time answers stay near what the router can send (at least 60 % of 1000/s x SECS and at least twice A's),
 #      few are late (at most 10 % of the answers), worker.admit.paused > 0, and no reply was dropped at the queue (worker.reply.dropped_full 0)
+#   C  router fairness (0.7): the router reads at most 4 batches of a worker's queue per turn of its loop, and the queue is EV_CLEAR, so what it
+#      leaves there raises no new event.  2000 queries in 0.5 s, the admission off: the replies pile up in the queue (the router sends ~1000/s) and
+#      after the last query no event comes; every answer must still leave (at most 2 % unanswered, the loopback's own losses): the queue cut short
+#      is remembered and read again without an event.  (run_frontend_router() runs only in a router process: not in a unit test.)
 # The switches exist only in the test build (./karidns of make coverage, or ./karidns-evict): skipped without one.
-# SKIP (exit 0, with the reason) without karidns, karictl, perl or the test build.  About 30 s.
+# SKIP (exit 0, with the reason) without karidns, karictl, perl or the test build.  About 40 s.
 # ==============================================================================
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -87,7 +91,8 @@ zone "example.test" { type primary; file "$T/example.zone"; };
 EOF
 chmod 644 "$T/karidns.conf"
 
-# run LABEL ADMIT: a server with the slow router (ADMIT 0: the admission off), RATE q/s for SECS s; sets OUT and the counters
+# run LABEL ADMIT [Q/S SECS WAIT]: a server with the slow router (ADMIT 0: the admission off), RATE q/s for SECS s (or the ones given), the client
+# waiting WAIT s (4) after the last query; sets OUT and the counters
 run() {
     : > "$LOG"
     if [ "$2" = 0 ]; then export KARIDNS_TEST_REPLY_ADMIT=0; fi
@@ -104,7 +109,7 @@ run() {
     OUT=$(perl "$CLIENT" "$PORT" 5 1 1)
     if [ "$(kv "$OUT" intime)" != 5 ]; then bad "$1: the server does not answer" "$OUT
 $(tail -5 "$LOG")"; stop_server; return 1; fi
-    OUT=$(perl "$CLIENT" "$PORT" "$RATE" "$SECS" 4)
+    OUT=$(perl "$CLIENT" "$PORT" "${3:-$RATE}" "${4:-$SECS}" "${5:-4}")
     PAUSED=$(ipcv worker.admit.paused); STALE=$(ipcv worker.admit.dropped_stale); FULL=$(ipcv worker.reply.dropped_full)
     echo "  $1: $OUT; worker.admit.paused=$PAUSED paused_ms=$(ipcv worker.admit.paused_ms) dropped_stale=$STALE worker.reply.dropped_full=$FULL"
     stop_server
@@ -122,6 +127,14 @@ IB=$(kv "$OUT" intime); LB=$(kv "$OUT" late)
 [ $((LB * 10)) -le $((IB + LB)) ] && ok "B: few late answers ($LB of $((IB + LB)))" || bad "B: $LB of $((IB + LB)) answers late" "$OUT"
 [ "${PAUSED:-0}" -gt 0 ] && ok "B: the worker stopped reading while its replies waited (worker.admit.paused=$PAUSED)" || bad "B: worker.admit.paused did not move" "$OUT"
 [ "${FULL:-0}" = 0 ] && ok "B: no reply dropped at the queue to the router (worker.reply.dropped_full=0)" || bad "B: worker.reply.dropped_full=$FULL" "$OUT"
+
+echo
+echo "== router fairness: 2000 queries in 0.5 s to a router that sends about 1000 replies/s, the admission off"
+run "C (a burst)" 0 4000 0.5 6 || { echo "run_reply_admission_test: $PASS ok, $FAILS failed"; exit 1; }
+SC=$(kv "$OUT" sent); UC=$(kv "$OUT" unanswered)
+[ "$SC" -ge 1900 ] && [ $((UC * 50)) -le "$SC" ] \
+    && ok "C: the router read its queue to the end without a new event ($UC of $SC unanswered)" \
+    || bad "C: $UC of $SC unanswered: the queue cut short after 4 batches was not read again" "$OUT"
 
 echo
 echo "run_reply_admission_test: $PASS ok, $FAILS failed"
