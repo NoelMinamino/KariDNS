@@ -1,4 +1,4 @@
-.TH DNSQPS 1 "2026-12-04" "KariDNS" "KariDNS Manual"
+.TH DNSQPS 1 "2026-12-05" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dnsqps.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dnsqps \- a DNS query load generator
@@ -247,12 +247,11 @@ waited for by spinning, which used a whole CPU per thread even at 50
 kqps. \fBOver TCP\fR (\fB+tcp\fR) the same: on Linux and FreeBSD a wait of 50
 microseconds or more is a \fBppoll()\fR in nanoseconds (in all three modes: a
 query per connection, kept connections, pipelined), so 10 kqps on two threads
-uses about 0.15 core, not two; on macOS and Windows a TCP wait is \fBpoll()\fR
-in milliseconds, so a wait under 1 millisecond is spun for there. On macOS and
-Windows the wait is \fBpoll()\fR in milliseconds and only a wait of 200
-microseconds or more is taken, as before: there a run above that rate still uses
-the CPUs it is given. On a host that also runs the server, give the sender its
-own CPUs (\fBcpuset\fR, \fBtaskset\fR, \fB\-\-no\-pin\fR with them) or lower
+uses about 0.15 core, not two. On macOS and Windows the wait is \fBpoll()\fR in
+milliseconds and only a wait of 200 microseconds or more is taken, as before
+(over TCP only one of 1 millisecond or more): there a run above that rate still
+uses the CPUs it is given. On a host that also runs the server, give the sender
+its own CPUs (\fBcpuset\fR, \fBtaskset\fR, \fB\-\-no\-pin\fR with them) or lower
 \fB\-T\fR. The kernel-bypass paths (\fB\-\-io=xdp|netmap\fR) poll for their
 rings as before. Above about 20 kqps per thread dnsqps spins on purpose, for the
 precision of the send times (a wait that short wakes late under load and the
@@ -587,6 +586,79 @@ client-only figure with the reflector on another machine, start \fBdnsqps
 it. A run against the real server is meaningful when its figure is clearly below
 the ceiling; say "client ceiling X, server reached Y" with both numbers from the
 same host, path and thread count.
+.SH COMPARED WITH DNSPERF
+Measured on the same hardware, with the same query file (five names: A, MX,
+AAAA, NS, A), UDP, no EDNS for both tools, 20 seconds a point, one run each (so
+the very top of a ladder is plus or minus one point). dnsperf is 2.14.0 from the
+package. "Clean" is a loss of 0.1 % or less.
+.PP
+\fBA low-spec sender.\fR A Raspberry Pi 4B (4 cores, FreeBSD 15.1 arm64, 1 Gb/s)
+sent to a \fBdnsqps \-\-reflect\fR receiver (a virtual machine with 4 vCPUs,
+\fB\-T 2\fR, answering every datagram) on the same switch:
+.PP
+.TS
+lb rb rb rbw(21)
+l r r rw(21).
+\&tool	\&best clean point	\&cores used	T{
+queries a second per core
+T}
+_
+\&dnsqps \fB\-T 1 \-c 16\fR	\&99 kqps	\&1.0	\&99 k
+\&dnsqps \fB\-T 2 \-c 16\fR	\&120 kqps	\&2.0	\&60 k
+\&dnsqps \fB\-T 3 \-c 16\fR	\&\fB137 kqps\fR	\&2.4	\&57 k
+\&dnsqps \fB\-T 4 \-c 16\fR	\&109 kqps	\&3.1	\&36 k
+\&dnsperf \fB\-T 1 \-c 4\fR	\&80 kqps	\&1.6	\&49 k
+\&dnsperf \fB\-T 2 \-c 32\fR	\&\fB104 kqps\fR	\&2.9	\&36 k
+\&dnsperf \fB\-T 4 \-c 64\fR	\&97 kqps	\&3.1	\&32 k
+.TE
+.PP
+So on this sender dnsqps reached about 137 kqps and dnsperf about 104 kqps: the
+sender's CPU is what stops dnsperf, and dnsqps gets more out of each core. Use
+three threads on four cores: a fourth thread competes with the kernel's network
+work and does worse. The default \fB\-T 1 \-c 1\fR is one socket and stays at
+50-60 kqps, so raise \fB\-c\fR. dnsperf lost no query at any point (it stops
+short of the rate asked for); dnsqps lost 0.03-0.1 % near its top, which may be
+the receiver's. At equal load (50 and 68 kqps) the cheapest sender was \fBdnsqps
+\-T 1 \-c 16\fR (1.0 core), then \fBdnsperf \-T 1\fR (1.7-1.8 cores); dnsqps
+takes a whole core per thread above 20 kqps per thread by design (see "CPU use
+of an open loop run"), so its CPU figure is the number of threads, not the load.
+.PP
+\fBThe receiving side.\fR The same \fBdnsqps \-\-reflect\fR (\fB\-T 2\fR) on two
+receivers, each given 4 vCPUs of the same virtual machine host, under \fBdnsqps
+\-T 4 \-c 16\fR on a bare-metal 4-core, 8-thread i7-4770 with a 1 Gb/s link (the
+link carried at most 183 Mb/s up to the 300 kqps point, so it was not the
+limit):
+.PP
+.TS
+lbw(22) lbw(23) rbw(23)
+lw(22) lw(23) rw(23).
+\&receiver	\&socket buffer limit	\&highest clean point
+_
+T{
+Linux (Ubuntu 24.04, kernel 6.8), defaults
+T}	T{
+\fBnet.core.rmem_max\fR 208 KiB
+T}	T{
+100 kqps; at 150 kqps 0.03-0.3 % were lost
+T}
+T{
+Linux, \fBnet.core.rmem_max\fR raised to 8 MiB
+T}	\&8 MiB	T{
+150-200 kqps; at 250 kqps 0.005-0.6 % were lost, at 300 kqps 15 %
+T}
+\&FreeBSD 15.1, defaults	T{
+\fBkern.ipc.maxsockbuf\fR 8 MiB
+T}	T{
+250 kqps; at 300 kqps 0.05-0.14 % were lost
+T}
+.TE
+.PP
+At 400 kqps the FreeBSD receiver lost 16-19 % and answered about 325-337 kqps,
+the same with \fB\-T 2\fR and \fB\-T 4\fR. A reflector at these rates is limited
+by its receive buffer first: on Linux raise \fBnet.core.rmem_max\fR before
+judging a receiver, and look at the loss of the point, not only the rate
+reached. The same point varied by a few tenths of a percent of loss between
+runs, so treat the ceilings as plus or minus one step of 50 kqps.
 .SH OUTPUT
 The text report is modelled on \fBdnsperf\fR's:
 .PP

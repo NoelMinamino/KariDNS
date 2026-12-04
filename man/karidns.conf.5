@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-04" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-05" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -6292,6 +6292,33 @@ about 17,000 of 1,000,000; 16 GB: about 370,000 of 10 million, 350,000 of 100
 million; a hot set packed in fewer pages needs less) is answered from
 memory. The small-VPS targets (512 MB to 1 GB, up to 100,000 zones) fit with the
 default.
+.PP
+\fBDo not start a large database store in too little RAM (audit L7).\fR The
+sizing rule is also a rule for the start. When the RAM that is left for the page
+cache cannot hold the database's index pages and the store's tables, the first
+queries after a start read them from the disk at random, and the disk's rate
+decides how many wait. Measured (FreeBSD 15.1 on UFS, a 10 GB VM on a USB SSD
+that does about 1,700 random reads a second, 1,000,000 zones, the first fill of
+an empty store while queries came in, a wired memory hog of 6.5 GB so that the
+SQLite3 index pages were not in the page cache): in the first 5 to 10 seconds of
+each fill a part of the cold queries was answered later than 1 second (0 to
+1,078 queries per run with one loader thread, 48 to 2,405 with four), the
+loader's fetch threads spent about 68 % of their time in \fBpread()\fR at the
+start, and after about 10 seconds the pages were in the page cache and the
+median answer took 0.5 ms; with no hog no query was late in four runs. No query
+got SERVFAIL and none was dropped for this. Two remedies were tried and did not
+help, so there is none: letting the fill yield to the queries (no change in the
+loss, the fill took as long) and reading the index pages in the background at
+the start (11.6 to 13.9 seconds under the hog, longer than the window, and the
+loss stayed inside the spread of the runs). So give a host with a large database
+the RAM of the sizing rule, with the index pages of the database added to the
+store's pages (the database's own indexes on the zone names and record ids are
+read by every first query). On a small host the limits found so far are these:
+100,000 zones of 11 records served from zone files did not fit 512 MB (193 to
+242 MB of swap, a reload of 13.9 s, 656 of the queries of a 60 s run at 30,000 a
+second later than 1 s), 10,000 such zones fit in 127 to 154 MB, and 100,000
+database zones with the default \fBmemory\-limit\fR read nothing from the disk
+in 512 MB (audit L10).
 .PP
 \fBWhat a zone in memory costs.\fR A zone that is attached takes one slot of 256
 octets of the pool of zone entries (a light entry: name, serial and timers, the
