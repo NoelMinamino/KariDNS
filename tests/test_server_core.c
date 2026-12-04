@@ -2866,6 +2866,8 @@ static void test_ipc_reply_backpressure(void) {
     g_ipc_pack_max = UDP_IPC_PACK_DEFAULT;
     fq_emsg = 0;
     const uint64_t full0 = ipcd_total(IPCD_WREP_FULL), err0 = ipcd_total(IPCD_WREP_ERR), re0 = ipcd_total(IPCD_WREP_RETRIED);
+    const uint64_t wf1 = ipcw_get(1, IPCW_REPLY_FULL), wf0 = ipcw_get(0, IPCW_REPLY_FULL);
+    t_ipcw_worker = 1;                                                       /* (this thread counts for worker 1: ipcworker.1.reply_dropped_full) */
     /* 16 replies of 512 octets: 6 datagrams (3 frames each, the last 1); after 2 datagrams ENOBUFS 3 times, then the queue takes the rest: nothing
      * dropped, the order kept, the 10 replies sent after the first refusal counted as retried.  A wide budget for the cases that must succeed (a
      * loaded CI VM can overshoot two pauses of 1 ms by far) */
@@ -2895,6 +2897,7 @@ static void test_ipc_reply_backpressure(void) {
     fq_set(0, -1, ENOBUFS);
     assert(ipc_reply_flush(7, b->tx_iov, UDP_BATCH_SIZE) == UDP_BATCH_SIZE && fq_calls == 1);
     assert(ipcd_total(IPCD_WREP_FULL) == full0 + 13 + UDP_BATCH_SIZE);
+    assert(ipcw_get(1, IPCW_REPLY_FULL) == wf1 + 13 + UDP_BATCH_SIZE && ipcw_get(0, IPCW_REPLY_FULL) == wf0);   /* (the worker's own, and no other's) */
     /* another router's queue is still waited for */
     g_ipc_reply_budget_us = 5000000;
     fq_set(0, 2, ENOBUFS);
@@ -2930,6 +2933,8 @@ static void test_ipc_reply_backpressure(void) {
     fq_set(1, -1, ENOBUFS);
     assert(ipc_reply_flush(7, b->tx_iov, 4) == 3 && fq_n == 1);
     assert(ipcd_total(IPCD_WREP_FULL) == full0 + 13 + UDP_BATCH_SIZE + 3);
+    assert(ipcw_get(1, IPCW_REPLY_FULL) == wf1 + 13 + UDP_BATCH_SIZE + 3);   /* (the other thread's batch above dropped nothing) */
+    t_ipcw_worker = -1;
     fq_emsg = 0;
     fq_set(0, 0, ENOBUFS);
     assert(ipc_reply_flush(7, b->tx_iov, 1) == 0);           /* (the mark of fd 7 cleared for the tests after this one) */
@@ -2994,6 +2999,9 @@ static void test_reply_admission(void) {
     g_reply_admit = true;
     reply_seen_publish(1, 3, 0);                                             /* (0: no change) */
     const uint64_t p0 = ipcd_total(IPCD_WADMIT_PAUSED), pm0 = ipcd_total(IPCD_WADMIT_PAUSED_MS), st0 = ipcd_total(IPCD_WADMIT_STALE);
+    /* the per-worker counters (ipcworker.<w>.admit_*): worker 3 here (pass.worker_idx), no other */
+    const uint64_t wp3 = ipcw_get(3, IPCW_ADMIT_PAUSED), wpm3 = ipcw_get(3, IPCW_ADMIT_PAUSED_MS), ws3 = ipcw_get(3, IPCW_ADMIT_STALE);
+    const uint64_t wp1 = ipcw_get(1, IPCW_ADMIT_PAUSED), wpm1 = ipcw_get(1, IPCW_ADMIT_PAUSED_MS), ws1 = ipcw_get(1, IPCW_ADMIT_STALE);
     /* a reply sent: it carries the time; at once the age is small, open */
     const uint32_t t0 = admit_now_ms();
     b->tx_iov[0].iov_len = ipcf_put(b->tx_buffers[0], 0, 0, 20);
@@ -3004,6 +3012,7 @@ static void test_reply_admission(void) {
     usleep(250000);
     assert(!reply_admit(&pass, sv[0], 1) && !reply_admit(&pass, sv[0], 1));
     assert(ipcd_total(IPCD_WADMIT_PAUSED) == p0 + 1);
+    assert(ipcw_get(3, IPCW_ADMIT_PAUSED) == wp3 + 1 && ipcw_get(1, IPCW_ADMIT_PAUSED) == wp1);
     usleep(100000);                                                          /* (closed for 100 ms) */
     /* the router takes it and hands its time back (what the router reads from the frame): open, the time of the pause counted */
     assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
@@ -3013,6 +3022,7 @@ static void test_reply_admission(void) {
     reply_seen_publish(-1, 3, sent); reply_seen_publish(1, KARIDNS_WORKER_THREADS_MAX, sent);   /* (out of range: ignored) */
     assert(reply_admit(&pass, sv[0], 1));
     assert(ipcd_total(IPCD_WADMIT_PAUSED_MS) >= pm0 + 80 && ipcd_total(IPCD_WADMIT_PAUSED_MS) < pm0 + 5000);
+    assert(ipcw_get(3, IPCW_ADMIT_PAUSED_MS) - wpm3 == ipcd_total(IPCD_WADMIT_PAUSED_MS) - pm0 && ipcw_get(1, IPCW_ADMIT_PAUSED_MS) == wpm1);
     /* another router's entry is not this queue's */
     assert(reply_admit(&pass, sv[0], -1) && reply_admit(&pass, -1, 1));
 
@@ -3056,6 +3066,7 @@ static void test_reply_admission(void) {
     s.drained_ms -= 600;                                                     /* (not read empty for 600 ms) */
     assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && !s.waiting && !s.paused && pass.adm_nwait == 0);
     assert(ipcd_total(IPCD_WADMIT_STALE) == st0 + 3 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) < 0);
+    assert(ipcw_get(3, IPCW_ADMIT_STALE) == ws3 + 3 && ipcw_get(1, IPCW_ADMIT_STALE) == ws1);
     /* not paused: queries are never dropped, however long since it was read empty */
     for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
     s.drained_ms = pass.adm_now - 5000;
@@ -3400,11 +3411,14 @@ static void test_async_admit(void) {
     g_reply_admit = on0;
     /* the counters: losses, in ipc.dropped.total, by name */
     const uint64_t l0 = ipcd_total(IPCD_WASYNC_LATE), b0 = ipcd_total(IPCD_WASYNC_BEHIND), f0 = ipcd_total(IPCD_WASYNC_FULL);
-    async_drop_note(ASYNC_ADMIT_LATE);
-    async_drop_note(ASYNC_ADMIT_BEHIND);
-    async_drop_note(ASYNC_ADMIT_BEHIND);
-    async_drop_note(ASYNC_ADMIT_FULL);
-    assert(ipcd_total(IPCD_WASYNC_LATE) == l0 + 1 && ipcd_total(IPCD_WASYNC_BEHIND) == b0 + 2 && ipcd_total(IPCD_WASYNC_FULL) == f0 + 1);
+    const uint64_t wa2 = ipcw_get(2, IPCW_ASYNC_DROPPED), wa0 = ipcw_get(0, IPCW_ASYNC_DROPPED);
+    async_drop_note(ASYNC_ADMIT_LATE, 2);
+    async_drop_note(ASYNC_ADMIT_BEHIND, 2);
+    async_drop_note(ASYNC_ADMIT_BEHIND, 2);
+    async_drop_note(ASYNC_ADMIT_FULL, 2);                                      /* (the full queue: not per worker) */
+    async_drop_note(ASYNC_ADMIT_LATE, -1);                                     /* (a TCP query: no worker's queue) */
+    assert(ipcd_total(IPCD_WASYNC_LATE) == l0 + 2 && ipcd_total(IPCD_WASYNC_BEHIND) == b0 + 2 && ipcd_total(IPCD_WASYNC_FULL) == f0 + 1);
+    assert(ipcw_get(2, IPCW_ASYNC_DROPPED) == wa2 + 3 && ipcw_get(0, IPCW_ASYNC_DROPPED) == wa0 && ipcw_get(-1, IPCW_ASYNC_DROPPED) == 0);
     assert(ipcd_is_loss(IPCD_WASYNC_LATE) && ipcd_is_loss(IPCD_WASYNC_BEHIND));
     char out[8192];
     const size_t ol = ipcd_format(out, sizeof(out));
@@ -4126,7 +4140,7 @@ static void test_router_reply_fd_and_budget(void) {
     assert(be_udp_budget(1, 1, 1, 1024, err, sizeof(err)));                   /* (a small server under a low limit still starts) */
 
     /* karictl ipcstats: the queries of each worker (one writer per slot) with udp-receive backend only; the drops of the worker's own sockets */
-    static char fb[24576];                                                     /* (the control thread's buffer: dns_server_core.c "ipcstats") */
+    static char fb[65536];                                                     /* (the control thread's buffer: dns_server_core.c "ipcstats") */
     const uint64_t w1 = ipcd_wrecv(1);
     ipcd_wrecv_add(1, 5);
     ipcd_wrecv_add(1, 0);
@@ -4150,6 +4164,24 @@ static void test_router_reply_fd_and_budget(void) {
     snprintf(want, sizeof(want), "ipcworker.1.stolen=%llu\nipcworker.1.lent=%llu\n", (unsigned long long)steal_stolen(1), (unsigned long long)steal_lent(1));
     assert(strstr(fb, want) && strstr(fb, "ipcworker.0.stolen=") && strstr(fb, "ipcworker.2.lent=") && steal_stolen(-1) == 0 &&
            steal_lent(KARIDNS_WORKER_THREADS_MAX) == 0);
+    /* 0.7: the reply-admission counters of each worker, after its lent line; a value moved on worker 1 shows there and in no other worker's line */
+    ipcw_add(1, IPCW_ADMIT_PAUSED, 2);
+    ipcw_add(1, IPCW_ADMIT_PAUSED_MS, 7);
+    ipcw_add(1, IPCW_ADMIT_STALE, 3);
+    ipcw_add(1, IPCW_ASYNC_DROPPED, 4);
+    ipcw_add(1, IPCW_REPLY_FULL, 5);
+    ipcw_add(-1, IPCW_REPLY_FULL, 9);
+    ipcw_add(KARIDNS_WORKER_THREADS_MAX, IPCW_REPLY_FULL, 9);
+    assert(ipcw_get(-1, IPCW_REPLY_FULL) == 0 && ipcw_get(KARIDNS_WORKER_THREADS_MAX, IPCW_REPLY_FULL) == 0);
+    fl = ipcd_format(fb, sizeof(fb));
+    const char *lines[] = { "admit_paused", "admit_paused_ms", "admit_dropped_stale", "async_dropped", "reply_dropped_full" };
+    const ipcw_t ids[] = { IPCW_ADMIT_PAUSED, IPCW_ADMIT_PAUSED_MS, IPCW_ADMIT_STALE, IPCW_ASYNC_DROPPED, IPCW_REPLY_FULL };
+    for (int w = 0; w < 3; w++)
+        for (int k = 0; k < 5; k++) {
+            snprintf(want, sizeof(want), "\nipcworker.%d.%s=%llu\n", w, lines[k], (unsigned long long)ipcw_get(w, ids[k]));
+            assert(strstr(fb, want));
+        }
+    assert(ipcw_get(1, IPCW_ADMIT_PAUSED) >= 2 && ipcw_get(1, IPCW_REPLY_FULL) >= 5 && !strstr(fb, "ipcworker.3.admit_paused="));
     const char *dt = strstr(fb, "ipc.dropped.total=");
     uint64_t sum = 0;
     for (int i = 0; i < IPCD_COUNT; i++)
@@ -4157,7 +4189,10 @@ static void test_router_reply_fd_and_budget(void) {
     assert(dt && strtoull(dt + strlen("ipc.dropped.total="), NULL, 10) == sum);   /* (the worker queries are not drops; the new drops are) */
     g_num_workers = KARIDNS_WORKER_THREADS_MAX;                                 /* (the reply of 128 workers fits the control thread's buffer) */
     fl = ipcd_format(fb, sizeof(fb));
-    assert(strstr(fb, "ipcworker.127.queries=") && strstr(fb, "ipcworker.127.lent=") && strstr(fb, "ipcbuf.udp.snd.got=") && fl < sizeof(fb));
+    for (int k = 0; k < 5; k++) ipcw_add(127, ids[k], UINT64_MAX / 4);         /* (the longest values: all 128 workers' lines, eight each, fit the buffer) */
+    fl = ipcd_format(fb, sizeof(fb));
+    assert(strstr(fb, "ipcworker.127.queries=") && strstr(fb, "ipcworker.127.lent=") && strstr(fb, "ipcworker.127.reply_dropped_full=") &&
+           strstr(fb, "ipcbuf.udp.snd.got=") && fl < sizeof(fb));
     g_num_workers = saved_workers;
     g_be_udp_count = saved_count;
     printf("  -> router_reply_fd / be_udp_reply_router / be_udp_budget passed.\n");

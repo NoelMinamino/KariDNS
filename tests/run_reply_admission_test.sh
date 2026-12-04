@@ -85,6 +85,8 @@ chmod 600 "$T/karictl.conf"
 ctl() { "$KARICTL" -s "$CTRL_SOCK" -f "$T/karictl.conf" "$@"; }
 ipcv() { ctl ipcstats 2>/dev/null | sed -n "s/^ipc\\.$1=//p" | head -1; }
 kv() { echo "$1" | tr ' ' '\012' | sed -n "s/^$2=//p" | head -1; }
+snapv() { printf '%s\n' "$SNAP" | sed -n "s/^$1=//p" | head -1; }                                        # a line of the snapshot of run()
+wsum() { printf '%s\n' "$SNAP" | awk -F= -v n="$1" '$1 ~ ("^ipcworker\\.[0-9]+\\." n "$") { t += $2 } END { print t + 0 }'; }   # the per-worker lines of one name, added up
 cat > "$T/karidns.conf" <<EOF
 options {
     port $PORT;
@@ -122,9 +124,11 @@ run() {
     if [ "$(kv "$OUT" intime)" != 5 ]; then bad "$1: the server does not answer" "$OUT
 $(tail -5 "$LOG")"; stop_server; return 1; fi
     OUT=$(perl "$CLIENT" "$PORT" "${3:-$RATE}" "${4:-$SECS}" "${5:-4}" "${6:-example.test}")
-    PAUSED=$(ipcv worker.admit.paused); STALE=$(ipcv worker.admit.dropped_stale); FULL=$(ipcv worker.reply.dropped_full)
-    ALATE=$(ipcv worker.async.dropped_late); ABEHIND=$(ipcv worker.async.dropped_behind)
-    echo "  $1: $OUT; worker.admit.paused=$PAUSED paused_ms=$(ipcv worker.admit.paused_ms) dropped_stale=$STALE worker.reply.dropped_full=$FULL async.dropped_late=$ALATE async.dropped_behind=$ABEHIND"
+    SNAP=$(ctl ipcstats 2>/dev/null)          # (one snapshot: the totals and the per-worker lines are read together)
+    PAUSED=$(snapv ipc.worker.admit.paused); STALE=$(snapv ipc.worker.admit.dropped_stale); FULL=$(snapv ipc.worker.reply.dropped_full)
+    PMS=$(snapv ipc.worker.admit.paused_ms); ALATE=$(snapv ipc.worker.async.dropped_late); ABEHIND=$(snapv ipc.worker.async.dropped_behind)
+    echo "  $1: $OUT; worker.admit.paused=$PAUSED paused_ms=$PMS dropped_stale=$STALE worker.reply.dropped_full=$FULL async.dropped_late=$ALATE async.dropped_behind=$ABEHIND"
+    echo "      per worker: $(printf '%s\n' "$SNAP" | grep -E '^ipcworker\.[0-9]+\.(admit_|async_dropped|reply_dropped)' | tr '\n' ' ')"
     stop_server
 }
 
@@ -140,6 +144,10 @@ IB=$(kv "$OUT" intime); LB=$(kv "$OUT" late)
 [ $((LB * 10)) -le $((IB + LB)) ] && ok "B: few late answers ($LB of $((IB + LB)))" || bad "B: $LB of $((IB + LB)) answers late" "$OUT"
 [ "${PAUSED:-0}" -gt 0 ] && ok "B: the worker stopped reading while its replies waited (worker.admit.paused=$PAUSED)" || bad "B: worker.admit.paused did not move" "$OUT"
 [ "${FULL:-0}" = 0 ] && ok "B: no reply dropped at the queue to the router (worker.reply.dropped_full=0)" || bad "B: worker.reply.dropped_full=$FULL" "$OUT"
+# the per-worker lines add up to the totals
+[ -n "$PAUSED" ] && [ "$(wsum admit_paused)" = "$PAUSED" ] && [ "$(wsum admit_paused_ms)" = "$PMS" ] && [ "$(wsum admit_dropped_stale)" = "$STALE" ] && [ "$(wsum reply_dropped_full)" = "$FULL" ] \
+    && ok "B: ipcworker.<w>.admit_paused / admit_paused_ms / admit_dropped_stale / reply_dropped_full add up to the totals ($PAUSED / $PMS / $STALE / $FULL)" \
+    || bad "B: the per-worker admission lines do not add up to the totals" "$SNAP"
 
 echo
 echo "== router fairness: 2000 queries in 0.5 s to a router that sends about 1000 replies/s, the admission off"
@@ -162,6 +170,9 @@ if [ -n "$MOK" ]; then
     [ $((LD * 50)) -le $((ID + LD)) ] && ok "D: few late forward answers ($LD of $((ID + LD)))" || bad "D: $LD of $((ID + LD)) forward answers late" "$OUT"
     [ $((${ALATE:-0} + ${ABEHIND:-0})) -gt 0 ] && ok "D: the forward queries that could not be answered in time were dropped and counted (dropped_late=$ALATE dropped_behind=$ABEHIND)" \
         || bad "D: no async drop counted (dropped_late=$ALATE dropped_behind=$ABEHIND)" "$OUT"
+    [ "$(wsum async_dropped)" = "$((${ALATE:-0} + ${ABEHIND:-0}))" ] && [ "$(wsum admit_paused)" = "$PAUSED" ] \
+        && ok "D: ipcworker.<w>.async_dropped adds up to dropped_late + dropped_behind ($(wsum async_dropped)) and admit_paused to its total" \
+        || bad "D: the per-worker async_dropped ($(wsum async_dropped)) / admit_paused do not add up to the totals" "$SNAP"
 else
     bad "D: the mock forwarder does not answer" "$(tail -5 "$T/mock.log")"
 fi
