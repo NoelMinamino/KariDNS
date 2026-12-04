@@ -330,6 +330,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A worker paused by the reply admission is no longer left alone with its socket** (#PR, re-audit R-I6 and R-I7; `udp-receive backend`):
+  - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
+    its socket exactly while it could not; the mark now stays until a read comes back short (as docs/karidns.md says), and their empty reads count
+    for the paused worker, so its queries are not dropped as stale when it opens again (`worker.admit.dropped_stale`).
+  - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
+    an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
+    now keeps the latest time (an entry idle for more than 10 s takes any).
+  - A worker whose own replies wait for its router looks at the others' sockets every 1 ms instead of every 100 µs, and a worker that ends clears
+    its marks.
 - **Text RDATA that was accepted although it is invalid is an error of its line** (#383, re-audit L-2, follow-up of #381): an X25 address that is not at least 4 decimal
   digits (RFC 1183 §3.1, as BIND), a GPOS value that is not a decimal number (RFC 1712 §3), a type name in an RRSIG, NSEC,
   NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (it was skipped, so the bit map lost the type; RFC 4034 §3.2, §4.2, RFC 3597 §5), and an A6 without
