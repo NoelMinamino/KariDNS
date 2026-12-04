@@ -13,6 +13,7 @@ export function aboutView(ctx) {
   const root = h('section', { class: 'card', 'aria-labelledby': 'about-title' }, h('h1', { id: 'about-title' }, t('about.title')), body);
   api.get('/version').then((v) => {
     session.state.version = v;
+    ctx.refreshBanner?.();         // (the frame is drawn already: its "service updated" banner, without drawing this page again)
     const rows = [
       [t('about.gui'), GUI_VERSION],
       [t('about.service'), v.version],

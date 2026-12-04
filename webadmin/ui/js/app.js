@@ -142,12 +142,24 @@ export function createApp(env) {
       head.push(h('div', { class: 'who' }, h('span', null, ...i18n.parts('app.signed-in', { name: h('strong', null, renderText(me.display_name ?? me.name)) })),
         h('button', { type: 'button', on: { click: () => session.logout(false).catch((e) => ctx.announce(i18n.errorText(e), 'assertive')) } }, t('app.logout'))));
     }
-    const banners = [];
-    const v = session.state.version;
-    if (v && v.version !== GUI_VERSION) banners.push(h('p', { class: 'banner', role: 'alert' }, t('app.reload'), ' ', h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('app.reload-now'))));
-    fill(root, skip, h('header', { class: 'top' }, head), banners, main, h('footer', null, t('app.footer', { version: GUI_VERSION })));
+    bannerSlot = h('div', null);
+    refreshBanner();
+    fill(root, skip, h('header', { class: 'top' }, head), bannerSlot, main, h('footer', null, t('app.footer', { version: GUI_VERSION })));
     return main;
   }
+
+  // the "service updated" banner, drawn again without touching the view under it (the version can come after the screen: the late GET /version, the About page)
+  let bannerSlot = null;
+  function refreshBanner() {
+    if (bannerSlot === null) return;
+    const v = session.state.version;
+    fill(bannerSlot, v && v.version !== GUI_VERSION ? h('p', { class: 'banner', role: 'alert' }, t('app.reload'), ' ', h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('app.reload-now'))) : null);
+  }
+  ctx.refreshBanner = refreshBanner;
+
+  // input the person made on the screen that is drawn (reset by every drawing): the late version does not draw it again over that
+  let touched = false;
+  for (const ev of ['input', 'change']) root.addEventListener(ev, () => { touched = true; });
 
   function mount(title, v) {
     swap(v);
@@ -174,6 +186,7 @@ export function createApp(env) {
 
   function render() {
     drawnKey = keyOf();
+    touched = false;
     if (startError) {
       simple(t('app.name'), h('p', { class: 'msg error', role: 'alert' }, i18n.errorText(startError)), h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('common.try-again')));
       return;
@@ -266,7 +279,7 @@ export function createApp(env) {
   // done (before it the service answers 403): after a sign-in, after the TOTP confirmation, after a sign-in in another tab.  The screen of the new session is drawn
   // when it has come (or failed), once: never first without it and then again under the person, and never left drawn without it.  A service or a proxy that does not
   // answer must not keep the old screen until the request's own timeout (api.js, 60 s): after VERSION_WAIT_MS the screen is drawn without the version, as when it
-  // failed, and drawn again with it when it comes.
+  // failed, and drawn again with it when it comes (when nothing was typed on it meanwhile).
   let versionWait = null;
   function drawWithVersion() {
     if (versionWait) return;
@@ -278,7 +291,12 @@ export function createApp(env) {
     versionWait = session.loadVersion().then(() => true, () => false).then((got) => {
       timers.clearTimeout(deadline);
       versionWait = null;
-      if (keyOf() !== drawnKey || (early && got && status() === 'in')) render();
+      if (keyOf() !== drawnKey) render();
+      else if (early && got && status() === 'in') {
+        // drawn without the version at the deadline: draw it again with it, unless the person has typed on it meanwhile (the whole screen would lose that and the focus):
+        // then only what the version decides in the frame (the banner) is updated, and the rest has it at the next drawing
+        if (touched) refreshBanner(); else render();
+      }
     });
   }
   session.on('change', () => {
