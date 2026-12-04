@@ -330,16 +330,26 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A worker paused by the reply admission is no longer left alone with its socket** (#402, re-audit R-I6 and R-I7; `udp-receive backend`):
+- **A worker paused by the reply admission is no longer left alone with its socket, and the admission also bounds how much waits for the router** (#402, re-audit R-I6 and R-I7; `udp-receive backend`):
   - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
-    its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all; an admission pause now
-    marks the socket, the mark stays until a read comes back short (as docs/karidns.md says), and their empty reads count
-    for the paused worker, so its queries are not dropped as stale when it opens again (`worker.admit.dropped_stale`).
+    its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all. A pause now marks the
+    socket busy and paused until the worker reads it again. A paused socket is read only by workers whose replies go to another router (one of the
+    same router would only add to the router that is behind), only while their own replies would wait at most 50 ms with one more batch, and what
+    waited in it 500 ms or more is read without an answer, as its own worker would (`worker.admit.dropped_stale`); their empty reads count for the
+    paused worker, so its queries are not dropped as stale when it opens again.
+  - The admission looked only at the age of the oldest reply that waits for the router, so a worker with a backlog to read could put seconds of its
+    router's work into its queue within one 200 ms window, and those answers left after the client's 1 s. Each reply now carries a number, the
+    router hands back the last one it took, and the worker also stops reading from 20 ms on when what waits would take the router 200 ms or more at
+    the rate it has been taking them.
+  - A router read one worker's queue of replies until it was empty, so a worker that kept it fed held the router while the replies of its other
+    workers aged; it now reads at most 4 batches from one queue (or one of its sockets) and serves the others before it comes back.
+  - A pause that begins right after the socket was read empty counts the age of what waits from its start; it counted from the last empty read, so
+    the first pause after more than 500 ms of idle dropped every query that came in as stale when the worker read again, fresh ones too. After full
+    batches the last empty read stays the bound, as the socket may hold queries of any age (a receive time per query would be exact but cost 4 to
+    10 % more worker CPU per query).
   - The router handed back the time of the last reply frame it took; a worker's queue also carries the replies of program and forward zones, sent by
     an asynchronous thread and stamped a little earlier, so an older time could follow a newer one and keep the worker paused for good. The router
     now keeps the latest time, however far behind it is (only an entry idle for 24.8 days or more, which looks later than any new time, takes any).
-  - A pause counts the age of what waits in the socket from the pause's start; it counted from the last empty read, so the first pause after more
-    than 500 ms of idle (or of full batches) dropped every query that came in as stale when the worker read again, fresh ones too.
   - A worker whose own replies wait for its router looks at the others' sockets every 1 ms instead of every 100 µs, and a worker that ends clears
     its marks.
   - With several listen addresses marked busy (IPv4 and IPv6), the thieves read the address that they read longest ago (one never read first)
