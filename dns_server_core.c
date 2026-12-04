@@ -8049,6 +8049,49 @@ int be_udp_reply_router(int worker, int routers) {
   return routers > 0 && worker >= 0 ? worker % routers : 0;
 }
 
+/* ---- 0.7 router fairness (dns_server_internal.h router_fair_t) ----
+ * A router read one worker's reply queue until a read came back short.  A worker that keeps its queue fed (a thief whose admission is open, or one
+ * reading a backlog) held its router that way, and the other workers of that router aged past REPLY_ADMIT_MS and paused (measured 2026-12-04 under
+ * a starved router, 2 routers / 4 workers: late answers 2.6-5.5 k with the cap against 34-52 k without, in time 822-840 k against 780-793 k of 1.2 M;
+ * no visible cost at 760k qps).  Four batches per queue per turn: 1, 2 and 8 were measured too and were no better (planning/results/
+ * 2026-12-04_pr402_load (e), on main before #402; the gain held with #402's other changes in (g)).  The turn counter wraps after 2^32 turns: a queue then skipped for one turn is read in the next */
+void router_fair_init(router_fair_t *rf, int workers) {
+  memset(rf, 0, sizeof(*rf));
+  rf->lim = MAX_BIND_ADDRS + (workers < 0 ? 0 : workers < KARIDNS_WORKER_THREADS_MAX ? workers : KARIDNS_WORKER_THREADS_MAX);
+}
+
+bool router_fair_turn(router_fair_t *rf) {
+  rf->turn++;
+  return rf->npend > 0;
+}
+
+void router_fair_take(router_fair_t *rf, uintptr_t ud) {
+  if (ud >= (uintptr_t)rf->lim) return;
+  rf->served[ud] = rf->turn;
+  if (rf->pend[ud]) {
+    rf->pend[ud] = false;
+    rf->npend--;
+  }
+}
+
+void router_fair_cut(router_fair_t *rf, uintptr_t ud) {
+  if (ud >= (uintptr_t)rf->lim || rf->pend[ud]) return;
+  rf->pend[ud] = true;
+  rf->npend++;
+}
+
+int router_fair_next(router_fair_t *rf) {
+  if (rf->npend <= 0 || rf->lim <= 0) return -1;
+  for (int s = 0; s < rf->lim; s++) {
+    const int u = (rf->cur + s) % rf->lim;
+    if (rf->pend[u] && rf->served[u] != rf->turn) {
+      rf->cur = (u + 1) % rf->lim;
+      return u;
+    }
+  }
+  return -1;
+}
+
 /* The descriptor a router sends a worker's reply on.  sock_fd_idx comes from the Backend, which the router does not trust: an index outside the router's
  * table, a worker that does not exist, or the socket of a worker whose replies go to another router (the router closed that descriptor) gives -1, and
  * the caller drops the reply and counts it (IPCD_RREP_BADSOCK).  With udp-receive backend the first g_be_udp_count indices are the listen addresses
@@ -8318,6 +8361,8 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   int rr = 0; // ラウンドロビン分配用
   ipcd_set_self(router_id);   // 0.7: what this router drops is counted in its own slot of the shared area
   struct kevent ev_list[128];
+  router_fair_t fair;                 /* 0.7: at most ROUTER_FAIR_BATCHES batches per queue per turn (router_fair_t) */
+  router_fair_init(&fair, g_num_workers);
   syslog(LOG_NOTICE, "[Frontend %d] UDP Router process started.", router_id);
   char router_who[24];
   snprintf(router_who, sizeof(router_who), "Frontend %d", router_id);
@@ -8331,15 +8376,25 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
      * (seen on the 14.4 CI runners: STAT W, free memory 300 MB); the replies of its workers then waited in the IPC until the swapper read it back from the disk, seconds on a
      * busy disk.  A router that wakes every second is never asleep that long.  (FreeBSD 15 no longer swaps out processes.)  The cost: one empty kevent() a second. */
     const struct timespec aux_wake = { KARIDNS_AUX_WAKE_MS / 1000, (KARIDNS_AUX_WAKE_MS % 1000) * 1000000L };
-    int n = kevent(kq, NULL, 0, ev_list, 128, &aux_wake);
+    static const struct timespec no_wait = { 0, 0 };
+    int n = kevent(kq, NULL, 0, ev_list, 128, router_fair_turn(&fair) ? &no_wait : &aux_wake);   /* (a queue cut short: no new event will come for it) */
     if (n < 0) {
       if (errno == EINTR)
         continue;
       break;
     }
 
-    for (int i = 0; i < n; i++) {
-      uintptr_t ud = (uintptr_t)ev_list[i].udata;
+    /* the turn's events, then the queues cut short and not read in this turn (router_fair_next()) */
+    for (int i = 0;; i++) {
+      uintptr_t ud;
+      if (i < n) {
+        ud = (uintptr_t)ev_list[i].udata;
+      } else {
+        const int u = router_fair_next(&fair);
+        if (u < 0) break;
+        ud = (uintptr_t)u;
+      }
+      router_fair_take(&fair, ud);
       if (ud == 1000) {
         if (router_id == 0) {
           while (1) {
@@ -8367,6 +8422,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
         /* only a wildcard socket is given room for the destination cmsg (open_router_udp_sockets() asked for it there only) */
         const bool want_dst = local_udp_is_wildcard[ud];
         const router_src_t *const bound_src = &local_udp_src[ud];
+        int fair_batches = 0;
         while (1) {
           for (int k = 0; k < UDP_BATCH_SIZE; k++) {
             udp_ipc_t *msg = (udp_ipc_t *)fctx->rx_buffers[k];
@@ -8399,6 +8455,10 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           }
           if (udp_batch_drained(n_recv))
             break;   // the queue was emptied by this batch (EV_CLEAR: a datagram that comes later raises the event again)
+          if (++fair_batches >= ROUTER_FAIR_BATCHES) {
+            router_fair_cut(&fair, ud);   /* (0.7: the other queues first; data left raises no new event: remembered) */
+            break;
+          }
         }
       } else if (ud == 999 && router_id == 0) {
         // (2) Notify Outbound -> Pre-opened UDP Sockets (Capsicum safe)
@@ -8583,6 +8643,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
         // (3) IPC Inbound from Backend -> UDP Outbound (recvmmsg / sendmmsg バッチ化)
         int worker_idx = ud - MAX_BIND_ADDRS;
         int fd = g_ipc_fds[router_id][worker_idx][0];
+        int fair_batches = 0;
         while (1) {
           for (int k = 0; k < UDP_BATCH_SIZE; k++) {
             fctx->ipc_rx_iov[k].iov_len = sizeof(fctx->ipc_rx_buffers[k]);
@@ -8715,6 +8776,10 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           reply_seen_publish(router_id, worker_idx, seen_ms);   /* (0.7 reply admission: after the replies were sent on to the clients) */
           if (udp_batch_drained(n_recv))
             break;   // (as for the UDP sockets above)
+          if (++fair_batches >= ROUTER_FAIR_BATCHES) {
+            router_fair_cut(&fair, ud);   /* (as for the UDP sockets above) */
+            break;
+          }
         }
       }
     }

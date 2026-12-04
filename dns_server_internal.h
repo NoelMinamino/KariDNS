@@ -1936,6 +1936,25 @@ enum { UDP_RX_OK = 0, UDP_RX_TRUNC = 1, UDP_RX_SHORT = 2 };
 int udp_ipc_from_recv(udp_ipc_t *msg, const struct msghdr *mh, size_t len, int32_t sock_idx, bool want_dst, const router_src_t *bound_src);
 int router_reply_fd(int worker_idx, int32_t sock_idx, const int *local_fds, int num_local);
 int be_udp_reply_router(int worker, int routers);
+/* 0.7 router fairness (run_frontend_router()): a router reads at most ROUTER_FAIR_BATCHES batches from one worker's reply queue, or from one of its own
+ * UDP sockets (udp-receive frontend), per turn of its event loop; a queue cut short is remembered (its descriptor is EV_CLEAR: data left raises no new
+ * event) and read again, round the queues, after the turn's events, and the next kevent() does not block while one is remembered.  Index: the
+ * kevent udata (a socket < MAX_BIND_ADDRS, worker w's queue MAX_BIND_ADDRS + w).  On the router's stack: no allocation */
+#define ROUTER_FAIR_BATCHES 4
+#define ROUTER_FAIR_N (MAX_BIND_ADDRS + KARIDNS_WORKER_THREADS_MAX)
+typedef struct {
+  uint32_t turn;                     /* the turn of the event loop (router_fair_turn()) */
+  int lim;                           /* the indexes in use: MAX_BIND_ADDRS + the workers */
+  int cur;                           /* where the next round of remembered queues starts */
+  int npend;                         /* the queues remembered */
+  bool pend[ROUTER_FAIR_N];          /* cut short with data left */
+  uint32_t served[ROUTER_FAIR_N];    /* the turn it was last read in */
+} router_fair_t;
+void router_fair_init(router_fair_t *rf, int workers);
+bool router_fair_turn(router_fair_t *rf);                 /* a new turn: true = a queue is remembered (kevent() must not block) */
+void router_fair_take(router_fair_t *rf, uintptr_t ud);   /* queue ud is read in this turn (an event, or router_fair_next()) */
+void router_fair_cut(router_fair_t *rf, uintptr_t ud);    /* ... and was cut short after ROUTER_FAIR_BATCHES with data left */
+int router_fair_next(router_fair_t *rf);                  /* a remembered queue not read in this turn yet (round the queues), or -1 */
 bool be_udp_budget(int workers, int addrs, int routers, long long nofile, char *err, size_t errlen);
 bool open_backend_udp_sockets(server_config_t *cfg, int num_workers, char *err, size_t errlen);
 void be_udp_close_all(void);

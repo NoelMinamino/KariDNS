@@ -3063,6 +3063,58 @@ static void test_reply_admission(void) {
     printf("  -> reply admission passed.\n");
 }
 
+/* 0.7 router fairness (router_fair_t): the bookkeeping of the router's event loop.  A turn reads the queues that have an event, then each queue cut short
+ * (after ROUTER_FAIR_BATCHES batches with data left) that was not read in this turn, round the queues; the next kevent() must not block while one is
+ * remembered; a queue read again and emptied is forgotten.  (The loop itself: run_reply_admission_test.sh and the load tests.) */
+static void test_router_fair(void) {
+    printf("[TEST] Server Core: router fairness: the queues cut short are remembered and read round the queues...\n");
+    static router_fair_t rf;
+    router_fair_init(&rf, 4);
+    assert(rf.lim == MAX_BIND_ADDRS + 4 && rf.npend == 0);
+    assert(!router_fair_turn(&rf) && router_fair_next(&rf) == -1);           /* (nothing remembered: kevent() may block) */
+    const uintptr_t q0 = MAX_BIND_ADDRS, q1 = MAX_BIND_ADDRS + 1, q3 = MAX_BIND_ADDRS + 3;
+    /* turn 1: events for queues 0 and 1 and socket 2; queue 0 and socket 2 are cut short */
+    router_fair_take(&rf, q0); router_fair_cut(&rf, q0);
+    router_fair_take(&rf, q1);
+    router_fair_take(&rf, 2); router_fair_cut(&rf, 2);
+    router_fair_cut(&rf, 2);                                                 /* (twice: once) */
+    assert(rf.npend == 2);
+    assert(router_fair_next(&rf) == -1);                                     /* (both read in this turn already: not twice in one turn) */
+    /* turn 2: no event (kevent() did not block); the two remembered ones are read in index order from where the round stands */
+    assert(router_fair_turn(&rf));
+    int u = router_fair_next(&rf);
+    assert(u == 2);
+    router_fair_take(&rf, (uintptr_t)u);                                     /* (emptied: forgotten) */
+    u = router_fair_next(&rf);
+    assert(u == (int)q0);
+    router_fair_take(&rf, (uintptr_t)u); router_fair_cut(&rf, (uintptr_t)u);  /* (cut short again) */
+    assert(router_fair_next(&rf) == -1 && rf.npend == 1);
+    /* turn 3: an event for queue 3 that is cut short too; then queue 0 (remembered) after the event; the round goes on after 0 */
+    assert(router_fair_turn(&rf));
+    router_fair_take(&rf, q3); router_fair_cut(&rf, q3);
+    assert(router_fair_next(&rf) == (int)q0);
+    router_fair_take(&rf, q0);
+    assert(router_fair_next(&rf) == -1 && rf.npend == 1);
+    /* turn 4: queue 3 has an event as well as being remembered: read once; nothing left */
+    assert(router_fair_turn(&rf));
+    router_fair_take(&rf, q3);
+    assert(router_fair_next(&rf) == -1 && rf.npend == 0 && !router_fair_turn(&rf));
+    /* the round: three remembered, read from after the last one read */
+    router_fair_cut(&rf, 1); router_fair_cut(&rf, q1); router_fair_cut(&rf, q3);
+    rf.cur = (int)q1;
+    assert(router_fair_turn(&rf));
+    assert(router_fair_next(&rf) == (int)q1 && router_fair_next(&rf) == (int)q3 && router_fair_next(&rf) == 1);
+    /* indexes that are no queue (the router's other events: 999, 1000, 1001; a worker that does not exist) are left alone */
+    router_fair_init(&rf, 4);
+    router_fair_take(&rf, 999); router_fair_cut(&rf, 999); router_fair_cut(&rf, MAX_BIND_ADDRS + 4); router_fair_cut(&rf, 1000);
+    assert(rf.npend == 0 && !router_fair_turn(&rf));
+    router_fair_init(&rf, KARIDNS_WORKER_THREADS_MAX + 5);
+    assert(rf.lim == ROUTER_FAIR_N);
+    router_fair_init(&rf, -1);
+    assert(rf.lim == MAX_BIND_ADDRS);
+    printf("  -> router fairness passed.\n");
+}
+
 // ----------------------------------------------------------------------------
 // ipc_send_spill (0.7): a worker whose queue is full does not lose the batch; the counters say what was lost
 // ----------------------------------------------------------------------------
@@ -10017,6 +10069,7 @@ int main(void) {
     test_ipc_reply_flush();
     test_ipc_reply_backpressure();
     test_reply_admission();
+    test_router_fair();
     test_router_send_clients();
     test_ipc_send_spill();
     test_sockbuf_set();
