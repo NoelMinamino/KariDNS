@@ -3051,6 +3051,32 @@ static void test_reply_admission(void) {
     s.drained_ms = pass.adm_now - 300;
     assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);
     assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
+    /* the stale clock of a pause that begins: after a full batch (taken, not read empty since) the last empty read stays the bound, as the source may
+     * hold a backlog of unknown age, so what waits is dropped on resume once that read is QUERY_ADMIT_MS old; after a short read (or none) the pause
+     * counts from its start, so a pause shorter than QUERY_ADMIT_MS drops nothing */
+    admit_src_t c;
+    memset(&c, 0, sizeof(c));
+    const uint32_t empty_at = admit_now_ms() - 400;
+    c.drained_ms = empty_at;
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && c.drained_ms == empty_at);   /* (open: a batch taken; it came back full) */
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);                       /* (a reply the router does not take) */
+    usleep(250000);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == empty_at && pass.adm_nwait == 1);   /* (not from now) */
+    for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, ((const udp_ipc_t *)rb)->sent_ms);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && pass.adm_nwait == 0);   /* (read empty 650 ms ago: dropped) */
+    assert(ipcd_total(IPCD_WADMIT_STALE) == st0 + 5 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) < 0);
+    memset(&c, 0, sizeof(c));
+    c.drained_ms = admit_now_ms() - 400;                                     /* (read empty, short, 400 ms ago; nothing taken since) */
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    usleep(250000);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == pass.adm_now);   /* (from now) */
+    for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, ((const udp_ipc_t *)rb)->sent_ms);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 5);   /* (paused ~0 ms: kept) */
+    assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
     /* the counters in ipcstats: the pauses are not losses, the stale queries are */
     char out[8192];
     const size_t ol = ipcd_format(out, sizeof(out));

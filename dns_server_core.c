@@ -2622,10 +2622,17 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
       s->waiting = true;
       pass->adm_nwait++;
     }
-    /* A pause that begins counts from now, not from the last empty read: the socket was read (or empty) up to now, so what waits in it is younger
-     * than this pause.  Counted from an empty read that lay long back (an idle socket, a long run of full batches), the first pause of any length
-     * dropped everything that came during it as stale, the queries of the first 500 ms too. */
-    if (!s->paused) s->drained_ms = pass->adm_now;
+    /* The stale clock of a pause that begins: the only sound bound on the age of what waits in the source is the last time it was read empty.
+     * - Its last batch came back short (or it was never read): it was emptied then, and what came since raised the event that brought the worker here
+     *   (EV_CLEAR), so it is about as old as this pause: counted from now.  An idle socket's first query is not stale because the last empty read
+     *   lay long back.
+     * - Its last batch was full (taken): it holds a backlog of unknown age, possibly seconds of queries (udp-recvbuf-size), so the clock stays at the
+     *   last empty read (or a thief's, steal_emptied_take()).  Counted from the pause instead (as #402 first did), pauses shorter than QUERY_ADMIT_MS
+     *   under sustained overload never dropped anything and the head of the socket aged past the client's 1 s: most answers came late (measured
+     *   2026-12-04, planning/results/2026-12-04_pr402_load (c)).
+     * A receive time per query (SO_TIMESTAMP on the worker sockets) would be exact, but it cost +4 to +10 % worker CPU per query at 760k qps and
+     * lowered the capacity (same results, (f)): rejected. */
+    if (!s->paused && (!s->taken || s->drained_ms == 0)) s->drained_ms = pass->adm_now;   /* (never read empty yet: from now) */
     s->paused = true;
     return false;
   }
@@ -2634,11 +2641,13 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
     pass->adm_nwait--;
   }
   if (s->paused && (int32_t)(pass->adm_now - s->drained_ms) >= QUERY_ADMIT_MS) admit_stale_drop(pass, s, in_fd);
+  s->taken = true;                                      /* (until the batch comes back short: admit_src_drained()) */
   return true;
 }
 
 /* The source s was read empty (a short batch) */
 static void admit_src_drained(udp_pass_t *pass, admit_src_t *s) {
+  s->taken = false;
   if (!g_reply_admit) return;
   s->drained_ms = pass->adm_now;
   s->paused = false;

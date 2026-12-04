@@ -339,6 +339,7 @@ typedef struct {
   uint32_t drained_ms;               /* when the worker last read it empty (0: not yet) */
   bool waiting;                      /* not read to the end because the replies waited for the router: read again when they no longer wait */
   bool paused;                       /* left unread by the admission since it was last read empty (only then are its queries looked at for their age) */
+  bool taken;                        /* a batch was taken from it and it was not read empty since (a pause that begins then keeps drained_ms) */
 } admit_src_t;
 /* 0.7 reply admission: a thread's side of one queue to a router (its sends on descriptor fd1 - 1): last_ms, its last send; first_ms, its first send
  * since it last saw the router take everything (0: none); closed_ms, when the admission closed (0: open) */
