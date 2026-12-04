@@ -45,9 +45,13 @@
 #define PARK_UDP_MAX 4096            /* the biggest request that is parked; a bigger one gets the "not ready" answer at once (design 4.1) */
 #define PARK_DEFAULT_MAX 16384       /* entries per worker (database { park-max }); 0.7: 1024 before the O(1) table, whose entries cost about 0.4 KB (park_bytes()) */
 /* 0.7 (#402): the longest a parked query waits, whatever park-timeout says: during any load phase a query is answered within 1 s of its receipt or not
- * at all (an answer after the client's time-out only adds work; it has asked again or given up).  The park starts within milliseconds of the receipt
- * (the worker parks the query it just read), and the answer then still passes the queue to the router, which the reply admission holds to
- * REPLY_ADMIT_MS (200 ms, dns_server_core.c): 800 + 200 = 1000.  Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (j), a loader slower than
+ * at all (an answer after the client's time-out only adds work; it has asked again or given up).  The budget counts from the receipt, as far as the
+ * worker can bound it: a query read from a source the reply admission had left unread may have waited there since the source's stale clock, and
+ * that wait comes off the budget (park_left_ms(), dns_server_core.c); the answer then still passes the queue to the router, which the reply
+ * admission holds to REPLY_ADMIT_MS (200 ms) with the parked UDP queries counted as replies owed (park_table_t.nudp, reply_admit()):
+ * 800 + 200 = 1000.  (Until 2026-12-04 the budget ran from the park and the owed answers were not counted: with every router behind, a cold burst
+ * had answers that waited up to 490 ms unread and up to 1.14 s in the queue to the router, planning/results/2026-12-04_pr402_load (l).)
+ * Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (j), a loader slower than
  * the demand, fetch-rate 100): with park-timeout 1500, 82 % of the parked answers came after 1 s (1.0-1.5 s); with 800, none, and as many queries
  * were answered (2178 against 2179 of 4000: the fetch queue is FIFO, so a longer wait only made the same answers late); 1000 left 15 late.  A
  * parked query whose time is up is not answered (not-ready-answer drop, the default; SERVFAIL + EDE 14 only with not-ready-answer servfail).  The
@@ -112,6 +116,7 @@ typedef struct park_table {
   uint32_t *free_idx;                /* the free entries (a stack); entries never given out are not touched */
   uint32_t nfree;
   uint32_t nwait, nready;
+  uint32_t nudp;                     /* 0.7 #402: the UDP entries (waiting, or done and not released): answers the worker owes its queues to the routers (reply_admit()) */
   uint32_t next_gen;
   uint32_t *bucket;                  /* hash of the keys: the head (index + 1) of the chain of the waiting entries */
   uint32_t bmask;

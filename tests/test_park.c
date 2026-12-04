@@ -90,6 +90,7 @@ static void test_table(void) {
   CHECK(park_udp(&t, 1000, 100, "v0", "c.test.", 3, &ipc, pay, 20) == 2);
   CHECK(park_udp(&t, 1000, 1500, "v1", "b.test.", 3, &ipc, pay, 20) == 3);
   CHECK(park_udp(&t, 1000, 1500, "v0", "d.test.", 3, &ipc, pay, 20) == -1 && t.n_full == 1 && t.nwait == 4 && t.nfree == 0);
+  CHECK(t.nudp == 4);                                                              /* (0.7 #402: the UDP entries, answers owed; refusals not counted) */
   CHECK(park_has_wait(&t, "v0", "b.test.") && park_has_wait(&t, "v1", "b.test.") && !park_has_wait(&t, "v2", "b.test.") && !park_has_wait(&t, "v0", "d.test."));
 
   /* a wake by key: the same zone in another view stays asleep; one that does not exist wakes nobody */
@@ -101,7 +102,11 @@ static void test_table(void) {
   CHECK(park_next_done(&t) == d);                                                 /* (the entry stays at the head of the done list until it is released) */
   uint32_t gen_b = d->gen;
   int32_t idx_b = (int32_t)(d - t.e);
+  CHECK(t.nudp == 4);                                                              /* (woken, not released: still owed) */
   park_release(&t, d);
+  CHECK(t.nudp == 3);
+  park_release(&t, d);                                                             /* (released twice: once) */
+  CHECK(t.nudp == 3);
   CHECK(t.nready == 0 && t.nfree == 1 && d->state == PARK_FREE && park_next_done(&t) == NULL);
   CHECK(park_get(&t, idx_b, gen_b) == NULL);                                     /* a handle to a free entry */
   park_release(&t, d);                                                           /* a second release changes nothing */
@@ -163,7 +168,7 @@ static void test_tcp(void) {
   CHECK(park_init(&t, 8));
   int32_t a = park_tcp(&t, 0, 1500, "v1", "t.test.", 17, 5, 100);
   int32_t b = park_tcp(&t, 0, 1500, "v1", "t.test.", 18, 6, 200);
-  CHECK(a >= 0 && b >= 0 && t.nwait == 2);
+  CHECK(a >= 0 && b >= 0 && t.nwait == 2 && t.nudp == 0);                         /* (0.7 #402: a TCP answer is not owed to a router's queue) */
   park_entry_t *ea = park_get(&t, a, t.e[a].gen);
   CHECK(ea && ea->kind == PARK_TCP && ea->fd == 17 && ea->ctx_idx == 5 && ea->ctx_gen == 100);
   const uint32_t ga = ea->gen, gb = t.e[b].gen;

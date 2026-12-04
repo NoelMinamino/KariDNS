@@ -1077,6 +1077,16 @@ int main(void) {
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED && ra->rate == 400 && ra->rate_ms == T + 300);
                 AT(305);
                 reply_seq_publish(f0, 0, QS(38), T + 250);
+                {
+                    /* (0.7 #402: the thief's parked UDP queries are answers it owes its queue: 3 owed, 2 + 3 + 16 = 52.5 ms: no) */
+                    struct park_table *pk0 = w.park;
+                    park_table_t pt3;
+                    memset(&pt3, 0, sizeof(pt3));
+                    pt3.nudp = 3;
+                    w.park = &pt3;
+                    CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED);
+                    w.park = pk0;
+                }
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);               /* (the pause began 55 ms ago: fresh, answered) */
                 FRAMES(3);
                 reply_seen_publish(f0, 0, T + 305);                          /* (the router took the 3 answers but one, by its number) */
@@ -1158,6 +1168,7 @@ int main(void) {
                 CHECK(w.adm_udp[2].drained_ms == T + 4250 && !w.adm_udp[2].paused);
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == UDP_BATCH_SIZE);    /* one full batch, then paused */
                 FRAMES(UDP_BATCH_SIZE);
+                CHECK(w.rx_clock_ms == 0 && steal_clock_get(1, 2) == 0);   /* (0.7 #402: that batch was read without a pause: no clock) */
                 CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == T + 5030 - 200 && w.adm_udp[2].drained_ms == pf);
                 AT(5230);
                 reply_seen_publish(f0, 0, T + 5030);
@@ -1166,6 +1177,7 @@ int main(void) {
                 w.worker_idx = 0;
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == UDP_BATCH_SIZE && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
                 FRAMES(UDP_BATCH_SIZE);
+                CHECK(w.rx_clock_ms == T + 5030 - 200);                      /* (0.7 #402: the thief's batch is as old as the owner's stale clock) */
                 reply_seen_publish(f1, 1, T + 5230);
                 t_reply_seq_on = false;
                 ra->seq = ra->sent = ra->rate = ra->rate_ms = 0;
@@ -1173,6 +1185,7 @@ int main(void) {
                 w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
                 FRAMES(1);
+                CHECK(w.rx_clock_ms == T + 5030 - 200 && steal_clock_get(1, 2) == 0);   /* (the owner's resumed batch: its clock; read short: cleared) */
                 CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
                 /* two marked addresses (0 and 1): the thieves read the one they read longest ago (any read: full, short or empty), not always the
                  * lowest and not the one read empty longest ago, so neither an empty address nor a flooded one that never reads empty holds them while
@@ -1195,7 +1208,13 @@ int main(void) {
                 CHECK(steal_owner_note(1, 0, 2, false) == 0 && steal_owner_note(1, 1, 2, false) == 0);
                 CHECK(steal_pick(0, &sa) == 1 && sa == 0);                   /* (neither read by a thief yet: the lowest) */
                 QUEUE(UDP_BATCH_SIZE, 0x6480);
+                /* (0.7 #402: an owner that resumed after a pause and reads its backlog has cleared the paused mark but publishes its stale clock: a thief
+                 * of the socket meanwhile reads queries that old (measured up to 430 ms with no clock in 7a0923b), and takes the clock, or its later
+                 * empty read; none: 0) */
+                const uint32_t c0 = admit_now_ms();
+                steal_clock_note(1, 0, c0);
                 CHECK(worker_udp_steal(&w, 1, 0, sk[0]) == UDP_BATCH_SIZE);  /* (a full batch: a flood would never read empty) */
+                CHECK(w.rx_clock_ms == c0);
                 FRAMES_ANY(UDP_BATCH_SIZE);
                 CHECK(steal_pick(0, &sa) == 1 && sa == 1);                   /* (1: never read goes first, though 0 was never read empty) */
                 NEXT_TICK();
@@ -1205,6 +1224,12 @@ int main(void) {
                 CHECK(steal_pick(0, &sa) == 1 && sa == 0);                   /* (back to 0, read longest ago) */
                 NEXT_TICK();
                 CHECK(worker_udp_steal(&w, 1, 0, sk[0]) == 0);               /* (empty) */
+                CHECK(w.rx_clock_ms == c0);
+                const uint32_t te = admit_now_ms();
+                NEXT_TICK();
+                CHECK(worker_udp_steal(&w, 1, 0, sk[0]) == 0 && w.rx_clock_ms == te);   /* (read empty at te, after the clock) */
+                steal_clock_note(1, 0, 0);
+                CHECK(worker_udp_steal(&w, 1, 0, sk[0]) == 0 && w.rx_clock_ms == 0 && steal_clock_get(1, 0) == 0);
                 CHECK(steal_pick(0, &sa) == 1 && sa == 1);
                 CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 6);   /* (6: never read by a thief) */
                 CHECK(steal_owner_note(1, 0, 0, true) == 0 && steal_owner_note(1, 1, 0, true) == 0 && steal_owner_note(1, 6, 0, true) == 0);
@@ -1344,6 +1369,62 @@ int main(void) {
         park_service(&w, -1);
         a = read_answer(sk[1]);
         CHECK(!a.got && table.nwait == 0 && table.nready == 0 && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt1 + 1);
+    }
+
+    /* -- 0.7 #402: the budget counts from the receipt as far as the worker can bound it.  A query read from a source the reply admission had left
+     *    unread (w.rx_clock_ms: that source's stale clock) 300 ms ago parks until 500 ms from that read at most, also after a new deadline from the
+     *    store (park_retry_key() with now + 5000), and is owed to the queue while parked (nudp); one whose clock is 900 ms old is dropped at once and
+     *    counted, with no request made (7a0923b: 800 ms from the park for both) */
+    {
+        struct timespec ts_;
+        clock_gettime(CLOCK_MONOTONIC, &ts_);
+        const int64_t now_ = (int64_t)ts_.tv_sec * 1000 + ts_.tv_nsec / 1000000;
+        const uint64_t zt2 = park_cnt_get(PARK_CNT_ZONE_TIMEOUT);
+        w.rx_clock_ms = (uint32_t)(now_ - 300);
+        SEND_QUERY(0x4004, true, 0);
+        CHECK(table.nwait == 1 && table.nudp == 1 && w.n_tx == 0);
+        (void)park_fetch_pop(park_fetch_ring(0), &q);
+        const park_entry_t *pe = NULL;
+        for (uint32_t i = 0; i < table.cap; i++)
+            if (table.e[i].state == PARK_WAIT) pe = &table.e[i];
+        CHECK(pe && pe->deadline_ms == now_ + 500 && pe->limit_ms == now_ + 500);   /* (the park at p: p + 800 - (p - (now_ - 300))) */
+        w.rx_clock_ms = 0;                                       /* (park_service() runs woken queries: their own deadline) */
+        CHECK(park_wake_push_ex(park_wake_ring(0), "default", "park.test.", false, true));
+        park_service(&w, -1);
+        CHECK(table.nwait == 1 && pe->state == PARK_WAIT && pe->deadline_ms == now_ + 500 && !read_answer_ms(sk[1], 0).got);
+        atomic_store(&el->entry, entry);
+        CHECK(park_wake_push(park_wake_ring(0), "default", "park.test.", false));
+        park_service(&w, -1);
+        a = read_answer(sk[1]);
+        CHECK(a.got && a.id == 0x4004 && table.nwait == 0 && table.nudp == 0);
+        atomic_store(&el->entry, NULL);
+        w.rx_clock_ms = (uint32_t)(now_ - 900);
+        SEND_QUERY(0x4005, true, 0);
+        CHECK(w.n_tx == 0 && table.nwait == 0 && table.nudp == 0 && !park_fetch_pop(park_fetch_ring(0), &q) && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt2 + 1);
+        w.rx_clock_ms = 0;
+    }
+    /* park_left_ms() itself: no clock: park-timeout up to PARK_ANSWER_BUDGET_MS; the clock's wait comes off the budget (and park-timeout is held to
+     * what is left); a wait of the whole budget: 0 (dropped); a clock "ahead" of now (another clock's tick): no wait; the ms clock modulo 2^32;
+     * a woken query: what is left of its deadline */
+    {
+        udp_pass_t lw;
+        memset(&lw, 0, sizeof(lw));
+        int64_t bud = 0;
+        lw.park_timeout_ms = 800;
+        CHECK(park_left_ms(&lw, 100000, &bud) == 800 && bud == 800);
+        lw.rx_clock_ms = 100000 - 300;
+        CHECK(park_left_ms(&lw, 100000, &bud) == 500 && bud == 500);
+        lw.park_timeout_ms = 200;
+        CHECK(park_left_ms(&lw, 100000, &bud) == 200 && bud == 500);
+        lw.rx_clock_ms = 100000 - 800;
+        CHECK(park_left_ms(&lw, 100000, &bud) == 0 && bud == 0);
+        lw.rx_clock_ms = 100005;
+        CHECK(park_left_ms(&lw, 100000, &bud) == 200 && bud == 800);
+        lw.rx_clock_ms = 0xFFFFFFF0u;                          /* (16 ms before the wrap; now 16 ms after it) */
+        CHECK(park_left_ms(&lw, 0x100000010ll, &bud) == 200 && bud == 800 - 32);
+        lw.woken = true;
+        lw.woken_deadline_ms = 100123;
+        CHECK(park_left_ms(&lw, 100000, &bud) == 123 && bud == 123);
     }
 
     /* -- a failed fetch: not answered (0.7 first-fill latency: never SERVFAIL while the data is being loaded), counted at once */

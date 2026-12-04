@@ -32,6 +32,7 @@
 #endif
 
 #include "dns_server_internal.h"
+#include "dns_park.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_wire.h"
 #include "dns_zone_parser.h"
@@ -3298,6 +3299,25 @@ static void test_reply_depth(void) {
     assert(sent28 != 0);
     reply_seq_publish(2, 9, 28, sent28);                                       /* (what the router hands back: the number and time of frame 28) */
     assert(reply_admit(&pass, sv[0], 2) && ra->rate == 100);
+    /* 0.7 #402: the worker's parked UDP queries are answers it owes this queue (park_table_t.nudp): 4 waiting + 16 owed at 100/s = 200 ms: closed
+     * (7a0923b: 40 ms, open, and the parked answers joined the queue together when their zones came: up to 1.14 s there); 4 + 15 = 190 ms: open;
+     * owed answers with the rate not known: the age alone decides (open); the rate window still counts the frames that wait only */
+    {
+        park_table_t pt;
+        memset(&pt, 0, sizeof(pt));
+        pass.park = &pt;
+        pt.nudp = 16;
+        assert(!reply_admit(&pass, sv[0], 2) && ra->rate == 100);
+        pt.nudp = 15;
+        assert(reply_admit(&pass, sv[0], 2));
+        pt.nudp = 1000;
+        ra->rate = 0;
+        assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
+        ra->rate = 100;
+        ra->rate_ms = T + 40;
+        pass.park = NULL;
+        assert(reply_admit(&pass, sv[0], 2));
+    }
     /* flake 124: every frame carries the stamp T (one tick) and the router's time entry says T was taken: the 4 frames that still wait by its number
      * are 250 ms old at T + 250, so closed with the rate not known (b21495d: age 0, open); open once the router has taken all 32 */
     reply_seen_publish(2, 9, sent28);

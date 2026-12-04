@@ -352,6 +352,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not
     work (that wait restarted the park-timeout) and for a query parked again after a wake-up. With a loader slower than the demand, 82 % of the
     parked answers came after 1 s with 1500; with 800 none, and as many were answered.
+    With every router behind, a cold burst still had answers after 1 s (up to 1.3 s in 2 of 10 runs): a worker read on while its queue to the
+    router was short, because the queries it read parked and left nothing in it, and when their zones came tens of ms later the answers joined the
+    queue together (up to 640 frames, 1.14 s of the router's work); and a query read after an admission pause had already waited up to 490 ms in
+    the socket before its 800 ms began. The admission now counts the parked UDP queries as answers the worker owes that queue (it stops reading
+    when what waits and what is owed would take the router 200 ms), and a query read from a socket the admission had left unread, by its own
+    worker or by another that reads it, parks only for what is left of the 800 ms after the time it may have waited there (by the socket's stale
+    clock; nothing left: dropped and counted as `store.park.drop.timeout`). Measured: 0 late in 3 of 3 runs (max 566 ms, 8.5 k of 12 k answered
+    against 8.6-8.8 k with 0-254 late before).
   - **Behaviour change: `forward-timeout` and `program-timeout` default to 3000 ms (was 2000) and count from when the worker read the query**: the time
     it waited in the queue of the asynchronous threads comes off what the forwarders or the plugin get. With the routers behind, 36-44 % of the
     forward answers left 1-3.5 s late while the admission never closed (it counted only the workers' own replies). A program or forward query is

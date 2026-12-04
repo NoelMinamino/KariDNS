@@ -378,6 +378,9 @@ typedef struct {
   admit_src_t adm_ipc[KARIDNS_ROUTER_THREADS_MAX];
   int adm_nwait;
   uint32_t adm_now;                  /* the time of the last admission check (ms, reply_admit()) */
+  uint32_t rx_clock_ms;              /* 0.7 #402: the batch being run came from a source the admission had left unread (paused): its stale clock (admit_src_t.drained_ms; a
+                                      * thief's: the owner's, worker_udp_steal()), admit_now_ms() time; its queries may have waited unread since then, and a query parked
+                                      * on its first run has that much less of PARK_ANSWER_BUDGET_MS (park_left_ms()).  0: read without a pause */
 } udp_pass_t;
 
 extern _Atomic(worker_ctx_t *) g_worker_ctxs;
@@ -1989,6 +1992,7 @@ void steal_register(int w, int kq);          /* the worker's kqueue, for the wak
 void steal_owner_reset(int w);               /* at the worker's exit: its busy and paused marks cleared (they outlive a call since R-I6) */
 void steal_paused_note(int w, int a, uint32_t from);   /* the owner: its socket a paused by the admission, stale clock from (0: no longer paused) */
 void steal_emptied_take(int w, int a, admit_src_t *s);   /* the owner before its batches of socket a: a thief's later empty read counts as its own */
+void steal_clock_note(int w, int a, uint32_t c);   /* 0.7 #402: the owner: the stale clock of the backlog of its socket a it reads now (0: none), for the thieves (park_left_ms()) */
 int steal_owner_note(int w, int a, int full_batches, bool drained);   /* the owner after a batch of its socket a; returns the workers woken (0 or 1) */
 int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 (none busy), or STEAL_PICK_PAUSED */
 bool steal_may_sleep(int self);              /* before a kevent() without a timeout: false = a worker is busy, do not sleep */
@@ -2190,6 +2194,8 @@ uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
 uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);
 uint64_t reply_seq_seen(int f, int w);   /* (the entry the router published: tests) */
 uint64_t steal_paused_mask(int w, int a, uint32_t *from);   /* (worker w's paused mask and the stale clock of its address a: tests) */
+uint32_t steal_clock_get(int w, int a);   /* (the clock of steal_clock_note(): tests) */
+int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budget);   /* (0.7 #402: the wait of a query that parks now, and its budget: tests) */
 extern void (*g_test_steal_stale_hook)(int self);           /* (worker_udp_steal(): between a thief's stale decision and its read) */
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);

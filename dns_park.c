@@ -252,6 +252,7 @@ int32_t park_udp(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const cha
   int32_t idx;
   park_entry_t *e = park_take(t, now_ms, timeout_ms, view, zone, PARK_UDP, len, &idx);
   if (!e) return -1;
+  t->nudp++;
   e->udp_len = (uint16_t)len;
   e->fd = fd;
   uint8_t *ip = (uint8_t *)(uintptr_t)park_entry_ipc(e);
@@ -546,6 +547,7 @@ void park_release(park_table_t *t, park_entry_t *e) {
     done_remove(t, e);
     t->nready--;
   }
+  if (e->kind == PARK_UDP && t->nudp > 0) t->nudp--;
   const uint32_t cls = e->blk >> 31, bi = e->blk & 0x7FFFFFFFu;
   t->bfree[cls][t->bnfree[cls]++] = bi;
   e->state = PARK_FREE;
