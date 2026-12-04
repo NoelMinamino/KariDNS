@@ -2692,7 +2692,7 @@ STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
 /* A source that waited QUERY_ADMIT_MS or more unread is read empty without an answer (see above); bounded, as datagrams may come as fast as they
  * are read: what comes during it is fresh.  recv() on the worker's own descriptor (CAP_RECV); a datagram longer than the buffer is dropped whole */
 #define ADMIT_STALE_MAX (UDP_BATCH_SIZE * 1024)
-static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
+static void admit_stale_read(udp_pass_t *pass, int fd) {   /* (also a thief's, on a paused worker's socket: worker_udp_steal()) */
   uint64_t n = 0;
   uint8_t *const buf = pass->batch->rx_buffers[0];
   while (n < ADMIT_STALE_MAX) {
@@ -2704,6 +2704,10 @@ static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
     n++;
   }
   ipcd_add(IPCD_WADMIT_STALE, n);
+}
+
+static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
+  admit_stale_read(pass, fd);
   s->drained_ms = pass->adm_now;
   s->paused = false;
 }
@@ -4013,6 +4017,7 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   const int f = be_udp_reply_router(pass->worker_idx, g_num_frontend_routers);
   steal_emptied_take(pass->worker_idx, sock_idx, s);    /* (the thieves read it while this worker was paused) */
   while (admit_src_take(pass, s, reply_fd, f, fd)) {    /* (0.7 reply admission: no batch while the replies wait for the router) */
+    steal_paused_note(pass->worker_idx, sock_idx, 0);   /* (reading again: no longer paused) */
     int served;
     const int n_recv = udp_rx_batch(pass, fd, sock_idx, reply_fd, &served);
     if (n_recv > 0) total += served;
@@ -4025,15 +4030,21 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   }
   /* only a short batch clears the mark (docs/karidns.md "busy for that address until a read comes back short").  A loop ended by an admission pause
    * (the only other way out) leaves the socket unread with queries in it (it was readable, or left waiting by an earlier pause), so it marks the
-   * socket busy, also when the pause came before a second full batch or before any read: the other workers read it while this one may not
-   * (re-audit R-I6).  The mark stays until this worker, open again, reads the socket short. */
-  if (drained) (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
-  else (void)steal_owner_note(pass->worker_idx, sock_idx, 2, false);
+   * socket busy, also when the pause came before a second full batch or before any read (re-audit R-I6), and paused with its stale clock (the
+   * paused mark, before the busy one: a thief that sees the busy bit through g_steal_nbusy sees it too): only a worker of another router may read
+   * it then, within its own reply budget (steal_pick(), worker_udp_steal()).  The marks stay until this worker, open again, reads the socket. */
+  if (drained) {
+    (void)steal_owner_note(pass->worker_idx, sock_idx, 0, true);
+  } else {
+    steal_paused_note(pass->worker_idx, sock_idx, s->drained_ms ? s->drained_ms : pass->adm_now);
+    (void)steal_owner_note(pass->worker_idx, sock_idx, 2, false);
+  }
   return total;
 }
 
 /* ---- 0.7 work stealing (dns_server_internal.h; planning: planing_0.7.x_worker_steal.md) ----
- * One slot per worker.  busy: the owner's addresses that are behind (one writer, the owner; MAX_BIND_ADDRS = 64 bits).  stolen: written by the worker
+ * One slot per worker.  busy: the owner's addresses that are behind (one writer, the owner; MAX_BIND_ADDRS = 64 bits); paused: those of them that
+ * the owner's reply admission left unread (its router is behind: read only by thieves of another router, steal_pick()).  stolen: written by the worker
  * itself.  cold: the worker sleeps in kevent() without a timeout; a waker takes it with an exchange, so one worker is woken once.  kq1: the worker's
  * kqueue + 1 (0: none), for the EVFILT_USER wake-up.  These are the worker's own (and on the line the thieves read for busy); lent, added to by the
  * thieves once per stolen batch, has a line of its own.
@@ -4044,6 +4055,8 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
 _Static_assert(MAX_BIND_ADDRS <= 64, "one busy bit per listen address");
 typedef struct {
   alignas(64) _Atomic uint64_t busy;
+  _Atomic uint64_t paused;                       /* the busy addresses the owner left unread because its replies wait for its router (one writer, the
+                                                  * owner; read with busy): steal_paused_note() */
   _Atomic uint64_t stolen;
   _Atomic int kq1;
   _Atomic bool cold;
@@ -4052,6 +4065,8 @@ typedef struct {
                                                   * every mode; steal_pick() reads the address left unread longest */
   _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* (reply admission on) when a thief last read this worker's socket a empty: written by the thieves,
                                                   * read by steal_emptied_take() for the owner's pause */
+  _Atomic uint32_t paused_from[MAX_BIND_ADDRS];  /* the owner's stale clock of its paused socket a (admit_src_t.drained_ms at the pause; 0: not paused):
+                                                  * written by the owner, read by the thieves (worker_udp_steal()) */
 } steal_slot_t;
 static steal_slot_t g_steal[KARIDNS_WORKER_THREADS_MAX];
 static _Atomic int g_steal_nbusy;
@@ -4069,12 +4084,38 @@ void steal_register(int w, int kq) {
 }
 
 /* At the worker's exit: a mark can outlive a call of worker_udp_rx() (an admission pause leaves it), so the exit clears it, or g_steal_nbusy would
- * stay above 0 and keep every other worker polling.  read_ms and emptied_ms stay (the thieves may still be storing them): an old read_ms only makes
- * that address go first, and an emptied_ms older than a pause's start is not taken (steal_emptied_take()) */
+ * stay above 0 and keep every other worker polling; the paused marks with them.  read_ms and emptied_ms stay (the thieves may still be storing
+ * them): an old read_ms only makes that address go first, and an emptied_ms older than a pause's start is not taken (steal_emptied_take()); a
+ * paused_from without its paused bit is not read */
 void steal_owner_reset(int w) {
   if (w < 0 || w >= g_steal_workers) return;
+  if (atomic_load_explicit(&g_steal[w].paused, memory_order_relaxed) != 0) atomic_store_explicit(&g_steal[w].paused, 0, memory_order_relaxed);
   if (atomic_exchange_explicit(&g_steal[w].busy, 0, memory_order_relaxed) != 0) atomic_fetch_sub_explicit(&g_steal_nbusy, 1, memory_order_seq_cst);
 }
+
+/* The owner w marks its socket a paused, with its stale clock from (!= 0), or clears the mark (0): before the busy mark of the pause, and after each
+ * batch the admission lets it read.  Relaxed, like busy: advisory (a thief that reads a stale value takes, or leaves, one batch); a store only on a
+ * change (the line is the owner's, the thieves read it) */
+void steal_paused_note(int w, int a, uint32_t from) {
+  if (w < 0 || w >= g_steal_workers || a < 0 || a >= MAX_BIND_ADDRS) return;
+  steal_slot_t *s = &g_steal[w];
+  const uint64_t bit = 1ull << a, cur = atomic_load_explicit(&s->paused, memory_order_relaxed);
+  if (from == 0) {
+    if (!(cur & bit)) return;
+    atomic_store_explicit(&s->paused, cur & ~bit, memory_order_relaxed);
+    atomic_store_explicit(&s->paused_from[a], 0, memory_order_relaxed);
+    return;
+  }
+  if (atomic_load_explicit(&s->paused_from[a], memory_order_relaxed) != from) atomic_store_explicit(&s->paused_from[a], from, memory_order_relaxed);
+  if (!(cur & bit)) atomic_store_explicit(&s->paused, cur | bit, memory_order_relaxed);
+}
+
+#ifdef KARIDNS_UNIT_TEST
+uint64_t steal_paused_mask(int w, int a, uint32_t *from) {
+  *from = atomic_load_explicit(&g_steal[w].paused_from[a], memory_order_relaxed);
+  return atomic_load_explicit(&g_steal[w].paused, memory_order_relaxed);
+}
+#endif
 
 /* The owner before its batches of socket a: while it was paused its mark stayed and the thieves read the socket; their last empty read is as good
  * as its own (admit_src_take() drops a paused source's queries only when nobody read it empty for QUERY_ADMIT_MS: queries that the thieves kept
@@ -4130,30 +4171,51 @@ int steal_owner_note(int w, int a, int full_batches, bool drained) {
   return steal_wake_one(w);
 }
 
-/* The victim is the next worker (round the workers) with a busy address; of its busy addresses the one that the thieves read longest ago (any read:
- * full, short or empty), so that neither an empty address nor a flooded one that never reads empty holds every thief while another (IPv6 beside
- * IPv4) is left unread until its queries are stale.  An address that no thief read yet (read_ms 0; admit_now_ms() is never 0) goes first; equal
- * times: the lowest address.  The times are compared modulo 2^32, as elsewhere (int32_t difference) */
+/* Of victim v's addresses b (set bits), the one that the thieves read longest ago (any read: full, short or empty), so that neither an empty address
+ * nor a flooded one that never reads empty holds every thief while another (IPv6 beside IPv4) is left unread until its queries are stale.  An
+ * address that no thief read yet (read_ms 0; admit_now_ms() is never 0) goes first; equal times: the lowest address.  The times are compared modulo
+ * 2^32, as elsewhere (int32_t difference) */
+static int steal_pick_addr(int v, uint64_t b) {
+  int best = __builtin_ctzll(b);
+  uint32_t best_ms = atomic_load_explicit(&g_steal[v].read_ms[best], memory_order_relaxed);
+  for (b &= b - 1; b && best_ms != 0; b &= b - 1) {      /* (only the set bits: 1 to 3 as a rule) */
+    const int a = __builtin_ctzll(b);
+    const uint32_t e = atomic_load_explicit(&g_steal[v].read_ms[a], memory_order_relaxed);
+    if (e == 0 || (int32_t)(e - best_ms) < 0) {
+      best = a;
+      best_ms = e;
+    }
+  }
+  return best;
+}
+
+/* The victim is the next worker (round the workers) with a busy address that is not paused (steal_pick_addr()).  Only when there is none, a paused
+ * one, and only of a worker whose replies go to another router than the thief's: a socket is paused because its owner's router is behind, and a
+ * thief of the same router would only add to that router's queue (measured 2026-12-04, planning/results/2026-12-04_pr402_load (c): with every pause
+ * open to every thief, the thieves pulled the paused sockets' backlog into their own queues at CPU speed and most answers left after the client's
+ * 1 s).  Whether the thief's own queue has room for it is worker_udp_steal()'s (the thief's reply budget) */
 int steal_pick(int self, int *addr) {
   if (self < 0 || self >= g_steal_workers || atomic_load_explicit(&g_steal_nbusy, memory_order_acquire) <= 0) return -1;
+  const int rs = be_udp_reply_router(self, g_num_frontend_routers);
+  int pv = -1;
+  uint64_t pb = 0;
   for (int k = 1; k < g_steal_workers; k++) {
     const int v = (self + k) % g_steal_workers;          /* (from the next one: thieves start on different victims) */
-    uint64_t b = atomic_load_explicit(&g_steal[v].busy, memory_order_relaxed);
+    const uint64_t b = atomic_load_explicit(&g_steal[v].busy, memory_order_relaxed);
     if (!b) continue;
-    int best = __builtin_ctzll(b);
-    uint32_t best_ms = atomic_load_explicit(&g_steal[v].read_ms[best], memory_order_relaxed);
-    for (b &= b - 1; b && best_ms != 0; b &= b - 1) {    /* (only the set bits: 1 to 3 as a rule) */
-      const int a = __builtin_ctzll(b);
-      const uint32_t e = atomic_load_explicit(&g_steal[v].read_ms[a], memory_order_relaxed);
-      if (e == 0 || (int32_t)(e - best_ms) < 0) {
-        best = a;
-        best_ms = e;
-      }
+    const uint64_t p = b & atomic_load_explicit(&g_steal[v].paused, memory_order_relaxed);
+    if (b & ~p) {
+      *addr = steal_pick_addr(v, b & ~p);
+      return v;
     }
-    *addr = best;
-    return v;
+    if (pv < 0 && be_udp_reply_router(v, g_num_frontend_routers) != rs) {
+      pv = v;
+      pb = p;
+    }
   }
-  return -1;
+  if (pv < 0) return -1;
+  *addr = steal_pick_addr(pv, pb);
+  return pv;
 }
 
 bool steal_may_sleep(int self) {
@@ -4186,16 +4248,49 @@ int steal_thief_step(steal_thief_t *t, int self, int got) {
   return STEAL_BLOCK;
 }
 
+/* May a thief whose replies go on fd (router f's queue of worker w) take one batch of a paused worker's socket (depth-bounded admission)?  Its own queue
+ * with one more batch must wait at most STEAL_PAUSED_BUDGET_MS at the rate its router takes it; with the rate not known yet, only an empty queue.  A
+ * pause says the owner's router is behind, so the queries of such a socket are old already: their answers have to leave at once.  (Measured in place
+ * of a gate "the thief's queue is empty and it was not paused itself within 1 s": in time 931-946 k against 836-844 k of 1.2 M under a starved
+ * router, late answers 0.9-1.9 k against 1.3-1.4 k; planning/results/2026-12-04_pr402_load (g).)  reply_admit() ran just before: the rate is this
+ * check's */
+#define STEAL_PAUSED_BUDGET_MS 50
+static bool steal_paused_budget(int fd, int f, int w) {
+  reply_age_t *a = fd >= 0 ? reply_age_of(fd) : NULL;
+  if (!a || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return false;
+  const uint32_t depth = reply_seq_depth(a, (uint32_t)atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed));
+  if (a->rate == 0) return depth == 0;
+  return ((uint64_t)depth + UDP_BATCH_SIZE) * 1000u <= (uint64_t)STEAL_PAUSED_BUDGET_MS * a->rate;
+}
+
 int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   const int self = pass->worker_idx;
   if (victim < 0 || victim >= g_steal_workers || victim == self || self < 0 || self >= g_steal_workers || a < 0 || a >= g_be_udp_count ||
       a >= MAX_BIND_ADDRS || g_be_udp_fds[victim][a] < 0)
     return 0;
-  if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return STEAL_ADMIT_CLOSED;   /* (0.7: this worker's replies wait for its router) */
-  int served;
-  const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
+  const int f = be_udp_reply_router(self, g_num_frontend_routers);
+  const bool paused = (atomic_load_explicit(&g_steal[victim].paused, memory_order_relaxed) & (1ull << a)) != 0;
+  if (paused && be_udp_reply_router(victim, g_num_frontend_routers) == f) return 0;   /* (steal_pick() offers none: a stale pick) */
+  if (!reply_admit(pass, reply_fd, f)) return STEAL_ADMIT_CLOSED;   /* (0.7: this worker's replies wait for its router) */
   const uint32_t t = g_reply_admit && pass->adm_now ? pass->adm_now : admit_now_ms();   /* (admission on: reply_admit() read the clock just now) */
   _Atomic uint32_t *const r = &g_steal[victim].read_ms[a];
+  if (paused) {
+    /* A paused owner's socket: only within this thief's reply budget (steal_paused_budget()), and what waited in it unread for QUERY_ADMIT_MS by the
+     * owner's stale clock (or since a thief last read it empty) is read empty without an answer, as the owner would on resume (admit_src_take());
+     * the owner takes the empty read as its own (steal_emptied_take()) */
+    if (!steal_paused_budget(reply_fd, f, self)) return 0;
+    uint32_t from = atomic_load_explicit(&g_steal[victim].paused_from[a], memory_order_relaxed);
+    const uint32_t e = atomic_load_explicit(&g_steal[victim].emptied_ms[a], memory_order_relaxed);
+    if (from != 0 && e != 0 && (int32_t)(e - from) > 0) from = e;
+    if (from != 0 && (int32_t)(t - from) >= QUERY_ADMIT_MS) {
+      admit_stale_read(pass, g_be_udp_fds[victim][a]);
+      atomic_store_explicit(&g_steal[victim].emptied_ms[a], t, memory_order_relaxed);
+      if (atomic_load_explicit(r, memory_order_relaxed) != t) atomic_store_explicit(r, t, memory_order_relaxed);
+      return 0;
+    }
+  }
+  int served;
+  const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
   if (atomic_load_explicit(r, memory_order_relaxed) != t) atomic_store_explicit(r, t, memory_order_relaxed);   /* (steal_pick() rotates over the addresses by it; a store per ms at most: thieves share the line) */
   if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv))) {    /* (read empty: the owner, paused, need not drop what comes after) */
     _Atomic uint32_t *const e = &g_steal[victim].emptied_ms[a];

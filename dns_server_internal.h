@@ -1983,7 +1983,8 @@ typedef struct { int linger; } steal_thief_t;
 void steal_setup(int workers);               /* the Backend before the workers start: on with udp-receive backend and 2 or more workers */
 bool steal_on(void);
 void steal_register(int w, int kq);          /* the worker's kqueue, for the wake-up (-1: none, at the worker's exit) */
-void steal_owner_reset(int w);               /* at the worker's exit: its busy marks cleared (they outlive a call since R-I6) */
+void steal_owner_reset(int w);               /* at the worker's exit: its busy and paused marks cleared (they outlive a call since R-I6) */
+void steal_paused_note(int w, int a, uint32_t from);   /* the owner: its socket a paused by the admission, stale clock from (0: no longer paused) */
 void steal_emptied_take(int w, int a, admit_src_t *s);   /* the owner before its batches of socket a: a thief's later empty read counts as its own */
 int steal_owner_note(int w, int a, int full_batches, bool drained);   /* the owner after a batch of its socket a; returns the workers woken (0 or 1) */
 int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 */
@@ -2168,6 +2169,7 @@ void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms);
 uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
 uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);
 uint64_t reply_seq_seen(int f, int w);   /* (the entry the router published: tests) */
+uint64_t steal_paused_mask(int w, int a, uint32_t *from);   /* (worker w's paused mask and the stale clock of its address a: tests) */
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
 bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);

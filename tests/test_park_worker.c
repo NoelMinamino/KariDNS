@@ -813,8 +813,10 @@ int main(void) {
             CHECK(kevent(stk, NULL, 0, &kev, 1, &zero) == 0);
             steal_awake(0);
 
-            /* an admission pause ends the owner's loop without a short read: the mark stays, so the others go on reading the socket while the owner
-             * may not (re-audit R-I6); the owner's next short read clears it */
+            /* an admission pause ends the owner's loop without a short read: the socket stays marked busy and is marked paused, with the owner's stale
+             * clock (re-audit R-I6); a paused socket is read only by a thief whose replies go to another router (with 2 routers worker 0 -> router 0,
+             * worker 1 -> router 1), within that thief's own reply budget, and what waited in it QUERY_ADMIT_MS is dropped by the thief as the owner
+             * would; the owner's next read clears both marks */
             CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 2);
             {
                 static _Alignas(8) uint8_t fr[sizeof(udp_ipc_t) + 20];
@@ -826,39 +828,83 @@ int main(void) {
                 memset(fr + sizeof(fh), 0, 20);
                 struct iovec fv = { fr, sizeof(fr) };
                 const bool adm0 = g_reply_admit;
+                const int nr0 = g_num_frontend_routers;
                 const uint64_t stale0 = ipcd_total(IPCD_WADMIT_STALE);
                 g_reply_admit = true;
+                g_num_frontend_routers = 2;
+                uint32_t pf = 0;
+                CHECK(steal_paused_mask(1, 2, &pf) == 0 && pf == 0);
                 CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);                  /* a reply the router does not take ... */
                 usleep(250000);                                              /* ... for 250 ms: the admission closes */
                 QUEUE(3, 0x6450);
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);                 /* paused: nothing read */
-                CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* still busy: worker 0 may read it */
-                /* a thief whose own replies wait for its router (here the same pair) cannot help: it says so, and waits as a paused worker does */
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf != 0 && pf == w.adm_udp[2].drained_ms);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* still busy: worker 0 (router 0) may read it */
+                /* a thief of the owner's router may not: it would only add to the router that is behind (1 router: every worker on it) */
+                g_num_frontend_routers = 1;
+                CHECK(steal_pick(0, &sa) == -1);
                 w.worker_idx = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);              /* (asked all the same: nothing read) */
+                g_num_frontend_routers = 2;
+                CHECK(steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 6);   /* (a busy address not paused goes first) */
+                CHECK(steal_owner_note(1, 6, 0, true) == 0);
+                /* a thief whose own replies wait for its router (here the same pair) cannot help: it says so, and waits as a paused worker does */
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED);
-                /* the router takes the reply (its stamp handed back for both workers' entries): worker 0 steals the 3 and reads the socket empty
-                 * after the owner's pause began more than QUERY_ADMIT_MS ago; then 2 more come */
+                /* the router takes the reply (its stamp handed back for both workers' entries); the owner's entry is not, so it stays paused */
                 uint8_t rf[512];
                 CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
                 const uint32_t st = ((const udp_ipc_t *)rf)->sent_ms;
                 CHECK(st != 0);
                 reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, st);
-                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st);
-                usleep(600000);
-                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);
+                /* the thief's budget (its queue with one more batch within 50 ms at its router's rate; its frames' numbers are set by hand here, the
+                 * router has handed back none): 40 waiting and no rate known yet: no; at 1000/s, 56 ms: no; at 2000/s, 28 ms: the 3 queries */
+                reply_age_t *ra = reply_age_of(sk[0]);
+                CHECK(ra != NULL);
+                ra->seq = ra->sent = 40;
+                ra->rate = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
+                ra->rate = 1000;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
+                ra->rate = 2000;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);               /* (the pause began just now: fresh, answered) */
+                FRAMES(3);
+                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, admit_now_ms());   /* (the router took them) */
+                ra->seq = ra->sent = ra->rate = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);               /* (empty: no rate, nothing waiting; FRAMES() waited 1 s: a stale read of nothing) */
+                /* the thieves' empty reads keep the owner's queries fresh: 300 ms after the pause began a thief reads it empty; 300 ms later the pause
+                 * is 600 ms old but the socket was read empty 300 ms ago: the owner, open again, answers its 2 queries (not stale), reads short and
+                 * clears both marks */
+                usleep(300000);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
+                usleep(300000);
                 QUEUE(2, 0x6460);
-                /* the router takes the stolen replies too (the time handed back: now); the owner open again: the thieves kept the socket read, so its
-                 * 2 queries are fresh, answered, not dropped as stale; read short: the mark cleared.  (No wait between the steal and the owner's read:
-                 * the thieves' empty reads are what keeps the owner's queries fresh, as they are every STEAL_POLL_US on a live server.) */
                 const uint32_t tk = admit_now_ms();
                 reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, tk);
                 reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, tk);
                 w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
-                FRAMES(5);
-                CHECK(steal_pick(0, &sa) == -1);
+                FRAMES(2);
+                CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0 && pf == 0);
+                /* a paused socket whose queries waited QUERY_ADMIT_MS by the owner's stale clock: a thief reads it empty without an answer (counted as
+                 * stale), as the owner would on resume; the owner then reads it short with nothing dropped */
+                CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);
+                usleep(250000);
+                QUEUE(3, 0x6465);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2));
+                CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
+                const uint32_t st8 = ((const udp_ipc_t *)rf)->sent_ms;
+                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, st8);   /* (the thief's: open) */
+                usleep(600000);
+                w.worker_idx = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
+                CHECK(!read_answer(sk[1]).got);
+                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st8);   /* (the stamp taken, not the clock: the next send may fall in the same tick) */
+                w.worker_idx = 1;
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
+                CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
                 /* a pause that comes before any read (no second full batch, so no mark yet) marks the socket too: its queries are not left unread
-                 * while the owner may not read (re-audit R-I6); the owner open again reads it short and clears the mark */
+                 * while the owner may not read (re-audit R-I6); the owner open again reads it short and clears the marks */
                 CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);
                 usleep(250000);
                 QUEUE(1, 0x6470);
@@ -868,9 +914,9 @@ int main(void) {
                 const uint32_t st2 = ((const udp_ipc_t *)rf)->sent_ms;
                 CHECK(st2 != 0);
                 reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st2);
-                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
                 FRAMES(1);
-                CHECK(steal_pick(0, &sa) == -1);
+                CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
                 /* two marked addresses (0 and 1): the thieves read the one they read longest ago (any read: full, short or empty), not always the
                  * lowest and not the one read empty longest ago, so neither an empty address nor a flooded one that never reads empty holds them while
                  * the other waits until its queries are stale (re-audit R-I6).  The thief reads both through the test socket; its frames (indexes 0
@@ -917,10 +963,30 @@ int main(void) {
                 #undef NEXT_TICK
                 w.worker_idx = 1;
                 g_reply_admit = adm0;
+                g_num_frontend_routers = nr0;
             }
-            /* a worker that exits while marked takes its marks with it (nobody polls for it) */
+            /* the paused mark itself (steal_paused_note(), the owner's): set with the stale clock, set again with a new one, cleared with 0 (twice:
+             * nothing); out of range: nothing */
+            {
+                uint32_t pf = 0;
+                steal_paused_note(1, 2, 1234);
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == 1234);
+                steal_paused_note(1, 2, 1300);
+                steal_paused_note(1, 6, 77);
+                CHECK(steal_paused_mask(1, 2, &pf) == ((1ull << 2) | (1ull << 6)) && pf == 1300);
+                steal_paused_note(1, 6, 0);
+                steal_paused_note(1, 6, 0);
+                CHECK(steal_paused_mask(1, 6, &pf) == (1ull << 2) && pf == 0);
+                steal_paused_note(-1, 2, 5); steal_paused_note(2, 2, 5); steal_paused_note(1, -1, 5); steal_paused_note(1, MAX_BIND_ADDRS, 5);
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == 1300);
+            }
+            /* a worker that exits while marked takes its marks with it, busy and paused (nobody polls for it) */
             CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_owner_note(1, 6, 2, false) == 0 && steal_pick(0, &sa) == 1);
             steal_owner_reset(1);
+            {
+                uint32_t pf = 0;
+                CHECK(steal_paused_mask(1, 2, &pf) == 0);
+            }
             CHECK(steal_pick(0, &sa) == -1 && steal_may_sleep(0));
             steal_awake(0);
             steal_owner_reset(1);                                            /* (nothing marked: nothing to do) */
