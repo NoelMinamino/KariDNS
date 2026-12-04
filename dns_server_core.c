@@ -2569,7 +2569,8 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
   _Atomic uint32_t *p = &g_replyseen->ms[f][w];
   const uint32_t cur = atomic_load_explicit(p, memory_order_relaxed);
   if (cur == sent_ms) return;                                       /* (a store per ms at most) */
-  if (reply_stamp_later(cur, sent_ms, admit_now_ms())) atomic_store_explicit(p, sent_ms, memory_order_relaxed);
+  /* (the router's clock is read only for an earlier stamp: the usual later one needs none) */
+  if (reply_stamp_later(cur, sent_ms, 0) || reply_stamp_later(cur, sent_ms, admit_now_ms())) atomic_store_explicit(p, sent_ms, memory_order_relaxed);
 }
 
 /* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
@@ -4053,8 +4054,11 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   if (!reply_admit(pass, reply_fd, be_udp_reply_router(self, g_num_frontend_routers))) return STEAL_ADMIT_CLOSED;   /* (0.7: this worker's replies wait for its router) */
   int served;
   const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
-  if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv)))      /* (read empty: the owner, paused, need not drop what comes after) */
-    atomic_store_explicit(&g_steal[victim].emptied_ms[a], pass->adm_now ? pass->adm_now : admit_now_ms(), memory_order_relaxed);
+  if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv))) {    /* (read empty: the owner, paused, need not drop what comes after) */
+    _Atomic uint32_t *const e = &g_steal[victim].emptied_ms[a];
+    const uint32_t t = pass->adm_now ? pass->adm_now : admit_now_ms();
+    if (atomic_load_explicit(e, memory_order_relaxed) != t) atomic_store_explicit(e, t, memory_order_relaxed);   /* (a store per ms at most: thieves share the line) */
+  }
   if (served > 0) {
     steal_slot_t *me = &g_steal[self];
     atomic_store_explicit(&me->stolen, atomic_load_explicit(&me->stolen, memory_order_relaxed) + (uint64_t)served, memory_order_relaxed);
