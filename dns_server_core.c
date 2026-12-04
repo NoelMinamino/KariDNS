@@ -2501,9 +2501,17 @@ static int ipc_send_frames_wait(int fd, struct iovec *iov, int cnt, ipc_wait_t *
  * Rule 2: no descriptor, no new right: the shared area exists since the start (ipcd_init()), the reads and the recv() are on the worker's own sockets. */
 #define REPLY_ADMIT_MS 200
 #define QUERY_ADMIT_MS 500
+#define ADMIT_STALE_BACK_MS REPLY_ADMIT_MS   /* (admit_src_take(): the oldest a pause's stale clock starts before the pause) */
 STATIC_TEST bool g_reply_admit;         /* on in the Backend when the shared area exists (backend main, before the workers start): off in a unit test */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t g_test_now_ms;         /* (unit tests only: a clock the test sets, so that no check depends on how long a step took; 0: the real one) */
+#endif
 
 STATIC_TEST uint32_t admit_now_ms(void) {
+#ifdef KARIDNS_UNIT_TEST
+  const uint32_t tv = atomic_load_explicit(&g_test_now_ms, memory_order_relaxed);
+  if (tv) return tv;
+#endif
   struct timespec ts;
 #ifdef CLOCK_MONOTONIC_FAST
   clock_gettime(CLOCK_MONOTONIC_FAST, &ts);   /* (the tick: enough for 200 ms, and cheaper than CLOCK_MONOTONIC) */
@@ -2590,7 +2598,9 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
  * (reply_seq_publish(); the router only stores it), and the depth is what the worker sent after it (reply_seq_depth()).  The rate at which the router
  * takes this queue is measured by the worker (reply_depth_wait()): over windows of REPLY_RATE_WIN_MS or more in which frames waited at every check (a
  * check more than REPLY_RATE_GAP_MS after the last one starts a new window: the queue may have emptied unseen), each sample at least REPLY_RATE_MIN
- * frames a second, averaged 3/4 old + 1/4 new.  reply_admit() also closes once the oldest reply has waited REPLY_DEPTH_AGE_MS when depth / rate
+ * frames a second, averaged 3/4 old + 1/4 new; a rate not sampled for REPLY_RATE_TTL_MS is forgotten (not known: the age rule alone decides until a
+ * new window ends), so a low rate measured under an earlier load cannot close the admission after the load changed (a router that keeps up rarely
+ * leaves frames waiting for a whole window, so its rate would never be measured again).  reply_admit() also closes once the oldest reply has waited REPLY_DEPTH_AGE_MS when depth / rate
  * (the wait of the last frame) is REPLY_ADMIT_MS or more (below that age a burst the router is taking is not judged).  The router's number is the
  * worker's hostile input: one "ahead" of what it sent is no frame of its own (depth 0: fails open, the age rule still holds) and a depth is never more
  * than it sent.  The asynchronous threads (program and forward zones) send on a worker's pair with number 0: not counted.  Measured with router
@@ -2603,6 +2613,7 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
 #define REPLY_RATE_WIN_MS 50
 #define REPLY_RATE_GAP_MS 10
 #define REPLY_RATE_MIN 100u
+#define REPLY_RATE_TTL_MS 2000          /* (40 windows; twice the client's 1 s: a rate that old describes a load that has ended) */
 STATIC_TEST _Thread_local bool t_reply_seq_on;      /* this thread numbers its frames: a worker thread (worker_thread_func()) */
 
 /* true: the 24-bit number s is later than cur (modulo 2^24, as the ms times modulo 2^32) */
@@ -2642,6 +2653,7 @@ STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
  * waits, or the rate is not known yet) */
 STATIC_TEST uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now) {
   if (a->sent == 0) return 0;                                       /* (not a worker thread's queue, or nothing sent yet) */
+  if (a->rate != 0 && (int32_t)(now - a->rate_ms) >= REPLY_RATE_TTL_MS) a->rate = 0;   /* (expired: not known) */
   const uint64_t v = atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed);
   const uint32_t depth = reply_seq_depth(a, (uint32_t)v);
   const uint32_t taken = (a->seq - depth) & REPLY_SEQ_MASK;         /* (the router's number, held to what was sent) */
@@ -2660,6 +2672,7 @@ STATIC_TEST uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now
       if (smp < REPLY_RATE_MIN) smp = REPLY_RATE_MIN;
       if (smp > UINT32_MAX / 4) smp = UINT32_MAX / 4;
       a->rate = a->rate ? (uint32_t)(((uint64_t)a->rate * 3 + smp) / 4) : (uint32_t)smp;
+      a->rate_ms = now;
     }
     a->win_ms = now;
     a->win_seen = taken;
@@ -2720,17 +2733,30 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
       s->waiting = true;
       pass->adm_nwait++;
     }
-    /* The stale clock of a pause that begins: the only sound bound on the age of what waits in the source is the last time it was read empty.
+    /* The stale clock of a pause that begins (it then holds until the source is read empty: a pause that ends and comes back keeps it, so under
+     * sustained overload with many short pauses what waits is still dropped QUERY_ADMIT_MS after the clock).  The age of what waits in the source
+     * cannot be read at no cost (a receive time per query, SO_TIMESTAMP, cost +4 to +10 % worker CPU at 760k qps and lowered the capacity,
+     * planning/results/2026-12-04_pr402_load (f); FIONREAD would need a new right in the sandbox), so it is bounded:
      * - Its last batch came back short (or it was never read): it was emptied then, and what came since raised the event that brought the worker here
      *   (EV_CLEAR), so it is about as old as this pause: counted from now.  An idle socket's first query is not stale because the last empty read
      *   lay long back.
-     * - Its last batch was full (taken): it holds a backlog of unknown age, possibly seconds of queries (udp-recvbuf-size), so the clock stays at the
-     *   last empty read (or a thief's, steal_emptied_take()).  Counted from the pause instead (as #402 first did), pauses shorter than QUERY_ADMIT_MS
-     *   under sustained overload never dropped anything and the head of the socket aged past the client's 1 s: most answers came late (measured
-     *   2026-12-04, planning/results/2026-12-04_pr402_load (c)).
-     * A receive time per query (SO_TIMESTAMP on the worker sockets) would be exact, but it cost +4 to +10 % worker CPU per query at 760k qps and
-     * lowered the capacity (same results, (f)): rejected. */
-    if (!s->paused && (!s->taken || s->drained_ms == 0)) s->drained_ms = pass->adm_now;   /* (never read empty yet: from now) */
+     * - Its last batch was full (taken): it holds a backlog, whose head is at most as old as the last empty read (or a thief's,
+     *   steal_emptied_take()) -- but that bound alone lies arbitrarily far back: a worker (with its thieves) that reads at its capacity may not read
+     *   its socket short for seconds while the socket holds a millisecond of queries, and the first resume after any pause then dropped those
+     *   fresh queries (review of #402, 2026-12-04; the depth rule makes such pauses frequent).  So the clock is the later of that read and
+     *   ADMIT_STALE_BACK_MS (REPLY_ADMIT_MS) before the pause: a backlog up to that old at the pause still makes the client's 1 s (it waits at most
+     *   QUERY_ADMIT_MS - ADMIT_STALE_BACK_MS more, its reply at most REPLY_ADMIT_MS: 200 + 300 + 200 ms), and one older than that, which built
+     *   up while the worker read full batches without a pause (its own CPU the limit, not the router: no admission involved), is dropped 300 ms
+     *   into the pause instead of at once.  Counted from the pause itself (#402's first rule) assumed no backlog at all; measured, it was not
+     *   worse than before #402 ((c): oC1), and the depth-bounded rule was measured with it ((g)). */
+    if (!s->paused) {
+      if (!s->taken || s->drained_ms == 0) {
+        s->drained_ms = pass->adm_now;                  /* (never read empty yet: from now) */
+      } else {
+        const uint32_t back = pass->adm_now - ADMIT_STALE_BACK_MS;
+        if ((int32_t)(back - s->drained_ms) > 0) s->drained_ms = back ? back : 1;   /* (0 is "never") */
+      }
+    }
     s->paused = true;
     return false;
   }
@@ -4063,8 +4089,9 @@ typedef struct {
   alignas(64) _Atomic uint64_t lent;
   _Atomic uint32_t read_ms[MAX_BIND_ADDRS];      /* when a thief last read this worker's socket a, whatever it got (0: never): written by the thieves, in
                                                   * every mode; steal_pick() reads the address left unread longest */
-  _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* (reply admission on) when a thief last read this worker's socket a empty: written by the thieves,
-                                                  * read by steal_emptied_take() for the owner's pause */
+  _Atomic uint32_t emptied_ms[MAX_BIND_ADDRS];   /* (reply admission on) when a thief last read this worker's socket a empty: written by the thieves (a
+                                                  * stale read of a paused socket claims it by a compare-exchange, worker_udp_steal()), read by
+                                                  * steal_emptied_take() for the owner's pause */
   _Atomic uint32_t paused_from[MAX_BIND_ADDRS];  /* the owner's stale clock of its paused socket a (admit_src_t.drained_ms at the pause; 0: not paused):
                                                   * written by the owner, read by the thieves (worker_udp_steal()) */
 } steal_slot_t;
@@ -4193,16 +4220,21 @@ static int steal_pick_addr(int v, uint64_t b) {
  * one, and only of a worker whose replies go to another router than the thief's: a socket is paused because its owner's router is behind, and a
  * thief of the same router would only add to that router's queue (measured 2026-12-04, planning/results/2026-12-04_pr402_load (c): with every pause
  * open to every thief, the thieves pulled the paused sockets' backlog into their own queues at CPU speed and most answers left after the client's
- * 1 s).  Whether the thief's own queue has room for it is worker_udp_steal()'s (the thief's reply budget) */
+ * 1 s).  Whether the thief's own queue has room for it is worker_udp_steal()'s (the thief's reply budget).  -1: nothing busy; STEAL_PICK_PAUSED:
+ * busy sockets, all paused and of the thief's own router (one router, or the other router's sockets not paused): nothing this thief may read, and
+ * no wake-up says when that changes (an owner that reads again clears its paused mark, and reading on it sets nothing new), so the thief looks again
+ * at the admission's pace, not every STEAL_POLL_US (steal_thief_step()): polling would take CPU from the router that is behind */
 int steal_pick(int self, int *addr) {
   if (self < 0 || self >= g_steal_workers || atomic_load_explicit(&g_steal_nbusy, memory_order_acquire) <= 0) return -1;
   const int rs = be_udp_reply_router(self, g_num_frontend_routers);
   int pv = -1;
+  bool any = false;
   uint64_t pb = 0;
   for (int k = 1; k < g_steal_workers; k++) {
     const int v = (self + k) % g_steal_workers;          /* (from the next one: thieves start on different victims) */
     const uint64_t b = atomic_load_explicit(&g_steal[v].busy, memory_order_relaxed);
     if (!b) continue;
+    any = true;
     const uint64_t p = b & atomic_load_explicit(&g_steal[v].paused, memory_order_relaxed);
     if (b & ~p) {
       *addr = steal_pick_addr(v, b & ~p);
@@ -4213,7 +4245,7 @@ int steal_pick(int self, int *addr) {
       pb = p;
     }
   }
-  if (pv < 0) return -1;
+  if (pv < 0) return any ? STEAL_PICK_PAUSED : -1;
   *addr = steal_pick_addr(pv, pb);
   return pv;
 }
@@ -4232,6 +4264,7 @@ void steal_awake(int self) {
 }
 
 int steal_thief_step(steal_thief_t *t, int self, int got) {
+  if (got < 0) return STEAL_ADMIT;                       /* (STEAL_ADMIT_CLOSED: nothing it may read now; the linger is left as it was) */
   if (got >= UDP_BATCH_SIZE) {                           /* (a full batch: more is probably there, and one more sleeping worker may help) */
     t->linger = STEAL_LINGER_POLLS;
     (void)steal_wake_one(self);
@@ -4255,6 +4288,9 @@ int steal_thief_step(steal_thief_t *t, int self, int got) {
  * router, late answers 0.9-1.9 k against 1.3-1.4 k; planning/results/2026-12-04_pr402_load (g).)  reply_admit() ran just before: the rate is this
  * check's */
 #define STEAL_PAUSED_BUDGET_MS 50
+#ifdef KARIDNS_UNIT_TEST
+void (*g_test_steal_stale_hook)(int self);   /* (unit tests only: called by a thief between its stale decision and the read, worker_udp_steal()) */
+#endif
 static bool steal_paused_budget(int fd, int f, int w) {
   reply_age_t *a = fd >= 0 ? reply_age_of(fd) : NULL;
   if (!a || f < 0 || f >= KARIDNS_ROUTER_THREADS_MAX || w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return false;
@@ -4275,16 +4311,28 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
   const uint32_t t = g_reply_admit && pass->adm_now ? pass->adm_now : admit_now_ms();   /* (admission on: reply_admit() read the clock just now) */
   _Atomic uint32_t *const r = &g_steal[victim].read_ms[a];
   if (paused) {
-    /* A paused owner's socket: only within this thief's reply budget (steal_paused_budget()), and what waited in it unread for QUERY_ADMIT_MS by the
-     * owner's stale clock (or since a thief last read it empty) is read empty without an answer, as the owner would on resume (admit_src_take());
-     * the owner takes the empty read as its own (steal_emptied_take()) */
-    if (!steal_paused_budget(reply_fd, f, self)) return 0;
-    uint32_t from = atomic_load_explicit(&g_steal[victim].paused_from[a], memory_order_relaxed);
-    const uint32_t e = atomic_load_explicit(&g_steal[victim].emptied_ms[a], memory_order_relaxed);
+    /* A paused owner's socket: only within this thief's reply budget (steal_paused_budget(); without it this thief cannot help and waits at the
+     * admission's pace, STEAL_ADMIT_CLOSED), and what waited in it unread for QUERY_ADMIT_MS by the owner's stale clock (or since a thief last read
+     * it empty) is read empty without an answer, as the owner would on resume (admit_src_take()); the owner takes the empty read as its own
+     * (steal_emptied_take()) */
+    if (!steal_paused_budget(reply_fd, f, self)) return STEAL_ADMIT_CLOSED;
+    const uint32_t pf = atomic_load_explicit(&g_steal[victim].paused_from[a], memory_order_relaxed);
+    uint32_t e = atomic_load_explicit(&g_steal[victim].emptied_ms[a], memory_order_relaxed), from = pf;
     if (from != 0 && e != 0 && (int32_t)(e - from) > 0) from = e;
     if (from != 0 && (int32_t)(t - from) >= QUERY_ADMIT_MS) {
+#ifdef KARIDNS_UNIT_TEST
+      if (g_test_steal_stale_hook) g_test_steal_stale_hook(self);
+#endif
+      /* The marks are the owner's and change under the thief: looked at again just before the read, and the read claimed by moving emptied_ms from
+       * the value the decision saw to now.  An owner that resumed meanwhile (its read clears the paused mark and the clock first,
+       * steal_paused_note()) or another thief that read the socket empty since keeps this thief from dropping the queries they are answering or
+       * that came after: one thief drops one stale backlog.  (Advisory, as the marks: what is left is the moment between this look and the
+       * recv() calls, against the whole steal round before.) */
+      if (!(atomic_load_explicit(&g_steal[victim].paused, memory_order_relaxed) & (1ull << a)) ||
+          atomic_load_explicit(&g_steal[victim].paused_from[a], memory_order_relaxed) != pf ||
+          !atomic_compare_exchange_strong_explicit(&g_steal[victim].emptied_ms[a], &e, t, memory_order_relaxed, memory_order_relaxed))
+        return 0;
       admit_stale_read(pass, g_be_udp_fds[victim][a]);
-      atomic_store_explicit(&g_steal[victim].emptied_ms[a], t, memory_order_relaxed);
       if (atomic_load_explicit(r, memory_order_relaxed) != t) atomic_store_explicit(r, t, memory_order_relaxed);
       return 0;
     }
@@ -5473,8 +5521,10 @@ process_tcp_client: ;
       int steal_addr = -1, got = 0;
       const int victim = steal_pick(w, &steal_addr);
       if (victim >= 0) got = worker_udp_steal(&pass, victim, steal_addr, be_reply_fd);   /* (the pass's flags: this turn's snapshot, above) */
-      /* (its own replies wait for its router: it cannot help now, and polling every STEAL_POLL_US would take CPU from that router: review of R-I6) */
-      steal_mode = got == STEAL_ADMIT_CLOSED ? STEAL_ADMIT : steal_thief_step(&steal_thief, w, got);
+      else if (victim == STEAL_PICK_PAUSED) got = STEAL_ADMIT_CLOSED;   /* (only paused sockets it may not read: as below) */
+      /* (its own replies wait for its router, or nothing it may read: it cannot help now, and polling every STEAL_POLL_US would take CPU from the
+       * router that is behind: review of R-I6, of #402) */
+      steal_mode = steal_thief_step(&steal_thief, w, got);
     }
     if (park_on) park_service(&pass, kq);        /* D1a: wake-ups, deadlines, the parked requests that are done */
   }

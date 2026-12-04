@@ -348,9 +348,9 @@ typedef struct {
   uint32_t last_ms, first_ms, closed_ms;
   /* depth-bounded admission (dns_server_core.c reply_depth_wait()), a worker thread's own frames only: seq, the 24-bit number of its last frame that
    * went (0: none yet); sent, the frames that went (held at 2^24: the bound of a depth); rate, the frames per second the router took from this queue
-   * (a moving average; 0: not known yet); the window it is measured over: since win_ms, from the router's number win_seen, while every check
-   * (the last at chk_ms) saw frames waiting */
-  uint32_t seq, sent, rate;
+   * (a moving average; 0: not known yet), last sampled at rate_ms; the window it is measured over: since win_ms, from the router's number win_seen,
+   * while every check (the last at chk_ms) saw frames waiting */
+  uint32_t seq, sent, rate, rate_ms;
   uint32_t win_ms, win_seen, chk_ms;
   bool win;
 } reply_age_t;
@@ -1977,8 +1977,11 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd);
 #define STEAL_LINGER_POLLS 5                 /* ... and for this many looks after the last busy one, then sleeps until woken */
 #define STEAL_WAKE_IDENT 0x7374656cu         /* "stel": EVFILT_USER on a sleeping worker's kqueue (a worker became busy) */
 enum { STEAL_BLOCK = 0, STEAL_WARM = 1, STEAL_NOW = 2, STEAL_ADMIT = 3 };   /* how the next kevent() waits (steal_thief_step(); STEAL_ADMIT: the thief's own
-                                                                             * replies wait for its router: it looks again after IPC_REPLY_PAUSE_US) */
-#define STEAL_ADMIT_CLOSED (-1)            /* worker_udp_steal(): this worker's replies wait for its router, nothing read */
+                                                                             * replies wait for its router, or only paused sockets it may not read
+                                                                             * are busy: it looks again after IPC_REPLY_PAUSE_US) */
+#define STEAL_ADMIT_CLOSED (-1)            /* worker_udp_steal(): this worker's replies wait for its router (its admission, or its reply budget for a
+                                            * paused socket), nothing read; steal_thief_step() then waits as STEAL_ADMIT */
+#define STEAL_PICK_PAUSED (-2)             /* steal_pick(): workers are busy, but only on paused sockets this worker may not read */
 typedef struct { int linger; } steal_thief_t;
 void steal_setup(int workers);               /* the Backend before the workers start: on with udp-receive backend and 2 or more workers */
 bool steal_on(void);
@@ -1987,10 +1990,10 @@ void steal_owner_reset(int w);               /* at the worker's exit: its busy a
 void steal_paused_note(int w, int a, uint32_t from);   /* the owner: its socket a paused by the admission, stale clock from (0: no longer paused) */
 void steal_emptied_take(int w, int a, admit_src_t *s);   /* the owner before its batches of socket a: a thief's later empty read counts as its own */
 int steal_owner_note(int w, int a, int full_batches, bool drained);   /* the owner after a batch of its socket a; returns the workers woken (0 or 1) */
-int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 */
+int steal_pick(int self, int *addr);         /* a busy worker other than self and its busy address, or -1 (none busy), or STEAL_PICK_PAUSED */
 bool steal_may_sleep(int self);              /* before a kevent() without a timeout: false = a worker is busy, do not sleep */
 void steal_awake(int self);                  /* after the kevent() */
-int steal_thief_step(steal_thief_t *t, int self, int got);   /* after a steal round that read `got` datagrams: STEAL_* */
+int steal_thief_step(steal_thief_t *t, int self, int got);   /* after a steal round that read `got` datagrams (STEAL_ADMIT_CLOSED: none it may read): STEAL_* */
 int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* one batch of worker victim's socket a: the datagrams read (STEAL_ADMIT_CLOSED) */
 uint64_t steal_stolen(int w);                /* the queries worker w ran from other workers' sockets (ipcworker.<w>.stolen) */
 uint64_t steal_lent(int w);                  /* the queries other workers ran from worker w's sockets (ipcworker.<w>.lent) */
@@ -2158,6 +2161,7 @@ extern long g_ipc_reply_budget_us;
 extern ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int);
 extern size_t g_ipc_pack_max;
 extern bool g_reply_admit;
+extern _Atomic uint32_t g_test_now_ms;   /* (admit_now_ms() returns it while it is not 0) */
 uint32_t admit_now_ms(void);
 uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint32_t now);
 bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);
@@ -2170,6 +2174,7 @@ uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
 uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);
 uint64_t reply_seq_seen(int f, int w);   /* (the entry the router published: tests) */
 uint64_t steal_paused_mask(int w, int a, uint32_t *from);   /* (worker w's paused mask and the stale clock of its address a: tests) */
+extern void (*g_test_steal_stale_hook)(int self);           /* (worker_udp_steal(): between a thief's stale decision and its read) */
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
 bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);

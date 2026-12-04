@@ -340,6 +340,12 @@ static zdir_elem_t *the_elem(void) {
     return e;
 }
 
+/* the iovecs fv[0 .. UDP_BATCH_SIZE) set to f (ipc_reply_flush() pads the lengths of packed frames in place): returns fv */
+static struct iovec *fvs_fill(struct iovec *fv, struct iovec f) {
+    for (int i = 0; i < UDP_BATCH_SIZE; i++) fv[i] = f;
+    return fv;
+}
+
 /* 0.7 work stealing, concurrently (run under ThreadSanitizer by test_park_worker-tsan): an owner and two thieves read one loopback UDP socket with the
  * steal protocol of dns_server_core.c (steal_owner_note(), steal_pick(), steal_may_sleep(), steal_thief_step(), the EVFILT_USER wake-up) while a sender
  * sends ST_N numbered datagrams.  Checked: every number is read exactly once (no duplicate; none lost but by the kernel, and those are sent again),
@@ -531,6 +537,177 @@ static void test_steal_concurrent(void) {
     close(st_fd);
     close(sc);
     steal_setup(0);
+    g_be_udp_count = saved_count;
+}
+
+/* 0.7 the paused mark between the owner and the thieves (worker_udp_steal(), review of #402): a thief decides by the owner's stale clock that a paused
+ * socket's queries are stale, and between that decision and its read the owner may resume, or another thief may read the socket empty.  Real threads
+ * (run under ThreadSanitizer by test_park_worker-tsan); the moment between the decision and the read is held open by g_test_steal_stale_hook, so
+ * the interleavings are the same in every run.  (A) The owner resumes meanwhile: the thief drops nothing of what the owner reads now.  (B) Two
+ * thieves decided on one stale backlog: the first drops it, the second nothing of what came after.  (C) A free run for TSan: the owner pausing
+ * and resuming, two thieves picking and stealing, the test's clock moving.  The queries are never run here (dropped, or left for the owner), so
+ * any datagram will do.  Worker 1 is the owner (router 1 of 2), workers 0 and 2 the thieves (router 0) */
+#define SR_ADDR 5
+#define SR_RUN 2000
+static _Atomic int sr_arrived;
+static _Atomic bool sr_go[3], sr_stop;
+typedef struct { udp_pass_t pass; int reply_fd; int got; long loops; } sr_thief_t;
+
+static void sr_hook(int self) {
+    atomic_fetch_add(&sr_arrived, 1);
+    for (int i = 0; i < 50000 && self >= 0 && self < 3 && !atomic_load(&sr_go[self]); i++) usleep(100);   /* (bounded: 5 s) */
+}
+
+static void *sr_thief_once(void *arg) {
+    sr_thief_t *t = arg;
+    t->got = worker_udp_steal(&t->pass, 1, SR_ADDR, t->reply_fd);
+    return NULL;
+}
+
+static void *sr_owner_resume(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 50000 && atomic_load(&sr_arrived) < 1; i++) usleep(100);
+    steal_paused_note(1, SR_ADDR, 0);                 /* (what worker_udp_rx() does once open again, before its first batch) */
+    atomic_store(&sr_go[0], true);
+    return NULL;
+}
+
+static void *sr_owner_run(void *arg) {
+    const uint32_t base = *(const uint32_t *)arg;
+    for (int i = 0; i < SR_RUN; i++) {
+        steal_paused_note(1, SR_ADDR, base - 600 + (uint32_t)i);   /* (paused, its clock 600 ms back: stale for the thieves) */
+        (void)steal_owner_note(1, SR_ADDR, 2, false);
+        atomic_fetch_add(&g_test_now_ms, 1);
+        steal_paused_note(1, SR_ADDR, 0);
+        (void)steal_owner_note(1, SR_ADDR, 0, true);
+    }
+    return NULL;
+}
+
+static void *sr_thief_run(void *arg) {
+    sr_thief_t *t = arg;
+    while (!atomic_load(&sr_stop)) {
+        int a = -1;
+        const int v = steal_pick(t->pass.worker_idx, &a);
+        if (v >= 0) (void)worker_udp_steal(&t->pass, v, a, t->reply_fd);
+        t->loops++;
+    }
+    return NULL;
+}
+
+/* the datagrams held by socket fd, read off it */
+static int sr_left(int fd) {
+    uint8_t b[64];
+    int n = 0;
+    while (recv(fd, b, sizeof(b), MSG_DONTWAIT) >= 0) n++;
+    return n;
+}
+
+static void test_steal_paused_race(void) {
+    printf("[work stealing: the paused mark between an owner and two thieves (threads)]\n");
+    const int saved_count = g_be_udp_count, nr0 = g_num_frontend_routers, fd0 = g_be_udp_fds[1][SR_ADDR];
+    const bool adm0 = g_reply_admit;
+    g_be_udp_count = SR_ADDR + 1;
+    steal_setup(3);
+    g_num_frontend_routers = 2;
+    g_reply_admit = true;
+    int vs = socket(AF_INET, SOCK_DGRAM, 0), sc = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(vs >= 0 && sc >= 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+#if defined(__FreeBSD__) || defined(__APPLE__)
+    a.sin_len = sizeof(a);
+#endif
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t al = sizeof(a);
+    CHECK(bind(vs, (struct sockaddr *)&a, sizeof(a)) == 0 && getsockname(vs, (struct sockaddr *)&a, &al) == 0);
+    fcntl(vs, F_SETFL, fcntl(vs, F_GETFL, 0) | O_NONBLOCK);
+    g_be_udp_fds[1][SR_ADDR] = vs;
+    static udp_batch_ctx_t sb[3];
+    static worker_ctx_t sx[3];                      /* (a batch read by mistake is counted, not run on a NULL context: a check fails, not the run) */
+    static sr_thief_t th[3];
+    int rp[3][2];
+    for (int i = 0; i < 3; i += 2) {
+        CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, rp[i]) == 0);
+        memset(&th[i], 0, sizeof(th[i]));
+        th[i].pass.batch = &sb[i];
+        th[i].pass.ctx = &sx[i];
+        th[i].pass.worker_idx = i;
+        th[i].reply_fd = rp[i][0];
+    }
+    const uint32_t TB = admit_now_ms() + 100000;      /* (after every time the tests before published) */
+    atomic_store(&g_test_now_ms, TB);
+    g_test_steal_stale_hook = sr_hook;
+    const uint64_t st0 = ipcd_total(IPCD_WADMIT_STALE);
+    #define SR_SEND(n) do { for (int i_ = 0; i_ < (n); i_++) CHECK(udp_send_queued(sc, &a, vs, "query", 5)); } while (0)
+    #define SR_RESET() do { atomic_store(&sr_arrived, 0); for (int i_ = 0; i_ < 3; i_++) atomic_store(&sr_go[i_], false); } while (0)
+    pthread_t to, t0, t2;
+
+    /* (A) paused with a clock 600 ms back, 3 queries; thief 0 decides they are stale, then the owner resumes before its read */
+    SR_RESET();
+    steal_paused_note(1, SR_ADDR, TB - 600);
+    CHECK(steal_owner_note(1, SR_ADDR, 2, false) == 0);
+    SR_SEND(3);
+    CHECK(pthread_create(&to, NULL, sr_owner_resume, NULL) == 0);
+    CHECK(pthread_create(&t0, NULL, sr_thief_once, &th[0]) == 0);
+    pthread_join(t0, NULL);
+    pthread_join(to, NULL);
+    CHECK(atomic_load(&sr_arrived) == 1 && th[0].got == 0 && ipcd_total(IPCD_WADMIT_STALE) == st0);
+    CHECK(sr_left(vs) == 3);                          /* (the owner's to answer) */
+
+    /* (B) paused again (1 s on, its clock 600 ms back: stale whatever (A) left in emptied_ms), 3 stale queries; both thieves decide, thief 0
+     * reads them empty, 2 queries come, then thief 2 goes on */
+    SR_RESET();
+    atomic_store(&g_test_now_ms, TB + 1000);
+    steal_paused_note(1, SR_ADDR, TB + 400);
+    const uint64_t st1 = ipcd_total(IPCD_WADMIT_STALE);
+    SR_SEND(3);
+    CHECK(pthread_create(&t0, NULL, sr_thief_once, &th[0]) == 0);
+    CHECK(pthread_create(&t2, NULL, sr_thief_once, &th[2]) == 0);
+    for (int i = 0; i < 50000 && atomic_load(&sr_arrived) < 2; i++) usleep(100);
+    CHECK(atomic_load(&sr_arrived) == 2);
+    atomic_store(&sr_go[0], true);
+    pthread_join(t0, NULL);
+    CHECK(th[0].got == 0 && ipcd_total(IPCD_WADMIT_STALE) == st1 + 3);
+    SR_SEND(2);
+    atomic_store(&sr_go[2], true);
+    pthread_join(t2, NULL);
+    CHECK(th[2].got == 0 && ipcd_total(IPCD_WADMIT_STALE) == st1 + 3);
+    CHECK(sr_left(vs) == 2);                          /* (came after the backlog: not stale, not dropped) */
+
+    /* (C) the free run: nothing queued, nothing to drop; ThreadSanitizer looks at the accesses */
+    g_test_steal_stale_hook = NULL;
+    steal_paused_note(1, SR_ADDR, 0);
+    CHECK(steal_owner_note(1, SR_ADDR, 0, true) == 0);
+    atomic_store(&sr_stop, false);
+    uint32_t base = TB + 2000;
+    const uint64_t st_run = ipcd_total(IPCD_WADMIT_STALE);
+    atomic_store(&g_test_now_ms, base);
+    CHECK(pthread_create(&t0, NULL, sr_thief_run, &th[0]) == 0);
+    CHECK(pthread_create(&t2, NULL, sr_thief_run, &th[2]) == 0);
+    CHECK(pthread_create(&to, NULL, sr_owner_run, &base) == 0);
+    pthread_join(to, NULL);
+    atomic_store(&sr_stop, true);
+    pthread_join(t0, NULL);
+    pthread_join(t2, NULL);
+    uint32_t pf = 0;
+    int sa = -1;
+    CHECK(th[0].loops > 0 && th[2].loops > 0 && ipcd_total(IPCD_WADMIT_STALE) == st_run);
+    CHECK(steal_paused_mask(1, SR_ADDR, &pf) == 0 && pf == 0 && steal_pick(0, &sa) == -1);
+    printf("  thieves' rounds in the free run: %ld + %ld\n", th[0].loops, th[2].loops);
+    #undef SR_SEND
+    #undef SR_RESET
+
+    atomic_store(&g_test_now_ms, 0);
+    steal_owner_reset(1);
+    g_be_udp_fds[1][SR_ADDR] = fd0;
+    for (int i = 0; i < 3; i += 2) { close(rp[i][0]); close(rp[i][1]); }
+    close(vs);
+    close(sc);
+    steal_setup(0);
+    g_reply_admit = adm0;
+    g_num_frontend_routers = nr0;
     g_be_udp_count = saved_count;
 }
 
@@ -816,33 +993,47 @@ int main(void) {
             /* an admission pause ends the owner's loop without a short read: the socket stays marked busy and is marked paused, with the owner's stale
              * clock (re-audit R-I6); a paused socket is read only by a thief whose replies go to another router (with 2 routers worker 0 -> router 0,
              * worker 1 -> router 1), within that thief's own reply budget, and what waited in it QUERY_ADMIT_MS is dropped by the thief as the owner
-             * would; the owner's next read clears both marks */
+             * would; the owner's next read clears both marks.  The admission's clock is the test's here (g_test_now_ms, AT()): no check depends on
+             * how long a step took (review of #402) */
             CHECK(steal_owner_note(1, 2, 2, false) == 0 && steal_pick(0, &sa) == 1 && sa == 2);
             {
-                static _Alignas(8) uint8_t fr[sizeof(udp_ipc_t) + 20];
+                static _Alignas(8) uint8_t fr[(sizeof(udp_ipc_t) + 20 + UDP_IPC_FRAME_ALIGN - 1) / UDP_IPC_FRAME_ALIGN * UDP_IPC_FRAME_ALIGN];   /* (room for the padding of a packed frame) */
                 udp_ipc_t fh;
                 memset(&fh, 0, sizeof(fh));
                 fh.sock_fd_idx = 2;
                 fh.payload_len = 20;
                 memcpy(fr, &fh, sizeof(fh));
                 memset(fr + sizeof(fh), 0, 20);
-                struct iovec fv = { fr, sizeof(fr) };
+                struct iovec fv = { fr, sizeof(fr) }, fvs[UDP_BATCH_SIZE];
+                #define FVS() fvs_fill(fvs, fv)      /* (frames of no client, all in fr, read off the pair by DRAIN_PAIR(), not FRAMES(); udp_ipc_pack() pads their lengths: set again) */
+                #define DRAIN_PAIR() do { uint8_t db_[65536]; while (recv(sk[1], db_, sizeof(db_), MSG_DONTWAIT) > 0) {} } while (0)
                 const bool adm0 = g_reply_admit;
                 const int nr0 = g_num_frontend_routers;
                 const uint64_t stale0 = ipcd_total(IPCD_WADMIT_STALE);
+                const uint32_t T = admit_now_ms();
+                #define AT(ms) atomic_store(&g_test_now_ms, T + (ms))
                 g_reply_admit = true;
                 g_num_frontend_routers = 2;
+                const int f0 = be_udp_reply_router(0, g_num_frontend_routers), f1 = be_udp_reply_router(1, g_num_frontend_routers);
+                AT(0);
                 uint32_t pf = 0;
                 CHECK(steal_paused_mask(1, 2, &pf) == 0 && pf == 0);
                 CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);                  /* a reply the router does not take ... */
-                usleep(250000);                                              /* ... for 250 ms: the admission closes */
+                AT(250);                                                     /* ... for 250 ms: the admission closes */
                 QUEUE(3, 0x6450);
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);                 /* paused: nothing read */
-                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf != 0 && pf == w.adm_udp[2].drained_ms);
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == T + 250 && pf == w.adm_udp[2].drained_ms);   /* (read short before: from the pause) */
                 CHECK(steal_pick(0, &sa) == 1 && sa == 2);                   /* still busy: worker 0 (router 0) may read it */
-                /* a thief of the owner's router may not: it would only add to the router that is behind (1 router: every worker on it) */
+                /* a thief of the owner's router may not: it would only add to the router that is behind (1 router: every worker on it).  With nothing
+                 * else busy it is told so (STEAL_PICK_PAUSED) and looks again at the admission's pace (STEAL_ADMIT), not every STEAL_POLL_US as when
+                 * something it may read is busy: an idle worker polling would take CPU from the router that is behind (review of #402) */
                 g_num_frontend_routers = 1;
-                CHECK(steal_pick(0, &sa) == -1);
+                CHECK(steal_pick(0, &sa) == STEAL_PICK_PAUSED);
+                {
+                    steal_thief_t tp = { 0 };
+                    CHECK(steal_thief_step(&tp, 0, STEAL_ADMIT_CLOSED) == STEAL_ADMIT && tp.linger == 0);
+                    CHECK(steal_thief_step(&tp, 0, 0) == STEAL_WARM);
+                }
                 w.worker_idx = 0;
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);              /* (asked all the same: nothing read) */
                 g_num_frontend_routers = 2;
@@ -854,66 +1045,128 @@ int main(void) {
                 uint8_t rf[512];
                 CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
                 const uint32_t st = ((const udp_ipc_t *)rf)->sent_ms;
-                CHECK(st != 0);
-                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, st);
-                /* the thief's budget (its queue with one more batch within 50 ms at its router's rate; its frames' numbers are set by hand here, the
-                 * router has handed back none): 40 waiting and no rate known yet: no; at 1000/s, 56 ms: no; at 2000/s, 28 ms: the 3 queries */
+                CHECK(st == T);
+                reply_seen_publish(f0, 0, st);
+                /* the thief's budget for a paused socket: its queue with one more batch must leave within 50 ms at the rate its router takes it, from
+                 * what that router hands back (the thief's frames numbered as a worker thread's; the number of the last one taken, reply_seq_publish()).
+                 * 40 sent, 10 taken, no rate known yet: no, and it waits as a paused worker (STEAL_ADMIT_CLOSED); its router takes 20 in the next 50 ms
+                 * (the thief's checks 10 ms apart): 400/s, 10 waiting + 16 = 65 ms: no; 2 waiting, 45 ms: the 3 queries.  A rate not sampled for 2 s is
+                 * forgotten (review of #402: an old rate must not decide after the load changed): 1 waiting and no rate known: no */
                 reply_age_t *ra = reply_age_of(sk[0]);
                 CHECK(ra != NULL);
-                ra->seq = ra->sent = 40;
-                ra->rate = 0;
-                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
-                ra->rate = 1000;
-                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
-                ra->rate = 2000;
-                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);               /* (the pause began just now: fresh, answered) */
+                const uint32_t q0s = ra->seq, n0s = ra->sent;
+                #define QS(n) ((q0s + (n)) & 0xFFFFFFu)
+                t_reply_seq_on = true;
+                AT(250);
+                CHECK(ipc_reply_flush(sk[0], FVS(), UDP_BATCH_SIZE) == 0 && ipc_reply_flush(sk[0], FVS(), UDP_BATCH_SIZE) == 0 && ipc_reply_flush(sk[0], FVS(), 8) == 0);
+                DRAIN_PAIR();
+                CHECK(ra->seq == QS(40) && ra->sent == n0s + 40);
+                reply_seen_publish(f0, 0, T + 250);                          /* (all 40 stamped T + 250: the age says nothing here, the depth does) */
+                reply_seq_publish(f0, 0, QS(10), T + 250);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED && ra->rate == 0);
+                for (uint32_t ms = 260; ms < 300; ms += 10) {
+                    AT(ms);
+                    CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED);
+                }
+                AT(300);
+                reply_seq_publish(f0, 0, QS(30), T + 250);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED && ra->rate == 400 && ra->rate_ms == T + 300);
+                AT(305);
+                reply_seq_publish(f0, 0, QS(38), T + 250);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);               /* (the pause began 55 ms ago: fresh, answered) */
                 FRAMES(3);
-                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, admit_now_ms());   /* (the router took them) */
-                ra->seq = ra->sent = ra->rate = 0;
-                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);               /* (empty: no rate, nothing waiting; FRAMES() waited 1 s: a stale read of nothing) */
-                /* the thieves' empty reads keep the owner's queries fresh: 300 ms after the pause began a thief reads it empty; 300 ms later the pause
-                 * is 600 ms old but the socket was read empty 300 ms ago: the owner, open again, answers its 2 queries (not stale), reads short and
-                 * clears both marks */
-                usleep(300000);
+                reply_seen_publish(f0, 0, T + 305);                          /* (the router took the 3 answers but one, by its number) */
+                reply_seq_publish(f0, 0, QS(42), T + 305);
+                AT(2305);
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == STEAL_ADMIT_CLOSED && ra->rate == 0);   /* (2 s without a sample: not known) */
+                reply_seq_publish(f0, 0, QS(43), T + 305);
+                t_reply_seq_on = false;
+                ra->seq = ra->sent = ra->rate = ra->rate_ms = 0;
+                ra->win = false;
+                #undef QS
+                /* a stale read of nothing (the pause is 2 s old by the owner's clock and the socket is empty); then the thieves' empty reads keep the
+                 * owner's queries fresh: 300 ms later a thief reads it empty again (not stale: by the read before); 300 ms after that the owner, open
+                 * again, finds its own clock 2.65 s old, but the socket was read empty 300 ms ago: it answers its 2 queries (not stale), reads short
+                 * and clears both marks */
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
+                AT(2605);
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0);
-                usleep(300000);
+                AT(2905);
                 QUEUE(2, 0x6460);
-                const uint32_t tk = admit_now_ms();
-                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, tk);
-                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, tk);
+                reply_seen_publish(f0, 0, T + 2905);
+                reply_seen_publish(f1, 1, T + 2905);
                 w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 && ipcd_total(IPCD_WADMIT_STALE) == stale0);
                 FRAMES(2);
                 CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0 && pf == 0);
                 /* a paused socket whose queries waited QUERY_ADMIT_MS by the owner's stale clock: a thief reads it empty without an answer (counted as
-                 * stale), as the owner would on resume; the owner then reads it short with nothing dropped */
+                 * stale) once that clock is QUERY_ADMIT_MS old, as the owner would on resume; the owner then reads it short with nothing dropped */
+                AT(3000);
                 CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);
-                usleep(250000);
+                AT(3250);
                 QUEUE(3, 0x6465);
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);
-                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2));
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == T + 3250);
                 CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
                 const uint32_t st8 = ((const udp_ipc_t *)rf)->sent_ms;
-                reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, st8);   /* (the thief's: open) */
-                usleep(600000);
+                CHECK(st8 == T + 3000);
+                reply_seen_publish(f0, 0, st8);                               /* (the thief's: open) */
+                AT(3750);
                 w.worker_idx = 0;
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
                 CHECK(!read_answer(sk[1]).got);
-                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st8);   /* (the stamp taken, not the clock: the next send may fall in the same tick) */
+                reply_seen_publish(f1, 1, st8);                               /* (the stamp taken, not the clock) */
                 w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
                 CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
                 /* a pause that comes before any read (no second full batch, so no mark yet) marks the socket too: its queries are not left unread
                  * while the owner may not read (re-audit R-I6); the owner open again reads it short and clears the marks */
+                AT(4000);
                 CHECK(ipc_reply_flush(sk[0], &fv, 1) == 0);
-                usleep(250000);
+                AT(4250);
                 QUEUE(1, 0x6470);
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0);
                 CHECK(steal_pick(0, &sa) == 1 && sa == 2);
                 CHECK(recv(sk[1], rf, sizeof(rf), MSG_DONTWAIT) > 0);
                 const uint32_t st2 = ((const udp_ipc_t *)rf)->sent_ms;
-                CHECK(st2 != 0);
-                reply_seen_publish(be_udp_reply_router(1, g_num_frontend_routers), 1, st2);
+                CHECK(st2 == T + 4000);
+                reply_seen_publish(f1, 1, st2);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
+                FRAMES(1);
+                CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
+                /* the stale clock after a full batch (review of #402): the owner reads a full batch and pauses on the depth of its queue (5 replies
+                 * waiting 30 ms at its router's 100/s, then its 16 answers: 210 ms), its socket last read empty 780 ms before the pause.  The clock,
+                 * and the thieves' paused mark with it, starts REPLY_ADMIT_MS before the pause, not at that read: 200 ms into the pause a thief of the
+                 * other router still answers a batch of the 17 queries left (by the last empty read they would be 980 ms old and dropped), and the
+                 * owner, open again, the last one.  (The thief and the owner share the test's pair here: each one's router entry is published so that
+                 * only the thief's own budget decides.) */
+                AT(5000);
+                reply_seen_publish(f0, 0, T + 4250);
+                reply_seen_publish(f1, 1, T + 4250);
+                ra->first_ms = ra->last_ms = 0;                              /* (everything taken: the queue as new) */
+                t_reply_seq_on = true;
+                CHECK(ipc_reply_flush(sk[0], FVS(), 5) == 0);                  /* 5 replies the owner's router has not taken */
+                DRAIN_PAIR();
+                ra->rate = 100;                                              /* (the owner's router takes 100 a second, measured as above) */
+                ra->rate_ms = T + 5000;
+                AT(5030);
+                QUEUE(UDP_BATCH_SIZE * 2 + 1, 0x6600);
+                CHECK(w.adm_udp[2].drained_ms == T + 4250 && !w.adm_udp[2].paused);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == UDP_BATCH_SIZE);    /* one full batch, then paused */
+                FRAMES(UDP_BATCH_SIZE);
+                CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == T + 5030 - 200 && w.adm_udp[2].drained_ms == pf);
+                AT(5230);
+                reply_seen_publish(f0, 0, T + 5030);
+                ra->rate = 1000;                                             /* (the thief's router: room for a batch) */
+                ra->rate_ms = T + 5230;
+                w.worker_idx = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == UDP_BATCH_SIZE && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
+                FRAMES(UDP_BATCH_SIZE);
+                reply_seen_publish(f1, 1, T + 5230);
+                t_reply_seq_on = false;
+                ra->seq = ra->sent = ra->rate = ra->rate_ms = 0;
+                ra->win = false;
+                w.worker_idx = 1;
                 CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
                 FRAMES(1);
                 CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
@@ -925,8 +1178,8 @@ int main(void) {
                     struct pollfd fp_ = { sk[1], POLLIN, 0 }; if (poll(&fp_, 1, 20) != 1) continue; ssize_t fn_ = recv(sk[1], fb_, sizeof(fb_), 0); \
                     size_t fo_ = 0; const udp_ipc_t *fm_; while (fn_ > 0 && udp_ipc_frame_next(fb_, (size_t)fn_, &fo_, &fm_) == UDP_IPC_FRAME_OK) nf_++; } \
                     CHECK(nf_ == (want)); if (nf_ != (want)) printf("    frames %d (want %d)\n", nf_, (want)); } while (0)
-                /* the next read is stamped later than the last one: the clock is the tick (CLOCK_MONOTONIC_FAST: 10 ms at kern.hz=100), not 1 ms */
-                #define NEXT_TICK() do { const uint32_t t0_ = admit_now_ms(); for (int i_ = 0; i_ < 1000 && admit_now_ms() == t0_; i_++) usleep(1000); } while (0)
+                /* the next read is stamped later than the last one (the test's clock: the next tick) */
+                #define NEXT_TICK() atomic_fetch_add(&g_test_now_ms, 10)
                 reply_seen_publish(be_udp_reply_router(0, g_num_frontend_routers), 0, admit_now_ms());   /* (the router took the replies: the thief's may go) */
                 const int fd0 = g_be_udp_fds[1][0], fd1 = g_be_udp_fds[1][1];
                 const bool wild0 = g_be_udp_wild[0], wild1 = g_be_udp_wild[1];
@@ -961,6 +1214,10 @@ int main(void) {
                 g_be_udp_src[1] = src1;
                 #undef FRAMES_ANY
                 #undef NEXT_TICK
+                #undef AT
+                #undef DRAIN_PAIR
+                #undef FVS
+                atomic_store(&g_test_now_ms, 0);
                 w.worker_idx = 1;
                 g_reply_admit = adm0;
                 g_num_frontend_routers = nr0;
@@ -1892,6 +2149,7 @@ int main(void) {
     unlink(zf);
     rmdir(dir);
     test_steal_concurrent();
+    test_steal_paused_race();
     gc_snapshot_wait_idle();
     printf("\n%d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) return 1;

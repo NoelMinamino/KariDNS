@@ -2989,6 +2989,7 @@ static void test_reply_admission(void) {
     const uint32_t t0 = admit_now_ms();
     b->tx_iov[0].iov_len = ipcf_put(b->tx_buffers[0], 0, 0, 20);
     assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    const uint32_t t1 = admit_now_ms();
     assert(reply_admit(&pass, sv[0], 1) && ipcd_total(IPCD_WADMIT_PAUSED) == p0);
     /* the router does not take it for 250 ms: closed, one pause counted (and only one while it stays closed) */
     usleep(250000);
@@ -2998,7 +2999,7 @@ static void test_reply_admission(void) {
     /* the router takes it and hands its time back (what the router reads from the frame): open, the time of the pause counted */
     assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
     const uint32_t sent = ((const udp_ipc_t *)rb)->sent_ms;
-    assert(sent != 0 && (int32_t)(sent - t0) >= 0 && (int32_t)(sent - t0) < 100);
+    assert(sent != 0 && (int32_t)(sent - t0) >= 0 && (int32_t)(t1 - sent) >= 0);   /* (the time it was sent: between the clock read before and after) */
     reply_seen_publish(1, 3, sent);
     reply_seen_publish(-1, 3, sent); reply_seen_publish(1, KARIDNS_WORKER_THREADS_MAX, sent);   /* (out of range: ignored) */
     assert(reply_admit(&pass, sv[0], 1));
@@ -3055,32 +3056,63 @@ static void test_reply_admission(void) {
     s.drained_ms = pass.adm_now - 300;
     assert(admit_src_take(&pass, &s, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);
     assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
-    /* the stale clock of a pause that begins: after a full batch (taken, not read empty since) the last empty read stays the bound, as the source may
-     * hold a backlog of unknown age, so what waits is dropped on resume once that read is QUERY_ADMIT_MS old; after a short read (or none) the pause
-     * counts from its start, so a pause shorter than QUERY_ADMIT_MS drops nothing */
+    /* the stale clock of a pause that begins (the admission's clock is the test's from here, g_test_now_ms: no check depends on how long a step
+     * took).  After a full batch (taken, not read empty since) the source may hold a backlog of unknown age: the clock is the later of its last
+     * empty read and REPLY_ADMIT_MS (200 ms) before the pause, so a last empty read 1 s back does not make the first resume drop what came in a
+     * moment ago (review of #402): kept on a resume 10 ms later; the clock holds through a second pause, and what waits is dropped once it is
+     * QUERY_ADMIT_MS old.  A last empty read less than 200 ms before the pause stays the clock.  After a short read (or none) the pause counts
+     * from its start */
+    const uint32_t T = admit_now_ms();
+    atomic_store(&g_test_now_ms, T);
     admit_src_t c;
     memset(&c, 0, sizeof(c));
-    const uint32_t empty_at = admit_now_ms() - 400;
-    c.drained_ms = empty_at;
-    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && c.drained_ms == empty_at);   /* (open: a batch taken; it came back full) */
+    c.drained_ms = T - 1000;                                                  /* (read empty 1 s ago) */
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && c.taken && c.drained_ms == T - 1000);   /* (open: a batch taken; it came back full) */
     assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);                       /* (a reply the router does not take) */
-    usleep(250000);
-    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == empty_at && pass.adm_nwait == 1);   /* (not from now) */
+    atomic_store(&g_test_now_ms, T + 250);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && pass.adm_now == T + 250 && c.drained_ms == T + 50 && pass.adm_nwait == 1);
     for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0 && ((const udp_ipc_t *)rb)->sent_ms == T);
+    reply_seen_publish(1, 3, T);
+    atomic_store(&g_test_now_ms, T + 260);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && pass.adm_nwait == 0 && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);   /* (210 ms: kept) */
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);                       /* (it reads a full batch and answers; the router falls behind again) */
+    atomic_store(&g_test_now_ms, T + 549);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == T + 50);   /* (a second pause: the clock holds) */
     assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
-    reply_seen_publish(1, 3, ((const udp_ipc_t *)rb)->sent_ms);
-    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && pass.adm_nwait == 0);   /* (read empty 650 ms ago: dropped) */
-    assert(ipcd_total(IPCD_WADMIT_STALE) == st0 + 5 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) < 0);
-    memset(&c, 0, sizeof(c));
-    c.drained_ms = admit_now_ms() - 400;                                     /* (read empty, short, 400 ms ago; nothing taken since) */
+    reply_seen_publish(1, 3, T + 260);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && ipcd_total(IPCD_WADMIT_STALE) == st0 + 3);   /* (499 ms: kept) */
     assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
-    usleep(250000);
-    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == pass.adm_now);   /* (from now) */
+    atomic_store(&g_test_now_ms, T + 800);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.drained_ms == T + 50);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, T + 549);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && !c.paused && c.drained_ms == T + 800 && pass.adm_nwait == 0);   /* (750 ms: dropped) */
+    assert(ipcd_total(IPCD_WADMIT_STALE) == st0 + 5 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) < 0);
+    /* a last empty read 50 ms before the pause (the frame that keeps the router behind was sent before it): that read is the clock */
+    memset(&c, 0, sizeof(c));
+    atomic_store(&g_test_now_ms, T + 1000);
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    c.drained_ms = T + 1150;
+    c.taken = true;
+    atomic_store(&g_test_now_ms, T + 1200);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == T + 1150);
+    assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
+    reply_seen_publish(1, 3, T + 1000);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && pass.adm_nwait == 0);
+    /* after a short read (nothing taken since), 400 ms back: from the pause */
+    memset(&c, 0, sizeof(c));
+    c.drained_ms = T + 1100;
+    assert(ipc_reply_flush(sv[0], b->tx_iov, 1) == 0);
+    atomic_store(&g_test_now_ms, T + 1500);
+    assert(!admit_src_take(&pass, &c, sv[0], 1, in[1]) && c.paused && c.drained_ms == T + 1500);   /* (from now) */
     for (int i = 0; i < 2; i++) assert(send(in[0], "q", 1, 0) == 1);
     assert(recv(sv[1], rb, sizeof(rb), MSG_DONTWAIT) > 0);
-    reply_seen_publish(1, 3, ((const udp_ipc_t *)rb)->sent_ms);
-    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 5);   /* (paused ~0 ms: kept) */
+    reply_seen_publish(1, 3, T + 1200);
+    atomic_store(&g_test_now_ms, T + 1999);
+    assert(admit_src_take(&pass, &c, sv[0], 1, in[1]) && ipcd_total(IPCD_WADMIT_STALE) == st0 + 5);   /* (paused 499 ms: kept) */
     assert(recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1 && recv(in[1], rb, sizeof(rb), MSG_DONTWAIT) == 1);
+    atomic_store(&g_test_now_ms, 0);
     /* the counters in ipcstats: the pauses are not losses, the stale queries are */
     char out[8192];
     const size_t ol = ipcd_format(out, sizeof(out));
@@ -3200,11 +3232,20 @@ static void test_reply_depth(void) {
     assert(reply_depth_wait(&a, 3, 7, 1130) == 0 && !a.win && a.rate == 125);
     /* a number far behind what was sent: the depth is held to what was sent */
     a.seq = 0x500000u + 40; a.sent = 25;
-    assert(reply_depth_wait(&a, 3, 7, 1140) == 200 && a.win);                   /* (25 at 125/s) */
+    assert(reply_depth_wait(&a, 3, 7, 1140) == 200 && a.win && a.rate_ms == 1100);   /* (25 at 125/s) */
+    /* a rate not sampled for 2 s is forgotten (review of #402: a low rate of an earlier load must not close the admission after it changed): known
+     * at 1100 + 1999, not known at 1100 + 2000 (nothing waits by it); the next window gives a new rate of its own, not averaged with the old one */
+    assert(reply_depth_wait(&a, 3, 7, 3099) == 200 && a.rate == 125 && a.win_ms == 3099);
+    assert(reply_depth_wait(&a, 3, 7, 3100) == 0 && a.rate == 0);
+    for (uint32_t t = 3110; t < 3149; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 0);
+    assert(reply_depth_wait(&a, 3, 7, 3149) == 250 && a.rate == 100 && a.rate_ms == 3149);   /* (nothing taken in 50 ms: the floor) */
 
-    /* reply_admit() on a real pair (worker 9, router 2): 32 frames sent and not taken at a known rate of 100/s = 320 ms: open while the oldest has
-     * waited under 20 ms, closed from 20 ms on (the age alone, under 200 ms, would read on); open when the router has taken all but 4 (40 ms);
-     * a rate not known yet: the age alone decides */
+    /* reply_admit() on a real pair (worker 9, router 2), on the test's clock (g_test_now_ms: the ages are exact, whatever a slow machine does
+     * between two steps): 32 frames sent and not taken at a known rate of 100/s = 320 ms: open while the oldest has waited under 20 ms, closed
+     * from 20 ms on (the age alone, under 200 ms, would read on); open when the router has taken all but 4 (40 ms); a rate not known yet: the age
+     * alone decides; a rate last sampled 2 s ago is not known any more (review of #402) */
+    const uint32_t T = admit_now_ms();
+    atomic_store(&g_test_now_ms, T);
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
     fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
@@ -3220,13 +3261,20 @@ static void test_reply_depth(void) {
     reply_age_t *ra = reply_age_of(sv[0]);
     assert(ra && ra->seq == 32 && ra->sent == 32);
     ra->rate = 100;
+    ra->rate_ms = T;
     const uint64_t p0 = ipcd_total(IPCD_WADMIT_PAUSED);
-    assert(reply_admit(&pass, sv[0], 2));                                      /* (age < 20 ms) */
-    usleep(40000);
+    atomic_store(&g_test_now_ms, T + 19);
+    assert(reply_admit(&pass, sv[0], 2));                                      /* (age 19 ms) */
+    atomic_store(&g_test_now_ms, T + 40);
     assert(!reply_admit(&pass, sv[0], 2) && ipcd_total(IPCD_WADMIT_PAUSED) == p0 + 1);
     ra->rate = 0;
     assert(reply_admit(&pass, sv[0], 2));
     ra->rate = 100;
+    assert(!reply_admit(&pass, sv[0], 2));
+    ra->rate_ms = T + 40 - 2000;                                               /* (sampled 2 s ago: forgotten, open) */
+    assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
+    ra->rate = 100;
+    ra->rate_ms = T + 40;
     assert(!reply_admit(&pass, sv[0], 2));
     static alignas(8) uint8_t rb[UDP_IPC_BUFFER_SIZE];
     uint32_t sent28 = 0;
@@ -3247,6 +3295,7 @@ static void test_reply_depth(void) {
     g_reply_admit = on0;
     t_reply_seq_on = false;
     memset(ra, 0, sizeof(*ra));
+    atomic_store(&g_test_now_ms, 0);
     close(sv[0]); close(sv[1]);
     free(b);
     printf("  -> depth-bounded reply admission passed.\n");
