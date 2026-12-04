@@ -330,7 +330,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **WebAdmin: a late `GET /version` no longer redraws the screen over input, and About shows the "service updated" banner** (#PR, re-audit R-I9): when the version came after `VERSION_WAIT_MS`, the whole view was drawn again, so text typed meanwhile was lost and the focus jumped to the page; it is now drawn again only when nothing was typed on it, otherwise only the banner of the frame is updated. The About page set the version without redrawing the frame, so its own banner was missing; it now updates the banner only.
+- **WebAdmin: a late `GET /version` no longer redraws the screen over input, and About shows the "service updated" banner** (#404, re-audit R-I9): when the version came after `VERSION_WAIT_MS`, the whole view was drawn again, so text typed meanwhile was lost and the focus jumped to the page; it is now drawn again only when nothing was typed on it, otherwise only the banner of the frame is updated. The About page set the version without redrawing the frame, so its own banner was missing; it now updates the banner only.
 - **A worker paused by the reply admission is no longer left alone with its socket, and the admission also bounds how much waits for the router** (#402, re-audit R-I6 and R-I7; `udp-receive backend`):
   - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
     its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all. A pause now marks the
