@@ -344,8 +344,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   `PRESIGNED` row counts, blanks around `1` ignored: rows `0`, `1` gave a presigned summary and an unsigned body, `1 ` the opposite).
 - **Signer-wait: out of memory while the loader reads `X-KARIDNS-SIGNER` is an error** (#TBD): it was taken for "none of these zones is the
   signer's", so they went to the Backend without the hold, and a version the signer had not signed could be served. The load fails and is made
-  again instead (the store protocol and the diff loader). With loader-threads above 1 a zone that cannot be written ends the load at once, as with
-  one thread.
+  again instead (the store protocol and the diff loader; in the diff loader also when that read fails with a database error). With
+  loader-threads above 1 a zone that cannot be written ends the load at once, as with one thread.
 - **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#407; `udp-receive backend`): a kevent() error
   other than EINTR ended the worker's loop silently, and its UDP sockets (and TCP listener) stayed open in their `SO_REUSEPORT_LB` groups, so the
   kernel went on giving them that worker's share of the clients, unanswered until a restart. Now the worker logs the error (with errno, at most once

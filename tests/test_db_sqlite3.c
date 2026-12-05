@@ -3536,22 +3536,27 @@ static void test_signer_wait(void) {
     x.nz = 5;
     int64_t all[5] = { 0, 1, 2, 3, 4 }, one[1] = { 2 };
     bool yes[5];
+    int dberr = 0;
     CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
-    zones_are_signers(&x, all, 5, yes);                                  /* the driver's scan_metadata_in */
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == 0);              /* the driver's scan_metadata_in */
     CHECK_MSG(yes[0] && yes[1] && !yes[2] && yes[3] && !yes[4], "%d %d %d %d %d", yes[0], yes[1], yes[2], yes[3], yes[4]);       /* kind without regard to case, blanks around the 1, exactly 1 */
-    zones_are_signers(&x, one, 1, yes);
+    CHECK(zones_are_signers(&x, one, 1, yes, &dberr) == 0);
     CHECK(!yes[0]);
     db_driver_t d2 = db_driver_sqlite3;
     d2.scan_metadata_in = sw_meta_in;                                    /* the batch branch */
     x.drv = &d2;
-    zones_are_signers(&x, all, 5, yes);
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == 0);
     CHECK(yes[0] && yes[1] && !yes[2] && yes[3] && !yes[4]);
-    d2.scan_metadata_in = sw_meta_in_fail;                               /* a failed read: no zone is taken for the signer's (it is read, and its errors are reported as always) */
-    zones_are_signers(&x, all, 5, yes);
+    /* a failed read: no zone is taken for the signer's, and it is an error (review 0.7, the sibling of loader#6: it was "none of them is the signer's", and plan_diff() read
+     * and sent the zones of the signer without the hold, so a version the signer had not signed could be served) */
+    d2.scan_metadata_in = sw_meta_in_fail;
+    dberr = 0;
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == -2 && dberr != 0);
     CHECK(!yes[0] && !yes[1] && !yes[2] && !yes[3] && !yes[4]);
     d2.scan_metadata_in = NULL;
     d2.scan_metadata = sw_meta_fail;
-    zones_are_signers(&x, all, 5, yes);
+    dberr = 0;
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == -2 && dberr != 0);
     CHECK(!yes[0] && !yes[1] && !yes[3]);
     x.drv = &db_driver_sqlite3;
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
@@ -3670,9 +3675,10 @@ static void test_signer_waiting_set(void) {
         zs[1].id = 3;
         int64_t idx[2] = { 0, 1 };
         x.zones = zs;
+        int dberr = 0;
         ut_realloc_fail = 1;                                           /* the sibling of the diff loader (plan_diff()) */
-        CHECK(zones_are_signers(&x, idx, 2, yes) == -1 && !yes[0] && !yes[1]);
-        CHECK(zones_are_signers(&x, idx, 2, yes) == 0 && yes[0] && yes[1]);
+        CHECK(zones_are_signers(&x, idx, 2, yes, &dberr) == -1 && !yes[0] && !yes[1]);
+        CHECK(zones_are_signers(&x, idx, 2, yes, &dberr) == 0 && yes[0] && yes[1]);
         ut_realloc_fail = 0;
         x.zones = NULL;
     }

@@ -1291,9 +1291,9 @@ static int signer_ids_cb(void *ud, const db_meta_row_t *r) {
 }
 
 /* Which of the zones x->zones[idx[k]] (ascending) have the metadata X-KARIDNS-SIGNER=1: yes[k].  One query per DB_IN_MAX zones where the driver has
- * scan_metadata_in (PostgreSQL), else one per zone.  A read that fails: no zone is one (it is read, and its errors are reported as always).  0, or -1 when out of
- * memory (then no zone is one either: the caller does not send the zones as if none were the signer's, which would send a version the signer has not signed). */
-static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool *yes) {
+ * scan_metadata_in (PostgreSQL), else one per zone.  0; -1 when out of memory; -2 when the read failed (*dberr: the driver's code, x->conn has the message).  On -1
+ * and -2 no zone is one, and the caller must not send the zones as if none were the signer's: that would send a version the signer has not signed. */
+static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool *yes, int *dberr) {
     const db_driver_t *drv = x->drv;
     idset_t s = {0};
     int rc = 0;
@@ -1323,7 +1323,9 @@ static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool 
             yes[k] = lo < s.n && s.v[lo] == id;
         }
     free(s.v);
-    return s.oom ? -1 : 0;
+    if (s.oom) return -1;
+    *dberr = rc;
+    return rc != 0 ? -2 : 0;
 }
 
 static bool idset_has(const idset_t *s, int64_t id) {
@@ -3035,7 +3037,8 @@ static void cov_prune(vstate_t *vs, const ctx_t *x) {
 }
 
 /* Stream mode, one source: which zones to read (zinfo.want) and which to delete.  Called inside the snapshot, after
- * list_zones.  compare_all: read every listed zone (the digest gate then decides what is sent). */
+ * list_zones.  compare_all: read every listed zone (the digest gate then decides what is sent).  0, -1 (out of memory, or the output failed),
+ * or -2 (the signer's state or the metadata X-KARIDNS-SIGNER could not be read: x->st.dberr; the zones are not sent without knowing). */
 static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone, gone_t **gone_out, size_t *ngone_out,
                      bool *have_seq, uint64_t *new_seq) {
     struct lio *io = x->io;
@@ -3099,7 +3102,8 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         uint64_t xs[COV_XIDS];
         unsigned nx = 0;
         if (cov_read(x, x->zones[0].id, &m, xs, &nx) == 0) {
-            (void)zones_are_signers(x, &zero, 1, &yes);                  /* (out of memory: no cover mark, the zone may be listed once more) */
+            int ign = 0;
+            (void)zones_are_signers(x, &zero, 1, &yes, &ign);            /* (out of memory or a read error: no cover mark, the zone may be listed once more) */
             if (yes) {
                 if (cov_set(vs, x->zones[0].id, m, xs, nx) != 0) return -1;
             } else {
@@ -3188,10 +3192,13 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
             free(skip);
             return -1;
         }
-        if (zones_are_signers(x, skip, nskip, yes) != 0) {
+        int dberr = 0;
+        const int zr = zones_are_signers(x, skip, nskip, yes, &dberr);
+        if (zr != 0) {                                    /* (the zones are not sent without knowing: the load is made again) */
             free(yes);
             free(skip);
-            return -1;
+            x->st.dberr = dberr;
+            return zr;
         }
         size_t w = 0;
         for (size_t k = 0; k < nskip; k++) {
@@ -4873,7 +4880,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
     if (x->io && !x->fetch) {
         const int pr = plan_diff(x, &si, only_zone, &gone, &ngone, &have_seq, &new_seq);
         if (pr == -2) {                                      /* (0.7 signer-wait: the signer's state could not be read; the zones are not sent without knowing) */
-            status = db_err(x, x->st.dberr, "reading the signer's state (karidns_signer_state)");
+            status = db_err(x, x->st.dberr, "reading the signer's state (karidns_signer_state, X-KARIDNS-SIGNER)");
             goto out_snap;
         }
         if (pr != 0) {
