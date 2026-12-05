@@ -389,6 +389,85 @@ else
     echo "OK"
 fi
 
+echo "=== external audit 2026-12: generic ZONEMD, zones without a file, blank key secrets ==="
+
+# F-32: a ZONEMD in the RFC 3597 form (TYPE63 \# 54: serial, scheme 1, hash 1, 48 octets) is checked like the text form
+ZM_DIGEST=aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899
+cat <<EOF > "$TMP_DIR/zonemd_generic_serial.zone"
+\$ORIGIN example.com.
+\$TTL 3600
+@       IN SOA   ns1.example.com. hostmaster.example.com. 2026092401 7200 3600 1209600 3600
+@       IN NS    ns1.example.com.
+ns1     IN A     192.0.2.1
+@       IN TYPE63 \\# 54 $(printf '%08x' 1999010101)0101$ZM_DIGEST
+EOF
+run_check_zone_fail "Reject a generic-form ZONEMD with another serial than the SOA" "example.com" "$TMP_DIR/zonemd_generic_serial.zone" "does not match SOA serial"
+sed "s/^@       IN TYPE63 .*/@       IN TYPE63 \\\\# 54 $(printf '%08x' 2026092401)0101$ZM_DIGEST/" "$TMP_DIR/zonemd_generic_serial.zone" > "$TMP_DIR/zonemd_generic_digest.zone"
+run_check_zone_fail "Reject a generic-form ZONEMD with a wrong digest" "example.com" "$TMP_DIR/zonemd_generic_digest.zone" "INVALID"
+
+# F-26: karicheck zone / zones on a zone that has no file (forward, or a master without file) do not open a file named (null)
+cat <<'EOF' > "$TMP_DIR/nofile.conf"
+options { directory "/tmp"; };
+zone "fwd.example" { type forward; forward only; forwarders { 192.0.2.53; }; };
+EOF
+TEST_COUNT=$((TEST_COUNT + 1))
+echo -n "Test $TEST_COUNT: karicheck zone on a forward zone (no file) ... "
+if "$KARICHECK" zone fwd.example "$TMP_DIR/nofile.conf" > "$TMP_DIR/out.txt" 2>&1 && ! grep -q "(null)" "$TMP_DIR/out.txt"; then
+    echo "OK"
+else
+    echo "FAIL (a forward zone has no file to open)"
+    cat "$TMP_DIR/out.txt" >&2
+    FAILED=$((FAILED + 1))
+fi
+cat <<'EOF' >> "$TMP_DIR/nofile.conf"
+zone "nofile.example" { type master; };
+EOF
+TEST_COUNT=$((TEST_COUNT + 1))
+echo -n "Test $TEST_COUNT: karicheck zones with a forward zone and a master without file ... "
+"$KARICHECK" zones "$TMP_DIR/nofile.conf" > "$TMP_DIR/out.txt" 2>&1 || true
+if ! grep -q "(null)" "$TMP_DIR/out.txt" && ! grep -q "Could not open" "$TMP_DIR/out.txt"; then
+    echo "OK"
+else
+    echo "FAIL (a file named (null) was opened)"
+    cat "$TMP_DIR/out.txt" >&2
+    FAILED=$((FAILED + 1))
+fi
+TEST_COUNT=$((TEST_COUNT + 1))
+echo -n "Test $TEST_COUNT: karicheck zone on a master zone without file ... "
+"$KARICHECK" zone nofile.example "$TMP_DIR/nofile.conf" > "$TMP_DIR/out.txt" 2>&1 || true
+if ! grep -q "(null)" "$TMP_DIR/out.txt" && ! grep -q "Could not open" "$TMP_DIR/out.txt"; then
+    echo "OK"
+else
+    echo "FAIL (a file named (null) was opened)"
+    cat "$TMP_DIR/out.txt" >&2
+    FAILED=$((FAILED + 1))
+fi
+
+# F-27: a key secret (and the control-channel secret) of white space decodes to no key at all: refused, not valid
+cat <<'EOF' > "$TMP_DIR/blankkey.conf"
+key "blank" { algorithm hmac-sha256; secret "   "; };
+zone "x.example" { type master; file "x.zone"; allow-transfer { key blank; }; };
+EOF
+TEST_COUNT=$((TEST_COUNT + 1))
+echo -n "Test $TEST_COUNT: karicheck conf refuses a key whose secret is blanks ... "
+if "$KARICHECK" conf "$TMP_DIR/blankkey.conf" > "$TMP_DIR/out.txt" 2>&1; then
+    echo "FAIL (a blank key is no key)"
+    cat "$TMP_DIR/out.txt" >&2
+    FAILED=$((FAILED + 1))
+else
+    echo "OK"
+fi
+printf 'control-channel { secret "   "; };\n' > "$TMP_DIR/blankctl.conf"
+TEST_COUNT=$((TEST_COUNT + 1))
+echo -n "Test $TEST_COUNT: karicheck conf refuses a control-channel secret of blanks ... "
+if "$KARICHECK" conf "$TMP_DIR/blankctl.conf" > "$TMP_DIR/out.txt" 2>&1; then
+    echo "FAIL (a blank secret is no secret)"
+    cat "$TMP_DIR/out.txt" >&2
+    FAILED=$((FAILED + 1))
+else
+    echo "OK"
+fi
+
 # Non-existent zone file path
 TEST_COUNT=$((TEST_COUNT + 1))
 echo -n "Test $TEST_COUNT: karicheck zone with non-existent file ... "

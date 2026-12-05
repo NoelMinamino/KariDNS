@@ -410,6 +410,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
     if (!base_dir) {
         kc_error(&tally, DC_INTERNAL_OOM, "Out of memory allocating base_dir\n");
         free(root_path);
+        zone_arena_destroy(&arena);
         return 1;
     }
     /* The server decides which $INCLUDE files are allowed on absolute paths (the directory of the zone file and options { directory });
@@ -445,6 +446,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
         dns_diag(DIAG_ERROR | DIAG_UNTAGGED, DC_IO_STAT, file_path, 0, "Failed to stat root zone file: %s\n", file_path);
         free((void*)base_dir);
         free(root_path);
+        zone_arena_destroy(&arena);
         return 1;
     }
     /* T4-L4: a zone file of the standalone mode is often one from elsewhere.  The file (or standard input) is read and examined above with
@@ -2385,6 +2387,11 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
             for (zone_config_t *z = v->zones; z; z = z->next) {
                 /* 型名はパーサが小文字の master/slave/forward/program に正規化している (D-23) */
                 if (!z->type || strcmp(z->type, "master") == 0) {
+                    if (!z->file) {   /* (a master zone without a file: nothing to read; fopen(NULL) is undefined) */
+                        dns_diag(DIAG_INFO, DC_ZONE_SKIPPED, NULL, 0, "Skipping zone '%s': it has no zone file to check\n", z->domain);
+                        skipped++;
+                        continue;
+                    }
                     if (check_zone(z->domain, z->file, false, z->is_catalog, zext(z)->file_format, z, &cfg, v) != 0) {
                         error_count++;
                     }
@@ -2428,6 +2435,10 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
                     if (z->type && strcasecmp(z->type, "program") == 0) {
                         program++;
                         dns_diag(DIAG_INFO, DC_ZONE_PROGRAM_SKIPPED, NULL, 0, "Zone '%s' is type 'program'; skipping file validation.\n", z->domain);
+                    } else if (!z->file) {   /* forward, or a zone given without a file: fopen(NULL) is undefined */
+                        program++;   /* (counted as skipped) */
+                        dns_diag(DIAG_INFO, DC_ZONE_SKIPPED, NULL, 0, "Zone '%s' (type %s) has no zone file to check\n", z->domain,
+                                 z->type ? z->type : "master");
                     } else if (check_zone(z->domain, z->file, false, z->is_catalog, zext(z)->file_format, z, &cfg, v) != 0) {
                         failed++;
                     }
