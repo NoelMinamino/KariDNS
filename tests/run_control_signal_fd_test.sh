@@ -63,10 +63,12 @@ ctl_fd() {
 }
 
 SAW15=0
+USER_OPT=""
+[ "$(id -u)" = 0 ] && USER_OPT='user "nobody"; group "nobody";'   # (as root the server must drop privileges)
 # run NAME OPTIONS ZONEFILE
 run() {
-    printf 'options { port %s; bind-address { 127.0.0.1; }; %s };\ncontrol-channel { socket "%s/ctl.sock"; algorithm hmac-sha256; secret "%s"; };\nzone "sigfd.example" { type master; file "%s"; };\n' \
-        "$PORT" "$2" "$TMP_DIR" "$SECRET" "$3" > "$TMP_DIR/$1.conf"
+    printf 'options { port %s; bind-address { 127.0.0.1; }; %s %s };\ncontrol-channel { socket "%s/ctl.sock"; algorithm hmac-sha256; secret "%s"; };\nzone "sigfd.example" { type master; file "%s"; };\n' \
+        "$PORT" "$USER_OPT" "$2" "$TMP_DIR" "$SECRET" "$3" > "$TMP_DIR/$1.conf"
     chmod 600 "$TMP_DIR/$1.conf"
     "$KARIDNS" -f "$TMP_DIR/$1.conf" > "$TMP_DIR/$1.log" 2>&1 &
     SERVER_PID=$!
