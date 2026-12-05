@@ -538,6 +538,8 @@ typedef struct {
         bool msg_open, fail, sent_changes;
         int dberr;
         uint32_t page;
+        uint32_t msg_n;               /* the entries of the open MANIFEST / CHANGES message (st_man_add(), st_ch_add() end it at ST_PAGE or ST_MSG_BYTES) */
+        uint64_t ch_cursor;           /* the cursor a CHANGES message that st_ch_add() ends early carries (last = 0: the cursor the drain started from) */
         uint64_t entries, skipped, unmapped, orphans;
         uint8_t ident[KDB_IDENT_MAX];
         uint8_t ident_len;
@@ -3476,7 +3478,13 @@ static int64_t now_ms(void);
  * karidns_zone_state (a plain PowerDNS schema, decision D3) is listed from the zone list (the zone table of the legacy loader, unsuited above 100,000
  * zones) with serials instead of stamps.  NOTIFY targets: a stored zone's NS set is in its image; the addresses of out-of-zone targets are looked up by
  * the Backend, and the loader finds them only for the summary of ONE zone when it is asked for one (apex_gather() with a FETCH_REQ mode 1), by query. */
-#define ST_PAGE 2048u                    /* rows of a manifest page / log rows of a changes page; <= 330 bytes an entry keeps a message under KDB_MAX_BODY */
+#define ST_PAGE 2048u                    /* rows of a manifest page / log rows of a changes page, and the most entries of one MANIFEST / CHANGES message */
+/* A MANIFEST or CHANGES message is ended (and the next one begun) once its body passes this many octets: an entry is at most about 1.1 KB (a name of up to
+ * DNS_NAME_TEXT_SIZE octets written with \DDD escapes, and 59 octets more), so the body stays under KDB_MAX_BODY, which kdb_enc_end() enforces.  Neither the
+ * row count of a page (a page of long names) nor anything else bounds a message by itself: the signer-wait entries of a start are not a page at all. */
+#define ST_MSG_BYTES (900u * 1024u)
+_Static_assert(ST_MSG_BYTES + KDB_HEADER_LEN + 2 * DNS_NAME_TEXT_SIZE + 128 < KDB_MAX_BODY, "an entry after ST_MSG_BYTES still fits in the message");
+_Static_assert(ST_PAGE <= KDB_MANIFEST_PAGE_MAX, "ST_PAGE entries are a message the Backend takes");
 #define ST_PLAIN_WARN 100000u
 #define ST_PLAIN (-100)                  /* store_view(): the source has no karidns_zone_state; the caller lists it */
 
@@ -3591,14 +3599,26 @@ static int st_man_open(ctx_t *x) {
         kdb_enc_u32(&x->enc, 3, x->st.page) != 0)
         return -1;
     x->st.msg_open = true;
+    x->st.msg_n = 0;
     return 0;
+}
+
+/* the encoder refused to end a message (a body over the limit of its type): said here, as nothing was written and errno says nothing.  The load ends as after a
+ * failed write (io_error: the message is half made, the stream cannot go on). */
+static void st_enc_refused(ctx_t *x, const char *what) {
+    lg(LOG_ERR, "internal error: the %s message of view '%s' cannot be encoded (%zu octets, %u entries; the limit is %u octets)", what,
+       x->io && x->vslot < x->io->nvn ? x->io->vnames[x->vslot] : "?", x->enc.len, x->st.msg_n, KDB_MAX_BODY);
+    x->io_error = true;
 }
 
 static int st_man_flush(ctx_t *x) {
     if (!x->st.msg_open) return 0;
     x->st.msg_open = false;
     x->st.page++;
-    if (kdb_enc_end(&x->enc) != 0) return -1;
+    if (kdb_enc_end(&x->enc) != 0) {
+        st_enc_refused(x, "MANIFEST");
+        return -1;
+    }
     return send_enc(x);
 }
 
@@ -3612,6 +3632,7 @@ static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, boo
     x->st.entries++;
     x->n_zones++;
     x->n_read++;
+    if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_man_flush(x);     /* (a page of long names is more than one message) */
     return 0;
 }
 
@@ -3620,6 +3641,7 @@ static int st_ch_open(ctx_t *x) {
     if (send_simple_header(x) != 0) return -1;
     if (kdb_enc_begin(&x->enc, KDB_T_CHANGES) != 0 || kdb_enc_u64(&x->enc, 1, x->batch_id) != 0 || kdb_enc_u16(&x->enc, 2, x->view) != 0) return -1;
     x->st.msg_open = true;
+    x->st.msg_n = 0;
     return 0;
 }
 
@@ -3629,8 +3651,12 @@ static int st_ch_flush(ctx_t *x, uint64_t cursor, bool last) {
     if (!x->st.msg_open && st_ch_open(x) != 0) return -1;
     x->st.msg_open = false;
     if (kdb_enc_u64(&x->enc, 3, cursor) != 0 || kdb_enc_u8(&x->enc, 4, last ? 1 : 0) != 0 ||
-        (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0) || kdb_enc_end(&x->enc) != 0)
+        (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0))
         return -1;
+    if (kdb_enc_end(&x->enc) != 0) {
+        st_enc_refused(x, "CHANGES");
+        return -1;
+    }
     x->st.sent_changes = true;
     return send_enc(x);
 }
@@ -3650,6 +3676,9 @@ static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *canon, uint8_
     } else {
         x->n_deleted++;
     }
+    /* one message has at most ST_PAGE entries and about ST_MSG_BYTES: the entries of the zones that wait for the signer at a start (st_drain()) are as many as there are such
+     * zones, not a page of the log.  A message ended here is not the last one (only the last carries a cursor the Backend may keep) */
+    if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_ch_flush(x, x->st.ch_cursor, false);
     return 0;
 }
 
@@ -3743,7 +3772,7 @@ static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
         int64_t last = after;
         unsigned nrows = 0;
         int rc = x->drv->manifest_page(x->conn, after, ST_PAGE, st_man_cb, x, &last, &nrows);
-        if (g_stop) {
+        if (g_stop || x->io_error) {                       /* (a message that st_man_add() ended could not be written) */
             status = EXIT_ERROR;
             break;
         }
@@ -3941,6 +3970,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     db_change_pos_t pos;
     db_change_pos_init(&pos, *cursor);
     const uint64_t start = *cursor;
+    x->st.ch_cursor = start;                                 /* (a message st_ch_add() ends early carries the start, as a page that is not the last) */
     st_items_t it = { malloc(ST_PAGE * sizeof(st_item_t)), 0, ST_PAGE };
     bool *held = calloc(ST_PAGE, sizeof(bool));
     bool *seen = calloc(ST_PAGE, sizeof(bool));
@@ -4263,10 +4293,13 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
          * serial (a reload request for a zone whose records changed) was "unchanged" */
         st_look_t sl;
         const bool stamped = si->has_zone_state && x->drv->manifest_page && st_lookup(x, z->id, &sl) == 0 && sl.found && sl.has_state;
+        x->st.ch_cursor = vs->seq;
         if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, stamped ? sl.gen : 0, stamped ? sl.at : 0, KDB_EF_FORCE, z->has_serial, z->serial) != 0 ||
             st_ch_flush(x, vs->seq, false) != 0) {
-            x->io_error = !x->enc.err;
-            x->oom = x->enc.err;
+            if (!x->io_error) {
+                x->io_error = !x->enc.err;
+                x->oom = x->enc.err;
+            }
             return EXIT_ERROR;
         }
         sigw_del(io, vs, z->id);
@@ -4304,12 +4337,10 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         if (tr || !z->canon) {
             st_skip_note(x, z->name ? z->name : "?", tr ? "type" : "not a valid domain name");
         } else if (st_man_add(x, z->id, z->canon, zone_sec_kind(z->type), false, 0, 0, z->has_serial, z->serial, 0) != 0) {
-            lg(LOG_ERR, "out of memory");
-            x->oom = true;
-            return EXIT_ERROR;
-        }
-        if (x->st.msg_open && (x->enc.len > 900u * 1024u || (i + 1) % ST_PAGE == 0) && st_man_flush(x) != 0) {
-            x->io_error = true;
+            if (!x->io_error) {                                /* (else the message st_man_add() ended could not be written) */
+                lg(LOG_ERR, "out of memory");
+                x->oom = true;
+            }
             return EXIT_ERROR;
         }
     }

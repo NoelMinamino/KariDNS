@@ -3931,6 +3931,7 @@ static void test_fetch_keep(void) {
 typedef struct {
     int bb, mb, mp, me, ch, zd, zf;
     uint64_t entries, ups, dels, skipped, holds;
+    uint64_t max_page, ch_cursors;     /* the most entries of one MANIFEST; the cursors of the CHANGES with last = 0, or'ed */
     bool complete, last, bad;
     uint64_t me_cursor, mb_cursor, ch_cursor;
     uint32_t mb_flags;
@@ -3938,12 +3939,33 @@ typedef struct {
 } sc_t;
 
 /* what the Backend would see: the loader's messages through the state machine of the Backend */
+static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c);
 static void sc_read(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
     uint8_t buf[65536];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n <= 0) break;
-        if (kdb_framer_feed(f, buf, (size_t)n) != KDB_OK) {
+        sc_feed(buf, (size_t)n, f, sm, c);
+        if (c->bad) return;
+    }
+}
+/* the same for what the loader wrote to a regular file (more than a socket pair holds while nobody reads it): from the start of the file */
+static void sc_read_file(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
+    uint8_t buf[65536];
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        c->bad = true;
+        return;
+    }
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        sc_feed(buf, (size_t)n, f, sm, c);
+        if (c->bad) return;
+    }
+}
+static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
+    {
+        if (kdb_framer_feed(f, buf, n) != KDB_OK) {
             c->bad = true;
             return;
         }
@@ -3963,6 +3985,7 @@ static void sc_read(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
                 kdb_manifest_entry_t e;
                 c->mp++;
                 c->entries += m.u.manifest.n_entries;
+                if (m.u.manifest.n_entries > c->max_page) c->max_page = m.u.manifest.n_entries;
                 kdb_manifest_entries(&m, &it);
                 if (kdb_manifest_entries_next(&it, &e) && !c->first_name[0]) snprintf(c->first_name, sizeof(c->first_name), "%s", e.name);
                 break;
@@ -3979,6 +4002,7 @@ static void sc_read(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
                 c->ch++;
                 c->last = m.u.changes.last;
                 c->ch_cursor = m.u.changes.cursor;
+                if (!m.u.changes.last) c->ch_cursors |= m.u.changes.cursor;
                 kdb_changes_entries(&m, &it);
                 while (kdb_changes_entries_next(&it, &e)) {
                     if (e.op == KDB_CH_UPSERT) c->ups++;
@@ -4460,6 +4484,124 @@ static lkr_t lk_get(int fd) {
         out.r = m.u.lookup_result;
     }
     return out;
+}
+
+/* Review 0.7 (batch review): a MANIFEST or CHANGES message is bounded by its entries and its size, wherever its entries come from.  The entries of the zones that
+ * wait for the signer at a start (st_drain()) went into ONE CHANGES message (about 14,000 such zones passed KDB_MAX_BODY: kdb_enc_end() refused it, the loader ended and
+ * was started again, the same way, every time), and a manifest page of 2048 long names (about 730 octets each) was one message over KDB_MAX_BODY (the pass ended without
+ * a word, every time).  The output goes to a file: more than a socket pair holds while nobody reads it. */
+static int bm_zones(sqlite3 *db, int n, const char *label, bool signer) {
+    if (!raw_exec(db, "BEGIN")) return -1;
+    sqlf(db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) "
+             "INSERT INTO domains (id, name, type) SELECT i, %Q || 'n' || i || '.test', 'NATIVE' FROM n", n, label);
+    raw_exec(db, "INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'SOA', 'ns1.example.test. h.example.test. 2 3600 600 86400 300', 300 FROM domains");
+    if (signer) {        /* every zone the signer's, and never signed by it (signed_serial NULL): every one waits */
+        raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains");
+        raw_exec(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) SELECT id, NULL, NULL FROM domains");
+    }
+    return raw_exec(db, "COMMIT") ? 0 : -1;
+}
+
+static void bm_run(const char *dbname, int n, const char *label, bool signer, sc_t *c, int *status) {
+    char path[600], out[700];
+    memset(c, 0, sizeof(*c));
+    *status = -1;
+    sqlite3 *db = make_db(dbname, path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) {
+        free(ext);
+        if (db) sqlite3_close(db);
+        return;
+    }
+    raw_exec(db, ext);
+    free(ext);
+    CHECK(bm_zones(db, n, label, signer) == 0);
+    sqlite3_close(db);
+    snprintf(out, sizeof(out), "%s.out", path);
+    int fd = open(out, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    struct lio *io = calloc(1, sizeof(*io));
+    uint8_t *fbuf = malloc(KDB_MAX_BODY);
+    CHECK(io != NULL && fbuf != NULL);
+    if (fd < 0 || !io || !fbuf) {
+        free(io);
+        free(fbuf);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    io->fd = fd;
+    io->cfg.signer_wait = true;
+    io->cfg.store_proto = true;
+    io->cfg.nviews = 1;
+    io->cfg.views = calloc(1, sizeof(lview_t));
+    io->cfg.views[0].index = 0;
+    io->cfg.views[0].name = strdup("default");
+    const int slot = vslot_get(io, "default");
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    x.io = io;
+    x.drv = &db_driver_sqlite3;
+    x.nthreads = 1;
+    x.batch_id = 1;
+    x.batch_kind = KDB_BATCH_STARTUP;
+    x.vslot = (uint16_t)slot;
+    x.store_proto = true;
+    x.reconcile = true;                           /* (the first load of a loader: the zones that wait for the signer are said again, held) */
+    kdb_enc_init(&x.enc);
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    *status = store_view(&x, &src, &io->cfg.views[0]);
+    if (*status == EXIT_OK && x.batch_open) {
+        x.batch_open = false;
+        CHECK(send_batch_end(&x) == 0);
+    }
+    CHECK_MSG(!x.io_error && !x.oom, "io_error %d oom %d", x.io_error, x.oom);
+    kdb_framer_t fr;
+    kdb_sm_t sm;
+    kdb_framer_init(&fr, KDB_FROM_LOADER, fbuf, KDB_MAX_BODY);
+    kdb_sm_init(&sm, NULL);
+    sm.state = KDB_S_READY;
+    sc_read_file(fd, &fr, &sm, c);
+    close(fd);
+    unlink(out);
+    ctx_view_reset(&x);
+    kdb_enc_free(&x.enc);
+    io_free_views(io);
+    cfg_free(&io->cfg);
+    free(io);
+    free(fbuf);
+}
+
+static void test_store_big_messages(void) {
+    printf("the store protocol of the loader: every MANIFEST / CHANGES message is bounded (ST_PAGE entries, ST_MSG_BYTES), the signer-wait entries of a start and a page of long names\n");
+    signal(SIGPIPE, SIG_IGN);
+    sc_t c;
+    int st;
+    /* 1) 16,000 zones that wait for the signer, short names: the pass is pages of ST_PAGE; the CHANGES of the held zones (16,000 entries, about 1.3 MB) is several messages,
+     *    the last one with last = 1 and the cursor, the others with the cursor the drain started from */
+    bm_run("bm_sigw.db", 16000, "w", true, &c, &st);
+    CHECK_MSG(st == EXIT_OK, "signer-wait at a start: status %d", st);
+    CHECK_MSG(!c.bad && c.mb == 1 && c.me == 1 && c.complete && c.entries == 16000, "the pass: bad %d mb %d me %d entries %llu", c.bad, c.mb, c.me,
+              (unsigned long long)c.entries);
+    CHECK_MSG(c.ch >= 8 && c.ups == 16000 && c.holds == 16000 && c.last, "the held zones: %d CHANGES, %llu upserts, %llu held, last %d", c.ch, (unsigned long long)c.ups,
+              (unsigned long long)c.holds, c.last);
+    CHECK_MSG(c.ch_cursors == c.mb_cursor && c.ch_cursor == c.mb_cursor, "the cursors: early %llu, last %llu, the pass's %llu", (unsigned long long)c.ch_cursors,
+              (unsigned long long)c.ch_cursor, (unsigned long long)c.mb_cursor);
+    /* 2) 2100 zones with names of about 730 octets (three labels of 60 octets written as \DDD escapes): a manifest page of 2048 of them is about 1.5 MB, and so are the
+     *    held entries: both are split by their size */
+    char label[1024];
+    size_t k = 0;
+    for (int l = 0; l < 3; l++) {
+        for (int o = 1; o <= 60; o++) k += (size_t)snprintf(label + k, sizeof(label) - k, "\\%03d", o);
+        label[k++] = '.';
+    }
+    label[k] = '\0';
+    bm_run("bm_long.db", 2100, label, true, &c, &st);
+    CHECK_MSG(st == EXIT_OK, "long names: status %d", st);
+    CHECK_MSG(!c.bad && c.me == 1 && c.complete && c.entries == 2100 && c.mp >= 3 && c.max_page < 2048, "the pass: bad %d complete %d entries %llu in %d pages (at most %llu)",
+              c.bad, c.complete, (unsigned long long)c.entries, c.mp, (unsigned long long)c.max_page);
+    CHECK_MSG(c.ups == 2100 && c.holds == 2100 && c.ch >= 2 && c.last, "the held zones: %d CHANGES, %llu upserts, %llu held", c.ch, (unsigned long long)c.ups,
+              (unsigned long long)c.holds);
 }
 
 static void test_lookup(void) {
@@ -5833,6 +5975,7 @@ int main(int argc, char **argv) {
     test_review_d567();
     test_store_loader();
     test_signer_waiting_set();
+    test_store_big_messages();
     test_lookup();
     test_scan_in();
     test_find_zones_classes();
