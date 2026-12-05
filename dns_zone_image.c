@@ -2073,6 +2073,9 @@ static int u16_cmp(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+#ifdef KARIDNS_UNIT_TEST
+bool zone_image_test_limits_oom;
+#endif
 int zone_image_check_limits(const zone_image_t *img, const zone_limits_t *lim, char *err, size_t errlen) {
     if (!img || !lim) return 0;
     if (lim->max_records && (uint64_t)img->n_rrs > lim->max_records) {
@@ -2103,7 +2106,11 @@ int zone_image_check_limits(const zone_image_t *img, const zone_limits_t *lim, c
         const uint32_t n = names[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK;
         if (n <= floor_n) continue;
         if (n > types_cap) {
+#ifdef KARIDNS_UNIT_TEST
+            uint16_t *nt = zone_image_test_limits_oom ? NULL : realloc(types, (size_t)n * sizeof(*types));
+#else
             uint16_t *nt = realloc(types, (size_t)n * sizeof(*types));
+#endif
             if (!nt) { rc = -2; break; }
             types = nt;
             types_cap = n;

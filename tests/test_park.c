@@ -1925,6 +1925,14 @@ static void test_shed_names(void) {
   park_shed_remember(kw[1], W + 2200);                                            /* (a name that is not in the window takes a slot of an entry that is over) */
   CHECK(park_shed_held(kw[1], W + 2200) && !park_shed_held(kw[4], W + 2200));
   park_shed_set_ttl(1500);
+  /* the whole table is used (PARK_SHED_SLOTS, not the mask of the claim table): keys whose slots differ only above the claim table's 32768 slots are in windows of their own, so nine of them are all held
+   * (0.7 review: with the claim mask they shared one window of eight and the first gave its place up) */
+  uint64_t kx[9];
+  for (int i = 0; i < 9; i++) kx[i] = ((uint64_t)(0x2000 + i) << 32) | ((uint64_t)(i % 8) << 23) | 0x7700u | 1u;
+  const int64_t X = W + 5000;
+  for (int i = 0; i < 9; i++) park_shed_remember(kx[i], X + i);
+  for (int i = 0; i < 9; i++) CHECK(park_shed_held(kx[i], X + 20));
+  park_shed_release(X + 100);
 }
 
 /* 0.7, PARK_PEND_LOOKUP: the request of a lookup that a full ring refused stays with the entry that waits; when that entry goes first (time, release) the entry for the same name that waits too takesit over;

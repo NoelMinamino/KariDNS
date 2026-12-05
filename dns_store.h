@@ -136,7 +136,8 @@ typedef struct store_opts {
   uint64_t nx_reclaim_min;        /* dead bytes of long names that make the space worth reclaiming (and at least half of nx); 0 = 4 MiB */
   uint32_t scrub_interval_s;      /* seconds between the starts of two scrubs; 0 = a week, UINT32_MAX = never (karictl can still start one) */
   uint64_t scrub_rate;            /* bytes per second the scrub reads; 0 = 16 MiB */
-  /* the structure check of an image (zone_image_validate()); the scrub calls it for every image it reads.  NULL = the checksum only. */
+  /* the structure check of an image (zone_image_validate()); the scrub calls it for every image it reads.  NULL = the checksum only.  0 valid, -2 out of memory (no verdict: the image
+   * is not taken for damaged), anything else not valid */
   int    (*validate)(const void *image, size_t len, char *why, size_t whylen);
   bool     no_readahead;          /* do not start the thread that reads zt into memory after the open (tests) */
   bool     no_align;              /* do not place images at the record boundaries of the file system (`store-align no`; 0.7 attach-align: COPY mode on ZFS aligns by default) */
@@ -785,6 +786,9 @@ extern _Atomic long store_test_fail_ckwrite;
 extern _Atomic long store_test_fail_map;
 /* the n-th mapping of a run of written table pages from its file again (ck_release()) fails with ENOMEM and leaves the run unmapped, the worst a failed MAP_FIXED can do (0 = off) */
 extern _Atomic long store_test_fail_release;
+/* a growth of the table zc fails with ENOSPC (the growth of zt before it works: a disk that fills up between the two) */
+extern _Atomic bool store_test_zc_grow_fail;
+extern _Atomic bool store_test_cl_nomem;     /* the cleaner (COPY mode) has no memory for the buffer of a record of its victim */
 /* the bytes of the table files (zt, zc, nx, the current ix and sx) equal the memory of the store: true after a checkpoint with the writers kept out (store_checkpoint_clean()) */
 bool store_test_files_match(store_t *s);
 /* fix B: the residency bit of page `page` of segment sn (MAP mode): its value before the call (-1: no such bitmap); set 1 sets it, 0 clears it, -1 only reads it; 2: mincore()'s answer for the page instead (1 mapped and resident); 3: its chunk is made as if not looked at for a long time (returns 0) */
@@ -840,12 +844,15 @@ uint64_t store_test_sum64(const void *p, size_t n);
 /* path of a store file (for damage tests), written into buf */
 /* 0.7, the bulk fill: the segment bytes the bulk checkpoints count (the sum of the segments' used bytes) */
 uint64_t store_test_seg_bytes(store_t *s);
+/* the memory-limit the store applies now (store_opts_t.mem_limit, store_set_mem_limit()) */
+uint64_t store_test_mem_limit(store_t *s);
 void store_test_bulk_dump(store_t *s, char *buf, size_t n);
 /* the first back-off of the checkpoint that ends a bulk fill after a failure (0: 1 s; it doubles up to 5 min) */
 extern _Atomic uint32_t store_test_bulk_end_ms;
 /* 0.7, the index delta and the file builder (THE INDEX DELTA in dns_store.c): the memtable bytes (0: the default), the runs merged at once (0: 8), the builder's window in slots (0: 64 MiB / 8),
  * the index size up to which a growth inside the mutex is made at one half in anonymous memory (0: 64 MiB); the steps of a spill, a merge and a build (a test kills the process there); a write
- * of a run (1), a bucket (2) or a generation (3) fails with the -errno that the fault returns (0: none); the fence search of a run */
+ * of a run (1), a bucket (2) or a generation (3) fails with the -errno that the fault returns (0: none), and a non-zero answer for 4 makes the buffer of a run fail to be allocated (-ENOMEM);
+ * the fence search of a run */
 extern _Atomic uint64_t store_test_dx_mem_bytes;
 extern _Atomic unsigned store_test_dx_fan;
 extern _Atomic uint64_t store_test_fb_window;
