@@ -330,19 +330,19 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **The database loader bounds every MANIFEST and CHANGES message by size, not only by rows** (#TBD): at a start the loader says again which zones
+- **The database loader bounds every MANIFEST and CHANGES message by size, not only by rows** (#409): at a start the loader says again which zones
   wait for `karidns-signer`, one CHANGES entry each, all in one message; with about 14,000 such zones the message was over the 1 MiB limit of
   the stream, the loader ended and was started again the same way, and no change of the database reached the Backend until the signer caught up.
   A manifest page of 2048 very long (escaped) names was over the limit too, and the pass ended without a word on every start. A message now ends
   at 2048 entries or about 900 KiB, wherever its entries come from, and a message the encoder refuses is logged.
-- **Two views with a profile of the same name: a zone fetched for one view no longer takes the other view's profile text** (#TBD; `database { }`
+- **Two views with a profile of the same name: a zone fetched for one view no longer takes the other view's profile text** (#409; `database { }`
   with two sources): on the fetch stream a loader worker sent a PROFILE only in front of the first zone of a batch that used it, and the Backend
   keeps the latest text of a name from any worker, so a zone of a batch read while another worker served the other view could get that view's
   `allow-transfer` / `allow-update` (within `acl-ceiling`) until it was fetched again. The profile now goes with every zone, under the same lock.
-- **Database loader, fetch stream** (#TBD): two lookups of names in one batch that found the same zone each get its body (the second one was
+- **Database loader, fetch stream** (#409): two lookups of names in one batch that found the same zone each get its body (the second one was
   answered ZONE_FAILED, and its queries had to look the name up again); the summary of a zone says PRESIGNED as its body does (only the first
   `PRESIGNED` row counts, blanks around `1` ignored: rows `0`, `1` gave a presigned summary and an unsigned body, `1 ` the opposite).
-- **Signer-wait: out of memory while the loader reads `X-KARIDNS-SIGNER` is an error** (#TBD): it was taken for "none of these zones is the
+- **Signer-wait: out of memory while the loader reads `X-KARIDNS-SIGNER` is an error** (#409): it was taken for "none of these zones is the
   signer's", so they went to the Backend without the hold, and a version the signer had not signed could be served. The load fails and is made
   again instead (the store protocol and the diff loader; in the diff loader also when that read fails with a database error). With
   loader-threads above 1 a zone that cannot be written ends the load at once, as with one thread.
