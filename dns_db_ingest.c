@@ -2523,6 +2523,18 @@ static bool apex_wanted_registry(const char *view, const char *zone, bool *naddr
   return wanted;
 }
 
+/* The next name of the NS list of an apex (names separated by '\n', none after the last), copied into nm (DNS_NAME_TEXT_SIZE octets).  *p moves past its '\n', or becomes NULL after the last
+ * name: it never points past the end of the list (end + 1 is no pointer that C lets a program form).  false: no name there (empty, or too long). */
+static bool apex_ns_next(const char **p, const char *end, char *nm) {
+  const char *e = memchr(*p, '\n', (size_t)(end - *p));
+  const size_t l = e ? (size_t)(e - *p) : (size_t)(end - *p);
+  if (l == 0 || l >= DNS_NAME_TEXT_SIZE) return false;
+  memcpy(nm, *p, l);
+  nm[l] = '\0';
+  *p = e ? e + 1 : NULL;
+  return true;
+}
+
 /* The apex block of a summary: the names as wire names (RFC 1035 3.1), the TTLs as they are.  The loader is not trusted: the stream layer has checked the
  * names and the TTLs (dns_db_stream.c), the conversion checks them again (a label over 63 octets or a name over 255 fails).  NULL: none, or out of memory
  * (then the SOA question reads the zone). */
@@ -2538,15 +2550,10 @@ static zdir_apex_t *apex_from_begin(const kdb_zone_begin_t *zb, bool want_naddr)
   uint16_t ns_start = off;
   unsigned n = 0;
   char nm[DNS_NAME_TEXT_SIZE];
-  for (const char *p = zb->ns_names, *end = zb->ns_names + zb->ns_names_len; p <= end && n < zb->ns_count;) {
-    const char *e = memchr(p, '\n', (size_t)(end - p));
-    size_t l = e ? (size_t)(e - p) : (size_t)(end - p);
-    if (l == 0 || l >= sizeof(nm)) return NULL;
-    memcpy(nm, p, l);
-    nm[l] = '\0';
-    if (write_dns_name_str(tmp, &off, nm, NULL, sizeof(tmp)) != 0) return NULL;
+  const char *const list_end = zb->ns_names + zb->ns_names_len;
+  for (const char *p = zb->ns_names; p && n < zb->ns_count;) {
+    if (!apex_ns_next(&p, list_end, nm) || write_dns_name_str(tmp, &off, nm, NULL, sizeof(tmp)) != 0) return NULL;
     n++;
-    p += l + 1;
   }
   if (n != zb->ns_count) return NULL;
   /* the glue: the decoder has checked it (kdb_apex_glue_valid()); the copy is bounded again, and a list longer than the block takes is no apex */
@@ -2557,14 +2564,9 @@ static zdir_apex_t *apex_from_begin(const kdb_zone_begin_t *zb, bool want_naddr)
     unsigned used = 0;
     for (size_t i = 0; i < zb->glue_len; i += 6 + (zb->glue[i + 1] == 1 ? 4u : 16u)) used |= 1u << zb->glue[i];
     unsigned k = 0;
-    for (const char *p = zb->ns_names, *end = zb->ns_names + zb->ns_names_len; p <= end && k < n; k++) {
-      const char *e = memchr(p, '\n', (size_t)(end - p));
-      size_t l = e ? (size_t)(e - p) : (size_t)(end - p);
-      if (l >= sizeof(nm)) return NULL;
-      memcpy(nm, p, l);
-      nm[l] = '\0';
+    for (const char *p = zb->ns_names; p && k < n; k++) {
+      if (!apex_ns_next(&p, list_end, nm)) return NULL;
       if ((used & (1u << k)) && !domain_name_is_at_or_below(nm, zb->name)) return NULL;
-      p += l + 1;
     }
     memcpy(tmp + off, zb->glue, zb->glue_len);
     off = (uint16_t)(off + zb->glue_len);
@@ -2578,14 +2580,9 @@ static zdir_apex_t *apex_from_begin(const kdb_zone_begin_t *zb, bool want_naddr)
     for (size_t i = 0; i < zb->naddrs_len; i += 2 + (zb->naddrs[i + 1] == 1 ? 4u : 16u)) used |= 1u << zb->naddrs[i];
     bool ok = true;
     unsigned k = 0;
-    for (const char *p = zb->ns_names, *end = zb->ns_names + zb->ns_names_len; ok && p <= end && k < n; k++) {
-      const char *e = memchr(p, '\n', (size_t)(end - p));
-      size_t l = e ? (size_t)(e - p) : (size_t)(end - p);
-      if (l >= sizeof(nm)) return NULL;
-      memcpy(nm, p, l);
-      nm[l] = '\0';
+    for (const char *p = zb->ns_names; ok && p && k < n; k++) {
+      if (!apex_ns_next(&p, list_end, nm)) return NULL;
       if ((used & (1u << k)) && domain_name_is_at_or_below(nm, zb->name)) ok = false;
-      p += l + 1;
     }
     if (ok) {
       memcpy(tmp + off, zb->naddrs, zb->naddrs_len);
