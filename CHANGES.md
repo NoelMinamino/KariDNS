@@ -216,11 +216,13 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
-- **Server core review, 0.7 batch**: the routers' one-off NOTIFY socket takes only an IPv4 or IPv6 destination from a source of the
+- **Server core review, 0.7 batch** (#TBD): the routers' one-off NOTIFY socket takes only an IPv4 or IPv6 destination from a source of the
   same family that is a NOTIFY source of the start-up configuration (a compromised Backend could have the router send an AF_UNIX
   datagram to a local socket or bind any local address); started as root, a pid file or control socket whose checked directory
-  cannot be opened refuses the start instead of using the path; the three descriptors of a started plugin are limited as every
-  other descriptor is, so a kernel without Capsicum (ENOSYS) no longer refuses every program zone.
+  cannot be opened refuses the start instead of using the path, and a name directly in `/` or without a directory (a relative
+  `socket`: the working directory) gets the same check as any other (root-owned, not writable by group or other); the three descriptors of a started plugin are limited as every
+  other descriptor is, so a kernel without Capsicum (ENOSYS) no longer refuses every program zone; a UDP server socket no longer
+  logs a false `cap_fcntls_limit` error (its rights have no `CAP_FCNTL`, so there is nothing to limit).
 
 - **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
   `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
@@ -360,7 +362,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
   the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
   off (back to the last bulk checkpoint, every zone listed again).
-- **Server core** (review, 0.7 batch): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
+- **Server core** (review, 0.7 batch, #TBD): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
   and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
   (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the
   zones of the views fill a page exactly (the zones of the store in memory and the zones that left memory were skipped). A reconfig
@@ -369,7 +371,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   zones of equal counts by view and zone name (the zone name was not compared). The cache manager, room on demand and the damaged-image
   path read a zone's version in a read section of their own (a dynamic UPDATE could free it under them). PostgreSQL: a REPEATABLE READ
   write transaction (the signer, `karidns-zone apply`) takes the zone's lock before its snapshot, so a second writer waits and sees the
-  first one's rows instead of failing with a serialization error or working on rows it did not see.
+  first one's rows instead of failing with a serialization error or working on rows it did not see (a session-level lock: not
+  through PgBouncer in transaction pooling mode, see docs/karidns-zone.md).
 - **dag** (#410): `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
   woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the
   first (the records of the addition blocks after the first one were never read; a whole zone answered to an IXFR still ends at the first repeat). The TCP retry
