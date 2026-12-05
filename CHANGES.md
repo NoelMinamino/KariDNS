@@ -346,6 +346,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Zone store files** (#TBD): when `zt` grew and `zc` could not (disk full), the next checkpoint wrote a capacity `zc` did not hold and the next open moved the
   store aside; the cleaner took a record it could not read for lack of memory or an I/O error for a damaged one and dropped the zone's image (now it tries the
   segment again later); a delta run whose buffers could not be allocated removed the file of run 0.
+- **Out of memory while checking a zone image is no longer taken for a bad zone** (#TBD): an attach whose image check ran out of memory marked the stored
+  image damaged (the zone lost it and was read from the database for good), the scrub did the same, and a fetched body refused for lack of memory
+  marked the version refused so it was not asked for again. Now these are transient: the zone is read from the database this time, its image and
+  record stay, and the version is asked for again.
 - **A stop during the first fill of a zone store is a clean stop** (#TBD): when a bulk checkpoint was due at the stop, the checkpoint thread could write
   the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
   off (back to the last bulk checkpoint, every zone listed again).
