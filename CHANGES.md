@@ -216,7 +216,7 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
-- **Server core review, 0.7 batch** (#TBD): the routers' one-off NOTIFY socket takes only an IPv4 or IPv6 destination from a source of the
+- **Server core review, 0.7 batch** (#414): the routers' one-off NOTIFY socket takes only an IPv4 or IPv6 destination from a source of the
   same family that is a NOTIFY source of the start-up configuration (a compromised Backend could have the router send an AF_UNIX
   datagram to a local socket or bind any local address); started as root, a pid file or control socket whose checked directory
   cannot be opened refuses the start instead of using the path, and a name directly in `/` or without a directory (a relative
@@ -362,7 +362,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
   the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
   off (back to the last bulk checkpoint, every zone listed again).
-- **Server core** (review, 0.7 batch, #TBD): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
+- **Server core** (review, 0.7 batch, #414): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
   and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
   (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the
   zones of the views fill a page exactly (the zones of the store in memory and the zones that left memory were skipped). A reconfig
