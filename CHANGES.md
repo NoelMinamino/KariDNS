@@ -216,6 +216,11 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **A question section of many compressed names no longer costs time per name in the message size** (#TBD): every name walked cleared an 8 KiB
+  map of the offsets it had visited, so a 65,531-octet TCP query of 10,920 questions cost a worker about 3 ms. A name now follows at most 128
+  compression pointers and is at most 255 octets (RFC 1035 sections 3.1, 4.1.4), which also ends any loop; nothing to clear. A name that needs more
+  than 128 pointers is malformed (it was accepted before).
+
 - **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
   `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
   `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.
@@ -329,6 +334,27 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Windows builds on MSYS2 UCRT64** (CI and the release workflow): `dag.exe` and `dnsqps.exe` are built with the `mingw-w64-ucrt-x86_64-*` packages, as the MINGW64 environment of MSYS2 is deprecated (#377).
 
 ### Bug fixes
+
+- **A wildcard CNAME whose chain stops early carries its DNSSEC proof** (#TBD): with DO=1 an answer that went through a wildcard CNAME and then stopped
+  (the target in no zone served here, in a zone not in memory or not permitted to the client, a CNAME loop, a referral, a name too long after a DNAME,
+  the 16-step limit) had no NSEC (RFC 4035 section 3.1.3.3) or NSEC3 (RFC 5155 section 7.2.6) proving that no closer name exists, so validators
+  found the common `*.zone CNAME <outside name>` answer bogus. The proof is in the Authority section now (before the referral's glue), and an answer
+  it does not fit is truncated (TC) as for every other proof.
+- **NOTIFY for a name below a zone apex is answered NOTAUTH** (#TBD): a NOTIFY whose QNAME is not the name of a zone (`sub.example.` for the zone
+  `example.`) was taken as a NOTIFY of the enclosing zone (NOERROR, AA, a refresh). It is answered NOTAUTH with AA=0 and starts nothing, as BIND
+  9.20 answers it and as an UPDATE for such a name is answered.
+- **NOTIFY, UPDATE and the answers for a zone not in memory carry a server cookie of this server** (#TBD): they echoed the request's COOKIE option
+  as it came (a client cookie alone got no server cookie, a forged server cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie
+  the server makes, as the answers to queries had.
+- **Extended AXFR (version 3) sends the definition of every configuration tag the zone uses** (#TBD): a tag first used after 256 RRs of other
+  tags lost its `location-tags` / `ecs-tags` definition in the transfer, so a KariDNS secondary never matched the RRs of that tag.
+- **A standard IXFR whose differences hold a tagged RR is answered with the whole zone** (#TBD): a standard (not Extended) IXFR leaves out the RRs
+  with `$LOCATION` / `$ECS-SUBNET` tags or tinydns locations and time stamps, so the deletion of such an RR was lost and a secondary that had it
+  from an AXFR kept it. Such a history is now answered AXFR-style (RFC 1995 section 4); an Extended IXFR is unchanged.
+- **A secondary's stored copy is not given up for want of memory at a restart** (#TBD): an out-of-memory or read error (other than a wrong
+  checksum) while the copy was read or checked marked the copy damaged, and the zone had no data until a transfer came. Now the zone starts
+  without it that time and the copy stays for the next start; only a copy that is wrong is given up.
+- **A NOTIFY sent over TCP wipes its copy of the TSIG secret** (#TBD) before its memory is freed, as every other holder of it does.
 
 - **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#407; `udp-receive backend`): a kevent() error
   other than EINTR ended the worker's loop silently, and its UDP sockets (and TCP listener) stayed open in their `SO_REUSEPORT_LB` groups, so the

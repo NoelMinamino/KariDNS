@@ -1318,7 +1318,7 @@ int zone_install_builder(zone_db_entry_t *entry, zone_arena_t *builder, const ch
 void zone_install_version(zone_db_entry_t *entry, zone_version_t *standby, const zone_version_t *cur_active, bool keep_prev);
 /* the size limits of the zone (max-records, ...) checked on a built zone before it is installed; 0 = ok (see dns_axfr_ixfr.c) */
 int zone_limits_gate(zone_db_entry_t *entry, zone_arena_t *builder, const char *what);
-/* the same on a zone image (0.7 M3, dns_db_install.c, dns_db_ingest.c): 0 = within the limits, -1 = refused (logged) */
+/* the same on a zone image (0.7 M3, dns_db_install.c, dns_db_ingest.c): 0 = within the limits, -1 = refused (logged), -2 = out of memory (logged) */
 int zone_limits_gate_image(zone_db_entry_t *entry, const struct zone_image_s *img, const char *what);
 /* ... for a zone that has no entry: the interned settings `shared` (NULL: none) are the zone's options; a primary of the database */
 int zone_limits_gate_settings(const char *view_name, const char *domain, zone_ext_shared_t *shared, const struct zone_image_s *img, const char *what);

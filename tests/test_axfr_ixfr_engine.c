@@ -1639,6 +1639,63 @@ static void test_not_ready_any_udp_tc(void) {
     printf("  -> ANY over UDP for a zone out of memory passed.\n");
 }
 
+/* 0.7, RFC 7873 5.2.3: the answers for a zone that is not in memory (a NOTIFY refused, an UPDATE, a query answered SERVFAIL + EDE 14) carry a
+ * server cookie this server made, not the request's COOKIE echoed (a client cookie alone got no server cookie, a forged one was sent back) */
+static void test_not_ready_cookie(void) {
+    printf("[TEST] Query engine: a zone that is not in memory: the answers carry this server's cookie...\n");
+    zdir_apex_t *apex = nr_apex(4242);
+    zdir_elem_t *el = nr_elem("nr.example.com.", 4242, apex);
+    view_snapshot_t v;
+    memset(&v, 0, sizeof(v));
+    v.name = "default";
+    query_route_t route = { &v, NULL, NULL };
+    zref_t z;
+    zref_clear(&z);
+    z.el = el;
+    z.zid = ZREF_NOZID;
+    z.hview = "default";
+    zone_db_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    uint8_t req[512], res[1024];
+    static const uint8_t forged[16] = { 1, 0, 0, 0, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
+    for (int op = 4; op <= 5; op++) {
+        for (int f = 0; f < 2; f++) {
+            size_t n = nr_request(req, sizeof(req), "nr.example.com.", 6, -1, false, false);
+            req[2] = (uint8_t)(op << 3);
+            req[11] = 1;                                             /* OPT with COOKIE: client cookie 1..8, a forged server cookie when f */
+            const size_t ol = 4 + 8 + (f ? 16 : 0);
+            req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            req[n++] = 0; req[n++] = (uint8_t)ol;
+            req[n++] = 0; req[n++] = 10; req[n++] = 0; req[n++] = (uint8_t)(ol - 4);
+            for (int i = 1; i <= 8; i++) req[n++] = (uint8_t)i;
+            if (f) { memcpy(req + n, forged, 16); n += 16; }
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 6, "127.0.0.1", &cc, false, NULL, &snap,
+                                                   &route, &z, false);
+            assert(len > 12 && res[11] == 1);
+            /* the OPT is the only RR after the question: 12 + name + 4, then root, type, class, ttl, rdlen, options */
+            size_t o = 12 + 16 + 4 + 1 + 2 + 2 + 4;
+            const size_t rdlen = (size_t)((res[o] << 8) | res[o + 1]);
+            o += 2;
+            const size_t end = o + rdlen;
+            bool found = false;
+            while (o + 4 <= end) {
+                const uint16_t code = (uint16_t)((res[o] << 8) | res[o + 1]), l = (uint16_t)((res[o + 2] << 8) | res[o + 3]);
+                if (code == 10) {
+                    found = true;
+                    assert(l == 24 && memcmp(res + o + 4, req + 12 + 16 + 4 + 11 + 4, 8) == 0 && memcmp(res + o + 12, forged, 16) != 0);
+                }
+                o += 4 + (size_t)l;
+            }
+            assert(found);
+        }
+    }
+    free(apex);
+    free(el);
+    printf("  -> server cookies for a zone out of memory passed.\n");
+}
+
 static void test_axfr_worker_zone_out_of_memory(void) {
 
     printf("[TEST] AXFR/IXFR: a zone that is not in memory (summary answer, wait for the zone, SERVFAIL)...\n");
@@ -1728,6 +1785,7 @@ static void test_axfr_worker_zone_out_of_memory(void) {
 // ----------------------------------------------------------------------------
 static void p10_init_zone(zone_arena_t *arena, const char *domain, const char *serial, const char *extra);
 static size_t p10_query(uint8_t *q, size_t cap, const char *zone, uint16_t qtype, int64_t serial, bool edns, bool ext);
+static size_t b8_query(uint8_t *q, size_t cap, const char *zone, uint8_t ver);
 
 /* fill the send buffer of fd (the client does not read): the next write of the transfer blocks.  Returns the octets written. */
 static size_t r11_fill(int fd) {
@@ -7119,6 +7177,116 @@ static void test_p10_extended_ixfr(void) {
     printf("  -> X-24 extended IXFR passed.\n");
 }
 
+/* 0.7: a standard IXFR (no Option 65153) carries no restricted RR ($LOCATION / $ECS-SUBNET tags, tinydns locations and time stamps): a history
+ * that deleted (or added) one is answered with the whole zone, AXFR-style (RFC 1995 4), else the requester would keep an RR that is gone.  The
+ * difference without such RRs is still sent incrementally; an Extended IXFR carries the tags and is not changed. */
+static void test_ixfr_restricted_history_falls_back(void) {
+    printf("[TEST] AXFR/IXFR: a standard IXFR whose differences hold a restricted RR -> the whole zone (RFC 1995 4)...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "ix.example.";
+    e.view_name = "default";
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    p10_init_zone(test_zone_slot(&e, 1), "ix.example.", "100", "www IN A 192.0.2.41\n$LOCATION lt-in\ninonly IN A 192.0.2.41\n$LOCATION\n");
+    p10_init_zone(test_zone_slot(&e, 0), "ix.example.", "101", "www IN A 192.0.2.42\n");
+    assert((test_zone_slot(&e, 1)->image->flags & ZONE_IMAGE_F_VIEW) && !(test_zone_slot(&e, 0)->image->flags & ZONE_IMAGE_F_VIEW));
+    compute_ixfr_diff(&e, test_zone_slot(&e, 1), test_zone_slot(&e, 0));
+    assert(e.ixfr_history.count == 1);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    uint8_t q[512];
+    p10_msg_t m;
+    size_t ql = p10_query(q, sizeof(q), "ix.example.", 251, 100, true, false);
+    p10_send(&e, q, ql); m = p10_first_msg();
+    assert(m.rcode == 0 && m.soa_count == 2 && m.soa[0] == 101 && m.soa[1] == 101);       /* SOA 101, the zone, SOA 101: not SOA 101, SOA 100, ... */
+    ql = p10_query(q, sizeof(q), "ix.example.", 251, 100, true, true);                    /* an Extended IXFR: the difference, with its tag */
+    p10_send(&e, q, ql); m = p10_first_msg();
+    assert(m.rcode == 0 && m.soa_count >= 3 && m.soa[0] == 101 && m.soa[1] == 100);
+    ixfr_history_clear(&e.ixfr_history);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    zone_arena_destroy(test_zone_slot(&e, 1));
+
+    /* the control: a history without restricted RRs is still incremental */
+    p10_init_zone(test_zone_slot(&e, 1), "ix.example.", "100", "www IN A 192.0.2.41\n");
+    p10_init_zone(test_zone_slot(&e, 0), "ix.example.", "101", "www IN A 192.0.2.42\n");
+    compute_ixfr_diff(&e, test_zone_slot(&e, 1), test_zone_slot(&e, 0));
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    ql = p10_query(q, sizeof(q), "ix.example.", 251, 100, true, false);
+    p10_send(&e, q, ql); m = p10_first_msg();
+    assert(m.rcode == 0 && m.soa_count >= 3 && m.soa[0] == 101 && m.soa[1] == 100);
+    ixfr_history_clear(&e.ixfr_history);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    zone_arena_destroy(test_zone_slot(&e, 1));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    printf("  -> restricted history fallback passed.\n");
+}
+
+/* 0.7: Extended AXFR version 3 sends the configuration's definition of every tag the zone's RRs use (LOC_TAGDEF 65403), also of a tag that
+ * is first used after many RRs of another tag (each RR has its own copy of its tag string: they were told apart by offset, 256 at most, so
+ * the definition of lt-ex after 300 RRs of lt-in was lost) */
+static void test_v3_config_tagdefs_many_rrs(void) {
+    printf("[TEST] Extended AXFR v3: configuration tag definitions after 300 RRs of one tag...\n");
+    server_config_t *cfg = calloc(1, sizeof(*cfg));
+    const char *conf = "options { location-tags { tag \"lt-in\" { 192.0.2.0/24; }; tag \"lt-ex\" { 198.51.100.0/24; }; tag \"lt-no\" { 203.0.113.0/24; }; }; };\n"
+                       "zone \"tg.example\" { type master; file \"tg.zone\"; };\n";
+    assert(cfg && parse_named_conf(conf, cfg) == 0);
+    server_config_t *cfg0 = atomic_load(&g_config_db.active);
+    atomic_store(&g_config_db.active, cfg);
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "tg.example.";
+    e.view_name = "default";
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    static char body[16384];
+    strlcpy(body, "$LOCATION lt-in\n", sizeof(body));
+    for (int i = 0; i < 300; i++) {
+        char l[48];
+        snprintf(l, sizeof(l), "h%03d IN A 192.0.2.%d\n", i, 1 + i % 250);
+        strlcat(body, l, sizeof(body));
+    }
+    strlcat(body, "$LOCATION LT-EX\nlast IN A 198.51.100.1\n$LOCATION\n", sizeof(body));    /* (a tag is matched without regard to case) */
+    r11_init_zone(test_zone_slot(&e, 0), "tg.example.", "100", body);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    uint8_t q[512];
+    size_t ql = b8_query(q, sizeof(q), "tg.example.", 3);
+    p10_send(&e, q, ql);
+    /* every message of the stream: the LOC_TAGDEF records (class 65302) and their tags */
+    int ndef = 0;
+    bool saw_in = false, saw_ex = false, saw_no = false;
+    for (size_t mo = 0; mo + 2 <= g_tcp_out_len;) {
+        const size_t len = ((size_t)g_tcp_out[mo] << 8) | g_tcp_out[mo + 1];
+        const uint8_t *p = g_tcp_out + mo + 2;
+        assert(mo + 2 + len <= g_tcp_out_len);
+        const unsigned qd = (p[4] << 8) | p[5], an = (p[6] << 8) | p[7];
+        size_t o = DNS_HEADER_SIZE, n;
+        for (unsigned i = 0; i < qd; i++) { assert(skip_wire_name(p, len, o, &n) == 0); o = n + 4; }
+        for (unsigned i = 0; i < an; i++) {
+            assert(skip_wire_name(p, len, o, &n) == 0);
+            const unsigned t = (p[n] << 8) | p[n + 1], c = (p[n + 2] << 8) | p[n + 3];
+            const size_t rdlen = (p[n + 8] << 8) | p[n + 9];
+            if (t == DNS_TYPE_KARIDNS_LOC_TAGDEF && c == 65302) {
+                ndef++;
+                const char *tag = (const char *)(p + n + 10);
+                saw_in |= strcasecmp(tag, "lt-in") == 0;
+                saw_ex |= strcasecmp(tag, "lt-ex") == 0;
+                saw_no |= strcasecmp(tag, "lt-no") == 0;
+            }
+            o = n + 10 + rdlen;
+        }
+        mo += 2 + len;
+    }
+    assert(ndef == 2 && saw_in && saw_ex && !saw_no);
+    atomic_store(&g_config_db.active, cfg0);
+    free_server_config_fields(cfg);
+    free(cfg);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    printf("  -> configuration tag definitions passed.\n");
+}
+
 static void test_p10_ixfr_request_client_serial(void) {
     printf("[TEST] AXFR/IXFR: ixfr_request_client_serial() (RFC 1995 §3)...\n");
     uint8_t q[512];
@@ -9058,6 +9226,8 @@ int main(void) {
     printf("=== Starting AXFR/IXFR Engine Unit Tests ===\n");
     test_p10_transfer_responses();
     test_p10_extended_ixfr();
+    test_ixfr_restricted_history_falls_back();
+    test_v3_config_tagdefs_many_rrs();
     test_p10_ixfr_request_client_serial();
     test_p10_xfr_check_response_header();
     test_compute_ixfr_diff();
@@ -9079,6 +9249,7 @@ int main(void) {
     test_handle_axfr_event_and_worker_thread();
     test_axfr_worker_zone_out_of_memory();
     test_not_ready_any_udp_tc();
+    test_not_ready_cookie();
     test_axfr_worker_recheck_acl();
     test_r11_stalled_transfer_holds_nothing_but_its_version();
     test_r11_apex_answer_copies_before_send();
