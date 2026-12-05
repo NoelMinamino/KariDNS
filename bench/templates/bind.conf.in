@@ -1,0 +1,14 @@
+options {
+	directory "@RUN@";
+	pid-file "@RUN@/named.pid";
+	listen-on { @IP@; };
+	listen-on-v6 { none; };
+	recursion no;
+	version none;
+	empty-zones-enable no;
+	notify no;
+	allow-transfer { none; };
+	dnssec-validation no;
+};
+controls { };
+logging { channel null { null; }; category default { null; }; category queries { null; }; };
