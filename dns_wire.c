@@ -4590,15 +4590,10 @@ int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, si
     return offset;
 }
 
-int dns_build_badvers_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
-                               uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
-    /* RFC 6891 §6.1.3: 応答の VERSION はこのサーバーが実装する最大 (0)。BADVERS = 16 は
-     * 拡張 RCODE 1 (上位 8 ビット) とヘッダの RCODE 0 (下位 4 ビット) で表す */
-    return dns_build_badvers_response_qs(NULL, req, req_len, res, max_res_len, qd_keep, edns, is_tcp, cfg);
-}
-
 int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                                   uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
+    /* RFC 6891 §6.1.3: 応答の VERSION はこのサーバーが実装する最大 (0)。BADVERS = 16 は
+     * 拡張 RCODE 1 (上位 8 ビット) とヘッダの RCODE 0 (下位 4 ビット) で表す */
     edns->version = 0;
     return dns_build_error_response_qs(qs, req, req_len, res, max_res_len, 0, 1, qd_keep, edns, is_tcp, cfg);
 }
