@@ -613,6 +613,33 @@ static void test_notify_authorization(void) {
     atomic_store(&g_gr.entry.refresh_now, false);
     ask(&q, "example.", 6, STRANGER, false, &r);
     CHECK(&r, r.rcode == 5 && !atomic_load(&g_gr.entry.refresh_now));
+    /* 0.7: a NOTIFY whose QNAME is a name below the apex is not a NOTIFY of a zone of this server (RFC 1996 4.5: qname is the zone name): NOTAUTH,
+     * AA=0, no refresh of the enclosing zone, as BIND 9.20 (ns_notify_start(): exact zone lookup, else DNS_R_NOTAUTH) */
+    build_notify(&q, "www.example.", NULL);
+    ask(&q, "www.example.", 6, MASTER, false, &r);
+    CHECK(&r, r.rcode == 9 && !r.aa && r.msg[5] == 1 && !atomic_load(&g_gr.entry.refresh_now));
+    build_notify(&q, "sub.www.example.", NULL);
+    ask(&q, "sub.www.example.", 6, MASTER, false, &r);
+    CHECK(&r, r.rcode == 9 && !r.aa && !atomic_load(&g_gr.entry.refresh_now));
+    /* RFC 7873 5.2.3: the answer to a NOTIFY or an UPDATE carries a server cookie this server made (0.7: the request's COOKIE was echoed as it
+     * came: no server cookie for a client cookie alone, a forged server cookie sent back) */
+    {
+        static const uint8_t ck_only[12] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+        uint8_t ck_forged[28] = { 0, 10, 0, 24, 1, 2, 3, 4, 5, 6, 7, 8 };
+        for (int i = 12; i < 28; i++) ck_forged[i] = 0xA5;
+        for (int op = 4; op <= 5; op++) {
+            for (int f = 0; f < 2; f++) {
+                put_hdr(&q, 0x4592, (uint16_t)(op << 11), 1, 0, 0, 1); put_question(&q, "example.", 6, 1);
+                put_opt(&q, 0, 0, 0, f ? ck_forged : ck_only, f ? sizeof(ck_forged) : sizeof(ck_only));
+                atomic_store(&g_gr.entry.refresh_now, false);
+                ask(&q, "example.", 6, MASTER, true, &r);
+                size_t cl = 0;
+                const uint8_t *c = gr_find_cookie(&r, &cl, NULL);
+                CHECK(&r, (op == 4 ? r.rcode == 0 : r.rcode == 5) && c && cl == 24 && memcmp(c, ck_only + 4, 8) == 0 &&
+                          memcmp(c + 8, ck_forged + 12, 16) != 0);
+            }
+        }
+    }
     /* from the master, but not a NOTIFY of the SOA (RFC 1996 4.5, 4.7) or not of class IN: FORMERR / NOTIMP with the question, no AA, no refresh (named
      * 9.20 answers the same; KariDNS used to take them as a NOTIFY of the zone) */
     put_hdr(&q, 0x4592, 0x2400, 1, 0, 0, 1); put_question(&q, "example.", 1, 1); put_opt(&q, 0, 0, 0, NULL, 0);

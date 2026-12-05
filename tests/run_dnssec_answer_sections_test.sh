@@ -91,6 +91,9 @@ www IN TXT "www"
 mail IN MX 10 www
 *.wild IN A 192.0.2.20
 *.wild IN TXT "wild"
+*.out IN CNAME lb.cdn.example.
+*.ref IN CNAME www.far.an.test.
+*.lp IN CNAME x.lp.an.test.
 dn IN DNAME www.an.test.
 sec IN NS ns.sec
 sec IN DS 12345 13 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF
@@ -120,6 +123,7 @@ for z in s255.test two.test; do
 ns1 IN A 192.0.2.1
 www IN A 192.0.2.10
 *.wild IN A 192.0.2.20
+*.out IN CNAME lb.cdn.example.
 EOF
 done
 
@@ -267,6 +271,25 @@ grep -Eq '^FLAGS .* tc' "$W/u.txt" && ! grep -q ' NSEC3 ' "$W/u.txt" || { cat "$
 grep -q "using NSEC3PARAM 1 0 0 BB22 (2 usable of 3; chain complete)" "$W/server.log" ||
     fail "two.test: the NSEC3PARAM choice was not logged as expected"
 echo "[OK] R-31: 255-octet salt; Flags 1 ignored; one chain (BB22) per answer"
+
+# --- 0.7: a wildcard CNAME whose chain stops before the end (its target is in no zone served here, a referral, a loop) still carries the proof
+# that the name it was expanded for does not exist (RFC 4035 §3.1.3.3, RFC 5155 §7.2.6); the proof is in the Authority section, before the glue ---
+for q in "foo.out.an.test A" "foo.ref.an.test A" "foo.lp.an.test A" "foo.out.two.test A"; do
+    grouped $q
+done
+has foo.out.an.test A '^AUTHORITY \*\.out\.an\.test\. [0-9]+ IN NSEC ' "foo.out (target in no served zone): no NSEC proving no closer match"
+has foo.out.an.test A '^AUTHORITY \*\.out\.an\.test\. [0-9]+ IN RRSIG NSEC ' "foo.out: no RRSIG(NSEC)"
+has foo.ref.an.test A '^AUTHORITY \*\.ref\.an\.test\. [0-9]+ IN NSEC ' "foo.ref (a referral after the wildcard): no NSEC proving no closer match"
+has foo.ref.an.test A '^AUTHORITY far\.an\.test\. [0-9]+ IN NS ' "foo.ref: the referral is missing"
+has foo.ref.an.test A '^ADDITIONAL ns\.far\.an\.test\. [0-9]+ IN A ' "foo.ref: the glue is missing (or a proof was written after it)"
+has foo.lp.an.test A '^AUTHORITY \*\.lp\.an\.test\. [0-9]+ IN NSEC ' "foo.lp (a CNAME loop through the wildcard): no NSEC proving no closer match"
+# NSEC3: the NSEC3 that covers the next closer name foo.out.two.test (the closest encloser is out.two.test)
+h=$(nsec3hash BB22 1 0 foo.out.two.test | awk '{ print toupper($1) }')
+ask foo.out.two.test A > "$W/w3.txt"
+awk -v h="$h" '$1 == "AUTHORITY" && $5 == "NSEC3" { o = toupper(substr($2, 1, index($2, ".") - 1)); n = toupper($10);
+        if ((o < h && h < n) || (n <= o && (h > o || h < n))) ok = 1 } END { exit !ok }' "$W/w3.txt" ||
+    { cat "$W/w3.txt"; fail "foo.out.two.test: no NSEC3 covering the next closer name $h"; }
+echo "[OK] wildcard CNAME proofs when the chain stops early (NSEC, NSEC3, referral, loop)"
 
 # --- validation with delv (the zone KSKs as trust anchors) ---
 if [ "$HAVE_DELV" = 1 ]; then

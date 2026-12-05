@@ -298,13 +298,17 @@ bool ixfr_request_client_serial(const uint8_t *req, size_t req_len, size_t q_end
     return true;
 }
 
+/* Compression pointers one name may follow (RFC 1035 §4.1.4).  A name of at most 255 octets has at most 127 labels and its root, so it
+ * has no use for more pointers than that; a walk that needs more is in a loop (a loop through labels is ended earlier by the 255-octet
+ * limit).  0.7: replaces a bitmap of the visited offsets that was cleared (up to 8 KiB) for every name, which made a walk of a question
+ * section of many names cost QDCOUNT x the message size; a walk is now bounded by the name itself.  Stack only, nothing to clear. */
+#define WIRE_NAME_MAX_POINTERS 128u
+
 int skip_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offset, size_t *next_offset) {
     if (!packet || current_offset >= packet_len) return -1;
     size_t p = current_offset; bool jumped = false; size_t jumped_offset = 0;
-    uint64_t visited[(65536 + 63) / 64];
-    size_t words_to_clear = (packet_len + 63) / 64;
-    if (words_to_clear > (65536 + 63) / 64) words_to_clear = (65536 + 63) / 64;
-    memset(visited, 0, words_to_clear * sizeof(uint64_t));
+    unsigned hops = 0;
+    size_t total_wire_len = 0;
 
     while (1) {
         if (p >= packet_len) return -1;
@@ -315,12 +319,13 @@ int skip_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offs
             uint16_t ptr = ((raw & 0x3F) << 8) | packet[p+1];
             if (ptr >= packet_len) return -1;
             if (!jumped) { jumped_offset = p + 2; jumped = true; }
-            if (visited[ptr / 64] & (1ULL << (ptr % 64))) return -1;
-            visited[ptr / 64] |= (1ULL << (ptr % 64));
+            if (++hops > WIRE_NAME_MAX_POINTERS) return -1;   /* a pointer loop (WIRE_NAME_MAX_POINTERS) */
             p = ptr; continue;
         } else if (label_type == 0x00) {
             uint8_t len = raw;
             if (len > 63) return -1;
+            total_wire_len += 1u + len;
+            if (total_wire_len > 255) return -1;              /* RFC 1035 §3.1: 255 octets or less (also ends a loop through labels) */
             if (len == 0) { p++; break; }
             p += 1 + len;
         } else {
@@ -334,10 +339,7 @@ int expand_wire_name_to_buffer(const uint8_t *packet, size_t packet_len, size_t 
                                char *buf, size_t buf_size) {
     if (!packet || current_offset >= packet_len || !buf || buf_size < 2) return -1;
     size_t p = current_offset, jumped_offset = 0; bool jumped = false;
-    uint64_t visited[(65536 + 63) / 64];
-    size_t words_to_clear = (packet_len + 63) / 64;
-    if (words_to_clear > (65536 + 63) / 64) words_to_clear = (65536 + 63) / 64;
-    memset(visited, 0, words_to_clear * sizeof(uint64_t));
+    unsigned hops = 0;
 
     size_t written = 0;
     size_t total_wire_len = 0;
@@ -351,8 +353,7 @@ int expand_wire_name_to_buffer(const uint8_t *packet, size_t packet_len, size_t 
             uint16_t ptr = ((raw & 0x3F) << 8) | packet[p+1];
             if (ptr >= packet_len) return -1;
             if (!jumped) { jumped_offset = p + 2; jumped = true; }
-            if (visited[ptr / 64] & (1ULL << (ptr % 64))) return -1;
-            visited[ptr / 64] |= (1ULL << (ptr % 64));
+            if (++hops > WIRE_NAME_MAX_POINTERS) return -1;   /* a pointer loop (WIRE_NAME_MAX_POINTERS) */
             p = ptr; continue;
         } else if (label_type == 0x00) {
             len = raw;
