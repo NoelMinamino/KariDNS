@@ -7500,7 +7500,16 @@ static int cl_move_locked(store_t *s, uint32_t zid, const zt_t *t, const r64_t *
 /* The cleaner could not read the bytes of a record of the victim (no memory for its buffer, an I/O error): that is no damage of the record, so the zone keeps its image; the slice stops at
  * the record and the victim is tried again later (cl_finish_victim() with failed).  The error is returned. */
 static int cl_read_failed(store_t *s, uint32_t seg, uint64_t off, int err) {
-  st_log(s, 4, "store: the cleaner could not read the record at offset %llu of segment %u (%s); the segment is tried again later", (unsigned long long)off, seg, strerror(-err));
+  static _Atomic uint64_t next_ms;                      /* (one line a minute: a disk that keeps failing is retried every minute per victim, and says so once) */
+  static _Atomic uint64_t held;
+  const uint64_t now = st_now_ms(), nx = atomic_load_explicit(&next_ms, memory_order_relaxed);
+  if (now < nx) {
+    atomic_fetch_add_explicit(&held, 1, memory_order_relaxed);
+    return err;
+  }
+  atomic_store_explicit(&next_ms, now + 60000u, memory_order_relaxed);
+  st_log(s, 4, "store: the cleaner could not read the record at offset %llu of segment %u (%s); the segment is tried again later (+%llu not logged in the last minute)",
+         (unsigned long long)off, seg, strerror(-err), (unsigned long long)atomic_exchange_explicit(&held, 0, memory_order_relaxed));
   return err;
 }
 

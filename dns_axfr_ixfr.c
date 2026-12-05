@@ -1035,9 +1035,10 @@ static int limits_gate_image(const server_config_t *cfg, const zone_config_t *zc
   zone_limits_effective(cfg, zcfg, view_name, &lim);
   if (!lim.max_records && !lim.max_per_type && !lim.max_types_per_name && !lim.max_zone_ttl) return 0;
   char lim_err[320];
-  if (zone_image_check_limits(img, &lim, lim_err, sizeof(lim_err)) != 0) {
+  const int lr = zone_image_check_limits(img, &lim, lim_err, sizeof(lim_err));
+  if (lr != 0) {
     syslog(LOG_ERR, "[Zone] zone '%s' not installed after %s: %s", domain, what, lim_err);
-    return -1;
+    return lr;                                   /* -1 refused, -2 out of memory (a caller may try again later) */
   }
   return 0;
 }

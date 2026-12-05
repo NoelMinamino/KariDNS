@@ -4187,7 +4187,9 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     if (!rv) goto out;
     uint32_t h = zdir_name_hash(name);
     dbreg_zone_t *z = dbreg_find(rv, name, h);
-    if (z && created && (z->kind & ZDIR_K_STORED) && !zdir_entry(z)) {
+    const dbdir_ops_t *dops = dbdir();
+    if (z && created && dops && (z->kind & ZDIR_K_STORED) && !zdir_entry(z) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_LOADING &&
+        dops->attach_get(z->zid) != z && !(z->flags & ZDIR_F_DELETED)) {
         /* An element of the store with no entry (the one a fetch made for the zone's record, store_elem_make_locked(): LOADING) when the store did not take the new version (dbreg_commit_store() -2):
          * it is never in the index of the heap directory, so reused here the zone would be served only until the next full rebuild of the index left it out, while the registry still
          * called it resident.  It goes (nobody holds an element with no entry: store_elem_drop_locked()), and the zone is registered as a zone of the heap directory. */

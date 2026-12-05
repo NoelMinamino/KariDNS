@@ -946,6 +946,11 @@ static void job_reject(ing_job_t *j, const char *why) {
   j->status = KDB_ST_REJECTED;
   snprintf(j->reason, sizeof(j->reason), "%s", why);
 }
+/* a rejection for lack of memory: no verdict on the zone, so its record is not marked refused (dbreg_reject_ex() with mark_record false): the version is asked for again */
+static void job_oom(ing_job_t *j, const char *why) {
+  j->oom = true;
+  job_reject(j, why);
+}
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* settings of DB zones (B7a, design 1.3, 3.5, 4.2)                                                               */
@@ -1065,7 +1070,7 @@ static bool resolve_zone_settings(ing_t *g, ing_job_t *j, const kdb_zone_begin_t
   size_t klen = pnlen + 1 + ptlen + 1 + zlen;
   char *key = malloc(klen + 1);
   if (!key) {
-    job_reject(j, "out of memory");
+    job_oom(j, "out of memory");
     return false;
   }
   memcpy(key, zb->profile.p ? zb->profile.p : "", pnlen);
@@ -1080,7 +1085,7 @@ static bool resolve_zone_settings(ing_t *g, ing_job_t *j, const kdb_zone_begin_t
     char *merged = malloc(ptlen + 1 + zlen + 1);
     if (!merged) {
       free(key);
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       return false;
     }
     memcpy(merged, ptext, ptlen);
@@ -1197,14 +1202,14 @@ static void job_execute_secondary(ing_job_t *j) {
   if (!entry) {
     entry = new_db_entry(j->view_name, j->zone, j->shared, j->zkind);
     if (!entry) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     created = true;
   } else if (!entry_has_settings(entry, j->shared)) {
     zone_config_t *nc = db_zone_config_new_kind(j->zone, j->shared, j->zkind == KDB_ZK_CATALOG ? 2 : 1);
     if (!nc) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     db_entry_set_config(entry, nc);
@@ -1221,14 +1226,14 @@ static void job_execute_secondary(ing_job_t *j) {
   bool shadowed = false;
   if (dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed) != 0) {
     if (created) free_zone_db_entry(entry);
-    job_reject(j, "out of memory registering the zone");
+    job_oom(j, "out of memory registering the zone");
     goto rejected;
   }
   j->status = shadowed ? KDB_ST_SHADOWED : KDB_ST_APPLIED;
   if (restored && j->zkind == KDB_ZK_CATALOG) consumer_members(entry, j->view_name);
   return;
 rejected:
-  (void)dbreg_reject(j->view_name, j->zone, j->source_id, j->reason);
+  (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
 /* 0.7 M3: the zone images that came (store.fill.*, karictl store): validated, their octets and the time of the validation, the ones that were refused, and what became of the others: put in the
@@ -1241,7 +1246,7 @@ static int64_t mono_ns(void);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
-    if (j->view_name[0] && !j->unsolicited && !j->fetch_id) (void)dbreg_reject(j->view_name, j->zone, j->source_id, j->reason);
+    if (j->view_name[0] && !j->unsolicited && !j->fetch_id) (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
     return;
   }
   if (j->summary) {                                      /* D1a: serial and SOA timers for the directory; nothing to install */
@@ -1278,8 +1283,8 @@ static void job_execute(ing_job_t *j) {
       j->status = j->dir_entry ? KDB_ST_APPLIED : KDB_ST_NOT_RESIDENT;
       /* 0.7 store S2: a summary that comes after the first batch means the loader found the zone changed (a change log entry, a reload): what the store holds of it is not trusted any more */
     } else {
-      job_reject(j, "out of memory registering the zone");
-      (void)dbreg_reject(j->view_name, j->zone, j->source_id, j->reason);
+      job_oom(j, "out of memory registering the zone");
+      (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
     }
     return;
   }
@@ -1394,7 +1399,7 @@ static void job_execute(ing_job_t *j) {
   if (!entry) {
     entry = new_db_entry(j->view_name, j->zone, j->shared, KDB_ZK_PRIMARY);
     if (!entry) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     created = true;
@@ -1407,8 +1412,7 @@ static void job_execute(ing_job_t *j) {
   if (!created && !entry_has_settings(entry, j->shared)) {
     zone_config_t *nc = db_zone_config_new(j->zone, j->shared);
     if (!nc) {
-      j->oom = true;
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     new_cfg = nc;
@@ -1456,7 +1460,7 @@ static void job_execute(ing_job_t *j) {
   db_store_commit_end();
   if (cr != 0) {
     if (created) free_zone_db_entry(entry);
-    job_reject(j, "out of memory registering the zone");
+    job_oom(j, "out of memory registering the zone");
     goto rejected;
   }
   if (gd == DBC_STALE) {                                       /* (registered, but not stored: the version the record asks for is another one) */
@@ -1625,6 +1629,8 @@ static void apply_delta(ing_t *g) {
 /* publish new zones when a second has passed since the last time (design 4.4: the first DB zones appear early) */
 /* wake the ingest thread: something it should look at without an event of its own (an eviction queued a change of the index) */
 static _Atomic int g_ing_kick_kq = -1;
+/* (a caller may read the descriptor just before a rebuild publishes the new one and trigger it after kq_swap() closed it: the trigger is lost, or lands on whatever reused the number.
+ * Nothing waits for it: ing_kq_publish() triggers every user event on the new kqueue once after it publishes, so the ingest thread looks at the results anyway) */
 static void ing_kick(void) {
   int kq = atomic_load_explicit(&g_ing_kick_kq, memory_order_relaxed);
   if (kq < 0) return;
@@ -2069,7 +2075,7 @@ static void sync_all(ing_t *g) {
 static bool name_in_flight_by_name(const ing_t *g, const char *view_name, const char *zone) {
   for (uint32_t i = 0; i < g->nbuilders; i++) {
     const ing_job_t *j = g->flight[i];
-    if (j && strcmp(j->view_name, view_name) == 0 && domain_names_match_ci(j->zone, zone)) return true;
+    if (j && strcasecmp(j->view_name, view_name) == 0 && domain_names_match_ci(j->zone, zone)) return true;      /* (view names as the registry matches them: dbreg_view_get()) */
   }
   return false;
 }
