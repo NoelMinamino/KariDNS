@@ -362,6 +362,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     whole burst look taken after its first reply: the worker read on while ~930 of 1000 replies waited and answered late (flake 124 of
     run_reply_admission_test.sh: 10-1409 late answers in 3 of 10 runs). Replies the router's number says still wait now count as waiting, and the
     depth rule applies at any age (it was judged only from 20 ms on, which a 10 ms tick kept a waiting burst below): 0 late in 10 of 10 runs.
+  - Until the worker had measured the rate at which its router takes the queue, the depth rule judged nothing, and only the age of the oldest
+    reply held. On a host short of CPU the worker's checks came about 11 ms apart, so the rate was never measured (a measurement needs checks at
+    most 10 ms apart for 50 ms), and a worker read up to ~1900 replies into its queue before the oldest was 200 ms old: they were answered after
+    1 s (flake 128 of run_reply_admission_test.sh: part B failed in 11 of 20 runs on a starved test VM). While no rate is known and replies
+    wait, the router is now taken to take 500 a second, so at most 100 replies (200 ms of it) are admitted before the first measurement: 0 of
+    20 failed. Under the same kind of starvation on bare metal the late answers went from ~7100 per run to 0; with only the worker starved
+    and the router idle, fewer queries are answered (5.8 k in time against 15.5 k, which came with 1 k late). No change at normal load.
   - **A parked query for a database zone is answered within 800 ms of its park or not at all** (any load phase: answer within 1 s or stay silent).
     `park-timeout` defaults to 800 (was 1500) and a larger value acts as 800 for the query (the database read it asked for may still wait up to
     `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not

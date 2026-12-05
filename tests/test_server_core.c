@@ -3233,13 +3233,14 @@ static void test_reply_depth(void) {
 
     /* the rate (router 3, worker 7): 30 sent, the router took up to 10; the window starts at the first check with frames waiting, a sample after 50 ms
      * of checks no more than 10 ms apart: nothing taken = the floor of 100 frames/s; then 10 taken in 50 ms = 200/s, averaged 3/4 old + 1/4 new:
-     * 125/s, so the 10 still waiting take 80 ms */
+     * 125/s, so the 10 still waiting take 80 ms.  Until the first sample the start rate of 500/s stands for it (flake 128; it was wait 0, the
+     * depth rule judged nothing): 30 waiting = 60 ms, 20 = 40 ms */
     memset(&a, 0, sizeof(a));
     a.seq = 30; a.sent = 30;
-    assert(reply_depth_wait(&a, 3, 7, 1000) == 0 && !a.win);                  /* (the router took nothing yet: no window, no rate) */
+    assert(reply_depth_wait(&a, 3, 7, 1000) == 60 && !a.win && a.rate == 0);   /* (the router took nothing yet: no window, no rate) */
     reply_seq_publish(3, 7, 10, 1000);
-    assert(reply_depth_wait(&a, 3, 7, 1000) == 0 && a.win && a.win_seen == 10);
-    for (uint32_t t = 1010; t < 1050; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 0 && a.rate == 0);
+    assert(reply_depth_wait(&a, 3, 7, 1000) == 40 && a.win && a.win_seen == 10);
+    for (uint32_t t = 1010; t < 1050; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 40 && a.rate == 0);
     assert(reply_depth_wait(&a, 3, 7, 1050) == 200 && a.rate == 100);   /* (the floor; 20 waiting at 100/s) */
     reply_seq_publish(3, 7, 20, 1060);
     for (uint32_t t = 1060; t < 1100; t += 10) (void)reply_depth_wait(&a, 3, 7, t);
@@ -3256,9 +3257,23 @@ static void test_reply_depth(void) {
     /* a rate not sampled for 2 s is forgotten (review of #402: a low rate of an earlier load must not close the admission after it changed): known
      * at 1100 + 1999, not known at 1100 + 2000 (nothing waits by it); the next window gives a new rate of its own, not averaged with the old one */
     assert(reply_depth_wait(&a, 3, 7, 3099) == 200 && a.rate == 125 && a.win_ms == 3099);
-    assert(reply_depth_wait(&a, 3, 7, 3100) == 0 && a.rate == 0);
-    for (uint32_t t = 3110; t < 3149; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 0);
+    assert(reply_depth_wait(&a, 3, 7, 3100) == 50 && a.rate == 0);            /* (forgotten: 25 at the start rate of 500/s, flake 128) */
+    for (uint32_t t = 3110; t < 3149; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 50);
     assert(reply_depth_wait(&a, 3, 7, 3149) == 250 && a.rate == 100 && a.rate_ms == 3149);   /* (nothing taken in 50 ms: the floor) */
+    /* flake 128: no rate known, the start rate of 500/s: 99 frames waiting = 198 ms, 100 = 200 ms (REPLY_ADMIT_MS: reply_admit() closes); the
+     * router's number ahead of what was sent: nothing waits, 0, whatever the rate */
+    memset(&a, 0, sizeof(a));
+    a.seq = 99; a.sent = 99;
+    assert(reply_depth_wait(&a, 3, 8, 5000) == 198 && a.rate == 0);          /* (router 3, worker 8: nothing taken yet) */
+    a.seq = 100; a.sent = 100;
+    assert(reply_depth_wait(&a, 3, 8, 5001) == 200 && a.rate == 0);
+    reply_seq_publish(3, 8, 100, 5002);
+    assert(reply_depth_wait(&a, 3, 8, 5002) == 0);                            /* (all taken) */
+    reply_seq_publish(3, 8, 150, 5003);
+    assert(reply_depth_wait(&a, 3, 8, 5003) == 0);                            /* (ahead of what was sent) */
+    a.seq = 250; a.sent = 250;
+    a.rate = 1000; a.rate_ms = 5000;
+    assert(reply_depth_wait(&a, 3, 8, 5004) == 100);                          /* (100 waiting: a measured rate replaces it) */
 
     /* reply_admit() on a real pair (worker 9, router 2), on the test's clock (g_test_now_ms: the ages are exact, whatever a slow machine does
      * between two steps): 32 frames sent and not taken at a known rate of 100/s = 320 ms: closed at once, an age of 1 ms (flake 124: b21495d judged
@@ -3289,10 +3304,10 @@ static void test_reply_depth(void) {
     atomic_store(&g_test_now_ms, T + 40);
     assert(!reply_admit(&pass, sv[0], 2) && ipcd_total(IPCD_WADMIT_PAUSED) == p0 + 1);
     ra->rate = 0;
-    assert(reply_admit(&pass, sv[0], 2));
+    assert(reply_admit(&pass, sv[0], 2));                                      /* (no rate known: 32 at the start rate of 500/s, 64 ms) */
     ra->rate = 100;
     assert(!reply_admit(&pass, sv[0], 2));
-    ra->rate_ms = T + 40 - 2000;                                               /* (sampled 2 s ago: forgotten, open) */
+    ra->rate_ms = T + 40 - 2000;                                               /* (sampled 2 s ago: forgotten, open at the start rate) */
     assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
     ra->rate = 100;
     ra->rate_ms = T + 40;
@@ -3312,7 +3327,8 @@ static void test_reply_depth(void) {
     assert(reply_admit(&pass, sv[0], 2) && ra->rate == 100);
     /* 0.7 #402: the worker's parked UDP queries are answers it owes this queue (park_table_t.nudp): 4 waiting + 16 owed at 100/s = 200 ms: closed
      * (7a0923b: 40 ms, open, and the parked answers joined the queue together when their zones came: up to 1.14 s there); 4 + 15 = 190 ms: open;
-     * owed answers with the rate not known: the age alone decides (open); the rate window still counts the frames that wait only */
+     * owed answers with the rate not known and frames waiting: the start rate of 500/s (flake 128): 4 + 96 = 200 ms closed, 4 + 95 open (until
+     * then the age alone decided); the rate window still counts the frames that wait only */
     {
         park_table_t pt;
         memset(&pt, 0, sizeof(pt));
@@ -3321,8 +3337,10 @@ static void test_reply_depth(void) {
         assert(!reply_admit(&pass, sv[0], 2) && ra->rate == 100);
         pt.nudp = 15;
         assert(reply_admit(&pass, sv[0], 2));
-        pt.nudp = 1000;
+        pt.nudp = 96;
         ra->rate = 0;
+        assert(!reply_admit(&pass, sv[0], 2) && ra->rate == 0);
+        pt.nudp = 95;
         assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
         ra->rate = 100;
         ra->rate_ms = T + 40;
@@ -3337,6 +3355,15 @@ static void test_reply_depth(void) {
     assert(!reply_admit(&pass, sv[0], 2));
     reply_seq_publish(2, 9, 32, sent28);
     assert(reply_admit(&pass, sv[0], 2) && ra->first_ms == 0);
+    {
+        /* flake 128: nothing waits, no rate known, 1000 parked: owed answers alone do not close (no start rate without a frame waiting) */
+        park_table_t pt;
+        memset(&pt, 0, sizeof(pt));
+        pt.nudp = 1000;
+        pass.park = &pt;
+        assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
+        pass.park = NULL;
+    }
     g_reply_admit = false;                                                     /* (off: always open) */
     ra->seq += 1000; ra->sent += 1000;
     assert(reply_admit(&pass, sv[0], 2));

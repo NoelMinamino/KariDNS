@@ -2650,8 +2650,8 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
  * (reply_seq_publish(); the router only stores it), and the depth is what the worker sent after it (reply_seq_depth()).  The rate at which the router
  * takes this queue is measured by the worker (reply_depth_wait()): over windows of REPLY_RATE_WIN_MS or more in which frames waited at every check (a
  * check more than REPLY_RATE_GAP_MS after the last one starts a new window: the queue may have emptied unseen), each sample at least REPLY_RATE_MIN
- * frames a second, averaged 3/4 old + 1/4 new; a rate not sampled for REPLY_RATE_TTL_MS is forgotten (not known: the age rule alone decides until a
- * new window ends), so a low rate measured under an earlier load cannot close the admission after the load changed (a router that keeps up rarely
+ * frames a second, averaged 3/4 old + 1/4 new; a rate not sampled for REPLY_RATE_TTL_MS is forgotten (not known: REPLY_START_RATE stands for it
+ * until a new window ends), so a low rate measured under an earlier load cannot close the admission after the load changed (a router that keeps up rarely
  * leaves frames waiting for a whole window, so its rate would never be measured again).  reply_admit() also closes when depth / rate
  * (the wait of the last frame) is REPLY_ADMIT_MS or more, at any age of the oldest reply.  (Until flake 124 this was judged only from an age of 20 ms
  * on, so that a burst the router was taking was not judged; with a 10 ms clock tick the age of a waiting burst read 0-10 ms (reply_age_ms()), the
@@ -2668,6 +2668,14 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
 #define REPLY_RATE_GAP_MS 10
 #define REPLY_RATE_MIN 100u
 #define REPLY_RATE_TTL_MS 2000          /* (40 windows; twice the client's 1 s: a rate that old describes a load that has ended) */
+/* Flake 128 (planning/results/2026-12-05_flake128): while no rate is known (none measured yet, or forgotten) the depth rule judged nothing (wait 0),
+ * and only the age rule held.  On a host short of CPU the worker's checks came ~11 ms apart, just over REPLY_RATE_GAP_MS, so every check began a new
+ * window and no rate was sampled for 0.2-1.2 s of an overload, or ever: a worker read up to ~1900 frames into its queue before the oldest reply was
+ * REPLY_ADMIT_MS old, and those answers left after the client's 1 s (run_reply_admission_test.sh part B: 8771 late in 11 of 20 runs).  So with
+ * frames waiting and no rate known the router is taken to take REPLY_START_RATE a second, which bounds what is admitted before the first sample to
+ * REPLY_ADMIT_MS of it (100 frames).  500 is at or below the slowest rate measured for a router behind (467/s, 2026-12-04_pr402_load (l)); a
+ * measured rate replaces it at the first sample, and with nothing waiting it is not used (owed answers alone do not close: as before) */
+#define REPLY_START_RATE 500u
 STATIC_TEST _Thread_local bool t_reply_seq_on;      /* this thread numbers its frames: a worker thread (worker_thread_func()) */
 
 /* true: the 24-bit number s is later than cur (modulo 2^24, as the ms times modulo 2^32) */
@@ -2704,7 +2712,7 @@ STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
 }
 
 /* An admission check of the queue a (router f's of worker w) at now: the rate window (above), and the predicted wait in ms of what waits and of the
- * owed answers (0: nothing waits or is owed, or the rate is not known yet).  owed (0.7 #402): the worker's parked UDP queries (park_table_t.nudp),
+ * owed answers (0: nothing waits or is owed, or no rate is known and no frame waits).  owed (0.7 #402): the worker's parked UDP queries (park_table_t.nudp),
  * whose answers join the queue when their zones come.  Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (l)): with every router behind
  * (cold burst, 2 routers / 4 workers, KARIDNS_TEST_ROUTER_REPLY_US=1000) a worker read on while its queue was short, as the queries it read parked and
  * left nothing in it; their zones came in tens of ms and the answers joined the queue together: 384 frames waiting at 467 a second, answers 0.7-0.84 s
@@ -2741,7 +2749,8 @@ static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t now, uin
     a->win_seen = taken;
   }
   const uint64_t n = (uint64_t)depth + owed;
-  return a->rate && n ? (uint32_t)((n * 1000u + a->rate - 1) / a->rate) : 0;
+  const uint32_t r = a->rate ? a->rate : (depth ? REPLY_START_RATE : 0);   /* (flake 128: no rate known, frames waiting: the start rate) */
+  return r && n ? (uint32_t)((n * 1000u + r - 1) / r) : 0;
 }
 
 STATIC_TEST uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now) {
