@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-05" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -414,15 +414,16 @@ the switch does not exist in the loader that is installed.
 request id in \fBZONE_BEGIN\fR (a secondary or catalog zone has no data, as in a
 batch); or the \fBsummary\fR (mode 1, primary zones): \fBZONE_BEGIN\fR with the
 summary flag and \fBZONE_END\fR, carrying the serial, the SOA refresh / retry /
-expire and whether the zone is presigned (metadata \fBPRESIGNED=1\fR), no
-records, a zero digest. The summary of a zone with no location tags or tinydns
-attributes also carries its \fBapex\fR (ZONE_BEGIN tags 15 to 21; the same in
-the summaries of a batch): the SOA's names, minimum and TTL, the NS targets (at
-most 8, the lowest TTL of the RRset) and the A / AAAA records of the NS targets
-that are inside the zone (at most 8 for a name, in the order of the zone, the
-lowest TTL of the records of one type), read with \fBscan_apex\fR (a pass that
-sends summaries for a quarter of its zones or more scans the table once;
-otherwise, and always for a fetch, the zones are read 128 at a time with
+expire and whether the zone is presigned (metadata \fBPRESIGNED=1\fR: the first
+\fBPRESIGNED\fR row of the zone, blanks around the value ignored, the rule of
+its body), no records, a zero digest. The summary of a zone with no location
+tags or tinydns attributes also carries its \fBapex\fR (ZONE_BEGIN tags 15 to
+21; the same in the summaries of a batch): the SOA's names, minimum and TTL, the
+NS targets (at most 8, the lowest TTL of the RRset) and the A / AAAA records of
+the NS targets that are inside the zone (at most 8 for a name, in the order of
+the zone, the lowest TTL of the records of one type), read with \fBscan_apex\fR
+(a pass that sends summaries for a quarter of its zones or more scans the table
+once; otherwise, and always for a fetch, the zones are read 128 at a time with
 \fBscan_apex_in\fR, and their location tags and tinydns attributes with
 \fBscan_ext_in\fR: a fetch of summaries used to read the apex rows and the
 extension tables of every zone of the source); a zone with more than that sends
@@ -542,15 +543,18 @@ domain is gone, the view's mapping no longer gives it to the view, or its type
 can no longer be loaded: with the name when the loader still has it, else by
 \fBsource_id\fR alone). A rename is an upsert with the new name and the same
 id. Domains with ids close together are read with one statement, others with one
-statement each. The last \fBCHANGES\fR of a drain has \fBlast = 1\fR and the
-cursor to keep; the Backend makes it durable when it has recorded the
-entries. An empty drain sends nothing.
+statement each. A \fBCHANGES\fR message has at most 2,048 entries and about 900
+KiB (the entries of the zones that wait for the signer at a start are as many as
+such zones; 0.7 review); a drain is as many messages as it needs. The last
+\fBCHANGES\fR of a drain has \fBlast = 1\fR and the cursor to keep; the Backend
+makes it durable when it has recorded the entries. An empty drain sends nothing.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
 identity differs, the database file was replaced, \fBkarictl reload \-force\fR)
 the loader takes the cursor of the log, sends \fBMANIFEST_BEGIN\fR (an estimate
-of the count, the cursor, the identity), pages of at most 2,048 entries
-(\fBMANIFEST\fR: id, name, kind, stamp), \fBMANIFEST_END\fR (the counts,
+of the count, the cursor, the identity), pages of at most 2,048 entries and
+about 900 KiB (\fBMANIFEST\fR: id, name, kind, stamp; a page of the database
+with long names is more than one message), \fBMANIFEST_END\fR (the counts,
 \fBcomplete = 1\fR), and then drains from the cursor it took before the pass, so
 that what changed during the pass arrives as \fBCHANGES\fR. A page is one short
 statement (keyset paging by \fBdomains.id\fR: no statement or snapshot is held
