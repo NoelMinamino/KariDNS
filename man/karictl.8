@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-04" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-05" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -697,6 +697,24 @@ were lost on the way; \fBipc.router.worker.*\fR and \fBipc.worker.rx.*\fR stay
 at 0 but for the NOTIFY sockets. A datagram that the kernel drops at a full UDP
 socket of a worker (the worker did not read it in time) is in \fBnetstat \-s \-p
 udp\fR, as for a router's.
+.PP
+Beside them, each worker has the reply-admission counters of the totals above
+(0.7), so that a worker that pauses or drops can be told from the others:
+\fBipcworker.<n>.admit_paused\fR and \fBipcworker.<n>.admit_paused_ms\fR
+(\fBipc.worker.admit.paused\fR, \fB.paused_ms\fR),
+\fBipcworker.<n>.admit_dropped_stale\fR (\fBipc.worker.admit.dropped_stale\fR),
+\fBipcworker.<n>.async_dropped\fR (\fBipc.worker.async.dropped_late\fR plus
+\fB.dropped_behind\fR) and \fBipcworker.<n>.reply_dropped_full\fR
+(\fBipc.worker.reply.dropped_full\fR). Each is counted by the worker that did
+the work: a pause is the worker whose replies waited, a stale read of a paused
+worker's socket by a thief is the thief's, a program or forward query that was
+dropped is the worker that read it (the one whose queue its reply would take),
+and a reply that an asynchronous thread could not queue is the worker whose
+query it answered. The per-worker values of one name add up to its total, except
+\fBasync_dropped\fR, which leaves out the TCP queries of program and forward
+zones (they have no worker's queue). The lines are shown with
+\fBipcworker.<n>.queries\fR, so only with \fBudp\-receive backend\fR; they move
+only when a worker pauses or something is dropped.
 .PP
 After the counters come the sizes of the socket buffers in force, as lines
 \fBipcbuf.<kind>.<direction>.asked=<bytes>\fR and \fB.got=<bytes>\fR:

@@ -330,6 +330,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **`karictl ipcstats` shows the reply-admission counters per worker** (#403; `udp-receive backend`): `ipcworker.<n>.admit_paused`, `admit_paused_ms`, `admit_dropped_stale`, `async_dropped` (late plus behind; TCP queries of program and forward zones have no worker and are not counted) and `reply_dropped_full`, next to `ipcworker.<n>.queries` / `stolen` / `lent`, so the worker that pauses or drops is no longer found by patching the server. They add up to the `ipc.worker.*` totals, which are unchanged; they move only on a pause or a drop (no cost on the open path). The reply of `ipcstats` can reach about 47 KB with 128 workers (the buffers of the server and karictl are 64 KB).
 - **A worker paused by the reply admission is no longer left alone with its socket, and the admission also bounds how much waits for the router** (#402, re-audit R-I6 and R-I7; `udp-receive backend`):
   - The work-stealing mark of a worker that was behind was cleared when an admission pause ended its read loop, so the other workers stopped reading
     its socket exactly while it could not, and a worker paused before it had read two full batches was never marked at all. A pause now marks the
