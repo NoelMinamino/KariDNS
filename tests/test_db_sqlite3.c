@@ -29,8 +29,16 @@
 
 #include <sqlite3.h>
 
+/* the reallocs of the loader can be made to fail (ut_realloc_fail: the next one that many calls from now; 0 = never), for the out-of-memory paths of the signer-wait reads */
+static unsigned ut_realloc_fail;
+static void *ut_realloc(void *p, size_t n) {
+    if (ut_realloc_fail && --ut_realloc_fail == 0) return NULL;
+    return realloc(p, n);
+}
 #define main dbloader_main
+#define realloc ut_realloc
 #include "../karidns_dbloader.c"
+#undef realloc
 #undef main
 
 void syslog(int priority, const char *format, ...) {
@@ -2479,6 +2487,55 @@ static void test_cli(void) {
 }
 
 /* profiles a zone names that cannot be used, a zone mapped to more views than --check lists: the findings of --check and the ZONE_FAILED reasons of the dump */
+/* review 0.7: with loader-threads > 1 a commit that fails without a write error or out of memory (an encoder error: here a sticky one, so that the PROFILE in front of
+ * the first zone cannot be made) ends the load as with one thread (TK_FATAL; finish_pos()); run_pool() returned 0 and the load went on to its next message */
+static void test_pool_commit_fail(void) {
+    printf("loader-threads: a commit that fails ends the load as with one thread\n");
+    char path[600], err[DB_ERRLEN];
+    sqlite3 *db = make_db("pcf.db", path, sizeof(path));
+    CHECK(db != NULL);
+    if (!db) return;
+    raw_exec(db, "CREATE TABLE karidns_profiles (name VARCHAR(64) PRIMARY KEY, settings TEXT NOT NULL)");
+    raw_exec(db, "INSERT INTO karidns_profiles VALUES ('p', 'notify no;')");
+    for (int i = 1; i <= 4; i++) {
+        char n[40];
+        snprintf(n, sizeof(n), "pc%d.test", i);
+        add_simple_zone(db, i, i * 10, n);
+        sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (%d, 'X-KARIDNS-PROFILE', 'p')", i);
+    }
+    sqlite3_close(db);
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    kdb_enc_init(&x.enc);
+    x.drv = &db_driver_sqlite3;
+    x.nthreads = 2;
+    x.out = tmpfile();
+    x.conn = open_driver(path, 0, err, sizeof(err), NULL);
+    CHECK(x.out != NULL && x.conn != NULL);
+    if (!x.out || !x.conn) return;
+    db_schema_info_t si;
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    CHECK(x.drv->check_schema(x.conn, &si) == 0 && x.drv->begin_snapshot(x.conn) == 0);
+    CHECK(x.drv->list_zones(x.conn, zone_cb, &x) == 0 && x.nz == 4);
+    CHECK(x.drv->scan_profiles(x.conn, prof_cb, &x) == 0 && x.nprofs == 1);
+    x.wl = malloc(4 * sizeof(*x.wl));
+    CHECK(x.wl != NULL);
+    if (x.wl)
+        for (size_t i = 0; i < x.nz; i++) x.wl[x.nwl++] = i;
+    x.batch_open = true;                                               /* (send_simple_header() has nothing to send) */
+    x.enc.err = true;
+    const int st = x.wl ? run_pool(&x, &src, false, x.nz, 2) : -1;
+    CHECK_MSG(st == TK_FATAL && !x.io_error && !x.oom, "run_pool: %d (io_error %d, oom %d)", st, x.io_error, x.oom);
+    x.drv->end_snapshot(x.conn);
+    x.drv->close(x.conn);
+    x.conn = NULL;
+    fclose(x.out);
+    for (size_t i = 0; i < x.cpsent; i++) free(x.psent[i].text);
+    free(x.psent);
+    ctx_view_reset(&x);
+    kdb_enc_free(&x.enc);
+}
+
 static void test_profiles_and_views(void) {
     printf("check and dump: unusable profiles, more than 40 views of a zone\n");
     char path[600];
@@ -3597,6 +3654,28 @@ static void test_signer_waiting_set(void) {
     CHECK(signer_wait_set(&x, false, &w) == 0 && w.n == 3);
     free(w.v);
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
+    {   /* review 0.7: out of memory while the metadata X-KARIDNS-SIGNER is read is an error, not "none of them is the signer's" (the scan stopped with DB_STOPPED, which was taken
+         * for an answer: the zones went out without KDB_EF_HOLD, and the Backend could take a version the signer had not signed) */
+        int64_t ids[2] = { 2, 3 };
+        bool yes[2];
+        ut_realloc_fail = 1;                                           /* (the first realloc of the call: the list of signer zones, signer_ids_cb()) */
+        CHECK(ids_are_signers(&x, ids, 2, yes, true) == -1 && !yes[0] && !yes[1]);
+        CHECK(ids_are_signers(&x, ids, 2, yes, true) == 0 && yes[0] && yes[1]);
+        ut_realloc_fail = 2;                                           /* (signer_wait_set(): the state rows first, then the metadata) */
+        CHECK(signer_wait_set(&x, true, &w) == SIGW_OOM && w.n == 0 && w.v == NULL);
+        ut_realloc_fail = 0;
+        zinfo_t zs[2];
+        memset(zs, 0, sizeof(zs));
+        zs[0].id = 2;
+        zs[1].id = 3;
+        int64_t idx[2] = { 0, 1 };
+        x.zones = zs;
+        ut_realloc_fail = 1;                                           /* the sibling of the diff loader (plan_diff()) */
+        CHECK(zones_are_signers(&x, idx, 2, yes) == -1 && !yes[0] && !yes[1]);
+        CHECK(zones_are_signers(&x, idx, 2, yes) == 0 && yes[0] && yes[1]);
+        ut_realloc_fail = 0;
+        x.zones = NULL;
+    }
     io->cfg.signer_wait = false;                                       /* signer-wait no: nothing waits */
     CHECK(signer_wait_set(&x, true, &w) == 0 && w.n == 0 && w.v == NULL);
     io->cfg.signer_wait = true;
@@ -6016,6 +6095,7 @@ int main(int argc, char **argv) {
     test_scan_failures();
     test_profiles_and_views();
     test_pool_snapshot_moved();
+    test_pool_commit_fail();
     test_driver_faults();
     test_fetch_keep();
     snprintf(g_ext_path, sizeof(g_ext_path), "%s/../../db/karidns_ext.sqlite3.sql", dir);

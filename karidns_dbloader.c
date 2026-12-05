@@ -1291,8 +1291,9 @@ static int signer_ids_cb(void *ud, const db_meta_row_t *r) {
 }
 
 /* Which of the zones x->zones[idx[k]] (ascending) have the metadata X-KARIDNS-SIGNER=1: yes[k].  One query per DB_IN_MAX zones where the driver has
- * scan_metadata_in (PostgreSQL), else one per zone.  A read that fails or runs out of memory: no zone is one (it is read, and its errors are reported as always). */
-static void zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool *yes) {
+ * scan_metadata_in (PostgreSQL), else one per zone.  A read that fails: no zone is one (it is read, and its errors are reported as always).  0, or -1 when out of
+ * memory (then no zone is one either: the caller does not send the zones as if none were the signer's, which would send a version the signer has not signed). */
+static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool *yes) {
     const db_driver_t *drv = x->drv;
     idset_t s = {0};
     int rc = 0;
@@ -1322,6 +1323,7 @@ static void zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool
             yes[k] = lo < s.n && s.v[lo] == id;
         }
     free(s.v);
+    return s.oom ? -1 : 0;
 }
 
 static bool idset_has(const idset_t *s, int64_t id) {
@@ -1372,10 +1374,14 @@ static int signer_wait_set(ctx_t *x, bool own_snap, idset_t *w) {
             w->oom = true;
         } else {
             rc = ids_are_signers(x, w->v, w->n, yes, false);
+            if (rc == -1) {                       /* (out of memory: below, not a database error) */
+                rc = 0;
+                w->oom = true;
+            }
             size_t k = 0;
-            for (size_t i = 0; rc == 0 && i < w->n; i++)
+            for (size_t i = 0; rc == 0 && !w->oom && i < w->n; i++)
                 if (yes[i]) w->v[k++] = w->v[i];
-            if (rc == 0) w->n = k;
+            if (rc == 0 && !w->oom) w->n = k;
             free(yes);
         }
     }
@@ -2405,7 +2411,7 @@ static int run_pool(ctx_t *x, const db_source_t *src, bool bulk, size_t n_want, 
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     int result = 0;
-    bool again = false;
+    bool again = false, commit_failed = false;
     if (started == 0) {
         lg(LOG_ERR, "cannot start the loader threads: %s", strerror(rc_create));
         snprintf(x->errtext, sizeof(x->errtext), "cannot start the loader threads");
@@ -2437,12 +2443,15 @@ static int run_pool(ctx_t *x, const db_source_t *src, bool bulk, size_t n_want, 
         s->r.len = 0;
         atomic_store_explicit(&s->state, 0, memory_order_relaxed);
         atomic_store_explicit(&p->emitted, pos + 1, memory_order_release);
-        if (rc != 0) goto drain;
+        if (rc != 0) {
+            commit_failed = true;                                  /* (an encoder error leaves neither io_error nor oom: fatal as with one thread, finish_pos()) */
+            goto drain;
+        }
     }
 drain:
     atomic_store(&p->stop, true);
     for (size_t i = 0; i < started; i++) pthread_join(p->tid[i], NULL);
-    if (x->io_error || x->oom) {
+    if (x->io_error || x->oom || commit_failed) {
         result = TK_FATAL;
     } else if (g_stop) {
         result = TK_FATAL;
@@ -3090,7 +3099,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         uint64_t xs[COV_XIDS];
         unsigned nx = 0;
         if (cov_read(x, x->zones[0].id, &m, xs, &nx) == 0) {
-            zones_are_signers(x, &zero, 1, &yes);
+            (void)zones_are_signers(x, &zero, 1, &yes);                  /* (out of memory: no cover mark, the zone may be listed once more) */
             if (yes) {
                 if (cov_set(vs, x->zones[0].id, m, xs, nx) != 0) return -1;
             } else {
@@ -3179,7 +3188,11 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
             free(skip);
             return -1;
         }
-        zones_are_signers(x, skip, nskip, yes);
+        if (zones_are_signers(x, skip, nskip, yes) != 0) {
+            free(yes);
+            free(skip);
+            return -1;
+        }
         size_t w = 0;
         for (size_t k = 0; k < nskip; k++) {
             if (!yes[k]) continue;
@@ -3596,7 +3609,8 @@ static int ids_are_signers(const ctx_t *x, const int64_t *ids, size_t n, bool *y
             yes[k] = lo < s.n && s.v[lo] == ids[k];
         }
     free(s.v);
-    return rc == DB_STOPPED ? 0 : rc != 0 ? rc : s.oom ? -1 : 0;
+    if (s.oom) return -1;                                     /* (signer_ids_cb() stopped the scan: DB_STOPPED is the memory, not an answer; no zone may go out unheld) */
+    return rc == DB_STOPPED ? 0 : rc;
 }
 
 /* ---- messages ---- */
