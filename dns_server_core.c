@@ -10237,6 +10237,20 @@ static bool priv_dir_fd_safe(int dfd, const char *dir_buf) {
   return ok;
 }
 
+/* 0.7 review: the pid file or the control socket directly in "/" or with no directory in its name (the working directory) is made through a
+ * descriptor of that directory, checked as ensure_priv_dir_safe() checks one: as root a directory that cannot be opened (priv_dir_fd_needed())
+ * or that is not root-owned or is writable by group / other (priv_dir_fd_safe()) refuses the start.  Returns the descriptor, -1 (not root and
+ * not openable: the caller uses the path as before) or -2 (refused, logged). */
+STATIC_TEST int priv_top_dir_open(const char *dir, uid_t euid, const char *what) {
+  const int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (!priv_dir_fd_needed(fd, euid, what, dir)) return -2;
+  if (fd >= 0 && euid == 0 && !priv_dir_fd_safe(fd, dir)) {
+    close(fd);
+    return -2;
+  }
+  return fd;
+}
+
 /* [SEC] pidfile / control-socket 用ディレクトリの安全性検証。
  *
  * mkdir(dir_buf, 0755) 自体はシンボリックリンクを追跡しないため作成時の
@@ -10706,6 +10720,15 @@ int main(int argc, char **argv) {
         log_startup_refused();
         return 1;
       }
+    } else {                                   /* directly in "/", or a name without a directory (the working directory): the same rules */
+      pid_leaf = slash ? effective_pid_file + 1 : effective_pid_file;
+      pid_dir_fd = priv_top_dir_open(slash ? "/" : ".", geteuid(), "pid file");
+      if (pid_dir_fd == -2) {
+        cleanup_pid_file();
+        free_server_config_fields(&g_config_db.config_a);
+        log_startup_refused();
+        return 1;
+      }
     }
     /* [SEC] O_NOFOLLOW必須: pidfileはroot権限(特権降格前)でO_CREAT|O_RDWR
      * オープンされ、直後にftruncate(0)してPIDを書き込む。もしこのパスの
@@ -10875,11 +10898,15 @@ int main(int argc, char **argv) {
         log_startup_refused();
         return 1;
       }
-    } else if (slash == dir_buf) {
-      leaf_name = sock_path + 1;
-      dir_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    } else {
-      dir_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {                                   /* directly in "/", or a relative name (the working directory: options { directory }): the same rules */
+      if (slash == dir_buf) leaf_name = sock_path + 1;
+      dir_fd = priv_top_dir_open(slash ? "/" : ".", geteuid(), "control socket");
+      if (dir_fd == -2) {
+        cleanup_pid_file();
+        free_server_config_fields(&g_config_db.config_a);
+        log_startup_refused();
+        return 1;
+      }
     }
     strncpy(un.sun_path, sock_path, sizeof(un.sun_path) - 1);
     /* with the directory open, the old socket is removed and the new one is made by name relative to that descriptor (unlinkat / bindat), so
