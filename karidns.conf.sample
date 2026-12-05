@@ -182,7 +182,7 @@ control-channel {
 key "tsig-key-example" {
     algorithm "hmac-sha256";
     // プレースホルダです。`openssl rand -base64 32` の出力に置き換えてください
-    // (この鍵を ACL や update-policy で使うと、プレースホルダのままでは起動エラーになります。誰も使わない鍵は警告だけです)
+    // (この鍵を ACL、update-policy、zone の tsig-key で使うと、プレースホルダのままでは起動エラーになります。誰も使わない鍵は警告だけです)
     secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
 };
 
@@ -239,7 +239,9 @@ zone "slave.example.net" {
     type slave;
     file "/usr/local/etc/karidns/zones/slave.example.net.zone";
     masters { 10.0.0.1 port 53; };
-    tsig-key "tsig-key-example";
+    // 転送を TSIG で署名する鍵。上の tsig-key-example の secret を実際の値に置き換えてから有効にしてください
+    // (プレースホルダのままの鍵を使うと起動エラーになります)
+    // tsig-key "tsig-key-example";
     // マスターからの転送を受ける TCP 接続にも適用されます (受信バッファは connect 前に設定)
     // zone-tcp-window 1M;
 };
