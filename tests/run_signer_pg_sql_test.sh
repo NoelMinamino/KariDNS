@@ -31,6 +31,10 @@ pq "INSERT INTO domains (name, type) VALUES ('a.test', 'NATIVE');
     INSERT INTO records (domain_id, name, type, content, ttl, disabled) SELECT id, 'a.test', 'SOA', 'ns1.a.test h.a.test 123456789012345678901 7200 3600 1209600 300', 300, true FROM domains WHERE name = 'a.test';
     INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, next_due) SELECT id, now() + interval '1 hour', 5, now() + interval '1 day' FROM domains WHERE name = 'a.test'" > /dev/null || { echo "  [FAIL] cannot fill the database"; exit 1; }
 
+# the server as psql reaches it: node's pg does not read psql's defaults (it would try TCP localhost:5432); the UNIX socket
+# directory and port of the server, as run_signer_pg_test.sh names them
+PGSOCK=$(pq "SHOW unix_socket_directories" | cut -d, -f1)
+PGPORT_=$(pq "SHOW port")
 cat > "$T/t.mjs" <<EOF
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -38,7 +42,7 @@ import { PgDb } from '$ROOT/signer/lib/db_pg.js';
 const pg = createRequire('$ROOT/signer/package.json')('pg');
 let pass = 0, fails = 0;
 const check = async (d, fn) => { try { await fn(); pass++; console.log('  [ OK ] ' + d); } catch (e) { fails++; console.log('  [FAIL] ' + d + ': ' + e.message.replace(/\s+/g, ' ').slice(0, 400)); } };
-const conn = { database: '$PGDB' };
+const conn = { host: '$PGSOCK', port: $PGPORT_, database: '$PGDB' };
 const db = new PgDb({ Client: pg.Client, conn, schema: undefined });
 const db2 = new PgDb({ Client: pg.Client, conn, schema: 'public' });
 await db.open();
