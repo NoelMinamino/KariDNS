@@ -1013,7 +1013,7 @@ int main(void) {
                 #define DRAIN_PAIR() do { uint8_t db_[65536]; while (recv(sk[1], db_, sizeof(db_), MSG_DONTWAIT) > 0) {} } while (0)
                 const bool adm0 = g_reply_admit;
                 const int nr0 = g_num_frontend_routers;
-                const uint64_t stale0 = ipcd_total(IPCD_WADMIT_STALE);
+                const uint64_t stale0 = ipcd_total(IPCD_WADMIT_STALE), wst0 = ipcw_get(0, IPCW_ADMIT_STALE), wst1 = ipcw_get(1, IPCW_ADMIT_STALE);
                 const uint32_t T = admit_now_ms();
                 #define AT(ms) atomic_store(&g_test_now_ms, T + (ms))
                 g_reply_admit = true;
@@ -1128,6 +1128,7 @@ int main(void) {
                 AT(3750);
                 w.worker_idx = 0;
                 CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 0 && ipcd_total(IPCD_WADMIT_STALE) == stale0 + 3);
+                CHECK(ipcw_get(0, IPCW_ADMIT_STALE) == wst0 + 3 && ipcw_get(1, IPCW_ADMIT_STALE) == wst1);   /* (the thief 0 read it: ipcworker.0.admit_dropped_stale) */
                 CHECK(!read_answer_ms(sk[1], 0).got);
                 reply_seen_publish(f1, 1, st8);                               /* (the stamp taken, not the clock) */
                 w.worker_idx = 1;

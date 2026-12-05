@@ -2117,6 +2117,18 @@ uint64_t ipcd_routed(int slot);
 void ipcd_wrecv_add(int worker, uint64_t n);   /* udp-receive backend: the queries worker `worker` read from its own UDP sockets (one writer per slot) */
 uint64_t ipcd_wrecv(int worker);
 uint64_t ipcd_total(ipcd_t c);
+/* 0.7: the reply-admission counters of each worker (ipcworker.<w>.<name>), counted beside the totals above (ipcd_add()): the worker whose thread
+ * paused / dropped; async: the worker whose queue the async reply would use (async_io_task_t.rw; -1, a TCP query: not counted per worker) */
+typedef enum {
+  IPCW_ADMIT_PAUSED,      /* ipcworker.<w>.admit_paused: IPCD_WADMIT_PAUSED */
+  IPCW_ADMIT_PAUSED_MS,   /* ipcworker.<w>.admit_paused_ms: IPCD_WADMIT_PAUSED_MS */
+  IPCW_ADMIT_STALE,       /* ipcworker.<w>.admit_dropped_stale: IPCD_WADMIT_STALE (a thief's read of a paused socket counts for the thief) */
+  IPCW_ASYNC_DROPPED,     /* ipcworker.<w>.async_dropped: IPCD_WASYNC_LATE + IPCD_WASYNC_BEHIND */
+  IPCW_REPLY_FULL,        /* ipcworker.<w>.reply_dropped_full: IPCD_WREP_FULL (an async thread's reply: the worker of its task) */
+  IPCW_COUNT
+} ipcw_t;
+void ipcw_add(int worker, ipcw_t c, uint64_t n);
+uint64_t ipcw_get(int worker, ipcw_t c);
 size_t ipcd_format(char *buf, size_t cap);
 bool ipcd_is_loss(ipcd_t c);   /* a counter that ipc.dropped.total adds up */
 enum { SOCKBUF_IPC = 0, SOCKBUF_UDP = 1 };   /* sockbuf_note(): the queues between the routers and the workers, the UDP sockets of the routers */
@@ -2144,7 +2156,7 @@ void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);
 void async_svc_note(uint32_t ms);
 extern _Atomic uint32_t g_async_svc_ms;
-void async_drop_note(int why);
+void async_drop_note(int why, int worker);
 void *async_io_worker_func(void *arg);
 config_reload_result_t reload_all_zones(void);
 config_reload_result_t perform_config_reload(void);
@@ -2187,6 +2199,7 @@ uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint64_t seqv, uint32_t now
 bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);
 void reply_seen_publish(int f, int w, uint32_t sent_ms);
 extern _Thread_local bool t_reply_seq_on;
+extern _Thread_local int t_ipcw_worker;
 reply_age_t *reply_age_of(int fd);
 bool reply_seq_later(uint32_t cur, uint32_t s);
 void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms);
