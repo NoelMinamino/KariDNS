@@ -365,6 +365,26 @@ aexp "--create --zone-file" 0 --create --type MASTER --principal 5 --zone-file "
 same "...the zone, its serial and its version 1 (kind create)" "$(q "SELECT type FROM domains WHERE name = 'made.test'")$(serial made.test)|$(q "SELECT kind FROM karidns_zone_versions v JOIN domains d ON d.id = v.domain_id WHERE d.name = 'made.test'")" "MASTER4|create"
 aexp "--create --zone-file of a zone that is there" 1 --create --zone-file "$T/made.zone" made.test
 
+echo "-- --max-records: the records of the input counted before it is parsed (0.7, the WebAdmin's max-input-records)"
+run "--max-records x" 2 apply --no-config --sqlite3 "$DB" --max-records x --zone-file "$T/made.zone" made.test
+run "--max-records 0" 2 apply --no-config --sqlite3 "$DB" --max-records 0 --zone-file "$T/made.zone" made.test
+run "--max-records on import" 2 import --no-config --sqlite3 "$DB" --max-records 5 example.test "$T/made.zone"
+# five records: the SOA over two lines (a parenthesis in a comment does not count), NS, A, a TXT whose string holds ';' and '(', a record without an owner
+printf '$ORIGIN example.test.\n$TTL 60\n@ IN SOA ns1 hostmaster ( 20 7200\n  3600 1209600 300 ) ; a comment ( with a parenthesis\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN TXT "a ; b ( c"\n  IN A 192.0.2.5\n' > "$T/mr.zone"
+aexp "a zone text of 5 records within --max-records 5" 0 --dry-run --max-records 5 --zone-file "$T/mr.zone" example.test
+aexp "...over --max-records 4" 1 --dry-run --json --max-records 4 --zone-file "$T/mr.zone" example.test
+outhas "...zone.limits" "zone.limits"
+outhas "...names the count" "5 records, more than --max-records 4"
+for g in '$GENERATE 1-3 h$ A 192.0.2.1' '($GENERATE 1-3 h$ A 192.0.2.1)' '"$GENERATE" 1-3 h$ A 192.0.2.1' '$generate 1-3 h$ A 192.0.2.1' '\$GENERATE 1-3 h$ A 192.0.2.1'; do
+    { printf '$ORIGIN example.test.\n$TTL 60\n'; printf '%s\n' "$g"; } > "$T/mr-gen.zone"
+    aexp "$g with --max-records is refused" 1 --dry-run --json --max-records 100000 --zone-file "$T/mr-gen.zone" example.test
+    outhas "...says why" 'GENERATE is not taken with --max-records'
+done
+printf 'rr a.example.test. 60 A 192.0.2.1\nrr b.example.test. 60 A 192.0.2.2\nrr c.example.test. 60 A 192.0.2.3\n' > "$CH"
+aexp "a change file of 3 rr lines within --max-records 3" 0 --dry-run --max-records 3 --changes "$CH" example.test
+aexp "...over --max-records 2" 1 --dry-run --json --max-records 2 --changes "$CH" example.test
+outhas "...zone.limits" "zone.limits"
+
 echo "-- the retention of the versions"
 q "DROP TRIGGER karidns_zone_versions_prune; CREATE TRIGGER karidns_zone_versions_prune AFTER INSERT ON karidns_zone_versions BEGIN DELETE FROM karidns_zone_version_rrsets WHERE version_id IN (SELECT id FROM karidns_zone_versions WHERE domain_id = NEW.domain_id AND version <= NEW.version - 3); DELETE FROM karidns_zone_versions WHERE domain_id = NEW.domain_id AND version <= NEW.version - 3; END" >/dev/null
 vex=$(q "SELECT count(*) FROM karidns_zone_versions v JOIN domains d ON d.id = v.domain_id WHERE d.name = 'example.test'")

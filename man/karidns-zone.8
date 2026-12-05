@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-11-22" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -753,6 +753,16 @@ change set 1 to 64 of letters, digits, \fB.\fR, \fB_\fR, \fB:\fR and \fB\-\fR.
 The kind of the version row (\fBcreate\fR is chosen by \fB\-\-create\fR), the
 version a rollback restores (needed with \fBrollback\fR, an error otherwise),
 and the comment (at most 1024 octets).
+.TP 8
+\fB\-\-max\-records N\fR (apply)
+Refuse (exit status 1, \fBzone.limits\fR) a change file of more than N \fBrr\fR
+lines, or a zone file of more than N records, before it is parsed into a zone; a
+zone file with \fB$GENERATE\fR is refused too (its records cannot be counted
+before they are made). The records of a zone file are counted on its logical
+lines (RFC 1035 section 5.1: parentheses, comments, quoted strings): each one
+whose first field does not start with \fB$\fR is a record. The WebAdmin passes
+its \fBmax\-input\-records\fR (0.7): a dry run costs some kilobytes of memory a
+record.
 .TP 8
 \fB\-\-types\-list\fR
 Print the record types a change file may name and exit.

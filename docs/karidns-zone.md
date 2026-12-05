@@ -294,6 +294,9 @@ A line that is neither `a` nor `u`, a TAB and a name of 1 to 1024 octets, or mor
 `--version-kind edit|template|import|rollback`, `--rollback-of N`, `--comment TEXT` (apply)
 : The kind of the version row (`create` is chosen by `--create`), the version a rollback restores (needed with `rollback`, an error otherwise), and the comment (at most 1024 octets).
 
+`--max-records N` (apply)
+: Refuse (exit status 1, `zone.limits`) a change file of more than N `rr` lines, or a zone file of more than N records, before it is parsed into a zone; a zone file with `$GENERATE` is refused too (its records cannot be counted before they are made). The records of a zone file are counted on its logical lines (RFC 1035 section 5.1: parentheses, comments, quoted strings): each one whose first field does not start with `$` is a record. The WebAdmin passes its `max-input-records` (0.7): a dry run costs some kilobytes of memory a record.
+
 `--types-list`
 : Print the record types a change file may name and exit.
 
