@@ -147,11 +147,11 @@ fi
 
 cleanup
 
-# 4. +showbadcookie on a zone transfer: the discarded BADCOOKIE answer must not be printed as a transfer
-# ("; Transfer failed." and a failed transfer state truncated the retried AXFR).
-# Scripted TCP server: connection 1 answers BADCOOKIE with a server cookie, connection 2 a 3-message AXFR.
+# 4. A zone transfer over TCP is not retried on BADCOOKIE: dig (bin/dig/dighost.c recv_done()) retries only when the lookup is not in TCP mode, so the
+# answer is a failed transfer.  Scripted TCP server: the first connection answers BADCOOKIE with a server cookie, the second a 3-message AXFR.
+#
 if [ "$DAG" = "dig" ]; then
-    run_skip "+showbadcookie on AXFR retries and prints the whole transfer"
+    run_skip "a zone transfer over TCP is not retried on BADCOOKIE"
 else
     MOCK_DIR="/tmp/dag_badcookie_axfr_$$"
     mkdir -p "$MOCK_DIR"
@@ -206,17 +206,14 @@ PL_EOF
     perl "$MOCK_DIR/mock_badcookie_axfr.pl" "$PORT_BC" &
     MOCK_BC_PID=$!
     kari_wait_tcp_port "$PORT_BC" || true
-    run_check "+showbadcookie on AXFR retries and prints the whole transfer" \
-        "$DAG @127.0.0.1 -p $PORT_BC example.com AXFR +cookie=0102030405060708 +showbadcookie +nohexdump +timeout=3" \
-        "three\.example\.com"
-    echo -n "Test: +showbadcookie on AXFR does not print Transfer failed ... "
+    echo -n "Test: a zone transfer over TCP is not retried on BADCOOKIE (dig retries only when not in TCP mode) ... "
     OUT=$("$DAG" @127.0.0.1 -p "$PORT_BC" example.com AXFR +cookie=0102030405060708 +showbadcookie +nohexdump +timeout=3 2>&1 || true)
-    if echo "$OUT" | grep -q "Transfer failed"; then
+    if echo "$OUT" | grep -q "Transfer failed" && ! echo "$OUT" | grep -q "BADCOOKIE, retrying" && ! echo "$OUT" | grep -q "three\.example\.com"; then
+        echo "OK"
+    else
         echo "FAILED"
         echo "$OUT" | sed 's/^/    /'
         FAILED=$((FAILED + 1))
-    else
-        echo "OK"
     fi
     kill -9 "$MOCK_BC_PID" 2>/dev/null || true
     rm -rf "$MOCK_DIR"

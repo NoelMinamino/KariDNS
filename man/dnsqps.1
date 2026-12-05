@@ -708,8 +708,10 @@ status and interval lines then go to standard error):
 Exit status: 0 when the run was done and at least one answer came, 1 when
 queries were sent and none was answered, 2 for a usage or setup error (a
 controller: also an agent that failed before GO), 3 an agent lost during the
-run. Interrupt (Ctrl-C) stops the sending and waits for the outstanding queries
-(at most the timeout).
+run, or a controller interrupted after GO (it sends ABORT to the agents and
+prints no merged report; before GO an interrupt is 2). Interrupt (Ctrl-C) of a
+run on one host stops the sending, waits for the outstanding queries (at most
+the timeout) and reports, exit status 0.
 .SH THE RC FILE
 \fB~/.dnsqpsrc\fR (\fB%USERPROFILE%\fR on Windows) holds default options, the
 same words as the command line, one or more per line; \fB#\fR starts a comment,

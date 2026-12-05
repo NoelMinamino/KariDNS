@@ -175,6 +175,17 @@ t1=$(date +%s)
 [ "$rc" -eq 2 ] && grep -q 'not ready in time' "$W/r7.err" || fail "an agent that is not ready: exit $rc: $(cat "$W/r7.err")"
 [ $((t1 - t0)) -le 10 ] || fail "the controller waited $((t1 - t0)) s for an agent that is not ready (--agent-timeout 2)"
 echo "ok: an agent that is not ready in time: exit $rc after $((t1 - t0)) s"
+# interrupted while an agent has not answered yet (this one never says HELLO): no GO, no waiting for --agent-timeout, exit 2
+# shellcheck disable=SC2086
+"$DQ" -r --agents "127.0.0.1:$A4" $CTL -N 1000 --agent-timeout 30 > "$W/r7b.out" 2> "$W/r7b.err" &
+CTLPID=$!
+PIDS="$PIDS $CTLPID"
+sleep 1
+kill -TERM "$CTLPID" 2>/dev/null
+wait_exit "$CTLPID" 8 || { kill -9 "$CTLPID" 2>/dev/null; fail "the controller waited for an agent that is not ready after SIGTERM"; }
+wait "$CTLPID"; rc=$?
+[ "$rc" -eq 2 ] && grep -q "aborted: interrupted" "$W/r7b.err" || fail "interrupted before GO: exit $rc: $(cat "$W/r7b.err")"
+echo "ok: an interrupt before GO ends the controller at once: exit $rc"
 # an agent that is not there at all
 # shellcheck disable=SC2086
 "$DQ" -r --agents "127.0.0.1:$A3" $CTL -N 1000 --agent-timeout 2 > "$W/r8.out" 2> "$W/r8.err"; rc=$?

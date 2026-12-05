@@ -829,9 +829,16 @@ static void test_database_block(void) {
                   "acl x { !{ 10.0.0.0/8; any; }; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };");
     expect_reject("ecs-trusted-resolvers: an acl with a negated key",
                   CEIL_KEY "acl x { !key \"untrusted\"; any; }; options { ecs-trusted-resolvers { x; }; };");
-    {   /* what stays: !{ !X; } is X, a negated list of addresses, and an acl of plain entries */
+    /* a negative match inside a nested list is no match (lib/dns/acl.c; dns_tsig_acl.c aml_match_depth()), so "!{ !X; }" is not X */
+    expect_reject("acl-ceiling: !{ !X; } is not X", DBP "acl-ceiling { !{ !10.0.0.0/8; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: !{ ! X; } with a separate bang", DBP "acl-ceiling { !{ ! 10.0.0.0/8; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: an acl with !{ !X; }", "acl x { !{ !10.0.0.0/8; }; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };");
+    expect_reject("acl-ceiling: a negated reference to an acl with a negation",
+                  "acl y { !10.0.0.0/8; 192.0.2.0/24; }; acl x { !y; };" DBP "acl-ceiling { x; }; }; };");
+    {   /* what stays: a negated list of addresses, a negated reference to an acl of plain entries, and an acl of plain entries */
         server_config_t okc;
-        if (parse_ok(DBP "acl-ceiling { !{ !10.0.0.0/8; }; 192.0.2.0/24; }; }; };", &okc)) free_server_config_fields(&okc);
+        if (parse_ok("acl y { 10.0.0.0/8; }; acl x { !y; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
+        if (parse_ok(DBP "acl-ceiling { !{ 10.0.0.0/8; }; 192.0.2.0/24; }; }; };", &okc)) free_server_config_fields(&okc);
         if (parse_ok("acl x { 192.0.2.0/24; !10.0.0.0/8; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
     }
     expect_reject("block twice", DBP "}; database { driver sqlite3; database-file \"/x\"; }; };");
@@ -3008,6 +3015,8 @@ static void test_db_also_notify_cap_and_exempt_clients(void) {
     }
     expect_reject("exempt-clients: a prefix length over 32", "options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/33; }; }; };");
     expect_reject("exempt-clients: a word that is no address", "options { rate-limit { responses-per-second 5; exempt-clients { exmaple; }; }; };");
+    expect_reject("exempt-clients: a named acl", "acl a { 10.0.0.0/8; }; options { rate-limit { responses-per-second 5; exempt-clients { a; }; }; };");
+    expect_reject("exempt-clients: a negation", "options { rate-limit { responses-per-second 5; exempt-clients { !10.0.0.0/8; }; }; };");
     server_config_t cfg;
     if (parse_ok("options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/24; 2001:db8::/32; 198.51.100.7; }; }; };", &cfg))
         free_server_config_fields(&cfg);

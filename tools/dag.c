@@ -2703,14 +2703,15 @@ static void dig_hexdump(const uint8_t *pkt, size_t len) {
 }
 
 /* 見出しより前に出す診断 (dig と同じ順)。メッセージを表示できないとき (Got bad packet) は true */
-bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps) {
+bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, bool xfr_continuation) {
     if (ps->fatal) {
         printf(";; Got bad packet: %s\n%zu bytes\n", ps->fatal, len);
         dig_hexdump(pkt, len);
         return true;
     }
     if (ps->malformed) printf(";; Warning: Message parser reports malformed message packet.\n");
-    if (len >= 12 && pkt[4] == 0 && pkt[5] == 0) printf(";; missing question section\n");
+    /* dig (recv_done()): of a zone transfer only the first message is checked; the others have no question section */
+    if (len >= 12 && pkt[4] == 0 && pkt[5] == 0 && !xfr_continuation) printf(";; missing question section\n");
     return false;
 }
 
@@ -2775,7 +2776,7 @@ static bool dag_check_answer(const uint8_t *q, size_t qlen, const uint8_t *r, si
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt) {
     dag_parse_t ps;
     dag_parse_message(pkt, pkt_len, &ps);
-    if (!dopt->parse_diag_done && print_parse_diagnostics(pkt, pkt_len, &ps)) return;
+    if (!dopt->parse_diag_done && print_parse_diagnostics(pkt, pkt_len, &ps, axfr_state && axfr_state->is_axfr && axfr_state->rr_count > 0)) return;
     if (ps.fatal) return;
     size_t extra_bytes = pkt_len - ps.end;
     uint16_t qid = (pkt[0] << 8) | pkt[1];
@@ -2811,9 +2812,6 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
             axfr_state->failed = true;
             axfr_state->axfr_complete = true;
             return;
-        }
-        if (axfr_state->is_ixfr && ancount == 1 && axfr_state->soa_seen_count == 1) {
-            axfr_state->axfr_complete = true;
         }
         return;
     }
@@ -3261,6 +3259,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         axfr_state_t axfr_state = {0};
         axfr_state.is_axfr = (qtype == 252 || qtype == 251);
         axfr_state.is_ixfr = (qtype == 251);
+        axfr_state.req_serial = qo->ixfr_serial;
 
 
         /* dig と同じく、コマンド行の見出しと (dag 独自の) クエリのダンプは最初に何かを表示する時点で出す:
@@ -3347,7 +3346,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             parse_edns_opt(resp, n, (resp[4] << 8) | resp[5], (resp[6] << 8) | resp[7], (resp[8] << 8) | resp[9],
                            (resp[10] << 8) | resp[11], &bc_edns);
             if (response_full_rcode(resp, (size_t)n) != 23 || !bc_edns.has_cookie || bc_edns.server_cookie_len == 0) break;
-            if (bc_round == 1 && use_tcp) break;
+            if (use_tcp) break;   /* dig (recv_done()) retries a BADCOOKIE only when the lookup is not in TCP mode: a zone transfer or a +tcp query is not retried */
             /* not for a zone transfer (as BADVERS below): printing the discarded answer as a transfer would end it with
              * "; Transfer failed." and mark the retried transfer as failed */
             if (dopt->show_badcookie_msg && !axfr_state.is_axfr) {
@@ -3527,7 +3526,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             if (!preamble_done && !dopt->yaml && !axfr_state.is_axfr) {
                 dag_parse_t ps0;
                 dag_parse_message(resp, (size_t)n, &ps0);
-                if (print_parse_diagnostics(resp, (size_t)n, &ps0)) {
+                if (print_parse_diagnostics(resp, (size_t)n, &ps0, false)) {
                     bad_packet = true;
                     break;
                 }
@@ -3570,6 +3569,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                     /* dig +yaml は転送の応答を RR だけで出す (OPT 疑似セクションと質問は出さない) */
                     display_opts_t xfr_dopt = *dopt;
                     xfr_dopt.show_comments = xfr_dopt.show_question = false;
+                    axfr_scan_message(&axfr_state, resp, (size_t)n);   /* the end of the transfer (the other output modes find it while printing) */
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, &xfr_dopt);
                 } else if (dopt->yaml) {
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, dopt);
@@ -3620,9 +3620,6 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                         printf("\n");
                         off = nxt+10+rdlen;
                     } else break;
-                }
-                if (axfr_state.is_ixfr && ancount == 1 && axfr_state.soa_seen_count == 1) {
-                    axfr_state.axfr_complete = true;
                 }
             }
 

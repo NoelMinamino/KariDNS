@@ -45,6 +45,8 @@ cleanup() {
     [ -n "$MOCK_PID" ] && kill -9 "$MOCK_PID" 2>/dev/null || true
     [ -n "$MOCK_PID2" ] && kill -9 "$MOCK_PID2" 2>/dev/null || true
     [ -n "$MOCK_PID3" ] && kill -9 "$MOCK_PID3" 2>/dev/null || true
+    [ -n "$MOCK_PID4" ] && kill -9 "$MOCK_PID4" 2>/dev/null || true
+    [ -n "$MOCK_PID5" ] && kill -9 "$MOCK_PID5" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -200,17 +202,18 @@ while (my $client = accept(my $conn, $srv)) {
             if (read($conn, $query, $qlen) == $qlen && length($query) >= 12) {
                 my $qid = substr($query, 0, 2);
                 my @msgs;
-                if ($mode eq "incr") {
-                    @msgs = (msg($qid, 1, soa(5), soa(4), arec("old", 1)),
-                             msg($qid, 0, soa(5), arec("new1", 2)),
-                             msg($qid, 0, arec("new2", 3), soa(5)));
-                } else {
-                    @msgs = (msg($qid, 1, soa(5), arec("full1", 1)),
-                             msg($qid, 0, arec("full2", 2), soa(5)));
+                # a mode ending in "1" sends one RR per message (the first has the question section)
+                my @groups = $mode =~ /^incr/ ? ([soa(5), soa(4), arec("old", 1)], [soa(5), arec("new1", 2)], [arec("new2", 3), soa(5)])
+                                              : ([soa(5), arec("full1", 1)], [arec("full2", 2), soa(5)]);
+                @groups = map { [$_] } map { @$_ } @groups if $mode =~ /1$/;
+                my $first = 1;
+                for my $g (@groups) {
+                    push @msgs, msg($qid, $first, @$g);
+                    $first = 0;
                 }
                 for my $m (@msgs) {
                     syswrite($conn, $m);
-                    select(undef, undef, undef, 0.2);
+                    select(undef, undef, undef, 0.05);
                 }
                 sleep 3;   # no EOF: dag must stop on the closing SOA
             }
@@ -268,8 +271,55 @@ else
     echo "  Output: $OUT_FULL"
     FAILED=$((FAILED + 1))
 fi
+
+# One RR per message (an answer that dig reads to its end, and the "up to date" decision is the serial, not the shape of the first message), and the
+# same answers with +yaml (the end of the transfer is found there as well).
+PORT_INCR1=$((PORT + 3))
+PORT_FULL1=$((PORT + 4))
+perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_INCR1" incr1 &
+MOCK_PID4=$!
+perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_FULL1" full1 &
+MOCK_PID5=$!
+kari_wait_tcp_port "$PORT_INCR1" || true
+kari_wait_tcp_port "$PORT_FULL1" || true
+# ixfr_case DESCRIPTION PORT SERIAL SOA_COUNT NEEDLE [dag options]
+ixfr_case() {
+    _d=$1; _p=$2; _s=$3; _n=$4; _w=$5; shift 5
+    echo -n "Test: $_d ... "
+    _t0=$(date +%s)
+    _o=$("$DAG" example.com "IXFR=$_s" @127.0.0.1 -p "$_p" +tcp +timeout=2 +nohexdump "$@" 2>&1 || true)
+    _el=$(( $(date +%s) - _t0 ))
+    _c=$(echo "$_o" | grep -c "[[:space:]]SOA[[:space:]]\|\"SOA\"\|type: SOA\| SOA " || true)
+    if [ "$_el" -lt 2 ] && echo "$_o" | grep -q "$_w" && [ "$_c" -ge "$_n" ] && ! echo "$_o" | grep -q "missing question section"; then   # (dig does not warn about the messages of a transfer after the first)
+        echo "OK"
+    else
+        echo "FAILED (${_el}s, $_c SOA lines, wanted $_n and '$_w')"
+        echo "$_o" | head -40
+        FAILED=$((FAILED + 1))
+    fi
+}
+echo "=== 4. One RR per message, +yaml, the serial of the request ==="
+ixfr_case "incremental IXFR, one RR per message" "$PORT_INCR1" 4 4 "new2\.example\.com"
+ixfr_case "AXFR-style IXFR, one RR per message" "$PORT_FULL1" 4 2 "full2\.example\.com"
+ixfr_case "incremental IXFR, +short" "$PORT_INCR" 4 0 "192.0.2.3" +short
+ixfr_case "incremental IXFR, +yaml" "$PORT_INCR" 4 1 "new2" +yaml
+ixfr_case "AXFR-style IXFR, +yaml" "$PORT_FULL" 4 1 "full2" +yaml
+ixfr_case "incremental IXFR, one RR per message, +yaml" "$PORT_INCR1" 4 1 "new2" +yaml
+# the request serial is at or past the zone's (RFC 1982): up to date, whatever follows the first SOA (here the rest of an answer that the
+# server went on to send; dig stops at the first SOA, as the zone is not newer)
+echo -n "Test: IXFR with a serial that is not older than the zone's ends at the first SOA ... "
+_o=$("$DAG" example.com "IXFR=5" @127.0.0.1 -p "$PORT_INCR1" +tcp +timeout=2 +nohexdump 2>&1 || true)
+if echo "$_o" | grep -q "new2\.example\.com"; then
+    echo "FAILED"
+    echo "$_o" | head -20
+    FAILED=$((FAILED + 1))
+else
+    echo "OK"
+fi
 [ -n "$MOCK_PID2" ] && kill -9 "$MOCK_PID2" 2>/dev/null || true
 [ -n "$MOCK_PID3" ] && kill -9 "$MOCK_PID3" 2>/dev/null || true
+[ -n "$MOCK_PID4" ] && kill -9 "$MOCK_PID4" 2>/dev/null || true
+[ -n "$MOCK_PID5" ] && kill -9 "$MOCK_PID5" 2>/dev/null || true
 
 echo "========================================================="
 if [ "$FAILED" -eq 0 ]; then

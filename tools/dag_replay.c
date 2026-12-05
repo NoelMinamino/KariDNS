@@ -1045,10 +1045,14 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
         if (!http_buf) goto done;
         size_t http_len = 0;
         const size_t http_cap = 65535 + 4096;
+        bool clean_eof = false;
         for (;;) {
             if (http_len >= http_cap) break;
             int r = SSL_read(ssl, http_buf + http_len, (int)(http_cap - http_len));
-            if (r <= 0) break;
+            if (r <= 0) {
+                clean_eof = SSL_get_error(ssl, r) == SSL_ERROR_ZERO_RETURN;   /* a timeout or an error is a failure */
+                break;
+            }
             http_len += (size_t)r;
             ssize_t dl = decode_http_response_body_partial(http_buf, http_len, resp, resp_cap);
             if (dl >= 0) {
@@ -1056,8 +1060,8 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
                 break;
             }
         }
-        if (result < 0 && http_len > 0) {
-            /* closed (or full) without Content-Length or chunked framing: the body ends at the close */
+        if (result < 0 && http_len > 0 && clean_eof) {
+            /* closed cleanly without Content-Length or chunked framing: the body ends at the close (RFC 9112 section 6.3, item 8) */
             ssize_t dl = decode_http_response_body(http_buf, http_len, resp, resp_cap);
             if (dl >= 0) result = dl;
         }

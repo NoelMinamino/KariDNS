@@ -898,6 +898,8 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
   for (int i = 0; i < src_count; i++) {
     const char *e = src[i];
     if (!e) continue;
+    if (flat_only && negate && e[0] == '!')   /* a negative match in a nested list is no match (lib/dns/acl.c): "!x" with "!y" in x is not "y" */
+      return acl_reject(ctx, where, e, "is negated inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
     bool neg = negate != (e[0] == '!');
     const char *t = (e[0] == '!') ? e + 1 : e;
     if (t[0] == ACL_KEY_MARK) {
@@ -1821,16 +1823,10 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             }
             if (tok.type != TOKEN_STRING) { free_token(&tok); return -1; }
             if (in_negated_block) {
-                if (strcmp(tok.value, "any") != 0) {
-                    char *val = tok.value;
-                    tok.value = NULL;
-                    free_token(&tok);
-                    if (append_str(ctx, list, count, val) != 0) return -1;
-                } else {   /* "!{ !any; }" is not "any" in a flat list either (see the check below) */
-                    free_token(&tok);
-                    conf_error(ctx, "database acl-ceiling", "an any inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
-                    return -1;
-                }
+                /* a negative match inside a nested list is no match (lib/dns/acl.c), so "!{ !X; }" is not X: not supported */
+                free_token(&tok);
+                conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
+                return -1;
             } else {
                 char buf[256];
                 snprintf(buf, sizeof(buf), "!%s", tok.value);
@@ -1846,23 +1842,17 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             char *val = tok.value;
             tok.value = NULL;
             free_token(&tok);
-            bool double_negated = false;
-            if (in_negated_block && val[0] == '!') {
-                char *unbanged = strdup(val + 1);
+            if (in_negated_block && val[0] == '!') {   /* see above */
                 free(val);
-                if (!unbanged) {
-                    if (ctx) ctx->error_occurred = true;
-                    return -1;
-                }
-                val = unbanged;
-                double_negated = true; // !{ !X; } => X
+                conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
+                return -1;
             }
             if (in_negated_block && strcmp(val, "any") == 0) {
                 /* dropping it would let the entries after the list match what the list kept out (and "!{ any; }" matches nobody) */
                 free(val);
                 conf_error(ctx, "database acl-ceiling", "an any inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
                 return -1;
-            } else if (in_negated_block && !double_negated) {
+            } else if (in_negated_block) {
                 size_t buflen = strlen(val) + 2;
                 char *negated = malloc(buflen);
                 if (!negated) {
@@ -2635,6 +2625,7 @@ static int aml_flatten(token_ctx_t *ctx, const aml_t *l, bool negate, acl_key_mo
   if (depth > AML_PARSE_DEPTH_MAX) return -1;
   for (int i = 0; i < l->count; i++) {
     const aml_elem_t *e = &l->elems[i];
+    if (negate && e->neg) *inexact = true;   /* a negative match inside a negated list is no match, not a match of the element: the flat list is not the list */
     bool neg = negate != e->neg;
     if (e->kind == AML_E_LIST) {
       if (aml_flatten(ctx, e->u.list, neg, km, list, count, keys_out, keys_count, inexact, depth + 1) != 0) return -1;
@@ -3338,7 +3329,7 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     if (rrl->exempt_clients_parsed) {
       for (int i = 0; i < rrl->exempt_clients_count; i++) {
         if (!cidr_entry_parse(&rrl->exempt_clients_parsed[i], rrl->exempt_clients[i].ip)) {   /* an entry that does not parse never matches: say so */
-          conf_error(ctx, "rate-limit exempt-clients", "'%.64s' is not an IP address or a CIDR prefix", rrl->exempt_clients[i].ip);
+          conf_error(ctx, "rate-limit exempt-clients", "'%.64s' is not an IP address or a CIDR prefix (only addresses and prefixes can be listed here: no named ACLs, no negation, no nested lists)", rrl->exempt_clients[i].ip);
           return -1;
         }
       }

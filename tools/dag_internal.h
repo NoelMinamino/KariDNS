@@ -166,7 +166,7 @@ typedef struct {
     size_t opt_off;     /* offset of the OPT pseudo-RR, SIZE_MAX if none */
 } dag_parse_t;
 void dag_parse_message(const uint8_t *pkt, size_t len, dag_parse_t *out);
-bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps);
+bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, bool xfr_continuation);
 #define printf(...) do { if (!g_dag_suppress_stdout) { fprintf(stdout, __VA_ARGS__); } } while(0)
 
 extern zone_arena_t g_dag_arena;

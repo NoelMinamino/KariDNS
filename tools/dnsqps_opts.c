@@ -490,40 +490,39 @@ static char *rc_read(char *path, size_t pathlen, size_t *n, char *err, size_t er
     return buf;
 }
 
+static char *g_rc_copy;                  /* the text of the rc file the words point into */
+static char *g_rc_toks[RC_MAX_TOKENS];
+static int g_rc_n;
+
 int dq_load_rc(dq_cfg_t *c, char *err, size_t errlen) {
     char path[600];
     size_t n = 0;
     bool failed;
     char *buf = rc_read(path, sizeof path, &n, err, errlen, &failed);
     if (!buf) return failed ? -1 : 0;
+    /* the file is read and cut into words once; the words are kept for dq_rc_words() */
+    free(g_rc_copy);
+    g_rc_copy = NULL;
+    g_rc_n = 0;
     char e2[200];
-    int rc = dq_parse_rc_buf(c, buf, n, e2, sizeof e2);
+    int rc = rc_tokenize(buf, n, &g_rc_copy, g_rc_toks, &g_rc_n, e2, sizeof e2);
     free(buf);
-    if (rc < 0) snprintf(err, errlen, "%s: %s (-r ignores this file)", path, e2);
+    if (rc == 0) {
+        rc = dq_parse_args(c, g_rc_n, g_rc_toks, e2, sizeof e2);
+        c->help = c->version = false;   /* a default file must not turn into a help run */
+    }
+    if (rc < 0) {
+        free(g_rc_copy);
+        g_rc_copy = NULL;
+        g_rc_n = 0;
+        snprintf(err, errlen, "%s: %s (-r ignores this file)", path, e2);
+    }
     return rc;
 }
 
-int dq_rc_words(char **storage, char ***words, int *nw, char *err, size_t errlen) {
-    char path[600];
-    size_t n = 0;
-    bool failed;
-    *storage = NULL;
-    *words = NULL;
-    *nw = 0;
-    char *buf = rc_read(path, sizeof path, &n, err, errlen, &failed);
-    if (!buf) return failed ? -1 : 0;
-    char **toks = malloc(RC_MAX_TOKENS * sizeof *toks);
-    if (!toks) { free(buf); snprintf(err, errlen, "out of memory"); return -1; }
-    char e2[200];
-    int rc = rc_tokenize(buf, n, storage, toks, nw, e2, sizeof e2);
-    free(buf);
-    if (rc < 0) {
-        free(toks);
-        snprintf(err, errlen, "%s: %s (-r ignores this file)", path, e2);
-        return -1;
-    }
-    *words = toks;
-    return 0;
+const char *const *dq_rc_words(int *nw) {
+    *nw = g_rc_n;
+    return (const char *const *)g_rc_toks;
 }
 
 int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {

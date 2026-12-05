@@ -356,20 +356,23 @@ static void test_opts(void) {
         snprintf(path, sizeof path, "%s/.dnsqpsrc", dir);
         char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
         setenv("HOME", dir, 1);
-        char *store = NULL, **w = NULL;
+        dq_cfg_t rcc;
+        dq_cfg_default(&rcc);
         int nw = -1;
-        CHECK(dq_rc_words(&store, &w, &nw, err, sizeof err) == 0 && nw == 0 && w == NULL);   /* no file: no words */
+        CHECK(dq_load_rc(&rcc, err, sizeof err) == 0);
+        const char *const *w = dq_rc_words(&nw);
+        CHECK(nw == 0);   /* no file: no words */
         FILE *rf = fopen(path, "w");
         CHECK(rf != NULL);
         fputs("# defaults\n-d 'a b.txt' -T 2\n", rf);
         fclose(rf);
-        CHECK(dq_rc_words(&store, &w, &nw, err, sizeof err) == 0 && nw == 4 && !strcmp(w[0], "-d") && !strcmp(w[1], "a b.txt") && !strcmp(w[2], "-T") && !strcmp(w[3], "2"));
-        free(w);
-        free(store);
+        CHECK(dq_load_rc(&rcc, err, sizeof err) == 0);
+        w = dq_rc_words(&nw);
+        CHECK(rcc.threads == 2 && nw == 4 && !strcmp(w[0], "-d") && !strcmp(w[1], "a b.txt") && !strcmp(w[2], "-T") && !strcmp(w[3], "2"));
         rf = fopen(path, "w");
         fputs("'unterminated\n", rf);
         fclose(rf);
-        CHECK(dq_rc_words(&store, &w, &nw, err, sizeof err) == -1 && strstr(err, ".dnsqpsrc") != NULL);
+        CHECK(dq_load_rc(&rcc, err, sizeof err) == -1 && dq_rc_words(&nw) != NULL && nw == 0 && strstr(err, ".dnsqpsrc") != NULL);
         unlink(path);
         rmdir(dir);
         if (old_home) { setenv("HOME", old_home, 1); free(old_home); } else unsetenv("HOME");

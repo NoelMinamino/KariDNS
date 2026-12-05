@@ -1058,11 +1058,16 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
     size_t http_len = 0;
     http_buf[0] = '\0';
     bool framing_complete = false;
+    bool clean_eof = false;
     while (http_len + 1 < sizeof(http_buf)) {
         int r = 0;
         if (ssl) r = SSL_read(ssl, http_buf + http_len, (int)(sizeof(http_buf) - http_len - 1));
         else r = (int)recv(sock, http_buf + http_len, sizeof(http_buf) - http_len - 1, 0);
-        if (r <= 0) break;
+        if (r <= 0) {
+            /* only a clean close ends a body that has no Content-Length and is not chunked (RFC 9112 section 6.3, item 8): a timeout or an error is a failure */
+            clean_eof = r == 0 || (ssl && SSL_get_error(ssl, r) == SSL_ERROR_ZERO_RETURN);
+            break;
+        }
         http_len += r;
         http_buf[http_len] = '\0';
 
@@ -1097,7 +1102,8 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     if (ret_len < 0) {
-        ret_len = decode_http_response_body(http_buf, http_len, resp, resp_cap);
+        ret_len = clean_eof ? decode_http_response_body(http_buf, http_len, resp, resp_cap)
+                            : decode_http_response_body_partial(http_buf, http_len, resp, resp_cap);
         if (ret_len < 0) goto cleanup;
     }
 

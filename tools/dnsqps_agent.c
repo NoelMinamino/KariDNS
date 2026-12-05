@@ -784,6 +784,7 @@ typedef struct {
     unsigned n;
     double ready_s;
     char fail[260];
+    atomic_bool *stop;      /* the controller's stop flag (SIGINT, SIGTERM) */
     bool went;
 } ctl_ctx_t;
 
@@ -842,6 +843,10 @@ static int ctl_ready(void *p) {
     uint64_t end = dq_now_ns() + (uint64_t)(x->ready_s * 1e9);
     for (;;) {
         ctl_poll(x, 50);
+        if (atomic_load(x->stop)) {   /* interrupted before GO: nothing is started */
+            if (!x->fail[0]) snprintf(x->fail, sizeof x->fail, "interrupted");
+            return -1;
+        }
         unsigned nready = 0;
         for (unsigned i = 0; i < x->n; i++) {
             if (x->ag[i].failed) return -1;
@@ -884,6 +889,7 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
     memset(&x, 0, sizeof x);
     x.ag = ag;
     x.ready_s = c->agent_timeout;
+    x.stop = stop;
     strcpy(list, c->agents);
     for (char *s = list; s && x.n < DQ_MAXAGENTS; ) {
         char *comma = strchr(s, ',');
@@ -909,7 +915,8 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
         dq_msg_t m;
         int g = 0;
         uint64_t end = dq_now_ns() + (uint64_t)(c->agent_timeout * 1e9);
-        while (g == 0 && dq_now_ns() < end) g = dq_conn_recv(&a->conn, 100, &m, err, sizeof err);
+        while (g == 0 && dq_now_ns() < end && !atomic_load(stop)) g = dq_conn_recv(&a->conn, 100, &m, err, sizeof err);
+        if (g == 0 && atomic_load(stop)) { fprintf(stderr, "dnsqps: aborted: interrupted\n"); goto done; }   /* an interrupt before GO: nothing was started */
         uint64_t ver = 0;
         const char *nonce;
         if (g != 1 || strcmp(m.verb, "HELLO") || !dq_msg_u64(&m, "v", &ver) || ver != 2 || !is_nonce(nonce = dq_msg_get(&m, "nonce"))) {

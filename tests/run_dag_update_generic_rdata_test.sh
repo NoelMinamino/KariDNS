@@ -92,6 +92,17 @@ OUT=$(run +nohexdump --update-add "a.example 300 IN TYPE65534 \\# 65473 $HEX" --
 check "update-del that does not fit after a huge update-add is dropped with a warning" "$OUT" "packet buffer full, dropping remaining update ops"
 absent "update-del that does not fit: no sanitizer report" "$OUT" "AddressSanitizer"
 
+# the same for the prerequisites: a name that was written but whose 10 octets do not fit must not stay in the packet (the message was longer by
+# the name, with a name and no record)
+HEX=$(awk 'BEGIN { for (i = 0; i < 65460; i++) printf "00" }')
+OUT1=$(run --prereq-yxrrset "a.example.test TYPE65534 \\# 65460 $HEX")
+OUT2=$(run --prereq-yxrrset "a.example.test TYPE65534 \\# 65460 $HEX" --prereq-yxdomain "zz.other.test")
+check "a prerequisite that does not fit is dropped with a warning" "$OUT2" "packet buffer full, dropping remaining prereqs"
+LEN1=$(printf '%s\n' "$OUT1" | grep -m1 -o '[0-9][0-9]* bytes')
+LEN2=$(printf '%s\n' "$OUT2" | grep -m1 -o '[0-9][0-9]* bytes')
+if [ -n "$LEN1" ] && [ "$LEN1" = "$LEN2" ]; then echo "  [ OK ] ...and its name is not left in the message ($LEN1)"
+else FAILS=$((FAILS + 1)); echo "  [FAIL] the message is '$LEN2' long with the dropped prerequisite, '$LEN1' without"; fi
+
 if [ "$FAILS" -eq 0 ]; then echo "PASS: run_dag_update_generic_rdata_test"; exit 0; fi
 echo "FAIL: $FAILS check(s)"
 exit 1

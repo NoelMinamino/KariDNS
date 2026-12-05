@@ -125,9 +125,9 @@ int dq_parse_args(dq_cfg_t *c, int argc, char **argv, char *err, size_t errlen);
 /* the text of an rc file (~/.dnsqpsrc): the same options, one or more per line, '#' starts a comment */
 int dq_parse_rc_buf(dq_cfg_t *c, const char *buf, size_t len, char *err, size_t errlen);
 int dq_load_rc(dq_cfg_t *c, char *err, size_t errlen);
-/* the words of ~/.dnsqpsrc, or none (*nw = 0): the controller sends them to its agents ahead of the command line (an agent reads no rc file).
- * *words and *storage are malloc'd; free both. */
-int dq_rc_words(char **storage, char ***words, int *nw, char *err, size_t errlen);
+/* the words of the ~/.dnsqpsrc that dq_load_rc() read (none: *nw = 0): the controller sends them to its agents ahead of the command line (an
+ * agent reads no rc file).  Owned by the module. */
+const char *const *dq_rc_words(int *nw);
 /* the checks that need the whole command line */
 int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen);
 /* "A:70,AAAA:20": types and weights; returns the number of types or -1 */
