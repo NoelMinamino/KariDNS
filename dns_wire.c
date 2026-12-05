@@ -4546,12 +4546,21 @@ void dns_init_response_header(uint8_t *res, const uint8_t *req, uint8_t rcode, b
 int dns_build_error_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                              uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
                              edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
+    return dns_build_error_response_qs(NULL, req, req_len, res, max_res_len, rcode, ext_rcode, qd_keep, edns, is_tcp, cfg);
+}
+
+int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
+                                uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
+                                edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
     if (req_len < DNS_HEADER_SIZE || max_res_len < DNS_HEADER_SIZE) return 0;
     /* a FORMERR for a request whose question section is bad has no OPT (and so no EDE), as BIND's: its parse stops before the OPT (dns_question_section_ok()) */
-    if (rcode == 1 && ext_rcode == 0 && !dns_question_section_ok(req, req_len)) edns = NULL;
+    if (rcode == 1 && ext_rcode == 0 && !(qs ? qs->ok : dns_question_section_ok(req, req_len))) edns = NULL;
     dns_init_response_header(res, req, rcode, false);
     size_t q_end = DNS_HEADER_SIZE;
-    for (uint16_t i = 0; i < qd_keep; i++) {
+    /* the questions to echo were walked already (qs: n_read questions end at read_end): no walk again */
+    const bool known = qs && qd_keep == qs->n_read;
+    if (known) q_end = qs->read_end;
+    for (uint16_t i = 0; !known && i < qd_keep; i++) {
         size_t next;
         if (skip_wire_name(req, req_len, q_end, &next) != 0 || next + 4 > req_len) {
             qd_keep = 0;
@@ -5476,11 +5485,12 @@ bool wire_question_name_compressed(const uint8_t *buf, size_t len) {
 }
 
 /* BIND 9.20 getquestions() (lib/dns/message.c) over the question section of req: true when it is good; *n_read is the number of questions read before
- * the first bad one (all of them when it is good).  The header is there (req_len >= 12). */
-static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *n_read) {
+ * the first bad one (all of them when it is good), *end (when not NULL) the offset after them.  The header is there (req_len >= 12). */
+static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *n_read, size_t *end) {
     const uint8_t opcode = (req[2] >> 3) & 0x0F;
     const uint16_t qd = (uint16_t)((req[4] << 8) | req[5]);
     *n_read = 0;
+    if (end) *end = DNS_HEADER_SIZE;
     if (qd == 0) return true;
     if (wire_question_name_compressed(req, req_len)) return false;   /* KariDNS: X-15, RFC 1035 §4.1.4 */
     char first[DNS_NAME_TEXT_SIZE], name[DNS_NAME_TEXT_SIZE];
@@ -5505,23 +5515,35 @@ static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *
         if (qd > 1) seen[type / 64] |= 1ULL << (type % 64);
         p = next + 4;
         *n_read = (uint16_t)(i + 1);
+        if (end) *end = p;
     }
     return true;
 }
 
 bool dns_question_section_ok(const uint8_t *req, size_t req_len) {
     uint16_t n;
-    return req && req_len >= DNS_HEADER_SIZE && question_section_walk(req, req_len, &n);
+    return req && req_len >= DNS_HEADER_SIZE && question_section_walk(req, req_len, &n, NULL);
 }
 
 uint16_t dns_error_qd_echo(const uint8_t *req, size_t req_len) {
-    if (!req || req_len < DNS_HEADER_SIZE) return 0;
+    dns_qsection_t qs;
+    dns_question_section_check(req, req_len, &qs);
+    return qs.echo;
+}
+
+void dns_question_section_check(const uint8_t *req, size_t req_len, dns_qsection_t *out) {
+    out->ok = false;
+    out->echo = 0;
+    out->n_read = 0;
+    out->read_end = DNS_HEADER_SIZE;
+    if (!req || req_len < DNS_HEADER_SIZE) return;
+    uint16_t n;
+    out->ok = question_section_walk(req, req_len, &n, &out->read_end);
+    out->n_read = n;
     const uint8_t opcode = (req[2] >> 3) & 0x0F;
     /* dns_message_reply(): a question section only for QUERY and NOTIFY; UPDATE keeps its zone section (it clears from the prerequisites) */
-    if (opcode != 0 && opcode != 4 && opcode != 5) return 0;
-    uint16_t n;
-    const bool ok = question_section_walk(req, req_len, &n);
-    return ok || opcode == 5 ? n : 0;                   /* (UPDATE: the zone names read before the bad one) */
+    if (opcode != 0 && opcode != 4 && opcode != 5) return;
+    out->echo = out->ok || opcode == 5 ? n : 0;         /* (UPDATE: the zone names read before the bad one) */
 }
 
 /* ---- the shape of an AXFR / IXFR request (dns_wire.h) ---- */

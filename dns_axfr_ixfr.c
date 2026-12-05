@@ -2687,8 +2687,9 @@ void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
     }
     /* 0.7: a standard IXFR carries no locations, time stamps or tags (axfr_emit_zone_item() leaves restricted RRs out), so a difference that
      * deleted or added a restricted RR cannot be sent as it is: the requester may hold that RR (an AXFR of a version where it saw it), and
-     * the deletion would be lost.  The current version has no restricted RR (else the zone went AXFR-style above), so the whole zone, which
-     * RFC 1995 §4 allows as the answer to an IXFR (the AXFR-style form: the whole zone between two copies of the current SOA), is right. */
+     * the deletion would be lost.  The current version has no restricted RR (else the zone went AXFR-style above), so the whole zone is sent:
+     * RFC 1995 §2 "the server may choose to transfer the entire zone just as in a normal full zone transfer", in the form of §4 (the entire
+     * zone, its SOA the first and the last RR, as an AXFR response with the query type IXFR). */
     bool restricted_in_history = false;
     for (int t = 0; !is_extended_axfr && !soa_in_history && t < txn_count && !restricted_in_history; t++) {
       for (int i = 0; i < txn_list[t]->deleted_count && !restricted_in_history; i++)

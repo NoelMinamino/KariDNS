@@ -216,10 +216,12 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
-- **A question section of many compressed names no longer costs time per name in the message size** (#TBD): every name walked cleared an 8 KiB
-  map of the offsets it had visited, so a 65,531-octet TCP query of 10,920 questions cost a worker about 3 ms. A name now follows at most 128
-  compression pointers and is at most 255 octets (RFC 1035 sections 3.1, 4.1.4), which also ends any loop; nothing to clear. A name that needs more
-  than 128 pointers is malformed (it was accepted before).
+- **The walk of a question section is bounded per name and made once per request** (#TBD): every name walked cleared an 8 KiB map of the
+  offsets it had visited, and the FORMERR of a request with many questions walked the section four times, so a 65,531-octet TCP query of 10,920
+  questions cost a worker about 3 ms (and about 9 ms with names of long pointer chains). A name now follows at most 128 compression pointers and
+  is at most 255 octets (RFC 1035 sections 3.1, 4.1.4), which also ends any loop, with nothing to clear; the section is walked once and its error
+  answer uses that walk. The cost of such a request is now linear in its size (figures in the pull request). A name that needs more than 128
+  pointers, or is longer than 255 octets, is malformed (both were accepted before), also for `dag` (and its `replay` diff, which had its own walker).
 
 - **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
   `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
@@ -338,14 +340,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A wildcard CNAME whose chain stops early carries its DNSSEC proof** (#TBD): with DO=1 an answer that went through a wildcard CNAME and then stopped
   (the target in no zone served here, in a zone not in memory or not permitted to the client, a CNAME loop, a referral, a name too long after a DNAME,
   the 16-step limit) had no NSEC (RFC 4035 section 3.1.3.3) or NSEC3 (RFC 5155 section 7.2.6) proving that no closer name exists, so validators
-  found the common `*.zone CNAME <outside name>` answer bogus. The proof is in the Authority section now (before the referral's glue), and an answer
-  it does not fit is truncated (TC) as for every other proof.
-- **NOTIFY for a name below a zone apex is answered NOTAUTH** (#TBD): a NOTIFY whose QNAME is not the name of a zone (`sub.example.` for the zone
-  `example.`) was taken as a NOTIFY of the enclosing zone (NOERROR, AA, a refresh). It is answered NOTAUTH with AA=0 and starts nothing, as BIND
-  9.20 answers it and as an UPDATE for such a name is answered.
-- **NOTIFY, UPDATE and the answers for a zone not in memory carry a server cookie of this server** (#TBD): they echoed the request's COOKIE option
-  as it came (a client cookie alone got no server cookie, a forged server cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie
-  the server makes, as the answers to queries had.
+  found the common `*.zone CNAME <outside name>` answer bogus. The proof is in the Authority section now (before the referral's glue; a record that
+  proves both the wildcard and an insecure delegation is written once), and an answer it does not fit is truncated (TC) as for every other proof.
+- **NOTIFY is answered as BIND 9.20 answers it** (#TBD): a NOTIFY whose QNAME is not exactly a zone of the client's view (no zone, a name below a
+  zone's apex, which was taken as a NOTIFY of the enclosing zone with NOERROR, AA and a refresh, or a forward or program zone, which was NOTIMP with
+  EDE 21) is NOTAUTH with AA=0; a NOTIFY to a primary zone (also one out of memory) is NOERROR with AA and changes nothing (it was REFUSED). A
+  secondary still takes a NOTIFY only from its primaries or `allow-notify` (else REFUSED), and a client no view matches is REFUSED. AA is set on
+  NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
+- **Every answer after the request's OPT is read carries a server cookie of this server** (#TBD): NOTIFY, UPDATE, the answers for a zone not in
+  memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error) echoed the request's COOKIE option as it came (a client
+  cookie alone got no server cookie, a forged server cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie the server makes, as
+  the answers to queries had. BADVERS and the FORMERR of a TSIG that cannot be parsed carry no COOKIE, as BIND 9.20's.
 - **Extended AXFR (version 3) sends the definition of every configuration tag the zone uses** (#TBD): a tag first used after 256 RRs of other
   tags lost its `location-tags` / `ecs-tags` definition in the transfer, so a KariDNS secondary never matched the RRs of that tag.
 - **A standard IXFR whose differences hold a tagged RR is answered with the whole zone** (#TBD): a standard (not Extended) IXFR leaves out the RRs

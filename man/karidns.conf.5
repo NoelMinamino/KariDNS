@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-05" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2599,11 +2599,17 @@ T}
 A signed response that would not fit the client's UDP size with its TSIG is
 truncated (TC=1). A NOTIFY is accepted from a \fBmasters\fR address and, when
 that primary has a \fBkey\fR (or else the zone has \fBtsig\-key\fR), only when
-it is signed with that key. \fBallow\-update\fR is evaluated in BIND's order: a
-\fBkey\fR element matches a request signed with that key (see "Address match
-lists"). A truncated RRL \fBslip\fR response to a signed request is signed with
-the request's key as well, as in BIND 9.20 (signed requests are not exempt from
-rate limiting).
+it is signed with that key. The answers to a NOTIFY are BIND 9.20's (0.7):
+NOERROR with AA and a refresh for a secondary when the sender is one of its
+primaries or \fBallow\-notify\fR allows it, REFUSED otherwise; NOERROR with AA
+and nothing else for a primary zone (also one that is out of memory); NOTAUTH
+with AA=0 when the QNAME is not exactly the name of a zone of the client's view
+(no such zone, a name below a zone's apex, or a forward or program zone, which
+take no NOTIFY); REFUSED when no view matches the client. AA is set on NOERROR
+only. \fBallow\-update\fR is evaluated in BIND's order: a \fBkey\fR element
+matches a request signed with that key (see "Address match lists"). A truncated
+RRL \fBslip\fR response to a signed request is signed with the request's key as
+well, as in BIND 9.20 (signed requests are not exempt from rate limiting).
 .PP
 \fBThe shape of an AXFR / IXFR request (RFC 5936 \[u00A7]2.1, RFC 1995
 \[u00A7]3).\fR A request that is not shaped like a transfer request gets FORMERR

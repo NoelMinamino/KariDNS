@@ -758,7 +758,7 @@ static bool attach_denial_record(const zone_image_t *img, uint32_t rr, uint32_t 
     for (int i = 0; i < *attached_count; i++) {
         if (attached[i] == key) return true;
     }
-    if (*attached_count < 8) attached[(*attached_count)++] = key;
+    if (*attached_count < DENIAL_ATTACHED_MAX) attached[(*attached_count)++] = key;
 
     if (image_serialize_rr(img, rr, res, max_res_len, offset, comp_ctx, NULL,
                            ttl != 0xFFFFFFFF ? ttl : key->ttl) < 0) {
@@ -877,8 +877,10 @@ static bool attach_nsec3_optout_proof(const zone_image_t *img, const zone_n3_t *
 }
 
 /* 委任 (referral) の応答を作る。qname から apex の手前まで順に、NS RRset のある名前 (ゾーンカット) を探し、
- * あれば Authority に NS、DS または DS の不在の証明、Additional にグルーを書いて true を返す。 */
-STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname,
+ * あれば Authority に NS、DS または DS の不在の証明、Additional にグルーを書いて true を返す。
+ * denial_attached / denial_attached_cnt: the denial records the answer already holds (DENIAL_ATTACHED_MAX entries; NULL: none), so that the
+ * proof of an insecure delegation does not write one of them again (RFC 2181 §5). */
+static bool find_delegation_dd(const zone_image_t *img, const char *qname,
                             const char *zone_apex, uint8_t *res,
                             size_t max_res_len, uint16_t *offset,
                             compress_ctx_t *comp_ctx, uint16_t *nscount,
@@ -889,7 +891,8 @@ STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname,
                             additional_from_auth_t policy,
                             const glue_sibling_ctx_t *sib_ctx,
                             bool dnssec_ok,
-                            zone_db_entry_t *gap_entry) {
+                            zone_db_entry_t *gap_entry,
+                            const zone_image_rr_t **denial_attached, int *denial_attached_cnt) {
   if (!img || img->n_names == 0)
     return false;
   /* E3: no owner below the apex has an NS RR: there is no zone cut to find, so skip the hash lookup per label */
@@ -927,8 +930,11 @@ STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname,
           }
           if (ds_written == 0) {
             // Insecure Delegation: Prove non-existence of DS (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
-            const zone_image_rr_t *attached[8];
+            const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX];
             int attached_cnt = 0;
+            /* the caller's list of the denial records already in the answer (the proofs of wildcard CNAMEs on the way): none twice */
+            const zone_image_rr_t **dd = denial_attached ? denial_attached : attached;
+            int *dd_cnt = denial_attached ? denial_attached_cnt : &attached_cnt;
             zone_n3_t n3;
             if (!zone_nsec3(img, zone_apex, &n3)) {
               uint32_t nsec = ZONE_IMAGE_NONE;
@@ -950,7 +956,7 @@ STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname,
                 nsec_ttl = 0xFFFFFFFF;
               }
               if (!attach_denial_record(img, nsec, nsec_ttl, res, max_res_len, offset, comp_ctx, nscount,
-                                        attached, &attached_cnt)) {
+                                        dd, dd_cnt)) {
                 res[2] |= 0x02;
                 return true;
               }
@@ -961,13 +967,13 @@ STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname,
                 if (compute_nsec3_hash(name, n3.algorithm, n3.iterations, n3.salt, n3.salt_len, q_hash, sizeof(q_hash))) {
                   uint32_t m_rec = find_matching_nsec3(img, n3.chain, q_hash, zone_apex);
                   if (m_rec != ZONE_IMAGE_NONE) {
-                    if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, attached, &attached_cnt)) {
+                    if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, dd, dd_cnt)) {
                       res[2] |= 0x02;
                       return true;
                     }
                   } else if (!attach_nsec3_optout_proof(img, &n3, name, zone_apex, client_loc, client_ecs_tag,
                                                         client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
-                                                        attached, &attached_cnt, gap_entry, "RFC 5155 7.2.7")) {
+                                                        dd, dd_cnt, gap_entry, "RFC 5155 7.2.7")) {
                     // Opt-Out: Closest Provable Encloser matching NSEC3 and Next Closer covering NSEC3 (RFC 5155 §7.2.3)
                     res[2] |= 0x02;
                     return true;
@@ -1013,6 +1019,15 @@ STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname,
       name++;
   }
   return false;
+}
+
+STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname, const char *zone_apex, uint8_t *res, size_t max_res_len,
+                                 uint16_t *offset, compress_ctx_t *comp_ctx, uint16_t *nscount, uint16_t *arcount, bool is_ds_query,
+                                 const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag,
+                                 additional_from_auth_t policy, const glue_sibling_ctx_t *sib_ctx, bool dnssec_ok,
+                                 zone_db_entry_t *gap_entry) {
+  return find_delegation_dd(img, qname, zone_apex, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query, client_loc,
+                            client_ecs_tag, client_loc_tag, policy, sib_ctx, dnssec_ok, gap_entry, NULL, NULL);
 }
 
 /* RFC 7871 §7.2.1: Answer セクションに入れる RRset にサブネット別の変種 (ECS タグ付きRR) が
@@ -1175,18 +1190,19 @@ static bool wc_proofs_emit(const wc_proofs_t *p, const char *client_loc, const c
  * zone not in memory or not permitted to the client, a loop, a referral or an invisible SOA in the next zone, a name too long after a
  * DNAME, or the 16-step limit) still owes the proofs of those expansions (RFC 4035 §3.1.3.3, RFC 5155 §7.2.6): they are appended to the
  * Authority section here, and taken out again with TC when they do not fit, as phase 8 does.  Nothing is written after them (the
- * Additional section is empty at every such stop: see the referral case in resolve_name_answer()).  false: they did not fit (TC is set). */
+ * Additional section is empty at every such stop: see the referral case in resolve_name_answer()).  false: they did not fit (TC is set).
+ * dd / dd_cnt: the list of the denial records written (DENIAL_ATTACHED_MAX entries) that the caller goes on with; NULL: a local one. */
 static bool wc_proofs_at_stop(const wc_proofs_t *p, bool dnssec_ok, const char *client_loc, const char *client_ecs_tag,
                               const char *client_loc_tag, uint8_t *res, size_t max_res_len, uint16_t *offset,
-                              compress_ctx_t *comp_ctx, uint16_t *ancount, uint16_t *nscount, uint16_t *arcount) {
+                              compress_ctx_t *comp_ctx, uint16_t *ancount, uint16_t *nscount, uint16_t *arcount,
+                              const zone_image_rr_t **dd, int *dd_cnt) {
   if (!dnssec_ok || (p->n == 0 && !p->overflow)) return true;
   resolve_checkpoint_t cp = save_checkpoint(offset, ancount, nscount, arcount);
-  const zone_image_rr_t *nsec_attached[8];
-  int nsec_attached_cnt = 0;
-  const zone_image_rr_t *attached_nsec3[8];
-  int attached_nsec3_cnt = 0;
-  if (!wc_proofs_emit(p, client_loc, client_ecs_tag, client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
-                      nsec_attached, &nsec_attached_cnt, attached_nsec3, &attached_nsec3_cnt)) {
+  const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX];
+  int attached_cnt = 0;
+  if (!dd) { dd = attached; dd_cnt = &attached_cnt; }
+  /* one list for NSEC and NSEC3 records (they are told apart by their address in the image) */
+  if (!wc_proofs_emit(p, client_loc, client_ecs_tag, client_loc_tag, res, max_res_len, offset, comp_ctx, nscount, dd, dd_cnt, dd, dd_cnt)) {
     restore_checkpoint(&cp, offset, ancount, nscount, arcount);
     res[2] |= 0x02;
     return false;
@@ -1334,7 +1350,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
   wc_proofs.overflow = false;
   /* a stop of the chain before phase 8: the proofs of the wildcard CNAMEs on the way (wc_proofs_at_stop()) */
 #define WC_PROOFS_AT_STOP() wc_proofs_at_stop(&wc_proofs, dnssec_ok, client_loc, client_ecs_tag, client_loc_tag, res, max_res_len, offset, \
-                                              comp_ctx, ancount, nscount, arcount)
+                                              comp_ctx, ancount, nscount, arcount, NULL, NULL)
   for (int depth = 0; depth < 16; depth++) {
     zone_db_entry_t *db_entry = *db_entry_ptr;
     zone_version_t *current_zone = *current_zone_ptr;
@@ -1378,9 +1394,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
        * a wildcard CNAME into a delegation) */
       if (dnssec_ok && (wc_proofs.n > 0 || wc_proofs.overflow)) {
         restore_checkpoint(&deleg_cp, offset, ancount, nscount, arcount);
-        if (!WC_PROOFS_AT_STOP()) return;
-        (void)find_delegation(img, current_qname, db_entry->domain, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query,
-                              client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry);
+        /* one list of the denial records for both: the NSEC / NSEC3 that proves the delegation insecure can be one of the wildcard
+         * proofs (RFC 2181 §5: not twice) */
+        const zone_image_rr_t *dd[DENIAL_ATTACHED_MAX];
+        int dd_cnt = 0;
+        if (!wc_proofs_at_stop(&wc_proofs, dnssec_ok, client_loc, client_ecs_tag, client_loc_tag, res, max_res_len, offset, comp_ctx,
+                               ancount, nscount, arcount, dd, &dd_cnt))
+          return;
+        (void)find_delegation_dd(img, current_qname, db_entry->domain, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query,
+                                 client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry, dd, &dd_cnt);
       }
       return;
     }
@@ -1900,9 +1922,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     // ==== フェーズ8: NSEC付加 ====
     resolve_checkpoint_t nsec_cp = save_checkpoint(offset, ancount, nscount, arcount);
     bool nsec_failed = false;
-    const zone_image_rr_t *nsec_attached[8];
+    const zone_image_rr_t *nsec_attached[DENIAL_ATTACHED_MAX];
     int nsec_attached_cnt = 0;
-    const zone_image_rr_t *attached_nsec3[8];
+    const zone_image_rr_t *attached_nsec3[DENIAL_ATTACHED_MAX];
     int attached_nsec3_cnt = 0;
     zone_n3_t n3;
     bool has_n3 = dnssec_ok && zone_nsec3(img, db_entry->domain, &n3);
@@ -3925,10 +3947,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
    * RFC 2136 §3.1.1 that would answer NOTAUTH) is a FORMERR before anything else is looked at, as BIND's dns_message_parse() fails there and
    * ns_client_error() answers before the OPT, the EDNS version or the opcode are read: no OPT and no EDE, whatever the opcode (no NOTIMP) or the
    * version (no BADVERS); an UPDATE echoes the zone names before the bad one (dns_error_qd_echo()).  X-15, RFC 1035 §4.1.4: a pointer in the first
-   * name can point to no earlier name (only into the header), so that section is not good either. */
-  if (!dns_question_section_ok(req, req_len)) {
+   * name can point to no earlier name (only into the header), so that section is not good either.  0.7: the section is walked once here (qs)
+   * and every error answer below uses that walk (dns_build_error_response_qs()). */
+  dns_qsection_t qs;
+  dns_question_section_check(req, req_len, &qs);
+  if (!qs.ok) {
     qe_why(wire_question_name_compressed(req, req_len) ? "the question name is compressed (RFC 1035 4.1.4)" : "malformed question section");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), NULL, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, NULL, is_tcp, cfg);
   }
 
   edns_info_t edns;
@@ -3939,12 +3964,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * 質問は BIND と同じく質問セクションが正しければ写す (dns_error_qd_echo()): §7 の最小の応答はヘッダと質問で、
      * BIND は質問セクションを解析できたメッセージの FORMERR には質問を付ける。 */
     qe_why("the OPT record cannot be used (owner name, section, number or RDATA)");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), NULL, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, NULL, is_tcp, cfg);
   }
   if (edns.has_opt_overrun) {
     /* an option longer than the OPT RDATA, or 1-3 octets after the last one: BIND's OPT fromwire fails, so the message is FORMERR without an OPT (review low L4 dns_wire.c [2], RFC 6891 6.1.2) */
     qe_why("an EDNS option overruns the OPT RDATA");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), NULL, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, NULL, is_tcp, cfg);
   }
   edns.ede_count = 0; // 反射防止
   /* R-13: ecs-enable no のサーバーは ECS を実装していないものとして扱い、オプションを無視する
@@ -3984,6 +4009,17 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   server_config_t *cfg_for_ede = cfg;
   bool send_ede = (cfg_for_ede != NULL && cfg_for_ede->send_extended_errors);
 
+  /* RFC 7873 §5.2.3 / §5.2.4: every answer from here on carries a server cookie this server made, never the one the request brought: a query,
+   * NOTIFY, UPDATE, a zone not in memory, and the error answers (NOTAUTH of a TSIG error, FORMERR, NOTIMP, NOTAUTH of a NOTIFY), as BIND 9.20
+   * (lib/ns/client.c: process_opt() handles the COOKIE before the request is looked at, so ns_client_error() answers carry the server cookie;
+   * the TSIG is checked after it).  Two exceptions, as BIND: BADVERS carries no COOKIE (process_opt() answers it before the options are
+   * read), and neither does the FORMERR of a TSIG that cannot be parsed (BIND fails while it parses the message).  Checked once; a malformed
+   * COOKIE (has_malformed_cookie) is no cookie and is a FORMERR below.  (QDCOUNT 0 is the cookie-only query below, which makes its own.) */
+  const bool req_has_cookie = edns.has_cookie;
+  cookie_check_t cookie_ck = QE_COOKIE_CLIENT_ONLY;
+  if (req_has_cookie) cookie_ck = qe_cookie_check(cfg, client_ip, &edns);
+  bool server_cookie_ok = req_has_cookie && cookie_ck == QE_COOKIE_VALID;   /* the query carried a valid server cookie of this server (RFC 7873 §5.2.4, RFC 9018 §4.3): its source is not spoofed */
+
   /* RFC 8945 §5.2: 解釈できない TSIG は FORMERR (TSIG なし)。鍵・MAC・時刻・切り詰めのエラーは
    * NOTAUTH で、TSIG は process_dns_query_impl_cap() が付ける (§5.3.2)。どちらも要求の中身は処理しない。 */
   if (tsig && (tsig->status == TSIG_REQ_FORMERR || tsig->status == TSIG_REQ_ERROR)) {
@@ -3993,8 +4029,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       qe_why(NULL);
       rc = 9;       // NOTAUTH
       add_ede(&edns, send_ede, 18, "Invalid TSIG");
+    } else {
+      edns.has_cookie = false;   /* (no COOKIE: see above) */
     }
-    return dns_build_error_response(req, req_len, res, max_res_len, rc, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, &edns, is_tcp, cfg);
   }
   
   if (!cfg_for_ede || !cfg_for_ede->rfc10029_mqtype_enable) {
@@ -4006,21 +4044,22 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
 
   if (edns.saw_invalid_mqtype_response_in_query || edns.mqtype_query_duplicated) {
     qe_why("invalid MQTYPE-Query option (RFC 10029 3.3)");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
   if (edns_version_unsupported(&edns)) {
     // RFC 6891 §6.1.3: BADVERS。オプションの意味はバージョンごとに決まるので、オプションの不正より先に返す。
     // AXFR/IXFR の受付 (dns_server_core.c) も同じ順序 (TSIG の検証の後、他の検査の前) で同じ関数を使う (X-28)。
     // 質問は BIND と同じく dns_error_qd_echo() の数 (QUERY / NOTIFY / UPDATE の正しい質問セクションだけ。不正なものは上で FORMERR)。
-    return dns_build_badvers_response(req, req_len, res, max_res_len, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+    edns.has_cookie = false;   /* BIND 9.20 process_opt(): BADVERS before the COOKIE is read, so no COOKIE (see above) */
+    return dns_build_badvers_response(req, req_len, res, max_res_len, qs.echo, &edns, is_tcp, cfg);
   }
 
   /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1) は FORMERR。
    * RFC 6891 §7: オプションの不正による FORMERR には OPT を付ける (R-13)。 */
   if (edns.has_malformed_cookie || edns.has_malformed_ecs || edns.has_keepalive_nonzero) {
     qe_why(edns.has_malformed_cookie ? "malformed COOKIE option (RFC 7873 5.2.2)" : edns.has_malformed_ecs ? "malformed EDNS Client Subnet option (RFC 7871 6)" : "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
 
   uint8_t opcode = (req[2] >> 3) & 0x0F;
@@ -4028,7 +4067,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     /* NOTIMP without a question: BIND's dns_message_reply() echoes the question section only for QUERY and NOTIFY (the zone section for UPDATE); the OPT
      * stays (the request was parsed) */
     add_ede(&edns, send_ede, 21, "This opcode is not supported by this server");
-    return dns_build_error_response(req, req_len, res, max_res_len, 4, 0, 0, &edns, is_tcp, cfg); // NOTIMP
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, 0, &edns, is_tcp, cfg); // NOTIMP
   }
 
   // RFC 9619: OPCODE=0(QUERY) allows QDCOUNT 0 or 1; only QDCOUNT>1 is FORMERR.
@@ -4039,7 +4078,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (qdcount_invalid) {
     qe_why("the question count is not valid for this opcode (RFC 9619)");
     add_ede(&edns, send_ede, 0, NULL);
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
   /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: a class other than IN
@@ -4048,10 +4087,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (opcode == 4 || opcode == 5) {
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
     const uint16_t nu_class = nu_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[nu_end - 2] << 8) | req[nu_end - 1]) : 1;
-    if (nu_class != 1) return dns_build_error_response(req, req_len, res, max_res_len, 4, 0, 1, &edns, is_tcp, cfg); // NOTIMP
+    if (nu_class != 1) return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, 1, &edns, is_tcp, cfg); // NOTIMP
     if (opcode == 4 && qtype != 6) {
       add_ede(&edns, send_ede, 0, NULL);
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, 1, &edns, is_tcp, cfg); // FORMERR
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 1, &edns, is_tcp, cfg); // FORMERR
     }
   }
 
@@ -4062,7 +4101,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (opcode == 0 && qdcount == 1 && qtype == 128 && !qe_relayed_zone(zone_cfg_any)) {
     qe_why("a question for the meta-type NXNAME (RFC 9824 3.5)");
     add_ede(&edns, send_ede, 30, "NXNAME queries are not allowed");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
   /* 0.7: a question for type RRSIG alone is a FORMERR with EDE 30 Invalid Query Type (IANA EDE registry), whatever the name, the class, the
@@ -4076,16 +4115,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (opcode == 0 && qdcount == 1 && qtype == 46 && !(cfg_for_ede && cfg_for_ede->answer_rrsig_queries) && !qe_relayed_zone(zone_cfg_any)) {
     qe_why("a question for type RRSIG (standalone RRSIG queries are not supported; answer-rrsig-queries)");
     add_ede(&edns, send_ede, 30, "RRSIG queries are not supported");
-    return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
-
-  /* RFC 7873 §5.2.3 / §5.2.4: every answer from here on (a query, NOTIFY, UPDATE, a zone not in memory) carries a server cookie this server
-   * made, never the one the request brought: checked once, before the opcodes part.  (QDCOUNT 0 is the cookie-only query below, which makes
-   * its own; opcodes 4 and 5 with QDCOUNT 0 were a FORMERR above.) */
-  const bool req_has_cookie = edns.has_cookie;
-  cookie_check_t cookie_ck = QE_COOKIE_CLIENT_ONLY;
-  if (req_has_cookie && qdcount == 1) cookie_ck = qe_cookie_check(cfg, client_ip, &edns);
-  bool server_cookie_ok = req_has_cookie && cookie_ck == QE_COOKIE_VALID;   /* the query carried a valid server cookie of this server (RFC 7873 §5.2.4, RFC 9018 §4.3): its source is not spoofed */
 
   if (not_ready_zone && qdcount == 1) {
     /* D1a: the zone is in the directory and its data is not in memory, and the caller cannot wait for it (or has waited in vain).  After the
@@ -4101,13 +4132,14 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     zc.ext = nrsh ? &nrsh->ext : NULL;
     tsig_key_t *nr_tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
     if (opcode == 4) {
-      /* NOTIFY: a primary zone accepts none (the same REFUSED as a zone in memory gives, RFC 1996 4.7; AA=0, RD=0).  Nothing is read for it and
-       * nothing is counted: only a query (below) waits for a zone.  A zone that is a secondary is never taken out of memory.  0.7: a name below
-       * the apex is no zone of this server: NOTAUTH, as for a zone in memory (below). */
-      if (!domain_names_match_ci(zref_name(not_ready_zone), current_qname))
-        return dns_build_error_response(req, req_len, res, max_res_len, 9, 0, qdcount, &edns, is_tcp, cfg);
-      add_ede(&edns, send_ede, 18, "Query refused due to access control");
-      return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, qdcount, &edns, is_tcp, cfg);
+      /* NOTIFY: the zone is a primary (a zone that is a secondary is never taken out of memory), so as for a primary zone in memory (below, BIND
+       * 9.20): NOERROR with AA and nothing else; a name below the apex is no zone of this server: NOTAUTH, AA=0.  Nothing is read for it and
+       * nothing is counted: only a query (below) waits for a zone. */
+      if (!view || !domain_names_match_ci(zref_name(not_ready_zone), current_qname))
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, view ? 9 : 5, 0, qdcount, &edns, is_tcp, cfg);
+      const int nlen = dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 0, 0, qdcount, &edns, is_tcp, cfg);
+      if (nlen >= DNS_HEADER_SIZE) res[2] |= 0x04;
+      return nlen;
     }
     if (opcode == 5) {
       /* UPDATE (RFC 2136): the zone is checked as for a zone in memory (3.1.1, 3.1.2: SOA question, the apex of this zone), then allow-update from the
@@ -4139,7 +4171,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
           qe_log_update_decision(client_ip, zref_name(not_ready_zone), nr_tkey ? nr_tkey->name : NULL, false, cfg, &zc, view->name);
         }
       }
-      return dns_build_error_response(req, req_len, res, max_res_len, (uint8_t)urc, 0, urc == 1 ? dns_error_qd_echo(req, req_len) : qdcount, &edns,
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, (uint8_t)urc, 0, urc == 1 ? qs.echo : qdcount, &edns,
                                       is_tcp, cfg);
     }
     /* allow-query first, exactly as for a zone in memory (below: once the zone is known, before anything else is done for the query): a client
@@ -4147,7 +4179,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * database. */
     if (opcode == 0 && view && cfg && cfg->acl_query_active && !zone_query_permitted(cfg, &zc, view->name, client_ip)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
-      return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
     }
     /* 0.7: ANY over UDP without a valid server cookie is answered empty with TC=1 (RFC 8482 §4.4, as for a zone in memory below): it neither
      * waits for the zone nor makes the server read it */
@@ -4186,16 +4218,16 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       if (ix_class != 1) {
         xfr_log_denied(client_ip, qe_client_port(), current_qname, ix_class, qtype, XD_NOZONE, 0);
         add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
-        return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
       }
       if (!udp_ixfr_allowed(cfg, &zc, view, client_ip, nr_tkey)) {
         xfr_log_denied(client_ip, qe_client_port(), zref_name(not_ready_zone), 1, qtype, XD_ACL, 0);
         add_ede(&edns, send_ede, 18, "Query refused due to access control");
-        return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
       }
       if (qtype == 252) {
         xfr_log_denied(client_ip, qe_client_port(), zref_name(not_ready_zone), 1, 252, XD_UDP_AXFR, 0);
-        return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
       }
       /* RFC 1995 §3, RFC 5936 §2.1: then the shape of the request, as on TCP (after the ACL, as BIND): a request that is not shaped like an IXFR request, with
        * no client SOA among the things that make it so, is a FORMERR; cs is the client's serial */
@@ -4203,7 +4235,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       const xfr_shape_t shape = xfr_request_shape(req, req_len, NULL, NULL, &cs);
       if (shape != XFR_SHAPE_OK) {
         xfr_log_denied(client_ip, qe_client_port(), zref_name(not_ready_zone), 1, 251, XD_BAD_REQUEST, (uint32_t)shape);
-        return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
       }
       const zdir_apex_t *iap = (not_ready_zone->el ? atomic_load_explicit(&not_ready_zone->el->apex, memory_order_acquire) : NULL);
       if (iap) {
@@ -4241,12 +4273,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       // RFC 10029 §3.3: MQTYPE-Query option in a query with QDCOUNT=0 MUST be FORMERR.
       qe_why("MQTYPE-Query option in a query without a question (RFC 10029 3.3)");
       // RFC 6891 §7: オプションに起因する FORMERR には OPT を付ける。
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
     if (!edns.has_cookie) {
       qe_why("a query without a question and without a COOKIE option (RFC 9619, RFC 7873 5.4)");
       add_ede(&edns, send_ede, 0, NULL);
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, 0, &edns, is_tcp, cfg); // FORMERR
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 0, &edns, is_tcp, cfg); // FORMERR
     }
     dns_init_response_header(res, req, 0, false); // NOERROR
     res[4] = 0; res[5] = 0; // QDCOUNT=0
@@ -4268,35 +4300,37 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   if (opcode == 4) { // NOTIFY
-    if (db_entry && view) {
-      const zone_config_t *zc = zone_cfg_any;
-      if (zc && zc->type && (dns_ascii_case_eq(zc->type, "program") ||
-                              dns_ascii_case_eq(zc->type, "forward"))) {
-        /* R-12: 要求の本体は返さず質問セクションで切り、OPT と EDE 21 (RFC 8914 §4.22) を付ける。
-         * RD=0、CD=0 (dns_init_response_header(): QUERY 以外の応答)。 */
-        add_ede(&edns, send_ede, 21, "NOTIFY and UPDATE are not supported for this zone type");
-        return dns_build_error_response(req, req_len, res, max_res_len, 4, 0, qdcount, &edns, is_tcp, cfg);
-      }
-    }
     if (edns.has_mqtype_query) {
       // RFC 10029 §3.3: QUERY 以外への MQTYPE-Query は FORMERR。RFC 6891 §7: OPT を付ける。
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
-    /* R-30: TSIG は process_dns_query_impl_cap() で検証済み (RFC 8945 §5.2)。ここに来るのは TSIG なしか
-     * 検証できた要求だけで、応答の署名もそこで行う。受け付けるのは masters からの NOTIFY で、
-     * tsig-key を設定したゾーンではその鍵で署名されたものだけ。それ以外は方針による拒否 (REFUSED)。 */
+    /* 0.7: the answers to a NOTIFY are BIND 9.20's (user decision 2026-12-05: "behave as BIND"; lib/ns/notify.c ns_notify_start() and
+     * respond(), lib/dns/zone.c dns_zone_notifyreceive()).  RFC 1996 §4.5 makes the QNAME the zone's name and §4.7 says what a secondary does
+     * with a NOTIFY "from one of its locally designated masters"; for everything else (§3.10: a NOTIFY from a host that is not a master
+     * is ignored, with a message in the log) the RFC gives no answer, and BIND's is the one secondaries and primaries in the field expect:
+     *  - no view for the client: REFUSED (as every request without a view);
+     *  - the QNAME is not exactly a zone of the view (no zone, or a name below a zone's apex: dns_view_findzone() with DNS_ZTFIND_EXACT),
+     *    or the zone is not one BIND takes a NOTIFY for (a forward or program zone: BIND's zone types other than primary, secondary,
+     *    mirror and stub): NOTAUTH;
+     *  - a primary zone: NOERROR and nothing else (dns_zone_notifyreceive(): "If we are a primary zone just succeed");
+     *  - a secondary: from one of its primaries (with its key), or allowed by allow-notify, NOERROR and a refresh; else REFUSED.
+     * AA is set on NOERROR only (respond(): AA for NOERROR, cleared for every other RCODE). */
     tsig_key_t *tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
-    bool auth = false;
-    const char *by = !db_entry || !view ? "no zone of that name in the client's view" : "not from a primary of the zone, nor allowed by allow-notify";
-    /* 0.7: the QNAME of a NOTIFY is the zone's name (RFC 1996 §4.5 "qname: (zone name)"); a name below a zone's apex is not a zone of this
-     * server.  §4.7 speaks of "the zone enclosing the given QNAME", but as BIND 9.20 (lib/ns/notify.c ns_notify_start(): dns_view_findzone()
-     * with DNS_ZTFIND_EXACT, else DNS_R_NOTAUTH; respond() clears AA for any RCODE but NOERROR) such a NOTIFY is answered NOTAUTH with AA=0
-     * and starts no refresh of the enclosing zone, as an UPDATE whose zone name is not an apex (below).  User decision 2026-12-05. */
-    const bool notify_not_apex = db_entry && view && !domain_names_match_ci(db_entry->domain, current_qname);
-    if (notify_not_apex) by = "the name is not the apex of a zone of the client's view (NOTAUTH)";
-    if (db_entry && view && !notify_not_apex) {
-      const zone_config_t *zcfg = zone_cfg_any;
+    const zone_config_t *nzc = zone_cfg_any;
+    const bool nz_relayed = qe_relayed_zone(nzc);
+    const bool nz_exact = db_entry && domain_names_match_ci(db_entry->domain, current_qname) && !nz_relayed;
+    bool auth = false, primary = false;
+    uint8_t notify_rcode = 5; // REFUSED
+    const char *by = "no view for the client";
+    if (view && !nz_exact) {
+      notify_rcode = 9; // NOTAUTH
+      by = !db_entry ? "no zone of that name in the client's view (NOTAUTH)"
+           : nz_relayed ? "a forward or program zone takes no NOTIFY (NOTAUTH)" : "the name is not the apex of a zone of the client's view (NOTAUTH)";
+    } else if (view) {
+      /* R-30: TSIG は process_dns_query_impl_cap() で検証済み (RFC 8945 §5.2)。ここに来るのは TSIG なしか検証できた要求だけで、応答の署名もそこで行う。 */
+      const zone_config_t *zcfg = nzc;
       const zone_ext_t *zx = zext(zcfg);
+      by = "not from a primary of the zone, nor allowed by allow-notify";
       /* from one of the primaries, signed with that primary's key (else the zone's tsig-key) when it has one */
       if (zcfg && zx->masters_count > 0 && (auth = notify_from_zone_primaries(cfg, view->name, zx, client_ip, tkey))) by = "from a primary of the zone";
       /* a catalog member has no zone { } of its own (or none with primaries): the primaries of its catalog zone */
@@ -4304,20 +4338,20 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* allow-notify (BIND 9.20 ARM): "in addition to the zone primaries"; it applies to the secondary zones, from the zone, the view
        * or options.  A `key` element is the TSIG key the NOTIFY was signed with. */
       if (!auth && db_entry->is_secondary && (auth = zone_notify_acl_allows(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL))) by = "allow-notify";
-      if (!auth && !db_entry->is_secondary && !db_entry->is_catalog_member && !(zcfg && zx->masters_count > 0)) by = "the zone is not a secondary";
+      primary = !auth && !db_entry->is_secondary && !db_entry->is_catalog_member && !(zcfg && zx->masters_count > 0);
+      if (primary) by = "the zone is a primary: nothing to do (NOERROR, as BIND)";
+      if (auth || primary) notify_rcode = 0;
     }
     /* 0.7 M3, debug 1: why a NOTIFY was taken or refused (the refresh that it starts compares the serials: xfer-in) */
     if (logev_wanted(LOGC_NOTIFY, 1)) {
       char zn[300];
       logev_name_text(current_qname, zn, sizeof(zn));
       logev_post(LOGC_NOTIFY, 1, client_ip, qe_client_port(), "received NOTIFY for zone '%s' (view '%s')%s%s: %s (%s)", zn, view && view->name ? view->name : "",
-                 tkey ? ", signed with key " : ", unsigned", tkey && tkey->name ? tkey->name : "", auth ? "accepted, refresh scheduled" : "refused", by);
+                 tkey ? ", signed with key " : ", unsigned", tkey && tkey->name ? tkey->name : "",
+                 auth ? "accepted, refresh scheduled" : primary ? "answered" : "refused", by);
     }
 
-    uint8_t notify_rcode = 0;
-    if (notify_not_apex) {
-      notify_rcode = 9; // NOTAUTH (AA stays 0: !auth below)
-    } else if (auth) {
+    if (auth) {
       atomic_store_explicit(&db_entry->refresh_now, true, memory_order_release);
       int kq = atomic_load_explicit(&g_control_kq, memory_order_acquire);
       if (kq != -1) {
@@ -4325,15 +4359,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
         EV_SET(&ev, CTL_NOTIFY_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
         kevent(kq, &ev, 1, NULL, 0, NULL);
       }
-    } else {
-      notify_rcode = 5; // REFUSED
+    } else if (notify_rcode == 5) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
     }
-    int offset = dns_build_error_response(req, req_len, res, max_res_len, notify_rcode, 0, qdcount,
+    int offset = dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, notify_rcode, 0, qdcount,
                                       &edns, is_tcp, cfg);
-    /* RFC 1996 §4.7: 受け付けた NOTIFY への応答は flags QR AA (RD=0、CD=0 は dns_init_response_header())。
-     * 拒否した NOTIFY はゾーンの権威として答えていないので AA=0 (R-06)。 */
-    if (auth && offset >= DNS_HEADER_SIZE) res[2] |= 0x04;
+    /* RFC 1996 §4.7: the answer to a NOTIFY that is taken has the flags QR AA (RD=0, CD=0: dns_init_response_header()); AA only on NOERROR */
+    if (notify_rcode == 0 && offset >= DNS_HEADER_SIZE) res[2] |= 0x04;
     return offset;
   }
 
@@ -4345,12 +4377,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
         /* R-12: 要求の本体は返さず質問セクションで切り、OPT と EDE 21 (RFC 8914 §4.22) を付ける。
          * RD=0、CD=0 (dns_init_response_header(): QUERY 以外の応答)。 */
         add_ede(&edns, send_ede, 21, "NOTIFY and UPDATE are not supported for this zone type");
-        return dns_build_error_response(req, req_len, res, max_res_len, 4, 0, qdcount, &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, qdcount, &edns, is_tcp, cfg);
       }
     }
     if (edns.has_mqtype_query) {
       // RFC 10029 §3.3: QUERY 以外への MQTYPE-Query は FORMERR。RFC 6891 §7: OPT を付ける。
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
     /* RFC 2136 §3.1.1, §3.1.2: ZTYPE が SOA でなければ FORMERR。ZNAME がこのサーバー
      * (クライアントのビュー) のゾーンでなければ NOTAUTH。どちらも権限の確認 (§3.3) より前に行う。
@@ -4412,8 +4444,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
 
     /* RFC 2136 §3.8: ID と OPCODE を写し、ゾーンセクション以外のセクションは返さない (カウント 0)。
      * QR=1、RD=0、CD=0 (dns_init_response_header(): QUERY 以外の応答)。AA は UPDATE 応答では意味を持たないので 0。 */
-    return dns_build_error_response(req, req_len, res, max_res_len, (uint8_t)(rcode & 0x0F), 0,
-                                    (rcode & 0x0F) == 1 ? dns_error_qd_echo(req, req_len) : qdcount, &edns, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, (uint8_t)(rcode & 0x0F), 0,
+                                    (rcode & 0x0F) == 1 ? qs.echo : qdcount, &edns, is_tcp, cfg);
   }
 
   if (db_entry) {
@@ -4469,7 +4501,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
    * and the answers in the shared response cache do not depend on the client, so the cache never has to know who may ask. */
   if (db_entry && view && cfg && cfg->acl_query_active && !zone_query_permitted(cfg, zone_cfg_any, view->name, client_ip)) {
     add_ede(&edns, send_ede, 18, "Query refused due to access control");
-    return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
     if (db_entry) {
         time_t deadline = zone_expire_deadline(db_entry);
@@ -4484,7 +4516,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                  * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
                  * 答えたときのもので、下の serve-stale の経路だけで使う。 */
                 add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
-                return dns_build_error_response(req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
+                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
             } else {
                 add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
             }
@@ -4506,7 +4538,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     } else {
       add_ede(&edns, send_ede, 0, NULL);
       qe_why("the query class is not supported");
-      return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg); // REFUSED
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg); // REFUSED
     }
   q_offset += 4;
   memcpy(res, req, q_offset);
@@ -4525,12 +4557,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (zi >= 0 && !ch_zone_here) {
       if (!zone_query_permitted(cfg, NULL, view ? view->name : NULL, client_ip)) {
         add_ede(&edns, send_ede, 18, "Query refused due to access control");
-        return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
       }
       if (!is_tcp && qtype == 252) {
         /* an AXFR over UDP of a built-in zone: FORMERR (RFC 5936 §4.2), as BIND answers it for the zones of its _bind view */
         xfr_log_denied(client_ip, qe_client_port(), current_qname, qclass, 252, XD_UDP_AXFR, 0);
-        return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
       }
       if (is_badcookie) return build_badcookie_response(res, max_res_len, (uint16_t)q_offset, &edns, ext_rcode_out, is_tcp, cfg);
       if (qtype == 255 && !is_tcp && !server_cookie_ok) return build_any_udp_tc_response(res, max_res_len, (uint16_t)q_offset, &edns, cfg);   /* RFC 8482 §4.4 */
@@ -4570,7 +4602,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return build_any_udp_tc_response(res, max_res_len, (uint16_t)q_offset, &edns, cfg);
   if (qclass == 3 && !ch_zone_here) {
     add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
-    return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
   if (db_entry && view) {
     const zone_config_t *zcfg = zone_cfg_any;
@@ -4586,16 +4618,16 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       if (qclass != 1 || fwd_zone) {
         xfr_log_denied(client_ip, qe_client_port(), current_qname, qclass, qtype, XD_NOZONE, 0);
         add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
-        return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
       }
       if (!is_tcp && qtype == 252) {
         xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, 252, XD_UDP_AXFR, 0);
-        return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
       }
       const xfr_shape_t shape = xfr_request_shape(req, req_len, NULL, NULL, NULL);
       if (shape != XFR_SHAPE_OK) {
         xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, qtype, XD_BAD_REQUEST, (uint32_t)shape);
-        return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
       }
     }
     if (prog_zone) {
@@ -4732,20 +4764,20 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (qclass != 1 || !domain_names_match_ci(db_entry->domain, current_qname)) {
       xfr_log_denied(client_ip, qe_client_port(), current_qname, qclass, qtype, XD_NOZONE, 0);
       add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
-      return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
     }
     /* allow-transfer applies to an IXFR over UDP as well (BIND xfrout.c ns_xfr_start() checks the transfer ACL first, whatever the transport): the one SOA of a
      * zone that is up to date, or the TC answer, are not for a client that may not transfer.  It used to be answered to anybody who may ask (allow-query). */
     if (!udp_ixfr_allowed(cfg, zone_cfg_any, view, client_ip, tsig && tsig->status == TSIG_REQ_VALID ? tsig->key : NULL)) {
       xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, qtype, XD_ACL, 0);
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
-      return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
     }
     /* RFC 5936 §4.2: AXFR is not carried over UDP.  FORMERR after the zone and the ACL (BIND ns_xfr_start(): "attempted AXFR over UDP"); it used to come before
      * them, so a name that is not a zone here (a forward zone, which BIND calls non-authoritative) and a client that may not transfer got it too */
     if (qtype == 252) {
       xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, 252, XD_UDP_AXFR, 0);
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg); // FORMERR
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
     }
     /* RFC 1995 §3, RFC 5936 §2.1: then the shape of the request, as on TCP (after the ACL, as BIND): a request that is not shaped like an IXFR request, with no
      * client SOA among the things that make it so, is a FORMERR */
@@ -4753,7 +4785,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     const xfr_shape_t shape = xfr_request_shape(req, req_len, NULL, NULL, &client_serial);
     if (shape != XFR_SHAPE_OK) {
       xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, 251, XD_BAD_REQUEST, (uint32_t)shape);
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
 
     const zone_image_t *zimg = current_zone->image;
@@ -4894,7 +4926,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (edns.mqtype_count == 0 || is_non_data_rrtype(qtype)) {
       qe_why("invalid MQTYPE-Query option: no type, or a type that is not data (RFC 10029 3.3)");
       // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-      return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
     int limit = (cfg_for_ede && cfg_for_ede->max_mqtypes > 0) ? cfg_for_ede->max_mqtypes : 4;
     for (int i = 0; i < edns.mqtype_count && num_qtypes <= limit; i++) {
@@ -4902,20 +4934,20 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
        if (is_non_data_rrtype(mq)) {
           qe_why("invalid MQTYPE-Query option: a type that is not data (RFC 10029 3.3)");
           // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-          return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
        }
        if (mq == 46 && !(cfg_for_ede && cfg_for_ede->answer_rrsig_queries)) {
           /* (an RRSIG question inside MQTYPE-Query is the standalone RRSIG query refused before the zone above) */
           qe_why("MQTYPE-Query option that asks for RRSIG (standalone RRSIG queries are not supported; answer-rrsig-queries)");
           add_ede(&edns, send_ede, 30, "RRSIG queries are not supported");
-          return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
        }
        bool dup = false;
        for (int j = 0; j < num_qtypes; j++) { if (qtypes[j] == mq) { dup = true; break; } }
        if (dup) {
           qe_why("invalid MQTYPE-Query option: a type twice (RFC 10029 3.3)");
           // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-          return dns_build_error_response(req, req_len, res, max_res_len, 1, 0, dns_error_qd_echo(req, req_len), &edns, is_tcp, cfg);
+          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
        }
        qtypes[num_qtypes++] = mq;
     }

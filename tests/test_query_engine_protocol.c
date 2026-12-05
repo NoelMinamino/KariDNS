@@ -442,6 +442,30 @@ static void test_protocol_anomalies(void) {
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);                                /* same request, valid address */
     const uint8_t *ck = gr_find_cookie(&r, &clen, &ottl);
     CHECK(&r, r.rcode == 0 && ck && clen == 24);
+
+    /* 0.7, RFC 7873 5.2.3 as BIND 9.20 (process_opt() reads the COOKIE before the request is looked at): the error answers carry a server cookie
+     * this server made (the request's was echoed): FORMERR for QDCOUNT 2, NOTIMP for an opcode, a NOTIFY that is not of the SOA, NXNAME; BADVERS
+     * carries no COOKIE (BIND answers it before the options are read) */
+    {
+        uint8_t ck_forged[28] = { 0, 10, 0, 24, 1, 2, 3, 4, 5, 6, 7, 8 };
+        for (int i = 12; i < 28; i++) ck_forged[i] = 0xA5;
+        struct { const char *what; uint16_t flags; uint16_t qd; uint16_t qt; uint8_t ver; int rcode; } ec[] = {
+            { "QDCOUNT 2", 0x0100, 2, 1, 0, 1 }, { "opcode 2", 0x1000, 1, 1, 0, 4 }, { "NOTIFY of A", 0x2000, 1, 1, 0, 1 },
+            { "NXNAME", 0x0100, 1, 128, 0, 1 }, { "BADVERS", 0x0100, 1, 1, 1, -1 } };
+        for (size_t i = 0; i < sizeof(ec) / sizeof(ec[0]); i++) {
+            put_hdr(&q, 0x4592, ec[i].flags, ec[i].qd, 0, 0, 1);
+            for (uint16_t k = 0; k < ec[i].qd; k++) put_question(&q, "www.example.", (uint16_t)(ec[i].qt + k), 1);
+            put_opt(&q, 0, ec[i].ver, 0, ck_forged, sizeof(ck_forged));
+            ask(&q, "www.example.", ec[i].qt, "192.0.2.100", true, &r);
+            size_t cl = 0;
+            const uint8_t *c = gr_find_cookie(&r, &cl, NULL);
+            if (ec[i].rcode < 0) {
+                CHECK(&r, (r.rcode & 0x0F) == 0 && r.counts[2] == 1 && c == NULL);
+            } else {
+                CHECK(&r, r.rcode == ec[i].rcode && c && cl == 24 && memcmp(c, ck_forged + 4, 8) == 0 && memcmp(c + 8, ck_forged + 12, 16) != 0);
+            }
+        }
+    }
     zone_arena_destroy(&g_gr.arena);
     printf("  -> protocol anomaly handling passed.\n");
 }
@@ -658,11 +682,24 @@ static void test_notify_authorization(void) {
     /* unknown key: TSIG error BADKEY, unsigned, the request's key name (RFC 8945 5.2.1, 5.3.2) */
     CHECK(&r, tsig_parse_rr(g_gr.res, r.len, &trr) == 1 && strcasecmp(trr.key_name, "nokey.") == 0 &&
               trr.error == 17 && trr.mac_size == 0);
+    /* 0.7: the NOTAUTH of a TSIG error carries a server cookie of this server, as BIND 9.20 (the COOKIE is read before the TSIG is checked) */
+    {
+        uint8_t ckq[12] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+        put_hdr(&q, 0x4592, 0x2400, 1, 0, 0, 1); put_question(&q, "example.", 6, 1); put_opt(&q, 0, 0, 0, ckq, sizeof(ckq));
+        size_t len = q.n;
+        assert(tsig_sign_packet(q.b, &len, sizeof(q.b), bad, 0, NULL, NULL, NULL, 0, false) == 0);
+        q.n = len;
+        ask(&q, "example.", 6, MASTER, false, &r);
+        size_t cl = 0;
+        const uint8_t *c = gr_find_cookie(&r, &cl, NULL);
+        CHECK(&r, r.rcode == 9 && c && cl == 24 && memcmp(c, ckq + 4, 8) == 0);
+    }
     free(bad->name); free(bad->algorithm); free(bad);
     free_server_config_fields(cfg); free(cfg);
     zone_arena_destroy(&g_gr.arena);
 
-    /* --- zones that cannot be notified: forward and program zones answer NOTIMP --- */
+    /* --- zones that cannot be notified: forward and program zones answer NOTAUTH, AA=0, at the apex and below it (0.7, BIND 9.20: a zone type
+     *     other than primary / secondary / mirror / stub; it was NOTIMP + EDE 21) --- */
     static const char *const zs[] = {
         "zone \"example.\" { type forward; forwarders { 192.0.2.53; }; };",
         "zone \"example.\" { type program; program \"/bin/true\"; };",
@@ -674,10 +711,32 @@ static void test_notify_authorization(void) {
     g_gr.view.name = "__default__";     /* implicit view the config parser creates for view-less configs */
         build_notify(&q, "example.", NULL);
         ask(&q, "example.", 6, MASTER, false, &r);
-        CHECK(&r, r.rcode == 4);
+        CHECK(&r, r.rcode == 9 && !r.aa && r.msg[5] == 1);
+        build_notify(&q, "www.example.", NULL);
+        ask(&q, "www.example.", 6, MASTER, false, &r);
+        CHECK(&r, r.rcode == 9 && !r.aa);
         free_server_config_fields(cfg); free(cfg);
         zone_arena_destroy(&g_gr.arena);
     }
+
+    /* --- a primary zone: NOERROR with AA and nothing else, from any address (BIND 9.20 dns_zone_notifyreceive(): "If we are a primary zone just
+     *     succeed"; it was REFUSED); a name in no zone of the view: NOTAUTH, AA=0 (it was REFUSED); no view for the client: REFUSED --- */
+    cfg = notify_cfg("zone \"example.\" { type master; file \"x\"; };");
+    gr_setup("example.", ZONE_TXT);
+    g_gr.cfg = *cfg;
+    g_gr.view.name = "__default__";
+    atomic_store(&g_gr.entry.refresh_now, false);
+    build_notify(&q, "example.", NULL);
+    ask(&q, "example.", 6, STRANGER, false, &r);
+    CHECK(&r, r.rcode == 0 && r.aa && r.msg[5] == 1 && !atomic_load(&g_gr.entry.refresh_now));
+    build_notify(&q, "example.", cfg_key(cfg, "k1"));                          /* (signed, a known key: the same) */
+    ask(&q, "example.", 6, MASTER, false, &r);
+    CHECK(&r, r.rcode == 0 && r.aa && !atomic_load(&g_gr.entry.refresh_now));
+    build_notify(&q, "nozone.test.", NULL);
+    ask(&q, "nozone.test.", 6, MASTER, false, &r);
+    CHECK(&r, r.rcode == 9 && !r.aa);
+    free_server_config_fields(cfg); free(cfg);
+    zone_arena_destroy(&g_gr.arena);
     printf("  -> NOTIFY authorization matrix passed.\n");
 }
 
@@ -1664,7 +1723,7 @@ static void test_response_header_and_error_builder(void) {
         zone_arena_destroy(&g_gr.arena);
     }
 
-    /* R-12: UPDATE / NOTIFY to a forward zone -> NOTIMP; the update section is not returned; OPT + EDE 21 */
+    /* R-12: UPDATE to a forward zone -> NOTIMP; the update section is not returned; OPT + EDE 21 (a NOTIFY: NOTAUTH, below) */
     {
         server_config_t *cfg = notify_cfg("zone \"example.\" { type forward; forwarders { 192.0.2.53; }; };");
         gr_setup("example.", ZONE_TXT);
@@ -1677,11 +1736,12 @@ static void test_response_header_and_error_builder(void) {
         ask(&q, "example.", 6, "192.0.2.100", false, &r);
         check_hdr(&r, &q, 4, false, false);
         CHECK(&r, r.counts[1] == 0 && r.counts[2] == 1 && gr_ede(&r) == 21);
+        /* 0.7: a NOTIFY to a forward zone is NOTAUTH without EDE, AA=0 (BIND 9.20: not a zone type that takes a NOTIFY) */
         put_hdr(&q, 0x4592, (uint16_t)(0x2000 | HDR_FLAGS_ALL), 1, 0, 0, 1); put_question(&q, "example.", 6, 1);
         put_opt(&q, 0, 0, 0, NULL, 0);
         ask(&q, "example.", 6, "192.0.2.100", false, &r);
-        check_hdr(&r, &q, 4, false, false);
-        CHECK(&r, gr_ede(&r) == 21);
+        check_hdr(&r, &q, 9, false, false);
+        CHECK(&r, gr_count(&r, 3, 41) == 1 && gr_ede(&r) == -1);
 
         /* forward zone without a usable forwarder: synthetic SERVFAIL, AA=0, OPT added (RFC 6891 §6.1.1) */
         zone_config_t *zc = find_zone_config_in_view(&g_gr.cfg, "__default__", "example.");

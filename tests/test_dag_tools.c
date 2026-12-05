@@ -1042,6 +1042,48 @@ static void test_dag_replay_diff_edns_and_dnssec(void) {
     printf("  -> diff_dns_responses EDNS and DNSSEC passed.\n");
 }
 
+/* 0.7: diff_dns_responses() reads names with expand_wire_name_to_buffer() (dns_wire.c): a name over 255 octets is malformed (it was read), and an
+ * owner whose label holds a '.' is not the name of two labels (both were "a.b." before: a false match) */
+static size_t drn_resp(uint8_t *b, const uint8_t *qname, size_t qlen, const uint8_t *owner, size_t olen) {
+    memset(b, 0, 12);
+    b[0] = 0x12; b[1] = 0x34; b[2] = 0x84; b[5] = 1; b[7] = owner ? 1 : 0;
+    size_t o = 12;
+    memcpy(b + o, qname, qlen); o += qlen;
+    b[o++] = 0; b[o++] = 1; b[o++] = 0; b[o++] = 1;
+    if (owner) {
+        memcpy(b + o, owner, olen); o += olen;
+        static const uint8_t rr[] = { 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+        memcpy(b + o, rr, sizeof(rr)); o += sizeof(rr);
+    }
+    return o;
+}
+
+static void test_dag_replay_diff_names(void) {
+    printf("[TEST] DAG Tools: diff_dns_responses reads names as dns_wire.c does (255 octets, escaped labels)...\n");
+    static uint8_t r1[1024], r2[1024];
+    uint8_t big[257];
+    for (int l = 0; l < 4; l++) { big[l * 64] = 63; memset(big + l * 64 + 1, 'a', 63); }
+    big[256] = 0;
+    diff_result_t d;
+    size_t l1 = drn_resp(r1, big, sizeof(big), NULL, 0), l2 = drn_resp(r2, big, sizeof(big), NULL, 0);
+    r2[1] ^= 1;                                                       /* (another ID: not the "Identical" shortcut) */
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, l1, r2, l2, false, &d);
+    assert(!d.match && strstr(d.diff_desc, "Malformed question section"));
+    static const uint8_t q[] = { 1, 'x', 0 };
+    static const uint8_t one[] = { 3, 'a', '.', 'b', 0 }, two[] = { 1, 'a', 1, 'b', 0 };
+    l1 = drn_resp(r1, q, sizeof(q), one, sizeof(one));
+    l2 = drn_resp(r2, q, sizeof(q), two, sizeof(two));
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, l1, r2, l2, false, &d);
+    assert(d.diff_flags & DIFF_ANSWER_RRSET);
+    l2 = drn_resp(r2, q, sizeof(q), one, sizeof(one));
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, l1, r2, l2, false, &d);
+    assert(d.diff_flags == 0);
+    printf("  -> diff_dns_responses names passed.\n");
+}
+
 static void test_dag_replay_diff_flags_all_bits(void) {
     printf("[TEST] DAG Tools: diff_dns_responses testing all DIFF_* bitmasks...\n");
     uint8_t base_resp[512];
@@ -4000,6 +4042,7 @@ int main(void) {
     test_dag_internal_helpers();
     test_dag_replay_diff_flags_all_bits();
     test_dag_replay_diff_edns_and_dnssec();
+    test_dag_replay_diff_names();
     test_dnstap_other_wire_types();
     test_dag_replay_ignore_ttl_flag();
     test_dag_tsig_client_multiple_algorithms();

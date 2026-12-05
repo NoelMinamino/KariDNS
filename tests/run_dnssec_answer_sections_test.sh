@@ -126,8 +126,22 @@ www IN A 192.0.2.10
 *.out IN CNAME lb.cdn.example.
 EOF
 done
+# dup.test (NSEC) / dup3.test (NSEC3, Opt-Out): a wildcard CNAME at the apex into an insecure delegation (m, no DS) of the same zone; the NSEC
+# that proves n.<zone> is not there (it lies between m and ns1) is the NSEC of m that proves m has no DS (RFC 2181 §5: in the answer once)
+for z in dup.test dup3.test; do
+    cat > "$W/$z.zone" <<EOF
+\$TTL 300
+\$ORIGIN $z.
+@ IN SOA ns1 hostmaster 1 3600 600 86400 60
+@ IN NS ns1
+ns1 IN A 192.0.2.1
+* IN CNAME www.m.$z.
+m IN NS ns.m
+ns.m IN A 192.0.2.53
+EOF
+done
 
-for z in an.test s255.test two.test; do
+for z in an.test s255.test two.test dup.test dup3.test; do
     for k in $(keys "$z" && ls "$W"/K"$z".+*.key); do
         echo "\$INCLUDE $k" >> "$W/$z.zone"
     done
@@ -144,9 +158,11 @@ sign two.test two.bb -3 BB22 -H 0 || { echo "[SKIP] dnssec-signzone failed (two.
     awk '$4 == "NSEC3" || ($4 == "RRSIG" && $5 == "NSEC3")' "$W/two.bb"
 } > "$W/two.test.signed"
 chmod 644 "$W/two.test.signed"
+sign dup.test dup.test.signed || { echo "[SKIP] dnssec-signzone failed (dup.test)"; exit 0; }
+sign dup3.test dup3.test.signed -3 - -H 0 -A || { echo "[SKIP] dnssec-signzone failed (dup3.test, Opt-Out)"; exit 0; }
 
 # trust anchors for delv: the KSK of each zone
-for z in an.test s255.test two.test; do
+for z in an.test s255.test two.test dup.test dup3.test; do
     awk -v z="$z." '/^;/ { next } { for (d = 1; d <= NF && $d != "DNSKEY"; d++); }
                      d < NF && $(d + 1) == 257 { k = ""; for (i = d + 4; i <= NF; i++) k = k $i;
                      printf "trust-anchors { \"%s\" static-key 257 %s %s \"%s\"; };\n", z, $(d + 2), $(d + 3), k }' \
@@ -160,6 +176,8 @@ zone "sec.an.test" { type master; file "$W/sec.an.test.zone"; };
 zone "ins.an.test" { type master; file "$W/ins.an.test.zone"; };
 zone "s255.test" { type master; file "$W/s255.test.signed"; };
 zone "two.test" { type master; file "$W/two.test.signed"; };
+zone "dup.test" { type master; file "$W/dup.test.signed"; };
+zone "dup3.test" { type master; file "$W/dup3.test.signed"; };
 EOF
 
 if "$DAG" an.test SOA @127.0.0.1 -p $PORT +short +nohexdump +tries=1 +time=1 >/dev/null 2>&1; then
@@ -274,9 +292,14 @@ echo "[OK] R-31: 255-octet salt; Flags 1 ignored; one chain (BB22) per answer"
 
 # --- 0.7: a wildcard CNAME whose chain stops before the end (its target is in no zone served here, a referral, a loop) still carries the proof
 # that the name it was expanded for does not exist (RFC 4035 §3.1.3.3, RFC 5155 §7.2.6); the proof is in the Authority section, before the glue ---
-for q in "foo.out.an.test A" "foo.ref.an.test A" "foo.lp.an.test A" "foo.out.two.test A"; do
+for q in "foo.out.an.test A" "foo.ref.an.test A" "foo.lp.an.test A" "foo.out.two.test A" "n.dup.test A" "n.dup3.test A"; do
     grouped $q
 done
+# the referral of the wildcard CNAME into the insecure delegation m: the wildcard's proof and the delegation's proof, each record once (grouped above)
+has n.dup.test A '^AUTHORITY m\.dup\.test\. [0-9]+ IN NSEC ' "n.dup.test: no NSEC of m (no closer match / no DS)"
+has n.dup.test A '^AUTHORITY m\.dup\.test\. [0-9]+ IN NS ' "n.dup.test: the referral to m is missing"
+has n.dup3.test A '^AUTHORITY [^ ]+ [0-9]+ IN NSEC3 ' "n.dup3.test: no NSEC3"
+has n.dup3.test A '^AUTHORITY m\.dup3\.test\. [0-9]+ IN NS ' "n.dup3.test: the referral to m is missing"
 has foo.out.an.test A '^AUTHORITY \*\.out\.an\.test\. [0-9]+ IN NSEC ' "foo.out (target in no served zone): no NSEC proving no closer match"
 has foo.out.an.test A '^AUTHORITY \*\.out\.an\.test\. [0-9]+ IN RRSIG NSEC ' "foo.out: no RRSIG(NSEC)"
 has foo.ref.an.test A '^AUTHORITY \*\.ref\.an\.test\. [0-9]+ IN NSEC ' "foo.ref (a referral after the wildcard): no NSEC proving no closer match"
@@ -317,7 +340,16 @@ s255.test www.s255.test MX
 two.test nx.two.test A
 two.test a.wild.two.test A
 two.test www.two.test MX
+an.test foo.out.an.test A
+an.test foo.ref.an.test A
+an.test foo.lp.an.test A
+two.test foo.out.two.test A
+dup.test n.dup.test A
 EOF
+    # (the wildcard CNAMEs whose chain stops early, 0.7: delv validates the CNAME and its wildcard proof, "fully validated"; it then fails to
+    #  follow the target, which is in no zone here (REFUSED), behind a referral (delv takes this server for a forwarder: "referral from global
+    #  forwarder") or the CNAME loop ("quota reached").  n.dup3.test is not listed: its next closer name lies in an Opt-Out span, so delv calls
+    #  the answer insecure (RFC 5155 9.2), which it rightly is.)
     echo "[OK] delv: $nval answers fully validated"
 else
     echo "[NOTE] delv is not installed: validation of the answers not run"

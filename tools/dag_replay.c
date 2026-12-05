@@ -234,66 +234,23 @@ typedef struct {
     replay_edns_t edns2;
 } diff_scratch_t;
 
+/* The name at offset, lower-cased (the diff compares names without case), through expand_wire_name_to_buffer() (dns_wire.c, 0.7: at most 128
+ * compression pointers and 255 octets per name, nothing cleared per name; this walker cleared an 8 KiB map of visited offsets for each name and
+ * took names of any length).  Characters other than letters, digits and '-' come escaped as in zone files (\. \DDD).  out_name may be NULL; a
+ * name longer than out_cap is cut.  1: read, *next_offset after it; 0: not a name. */
 static size_t expand_wire_name_buf(const uint8_t *pkt, size_t pkt_len, size_t offset,
                                    size_t *next_offset, char *out_name, size_t out_cap) {
-    if (!pkt || offset >= pkt_len) return 0;
-    size_t cur = offset;
-    size_t name_pos = 0;
-    bool jumped = false;
-    uint64_t visited[(65536 + 63) / 64];
-    size_t words_to_clear = (pkt_len + 63) / 64;
-    if (words_to_clear > (65536 + 63) / 64) words_to_clear = (65536 + 63) / 64;
-    memset(visited, 0, words_to_clear * sizeof(uint64_t));
-
+    char buf[DNS_NAME_TEXT_SIZE];
+    size_t next = 0;
     if (out_name && out_cap > 0) out_name[0] = '\0';
-
-    while (cur < pkt_len) {
-        uint8_t len = pkt[cur];
-        if (len == 0) {
-            if (!jumped && next_offset) {
-                *next_offset = cur + 1;
-            }
-            if (out_name && out_cap > 0) {
-                if (name_pos == 0) {
-                    if (out_cap > 1) {
-                        out_name[0] = '.';
-                        out_name[1] = '\0';
-                    }
-                } else {
-                    out_name[name_pos] = '\0';
-                }
-            }
-            return 1;
-        }
-
-        if ((len & 0xC0) == 0xC0) {
-            if (cur + 1 >= pkt_len) return 0;
-            uint16_t ptr = (((uint16_t)(len & 0x3F)) << 8) | pkt[cur + 1];
-            if (ptr >= pkt_len) return 0;
-            if (!jumped) {
-                if (next_offset) *next_offset = cur + 2;
-                jumped = true;
-            }
-            if (visited[ptr / 64] & (1ULL << (ptr % 64))) return 0;
-            visited[ptr / 64] |= (1ULL << (ptr % 64));
-            cur = ptr;
-            continue;
-        }
-
-        if (len > 63 || cur + 1 + len > pkt_len) return 0;
-        cur++;
-        for (uint8_t i = 0; i < len; i++) {
-            char ch = (char)tolower((unsigned char)pkt[cur + i]);
-            if (out_name && name_pos + 2 < out_cap) {
-                out_name[name_pos++] = ch;
-            }
-        }
-        if (out_name && name_pos + 1 < out_cap) {
-            out_name[name_pos++] = '.';
-        }
-        cur += len;
+    if (!pkt || expand_wire_name_to_buffer(pkt, pkt_len, offset, &next, buf, sizeof(buf)) < 0) return 0;
+    if (next_offset) *next_offset = next;
+    if (out_name && out_cap > 0) {
+        size_t i = 0;
+        for (; buf[i] && i + 1 < out_cap; i++) out_name[i] = (char)tolower((unsigned char)buf[i]);
+        out_name[i] = '\0';
     }
-    return 0;
+    return 1;
 }
 
 static size_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size_t offset,
