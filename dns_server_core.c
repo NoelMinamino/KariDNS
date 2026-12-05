@@ -2649,7 +2649,8 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
  * carries a 24-bit number (udp_ipc_t.seq, ipc_reply_flush()), the router hands back the number of the last one it took beside seen_ms
  * (reply_seq_publish(); the router only stores it), and the depth is what the worker sent after it (reply_seq_depth()).  The rate at which the router
  * takes this queue is measured by the worker (reply_depth_wait()): over windows of REPLY_RATE_WIN_MS or more in which frames waited at every check (a
- * check more than REPLY_RATE_GAP_MS after the last one starts a new window: the queue may have emptied unseen), each sample at least REPLY_RATE_MIN
+ * check more than REPLY_RATE_GAP_MS after the last one starts a new window: the queue may have emptied unseen; not when a frame sent before
+ * that check still waits, and the busy pieces of cut windows add up to samples: reply_rate_piece()), each sample at least REPLY_RATE_MIN
  * frames a second, averaged 3/4 old + 1/4 new; a rate not sampled for REPLY_RATE_TTL_MS is forgotten (not known: REPLY_START_RATE stands for it
  * until a new window ends), so a low rate measured under an earlier load cannot close the admission after the load changed (a router that keeps up rarely
  * leaves frames waiting for a whole window, so its rate would never be measured again).  reply_admit() also closes when depth / rate
@@ -2723,31 +2724,61 @@ STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
  * slow zone hold back the reading of others until their park-timeout ends them (at most PARK_ANSWER_BUDGET_MS): what is read then could not be
  * answered in time either.  A worker with queues to several routers (udp-receive frontend) counts every parked UDP query against each of them
  * (the table does not say which queue an entry answers on): it may pause earlier, never later. */
+/* One rate sample: n frames taken in ms of a busy queue; at least REPLY_RATE_MIN, averaged 3/4 old + 1/4 new */
+static void reply_rate_sample(reply_age_t *a, uint32_t n, uint32_t ms, uint32_t now) {
+  uint64_t smp = (uint64_t)n * 1000u / ms;
+  if (smp < REPLY_RATE_MIN) smp = REPLY_RATE_MIN;
+  if (smp > UINT32_MAX / 4) smp = UINT32_MAX / 4;
+  a->rate = a->rate ? (uint32_t)(((uint64_t)a->rate * 3 + smp) / 4) : (uint32_t)smp;
+  a->rate_ms = now;
+}
+
+/* The window ends (nothing waits, or after a gap the queue may have emptied unseen): its busy part, from win_ms to the last check that saw frames
+ * waiting (chk_ms), is kept.  Pieces add up until they cover REPLY_RATE_WIN_MS, then they are one sample; pieces older than REPLY_RATE_TTL_MS are
+ * forgotten.  (Flake 128 fix: a worker that runs in slots shorter than a window -- its CPU starved, the router not -- had every window cut by the
+ * gap rule, so no rate was ever measured and the start rate held it to ~100 frames a slot: 5.8 k in time against 15.5 k, matrix 3w of
+ * planning/results/2026-12-05_flake128/matrix.)  Each piece was busy at every check no more than REPLY_RATE_GAP_MS apart, as a window is */
+static void reply_rate_piece(reply_age_t *a, uint32_t now) {
+  if (!a->win) return;
+  const uint32_t ms = a->chk_ms - a->win_ms, n = (a->chk_taken - a->win_seen) & REPLY_SEQ_MASK;
+  if (ms == 0 || ms >= 0x80000000u || n >= REPLY_SEQ_HALF) return;
+  if (a->acc_ms != 0 && (int32_t)(now - a->acc_t0) >= REPLY_RATE_TTL_MS) a->acc_ms = a->acc_n = 0;
+  if (a->acc_ms == 0) a->acc_t0 = a->win_ms;
+  a->acc_ms += ms;
+  a->acc_n += n;
+  if (a->acc_ms >= REPLY_RATE_WIN_MS) {
+    reply_rate_sample(a, a->acc_n, a->acc_ms, now);
+    a->acc_ms = a->acc_n = 0;
+  }
+}
+
 static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t now, uint32_t owed) {   /* (v: the router's number entry, read once by reply_admit()) */
   if (a->sent == 0) return 0;                                       /* (not a worker thread's queue, or nothing sent yet) */
   if (a->rate != 0 && (int32_t)(now - a->rate_ms) >= REPLY_RATE_TTL_MS) a->rate = 0;   /* (expired: not known) */
   const uint32_t depth = reply_seq_depth(a, (uint32_t)v);
   const uint32_t taken = (a->seq - depth) & REPLY_SEQ_MASK;         /* (the router's number, held to what was sent) */
   const bool gap = a->chk_ms == 0 || (int32_t)(now - a->chk_ms) > REPLY_RATE_GAP_MS;
-  a->chk_ms = now;
+  /* Flake 128 fix: after a gap the window goes on when the router has not yet taken the last frame sent before the last check (chk_seq): the queue
+   * is FIFO, so that frame waited the whole time and the queue never emptied (the worker was only off its CPU).  Otherwise it may have emptied
+   * unseen, and the window starts again, as before */
+  const bool held = a->win && depth != 0 && v != 0 && reply_seq_later(taken, a->chk_seq);
   if (depth == 0 || v == 0) {
+    reply_rate_piece(a, now);
     a->win = false;
-  } else if (!a->win || gap) {
+  } else if (!a->win || (gap && !held)) {
+    reply_rate_piece(a, now);
     a->win = true;
     a->win_ms = now;
     a->win_seen = taken;
   } else if ((int32_t)(now - a->win_ms) >= REPLY_RATE_WIN_MS) {
     const uint32_t ds = (taken - a->win_seen) & REPLY_SEQ_MASK;
-    if (ds < REPLY_SEQ_HALF) {
-      uint64_t smp = (uint64_t)ds * 1000u / (uint32_t)(now - a->win_ms);
-      if (smp < REPLY_RATE_MIN) smp = REPLY_RATE_MIN;
-      if (smp > UINT32_MAX / 4) smp = UINT32_MAX / 4;
-      a->rate = a->rate ? (uint32_t)(((uint64_t)a->rate * 3 + smp) / 4) : (uint32_t)smp;
-      a->rate_ms = now;
-    }
+    if (ds < REPLY_SEQ_HALF) reply_rate_sample(a, ds, (uint32_t)(now - a->win_ms), now);
     a->win_ms = now;
     a->win_seen = taken;
   }
+  a->chk_ms = now;
+  a->chk_seq = a->seq;
+  a->chk_taken = taken;
   const uint64_t n = (uint64_t)depth + owed;
   const uint32_t r = a->rate ? a->rate : (depth ? REPLY_START_RATE : 0);   /* (flake 128: no rate known, frames waiting: the start rate) */
   return r && n ? (uint32_t)((n * 1000u + r - 1) / r) : 0;

@@ -3246,8 +3246,9 @@ static void test_reply_depth(void) {
     for (uint32_t t = 1060; t < 1100; t += 10) (void)reply_depth_wait(&a, 3, 7, t);
     assert(a.rate == 100);
     assert(reply_depth_wait(&a, 3, 7, 1100) == 80 && a.rate == 125);
-    /* a check more than 10 ms after the last one starts a new window (the queue may have emptied meanwhile): no sample */
-    assert(reply_depth_wait(&a, 3, 7, 1120) == 80 && a.win_ms == 1120 && a.rate == 125);
+    /* a check more than 10 ms after the last one: the frame sent last before the last check (30) still waits, so the queue never emptied (FIFO):
+     * the window goes on (flake 128 fix; it started again before) */
+    assert(reply_depth_wait(&a, 3, 7, 1120) == 80 && a.win_ms == 1100 && a.rate == 125);
     /* the router's number ahead of what was sent (not this thread's frames): nothing waits, the window ends; the rate stays */
     reply_seq_publish(3, 7, 40, 1130);
     assert(reply_depth_wait(&a, 3, 7, 1130) == 0 && !a.win && a.rate == 125);
@@ -3255,11 +3256,50 @@ static void test_reply_depth(void) {
     a.seq = 0x500000u + 40; a.sent = 25;
     assert(reply_depth_wait(&a, 3, 7, 1140) == 200 && a.win && a.rate_ms == 1100);   /* (25 at 125/s) */
     /* a rate not sampled for 2 s is forgotten (review of #402: a low rate of an earlier load must not close the admission after it changed): known
-     * at 1100 + 1999, not known at 1100 + 2000 (nothing waits by it); the next window gives a new rate of its own, not averaged with the old one */
-    assert(reply_depth_wait(&a, 3, 7, 3099) == 200 && a.rate == 125 && a.win_ms == 3099);
-    assert(reply_depth_wait(&a, 3, 7, 3100) == 50 && a.rate == 0);            /* (forgotten: 25 at the start rate of 500/s, flake 128) */
-    for (uint32_t t = 3110; t < 3149; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 50);
-    assert(reply_depth_wait(&a, 3, 7, 3149) == 250 && a.rate == 100 && a.rate_ms == 3149);   /* (nothing taken in 50 ms: the floor) */
+     * at 1100 + 1999, not known at 1100 + 2000; the next window gives a new rate of its own, not averaged with the old one.  (The router took the
+     * frame sent last before the check at 1140 and 5 new ones wait: the queue may have emptied, so the window starts again at 3099) */
+    a.seq = (a.seq + 5) & 0xFFFFFFu; a.sent += 5;
+    reply_seq_publish(3, 7, 0x500000u + 40, 3099);
+    assert(reply_depth_wait(&a, 3, 7, 3099) == 40 && a.rate == 125 && a.win_ms == 3099);   /* (5 at 125/s) */
+    assert(reply_depth_wait(&a, 3, 7, 3100) == 10 && a.rate == 0);            /* (forgotten: 5 at the start rate of 500/s, flake 128) */
+    for (uint32_t t = 3110; t < 3149; t += 10) assert(reply_depth_wait(&a, 3, 7, t) == 10);
+    assert(reply_depth_wait(&a, 3, 7, 3149) == 50 && a.rate == 100 && a.rate_ms == 3149);   /* (nothing taken in 50 ms: the floor) */
+    /* flake 128 fix, the rate across a gap: 200 sent, the router took 100; the worker is off its CPU for 300 ms and the router takes 90 meanwhile.
+     * The frame sent last before the check (200) still waits: the window spans the gap, 90 in 300 ms = 300/s, 110 waiting = 367 ms.  Then 50 more are
+     * sent and the router takes up to 200: the queue may have emptied unseen, so a new window starts and the rate stays */
+    memset(&a, 0, sizeof(a));
+    a.seq = 200; a.sent = 200;
+    reply_seq_publish(3, 9, 100, 6000);
+    assert(reply_depth_wait(&a, 3, 9, 6000) == 200 && a.win && a.win_ms == 6000 && a.rate == 0);   /* (100 at the start rate) */
+    reply_seq_publish(3, 9, 190, 6000);
+    assert(reply_depth_wait(&a, 3, 9, 6300) == 34 && a.rate == 300 && a.win_ms == 6300);           /* (10 waiting at 300/s) */
+    a.seq = 250; a.sent = 250;
+    reply_seq_publish(3, 9, 200, 6600);
+    assert(reply_depth_wait(&a, 3, 9, 6600) == 167 && a.win_ms == 6600 && a.rate == 300 && a.acc_ms == 0);   /* (50 at 300/s; no piece: 0 ms) */
+    /* the busy pieces of cut windows add up (a worker that runs 20 ms in every 320, its router keeping up): each slot sends 100, the router takes
+     * 1 a ms while the worker runs and all of it while the worker is off.  Pieces of 20 ms: no sample after 1 or 2 (40 ms: the start rate stands),
+     * one after the third (60 frames in 60 ms = 1000/s) */
+    memset(&a, 0, sizeof(a));
+    uint32_t tk = 1, sq = 100;
+    a.seq = sq; a.sent = sq;
+    for (int slot = 0; slot < 4; slot++) {
+        const uint32_t t0 = 7000 + (uint32_t)slot * 320;
+        reply_seq_publish(3, 10, tk, t0);
+        (void)reply_depth_wait(&a, 3, 10, t0);
+        if (slot < 3) assert(a.rate == 0 && a.acc_ms == (uint32_t)slot * 20 && a.win_ms == t0);
+        for (uint32_t k = 1; k <= 20; k++) {
+            reply_seq_publish(3, 10, tk + k, t0);
+            (void)reply_depth_wait(&a, 3, 10, t0 + k);
+        }
+        tk = sq;                                                               /* (off its CPU: the router takes all) */
+        sq += 100; a.seq = sq; a.sent = sq;
+    }
+    assert(a.rate == 1000 && a.acc_ms == 0);
+    /* pieces older than 2 s are forgotten: 40 ms kept from t, a piece 2 s later starts the sum again */
+    a.rate = 0; a.acc_ms = 40; a.acc_n = 400; a.acc_t0 = 7000;
+    a.win = true; a.win_ms = 9000; a.win_seen = (tk + 20) & 0xFFFFFFu; a.chk_ms = 9010; a.chk_taken = (tk + 30) & 0xFFFFFFu; a.chk_seq = sq;
+    reply_seq_publish(3, 10, sq, 9500);
+    assert(reply_depth_wait(&a, 3, 10, 9500) == 0 && a.acc_ms == 10 && a.acc_n == 10 && a.acc_t0 == 9000 && a.rate == 0);
     /* flake 128: no rate known, the start rate of 500/s: 99 frames waiting = 198 ms, 100 = 200 ms (REPLY_ADMIT_MS: reply_admit() closes); the
      * router's number ahead of what was sent: nothing waits, 0, whatever the rate */
     memset(&a, 0, sizeof(a));
@@ -3352,7 +3392,7 @@ static void test_reply_depth(void) {
     reply_seen_publish(2, 9, sent28);
     ra->rate = 0;
     atomic_store(&g_test_now_ms, T + 250);
-    assert(!reply_admit(&pass, sv[0], 2));
+    assert(!reply_admit(&pass, sv[0], 2) && ra->rate == 100);                  /* (flake 128 fix: frame 32 waited across the gap, nothing taken: the floor) */
     reply_seq_publish(2, 9, 32, sent28);
     assert(reply_admit(&pass, sv[0], 2) && ra->first_ms == 0);
     {
@@ -3361,6 +3401,7 @@ static void test_reply_depth(void) {
         memset(&pt, 0, sizeof(pt));
         pt.nudp = 1000;
         pass.park = &pt;
+        ra->rate = 0;
         assert(reply_admit(&pass, sv[0], 2) && ra->rate == 0);
         pass.park = NULL;
     }

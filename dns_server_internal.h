@@ -350,9 +350,11 @@ typedef struct {
   /* depth-bounded admission (dns_server_core.c reply_depth_wait()), a worker thread's own frames only: seq, the 24-bit number of its last frame that
    * went (0: none yet); sent, the frames that went (held at 2^24: the bound of a depth); rate, the frames per second the router took from this queue
    * (a moving average; 0: not known yet), last sampled at rate_ms; the window it is measured over: since win_ms, from the router's number win_seen,
-   * while every check (the last at chk_ms) saw frames waiting */
+   * while every check (the last at chk_ms) saw frames waiting; chk_seq / chk_taken, the last frame sent and the router's number at that check;
+   * acc_n frames in acc_ms of the busy pieces of ended windows, the first from acc_t0 (flake 128 fix) */
   uint32_t seq, sent, rate, rate_ms;
-  uint32_t win_ms, win_seen, chk_ms;
+  uint32_t win_ms, win_seen, chk_ms, chk_seq, chk_taken;
+  uint32_t acc_n, acc_ms, acc_t0;
   bool win;
 } reply_age_t;
 typedef struct {
