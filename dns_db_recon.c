@@ -381,7 +381,9 @@ static void rt_status(db_recon_status_t *o) {
   o->recon_thread = true;
   o->rt_busy_pct = atomic_load_explicit(&RT.st_busy_pct, memory_order_relaxed);
   o->rt_entries_per_s = atomic_load_explicit(&RT.st_eps, memory_order_relaxed);
-  o->rt_queued = atomic_load_explicit(&RT.tail, memory_order_relaxed) - atomic_load_explicit(&RT.head, memory_order_relaxed);
+  /* head first, with acquire (the consumer stores it with release after it read a tail past it): the tail read after it is not below it.  Clamped all the same: a metric, never a wrap */
+  const uint64_t hd = atomic_load_explicit(&RT.head, memory_order_acquire), tl = atomic_load_explicit(&RT.tail, memory_order_relaxed);
+  o->rt_queued = tl > hd ? tl - hd : 0;
   o->rt_apply_ns_per_entry = atomic_load_explicit(&RT.st_apply_ns, memory_order_relaxed);
   o->rt_entries = atomic_load_explicit(&RT.st_entries, memory_order_relaxed);
   o->rt_pages = atomic_load_explicit(&RT.st_pages, memory_order_relaxed);

@@ -616,7 +616,7 @@ static struct {
   pthread_mutex_t lock;
   int fd;
   off_t end;
-  uint32_t n;                                              /* the ids in use are 1..n */
+  _Atomic uint32_t n;                                      /* the ids in use are 1..n: written under the lock (or by the start, single threaded), read without it by set_get() */
   _Atomic(_Atomic(zone_ext_shared_t *) *) chunk[DBS_SET_CHUNKS];
 } SET = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
 
@@ -803,8 +803,10 @@ void db_store_rx_stats(uint64_t *texts, uint64_t *bytes, uint64_t *capped) {
   *capped = atomic_load_explicit(&RX.capped, memory_order_relaxed);
 }
 
+/* (no lock: SET.n is read relaxed, as a bound only.  The slot of an id is stored with release before n counts the id (set_put_slot(), then n), and read with acquire below: a stale n
+ * returns NULL, and the caller then reads the zone from the database, attach_build()) */
 static zone_ext_shared_t *set_get(uint32_t id) {
-  if (id == 0 || id > SET.n) return NULL;
+  if (id == 0 || id > atomic_load_explicit(&SET.n, memory_order_relaxed)) return NULL;
   uint32_t c = (id - 1) / DBS_SET_CHUNK;
   _Atomic(zone_ext_shared_t *) *ch = atomic_load_explicit(&SET.chunk[c], memory_order_acquire);
   return ch ? atomic_load_explicit(&ch[(id - 1) % DBS_SET_CHUNK], memory_order_acquire) : NULL;
@@ -1039,7 +1041,8 @@ int db_store_test_attach_reserve_fail = 0;                   /* the n-th dir_att
 static struct {
   pthread_mutex_t lock;
   _Atomic(att_tab_t *) tab;
-  size_t live, used;                 /* used = live + tombstones */
+  _Atomic size_t live;               /* written under the lock; read without it (dir_attach_sample(), dir_counters()) as a count only: relaxed (nothing is published through it, the table is: AT.tab) */
+  size_t used;                       /* used = live + tombstones (the lock) */
   size_t floor_cap;                  /* 0.7 M4: the smallest the table is made (att_presize()) */
   uint64_t tabgen;                   /* counts the tables that were put in */
   bool prep, prep_bad;               /* a bigger table is being made outside the lock (att_prep_thread()); the log of the writers could not be kept */
@@ -1156,7 +1159,7 @@ static void att_install_locked(att_tab_t *nt, size_t live, size_t used, att_reti
   att_tab_t *old = atomic_load_explicit(&AT.tab, memory_order_relaxed);
   atomic_store_explicit(&AT.tab, nt, memory_order_release);
   uint64_t ep = rcu_writer_advance_epoch();
-  AT.live = live;
+  atomic_store_explicit(&AT.live, live, memory_order_relaxed);
   AT.used = used;
   AT.tabgen++;
   atomic_fetch_add_explicit(&AT.grows, 1, memory_order_relaxed);
@@ -1239,7 +1242,7 @@ static void *att_prep_thread(void *arg) {
   const uint64_t gen = AT.pgen;
   size_t want = 0;
   if (old && AT.tabgen == gen && !AT.prep_bad && !AT.stopping) {
-    want = att_cap_for(AT.live);
+    want = att_cap_for(atomic_load_explicit(&AT.live, memory_order_relaxed));
     if (want < old->cap) want = old->cap;
     AT.plog_on = true;                                            /* (an element logged from here on was taken out after this read section began: it is not freed before the section ends) */
     AT.plog_n = 0;
@@ -1318,7 +1321,7 @@ static bool att_room_locked(void) {
   att_retired_run_locked(false);
   att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_relaxed);
   if (!t || (AT.used + 1) * 2 > t->cap) {                       /* load above 1/2 (tombstones count): a bigger table, or the same size without the tombstones */
-    if (!att_rehash_locked(att_cap_for(AT.live))) return false;
+    if (!att_rehash_locked(att_cap_for(atomic_load_explicit(&AT.live, memory_order_relaxed)))) return false;
   } else if (!AT.prep && t->cap >= ATT_PREP_MIN_CAP && AT.used * 8 > t->cap * 3) {
     att_prep_start_locked();                                    /* (three eighths full, with the elements or the tombstones: the next table is made outside the lock) */
   }
@@ -1329,7 +1332,8 @@ static bool att_room_locked(void) {
  * and its node allocated before the lock is taken (the memory is not touched: it is zero), and what the table holds by then (nothing, at the start of the server) is moved inside it. */
 static void att_presize(size_t n) {
   pthread_mutex_lock(&AT.lock);
-  const size_t want = att_cap_for(n > AT.live ? n : AT.live);
+  const size_t cur = atomic_load_explicit(&AT.live, memory_order_relaxed);
+  const size_t want = att_cap_for(n > cur ? n : cur);
   AT.floor_cap = want;
   att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_relaxed);
   const bool need = !t || t->cap < want;
@@ -1376,7 +1380,9 @@ static bool dir_attach_put(zdir_elem_t *el) {
   }
   att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_relaxed);
   const uint32_t zid = att_zid(el);
-  if (att_put_into(t, el, zid, &AT.live, &AT.used)) atomic_fetch_add_explicit(&AT.puts, 1, memory_order_relaxed);
+  size_t live = atomic_load_explicit(&AT.live, memory_order_relaxed);
+  if (att_put_into(t, el, zid, &live, &AT.used)) atomic_fetch_add_explicit(&AT.puts, 1, memory_order_relaxed);
+  atomic_store_explicit(&AT.live, live, memory_order_relaxed);
   att_plog_locked(el, zid, true);
   pthread_mutex_unlock(&AT.lock);
   return true;
@@ -1387,13 +1393,15 @@ static void dir_attach_remove(const zdir_elem_t *el) {
   att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_relaxed);
   if (t) {
     const uint32_t zid = att_zid(el);
-    if (att_del_from(t, el, zid, &AT.live)) {
+    size_t live = atomic_load_explicit(&AT.live, memory_order_relaxed);
+    if (att_del_from(t, el, zid, &live)) {
+      atomic_store_explicit(&AT.live, live, memory_order_relaxed);
       atomic_fetch_add_explicit(&AT.removes, 1, memory_order_relaxed);
       att_plog_locked((zdir_elem_t *)(uintptr_t)el, zid, false);
     }
     /* 0.7 store S5: after a mass detach the table is smaller again (1/8 full or less: a table of four times the live elements, the tombstones gone); the old one is freed after the grace period */
-    if (t->cap > ATT_MIN_CAP && AT.live * 8 <= t->cap) {
-      const size_t cap = att_cap_for(AT.live);
+    if (t->cap > ATT_MIN_CAP && live * 8 <= t->cap) {
+      const size_t cap = att_cap_for(live);
       if (cap < t->cap && att_rehash_locked(cap)) atomic_fetch_add_explicit(&AT.shrinks, 1, memory_order_relaxed);
     }
   }
@@ -1408,11 +1416,13 @@ static zdir_elem_t *dir_attach_next(size_t *pos) {
   }
   return NULL;
 }
-/* An element of the attach table at a random place (the random number r), for the cache manager's samples (design 4.4): the first live slot from a random one.  The registry lock is held by the caller, and by
- * every writer of the table, so the table does not change under it. */
+/* An element of the attach table at a random place (the random number r), for the cache manager's samples (design 4.4): the first live slot from a random one.  The registry lock is held by the caller and by
+ * every caller of dir_attach_reserve() / dir_attach_put() / dir_attach_remove(), so no element is put or taken out under it and no retired table is freed (att_retired_run_locked() runs only from
+ * att_room_locked()).  The table itself can still be swapped by att_prep_thread(), which takes AT.lock and not the registry lock: `t` is the table loaded here (not freed before the next
+ * att_room_locked()), and AT.live is a hint only (relaxed: it may already be the count of the next table, which has the same elements). */
 static zdir_elem_t *dir_attach_sample(uint64_t r) {
   const att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_acquire);
-  if (!t || AT.live == 0) return NULL;
+  if (!t || atomic_load_explicit(&AT.live, memory_order_relaxed) == 0) return NULL;
   size_t i = (size_t)(r >> 11) & t->mask;
   for (size_t n = 0; n < t->cap; n++, i = (i + 1) & t->mask) {
     zdir_elem_t *e = atomic_load_explicit(&t->slot[i], memory_order_acquire);
@@ -1427,7 +1437,7 @@ static uint64_t dir_attach_tab_id(void) {
 
 static size_t dir_attach_count(void) {
   pthread_mutex_lock(&AT.lock);
-  size_t n = AT.live;
+  size_t n = atomic_load_explicit(&AT.live, memory_order_relaxed);
   pthread_mutex_unlock(&AT.lock);
   return n;
 }
@@ -1946,7 +1956,7 @@ static uint64_t dir_counters(int what) {
   case 1: return ss.zones_stored;
   case 2: return ss.zones_known;
   case 3: return ss.zones_rejected;
-  case 4: return AT.live;
+  case 4: return atomic_load_explicit(&AT.live, memory_order_relaxed);
   case 5: {                                                  /* slots of the attach table (read inside a section: a retired table is freed once no section can see it) */
     rcu_aux_read_lock();
     const att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_acquire);

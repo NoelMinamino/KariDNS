@@ -2681,7 +2681,18 @@ static void at_scenarios(const dbdir_ops_t *ops) {
     CHECK(at_put(ops, y));
     ops->attach_remove(z);                                                       /* z: re-keyed and hidden: the logged put has the id it had then, not the one it has now */
     at_rekey(z, 5000012);
+    /* (Gemini audit F-05) the count of the table is read with no lock (the cache manager's sample, dir_counters(4)) while the thread puts its table in (att_install_locked(), AT.lock only): an atomic,
+     * else a data race that ThreadSanitizer reports here.  The reads take no lock in between (at_wait_prep() would order them after the write) */
     atomic_store(&g_pp_hold, false);
+    {
+        uint64_t reads = 0;
+        for (int t = 0; t < 2000000 && ops->counters(8) == bg0; t++) {
+            CHECK(ops->counters(4) > 0);
+            CHECK(ops->attach_sample((uint64_t)t * 0x9E3779B97F4A7C15ull) != NULL);
+            reads++;
+        }
+        CHECK(ops->counters(4) > 0 && reads > 0);
+    }
     CHECK(at_wait_prep(ops, false, 20000));
     CHECK(ops->counters(8) == bg0 + 1);                                          /* (the prepared table was put in) */
     rcu_aux_read_lock();
