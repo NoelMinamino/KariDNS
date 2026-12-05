@@ -61,6 +61,7 @@ static pid_t quiet_fork(void) {
 // Internal server core prototypes for testing
 // (perform_config_reload / perform_config_reload_ext / reload_all_zones come from dns_server_internal.h)
 void run_frontend_router(pid_t backend_pid, int router_id);
+bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, const char *dir_buf);
 void backend_sig_handler(int sig);
 void backend_sighup_noop(int sig);
 bool sighup_decide(int drained, bool from_manager, long delivered, bool *last_reload);
@@ -1009,6 +1010,12 @@ static void test_startup_refused_cleanup(void) {
 // ----------------------------------------------------------------------------
 static void test_ensure_priv_dir_safe(void) {
     printf("[TEST] Server Core: ensure_priv_dir_safe security verification...\n");
+
+    /* 0.7 review (Gemini F-53): a checked directory that cannot be opened refuses a start as root (no fall-back to the path); another user goes on */
+    errno = ENOENT;
+    assert(!priv_dir_fd_needed(-1, 0, "pid file", "/var/run/karidns"));
+    assert(priv_dir_fd_needed(-1, 1001, "pid file", "/var/run/karidns"));
+    assert(priv_dir_fd_needed(3, 0, "control socket", "/var/run/karidns"));
 
     // NULL or empty path
     assert(ensure_priv_dir_safe(NULL) == true);
@@ -4482,6 +4489,7 @@ static void test_router_backend_mode(void) {
     atomic_store_explicit(&g_config_db.active, &rcfg, memory_order_release);
     memset(&g_run_identity, 0, sizeof(g_run_identity));             /* (no switch of user: the router runs as the test) */
     const uint64_t bad0 = ipcd_total(IPCD_RREP_BADSOCK), cli0 = ipcd_total(IPCD_RCLI_FULL) + ipcd_total(IPCD_RCLI_ERR);
+    config_set_startup_xfr_sources(NULL);                           /* (no NOTIFY source in the start-up configuration: the NOTIFY part below) */
     pid_t rp = quiet_fork();
     assert(rp >= 0);
     if (rp == 0) {
@@ -4593,6 +4601,88 @@ static void test_router_backend_mode(void) {
     assert(be_wait_readable(g_be_udp_fds[0][0], 5000) == 1);
     assert(be_wait_readable(worker_end, 300) == 0);
     assert(recv(g_be_udp_fds[0][0], buf, sizeof(buf), MSG_DONTWAIT) == 16);
+    /* 0.7 review (Gemini F-02): router 0's NOTIFY channel.  A NOTIFY from a pre-bound source address is sent from that socket; one whose family
+     * is not IPv4 / IPv6 (an AF_UNIX datagram to a local socket), and one from a source that is not a NOTIFY source of the start-up
+     * configuration (the one-off socket), are dropped: before, both were sent */
+    {
+        alignas(udp_ipc_t) uint8_t nm[sizeof(udp_ipc_t) + 12];
+        memset(nm, 0, sizeof(nm));
+        udp_ipc_t *nh = (udp_ipc_t *)(void *)nm;
+        nh->sock_fd_idx = -1;
+        nh->payload_len = 12;
+        memcpy(nm + sizeof(udp_ipc_t), "\x56\x78\x20\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
+        /* from 127.0.0.1 (the listen address: the worker's socket): sent */
+        nh->addr_len = sizeof(struct sockaddr_in);
+        memcpy(&nh->client_addr.sin, &ca, sizeof(ca));
+        nh->has_source_addr = true;
+        nh->source_addr.sin.sin_family = AF_INET;
+        nh->source_addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(send(g_notify_ipc[1], nm, sizeof(nm), 0) == (ssize_t)sizeof(nm));
+        assert(be_wait_readable(c, 5000) == 1);
+        fl = sizeof(from);
+        assert(recvfrom(c, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl) == 12 && memcmp(buf, "\x56\x78", 2) == 0);
+        assert(from.sin_port == htons(P));
+        /* an AF_UNIX destination (a datagram socket whose path fits in the frame's address) from an AF_UNIX "source" */
+        char upath[26];
+        snprintf(upath, sizeof(upath), "/tmp/kfn%d.s", (int)(getpid() % 100000));
+        unlink(upath);
+        int us = socket(AF_UNIX, SOCK_DGRAM, 0);
+        assert(us >= 0);
+        struct sockaddr_un sun;
+        memset(&sun, 0, sizeof(sun));
+        sun.sun_family = AF_UNIX;
+        strlcpy(sun.sun_path, upath, sizeof(sun.sun_path));
+        assert(bind(us, (struct sockaddr *)&sun, (socklen_t)SUN_LEN(&sun)) == 0);
+        chmod(upath, 0666);
+        const size_t ulen = offsetof(struct sockaddr_un, sun_path) + strlen(upath) + 1;
+        assert(ulen <= sizeof(nh->client_addr));
+        memset(&nh->client_addr, 0, sizeof(nh->client_addr));
+        memset(&nh->source_addr, 0, sizeof(nh->source_addr));
+        sun.sun_len = (uint8_t)ulen;
+        memcpy(&nh->client_addr, &sun, ulen);
+        nh->addr_len = (uint16_t)ulen;
+        nh->has_source_addr = true;
+        nh->source_addr.ss_family = AF_UNIX;
+        assert(send(g_notify_ipc[1], nm, sizeof(nm), 0) == (ssize_t)sizeof(nm));
+        /* ::1 from ::1: no pre-bound socket and no NOTIFY source of the start-up configuration (config_set_startup_xfr_sources(NULL) above) */
+        int c6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        struct sockaddr_in6 a6;
+        memset(&a6, 0, sizeof(a6));
+        a6.sin6_family = AF_INET6;
+        a6.sin6_len = sizeof(a6);
+        a6.sin6_addr = in6addr_loopback;
+        socklen_t a6l = sizeof(a6);
+        const bool have6 = c6 >= 0 && bind(c6, (struct sockaddr *)&a6, sizeof(a6)) == 0 && getsockname(c6, (struct sockaddr *)&a6, &a6l) == 0;
+        if (have6) {
+            memset(&nh->client_addr, 0, sizeof(nh->client_addr));
+            memset(&nh->source_addr, 0, sizeof(nh->source_addr));
+            memcpy(&nh->client_addr.sin6, &a6, sizeof(a6));
+            nh->addr_len = sizeof(a6);
+            nh->has_source_addr = true;
+            nh->source_addr.sin6.sin6_family = AF_INET6;
+            nh->source_addr.sin6.sin6_addr = in6addr_loopback;
+            assert(send(g_notify_ipc[1], nm, sizeof(nm), 0) == (ssize_t)sizeof(nm));
+        } else {
+            printf("  (no IPv6 loopback: the one-off source check is not run)\n");
+        }
+        /* a last good one: the router has read the two before it */
+        memset(&nh->client_addr, 0, sizeof(nh->client_addr));
+        memset(&nh->source_addr, 0, sizeof(nh->source_addr));
+        nh->addr_len = sizeof(struct sockaddr_in);
+        memcpy(&nh->client_addr.sin, &ca, sizeof(ca));
+        nh->has_source_addr = true;
+        nh->source_addr.sin.sin_family = AF_INET;
+        nh->source_addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(send(g_notify_ipc[1], nm, sizeof(nm), 0) == (ssize_t)sizeof(nm));
+        assert(be_wait_readable(c, 5000) == 1);
+        assert(recvfrom(c, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl) == 12);
+        const int got_unix = be_wait_readable(us, 300), got6 = have6 ? be_wait_readable(c6, 300) : 0;
+        if (got_unix || got6) printf("  [state] NOTIFY frames the router should have dropped were sent: AF_UNIX %d, ::1 from ::1 %d\n", got_unix, got6);
+        assert(got_unix == 0 && got6 == 0);
+        close(us);
+        unlink(upath);
+        if (c6 >= 0) close(c6);
+    }
     kill(rp, SIGKILL);
     int st;
     waitpid(rp, &st, 0);
@@ -7827,8 +7917,8 @@ static void rl_rewrite_keep_mtime(const char *path, const char *origin, int seri
     struct stat st;
     assert(stat(path, &st) == 0);
     rl_write_zone(path, origin, serial);
-    struct timeval tv[2] = { { st.st_atime, 0 }, { st.st_mtime, 0 } };
-    assert(utimes(path, tv) == 0);
+    struct timespec ts[2] = { st.st_atim, st.st_mtim };   /* (to the nanosecond: a reconfig compares the mtime to the ns, 0.7 review) */
+    assert(utimensat(AT_FDCWD, path, ts, 0) == 0);
 }
 
 static void rl_setup(void) {
@@ -10377,6 +10467,79 @@ static void test_obspage_select_and_totals(void) {
     view_clear_dir(&views[1]);
 }
 
+/* 0.7 review (core#3): the zones of the store that are in memory come after the views' directories; a page that the views' part filled exactly
+ * used to end the listing there (the attach table and the table of the zones that left memory were never listed).  Every page size lists them all. */
+static zdir_elem_t *g_obs_att[2];
+static zdir_elem_t *obs_attach_next(size_t *pos) {
+    while (*pos < 2) {
+        zdir_elem_t *e = g_obs_att[(*pos)++];
+        if (e) return e;
+    }
+    return NULL;
+}
+static uint64_t obs_attach_tab_id(void) { return 0x77; }
+static void test_obspage_select_attach_after_full_page(void) {
+    printf("[TEST] Server Core: obspage_select lists the attached zones after a page that the views filled exactly...\n");
+    enum { N = 4 };
+    static zone_db_entry_t zs[N + 2];
+    static char nm[N + 2][32];
+    zone_db_entry_t *va[N];
+    memset(zs, 0, sizeof(zs));
+    for (int i = 0; i < N + 2; i++) {
+        snprintf(nm[i], sizeof(nm[i]), "z%d.test.", i);
+        zs[i].domain = nm[i];
+        zs[i].view_name = "v";
+    }
+    for (int i = 0; i < N; i++) va[i] = &zs[i];
+    view_snapshot_t views[1];
+    memset(views, 0, sizeof(views));
+    views[0].name = "v";
+    assert(view_set_entries(&views[0], va, N));
+    zone_db_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.views = views;
+    snap.view_count = 1;
+    atomic_init(&snap.reader_count, 1);
+    static zdir_elem_t ea, eb;
+    memset(&ea, 0, sizeof(ea));
+    memset(&eb, 0, sizeof(eb));
+    atomic_store(&ea.entry, &zs[N]);
+    atomic_store(&eb.entry, &zs[N + 1]);
+    g_obs_att[0] = &ea;
+    g_obs_att[1] = &eb;
+    static dbdir_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.attach_next = obs_attach_next;
+    ops.attach_tab_id = obs_attach_tab_id;
+    const dbdir_ops_t *was = atomic_exchange(&g_dbdir, &ops);
+    for (size_t lim = 1; lim <= N + 3; lim++) {
+        char cur[KARIDNS_OBSPAGE_CURSOR_MAX] = "", next[KARIDNS_OBSPAGE_CURSOR_MAX];
+        bool hit[N + 2];
+        memset(hit, 0, sizeof(hit));
+        size_t seen = 0;
+        int pages = 0;
+        do {
+            const zone_db_entry_t **page = NULL;
+            size_t n = 0;
+            assert(obspage_select(&snap, NULL, cur[0] ? cur : NULL, lim, &page, &n, next, sizeof(next)) == 0);
+            assert(n <= lim);
+            for (size_t i = 0; i < n; i++) {
+                int idx = (int)(page[i] - zs);
+                assert(idx >= 0 && idx < N + 2 && !hit[idx]);
+                hit[idx] = true;
+                seen++;
+            }
+            free(page);
+            snprintf(cur, sizeof(cur), "%s", next);
+            pages++;
+        } while (cur[0] && pages < 20);
+        if (seen != N + 2) printf("  [state] page size %zu: %zu of %d zones listed in %d page(s)\n", lim, seen, N + 2, pages);
+        assert(seen == N + 2 && !cur[0]);
+    }
+    atomic_store(&g_dbdir, was);
+    view_clear_dir(&views[0]);
+}
+
 static void test_server_core_rrl_slip_truncation_and_metrics(void) {
     printf("[TEST] Server Core: RRL SLIP truncation and observatory metrics...\n");
 
@@ -10446,6 +10609,7 @@ int main(void) {
     test_fill_observatory_snapshot();
     test_alert_check();
     test_obspage_select_and_totals();
+    test_obspage_select_attach_after_full_page();
     test_find_configured_domain();
     test_ensure_priv_dir_safe();
     test_startup_refused_cleanup();

@@ -7171,15 +7171,20 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
   }
   if (snap && v >= snap->view_count && dbdir()) {                 /* 0.7 S3: the zones of the store that are in memory (the views' directories are done) */
     size_t pos = slot;
-    zdir_elem_t *el = NULL;
-    while (n < limit && scanned < OBSPAGE_SCAN_MAX && (el = dbdir()->attach_next(&pos)) != NULL) {
+    bool att_end = false;   /* only attach_next() saying "no more" ends the table: a page that the views' part (or the scan budget) filled before it was looked at goes on with it */
+    while (n < limit && scanned < OBSPAGE_SCAN_MAX) {
+      zdir_elem_t *el = dbdir()->attach_next(&pos);
+      if (!el) {
+        att_end = true;
+        break;
+      }
       scanned++;
       const zone_db_entry_t *e = zdir_entry(el);
       if (!e || !obs_pattern_ok(pattern, e)) continue;
       page[n++] = e;
     }
     slot = pos;
-    if (!el) done = true;
+    if (att_end) done = true;
     else if (cursor_cap) snprintf(cursor_out, cursor_cap, "%zu.%zu.%llx", snap->view_count, slot, (unsigned long long)dbdir()->attach_tab_id());
   } else if (!snap || v >= snap->view_count) {
     done = true;
@@ -7588,7 +7593,10 @@ void *control_thread_func(void *arg) {
         }
         continue;
       }
-      if (g_control_sock >= 0 && ev_list[i].ident == (uintptr_t)g_control_sock) {
+      /* the filter as well as the ident: the signals (ident = the signal number), the 1 s timer (ident 1) and the user events share the ident space
+       * with the descriptors, and a control socket that is fd 15 took SIGTERM for an accept (1 worker: the Backend then ignored the manager's SIGTERM
+       * and was killed after 10 s) */
+      if (ev_list[i].filter == EVFILT_READ && g_control_sock >= 0 && ev_list[i].ident == (uintptr_t)g_control_sock) {
         // リスニングソケットをノンブロッキング化して accept でのハングを完全防止
         int sflags = fcntl(g_control_sock, F_GETFL, 0);
         if (!(sflags & O_NONBLOCK)) {
@@ -7657,7 +7665,7 @@ void *control_thread_func(void *arg) {
           (void)ctl_send_all(cfd, msg, snprintf_len(mlen, sizeof(msg)));
           c->state = CTRL_STATE_AUTH_WAIT;
         }
-      } else if (ev_list[i].udata == (void*)1) {
+      } else if (ev_list[i].filter == EVFILT_READ && ev_list[i].udata == (void*)1) {   /* (a control connection) */
         int cfd = ev_list[i].ident;
         ctrl_client_t *c = get_ctrl_client(cfd);
         if (!c) continue;
@@ -9355,6 +9363,18 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             syslog(LOG_NOTICE, "[Frontend %d] Received stop command from backend. Shutting down cleanly.", router_id);
             exit(0);
           }
+          /* 0.7 review (Gemini F-02): the Backend is not trusted here (this process is outside capability mode).  A NOTIFY goes to an IPv4 or IPv6
+           * address from a source of the same family (send_single_notify() makes nothing else); before, another family reached socket() and
+           * sendto() of the one-off socket below (an AF_UNIX datagram to a local socket) */
+          const int nfam = msg->client_addr.ss_family;
+          if ((nfam != AF_INET && nfam != AF_INET6) || (msg->has_source_addr && msg->source_addr.ss_family != nfam)) {
+            static _Thread_local log_rl_t rl_nfam;
+            unsigned long held = 0;
+            if (log_rl_ok(&rl_nfam, 1, &held))
+              syslog(LOG_WARNING, "[Frontend %d] Dropping NOTIFY message of address family %d (source %d): not IPv4 or IPv6 (+%lu suppressed in the last second)",
+                     router_id, nfam, msg->has_source_addr ? (int)msg->source_addr.ss_family : -1, held);
+            continue;
+          }
           int target_sock = -1;
           int target_sock_idx = -1;
           if (msg->has_source_addr) {
@@ -9398,7 +9418,20 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
           }
           if (target_sock < 0 && msg->has_source_addr) {
-            int s = socket(msg->source_addr.ss_family, SOCK_DGRAM, 0);
+            /* 0.7 review (Gemini F-02): only a NOTIFY source of the start-up configuration is bound, as the connect broker does for its sources
+             * (config_xfr_source_allowed(); the Backend checks the same before it asks, dns_dynamic_update.c) */
+            uint8_t src16[16] = {0};
+            if (nfam == AF_INET) memcpy(src16, &msg->source_addr.sin.sin_addr, sizeof(msg->source_addr.sin.sin_addr));
+            else memcpy(src16, &msg->source_addr.sin6.sin6_addr, sizeof(msg->source_addr.sin6.sin6_addr));
+            if (!config_xfr_source_allowed(nfam, src16, false)) {
+              static _Thread_local log_rl_t rl_nsrc;
+              unsigned long held = 0;
+              if (log_rl_ok(&rl_nsrc, 1, &held))
+                syslog(LOG_WARNING, "[Frontend %d] Dropping NOTIFY message: its source address is not a NOTIFY source of the start-up configuration "
+                                    "(+%lu suppressed in the last second)", router_id, held);
+              continue;
+            }
+            int s = socket(nfam, SOCK_DGRAM, 0);
             if (s >= 0) {
               int opt_reuse = 1;
               setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt_reuse, sizeof(opt_reuse));
@@ -10175,6 +10208,20 @@ STATIC_TEST bool preflight_xfr_sources(server_config_t *cfg) {
   return true;
 }
 
+/* 0.7 review (Gemini F-53): the directory of the pid file or of the control socket was checked (ensure_priv_dir_safe()) but cannot be opened now
+ * (dir_fd < 0, errno set by the open()).  As root that refuses the start: the file would be made by its path, whose components are looked up again
+ * after the check (a directory above it swapped for a symlink in between redirects the root-owned create / unlink / bind), and the descriptor is
+ * what keeps the check and the use on one directory.  A start as another user keeps the path (it has no rights to lend).  true: go on. */
+STATIC_TEST bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, const char *dir_buf) {
+  if (dir_fd >= 0 || euid != 0) return true;
+  const int e = errno;
+  syslog(LOG_ERR, "[Startup] Refusing to start: the directory '%s' of the %s cannot be opened: %s (as root it is not used by its path)", dir_buf, what,
+         strerror(e));
+  fprintf(stderr, "[ERROR] Refusing to start: the directory '%s' of the %s cannot be opened: %s (as root it is not used by its path)\n", dir_buf, what,
+          strerror(e));
+  return false;
+}
+
 /* The check on the descriptor itself: a directory opened with O_NOFOLLOW is root-owned and not writable by group / other.  The fd that passes is
  * the one the caller then creates files through (openat / bindat), so a path component swapped after the check cannot redirect them. */
 static bool priv_dir_fd_safe(int dfd, const char *dir_buf) {
@@ -10646,6 +10693,12 @@ int main(int argc, char **argv) {
       }
       pid_leaf = effective_pid_file + (slash - dir_buf) + 1;
       pid_dir_fd = open(dir_buf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (geteuid() == 0 ? O_NOFOLLOW : 0));
+      if (!priv_dir_fd_needed(pid_dir_fd, geteuid(), "pid file", dir_buf)) {
+        cleanup_pid_file();
+        free_server_config_fields(&g_config_db.config_a);
+        log_startup_refused();
+        return 1;
+      }
       if (pid_dir_fd >= 0 && geteuid() == 0 && !priv_dir_fd_safe(pid_dir_fd, dir_buf)) {
         close(pid_dir_fd);
         cleanup_pid_file();
@@ -10809,6 +10862,12 @@ int main(int argc, char **argv) {
         return 1;
       }
       dir_fd = open(dir_buf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (geteuid() == 0 ? O_NOFOLLOW : 0));
+      if (!priv_dir_fd_needed(dir_fd, geteuid(), "control socket", dir_buf)) {
+        cleanup_pid_file();
+        free_server_config_fields(&g_config_db.config_a);
+        log_startup_refused();
+        return 1;
+      }
       if (dir_fd >= 0 && geteuid() == 0 && !priv_dir_fd_safe(dir_fd, dir_buf)) {   /* the descriptor used below is the one that is checked */
         close(dir_fd);
         cleanup_pid_file();
