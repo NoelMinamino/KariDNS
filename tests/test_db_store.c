@@ -3749,17 +3749,20 @@ static int run_proto(int phase, const char *dir) {
             static req1_t held[600];
             int nheld = 0;
             int nrq1 = 0, nq = 0, nb = 0, fill_asked = 0;
+            int first_q_after = -1;                                                         /* (the fill's requests read before the first request of a query) */
             for (int i = 0; i < NQ1; i++) {
                 char zn[24];
                 pn_name(zn, sizeof(zn), 2000 + i);
                 CHECK(park_fetch_request(0, "default", zn, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
             }
             struct timespec t0, t1;
+            int64_t el_ms = 0;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             do {
                 if (ch_next(&fetchc, &m, 20) && m.type == KDB_T_FETCH_REQ) {
                     const int zi = pn_index(m.u.fetch_req.name);
                     CHECK_MSG(zi >= 0 && zi < PN, "a request for %s (mode %d)", m.u.fetch_req.name, (int)m.u.fetch_req.mode);
+                    if (m.u.fetch_req.priority == KDB_FETCH_PRIO_QUERY && first_q_after < 0) first_q_after = nb;
                     if (m.u.fetch_req.priority == KDB_FETCH_PRIO_QUERY) {
                         if (nrq1 < 64) {
                             req1_t *q = &rq1[nrq1++];
@@ -3787,9 +3790,13 @@ static int run_proto(int phase, const char *dir) {
                     }
                 }
                 clock_gettime(CLOCK_MONOTONIC, &t1);
-            } while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 600);
+                el_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+                /* (600 ms at least; then on, at most 15 s, until what the checks below need has come: the 16 requests of the queries and a few held bodies of the fill (dzi, hzi, h2i).  The ingest
+                 * thread of a loaded CI VM (FreeBSD 14.4, four tests at once) had issued 1 request of a query and 80 of the fill in the 600 ms; the same on main under load, flake row of PR #412) */
+            } while (el_ms < 600 || ((nq < 16 || nb < 100 || nheld < 4) && el_ms < 15000));
             fill_asked = nb;
-            printf("  40 queries waiting, none answered: %d requests of queries, %d of the fill in 600 ms (places used %u)\n", nq, fill_asked, park_places_used());
+            printf("  40 queries waiting, none answered: %d requests of queries, %d of the fill in %lld ms (places used %u; the first request of a query was read after %d of the fill)\n", nq,
+                   fill_asked, (long long)el_ms, park_places_used(), first_q_after);
             CHECK(nq == 16 && park_places_used() == 16);                                   /* (0.7 first-fill latency: every place is the queries'; the fill takes none) */
             CHECK(fill_asked >= 100);                                                      /* (the fill went on: its fetches are answered and made again, whatever waits) */
             /* (review #279, D) every place is taken: a query for a zone whose body of the fill is on its way waits in the wait queue (the zone's claim held); the fill's body fails (busy): the
