@@ -216,19 +216,19 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
-- **`karidns_auth.bump_serial()` checks the schema it is given in the catalog** (#TBD): it runs as the owner and accepted any schema with tables (or
+- **`karidns_auth.bump_serial()` checks the schema it is given in the catalog** (#413): it runs as the owner and accepted any schema with tables (or
   views) named `domains`, `records` and `karidns_schema_version`, the caller's temporary schema too, where a view can call a function of the caller
   that then ran with the owner's rights; any principal of the API role could do it. The three must now be permanent tables of the owner outside
   the system and temporary schemas, in a schema of the owner, of a superuser or the database owner's `public`, and the principal must hold a grant in the schema before anything there is read. `REVOKE TEMPORARY ON
   DATABASE ... FROM PUBLIC` is recommended (docs/karidns-dbloader.md).
-- **rc scripts of the signer and the WebAdmin** (#TBD): every directory above the signer's work directory (and above a TOTP key directory the
+- **rc scripts of the signer and the WebAdmin** (#413): every directory above the signer's work directory (and above a TOTP key directory the
   WebAdmin's script makes) must belong to root and be closed to others, and `/var/db/karidns-signer` is made root's (0755): the user owned it, and
   could swap the work directory for a symbolic link between the checks and the tmpfs `mount` (or `install -d`, which gives what it finds to the
   user). The package's post-install gives an existing `/var/db/karidns-signer` of the user back to root; without it the start stops with the fix
   (docs/UPGRADING.md). `reload` and `stop` signal the pid of a pid file (written by the service user) only when it is one line with a decimal id of
   a running process of that user: `-1` was every process. The server's `rc.d/karidns` reload without karictl reads the pid only from a regular
   one-line file of root, of a running process.
-- **The audit's summary mode cannot be talked out of its row** (#TBD): a session could set the transaction-local counter of a summary row
+- **The audit's summary mode cannot be talked out of its row** (#413): a session could set the transaction-local counter of a summary row
   (`karidns.as_<md5>`, a custom setting) before its first statement, and the transaction then left no audit row at all. The counter names its row
   now and is believed only when that row is a summary row of the transaction.
 
@@ -346,7 +346,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **karidns-signer** (#TBD): an SOA whose third word is a number too big for 64 bits (a disabled row too) made the PostgreSQL catch-up scan fail with
+- **karidns-signer** (#413): an SOA whose third word is a number too big for 64 bits (a disabled row too) made the PostgreSQL catch-up scan fail with
   "out of range for type bigint", and that scan ran first in every pass and at the start: the daemon stopped signing and daemon(8) restarted it
   every 10 s. The scan skips disabled SOA rows and words of more than 10 digits, and a failing scan is tried again after a backoff while the rest
   goes on. A `[zone]` section applies to the zone when the database writes its name in upper case or with a final dot. A failed `enable` request
@@ -359,7 +359,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   noticed. A SIGHUP whose file does not fit the settings that need a restart is refused; `timeout` is at most 7 days; `NSEC3PARAM` with more than
   65535 iterations is refused; `--check` wants Node 22.13, not 22.0; a zone name too long for BIND's key file names fails with a message.
 
-- **PostgreSQL 16 and later: the documented install by an owner with `CREATEROLE`** (#TBD): the owner becomes an ADMIN-only member of the roles the
+- **PostgreSQL 16 and later: the documented install by an owner with `CREATEROLE`** (#413): the owner becomes an ADMIN-only member of the roles the
   role scripts create, and that membership made it the check role (every write of its own refused at `COMMIT`: "the check role never commits"),
   the signer (its SOA inserts refused) and the API (its grants refused, no summary mode). On 16 and later a membership counts only when it inherits
   the role or allows `SET ROLE`; apply `db/karidns_ext.pgsql.sql` again (it remakes the never-commit triggers).
