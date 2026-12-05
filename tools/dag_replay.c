@@ -398,11 +398,34 @@ static size_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size_t offse
 
 /* A string for a JSON value (RFC 8259 section 7): '"', '\' and the control characters escaped.  The text is the target and the capture
  * path as the user typed them. */
+/* The length of the valid UTF-8 sequence (RFC 3629: shortest form, no surrogates, nothing above U+10FFFF) at p, 0 when there is none. */
+static size_t replay_utf8_len(const unsigned char *p) {
+    if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+    if (p[0] >= 0xE0 && p[0] <= 0xEF) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+        if (p[0] == 0xE0 && p[1] < 0xA0) return 0;
+        if (p[0] == 0xED && p[1] >= 0xA0) return 0;
+        return 3;
+    }
+    if (p[0] >= 0xF0 && p[0] <= 0xF4) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
+        if (p[0] == 0xF0 && p[1] < 0x90) return 0;
+        if (p[0] == 0xF4 && p[1] >= 0x90) return 0;
+        return 4;
+    }
+    return 0;
+}
+
 static void replay_json_str(const char *s) {
     putchar('"');
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
         if (*p == '"' || *p == '\\') printf("\\%c", *p);
         else if (*p < 0x20 || *p == 0x7f) printf("\\u%04x", *p);
+        else if (*p >= 0x80) {
+            size_t n = replay_utf8_len(p);   /* a byte that is no part of valid UTF-8 would make the document invalid (RFC 8259 section 8.1) */
+            if (n == 0) printf("\\u%04x", *p);
+            else { fwrite(p, 1, n, stdout); p += n - 1; }
+        }
         else putchar(*p);
     }
     putchar('"');

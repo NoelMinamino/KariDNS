@@ -652,16 +652,40 @@ ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
     return (ssize_t)got;
 }
 
-/* One SSL_CTX for each connection: a context shared by the queries of a "dag -f" batch kept the CA files and the client certificate of the
- * lines before (a line with +tls-ca=B was verified against A as well, and a line with no certificate sent the one of the line before).
- * The SSL holds its own reference, so the context is released as soon as the SSL exists. */
-static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *server, int port) {
+/* One SSL_CTX for each set of TLS settings (the CA file or the default store, the client certificate and key), not one for the process: a context
+ * shared by the lines of a "dag -f" batch kept the CA files and the certificate of the lines before (a line with +tls-ca=B was verified against A as well,
+ * and a line with no certificate sent the one of the line before).  A few are kept, as dig keeps its one, so that +trace and a batch do not read the CA
+ * file for every connection.  An SSL holds its own reference to its context, so a context dropped from the table lives on until its SSLs are freed. */
+#define TLS_CTX_CACHE 8
+static struct { char key[1100]; SSL_CTX *ctx; } g_tls_ctx[TLS_CTX_CACHE];
+static unsigned g_tls_ctx_next;
+
+static SSL_CTX *tls_ctx_for(const query_opts_t *qo) {
+    char key[1100];
+    snprintf(key, sizeof(key), "%d|%s|%s|%s", qo->tls_verify_default_store ? 1 : 0, qo->tls_ca_file ? qo->tls_ca_file : "",
+             qo->tls_certfile ? qo->tls_certfile : "", qo->tls_keyfile ? qo->tls_keyfile : "");
+    for (int i = 0; i < TLS_CTX_CACHE; i++)
+        if (g_tls_ctx[i].ctx && strcmp(g_tls_ctx[i].key, key) == 0) return g_tls_ctx[i].ctx;
     SSL_library_init();
     SSL_load_error_strings();
     OpenSSL_add_all_algorithms();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return NULL;
     if (!dag_tls_ctx_verify(ctx, qo->tls_ca_file, qo->tls_verify_default_store)) { SSL_CTX_free(ctx); return NULL; }
+    if (qo->tls_certfile && qo->tls_keyfile) {
+        SSL_CTX_use_certificate_file(ctx, qo->tls_certfile, SSL_FILETYPE_PEM);
+        SSL_CTX_use_PrivateKey_file(ctx, qo->tls_keyfile, SSL_FILETYPE_PEM);
+    }
+    unsigned slot = g_tls_ctx_next++ % TLS_CTX_CACHE;
+    if (g_tls_ctx[slot].ctx) SSL_CTX_free(g_tls_ctx[slot].ctx);
+    snprintf(g_tls_ctx[slot].key, sizeof(g_tls_ctx[slot].key), "%s", key);
+    g_tls_ctx[slot].ctx = ctx;
+    return ctx;
+}
+
+static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *server, int port) {
+    SSL_CTX *ctx = tls_ctx_for(qo);
+    if (!ctx) return NULL;
     if (!qo->tls_ca_file && !qo->tls_verify_default_store) {
         static bool warned_no_verify = false;
         if (!warned_no_verify) {
@@ -671,12 +695,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
             warned_no_verify = true;
         }
     }
-    if (qo->tls_certfile && qo->tls_keyfile) {
-        SSL_CTX_use_certificate_file(ctx, qo->tls_certfile, SSL_FILETYPE_PEM);
-        SSL_CTX_use_PrivateKey_file(ctx, qo->tls_keyfile, SSL_FILETYPE_PEM);
-    }
     SSL *ssl = SSL_new(ctx);
-    SSL_CTX_free(ctx);
     if (!ssl) return NULL;
     SSL_set_fd(ssl, tcp_sock);
 
@@ -744,6 +763,23 @@ ssize_t do_tls_recv_response(SSL *ssl, uint8_t *resp, size_t resp_cap) {
     return (ssize_t)total_read;
 }
 
+/* What a cached connection was made with beyond the address: the kind of exchange (TCP, DoT, DoH) and the TLS settings.  A line of a "dag -f" batch
+ * with +keepopen takes the connection of the line before only when all of it is the same: another +tls-ca, certificate or host name, or DoT where
+ * the cache holds DoH, is another connection. */
+static void cache_key_fmt(const query_opts_t *qo, int kind, char *out, size_t cap) {
+    snprintf(out, cap, "%d|%d|%d|%s|%s|%s|%s", kind, qo ? qo->tls_verify_default_store : 0, qo ? qo->doh_tls : 0,
+             qo && qo->tls_ca_file ? qo->tls_ca_file : "", qo && qo->tls_certfile ? qo->tls_certfile : "",
+             qo && qo->tls_keyfile ? qo->tls_keyfile : "", qo && qo->tls_hostname ? qo->tls_hostname : "");
+}
+static bool cache_key_matches(const query_opts_t *qo, int kind) {
+    char k[sizeof(g_cached_conn.key)];
+    cache_key_fmt(qo, kind, k, sizeof(k));
+    return strcmp(k, g_cached_conn.key) == 0;
+}
+static void cache_key_set(const query_opts_t *qo, int kind) {
+    cache_key_fmt(qo, kind, g_cached_conn.key, sizeof(g_cached_conn.key));
+}
+
 ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
                                const uint8_t *pkt, size_t pkt_len,
                                uint8_t *resp, size_t resp_cap, int timeout_sec) {
@@ -756,7 +792,8 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             strcmp(g_cached_conn.server, server) == 0 && g_cached_conn.port == port &&
             g_cached_conn.pref_family == qo->pref_family &&
             strcmp(g_cached_conn.bind_addr, qo->bind_addr) == 0 &&
-            g_cached_conn.bind_port == qo->bind_port) {
+            g_cached_conn.bind_port == qo->bind_port &&
+            cache_key_matches(qo, 1)) {
             sock = g_cached_conn.sock;
             ssl = g_cached_conn.ssl;
             g_last_socket_family = g_cached_conn.family;
@@ -787,6 +824,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             g_cached_conn.family = g_last_socket_family;
             snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
             g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 1);
             g_cached_conn.is_tls = true;
         }
     }
@@ -810,6 +848,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             g_cached_conn.family = g_last_socket_family;
             snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
             g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 1);
             g_cached_conn.is_tls = true;
         }
         if (SSL_write(ssl, len_prefix, 2) <= 0 || SSL_write(ssl, pkt, (int)pkt_len) <= 0) {
@@ -847,6 +886,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
                 g_cached_conn.pref_family = qo->pref_family;
                 snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
                 g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 1);
                 g_cached_conn.is_tls = true;
             }
             if (SSL_write(ssl, len_prefix, 2) <= 0 || SSL_write(ssl, pkt, (int)pkt_len) <= 0) {
@@ -897,6 +937,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
                 g_cached_conn.pref_family = qo->pref_family;
                 snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
                 g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 1);
                 g_cached_conn.is_tls = true;
             }
             if (SSL_write(ssl, len_prefix, 2) <= 0 || SSL_write(ssl, pkt, (int)pkt_len) <= 0) {
@@ -972,7 +1013,8 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
             strcmp(g_cached_conn.server, server) == 0 && g_cached_conn.port == port &&
             g_cached_conn.pref_family == qo->pref_family &&
             strcmp(g_cached_conn.bind_addr, qo->bind_addr) == 0 &&
-            g_cached_conn.bind_port == qo->bind_port) {
+            g_cached_conn.bind_port == qo->bind_port &&
+            cache_key_matches(qo, 2)) {
             sock = g_cached_conn.sock;
             ssl = g_cached_conn.ssl;
             g_last_socket_family = g_cached_conn.family;
@@ -1001,6 +1043,7 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
             g_cached_conn.family = g_last_socket_family;
             snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
             g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 2);
             g_cached_conn.is_tls = qo->doh_tls;
         }
     }
@@ -1129,7 +1172,8 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
             strcmp(g_cached_conn.server, server) == 0 && g_cached_conn.port == port &&
             g_cached_conn.pref_family == qo->pref_family &&
             strcmp(g_cached_conn.bind_addr, qo->bind_addr) == 0 &&
-            g_cached_conn.bind_port == qo->bind_port) {
+            g_cached_conn.bind_port == qo->bind_port &&
+            cache_key_matches(qo, 0)) {
             sock = g_cached_conn.sock;
             g_last_socket_family = g_cached_conn.family;
             reused = true;
@@ -1153,6 +1197,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
             g_cached_conn.family = g_last_socket_family;
             snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
             g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 0);
             g_cached_conn.is_tls = false;
         }
     }
@@ -1178,6 +1223,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
             g_cached_conn.family = g_last_socket_family;
             snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
             g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 0);
             g_cached_conn.is_tls = false;
         }
         if (!tcp_send_all(sock, len_prefix, 2) || !tcp_send_all(sock, pkt, pkt_len)) {
@@ -1207,6 +1253,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
             g_cached_conn.family = g_last_socket_family;
             snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
             g_cached_conn.bind_port = qo->bind_port;
+            cache_key_set(qo, 0);
             g_cached_conn.is_tls = false;
         }
         if (tcp_send_all(sock, len_prefix, 2) && tcp_send_all(sock, pkt, pkt_len)) {

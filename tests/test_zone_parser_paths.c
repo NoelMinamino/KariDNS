@@ -1330,7 +1330,6 @@ static void test_r22_generate_bind(void) {
         "$GENERATE 1-2 q$ ANY x\n",                             /* meta type */
         "$GENERATE 1-2 q$ NOSUCHTYPE x\n",
         "$GENERATE 1-2 \"a b$\" A 192.0.2.1\n",                 /* lhs must stay one token */
-        "$GENERATE 1-2 $$x A 192.0.2.1\n",                      /* lhs must not become a directive */
         "$GENERATE 1-2 h$ A 192.0.2.$$\n",                      /* invalid address via the normal record checks */
         "$GENERATE 1-2 h$ NONE A 192.0.2.1\n",
         "$GENERATE 0-1 h${-1,1,n} A 192.0.2.1\n",               /* negative nibble value */
@@ -2838,7 +2837,7 @@ static void test_review_2026_11_22(void) {
     rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-5 g$ A 192.0.2.1\n$GENERATE 1-6 k$ A 192.0.2.1\n",
               ZONE_GENERATE_TOTAL_MAX - 10, 0, NULL, false, "more than 1000000 generated records");
     rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-9 g$ A 192.0.2.1\n", 0, 10, NULL, true, NULL);   /* 1 + 9 */
-    rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-10 g$ A 192.0.2.1\n", 0, 10, NULL, false, "max-records 10");
+    rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-100000 g$ A 192.0.2.1\n", 0, 10, NULL, false, "max-records 10");   /* (the backstop: twice the limit and 64 Ki; the exact limit is zone_arena_check_limits()) */
     rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-100001 g$ A 192.0.2.1\n", 0, 0, NULL, false, "100000 per statement");
     /* Z-2: a NUL byte in the text is an error (the records after it were lost), also in tinydns data */
     {
@@ -2914,27 +2913,47 @@ static void test_audit_gemini_zone(void) {
     rv_expect(text, 0, 10, NULL, false, "line break");
     snprintf(text, sizeof(text), "%s$GENERATE 1-2 a$ A \"192.0.2.1;\\\n$$ORIGIN injected.example.;\\\nb$ A 192.0.2.2\"\n", head);
     rv_expect(text, 0, 0, NULL, false, "line break");
-    snprintf(text, sizeof(text), "%s$GENERATE 1-2 $$ORIGIN A 192.0.2.1\n", head);   /* a directive from the lhs */
-    rv_expect(text, 0, 0, NULL, false, "single owner");
     snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ A \"192.0.2.$\"\n$GENERATE 1-2 t$ TXT \"x;y\"\n", head);   /* a quoted rhs still goes */
     rv_expect(text, 0, 0, NULL, true, NULL);
-    /* the record cap holds while the text is read: lines ended by CR alone, and a $GENERATE far over the cap, stop at the cap with bounded memory */
+    /* the record cap while the text is read is a backstop for memory (twice the limit and 64 Ki records), not the limit: the records that are left
+     * out later (out of the zone) count for the limit only if they stay, as in BIND.  Lines ended by CR alone and a $GENERATE far over it stop. */
     {
-        char cr[4096] = "$ORIGIN example.\r$TTL 60\r@ SOA ns h 1 2 3 4 5\r@ NS ns\r";
-        for (int i = 0; i < 40; i++) {
-            char l[64];
-            snprintf(l, sizeof(l), "h%d A 192.0.2.1\r", i);
-            strlcat(cr, l, sizeof(cr));
-        }
-        rv_expect(cr, 0, 10, NULL, false, "too many records (limit 10)");
-        rv_expect(cr, 0, 100, NULL, true, NULL);
+        rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nw A 192.0.2.2\nout.other. A 192.0.2.3\n", 0, 4, NULL, true, NULL);
+        size_t cap = 2000000;
+        char *cr = malloc(cap);
+        assert(cr);
+        size_t n = (size_t)snprintf(cr, cap, "$ORIGIN example.\r$TTL 60\r@ SOA ns h 1 2 3 4 5\r@ NS ns\r");
+        for (int i = 0; i < 70000; i++) n += (size_t)snprintf(cr + n, cap - n, "h%d A 192.0.2.1\r", i);
         zt_t z;
-        rv_load(&z, cr, strlen(cr), 0, 10, NULL);
-        assert(z.rc < 0 && z.arena.count <= 10);
+        rv_load(&z, cr, n, 0, 10, NULL);
+        assert(z.rc < 0 && z.err.error_message && strstr(z.err.error_message, "too many records (limit 10)"));
+        assert(z.arena.count <= 2 * 10 + 65536);
+        assert(z.err.error_offset < n);                        /* the owner of the record, a place in the text */
         zt_free(&z);
+        rv_load(&z, cr, n, 0, 100000, NULL);
+        assert(z.rc >= 0);
+        zt_free(&z);
+        free(cr);
         snprintf(text, sizeof(text), "%s$GENERATE 1-100000 g$ A 192.0.2.1\n", head);
         rv_load(&z, text, strlen(text), 0, 1000, NULL);
-        assert(z.rc < 0 && z.arena.count <= 1000);
+        assert(z.rc < 0 && z.arena.count <= 2 * 1000 + 65536);
+        zt_free(&z);
+    }
+    /* BIND reads the $GENERATE line again as text: a parenthesis in it is "unbalanced parentheses"; a lhs of $$ORIGIN is the owner \$ORIGIN */
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 ( a$ A 192.0.2.1 )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s($GENERATE 1-3 a$ A 192.0.2.1)\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ A ( 192.0.2.1 )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT \"( x\"\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    {
+        zt_t z;
+        snprintf(text, sizeof(text), "%s$GENERATE 1-2 $$ORIGIN A 192.0.2.1\n", head);
+        zt_load(&z, text);
+        ASSERT_PARSED(&z);
+        assert(zt_find(&z, "$ORIGIN.example.", 1) != NULL && zt_count(&z, NULL, 1) == 2);
         zt_free(&z);
     }
     /* F-34: "\#" and nothing after it (RFC 3597 section 5: the length is required) */
@@ -2970,7 +2989,13 @@ static void test_audit_gemini_zone(void) {
         ASSERT_PARSED(&z);
         dns_record_t *soa = zt_find(&z, "example.", 6);
         uint32_t s = 0;
-        assert(soa && soa->generic_data && dns_record_soa_serial(soa, &s) && s == 7);
+        assert(soa && !soa->generic_data && soa->rdata_count == 7 && strcmp(soa->rdata[2], "7") == 0 && strcmp(soa->rdata[0], "ns.") == 0 && strcmp(soa->rdata[1], "h.") == 0);
+        assert(dns_record_soa_serial(soa, &s) && s == 7);
+        zt_free(&z);
+        zt_load(&z, "$ORIGIN example.\n$TTL 60\n@ NS ns\n@ SOA \\# 27 026e7300016800000000070000000100000001000000010000 0001\n");   /* one token and a rest */
+        ASSERT_PARSED(&z);
+        soa = zt_find(&z, "example.", 6);
+        assert(soa && soa->rdata_count == 7 && strcmp(soa->rdata[2], "7") == 0 && strcmp(soa->rdata[6], "1") == 0);
         zt_free(&z);
         zt_load(&z, "$ORIGIN example.\n$TTL 60\n@ NS ns\n@ SOA ns h 12 2 3 4 5\n");
         ASSERT_PARSED(&z);

@@ -488,6 +488,33 @@ static void zone_generic_rdata_error(parse_context_t *ctx, const char *type, con
   }
 }
 
+/* An SOA written in the RFC 3597 form ("SOA \# 27 ..."): BIND reads the octets into the record, and it is the same record as the text one.  Here the octets
+ * (mname, rname, five 32-bit numbers: RFC 1035 section 3.3.13; no compression in this form, RFC 3597 section 4) become the seven text fields, so that
+ * everything that reads the SOA of a zone (serial, timers, lint, UPDATE, transfers) sees the text form. */
+static bool zone_generic_soa_to_text(zone_arena_t *arena, dns_record_t *rec) {
+  char mn[DNS_NAME_TEXT_SIZE], rn[DNS_NAME_TEXT_SIZE];
+  size_t n1 = 0, n2 = 0;
+  const uint8_t *d = rec->generic_data;
+  if (!d || expand_wire_name_to_buffer(d, rec->generic_len, 0, &n1, mn, sizeof(mn)) < 0 ||
+      expand_wire_name_to_buffer(d, rec->generic_len, n1, &n2, rn, sizeof(rn)) < 0 || n2 + 20 != rec->generic_len)
+    return false;
+  char num[5][16];
+  for (int k = 0; k < 5; k++) {
+    const uint8_t *q = d + n2 + 4 * k;
+    snprintf(num[k], sizeof(num[k]), "%u", ((unsigned)q[0] << 24) | ((unsigned)q[1] << 16) | ((unsigned)q[2] << 8) | q[3]);
+  }
+  char *f[7] = { arena_strdup(arena, mn), arena_strdup(arena, rn), NULL, NULL, NULL, NULL, NULL };
+  for (int k = 0; k < 5; k++) f[2 + k] = arena_strdup(arena, num[k]);
+  for (int k = 0; k < 7; k++)
+    if (!f[k]) return false;
+  if (!arena_record_alloc_rdata(arena, rec, 7)) return false;
+  for (int k = 0; k < 7; k++) rec->rdata[k] = f[k];
+  rec->rdata_count = 7;
+  rec->generic_data = NULL;
+  rec->generic_len = 0;
+  return true;
+}
+
 /* B9a: the PowerDNS record types ALIAS and LUA.  Neither is an IETF type; PowerDNS keeps them as TYPE65401 (ALIAS: RDATA =
  * the target name, uncompressed) and TYPE65402 (LUA: RDATA = the 16-bit type, then the code as <character-string>s) and sends
  * them like that in a zone transfer (design 3.6b), so a zone file written with the mnemonics is turned into exactly that
@@ -736,9 +763,17 @@ static int process_include(char **fields, int field_idx, zone_arena_t *arena,
     return rc;
 }
 
+/* The most records the text may make while it is read: a backstop for memory, not the limit.  The exact max-records is zone_arena_check_limits(),
+ * after the records that are left out (out of the zone, not encodable) are gone, as BIND counts; a zone of 4 records and one out of the zone
+ * loads with max-records 4.  Twice the limit and 64 Ki records leave room for such records, and a text far over is stopped here. */
+static size_t parse_records_backstop(const parse_context_t *ctx) {
+    if (!ctx || !ctx->max_records) return 0;
+    return ctx->max_records > SIZE_MAX / 4 ? SIZE_MAX / 2 : 2 * ctx->max_records + 65536;
+}
+
 dns_record_t *arena_alloc_record(zone_arena_t *arena, parse_context_t *ctx, const char *err_pos, const char *buf) {
-    /* the cap of the zone (max-records) holds while the text is read, for every record (a line, $GENERATE, $INCLUDE): not built first and counted after */
-    if (ctx && ctx->max_records && arena->count >= ctx->max_records) {
+    /* the backstop of memory holds while the text is read, for every record (a line, $GENERATE, $INCLUDE) */
+    if (ctx && ctx->max_records && arena->count >= parse_records_backstop(ctx)) {
         if (ctx->err_out) {
             snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "too many records (limit %zu)", ctx->max_records);
             ctx->err_out->error_message = ctx->err_out->detail;
@@ -1131,7 +1166,7 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
             generate_error(ctx, "$GENERATE: the zone asks for more than 1000000 generated records in all", fields[1], cur_buf);
             return -1;
         }
-        if (ctx->max_records && arena->count + count > ctx->max_records) {
+        if (ctx->max_records && arena->count + count > parse_records_backstop(ctx)) {
             if (ctx->err_out)
                 snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "$GENERATE: %llu more records would make the zone larger than "
                          "max-records %zu", (unsigned long long)count, ctx->max_records);
@@ -1149,6 +1184,11 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
                            fields[2], cur_buf);
             return -1;
         }
+        if (lhs_buf[0] == '$' && lhs_len + 2 < sizeof(lhs_buf)) {   /* an owner "$ORIGIN" is a name, as in BIND (\$ORIGIN.zone.), not a directive */
+            memmove(lhs_buf + 1, lhs_buf, lhs_len + 1);
+            lhs_buf[0] = '\\';
+            lhs_len++;
+        }
         if (!generate_lhs_is_single_token(lhs_buf)) {
             generate_error(ctx, "$GENERATE lhs must expand to a single owner name", fields[2], cur_buf);
             return -1;
@@ -1157,6 +1197,10 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
         if (rhs_len == (size_t)-1) {
             generate_error(ctx, local_err.error_message ? local_err.error_message : "$GENERATE rhs expansion failed",
                            rhs_tmpl, cur_buf);
+            return -1;
+        }
+        if (strpbrk(rhs_buf, "()")) {   /* BIND reads the expanded rhs as text again: a parenthesis is "unbalanced" there, quoted or not */
+            generate_error(ctx, "unbalanced parentheses (in the rhs of $GENERATE)", rhs_tmpl, cur_buf);
             return -1;
         }
         /* One value makes one line, so one record.  A "\<LF>" inside the quoted rhs gets here as a line break and the text after it
@@ -1197,7 +1241,7 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
             return -1;
         }
         /* the count the caps were checked with is one record per value: hold the loop to it */
-        if (arena->count - before > 1 || (ctx && ctx->max_records && arena->count > ctx->max_records)) {
+        if (arena->count - before > 1 || (ctx && ctx->max_records && arena->count > parse_records_backstop(ctx))) {
             generate_error(ctx, "$GENERATE made more records than its range", fields[0], cur_buf);
             return -1;
         }
@@ -1447,6 +1491,7 @@ static int parse_zone_buffer_run(char *buf, size_t size, zone_arena_t *arena, pa
     return -1;
   char *p = buf, *end = buf + size;
   int in_parens = 0, in_quotes = 0, field_idx = 0;
+  bool line_paren = false;          /* a '(' was read in this record (a $GENERATE line may have none: BIND, "unbalanced parentheses") */
   bool is_tag_def_line = false;
   bool owner_inherited = false;     /* fields[0] is the owner of the record before (a line that starts with a blank), not text of this line */
   char *fields[MAX_FIELDS], *token_start = NULL;
@@ -1459,6 +1504,7 @@ STATE_START_LINE:
   rec_line = line_no;
   if (ctx && !ctx->in_generate) ctx->cur_line = rec_line;   /* (the line of the record being read: an error says it, parse_zone_buffer()) */
   field_idx = 0;
+  line_paren = false;
   in_quotes = 0;
   is_tag_def_line = false;
   owner_inherited = false;
@@ -1537,6 +1583,7 @@ STATE_FIND_TOKEN:
       return -1;
     }
     in_parens = 1;
+    line_paren = true;
     *p++ = '\0';
     goto STATE_FIND_TOKEN;
   }
@@ -1677,6 +1724,7 @@ STATE_FIND_TOKEN:
       return -1;
     }
     in_parens = 1;
+    line_paren = true;
     goto STATE_FIND_TOKEN;
   }
   if (delimiter == ')') {
@@ -1753,6 +1801,14 @@ PROCESS_RECORD:
         goto DONE;
     }
     if (fields[0][0] == '$' && strcasecmp(fields[0], "$GENERATE") == 0) {
+        if (line_paren) {   /* BIND (master.c generate(), the line is read again as text): "unbalanced parentheses" */
+            if (ctx && ctx->err_out) {
+                ctx->err_out->error_message = "unbalanced parentheses (a $GENERATE statement has none)";
+                ctx->err_out->error_offset = (size_t)(fields[0] - buf);
+                ctx->err_out->token_length = strlen(fields[0]);
+            }
+            return -1;
+        }
         if (process_generate(fields, field_idx, arena, ctx, st, buf) != 0)
             return -1;
         if (p < end)
@@ -1939,7 +1995,7 @@ PROCESS_RECORD:
     }
     return -1;
   }
-    dns_record_t *rec = arena_alloc_record(arena, ctx, p, buf);
+    dns_record_t *rec = arena_alloc_record(arena, ctx, owner_inherited ? scan : fields[0], buf);
     if (!rec) return -1;
     rec->ecs_subnet_tag = *ecs_tag_io;
     rec->bind_location_tag = *loc_tag_io;
@@ -2323,6 +2379,10 @@ PROCESS_RECORD:
       rec->generic_data = (uint8_t *)"";
     }
     free(tmp);
+    if (rec->type_code == 6 && rec->generic_data && rec->generic_len > 0 && !zone_generic_soa_to_text(arena, rec)) {
+      zone_generic_rdata_error(ctx, type_src, buf, "The SOA RDATA does not hold two names and five numbers");
+      return -1;
+    }
   } else if (rec->type) {
     if (rec->type_code == 5 || rec->type_code == 12 || rec->type_code == 2 ||
         rec->type_code == 39 || rec->type_code == 23 || 

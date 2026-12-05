@@ -421,7 +421,7 @@ typedef struct {
      * +padding で付けた PADDING を長さなしで表示する (レンダリング前のメッセージを表示するため)。 */
     bool msg_is_query;
     bool query_auto_padding;
-    bool parse_diag_done;   /* run_test() already printed the parse diagnostics before the banner */
+    bool parse_diag_done;   /* run_test() already printed the parse diagnostics before the banner */
     bool query_header_only; /* +header-only: the query had no question section, so the answer has none either (no warning) */
 } display_opts_t;
 
@@ -474,6 +474,7 @@ typedef struct {
     char bind_addr[64];
     int bind_port;
     bool is_tls;
+    char key[1100];   /* the kind of exchange (TCP, DoT, DoH) and the TLS settings it was made with (dag_transport.c cache_key_fmt()) */
 } tcp_conn_cache_t;
 
 extern tcp_conn_cache_t g_cached_conn;

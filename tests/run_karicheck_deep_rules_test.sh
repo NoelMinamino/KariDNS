@@ -468,6 +468,26 @@ else
     echo "OK"
 fi
 
+# An SOA in the RFC 3597 form is the same record as the text one: valid, the serial is read from its octets, no lint warning
+SOA_NUMS=$(printf '%08x%08x%08x%08x%08x' 2026092401 7200 3600 1209600 3600)
+cat <<EOF > "$TMP_DIR/soa_generic.zone"
+\$ORIGIN example.com.
+\$TTL 3600
+@       IN SOA   \\# 61 036e7331076578616d706c6503636f6d00 0a686f73746d6173746572076578616d706c6503636f6d00 $SOA_NUMS
+@       IN NS    ns1.example.com.
+ns1     IN A     192.0.2.1
+EOF
+TEST_COUNT=$((TEST_COUNT + 1))
+echo -n "Test $TEST_COUNT: an SOA in the \\# form is valid and without a warning ... "
+"$KARICHECK" zone example.com "$TMP_DIR/soa_generic.zone" > "$TMP_DIR/out.txt" 2>&1 || true
+if grep -q "is valid" "$TMP_DIR/out.txt" && ! grep -q "WARNING\|ERROR" "$TMP_DIR/out.txt"; then
+    echo "OK"
+else
+    echo "FAIL"
+    cat "$TMP_DIR/out.txt" >&2
+    FAILED=$((FAILED + 1))
+fi
+
 # Non-existent zone file path
 TEST_COUNT=$((TEST_COUNT + 1))
 echo -n "Test $TEST_COUNT: karicheck zone with non-existent file ... "
