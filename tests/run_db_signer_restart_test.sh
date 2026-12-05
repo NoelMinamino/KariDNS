@@ -11,6 +11,9 @@
 #   R2  (d) a restart of the loader alone (the supervisor starts it again): the Backend keeps the signed version (in memory, or its image) and the zone waits
 #       again, in both modes.  Before (d) the new loader's full comparison sent the unsigned version (store none) or released the hold (store).
 #   R3  the signer's metadata is removed while the server is down: the zone does not wait any more, its version is read as it is after the start.
+#   R5  (store only) the zone changes while the server is down and the change log loses the rows after the Backend's cursor (a gap): the start lists every
+#       zone (a manifest pass).  The signed version (the image) keeps serving and the zone waits.  Before the fix the Backend dropped KDB_EF_HOLD of the
+#       MANIFEST entries (dns_db_recon.c rt_page()): the pass fetched and served the version the signer had not signed.
 #   R4  a signer that keeps a zone waiting is said: KARIDNS_SIGNER_STUCK_MS (a wrapper of the loader sets it) makes the hourly WARNING come after 2 s.
 #   C1  (c) `store none` + memory-limit: a big zone of the signer whose change waits stays in memory while a sweep over 200 other zones takes everything
 #       else out (dbstatus "held there", "held in memory now: 1 zone(s)", the WARNING that the holds keep the zones above memory-limit) and every zone of the
@@ -232,6 +235,25 @@ run_mode() {   # run_mode on|none
     start_server
     wait_ans www.sg.test 192.0.2.23 10 && pass "no longer the signer's: its version is read as it is after the start" || { fail "the zone that lost the signer's metadata is still held (got '$(qa www.sg.test)')"; dbst sg.test | sed 's/^/         /'; }
     wait_dbst "waiting for the signer" 1 && { fail "the zone still waits"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+    stop_server
+    [ "$1" = on ] || return 0
+
+    echo "== store $1: R5 a change while the server is down, and the change log has a gap: the start lists every zone (a manifest pass)"
+    sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'sg.test'"
+    signed sg.test 4
+    start_server
+    wait_ans www.sg.test 192.0.2.23 10 && pass "the signer's zone is served (signed at serial 4)" || fail "sg.test is not served (got '$(qa www.sg.test)')"
+    stop_server
+    change sg.test 4 5 192.0.2.24
+    sq "DELETE FROM karidns_changes WHERE seq < (SELECT max(seq) FROM karidns_changes)"      # (rows after the Backend's cursor were pruned: a gap)
+    start_server
+    kari_wait_log "$LOG" "a manifest pass starts" 10 && pass "the gap makes the loader list every zone" || { fail "no manifest pass after the gap"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
+    # before the fix the MANIFEST entry lost KDB_EF_HOLD in the Backend (rt_page()): the version the signer has not signed was fetched and served
+    wait_ans www.sg.test 192.0.2.23 5 && stays_ans www.sg.test 192.0.2.23 4 && pass "the pass keeps the signed version (the image) serving" || fail "the pass served the version the signer has not signed (got '$(qa www.sg.test)')"
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits for the signer" || { fail "sg.test does not wait after the pass"; dbst | sed 's/^/         /'; }
+    signed sg.test 5
+    $KCTL reload sg.test > /dev/null 2>&1
+    wait_ans www.sg.test 192.0.2.24 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
     stop_server
 }
 

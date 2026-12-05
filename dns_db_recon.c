@@ -315,6 +315,7 @@ static void rt_page(const rt_item_t *it, int64_t *apply_ns, uint64_t *entries) {
       re->time = e->stamp_time;
       re->has_serial = e->has_serial;
       re->serial = e->serial;
+      re->hold = e->hold;                                   /* (signer-wait: as a CHANGES upsert, on_changes(); a pass entry is never FORCE, the decoder refuses the bit) */
       k++;
     }
     if (k == 0) break;
