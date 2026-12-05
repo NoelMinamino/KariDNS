@@ -817,6 +817,23 @@ static void test_database_block(void) {
     expect_reject("sqlite3 without database-file", "options { database { driver sqlite3; }; };");
     expect_reject("alias-resolver not an address", DBP "alias-resolver { example.test; }; }; };");
     expect_reject("acl-ceiling undefined key", DBP "acl-ceiling { key \"nokey\"; }; }; };");
+    /* a flat list cannot say "not this key" or "everything but": a key inside !{ } would have become an allowed key, an any inside
+     * it was dropped (and "acl x { !key k; any; }" came out as "any") */
+#define CEIL_KEY "key \"untrusted\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };"
+    expect_reject("acl-ceiling: a key inside a negated list", CEIL_KEY DBP "acl-ceiling { !{ key \"untrusted\"; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: an any inside a negated list", DBP "acl-ceiling { !{ any; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: !{ !any; }", DBP "acl-ceiling { !{ !any; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: an acl with a negated key and an any",
+                  CEIL_KEY "acl x { !key \"untrusted\"; any; };" DBP "acl-ceiling { x; }; }; };");
+    expect_reject("acl-ceiling: an acl with an any inside a negated list",
+                  "acl x { !{ 10.0.0.0/8; any; }; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };");
+    expect_reject("ecs-trusted-resolvers: an acl with a negated key",
+                  CEIL_KEY "acl x { !key \"untrusted\"; any; }; options { ecs-trusted-resolvers { x; }; };");
+    {   /* what stays: !{ !X; } is X, a negated list of addresses, and an acl of plain entries */
+        server_config_t okc;
+        if (parse_ok(DBP "acl-ceiling { !{ !10.0.0.0/8; }; 192.0.2.0/24; }; }; };", &okc)) free_server_config_fields(&okc);
+        if (parse_ok("acl x { 192.0.2.0/24; !10.0.0.0/8; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
+    }
     expect_reject("block twice", DBP "}; database { driver sqlite3; database-file \"/x\"; }; };");
 
     /* driver / option consistency (7.1) */
@@ -2946,6 +2963,54 @@ static void test_alias_resolver_option(void) {
         zone_ext_shared_unref(sh);
     }
     expect_db_reject("alias-resolver { example.test; };", NULL);
+    {   /* the value in the settings text is hostile input: it is in neither the returned error nor the diagnostics of stderr (report_bad_value()) */
+        char path[] = "/tmp/cfgd_stderr_XXXXXX";
+        int tfd = mkstemp(path);
+        CHECK(tfd >= 0);
+        fflush(stderr);
+        int saved = dup(2);
+        if (tfd >= 0) dup2(tfd, 2);
+        const char *evil = "alias-resolver { \"evil-value-x\"; };";
+        zone_ext_shared_t *bad = db_settings_parse(evil, strlen(evil), err, sizeof(err));
+        fflush(stderr);
+        if (saved >= 0) { dup2(saved, 2); close(saved); }
+        char seen[2048] = "";
+        if (tfd >= 0) {
+            lseek(tfd, 0, SEEK_SET);
+            ssize_t got = read(tfd, seen, sizeof(seen) - 1);
+            if (got > 0) seen[got] = '\0';
+            close(tfd);
+            unlink(path);
+        }
+        CHECK(bad == NULL);
+        CHECK(strstr(err, "evil-value-x") == NULL && strstr(seen, "evil-value-x") == NULL);
+        if (bad) zone_ext_shared_unref(bad);
+    }
+}
+
+/* the settings text of a database zone has the cap of the file zones on also-notify (KARIDNS_ALSO_NOTIFY_MAX), and rate-limit exempt-clients
+ * entries that do not parse are an error */
+static void test_db_also_notify_cap_and_exempt_clients(void) {
+    printf("[TEST] also-notify cap in database settings, rate-limit exempt-clients entries...\n");
+    char err[200];
+    static char text[KARIDNS_ALSO_NOTIFY_MAX * 24 + 64];
+    for (int n = KARIDNS_ALSO_NOTIFY_MAX; n <= KARIDNS_ALSO_NOTIFY_MAX + 1; n++) {
+        size_t len = (size_t)snprintf(text, sizeof(text), "also-notify { ");
+        for (int i = 0; i < n; i++) len += (size_t)snprintf(text + len, sizeof(text) - len, "10.%d.%d.1; ", i / 250, i % 250);
+        snprintf(text + len, sizeof(text) - len, "};");
+        if (n == KARIDNS_ALSO_NOTIFY_MAX) {
+            zone_ext_shared_t *sh = db_parse_quiet(text, err, sizeof(err));
+            CHECK(sh != NULL && sh->ext.also_notify_count == KARIDNS_ALSO_NOTIFY_MAX);
+            if (sh) zone_ext_shared_unref(sh);
+        } else {
+            expect_db_reject(text, "also-notify has more than");
+        }
+    }
+    expect_reject("exempt-clients: a prefix length over 32", "options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/33; }; }; };");
+    expect_reject("exempt-clients: a word that is no address", "options { rate-limit { responses-per-second 5; exempt-clients { exmaple; }; }; };");
+    server_config_t cfg;
+    if (parse_ok("options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/24; 2001:db8::/32; 198.51.100.7; }; }; };", &cfg))
+        free_server_config_fields(&cfg);
 }
 
 /* 0.7: alias-max-refresh-time <duration>; in options, in a zone, in options { database { } } and in the settings text of a database zone */
@@ -4905,6 +4970,15 @@ static void test_in_view(void) {
                     "line 1|zone 'x.test.'|'in-view' zone 'x.test.' does not exist in view 'nope', or view 'nope' is not yet defined");
     expect_an_error("no such zone", IV_OWN "view \"b\" { match-clients { any; }; zone \"y.test\" { in-view \"a\"; }; };",
                     "'in-view' zone 'y.test.' does not exist in view 'a', or view 'a' is not yet defined");
+    /* a catalog zone cannot be shared, however it was made one: catalog-zone yes; (always refused) and the catalog-zones { zone } lists of options and
+     * view (they were applied after this check, so the target was not a catalog zone yet) */
+    expect_an_error("in-view of a catalog zone (catalog-zone yes)", "view \"a\" { match-clients { 127.0.0.2; }; zone \"x.test\" { type primary; file \"x.db\"; catalog-zone yes; }; };\n"
+                    IV_B("in-view \"a\";"), "is not a primary or secondary zone");
+    expect_an_error("in-view of a catalog zone (options catalog-zones)", "options { catalog-zones { zone \"x.test\"; }; };\n" IV_OWN IV_B("in-view \"a\";"),
+                    "is not a primary or secondary zone");
+    expect_an_error("in-view of a catalog zone (view catalog-zones)",
+                    "view \"a\" { match-clients { 127.0.0.2; }; catalog-zones { zone \"x.test\"; }; zone \"x.test\" { type primary; file \"x.db\"; }; };\n"
+                    IV_B("in-view \"a\";"), "is not a primary or secondary zone");
     expect_an_error("target view defined later", IV_B("in-view \"a\";") "\n" IV_OWN,
                     "'in-view' zone 'x.test.' does not exist in view 'a', or view 'a' is not yet defined");
     expect_an_error("target is the view itself",
@@ -5559,6 +5633,7 @@ int main(void) {
     test_named_acls();
     test_alias_resolver_option();
     test_alias_max_refresh_option();
+    test_db_also_notify_cap_and_exempt_clients();
     test_zone_config_index();
     test_zone_ext_layout();
     test_zone_flat_list_removed();

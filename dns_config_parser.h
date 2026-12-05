@@ -836,6 +836,7 @@ typedef struct acl_def {
   char **entries;
   int count;
   aml_t *aml;          /* the list as written (nested lists, ! and key kept); names are resolved when the parse ends */
+  bool flat_inexact;   /* a negated key, or an any inside a negated list: `entries` is not the whole list (only `aml` is) */
   uint8_t state;       /* 0 = not resolved, 1 = being resolved (a loop), 2 = resolved */
   struct acl_def *next;
 } acl_def_t;
