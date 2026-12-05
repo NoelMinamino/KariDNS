@@ -962,7 +962,7 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
     if (acl) {
       if (depth >= MAX_INCLUDE_DEPTH) return acl_reject(ctx, where, t, "nests acl references too deeply (loop?)");
       if (flat_only && acl->flat_inexact)
-        return acl_reject(ctx, where, t, "has a negated key or an any inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
+        return acl_reject(ctx, where, t, "has a negated key, an any or a negated element inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
       if (acl_expand_into(ctx, cfg, where, use, acl->entries, acl->count, neg, flat_only, depth + 1,
                           out, out_count, keys_out, keys_count) != 0)
         return -1;
@@ -1029,7 +1029,7 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     aml_report(ctx, NULL, what, "address match lists are nested too deeply");
     return -1;
   }
-  l->has_addr = l->has_key = l->has_neg_key = l->has_any = l->has_neg_any = false;
+  l->has_addr = l->has_key = l->has_neg_key = l->has_any = l->has_neg_any = l->has_neg_elem = l->flat_inexact = false;
   l->depth = 1;
   for (int i = 0; i < l->count; i++) {
     aml_elem_t *e = &l->elems[i];
@@ -1060,10 +1060,12 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     }
     free(e->loc);
     e->loc = NULL;
+    if (e->neg) l->has_neg_elem = true;
     switch (e->kind) {
     case AML_E_KEY:
       l->has_key = true;
       if (e->neg) l->has_neg_key = true;
+      if (e->neg) l->flat_inexact = true;
       break;
     case AML_E_LIST: {
       const aml_t *c = e->u.list;
@@ -1072,6 +1074,8 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
       if (c->has_neg_key || (e->neg && c->has_key)) l->has_neg_key = true;
       if (c->has_any) l->has_any = true;
       if (c->has_neg_any || (e->neg && c->has_any)) l->has_neg_any = true;
+      if (c->has_neg_elem) l->has_neg_elem = true;
+      if (c->flat_inexact || (e->neg && (c->has_any || c->has_key || c->has_neg_elem))) l->flat_inexact = true;
       if (c->depth + 1 > l->depth) l->depth = (uint8_t)(c->depth + 1);
       break;
     }
@@ -2722,7 +2726,7 @@ static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t
   /* a negated key cannot be written in the flat lists: the list has_neg_key once resolved and zone_settings_render() then writes
    * `none`; the settings text of a database zone has only the flat lists, so it is refused there */
   if (inexact && ctx->restricted) {
-    conf_error(ctx, what, "a negated key, or an any inside a negated list, is not allowed here");
+    conf_error(ctx, what, "a negated key, an any or a negated element inside a negated list is not allowed here");
     aml_unref(l);
     return -1;
   }

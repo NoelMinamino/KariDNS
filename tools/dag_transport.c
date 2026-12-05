@@ -1065,7 +1065,7 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
         else r = (int)recv(sock, http_buf + http_len, sizeof(http_buf) - http_len - 1, 0);
         if (r <= 0) {
             /* only a clean close ends a body that has no Content-Length and is not chunked (RFC 9112 section 6.3, item 8): a timeout or an error is a failure */
-            clean_eof = r == 0 || (ssl && SSL_get_error(ssl, r) == SSL_ERROR_ZERO_RETURN);
+            clean_eof = ssl ? SSL_get_error(ssl, r) == SSL_ERROR_ZERO_RETURN : r == 0;   /* (OpenSSL 1.1.1 and LibreSSL return 0 with SSL_ERROR_SYSCALL on a truncation) */
             break;
         }
         http_len += r;

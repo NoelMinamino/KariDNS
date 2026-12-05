@@ -47,6 +47,7 @@ cleanup() {
     [ -n "$MOCK_PID3" ] && kill -9 "$MOCK_PID3" 2>/dev/null || true
     [ -n "$MOCK_PID4" ] && kill -9 "$MOCK_PID4" 2>/dev/null || true
     [ -n "$MOCK_PID5" ] && kill -9 "$MOCK_PID5" 2>/dev/null || true
+    [ -n "$MOCK_PID6" ] && kill -9 "$MOCK_PID6" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -183,10 +184,11 @@ sub arec {
     my ($label, $last) = @_;
     return chr(length($label)) . $label . "\x07example\x03com\x00" . pack("nnNn", 1, 1, 300, 4) . pack("C4", 192, 0, 2, $last);
 }
+my $QTYPE = 251;
 sub msg {
     my ($qid, $withq, @rrs) = @_;
     my $m = $qid . pack("nnnnn", 0x8400, $withq ? 1 : 0, scalar(@rrs), 0, 0);
-    $m .= "\x07example\x03com\x00" . pack("nn", 251, 1) if $withq;
+    $m .= "\x07example\x03com\x00" . pack("nn", $QTYPE, 1) if $withq;
     $m .= join("", @rrs);
     return pack("n", length($m)) . $m;
 }
@@ -201,9 +203,11 @@ while (my $client = accept(my $conn, $srv)) {
             my $query;
             if (read($conn, $query, $qlen) == $qlen && length($query) >= 12) {
                 my $qid = substr($query, 0, 2);
+                { my $o = 12; $o += ord(substr($query, $o, 1)) + 1 while ord(substr($query, $o, 1)); $QTYPE = unpack("n", substr($query, $o + 1, 2)); }   # the type that was asked
                 my @msgs;
                 # a mode ending in "1" sends one RR per message (the first has the question section)
                 my @groups = $mode =~ /^incr/ ? ([soa(5), soa(4), arec("old", 1)], [soa(5), arec("new1", 2)], [arec("new2", 3), soa(5)])
+                                              : $mode eq "axfrdiff" ? ([soa(5), arec("a1", 1)], [arec("a2", 2), soa(6)])   # an AXFR ends at its second SOA, whatever it holds
                                               : ([soa(5), arec("full1", 1)], [arec("full2", 2), soa(5)]);
                 @groups = map { [$_] } map { @$_ } @groups if $mode =~ /1$/;
                 my $first = 1;
@@ -280,6 +284,10 @@ perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_INCR1" incr1 &
 MOCK_PID4=$!
 perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_FULL1" full1 &
 MOCK_PID5=$!
+PORT_AXFRDIFF=$((PORT + 5))
+perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_AXFRDIFF" axfrdiff &
+MOCK_PID6=$!
+kari_wait_tcp_port "$PORT_AXFRDIFF" || true
 kari_wait_tcp_port "$PORT_INCR1" || true
 kari_wait_tcp_port "$PORT_FULL1" || true
 # ixfr_case DESCRIPTION PORT SERIAL SOA_COUNT NEEDLE [dag options]
@@ -305,6 +313,17 @@ ixfr_case "incremental IXFR, +short" "$PORT_INCR" 4 0 "192.0.2.3" +short
 ixfr_case "incremental IXFR, +yaml" "$PORT_INCR" 4 1 "new2" +yaml
 ixfr_case "AXFR-style IXFR, +yaml" "$PORT_FULL" 4 1 "full2" +yaml
 ixfr_case "incremental IXFR, one RR per message, +yaml" "$PORT_INCR1" 4 1 "new2" +yaml
+# dig ends an AXFR at its second SOA, whatever it holds (the second one here has another serial)
+echo -n "Test: an AXFR ends at its second SOA ... "
+_t0=$(date +%s)
+_o=$("$DAG" example.com AXFR @127.0.0.1 -p "$PORT_AXFRDIFF" +tcp +timeout=2 +nohexdump 2>&1 || true)
+if [ $(( $(date +%s) - _t0 )) -lt 2 ] && echo "$_o" | grep -q "a2\.example\.com"; then
+    echo "OK"
+else
+    echo "FAILED"
+    echo "$_o" | head -20
+    FAILED=$((FAILED + 1))
+fi
 # the request serial is at or past the zone's (RFC 1982): up to date, whatever follows the first SOA (here the rest of an answer that the
 # server went on to send; dig stops at the first SOA, as the zone is not newer)
 echo -n "Test: IXFR with a serial that is not older than the zone's ends at the first SOA ... "
@@ -320,6 +339,7 @@ fi
 [ -n "$MOCK_PID3" ] && kill -9 "$MOCK_PID3" 2>/dev/null || true
 [ -n "$MOCK_PID4" ] && kill -9 "$MOCK_PID4" 2>/dev/null || true
 [ -n "$MOCK_PID5" ] && kill -9 "$MOCK_PID5" 2>/dev/null || true
+[ -n "$MOCK_PID6" ] && kill -9 "$MOCK_PID6" 2>/dev/null || true
 
 echo "========================================================="
 if [ "$FAILED" -eq 0 ]; then

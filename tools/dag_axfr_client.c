@@ -23,46 +23,31 @@ ssize_t do_axfr_recv_next(int tcp_sock, const query_opts_t *qo, uint8_t *resp, s
     }
 }
 
-/* RFC 1982 section 3.2: s1 > s2 in serial number arithmetic */
-static bool axfr_serial_gt(uint32_t s1, uint32_t s2) {
-    return (s1 < s2 && s2 - s1 > 0x80000000u) || (s1 > s2 && s1 - s2 < 0x80000000u);
+/* isc_serial_ge(a, b) of BIND (lib/isc/serial.c): RFC 1982 a >= b (the pair 2^31 apart is "less" there) */
+static bool axfr_serial_ge(uint32_t a, uint32_t b) {
+    return a == b || (int32_t)(a - b) > 0;
 }
 
 void check_axfr_soa(axfr_state_t *state, const uint8_t *pkt, size_t pkt_len, const char *name, const uint8_t *hdr, uint16_t rdlen) {
+    (void)name;
     if (!state || !state->is_axfr) return;
     const uint8_t *rdata = hdr + 10;
 
-    char *mname = NULL, *rname = NULL;
     size_t next1, next2;
-    if (expand_wire_name(pkt, pkt_len, rdata - pkt, &next1, &g_dag_arena, &mname) != 0) return;
-    if (expand_wire_name(pkt, pkt_len, next1, &next2, &g_dag_arena, &rname) != 0) return;
+    if (skip_wire_name(pkt, pkt_len, (size_t)(rdata - pkt), &next1) != 0) return;
+    if (skip_wire_name(pkt, pkt_len, next1, &next2) != 0) return;
     if (next2 + 20 > (size_t)(rdata - pkt) + rdlen) return;
-
-    size_t mlen = strlen(mname);
-    size_t rlen = strlen(rname);
-    size_t norm_len = mlen + 1 + rlen + 1 + 20;
-    if (norm_len > sizeof(state->first_soa_norm)) return;
-
-    uint8_t norm[1024];
-    memcpy(norm, mname, mlen + 1);
-    memcpy(norm + mlen + 1, rname, rlen + 1);
-    memcpy(norm + mlen + 1 + rlen + 1, pkt + next2, 20);
 
     const uint32_t serial = ((uint32_t)pkt[next2] << 24) | ((uint32_t)pkt[next2 + 1] << 16) | ((uint32_t)pkt[next2 + 2] << 8) | pkt[next2 + 3];
     if (state->soa_seen_count == 0) {
-        snprintf(state->first_soa_name, sizeof(state->first_soa_name), "%s", name);
-        memcpy(state->first_soa_norm, norm, norm_len);
-        state->first_soa_norm_len = norm_len;
         state->first_serial = serial;
         state->soa_seen_count = 1;
         /* dig (bin/dig/dighost.c check_for_more_data()): an IXFR whose first SOA is not newer than the serial of the request (RFC 1982
          * comparison) is up to date, whatever follows it */
-        if (state->is_ixfr && !axfr_serial_gt(serial, state->req_serial)) state->axfr_complete = true;
+        if (state->is_ixfr && axfr_serial_ge(state->req_serial, serial)) state->axfr_complete = true;
     } else {
-        /* dig compares the serial of the later SOAs of an IXFR with the first one; an AXFR ends at the first SOA that is the same record */
-        bool same = state->is_ixfr ? serial == state->first_serial
-                                   : strcasecmp(state->first_soa_name, name) == 0 && norm_len == state->first_soa_norm_len &&
-                                     memcmp(norm, state->first_soa_norm, norm_len) == 0;
+        /* dig: an AXFR ends at the second SOA, whatever it holds; for an IXFR a SOA with the serial of the first one is a boundary */
+        bool same = state->is_ixfr ? serial == state->first_serial : true;
         /* RFC 1995 section 4: an incremental IXFR is the new SOA, then (old SOA, deletions, new SOA, additions)
          * for every step, then the new SOA again. Its second RR is a different SOA. The new SOA comes back at the
          * start of the first addition block, so only its second repeat ends the transfer (as dig does). A full

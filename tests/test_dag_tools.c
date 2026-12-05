@@ -1612,6 +1612,15 @@ static void test_dag_transport_tcp_exchange_send_failure_closes_socket(void) {
     printf("  -> do_tcp_exchange send failure closes the socket passed.\n");
 }
 
+static void test_dag_badcookie_retry_allowed(void) {
+    printf("[TEST] DAG Tools: BADCOOKIE is retried only outside TCP mode (dig recv_done())...\n");
+    assert(dag_badcookie_retry_allowed(false, false, false));
+    assert(!dag_badcookie_retry_allowed(true, false, false));   /* +tcp, a zone transfer */
+    assert(!dag_badcookie_retry_allowed(false, true, false));   /* +tls */
+    assert(!dag_badcookie_retry_allowed(false, false, true));   /* +https */
+    printf("  -> passed.\n");
+}
+
 static void test_dag_replay_pcap_truncated_ethernet_frame(void) {
     printf("[TEST] DAG Tools: PCAP truncated Ethernet frame (< 14 bytes)...\n");
     uint8_t raw[10] = { 0 };
@@ -4097,6 +4106,7 @@ int main(void) {
     test_dag_transport_doh_chunked_boundary_split();
     test_dag_transport_tcp_connection_refused();
     test_dag_transport_tcp_exchange_send_failure_closes_socket();
+    test_dag_badcookie_retry_allowed();
     test_dag_replay_pcap_truncated_ethernet_frame();
     test_dag_replay_pcap_unsupported_linktype();
     test_dag_replay_stats_summary_json_output();

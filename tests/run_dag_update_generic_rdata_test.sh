@@ -77,12 +77,17 @@ absent "yxrrset prerequisite: 1500 octets (3000+ chars, was cut at 511): no erro
 check "yxrrset prerequisite: 1500 octets: RDLENGTH 1500 (05dc)" "$OUT" "05 dc 00 01 02"
 # overflow is an explicit error, nothing is truncated or sent
 HEX=$(awk 'BEGIN { for (i = 0; i < 70000; i++) printf "0 " }')
+# the operand is one argument of 140 KB; Linux refuses an argument over 128 KiB (MAX_ARG_STRLEN) before dag runs: the checks need a system that takes it
+if env true "$HEX x" 2>/dev/null; then
 OUT=$(run --update-add "x.example.test 300 IN TYPE65534 \\# 70000 $HEX")
 check "update-add: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the update-add operand"
 OUT=$(run --update-del-exact "x.example.test IN TYPE65534 \\# 70000 $HEX")
 check "update-del-exact: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the update-del-exact operand"
 OUT=$(run --prereq-yxrrset "x.example.test TYPE65534 \\# 70000 $HEX")
 check "yxrrset prerequisite: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the yxrrset prerequisite operand"
+else
+    echo "  [SKIP] more tokens than the limit (3 checks): this system does not pass an argument of 140 KB (Linux: MAX_ARG_STRLEN is 128 KiB)"
+fi
 
 # an --update-del after an operand that leaves less than the name plus 10 octets of room: the 10 octets after the
 # name used to be written past the 65535-octet packet buffer (stack overflow, found by ASan); now the room is

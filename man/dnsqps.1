@@ -711,7 +711,8 @@ controller: also an agent that failed before GO), 3 an agent lost during the
 run, or a controller interrupted after GO (it sends ABORT to the agents and
 prints no merged report; before GO an interrupt is 2). Interrupt (Ctrl-C) of a
 run on one host stops the sending, waits for the outstanding queries (at most
-the timeout) and reports, exit status 0.
+the timeout) and reports; the exit status is the one of any run (0, or 1 when no
+answer came).
 .SH THE RC FILE
 \fB~/.dnsqpsrc\fR (\fB%USERPROFILE%\fR on Windows) holds default options, the
 same words as the command line, one or more per line; \fB#\fR starts a comment,

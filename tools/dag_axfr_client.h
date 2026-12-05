@@ -6,9 +6,6 @@
 struct axfr_state_s {
     bool is_axfr;
     bool is_ixfr;
-    char first_soa_name[256];
-    uint8_t first_soa_norm[1024];
-    size_t first_soa_norm_len;
     int soa_seen_count;
     uint32_t req_serial;    /* IXFR: the serial of the request */
     uint32_t first_serial;  /* the serial of the first SOA */

@@ -47,6 +47,8 @@ struct aml {
     bool has_neg_key;  /* a negated key element somewhere (the flat lists of transfer-acl-match cannot say that) */
     bool has_any;      /* an `any` element, also inside nested lists */
     bool has_neg_any;  /* an `any` inside a negated nested list somewhere: the flat lists cannot say that (aml_flatten() sets *inexact) */
+    bool has_neg_elem; /* some negated element, also inside nested lists */
+    bool flat_inexact; /* the flat list of its elements (aml_flatten()) is not the list: a negated key, or a negative match inside a negated list (no match, lib/dns/acl.c); a view is then matched by the list itself */
 };
 
 aml_t *aml_new(void);

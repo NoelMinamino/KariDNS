@@ -2703,15 +2703,18 @@ static void dig_hexdump(const uint8_t *pkt, size_t len) {
 }
 
 /* 見出しより前に出す診断 (dig と同じ順)。メッセージを表示できないとき (Got bad packet) は true */
-bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, bool xfr_continuation) {
+bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, int xfr_msg, bool header_only) {
     if (ps->fatal) {
         printf(";; Got bad packet: %s\n%zu bytes\n", ps->fatal, len);
         dig_hexdump(pkt, len);
         return true;
     }
     if (ps->malformed) printf(";; Warning: Message parser reports malformed message packet.\n");
-    /* dig (recv_done()): of a zone transfer only the first message is checked; the others have no question section */
-    if (len >= 12 && pkt[4] == 0 && pkt[5] == 0 && !xfr_continuation) printf(";; missing question section\n");
+    /* dig (recv_done()): of a zone transfer only the first message is checked (the others have no question section); otherwise not with
+     * +header-only and not for an opcode other than QUERY.  xfr_msg: 0 no transfer, 1 its first message, 2 a later one */
+    if (len >= 12 && pkt[4] == 0 && pkt[5] == 0 &&
+        (xfr_msg ? xfr_msg == 1 : (!header_only && ((pkt[2] >> 3) & 0x0F) == 0)))
+        printf(";; missing question section\n");
     return false;
 }
 
@@ -2776,7 +2779,7 @@ static bool dag_check_answer(const uint8_t *q, size_t qlen, const uint8_t *r, si
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt) {
     dag_parse_t ps;
     dag_parse_message(pkt, pkt_len, &ps);
-    if (!dopt->parse_diag_done && print_parse_diagnostics(pkt, pkt_len, &ps, axfr_state && axfr_state->is_axfr && axfr_state->rr_count > 0)) return;
+    if (!dopt->parse_diag_done && print_parse_diagnostics(pkt, pkt_len, &ps, axfr_state && axfr_state->is_axfr ? (axfr_state->rr_count > 0 ? 2 : 1) : 0, dopt->query_header_only)) return;
     if (ps.fatal) return;
     size_t extra_bytes = pkt_len - ps.end;
     uint16_t qid = (pkt[0] << 8) | pkt[1];
@@ -3346,7 +3349,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             parse_edns_opt(resp, n, (resp[4] << 8) | resp[5], (resp[6] << 8) | resp[7], (resp[8] << 8) | resp[9],
                            (resp[10] << 8) | resp[11], &bc_edns);
             if (response_full_rcode(resp, (size_t)n) != 23 || !bc_edns.has_cookie || bc_edns.server_cookie_len == 0) break;
-            if (use_tcp) break;   /* dig (recv_done()) retries a BADCOOKIE only when the lookup is not in TCP mode: a zone transfer or a +tcp query is not retried */
+            if (!dag_badcookie_retry_allowed(use_tcp, eff_qo.use_tls, eff_qo.use_doh)) break;   /* a zone transfer, +tcp, DoT and DoH are not retried, as in dig */
             /* not for a zone transfer (as BADVERS below): printing the discarded answer as a transfer would end it with
              * "; Transfer failed." and mark the retried transfer as failed */
             if (dopt->show_badcookie_msg && !axfr_state.is_axfr) {
@@ -3526,7 +3529,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             if (!preamble_done && !dopt->yaml && !axfr_state.is_axfr) {
                 dag_parse_t ps0;
                 dag_parse_message(resp, (size_t)n, &ps0);
-                if (print_parse_diagnostics(resp, (size_t)n, &ps0, false)) {
+                if (print_parse_diagnostics(resp, (size_t)n, &ps0, 0, dopt->query_header_only)) {
                     bad_packet = true;
                     break;
                 }
@@ -5222,9 +5225,9 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strncmp(arg, "+qid=", 5) == 0) {
             spec->qo.qid_override = atoi(arg + 5);
         } else if (strcmp(arg, "+header-only") == 0) {
-            spec->qo.header_only = true;
+            spec->qo.header_only = spec->dopt.query_header_only = true;
         } else if (strcmp(arg, "+noheader-only") == 0) {
-            spec->qo.header_only = false;
+            spec->qo.header_only = spec->dopt.query_header_only = false;
         } else if (strcmp(arg, "+keepalive") == 0) {
             spec->qo.want_opt = true; spec->qo.send_keepalive = true;
         } else if (strcmp(arg, "+nokeepalive") == 0) {

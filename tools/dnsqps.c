@@ -373,7 +373,7 @@ static void usage(FILE *f) {
 "  dnsqps -s 198.51.100.2 -b 198.18.0.0/16 --io=netmap --iface em1 -z names.txt -l 30   (a source address out of 198.18.0.0/16 per query)\n"
 "\n"
 "Defaults can be put in ~/.dnsqpsrc (the same options, '#' starts a comment); -r ignores it.\n"
-"Exit status: 0 = ran (some answer came), 1 = no answer at all, 2 = usage or setup error, 3 = an agent was lost during the run, or a controller was interrupted after GO (no merged report; an interrupted run on one host reports and exits 0).\n");
+"Exit status: 0 = ran (some answer came), 1 = no answer at all, 2 = usage or setup error, 3 = an agent was lost during the run, or a controller was interrupted after GO (no merged report; an interrupted run on one host reports, and exits 0, or 1 when no answer came).\n");
 }
 
 
