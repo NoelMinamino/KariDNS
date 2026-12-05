@@ -10,6 +10,65 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
 [karidns-signer(8)](karidns-signer.md), [karidns-webadmin(8)](karidns-webadmin.md) and
 [distribution.md](distribution.md) (packages).
 
+## 0. What changes from 0.6 to 0.7, at a glance
+
+Read this first; sections 1 to 10 are the order of work, and CHANGES.md has the pull request of every item.
+
+### Behaviour changes a client or a monitor can see
+
+| What | 0.6 | 0.7 | What to do |
+|---|---|---|---|
+| A cold query for a stored zone when the store threads are behind | the worker waited for the disk page by page, so the queries of the other names waited too (#325) | dropped at once, counted (`store.cold_page.shed_admit`, `store.attach.shed`; #325, #255) | nothing: the resolver asks again. Add disk speed or RAM (`memory-limit`) if `shed_admit` stays above 0 in normal load |
+| A zone or name that cannot be read while data is loaded (database down, loader gone, first fill) | SERVFAIL + EDE 14 | dropped and counted (`store.park.drop.failed`, `store.lookup.drop.failed`; #279); AXFR / IXFR / UPDATE keep SERVFAIL + EDE 14 | `not-ready-answer servfail;` answers as BIND; alerts on SERVFAIL rates need the new counters, `karictl dbstatus` has `drop_failed` instead of `servfail` |
+| A record of the wrong size or structure (NID, L32, L64, EUI48, EUI64, DS / SSHFP / TLSA digests, ZONEMD, CAA tag, HINFO, APL, IPSECKEY, HIP, SVCB / HTTPS parameters, ...) | loaded from a zone file, kept from a transfer | zone file or database zone: an error with file and line (or the zone's record id), the zone is not loaded; transfer: rejected, the old zone is kept; UPDATE: FORMERR (#334, #335, #338, #339) | `karicheck zones` and `karicheck db` before the upgrade, fix the records; a primary that serves such a record cannot be a primary of 0.7 secondaries |
+| TXT with RDLENGTH 0 in a transfer or an UPDATE | dropped, the rest applied | transfer rejected, UPDATE FORMERR (#338; RFC 1035 3.3.14) | fix the sending side |
+| `fetch-rate`, requests over `fetch-concurrency` | 200/s, shed | unlimited, queued (#184) | `fetch-rate 200;` |
+| ANY over UDP, `minimal-any`, RRSIG queries, NXNAME queries | all RRsets; `minimal-any no`; RRSIG RRset; NODATA | empty TC=1 without a valid server cookie, `minimal-any yes`, FORMERR + EDE 30 for RRSIG and NXNAME (#266, #293) | `minimal-any no;`, `answer-rrsig-queries yes;` (ANY over UDP has no switch, as BIND) |
+| Forwarders and ALIAS resolvers | no cookies | DNS Cookies sent and checked; BADCOOKIE also for forward and program zones (#234, #238, #243) | none |
+| Threads and sockets | by all CPUs, routers read | by the CPUs of the process (`cpuset`, jails), `udp-receive backend`, `store-threads 8` (#220, #226, #227) | `router-threads`, `worker-threads`, `udp-receive frontend;`, `store-threads 2;` |
+| Memory of a database with the store | every zone stays in memory | `memory-limit` defaults to half the RAM above 256 MB (#256) | `memory-limit unlimited;`; in a jail with limited memory write the value |
+| `store-align` on ZFS | n/a | on: large zones cost up to 63 % more disk (#259) | `store-align no;` |
+| SQLite3 loader | opened the file read-write (`query_only`) | opens it read only (#341) | the loader user needs read permission on the file and a writable directory (or `-wal` / `-shm`); you may now make the file 0440 / 0444 |
+| `karictl`, `dnsqps`, `dag`, `karicheck` | see section 1 step 6 | `karictl.conf` with the secret must be 0600 / 0400; `dnsqps` protocol v2; `dag +trace` with TSIG stops at a failed verification (#257) | check the files, upgrade agents and controller together |
+
+### Operator actions
+
+1. **ZFS host with a large store** (more than about 30 million zones, or whenever the Backend plus `memory-limit` is a
+   large share of the RAM): cap the ARC, `vfs.zfs.arc_max` in `/etc/sysctl.conf` at most the RAM minus the Backend's
+   RSS (`karictl store -k`, `ps`) minus about 1 GiB (#319; docs/karidns.md "ARC size on a host with a large store").
+   Without it the ARC grows to RAM minus 1 GiB during the first fill, pushes the store's tables out to swap, and
+   queries are lost (100M zones on 16 GB: 11.3 % lost uncapped, 5.3 % with a 4 GiB cap, one lab host). A small store
+   needs no cap.
+2. **ZFS host with a store**: `zfs set logbias=throughput <pool>/<store dataset>` (#318; docs/karidns.md "Cold zones
+   while ZFS syncs"). It applies at once, also to an existing store, and lowers the share of cold queries lost while a
+   sync runs during a first fill. UFS does not need it. Make the dataset with `recordsize=16K`, `compression=lz4`,
+   `atime=off` (section 4).
+3. **SQLite3 database**: give `loader-user` read permission on the database file and write permission on its directory
+   (or on `-wal` and `-shm`), the database in WAL mode; `karicheck db` names what is missing (#341). The loader user
+   no longer needs to own or write the file; keep the file unreadable by others.
+4. **PostgreSQL**: apply the SQL files of section 5 as the owner of the PowerDNS tables (extension, API role, and the
+   writer, signer and check role scripts you use). `db/karidns_loader_role.pgsql.sql` did not change between 0.6 and
+   0.7: the loader role keeps only what the script grants (read only, plus its own row in `karidns_server_status`);
+   do not widen it. Run `karicheck db`.
+5. **Zone files, configuration and databases**: `karicheck conf`, `karicheck zones` and `karicheck db` with the 0.7
+   binary before the restart (section 1); fix what they report.
+6. **Disk and sockets**: free space for the store (section 6) and `kern.ipc.maxsockbuf` (section 8).
+7. **Order**: tools and server of one release together; `karidns-zone` before the signer and the WebAdmin (section 2).
+
+### Removed, renamed or reserved
+
+- The streaming mode of the loader: database zones reach the Backend only as frozen zone images (#194). Install
+  `karidns` and `karidns-dbloader` of one release.
+- The counter `store.lookup.servfail` is `store.lookup.drop.failed` (#279); the diagnostic `zone.tinydns.skipped` is
+  retired (#247); `karictl dbstatus` shows `drop_failed` / `zone_drop_failed` instead of `servfail`.
+- The view name `_karidns-xfr` is reserved (#203).
+- `karidns_status_t` grew: `karictl` and `karidns` must match (#179, #180).
+- dag and karicheck no longer write the shared parsers' lines to syslog (#180).
+- 0.6 cannot read a 0.7 configuration that uses `store-*`, `zone-store`, `router-threads`, `worker-threads`,
+  `udp-receive`, `secondary-stale-max`, `alias-max-refresh-time`, `answer-rrsig-queries`, `not-ready-answer`,
+  `minimal-any hinfo` / `rrset`, `memory-limit unlimited` (section 10). 0.7 reads a 0.6 configuration unless it
+  holds one of the values it now refuses (section 1, step 2). 0.6 had no store, so there is nothing to migrate.
+
 ## 1. Before the upgrade
 
 1. **Back up** what you cannot make again: the configuration (`karidns.conf` and its includes, the `karictl.conf`,
