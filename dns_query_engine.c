@@ -4102,7 +4102,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     tsig_key_t *nr_tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
     if (opcode == 4) {
       /* NOTIFY: a primary zone accepts none (the same REFUSED as a zone in memory gives, RFC 1996 4.7; AA=0, RD=0).  Nothing is read for it and
-       * nothing is counted: only a query (below) waits for a zone.  A zone that is a secondary is never taken out of memory. */
+       * nothing is counted: only a query (below) waits for a zone.  A zone that is a secondary is never taken out of memory.  0.7: a name below
+       * the apex is no zone of this server: NOTAUTH, as for a zone in memory (below). */
+      if (!domain_names_match_ci(zref_name(not_ready_zone), current_qname))
+        return dns_build_error_response(req, req_len, res, max_res_len, 9, 0, qdcount, &edns, is_tcp, cfg);
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
       return dns_build_error_response(req, req_len, res, max_res_len, 5, 0, qdcount, &edns, is_tcp, cfg);
     }

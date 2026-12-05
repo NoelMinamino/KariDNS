@@ -1691,6 +1691,21 @@ static void test_not_ready_cookie(void) {
             assert(found);
         }
     }
+    /* a NOTIFY for a name below the apex: NOTAUTH, AA=0 (as for a zone in memory; the apex itself is REFUSED: a primary takes no NOTIFY) */
+    {
+        size_t n = nr_request(req, sizeof(req), "www.nr.example.com.", 6, -1, false, false);
+        req[2] = 4 << 3;
+        compress_ctx_t cc;
+        compress_ctx_init(&cc);
+        int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "www.nr.example.com.", 6, "127.0.0.1", &cc, false, NULL, &snap,
+                                               &route, &z, false);
+        assert(len >= 12 && (res[3] & 0x0F) == 9 && !(res[2] & 0x04));
+        n = nr_request(req, sizeof(req), "nr.example.com.", 6, -1, false, false);
+        req[2] = 4 << 3;
+        compress_ctx_init(&cc);
+        len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 6, "127.0.0.1", &cc, false, NULL, &snap, &route, &z, false);
+        assert(len >= 12 && (res[3] & 0x0F) == 5);
+    }
     free(apex);
     free(el);
     printf("  -> server cookies for a zone out of memory passed.\n");
