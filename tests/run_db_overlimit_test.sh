@@ -9,7 +9,8 @@
 #     nothing waits, is in flight or holds a place afterwards, and the zones in memory stay within a bound
 #   - room on demand for certain: 3 zones larger than the hard line (about 1.6 MB each), asked for at once with fetch-concurrency 2 (its least): the third request comes to the
 #     ingest thread when the first zone is just installed: it is in memory and its query not answered yet (the cache manager cannot take it), so the zones are above the hard
-#     line whatever the speed of the host and the request waits for room: room_evictions > 0 and every query is answered (the rounds above make room on demand only
+#     line whatever the speed of the host and the request waits for room: room_evictions > 0 and every query is answered within 3 tries of 2 s (a query parked
+#     longer than 800 ms is dropped by design, flake 127: the retry is answered from memory; the retries and park drops are printed) (the rounds above make room on demand only
 #     when the host is fast enough that the 50 ms cache manager does not keep up: 0 under load, CI flakes row 51)
 #   - the same with fetch-concurrency 2 and fetch-rate 100 (the requests wait for a place and for the bucket as well as for room)
 #   - reloads (karictl reconfig, changing fetch-concurrency and fetch-rate) while the rounds run: every query is still answered, nothing is lost or left behind (places,
@@ -179,14 +180,20 @@ conf "fetch-concurrency 2;"
 start_srv
 kari_try_snap "$T/nad" "$KCTL"
 PIDS=""
-for b in 1 2 3; do ( ./dag @127.0.0.1 -p "$PORT" "www.b$b.test" A +nohexdump +time=8 +tries=1 > "$T/b.$b" 2>&1 ) & PIDS="$PIDS $!"; done
+# (flake 127: the third zone waits for a fetch place and for room; since #402 a parked query is answered within PARK_ANSWER_BUDGET_MS (800 ms; the
+#  park-timeout here is clamped to it) or dropped without an answer, by design, and on a slow host (the coverage VM) the third one is.  Its zone still
+#  comes into memory, so the client's retry is answered from memory (the loading rule): dag asks up to 3 times, 2 s each, as a resolver would; the
+#  retries and the park drops are printed, so a drop stays visible)
+for b in 1 2 3; do ( ./dag @127.0.0.1 -p "$PORT" "www.b$b.test" A +nohexdump +time=2 +tries=3 > "$T/b.$b" 2>&1 ) & PIDS="$PIDS $!"; done
 wait $PIDS
+RETRIES=$(cat "$T/b.1" "$T/b.2" "$T/b.3" | grep -c 'timed out')
+echo "  retries of the client: $RETRIES; store.park.drop.timeout=$($KCTL store -k 2>/dev/null | sed -n 's/^store\.park\.drop\.timeout=//p' | head -1)"
 BG=0; BL=""
 for b in 1 2 3; do
     grep -q '192.0.2.80' "$T/b.$b" && BG=$((BG + 1)) || echo "  [other] www.b$b.test A: $(grep -E 'status:|EDE|timed out|no servers|error' "$T/b.$b" | head -3 | tr '\n' ' ')"
     grep -q 'status:' "$T/b.$b" || BL="www.b$b.test"
 done
-[ "$BG" = 3 ] && pass "the 3 queries for zones larger than the hard line were answered" || { fail "answered $BG of 3"; [ -n "$BL" ] && kari_noanswer_diag "$T/nad" "$KCTL" "$T/srv.log" "$PORT" "$BL" A "$T/k.conf"; state; }
+[ "$BG" = 3 ] && pass "the 3 queries for zones larger than the hard line were answered (within 3 tries)" || { fail "answered $BG of 3"; [ -n "$BL" ] && kari_noanswer_diag "$T/nad" "$KCTL" "$T/srv.log" "$PORT" "$BL" A "$T/k.conf"; state; }
 RE=$(field cache room_evictions)
 [ "${RE:-0}" -gt 0 ] && pass "zones were taken out of memory on demand ($RE, $(field cache room_relaxed) of them younger than the minimum residency; room_waits=$(field cache room_waits))" || { fail "no zone was taken out on demand"; state; }
 [ "$(field cache room_timeouts)" = "0" ] && [ "$(field cache shed)" = "0" ] && pass "no request ran out of time waiting for room, nothing was shed" || fail "room_timeouts=$(field cache room_timeouts) shed=$(field cache shed)"

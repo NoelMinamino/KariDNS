@@ -5756,10 +5756,10 @@ static void *ingest_thread(void *arg) {
   struct kevent evs[8];
   int64_t win_start = mono_ns(), busy_ns = 0, t_wake = win_start;
   int kq_fails = 0;                                      /* (0.7: failed waits in a row, dns_kq_retry.h) */
-  kq_rl_t kq_rl = { 0, 0 };
+  kq_rl_t kq_rl = { { 0, 0 }, { 0, 0 } };
 #ifdef KARIDNS_TEST_EVICT
   const int64_t test_kq_start = test_kq_now_ms();
-  bool test_kq_done = false;
+  int test_kq_done = 0;
   test_kq_fail_parse(getenv("KARIDNS_TEST_INGEST_KEVENT_FAIL"), 0, &g_test_kq_fail_ingest);
 #endif
   for (;;) {

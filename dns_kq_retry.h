@@ -26,9 +26,10 @@
 #define KQ_BACKOFF_MS 10
 #define KQ_BACKOFF_MAX_MS 1000
 
-typedef struct { time_t last; unsigned long held; } kq_rl_t;   /* one log line a second; the lines held back are counted in the next */
+typedef struct { time_t last; unsigned long held; } kq_rl1_t;   /* one log line a second; the lines held back are counted in the next */
+typedef struct { kq_rl1_t wait, rebuild; } kq_rl_t;              /* (one each: a rebuild that fails right after a failed wait is logged too) */
 
-static inline bool kq_rl_ok(kq_rl_t *rl, unsigned long *held) {
+static inline bool kq_rl_ok(kq_rl1_t *rl, unsigned long *held) {
   const time_t now = time(NULL);
   if (now == rl->last) {
     rl->held++;
@@ -43,7 +44,7 @@ static inline bool kq_rl_ok(kq_rl_t *rl, unsigned long *held) {
 /* The log line of a failed wait of `who` (what: what it watches; note: appended) and the back-off before the next kqueue */
 static inline void kq_fail_wait(kq_rl_t *rl, const char *who, const char *what, int err, int fails, const char *note) {
   unsigned long held = 0;
-  if (kq_rl_ok(rl, &held))
+  if (kq_rl_ok(&rl->wait, &held))
     syslog(LOG_CRIT, "%s: waiting for its events failed: kevent: %s (%d in a row): it makes a new kqueue and watches %s again%s (+%lu not logged in the "
            "last second)", who, strerror(err), fails, what, note, held);
   int ms = KQ_BACKOFF_MS << (fails <= 1 ? 0 : fails - 1 < 7 ? fails - 1 : 7);
@@ -56,7 +57,7 @@ static inline void kq_fail_wait(kq_rl_t *rl, const char *who, const char *what, 
 static inline void kq_rebuild_failed(kq_rl_t *rl, const char *who) {
   const int err = errno;
   unsigned long held = 0;
-  if (kq_rl_ok(rl, &held)) syslog(LOG_CRIT, "%s: cannot make a new kqueue: %s (+%lu not logged in the last second)", who, strerror(err), held);
+  if (kq_rl_ok(&rl->rebuild, &held)) syslog(LOG_CRIT, "%s: cannot make a new kqueue: %s (+%lu not logged in the last second)", who, strerror(err), held);
 }
 
 /* nkq in place of *kq (published already by the caller); the old one is closed unless its wait said EBADF */
@@ -69,8 +70,9 @@ static inline void kq_swap(int *kq, int nkq, int wait_err) {
 /* TEST ONLY (karidns-evict, and the instrumented karidns of `make coverage`; never a production build): a loop's kevent() wait made to fail (EIO,
  * kevent() not called) once, or every time, from <ms> after the loop started (tests/run_worker_kqueue_test.sh, tests/run_db_ingest_kqueue_test.sh).
  * The switches: KARIDNS_TEST_WORKER_KEVENT_FAIL=<worker>:once|always[:<ms>], KARIDNS_TEST_ROUTER_KEVENT_FAIL=<router>:...,
- * KARIDNS_TEST_CTRL_KEVENT_FAIL=once|always[:<ms>], KARIDNS_TEST_INGEST_KEVENT_FAIL=once|always[:<ms>] */
-typedef struct { int id; int mode; long after_ms; } test_kq_fail_t;   /* id -1: none; mode 1: once, 2: always */
+ * KARIDNS_TEST_CTRL_KEVENT_FAIL=once|always[:<ms>], KARIDNS_TEST_INGEST_KEVENT_FAIL=once|always[:<ms>].  Mode nokq (the worker's switch): the wait
+ * fails twice and the kqueue() of the first rebuild fails (test_kq_nokq_now()): the "cannot make a new kqueue" path, then a rebuild that works */
+typedef struct { int id; int mode; long after_ms; } test_kq_fail_t;   /* id -1: none; mode 1: once, 2: always, 3: nokq */
 
 static inline int64_t test_kq_now_ms(void) {
   struct timespec ts;
@@ -78,10 +80,19 @@ static inline int64_t test_kq_now_ms(void) {
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static inline bool test_kq_fail_now(const test_kq_fail_t *t, int id, int64_t start_ms, bool *done) {
-  if (id != t->id || *done || t->mode == 0 || test_kq_now_ms() - start_ms < t->after_ms) return false;
-  if (t->mode == 1) *done = true;
+/* *done: 0 at the start, counted up by the failures of mode 3 (two), set to 1 by the one of mode 1 */
+static inline bool test_kq_fail_now(const test_kq_fail_t *t, int id, int64_t start_ms, int *done) {
+  if (id != t->id || t->mode == 0 || (t->mode == 1 && *done) || (t->mode == 3 && *done >= 2) || test_kq_now_ms() - start_ms < t->after_ms) return false;
+  ++*done;
   errno = EIO;
+  return true;
+}
+
+/* Mode 3: the kqueue() of the first rebuild of loop id fails (EMFILE), once (*used) */
+static inline bool test_kq_nokq_now(const test_kq_fail_t *t, int id, bool *used) {
+  if (t->mode != 3 || id != t->id || *used) return false;
+  *used = true;
+  errno = EMFILE;
   return true;
 }
 
@@ -95,7 +106,7 @@ static inline void test_kq_fail_parse(const char *v, int nmax, test_kq_fail_t *t
     if (e == v || *e != ':' || id < 0 || id >= nmax) return;
     v = e + 1;
   }
-  const int mode = strncmp(v, "once", 4) == 0 ? 1 : strncmp(v, "always", 6) == 0 ? 2 : 0;
+  const int mode = strncmp(v, "once", 4) == 0 ? 1 : strncmp(v, "always", 6) == 0 ? 2 : strncmp(v, "nokq", 4) == 0 ? 3 : 0;
   if (!mode) return;
   const char *after = strchr(v, ':');
   t->id = (int)id;

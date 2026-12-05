@@ -4729,6 +4729,11 @@ static int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
   return own;
 }
 
+#ifdef KARIDNS_TEST_EVICT
+/* TEST ONLY (dns_kq_retry.h): the switches of the worker, router and control loops, read by setup_ipc_tables() */
+STATIC_TEST test_kq_fail_t g_test_kq_fail_worker = { -1, 0, 0 }, g_test_kq_fail_router = { -1, 0, 0 }, g_test_kq_fail_ctrl = { -1, 0, 0 };
+#endif
+
 /* ---- 0.7: a loop whose kevent() wait fails (a worker, the control thread, a Frontend router) ----
  * Before, a kevent() error other than EINTR ended the loop without a word.  A worker's UDP sockets then stayed open in their SO_REUSEPORT_LB groups,
  * and the kernel went on giving them the worker's share of the clients, which nobody read until a restart (its TCP listeners the same); the control
@@ -4761,7 +4766,12 @@ typedef struct {         /* what a worker watches on its kqueue, besides its TCP
  * section 6.2.3 as before; a parked one's timer is skipped as before).  A read event added on a socket that holds data fires at once, so nothing
  * that came meanwhile waits for the next datagram.  A connection that cannot be watched is closed.  -1 (errno): none */
 static int worker_kq_rebuild(const worker_watch_t *ww) {
+#ifdef KARIDNS_TEST_EVICT
+  static _Thread_local bool nokq_used;
+  const int kq = test_kq_nokq_now(&g_test_kq_fail_worker, ww->w, &nokq_used) ? -1 : kqueue();
+#else
   const int kq = kqueue();
+#endif
   if (kq < 0) return -1;
   struct kevent ev;
   int err = 0;
@@ -4853,10 +4863,6 @@ static void worker_tcp_close_all(int kq) {
     }
 }
 
-#ifdef KARIDNS_TEST_EVICT
-/* TEST ONLY (dns_kq_retry.h): the switches of the worker, router and control loops, read by setup_ipc_tables() */
-STATIC_TEST test_kq_fail_t g_test_kq_fail_worker = { -1, 0, 0 }, g_test_kq_fail_router = { -1, 0, 0 }, g_test_kq_fail_ctrl = { -1, 0, 0 };
-#endif
 
 void *worker_thread_func(void *arg) {
   worker_ctx_t *ctx = (worker_ctx_t *)arg;
@@ -5044,7 +5050,7 @@ worker_startup_success:;
   int kq_fails = 0;                                     /* (kevent() failures in a row: worker_kq_recover()) */
 #ifdef KARIDNS_TEST_EVICT
   const int64_t test_kq_start = test_kq_now_ms();
-  bool test_kq_done = false;
+  int test_kq_done = 0;
 #endif
 
   while (1) {
@@ -7525,7 +7531,7 @@ void *control_thread_func(void *arg) {
   static kq_rl_t kq_rl;
 #ifdef KARIDNS_TEST_EVICT
   const int64_t test_kq_start = test_kq_now_ms();
-  bool test_kq_done = false;
+  int test_kq_done = 0;
 #endif
   while (!TEST_THREADS_STOPPING()) {   /* (the timer above wakes the loop every second) */
 #ifdef KARIDNS_TEST_EVICT
@@ -9211,7 +9217,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   static kq_rl_t kq_rl;
 #ifdef KARIDNS_TEST_EVICT
   const int64_t test_kq_start = test_kq_now_ms();
-  bool test_kq_done = false;
+  int test_kq_done = 0;
 #endif
   while (1) {
     /* The wait ends at least once a second (KARIDNS_AUX_WAKE_MS), with nothing to do (0.7, CI flake rows 9 and 90): FreeBSD 14 swaps out a whole process all of whose threads

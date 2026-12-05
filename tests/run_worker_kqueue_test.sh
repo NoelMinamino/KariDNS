@@ -17,6 +17,7 @@
 #   E  udp-receive frontend, router 0 fails once 8 s into its loop: logged, a new kqueue; a stream of 200 queries/s for 14 s across it loses none
 #   F  router 0 fails always from 4 s: after 5 failures it logs the cause at LOG_CRIT and ends with status 1; the Manager names it
 #      ("Frontend router 0", status=1)
+#   G  1 worker, mode nokq (its wait fails twice from 3 s and the kqueue() of the first rebuild fails): both logged, the second rebuild works
 # Each part fails without the fix (no log line; A half its clients, B everything unanswered, D karictl unanswered, E and F the server ended with
 # "status=0").  SKIP (exit 0, with the reason) without karictl, perl or the test build (./karidns of make coverage, or ./karidns-evict).  About 80 s.
 # ==============================================================================
@@ -224,6 +225,22 @@ if start 1 0:always:4000 KARIDNS_TEST_ROUTER_KEVENT_FAIL; then
     grep -q "Child process [0-9]* (Frontend router 0) exited (status=1)" "$LOG" \
         && ok "F: the Manager names the router and its status: $(grep -F "Frontend router 0" "$LOG" | head -1 | sed 's/^.*\[Manager\]/[Manager]/' | cut -c1-120)" \
         || bad "F: the Manager's line does not name the router and status 1" "$(grep -F Manager "$LOG" | tail -3)"
+    stop_server
+fi
+
+echo
+echo "== G: 1 worker, its kevent() fails twice 3 s into its loop and the first new kqueue cannot be made (mode nokq)"
+if start 1 0:nokq:3000; then
+    # (an idle worker sleeps in kevent() without a timeout: queries every 0.5 s wake it, and the switch fails its waits from 3 s on)
+    i=0
+    while [ $i -lt 40 ] && ! grep -qF "$NEW_KQ" "$LOG"; do perl "$CLIENT" udp "$PORT" 4 1 > /dev/null; sleep 0.5; i=$((i + 1)); done
+    if wait_log "$NEW_KQ" 5 && grep -qF "[Backend] worker 0: cannot make a new kqueue: " "$LOG"; then
+        ok "G: the kqueue() that failed is logged, and the next rebuild made one: $(grep -F "cannot make a new kqueue" "$LOG" | head -1 | sed 's/^.*\[Backend\]/[Backend]/' | cut -c1-100)"
+    else
+        bad "G: no log line of the failed kqueue() and of the new kqueue after it" "$(grep -F '[Backend] worker' "$LOG" | tail -4)"
+    fi
+    OUT=$(perl "$CLIENT" udp "$PORT" 16 3)
+    [ "$(kv "$OUT" answered)" = 16 ] && ok "G: 16 client ports answered after it ($OUT)" || bad "G: after the recovery: $OUT"
     stop_server
 fi
 
