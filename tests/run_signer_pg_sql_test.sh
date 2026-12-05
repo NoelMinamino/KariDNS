@@ -35,6 +35,8 @@ pq "INSERT INTO domains (name, type) VALUES ('a.test', 'NATIVE');
 # directory and port of the server, as run_signer_pg_test.sh names them
 PGSOCK=$(pq "SHOW unix_socket_directories" | cut -d, -f1)
 PGPORT_=$(pq "SHOW port")
+# and the role psql connects as (su -m keeps USER=root in the environment, which pg would take as the role)
+PGROLE_=$(pq "SELECT current_user")
 cat > "$T/t.mjs" <<EOF
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -42,7 +44,7 @@ import { PgDb } from '$ROOT/signer/lib/db_pg.js';
 const pg = createRequire('$ROOT/signer/package.json')('pg');
 let pass = 0, fails = 0;
 const check = async (d, fn) => { try { await fn(); pass++; console.log('  [ OK ] ' + d); } catch (e) { fails++; console.log('  [FAIL] ' + d + ': ' + e.message.replace(/\s+/g, ' ').slice(0, 400)); } };
-const conn = { host: '$PGSOCK', port: $PGPORT_, database: '$PGDB' };
+const conn = { host: '$PGSOCK', port: $PGPORT_, user: '$PGROLE_', database: '$PGDB' };
 const db = new PgDb({ Client: pg.Client, conn, schema: undefined });
 const db2 = new PgDb({ Client: pg.Client, conn, schema: 'public' });
 await db.open();
