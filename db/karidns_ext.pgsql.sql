@@ -1474,8 +1474,16 @@ BEGIN
   IF sch IS NULL OR sch ~ '^pg_' OR sch = 'information_schema'
      OR (SELECT count(*) FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
           WHERE ns.nspname = sch AND c.relname IN ('domains', 'records', 'karidns_schema_version') AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p'
-            AND c.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)) <> 3 THEN
-    RAISE EXCEPTION 'karidns_auth.bump_serial: % is not a KariDNS data schema', sch USING ERRCODE = 'invalid_schema_name';
+            AND c.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)) <> 3
+     -- the schema too: its owner could otherwise rename domains away and put a view in its place between this check and the statements below.
+     -- The owner of this function, a superuser, or pg_database_owner (PostgreSQL 15+, the public schema) when this function's owner owns the database.
+     OR NOT EXISTS (SELECT 1 FROM pg_namespace ns JOIN pg_roles o ON o.oid = ns.nspowner
+                     WHERE ns.nspname = sch
+                       AND (o.rolname = current_user OR o.rolsuper
+                            OR (o.rolname = 'pg_database_owner'
+                                AND (SELECT d.datdba FROM pg_database d WHERE d.datname = current_database()) = (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)))) THEN
+    RAISE EXCEPTION 'karidns_auth.bump_serial: % is not a KariDNS data schema (its domains, records and karidns_schema_version must be permanent tables of the owner of the KariDNS functions, %, in a schema of that owner, of a superuser, or the database owner''s public schema)', sch, current_user
+      USING ERRCODE = 'invalid_schema_name';
   END IF;
   -- and a grant there before any statement on it: the zone's own grant is checked once its name is known
   IF NOT karidns_auth.is_global() AND NOT EXISTS (SELECT 1

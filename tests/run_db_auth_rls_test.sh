@@ -456,6 +456,13 @@ oq "SET ROLE $X1; CREATE TABLE kt_alien.domains (id integer, name text); CREATE 
 a_err "...and a schema whose tables belong to another role than the owner" "not a KariDNS data schema" $API $GM "SELECT karidns_auth.bump_serial('kt_alien', 1)"
 oeq "...whose SOA was not changed" "ns1.x h.x 5 1 1 1 1" "SELECT content FROM kt_alien.records"
 oq "DROP SCHEMA kt_alien CASCADE" > /dev/null
+# the tables are the owner's, the schema another role's (it could rename domains and put a view there between the check and the statements)
+oq "CREATE SCHEMA kt_alien2 AUTHORIZATION $X1; CREATE TABLE kt_alien2.domains (id integer, name text); CREATE TABLE kt_alien2.records (id integer, domain_id integer, name text, type text, content text);
+    CREATE TABLE kt_alien2.karidns_schema_version (version integer); INSERT INTO kt_alien2.domains VALUES (1, 'example.com');
+    INSERT INTO kt_alien2.records VALUES (1, 1, 'example.com', 'SOA', 'ns1.x h.x 5 1 1 1 1')" > /dev/null
+a_err "...and the owner's tables in a schema of another role (the message names the rule)" "not a KariDNS data schema .*in a schema of that owner" $API $GM "SELECT karidns_auth.bump_serial('kt_alien2', 1)"
+oeq "...whose SOA was not changed" "ns1.x h.x 5 1 1 1 1" "SELECT content FROM kt_alien2.records"
+oq "DROP SCHEMA kt_alien2 CASCADE" > /dev/null
 a_err "a zone without an SOA" "no SOA" $API $GM "SELECT karidns_auth.bump_serial('public', $NOSOA)"
 oq "UPDATE records SET content = 'ns1.third.test hostmaster.third.test 4294967295 7200 3600 1209600 300' WHERE domain_id = $THIRD AND type = 'SOA'" > /dev/null
 a_eq "RFC 1982: 4294967295 + 1 = 0" 0 $API $GM "SELECT karidns_auth.bump_serial('public', $THIRD)"
