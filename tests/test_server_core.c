@@ -1021,9 +1021,12 @@ static void test_ensure_priv_dir_safe(void) {
     {
         char td[] = "/tmp/karidns_topdir_XXXXXX";
         assert(mkdtemp(td) != NULL && chmod(td, 0777) == 0);     /* (writable by others: refused as root, whoever owns it) */
+        struct stat rs;
+        assert(stat("/", &rs) == 0);
+        const bool root_safe = rs.st_uid == 0 && !(rs.st_mode & (S_IWGRP | S_IWOTH));   /* (a test host may have another "/") */
         int fd = priv_top_dir_open("/", 0, "pid file");
-        assert(fd >= 0);
-        close(fd);
+        assert(root_safe ? fd >= 0 : fd == -2);
+        if (fd >= 0) close(fd);
         assert(priv_top_dir_open(td, 0, "control socket") == -2);
         fd = priv_top_dir_open(td, 1001, "control socket");       /* (not root: no check) */
         assert(fd >= 0);
