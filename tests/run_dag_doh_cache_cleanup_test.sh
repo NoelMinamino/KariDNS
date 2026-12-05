@@ -85,6 +85,14 @@ while (my $client = accept(my $conn, $srv)) {
                         "Connection: keep-alive\r\n\r\n" .
                         "ZZZZ\r\n"; # Invalid hex chunk size
         syswrite($conn, $http_resp);
+    } elsif ($req_header =~ /slowbody/i || $req_body =~ /slowbody/i) {
+        # Close-delimited body (RFC 7230 3.3.3: no Content-Length, not chunked), the body arrives after the header
+        my $resp_dns = $qid . "\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" .
+                       "\x08slowbody\x07example\x03com\x00\x00\x01\x00\x01" .
+                       "\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04\xc0\x00\x02\x02"; # A 192.0.2.2
+        syswrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nConnection: close\r\n\r\n");
+        select(undef, undef, undef, 0.3);
+        syswrite($conn, $resp_dns);
     } else {
         # Normal DoH response
         my $resp_dns = $qid . "\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" . # ID, QR=1, AA=1, QD=1, AN=1
@@ -135,6 +143,20 @@ else
     echo "FAILED"
     echo "  Output:"
     echo "$OUT" | head -5 | cut -c1-200 | sed 's/^/    /'
+    FAILED=$((FAILED + 1))
+fi
+
+# Test 3: a response delimited by the close of the connection is decoded after the body arrived (it was
+# decoded as an empty body as soon as the header was in, and the query failed)
+echo "=== 3. Testing a close-delimited DoH response whose body follows the header ==="
+echo -n "Test: the body that arrives after the header is used ... "
+OUT=$("$DAG" @127.0.0.1 -p $PORT +http-plain +nohexdump +tries=1 +time=3 slowbody.example.com A 2>&1 || true)
+if echo "$OUT" | grep -q "192\.0\.2\.2"; then
+    echo "OK"
+else
+    echo "FAILED"
+    echo "  Output:"
+    echo "$OUT" | head -8 | sed 's/^/    /'
     FAILED=$((FAILED + 1))
 fi
 

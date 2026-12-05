@@ -84,6 +84,14 @@ check "update-del-exact: more tokens than the limit is an explicit error" "$OUT"
 OUT=$(run --prereq-yxrrset "x.example.test TYPE65534 \\# 70000 $HEX")
 check "yxrrset prerequisite: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the yxrrset prerequisite operand"
 
+# an --update-del after an operand that leaves less than the name plus 10 octets of room: the 10 octets after the
+# name used to be written past the 65535-octet packet buffer (stack overflow, found by ASan); now the room is
+# checked after the name and the operation is dropped with a warning
+HEX=$(awk 'BEGIN { for (i = 0; i < 65473; i++) printf "00" }')
+OUT=$(run +nohexdump --update-add "a.example 300 IN TYPE65534 \\# 65473 $HEX" --update-del "x.example")
+check "update-del that does not fit after a huge update-add is dropped with a warning" "$OUT" "packet buffer full, dropping remaining update ops"
+absent "update-del that does not fit: no sanitizer report" "$OUT" "AddressSanitizer"
+
 if [ "$FAILS" -eq 0 ]; then echo "PASS: run_dag_update_generic_rdata_test"; exit 0; fi
 echo "FAIL: $FAILS check(s)"
 exit 1

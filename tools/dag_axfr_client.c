@@ -49,11 +49,25 @@ void check_axfr_soa(axfr_state_t *state, const uint8_t *pkt, size_t pkt_len, con
         state->first_soa_norm_len = norm_len;
         state->soa_seen_count = 1;
     } else {
-        if (strcasecmp(state->first_soa_name, name) == 0 &&
-            norm_len == state->first_soa_norm_len &&
-            memcmp(norm, state->first_soa_norm, norm_len) == 0) {
-            state->axfr_complete = true;
+        bool same = strcasecmp(state->first_soa_name, name) == 0 &&
+                    norm_len == state->first_soa_norm_len &&
+                    memcmp(norm, state->first_soa_norm, norm_len) == 0;
+        /* RFC 1995 section 4: an incremental IXFR is the new SOA, then (old SOA, deletions, new SOA, additions)
+         * for every step, then the new SOA again. Its second RR is a different SOA. The new SOA comes back at the
+         * start of the first addition block, so only its second repeat ends the transfer (as dig does). A full
+         * zone answered to an IXFR (RFC 1995 section 4, last paragraph) ends at the first repeat, like AXFR. */
+        if (state->is_ixfr && state->rr_count == 2 && !same)
+            state->ixfr_incr = true;
+        if (same) {
+            if (!state->ixfr_incr || state->first_repeat)
+                state->axfr_complete = true;
+            else
+                state->first_repeat = true;
         }
         state->soa_seen_count++;
     }
+}
+
+void axfr_count_rr(axfr_state_t *state) {
+    if (state && state->is_axfr) state->rr_count++;
 }

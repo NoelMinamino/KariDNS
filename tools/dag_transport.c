@@ -1074,7 +1074,7 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
                 framing_complete = true;
                 break;
             }
-            ret_len = decode_http_response_body(http_buf, http_len, resp, resp_cap);
+            ret_len = decode_http_response_body_partial(http_buf, http_len, resp, resp_cap);
             if (ret_len >= 0) {
                 framing_complete = true;
                 break;
@@ -1180,6 +1180,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
         }
     } else if (!send_ok) {
         close_cached_tcp();
+        if (!(qo && qo->keep_tcp_open)) close(sock); /* without +keepopen the socket is not the cached one */
         return -1;
     }
 

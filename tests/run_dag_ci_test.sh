@@ -174,6 +174,8 @@ if [ "$DAG" = "dig" ]; then
 else
     run_check "Memory & Rusage Stats (-m)" "$DAG @127.0.0.1 -p $PORT www.example.com A -m" ";; Memory usage: maxrss="
     run_check "Raw Hex Query (--hex)" "$DAG @127.0.0.1 -p $PORT --hex=\"00010100000100000000000003777777076578616d706c6503636f6d0000010001\"" "192\.0\.2\.10"
+    # the ID of a --hex payload is its own: the answer echoing it is not an "ID mismatch"
+    run_check "Raw Hex Query (--hex): no ID mismatch warning" "$DAG @127.0.0.1 -p $PORT --hex 00010100000100000000000003777777076578616d706c6503636f6d0000010001 2>&1 | grep -c 'ID mismatch'" "^0$"
 fi
 run_check "Version flag (-v)" "$DAG -v" "(KariDNS dag|DiG)"
 

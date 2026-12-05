@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <pthread.h>
 #include <openssl/evp.h>
 
 #include "tools/dag_internal.h"
@@ -641,6 +642,17 @@ static void test_dag_transport_helpers(void) {
 
     // Incomplete HTTP header
     assert(decode_http_response_body((const uint8_t *)"HTTP/1.1 200 OK\r\n", 17, resp_dec, sizeof(resp_dec)) == -1);
+
+    // Close-delimited body (no Content-Length, not chunked; RFC 7230 section 3.3.3 item 7): only the
+    // end-of-connection decode may take it, the one used while still receiving must wait.
+    const char *http_close_hdr = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    assert(decode_http_response_body_partial((const uint8_t *)http_close_hdr, strlen(http_close_hdr), resp_dec, sizeof(resp_dec)) == -1);
+    assert(decode_http_response_body((const uint8_t *)http_close_hdr, strlen(http_close_hdr), resp_dec, sizeof(resp_dec)) == 0);
+    const char *http_close_body = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd";
+    assert(decode_http_response_body_partial((const uint8_t *)http_close_body, strlen(http_close_body), resp_dec, sizeof(resp_dec)) == -1);
+    assert(decode_http_response_body((const uint8_t *)http_close_body, strlen(http_close_body), resp_dec, sizeof(resp_dec)) == 4);
+    // with framing, the partial decode is complete as soon as the body is
+    assert(decode_http_response_body_partial(http_200_cl, total_http_len, resp_dec, sizeof(resp_dec)) == dec_len);
 
     // Non-200 HTTP response
     const char *http_404 =
@@ -1541,6 +1553,63 @@ static void test_dag_transport_tcp_connection_refused(void) {
         close(fd);
     }
     printf("  -> TCP connection refused passed.\n");
+}
+
+/* A peer that resets every connection: the send in do_tcp_exchange fails, and without +keepopen the socket must
+ * not stay open (the TC retry of +trace and +iterative goes through this function). */
+static volatile int g_reset_listener_stop;
+static void *reset_listener_thread(void *arg) {
+    int lfd = *(int *)arg;
+    while (!g_reset_listener_stop) {
+        int c = accept(lfd, NULL, NULL);
+        if (c < 0) break;
+        struct linger lg = { 1, 0 };
+        setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        close(c);
+    }
+    return NULL;
+}
+
+static int lowest_free_fd(void) {
+    int fd = dup(0);
+    if (fd >= 0) close(fd);
+    return fd;
+}
+
+static void test_dag_transport_tcp_exchange_send_failure_closes_socket(void) {
+    printf("[TEST] DAG Tools: do_tcp_exchange closes the socket when the send fails...\n");
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd, 64) == 0);
+    socklen_t sl = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    int port = ntohs(sa.sin_port);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, reset_listener_thread, &lfd) == 0);
+
+    query_opts_t qo;
+    memset(&qo, 0, sizeof(qo));
+    static uint8_t pkt[65000];                                  /* a big message: the send is still going on when the peer resets */
+    uint8_t resp[512];
+    int before = lowest_free_fd();
+    for (int i = 0; i < 200; i++) {
+        (void)do_tcp_exchange("127.0.0.1", port, &qo, pkt, sizeof(pkt), resp, sizeof(resp), 2);
+    }
+    g_reset_listener_stop = 1; /* wake the accept() with one more connection */
+    int wk = socket(AF_INET, SOCK_STREAM, 0);
+    assert(wk >= 0);
+    (void)connect(wk, (struct sockaddr *)&sa, sizeof(sa));
+    close(wk);
+    pthread_join(th, NULL);
+    int after = lowest_free_fd();
+    assert(before == after); /* a leaked socket would have taken the lowest free descriptor */
+    close(lfd);
+    printf("  -> do_tcp_exchange send failure closes the socket passed.\n");
 }
 
 static void test_dag_replay_pcap_truncated_ethernet_frame(void) {
@@ -4027,6 +4096,7 @@ int main(void) {
     test_dag_transport_doh_http_500_internal_error();
     test_dag_transport_doh_chunked_boundary_split();
     test_dag_transport_tcp_connection_refused();
+    test_dag_transport_tcp_exchange_send_failure_closes_socket();
     test_dag_replay_pcap_truncated_ethernet_frame();
     test_dag_replay_pcap_unsupported_linktype();
     test_dag_replay_stats_summary_json_output();

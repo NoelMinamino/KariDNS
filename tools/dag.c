@@ -2179,6 +2179,7 @@ KARIDNS_TOOL_FN bool print_one_rr(const uint8_t *pkt, size_t pkt_len, size_t *of
         return true;
     }
 
+    axfr_count_rr(axfr_state);
     if (type == 6) {
         check_axfr_soa(axfr_state, pkt, pkt_len, name, &pkt[hdr], rdlen);
         if (axfr_state && axfr_state->is_axfr && axfr_state->soa_seen_count > 1 && dopt && dopt->onesoa) {
@@ -3347,7 +3348,9 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                            (resp[10] << 8) | resp[11], &bc_edns);
             if (response_full_rcode(resp, (size_t)n) != 23 || !bc_edns.has_cookie || bc_edns.server_cookie_len == 0) break;
             if (bc_round == 1 && use_tcp) break;
-            if (dopt->show_badcookie_msg) {
+            /* not for a zone transfer (as BADVERS below): printing the discarded answer as a transfer would end it with
+             * "; Transfer failed." and mark the retried transfer as failed */
+            if (dopt->show_badcookie_msg && !axfr_state.is_axfr) {
                 show_discarded_answer(resp, (size_t)n, &axfr_state, qo, dopt, qname, qtype_s, server, port, use_tcp,
                                       pkt, pkt_len, no_hexdump_query, &preamble_done, &start_ts);
             }
@@ -3446,7 +3449,8 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         do {
             if (n >= 2) {
                 uint16_t resp_id = (resp[0] << 8) | resp[1];
-                uint16_t expected_id = (qo->qid_override >= 0) ? (uint16_t)(qo->qid_override & 0xFFFF) : qo->query_id;
+                /* the ID of the message actually sent (a --hex payload carries its own ID) */
+                uint16_t expected_id = pkt_len >= 2 ? (uint16_t)((pkt[0] << 8) | pkt[1]) : 0;
                 if (resp_id != expected_id) {
                     fprintf(stderr, ";; Warning: ID mismatch: expected %u, got %u\n", expected_id, resp_id);
                 }
@@ -3592,6 +3596,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                         uint16_t type = (resp[nxt]<<8)|resp[nxt+1];
                         uint32_t ttl = ((uint32_t)resp[nxt+4]<<24)|((uint32_t)resp[nxt+5]<<16)|((uint32_t)resp[nxt+6]<<8)|resp[nxt+7];
                         uint16_t rdlen = (resp[nxt+8]<<8)|resp[nxt+9];
+                        axfr_count_rr(&axfr_state);
                         if (type == 6) {
                             check_axfr_soa(&axfr_state, resp, n, name, &resp[nxt], rdlen);
                             if (axfr_state.is_axfr && axfr_state.soa_seen_count > 1 && dopt && dopt->onesoa) {

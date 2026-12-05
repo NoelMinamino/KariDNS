@@ -43,6 +43,8 @@ mkdir -p "$TMP_DIR"
 cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     [ -n "$MOCK_PID" ] && kill -9 "$MOCK_PID" 2>/dev/null || true
+    [ -n "$MOCK_PID2" ] && kill -9 "$MOCK_PID2" 2>/dev/null || true
+    [ -n "$MOCK_PID3" ] && kill -9 "$MOCK_PID3" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -152,6 +154,122 @@ else
     echo "  Output: $OUT_SHORT"
     FAILED=$((FAILED + 1))
 fi
+
+# Scripted multi-message IXFR answers. Mode "incr" is an incremental answer (RFC 1995 section 4):
+#   [SOA(5), SOA(4), A old] [SOA(5), A new1] [A new2, SOA(5)]
+# the new SOA comes back at the start of the addition block and only its second repeat ends the transfer.
+# Mode "full" is a whole zone answered to an IXFR (RFC 1995 section 4, last paragraph): it ends at the first repeat.
+#   [SOA(5), A full1] [A full2, SOA(5)]
+cat << 'PL_EOF' > "$TMP_DIR/mock_ixfr_multi.pl"
+use strict;
+use warnings;
+use Socket;
+
+my ($port, $mode) = @ARGV;
+socket(my $srv, PF_INET, SOCK_STREAM, getprotobyname('tcp')) or die "socket: $!";
+setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
+bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+listen($srv, SOMAXCONN) or die "listen: $!";
+
+sub soa {
+    my ($serial) = @_;
+    my $rd = "\x03ns1\x07example\x03com\x00\x0ahostmaster\x07example\x03com\x00" .
+             pack("NNNNN", $serial, 7200, 3600, 1209600, 300);
+    return "\x07example\x03com\x00" . pack("nnNn", 6, 1, 300, length($rd)) . $rd;
+}
+sub arec {
+    my ($label, $last) = @_;
+    return chr(length($label)) . $label . "\x07example\x03com\x00" . pack("nnNn", 1, 1, 300, 4) . pack("C4", 192, 0, 2, $last);
+}
+sub msg {
+    my ($qid, $withq, @rrs) = @_;
+    my $m = $qid . pack("nnnnn", 0x8400, $withq ? 1 : 0, scalar(@rrs), 0, 0);
+    $m .= "\x07example\x03com\x00" . pack("nn", 251, 1) if $withq;
+    $m .= join("", @rrs);
+    return pack("n", length($m)) . $m;
+}
+
+while (my $client = accept(my $conn, $srv)) {
+    my $pid = fork();
+    if (defined $pid && $pid == 0) {
+        close($srv);
+        my $len_buf;
+        if (read($conn, $len_buf, 2) == 2) {
+            my $qlen = unpack("n", $len_buf);
+            my $query;
+            if (read($conn, $query, $qlen) == $qlen && length($query) >= 12) {
+                my $qid = substr($query, 0, 2);
+                my @msgs;
+                if ($mode eq "incr") {
+                    @msgs = (msg($qid, 1, soa(5), soa(4), arec("old", 1)),
+                             msg($qid, 0, soa(5), arec("new1", 2)),
+                             msg($qid, 0, arec("new2", 3), soa(5)));
+                } else {
+                    @msgs = (msg($qid, 1, soa(5), arec("full1", 1)),
+                             msg($qid, 0, arec("full2", 2), soa(5)));
+                }
+                for my $m (@msgs) {
+                    syswrite($conn, $m);
+                    select(undef, undef, undef, 0.2);
+                }
+                sleep 3;   # no EOF: dag must stop on the closing SOA
+            }
+        }
+        close($conn);
+        exit 0;
+    }
+    close($conn);
+}
+PL_EOF
+
+PORT_INCR=$((PORT + 1))
+PORT_FULL=$((PORT + 2))
+perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_INCR" incr &
+MOCK_PID2=$!
+perl "$TMP_DIR/mock_ixfr_multi.pl" "$PORT_FULL" full &
+MOCK_PID3=$!
+kari_wait_tcp_port "$PORT_INCR" || true
+kari_wait_tcp_port "$PORT_FULL" || true
+
+echo "=== 3. Testing an incremental IXFR answer ends at the second repeat of the new SOA ==="
+echo -n "Test: incremental IXFR is read to its closing SOA ... "
+START_TIME=$(date +%s)
+OUT_INCR=$("$DAG" example.com "IXFR=4" @127.0.0.1 -p $PORT_INCR +tcp +timeout=2 +nohexdump 2>&1 || true)
+END_TIME=$(date +%s)
+ELAPSED_INCR=$((END_TIME - START_TIME))
+SOA_INCR=$(echo "$OUT_INCR" | grep -c "[[:space:]]SOA[[:space:]]" || true)
+if [ "$ELAPSED_INCR" -ge 2 ]; then
+    echo "FAILED (hung for $ELAPSED_INCR seconds)"
+    echo "  Output: $OUT_INCR"
+    FAILED=$((FAILED + 1))
+elif echo "$OUT_INCR" | grep -q "old\.example\.com" && echo "$OUT_INCR" | grep -q "new1\.example\.com" &&
+     echo "$OUT_INCR" | grep -q "new2\.example\.com" && [ "$SOA_INCR" -eq 4 ]; then
+    echo "OK"
+else
+    echo "FAILED (expected old/new1/new2 and 4 SOA records, got $SOA_INCR SOA)"
+    echo "  Output: $OUT_INCR"
+    FAILED=$((FAILED + 1))
+fi
+
+echo -n "Test: a whole zone answered to an IXFR still ends at the first repeat ... "
+START_TIME=$(date +%s)
+OUT_FULL=$("$DAG" example.com "IXFR=4" @127.0.0.1 -p $PORT_FULL +tcp +timeout=2 +nohexdump 2>&1 || true)
+END_TIME=$(date +%s)
+ELAPSED_FULL=$((END_TIME - START_TIME))
+SOA_FULL=$(echo "$OUT_FULL" | grep -c "[[:space:]]SOA[[:space:]]" || true)
+if [ "$ELAPSED_FULL" -ge 2 ]; then
+    echo "FAILED (hung for $ELAPSED_FULL seconds)"
+    echo "  Output: $OUT_FULL"
+    FAILED=$((FAILED + 1))
+elif echo "$OUT_FULL" | grep -q "full2\.example\.com" && [ "$SOA_FULL" -eq 2 ]; then
+    echo "OK"
+else
+    echo "FAILED (expected full2 and 2 SOA records, got $SOA_FULL SOA)"
+    echo "  Output: $OUT_FULL"
+    FAILED=$((FAILED + 1))
+fi
+[ -n "$MOCK_PID2" ] && kill -9 "$MOCK_PID2" 2>/dev/null || true
+[ -n "$MOCK_PID3" ] && kill -9 "$MOCK_PID3" 2>/dev/null || true
 
 echo "========================================================="
 if [ "$FAILED" -eq 0 ]; then
