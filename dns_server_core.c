@@ -4,6 +4,7 @@
 #include "dns_config_parser.h"
 #include "dns_utils.h"
 #include "dns_said_once.h"
+#include "dns_kq_retry.h"
 #include "dns_siphash.h"
 #include "dns_spin.h"
 #include <arpa/inet.h>
@@ -1982,11 +1983,25 @@ void tcp_ctx_free(tcp_stream_ctx_t *c) {
   }
 }
 
+/* The pool's contexts of the connections this worker thread accepted and still watches (one bit per context; set at accept, cleared by
+ * tcp_client_forget(), which every close or hand-over of the worker goes through): a worker whose kqueue failed watches them again on a new one
+ * (worker_kq_rebuild()), and one that gives up closes them (worker_tcp_close_all()).  A bit per accept and close, no lock: only the thread reads it */
+static _Thread_local uint64_t t_tcp_own[(MAX_TCP_CLIENTS + 63) / 64];
+
+static void tcp_own_note(const tcp_stream_ctx_t *c, bool on) {
+  if (!g_tcp_pool || !c) return;
+  const size_t i = (size_t)(c - g_tcp_pool);
+  if (i >= MAX_TCP_CLIENTS) return;
+  if (on) t_tcp_own[i / 64] |= 1ull << (i % 64);
+  else t_tcp_own[i / 64] &= ~(1ull << (i % 64));
+}
+
 /* TCP クライアントのコンテキストをプールへ返す。同じ kevent() で受け取った後続のイベントの
  * うち、この接続のもの (ident と udata が一致) は無効にする (返したコンテキストを見ないように)。
  * kevent の登録は呼び出し側が先に外しておくこと。 */
 static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
                               struct kevent *ev_list, int from, int n_events) {
+  tcp_own_note(ctx_tcp, false);
   for (int j = from + 1; j < n_events; j++) {
     if (ev_list[j].ident == (uintptr_t)client_fd && ev_list[j].udata == ctx_tcp &&
         (ev_list[j].filter == EVFILT_READ || ev_list[j].filter == EVFILT_TIMER)) {
@@ -4344,16 +4359,44 @@ void steal_register(int w, int kq) {
   if (w >= 0 && w < g_steal_workers) atomic_store_explicit(&g_steal[w].kq1, kq >= 0 ? kq + 1 : 0, memory_order_release);
 }
 
-/* At the worker's exit: a mark can outlive a call of worker_udp_rx() (an admission pause leaves it), so the exit clears it, or g_steal_nbusy would
- * stay above 0 and keep every other worker polling; the paused marks with them.  read_ms and emptied_ms stay (the thieves may still be storing
- * them): an old read_ms only makes that address go first, and an emptied_ms older than a pause's start is not taken (steal_emptied_take()); a
- * paused_from without its paused bit is not read */
+#ifdef KARIDNS_UNIT_TEST
+/* (unit tests only, since 0.7: a worker that leaves its loop no longer clears its marks, steal_owner_orphan()) The busy, paused and clock marks of
+ * worker w cleared, and g_steal_nbusy with them.  read_ms and emptied_ms stay: an old read_ms only makes that address go first, and an emptied_ms
+ * older than a pause's start is not taken (steal_emptied_take()); a paused_from without its paused bit is not read */
 void steal_owner_reset(int w) {
   if (w < 0 || w >= g_steal_workers) return;
   if (atomic_load_explicit(&g_steal[w].paused, memory_order_relaxed) != 0) atomic_store_explicit(&g_steal[w].paused, 0, memory_order_relaxed);
   for (int a = 0; a < MAX_BIND_ADDRS; a++)
     if (atomic_load_explicit(&g_steal[w].clock_ms[a], memory_order_relaxed) != 0) atomic_store_explicit(&g_steal[w].clock_ms[a], 0, memory_order_relaxed);
   if (atomic_exchange_explicit(&g_steal[w].busy, 0, memory_order_relaxed) != 0) atomic_fetch_sub_explicit(&g_steal_nbusy, 1, memory_order_seq_cst);
+}
+#endif
+
+/* A worker that gave up its kqueue (worker_kq_recover()) leaves its loop with its UDP sockets open: the kernel goes on giving them its share of the
+ * clients (SO_REUSEPORT_LB), so every address of it is marked busy and not paused, for good, and the other workers read them (steal_pick(),
+ * worker_udp_steal(): a thief reads with the descriptor it holds already and needs nothing of the owner).  Nothing clears the marks: only the owner
+ * does (a short read), and it is gone.  So g_steal_nbusy stays above 0 and the other workers look every
+ * STEAL_POLL_US instead of sleeping: the cost of a degraded server, which the log says.  Its stale clocks are cleared (nobody resumes a pause), and its
+ * cold flag (it never sleeps again: a wake-up must not go to it).  Returns the addresses marked */
+static bool steal_uncold(steal_slot_t *s);
+static int steal_wake_one(int from);
+int steal_owner_orphan(int w) {
+  if (w < 0 || w >= g_steal_workers) return 0;
+  const int n = g_be_udp_count < MAX_BIND_ADDRS ? g_be_udp_count : MAX_BIND_ADDRS;
+  if (n <= 0) return 0;
+  steal_slot_t *s = &g_steal[w];
+  (void)steal_uncold(s);
+  for (int a = 0; a < n; a++) {
+    steal_paused_note(w, a, 0);
+    steal_clock_note(w, a, 0);
+  }
+  const uint64_t all = n >= 64 ? ~0ull : (1ull << n) - 1, cur = atomic_load_explicit(&s->busy, memory_order_relaxed);
+  if ((cur & all) != all) atomic_store_explicit(&s->busy, cur | all, memory_order_relaxed);
+  if (cur == 0) {
+    atomic_fetch_add_explicit(&g_steal_nbusy, 1, memory_order_seq_cst);   /* (a release, as steal_owner_note()) */
+    (void)steal_wake_one(w);
+  }
+  return n;
 }
 
 /* The owner w marks its socket a paused, with its stale clock from (!= 0), or clears the mark (0): before the busy mark of the pause, and after each
@@ -4686,6 +4729,141 @@ static int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
   return own;
 }
 
+#ifdef KARIDNS_TEST_EVICT
+/* TEST ONLY (dns_kq_retry.h): the switches of the worker, router and control loops, read by setup_ipc_tables() */
+STATIC_TEST test_kq_fail_t g_test_kq_fail_worker = { -1, 0, 0 }, g_test_kq_fail_router = { -1, 0, 0 }, g_test_kq_fail_ctrl = { -1, 0, 0 };
+#endif
+
+/* ---- 0.7: a loop whose kevent() wait fails (a worker, the control thread, a Frontend router) ----
+ * Before, a kevent() error other than EINTR ended the loop without a word.  A worker's UDP sockets then stayed open in their SO_REUSEPORT_LB groups,
+ * and the kernel went on giving them the worker's share of the clients, which nobody read until a restart (its TCP listeners the same); the control
+ * thread stopped answering karictl, the signals and its timer; a router returned and its process ended with status 0, which ended the server with no
+ * reason given.  Now each logs the error (kq_fail_wait(): LOG_CRIT, errno, at most once a second) and, after a back-off (KQ_BACKOFF_MS, doubled per
+ * failure in a row, at most KQ_BACKOFF_MAX_MS), makes a new kqueue that watches all it watched (worker_kq_rebuild(), control_kq_rebuild(),
+ * router_kq_rebuild()), publishes it to whoever triggers events on it, and then closes the old one (not on EBADF: that number may be another
+ * descriptor now, kq_swap()).  A read event added on a descriptor that holds data fires at once: what came meanwhile is not left waiting for the next
+ * datagram.  After KQ_TRIES failures in a row (no wait that worked in between): a worker gives up when other workers can read its sockets (below), a
+ * router ends with status 1 after a LOG_CRIT line (the Manager names it and the status), and the control thread and a worker that nobody can stand in
+ * for keep trying, every KQ_BACKOFF_MAX_MS.  The Manager does not restart a Backend (the end of any child ends the server).
+ * Capsicum: kqueue(2) and kevent(2) are allowed in capability mode and every descriptor watched has CAP_EVENT (the worker's UDP sockets, the IPC ends,
+ * the TCP listeners and connections, the control socket and connections: dns_priv_sandbox.c and the rights set where they are made); EVFILT_PROC,
+ * EVFILT_SIGNAL, EVFILT_USER and EVFILT_TIMER need no right (checked on FreeBSD 15.1 in capability mode).  Nothing is opened but the kqueue.  The
+ * log line, the back-off, the swap and the test switches are shared with the ingest thread (dns_kq_retry.h). */
+/* 0.7: a worker gives up only when other workers can read its sockets: with work stealing on, its addresses are marked busy for good and the
+ * others read them (steal_owner_orphan()); it closes its TCP listeners (the kernel then gives new connections to the other workers' listeners) and
+ * its connections, and leaves.  Without work stealing (one worker, or udp-receive frontend, where the routers hand it queries) nobody could read
+ * them: it keeps trying. */
+typedef struct {         /* what a worker watches on its kqueue, besides its TCP connections (t_tcp_own) */
+  int w;
+  bool park_on, steal_active;
+  pid_t parent_pid;
+  int ntcp;
+  int tcp_lfd[MAX_BIND_ADDRS];                 /* its TCP listeners */
+} worker_watch_t;
+
+/* A new kqueue that watches what the worker's start registered (its UDP sockets, its IPC ends, its TCP listeners, the wake-ups, the parent) and its
+ * open TCP connections: each with its read event and its timer (1 ms for one that was due to be run again, else its idle deadline: RFC 7766
+ * section 6.2.3 as before; a parked one's timer is skipped as before).  A read event added on a socket that holds data fires at once, so nothing
+ * that came meanwhile waits for the next datagram.  A connection that cannot be watched is closed.  -1 (errno): none */
+static int worker_kq_rebuild(const worker_watch_t *ww) {
+#ifdef KARIDNS_TEST_EVICT
+  static _Thread_local bool nokq_used;
+  const int kq = test_kq_nokq_now(&g_test_kq_fail_worker, ww->w, &nokq_used) ? -1 : kqueue();
+#else
+  const int kq = kqueue();
+#endif
+  if (kq < 0) return -1;
+  struct kevent ev;
+  int err = 0;
+  for (int a = 0; a < g_be_udp_count && a < MAX_BIND_ADDRS && !err; a++) {
+    EV_SET(&ev, g_be_udp_fds[ww->w][a], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)(WORKER_UDP_UDATA + a));
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  for (int f = 0; f < g_num_frontend_routers && f < KARIDNS_ROUTER_THREADS_MAX && !err; f++) {
+    EV_SET(&ev, g_ipc_fds[f][ww->w][1], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)1);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  for (int i = 0; i < ww->ntcp && !err; i++) {
+    EV_SET(&ev, ww->tcp_lfd[i], EVFILT_READ, EV_ADD, 0, 0, (void *)2);   /* (enabled: a listener paused after EMFILE simply comes back) */
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (ww->park_on && !err) {
+    EV_SET(&ev, PARK_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (ww->steal_active && !err) {
+    EV_SET(&ev, STEAL_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (err) {
+    close(kq);
+    errno = err;
+    return -1;
+  }
+  EV_SET(&ev, ww->parent_pid, EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT, 0, (void *)(uintptr_t)1001);
+  (void)kevent(kq, &ev, 1, NULL, 0, NULL);      /* (as at the start: the loop also looks at getppid() before it serves) */
+  const int64_t now = park_now_ms();
+  for (size_t k = 0; g_tcp_pool && k < sizeof(t_tcp_own) / sizeof(t_tcp_own[0]); k++) {
+    for (uint64_t b = t_tcp_own[k]; b; b &= b - 1) {   /* (a copy: tcp_client_close() clears the bit) */
+      tcp_stream_ctx_t *c = &g_tcp_pool[k * 64 + (size_t)__builtin_ctzll(b)];
+      struct kevent evs[2];
+      EV_SET(&evs[0], c->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
+      EV_SET(&evs[1], c->fd, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, (c->quota_yield || c->resume_pending) ? 1 : tcp_ms_until(c->idle_deadline_ms, now), c);
+      if (kevent(kq, evs, 2, NULL, 0, NULL) != 0) tcp_client_close(kq, c->fd, c, NULL, 0, 0);
+    }
+  }
+  return kq;
+}
+
+static int worker_tcp_open(void) {
+  int n = 0;
+  for (size_t k = 0; k < sizeof(t_tcp_own) / sizeof(t_tcp_own[0]); k++) n += __builtin_popcountll(t_tcp_own[k]);
+  return n;
+}
+
+/* The worker's kevent() wait on *kq failed (errno, not EINTR); *fails counts the failures in a row.  Logged, a back-off, and a new kqueue in place
+ * of *kq: true, the loop goes on (also when no new one could be made: the next wait fails again and counts).  false: give up (KQ_TRIES failures,
+ * and the other workers can read this one's sockets) */
+static bool worker_kq_recover(const worker_watch_t *ww, int *kq, int *fails) {
+  static _Thread_local kq_rl_t rl;
+  const int err = errno;
+  if (++*fails > KQ_TRIES && ww->steal_active) {
+    if (err == EBADF) *kq = -1;                   /* (not closed at the exit: kq_swap()) */
+    return false;
+  }
+  char who[48];
+  snprintf(who, sizeof(who), "[Backend] worker %d", ww->w);
+  kq_fail_wait(&rl, who, "its sockets", err, *fails, *fails > KQ_TRIES ? "; no other worker can read its sockets, so it keeps trying" : "");
+  const int nkq = worker_kq_rebuild(ww);
+  if (nkq < 0) {
+    kq_rebuild_failed(&rl, who);
+    return true;
+  }
+  if (ww->park_on) park_register_worker(ww->w, nkq);   /* (the wake-ups go to the new one before the old one is closed) */
+  if (ww->steal_active) steal_register(ww->w, nkq);
+  /* a wake-up that went to the old kqueue between the failed wait and the lines above (park_wake_flush(), steal_wake_one()) is made again on the new
+   * one: parked queries are not left to their deadline (park_service() runs at the end of every turn that has events) */
+  struct kevent t[2];
+  int nt = 0;
+  if (ww->park_on) EV_SET(&t[nt++], PARK_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  if (ww->steal_active) EV_SET(&t[nt++], STEAL_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  if (nt) (void)kevent(nkq, t, nt, NULL, 0, NULL);
+  kq_swap(kq, nkq, err);
+  syslog(LOG_WARNING, "[Backend] worker %d: watching its sockets on a new kqueue (%d UDP socket(s), %d TCP listener(s), %d TCP connection(s))", ww->w,
+         g_be_udp_count, ww->ntcp, worker_tcp_open());
+  return true;
+}
+
+/* At a worker's give-up (worker_kq_recover()): its TCP connections are closed (nobody would read them; the clients connect again, to another worker) */
+static void worker_tcp_close_all(int kq) {
+  for (size_t k = 0; g_tcp_pool && k < sizeof(t_tcp_own) / sizeof(t_tcp_own[0]); k++)
+    for (uint64_t b = t_tcp_own[k]; b; b &= b - 1) {
+      tcp_stream_ctx_t *c = &g_tcp_pool[k * 64 + (size_t)__builtin_ctzll(b)];
+      tcp_client_close(kq, c->fd, c, NULL, 0, 0);
+    }
+}
+
+
 void *worker_thread_func(void *arg) {
   worker_ctx_t *ctx = (worker_ctx_t *)arg;
   dns_thread_namef("kd-worker", (unsigned)ctx->thread_id);
@@ -4710,6 +4888,8 @@ void *worker_thread_func(void *arg) {
   if (kq < 0)
     goto worker_startup_failed;
   int opt = 1;
+  worker_watch_t watch;                                 /* (what a new kqueue has to watch: worker_kq_recover()) */
+  memset(&watch, 0, sizeof(watch));
   rcu_reader_enter(ctx);
   server_config_t *active_cfg = acquire_config_snapshot();
   int bind_count = active_cfg ? active_cfg->listen_count : 0;
@@ -4766,6 +4946,7 @@ void *worker_thread_func(void *arg) {
         struct kevent ev;
         EV_SET(&ev, tcp_fd, EVFILT_READ, EV_ADD, 0, 0, (void *)2);
         kevent(kq, &ev, 1, NULL, 0, NULL);
+        if (watch.ntcp < MAX_BIND_ADDRS) watch.tcp_lfd[watch.ntcp++] = tcp_fd;
       }
     } else {
       int bind_errno = errno;
@@ -4819,6 +5000,10 @@ void *worker_thread_func(void *arg) {
   struct kevent ev_parent;
   EV_SET(&ev_parent, parent_pid, EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT, 0, (void *)(uintptr_t)1001);
   kevent(kq, &ev_parent, 1, NULL, 0, NULL);
+  watch.w = w;
+  watch.park_on = park_on;
+  watch.steal_active = steal_active;
+  watch.parent_pid = parent_pid;
 
   atomic_fetch_add(&g_bound_workers, 1);
   goto worker_startup_success;
@@ -4862,6 +5047,11 @@ worker_startup_success:;
   pass.park_timeout_ms = park_timeout_ms;
   steal_thief_t steal_thief = { 0 };
   int steal_mode = STEAL_BLOCK;
+  int kq_fails = 0;                                     /* (kevent() failures in a row: worker_kq_recover()) */
+#ifdef KARIDNS_TEST_EVICT
+  const int64_t test_kq_start = test_kq_now_ms();
+  int test_kq_done = 0;
+#endif
 
   while (1) {
     /* with queries parked the wait ends at the first deadline (and at a wake-up: EVFILT_USER, PARK_WAKE_IDENT) */
@@ -4891,13 +5081,19 @@ worker_startup_success:;
       adm_ts.tv_nsec = IPC_REPLY_PAUSE_US * 1000L;
       park_tp = &adm_ts;
     }
+#ifdef KARIDNS_TEST_EVICT
+    int n_events = test_kq_fail_now(&g_test_kq_fail_worker, w, test_kq_start, &test_kq_done) ? -1 : kevent(kq, NULL, 0, ev_list, MAX_EVENTS, park_tp);
+#else
     int n_events = kevent(kq, NULL, 0, ev_list, MAX_EVENTS, park_tp);
+#endif
     if (steal_active) steal_awake(w);
     if (n_events < 0) {
       if (errno == EINTR)
         continue;
+      if (worker_kq_recover(&watch, &kq, &kq_fails)) continue;   /* (0.7: a new kqueue, logged; it gives up only when others can read its sockets) */
       break;
     }
+    kq_fails = 0;
 
     rcu_reader_enter(ctx);
     server_config_t *active = acquire_config_snapshot();
@@ -5016,6 +5212,8 @@ worker_startup_success:;
             continue;
           }
           inc_tcp_clients();
+          ctx_tcp->fd = client_fd;
+          tcp_own_note(ctx_tcp, true);
           logev_post(LOGC_NETWORK, 3, NULL, 0, "[Network] TCP connection accepted (socket %d, %d open, first message within %d ms)", client_fd,
                      atomic_load_explicit(&g_tcp_clients, memory_order_relaxed), (int)tcp_initial_ms);
 
@@ -5792,15 +5990,22 @@ process_tcp_client: ;
     }
     if (park_on) park_service(&pass, kq);        /* D1a: wake-ups, deadlines, the parked requests that are done */
   }
+  /* 0.7: the only way out of the loop is a kqueue that failed KQ_TRIES times in a row with work stealing on (worker_kq_recover()).  Its UDP
+   * sockets stay open and are marked busy for good, so the other workers read them; before, the exit cleared the marks and the kernel's share of the
+   * clients for these sockets went unanswered without a word until a restart.  Its TCP listeners and connections are closed
+   * (the kernel gives new connections to the other workers' listeners). */
+  const int orphaned = steal_active ? steal_owner_orphan(w) : 0;
+  if (steal_active) steal_register(w, -1);       /* (no wake-up goes to the kqueue once it is closed) */
+  worker_tcp_close_all(kq);
+  for (int i = 0; i < watch.ntcp; i++) close(watch.tcp_lfd[i]);
   if (park_on) {
     park_unregister_worker(ctx->thread_id);
     park_free(&park);
   }
-  if (steal_active) {
-    steal_owner_reset(w);                        /* (its marks: nobody polls for a worker that is gone) */
-    steal_register(w, -1);                       /* (no wake-up goes to the kqueue once it is closed) */
-  }
-  close(kq);
+  syslog(LOG_CRIT, "[Backend] worker %d gave up after %d failures of its kqueue in a row: the other workers read its %d UDP socket(s) from now on "
+         "(it reads nothing, and they poll every %u us instead of sleeping); its %d TCP listener(s) are closed.  Restart the server to have it back",
+         w, kq_fails, orphaned, STEAL_POLL_US, watch.ntcp);
+  if (kq >= 0) close(kq);
   free(tcp_res_buf);
   pthread_exit(NULL);
 }
@@ -7224,6 +7429,51 @@ STATIC_TEST void alerts_tick(time_t now) {
   release_config_snapshot(cfg);
 }
 
+/* 0.7: a new kqueue for the control thread whose wait failed (see "a loop whose kevent() wait fails"): the signals, the 1 s timer, the user events,
+ * the control socket, the NOTIFY answers, the plugin control socket (unless the manager went away: plug_watched) and every control connection
+ * (a parked one too).  -1 (errno): none */
+static int control_kq_rebuild(bool plug_watched) {
+  const int kq = kqueue();
+  if (kq < 0) return -1;
+  struct kevent ev[6];
+  EV_SET(&ev[0], SIGHUP, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[1], 1, EVFILT_TIMER, EV_ADD | EV_CLEAR, 0, 1000, NULL);
+  EV_SET(&ev[2], CTL_NOTIFY_EVENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[3], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[4], SIGINT, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[5], DB_INGEST_CTL_EVENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  int err = kevent(kq, ev, 6, NULL, 0, NULL) == -1 ? errno : 0;
+  if (!err && g_control_sock >= 0) {
+    EV_SET(&ev[0], g_control_sock, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(kq, ev, 1, NULL, 0, NULL) == -1) err = errno;
+  }
+  if (err) {
+    close(kq);
+    errno = err;
+    return -1;
+  }
+  if (g_notify_resp_ipc[0] >= 0) {
+    EV_SET(&ev[0], g_notify_resp_ipc[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(kq, ev, 1, NULL, 0, NULL) == -1) syslog(LOG_ERR, "[Control] Cannot watch NOTIFY answers: %m (outbound NOTIFY is not retransmitted correctly)");
+  }
+  if (plug_watched && g_plug_ctrl_fd >= 0) {
+    EV_SET(&ev[0], g_plug_ctrl_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(kq, ev, 1, NULL, 0, NULL) == -1) syslog(LOG_ERR, "[Control] Cannot watch the plugin control socket: %m (program zones are not restarted)");
+  }
+  for (ctrl_client_t *c = g_ctrl_clients, *next; c; c = next) {
+    next = c->next;
+    EV_SET(&ev[0], c->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)1);
+    if (kevent(kq, ev, 1, NULL, 0, NULL) == -1) free_ctrl_client(c->fd);   /* (nobody would read it: closed, the client sees the end) */
+  }
+  return kq;
+}
+
+static int control_clients_open(void) {
+  int n = 0;
+  for (const ctrl_client_t *c = g_ctrl_clients; c; c = c->next) n++;
+  return n;
+}
+
 void *control_thread_func(void *arg) {
   (void)arg;
   dns_thread_name("kd-control");
@@ -7276,13 +7526,41 @@ void *control_thread_func(void *arg) {
     usleep(1000);
 
   struct kevent ev_list[4];
+  bool plug_watched = true;            /* (the plugin control socket: until the manager's end of it closed) */
+  int kq_fails = 0;                    /* (0.7: failed waits in a row: control_kq_rebuild()) */
+  static kq_rl_t kq_rl;
+#ifdef KARIDNS_TEST_EVICT
+  const int64_t test_kq_start = test_kq_now_ms();
+  int test_kq_done = 0;
+#endif
   while (!TEST_THREADS_STOPPING()) {   /* (the timer above wakes the loop every second) */
+#ifdef KARIDNS_TEST_EVICT
+    int n = test_kq_fail_now(&g_test_kq_fail_ctrl, 0, test_kq_start, &test_kq_done) ? -1 : kevent(kq, NULL, 0, ev_list, 4, NULL);
+#else
     int n = kevent(kq, NULL, 0, ev_list, 4, NULL);
+#endif
     if (n < 0) {
       if (errno == EINTR)
         continue;
-      break;
+      /* 0.7: before, the loop ended here without a word, and karictl, SIGHUP / SIGTERM and the 1 s housekeeping stopped.  Nobody can stand in for
+       * this thread: it keeps trying (see "a loop whose kevent() wait fails") */
+      const int err = errno;
+      kq_fail_wait(&kq_rl, "[Control]", "the control socket, its connections, the signals and its timer", err, ++kq_fails, "");
+      const int nkq = control_kq_rebuild(plug_watched);
+      if (nkq < 0) {
+        kq_rebuild_failed(&kq_rl, "[Control]");
+        continue;
+      }
+      atomic_store_explicit(&g_control_kq, nkq, memory_order_release);   /* (the triggers go to the new one before the old one is closed) */
+      struct kevent t[2];                /* (a wake-up that went to the old kqueue until the line above: looked at once on the new one) */
+      EV_SET(&t[0], CTL_NOTIFY_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+      EV_SET(&t[1], DB_INGEST_CTL_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+      (void)kevent(nkq, t, 2, NULL, 0, NULL);
+      kq_swap(&kq, nkq, err);
+      syslog(LOG_WARNING, "[Control] watching the control socket on a new kqueue (%d control connection(s))", control_clients_open());
+      continue;
     }
+    kq_fails = 0;
     for (int i = 0; i < n; i++) {
       if (ev_list[i].filter == EVFILT_USER && ev_list[i].ident == DB_INGEST_CTL_EVENT) {
         control_db_results();
@@ -7294,6 +7572,7 @@ void *control_thread_func(void *arg) {
           struct kevent del;
           EV_SET(&del, g_plug_ctrl_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
           (void)kevent(kq, &del, 1, NULL, 0, NULL);
+          plug_watched = false;
         }
         continue;
       }
@@ -8699,6 +8978,45 @@ void be_udp_close_all(void) {
       }
 }
 
+/* 0.7: a new kqueue for a router whose wait failed (see "a loop whose kevent() wait fails"): its UDP sockets from index `first` (all of them with
+ * udp-receive frontend; only the NOTIFY sockets with backend), the reply queues of every worker, the NOTIFY queue (router 0), the Backend and the
+ * Manager, with the udata of the start, so router_fair_t's queues cut short keep their meaning.  A Backend or a Manager that is gone (the
+ * registration fails) ends the router as at its start.  -1 (errno): none */
+static int router_kq_rebuild(int router_id, const int *udp_fds, int first, int nudp, pid_t backend_pid, pid_t parent_pid) {
+  const int kq = kqueue();
+  if (kq < 0) return -1;
+  struct kevent ev;
+  int err = 0;
+  for (int i = first; i < nudp && !err; i++) {
+    EV_SET(&ev, udp_fds[i], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)i);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  for (int i = 0; i < g_num_workers && !err; i++) {
+    EV_SET(&ev, g_ipc_fds[router_id][i][0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)(MAX_BIND_ADDRS + i));
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (router_id == 0 && !err) {
+    EV_SET(&ev, g_notify_ipc[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)999);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (err) {
+    close(kq);
+    errno = err;
+    return -1;
+  }
+  EV_SET(&ev, backend_pid, EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT, 0, (void *)1000);
+  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+    syslog(LOG_NOTICE, "[Frontend %d] Backend already exited (%m); router exiting.", router_id);
+    exit(0);
+  }
+  EV_SET(&ev, parent_pid, EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT, 0, (void *)1001);
+  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0 || getppid() != parent_pid) {
+    syslog(LOG_NOTICE, "[Frontend %d] Manager already exited; router exiting.", router_id);
+    exit(0);
+  }
+  return kq;
+}
+
 STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   (void)backend_pid;   /* (not pinned to a CPU, as the workers: see worker_thread_func()) */
 
@@ -8895,6 +9213,12 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
              be_count > 0 ? " (udp-receive backend: the workers read the queries, this router sends the replies)" : "",
              g_num_workers, router_id == 0 ? ", the NOTIFY sender" : "", klog_debug_level());
 
+  int kq_fails = 0;                    /* (0.7: failed waits in a row: router_kq_rebuild()) */
+  static kq_rl_t kq_rl;
+#ifdef KARIDNS_TEST_EVICT
+  const int64_t test_kq_start = test_kq_now_ms();
+  int test_kq_done = 0;
+#endif
   while (1) {
     /* The wait ends at least once a second (KARIDNS_AUX_WAKE_MS), with nothing to do (0.7, CI flake rows 9 and 90): FreeBSD 14 swaps out a whole process all of whose threads
      * have slept longer than vm.swap_idle_threshold1 (2 s by default) when memory is short, and a router that sleeps until the next reply was swapped out on a loaded host
@@ -8902,12 +9226,37 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
      * busy disk.  A router that wakes every second is never asleep that long.  (FreeBSD 15 no longer swaps out processes.)  The cost: one empty kevent() a second. */
     const struct timespec aux_wake = { KARIDNS_AUX_WAKE_MS / 1000, (KARIDNS_AUX_WAKE_MS % 1000) * 1000000L };
     static const struct timespec no_wait = { 0, 0 };
+#ifdef KARIDNS_TEST_EVICT
+    int n = test_kq_fail_now(&g_test_kq_fail_router, router_id, test_kq_start, &test_kq_done) ? -1
+                                                                                                 : kevent(kq, NULL, 0, ev_list, 128, router_fair_turn(&fair) ? &no_wait : &aux_wake);
+#else
     int n = kevent(kq, NULL, 0, ev_list, 128, router_fair_turn(&fair) ? &no_wait : &aux_wake);   /* (a queue cut short: no new event will come for it) */
+#endif
     if (n < 0) {
       if (errno == EINTR)
         continue;
-      break;
+      /* 0.7: before, the router returned here and its process ended with status 0 without a word (the Manager then ended the server).  A new kqueue
+       * (see "a loop whose kevent() wait fails"); after KQ_TRIES failures in a row the router ends with status 1, said here and by the Manager */
+      const int err = errno;
+      if (++kq_fails > KQ_TRIES) {
+        syslog(LOG_CRIT, "[Frontend %d] router gives up: waiting for its events failed %d times in a row (kevent: %s); the router ends (status 1), "
+               "and the server with it", router_id, kq_fails, strerror(err));
+        exit(EXIT_FAILURE);
+      }
+      char who[32];
+      snprintf(who, sizeof(who), "[Frontend %d]", router_id);
+      kq_fail_wait(&kq_rl, who, "its sockets and the workers' reply queues", err, kq_fails, "");
+      const int nkq = router_kq_rebuild(router_id, local_udp_fds, be_count, local_num_udp_fds, backend_pid, parent_pid);
+      if (nkq < 0) {
+        kq_rebuild_failed(&kq_rl, who);
+        continue;
+      }
+      kq_swap(&kq, nkq, err);
+      syslog(LOG_WARNING, "[Frontend %d] watching its sockets on a new kqueue (%d UDP socket(s), %d worker queue(s))", router_id,
+             local_num_udp_fds - be_count, g_num_workers);
+      continue;
     }
+    kq_fails = 0;
 
     /* the turn's events, then the queues cut short and not read in this turn (router_fair_next()) */
     for (int i = 0;; i++) {
@@ -9582,6 +9931,10 @@ STATIC_TEST void setup_ipc_tables(int num_workers) {
   if (trr && atol(trr) > 0) g_test_router_reply_us = atol(trr);
   const char *tra = getenv("KARIDNS_TEST_REPLY_ADMIT");
   if (tra && strcmp(tra, "0") == 0) g_test_reply_admit_off = true;
+  /* (0.7: a loop whose kevent() fails, test_kq_fail_now()) */
+  test_kq_fail_parse(getenv("KARIDNS_TEST_WORKER_KEVENT_FAIL"), num_workers, &g_test_kq_fail_worker);
+  test_kq_fail_parse(getenv("KARIDNS_TEST_ROUTER_KEVENT_FAIL"), g_num_frontend_routers, &g_test_kq_fail_router);
+  test_kq_fail_parse(getenv("KARIDNS_TEST_CTRL_KEVENT_FAIL"), 0, &g_test_kq_fail_ctrl);
   if (tq && atoi(tq) > 0) {
     const int q = atoi(tq);
     for (int f = 0; f < g_num_frontend_routers; f++)
@@ -10774,14 +11127,22 @@ int main(int argc, char **argv) {
         if (db_sup_child_exited(&dbsup, w, status)) continue;
         if (plug_sup_child_exited(&g_plug_sup, w, status)) continue;   // (a plugin, where it is an ordinary child: without pdfork())
         dead = w;
+        /* 0.7: which child it was (a router's end used to show as "Child process <pid> exited (status=0)" only) */
+        char kid[40];
+        if (w == backend_pid) snprintf(kid, sizeof(kid), "the Backend");
+        else if (g_broker_pid > 0 && w == g_broker_pid) snprintf(kid, sizeof(kid), "the connect broker");
+        else snprintf(kid, sizeof(kid), "a child");
+        for (int r = 0; r < g_num_frontend_routers; r++)
+          if (router_pids[r] == w) snprintf(kid, sizeof(kid), "Frontend router %d", r);
         if (WIFEXITED(status)) {
           int code = WEXITSTATUS(status);
           if (code != 0) child_exit_code = code;
           syslog(code == 0 ? LOG_NOTICE : LOG_CRIT,
-                 "[Manager] Child process %d exited (status=%d). Terminating all children.", dead, code);
+                 "[Manager] Child process %d (%s) exited (status=%d). Terminating all children.", dead, kid, code);
         } else if (WIFSIGNALED(status)) {
           child_exit_code = 128 + WTERMSIG(status);
-          syslog(LOG_CRIT, "[Manager] Child process %d killed by signal %d. Terminating all children.", dead, WTERMSIG(status));
+          syslog(LOG_CRIT, "[Manager] Child process %d (%s) killed by signal %d (%s). Terminating all children.", dead, kid, WTERMSIG(status),
+                 strsignal(WTERMSIG(status)));
         } else {
           child_exit_code = 1;
         }

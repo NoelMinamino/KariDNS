@@ -1285,7 +1285,29 @@ int main(void) {
             steal_awake(0);
             steal_owner_reset(1);                                            /* (nothing marked: nothing to do) */
             steal_owner_reset(-1);
-            w.worker_idx = 0;
+            /* 0.7: a worker that gave up its kqueue (steal_owner_orphan()) leaves every address busy and not paused (its paused mark and clock go),
+             * for good: the other worker stays awake, picks it, steals its queries and still picks it after a short read (only the owner clears a
+             * mark); marked twice it counts once; out of range nothing */
+            w.worker_idx = 0;                                                /* (the thief) */
+            steal_paused_note(1, 2, 777);
+            steal_clock_note(1, 2, 555);
+            CHECK(steal_owner_orphan(1) == 3);
+            {
+                uint32_t pf = 0;
+                CHECK(steal_paused_mask(1, 2, &pf) == 0 && pf == 0 && steal_clock_get(1, 2) == 0);
+            }
+            CHECK(!steal_may_sleep(0));
+            steal_awake(0);
+            sa = -1;
+            CHECK(steal_pick(0, &sa) == 1 && sa >= 0 && sa < 3);
+            QUEUE(3, 0x6601);
+            CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 3);
+            FRAMES(3);
+            CHECK(steal_pick(0, &sa) == 1 && steal_owner_orphan(1) == 3);
+            steal_owner_reset(1);
+            CHECK(steal_pick(0, &sa) == -1 && steal_may_sleep(0));           /* (nbusy was counted once: the reset brings it to 0) */
+            steal_awake(0);
+            CHECK(steal_owner_orphan(-1) == 0 && steal_owner_orphan(2) == 0 && steal_pick(0, &sa) == -1);
 
             /* a stolen query for the zone that is not in memory parks in the thief's table, with the thief's pair; after the wake-up its answer goes out
              * the same way (the thief's pair, index 2) */

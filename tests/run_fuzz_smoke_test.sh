@@ -38,21 +38,8 @@ trap 'rm -rf "$SCRATCH"' EXIT INT TERM
 log_fail() { echo "  -> FAIL: $1"; FAILED=1; }
 log_ok()   { echo "  -> OK: $1"; }
 
-# make target that builds tests/fuzz/<binary> (see the Makefile)
-make_target_of() {
-    case "$1" in
-        fuzz_dns_wire)         echo fuzz ;;
-        fuzz_dns_server_core)  echo fuzz_core ;;
-        fuzz_zone_parser)      echo fuzz_zone ;;
-        fuzz_conf_parser)      echo fuzz_conf ;;
-        fuzz_tsig_sign)        echo fuzz_tsig ;;
-        fuzz_dag_response)     echo fuzz_dag ;;
-        *)                     echo "$1" ;;
-    esac
-}
-
 build_fuzzer() {
-    t=$(make_target_of "$1")
+    t=$(fuzz_make_target_of "$1")      # (tests/fuzz/targets.sh)
     echo "  -> building $1 (make $t)"
     kari_make "$t" > "fuzz_build_$1.log" 2>&1
 }

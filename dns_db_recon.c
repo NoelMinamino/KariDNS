@@ -44,7 +44,8 @@ static struct {
   rt_item_t slot[DBRT_SLOTS];
   _Atomic uint64_t head, tail;       /* items consumed (a slot is free again) / posted; the slot of item n is n % DBRT_SLOTS */
   _Atomic uint64_t epoch, seen_epoch;
-  int kq, notify_kq;
+  int kq;
+  _Atomic int notify_kq;            /* (the ingest thread may replace its kqueue: db_recon_set_notify()) */
   uintptr_t notify_ident;
   _Atomic bool notify_on;           /* notify_kq is set (db_recon_want() comes from the store's tick, another thread) */
   bool started;
@@ -84,7 +85,9 @@ static void rt_trigger(int kq, uintptr_t ident) {
   EV_SET(&t, ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
   (void)kevent(kq, &t, 1, NULL, 0, NULL);
 }
-static void rt_notify(void) { rt_trigger(RT.notify_kq, RT.notify_ident); }
+static void rt_notify(void) { rt_trigger(atomic_load_explicit(&RT.notify_kq, memory_order_acquire), RT.notify_ident); }
+
+void db_recon_set_notify(int kq) { atomic_store_explicit(&RT.notify_kq, kq, memory_order_release); }
 
 /* ---- what an entry became (shared with the ingest thread's own CHANGES) ---- */
 
@@ -477,7 +480,7 @@ bool db_recon_thread_start(int notify_kq, uintptr_t notify_ident) {
     syslog(LOG_ERR, "[DB] cannot start the reconcile thread: kqueue: %s", strerror(errno));
     return false;
   }
-  RT.notify_kq = notify_kq;
+  atomic_store_explicit(&RT.notify_kq, notify_kq, memory_order_release);
   RT.notify_ident = notify_ident;
   atomic_store_explicit(&RT.notify_on, true, memory_order_release);
   atomic_store_explicit(&RT.epoch, 0, memory_order_relaxed);
