@@ -102,6 +102,15 @@ perl -e '
 "$DAG" --replay "$W/ns.pcap" --server1 "127.0.0.1:$P4" --timeout-ms 1000 > "$W/r3.out" 2> "$W/r3.err"
 kari_wait_log "$W/good.log" '^Q ns-pcap.example.test. 1 udp' 5 || fail "nanosecond pcap: the query was not replayed: $(cat "$W/r3.err" | head -3)"
 pass "replay: pcapng refused before sending, nanosecond pcap read"
+# external audit 2026-12 (F-68): the capture path in the JSON summary is escaped (RFC 8259 section 7)
+cp "$W/ns.pcap" "$W/q\"x.pcap"
+"$DAG" --replay "$W/q\"x.pcap" --compare-recorded --server1 "127.0.0.1:$P4" --timeout-ms 300 --output json > "$W/rj.out" 2> "$W/rj.err"
+grep -qF "\"source\": \"$W/q\\\"x.pcap\"," "$W/rj.out" || fail "replay JSON: the path with a quote is not escaped: $(cat "$W/rj.out" | head -12)"
+if perl -MJSON::PP -e 1 2>/dev/null; then
+    perl -MJSON::PP -e 'local $/; my $j = JSON::PP->new->decode(<STDIN>); exit($j->{recorded}{source} =~ /q"x\.pcap$/ ? 0 : 1)' < "$W/rj.out" 2>/dev/null || \
+        fail "replay JSON: not valid JSON, or the path is not the one given"
+fi
+pass "replay: the JSON summary escapes the capture path"
 
 # ---------------------------------------------------------------- T2-L1
 printf 'www.example.test A\n' > "$W/q1.txt"
@@ -126,6 +135,17 @@ if command -v openssl >/dev/null 2>&1 &&
         --timeout-ms 1000 > "$W/r8.out" 2> "$W/r8.err"
     grep -q "verification" "$W/r8.err" && fail "+tls-ca with the right CA and name: $(cat "$W/r8.err")"
     pass "replay tls: +tls-ca verifies the CA and the name (openssl s_server)"
+    # external audit 2026-12 (F-68): each line of a dag -f batch has the CA file of its own.  A TLS context shared by the lines kept the
+    # CA of the line before, so a line with +tls-ca=<another CA> was verified against both and passed
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' \
+        "$W/c.pem" "$W/other.pem" > "$W/batch_tls.txt"
+    "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls.txt" > "$W/r9.out" 2> "$W/r9.err"
+    [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r9.err")" -eq 1 ] || \
+        fail "dag -f batch: the line with another CA was not refused (once): $(cat "$W/r9.err")"
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' "$W/other.pem" > "$W/batch_tls2.txt"
+    "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls2.txt" > "$W/r10.out" 2> "$W/r10.err"
+    grep -q "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r10.err" || fail "dag +tls-ca with another CA alone: no failure: $(cat "$W/r10.err")"
+    pass "dag -f batch: the CA file of a line does not carry over to the next"
 else
     echo "SKIP: the +tls-ca part with a TLS server (no openssl)"
 fi

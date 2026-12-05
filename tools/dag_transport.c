@@ -652,17 +652,16 @@ ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
     return (ssize_t)got;
 }
 
-static SSL_CTX *g_ssl_ctx = NULL;
-
+/* One SSL_CTX for each connection: a context shared by the queries of a "dag -f" batch kept the CA files and the client certificate of the
+ * lines before (a line with +tls-ca=B was verified against A as well, and a line with no certificate sent the one of the line before).
+ * The SSL holds its own reference, so the context is released as soon as the SSL exists. */
 static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *server, int port) {
-    if (!g_ssl_ctx) {
-        SSL_library_init();
-        SSL_load_error_strings();
-        OpenSSL_add_all_algorithms();
-        g_ssl_ctx = SSL_CTX_new(TLS_client_method());
-        if (!g_ssl_ctx) return NULL;
-    }
-    if (!dag_tls_ctx_verify(g_ssl_ctx, qo->tls_ca_file, qo->tls_verify_default_store)) return NULL;
+    SSL_library_init();
+    SSL_load_error_strings();
+    OpenSSL_add_all_algorithms();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return NULL;
+    if (!dag_tls_ctx_verify(ctx, qo->tls_ca_file, qo->tls_verify_default_store)) { SSL_CTX_free(ctx); return NULL; }
     if (!qo->tls_ca_file && !qo->tls_verify_default_store) {
         static bool warned_no_verify = false;
         if (!warned_no_verify) {
@@ -673,10 +672,11 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
         }
     }
     if (qo->tls_certfile && qo->tls_keyfile) {
-        SSL_CTX_use_certificate_file(g_ssl_ctx, qo->tls_certfile, SSL_FILETYPE_PEM);
-        SSL_CTX_use_PrivateKey_file(g_ssl_ctx, qo->tls_keyfile, SSL_FILETYPE_PEM);
+        SSL_CTX_use_certificate_file(ctx, qo->tls_certfile, SSL_FILETYPE_PEM);
+        SSL_CTX_use_PrivateKey_file(ctx, qo->tls_keyfile, SSL_FILETYPE_PEM);
     }
-    SSL *ssl = SSL_new(g_ssl_ctx);
+    SSL *ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);
     if (!ssl) return NULL;
     SSL_set_fd(ssl, tcp_sock);
 
