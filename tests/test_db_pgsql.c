@@ -2364,6 +2364,12 @@ static void test_w_repeatable_lock(void) {
     /* a COMMIT leaves no lock either */
     CHECK(D->w_begin(c2, "rr.test") == 0 && D->w_commit(c2) == 0);
     CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 0);
+    /* only the zone's own lock is released: another session-level advisory lock of the session stays */
+    PQclear(PQexec(c2->pg, "SELECT pg_advisory_lock(424242)"));
+    CHECK(D->w_begin(c2, "rr.test") == 0 && D->w_commit(c2) == 0);
+    CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 1);
+    PQclear(PQexec(c2->pg, "SELECT pg_advisory_unlock(424242)"));
+    CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 0);
     D->close(c);
     D->close(c2);
 }

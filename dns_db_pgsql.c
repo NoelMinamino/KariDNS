@@ -101,6 +101,7 @@ struct db_conn {
     bool audit_summary;             /* open_write(): every write transaction starts with SET LOCAL karidns.audit = 'summary' (w_set_audit) */
     bool repeatable;                /* open_write(): every write transaction is REPEATABLE READ (w_set_snapshot: the signer) */
     bool w_session_lock;            /* a REPEATABLE READ w_begin() holds the zone's lock at session level: released after COMMIT / ROLLBACK */
+    char w_lock_zone[1024];         /* the zone name of that lock (pg_w_end_lock() releases this one lock, not the session's others) */
     bool has_zone_state, has_versions;      /* items D and E (open_write() connections only): karidns_zone_state; karidns_zone_versions and karidns_zone_version_rrsets */
     uint32_t r_prepared;            /* 0.7 WP3: bit i = the read statement RS_* is prepared on this session */
     db_mgroup_t mg;                 /* manifest_page: the row being assembled */
@@ -2021,7 +2022,7 @@ static int pg_report_status(db_conn_t *c, const db_status_t *st) {
 enum {
     W_LOCK, W_CREATE, W_DEL_ALL_TAGS, W_DEL_ALL_TD, W_DEL_ALL_REC, W_DEL_IDS_TAGS, W_DEL_IDS_TD, W_DEL_IDS_REC, W_INS_REC, W_INS_TAGS,
     W_INS_TD, W_DEL_TAGDEFS, W_INS_TAGDEF, W_DEL_META, W_INS_META, W_SET_VIEW, W_REQ, W_HAS_KEYS, W_UPD_REC, W_UPD_ORD, W_INS_DNSSEC,
-    W_ACTOR, W_ZGEN, W_BUMP_API, W_SET_SOA, W_INS_VER, W_INS_VERR, W_SLOCK, W_N
+    W_ACTOR, W_ZGEN, W_BUMP_API, W_SET_SOA, W_INS_VER, W_INS_VERR, W_SLOCK, W_SUNLOCK, W_N
 };
 static const struct { const char *sql; int np; } W_STMT[W_N] = {
     [W_LOCK] = { "SELECT pg_advisory_xact_lock(hashtextextended('karidns-zone:' || $1::text, 0))", 1 },
@@ -2062,6 +2063,7 @@ static const struct { const char *sql; int np; } W_STMT[W_N] = {
     [W_INS_VERR] = { "INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) VALUES ($1::bigint, $2, $3, $4, $5)", 5 },
     /* the same lock at session level, taken before a REPEATABLE READ transaction begins (pg_w_begin()) */
     [W_SLOCK] = { "SELECT pg_advisory_lock(hashtextextended('karidns-zone:' || $1::text, 0))", 1 },
+    [W_SUNLOCK] = { "SELECT pg_advisory_unlock(hashtextextended('karidns-zone:' || $1::text, 0))", 1 },
 };
 
 /* run statement `idx` with the parameters pv (text, NULL = SQL NULL); the result (when out is set) is for the caller to clear */
@@ -2103,12 +2105,15 @@ static int wcheck(db_conn_t *c, const char *fn) {
 
 static void i64_text(char *buf, size_t cap, int64_t v) { snprintf(buf, cap, "%lld", (long long)v); }
 
-/* the session-level zone lock of a REPEATABLE READ write transaction goes when the transaction has ended (committed, rolled back or failed).
- * pg_advisory_unlock_all() releases the session-level advisory locks only; this session takes no other one */
+/* the session-level zone lock of a REPEATABLE READ write transaction goes when the transaction has ended (committed, rolled back or failed):
+ * that one lock (the zone's name is kept in w_lock_zone), so that a session lock the caller may hold for itself stays.  The unlock runs
+ * outside a transaction; a session that is gone has released it */
 static void pg_w_end_lock(db_conn_t *c) {
     if (!c->w_session_lock) return;
     c->w_session_lock = false;
-    PQclear(PQexec(c->pg, "SELECT pg_advisory_unlock_all()"));      /* (a session that is gone has released it) */
+    const char *pv[1] = { c->w_lock_zone };
+    /* (not through wq(): a failure here must not replace the message of the COMMIT / ROLLBACK / BEGIN that came before) */
+    PQclear(PQexecParams(c->pg, W_STMT[W_SUNLOCK].sql, 1, NULL, pv, NULL, NULL, 0));
 }
 
 static int pg_w_begin(db_conn_t *c, const char *zone) {
@@ -2129,7 +2134,12 @@ static int pg_w_begin(db_conn_t *c, const char *zone) {
     const char *pv[1] = { zone };
     int rc;
     if (c->repeatable) {
+        if (strlen(zone) >= sizeof(c->w_lock_zone)) {
+            set_err(c, "w_begin: the zone name is too long");
+            return -1;
+        }
         if ((rc = wq(c, W_SLOCK, pv, NULL, PGRES_TUPLES_OK, "w_begin (zone lock)")) != 0) return rc;
+        snprintf(c->w_lock_zone, sizeof(c->w_lock_zone), "%s", zone);
         c->w_session_lock = true;
         rc = exec_cmd(c, "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE", "w_begin");
     } else {
