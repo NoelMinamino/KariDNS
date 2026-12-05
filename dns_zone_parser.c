@@ -765,17 +765,33 @@ static int process_include(char **fields, int field_idx, zone_arena_t *arena,
 
 /* The most records the text may make while it is read: a backstop for memory, not the limit.  The exact max-records is zone_arena_check_limits(),
  * after the records that are left out (out of the zone, not encodable) are gone, as BIND counts; a zone of 4 records and one out of the zone
- * loads with max-records 4.  Twice the limit and 64 Ki records leave room for such records, and a text far over is stopped here. */
+ * loads with max-records 4.  The limit and as many again (at most 64 Ki more) leave room for such records, and a text far over is stopped here. */
 static size_t parse_records_backstop(const parse_context_t *ctx) {
     if (!ctx || !ctx->max_records) return 0;
-    return ctx->max_records > SIZE_MAX / 4 ? SIZE_MAX / 2 : 2 * ctx->max_records + 65536;
+    size_t extra = ctx->max_records < 65536 ? ctx->max_records : 65536;
+    return ctx->max_records > SIZE_MAX / 2 ? SIZE_MAX : ctx->max_records + extra;
+}
+
+/* A parenthesis of the expanded $GENERATE rhs: BIND reads it as text again, where an unbalanced one (outside quotes, not escaped) is an error and a
+ * balanced pair is a group, "(x)", "a\(b" and a quoted "(" are all fine. */
+static bool generate_rhs_parens_balanced(const char *s) {
+    int depth = 0;
+    bool q = false;
+    for (; *s; s++) {
+        if (*s == '\\' && s[1]) { s++; continue; }
+        if (*s == '"') { q = !q; continue; }
+        if (q) continue;
+        if (*s == '(') depth++;
+        else if (*s == ')' && --depth < 0) return false;
+    }
+    return depth == 0;
 }
 
 dns_record_t *arena_alloc_record(zone_arena_t *arena, parse_context_t *ctx, const char *err_pos, const char *buf) {
     /* the backstop of memory holds while the text is read, for every record (a line, $GENERATE, $INCLUDE) */
     if (ctx && ctx->max_records && arena->count >= parse_records_backstop(ctx)) {
         if (ctx->err_out) {
-            snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "too many records (limit %zu)", ctx->max_records);
+            snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "too many records while reading (parse limit %zu, max-records %zu)", parse_records_backstop(ctx), ctx->max_records);
             ctx->err_out->error_message = ctx->err_out->detail;
             ctx->err_out->error_offset = (size_t)(err_pos - buf);
             ctx->err_out->token_length = 1;
@@ -1168,8 +1184,8 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
         }
         if (ctx->max_records && arena->count + count > parse_records_backstop(ctx)) {
             if (ctx->err_out)
-                snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "$GENERATE: %llu more records would make the zone larger than "
-                         "max-records %zu", (unsigned long long)count, ctx->max_records);
+                snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "$GENERATE: %llu more records are over the parse limit of %zu records (max-records %zu)",
+                         (unsigned long long)count, parse_records_backstop(ctx), ctx->max_records);
             generate_error(ctx, ctx->err_out ? ctx->err_out->detail : NULL, fields[1], cur_buf);
             return -1;
         }
@@ -1184,7 +1200,11 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
                            fields[2], cur_buf);
             return -1;
         }
-        if (lhs_buf[0] == '$' && lhs_len + 2 < sizeof(lhs_buf)) {   /* an owner "$ORIGIN" is a name, as in BIND (\$ORIGIN.zone.), not a directive */
+        if (lhs_buf[0] == '$') {   /* an owner "$ORIGIN" is a name, as in BIND (\$ORIGIN.zone.), not a directive */
+            if (lhs_len + 2 >= sizeof(lhs_buf)) {
+                generate_error(ctx, "$GENERATE lhs is too long", fields[2], cur_buf);
+                return -1;
+            }
             memmove(lhs_buf + 1, lhs_buf, lhs_len + 1);
             lhs_buf[0] = '\\';
             lhs_len++;
@@ -1199,7 +1219,7 @@ static int process_generate(char **fields, int field_idx, zone_arena_t *arena,
                            rhs_tmpl, cur_buf);
             return -1;
         }
-        if (strpbrk(rhs_buf, "()")) {   /* BIND reads the expanded rhs as text again: a parenthesis is "unbalanced" there, quoted or not */
+        if (!generate_rhs_parens_balanced(rhs_buf)) {   /* BIND reads the expanded rhs as text again: an unbalanced parenthesis is an error there */
             generate_error(ctx, "unbalanced parentheses (in the rhs of $GENERATE)", rhs_tmpl, cur_buf);
             return -1;
         }

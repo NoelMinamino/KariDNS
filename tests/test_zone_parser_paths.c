@@ -2926,8 +2926,8 @@ static void test_audit_gemini_zone(void) {
         for (int i = 0; i < 70000; i++) n += (size_t)snprintf(cr + n, cap - n, "h%d A 192.0.2.1\r", i);
         zt_t z;
         rv_load(&z, cr, n, 0, 10, NULL);
-        assert(z.rc < 0 && z.err.error_message && strstr(z.err.error_message, "too many records (limit 10)"));
-        assert(z.arena.count <= 2 * 10 + 65536);
+        assert(z.rc < 0 && z.err.error_message && strstr(z.err.error_message, "too many records while reading (parse limit 20, max-records 10)"));
+        assert(z.arena.count <= 10 + 10);
         assert(z.err.error_offset < n);                        /* the owner of the record, a place in the text */
         zt_free(&z);
         rv_load(&z, cr, n, 0, 100000, NULL);
@@ -2936,7 +2936,7 @@ static void test_audit_gemini_zone(void) {
         free(cr);
         snprintf(text, sizeof(text), "%s$GENERATE 1-100000 g$ A 192.0.2.1\n", head);
         rv_load(&z, text, strlen(text), 0, 1000, NULL);
-        assert(z.rc < 0 && z.arena.count <= 2 * 1000 + 65536);
+        assert(z.rc < 0 && z.arena.count <= 1000 + 1000);
         zt_free(&z);
     }
     /* BIND reads the $GENERATE line again as text: a parenthesis in it is "unbalanced parentheses"; a lhs of $$ORIGIN is the owner \$ORIGIN */
@@ -2948,6 +2948,14 @@ static void test_audit_gemini_zone(void) {
     rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
     snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT \"( x\"\n", head);
     rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 ( 1-2 a$ A 192.0.2.1 )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ A ( 192.0.2.$ )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT (x)\n", head);   // unquoted: the line has a parenthesis
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT \"(x)\"\n$GENERATE 1-3 b$ TXT a\\(b\n", head);   // balanced, or escaped: as BIND
+    rv_expect(text, 0, 0, NULL, true, NULL);
     {
         zt_t z;
         snprintf(text, sizeof(text), "%s$GENERATE 1-2 $$ORIGIN A 192.0.2.1\n", head);

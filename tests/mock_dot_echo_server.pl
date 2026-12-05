@@ -12,7 +12,10 @@ my $srv = IO::Socket::SSL->new(LocalAddr => '127.0.0.1', LocalPort => $port, Lis
                                SSL_cert_file => $cert, SSL_key_file => $key) or die "listen: $!, $SSL_ERROR\n";
 $| = 1;
 print "ready\n";
-while (my $c = $srv->accept) {
+while (1) {
+    my $c = $srv->accept;                           # (undef also when a client fails the handshake: the next one is waited for)
+    unless ($c) { select(undef, undef, undef, 0.05); next; }
+    print "conn\n";
     while (1) {
         my $hdr = '';
         last unless ($c->read($hdr, 2) // 0) == 2;

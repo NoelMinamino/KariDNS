@@ -656,29 +656,31 @@ ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
  * shared by the lines of a "dag -f" batch kept the CA files and the certificate of the lines before (a line with +tls-ca=B was verified against A as well,
  * and a line with no certificate sent the one of the line before).  A few are kept, as dig keeps its one, so that +trace and a batch do not read the CA
  * file for every connection.  An SSL holds its own reference to its context, so a context dropped from the table lives on until its SSLs are freed. */
+static char *key_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define TLS_CTX_CACHE 8
-static struct { char key[1100]; SSL_CTX *ctx; } g_tls_ctx[TLS_CTX_CACHE];
+static struct { char *key; SSL_CTX *ctx; } g_tls_ctx[TLS_CTX_CACHE];
 static unsigned g_tls_ctx_next;
 
 static SSL_CTX *tls_ctx_for(const query_opts_t *qo) {
-    char key[1100];
-    snprintf(key, sizeof(key), "%d|%s|%s|%s", qo->tls_verify_default_store ? 1 : 0, qo->tls_ca_file ? qo->tls_ca_file : "",
+    char *key = key_printf("%d|%s|%s|%s", qo->tls_verify_default_store ? 1 : 0, qo->tls_ca_file ? qo->tls_ca_file : "",
              qo->tls_certfile ? qo->tls_certfile : "", qo->tls_keyfile ? qo->tls_keyfile : "");
+    if (!key) return NULL;
     for (int i = 0; i < TLS_CTX_CACHE; i++)
-        if (g_tls_ctx[i].ctx && strcmp(g_tls_ctx[i].key, key) == 0) return g_tls_ctx[i].ctx;
+        if (g_tls_ctx[i].ctx && strcmp(g_tls_ctx[i].key, key) == 0) { free(key); return g_tls_ctx[i].ctx; }
     SSL_library_init();
     SSL_load_error_strings();
     OpenSSL_add_all_algorithms();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return NULL;
-    if (!dag_tls_ctx_verify(ctx, qo->tls_ca_file, qo->tls_verify_default_store)) { SSL_CTX_free(ctx); return NULL; }
+    if (!ctx) { free(key); return NULL; }
+    if (!dag_tls_ctx_verify(ctx, qo->tls_ca_file, qo->tls_verify_default_store)) { SSL_CTX_free(ctx); free(key); return NULL; }
     if (qo->tls_certfile && qo->tls_keyfile) {
         SSL_CTX_use_certificate_file(ctx, qo->tls_certfile, SSL_FILETYPE_PEM);
         SSL_CTX_use_PrivateKey_file(ctx, qo->tls_keyfile, SSL_FILETYPE_PEM);
     }
     unsigned slot = g_tls_ctx_next++ % TLS_CTX_CACHE;
     if (g_tls_ctx[slot].ctx) SSL_CTX_free(g_tls_ctx[slot].ctx);
-    snprintf(g_tls_ctx[slot].key, sizeof(g_tls_ctx[slot].key), "%s", key);
+    free(g_tls_ctx[slot].key);
+    g_tls_ctx[slot].key = key;
     g_tls_ctx[slot].ctx = ctx;
     return ctx;
 }
@@ -766,18 +768,34 @@ ssize_t do_tls_recv_response(SSL *ssl, uint8_t *resp, size_t resp_cap) {
 /* What a cached connection was made with beyond the address: the kind of exchange (TCP, DoT, DoH) and the TLS settings.  A line of a "dag -f" batch
  * with +keepopen takes the connection of the line before only when all of it is the same: another +tls-ca, certificate or host name, or DoT where
  * the cache holds DoH, is another connection. */
-static void cache_key_fmt(const query_opts_t *qo, int kind, char *out, size_t cap) {
-    snprintf(out, cap, "%d|%d|%d|%s|%s|%s|%s", kind, qo ? qo->tls_verify_default_store : 0, qo ? qo->doh_tls : 0,
-             qo && qo->tls_ca_file ? qo->tls_ca_file : "", qo && qo->tls_certfile ? qo->tls_certfile : "",
-             qo && qo->tls_keyfile ? qo->tls_keyfile : "", qo && qo->tls_hostname ? qo->tls_hostname : "");
+/* A malloc'd text from a format (a key is made of file paths and names: no size is long enough, and a key cut short would equal another one); NULL when out of memory. */
+static char *key_printf(const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *s = n < 0 ? NULL : malloc((size_t)n + 1);
+    if (s) vsnprintf(s, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return s;
+}
+static char *cache_key_fmt(const query_opts_t *qo, int kind) {
+    return key_printf("%d|%d|%d|%s|%s|%s|%s|%d|%d|%d|%s|%d|%s|%d", kind, qo ? qo->tls_verify_default_store : 0, qo ? qo->doh_tls : 0,
+                      qo && qo->tls_ca_file ? qo->tls_ca_file : "", qo && qo->tls_certfile ? qo->tls_certfile : "",
+                      qo && qo->tls_keyfile ? qo->tls_keyfile : "", qo && qo->tls_hostname ? qo->tls_hostname : "",
+                      qo ? qo->use_proxy : 0, qo ? qo->proxy_use_local_cmd : 0, qo ? qo->proxy_family : 0,
+                      qo ? qo->proxy_src_addr : "", qo ? qo->proxy_src_port : 0, qo ? qo->proxy_dst_addr : "", qo ? qo->proxy_dst_port : 0);
 }
 static bool cache_key_matches(const query_opts_t *qo, int kind) {
-    char k[sizeof(g_cached_conn.key)];
-    cache_key_fmt(qo, kind, k, sizeof(k));
-    return strcmp(k, g_cached_conn.key) == 0;
+    char *k = cache_key_fmt(qo, kind);
+    bool same = k && g_cached_conn.key && strcmp(k, g_cached_conn.key) == 0;
+    free(k);
+    return same;
 }
 static void cache_key_set(const query_opts_t *qo, int kind) {
-    cache_key_fmt(qo, kind, g_cached_conn.key, sizeof(g_cached_conn.key));
+    free(g_cached_conn.key);
+    g_cached_conn.key = cache_key_fmt(qo, kind);   /* (NULL when out of memory: the connection is not taken again) */
 }
 
 ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,

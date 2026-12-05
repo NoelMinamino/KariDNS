@@ -164,6 +164,12 @@ if command -v openssl >/dev/null 2>&1 &&
         [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P7 failed" "$W/r11.err")" -eq 1 ] || \
             fail "dag -f batch with +keepopen: the line with another CA reused the connection (or none failed): $(cat "$W/r11.err")"
         pass "dag -f batch: a +keepopen connection is not reused for other TLS settings"
+        # +proxy is part of what the connection was made with: the line with a PROXY header is a connection of its own (its handshake fails here: the server has no PROXY header to read)
+        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\nwww.example.test A +tls +keepopen +proxy=192.0.2.1#1234-192.0.2.2#853 +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\n' \
+            "$W/c.pem" "$W/c.pem" > "$W/batch_tls4.txt"
+        "$DAG" @127.0.0.1 -p "$P7" -f "$W/batch_tls4.txt" > "$W/r12.out" 2> "$W/r12.err"
+        grep -q "TLS handshake with 127.0.0.1#$P7 failed" "$W/r12.err" || fail "dag -f +keepopen: a line with +proxy took the connection of the line before: $(cat "$W/r12.err")"
+        pass "dag -f batch: a +keepopen connection is not reused for another +proxy"
     else
         echo "SKIP: the +keepopen batch case (no IO::Socket::SSL)"
     fi

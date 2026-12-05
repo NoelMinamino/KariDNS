@@ -396,8 +396,6 @@ static size_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size_t offse
     return cur;
 }
 
-/* A string for a JSON value (RFC 8259 section 7): '"', '\' and the control characters escaped.  The text is the target and the capture
- * path as the user typed them. */
 /* The length of the valid UTF-8 sequence (RFC 3629: shortest form, no surrogates, nothing above U+10FFFF) at p, 0 when there is none. */
 static size_t replay_utf8_len(const unsigned char *p) {
     if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
@@ -416,6 +414,8 @@ static size_t replay_utf8_len(const unsigned char *p) {
     return 0;
 }
 
+/* A string for a JSON value (RFC 8259 sections 7 and 8.1): '"', '\' and the control characters escaped, a byte that is no valid UTF-8 as \u00XX.
+ * The text is the target and the capture path as the user typed them. */
 static void replay_json_str(const char *s) {
     putchar('"');
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {

@@ -474,7 +474,7 @@ typedef struct {
     char bind_addr[64];
     int bind_port;
     bool is_tls;
-    char key[1100];   /* the kind of exchange (TCP, DoT, DoH) and the TLS settings it was made with (dag_transport.c cache_key_fmt()) */
+    char *key;   /* malloc'd:  the kind of exchange (TCP, DoT, DoH) and the TLS settings it was made with (dag_transport.c cache_key_fmt()) */
 } tcp_conn_cache_t;
 
 extern tcp_conn_cache_t g_cached_conn;
