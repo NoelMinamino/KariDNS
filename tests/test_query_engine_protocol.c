@@ -465,6 +465,12 @@ static void test_protocol_anomalies(void) {
                 CHECK(&r, r.rcode == ec[i].rcode && c && cl == 24 && memcmp(c, ck_forged + 4, 8) == 0 && memcmp(c + 8, ck_forged + 12, 16) != 0);
             }
         }
+        /* a TSIG that cannot be parsed (its RDATA cut short): FORMERR without OPT (no COOKIE, no EDE), the question echoed, as BIND 9.20 (its parse of
+         * the message fails there); it had the OPT */
+        put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 2); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, ck_forged, sizeof(ck_forged));
+        put_name(&q, "k1."); put16(&q, 250); put16(&q, 255); put32(&q, 0); put16(&q, 3); q.b[q.n++] = 'a'; q.b[q.n++] = 'b'; q.b[q.n++] = 'c';
+        ask(&q, "www.example.", 1, "192.0.2.100", true, &r);
+        CHECK(&r, r.rcode == 1 && r.counts[2] == 0 && r.msg[5] == 1 && gr_find_cookie(&r, NULL, NULL) == NULL);
     }
     zone_arena_destroy(&g_gr.arena);
     printf("  -> protocol anomaly handling passed.\n");

@@ -2114,6 +2114,17 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
                                 &req_edns_r) == 0 && req_edns_r.present;
   req_edns_r.ede_count = 0;
   if (edns_ok && ede_code != 0xFFFF) add_ede(&req_edns_r, send_ede, ede_code, ede_text);
+  /* 0.7, RFC 7873 §5.2.3 (as the query path and BIND 9.20, whose transfer errors go through ns_client_error() after process_opt()): a server
+   * cookie made now, with the configuration's secret, never the request's COOKIE echoed */
+  if (edns_ok && req_edns_r.has_cookie) {
+    char cip[IP_TEXT_SIZE];
+    const bool have_ip = client_addr && client_ip_text(client_addr, cip) && cip[0];
+    rcu_aux_read_lock();                      /* (the configuration is read in a read section only; they nest) */
+    server_config_t *ccfg = acquire_config_snapshot();
+    edns_set_answer_cookie(ccfg, have_ip ? cip : NULL, &req_edns_r);
+    if (ccfg) release_config_snapshot(ccfg);
+    rcu_aux_read_unlock();
+  }
   int built = dns_build_error_response(req, req_len, res_buf, sizeof(res_buf), rcode, 0, dns_error_qd_echo(req, req_len),
                                        edns_ok ? &req_edns_r : NULL, true, NULL);
   if (built <= 0) return;

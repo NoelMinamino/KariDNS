@@ -5606,6 +5606,12 @@ process_tcp_client: ;
               uint16_t qd_echo = 1;
               int built;
               const bool send_ede = cfg ? cfg->send_extended_errors : false;
+              /* 0.7, RFC 7873 §5.2.3, as the query path (dns_query_engine.c) and BIND 9.20: the answer carries a server cookie made now, not the
+               * request's COOKIE; BADVERS carries none (BIND answers it before it reads the options), nor does the FORMERR of a TSIG that cannot be
+               * parsed (no OPT at all: BIND fails while it parses the message) */
+              edns_info_t *err_edns = &edns;
+              if (badvers || q_bad) edns.has_cookie = false;
+              else edns_set_answer_cookie(cfg, ctx_tcp->client_ip, &edns);
               if (badvers) {
                 /* the questions as BIND echoes them (dns_error_qd_echo(): none for an opcode other than QUERY, NOTIFY and UPDATE) */
                 built = dns_build_badvers_response(msg, msg_len, res_buf, sizeof(res_buf), xqs.echo, &edns, true, cfg);
@@ -5613,7 +5619,8 @@ process_tcp_client: ;
                 if (q_bad) {
                   rcode = 1;       /* no OPT: dns_build_error_response() leaves it out of a FORMERR for a bad question section */
                 } else if (tsig.status == TSIG_REQ_FORMERR) {
-                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG */
+                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT, as BIND: see above) */
+                  err_edns = NULL;
                 } else if (tsig.status == TSIG_REQ_ERROR) {
                   rcode = 9;       /* RFC 8945 §5.2.1-§5.2.4: TSIG のエラーは NOTAUTH */
                   add_ede(&edns, send_ede, 18, "Invalid TSIG");
@@ -5639,7 +5646,7 @@ process_tcp_client: ;
                 if (rcode == 1) qd_echo = xqs.echo;
                 /* 質問セクションまで (Rule 3)。TSIG なしの要求への応答は署名しない (RFC 8945 §5.3) */
                 built = dns_build_error_response_qs(&xqs, msg, msg_len, res_buf, sizeof(res_buf), rcode, 0, qd_echo,
-                                                 &edns, true, cfg);
+                                                 err_edns, true, cfg);
               }
               int signed_len = tsig_finish_response(res_buf, (size_t)built, sizeof(res_buf), &tsig);
               if (signed_len < DNS_HEADER_SIZE) {

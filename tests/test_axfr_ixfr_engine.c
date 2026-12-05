@@ -7192,6 +7192,55 @@ static void test_p10_extended_ixfr(void) {
     printf("  -> X-24 extended IXFR passed.\n");
 }
 
+/* 0.7, RFC 7873 5.2.3 as BIND 9.20: the error answer of a transfer (here X-19: a zone without data, SERVFAIL + EDE 14) carries a server cookie this
+ * server made, not the request's COOKIE echoed */
+static void test_xfr_error_cookie(void) {
+    printf("[TEST] AXFR/IXFR: the error answer of a transfer carries a server cookie of this server...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "ck.example.";
+    e.view_name = "default";
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    zone_arena_t empty;
+    zone_arena_init(&empty);
+    atomic_store_explicit(&e.rcu.active, &empty.ver, memory_order_release);
+    uint8_t q[512];
+    size_t ql = p10_query(q, sizeof(q), "ck.example.", 252, -1, true, false);
+    assert(q[ql - 2] == 0 && q[ql - 1] == 0);                       /* (the OPT's RDLENGTH, 0: a client cookie goes there) */
+    q[ql - 1] = 12;
+    static const uint8_t ck[12] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+    memcpy(q + ql, ck, sizeof(ck));
+    ql += sizeof(ck);
+    struct sockaddr_storage ca;
+    memset(&ca, 0, sizeof(ca));
+    struct sockaddr_in *sin = (struct sockaddr_in *)&ca;
+    sin->sin_family = AF_INET;
+    inet_pton(AF_INET, "192.0.2.5", &sin->sin_addr);
+    g_tcp_out_len = 0;
+    send_axfr_response(-1, e.domain, q, (uint16_t)ql, NULL, &e, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+    const uint8_t *m = g_tcp_out + 2;
+    const size_t len = ((size_t)g_tcp_out[0] << 8) | g_tcp_out[1];
+    assert(len > 12 && (m[3] & 0x0F) == 2 && m[11] == 1);
+    size_t o = DNS_HEADER_SIZE, n;
+    assert(skip_wire_name(m, len, o, &n) == 0);
+    o = n + 4;
+    assert(m[o] == 0 && m[o + 1] == 0 && m[o + 2] == 41);
+    const size_t rdlen = ((size_t)m[o + 9] << 8) | m[o + 10];
+    size_t p = o + 11;
+    bool found = false;
+    while (p + 4 <= o + 11 + rdlen) {
+        const unsigned code = ((unsigned)m[p] << 8) | m[p + 1], l = ((unsigned)m[p + 2] << 8) | m[p + 3];
+        if (code == 10) { found = true; assert(l == 24 && memcmp(m + p + 4, ck + 4, 8) == 0); }
+        p += 4 + l;
+    }
+    assert(found);
+    zone_arena_destroy(&empty);
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    printf("  -> transfer error cookie passed.\n");
+}
+
 /* 0.7: a standard IXFR (no Option 65153) carries no restricted RR ($LOCATION / $ECS-SUBNET tags, tinydns locations and time stamps): a history
  * that deleted (or added) one is answered with the whole zone, AXFR-style (RFC 1995 4), else the requester would keep an RR that is gone.  The
  * difference without such RRs is still sent incrementally; an Extended IXFR carries the tags and is not changed. */
@@ -9242,6 +9291,7 @@ int main(void) {
     test_p10_transfer_responses();
     test_p10_extended_ixfr();
     test_ixfr_restricted_history_falls_back();
+    test_xfr_error_cookie();
     test_v3_config_tagdefs_many_rrs();
     test_p10_ixfr_request_client_serial();
     test_p10_xfr_check_response_header();

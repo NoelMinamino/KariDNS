@@ -4013,7 +4013,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
    * NOTIFY, UPDATE, a zone not in memory, and the error answers (NOTAUTH of a TSIG error, FORMERR, NOTIMP, NOTAUTH of a NOTIFY), as BIND 9.20
    * (lib/ns/client.c: process_opt() handles the COOKIE before the request is looked at, so ns_client_error() answers carry the server cookie;
    * the TSIG is checked after it).  Two exceptions, as BIND: BADVERS carries no COOKIE (process_opt() answers it before the options are
-   * read), and neither does the FORMERR of a TSIG that cannot be parsed (BIND fails while it parses the message).  Checked once; a malformed
+   * read), and the FORMERR of a TSIG that cannot be parsed has no OPT at all (BIND fails while it parses the message).  Checked once; a malformed
    * COOKIE (has_malformed_cookie) is no cookie and is a FORMERR below.  (QDCOUNT 0 is the cookie-only query below, which makes its own.) */
   const bool req_has_cookie = edns.has_cookie;
   cookie_check_t cookie_ck = QE_COOKIE_CLIENT_ONLY;
@@ -4029,10 +4029,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       qe_why(NULL);
       rc = 9;       // NOTAUTH
       add_ede(&edns, send_ede, 18, "Invalid TSIG");
-    } else {
-      edns.has_cookie = false;   /* (no COOKIE: see above) */
     }
-    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, &edns, is_tcp, cfg);
+    /* a TSIG that cannot be parsed: FORMERR without OPT, as BIND 9.20 (dns_message_parse() fails on it, and ns_client_error() answers before
+     * process_opt() has read the OPT: no OPT, no COOKIE, no EDE) */
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, rc == 1 ? NULL : &edns, is_tcp, cfg);
   }
   
   if (!cfg_for_ede || !cfg_for_ede->rfc10029_mqtype_enable) {

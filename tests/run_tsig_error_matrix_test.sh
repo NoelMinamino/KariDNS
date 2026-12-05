@@ -165,6 +165,38 @@ grep -q "^www\.az\.test\." "$W/out.txt" || fail "AXFR az.test k2 (D-03): no zone
 expect_verified "AXFR az.test k2"
 echo "[OK] AXFR: BADSIG/BADKEY unsigned, BADTIME signed, REFUSED signed, key names case-insensitive"
 
+# 0.7, BIND 9.20: the error answers of a transfer request over TCP carry a server cookie this server made (RFC 7873 5.2.3; the request's
+# COOKIE was echoed), and a TSIG that cannot be parsed is a FORMERR without OPT (BIND fails while it parses the message).
+# xfr_probe <zone> <with a broken TSIG 0|1>: "rcode=R ar=A cookie=<octets of the COOKIE option, or none>"
+xfr_probe() {
+    perl -MIO::Socket::INET -e '
+        my ($port, $zone, $badtsig) = @ARGV;
+        my $q = pack("n6", 0x4321, 0, 1, 0, 0, $badtsig ? 2 : 1);
+        $q .= join("", map { chr(length $_) . $_ } split /\./, $zone) . "\0" . pack("nn", 252, 1);
+        $q .= "\0" . pack("nnNn", 41, 4096, 0, 12) . pack("nn", 10, 8) . "\x01\x02\x03\x04\x05\x06\x07\x08";   # OPT: a client cookie alone
+        $q .= "\x02k1\0" . pack("nnNn", 250, 255, 0, 3) . "abc" if $badtsig;                                  # a TSIG whose RDATA is cut short
+        my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $port, Proto => "tcp", Timeout => 3) or die "connect: $!";
+        print $s pack("n", length $q) . $q;
+        my $l; read($s, $l, 2) == 2 or die "no answer";
+        my $m; read($s, $m, unpack("n", $l)) or die "short answer";
+        my ($fl, $qd, $an, $ns, $ar) = (unpack("n6", $m))[1 .. 5];
+        my $o = 12;
+        for (1 .. $qd) { while (my $c = ord substr($m, $o, 1)) { $o += $c + 1 } $o += 5 }
+        my $ck = "none";
+        if ($ar && substr($m, $o, 1) eq "\0" && unpack("n", substr($m, $o + 1, 2)) == 41) {
+            my $rdl = unpack("n", substr($m, $o + 9, 2)); my $p = $o + 11; my $e = $p + $rdl;
+            while ($p + 4 <= $e) { my ($c, $l2) = unpack("nn", substr($m, $p, 4)); $ck = $l2 if $c == 10; $p += 4 + $l2 }
+        }
+        printf "rcode=%d ar=%d cookie=%s\n", $fl & 15, $ar, $ck;' "$PPORT" "$1" "$2"
+}
+got=$(xfr_probe ax.test 0)
+[ "$got" = "rcode=5 ar=1 cookie=24" ] || fail "AXFR refused with a client cookie: '$got' (expected REFUSED with a 24-octet COOKIE: a server cookie)"
+got=$(xfr_probe nozone.test 0)
+[ "$got" = "rcode=5 ar=1 cookie=24" ] || fail "AXFR of no zone with a client cookie: '$got' (expected REFUSED with a server cookie)"
+got=$(xfr_probe ax.test 1)
+[ "$got" = "rcode=1 ar=0 cookie=none" ] || fail "AXFR with a TSIG that cannot be parsed: '$got' (expected FORMERR without OPT, as BIND 9.20)"
+echo "[OK] transfer errors over TCP: a server cookie of this server; an unparsable TSIG: FORMERR without OPT"
+
 # ---- NOTIFY (sec.test: masters 127.0.0.1, tsig-key k1)
 q sec.test SOA +opcode=NOTIFY -y "hmac-sha256:k1:$S1"
 expect_status NOERROR "NOTIFY k1"; expect_tsig k1. NOERROR 32 "NOTIFY k1"; expect_verified "NOTIFY k1"

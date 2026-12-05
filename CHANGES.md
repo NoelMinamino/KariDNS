@@ -348,9 +348,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   secondary still takes a NOTIFY only from its primaries or `allow-notify` (else REFUSED), and a client no view matches is REFUSED. AA is set on
   NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
 - **Every answer after the request's OPT is read carries a server cookie of this server** (#TBD): NOTIFY, UPDATE, the answers for a zone not in
-  memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error) echoed the request's COOKIE option as it came (a client
-  cookie alone got no server cookie, a forged server cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie the server makes, as
-  the answers to queries had. BADVERS and the FORMERR of a TSIG that cannot be parsed carry no COOKIE, as BIND 9.20's.
+  memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
+  zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server
+  cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie the server makes, as the answers to queries had. BADVERS carries no
+  COOKIE, and the FORMERR for a TSIG that cannot be parsed no OPT at all (it had one), as BIND 9.20's.
 - **Extended AXFR (version 3) sends the definition of every configuration tag the zone uses** (#TBD): a tag first used after 256 RRs of other
   tags lost its `location-tags` / `ecs-tags` definition in the transfer, so a KariDNS secondary never matched the RRs of that tag.
 - **A standard IXFR whose differences hold a tagged RR is answered with the whole zone** (#TBD): a standard (not Extended) IXFR leaves out the RRs
