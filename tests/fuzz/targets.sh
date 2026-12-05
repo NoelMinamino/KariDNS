@@ -20,8 +20,22 @@ fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp"
 
 FUZZ_ALL_TARGETS="$FUZZ_KARIDNS_TARGETS $FUZZ_DAG_TARGETS"
 
-# Every tests/fuzz/fuzz_*.c is in a list and every listed name has its source.  Run from the top of the tree.
-# Prints each mismatch; returns 1 if there is one.
+# The make target that builds tests/fuzz/<binary> (the Makefile; most are the binary's name)
+fuzz_make_target_of() {
+    case "$1" in
+        fuzz_dns_wire)         echo fuzz ;;
+        fuzz_dns_server_core)  echo fuzz_core ;;
+        fuzz_zone_parser)      echo fuzz_zone ;;
+        fuzz_conf_parser)      echo fuzz_conf ;;
+        fuzz_tsig_sign)        echo fuzz_tsig ;;
+        fuzz_dag_response)     echo fuzz_dag ;;
+        *)                     echo "$1" ;;
+    esac
+}
+
+# Every tests/fuzz/fuzz_*.c is in a list, every listed name has its source, and the Makefile's aggregate target of its list
+# (fuzz_karidns, fuzz_dag_all) builds it: the nightly run builds "make fuzz_all", and a harness left out of it failed there as
+# "not built" (fuzz_dnsqps_tcp, 2026-12-03 and 12-05).  Run from the top of the tree.  Prints each mismatch; returns 1 if there is one.
 fuzz_targets_check() {
     _ftc_rc=0
     for _ftc_src in tests/fuzz/fuzz_*.c; do
@@ -34,6 +48,17 @@ fuzz_targets_check() {
     done
     for _ftc_t in $FUZZ_ALL_TARGETS; do
         [ -f "tests/fuzz/$_ftc_t.c" ] || { echo "tests/fuzz/targets.sh lists $_ftc_t, but tests/fuzz/$_ftc_t.c does not exist"; _ftc_rc=1; }
+    done
+    for _ftc_agg in fuzz_karidns fuzz_dag_all; do
+        if [ "$_ftc_agg" = fuzz_karidns ]; then _ftc_list=$FUZZ_KARIDNS_TARGETS; else _ftc_list=$FUZZ_DAG_TARGETS; fi
+        _ftc_deps=" $(sed -n "s/^$_ftc_agg:\(.*\)/\1/p" Makefile | tr -d '\r') "
+        for _ftc_t in $_ftc_list; do
+            _ftc_m=$(fuzz_make_target_of "$_ftc_t")
+            case "$_ftc_deps" in
+                *" $_ftc_m "*) ;;
+                *) echo "fuzz target $_ftc_t is listed in tests/fuzz/targets.sh, but \"make $_ftc_agg\" does not build it (add $_ftc_m to $_ftc_agg in the Makefile)"; _ftc_rc=1 ;;
+            esac
+        done
     done
     return $_ftc_rc
 }

@@ -51,6 +51,8 @@ bool db_recon_note(dbrt_counts_t *c, int result, const char *zone, bool *unstora
 
 /* start the thread.  notify_kq / notify_ident: the EVFILT_USER event it triggers on the ingest thread's kqueue when a slot is free, the ring is empty, a counter is there or the stream is to be closed.  false: the thread could not start. */
 bool db_recon_thread_start(int notify_kq, uintptr_t notify_ident);
+/* 0.7: the ingest thread made a new kqueue (its wait failed, dns_kq_retry.h): the thread triggers notify_ident on kq from now on */
+void db_recon_set_notify(int kq);
 
 /* ---- the ingest thread ---- */
 bool db_recon_room(void);            /* a slot is free (the one producer: it stays free until the producer posts) */

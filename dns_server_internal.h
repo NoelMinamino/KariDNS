@@ -189,6 +189,7 @@ typedef struct {
   /* AXFR/IXFR-in (handle_axfr_event): max-transfer-time-in as a wall-clock time_t (0 = none).  read_dns_tcp_message() gives up when it is
    * passed, also inside one message: SO_RCVTIMEO restarts on every recv(), so a primary dripping bytes would never time out */
   time_t read_deadline;
+  int fd;                           /* the connection's socket, set by the worker that accepted it: a worker that makes a new kqueue watches it again (worker_kq_rebuild()) */
   /* buf は最後に置く: プールから払い出すときはこの手前までだけを 0 にする (D-04) */
   uint8_t buf[65536 + 2];
   uint32_t gen;                     /* changes every time the context is given out (after buf: not cleared); a parked entry names (slot, gen) */
@@ -1989,7 +1990,10 @@ typedef struct { int linger; } steal_thief_t;
 void steal_setup(int workers);               /* the Backend before the workers start: on with udp-receive backend and 2 or more workers */
 bool steal_on(void);
 void steal_register(int w, int kq);          /* the worker's kqueue, for the wake-up (-1: none, at the worker's exit) */
-void steal_owner_reset(int w);               /* at the worker's exit: its busy and paused marks cleared (they outlive a call since R-I6) */
+#ifdef KARIDNS_UNIT_TEST
+void steal_owner_reset(int w);               /* (unit tests) worker w's busy, paused and clock marks cleared */
+#endif
+int steal_owner_orphan(int w);               /* a worker that gave up its kqueue: every address busy (not paused) for good, so the others read its sockets */
 void steal_paused_note(int w, int a, uint32_t from);   /* the owner: its socket a paused by the admission, stale clock from (0: no longer paused) */
 void steal_emptied_take(int w, int a, admit_src_t *s);   /* the owner before its batches of socket a: a thief's later empty read counts as its own */
 void steal_clock_note(int w, int a, uint32_t c);   /* 0.7 #402: the owner: the stale clock of the backlog of its socket a it reads now (0: none), for the thieves (park_left_ms()) */
