@@ -538,6 +538,8 @@ typedef struct {
         bool msg_open, fail, sent_changes;
         int dberr;
         uint32_t page;
+        uint32_t msg_n;               /* the entries of the open MANIFEST / CHANGES message (st_man_add(), st_ch_add() end it at ST_PAGE or ST_MSG_BYTES) */
+        uint64_t ch_cursor;           /* the cursor a CHANGES message that st_ch_add() ends early carries (last = 0: the cursor the drain started from) */
         uint64_t entries, skipped, unmapped, orphans;
         uint8_t ident[KDB_IDENT_MAX];
         uint8_t ident_len;
@@ -1289,8 +1291,9 @@ static int signer_ids_cb(void *ud, const db_meta_row_t *r) {
 }
 
 /* Which of the zones x->zones[idx[k]] (ascending) have the metadata X-KARIDNS-SIGNER=1: yes[k].  One query per DB_IN_MAX zones where the driver has
- * scan_metadata_in (PostgreSQL), else one per zone.  A read that fails or runs out of memory: no zone is one (it is read, and its errors are reported as always). */
-static void zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool *yes) {
+ * scan_metadata_in (PostgreSQL), else one per zone.  0; -1 when out of memory; -2 when the read failed (*dberr: the driver's code, x->conn has the message).  On -1
+ * and -2 no zone is one, and the caller must not send the zones as if none were the signer's: that would send a version the signer has not signed. */
+static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool *yes, int *dberr) {
     const db_driver_t *drv = x->drv;
     idset_t s = {0};
     int rc = 0;
@@ -1320,6 +1323,9 @@ static void zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool
             yes[k] = lo < s.n && s.v[lo] == id;
         }
     free(s.v);
+    if (s.oom) return -1;
+    *dberr = rc;
+    return rc != 0 ? -2 : 0;
 }
 
 static bool idset_has(const idset_t *s, int64_t id) {
@@ -1370,10 +1376,14 @@ static int signer_wait_set(ctx_t *x, bool own_snap, idset_t *w) {
             w->oom = true;
         } else {
             rc = ids_are_signers(x, w->v, w->n, yes, false);
+            if (rc == -1) {                       /* (out of memory: below, not a database error) */
+                rc = 0;
+                w->oom = true;
+            }
             size_t k = 0;
-            for (size_t i = 0; rc == 0 && i < w->n; i++)
+            for (size_t i = 0; rc == 0 && !w->oom && i < w->n; i++)
                 if (yes[i]) w->v[k++] = w->v[i];
-            if (rc == 0) w->n = k;
+            if (rc == 0 && !w->oom) w->n = k;
             free(yes);
         }
     }
@@ -1696,12 +1706,20 @@ static const struct lprof *lprof_find(const ctx_t *x, const char *name) {
     return NULL;
 }
 
+static int send_profile_msg(ctx_t *x, const char *name, const char *text) {
+    if (kdb_enc_begin(&x->enc, KDB_T_PROFILE) != 0 || kdb_enc_str(&x->enc, 1, name) != 0 || kdb_enc_str(&x->enc, 2, text) != 0 || kdb_enc_end(&x->enc) != 0)
+        return -1;
+    return send_enc(x);
+}
+
 /* the PROFILE message of a zone about to be sent, unless the batch carried this name with this text already.  The Backend
  * keeps the latest text of a name, so two views that read different databases and use the same profile name each get
- * their own text in front of their zones.  0, or -1 (output error, memory). */
+ * their own text in front of their zones.  The fetch stream has no batch: the profile goes with every zone (commit_zone()),
+ * and nothing is remembered.  0, or -1 (output error, memory). */
 static int send_profile_for(ctx_t *x, const char *name) {
     const struct lprof *pf = lprof_find(x, name);
     if (!pf) return 0;
+    if (x->fetch) return send_profile_msg(x, name, pf->text);
     size_t len = strlen(pf->text);
     struct psent *ps = NULL;
     for (size_t i = 0; i < x->npsent && !ps; i++)
@@ -1732,10 +1750,7 @@ static int send_profile_for(ctx_t *x, const char *name) {
     ps->text = copy;
     ps->len = len;
     if (ps == &x->psent[x->npsent]) x->npsent++;
-    if (kdb_enc_begin(&x->enc, KDB_T_PROFILE) != 0 || kdb_enc_str(&x->enc, 1, name) != 0 ||
-        kdb_enc_str(&x->enc, 2, pf->text) != 0 || kdb_enc_end(&x->enc) != 0)
-        return -1;
-    return send_enc(x);
+    return send_profile_msg(x, name, pf->text);
 }
 
 /* the digest gate of pdns_zone_encode_kdb(): a zone whose converted stream has the digest the Backend already holds
@@ -1978,6 +1993,9 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
     }
     default:                                   /* ZR_SENT */
         fw_lock(x);                            /* (D1a: the profile and the zone go out together) */
+        /* The fetch stream is written by every worker of the pool, and the Backend keeps the latest text of a profile name from any of them (views that read different
+         * databases may use the same name with other texts): the profile goes out with each zone, under the same lock, never "already sent" by an earlier zone of a batch,
+         * whose text another worker's zone may have replaced since (send_profile_for() keeps no record on the fetch stream) */
         if ((r->profile[0] && send_profile_for(x, r->profile) != 0) || emit_file(x, r->buf, r->len) != 0) {       /* B7a: the profile text comes first */
             fw_unlock(x);
             return -1;
@@ -2399,7 +2417,7 @@ static int run_pool(ctx_t *x, const db_source_t *src, bool bulk, size_t n_want, 
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     int result = 0;
-    bool again = false;
+    bool again = false, commit_failed = false;
     if (started == 0) {
         lg(LOG_ERR, "cannot start the loader threads: %s", strerror(rc_create));
         snprintf(x->errtext, sizeof(x->errtext), "cannot start the loader threads");
@@ -2431,12 +2449,15 @@ static int run_pool(ctx_t *x, const db_source_t *src, bool bulk, size_t n_want, 
         s->r.len = 0;
         atomic_store_explicit(&s->state, 0, memory_order_relaxed);
         atomic_store_explicit(&p->emitted, pos + 1, memory_order_release);
-        if (rc != 0) goto drain;
+        if (rc != 0) {
+            commit_failed = true;                                  /* (an encoder error leaves neither io_error nor oom: fatal as with one thread, finish_pos()) */
+            goto drain;
+        }
     }
 drain:
     atomic_store(&p->stop, true);
     for (size_t i = 0; i < started; i++) pthread_join(p->tid[i], NULL);
-    if (x->io_error || x->oom) {
+    if (x->io_error || x->oom || commit_failed) {
         result = TK_FATAL;
     } else if (g_stop) {
         result = TK_FATAL;
@@ -3020,7 +3041,8 @@ static void cov_prune(vstate_t *vs, const ctx_t *x) {
 }
 
 /* Stream mode, one source: which zones to read (zinfo.want) and which to delete.  Called inside the snapshot, after
- * list_zones.  compare_all: read every listed zone (the digest gate then decides what is sent). */
+ * list_zones.  compare_all: read every listed zone (the digest gate then decides what is sent).  0, -1 (out of memory, or the output failed),
+ * or -2 (the signer's state or the metadata X-KARIDNS-SIGNER could not be read: x->st.dberr; the zones are not sent without knowing). */
 static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone, gone_t **gone_out, size_t *ngone_out,
                      bool *have_seq, uint64_t *new_seq) {
     struct lio *io = x->io;
@@ -3084,7 +3106,8 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         uint64_t xs[COV_XIDS];
         unsigned nx = 0;
         if (cov_read(x, x->zones[0].id, &m, xs, &nx) == 0) {
-            zones_are_signers(x, &zero, 1, &yes);
+            int ign = 0;
+            (void)zones_are_signers(x, &zero, 1, &yes, &ign);            /* (out of memory or a read error: no cover mark, the zone may be listed once more) */
             if (yes) {
                 if (cov_set(vs, x->zones[0].id, m, xs, nx) != 0) return -1;
             } else {
@@ -3173,7 +3196,14 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
             free(skip);
             return -1;
         }
-        zones_are_signers(x, skip, nskip, yes);
+        int dberr = 0;
+        const int zr = zones_are_signers(x, skip, nskip, yes, &dberr);
+        if (zr != 0) {                                    /* (the zones are not sent without knowing: the load is made again) */
+            free(yes);
+            free(skip);
+            x->st.dberr = dberr;
+            return zr;
+        }
         size_t w = 0;
         for (size_t k = 0; k < nskip; k++) {
             if (!yes[k]) continue;
@@ -3368,9 +3398,12 @@ static int fetch_summary(ctx_t *x) {
         mset_free(&m);
         return oom ? (x->oom = true, EXIT_ERROR) : db_err(x, rc, "reading metadata");
     }
-    bool presigned = false;
+    bool presigned = false;                               /* (the rule of the zone body, build_settings(): the first PRESIGNED row) */
     for (size_t i = 0; i < m.n; i++)
-        if (m.v[i].kind && m.v[i].content && strcasecmp(m.v[i].kind, "PRESIGNED") == 0 && strcmp(m.v[i].content, "1") == 0) presigned = true;
+        if (m.v[i].kind && strcasecmp(m.v[i].kind, "PRESIGNED") == 0 && !(m.v[i].content && strlen(m.v[i].content) > PDNS_MAX_META_CONTENT)) {   /* (a row the body ignores) */
+            presigned = pdns_presigned_value(m.v[i].content);
+            break;
+        }
     mset_free(&m);
     uint8_t zero[KDB_DIGEST_LEN];
     memset(zero, 0, sizeof(zero));
@@ -3476,7 +3509,13 @@ static int64_t now_ms(void);
  * karidns_zone_state (a plain PowerDNS schema, decision D3) is listed from the zone list (the zone table of the legacy loader, unsuited above 100,000
  * zones) with serials instead of stamps.  NOTIFY targets: a stored zone's NS set is in its image; the addresses of out-of-zone targets are looked up by
  * the Backend, and the loader finds them only for the summary of ONE zone when it is asked for one (apex_gather() with a FETCH_REQ mode 1), by query. */
-#define ST_PAGE 2048u                    /* rows of a manifest page / log rows of a changes page; <= 330 bytes an entry keeps a message under KDB_MAX_BODY */
+#define ST_PAGE 2048u                    /* rows of a manifest page / log rows of a changes page, and the most entries of one MANIFEST / CHANGES message */
+/* A MANIFEST or CHANGES message is ended (and the next one begun) once its body passes this many octets: an entry is at most about 1.1 KB (a name of up to
+ * DNS_NAME_TEXT_SIZE octets written with \DDD escapes, and 59 octets more), so the body stays under KDB_MAX_BODY, which kdb_enc_end() enforces.  Neither the
+ * row count of a page (a page of long names) nor anything else bounds a message by itself: the signer-wait entries of a start are not a page at all. */
+#define ST_MSG_BYTES (900u * 1024u)
+_Static_assert(ST_MSG_BYTES + KDB_HEADER_LEN + 2 * DNS_NAME_TEXT_SIZE + 128 < KDB_MAX_BODY, "an entry after ST_MSG_BYTES still fits in the message");
+_Static_assert(ST_PAGE <= KDB_MANIFEST_PAGE_MAX, "ST_PAGE entries are a message the Backend takes");
 #define ST_PLAIN_WARN 100000u
 #define ST_PLAIN (-100)                  /* store_view(): the source has no karidns_zone_state; the caller lists it */
 
@@ -3581,7 +3620,8 @@ static int ids_are_signers(const ctx_t *x, const int64_t *ids, size_t n, bool *y
             yes[k] = lo < s.n && s.v[lo] == ids[k];
         }
     free(s.v);
-    return rc == DB_STOPPED ? 0 : rc != 0 ? rc : s.oom ? -1 : 0;
+    if (s.oom) return -1;                                     /* (signer_ids_cb() stopped the scan: DB_STOPPED is the memory, not an answer; no zone may go out unheld) */
+    return rc == DB_STOPPED ? 0 : rc;
 }
 
 /* ---- messages ---- */
@@ -3591,14 +3631,26 @@ static int st_man_open(ctx_t *x) {
         kdb_enc_u32(&x->enc, 3, x->st.page) != 0)
         return -1;
     x->st.msg_open = true;
+    x->st.msg_n = 0;
     return 0;
+}
+
+/* the encoder refused to end a message (a body over the limit of its type): said here, as nothing was written and errno says nothing.  The load ends as after a
+ * failed write (io_error: the message is half made, the stream cannot go on). */
+static void st_enc_refused(ctx_t *x, const char *what) {
+    lg(LOG_ERR, "internal error: the %s message of view '%s' cannot be encoded (%zu octets, %u entries; the limit is %u octets)", what,
+       x->io && x->vslot < x->io->nvn ? x->io->vnames[x->vslot] : "?", x->enc.len, x->st.msg_n, KDB_MAX_BODY);
+    x->io_error = true;
 }
 
 static int st_man_flush(ctx_t *x) {
     if (!x->st.msg_open) return 0;
     x->st.msg_open = false;
     x->st.page++;
-    if (kdb_enc_end(&x->enc) != 0) return -1;
+    if (kdb_enc_end(&x->enc) != 0) {
+        st_enc_refused(x, "MANIFEST");
+        return -1;
+    }
     return send_enc(x);
 }
 
@@ -3612,6 +3664,10 @@ static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, boo
     x->st.entries++;
     x->n_zones++;
     x->n_read++;
+    /* (a page of long names is more than one message.)  The write may block while the Backend is slow, and st_man_cb() calls this inside the driver's row callback of
+     * manifest_page(): the statement of the page (SQLite3: its read of the WAL snapshot) stays open that long, as with the loader-threads 1 path, whose commit_zone()
+     * writes inside rec_cb().  The page is one short statement; nothing else waits on it. */
+    if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_man_flush(x);
     return 0;
 }
 
@@ -3620,6 +3676,7 @@ static int st_ch_open(ctx_t *x) {
     if (send_simple_header(x) != 0) return -1;
     if (kdb_enc_begin(&x->enc, KDB_T_CHANGES) != 0 || kdb_enc_u64(&x->enc, 1, x->batch_id) != 0 || kdb_enc_u16(&x->enc, 2, x->view) != 0) return -1;
     x->st.msg_open = true;
+    x->st.msg_n = 0;
     return 0;
 }
 
@@ -3629,8 +3686,12 @@ static int st_ch_flush(ctx_t *x, uint64_t cursor, bool last) {
     if (!x->st.msg_open && st_ch_open(x) != 0) return -1;
     x->st.msg_open = false;
     if (kdb_enc_u64(&x->enc, 3, cursor) != 0 || kdb_enc_u8(&x->enc, 4, last ? 1 : 0) != 0 ||
-        (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0) || kdb_enc_end(&x->enc) != 0)
+        (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0))
         return -1;
+    if (kdb_enc_end(&x->enc) != 0) {
+        st_enc_refused(x, "CHANGES");
+        return -1;
+    }
     x->st.sent_changes = true;
     return send_enc(x);
 }
@@ -3650,6 +3711,10 @@ static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *canon, uint8_
     } else {
         x->n_deleted++;
     }
+    /* one message has at most ST_PAGE entries and about ST_MSG_BYTES: the entries of the zones that wait for the signer at a start (st_drain()) are as many as there are such
+     * zones, not a page of the log.  A message ended here is not the last one (only the last carries a cursor the Backend may keep).  The write may block while the Backend
+     * is slow, inside the driver's row callback of a run of ids (st_run_cb(), manifest_page()): that statement stays open meanwhile, as in st_man_add() */
+    if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_ch_flush(x, x->st.ch_cursor, false);
     return 0;
 }
 
@@ -3743,7 +3808,7 @@ static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
         int64_t last = after;
         unsigned nrows = 0;
         int rc = x->drv->manifest_page(x->conn, after, ST_PAGE, st_man_cb, x, &last, &nrows);
-        if (g_stop) {
+        if (g_stop || x->io_error) {                       /* (a message that st_man_add() ended could not be written) */
             status = EXIT_ERROR;
             break;
         }
@@ -3941,6 +4006,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     db_change_pos_t pos;
     db_change_pos_init(&pos, *cursor);
     const uint64_t start = *cursor;
+    x->st.ch_cursor = start;                                 /* (a message st_ch_add() ends early carries the start, as a page that is not the last) */
     st_items_t it = { malloc(ST_PAGE * sizeof(st_item_t)), 0, ST_PAGE };
     bool *held = calloc(ST_PAGE, sizeof(bool));
     bool *seen = calloc(ST_PAGE, sizeof(bool));
@@ -4263,10 +4329,13 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
          * serial (a reload request for a zone whose records changed) was "unchanged" */
         st_look_t sl;
         const bool stamped = si->has_zone_state && x->drv->manifest_page && st_lookup(x, z->id, &sl) == 0 && sl.found && sl.has_state;
+        x->st.ch_cursor = vs->seq;
         if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, stamped ? sl.gen : 0, stamped ? sl.at : 0, KDB_EF_FORCE, z->has_serial, z->serial) != 0 ||
             st_ch_flush(x, vs->seq, false) != 0) {
-            x->io_error = !x->enc.err;
-            x->oom = x->enc.err;
+            if (!x->io_error) {
+                x->io_error = !x->enc.err;
+                x->oom = x->enc.err;
+            }
             return EXIT_ERROR;
         }
         sigw_del(io, vs, z->id);
@@ -4304,12 +4373,10 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         if (tr || !z->canon) {
             st_skip_note(x, z->name ? z->name : "?", tr ? "type" : "not a valid domain name");
         } else if (st_man_add(x, z->id, z->canon, zone_sec_kind(z->type), false, 0, 0, z->has_serial, z->serial, 0) != 0) {
-            lg(LOG_ERR, "out of memory");
-            x->oom = true;
-            return EXIT_ERROR;
-        }
-        if (x->st.msg_open && (x->enc.len > 900u * 1024u || (i + 1) % ST_PAGE == 0) && st_man_flush(x) != 0) {
-            x->io_error = true;
+            if (!x->io_error) {                                /* (else the message st_man_add() ended could not be written) */
+                lg(LOG_ERR, "out of memory");
+                x->oom = true;
+            }
             return EXIT_ERROR;
         }
     }
@@ -4821,7 +4888,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
     if (x->io && !x->fetch) {
         const int pr = plan_diff(x, &si, only_zone, &gone, &ngone, &have_seq, &new_seq);
         if (pr == -2) {                                      /* (0.7 signer-wait: the signer's state could not be read; the zones are not sent without knowing) */
-            status = db_err(x, x->st.dberr, "reading the signer's state (karidns_signer_state)");
+            status = db_err(x, x->st.dberr, "reading the signer's state (karidns_signer_state, X-KARIDNS-SIGNER)");
             goto out_snap;
         }
         if (pr != 0) {
@@ -6085,7 +6152,7 @@ static void fetch_setup(ctx_t *x, const lcfg_t *lc, const db_driver_t *drv, cons
     x->bulk_threshold = lc->bulk_threshold;
     x->map_logged = false;
     x->n_zones = x->n_failed = x->n_unwritten = x->n_unchanged = x->n_read = 0;
-    x->npsent = 0;                                            /* a profile goes out before every zone of this stream */
+    x->npsent = 0;                                            /* (unused on this stream: a profile goes out before every zone, send_profile_for()) */
     x->errtext[0] = '\0';
     memset(&x->opts, 0, sizeof(x->opts));
     x->opts.default_ttl = lc->default_ttl;
@@ -6152,12 +6219,38 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
         }
         fb->n = nb;
         fb->lookup = false;
-        if (nb > 0) {
-            for (size_t i = 0; i < nb; i++) fb->done[i] = false;
+        x->fetch_lookup = false;
+        x->lk_full = false;
+        /* Two lookups that found the same zone are two requests for one body: a batch of bodies has a zone once (fetch_resolve() gives a zone to one request and fails
+         * the other), so the requests are read in rounds that have each zone once (a round after the first reads only the zones that were asked for again) */
+        while (nb > 0) {
+            size_t nu = 0;
+            for (size_t i = 0; i < nb; i++) {
+                bool again = false;
+                for (size_t j = 0; j < nu && !again; j++) again = names_equal(fb->rq[j].zone, fb->rq[i].zone);
+                if (again) continue;
+                if (i != nu) {                                    /* (the ones asked for again go behind: swapped, the order of a batch does not matter) */
+                    const freq_t t = fb->rq[nu];
+                    fb->rq[nu] = fb->rq[i];
+                    fb->rq[i] = t;
+                }
+                nu++;
+            }
+            fb->n = nu;
+            for (size_t i = 0; i < nu; i++) fb->done[i] = false;
             x->errtext[0] = '\0';
-            x->fetch_lookup = false;
-            x->lk_full = false;
             (void)run_view(x, &src, NULL, false);
+            if (nu == nb || x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop)) break;      /* (the requests of the last round are answered below) */
+            for (size_t i = 0; i < nu; i++) {
+                if (fb->done[i]) continue;
+                if (fetch_fail(x, &fb->rq[i], x->errtext[0] ? x->errtext : "the zone could not be read") != 0) {
+                    fetch_teardown(x);
+                    return -1;
+                }
+            }
+            memmove(&fb->rq[0], &fb->rq[nu], (nb - nu) * sizeof(fb->rq[0]));
+            nb -= nu;
+            fb->n = nb;
         }
     }
     const bool dead = x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop);

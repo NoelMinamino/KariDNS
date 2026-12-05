@@ -29,8 +29,16 @@
 
 #include <sqlite3.h>
 
+/* the reallocs of the loader can be made to fail (ut_realloc_fail: the next one that many calls from now; 0 = never), for the out-of-memory paths of the signer-wait reads */
+static unsigned ut_realloc_fail;
+static void *ut_realloc(void *p, size_t n) {
+    if (ut_realloc_fail && --ut_realloc_fail == 0) return NULL;
+    return realloc(p, n);
+}
 #define main dbloader_main
+#define realloc ut_realloc
 #include "../karidns_dbloader.c"
+#undef realloc
 #undef main
 
 void syslog(int priority, const char *format, ...) {
@@ -2479,6 +2487,55 @@ static void test_cli(void) {
 }
 
 /* profiles a zone names that cannot be used, a zone mapped to more views than --check lists: the findings of --check and the ZONE_FAILED reasons of the dump */
+/* review 0.7: with loader-threads > 1 a commit that fails without a write error or out of memory (an encoder error: here a sticky one, so that the PROFILE in front of
+ * the first zone cannot be made) ends the load as with one thread (TK_FATAL; finish_pos()); run_pool() returned 0 and the load went on to its next message */
+static void test_pool_commit_fail(void) {
+    printf("loader-threads: a commit that fails ends the load as with one thread\n");
+    char path[600], err[DB_ERRLEN];
+    sqlite3 *db = make_db("pcf.db", path, sizeof(path));
+    CHECK(db != NULL);
+    if (!db) return;
+    raw_exec(db, "CREATE TABLE karidns_profiles (name VARCHAR(64) PRIMARY KEY, settings TEXT NOT NULL)");
+    raw_exec(db, "INSERT INTO karidns_profiles VALUES ('p', 'notify no;')");
+    for (int i = 1; i <= 4; i++) {
+        char n[40];
+        snprintf(n, sizeof(n), "pc%d.test", i);
+        add_simple_zone(db, i, i * 10, n);
+        sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (%d, 'X-KARIDNS-PROFILE', 'p')", i);
+    }
+    sqlite3_close(db);
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    kdb_enc_init(&x.enc);
+    x.drv = &db_driver_sqlite3;
+    x.nthreads = 2;
+    x.out = tmpfile();
+    x.conn = open_driver(path, 0, err, sizeof(err), NULL);
+    CHECK(x.out != NULL && x.conn != NULL);
+    if (!x.out || !x.conn) return;
+    db_schema_info_t si;
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    CHECK(x.drv->check_schema(x.conn, &si) == 0 && x.drv->begin_snapshot(x.conn) == 0);
+    CHECK(x.drv->list_zones(x.conn, zone_cb, &x) == 0 && x.nz == 4);
+    CHECK(x.drv->scan_profiles(x.conn, prof_cb, &x) == 0 && x.nprofs == 1);
+    x.wl = malloc(4 * sizeof(*x.wl));
+    CHECK(x.wl != NULL);
+    if (x.wl)
+        for (size_t i = 0; i < x.nz; i++) x.wl[x.nwl++] = i;
+    x.batch_open = true;                                               /* (send_simple_header() has nothing to send) */
+    x.enc.err = true;
+    const int st = x.wl ? run_pool(&x, &src, false, x.nz, 2) : -1;
+    CHECK_MSG(st == TK_FATAL && !x.io_error && !x.oom, "run_pool: %d (io_error %d, oom %d)", st, x.io_error, x.oom);
+    x.drv->end_snapshot(x.conn);
+    x.drv->close(x.conn);
+    x.conn = NULL;
+    fclose(x.out);
+    for (size_t i = 0; i < x.cpsent; i++) free(x.psent[i].text);
+    free(x.psent);
+    ctx_view_reset(&x);
+    kdb_enc_free(&x.enc);
+}
+
 static void test_profiles_and_views(void) {
     printf("check and dump: unusable profiles, more than 40 views of a zone\n");
     char path[600];
@@ -3479,22 +3536,27 @@ static void test_signer_wait(void) {
     x.nz = 5;
     int64_t all[5] = { 0, 1, 2, 3, 4 }, one[1] = { 2 };
     bool yes[5];
+    int dberr = 0;
     CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
-    zones_are_signers(&x, all, 5, yes);                                  /* the driver's scan_metadata_in */
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == 0);              /* the driver's scan_metadata_in */
     CHECK_MSG(yes[0] && yes[1] && !yes[2] && yes[3] && !yes[4], "%d %d %d %d %d", yes[0], yes[1], yes[2], yes[3], yes[4]);       /* kind without regard to case, blanks around the 1, exactly 1 */
-    zones_are_signers(&x, one, 1, yes);
+    CHECK(zones_are_signers(&x, one, 1, yes, &dberr) == 0);
     CHECK(!yes[0]);
     db_driver_t d2 = db_driver_sqlite3;
     d2.scan_metadata_in = sw_meta_in;                                    /* the batch branch */
     x.drv = &d2;
-    zones_are_signers(&x, all, 5, yes);
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == 0);
     CHECK(yes[0] && yes[1] && !yes[2] && yes[3] && !yes[4]);
-    d2.scan_metadata_in = sw_meta_in_fail;                               /* a failed read: no zone is taken for the signer's (it is read, and its errors are reported as always) */
-    zones_are_signers(&x, all, 5, yes);
+    /* a failed read: no zone is taken for the signer's, and it is an error (review 0.7, the sibling of loader#6: it was "none of them is the signer's", and plan_diff() read
+     * and sent the zones of the signer without the hold, so a version the signer had not signed could be served) */
+    d2.scan_metadata_in = sw_meta_in_fail;
+    dberr = 0;
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == -2 && dberr != 0);
     CHECK(!yes[0] && !yes[1] && !yes[2] && !yes[3] && !yes[4]);
     d2.scan_metadata_in = NULL;
     d2.scan_metadata = sw_meta_fail;
-    zones_are_signers(&x, all, 5, yes);
+    dberr = 0;
+    CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == -2 && dberr != 0);
     CHECK(!yes[0] && !yes[1] && !yes[3]);
     x.drv = &db_driver_sqlite3;
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
@@ -3597,6 +3659,31 @@ static void test_signer_waiting_set(void) {
     CHECK(signer_wait_set(&x, false, &w) == 0 && w.n == 3);
     free(w.v);
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
+    {   /* review 0.7: out of memory while the metadata X-KARIDNS-SIGNER is read is an error, not "none of them is the signer's" (the scan stopped with DB_STOPPED, which was taken
+         * for an answer: the zones went out without KDB_EF_HOLD, and the Backend could take a version the signer had not signed) */
+        int64_t ids[2] = { 2, 3 };
+        bool yes[2];
+        ut_realloc_fail = 1;                                           /* (the first realloc of the call: the list of signer zones, signer_ids_cb()) */
+        CHECK(ids_are_signers(&x, ids, 2, yes, true) == -1 && !yes[0] && !yes[1]);
+        CHECK(ids_are_signers(&x, ids, 2, yes, true) == 0 && yes[0] && yes[1]);
+        /* (signer_wait_set(): the realloc of the state rows first, idset_add_cb(), then the one of the metadata, signer_ids_cb(); each grows by 64 ids, so with the 3
+         * waiting zones here each list has exactly one realloc: 2 is the metadata's.  More zones, or another growth step, change the count.) */
+        ut_realloc_fail = 2;
+        CHECK(signer_wait_set(&x, true, &w) == SIGW_OOM && w.n == 0 && w.v == NULL);
+        ut_realloc_fail = 0;
+        zinfo_t zs[2];
+        memset(zs, 0, sizeof(zs));
+        zs[0].id = 2;
+        zs[1].id = 3;
+        int64_t idx[2] = { 0, 1 };
+        x.zones = zs;
+        int dberr = 0;
+        ut_realloc_fail = 1;                                           /* the sibling of the diff loader (plan_diff()) */
+        CHECK(zones_are_signers(&x, idx, 2, yes, &dberr) == -1 && !yes[0] && !yes[1]);
+        CHECK(zones_are_signers(&x, idx, 2, yes, &dberr) == 0 && yes[0] && yes[1]);
+        ut_realloc_fail = 0;
+        x.zones = NULL;
+    }
     io->cfg.signer_wait = false;                                       /* signer-wait no: nothing waits */
     CHECK(signer_wait_set(&x, true, &w) == 0 && w.n == 0 && w.v == NULL);
     io->cfg.signer_wait = true;
@@ -3931,6 +4018,7 @@ static void test_fetch_keep(void) {
 typedef struct {
     int bb, mb, mp, me, ch, zd, zf;
     uint64_t entries, ups, dels, skipped, holds;
+    uint64_t max_page, ch_cursors;     /* the most entries of one MANIFEST; the cursors of the CHANGES with last = 0, or'ed */
     bool complete, last, bad;
     uint64_t me_cursor, mb_cursor, ch_cursor;
     uint32_t mb_flags;
@@ -3938,12 +4026,33 @@ typedef struct {
 } sc_t;
 
 /* what the Backend would see: the loader's messages through the state machine of the Backend */
+static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c);
 static void sc_read(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
     uint8_t buf[65536];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n <= 0) break;
-        if (kdb_framer_feed(f, buf, (size_t)n) != KDB_OK) {
+        sc_feed(buf, (size_t)n, f, sm, c);
+        if (c->bad) return;
+    }
+}
+/* the same for what the loader wrote to a regular file (more than a socket pair holds while nobody reads it): from the start of the file */
+static void sc_read_file(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
+    uint8_t buf[65536];
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        c->bad = true;
+        return;
+    }
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        sc_feed(buf, (size_t)n, f, sm, c);
+        if (c->bad) return;
+    }
+}
+static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
+    {
+        if (kdb_framer_feed(f, buf, n) != KDB_OK) {
             c->bad = true;
             return;
         }
@@ -3963,6 +4072,7 @@ static void sc_read(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
                 kdb_manifest_entry_t e;
                 c->mp++;
                 c->entries += m.u.manifest.n_entries;
+                if (m.u.manifest.n_entries > c->max_page) c->max_page = m.u.manifest.n_entries;
                 kdb_manifest_entries(&m, &it);
                 if (kdb_manifest_entries_next(&it, &e) && !c->first_name[0]) snprintf(c->first_name, sizeof(c->first_name), "%s", e.name);
                 break;
@@ -3979,6 +4089,7 @@ static void sc_read(int fd, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c) {
                 c->ch++;
                 c->last = m.u.changes.last;
                 c->ch_cursor = m.u.changes.cursor;
+                if (!m.u.changes.last) c->ch_cursors |= m.u.changes.cursor;
                 kdb_changes_entries(&m, &it);
                 while (kdb_changes_entries_next(&it, &e)) {
                     if (e.op == KDB_CH_UPSERT) c->ups++;
@@ -4462,6 +4573,143 @@ static lkr_t lk_get(int fd) {
     return out;
 }
 
+/* Review 0.7 (batch review): a MANIFEST or CHANGES message is bounded by its entries and its size, wherever its entries come from.  The entries of the zones that
+ * wait for the signer at a start (st_drain()) went into ONE CHANGES message (about 14,000 such zones passed KDB_MAX_BODY: kdb_enc_end() refused it, the loader ended and
+ * was started again, the same way, every time), and a manifest page of 2048 long names (about 730 octets each) was one message over KDB_MAX_BODY (the pass ended without
+ * a word, every time).  The output goes to a file: more than a socket pair holds while nobody reads it. */
+static int bm_zones(sqlite3 *db, int n, const char *label, bool signer) {
+    if (!raw_exec(db, "BEGIN")) return -1;
+    sqlf(db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) "
+             "INSERT INTO domains (id, name, type) SELECT i, %Q || 'n' || i || '.test', 'NATIVE' FROM n", n, label);
+    raw_exec(db, "INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'SOA', 'ns1.example.test. h.example.test. 2 3600 600 86400 300', 300 FROM domains");
+    if (signer) {        /* every zone the signer's, and never signed by it (signed_serial NULL): every one waits */
+        raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains");
+        raw_exec(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) SELECT id, NULL, NULL FROM domains");
+    }
+    return raw_exec(db, "COMMIT") ? 0 : -1;
+}
+
+static void bm_run(const char *dbname, int n, const char *label, bool signer, sc_t *c, int *status) {
+    char path[600], out[700];
+    memset(c, 0, sizeof(*c));
+    *status = -1;
+    sqlite3 *db = make_db(dbname, path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) {
+        free(ext);
+        if (db) sqlite3_close(db);
+        return;
+    }
+    raw_exec(db, ext);
+    free(ext);
+    CHECK(bm_zones(db, n, label, signer) == 0);
+    sqlite3_close(db);
+    snprintf(out, sizeof(out), "%s.out", path);
+    int fd = open(out, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    struct lio *io = calloc(1, sizeof(*io));
+    uint8_t *fbuf = malloc(KDB_MAX_BODY);
+    CHECK(io != NULL && fbuf != NULL);
+    if (fd < 0 || !io || !fbuf) {
+        free(io);
+        free(fbuf);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    io->fd = fd;
+    io->cfg.signer_wait = true;
+    io->cfg.store_proto = true;
+    io->cfg.nviews = 1;
+    io->cfg.views = calloc(1, sizeof(lview_t));
+    io->cfg.views[0].index = 0;
+    io->cfg.views[0].name = strdup("default");
+    const int slot = vslot_get(io, "default");
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    x.io = io;
+    x.drv = &db_driver_sqlite3;
+    x.nthreads = 1;
+    x.batch_id = 1;
+    x.batch_kind = KDB_BATCH_STARTUP;
+    x.vslot = (uint16_t)slot;
+    x.store_proto = true;
+    x.reconcile = true;                           /* (the first load of a loader: the zones that wait for the signer are said again, held) */
+    kdb_enc_init(&x.enc);
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    *status = store_view(&x, &src, &io->cfg.views[0]);
+    if (*status == EXIT_OK && x.batch_open) {
+        x.batch_open = false;
+        CHECK(send_batch_end(&x) == 0);
+    }
+    CHECK_MSG(!x.io_error && !x.oom, "io_error %d oom %d", x.io_error, x.oom);
+    kdb_framer_t fr;
+    kdb_sm_t sm;
+    kdb_framer_init(&fr, KDB_FROM_LOADER, fbuf, KDB_MAX_BODY);
+    kdb_sm_init(&sm, NULL);
+    sm.state = KDB_S_READY;
+    sc_read_file(fd, &fr, &sm, c);
+    close(fd);
+    unlink(out);
+    ctx_view_reset(&x);
+    kdb_enc_free(&x.enc);
+    io_free_views(io);
+    cfg_free(&io->cfg);
+    free(io);
+    free(fbuf);
+}
+
+static void test_store_big_messages(void) {
+    printf("the store protocol of the loader: every MANIFEST / CHANGES message is bounded (ST_PAGE entries, ST_MSG_BYTES), the signer-wait entries of a start and a page of long names\n");
+    signal(SIGPIPE, SIG_IGN);
+    sc_t c;
+    int st;
+    /* 1) 16,000 zones that wait for the signer, short names: the pass is pages of ST_PAGE; the CHANGES of the held zones (16,000 entries, about 1.3 MB) is several messages,
+     *    the last one with last = 1 and the cursor, the others with the cursor the drain started from */
+    bm_run("bm_sigw.db", 16000, "w", true, &c, &st);
+    CHECK_MSG(st == EXIT_OK, "signer-wait at a start: status %d", st);
+    CHECK_MSG(!c.bad && c.mb == 1 && c.me == 1 && c.complete && c.entries == 16000, "the pass: bad %d mb %d me %d entries %llu", c.bad, c.mb, c.me,
+              (unsigned long long)c.entries);
+    CHECK_MSG(c.ch >= 8 && c.ups == 16000 && c.holds == 16000 && c.last, "the held zones: %d CHANGES, %llu upserts, %llu held, last %d", c.ch, (unsigned long long)c.ups,
+              (unsigned long long)c.holds, c.last);
+    CHECK_MSG(c.ch_cursors == c.mb_cursor && c.ch_cursor == c.mb_cursor, "the cursors: early %llu, last %llu, the pass's %llu", (unsigned long long)c.ch_cursors,
+              (unsigned long long)c.ch_cursor, (unsigned long long)c.mb_cursor);
+    /* 2) 2100 zones with names of about 730 octets (three labels of 60 octets written as \DDD escapes): a manifest page of 2048 of them is about 1.5 MB, and so are the
+     *    held entries: both are split by their size */
+    char label[1024];
+    size_t k = 0;
+    for (int l = 0; l < 3; l++) {
+        for (int o = 1; o <= 60; o++) k += (size_t)snprintf(label + k, sizeof(label) - k, "\\%03d", o);
+        label[k++] = '.';
+    }
+    label[k] = '\0';
+    bm_run("bm_long.db", 2100, label, true, &c, &st);
+    CHECK_MSG(st == EXIT_OK, "long names: status %d", st);
+    CHECK_MSG(!c.bad && c.me == 1 && c.complete && c.entries == 2100 && c.mp >= 3 && c.max_page < 2048, "the pass: bad %d complete %d entries %llu in %d pages (at most %llu)",
+              c.bad, c.complete, (unsigned long long)c.entries, c.mp, (unsigned long long)c.max_page);
+    CHECK_MSG(c.ups == 2100 && c.holds == 2100 && c.ch >= 2 && c.last, "the held zones: %d CHANGES, %llu upserts, %llu held", c.ch, (unsigned long long)c.ups,
+              (unsigned long long)c.holds);
+
+    /* 3) a message the encoder refuses (a body over KDB_MAX_BODY, which the bounds above no longer let happen) is said (st_enc_refused()) and ends the load as a
+     *    failed write: io_error, nothing written */
+    {
+        ctx_t x;
+        memset(&x, 0, sizeof(x));
+        kdb_enc_init(&x.enc);
+        x.batch_open = true;                                       /* (send_simple_header() has nothing to send; no stream: x.io is NULL) */
+        static uint8_t filler[65535];
+        CHECK(st_man_open(&x) == 0);
+        for (int i = 0; i < 17; i++) CHECK(kdb_enc_bytes(&x.enc, 4, filler, sizeof(filler)) == 0);       /* 17 * 65539 octets > 1 MiB */
+        CHECK(st_man_flush(&x) == -1 && x.io_error && !x.st.msg_open);
+        kdb_enc_reset(&x.enc);
+        x.io_error = false;
+        CHECK(st_ch_open(&x) == 0);
+        for (int i = 0; i < 17; i++) CHECK(kdb_enc_bytes(&x.enc, 6, filler, sizeof(filler)) == 0);
+        CHECK(st_ch_flush(&x, 7, false) == -1 && x.io_error && !x.st.msg_open && !x.st.sent_changes);
+        kdb_enc_free(&x.enc);
+    }
+}
+
 static void test_lookup(void) {
     printf("the lookup of a name (0.7): find_zones_in() of the driver, and the loader's answer (the longest zone the view serves)\n");
     signal(SIGPIPE, SIG_IGN);
@@ -4906,7 +5154,7 @@ static void test_find_zones_classes(void) {
 }
 
 /* ---- the fetch batch (fetch_batch(), fetch_take()) */
-typedef struct { char ev[2048]; int begin[1000], failed[1000], looked[1000], found[1000]; } fbev_t;
+typedef struct { char ev[2048]; int begin[1000], failed[1000], looked[1000], found[1000], noprof[1000], presigned[1000]; } fbev_t;
 
 static void fb_events(int fd, fbev_t *e) {
     static uint8_t body[KDB_MAX_BODY];
@@ -4916,6 +5164,7 @@ static void fb_events(int fd, fbev_t *e) {
     kdb_framer_init(&f, KDB_FROM_LOADER, body, sizeof(body));
     kdb_sm_init_fetch(&sm, NULL);
     uint8_t buf[65536];
+    char prof[256] = "";                  /* the PROFILE that came since the last answer ended: a zone that names a profile has it right in front (review 0.7, the fetch stream) */
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n <= 0) break;
@@ -4933,8 +5182,17 @@ static void fb_events(int fd, fbev_t *e) {
             }
             char t[48];
             switch (m.type) {
+            case KDB_T_PROFILE:
+                snprintf(prof, sizeof(prof), "%.*s", (int)m.u.profile.name.len, (const char *)m.u.profile.name.p);
+                break;
             case KDB_T_ZONE_BEGIN:
-                if (m.u.zone_begin.request_id < 1000) e->begin[m.u.zone_begin.request_id]++;
+                if (m.u.zone_begin.request_id < 1000) {
+                    e->begin[m.u.zone_begin.request_id]++;
+                    if (m.u.zone_begin.profile.len && (strlen(prof) != m.u.zone_begin.profile.len || memcmp(prof, m.u.zone_begin.profile.p, m.u.zone_begin.profile.len) != 0))
+                        e->noprof[m.u.zone_begin.request_id]++;
+                    if (m.u.zone_begin.flags & KDB_ZF_PRESIGNED) e->presigned[m.u.zone_begin.request_id]++;
+                }
+                prof[0] = '\0';
                 snprintf(t, sizeof(t), "B%llu ", (unsigned long long)m.u.zone_begin.request_id);
                 strcat(e->ev, t);
                 break;
@@ -4942,6 +5200,7 @@ static void fb_events(int fd, fbev_t *e) {
                 if (m.u.zone_failed.request_id < 1000) e->failed[m.u.zone_failed.request_id]++;
                 snprintf(t, sizeof(t), "F%llu ", (unsigned long long)m.u.zone_failed.request_id);
                 strcat(e->ev, t);
+                prof[0] = '\0';
                 break;
             case KDB_T_LOOKUP_RESULT:
                 if (m.u.lookup_result.request_id < 1000) {
@@ -4989,6 +5248,15 @@ static void test_fetch_batch(void) {
     add_zone(db, 5, "empty.test", "NATIVE");                               /* no rows at all */
     add_simple_zone(db, 6, 60, "UPPER.test");                              /* a name with capitals */
     add_simple_zone(db, 7, 70, "sub.a.test");
+    /* review 0.7: every zone of a batch has its profile right in front of it on the fetch stream (the Backend keeps the latest text of a name, and other workers write
+     * between the zones of a batch); before, only the first zone of a batch that used the profile had it */
+    raw_exec(db, "INSERT INTO karidns_profiles (name, settings) VALUES ('p', 'allow-transfer { 192.0.2.1; };');"
+                 "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'X-KARIDNS-PROFILE', 'p'), (3, 'X-KARIDNS-PROFILE', 'p'), (6, 'X-KARIDNS-PROFILE', 'p'), "
+                 "(7, 'X-KARIDNS-PROFILE', 'p')");
+    /* review 0.7: PRESIGNED, the summary as the body: the first row counts ('0' then '1': not presigned), blanks around the value do not ('1 ': presigned) */
+    add_simple_zone(db, 8, 80, "ps1.test");
+    add_simple_zone(db, 9, 90, "ps2.test");
+    raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (8, 'PRESIGNED', '0'), (8, 'PRESIGNED', '1'), (9, 'presigned', '1 ')");
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     struct lio *io = calloc(1, sizeof(*io));
@@ -5035,7 +5303,23 @@ static void test_fetch_batch(void) {
     CHECK_MSG(e->begin[101] == 1 && e->begin[103] == 1 && e->begin[107] == 1 && e->begin[108] == 1, "zones sent: %s", e->ev);
     CHECK_MSG(e->failed[102] == 1 && e->failed[104] == 1 && e->failed[105] == 1 && e->failed[106] == 1, "failures: %s", e->ev);
     for (int id = 101; id <= 108; id++) CHECK_MSG(e->begin[id] + e->failed[id] == 1, "request %d answered %d times: %s", id, e->begin[id] + e->failed[id], e->ev);
+    for (int id = 101; id <= 108; id++) CHECK_MSG(e->noprof[id] == 0, "request %d: the zone came without its profile in front: %s", id, e->ev);
     CHECK(x.fb == NULL && x.nz == 0);
+
+    /* PRESIGNED: the summary (mode 1) says what the body says */
+    static const struct { uint64_t id; uint8_t mode; const char *zone; int64_t sid; int presigned; } ps[] = {
+        { 151, KDB_FETCH_SUMMARY, "ps1.test.", 8, 0 }, { 152, KDB_FETCH_FULL, "ps1.test.", 8, 0 },
+        { 153, KDB_FETCH_SUMMARY, "ps2.test.", 9, 1 }, { 154, KDB_FETCH_FULL, "ps2.test.", 9, 1 },
+    };
+    for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); i++) {
+        fb->n = 0;
+        fb_req(fb, ps[i].id, ps[i].mode, ps[i].zone, ps[i].sid);
+        CHECK(fetch_one(&x, &lc, &fb->rq[0]) == 0);
+        fb_events(sv[1], e);
+        CHECK_MSG(e->begin[ps[i].id] == 1 && e->presigned[ps[i].id] == ps[i].presigned, "request %llu (%s, mode %u): presigned %d, want %d: %s",
+                  (unsigned long long)ps[i].id, ps[i].zone, (unsigned)ps[i].mode, e->presigned[ps[i].id], ps[i].presigned, e->ev);
+    }
+    keep_drop(&x);
 
     /* N = 1: the same function with one request */
     fb->n = 0;
@@ -5071,6 +5355,20 @@ static void test_fetch_batch(void) {
                   e->looked[404] == 1 && e->found[404] == 1 && e->looked[405] == 1 && e->found[405] == 0 && e->looked[406] == 1 && e->found[406] == 0,
               "lookups: %s", e->ev);
     CHECK_MSG(e->begin[401] == 1 && e->begin[404] == 1 && e->begin[402] == 0 && e->begin[405] == 0, "bodies of the FULL lookups: %s", e->ev);
+    keep_drop(&x);
+
+    /* review 0.7: two lookups (KDB_FETCH_LOOKUP_FULL) that find the same zone: each gets the body with its own id (the second one failed: a batch of bodies had the zone once) */
+    fb->n = 0;
+    fb->lookup = true;
+    fb_req(fb, 421, KDB_FETCH_LOOKUP_FULL, "www.a.test.", 0);
+    fb_req(fb, 422, KDB_FETCH_LOOKUP_FULL, "mail.a.test.", 0);
+    fb_req(fb, 423, KDB_FETCH_LOOKUP_FULL, "www.b.test.", 0);
+    fb_req(fb, 424, KDB_FETCH_LOOKUP_FULL, "ftp.a.test.", 0);
+    CHECK(fetch_batch(&x, &lc, fb) == 0);
+    fb_events(sv[1], e);
+    CHECK_MSG(strstr(e->ev, "!") == NULL, "events: %s", e->ev);
+    for (int id = 421; id <= 424; id++)
+        CHECK_MSG(e->looked[id] == 1 && e->found[id] == 1 && e->begin[id] == 1 && e->failed[id] == 0 && e->noprof[id] == 0, "request %d: %s", id, e->ev);
     keep_drop(&x);
 
     /* a database error in the middle: every request that has no answer is failed, none is left waiting */
@@ -5824,6 +6122,7 @@ int main(int argc, char **argv) {
     test_scan_failures();
     test_profiles_and_views();
     test_pool_snapshot_moved();
+    test_pool_commit_fail();
     test_driver_faults();
     test_fetch_keep();
     snprintf(g_ext_path, sizeof(g_ext_path), "%s/../../db/karidns_ext.sqlite3.sql", dir);
@@ -5833,6 +6132,7 @@ int main(int argc, char **argv) {
     test_review_d567();
     test_store_loader();
     test_signer_waiting_set();
+    test_store_big_messages();
     test_lookup();
     test_scan_in();
     test_find_zones_classes();
