@@ -1314,6 +1314,7 @@ shard_split() {
         {
             cnt++
             idx[cnt] = $1; name[cnt] = $4; mode[cnt] = $5
+            if (!(($4 "") in dur)) { unl++; unlnames = unlnames " " $4 }
             d = (($4 "") in dur) ? dur[$4] : 10
             if (d < 1) d = 1
             cost[cnt] = d
@@ -1345,6 +1346,7 @@ shard_split() {
             for (i = 1; i <= cnt; i++) printf "M\t%s\t%d\n", idx[i], part[i]
             for (s = 1; s <= N; s++)
                 for (i = 1; i <= cnt; i++) if (part[i] == s) printf "T\t%d\t%s\t%d\t%s\n", s, mode[i], cost[i], name[i]
+            printf "U\t%d\t%s\n", unl + 0, unlnames
             for (s = 1; s <= N; s++) {
                 e = (J * cmax[s] > S[s]) ? J * cmax[s] : S[s]
                 printf "E\t%d\t%d\t%.1f\t%d\t%d\n", s, nt[s], e / J, ser[s], cmax[s]
@@ -1361,6 +1363,9 @@ if [ -n "${SHARD}" ] || [ "${SHARD_LIST}" -eq 1 ]; then
         SHARD_DURATIONS=/dev/null
     fi
     shard_split > "${SUITE_TMP}/shard.out"
+    # a test the file does not list counts 10 s: a long one that is missing makes a part late (CI 2026-12-05: run_db_firstfill_latency_test.sh, 473 s)
+    _unl=$(grep "^U${TAB}" "${SUITE_TMP}/shard.out" | cut -f2)
+    [ "${_unl:-0}" -eq 0 ] || echo "WARN: ${_unl} selected test(s) not in ${SHARD_DURATIONS} count 10 s each (refresh it: tests/TEST_MATRIX.md, Shards):$(grep "^U${TAB}" "${SUITE_TMP}/shard.out" | cut -f3)" >&2
     if [ "${SHARD_LIST}" -eq 1 ]; then
         printf '# %s tests, %s shard(s), %s job(s); durations: %s\n' "${TOTAL_RUN}" "${SHARD_N}" "${JOBS}" "${SHARD_DURATIONS}"
         printf '# shard\tmode\tseconds\tname\n'
