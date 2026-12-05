@@ -330,6 +330,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A full pass of the database no longer serves a zone that waits for karidns-signer unsigned**: the Backend dropped the signer-wait mark (KDB_EF_HOLD) of the entries of a
+  manifest pass (a first fill, a change-log gap, a replaced database file): after a start whose first load had to list every zone, a zone the signer had not signed yet was
+  fetched and served as it was although its signed version was in the store. The pass now keeps the signed version serving, as the change log always did.
+- **Database zones and the zone store: smaller fixes from the 0.7 external audit**: the count of the attach table and the highest settings id were plain variables read
+  without their lock (a data race; now atomics), the release of a stored image counted its segment reference down without release ordering (the cleaner could unmap a
+  segment before the last read through it on a weakly ordered CPU such as arm64), `store.recon.queued` could show a wrapped number, the key of a parked query folded more
+  than A-Z (two zones whose names differed in `_` / DEL or `@` / `` ` `` woke or failed each other's waiting queries), and the NS list of a zone summary was walked with a
+  pointer one past its end.
 - **A restart during the first fill of a zone store no longer refuses the zones the fill has not listed yet** (#412): after a stop before the first pass
   was complete, the next start did not mark the view's list of zones incomplete, so a query for a zone not listed yet was REFUSED until the pass ended,
   instead of being looked up in the database. The same for a view added by a reload.
