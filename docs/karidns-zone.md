@@ -449,7 +449,7 @@ then `karictl reconfig`. A signed zone is exported with its signatures and the N
 - One zone per `import <zone> <file>`: a BIND-format file with several zones is not split. `import --all` reads tinydns data files only.
 - The size limits are those of the configuration (`max-records`, ...) and of the database block (`max-zone-records`, `max-zone-bytes`); the loader reads at most `max-zone-records` records of a zone.
 - What does not carry over from a tinydns data file: the SOA serial a `.` line takes from the data file's modification time is stored as the number the importer saw (use a `Z` line, or `--serial`), and the text of the data file (comments, order, `-` lines) is not kept.
-- Two importers of one zone wait for each other (a transaction-level advisory lock on PostgreSQL, `BEGIN IMMEDIATE` on SQLite3) and give up after the busy timeout with `db.import.busy`; try again.
+- Two importers of one zone wait for each other (an advisory lock on PostgreSQL, `BEGIN IMMEDIATE` on SQLite3) and give up after the busy timeout with `db.import.busy`; try again. A snapshot write (`--signer`, `apply`) takes the lock before its REPEATABLE READ snapshot and holds it until the transaction ends, so the second importer works on what the first one committed.
 - `export` of a zone with more records than `max-zone-records` (default 10,000,000 for the reader) fails like the loader does.
 
 ## FILES

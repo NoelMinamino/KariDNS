@@ -100,6 +100,7 @@ struct db_conn {
     uint32_t w_prepared;            /* M2: bit i = the statement W_STMT[i] is prepared on this session */
     bool audit_summary;             /* open_write(): every write transaction starts with SET LOCAL karidns.audit = 'summary' (w_set_audit) */
     bool repeatable;                /* open_write(): every write transaction is REPEATABLE READ (w_set_snapshot: the signer) */
+    bool w_session_lock;            /* a REPEATABLE READ w_begin() holds the zone's lock at session level: released after COMMIT / ROLLBACK */
     bool has_zone_state, has_versions;      /* items D and E (open_write() connections only): karidns_zone_state; karidns_zone_versions and karidns_zone_version_rrsets */
     uint32_t r_prepared;            /* 0.7 WP3: bit i = the read statement RS_* is prepared on this session */
     db_mgroup_t mg;                 /* manifest_page: the row being assembled */
@@ -2020,7 +2021,7 @@ static int pg_report_status(db_conn_t *c, const db_status_t *st) {
 enum {
     W_LOCK, W_CREATE, W_DEL_ALL_TAGS, W_DEL_ALL_TD, W_DEL_ALL_REC, W_DEL_IDS_TAGS, W_DEL_IDS_TD, W_DEL_IDS_REC, W_INS_REC, W_INS_TAGS,
     W_INS_TD, W_DEL_TAGDEFS, W_INS_TAGDEF, W_DEL_META, W_INS_META, W_SET_VIEW, W_REQ, W_HAS_KEYS, W_UPD_REC, W_UPD_ORD, W_INS_DNSSEC,
-    W_ACTOR, W_ZGEN, W_BUMP_API, W_SET_SOA, W_INS_VER, W_INS_VERR, W_N
+    W_ACTOR, W_ZGEN, W_BUMP_API, W_SET_SOA, W_INS_VER, W_INS_VERR, W_SLOCK, W_N
 };
 static const struct { const char *sql; int np; } W_STMT[W_N] = {
     [W_LOCK] = { "SELECT pg_advisory_xact_lock(hashtextextended('karidns-zone:' || $1::text, 0))", 1 },
@@ -2059,6 +2060,8 @@ static const struct { const char *sql; int np; } W_STMT[W_N] = {
                     "SELECT $1::integer, coalesce(max(version), 0) + 1, $2, $3, $4::bigint, $5, coalesce($6::text, session_user::text), $7, $8::bigint, $9::bigint, $10::bigint, $11::bigint, "
                     "$12::integer, $13::boolean FROM karidns_zone_versions WHERE domain_id = $1::integer RETURNING id, version", 13 },
     [W_INS_VERR] = { "INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) VALUES ($1::bigint, $2, $3, $4, $5)", 5 },
+    /* the same lock at session level, taken before a REPEATABLE READ transaction begins (pg_w_begin()) */
+    [W_SLOCK] = { "SELECT pg_advisory_lock(hashtextextended('karidns-zone:' || $1::text, 0))", 1 },
 };
 
 /* run statement `idx` with the parameters pv (text, NULL = SQL NULL); the result (when out is set) is for the caller to clear */
@@ -2100,6 +2103,14 @@ static int wcheck(db_conn_t *c, const char *fn) {
 
 static void i64_text(char *buf, size_t cap, int64_t v) { snprintf(buf, cap, "%lld", (long long)v); }
 
+/* the session-level zone lock of a REPEATABLE READ write transaction goes when the transaction has ended (committed, rolled back or failed).
+ * pg_advisory_unlock_all() releases the session-level advisory locks only; this session takes no other one */
+static void pg_w_end_lock(db_conn_t *c) {
+    if (!c->w_session_lock) return;
+    c->w_session_lock = false;
+    PQclear(PQexec(c->pg, "SELECT pg_advisory_unlock_all()"));      /* (a session that is gone has released it) */
+}
+
 static int pg_w_begin(db_conn_t *c, const char *zone) {
     if (!c->writable) {
         set_err(c, "w_begin: the connection is read only (open_write() makes a writable one)");
@@ -2109,12 +2120,22 @@ static int pg_w_begin(db_conn_t *c, const char *zone) {
         set_err(c, "w_begin: a transaction is already open");
         return -1;
     }
-    int rc = exec_cmd(c, c->repeatable ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE" : "BEGIN READ WRITE", "w_begin");
-    if (rc != 0) return rc;
-    /* the lock against a concurrent importer of the same zone (also one that creates it): a transaction-level advisory lock on the name,
-     * which waits lock_timeout (open_write) and ends with the transaction */
+    /* the lock against a concurrent importer of the same zone (also one that creates it): an advisory lock on the name, which waits
+     * lock_timeout (open_write).  READ COMMITTED: a transaction-level one, the first statement of the transaction; each later statement sees
+     * what the importer before it committed.  REPEATABLE READ (the signer, karidns-zone apply): the snapshot is taken by the first statement
+     * of the transaction, so a lock taken inside it would be waited for with a snapshot from before the other importer's COMMIT (0.7 review:
+     * a second signer then failed with 40001 on the SOA, an apply could work on rows it did not see).  The lock is taken at session level
+     * before BEGIN and released after COMMIT / ROLLBACK (pg_w_end_lock()) */
     const char *pv[1] = { zone };
-    rc = wq(c, W_LOCK, pv, NULL, PGRES_TUPLES_OK, "w_begin (zone lock)");
+    int rc;
+    if (c->repeatable) {
+        if ((rc = wq(c, W_SLOCK, pv, NULL, PGRES_TUPLES_OK, "w_begin (zone lock)")) != 0) return rc;
+        c->w_session_lock = true;
+        rc = exec_cmd(c, "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE", "w_begin");
+    } else {
+        if ((rc = exec_cmd(c, "BEGIN READ WRITE", "w_begin")) != 0) return rc;
+        rc = wq(c, W_LOCK, pv, NULL, PGRES_TUPLES_OK, "w_begin (zone lock)");
+    }
     /* karidns-zone --audit summary: the audit triggers (db/karidns_ext.pgsql.sql, karidns_auth.enable_audit) log one row per statement and
      * table for this transaction; SET LOCAL ends with it */
     if (rc == 0 && c->audit_summary) rc = exec_cmd(c, "SET LOCAL karidns.audit = 'summary'", "w_begin (audit)");
@@ -2124,7 +2145,8 @@ static int pg_w_begin(db_conn_t *c, const char *zone) {
         rc = wq(c, W_ACTOR, pa, NULL, PGRES_TUPLES_OK, "w_begin (actor)");
     }
     if (rc != 0) {
-        PQclear(PQexec(c->pg, "ROLLBACK"));            /* a failed w_begin leaves no transaction open */
+        PQclear(PQexec(c->pg, "ROLLBACK"));            /* a failed w_begin leaves no transaction open (nor the session lock) */
+        pg_w_end_lock(c);
         return rc;
     }
     c->in_wtxn = c->in_snapshot = true;
@@ -2146,13 +2168,17 @@ static int pg_w_commit(db_conn_t *c) {
     int ret = wcheck(c, "w_commit");
     if (ret != 0) return ret;
     c->in_wtxn = c->in_snapshot = false;
-    return exec_cmd(c, "COMMIT", "w_commit");
+    ret = exec_cmd(c, "COMMIT", "w_commit");
+    pg_w_end_lock(c);
+    return ret;
 }
 
 static int pg_w_rollback(db_conn_t *c) {
     if (!c->in_wtxn) return 0;
     c->in_wtxn = c->in_snapshot = false;
-    return exec_cmd(c, "ROLLBACK", "w_rollback");
+    const int ret = exec_cmd(c, "ROLLBACK", "w_rollback");
+    pg_w_end_lock(c);
+    return ret;
 }
 
 static int pg_w_create_zone(db_conn_t *c, const char *name, const char *type, int64_t *id) {
