@@ -4178,6 +4178,8 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     int rc = -1;
     zdir_gent_t *gent = NULL;
     bool gone_sec = false;                                          /* (0.7 P3: a database secondary is replaced: the GC of its copy, after the lock) */
+    bool err_sink = false;
+    uint32_t err_zid = 0xFFFFFFFFu;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
     bool sh = sh_cfg || sh_cat;
@@ -4185,6 +4187,13 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     if (!rv) goto out;
     uint32_t h = zdir_name_hash(name);
     dbreg_zone_t *z = dbreg_find(rv, name, h);
+    if (z && created && (z->kind & ZDIR_K_STORED) && !zdir_entry(z)) {
+        /* An element of the store with no entry (the one a fetch made for the zone's record, store_elem_make_locked(): LOADING) when the store did not take the new version (dbreg_commit_store() -2):
+         * it is never in the index of the heap directory, so reused here the zone would be served only until the next full rebuild of the index left it out, while the registry still
+         * called it resident.  It goes (nobody holds an element with no entry: store_elem_drop_locked()), and the zone is registered as a zone of the heap directory. */
+        store_elem_drop_locked(rv, z);
+        z = NULL;
+    }
     bool fresh = false;
     if (!z) {
         if (!(z = dbreg_add(rv, name, h))) goto out;
@@ -4278,10 +4287,12 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
         cache_note_next(z);
         atomic_fetch_add_explicit(&g_cache_marked, 1, memory_order_relaxed);
     }
-    dbreg_err_note(rv->name, z->name, (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu, NULL);
+    err_sink = dbreg_err_forget(rv->name, z->name);                 /* (the file ring of the sink is written after the lock, as in dbreg_commit_store()) */
+    err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu;
     rc = 0;
 out:
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (err_sink) dbreg_err_sink_clear(err_zid);
     free(gent);
     if (gone_sec) dbreg_db_secondary_gone();
     if (shadowed) *shadowed = sh;
