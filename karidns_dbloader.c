@@ -1706,12 +1706,20 @@ static const struct lprof *lprof_find(const ctx_t *x, const char *name) {
     return NULL;
 }
 
+static int send_profile_msg(ctx_t *x, const char *name, const char *text) {
+    if (kdb_enc_begin(&x->enc, KDB_T_PROFILE) != 0 || kdb_enc_str(&x->enc, 1, name) != 0 || kdb_enc_str(&x->enc, 2, text) != 0 || kdb_enc_end(&x->enc) != 0)
+        return -1;
+    return send_enc(x);
+}
+
 /* the PROFILE message of a zone about to be sent, unless the batch carried this name with this text already.  The Backend
  * keeps the latest text of a name, so two views that read different databases and use the same profile name each get
- * their own text in front of their zones.  0, or -1 (output error, memory). */
+ * their own text in front of their zones.  The fetch stream has no batch: the profile goes with every zone (commit_zone()),
+ * and nothing is remembered.  0, or -1 (output error, memory). */
 static int send_profile_for(ctx_t *x, const char *name) {
     const struct lprof *pf = lprof_find(x, name);
     if (!pf) return 0;
+    if (x->fetch) return send_profile_msg(x, name, pf->text);
     size_t len = strlen(pf->text);
     struct psent *ps = NULL;
     for (size_t i = 0; i < x->npsent && !ps; i++)
@@ -1742,10 +1750,7 @@ static int send_profile_for(ctx_t *x, const char *name) {
     ps->text = copy;
     ps->len = len;
     if (ps == &x->psent[x->npsent]) x->npsent++;
-    if (kdb_enc_begin(&x->enc, KDB_T_PROFILE) != 0 || kdb_enc_str(&x->enc, 1, name) != 0 ||
-        kdb_enc_str(&x->enc, 2, pf->text) != 0 || kdb_enc_end(&x->enc) != 0)
-        return -1;
-    return send_enc(x);
+    return send_profile_msg(x, name, pf->text);
 }
 
 /* the digest gate of pdns_zone_encode_kdb(): a zone whose converted stream has the digest the Backend already holds
@@ -1990,8 +1995,7 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
         fw_lock(x);                            /* (D1a: the profile and the zone go out together) */
         /* The fetch stream is written by every worker of the pool, and the Backend keeps the latest text of a profile name from any of them (views that read different
          * databases may use the same name with other texts): the profile goes out with each zone, under the same lock, never "already sent" by an earlier zone of a batch,
-         * whose text another worker's zone may have replaced since */
-        if (x->fetch) x->npsent = 0;
+         * whose text another worker's zone may have replaced since (send_profile_for() keeps no record on the fetch stream) */
         if ((r->profile[0] && send_profile_for(x, r->profile) != 0) || emit_file(x, r->buf, r->len) != 0) {       /* B7a: the profile text comes first */
             fw_unlock(x);
             return -1;
@@ -3660,7 +3664,10 @@ static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, boo
     x->st.entries++;
     x->n_zones++;
     x->n_read++;
-    if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_man_flush(x);     /* (a page of long names is more than one message) */
+    /* (a page of long names is more than one message.)  The write may block while the Backend is slow, and st_man_cb() calls this inside the driver's row callback of
+     * manifest_page(): the statement of the page (SQLite3: its read of the WAL snapshot) stays open that long, as with the loader-threads 1 path, whose commit_zone()
+     * writes inside rec_cb().  The page is one short statement; nothing else waits on it. */
+    if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_man_flush(x);
     return 0;
 }
 
@@ -3705,7 +3712,8 @@ static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *canon, uint8_
         x->n_deleted++;
     }
     /* one message has at most ST_PAGE entries and about ST_MSG_BYTES: the entries of the zones that wait for the signer at a start (st_drain()) are as many as there are such
-     * zones, not a page of the log.  A message ended here is not the last one (only the last carries a cursor the Backend may keep) */
+     * zones, not a page of the log.  A message ended here is not the last one (only the last carries a cursor the Backend may keep).  The write may block while the Backend
+     * is slow, inside the driver's row callback of a run of ids (st_run_cb(), manifest_page()): that statement stays open meanwhile, as in st_man_add() */
     if (++x->st.msg_n >= ST_PAGE || x->enc.len > ST_MSG_BYTES) return st_ch_flush(x, x->st.ch_cursor, false);
     return 0;
 }
@@ -6144,7 +6152,7 @@ static void fetch_setup(ctx_t *x, const lcfg_t *lc, const db_driver_t *drv, cons
     x->bulk_threshold = lc->bulk_threshold;
     x->map_logged = false;
     x->n_zones = x->n_failed = x->n_unwritten = x->n_unchanged = x->n_read = 0;
-    x->npsent = 0;                                            /* (a profile goes out before every zone of this stream: commit_zone()) */
+    x->npsent = 0;                                            /* (unused on this stream: a profile goes out before every zone, send_profile_for()) */
     x->errtext[0] = '\0';
     memset(&x->opts, 0, sizeof(x->opts));
     x->opts.default_ttl = lc->default_ttl;

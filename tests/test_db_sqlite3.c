@@ -3666,7 +3666,9 @@ static void test_signer_waiting_set(void) {
         ut_realloc_fail = 1;                                           /* (the first realloc of the call: the list of signer zones, signer_ids_cb()) */
         CHECK(ids_are_signers(&x, ids, 2, yes, true) == -1 && !yes[0] && !yes[1]);
         CHECK(ids_are_signers(&x, ids, 2, yes, true) == 0 && yes[0] && yes[1]);
-        ut_realloc_fail = 2;                                           /* (signer_wait_set(): the state rows first, then the metadata) */
+        /* (signer_wait_set(): the realloc of the state rows first, idset_add_cb(), then the one of the metadata, signer_ids_cb(); each grows by 64 ids, so with the 3
+         * waiting zones here each list has exactly one realloc: 2 is the metadata's.  More zones, or another growth step, change the count.) */
+        ut_realloc_fail = 2;
         CHECK(signer_wait_set(&x, true, &w) == SIGW_OOM && w.n == 0 && w.v == NULL);
         ut_realloc_fail = 0;
         zinfo_t zs[2];
@@ -4687,6 +4689,25 @@ static void test_store_big_messages(void) {
               c.bad, c.complete, (unsigned long long)c.entries, c.mp, (unsigned long long)c.max_page);
     CHECK_MSG(c.ups == 2100 && c.holds == 2100 && c.ch >= 2 && c.last, "the held zones: %d CHANGES, %llu upserts, %llu held", c.ch, (unsigned long long)c.ups,
               (unsigned long long)c.holds);
+
+    /* 3) a message the encoder refuses (a body over KDB_MAX_BODY, which the bounds above no longer let happen) is said (st_enc_refused()) and ends the load as a
+     *    failed write: io_error, nothing written */
+    {
+        ctx_t x;
+        memset(&x, 0, sizeof(x));
+        kdb_enc_init(&x.enc);
+        x.batch_open = true;                                       /* (send_simple_header() has nothing to send; no stream: x.io is NULL) */
+        static uint8_t filler[65535];
+        CHECK(st_man_open(&x) == 0);
+        for (int i = 0; i < 17; i++) CHECK(kdb_enc_bytes(&x.enc, 4, filler, sizeof(filler)) == 0);       /* 17 * 65539 octets > 1 MiB */
+        CHECK(st_man_flush(&x) == -1 && x.io_error && !x.st.msg_open);
+        kdb_enc_reset(&x.enc);
+        x.io_error = false;
+        CHECK(st_ch_open(&x) == 0);
+        for (int i = 0; i < 17; i++) CHECK(kdb_enc_bytes(&x.enc, 6, filler, sizeof(filler)) == 0);
+        CHECK(st_ch_flush(&x, 7, false) == -1 && x.io_error && !x.st.msg_open && !x.st.sent_changes);
+        kdb_enc_free(&x.enc);
+    }
 }
 
 static void test_lookup(void) {
