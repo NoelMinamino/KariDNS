@@ -14,6 +14,9 @@
 #   R5  (store only) the zone changes while the server is down and the change log loses the rows after the Backend's cursor (a gap): the start lists every
 #       zone (a manifest pass).  The signed version (the image) keeps serving and the zone waits.  Before the fix the Backend dropped KDB_EF_HOLD of the
 #       MANIFEST entries (dns_db_recon.c rt_page()): the pass fetched and served the version the signer had not signed.
+#   R6  (store only) the same while the server runs: the zone changes and the rows of the change leave the change log in the same transaction, so the auto
+#       batch finds a gap and lists every zone.  The zone the signer works on keeps its signed version and waits.  Before the fix the loader held in a pass
+#       only the zones of a start (karidns_dbloader.c store_view()): the entry went out without KDB_EF_HOLD.
 #   R4  a signer that keeps a zone waiting is said: KARIDNS_SIGNER_STUCK_MS (a wrapper of the loader sets it) makes the hourly WARNING come after 2 s.
 #   C1  (c) `store none` + memory-limit: a big zone of the signer whose change waits stays in memory while a sweep over 200 other zones takes everything
 #       else out (dbstatus "held there", "held in memory now: 1 zone(s)", the WARNING that the holds keep the zones above memory-limit) and every zone of the
@@ -254,6 +257,19 @@ run_mode() {   # run_mode on|none
     signed sg.test 5
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.24 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
+
+    echo "== store $1: R6 the server runs; the zone changes and the change log loses those rows at once (a gap): the auto batch lists every zone"
+    NP=$(lcount "a manifest pass starts")
+    # (one transaction: the loader never sees the rows of the change, only the gap they leave)
+    sq "BEGIN; UPDATE records SET content = '192.0.2.25' WHERE name = 'www.sg.test' AND type = 'A'; UPDATE records SET content = replace(content, ' 5 3600', ' 6 3600') WHERE type = 'SOA' AND name = 'sg.test'; DELETE FROM karidns_changes WHERE seq < (SELECT max(seq) FROM karidns_changes); COMMIT"
+    wait_lcount "a manifest pass starts" $((NP + 1)) 15 && pass "the gap makes the running loader list every zone" || { fail "no manifest pass after the gap"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
+    # before the fix the loader held only the zones of the start (x->st.w) in a pass: the zone the signer was working on went out without KDB_EF_HOLD and was served unsigned
+    stays_ans www.sg.test 192.0.2.24 4 && pass "the pass keeps the signed version serving while the signer works on the zone" || fail "the pass served the version the signer has not signed (got '$(qa www.sg.test)')"
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits for the signer" || { fail "sg.test does not wait after the pass"; dbst | sed 's/^/         /'; }
+    signed sg.test 6
+    $KCTL reload sg.test > /dev/null 2>&1
+    wait_ans www.sg.test 192.0.2.25 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
+    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
     stop_server
 }
 

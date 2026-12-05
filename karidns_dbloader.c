@@ -545,7 +545,7 @@ typedef struct {
         uint8_t ident_len;
         char skip_names[3][192];
         unsigned nskip_names;
-        const struct idset *w;        /* 0.7 signer-wait (d): the first load after a start, the zones the signer's state says wait (signer_wait_set()): their entries carry KDB_EF_HOLD */
+        const struct idset *w;        /* 0.7 signer-wait (d): the first load after a start, or a pass of an auto batch: the zones the signer's state says wait (signer_wait_set()): their entries carry KDB_EF_HOLD */
     } st;
     uint64_t batch_id;
     uint8_t batch_kind;
@@ -1402,6 +1402,9 @@ static int signer_wait_set(ctx_t *x, bool own_snap, idset_t *w) {
                         "keeps serving the signed version it has (`karictl dbstatus` lists them)", x->io->vnames[x->vslot], w->n);
     return 0;
 }
+
+/* signer-wait: an auto batch (the change log, polling) holds back the zones of the signer; a reload request, `karictl reload` and a configuration without signer-wait do not */
+static bool sigw_auto(const ctx_t *x) { return x->batch_kind == KDB_BATCH_AUTO && x->io && x->io->cfg.signer_wait; }
 
 /* 0.7 signer-wait: a zone waits for the signer longer than SIGW_STUCK_MS (a stopped or failing signer; the version it signed last keeps serving, also across restarts): a WARNING per view at
  * most every SIGW_STUCK_MS.  KARIDNS_SIGNER_STUCK_MS (a test switch) sets the time. */
@@ -3168,7 +3171,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
                 free(wset.v);
                 return -1;
             }
-            if ((z->want && !base && x->batch_kind == KDB_BATCH_AUTO && x->io->cfg.signer_wait) || (inw && have)) {       /* a candidate: the metadata of all of them is read below, in one go */
+            if ((z->want && !base && sigw_auto(x)) || (inw && have)) {       /* a candidate: the metadata of all of them is read below, in one go */
                 if (nskip == cskip) {
                     size_t nc = cskip ? cskip * 2 : 64;
                     int64_t *ns = realloc(skip, nc * sizeof(*ns));
@@ -3783,7 +3786,7 @@ static int st_man_cb(void *ud, const db_manifest_row_t *r) {
         st_skip_note(x, r->name, "not a valid domain name");
         return 0;
     }
-    const bool held = idset_has(x->st.w, r->id);              /* (0.7 signer-wait (d): the first pass after a start holds the zones that wait for the signer) */
+    const bool held = idset_has(x->st.w, r->id);              /* (0.7 signer-wait: a pass of a start or of an auto batch holds the zones that wait for the signer, store_view()) */
     if ((held && sigw_add(x->io, &x->io->vst[x->vslot], r->id, r->name) != 0) ||
         st_man_add(x, r->id, canon, zone_sec_kind(r->type), r->has_state, r->stamp_gen, r->stamp_time, false, 0, held ? KDB_EF_HOLD : 0) != 0) {
         x->st.fail = true;
@@ -4002,7 +4005,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     (void)si;
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
-    const bool hold = x->batch_kind == KDB_BATCH_AUTO && io->cfg.signer_wait;
+    const bool hold = sigw_auto(x);
     db_change_pos_t pos;
     db_change_pos_init(&pos, *cursor);
     const uint64_t start = *cursor;
@@ -4172,6 +4175,19 @@ out:
     return status;
 }
 
+/* the zones that wait for the signer (signer_wait_set()) into *w, and x->st.w; 0, or an EXIT_* status */
+static int st_wait_set(ctx_t *x, idset_t *w) {
+    const int rc = signer_wait_set(x, true, w);
+    if (rc == SIGW_OOM) {
+        lg(LOG_ERR, "out of memory");
+        x->oom = true;
+        return EXIT_ERROR;
+    }
+    if (rc != 0) return db_err(x, rc, "reading the signer's state (karidns_signer_state)");
+    x->st.w = w->n ? w : NULL;
+    return EXIT_OK;
+}
+
 /* One view of a source that has karidns_zone_state: a drain from the cursor, or a pass and a drain.  ST_PLAIN: the source has none (the caller lists it).
  * 0, or an EXIT_* status.  The connection is the load's own, opened and closed here; no snapshot is held between pages. */
 static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
@@ -4196,19 +4212,10 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         goto out;
     }
     st_ident(src, x->st.ident, &x->st.ident_len);
+    bool wset_read = false;
     if (x->reconcile && !x->store_full) {                  /* 0.7 signer-wait (d): the first load after a start holds the zones that wait for the signer (a `reload -force` reads every zone as it is) */
-        rc = signer_wait_set(x, true, &wset);
-        if (rc == SIGW_OOM) {
-            lg(LOG_ERR, "out of memory");
-            x->oom = true;
-            status = EXIT_ERROR;
-            goto out;
-        }
-        if (rc != 0) {
-            status = db_err(x, rc, "reading the signer's state (karidns_signer_state)");
-            goto out;
-        }
-        x->st.w = wset.n ? &wset : NULL;
+        if ((status = st_wait_set(x, &wset)) != EXIT_OK) goto out;
+        wset_read = true;
     }
     if (!vs->st_init) {                                    /* the first load of this process: the cursor the Backend kept (CONFIG) */
         vs->st_init = true;
@@ -4242,6 +4249,13 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     }
     if (full) {
         lg(vs->seq_valid || vs->need_full ? LOG_NOTICE : LOG_INFO, "view '%s': listing every zone (%s)", vn, why);
+        /* a pass of an auto batch (a change-log gap, a replaced database, a source without a change log) does not know which zones changed: the zones the signer's state says wait are held,
+         * as at a start (signer_wait_set()); else a zone the signer is still working on went out without KDB_EF_HOLD and its unsigned version was read.  The drain after the pass says them
+         * again as CHANGES upserts (st_drain()), whose answers keep the list of the waiting zones right. */
+        if (!wset_read && !x->store_full && sigw_auto(x)) {
+            if ((status = st_wait_set(x, &wset)) != EXIT_OK) goto out;
+            wset_read = true;
+        }
         vs->seq_valid = false;                             /* a failed pass is made again, not followed from the old cursor */
         uint64_t c0 = 0;
         if (si.has_changes && (rc = x->drv->current_cursor(x->conn, &c0)) != 0) {

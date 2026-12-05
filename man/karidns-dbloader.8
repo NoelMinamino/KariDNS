@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-05" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -652,7 +652,21 @@ Backend says so with a \fBZONE_RESULT\fR that carries the \fBsource_id\fR (tag
 of that zone, a reload of everything, or when it is not the signer's any more. A
 loader that connects (a restart of the loader or of the server) releases every
 held record: the scan of the store asks for its body, so the version is read as
-it is, as the full comparison of a start does without the store.
+it is, as the full comparison of a start does without the store. A manifest pass
+of the first load after a start, or of an auto batch (a change-log gap, a
+replaced database file, a source without a change log), does not know which
+zones changed: its entries carry \fBhold\fR for the zones the signer's state
+(\fBkaridns_signer_state\fR) says still wait, the same rule as at a start, so a
+zone the signer is working on keeps its signed version. Limit: the Backend
+answers an upsert with \fBhold\fR that it did not hold (\fBZONE_RESULT\fR with
+the \fBsource_id\fR) only for \fBCHANGES\fR, not for a \fBMANIFEST\fR
+entry. With a change log the drain after the pass sends the waiting zones again
+as \fBCHANGES\fR upserts and their answers keep the list right; on a source
+without a change log the list (\fBdbstatus\fR, the WARNING of a signer that
+keeps a zone waiting) can name a zone the Backend had nothing signed of and read
+as it is (the Backend says that one in its own signer-wait WARNING and
+\fBstore.recon.signer.unsigned\fR) until the signer's reload or a reload of
+everything.
 .IP \(bu 2
 \fBSources without the version 3 tables.\fR A PowerDNS schema without
 \fBkaridns_zone_state\fR has no stamps: every detected change is a pass, built
