@@ -6286,6 +6286,7 @@ static uint64_t st_seg_bytes(const store_t *s) {
 }
 #ifdef KARIDNS_UNIT_TEST
 uint64_t store_test_seg_bytes(store_t *s) { return st_seg_bytes(s); }
+uint64_t store_test_mem_limit(store_t *s) { return atomic_load_explicit(&s->mem_limit, memory_order_relaxed); }
 #endif
 /* the segment bytes at which the next bulk checkpoint is due: twice the bytes of the last one, and at least opts.bulk_ckpt_bytes more */
 static uint64_t bulk_next_bytes(const store_t *s) {

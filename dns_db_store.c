@@ -520,6 +520,10 @@ void (*db_store_test_commit_hook)(int where, const char *zone);
 _Atomic bool db_store_test_validate_oom;   /* the check of an image at an attach has no memory (zone_image_validate() -2) */
 #endif
 store_t *db_store_handle(void) { return atomic_load_explicit(&G.st, memory_order_acquire); }
+void db_store_mem_limit_sync(void) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (st) store_set_mem_limit(st, dbreg_cache_limit());
+}
 uint64_t db_store_journal_wait(unsigned factor) { return store_journal_wait(atomic_load_explicit(&G.st, memory_order_acquire), factor); }
 bool db_store_journal_wait_slice(unsigned factor, store_jwait_t *w, unsigned slice_ms) { return store_journal_wait_slice(atomic_load_explicit(&G.st, memory_order_acquire), factor, w, slice_ms); }
 uint64_t db_store_index_wait(void) { return store_index_wait(atomic_load_explicit(&G.st, memory_order_acquire)); }
@@ -2150,7 +2154,7 @@ static void *ticker_thread(void *arg) {
     if (st) {
       pthread_mutex_unlock(&G.wlock);
       (void)store_tick(st);
-      store_set_mem_limit(st, dbreg_cache_limit());
+      db_store_mem_limit_sync();
       bulk_end_check(st);
       store_stats_t ss;
       store_stats(st, &ss);
@@ -4768,8 +4772,9 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     const char *ba = getenv("KARIDNS_TEST_BG_ATTACH_US");      /* (... and background attaches that take this long: their requests stay pending, plan A C8) */
     if (ba && *ba) g_test_bg_attach_us = (uint32_t)strtoul(ba, NULL, 10);
   }
-  o.mem_limit = dbreg_cache_limit();                        /* (0.7: the index delta of a first fill and the build of ix / sx stay within an eighth of memory-limit; the ticker follows a reload) */
 #endif
+  o.mem_limit = dbreg_cache_limit();                        /* (0.7: the index delta of a first fill and the build of ix / sx stay within an eighth of memory-limit.  At the first start the limit is not
+                                                             * resolved yet (0): db_ingest_start() gives it to the store at once, db_store_mem_limit_sync(); the cache thread follows a reload) */
   store_t *st = NULL;
   bool quarantined = false;
   int r = store_open(g_dir.dirfd, &o, &st);

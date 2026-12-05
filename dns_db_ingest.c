@@ -5535,6 +5535,7 @@ static void *cache_thread(void *arg) {
     snapshot_cfg(&c);
     uint64_t lim = c.enabled ? c.memory_limit : 0;
     dbreg_cache_apply_limit(lim);
+    db_store_mem_limit_sync();                             /* (a reload that changes memory-limit: the store follows at once) */
     atomic_store_explicit(&g_limit_default, c.enabled && c.limit_default, memory_order_relaxed);
     atomic_store_explicit(&g_limit_auto, c.enabled && c.lim.is_auto, memory_order_relaxed);
     atomic_store_explicit(&g_limit_pct, c.enabled ? c.lim.pct : 0, memory_order_relaxed);
@@ -6027,6 +6028,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   if (fetch_fd >= 0) fetch_adopt(g, fetch_fd);
   park_fetch_set_notify(g->kq);
   dbreg_cache_apply_limit(snap.memory_limit);              /* before the first batch: the startup load already keeps within it */
+  db_store_mem_limit_sync();                               /* (the store opened before the limit was known: it gets it now, not at the ticker's first round) */
   atomic_store_explicit(&g_limit_default, snap.limit_default, memory_order_relaxed);
   atomic_store_explicit(&g_limit_auto, snap.lim.is_auto, memory_order_relaxed);
   atomic_store_explicit(&g_limit_pct, snap.lim.pct, memory_order_relaxed);

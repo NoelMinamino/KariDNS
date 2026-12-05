@@ -334,7 +334,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   was complete, the next start did not mark the view's list of zones incomplete, so a query for a zone not listed yet was REFUSED until the pass ended,
   instead of being looked up in the database. The same for a view added by a reload.
 - **Zone store, Backend side: smaller fixes from the 0.7 review** (#TBD): `karictl store` read the attach table outside a read section (a freed table could be
-  read); the table of shed names used one eighth of its slots; a busy background or hot-list attach sent a retry wake-up to every worker; the ticker's one-second wait used the wall clock (a clock step back stalled
+  read); the store applied `memory-limit` only from the ticker's first round, a second after the start or a reload (until then the index delta and
+  builds were sized from `tables_private_max`); the table of shed names used one eighth of its slots; a busy background or hot-list attach sent a retry wake-up to every worker; the ticker's one-second wait used the wall clock (a clock step back stalled
   commits and checkpoints for that long).
 - **Database ingest: fetch stream fixes** (#TBD): the fetch stream's output buffer kept its sent head and could grow behind a reader that never drained it;
   its profile table lived as long as the stream, so more than 4096 distinct profiles (or 16 MiB of them) closed the stream again and again, and a zone could

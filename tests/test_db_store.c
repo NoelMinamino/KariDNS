@@ -758,6 +758,17 @@ static int run_mode(const char *mode) {
     for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
     park_register_worker(0, -1);
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
+    {   /* (0.7 review, db-store#3) the store applies memory-limit as soon as it is resolved (db_ingest_start()), not from the ticker's first round a second later, and follows a change at once
+         * (the cache thread, as after a reload; here a limit the test sets) */
+        const uint64_t lim0 = dbreg_cache_limit();
+        CHECK(lim0 != 0 && store_test_mem_limit(db_store_handle()) == lim0);
+        dbreg_cache_set_limit(lim0 / 2);
+        for (int i = 0; i < 60 && store_test_mem_limit(db_store_handle()) != lim0 / 2; i++) usleep(5000);
+        CHECK(store_test_mem_limit(db_store_handle()) == lim0 / 2);              /* (within 300 ms: the cache thread looks every 50 ms) */
+        dbreg_cache_set_limit(0);                                                  /* (the configured limit again) */
+        for (int i = 0; i < 400 && store_test_mem_limit(db_store_handle()) != lim0; i++) usleep(5000);
+        CHECK(dbreg_cache_limit() == lim0 && store_test_mem_limit(db_store_handle()) == lim0);
+    }
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
     ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
