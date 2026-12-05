@@ -128,6 +128,21 @@ else
     echo "  (not root: a parent of another user cannot be made; the mode cases above stand for it)"
 fi
 
+echo "-- the package's post-install gives /var/db/karidns-signer of the user back to root (0.7, so that pkg upgrade leaves a service that starts)"
+# the script of packaging/freebsd/MANIFEST.signer.in with chown / chmod recorded, the service user's name replaced by the owner of the test's directories
+awk '/post-install: <<EOD/ { on = 1; next } on && /^EOD/ { exit } on' "$ROOT/packaging/freebsd/MANIFEST.signer.in" | tr -d '\r' > "$T/postinst.body"
+{ printf 'chown() { echo "chown $*" >> "$RC_LOG"; }\nchmod() { echo "chmod $*" >> "$RC_LOG"; }\n'; sed "s/= karidns-signer ]/= $(id -un) ]/" "$T/postinst.body"; } > "$T/postinst.sh"
+grep -q 'karidns-signer' "$T/postinst.body" || bad "MANIFEST.signer.in has no post-install script for /var/db/karidns-signer"
+mkdir -p "$T/pr/var/db/karidns-signer/work"
+: > "$T/log"; PKG_ROOTDIR=$T/pr RC_LOG=$T/log sh "$T/postinst.sh" > "$T/out" 2>&1
+same "the directory of the user: root:wheel 0755, the work directory below left alone" "$(tr '\n' '|' < "$T/log")" "chown -h root:wheel $T/pr/var/db/karidns-signer|chmod 0755 $T/pr/var/db/karidns-signer|"
+rm -rf "$T/pr/var/db/karidns-signer" && mkdir -p "$T/pr/real" && ln -s "$T/pr/real" "$T/pr/var/db/karidns-signer"
+: > "$T/log"; PKG_ROOTDIR=$T/pr RC_LOG=$T/log sh "$T/postinst.sh" > "$T/out" 2>&1
+same "...a symbolic link in its place is not followed" "$(cat "$T/log")" ""
+rm -f "$T/pr/var/db/karidns-signer"
+: > "$T/log"; PKG_ROOTDIR=$T/pr RC_LOG=$T/log sh "$T/postinst.sh" > "$T/out" 2>&1
+same "...a fresh installation: nothing to do (the rc script makes it root's)" "$(cat "$T/log")" ""
+
 echo "-- reload and stop signal only a process of the service user (0.7: the pid files are the user's)"
 RUN=$T/var/run/karidns_signer
 mkdir -p "$RUN" "$T/var/run/karidns_webadmin"
@@ -139,9 +154,11 @@ for s in signer webadmin; do
     printf '%s\n' "$SLP" > "$R/child.pid"
     rc karidns_${s}_reload "$ME" && grep -qx "kill -HUP $SLP" "$T/log" && ok "$s: reload signals the user's process" || bad "$s reload" "$(cat "$T/out" "$T/log")"
     rc karidns_${s}_reload 4242 && bad "$s: a process of another user was signalled" || { [ -z "$(cat "$T/log")" ] && grep -q "names $SLP, which is not a process of svc: nothing is signalled" "$T/out" && ok "$s: ...not a process of another user (root's init, anybody's)" || bad "$s other user" "$(cat "$T/out" "$T/log")"; }
-    for p in -1 0 1x 0042; do
+    for p in -1 0 1x 0042 "$SLP
+$SLP" "$SLP $SLP"; do
         printf '%s\n' "$p" > "$R/child.pid"
-        rc karidns_${s}_reload "$ME" && bad "$s: pid file '$p' accepted" || { [ -z "$(cat "$T/log")" ] && ok "$s: pid file '$p': nothing is signalled (-1 would be every process)" || bad "$s pid '$p'" "$(cat "$T/log")"; }
+        pp=$(printf '%s' "$p" | tr '\n' '|')
+        rc karidns_${s}_reload "$ME" && bad "$s: pid file '$pp' accepted" || { [ -z "$(cat "$T/log")" ] && ok "$s: pid file '$pp': nothing is signalled (-1 would be every process; two lines are not joined)" || bad "$s pid '$pp'" "$(cat "$T/log")"; }
     done
     rm -f "$R/child.pid" && mkfifo "$R/child.pid"
     rc karidns_${s}_reload "$ME" && bad "$s: a FIFO accepted" || { grep -q 'is not running' "$T/out" && ok "$s: a FIFO as the pid file does not hold the reload" || bad "$s FIFO" "$(cat "$T/out")"; }

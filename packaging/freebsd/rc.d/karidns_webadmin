@@ -184,8 +184,8 @@ karidns_webadmin_users_pid()
 karidns_webadmin_reload()
 {
     _pid=""
-    # (a regular file only: a FIFO would hold the reload)
-    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(head -c 32 "${childpidfile}" 2>/dev/null | tr -d ' \n')
+    # (a regular file only: a FIFO would hold the reload; one line of digits: anything else, several lines too, is refused below)
+    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(head -c 32 "${childpidfile}" 2>/dev/null)
     case "${_pid}" in
         '') echo "${name} is not running."; return 1 ;;
         0*|*[!0-9]*) warn "${childpidfile} holds no process id: nothing is signalled"; return 1 ;;
