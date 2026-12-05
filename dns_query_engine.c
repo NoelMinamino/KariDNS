@@ -4012,8 +4012,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   /* RFC 7873 §5.2.3 / §5.2.4: every answer from here on carries a server cookie this server made, never the one the request brought: a query,
    * NOTIFY, UPDATE, a zone not in memory, and the error answers (NOTAUTH of a TSIG error, FORMERR, NOTIMP, NOTAUTH of a NOTIFY), as BIND 9.20
    * (lib/ns/client.c: process_opt() handles the COOKIE before the request is looked at, so ns_client_error() answers carry the server cookie;
-   * the TSIG is checked after it).  Two exceptions, as BIND: BADVERS carries no COOKIE (process_opt() answers it before the options are
-   * read), and the FORMERR of a TSIG that cannot be parsed has no OPT at all (BIND fails while it parses the message).  Checked once; a malformed
+   * the TSIG is checked after it, in the view match).  BADVERS too: for an EDNS version it does not know, process_opt() still reads the NSID and
+   * COOKIE options ("When returning BADVERSION, only process DNS_OPT_NSID or DNS_OPT_COOKIE options") and calls ns_client_addopt(), which adds
+   * the server cookie, before ns_client_error(DNS_R_BADVERS).  The one exception: the FORMERR of a TSIG RR that does not parse has no OPT at all
+   * (dns_message_parse() fails with DNS_R_BADTSIG, mapped to FORMERR, before process_opt() runs).  Checked once; a malformed
    * COOKIE (has_malformed_cookie) is no cookie and is a FORMERR below.  (QDCOUNT 0 is the cookie-only query below, which makes its own.) */
   const bool req_has_cookie = edns.has_cookie;
   cookie_check_t cookie_ck = QE_COOKIE_CLIENT_ONLY;
@@ -4030,9 +4032,11 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       rc = 9;       // NOTAUTH
       add_ede(&edns, send_ede, 18, "Invalid TSIG");
     }
-    /* a TSIG that cannot be parsed: FORMERR without OPT, as BIND 9.20 (dns_message_parse() fails on it, and ns_client_error() answers before
-     * process_opt() has read the OPT: no OPT, no COOKIE, no EDE) */
-    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, rc == 1 ? NULL : &edns, is_tcp, cfg);
+    /* a TSIG RR that does not parse: FORMERR without OPT, as BIND 9.20 (dns_message_parse() fails on it, and ns_client_error() answers before
+     * process_opt() has read the OPT: no OPT, no COOKIE, no EDE).  A FORMERR found while the MAC is verified (its size outside RFC 8945
+     * §5.2.2.1; BIND dns_tsig_verify(): "signature length too big" / "below minimum" -> DNS_R_FORMERR) comes after process_opt() in BIND, so it
+     * keeps the OPT and the server cookie. */
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, tsig->parse_failed ? NULL : &edns, is_tcp, cfg);
   }
   
   if (!cfg_for_ede || !cfg_for_ede->rfc10029_mqtype_enable) {
@@ -4051,8 +4055,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     // RFC 6891 §6.1.3: BADVERS。オプションの意味はバージョンごとに決まるので、オプションの不正より先に返す。
     // AXFR/IXFR の受付 (dns_server_core.c) も同じ順序 (TSIG の検証の後、他の検査の前) で同じ関数を使う (X-28)。
     // 質問は BIND と同じく dns_error_qd_echo() の数 (QUERY / NOTIFY / UPDATE の正しい質問セクションだけ。不正なものは上で FORMERR)。
-    edns.has_cookie = false;   /* BIND 9.20 process_opt(): BADVERS before the COOKIE is read, so no COOKIE (see above) */
-    return dns_build_badvers_response(req, req_len, res, max_res_len, qs.echo, &edns, is_tcp, cfg);
+    /* (the server cookie made above goes with it: BIND 9.20 process_opt() reads the COOKIE also for BADVERS, see above) */
+    return dns_build_badvers_response_qs(&qs, req, req_len, res, max_res_len, qs.echo, &edns, is_tcp, cfg);
   }
 
   /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1) は FORMERR。
@@ -4134,9 +4138,24 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (opcode == 4) {
       /* NOTIFY: the zone is a primary (a zone that is a secondary is never taken out of memory), so as for a primary zone in memory (below, BIND
        * 9.20): NOERROR with AA and nothing else; a name below the apex is no zone of this server: NOTAUTH, AA=0.  Nothing is read for it and
-       * nothing is counted: only a query (below) waits for a zone. */
-      if (!view || !domain_names_match_ci(zref_name(not_ready_zone), current_qname))
-        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, view ? 9 : 5, 0, qdcount, &edns, is_tcp, cfg);
+       * nothing is counted: only a query (below) waits for a zone.  The same checks and log line as the zone in memory (below). */
+      if (edns.has_mqtype_query)        /* RFC 10029 §3.3: MQTYPE-Query in a request other than QUERY is a FORMERR (RFC 6891 §7: with OPT) */
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
+      const bool nr_apex = view && domain_names_match_ci(zref_name(not_ready_zone), current_qname);
+      if (logev_wanted(LOGC_NOTIFY, 1)) {
+        char zn[300];
+        logev_name_text(current_qname, zn, sizeof(zn));
+        logev_post(LOGC_NOTIFY, 1, client_ip, qe_client_port(), "received NOTIFY for zone '%s' (view '%s')%s%s: %s (%s)", zn, view && view->name ? view->name : "",
+                   tsig && tsig->status == TSIG_REQ_VALID ? ", signed with key " : ", unsigned",
+                   tsig && tsig->status == TSIG_REQ_VALID && tsig->key && tsig->key->name ? tsig->key->name : "", nr_apex ? "answered" : "refused",
+                   !view ? "no view for the client" : nr_apex ? "the zone is a primary (out of memory): nothing to do (NOERROR, as BIND)"
+                                                           : "the name is not the apex of a zone of the client's view (NOTAUTH)");
+      }
+      if (!view) {
+        add_ede(&edns, send_ede, 18, "Query refused due to access control");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, qdcount, &edns, is_tcp, cfg);
+      }
+      if (!nr_apex) return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 9, 0, qdcount, &edns, is_tcp, cfg);
       const int nlen = dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 0, 0, qdcount, &edns, is_tcp, cfg);
       if (nlen >= DNS_HEADER_SIZE) res[2] |= 0x04;
       return nlen;
@@ -4275,7 +4294,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       // RFC 6891 §7: オプションに起因する FORMERR には OPT を付ける。
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
-    if (!edns.has_cookie) {
+    if (!req_has_cookie) {   /* (the request's: qe_cookie_check() above clears has_cookie when it can make no server cookie) */
       qe_why("a query without a question and without a COOKIE option (RFC 9619, RFC 7873 5.4)");
       add_ede(&edns, send_ede, 0, NULL);
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 0, &edns, is_tcp, cfg); // FORMERR
@@ -4286,12 +4305,16 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     res[8] = 0; res[9] = 0; // NSCOUNT=0
     uint16_t offset0 = DNS_HEADER_SIZE;
     uint16_t arcount0 = 0;
-    // Refresh server cookie for cookie-only probes (RFC 7873 §5.4)
-    if (!generate_server_cookie(cfg, client_ip, edns.client_cookie, edns.server_cookie, (uint32_t)time(NULL))) {
-      edns.server_cookie_len = 0;
-      edns.has_cookie = false;
-    } else {
-      edns.server_cookie_len = 16;
+    /* RFC 7873 §5.4: a cookie-only query gets a fresh server cookie.  qe_cookie_check() above made one already, unless the request's was valid
+     * and young (it keeps that one): only then is one made here.  When none can be made (the client address does not parse) the answer is
+     * NOERROR without a COOKIE, as before. */
+    if (edns.has_cookie && cookie_ck == QE_COOKIE_VALID) {
+      if (!generate_server_cookie(cfg, client_ip, edns.client_cookie, edns.server_cookie, (uint32_t)time(NULL))) {
+        edns.server_cookie_len = 0;
+        edns.has_cookie = false;
+      } else {
+        edns.server_cookie_len = SERVER_COOKIE_LEN;
+      }
     }
     assemble_edns_opt(res, max_res_len, &offset0, &arcount0, &edns, 0, is_tcp, cfg);
     res[10] = arcount0 >> 8;

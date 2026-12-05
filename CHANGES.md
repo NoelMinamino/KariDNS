@@ -350,8 +350,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Every answer after the request's OPT is read carries a server cookie of this server** (#TBD): NOTIFY, UPDATE, the answers for a zone not in
   memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
   zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server
-  cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie the server makes, as the answers to queries had. BADVERS carries no
-  COOKIE, and the FORMERR for a TSIG that cannot be parsed no OPT at all (it had one), as BIND 9.20's.
+  cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie the server makes, as the answers to queries had. BADVERS carries one
+  too (BIND 9.20 reads the COOKIE also for an EDNS version it does not know). The FORMERR for a TSIG record that does not parse (not the last
+  record, several, RDATA cut short) has no OPT at all (it had one), as BIND 9.20's, whose parse of the message fails there; a MAC size outside
+  RFC 8945 section 5.2.2.1 is still a FORMERR with the OPT and a server cookie, as BIND's.
 - **Extended AXFR (version 3) sends the definition of every configuration tag the zone uses** (#TBD): a tag first used after 256 RRs of other
   tags lost its `location-tags` / `ecs-tags` definition in the transfer, so a KariDNS secondary never matched the RRs of that tag.
 - **A standard IXFR whose differences hold a tagged RR is answered with the whole zone** (#TBD): a standard (not Extended) IXFR leaves out the RRs

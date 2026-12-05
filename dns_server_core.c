@@ -5607,20 +5607,20 @@ process_tcp_client: ;
               int built;
               const bool send_ede = cfg ? cfg->send_extended_errors : false;
               /* 0.7, RFC 7873 §5.2.3, as the query path (dns_query_engine.c) and BIND 9.20: the answer carries a server cookie made now, not the
-               * request's COOKIE; BADVERS carries none (BIND answers it before it reads the options), nor does the FORMERR of a TSIG that cannot be
-               * parsed (no OPT at all: BIND fails while it parses the message) */
+               * request's COOKIE, BADVERS included (process_opt() reads the COOKIE also then); a bad question section has no OPT, and the FORMERR
+               * of a TSIG RR that does not parse none either (BIND fails while it parses the message: DNS_R_BADTSIG, before process_opt()) */
               edns_info_t *err_edns = &edns;
-              if (badvers || q_bad) edns.has_cookie = false;
+              if (q_bad) edns.has_cookie = false;
               else edns_set_answer_cookie(cfg, ctx_tcp->client_ip, &edns);
               if (badvers) {
                 /* the questions as BIND echoes them (dns_error_qd_echo(): none for an opcode other than QUERY, NOTIFY and UPDATE) */
-                built = dns_build_badvers_response(msg, msg_len, res_buf, sizeof(res_buf), xqs.echo, &edns, true, cfg);
+                built = dns_build_badvers_response_qs(&xqs, msg, msg_len, res_buf, sizeof(res_buf), xqs.echo, &edns, true, cfg);
               } else {
                 if (q_bad) {
                   rcode = 1;       /* no OPT: dns_build_error_response() leaves it out of a FORMERR for a bad question section */
                 } else if (tsig.status == TSIG_REQ_FORMERR) {
-                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT, as BIND: see above) */
-                  err_edns = NULL;
+                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT for an RR that does not parse, as BIND: see above) */
+                  if (tsig.parse_failed) err_edns = NULL;
                 } else if (tsig.status == TSIG_REQ_ERROR) {
                   rcode = 9;       /* RFC 8945 §5.2.1-§5.2.4: TSIG のエラーは NOTAUTH */
                   add_ede(&edns, send_ede, 18, "Invalid TSIG");

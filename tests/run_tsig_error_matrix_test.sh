@@ -174,7 +174,11 @@ xfr_probe() {
         my $q = pack("n6", 0x4321, 0, 1, 0, 0, $badtsig ? 2 : 1);
         $q .= join("", map { chr(length $_) . $_ } split /\./, $zone) . "\0" . pack("nn", 252, 1);
         $q .= "\0" . pack("nnNn", 41, 4096, 0, 12) . pack("nn", 10, 8) . "\x01\x02\x03\x04\x05\x06\x07\x08";   # OPT: a client cookie alone
-        $q .= "\x02k1\0" . pack("nnNn", 250, 255, 0, 3) . "abc" if $badtsig;                                  # a TSIG whose RDATA is cut short
+        $q .= "\x02k1\0" . pack("nnNn", 250, 255, 0, 3) . "abc" if $badtsig == 1;                             # a TSIG whose RDATA is cut short
+        if ($badtsig == 2) {                                                                                  # a TSIG of key k1 with a 4-octet MAC
+            my $rd = "\x0bhmac-sha256\0" . pack("nNn", 0, time(), 300) . pack("n", 4) . "\x01\x02\x03\x04" . pack("nnn", 0x4321, 0, 0);
+            $q .= "\x02k1\0" . pack("nnNn", 250, 255, 0, length $rd) . $rd;
+        }
         my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $port, Proto => "tcp", Timeout => 3) or die "connect: $!";
         print $s pack("n", length $q) . $q;
         my $l; read($s, $l, 2) == 2 or die "no answer";
@@ -195,7 +199,11 @@ got=$(xfr_probe nozone.test 0)
 [ "$got" = "rcode=5 ar=1 cookie=24" ] || fail "AXFR of no zone with a client cookie: '$got' (expected REFUSED with a server cookie)"
 got=$(xfr_probe ax.test 1)
 [ "$got" = "rcode=1 ar=0 cookie=none" ] || fail "AXFR with a TSIG that cannot be parsed: '$got' (expected FORMERR without OPT, as BIND 9.20)"
-echo "[OK] transfer errors over TCP: a server cookie of this server; an unparsable TSIG: FORMERR without OPT"
+# a TSIG that parses but whose MAC size is below RFC 8945 5.2.2.1's minimum: a FORMERR found while verifying, which BIND answers after it read the
+# OPT (dns_tsig_verify(): "signature length below minimum"): with OPT and a server cookie
+got=$(xfr_probe ax.test 2)
+[ "$got" = "rcode=1 ar=1 cookie=24" ] || fail "AXFR with a 4-octet TSIG MAC: '$got' (expected FORMERR with OPT and a server cookie, as BIND 9.20)"
+echo "[OK] transfer errors over TCP: a server cookie of this server; a TSIG RR that does not parse: FORMERR without OPT; a short MAC: FORMERR with OPT"
 
 # ---- NOTIFY (sec.test: masters 127.0.0.1, tsig-key k1)
 q sec.test SOA +opcode=NOTIFY -y "hmac-sha256:k1:$S1"

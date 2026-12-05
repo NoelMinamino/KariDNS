@@ -2125,8 +2125,10 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
     if (ccfg) release_config_snapshot(ccfg);
     rcu_aux_read_unlock();
   }
-  int built = dns_build_error_response(req, req_len, res_buf, sizeof(res_buf), rcode, 0, dns_error_qd_echo(req, req_len),
-                                       edns_ok ? &req_edns_r : NULL, true, NULL);
+  dns_qsection_t qs;                          /* (the question section walked once) */
+  dns_question_section_check(req, req_len, &qs);
+  int built = dns_build_error_response_qs(&qs, req, req_len, res_buf, sizeof(res_buf), rcode, 0, qs.echo,
+                                          edns_ok ? &req_edns_r : NULL, true, NULL);
   if (built <= 0) return;
   if (aa) res_buf[2] |= 0x04;
   size_t copy_len = (size_t)built;

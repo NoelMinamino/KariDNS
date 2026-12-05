@@ -2566,9 +2566,17 @@ lw(35) lw(36).
 \&Request	\&Response
 _
 T{
-Several TSIG records, a TSIG that is not the last record, or a MAC size outside
-RFC 8945 \[u00A7]5.2.2.1
-T}	\&FORMERR, no TSIG
+Several TSIG records, a TSIG that is not the last record, or a TSIG RDATA cut
+short
+T}	T{
+FORMERR, no TSIG, and no OPT (0.7, as BIND 9.20: the message does not parse)
+T}
+T{
+A MAC size outside RFC 8945 \[u00A7]5.2.2.1
+T}	T{
+FORMERR, no TSIG; the OPT (with a server cookie) as for any other error (BIND
+9.20 finds it after it has read the OPT)
+T}
 \&Unknown key name or algorithm	T{
 NOTAUTH, TSIG error BADKEY, unsigned (MAC size 0) with the request's key name
 T}
@@ -6771,25 +6779,26 @@ answered from the zone; \fBmarked=\fR of the \fBtransfers of zones out of
 memory\fR line counts both). A request that finds no free slot of the transfer
 threads is not remembered as made: the next query makes it again.
 .IP \(bu 2
-\fBNot yet.\fR A NOTIFY \fIfor\fR a zone that is out of memory (a primary zone
-accepts none) is REFUSED , an UPDATE for it is checked (SOA question, apex,
-\fBallow\-update\fR from the settings kept in the element); one that may be made
-waits for the zone like a query (UDP and TCP; the zone is read, the UPDATE is
-applied to it when it is there, and it does not count for the zone's frequency),
-and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE is not an ordinary
-query: \fBnot\-ready\-answer\fR does not change it); with a full park table, a
-full wait queue or when the time is up it is dropped and counted like a query. A
-zone changed by a dynamic UPDATE is \fBpinned\fR: it is never taken out of
-memory until the next load from the database replaces it (the change would be
-lost, since UPDATEs are kept in memory only); \fBkarictl dbstatus\fR shows how
-many zones are pinned that way (\fBupdated: N zone(s)\fR) and \fBkarictl
-dbstatus <zone>\fR marks the zone. These come with the next steps of D1 (design
-7). The settings of a zone out of memory are the ones it had when it was taken
-out (an edit of its metadata reaches it when the zone is read or sent again),
-and \fBallow\-query\fR is checked from them. A zone of the database that another
-view shares by \fBin\-view\fR is looked up in the directory of its own view (see
-"Zones shared between views"), so the cache manager may take it out of memory
-like any other.
+\fBNot yet.\fR A NOTIFY \fIfor\fR a zone that is out of memory (a primary zone)
+is answered NOERROR with AA and changes nothing, as for a primary zone in memory
+(BIND 9.20; a name below its apex is NOTAUTH), an UPDATE for it is checked (SOA
+question, apex, \fBallow\-update\fR from the settings kept in the element); one
+that may be made waits for the zone like a query (UDP and TCP; the zone is read,
+the UPDATE is applied to it when it is there, and it does not count for the
+zone's frequency), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
+is not an ordinary query: \fBnot\-ready\-answer\fR does not change it); with a
+full park table, a full wait queue or when the time is up it is dropped and
+counted like a query. A zone changed by a dynamic UPDATE is \fBpinned\fR: it is
+never taken out of memory until the next load from the database replaces it (the
+change would be lost, since UPDATEs are kept in memory only); \fBkarictl
+dbstatus\fR shows how many zones are pinned that way (\fBupdated: N zone(s)\fR)
+and \fBkarictl dbstatus <zone>\fR marks the zone. These come with the next steps
+of D1 (design 7). The settings of a zone out of memory are the ones it had when
+it was taken out (an edit of its metadata reaches it when the zone is read or
+sent again), and \fBallow\-query\fR is checked from them. A zone of the database
+that another view shares by \fBin\-view\fR is looked up in the directory of its
+own view (see "Zones shared between views"), so the cache manager may take it
+out of memory like any other.
 .SS Settings of database zones (milestone B7a)
 A zone in \fBkaridns.conf\fR takes its per-zone options from its \fBzone { }\fR
 statement; a database zone takes them from its PowerDNS \fBdomainmetadata\fR

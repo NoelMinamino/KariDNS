@@ -445,7 +445,7 @@ static void test_protocol_anomalies(void) {
 
     /* 0.7, RFC 7873 5.2.3 as BIND 9.20 (process_opt() reads the COOKIE before the request is looked at): the error answers carry a server cookie
      * this server made (the request's was echoed): FORMERR for QDCOUNT 2, NOTIMP for an opcode, a NOTIFY that is not of the SOA, NXNAME; BADVERS
-     * carries no COOKIE (BIND answers it before the options are read) */
+     * too (BIND process_opt() reads the NSID and COOKIE options also for a version it does not know, and ns_client_addopt() adds the server cookie) */
     {
         uint8_t ck_forged[28] = { 0, 10, 0, 24, 1, 2, 3, 4, 5, 6, 7, 8 };
         for (int i = 12; i < 28; i++) ck_forged[i] = 0xA5;
@@ -460,7 +460,7 @@ static void test_protocol_anomalies(void) {
             size_t cl = 0;
             const uint8_t *c = gr_find_cookie(&r, &cl, NULL);
             if (ec[i].rcode < 0) {
-                CHECK(&r, (r.rcode & 0x0F) == 0 && r.counts[2] == 1 && c == NULL);
+                CHECK(&r, (r.rcode & 0x0F) == 0 && r.counts[2] == 1 && c && cl == 24 && memcmp(c, ck_forged + 4, 8) == 0 && memcmp(c + 8, ck_forged + 12, 16) != 0);
             } else {
                 CHECK(&r, r.rcode == ec[i].rcode && c && cl == 24 && memcmp(c, ck_forged + 4, 8) == 0 && memcmp(c + 8, ck_forged + 12, 16) != 0);
             }
@@ -620,6 +620,28 @@ static void test_notify_authorization(void) {
     CHECK(&r, r.rcode == 9 && !atomic_load(&g_gr.entry.refresh_now));
     CHECK(&r, tsig_parse_rr(g_gr.res, r.len, &trr) == 1 && strcasecmp(trr.key_name, "k1.") == 0 &&
               trr.error == 16 && trr.mac_size == 0);
+
+    /* 0.7: a TSIG that parses but whose MAC size is outside RFC 8945 5.2.2.1 (here 4 octets, below max(10, 32/2)) is a FORMERR found while the MAC
+     * is verified: BIND 9.20 answers it after process_opt() (dns_tsig_verify(): "signature length below minimum" -> DNS_R_FORMERR), so with the OPT and
+     * a server cookie of this server, unlike a TSIG RR that does not parse (no OPT) */
+    {
+        uint8_t ckq[12] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+        put_hdr(&q, 0x4592, 0x2400, 1, 0, 0, 2); put_question(&q, "example.", 6, 1); put_opt(&q, 0, 0, 0, ckq, sizeof(ckq));
+        put_name(&q, "k1."); put16(&q, 250); put16(&q, 255); put32(&q, 0);
+        size_t rdl_at = q.n;
+        put16(&q, 0);
+        put_name(&q, "hmac-sha256.");
+        const uint64_t now = (uint64_t)time(NULL);
+        put16(&q, (uint16_t)(now >> 32)); put32(&q, (uint32_t)now); put16(&q, 300);
+        put16(&q, 4); put32(&q, 0x01020304);                         /* MAC size 4 */
+        put16(&q, 0x4592); put16(&q, 0); put16(&q, 0);              /* original ID, error, other length */
+        const size_t rdl = q.n - rdl_at - 2;
+        q.b[rdl_at] = (uint8_t)(rdl >> 8); q.b[rdl_at + 1] = (uint8_t)rdl;
+        ask(&q, "example.", 6, MASTER, false, &r);
+        size_t cl = 0;
+        const uint8_t *c = gr_find_cookie(&r, &cl, NULL);
+        CHECK(&r, r.rcode == 1 && gr_count(&r, 3, 41) == 1 && c && cl == 24 && memcmp(c, ckq + 4, 8) == 0 && !atomic_load(&g_gr.entry.refresh_now));
+    }
 
     /* MQTYPE-Query is meaningless in a NOTIFY */
     {

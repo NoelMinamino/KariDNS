@@ -682,6 +682,9 @@ static inline bool edns_version_unsupported(const edns_info_t *edns) {
 // その要求への BADVERS 応答 (OPT VERSION 0、質問を qd_keep 個写す)。クエリ経路と AXFR/IXFR の受付で共有する。
 int dns_build_badvers_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                                uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
+/* the same with the walk of the question section already made (qs; NULL: walked here) */
+int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
+                                  uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
 
 // UPDATE (RFC 2136) の処理結果。changed が false なら standby は active と同じ内容。
 typedef struct {
