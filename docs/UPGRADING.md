@@ -181,7 +181,11 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     (`db/karidns_writer_role.pgsql.sql`, `db/karidns_signer_role.pgsql.sql`, `db/karidns_check_role.pgsql.sql`):
     they add the table `karidns_auth.preferences`, the function `karidns_auth.group_tokens()`, an ordered
     `karidns_changes` write, and on PostgreSQL 17+ the `MAINTAIN` privilege on `records` for the writer, signer and
-    API roles (not the check role) so that `karidns-zone` can run `ANALYZE` after a large import;
+    API roles (not the check role) so that `karidns-zone` can run `ANALYZE` after a large import; applying the file
+    again also remakes the never-commit triggers of the check role, so that on PostgreSQL 16 and later an owner that
+    created the roles with `CREATEROLE` is no longer taken for the check role, the signer or the API
+    ([karidns-dbloader.md](karidns-dbloader.md), "Roles (PostgreSQL)"). No KariDNS role needs temporary tables:
+    `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
   - SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql` and `db/karidns_auth.sqlite3.sql` (the
     auth file gets the table `preferences` and its audit triggers).
 - Until the SQL is applied `karidns-webadmin --check` and the service refuse to start with `missing tables:

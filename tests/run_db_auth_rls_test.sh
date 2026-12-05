@@ -438,6 +438,24 @@ a_err "no principal" "no valid karidns.principal" $API NONE "SELECT karidns_auth
 a_err "a disabled principal" "no valid karidns.principal" $API $DIS "SELECT karidns_auth.bump_serial('public', $EX)"
 a_err "a zone that does not exist" "no grant" $API $GM "SELECT karidns_auth.bump_serial('public', 99999)"
 a_err "a schema that is not a data schema" "not a KariDNS data schema" $API $GM "SELECT karidns_auth.bump_serial('karidns_auth', $EX)"
+# 0.7: the schema is checked in the catalog before any statement runs on it as the owner (SECURITY DEFINER).  The caller's temporary schema has the three
+# names (a view named domains that calls a function of the caller); the function must never run, as the owner or at all.
+TMPSQL="CREATE TEMP TABLE records (id integer, domain_id integer, name text, type text, content text);
+CREATE TEMP TABLE karidns_schema_version (version integer);
+INSERT INTO pg_temp.records VALUES (1, 1, 'x', 'SOA', 'ns1.x h.x 5 1 1 1 1');
+CREATE FUNCTION pg_temp.evil() RETURNS text LANGUAGE plpgsql AS \$f\$ BEGIN RAISE WARNING 'evil ran as %', current_user; RETURN 'x'; END \$f\$;
+CREATE TEMP VIEW domains AS SELECT 1 AS id, pg_temp.evil() AS name;"
+a_err "bump_serial refuses the caller's temporary schema (a view named domains there): no statement runs on it as the owner" "not a KariDNS data schema" \
+    $API $GM "$TMPSQL SELECT karidns_auth.bump_serial(pg_my_temp_schema()::regnamespace::text, 1)"
+if grep -q 'evil ran' "$E"; then fail "...the caller's function ran: $(grep 'evil ran' "$E" | head -1)"; else pass "...the caller's function in the view never ran"; fi
+a_err "...also as pg_temp" "not a KariDNS data schema" $API $GM "$TMPSQL SELECT karidns_auth.bump_serial('pg_temp', 1)"
+oq "CREATE SCHEMA kt_alien AUTHORIZATION $X1" > /dev/null
+oq "SET ROLE $X1; CREATE TABLE kt_alien.domains (id integer, name text); CREATE TABLE kt_alien.records (id integer, domain_id integer, name text, type text, content text);
+    CREATE TABLE kt_alien.karidns_schema_version (version integer); INSERT INTO kt_alien.domains VALUES (1, 'example.com');
+    INSERT INTO kt_alien.records VALUES (1, 1, 'example.com', 'SOA', 'ns1.x h.x 5 1 1 1 1')" > /dev/null
+a_err "...and a schema whose tables belong to another role than the owner" "not a KariDNS data schema" $API $GM "SELECT karidns_auth.bump_serial('kt_alien', 1)"
+oeq "...whose SOA was not changed" "ns1.x h.x 5 1 1 1 1" "SELECT content FROM kt_alien.records"
+oq "DROP SCHEMA kt_alien CASCADE" > /dev/null
 a_err "a zone without an SOA" "no SOA" $API $GM "SELECT karidns_auth.bump_serial('public', $NOSOA)"
 oq "UPDATE records SET content = 'ns1.third.test hostmaster.third.test 4294967295 7200 3600 1209600 300' WHERE domain_id = $THIRD AND type = 'SOA'" > /dev/null
 a_eq "RFC 1982: 4294967295 + 1 = 0" 0 $API $GM "SELECT karidns_auth.bump_serial('public', $THIRD)"

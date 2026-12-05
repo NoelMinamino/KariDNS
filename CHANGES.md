@@ -216,6 +216,15 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **`karidns_auth.bump_serial()` checks the schema it is given in the catalog** (#TBD): it runs as the owner and accepted any schema with tables (or
+  views) named `domains`, `records` and `karidns_schema_version`, the caller's temporary schema too, where a view can call a function of the caller
+  that then ran with the owner's rights; any principal of the API role could do it. The three must now be permanent tables of the owner outside
+  the system and temporary schemas, and the principal must hold a grant in the schema before anything there is read. `REVOKE TEMPORARY ON
+  DATABASE ... FROM PUBLIC` is recommended (docs/karidns-dbloader.md).
+- **The audit's summary mode cannot be talked out of its row** (#TBD): a session could set the transaction-local counter of a summary row
+  (`karidns.as_<md5>`, a custom setting) before its first statement, and the transaction then left no audit row at all. The counter names its row
+  now and is believed only when that row is a summary row of the transaction.
+
 - **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
   `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
   `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.
@@ -329,6 +338,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Windows builds on MSYS2 UCRT64** (CI and the release workflow): `dag.exe` and `dnsqps.exe` are built with the `mingw-w64-ucrt-x86_64-*` packages, as the MINGW64 environment of MSYS2 is deprecated (#377).
 
 ### Bug fixes
+
+- **PostgreSQL 16 and later: the documented install by an owner with `CREATEROLE`** (#TBD): the owner becomes an ADMIN-only member of the roles the
+  role scripts create, and that membership made it the check role (every write of its own refused at `COMMIT`: "the check role never commits"),
+  the signer (its SOA inserts refused) and the API (its grants refused, no summary mode). On 16 and later a membership counts only when it inherits
+  the role or allows `SET ROLE`; apply `db/karidns_ext.pgsql.sql` again (it remakes the never-commit triggers).
 
 - **dag** (#410): `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
   woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the

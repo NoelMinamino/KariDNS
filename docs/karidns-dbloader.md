@@ -324,6 +324,14 @@ The role scripts take `-v role=` and `-v schema=`, so a site can name its roles.
 
 Nobody gets `BYPASSRLS` or superuser.
 
+**An owner that is not a superuser (PostgreSQL 16 and later).** The documented install runs the role scripts as the owner with `CREATEROLE`, and the scripts create the roles they name and `karidns_rls_trusted` and `karidns_never_commit`. PostgreSQL 16 and later make the creator of a role (when it is not a superuser) a member of it with `ADMIN OPTION` only (`INHERIT FALSE`, `SET FALSE`): the owner may grant the role, but neither uses its privileges nor may `SET ROLE` to it. The checks of `db/karidns_ext.pgsql.sql` that ask whether a session is the API, the signer or the check role (`is_api_caller()`, `is_signer_caller()`, the audit's summary mode, the never-commit triggers) count a membership on PostgreSQL 16 and later only when it inherits the role or allows `SET ROLE` to it, so such an owner is the operator (0.7; before, the owner's own writes were refused at `COMMIT` with "the check role never commits", its SOA inserts as the signer's and its grants as the API's). Before 16 every membership counts, and there is no such membership. A membership that you give with `GRANT ... WITH INHERIT FALSE, SET FALSE` does not make a role the API, the signer or the check role either: give these roles with the default options. Applying `db/karidns_ext.pgsql.sql` again makes the never-commit triggers of every schema with the condition of the server.
+
+**`TEMPORARY` on the database.** No KariDNS role needs temporary tables. `karidns_auth.bump_serial(schema, domain_id)` runs as the owner (`SECURITY DEFINER`) and names tables of the schema it is given, so it accepts only a schema whose `domains`, `records` and `karidns_schema_version` are permanent tables of the owner (never a temporary schema, where a view could call a function of the caller with the owner's rights), and it checks that the principal holds a grant in that schema before it reads anything there. Take the right to make temporary objects away from everybody as well, so that no role of the API or the tools can make any:
+
+```
+REVOKE TEMPORARY ON DATABASE karidns FROM PUBLIC;
+```
+
 ### What row level security checks
 
 The API sets `SET LOCAL karidns.principal = '<id>'` in every transaction; the policies read it. A missing, empty or non-numeric setting, a principal that does not exist and a disabled principal are all "no principal": no rows, no writes.
