@@ -669,6 +669,8 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
 - Reserved example names and addresses in tests, fixtures, fuzz seeds and documents; the package maintainer address
   is the GitHub no-reply address (#182).
 - CI: sharded FreeBSD suite with merged coverage (#186), FreeBSD built once per release (#208).
+- CI: the coverage shards are balanced again: `tests/suite_durations.tsv` is refreshed from three green main runs (a 473 s test it did not list had made part 4 take 22 minutes against 12 for the others),
+  `tests/suite_durations_from_logs.sh` makes it from the job logs, and `--shard` warns about selected tests the file does not list (#PR).
 - CI: the release workflow is split into a reusable build (`release-build.yml`), the tag release (`release.yml`, the publish job only on a `v*` tag push) and a manual test build
   that publishes nothing (`release-test.yml`, `workflow_dispatch`); the GitHub actions are upgraded to their Node 24 versions (checkout, cache, upload-/download-artifact,
   setup-node, the Pages actions, softprops/action-gh-release); `docs/RELEASING.md` and `docs/distribution.md` describe it (#378).
