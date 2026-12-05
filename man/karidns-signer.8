@@ -331,8 +331,9 @@ it (\fBmount(8)\fR mounts on the target of a symbolic link, \fBinstall \-d\fR
 changes the owner of what it finds there). A directory that others may write is
 accepted only with the sticky bit and when its next component is root's; so
 \fB/var/tmp/...\fR as the work-dir is refused. A \fB/var/db/karidns\-signer\fR
-made by an earlier rc script belongs to the signer's user: the start and
-configtest are refused with the fix, \fBchown root:wheel
+made by an earlier rc script belongs to the signer's user: the 0.7 package's
+post-install script gives it to root (that directory only); without the package
+the start and configtest are refused with the fix, \fBchown root:wheel
 /var/db/karidns\-signer; chmod 0755 /var/db/karidns\-signer\fR (the work
 directory below it stays the user's). The rc script mounts a tmpfs
 (\fBkaridns_signer_tmpfs_size\fR, default 256m, mode \fB0700\fR) on the

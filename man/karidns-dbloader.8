@@ -1313,7 +1313,11 @@ there is no such membership. A membership that you give with \fBGRANT ... WITH
 INHERIT FALSE, SET FALSE\fR does not make a role the API, the signer or the
 check role either: give these roles with the default options. Applying
 \fBdb/karidns_ext.pgsql.sql\fR again makes the never-commit triggers of every
-schema with the condition of the server.
+schema with the condition of the server. \fBAfter a \fBpg_upgrade\fB from 15 or
+older to 16 or later, apply \fBdb/karidns_ext.pgsql.sql\fB again\fR: the
+condition of the never-commit triggers is chosen when they are made, and the
+triggers made on 15 still count an ADMIN-only membership (an owner that then
+creates roles with \fBCREATEROLE\fR would be refused at \fBCOMMIT\fR).
 .PP
 \fB\fBTEMPORARY\fB on the database.\fR No KariDNS role needs temporary
 tables. \fBkaridns_auth.bump_serial(schema, domain_id)\fR runs as the owner
@@ -1781,7 +1785,16 @@ the former trigger (a \fBWHEN\fR clause with \fBcanon_type()\fR and two
 \fBto_jsonb()\fR per row, and a recursive query in \fBis_signer_caller()\fR),
 0.90 s now, 0.69 s with no signer trigger at all; \fBSET content = content\fR:
 2.1 s, 0.87 s, 0.69 s; \fBSET ordername = .., auth = ..\fR: 2.1 s, 0.72 s (the
-trigger does not fire), 0.69 s.
+trigger does not fire), 0.69 s. Those figures are of
+\fBpg_has_role(.., 'MEMBER')\fR, one call per row. On PostgreSQL 16 and later
+(0.7) the function makes two calls per row (\fBUSAGE\fR, then \fBSET\fR) for a
+role that is no signer; measured again on PostgreSQL 17.12 on a shared virtual
+machine (a noisy host: the runs spread by \[u00B1]20%), with an owner that is
+not a superuser (a superuser is answered from \fBis_superuser\fR before any
+call), 100,000 rows, \fBSET ttl = ttl + 1\fR, median of five: 2.4 s with the
+single call of 0.6, 2.0 s with the two calls, 1.2 to 1.8 s with no signer
+trigger. The second call is lost in that noise; take the figures as an upper
+bound of the trigger's cost, not as a comparison.
 .PP
 \fBA re-sign writes a few change-log rows and \fBNOTIFY\fBs.\fR \fBkaridns\-zone
 import \-\-signer\fR does not write a record per statement: the DNSSEC records
