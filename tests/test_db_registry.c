@@ -3310,6 +3310,31 @@ static void test_install_over_limit(void) {
     CHECK(!v->image || v->image->n_rrs == 0);                   /* nothing was installed */
     zone_msg(&m, "lim.test.", 2, 1);                            /* SOA, NS, 1 A: 3 records */
     CHECK(install_msgs(e, "lim.test.", 1 + 3, &m, 1, why, sizeof(why), NULL) == 0);
+    /* (0.7 review) no memory for the check of the limits (zone_image_check_limits() -2, through the real gate, zone_limits_gate_image()): no verdict on the zone, said so,
+     * and db_zone_install_image() answers -2 (the ingest thread does not mark the version refused); with memory the same zone is refused for the limit */
+    server_config_t *cfg2 = load_conf("options { max-types-per-name 1; };\n"
+                                      "view \"default\" { match-clients { any; }; };\n");
+    rebuild(cfg2);
+    zone_db_entry_t *e2 = new_entry("default", "lim2.test.");
+    zone_msg(&m, "lim2.test.", 1, 1);                           /* the apex has SOA and NS: two types */
+    zone_image_test_limits_oom = true;
+    CHECK(install_msgs(e2, "lim2.test.", 1 + 3, &m, 1, why, sizeof(why), NULL) != 0);
+    zone_image_test_limits_oom = false;
+    if (!strstr(why, "out of memory")) printf("  why: '%s'\n", why);
+    CHECK(strstr(why, "out of memory checking the limits") != NULL);
+    {   /* the gate itself: -2 for no memory, -1 for the limit (lim.test. holds SOA and NS at its apex, installed above) */
+        const zone_image_t *img = atomic_load(&e->rcu.active)->image;
+        CHECK(img != NULL);
+        if (img) {
+            zone_image_test_limits_oom = true;
+            CHECK(zone_limits_gate_image(e, img, "the test") == -2);
+            zone_image_test_limits_oom = false;
+            CHECK(zone_limits_gate_image(e, img, "the test") == -1);
+        }
+    }
+    zone_msg(&m, "lim2.test.", 1, 1);
+    CHECK(install_msgs(e2, "lim2.test.", 1 + 3, &m, 1, why, sizeof(why), NULL) != 0);
+    CHECK(strstr(why, "over a limit of the configuration") != NULL);
 }
 
 int main(void) {
