@@ -298,6 +298,24 @@ bool ixfr_request_client_serial(const uint8_t *req, size_t req_len, size_t q_end
     return true;
 }
 
+bool dns_record_soa_serial(const dns_record_t *r, uint32_t *serial) {
+    if (!r || r->type_code != 6) return false;
+    if (r->generic_data) {
+        size_t off = 0, next = 0;
+        if (r->generic_len < 2 || skip_wire_name(r->generic_data, r->generic_len, 0, &next) != 0) return false;
+        off = next;
+        if (off >= r->generic_len || skip_wire_name(r->generic_data, r->generic_len, off, &next) != 0) return false;
+        if (next + 4 > r->generic_len) return false;
+        const uint8_t *s = r->generic_data + next;
+        *serial = ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) | ((uint32_t)s[2] << 8) | s[3];
+        return true;
+    }
+    if (r->is_cached) { *serial = r->cache.soa.serial; return true; }
+    if (r->rdata_count < 3 || !r->rdata[2]) return false;
+    *serial = (uint32_t)strtoul(r->rdata[2], NULL, 10);
+    return true;
+}
+
 int skip_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offset, size_t *next_offset) {
     if (!packet || current_offset >= packet_len) return -1;
     size_t p = current_offset; bool jumped = false; size_t jumped_offset = 0;
@@ -2072,7 +2090,8 @@ int tsig_verify_packet_ex(const uint8_t *packet, size_t packet_len, tsig_key_t *
      * §5.2.1: 鍵名 (DNS 名として比較) かアルゴリズムが違えば BADKEY */
     const char *alg = key->algorithm ? key->algorithm : "hmac-sha256";
     const EVP_MD *evp_md = tsig_algorithm_from_name(rr.alg_name);
-    if (!evp_md || evp_md != tsig_algorithm_from_name(alg) || !domain_names_match_ci(rr.key_name, key->name))
+    if (!evp_md || evp_md != tsig_algorithm_from_name(alg) || !domain_names_match_ci(rr.key_name, key->name) ||
+        key->secret_decoded_len == 0)   /* (no key octets: an HMAC over an empty key is one anybody can compute) */
         return 17; // BADKEY
     size_t hash_len = (size_t)EVP_MD_size(evp_md);
 

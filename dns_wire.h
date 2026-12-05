@@ -424,6 +424,8 @@ void register_wire_name_for_compression(const uint8_t *packet_buf, size_t buf_le
 
 // ワイヤーフォーマット名前操作
 int skip_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offset, size_t *next_offset);
+/* The serial of an SOA record read from a zone file: the text field, or the RDATA octets of the RFC 3597 "\#" form (mname, rname, serial). */
+bool dns_record_soa_serial(const dns_record_t *r, uint32_t *serial);
 /* IXFR 要求 (RFC 1995 §3) の Authority にあるクライアントの SOA から SERIAL を取り出す。q_end は質問セクションの
  * 直後。Answer は読み飛ばす。最初の Authority RR が SOA で SERIAL まで読めれば true。TCP と UDP の IXFR で共有する。*/
 bool ixfr_request_client_serial(const uint8_t *req, size_t req_len, size_t q_end, uint32_t *serial);

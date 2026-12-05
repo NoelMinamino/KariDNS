@@ -456,6 +456,25 @@ static void test_tsig_prewarm_and_all_algorithms(void) {
         key.secret_decoded[0] ^= 0xFF;
         assert(tsig_verify_packet(pkt, signed_len, &key, NULL, 0, NULL, 0, false, NULL, NULL) == 16);
     }
+    /* external audit 2026-12 (F-27): a key with no octets is no key: the HMAC over an empty key is one anybody can compute, so it verifies nothing (BADKEY) */
+    {
+        tsig_key_t key = {0};
+        key.name = "prewarm-key.example.com.";
+        key.algorithm = "hmac-sha256";
+        key.secret_decoded_len = 32;
+        memset(key.secret_decoded, 0xA5, 32);
+        uint8_t pkt[512] = {0};
+        pkt[5] = 0x01;
+        size_t off = 12;
+        pkt[off++] = 1; pkt[off++] = 'a'; pkt[off++] = 0;
+        pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0; pkt[off++] = 1;
+        uint8_t mac[64];
+        size_t mac_len = 0, signed_len = off;
+        assert(tsig_sign_packet(pkt, &signed_len, sizeof(pkt), &key, 0, mac, &mac_len, NULL, 0, false) == 0);
+        assert(tsig_verify_packet(pkt, signed_len, &key, NULL, 0, NULL, 0, false, NULL, NULL) == 0);
+        key.secret_decoded_len = 0;
+        assert(tsig_verify_packet(pkt, signed_len, &key, NULL, 0, NULL, 0, false, NULL, NULL) == 17);
+    }
     printf("  -> TSIG pre-warm and per-algorithm sign/verify passed.\n");
 }
 
