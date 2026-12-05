@@ -373,7 +373,7 @@ static void usage(FILE *f) {
 "  dnsqps -s 198.51.100.2 -b 198.18.0.0/16 --io=netmap --iface em1 -z names.txt -l 30   (a source address out of 198.18.0.0/16 per query)\n"
 "\n"
 "Defaults can be put in ~/.dnsqpsrc (the same options, '#' starts a comment); -r ignores it.\n"
-"Exit status: 0 = ran (some answer came), 1 = no answer at all, 2 = usage or setup error, 3 = an agent was lost during the run.\n");
+"Exit status: 0 = ran (some answer came), 1 = no answer at all, 2 = usage or setup error, 3 = an agent was lost during the run, or a controller was interrupted after GO (no merged report; an interrupted run on one host reports, and exits 0, or 1 when no answer came).\n");
 }
 
 
@@ -768,7 +768,18 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.agent[0]) return dq_agent_serve(&cfg, run_engine, &g_quit, &g_stop);
-    if (cfg.agents[0]) return dq_controller(&cfg, argc - 1, argv + 1, run_engine, &g_stop, g_st);
+    if (cfg.agents[0]) {
+        /* what the agents get is the options of this run: the words of ~/.dnsqpsrc (an agent reads none) and then the command line */
+        int nrc = 0;
+        const char *const *rcw = norc ? NULL : dq_rc_words(&nrc);   /* (read once, by dq_load_rc()) */
+        char **av = calloc((size_t)(nrc + argc), sizeof *av);
+        if (!av) return die("out of memory");
+        for (int i = 0; i < nrc; i++) av[i] = (char *)(uintptr_t)rcw[i];
+        for (int i = 1; i < argc; i++) av[nrc + i - 1] = argv[i];
+        int crc = dq_controller(&cfg, nrc + argc - 1, av, run_engine, &g_stop, g_st);
+        free(av);
+        return crc;
+    }
 
     static dq_report_t rep;
     err[0] = '\0';

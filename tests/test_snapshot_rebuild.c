@@ -1616,6 +1616,31 @@ static void test_snapshot_view_match_key(void) {
     release_zone_snapshot(s2);
 }
 
+/* A match-clients that the flat list cannot say is matched by the list itself (aml_t.flat_inexact): a negative match inside a negated list is
+ * no match (lib/dns/acl.c), so "!{ 10.0.0.0/8; any; }" is negative for everybody and the view of it matches nobody; the flat list of the same
+ * text ("!10.0.0.0/8; 192.0.2.0/24;") selected 192.0.2.x.  An exact list keeps the flat path. */
+static void test_snapshot_view_match_inexact(void) {
+    printf("[TEST] Snapshot rebuild: match-clients that the flat list cannot say is matched by the list...\n");
+    server_config_t *cfg = load_conf(
+        "options { directory \"%s\"; };\n"
+        "view \"vx\" { match-clients { !{ 10.0.0.0/8; any; }; 192.0.2.0/24; }; };\n"
+        "view \"vy\" { match-clients { !{ !10.0.0.0/8; }; 198.51.100.0/24; }; };\n"
+        "view \"vz\" { match-clients { !{ 203.0.113.0/24; }; 127.0.0.1; }; };\n"
+        "view \"ve\" { match-clients { any; }; };\n",
+        g_dir);
+    for (int round = 0; round < 2; round++) {
+        zone_db_snapshot_t *snap = build(cfg, round == 1);
+        assert(snap && snap->view_count == 4);
+        assert(snap->views[0].match_aml && snap->views[1].match_aml);                 /* vx (any inside a negated list), vy (!{ !X; }) */
+        assert(!snap->views[2].match_aml && !snap->views[3].match_aml);               /* vz, ve: exact, the flat lists */
+        assert(strcmp(select_view(snap, "192.0.2.9")->name, "ve") == 0);              /* not vx */
+        assert(strcmp(select_view(snap, "10.1.1.1")->name, "ve") == 0);                /* not vx, and not vy: !{ !10/8; } is no match for 10.x (the flat list said 10.0.0.0/8) */
+        assert(strcmp(select_view(snap, "198.51.100.7")->name, "vy") == 0);           /* the address entry of vy */
+        assert(strcmp(select_view(snap, "127.0.0.1")->name, "vz") == 0);
+        release_zone_snapshot(snap);
+    }
+}
+
 /* ---- karictl rollback: the previous version (entry->prev), its memory class, its window, and zone_rollback() ---- */
 static void rb_zone(const char *file, const char *zone, uint32_t serial, const char *extra) {
     char text[1024];
@@ -1952,6 +1977,7 @@ int main(void) {
     test_snapshot_rebuild_case_29();
     test_snapshot_rebuild_case_30();
     test_snapshot_view_match_key();
+    test_snapshot_view_match_inexact();
     test_snapshot_rebuild_type_change();
     test_snapshot_rebuild_case_32();
     test_snapshot_low_l2_catalog_version();

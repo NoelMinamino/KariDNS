@@ -893,11 +893,13 @@ static int acl_reject(token_ctx_t *ctx, const char *where, const char *entry, co
  * 展開する (否定は parse_acl_list() の "! { ... }" と同じ規則: 各要素を否定し、二重否定は肯定)。
  * key 要素は allow-transfer では keys_out へ、allow-update では鍵名として out へ入れる。 */
 static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const char *where, acl_use_t use,
-                           char *const *src, int src_count, bool negate, int depth,
+                           char *const *src, int src_count, bool negate, bool flat_only, int depth,
                            char ***out, int *out_count, char ***keys_out, int *keys_count) {
   for (int i = 0; i < src_count; i++) {
     const char *e = src[i];
     if (!e) continue;
+    if (flat_only && negate && e[0] == '!')   /* a negative match in a nested list is no match (lib/dns/acl.c): "!x" with "!y" in x is not "y" */
+      return acl_reject(ctx, where, e, "is negated inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
     bool neg = negate != (e[0] == '!');
     const char *t = (e[0] == '!') ? e + 1 : e;
     if (t[0] == ACL_KEY_MARK) {
@@ -915,7 +917,11 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
       continue;
     }
     if (acl_entry_is_address(t)) {
-      if (negate && strcmp(t, "any") == 0) continue; /* "! { any; }" の any は parse_acl_list() と同じく捨てる */
+      if (negate && strcmp(t, "any") == 0) {
+        /* flat_only: nothing but the flat list is evaluated, and without the entry the ones after it would match what it keeps out */
+        if (flat_only) return acl_reject(ctx, where, t, "is a negated any, which a flat list cannot say (list the addresses that are allowed)");
+        continue; /* "! { any; }" の any は parse_acl_list() と同じく捨てる */
+      }
       size_t tlen = strlen(t);
       char *v = malloc(tlen + 2);
       if (!v) { if (ctx) ctx->error_occurred = true; return -1; }
@@ -955,7 +961,9 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
       if (strcasecmp(a->name, t) == 0) { acl = a; break; }
     if (acl) {
       if (depth >= MAX_INCLUDE_DEPTH) return acl_reject(ctx, where, t, "nests acl references too deeply (loop?)");
-      if (acl_expand_into(ctx, cfg, where, use, acl->entries, acl->count, neg, depth + 1,
+      if (flat_only && acl->flat_inexact)
+        return acl_reject(ctx, where, t, "has a negated key, an any or a negated element inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
+      if (acl_expand_into(ctx, cfg, where, use, acl->entries, acl->count, neg, flat_only, depth + 1,
                           out, out_count, keys_out, keys_count) != 0)
         return -1;
       continue;
@@ -975,11 +983,11 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
 
 /* 1つの ACL フィールドを展開して置き換え、parsed を作り直す */
 static int acl_expand_field(token_ctx_t *ctx, const server_config_t *cfg, const char *where, acl_use_t use,
-                            char ***list, int *count, acl_entry_t **parsed, char ***keys, int *keys_count) {
+                            bool flat_only, char ***list, int *count, acl_entry_t **parsed, char ***keys, int *keys_count) {
   if (*count <= 0) return 0;
   char **out = NULL;
   int out_count = 0;
-  int rc = acl_expand_into(ctx, cfg, where, use, *list, *count, false, 0, &out, &out_count, keys, keys_count);
+  int rc = acl_expand_into(ctx, cfg, where, use, *list, *count, false, flat_only, 0, &out, &out_count, keys, keys_count);
   for (int i = 0; i < *count; i++) free((*list)[i]);
   free(*list);
   *list = out;
@@ -1021,7 +1029,7 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     aml_report(ctx, NULL, what, "address match lists are nested too deeply");
     return -1;
   }
-  l->has_addr = l->has_key = l->has_neg_key = l->has_any = l->has_neg_any = false;
+  l->has_addr = l->has_key = l->has_neg_key = l->has_any = l->has_neg_any = l->has_neg_elem = l->flat_inexact = false;
   l->depth = 1;
   for (int i = 0; i < l->count; i++) {
     aml_elem_t *e = &l->elems[i];
@@ -1052,10 +1060,12 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     }
     free(e->loc);
     e->loc = NULL;
+    if (e->neg) l->has_neg_elem = true;
     switch (e->kind) {
     case AML_E_KEY:
       l->has_key = true;
       if (e->neg) l->has_neg_key = true;
+      if (e->neg) l->flat_inexact = true;
       break;
     case AML_E_LIST: {
       const aml_t *c = e->u.list;
@@ -1064,6 +1074,8 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
       if (c->has_neg_key || (e->neg && c->has_key)) l->has_neg_key = true;
       if (c->has_any) l->has_any = true;
       if (c->has_neg_any || (e->neg && c->has_any)) l->has_neg_any = true;
+      if (c->has_neg_elem) l->has_neg_elem = true;
+      if (c->flat_inexact || (e->neg && (c->has_any || c->has_key || c->has_neg_elem))) l->flat_inexact = true;
       if (c->depth + 1 > l->depth) l->depth = (uint8_t)(c->depth + 1);
       break;
     }
@@ -1780,6 +1792,10 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
 
         if (strcmp(tok.value, "key") == 0) {
             free_token(&tok);
+            if (in_negated_block) {   /* a flat list cannot say "not this key": it would become an allowed key */
+                conf_error(ctx, "database acl-ceiling", "a key inside a negated list (!{ ... }) is not supported; list the addresses and keys that are allowed");
+                return -1;
+            }
             tok = get_next_token(ctx);
             if (tok.type != TOKEN_STRING) { free_token(&tok); return -1; }
             char *val = tok.value;
@@ -1811,14 +1827,10 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             }
             if (tok.type != TOKEN_STRING) { free_token(&tok); return -1; }
             if (in_negated_block) {
-                if (strcmp(tok.value, "any") != 0) {
-                    char *val = tok.value;
-                    tok.value = NULL;
-                    free_token(&tok);
-                    if (append_str(ctx, list, count, val) != 0) return -1;
-                } else {
-                    free_token(&tok);
-                }
+                /* a negative match inside a nested list is no match (lib/dns/acl.c), so "!{ !X; }" is not X: not supported */
+                free_token(&tok);
+                conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
+                return -1;
             } else {
                 char buf[256];
                 snprintf(buf, sizeof(buf), "!%s", tok.value);
@@ -1834,20 +1846,17 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             char *val = tok.value;
             tok.value = NULL;
             free_token(&tok);
-            bool double_negated = false;
-            if (in_negated_block && val[0] == '!') {
-                char *unbanged = strdup(val + 1);
+            if (in_negated_block && val[0] == '!') {   /* see above */
                 free(val);
-                if (!unbanged) {
-                    if (ctx) ctx->error_occurred = true;
-                    return -1;
-                }
-                val = unbanged;
-                double_negated = true; // !{ !X; } => X
+                conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
+                return -1;
             }
             if (in_negated_block && strcmp(val, "any") == 0) {
+                /* dropping it would let the entries after the list match what the list kept out (and "!{ any; }" matches nobody) */
                 free(val);
-            } else if (in_negated_block && !double_negated) {
+                conf_error(ctx, "database acl-ceiling", "an any inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
+                return -1;
+            } else if (in_negated_block) {
                 size_t buflen = strlen(val) + 2;
                 char *negated = malloc(buflen);
                 if (!negated) {
@@ -2620,6 +2629,7 @@ static int aml_flatten(token_ctx_t *ctx, const aml_t *l, bool negate, acl_key_mo
   if (depth > AML_PARSE_DEPTH_MAX) return -1;
   for (int i = 0; i < l->count; i++) {
     const aml_elem_t *e = &l->elems[i];
+    if (negate && e->neg) *inexact = true;   /* a negative match inside a negated list is no match, not a match of the element: the flat list is not the list */
     bool neg = negate != e->neg;
     if (e->kind == AML_E_LIST) {
       if (aml_flatten(ctx, e->u.list, neg, km, list, count, keys_out, keys_count, inexact, depth + 1) != 0) return -1;
@@ -2716,7 +2726,7 @@ static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t
   /* a negated key cannot be written in the flat lists: the list has_neg_key once resolved and zone_settings_render() then writes
    * `none`; the settings text of a database zone has only the flat lists, so it is refused there */
   if (inexact && ctx->restricted) {
-    conf_error(ctx, what, "a negated key, or an any inside a negated list, is not allowed here");
+    conf_error(ctx, what, "a negated key, an any or a negated element inside a negated list is not allowed here");
     aml_unref(l);
     return -1;
   }
@@ -3078,6 +3088,10 @@ static int parse_alias_resolvers(token_ctx_t *ctx, const char *where, ip_port_t 
       if (inet_pton(AF_INET, (*list)[i].ip, &a4) != 1 && inet_pton(AF_INET6, (*list)[i].ip, &a6) != 1) bad = (*list)[i].ip;
     }
   }
+  if (bad && ctx && ctx->restricted) {   /* the settings text of a database zone: hostile input, not echoed (see report_bad_value()) */
+    report_bad_value(ctx, NULL, "alias-resolver", NULL, "IP addresses");
+    return -1;
+  }
   if (bad) {
     syslog(LOG_ERR, "[Config] %s: alias-resolver: '%.64s' is not an IP address (or the list has more than %d entries)", where, bad,
            KARIDNS_ALIAS_RESOLVERS_MAX);
@@ -3318,7 +3332,10 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     rrl->exempt_clients_parsed = calloc(rrl->exempt_clients_count, sizeof(cidr_entry_t));
     if (rrl->exempt_clients_parsed) {
       for (int i = 0; i < rrl->exempt_clients_count; i++) {
-        cidr_entry_parse(&rrl->exempt_clients_parsed[i], rrl->exempt_clients[i].ip);
+        if (!cidr_entry_parse(&rrl->exempt_clients_parsed[i], rrl->exempt_clients[i].ip)) {   /* an entry that does not parse never matches: say so */
+          conf_error(ctx, "rate-limit exempt-clients", "'%.64s' is not an IP address or a CIDR prefix (only addresses and prefixes can be listed here: no named ACLs, no negation, no nested lists)", rrl->exempt_clients[i].ip);
+          return -1;
+        }
       }
     }
   }
@@ -6286,6 +6303,10 @@ zone_ext_shared_t *db_settings_parse(const char *text, size_t len, char *err, si
           db_set_err(err, errlen, "masters has an entry with a key, which a database zone cannot use");
           bad = err;
         }
+      if (!bad && ox->also_notify_count > KARIDNS_ALSO_NOTIFY_MAX) {   /* the cap of the file zones (expand_targets()) */
+        db_set_err(err, errlen, "also-notify has more than %d entries", KARIDNS_ALSO_NOTIFY_MAX);
+        bad = err;
+      }
       if (!bad && ox->masters_count > 32) {
         db_set_err(err, errlen, "masters has more than 32 entries");
         bad = err;
@@ -9805,6 +9826,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         if (!acl->aml) return -1;
         bool inexact = false;
         if (aml_flatten(ctx, acl->aml, false, ACL_KEY_MARKED, &acl->entries, &acl->count, NULL, NULL, &inexact, 0) != 0) return -1;
+        acl->flat_inexact = inexact;
       }
     } else if (strcmp(tok.value, "key") == 0) {
       free_token(&tok);
@@ -10033,8 +10055,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     config->zones = NULL;
     config->views = default_view;
   }
+  /* batch 7: catalog-zones { zone "x"; } marks the zones it names (a zone with `catalog-zone yes;` already is one); before in_view_resolve(),
+   * which refuses an in-view zone whose target is a catalog zone */
+  catz_apply(ctx, config);
   if (in_view_resolve(ctx, config) != 0) return -1;
-  catz_apply(ctx, config);   /* batch 7: catalog-zones { zone "x"; } marks the zones it names (a zone with `catalog-zone yes;` already is one) */
   if (upd_policy_check(ctx, config) != 0) return -1;
 
   if (validate_database_config(ctx, config) != 0) return -1;
@@ -10073,13 +10097,13 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   {
     char where[DNS_NAME_TEXT_SIZE + 128];
     if (config->ecs_trusted_resolvers_count > 0 &&
-        acl_expand_field(ctx, config, "options ecs-trusted-resolvers", ACL_USE_ADDRESS,
+        acl_expand_field(ctx, config, "options ecs-trusted-resolvers", ACL_USE_ADDRESS, true,
                          &config->ecs_trusted_resolvers, &config->ecs_trusted_resolvers_count,
                          &config->ecs_trusted_resolvers_parsed, NULL, NULL) != 0)
       return -1;
     /* database acl-ceiling: like allow-transfer (addresses, named ACLs, key "name"); the keys must exist */
     if (config->database.enabled && config->database.acl_ceiling_count > 0 &&
-        acl_expand_field(ctx, config, "options database acl-ceiling", ACL_USE_TRANSFER,
+        acl_expand_field(ctx, config, "options database acl-ceiling", ACL_USE_TRANSFER, true,
                          &config->database.acl_ceiling, &config->database.acl_ceiling_count,
                          &config->database.acl_ceiling_parsed, &config->database.acl_ceiling_keys,
                          &config->database.acl_ceiling_keys_count) != 0)
@@ -10103,7 +10127,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         v->match_clients = NULL;
         v->match_clients_parsed = NULL;
         v->match_clients_count = 0;
-      } else if (acl_expand_field(ctx, config, where, ACL_USE_ADDRESS, &v->match_clients, &v->match_clients_count,
+      } else if (acl_expand_field(ctx, config, where, ACL_USE_ADDRESS, false, &v->match_clients, &v->match_clients_count,
                                   &v->match_clients_parsed, NULL, NULL) != 0) {
         return -1;
       }
@@ -10111,15 +10135,15 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         zone_ext_t *zx = z->ext; /* ext が無いゾーンは ACL を 1 つも持たない */
         if (!zx) continue;
         snprintf(where, sizeof(where), "zone '%s' allow-transfer", z->domain);
-        if (acl_expand_field(ctx, config, where, ACL_USE_TRANSFER, &zx->allow_transfer, &zx->allow_transfer_count,
+        if (acl_expand_field(ctx, config, where, ACL_USE_TRANSFER, false, &zx->allow_transfer, &zx->allow_transfer_count,
                              &zx->allow_transfer_parsed, &zx->tsig_keys, &zx->tsig_keys_count) != 0)
           return -1;
         snprintf(where, sizeof(where), "zone '%s' allow-update", z->domain);
-        if (acl_expand_field(ctx, config, where, ACL_USE_UPDATE, &zx->allow_update, &zx->allow_update_count,
+        if (acl_expand_field(ctx, config, where, ACL_USE_UPDATE, false, &zx->allow_update, &zx->allow_update_count,
                              &zx->allow_update_parsed, NULL, NULL) != 0)
           return -1;
         snprintf(where, sizeof(where), "zone '%s' ecs-trusted-resolvers", z->domain);
-        if (acl_expand_field(ctx, config, where, ACL_USE_ADDRESS, &zx->ecs_trusted_resolvers,
+        if (acl_expand_field(ctx, config, where, ACL_USE_ADDRESS, true, &zx->ecs_trusted_resolvers,
                              &zx->ecs_trusted_resolvers_count, &zx->ecs_trusted_resolvers_parsed, NULL, NULL) != 0)
           return -1;
       }

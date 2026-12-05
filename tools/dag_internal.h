@@ -166,7 +166,9 @@ typedef struct {
     size_t opt_off;     /* offset of the OPT pseudo-RR, SIZE_MAX if none */
 } dag_parse_t;
 void dag_parse_message(const uint8_t *pkt, size_t len, dag_parse_t *out);
-bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps);
+bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, int xfr_msg, bool header_only);
+/* dig (bin/dig/dighost.c recv_done()) retries a BADCOOKIE only when the lookup is not in TCP mode; dig.c sets that mode for +tcp, +tls and +https */
+static inline bool dag_badcookie_retry_allowed(bool use_tcp, bool use_tls, bool use_doh) { return !(use_tcp || use_tls || use_doh); }
 #define printf(...) do { if (!g_dag_suppress_stdout) { fprintf(stdout, __VA_ARGS__); } } while(0)
 
 extern zone_arena_t g_dag_arena;
@@ -419,7 +421,8 @@ typedef struct {
      * +padding で付けた PADDING を長さなしで表示する (レンダリング前のメッセージを表示するため)。 */
     bool msg_is_query;
     bool query_auto_padding;
-    bool parse_diag_done;   /* run_test() already printed the parse diagnostics before the banner */
+    bool parse_diag_done;   /* run_test() already printed the parse diagnostics before the banner */
+    bool query_header_only; /* +header-only: the query had no question section, so the answer has none either (no warning) */
 } display_opts_t;
 
 /* +trace2 (フルリゾルバ相当の反復解決) の設定 */

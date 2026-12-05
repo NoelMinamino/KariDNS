@@ -6413,14 +6413,14 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t
 }
 
 /* The match-clients of a view snapshot from a list of names (the view's configuration, or the view of the snapshot being
- * replaced): copies of the names and the parsed ACL.  aml: the list as written; only one with a `key` element is kept (a reference,
+ * replaced): copies of the names and the parsed ACL.  aml: the list as written; only one with a `key` element, or that the flat list cannot say (aml_t.flat_inexact), is kept (a reference,
  * select_view_req() evaluates it with the TSIG key of the request; the names are empty for it).  false: out of memory (what was allocated
  * stays for free_zone_db_snapshot() to release). */
 static bool view_set_match_clients(view_snapshot_t *vs, char *const *names, int count, aml_t *aml) {
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
-    vs->match_aml = (aml && aml->has_key) ? aml_ref(aml) : NULL;
+    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact)) ? aml_ref(aml) : NULL;
     if (count <= 0) return true;
     vs->match_clients = calloc(count, sizeof(char *));
     if (!vs->match_clients) return false;

@@ -354,6 +354,28 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
   the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
   off (back to the last bulk checkpoint, every zone listed again).
+- **dag** (#410): `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
+  woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the
+  first (the records of the addition blocks after the first one were never read; a whole zone answered to an IXFR still ends at the first repeat). The TCP retry
+  of a truncated answer (`+trace`, `+iterative`) no longer leaks its socket when the send fails. A DoH answer that is delimited by the close of the connection
+  (no Content-Length, not chunked) is decoded when the body has come (in `dag` and in `--replay`), not as an empty body when the header was in. An `--update-del`
+  after a very large `--update-add` no longer writes 10 octets past the packet buffer (the room is checked after the name). As in dig a BADCOOKIE is retried only when the query is not in TCP mode: a zone transfer, `+tcp`, DoT and DoH are not retried (a transfer ends as a failed transfer). `--hex` queries no longer warn "ID mismatch" on every answer. An IXFR is "up to date" when the serial of its first SOA is not newer than the serial asked for (RFC 1982, as dig), not when the first message has one record; `+yaml` finds the end of a zone transfer like the other output modes; the messages of a transfer after the first no longer get the warning "missing question section" (dig does not warn). A DoH body without Content-Length and not chunked is complete only on a clean close of the connection. A prerequisite that does not fit the packet leaves nothing of its name in it.
+- **dnsqps** (#410): a controller that is interrupted (SIGINT, SIGTERM) sends ABORT to its agents and exits with status 3 (2 when the interrupt comes before GO, without waiting for the agents) (the agents went on sending until their `-l`);
+  the words of `~/.dnsqpsrc` are sent to the agents ahead of the command line (an agent reads no rc file, so the options of the file were lost for it).
+- **karicheck** (#410): the conninfo TLS warning reads a libpq connection string as libpq does: blanks around the `=` of `keyword = value`, quoted values, the last value of a
+  repeated keyword, and the `host`, `hostaddr` and `sslmode` parameters of a `postgresql://` URI. `exempt-clients` of `rate-limit` (addresses and prefixes only) reports an entry that is no address or
+  prefix (`192.0.2.0/33`). Records in the RFC 3597 generic form (`A \# 4 c0000201`, a tinydns `:` line) are no longer reported by the text-field checks of the lint.
+- **karidns-zone** (#410): an input of more than 64 MiB gives the one message `io.stdin.too-large`, not an extra `internal.oom`. A zone file without `$ORIGIN` is imported
+  relative to the zone it is imported for (its relative names were dropped as outside the zone). `apply` writes an RRset whose database row is disabled when the
+  change has the RRset as it is (the row stayed disabled and the change said it was unchanged). A NSEC3PARAM salt of up to 255 octets reaches the metadata of a
+  presigned zone whole (it was cut at about 140 octets).
+- **Zone files** (#410): an owner that starts with `$` (written `\$name`) is a name also on a line that takes it over from the line before (it was refused as an unknown
+  directive); the prefix name of an A6 record with a prefix length of 128 is expanded against `$ORIGIN` and keeps its escapes; the error "Missing record type" on
+  a line without an owner of its own names that line, not an offset into other memory.
+- **Configuration** (#410): `acl-ceiling` refuses a `key`, an `any` or a negated element inside a negated list (`!{ ... }`; `!{ !X; }` is not X) and a named `acl` with a negated key or a negated `any` is refused
+  where only a flat list is evaluated (`acl-ceiling`, `ecs-trusted-resolvers`): they were flattened to an allowed key or dropped, which widened the list. A zone listed
+  in `catalog-zones` is a catalog zone before the `in-view` check, so an `in-view` of it is refused as for `catalog-zone yes;`. The settings text of a database zone has
+  the `also-notify` cap of 256 addresses of the file zones, and does not echo a bad `alias-resolver` value. A `match-clients` that the flat address list cannot say (a negated key, an `any` or a negated element inside a negated list: `!{ 10.0.0.0/8; any; }; 192.0.2.0/24;` matches nobody) selects its view by the list itself, as one with a `key` does; it selected the flat list's clients.
 - **The database loader bounds every MANIFEST and CHANGES message by size, not only by rows** (#409): at a start the loader says again which zones
   wait for `karidns-signer`, one CHANGES entry each, all in one message; with about 14,000 such zones the message was over the 1 MiB limit of
   the stream, the loader ended and was started again the same way, and no change of the database reached the Backend until the signer caught up.
