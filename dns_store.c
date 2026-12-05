@@ -820,6 +820,8 @@ _Atomic long store_test_fail_commit = 0;
 _Atomic long store_test_fail_ckwrite = 0;
 _Atomic long store_test_fail_map = 0;      /* the n-th reservation of address space of a table fails with ENOMEM (a limit of address space, ulimit -v) */
 _Atomic long store_test_fail_release = 0;  /* the n-th run that a checkpoint maps from its file again fails, and leaves the run unmapped (ck_release()) */
+_Atomic bool store_test_zc_grow_fail = false;   /* a growth of zc fails with ENOSPC (zt's, made first, works: a disk that fills up between the two) */
+_Atomic bool store_test_cl_nomem = false;      /* the cleaner (COPY mode) has no memory for the buffer of a victim's record */
 /* a writer function of the store (its name: "put", "set_known", "delete", "set_flags", "set_stamp", "set_cursor") fails before it changes anything with the errno this returns (0: no failure) */
 int (*store_test_write_fault)(const char *op, uint32_t zid) = NULL;
 void (*store_test_in_stats)(void) = NULL;
@@ -2418,6 +2420,9 @@ static int reserve_hit(store_t *s, const mtab_t *t, uint64_t need) {
 static int mtab_grow(store_t *s, mtab_t *t, uint64_t need) {
   uint64_t cur = atomic_load_explicit(&t->mapped, memory_order_relaxed);
   if (need <= cur) return 0;
+#ifdef KARIDNS_UNIT_TEST
+  if (t == &s->zc && atomic_load_explicit(&store_test_zc_grow_fail, memory_order_relaxed)) return -ENOSPC;
+#endif
   if (need > t->reserve) return reserve_hit(s, t, need);
   const uint64_t want = mtab_want(s, t, cur, need), ext = atomic_load_explicit(&t->extended, memory_order_acquire);
   if (ext < want) {                                   /* (the blocks are the flusher's and the checkpoint's to allocate: here only the room is checked; the reserve of the cleaner may be used, as an allocation could) */
@@ -2444,6 +2449,9 @@ static void mtab_ahead(store_t *s, mtab_t *t, uint64_t used, uint64_t need) {
     need = cur + 1;
   }
   if (need > t->reserve || atomic_load_explicit(&t->no_alloc, memory_order_relaxed)) return;
+#ifdef KARIDNS_UNIT_TEST
+  if (t == &s->zc && atomic_load_explicit(&store_test_zc_grow_fail, memory_order_relaxed)) return;      /* (no room for zc's blocks ahead either) */
+#endif
   const uint64_t want = mtab_want(s, t, cur, need), have = atomic_load_explicit(&t->extended, memory_order_acquire);
   if (have >= want) return;
   const uint64_t from = have > cur ? have : cur;
@@ -3861,7 +3869,12 @@ static void sb_fill(store_t *s, sb_t *b, bool clean, uint64_t seq, uint32_t jrn_
   b->f.ix_gen = s->ix_gen;
   b->f.sx_gen = s->sx_gen;
   b->f.nviews = atomic_load_explicit(&s->nviews, memory_order_relaxed);
-  b->f.zt_cap = st_zt_cap(s);
+  {
+    /* the records both cell tables hold: zt grows first (ensure_zt_cap()) and keeps its growth when zc's then fails (a full disk), and a superblock that named zt's capacity would ask more
+     * of zc.1 than the checkpoint wrote (adopt_sb() refuses it, and the next open finds no usable superblock).  No zone id reaches past the smaller one: the growth of both comes first */
+    const uint64_t ztc = st_zt_cap(s), zcc = st_zc_cap(s);
+    b->f.zt_cap = ztc < zcc ? ztc : zcc;
+  }
   ixgen_t *ix = atomic_load_explicit(&s->ix, memory_order_relaxed), *sx = atomic_load_explicit(&s->sx, memory_order_relaxed);
   b->f.ix_slots = ix ? ix->nslots : 0;
   b->f.sx_slots = sx ? sx->nslots : 0;
@@ -4941,14 +4954,20 @@ static int rw_begin(store_t *s, rw_t *w, unsigned slot, unsigned tier, uint64_t 
   w->s = s;
   w->fd = -1;
   w->r = calloc(1, sizeof(*w->r));
+  if (w->r) {                                           /* (the run's slot before anything can fail: rw_end() unlinks the file of r->slot, which must be this run's, not slot 0's) */
+    w->r->slot = slot;
+    w->r->tier = tier;
+  }
   w->buf = malloc((size_t)RW_BUF * sizeof(dent_t));
+  if (w->buf && IX_FAULT(4)) {                          /* (unit tests: the buffer of a run cannot be allocated) */
+    free(w->buf);
+    w->buf = NULL;
+  }
   w->cap = (nmax + DX_PG - 1) / DX_PG + 1;
   if (w->r) w->r->fence = malloc((size_t)w->cap * 8);
   if (!w->r || !w->buf || !w->r->fence) return w->err = -ENOMEM;
   w->acct = (size_t)w->cap * 8;
   dx_acct(s, w->acct, true);
-  w->r->slot = slot;
-  w->r->tier = tier;
   char name[32];
   drun_name(name, sizeof(name), slot);
   /* (a new file, never a truncated old one: a name that is still somebody's (dx_slots should make that impossible) keeps its mapped pages when it is
@@ -6300,6 +6319,10 @@ static bool priv_due(const store_t *s) {
 }
 /* is a checkpoint due? */
 static bool ckpt_due(const store_t *s, uint64_t now) {
+  /* the superblock on disk says "clean" (store_checkpoint_clean(), the stop of the server): nothing was written since (every writer clears the flag first), so nothing is due.  A checkpoint
+   * here would write the superblock unclean first (unclean_now_locked()): after a stop that leaves the store open (backend_exit()) the next open would take a bulk fill for one a crash cut
+   * off; a bulk checkpoint stays due by the bytes of the fill until a bulk one is made.  The end of a fill is due still (it must reach the disk). */
+  if (atomic_load_explicit(&s->clean_on_disk, memory_order_relaxed) && !atomic_load_explicit(&s->bulk_end_pending, memory_order_relaxed)) return false;
   if (atomic_load_explicit(&s->bulk, memory_order_relaxed)) return bulk_due(s, now) || priv_due(s);     /* (a bulk fill: not by the journal, which holds nothing, nor by checkpoint_interval_ms) */
   if (atomic_load_explicit(&s->bulk_end_pending, memory_order_relaxed)) return now >= atomic_load_explicit(&s->bulk_end_next_ms, memory_order_relaxed);      /* (its end, until a superblock without SBF_BULK is on disk; after a failure, or with no room, once its back-off is over, st_ckpt()) */
   const uint64_t lsn = atomic_load_explicit(&s->lsn, memory_order_relaxed);
@@ -7412,22 +7435,38 @@ static bool cl_rotate_open_locked(store_t *s) {
   return journal_commit_apply(s) == 0;
 }
 
-/* the bytes [off, off + need) of the victim: MAP mode points into the mapping, COPY mode reads a piece of the file; NULL when they are not there */
-static const uint8_t *cl_window(store_t *s, seg_t *g, uint64_t off, uint64_t need, uint64_t used) {
+/* the bytes [off, off + need) of the victim: MAP mode points into the mapping, COPY mode reads a piece of the file; NULL when they are not there (*err 0: past the segment's end or
+ * its mapping, too long for a record: what the cleaner takes for damage) or cannot be read now (*err: -ENOMEM for the buffer, or the error of the read: no damage of the record, the
+ * victim is tried again later) */
+static const uint8_t *cl_window(store_t *s, seg_t *g, uint64_t off, uint64_t need, uint64_t used, int *err) {
+  *err = 0;
   if (need > (256ull << 20) || off + need > used) return NULL;
   if (s->mode == STORE_MODE_MAP) return g->map && off + need <= g->maplen ? g->map + off : NULL;
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load_explicit(&store_test_cl_nomem, memory_order_relaxed)) {         /* (a test: the buffer cannot be had) */
+    *err = -ENOMEM;
+    return NULL;
+  }
+#endif
   if (s->cl_buf && off >= s->cl_buf_off && off + need <= s->cl_buf_off + s->cl_buf_len) return s->cl_buf + (off - s->cl_buf_off);
   uint64_t want = need > ST_CL_CHUNK ? need : ST_CL_CHUNK;
   if (off + want > used) want = used - off;
   if (want < need) return NULL;
   if (want > s->cl_buf_cap) {
     uint8_t *nb = realloc(s->cl_buf, (size_t)want);
-    if (!nb) return NULL;
+    if (!nb) {
+      *err = -ENOMEM;
+      return NULL;
+    }
     s->cl_buf = nb;
     s->cl_buf_cap = (size_t)want;
   }
   s->cl_buf_len = 0;
-  if (st_pread_all(g->fd, s->cl_buf, (size_t)want, (off_t)off) < 0) return NULL;
+  const int rr = st_pread_all(g->fd, s->cl_buf, (size_t)want, (off_t)off);
+  if (rr < 0) {
+    *err = rr;
+    return NULL;
+  }
   s->cl_buf_off = off;
   s->cl_buf_len = (size_t)want;
   return s->cl_buf;
@@ -7457,6 +7496,13 @@ static int cl_move_locked(store_t *s, uint32_t zid, const zt_t *t, const r64_t *
   return journal_commit_apply(s);
 }
 
+/* The cleaner could not read the bytes of a record of the victim (no memory for its buffer, an I/O error): that is no damage of the record, so the zone keeps its image; the slice stops at
+ * the record and the victim is tried again later (cl_finish_victim() with failed).  The error is returned. */
+static int cl_read_failed(store_t *s, uint32_t seg, uint64_t off, int err) {
+  st_log(s, 4, "store: the cleaner could not read the record at offset %llu of segment %u (%s); the segment is tried again later", (unsigned long long)off, seg, strerror(-err));
+  return err;
+}
+
 /* One slice of the cleaner on the victim s->cl_seg (writer mutex held): look at up to nrec_max records from cl_off; a live one is moved, as long as *quota lasts (bytes).
  * 1 = the victim is done (scanned to its end, or nothing live is left), 0 = more to do, < 0 = a move failed (no room, I/O). */
 static int cl_step_locked(store_t *s, uint64_t *quota, unsigned nrec_max, store_compact_report_t *rep) {
@@ -7478,7 +7524,9 @@ static int cl_step_locked(store_t *s, uint64_t *quota, unsigned nrec_max, store_
     if (off + ST_RHDR > used) { ret = 1; break; }
     if (*quota == 0) break;
     looked++;
-    const uint8_t *hp = cl_window(s, g, off, ST_RHDR, used);
+    int werr = 0;
+    const uint8_t *hp = cl_window(s, g, off, ST_RHDR, used, &werr);
+    if (!hp && werr) { ret = cl_read_failed(s, S, off, werr); break; }
     if (!hp) { s->cl_off = off + 64; continue; }
     rhdr_t h;
     memcpy(&h, hp, sizeof(h));
@@ -7500,7 +7548,8 @@ static int cl_step_locked(store_t *s, uint64_t *quota, unsigned nrec_max, store_
       live = t.state == STORE_STATE_STORED && t.loc == loc;
     }
     if (!live) { s->cl_off = off + rlen; continue; }
-    const uint8_t *rec = rlen == st_reclen(t.klen, t.img_len) ? cl_window(s, g, off, rlen, used) : NULL;
+    const uint8_t *rec = rlen == st_reclen(t.klen, t.img_len) ? cl_window(s, g, off, rlen, used, &werr) : NULL;
+    if (!rec && werr) { ret = cl_read_failed(s, S, off, werr); break; }     /* (no memory, an I/O error: the record is not known damaged; its image stays, the slice stops here) */
     bool good = rec != NULL;
     if (good) {                                           /* the record is checked before it is copied: damage is not carried to a new place */
       rhdr_t hh;
@@ -8403,7 +8452,10 @@ static void scrub_zone(store_t *s, uint32_t z) {
     if (r == 0) {
       s->sc_p_images++;
       s->sc_p_bytes += st_reclen(zz.klen, zz.img_len);
-      if (s->o.validate && s->o.validate(im.data, im.len, why, sizeof(why)) != 0) {
+      const int vr = s->o.validate ? s->o.validate(im.data, im.len, why, sizeof(why)) : 0;
+      if (vr == -2) {                                   /* (no memory for the check: no verdict, the image is not taken for damaged; counted with the images that could not be read) */
+        s->sc_p_io++;
+      } else if (vr != 0) {
         bad = true;
         if (!why[0]) snprintf(why, sizeof(why), "the structure is not valid");
       }
