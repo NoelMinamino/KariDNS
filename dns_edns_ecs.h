@@ -49,6 +49,11 @@ bool generate_server_cookie(const server_config_t *cfg, const char *client_ip,
                             const uint8_t client_cookie[8], uint8_t server_cookie[SERVER_COOKIE_LEN],
                             uint32_t timestamp);
 
+/* RFC 7873 §5.2.3: the COOKIE of an answer to a request that carried one (edns->has_cookie): the client cookie of the request and a server
+ * cookie this server makes now, never the one the request brought.  When none can be made (client_ip is not an address) the answer carries no
+ * COOKIE (has_cookie cleared).  For the error answers that do not go through the query engine's check (the TCP transfer path). */
+void edns_set_answer_cookie(const server_config_t *cfg, const char *client_ip, edns_info_t *edns);
+
 /* Verifies a received Server Cookie against every configured secret (rollover). Reserved is NOT
  * required to be zero (RFC 9018 §4.2); the timestamp window uses RFC 1982 serial arithmetic. */
 server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const char *client_ip,

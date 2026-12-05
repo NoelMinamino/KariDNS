@@ -171,6 +171,11 @@ void query_engine_key_redraw(void);
 uint64_t zone_data_generation_next(void);
 program_plugin_t *find_program_plugin(const char *view_name, const char *domain);
 
+/* The denial records (NSEC / NSEC3) one answer has written, so that none is written twice (RFC 2181 §5): room for the proofs of a chain of
+ * 16 wildcard CNAMEs (2 each, RFC 5155 §7.2.6), the answer's own proof (3 at most) and a referral's (2).  The `attached` arrays of
+ * attach_nsec3_record() and of the query engine have this many entries. */
+#define DENIAL_ATTACHED_MAX 40
+
 #ifdef KARIDNS_UNIT_TEST
 int rcache_lookup(uint64_t tag, uint64_t gen, uint16_t qtype, uint8_t *dst, size_t room,
                   uint16_t *an, uint16_t *ns, uint16_t *ar, bool *wildcard);

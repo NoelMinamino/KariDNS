@@ -378,6 +378,7 @@ static void conf_text(char *out, size_t cap, const char *store_stmt) {
            "  zone \"pol.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
            "  zone \"lim.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; max-records 4; };\n"
            "  zone \"ecs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
+           "  zone \"oom.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
            "  zone \"cat.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; catalog-zone yes; };\n"
            "%s"
            "};\n", store_stmt, g_dir, g_dir, g_extra_zones);
@@ -634,6 +635,7 @@ static int life1(void) {
    * carries an ECS trusted resolver (an Extended AXFR puts them there: allowed in a secondary's copy, refused from the database) */
   put_img("pol.test.", zi_from_text_ex("pol.test.", "$ORIGIN pol.test.\n$TTL 300\n@ SOA ns1 host 3 3600 600 86400 300\n@ NS ns1\nhost.other.test. A 192.0.2.9\n", true), 3, now);
   put_img("lim.test.", zi_zone("lim.test.", 3, NULL, NULL, 5), 3, now);
+  put_img("oom.test.", zi_zone("oom.test.", 3, NULL, NULL, 1), 3, now);  /* a good copy that life 2 cannot read for want of memory */
   put_img("ecs.test.", zi_from_text_trusted("ecs.test.", "$ORIGIN ecs.test.\n$TTL 300\n@ SOA ns1 host 3 3600 600 86400 300\n@ NS ns1\nwww A 192.0.2.80\n"), 3, now);
   zone_db_entry_t *f = ent("f.test.");
   CHECK(f && f->xfr_origin == XFR_ORIGIN_FILE && atomic_load(&f->serial) == 100);
@@ -723,6 +725,7 @@ static int life2(void) {
   g_extra_zones = "";
   atomic_store(&g_hook_hold, 1);
   atomic_store(&xfr_store_test_restore_hook, hold_hook);
+  atomic_store(&xfr_store_test_read_enomem, "oom.test.");
   /* p.test: its primaries change while stopped */
   if (life_start(g_store, true) != 0) return 1;
   /* the restore thread is held at its first entry: every secondary is pending, the tick would not refresh one (M4) */
@@ -808,6 +811,10 @@ static int life2(void) {
   /* review 2026-11-23 D-L5 / D-L6: pol (an owner outside the zone) and lim (over max-records) are not restored, their records are KNOWN; ecs (an ECS trusted resolver in
    * the image, as an Extended AXFR copy has) is restored */
   CHECK(rec("pol.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_KNOWN && atomic_load(&ent("pol.test.")->serial) == 0);
+  /* 0.7: a copy that could not be read for want of memory is not given up: the zone starts without it, its record stays STORED (it was made KNOWN, and not
+   * counted in restore_bad above) */
+  atomic_store(&xfr_store_test_read_enomem, NULL);
+  CHECK(rec("oom.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && atomic_load(&ent("oom.test.")->serial) == 0);
   CHECK(rec("lim.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_KNOWN && atomic_load(&ent("lim.test.")->serial) == 0);
   CHECK(ent("ecs.test.") && atomic_load(&ent("ecs.test.")->serial) == 3);
   /* p: the copy is served and the zone refreshed at once (another primaries digest) -- the configuration of life 2 is the same, so the digest is too: no refresh_now */

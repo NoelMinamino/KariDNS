@@ -4,7 +4,8 @@
 #   CD and RD are echoed in an answer to a QUERY, never in one to another opcode (BIND 9.20 dns_message_reply()). AA only on answers from an authoritative zone and on an accepted NOTIFY (RFC 1996 §4.7).
 # - REFUSED (not authoritative), SERVFAIL (zone not loaded, zone expired) and refused NOTIFY have AA=0.
 # - RFC 6891 §7: a malformed option (ECS, RFC 7871 §6) is answered FORMERR with an OPT record.
-# - NOTIFY/UPDATE to a forward zone: NOTIMP with the question section only (no request bytes left behind).
+# - UPDATE to a forward zone: NOTIMP with the question section only (no request bytes left behind); a NOTIFY to it: NOTAUTH (BIND 9.20).
+# - NOTIFY to a primary: NOERROR with AA and nothing else; for no zone: NOTAUTH, AA=0 (BIND 9.20).
 # - RFC 8914: expired secondary -> SERVFAIL with EDE 24 (Invalid Data), not EDE 3 (Stale Answer).
 set -e
 
@@ -133,24 +134,29 @@ expect_flags "qr rd" "zone not ready"
 grep -q "EDE: 14" "$W/out.txt" || fail "zone not ready: expected EDE 14"
 echo "[OK] R-27 zone not ready without AA"
 
-# 5. NOTIFY: accepted (from the configured master) -> QR AA; refused -> AA=0. RD and CD of the NOTIFY are not echoed.
+# 5. NOTIFY: accepted (from the configured master) -> QR AA; to a primary NOERROR QR AA and nothing else; for no zone NOTAUTH with AA=0
+#    (BIND 9.20: AA on NOERROR only). RD and CD of the NOTIFY are not echoed.
 q $SPORT example.test SOA +opcode=notify +cdflag
 expect_status NOERROR "NOTIFY from the master"
 expect_flags "qr aa" "accepted NOTIFY"
 q $PPORT example.test SOA +opcode=notify +cdflag
-expect_status REFUSED "NOTIFY to a primary"
-expect_flags "qr" "refused NOTIFY"
-echo "[OK] NOTIFY AA only when accepted"
+expect_status NOERROR "NOTIFY to a primary"
+expect_flags "qr aa" "NOTIFY to a primary"
+q $PPORT nozone.test SOA +opcode=notify +cdflag
+expect_status NOTAUTH "NOTIFY for no zone"
+expect_flags "qr" "NOTIFY for no zone"
+echo "[OK] NOTIFY AA only on NOERROR"
 
-# 6. R-12: UPDATE / NOTIFY to a forward zone -> NOTIMP, question only, no request bytes echoed.
+# 6. R-12: UPDATE to a forward zone -> NOTIMP, question only, no request bytes echoed; a NOTIFY -> NOTAUTH, AA=0 (BIND 9.20).
 q $PPORT fwd.test --update-add "a.fwd.test 300 IN A 192.0.2.5"
 expect_status NOTIMP "UPDATE to a forward zone"
 no_extra "UPDATE to a forward zone"
 grep -q "ANSWER: 0, AUTHORITY: 0" "$W/out.txt" || fail "UPDATE to a forward zone: sections not empty"
 q $PPORT fwd.test SOA +opcode=notify +norecurse
-expect_status NOTIMP "NOTIFY to a forward zone"
+expect_status NOTAUTH "NOTIFY to a forward zone"
+expect_flags "qr" "NOTIFY to a forward zone"
 no_extra "NOTIFY to a forward zone"
-echo "[OK] R-12 NOTIMP for forward zones"
+echo "[OK] R-12 NOTIMP (UPDATE) / NOTAUTH (NOTIFY, BIND 9.20) for forward zones"
 
 # 7. Unknown opcode: NOTIMP, EDE 21, neither RD nor CD nor AD echoed.
 q $PPORT example.test SOA +opcode=2 +adflag +cdflag

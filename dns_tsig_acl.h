@@ -148,6 +148,9 @@ typedef enum {
 
 typedef struct {
     tsig_req_status_t status;
+    bool parse_failed;                 /* TSIG_REQ_FORMERR: the TSIG RR itself does not parse (not the last RR, several, RDATA cut short); BIND 9.20 fails
+                                       * dns_message_parse() there and answers FORMERR without OPT.  false: a FORMERR found while verifying (a MAC size outside
+                                       * RFC 8945 5.2.2.1), which BIND answers after process_opt(): with OPT (and COOKIE) */
     uint16_t error;                    /* TSIG_REQ_ERROR: 16 BADSIG, 17 BADKEY, 18 BADTIME, 22 BADTRUNC */
     tsig_key_t *key;                   /* VALID、BADTIME、BADTRUNC: 要求を署名した鍵 (設定スナップショット内) */
     size_t stripped_len;               /* TSIG RR を除いた要求の長さ (VALID、ERROR) */

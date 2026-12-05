@@ -298,13 +298,17 @@ bool ixfr_request_client_serial(const uint8_t *req, size_t req_len, size_t q_end
     return true;
 }
 
+/* Compression pointers one name may follow (RFC 1035 §4.1.4).  A name of at most 255 octets has at most 127 labels and its root, so it
+ * has no use for more pointers than that; a walk that needs more is in a loop (a loop through labels is ended earlier by the 255-octet
+ * limit).  0.7: replaces a bitmap of the visited offsets that was cleared (up to 8 KiB) for every name, which made a walk of a question
+ * section of many names cost QDCOUNT x the message size; a walk is now bounded by the name itself.  Stack only, nothing to clear. */
+#define WIRE_NAME_MAX_POINTERS 128u
+
 int skip_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offset, size_t *next_offset) {
     if (!packet || current_offset >= packet_len) return -1;
     size_t p = current_offset; bool jumped = false; size_t jumped_offset = 0;
-    uint64_t visited[(65536 + 63) / 64];
-    size_t words_to_clear = (packet_len + 63) / 64;
-    if (words_to_clear > (65536 + 63) / 64) words_to_clear = (65536 + 63) / 64;
-    memset(visited, 0, words_to_clear * sizeof(uint64_t));
+    unsigned hops = 0;
+    size_t total_wire_len = 0;
 
     while (1) {
         if (p >= packet_len) return -1;
@@ -315,12 +319,13 @@ int skip_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offs
             uint16_t ptr = ((raw & 0x3F) << 8) | packet[p+1];
             if (ptr >= packet_len) return -1;
             if (!jumped) { jumped_offset = p + 2; jumped = true; }
-            if (visited[ptr / 64] & (1ULL << (ptr % 64))) return -1;
-            visited[ptr / 64] |= (1ULL << (ptr % 64));
+            if (++hops > WIRE_NAME_MAX_POINTERS) return -1;   /* a pointer loop (WIRE_NAME_MAX_POINTERS) */
             p = ptr; continue;
         } else if (label_type == 0x00) {
             uint8_t len = raw;
             if (len > 63) return -1;
+            total_wire_len += 1u + len;
+            if (total_wire_len > 255) return -1;              /* RFC 1035 §3.1: 255 octets or less (also ends a loop through labels) */
             if (len == 0) { p++; break; }
             p += 1 + len;
         } else {
@@ -334,10 +339,7 @@ int expand_wire_name_to_buffer(const uint8_t *packet, size_t packet_len, size_t 
                                char *buf, size_t buf_size) {
     if (!packet || current_offset >= packet_len || !buf || buf_size < 2) return -1;
     size_t p = current_offset, jumped_offset = 0; bool jumped = false;
-    uint64_t visited[(65536 + 63) / 64];
-    size_t words_to_clear = (packet_len + 63) / 64;
-    if (words_to_clear > (65536 + 63) / 64) words_to_clear = (65536 + 63) / 64;
-    memset(visited, 0, words_to_clear * sizeof(uint64_t));
+    unsigned hops = 0;
 
     size_t written = 0;
     size_t total_wire_len = 0;
@@ -351,8 +353,7 @@ int expand_wire_name_to_buffer(const uint8_t *packet, size_t packet_len, size_t 
             uint16_t ptr = ((raw & 0x3F) << 8) | packet[p+1];
             if (ptr >= packet_len) return -1;
             if (!jumped) { jumped_offset = p + 2; jumped = true; }
-            if (visited[ptr / 64] & (1ULL << (ptr % 64))) return -1;
-            visited[ptr / 64] |= (1ULL << (ptr % 64));
+            if (++hops > WIRE_NAME_MAX_POINTERS) return -1;   /* a pointer loop (WIRE_NAME_MAX_POINTERS) */
             p = ptr; continue;
         } else if (label_type == 0x00) {
             len = raw;
@@ -4545,12 +4546,21 @@ void dns_init_response_header(uint8_t *res, const uint8_t *req, uint8_t rcode, b
 int dns_build_error_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                              uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
                              edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
+    return dns_build_error_response_qs(NULL, req, req_len, res, max_res_len, rcode, ext_rcode, qd_keep, edns, is_tcp, cfg);
+}
+
+int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
+                                uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
+                                edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
     if (req_len < DNS_HEADER_SIZE || max_res_len < DNS_HEADER_SIZE) return 0;
     /* a FORMERR for a request whose question section is bad has no OPT (and so no EDE), as BIND's: its parse stops before the OPT (dns_question_section_ok()) */
-    if (rcode == 1 && ext_rcode == 0 && !dns_question_section_ok(req, req_len)) edns = NULL;
+    if (rcode == 1 && ext_rcode == 0 && !(qs ? qs->ok : dns_question_section_ok(req, req_len))) edns = NULL;
     dns_init_response_header(res, req, rcode, false);
     size_t q_end = DNS_HEADER_SIZE;
-    for (uint16_t i = 0; i < qd_keep; i++) {
+    /* the questions to echo were walked already (qs: n_read questions end at read_end): no walk again */
+    const bool known = qs && qd_keep == qs->n_read;
+    if (known) q_end = qs->read_end;
+    for (uint16_t i = 0; !known && i < qd_keep; i++) {
         size_t next;
         if (skip_wire_name(req, req_len, q_end, &next) != 0 || next + 4 > req_len) {
             qd_keep = 0;
@@ -4580,12 +4590,12 @@ int dns_build_error_response(const uint8_t *req, size_t req_len, uint8_t *res, s
     return offset;
 }
 
-int dns_build_badvers_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
-                               uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
+int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
+                                  uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
     /* RFC 6891 §6.1.3: 応答の VERSION はこのサーバーが実装する最大 (0)。BADVERS = 16 は
      * 拡張 RCODE 1 (上位 8 ビット) とヘッダの RCODE 0 (下位 4 ビット) で表す */
     edns->version = 0;
-    return dns_build_error_response(req, req_len, res, max_res_len, 0, 1, qd_keep, edns, is_tcp, cfg);
+    return dns_build_error_response_qs(qs, req, req_len, res, max_res_len, 0, 1, qd_keep, edns, is_tcp, cfg);
 }
 
 size_t dns_truncate_keep_opt(uint8_t *res, size_t res_len, size_t q_end) {
@@ -5475,11 +5485,12 @@ bool wire_question_name_compressed(const uint8_t *buf, size_t len) {
 }
 
 /* BIND 9.20 getquestions() (lib/dns/message.c) over the question section of req: true when it is good; *n_read is the number of questions read before
- * the first bad one (all of them when it is good).  The header is there (req_len >= 12). */
-static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *n_read) {
+ * the first bad one (all of them when it is good), *end (when not NULL) the offset after them.  The header is there (req_len >= 12). */
+static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *n_read, size_t *end) {
     const uint8_t opcode = (req[2] >> 3) & 0x0F;
     const uint16_t qd = (uint16_t)((req[4] << 8) | req[5]);
     *n_read = 0;
+    if (end) *end = DNS_HEADER_SIZE;
     if (qd == 0) return true;
     if (wire_question_name_compressed(req, req_len)) return false;   /* KariDNS: X-15, RFC 1035 §4.1.4 */
     char first[DNS_NAME_TEXT_SIZE], name[DNS_NAME_TEXT_SIZE];
@@ -5504,23 +5515,35 @@ static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *
         if (qd > 1) seen[type / 64] |= 1ULL << (type % 64);
         p = next + 4;
         *n_read = (uint16_t)(i + 1);
+        if (end) *end = p;
     }
     return true;
 }
 
 bool dns_question_section_ok(const uint8_t *req, size_t req_len) {
     uint16_t n;
-    return req && req_len >= DNS_HEADER_SIZE && question_section_walk(req, req_len, &n);
+    return req && req_len >= DNS_HEADER_SIZE && question_section_walk(req, req_len, &n, NULL);
 }
 
 uint16_t dns_error_qd_echo(const uint8_t *req, size_t req_len) {
-    if (!req || req_len < DNS_HEADER_SIZE) return 0;
+    dns_qsection_t qs;
+    dns_question_section_check(req, req_len, &qs);
+    return qs.echo;
+}
+
+void dns_question_section_check(const uint8_t *req, size_t req_len, dns_qsection_t *out) {
+    out->ok = false;
+    out->echo = 0;
+    out->n_read = 0;
+    out->read_end = DNS_HEADER_SIZE;
+    if (!req || req_len < DNS_HEADER_SIZE) return;
+    uint16_t n;
+    out->ok = question_section_walk(req, req_len, &n, &out->read_end);
+    out->n_read = n;
     const uint8_t opcode = (req[2] >> 3) & 0x0F;
     /* dns_message_reply(): a question section only for QUERY and NOTIFY; UPDATE keeps its zone section (it clears from the prerequisites) */
-    if (opcode != 0 && opcode != 4 && opcode != 5) return 0;
-    uint16_t n;
-    const bool ok = question_section_walk(req, req_len, &n);
-    return ok || opcode == 5 ? n : 0;                   /* (UPDATE: the zone names read before the bad one) */
+    if (opcode != 0 && opcode != 4 && opcode != 5) return;
+    out->echo = out->ok || opcode == 5 ? n : 0;         /* (UPDATE: the zone names read before the bad one) */
 }
 
 /* ---- the shape of an AXFR / IXFR request (dns_wire.h) ---- */
