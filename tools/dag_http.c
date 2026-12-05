@@ -102,8 +102,8 @@ int parse_http_status_code(const uint8_t *buf, size_t len) {
 // http_buf/http_len: 受信済みの生HTTPレスポンス
 // resp/resp_cap: デコード結果(DNSメッセージ)の出力バッファ
 // 戻り値: 成功時はデコードしたバイト数(>=0)。未完了・不正フォーマット時は -1。
-ssize_t decode_http_response_body(const uint8_t *http_buf, size_t http_len,
-                                  uint8_t *resp, size_t resp_cap) {
+static ssize_t decode_http_core(const uint8_t *http_buf, size_t http_len,
+                                uint8_t *resp, size_t resp_cap, bool at_eof) {
     if (!http_buf || http_len < 16 || !resp || resp_cap == 0) return -1;
 
     const uint8_t *hdr_end_u8 = memmem(http_buf, http_len, "\r\n\r\n", 4);
@@ -201,10 +201,22 @@ ssize_t decode_http_response_body(const uint8_t *http_buf, size_t http_len,
         if (cl_val > resp_cap) return -1;
         if (body_len < cl_val) return -1;
         if (cl_val < body_len) body_len = cl_val;
+    } else if (!at_eof) {
+        return -1; /* delimited by the close of the connection: the body is not complete yet */
     }
 
     if (body_len > resp_cap) return -1;
     if (body_offset > http_len || body_len > http_len - body_offset) return -1;
     memcpy(resp, http_buf + body_offset, body_len);
     return (ssize_t)body_len;
+}
+
+ssize_t decode_http_response_body(const uint8_t *http_buf, size_t http_len,
+                                  uint8_t *resp, size_t resp_cap) {
+    return decode_http_core(http_buf, http_len, resp, resp_cap, true);
+}
+
+ssize_t decode_http_response_body_partial(const uint8_t *http_buf, size_t http_len,
+                                          uint8_t *resp, size_t resp_cap) {
+    return decode_http_core(http_buf, http_len, resp, resp_cap, false);
 }

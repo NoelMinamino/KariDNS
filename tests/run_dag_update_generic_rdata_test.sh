@@ -77,12 +77,36 @@ absent "yxrrset prerequisite: 1500 octets (3000+ chars, was cut at 511): no erro
 check "yxrrset prerequisite: 1500 octets: RDLENGTH 1500 (05dc)" "$OUT" "05 dc 00 01 02"
 # overflow is an explicit error, nothing is truncated or sent
 HEX=$(awk 'BEGIN { for (i = 0; i < 70000; i++) printf "0 " }')
+# the operand is one argument of 140 KB; Linux refuses an argument over 128 KiB (MAX_ARG_STRLEN) before dag runs: the checks need a system that takes it
+if env true "$HEX x" 2>/dev/null; then
 OUT=$(run --update-add "x.example.test 300 IN TYPE65534 \\# 70000 $HEX")
 check "update-add: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the update-add operand"
 OUT=$(run --update-del-exact "x.example.test IN TYPE65534 \\# 70000 $HEX")
 check "update-del-exact: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the update-del-exact operand"
 OUT=$(run --prereq-yxrrset "x.example.test TYPE65534 \\# 70000 $HEX")
 check "yxrrset prerequisite: more tokens than the limit is an explicit error" "$OUT" "too many tokens in the yxrrset prerequisite operand"
+else
+    echo "  [SKIP] more tokens than the limit (3 checks): this system does not pass an argument of 140 KB (Linux: MAX_ARG_STRLEN is 128 KiB)"
+fi
+
+# an --update-del after an operand that leaves less than the name plus 10 octets of room: the 10 octets after the
+# name used to be written past the 65535-octet packet buffer (stack overflow, found by ASan); now the room is
+# checked after the name and the operation is dropped with a warning
+HEX=$(awk 'BEGIN { for (i = 0; i < 65473; i++) printf "00" }')
+OUT=$(run +nohexdump --update-add "a.example 300 IN TYPE65534 \\# 65473 $HEX" --update-del "x.example")
+check "update-del that does not fit after a huge update-add is dropped with a warning" "$OUT" "packet buffer full, dropping remaining update ops"
+absent "update-del that does not fit: no sanitizer report" "$OUT" "AddressSanitizer"
+
+# the same for the prerequisites: a name that was written but whose 10 octets do not fit must not stay in the packet (the message was longer by
+# the name, with a name and no record)
+HEX=$(awk 'BEGIN { for (i = 0; i < 65460; i++) printf "00" }')
+OUT1=$(run --prereq-yxrrset "a.example.test TYPE65534 \\# 65460 $HEX")
+OUT2=$(run --prereq-yxrrset "a.example.test TYPE65534 \\# 65460 $HEX" --prereq-yxdomain "zz.other.test")
+check "a prerequisite that does not fit is dropped with a warning" "$OUT2" "packet buffer full, dropping remaining prereqs"
+LEN1=$(printf '%s\n' "$OUT1" | grep -m1 -o '[0-9][0-9]* bytes')
+LEN2=$(printf '%s\n' "$OUT2" | grep -m1 -o '[0-9][0-9]* bytes')
+if [ -n "$LEN1" ] && [ "$LEN1" = "$LEN2" ]; then echo "  [ OK ] ...and its name is not left in the message ($LEN1)"
+else FAILS=$((FAILS + 1)); echo "  [FAIL] the message is '$LEN2' long with the dropped prerequisite, '$LEN1' without"; fi
 
 if [ "$FAILS" -eq 0 ]; then echo "PASS: run_dag_update_generic_rdata_test"; exit 0; fi
 echo "FAIL: $FAILS check(s)"

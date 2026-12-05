@@ -599,11 +599,14 @@ size_t build_query_packet(uint8_t *pkt, size_t max_len,
                 default: continue;
             }
 
+            const uint16_t name_start = offset;
             if (write_dns_name_str(pkt, &offset, name, &comp_ctx, max_len) != 0) {
                 fprintf(stderr, "warning: failed to encode prereq name '%s', skipping\n", name);
+                offset = name_start;
                 continue;
             }
             if ((size_t)offset + 10 > max_len) {
+                offset = name_start;   /* the name that does not fit is not left in the packet */
                 fprintf(stderr, "warning: packet buffer full, dropping remaining prereqs\n");
                 break;
             }
@@ -705,7 +708,14 @@ size_t build_query_packet(uint8_t *pkt, size_t max_len,
                             continue;
                         }
                     }
+                    uint16_t name_start = offset;
                     if (write_dns_name_str(pkt, &offset, name, &comp_ctx, max_len) == 0) {
+                        if ((size_t)offset + 10 > max_len) { /* the name took the room the 10 bytes after it need */
+                            offset = name_start;
+                            fprintf(stderr, "warning: packet buffer full, dropping remaining update ops\n");
+                            free(buf);
+                            break;
+                        }
                         pkt[offset++] = type >> 8; pkt[offset++] = type & 0xFF;
                         pkt[offset++] = 0x00; pkt[offset++] = 255; /* Class ANY */
                         pkt[offset++] = 0x00; pkt[offset++] = 0x00; pkt[offset++] = 0x00; pkt[offset++] = 0x00; /* TTL 0 */

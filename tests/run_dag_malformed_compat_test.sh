@@ -103,6 +103,9 @@ run opcode-status;      has ";; Warning: Opcode mismatch: expected QUERY, got ST
 run opcode-unassigned;  has ";; Warning: Opcode mismatch: expected QUERY, got RESERVED3" && ok
 run short-header;       has ";; Warning: short (< header size) message received" && has "$REACH" && ok
 run flag-no-qr;         has ";; Warning: query response not set" && has "Got answer" && ok
+# "missing question section": dig does not say it for +header-only (the query had none), and says it for a plain query
+run no-question;        has ";; missing question section" && ok
+run no-question +header-only; hasnt ";; missing question section" && ok
 # names that make the message unusable (compression-deep-chain: 60 pointers in a row that point at pointers;
 # BIND 9.20.30, CVE-2026-19630, follows at most 2 of them, dig 9.20.29 followed them all)
 for sc in compression-loop compression-indirect-loop compression-forward-ptr compression-deep-chain; do

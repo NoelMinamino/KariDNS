@@ -1448,7 +1448,9 @@ QNAME/QTYPE (or its \fBall\-per\-second\fR budget) is already exhausted.
 \fBexempt\-clients { <addr/cidr>; ... };\fR
 \fIDefault:\fR none
 .br
-\fIDescription:\fR Clients that are never limited.
+\fIDescription:\fR Clients that are never limited. Only addresses and CIDR
+prefixes: a named ACL, a negation or a nested list is an error (BIND accepts an
+address match list here).
 .PP
 Negative or non-numeric values are ignored with a warning; unknown keys are
 ignored with a warning.

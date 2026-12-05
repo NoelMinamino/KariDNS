@@ -422,7 +422,7 @@ Every value is an integer from 0 to 2147483647 (`window` from 1, the prefix leng
 | `slip <n>;` | `2` | Every *n*-th limited UDP response is sent truncated (TC=1) instead of being dropped; `0` drops all. |
 | `log-only yes\|no;` | `no` | Only log what would be limited; nothing is dropped, and the dropped / slipped counters do not count it. |
 | `early-drop yes\|no;` | `no` | For `type program` zones: drop UDP queries before they are passed to the program when the client's budget for a positive answer to this QNAME/QTYPE (or its `all-per-second` budget) is already exhausted. |
-| `exempt-clients { <addr/cidr>; ... };` | none | Clients that are never limited. |
+| `exempt-clients { <addr/cidr>; ... };` | none | Clients that are never limited. Only addresses and CIDR prefixes: a named ACL, a negation or a nested list is an error (BIND accepts an address match list here). |
 
 Negative or non-numeric values are ignored with a warning; unknown keys are ignored with a warning.
 

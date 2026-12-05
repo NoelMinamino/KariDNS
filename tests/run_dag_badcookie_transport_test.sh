@@ -147,6 +147,78 @@ fi
 
 cleanup
 
+# 4. A zone transfer over TCP is not retried on BADCOOKIE: dig (bin/dig/dighost.c recv_done()) retries only when the lookup is not in TCP mode, so the
+# answer is a failed transfer.  Scripted TCP server: the first connection answers BADCOOKIE with a server cookie, the second a 3-message AXFR.
+#
+if [ "$DAG" = "dig" ]; then
+    run_skip "a zone transfer over TCP is not retried on BADCOOKIE"
+else
+    MOCK_DIR="/tmp/dag_badcookie_axfr_$$"
+    mkdir -p "$MOCK_DIR"
+    PORT_BC=$((PORT + 1))
+    cat << 'PL_EOF' > "$MOCK_DIR/mock_badcookie_axfr.pl"
+use strict;
+use warnings;
+use Socket;
+
+my $port = $ARGV[0] or die "Usage: $0 <port>\n";
+socket(my $srv, PF_INET, SOCK_STREAM, getprotobyname('tcp')) or die "socket: $!";
+setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
+bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+listen($srv, SOMAXCONN) or die "listen: $!";
+
+my $soa_rd = "\x03ns1\x07example\x03com\x00\x0ahostmaster\x07example\x03com\x00" . pack("NNNNN", 5, 7200, 3600, 1209600, 300);
+sub soa { return "\x07example\x03com\x00" . pack("nnNn", 6, 1, 300, length($soa_rd)) . $soa_rd; }
+sub arec { my ($l, $x) = @_; return chr(length($l)) . $l . "\x07example\x03com\x00" . pack("nnNn", 1, 1, 300, 4) . pack("C4", 192, 0, 2, $x); }
+sub msg { my ($qid, $q, @rr) = @_; my $m = $qid . pack("nnnnn", 0x8400, defined $q ? 1 : 0, scalar(@rr), 0, 0) . (defined $q ? $q : "") . join("", @rr); return pack("n", length($m)) . $m; }
+
+my $n = 0;
+while (my $client = accept(my $conn, $srv)) {
+    $n++;
+    my $lb;
+    if (read($conn, $lb, 2) == 2) {
+        my $ql = unpack("n", $lb);
+        my $query;
+        if (read($conn, $query, $ql) == $ql) {
+            my $qid = substr($query, 0, 2);
+            # question = name + type + class: walk the labels
+            my $off = 12;
+            while (ord(substr($query, $off, 1)) != 0) { $off += ord(substr($query, $off, 1)) + 1; }
+            my $q = substr($query, 12, $off + 1 + 4 - 12);
+            if ($n % 2 == 1) {   # the first connection of every dag run
+                # BADCOOKIE (RCODE 23 = extended 1, low 7) with a server cookie
+                my ($cc) = ($query =~ /\x00\x0a\x00\x08(.{8})/s);
+                $cc = "\x01\x02\x03\x04\x05\x06\x07\x08" unless defined $cc;
+                my $opt = "\x00" . pack("nnNn", 41, 4096, 0x01000000, 4 + 16) . pack("nn", 10, 16) . $cc . "\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8";
+                my $m = $qid . pack("nnnnn", 0x8400 | 7, 1, 0, 0, 1) . $q . $opt;
+                syswrite($conn, pack("n", length($m)) . $m);
+            } else {
+                for my $m (msg($qid, $q, soa(), arec("one", 1)), msg($qid, undef, arec("two", 2)), msg($qid, undef, arec("three", 3), soa())) {
+                    syswrite($conn, $m);
+                    select(undef, undef, undef, 0.1);
+                }
+            }
+        }
+    }
+    close($conn);
+}
+PL_EOF
+    perl "$MOCK_DIR/mock_badcookie_axfr.pl" "$PORT_BC" &
+    MOCK_BC_PID=$!
+    kari_wait_tcp_port "$PORT_BC" || true
+    echo -n "Test: a zone transfer over TCP is not retried on BADCOOKIE (dig retries only when not in TCP mode) ... "
+    OUT=$("$DAG" @127.0.0.1 -p "$PORT_BC" example.com AXFR +cookie=0102030405060708 +showbadcookie +nohexdump +timeout=3 2>&1 || true)
+    if echo "$OUT" | grep -q "Transfer failed" && ! echo "$OUT" | grep -q "BADCOOKIE, retrying" && ! echo "$OUT" | grep -q "three\.example\.com"; then
+        echo "OK"
+    else
+        echo "FAILED"
+        echo "$OUT" | sed 's/^/    /'
+        FAILED=$((FAILED + 1))
+    fi
+    kill -9 "$MOCK_BC_PID" 2>/dev/null || true
+    rm -rf "$MOCK_DIR"
+fi
+
 echo "========================================================="
 if [ "$FAILED" -eq 0 ]; then
     echo "🎉 ALL BADCOOKIE / EXPIRE / KEEPOPEN TESTS PASSED!"

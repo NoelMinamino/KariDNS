@@ -2179,6 +2179,7 @@ KARIDNS_TOOL_FN bool print_one_rr(const uint8_t *pkt, size_t pkt_len, size_t *of
         return true;
     }
 
+    axfr_count_rr(axfr_state);
     if (type == 6) {
         check_axfr_soa(axfr_state, pkt, pkt_len, name, &pkt[hdr], rdlen);
         if (axfr_state && axfr_state->is_axfr && axfr_state->soa_seen_count > 1 && dopt && dopt->onesoa) {
@@ -2702,14 +2703,18 @@ static void dig_hexdump(const uint8_t *pkt, size_t len) {
 }
 
 /* 見出しより前に出す診断 (dig と同じ順)。メッセージを表示できないとき (Got bad packet) は true */
-bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps) {
+bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, int xfr_msg, bool header_only) {
     if (ps->fatal) {
         printf(";; Got bad packet: %s\n%zu bytes\n", ps->fatal, len);
         dig_hexdump(pkt, len);
         return true;
     }
     if (ps->malformed) printf(";; Warning: Message parser reports malformed message packet.\n");
-    if (len >= 12 && pkt[4] == 0 && pkt[5] == 0) printf(";; missing question section\n");
+    /* dig (recv_done()): of a zone transfer only the first message is checked (the others have no question section); otherwise not with
+     * +header-only and not for an opcode other than QUERY.  xfr_msg: 0 no transfer, 1 its first message, 2 a later one */
+    if (len >= 12 && pkt[4] == 0 && pkt[5] == 0 &&
+        (xfr_msg ? xfr_msg == 1 : (!header_only && ((pkt[2] >> 3) & 0x0F) == 0)))
+        printf(";; missing question section\n");
     return false;
 }
 
@@ -2774,7 +2779,7 @@ static bool dag_check_answer(const uint8_t *q, size_t qlen, const uint8_t *r, si
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt) {
     dag_parse_t ps;
     dag_parse_message(pkt, pkt_len, &ps);
-    if (!dopt->parse_diag_done && print_parse_diagnostics(pkt, pkt_len, &ps)) return;
+    if (!dopt->parse_diag_done && print_parse_diagnostics(pkt, pkt_len, &ps, axfr_state && axfr_state->is_axfr ? (axfr_state->rr_count > 0 ? 2 : 1) : 0, dopt->query_header_only)) return;
     if (ps.fatal) return;
     size_t extra_bytes = pkt_len - ps.end;
     uint16_t qid = (pkt[0] << 8) | pkt[1];
@@ -2810,9 +2815,6 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
             axfr_state->failed = true;
             axfr_state->axfr_complete = true;
             return;
-        }
-        if (axfr_state->is_ixfr && ancount == 1 && axfr_state->soa_seen_count == 1) {
-            axfr_state->axfr_complete = true;
         }
         return;
     }
@@ -3260,6 +3262,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         axfr_state_t axfr_state = {0};
         axfr_state.is_axfr = (qtype == 252 || qtype == 251);
         axfr_state.is_ixfr = (qtype == 251);
+        axfr_state.req_serial = qo->ixfr_serial;
 
 
         /* dig と同じく、コマンド行の見出しと (dag 独自の) クエリのダンプは最初に何かを表示する時点で出す:
@@ -3346,8 +3349,10 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             parse_edns_opt(resp, n, (resp[4] << 8) | resp[5], (resp[6] << 8) | resp[7], (resp[8] << 8) | resp[9],
                            (resp[10] << 8) | resp[11], &bc_edns);
             if (response_full_rcode(resp, (size_t)n) != 23 || !bc_edns.has_cookie || bc_edns.server_cookie_len == 0) break;
-            if (bc_round == 1 && use_tcp) break;
-            if (dopt->show_badcookie_msg) {
+            if (!dag_badcookie_retry_allowed(use_tcp, eff_qo.use_tls, eff_qo.use_doh)) break;   /* a zone transfer, +tcp, DoT and DoH are not retried, as in dig */
+            /* not for a zone transfer (as BADVERS below): printing the discarded answer as a transfer would end it with
+             * "; Transfer failed." and mark the retried transfer as failed */
+            if (dopt->show_badcookie_msg && !axfr_state.is_axfr) {
                 show_discarded_answer(resp, (size_t)n, &axfr_state, qo, dopt, qname, qtype_s, server, port, use_tcp,
                                       pkt, pkt_len, no_hexdump_query, &preamble_done, &start_ts);
             }
@@ -3446,7 +3451,8 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         do {
             if (n >= 2) {
                 uint16_t resp_id = (resp[0] << 8) | resp[1];
-                uint16_t expected_id = (qo->qid_override >= 0) ? (uint16_t)(qo->qid_override & 0xFFFF) : qo->query_id;
+                /* the ID of the message actually sent (a --hex payload carries its own ID) */
+                uint16_t expected_id = pkt_len >= 2 ? (uint16_t)((pkt[0] << 8) | pkt[1]) : 0;
                 if (resp_id != expected_id) {
                     fprintf(stderr, ";; Warning: ID mismatch: expected %u, got %u\n", expected_id, resp_id);
                 }
@@ -3523,7 +3529,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             if (!preamble_done && !dopt->yaml && !axfr_state.is_axfr) {
                 dag_parse_t ps0;
                 dag_parse_message(resp, (size_t)n, &ps0);
-                if (print_parse_diagnostics(resp, (size_t)n, &ps0)) {
+                if (print_parse_diagnostics(resp, (size_t)n, &ps0, 0, dopt->query_header_only)) {
                     bad_packet = true;
                     break;
                 }
@@ -3566,6 +3572,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                     /* dig +yaml は転送の応答を RR だけで出す (OPT 疑似セクションと質問は出さない) */
                     display_opts_t xfr_dopt = *dopt;
                     xfr_dopt.show_comments = xfr_dopt.show_question = false;
+                    axfr_scan_message(&axfr_state, resp, (size_t)n);   /* the end of the transfer (the other output modes find it while printing) */
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, &xfr_dopt);
                 } else if (dopt->yaml) {
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, dopt);
@@ -3592,6 +3599,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                         uint16_t type = (resp[nxt]<<8)|resp[nxt+1];
                         uint32_t ttl = ((uint32_t)resp[nxt+4]<<24)|((uint32_t)resp[nxt+5]<<16)|((uint32_t)resp[nxt+6]<<8)|resp[nxt+7];
                         uint16_t rdlen = (resp[nxt+8]<<8)|resp[nxt+9];
+                        axfr_count_rr(&axfr_state);
                         if (type == 6) {
                             check_axfr_soa(&axfr_state, resp, n, name, &resp[nxt], rdlen);
                             if (axfr_state.is_axfr && axfr_state.soa_seen_count > 1 && dopt && dopt->onesoa) {
@@ -3615,9 +3623,6 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                         printf("\n");
                         off = nxt+10+rdlen;
                     } else break;
-                }
-                if (axfr_state.is_ixfr && ancount == 1 && axfr_state.soa_seen_count == 1) {
-                    axfr_state.axfr_complete = true;
                 }
             }
 
@@ -5220,9 +5225,9 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strncmp(arg, "+qid=", 5) == 0) {
             spec->qo.qid_override = atoi(arg + 5);
         } else if (strcmp(arg, "+header-only") == 0) {
-            spec->qo.header_only = true;
+            spec->qo.header_only = spec->dopt.query_header_only = true;
         } else if (strcmp(arg, "+noheader-only") == 0) {
-            spec->qo.header_only = false;
+            spec->qo.header_only = spec->dopt.query_header_only = false;
         } else if (strcmp(arg, "+keepalive") == 0) {
             spec->qo.want_opt = true; spec->qo.send_keepalive = true;
         } else if (strcmp(arg, "+nokeepalive") == 0) {

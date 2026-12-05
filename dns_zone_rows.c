@@ -161,7 +161,20 @@ bool zrows_load_zone_text(const char *text, size_t len, const char *path, const 
     parse_context_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.base_dir = base_dir;
-    ctx.default_origin = ".";
+    /* a zone file without $ORIGIN is relative to the zone it is read for, as in BIND (named-checkzone, the zone's name): an origin of "."
+     * would make every relative name wrong (or drop it as out of the zone) */
+    char origin0[DNS_NAME_TEXT_SIZE + 2];
+    snprintf(origin0, sizeof(origin0), "%s", apex_override && apex_override[0] ? apex_override : ".");
+    size_t olen = strlen(origin0);
+    if (olen > 0 && origin0[olen - 1] != '.') origin0[olen++] = '.', origin0[olen] = '\0';
+    ctx.default_origin = arena_strdup(arena, origin0);   /* (the arena: a record at "@" keeps a pointer to the origin) */
+    if (!ctx.default_origin) {
+        free(base_dir);
+        free(root_path);
+        zone_arena_destroy(arena);
+        snprintf(err, errlen, "out of memory");
+        return false;
+    }
     ctx.is_standalone_mode = true;
     ctx.err_out = &perr;
     ctx.visited_paths = visited_paths;
@@ -436,7 +449,7 @@ static const zrows_field_t zrows_field_table[] = {
     { 33, 3, 3, ZF_NAME | ZF_EXPAND | ZF_NODOT },       /* SRV: target */
     { 35, 5, 5, ZF_NAME | ZF_EXPAND },                  /* NAPTR: replacement */
     { 36, 1, 1, ZF_NAME | ZF_EXPAND },                  /* KX */
-    { 38, 2, 2, ZF_NAME | ZF_EXPAND },                  /* A6: prefix name (only with a prefix length above 0) */
+    { 38, 1, 2, ZF_NAME | ZF_EXPAND },                  /* A6: prefix name (only with a prefix length above 0; field 1 for a prefix of 128, else field 2) */
     { 39, 0, 0, ZF_NAME | ZF_EXPAND | ZF_NODOT },       /* DNAME */
     { 45, 3, 3, ZF_NAME | ZF_EXPAND },           /* IPSECKEY: gateway (only of gateway type 3; RFC 4025 section 2.5) */
     { 24, 7, 7, ZF_ABS },                               /* SIG: signer (the parser expands no name here: a BIND file needs it absolute) */
@@ -480,7 +493,10 @@ unsigned zrows_field_flags(const dns_record_t *r, int j) {
     if (f & ZF_EXPAND) {                            /* the fields whose meaning depends on another field */
         switch (r->type_code) {
         case 38:                                    /* A6: the prefix name is there only for a prefix length above 0 */
-            if ((uint8_t)atoi(r->rdata[0]) == 0) f &= ~(ZF_NAME | ZF_EXPAND);
+            {
+                const int plen = atoi(r->rdata[0]);
+                if (plen == 0 || j != (plen < 128 ? 2 : 1)) f &= ~(ZF_NAME | ZF_EXPAND);   /* the name follows the address suffix, which a prefix of 128 does not have */
+            }
             break;
         case 45:
             if (!zrows_type_is_3(r->rdata[1])) f &= ~(ZF_NAME | ZF_EXPAND);
@@ -867,7 +883,7 @@ bool zrows_make_presigned(zrows_t *o, char *err, size_t errlen) {
         return true;                                     /* written as ordinary rows */
     }
     bool mode3 = n3 > 0;
-    char meta[300] = "";
+    char meta[600] = "";                                 /* "alg flags iterations salt": three numbers and a salt of at most 255 octets (510 hex digits) */
     presigned_n3param_t np;
     memset(&np, 0, sizeof(np));
     if (mode3) {
@@ -885,7 +901,10 @@ bool zrows_make_presigned(zrows_t *o, char *err, size_t errlen) {
             return false;
         }
         for (char *p = salt; *p; p++) *p = (char)tolower((unsigned char)*p);
-        snprintf(meta, sizeof(meta), "%u %u %u %s", a, nf, it, salt);
+        if (snprintf(meta, sizeof(meta), "%u %u %u %s", a, nf, it, salt) >= (int)sizeof(meta)) {
+            snprintf(err, errlen, "zone '%s': the NSEC3PARAM salt is too long", o->zone);
+            return false;
+        }
         const char *why = "";
         if (!presigned_parse_n3param(meta, &np, &why)) {
             snprintf(err, errlen, "zone '%s': %s", o->zone, why);
