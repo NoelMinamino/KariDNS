@@ -36,12 +36,15 @@ id() {
     command id "$@"
 }
 install() { echo "install $*" >> "$RC_LOG"; }
+kill() { echo "kill $*" >> "$RC_LOG"; }
+warn() { echo "${name}: WARNING: $*" >&2; }
 EOF
 mkdir "$T/bin"
 printf '#!/bin/sh\necho "karicheck $*" >> "$RC_LOG"\nexit "${KARICHECK_EXIT:-0}"\n' > "$T/bin/karicheck"
 printf '#!/bin/sh\necho "karictl $*" >> "$RC_LOG"\n' > "$T/bin/karictl"
 chmod 755 "$T/bin/karicheck" "$T/bin/karictl"
 sed -e "s|^\. /etc/rc.subr$|. $T/rc.subr|" -e "s|/usr/local/bin/karicheck|$T/bin/karicheck|g" -e "s|/usr/local/bin/karictl|$T/bin/karictl|g" \
+    -e "s|^pidfile=\"/var/run/karidns/karidns.pid\"|pidfile=\"$T/karidns.pid\"|" -e "s|^_karidns_pid_owner=0 |_karidns_pid_owner=$(id -u) |" \
     "$ROOT/packaging/freebsd/rc.d/karidns" > "$T/karidns"
 grep -q "^\. $T/rc.subr$" "$T/karidns" || { echo "  [FAIL] the rc script does not source /etc/rc.subr"; exit 1; }
 grep -q '/usr/local/bin/kari' "$T/karidns" && { echo "  [FAIL] the rc script still names a program of the host"; exit 1; }
@@ -133,6 +136,27 @@ if pre "root" "$T/nouser.conf" "$T/new" nosuch:wheel; then bad "prestart starts 
 grep -q "$T/new" "$T/log" && bad "...but it made the directory" || ok "...and nothing is made"
 : > "$T/log"
 FAKE_USERS="root karidns" karidns_config=$ROOT/karidns.conf.sample karidns_log_dir=$T/new KARICHECK_EXIT=1 RC_LOG=$T/log sh "$T/karidns" karidns_prestart > "$T/pre.out" 2>&1 && bad "prestart starts when karicheck fails" || { grep -q install "$T/log" && bad "a failed karicheck still made directories" || ok "a failed karicheck stops the start before any directory"; }
+
+echo "-- reload by SIGHUP (no karictl): only the pid of a regular one-line file of root, of a running process (0.7)"
+grep -q "^_karidns_pid_owner=$(id -u) " "$T/karidns" && grep -q "^pidfile=\"$T/karidns.pid\"" "$T/karidns" || bad "the rc script has no pidfile / _karidns_pid_owner line to point at the test"
+chmod 644 "$T/bin/karictl"                       # (not executable: the script falls back to SIGHUP)
+sleep 300 &
+SLP=$!
+rl() { : > "$T/log"; RC_LOG=$T/log timeout 20 sh "$T/karidns" karidns_reload > "$T/rl.out" 2>&1; }
+printf '%s\n' "$SLP" > "$T/karidns.pid"
+rl && grep -qx "kill -HUP $SLP" "$T/log" && ok "the pid of the file is signalled" || bad "reload" "$(cat "$T/rl.out" "$T/log")"
+for p in -1 0 "$SLP $SLP" "1x" "$SLP
+1"; do
+    printf '%s\n' "$p" > "$T/karidns.pid"
+    rl && bad "pid file '$p' accepted" || { [ -z "$(cat "$T/log")" ] && ok "pid file '$(printf '%s' "$p" | tr '\n' '|')': nothing is signalled" || bad "pid file '$p'" "$(cat "$T/log")"; }
+done
+rm -f "$T/karidns.pid" && mkfifo "$T/karidns.pid"
+rl && bad "a FIFO accepted" || { [ -z "$(cat "$T/log")" ] && ok "a FIFO: refused, the reload does not hang" || bad "FIFO" "$(cat "$T/rl.out")"; }
+rm -f "$T/karidns.pid"
+command kill "$SLP" 2>/dev/null; wait "$SLP" 2>/dev/null
+printf '%s\n' "$SLP" > "$T/karidns.pid"
+rl && bad "a process that is gone was signalled" || { grep -q 'is not running' "$T/rl.out" && ok "a process that is gone: not running" || bad "gone" "$(cat "$T/rl.out")"; }
+chmod 755 "$T/bin/karictl"
 
 echo
 echo "=== run_rc_karidns_test: $FAILS failed, $PASS passed ==="
