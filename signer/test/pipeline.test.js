@@ -9,7 +9,7 @@ import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
 import { loadKey } from '../lib/keys.js';
-import { signZone, prepareInput, signingMode, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep } from '../lib/pipeline.js';
+import { signZone, prepareInput, signingMode, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, KEYGEN_TRIES, keyIdsOf, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
 const POOL = (alg) => FX.bind.filter((k) => k.algorithm === alg);
@@ -55,11 +55,12 @@ function setup(conf = SQLITE_CONF, over = {}) {
     async getMeta() { if (state.metaFails) throw new Error('database went away'); return state.meta; },
     async getKeys() { return state.keys; },
     async dropState() { state.dropped++; },
-    async insertKeys(id, keys, requestId) {
+    async insertKeys(id, keys, requestId, done) {
       if (state.insertFails > 0) { state.insertFails--; throw new Error('connection reset'); }
       state.inserted.push(...keys);
       state.insertedAfter = calls.map((c) => c.name);                   // what had run when the keys were stored
       state.insertedFor = requestId;
+      state.insertedDone = done;
       return { xid: 'X1', seq_first: null, seq_last: null, ids: keys.map((_, i) => 40 + i) };
     },
     async storedKeysNote() { return state.note ?? null; },
@@ -602,6 +603,9 @@ test('a key request of kind add: a key is made and stored, the zone is signed by
     assert.deepEqual(names(s.calls), ['keygen']);
     assert.ok(!s.calls[0].argv.includes('-f'));
     assert.deepEqual(s.state.inserted.map((k) => k.flags), [256]);
+    // 0.7 (external audit F-49): the statement that stores the key answers the request (no second key after a crash between two statements)
+    assert.equal(s.state.insertedFor, 8);
+    assert.equal(s.state.insertedDone, out.request.message);
     empty(s.work);
     // a KSK
     const s2 = setup(SQLITE_CONF, { keys: [] });
@@ -610,6 +614,49 @@ test('a key request of kind add: a key is made and stored, the zone is signed by
       assert.equal(o2.status, 'key-added');
       assert.deepEqual(s2.calls[0].argv.slice(0, 5), ['-q', '-a', 'ED25519', '-f', 'KSK']);
     } finally { s2.done(); }
+  } finally { s.done(); }
+});
+
+test('a new key whose algorithm and key tag a key of the zone has is made again (0.7, external audit F-49)', async () => {
+  // the fake dnssec-keygen hands out the keys of the pool in turn: the first is the zone's ZSK already (same algorithm, flags and so key tag)
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), { ...row(POOL(13)[0], 256), id: 2 }] });
+  try {
+    const out = await signZone(s.ctx, { ...JOB, request: { id: 8, kind: 'add', algorithm: 13, bits: null, keyType: 'zsk', nsec: null } });
+    assert.equal(out.status, 'key-added', out.error);
+    assert.deepEqual(names(s.calls), ['keygen', 'keygen'], 'made again once');
+    const had = loadKey('example.test', { flags: 256, content: POOL(13)[0].private });
+    const made = loadKey('example.test', { flags: 256, content: s.state.inserted[0].content });
+    assert.notEqual(made.tag, had.tag);
+    assert.ok(s.logs.some((l) => new RegExp(`the new key has the key tag ${had.tag} of another key of the zone`).test(l)));
+    empty(s.work);
+  } finally { s.done(); }
+  // a key tag that never comes free: the request fails after KEYGEN_TRIES keys, nothing is stored
+  const s2 = setup(SQLITE_CONF, { keys: POOL(13).map((k, i) => ({ ...row(k, 256), id: i + 1 })).concat([{ ...row(KSK, 257), id: 99 }]) });
+  try {
+    const out = await signZone(s2.ctx, { ...JOB, request: { id: 8, kind: 'add', algorithm: 13, bits: null, keyType: 'zsk', nsec: null } });
+    assert.equal(out.status, 'failed');
+    assert.match(out.error, new RegExp(`dnssec-keygen made ${KEYGEN_TRIES} keys in a row whose algorithm and key tag a key of the zone has already`));
+    assert.equal(names(s2.calls).length, KEYGEN_TRIES);
+    assert.deepEqual(s2.state.inserted, []);
+    empty(s2.work);
+  } finally { s2.done(); }
+  // the KSK and the ZSK of one enable request avoid each other as well (keyIdsOf: the rows that can be read)
+  assert.deepEqual([...keyIdsOf('example.test', [row(KSK, 257), { flags: 256, content: 'broken' }])], [`13+${loadKey('example.test', { flags: 257, content: KSK.private }).tag}`]);
+});
+
+test('a zone name too long for the key file names of BIND is refused before anything runs (0.7, external audit F-72)', async () => {
+  const l63 = 'a'.repeat(63);
+  const at = (n) => `${l63}.${l63}.${l63}.${'b'.repeat(n - 3 * 64)}`;
+  assert.equal(at(236).length, 236);
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)] });
+  try {
+    const out = await signZone(s.ctx, { ...JOB, zone: at(236) });
+    assert.equal(out.status, 'failed');
+    assert.match(out.error, new RegExp(`zone name of 236 octets: BIND's key files .* of a zone longer than ${NAME_MAX - 20} octets exceed the file name limit of 255`));
+    assert.deepEqual(s.calls, []);
+    empty(s.work);
+    const ok = await signZone(s.ctx, { ...JOB, zone: at(235) });
+    assert.notEqual(ok.status, 'failed', ok.error);
   } finally { s.done(); }
 });
 

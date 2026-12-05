@@ -24,7 +24,7 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleepMs } from 'node:timers/promises';
 import { canonicalZone } from '../../node/lib/names.js';
 import { zoneSettings } from './config.js';
-import { loadKey, parseKeyStem, STORED_KEYS } from './keys.js';
+import { keptMessage, loadKey, parseKeyStem, STORED_KEYS } from './keys.js';
 import { makeZoneDir, wipeDir, wipeFile, writeSecret } from './workdir.js';
 import { clip } from '../../node/lib/run.js';
 import { checkArgv, exportArgv, importArgv, keygenArgv, parseNsec3param, reloadArgv, signzoneArgv } from './argv.js';
@@ -40,6 +40,11 @@ const fail = (m) => new PipelineError('failed', m);
 
 // the SQLSTATE 40001 and 40P01 messages of PostgreSQL
 export const TRANSIENT_DB_ERROR = /could not serialize access|deadlock detected/;
+
+// The longest file name (NAME_MAX of FreeBSD and Linux).  dnssec-keygen and dnssec-signzone name the key files K<zone>.+<alg>+<tag>.private (and .key),
+// so a zone name longer than NAME_MAX - 20 octets cannot be signed with BIND's tools: refused before anything runs.
+export const NAME_MAX = 255;
+const keyFileName = (zone) => `K${zone}.+000+00000.private`;
 
 // seconds between the attempts to INSERT the keys of a zone that is signed already (about ten minutes in all)
 export const KEY_RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60, 60, 60];
@@ -105,35 +110,66 @@ function toolMessage(name, r) {
   return `${name}: ${clip(text)}`;
 }
 
+// how many keys dnssec-keygen may make for one new key before the run gives up on finding a key tag that the zone has free
+export const KEYGEN_TRIES = 16;
+
+// "<algorithm>+<key tag>" of every key of the rows that can be read: the file names of BIND (K<zone>.+<alg>+<tag>) and the signer's own check
+// (signRun: "two keys of the zone have the same algorithm and key tag") tell keys apart by these two alone
+export function keyIdsOf(zone, rows) {
+  const out = new Set();
+  for (const r of rows) {
+    try {
+      const k = loadKey(zone, r);
+      out.add(`${k.algorithm}+${k.tag}`);
+    } catch { /* a row the run refuses anyway (signRun names it) */ }
+  }
+  return out;
+}
+
 // ctx: { config (parsed), db, run(file, argv, opts), log, tools, work, clock(), sleep(ms) }
-export async function generateKeys(ctx, dir, zone, request) {
+// avoid: keyIdsOf() the keys the zone has.  dnssec-keygen runs in an empty directory, so it cannot see them: a new key whose algorithm and key tag
+// (RFC 4034 appendix B: 16 bits, not unique) are those of a key of the zone, or of a key made before it in this run, is thrown away and made again.
+export async function generateKeys(ctx, dir, zone, request, avoid = new Set()) {
   const out = [];
+  const taken = new Set(avoid);
   for (const ksk of requestedKeys(request)) {
-    const argv = keygenArgv({ zone, algorithm: request.algorithm, bits: request.bits ?? undefined, ksk, dir });
-    const r = await ctx.run(ctx.tools.keygen, argv, { cwd: dir, timeoutMs: 600000 });
-    if (r.code !== 0) throw fail(toolMessage('dnssec-keygen', r));
-    const stem = parseKeyStem(r.stdout, zone);
-    const flags = ksk ? 257 : 256;
-    const content = fs.readFileSync(path.join(dir, `${stem.stem}.private`), 'utf8');
-    // dnssec-keygen's files (with timing metadata) go; the pipeline writes its own from the key, like for every other key
-    wipeFile(path.join(dir, `${stem.stem}.private`));
-    wipeFile(path.join(dir, `${stem.stem}.key`));
-    const key = loadKey(zone, { flags, content });
-    // the tag we compute from the private key must be the one dnssec-keygen put in the file name (RFC 4034 appendix B)
-    if (key.tag !== stem.tag || key.algorithm !== stem.algorithm) throw fail(`the key tag computed for the new key (${key.tag}) is not the one dnssec-keygen chose (${stem.tag})`);
-    out.push({ flags, content: key.private, key });
+    let made = null;
+    for (let tries = 0; !made; tries++) {
+      if (tries >= KEYGEN_TRIES) throw fail(`dnssec-keygen made ${KEYGEN_TRIES} keys in a row whose algorithm and key tag a key of the zone has already`);
+      const argv = keygenArgv({ zone, algorithm: request.algorithm, bits: request.bits ?? undefined, ksk, dir });
+      const r = await ctx.run(ctx.tools.keygen, argv, { cwd: dir, timeoutMs: 600000 });
+      if (r.code !== 0) throw fail(toolMessage('dnssec-keygen', r));
+      const stem = parseKeyStem(r.stdout, zone);
+      const flags = ksk ? 257 : 256;
+      const content = fs.readFileSync(path.join(dir, `${stem.stem}.private`), 'utf8');
+      // dnssec-keygen's files (with timing metadata) go; the pipeline writes its own from the key, like for every other key
+      wipeFile(path.join(dir, `${stem.stem}.private`));
+      wipeFile(path.join(dir, `${stem.stem}.key`));
+      const key = loadKey(zone, { flags, content });
+      // the tag we compute from the private key must be the one dnssec-keygen put in the file name (RFC 4034 appendix B)
+      if (key.tag !== stem.tag || key.algorithm !== stem.algorithm) throw fail(`the key tag computed for the new key (${key.tag}) is not the one dnssec-keygen chose (${stem.tag})`);
+      const id = `${key.algorithm}+${key.tag}`;
+      if (taken.has(id)) {
+        ctx.log.info(`${zone}: the new key has the key tag ${key.tag} of another key of the zone (algorithm ${key.algorithm}): making another`);
+        continue;
+      }
+      taken.add(id);
+      made = { flags, content: key.private, key };
+    }
+    out.push(made);
   }
   return out;
 }
 
 // INSERT new keys: retry with the same keys (the caller keeps them) until it works or the delays run out.  requestId: the request whose message gets the
-// row ids (STORED_KEYS).  -> { error: null, ids } or { error }
-export async function insertKeysWithRetry(ctx, domainId, keys, delays = KEY_RETRY_DELAYS, requestId = null) {
+// row ids (STORED_KEYS); done: instead, the message with which the same statement answers the request (a request of kind add is answered with its key:
+// a crash between the INSERT and a separate answer would leave it pending, and its next run would add a second key).  -> { error: null, ids } or { error }
+export async function insertKeysWithRetry(ctx, domainId, keys, delays = KEY_RETRY_DELAYS, requestId = null, done = null) {
   let lastError = null;
   for (let i = 0; i <= delays.length; i++) {
     try {
       // the INSERT writes change log rows (a trigger on cryptokeys); they are ours, not a reason to sign the zone again
-      const w = await ctx.db.insertKeys(domainId, keys, requestId);
+      const w = await ctx.db.insertKeys(domainId, keys, requestId, done);
       ctx.ownWrites?.add(w);
       return { error: null, ids: w.ids };
     } catch (e) {
@@ -161,6 +197,9 @@ export async function signZone(ctx, job) {
   let settings;
   try {
     zone = canonicalZone(job.zone);
+    if (keyFileName(zone).length > NAME_MAX) {
+      throw new Error(`zone name of ${zone.length} octets: BIND's key files (K<zone>.+<alg>+<tag>.private) of a zone longer than ${NAME_MAX - keyFileName('').length} octets exceed the file name limit of ${NAME_MAX}, so dnssec-keygen and dnssec-signzone cannot sign it`);
+    }
     settings = zoneSettings(ctx.config, zone);
   } catch (e) {
     return { status: 'failed', error: clip(e.message), request: job.request ? { state: 'failed', message: clip(e.message) } : null };
@@ -206,7 +245,7 @@ async function runZone(ctx, job, zone, settings, dir, t0) {
       st.kept = storedKeyIds(await db.storedKeysNote(job.domainId), rows);
       if (!st.kept) throw fail('the zone has cryptokeys rows but no PRESIGNED metadata: the server does not serve such a zone (online signing is not supported); remove the keys, or sign the zone with them first');
     }
-    if (rows.length === 0) st.generated = await generateKeys(ctx, dir, zone, req);
+    if (rows.length === 0) st.generated = await generateKeys(ctx, dir, zone, req);       // (no key to avoid; the new ones avoid each other)
   }
   try {
     return await signRun(ctx, job, zone, settings, dir, t0, st);
@@ -214,7 +253,7 @@ async function runZone(ctx, job, zone, settings, dir, t0) {
     // the keys are in cryptokeys but the zone was not written: the message names them (the request is answered with it; the next enable request finds them)
     if (!st.kept || (e instanceof PipelineError && e.kind !== 'failed')) throw e;
     // (the note first: the message is clipped at its end)
-    throw fail(`the zone is not signed, the new keys are kept (${STORED_KEYS}${st.kept.join(',')}; a new enable request of the zone signs with them): ${e instanceof PipelineError ? e.message : `unexpected error: ${e.message}`}`);
+    throw fail(keptMessage(`${STORED_KEYS}${st.kept.join(',')}`, e instanceof PipelineError ? e.message : `unexpected error: ${e.message}`));
   }
 }
 
@@ -330,10 +369,11 @@ async function reloadZone(ctx, zone, dir) {
 async function addKey(ctx, job, zone, dir, meta) {
   const req = job.request;
   if (!meta.signer) throw fail('the zone is not signed by karidns-signer (no X-KARIDNS-SIGNER metadata): request kind enable first');
-  const generated = await generateKeys(ctx, dir, zone, req);
-  const { error: err } = await insertKeysWithRetry(ctx, job.domainId, generated, ctx.keyRetryDelays);
+  const generated = await generateKeys(ctx, dir, zone, req, keyIdsOf(zone, await ctx.db.getKeys(job.domainId)));
+  const message = `key ${generated[0].key.tag} (algorithm ${generated[0].key.algorithm}, flags ${generated[0].key.flags}) added`;
+  const { error: err } = await insertKeysWithRetry(ctx, job.domainId, generated, ctx.keyRetryDelays, req.id, message);
   if (err) throw fail(`the new key could not be stored: ${clip(err.message, 200)}`);
-  return { status: 'key-added', request: { state: 'done', message: `key ${generated[0].key.tag} (algorithm ${generated[0].key.algorithm}, flags ${generated[0].key.flags}) added` } };
+  return { status: 'key-added', request: { state: 'done', message } };
 }
 
 export const defaultSleep = (ms) => sleepMs(ms);

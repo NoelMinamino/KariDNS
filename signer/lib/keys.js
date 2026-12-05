@@ -22,6 +22,23 @@ export const ALGORITHMS = new Map([
 // The words before the ids in the message of an enable request whose new keys are in cryptokeys while its zone is not signed yet, `stored keys: cryptokeys 12,13`
 // (review W1-L1, 0.7): the database layers write it with the INSERT, pipeline.js reads the ids back to sign with those keys on the next try.
 export const STORED_KEYS = 'stored keys: cryptokeys ';
+// the note itself in a message (a regular expression for JavaScript, SQLite3 and PostgreSQL alike; one group, the whole note)
+export const STORED_KEYS_RE = `(${STORED_KEYS}[0-9]+(,[0-9]+)*)`;
+
+// The message of an enable request that failed while its keys are kept (the note first: a message is clipped at its end).  The database layers use it
+// too, so that a failure recorded later (the zone kept changing, a database error) never loses the note (finishRequest).
+export const KEPT_HEAD = 'the zone is not signed, the new keys are kept (';
+export const KEPT_TAIL = '; a new enable request of the zone signs with them): ';
+export function keptMessage(note, message) {
+  return `${KEPT_HEAD}${note}${KEPT_TAIL}${message}`;
+}
+
+// finishRequest(state 'failed', message) of a request whose message holds the note and the new message does not: the note is kept in front of it.  null: as it is.
+export function keepStoredNote(old, state, message) {
+  if (state !== 'failed' || typeof old !== 'string' || (typeof message === 'string' && message.includes(STORED_KEYS))) return null;
+  const m = new RegExp(STORED_KEYS_RE).exec(old);
+  return m ? keptMessage(m[1], message) : null;
+}
 
 // the BIND names (dnssec-keygen -a) of the algorithms the signer generates
 export function algorithmName(alg) {

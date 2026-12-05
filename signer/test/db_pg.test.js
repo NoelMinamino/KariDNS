@@ -71,15 +71,18 @@ test('a connection error is fatal', async () => {
   assert.equal(fatal.length, 2);
 });
 
-test('zone lock: an advisory lock per schema and zone', async () => {
-  const { db, main } = await open('ks');
-  FakeClient.script = () => ({ rows: [{ ok: true }] });
-  assert.equal(await db.tryLock(42), true);
-  assert.deepEqual(last(main), ['SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok', ['karidns-signer:ks:42']]);
-  await db.unlock(42);
-  assert.deepEqual(last(main), ['SELECT pg_advisory_unlock(hashtextextended($1, 0))', ['karidns-signer:ks:42']]);
-  FakeClient.script = () => ({ rows: [{ ok: false }] });
-  assert.equal(await db.tryLock(43), false);
+test('zone lock: an advisory lock per schema and zone, the schema as the server resolves it', async () => {
+  // 0.7 (external audit F-48): the key took the configured spelling, so `schema` unset and `schema = public` locked the same zone under two keys
+  for (const schema of ['ks', undefined]) {
+    const { db, main } = await open(schema);
+    FakeClient.script = () => ({ rows: [{ ok: true }] });
+    assert.equal(await db.tryLock(42), true);
+    assert.deepEqual(last(main), ["SELECT pg_try_advisory_lock(hashtextextended('karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text, 0)) AS ok", [42]]);
+    await db.unlock(42);
+    assert.deepEqual(last(main), ["SELECT pg_advisory_unlock(hashtextextended('karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text, 0))", [42]]);
+    FakeClient.script = () => ({ rows: [{ ok: false }] });
+    assert.equal(await db.tryLock(43), false);
+  }
 });
 
 test('metadata and keys', async () => {
@@ -101,8 +104,11 @@ test('insertKeys: one statement with arrays, and the transaction id as the write
   const [text, params] = last(main);
   assert.match(text, /^WITH k AS \(INSERT INTO cryptokeys \(domain_id, flags, active, published, content\) SELECT \$1, f, true, true, c FROM unnest\(\$2::int\[\], \$3::text\[\]\) AS t\(f, c\) RETURNING id\)/);
   // review W1-L1: the note goes into the pending request in the same statement as the keys (all or none)
-  assert.match(text, /n AS \(UPDATE karidns_key_requests SET message = \$5::text \|\| \(SELECT ids FROM ids\) WHERE id = \$4 AND state = 'pending' RETURNING 1\) SELECT pg_current_xact_id\(\)::text AS xid, \(SELECT ids FROM ids\) AS ids$/);
-  assert.deepEqual(params, [7, [257, 256], ['K1', 'K2'], 5, 'stored keys: cryptokeys ']);
+  assert.match(text, /n AS \(UPDATE karidns_key_requests SET message = coalesce\(\$6::text, \$5::text \|\| \(SELECT ids FROM ids\)\), state = CASE WHEN \$6::text IS NULL THEN state ELSE 'done' END, done_at = CASE WHEN \$6::text IS NULL THEN done_at ELSE now\(\) END WHERE id = \$4 AND state = 'pending' RETURNING 1\) SELECT pg_current_xact_id\(\)::text AS xid, \(SELECT ids FROM ids\) AS ids$/);
+  assert.deepEqual(params, [7, [257, 256], ['K1', 'K2'], 5, 'stored keys: cryptokeys ', null]);
+  // 0.7 (F-49): a request of kind add is answered by the statement that inserts its key
+  await db.insertKeys(7, [{ flags: 256, content: 'K3' }], 6, 'key 1 added');
+  assert.deepEqual(last(main)[1].slice(3), [6, 'stored keys: cryptokeys ', 'key 1 added']);
   FakeClient.script = () => ({ rows: [] });
   assert.deepEqual(await db.insertKeys(7, []), { xid: null, seq_first: null, seq_last: null, ids: [] });
   assert.equal(last(main)[1][3], null, 'no request: nothing is noted');
@@ -119,12 +125,16 @@ test('key requests and state', async () => {
   assert.equal((await db.pendingRequests(10))[0].zone, 'a.test');
   assert.deepEqual(last(main)[1], [10]);
   await db.finishRequest(3, 'done', 'ok');
-  assert.deepEqual(last(main), ["UPDATE karidns_key_requests SET state = $2, message = $3, done_at = now() WHERE id = $1 AND state = 'pending'", [3, 'done', 'ok']]);
+  // 0.7 (F-17): a failure keeps the note of the keys an earlier step stored (the SQL is run against PostgreSQL by tests/run_signer_pg_sql_test.sh)
+  assert.deepEqual(last(main), [`UPDATE karidns_key_requests SET state = $2::text, message = CASE WHEN $2::text = 'failed' AND strpos(coalesce($3::text, ''), $4::text) = 0 AND substring(message from $5::text) IS NOT NULL THEN $6::text || substring(message from $5::text) || $7::text || coalesce($3::text, '') ELSE $3::text END, done_at = now() WHERE id = $1 AND state = 'pending'`,
+    [3, 'done', 'ok', 'stored keys: cryptokeys ', '(stored keys: cryptokeys [0-9]+(,[0-9]+)*)', 'the zone is not signed, the new keys are kept (', '; a new enable request of the zone signs with them): ']]);
   FakeClient.script = () => ({ rows: [{ domainId: 2, zone: 'a.test', attempts: 1 }] });
   assert.equal((await db.dueZones(1700000000, 8)).length, 1);
   assert.deepEqual(last(main)[1], [1700000000, 8]);
   await db.recordSuccess(2, { signedAt: 10, serial: 5, minExpire: 99, nextDue: 50, durationMs: 7 });
-  assert.deepEqual(last(main)[1], [2, 10, 5, 99, 50, 7]);
+  // 0.7 (F-69): signed_at from the server's clock, the one of karidns_changes.changed_at (not the signer's signedAt)
+  assert.deepEqual(last(main)[1], [2, 5, 99, 50, 7]);
+  assert.match(last(main)[0], /VALUES \(\$1, to_timestamp\(extract\(epoch FROM now\(\)\)::bigint \+ 1\), \$2,/);
   assert.match(last(main)[0], /ON CONFLICT \(domain_id\) DO UPDATE SET signed_at = excluded\.signed_at/);
   await db.dropState(2);
   assert.deepEqual(last(main), ['DELETE FROM karidns_signer_state WHERE domain_id = $1', [2]]);
@@ -163,6 +173,9 @@ test('catch-up and signer zones', async () => {
   assert.match(main.log[0][0], /NOT EXISTS \(SELECT 1 FROM karidns_signer_state/);
   assert.match(main.log[1][0], /c\.changed_at > extract\(epoch FROM s\.signed_at\)/);
   assert.match(main.log[2][0], /split_part\(r\.content, ' ', 3\)::bigint END <> s\.signed_serial/);
+  // 0.7 (F-16): no out-of-range cast of a long word, and a disabled SOA row is not the zone's
+  assert.match(main.log[2][0], /~ '\^\[0-9\]\{1,10\}\$'/);
+  assert.match(main.log[2][0], /AND NOT coalesce\(r\.disabled, false\)/);
   main.log.length = 0;
   FakeClient.script = () => ({ rows: [{ id: 9, name: 'z.test' }] });
   assert.deepEqual(await db.signerZones(Array.from({ length: 5001 }, (_, i) => i)), [{ id: 9, name: 'z.test' }, { id: 9, name: 'z.test' }]);
@@ -192,6 +205,35 @@ test('the change log: the cursor is the xmin of a snapshot, rows are handed out 
   assert.deepEqual(r.rows, []);
   assert.equal(db.seen.size, 0);
   assert.equal(r.cursor, '600');
+});
+
+test('0.7: the change log is read in pages, the cursor moves when a drain ends, a pruned log is a gap (external audit F-50)', async () => {
+  const { db, main } = await open();
+  db.changesPage = 2;
+  let log = [{ seq: 1, xid: '505', d: 4 }, { seq: 2, xid: '506', d: 5 }, { seq: 3, xid: '507', d: 6 }];
+  let xmin = '510';
+  FakeClient.script = (text, p) => {
+    if (/min\(seq\)/.test(text)) return { rows: [{ mn: log.length ? String(Math.min(...log.map((r) => r.seq))) : null, below: log.some((r) => BigInt(r.xid) < BigInt(p[0])) }] };
+    const w = log.filter((r) => BigInt(r.xid) >= BigInt(p[0]) && r.seq > Number(p[1])).slice(0, p[2]);
+    return { rows: w.length ? w.map((r) => ({ xmin, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, seq: null, domainId: null, xid: null }] };
+  };
+  let r = await db.changesSince('500');
+  assert.match(main.log.at(-2)[0], /WHERE xid >= \$1::xid8 AND seq > \$2::bigint ORDER BY seq LIMIT \$3/);
+  assert.deepEqual(main.log.at(-2)[1], ['500', '0', 2]);
+  assert.deepEqual([r.rows.map((x) => x.seq), r.more, r.cursor, r.gap], [[1, 2], true, '500', false], 'a full page: more, the cursor stays');
+  xmin = '520';
+  r = await db.changesSince('500');
+  assert.deepEqual(last(main)[1], ['500', '2', 2], 'the next page starts after the last seq');
+  assert.deepEqual([r.rows.map((x) => x.seq), r.more, r.cursor], [[3], false, '510'], 'the drain ends: the xmin of its first page');
+  r = await db.changesSince('510');
+  assert.deepEqual([r.rows, r.more, r.cursor, r.gap], [[], false, '520', false]);
+  // the log was pruned past the cursor: rows, none below it, the first seq is not 1
+  log = [{ seq: 40, xid: '525', d: 7 }];
+  xmin = '530';
+  r = await db.changesSince('520');
+  assert.deepEqual([r.rows.map((x) => x.seq), r.gap], [[40], true]);
+  r = await db.changesSince('999');
+  assert.equal(r.gap, true, 'a cursor from the future');
 });
 
 test('waiting for a change: a notification wakes it, so does the timeout, close releases every waiter', async () => {

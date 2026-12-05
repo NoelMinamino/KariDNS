@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-05" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1294,6 +1294,42 @@ PostgreSQL 13 to 16 nothing is granted: \fBkaridns\-zone\fR prints a note
 (\fBdb.import.analyze\-denied\fR) and autovacuum refreshes the statistics later.
 .PP
 Nobody gets \fBBYPASSRLS\fR or superuser.
+.PP
+\fBAn owner that is not a superuser (PostgreSQL 16 and later).\fR The documented
+install runs the role scripts as the owner with \fBCREATEROLE\fR, and the
+scripts create the roles they name and \fBkaridns_rls_trusted\fR and
+\fBkaridns_never_commit\fR. PostgreSQL 16 and later make the creator of a role
+(when it is not a superuser) a member of it with \fBADMIN OPTION\fR only
+(\fBINHERIT FALSE\fR, \fBSET FALSE\fR): the owner may grant the role, but
+neither uses its privileges nor may \fBSET ROLE\fR to it. The checks of
+\fBdb/karidns_ext.pgsql.sql\fR that ask whether a session is the API, the signer
+or the check role (\fBis_api_caller()\fR, \fBis_signer_caller()\fR, the audit's
+summary mode, the never-commit triggers) count a membership on PostgreSQL 16 and
+later only when it inherits the role or allows \fBSET ROLE\fR to it, so such an
+owner is the operator (0.7; before, the owner's own writes were refused at
+\fBCOMMIT\fR with "the check role never commits", its SOA inserts as the
+signer's and its grants as the API's). Before 16 every membership counts, and
+there is no such membership. A membership that you give with \fBGRANT ... WITH
+INHERIT FALSE, SET FALSE\fR does not make a role the API, the signer or the
+check role either: give these roles with the default options. Applying
+\fBdb/karidns_ext.pgsql.sql\fR again makes the never-commit triggers of every
+schema with the condition of the server.
+.PP
+\fB\fBTEMPORARY\fB on the database.\fR No KariDNS role needs temporary
+tables. \fBkaridns_auth.bump_serial(schema, domain_id)\fR runs as the owner
+(\fBSECURITY DEFINER\fR) and names tables of the schema it is given, so it
+accepts only a schema whose \fBdomains\fR, \fBrecords\fR and
+\fBkaridns_schema_version\fR are permanent tables of the owner (never a
+temporary schema, where a view could call a function of the caller with the
+owner's rights), and it checks that the principal holds a grant in that schema
+before it reads anything there. Take the right to make temporary objects away
+from everybody as well, so that no role of the API or the tools can make any:
+.PP
+.RS 2
+.nf
+REVOKE TEMPORARY ON DATABASE karidns FROM PUBLIC;
+.fi
+.RE
 .SS What row level security checks
 The API sets \fBSET LOCAL karidns.principal = '<id>'\fR in every transaction;
 the policies read it. A missing, empty or non-numeric setting, a principal that

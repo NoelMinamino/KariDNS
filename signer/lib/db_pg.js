@@ -5,10 +5,12 @@
 // One connection does all the queries, one runs LISTEN karidns_changes.  Queries are serialised (a promise chain), so nothing interleaves; every
 // statement is a single statement (no transaction spans two awaits).
 
-import { STORED_KEYS } from './keys.js';
+import { KEPT_HEAD, KEPT_TAIL, STORED_KEYS, STORED_KEYS_RE } from './keys.js';
 
 const CHUNK = 5000;
 const RETRY_DUES = 16;                  // (recordFailure; scheduler.js backoff() is constant from the 7th failure on)
+const CHANGES_PAGE = 10000;             // rows of the change log read at a time
+const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text";
 
 export class PgDb {
   // Client: pg's Client class; conn: its options; schema: undefined or a checked schema name
@@ -22,7 +24,8 @@ export class PgDb {
     this.tail = Promise.resolve();
     this.waiters = new Set();
     this.seen = new Map();              // seq -> xid of the log rows already handed out whose transaction may still be in the cursor window
-    this.lockKey = (id) => `karidns-signer:${this.schema ?? ''}:${id}`;
+    this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page }
+    this.changesPage = CHANGES_PAGE;    // (the tests make it small)
   }
 
   async open() {
@@ -69,13 +72,15 @@ export class PgDb {
     return this.q(() => this.c.query(text, params));
   }
 
+  // The advisory lock of a zone: its key names the schema the tables are in as the server resolves it (current_schema()), not as the configuration spells
+  // it, so that an instance without `schema` and one with `schema = public` take the same lock for the same zone.
   async tryLock(id) {
-    const r = await this.query('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok', [this.lockKey(id)]);
+    const r = await this.query(`SELECT pg_try_advisory_lock(hashtextextended(${LOCK_KEY}, 0)) AS ok`, [id]);
     return r.rows[0].ok === true;
   }
 
   async unlock(id) {
-    await this.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [this.lockKey(id)]);
+    await this.query(`SELECT pg_advisory_unlock(hashtextextended(${LOCK_KEY}, 0))`, [id]);
   }
 
   async getMeta(id) {
@@ -95,13 +100,16 @@ export class PgDb {
   }
 
   // all keys in one statement: all or none.  Returns the write id (the xid8 of the transaction), so that the change log rows of the INSERT are known as ours, and the
-  // ids of the rows.  requestId: the pending request the keys are for; the same statement writes STORED_KEYS and the ids into its message (pipeline.js, review W1-L1).
-  async insertKeys(id, keys, requestId = null) {
+  // ids of the rows.  requestId: the pending request the keys are for; the same statement writes STORED_KEYS and the ids into its message (pipeline.js, review W1-L1),
+  // or, with `done` (a request of kind add), answers the request with that message.
+  async insertKeys(id, keys, requestId = null, done = null) {
     const r = await this.query(`WITH k AS (INSERT INTO cryptokeys (domain_id, flags, active, published, content) SELECT $1, f, true, true, c FROM unnest($2::int[], $3::text[]) AS t(f, c) RETURNING id),
         ids AS (SELECT string_agg(id::text, ',' ORDER BY id) AS ids FROM k),
-        n AS (UPDATE karidns_key_requests SET message = $5::text || (SELECT ids FROM ids) WHERE id = $4 AND state = 'pending' RETURNING 1)
+        n AS (UPDATE karidns_key_requests SET message = coalesce($6::text, $5::text || (SELECT ids FROM ids)),
+                state = CASE WHEN $6::text IS NULL THEN state ELSE 'done' END, done_at = CASE WHEN $6::text IS NULL THEN done_at ELSE now() END
+              WHERE id = $4 AND state = 'pending' RETURNING 1)
       SELECT pg_current_xact_id()::text AS xid, (SELECT ids FROM ids) AS ids`,
-    [id, keys.map((k) => k.flags), keys.map((k) => k.content), requestId, STORED_KEYS]);
+    [id, keys.map((k) => k.flags), keys.map((k) => k.content), requestId, STORED_KEYS, done]);
     return { xid: r.rows[0]?.xid ?? null, seq_first: null, seq_last: null, ids: (r.rows[0]?.ids ?? '').split(',').filter(Boolean).map(Number) };
   }
 
@@ -117,8 +125,13 @@ export class PgDb {
     return r.rows;
   }
 
+  // A failure keeps the note of keys an earlier step of the request stored (keys.js keepStoredNote: the next enable request signs with them; without it that
+  // request would refuse a zone with keys and no PRESIGNED until somebody deletes them).
   async finishRequest(id, state, message) {
-    await this.query("UPDATE karidns_key_requests SET state = $2, message = $3, done_at = now() WHERE id = $1 AND state = 'pending'", [id, state, message]);
+    await this.query(`UPDATE karidns_key_requests SET state = $2::text,
+        message = CASE WHEN $2::text = 'failed' AND strpos(coalesce($3::text, ''), $4::text) = 0 AND substring(message from $5::text) IS NOT NULL
+                       THEN $6::text || substring(message from $5::text) || $7::text || coalesce($3::text, '') ELSE $3::text END,
+        done_at = now() WHERE id = $1 AND state = 'pending'`, [id, state, message, STORED_KEYS, STORED_KEYS_RE, KEPT_HEAD, KEPT_TAIL]);
   }
 
   async dueZones(now, limit) {
@@ -127,12 +140,15 @@ export class PgDb {
     return r.rows;
   }
 
+  // signed_at is compared with karidns_changes.changed_at, which the triggers write from the server's clock (extract(epoch FROM now())::bigint): it is
+  // taken from the same clock here, one second after the second of this statement (s.signedAt, the signer's clock, is for SQLite3, whose triggers use
+  // the clock of this host), so that a clock skew between the hosts neither makes the hourly scan re-sign every zone nor hides a change from it
   async recordSuccess(id, s) {
     await this.query(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms)
-      VALUES ($1, to_timestamp($2::double precision), $3, to_timestamp($4::double precision), to_timestamp($5::double precision), 0, NULL, $6)
+      VALUES ($1, to_timestamp(extract(epoch FROM now())::bigint + 1), $2, to_timestamp($3::double precision), to_timestamp($4::double precision), 0, NULL, $5)
       ON CONFLICT (domain_id) DO UPDATE SET signed_at = excluded.signed_at, signed_serial = excluded.signed_serial, min_expire = excluded.min_expire,
         next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms`,
-    [id, s.signedAt, s.serial, s.minExpire, s.nextDue, s.durationMs]);
+    [id, s.serial, s.minExpire, s.nextDue, s.durationMs]);
   }
 
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the count.  One statement (review W1-L2, 0.7): the advisory lock of the
@@ -164,9 +180,10 @@ export class PgDb {
     const b = await this.query(`SELECT DISTINCT s.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c.domain_id = s.domain_id
       WHERE s.signed_at IS NOT NULL AND c.changed_at > extract(epoch FROM s.signed_at)`);
     // the serial of the SOA is not the one the signer wrote: somebody changed the zone, also in the second of the last signature (the comparison of whole
-    // seconds above cannot tell a change from the signer's own rows there)
-    const c = await this.query(`SELECT s.domain_id AS id FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA'
-      WHERE s.signed_serial IS NOT NULL AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial`);
+    // seconds above cannot tell a change from the signer's own rows there).  A disabled SOA row is not the zone's; a serial is at most 10 digits (RFC 1035
+    // section 3.3.13: 32 bits), and a longer word must not stop the scan with an out-of-range cast (the scan runs before anything else of a pass)
+    const c = await this.query(`SELECT s.domain_id AS id FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, false)
+      WHERE s.signed_serial IS NOT NULL AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]{1,10}$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial`);
     return [...new Set([...a.rows, ...b.rows, ...c.rows].map((r) => r.id))];
   }
 
@@ -187,20 +204,49 @@ export class PgDb {
     return r.rows[0].x;
   }
 
-  // the rows with xid >= cursor that we have not handed out yet, and the new cursor.  One statement, so xmin and the rows share a snapshot.
+  // The rows with xid >= cursor that we have not handed out yet, and the new cursor; one statement, so xmin and the rows share a snapshot.  The rows are
+  // read in pages (the drain of dns_db_pgsql.c pg_changes_page): at most changesPage rows with seq above the last page's, `more` when the page is full; the
+  // cursor stays where it was until the drain ends and then becomes the xmin of its first page (every transaction below that had committed before the
+  // first page was read, so its rows were in this drain; a transaction at or above it is read again by the next one, and `seen` drops what was handed out).
+  // gap (the first page of a drain): the log was pruned beyond the cursor (it has rows, its first seq is not 1 and none is below the cursor), or the
+  // cursor is above the server's xmin (not this cluster's counter); the caller then scans every zone.
   async changesSince(cursor) {
-    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin)
-      SELECT s.xmin, c.seq::text AS seq, c.domain_id AS "domainId", c.xid::text AS xid FROM s LEFT JOIN karidns_changes c ON c.xid >= $1::xid8 ORDER BY c.seq`, [cursor]);
+    const first = this.page === null;
+    const after = first ? '0' : this.page.seq;
+    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin),
+        w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint ORDER BY seq LIMIT $3)
+      SELECT s.xmin, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`, [cursor, after, this.changesPage]);
     const xmin = r.rows[0].xmin;
     const rows = [];
+    let count = 0;
+    let last = after;
     for (const row of r.rows) {
-      if (row.seq == null || this.seen.has(row.seq)) continue;
+      if (row.seq == null) continue;
+      count++;
+      last = row.seq;
+      if (this.seen.has(row.seq)) continue;
       this.seen.set(row.seq, row.xid);
       rows.push({ domainId: row.domainId, seq: Number(row.seq), xid: row.xid });
     }
-    const lim = BigInt(xmin);
+    let gap = false;
+    if (first && BigInt(cursor) > 0n) {
+      if (BigInt(cursor) > BigInt(xmin)) gap = true;
+      else {
+        const g = await this.query('SELECT (SELECT min(seq) FROM karidns_changes)::text AS mn, EXISTS (SELECT 1 FROM karidns_changes WHERE xid < $1::xid8) AS below', [cursor]);
+        gap = g.rows[0].mn != null && BigInt(g.rows[0].mn) > 1n && !g.rows[0].below;
+      }
+    }
+    const settle = first ? xmin : this.page.settle;
+    const more = count >= this.changesPage;
+    if (more) {
+      this.page = { seq: last, settle };
+      return { rows, cursor, gap, more };
+    }
+    this.page = null;
+    const next = BigInt(settle) > BigInt(cursor) ? settle : cursor;
+    const lim = BigInt(next);
     for (const [seq, xid] of this.seen) if (BigInt(xid) < lim) this.seen.delete(seq);
-    return { rows, cursor: xmin, gap: false };
+    return { rows, cursor: next, gap, more: false };
   }
 
   // NOTIFY karidns_changes wakes us; the timeout is the fallback poll

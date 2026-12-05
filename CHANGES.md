@@ -221,6 +221,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   that then ran with the owner's rights; any principal of the API role could do it. The three must now be permanent tables of the owner outside
   the system and temporary schemas, and the principal must hold a grant in the schema before anything there is read. `REVOKE TEMPORARY ON
   DATABASE ... FROM PUBLIC` is recommended (docs/karidns-dbloader.md).
+- **rc scripts of the signer and the WebAdmin** (#TBD): every directory above the signer's work directory (and above a TOTP key directory the
+  WebAdmin's script makes) must belong to root and be closed to others, and `/var/db/karidns-signer` is made root's (0755): the user owned it, and
+  could swap the work directory for a symbolic link between the checks and the tmpfs `mount` (or `install -d`, which gives what it finds to the
+  user). An existing `/var/db/karidns-signer` of the user stops the start with the fix (docs/UPGRADING.md). `reload` and `stop` signal the pid of
+  a pid file (written by the service user) only when it is a decimal id of a running process of that user: `-1` was every process.
 - **The audit's summary mode cannot be talked out of its row** (#TBD): a session could set the transaction-local counter of a summary row
   (`karidns.as_<md5>`, a custom setting) before its first statement, and the transaction then left no audit row at all. The counter names its row
   now and is believed only when that row is a summary row of the transaction.
@@ -338,6 +343,18 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Windows builds on MSYS2 UCRT64** (CI and the release workflow): `dag.exe` and `dnsqps.exe` are built with the `mingw-w64-ucrt-x86_64-*` packages, as the MINGW64 environment of MSYS2 is deprecated (#377).
 
 ### Bug fixes
+
+- **karidns-signer** (#TBD): an SOA whose third word is a number too big for 64 bits (a disabled row too) made the PostgreSQL catch-up scan fail with
+  "out of range for type bigint", and that scan ran first in every pass and at the start: the daemon stopped signing and daemon(8) restarted it
+  every 10 s. The scan skips disabled SOA rows and words of more than 10 digits, and a failing scan is tried again after a backoff while the rest
+  goes on. A `[zone]` section applies to the zone when the database writes its name in upper case or with a final dot. A failed `enable` request
+  keeps the note of the keys an earlier step stored (the next request signed with them; a later "the zone kept changing" overwrote it). An `add`
+  request is answered by the statement that stores its key (a crash in between added a second key), and a new key never takes the algorithm and
+  key tag of a key of the zone. The advisory lock names the schema the server resolves (`schema` unset and `public` were two locks); zones that
+  changed while the database could not be written are no longer dropped until the hourly scan; zones that wait in memory no longer keep the
+  workers idle; `signed_at` comes from the PostgreSQL server's clock; the PostgreSQL change log is read 10,000 rows at a time and a pruned log is
+  noticed. A SIGHUP whose file does not fit the settings that need a restart is refused; `timeout` is at most 7 days; `NSEC3PARAM` with more than
+  65535 iterations is refused; `--check` wants Node 22.13, not 22.0; a zone name too long for BIND's key file names fails with a message.
 
 - **PostgreSQL 16 and later: the documented install by an owner with `CREATEROLE`** (#TBD): the owner becomes an ADMIN-only member of the roles the
   role scripts create, and that membership made it the check role (every write of its own refused at `COMMIT`: "the check role never commits"),

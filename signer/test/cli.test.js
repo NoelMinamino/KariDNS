@@ -116,6 +116,11 @@ test('--check: every problem is named', async () => {
     const text = r.problems.join('\n');
     assert.match(text, /must be 0700/);
     assert.match(text, /Node 22\.13 or newer \(this is 20\.1\.0\)/);
+    // 0.7 (external audit F-69): the minor version counts too (node:sqlite came in 22.13)
+    for (const [v, bad] of [['22.12.0', true], ['22.13.0', false], ['23.0.0', false]]) {
+      const rv = await checkSetup(parseConfig(GOOD(dir)), { run: f.run, st: { work: { ...goodStat, mode: 0o40755 } }, nodeVersion: v });
+      assert.equal(rv.problems.some((p) => /Node 22\.13 or newer/.test(p)), bad, v);
+    }
     assert.match(text, /sqlite-file .*p\.sqlite3: ENOENT/);
     assert.match(text, /dnssec-keygen \(\/bt\/dnssec-keygen\): spawn .* ENOENT/);
     assert.match(text, /dnssec-signzone \(\/bt\/dnssec-signzone\): exit status 1/);
