@@ -348,6 +348,32 @@ static void test_opts(void) {
     many[0] = 0;
     for (int i = 0; i < 400; i++) strcat(many, "-v ");
     CHECK(dq_parse_rc_buf(&c, many, strlen(many), err, sizeof err) == -1);
+    /* the words of the rc file, for the agents (a controller sends them ahead of its command line) */
+    {
+        char dir[] = "/tmp/dqrcXXXXXX";
+        CHECK(mkdtemp(dir) != NULL);
+        char path[64];
+        snprintf(path, sizeof path, "%s/.dnsqpsrc", dir);
+        char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+        setenv("HOME", dir, 1);
+        char *store = NULL, **w = NULL;
+        int nw = -1;
+        CHECK(dq_rc_words(&store, &w, &nw, err, sizeof err) == 0 && nw == 0 && w == NULL);   /* no file: no words */
+        FILE *rf = fopen(path, "w");
+        CHECK(rf != NULL);
+        fputs("# defaults\n-d 'a b.txt' -T 2\n", rf);
+        fclose(rf);
+        CHECK(dq_rc_words(&store, &w, &nw, err, sizeof err) == 0 && nw == 4 && !strcmp(w[0], "-d") && !strcmp(w[1], "a b.txt") && !strcmp(w[2], "-T") && !strcmp(w[3], "2"));
+        free(w);
+        free(store);
+        rf = fopen(path, "w");
+        fputs("'unterminated\n", rf);
+        fclose(rf);
+        CHECK(dq_rc_words(&store, &w, &nw, err, sizeof err) == -1 && strstr(err, ".dnsqpsrc") != NULL);
+        unlink(path);
+        rmdir(dir);
+        if (old_home) { setenv("HOME", old_home, 1); free(old_home); } else unsetenv("HOME");
+    }
     /* small parsers */
     uint64_t u;
     CHECK(dq_parse_u64("12", &u, 100) && u == 12 && dq_parse_u64("3k", &u, 1000000) && u == 3000 && dq_parse_u64("2M", &u, 1000000000) && u == 2000000);

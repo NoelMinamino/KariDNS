@@ -428,15 +428,15 @@ int dq_parse_args(dq_cfg_t *c, int argc, char **argv, char *err, size_t errlen) 
 #define RC_MAX_BYTES 65536
 #define RC_MAX_TOKENS 256
 
-int dq_parse_rc_buf(dq_cfg_t *c, const char *buf, size_t len, char *err, size_t errlen) {
+/* the words of an rc file text: *copy is a malloc'd copy that the words point into (the caller frees it); -1 and err on a bad file */
+static int rc_tokenize(const char *buf, size_t len, char **copy, char **toks, int *nt_out, char *err, size_t errlen) {
     if (len > RC_MAX_BYTES) { snprintf(err, errlen, "the rc file is longer than %d bytes", RC_MAX_BYTES); return -1; }
-    char *copy = malloc(len + 1);
-    if (!copy) { snprintf(err, errlen, "out of memory"); return -1; }
-    memcpy(copy, buf, len);
-    copy[len] = '\0';
-    char *toks[RC_MAX_TOKENS];
+    *copy = malloc(len + 1);
+    if (!*copy) { snprintf(err, errlen, "out of memory"); return -1; }
+    memcpy(*copy, buf, len);
+    (*copy)[len] = '\0';
     int nt = 0;
-    char *p = copy;
+    char *p = *copy;
     int rc = 0;
     while (*p) {
         if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; continue; }
@@ -454,31 +454,76 @@ int dq_parse_rc_buf(dq_cfg_t *c, const char *buf, size_t len, char *err, size_t 
             if (*p) *p++ = '\0';
         }
     }
-    if (rc == 0) rc = dq_parse_args(c, nt, toks, err, errlen);
-    free(copy);
+    *nt_out = nt;
+    if (rc < 0) { free(*copy); *copy = NULL; }
+    return rc;
+}
+
+int dq_parse_rc_buf(dq_cfg_t *c, const char *buf, size_t len, char *err, size_t errlen) {
+    char *toks[RC_MAX_TOKENS];
+    char *copy;
+    int nt = 0;
+    int rc = rc_tokenize(buf, len, &copy, toks, &nt, err, errlen);
+    if (rc == 0) {
+        rc = dq_parse_args(c, nt, toks, err, errlen);
+        free(copy);
+    }
     c->help = c->version = false;   /* a default file must not turn into a help run */
     return rc;
 }
 
-int dq_load_rc(dq_cfg_t *c, char *err, size_t errlen) {
+/* the text of ~/.dnsqpsrc (malloc'd, *n bytes; at most RC_MAX_BYTES + 1), or NULL when there is none; path is for the messages */
+static char *rc_read(char *path, size_t pathlen, size_t *n, char *err, size_t errlen, bool *failed) {
     const char *home = getenv("HOME");
 #ifdef _WIN32
     if (!home || !*home) home = getenv("USERPROFILE");
 #endif
-    if (!home || !*home) return 0;
-    char path[600];
-    if (snprintf(path, sizeof path, "%s/.dnsqpsrc", home) >= (int)sizeof path) return 0;
+    *failed = false;
+    if (!home || !*home) return NULL;
+    if (snprintf(path, pathlen, "%s/.dnsqpsrc", home) >= (int)pathlen) return NULL;
     FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    if (!f) return NULL;
     char *buf = malloc(RC_MAX_BYTES + 2);
-    if (!buf) { fclose(f); snprintf(err, errlen, "out of memory"); return -1; }
-    size_t n = fread(buf, 1, RC_MAX_BYTES + 1, f);
+    if (!buf) { fclose(f); snprintf(err, errlen, "out of memory"); *failed = true; return NULL; }
+    *n = fread(buf, 1, RC_MAX_BYTES + 1, f);
     fclose(f);
+    return buf;
+}
+
+int dq_load_rc(dq_cfg_t *c, char *err, size_t errlen) {
+    char path[600];
+    size_t n = 0;
+    bool failed;
+    char *buf = rc_read(path, sizeof path, &n, err, errlen, &failed);
+    if (!buf) return failed ? -1 : 0;
     char e2[200];
     int rc = dq_parse_rc_buf(c, buf, n, e2, sizeof e2);
     free(buf);
     if (rc < 0) snprintf(err, errlen, "%s: %s (-r ignores this file)", path, e2);
     return rc;
+}
+
+int dq_rc_words(char **storage, char ***words, int *nw, char *err, size_t errlen) {
+    char path[600];
+    size_t n = 0;
+    bool failed;
+    *storage = NULL;
+    *words = NULL;
+    *nw = 0;
+    char *buf = rc_read(path, sizeof path, &n, err, errlen, &failed);
+    if (!buf) return failed ? -1 : 0;
+    char **toks = malloc(RC_MAX_TOKENS * sizeof *toks);
+    if (!toks) { free(buf); snprintf(err, errlen, "out of memory"); return -1; }
+    char e2[200];
+    int rc = rc_tokenize(buf, n, storage, toks, nw, e2, sizeof e2);
+    free(buf);
+    if (rc < 0) {
+        free(toks);
+        snprintf(err, errlen, "%s: %s (-r ignores this file)", path, e2);
+        return -1;
+    }
+    *words = toks;
+    return 0;
 }
 
 int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {

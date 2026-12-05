@@ -784,7 +784,6 @@ typedef struct {
     unsigned n;
     double ready_s;
     char fail[260];
-    atomic_bool *stop;
     bool went;
 } ctl_ctx_t;
 
@@ -885,7 +884,6 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
     memset(&x, 0, sizeof x);
     x.ag = ag;
     x.ready_s = c->agent_timeout;
-    x.stop = stop;
     strcpy(list, c->agents);
     for (char *s = list; s && x.n < DQ_MAXAGENTS; ) {
         char *comma = strchr(s, ',');
@@ -992,6 +990,10 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
             unsigned have = 0;
             for (unsigned i = 0; i < x.n; i++) have += x.ag[i].got_result ? 1u : 0u;
             if (have == x.n || x.fail[0]) break;
+            if (atomic_load(stop)) {   /* SIGINT / SIGTERM: the agents are still sending; tell them to stop (ABORT below) */
+                snprintf(x.fail, sizeof x.fail, "interrupted");
+                break;
+            }
             if (dq_now_ns() >= end) {
                 for (unsigned i = 0; i < x.n; i++)
                     if (!x.ag[i].got_result) { fail_agent(&x, &x.ag[i], "no result in time"); break; }

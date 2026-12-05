@@ -127,6 +127,14 @@ ci_warns "URI with a host name" "postgresql://karidns@db.example.test/pdns" yes
 ci_warns "URI without a host (socket)" "postgresql:///pdns" no
 ci_warns "URI with host=/tmp in the query" "postgresql:///pdns?host=/tmp" no
 ci_warns "URI with %2F host" "postgresql://%2Fvar%2Frun%2Fpostgresql/pdns" no
+# libpq allows blanks around the '=' of "keyword = value"
+ci_warns "blanks around '=': a TCP host with sslmode=disable" "host = db.example.test dbname=pdns sslmode=disable" yes
+ci_warns "blanks around '=': a UNIX socket host" "host = /var/run/postgresql dbname=pdns" no
+ci_warns "blanks around '=': sslmode = verify-full" "host=db.example.test dbname=pdns sslmode = verify-full" no
+ci_warns "blanks around '=': sslmode = 'verify-full' in quotes" "host = 'db.example.test' sslmode = 'verify-full'" no
+ci_warns "sslmode=verify-full in the query of a URI" "postgresql://karidns@db.example.test/pdns?sslmode=verify-full" no
+ci_warns "sslmode=require in the query of a URI" "postgresql://karidns@db.example.test/pdns?sslmode=require" yes
+ci_warns "the last sslmode wins (as in libpq)" "host=db.example.test sslmode=verify-full sslmode=disable" yes
 
 echo "== server-id (postgresql; B11: the id of karidns_server_status)"
 printf 'host=/tmp dbname=pdns\n' > "$T/ci"; chmod 600 "$T/ci"

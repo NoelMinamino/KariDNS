@@ -133,6 +133,13 @@ sent=$(jnum sent < "$W/r3.json")
 [ "$sent" = "5000" ] && grep -q '2 senders' "$W/r3.json" && ! grep -q '^\[Local\]' "$W/r3.err" || fail "--no-local: sent ${sent:-?}, $(head -c 200 "$W/r3.json")"
 echo "ok: --no-local: sent $sent"
 
+# ~/.dnsqpsrc is part of the controller's options: the agents (which read no rc file) get its words ahead of the command line
+mkdir -p "$W/home"
+printf '# defaults\n-d %s\n-T 1\n' "$W/q.txt" > "$W/home/.dnsqpsrc"
+HOME="$W/home" "$DQ" --agents "127.0.0.1:$A1" --no-local -s 127.0.0.1 -p "$PORT" -N 2000 --agent-timeout 10 --json > "$W/r3rc.json" 2> "$W/r3rc.err"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(jnum sent < "$W/r3rc.json")" = "2000" ] || fail "a query file from ~/.dnsqpsrc is not sent to the agent: exit $rc: $(cat "$W/r3rc.err")"
+echo "ok: the words of ~/.dnsqpsrc reach the agents"
+
 # ---------------------------------------------------------------- 3. an agent that refuses: a query file it cannot read
 # shellcheck disable=SC2086
 "$DQ" -r --agents "127.0.0.1:$A1" --no-local -s 127.0.0.1 -p "$PORT" -d "$W/missing.txt" -N 100 --agent-timeout 10 > "$W/r4.out" 2> "$W/r4.err"; rc=$?
@@ -192,6 +199,22 @@ echo "ok: an agent killed in the run: exit $rc, no merged report"
 [ "$rc" -eq 0 ] && [ "$(jnum sent < "$W/r10.json")" = "2000" ] || fail "the surviving agent is not free after the abort: exit $rc"
 echo "ok: the surviving agent stopped its load and serves again"
 start_agent "$A2"; P2=$AGENT_PID
+
+# ---------------------------------------------------------------- 5b. the controller is interrupted (SIGTERM, as SIGINT): it tells the agents to stop
+# shellcheck disable=SC2086
+"$DQ" -r --agents "127.0.0.1:$A1,127.0.0.1:$A2" $CTL -Q 2000 -l 60 -S 1 > "$W/r9b.out" 2> "$W/r9b.err" &
+CTLPID=$!
+PIDS="$PIDS $CTLPID"
+kari_wait_log "$W/r9b.out" '^\[Interval\]' 30 2 || fail "the run did not start (no interval lines)"
+kill -TERM "$CTLPID" 2>/dev/null
+wait_exit "$CTLPID" 15 || { kill -9 "$CTLPID" 2>/dev/null; fail "the controller did not end 15 s after SIGTERM (-l 60)"; }
+wait "$CTLPID"; rc=$?
+[ "$rc" -eq 3 ] && grep -q "aborted: interrupted" "$W/r9b.err" || fail "a controller interrupted in the run: exit $rc: $(tail -3 "$W/r9b.err")"
+# the agents got ABORT: both are free again at once (a run of the 60 s the agents were given would still hold them)
+# shellcheck disable=SC2086
+"$DQ" -r --agents "127.0.0.1:$A1,127.0.0.1:$A2" $CTL -N 2000 --json --agent-timeout 5 > "$W/r10b.json" 2>/dev/null; rc=$?
+[ "$rc" -eq 0 ] && [ "$(jnum sent < "$W/r10b.json")" = "2000" ] || fail "the agents did not stop after the controller was interrupted: exit $rc"
+echo "ok: an interrupted controller aborts its agents: exit 3 and the agents serve again"
 
 # ---------------------------------------------------------------- 6. the shared key
 printf 'a-shared-secret-of-some-length\n' > "$W/key"

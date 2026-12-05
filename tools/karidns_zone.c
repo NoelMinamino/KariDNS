@@ -692,11 +692,13 @@ static char *kz_read_all(const char *path, size_t *len) {
         return NULL;
     }
     size_t cap = 65536, n = 0;
+    bool reported = false;                  /* a message was given: no "out of memory" after it */
     char *buf = malloc(cap + 1);
     while (buf) {
         if (n == cap) {
             if (cap >= ((size_t)64 << 20)) {
                 dns_diag(DIAG_ERROR, DC_IO_STDIN_TOO_LARGE, path, 0, "The input is larger than %zu bytes\n", cap);
+                reported = true;
                 free(buf);
                 buf = NULL;
                 break;
@@ -714,6 +716,7 @@ static char *kz_read_all(const char *path, size_t *len) {
         if (got < 0 && errno == EINTR) continue;
         if (got < 0) {
             dns_diag(DIAG_ERROR, DC_IO_READ, path, 0, "Could not read %s: %s\n", path, strerror(errno));
+            reported = true;
             free(buf);
             buf = NULL;
             break;
@@ -723,7 +726,7 @@ static char *kz_read_all(const char *path, size_t *len) {
     }
     if (!in) close(fd);
     if (!buf) {
-        if (errno == ENOMEM || !errno) dns_diag(DIAG_ERROR, DC_INTERNAL_OOM, path, 0, "out of memory\n");
+        if (!reported) dns_diag(DIAG_ERROR, DC_INTERNAL_OOM, path, 0, "out of memory\n");
         return NULL;
     }
     buf[n] = '\0';
