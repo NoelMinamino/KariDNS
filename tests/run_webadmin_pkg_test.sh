@@ -42,8 +42,10 @@ case $KARICHECK in /*) ;; *) KARICHECK=$ROOT/${KARICHECK#./} ;; esac
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_webadmin_pkg.XXXXXX") || exit 1
 SRV=""
+RKD=""
 cleanup() {
     if [ -n "$SRV" ]; then kill -KILL "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; fi
+    [ -n "$RKD" ] && rm -rf "$RKD"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"; fi
 }
 trap cleanup EXIT
@@ -205,7 +207,10 @@ chown nobody "$DB" "$AUTH"
 chown nobody "$T/key" && rm -f "$T/key/totp.key"
 chmod 755 "$T" "$T/root" "$T/root/usr" "$T/root/usr/local" "$T/root/usr/local/libexec" "$L" 2> /dev/null
 chown nobody "$T"
-KEYDIR=$T/rcdir/keys
+# (0.7: the directories above the one the start makes must be root's, so it is made in a directory of root outside $T, which is nobody's)
+RKD=$(mktemp -d "${TMPDIR:-/tmp}/karidns_webadmin_rc.XXXXXX") || { bad "mktemp"; done_; }
+chmod 755 "$RKD"
+KEYDIR=$RKD/keys
 cat > "$T/wrapper.sh" <<EOF
 #!/bin/sh
 exec $NODE $L/webadmin/bin/karidns-webadmin.js "\$@"
@@ -214,7 +219,6 @@ chmod 755 "$T/wrapper.sh"
 sed -e "s|^totp-key-file = .*|totp-key-file = $KEYDIR/totp.key|" -e 's/^log = .*/log = stderr/' "$CONF" > "$T/rc.conf" && mv "$T/rc.conf" "$CONF"
 chmod 644 "$CONF"
 RC="env karidns_webadmin_user=nobody karidns_webadmin_config=$CONF karidns_webadmin_wrapper=$T/wrapper.sh sh $ROOT/packaging/freebsd/rc.d/karidns_webadmin"
-mkdir -p "$T/rcdir" && chown nobody "$T/rcdir"
 $RC oneconfigtest > "$T/rc_cfg.out" 2>&1 && ok "configtest runs --check as the service user" || bad "configtest" "$(cat "$T/rc_cfg.out")"
 grep -q "the configuration is fine" "$T/rc_cfg.out" && ok "...and the configuration is fine" || bad "configtest output" "$(cat "$T/rc_cfg.out")"
 [ ! -e "$KEYDIR" ] && ok "...and makes nothing (the start makes the directory of the TOTP key)" || bad "configtest made the directory of the TOTP key"

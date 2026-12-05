@@ -50,6 +50,7 @@ extra_commands="reload configtest"
 reload_cmd="karidns_signer_reload"
 configtest_cmd="karidns_signer_configtest"
 start_precmd="karidns_signer_prestart"
+stop_precmd="karidns_signer_prestop"
 stop_postcmd="karidns_signer_poststop"
 
 # the work-dir of the configuration file (the global value, before the first [zone ...] section), else the default of karidns-signer
@@ -96,11 +97,49 @@ karidns_signer_path_ok()
     return 0
 }
 
+_rcdirs_trusted_uid=0          # the owner the directories above the work-dir may have besides root (the tests run as another user)
+
+# karidns_signer_parents_ok PATH: every directory above PATH that exists belongs to root and is closed to others, so that nobody but root can rename
+# or replace a component between the checks and what root does with the path (install -d follows a symbolic link and changes the owner of what it
+# finds; mount(8) mounts on the target of a link).  A directory that others may write (/tmp, /var/tmp) is accepted only with the sticky bit and when
+# its next component is root's: then only root can rename that one.
+karidns_signer_parents_ok()
+{
+    _cur=/
+    _rest=${1#/}
+    while [ -n "${_rest}" ]; do
+        case "${_rest}" in
+            */*) _next=${_rest%%/*}; _rest=${_rest#*/} ;;
+            *) _next=${_rest}; _rest="" ;;
+        esac
+        [ -d "${_cur}" ] || return 0
+        _st=$(stat -f '%u %Mp %Lp' "${_cur}") || return 1
+        set -- ${_st}
+        if [ "$1" != 0 ] && [ "$1" != "${_rcdirs_trusted_uid}" ]; then
+            warn "work-dir ${_wd}: ${_cur} belongs to uid $1: the directories above the work directory must be root's (chown root:wheel ${_cur}; chmod go-w ${_cur})"
+            return 1
+        fi
+        if [ $(( 0$3 & 022 )) -ne 0 ]; then
+            _child="${_cur%/}/${_next}"
+            _cu=$( [ -e "${_child}" ] && stat -f '%u' "${_child}")
+            if [ $(( 0$2 & 1 )) -eq 0 ] || { [ "${_cu}" != 0 ] && [ "${_cu}" != "${_rcdirs_trusted_uid}" ]; }; then
+                warn "work-dir ${_wd}: ${_cur} may be written by others (mode $2$3): the directories above the work directory must be root's and closed to others; choose a work-dir in a directory of root, such as /var/db/karidns-signer/work"
+                return 1
+            fi
+        fi
+        _cur="${_cur%/}/${_next}"
+        [ -n "${_rest}" ] || break
+    done
+    return 0
+}
+
 # karidns_signer_dirs check|make: the work directory and the pid directory (docs/karidns-signer.md "The rc script").  An existing work directory is
 # never changed: it must be a directory of the signer's user with no access for group and others, as karidns-signer --check wants it (workdir.js
 # checkWorkDir), else the start is refused.  A missing one is made (the user's, 0700) only in an existing parent, or in /var/db/karidns-signer
-# (the home of the package's user, the parent of the default work-dir), which is made too when /var/db exists; any other missing parent is
-# refused, and so is a relative path, a . or .. component or a symbolic link in the path.  "check" (configtest) makes nothing.
+# (the parent of the default work-dir, made root's, 0755, when /var/db exists); any other missing parent is refused, and so is a relative path, a .
+# or .. component or a symbolic link in the path.  Every directory above the work directory must be root's and closed to others (0.7,
+# karidns_signer_parents_ok): the work directory is the only one the user owns, so the user cannot swap a component of the path between the checks
+# and the mount of the tmpfs.  "check" (configtest) makes nothing.
 karidns_signer_dirs()
 {
     if ! id -u "${karidns_signer_user}" >/dev/null 2>&1; then
@@ -110,6 +149,7 @@ karidns_signer_dirs()
     _wd=$(karidns_signer_workdir)
     _group=$(id -gn "${karidns_signer_user}")
     karidns_signer_path_ok "${_wd}" || return 1
+    karidns_signer_parents_ok "${_wd}" || return 1
     if [ -d "${_wd}" ]; then
         _st=$(stat -f '%u %Lp' "${_wd}") || return 1
         if [ "${_st% *}" != "$(id -u "${karidns_signer_user}")" ] || [ $(( 0${_st#* } & 077 )) -ne 0 ]; then
@@ -134,7 +174,8 @@ karidns_signer_dirs()
             echo "${name}: work-dir ${_wd} does not exist yet: start makes it (${karidns_signer_user}, 0700)"
         else
             if [ ${_mkparent} = yes ]; then
-                install -d -o "${karidns_signer_user}" -g "${_group}" -m 0700 "${_parent}" || return 1
+                # root's: only the work directory below it is the user's (karidns_signer_parents_ok)
+                install -d -o root -g wheel -m 0755 "${_parent}" || return 1
             fi
             install -d -o "${karidns_signer_user}" -g "${_group}" -m 0700 "${_wd}" || return 1
         fi
@@ -169,15 +210,46 @@ karidns_signer_poststop()
     return 0
 }
 
+# karidns_signer_users_pid PID: PID is a decimal process id (no sign, not 0) of a running process of the service user.  The pid files are written by
+# daemon(8) as that user, in a directory of that user, so root reads only a number from them and signals only a process the user owns anyway (never
+# -1, every process, or the process of somebody else).
+karidns_signer_users_pid()
+{
+    case "$1" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    _puid=$(ps -o uid= -p "$1" 2>/dev/null | tr -d ' ')
+    [ -n "${_puid}" ] && [ "${_puid}" = "$(id -u "${karidns_signer_user}")" ]
+}
+
 karidns_signer_reload()
 {
-    _pid=$(cat "${childpidfile}" 2>/dev/null)
-    if [ -z "${_pid}" ] || ! kill -0 "${_pid}" 2>/dev/null; then
+    _pid=""
+    # (a regular file only: a FIFO would hold the reload)
+    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(head -c 32 "${childpidfile}" 2>/dev/null | tr -d ' \n')
+    case "${_pid}" in
+        '') echo "${name} is not running."; return 1 ;;
+        0*|*[!0-9]*) warn "${childpidfile} holds no process id: nothing is signalled"; return 1 ;;
+    esac
+    if ! ps -p "${_pid}" >/dev/null 2>&1; then
         echo "${name} is not running."
+        return 1
+    fi
+    if ! karidns_signer_users_pid "${_pid}"; then
+        warn "${childpidfile} names ${_pid}, which is not a process of ${karidns_signer_user}: nothing is signalled"
         return 1
     fi
     echo "Reloading ${name} (SIGHUP)."
     kill -HUP "${_pid}"
+}
+
+# the supervisor's pid (rc.subr checked that it is a daemon(8)) must be a process of the service user too: the user writes that file as well
+karidns_signer_prestop()
+{
+    if ! karidns_signer_users_pid "${rc_pid}"; then
+        warn "${pidfile} names ${rc_pid}, which is not a process of ${karidns_signer_user}: nothing is signalled"
+        return 1
+    fi
 }
 
 karidns_signer_configtest()

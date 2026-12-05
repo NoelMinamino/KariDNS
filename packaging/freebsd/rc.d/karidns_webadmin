@@ -45,6 +45,7 @@ extra_commands="reload configtest"
 reload_cmd="karidns_webadmin_reload"
 configtest_cmd="karidns_webadmin_configtest"
 start_precmd="karidns_webadmin_prestart"
+stop_precmd="karidns_webadmin_prestop"
 stop_postcmd="karidns_webadmin_poststop"
 
 # the directory of the TOTP key file of the configuration file (the global value, before the first [dataset ...] section), else the default of karidns-webadmin
@@ -86,6 +87,41 @@ karidns_webadmin_path_ok()
     return 0
 }
 
+_rcdirs_trusted_uid=0          # the owner the directories above the key directory may have besides root (the tests run as another user)
+
+# karidns_webadmin_parents_ok PATH: every directory above PATH that exists belongs to root and is closed to others (a sticky one, such as /tmp, only
+# when its next component is root's), so that nobody but root can replace a component of the path before install -d makes the directory (install -d
+# follows a symbolic link and gives what it finds to the user).  The same rule as karidns_signer_parents_ok.
+karidns_webadmin_parents_ok()
+{
+    _cur=/
+    _rest=${1#/}
+    while [ -n "${_rest}" ]; do
+        case "${_rest}" in
+            */*) _next=${_rest%%/*}; _rest=${_rest#*/} ;;
+            *) _next=${_rest}; _rest="" ;;
+        esac
+        [ -d "${_cur}" ] || return 0
+        _st=$(stat -f '%u %Mp %Lp' "${_cur}") || return 1
+        set -- ${_st}
+        if [ "$1" != 0 ] && [ "$1" != "${_rcdirs_trusted_uid}" ]; then
+            warn "the directory ${_keydir} of totp-key-file: ${_cur} belongs to uid $1: the directories above it must be root's (chown root:wheel ${_cur}; chmod go-w ${_cur})"
+            return 1
+        fi
+        if [ $(( 0$3 & 022 )) -ne 0 ]; then
+            _child="${_cur%/}/${_next}"
+            _cu=$( [ -e "${_child}" ] && stat -f '%u' "${_child}")
+            if [ $(( 0$2 & 1 )) -eq 0 ] || { [ "${_cu}" != 0 ] && [ "${_cu}" != "${_rcdirs_trusted_uid}" ]; }; then
+                warn "the directory ${_keydir} of totp-key-file: ${_cur} may be written by others (mode $2$3): the directories above it must be root's and closed to others"
+                return 1
+            fi
+        fi
+        _cur="${_cur%/}/${_next}"
+        [ -n "${_rest}" ] || break
+    done
+    return 0
+}
+
 # karidns_webadmin_dirs check|make: the directory the TOTP key is made in and the pid directory (the same rule as karidns_signer_dirs).  An existing
 # directory of the key is never changed (karidns-webadmin --check checks the key file itself).  A missing one is made (the user's, 0700) only in an
 # existing parent (the default, /var/db/karidns-webadmin, the home of the package's user, is in /var/db);
@@ -108,6 +144,7 @@ karidns_webadmin_dirs()
             warn "the parent ${_parent} of the directory ${_keydir} of totp-key-file does not exist: create it (the rc script makes only that directory)"
             return 1
         fi
+        karidns_webadmin_parents_ok "${_keydir}" || return 1
         if [ "$1" = check ]; then
             echo "${name}: the directory ${_keydir} of totp-key-file does not exist yet: start makes it (${karidns_webadmin_user}, 0700)"
         else
@@ -133,15 +170,45 @@ karidns_webadmin_poststop()
     return 0
 }
 
+# karidns_webadmin_users_pid PID: PID is a decimal process id (no sign, not 0) of a running process of the service user (as karidns_signer_users_pid:
+# the pid files are the user's, so root signals only a process the user owns anyway)
+karidns_webadmin_users_pid()
+{
+    case "$1" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    _puid=$(ps -o uid= -p "$1" 2>/dev/null | tr -d ' ')
+    [ -n "${_puid}" ] && [ "${_puid}" = "$(id -u "${karidns_webadmin_user}")" ]
+}
+
 karidns_webadmin_reload()
 {
-    _pid=$(cat "${childpidfile}" 2>/dev/null)
-    if [ -z "${_pid}" ] || ! kill -0 "${_pid}" 2>/dev/null; then
+    _pid=""
+    # (a regular file only: a FIFO would hold the reload)
+    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(head -c 32 "${childpidfile}" 2>/dev/null | tr -d ' \n')
+    case "${_pid}" in
+        '') echo "${name} is not running."; return 1 ;;
+        0*|*[!0-9]*) warn "${childpidfile} holds no process id: nothing is signalled"; return 1 ;;
+    esac
+    if ! ps -p "${_pid}" >/dev/null 2>&1; then
         echo "${name} is not running."
+        return 1
+    fi
+    if ! karidns_webadmin_users_pid "${_pid}"; then
+        warn "${childpidfile} names ${_pid}, which is not a process of ${karidns_webadmin_user}: nothing is signalled"
         return 1
     fi
     echo "Reloading ${name} (SIGHUP)."
     kill -HUP "${_pid}"
+}
+
+# the supervisor's pid (rc.subr checked that it is a daemon(8)) must be a process of the service user too: the user writes that file as well
+karidns_webadmin_prestop()
+{
+    if ! karidns_webadmin_users_pid "${rc_pid}"; then
+        warn "${pidfile} names ${rc_pid}, which is not a process of ${karidns_webadmin_user}: nothing is signalled"
+        return 1
+    fi
 }
 
 karidns_webadmin_configtest()

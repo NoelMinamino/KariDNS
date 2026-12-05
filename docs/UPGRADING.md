@@ -112,7 +112,10 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
 Packages: `pkg add` the 0.7 packages. An installation keeps its `karidns.conf` and with it the user it names
 (`bind`, `named` or `karidns`); the rc scripts never change an existing `/var/log/named`, signer work directory or
 WebAdmin key directory (#181). If a directory is missing the start is refused and says what to set
-(`karidns_log_owner`). **Order with the signer and the WebAdmin**: `karidns-signer` and `karidns-webadmin` require
+(`karidns_log_owner`). **The signer's work directory**: every directory above it must now belong to root and be
+closed to others; an earlier rc script made `/var/db/karidns-signer` the signer user's, and the start then stops
+with the fix: `chown root:wheel /var/db/karidns-signer; chmod 0755 /var/db/karidns-signer` (the `work` directory
+below it stays the user's; [karidns-signer.md](karidns-signer.md), "Setup"). **Order with the signer and the WebAdmin**: `karidns-signer` and `karidns-webadmin` require
 `karidns-zone` from a 0.7 database package: `pkg add` the database package first, or `pkg upgrade` (the table in
 [distribution.md](distribution.md), 2.6 "The signer package").
 

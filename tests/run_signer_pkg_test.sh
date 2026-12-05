@@ -60,7 +60,7 @@ cleanup() {
     if [ -n "$RCDIR" ]; then    # (the rc part: whatever is left of it)
         for p in $(cat /var/run/karidns_signer/child.pid /var/run/karidns_signer/supervisor.pid 2> /dev/null); do kill -KILL "$p" 2> /dev/null; done
         mount -p 2> /dev/null | awk -v d="$RCDIR/work" '$2 == d && $3 == "tmpfs" { found = 1 } END { exit !found }' && umount -f "$RCDIR/work" 2> /dev/null
-        rm -rf /var/run/karidns_signer
+        rm -rf /var/run/karidns_signer "$RCDIR"
     fi
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"; fi
 }
@@ -155,11 +155,12 @@ if [ "$(id -u)" != 0 ]; then echo "SKIP: not root: the rc script is started only
 id nobody > /dev/null 2>&1 || { echo "SKIP: no user nobody for the rc script test"; done_; }
 [ -e /var/run/karidns_signer ] && { echo "SKIP: /var/run/karidns_signer exists (a real karidns_signer service?): the rc script test would use its directory"; done_; }
 # the service user of the test is `nobody`: the files it uses are its own, and the directories above them can be entered
-RCDIR=$T/rcdir
+# (0.7: the directories above the work directory must be root's, so the parent of the work-dir is a directory of root outside $T, which is nobody's)
+RCDIR=$(mktemp -d "${TMPDIR:-/tmp}/karidns_signer_rc.XXXXXX") || { bad "mktemp"; done_; }
+chmod 755 "$RCDIR"
 chmod 755 "$T" "$T/root" "$T/root/usr" "$T/root/usr/local" "$T/root/usr/local/libexec" "$L" 2> /dev/null
 chown nobody "$DB" "$T"
 [ -e "$DB.signer.lock" ] && chown nobody "$DB.signer.lock"   # 0.7: the lock file stays after a run (the daemon above ran as root)
-mkdir "$RCDIR" && chown nobody "$RCDIR"
 rmdir "$WORK"
 cat > "$T/wrapper.sh" <<EOF
 #!/bin/sh
