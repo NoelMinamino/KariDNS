@@ -1477,6 +1477,36 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         int rcount = arena->records[i].rdata_count;
         char **rdata = arena->records[i].rdata;
 
+        if (tcode == 6 && domain_names_match_ci(arena->records[i].name, domain)) {
+            has_soa = true;
+            /* [T3] SOA重複検出: apexに2度以上の SOAは破損ゾーンファイル */
+            soa_count++;
+            if (!dns_record_is_restricted(&arena->records[i])) soa_plain_count++;
+        }
+        if (tcode == 2 && domain_names_match_ci(arena->records[i].name, domain)) {
+            has_apex_ns = true;
+        }
+        if (tcode == 5) { // CNAME
+            if (arena->hash_table && arena->hash_size > 0) {
+                uint32_t hash = calc_fnv1a_str(arena->records[i].name);
+                size_t idx = hash & (arena->hash_size - 1);
+                for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
+                    if (i != (size_t)j && domain_names_match_ci(arena->records[j].name, arena->records[i].name)) {
+                        uint16_t other = arena->records[j].type_code;
+                        // Ignore DNSSEC records
+                        if (other != 5 && other != 46 && other != 47 && other != 50) {
+                            kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, other);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* The checks of the text fields.  A record in the RFC 3597 generic form ("\# <length> <hex>", a tinydns ':' line) has its RDATA
+         * octets in generic_data and its text fields are only the tokens of that form, so none of them applies; the octets were checked
+         * where they came in (dns_zone_parser.c, dns_tinydns_parser.c) and the dry-run serialization below covers the record. */
+        if (!arena->records[i].generic_data) {
         if (tcode == 1) { // A
             if (rcount != 1) {
                 kc_error(t, DC_ZONE_A_FIELDS, "A record must have exactly 1 parameter for name '%s' in zone '%s'\n", arena->records[i].name, domain);
@@ -1498,15 +1528,6 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             }
         }
 
-        if (tcode == 6 && domain_names_match_ci(arena->records[i].name, domain)) {
-            has_soa = true;
-            /* [T3] SOA重複検出: apexに2度以上の SOAは破損ゾーンファイル */
-            soa_count++;
-            if (!dns_record_is_restricted(&arena->records[i])) soa_plain_count++;
-        }
-        if (tcode == 2 && domain_names_match_ci(arena->records[i].name, domain)) {
-            has_apex_ns = true;
-        }
         if (tcode == 62) { // CSYNC
             for (int j = 2; j < rcount; j++) {
                 if (get_type_code(rdata[j]) == 0) {
@@ -1774,24 +1795,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 kc_warning(t, DC_ZONE_SOA_MNAME_CNAME, "SOA MNAME for '%s' points to a CNAME '%s' (RFC 1912)\n", arena->records[i].name, rdata[0]);
             }
         }
-        if (tcode == 5) { // CNAME
-            if (arena->hash_table && arena->hash_size > 0) {
-                uint32_t hash = calc_fnv1a_str(arena->records[i].name);
-                size_t idx = hash & (arena->hash_size - 1);
-                for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
-                    if (i != (size_t)j && domain_names_match_ci(arena->records[j].name, arena->records[i].name)) {
-                        uint16_t other = arena->records[j].type_code;
-                        // Ignore DNSSEC records
-                        if (other != 5 && other != 46 && other != 47 && other != 50) {
-                            kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, other);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        
-        if (tcode == 20 && (rcount < 1 || rcount > 2)) { // ISDN
+        if (tcode == 20&& (rcount < 1 || rcount > 2)) { // ISDN
             kc_warning(t, DC_ZONE_ISDN_FIELDS, "ISDN record requires 1 or 2 fields for name '%s'\n", arena->records[i].name);
         }
         if (tcode == 108 || tcode == 109) { // EUI48 / EUI64
@@ -1808,6 +1812,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             }
         }
 
+        }   /* the checks of the text fields */
+
         // Meta-types (OPT/TKEY/TSIG/IXFR/AXFR/MAILB/MAILA/ANY, and NXNAME
         // per RFC 9824) must NOT appear as standalone RRsets in zone data.
         // Shared with the runtime loader's check in dns_zone_parser.c so
@@ -1818,7 +1824,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         }
 
         // DSYNC (66, RFC 9859): validate RRtype mnemonic
-        if (tcode == 66 && rcount >= 1) {
+        if (tcode == 66 && rcount >= 1 && !arena->records[i].generic_data) {
             if (get_type_code(rdata[0]) == 0) {
                 kc_warning(t, DC_ZONE_DSYNC_TYPE_UNKNOWN, "DSYNC record has unknown RRtype mnemonic '%s' for name '%s'\n",
                         rdata[0], arena->records[i].name);

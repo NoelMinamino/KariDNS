@@ -1959,6 +1959,42 @@ static void test_error_messages(void) {
     printf("  -> error messages checked.\n");
 }
 
+/* review fixes of the zone reader: an owner that starts with '$' (written \$svc) is a name, also when the next line takes it over; the A6
+ * prefix name of a prefix of 128 is expanded and keeps its escapes; "Missing record type" points into the text of its own line */
+static void test_review_owner_a6_and_error_offset(void) {
+    printf("[TEST] Zone parser: \\$ owner inherited, A6 prefix name, offset of a missing type...\n");
+    zt_t z;
+    zt_load(&z, "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 7200 3600 1209600 300\n@ IN NS ns.example.\n"
+                "\\$svc IN TXT \"a\"\n    IN TXT \"b\"\n");
+    ASSERT_PARSED(&z);
+    assert(zt_count(&z, NULL, 16) == 2);                          /* both TXT records: the second line is not a directive */
+    zt_free(&z);
+
+    char a6text[1024];
+    snprintf(a6text, sizeof(a6text), "%sh IN A6 128 pfx\nh2 IN A6 64 ::1 pfx\nh3 IN A6 128 a\\.b\nh4 IN A6 0 ::1\n", SOA_HEAD);
+    zt_load(&z, a6text);
+    ASSERT_PARSED(&z);
+    dns_record_t *r = zt_find(&z, "h.example.", 38);
+    assert(r && r->rdata_count == 2 && strcmp(r->rdata[1], "pfx.example.") == 0);        /* relative to $ORIGIN, the name is rdata[1] for a prefix of 128 */
+    r = zt_find(&z, "h2.example.", 38);
+    assert(r && r->rdata_count == 3 && strcmp(r->rdata[2], "pfx.example.") == 0);
+    r = zt_find(&z, "h3.example.", 38);
+    assert(r && r->rdata_count == 2 && strcmp(r->rdata[1], "a\\.b.example.") == 0);       /* the escape is kept: one label "a.b" */
+    r = zt_find(&z, "h4.example.", 38);
+    assert(r && r->rdata_count == 2 && strcmp(r->rdata[1], "::1") == 0);                 /* a prefix of 0 has no name */
+    zt_free(&z);
+
+    /* a record line without a type that takes the owner of the line before: the error is at that line, not at the owner's memory */
+    static const char *const tail = "    IN\n";
+    char text[2048];
+    snprintf(text, sizeof(text), "%swww IN A 192.0.2.1\n%s", SOA_HEAD, tail);
+    zt_load(&z, text);
+    assert(z.rc < 0 && z.err.error_message && strcmp(z.err.error_message, "Missing record type") == 0);
+    assert(z.err.error_offset < strlen(text) && strncmp(text + z.err.error_offset, "IN", 2) == 0);
+    zt_free(&z);
+    printf("  -> checked.\n");
+}
+
 /* BIND compatibility, batch 1.  $INCLUDE (BIND 9.20 ARM 3.5.5.3): "The filename can be an absolute path, or a relative path"; a relative one is
  * read from named's working directory (options { directory }).  The Backend of this server can open only directories that were opened at
  * startup, so an absolute path (or one that leaves the base through "..") is accepted only inside the zone file's directory or `directory`.
@@ -2896,6 +2932,7 @@ int main(void) {
     test_origin_ttl_owner_syntax();
     test_syntax_errors();
     test_error_messages();
+    test_review_owner_a6_and_error_offset();
     test_generate();
     test_generate_offset_range();
     test_include();

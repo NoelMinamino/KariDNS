@@ -525,7 +525,9 @@ static bool zi_diff(rrv_t *a, size_t na, rrv_t *b, size_t nb, bool want_items, z
             res->rrsets_added++;
         } else {
             bool same = ie - i == je - j;
-            for (size_t k = 0; same && k < ie - i; k++) same = zi_cmp_rrv(&a[i + k], &b[j + k]) == 0;
+            /* a disabled row of the database is not what the file says: the RRset is replaced (an unchanged RRset is not written, so a disabled
+             * row would stay disabled, and the zone would not serve a record the change says it has) */
+            for (size_t k = 0; same && k < ie - i; k++) same = zi_cmp_rrv(&a[i + k], &b[j + k]) == 0 && !a[i + k].disabled;
             if (!same) {
                 if (items) items[n] = (zi_item_t){ '~', b[j].owner, b[j].type, i, ie, j, je };
                 n++;

@@ -1262,7 +1262,7 @@ static bool zone_rdata_name_field(uint16_t type, int j) {
     case 26: return j == 1 || j == 2;                                                     /* PX */
     case 33: case 45: case 260: return j == 3;                                            /* SRV; IPSECKEY, AMTRELAY gateway */
     case 35: return j == 5;                                                               /* NAPTR */
-    case 38: return j == 2;                                                               /* A6 (RFC 2874): prefix name */
+    case 38: return j == 1 || j == 2;                                                     /* A6 (RFC 2874): prefix name (after the address suffix, which is not there for a prefix of 128; the suffix has no escapes) */
     case 55: return j >= 3;                                                               /* HIP: Rendezvous Servers */
     default: return false;
   }
@@ -1425,6 +1425,7 @@ static int parse_zone_buffer_run(char *buf, size_t size, zone_arena_t *arena, pa
   char *p = buf, *end = buf + size;
   int in_parens = 0, in_quotes = 0, field_idx = 0;
   bool is_tag_def_line = false;
+  bool owner_inherited = false;     /* fields[0] is the owner of the record before (a line that starts with a blank), not text of this line */
   char *fields[MAX_FIELDS], *token_start = NULL;
   bool field_quoted[MAX_FIELDS];   /* the token was written "like this" (fields[] has the quotes cut off) */
   size_t line_no = 1, rec_line = 1;   /* line of p, and the line the record being read starts on (only '\n' counts: the buffer is cut in place) */
@@ -1437,6 +1438,7 @@ STATE_START_LINE:
   field_idx = 0;
   in_quotes = 0;
   is_tag_def_line = false;
+  owner_inherited = false;
   char *scan = p;
   while (scan < end && IS_SPACE(*scan)) scan++;
   if (scan < end && *scan == '$') {
@@ -1453,6 +1455,7 @@ STATE_START_LINE:
       goto STATE_FIND_TOKEN;
     }
     if (*prev_owner_io) {
+      owner_inherited = true;
       field_quoted[field_idx] = false;
       fields[field_idx++] = *prev_owner_io;
     } else {
@@ -1894,7 +1897,7 @@ PROCESS_RECORD:
       goto STATE_START_LINE;
     goto DONE;
   }
-  if (fields[0][0] == '$') {
+  if (fields[0][0] == '$' && !owner_inherited) {   /* (an inherited owner like "$svc.example.test." is a name, not a directive) */
     /* review low L4 dns_zone_parser.c [13]: BIND (master.c, "unknown $ directive") refuses a $WORD that is none of its directives; it
      * used to become the owner name of a record ("$foo.") */
     if (ctx && ctx->err_out) {
@@ -1909,16 +1912,18 @@ PROCESS_RECORD:
     if (!rec) return -1;
     rec->ecs_subnet_tag = *ecs_tag_io;
     rec->bind_location_tag = *loc_tag_io;
+  /* where the owner is written; an owner taken from the record before is no text of this line (a pointer into other memory): the line starts there instead */
+  const char *owner_tok = owner_inherited ? scan : fields[0];
   rec->name = expand_domain_name(fields[0], *origin_io, arena);
   if (!rec->name) {
       if (ctx && ctx->err_out) {
           ctx->err_out->error_message = "Failed to allocate memory for domain name";
-          ctx->err_out->error_offset = (size_t)(fields[0] - buf);
-          ctx->err_out->token_length = strlen(fields[0]);
+          ctx->err_out->error_offset = (size_t)(owner_tok - buf);
+          ctx->err_out->token_length = strlen(owner_tok);
       }
       return -1;
   }
-  if (!validate_domain_name_length(rec->name, ctx ? ctx->err_out : NULL, fields[0], buf)) {
+  if (!validate_domain_name_length(rec->name, ctx ? ctx->err_out : NULL, owner_tok, buf)) {
       return -1;
   }
   *prev_owner_io = rec->name;
@@ -2033,7 +2038,7 @@ PROCESS_RECORD:
   if (!rec->type) {
     if (ctx && ctx->err_out) {
       ctx->err_out->error_message = "Missing record type";
-      ctx->err_out->error_offset = field_idx > 0 ? (size_t)(fields[0] - buf) : (size_t)(p - buf);
+      ctx->err_out->error_offset = (size_t)(owner_tok - buf);
       ctx->err_out->token_length = 1;
     }
     return -1;
@@ -2292,10 +2297,12 @@ PROCESS_RECORD:
         rec->rdata[0] = expand_domain_name(rec->rdata[0], *origin_io, arena);
     } else if (rec->type_code == 38) { // A6 (RFC 2874): prefix name は rdata[2]
       // prefix_len (rdata[0]) > 0 のときのみ rdata[2] にプレフィックス名が存在する
-      if (rec->rdata_count >= 3) {
+      if (rec->rdata_count >= 2) {
         uint8_t a6_plen = 0;
-        if (parse_u8(rec->rdata[0], &a6_plen) && a6_plen > 0) /* strict: atoi() took "12x" and wrapped 300 to 44 */
-          rec->rdata[2] = expand_domain_name(rec->rdata[2], *origin_io, arena);
+        if (parse_u8(rec->rdata[0], &a6_plen) && a6_plen > 0) { /* strict: atoi() took "12x" and wrapped 300 to 44 */
+          const int a6_name = a6_plen < 128 ? 2 : 1;   /* the address suffix is there unless the prefix is 128 (RFC 2874 section 3.1.1) */
+          if (rec->rdata_count > a6_name) rec->rdata[a6_name] = expand_domain_name(rec->rdata[a6_name], *origin_io, arena);
+        }
       }
     } else if (rec->type_code == 6) {
       if (rec->rdata_count > 0)
