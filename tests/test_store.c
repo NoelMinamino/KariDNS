@@ -3633,6 +3633,44 @@ static void test_clean_checkpoint(void) {
   tdir_free(&d);
 }
 
+/* 0.7 review: zt grows and the growth of zc after it fails (a disk that fills up between the two).  The put is refused; the checkpoints after it (here the one of the close) must not name a
+ * capacity that zc.1 does not hold: the next open found no usable superblock before (both refused by adopt_sb()), and the store was moved aside. */
+static void test_zc_grow_fail(void) {
+  printf("[zt grows, zc cannot: the store still opens]\n");
+  tdir_t d;
+  tdir_new(&d, "zcgrow");
+  store_opts_t o;
+  small_opts(&o);
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { tdir_free(&d); return; }
+  store_view_add(s, "default");
+  store_stats_t st;
+  store_stats(s, &st);
+  const uint64_t cap0 = st.zt_capacity;
+  atomic_store(&store_test_zc_grow_fail, true);
+  uint32_t n = 0;
+  int r = 0;
+  for (; n < 2000000; n++)
+    if ((r = put_i(s, 0, n, 1, NULL)) != 0) break;
+  printf("  %u zones stored, then %d (capacity %llu)\n", n, r, (unsigned long long)cap0);
+  CHECK(r == -ENOSPC && n > 0);
+  CHECK_EQ(store_close(s), 0);
+  atomic_store(&store_test_zc_grow_fail, false);                     /* (the disk stays full up to the close: zc gets no blocks ahead either) */
+  s = NULL;
+  o.create = false;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s) {
+    store_stats(s, &st);
+    CHECK_EQ(st.zones_stored, n);
+    CHECK(verify_i(s, 0, 0, 1) && verify_i(s, 0, n - 1, 1));
+    CHECK_EQ(put_i(s, 0, n, 1, NULL), 0);                               /* (and it grows when there is room again) */
+    check_consistent(s, "after a failed growth of zc");
+    CHECK_EQ(store_close(s), 0);
+  }
+  tdir_free(&d);
+}
+
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 /* 0.7 review fixes (S3+S4): store_stats() reads the index generation, so it is a reader (L1); the NONSTORE records have a counter of their own (L8); a writer that fails changes nothing (the hook the
@@ -3910,6 +3948,56 @@ static void test_compact(int mode) {
     CHECK(!st2.recovery.rebuilt);
     CHECK_EQ(store_close(s), 0);
   }
+  free_snapshot(sn, N);
+  tdir_free(&d);
+}
+
+/* 0.7 review (store#4): the cleaner (COPY mode) cannot get the buffer for a record of its victim (no memory; an I/O error is the same): no record is taken for damaged, every zone keeps its
+ * image, the cleaning stops and is made later; with memory again it works */
+static void test_compact_nomem(void) {
+  printf("[cleaner: no memory for the buffer of a record: nothing is taken for damaged]\n");
+  tdir_t d;
+  tdir_new(&d, "compactnm");
+  store_opts_t o;
+  small_opts(&o);
+  o.mode = STORE_MODE_COPY;
+  o.seg_size = 64u << 10;
+  o.compact_rate = UINT64_MAX;
+  o.scrub_interval_s = UINT32_MAX;
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { tdir_free(&d); return; }
+  store_view_add(s, "default");
+  enum { N = 500 };
+  uint64_t ver[N];
+  memset(ver, 0, sizeof(ver));
+  fill_dead(s, N, ver);
+  CHECK_EQ(store_commit(s), 0);
+  store_stats_t st0, st1;
+  store_stats(s, &st0);
+  snap_t *sn = snapshot_zones(s, N, ver);
+  store_compact_report_t rep;
+  atomic_store(&store_test_cl_nomem, true);
+  CHECK_EQ(store_compact(s, 0, true, &rep), -ENOMEM);                         /* (the error of the read is the cleaner's answer: the victim is tried again later) */
+  CHECK_EQ(rep.bad_records, 0);
+  atomic_store(&store_test_cl_nomem, false);
+  store_stats(s, &st1);
+  CHECK_EQ(st1.zones_stored, st0.zones_stored);                              /* (no zone was made KNOWN: their images are there) */
+  CHECK_EQ(st1.zones_known, st0.zones_known);
+  verify_snapshot(s, N, ver, sn, "after the cleaner without memory");
+  check_consistent(s, "after the cleaner without memory");
+  uint64_t moved = 0;
+  for (int k = 0; k < 40; k++) {                                             /* (memory again: the victims are cleaned; the one that failed waits a minute: a forced compact goes on with the others) */
+    memset(&rep, 0, sizeof(rep));
+    CHECK_EQ(store_compact(s, 0, true, &rep), 0);
+    CHECK_EQ(rep.bad_records, 0);
+    moved += rep.moved_records;
+    if (!rep.moved_records && !rep.segs_freed) break;
+  }
+  CHECK(moved > 0);
+  verify_snapshot(s, N, ver, sn, "after the cleaner");
+  check_consistent(s, "after the cleaner");
+  CHECK_EQ(store_close(s), 0);
   free_snapshot(sn, N);
   tdir_free(&d);
 }
@@ -5024,6 +5112,7 @@ static int scrub_validate(const void *img, size_t len, char *why, size_t n) {
   if (len < 4) return -1;
   memcpy(&i, img, 4);
   if (i == 7) { snprintf(why, n, "zone 7 is refused by the test"); return -1; }
+  if (i == 9) { snprintf(why, n, "out of memory"); return -2; }       /* (0.7 review: no memory for the check is no verdict: zone 9 keeps its image) */
   return 0;
 }
 static void test_scrub(int mode) {
@@ -5055,6 +5144,7 @@ static void test_scrub(int mode) {
     store_zone_t zi;
     uint32_t z = find_i(s, 0, 7);
     CHECK(z != STORE_NONE && store_zone_get(s, z, &zi) == 0 && zi.state == STORE_STATE_KNOWN && zi.stamp_gen == 1 && zi.serial == 1 && zi.source_id == 8);
+    CHECK(verify_i(s, 0, 9, 1));                                        /* (the check of zone 9 had no memory: its image stays) */
   }
   CHECK_EQ(log_count(4, "zone '"), 1);
   /* a byte of an image flips */
@@ -10611,6 +10701,50 @@ static void test_dx_faults(void) {
   tdir_free(&d);
 }
 
+/* 0.7 review (store#3): the buffer of a new run cannot be allocated: the spill fails and is tried again, and the file of the run that is there (slot 0) stays (rw_end() unlinked the file of slot 0:
+ * the run's slot was set after the allocations) */
+static int rw_nomem_fault(int what) { return what == 4 ? -ENOMEM : 0; }
+static void test_dx_run_nomem(void) {
+  printf("[the buffer of a run cannot be allocated: the spill fails, the file of the other run stays]\n");
+  atomic_store(&store_test_dx_mem_bytes, 4096u);                  /* (small memtables; the default fan: no merge of two runs) */
+  tdir_t d;
+  tdir_new(&d, "dxnomem");
+  store_opts_t o;
+  bulk_opts(&o);
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { atomic_store(&store_test_dx_mem_bytes, 0u); tdir_free(&d); return; }
+  CHECK_EQ(store_view_add(s, "default"), 0);
+  CHECK_EQ(store_bulk_begin(s), 0);
+  store_bulk_phase(s, STORE_BULK_PASS);
+  store_stats_t st;
+  uint32_t n = 0;
+  for (store_stats(s, &st); st.index_delta_runs == 0 && n < 4000; store_stats(s, &st)) {
+    CHECK_EQ(known_w(s, n, 1), 0);
+    n++;
+    if (n % 16 == 0) (void)ix_wait(s, get_dx_settled, "a spill");
+  }
+  CHECK(ix_wait(s, get_dx_settled, "the first run"));
+  store_stats(s, &st);
+  struct stat sb;
+  CHECK(st.index_delta_runs == 1 && fstatat(d.fd, "ixr.0", &sb, 0) == 0);
+  atomic_store(&store_test_ix_fault, rw_nomem_fault);
+  const uint64_t e0 = st.index_delta_spill_errors;
+  for (uint32_t i = 0; i < 4000 && st.index_delta_spill_errors == e0; i++, store_stats(s, &st)) (void)known_i(s, 0, n + i, 1);
+  for (int w = 0; w < 5000 && st.index_delta_spill_errors == e0; w++) { usleep(1000); store_stats(s, &st); }
+  CHECK(st.index_delta_spill_errors > e0);
+  CHECK(fstatat(d.fd, "ixr.0", &sb, 0) == 0);                     /* (the run that is there keeps its file) */
+  atomic_store(&store_test_ix_fault, NULL);
+  CHECK(ix_wait(s, get_dx_settled, "the spills after the fault"));
+  CHECK_EQ(ix_unreached(s, 0, n), 0);
+  check_consistent(s, "a run that could not be allocated");
+  CHECK_EQ(store_bulk_end(s, STORE_BULK_END_WAIT), 0);
+  CHECK_EQ(store_close(s), 0);
+  CHECK_EQ(ix_scratch(&d), 0);
+  atomic_store(&store_test_dx_mem_bytes, 0u);
+  tdir_free(&d);
+}
+
 /* A small VPS (UFS, 512 MB to 1 GB, under ~100 domains): a first fill of 100 zones makes no run, no bucket, one window; its delta is one small memtable and no Bloom filter */
 /* 0.7 "THE RESIDENT TABLES": above the budget the ticker deactivates the clean file pages the store maps (zt, zc, nx, ix, sx, the runs of a delta), never a private page; below it nothing */
 static uint64_t get_tb_sweeps(const store_stats_t *st) { return st->table_cold_sweeps; }
@@ -10992,6 +11126,59 @@ static void test_dx_clean_exit(void) {
   tdir_free(&d);
 }
 
+/* 0.7 review (store#2): the stop of the server in the body fill with a bulk checkpoint due (the segments are past its bytes): store_checkpoint_clean(), a while with the store open (the flusher
+ * runs on), then _exit().  The next open must find the clean stop: a bulk checkpoint the flusher made after the clean one would write the superblock unclean, and the open would take the fill for
+ * one a crash cut off (back to that checkpoint, the cursors dropped) */
+static void test_bulk_clean_stop_due(void) {
+  printf("[a clean checkpoint in the body fill with a bulk checkpoint due, the store left open: the next open finds the clean stop]\n");
+  for (int round = 0; round < 2; round++) {
+    tdir_t d;
+    tdir_new(&d, round ? "bkcleanb" : "bkcleana");
+    store_opts_t o;
+    bulk_opts(&o);
+    o.bulk_ckpt_bytes = 256u << 10;
+    o.no_readahead = true;
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      store_t *s = NULL;
+      if (store_open(d.fd, &o, &s) != 0) _exit(10);
+      if (store_view_add(s, "default") != 0 || store_bulk_begin(s) != 0) _exit(11);
+      store_bulk_phase(s, STORE_BULK_PASS);
+      for (uint32_t i = 0; i < 1200; i++) if (known_i(s, 0, i, 1) != 0) _exit(12);
+      for (uint32_t i = 0; i < 1200; i++) if (put_i(s, 0, i, 2, NULL) != 0) _exit(13);      /* (past the bytes of a bulk checkpoint: none while the pass runs) */
+      store_bulk_phase(s, STORE_BULK_PASSED);              /* (the body fill: a bulk checkpoint is due at once) */
+      if (round == 1) {                                    /* (round 1: the first bulk checkpoint is made, and the segments go past the next one's bytes) */
+        store_stats_t st;
+        if (!wait_stat(s, get_bulk_ck, 1, CK_WAIT_MS)) _exit(14);
+        for (int w = 0; w < 5000 && store_ck_running(s); w++) usleep(1000);
+        store_stats(s, &st);
+        for (uint32_t k = 1200; store_test_seg_bytes(s) < st.bulk_next_bytes && k < 40000; k++) if (put_i(s, 0, k, 2, NULL) != 0) _exit(15);
+      }
+      if (store_checkpoint_clean(s) != 0) _exit(16);       /* (the stop) */
+      usleep(500000);                                      /* (the flusher runs on: the store is not closed, backend_exit()) */
+      _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    store_t *s = NULL;
+    o.create = false;
+    CHECK_EQ(store_open(d.fd, &o, &s), 0);
+    if (s) {
+      store_stats_t st;
+      store_stats(s, &st);
+      printf("  round %d: open: clean %d, bulk recovered %d, resumed %d, rebuilt %d, %llu stored\n", round, (int)st.recovery.was_clean, (int)st.recovery.bulk_recovered,
+             (int)st.recovery.bulk_resumed, (int)st.recovery.rebuilt, (unsigned long long)st.zones_stored);
+      CHECK(st.recovery.was_clean && !st.recovery.bulk_recovered && !store_bulk_cut(s));
+      CHECK(st.zones_stored >= 1200);
+      check_consistent(s, "clean stop with a bulk checkpoint due");
+      CHECK_EQ(store_close(s), 0);
+    }
+    tdir_free(&d);
+  }
+}
+
 /* The growth inside the writer mutex, for sure (no build is begun on a thread of its own): a small index grows at one half in memory, a big one at 3/4 with the file builder (Q3) */
 static void test_regrow_inlock(void) {
   printf("[the growth inside the writer mutex: a small index at one half (memory), a big one at 3/4 (the file builder)]\n");
@@ -11234,9 +11421,10 @@ int main(void) {
   if (WANT("review")) test_review_fixes();
   if (WANT("growfail")) test_growth_sync_fails();
   if (WANT("cleanck")) { test_clean_checkpoint(); test_clean_then_growth(); }
+  if (WANT("zcgrow")) test_zc_grow_fail();
   if (WANT("full")) test_disk_full();
   if (WANT("stage")) test_stage();
-  if (WANT("compact")) { test_compact(STORE_MODE_MAP); test_compact(STORE_MODE_COPY); test_compact_pinned(); test_compact_tick(); test_compact_open_segment(false); test_compact_open_segment(true); test_nx_reclaim(); }
+  if (WANT("compact")) { test_compact(STORE_MODE_MAP); test_compact(STORE_MODE_COPY); test_compact_nomem(); test_compact_pinned(); test_compact_tick(); test_compact_open_segment(false); test_compact_open_segment(true); test_nx_reclaim(); }
   if (WANT("space")) { test_space(STORE_MODE_MAP); test_space(STORE_MODE_COPY); test_append_fault(); }
   if (WANT("xfrw")) test_xfr_writers();
   if (WANT("xfrbig")) test_xfr_big();
@@ -11278,6 +11466,7 @@ int main(void) {
     test_bulk_basic();
     for (int m = BK_PREFILL; m <= BK_CLEAN_CRASH; m++) test_bulk_crash(m);
     test_bulk_clean_stop();
+    test_bulk_clean_stop_due();
     test_bulk_nx_rule();
     test_bulk_kill_loop(UNDER_TSAN ? 8 : 24);
   }
@@ -11299,6 +11488,7 @@ int main(void) {
     test_fb_growth();
     test_regrow_inlock();
     test_dx_faults();
+    test_dx_run_nomem();
     test_dx_kill();
   }
   if (WANT("ixsx") || WANT("conc")) test_dx_conc();

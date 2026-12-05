@@ -76,6 +76,9 @@ bool db_store_start(const server_config_t *cfg);    /* (0.7: also without a data
 /* Stop the threads after they have done what is queued, checkpoint the store.  The Backend calls it at its end; the store stays open (workers may still look). */
 void db_store_stop(void);
 bool db_store_enabled(void);
+/* the store applies memory-limit as the database side resolved it (dbreg_cache_limit()): db_ingest_start() calls it once the limit is known (the store opens before it is: it
+ * depends on whether the store could be used) and the cache thread after every look at the configuration, so a reload is followed at once; the ticker does it every second too */
+void db_store_mem_limit_sync(void);
 /* 0.7 fix 8: start the background attach of the zones of hot.list (read by db_store_start(): the zones that were in memory at the last clean stop, the most used first).  The server calls it when it serves;
  * the thread waits for the attach requests of queries, takes at most 20,000 zones a second and stops at the high mark of memory-limit.  db_store_stop() ends it and writes the list of the zones in memory. */
 void db_store_hot_start(void);

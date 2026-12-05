@@ -470,6 +470,13 @@ static bool stored_only(const char *zone) {
 static _Atomic uint64_t g_find_calls;
 static dbdir_ops_t g_spy_ops;
 static const dbdir_ops_t *g_real_ops;
+/* a put of the store that fails as on a full disk */
+static _Atomic int g_failing_puts;
+static int failing_put(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid) {
+    (void)view; (void)zone; (void)entry; (void)source_id; (void)serial; (void)digest; (void)settings; (void)zid;
+    atomic_fetch_add(&g_failing_puts, 1);
+    return -ENOSPC;
+}
 static bool counting_find(int sid, const char *fname, size_t len, zref_t *out) {
     atomic_fetch_add(&g_find_calls, 1);
     return g_real_ops->find(sid, fname, len, out);
@@ -751,6 +758,17 @@ static int run_mode(const char *mode) {
     for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
     park_register_worker(0, -1);
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
+    {   /* (0.7 review, db-store#3) the store applies memory-limit as soon as it is resolved (db_ingest_start()), not from the ticker's first round a second later, and follows a change at once
+         * (the cache thread, as after a reload; here a limit the test sets) */
+        const uint64_t lim0 = dbreg_cache_limit();
+        CHECK(lim0 != 0 && store_test_mem_limit(db_store_handle()) == lim0);
+        dbreg_cache_set_limit(lim0 / 2);
+        for (int i = 0; i < 60 && store_test_mem_limit(db_store_handle()) != lim0 / 2; i++) usleep(5000);
+        CHECK(store_test_mem_limit(db_store_handle()) == lim0 / 2);              /* (within 300 ms: the cache thread looks every 50 ms) */
+        dbreg_cache_set_limit(0);                                                  /* (the configured limit again) */
+        for (int i = 0; i < 400 && store_test_mem_limit(db_store_handle()) != lim0; i++) usleep(5000);
+        CHECK(dbreg_cache_limit() == lim0 && store_test_mem_limit(db_store_handle()) == lim0);
+    }
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
     ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
@@ -1026,6 +1044,17 @@ static int run_mode(const char *mode) {
     CHECK(attach_request("a2.test.") && wake_for("a2.test.", &k, 5000) && k.retry && !k.failed);
     db_store_counters(&c1);
     CHECK(c1.attach_busy == c0.attach_busy + 1);
+    /* the same for a background attach (park_attach_request_bg(): no query claimed it): no worker waits for it, so no retry key goes to the workers (0.7 review: it went to every one) */
+    drain_wakes();
+    db_store_counters(&c0);
+    CHECK(park_attach_request_bg("default", "a2.test."));
+    for (int i = 0; i < 1000; i++) {
+        db_store_counters(&c1);
+        if (c1.attach_busy != c0.attach_busy) break;
+        usleep(5000);
+    }
+    CHECK(c1.attach_busy == c0.attach_busy + 1);
+    CHECK(!wake_for("a2.test.", &k, 300));
     dbreg_fetch_end("default", "a2.test.");
     CHECK(stored_only("a2.test."));                                          /* (the fetch that did not bring the zone leaves no element) */
     CHECK(attach_by_worker("a2.test.", &k) == 1);
@@ -1274,6 +1303,64 @@ static int run_mode(const char *mode) {
         }
     }
 
+    /* -- (0.7 review) a fetch brings a zone of the store back and the store cannot take the new version (a full disk): the zone goes to the heap directory, not into the element the fetch
+     *    made for the record (a STORED element is never in the heap index: the next full rebuild of the index left the zone out, while the registry still called it resident) */
+    CHECK(evict_zone("a0.test."));
+    CHECK(dbreg_fetch_begin("default", "a0.test.") == DBREG_FETCH_STARTED);
+    {
+        typedef struct { store_t *st; store_img_t img; } timg_t;
+        dbdir_rec_t rr;
+        CHECK(dbdir()->rec_get("default", "a0.test.", &rr) && rr.state == STORE_STATE_STORED);
+        timg_t *ti = calloc(1, sizeof(*ti));
+        ti->st = st;
+        store_read_lock();
+        CHECK(store_image_read(st, rr.zid, &ti->img) == 0);
+        store_read_unlock();
+        zone_db_entry_t *ne = db_ingest_new_entry("default", "a0.test.", NULL);
+        zone_version_t *nv = ti->img.data ? zone_version_new_ext((zone_image_t *)(uintptr_t)ti->img.data, ti->img.len, timg_free, ti) : NULL;
+        CHECK(ne != NULL && nv != NULL);
+        if (ne && nv) {
+            atomic_store_explicit(&ne->serial, rr.serial, memory_order_relaxed);
+            zone_install_version(ne, nv, NULL, false);
+            g_real_ops = atomic_load(&g_dbdir);
+            g_spy_ops = *g_real_ops;
+            g_spy_ops.put = failing_put;
+            atomic_store(&g_dbdir, &g_spy_ops);
+            bool shd = false;
+            const int cr = dbreg_commit("default", "a0.test.", ne, true, rr.source_id, rr.serial, rr.digest, &shd);
+            atomic_store(&g_dbdir, g_real_ops);
+            CHECK(cr == 0 && atomic_load(&g_failing_puts) >= 1 && dbreg_lookup_entry("default", "a0.test.") == ne);
+            snapshot_apply_db_delta();
+            CHECK(in_memory("a0.test."));
+            /* a full rebuild of the index: a reload that adds a zone of the configuration to the view; then the configuration as it was */
+            static server_config_t cfg2;
+            char conf2[2048];
+            snprintf(conf2, sizeof(conf2),
+                     "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                     "store-threads 2; }; };\n"
+                     "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; zone \"static2.test\" { type master; }; };\n", sdir, mode);
+            CHECK(parse_named_conf(conf2, &cfg2) == 0);
+            atomic_store_explicit(&g_config_db.active, &cfg2, memory_order_release);
+            rebuild_zone_db_from_config(&cfg2, false);
+            zref_t z;
+            CHECK(zref_of("a0.test.", &z) && z.entry == ne);                          /* (the zone is served from its entry still) */
+            CHECK(dbreg_fetch_begin("default", "a0.test.") == DBREG_FETCH_RESIDENT);
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            rebuild_zone_db_from_config(&cfg, false);
+            CHECK(zref_of("a0.test.", &z) && z.entry == ne);
+        }
+        dbreg_fetch_end("default", "a0.test.");
+        /* back as before: the zone is deleted and comes from the loader again (a zone of the store) */
+        CHECK(dbreg_delete("default", "a0.test.", 100) == 1);
+        wait_retired();
+        batch_begin(a[0], &e, 120, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "a0.test.", 1, 0, 100);
+        batch_end(a[0], &e, &mainc, 120, 1, 0);
+        CHECK(in_memory("a0.test.") && dbdir()->rec_get("default", "a0.test.", &rr) && rr.state == STORE_STATE_STORED);
+        snapshot_apply_db_delta();                                               /* (the heap zone left the index: published here; the checks below that no snapshot is published compare with this one) */
+        snap0 = atomic_load(&g_zone_db_active);
+    }
+
     /* -- a record whose image has the right checksum and a wrong structure (a forgery: the checksum is not keyed) is not served: it is found invalid at the attach */
     {
         uint8_t *forged = old_len ? malloc(old_len) : NULL;
@@ -1308,6 +1395,25 @@ static int run_mode(const char *mode) {
         CHECK(wake_for("a7.test.", &k, 5000) && !k.failed && !k.retry);
         CHECK(evict_zone("a7.test.") && attach_by_worker("a7.test.", &k) == 1);            /* (the install wrote a good record) */
         free(forged);
+    }
+
+    /* -- (0.7 review) the check of an image at an attach has no memory: no verdict, the image is not taken for damaged (the record stays STORED, not KNOWN); the zone is read from the database this
+     *    time, and the next attach works */
+    {
+        extern _Atomic bool db_store_test_validate_oom;
+        CHECK(evict_zone("a7.test."));
+        db_store_counters(&c0);
+        atomic_store(&db_store_test_validate_oom, true);
+        CHECK(attach_by_worker("a7.test.", &k) == 0 && k.retry);
+        atomic_store(&db_store_test_validate_oom, false);
+        db_store_counters(&c1);
+        CHECK(c1.attach_damaged == c0.attach_damaged);
+        dbdir_rec_t r7;
+        CHECK(dbdir()->rec_get("default", "a7.test.", &r7) && r7.state == STORE_STATE_STORED);
+        CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, "a7.test.") == 0);
+        send_zone(f[0], &e, "a7.test.", 8, m.u.fetch_req.request_id, 107);
+        CHECK(wake_for("a7.test.", &k, 5000) && !k.failed && !k.retry);
+        CHECK(evict_zone("a7.test.") && attach_by_worker("a7.test.", &k) == 1);
     }
 
     /* -- a new version of a zone in memory replaces it in place; the record follows */
@@ -3643,17 +3749,20 @@ static int run_proto(int phase, const char *dir) {
             static req1_t held[600];
             int nheld = 0;
             int nrq1 = 0, nq = 0, nb = 0, fill_asked = 0;
+            int first_q_after = -1;                                                         /* (the fill's requests read before the first request of a query) */
             for (int i = 0; i < NQ1; i++) {
                 char zn[24];
                 pn_name(zn, sizeof(zn), 2000 + i);
                 CHECK(park_fetch_request(0, "default", zn, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
             }
             struct timespec t0, t1;
+            int64_t el_ms = 0;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             do {
                 if (ch_next(&fetchc, &m, 20) && m.type == KDB_T_FETCH_REQ) {
                     const int zi = pn_index(m.u.fetch_req.name);
                     CHECK_MSG(zi >= 0 && zi < PN, "a request for %s (mode %d)", m.u.fetch_req.name, (int)m.u.fetch_req.mode);
+                    if (m.u.fetch_req.priority == KDB_FETCH_PRIO_QUERY && first_q_after < 0) first_q_after = nb;
                     if (m.u.fetch_req.priority == KDB_FETCH_PRIO_QUERY) {
                         if (nrq1 < 64) {
                             req1_t *q = &rq1[nrq1++];
@@ -3681,9 +3790,13 @@ static int run_proto(int phase, const char *dir) {
                     }
                 }
                 clock_gettime(CLOCK_MONOTONIC, &t1);
-            } while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 600);
+                el_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+                /* (600 ms at least; then on, at most 15 s, until what the checks below need has come: the 16 requests of the queries and a few held bodies of the fill (dzi, hzi, h2i).  The ingest
+                 * thread of a loaded CI VM (FreeBSD 14.4, four tests at once) had issued 1 request of a query and 80 of the fill in the 600 ms; the same on main under load, flake row of PR #412) */
+            } while (el_ms < 600 || ((nq < 16 || nb < 100 || nheld < 4) && el_ms < 15000));
             fill_asked = nb;
-            printf("  40 queries waiting, none answered: %d requests of queries, %d of the fill in 600 ms (places used %u)\n", nq, fill_asked, park_places_used());
+            printf("  40 queries waiting, none answered: %d requests of queries, %d of the fill in %lld ms (places used %u; the first request of a query was read after %d of the fill)\n", nq,
+                   fill_asked, (long long)el_ms, park_places_used(), first_q_after);
             CHECK(nq == 16 && park_places_used() == 16);                                   /* (0.7 first-fill latency: every place is the queries'; the fill takes none) */
             CHECK(fill_asked >= 100);                                                      /* (the fill went on: its fetches are answered and made again, whatever waits) */
             /* (review #279, D) every place is taken: a query for a zone whose body of the fill is on its way waits in the wait queue (the zone's claim held); the fill's body fails (busy): the
@@ -5113,6 +5226,39 @@ static int run_stamp_race(const char *dir) {
     n = rq_collect(&fetchc, rq, 16, 500);
     CHECK(n == 0 || (n == 1 && rq_find(rq, n, nc) == NULL));
     CHECK(!atomic_load(&g_hk_timeout));
+    /* -- round 2d (0.7 review): a body refused for lack of memory (the check of its image had none: no verdict on it) does not mark the record: the body is asked for again and installed */
+    {
+        extern _Atomic int db_ingest_test_validate_oom;
+        memset(c, 0, sizeof(c));
+        c[0] = (pc_t){ .sid = p_sid(ZC), .op = KDB_CH_UPSERT, .has_name = true, .stamped = true, .gen = 8, .time = 80 };  snprintf(c[0].name, sizeof(c[0].name), "%s", nc);
+        p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+        p_changes(a[0], &e, bid, ++cur, true, c, 1);
+        p_batch_end(a[0], &e, bid++, 1, 0);
+        CHECK(p_result(&mainc, &m, 10000));
+        n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
+        qc = rq_find(rq, n, nc);
+        CHECK(qc != NULL);
+        atomic_store(&db_ingest_test_validate_oom, 1);
+        if (qc) send_zone(f[0], &e, nc, 8, qc->id, p_sid(ZC));
+        for (int t = 0; t < 500 && atomic_load(&db_ingest_test_validate_oom) > 0; t++) usleep(10000);
+        CHECK(atomic_load(&db_ingest_test_validate_oom) == 0);
+        atomic_store(&db_ingest_test_validate_oom, 0);
+        usleep(200000);
+        CHECK(zrec(st, rc, &z) && z.stamp_gen == 8 && !(z.flags & STORE_F_REJECTED_NEW));
+        /* the version is wanted still: a reload of the zone asks for it again, and the body is installed */
+        memset(c, 0, sizeof(c));
+        c[0] = (pc_t){ .sid = p_sid(ZC), .op = KDB_CH_UPSERT, .has_name = true, .stamped = true, .gen = 8, .time = 80, .force = true };  snprintf(c[0].name, sizeof(c[0].name), "%s", nc);
+        p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+        p_changes(a[0], &e, bid, ++cur, true, c, 1);
+        p_batch_end(a[0], &e, bid++, 1, 0);
+        CHECK(p_result(&mainc, &m, 10000));
+        n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
+        qc = rq_find(rq, n, nc);
+        CHECK(qc != NULL);
+        if (qc) send_zone(f[0], &e, nc, 8, qc->id, p_sid(ZC));
+        CHECK(wait_rec(st, rc, STORE_STATE_STORED, 8, 8, false, 10000));
+        n = rq_collect(&fetchc, rq, 16, 500);
+    }
     /* -- 0.7: this loader has no KDB_FEAT_BATCH_STATUS: a batch the store cannot make durable (its journal meets ENOSPC) is counted, but BATCH_RESULT has no tag 7
      *    (an older decoder would reject the unknown tag) */
     {
