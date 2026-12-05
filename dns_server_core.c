@@ -2197,6 +2197,22 @@ _Static_assert(sizeof(g_ipcd_names) / sizeof(g_ipcd_names[0]) == IPCD_COUNT, "a 
  * also formats the reply: no shared mapping is needed; one cache line per worker (one writer each) */
 static struct { alignas(64) _Atomic uint64_t n; } g_ipcd_wrecv[KARIDNS_WORKER_THREADS_MAX];
 
+/* 0.7: the reply-admission counters of each worker (ipcw_t, ipcworker.<w>.admit_* / async_dropped / reply_dropped_full), a line of its own per worker (no false
+ * sharing with the steal slots).  They change only when a worker pauses or something is dropped, never on the open path.  Written with a relaxed add:
+ * the worker's own thread mostly, but an async thread counts for the worker of its task (t_ipcw_worker), so there is no single writer.  The totals
+ * (ipcd_add()) are counted at the same places: the per-worker values add up to them, except what has no worker (-1: a TCP async query, a thread that
+ * is no worker's). */
+static struct { alignas(64) _Atomic uint64_t c[IPCW_COUNT]; } g_ipcw[KARIDNS_WORKER_THREADS_MAX];
+STATIC_TEST _Thread_local int t_ipcw_worker = -1;   /* the worker this thread counts for: a worker thread's own index; an async thread: the worker of the task it runs */
+
+void ipcw_add(int worker, ipcw_t c, uint64_t n) {
+  if (n && worker >= 0 && worker < KARIDNS_WORKER_THREADS_MAX) atomic_fetch_add_explicit(&g_ipcw[worker].c[c], n, memory_order_relaxed);
+}
+
+uint64_t ipcw_get(int worker, ipcw_t c) {
+  return (worker >= 0 && worker < KARIDNS_WORKER_THREADS_MAX) ? atomic_load_explicit(&g_ipcw[worker].c[c], memory_order_relaxed) : 0;
+}
+
 STATIC_TEST void ipcd_init(void) {
   if (g_ipcd_slots) return;
   void *p = mmap(NULL, sizeof(ipcd_slot_t) * IPCD_SLOTS + sizeof(sockbuf_sizes_t) + sizeof(stopshare_t) + IPCD_REPLYSEEN_ALIGN + sizeof(replyseen_t),
@@ -2278,6 +2294,15 @@ size_t ipcd_format(char *buf, size_t cap) {
      * share of its sockets is queries - stolen + lent) */
     w = snprintf(buf + len, cap - len, "ipcworker.%d.queries=%llu\nipcworker.%d.stolen=%llu\nipcworker.%d.lent=%llu\n", wk, (unsigned long long)ipcd_wrecv(wk),
                  wk, (unsigned long long)steal_stolen(wk), wk, (unsigned long long)steal_lent(wk));
+    if (w < 0 || (size_t)w >= cap - len) return len;
+    len += (size_t)w;
+    /* 0.7: the reply-admission counters of this worker (ipcw_t); they add up to the ipc.worker.* totals above, but async_dropped, which leaves out the TCP
+     * queries (no worker's queue) */
+    w = snprintf(buf + len, cap - len, "ipcworker.%d.admit_paused=%llu\nipcworker.%d.admit_paused_ms=%llu\nipcworker.%d.admit_dropped_stale=%llu\n"
+                 "ipcworker.%d.async_dropped=%llu\nipcworker.%d.reply_dropped_full=%llu\n",
+                 wk, (unsigned long long)ipcw_get(wk, IPCW_ADMIT_PAUSED), wk, (unsigned long long)ipcw_get(wk, IPCW_ADMIT_PAUSED_MS),
+                 wk, (unsigned long long)ipcw_get(wk, IPCW_ADMIT_STALE), wk, (unsigned long long)ipcw_get(wk, IPCW_ASYNC_DROPPED),
+                 wk, (unsigned long long)ipcw_get(wk, IPCW_REPLY_FULL));
     if (w < 0 || (size_t)w >= cap - len) return len;
     len += (size_t)w;
   }
@@ -2724,8 +2749,10 @@ STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
   if (!open && a->closed_ms == 0) {
     a->closed_ms = now;
     ipcd_add(IPCD_WADMIT_PAUSED, 1);
+    ipcw_add(w, IPCW_ADMIT_PAUSED, 1);
   } else if (open && a->closed_ms != 0) {
     ipcd_add(IPCD_WADMIT_PAUSED_MS, (uint64_t)(uint32_t)(now - a->closed_ms));
+    ipcw_add(w, IPCW_ADMIT_PAUSED_MS, (uint64_t)(uint32_t)(now - a->closed_ms));
     a->closed_ms = 0;
   }
   return open;
@@ -2746,6 +2773,7 @@ static void admit_stale_read(udp_pass_t *pass, int fd) {   /* (also a thief's, o
     n++;
   }
   ipcd_add(IPCD_WADMIT_STALE, n);
+  ipcw_add(pass->worker_idx, IPCW_ADMIT_STALE, n);       /* (the thread that read: a thief's read of a paused socket counts for the thief) */
 }
 
 static void admit_stale_drop(udp_pass_t *pass, admit_src_t *s, int fd) {
@@ -2880,6 +2908,7 @@ done:
     }
   }
   ipcd_add(IPCD_WREP_FULL, (uint64_t)full);
+  ipcw_add(t_ipcw_worker, IPCW_REPLY_FULL, (uint64_t)full);
   ipcd_add(IPCD_WREP_ERR, (uint64_t)hard);
   ipcd_add(IPCD_WREP_RETRIED, (uint64_t)retried);
   if (full + hard > 0) log_udp_send_drop("Backend->Frontend IPC", true, last_err, full + hard);
@@ -2996,9 +3025,11 @@ STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t 
   return ASYNC_ADMIT_OK;
 }
 
-/* A program / forward query dropped for why (ASYNC_ADMIT_*): counted, and a warning at most once a second per thread */
-STATIC_TEST void async_drop_note(int why) {
+/* A program / forward query of worker `worker` (task.rw; -1: a TCP query, no worker's queue) dropped for why (ASYNC_ADMIT_*): counted (late and behind
+ * also per worker, ipcworker.<w>.async_dropped), and a warning at most once a second per thread */
+STATIC_TEST void async_drop_note(int why, int worker) {
   ipcd_add(why == ASYNC_ADMIT_LATE ? IPCD_WASYNC_LATE : why == ASYNC_ADMIT_BEHIND ? IPCD_WASYNC_BEHIND : IPCD_WASYNC_FULL, 1);
+  if (why == ASYNC_ADMIT_LATE || why == ASYNC_ADMIT_BEHIND) ipcw_add(worker, IPCW_ASYNC_DROPPED, 1);
   static _Thread_local log_rl_t rl;
   unsigned long held = 0;
   if (!log_rl_ok(&rl, 1, &held)) return;
@@ -3070,6 +3101,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
     /* 0.7 (#402): run only within the zone's budget and while the async replies do not hold the queue to the router (async_io_admit()); the
      * plugin or the forwarders get what is left of the budget (t_async_deadline_ms) */
     const int64_t t_take = monotonic_ms();
+    t_ipcw_worker = task.rw;                              /* (the replies this thread drops count for the worker of the task, ipcw_add()) */
     const int adm = async_io_admit(&task, t_take, 0);
     if (adm != ASYNC_ADMIT_OK) {
       free(task.req_buf);
@@ -3078,7 +3110,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
         close(task.client_fd);
         dec_tcp_clients();
       }
-      async_drop_note(adm);
+      async_drop_note(adm, task.rw);
       continue;
     }
     t_async_deadline_ms = task.deadline_ms;
@@ -3140,7 +3172,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
       release_zone_snapshot(task.snap);
       t_async_deadline_ms = 0;
-      if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE);
+      if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
       t_async_late = false;
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     } else {
@@ -3179,7 +3211,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       close(task.client_fd);
       dec_tcp_clients();
       t_async_deadline_ms = 0;
-      if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE);
+      if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
       t_async_late = false;
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
@@ -3961,7 +3993,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               if (enq != ASYNC_ADMIT_OK) {
                 release_zone_snapshot(task.snap);
                 free(task.req_buf);
-                async_drop_note(enq);
+                async_drop_note(enq, task.rw);
                 if (rlog_enabled) {
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, 2, has_edns, dnssec_ok);
                 }
@@ -4762,6 +4794,7 @@ void *worker_thread_func(void *arg) {
    * started).  A socket that is not watched would keep its share of the clients unanswered: the start fails instead (X-33) */
   const int be_reply_fd = g_be_udp_count > 0 && g_num_frontend_routers > 0 ? g_ipc_fds[be_udp_reply_router(w, g_num_frontend_routers)][w][1] : -1;
   t_reply_seq_on = true;                       /* (0.7 depth-bounded admission: this thread's reply frames are numbered, ipc_reply_flush()) */
+  t_ipcw_worker = w;                           /* (the per-worker drop counters, ipcw_add()) */
   for (int a = 0; a < g_be_udp_count; a++) {
     struct kevent ev_udp;
     EV_SET(&ev_udp, g_be_udp_fds[w][a], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)(WORKER_UDP_UDATA + a));
@@ -5659,7 +5692,7 @@ process_tcp_client: ;
                 free(task.req_buf);
                 close(client_fd);
                 dec_tcp_clients();
-                async_drop_note(enq);
+                async_drop_note(enq, -1);
               }
               client_closed = true;
               break;
@@ -8051,7 +8084,7 @@ void *control_thread_func(void *arg) {
               (void)ctl_send_all(cfd, stbuf, stlen);
             } else if (strcmp(cmd, "ipcstats") == 0) {
               /* 0.7: the queries and replies lost between the routers and the workers (ipcd_t), as "ipc.<name>=<n>" lines (a read command) */
-              char ipbuf[24576];        /* (udp-receive backend: three ipcworker lines per worker, up to 128) */
+              char ipbuf[65536];        /* (udp-receive backend: eight ipcworker lines per worker, up to 128: about 47 KB) */
               size_t iplen = ipcd_format(ipbuf, sizeof(ipbuf));
               (void)ctl_send_all(cfd, ipbuf, iplen);
             } else if (strcmp(cmd, "storeop") == 0) {
