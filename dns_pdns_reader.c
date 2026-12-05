@@ -1098,6 +1098,15 @@ static void trim_blanks(char *s) {
     if (lead) memmove(s, s + lead, strlen(s + lead) + 1);
 }
 
+bool pdns_presigned_value(const char *content) {
+    if (!content) return false;
+    while (*content == ' ' || *content == '\t') content++;
+    if (content[0] != '1') return false;
+    const char *p = content + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == '\0';
+}
+
 static bool charset_ok(const char *s, size_t maxlen, const char *extra) {
     size_t n = strlen(s);
     if (n == 0 || n > maxlen) return false;
@@ -1313,7 +1322,7 @@ static bool build_settings(pdns_zone_t *z) {
         if (strcasecmp(kind, "PRESIGNED") == 0) {
             if (have_presigned) continue;
             have_presigned = true;
-            if (strcmp(content, "1") == 0) z->flags |= PDNS_F_PRESIGNED;
+            if (pdns_presigned_value(content)) z->flags |= PDNS_F_PRESIGNED;
             else if (strcmp(content, "0") != 0 && *content)
                 zwarn(z, false, 0, "PRESIGNED metadata value '%.32s' is not 1: zone treated as not presigned", content);
         } else if (strcasecmp(kind, "X-KARIDNS-FORMAT") == 0) {

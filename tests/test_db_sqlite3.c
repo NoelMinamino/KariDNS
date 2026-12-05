@@ -5048,7 +5048,7 @@ static void test_find_zones_classes(void) {
 }
 
 /* ---- the fetch batch (fetch_batch(), fetch_take()) */
-typedef struct { char ev[2048]; int begin[1000], failed[1000], looked[1000], found[1000]; } fbev_t;
+typedef struct { char ev[2048]; int begin[1000], failed[1000], looked[1000], found[1000], noprof[1000], presigned[1000]; } fbev_t;
 
 static void fb_events(int fd, fbev_t *e) {
     static uint8_t body[KDB_MAX_BODY];
@@ -5058,6 +5058,7 @@ static void fb_events(int fd, fbev_t *e) {
     kdb_framer_init(&f, KDB_FROM_LOADER, body, sizeof(body));
     kdb_sm_init_fetch(&sm, NULL);
     uint8_t buf[65536];
+    char prof[256] = "";                  /* the PROFILE that came since the last answer ended: a zone that names a profile has it right in front (review 0.7, the fetch stream) */
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n <= 0) break;
@@ -5075,8 +5076,17 @@ static void fb_events(int fd, fbev_t *e) {
             }
             char t[48];
             switch (m.type) {
+            case KDB_T_PROFILE:
+                snprintf(prof, sizeof(prof), "%.*s", (int)m.u.profile.name.len, (const char *)m.u.profile.name.p);
+                break;
             case KDB_T_ZONE_BEGIN:
-                if (m.u.zone_begin.request_id < 1000) e->begin[m.u.zone_begin.request_id]++;
+                if (m.u.zone_begin.request_id < 1000) {
+                    e->begin[m.u.zone_begin.request_id]++;
+                    if (m.u.zone_begin.profile.len && (strlen(prof) != m.u.zone_begin.profile.len || memcmp(prof, m.u.zone_begin.profile.p, m.u.zone_begin.profile.len) != 0))
+                        e->noprof[m.u.zone_begin.request_id]++;
+                    if (m.u.zone_begin.flags & KDB_ZF_PRESIGNED) e->presigned[m.u.zone_begin.request_id]++;
+                }
+                prof[0] = '\0';
                 snprintf(t, sizeof(t), "B%llu ", (unsigned long long)m.u.zone_begin.request_id);
                 strcat(e->ev, t);
                 break;
@@ -5084,6 +5094,7 @@ static void fb_events(int fd, fbev_t *e) {
                 if (m.u.zone_failed.request_id < 1000) e->failed[m.u.zone_failed.request_id]++;
                 snprintf(t, sizeof(t), "F%llu ", (unsigned long long)m.u.zone_failed.request_id);
                 strcat(e->ev, t);
+                prof[0] = '\0';
                 break;
             case KDB_T_LOOKUP_RESULT:
                 if (m.u.lookup_result.request_id < 1000) {
@@ -5131,6 +5142,15 @@ static void test_fetch_batch(void) {
     add_zone(db, 5, "empty.test", "NATIVE");                               /* no rows at all */
     add_simple_zone(db, 6, 60, "UPPER.test");                              /* a name with capitals */
     add_simple_zone(db, 7, 70, "sub.a.test");
+    /* review 0.7: every zone of a batch has its profile right in front of it on the fetch stream (the Backend keeps the latest text of a name, and other workers write
+     * between the zones of a batch); before, only the first zone of a batch that used the profile had it */
+    raw_exec(db, "INSERT INTO karidns_profiles (name, settings) VALUES ('p', 'allow-transfer { 192.0.2.1; };');"
+                 "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'X-KARIDNS-PROFILE', 'p'), (3, 'X-KARIDNS-PROFILE', 'p'), (6, 'X-KARIDNS-PROFILE', 'p'), "
+                 "(7, 'X-KARIDNS-PROFILE', 'p')");
+    /* review 0.7: PRESIGNED, the summary as the body: the first row counts ('0' then '1': not presigned), blanks around the value do not ('1 ': presigned) */
+    add_simple_zone(db, 8, 80, "ps1.test");
+    add_simple_zone(db, 9, 90, "ps2.test");
+    raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (8, 'PRESIGNED', '0'), (8, 'PRESIGNED', '1'), (9, 'presigned', '1 ')");
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     struct lio *io = calloc(1, sizeof(*io));
@@ -5177,7 +5197,23 @@ static void test_fetch_batch(void) {
     CHECK_MSG(e->begin[101] == 1 && e->begin[103] == 1 && e->begin[107] == 1 && e->begin[108] == 1, "zones sent: %s", e->ev);
     CHECK_MSG(e->failed[102] == 1 && e->failed[104] == 1 && e->failed[105] == 1 && e->failed[106] == 1, "failures: %s", e->ev);
     for (int id = 101; id <= 108; id++) CHECK_MSG(e->begin[id] + e->failed[id] == 1, "request %d answered %d times: %s", id, e->begin[id] + e->failed[id], e->ev);
+    for (int id = 101; id <= 108; id++) CHECK_MSG(e->noprof[id] == 0, "request %d: the zone came without its profile in front: %s", id, e->ev);
     CHECK(x.fb == NULL && x.nz == 0);
+
+    /* PRESIGNED: the summary (mode 1) says what the body says */
+    static const struct { uint64_t id; uint8_t mode; const char *zone; int64_t sid; int presigned; } ps[] = {
+        { 151, KDB_FETCH_SUMMARY, "ps1.test.", 8, 0 }, { 152, KDB_FETCH_FULL, "ps1.test.", 8, 0 },
+        { 153, KDB_FETCH_SUMMARY, "ps2.test.", 9, 1 }, { 154, KDB_FETCH_FULL, "ps2.test.", 9, 1 },
+    };
+    for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); i++) {
+        fb->n = 0;
+        fb_req(fb, ps[i].id, ps[i].mode, ps[i].zone, ps[i].sid);
+        CHECK(fetch_one(&x, &lc, &fb->rq[0]) == 0);
+        fb_events(sv[1], e);
+        CHECK_MSG(e->begin[ps[i].id] == 1 && e->presigned[ps[i].id] == ps[i].presigned, "request %llu (%s, mode %u): presigned %d, want %d: %s",
+                  (unsigned long long)ps[i].id, ps[i].zone, (unsigned)ps[i].mode, e->presigned[ps[i].id], ps[i].presigned, e->ev);
+    }
+    keep_drop(&x);
 
     /* N = 1: the same function with one request */
     fb->n = 0;
@@ -5213,6 +5249,20 @@ static void test_fetch_batch(void) {
                   e->looked[404] == 1 && e->found[404] == 1 && e->looked[405] == 1 && e->found[405] == 0 && e->looked[406] == 1 && e->found[406] == 0,
               "lookups: %s", e->ev);
     CHECK_MSG(e->begin[401] == 1 && e->begin[404] == 1 && e->begin[402] == 0 && e->begin[405] == 0, "bodies of the FULL lookups: %s", e->ev);
+    keep_drop(&x);
+
+    /* review 0.7: two lookups (KDB_FETCH_LOOKUP_FULL) that find the same zone: each gets the body with its own id (the second one failed: a batch of bodies had the zone once) */
+    fb->n = 0;
+    fb->lookup = true;
+    fb_req(fb, 421, KDB_FETCH_LOOKUP_FULL, "www.a.test.", 0);
+    fb_req(fb, 422, KDB_FETCH_LOOKUP_FULL, "mail.a.test.", 0);
+    fb_req(fb, 423, KDB_FETCH_LOOKUP_FULL, "www.b.test.", 0);
+    fb_req(fb, 424, KDB_FETCH_LOOKUP_FULL, "ftp.a.test.", 0);
+    CHECK(fetch_batch(&x, &lc, fb) == 0);
+    fb_events(sv[1], e);
+    CHECK_MSG(strstr(e->ev, "!") == NULL, "events: %s", e->ev);
+    for (int id = 421; id <= 424; id++)
+        CHECK_MSG(e->looked[id] == 1 && e->found[id] == 1 && e->begin[id] == 1 && e->failed[id] == 0 && e->noprof[id] == 0, "request %d: %s", id, e->ev);
     keep_drop(&x);
 
     /* a database error in the middle: every request that has no answer is failed, none is left waiting */

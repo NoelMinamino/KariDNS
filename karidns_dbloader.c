@@ -1980,6 +1980,10 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
     }
     default:                                   /* ZR_SENT */
         fw_lock(x);                            /* (D1a: the profile and the zone go out together) */
+        /* The fetch stream is written by every worker of the pool, and the Backend keeps the latest text of a profile name from any of them (views that read different
+         * databases may use the same name with other texts): the profile goes out with each zone, under the same lock, never "already sent" by an earlier zone of a batch,
+         * whose text another worker's zone may have replaced since */
+        if (x->fetch) x->npsent = 0;
         if ((r->profile[0] && send_profile_for(x, r->profile) != 0) || emit_file(x, r->buf, r->len) != 0) {       /* B7a: the profile text comes first */
             fw_unlock(x);
             return -1;
@@ -3370,9 +3374,12 @@ static int fetch_summary(ctx_t *x) {
         mset_free(&m);
         return oom ? (x->oom = true, EXIT_ERROR) : db_err(x, rc, "reading metadata");
     }
-    bool presigned = false;
+    bool presigned = false;                               /* (the rule of the zone body, build_settings(): the first PRESIGNED row) */
     for (size_t i = 0; i < m.n; i++)
-        if (m.v[i].kind && m.v[i].content && strcasecmp(m.v[i].kind, "PRESIGNED") == 0 && strcmp(m.v[i].content, "1") == 0) presigned = true;
+        if (m.v[i].kind && strcasecmp(m.v[i].kind, "PRESIGNED") == 0 && !(m.v[i].content && strlen(m.v[i].content) > PDNS_MAX_META_CONTENT)) {   /* (a row the body ignores) */
+            presigned = pdns_presigned_value(m.v[i].content);
+            break;
+        }
     mset_free(&m);
     uint8_t zero[KDB_DIGEST_LEN];
     memset(zero, 0, sizeof(zero));
@@ -6116,7 +6123,7 @@ static void fetch_setup(ctx_t *x, const lcfg_t *lc, const db_driver_t *drv, cons
     x->bulk_threshold = lc->bulk_threshold;
     x->map_logged = false;
     x->n_zones = x->n_failed = x->n_unwritten = x->n_unchanged = x->n_read = 0;
-    x->npsent = 0;                                            /* a profile goes out before every zone of this stream */
+    x->npsent = 0;                                            /* (a profile goes out before every zone of this stream: commit_zone()) */
     x->errtext[0] = '\0';
     memset(&x->opts, 0, sizeof(x->opts));
     x->opts.default_ttl = lc->default_ttl;
@@ -6183,12 +6190,38 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
         }
         fb->n = nb;
         fb->lookup = false;
-        if (nb > 0) {
-            for (size_t i = 0; i < nb; i++) fb->done[i] = false;
+        x->fetch_lookup = false;
+        x->lk_full = false;
+        /* Two lookups that found the same zone are two requests for one body: a batch of bodies has a zone once (fetch_resolve() gives a zone to one request and fails
+         * the other), so the requests are read in rounds that have each zone once (a round after the first reads only the zones that were asked for again) */
+        while (nb > 0) {
+            size_t nu = 0;
+            for (size_t i = 0; i < nb; i++) {
+                bool again = false;
+                for (size_t j = 0; j < nu && !again; j++) again = names_equal(fb->rq[j].zone, fb->rq[i].zone);
+                if (again) continue;
+                if (i != nu) {                                    /* (the ones asked for again go behind: swapped, the order of a batch does not matter) */
+                    const freq_t t = fb->rq[nu];
+                    fb->rq[nu] = fb->rq[i];
+                    fb->rq[i] = t;
+                }
+                nu++;
+            }
+            fb->n = nu;
+            for (size_t i = 0; i < nu; i++) fb->done[i] = false;
             x->errtext[0] = '\0';
-            x->fetch_lookup = false;
-            x->lk_full = false;
             (void)run_view(x, &src, NULL, false);
+            if (nu == nb || x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop)) break;      /* (the requests of the last round are answered below) */
+            for (size_t i = 0; i < nu; i++) {
+                if (fb->done[i]) continue;
+                if (fetch_fail(x, &fb->rq[i], x->errtext[0] ? x->errtext : "the zone could not be read") != 0) {
+                    fetch_teardown(x);
+                    return -1;
+                }
+            }
+            memmove(&fb->rq[0], &fb->rq[nu], (nb - nu) * sizeof(fb->rq[0]));
+            nb -= nu;
+            fb->n = nb;
         }
     }
     const bool dead = x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop);

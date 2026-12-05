@@ -258,6 +258,10 @@ bool pdns_soa_timers(const char *content, uint32_t *refresh, uint32_t *retry, ui
 bool pdns_soa_apex(const char *content, char mname[DNS_NAME_TEXT_SIZE], char rname[DNS_NAME_TEXT_SIZE], uint32_t *minimum);
 /* D1a step 6: the target of an NS record as the Backend gets it: a canonical absolute name.  false if it is not a name. */
 bool pdns_apex_name(const char *raw, char out[DNS_NAME_TEXT_SIZE]);
+/* The value of a PRESIGNED metadata row: is the zone presigned?  The rule of the zone body and of its summary (karidns-dbloader fetch_summary()): only the first
+ * PRESIGNED row of a zone counts (in domainmetadata.id order, as the drivers read them; a row of more than PDNS_MAX_META_CONTENT octets is no row), and its content,
+ * blanks (space, TAB) around it ignored, is "1". */
+bool pdns_presigned_value(const char *content);
 /* D1a step 6: give a summary (pdns_zone_set_summary()) the apex of the zone: the SOA's names and minimum, the TTLs (RFC 2181 8: at most 2^31 - 1, larger values are
  * rounded down), the NS targets, canonical absolute names separated by LF (1..KDB_APEX_NS_MAX of them), and the glue (glue_len octets, the records of tag 21 of
  * ZONE_BEGIN; none when 0).  Everything is copied.  -1: out of memory. */

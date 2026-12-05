@@ -335,6 +335,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   the stream, the loader ended and was started again the same way, and no change of the database reached the Backend until the signer caught up.
   A manifest page of 2048 very long (escaped) names was over the limit too, and the pass ended without a word on every start. A message now ends
   at 2048 entries or about 900 KiB, wherever its entries come from, and a message the encoder refuses is logged.
+- **Two views with a profile of the same name: a zone fetched for one view no longer takes the other view's profile text** (#TBD; `database { }`
+  with two sources): on the fetch stream a loader worker sent a PROFILE only in front of the first zone of a batch that used it, and the Backend
+  keeps the latest text of a name from any worker, so a zone of a batch read while another worker served the other view could get that view's
+  `allow-transfer` / `allow-update` (within `acl-ceiling`) until it was fetched again. The profile now goes with every zone, under the same lock.
+- **Database loader, fetch stream** (#TBD): two lookups of names in one batch that found the same zone each get its body (the second one was
+  answered ZONE_FAILED, and its queries had to look the name up again); the summary of a zone says PRESIGNED as its body does (only the first
+  `PRESIGNED` row counts, blanks around `1` ignored: rows `0`, `1` gave a presigned summary and an unsigned body, `1 ` the opposite).
 - **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#407; `udp-receive backend`): a kevent() error
   other than EINTR ended the worker's loop silently, and its UDP sockets (and TCP listener) stayed open in their `SO_REUSEPORT_LB` groups, so the
   kernel went on giving them that worker's share of the clients, unanswered until a restart. Now the worker logs the error (with errno, at most once
