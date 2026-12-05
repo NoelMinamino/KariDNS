@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-04" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-05" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -63,11 +63,30 @@ sockets of the worker whose pair the reply came on. A worker that sleeps is
 woken by the one that falls behind; with no worker behind the cost is a few
 memory accesses per wake-up, and with one worker it is off. The replies of one
 client may then leave in another order than its queries came (UDP DNS matches
-them by ID); \fBkarictl ipcstats\fR shows what each worker stole and lent. With
-\fBudp\-receive frontend\fR the routers read the queries on sockets of their own
-and dispatch them to the workers over the IPC, as before. One router is started
-when the server may run on up to 3 CPUs, from 4 CPUs on half of the CPUs the
-server may run on, at most 8 (4 CPUs: 2 routers, 8: 4, 16 and more: 8;
+them by ID); \fBkarictl ipcstats\fR shows what each worker stole and lent. A
+worker whose wait for events (\fBkevent(2)\fR) fails (0.7; before, it stopped
+without a word, and the clients the kernel gave to its sockets went unanswered
+until a restart) logs it at \fBLOG_CRIT\fR (\fB[Backend] worker <n>: waiting for
+its events failed: kevent: <error> (<k> in a row) ...\fR, at most once a second)
+and, after a short pause (10 ms, doubled with each failure in a row), makes a
+new kqueue that watches its sockets, its IPC queues, its TCP listeners and its
+open TCP connections again (\fB[Backend] worker <n>: watching its sockets on a
+new kqueue (...)\fR); what waited in its sockets meanwhile is answered
+then. After 5 failures in a row with 2 or more workers (work stealing on) it
+gives up: its UDP sockets stay open and are marked behind for good, so the other
+workers read them (they then look every 100 \[u00B5]s instead of sleeping, and
+\fBipcworker.<n>.lent\fR grows), its TCP listeners and connections are closed
+(the kernel gives new connections to the other workers), and it logs
+\fB[Backend] worker <n> gave up after <k> failures of its kqueue in a
+row ...\fR; restart the server to have it back. With one worker (or
+\fBudp\-receive frontend\fR, where the routers hand each worker its queries) no
+other worker can take its share: it keeps trying, once a second, and logs that
+it does. The Backend does not end for it: the Manager does not restart a
+Backend, and the end of any child ends the whole server. With \fBudp\-receive
+frontend\fR the routers read the queries on sockets of their own and dispatch
+them to the workers over the IPC, as before. One router is started when the
+server may run on up to 3 CPUs, from 4 CPUs on half of the CPUs the server may
+run on, at most 8 (4 CPUs: 2 routers, 8: 4, 16 and more: 8;
 \fBrouter\-threads\fR sets the number). A router reads at most 4 batches from
 one worker's queue of replies (or from one of its sockets) before it serves the
 others, so one busy worker cannot hold it while the replies of the others
