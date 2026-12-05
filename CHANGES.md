@@ -330,13 +330,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A worker whose `kevent(2)` wait fails no longer leaves its sockets unread without a word** (#PR; `udp-receive backend`): a kevent() error
+- **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#PR; `udp-receive backend`): a kevent() error
   other than EINTR ended the worker's loop silently, and its UDP sockets (and TCP listener) stayed open in their `SO_REUSEPORT_LB` groups, so the
   kernel went on giving them that worker's share of the clients, unanswered until a restart. Now the worker logs the error (with errno, at most once
   a second) and makes a new kqueue that watches its UDP sockets, IPC queues, TCP listeners, open TCP connections and wake-ups again, after a short
   back-off (nothing that waited in its sockets is lost). After 5 failures in a row with 2 or more workers it gives up, logged: its addresses are marked
   behind for good so the other workers read its sockets (work stealing), and its TCP listeners and connections are closed. With one worker it keeps
-  trying once a second (the Manager does not restart a Backend). Test switch `KARIDNS_TEST_WORKER_KEVENT_FAIL` (test build only).
+  trying once a second (the Manager does not restart a Backend). The same for the control thread (it stopped silently: karictl, SIGHUP / SIGTERM and
+  the 1 s housekeeping were gone; now a new kqueue, it keeps trying) and a Frontend router (it ended with status 0 and the server with it; now a new
+  kqueue, and after 5 failures a `LOG_CRIT` line with errno and router id and status 1). The Manager's line of a child that ended names it
+  (`Frontend router <n>`, `the Backend`, `the connect broker`) and the signal's name. Test switches `KARIDNS_TEST_WORKER_KEVENT_FAIL`,
+  `KARIDNS_TEST_CTRL_KEVENT_FAIL`, `KARIDNS_TEST_ROUTER_KEVENT_FAIL` (test build only).
 
 - **WebAdmin: a late `GET /version` no longer redraws the screen over input, and About shows the "service updated" banner** (#404, re-audit R-I9): when the version came after `VERSION_WAIT_MS`, the whole view was drawn again, so text typed meanwhile was lost and the focus jumped to the page; it is now drawn again only when nothing was typed on it, otherwise only the banner of the frame is updated. The About page set the version without redrawing the frame, so its own banner was missing; it now updates the banner only.
 - **`karictl ipcstats` shows the reply-admission counters per worker** (#403; `udp-receive backend`): `ipcworker.<n>.admit_paused`, `admit_paused_ms`, `admit_dropped_stale`, `async_dropped` (late plus behind; TCP queries of program and forward zones have no worker and are not counted) and `reply_dropped_full`, next to `ipcworker.<n>.queries` / `stolen` / `lent`, so the worker that pauses or drops is no longer found by patching the server. They add up to the `ipc.worker.*` totals, which are unchanged; they move only on a pause or a drop (no cost on the open path). The reply of `ipcstats` can reach about 47 KB with 128 workers (the buffers of the server and karictl are 64 KB).

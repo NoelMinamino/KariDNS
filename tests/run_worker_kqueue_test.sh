@@ -1,19 +1,24 @@
 #!/bin/sh
 # ==============================================================================
-# run_worker_kqueue_test.sh - a worker whose kevent() fails (0.7): it makes a new kqueue, or leaves its sockets to the other workers; never silent
+# run_worker_kqueue_test.sh - a loop whose kevent() fails (0.7): a worker, the control thread or a router makes a new kqueue; never silent
 #
 # Before 0.7 a worker whose kevent() wait failed (any error but EINTR) left its loop without a word, and its UDP sockets stayed open in their
-# SO_REUSEPORT_LB groups: the kernel went on giving them its share of the clients, which nobody answered until a restart.  The test switch
-# KARIDNS_TEST_WORKER_KEVENT_FAIL=<worker>:once|always[:<ms>] (test build only) makes that worker's wait fail (EIO) once, or every time, from <ms>
-# after its loop started.
+# SO_REUSEPORT_LB groups: the kernel went on giving them its share of the clients, which nobody answered until a restart.  The control thread's
+# loop ended the same way (karictl unanswered), and a router's ended its process with status 0 (the server ended, the Manager said only
+# "status=0").  The test switches (test build only) make that loop's wait fail (EIO) once, or every time, from <ms> after the loop started:
+# KARIDNS_TEST_WORKER_KEVENT_FAIL=<worker>:once|always[:<ms>], KARIDNS_TEST_ROUTER_KEVENT_FAIL=<router>:..., KARIDNS_TEST_CTRL_KEVENT_FAIL=once|always[:<ms>].
 #   A  2 workers, worker 0 fails always: after 5 failures in a row it gives up (logged); 64 queries from 64 client ports and 16 new TCP connections
 #      are all answered (the other worker reads worker 0's sockets: ipcworker.0.lent > 0; worker 0's TCP listener is closed)
 #   B  1 worker, one failure 8 s into its loop: logged, a new kqueue watches its sockets again; a stream of 200 queries/s for 14 s across the failure
 #      loses none (all answered), a TCP connection opened before the failure is answered on after it, and 32 client ports are answered after
 #   C  1 worker, failing always: no other worker can take over, so it keeps trying (logged) and the server stays up (the Manager does not restart a
 #      Backend: its end would end the server)
-# Each part fails without the fix (the worker left silently: no log line, A half its clients and B everything unanswered).
-# SKIP (exit 0, with the reason) without karictl, perl or the test build (./karidns of make coverage, or ./karidns-evict).  About 40 s.
+#   D  the control thread fails once, 4 s into its loop: logged, a new kqueue; karictl status answers after it, and a reload by karictl works
+#   E  udp-receive frontend, router 0 fails once 8 s into its loop: logged, a new kqueue; a stream of 200 queries/s for 14 s across it loses none
+#   F  router 0 fails always from 4 s: after 5 failures it logs the cause at LOG_CRIT and ends with status 1; the Manager names it
+#      ("Frontend router 0", status=1)
+# Each part fails without the fix (no log line; A half its clients, B everything unanswered, D karictl unanswered, E and F the server ended with
+# "status=0").  SKIP (exit 0, with the reason) without karictl, perl or the test build (./karidns of make coverage, or ./karidns-evict).  About 80 s.
 # ==============================================================================
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -74,7 +79,8 @@ chmod 600 "$T/karictl.conf"
 ctl() { "$KARICTL" -s "$CTRL_SOCK" -f "$T/karictl.conf" "$@"; }
 kv() { echo "$1" | tr ' ' '\012' | sed -n "s/^$2=//p" | head -1; }
 
-# start WORKERS FAIL: a server with WORKERS workers (1 router) and KARIDNS_TEST_WORKER_KEVENT_FAIL=FAIL; waits until it answers karictl
+# start WORKERS FAIL [SWITCH [RECEIVE]]: a server with WORKERS workers (1 router), udp-receive RECEIVE (backend) and the test switch SWITCH
+# (KARIDNS_TEST_WORKER_KEVENT_FAIL) set to FAIL; waits until it answers karictl
 start() {
     cat > "$T/karidns.conf" <<EOF
 options {
@@ -82,7 +88,7 @@ options {
     bind-address { 127.0.0.1; };
     router-threads 1;
     worker-threads $1;
-    udp-receive backend;
+    udp-receive ${4:-backend};
     tcp-initial-timeout 300;
     tcp-idle-timeout 300;
     tcp-connection-reuse yes;
@@ -93,7 +99,7 @@ zone "example.test" { type primary; file "$T/example.zone"; };
 EOF
     chmod 644 "$T/karidns.conf"
     : > "$LOG"
-    KARIDNS_TEST_WORKER_KEVENT_FAIL=$2 "$KARIDNS" -f "$T/karidns.conf" > "$LOG" 2>&1 &
+    env "${3:-KARIDNS_TEST_WORKER_KEVENT_FAIL}=$2" "$KARIDNS" -f "$T/karidns.conf" > "$LOG" 2>&1 &
     SERVER_PID=$!
     i=0
     while [ $i -lt 150 ]; do
@@ -171,6 +177,53 @@ if start 1 0:always; then
     sleep 2
     kill -0 "$SERVER_PID" 2>/dev/null && ctl status >/dev/null 2>&1 && ok "C: the server is still running and answers karictl" || bad "C: the server ended" "$(tail -8 "$LOG")"
     grep -qF "$GAVE_UP" "$LOG" && bad "C: the only worker gave up" "$(grep -F "$GAVE_UP" "$LOG" | head -2)" || ok "C: the only worker did not give up"
+    stop_server
+fi
+
+echo
+echo "== D: the control thread's kevent() fails once, 4 s into its loop"
+CTL_NEW="[Control] watching the control socket on a new kqueue"
+if start 1 once:4000 KARIDNS_TEST_CTRL_KEVENT_FAIL; then
+    if wait_log "$CTL_NEW" 15 && grep -qF "[Control]: waiting for its events failed: kevent: " "$LOG"; then
+        ok "D: the failure and the new kqueue are logged: $(grep -F "$CTL_NEW" "$LOG" | head -1 | sed 's/^.*\[Control\]/[Control]/' | cut -c1-120)"
+    else
+        bad "D: no log line of the control thread's failure and new kqueue" "$(tail -8 "$LOG")"
+    fi
+    OUT=$(ctl status 2>&1)
+    printf '%s\n' "$OUT" | grep -qi "worker" && ok "D: karictl status answers after the recovery" || bad "D: karictl status after the recovery" "$OUT"
+    OUT=$(ctl reload 2>&1)
+    printf '%s\n' "$OUT" | grep -q "OK" && ok "D: karictl reload works after the recovery ($(printf '%s' "$OUT" | head -1))" || bad "D: karictl reload after the recovery" "$OUT"
+    OUT=$(perl "$CLIENT" udp "$PORT" 8 3)
+    [ "$(kv "$OUT" answered)" = 8 ] && ok "D: queries answered ($OUT)" || bad "D: queries: $OUT"
+    stop_server
+fi
+
+echo
+echo "== E: udp-receive frontend, router 0's kevent() fails once, 8 s into its loop"
+RT_NEW="[Frontend 0] watching its sockets on a new kqueue"
+if start 1 0:once:8000 KARIDNS_TEST_ROUTER_KEVENT_FAIL frontend; then
+    OUT=$(perl "$FLOW" "$PORT" 200 14 3)
+    if grep -qF "$RT_NEW" "$LOG" && grep -qF "[Frontend 0]: waiting for its events failed: kevent: " "$LOG"; then
+        ok "E: the failure and the new kqueue are logged: $(grep -F "$RT_NEW" "$LOG" | head -1 | sed 's/^.*\[Frontend 0\]/[Frontend 0]/' | cut -c1-120)"
+    else
+        bad "E: no log line of the router's failure and new kqueue" "$(tail -8 "$LOG")"
+    fi
+    [ "$(kv "$OUT" sent)" -ge 2700 ] && [ "$(kv "$OUT" unanswered)" = 0 ] && ok "E: the stream across the failure lost nothing ($OUT)" \
+        || bad "E: the stream across the router's failure: $OUT" "$(grep -F Manager "$LOG" | tail -2)"
+    kill -0 "$SERVER_PID" 2>/dev/null && ok "E: the server is still running" || bad "E: the server ended" "$(tail -8 "$LOG")"
+    stop_server
+fi
+
+echo
+echo "== F: router 0's kevent() fails always, from 4 s"
+if start 1 0:always:4000 KARIDNS_TEST_ROUTER_KEVENT_FAIL; then
+    wait_log "Terminating all children" 20
+    grep -qF "[Frontend 0] router gives up: waiting for its events failed 6 times in a row (kevent: " "$LOG" \
+        && ok "F: the router logged the cause before it ended: $(grep -F "router gives up" "$LOG" | head -1 | sed 's/^.*\[Frontend 0\]/[Frontend 0]/' | cut -c1-120)" \
+        || bad "F: no LOG_CRIT line of the router's cause" "$(tail -8 "$LOG")"
+    grep -q "Child process [0-9]* (Frontend router 0) exited (status=1)" "$LOG" \
+        && ok "F: the Manager names the router and its status: $(grep -F "Frontend router 0" "$LOG" | head -1 | sed 's/^.*\[Manager\]/[Manager]/' | cut -c1-120)" \
+        || bad "F: the Manager's line does not name the router and status 1" "$(grep -F Manager "$LOG" | tail -3)"
     stop_server
 fi
 
