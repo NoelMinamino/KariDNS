@@ -177,8 +177,18 @@ grep -q "flags: qr;" "$W/q.txt" || fail "expired zone: SERVFAIL must not have AA
 [ $((T3 - T2)) -ge 5 ] || fail "zone expired $((T3 - T2)) s after the shutdown, earlier than EXPIRE (8 s) minus REFRESH (2 s) allows"
 echo "[OK] secondary answered SERVFAIL + EDE 24 $((T3 - T2)) s after the primary went away (EXPIRE 8 s)"
 
-# serve-stale yes (default): the same expired zone is still answered, marked stale
-q "$STALE_PORT" www.sec.test A
+# serve-stale yes (default): the same expired zone is still answered, marked stale.
+# This secondary's expiry is counted from its own last SOA check, which may be up to REFRESH (2 s) later than the first one's: until it
+# expires it answers fresh (NOERROR, no EDE), which is correct, so wait for its expiry before checking (CI flake row 126).
+i=0
+while :; do
+    q "$STALE_PORT" www.sec.test A
+    grep -q "^; EDE: 3 " "$W/q.txt" && break
+    grep -q "status: NOERROR" "$W/q.txt" && ! grep -q "^; EDE:" "$W/q.txt" || fail "serve-stale: unexpected answer while waiting for its expiry"
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
+    sleep 0.2
+done
 grep -q "status: NOERROR" "$W/q.txt" && grep -q "flags: qr aa;" "$W/q.txt" &&
     grep -E -q "^www\.sec\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]]+192\.0\.2\.80$" "$W/q.txt" ||
     fail "serve-stale: expired zone not answered from the stale data"

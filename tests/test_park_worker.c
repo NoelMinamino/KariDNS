@@ -576,8 +576,13 @@ static void *sr_owner_resume(void *arg) {
     return NULL;
 }
 
+static _Atomic int sr_started;                      /* (the free run: thieves that entered their loop) */
+
 static void *sr_owner_run(void *arg) {
     const uint32_t base = *(const uint32_t *)arg;
+    /* (the owner starts once both thieves run: a slow host may not schedule a thief before the owner's loop ends, and then that thief never looks
+     *  at the paused mark: CI flake row 125, "rounds 0 + 3580"; bounded: 5 s) */
+    for (int i = 0; i < 50000 && atomic_load(&sr_started) < 2; i++) usleep(100);
     for (int i = 0; i < SR_RUN; i++) {
         steal_paused_note(1, SR_ADDR, base - 600 + (uint32_t)i);   /* (paused, its clock 600 ms back: stale for the thieves) */
         (void)steal_owner_note(1, SR_ADDR, 2, false);
@@ -590,6 +595,7 @@ static void *sr_owner_run(void *arg) {
 
 static void *sr_thief_run(void *arg) {
     sr_thief_t *t = arg;
+    atomic_fetch_add(&sr_started, 1);                 /* (sr_stop is set only after the owner ends, and the owner waits for this: one round at least) */
     while (!atomic_load(&sr_stop)) {
         int a = -1;
         const int v = steal_pick(t->pass.worker_idx, &a);
@@ -685,6 +691,7 @@ static void test_steal_paused_race(void) {
     steal_paused_note(1, SR_ADDR, 0);
     CHECK(steal_owner_note(1, SR_ADDR, 0, true) == 0);
     atomic_store(&sr_stop, false);
+    atomic_store(&sr_started, 0);
     uint32_t base = TB + 2000;
     const uint64_t st_run = ipcd_total(IPCD_WADMIT_STALE);
     atomic_store(&g_test_now_ms, base);
