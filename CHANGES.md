@@ -330,6 +330,29 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **dag**: `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
+  woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the
+  first (the records of the addition blocks after the first one were never read; a whole zone answered to an IXFR still ends at the first repeat). The TCP retry
+  of a truncated answer (`+trace`, `+iterative`) no longer leaks its socket when the send fails. A DoH answer that is delimited by the close of the connection
+  (no Content-Length, not chunked) is decoded when the body has come (in `dag` and in `--replay`), not as an empty body when the header was in. An `--update-del`
+  after a very large `--update-add` no longer writes 10 octets past the packet buffer (the room is checked after the name). `+showbadcookie` on a zone transfer no
+  longer prints the BADCOOKIE answer as a failed transfer and cuts the retried one short. `--hex` queries no longer warn "ID mismatch" on every answer.
+- **dnsqps**: a controller that is interrupted (SIGINT, SIGTERM) sends ABORT to its agents and exits with status 3 (the agents went on sending until their `-l`);
+  the words of `~/.dnsqpsrc` are sent to the agents ahead of the command line (an agent reads no rc file, so the options of the file were lost for it).
+- **karicheck**: the conninfo TLS warning reads a libpq connection string as libpq does: blanks around the `=` of `keyword = value`, quoted values, the last value of a
+  repeated keyword, and the `host`, `hostaddr` and `sslmode` parameters of a `postgresql://` URI. `exempt-clients` of `rate-limit` reports an entry that is no address or
+  prefix (`192.0.2.0/33`). Records in the RFC 3597 generic form (`A \# 4 c0000201`, a tinydns `:` line) are no longer reported by the text-field checks of the lint.
+- **karidns-zone**: an input of more than 64 MiB gives the one message `io.stdin.too-large`, not an extra `internal.oom`. A zone file without `$ORIGIN` is imported
+  relative to the zone it is imported for (its relative names were dropped as outside the zone). `apply` writes an RRset whose database row is disabled when the
+  change has the RRset as it is (the row stayed disabled and the change said it was unchanged). A NSEC3PARAM salt of up to 255 octets reaches the metadata of a
+  presigned zone whole (it was cut at about 140 octets).
+- **Zone files**: an owner that starts with `$` (written `\$name`) is a name also on a line that takes it over from the line before (it was refused as an unknown
+  directive); the prefix name of an A6 record with a prefix length of 128 is expanded against `$ORIGIN` and keeps its escapes; the error "Missing record type" on
+  a line without an owner of its own names that line, not an offset into other memory.
+- **Configuration**: `acl-ceiling` refuses a `key` or an `any` inside a negated list (`!{ ... }`) and a named `acl` with a negated key or a negated `any` is refused
+  where only a flat list is evaluated (`acl-ceiling`, `ecs-trusted-resolvers`): they were flattened to an allowed key or dropped, which widened the list. A zone listed
+  in `catalog-zones` is a catalog zone before the `in-view` check, so an `in-view` of it is refused as for `catalog-zone yes;`. The settings text of a database zone has
+  the `also-notify` cap of 256 addresses of the file zones, and does not echo a bad `alias-resolver` value.
 - **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#407; `udp-receive backend`): a kevent() error
   other than EINTR ended the worker's loop silently, and its UDP sockets (and TCP listener) stayed open in their `SO_REUSEPORT_LB` groups, so the
   kernel went on giving them that worker's share of the clients, unanswered until a restart. Now the worker logs the error (with errno, at most once

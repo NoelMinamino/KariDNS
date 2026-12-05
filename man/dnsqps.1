@@ -1,4 +1,4 @@
-.TH DNSQPS 1 "2026-12-05" "KariDNS" "KariDNS Manual"
+.TH DNSQPS 1 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dnsqps.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dnsqps \- a DNS query load generator
@@ -544,10 +544,11 @@ in the server field and one \fB[Agent HOST:PORT]\fR line each (and
 HELLO, refuses the run (a bad option, a missing query file, a NIC that does not
 open), is not READY within \fB\-\-agent\-timeout\fR seconds (default 60), sends
 a malformed or inconsistent message, or whose connection drops during the run
-makes the controller send ABORT to the others, stop its own load, print the
-reason and exit with status 2 (before GO) or 3 (after it); no merged report is
-printed, because a partial one would pass for the whole. An agent whose
-controller goes away stops its load too.
+makes the controller send ABORT to the others (so does an interrupted
+controller, SIGINT or SIGTERM: it sends ABORT and exits with status 3), stop its
+own load, print the reason and exit with status 2 (before GO) or 3 (after it);
+no merged report is printed, because a partial one would pass for the whole. An
+agent whose controller goes away stops its load too.
 .IP \(bu 2
 \fBTrust.\fR Every message is untrusted on both sides: a length prefix of at
 most 256 KiB, at most 600 \fBkey=value\fR lines, keys of \fB[a\-z0\-9_.\-]\fR,
@@ -713,8 +714,10 @@ run. Interrupt (Ctrl-C) stops the sending and waits for the outstanding queries
 \fB~/.dnsqpsrc\fR (\fB%USERPROFILE%\fR on Windows) holds default options, the
 same words as the command line, one or more per line; \fB#\fR starts a comment,
 a word may be quoted with \fB'\fR or \fB"\fR. It is read first, the command line
-after it. \fB\-r\fR (\fB\-\-ignore\-rc\fR) does not read it. A bad file is an
-error that names the file and says so.
+after it. \fB\-r\fR (\fB\-\-ignore\-rc\fR) does not read it. A controller
+(\fB\-\-agents\fR) sends its words to the agents ahead of the command line (an
+agent reads no rc file of its own). A bad file is an error that names the file
+and says so.
 .SH TESTS
 \fBtests/test_dnsqps.c\fR (unit: encoder, options, table, generator, parser,
 histogram, reports, frames, socket paths, the TCP stream assembler and
