@@ -954,3 +954,40 @@ test('the session of a visitor that must enrol is not extended by the page, and 
   assert.equal(ui.q('h1').textContent, 'Sign in');
   noForeignElements(ui);
 });
+
+test('a version that comes late does not redraw the screen over input typed meanwhile', async () => {
+  const v = heldVersion({ ...VERSION, version: '0.0.1-old', ui: { ...VERSION.ui, require_totp: 'all' } });
+  const ui = await boot({ st: { in: false, totpOn: true }, hash: '#/account', routes: { 'GET /version': v.route } });
+  ui.type(ui.input('user'), 'alice');
+  ui.type(ui.input('password'), 'pw');
+  await ui.submit(ui.q('form'));
+  await ui.clock.advance(VERSION_WAIT_MS);
+  await flush();
+  assert.equal(ui.q('h1').textContent, 'Your account', 'drawn at the deadline, without the version');
+  const first = ui.main();
+  const field = ui.qa('input')[0];
+  assert.ok(field, 'the page has a field');
+  field.focus();
+  field.value = 'typed, not saved';
+  field.dispatchEvent(new FakeEvent('input'));
+  await v.release();
+  assert.equal(ui.main(), first, 'the view is not drawn again under the person');
+  assert.equal(field.value, 'typed, not saved');
+  assert.equal(ui.env.document.activeElement, field, 'the focus stays');
+  assert.match(ui.text(), /Reload the page to use the new version/, 'the banner of the frame has the version');
+});
+
+test('About: the "service updated" banner shows at once, without drawing the page again', async () => {
+  let asked = 0;
+  const old = { ...VERSION, version: '0.5.0' };
+  const route = () => (++asked === 1 ? new Promise(() => {}) : reply(200, old));   // the frame's own request never answers; the page's does
+  const ui = await boot({ st: { in: false, totpOn: true }, hash: '#/about', routes: { 'GET /version': route } });
+  ui.type(ui.input('user'), 'alice');
+  ui.type(ui.input('password'), 'pw');
+  await ui.submit(ui.q('form'));
+  await ui.clock.advance(VERSION_WAIT_MS);
+  await flush();
+  assert.ok(ui.q('p.notice'), 'the page says the service is of another version');
+  assert.match(ui.text(), /Reload the page to use the new version/, 'and so does the frame');
+  assert.equal(ui.qa('p.banner').length, 1);
+});
