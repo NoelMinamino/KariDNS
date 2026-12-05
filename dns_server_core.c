@@ -4,6 +4,7 @@
 #include "dns_config_parser.h"
 #include "dns_utils.h"
 #include "dns_said_once.h"
+#include "dns_kq_retry.h"
 #include "dns_siphash.h"
 #include "dns_spin.h"
 #include <arpa/inet.h>
@@ -4741,36 +4742,8 @@ static int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
  * for keep trying, every KQ_BACKOFF_MAX_MS.  The Manager does not restart a Backend (the end of any child ends the server).
  * Capsicum: kqueue(2) and kevent(2) are allowed in capability mode and every descriptor watched has CAP_EVENT (the worker's UDP sockets, the IPC ends,
  * the TCP listeners and connections, the control socket and connections: dns_priv_sandbox.c and the rights set where they are made); EVFILT_PROC,
- * EVFILT_SIGNAL, EVFILT_USER and EVFILT_TIMER need no right (checked on FreeBSD 15.1 in capability mode).  Nothing is opened but the kqueue. */
-#define KQ_TRIES 5
-#define KQ_BACKOFF_MS 10
-#define KQ_BACKOFF_MAX_MS 1000
-
-/* The log line of a failed wait of `who` (rl: the caller's, per thread) and the back-off before the next kqueue; note: appended to the line */
-static void kq_fail_wait(log_rl_t *rl, const char *who, const char *what, int err, int fails, const char *note) {
-  unsigned long held = 0;
-  if (log_rl_ok(rl, 1, &held))
-    syslog(LOG_CRIT, "%s: waiting for its events failed: kevent: %s (%d in a row): it makes a new kqueue and watches %s again%s (+%lu not logged in the "
-           "last second)", who, strerror(err), fails, what, note, held);
-  int ms = KQ_BACKOFF_MS << (fails - 1 < 7 ? (fails > 0 ? fails - 1 : 0) : 7);
-  if (ms > KQ_BACKOFF_MAX_MS) ms = KQ_BACKOFF_MAX_MS;
-  struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
-  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
-}
-
-/* No new kqueue could be made (errno): logged; the caller's next wait fails again and counts */
-static void kq_rebuild_failed(log_rl_t *rl, const char *who) {
-  const int err = errno;
-  unsigned long held = 0;
-  if (log_rl_ok(rl, 1, &held)) syslog(LOG_CRIT, "%s: cannot make a new kqueue: %s (+%lu not logged in the last second)", who, strerror(err), held);
-}
-
-/* nkq in place of *kq (published already by the caller); the old one is closed unless its wait said EBADF */
-static void kq_swap(int *kq, int nkq, int wait_err) {
-  if (wait_err != EBADF && *kq >= 0) close(*kq);
-  *kq = nkq;
-}
-
+ * EVFILT_SIGNAL, EVFILT_USER and EVFILT_TIMER need no right (checked on FreeBSD 15.1 in capability mode).  Nothing is opened but the kqueue.  The
+ * log line, the back-off, the swap and the test switches are shared with the ingest thread (dns_kq_retry.h). */
 /* 0.7: a worker gives up only when other workers can read its sockets: with work stealing on, its addresses are marked busy for good and the
  * others read them (steal_owner_orphan()); it closes its TCP listeners (the kernel then gives new connections to the other workers' listeners) and
  * its connections, and leaves.  Without work stealing (one worker, or udp-receive frontend, where the routers hand it queries) nobody could read
@@ -4842,7 +4815,7 @@ static int worker_tcp_open(void) {
  * of *kq: true, the loop goes on (also when no new one could be made: the next wait fails again and counts).  false: give up (KQ_TRIES failures,
  * and the other workers can read this one's sockets) */
 static bool worker_kq_recover(const worker_watch_t *ww, int *kq, int *fails) {
-  static _Thread_local log_rl_t rl;
+  static _Thread_local kq_rl_t rl;
   const int err = errno;
   if (++*fails > KQ_TRIES && ww->steal_active) {
     if (err == EBADF) *kq = -1;                   /* (not closed at the exit: kq_swap()) */
@@ -4858,6 +4831,13 @@ static bool worker_kq_recover(const worker_watch_t *ww, int *kq, int *fails) {
   }
   if (ww->park_on) park_register_worker(ww->w, nkq);   /* (the wake-ups go to the new one before the old one is closed) */
   if (ww->steal_active) steal_register(ww->w, nkq);
+  /* a wake-up that went to the old kqueue between the failed wait and the lines above (park_wake_flush(), steal_wake_one()) is made again on the new
+   * one: parked queries are not left to their deadline (park_service() runs at the end of every turn that has events) */
+  struct kevent t[2];
+  int nt = 0;
+  if (ww->park_on) EV_SET(&t[nt++], PARK_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  if (ww->steal_active) EV_SET(&t[nt++], STEAL_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  if (nt) (void)kevent(nkq, t, nt, NULL, 0, NULL);
   kq_swap(kq, nkq, err);
   syslog(LOG_WARNING, "[Backend] worker %d: watching its sockets on a new kqueue (%d UDP socket(s), %d TCP listener(s), %d TCP connection(s))", ww->w,
          g_be_udp_count, ww->ntcp, worker_tcp_open());
@@ -4874,34 +4854,8 @@ static void worker_tcp_close_all(int kq) {
 }
 
 #ifdef KARIDNS_TEST_EVICT
-/* TEST ONLY (karidns-evict, and the instrumented karidns of `make coverage`; never a production build): make a loop's kevent() wait fail (EIO,
- * kevent() not called) once, or every time, from <ms> after the loop started (tests/run_worker_kqueue_test.sh).  Read by setup_ipc_tables():
- * KARIDNS_TEST_WORKER_KEVENT_FAIL=<worker>:once|always[:<ms>], KARIDNS_TEST_ROUTER_KEVENT_FAIL=<router>:..., KARIDNS_TEST_CTRL_KEVENT_FAIL=once|always[:<ms>] */
-typedef struct { int id; int mode; long after_ms; } test_kq_fail_t;   /* id -1: none; mode 1: once, 2: always */
+/* TEST ONLY (dns_kq_retry.h): the switches of the worker, router and control loops, read by setup_ipc_tables() */
 STATIC_TEST test_kq_fail_t g_test_kq_fail_worker = { -1, 0, 0 }, g_test_kq_fail_router = { -1, 0, 0 }, g_test_kq_fail_ctrl = { -1, 0, 0 };
-static bool test_kq_fail_now(const test_kq_fail_t *t, int id, int64_t start_ms, bool *done) {
-  if (id != t->id || *done || t->mode == 0 || park_now_ms() - start_ms < t->after_ms) return false;
-  if (t->mode == 1) *done = true;
-  errno = EIO;
-  return true;
-}
-/* "[<id>:]once|always[:<ms>]" (the id only when nmax > 0: 0 .. nmax-1; else id 0) */
-static void test_kq_fail_parse(const char *v, int nmax, test_kq_fail_t *t) {
-  if (!v || !*v) return;
-  long id = 0;
-  if (nmax > 0) {
-    char *e = NULL;
-    id = strtol(v, &e, 10);
-    if (e == v || *e != ':' || id < 0 || id >= nmax) return;
-    v = e + 1;
-  }
-  const int mode = strncmp(v, "once", 4) == 0 ? 1 : strncmp(v, "always", 6) == 0 ? 2 : 0;
-  if (!mode) return;
-  const char *after = strchr(v, ':');
-  t->id = (int)id;
-  t->mode = mode;
-  t->after_ms = after ? atol(after + 1) : 0;
-}
 #endif
 
 void *worker_thread_func(void *arg) {
@@ -5089,7 +5043,7 @@ worker_startup_success:;
   int steal_mode = STEAL_BLOCK;
   int kq_fails = 0;                                     /* (kevent() failures in a row: worker_kq_recover()) */
 #ifdef KARIDNS_TEST_EVICT
-  const int64_t test_kq_start = park_now_ms();
+  const int64_t test_kq_start = test_kq_now_ms();
   bool test_kq_done = false;
 #endif
 
@@ -7505,10 +7459,6 @@ static int control_kq_rebuild(bool plug_watched) {
     EV_SET(&ev[0], c->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)1);
     if (kevent(kq, ev, 1, NULL, 0, NULL) == -1) free_ctrl_client(c->fd);   /* (nobody would read it: closed, the client sees the end) */
   }
-  /* (a wake-up that went to the old kqueue meanwhile: looked at once on the new one) */
-  EV_SET(&ev[0], CTL_NOTIFY_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  EV_SET(&ev[1], DB_INGEST_CTL_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  (void)kevent(kq, ev, 2, NULL, 0, NULL);
   return kq;
 }
 
@@ -7572,9 +7522,9 @@ void *control_thread_func(void *arg) {
   struct kevent ev_list[4];
   bool plug_watched = true;            /* (the plugin control socket: until the manager's end of it closed) */
   int kq_fails = 0;                    /* (0.7: failed waits in a row: control_kq_rebuild()) */
-  static log_rl_t kq_rl;
+  static kq_rl_t kq_rl;
 #ifdef KARIDNS_TEST_EVICT
-  const int64_t test_kq_start = park_now_ms();
+  const int64_t test_kq_start = test_kq_now_ms();
   bool test_kq_done = false;
 #endif
   while (!TEST_THREADS_STOPPING()) {   /* (the timer above wakes the loop every second) */
@@ -7596,6 +7546,10 @@ void *control_thread_func(void *arg) {
         continue;
       }
       atomic_store_explicit(&g_control_kq, nkq, memory_order_release);   /* (the triggers go to the new one before the old one is closed) */
+      struct kevent t[2];                /* (a wake-up that went to the old kqueue until the line above: looked at once on the new one) */
+      EV_SET(&t[0], CTL_NOTIFY_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+      EV_SET(&t[1], DB_INGEST_CTL_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+      (void)kevent(nkq, t, 2, NULL, 0, NULL);
       kq_swap(&kq, nkq, err);
       syslog(LOG_WARNING, "[Control] watching the control socket on a new kqueue (%d control connection(s))", control_clients_open());
       continue;
@@ -9254,9 +9208,9 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
              g_num_workers, router_id == 0 ? ", the NOTIFY sender" : "", klog_debug_level());
 
   int kq_fails = 0;                    /* (0.7: failed waits in a row: router_kq_rebuild()) */
-  static log_rl_t kq_rl;
+  static kq_rl_t kq_rl;
 #ifdef KARIDNS_TEST_EVICT
-  const int64_t test_kq_start = park_now_ms();
+  const int64_t test_kq_start = test_kq_now_ms();
   bool test_kq_done = false;
 #endif
   while (1) {

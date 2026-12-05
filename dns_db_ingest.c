@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dns_log.h"
+#include "dns_kq_retry.h"
 #include <time.h>
 #include <unistd.h>
 #include <sys/capsicum.h>
@@ -5696,6 +5697,57 @@ static void ing_journal_wait(ing_t *g) {
   }
 }
 
+/* 0.7: a new kqueue for the ingest thread whose wait failed (dns_kq_retry.h): the control socket, its user events, and the loader stream and fetch
+ * stream as they were (read on, unless the stream's reading is held, read_off; write enabled only while armed).  -1 (errno): none */
+static int ing_kq_rebuild(const ing_t *g) {
+  const int kq = kqueue();
+  if (kq < 0) return -1;
+  struct kevent ev[8];
+  EV_SET(&ev[0], g->ctrl_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  EV_SET(&ev[1], ING_EVT_CONFIG, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[2], ING_EVT_RESULT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[3], ING_EVT_REQ, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[4], PARK_FETCH_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[5], ING_EVT_HOT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[6], ING_EVT_DEBUG, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[7], ING_EVT_RECON, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  int err = kevent(kq, ev, 8, NULL, 0, NULL) != 0 ? errno : 0;
+  if (!err && g->stream_fd >= 0) {
+    EV_SET(&ev[0], g->stream_fd, EVFILT_READ, EV_ADD | (g->read_off ? EV_DISABLE : 0), 0, 0, NULL);
+    EV_SET(&ev[1], g->stream_fd, EVFILT_WRITE, EV_ADD | (g->write_armed ? 0 : EV_DISABLE), 0, 0, NULL);
+    if (kevent(kq, ev, 2, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (!err && g->fetch_fd >= 0) {
+    EV_SET(&ev[0], g->fetch_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    EV_SET(&ev[1], g->fetch_fd, EVFILT_WRITE, EV_ADD | (g->fwrite_armed ? 0 : EV_DISABLE), 0, 0, NULL);
+    if (kevent(kq, ev, 2, NULL, 0, NULL) != 0) err = errno;
+  }
+  if (err) {
+    close(kq);
+    errno = err;
+    return -1;
+  }
+  return kq;
+}
+
+/* The new kqueue to every thread that triggers events on the ingest thread's (before the old one is closed), then each of its user events once: a
+ * trigger that went to the old one meanwhile is not lost (every handler takes a trigger that finds nothing: the config event looks at g_cfg_dirty,
+ * the debug event at the level it sent) */
+static void ing_kq_publish(int kq) {
+  atomic_store_explicit(&g_ing_kick_kq, kq, memory_order_relaxed);
+  park_fetch_set_notify(kq);
+  db_recon_set_notify(kq);
+  atomic_store_explicit(&g_ing_kq, kq, memory_order_release);
+  static const uintptr_t ids[] = { ING_EVT_CONFIG, ING_EVT_RESULT, ING_EVT_REQ, PARK_FETCH_IDENT, ING_EVT_HOT, ING_EVT_DEBUG, ING_EVT_RECON };
+  struct kevent t[sizeof(ids) / sizeof(ids[0])];
+  for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) EV_SET(&t[i], ids[i], EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  (void)kevent(kq, t, (int)(sizeof(ids) / sizeof(ids[0])), NULL, 0, NULL);
+}
+
+#ifdef KARIDNS_TEST_EVICT
+static test_kq_fail_t g_test_kq_fail_ingest = { -1, 0, 0 };   /* (TEST ONLY: KARIDNS_TEST_INGEST_KEVENT_FAIL, dns_kq_retry.h) */
+#endif
+
 static void *ingest_thread(void *arg) {
   dns_thread_name("kd-ingest");
   ing_t *g = arg;
@@ -5703,6 +5755,13 @@ static void *ingest_thread(void *arg) {
   db_store_defer_thread(true);                          /* 0.7: its store calls do not wait for the journal; the commit at the end of a batch does (db_store_batch_end()) */
   struct kevent evs[8];
   int64_t win_start = mono_ns(), busy_ns = 0, t_wake = win_start;
+  int kq_fails = 0;                                      /* (0.7: failed waits in a row, dns_kq_retry.h) */
+  kq_rl_t kq_rl = { 0, 0 };
+#ifdef KARIDNS_TEST_EVICT
+  const int64_t test_kq_start = test_kq_now_ms();
+  bool test_kq_done = false;
+  test_kq_fail_parse(getenv("KARIDNS_TEST_INGEST_KEVENT_FAIL"), 0, &g_test_kq_fail_ingest);
+#endif
   for (;;) {
     xr_run(g);                                           /* 0.7 P3: the restore jobs of the database secondaries' copies (also those posted before this thread ran) */
     struct timespec ts, *tp = NULL;
@@ -5739,14 +5798,30 @@ static void *ingest_thread(void *arg) {
       ts.tv_nsec = (wait_ms % 1000) * 1000000;
       tp = &ts;
     }
+#ifdef KARIDNS_TEST_EVICT
+    int n = test_kq_fail_now(&g_test_kq_fail_ingest, 0, test_kq_start, &test_kq_done) ? -1 : kevent(g->kq, NULL, 0, evs, 8, tp);
+#else
     int n = kevent(g->kq, NULL, 0, evs, 8, tp);
+#endif
     park_fetch_sleep_done();
     if (n < 0) {
       if (errno == EINTR) continue;
-      syslog(LOG_ERR, "[DB] the ingest thread stops: kevent: %s", strerror(errno));
-      db_store_defer_thread(false);                     /* (its slot is freed before the thread ends: thread ids are reused) */
-      return NULL;
+      /* 0.7: the thread used to stop here (one log line): no zone came in any more, no parked query was ever fetched.  Nobody can stand in for it:
+       * it makes a new kqueue and keeps trying (dns_kq_retry.h) */
+      const int err = errno;
+      kq_fail_wait(&kq_rl, "[DB] the ingest thread", "the loader streams and its wake-ups", err, ++kq_fails, "");
+      const int nkq = ing_kq_rebuild(g);
+      if (nkq < 0) {
+        kq_rebuild_failed(&kq_rl, "[DB] the ingest thread");
+        continue;
+      }
+      ing_kq_publish(nkq);
+      kq_swap(&g->kq, nkq, err);
+      syslog(LOG_WARNING, "[DB] the ingest thread: watching the loader streams on a new kqueue (stream %s, fetch stream %s)",
+             g->stream_fd >= 0 ? "connected" : "none", g->fetch_fd >= 0 ? "connected" : "none");
+      continue;
     }
+    kq_fails = 0;
     t_wake = mono_ns();
     bool ran_s = false, ran_f = false;
     for (int i = 0; i < n; i++) {

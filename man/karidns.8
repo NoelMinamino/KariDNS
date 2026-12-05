@@ -74,39 +74,49 @@ open TCP connections again (\fB[Backend] worker <n>: watching its sockets on a
 new kqueue (...)\fR); what waited in its sockets meanwhile is answered
 then. After 5 failures in a row with 2 or more workers (work stealing on) it
 gives up: its UDP sockets stay open and are marked behind for good, so the other
-workers read them (they then look every 100 \[u00B5]s instead of sleeping, and
-\fBipcworker.<n>.lent\fR grows), its TCP listeners and connections are closed
-(the kernel gives new connections to the other workers), and it logs
-\fB[Backend] worker <n> gave up after <k> failures of its kqueue in a
-row ...\fR; restart the server to have it back. With one worker (or
-\fBudp\-receive frontend\fR, where the routers hand each worker its queries) no
-other worker can take its share: it keeps trying, once a second, and logs that
-it does. The Backend does not end for it: the Manager does not restart a
-Backend, and the end of any child ends the whole server. The control thread
-(karictl, signals, the 1 s housekeeping) and each Frontend router do the same
-since 0.7 (before, the control thread stopped without a word and a router ended
-with status 0): the failure is logged (\fB[Control]: waiting for its events
-failed ...\fR, \fB[Frontend <n>]: ...\fR) and a new kqueue watches the control
-socket, its connections, the signals and the timer (\fB[Control] watching the
-control socket on a new kqueue\fR), or the router's sockets and the workers'
-reply queues (\fB[Frontend <n>] watching its sockets on a new kqueue\fR). The
-control thread keeps trying; a router that fails 5 times in a row logs
-\fB[Frontend <n>] router gives up: ... (kevent: <error>)\fR at \fBLOG_CRIT\fR
-and ends with status 1, which ends the server. When a child of the Manager ends,
-its line names it: \fB[Manager] Child process <pid> (Frontend router <n> | the
-Backend | the connect broker) exited (status=<n>)\fR or \fBkilled by signal <n>
-(<name>)\fR. With \fBudp\-receive frontend\fR the routers read the queries on
-sockets of their own and dispatch them to the workers over the IPC, as
-before. One router is started when the server may run on up to 3 CPUs, from 4
-CPUs on half of the CPUs the server may run on, at most 8 (4 CPUs: 2 routers, 8:
-4, 16 and more: 8; \fBrouter\-threads\fR sets the number). A router reads at
-most 4 batches from one worker's queue of replies (or from one of its sockets)
-before it serves the others, so one busy worker cannot hold it while the replies
-of the others wait. A router costs about as much CPU per query as a worker: with
-2 routers and 6 workers on 8 CPUs the routers were the limit (about 90 % of a
-CPU each at 550,000 queries a second) while the machine was 38 % idle. An idle
-router wakes once a second (see "PERFORMANCE AND OPERATIONS", FreeBSD 14 and
-swap).
+workers read them (\fBipcworker.<n>.lent\fR grows), its TCP listeners and
+connections are closed (the kernel gives new connections to the other workers;
+connections still waiting in that listener's accept queue are reset, and their
+clients connect again), and it logs \fB[Backend] worker <n> gave up after <k>
+failures of its kqueue in a row ...\fR; restart the server to have it
+back. Until then the server is degraded: every other worker looks every 100
+\[u00B5]s instead of sleeping (CPU while idle), and they read that worker's
+sockets only in turns in which they read fewer than 16 queries of their own, so
+near saturation its share of the clients is answered only in part. Its IPC ends
+stay open, so what a router hands it (the NOTIFY traffic of the routers' own
+sockets) is not read, and \fBkarictl status\fR still counts it among the worker
+threads. With one worker (or \fBudp\-receive frontend\fR, where the routers hand
+each worker its queries) no other worker can take its share: it keeps trying,
+once a second, and logs that it does. The Backend does not end for it: the
+Manager does not restart a Backend, and the end of any child ends the whole
+server. The control thread (karictl, signals, the 1 s housekeeping) and each
+Frontend router do the same since 0.7 (before, the control thread stopped
+without a word and a router ended with status 0): the failure is logged
+(\fB[Control]: waiting for its events failed ...\fR, \fB[Frontend <n>]: ...\fR)
+and a new kqueue watches the control socket, its connections, the signals and
+the timer (\fB[Control] watching the control socket on a new kqueue\fR), or the
+router's sockets and the workers' reply queues (\fB[Frontend <n>] watching its
+sockets on a new kqueue\fR). The control thread keeps trying; a router that
+fails 5 times in a row logs \fB[Frontend <n>] router gives up: ... (kevent:
+<error>)\fR at \fBLOG_CRIT\fR and ends with status 1, which ends the server. The
+ingest thread of \fBdatabase { }\fR does the same (before, it stopped with one
+log line, and no zone came from the database any more): \fB[DB] the ingest
+thread: waiting for its events failed ...\fR, then \fB[DB] the ingest thread:
+watching the loader streams on a new kqueue (...)\fR; it keeps trying. When a
+child of the Manager ends, its line names it: \fB[Manager] Child process <pid>
+(Frontend router <n> | the Backend | the connect broker) exited (status=<n>)\fR
+or \fBkilled by signal <n> (<name>)\fR. With \fBudp\-receive frontend\fR the
+routers read the queries on sockets of their own and dispatch them to the
+workers over the IPC, as before. One router is started when the server may run
+on up to 3 CPUs, from 4 CPUs on half of the CPUs the server may run on, at most
+8 (4 CPUs: 2 routers, 8: 4, 16 and more: 8; \fBrouter\-threads\fR sets the
+number). A router reads at most 4 batches from one worker's queue of replies (or
+from one of its sockets) before it serves the others, so one busy worker cannot
+hold it while the replies of the others wait. A router costs about as much CPU
+per query as a worker: with 2 routers and 6 workers on 8 CPUs the routers were
+the limit (about 90 % of a CPU each at 550,000 queries a second) while the
+machine was 38 % idle. An idle router wakes once a second (see "PERFORMANCE AND
+OPERATIONS", FreeBSD 14 and swap).
 .IP \(bu 2
 \fBBackend Process\fR: Operates in FreeBSD Capsicum capability mode
 (\fBcap_enter(2)\fR). DNS packet parsing and response generation are performed
