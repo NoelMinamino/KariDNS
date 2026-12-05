@@ -364,6 +364,30 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   without it that time and the copy stays for the next start; only a copy that is wrong is given up.
 - **A NOTIFY sent over TCP wipes its copy of the TSIG secret** (#411) before its memory is freed, as every other holder of it does.
 
+- **A restart during the first fill of a zone store no longer refuses the zones the fill has not listed yet** (#412): after a stop before the first pass
+  was complete, the next start did not mark the view's list of zones incomplete, so a query for a zone not listed yet was REFUSED until the pass ended,
+  instead of being looked up in the database. The same for a view added by a reload.
+- **Zone store, Backend side: smaller fixes from the 0.7 review** (#412): `karictl store` read the attach table outside a read section (a freed table could be
+  read); the store applied `memory-limit` only from the ticker's first round, a second after the start or a reload (until then the index delta and
+  builds were sized from `tables_private_max`); the table of shed names used one eighth of its slots; a busy background or hot-list attach sent a retry wake-up to every worker; the ticker's one-second wait used the wall clock (a clock step back stalled
+  commits and checkpoints for that long).
+- **Database ingest: fetch stream fixes** (#412): the fetch stream's output buffer kept its sent head and could grow behind a reader that never drained it;
+  its profile table lived as long as the stream, so more than 4096 distinct profiles (or 16 MiB of them) closed the stream again and again, and a zone could
+  take a stale profile text of the same name (the profiles now hold for the zone that follows them); a reload that renumbered the views could run two
+  builds of one zone at once, or send a `karictl reload <zone>` fetch with an old view number; after the control socket closed, a new kqueue for the ingest
+  thread could never be made; the builder threads triggered the ingest thread on a kqueue descriptor that a rebuild could replace (a data race).
+- **A zone fetched while the store could not take it (disk full) stays reachable** (#412): it reused the store's element of the fetch and the next full
+  rebuild of the index left it out while the registry still called it resident; and the rejection text of the zone is cleared after the registry lock.
+- **Zone store files** (#412): when `zt` grew and `zc` could not (disk full), the next checkpoint wrote a capacity `zc` did not hold and the next open moved the
+  store aside; the cleaner took a record it could not read for lack of memory or an I/O error for a damaged one and dropped the zone's image (now it tries the
+  segment again later); a delta run whose buffers could not be allocated removed the file of run 0.
+- **Out of memory while checking a zone image is no longer taken for a bad zone** (#412): an attach whose image check ran out of memory marked the stored
+  image damaged (the zone lost it and was read from the database for good), the scrub did the same, and a fetched body refused for lack of memory
+  marked the version refused so it was not asked for again. Now these are transient: the zone is read from the database this time, its image and
+  record stay, and the version is asked for again.
+- **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
+  the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
+  off (back to the last bulk checkpoint, every zone listed again).
 - **dag** (#410): `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
   woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the
   first (the records of the addition blocks after the first one were never read; a whole zone answered to an IXFR still ends at the first repeat). The TCP retry

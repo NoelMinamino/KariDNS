@@ -314,7 +314,17 @@ static struct {
   size_t hot_n;
   _Atomic uint64_t att_served;          /* the requests of the queries that the store threads have taken in hand (their image read): the list gives way only while this moves (hot_defer()) */
   _Atomic int64_t last_err_log_ns;
-} G = { .wlock = PTHREAD_MUTEX_INITIALIZER, .wcv = PTHREAD_COND_INITIALIZER, .akq = -1 };
+} G = { .wlock = PTHREAD_MUTEX_INITIALIZER, .akq = -1 };
+
+/* G.wcv waits on the monotonic clock (the ticker's deadline): a step of the wall clock neither stalls the ticker nor makes it spin.  Made once, before the first use (core_start(), db_store_stop()) */
+static pthread_once_t g_wcv_once = PTHREAD_ONCE_INIT;
+static void wcv_init(void) {
+  pthread_condattr_t a;
+  pthread_condattr_init(&a);
+  pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+  pthread_cond_init(&G.wcv, &a);
+  pthread_condattr_destroy(&a);
+}
 
 bool db_store_enabled(void) { return atomic_load_explicit(&G.st, memory_order_acquire) != NULL; }
 
@@ -507,8 +517,13 @@ void db_signer_count(bool held_mem, bool carried) {
 }
 #ifdef KARIDNS_UNIT_TEST
 void (*db_store_test_commit_hook)(int where, const char *zone);
+_Atomic bool db_store_test_validate_oom;   /* the check of an image at an attach has no memory (zone_image_validate() -2) */
 #endif
 store_t *db_store_handle(void) { return atomic_load_explicit(&G.st, memory_order_acquire); }
+void db_store_mem_limit_sync(void) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (st) store_set_mem_limit(st, dbreg_cache_limit());
+}
 uint64_t db_store_journal_wait(unsigned factor) { return store_journal_wait(atomic_load_explicit(&G.st, memory_order_acquire), factor); }
 bool db_store_journal_wait_slice(unsigned factor, store_jwait_t *w, unsigned slice_ms) { return store_journal_wait_slice(atomic_load_explicit(&G.st, memory_order_acquire), factor, w, slice_ms); }
 uint64_t db_store_index_wait(void) { return store_index_wait(atomic_load_explicit(&G.st, memory_order_acquire)); }
@@ -1644,6 +1659,7 @@ static void note_view_identity(store_t *st, int vid, const char *view) {
     memcpy(&id8, want, DBS_CFGID);
     atomic_store_explicit(&G.cfgid[vid], id8, memory_order_relaxed);
     (void)store_set_cursor(st, (uint16_t)vid, 0, want, DBS_CFGID);
+    if (vid < 32) atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (the store has no list of this view's zones yet: until a pass made it, db_store_start()) */
   }
 }
 
@@ -1931,7 +1947,13 @@ static uint64_t dir_counters(int what) {
   case 2: return ss.zones_known;
   case 3: return ss.zones_rejected;
   case 4: return AT.live;
-  case 5: { const att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_acquire); return t ? t->cap : 0; }         /* slots of the attach table */
+  case 5: {                                                  /* slots of the attach table (read inside a section: a retired table is freed once no section can see it) */
+    rcu_aux_read_lock();
+    const att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_acquire);
+    const uint64_t cap = t ? t->cap : 0;
+    rcu_aux_read_unlock();
+    return cap;
+  }
   case 6: return atomic_load_explicit(&AT.grows, memory_order_relaxed);
   case 7: return atomic_load_explicit(&AT.shrinks, memory_order_relaxed);
   case 8: return atomic_load_explicit(&AT.grows_bg, memory_order_relaxed);
@@ -2124,7 +2146,7 @@ static void *ticker_thread(void *arg) {
   pthread_mutex_lock(&G.wlock);
   while (!G.wstop) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);                    /* (G.wcv's clock, wcv_init()) */
     ts.tv_sec += 1;
     (void)pthread_cond_timedwait(&G.wcv, &G.wlock, &ts);
     if (G.wstop) break;
@@ -2132,7 +2154,7 @@ static void *ticker_thread(void *arg) {
     if (st) {
       pthread_mutex_unlock(&G.wlock);
       (void)store_tick(st);
-      store_set_mem_limit(st, dbreg_cache_limit());
+      db_store_mem_limit_sync();
       bulk_end_check(st);
       store_stats_t ss;
       store_stats(st, &ss);
@@ -2414,6 +2436,14 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
     }
     if (timed) atomic_fetch_add(&G.validate_ns, (uint64_t)(mono_ns() - tv0) * VAL_SAMPLE);
     atomic_fetch_add(&G.validated, 1);
+#ifdef KARIDNS_UNIT_TEST
+    if (atomic_load_explicit(&db_store_test_validate_oom, memory_order_relaxed)) vr = -2;
+#endif
+    if (vr == -2) {                                           /* (no memory for the check: no verdict on the image, which is not damaged; the zone is read from the database this time and the record stays) */
+      b->cause = STORE_ATT_ERR_MEMORY;
+      b->why = "memory";
+      goto fail;
+    }
     if (vr != 0) {
       b->damaged = true;
       b->cause = STORE_ATT_ERR_INVALID;
@@ -2451,7 +2481,13 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
   /* max-records, max-records-per-type, max-types-per-name and max-zone-ttl as they are now: the image was checked against the limits that were in force when its body came, and a limit that was tightened since (a
    * reload) or an image from an older build must not attach unchecked.  A zone over a limit is read from the database again (the record becomes KNOWN), where the body is refused with the reason and the record is marked
    * refused, as the zone would be at a first load. */
-  if (zone_limits_gate_settings(view, zone, b->sh, zi, "the attach of the stored zone") != 0) {
+  const int lg = zone_limits_gate_settings(view, zone, b->sh, zi, "the attach of the stored zone");
+  if (lg == -2) {                                             /* (no memory for the check, where the gate tells it apart: no verdict, as above) */
+    b->cause = STORE_ATT_ERR_MEMORY;
+    b->why = "memory";
+    goto fail;
+  }
+  if (lg != 0) {
     b->damaged = true;
     b->cause = STORE_ATT_ERR_INVALID;
     b->why = "the image is over a limit of the configuration";
@@ -2548,6 +2584,7 @@ static void attach_finish(const char *view, const char *zone, uint16_t sview, ui
       atomic_fetch_add(&G.attach_busy, 1);
       bool gone;
       const uint32_t ws = att_take(view, zone, sview, zid, &gone);
+      if (nowait && ws == PARK_ATT_ALL) return;              /* (a hot-list or background attach that no query claimed: no worker waits for it, as in attach_wake()) */
       park_wake_queue_retry(view, zone, ws, false);
       att_gone_wake(sview, zid, ws, gone);
     } else {
@@ -3218,7 +3255,13 @@ static void room_again_hook(void *ud) {
   db_recon_want();
 }
 
-static bool attached_fn(uint32_t zid) { return dir_attach_get(zid) != NULL; }
+/* (the control thread, outside any section of its own: the attach table it reads is freed once no section can see it, as in zdetail_fn()) */
+static bool attached_fn(uint32_t zid) {
+  rcu_aux_read_lock();
+  const bool att = dir_attach_get(zid) != NULL;
+  rcu_aux_read_unlock();
+  return att;
+}
 /* karictl store zone: where a zone is on its way to memory (read only: the element, its state, the staging table, the claims of the attach and of the fetch) */
 static void zdetail_fn(uint16_t sview, uint32_t zid, const char *view, const char *name, store_zdetail_t *o) {
   rcu_aux_read_lock();
@@ -4729,8 +4772,9 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     const char *ba = getenv("KARIDNS_TEST_BG_ATTACH_US");      /* (... and background attaches that take this long: their requests stay pending, plan A C8) */
     if (ba && *ba) g_test_bg_attach_us = (uint32_t)strtoul(ba, NULL, 10);
   }
-  o.mem_limit = dbreg_cache_limit();                        /* (0.7: the index delta of a first fill and the build of ix / sx stay within an eighth of memory-limit; the ticker follows a reload) */
 #endif
+  o.mem_limit = dbreg_cache_limit();                        /* (0.7: the index delta of a first fill and the build of ix / sx stay within an eighth of memory-limit.  At the first start the limit is not
+                                                             * resolved yet (0): db_ingest_start() gives it to the store at once, db_store_mem_limit_sync(); the cache thread follows a reload) */
   store_t *st = NULL;
   bool quarantined = false;
   int r = store_open(g_dir.dirfd, &o, &st);
@@ -4774,6 +4818,7 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
   store_status_bind(st);
   store_status_set_extra_fn(extra_status_cb);
   store_status_set_xfr_fn(xfr_status_cb);
+  (void)pthread_once(&g_wcv_once, wcv_init);
   G.wstop = false;
   if (pthread_create(&G.wthr, NULL, ticker_thread, NULL) == 0) G.wthr_started = true;
   else syslog(LOG_ERR, "[Store] the store's ticker thread cannot be started; the writers make the due commits and checkpoints");
@@ -4861,8 +4906,10 @@ bool db_store_start(const server_config_t *cfg) {
       purge_view(st, vid);
       (void)store_set_cursor(st, (uint16_t)vid, 0, want, DBS_CFGID);
       if (vid < 32) atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (the store has no list of this view's zones: a first fill; a pass has to make it) */
-    } else if (bulk_cut && vid < 32) {
-      atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (its cursor is dropped below: until the pass is over a zone the store does not name is looked up by name) */
+    } else if ((bulk_cut || hl <= DBS_CFGID) && vid < 32) {
+      /* (its cursor is dropped below; or it holds the configuration's part only: no complete pass made a cursor since the first fill began (a stop or a crash cut the pass off), and the loader
+       * lists every zone again, db_recon_cursor_get().  Until the pass is over a zone the store does not name is looked up by name) */
+      atomic_fetch_or(&G.dir_pending, 1u << vid);
     }
   }
   if (bulk_cut) {
@@ -4993,6 +5040,7 @@ void db_store_stop(void) {
   att_prep_wait();                                            /* (the threads that register zones are gone: the growth that was in progress is done before the store goes) */
   (void)rcu_writer_wait_until_safe(rcu_writer_advance_epoch(), 5000);          /* (the staged elements that were registered are freed when the readers that may have found them have left) */
   stgr_run(false);
+  (void)pthread_once(&g_wcv_once, wcv_init);
   pthread_mutex_lock(&G.wlock);
   G.wstop = true;
   pthread_cond_broadcast(&G.wcv);
