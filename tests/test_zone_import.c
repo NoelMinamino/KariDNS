@@ -3344,6 +3344,63 @@ static void t_analyze(void) {
     free(b997);
 }
 
+/* review fixes of the import: a file without $ORIGIN is relative to the zone it is read for; an apply does not leave a disabled row where the
+ * change says the RRset is unchanged; an NSEC3PARAM salt of 255 octets reaches the metadata whole */
+static void t_review_fixes(void) {
+    printf("  review fixes (relative names, a disabled row, a long NSEC3 salt)\n");
+    be_fresh(true);
+    zi_opts_t o = base_opts();
+    zi_result_t r;
+    /* no $ORIGIN: "@" and the relative names belong to the zone given (they were read against "." and left out as out of the zone) */
+    const char *rel = "$TTL 300\n@ IN SOA ns1.rel.test. hostmaster.rel.test. 5 7200 3600 1209600 300\n@ IN NS ns1.rel.test.\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.2\n";
+    log_reset();
+    CHECK_MSG(imp(&o, rel, "rel.test", &r) == ZI_OK, "%s", g_log);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'www.rel.test' AND type = 'A'") == 1);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'ns1.rel.test' AND type = 'A'") == 1 && qn("SELECT count(*) FROM records WHERE name = 'rel.test' AND type = 'NS'") == 1);
+
+    /* an RRset the change has as it is, but the database row is disabled: it is written (enabled), not skipped */
+    be_fresh(true);
+    CHECK(imp_zone(&o, "example.test", 10, "www IN A 192.0.2.80\n", NULL) == ZI_OK);
+    be_exec("UPDATE records SET disabled = true WHERE name = 'www.example.test' AND type = 'A'");
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'www.example.test' AND CAST(disabled AS integer) = 1") == 1);
+    CHECK(app(&o, "example.test.", "rr www.example.test. 3600 A 192.0.2.80\n", NULL, &r) == ZI_OK);
+    CHECK(r.rrsets_replaced == 1 && r.records_inserted == 1);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'www.example.test' AND type = 'A'") == 1 &&
+          qn("SELECT count(*) FROM records WHERE name = 'www.example.test' AND CAST(disabled AS integer) = 1") == 0);
+    zi_result_free(&r);
+
+    /* a presigned NSEC3 zone with a salt of 200 octets (400 hex digits): the NSEC3PARAM metadata keeps all of it */
+    be_fresh(true);
+    char npath[700];
+    snprintf(npath, sizeof(npath), "%s/signer_nsec3.example.test.zone", g_root);
+    char *nz = slurp(npath);
+    CHECK_MSG(nz != NULL, "cannot read %s", npath);
+    if (nz) {
+        char salt[401];
+        memset(salt, 'a', 400);
+        salt[400] = '\0';
+        const char *needle = "NSEC3PARAM\t1 0 0 -";
+        char *at = strstr(nz, needle);
+        CHECK(at != NULL);
+        if (at) {
+            size_t nl = strlen(needle);
+            char *big = malloc(strlen(nz) + 600);
+            size_t pre = (size_t)(at - nz);
+            memcpy(big, nz, pre);
+            pre += (size_t)sprintf(big + pre, "NSEC3PARAM\t1 0 0 %s", salt);
+            strcpy(big + pre, at + nl);
+            log_reset();
+            /* the NSEC3 RRs of the file hash with the salt "-", so the chain does not fit the new parameters and the loader's reader refuses the rows
+             * just written (db.import.verify, nothing stays).  That is the step after the metadata was built: the salt was cut by the 300-octet buffer
+             * and refused before it ("NSEC3PARAM salt is not an even number of hex digits", db.import.rows) */
+            CHECK(imp(&o, big, NULL, &r) == ZI_FAIL);
+            LOG_HAS("db.import.verify");
+            free(big);
+        }
+        free(nz);
+    }
+}
+
 static void run_scenarios(void) {
     if (g_be == BE_SQLITE) t_changes_parser();
     t_new_zone();
@@ -3373,6 +3430,7 @@ static void run_scenarios(void) {
     t_apply_text();
     t_apply_driver();
     t_analyze();
+    t_review_fixes();
 #ifdef KARIDNS_DB_POSTGRESQL
     if (g_be == BE_PG) {
         t_pg_session();

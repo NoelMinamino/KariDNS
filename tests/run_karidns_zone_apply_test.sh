@@ -148,6 +148,12 @@ printf '' > "$T/empty.in"; IN="$T/empty.in"
 run "render of nothing" 0 render --json example.test
 jvalid "render of nothing"
 jget "...no records" render.rdata "[]"
+truncate -s 67108865 "$T/big.in"; IN="$T/big.in"
+run "render of an input over 64 MiB" 1 render --json example.test
+jvalid "...a document with the failure"
+jget "...io.stdin.too-large" messages.0.code io.stdin.too-large
+same "...and no second message (no out of memory after it)" "$($JC "$OUT" count messages)" 1
+rm -f "$T/big.in"
 printf 'only-an-owner\n' > "$T/render.in"; IN="$T/render.in"
 run "render of a line that is not four fields" 1 render --json example.test
 jvalid "...a document with the failure"
