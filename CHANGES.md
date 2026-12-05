@@ -669,6 +669,9 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
 - Reserved example names and addresses in tests, fixtures, fuzz seeds and documents; the package maintainer address
   is the GitHub no-reply address (#182).
 - CI: sharded FreeBSD suite with merged coverage (#186), FreeBSD built once per release (#208).
+- CI: `make fuzz_dag_all` builds `fuzz_dnsqps_tcp` (#396 added the harness to `tests/fuzz/targets.sh` only, so shard 2/4 of the nightly
+  fuzzing failed with "not built"), and `fuzz_targets_check` (the fuzz and sanitizer smoke tests, the nightly run) now also fails when a listed
+  harness is missing from its aggregate make target (`fuzz_karidns` or `fuzz_dag_all`) (#PR).
 - CI: the release workflow is split into a reusable build (`release-build.yml`), the tag release (`release.yml`, the publish job only on a `v*` tag push) and a manual test build
   that publishes nothing (`release-test.yml`, `workflow_dispatch`); the GitHub actions are upgraded to their Node 24 versions (checkout, cache, upload-/download-artifact,
   setup-node, the Pages actions, softprops/action-gh-release); `docs/RELEASING.md` and `docs/distribution.md` describe it (#378).

@@ -2099,7 +2099,7 @@ fuzz_tapstat: $(FUZZ_TAPSTAT_TARGET)
 $(FUZZ_TAPSTAT_TARGET): $(FUZZ_TAPSTAT_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_dag_all: fuzz_tapstat fuzz_dag fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg
+fuzz_dag_all: fuzz_tapstat fuzz_dag fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
 
 fuzz_dag_test: fuzz_dag_all
 	@sh tests/run_fuzz_smoke_test.sh dag
