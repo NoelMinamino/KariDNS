@@ -62,6 +62,7 @@ static pid_t quiet_fork(void) {
 // (perform_config_reload / perform_config_reload_ext / reload_all_zones come from dns_server_internal.h)
 void run_frontend_router(pid_t backend_pid, int router_id);
 bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, const char *dir_buf);
+int priv_top_dir_open(const char *dir, uid_t euid, const char *what);
 void backend_sig_handler(int sig);
 void backend_sighup_noop(int sig);
 bool sighup_decide(int drained, bool from_manager, long delivered, bool *last_reload);
@@ -1016,6 +1017,22 @@ static void test_ensure_priv_dir_safe(void) {
     assert(!priv_dir_fd_needed(-1, 0, "pid file", "/var/run/karidns"));
     assert(priv_dir_fd_needed(-1, 1001, "pid file", "/var/run/karidns"));
     assert(priv_dir_fd_needed(3, 0, "control socket", "/var/run/karidns"));
+    /* ... and a name directly in "/" or without a directory: the directory is checked as root (root-owned, not group / other writable) */
+    {
+        char td[] = "/tmp/karidns_topdir_XXXXXX";
+        assert(mkdtemp(td) != NULL && chmod(td, 0777) == 0);     /* (writable by others: refused as root, whoever owns it) */
+        int fd = priv_top_dir_open("/", 0, "pid file");
+        assert(fd >= 0);
+        close(fd);
+        assert(priv_top_dir_open(td, 0, "control socket") == -2);
+        fd = priv_top_dir_open(td, 1001, "control socket");       /* (not root: no check) */
+        assert(fd >= 0);
+        close(fd);
+        char gone[sizeof(td) + 8];
+        snprintf(gone, sizeof(gone), "%s/nope", td);
+        assert(priv_top_dir_open(gone, 0, "pid file") == -2 && priv_top_dir_open(gone, 1001, "pid file") == -1);
+        assert(rmdir(td) == 0);
+    }
 
     // NULL or empty path
     assert(ensure_priv_dir_safe(NULL) == true);
@@ -1790,6 +1807,63 @@ static void test_set_io_timeout(int fd, int seconds) {
     struct timeval tv = { .tv_sec = seconds, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+/* 0.7 review (core#1): the control socket on the descriptor whose number is SIGTERM's (15, as with one worker).  The control thread must take
+ * SIGTERM (EVFILT_SIGNAL, ident 15) for the signal and shut the Backend down, not for an accept on the socket (EVFILT_READ, ident 15).  In a
+ * child: the socket dup2()ed to fd 15, SIGTERM ignored (EVFILT_SIGNAL still sees it, as in the Backend), the control thread started; the
+ * child must exit with 0 (backend_shutdown()) soon after the parent's SIGTERM.  Independent of how the server numbers its descriptors. */
+static void test_control_socket_on_signal_fd(void) {
+    printf("[TEST] Server Core: control socket on fd 15 (SIGTERM's number): SIGTERM still shuts the Backend down...\n");
+    int sync[2];
+    assert(pipe(sync) == 0);
+    char sock_path[104];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/karidns_ctl15_%ld.sock", (long)getpid());
+    unlink(sock_path);
+    pid_t cp = quiet_fork();
+    assert(cp >= 0);
+    if (cp == 0) {
+        close(sync[0]);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un sun;
+        memset(&sun, 0, sizeof(sun));
+        sun.sun_family = AF_UNIX;
+        strlcpy(sun.sun_path, sock_path, sizeof(sun.sun_path));
+        if (lfd < 0 || bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) != 0 || listen(lfd, 8) != 0) _exit(4);
+        if (lfd != SIGTERM) {
+            if (dup2(lfd, SIGTERM) != SIGTERM) _exit(5);
+            close(lfd);
+        }
+        g_control_sock = SIGTERM;
+        g_notify_resp_ipc[0] = -1;
+        g_plug_ctrl_fd = -1;
+        signal(SIGTERM, SIG_IGN);
+        atomic_store(&g_control_signals_ready, false);
+        atomic_store(&g_privilege_drop_complete, true);
+        pthread_t th;
+        if (pthread_create(&th, NULL, control_thread_func, NULL) != 0) _exit(6);
+        for (int i = 0; i < 500 && !atomic_load(&g_control_signals_ready); i++) usleep(10000);
+        usleep(200000);                                  /* (the control socket is registered after the signals) */
+        (void)!write(sync[1], "r", 1);
+        sleep(10);
+        _exit(3);                                        /* SIGTERM was not taken for the signal */
+    }
+    close(sync[1]);
+    char r = 0;
+    assert(read(sync[0], &r, 1) == 1 && r == 'r');
+    close(sync[0]);
+    assert(kill(cp, SIGTERM) == 0);
+    int st = 0;
+    pid_t w = 0;
+    for (int i = 0; i < 500 && (w = waitpid(cp, &st, WNOHANG)) == 0; i++) usleep(10000);     /* (bounded: 5 s) */
+    if (w == 0) {
+        kill(cp, SIGKILL);
+        waitpid(cp, &st, 0);
+        printf("  [state] the child did not end within 5 s of SIGTERM (status %d)\n", st);
+    }
+    unlink(sock_path);
+    assert(w == cp && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    printf("  -> control socket on fd 15 passed.\n");
 }
 
 static void test_control_socket_thread_and_commands(void) {
@@ -10623,6 +10697,7 @@ int main(void) {
     test_log_rate_admit_threads();
     test_event_ring_and_logger();
     test_control_socket_thread_and_commands();
+    test_control_socket_on_signal_fd();
     test_control_restricted_keys();
     test_control_peer_admission();
     test_open_router_udp_sockets_and_buffers();

@@ -12,8 +12,8 @@ set -e
 # and was killed after 10 s ("did not stop; killing it").
 # For a few layouts (1 and 2 workers, the files in one directory or not) the
 # test starts karidns with a control channel, sends SIGTERM to the manager and
-# checks that every process is gone within 5 s and that the Backend shut down
-# on the signal.  It says which descriptor the control socket had (procstat);
+# checks that every process is gone within 5 s and that the Backend logged
+# that it took the signal.  It says which descriptor the control socket had (procstat);
 # at least one layout must put it on fd 15 (the case of the review), or the
 # test fails: the layouts below would need adjusting to the code.
 # ==============================================================================
@@ -95,11 +95,12 @@ run() {
     _left=""
     for p in $PIDS; do kill -0 "$p" 2>/dev/null && _left="$_left $p"; done
     if [ -z "$_left" ]; then check "$1: no karidns process is left" ok; else check "$1: no karidns process is left (left:$_left)" ng; fi
-    if grep -q "did not stop" "$TMP_DIR/$1.log"; then
-        check "$1: the Backend stopped on the signal (no 'did not stop')" ng
-        kari_log_tail "$TMP_DIR/$1.log"
+    # (the manager logs "did not stop" only after 10 s, later than the 5 s above: the Backend's own line says that it took the signal)
+    if grep -q "\[Backend\] Received signal 15; shutting down" "$TMP_DIR/$1.log"; then
+        check "$1: the Backend took SIGTERM for the signal (its 'Received signal 15' line)" ok
     else
-        check "$1: the Backend stopped on the signal (no 'did not stop')" ok
+        check "$1: the Backend took SIGTERM for the signal (its 'Received signal 15' line)" ng
+        kari_log_tail "$TMP_DIR/$1.log"
     fi
     kari_kill_tree "$SERVER_PID"
     SERVER_PID=""
