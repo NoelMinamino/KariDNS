@@ -1,7 +1,7 @@
 // karidns-webadmin: the command line (bin/karidns-webadmin.js calls main()).  Options, --check, --create-admin, --rotate-totp-key, the server with its signals.
 
 import fs from 'node:fs';
-import { loadConfig, validate } from './config.js';
+import { loadConfig, validate, keepRestartKeys } from './config.js';
 import { runChild } from '../../node/lib/run.js';
 import { createLogger } from '../../node/lib/log.js';
 import { App, VERSION } from './app.js';
@@ -208,8 +208,12 @@ export async function main(argv, io = {}) {
   const onTerm = () => { log.info('stopping'); resolveDone(0); };
   const onHup = () => {
     try {
-      const next = d.loadConfig(opts.config);
-      const problems = validate(next);
+      const read = d.loadConfig(opts.config);
+      let problems = validate(read);
+      if (problems.length) throw new Error(problems.join('; '));
+      // (what needs a restart stays as it runs, and the log says so: gemini audit F-41)
+      const { config: next, changed } = keepRestartKeys(app.config, read);
+      problems = validate(next);
       if (problems.length) throw new Error(problems.join('; '));
       const providers = d.readOidc(next);
       if (providers.problems.length) throw new Error(providers.problems.join('; '));
@@ -217,6 +221,7 @@ export async function main(argv, io = {}) {
       app.setConfig(next);
       app.oidc.configure(providers.list);
       if (providers.list.length) app.background(() => app.oidc.prefetch());
+      if (changed.length) log.warn(`the configuration changes ${changed.join(', ')}: that needs a restart, the running values stay until then`);
       log.info(`the configuration was read again${tls ? ' (the TLS certificate and key too)' : ''}`);
     } catch (e) {
       log.error(`the configuration was not read: ${e.message}`);

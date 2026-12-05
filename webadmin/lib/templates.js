@@ -9,7 +9,7 @@ import { badRequest } from './errors.js';
 import { shape } from './validate.js';
 import { contentProblem, recordType, hostName } from './changes.js';
 import { canonicalOwner } from './names.js';
-import { isDnssecType } from './perm.js';
+import { isDnssecType, canonType } from './perm.js';
 
 export const MAX_TEMPLATE_RECORDS = 1000;
 export const TEMPLATE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+:-]*$/;
@@ -45,7 +45,8 @@ function recordOf(r, i, types) {
     try { owner = canonicalOwner(owner); } catch (e) { throw badRequest(e.message, `${at}/owner`); }
   }
   const type = recordType(r.type, types, `${at}/type`);
-  if (type === 'SOA') throw badRequest('the SOA of a zone made from a template comes from the soa fields', `${at}/type`);
+  // (TYPE6 is the SOA too: canonType, gemini audit F-70)
+  if (canonType(type) === 'SOA') throw badRequest('the SOA of a zone made from a template comes from the soa fields', `${at}/type`);
   if (isDnssecType(type)) throw badRequest('DNSSEC records are the signer\'s: they are not in a template', `${at}/type`);
   const why = contentProblem(r.content);
   if (why) throw badRequest(why, `${at}/content`);
@@ -91,7 +92,7 @@ export function parseTemplate(body, { types, create = false } = {}) {
 // base + 1 + i of the text.
 export function templateZoneText(records) {
   const lines = ['$ORIGIN template.invalid.', '$TTL 3600', '@ IN SOA ns.nameserver.invalid. hostmaster.template.invalid. 1 7200 3600 1209600 300'];
-  if (!records.some((r) => r.owner === '@' && r.type === 'NS')) lines.push('@ IN NS ns.nameserver.invalid.');
+  if (!records.some((r) => r.owner === '@' && canonType(r.type) === 'NS')) lines.push('@ IN NS ns.nameserver.invalid.');
   const base = lines.length;
   for (const r of records) lines.push(`${r.owner} ${r.ttl === null || r.ttl === undefined ? '' : `${r.ttl} `}IN ${r.type} ${r.content}`);
   return { text: `${lines.join('\n')}\n`, base };

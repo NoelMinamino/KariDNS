@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-11-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -853,20 +853,21 @@ discovery document, \fBauthorization_endpoint\fR, \fBtoken_endpoint\fR,
 \fBjwks_uri\fR) is an absolute URL of at most 2048 characters, https (for an
 http loopback issuer: http or https on a loopback host only), without
 credentials or a fragment, and, for an https issuer, a host name, not an IP
-address (for an http loopback issuer the host must be \fBlocalhost\fR, an IPv4
-literal \fB127.x.x.x\fR or \fB[::1]\fR, so an IP literal is accepted there);
-each request has 10 seconds, a size limit (64 KiB for the discovery document,
-256 KiB for the key set, 128 KiB for the token answer) and must answer JSON; a
-redirect (3xx) is not followed but counts as a failure; and the \fBissuer\fR
-inside the discovery document must be exactly the configured issuer (OpenID
-Connect Discovery 1.0, section 4.3), or the provider is not used. What is
-\fBnot\fR checked: the address that a host name resolves to. A name in the
-issuer or in the discovery document may resolve to an address of the internal
-network or of this machine, and the service connects to it; refusing private
-addresses would break the common case of an identity provider on the internal
-network. Configure only issuers you trust, and if the service must not reach
-other internal hosts, restrict its outgoing connections with the firewall as
-above.
+address and not \fBlocalhost\fR or a name below \fB.localhost\fR (RFC 6761)
+unless the issuer itself is such a name (0.7) (for an http loopback issuer the
+host must be \fBlocalhost\fR, an IPv4 literal \fB127.x.x.x\fR or \fB[::1]\fR, so
+an IP literal is accepted there); each request has 10 seconds, a size limit (64
+KiB for the discovery document, 256 KiB for the key set, 128 KiB for the token
+answer) and must answer JSON; a redirect (3xx) is not followed but counts as a
+failure; and the \fBissuer\fR inside the discovery document must be exactly the
+configured issuer (OpenID Connect Discovery 1.0, section 4.3), or the provider
+is not used. What is \fBnot\fR checked: the address that a host name resolves
+to. A name in the issuer or in the discovery document may resolve to an address
+of the internal network or of this machine, and the service connects to it;
+refusing private addresses would break the common case of an identity provider
+on the internal network. Configure only issuers you trust, and if the service
+must not reach other internal hosts, restrict its outgoing connections with the
+firewall as above.
 .PP
 \fB4. Link the users.\fR In the web interface: \fIAdministration\fR, the user,
 \fIIdentity at a provider\fR: the provider, the \fBsubject\fR, \fILink the
@@ -965,10 +966,13 @@ start it first (add its service name to \fBREQUIRE\fR in the rc script or to the
 \fBrcorder\fR of your site).
 .PP
 SIGHUP changes the rate limits, the session times, \fBrequire\-totp\fR,
-\fBpublic\-origin\fR, \fBtrusted\-proxy\fR, \fBscrypt\-ln\fR and
-\fBaudit\-retention\fR, and reads the TLS certificate and key again (the
-built-in TLS only); the database, the datasets, \fBworkers\fR, the paths of the
-tools, the listen address and switching TLS on or off need a restart. A
+\fBpublic\-origin\fR, \fBtrusted\-proxy\fR, \fBscrypt\-ln\fR,
+\fBaudit\-retention\fR and \fBmax\-input\-records\fR, and reads the TLS
+certificate and key again (the built-in TLS only); the database, the datasets,
+\fBworkers\fR, the paths of the tools and of the key file, the GUI files, the
+log, the listen address and switching TLS on or off need a restart. SIGHUP keeps
+those as they run and warns (\fBthe configuration changes karidns\-zone, ...:
+that needs a restart, the running values stay until then\fR; 0.7). A
 configuration with a mistake is refused and the old settings stay (the log says
 why).
 .SS The log

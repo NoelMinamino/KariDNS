@@ -33,9 +33,10 @@ export function retryAfter(value, nowMs) {
 // the code of a problem document: "urn:karidns:api:<code>" -> code
 const codeOf = (type) => (typeof type === 'string' && type.startsWith('urn:karidns:api:') ? type.slice('urn:karidns:api:'.length) : 'unknown');
 
-// opts: { fetch, base, now, onUnauthenticated(): Promise<'same'|'other'|'cancel'>, onActivity(ms), timeoutMs }
+// opts: { fetch, base, now, onUnauthenticated(): Promise<'same'|'other'|'cancel'>, onActivity(ms), timeoutMs, principal(): the id of the person the GUI shows as
+// signed in (or null), onOtherPrincipal(me): a stale CSRF token turned out to belong to a session of another person (the answer of GET /auth/me) }
 export function createApi(opts) {
-  const { fetch: doFetch, base = '/api/v1', now = Date.now, onUnauthenticated, onActivity, timeoutMs = 60000 } = opts;
+  const { fetch: doFetch, base = '/api/v1', now = Date.now, onUnauthenticated, onActivity, timeoutMs = 60000, principal, onOtherPrincipal } = opts;
   let csrf = null;
 
   async function once(method, path, { body, query }) {
@@ -83,11 +84,18 @@ export function createApi(opts) {
       return await once(method, path, { body, query });
     } catch (e) {
       if (!(e instanceof ApiProblem) || quiet) throw e;
-      // a stale CSRF token (the session was replaced in another tab): ask for the current one and repeat the request once; nothing was done by the refused one
+      // a stale CSRF token (the session was replaced in another tab): ask for the current one and repeat the request once; nothing was done by the refused one.
+      // Only for the same person: when another one signed in meanwhile (in another tab), the write of the first is not made as the second (gemini audit F-40,
+      // as after a 401): the GUI is told (it shows the other person, the unsaved work is dropped) and the request fails with the csrf problem.
       if (e.status === 403 && e.code === 'csrf' && UNSAFE.has(method)) {
         const me = await once('GET', '/auth/me', {});
-        csrf = me?.session?.csrf ?? csrf;
-        return once(method, path, { body, query });
+        const id = me?.principal?.id;
+        if (id !== undefined && id !== null && id === principal?.()) {
+          csrf = me?.session?.csrf ?? csrf;
+          return once(method, path, { body, query });
+        }
+        e.otherPrincipal = true;
+        onOtherPrincipal?.(me);
       }
       if (e.status === 401 && e.code === 'unauthenticated' && onUnauthenticated) {
         const outcome = await onUnauthenticated();

@@ -5,7 +5,7 @@ import { ApiError, badRequest, forbidden, notFound } from '../errors.js';
 import { query, LIMIT, CURSOR, decodeCursor, encodeCursor } from '../validate.js';
 import * as S from '../store.js';
 import { reply } from '../http.js';
-import { isGlobal, zoneGrant, rrVisible, auditVisible } from '../perm.js';
+import { isGlobal, zoneGrant, rrVisible, auditVisible, domainZones } from '../perm.js';
 import { canonicalOwner, inZone, absolute } from '../names.js';
 import { asciiNames, unicodeNames } from '../idn.js';
 import { exportArgv, renderArgv } from '../tools.js';
@@ -17,10 +17,15 @@ import { grantView } from './auth.js';
 
 // A global master sees every dataset; anyone else the datasets it has a grant in (audit, 0.6.2: the names and the PostgreSQL schemas of the
 // other datasets were listed to everyone)
+// the datasets the principal has a grant in (a global master: all); /datasets and /version show these (gemini audit F-70: /version showed all)
+const shownDatasets = (ctx) => {
+  const gs = ctx.auth.grants;
+  return isGlobal(gs) ? ctx.app.datasets : ctx.app.datasets.filter((d) => gs.some((g) => g.data_schema === d.schema));
+};
+
 export function datasets(ctx) {
   const { app } = ctx;
-  const gs = ctx.auth.grants;
-  const shown = isGlobal(gs) ? app.datasets : app.datasets.filter((d) => gs.some((g) => g.data_schema === d.schema));
+  const shown = shownDatasets(ctx);
   return {
     datasets: shown.map((d) => ({ name: d.name, driver: app.backend.dialect === 'pg' ? 'postgresql' : 'sqlite3', schema: d.schema || undefined, views: d.views })),
   };
@@ -193,19 +198,25 @@ export async function auditList(ctx) {
     since: { type: 'string', min: 1, max: 40 }, until: { type: 'string', min: 1, max: 40 },
   });
   const limit = q.limit ?? 100;
+  // Only a global master and the domain masters of a zone see audit rows (auditVisible).  Anybody else gets an empty page at once, and a domain master's rows
+  // are those of its zones in the SQL too: a scan of hidden rows would end in a cursor that names one, or tell by its cursor that a zone has many rows
+  // (gemini audit F-39; SQLite3 has no row level security, and PostgreSQL's already filters so).
+  const global = isGlobal(ctx.auth.grants);
+  const zones = global ? undefined : [...new Set(domainZones(ctx.auth.grants).map((z) => z.zone))];
   let zone;
   if (q.zone !== undefined) {
     try { zone = canonicalOwner(q.zone); } catch (e) { throw badRequest(e.message, '?zone'); }
   }
   const f = {
-    zone, principalId: q.principal, changeSet: q.change_set, table: q.table,
+    zone, zones, principalId: q.principal, changeSet: q.change_set, table: q.table,
     since: q.since === undefined ? undefined : when(q.since, 'since'), until: q.until === undefined ? undefined : when(q.until, 'until'),
   };
   const cursorOf = (r) => encodeCursor({ a: r.at, r: r.rank, i: r.id });
   let cur = q.cursor === undefined ? undefined : decodeCursor(q.cursor, AUDIT_CURSOR);
   if (cur) cur = { at: cur.a, rank: cur.r, id: cur.i };
+  if (zones?.length === 0) return { audit: [], next_cursor: null };
   // a principal that is not a global master may see few of the rows: they are looked at in chunks (100 rows at least) until a page is full or the log ends
-  const scan = isGlobal(ctx.auth.grants) ? limit : Math.max(limit, 100);
+  const scan = global ? limit : Math.max(limit, 100);
   const items = [];
   let exhausted = false;
   for (let pass = 0; pass < 20 && items.length < limit; pass++) {
@@ -289,7 +300,7 @@ export function version(ctx) {
   const { app } = ctx;
   const s = app.settings;
   return {
-    version: VERSION, tools: app.versions, datasets: app.datasets.map((d) => d.name), types: app.types ? [...app.types].sort() : null,
+    version: VERSION, tools: app.versions, datasets: shownDatasets(ctx).map((d) => d.name), types: app.types ? [...app.types].sort() : null,
     ui: { reload_after_change: s['reload-after-change'], reload_available: reloadAvailable(s), reload_all: s.database === 'pg', require_totp: s['require-totp'],
       ldns: s['ldns-link'] ? { url: LDNS_URL, resolver: s['ldns-resolver'] } : null, max_rrsets: MAX_RRSETS, max_records: MAX_RECORDS, zone_text_limit: ZONE_TEXT_LIMIT },
   };

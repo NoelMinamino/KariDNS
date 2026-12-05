@@ -20,8 +20,9 @@ function setup(handler, { reauth } = {}) {
     return handler(c);
   };
   const activity = [];
-  const api = createApi({ fetch, now: () => 1000, onActivity: (ms) => activity.push(ms), onUnauthenticated: reauth });
-  return { api, calls, activity };
+  const others = [];
+  const api = createApi({ fetch, now: () => 1000, onActivity: (ms) => activity.push(ms), onUnauthenticated: reauth, principal: () => 7, onOtherPrincipal: (me) => others.push(me) });
+  return { api, calls, activity, others };
 }
 
 test('retryAfter: seconds, an HTTP date, nothing', () => {
@@ -113,6 +114,21 @@ test('403 csrf on a write: the token is fetched again from /auth/me and the requ
   const bad = setup(() => problem(403, 'csrf'));
   await assert.rejects(bad.api.get('/x'), (e) => e.code === 'csrf');
   assert.equal(bad.calls.length, 1);
+});
+
+test('403 csrf on a write, and /auth/me names another person (signed in in another tab): the write is not repeated as that person; the GUI is told', async () => {
+  const { api, calls, others } = setup((c) => {
+    if (c.url === '/api/v1/auth/me') return reply(200, ME({ principal: { id: 99, kind: 'user', name: 'bob' }, session: { csrf: 'csrf-bob', totp_ok: true, expires_at: '2026-11-09T12:00:00Z', idle_timeout: 60 } }));
+    return c.headers['X-KariDNS-CSRF'] === 'csrf-bob' ? reply(200, { done: true }) : problem(403, 'csrf');
+  });
+  api.setCsrf('csrf-alice');
+  await assert.rejects(api.del('/datasets/main/zones/example.test'), (e) => e.code === 'csrf' && e.otherPrincipal === true);
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['DELETE /api/v1/datasets/main/zones/example.test', 'GET /api/v1/auth/me']);
+  assert.equal(others.length, 1);
+  assert.equal(others[0].principal.id, 99);
+  // without a person known to the GUI nothing is repeated either
+  const anon = createApi({ fetch: async (url) => (url === '/api/v1/auth/me' ? reply(200, ME()) : problem(403, 'csrf')), now: () => 0 });
+  await assert.rejects(anon.post('/x', {}), (e) => e.code === 'csrf');
 });
 
 test('401 unauthenticated: the sign-in is asked for; the same person: a read is repeated, a write is not (the error says the session was renewed); another person or cancel: the error', async () => {
@@ -414,5 +430,18 @@ test('replaced: the new CSRF token of a confirmed TOTP is used from then on; loa
   assert.equal(s.calls.at(-1).csrf, 'csrf-2');
   assert.equal((await s.session.loadVersion()).version, '0.6.0');
   assert.equal(s.session.state.version.ui.require_totp, 'global');
+  s.session.close();
+});
+
+test('the session shows the other person a write found: as after a sign-in as someone else', async () => {
+  const clock = makeClock();
+  const s = sess({ clock, handler: (c) => (c.url.endsWith('/auth/me') ? reply(200, meAt(clock)) : reply(200, {})) });
+  await s.session.restore();
+  s.events.length = 0;
+  s.session.otherPrincipal(ME({ principal: { id: 99, kind: 'user', name: 'bob' }, session: { csrf: 'csrf-bob', totp_ok: true, expires_at: '2026-11-09T12:00:00Z', idle_timeout: 60 } }));
+  assert.equal(s.session.state.me.principal.id, 99);
+  assert.deepEqual(s.events.filter((e) => e[0] === 'reauthenticated'), [['reauthenticated', 'other']]);
+  s.session.otherPrincipal(null);                             // (an answer that names nobody changes nothing)
+  assert.equal(s.session.state.me.principal.id, 99);
   s.session.close();
 });

@@ -133,10 +133,16 @@ export const replaceTotp = (tx, id, before, after) => tx.run(`UPDATE ${tx.A}cred
 export const recordLoginFailure = (tx, id, failed, lockedUntilMs) => tx.run(`UPDATE ${tx.A}credentials SET failed_logins = $2, locked_until = $3 WHERE principal_id = $1`,
   [id, failed, lockedUntilMs === null ? null : tx.ts(lockedUntilMs)]);
 
-// a login that worked: the counters are reset (and the TOTP secret is written again when the step it used was remembered in it)
-export async function recordLoginSuccess(tx, id, wrappedTotp) {
-  if (wrappedTotp !== undefined) await tx.run(`UPDATE ${tx.A}credentials SET failed_logins = 0, locked_until = NULL, totp_secret = $2 WHERE principal_id = $1`, [id, wrappedTotp]);
-  else await tx.run(`UPDATE ${tx.A}credentials SET failed_logins = 0, locked_until = NULL WHERE principal_id = $1 AND (failed_logins <> 0 OR locked_until IS NOT NULL)`, [id]);
+// a login that worked: the counters are reset (and the TOTP secret is written again when the step it used was remembered in it).  The new secret replaces
+// `oldTotp`, the value the code was checked against, or nothing (compare-and-swap: of two requests that used the same code only one may succeed, RFC 6238
+// section 5.2; gemini audit F-37).  -> false when the stored secret is no longer `oldTotp`.
+export async function recordLoginSuccess(tx, id, wrappedTotp, oldTotp) {
+  if (wrappedTotp !== undefined) {
+    const r = await tx.run(`UPDATE ${tx.A}credentials SET failed_logins = 0, locked_until = NULL, totp_secret = $2 WHERE principal_id = $1 AND totp_secret = $3`, [id, wrappedTotp, oldTotp]);
+    return r.changes === 1;
+  }
+  await tx.run(`UPDATE ${tx.A}credentials SET failed_logins = 0, locked_until = NULL WHERE principal_id = $1 AND (failed_logins <> 0 OR locked_until IS NOT NULL)`, [id]);
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- sessions, tokens
@@ -442,7 +448,7 @@ const ACOLS = 'id, at, db_role, principal_id, principal_name, change_set, data_s
 
 // The audit rows, newest first.  PostgreSQL: the one table karidns_auth.audit_log (row level security shows each principal its own).  SQLite3: the log of the
 // zone file (source 'zone') and the log of the auth file (source 'auth'), merged; the order is (at, source, id) and the cursor { at, rank, id } continues it.
-// f: { zone, principalId, changeSet, table, since, until } (ms for since / until); after: the cursor or undefined.
+// f: { zone, zones (the rows of these zones only), principalId, changeSet, table, since, until } (ms for since / until); after: the cursor or undefined.
 export async function listAudit(tx, f, after, limit) {
   const sources = tx.dialect === 'pg' ? [['pg', `${tx.A}audit_log`, 0]] : [['zone', 'karidns_audit_log', 0], ['auth', `${tx.A}karidns_auth_audit`, 1]];
   let out = [];
@@ -450,6 +456,7 @@ export async function listAudit(tx, f, after, limit) {
     const q = new Q();
     const w = ['1 = 1'];
     if (f.zone) w.push(`zone_name = ${q.add(f.zone)}`);
+    if (f.zones) w.push(q.list(tx, 'zone_name', f.zones));
     if (f.principalId !== undefined) w.push(`principal_id = ${q.add(f.principalId)}`);
     if (f.changeSet) w.push(`change_set = ${q.add(f.changeSet)}`);
     if (f.table) w.push(`table_name = ${q.add(f.table)}`);

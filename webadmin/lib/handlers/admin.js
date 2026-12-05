@@ -404,6 +404,18 @@ export async function grantsList(ctx) {
   return { grants: items.map((g) => gview(app, g)), next_cursor: p.next_cursor };
 }
 
+const ESCALATION = 'you may only grant on a zone you are domain master of, with a policy no wider than your own (a global master may grant anything)';
+
+// may a principal that is not a global master make a grant of this role on (ds, zone) at all?  (A domain master of the zone; the policy is checked afterwards.)
+const mayGrantOn = (grants, role, ds, zone) => (role === 'domain_master' || role === 'subdomain_master') && ds !== null && zone !== null
+  && zoneGrant(grants, ds.schema, zone) === 'domain_master';
+
+// POST /grants before the names of its body are converted (routes.js preIdn): a principal that is domain master of no zone grants nothing (gemini audit F-10, F-38)
+export function grantCreateAllowed(ctx) {
+  const gs = ctx.auth.grants;
+  if (!isGlobal(gs) && !gs.some((g) => g.role === 'domain_master')) throw forbidden(ESCALATION, 'escalation');
+}
+
 export async function grantCreate(ctx) {
   const { app, auth } = ctx;
   const body = shape(ctx.body, {
@@ -431,19 +443,19 @@ export async function grantCreate(ctx) {
       if (!inZone(suffix, zone)) throw badRequest('the suffix is not the zone or a name below it', '/suffix');
     }
   }
+  // The authority first (gemini audit F-38): a principal that is not domain master of this zone learns nothing about the ids it names.  Then one 404 for a
+  // principal or a policy that is not there and for one the caller does not see (GET /principals/:id, /rr-policies/:id), and last the width of the policy.
+  if (!isGlobal(auth.grants) && !mayGrantOn(auth.grants, body.role, ds, zone)) throw forbidden(ESCALATION, 'escalation');
   const id = await ctx.db(async (tx) => {
-    const target = await S.getPrincipal(tx, body.principal);
-    if (!target) throw notFound('no such principal');
-    const pol = await S.getPolicy(tx, body.policy);
-    if (!pol) throw notFound('no such policy');
-    if (!maySetGrant(auth.grants, { role: body.role, schema: ds ? ds.schema : null, zone, policy: pol })) {
-      throw forbidden('you may only grant on a zone you are domain master of, with a policy no wider than your own (a global master may grant anything)', 'escalation');
-    }
     // A domain master grants only to the principals it sees FOR THIS ZONE: itself, its groups and their members, and the holders of a grant on this zone (not
-    // those of its other zones: a master of several zones keeps them apart; decided 2026-11-10).  maySetGrant above made sure it is domain master of this zone.
+    // those of its other zones: a master of several zones keeps them apart; decided 2026-11-10).  mayGrantOn above made sure it is domain master of this zone.
     const reached = await reach(ctx, tx);
     if (!reached.global) reached.scope = { ...reached.scope, zones: [{ schema: ds.schema, zone }] };
-    if (!(await canSeePrincipal(tx, reached, body.principal))) throw notFound('no such principal');
+    if (!(await S.getPrincipal(tx, body.principal)) || !(await canSeePrincipal(tx, reached, body.principal))) throw notFound('no such principal');
+    const visible = await visiblePolicies(ctx, tx);
+    const pol = visible && !visible.includes(body.policy) ? undefined : await S.getPolicy(tx, body.policy);
+    if (!pol) throw notFound('no such policy');
+    if (!maySetGrant(auth.grants, { role: body.role, schema: ds ? ds.schema : null, zone, policy: pol })) throw forbidden(ESCALATION, 'escalation');
     return S.createGrant(tx, { principalId: body.principal, role: body.role, schema: ds ? ds.schema : null, zone, suffix, policyId: body.policy, grantedBy: auth.principal.id });
   }, { write: true });
   return reply(201, { grant: gview(app, await ctx.db((tx) => S.getGrant(tx, id))) });

@@ -68,9 +68,11 @@ export async function rrsetsPatch(ctx) {
 
 // A zone text goes to the zone-file parser of the server.  $INCLUDE is refused there (standard input has no directory).  $GENERATE is refused here: a line of 30
 // octets makes up to 100,000 records, so a text of a few megabytes could make more records than any host has memory for before a limit of the zone is checked.
+// It is refused wherever it stands (the parser also takes it after "(" or in quotes: gemini audit F-09); karidns-zone apply --max-records refuses it too and
+// bounds the records of the text (max-input-records), so a text of plain records cannot cost more than that either.
 const NO_NUL = (text, pointer) => {
   if (text.includes('\0')) throw badRequest('the zone text has a NUL character', pointer);
-  if (/(^|[\r\n])[ \t]*\$GENERATE\b/i.test(text)) throw badRequest('$GENERATE is not accepted: write the records out', pointer);
+  if (/\$GENERATE\b/i.test(text)) throw badRequest('$GENERATE is not accepted: write the records out', pointer);
   return text;
 };
 
@@ -146,14 +148,23 @@ export async function zonePatch(ctx) {
   for (const [i, v] of (body.views ?? []).entries()) {
     if (!ds.views.includes(v)) throw badRequest(`${JSON.stringify(v)} is not a view of this dataset (${ds.views.join(', ') || 'none are configured'})`, `/views/${i}`);
   }
-  const facts = await loadFacts(ctx, ds, zone);
   const changeSet = noChangeSet(ctx);
-  await ctx.db(async (tx) => {
-    if (catalog !== undefined && !(await S.producerZone(tx, ds.schema, catalog))) throw conflict('the catalog must be a PRODUCER zone of this dataset', 'not-a-catalog');
-    if (body.catalog !== undefined) await S.setCatalog(tx, ds.schema, facts.id, body.catalog === null ? null : catalog);
-    if (body.views !== undefined) await S.setViews(tx, ds.schema, facts.id, [...new Set(body.views)]);
-  }, { write: true, changeSet });
-  const now = await ctx.db(async (tx) => ({ f: await S.zoneFacts(tx, ds.schema, zone), views: await S.zoneViews(tx, ds.schema, facts.id) }));
+  // (the zone is locked as a change set and a deletion lock it, and its facts are read and written in one transaction: a zone deleted meanwhile is a 404, not a
+  // 500; gemini audit F-70)
+  const release = await ctx.app.locks.acquire(`${ds.name}/${zone}`);
+  let now;
+  try {
+    now = await ctx.db(async (tx) => {
+      const facts = await S.zoneFacts(tx, ds.schema, zone);
+      if (!facts) throw notFound('no such zone');
+      if (catalog !== undefined && !(await S.producerZone(tx, ds.schema, catalog))) throw conflict('the catalog must be a PRODUCER zone of this dataset', 'not-a-catalog');
+      if (body.catalog !== undefined) await S.setCatalog(tx, ds.schema, facts.id, body.catalog === null ? null : catalog);
+      if (body.views !== undefined) await S.setViews(tx, ds.schema, facts.id, [...new Set(body.views)]);
+      return { f: await S.zoneFacts(tx, ds.schema, zone), views: await S.zoneViews(tx, ds.schema, facts.id) };
+    }, { write: true, changeSet });
+  } finally {
+    release();
+  }
   return { zone: absolute(zone), catalog: now.f.catalog, views: now.views, change_set: changeSet };
 }
 
@@ -165,12 +176,14 @@ export async function zoneDelete(ctx) {
   const zone = zoneParam(ctx);
   const body = shape(ctx.body, { confirm: { type: 'string', required: true, min: 1, max: 255 }, reload: { type: 'bool' } });
   if (body.confirm.toLowerCase().replace(/\.$/, '') !== zone) throw badRequest('confirm must be the name of the zone, as in the path', '/confirm');
-  const facts = await loadFacts(ctx, ds, zone);
   const want = wantReload(app, body.reload);
   const changeSet = noChangeSet(ctx);
   const release = await app.locks.acquire(`${ds.name}/${zone}`);
   let views = [];
+  let facts;
   try {
+    // (the facts are read with the zone locked: a second deletion that waited for the lock finds no zone, 404, instead of reporting a deletion; gemini audit F-70)
+    facts = await loadFacts(ctx, ds, zone);
     if (want && app.backend.dialect === 'sqlite') views = await ctx.db((tx) => S.zoneViews(tx, ds.schema, facts.id));
     await ctx.db(async (tx) => {
       await S.deleteZone(tx, ds.schema, facts.id, zone);

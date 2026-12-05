@@ -201,6 +201,8 @@ export async function dispatch(app, router, req, res) {
       return;
     }
     const url = new URL(req.url, 'http://localhost');
+    // (the path as URL normalized it: dot segments may have taken it out of /api/v1/, gemini audit F-42)
+    if (!url.pathname.startsWith(`${PREFIX}/`)) throw new ApiError(404, 'not-found', 'no such resource');
     ctx.query = url.searchParams;
     const m = router.match(req.method, url.pathname.slice(PREFIX.length));
     if (!m) throw new ApiError(404, 'not-found', 'no such resource');
@@ -221,7 +223,8 @@ export async function dispatch(app, router, req, res) {
       }
     }
     // 0.7: the names of the route given in Unicode become A-labels first (idn.js); a write says what in them breaks a rule
-    if (m.route.idn) await idnPrepass(ctx, m.route.idn);
+    // (the route's coarse authorization, preIdn, runs inside it, before the names of the body are converted: gemini audit F-10)
+    if (m.route.idn) await idnPrepass(ctx, m.route.idn, m.route.preIdn);
     const result = await m.route.handler(ctx);
     const out = result instanceof Reply ? result : new Reply(200, result);
     if (m.route.idn?.warnings && ctx.idnWarnings?.length && out.body && typeof out.body === 'object' && !Array.isArray(out.body)) out.body = { ...out.body, warnings: ctx.idnWarnings };

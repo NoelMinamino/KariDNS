@@ -26,15 +26,18 @@ function sourceArgs({ text, deleteOthers, create, zoneType }) {
   return a;
 }
 
+// the bound of one run on its input (max-input-records, gemini audit F-09): karidns-zone refuses a zone text or a change file of more records before it parses it
+const capArgs = (settings) => ['--max-records', String(settings['max-input-records'])];
+
 // The check run: the whole change as a dry run in a trusted session (the check role), at no principal; it prints the generation and the diff and writes nothing.
 // spec: { zone, text, deleteOthers, create, zoneType }
-export const checkArgv = (settings, dataset, spec) => ['apply', '--dry-run', '--json', ...dbArgs(settings, dataset, 'check'), ...sourceArgs(spec), canonicalZone(spec.zone)];
+export const checkArgv = (settings, dataset, spec) => ['apply', '--dry-run', '--json', ...dbArgs(settings, dataset, 'check'), ...capArgs(settings), ...sourceArgs(spec), canonicalZone(spec.zone)];
 
 // The commit run: as the API's role (row level security checks every row again), for the principal and the change set, against the generation the check run saw
 // (not for a new zone).  spec adds: generation, principal ({ id, name }), changeSet, kind (the version row), rollbackOf, comment, reload (PostgreSQL: the reload
 // request is committed with the data)
 export function commitArgv(settings, dataset, spec) {
-  const a = ['apply', '--json', ...dbArgs(settings, dataset, 'api'), ...sourceArgs(spec)];
+  const a = ['apply', '--json', ...dbArgs(settings, dataset, 'api'), ...capArgs(settings), ...sourceArgs(spec)];
   if (spec.create) a.push('--readback', 'zone');
   else a.push('--expect-generation', String(spec.generation), '--readback', 'changed', '--version-kind', spec.kind ?? 'edit');
   if (spec.rollbackOf) a.push('--rollback-of', String(spec.rollbackOf));

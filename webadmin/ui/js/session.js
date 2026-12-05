@@ -180,6 +180,15 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
     await loadMe();
   }
 
+  // a write found the session of another person (api.js: a stale CSRF token, and GET /auth/me names someone else, signed in in another tab): this tab shows that
+  // person now, as after a sign-in as another person (the unsaved work goes: 'reauthenticated' 'other')
+  function otherPrincipal(me) {
+    if (!me?.principal) return;
+    applyMe(me);
+    st.previous = null;
+    emit('reauthenticated', 'other');
+  }
+
   // a 401 came: ask the app to sign in again; one dialog at a time
   function reauth() {
     if (!reauthHandler || st.leaving) return Promise.resolve('cancel');
@@ -224,6 +233,7 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
     loadVersion,
     touch,
     reauth,
+    otherPrincipal,
     setReauthHandler(fn) { reauthHandler = fn; },
     // true when somebody has unsaved work (F-13: the change set drafts of M3 register a guard), for the warning before the page is left
     dirty: () => [...guards].some((g) => g()),

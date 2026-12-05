@@ -95,12 +95,17 @@ export async function login(ctx) {
     wrapped = wrapSecret(app.key, p.id, JSON.stringify({ s: sec.s, u: step }));
   }
   const enrolRequired = needsTotp(s, grants) && !creds.totp_enabled;
-  app.lockouts.succeed(p.id, ctx.ip);
   const sess = await app.backend.tx({ principal: p.id, name: p.name, write: true }, async (tx) => {
-    await S.recordLoginSuccess(tx, p.id, wrapped);
+    // (a code that a concurrent login used first is refused like a used one: the step is advanced by compare-and-swap)
+    if (!(await S.recordLoginSuccess(tx, p.id, wrapped, creds.totp_secret))) return null;
     await S.deleteExpiredSessions(tx, now, p.id);
     return newSession(app, tx, p.id, { totpOk: !enrolRequired, client: clientText(ctx) });
   });
+  if (!sess) {
+    loginFailed(app, p, ctx.ip);
+    throw invalid();
+  }
+  app.lockouts.succeed(p.id, ctx.ip);
   app.log.info(`auth: ${clean(p.name)} logged in from ${ctx.ip}`);
   return reply(200, {
     principal: principalView(p), csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString(),
@@ -159,18 +164,23 @@ export async function idleTimeout(ctx) {
 }
 
 // A password check for the actions that ask for it again (disable TOTP, change the password).  It is a way to guess the password for whoever holds the session, so it
-// has the limits of a login: the bucket of logins (5 a minute, a key of its own per principal) and the count of failures that locks the account from this network.
+// has the limits of a login: the bucket of logins (5 a minute, a key of its own per principal) and the count of failures that locks the account from this network,
+// and while that lock holds every check fails, as a login does (the same work against the dummy hash, the same answer; gemini audit F-36).
 async function reauth(ctx, password) {
   const { app, auth } = ctx;
   const wait = app.buckets.loginUser.take(`reauth:${auth.principal.id}`);
   if (wait) throw new ApiError(429, 'rate-limited', 'too many password checks', { headers: { 'Retry-After': String(wait) } });
   const creds = await ctx.db((tx) => S.getCredentials(tx, auth.principal.id));
-  if (!creds?.password_hash || !(await verifyPassword(creds.password_hash, password))) {
-    if (creds?.password_hash) loginFailed(app, auth.principal, ctx.ip);
+  const usable = creds?.password_hash && !app.lockouts.locked(auth.principal.id, ctx.ip);
+  if (!(await verifyPassword(usable ? creds.password_hash : await app.dummyHash(), password)) || !usable) {
+    if (usable) loginFailed(app, auth.principal, ctx.ip);
     throw forbidden('the password is wrong', 'wrong-password');
   }
   return creds;
 }
+
+// the code check of TOTP verify and disable while the account is locked from this network (F-36): it fails as a wrong code does, and is not counted
+const codeLocked = (ctx) => ctx.app.lockouts.locked(ctx.auth.principal.id, ctx.ip);
 
 export async function totp(ctx) {
   const { app, auth } = ctx;
@@ -217,18 +227,24 @@ export async function totp(ctx) {
     if (!body.code) throw new ApiError(400, 'bad-request', 'code is required', { errors: [{ code: 'bad-request', severity: 'error', text: 'this field is required', pointer: '/code' }] });
     const wait = app.buckets.loginUser.take(`reauth:${id}`);
     if (wait) throw new ApiError(429, 'rate-limited', 'too many code checks', { headers: { 'Retry-After': String(wait) } });
+    if (codeLocked(ctx)) throw forbidden('the code is wrong', 'wrong-code');
     const sec = JSON.parse(unwrapSecret(app.key, id, creds.totp_secret) ?? 'null');
     const step = sec && totpVerify(Buffer.from(sec.s, 'hex'), body.code, app.now() / 1000, { lastStep: sec.u });
     if (step === null || step === undefined) {
       loginFailed(app, auth.principal, ctx.ip);
       throw forbidden('the code is wrong', 'wrong-code');
     }
-    app.lockouts.succeed(id, ctx.ip);
     const sess = await ctx.db(async (tx) => {
-      await S.recordLoginSuccess(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: sec.s, u: step })));
+      // (the step advances by compare-and-swap, as for a login: F-37)
+      if (!(await S.recordLoginSuccess(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: sec.s, u: step })), creds.totp_secret))) return null;
       await S.deleteSession(tx, auth.idHash);
       return newSession(app, tx, id, { totpOk: true, client: clientText(ctx) });
     }, { write: true });
+    if (!sess) {
+      loginFailed(app, auth.principal, ctx.ip);
+      throw forbidden('the code is wrong', 'wrong-code');
+    }
+    app.lockouts.succeed(id, ctx.ip);
     return reply(200, { csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString(), totp: { enabled: true, enrollment_required: false } },
       { headers: { 'Set-Cookie': cookieHeader(sess.value, app.settings['session-max'], secure(app)) } });
   }
@@ -242,6 +258,7 @@ export async function totp(ctx) {
   } else {
     const wait = app.buckets.loginUser.take(`reauth:${id}`);
     if (wait) throw new ApiError(429, 'rate-limited', 'too many code checks', { headers: { 'Retry-After': String(wait) } });
+    if (codeLocked(ctx)) throw forbidden('the code is wrong', 'wrong-code');
   }
   const sec = JSON.parse(unwrapSecret(app.key, id, creds.totp_secret) ?? 'null');
   if (!sec || totpVerify(Buffer.from(sec.s, 'hex'), body.code, app.now() / 1000, { lastStep: sec.u }) === null) {

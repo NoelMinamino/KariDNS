@@ -216,6 +216,30 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **WebAdmin, the external audit of 0.7**:
+  - an import or a zone created from a text is bounded: the new setting `max-input-records` (default 20000; a dry run costs about 6 KB a record) goes to
+    `karidns-zone apply --max-records N`, which refuses a zone text or change file of more records, and `$GENERATE`, before it parses it (`zone.limits`, a 422);
+    the API refuses `$GENERATE` anywhere in a text, also after `(` or in quotes (a few hundred octets made a million records and gigabytes of memory);
+  - the Unicode names of a body (`POST .../zones`, `PATCH .../rrsets`, `POST /grants`, the templates) are converted only after the route's coarse authorization
+    (a global master, a grant on the zone, a domain master), at most 1024 a request, and their warnings are deduplicated in linear time: any signed-in user could
+    stall the service for many seconds with one request;
+  - while a network is locked out of an account, the password check of `POST /auth/password` and of switching TOTP off, and the code of `POST /auth/totp`
+    (`verify`, `disable`), fail even when right, as a login does;
+  - a TOTP code is accepted once also by concurrent logins or `verify` steps (RFC 6238 section 5.2): the step advances by compare-and-swap;
+  - `POST /grants` refuses a principal that is not domain master of the zone before it looks at the ids, and answers one 404 for a principal or a policy
+    that is missing or that the caller does not see (it told which ids exist);
+  - `GET /audit` on SQLite3: a principal that reads no audit row gets an empty page at once, and a domain master's query asks for its zones only, so
+    `next_cursor` never names a hidden row (it gave the time and id of one, and told whether a zone had more than 2000 rows);
+  - the GUI repeats a write after a stale CSRF token only for the same person: when another one signed in in another tab, the write is not made as that person,
+    the tab shows the other person and the unsaved work is dropped;
+  - SIGHUP keeps what is used once at the start (the database and its files, the programs, `workers`, the key file, the GUI files, the log, the datasets) and
+    names in a warning what the file changed (a new tool path took effect without the checks of the start);
+  - a path whose dot segments leave `/api/v1/` is a 404;
+  - smaller: a global master that also holds a subdomain grant with `max_rr` on a new zone can create it (it was a 500); `/version` lists the datasets of the
+    principal only, as `/datasets`; `PATCH` and `DELETE` of a zone read the zone under its lock (a concurrent deletion gave a 500, or a second success);
+    a template refuses `TYPE6` like `SOA`; an https provider's documents may not name `localhost` (unless the issuer is such a name); every sign-in that waited
+    for a failed refresh of a provider's key set gets the keys held, not only the first.
+
 - **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
   `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
   `-wal` and `-shm`) must still be writable for a WAL reader. `karicheck db` no longer reports a read-only file.

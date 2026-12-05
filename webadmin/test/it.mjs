@@ -146,7 +146,8 @@ eq('...and grants to those it sees only', [(await D.do('POST', '/grants', { body
 console.log('-- grants: no escalation');
 const g1 = await D.do('POST', '/grants', { body: { principal: victim, role: 'subdomain_master', zone: 'example.test', suffix: 'cust.example.test', policy: narrow } });
 eq('a domain master grants inside its zone with a narrower policy', g1.status, 201);
-eq('...not with a wider policy', type(await D.do('POST', '/grants', { body: { principal: victim, role: 'subdomain_master', zone: 'example.test', suffix: 'x.example.test', policy: wide } })), 'escalation');
+// (a policy it does not see is "no such policy", as GET /rr-policies/:id says: 0.7)
+eq('...not with a wider policy it does not see', type(await D.do('POST', '/grants', { body: { principal: victim, role: 'subdomain_master', zone: 'example.test', suffix: 'x.example.test', policy: wide } })), 'not-found');
 eq('...not on another zone', type(await D.do('POST', '/grants', { body: { principal: victim, role: 'domain_master', zone: 'other.test', policy: narrow } })), 'escalation');
 eq('...not a global master', type(await D.do('POST', '/grants', { body: { principal: victim, role: 'global_master', policy: narrow } })), 'escalation');
 eq('a subdomain master grants nothing', type(await U.do('POST', '/grants', { body: { principal: victim, role: 'subdomain_master', zone: 'example.test', suffix: 'sub.example.test', policy: narrow } })), 'escalation');

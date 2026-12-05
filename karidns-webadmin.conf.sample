@@ -68,6 +68,9 @@ check-conninfo-file = /usr/local/etc/karidns/check.conninfo
 # Days the audit log is kept (7 to 36500); the service deletes older rows every hour.  0 (the default) keeps it for ever.  PostgreSQL: needs the 0.6.1
 # karidns_ext.pgsql.sql applied again and karidns_api_role.pgsql.sql run again (the function karidns_auth.prune_audit).
 # audit-retention = 0
+# The records a zone text or a change set of one request may hold (1 to 10000000; karidns-zone apply --max-records refuses more before it parses them;
+# a dry run costs some kilobytes of memory a record).
+# max-input-records = 20000
 
 # --- the web interface -------------------------------------------------------------------------------------------------------------------
 # The files of the web interface are read once at the start and served under / and /ui/ (no login is needed for them).  `no` serves only /api/v1/.

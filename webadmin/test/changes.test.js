@@ -355,18 +355,18 @@ test('the zone lock: one holder per key, in order; a long queue is refused', asy
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the arguments of the tools
 test('the arguments of karidns-zone: the check run as the check role, the commit run as the API role', () => {
-  const pg = { database: 'pg', 'api-conninfo-file': '/etc/api.ci', 'check-conninfo-file': '/etc/check.ci', 'sqlite-file': undefined, 'karictl-config': '/etc/ctl.conf' };
-  const lite = { database: 'sqlite3', 'sqlite-file': '/var/db/z.sqlite3' };
+  const pg = { database: 'pg', 'api-conninfo-file': '/etc/api.ci', 'check-conninfo-file': '/etc/check.ci', 'sqlite-file': undefined, 'karictl-config': '/etc/ctl.conf', 'max-input-records': 5000 };
+  const lite = { database: 'sqlite3', 'sqlite-file': '/var/db/z.sqlite3', 'max-input-records': 100000 };
   const ds = { name: 'main', schema: 'public' };
   assert.deepEqual(dbArgs(pg, ds), ['--no-config', '--conninfo-file', '/etc/check.ci', '--schema', 'public']);
   assert.deepEqual(dbArgs(pg, ds, 'api'), ['--no-config', '--conninfo-file', '/etc/api.ci', '--schema', 'public']);
   assert.deepEqual(dbArgs(lite, ds, 'api'), ['--no-config', '--sqlite3', '/var/db/z.sqlite3']);
-  assert.deepEqual(checkArgv(pg, ds, { zone: 'Example.TEST', text: false }), ['apply', '--dry-run', '--json', '--no-config', '--conninfo-file', '/etc/check.ci', '--schema', 'public', '--changes', '-', 'example.test']);
-  assert.deepEqual(checkArgv(lite, ds, { zone: 'example.test', text: true, deleteOthers: true }).slice(3), ['--no-config', '--sqlite3', '/var/db/z.sqlite3', '--zone-file', '-', '--delete-others', 'example.test']);
+  assert.deepEqual(checkArgv(pg, ds, { zone: 'Example.TEST', text: false }), ['apply', '--dry-run', '--json', '--no-config', '--conninfo-file', '/etc/check.ci', '--schema', 'public', '--max-records', '5000', '--changes', '-', 'example.test']);
+  assert.deepEqual(checkArgv(lite, ds, { zone: 'example.test', text: true, deleteOthers: true }).slice(3), ['--no-config', '--sqlite3', '/var/db/z.sqlite3', '--max-records', '100000', '--zone-file', '-', '--delete-others', 'example.test']);
   assert.deepEqual(checkArgv(lite, ds, { zone: 'new.test', text: false, create: true, zoneType: 'MASTER' }).slice(-5), ['-', '--create', '--type', 'MASTER', 'new.test']);
   assert.ok(!checkArgv(lite, ds, { zone: 'new.test', text: true, deleteOthers: true, create: true, zoneType: 'NATIVE' }).includes('--delete-others'));
   const spec = { zone: 'example.test', text: false, generation: 7, principal: { id: 12, name: 'dom' }, changeSet: 'cs-1', kind: 'edit', comment: 'move www', reload: true };
-  assert.deepEqual(commitArgv(pg, ds, spec), ['apply', '--json', '--no-config', '--conninfo-file', '/etc/api.ci', '--schema', 'public', '--changes', '-', '--expect-generation', '7', '--readback', 'changed',
+  assert.deepEqual(commitArgv(pg, ds, spec), ['apply', '--json', '--no-config', '--conninfo-file', '/etc/api.ci', '--schema', 'public', '--max-records', '5000', '--changes', '-', '--expect-generation', '7', '--readback', 'changed',
     '--version-kind', 'edit', '--principal', '12', '--principal-name', 'dom', '--change-set', 'cs-1', '--comment', 'move www', '--reload', 'example.test']);
   assert.ok(!commitArgv(lite, ds, spec).includes('--reload'), 'SQLite3 has no reload requests');
   assert.ok(!commitArgv(pg, ds, { ...spec, reload: false, comment: '' }).includes('--comment'));

@@ -78,7 +78,10 @@ export function createApp(env) {
   const theme = createTheme({ storage: env.storage, apply: setTheme });
   const t = i18n.t;
   let session = null;
-  const api = createApi({ fetch: env.fetch, now, onActivity: (ms) => session.touch(ms), onUnauthenticated: () => session.reauth() });
+  const api = createApi({
+    fetch: env.fetch, now, onActivity: (ms) => session.touch(ms), onUnauthenticated: () => session.reauth(),
+    principal: () => session.state.me?.principal.id ?? null, onOtherPrincipal: (me) => session.otherPrincipal(me),
+  });
   session = createSession({ api, timers, now, BroadcastChannel: env.BroadcastChannel ?? null });
 
   let route = null;                               // the current route, once the router has started
