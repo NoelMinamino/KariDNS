@@ -330,7 +330,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#PR; `udp-receive backend`): a kevent() error
+- **A worker, the control thread or a router whose `kevent(2)` wait fails no longer stops without a word** (#407; `udp-receive backend`): a kevent() error
   other than EINTR ended the worker's loop silently, and its UDP sockets (and TCP listener) stayed open in their `SO_REUSEPORT_LB` groups, so the
   kernel went on giving them that worker's share of the clients, unanswered until a restart. Now the worker logs the error (with errno, at most once
   a second) and makes a new kqueue that watches its UDP sockets, IPC queues, TCP listeners, open TCP connections and wake-ups again, after a short
@@ -684,7 +684,7 @@ server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM
 - CI: sharded FreeBSD suite with merged coverage (#186), FreeBSD built once per release (#208).
 - CI: `make fuzz_dag_all` builds `fuzz_dnsqps_tcp` (#396 added the harness to `tests/fuzz/targets.sh` only, so shard 2/4 of the nightly
   fuzzing failed with "not built"), and `fuzz_targets_check` (the fuzz and sanitizer smoke tests, the nightly run) now also fails when a listed
-  harness is missing from its aggregate make target (`fuzz_karidns` or `fuzz_dag_all`) (#PR).
+  harness is missing from its aggregate make target (`fuzz_karidns` or `fuzz_dag_all`) (#407).
 - CI: the release workflow is split into a reusable build (`release-build.yml`), the tag release (`release.yml`, the publish job only on a `v*` tag push) and a manual test build
   that publishes nothing (`release-test.yml`, `workflow_dispatch`); the GitHub actions are upgraded to their Node 24 versions (checkout, cache, upload-/download-artifact,
   setup-node, the Pages actions, softprops/action-gh-release); `docs/RELEASING.md` and `docs/distribution.md` describe it (#378).
