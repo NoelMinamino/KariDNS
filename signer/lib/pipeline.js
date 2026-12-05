@@ -170,6 +170,14 @@ export async function insertKeysWithRetry(ctx, domainId, keys, delays = KEY_RETR
     try {
       // the INSERT writes change log rows (a trigger on cryptokeys); they are ours, not a reason to sign the zone again
       const w = await ctx.db.insertKeys(domainId, keys, requestId, done);
+      if (w.already) {
+        // nothing was inserted: the request was answered or names stored keys already.  That is the commit of an earlier try whose reply was lost
+        // only when those rows hold exactly these keys; anything else (the keys deleted by hand, the request answered by somebody else) is no success.
+        const rows = await ctx.db.getKeys(domainId);
+        const mine = rows.filter((r) => keys.some((k) => k.content === r.content));
+        if (mine.length === keys.length && (w.ids.length === 0 || mine.every((r) => w.ids.includes(Number(r.id))))) return { error: null, ids: mine.map((r) => Number(r.id)) };
+        return { error: new Error('the request is not pending any more, or names stored keys that are not these: the keys were not stored') };
+      }
       ctx.ownWrites?.add(w);
       return { error: null, ids: w.ids };
     } catch (e) {

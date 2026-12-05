@@ -79,6 +79,21 @@ await check('insertKeys with an answer: the add request is done in the statement
   await db.finishRequest(req, 'done', 'again');
   assert.equal((await q('SELECT message FROM karidns_key_requests WHERE id = \$1', [req]))[0].message, 'key 9 (algorithm 13, flags 256) added', 'a done request is not written again');
 });
+await check('a retry after a commit whose reply was lost inserts no second key (add: done; enable: the note names them)', async () => {
+  const n = async () => Number((await q('SELECT count(*)::int AS n FROM cryptokeys'))[0].n);
+  const k = await n();
+  const w2 = await db.insertKeys(A, [{ flags: 256, content: 'Private-key-format: v1.3' }], req, 'again');
+  assert.deepEqual([w2.already, w2.ids], [true, []]);
+  await q("INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (\$1, 'enable', 13, 'csk')", [A]);
+  const r5 = (await q("SELECT max(id)::int AS m FROM karidns_key_requests"))[0].m;
+  const w5 = await db.insertKeys(A, [{ flags: 257, content: 'K5' }], r5);
+  const again = await db.insertKeys(A, [{ flags: 257, content: 'K5' }], r5);
+  assert.deepEqual([again.already, again.ids], [true, w5.ids]);
+  assert.equal(await n(), k + 1);
+  await db.finishRequest(r5, 'failed', null);
+  assert.equal((await q('SELECT message FROM karidns_key_requests WHERE id = \$1', [r5]))[0].message,
+    'the zone is not signed, the new keys are kept (stored keys: cryptokeys ' + w5.ids[0] + '; a new enable request of the zone signs with them): ', 'a missing message: as on SQLite3');
+});
 await check("recordSuccess: signed_at from the server's clock, not the signer's", async () => {
   await db.recordSuccess(A, { signedAt: 1, serial: 6, minExpire: null, nextDue: 2000000000, durationMs: 1 });
   const r = (await q('SELECT abs(extract(epoch FROM signed_at) - extract(epoch FROM now())) < 5 AS near, signed_serial FROM karidns_signer_state WHERE domain_id = \$1', [A]))[0];

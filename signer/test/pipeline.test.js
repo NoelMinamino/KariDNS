@@ -756,6 +756,15 @@ test('insertKeysWithRetry and generateKeys directly', async () => {
     s.state.insertFails = 5;
     const { error: err } = await insertKeysWithRetry(s.ctx, 1, [{ flags: 256, content: 'x' }], []);
     assert.match(err.message, /connection reset/);
+    // nothing inserted because an earlier try committed (its reply lost): a success only when the zone's rows are exactly these keys
+    s.state.insertFails = 0;
+    const realInsert = s.ctx.db.insertKeys;
+    s.ctx.db.insertKeys = async () => ({ xid: null, seq_first: null, seq_last: null, ids: [3], already: true });
+    s.state.keys = [{ id: 3, flags: 256, active: true, published: true, content: 'x' }];
+    assert.deepEqual(await insertKeysWithRetry(s.ctx, 1, [{ flags: 256, content: 'x' }], [0], 9), { error: null, ids: [3] });
+    s.state.keys = [];
+    assert.match((await insertKeysWithRetry(s.ctx, 1, [{ flags: 256, content: 'x' }], [0], 9)).error.message, /not pending any more, or names stored keys that are not these/);
+    s.ctx.db.insertKeys = realInsert;
     const dir = fs.mkdtempSync(path.join(s.work, 'g-'));
     const keys = await generateKeys(s.ctx, dir, 'example.test', { kind: 'enable', keyType: 'ksk', algorithm: 13, bits: null });
     assert.deepEqual(keys.map((k) => k.flags), [257, 256]);

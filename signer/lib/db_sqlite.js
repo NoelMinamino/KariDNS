@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { keepStoredNote, STORED_KEYS } from './keys.js';
+import { keepStoredNote, noteIds, STORED_KEYS } from './keys.js';
 
 const META_KINDS = ['PRESIGNED', 'NSEC3PARAM', 'X-KARIDNS-SIGNER'];
 const CHUNK = 500;
@@ -209,6 +209,14 @@ export class SqliteDb {
     const ins = this.db.prepare('INSERT INTO cryptokeys (domain_id, flags, active, published, content) VALUES (?, ?, 1, 1, ?)');
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (requestId != null) {
+        // (as db_pg.js: only while the request is pending and names no stored keys; a retry after a lost reply inserts nothing)
+        const req = this.db.prepare('SELECT state, message FROM karidns_key_requests WHERE id = ?').get(requestId);
+        if (!req || req.state !== 'pending' || (req.message ?? '').includes(STORED_KEYS)) {
+          this.db.exec('COMMIT');
+          return { xid: null, seq_first: null, seq_last: null, ids: noteIds(req?.message), already: true };
+        }
+      }
       const before = this.db.prepare('SELECT coalesce(max(seq), 0) AS m FROM karidns_changes').get().m;
       const ids = keys.map((k) => Number(ins.run(id, k.flags, k.content).lastInsertRowid));
       const after = this.db.prepare('SELECT coalesce(max(seq), 0) AS m FROM karidns_changes').get().m;

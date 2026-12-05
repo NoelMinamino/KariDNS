@@ -34,10 +34,17 @@ export function keptMessage(note, message) {
 }
 
 // finishRequest(state 'failed', message) of a request whose message holds the note and the new message does not: the note is kept in front of it.  null: as it is.
+// (a missing message is an empty one, as the PostgreSQL statement has it)
 export function keepStoredNote(old, state, message) {
   if (state !== 'failed' || typeof old !== 'string' || (typeof message === 'string' && message.includes(STORED_KEYS))) return null;
   const m = new RegExp(STORED_KEYS_RE).exec(old);
-  return m ? keptMessage(m[1], message) : null;
+  return m ? keptMessage(m[1], message ?? '') : null;
+}
+
+// the row ids of the note in a message, [] when there is none
+export function noteIds(message) {
+  const m = typeof message === 'string' ? new RegExp(STORED_KEYS_RE).exec(message) : null;
+  return m ? m[1].slice(STORED_KEYS.length).split(',').map(Number) : [];
 }
 
 // the BIND names (dnssec-keygen -a) of the algorithms the signer generates

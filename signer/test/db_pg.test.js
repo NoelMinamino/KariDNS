@@ -102,13 +102,18 @@ test('insertKeys: one statement with arrays, and the transaction id as the write
   const w = await db.insertKeys(7, [{ flags: 257, content: 'K1' }, { flags: 256, content: 'K2' }], 5);
   assert.deepEqual(w, { xid: '9001', seq_first: null, seq_last: null, ids: [12, 13] });
   const [text, params] = last(main);
-  assert.match(text, /^WITH k AS \(INSERT INTO cryptokeys \(domain_id, flags, active, published, content\) SELECT \$1, f, true, true, c FROM unnest\(\$2::int\[\], \$3::text\[\]\) AS t\(f, c\) RETURNING id\)/);
+  assert.match(text, /k AS \(INSERT INTO cryptokeys \(domain_id, flags, active, published, content\) SELECT \$1, f, true, true, c FROM unnest\(\$2::int\[\], \$3::text\[\]\) AS t\(f, c\) WHERE \(SELECT go FROM ok\) RETURNING id\)/);
   // review W1-L1: the note goes into the pending request in the same statement as the keys (all or none)
-  assert.match(text, /n AS \(UPDATE karidns_key_requests SET message = coalesce\(\$6::text, \$5::text \|\| \(SELECT ids FROM ids\)\), state = CASE WHEN \$6::text IS NULL THEN state ELSE 'done' END, done_at = CASE WHEN \$6::text IS NULL THEN done_at ELSE now\(\) END WHERE id = \$4 AND state = 'pending' RETURNING 1\) SELECT pg_current_xact_id\(\)::text AS xid, \(SELECT ids FROM ids\) AS ids$/);
+  assert.match(text, /n AS \(UPDATE karidns_key_requests SET message = coalesce\(\$6::text, \$5::text \|\| \(SELECT ids FROM ids\)\), state = CASE WHEN \$6::text IS NULL THEN state ELSE 'done' END, done_at = CASE WHEN \$6::text IS NULL THEN done_at ELSE now\(\) END WHERE id = \$4 AND state = 'pending' AND \(SELECT go FROM ok\) RETURNING 1\)/);
+  // 0.7 (F-49): only while the request is pending and names no stored keys
+  assert.match(text, /ok AS \(SELECT \$4::bigint IS NULL OR EXISTS \(SELECT 1 FROM r WHERE state = 'pending' AND strpos\(coalesce\(message, ''\), \$5::text\) = 0\) AS go\)/);
   assert.deepEqual(params, [7, [257, 256], ['K1', 'K2'], 5, 'stored keys: cryptokeys ', null]);
   // 0.7 (F-49): a request of kind add is answered by the statement that inserts its key
   await db.insertKeys(7, [{ flags: 256, content: 'K3' }], 6, 'key 1 added');
   assert.deepEqual(last(main)[1].slice(3), [6, 'stored keys: cryptokeys ', 'key 1 added']);
+  // a retry after a commit whose reply was lost: nothing inserted, the ids of the note
+  FakeClient.script = () => ({ rows: [{ xid: '9002', ids: null, go: false, msg: 'stored keys: cryptokeys 12,13' }] });
+  assert.deepEqual(await db.insertKeys(7, [{ flags: 257, content: 'K1' }], 5), { xid: null, seq_first: null, seq_last: null, ids: [12, 13], already: true });
   FakeClient.script = () => ({ rows: [] });
   assert.deepEqual(await db.insertKeys(7, []), { xid: null, seq_first: null, seq_last: null, ids: [] });
   assert.equal(last(main)[1][3], null, 'no request: nothing is noted');

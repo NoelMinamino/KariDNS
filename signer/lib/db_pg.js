@@ -5,7 +5,7 @@
 // One connection does all the queries, one runs LISTEN karidns_changes.  Queries are serialised (a promise chain), so nothing interleaves; every
 // statement is a single statement (no transaction spans two awaits).
 
-import { KEPT_HEAD, KEPT_TAIL, STORED_KEYS, STORED_KEYS_RE } from './keys.js';
+import { KEPT_HEAD, KEPT_TAIL, noteIds, STORED_KEYS, STORED_KEYS_RE } from './keys.js';
 
 const CHUNK = 5000;
 const RETRY_DUES = 16;                  // (recordFailure; scheduler.js backoff() is constant from the 7th failure on)
@@ -102,15 +102,23 @@ export class PgDb {
   // all keys in one statement: all or none.  Returns the write id (the xid8 of the transaction), so that the change log rows of the INSERT are known as ours, and the
   // ids of the rows.  requestId: the pending request the keys are for; the same statement writes STORED_KEYS and the ids into its message (pipeline.js, review W1-L1),
   // or, with `done` (a request of kind add), answers the request with that message.
+  // With a request the keys go in only while it is pending and names no stored keys yet: a retry after a commit whose reply was lost (pipeline.js
+  // insertKeysWithRetry) must not insert them a second time.  Such a retry gets { already: true } and the ids of the note (none for an add request,
+  // which the first try answered).
   async insertKeys(id, keys, requestId = null, done = null) {
-    const r = await this.query(`WITH k AS (INSERT INTO cryptokeys (domain_id, flags, active, published, content) SELECT $1, f, true, true, c FROM unnest($2::int[], $3::text[]) AS t(f, c) RETURNING id),
+    const r = await this.query(`WITH r AS (SELECT state, message FROM karidns_key_requests WHERE id = $4),
+        ok AS (SELECT $4::bigint IS NULL OR EXISTS (SELECT 1 FROM r WHERE state = 'pending' AND strpos(coalesce(message, ''), $5::text) = 0) AS go),
+        k AS (INSERT INTO cryptokeys (domain_id, flags, active, published, content) SELECT $1, f, true, true, c FROM unnest($2::int[], $3::text[]) AS t(f, c)
+              WHERE (SELECT go FROM ok) RETURNING id),
         ids AS (SELECT string_agg(id::text, ',' ORDER BY id) AS ids FROM k),
         n AS (UPDATE karidns_key_requests SET message = coalesce($6::text, $5::text || (SELECT ids FROM ids)),
                 state = CASE WHEN $6::text IS NULL THEN state ELSE 'done' END, done_at = CASE WHEN $6::text IS NULL THEN done_at ELSE now() END
-              WHERE id = $4 AND state = 'pending' RETURNING 1)
-      SELECT pg_current_xact_id()::text AS xid, (SELECT ids FROM ids) AS ids`,
+              WHERE id = $4 AND state = 'pending' AND (SELECT go FROM ok) RETURNING 1)
+      SELECT pg_current_xact_id()::text AS xid, (SELECT ids FROM ids) AS ids, (SELECT go FROM ok) AS go, (SELECT message FROM r) AS msg`,
     [id, keys.map((k) => k.flags), keys.map((k) => k.content), requestId, STORED_KEYS, done]);
-    return { xid: r.rows[0]?.xid ?? null, seq_first: null, seq_last: null, ids: (r.rows[0]?.ids ?? '').split(',').filter(Boolean).map(Number) };
+    const row = r.rows[0] ?? {};
+    if (row.go === false) return { xid: null, seq_first: null, seq_last: null, ids: noteIds(row.msg), already: true };
+    return { xid: row.xid ?? null, seq_first: null, seq_last: null, ids: (row.ids ?? '').split(',').filter(Boolean).map(Number) };
   }
 
   // the message of the latest enable request of the zone that names keys an earlier try stored (pipeline.js), or null

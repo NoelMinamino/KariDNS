@@ -417,6 +417,19 @@ test('0.7: a failed request keeps the note of the keys an earlier step stored; a
     assert.equal(row4.state, 'done');
     assert.equal(row4.message, 'key 7 (algorithm 13, flags 256) added');
     assert.ok(row4.done_at > 0);
+    // a retry after a commit whose reply was lost inserts nothing (review of F-49): the add request is done, the enable request names its keys
+    const n = () => t.raw.prepare('SELECT count(*) AS n FROM cryptokeys').get().n;
+    const k = n();
+    assert.deepEqual(await t.db.insertKeys(a, [{ flags: 256, content: 'ZSK' }], r4, 'again'), { xid: null, seq_first: null, seq_last: null, ids: [], already: true });
+    t.raw.exec(`INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (${a}, 'enable', 13, 'csk')`);
+    const r5 = t.raw.prepare('SELECT max(id) AS m FROM karidns_key_requests').get().m;
+    const w5 = await t.db.insertKeys(a, [{ flags: 257, content: 'K5' }], r5);
+    const again = await t.db.insertKeys(a, [{ flags: 257, content: 'K5' }], r5);
+    assert.deepEqual([again.already, again.ids], [true, w5.ids]);
+    assert.equal(n(), k + 1, 'one key, not two');
+    // a missing message is an empty one, as on PostgreSQL
+    await t.db.finishRequest(r5, 'failed', null, 3003);
+    assert.equal(t.raw.prepare('SELECT message FROM karidns_key_requests WHERE id = ?').get(r5).message, `the zone is not signed, the new keys are kept (stored keys: cryptokeys ${w5.ids[0]}; a new enable request of the zone signs with them): `);
   } finally { t.done(); }
 });
 
