@@ -2130,6 +2130,9 @@ static stopshare_t *g_stopshare = &g_stopshare_fallback;
 typedef struct {
   _Atomic uint64_t seq[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
   _Atomic uint32_t ms[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
+  /* pub (flake 128 fix): the router's clock (admit_now_ms()) when it stored a new seq entry; stored before the entry, which is stored with release
+   * and read with acquire (reply_admit()): a worker that reads a number reads this time or a later one, never an earlier (reply_rate_piece()) */
+  _Atomic uint32_t pub[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX];
 } replyseen_t;
 _Static_assert(_Alignof(replyseen_t) == 8 && _Alignof(_Atomic uint64_t) == 8, "replyseen_t: 64-bit atomics, placed at an 8-byte boundary by ipcd_init()");
 #define IPCD_REPLYSEEN_ALIGN 8
@@ -2694,8 +2697,10 @@ STATIC_TEST void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms) {
   const uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
   const uint32_t cs = (uint32_t)(cur & REPLY_SEQ_MASK), cm = (uint32_t)(cur >> 32);
   if (cur != 0 && cs == seq) return;                                /* (a store per batch at most) */
-  if (cur == 0 || reply_seq_later(cs, seq) || reply_stamp_later(cm, ms, 0) || reply_stamp_later(cm, ms, admit_now_ms()))
-    atomic_store_explicit(p, ((uint64_t)ms << 32) | seq, memory_order_relaxed);
+  if (cur == 0 || reply_seq_later(cs, seq) || reply_stamp_later(cm, ms, 0) || reply_stamp_later(cm, ms, admit_now_ms())) {
+    atomic_store_explicit(&g_replyseen->pub[f][w], admit_now_ms(), memory_order_relaxed);
+    atomic_store_explicit(p, ((uint64_t)ms << 32) | seq, memory_order_release);
+  }
 }
 
 #ifdef KARIDNS_UNIT_TEST
@@ -2724,10 +2729,14 @@ STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
  * slow zone hold back the reading of others until their park-timeout ends them (at most PARK_ANSWER_BUDGET_MS): what is read then could not be
  * answered in time either.  A worker with queues to several routers (udp-receive frontend) counts every parked UDP query against each of them
  * (the table does not say which queue an entry answers on): it may pause earlier, never later. */
-/* One rate sample: n frames taken in ms of a busy queue; at least REPLY_RATE_MIN, averaged 3/4 old + 1/4 new */
-static void reply_rate_sample(reply_age_t *a, uint32_t n, uint32_t ms, uint32_t now) {
+/* One rate sample: n frames taken in ms of a busy queue; at least lo, averaged 3/4 old + 1/4 new.  lo: REPLY_RATE_MIN for a window of checks no
+ * more than REPLY_RATE_GAP_MS apart; REPLY_START_RATE for one that spans a gap or for busy pieces (flake 128 fix): over a gap the router of a
+ * starved host takes one batch per run of its own, and a batch is as large as the queue, so a queue held short by the admission measures a rate
+ * that is short too, and the next admission shorter still (matrix 3h: 0.8-1.5 k in time against 2.7 k with the start rate alone; README 7).  The
+ * start rate is what the admission assumes without any sample, so such a sample never makes it pause earlier than with no sample */
+static void reply_rate_sample(reply_age_t *a, uint32_t n, uint32_t ms, uint32_t now, uint32_t lo) {
   uint64_t smp = (uint64_t)n * 1000u / ms;
-  if (smp < REPLY_RATE_MIN) smp = REPLY_RATE_MIN;
+  if (smp < lo) smp = lo;
   if (smp > UINT32_MAX / 4) smp = UINT32_MAX / 4;
   a->rate = a->rate ? (uint32_t)(((uint64_t)a->rate * 3 + smp) / 4) : (uint32_t)smp;
   a->rate_ms = now;
@@ -2738,21 +2747,29 @@ static void reply_rate_sample(reply_age_t *a, uint32_t n, uint32_t ms, uint32_t 
  * forgotten.  (Flake 128 fix: a worker that runs in slots shorter than a window -- its CPU starved, the router not -- had every window cut by the
  * gap rule, so no rate was ever measured and the start rate held it to ~100 frames a slot: 5.8 k in time against 15.5 k, matrix 3w of
  * planning/results/2026-12-05_flake128/matrix.)  Each piece was busy at every check no more than REPLY_RATE_GAP_MS apart, as a window is */
-static void reply_rate_piece(reply_age_t *a, uint32_t now) {
+static void reply_rate_piece(reply_age_t *a, uint32_t now, uint32_t taken, uint32_t pub) {
   if (!a->win) return;
-  const uint32_t ms = a->chk_ms - a->win_ms, n = (a->chk_taken - a->win_seen) & REPLY_SEQ_MASK;
+  uint32_t ms = a->chk_ms - a->win_ms, n = (a->chk_taken - a->win_seen) & REPLY_SEQ_MASK;
+  /* The router took everything that waited at the last check, and said when it stored that number (pub, its clock, after it sent those replies
+   * on): the queue was busy from the window's start to pub (FIFO: what waited at the last check was taken last; frames sent after that check can
+   * only add idle time, an under-estimate).  Without this the piece ended at the last check and missed the router's batch in progress: with a
+   * worker that runs 20 ms in 320 the pieces measured about half the router's rate (matrix 3w, variant I of README 7) */
+  if (!reply_seq_later(taken, a->chk_seq) && (int32_t)(pub - a->chk_ms) > 0 && (int32_t)(now - pub) >= 0) {
+    ms = pub - a->win_ms;
+    n = (taken - a->win_seen) & REPLY_SEQ_MASK;
+  }
   if (ms == 0 || ms >= 0x80000000u || n >= REPLY_SEQ_HALF) return;
   if (a->acc_ms != 0 && (int32_t)(now - a->acc_t0) >= REPLY_RATE_TTL_MS) a->acc_ms = a->acc_n = 0;
   if (a->acc_ms == 0) a->acc_t0 = a->win_ms;
   a->acc_ms += ms;
   a->acc_n += n;
   if (a->acc_ms >= REPLY_RATE_WIN_MS) {
-    reply_rate_sample(a, a->acc_n, a->acc_ms, now);
+    reply_rate_sample(a, a->acc_n, a->acc_ms, now, REPLY_START_RATE);
     a->acc_ms = a->acc_n = 0;
   }
 }
 
-static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t now, uint32_t owed) {   /* (v: the router's number entry, read once by reply_admit()) */
+static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t pub, uint32_t now, uint32_t owed) {   /* (v, pub: the router's number entry and its time, read once by reply_admit()) */
   if (a->sent == 0) return 0;                                       /* (not a worker thread's queue, or nothing sent yet) */
   if (a->rate != 0 && (int32_t)(now - a->rate_ms) >= REPLY_RATE_TTL_MS) a->rate = 0;   /* (expired: not known) */
   const uint32_t depth = reply_seq_depth(a, (uint32_t)v);
@@ -2763,18 +2780,23 @@ static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t now, uin
    * unseen, and the window starts again, as before */
   const bool held = a->win && depth != 0 && v != 0 && reply_seq_later(taken, a->chk_seq);
   if (depth == 0 || v == 0) {
-    reply_rate_piece(a, now);
+    reply_rate_piece(a, now, taken, pub);
     a->win = false;
   } else if (!a->win || (gap && !held)) {
-    reply_rate_piece(a, now);
+    reply_rate_piece(a, now, taken, pub);
     a->win = true;
+    a->win_gap = false;
     a->win_ms = now;
     a->win_seen = taken;
-  } else if ((int32_t)(now - a->win_ms) >= REPLY_RATE_WIN_MS) {
-    const uint32_t ds = (taken - a->win_seen) & REPLY_SEQ_MASK;
-    if (ds < REPLY_SEQ_HALF) reply_rate_sample(a, ds, (uint32_t)(now - a->win_ms), now);
-    a->win_ms = now;
-    a->win_seen = taken;
+  } else {
+    if (gap) a->win_gap = true;
+    if ((int32_t)(now - a->win_ms) >= REPLY_RATE_WIN_MS) {
+      const uint32_t ds = (taken - a->win_seen) & REPLY_SEQ_MASK;
+      if (ds < REPLY_SEQ_HALF) reply_rate_sample(a, ds, (uint32_t)(now - a->win_ms), now, a->win_gap ? REPLY_START_RATE : REPLY_RATE_MIN);
+      a->win_gap = false;
+      a->win_ms = now;
+      a->win_seen = taken;
+    }
   }
   a->chk_ms = now;
   a->chk_seq = a->seq;
@@ -2785,7 +2807,8 @@ static uint32_t reply_depth_wait_v(reply_age_t *a, uint64_t v, uint32_t now, uin
 }
 
 STATIC_TEST uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now) {
-  return reply_depth_wait_v(a, atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed), now, 0);
+  const uint64_t v = atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_acquire);
+  return reply_depth_wait_v(a, v, atomic_load_explicit(&g_replyseen->pub[f][w], memory_order_relaxed), now, 0);
 }
 
 /* true: the queries whose replies go on fd (router f's queue of this worker) may be read now.  Sets pass->adm_now; counts the pauses and their time */
@@ -2797,9 +2820,10 @@ STATIC_TEST bool reply_admit(udp_pass_t *pass, int fd, int f) {
   const uint32_t now = admit_now_ms();
   pass->adm_now = now;
   if (!a) return true;
-  const uint64_t v = atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_relaxed);
+  const uint64_t v = atomic_load_explicit(&g_replyseen->seq[f][w], memory_order_acquire);   /* (acquire: pub below is this number's or later) */
+  const uint32_t pub = atomic_load_explicit(&g_replyseen->pub[f][w], memory_order_relaxed);
   const uint32_t age = reply_age_ms(a, atomic_load_explicit(&g_replyseen->ms[f][w], memory_order_relaxed), v, now);
-  const uint32_t wait = reply_depth_wait_v(a, v, now, pass->park ? pass->park->nudp : 0);   /* (every check: the rate window; 0.7 #402: with the answers owed) */
+  const uint32_t wait = reply_depth_wait_v(a, v, pub, now, pass->park ? pass->park->nudp : 0);   /* (every check: the rate window; 0.7 #402: with the answers owed) */
   const bool open = age < REPLY_ADMIT_MS && wait < REPLY_ADMIT_MS;
   if (!open && a->closed_ms == 0) {
     a->closed_ms = now;
