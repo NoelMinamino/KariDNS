@@ -1054,6 +1054,228 @@ therefore pick different rows. \fBkaricheck db\fR (\fBkaridns\-dbloader
 \-\-check\fR) warns about every pair of \fBdomains\fR rows of one source whose
 names are equal ignoring case, with both \fBdomains.id\fR values (both drivers);
 fix the data, do not rely on either row.
+.SH MIGRATING FROM POWERDNS
+This section follows an operator of a PowerDNS 5.1 \fBgsqlite3\fR / \fBgpgsql\fR
+database from "KariDNS reads it as it is" to "KariDNS has everything it has to
+offer". The facts are the ones of the sections around it; this is the order to
+read them in. The data stays where it is: the loader reads the PowerDNS tables,
+and the files below add tables, triggers and functions of their own next to them
+(what they add: "Going back", below).
+.PP
+\fB1. A plain PowerDNS database (no KariDNS file applied).\fR The loader reads
+the four tables \fBdomains\fR, \fBrecords\fR, \fBdomainmetadata\fR and
+\fBcryptokeys\fR as PowerDNS wrote them (\fBPRESIGNED\fR zones, \fBALIAS\fR and
+\fBLUA\fR records, the metadata kinds of \fBkaridns(8)\fR, "Settings of database
+zones"; the zone types are in "Database zone types" there). Nothing has to be
+changed in the database, and \fBkaricheck db\fR accepts it with a warning that
+says what is missing. By design a source without the extension is listed from
+the zone list, with the SOA serial in place of the version stamp of a zone. What
+you have and what you do not:
+.TP 8
+Zones, records, metadata, presigned zones
+\fIPlain PowerDNS database:\fR served
+.br
+\fIWith db/karidns_ext.*.sql:\fR served
+.TP 8
+How a change is found
+\fIPlain PowerDNS database:\fR zones are compared by \fBSOA serial only\fR: an
+edit that keeps the serial is not picked up by \fBkarictl reload\fR without a
+zone name nor by auto reload; \fBkarictl reload <zone>\fR reads that one
+zone. Every change lists every zone again, and above 100,000 zones the loader
+warns that the change log is required for that size and waits ten times as long
+as the last pass took before the next one
+.br
+\fIWith db/karidns_ext.*.sql:\fR the change log \fBkaridns_changes\fR (one row
+per changed domain; SQLite3: per changed row) and the generation of each zone
+(\fBkaridns_zone_state\fR)
+.TP 8
+Auto reload (\fBauto\-reload yes;\fR)
+\fIPlain PowerDNS database:\fR SQLite3: a commit is seen (\fBPRAGMA
+data_version\fR), then zones are compared by serial. PostgreSQL: nothing
+announces a commit (the \fBNOTIFY\fR is made by the triggers of the extension),
+so there is no auto reload. \fBkaricheck db\fR reports \fBauto\-reload yes\fR
+without \fBkaridns_changes\fR as an error
+.br
+\fIWith db/karidns_ext.*.sql:\fR a change is found by the log: SQLite3 by the
+poll, PostgreSQL at once by \fBLISTEN\fR
+.TP 8
+Which zones a view gets, profiles, location / ECS tags, tinydns attributes
+\fIPlain PowerDNS database:\fR every zone goes to every view that uses the
+database; a zone that names a profile fails to load; tags and tinydns attributes
+are ignored
+.br
+\fIWith db/karidns_ext.*.sql:\fR \fBkaridns_domain_views\fR,
+\fBkaridns_profiles\fR, the tag tables
+.TP 8
+\fBkaridns\-zone\fR (import, export, apply), several servers on one database (\fBkaridns_reload_requests\fR, \fBkaridns_server_status\fR, \fBserver\-id\fR)
+\fIPlain PowerDNS database:\fR they need the extension (the change log, the zone
+versions, the multi-server tables)
+.br
+\fIWith db/karidns_ext.*.sql:\fR available
+.TP 8
+Zone versions, the audit log, the WebAdmin (users, groups, grants, API tokens), \fBkaridns\-signer\fR, the PostgreSQL roles of the API, the signer and the check run
+\fIPlain PowerDNS database:\fR not available: the WebAdmin refuses to start
+without its tables, and \fBkaridns\-signer\fR needs schema version 3 with its
+tables
+.br
+\fIWith db/karidns_ext.*.sql:\fR after the files and role scripts of step 2
+.PP
+What PowerDNS does and KariDNS does not is in the other sections: a zone with
+\fBcryptokeys\fR rows that are not \fBPRESIGNED=1\fR (PowerDNS would sign
+online) is an error of \fBkaricheck db\fR and is not served (KariDNS serves
+signed data only; \fBkaricheck(8)\fR, "Database checks");
+\fBENABLE\-LUA\-RECORDS=1\fR rejects the zone; the catalog \fBPRODUCER\fR zone
+itself is not served (\fBkaricheck db\fR, karicheck(8)).
+.PP
+\fB2. Everything, step by step.\fR Once per database and data schema; every file
+can be applied again (they create what is missing and replace functions). The
+files are in \fB/usr/local/share/karidns/db/\fR of the database packages
+("Packages"). PostgreSQL 13 or newer.
+.PP
+\fIPostgreSQL\fR
+.IP 1. 4
+As the \fBowner of the PowerDNS tables\fR, the role that created them (not the
+role PowerDNS reads with, unless that is the same), who also has \fBCREATE\fR on
+the database, because the file creates the schema \fBkaridns_auth\fR once per
+database:
+.RS 4
+.PP
+.RS 2
+.nf
+psql \-v ON_ERROR_STOP=1 \-f /usr/local/share/karidns/db/karidns_ext.pgsql.sql pdns
+.fi
+.RE
+.PP
+For tables in a schema other than the default start the session with \fBSET
+search_path TO <schema>;\fR (the functions pin the path of the session that
+applies the file). Who may own the schema and the database, and what the owner
+needs on PostgreSQL 16 and later, is in "Roles (PostgreSQL)", below. The
+PowerDNS role needs no privilege on the new tables: the change-log triggers run
+as the owner.
+.RE
+.IP 2. 4
+As a superuser (or the owner with \fBCREATEROLE\fR; the head of each file says
+what it needs), the role scripts of the KariDNS tools you use, each for a role
+of its own that you made (\fBCREATE ROLE ... LOGIN\fR; authentication is yours),
+once per data schema, in any order:
+.RS 4
+.PP
+.RS 2
+.nf
+psql \-v ON_ERROR_STOP=1 \-v role=karidns_loader \-v schema=public \-f /usr/local/share/karidns/db/karidns_loader_role.pgsql.sql pdns
+.fi
+.RE
+.PP
+\fBkaridns_loader_role.pgsql.sql\fR for the server's loader (always),
+\fBkaridns_writer_role.pgsql.sql\fR for \fBkaridns\-zone\fR,
+\fBkaridns_api_role.pgsql.sql\fR, \fBkaridns_signer_role.pgsql.sql\fR and
+\fBkaridns_check_role.pgsql.sql\fR for the WebAdmin and the signer (the files
+and their order: "Files and the order to apply them"). Never run one for the
+role PowerDNS uses: they revoke the role's privileges on \fBcryptokeys\fR first
+(the API and signer scripts on every table of the schema).
+.RE
+.IP 3. 4
+Only after the API or the signer script (they switch row level security on):
+\fBGRANT karidns_rls_trusted TO <the PowerDNS gpgsql role>;\fR, or PowerDNS sees
+no rows ("karidns_rls_trusted").
+.IP 4. 4
+The \fBkaridns.conf\fR block, with the conninfo file (\fBhost=/tmp dbname=pdns
+user=karidns_loader\fR, mode 0600 or 0400, owned by \fBloader\-user\fR):
+.RS 4
+.PP
+.RS 2
+.nf
+options {
+    database {
+        driver postgresql;
+        conninfo\-file "/usr/local/etc/karidns/pdns.conninfo";
+        schema "public";
+        loader\-user "karidns\-db";
+        auto\-reload yes;
+    };
+};
+.fi
+.RE
+.RE
+.PP
+\fISQLite3\fR
+.IP 1. 4
+The file must be in WAL mode: \fBsqlite3 zones.sqlite3 'PRAGMA
+journal_mode=WAL;'\fR (once; the loader never changes it and refuses a file that
+is not).
+.IP 2. 4
+As the user who owns the file: \fBsqlite3 zones.sqlite3 <
+/usr/local/share/karidns/db/karidns_ext.sqlite3.sql\fR. A database that is new
+to KariDNS needs no other file for the loader
+(\fBkaridns_ext_signed_generation.sqlite3.sql\fR is only for a file made by
+0.6). For the WebAdmin or the signer also \fBkaridns_audit.sqlite3.sql\fR on the
+zone file and \fBkaridns_auth.sqlite3.sql\fR into the auth file of the API
+(karidns-webadmin(8)). SQLite3 has no roles: \fBloader\-user\fR needs read
+permission on the file and write permission on its directory ("Privileges").
+.IP 3. 4
+The block: \fBdriver sqlite3; database\-file "/var/db/karidns/zones.sqlite3";
+loader\-user "karidns\-db"; auto\-reload yes;\fR inside \fBoptions { database
+{ ... }; }\fR (\fBkaridns(8)\fR, "\fBdatabase { ... }\fR").
+.PP
+\fIChecking the result.\fR Run the check as the user the loader runs as
+(\fBkaricheck db\fR does it for you when root runs it, and reads the block of
+\fBkaridns.conf\fR):
+.PP
+.RS 2
+.nf
+karicheck db /usr/local/etc/karidns/karidns.conf
+karidns\-dbloader \-\-check \-\-driver sqlite3 \-\-database\-file /var/db/karidns/zones.sqlite3
+karidns\-dbloader \-\-check \-\-driver postgresql \-\-conninfo\-file /usr/local/etc/karidns/pdns.conninfo \-\-schema public
+.fi
+.RE
+.PP
+Add \fB\-\-auto\-reload\fR to \fB\-\-check\fR when the block has \fBauto\-reload
+yes;\fR (\fBkaricheck db\fR passes it). The warning \fBnone of the karidns_*
+extension tables exists\fR is gone and the line \fBkaridns_* schema version 3\fR
+is there; every refusal of a zone is named with its \fBdomains.id\fR and
+\fBrecords.id\fR, and the exit status is 1 when an error was found. After the
+start, \fBkarictl dbstatus\fR shows the zones, the last error of each view and,
+with auto reload, the position in the change log; \fBkarictl reload <zone>\fR
+reads one zone at once. To see the change log at work, change a record of a zone
+without touching the serial: with the extension the change is served after
+\fBpoll\-interval\fR + \fBcoalesce\fR.
+.PP
+\fB3. PowerDNS and KariDNS on the same database.\fR Both can run during the
+move:
+.IP \(bu 2
+The loader only reads (\fBREAD ONLY\fR snapshot transactions on PostgreSQL, a
+read only connection on SQLite3 in WAL mode, which lets the reader and
+PowerDNS's writes run together; "Privileges"), so it does not block
+PowerDNS. Its one write is its own row in \fBkaridns_server_status\fR
+(PostgreSQL, with the extension).
+.IP \(bu 2
+PowerDNS keeps writing as before, and its writes are what the triggers log: a
+change made with \fBpdnsutil\fR, the PowerDNS API or SQL is found by KariDNS's
+auto reload (with the extension; without it only when the serial
+changed). \fBkaridns\-zone\fR, the WebAdmin and the signer write the same
+tables; PowerDNS reads them live ("The zones of the signer"), so keep it apart
+from the zones the signer signs.
+.IP \(bu 2
+PowerDNS's own signing does not carry over: KariDNS serves a zone that is signed
+already (\fBPRESIGNED=1\fR), see the table above.
+.IP \(bu 2
+The two servers answer on their own addresses; compare their answers with \fBdag
+@server name type +nohexdump\fR.
+.PP
+\fB4. Going back.\fR Nothing in the PowerDNS tables is changed: the files add
+the tables \fBkaridns_*\fR (and, on PostgreSQL, the schema \fBkaridns_auth\fR),
+triggers named \fBkaridns_trg_*\fR on \fBdomains\fR, \fBrecords\fR,
+\fBdomainmetadata\fR and \fBcryptokeys\fR, and functions; they only create what
+is missing and replace functions and triggers of their own. PowerDNS does not
+read any of it, so leaving the files applied costs it the work of the triggers
+on every write. No file removes them again. The role scripts change the
+privileges of the roles they are given and, for the API and the signer, switch
+row level security and the audit triggers on;
+\fBkaridns_auth.disable_rls('<schema>')\fR and
+\fBkaridns_auth.disable_audit('<schema>')\fR switch them off again ("Files and
+the order to apply them"). To stop serving from the database, remove \fBdatabase
+{ }\fR from \fBkaridns.conf\fR and reload; the loader never wrote to the
+PowerDNS tables.
 .SH THE AUTH SCHEMA, ROLES AND THE AUDIT LOG (0.6.0)
 Schema version 3 adds what the WebAdmin API and the signer daemon need: users,
 groups and grants, database roles held to their grants by row level security

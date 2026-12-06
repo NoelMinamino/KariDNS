@@ -4437,11 +4437,15 @@ missing the zones keep being served, \fBkarictl dbstatus\fR shows the error, and
 the loader tries again at every poll. A failed poll or load is logged once,
 shown by \fBdbstatus\fR and retried at the next poll.
 .IP \(bu 2
-Without \fBkaridns_changes\fR (a plain PowerDNS database) auto reload still
-notices every commit, but compares zones by serial only, so an edit that keeps
-the serial is not picked up (\fBkarictl reload <zone>\fR reads one zone). The
-loader says so in the log once at the start of the view. Apply
-\fBdb/karidns_ext.sqlite3.sql\fR to get the full behaviour.
+Without \fBkaridns_changes\fR (a plain PowerDNS database) on SQLite3 auto reload
+still notices every commit (\fBPRAGMA data_version\fR), but compares zones by
+serial only, so an edit that keeps the serial is not picked up (\fBkarictl
+reload <zone>\fR reads one zone). The loader says so in the log once at the
+start of the view. Apply \fBdb/karidns_ext.sqlite3.sql\fR to get the full
+behaviour. On PostgreSQL nothing announces a commit without the triggers of
+\fBdb/karidns_ext.pgsql.sql\fR, so there is no auto reload at all. What a plain
+PowerDNS database gives and the steps to the full extension:
+\fBkaridns\-dbloader(8)\fR, "Migrating from PowerDNS".
 .IP \(bu 2
 Switching \fBauto\-reload\fR on with \fBkarictl reconfig\fR or \fBSIGHUP\fR
 checks once for what changed while it was off; switching it off, or changing
