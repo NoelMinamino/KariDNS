@@ -519,6 +519,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     On bare metal under starvation: the late answers went from ~7100 per run to 0 with the router and the worker starved (2.8 k in time,
     against 2.6 k with the start rate alone and 3.5-3.9 k + 7.1 k late before), and with only the worker starved 8.8-9.1 k in time
     (5.8 k with the start rate alone; 16.1 k before, with 0-1 k late). No change at normal load.
+  - Two ways a worker's admission could close for good: a reply tail the worker -> router queue refused for its own reason (EMSGSIZE, with
+    `net.local.dgram.maxdgram` lowered below a reply) kept its frame numbers, and a burst that ended on frame number 0 at the 24-bit wrap was
+    never handed back (the router skips 0); either left a depth of 1, the admission closed after 200 ms, and a closed worker sends nothing that
+    could open it again. A failed tail now gives its numbers back and no frame is numbered 0 (review core#2, external audit F-54).
   - **A parked query for a database zone is answered within 800 ms of its park or not at all** (any load phase: answer within 1 s or stay silent).
     `park-timeout` defaults to 800 (was 1500) and a larger value acts as 800 for the query (the database read it asked for may still wait up to
     `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not
