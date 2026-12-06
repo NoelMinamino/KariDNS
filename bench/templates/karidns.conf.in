@@ -1,0 +1,1 @@
+options { user "@USER@"; port 53; bind-address { @IP@; }; @EXTRA@ };

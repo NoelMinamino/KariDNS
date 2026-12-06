@@ -1,0 +1,3 @@
+launch=bind
+bind-config=@RUN@/named.conf
+bind-check-interval=0
