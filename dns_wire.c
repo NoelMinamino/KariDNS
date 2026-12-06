@@ -927,8 +927,10 @@ static int rdata_char_strings(const uint8_t *rd, size_t len) {
     return n;
 }
 
-/* an uncompressed domain name at rd[*p] that ends inside the RDATA (RFC 3597 4) */
+/* an uncompressed domain name at rd[*p] that ends inside the RDATA (RFC 3597 4), of at most 255 octets with its length octets and the root
+ * label (RFC 1035 3.1) */
 static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
+    const size_t start = *p;
     for (;;) {
         if (*p >= len) return "domain name in RDATA is not terminated";
         uint8_t l = rd[(*p)++];
@@ -936,6 +938,7 @@ static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
         if (l > 63) return "domain name in RDATA is compressed or has an extended label (RFC 3597 4)";
         if (len - *p < l) return "domain name in RDATA runs past the end of the RDATA";
         *p += l;
+        if (*p - start + 1 > 255) return "domain name in RDATA is longer than 255 octets (RFC 1035 3.1)";
     }
 }
 
