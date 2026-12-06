@@ -2112,7 +2112,9 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
                             tsig_key_t *tsig_key, const uint8_t *req_mac, size_t req_mac_len,
                             const struct sockaddr_storage *client_addr, socklen_t client_len,
                             const struct sockaddr_storage *server_addr, bool has_server_addr) {
-  uint8_t res_buf[UDP_DEFAULT_MAX_RES_LEN];
+  /* a TCP message (RFC 7766 §8: no 512-octet limit): the question (a name of up to 255 octets), the OPT with a cookie and an EDE text, and the
+   * TSIG RR (a key name of up to 255 octets, a MAC of up to 64) can be more than 512 octets, and then nothing at all was sent */
+  uint8_t res_buf[4096];
   edns_info_t req_edns_r = {0};
   bool edns_ok = req_len >= DNS_HEADER_SIZE &&
                  parse_edns_opt(req, req_len, (uint16_t)((req[4] << 8) | req[5]), (uint16_t)((req[6] << 8) | req[7]),

@@ -1459,6 +1459,8 @@ typedef struct {
 } nr_reply_t;
 
 static bool g_nr_send_ede = true;
+static const char *g_nr_qname = "nr.example.com.";   /* (the zone the thread is given) */
+static const char *g_nr_tsig_name;                    /* a verified request signed with this key (hmac-sha512): the thread signs its answers */
 static bool g_nr_recheck = false;                 /* axfr_worker_args_t.recheck_acl of the next nr_run() (0.7 H2) */
 /* run axfr_worker_thread for a request and read what the client gets */
 static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t qtype, zone_db_entry_t *entry, zdir_elem_t *el,
@@ -1471,7 +1473,16 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     args->send_ede = g_nr_send_ede;                     /* send-extended-errors (the dispatch copies it from the configuration) */
     strlcpy(args->client_ip, "127.0.0.1", sizeof(args->client_ip));
     args->client_port = 54321;
-    strlcpy(args->qname, "nr.example.com.", sizeof(args->qname));
+    strlcpy(args->qname, g_nr_qname, sizeof(args->qname));
+    if (g_nr_tsig_name) {
+        args->has_tsig = true;
+        strlcpy(args->tsig_name, g_nr_tsig_name, sizeof(args->tsig_name));
+        strlcpy(args->tsig_algorithm, "hmac-sha512", sizeof(args->tsig_algorithm));
+        memset(args->tsig_secret_decoded, 0x42, 32);
+        args->tsig_secret_decoded_len = 32;
+        memset(args->tsig_mac, 0x5A, 64);                   /* (the request's MAC: 64 octets) */
+        args->tsig_mac_len = 64;
+    }
     args->qclass = 1;
     args->qtype = qtype;
     memcpy(args->req, req, req_len);
@@ -1792,6 +1803,30 @@ static void test_axfr_worker_zone_out_of_memory(void) {
     pthread_mutex_destroy(&entry.ixfr_history.lock);
     free(apex);
     free(el);
+
+    /* F-58: the one error message of a transfer is built for TCP, not in 512 octets: a long zone name (the question), an OPT with an EDE, a long key
+     * name and a 64-octet MAC (hmac-sha512) make it larger.  It used to fail to build or to sign, and nothing was sent (RFC 5936 2.2, RFC 8945 5.3) */
+    {
+        char longz[256], longk[256];
+        size_t zl = 0, kl = 0;
+        for (int i = 0; i < 3; i++) { memset(longz + zl, 'a' + i, 63); zl += 63; longz[zl++] = '.'; }
+        memcpy(longz + zl, "nr.example.com.", 16);
+        for (int i = 0; i < 3; i++) { memset(longk + kl, 'k' + i, 63); kl += 63; longk[kl++] = '.'; }
+        memcpy(longk + kl, "key.example.", 13);
+        zdir_apex_t *lapex = nr_apex(4242);
+        zdir_elem_t *lel = nr_elem(longz, 4242, lapex);
+        g_nr_qname = longz;
+        g_nr_tsig_name = longk;
+        n = nr_request(req, sizeof(req), longz, 252, -1, true, false);
+        nr_run(&rep, req, n, 252, NULL, lel, nr_await_stub);
+        assert(rep.nmsgs == 1 && rep.len > 512 && (rep.msg[3] & 0x0F) == 2 && rep.msg[5] == 1 && rep.msg[11] == 2);   /* SERVFAIL, OPT + TSIG */
+        tsig_rr_t trr;
+        assert(tsig_parse_rr(rep.msg, rep.len, &trr) == 1 && trr.mac_size == 64);
+        g_nr_qname = "nr.example.com.";
+        g_nr_tsig_name = NULL;
+        free(lapex);
+        free(lel);
+    }
     printf("  -> a zone that is not in memory passed.\n");
 }
 
