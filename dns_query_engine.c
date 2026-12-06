@@ -870,9 +870,10 @@ static const char *closest_provable_encloser(const zone_image_t *img, const zone
       return c;
     }
     if (domain_names_match_ci(c, zone_apex) || !nsec3_opt_out_at(img, n3->chain, h)) break;
-    const char *dot = strchr_unescaped(c, '.');
-    if (!dot || dot[1] == '\0' || !domain_name_is_at_or_below(dot + 1, zone_apex)) break;
-    c = dot + 1;
+    /* (up to the apex; in the root zone the apex is the root itself, which name_parent_text() reaches only there) */
+    const char *up = name_parent_text(c, apex_is_root(zone_apex));
+    if (!up || !domain_name_is_at_or_below(up, zone_apex)) break;
+    c = up;
   }
   return ce;
 }
