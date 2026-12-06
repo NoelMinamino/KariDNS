@@ -188,6 +188,31 @@ test('F-77: the sign-in dialog of a 401 closes when another tab signs out, and t
   assert.equal(ui.app.session.state.pending, null, 'nothing waits for an answer');
 });
 
+test('F-76 (class): another person who signs in in another tab while this tab is expired does not find the first one\'s drafts', async () => {
+  const ui = await bootApp({ routes: zoneRoutes(), hash: ZONE });
+  await ui.click(byText(ui.root, 'button', /^Delete$/));
+  assert.equal(ui.app.ctx.drafts.count(), 1);
+  ui.app.ctx.flash = 'for the first person';
+  await ui.clock.advance(30 * 60 * 1000);
+  assert.equal(ui.app.session.state.status, 'expired');
+  const base = (await import('./ui_boot.js')).meDoc(ui.clock);
+  ui.routes['GET /auth/me'] = () => reply(200, { ...base, principal: { ...base.principal, id: 8, name: 'bob' } });
+  new ui.env.BroadcastChannel('karidns-webadmin').postMessage({ type: 'login' });
+  await flush();
+  assert.equal(ui.app.session.state.me.principal.id, 8);
+  assert.equal(ui.app.ctx.drafts.count(), 0, 'the drafts went with the first person');
+  assert.equal(ui.app.ctx.flash, null);
+});
+
+test('F-76 (class): the same person who signs in again in another tab keeps the drafts', async () => {
+  const ui = await bootApp({ routes: zoneRoutes(), hash: ZONE });
+  await ui.click(byText(ui.root, 'button', /^Delete$/));
+  await ui.clock.advance(30 * 60 * 1000);
+  new ui.env.BroadcastChannel('karidns-webadmin').postMessage({ type: 'login' });
+  await flush();
+  assert.equal(ui.app.ctx.drafts.count(), 1);
+});
+
 // ------------------------------------------------------------------------------------------------------------------------------------ F-78
 const SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
 const ENROLL = { api: 1, secret: SECRET, uri: `otpauth://totp/KariDNS:alice?secret=${SECRET}&issuer=KariDNS`, message: 'x' };

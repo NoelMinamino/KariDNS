@@ -319,7 +319,16 @@ export function createApp(env) {
       }
     });
   }
+  // Whoever the session is for owns the drafts and the flash.  Every way another person can come in (a sign-in at the form after a session that merely ended, a sign-in
+  // in another tab, the dialog of a 401, a write that found another person's token) ends in a change of the session: when the person is another one, what the first
+  // one had put together or was to be told goes (F-13; the explicit paths below do the same, this one is the net under all of them).
+  let owner = null;
   session.on('change', () => {
+    const id = session.state.me?.principal.id ?? null;
+    if (id !== null) {
+      if (owner !== null && owner !== id) { drafts.clear(); ctx.flash = null; }
+      owner = id;
+    }
     if (route === null) return;
     if (keyOf() !== drawnKey) {
       closeWarning();
