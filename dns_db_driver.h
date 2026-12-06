@@ -224,7 +224,7 @@ typedef int (*db_change_entry_cb)(void *ud, const db_change_entry_t *e);
  * again with db_change_pos_init() reads every row from the cursor on, which is never wrong, only more.  Members are for the driver; the
  * loader never interprets them. */
 #define DB_CHANGE_SNAP_MAX 1024             /* the text of a pg_snapshot (xmin:xmax:xip,...) kept in db_change_pos_t; a longer one is not kept */
-#define DB_CHANGE_IDENT_MAX 64              /* the identity of the server a kept position was read from (PostgreSQL: system identifier and start time) */
+#define DB_CHANGE_IDENT_MAX 96              /* the identity of the server a kept position was read from (PostgreSQL: system identifier, start time, last checkpoint) */
 typedef struct {
     uint64_t cursor;                        /* SQLite3: the highest seq consumed.  PostgreSQL: the xmin floor: transactions below it are consumed */
     uint64_t seq;                           /* PostgreSQL: seq consumed inside this drain (0 = at the start); SQLite3: unused */
@@ -235,15 +235,18 @@ typedef struct {
     uint64_t hw;
     char snap[DB_CHANGE_SNAP_MAX];
     char snap_next[DB_CHANGE_SNAP_MAX];     /* PostgreSQL: the snapshot of this drain's first page ("": too long to keep) */
-    char ident[DB_CHANGE_IDENT_MAX];        /* PostgreSQL: the server hw and snap were read from; another one (a restart, a failover that lost a WAL tail and reuses xids and
-                                             * seq values) drops them: one full read */
+    char ident[DB_CHANGE_IDENT_MAX];        /* PostgreSQL: the server hw and snap were read from (dns_db_pgsql.c SERVER_IDENT_SQL); another one (a restart, crash
+                                             * recovery, a failover that lost a WAL tail: xids and seq values given out again) drops them: one full read */
+    char ident_next[DB_CHANGE_IDENT_MAX];   /* PostgreSQL: the server of this drain's first page */
+    bool used;                              /* PostgreSQL: this drain left out what the drain before delivered (its ident was the server's) */
 } db_change_pos_t;
 static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->cursor = cursor;
     p->seq = 0;
     p->settle = 0;
     p->hw = 0;
-    p->snap[0] = p->snap_next[0] = p->ident[0] = '\0';
+    p->snap[0] = p->snap_next[0] = p->ident[0] = p->ident_next[0] = '\0';
+    p->used = false;
 }
 
 /* Assembles a manifest row from the rows of the join (one per domain and view).  Shared by both drivers; the row's strings are copies. */

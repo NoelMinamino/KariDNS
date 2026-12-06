@@ -11,6 +11,12 @@ const CHUNK = 5000;
 const RETRY_DUES = 16;                  // (recordFailure; scheduler.js backoff() is constant from the 7th failure on)
 const CHANGES_PAGE = 10000;             // rows of the change log read at a time
 const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text";
+// The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
+// identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
+// call pg_control_checkpoint(): then no position is kept.
+const SERVER_IDENT = `CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN
+  (CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END)
+  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint()) END`;
 
 export class PgDb {
   // Client: pg's Client class; conn: its options; schema: undefined or a checked schema name
@@ -50,11 +56,6 @@ export class PgDb {
     if (g.rows[0]?.ok !== true) {
       throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing (a database made before 0.7): apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}`);
     }
-    // the server this connection reached (system identifier when the role may read it, start time of the postmaster): a position kept from another one
-    // (a restart, a failover that lost a WAL tail and reuses its xids and seq values) is dropped (changesSince; the loader does the same, server_ident())
-    const si = await this.c.query(`SELECT CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system())
-      ELSE '' END || ':' || extract(epoch FROM pg_postmaster_start_time())::text AS ident`);
-    this.ident = si.rows[0]?.ident ?? null;
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
   }
@@ -240,17 +241,29 @@ export class PgDb {
   // would look committed and its rows below hw were skipped for good; snap is NULL then and every look reads every row from the cursor, as before.
   async changesSince(cursor) {
     const first = this.page === null;
-    const d = first && this.done !== null && this.done.cursor === cursor && this.done.ident === this.ident ? this.done : null;
-    const st = first ? { seq: '0', settle: null, hw: d ? d.hw : '0', snap: d ? d.snap : null, snapNext: null } : this.page;
+    const d = first && this.done !== null && this.done.cursor === cursor ? this.done : null;
+    const st = first ? { seq: '0', settle: null, hw: d ? d.hw : '0', snap: d ? d.snap : null, ident: d ? d.ident : null, snapNext: null, identNext: null, used: false } : this.page;
     const after = st.seq;
+    // (s: the snapshot and the identity of the server in the statement of the page; what the drain before handed out is left out only when $6, the
+    // identity it was read on, is this server's: ok)
     const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin,
-          CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS snap),
+          CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS snap, ${SERVER_IDENT} AS ident),
+        k AS (SELECT coalesce($6::text = s.ident, false) AS ok FROM s),
         w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint
-          AND (seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) ORDER BY seq LIMIT $3)
-      SELECT s.xmin, s.snap, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,
-    [cursor, after, this.changesPage, st.hw, st.snap]);
+          AND (NOT (SELECT ok FROM k) OR seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot))
+          ORDER BY seq LIMIT $3)
+      SELECT s.xmin, s.snap, s.ident, (SELECT ok FROM k) AS ok, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,
+    [cursor, after, this.changesPage, st.hw, st.snap, st.ident]);
     const xmin = r.rows[0].xmin;
-    if (first) st.snapNext = r.rows[0].snap ?? null;
+    const ok = r.rows[0].ok === true;
+    const id = r.rows[0].ident ?? null;
+    if (first) {
+      st.snapNext = r.rows[0].snap ?? null;
+      st.identNext = id;
+      st.used = ok;
+    } else if (ok !== st.used || id !== st.identNext) {
+      st.snapNext = null;                                        // another server within the drain: nothing of it is kept
+    }
     const rows = [];
     let count = 0;
     let last = after;
@@ -282,8 +295,9 @@ export class PgDb {
     for (const [seq, xid] of this.seen) if (BigInt(xid) < lim) this.seen.delete(seq);
     // what the drains so far handed out: every row up to the highest seq read whose transaction this drain's first snapshot saw committed (a row up to the
     // old hw that the old snapshot did not see was in this drain's window); a gap starts over
-    this.done = gap || st.snapNext === null ? null
-      : { cursor: next, hw: BigInt(last) > BigInt(st.hw) ? last : st.hw, snap: st.snapNext, ident: this.ident };
+    // (only what this drain read when the kept position was not used); a look on another server, without its identity or on a standby keeps nothing
+    this.done = gap || st.snapNext === null || st.identNext === null ? null
+      : { cursor: next, hw: st.used && BigInt(st.hw) > BigInt(last) ? st.hw : last, snap: st.snapNext, ident: st.identNext };
     return { rows, cursor: next, gap, more: false };
   }
 

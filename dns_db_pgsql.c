@@ -94,7 +94,6 @@ struct db_conn {
     bool has_reload_requests, has_server_status;    /* B11 */
     bool chan_reload;               /* B11: LISTEN karidns_reload (watch_requests) instead of karidns_changes */
     bool listen_failed;             /* LISTEN was refused (a standby): wait_fd() stays -1, the caller polls by timer */
-    char sident[DB_CHANGE_IDENT_MAX];   /* server_ident(): the server this connection reached ("" = not asked yet) */
     int soa_cover_idx;              /* records (domain_id) INCLUDE (name, content) WHERE type = 'SOA' ...: 0 unknown, 1 yes, -1 no */
     bool writable;                  /* M2: opened with open_write() (the session is not default_transaction_read_only) */
     bool in_wtxn;                   /* M2: w_begin() is open (in_snapshot is set too, so the reads of the zone work inside it) */
@@ -1506,21 +1505,31 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
 /* change log                                                                                                     */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* The server this connection reached, for a kept change-log position (db_change_pos_t ident): its system identifier (when the role may call
- * pg_control_system()) and the start time of its postmaster.  A restart, or a failover to a standby that had not received the last WAL (the promoted
- * server gives the lost xids and seq values to new transactions, which a kept position would take for delivered rows), is another server: the kept
- * position is dropped and the next read lists every row from the cursor.  Not the timeline (not yet raised right after a fast promote).  Asked once per
- * connection: a restart ends the connection. */
-static int server_ident(db_conn_t *c) {
-    if (c->sident[0] != '\0') return 0;
-    PGresult *r = NULL;
-    int ret = exec_rows(c, "SELECT CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END "
-                           "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text", 0, NULL, &r, "server identity");
-    if (ret != 0) return ret;
-    const char *v = PQgetisnull(r, 0, 0) ? ":" : PQgetvalue(r, 0, 0);
-    snprintf(c->sident, sizeof(c->sident), "%s", v);
-    PQclear(r);
-    return 0;
+/* The identity of the server a kept change-log position (db_change_pos_t hw, snap, ident) was read from, read in the same statement as the snapshot
+ * on every read (a pooler or a reconnect may reach another server).  A position is trusted only when this is the same, because a kept position says
+ * "every row up to hw whose xid this snapshot saw committed was delivered", which holds only while xids and seq values are never given out twice:
+ *   - crash recovery (a backend killed, restart_after_crash; also a crash of the host): a commit made with synchronous_commit = off whose WAL was not
+ *     flushed is lost, and its xid and seq are given out again.  The postmaster and its start time can stay; crash recovery ends with a checkpoint
+ *     (the end-of-recovery checkpoint), so checkpoint_lsn of pg_control_checkpoint() changes before any new transaction commits;
+ *   - a failover / promotion of a standby that had not received the last WAL: another server, another postmaster start time (a kept position is never
+ *     taken on a standby: no snapshot is kept in recovery, see pg_changes_page);
+ *   - a restore from a backup, point-in-time recovery, pg_rewind: each needs the server started again, so its start time changes (and recovery
+ *     ends with a checkpoint as well);
+ *   - a restart: the start time.
+ * Any regular checkpoint changes checkpoint_lsn too: one full read per checkpoint interval, the price of the rule.  The system identifier is added when
+ * the role may call pg_control_system().  When the role may not call pg_control_checkpoint() (it is not executable by every role on every version), the
+ * identity is NULL and no position is kept at all: every read lists every row from its cursor, as before F-50.  Not the timeline: it is not yet raised
+ * right after a fast promotion. */
+#define SERVER_IDENT_SQL \
+    "CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN " \
+    "(CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END) " \
+    "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint()) END"
+
+/* copies an identity cell (NULL, or too long to keep: "", which keeps nothing) */
+static void ident_cell(PGresult *r, int row, int col, char *out, size_t n) {
+    const char *v = PQgetisnull(r, row, col) ? "" : PQgetvalue(r, row, col);
+    if (strlen(v) < n) memcpy(out, v, strlen(v) + 1);
+    else out[0] = '\0';
 }
 
 /* the xmin of the current snapshot (the cursor), as an unsigned number */
@@ -1594,24 +1603,23 @@ static int pg_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
         return DB_ERR_UNAVAILABLE;
     }
     const uint64_t after = pos->cursor;
-    int ret = server_ident(c);
-    if (ret != 0) return ret;
-    const bool known = pos->hw > 0 && pos->snap[0] != '\0' && strcmp(pos->ident, c->sident) == 0;
     uint64_t xmin = 0;
-    char snap[DB_CHANGE_SNAP_MAX];
-    {
+    char snap[DB_CHANGE_SNAP_MAX], ident[DB_CHANGE_IDENT_MAX];
+    {   /* (one statement; the reads below are in the same transaction, so on the same server) */
         PGresult *r = NULL;
-        int rc = exec_rows(c, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END",
-                           0, NULL, &r, "changes cursor");
+        int rc = exec_rows(c, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END, "
+                              SERVER_IDENT_SQL, 0, NULL, &r, "changes cursor");
         if (rc != 0) return rc;
         bool bad = false;
         xmin = cell_u64(c, r, 0, 0, &bad);
-        const char *sn = PQgetisnull(r, 0, 1) ? "" : PQgetvalue(r, 0, 1);
-        if (strlen(sn) < sizeof(snap)) memcpy(snap, sn, strlen(sn) + 1);
-        else snap[0] = '\0';                                       /* (too long to keep: the next read lists every row) */
+        ident_cell(r, 0, 1, snap, sizeof(snap));                    /* (too long to keep: the next read lists every row) */
+        ident_cell(r, 0, 2, ident, sizeof(ident));
         PQclear(r);
         if (bad) return -1;
     }
+    /* the position of the read before counts only on the server it was read from (SERVER_IDENT_SQL) */
+    const bool known = pos->hw > 0 && pos->snap[0] != '\0' && pos->ident[0] != '\0' && strcmp(pos->ident, ident) == 0;
+    int ret = 0;
     char p[32], p2[32];
     snprintf(p, sizeof(p), "%llu", (unsigned long long)after);
     snprintf(p2, sizeof(p2), "%llu", known ? (unsigned long long)pos->hw : 0ull);
@@ -1640,10 +1648,10 @@ static int pg_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
     if (ret == 0) {                                                /* the position of this read: what it delivered, for the next one */
         const uint64_t hw = known && pos->hw > l.top ? pos->hw : l.top;
         db_change_pos_init(pos, xmin);
-        if (snap[0] != '\0' && hw > 0) {
+        if (snap[0] != '\0' && ident[0] != '\0' && hw > 0) {
             pos->hw = hw;
             memcpy(pos->snap, snap, sizeof(pos->snap));
-            memcpy(pos->ident, c->sident, sizeof(pos->ident));
+            memcpy(pos->ident, ident, sizeof(pos->ident));
         }
     }
     return ret;
@@ -1862,34 +1870,41 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
      * xids of the primary in the snapshot's subxip, and pg_current_snapshot() shows only xip, which is then empty (primary 739:741:739, standby
      * 739:741:), so a transaction still open on the primary would look committed and its rows below hw were skipped for good once it committed.
      * sn is NULL there, and every drain on a standby reads every row from the cursor, as before. */
+    /* (x: the snapshot and the identity of the server, SERVER_IDENT_SQL, in the statement of the page; the rows the drain before delivered are left out
+     * only when $6, the identity it was read on, is this server's: ok) */
     static const char sql[] =
-        "WITH w AS (SELECT seq, domain_id, xid::text::bigint AS xi FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint "
-        "AND (seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) ORDER BY seq LIMIT $3::bigint), "
+        "WITH x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS sn, "
+        SERVER_IDENT_SQL " AS id), "
+        "k AS (SELECT coalesce($6::text = x.id, false) AS ok FROM x), "
+        "w AS (SELECT seq, domain_id, xid::text::bigint AS xi FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint "
+        "AND (NOT (SELECT ok FROM k) OR seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) "
+        "ORDER BY seq LIMIT $3::bigint), "
         "a AS (SELECT domain_id, seq, min(seq) OVER () AS mn, max(seq) OVER () AS mx, count(*) OVER () AS cnt, "
-        "max(seq) OVER (PARTITION BY domain_id) AS dm, min(xi) OVER (PARTITION BY domain_id) AS xl, max(xi) OVER (PARTITION BY domain_id) AS xh FROM w), "
-        "x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS sn) "
-        "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn "
+        "max(seq) OVER (PARTITION BY domain_id) AS dm, min(xi) OVER (PARTITION BY domain_id) AS xl, max(xi) OVER (PARTITION BY domain_id) AS xh FROM w) "
+        "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn, x.id, (SELECT ok FROM k) "
         "FROM x LEFT JOIN a ON a.seq = a.dm ORDER BY a.seq";
-    int ret = server_ident(c);                                     /* (a kept position of another server, or of this one before a restart, is dropped) */
-    if (ret != 0) return ret;
-    const bool known = pos->hw > 0 && pos->snap[0] != '\0' && strcmp(pos->ident, c->sident) == 0;
+    const bool kept = pos->hw > 0 && pos->snap[0] != '\0' && pos->ident[0] != '\0';
     char p1[32], p2[32], p3[32], p4[32];
     snprintf(p1, sizeof(p1), "%llu", (unsigned long long)pos->cursor);
     snprintf(p2, sizeof(p2), "%llu", (unsigned long long)pos->seq);
     snprintf(p3, sizeof(p3), "%u", limit);
-    snprintf(p4, sizeof(p4), "%llu", known ? (unsigned long long)pos->hw : 0ull);
-    const char *pv[5] = { p1, p2, p3, p4, known ? pos->snap : NULL };
+    snprintf(p4, sizeof(p4), "%llu", kept ? (unsigned long long)pos->hw : 0ull);
+    const char *pv[6] = { p1, p2, p3, p4, kept ? pos->snap : NULL, kept ? pos->ident : NULL };
     PGresult *r = NULL;
-    ret = rs_exec(c, RS_CHANGES, sql, 5, pv, &r, "changes_page");
+    int ret = rs_exec(c, RS_CHANGES, sql, 6, pv, &r, "changes_page");
     if (ret != 0) return ret;
     bool first = pos->seq == 0, bad = false;
     uint64_t xmin = cell_u64(c, r, 0, 6, &bad);
     uint64_t settle = first ? xmin : pos->settle;
-    if (first) {                                                   /* this drain's snapshot, for the next drain ("" when it does not fit: that one reads every row) */
-        const char *sn = PQgetisnull(r, 0, 9) ? "" : PQgetvalue(r, 0, 9);
-        const size_t sl = strlen(sn);
-        if (sl < sizeof(pos->snap_next)) memcpy(pos->snap_next, sn, sl + 1);
-        else pos->snap_next[0] = '\0';
+    const bool ok = cell_true(r, 0, 11);                           /* the kept position was used on this page */
+    char id[DB_CHANGE_IDENT_MAX];
+    ident_cell(r, 0, 10, id, sizeof(id));
+    if (first) {                                                   /* this drain's snapshot and server, for the next drain ("": it reads every row) */
+        ident_cell(r, 0, 9, pos->snap_next, sizeof(pos->snap_next));
+        memcpy(pos->ident_next, id, sizeof(pos->ident_next));
+        pos->used = ok;
+    } else if (ok != pos->used || strcmp(id, pos->ident_next) != 0) {
+        pos->snap_next[0] = '\0';                                  /* another server within the drain: nothing of it is kept */
     }
     uint64_t mx = pos->seq;
     int64_t cnt = 0;
@@ -1934,16 +1949,16 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
         pos->cursor = settle > pos->cursor ? settle : pos->cursor;
         /* what the drains so far delivered, for the next one: every row up to the highest seq read whose transaction this drain's first snapshot saw
          * committed (the rows up to the old hw that the old snapshot did not see were in this drain's window).  Without the snapshot nothing is known. */
-        if (pos->snap_next[0] != '\0') {
-            if (!known) pos->hw = 0;
+        if (pos->snap_next[0] != '\0' && pos->ident_next[0] != '\0') {
+            if (!pos->used) pos->hw = 0;                           /* (the kept position was not used: what this drain read is all it knows) */
             if (mx > pos->hw) pos->hw = mx;
             memcpy(pos->snap, pos->snap_next, sizeof(pos->snap));
-            memcpy(pos->ident, c->sident, sizeof(pos->ident));
+            memcpy(pos->ident, pos->ident_next, sizeof(pos->ident));
         } else {
             pos->hw = 0;
             pos->snap[0] = pos->ident[0] = '\0';
         }
-        pos->snap_next[0] = '\0';
+        pos->snap_next[0] = pos->ident_next[0] = '\0';
         pos->seq = pos->settle = 0;
     }
     return 0;

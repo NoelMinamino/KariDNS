@@ -52,8 +52,6 @@ test('open: schema, the tables are checked, LISTEN karidns_changes on a connecti
   assert.equal(last(listener)[0], 'LISTEN karidns_changes');
   // 0.7: the column signed_generation (and karidns_zone_state) are looked for
   assert.ok(main.log.some(([t]) => /attname = 'signed_generation'/.test(t) && /to_regclass\('karidns_zone_state'\) IS NOT NULL/.test(t)));
-  // and the identity of the server (a position of the change log is kept for it only)
-  assert.ok(main.log.some(([t]) => /pg_control_system\(\)/.test(t) && /pg_postmaster_start_time/.test(t)));
   const t = await open(undefined);
   assert.ok(!FakeClient.all.some((c) => c.log.some(([q]) => /search_path/.test(q))));
   void t;
@@ -241,12 +239,12 @@ test('0.7: the change log is read in pages, the cursor moves when a drain ends, 
     return { rows: w.length ? w.map((r) => ({ xmin, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, seq: null, domainId: null, xid: null }] };
   };
   let r = await db.changesSince('500');
-  assert.match(main.log.at(-2)[0], /WHERE xid >= \$1::xid8 AND seq > \$2::bigint AND \(seq > \$4::bigint OR .* ORDER BY seq LIMIT \$3/);
-  assert.deepEqual(main.log.at(-2)[1], ['500', '0', 2, '0', null], 'nothing handed out before: every row (hw 0, no snapshot)');
+  assert.match(main.log.at(-2)[0], /WHERE xid >= \$1::xid8 AND seq > \$2::bigint AND \(NOT \(SELECT ok FROM k\) OR seq > \$4::bigint OR .* ORDER BY seq LIMIT \$3/);
+  assert.deepEqual(main.log.at(-2)[1], ['500', '0', 2, '0', null, null], 'nothing handed out before: every row (hw 0, no snapshot)');
   assert.deepEqual([r.rows.map((x) => x.seq), r.more, r.cursor, r.gap], [[1, 2], true, '500', false], 'a full page: more, the cursor stays');
   xmin = '520';
   r = await db.changesSince('500');
-  assert.deepEqual(last(main)[1], ['500', '2', 2, '0', null], 'the next page starts after the last seq');
+  assert.deepEqual(last(main)[1], ['500', '2', 2, '0', null, null], 'the next page starts after the last seq');
   assert.deepEqual([r.rows.map((x) => x.seq), r.more, r.cursor], [[3], false, '510'], 'the drain ends: the xmin of its first page');
   r = await db.changesSince('510');
   assert.deepEqual([r.rows, r.more, r.cursor, r.gap], [[], false, '520', false]);
@@ -264,7 +262,7 @@ const cq = (c) => c.log.filter(([t]) => /pg_snapshot_xip/.test(t)).at(-1)[1];
 
 // a fake karidns_changes that applies the visibility rules: rows of transactions in `open` are not seen, the snapshot is xmin:xmax:xip
 function snapLog() {
-  const s = { log: [], open: new Set(), next: 600, queries: 0, served: 0 };
+  const s = { log: [], open: new Set(), next: 600, queries: 0, served: 0, ident: 'S:1:0/1' };
   s.xmin = () => String(s.open.size ? Math.min(...[...s.open].map(Number)) : s.next);
   s.snap = () => `${s.xmin()}:${s.next}:${[...s.open].sort().join(',')}`;
   const seenBy = (snap, xid) => {
@@ -275,11 +273,12 @@ function snapLog() {
   s.script = (text, p) => {
     if (/min\(seq\)/.test(text)) return { rows: [{ mn: '1', below: true }] };
     s.queries++;
+    const ok = p[5] !== null && p[5] === s.ident;                // (the kept position is used only on the server it was read on)
     const w = s.log.filter((r) => !s.open.has(r.xid) && BigInt(r.xid) >= BigInt(p[0]) && r.seq > Number(p[1])
-      && (r.seq > Number(p[3]) || (p[4] !== null && !seenBy(p[4], r.xid)))).slice(0, p[2]);
+      && (!ok || r.seq > Number(p[3]) || (p[4] !== null && !seenBy(p[4], r.xid)))).slice(0, p[2]);
     s.served += w.length;
-    const xmin = s.xmin(), snap = s.snap();
-    return { rows: w.length ? w.map((r) => ({ xmin, snap, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, snap, seq: null, domainId: null, xid: null }] };
+    const xmin = s.xmin(), snap = s.snap(), ident = s.ident;
+    return { rows: w.length ? w.map((r) => ({ xmin, snap, ident, ok, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, snap, ident, ok, seq: null, domainId: null, xid: null }] };
   };
   return s;
 }
@@ -298,9 +297,19 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   for (let i = 0; i < 3; i++) {
     r = await db.changesSince(r.cursor);
     assert.deepEqual(r.rows, []);
-    assert.deepEqual(cq(main).slice(3), ['3', '600:603:600'], 'the next drain names what was handed out: seq up to 3 and the snapshot it was read in');
+    assert.deepEqual(cq(main).slice(3), ['3', '600:603:600', 'S:1:0/1'], 'the next drain names what was handed out: seq up to 3, the snapshot and the server it was read on');
   }
   assert.equal(s.served, 0, 'polls while the transaction stays open read no row again (before: seq 2 and 3 at every poll)');
+  assert.match(main.log.filter(([t]) => /pg_snapshot_xip/.test(t)).at(-1)[0], /pg_control_checkpoint\(\)/, 'the identity is read with the snapshot');
+  // crash recovery (it ends with a checkpoint), a restart, a failover: the identity of the server changed, so the kept position is not used
+  s.ident = 'S:1:0/2';
+  s.served = 0;
+  r = await db.changesSince(r.cursor);
+  assert.equal(s.served, 2, 'another identity: every row from the cursor again (seq 2 and 3)');
+  assert.equal(db.done.ident, 'S:1:0/2');
+  s.served = 0;
+  r = await db.changesSince(r.cursor);
+  assert.equal(s.served, 0, '...and kept again for it');
   // a new commit is read, once
   s.log.push({ seq: 4, xid: '603', d: 13 });
   s.next = 604;
@@ -311,13 +320,6 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   s.served = 0;
   r = await db.changesSince(r.cursor);
   assert.deepEqual([r.rows.map((x) => x.seq), r.cursor, s.served], [[1], '604', 1]);
-  // a restart or a failover (open() asked the server again): the position kept from another server is dropped
-  db.ident = 'other:1';
-  await db.changesSince(r.cursor);
-  assert.deepEqual(cq(main).slice(3), ['0', null], 'another server: every row from the cursor');
-  assert.equal(db.done.ident, 'other:1');
-  await db.changesSince(db.done.cursor);
-  assert.notDeepEqual(cq(main).slice(3), ['0', null], '...and kept again for that server');
   // a drain that ends in a gap forgets what it knew: the next one reads every row from its cursor
   db.done = { cursor: '604', hw: '4', snap: '604:604:' };
   FakeClient.script = (text, p) => (/min\(seq\)/.test(text) ? { rows: [{ mn: '7', below: false }] } : s.script(text, p));
@@ -335,12 +337,18 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   await db.changesSince('604');
   assert.equal(db.done, null, 'a look on a standby keeps nothing');
   await db.changesSince('604');
-  assert.deepEqual(cq(main).slice(3), ['0', null], '...so the next one reads every row');
+  assert.deepEqual(cq(main).slice(3), ['0', null, null], '...so the next one reads every row');
+  // a role that may not call pg_control_checkpoint(): no identity, nothing is kept
+  FakeClient.script = s.script;
+  s.ident = null;
+  await db.changesSince('604');
+  assert.equal(db.done, null, 'no identity: nothing kept');
+  s.ident = 'S:1:0/2';
   // a cursor that is not the one the last drain ended at uses nothing of it
   db.done = { cursor: '1', hw: '4', snap: '1:1:' };
   FakeClient.script = s.script;
   await db.changesSince('604');
-  assert.deepEqual(cq(main).slice(3), ['0', null]);
+  assert.deepEqual(cq(main).slice(3), ['0', null, null]);
 });
 
 test('waiting for a change: a notification wakes it, so does the timeout, close releases every waiter', async () => {

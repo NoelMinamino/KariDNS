@@ -558,10 +558,13 @@ the loader, a pass or a failed drain the next drain reads every row from the
 cursor once; so does a drain on a hot standby, whose snapshots do not list the
 running transactions, and the first drain after the server was restarted or
 another server took over: a position is kept with the identity of the server,
-its system identifier and start time). The same holds with \fBstore none\fR (the
-legacy protocol: each load reads the change log once, \fBchanges_since\fR). A
-plain PowerDNS database without \fBkaridns_changes\fR has no change log to read
-and is not affected.
+read with the snapshot: its system identifier, start time and last checkpoint,
+so that crash recovery, which ends with a checkpoint and may give the xids and
+seq values of lost commits out again, drops it too; a role that may not call
+\fBpg_control_checkpoint()\fR keeps no position at all). The same holds with
+\fBstore none\fR (the legacy protocol: each load reads the change log once,
+\fBchanges_since\fR). A plain PowerDNS database without \fBkaridns_changes\fR
+has no change log to read and is not affected.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
 identity differs, the database file was replaced, \fBkarictl reload \-force\fR)

@@ -236,6 +236,49 @@ if [ -n "$SB" ]; then
     sb_stop
 fi
 
+echo "== crash recovery (optional, a private cluster): a commit whose WAL was lost gives its xid and seq out again; the position kept before is not used"
+# Never the test server: the crash restarts every backend of its cluster.  The cluster is made here (initdb, pg_ctl) with wal_writer_delay = 10 s, so that a
+# commit with synchronous_commit = off is still unflushed when a backend is killed; test_db_pgsql does the rest (KARIDNS_TEST_PG_CRASH, review of #424).
+TDP=${TEST_DB_PGSQL:-./test_db_pgsql}
+CR=""
+cr_stop() { [ -n "$CR" ] && [ -f "$CR/postmaster.pid" ] && as_pg pg_ctl -D "$CR" -m immediate -w stop > /dev/null 2>&1; }
+cleanup() { sb_stop; cr_stop; pg_cleanup; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi; }
+if ! command -v initdb > /dev/null 2>&1 || ! command -v pg_ctl > /dev/null 2>&1; then
+    echo "  [SKIP] initdb or pg_ctl is not installed"
+elif [ ! -x "$TDP" ]; then
+    echo "  [SKIP] $TDP is not built"
+else
+    CR=$T/cr
+    mkdir "$CR" && { [ -z "$PG_AS" ] || chown "$PG_AS" "$CR"; } && chmod 700 "$CR"
+    [ -n "$PG_AS" ] && { cp "$TDP" "$T/test_db_pgsql_cr" && chmod 755 "$T/test_db_pgsql_cr" && TDP=$T/test_db_pgsql_cr; }
+    CRPORT=""
+    if as_pg initdb -D "$CR" -A trust > "$T/cr.err" 2>&1; then
+        printf "listen_addresses = ''\nunix_socket_directories = '%s'\nwal_writer_delay = 10000\nrestart_after_crash = on\n" "$CR" > "$T/cr.conf"
+        as_pg sh -c "cat '$T/cr.conf' >> '$CR/postgresql.conf'"
+        for p in 0 1 2 3 4 5 6 7; do
+            CRPORT=$((20000 + ($$ + 4099 + p * 977) % 20000))
+            as_pg pg_ctl -D "$CR" -o "-p $CRPORT" -l "$CR/server.log" -w -t 60 start > /dev/null 2>&1 && break
+            CRPORT=""
+        done
+    fi
+    if [ -z "$CRPORT" ]; then
+        echo "  [SKIP] the private cluster did not start: $(tail -2 "$T/cr.err" "$CR/server.log" 2>/dev/null | tr '\n' ' ' | head -c 200)"
+    else
+        CRC="host=$CR port=$CRPORT dbname=postgres"
+        as_pg psql -X -q "$CRC" -c "CREATE DATABASE k" > /dev/null
+        CRC="host=$CR port=$CRPORT dbname=k"
+        as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -f tests/db/pdns_schema.pgsql.sql > /dev/null 2>&1
+        as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -f db/karidns_ext.pgsql.sql > /dev/null 2>&1
+        as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -c "INSERT INTO domains (id, name, type) VALUES (100, 'a.test', 'NATIVE'), (200, 'b.test', 'NATIVE'), (300, 'c.test', 'NATIVE');
+            INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'SOA', 'ns1.' || name || ' h.' || name || ' 1 3600 600 86400 300', 300 FROM domains" > /dev/null
+        printf '%s\n' "$CRC" > "$T/cic"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/cic"; chmod 600 "$T/cic"
+        as_pg env KARIDNS_TEST_PG_CRASH="$T/cic" "$TDP" > "$T/o/tcr.out" 2>&1
+        has "test_db_pgsql on a crash restart: the commit after it is listed, the identity of the server changed" tcr.out '^[0-9]+ checks, 0 failed$'
+        grep -E "FAIL" "$T/o/tcr.out" | head -5 | sed 's/^/         /'
+        cr_stop
+    fi
+fi
+
 echo "== a plain PowerDNS schema: no karidns_zone_state"
 fresh
 pq "INSERT INTO domains (name, type) VALUES ('plain1.test', 'NATIVE'), ('plain2.test', 'NATIVE');

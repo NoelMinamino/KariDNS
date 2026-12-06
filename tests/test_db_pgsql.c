@@ -3205,9 +3205,105 @@ static int test_standby(const char *file) {
     return g_failed ? 1 : 0;
 }
 
+/* KARIDNS_TEST_PG_CRASH=FILE (tests/run_db_pg_manifest_test.sh, its optional private cluster with wal_writer_delay = 10 s; never the shared test server:
+ * the crash restarts every backend of the cluster): only this.  A commit made with synchronous_commit = off whose WAL is lost in a crash restart
+ * (restart_after_crash: the postmaster and its start time stay) gives its xid and seq out again; the position kept before the crash would take the next
+ * commit for a delivered row (review of #424).  Crash recovery ends with a checkpoint: the identity of the server changes, the position is not used. */
+static int crash_exec(PGconn *pc, const char *sql, char *out, size_t n) {
+    PGresult *r = PQexec(pc, sql);
+    const int st = PQresultStatus(r);
+    int ok = st == PGRES_TUPLES_OK || st == PGRES_COMMAND_OK;
+    if (out && n) snprintf(out, n, "%s", st == PGRES_TUPLES_OK && PQntuples(r) > 0 ? PQgetvalue(r, 0, 0) : "");
+    PQclear(r);
+    return ok;
+}
+static int test_crash(const char *file) {
+    printf("crash recovery: the position kept before it is not used after it\n");
+    char ci[600] = "";
+    FILE *f = fopen(file, "r");
+    if (!f || !fgets(ci, sizeof(ci), f)) {
+        if (f) fclose(f);
+        CHECK_MSG(0, "cannot read %s", file);
+        return 1;
+    }
+    fclose(f);
+    ci[strcspn(ci, "\r\n")] = '\0';
+    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    char err[DB_ERRLEN], v[64];
+    db_conn_t *c = NULL;
+    CHECK_MSG(D->open(&c, &src, err, sizeof(err)) == 0 && c, "open: %s", err);
+    PGconn *t1 = PQconnectdb(ci), *t2 = PQconnectdb(ci);
+    if (!c || PQstatus(t1) != CONNECTION_OK || PQstatus(t2) != CONNECTION_OK) {
+        CHECK_MSG(0, "connections: %s", PQerrorMessage(t1));
+        return 1;
+    }
+    db_schema_info_t si;
+    memset(&si, 0, sizeof(si));
+    CHECK(D->check_schema(c, &si) == 0 && si.has_changes);
+    uint64_t start = 0;
+    CHECK(D->current_cursor(c, &start) == 0);
+    db_change_pos_t pos;
+    db_change_pos_init(&pos, start);
+    CHECK(crash_exec(t1, "BEGIN", NULL, 0) && crash_exec(t1, "UPDATE records SET ttl = 301 WHERE domain_id = 100", NULL, 0));   /* holds the xmin */
+    CHECK(crash_exec(t1, "SELECT pg_backend_pid()", v, sizeof(v)));
+    const pid_t victim = (pid_t)atoi(v);
+    bool more = false, gap = false;
+    cpg_t d1 = {0}, d2 = {0}, d3 = {0};
+    CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d1, &more, &gap) == 0 && !gap);
+    /* durable commits until the sequence of the log has no value logged ahead (the next nextval writes a new WAL record), then a checkpoint */
+    char seq[200] = "";
+    CHECK(crash_exec(t2, "SELECT pg_get_serial_sequence('karidns_changes', 'seq')", seq, sizeof(seq)));
+    char q[300];
+    snprintf(q, sizeof(q), "SELECT log_cnt FROM %s", seq);
+    for (int i = 0; i < 100; i++) {
+        CHECK(crash_exec(t2, q, v, sizeof(v)));
+        if (strcmp(v, "0") == 0) break;
+        crash_exec(t2, "UPDATE records SET ttl = ttl + 1 WHERE domain_id = 200", NULL, 0);
+    }
+    CHECK(crash_exec(t2, "SELECT pg_switch_wal()", NULL, 0) && crash_exec(t2, "CHECKPOINT", NULL, 0));
+    CHECK(crash_exec(t2, "SET synchronous_commit = off", NULL, 0) && crash_exec(t2, "UPDATE records SET ttl = 555 WHERE domain_id = 200", NULL, 0));   /* X: its WAL is lost */
+    CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d2, &more, &gap) == 0 && cpg_find(&d2, 200) >= 0);
+    CHECK_MSG(pos.hw > 0 && pos.ident[0] != '\0', "a position is kept before the crash (hw %llu, ident '%s')", (unsigned long long)pos.hw, pos.ident);
+    char before[DB_CHANGE_IDENT_MAX];
+    snprintf(before, sizeof(before), "%s", pos.ident);
+    CHECK(kill(victim, SIGKILL) == 0);                             /* crash restart: every backend ends, the postmaster stays */
+    PQfinish(t1);
+    PQfinish(t2);
+    D->close(c);
+    c = NULL;
+    PGconn *t3 = NULL;
+    for (int i = 0; i < 100; i++) {                                /* (up to 20 s for crash recovery) */
+        t3 = PQconnectdb(ci);
+        if (PQstatus(t3) == CONNECTION_OK && crash_exec(t3, "SELECT 1", NULL, 0)) break;
+        PQfinish(t3);
+        t3 = NULL;
+        usleep(200000);
+    }
+    CHECK_MSG(t3 != NULL, "the cluster is not back after the crash");
+    if (!t3) return 1;
+    CHECK(crash_exec(t3, "SELECT count(*) FROM records WHERE ttl = 555", v, sizeof(v)) && strcmp(v, "0") == 0);     /* X is gone */
+    CHECK(crash_exec(t3, "UPDATE records SET ttl = 999 WHERE domain_id = 300", NULL, 0));                              /* takes X's xid and seq */
+    CHECK_MSG(D->open(&c, &src, err, sizeof(err)) == 0 && c, "open after the crash: %s", err);
+    if (c) {
+        CHECK(D->check_schema(c, &si) == 0);
+        CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d3, &more, &gap) == 0);
+        CHECK_MSG(cpg_find(&d3, 300) >= 0, "the commit after the crash is listed (%zu entries; identity before '%s', now '%s')", d3.n, before, pos.ident);
+        CHECK(strcmp(before, pos.ident) != 0);
+        D->close(c);
+    }
+    PQfinish(t3);
+    cpg_free(&d1);
+    cpg_free(&d2);
+    cpg_free(&d3);
+    printf("\n%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     const char *sbf = getenv("KARIDNS_TEST_PG_STANDBY");
     if (sbf && *sbf) return test_standby(sbf);
+    const char *crf = getenv("KARIDNS_TEST_PG_CRASH");
+    if (crf && *crf) return test_crash(crf);
     snprintf(g_root, sizeof(g_root), "%s", argc > 1 ? argv[1] : "tests/db");
     const char *pg = getenv("KARIDNS_TEST_PG");
     snprintf(g_maint, sizeof(g_maint), "%s", pg && *pg ? pg : "dbname=postgres");
