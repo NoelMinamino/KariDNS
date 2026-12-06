@@ -329,10 +329,10 @@ run_check "Oversized response from upstream returns full response when client qu
     "$DAG @127.0.0.1 -p $PORT large.tc-test.example TXT +tcp +timeout=2 +tries=1" \
     "ANSWER: 10"
 
-# Scenario 10: NOTIFY and UPDATE return NOTIMP
-run_check "NOTIFY to forward zone is rejected with NOTIMP" \
+# Scenario 10: NOTIFY returns NOTAUTH (BIND 9.20: a forward zone takes no NOTIFY), UPDATE NOTIMP
+run_check "NOTIFY to forward zone is rejected with NOTAUTH" \
     "$DAG @127.0.0.1 -p $PORT ttl-test.example SOA +opcode=NOTIFY +timeout=1" \
-    "NOTIMP"
+    "NOTAUTH"
 
 run_check "UPDATE to forward zone is rejected with NOTIMP" \
     "$DAG @127.0.0.1 -p $PORT ttl-test.example SOA +opcode=UPDATE +timeout=1" \

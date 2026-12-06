@@ -87,6 +87,8 @@ void xfr_store_expired(uint64_t *expired, uint64_t *stale, uint64_t *servfail);
 #ifdef KARIDNS_UNIT_TEST
 /* tests: the restore thread calls this before every entry it restores (a test holds it there, or stops it); the queue's walk is asked for again */
 extern void (*_Atomic xfr_store_test_restore_hook)(struct zone_db_entry_s *e);
+/* tests: the restore of the zone of this name (absolute, as the entry's domain) reads its copy as if no memory were left (-ENOMEM) */
+extern const char *_Atomic xfr_store_test_read_enomem;
 /* tests: the time the item in work may take beyond the safety net's 30 s (what the restore thread sets from the size of the image it reads) */
 void xfr_store_test_item_allow(int64_t ms);
 #endif
