@@ -2688,6 +2688,13 @@ STATIC_TEST bool reply_seq_later(uint32_t cur, uint32_t s) {
   return d != 0 && d < REPLY_SEQ_HALF;
 }
 
+/* The number after s, modulo 2^24, never 0: 0 is the number of a frame that is not counted (the asynchronous threads, the admission off), and the
+ * router skips it (run_frontend_router()).  (External audit F-54: frame 0 at the wrap was never handed back, so a burst ending on it left a depth
+ * of 1 and the admission closed for good after REPLY_ADMIT_MS.)  Across the wrap a depth counts one frame too many until the router passes it */
+STATIC_TEST uint32_t reply_seq_next(uint32_t s) {
+  const uint32_t n = (s + 1u) & REPLY_SEQ_MASK;
+  return n ? n : 1u;
+}
 
 /* Router f took worker w's frames up to number seq (sent at ms), after reply_seen_publish() (router f is the only writer of the entry).  Never back,
  * as the time: an earlier number does not replace the entry, except with a later ms (a new life of the sender, numbering from 1 again) or an entry
@@ -2933,10 +2940,12 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   /* (depth-bounded admission: a worker thread numbers its frames after the last one that went; any other thread, or the admission off: 0) */
   reply_age_t *const sq = now_ms != 0 && t_reply_seq_on && fd >= 0 ? reply_age_of(fd) : NULL;
   const uint32_t seq0 = sq ? sq->seq : 0;
+  uint32_t num = seq0;
   for (int i = 0; i < n; i++) {
     udp_ipc_t *const h = (udp_ipc_t *)iov[i].iov_base;
     h->sent_ms = now_ms;
-    udp_ipc_seq_put(h, sq ? (seq0 + (uint32_t)i + 1u) & REPLY_SEQ_MASK : 0);
+    if (sq) num = reply_seq_next(num);
+    udp_ipc_seq_put(h, sq ? num : 0);
   }
   udp_ipc_group_t g[UDP_BATCH_SIZE];
   const int ng = udp_ipc_pack(iov, n, g_ipc_pack_max, g);

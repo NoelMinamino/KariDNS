@@ -2212,6 +2212,7 @@ extern _Thread_local bool t_reply_seq_on;
 extern _Thread_local int t_ipcw_worker;
 reply_age_t *reply_age_of(int fd);
 bool reply_seq_later(uint32_t cur, uint32_t s);
+uint32_t reply_seq_next(uint32_t s);
 void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms);
 uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
 uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);

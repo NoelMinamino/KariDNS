@@ -3332,6 +3332,18 @@ static void test_reply_depth(void) {
     fq_set(1, 0, 0);
     assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 1 && qa->seq == 6 && qa->sent == 6);   /* (nothing went: nothing changes) */
     fq_hard_idx = -1;
+    /* external audit F-54: a frame is never numbered 0 (the router skips 0, the number of uncounted frames): after fffffe come ffffff, 1, 2; the
+     * router's 2 leaves a depth of 0 (with a frame 0 at the end of a burst the depth stayed 1 for good) */
+    assert(reply_seq_next(5) == 6 && reply_seq_next(0xFFFFFEu) == 0xFFFFFFu && reply_seq_next(0xFFFFFFu) == 1 && reply_seq_next(0) == 1);
+    qa->seq = 0xFFFFFEu; qa->sent = 100;
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 3) == 0 && fq_n == 3 && fq_seq[0] == 0xFFFFFFu && fq_seq[1] == 1 && fq_seq[2] == 2 && qa->seq == 2);
+    assert(reply_seq_depth(qa, 2) == 0 && reply_seq_depth(qa, 0xFFFFFFu) == 3);   /* (across the wrap one too many until the router passes it) */
+    qa->seq = 0xFFFFFEu;
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_seq[0] == 0xFFFFFFu && qa->seq == 0xFFFFFFu);
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_seq[0] == 1 && qa->seq == 1);
     memset(qa, 0, sizeof(*qa));
     g_ipc_sendmsg_fn = saved;
     g_ipc_pack_max = saved_max;
