@@ -1270,7 +1270,7 @@ static void test_engine_helper_edges(void) {
     free(mi);
 
     /* attach_nsec3_record with no RR */
-    const zone_image_rr_t *att[8] = {0}; int ac = 0;
+    const zone_image_rr_t *att[DENIAL_ATTACHED_MAX] = {0}; int ac = 0;
     assert(attach_nsec3_record(zi, ZONE_IMAGE_NONE, res, sizeof(res), &off, &cc, &cnt, att, &ac));
     zone_arena_destroy(&z);
 

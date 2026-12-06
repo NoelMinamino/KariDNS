@@ -668,6 +668,7 @@ static void *notify_tcp_thread(void *arg) {
     if (attempt < job->tries) syslog(LOG_NOTICE, "[Notify] zone '%s': NOTIFY to %s over TCP failed: %s: retrying over TCP", p->domain, a, why);
     else syslog(LOG_WARNING, "[Notify] zone '%s': NOTIFY to %s over TCP failed: %s", p->domain, a, why);
   }
+  OPENSSL_cleanse(job, sizeof(*job));   /* (job->p holds the TSIG secret, as every other holder of a notify_pending_t wipes it) */
   free(job);
   atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
   return NULL;
@@ -695,6 +696,7 @@ static int notify_tcp_start(const notify_pending_t *p) {
   int rc = pthread_create(&tid, &attr, notify_tcp_thread, job);
   pthread_attr_destroy(&attr);
   if (rc != 0) {
+    OPENSSL_cleanse(job, sizeof(*job));   /* (job->p holds the TSIG secret, as every other holder of a notify_pending_t wipes it) */
     free(job);
     atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
     syslog(LOG_ERR, "[Notify] zone '%s': cannot start a thread; NOTIFY over TCP not sent", p->domain);

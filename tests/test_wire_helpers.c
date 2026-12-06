@@ -760,6 +760,22 @@ static void test_skip_wire_name(void) {
     pkt[52] = 0xC0; pkt[53] = 54; pkt[54] = 0xC0; pkt[55] = 52;
     CHECK(skip_wire_name(pkt, sizeof(pkt), 52, &next) == -1);
 
+    /* 0.7: RFC 1035 3.1, a name is 255 octets or less: 4 labels of 63 and the root are 257 octets (refused), 3 labels of 63, one of 61 and the
+     * root are 255 (taken); a loop through labels ends at that limit */
+    {
+        uint8_t big[300];
+        memset(big, 0, sizeof(big));
+        for (int l = 0; l < 4; l++) { big[l * 64] = 63; memset(big + l * 64 + 1, 'a', 63); }
+        big[256] = 0;
+        CHECK(skip_wire_name(big, 257, 0, &next) == -1);
+        big[192] = 61; big[192 + 62] = 0;
+        CHECK(skip_wire_name(big, 257, 0, &next) == 0 && next == 255);
+        big[192] = 63; big[192 + 62] = 'a'; big[256] = 0xC0; big[257] = 0;   /* 4 x 63 then a pointer back to the start: a loop through labels */
+        CHECK(skip_wire_name(big, 258, 0, &next) == -1);
+        big[0] = 1; big[2] = 0xC0; big[3] = 0;                                 /* 1 label and a pointer to itself: a loop through one label */
+        CHECK(skip_wire_name(big, 4, 0, &next) == -1);
+    }
+
     /* reserved label types 01 and 10 (RFC 6891 §... extended labels are obsolete) */
     pkt[56] = 0x40; CHECK(skip_wire_name(pkt, sizeof(pkt), 56, &next) == -1);
     pkt[57] = 0x80; CHECK(skip_wire_name(pkt, sizeof(pkt), 57, &next) == -1);
@@ -2962,7 +2978,7 @@ static void test_wire_feature_case_40(void) {
 }
 
 static void test_deep_pointer_chains_and_cycles(void) {
-    printf("[TEST] Wire: deep pointer chains (8192 hops) and cycle rejection...\n");
+    printf("[TEST] Wire: deep pointer chains (128 hops taken, more refused) and cycle rejection...\n");
     zone_arena_t arena = {0};
     zone_arena_init(&arena);
 
@@ -3002,13 +3018,17 @@ static void test_deep_pointer_chains_and_cycles(void) {
             pkt8192[2 * i + 1] = (uint8_t)(prev & 0xFF);
         }
         size_t start_8192 = num_hops * 2;
-        CHECK(skip_wire_name(pkt8192, pkt_size, start_8192, &next_off) == 0);
-        CHECK(next_off == start_8192 + 2);
-
+        /* 0.7: more than WIRE_NAME_MAX_POINTERS (128) pointers for one name: refused (a name of 255 octets has no use for more; the walk of a
+         * name is bounded by the name, not by the message) */
+        CHECK(skip_wire_name(pkt8192, pkt_size, start_8192, &next_off) == -1);
         name_out = NULL;
-        CHECK(expand_wire_name(pkt8192, pkt_size, start_8192, &next_off, &arena, &name_out) == 0);
-        CHECK(next_off == start_8192 + 2);
+        CHECK(expand_wire_name(pkt8192, pkt_size, start_8192, &next_off, &arena, &name_out) == -1);
+        /* 128 hops (the pointer at 2 * 128 leads down the chain to the root at 0) still pass, 129 do not */
+        CHECK(skip_wire_name(pkt8192, pkt_size, 2 * 128, &next_off) == 0 && next_off == 2 * 128 + 2);
+        CHECK(expand_wire_name(pkt8192, pkt_size, 2 * 128, &next_off, &arena, &name_out) == 0);
         CHECK_STR(name_out, ".");
+        CHECK(skip_wire_name(pkt8192, pkt_size, 2 * 129, &next_off) == -1);
+        CHECK(expand_wire_name(pkt8192, pkt_size, 2 * 129, &next_off, &arena, &name_out) == -1);
 
         // 3. Cycle in 8192 chain (make offset 0 point to offset 100)
         pkt8192[0] = 0xC0;
