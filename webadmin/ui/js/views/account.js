@@ -124,7 +124,7 @@ function tokenState(tok, nowMs) {
 }
 
 function tokensSection(ctx) {
-  const { api, i18n, now } = ctx;
+  const { api, i18n, now, session } = ctx;
   const t = i18n.t;
   const box = h('section', { class: 'card', 'aria-labelledby': 'acc-tokens' });
   const list = h('div');
@@ -185,8 +185,9 @@ function tokensSection(ctx) {
     busy(make, async () => {
       try {
         const tokenName = name.input.value.trim();
+        const creator = session.state.me?.principal.id;
         const r = await api.post('/tokens', { name: tokenName, read_only: ro.input.checked, days: d });
-        if (!alive) { await abandon(r, tokenName); return; }
+        if (!alive) { await abandon(r, tokenName, creator); return; }
         name.input.value = '';
         showToken(r.token);
         await load();
@@ -199,15 +200,21 @@ function tokensSection(ctx) {
   });
 
   // The screen was left while the token was being made: nobody will see it (it is shown once, and the screen that would show it is gone), and a token nobody holds is a
-  // credential nobody can account for.  It is revoked at once, and the person is told (when the revoke failed, to revoke it from the list).
-  async function abandon(r, tokenName) {
+  // credential nobody can account for.  It is revoked at once, and the person is told in a notice that every screen shows (when the revoke failed, to revoke it from the list).
+  // Only for the person who made it, and only while that person is signed in: after a sign-out there is no session to revoke with (a request would open the sign-in dialog
+  // over the sign-in screen), and what happened to one person's token is nobody else's to be told.
+  async function abandon(r, tokenName, creator) {
     const name = plain(tokenName);
+    const same = () => session.state.status === 'in' && session.state.me?.principal.id === creator;
+    if (!same()) return;
+    let text;
     try {
-      await api.del(`/tokens/${r.info.id}`);
-      ctx.announce(t('account.tok-lost', { name }), 'assertive');
+      await api.del(`/tokens/${r.info.id}`, { quiet: true });
+      text = t('account.tok-lost', { name });
     } catch {
-      ctx.announce(t('account.tok-lost-kept', { name }), 'assertive');
+      text = t('account.tok-lost-kept', { name });
     }
+    if (same()) ctx.notify(text);
   }
 
   // the token is shown once: here, with a button to copy it and a warning; it is removed from the page when the person is done (and with the screen)

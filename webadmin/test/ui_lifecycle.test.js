@@ -161,6 +161,30 @@ test('F-77: the "session ended" dialog closes when another tab signs in, and Can
   assert.ok(ui.q('nav'), 'the page is open');
 });
 
+test('F-77: the same person who signs in again in another tab keeps the editor and what was typed in it', async () => {
+  const ui = await bootApp({ routes: zoneRoutes(), hash: ZONE });
+  const dlg = await openEdit(ui, 'www', 'A');
+  typed(ui.input('records', dlg), '192.0.2.77');
+  await ui.clock.advance(30 * 60 * 1000);
+  assert.equal(ui.app.session.state.status, 'expired');
+  new ui.env.BroadcastChannel('karidns-webadmin').postMessage({ type: 'login' });
+  await flush();
+  assert.equal(ui.app.session.state.status, 'in');
+  assert.equal(dlg.open, true, 'the editor is still open');
+  assert.equal(ui.input('records', dlg).value, '192.0.2.77');
+});
+
+test('F-77: another person who signs in in another tab does not find the editor of the first', async () => {
+  const ui = await bootApp({ routes: zoneRoutes(), hash: ZONE });
+  const dlg = await openEdit(ui, 'www', 'A');
+  await ui.clock.advance(30 * 60 * 1000);
+  const base = (await import('./ui_boot.js')).meDoc(ui.clock);
+  ui.routes['GET /auth/me'] = () => reply(200, { ...base, principal: { ...base.principal, id: 8, name: 'bob' } });
+  new ui.env.BroadcastChannel('karidns-webadmin').postMessage({ type: 'login' });
+  await flush();
+  assert.equal(dlg.open, false);
+});
+
 test('F-77: the "session ended" dialog closes when another tab signs out: one sign-in form, not two', async () => {
   const ui = await bootApp({ routes: zoneRoutes(), hash: '#/zones' });
   await ui.clock.advance(30 * 60 * 1000);
@@ -282,6 +306,11 @@ test('F-83: a token that was made after the account page was left is revoked, no
   await flush();
   assert.equal(ui.count('DELETE', '/tokens/42'), 1, 'revoked');
   assert.match(assertive(ui), /"ci".*could not be shown.*revoked/);
+  assert.match(ui.root.textContent, /"ci" was made after you left.*It was revoked/, 'a notice every sighted person sees, not only the live region');
+  await ui.go('#/servers');
+  assert.match(ui.root.textContent, /It was revoked/, 'on every screen');
+  await ui.click(ui.button(/^Close$/, ui.q('p.banner')));
+  assert.doesNotMatch(ui.root.textContent, /It was revoked/);
   assert.equal(ui.env.document.body.textContent.includes('kdt_secret_value'), false);
 });
 
@@ -294,6 +323,21 @@ test('F-83: when that token cannot be revoked the person is told to do it', asyn
   d.resolve(reply(201, { token: 'kdt_secret_value', info: { id: 42, name: 'ci' }, message: 'x' }));
   await flush();
   assert.match(assertive(ui), /could not be revoked\. Revoke it in the list/);
+});
+
+test('F-83: a token that was made after the person signed out is not revoked with no session, opens no sign-in dialog and is told to nobody', async () => {
+  const d = deferred();
+  const ui = await bootApp({ routes: accountRoutes({ 'POST /tokens': () => d.p, 'DELETE /tokens/42': () => problem(401, 'unauthenticated') }), hash: '#/account' });
+  typed(ui.input('name'), 'ci');
+  await ui.submit(findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('input[name=days]')));
+  await ui.click(ui.button(/^Log out$/));
+  assert.ok(ui.input('password'), 'the sign-in screen');
+  d.resolve(reply(201, { token: 'kdt_secret_value', info: { id: 42, name: 'ci' }, message: 'x' }));
+  await flush();
+  assert.equal(ui.count('DELETE', '/tokens'), 0, 'no request without a session');
+  assert.equal(ui.dialogs().length, 0, 'no "your session has ended" dialog over the sign-in screen');
+  assert.doesNotMatch(ui.root.textContent, /"ci"/);
+  assert.doesNotMatch(assertive(ui), /"ci"/);
 });
 
 test('F-83 (control): a token made while the page is open is shown, once, and not revoked', async () => {

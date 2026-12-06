@@ -167,9 +167,15 @@ export function createApp(env) {
   function refreshBanner() {
     if (bannerSlot === null) return;
     const v = session.state.version;
-    fill(bannerSlot, v && v.version !== GUI_VERSION ? h('p', { class: 'banner', role: 'alert' }, t('app.reload'), ' ', h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('app.reload-now'))) : null);
+    fill(bannerSlot, v && v.version !== GUI_VERSION ? h('p', { class: 'banner', role: 'alert' }, t('app.reload'), ' ', h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('app.reload-now'))) : null,
+      // (the notices of the signed-in person: on every screen until they are closed, never on the sign-in screen, and gone with the person)
+      authed() ? notices.map((n) => h('p', { class: 'banner', role: 'alert' }, n.text, ' ', h('button', { type: 'button', on: { click: () => { notices = notices.filter((x) => x !== n); refreshBanner(); } } }, t('common.close')))) : null);
   }
   ctx.refreshBanner = refreshBanner;
+
+  // something the person must see although the screen that was to show it is gone (a token that was made and could not be shown): a notice above every screen, and read out
+  let notices = [];
+  ctx.notify = (text) => { notices.push({ text }); refreshBanner(); ctx.announce(text, 'assertive'); };
 
   // input the person made on the screen that is drawn (reset by every drawing): the late version does not draw it again over that
   let touched = false;
@@ -326,7 +332,7 @@ export function createApp(env) {
   session.on('change', () => {
     const id = session.state.me?.principal.id ?? null;
     if (id !== null) {
-      if (owner !== null && owner !== id) { drafts.clear(); ctx.flash = null; }
+      if (owner !== null && owner !== id) { drafts.clear(); ctx.flash = null; notices = []; }
       owner = id;
     }
     if (route === null) return;
@@ -341,10 +347,10 @@ export function createApp(env) {
   session.on('expired', () => { closeWarning(); session.reauth(); });
   // (the same person: the screen stays as it is, with what is on it; another person: it was redrawn for them by the change of the session, and starts at home)
   session.on('reauthenticated', (outcome) => { if (outcome === 'other') { drafts.clear(); router.go('home'); } });
-  session.on('logout', () => drafts.clear());
-  session.on('other-tab-logout', () => { drafts.clear(); notice = t('login.other-tab'); closeWarning(); closeReauth(); render(); });
+  session.on('logout', () => { drafts.clear(); notices = []; });
+  session.on('other-tab-logout', () => { drafts.clear(); notices = []; notice = t('login.other-tab'); closeWarning(); closeReauth(); render(); });
   // (a sign-in in another tab: when this tab now waits for the version, drawWithVersion draws it; drawn now it would stay without the version)
-  session.on('other-tab-login', () => { closeReauth(); if (versionWait === null) render(); });
+  session.on('other-tab-login', () => { closeReauth(); if (versionWait === null && keyOf() !== drawnKey) render(); });   // (the same person signing in again: the screen and what is open on it stay)
   // (the screen is drawn again in the new language.  A control the person was using keeps the focus: the language is chosen with the arrow keys of a select, and a focus
   // that jumps to the top of the page after the first key is a keyboard trap in effect, WCAG 2.4.3 / 3.2.2)
   i18n.onChange((lang) => {
