@@ -239,6 +239,7 @@ typedef struct {
                                              * recovery, a failover that lost a WAL tail: xids and seq values given out again) drops them: one full read */
     char ident_next[DB_CHANGE_IDENT_MAX];   /* PostgreSQL: the server of this drain's first page */
     bool used;                              /* PostgreSQL: this drain left out what the drain before delivered (its ident was the server's) */
+    char epoch[24];                         /* PostgreSQL, out: the life of the server (server_epoch()) read in the statement of this drain's first page */
 } db_change_pos_t;
 static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->cursor = cursor;
@@ -247,6 +248,7 @@ static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->hw = 0;
     p->snap[0] = p->snap_next[0] = p->ident[0] = p->ident_next[0] = '\0';
     p->used = false;
+    p->epoch[0] = '\0';
 }
 
 /* Assembles a manifest row from the rows of the join (one per domain and view).  Shared by both drivers; the row's strings are copies. */

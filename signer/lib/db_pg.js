@@ -270,6 +270,15 @@ export class PgDb {
     } else if (ok !== st.used || id !== st.identNext) {
       st.snapNext = null;                                        // another server within the drain: nothing of it is kept
     }
+    const epoch = r.rows[0].epoch ?? null;
+    const newLife = first ? this.epoch != null && epoch !== this.epoch : st.newLife === true;   // another life of the server (restart, crash recovery, failover): the catch-up scan
+    st.newLife = newLife;
+    if (newLife && first) {
+      // what was handed out belongs to the old life: its seq values may be given out again (a lost commit), so `seen` must not drop them as handed out,
+      // and the position the drains before kept is not this server's
+      this.seen.clear();
+      this.done = null;
+    }
     const rows = [];
     let count = 0;
     let last = after;
@@ -282,9 +291,6 @@ export class PgDb {
       rows.push({ domainId: row.domainId, seq: Number(row.seq), xid: row.xid });
     }
     let gap = false;
-    const epoch = r.rows[0].epoch ?? null;
-    const newLife = first ? this.epoch != null && epoch !== this.epoch : st.newLife === true;   // another life of the server (restart, crash recovery, failover): the catch-up scan
-    st.newLife = newLife;
     if (newLife && first) gap = true;
     if (first) this.epoch = epoch;
     if (!gap && first && BigInt(cursor) > 0n) {

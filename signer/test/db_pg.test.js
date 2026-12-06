@@ -362,6 +362,20 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   assert.deepEqual([r.gap, r.cursor], [true, '590'], 'a new life whose xmin is below the cursor: the cursor goes down to it');
   r = await db.changesSince(r.cursor);
   assert.equal(r.gap, false, '...and the next look goes on from there');
+  // a seq handed out in the old life and given out again in the new one (a lost commit) is handed out again, not dropped by `seen`
+  s.open.add('594');                                             // (an open transaction keeps the cursor below 595, so `seen` keeps seq 50)
+  s.log = [{ seq: 50, xid: '595', d: 20 }];
+  s.next = 596;
+  r = await db.changesSince(r.cursor);
+  assert.deepEqual([r.rows.map((x) => x.seq), r.cursor], [[50], '594']);
+  s.epoch = 'E4';
+  s.open.clear();
+  s.log = [{ seq: 50, xid: '594', d: 21 }];                       // the same seq, now another zone's (the commit of the old life was lost)
+  s.next = 595;
+  r = await db.changesSince(r.cursor);
+  assert.equal(r.gap, true);
+  assert.deepEqual(r.rows.map((x) => [x.seq, x.domainId]), [[50, 21]], 'a new life forgets what was handed out');
+  assert.equal(db.done, null);
 });
 
 test('waiting for a change: a notification wakes it, so does the timeout, close releases every waiter', async () => {

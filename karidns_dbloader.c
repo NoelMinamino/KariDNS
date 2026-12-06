@@ -550,6 +550,7 @@ typedef struct {
         uint64_t entries, skipped, unmapped, orphans;
         uint8_t ident[KDB_IDENT_MAX];
         uint8_t ident_len;
+        char epoch[24];               /* the life of the server the identity above was made with (server_epoch()) */
         char skip_names[3][192];
         unsigned nskip_names;
         const struct idset *w;        /* 0.7 signer-wait (d): the first load after a start, or a pass of an auto batch: the zones the signer's state says wait (signer_wait_set()): their entries carry KDB_EF_HOLD */
@@ -4280,6 +4281,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     const uint64_t start = *cursor;
     x->st.ch_cursor = start;                                 /* (a message st_ch_add() ends early carries the start, as a page that is not the last) */
     st_items_t it = { malloc(ST_PAGE * sizeof(st_item_t)), 0, ST_PAGE };
+    unsigned pages = 0;
     bool *held = calloc(ST_PAGE, sizeof(bool));
     bool *seen = calloc(ST_PAGE, sizeof(bool));
     int64_t *ids = malloc(ST_PAGE * sizeof(int64_t));
@@ -4335,6 +4337,15 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
             status = db_err(x, rc, "reading the change log");
             goto out;
         }
+        /* The life of the server is read in the statement of the first page too: the one the identity was made with came from a statement of its own,
+         * and a pooler that moved the session to another server between the two (a failover it hides) must not make this drain follow the cursor of the
+         * other server.  Another life: a gap, so a pass (whose drain checks again: a mismatch there is retried).  `store none` needs no such check: its
+         * cursor, its read of the change log and the life of the server are read in one transaction (plan_diff(), inside the load's snapshot). */
+        if (!gap && pages == 0 && x->drv->server_epoch && strcmp(pos->epoch, x->st.epoch) != 0) {
+            lg(LOG_NOTICE, "view '%s': the life of the database server changed while the change log was read; listing every zone", io->vnames[x->vslot]);
+            gap = true;
+        }
+        pages++;
         if (gap) {
             *gap_out = true;
             kdb_enc_reset(&x->enc);
@@ -4531,6 +4542,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         goto out;
     }
     st_ident(src, epoch, x->st.ident, &x->st.ident_len);
+    memcpy(x->st.epoch, epoch, sizeof(x->st.epoch));
     x->st.w = NULL;
     x->st.w_read = false;
     x->st.sig = NULL;

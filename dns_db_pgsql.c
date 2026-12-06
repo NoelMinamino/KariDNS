@@ -1892,14 +1892,14 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
      * only when $6, the identity it was read on, is this server's: ok) */
     static const char sql[] =
         "WITH x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS sn, "
-        SERVER_IDENT_SQL " AS id), "
+        SERVER_IDENT_SQL " AS id, left(md5(" SERVER_EPOCH_SQL "), 16) AS ep), "
         "k AS (SELECT coalesce($6::text = x.id, false) AS ok FROM x), "
         "w AS (SELECT seq, domain_id, xid::text::bigint AS xi FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint "
         "AND (NOT (SELECT ok FROM k) OR seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) "
         "ORDER BY seq LIMIT $3::bigint), "
         "a AS (SELECT domain_id, seq, min(seq) OVER () AS mn, max(seq) OVER () AS mx, count(*) OVER () AS cnt, "
         "max(seq) OVER (PARTITION BY domain_id) AS dm, min(xi) OVER (PARTITION BY domain_id) AS xl, max(xi) OVER (PARTITION BY domain_id) AS xh FROM w) "
-        "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn, x.id, (SELECT ok FROM k) "
+        "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn, x.id, (SELECT ok FROM k), x.ep "
         "FROM x LEFT JOIN a ON a.seq = a.dm ORDER BY a.seq";
     const bool kept = pos->hw > 0 && pos->snap[0] != '\0' && pos->ident[0] != '\0';
     char p1[32], p2[32], p3[32], p4[32];
@@ -1920,6 +1920,7 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
     if (first) {                                                   /* this drain's snapshot and server, for the next drain ("": it reads every row) */
         ident_cell(r, 0, 9, pos->snap_next, sizeof(pos->snap_next));
         memcpy(pos->ident_next, id, sizeof(pos->ident_next));
+        ident_cell(r, 0, 12, pos->epoch, sizeof(pos->epoch));     /* (the caller compares it with the life its cursor belongs to: one statement, one server) */
         pos->used = ok;
     } else if (ok != pos->used || strcmp(id, pos->ident_next) != 0) {
         pos->snap_next[0] = '\0';                                  /* another server within the drain: nothing of it is kept */

@@ -3024,6 +3024,10 @@ static void test_paged(void) {
             CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d1, &more, &gap) == 0 && !more && !gap);
             CHECK(cpg_find(&d1, 702) >= 0 && cpg_find(&d1, 704) >= 0 && cpg_find(&d1, 700) < 0);
             CHECK_MSG(pos.hw > 0 && pos.snap[0] != '\0', "the drain left what it delivered (hw %llu, snapshot '%s')", (unsigned long long)pos.hw, pos.snap);
+            {   /* the life of the server read in the statement of the first page: the one server_epoch() reads (the loader compares them) */
+                char ep[24] = "";
+                CHECK(D->server_epoch(c, ep, sizeof(ep)) == 0 && strlen(ep) == 16 && strcmp(ep, pos.epoch) == 0);
+            }
             cpg_free(&d1);
             for (int k = 0; k < 2; k++) {
                 cpg_t dn = {0};
