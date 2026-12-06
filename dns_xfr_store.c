@@ -1095,6 +1095,16 @@ static uint64_t pass_run(void) {
     if (outcome != 0) after_refresh_pinned(st, (uint16_t)vid, e, outcome, atomic_load_explicit(&x->xfr_store_retry_at, memory_order_relaxed));
   }
   free(retry);
+  /* The GC judges the copies against this pass's snapshot (cur) and the catalogs' xfr_refreshed read during the walk.  A snapshot published since (a catalog's refresh
+   * installs its version, publishes the snapshot with the new members, then sets xfr_refreshed) can make the two disagree: the flag says the catalog refreshed while
+   * cur does not hold its members yet, and their kept copies were deleted (CI #416, run_secondary_store_test.sh 12: "the members were not restored").  Then nothing
+   * is deleted this pass and another pass is asked for, which sees the new snapshot (a publish by rebuild_zone_db_snapshot() asks for one too). */
+  if (cur_ok && atomic_load_explicit(&g_zone_db_active, memory_order_acquire) != snap) {
+    cur_ok = false;
+    pthread_mutex_lock(&X.mu);
+    X.req_gen++;
+    pthread_mutex_unlock(&X.mu);
+  }
   const uint64_t del = dv ? gc_run(st, (uint16_t)vid, &cur, &exempt, &consok, cur_ok, dv) : 0;
   free(consok.h);
   free(dv);
