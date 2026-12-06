@@ -456,6 +456,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Extended AXFR in: ECS_TRUSTED and TINYDNS_LOCDEF records are bounded and linear** (#416): at most 4096 trusted resolvers and 4096 tinydns
   locations (more ends the transfer, as for the tag definitions), the arrays grow geometrically, and the trusted resolvers are parsed once
   when the zone is made instead of the whole list again for every record (N records cost O(N^2)).
+- **A secondary catalog's members keep their stored copies when the catalog refreshes** (#416): the restore pass judged the copies against
+  the snapshot it started with while it read the catalogs' refresh state live, so a pass that began just before a catalog published its new
+  members could find every catalog refreshed and the members unknown, and deleted the members' kept copies (they then transferred again). A
+  pass whose snapshot was replaced meanwhile now deletes nothing and is run again.
 - **Server core** (review, 0.7 batch, #414): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
   and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
   (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the
