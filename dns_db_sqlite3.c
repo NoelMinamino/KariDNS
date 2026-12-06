@@ -70,7 +70,7 @@ struct db_conn {
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
-    sqlite3_stmt *st_in[12][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in (with and without signed_generation) x size class (2 << i ids), kept */
+    sqlite3_stmt *st_in[11][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
     db_mgroup_t mg;             /* the manifest row being assembled */
     bool has_domain_views;
@@ -1086,17 +1086,13 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
  * the signer reads it (signer/lib/db_sqlite.js catchUp()); SQLite3 has no correlated subquery in FROM, so the words are cut in the expression. */
 #define SQ_SOA_T1 "substr(r.content, instr(r.content, ' ') + 1)"
 #define SQ_SOA_T2 "substr(" SQ_SOA_T1 ", instr(" SQ_SOA_T1 ", ' ') + 1)"
-/* The rule "the zone of the state row s waits for the signer" (as dns_db_pgsql.c PG_SW_GEN, which says why): signed_serial NULL; the generation is not
- * signed_generation, or (a row without it) changed_at after signed_at (the time of the writer's statement against the signer's clock when it recorded the
- * run: a change between the COMMIT of the signature and then is missed); another SOA serial.
- * SQ_SW_TIME: a database without the column (db/karidns_ext_signed_generation.sqlite3.sql adds it). */
-#define SQ_SW_HEAD "(s.signed_serial IS NULL OR "
-#define SQ_SW_CHANGED "EXISTS (SELECT 1 FROM karidns_zone_state z WHERE z.domain_id = s.domain_id AND z.changed_at > s.signed_at)"
-#define SQ_SW_SERIAL " OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND CAST(substr(" SQ_SOA_T2 ", 1, instr(" SQ_SOA_T2 \
-                     " || ' ', ' ') - 1) AS INTEGER) <> s.signed_serial))"
-#define SQ_SW_TIME SQ_SW_HEAD SQ_SW_CHANGED SQ_SW_SERIAL
-#define SQ_SW_GEN SQ_SW_HEAD "CASE WHEN s.signed_generation IS NULL THEN " SQ_SW_CHANGED \
-                  " ELSE coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation END" SQ_SW_SERIAL
+/* The rule "the zone of the state row s waits for the signer" (as dns_db_pgsql.c PG_SW_RULE, which says why): signed_serial NULL; signed_generation NULL (a row
+ * written before 0.7) or not the zone's generation; another SOA serial.  No comparison of times (changed_at is the time of the writer's statement, which missed a
+ * change written between the COMMIT of a signature and the time the signer recorded). */
+#define SQ_SW_RULE "(s.signed_serial IS NULL OR s.signed_generation IS NULL " \
+                   "OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation " \
+                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND CAST(substr(" SQ_SOA_T2 ", 1, instr(" SQ_SOA_T2 \
+                   " || ' ', ' ') - 1) AS INTEGER) <> s.signed_serial))"
 #define SQ_SW_ALL(rule) "SELECT s.domain_id FROM karidns_signer_state s " \
                         "WHERE EXISTS (SELECT 1 FROM domainmetadata m WHERE m.domain_id = s.domain_id AND upper(m.kind) = 'X-KARIDNS-SIGNER') AND " rule " ORDER BY s.domain_id"
 /* signer_state_in(): the two parts around the id list */
@@ -1104,8 +1100,8 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
                        "FROM (SELECT DISTINCT domain_id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' AND domain_id IN ("
 #define SQ_SS_IN_TAIL ")) m LEFT JOIN karidns_signer_state s ON s.domain_id = m.domain_id ORDER BY m.domain_id"
 
-/* the tables of the rule: DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state; *gen: karidns_signer_state.signed_generation exists */
-static int sq_signer_rule(db_conn_t *c, bool *gen) {
+/* the tables of the rule: DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state (no signer); -1 without the column signed_generation */
+static int sq_signer_rule(db_conn_t *c, const char *fn) {
     unsigned found;
     int rows, rc = table_columns(c, "karidns_signer_state", (const char *const[]){ "domain_id", "signed_at", "signed_serial", "signed_generation", NULL }, &found, &rows);
     if (rc != 0) return rc;
@@ -1113,16 +1109,18 @@ static int sq_signer_rule(db_conn_t *c, bool *gen) {
         set_err(c, "karidns_signer_state or karidns_zone_state does not exist in this database");
         return DB_ERR_UNAVAILABLE;
     }
-    *gen = (found & 8u) != 0;
+    if (!(found & 8u)) {
+        set_err(c, "%s: karidns_signer_state has no column signed_generation (a database made before 0.7): apply db/karidns_ext_signed_generation.sqlite3.sql once", fn);
+        return -1;
+    }
     return 0;
 }
 
 static int sq_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
-    bool gen;
-    int rc = sq_signer_rule(c, &gen);
+    int rc = sq_signer_rule(c, "signer_waiting");
     if (rc != 0) return rc;
     sqlite3_stmt *st = NULL;
-    rc = sqlite3_prepare_v2(c->db, gen ? SQ_SW_ALL(SQ_SW_GEN) : SQ_SW_ALL(SQ_SW_TIME), -1, &st, NULL);
+    rc = sqlite3_prepare_v2(c->db, SQ_SW_ALL(SQ_SW_RULE), -1, &st, NULL);
     if (rc != SQLITE_OK) return sql_fail(c, rc, "signer_waiting");
     int ret = 0;
     for (;;) {
@@ -1555,7 +1553,7 @@ static int sq_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
  * has an IN list; its text depends on how many ids there are, so there is one kept statement for each table and size class (2, 4, ... 128 = DB_IN_MAX ids; parsed at
  * the first use of the class); the placeholders a call does not need are bound NULL, which is equal to no id.  Where a one-zone statement is a few microseconds,
  * a fetch of 64 zones asks the database seven times instead of about 450. */
-enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_SIG, IN_SIG_T, IN_KINDS };
+enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_SIG, IN_KINDS };
 _Static_assert(IN_KINDS == sizeof(((db_conn_t *)0)->st_in) / sizeof(((db_conn_t *)0)->st_in[0]), "st_in has a row for every kind");
 
 static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t n, int *err) {
@@ -1591,9 +1589,8 @@ static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t 
                            "LEFT JOIN karidns_domain_views v ON v.domain_id = d.id WHERE d.id IN (", ") ORDER BY d.id, v.view_name" } },
             [IN_MAN_NV] = { { "SELECT d.id, d.name, d.type, s.generation, s.changed_at, NULL FROM domains d LEFT JOIN karidns_zone_state s ON s.domain_id = d.id WHERE d.id IN (",
                               ") ORDER BY d.id" } },
-            /* signer_state_in: the zones with the signer's metadata, their state row, and the rule of signer_waiting() for each (IN_SIG_T: without signed_generation) */
-            [IN_SIG] = { { SQ_SS_IN(SQ_SW_GEN), SQ_SS_IN_TAIL } },
-            [IN_SIG_T] = { { SQ_SS_IN(SQ_SW_TIME), SQ_SS_IN_TAIL } },
+            /* signer_state_in: the zones with the signer's metadata, their state row, and the rule of signer_waiting() for each */
+            [IN_SIG] = { { SQ_SS_IN(SQ_SW_RULE), SQ_SS_IN_TAIL } },
         };
         char sql[4096];
         size_t o = (size_t)snprintf(sql, sizeof(sql), "%s", k_in[kind].part[0]);
@@ -1630,17 +1627,15 @@ static int sq_scan_metadata_in(db_conn_t *c, const int64_t *ids, size_t n, db_me
 }
 
 /* 0.7 signer-wait (dns_db_driver.h signer_state_in) */
-static int sq_signer_state_chunk(db_conn_t *c, int kind, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud);
+static int sq_signer_state_chunk(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud);
 static int sq_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
-    bool gen;
-    int rc = sq_signer_rule(c, &gen);
-    for (size_t pos = 0; rc == 0 && pos < n; pos += DB_IN_MAX)
-        rc = sq_signer_state_chunk(c, gen ? IN_SIG : IN_SIG_T, ids + pos, n - pos > DB_IN_MAX ? DB_IN_MAX : n - pos, cb, ud);
+    int rc = sq_signer_rule(c, "signer_state_in");
+    for (size_t pos = 0; rc == 0 && pos < n; pos += DB_IN_MAX) rc = sq_signer_state_chunk(c, ids + pos, n - pos > DB_IN_MAX ? DB_IN_MAX : n - pos, cb, ud);
     return rc;
 }
-static int sq_signer_state_chunk(db_conn_t *c, int kind, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
+static int sq_signer_state_chunk(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
     int err, rc;
-    sqlite3_stmt *st = in_stmt(c, kind, ids, n, &err);
+    sqlite3_stmt *st = in_stmt(c, IN_SIG, ids, n, &err);
     if (!st) return err;
     int ret = 0;
     for (;;) {

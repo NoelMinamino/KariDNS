@@ -1033,11 +1033,13 @@ static void test_signer_waiting(void) {
                  "VALUES (%d, 'sw%d.test', 'SOA', 'ns1.sw%d.test host.sw%d.test 7 3600 600 86400 300', 300, 0, false)", 9000 + i, i, 9000 + i, i, i, i);
         Q(sql);
     }
-    /* 1 signed and not changed since; 2 another serial; 3 failed before it ever signed; 4 changed after the signature; 5 no metadata; 6 metadata, no state row */
+    /* 1 signed and not changed since; 2 another serial; 3 failed before it ever signed; 4 a row of before 0.7 (no signed_generation: signed once again, whatever
+     * signed_at says); 5 no metadata; 6 metadata, no state row */
     Q("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (9001, 'X-KARIDNS-SIGNER', '1'), (9002, 'x-karidns-signer', '1'), (9003, 'X-KARIDNS-SIGNER', '1'), "
       "(9004, 'X-KARIDNS-SIGNER', '1'), (9006, 'X-KARIDNS-SIGNER', '1')");
     Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) VALUES (9001, to_timestamp(9999999999), 7), (9002, to_timestamp(9999999999), 6), (9003, NULL, NULL), "
-      "(9004, to_timestamp(0), 7), (9005, to_timestamp(0), 6)");
+      "(9004, to_timestamp(9999999999), 7), (9005, to_timestamp(0), 6)");
+    Q("UPDATE karidns_signer_state s SET signed_generation = z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id AND s.domain_id IN (9001, 9002, 9005)");
     /* 0.7, the generation (signed_generation): 7 signed at the generation it has, with a signed_at that the time rule would take for older than its changes: does not
      * wait.  8 a writer whose transaction began before the signature (its now(), the changed_at of its rows, is older than signed_at) commits an edit after it, the SOA
      * serial as the signer wrote it: waits (the time rule missed it: the defect).  9 a writer commits an edit after the snapshot of the signature, before its write: the
@@ -1089,15 +1091,15 @@ static void test_signer_waiting(void) {
         CHECK(D->signer_zones != NULL);
     }
     D->end_snapshot(c);
-    {   /* a database without the column (0.6 schema, the file not applied again): the time rule, as before 0.7 (7 waits, 8 does not) */
+    {   /* a database without the column (made before 0.7, the file not applied again): an error that says what to apply, no older rule */
         Q("ALTER TABLE karidns_signer_state DROP COLUMN signed_generation");
         keyset_t ko = { .n = 0 };
         const int64_t q[2] = { 9007, 9008 };
         sst_t so = { .n = 0 };
         CHECK(D->begin_snapshot(c) == 0);
-        CHECK(D->signer_waiting(c, keyset_add, &ko) == 0);
-        CHECK_MSG(ko.n == 4 && ko.v[3] == 9007, "without signed_generation: %zu zones", ko.n);
-        CHECK(D->signer_state_in(c, q, 2, sst_add, &so) == 0 && so.n == 2 && so.f[0] == 3 && so.f[1] == 1);
+        CHECK(D->signer_waiting(c, keyset_add, &ko) == -1 && ko.n == 0);
+        CHECK_MSG(strstr(D->errmsg(c), "signer_waiting: karidns_signer_state has no column signed_generation") && strstr(D->errmsg(c), "apply db/karidns_ext.pgsql.sql again"), "%s", D->errmsg(c));
+        CHECK(D->signer_state_in(c, q, 2, sst_add, &so) == -1 && so.n == 0 && strstr(D->errmsg(c), "signer_state_in: karidns_signer_state has no column signed_generation"));
         D->end_snapshot(c);
         Q("ALTER TABLE karidns_signer_state ADD COLUMN IF NOT EXISTS signed_generation BIGINT NULL CHECK (signed_generation IS NULL OR signed_generation >= 0)");
     }

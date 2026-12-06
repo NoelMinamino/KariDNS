@@ -1126,18 +1126,21 @@ of \fBdb/karidns_loader_role.pgsql.sql\fR) to tell which zones still wait, and
 holds them back in its first batch as well (\fBkaridns(8)\fR, "The signer's
 zones"). A zone waits when its state row has no \fBsigned_serial\fR, its SOA
 serial is not \fBsigned_serial\fR, or its generation
-(\fBkaridns_zone_state.generation\fR) is not \fBsigned_generation\fR (0.7). A
-row without \fBsigned_generation\fR (0.6, or a database without the column) is
-compared by time instead, \fBkaridns_zone_state.changed_at\fR after
-\fBsigned_at\fR, which misses a writer whose transaction began before the
-signature (PostgreSQL stamps \fBchanged_at\fR with the writer's \fBnow()\fR) or
-that wrote just after it, and committed with the serial as signed: such a change
-was served unsigned after a restart. The generation grows under the lock of the
-zone's row with every later change, so it has no such gap
-(\fBkaridns\-signer(8)\fR, SCHEDULING). \fBPowerDNS\fR on the same database
-reads it live and serves a change at once, signed or not: there the zone is only
-as safe as the order of the writes; keep PowerDNS and the signer apart, or let
-the signer be the only writer of a signed zone's DNSSEC records.
+(\fBkaridns_zone_state.generation\fR) is not \fBsigned_generation\fR, or the row
+has no \fBsigned_generation\fR (written by 0.6: the zone waits until the signer
+has signed it once more) (0.7). Before 0.7 the rule compared times,
+\fBkaridns_zone_state.changed_at\fR after \fBsigned_at\fR, which missed a writer
+whose transaction began before the signature (PostgreSQL stamps \fBchanged_at\fR
+with the writer's \fBnow()\fR) or that wrote just after it, and committed with
+the serial as signed: such a change was served unsigned after a restart. A
+\fBkaridns_signer_state\fR without the column \fBsigned_generation\fR is an
+error: the load fails with a message that names the SQL file to apply. The
+generation grows under the lock of the zone's row with every later change, so it
+has no such gap (\fBkaridns\-signer(8)\fR, SCHEDULING). \fBPowerDNS\fR on the
+same database reads it live and serves a change at once, signed or not: there
+the zone is only as safe as the order of the writes; keep PowerDNS and the
+signer apart, or let the signer be the only writer of a signed zone's DNSSEC
+records.
 .SS What version 3 adds
 .TP 8
 PostgreSQL (\fBdb/karidns_ext.pgsql.sql\fR)

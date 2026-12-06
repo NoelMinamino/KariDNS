@@ -50,10 +50,8 @@ test('open: schema, the tables are checked, LISTEN karidns_changes on a connecti
   assert.equal(listener.log[0][0], 'SET search_path TO "karidns"');
   assert.deepEqual(main.log.filter(([t, p]) => /to_regclass/.test(t) && p).map(([, p]) => p[0]), ['karidns_signer_state', 'karidns_key_requests', 'karidns_changes']);
   assert.equal(last(listener)[0], 'LISTEN karidns_changes');
-  // 0.7: the column signed_generation (and karidns_zone_state) are looked for; with them there is nothing to warn about
+  // 0.7: the column signed_generation (and karidns_zone_state) are looked for
   assert.ok(main.log.some(([t]) => /attname = 'signed_generation'/.test(t) && /to_regclass\('karidns_zone_state'\) IS NOT NULL/.test(t)));
-  assert.equal(db.hasGeneration, true);
-  assert.equal(db.missingGeneration, null);
   const t = await open(undefined);
   assert.ok(!FakeClient.all.some((c) => c.log.some(([q]) => /search_path/.test(q))));
   void t;
@@ -68,14 +66,11 @@ test('open: a missing table is explained, with the schema', async () => {
   await assert.rejects(db2.open(), /does not exist \(apply db\/karidns_ext\.pgsql\.sql\)$/);
 });
 
-test('open: a database without karidns_signer_state.signed_generation (0.6): the older rule, and the warning names the file to apply', async () => {
+test('open: a database without karidns_signer_state.signed_generation (made before 0.7): the signer refuses to start and names the file to apply', async () => {
   FakeClient.all = [];
   FakeClient.script = (text) => (/to_regclass/.test(text) ? { rows: [{ ok: !/signed_generation/.test(text) }] } : { rows: [] });
   const db = new PgDb({ Client: FakeClient, conn: {}, schema: 'ks' });
-  await db.open();
-  assert.equal(db.hasGeneration, false);
-  assert.match(db.missingGeneration, /karidns_signer_state has no column signed_generation \(a database made before 0\.7: apply db\/karidns_ext\.pgsql\.sql again in the schema ks; the signer uses it from its next catch-up scan\)/);
-  assert.match(db.missingGeneration, /misses a writer whose transaction began before a signature and committed after it/);
+  await assert.rejects(db.open(), /karidns_signer_state has no column signed_generation, or karidns_zone_state is missing \(a database made before 0\.7\): apply db\/karidns_ext\.pgsql\.sql again in the schema ks$/);
 });
 
 test('a connection error is fatal', async () => {
@@ -151,7 +146,7 @@ test('key requests and state', async () => {
   assert.equal((await db.dueZones(1700000000, 8)).length, 1);
   assert.deepEqual(last(main)[1], [1700000000, 8]);
   await db.recordSuccess(2, { signedAt: 10, serial: 5, minExpire: 99, nextDue: 50, durationMs: 7 });
-  // 0.7 (F-69): signed_at from the server's clock, the one of karidns_changes.changed_at (not the signer's signedAt)
+  // 0.7 (F-69): signed_at from the server's clock (not the signer's signedAt)
   assert.deepEqual(last(main)[1], [2, 5, 99, 50, 7, null]);
   assert.match(last(main)[0], /VALUES \(\$1, to_timestamp\(extract\(epoch FROM now\(\)\)::bigint \+ 1\), \$2,/);
   assert.match(last(main)[0], /ON CONFLICT \(domain_id\) DO UPDATE SET signed_at = excluded\.signed_at/);
@@ -160,11 +155,6 @@ test('key requests and state', async () => {
   assert.deepEqual(last(main)[1], [2, 6, 99, 50, 7, 42]);
   assert.match(last(main)[0], /last_duration_ms, signed_generation\) VALUES \(.*, \$5, \$6::bigint\)/);
   assert.match(last(main)[0], /last_duration_ms = excluded\.last_duration_ms, signed_generation = excluded\.signed_generation$/);
-  db.hasGeneration = false;                       // (a database without the column: the statement of 0.6)
-  await db.recordSuccess(2, { signedAt: 10, serial: 6, minExpire: 99, nextDue: 50, durationMs: 7, generation: 42 });
-  assert.deepEqual(last(main)[1], [2, 6, 99, 50, 7]);
-  assert.doesNotMatch(last(main)[0], /signed_generation/);
-  db.hasGeneration = true;
   await db.dropState(2);
   assert.deepEqual(last(main), ['DELETE FROM karidns_signer_state WHERE domain_id = $1', [2]]);
 });
@@ -197,32 +187,16 @@ test('markDue goes in chunks, never later than it is', async () => {
 test('catch-up and signer zones', async () => {
   const { db, main } = await open();
   let n = 0;
-  let gen = true;                                 // what the look for signed_generation answers
-  FakeClient.script = (t) => (/attname = 'signed_generation'/.test(t) ? { rows: [{ ok: gen }] }
-    : { rows: ++n === 1 ? [{ id: 1 }, { id: 2 }] : n === 2 ? [{ id: 2 }, { id: 3 }] : [{ id: 4 }] });
+  FakeClient.script = () => ({ rows: ++n === 1 ? [{ id: 1 }, { id: 2 }] : n === 2 ? [{ id: 2 }, { id: 3 }] : [{ id: 4 }] });
   assert.deepEqual((await db.catchUp()).sort(), [1, 2, 3, 4]);
-  // 0.7: every scan looks for the column again (a column added while the signer runs is used from the next scan on)
-  assert.match(main.log.shift()[0], /attname = 'signed_generation'/);
   assert.match(main.log[0][0], /NOT EXISTS \(SELECT 1 FROM karidns_signer_state/);
-  // 0.7: changed since the signature = another generation than signed_generation; the time rule only for a row without it
-  assert.match(main.log[1][0], /WHERE s\.signed_generation IS NOT NULL AND coalesce\(\(SELECT z\.generation FROM karidns_zone_state z WHERE z\.domain_id = s\.domain_id\), 0\) <> s\.signed_generation UNION /);
-  assert.match(main.log[1][0], /WHERE s\.signed_generation IS NULL AND s\.signed_at IS NOT NULL AND c\.changed_at > extract\(epoch FROM s\.signed_at\)/);
+  // 0.7: changed since the signature = no signed_generation (a row of before 0.7) or another generation, for a zone that was signed; no comparison of times
+  assert.match(main.log[1][0], /WHERE s\.signed_serial IS NOT NULL AND \(s\.signed_generation IS NULL OR coalesce\(\(SELECT z\.generation FROM karidns_zone_state z WHERE z\.domain_id = s\.domain_id\), 0\) <> s\.signed_generation\)$/);
+  assert.doesNotMatch(main.log[1][0], /changed_at|signed_at/);
   assert.match(main.log[2][0], /split_part\(r\.content, ' ', 3\)::bigint END <> s\.signed_serial/);
   // 0.7 (F-16): no out-of-range cast of a long word, and a disabled SOA row is not the zone's
   assert.match(main.log[2][0], /~ '\^\[0-9\]\{1,10\}\$'/);
   assert.match(main.log[2][0], /AND NOT coalesce\(r\.disabled, false\)/);
-  main.log.length = 0;
-  gen = false;                                    // (a database without the column: the time rule for every row, as before 0.7, and the warning)
-  n = 0;
-  await db.catchUp();
-  assert.equal(db.hasGeneration, false);
-  assert.match(db.missingGeneration, /the signer uses it from its next catch-up scan/);
-  main.log.shift();
-  assert.match(main.log[1][0], /^SELECT DISTINCT s\.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c\.domain_id = s\.domain_id WHERE s\.signed_at IS NOT NULL AND c\.changed_at > extract\(epoch FROM s\.signed_at\)$/);
-  gen = true;                                     // the column was added while the signer ran: the next scan uses it
-  await db.catchUp();
-  assert.equal(db.hasGeneration, true);
-  assert.equal(db.missingGeneration, null);
   main.log.length = 0;
   FakeClient.script = () => ({ rows: [{ id: 9, name: 'z.test' }] });
   assert.deepEqual(await db.signerZones(Array.from({ length: 5001 }, (_, i) => i)), [{ id: 9, name: 'z.test' }, { id: 9, name: 'z.test' }]);

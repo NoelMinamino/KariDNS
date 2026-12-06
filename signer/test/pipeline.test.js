@@ -25,7 +25,7 @@ const NS3 = '1 0 0 -';
 const EXPORT_UNSIGNED = '$ORIGIN example.test.\n$TTL 300\n@ NS ns1\n@ SOA ns1 hostmaster 1 7200 3600 1209600 300\nns1 A 192.0.2.1\n';
 const EXPORT_SIGNED = `${EXPORT_UNSIGNED}@ DNSKEY 256 3 13 OLDKEYOLDKEYOLDKEY\n@ 0 DNSKEY 257 3 13 OLDKEY2\nsub DNSKEY 257 3 13 BELOWAPEX\n@ RRSIG DNSKEY 13 2 300 20300101000000 20200101000000 1 example.test. AAAA\n`;
 
-const importJson = (o = {}) => JSON.stringify({ 'karidns-zone': 1, signer: { zone: 'example.test', changed: false, committed: true, serial: 2, old_serial: 1, earliest_expire_epoch: 1795141752, write_id: { xid: null, seq_first: 11, seq_last: 42 }, ...o } });
+const importJson = (o = {}) => JSON.stringify({ 'karidns-zone': 1, signer: { zone: 'example.test', changed: false, committed: true, serial: 2, old_serial: 1, earliest_expire_epoch: 1795141752, write_id: { xid: null, seq_first: 11, seq_last: 42 }, generation: 57, ...o } });
 
 function setup(conf = SQLITE_CONF, over = {}) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-pl-'));
@@ -131,7 +131,7 @@ test('a zone that is signed already: export, sign, check, import; the keys are i
     assert.equal(out.serial, 2);
     assert.equal(out.minExpire, 1795141752);
     assert.deepEqual(out.writeId, { xid: null, seq_first: 11, seq_last: 42 });
-    assert.equal(out.generation, null);                          // (the import gave no generation)
+    assert.equal(out.generation, 57);                            // 0.7: the zone generation the import left (signed_generation)
     assert.equal(out.request, null);
     assert.deepEqual(names(s.calls), ['zone', 'signzone', 'karicheck', 'zone', 'karictl']);
     const [exp, sign, check, imp, reload] = s.calls;
@@ -530,12 +530,22 @@ test('a result of karidns-zone that is not usable is an error', async () => {
     assert.equal(r.writeId, null);
   } finally { s.done(); }
   // 0.7: the zone generation the import left (signed_generation); anything but a whole number from 0 is none
-  for (const [g, want] of [[57, 57], [0, 0], [-1, null], ['57', null], [1.5, null], [null, null]]) {
+  // 0.7: the zone generation the import left (signed_generation); without a usable one the run fails (the state would say "waiting" for ever), and the
+  // write's rows are known as ours all the same
+  for (const [g, want] of [[57, 57], [0, 0], [-1, null], ['57', null], [1.5, null], [null, null], [undefined, null]]) {
     const t = setup(SQLITE_CONF, { keys: [row(KSK, 257)], importOut: importJson({ generation: g }) });
+    const own = [];
+    t.ctx.ownWrites = { add: (w) => own.push(w) };
     try {
       const r = await signZone(t.ctx, JOB);
-      assert.equal(r.status, 'signed');
-      assert.equal(r.generation, want, `generation ${g}`);
+      if (want === null) {
+        assert.equal(r.status, 'failed', `generation ${g}`);
+        assert.match(r.error, /karidns-zone import --signer gave no zone generation/);
+      } else {
+        assert.equal(r.status, 'signed');
+        assert.equal(r.generation, want, `generation ${g}`);
+      }
+      assert.equal(own.length, 1);
     } finally { t.done(); }
   }
 });

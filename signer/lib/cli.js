@@ -135,7 +135,6 @@ export async function openDb(config, { onFatal, warn, importPg, importSqlite = l
     db = new PgDb({ Client, conn, schema: s.schema, onFatal });
     await db.open();
   }
-  if (db.missingGeneration) warn?.(db.missingGeneration);           // 0.7: the schema without signed_generation (the signer still works, by the older rule)
   return db;
 }
 

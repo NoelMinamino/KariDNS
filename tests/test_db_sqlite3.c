@@ -3627,6 +3627,8 @@ static void test_signer_waiting_set(void) {
              "(4, 'X-KARIDNS-SIGNER', '1'), (5, 'X-KARIDNS-SIGNER', '0'), (7, 'X-KARIDNS-SIGNER', '1')");
     /* 1 signed and not changed since; 2 another serial; 3 failed before it ever signed; 4 changed after the signature; 5 not the signer's (0); 6 no metadata; 7 no state row */
     sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) VALUES (1, 9999999999, 7), (2, 9999999999, 6), (3, NULL, NULL), (4, 0, 7), (5, 0, 6), (6, 0, 6)");
+    /* (0.7: 1, 2, 5 and 6 signed at the generation they have; 4 has none, a row of before 0.7: it waits, as "changed after the signature" did) */
+    sqlf(db, "UPDATE karidns_signer_state SET signed_generation = (SELECT generation FROM karidns_zone_state z WHERE z.domain_id = karidns_signer_state.domain_id) WHERE domain_id IN (1, 2, 5, 6)");
     sqlite3_close(db);
     sqlite3 *pdb = make_db("sws_plain.db", ppath, sizeof(ppath));                 /* (a plain PowerDNS schema: no state table) */
     if (pdb) sqlite3_close(pdb);
@@ -5009,8 +5011,8 @@ static bool keys_in_same(db_conn_t *c, const int64_t *ids, size_t n) {
  * --signer makes it (dns_zone_import.c zi_apply_signer(): BEGIN IMMEDIATE, the writes, the generation read in the transaction, COMMIT) and the signer records it
  * (signer/lib/db_sqlite.js recordSuccess(): signed_at its clock plus one second, the generation).  Zones: 1 signed at the generation it has, with signed_at 0 (the time
  * rule takes every change for newer): does not wait.  2 a writer's transaction begins before the signature and writes and commits after it, the SOA serial unchanged:
- * its changed_at (the time of its statement) is not after signed_at, so the time rule missed it; by the generation it waits.  3 no signed_generation (a row of 0.6):
- * the time rule.  Then the same database without the column (db/karidns_ext_signed_generation.sqlite3.sql not applied): the time rule for every row. */
+ * its changed_at (the time of its statement) is not after signed_at, so the time rule missed it; by the generation it waits.  3 no signed_generation (a row written
+ * before 0.7): it waits (signed once again).  Then the same database without the column (db/karidns_ext_signed_generation.sqlite3.sql not applied): an error. */
 typedef struct { int64_t id[8]; unsigned f[8]; size_t n; } sgst_t;
 static int sgst_add(void *ud, int64_t id, bool has_state, bool waiting) {
     sgst_t *s = ud;
@@ -5064,7 +5066,7 @@ static void test_signer_generation(void) {
         CHECK(sq_i64(db, "SELECT generation FROM karidns_zone_state WHERE domain_id = 2") > g);
     }
     sqlite3_close(db);
-    for (int pass = 0; pass < 2; pass++) {                               /* 0: with the column; 1: without it (the time rule) */
+    for (int pass = 0; pass < 2; pass++) {                               /* 0: with the column; 1: without it (an error that names the file) */
         if (pass == 1) {
             sqlite3 *a = raw_open(path, SQLITE_OPEN_READWRITE);
             CHECK(a != NULL && raw_exec(a, "ALTER TABLE karidns_signer_state DROP COLUMN signed_generation"));
@@ -5077,14 +5079,16 @@ static void test_signer_generation(void) {
         const int64_t q[3] = { 1, 2, 3 };
         sgst_t ss = { .n = 0 };
         CHECK(D->begin_snapshot(c) == 0);
-        CHECK(D->signer_waiting(c, keyset_add, &ks) == 0);
-        CHECK(D->signer_state_in(c, q, 3, sgst_add, &ss) == 0 && ss.n == 3);
         if (pass == 0) {
-            CHECK_MSG(ks.n == 1 && ks.v[0] == 2, "with the generation: %zu zones wait (2 must, 1 and 3 not)", ks.n);
-            CHECK(ss.f[0] == 1 && ss.f[1] == 3 && ss.f[2] == 1);
+            CHECK(D->signer_waiting(c, keyset_add, &ks) == 0);
+            CHECK(D->signer_state_in(c, q, 3, sgst_add, &ss) == 0 && ss.n == 3);
+            CHECK_MSG(ks.n == 2 && ks.v[0] == 2 && ks.v[1] == 3, "with the generation: %zu zones wait (2 and 3 must, 1 not)", ks.n);
+            CHECK(ss.f[0] == 1 && ss.f[1] == 3 && ss.f[2] == 3);
         } else {
-            CHECK_MSG(ks.n == 1 && ks.v[0] == 1, "without the column: %zu zones wait (the time rule: 1)", ks.n);
-            CHECK(ss.f[0] == 3 && ss.f[1] == 1 && ss.f[2] == 1);
+            CHECK(D->signer_waiting(c, keyset_add, &ks) == -1 && ks.n == 0);
+            CHECK_MSG(strstr(D->errmsg(c), "signer_waiting: karidns_signer_state has no column signed_generation") &&
+                      strstr(D->errmsg(c), "apply db/karidns_ext_signed_generation.sqlite3.sql once"), "%s", D->errmsg(c));
+            CHECK(D->signer_state_in(c, q, 3, sgst_add, &ss) == -1 && ss.n == 0);
         }
         D->end_snapshot(c);
         D->close(c);

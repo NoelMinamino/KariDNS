@@ -608,13 +608,15 @@ start). The change log is read 10,000 rows at a time on PostgreSQL.
 \fB"Changed after its last signature"\fR (0.7) means: the zone's generation
 (\fBkaridns_zone_state.generation\fR, which every writer grows once per
 transaction on PostgreSQL and once per changed row on SQLite3, under the lock of
-the row) is not \fBsigned_generation\fR, the generation the signature left. The
-same rule tells the loader which zones wait (below). Before 0.7 it was a
-comparison of times, \fBkaridns_changes.changed_at\fR after \fBsigned_at\fR, and
-that missed changes: on PostgreSQL \fBchanged_at\fR is the writer's \fBnow()\fR,
-the time its transaction \fBbegan\fR, so a writer that began before a signature
-and committed after it, with the SOA serial as the signer wrote it, looked older
-than the signature; on both databases a change written between the commit of the
+the row) is not \fBsigned_generation\fR, the generation the signature left, or
+the state row has no \fBsigned_generation\fR (written by 0.6: every signer zone
+is signed once after the upgrade). The same rule tells the loader which zones
+wait (below). Before 0.7 it was a comparison of times,
+\fBkaridns_changes.changed_at\fR after \fBsigned_at\fR, and that missed changes:
+on PostgreSQL \fBchanged_at\fR is the writer's \fBnow()\fR, the time its
+transaction \fBbegan\fR, so a writer that began before a signature and committed
+after it, with the SOA serial as the signer wrote it, looked older than the
+signature; on both databases a change written between the commit of the
 signature and the time the signer recorded (one second after the end of its run)
 did too. A running signer still saw such a change in the change log, but one
 that was stopped or restarting then (or found the log pruned) never signed it,
@@ -625,12 +627,11 @@ transaction began, and on PostgreSQL any writer that commits after the snapshot
 of the signature and changes the zone before the signature has written to it
 makes the signature fail (a serialization failure, exit status 3: the zone is
 signed again); one that changes the zone after that waits for the signature's
-COMMIT and then grows the generation past it. A row without
-\fBsigned_generation\fR (written by 0.6, or a database without the column) keeps
-the time rule (on PostgreSQL \fBsigned_at\fR is the server's time, the clock of
-\fBchanged_at\fR) until the zone is signed again. Without the column the signer
-warns at every start and writes no generation: apply the SQL (UPGRADING.md,
-section 5).
+COMMIT and then grows the generation past it. Times are not compared any more
+(\fBsigned_at\fR is shown, in the state and the monitor view, nothing else). A
+database without the column is refused: the signer does not start and names the
+SQL file to apply (UPGRADING.md, section 5); the loader fails the load the same
+way.
 .IP \(bu 2
 \fBWorkers.\fR \fBworkers\fR zones are signed at a time. A database that is busy
 (exit status 4 of \fBkaridns\-zone\fR, or a PostgreSQL write that was rolled
@@ -668,15 +669,14 @@ one.
 .IP \(bu 2
 \fBAcross restarts\fR (0.7, a change of behaviour: before, the start of the
 server or the loader released every hold): the loader reads from this program's
-state (\fBkaridns_signer_state\fR: \fBsigned_serial\fR, \fBsigned_generation\fR;
-\fBsigned_at\fR for a row without the generation, as under SCHEDULING) which
-zones wait, and the server keeps their signed version (the image in the zone
-store; without the store the version in memory when only the loader started
-again) until the signer has signed them. A zone whose metadata was removed
-meanwhile, or that the signer signed while the server was down, is read as it
-is. Without the store a restart of the server has no signed version: the zone is
-served as it is and that is said. A zone that waits more than an hour gets a
-WARNING every hour.
+state (\fBkaridns_signer_state\fR: \fBsigned_serial\fR, \fBsigned_generation\fR,
+as under SCHEDULING) which zones wait, and the server keeps their signed version
+(the image in the zone store; without the store the version in memory when only
+the loader started again) until the signer has signed them. A zone whose
+metadata was removed meanwhile, or that the signer signed while the server was
+down, is read as it is. Without the store a restart of the server has no signed
+version: the zone is served as it is and that is said. A zone that waits more
+than an hour gets a WARNING every hour.
 .IP \(bu 2
 \fB\fBmemory\-limit\fB without the store\fR (0.7): a zone that waits is kept in
 memory (as a pinned zone, counted against the limit, with a WARNING when the

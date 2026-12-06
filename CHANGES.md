@@ -367,9 +367,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   of the signed image) until the signer signed the zone again, maybe days later. `karidns-zone import --signer` now reports the zone generation its transaction left
   (`"generation"` in the `signer` JSON), the signer stores it in the new column `karidns_signer_state.signed_generation`, and a zone waits while its generation is
   another (the generation grows under the row lock with every later change, whenever the writer began; a writer that commits after the snapshot of the signature and
-  reached the zone's generation row before it makes the signature fail and run again, one that reaches the row after it waits for its COMMIT). A row without the generation (0.6) keeps the time rule until the zone is signed again. The SOA serial rule is
-  unchanged. Upgrade: PostgreSQL, apply `db/karidns_ext.pgsql.sql` again; SQLite3, apply `db/karidns_ext_signed_generation.sqlite3.sql` once (docs/UPGRADING.md);
-  without the column the signer warns at every start and keeps the old rule.
+  reached the zone's generation row before it makes the signature fail and run again, one that reaches the row after it waits for its COMMIT). No time is compared any more. A state row without the generation (written by 0.6) waits: every signer
+  zone is signed once after the upgrade. The SOA serial rule is unchanged. Upgrade (no compatibility path): apply the SQL before 0.7 starts (PostgreSQL:
+  `db/karidns_ext.pgsql.sql` again; SQLite3: `db/karidns_ext_signed_generation.sqlite3.sql` once; docs/UPGRADING.md); without the column the signer refuses to
+  start and the loader fails the load, both naming the file to apply.
 - **A full pass of the database no longer serves a zone that waits for karidns-signer unsigned** (#417): the Backend dropped the signer-wait mark (KDB_EF_HOLD) of the entries of a
   manifest pass (a first fill, a change-log gap, a replaced database file): after a start whose first load had to list every zone, a zone the signer had not signed yet was
   fetched and served as it was although its signed version was in the store. And a pass of a running server (an auto batch that found a change-log gap) held no zone at

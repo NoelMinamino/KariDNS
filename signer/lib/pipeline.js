@@ -344,8 +344,13 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (!sg || sg.committed !== true || !Number.isInteger(sg.serial)) throw fail('karidns-zone import --signer gave no usable result');
   const minExpire = Number.isFinite(sg.earliest_expire_epoch) ? sg.earliest_expire_epoch : null;
   const writeId = sg.write_id ?? null;
-  // 0.7: the zone generation the write left (read in its transaction); the daemon stores it as signed_generation.  null: a database without karidns_zone_state
-  const generation = Number.isSafeInteger(sg.generation) && sg.generation >= 0 ? sg.generation : null;
+  // 0.7: the zone generation the write left (read in its transaction); the daemon stores it as signed_generation.  Without it the state would say "waiting"
+  // for ever (the loader would hold the zone): a karidns-zone of another release, or a database without karidns_zone_state, is an error
+  const generation = sg.generation;
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    ctx.ownWrites?.add(writeId);                         // (the write was committed: its rows are ours all the same)
+    throw fail('karidns-zone import --signer gave no zone generation (a karidns-zone of another release, or a database without karidns_zone_state): the state of the zone is not recorded');
+  }
   // from here on the zone is signed: whatever goes wrong now is a warning, the run has succeeded
   ctx.ownWrites?.add(writeId);
 

@@ -309,7 +309,7 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
 -- after its own writes.  The zone waits for the signer (the signer's catch-up scan, the loader's signer-wait) while its generation is another: SQLite3 has one
 -- writer at a time, so every later change grows the generation past it, however long the writer's transaction is.  signed_at (the signer's clock when it
 -- records the run, plus a second) was compared with changed_at (the time of the writer's statement): a change written after the COMMIT of the signature and
--- before that time was missed.  NULL (a row of 0.6 or of an older signer): the rule of signed_at.  SQLite3 cannot add a column only when
+-- before that time was missed.  NULL (a row written before 0.7): the zone waits (it is signed once again).  Times are not compared any more.  SQLite3 cannot add a column only when
 -- it is missing: a database made before 0.7 gets it from db/karidns_ext_signed_generation.sqlite3.sql (once).
 CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
 

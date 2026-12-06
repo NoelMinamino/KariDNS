@@ -232,15 +232,13 @@ test('openDb: SQLite3 and PostgreSQL', async () => {
     assert.equal(typeof db.dueZones, 'function');
     db.close();
     assert.deepEqual(warned, []);
-    // 0.7: a file made before 0.7 (no karidns_signer_state.signed_generation) opens, with a warning that names the file to apply
+    // 0.7: a file made before 0.7 (no karidns_signer_state.signed_generation) is refused, with the file to apply
     const raw2 = new sqlite.DatabaseSync(file);
     raw2.exec('ALTER TABLE karidns_signer_state DROP COLUMN signed_generation');
     raw2.close();
-    const db2 = await openDb(sqConf, { importSqlite: async () => sqlite, warn: (m) => warned.push(m), statSqlite: () => ({ mode: 0o100640 }) });
-    db2.close();
-    assert.equal(warned.length, 1);
-    assert.match(warned[0], /has no column signed_generation .*apply db\/karidns_ext_signed_generation\.sqlite3\.sql once/);
-    warned.length = 0;
+    await assert.rejects(openDb(sqConf, { importSqlite: async () => sqlite, warn: (m) => warned.push(m), statSqlite: () => ({ mode: 0o100640 }) }),
+      /has no column signed_generation.*apply db\/karidns_ext\.sqlite3\.sql again, then db\/karidns_ext_signed_generation\.sqlite3\.sql once/);
+    assert.deepEqual(warned, []);
     // PostgreSQL: a conninfo file that is not acceptable, then one that is
     const cfg = parseConfig('database = pg\nconninfo-file = /ci\nschema = ks');
     await assert.rejects(openDb(cfg, { readPrivate: () => { throw new Error('/ci has mode 0644, it must be 0600 or 0400'); } }), /mode 0644/);

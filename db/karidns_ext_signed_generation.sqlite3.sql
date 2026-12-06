@@ -11,7 +11,7 @@
 -- itself and stay safe to apply again.
 --
 -- What it is for: the zone generation (karidns_zone_state.generation) the last signature of karidns-signer left.  A zone waits for the signer while its
--- generation is another.  Until a zone is signed again by the 0.7 signer its value is NULL and the older rule of signed_at is used; karidns-signer warns at
--- every start while the column is missing, and writes no generation.
+-- generation is another, or NULL (a row written before 0.7: every signer zone is signed once after the upgrade).  Without the column karidns-signer
+-- refuses to start and karidns-dbloader fails the load: apply this file before 0.7 starts.
 
 ALTER TABLE karidns_signer_state ADD COLUMN signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0);

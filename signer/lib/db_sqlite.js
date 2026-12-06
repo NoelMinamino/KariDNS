@@ -157,8 +157,6 @@ export class SqliteDb {
     this.db = null;
     this.releaseLock = null;
     this.changesBatch = CHANGES_BATCH;           // (the tests make it small)
-    this.hasGeneration = false;                  // karidns_signer_state.signed_generation exists (open() looks)
-    this.missingGeneration = null;               // the warning when it does not
   }
 
   open() {
@@ -171,20 +169,17 @@ export class SqliteDb {
           throw new Error(`table ${t} does not exist in ${this.file} (apply db/karidns_ext.sqlite3.sql)`);
         }
       }
-      this.lookGeneration();
+      // 0.7: the zone generation (karidns_zone_state) and the generation of the last signature (karidns_signer_state.signed_generation): catchUp(), recordSuccess()
+      const gen = this.db.prepare("SELECT 1 FROM pragma_table_info('karidns_signer_state') WHERE name = 'signed_generation'").get() !== undefined
+        && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'karidns_zone_state'").get() !== undefined;
+      if (!gen) {
+        throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing, in ${this.file} (a database made before 0.7): `
+          + 'apply db/karidns_ext.sqlite3.sql again, then db/karidns_ext_signed_generation.sqlite3.sql once');
+      }
     } catch (e) {
       this.close();
       throw e;
     }
-  }
-
-  // (as db_pg.js: looked at by open() and again by every catchUp())
-  lookGeneration() {
-    this.hasGeneration = this.db.prepare("SELECT 1 FROM pragma_table_info('karidns_signer_state') WHERE name = 'signed_generation'").get() !== undefined
-      && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'karidns_zone_state'").get() !== undefined;
-    this.missingGeneration = this.hasGeneration ? null : `karidns_signer_state has no column signed_generation in ${this.file} (a database made before 0.7: `
-      + 'apply db/karidns_ext_signed_generation.sqlite3.sql once; the signer uses it from its next catch-up scan); until then a zone counts as changed since its '
-      + 'signature by the time of the change, which can miss a change written around the time of a signature';
   }
 
   close() {
@@ -266,14 +261,13 @@ export class SqliteDb {
       WHERE s.next_due <= ? ORDER BY s.next_due LIMIT ?`).all(now, limit).map((r) => ({ ...r }));
   }
 
-  // (as db_pg.js: with signed_generation, the zone generation the signature left, where the column exists)
+  // (as db_pg.js: with signed_generation, the zone generation the signature left)
   async recordSuccess(id, s) {
-    const gen = this.hasGeneration;
-    this.db.prepare(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms${gen ? ', signed_generation' : ''})
-      VALUES (?, ?, ?, ?, ?, 0, NULL, ?${gen ? ', ?' : ''})
+    this.db.prepare(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms, signed_generation)
+      VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)
       ON CONFLICT (domain_id) DO UPDATE SET signed_at = excluded.signed_at, signed_serial = excluded.signed_serial, min_expire = excluded.min_expire,
-        next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms${gen ? ', signed_generation = excluded.signed_generation' : ''}`)
-      .run(id, s.signedAt, s.serial, s.minExpire, s.nextDue, s.durationMs, ...(gen ? [s.generation ?? null] : []));
+        next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms, signed_generation = excluded.signed_generation`)
+      .run(id, s.signedAt, s.serial, s.minExpire, s.nextDue, s.durationMs, s.generation ?? null);
   }
 
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the new count
@@ -306,20 +300,12 @@ export class SqliteDb {
   // the zones the change log cannot tell us about (start, a log that was pruned past our position): signer zones without a state row, and zones
   // that changed after they were signed (the change log, or the serial of the SOA)
   async catchUp() {
-    this.lookGeneration();
     const a = this.db.prepare(`SELECT d.id FROM domains d JOIN domainmetadata m ON m.domain_id = d.id AND m.kind = 'X-KARIDNS-SIGNER' AND m.content = '1'
       WHERE NOT EXISTS (SELECT 1 FROM karidns_signer_state s WHERE s.domain_id = d.id)`).all();
-    // (as db_pg.js: the generation where signed_generation is set, else the time of the change log rows, which misses a change written between the COMMIT of
-    // the signature and the time recordSuccess() stored)
-    const timed = (cond) => `SELECT DISTINCT s.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c.domain_id = s.domain_id
-      WHERE ${cond} s.signed_at IS NOT NULL AND c.changed_at > s.signed_at`;
-    const b = this.db.prepare(this.hasGeneration
-      ? `SELECT s.domain_id AS id FROM karidns_signer_state s WHERE s.signed_generation IS NOT NULL
-           AND coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation
-         UNION ${timed('s.signed_generation IS NULL AND')}`
-      : timed('')).all();
-    // the serial of the SOA is not the one the signer wrote (the third word of the content): somebody changed the zone, also in the second of the last signature,
-    // which the comparison of whole seconds above cannot tell from the signer's own rows (a disabled SOA row is not the zone's)
+    // (as db_pg.js: signed_generation NULL or not the zone's generation, for a zone that was signed; no comparison of times)
+    const b = this.db.prepare(`SELECT s.domain_id AS id FROM karidns_signer_state s WHERE s.signed_serial IS NOT NULL
+      AND (s.signed_generation IS NULL OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation)`).all();
+    // the serial of the SOA is not the one the signer wrote (the third word of the content): somebody changed the zone (a disabled SOA row is not the zone's)
     const c = this.db.prepare(`WITH s1 AS (SELECT s.domain_id AS id, s.signed_serial AS ss, substr(r.content, instr(r.content, ' ') + 1) AS t
         FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, 0) WHERE s.signed_serial IS NOT NULL),
       s2 AS (SELECT id, ss, substr(t, instr(t, ' ') + 1) AS t FROM s1)

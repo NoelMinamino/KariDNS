@@ -435,8 +435,8 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
 -- a writer that changes the zone later grows the generation under the lock of the row, whenever its transaction began (a writer that commits after the
 -- snapshot of the signature and reached the row before the signature makes the signature fail with a serialization failure; one that reaches the row after the
 -- signature waits for its COMMIT).  signed_at was compared with changed_at, the now() of the
--- writer, which is when its transaction BEGAN: a writer that began before a signature and committed after it was missed.  NULL (a row of 0.6 or of an older
--- signer): the rule of signed_at.  Added by ALTER so that applying this file again gives a database made before 0.7 the column.
+-- writer, which is when its transaction BEGAN: a writer that began before a signature and committed after it was missed; times are not compared any more.
+-- NULL (a row written before 0.7): the zone waits (it is signed once again).  Added by ALTER so that applying this file again gives a database made before 0.7 the column.
 ALTER TABLE karidns_signer_state ADD COLUMN IF NOT EXISTS signed_generation BIGINT NULL CHECK (signed_generation IS NULL OR signed_generation >= 0);
 CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
 
