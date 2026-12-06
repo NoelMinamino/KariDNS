@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { STORED_KEYS } from './keys.js';
+import { keepStoredNote, noteIds, STORED_KEYS } from './keys.js';
 
 const META_KINDS = ['PRESIGNED', 'NSEC3PARAM', 'X-KARIDNS-SIGNER'];
 const CHUNK = 500;
@@ -204,15 +204,27 @@ export class SqliteDb {
       .map((r) => ({ id: r.id, flags: r.flags, active: !!r.active, published: r.published == null ? true : !!r.published, content: r.content }));
   }
 
-  // (as db_pg.js: one transaction for the keys and the note in the request)
-  async insertKeys(id, keys, requestId = null) {
+  // (as db_pg.js: one transaction for the keys and the note in the request, or the answer `done` of a request of kind add)
+  async insertKeys(id, keys, requestId = null, done = null) {
     const ins = this.db.prepare('INSERT INTO cryptokeys (domain_id, flags, active, published, content) VALUES (?, ?, 1, 1, ?)');
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (requestId != null) {
+        // (as db_pg.js: only while the request is pending and names no stored keys; a retry after a lost reply inserts nothing)
+        const req = this.db.prepare('SELECT state, message FROM karidns_key_requests WHERE id = ?').get(requestId);
+        if (!req || req.state !== 'pending' || (req.message ?? '').includes(STORED_KEYS)) {
+          this.db.exec('COMMIT');
+          return { xid: null, seq_first: null, seq_last: null, ids: noteIds(req?.message), already: true };
+        }
+      }
       const before = this.db.prepare('SELECT coalesce(max(seq), 0) AS m FROM karidns_changes').get().m;
       const ids = keys.map((k) => Number(ins.run(id, k.flags, k.content).lastInsertRowid));
       const after = this.db.prepare('SELECT coalesce(max(seq), 0) AS m FROM karidns_changes').get().m;
-      if (requestId != null) this.db.prepare("UPDATE karidns_key_requests SET message = ? WHERE id = ? AND state = 'pending'").run(`${STORED_KEYS}${ids.join(',')}`, requestId);
+      if (requestId != null && done != null) {
+        this.db.prepare("UPDATE karidns_key_requests SET state = 'done', message = ?, done_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = ? AND state = 'pending'").run(done, requestId);
+      } else if (requestId != null) {
+        this.db.prepare("UPDATE karidns_key_requests SET message = ? WHERE id = ? AND state = 'pending'").run(`${STORED_KEYS}${ids.join(',')}`, requestId);
+      }
       this.db.exec('COMMIT');
       return { xid: null, seq_first: after > before ? before + 1 : null, seq_last: after > before ? after : null, ids };   // the write id: the log rows are ours
     } catch (e) {
@@ -226,8 +238,11 @@ export class SqliteDb {
       FROM karidns_key_requests r JOIN domains d ON d.id = r.domain_id WHERE r.state = 'pending' ORDER BY r.id LIMIT ?`).all(limit).map((r) => ({ ...r }));
   }
 
+  // (as db_pg.js: a failure keeps the note of the keys an earlier step stored; one connection, so the read and the write are one step)
   async finishRequest(id, state, message, now) {
-    this.db.prepare("UPDATE karidns_key_requests SET state = ?, message = ?, done_at = ? WHERE id = ? AND state = 'pending'").run(state, message, now, id);
+    const old = this.db.prepare('SELECT message FROM karidns_key_requests WHERE id = ?').get(id)?.message;
+    const msg = keepStoredNote(old, state, message) ?? message;
+    this.db.prepare("UPDATE karidns_key_requests SET state = ?, message = ?, done_at = ? WHERE id = ? AND state = 'pending'").run(state, msg, now, id);
   }
 
   async storedKeysNote(id) {
@@ -282,9 +297,9 @@ export class SqliteDb {
     const b = this.db.prepare(`SELECT DISTINCT s.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c.domain_id = s.domain_id
       WHERE s.signed_at IS NOT NULL AND c.changed_at > s.signed_at`).all();
     // the serial of the SOA is not the one the signer wrote (the third word of the content): somebody changed the zone, also in the second of the last signature,
-    // which the comparison of whole seconds above cannot tell from the signer's own rows
+    // which the comparison of whole seconds above cannot tell from the signer's own rows (a disabled SOA row is not the zone's)
     const c = this.db.prepare(`WITH s1 AS (SELECT s.domain_id AS id, s.signed_serial AS ss, substr(r.content, instr(r.content, ' ') + 1) AS t
-        FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' WHERE s.signed_serial IS NOT NULL),
+        FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, 0) WHERE s.signed_serial IS NOT NULL),
       s2 AS (SELECT id, ss, substr(t, instr(t, ' ') + 1) AS t FROM s1)
       SELECT id FROM s2 WHERE CAST(substr(t, 1, instr(t || ' ', ' ') - 1) AS INTEGER) <> ss`).all();
     return [...new Set([...a, ...b, ...c].map((r) => r.id))];

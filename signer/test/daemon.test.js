@@ -520,3 +520,94 @@ test('a pass reads the change log before its first run: a change committed just 
   await Promise.all([m.d.ingest(), m.d.ingest()]);
   assert.equal(m.d.debounce.size, 1);
 });
+
+// ---- 0.7 (external audit F-16, F-46, F-47, F-69)
+
+test('a catch-up scan that fails does not stop the pass, nor the start; it is tried again after a backoff', async () => {
+  const m = make();
+  m.db.catchUp = async () => { m.calls.push(['catchUp']); throw new Error('value "123456789012345678901" is out of range for type bigint'); };
+  await m.d.start();                                     // (it used to throw: daemon(8) restarted the signer every 10 s)
+  assert.ok(m.logs.some((l) => /error the catch-up scan failed \(tried again in 60 s\): value .* is out of range/.test(l)));
+  await m.d.stop();
+  m.d.stopping = false;
+  m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }];
+  m.db.reqs = [{ id: 3, domainId: 2, zone: 'b.test', kind: 'enable' }];
+  m.clock.now += REQUEST_POLL;
+  await m.d.tick();
+  await idle(m.d);
+  assert.deepEqual(m.signed.map((j) => j.domainId).sort(), [1, 2], 'the requests and the due zones still run');
+  const n = () => find(m.calls, 'catchUp').length;
+  assert.equal(n(), 1, 'not again before the backoff');
+  m.clock.now += 60;
+  await m.d.tick();
+  assert.equal(n(), 2);
+  m.clock.now += 60;
+  await m.d.tick();
+  assert.equal(n(), 2, 'the second failure doubles the wait');
+  m.clock.now += 60;
+  m.db.catchUp = async () => { m.calls.push(['catchUp']); return [7]; };
+  await m.d.tick();
+  assert.equal(n(), 3);
+  assert.deepEqual(find(m.calls, 'markDue').at(-1)[1], [7]);
+  assert.equal(m.d.catchUpFails, 0);
+  m.clock.now += 60;
+  await m.d.tick();
+  assert.equal(n(), 3, 'after a success: an hour');
+});
+
+test('a pruned change log whose scan fails: the main loop scans after the backoff', async () => {
+  const m = make();
+  m.d.lastCatchUp = m.clock.now;
+  m.db.gap = true;
+  let fail = true;
+  m.db.catchUp = async () => { m.calls.push(['catchUp']); if (fail) throw new Error('db down'); return [6]; };
+  await m.d.ingest();
+  assert.equal(m.d.lastCatchUp, 0);
+  fail = false;
+  m.clock.now += 60;
+  await m.d.tick();
+  assert.deepEqual(find(m.calls, 'markDue').at(-1)[1], [6]);
+});
+
+test('changed zones whose marking fails are kept for the next flush (not lost until the hourly scan)', async () => {
+  const m = make();
+  m.d.lastCatchUp = m.clock.now;
+  m.db.signer = [{ id: 2, name: 'b.test' }];
+  m.db.rows = [{ domainId: 2, seq: 2, xid: '78' }];
+  await m.d.ingest();
+  m.clock.now += 5;
+  const down = (msg) => async () => { throw new Error(msg); };
+  const up = async (ids, now) => { m.calls.push(['markDue', ids, now]); };
+  m.db.markDue = down('db down');
+  await assert.rejects(m.d.flushChanges(), /db down/);
+  assert.equal(m.d.debounce.size, 1, 'given back');
+  m.db.markDue = up;
+  await m.d.flushChanges();
+  assert.equal(find(m.calls, 'markDue').length, 0, 'after the debounce again, not at once');
+  m.clock.now += 5;
+  m.db.markDue = down('still down');
+  await m.d.tick();                                       // a pass logs it and goes on
+  assert.ok(m.logs.some((l) => /the changed zones were not marked due \(tried again after the debounce\): still down/.test(l)));
+  assert.ok(find(m.calls, 'dueZones').length >= 1, 'the rest of the pass ran');
+  m.db.markDue = up;
+  m.clock.now += 5;
+  await m.d.flushChanges();
+  assert.deepEqual(find(m.calls, 'markDue').at(-1)[1], [2]);
+});
+
+test('the due list is longer by the zones that wait in memory, so they do not keep the workers idle', async () => {
+  const m = make();
+  for (let id = 1; id <= 12; id++) m.d.notBefore.set(id, m.clock.now + 30);
+  m.d.notBefore.set(99, m.clock.now - 1);                // over: forgotten
+  await m.d.tick();
+  assert.equal(find(m.calls, 'dueZones')[0][2], 2 * 4 + 12);
+  assert.equal(m.d.notBefore.has(99), false);
+});
+
+test('SIGHUP: a database kept as it is must still fit the new file (sqlite3 kept, the new file is for pg: refused)', () => {
+  const m = make();
+  const next = parseConfig('database = pg\nconninfo-file = /c\nworkers = 7');
+  assert.throws(() => m.d.reconfigure(next), /settings that need a restart kept as they are: .*karictl-config/);
+  assert.equal(m.d.workers, 2, 'the old configuration stays');
+  assert.equal(m.ctx.config.settings['karictl-config'], '/k');
+});

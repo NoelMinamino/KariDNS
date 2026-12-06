@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-05" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -876,10 +876,11 @@ not spawn external processes and do not require global opt-in flags like
 \fBforward\-timeout\fR take effect immediately upon configuration reload
 (\fBSIGHUP\fR / \fBkarictl reload\fR) without requiring a full server restart.
 .IP \(bu 2
-\fBUnsupported Operations\fR: Dynamic Update (RFC 2136) and \fBNOTIFY\fR
-requests are not supported on forward zones and are rejected with \fBNOTIMP\fR;
-a zone transfer (\fBAXFR\fR/\fBIXFR\fR, TCP or UDP) is REFUSED with EDE 20 (Not
-Authoritative), as for a zone this server does not have.
+\fBUnsupported Operations\fR: Dynamic Update (RFC 2136) is not supported on
+forward zones and is rejected with \fBNOTIMP\fR, a \fBNOTIFY\fR is answered
+\fBNOTAUTH\fR (BIND 9.20: a forward zone takes no NOTIFY); a zone transfer
+(\fBAXFR\fR/\fBIXFR\fR, TCP or UDP) is REFUSED with EDE 20 (Not Authoritative),
+as for a zone this server does not have.
 .IP \(bu 2
 \fBSecurity & Transaction ID Randomization\fR: When relaying to upstream
 forwarders, KariDNS assigns a fresh cryptographic random transaction ID

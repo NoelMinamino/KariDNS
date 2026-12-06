@@ -2114,8 +2114,21 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
                                 &req_edns_r) == 0 && req_edns_r.present;
   req_edns_r.ede_count = 0;
   if (edns_ok && ede_code != 0xFFFF) add_ede(&req_edns_r, send_ede, ede_code, ede_text);
-  int built = dns_build_error_response(req, req_len, res_buf, sizeof(res_buf), rcode, 0, dns_error_qd_echo(req, req_len),
-                                       edns_ok ? &req_edns_r : NULL, true, NULL);
+  /* 0.7, RFC 7873 §5.2.3 (as the query path and BIND 9.20, whose transfer errors go through ns_client_error() after process_opt()): a server
+   * cookie made now, with the configuration's secret, never the request's COOKIE echoed */
+  if (edns_ok && req_edns_r.has_cookie) {
+    char cip[IP_TEXT_SIZE];
+    const bool have_ip = client_addr && client_ip_text(client_addr, cip) && cip[0];
+    rcu_aux_read_lock();                      /* (the configuration is read in a read section only; they nest) */
+    server_config_t *ccfg = acquire_config_snapshot();
+    edns_set_answer_cookie(ccfg, have_ip ? cip : NULL, &req_edns_r);
+    if (ccfg) release_config_snapshot(ccfg);
+    rcu_aux_read_unlock();
+  }
+  dns_qsection_t qs;                          /* (the question section walked once) */
+  dns_question_section_check(req, req_len, &qs);
+  int built = dns_build_error_response_qs(&qs, req, req_len, res_buf, sizeof(res_buf), rcode, 0, qs.echo,
+                                          edns_ok ? &req_edns_r : NULL, true, NULL);
   if (built <= 0) return;
   if (aa) res_buf[2] |= 0x04;
   size_t copy_len = (size_t)built;
@@ -2216,48 +2229,56 @@ static int xfr_copy_config_tags(xfr_copies_t *c, const zone_image_t *img, const 
                                 server_config_t *cfg) {
   bool want_loc = zattr->bind_location_tag_count == 0, want_ecs = zattr->bind_ecs_tag_count == 0;
   if (!cfg || (!want_loc && !want_ecs)) return 0;
-  uint32_t used_loc[256], used_ecs[256];
-  int nloc = 0, necs = 0;
-  for (uint32_t rr = 0; rr < img->n_rrs; rr++) {
+  const zone_config_t *zcfg = zone_entry_config(cfg, entry);
+  const ecs_tag_def_t *defs[2] = { NULL, NULL };
+  int ndef[2] = { 0, 0 };
+  if (want_loc) {
+    defs[0] = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tags : cfg->location_tags;
+    ndef[0] = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tag_count : cfg->location_tag_count;
+  }
+  if (want_ecs) {
+    defs[1] = (zcfg && zext(zcfg)->ecs_tags) ? zext(zcfg)->ecs_tags : cfg->ecs_tags;
+    ndef[1] = (zcfg && zext(zcfg)->ecs_tags) ? zext(zcfg)->ecs_tag_count : cfg->ecs_tag_count;
+  }
+  for (int kind = 0; kind < 2; kind++) {
+    if (!defs[kind] || ndef[kind] <= 0) { ndef[kind] = 0; continue; }
+    c->tagdef_used[kind] = calloc((size_t)ndef[kind], sizeof(bool));
+    if (!c->tagdef_used[kind]) return -1;
+  }
+  if (ndef[0] == 0 && ndef[1] == 0) return 0;
+  /* Each RR has its own copy of its tag string (zone_image_str() offsets differ for the same tag), so the tags are compared as strings,
+   * case-insensitively as the server matches them: every definition one RR uses is marked, however many RRs come before it (0.7: they
+   * were collected by offset, 256 at most, and a tag first used after the 256th tagged RR lost its definition).  A run of RRs with the
+   * same offset is compared once; the walk ends when every definition is marked. */
+  int left = ndef[0] + ndef[1];
+  uint32_t last_off[2] = { 0, 0 };
+  for (uint32_t rr = 0; rr < img->n_rrs && left > 0; rr++) {
     const zone_image_ext_t *e = zone_image_rr_ext(img, rr);
     if (!e) continue;
-    if (want_loc && e->loc_tag_off != 0) {
-      int i = 0;
-      while (i < nloc && used_loc[i] != e->loc_tag_off) i++;
-      if (i == nloc && nloc < 256) used_loc[nloc++] = e->loc_tag_off;
-    }
-    if (want_ecs && e->ecs_tag_off != 0) {
-      int i = 0;
-      while (i < necs && used_ecs[i] != e->ecs_tag_off) i++;
-      if (i == necs && necs < 256) used_ecs[necs++] = e->ecs_tag_off;
+    for (int kind = 0; kind < 2; kind++) {
+      const uint32_t off = kind == 0 ? e->loc_tag_off : e->ecs_tag_off;
+      if (off == 0 || ndef[kind] == 0 || off == last_off[kind]) continue;
+      last_off[kind] = off;
+      const char *tag = zone_image_str(img, off);
+      for (int d = 0; d < ndef[kind]; d++) {
+        if (!c->tagdef_used[kind][d] && defs[kind][d].tag && strcasecmp(defs[kind][d].tag, tag) == 0) {
+          c->tagdef_used[kind][d] = true;
+          left--;
+        }
+      }
     }
   }
-  const zone_config_t *zcfg = zone_entry_config(cfg, entry);
   for (int kind = 0; kind < 2; kind++) {
-    const uint32_t *used = kind == 0 ? used_loc : used_ecs;
-    const int nused = kind == 0 ? nloc : necs;
-    if (nused == 0) continue;
-    const ecs_tag_def_t *defs;
-    int ndef;
-    if (kind == 0) {
-      defs = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tags : cfg->location_tags;
-      ndef = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tag_count : cfg->location_tag_count;
-    } else {
-      defs = (zcfg && zext(zcfg)->ecs_tags) ? zext(zcfg)->ecs_tags : cfg->ecs_tags;
-      ndef = (zcfg && zext(zcfg)->ecs_tags) ? zext(zcfg)->ecs_tag_count : cfg->ecs_tag_count;
+    bool any = false;
+    for (int d = 0; d < ndef[kind]; d++) any = any || c->tagdef_used[kind][d];
+    if (!any) {
+      free(c->tagdef_used[kind]);
+      c->tagdef_used[kind] = NULL;
+      continue;
     }
-    if (!defs || ndef <= 0) continue;
-    c->tagdefs[kind] = clone_ecs_tags_array(defs, ndef);
-    c->tagdef_used[kind] = calloc((size_t)ndef, sizeof(bool));
-    if (!c->tagdefs[kind] || !c->tagdef_used[kind]) {
-      free_ecs_tags_array(c->tagdefs[kind], ndef);
-      c->tagdefs[kind] = NULL;
-      return -1;
-    }
-    c->ntagdefs[kind] = ndef;
-    for (int d = 0; d < ndef; d++)
-      for (int u = 0; u < nused && !c->tagdef_used[kind][d]; u++)
-        c->tagdef_used[kind][d] = defs[d].tag && strcasecmp(defs[d].tag, zone_image_str(img, used[u])) == 0;
+    c->tagdefs[kind] = clone_ecs_tags_array(defs[kind], ndef[kind]);
+    if (!c->tagdefs[kind]) return -1;
+    c->ntagdefs[kind] = ndef[kind];
   }
   return 0;
 }
@@ -2677,7 +2698,19 @@ void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
       for (int i = 0; i < txn_list[t]->added_count; i++)
         if (txn_list[t]->added[i].type_code == 6 && (++nsoa > 1 || dns_record_is_restricted(&txn_list[t]->added[i]))) soa_in_history = true;
     }
-    if (soa_in_history) {
+    /* 0.7: a standard IXFR carries no locations, time stamps or tags (axfr_emit_zone_item() leaves restricted RRs out), so a difference that
+     * deleted or added a restricted RR cannot be sent as it is: the requester may hold that RR (an AXFR of a version where it saw it), and
+     * the deletion would be lost.  The current version has no restricted RR (else the zone went AXFR-style above), so the whole zone is sent:
+     * RFC 1995 §2 "the server may choose to transfer the entire zone just as in a normal full zone transfer", in the form of §4 (the entire
+     * zone, its SOA the first and the last RR, as an AXFR response with the query type IXFR). */
+    bool restricted_in_history = false;
+    for (int t = 0; !is_extended_axfr && !soa_in_history && t < txn_count && !restricted_in_history; t++) {
+      for (int i = 0; i < txn_list[t]->deleted_count && !restricted_in_history; i++)
+        restricted_in_history = dns_record_is_restricted(&txn_list[t]->deleted[i]);
+      for (int i = 0; i < txn_list[t]->added_count && !restricted_in_history; i++)
+        restricted_in_history = dns_record_is_restricted(&txn_list[t]->added[i]);
+    }
+    if (soa_in_history || restricted_in_history) {
       for (int t = 0; t < txn_count; t++)
         if (atomic_fetch_sub_explicit(&txn_list[t]->ref_count, 1, memory_order_acq_rel) == 1) free_ixfr_txn(txn_list[t]);
       txn_count = 0;
@@ -2685,7 +2718,8 @@ void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
     }
     if (!send_ixfr)       /* xfrout.c: INFO "IXFR version not in journal, falling back to AXFR" */
       xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, soa_in_history ? "IXFR falling back to AXFR: the differences include several or restricted SOA records"
-                                                                       : "IXFR version not in journal, falling back to AXFR");
+                                                       : restricted_in_history ? "IXFR falling back to AXFR: the differences include records that depend on the client"
+                                                                               : "IXFR version not in journal, falling back to AXFR");
   }
 
   /* what is sent, and the words for the log: an IXFR that is answered with the whole zone is an "AXFR-style IXFR" (xfrout.c) */

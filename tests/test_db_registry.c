@@ -48,6 +48,8 @@
 #include "../dns_utils.h"
 #include "db/xfr_mocks.h"
 
+int hot_cand_cmp(const void *a, const void *b);         /* (dns_snapshot_rcu.c, STATIC_TEST: the order of the hot list) */
+
 /* the cleanup threads log the zone entries they free: the directory tests look at when that happens ("[GC] Freeing deleted zone 'x'") */
 static pthread_mutex_t g_gc_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_gc_log[4096][64];
@@ -1860,6 +1862,12 @@ static void test_dir_fetch_state(void) {
             h = dbreg_hot_begin(4);                                            /* a zone nobody asked for is not on the list */
             memset(&got, 0, sizeof(got));
             CHECK(h && dbreg_hot_step(h) && dbreg_hot_emit(h, hot_collect, &got) == 1 && strcmp(got.zone[0], "b.test.") == 0);
+            {   /* 0.7 review (rcu-log#3): equal counts are ordered by the view, then by the zone (the name is "view\0zone\0"; the zone was not compared) */
+                static char na[] = "default\0a.test.\0", nb[] = "default\0b.test.\0", nv[] = "alpha\0z.test.\0";
+                struct { uint32_t freq; char *name; } ca = { 5, na }, cb = { 5, nb }, cv = { 5, nv }, ch = { 6, nb };
+                CHECK(hot_cand_cmp(&ca, &cb) < 0 && hot_cand_cmp(&cb, &ca) > 0 && hot_cand_cmp(&ca, &ca) == 0);
+                CHECK(hot_cand_cmp(&cv, &ca) < 0 && hot_cand_cmp(&ch, &ca) < 0);       /* (the view first; a higher count before both) */
+            }
             dbreg_residency_t rs;
             dbreg_residency(&rs);
             CHECK(rs.total >= 2 && rs.resident >= 1 && rs.absent >= 1 && rs.total == rs.resident + rs.absent);

@@ -49,6 +49,10 @@ test('dnssec-keygen', () => {
 test('NSEC3PARAM metadata', () => {
   assert.deepEqual(parseNsec3param('1 0 0 -'), { iterations: 0, salt: '-' });
   assert.deepEqual(parseNsec3param('1 1 5 ABcd'), { iterations: 5, salt: 'ABcd' });
+  // 0.7 (external audit F-69): iterations is 16 bits (RFC 5155 sections 3.2 and 4.2)
+  assert.deepEqual(parseNsec3param('1 0 65535 -'), { iterations: 65535, salt: '-' });
+  assert.equal(parseNsec3param('1 0 65536 -'), null);
+  assert.equal(parseNsec3param('1 0 99999 -'), null);
   assert.equal(parseNsec3param('2 0 0 -'), null);
   assert.equal(parseNsec3param('1 0 0'), null);
   assert.equal(parseNsec3param('1 0 0 xyz'), null);
