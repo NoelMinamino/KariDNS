@@ -54,7 +54,7 @@
  *   BATCH_BEGIN (3)   1 batch_id u64 R | 2 kind u8 R (0 startup,1 full,2 diff,3 zone,4 auto) | 3 change_seq u64 R |
  *                     4 request_id u64 O (B6a: the batch answers that RELOAD_REQ; absent or 0 = not an answer)
  *   ZONE_BEGIN (4)    1 view view R | 2 zone name R | 3 source_id i64 R | 4 zone_kind u8 R (0 primary,1 secondary,
- *                     2 catalog) | 5 serial u32 R | 6 flags u32 R (bit0 presigned, bit1 extended, bit2 tinydns, bit3 summary, bit4 image; others 0) |
+ *                     2 catalog) | 5 serial u32 R | 6 flags u32 R (bit0 presigned, bit1 extended, bit2 tinydns, bit3 summary, bit4 image, bit5 signer-wait (0.7, KDB_ZF_SIGNER_WAIT); others 0) |
  *                     7 rr_count u64 R (primary: the RRs of the zone image, >= 1; secondary and catalog: 0, no data, B7b) | 8 digest bytes R (exactly 32) |
  *                     9 settings text<=65535 O | 10 profile str ne <=255 O |
  *                     D1a (fetch stream only): 11 request_id u64 O (the FETCH_REQ this zone answers; required on the fetch stream, forbidden
@@ -300,6 +300,8 @@ enum { KDB_ZK_PRIMARY = 0, KDB_ZK_SECONDARY, KDB_ZK_CATALOG };
 #define KDB_NOTIFY_ADDR_BYTES 1152 /* ... and the bytes of the list (8 targets, 8 AAAA records of 18 octets each) */
 #define KDB_ZF_IMAGE 0x10u      /* 0.7 M3: the data of the zone is a zone image (ZONE_BEGIN tag 23 = its size, ZONE_IMAGE messages): required for every primary zone with data; rr_count is the n_rrs of the image */
 #define KDB_ZF_SUMMARY 0x8u     /* D1a, fetch stream: the zone's summary (serial, kind, settings), no data, rr_count 0, zero digest */
+#define KDB_ZF_SIGNER_WAIT 0x20u /* 0.7, fetch stream: the body is of a zone that waits for karidns-signer in the snapshot the loader read it in (it may be newer than the version the
+                                  * Backend asked for): it does not replace a signed version the Backend keeps (dns_db_store.c db_store_fetch_hold()) */
 enum { KDB_ST_APPLIED = 0, KDB_ST_UNCHANGED, KDB_ST_REJECTED, KDB_ST_SHADOWED, KDB_ST_DELETED,
        KDB_ST_SEND_BODY,       /* D1a: SEND_BODY, to a summary (or to a zone body that was left out): the zone is in the Backend's memory in another version than the loader says, send it whole */
        KDB_ST_NOT_RESIDENT };  /* D1a: NOT_RESIDENT, to a zone body: the Backend took the version into its directory and left the data out (memory-limit), so it has no data of the zone */

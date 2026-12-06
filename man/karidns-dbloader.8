@@ -657,23 +657,33 @@ of the first load after a start, or of an auto batch (a change-log gap, a
 replaced database file, a source without a change log), does not know which
 zones changed: its entries carry \fBhold\fR for the zones the signer's state
 (\fBkaridns_signer_state\fR) says still wait, the same rule as at a start, so a
-zone the signer is working on keeps its signed version; also for a zone on the
-list of the waiting zones that still has the metadata (a zone the metadata rule
-of a drain held, which has no state row), and for a zone written since a little
-before the state was read (its \fBchanged_at\fR is at most 300 s older than the
-database's clock then: the loader puts its entry off until the page is read and
-reads the state again). A diff of every zone that only stands for one-zone
-reload requests that overflowed (more than 64 at once, or a gap in
-\fBkaridns_reload_requests\fR) keeps the holds the same way; a request of every
-zone (\fBkarictl reload\fR, a NULL zone) releases them. Limit: the Backend
-answers an upsert with \fBhold\fR that it did not hold (\fBZONE_RESULT\fR with
-the \fBsource_id\fR) only for \fBCHANGES\fR, not for a \fBMANIFEST\fR
-entry. With a change log the drain after the pass sends the waiting zones again
-as \fBCHANGES\fR upserts and their answers keep the list right; on a source
-without a change log the list (\fBdbstatus\fR, the WARNING of a signer that
-keeps a zone waiting) keeps, after each pass, only the zones that pass held, so
-it can name a zone the Backend had nothing signed of and read as it is (the
-Backend says that one in its own signer-wait WARNING and
+zone the signer is working on keeps its signed version. The state is read once
+before the pass, so the entry of every other zone that has a
+\fBkaridns_zone_state\fR row, or is on the list of the waiting zones, is put off
+until its page is read, and the state of those zones is read again in a new
+snapshot (\fBsigner_state_in\fR, which sees the version the page read or a newer
+one, however old the writer's transaction is): such an entry carries \fBhold\fR
+when the zone is the signer's and waits now; or when it is on the list and has
+the metadata (an auto batch, whose drain holds every change of a signer zone the
+same way), or has the metadata and no state row (a start, a diff that keeps the
+holds: the metadata rule held a zone the signer never signed). The drain of a
+start and of such a diff puts its entries off the same way. A diff of every zone
+that only stands for one-zone reload requests that overflowed (more than 64 at
+once, or a gap in \fBkaridns_reload_requests\fR) keeps the holds the same way; a
+request of every zone (\fBkarictl reload\fR, a NULL zone) releases them. A body
+of the fetch stream is the version in the database when it is read, which can be
+newer than the one the Backend asked for: when the zone waits for the signer in
+the snapshot the body is read in, \fBZONE_BEGIN\fR carries the flag
+\fBKDB_ZF_SIGNER_WAIT\fR (0x20), and the Backend does not let that body replace
+a signed version it has (it holds the record instead, as for an upsert with
+\fBhold\fR). Limit: the Backend answers an upsert with \fBhold\fR that it did
+not hold (\fBZONE_RESULT\fR with the \fBsource_id\fR) only for \fBCHANGES\fR,
+not for a \fBMANIFEST\fR entry. With a change log the drain after the pass sends
+the waiting zones again as \fBCHANGES\fR upserts and their answers keep the list
+right; on a source without a change log the list (\fBdbstatus\fR, the WARNING of
+a signer that keeps a zone waiting) keeps, after each pass, only the zones that
+pass held, so it can name a zone the Backend had nothing signed of and read as
+it is (the Backend says that one in its own signer-wait WARNING and
 \fBstore.recon.signer.unsigned\fR) until the signer has signed it or it is no
 longer the signer's.
 .IP \(bu 2

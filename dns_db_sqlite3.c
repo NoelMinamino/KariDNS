@@ -70,7 +70,7 @@ struct db_conn {
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
-    sqlite3_stmt *st_in[10][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views) x size class (2 << i ids), kept */
+    sqlite3_stmt *st_in[11][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views) x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
     db_mgroup_t mg;             /* the manifest row being assembled */
     bool has_domain_views;
@@ -1082,19 +1082,6 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
     return ret;
 }
 
-/* 0.7 signer-wait (dns_db_driver.h db_time): strftime('%s', 'now'), the clock the triggers write changed_at with; not kept (a few calls a pass) */
-static int sq_db_time(db_conn_t *c, uint64_t *now_s) {
-    sqlite3_stmt *st = NULL;
-    int rc = sqlite3_prepare_v2(c->db, "SELECT CAST(strftime('%s', 'now') AS INTEGER)", -1, &st, NULL);
-    if (rc != SQLITE_OK) return sql_fail(c, rc, "db_time");
-    int ret = 0;
-    rc = bstep(c, st);
-    if (rc == SQLITE_ROW) *now_s = (uint64_t)sqlite3_column_int64(st, 0);
-    else ret = sql_fail(c, rc, "db_time");
-    sqlite3_finalize(st);
-    return ret;
-}
-
 /* 0.7 signer-wait (dns_db_driver.h signer_waiting): at a start of the loader, in a pass of every zone and in a diff that keeps the holds; not frequent, so the statement is not kept.  The serial is the third word of the SOA content, as
  * the signer reads it (signer/lib/db_sqlite.js catchUp()); SQLite3 has no correlated subquery in FROM, so the words are cut in the expression. */
 #define SQ_SOA_T1 "substr(r.content, instr(r.content, ' ') + 1)"
@@ -1549,7 +1536,7 @@ static int sq_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
  * has an IN list; its text depends on how many ids there are, so there is one kept statement for each table and size class (2, 4, ... 128 = DB_IN_MAX ids; parsed at
  * the first use of the class); the placeholders a call does not need are bound NULL, which is equal to no id.  Where a one-zone statement is a few microseconds,
  * a fetch of 64 zones asks the database seven times instead of about 450. */
-enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_KINDS };
+enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_SIG, IN_KINDS };
 _Static_assert(IN_KINDS == sizeof(((db_conn_t *)0)->st_in) / sizeof(((db_conn_t *)0)->st_in[0]), "st_in has a row for every kind");
 
 static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t n, int *err) {
@@ -1585,6 +1572,13 @@ static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t 
                            "LEFT JOIN karidns_domain_views v ON v.domain_id = d.id WHERE d.id IN (", ") ORDER BY d.id, v.view_name" } },
             [IN_MAN_NV] = { { "SELECT d.id, d.name, d.type, s.generation, s.changed_at, NULL FROM domains d LEFT JOIN karidns_zone_state s ON s.domain_id = d.id WHERE d.id IN (",
                               ") ORDER BY d.id" } },
+            /* signer_state_in: the zones with the signer's metadata, their state row, and the rule of signer_waiting() for each */
+            [IN_SIG] = { { "SELECT m.domain_id, s.domain_id IS NOT NULL, s.domain_id IS NOT NULL AND (s.signed_serial IS NULL "
+                           "OR EXISTS (SELECT 1 FROM karidns_zone_state z WHERE z.domain_id = s.domain_id AND z.changed_at > s.signed_at) "
+                           "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND CAST(substr(" SQ_SOA_T2 ", 1, instr(" SQ_SOA_T2
+                           " || ' ', ' ') - 1) AS INTEGER) <> s.signed_serial)) "
+                           "FROM (SELECT DISTINCT domain_id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' AND domain_id IN (",
+                           ")) m LEFT JOIN karidns_signer_state s ON s.domain_id = m.domain_id ORDER BY m.domain_id" } },
         };
         char sql[4096];
         size_t o = (size_t)snprintf(sql, sizeof(sql), "%s", k_in[kind].part[0]);
@@ -1618,6 +1612,41 @@ static int sq_scan_metadata_in(db_conn_t *c, const int64_t *ids, size_t n, db_me
     int err;
     sqlite3_stmt *st = in_stmt(c, IN_META, ids, n, &err);
     return st ? meta_loop(c, st, cb, ud) : err;
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_state_in) */
+static int sq_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
+    unsigned found;
+    int rows, rc = table_columns(c, "karidns_signer_state", (const char *const[]){ "domain_id", "signed_at", "signed_serial", NULL }, &found, &rows);
+    if (rc != 0) return rc;
+    if (rows == 0 || found != 7u || !c->has_zone_state) {
+        set_err(c, "karidns_signer_state or karidns_zone_state does not exist in this database");
+        return DB_ERR_UNAVAILABLE;
+    }
+    int err;
+    sqlite3_stmt *st = in_stmt(c, IN_SIG, ids, n, &err);
+    if (!st) return err;
+    int ret = 0;
+    for (;;) {
+        rc = bstep(c, st);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            ret = sql_fail(c, rc, "signer_state_in");
+            break;
+        }
+        bool bad = false;
+        const int64_t did = col_int(c, st, 0, "domainmetadata", 0, "domain_id", &bad);
+        if (bad) {
+            ret = -1;
+            break;
+        }
+        if (cb(ud, did, sqlite3_column_int64(st, 1) != 0, sqlite3_column_int64(st, 2) != 0) != 0) {
+            ret = DB_STOPPED;
+            break;
+        }
+    }
+    rearm(st);
+    return ret;
 }
 
 static int sq_zones_with_keys_in(db_conn_t *c, const int64_t *ids, size_t n, db_key_cb cb, void *ud) {
@@ -2254,7 +2283,7 @@ const db_driver_t db_driver_sqlite3 = {
     .scan_records_in = sq_scan_records_in, .scan_metadata_in = sq_scan_metadata_in, .scan_ext_in = sq_scan_ext_in, .zones_with_keys_in = sq_zones_with_keys_in,      /* B13b; SQLite3 since 0.7: the statements of a fetch of many zones */
     .scan_apex = sq_scan_apex,                  /* D1a step 6 */
     .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
-    .db_time = sq_db_time,
+    .signer_state_in = sq_signer_state_in,
     .count_domains = sq_count_domains, .manifest_page = sq_manifest_page, .current_cursor = sq_current_cursor, .changes_page = sq_changes_page,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = sq_open_write, .w_begin = sq_w_begin, .w_commit = sq_w_commit, .w_rollback = sq_w_rollback,

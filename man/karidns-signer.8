@@ -601,7 +601,9 @@ unsigned change can be served; the signer catches up within seconds. A
 comparison of every zone that the loader makes on its own (0.7: a gap in the
 change log, a replaced database file, a source without a change log, more
 one-zone reload requests at once than it queues) holds the zones this program's
-state says still wait, and a zone written while it runs.
+state says still wait, and a zone written while it runs; a body the server
+fetches later that turns out to be such a version does not replace the signed
+one.
 .IP \(bu 2
 \fBAcross restarts\fR (0.7, a change of behaviour: before, the start of the
 server or the loader released every hold): the loader reads from this program's

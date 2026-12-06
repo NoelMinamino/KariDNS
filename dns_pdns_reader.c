@@ -2076,7 +2076,7 @@ int pdns_zone_encode_image(pdns_zone_t *z, const pdns_kdb_params_t *p, pdns_emit
         kdb_enc_i64(&enc, 3, p->source_id) != 0 || kdb_enc_u8(&enc, 4, p->zone_kind) != 0 ||
         kdb_enc_u32(&enc, 5, z->serial) != 0 ||
         kdb_enc_u32(&enc, 6, (z->flags & PDNS_F_PRESIGNED ? KDB_ZF_PRESIGNED : 0) | (z->has_ext ? KDB_ZF_EXTENDED : 0) |
-                             (img->flags & ZONE_IMAGE_F_TINYDNS ? KDB_ZF_TINYDNS : 0) | KDB_ZF_IMAGE) != 0 ||
+                             (img->flags & ZONE_IMAGE_F_TINYDNS ? KDB_ZF_TINYDNS : 0) | KDB_ZF_IMAGE | (p->zflags & KDB_ZF_SIGNER_WAIT)) != 0 ||
         kdb_enc_u64(&enc, 7, img->n_rrs) != 0 || kdb_enc_bytes(&enc, 8, digest, KDB_DIGEST_LEN) != 0 ||
         (z->settings && *z->settings && kdb_enc_str(&enc, 9, z->settings) != 0) ||
         (profile && *profile && kdb_enc_str(&enc, 10, profile) != 0) ||

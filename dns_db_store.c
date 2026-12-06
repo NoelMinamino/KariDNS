@@ -3887,6 +3887,46 @@ static bool recon_hold_keeps(const char *view, const char *dname, const store_zo
   return *mem;
 }
 
+bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *expect) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !view || !zone || !expect) return false;
+  char name[DBS_NAME_MAX];
+  size_t nlen;
+  if (!store_name(zone, name, sizeof(name), &nlen)) return false;
+  bool held = false;
+  rec_lock();
+  const int vid = view_ensure(st, view);
+  store_zone_t rs;
+  uint32_t zid = STORE_NONE;
+  bool have = false;
+  if (vid >= 0) {
+    store_read_lock();
+    zid = store_find(st, (uint16_t)vid, name, nlen);
+    have = zid != STORE_NONE && store_zone_get(st, zid, &rs) == 0;
+    store_read_unlock();
+  }
+  if (have && !(rs.flags & STORE_F_NONSTORE) && rs.stamp_gen == expect->gen && rs.stamp_time == expect->time) {
+    char dname[DBS_NAME_MAX + 1];
+    snprintf(dname, sizeof(dname), "%s.", name);
+    bool mem = false;
+    if (recon_hold_keeps(view, dname, &rs, &mem)) {
+      const bool was = (rs.flags & STORE_F_SIGNER_HELD) != 0;
+      if (store_set_stamp(st, zid, rs.stamp_gen, rs.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW) == 0) {
+        sig_held_mark(zid);
+        if (!was) {
+          atomic_fetch_add_explicit(&g_sig_held_n, 1, memory_order_relaxed);
+          if (rs.state != STORE_STATE_STORED) atomic_fetch_add_explicit(&g_sig_held_mem, 1, memory_order_relaxed);
+        }
+        held = true;
+      } else if (mem && !was) {
+        (void)dbreg_signer_hold(view, dname, false);
+      }
+    }
+  }
+  rec_unlock();
+  return held;
+}
+
 static int recon_decide_locked(store_t *st, const char *view, const db_recon_entry_t *e, rc_look_t *lk, uint32_t *zid_out) {
   const char *name = lk->name;
   const size_t nlen = lk->nlen;

@@ -18,7 +18,13 @@
 #       batch finds a gap and lists every zone.  The zone the signer works on keeps its signed version and waits.  Before the fix the loader held in a pass
 #       only the zones of a start (karidns_dbloader.c store_view()): the entry went out without KDB_EF_HOLD.
 #   R7  (store only) the server runs; a gap makes a pass, and the pass waits (KARIDNS_TEST_SIGW_PAUSE) after it read the signer's state: the zone is edited then, so
-#       the wait set does not name it.  The pass reads the signer's state again for a zone written since (dbloader st_pend_flush()): the signed version keeps serving.
+#       the wait set does not name it.  The pass reads the signer's state again, in a new snapshot, for every zone of a page (dbloader st_pend_flush()): the signed
+#       version keeps serving.
+#   R7b (store only) a writer's transaction that edits the zone is opened before the loader starts again and commits while the start waits after it read the
+#       signer's state: the start's drain reads the edit; its entry is put off and held (no clock: a transaction of any age).
+#   R10 (store only) the signer signs a new version and asks for its reload; while the fetch of that body waits (KARIDNS_TEST_FETCH_PAUSE), somebody edits the zone:
+#       the body read is the edit, which the signer has not signed.  It must not replace the signed version (ZONE_BEGIN KDB_ZF_SIGNER_WAIT, db_store_fetch_hold()).
+#   R7, R7b and R10 need a loader built with the test switches (KARIDNS_TEST_EVICT: make karidns-dbloader-evict); they SKIP without one.
 #   R8  (store only) a zone newly marked for the signer, with no state row of the signer, waits because a drain held its change (the metadata rule); a gap pass does
 #       not release it (the pass holds what is on the list of the waiting zones and is still the signer's).
 #   R9  (PostgreSQL, store only) more than 64 zones in karidns_reload_requests at once make a diff of every zone; the zone that still waits for the signer stays held.
@@ -127,6 +133,20 @@ signed() {   # signed NAME SERIAL: what the signer writes after it has signed th
 # starts at least two rows above the cursor (SQLite3) and has a first row above 1 with nothing left below the cursor (PostgreSQL), whatever number of rows a change wrote
 TOUCH="UPDATE records SET ttl = ttl WHERE name = 'plain.test' AND type = 'SOA';"
 gap_now() { sq "BEGIN; ${1:-} $TOUCH $TOUCH DELETE FROM karidns_changes WHERE seq < (SELECT max(seq) FROM karidns_changes); COMMIT"; }
+# a writer's transaction: BEGIN and the SQL now, COMMIT when $T/go exists (in the background; LW is its process)
+long_writer() {
+    rm -f "$T/go"
+    if [ "$SIGNER_DB" = pg ]; then
+        { echo "BEGIN;"; echo "$1"; while [ ! -e "$T/go" ]; do sleep 0.1; done; echo "COMMIT;"; } | psql -X -q -v ON_ERROR_STOP=1 "$PGC" -f - > "$T/lw.out" 2>&1 &
+    else
+        { echo "BEGIN;"; echo "$1"; while [ ! -e "$T/go" ]; do sleep 0.1; done; echo "COMMIT;"; } | sqlite3 "$DB" > "$T/lw.out" 2>&1 &
+    fi
+    LW=$!
+}
+cur_serial() { sqv "SELECT content FROM records WHERE name = '$1' AND type = 'SOA'" | awk '{ print $3 }'; }
+change_sql() {   # change_sql NAME OLD-SERIAL NEW-SERIAL ADDRESS: the statements of change()
+    printf "UPDATE records SET content = '%s' WHERE name = 'www.%s' AND type = 'A'; UPDATE records SET content = replace(content, ' %s 3600', ' %s 3600') WHERE type = 'SOA' AND name = '%s';" "$4" "$1" "$2" "$3" "$1"
+}
 change() {   # change NAME OLD-SERIAL NEW-SERIAL ADDRESS: somebody else changes the zone (the signer has not signed it)
     sq "UPDATE records SET content = '$4' WHERE name = 'www.$1' AND type = 'A'"
     sq "UPDATE records SET content = replace(content, ' $2 3600', ' $3 3600') WHERE type = 'SOA' AND name = '$1'"
@@ -134,7 +154,17 @@ change() {   # change NAME OLD-SERIAL NEW-SERIAL ADDRESS: somebody else changes 
 # the loader, behind a wrapper (the supervisor clears the environment): KARIDNS_SIGNER_STUCK_MS makes the warning of a signer that keeps zones waiting come after 2 s
 install -o root -g wheel -m 755 "$LOADER" "$T/kdl" 2>/dev/null || { cp "$LOADER" "$T/kdl"; chown 0:0 "$T/kdl"; chmod 755 "$T/kdl"; }
 PAUSE="$T/db/pause"
-printf '#!/bin/sh\nKARIDNS_SIGNER_STUCK_MS=%s; export KARIDNS_SIGNER_STUCK_MS\nKARIDNS_TEST_SIGW_PAUSE=%s; export KARIDNS_TEST_SIGW_PAUSE\nexec %s "$@"\n' "${STUCK_MS:-2000}" "$PAUSE" "$T/kdl" > "$T/karidns-dbloader"
+FPAUSE="$T/db/fpause"
+# the pauses of R7, R7b and R10 are switches of the test builds of the loader (KARIDNS_TEST_EVICT)
+has_pause() { grep -q KARIDNS_TEST_FETCH_PAUSE "$1" 2>/dev/null; }
+if ! has_pause "$LOADER" && [ "$LOADER" = ./karidns-dbloader ] && has_pause ./karidns-dbloader-evict; then
+    LOADER=./karidns-dbloader-evict
+    install -o root -g wheel -m 755 "$LOADER" "$T/kdl" 2>/dev/null || { cp "$LOADER" "$T/kdl"; chown 0:0 "$T/kdl"; chmod 755 "$T/kdl"; }
+fi
+PAUSE_OK=0; has_pause "$LOADER" && PAUSE_OK=1
+SKIPS=0
+skip() { SKIPS=$((SKIPS + 1)); echo "  [SKIP] $1"; }
+printf '#!/bin/sh\nKARIDNS_SIGNER_STUCK_MS=%s; export KARIDNS_SIGNER_STUCK_MS\nKARIDNS_TEST_SIGW_PAUSE=%s; export KARIDNS_TEST_SIGW_PAUSE\nKARIDNS_TEST_FETCH_PAUSE=%s; export KARIDNS_TEST_FETCH_PAUSE\nexec %s "$@"\n' "${STUCK_MS:-2000}" "$PAUSE" "$FPAUSE" "$T/kdl" > "$T/karidns-dbloader"
 chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"
 cat > "$T/karictl.conf" <<EOF
 socket "$T/ctl.sock";
@@ -282,6 +312,7 @@ run_mode() {   # run_mode on|none
     wait_dbst "waiting for the signer" 1 && { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
 
     echo "== store $1: R7 a zone of the signer is edited while a pass runs, after the pass read the signer's state"
+    if [ $PAUSE_OK = 1 ]; then
     NP=$(lcount "a manifest pass starts")
     rm -f "$PAUSE.on"; : > "$PAUSE"; chmod 666 "$PAUSE"
     gap_now
@@ -296,6 +327,31 @@ run_mode() {   # run_mode on|none
     signed sg.test 7
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.26 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
+
+    echo "== store $1: R7b a writer's transaction opened before the loader starts again commits after the start read the signer's state"
+    S=$(cur_serial sg.test); A=$(qa www.sg.test)
+    long_writer "$(change_sql sg.test "$S" $((S + 1)) 192.0.2.60)"
+    sleep 0.5
+    rm -f "$PAUSE.on"; : > "$PAUSE"; chmod 666 "$PAUSE"
+    NC=$(lcount "\[DB\] loader connected")
+    LP=$(loader_pid)
+    [ -n "$LP" ] && kill -TERM "$LP" 2>/dev/null
+    i=0; while [ $i -lt 300 ] && [ ! -e "$PAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
+    [ -e "$PAUSE.on" ] && pass "the new loader waits after it read the signer's state" || fail "the start did not reach the test pause"
+    : > "$T/go"; wait "$LW" 2>/dev/null
+    [ "$SIGNER_DB" = pg ] || chmod 666 "$DB"* 2>/dev/null
+    [ "$(cur_serial sg.test)" = $((S + 1)) ] && pass "the writer committed during the pause" || { fail "the writer did not commit"; cat "$T/lw.out" | sed 's/^/         /'; }
+    rm -f "$PAUSE"
+    wait_lcount "\[DB\] loader connected" $((NC + 1)) 20 || fail "no new loader"
+    # before the fix the start's drain sent the edit without KDB_EF_HOLD (the wait set was read before the commit): the Backend read the version the signer had not signed
+    stays_ans www.sg.test "$A" 5 && pass "the edit of the long transaction does not replace the signed version" || fail "the start served the version the signer has not signed (got '$(qa www.sg.test)')"
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    signed sg.test $((S + 1))
+    $KCTL reload sg.test > /dev/null 2>&1
+    wait_ans www.sg.test 192.0.2.60 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
+    else
+        skip "R7, R7b: the loader has no test pauses (make karidns-dbloader-evict)"
+    fi
 
     echo "== store $1: R8 a zone newly marked for the signer (no state row) waits by the metadata rule; a gap pass keeps it held"
     mkzone nz.test 1 192.0.2.40
@@ -314,16 +370,41 @@ run_mode() {   # run_mode on|none
 
     if [ "$SIGNER_DB" = pg ]; then
         echo "== store $1: R9 more than 64 zones in karidns_reload_requests at once: the zone that waits for the signer stays held"
-        change sg.test 7 8 192.0.2.27
+        S=$(cur_serial sg.test); A=$(qa www.sg.test)
+        change sg.test "$S" $((S + 1)) 192.0.2.27
         wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "sg.test waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
         sq "INSERT INTO karidns_reload_requests (zone) SELECT 'r' || i || '.example.test' FROM generate_series(1, 70) AS i"
         kari_wait_log "$LOG" "more than 64 zones in the reload requests" 15 && pass "the requests overflowed: a diff of every zone" || { fail "no overflow line"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
         # before the fix the diff released every waiting zone (st_sigw_release(all)): the version the signer had not signed was served
-        stays_ans www.sg.test 192.0.2.26 4 && pass "the zone the signer has not signed stays held" || fail "the overflow released it (got '$(qa www.sg.test)')"
+        stays_ans www.sg.test "$A" 4 && pass "the zone the signer has not signed stays held" || fail "the overflow released it (got '$(qa www.sg.test)')"
         wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 5 && pass "...and still waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
-        signed sg.test 8
+        signed sg.test $((S + 1))
         $KCTL reload sg.test > /dev/null 2>&1
         wait_ans www.sg.test 192.0.2.27 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
+    fi
+
+    echo "== store $1: R10 the body of a reload is fetched after somebody edited the zone the signer has just signed"
+    if [ $PAUSE_OK = 1 ]; then
+        S=$(cur_serial sg.test); A=$(qa www.sg.test)
+        wait_dbst "waiting for the signer" 1 && { fail "something waits before R10"; dbst | sed 's/^/         /'; }
+        rm -f "$FPAUSE.on"; : > "$FPAUSE"; chmod 666 "$FPAUSE"
+        change sg.test "$S" $((S + 1)) 192.0.2.70
+        signed sg.test $((S + 1))
+        $KCTL reload sg.test > /dev/null 2>&1 &
+        RP=$!
+        i=0; while [ $i -lt 300 ] && [ ! -e "$FPAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
+        [ -e "$FPAUSE.on" ] && pass "the fetch of the signed version waits" || fail "no fetch reached the test pause"
+        change sg.test $((S + 1)) $((S + 2)) 192.0.2.71
+        rm -f "$FPAUSE"
+        wait "$RP" 2>/dev/null
+        # before the fix the body read was the edit, and the Backend installed it (its stamp check sees the record of the reload): the unsigned edit was served
+        stays_ans www.sg.test "$A" 5 && pass "the edit read by the fetch does not replace the signed version" || fail "the fetch installed the version the signer has not signed (got '$(qa www.sg.test)')"
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+        signed sg.test $((S + 2))
+        $KCTL reload sg.test > /dev/null 2>&1
+        wait_ans www.sg.test 192.0.2.71 10 && pass "signed and reloaded: the edit is served" || fail "after the reload: got '$(qa www.sg.test)'"
+    else
+        skip "R10: the loader has no test pauses (make karidns-dbloader-evict)"
     fi
     stop_server
 }
@@ -388,6 +469,7 @@ stop_server
 
 if grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$LOG"; then fail "a process crashed"; grep -E "killed by signal|Sanitizer|#[0-9] " "$LOG" | head -12 | sed 's/^/         /'; fi
 echo
-if [ "$FAILS" -eq 0 ]; then echo "=== $NAME: all $PASS checks passed ==="; exit 0; fi
+SK=""; [ "$SKIPS" -gt 0 ] && SK=" ($SKIPS part(s) skipped)"
+if [ "$FAILS" -eq 0 ]; then echo "=== $NAME: all $PASS checks passed$SK ==="; exit 0; fi
 echo "=== $NAME: $FAILS check(s) FAILED ($PASS passed) ==="
 exit 1

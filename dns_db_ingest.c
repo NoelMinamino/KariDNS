@@ -1322,6 +1322,14 @@ static void job_execute(ing_job_t *j) {
       job_drop_image(j);
       return;
     }
+    /* 0.7 signer-wait: the loader read the body in a snapshot where the zone waits for the signer (KDB_ZF_SIGNER_WAIT): it may be a version newer than the one asked for, which nobody has
+     * signed.  It does not replace a signed version that is here (the image, or the version in memory): the record is held as a CHANGES entry with KDB_EF_HOLD holds it, and the body is
+     * dropped.  Without a signed version here it is installed, as a held version is read then (availability first).  A loader that sets the flag wrongly only keeps an older version. */
+    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && db_store_fetch_hold(j->view_name, j->zone, &now)) {
+      j->status = KDB_ST_UNCHANGED;
+      job_drop_image(j);
+      return;
+    }
   }
   if (j->fetch_id && j->iv_valid) {
     int64_t sid;

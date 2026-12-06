@@ -30,7 +30,7 @@
  *   secondary-prim   a primary zone whose settings name masters                                   -> zone rejected
  *   secondary-ok     secondary with masters { 127.0.0.1 port 1; } (the transfer fails, the zone is registered) -> applied
  *   catalog-ok       zone_kind catalog (a CONSUMER) with masters                                  -> applied
- *   ext-flag-bit     a reserved zone flag bit (32: bit 3 is the fetch summary since D1a, bit 4 the zone image since M3)          -> protocol error
+ *   ext-flag-bit     a reserved zone flag bit (64: bit 3 is the fetch summary since D1a, bit 4 the zone image since M3, bit 5 the signer-wait mark of 0.7) -> protocol error
  *   ext-image-flag   the zone image flag without the size of the image                                                          -> protocol error
  *   ext-ok           the extended flag on a zone                                         -> applied
  *   again            ok1.test twice in one batch (the second replaces the first)       -> both applied
@@ -276,7 +276,7 @@ static void bad_zone(int fd, const char *mode) {
     } else if (strcmp(mode, "catalog-ok") == 0) {
         zone_begin_ex(fd, z, 2, 0, 0, 0, 0, "masters { 127.0.0.1 port 1; };", NULL); zone_end(fd, 0);
     } else if (strcmp(mode, "ext-flag-bit") == 0) {              /* a reserved zone flag: protocol error */
-        zone_begin(fd, z, 0, 32, 2, 0);
+        zone_begin(fd, z, 0, 64, 2, 0);
     } else if (strcmp(mode, "ext-image-flag") == 0) {            /* the zone image flag (bit 4) with no image size (tag 23): protocol error */
         zone_begin(fd, z, 0, 16, 2, 0);
     } else if (strcmp(mode, "ext-ok") == 0) {                    /* the extended flag on a zone that has no extension: accepted */
