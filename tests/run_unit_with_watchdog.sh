@@ -64,7 +64,10 @@ while kill -0 "$pid" 2>/dev/null; do
         wait "$pid" 2>/dev/null
         exit 124
     fi
-    sleep 1
+    # not a plain sleep: a shell runs the handler of a trapped signal only after its foreground command ends, and a caller's KILL may follow
+    # its TERM within 0.1 s; wait returns at once
+    sleep 1 &
+    wait "$!"
     waited=$((waited + 1))
 done
 wait "$pid"
