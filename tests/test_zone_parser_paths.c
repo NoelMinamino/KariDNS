@@ -1330,7 +1330,6 @@ static void test_r22_generate_bind(void) {
         "$GENERATE 1-2 q$ ANY x\n",                             /* meta type */
         "$GENERATE 1-2 q$ NOSUCHTYPE x\n",
         "$GENERATE 1-2 \"a b$\" A 192.0.2.1\n",                 /* lhs must stay one token */
-        "$GENERATE 1-2 $$x A 192.0.2.1\n",                      /* lhs must not become a directive */
         "$GENERATE 1-2 h$ A 192.0.2.$$\n",                      /* invalid address via the normal record checks */
         "$GENERATE 1-2 h$ NONE A 192.0.2.1\n",
         "$GENERATE 0-1 h${-1,1,n} A 192.0.2.1\n",               /* negative nibble value */
@@ -1957,6 +1956,42 @@ static void test_error_messages(void) {
     assert(z.rc < 0 && z.err.error_message && strstr(z.err.error_message, "label exceeds 63 octets"));
     zt_free(&z);
     printf("  -> error messages checked.\n");
+}
+
+/* review fixes of the zone reader: an owner that starts with '$' (written \$svc) is a name, also when the next line takes it over; the A6
+ * prefix name of a prefix of 128 is expanded and keeps its escapes; "Missing record type" points into the text of its own line */
+static void test_review_owner_a6_and_error_offset(void) {
+    printf("[TEST] Zone parser: \\$ owner inherited, A6 prefix name, offset of a missing type...\n");
+    zt_t z;
+    zt_load(&z, "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 7200 3600 1209600 300\n@ IN NS ns.example.\n"
+                "\\$svc IN TXT \"a\"\n    IN TXT \"b\"\n");
+    ASSERT_PARSED(&z);
+    assert(zt_count(&z, NULL, 16) == 2);                          /* both TXT records: the second line is not a directive */
+    zt_free(&z);
+
+    char a6text[1024];
+    snprintf(a6text, sizeof(a6text), "%sh IN A6 128 pfx\nh2 IN A6 64 ::1 pfx\nh3 IN A6 128 a\\.b\nh4 IN A6 0 ::1\n", SOA_HEAD);
+    zt_load(&z, a6text);
+    ASSERT_PARSED(&z);
+    dns_record_t *r = zt_find(&z, "h.example.", 38);
+    assert(r && r->rdata_count == 2 && strcmp(r->rdata[1], "pfx.example.") == 0);        /* relative to $ORIGIN, the name is rdata[1] for a prefix of 128 */
+    r = zt_find(&z, "h2.example.", 38);
+    assert(r && r->rdata_count == 3 && strcmp(r->rdata[2], "pfx.example.") == 0);
+    r = zt_find(&z, "h3.example.", 38);
+    assert(r && r->rdata_count == 2 && strcmp(r->rdata[1], "a\\.b.example.") == 0);       /* the escape is kept: one label "a.b" */
+    r = zt_find(&z, "h4.example.", 38);
+    assert(r && r->rdata_count == 2 && strcmp(r->rdata[1], "::1") == 0);                 /* a prefix of 0 has no name */
+    zt_free(&z);
+
+    /* a record line without a type that takes the owner of the line before: the error is at that line, not at the owner's memory */
+    static const char *const tail = "    IN\n";
+    char text[2048];
+    snprintf(text, sizeof(text), "%swww IN A 192.0.2.1\n%s", SOA_HEAD, tail);
+    zt_load(&z, text);
+    assert(z.rc < 0 && z.err.error_message && strcmp(z.err.error_message, "Missing record type") == 0);
+    assert(z.err.error_offset < strlen(text) && strncmp(text + z.err.error_offset, "IN", 2) == 0);
+    zt_free(&z);
+    printf("  -> checked.\n");
 }
 
 /* BIND compatibility, batch 1.  $INCLUDE (BIND 9.20 ARM 3.5.5.3): "The filename can be an absolute path, or a relative path"; a relative one is
@@ -2802,7 +2837,7 @@ static void test_review_2026_11_22(void) {
     rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-5 g$ A 192.0.2.1\n$GENERATE 1-6 k$ A 192.0.2.1\n",
               ZONE_GENERATE_TOTAL_MAX - 10, 0, NULL, false, "more than 1000000 generated records");
     rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-9 g$ A 192.0.2.1\n", 0, 10, NULL, true, NULL);   /* 1 + 9 */
-    rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-10 g$ A 192.0.2.1\n", 0, 10, NULL, false, "max-records 10");
+    rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-100000 g$ A 192.0.2.1\n", 0, 10, NULL, false, "max-records 10");   /* (the backstop: twice the limit and 64 Ki; the exact limit is zone_arena_check_limits()) */
     rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n$GENERATE 1-100001 g$ A 192.0.2.1\n", 0, 0, NULL, false, "100000 per statement");
     /* Z-2: a NUL byte in the text is an error (the records after it were lost), also in tinydns data */
     {
@@ -2865,6 +2900,120 @@ static void test_review_2026_11_22(void) {
     printf("  -> review 2026-11-22 passed.\n");
 }
 
+/* External audit 2026-12 (F-08, F-32, F-33, F-34, F-67): a "\<LF>" in the quoted rhs of $GENERATE no longer makes more lines, a "\#" with no length
+ * is an error, an error in a relative RDATA name says where the name is, a "(" left open by a comment at the end of the text is an error, and the
+ * serial of a generic SOA is read from its octets. */
+static void test_audit_gemini_zone(void) {
+    printf("[TEST] Zone parser: external audit 2026-12 ($GENERATE line break, bare \\#, RDATA name offset, open ( at EOF, generic SOA serial)...\n");
+    static const char head[] = "$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n";
+    char text[4096];
+    /* F-08: each of these made 3 records an iteration (and more records than max-records and the caps count) */
+    snprintf(text, sizeof(text), "%s$GENERATE 1-5 a$ A \"192.0.2.1;\\\nb$ A 192.0.2.2;\\\nc$ A 192.0.2.3\"\n", head);
+    rv_expect(text, 0, 0, NULL, false, "line break");
+    rv_expect(text, 0, 10, NULL, false, "line break");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-2 a$ A \"192.0.2.1;\\\n$$ORIGIN injected.example.;\\\nb$ A 192.0.2.2\"\n", head);
+    rv_expect(text, 0, 0, NULL, false, "line break");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ A \"192.0.2.$\"\n$GENERATE 1-2 t$ TXT \"x;y\"\n", head);   /* a quoted rhs still goes */
+    rv_expect(text, 0, 0, NULL, true, NULL);
+    /* the record cap while the text is read is a backstop for memory (twice the limit and 64 Ki records), not the limit: the records that are left
+     * out later (out of the zone) count for the limit only if they stay, as in BIND.  Lines ended by CR alone and a $GENERATE far over it stop. */
+    {
+        rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nw A 192.0.2.2\nout.other. A 192.0.2.3\n", 0, 4, NULL, true, NULL);
+        size_t cap = 2000000;
+        char *cr = malloc(cap);
+        assert(cr);
+        size_t n = (size_t)snprintf(cr, cap, "$ORIGIN example.\r$TTL 60\r@ SOA ns h 1 2 3 4 5\r@ NS ns\r");
+        for (int i = 0; i < 70000; i++) n += (size_t)snprintf(cr + n, cap - n, "h%d A 192.0.2.1\r", i);
+        zt_t z;
+        rv_load(&z, cr, n, 0, 10, NULL);
+        assert(z.rc < 0 && z.err.error_message && strstr(z.err.error_message, "too many records while reading (parse limit 20, max-records 10)"));
+        assert(z.arena.count <= 10 + 10);
+        assert(z.err.error_offset < n);                        /* the owner of the record, a place in the text */
+        zt_free(&z);
+        rv_load(&z, cr, n, 0, 100000, NULL);
+        assert(z.rc >= 0);
+        zt_free(&z);
+        free(cr);
+        snprintf(text, sizeof(text), "%s$GENERATE 1-100000 g$ A 192.0.2.1\n", head);
+        rv_load(&z, text, strlen(text), 0, 1000, NULL);
+        assert(z.rc < 0 && z.arena.count <= 1000 + 1000);
+        zt_free(&z);
+    }
+    /* BIND reads the $GENERATE line again as text: a parenthesis in it is "unbalanced parentheses"; a lhs of $$ORIGIN is the owner \$ORIGIN */
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 ( a$ A 192.0.2.1 )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s($GENERATE 1-3 a$ A 192.0.2.1)\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ A ( 192.0.2.1 )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT \"( x\"\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 ( 1-2 a$ A 192.0.2.1 )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ A ( 192.0.2.$ )\n", head);
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT (x)\n", head);   // unquoted: the line has a parenthesis
+    rv_expect(text, 0, 0, NULL, false, "unbalanced parentheses");
+    snprintf(text, sizeof(text), "%s$GENERATE 1-3 a$ TXT \"(x)\"\n$GENERATE 1-3 b$ TXT a\\(b\n", head);   // balanced, or escaped: as BIND
+    rv_expect(text, 0, 0, NULL, true, NULL);
+    {
+        zt_t z;
+        snprintf(text, sizeof(text), "%s$GENERATE 1-2 $$ORIGIN A 192.0.2.1\n", head);
+        zt_load(&z, text);
+        ASSERT_PARSED(&z);
+        assert(zt_find(&z, "$ORIGIN.example.", 1) != NULL && zt_count(&z, NULL, 1) == 2);
+        zt_free(&z);
+    }
+    /* F-34: "\#" and nothing after it (RFC 3597 section 5: the length is required) */
+    snprintf(text, sizeof(text), "%st TXT \\#\n", head);
+    rv_expect(text, 0, 0, NULL, false, "malformed");
+    snprintf(text, sizeof(text), "%sn CNAME \\#\n", head);
+    rv_expect(text, 0, 0, NULL, false, "malformed");
+    snprintf(text, sizeof(text), "%sa A \\#\n", head);
+    rv_expect(text, 0, 0, NULL, false, "malformed");
+    snprintf(text, sizeof(text), "%sa A \\# 4 c0000201\nt TXT \"\\#\"\n", head);   /* the whole form, and a quoted text, are fine */
+    rv_expect(text, 0, 0, NULL, true, NULL);
+    /* F-33: the error says where the name is in the text (a relative name is expanded into the arena: no offset of its own) */
+    {
+        char tok[300] = "";
+        for (int i = 0; i < 4; i++) {
+            strlcat(tok, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sizeof(tok));   /* 60 */
+            if (i < 3) strlcat(tok, ".", sizeof(tok));
+        }
+        snprintf(text, sizeof(text), "$ORIGIN example.test.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nx NS %s\ny A 192.0.2.1\n", tok);
+        zt_t z;
+        zt_load_in(&z, text, "example.test.", NULL);
+        assert(z.rc < 0 && z.err.error_message && strstr(z.err.error_message, "255"));
+        assert(z.err.error_offset == (size_t)(strstr(text, tok) - text));
+        zt_free(&z);
+    }
+    /* F-67: a "(" that a ';' comment to the end of the text leaves open dropped its record and said nothing */
+    rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nt TXT ( \"a\" ; the rest", 0, 0, NULL, false, "Unbalanced");
+    rv_expect("$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nt TXT ( \"a\" ) ; the rest", 0, 0, NULL, true, NULL);
+    /* F-32: the serial of a generic SOA (RFC 3597 form: mname, rname, five 32-bit numbers) is in its octets */
+    {
+        zt_t z;
+        zt_load(&z, "$ORIGIN example.\n$TTL 60\n@ NS ns\n@ SOA \\# 27 026e7300 016800 00000007 00000001 00000001 00000001 00000001\n");
+        ASSERT_PARSED(&z);
+        dns_record_t *soa = zt_find(&z, "example.", 6);
+        uint32_t s = 0;
+        assert(soa && !soa->generic_data && soa->rdata_count == 7 && strcmp(soa->rdata[2], "7") == 0 && strcmp(soa->rdata[0], "ns.") == 0 && strcmp(soa->rdata[1], "h.") == 0);
+        assert(dns_record_soa_serial(soa, &s) && s == 7);
+        zt_free(&z);
+        zt_load(&z, "$ORIGIN example.\n$TTL 60\n@ NS ns\n@ SOA \\# 27 026e7300016800000000070000000100000001000000010000 0001\n");   /* one token and a rest */
+        ASSERT_PARSED(&z);
+        soa = zt_find(&z, "example.", 6);
+        assert(soa && soa->rdata_count == 7 && strcmp(soa->rdata[2], "7") == 0 && strcmp(soa->rdata[6], "1") == 0);
+        zt_free(&z);
+        zt_load(&z, "$ORIGIN example.\n$TTL 60\n@ NS ns\n@ SOA ns h 12 2 3 4 5\n");
+        ASSERT_PARSED(&z);
+        soa = zt_find(&z, "example.", 6);
+        assert(soa && dns_record_soa_serial(soa, &s) && s == 12);
+        zt_free(&z);
+    }
+    printf("  -> external audit 2026-12 zone parser fixes passed.\n");
+}
+
 int main(void) {
     printf("=== Starting Zone Parser Path Coverage Tests ===\n");
     test_review_2026_11_22();
@@ -2896,6 +3045,7 @@ int main(void) {
     test_origin_ttl_owner_syntax();
     test_syntax_errors();
     test_error_messages();
+    test_review_owner_a6_and_error_offset();
     test_generate();
     test_generate_offset_range();
     test_include();
@@ -2905,6 +3055,7 @@ int main(void) {
     test_bind_compat_batch1();
     test_bind_rr_types_batch9();
     test_bind_zonefile_batch11();
+    test_audit_gemini_zone();
     printf("=== All Zone Parser Path Coverage Tests PASSED ===\n");
     return 0;
 }

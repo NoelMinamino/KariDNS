@@ -368,6 +368,57 @@ else
     exit 1
 fi
 
+# Test 10b: --stop-after with a query file longer than the replay queue (1024 entries) must not hang
+# (the producer was blocked on a full queue and never woken when the workers stopped).
+echo "[+] Test 10b: --stop-after with a long text query file..."
+# The two servers answer slowly with different addresses, so the first difference is found while the queue is full.
+SLOW_PL="$TMP_DIR/slow_udp.pl"
+cat << 'PL_EOF' > "$SLOW_PL"
+use strict;
+use warnings;
+use IO::Socket::INET;
+my ($port, $ip, $delay) = @ARGV;
+my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'udp') or die "bind: $!";
+print STDERR "ready\n";
+while (1) {
+    my $buf;
+    $s->recv($buf, 512) or next;
+    next if length($buf) < 17;
+    select(undef, undef, undef, $delay);
+    my $off = 12;
+    $off += ord(substr($buf, $off, 1)) + 1 while ord(substr($buf, $off, 1));
+    my $q = substr($buf, 12, $off + 5 - 12);
+    my $resp = substr($buf, 0, 2) . pack("nnnnn", 0x8400, 1, 1, 0, 0) . $q . "\xc0\x0c" . pack("nnNn", 1, 1, 60, 4) . pack("C4", split(/\./, $ip));
+    $s->send($resp);
+}
+PL_EOF
+PORT3=$((PORT1 + 2))
+PORT4=$((PORT1 + 3))
+perl "$SLOW_PL" "$PORT3" 192.0.2.1 0.02 2> "$TMP_DIR/slow1.log" &
+SLOW_PID1=$!
+perl "$SLOW_PL" "$PORT4" 192.0.2.2 0.02 2> "$TMP_DIR/slow2.log" &
+SLOW_PID2=$!
+kari_wait_log "$TMP_DIR/slow1.log" ready 10 || { echo "FAIL: slow mock server 1 did not start"; exit 1; }
+kari_wait_log "$TMP_DIR/slow2.log" ready 10 || { echo "FAIL: slow mock server 2 did not start"; exit 1; }
+Q_STOP_LONG="$TMP_DIR/q_stop_long.txt"
+awk 'BEGIN { for (i = 0; i < 4000; i++) print "differ.example.com A" }' > "$Q_STOP_LONG"
+./dag --replay "$Q_STOP_LONG" --server1 "127.0.0.1:$PORT3" --server2 "127.0.0.1:$PORT4" --diff --stop-after 1 --output json > "$TMP_DIR/out10b.json" 2>&1 &
+PID10B=$!
+WAITED=0
+while kill -0 "$PID10B" 2>/dev/null && [ "$WAITED" -lt 30 ]; do
+    sleep 1
+    WAITED=$((WAITED + 1))
+done
+kill "$SLOW_PID1" "$SLOW_PID2" 2>/dev/null || true
+if kill -0 "$PID10B" 2>/dev/null; then
+    kill -9 "$PID10B" 2>/dev/null || true
+    wait "$PID10B" 2>/dev/null || true
+    echo "FAIL: --stop-after hung with a query file longer than the replay queue."
+    exit 1
+fi
+wait "$PID10B" 2>/dev/null || true
+echo "  PASS: --stop-after 1 returned with a 4000-line query file."
+
 # 15. Test 11: Protocol reproduction (TCP vs UDP in text and dnstap replay)
 echo "[+] Test 11: Replay protocol reproduction (TCP vs UDP)..."
 Q_PROTO="$TMP_DIR/q_proto.txt"

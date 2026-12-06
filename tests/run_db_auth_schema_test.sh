@@ -475,6 +475,15 @@ else
         eq "a role added to audit_restricted_roles cannot (3 rows)" "3|$CU" "SELECT count(*) || '|' || min(db_role) FROM karidns_auth.audit_log WHERE table_name = 'records' AND (after ->> 'summary') IS NULL"
         pq "DELETE FROM karidns_auth.audit_restricted_roles WHERE role_name = '$CU'; TRUNCATE karidns_auth.audit_log; SET ROLE $CU; SET karidns.audit = 'summary'; $RINS" > /dev/null
         eq "...and when the row is removed it can again (1 row)" "1" "SELECT count(*) FROM karidns_auth.audit_log WHERE table_name = 'records'"
+        # 0.7: the transaction-local counter of a summary row is a setting any session can set; one made up before the first statement must not stand for a
+        # row that was never written (it would leave no audit row at all)
+        GK="'karidns.as_' || md5('public|records|I|sum.test')"
+        pq "TRUNCATE karidns_auth.audit_log; SET ROLE $CU; SET karidns.audit = 'summary'; SELECT set_config($GK, '1,1', true); $RINS" > /dev/null
+        eq "a made-up summary counter (the old form) does not suppress the summary row (1 row, 3 rows counted)" "1|3" "SELECT count(*) || '|' || max(after ->> 'rows') FROM karidns_auth.audit_log WHERE table_name = 'records'"
+        pq "TRUNCATE karidns_auth.audit_log; SET ROLE $CU; SET karidns.audit = 'summary'; SELECT set_config($GK, '1,1,999999999999', true); $RINS; $RINS" > /dev/null
+        eq "...nor one that names a row that is not a summary row of the transaction (1 row, 2 statements, 6 rows)" "1|2|6" "SELECT count(*) || '|' || max(after ->> 'statements') || '|' || max(after ->> 'rows') FROM karidns_auth.audit_log WHERE table_name = 'records'"
+        pq "TRUNCATE karidns_auth.audit_log; SET ROLE $CU; SET karidns.audit = 'summary'; $RINS; SELECT set_config($GK, '', true); $RINS; $RINS" > /dev/null
+        eq "...a counter cleared in the middle of the transaction: the row stays, its counts go on from the row's (1 row, at least 2 statements)" "1|true" "SELECT count(*) || '|' || bool_and((after ->> 'statements')::int >= 2 AND (after ->> 'rows')::int >= 6) FROM karidns_auth.audit_log WHERE table_name = 'records'"
     else
         skip "cannot create the login roles or SET SESSION AUTHORIZATION: the restricted-roles cases are not tested"
     fi

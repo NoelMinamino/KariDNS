@@ -47,6 +47,8 @@ struct aml {
     bool has_neg_key;  /* a negated key element somewhere (the flat lists of transfer-acl-match cannot say that) */
     bool has_any;      /* an `any` element, also inside nested lists */
     bool has_neg_any;  /* an `any` inside a negated nested list somewhere: the flat lists cannot say that (aml_flatten() sets *inexact) */
+    bool has_neg_elem; /* some negated element, also inside nested lists */
+    bool flat_inexact; /* the flat list of its elements (aml_flatten()) is not the list: a negated key, or a negative match inside a negated list (no match, lib/dns/acl.c); a view is then matched by the list itself */
 };
 
 aml_t *aml_new(void);
@@ -146,6 +148,9 @@ typedef enum {
 
 typedef struct {
     tsig_req_status_t status;
+    bool parse_failed;                 /* TSIG_REQ_FORMERR: the TSIG RR itself does not parse (not the last RR, several, RDATA cut short); BIND 9.20 fails
+                                       * dns_message_parse() there and answers FORMERR without OPT.  false: a FORMERR found while verifying (a MAC size outside
+                                       * RFC 8945 5.2.2.1), which BIND answers after process_opt(): with OPT (and COOKIE) */
     uint16_t error;                    /* TSIG_REQ_ERROR: 16 BADSIG, 17 BADKEY, 18 BADTIME, 22 BADTRUNC */
     tsig_key_t *key;                   /* VALID、BADTIME、BADTRUNC: 要求を署名した鍵 (設定スナップショット内) */
     size_t stripped_len;               /* TSIG RR を除いた要求の長さ (VALID、ERROR) */

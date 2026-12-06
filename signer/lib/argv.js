@@ -57,10 +57,11 @@ export function keygenArgv({ zone, algorithm, bits, ksk, dir }) {
 }
 
 // The NSEC3PARAM metadata of a zone ("1 0 0 -": hash algorithm, flags, iterations, salt) -> { iterations, salt } for -3 / -H; null for a form
-// we do not produce.  The salt is kept as the zone has it (hex or "-"), so a re-sign does not change the chain.
+// we do not produce.  The salt is kept as the zone has it (hex or "-"), so a re-sign does not change the chain.  Iterations is a 16-bit field
+// (RFC 5155 sections 3.2 and 4.2): 65536 and more is no NSEC3PARAM.
 export function parseNsec3param(text) {
   const m = /^\s*1\s+[01]\s+(\d{1,5})\s+(-|(?:[0-9a-fA-F]{2}){1,255})\s*$/.exec(text ?? '');
-  return m ? { iterations: Number(m[1]), salt: m[2] } : null;
+  return m && Number(m[1]) <= 65535 ? { iterations: Number(m[1]), salt: m[2] } : null;
 }
 
 // dnssec-signzone.  -u (0.6.1): the input carries the signatures over the NSEC / NSEC3 chain (karidns-zone export --signer keeps them), and -u builds the chain again from

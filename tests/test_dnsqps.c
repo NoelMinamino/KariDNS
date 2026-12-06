@@ -287,6 +287,26 @@ static void test_chan(void) {
     ch.inflight = 2;
     CHECK(dq_chan_drop(&ch) == 2 && ch.inflight == 0 && ch.sent_ns[3] == 0 && ch.sent_ns[900] == 0 && dq_chan_drop(&ch) == 0);
     free(ch.sent_ns);
+    /* the IDs skip the busy slots, so the slots are not in the order of their stamps: the slot at tail holds a young query (its old one was answered
+     * and the IDs came round to it) while the lost one of an earlier lap, past the timeout, sits behind it.  It is freed, not kept until tail gets to it */
+    memset(&ch, 0, sizeof ch);
+    ch.mask = 1023;
+    ch.sent_ns = calloc(1024, sizeof(uint64_t));
+    ch.sent_ns[0] = 900000000;      /* tail: young */
+    ch.sent_ns[10] = 1000;          /* lost, long past the timeout */
+    ch.sent_ns[20] = 899999000;     /* young */
+    ch.tail = 0;
+    ch.next = 50;
+    ch.inflight = 3;
+    CHECK(dq_chan_reap(&ch, 900000500, 5000000) == 1 && ch.inflight == 2 && ch.sent_ns[10] == 0 && ch.sent_ns[0] != 0 && ch.sent_ns[20] != 0);
+    CHECK(dq_chan_reap(&ch, 900000600, 5000000) == 0);   /* the look is not made at every call, and there is nothing more to free */
+    /* next has come round to tail (a window of more than the ring): the whole ring is looked at, once */
+    ch.next = 3000;
+    ch.sent_ns[500] = 2000;
+    ch.sent_ns[1023] = 3000;
+    ch.inflight = 4;
+    CHECK(dq_chan_reap(&ch, 900000500 + 5000000 / 8, 5000000) == 2 && ch.inflight == 2 && ch.sent_ns[500] == 0 && ch.sent_ns[1023] == 0);
+    free(ch.sent_ns);
     CHECK(dq_fd_limit() >= 16);
 
 
@@ -348,6 +368,35 @@ static void test_opts(void) {
     many[0] = 0;
     for (int i = 0; i < 400; i++) strcat(many, "-v ");
     CHECK(dq_parse_rc_buf(&c, many, strlen(many), err, sizeof err) == -1);
+    /* the words of the rc file, for the agents (a controller sends them ahead of its command line) */
+    {
+        char dir[] = "/tmp/dqrcXXXXXX";
+        CHECK(mkdtemp(dir) != NULL);
+        char path[64];
+        snprintf(path, sizeof path, "%s/.dnsqpsrc", dir);
+        char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+        setenv("HOME", dir, 1);
+        dq_cfg_t rcc;
+        dq_cfg_default(&rcc);
+        int nw = -1;
+        CHECK(dq_load_rc(&rcc, err, sizeof err) == 0);
+        const char *const *w = dq_rc_words(&nw);
+        CHECK(nw == 0);   /* no file: no words */
+        FILE *rf = fopen(path, "w");
+        CHECK(rf != NULL);
+        fputs("# defaults\n-d 'a b.txt' -T 2\n", rf);
+        fclose(rf);
+        CHECK(dq_load_rc(&rcc, err, sizeof err) == 0);
+        w = dq_rc_words(&nw);
+        CHECK(rcc.threads == 2 && nw == 4 && !strcmp(w[0], "-d") && !strcmp(w[1], "a b.txt") && !strcmp(w[2], "-T") && !strcmp(w[3], "2"));
+        rf = fopen(path, "w");
+        fputs("'unterminated\n", rf);
+        fclose(rf);
+        CHECK(dq_load_rc(&rcc, err, sizeof err) == -1 && dq_rc_words(&nw) != NULL && nw == 0 && strstr(err, ".dnsqpsrc") != NULL);
+        unlink(path);
+        rmdir(dir);
+        if (old_home) { setenv("HOME", old_home, 1); free(old_home); } else unsetenv("HOME");
+    }
     /* small parsers */
     uint64_t u;
     CHECK(dq_parse_u64("12", &u, 100) && u == 12 && dq_parse_u64("3k", &u, 1000000) && u == 3000 && dq_parse_u64("2M", &u, 1000000000) && u == 2000000);

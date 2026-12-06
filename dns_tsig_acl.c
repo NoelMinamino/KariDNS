@@ -277,6 +277,7 @@ static const char *tsig_error_name(uint16_t error) {
 
 void tsig_check_request_nolog(const server_config_t *cfg, const char *view_name, const uint8_t *req, size_t req_len, tsig_request_t *t) {
     t->status = TSIG_REQ_NONE;
+    t->parse_failed = false;
     t->error = 0;
     t->key = NULL;
     t->mac_len = 0;
@@ -288,6 +289,7 @@ void tsig_check_request_nolog(const server_config_t *cfg, const char *view_name,
     if (pr == 0) return;
     if (pr < 0) {
         t->status = TSIG_REQ_FORMERR;
+        t->parse_failed = true;
     } else {
         t->stripped_len = rr.rr_offset;
         t->time_signed = rr.time_signed;

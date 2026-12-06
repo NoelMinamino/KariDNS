@@ -410,6 +410,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
     if (!base_dir) {
         kc_error(&tally, DC_INTERNAL_OOM, "Out of memory allocating base_dir\n");
         free(root_path);
+        zone_arena_destroy(&arena);
         return 1;
     }
     /* The server decides which $INCLUDE files are allowed on absolute paths (the directory of the zone file and options { directory });
@@ -445,6 +446,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
         dns_diag(DIAG_ERROR | DIAG_UNTAGGED, DC_IO_STAT, file_path, 0, "Failed to stat root zone file: %s\n", file_path);
         free((void*)base_dir);
         free(root_path);
+        zone_arena_destroy(&arena);
         return 1;
     }
     /* T4-L4: a zone file of the standalone mode is often one from elsewhere.  The file (or standard input) is read and examined above with
@@ -753,37 +755,95 @@ KARIDNS_TOOL_FN void kc_check_loader_driver(kc_tally_t *t, const database_config
     }
 }
 
+/* the value of keyword `key` in a libpq keyword/value connection string (the last one wins, as in libpq): "keyword = value", blanks around
+ * the '=' are allowed, a value is bare (ends at a blank, a backslash escapes the next character) or 'single quoted' (backslash escapes) */
+KARIDNS_TOOL_FN bool kc_conninfo_kw(const char *s, const char *key, char *out, size_t cap) {
+    bool found = false;
+    size_t klen = strlen(key);
+    while (*s) {
+        while (isspace((unsigned char)*s)) s++;
+        const char *kw = s;
+        while (*s && *s != '=' && !isspace((unsigned char)*s)) s++;
+        size_t kn = (size_t)(s - kw);
+        while (isspace((unsigned char)*s)) s++;
+        if (*s != '=') break;                                   /* not "keyword = value": the rest is not a connection string */
+        s++;
+        while (isspace((unsigned char)*s)) s++;
+        char val[256];
+        size_t vn = 0;
+        if (*s == '\'') {
+            s++;
+            while (*s && *s != '\'') {
+                if (*s == '\\' && s[1]) s++;
+                if (vn + 1 < sizeof(val)) val[vn++] = *s;
+                s++;
+            }
+            if (*s == '\'') s++;
+        } else {
+            while (*s && !isspace((unsigned char)*s)) {
+                if (*s == '\\' && s[1]) s++;
+                if (vn + 1 < sizeof(val)) val[vn++] = *s;
+                s++;
+            }
+        }
+        val[vn] = '\0';
+        if (kn == klen && strncmp(kw, key, klen) == 0) {
+            snprintf(out, cap, "%s", val);
+            found = true;
+        }
+    }
+    return found;
+}
+
+/* the value of `key` among the "?a=b&c=d" parameters of a postgresql:// URI */
+KARIDNS_TOOL_FN bool kc_conninfo_uri_param(const char *s, const char *key, char *out, size_t cap) {
+    bool found = false;
+    size_t klen = strlen(key);
+    for (const char *q = strchr(s, '?'); q; q = strchr(q, '&')) {
+        q++;
+        if (strncmp(q, key, klen) == 0 && q[klen] == '=') {
+            size_t n = strcspn(q + klen + 1, "& ");
+            if (n >= cap) n = cap - 1;
+            memcpy(out, q + klen + 1, n);
+            out[n] = '\0';
+            found = true;
+        }
+    }
+    return found;
+}
+
+KARIDNS_TOOL_FN bool kc_conninfo_is_uri(const char *s) {
+    return strncmp(s, "postgresql://", 13) == 0 || strncmp(s, "postgres://", 11) == 0;
+}
+
 /* B10: does a libpq connection string reach the server over a UNIX socket?  A host that starts with '/' (%2F in a URI) does, and so
  * does a string without any host (libpq's default); a host name or address (keyword form or URI authority) does not.  hostaddr
  * without host is a TCP connection. */
 KARIDNS_TOOL_FN bool kc_conninfo_unix_socket(const char *s) {
+    char hbuf[256], tmp[8];
     const char *hv = NULL;
     bool hostaddr = false;
-    if (strncmp(s, "postgresql://", 13) == 0 || strncmp(s, "postgres://", 11) == 0) {
+    if (kc_conninfo_is_uri(s)) {
         const char *a = strstr(s, "//") + 2;
         const char *e = a + strcspn(a, "/? ");
         const char *at = memchr(a, '@', (size_t)(e - a));
         if (at) a = at + 1;
         if (a < e) hv = a;                                          /* the host of the authority */
-        const char *q = strchr(s, '?');
-        while (q) {
-            q++;
-            if (strncmp(q, "host=", 5) == 0) hv = q + 5;
-            else if (strncmp(q, "hostaddr=", 9) == 0) hostaddr = true;
-            q = strchr(q, '&');
-        }
+        if (kc_conninfo_uri_param(s, "host", hbuf, sizeof(hbuf))) hv = hbuf;
+        hostaddr = kc_conninfo_uri_param(s, "hostaddr", tmp, sizeof(tmp));
     } else {
-        for (const char *p = s; (p = strstr(p, "host")) != NULL; p++) {
-            if (p != s && p[-1] != ' ' && p[-1] != '\t') continue;      /* a keyword starts a word (not "dbhost=", "hostaddr" is below) */
-            if (strncmp(p, "host=", 5) == 0) hv = p + 5;
-            else if (strncmp(p, "hostaddr=", 9) == 0) hostaddr = true;
-        }
+        if (kc_conninfo_kw(s, "host", hbuf, sizeof(hbuf))) hv = hbuf;
+        hostaddr = kc_conninfo_kw(s, "hostaddr", tmp, sizeof(tmp));
     }
-    if (hv) {
-        if (*hv == '\'' || *hv == '"') hv++;
-        return *hv == '/' || strncasecmp(hv, "%2f", 3) == 0;
-    }
+    if (hv) return *hv == '/' || strncasecmp(hv, "%2f", 3) == 0;
     return !hostaddr;
+}
+
+/* sslmode=verify-full in a libpq connection string (keyword form with blanks around the '=' and quotes, or a URI parameter) */
+KARIDNS_TOOL_FN bool kc_conninfo_verify_full(const char *s) {
+    char v[64];
+    bool got = kc_conninfo_is_uri(s) ? kc_conninfo_uri_param(s, "sslmode", v, sizeof(v)) : kc_conninfo_kw(s, "sslmode", v, sizeof(v));
+    return got && strcmp(v, "verify-full") == 0;
 }
 
 /* An SQLite3 database file: it must exist, be in WAL mode (bytes 18 and 19 of the header are 2: file format
@@ -968,7 +1028,7 @@ KARIDNS_TOOL_FN int kc_check_database(const server_config_t *cfg) {
                     all[used] = '\0';
                 }
                 fclose(cf);
-                bool verify = strstr(all, "sslmode=verify-full") || strstr(all, "sslmode='verify-full'") || strstr(all, "sslmode=\"verify-full\"");
+                bool verify = kc_conninfo_verify_full(all);
                 if (!kc_conninfo_unix_socket(all) && !verify)
                     kc_warning(&t, DC_CONF_DATABASE_CONNINFO_TLS, "database conninfo-file '%s' has neither a UNIX socket host nor sslmode=verify-full\n",
                                db->conninfo_file);
@@ -2327,6 +2387,11 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
             for (zone_config_t *z = v->zones; z; z = z->next) {
                 /* 型名はパーサが小文字の master/slave/forward/program に正規化している (D-23) */
                 if (!z->type || strcmp(z->type, "master") == 0) {
+                    if (!z->file) {   /* (a master zone without a file: nothing to read; fopen(NULL) is undefined) */
+                        dns_diag(DIAG_INFO, DC_ZONE_SKIPPED, NULL, 0, "Skipping zone '%s': it has no zone file to check\n", z->domain);
+                        skipped++;
+                        continue;
+                    }
                     if (check_zone(z->domain, z->file, false, z->is_catalog, zext(z)->file_format, z, &cfg, v) != 0) {
                         error_count++;
                     }
@@ -2370,6 +2435,10 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
                     if (z->type && strcasecmp(z->type, "program") == 0) {
                         program++;
                         dns_diag(DIAG_INFO, DC_ZONE_PROGRAM_SKIPPED, NULL, 0, "Zone '%s' is type 'program'; skipping file validation.\n", z->domain);
+                    } else if (!z->file) {   /* forward, or a zone given without a file: fopen(NULL) is undefined */
+                        program++;   /* (counted as skipped) */
+                        dns_diag(DIAG_INFO, DC_ZONE_SKIPPED, NULL, 0, "Zone '%s' (type %s) has no zone file to check\n", z->domain,
+                                 z->type ? z->type : "master");
                     } else if (check_zone(z->domain, z->file, false, z->is_catalog, zext(z)->file_format, z, &cfg, v) != 0) {
                         failed++;
                     }

@@ -308,6 +308,32 @@ else
     FAILED=1
 fi
 
+# Test 14: records in the RFC 3597 generic form ("\# <length> <hex>") are valid for known types; the text-field checks
+# (A / AAAA field counts and addresses, ...) do not apply to them (they were reported as errors)
+echo "[+] Test 14: RFC 3597 generic form of known types..."
+GEN_ZONE=$(mktemp "${TMPDIR:-/tmp}/karicheck_generic.XXXXXX")
+cat > "$GEN_ZONE" << 'EOF'
+$ORIGIN example.test.
+$TTL 300
+@   IN SOA ns1 hostmaster 1 3600 600 86400 300
+    IN NS  ns1
+ns1 IN A   192.0.2.1
+www IN A     \# 4 c0000202
+v6  IN AAAA  \# 16 20010db8000000000000000000000001
+EOF
+set +e
+OUT14=$(./karicheck zone example.test. "$GEN_ZONE" 2>&1)
+EXIT14=$?
+set -e
+rm -f "$GEN_ZONE"
+if [ $EXIT14 -eq 0 ] && ! echo "$OUT14" | grep -q "\[ERROR\]"; then
+    echo "  PASS: generic-form A and AAAA records are accepted (exit=$EXIT14)."
+else
+    echo "  FAIL: generic-form A / AAAA records were reported (exit=$EXIT14):"
+    echo "$OUT14"
+    FAILED=1
+fi
+
 if [ $FAILED -ne 0 ]; then
     echo "=== Some Semantic Lint Tests FAILED ==="
     exit 1

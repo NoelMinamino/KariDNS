@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -414,15 +414,16 @@ the switch does not exist in the loader that is installed.
 request id in \fBZONE_BEGIN\fR (a secondary or catalog zone has no data, as in a
 batch); or the \fBsummary\fR (mode 1, primary zones): \fBZONE_BEGIN\fR with the
 summary flag and \fBZONE_END\fR, carrying the serial, the SOA refresh / retry /
-expire and whether the zone is presigned (metadata \fBPRESIGNED=1\fR), no
-records, a zero digest. The summary of a zone with no location tags or tinydns
-attributes also carries its \fBapex\fR (ZONE_BEGIN tags 15 to 21; the same in
-the summaries of a batch): the SOA's names, minimum and TTL, the NS targets (at
-most 8, the lowest TTL of the RRset) and the A / AAAA records of the NS targets
-that are inside the zone (at most 8 for a name, in the order of the zone, the
-lowest TTL of the records of one type), read with \fBscan_apex\fR (a pass that
-sends summaries for a quarter of its zones or more scans the table once;
-otherwise, and always for a fetch, the zones are read 128 at a time with
+expire and whether the zone is presigned (metadata \fBPRESIGNED=1\fR: the first
+\fBPRESIGNED\fR row of the zone, blanks around the value ignored, the rule of
+its body), no records, a zero digest. The summary of a zone with no location
+tags or tinydns attributes also carries its \fBapex\fR (ZONE_BEGIN tags 15 to
+21; the same in the summaries of a batch): the SOA's names, minimum and TTL, the
+NS targets (at most 8, the lowest TTL of the RRset) and the A / AAAA records of
+the NS targets that are inside the zone (at most 8 for a name, in the order of
+the zone, the lowest TTL of the records of one type), read with \fBscan_apex\fR
+(a pass that sends summaries for a quarter of its zones or more scans the table
+once; otherwise, and always for a fetch, the zones are read 128 at a time with
 \fBscan_apex_in\fR, and their location tags and tinydns attributes with
 \fBscan_ext_in\fR: a fetch of summaries used to read the apex rows and the
 extension tables of every zone of the source); a zone with more than that sends
@@ -542,15 +543,18 @@ domain is gone, the view's mapping no longer gives it to the view, or its type
 can no longer be loaded: with the name when the loader still has it, else by
 \fBsource_id\fR alone). A rename is an upsert with the new name and the same
 id. Domains with ids close together are read with one statement, others with one
-statement each. The last \fBCHANGES\fR of a drain has \fBlast = 1\fR and the
-cursor to keep; the Backend makes it durable when it has recorded the
-entries. An empty drain sends nothing.
+statement each. A \fBCHANGES\fR message has at most 2,048 entries and about 900
+KiB (the entries of the zones that wait for the signer at a start are as many as
+such zones; 0.7 review); a drain is as many messages as it needs. The last
+\fBCHANGES\fR of a drain has \fBlast = 1\fR and the cursor to keep; the Backend
+makes it durable when it has recorded the entries. An empty drain sends nothing.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
 identity differs, the database file was replaced, \fBkarictl reload \-force\fR)
 the loader takes the cursor of the log, sends \fBMANIFEST_BEGIN\fR (an estimate
-of the count, the cursor, the identity), pages of at most 2,048 entries
-(\fBMANIFEST\fR: id, name, kind, stamp), \fBMANIFEST_END\fR (the counts,
+of the count, the cursor, the identity), pages of at most 2,048 entries and
+about 900 KiB (\fBMANIFEST\fR: id, name, kind, stamp; a page of the database
+with long names is more than one message), \fBMANIFEST_END\fR (the counts,
 \fBcomplete = 1\fR), and then drains from the cursor it took before the pass, so
 that what changed during the pass arrives as \fBCHANGES\fR. A page is one short
 statement (keyset paging by \fBdomains.id\fR: no statement or snapshot is held
@@ -1290,6 +1294,46 @@ PostgreSQL 13 to 16 nothing is granted: \fBkaridns\-zone\fR prints a note
 (\fBdb.import.analyze\-denied\fR) and autovacuum refreshes the statistics later.
 .PP
 Nobody gets \fBBYPASSRLS\fR or superuser.
+.PP
+\fBAn owner that is not a superuser (PostgreSQL 16 and later).\fR The documented
+install runs the role scripts as the owner with \fBCREATEROLE\fR, and the
+scripts create the roles they name and \fBkaridns_rls_trusted\fR and
+\fBkaridns_never_commit\fR. PostgreSQL 16 and later make the creator of a role
+(when it is not a superuser) a member of it with \fBADMIN OPTION\fR only
+(\fBINHERIT FALSE\fR, \fBSET FALSE\fR): the owner may grant the role, but
+neither uses its privileges nor may \fBSET ROLE\fR to it. The checks of
+\fBdb/karidns_ext.pgsql.sql\fR that ask whether a session is the API, the signer
+or the check role (\fBis_api_caller()\fR, \fBis_signer_caller()\fR, the audit's
+summary mode, the never-commit triggers) count a membership on PostgreSQL 16 and
+later only when it inherits the role or allows \fBSET ROLE\fR to it, so such an
+owner is the operator (0.7; before, the owner's own writes were refused at
+\fBCOMMIT\fR with "the check role never commits", its SOA inserts as the
+signer's and its grants as the API's). Before 16 every membership counts, and
+there is no such membership. A membership that you give with \fBGRANT ... WITH
+INHERIT FALSE, SET FALSE\fR does not make a role the API, the signer or the
+check role either: give these roles with the default options. Applying
+\fBdb/karidns_ext.pgsql.sql\fR again makes the never-commit triggers of every
+schema with the condition of the server. \fBAfter a \fBpg_upgrade\fB from 15 or
+older to 16 or later, apply \fBdb/karidns_ext.pgsql.sql\fB again\fR: the
+condition of the never-commit triggers is chosen when they are made, and the
+triggers made on 15 still count an ADMIN-only membership (an owner that then
+creates roles with \fBCREATEROLE\fR would be refused at \fBCOMMIT\fR).
+.PP
+\fB\fBTEMPORARY\fB on the database.\fR No KariDNS role needs temporary
+tables. \fBkaridns_auth.bump_serial(schema, domain_id)\fR runs as the owner
+(\fBSECURITY DEFINER\fR) and names tables of the schema it is given, so it
+accepts only a schema whose \fBdomains\fR, \fBrecords\fR and
+\fBkaridns_schema_version\fR are permanent tables of the owner (never a
+temporary schema, where a view could call a function of the caller with the
+owner's rights), and it checks that the principal holds a grant in that schema
+before it reads anything there. Take the right to make temporary objects away
+from everybody as well, so that no role of the API or the tools can make any:
+.PP
+.RS 2
+.nf
+REVOKE TEMPORARY ON DATABASE karidns FROM PUBLIC;
+.fi
+.RE
 .SS What row level security checks
 The API sets \fBSET LOCAL karidns.principal = '<id>'\fR in every transaction;
 the policies read it. A missing, empty or non-numeric setting, a principal that
@@ -1741,7 +1785,16 @@ the former trigger (a \fBWHEN\fR clause with \fBcanon_type()\fR and two
 \fBto_jsonb()\fR per row, and a recursive query in \fBis_signer_caller()\fR),
 0.90 s now, 0.69 s with no signer trigger at all; \fBSET content = content\fR:
 2.1 s, 0.87 s, 0.69 s; \fBSET ordername = .., auth = ..\fR: 2.1 s, 0.72 s (the
-trigger does not fire), 0.69 s.
+trigger does not fire), 0.69 s. Those figures are of
+\fBpg_has_role(.., 'MEMBER')\fR, one call per row. On PostgreSQL 16 and later
+(0.7) the function makes two calls per row (\fBUSAGE\fR, then \fBSET\fR) for a
+role that is no signer; measured again on PostgreSQL 17.12 on a shared virtual
+machine (a noisy host: the runs spread by \[u00B1]20%), with an owner that is
+not a superuser (a superuser is answered from \fBis_superuser\fR before any
+call), 100,000 rows, \fBSET ttl = ttl + 1\fR, median of five: 2.4 s with the
+single call of 0.6, 2.0 s with the two calls, 1.2 to 1.8 s with no signer
+trigger. The second call is lost in that noise; take the figures as an upper
+bound of the trigger's cost, not as a comparison.
 .PP
 \fBA re-sign writes a few change-log rows and \fBNOTIFY\fBs.\fR \fBkaridns\-zone
 import \-\-signer\fR does not write a record per statement: the DNSSEC records

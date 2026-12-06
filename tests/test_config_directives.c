@@ -817,6 +817,30 @@ static void test_database_block(void) {
     expect_reject("sqlite3 without database-file", "options { database { driver sqlite3; }; };");
     expect_reject("alias-resolver not an address", DBP "alias-resolver { example.test; }; }; };");
     expect_reject("acl-ceiling undefined key", DBP "acl-ceiling { key \"nokey\"; }; }; };");
+    /* a flat list cannot say "not this key" or "everything but": a key inside !{ } would have become an allowed key, an any inside
+     * it was dropped (and "acl x { !key k; any; }" came out as "any") */
+#define CEIL_KEY "key \"untrusted\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };"
+    expect_reject("acl-ceiling: a key inside a negated list", CEIL_KEY DBP "acl-ceiling { !{ key \"untrusted\"; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: an any inside a negated list", DBP "acl-ceiling { !{ any; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: !{ !any; }", DBP "acl-ceiling { !{ !any; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: an acl with a negated key and an any",
+                  CEIL_KEY "acl x { !key \"untrusted\"; any; };" DBP "acl-ceiling { x; }; }; };");
+    expect_reject("acl-ceiling: an acl with an any inside a negated list",
+                  "acl x { !{ 10.0.0.0/8; any; }; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };");
+    expect_reject("ecs-trusted-resolvers: an acl with a negated key",
+                  CEIL_KEY "acl x { !key \"untrusted\"; any; }; options { ecs-trusted-resolvers { x; }; };");
+    /* a negative match inside a nested list is no match (lib/dns/acl.c; dns_tsig_acl.c aml_match_depth()), so "!{ !X; }" is not X */
+    expect_reject("acl-ceiling: !{ !X; } is not X", DBP "acl-ceiling { !{ !10.0.0.0/8; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: !{ ! X; } with a separate bang", DBP "acl-ceiling { !{ ! 10.0.0.0/8; }; 192.0.2.0/24; }; }; };");
+    expect_reject("acl-ceiling: an acl with !{ !X; }", "acl x { !{ !10.0.0.0/8; }; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };");
+    expect_reject("acl-ceiling: a negated reference to an acl with a negation",
+                  "acl y { !10.0.0.0/8; 192.0.2.0/24; }; acl x { !y; };" DBP "acl-ceiling { x; }; }; };");
+    {   /* what stays: a negated list of addresses, a negated reference to an acl of plain entries, and an acl of plain entries */
+        server_config_t okc;
+        if (parse_ok("acl y { 10.0.0.0/8; }; acl x { !y; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
+        if (parse_ok(DBP "acl-ceiling { !{ 10.0.0.0/8; }; 192.0.2.0/24; }; }; };", &okc)) free_server_config_fields(&okc);
+        if (parse_ok("acl x { 192.0.2.0/24; !10.0.0.0/8; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
+    }
     expect_reject("block twice", DBP "}; database { driver sqlite3; database-file \"/x\"; }; };");
 
     /* driver / option consistency (7.1) */
@@ -1443,6 +1467,30 @@ static void test_tsig_key_blocks(void) {
     expect_reject("secret ';' missing", "key \"k\" { secret \"QUJD\" };");
     snprintf(txt, sizeof(txt), "key \"k\" { algorithm hmac-sha256; secret \"%s\"; }", SECRET_OK);
     expect_reject("final ';' missing", txt);
+}
+
+/* external audit 2026-12 (F-27, F-64): a secret of white space or '=' decodes to no key at all, the sample placeholder is refused wherever a key is
+ * used (also with white space round it, and as the tsig-key of a zone), and an alerts interval outside uint32_t is an error (not a cast of it) */
+static void test_audit_gemini_config(void) {
+    printf("[TEST] audit: blank key secrets, placeholder as a zone tsig-key, alerts interval range...\n");
+    char txt[768];
+    expect_reject("key secret of blanks", "key \"k\" { algorithm hmac-sha256; secret \"   \"; };");
+    expect_reject("control-channel secret of blanks", "control-channel { secret \"   \"; };");
+    snprintf(txt, sizeof(txt), "key \"k1\" { algorithm hmac-sha256; secret \"%s\"; };"
+             "zone \"x.test\" { type slave; file \"z\"; masters { 192.0.2.1; }; tsig-key k1; };", KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+    expect_reject("sample placeholder as the tsig-key of a zone", txt);
+    snprintf(txt, sizeof(txt), "key \"k1\" { algorithm hmac-sha256; secret \"  %s \"; };"
+             "zone \"x.test\" { type slave; file \"z\"; masters { 192.0.2.1; }; tsig-key k1; };", KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+    expect_reject("sample placeholder with blanks round it as the tsig-key of a zone", txt);
+    snprintf(txt, sizeof(txt), "control-channel { secret \" %s\"; };", KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+    expect_reject("control-channel placeholder with a blank before it", txt);
+    server_config_t cfg;
+    snprintf(txt, sizeof(txt), "key \"k1\" { algorithm hmac-sha256; secret \"%s\"; };"
+             "zone \"x.test\" { type slave; file \"z\"; masters { 192.0.2.1; }; tsig-key k1; };", SECRET_OK);
+    if (parse_ok(txt, &cfg)) free_server_config_fields(&cfg);   /* (a real secret still goes) */
+    expect_reject("alerts interval below zero", "options { alerts { interval -1; }; };");
+    expect_reject("alerts interval above uint32_t", "options { alerts { interval 1e20; }; };");
+    expect_reject("alerts interval of 2^32", "options { alerts { interval 4294967296; }; };");
 }
 
 /* control-channel { allow-group }: a number, a name that exists, the unknown ones, and the capability-mode rule for a reload */
@@ -2946,6 +2994,56 @@ static void test_alias_resolver_option(void) {
         zone_ext_shared_unref(sh);
     }
     expect_db_reject("alias-resolver { example.test; };", NULL);
+    {   /* the value in the settings text is hostile input: it is in neither the returned error nor the diagnostics of stderr (report_bad_value()) */
+        char path[] = "/tmp/cfgd_stderr_XXXXXX";
+        int tfd = mkstemp(path);
+        CHECK(tfd >= 0);
+        fflush(stderr);
+        int saved = dup(2);
+        if (tfd >= 0) dup2(tfd, 2);
+        const char *evil = "alias-resolver { \"evil-value-x\"; };";
+        zone_ext_shared_t *bad = db_settings_parse(evil, strlen(evil), err, sizeof(err));
+        fflush(stderr);
+        if (saved >= 0) { dup2(saved, 2); close(saved); }
+        char seen[2048] = "";
+        if (tfd >= 0) {
+            lseek(tfd, 0, SEEK_SET);
+            ssize_t got = read(tfd, seen, sizeof(seen) - 1);
+            if (got > 0) seen[got] = '\0';
+            close(tfd);
+            unlink(path);
+        }
+        CHECK(bad == NULL);
+        CHECK(strstr(err, "evil-value-x") == NULL && strstr(seen, "evil-value-x") == NULL);
+        if (bad) zone_ext_shared_unref(bad);
+    }
+}
+
+/* the settings text of a database zone has the cap of the file zones on also-notify (KARIDNS_ALSO_NOTIFY_MAX), and rate-limit exempt-clients
+ * entries that do not parse are an error */
+static void test_db_also_notify_cap_and_exempt_clients(void) {
+    printf("[TEST] also-notify cap in database settings, rate-limit exempt-clients entries...\n");
+    char err[200];
+    static char text[KARIDNS_ALSO_NOTIFY_MAX * 24 + 64];
+    for (int n = KARIDNS_ALSO_NOTIFY_MAX; n <= KARIDNS_ALSO_NOTIFY_MAX + 1; n++) {
+        size_t len = (size_t)snprintf(text, sizeof(text), "also-notify { ");
+        for (int i = 0; i < n; i++) len += (size_t)snprintf(text + len, sizeof(text) - len, "10.%d.%d.1; ", i / 250, i % 250);
+        snprintf(text + len, sizeof(text) - len, "};");
+        if (n == KARIDNS_ALSO_NOTIFY_MAX) {
+            zone_ext_shared_t *sh = db_parse_quiet(text, err, sizeof(err));
+            CHECK(sh != NULL && sh->ext.also_notify_count == KARIDNS_ALSO_NOTIFY_MAX);
+            if (sh) zone_ext_shared_unref(sh);
+        } else {
+            expect_db_reject(text, "also-notify has more than");
+        }
+    }
+    expect_reject("exempt-clients: a prefix length over 32", "options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/33; }; }; };");
+    expect_reject("exempt-clients: a word that is no address", "options { rate-limit { responses-per-second 5; exempt-clients { exmaple; }; }; };");
+    expect_reject("exempt-clients: a named acl", "acl a { 10.0.0.0/8; }; options { rate-limit { responses-per-second 5; exempt-clients { a; }; }; };");
+    expect_reject("exempt-clients: a negation", "options { rate-limit { responses-per-second 5; exempt-clients { !10.0.0.0/8; }; }; };");
+    server_config_t cfg;
+    if (parse_ok("options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/24; 2001:db8::/32; 198.51.100.7; }; }; };", &cfg))
+        free_server_config_fields(&cfg);
 }
 
 /* 0.7: alias-max-refresh-time <duration>; in options, in a zone, in options { database { } } and in the settings text of a database zone */
@@ -4905,6 +5003,15 @@ static void test_in_view(void) {
                     "line 1|zone 'x.test.'|'in-view' zone 'x.test.' does not exist in view 'nope', or view 'nope' is not yet defined");
     expect_an_error("no such zone", IV_OWN "view \"b\" { match-clients { any; }; zone \"y.test\" { in-view \"a\"; }; };",
                     "'in-view' zone 'y.test.' does not exist in view 'a', or view 'a' is not yet defined");
+    /* a catalog zone cannot be shared, however it was made one: catalog-zone yes; (always refused) and the catalog-zones { zone } lists of options and
+     * view (they were applied after this check, so the target was not a catalog zone yet) */
+    expect_an_error("in-view of a catalog zone (catalog-zone yes)", "view \"a\" { match-clients { 127.0.0.2; }; zone \"x.test\" { type primary; file \"x.db\"; catalog-zone yes; }; };\n"
+                    IV_B("in-view \"a\";"), "is not a primary or secondary zone");
+    expect_an_error("in-view of a catalog zone (options catalog-zones)", "options { catalog-zones { zone \"x.test\"; }; };\n" IV_OWN IV_B("in-view \"a\";"),
+                    "is not a primary or secondary zone");
+    expect_an_error("in-view of a catalog zone (view catalog-zones)",
+                    "view \"a\" { match-clients { 127.0.0.2; }; catalog-zones { zone \"x.test\"; }; zone \"x.test\" { type primary; file \"x.db\"; }; };\n"
+                    IV_B("in-view \"a\";"), "is not a primary or secondary zone");
     expect_an_error("target view defined later", IV_B("in-view \"a\";") "\n" IV_OWN,
                     "'in-view' zone 'x.test.' does not exist in view 'a', or view 'a' is not yet defined");
     expect_an_error("target is the view itself",
@@ -5543,6 +5650,7 @@ int main(void) {
     test_zone_program_and_forward();
     test_zone_rate_limit();
     test_alerts_block();
+    test_audit_gemini_config();
     test_acl_lists();
     test_tsig_key_blocks();
     test_control_channel();
@@ -5559,6 +5667,7 @@ int main(void) {
     test_named_acls();
     test_alias_resolver_option();
     test_alias_max_refresh_option();
+    test_db_also_notify_cap_and_exempt_clients();
     test_zone_config_index();
     test_zone_ext_layout();
     test_zone_flat_list_removed();

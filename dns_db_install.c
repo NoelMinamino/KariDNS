@@ -30,14 +30,19 @@ int db_zone_install_image(zone_db_entry_t *entry, zone_image_t *img, bool *notif
     return -1;
   }
   /* max-records, max-records-per-type, max-types-per-name, max-zone-ttl of the zone, as for a zone file and a transfer (batch 7) */
-  if (zone_limits_gate_image(entry, img, "database load") != 0) {
+  const int lg = zone_limits_gate_image(entry, img, "database load");
+  if (lg == -2) {                              /* (out of memory, where the gate tells it apart from a limit: no verdict on the zone) */
+    set_why(why, whylen, "out of memory checking the limits of the zone");
+    return -2;
+  }
+  if (lg != 0) {
     set_why(why, whylen, "the zone is over a limit of the configuration (see the log)");
     return -1;
   }
   zone_version_t *ver = zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL);      /* (the version frees the image with free()) */
   if (!ver) {
     set_why(why, whylen, "out of memory");
-    return -1;
+    return -2;
   }
   pthread_mutex_lock(&entry->writer_lock);     /* (R11: a transfer of the zone that runs meanwhile goes on with the version it pinned) */
   /* like reload_master_zone() for a primary of a file: the values come with the version; R-21: a NOTIFY goes out when the version of a zone that was loaded changes, not at the first load */

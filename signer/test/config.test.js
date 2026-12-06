@@ -128,8 +128,23 @@ test('workers and timeout have sane limits', () => {
   const problems = (...more) => validate(parseConfig([...base, ...more].join('\n')));
   assert.ok(problems('workers = 0').some((p) => /workers must be 1 to 256/.test(p)));
   assert.ok(problems('workers = 1000').some((p) => /workers must be 1 to 256/.test(p)));
-  assert.ok(problems('timeout = 5').some((p) => /timeout must be at least 10/.test(p)));
+  assert.ok(problems('timeout = 5').some((p) => /timeout must be 10 seconds to 7 days/.test(p)));
   assert.deepEqual(problems('workers = 256', 'timeout = 10'), []);
+  // 0.7 (external audit F-69): a timer of more than 2^31-1 ms (24.8 days) fires at once, so the timeout has an upper bound
+  assert.ok(problems('timeout = 30d').some((p) => /timeout must be 10 seconds to 7 days/.test(p)));
+  assert.deepEqual(problems('timeout = 7d'), []);
+});
+
+test('0.7: a zone section applies to the zone as the database names it (upper case, a final dot) (external audit F-15)', () => {
+  const cfg = parseConfig('database = sqlite3\nsqlite-file = /a\nkarictl-config = /k\n[zone example.test]\nvalidity = 2h\nrefresh = 30m\njitter = 0s');
+  for (const n of ['example.test', 'EXAMPLE.Test', 'example.test.']) assert.equal(zoneSettings(cfg, n).validity, 7200, n);
+  assert.equal(zoneSettings(cfg, 'other.test').validity, 14 * 86400);
+  assert.equal(zoneSettings(cfg, 'not a name!').validity, 14 * 86400);
+});
+
+test('0.7: an option named like a property of every object is unknown (external audit F-69)', () => {
+  assert.throws(() => parseConfig('constructor = 1'), /line 1: unknown option 'constructor'/);
+  assert.throws(() => parseConfig('[zone a.test]\nconstructor = 1'), /line 2: unknown option 'constructor'/);
 });
 
 test('timing must leave signatures a life', () => {

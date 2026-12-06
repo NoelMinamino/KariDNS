@@ -81,6 +81,7 @@ static char *karictl_find_word(char *cfg, const char *word) {
 static char *extract_secret_from_text(const char *text) {
     char *cfg = text ? strdup(text) : NULL;
     if (!cfg) return NULL;
+    const size_t cfg_len = strlen(cfg);
     
     char *secret = NULL;
     char *p = karictl_find_word(cfg, "secret");
@@ -97,12 +98,14 @@ static char *extract_secret_from_text(const char *text) {
                 *end = '\0';
                 secret = strndup(p, secret_len);
                 if (!secret) {
+                    explicit_bzero(cfg, cfg_len);
                     free(cfg);
                     return NULL;
                 }
             }
         }
     }
+    explicit_bzero(cfg, cfg_len);   /* (the copy holds the secret, like the text it came from) */
     free(cfg);
     return secret;
 }
@@ -465,6 +468,14 @@ static int karictl_open_session(const char *conf_path, const char *cli_sock_path
     while (pl > 0 && isspace((unsigned char)secret_b64[pl - 1])) pl--;
     if (pl > 0 && secret_b64[pl - 1] == '=') padding++;
     if (pl > 1 && secret_b64[pl - 2] == '=') padding++;
+    if (len - padding <= 0) {   /* "   ": no key at all */
+        fprintf(stderr, "The secret in %s has no base64 data\n", conf_path);
+        explicit_bzero(secret_b64, b64_len);
+        free(secret_b64);
+        free(cfg_alg);
+        free(cfg_sock);
+        *rc = 2; return -1;
+    }
     size_t secret_decoded_len = len - padding;
     explicit_bzero(secret_b64, b64_len);
     free(secret_b64);
@@ -626,12 +637,20 @@ static bool ctl_read_full(int sock, void *buf, size_t n) {
     return true;
 }
 
+/* One word of a control line: not empty, and no white space or control character (a space would make two words of it, a newline another command). */
+static bool karictl_word_ok(const char *w) {
+    if (w[0] == '\0') return false;
+    for (const unsigned char *q = (const unsigned char *)w; *q; q++)
+        if (*q <= 0x20 || *q == 0x7f) return false;
+    return true;
+}
+
 /* one line (without the newline) of at most cap-1 bytes */
 static bool ctl_read_line(int sock, char *buf, size_t cap) {
     size_t n = 0;
     while (n + 1 < cap) {
         ssize_t r = ctl_recv(sock, buf + n, 1);
-        if (r <= 0) return false;
+        if (r <= 0) { buf[n] = '\0'; return false; }   /* (a caller prints the text: it must end) */
         if (buf[n] == '\n') break;
         n++;
     }
@@ -1194,9 +1213,15 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
             int srv_rc = 0;
             int sock = karictl_open_session(conf_path, cli_sock, &srv_rc);
             if (sock < 0) { rc = srv_rc; break; }
-            char cmd[1024], hdr[128];
-            snprintf(cmd, sizeof(cmd), "observatory %s%s%s\n", o->zone, o->view ? " " : "", o->view ? o->view : "");
-            send(sock, cmd, strlen(cmd), 0);
+            char cmd[1024], hdr[128] = "";
+            int cn = snprintf(cmd, sizeof(cmd), "observatory %s%s%s\n", o->zone, o->view ? " " : "", o->view ? o->view : "");
+            if (cn < 0 || (size_t)cn >= sizeof(cmd)) {   /* (cut, the line would lose its newline and the server would wait for it) */
+                fprintf(stderr, "karictl: stats: the zone and view names are too long\n");
+                close(sock);
+                rc = 2;
+                break;
+            }
+            send(sock, cmd, (size_t)cn, 0);
             unsigned long n = 0;
             if (!ctl_read_line(sock, hdr, sizeof(hdr)) || strncmp(hdr, "OK ", 3) != 0 || sscanf(hdr, "OK %lu", &n) != 1 || n > 1) {
                 fprintf(stderr, "karictl: stats: %s\n", hdr[0] ? hdr : "no reply");
@@ -1366,6 +1391,10 @@ int main(int argc, char **argv) {
                 if (npos == 0) so.zone = a;
                 else if (npos == 1) so.view = a;
                 else { fprintf(stderr, "karictl: stats: too many arguments\n"); karictl_usage(stderr, argv[0]); return 2; }
+                if (!karictl_word_ok(a)) {
+                    fprintf(stderr, "karictl: stats: the zone and view names must not be empty or contain white space or control characters (write a space in a name as \\032)\n");
+                    return 2;
+                }
                 npos++;
                 continue;
             }
@@ -1373,7 +1402,7 @@ int main(int argc, char **argv) {
                 if (i + 1 >= argc) { fprintf(stderr, "karictl: stats: %s needs a value\n", a); return 2; }
                 val = argv[++i];
             }
-            if (strpbrk(val, " \t\r\n") != NULL || val[0] == '\0') {
+            if (!karictl_word_ok(val)) {
                 fprintf(stderr, "karictl: stats: the %s value must not be empty or contain white space (write a space in a name as \\032)\n", name);
                 return 2;
             }
@@ -1414,9 +1443,7 @@ int main(int argc, char **argv) {
         size_t ml = 0;
         for (int ai = optind; ai < argc; ai++) {
             const char *w = (ai == optind && op) ? "storeop" : argv[ai];
-            bool word_ok = w[0] != '\0';
-            for (const unsigned char *q = (const unsigned char *)w; *q && word_ok; q++) word_ok = *q > 0x20 && *q != 0x7f;
-            if (!word_ok) {
+            if (!karictl_word_ok(w)) {
                 fprintf(stderr, "karictl: %s: an argument must not be empty or contain white space or control characters (write a space in a name as \\032)\n", argv[optind]);
                 return 2;
             }
@@ -1441,13 +1468,14 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[optind], "status") == 0) {
         size_t expected_len = 3 + sizeof(karidns_status_t);
+        _Static_assert(3 + sizeof(karidns_status_t) < sizeof(buf), "the status reply must fit buf (with the NUL the error path puts after it)");
         size_t total = 0;
         while (total < expected_len) {
             r = ctl_recv(sock, buf + total, sizeof(buf) - total);
             if (r <= 0) break;
             total += r;
         }
-        if (total >= expected_len && strncmp(buf, "OK ", 3) == 0) {
+        if (total == expected_len && strncmp(buf, "OK ", 3) == 0) {   /* (the reply is "OK " and the structure, no more: a longer one is another version) */
             karidns_status_t st;
             memcpy(&st, buf + 3, sizeof(st));
             st.version[sizeof(st.version) - 1] = '\0';

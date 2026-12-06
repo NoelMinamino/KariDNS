@@ -382,6 +382,43 @@ static bool kc_zone_digest(const kc_canon_rr_t *rrs, size_t n, uint8_t halg, uin
     return ok;
 }
 
+/* The Scheme and Hash Algorithm of a ZONEMD (RFC 8976 section 2.2: serial 4 octets, scheme 1, hash algorithm 1, digest), whether
+ * it was written as text fields or in the RFC 3597 "\#" form (the octets are in generic_data, the text fields are only its tokens). */
+static bool zonemd_scheme_halg(const dns_record_t *zm, uint8_t *scheme, uint8_t *halg) {
+    if (zm->generic_data) {
+        if (zm->generic_len < 6) return false;
+        *scheme = zm->generic_data[4];
+        *halg = zm->generic_data[5];
+        return true;
+    }
+    return zm->rdata_count >= 4 && validate_zonemd_scheme_halg(zm, scheme, halg, false, NULL);
+}
+
+/* The serial and the digest (as hex text) of a ZONEMD.  false when the digest does not fit hexcap. */
+static bool zonemd_serial_digest(const dns_record_t *zm, uint32_t *serial, char *hex, size_t hexcap) {
+    size_t hex_len = 0;
+    hex[0] = '\0';
+    if (zm->generic_data) {
+        const uint8_t *d = zm->generic_data;
+        *serial = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+        for (size_t k = 6; k < zm->generic_len; k++) {
+            if (hex_len + 2 >= hexcap) return false;
+            snprintf(hex + hex_len, hexcap - hex_len, "%02x", d[k]);
+            hex_len += 2;
+        }
+        return true;
+    }
+    *serial = (uint32_t)strtoul(zm->rdata[0], NULL, 10);
+    for (int k = 3; k < zm->rdata_count; k++) {
+        size_t flen = strlen(zm->rdata[k]);
+        if (hex_len + flen >= hexcap) return false;
+        memcpy(hex + hex_len, zm->rdata[k], flen);
+        hex_len += flen;
+        hex[hex_len] = '\0';
+    }
+    return true;
+}
+
 /* RFC 8976 §4: apex の ZONEMD を全て検証する。対応している scheme と hash algorithm の ZONEMD は全て一致しなければ
  * エラーとする (§4 の注記は「どれか 1 つが一致すれば十分」だが、karicheck は公開する側の検査なので、受け手が
  * 扱えるどの ZONEMD も正しいことを求める)。 */
@@ -397,11 +434,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
     if (zm_count == 0) return true; // ZONEMD がなければ検証しない
 
     uint32_t soa_serial = 0;
-    if (soa && soa->is_cached) {
-        soa_serial = soa->cache.soa.serial;
-    } else if (soa && soa->rdata_count >= 3 && soa->rdata[2]) {
-        soa_serial = (uint32_t)strtoul(soa->rdata[2], NULL, 10);
-    }
+    if (soa) (void)dns_record_soa_serial(soa, &soa_serial);
 
     kc_canon_rr_t *rrs = calloc(arena->count, sizeof(*rrs));
     if (!rrs) {
@@ -416,7 +449,9 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         /* RFC 8976 §3.3.1.1: apex の ZONEMD とそれを覆う RRSIG は含めない。apex 以外の ZONEMD は普通の RR として
          * 含める (Appendix A.2 の non-apex)。ゾーン外のデータは zone_arena_drop_out_of_zone() で除いてある。 */
         if (at_apex && r->type_code == 63) continue;
-        if (at_apex && r->type_code == 46 && r->rdata_count > 0 && get_type_code(r->rdata[0]) == 63) continue;
+        if (at_apex && r->type_code == 46 &&
+            (r->generic_data ? (r->generic_len >= 2 && (((unsigned)r->generic_data[0] << 8) | r->generic_data[1]) == 63)
+                             : (r->rdata_count > 0 && get_type_code(r->rdata[0]) == 63))) continue;
         if (!kc_canonical_rr(r, &rrs[n])) {
             kc_error(t, DC_ZONE_ZONEMD_CANONICAL, "Record '%s %s' cannot be converted to canonical wire form; the ZONEMD digest of zone '%s' "
                         "is not computed\n", r->name, r->type ? r->type : "", domain);
@@ -436,10 +471,12 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         if (zm->type_code != 63 || !domain_names_match_ci(zm->name, domain)) continue;
         uint8_t scheme, halg;
         /* フィールドの不足や範囲外は check_zone() の RR ごとの検査で警告済み */
-        if (zm->rdata_count < 4 || !validate_zonemd_scheme_halg(zm, &scheme, &halg, false, NULL)) continue;
+        if (!zonemd_scheme_halg(zm, &scheme, &halg)) continue;
 
         /* RFC 8976 §4 step 5a */
-        uint32_t zm_serial = (uint32_t)strtoul(zm->rdata[0], NULL, 10);
+        uint32_t zm_serial;
+        char hex[2048];
+        bool hex_overflow = !zonemd_serial_digest(zm, &zm_serial, hex, sizeof(hex));
         if (soa && zm_serial != soa_serial) {
             kc_error(t, DC_ZONE_ZONEMD_SERIAL_MISMATCH, "ZONEMD serial %u does not match SOA serial %u in zone '%s'\n", zm_serial, soa_serial, domain);
             all_valid = false;
@@ -456,8 +493,8 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         for (size_t j = 0; j < arena->count; j++) {
             const dns_record_t *o = &arena->records[j];
             uint8_t os, oh;
-            if (j == i || o->type_code != 63 || !domain_names_match_ci(o->name, domain) || o->rdata_count < 4 ||
-                !validate_zonemd_scheme_halg(o, &os, &oh, false, NULL) || os != scheme || oh != halg) continue;
+            if (j == i || o->type_code != 63 || !domain_names_match_ci(o->name, domain) ||
+                !zonemd_scheme_halg(o, &os, &oh) || os != scheme || oh != halg) continue;
             if (j < i) dup_before = true;
             else dup_after = true;
         }
@@ -469,19 +506,6 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
             continue;
         }
         /* step 5d: ダイジェストの長さはハッシュの出力長 (SHA-384 は 48、SHA-512 は 64 オクテット) */
-        char hex[2048] = "";
-        size_t hex_len = 0;
-        bool hex_overflow = false;
-        for (int k = 3; k < zm->rdata_count; k++) {
-            size_t flen = strlen(zm->rdata[k]);
-            if (hex_len + flen >= sizeof(hex)) {
-                hex_overflow = true;
-                break;
-            }
-            memcpy(hex + hex_len, zm->rdata[k], flen);
-            hex_len += flen;
-            hex[hex_len] = '\0';
-        }
         uint8_t expected[EVP_MAX_MD_SIZE];
         size_t exp_len = hex_overflow ? (size_t)-1 : hex_decode(hex, expected, sizeof(expected));
         size_t want = halg == 1 ? 48 : 64;
@@ -1477,27 +1501,6 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         int rcount = arena->records[i].rdata_count;
         char **rdata = arena->records[i].rdata;
 
-        if (tcode == 1) { // A
-            if (rcount != 1) {
-                kc_error(t, DC_ZONE_A_FIELDS, "A record must have exactly 1 parameter for name '%s' in zone '%s'\n", arena->records[i].name, domain);
-            } else {
-                struct in_addr tmp;
-                if (inet_pton(AF_INET, rdata[0], &tmp) != 1) {
-                    kc_error(t, DC_ZONE_A_ADDRESS, "Invalid IPv4 address '%s' for name '%s' in zone '%s'\n", rdata[0], arena->records[i].name, domain);
-                }
-            }
-        }
-        if (tcode == 28) { // AAAA
-            if (rcount != 1) {
-                kc_error(t, DC_ZONE_AAAA_FIELDS, "AAAA record must have exactly 1 parameter for name '%s' in zone '%s'\n", arena->records[i].name, domain);
-            } else {
-                struct in6_addr tmp;
-                if (inet_pton(AF_INET6, rdata[0], &tmp) != 1) {
-                    kc_error(t, DC_ZONE_AAAA_ADDRESS, "Invalid IPv6 address '%s' for name '%s' in zone '%s'\n", rdata[0], arena->records[i].name, domain);
-                }
-            }
-        }
-
         if (tcode == 6 && domain_names_match_ci(arena->records[i].name, domain)) {
             has_soa = true;
             /* [T3] SOA重複検出: apexに2度以上の SOAは破損ゾーンファイル */
@@ -1506,273 +1509,6 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         }
         if (tcode == 2 && domain_names_match_ci(arena->records[i].name, domain)) {
             has_apex_ns = true;
-        }
-        if (tcode == 62) { // CSYNC
-            for (int j = 2; j < rcount; j++) {
-                if (get_type_code(rdata[j]) == 0) {
-                    kc_warning(t, DC_ZONE_CSYNC_TYPE_UNKNOWN, "CSYNC record contains unknown type '%s' in zone '%s' (%s)\n", rdata[j], domain, in->src);
-                }
-            }
-        }
-        if (tcode == 64 || tcode == 65) { // SVCB / HTTPS
-            if (rcount > 1) {
-                const char *target = rdata[1];
-                size_t len = strlen(target);
-                if (len > 0 && target[len - 1] != '.' && strcmp(target, ".") != 0) {
-                    kc_warning(t, DC_ZONE_SVCB_TARGET_DOT, "%s record TargetName '%s' does not end with a dot in zone '%s' (%s)\n",
-                            tcode == 64 ? "SVCB" : "HTTPS",
-                            target, domain, in->src);
-                }
-            }
-        }
-        
-        // --- Add specific field validations ---
-        if (tcode == 63) { // ZONEMD
-            if (!domain_names_match_ci(arena->records[i].name, domain)) {
-                kc_warning(t, DC_ZONE_ZONEMD_NOT_APEX, "ZONEMD record '%s' is not at the zone apex '%s' (RFC 8976 section 2.1)\n",
-                        arena->records[i].name, domain);
-            }
-            if (rcount < 4) {
-                kc_warning(t, DC_ZONE_ZONEMD_FIELDS, "ZONEMD record for '%s' has fewer than 4 fields "
-                                "(serial, scheme, hash-algorithm, digest)\n", arena->records[i].name);
-            } else {
-                validate_zonemd_scheme_halg(&arena->records[i], NULL, NULL, true, t);
-            }
-        }
-        if (tcode == 48 || tcode == 60) { // DNSKEY / CDNSKEY
-            if (rcount >= 3) {
-                int flags = (int)strtol(rdata[0], NULL, 10);
-                int protocol = (int)strtol(rdata[1], NULL, 10);
-                int alg = (int)strtol(rdata[2], NULL, 10);
-                check_dnssec_algorithm(t, alg, arena->records[i].name, tcode == 48 ? "DNSKEY" : "CDNSKEY", flags, protocol);
-                /* RFC 4034 section 2.1.2: the Protocol Field MUST have value 3 (a validator treats the key as invalid otherwise) */
-                if (protocol != 3)
-                    kc_warning(t, DC_ZONE_DNSKEY_PROTOCOL, "%s '%s': protocol field is %d; it must be 3 (RFC 4034 section 2.1.2)\n",
-                               tcode == 48 ? "DNSKEY" : "CDNSKEY", arena->records[i].name, protocol);
-                /* RFC 8078 section 4: the CDNSKEY delete signal is "0 3 0 AA==" (the key field is one zero octet; the RFC text also writes 0) */
-                if (tcode == 60 && flags == 0 && protocol == 3 && alg == 0 &&
-                    (rcount != 4 || (strcmp(rdata[3], "AA==") != 0 && strcmp(rdata[3], "0") != 0)))
-                    kc_warning(t, DC_ZONE_CDS_DELETE_CONTENT, "CDNSKEY '%s': the delete signal (algorithm 0) must be \"0 3 0 AA==\" (RFC 8078 section 4)\n",
-                               arena->records[i].name);
-                if (rcount >= 4)
-                    check_dnssec_blob_length(t, alg, arena->records[i].name, tcode == 48 ? "DNSKEY" : "CDNSKEY",
-                                             false, &rdata[3], rcount - 3);
-            }
-        }
-        if (tcode == 43 || tcode == 59) { // DS / CDS
-            if (rcount >= 4) {
-                int key_tag = (int)strtol(rdata[0], NULL, 10);
-                int algorithm = (int)strtol(rdata[1], NULL, 10);
-                int digest_type = (int)strtol(rdata[2], NULL, 10);
-                check_ds_digest_type(t, digest_type, algorithm, key_tag,
-                                     arena->records[i].name, tcode == 43 ? "DS" : "CDS", &rdata[3], rcount - 3);
-            }
-        }
-        if (tcode == 46) { // RRSIG
-            if (rcount >= 2) {
-                check_dnssec_algorithm(t, (int)strtol(rdata[1], NULL, 10), arena->records[i].name, "RRSIG", -1, -1);
-                if (rcount >= 9)
-                    check_dnssec_blob_length(t, (int)strtol(rdata[1], NULL, 10), arena->records[i].name, "RRSIG",
-                                             true, &rdata[8], rcount - 8);
-            }
-        }
-        if (tcode == 55) { // HIP
-            if (rcount < 3) {
-                kc_warning(t, DC_ZONE_HIP_FIELDS, "HIP record requires at least 3 fields: HIT algorithm, HIT (hex), and public key (base64) for name '%s'\n", arena->records[i].name);
-            } else {
-                /* The public key is the one base64 token rdata[2] (RFC 8005 s5; the serializer reads it so; the tokens after it are the
-                 * Rendezvous Servers).  Reject lengths that are not a non-zero multiple of 4: such input makes EVP_DecodeBlock's
-                 * returned length smaller than the base64 padding count, which underflows the RR's public-key length field at
-                 * response time. */
-                size_t pk_b64_len = strlen(rdata[2]);
-                if (pk_b64_len == 0 || (pk_b64_len % 4) != 0) {
-                    kc_error(t, DC_ZONE_HIP_KEY_BASE64, "HIP record public key for name '%s' is not valid base64 (length %zu is not a non-zero multiple of 4) in zone '%s'\n",
-                            arena->records[i].name, pk_b64_len, domain);
-                }
-            }
-        }
-        if (tcode == 11) { // WKS
-            /* K-03: プロトコルはサーバーのシリアライザと同じ規則で読む (番号 0-255、または TCP/UDP) */
-            uint8_t proto = 0;
-            bool proto_ok = true; /* review dns_zone_lint.c [B16]: with a bad protocol every port would be warned about again */
-            if (rcount >= 2 && !dns_wks_protocol_from_text(rdata[1], &proto)) {
-                kc_warning(t, DC_ZONE_WKS_PROTOCOL, "WKS record protocol '%s' is neither a number (0-255) nor TCP/UDP for name '%s'\n",
-                           rdata[1], arena->records[i].name);
-                proto_ok = false;
-            }
-            /* X-38: ポート名はサーバーと同じ固定表で引く。読めないポートがあるとレコードは書けない (下の試し書き) */
-            for (int j = 2; proto_ok && j < rcount; j++) {
-                uint16_t port;
-                if (!dns_wks_port_from_text(rdata[j], proto, &port)) {
-                    kc_warning(t, DC_ZONE_WKS_PORT, "WKS record port '%s' for name '%s' is neither a number (0-65535) nor a known "
-                                       "service name for protocol %u\n", rdata[j], arena->records[i].name, proto);
-                }
-            }
-        }
-        if (tcode == 27 && rcount != 3) { // GPOS
-            kc_warning(t, DC_ZONE_GPOS_FIELDS, "GPOS record requires exactly 3 fields (Longitude, Latitude, Altitude) for name '%s'\n", arena->records[i].name);
-        }
-        if (tcode == 19 && rcount < 1) { // X25
-            kc_warning(t, DC_ZONE_X25_FIELDS, "X25 record requires at least 1 field for name '%s'\n", arena->records[i].name);
-        }
-        if (tcode == 33) { // SRV
-            if (rcount < 4) {
-                kc_error(t, DC_ZONE_SRV_FIELDS, "SRV record requires 4 fields (priority, weight, port, target) for name '%s' in zone '%s'\n",
-                        arena->records[i].name, domain);
-            } else {
-                char *endp;
-                unsigned long prio = strtoul(rdata[0], &endp, 10);
-                if (*endp != '\0' || prio > 65535) {
-                    kc_error(t, DC_ZONE_SRV_PRIORITY_RANGE, "SRV priority '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
-                            rdata[0], arena->records[i].name, domain);
-                }
-                unsigned long weight = strtoul(rdata[1], &endp, 10);
-                if (*endp != '\0' || weight > 65535) {
-                    kc_error(t, DC_ZONE_SRV_WEIGHT_RANGE, "SRV weight '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
-                            rdata[1], arena->records[i].name, domain);
-                }
-                unsigned long port = strtoul(rdata[2], &endp, 10);
-                if (*endp != '\0' || port > 65535) {
-                    kc_error(t, DC_ZONE_SRV_PORT_RANGE, "SRV port '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
-                            rdata[2], arena->records[i].name, domain);
-                }
-            }
-        }
-        if (tcode == 35) { // NAPTR
-            if (rcount < 6) {
-                kc_error(t, DC_ZONE_NAPTR_FIELDS, "NAPTR record requires 6 fields (order, preference, flags, service, regexp, replacement) for name '%s' in zone '%s'\n",
-                        arena->records[i].name, domain);
-            } else {
-                char *endp;
-                unsigned long ord = strtoul(rdata[0], &endp, 10);
-                if (*endp != '\0' || ord > 65535) {
-                    kc_error(t, DC_ZONE_NAPTR_ORDER_RANGE, "NAPTR order '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
-                            rdata[0], arena->records[i].name, domain);
-                }
-                unsigned long pref = strtoul(rdata[1], &endp, 10);
-                if (*endp != '\0' || pref > 65535) {
-                    kc_error(t, DC_ZONE_NAPTR_PREFERENCE_RANGE, "NAPTR preference '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
-                            rdata[1], arena->records[i].name, domain);
-                }
-                /* [T5] RFC 3403 §4.1: flags は [A-Za-z0-9] のみ許容 */
-                const char *naptr_flags = rdata[2];
-                size_t naptr_flags_len = strlen(naptr_flags);
-                bool naptr_flags_ok = true;
-                for (size_t fi = 0; fi < naptr_flags_len; fi++) {
-                    char c = naptr_flags[fi];
-                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
-                        naptr_flags_ok = false;
-                        break;
-                    }
-                }
-                if (!naptr_flags_ok) {
-                    kc_error(t, DC_ZONE_NAPTR_FLAGS, "NAPTR flags '%s' for name '%s' in zone '%s' must contain only "
-                            "[A-Za-z0-9] characters (RFC 3403 §4.1)\n",
-                            naptr_flags, arena->records[i].name, domain);
-                }
-                /* [T5] RFC 3403 §4.1: regexp と replacement は同時に非空であってはならない */
-                bool naptr_has_regexp = (strlen(rdata[4]) > 0);
-                bool naptr_has_replacement = (strlen(rdata[5]) > 0 && strcmp(rdata[5], ".") != 0);
-                if (naptr_has_regexp && naptr_has_replacement) {
-                    kc_error(t, DC_ZONE_NAPTR_REGEXP_REPLACEMENT, "NAPTR record for '%s' in zone '%s' sets both a regexp and a "
-                            "non-root replacement field; RFC 3403 section 4.1 requires exactly one of them to be empty\n",
-                            arena->records[i].name, domain);
-                }
-            }
-        }
-        if (tcode == 257) { // CAA (RFC 8659)
-            /* [T4] RFC 8659 CAAレコード検証 */
-            if (rcount < 3) {
-                kc_error(t, DC_ZONE_CAA_FIELDS, "CAA record requires 3 fields (flags, tag, value) for name '%s' in zone '%s'\n",
-                        arena->records[i].name, domain);
-            } else {
-                char *endp;
-                unsigned long caa_flags = strtoul(rdata[0], &endp, 10);
-                if (*endp != '\0' || caa_flags > 255) {
-                    kc_error(t, DC_ZONE_CAA_FLAGS_RANGE, "CAA flags '%s' out of range (0-255) for name '%s' in zone '%s'\n",
-                            rdata[0], arena->records[i].name, domain);
-                } else if ((caa_flags & ~0x80UL) != 0) {
-                    /* RFC 8659 §4: bit0(critical=0x80)以外の未定義ビット */
-                    kc_warning(t, DC_ZONE_CAA_FLAGS_UNDEFINED, "CAA record for '%s' sets undefined flag bits (0x%02lx); "
-                            "only the critical bit (0x80) is defined by RFC 8659\n",
-                            arena->records[i].name, caa_flags);
-                }
-                const char *caa_tag = rdata[1];
-                size_t caa_tag_len = strlen(caa_tag);
-                bool caa_tag_ok = (caa_tag_len >= 1 && caa_tag_len <= 15);
-                for (size_t ti = 0; caa_tag_ok && ti < caa_tag_len; ti++) {
-                    char c = caa_tag[ti];
-                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
-                        caa_tag_ok = false;
-                }
-                if (!caa_tag_ok) {
-                    kc_error(t, DC_ZONE_CAA_TAG_SYNTAX, "CAA tag '%s' for name '%s' does not match RFC 8659 syntax "
-                            "(1-15 chars, [a-zA-Z0-9] only)\n",
-                            caa_tag, arena->records[i].name);
-                } else {
-                    bool known_tag = (strcasecmp(caa_tag, "issue") == 0 ||
-                                      strcasecmp(caa_tag, "issuewild") == 0 ||
-                                      strcasecmp(caa_tag, "iodef") == 0 ||
-                                      strcasecmp(caa_tag, "contactemail") == 0 ||
-                                      strcasecmp(caa_tag, "contactphone") == 0 ||
-                                      strcasecmp(caa_tag, "issuemail") == 0 ||      /* RFC 9495 */
-                                      strcasecmp(caa_tag, "issuevmc") == 0);        /* IANA "Certification Authority Restriction Properties" */
-                    if (!known_tag) {
-                        bool is_critical = ((strtoul(rdata[0], NULL, 10) & 0x80) != 0);
-                        if (is_critical) {
-                            kc_error(t, DC_ZONE_CAA_TAG_CRITICAL, "CAA record for '%s' has unknown tag '%s' with the critical flag set; "
-                                    "RFC 8659 requires issuers to refuse issuance\n",
-                                    arena->records[i].name, caa_tag);
-                        } else {
-                            kc_warning(t, DC_ZONE_CAA_TAG_UNKNOWN, "CAA record for '%s' has unrecognized tag '%s' "
-                                    "(not one of issue/issuewild/issuemail/issuevmc/iodef/contactemail/contactphone)\n",
-                                    arena->records[i].name, caa_tag);
-                        }
-                    }
-                }
-            }
-        }
-        if (tcode == 44) { // SSHFP
-            if (rcount < 3) {
-                kc_error(t, DC_ZONE_SSHFP_FIELDS, "SSHFP record requires 3 fields (algorithm, fp_type, fingerprint) for name '%s' in zone '%s'\n",
-                        arena->records[i].name, domain);
-            } else {
-                char *endp;
-                unsigned long alg = strtoul(rdata[0], &endp, 10);
-                if (*endp != '\0' || alg > 255) {
-                    kc_error(t, DC_ZONE_SSHFP_ALGORITHM_RANGE, "SSHFP algorithm '%s' out of range (0-255) for name '%s' in zone '%s'\n",
-                            rdata[0], arena->records[i].name, domain);
-                } else if (alg == 0 || alg == 5 || alg > 6) {   /* 6 = Ed448, RFC 8709 */
-                    kc_warning(t, DC_ZONE_SSHFP_ALGORITHM_UNASSIGNED, "SSHFP record for '%s' uses algorithm '%lu' which is outside standard RFC assignments (1=RSA, 2=DSA, 3=ECDSA, 4=Ed25519, 6=Ed448)\n",
-                            arena->records[i].name, alg);
-                }
-                unsigned long fpt = strtoul(rdata[1], &endp, 10);
-                if (*endp != '\0' || fpt > 255) {
-                    kc_error(t, DC_ZONE_SSHFP_FPTYPE_RANGE, "SSHFP fp_type '%s' out of range (0-255) for name '%s' in zone '%s'\n",
-                            rdata[1], arena->records[i].name, domain);
-                } else if (fpt == 0 || fpt > 2) {
-                    kc_warning(t, DC_ZONE_SSHFP_FPTYPE_UNASSIGNED, "SSHFP record for '%s' uses fp_type '%lu' which is outside standard RFC assignments (1=SHA-1, 2=SHA-256)\n",
-                            arena->records[i].name, fpt);
-                }
-                long fplen = hex_fields_octets(&rdata[2], rcount - 2);
-                if (fplen <= 0) {
-                    kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_HEX, "SSHFP invalid fingerprint hex string '%s' for name '%s' in zone '%s'\n",
-                            rdata[2], arena->records[i].name, domain);
-                } else if (*endp == '\0' && (fpt == 1 || fpt == 2)) {
-                    /* RFC 4255 3.1.2 (SHA-1: 20 octets), RFC 6594 5 (SHA-256: 32); BIND refuses the other lengths */
-                    if (fplen != (fpt == 1 ? 20 : 32))
-                        kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_LENGTH, "SSHFP fingerprint for '%s' is %ld octets, a %s fingerprint is %d (RFC 4255 3.1.2, RFC 6594 5)\n",
-                                arena->records[i].name, fplen, fpt == 1 ? "SHA-1" : "SHA-256", fpt == 1 ? 20 : 32);
-                }
-            }
-        }
-
-        // --- RFC 1912 Operational Checks ---
-        /* in-bailiwick の NS ターゲットのアドレスは lint_glue_consistency() が ERROR として検査する */
-        if (tcode == 6 && rcount >= 2) { // SOA
-            if (is_cname(arena, rdata[0])) {
-                kc_warning(t, DC_ZONE_SOA_MNAME_CNAME, "SOA MNAME for '%s' points to a CNAME '%s' (RFC 1912)\n", arena->records[i].name, rdata[0]);
-            }
         }
         if (tcode == 5) { // CNAME
             if (arena->hash_table && arena->hash_size > 0) {
@@ -1790,23 +1526,317 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 }
             }
         }
-        
-        if (tcode == 20 && (rcount < 1 || rcount > 2)) { // ISDN
-            kc_warning(t, DC_ZONE_ISDN_FIELDS, "ISDN record requires 1 or 2 fields for name '%s'\n", arena->records[i].name);
-        }
-        if (tcode == 108 || tcode == 109) { // EUI48 / EUI64
-            if (rcount >= 1) {
-                int dashes = 0;
-                for (const char *p = rdata[0]; *p; p++) {
-                    if (*p == '-') dashes++;
-                }
-                if (tcode == 108 && dashes != 5) {
-                    kc_warning(t, DC_ZONE_EUI48, "EUI48 requires 6 octets (5 dashes) for name '%s'\n", arena->records[i].name);
-                } else if (tcode == 109 && dashes != 7) {
-                    kc_warning(t, DC_ZONE_EUI64, "EUI64 requires 8 octets (7 dashes) for name '%s'\n", arena->records[i].name);
+
+        /* The checks of the text fields.  A record in the RFC 3597 generic form ("\# <length> <hex>", a tinydns ':' line) has its RDATA
+         * octets in generic_data and its text fields are only the tokens of that form, so none of them applies; the octets were checked
+         * where they came in (dns_zone_parser.c, dns_tinydns_parser.c) and the dry-run serialization below covers the record. */
+        if (!arena->records[i].generic_data) {
+            if (tcode == 1) { // A
+                if (rcount != 1) {
+                    kc_error(t, DC_ZONE_A_FIELDS, "A record must have exactly 1 parameter for name '%s' in zone '%s'\n", arena->records[i].name, domain);
+                } else {
+                    struct in_addr tmp;
+                    if (inet_pton(AF_INET, rdata[0], &tmp) != 1) {
+                        kc_error(t, DC_ZONE_A_ADDRESS, "Invalid IPv4 address '%s' for name '%s' in zone '%s'\n", rdata[0], arena->records[i].name, domain);
+                    }
                 }
             }
-        }
+            if (tcode == 28) { // AAAA
+                if (rcount != 1) {
+                    kc_error(t, DC_ZONE_AAAA_FIELDS, "AAAA record must have exactly 1 parameter for name '%s' in zone '%s'\n", arena->records[i].name, domain);
+                } else {
+                    struct in6_addr tmp;
+                    if (inet_pton(AF_INET6, rdata[0], &tmp) != 1) {
+                        kc_error(t, DC_ZONE_AAAA_ADDRESS, "Invalid IPv6 address '%s' for name '%s' in zone '%s'\n", rdata[0], arena->records[i].name, domain);
+                    }
+                }
+            }
+
+            if (tcode == 62) { // CSYNC
+                for (int j = 2; j < rcount; j++) {
+                    if (get_type_code(rdata[j]) == 0) {
+                        kc_warning(t, DC_ZONE_CSYNC_TYPE_UNKNOWN, "CSYNC record contains unknown type '%s' in zone '%s' (%s)\n", rdata[j], domain, in->src);
+                    }
+                }
+            }
+            if (tcode == 64 || tcode == 65) { // SVCB / HTTPS
+                if (rcount > 1) {
+                    const char *target = rdata[1];
+                    size_t len = strlen(target);
+                    if (len > 0 && target[len - 1] != '.' && strcmp(target, ".") != 0) {
+                        kc_warning(t, DC_ZONE_SVCB_TARGET_DOT, "%s record TargetName '%s' does not end with a dot in zone '%s' (%s)\n",
+                                tcode == 64 ? "SVCB" : "HTTPS",
+                                target, domain, in->src);
+                    }
+                }
+            }
+            
+            // --- Add specific field validations ---
+            if (tcode == 63) { // ZONEMD
+                if (!domain_names_match_ci(arena->records[i].name, domain)) {
+                    kc_warning(t, DC_ZONE_ZONEMD_NOT_APEX, "ZONEMD record '%s' is not at the zone apex '%s' (RFC 8976 section 2.1)\n",
+                            arena->records[i].name, domain);
+                }
+                if (rcount < 4) {
+                    kc_warning(t, DC_ZONE_ZONEMD_FIELDS, "ZONEMD record for '%s' has fewer than 4 fields "
+                                    "(serial, scheme, hash-algorithm, digest)\n", arena->records[i].name);
+                } else {
+                    validate_zonemd_scheme_halg(&arena->records[i], NULL, NULL, true, t);
+                }
+            }
+            if (tcode == 48 || tcode == 60) { // DNSKEY / CDNSKEY
+                if (rcount >= 3) {
+                    int flags = (int)strtol(rdata[0], NULL, 10);
+                    int protocol = (int)strtol(rdata[1], NULL, 10);
+                    int alg = (int)strtol(rdata[2], NULL, 10);
+                    check_dnssec_algorithm(t, alg, arena->records[i].name, tcode == 48 ? "DNSKEY" : "CDNSKEY", flags, protocol);
+                    /* RFC 4034 section 2.1.2: the Protocol Field MUST have value 3 (a validator treats the key as invalid otherwise) */
+                    if (protocol != 3)
+                        kc_warning(t, DC_ZONE_DNSKEY_PROTOCOL, "%s '%s': protocol field is %d; it must be 3 (RFC 4034 section 2.1.2)\n",
+                                   tcode == 48 ? "DNSKEY" : "CDNSKEY", arena->records[i].name, protocol);
+                    /* RFC 8078 section 4: the CDNSKEY delete signal is "0 3 0 AA==" (the key field is one zero octet; the RFC text also writes 0) */
+                    if (tcode == 60 && flags == 0 && protocol == 3 && alg == 0 &&
+                        (rcount != 4 || (strcmp(rdata[3], "AA==") != 0 && strcmp(rdata[3], "0") != 0)))
+                        kc_warning(t, DC_ZONE_CDS_DELETE_CONTENT, "CDNSKEY '%s': the delete signal (algorithm 0) must be \"0 3 0 AA==\" (RFC 8078 section 4)\n",
+                                   arena->records[i].name);
+                    if (rcount >= 4)
+                        check_dnssec_blob_length(t, alg, arena->records[i].name, tcode == 48 ? "DNSKEY" : "CDNSKEY",
+                                                 false, &rdata[3], rcount - 3);
+                }
+            }
+            if (tcode == 43 || tcode == 59) { // DS / CDS
+                if (rcount >= 4) {
+                    int key_tag = (int)strtol(rdata[0], NULL, 10);
+                    int algorithm = (int)strtol(rdata[1], NULL, 10);
+                    int digest_type = (int)strtol(rdata[2], NULL, 10);
+                    check_ds_digest_type(t, digest_type, algorithm, key_tag,
+                                         arena->records[i].name, tcode == 43 ? "DS" : "CDS", &rdata[3], rcount - 3);
+                }
+            }
+            if (tcode == 46) { // RRSIG
+                if (rcount >= 2) {
+                    check_dnssec_algorithm(t, (int)strtol(rdata[1], NULL, 10), arena->records[i].name, "RRSIG", -1, -1);
+                    if (rcount >= 9)
+                        check_dnssec_blob_length(t, (int)strtol(rdata[1], NULL, 10), arena->records[i].name, "RRSIG",
+                                                 true, &rdata[8], rcount - 8);
+                }
+            }
+            if (tcode == 55) { // HIP
+                if (rcount < 3) {
+                    kc_warning(t, DC_ZONE_HIP_FIELDS, "HIP record requires at least 3 fields: HIT algorithm, HIT (hex), and public key (base64) for name '%s'\n", arena->records[i].name);
+                } else {
+                    /* The public key is the one base64 token rdata[2] (RFC 8005 s5; the serializer reads it so; the tokens after it are the
+                     * Rendezvous Servers).  Reject lengths that are not a non-zero multiple of 4: such input makes EVP_DecodeBlock's
+                     * returned length smaller than the base64 padding count, which underflows the RR's public-key length field at
+                     * response time. */
+                    size_t pk_b64_len = strlen(rdata[2]);
+                    if (pk_b64_len == 0 || (pk_b64_len % 4) != 0) {
+                        kc_error(t, DC_ZONE_HIP_KEY_BASE64, "HIP record public key for name '%s' is not valid base64 (length %zu is not a non-zero multiple of 4) in zone '%s'\n",
+                                arena->records[i].name, pk_b64_len, domain);
+                    }
+                }
+            }
+            if (tcode == 11) { // WKS
+                /* K-03: プロトコルはサーバーのシリアライザと同じ規則で読む (番号 0-255、または TCP/UDP) */
+                uint8_t proto = 0;
+                bool proto_ok = true; /* review dns_zone_lint.c [B16]: with a bad protocol every port would be warned about again */
+                if (rcount >= 2 && !dns_wks_protocol_from_text(rdata[1], &proto)) {
+                    kc_warning(t, DC_ZONE_WKS_PROTOCOL, "WKS record protocol '%s' is neither a number (0-255) nor TCP/UDP for name '%s'\n",
+                               rdata[1], arena->records[i].name);
+                    proto_ok = false;
+                }
+                /* X-38: ポート名はサーバーと同じ固定表で引く。読めないポートがあるとレコードは書けない (下の試し書き) */
+                for (int j = 2; proto_ok && j < rcount; j++) {
+                    uint16_t port;
+                    if (!dns_wks_port_from_text(rdata[j], proto, &port)) {
+                        kc_warning(t, DC_ZONE_WKS_PORT, "WKS record port '%s' for name '%s' is neither a number (0-65535) nor a known "
+                                           "service name for protocol %u\n", rdata[j], arena->records[i].name, proto);
+                    }
+                }
+            }
+            if (tcode == 27 && rcount != 3) { // GPOS
+                kc_warning(t, DC_ZONE_GPOS_FIELDS, "GPOS record requires exactly 3 fields (Longitude, Latitude, Altitude) for name '%s'\n", arena->records[i].name);
+            }
+            if (tcode == 19 && rcount < 1) { // X25
+                kc_warning(t, DC_ZONE_X25_FIELDS, "X25 record requires at least 1 field for name '%s'\n", arena->records[i].name);
+            }
+            if (tcode == 33) { // SRV
+                if (rcount < 4) {
+                    kc_error(t, DC_ZONE_SRV_FIELDS, "SRV record requires 4 fields (priority, weight, port, target) for name '%s' in zone '%s'\n",
+                            arena->records[i].name, domain);
+                } else {
+                    char *endp;
+                    unsigned long prio = strtoul(rdata[0], &endp, 10);
+                    if (*endp != '\0' || prio > 65535) {
+                        kc_error(t, DC_ZONE_SRV_PRIORITY_RANGE, "SRV priority '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
+                                rdata[0], arena->records[i].name, domain);
+                    }
+                    unsigned long weight = strtoul(rdata[1], &endp, 10);
+                    if (*endp != '\0' || weight > 65535) {
+                        kc_error(t, DC_ZONE_SRV_WEIGHT_RANGE, "SRV weight '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
+                                rdata[1], arena->records[i].name, domain);
+                    }
+                    unsigned long port = strtoul(rdata[2], &endp, 10);
+                    if (*endp != '\0' || port > 65535) {
+                        kc_error(t, DC_ZONE_SRV_PORT_RANGE, "SRV port '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
+                                rdata[2], arena->records[i].name, domain);
+                    }
+                }
+            }
+            if (tcode == 35) { // NAPTR
+                if (rcount < 6) {
+                    kc_error(t, DC_ZONE_NAPTR_FIELDS, "NAPTR record requires 6 fields (order, preference, flags, service, regexp, replacement) for name '%s' in zone '%s'\n",
+                            arena->records[i].name, domain);
+                } else {
+                    char *endp;
+                    unsigned long ord = strtoul(rdata[0], &endp, 10);
+                    if (*endp != '\0' || ord > 65535) {
+                        kc_error(t, DC_ZONE_NAPTR_ORDER_RANGE, "NAPTR order '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
+                                rdata[0], arena->records[i].name, domain);
+                    }
+                    unsigned long pref = strtoul(rdata[1], &endp, 10);
+                    if (*endp != '\0' || pref > 65535) {
+                        kc_error(t, DC_ZONE_NAPTR_PREFERENCE_RANGE, "NAPTR preference '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
+                                rdata[1], arena->records[i].name, domain);
+                    }
+                    /* [T5] RFC 3403 §4.1: flags は [A-Za-z0-9] のみ許容 */
+                    const char *naptr_flags = rdata[2];
+                    size_t naptr_flags_len = strlen(naptr_flags);
+                    bool naptr_flags_ok = true;
+                    for (size_t fi = 0; fi < naptr_flags_len; fi++) {
+                        char c = naptr_flags[fi];
+                        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+                            naptr_flags_ok = false;
+                            break;
+                        }
+                    }
+                    if (!naptr_flags_ok) {
+                        kc_error(t, DC_ZONE_NAPTR_FLAGS, "NAPTR flags '%s' for name '%s' in zone '%s' must contain only "
+                                "[A-Za-z0-9] characters (RFC 3403 §4.1)\n",
+                                naptr_flags, arena->records[i].name, domain);
+                    }
+                    /* [T5] RFC 3403 §4.1: regexp と replacement は同時に非空であってはならない */
+                    bool naptr_has_regexp = (strlen(rdata[4]) > 0);
+                    bool naptr_has_replacement = (strlen(rdata[5]) > 0 && strcmp(rdata[5], ".") != 0);
+                    if (naptr_has_regexp && naptr_has_replacement) {
+                        kc_error(t, DC_ZONE_NAPTR_REGEXP_REPLACEMENT, "NAPTR record for '%s' in zone '%s' sets both a regexp and a "
+                                "non-root replacement field; RFC 3403 section 4.1 requires exactly one of them to be empty\n",
+                                arena->records[i].name, domain);
+                    }
+                }
+            }
+            if (tcode == 257) { // CAA (RFC 8659)
+                /* [T4] RFC 8659 CAAレコード検証 */
+                if (rcount < 3) {
+                    kc_error(t, DC_ZONE_CAA_FIELDS, "CAA record requires 3 fields (flags, tag, value) for name '%s' in zone '%s'\n",
+                            arena->records[i].name, domain);
+                } else {
+                    char *endp;
+                    unsigned long caa_flags = strtoul(rdata[0], &endp, 10);
+                    if (*endp != '\0' || caa_flags > 255) {
+                        kc_error(t, DC_ZONE_CAA_FLAGS_RANGE, "CAA flags '%s' out of range (0-255) for name '%s' in zone '%s'\n",
+                                rdata[0], arena->records[i].name, domain);
+                    } else if ((caa_flags & ~0x80UL) != 0) {
+                        /* RFC 8659 §4: bit0(critical=0x80)以外の未定義ビット */
+                        kc_warning(t, DC_ZONE_CAA_FLAGS_UNDEFINED, "CAA record for '%s' sets undefined flag bits (0x%02lx); "
+                                "only the critical bit (0x80) is defined by RFC 8659\n",
+                                arena->records[i].name, caa_flags);
+                    }
+                    const char *caa_tag = rdata[1];
+                    size_t caa_tag_len = strlen(caa_tag);
+                    bool caa_tag_ok = (caa_tag_len >= 1 && caa_tag_len <= 15);
+                    for (size_t ti = 0; caa_tag_ok && ti < caa_tag_len; ti++) {
+                        char c = caa_tag[ti];
+                        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+                            caa_tag_ok = false;
+                    }
+                    if (!caa_tag_ok) {
+                        kc_error(t, DC_ZONE_CAA_TAG_SYNTAX, "CAA tag '%s' for name '%s' does not match RFC 8659 syntax "
+                                "(1-15 chars, [a-zA-Z0-9] only)\n",
+                                caa_tag, arena->records[i].name);
+                    } else {
+                        bool known_tag = (strcasecmp(caa_tag, "issue") == 0 ||
+                                          strcasecmp(caa_tag, "issuewild") == 0 ||
+                                          strcasecmp(caa_tag, "iodef") == 0 ||
+                                          strcasecmp(caa_tag, "contactemail") == 0 ||
+                                          strcasecmp(caa_tag, "contactphone") == 0 ||
+                                          strcasecmp(caa_tag, "issuemail") == 0 ||      /* RFC 9495 */
+                                          strcasecmp(caa_tag, "issuevmc") == 0);        /* IANA "Certification Authority Restriction Properties" */
+                        if (!known_tag) {
+                            bool is_critical = ((strtoul(rdata[0], NULL, 10) & 0x80) != 0);
+                            if (is_critical) {
+                                kc_error(t, DC_ZONE_CAA_TAG_CRITICAL, "CAA record for '%s' has unknown tag '%s' with the critical flag set; "
+                                        "RFC 8659 requires issuers to refuse issuance\n",
+                                        arena->records[i].name, caa_tag);
+                            } else {
+                                kc_warning(t, DC_ZONE_CAA_TAG_UNKNOWN, "CAA record for '%s' has unrecognized tag '%s' "
+                                        "(not one of issue/issuewild/issuemail/issuevmc/iodef/contactemail/contactphone)\n",
+                                        arena->records[i].name, caa_tag);
+                            }
+                        }
+                    }
+                }
+            }
+            if (tcode == 44) { // SSHFP
+                if (rcount < 3) {
+                    kc_error(t, DC_ZONE_SSHFP_FIELDS, "SSHFP record requires 3 fields (algorithm, fp_type, fingerprint) for name '%s' in zone '%s'\n",
+                            arena->records[i].name, domain);
+                } else {
+                    char *endp;
+                    unsigned long alg = strtoul(rdata[0], &endp, 10);
+                    if (*endp != '\0' || alg > 255) {
+                        kc_error(t, DC_ZONE_SSHFP_ALGORITHM_RANGE, "SSHFP algorithm '%s' out of range (0-255) for name '%s' in zone '%s'\n",
+                                rdata[0], arena->records[i].name, domain);
+                    } else if (alg == 0 || alg == 5 || alg > 6) {   /* 6 = Ed448, RFC 8709 */
+                        kc_warning(t, DC_ZONE_SSHFP_ALGORITHM_UNASSIGNED, "SSHFP record for '%s' uses algorithm '%lu' which is outside standard RFC assignments (1=RSA, 2=DSA, 3=ECDSA, 4=Ed25519, 6=Ed448)\n",
+                                arena->records[i].name, alg);
+                    }
+                    unsigned long fpt = strtoul(rdata[1], &endp, 10);
+                    if (*endp != '\0' || fpt > 255) {
+                        kc_error(t, DC_ZONE_SSHFP_FPTYPE_RANGE, "SSHFP fp_type '%s' out of range (0-255) for name '%s' in zone '%s'\n",
+                                rdata[1], arena->records[i].name, domain);
+                    } else if (fpt == 0 || fpt > 2) {
+                        kc_warning(t, DC_ZONE_SSHFP_FPTYPE_UNASSIGNED, "SSHFP record for '%s' uses fp_type '%lu' which is outside standard RFC assignments (1=SHA-1, 2=SHA-256)\n",
+                                arena->records[i].name, fpt);
+                    }
+                    long fplen = hex_fields_octets(&rdata[2], rcount - 2);
+                    if (fplen <= 0) {
+                        kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_HEX, "SSHFP invalid fingerprint hex string '%s' for name '%s' in zone '%s'\n",
+                                rdata[2], arena->records[i].name, domain);
+                    } else if (*endp == '\0' && (fpt == 1 || fpt == 2)) {
+                        /* RFC 4255 3.1.2 (SHA-1: 20 octets), RFC 6594 5 (SHA-256: 32); BIND refuses the other lengths */
+                        if (fplen != (fpt == 1 ? 20 : 32))
+                            kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_LENGTH, "SSHFP fingerprint for '%s' is %ld octets, a %s fingerprint is %d (RFC 4255 3.1.2, RFC 6594 5)\n",
+                                    arena->records[i].name, fplen, fpt == 1 ? "SHA-1" : "SHA-256", fpt == 1 ? 20 : 32);
+                    }
+                }
+            }
+
+            // --- RFC 1912 Operational Checks ---
+            /* in-bailiwick の NS ターゲットのアドレスは lint_glue_consistency() が ERROR として検査する */
+            if (tcode == 6 && rcount >= 2) { // SOA
+                if (is_cname(arena, rdata[0])) {
+                    kc_warning(t, DC_ZONE_SOA_MNAME_CNAME, "SOA MNAME for '%s' points to a CNAME '%s' (RFC 1912)\n", arena->records[i].name, rdata[0]);
+                }
+            }
+            if (tcode == 20 && (rcount < 1 || rcount > 2)) { // ISDN
+                kc_warning(t, DC_ZONE_ISDN_FIELDS, "ISDN record requires 1 or 2 fields for name '%s'\n", arena->records[i].name);
+            }
+            if (tcode == 108 || tcode == 109) { // EUI48 / EUI64
+                if (rcount >= 1) {
+                    int dashes = 0;
+                    for (const char *p = rdata[0]; *p; p++) {
+                        if (*p == '-') dashes++;
+                    }
+                    if (tcode == 108 && dashes != 5) {
+                        kc_warning(t, DC_ZONE_EUI48, "EUI48 requires 6 octets (5 dashes) for name '%s'\n", arena->records[i].name);
+                    } else if (tcode == 109 && dashes != 7) {
+                        kc_warning(t, DC_ZONE_EUI64, "EUI64 requires 8 octets (7 dashes) for name '%s'\n", arena->records[i].name);
+                    }
+                }
+            }
+
+        }   /* the checks of the text fields */
 
         // Meta-types (OPT/TKEY/TSIG/IXFR/AXFR/MAILB/MAILA/ANY, and NXNAME
         // per RFC 9824) must NOT appear as standalone RRsets in zone data.
@@ -1818,7 +1848,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         }
 
         // DSYNC (66, RFC 9859): validate RRtype mnemonic
-        if (tcode == 66 && rcount >= 1) {
+        if (tcode == 66 && rcount >= 1 && !arena->records[i].generic_data) {
             if (get_type_code(rdata[0]) == 0) {
                 kc_warning(t, DC_ZONE_DSYNC_TYPE_UNKNOWN, "DSYNC record has unknown RRtype mnemonic '%s' for name '%s'\n",
                         rdata[0], arena->records[i].name);

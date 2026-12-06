@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #ifdef KARIDNS_DB_POSTGRESQL
 
@@ -2308,6 +2309,71 @@ static void test_writes(void) {
     Q("DROP SCHEMA wr_plain CASCADE");
 }
 
+/* 0.7 review (sandbox-drivers#2): a REPEATABLE READ write transaction (w_set_snapshot: the signer, karidns-zone apply) takes the zone's lock
+ * before its snapshot exists.  Another importer (a child process here, on its own connection) holds the lock and adds a record; the RR
+ * w_begin() waits for it and then sees the record.  Before, the lock was the first statement of the transaction and the snapshot was taken
+ * when that statement began: the record was not seen (and a write to a row the other one changed failed with 40001). */
+static void test_w_repeatable_lock(void) {
+    printf("[TEST] PostgreSQL driver: a REPEATABLE READ write transaction takes the zone lock before its snapshot...\n");
+    Q("TRUNCATE domains, records, domainmetadata, karidns_changes, karidns_domain_views, karidns_record_tags, karidns_record_tinydns, karidns_zone_tagdefs, "
+      "karidns_reload_requests RESTART IDENTITY CASCADE");
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 10000 };
+    char err[DB_ERRLEN];
+    db_conn_t *c = NULL, *c2 = NULL;
+    CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0 && D->open_write(&c2, &src, err, sizeof(err)) == 0);
+    if (!c || !c2) return;
+    db_schema_info_t si;
+    CHECK(D->check_schema(c, &si) == 0 && D->check_schema(c2, &si) == 0);
+    int64_t did = 0, rid = 0;
+    db_record_row_t row = { 0, 300, 0, false, true, false, "a.rr.test", "A", "192.0.2.1", NULL };
+    CHECK(D->w_begin(c, "rr.test") == 0 && D->w_create_zone(c, "rr.test", NULL, &did) == 0 && D->w_insert_record(c, did, &row, true, &rid) == 0 && D->w_commit(c) == 0);
+    int sync[2];
+    CHECK(pipe(sync) == 0);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {                                     /* the other importer: its own connection, the lock, one more record, COMMIT 0.5 s later */
+        close(sync[0]);
+        PGconn *o = connect_db(g_db);
+        char sql[300];
+        snprintf(sql, sizeof(sql), "BEGIN READ WRITE; SELECT pg_advisory_xact_lock(hashtextextended('karidns-zone:' || 'rr.test'::text, 0)); "
+                                   "INSERT INTO records (domain_id, name, type, content, ttl, auth) VALUES (%lld, 'b.rr.test', 'A', '192.0.2.2', 300, true)",
+                 (long long)did);
+        const bool ok = o && qx(o, sql);
+        (void)!write(sync[1], ok ? "1" : "0", 1);
+        usleep(500000);
+        const bool done = ok && qx(o, "COMMIT");
+        if (o) PQfinish(o);
+        _exit(done ? 0 : 1);
+    }
+    close(sync[1]);
+    char go = '0';
+    CHECK(pid > 0 && read(sync[0], &go, 1) == 1 && go == '1');
+    close(sync[0]);
+    CHECK(D->w_set_snapshot(c2, true) == 0);
+    CHECK(D->w_begin(c2, "rr.test") == 0);             /* (waits for the other one's COMMIT) */
+    int n = 0;
+    CHECK(D->scan_records(c2, &did, wr_count_cb, &n) == 0);
+    if (n != 2) printf("  [state] the REPEATABLE READ transaction sees %d record(s) of rr.test after the lock, want 2 (the other importer's too)\n", n);
+    CHECK(n == 2);
+    CHECK(D->w_rollback(c2) == 0);
+    int st = 0;
+    CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    /* the session lock is gone with the transaction: another session takes the zone at once (lock_timeout of c: 10 s; a held lock would wait) */
+    CHECK(D->w_begin(c, "rr.test") == 0 && D->w_rollback(c) == 0);
+    CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 0);
+    /* a COMMIT leaves no lock either */
+    CHECK(D->w_begin(c2, "rr.test") == 0 && D->w_commit(c2) == 0);
+    CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 0);
+    /* only the zone's own lock is released: another session-level advisory lock of the session stays */
+    PQclear(PQexec(c2->pg, "SELECT pg_advisory_lock(424242)"));
+    CHECK(D->w_begin(c2, "rr.test") == 0 && D->w_commit(c2) == 0);
+    CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 1);
+    PQclear(PQexec(c2->pg, "SELECT pg_advisory_unlock(424242)"));
+    CHECK(pg_count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())") == 0);
+    D->close(c);
+    D->close(c2);
+}
+
 /* item B: karidns-zone --audit summary (w_set_audit).  db/karidns_ext.pgsql.sql (schema version 3) holds the audit log; karidns_auth.enable_audit()
  * attaches the triggers (the role scripts of milestone M2 do that in production). */
 static void test_audit(void) {
@@ -2980,6 +3046,7 @@ int main(int argc, char **argv) {
     test_status();
     test_v1_and_migration();
     test_writes();
+    test_w_repeatable_lock();
     test_audit();
     test_paged();
     test_analyze();

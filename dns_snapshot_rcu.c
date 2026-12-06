@@ -2882,6 +2882,9 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
     if (lx) {
       lx->last_loaded_mtime = root_st.st_mtime;
       lx->last_loaded_size = root_st.st_size;
+      lx->last_loaded_mtime_ns = root_st.st_mtim.tv_nsec;
+      lx->last_loaded_dev = root_st.st_dev;
+      lx->last_loaded_ino = root_st.st_ino;
     }
   }
   if (entry->is_secondary && root_st.st_mtime != 0) {
@@ -3044,8 +3047,16 @@ zone_rollback_result_t zone_rollback(zone_db_entry_t *entry, bool local, uint32_
 bool zone_rollback_keeps_file(const zone_db_entry_t *entry, const char *file) {
   struct stat st;
   if (!atomic_load_explicit(&entry->rolled_back, memory_order_acquire) || !file) return false;
-  return stat_via_dir_cache(file, &st) == 0 && zone_xr(entry)->last_loaded_mtime != 0 && st.st_mtime == zone_xr(entry)->last_loaded_mtime &&
-         st.st_size == zone_xr(entry)->last_loaded_size;
+  return stat_via_dir_cache(file, &st) == 0 && zone_file_is_loaded(entry, &st);
+}
+
+/* Is st (a stat() of the zone's file now) the file of the last load: the same file (device and inode) with the same size and mtime to the nanosecond?
+ * (0.7 review: the seconds and the size alone took a file rewritten in the same second, or another file the configuration names now, for the one read.)
+ * Never when the zone was not loaded from a file (or its fstat failed). */
+bool zone_file_is_loaded(const zone_db_entry_t *entry, const struct stat *st) {
+  const zone_x_t *x = zone_xr(entry);
+  return x->last_loaded_mtime != 0 && st->st_mtime == x->last_loaded_mtime && st->st_mtim.tv_nsec == x->last_loaded_mtime_ns &&
+         st->st_size == x->last_loaded_size && st->st_dev == x->last_loaded_dev && st->st_ino == x->last_loaded_ino;
 }
 
 STATIC_TEST void abort_rebuild_snapshot(zone_db_snapshot_t *new_snap, const char *reason) {
@@ -3714,8 +3725,12 @@ static bool dbreg_catalog_member_locked(const char *view, const char *name) {
 
 /* does the version that the entry serves have ALIAS records?  (0.7 B2: the scan of the alias thread is asked for when such an entry comes or goes) */
 static bool entry_has_alias(const zone_db_entry_t *e) {
-    const zone_version_t *v = e ? atomic_load_explicit(&e->rcu.active, memory_order_acquire) : NULL;
-    return v && v->image && (v->image->flags & ZONE_IMAGE_F_ALIAS);
+    if (!e) return false;
+    rcu_aux_read_lock();                                          /* (the version: see version_held_bytes()) */
+    const zone_version_t *v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    const bool has = v && v->image && (v->image->flags & ZONE_IMAGE_F_ALIAS);
+    rcu_aux_read_unlock();
+    return has;
 }
 
 /* an element that the alias thread may have a job for: its flag says so (set when the registry committed the entry) or the version it serves has ALIAS */
@@ -3723,18 +3738,20 @@ static bool elem_has_alias(zdir_elem_t *z) { return (z->flags & ZDIR_F_ALIAS) ||
 
 /* what the directory keeps of a zone that the entry says: state, the flags of the image, the SOA timers */
 static void zdir_elem_sync(zdir_elem_t *z, zone_db_entry_t *entry) {
-    zone_version_t *v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
-    const zone_image_t *img = v ? v->image : NULL;
     uint16_t f = (uint16_t)(z->flags & ~(ZDIR_F_PRESIGNED | ZDIR_F_ALIAS | ZDIR_F_WILDCARD | ZDIR_F_TICK | ZDIR_F_PIN | ZDIR_F_NOCACHE));
     const zone_config_t *dc = entry->source == ZONE_SRC_DB ? atomic_load_explicit(&entry->dbcfg, memory_order_acquire) : NULL;
     uint8_t cm = dc ? zext(dc)->cache_mode : 0;                    /* the `cache` setting: 1 pin, 2 no-cache (database { memory-limit }) */
     if (cm == 1) f |= ZDIR_F_PIN;
     else if (cm == 2) f |= ZDIR_F_NOCACHE | ZDIR_F_EVICT_NEXT;
+    rcu_aux_read_lock();                                           /* (the version: see version_held_bytes()) */
+    const zone_version_t *v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
+    const zone_image_t *img = v ? v->image : NULL;
     if (img) {
         if (img->flags & ZONE_IMAGE_F_ALIAS) f |= ZDIR_F_ALIAS;
         if (img->flags & ZONE_IMAGE_F_WILDCARD) f |= ZDIR_F_WILDCARD;
         if (img->n_nsec > 0 || img->n_n3chains > 0) f |= ZDIR_F_PRESIGNED;
     }
+    rcu_aux_read_unlock();
     if (zone_entry_ticks(entry)) f |= ZDIR_F_TICK;
     z->flags = f;
     z->sig_hold = 0;                                               /* (a version is registered: what signer-wait held is no longer the one served) */
@@ -3859,12 +3876,29 @@ static zone_ext_shared_t *store_entry_settings(const zone_db_entry_t *e) {
     return dc && dc->ext_shared ? (zone_ext_shared_t *)dc->ext : NULL;
 }
 
+/* What the zone in memory holds for memory-limit: its version, when counted, and the entry's own share (0: no counted version).  The registry's lock does not keep
+ * e->rcu.active: a dynamic UPDATE or an install publishes another version under the entry's writer lock only, and the version it replaced is freed once no read
+ * section holds the epoch (0.7 review, Gemini F-03).  So the version is read inside a read section of its own, only for the numbers: no pointer to it is kept
+ * after the section, and nothing in it sleeps or waits for a grace period (the callers' threads hold their own slots: they are pinned, or a worker in its section). */
+static uint64_t version_held_bytes(const zone_db_entry_t *e) {
+    rcu_aux_read_lock();
+    const zone_version_t *a = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    const uint64_t bytes = (a && a->counted) ? a->bytes + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed) : 0;
+    rcu_aux_read_unlock();
+    return bytes;
+}
+
 /* The bytes of the zone count in the pinned total (g_stored_pinned, which the hard line and the warning of pinned zones that fill the limit read) when the cache manager never takes it out of memory: a zone
  * with the `cache pin` setting, and a zone that a dynamic UPDATE or a rollback changed (only the memory has the change: it stays until the database's version replaces it).  The charge is the bytes it holds
  * now; it is made again at every transition that changes them (the registration of a version, an UPDATE or a rollback: dbreg_pin_changed(), a change of the pin) and given back when the element leaves.  The lock is held. */
 static void pin_charge_set_locked(dbreg_zone_t *z, const zone_db_entry_t *e) {
-    const zone_version_t *cv = e ? atomic_load_explicit(&e->rcu.active, memory_order_acquire) : NULL;
-    const uint64_t cb = e ? (cv && cv->counted ? cv->bytes : 0) + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed) : 0;
+    uint64_t cb = 0;
+    if (e) {
+        rcu_aux_read_lock();                                  /* (the version: see version_held_bytes(); nested in the callers that hold a section already) */
+        const zone_version_t *cv = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+        cb = (cv && cv->counted ? cv->bytes : 0) + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed);
+        rcu_aux_read_unlock();
+    }
     const bool pinned = e && ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed));
     const uint32_t np = pinned ? (cb > UINT32_MAX ? UINT32_MAX : (uint32_t)cb) : 0;
     g_stored_pinned = g_stored_pinned - z->pin_charge + np;
@@ -4178,6 +4212,8 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     int rc = -1;
     zdir_gent_t *gent = NULL;
     bool gone_sec = false;                                          /* (0.7 P3: a database secondary is replaced: the GC of its copy, after the lock) */
+    bool err_sink = false;
+    uint32_t err_zid = 0xFFFFFFFFu;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
     bool sh = sh_cfg || sh_cat;
@@ -4185,6 +4221,15 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     if (!rv) goto out;
     uint32_t h = zdir_name_hash(name);
     dbreg_zone_t *z = dbreg_find(rv, name, h);
+    const dbdir_ops_t *dops = dbdir();
+    if (z && created && dops && (z->kind & ZDIR_K_STORED) && !zdir_entry(z) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_LOADING &&
+        dops->attach_get(z->zid) != z && !(z->flags & ZDIR_F_DELETED)) {
+        /* An element of the store with no entry (the one a fetch made for the zone's record, store_elem_make_locked(): LOADING) when the store did not take the new version (dbreg_commit_store() -2):
+         * it is never in the index of the heap directory, so reused here the zone would be served only until the next full rebuild of the index left it out, while the registry still
+         * called it resident.  It goes (nobody holds an element with no entry: store_elem_drop_locked()), and the zone is registered as a zone of the heap directory. */
+        store_elem_drop_locked(rv, z);
+        z = NULL;
+    }
     bool fresh = false;
     if (!z) {
         if (!(z = dbreg_add(rv, name, h))) goto out;
@@ -4278,10 +4323,12 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
         cache_note_next(z);
         atomic_fetch_add_explicit(&g_cache_marked, 1, memory_order_relaxed);
     }
-    dbreg_err_note(rv->name, z->name, (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu, NULL);
+    err_sink = dbreg_err_forget(rv->name, z->name);                 /* (the file ring of the sink is written after the lock, as in dbreg_commit_store()) */
+    err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu;
     rc = 0;
 out:
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (err_sink) dbreg_err_sink_clear(err_zid);
     free(gent);
     if (gone_sec) dbreg_db_secondary_gone();
     if (shadowed) *shadowed = sh;
@@ -5233,11 +5280,14 @@ int dbreg_store_image_lost(uint32_t zid, bool (*backed)(const zone_version_t *v)
     const dbdir_ops_t *ops = dbdir();
     if (!ops || zid == ZREF_NOZID) return 0;
     int rc = 0;
+    rcu_aux_read_lock();                                      /* (the version is looked at: see version_held_bytes(); the section is entered before the lock, as dbreg_pin_changed() does) */
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_zone_t *z = ops->attach_get(zid);
     zone_db_entry_t *e = z ? zdir_entry(z) : NULL;
-    zone_version_t *cv = e ? atomic_load_explicit(&e->rcu.active, memory_order_acquire) : NULL;
-    if (z && cv && backed(cv) && !(z->flags & ZDIR_F_DELETED) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_RESIDENT) {
+    const zone_version_t *cv = e ? atomic_load_explicit(&e->rcu.active, memory_order_acquire) : NULL;
+    const bool cv_backed = cv && backed(cv);                  /* (cv is not used after the section) */
+    rcu_aux_read_unlock();                                   /* (before the detach: it retires the element, which must not happen inside a section) */
+    if (z && cv_backed && !(z->flags & ZDIR_F_DELETED) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_RESIDENT) {
         dbreg_view_t *rv = NULL;
         for (size_t v = 0; v < g_dbreg_nviews && !rv; v++)
             if (ops->view_sid(g_dbreg_views[v].name) == (int)z->sview && dbreg_find(&g_dbreg_views[v], z->name, z->hash) == z) rv = &g_dbreg_views[v];
@@ -5630,8 +5680,7 @@ static uint64_t sample_rand(void) {
 static bool sample_eval_locked(dbreg_zone_t *z, uint32_t now32, cache_cand_t *c) {
     zone_db_entry_t *e = zdir_entry(z);
     if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes || !(z->kind & ZDIR_K_STORED)) return false;
-    zone_version_t *a = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-    const uint64_t bytes = (a && a->counted) ? a->bytes + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed) : 0;
+    const uint64_t bytes = version_held_bytes(e);
     if (bytes == 0) return false;
     uint32_t f = atomic_load_explicit(&z->freq, memory_order_relaxed);
     const uint32_t steps = (now32 - z->t_age) / CACHE_AGE_MS;
@@ -5814,8 +5863,7 @@ uint32_t dbreg_cache_round(void) {
             if (g_age_active) cache_freq_halve(z);       /* (a zone out of memory ages as well: its misses are the frequency) */
             zone_db_entry_t *e = zdir_entry(z);
             if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes) continue;
-            zone_version_t *a = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-            uint64_t bytes = (a && a->counted) ? a->bytes + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed) : 0;      /* (0.7 B1: what the zone holds, the entry included) */
+            uint64_t bytes = version_held_bytes(e);      /* (0.7 B1: what the zone holds, the entry included) */
             /* the frequency: the queries since the last time, plus the history (the misses of the time it was out of memory are in it) */
             uint32_t q32 = zone_queries32(e);
             uint32_t f = atomic_load_explicit(&z->freq, memory_order_relaxed);
@@ -6020,8 +6068,7 @@ uint32_t dbreg_cache_make_room(uint32_t nwant, uint32_t *relaxed_out) {
                 visited++;
                 zone_db_entry_t *e = zdir_entry(z);
                 if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes) continue;
-                zone_version_t *a = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-                uint64_t bytes = (a && a->counted) ? a->bytes + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed) : 0;
+                uint64_t bytes = version_held_bytes(e);
                 if (bytes == 0 || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) continue;
                 sumb += bytes;
                 nres++;
@@ -6189,10 +6236,11 @@ bool dbreg_hot_step(dbreg_hot_t *h) {
     return done;
 }
 
-static int hot_cand_cmp(const void *a, const void *b) {         /* the highest frequency first; the name decides between equals, so that the list is the same when the counts are */
+STATIC_TEST int hot_cand_cmp(const void *a, const void *b) {    /* the highest frequency first; the name decides between equals, so that the list is the same when the counts are */
     const hot_cand_t *x = a, *y = b;
     if (x->freq != y->freq) return x->freq > y->freq ? -1 : 1;
-    return strcmp(x->name, y->name);
+    const int c = strcmp(x->name, y->name);                      /* (the name is "view\0zone\0": the view, then the zone) */
+    return c ? c : strcmp(x->name + strlen(x->name) + 1, y->name + strlen(y->name) + 1);
 }
 
 uint32_t dbreg_hot_emit(dbreg_hot_t *h, void (*add)(void *ud, const char *view, const char *zone), void *ud) {
@@ -6400,14 +6448,14 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t
 }
 
 /* The match-clients of a view snapshot from a list of names (the view's configuration, or the view of the snapshot being
- * replaced): copies of the names and the parsed ACL.  aml: the list as written; only one with a `key` element is kept (a reference,
+ * replaced): copies of the names and the parsed ACL.  aml: the list as written; only one with a `key` element, or that the flat list cannot say (aml_t.flat_inexact), is kept (a reference,
  * select_view_req() evaluates it with the TSIG key of the request; the names are empty for it).  false: out of memory (what was allocated
  * stays for free_zone_db_snapshot() to release). */
 static bool view_set_match_clients(view_snapshot_t *vs, char *const *names, int count, aml_t *aml) {
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
-    vs->match_aml = (aml && aml->has_key) ? aml_ref(aml) : NULL;
+    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact)) ? aml_ref(aml) : NULL;
     if (count <= 0) return true;
     vs->match_clients = calloc(count, sizeof(char *));
     if (!vs->match_clients) return false;
@@ -8301,8 +8349,7 @@ int rebuild_zone_db_from_config_ext(server_config_t *config, bool skip_unchanged
                     struct stat st;
                     if (entry->id > first_new_id && atomic_load_explicit(&entry->publish_order, memory_order_seq_cst) != 0) {
                         /* この再構築で作って読み込み済み */
-                    } else if (skip_unchanged && stat_via_dir_cache(z->file, &st) == 0 && zone_xr(entry)->last_loaded_mtime != 0 &&
-                               st.st_mtime == zone_xr(entry)->last_loaded_mtime && st.st_size == zone_xr(entry)->last_loaded_size) {
+                    } else if (skip_unchanged && stat_via_dir_cache(z->file, &st) == 0 && zone_file_is_loaded(entry, &st)) {
                         /* reconfig only: a full reload reads every zone file again (it also drops dynamic updates, RFC 2136
                          * changes are not written back) */
                         syslog(LOG_INFO, "[Config] zone '%s' file unchanged (mtime match), skipping reload", z->domain);

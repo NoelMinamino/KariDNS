@@ -91,6 +91,7 @@ static struct {
 
 #ifdef KARIDNS_UNIT_TEST
 void (*_Atomic xfr_store_test_restore_hook)(zone_db_entry_t *e);
+const char *_Atomic xfr_store_test_read_enomem;
 void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow_ms, ms, memory_order_relaxed); }
 #endif
 
@@ -688,14 +689,29 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   store_read_lock();
   int r = store_image_read(st, z.zid, &img);
   store_read_unlock();
+#ifdef KARIDNS_UNIT_TEST
+  const char *oom = atomic_load_explicit(&xfr_store_test_read_enomem, memory_order_acquire);
+  if (r == 0 && oom && strcasecmp(oom, e->domain) == 0) {
+    store_img_release(st, &img);
+    r = -ENOMEM;
+  }
+#endif
   bool ok = r == 0;
+  /* 0.7: a failure that says nothing about the copy (no memory to read or check it, a read error other than a wrong checksum) does not mark
+   * the copy KNOWN: it stays STORED, the zone starts without it this time (RS_MEMORY, as when no memory is left to install it below), and a
+   * later restore can still use it.  Only a copy that is wrong (checksum, structure, policy, serial, a limit) is given up. */
+  bool transient = r != 0 && r != -EBADMSG;
   zone_image_soa_t nums;
   memset(&nums, 0, sizeof(nums));
   char why[96] = "";
   if (ok) {
     const zone_image_t *zi = img.data;
-    ok = img.len >= sizeof(zone_image_t) && ((uintptr_t)img.data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img.len &&
-         zone_image_validate(img.data, img.len, why, sizeof(why)) == 0;
+    ok = img.len >= sizeof(zone_image_t) && ((uintptr_t)img.data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img.len;
+    if (ok) {
+      const int vr = zone_image_validate(img.data, img.len, why, sizeof(why));
+      ok = vr == 0;
+      transient = vr == -2;                                  /* (out of memory) */
+    }
     if (ok) {
       const uint32_t apex = zone_image_find_name(zi, e->domain), soa = zone_image_apex_soa(zi);
       ok = apex != ZONE_IMAGE_NONE && apex == zi->apex_name && soa != ZONE_IMAGE_NONE && zone_image_soa(zi, soa, NULL, 0, NULL, 0, &nums) == 0 && nums.serial == z.serial;
@@ -707,11 +723,17 @@ static int restore_do(zone_db_entry_t *e, bool own) {
      * copy that fails is not used: the next refresh transfers the zone, which the transfer then checks the same way */
     if (ok) {
       const zone_image_policy_t pol = { e->domain, z.serial, UINT64_MAX, 0, 0, 0, true, (zi->flags & ZONE_IMAGE_F_TINYDNS) != 0, true };
-      ok = zone_image_check_policy(img.data, img.len, &pol, why, sizeof(why)) == 0;
+      const int pr = zone_image_check_policy(img.data, img.len, &pol, why, sizeof(why));
+      ok = pr == 0;
+      transient = pr == -2;                                  /* (out of memory) */
     }
-    if (ok && zone_limits_gate_image(e, zi, "the restore of the stored copy") != 0) {      /* (logged by it) */
-      ok = false;
-      snprintf(why, sizeof(why), "over a limit of the configuration");
+    if (ok) {
+      const int lr = zone_limits_gate_image(e, zi, "the restore of the stored copy");      /* (logged by it) */
+      if (lr != 0) {
+        ok = false;
+        transient = lr == -2;                                /* (out of memory) */
+        snprintf(why, sizeof(why), "%s", transient ? "out of memory checking the limits" : "over a limit of the configuration");
+      }
     }
   } else {
     snprintf(why, sizeof(why), "%s", r == -EBADMSG ? "the checksum is wrong" : strerror(-r));
@@ -723,6 +745,11 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   }
   const size_t ilen = r == 0 ? img.len : 0;
   if (r == 0) store_img_release(st, &img);
+  if (!ok && transient) {
+    syslog(LOG_WARNING, "[Store] the secondary's stored copy of '%s' (view '%s') could not be read or checked now (%s); the zone starts without it, the copy is kept",
+           e->domain, zone_vname(e), why[0] ? why : "out of memory");
+    return RS_MEMORY;
+  }
   if (!ok) {
     make_known_cas(e, st, vid, &xi, &z);             /* (the next refresh stores the zone again: the up-to-date rule puts the image) */
     atomic_fetch_add_explicit(&X.restore_bad, 1, memory_order_relaxed);

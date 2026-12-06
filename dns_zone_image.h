@@ -401,6 +401,9 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
  * order, the image in owner order, so a zone that breaks two limits may be refused for either.  0 = within the limits, -1 = refused (err says which),
  * -2 = out of memory.  Allocates a little for an owner that has more RRs than the smallest per-name limit: load path only. */
 int zone_image_check_limits(const zone_image_t *img, const zone_limits_t *lim, char *err, size_t errlen);
+#ifdef KARIDNS_UNIT_TEST
+extern bool zone_image_test_limits_oom;   /* the unit tests: the allocation of zone_image_check_limits() fails (-2) */
+#endif
 
 /* The reassembly of an image from ZONE_IMAGE messages (dns_db_ingest.c job_image(); tests/fuzz/fuzz_db_image_frames.c runs this very function).  *buf / *len / *cap are the buffer, the octets in it and its size
  * (all 0 at the start); `announced` is ZONE_BEGIN's image_size and `limit` max-zone-bytes (0 = only ZONE_IMAGE_ASM_MAX).  The size is checked again here (the state machine checked it too), and the buffer

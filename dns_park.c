@@ -1761,6 +1761,7 @@ uint64_t park_lookup_take_fails(void) { return atomic_load_explicit(&g_lookup_ta
 #define PARK_SHED_SLOTS 262144u                          /* (a power of two) */
 #define PARK_SHED_WIN 8u
 static _Atomic uint64_t g_shed[PARK_SHED_SLOTS];
+static size_t shed_slot(uint64_t key, unsigned j) { return (size_t)(((key >> 8) + j) & (PARK_SHED_SLOTS - 1u)); }      /* (the whole table: not claim_slot(), whose mask is PARK_CLAIM_SLOTS) */
 static _Atomic int64_t g_shed_floor;                     /* the names stamped before this millisecond are released */
 static _Atomic uint32_t g_shed_ttl;                      /* ms, 0: nothing is remembered */
 static _Atomic uint64_t g_shed_n, g_shed_rel, g_shed_since;
@@ -1782,7 +1783,7 @@ bool park_shed_held(uint64_t key, int64_t now_ms) {
   const int64_t floor = atomic_load_explicit(&g_shed_floor, memory_order_relaxed);
   const uint64_t tag = key >> 32;
   for (unsigned j = 0; j < PARK_SHED_WIN; j++) {
-    const uint64_t w = atomic_load_explicit(&g_shed[claim_slot(key, j)], memory_order_relaxed);
+    const uint64_t w = atomic_load_explicit(&g_shed[shed_slot(key, j)], memory_order_relaxed);
     if (w != 0 && (w >> 32) == tag) return shed_age(w, now_ms, ttl, floor) >= 0;
   }
   return false;
@@ -1797,7 +1798,7 @@ void park_shed_remember(uint64_t key, int64_t now_ms) {
   bool have_pick = false;
   int64_t oldest_age = -1;
   for (unsigned j = 0; j < PARK_SHED_WIN; j++) {
-    const size_t si = claim_slot(key, j);
+    const size_t si = shed_slot(key, j);
     const uint64_t w = atomic_load_explicit(&g_shed[si], memory_order_relaxed);
     if (w != 0 && (w >> 32) == tag) {                    /* the name is there: its time is renewed */
       pick = si;

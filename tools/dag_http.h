@@ -14,4 +14,10 @@ int parse_http_status_code(const uint8_t *buf, size_t len);
 ssize_t decode_http_response_body(const uint8_t *http_buf, size_t http_len,
                                   uint8_t *resp, size_t resp_cap);
 
+/* The same while the response is still being received: a response with neither Content-Length
+ * nor chunked framing is delimited by the close of the connection (RFC 9112 section 6.3, item 8),
+ * so it is -1 (incomplete) here; call decode_http_response_body() once the connection reached EOF. */
+ssize_t decode_http_response_body_partial(const uint8_t *http_buf, size_t http_len,
+                                          uint8_t *resp, size_t resp_cap);
+
 #endif /* DAG_HTTP_H */

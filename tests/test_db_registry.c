@@ -48,6 +48,8 @@
 #include "../dns_utils.h"
 #include "db/xfr_mocks.h"
 
+int hot_cand_cmp(const void *a, const void *b);         /* (dns_snapshot_rcu.c, STATIC_TEST: the order of the hot list) */
+
 /* the cleanup threads log the zone entries they free: the directory tests look at when that happens ("[GC] Freeing deleted zone 'x'") */
 static pthread_mutex_t g_gc_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_gc_log[4096][64];
@@ -1860,6 +1862,12 @@ static void test_dir_fetch_state(void) {
             h = dbreg_hot_begin(4);                                            /* a zone nobody asked for is not on the list */
             memset(&got, 0, sizeof(got));
             CHECK(h && dbreg_hot_step(h) && dbreg_hot_emit(h, hot_collect, &got) == 1 && strcmp(got.zone[0], "b.test.") == 0);
+            {   /* 0.7 review (rcu-log#3): equal counts are ordered by the view, then by the zone (the name is "view\0zone\0"; the zone was not compared) */
+                static char na[] = "default\0a.test.\0", nb[] = "default\0b.test.\0", nv[] = "alpha\0z.test.\0";
+                struct { uint32_t freq; char *name; } ca = { 5, na }, cb = { 5, nb }, cv = { 5, nv }, ch = { 6, nb };
+                CHECK(hot_cand_cmp(&ca, &cb) < 0 && hot_cand_cmp(&cb, &ca) > 0 && hot_cand_cmp(&ca, &ca) == 0);
+                CHECK(hot_cand_cmp(&cv, &ca) < 0 && hot_cand_cmp(&ch, &ca) < 0);       /* (the view first; a higher count before both) */
+            }
             dbreg_residency_t rs;
             dbreg_residency(&rs);
             CHECK(rs.total >= 2 && rs.resident >= 1 && rs.absent >= 1 && rs.total == rs.resident + rs.absent);
@@ -3310,6 +3318,31 @@ static void test_install_over_limit(void) {
     CHECK(!v->image || v->image->n_rrs == 0);                   /* nothing was installed */
     zone_msg(&m, "lim.test.", 2, 1);                            /* SOA, NS, 1 A: 3 records */
     CHECK(install_msgs(e, "lim.test.", 1 + 3, &m, 1, why, sizeof(why), NULL) == 0);
+    /* (0.7 review) no memory for the check of the limits (zone_image_check_limits() -2, through the real gate, zone_limits_gate_image()): no verdict on the zone, said so,
+     * and db_zone_install_image() answers -2 (the ingest thread does not mark the version refused); with memory the same zone is refused for the limit */
+    server_config_t *cfg2 = load_conf("options { max-types-per-name 1; };\n"
+                                      "view \"default\" { match-clients { any; }; };\n");
+    rebuild(cfg2);
+    zone_db_entry_t *e2 = new_entry("default", "lim2.test.");
+    zone_msg(&m, "lim2.test.", 1, 1);                           /* the apex has SOA and NS: two types */
+    zone_image_test_limits_oom = true;
+    CHECK(install_msgs(e2, "lim2.test.", 1 + 3, &m, 1, why, sizeof(why), NULL) != 0);
+    zone_image_test_limits_oom = false;
+    if (!strstr(why, "out of memory")) printf("  why: '%s'\n", why);
+    CHECK(strstr(why, "out of memory checking the limits") != NULL);
+    {   /* the gate itself: -2 for no memory, -1 for the limit (lim.test. holds SOA and NS at its apex, installed above) */
+        const zone_image_t *img = atomic_load(&e->rcu.active)->image;
+        CHECK(img != NULL);
+        if (img) {
+            zone_image_test_limits_oom = true;
+            CHECK(zone_limits_gate_image(e, img, "the test") == -2);
+            zone_image_test_limits_oom = false;
+            CHECK(zone_limits_gate_image(e, img, "the test") == -1);
+        }
+    }
+    zone_msg(&m, "lim2.test.", 1, 1);
+    CHECK(install_msgs(e2, "lim2.test.", 1 + 3, &m, 1, why, sizeof(why), NULL) != 0);
+    CHECK(strstr(why, "over a limit of the configuration") != NULL);
 }
 
 int main(void) {

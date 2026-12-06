@@ -12,6 +12,7 @@
 #   - a flood of names that no zone has is all REFUSED, the lookups in flight stay within their share of the places, no place is left taken afterwards (karictl dbstatus), and the queries for zones are answered meanwhile;
 #   - karictl dbstatus and karictl store count the lookups (found, none, body_inline, the time to the answer);
 # and after the pass is released: the store ends up with every zone (the flood did not starve the fill), and a name that no zone has is refused at once with no lookup (the counters stay).
+# Last, a clean stop while the first pass is held and a start on the same store: the pass is made again and a zone it has not listed is still looked up (NOERROR, not REFUSED).
 # Needs sqlite3, perl, a C compiler (the proxy is built in the test's directory), the binaries; as root the loader and the server run as nobody, otherwise as the user who runs the test.  SKIP without them.
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -166,8 +167,40 @@ scenario() {
     SRV=""
 }
 
+stop_srv() {
+    kill -TERM "$SRV" 2>/dev/null
+    i=0; while [ $i -lt "$KARI_STOP_WAIT_TENTHS" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    kill -KILL "$SRV" 2>/dev/null
+    SRV=""
+}
+
 scenario body "$T/a.conf"
 scenario plain "$T/b.conf"
+
+# A clean stop while the first pass is held, then a start on the same store: the store holds the configuration's part of the cursor only (no pass completed), so the loader lists every zone again
+# and a zone the store does not name yet must still be looked up, not REFUSED (0.7 review: the restart did not mark the view's list of zones incomplete)
+echo
+echo "######## restart in the held first pass"
+rm -rf "$T/store" "$T/release"
+: > "$T/r1.log"
+"$KARIDNS" -c "$T/a.conf" -f > "$T/r1.log" 2>&1 &
+SRV=$!
+kari_wait_log "$T/r1.log" "a manifest pass starts" 30 && pass "[restart] the first pass has started and is held" || { fail "[restart] no manifest pass"; tail -20 "$T/r1.log"; }
+waitfor 20 lookup_ready || true
+stop_srv
+: > "$T/r2.log"
+"$KARIDNS" -c "$T/a.conf" -f > "$T/r2.log" 2>&1 &
+SRV=$!
+kari_wait_log "$T/r2.log" "a manifest pass starts" 30 && pass "[restart] after the clean stop the loader lists every zone again (a pass starts)" || { fail "[restart] no manifest pass"; tail -20 "$T/r2.log"; }
+waitfor 20 lookup_ready && pass "[restart] the loader answers lookups" || fail "[restart] the lookups are not ready: $(lkall)"
+sleep 0.5
+LATE=$((NZ - 19))
+OUT=$(dagq "z$LATE.test" A)
+[ "$(echo "$OUT" | status_of)" = NOERROR ] && pass "[restart] z$LATE.test (not listed by the held pass): NOERROR" || { fail "[restart] z$LATE.test: $(echo "$OUT" | status_of) (lookups: $(lkall))"; echo "$OUT" | head -20; }
+[ "$(lk found)" -ge 1 ] 2>/dev/null && pass "[restart] it was looked up ($(lkall))" || fail "[restart] no lookup: $(lkall)"
+: > "$T/release"
+kari_wait_log "$T/r2.log" "the manifest pass is over" 60 && pass "[restart] the pass ended" || fail "[restart] the pass did not end"
+stop_srv
 
 echo
 echo "run_db_lookup_test: $PASS passed, $FAILS failed"

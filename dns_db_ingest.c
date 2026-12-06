@@ -130,6 +130,7 @@ typedef struct ing_job {
   uint64_t lim_bytes, lim_records;       /* max-zone-bytes and max-zone-records of the stream this zone came on (CONFIG) */
   bool skip;                             /* decided at ZONE_BEGIN: the data is discarded, the zone is rejected */
   bool failed;                           /* a ZONE_IMAGE message could not be kept (out of memory) */
+  bool oom;                              /* the zone is refused for lack of memory, not for what it is: no verdict on this version, so the store's record is not marked refused (it is asked for again) */
   uint8_t zkind;                          /* B7b: KDB_ZK_*; secondary (SLAVE) and catalog (CONSUMER) zones have no data: the masters are in the settings */
   zone_ext_shared_t *shared;             /* B7a: the interned settings of the zone (this job holds a reference), NULL = none */
   uint8_t status;                        /* KDB_ST_* */
@@ -399,6 +400,9 @@ enum { ROUT_NONE = 0, ROUT_APPLIED, ROUT_SHADOWED, ROUT_REJECTED, ROUT_FAILED, R
 static void answer_request(ing_t *g);
 static void fetch_adopt(ing_t *g, int fd);
 static void fetch_drop(ing_t *g);
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int db_ingest_test_validate_oom;    /* the next n checks of a zone's image have no memory (zone_image_validate_ex() -2) */
+#endif
 static void fetch_fail_all(ing_t *g, const char *why);
 
 static ing_t g_ing;
@@ -869,6 +873,30 @@ static void out_flush(ing_t *g) {
   }
 }
 
+/* Room for `add` more bytes at the end of an output queue (buf[off, len) not sent yet, cap allocated): the sent head of the buffer is dead and the live bytes go to the start
+ * before the buffer grows, so that its size follows the queued bytes (bounded by the caller) and not len, which a slow reader's off never lets go back to 0; then it doubles.
+ * false: no memory (the queue is as it was).  The loader stream (send_enc()) and the fetch stream (fetch_queue()) */
+static bool outq_room(uint8_t **buf, size_t *len, size_t *off, size_t *cap, size_t add) {
+  if (*off > 0 && *off == *len) *len = *off = 0;
+  if (*off > 0 && *len + add > *cap) {
+    memmove(*buf, *buf + *off, *len - *off);
+    *len -= *off;
+    *off = 0;
+  }
+  if (*len + add > *cap) {
+    size_t nc = *cap ? *cap : 4096;
+    while (nc < *len + add) nc *= 2;
+    uint8_t *nb = realloc(*buf, nc);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = nc;
+  }
+  return true;
+}
+#ifdef KARIDNS_UNIT_TEST
+bool db_ingest_test_outq_room(uint8_t **buf, size_t *len, size_t *off, size_t *cap, size_t add) { return outq_room(buf, len, off, cap, add); }
+#endif
+
 /* queue the message built in g->enc and try to send it */
 static void send_enc(ing_t *g) {
   if (g->enc.err) {
@@ -883,25 +911,10 @@ static void send_enc(ing_t *g) {
     drop_stream(g);
     return;
   }
-  if (g->out_off > 0 && g->out_off == g->out_len) g->out_len = g->out_off = 0;
-  if (g->out_off > 0 && g->out_len + g->enc.len > g->out_cap) {
-    /* the sent head of the buffer is dead: move the live bytes to the start before the buffer grows, so that its size follows the
-     * queued bytes (bounded by ING_MAX_OUT above) and not out_len, which a slow reader's out_off never lets go back to 0 */
-    memmove(g->out, g->out + g->out_off, g->out_len - g->out_off);
-    g->out_len -= g->out_off;
-    g->out_off = 0;
-  }
-  if (g->out_len + g->enc.len > g->out_cap) {
-    size_t nc = g->out_cap ? g->out_cap : 4096;
-    while (nc < g->out_len + g->enc.len) nc *= 2;
-    uint8_t *nb = realloc(g->out, nc);
-    if (!nb) {
-      syslog(LOG_ERR, "[DB] out of memory queueing an answer for the loader; closing the stream");
-      drop_stream(g);
-      return;
-    }
-    g->out = nb;
-    g->out_cap = nc;
+  if (!outq_room(&g->out, &g->out_len, &g->out_off, &g->out_cap, g->enc.len)) {
+    syslog(LOG_ERR, "[DB] out of memory queueing an answer for the loader; closing the stream");
+    drop_stream(g);
+    return;
   }
   memcpy(g->out + g->out_len, g->enc.buf, g->enc.len);
   g->out_len += g->enc.len;
@@ -932,6 +945,11 @@ static void job_drop_image(ing_job_t *j) {
 static void job_reject(ing_job_t *j, const char *why) {
   j->status = KDB_ST_REJECTED;
   snprintf(j->reason, sizeof(j->reason), "%s", why);
+}
+/* a rejection for lack of memory: no verdict on the zone, so its record is not marked refused (dbreg_reject_ex() with mark_record false): the version is asked for again */
+static void job_oom(ing_job_t *j, const char *why) {
+  j->oom = true;
+  job_reject(j, why);
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -1052,7 +1070,7 @@ static bool resolve_zone_settings(ing_t *g, ing_job_t *j, const kdb_zone_begin_t
   size_t klen = pnlen + 1 + ptlen + 1 + zlen;
   char *key = malloc(klen + 1);
   if (!key) {
-    job_reject(j, "out of memory");
+    job_oom(j, "out of memory");
     return false;
   }
   memcpy(key, zb->profile.p ? zb->profile.p : "", pnlen);
@@ -1067,7 +1085,7 @@ static bool resolve_zone_settings(ing_t *g, ing_job_t *j, const kdb_zone_begin_t
     char *merged = malloc(ptlen + 1 + zlen + 1);
     if (!merged) {
       free(key);
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       return false;
     }
     memcpy(merged, ptext, ptlen);
@@ -1184,14 +1202,14 @@ static void job_execute_secondary(ing_job_t *j) {
   if (!entry) {
     entry = new_db_entry(j->view_name, j->zone, j->shared, j->zkind);
     if (!entry) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     created = true;
   } else if (!entry_has_settings(entry, j->shared)) {
     zone_config_t *nc = db_zone_config_new_kind(j->zone, j->shared, j->zkind == KDB_ZK_CATALOG ? 2 : 1);
     if (!nc) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     db_entry_set_config(entry, nc);
@@ -1208,14 +1226,14 @@ static void job_execute_secondary(ing_job_t *j) {
   bool shadowed = false;
   if (dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed) != 0) {
     if (created) free_zone_db_entry(entry);
-    job_reject(j, "out of memory registering the zone");
+    job_oom(j, "out of memory registering the zone");
     goto rejected;
   }
   j->status = shadowed ? KDB_ST_SHADOWED : KDB_ST_APPLIED;
   if (restored && j->zkind == KDB_ZK_CATALOG) consumer_members(entry, j->view_name);
   return;
 rejected:
-  (void)dbreg_reject(j->view_name, j->zone, j->source_id, j->reason);
+  (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
 /* 0.7 M3: the zone images that came (store.fill.*, karictl store): validated, their octets and the time of the validation, the ones that were refused, and what became of the others: put in the
@@ -1228,7 +1246,7 @@ static int64_t mono_ns(void);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
-    if (j->view_name[0] && !j->unsolicited && !j->fetch_id) (void)dbreg_reject(j->view_name, j->zone, j->source_id, j->reason);
+    if (j->view_name[0] && !j->unsolicited && !j->fetch_id) (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
     return;
   }
   if (j->summary) {                                      /* D1a: serial and SOA timers for the directory; nothing to install */
@@ -1265,8 +1283,8 @@ static void job_execute(ing_job_t *j) {
       j->status = j->dir_entry ? KDB_ST_APPLIED : KDB_ST_NOT_RESIDENT;
       /* 0.7 store S2: a summary that comes after the first batch means the loader found the zone changed (a change log entry, a reload): what the store holds of it is not trusted any more */
     } else {
-      job_reject(j, "out of memory registering the zone");
-      (void)dbreg_reject(j->view_name, j->zone, j->source_id, j->reason);
+      job_oom(j, "out of memory registering the zone");
+      (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
     }
     return;
   }
@@ -1320,7 +1338,14 @@ static void job_execute(ing_job_t *j) {
     const zone_image_policy_t pol = { j->zone, j->serial, j->rr_count, j->img_size, j->lim_bytes, j->lim_records, (j->zflags & KDB_ZF_EXTENDED) != 0, (j->zflags & KDB_ZF_TINYDNS) != 0, false };
     char vw[160];
     const int64_t tv0 = mono_ns();
-    const int vr = zone_image_validate_ex(j->img, j->img_len, &pol, vw, sizeof(vw));
+    int vr = zone_image_validate_ex(j->img, j->img_len, &pol, vw, sizeof(vw));
+#ifdef KARIDNS_UNIT_TEST
+    if (atomic_load_explicit(&db_ingest_test_validate_oom, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&db_ingest_test_validate_oom, 1, memory_order_relaxed) > 0) {
+      vr = -2;
+      snprintf(vw, sizeof(vw), "out of memory");
+    }
+#endif
+    if (vr == -2) j->oom = true;                         /* (no memory for the check: no verdict on the image) */
     atomic_fetch_add_explicit(&g_fill_validate_ns, (uint64_t)(mono_ns() - tv0), memory_order_relaxed);
     atomic_fetch_add_explicit(&g_fill_images, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_fill_image_bytes, j->img_len, memory_order_relaxed);
@@ -1335,8 +1360,10 @@ static void job_execute(ing_job_t *j) {
   /* A body that nobody waits for (the background fetch of the wanted bodies) of a zone that has no version here goes to the store as it is: no entry is made, nothing is attached; the first query
    * attaches the zone from its record (dbreg_commit_store_only()).  Every other body is installed as the entry's next version and committed as before. */
   if (j->fill && j->fetch_id && dbdir() && dbreg_store_only_candidate(j->view_name, j->zone, j->serial, j->shared)) {
-    if (zone_limits_gate_settings(j->view_name, j->zone, j->shared, (const zone_image_t *)(const void *)j->img, "database load") != 0) {
-      job_reject(j, "the zone is over a limit of the configuration (see the log)");
+    const int lg = zone_limits_gate_settings(j->view_name, j->zone, j->shared, (const zone_image_t *)(const void *)j->img, "database load");
+    if (lg != 0) {
+      j->oom = lg == -2;                                 /* (out of memory, where the gate tells it apart from a limit) */
+      job_reject(j, lg == -2 ? "out of memory checking the limits of the zone" : "the zone is over a limit of the configuration (see the log)");
       goto rejected;
     }
     db_stamp_t swant = { j->iv_st_gen, j->iv_st_time };
@@ -1372,7 +1399,7 @@ static void job_execute(ing_job_t *j) {
   if (!entry) {
     entry = new_db_entry(j->view_name, j->zone, j->shared, KDB_ZK_PRIMARY);
     if (!entry) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     created = true;
@@ -1385,14 +1412,16 @@ static void job_execute(ing_job_t *j) {
   if (!created && !entry_has_settings(entry, j->shared)) {
     zone_config_t *nc = db_zone_config_new(j->zone, j->shared);
     if (!nc) {
-      job_reject(j, "out of memory");
+      job_oom(j, "out of memory");
       goto rejected;
     }
     new_cfg = nc;
     old_cfg = db_entry_swap_config(entry, nc, &cfg_epoch);
     apply_ixfr_depth(entry, nc);
   }
-  if (db_zone_install_image(entry, (zone_image_t *)(void *)j->img, NULL, j->reason, sizeof(j->reason)) != 0) {
+  const int ir = db_zone_install_image(entry, (zone_image_t *)(void *)j->img, NULL, j->reason, sizeof(j->reason));
+  if (ir != 0) {
+    j->oom = ir == -2;
     if (created) {
       free_zone_db_entry(entry);                         /* never registered or published into a snapshot */
     } else if (new_cfg) {
@@ -1431,7 +1460,7 @@ static void job_execute(ing_job_t *j) {
   db_store_commit_end();
   if (cr != 0) {
     if (created) free_zone_db_entry(entry);
-    job_reject(j, "out of memory registering the zone");
+    job_oom(j, "out of memory registering the zone");
     goto rejected;
   }
   if (gd == DBC_STALE) {                                       /* (registered, but not stored: the version the record asks for is another one) */
@@ -1448,12 +1477,13 @@ rejected:
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
     db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
     const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
-    (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK);
+    (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
   job_drop_image(j);
 }
 
+static void ing_kick(void);
 static void *builder_thread(void *arg) {
   ing_builder_t *b = arg;
   ing_t *g = &g_ing;
@@ -1479,9 +1509,8 @@ static void *builder_thread(void *arg) {
     do {
       j->next = h;
     } while (!atomic_compare_exchange_weak_explicit(&g->res_head, &h, j, memory_order_release, memory_order_relaxed));
+    ing_kick();                            /* (ING_EVT_RESULT on the ingest thread's kqueue as published, g_ing_kick_kq: g->kq is the ingest thread's own, replaced by kq_swap() after a failed wait) */
     struct kevent t;
-    EV_SET(&t, ING_EVT_RESULT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-    (void)kevent(g->kq, &t, 1, NULL, 0, NULL);
     EV_SET(&t, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
     (void)kevent(g->wait_kq, &t, 1, NULL, 0, NULL);
   }
@@ -1600,6 +1629,8 @@ static void apply_delta(ing_t *g) {
 /* publish new zones when a second has passed since the last time (design 4.4: the first DB zones appear early) */
 /* wake the ingest thread: something it should look at without an event of its own (an eviction queued a change of the index) */
 static _Atomic int g_ing_kick_kq = -1;
+/* (a caller may read the descriptor just before a rebuild publishes the new one and trigger it after kq_swap() closed it: the trigger is lost, or lands on whatever reused the number.
+ * Nothing waits for it: ing_kq_publish() triggers every user event on the new kqueue once after it publishes, so the ingest thread looks at the results anyway) */
 static void ing_kick(void) {
   int kq = atomic_load_explicit(&g_ing_kick_kq, memory_order_relaxed);
   if (kq < 0) return;
@@ -2044,7 +2075,7 @@ static void sync_all(ing_t *g) {
 static bool name_in_flight_by_name(const ing_t *g, const char *view_name, const char *zone) {
   for (uint32_t i = 0; i < g->nbuilders; i++) {
     const ing_job_t *j = g->flight[i];
-    if (j && strcmp(j->view_name, view_name) == 0 && domain_names_match_ci(j->zone, zone)) return true;
+    if (j && strcasecmp(j->view_name, view_name) == 0 && domain_names_match_ci(j->zone, zone)) return true;      /* (view names as the registry matches them: dbreg_view_get()) */
   }
   return false;
 }
@@ -2056,12 +2087,9 @@ static void drain_name(ing_t *g, const char *view_name, const char *zone) {
 }
 
 static bool name_in_flight(ing_t *g, const ing_job_t *me) {
-  /* in-flight zones of the same name must finish first: two builders would race on one registry record */
-  for (uint32_t i = 0; i < g->nbuilders; i++) {
-    const ing_job_t *j = g->flight[i];
-    if (j && j->view == me->view && domain_names_match_ci(j->zone, me->zone)) return true;
-  }
-  return false;
+  /* in-flight zones of the same name must finish first: two builders would race on one registry record.  The view is compared by its name: a batch job's index is of the batch's
+   * table of views (an older CONFIG generation, batch_table_begin()) and a fetch job's of the newest one, so the same index can be two views and one view two indexes */
+  return name_in_flight_by_name(g, me->view_name, me->zone);
 }
 
 /* hand a complete zone over (or build it here) */
@@ -2687,7 +2715,7 @@ static void job_image(ing_job_t *j, const kdb_msg_t *m) {
     j->failed = true;
     snprintf(j->reason, sizeof(j->reason), "zone image data that was not announced");
   } else if (rc != 0) {
-    j->failed = true;
+    j->failed = j->oom = true;
     snprintf(j->reason, sizeof(j->reason), "out of memory");
   }
 }
@@ -2974,7 +3002,7 @@ static void recon_collect(ing_t *g) {
 }
 
 /* the zone a `karictl reload <zone>` asks for is being fetched now: the answer of the request waits for it (BATCH_RESULT is held, on_batch_end()) */
-static void req_fetch_start(ing_t *g, uint16_t view, const char *view_name, const char *zone, int64_t sid, bool nonstore);
+static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, int64_t sid, bool nonstore);
 
 /* the entries of a CHANGES message that are upserts, applied in groups (db_recon_change_n(): one journal record for a group) */
 #define ING_CHG_GROUP DBRT_CHUNK
@@ -2986,7 +3014,7 @@ static void changes_flush(ing_t *g, const kdb_changes_t *c, const char *vname, c
   for (unsigned i = 0; i < nq; i++) {
     const bool w = entry_note(g, res[i], ents[i].name, unst);
     *wanted |= w;
-    if (w && is_req[i]) req_fetch_start(g, c->view, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
+    if (w && is_req[i]) req_fetch_start(g, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
     if (re[i].hold && res[i] != DBR_HELD) send_hold_result(g, c->view, ents[i].name, ents[i].source_id, w ? KDB_ST_APPLIED : KDB_ST_UNCHANGED);
   }
 }
@@ -3745,6 +3773,15 @@ static void prof_swap(ing_t *g) {
   g->fprof_bytes = t;
 }
 
+/* The fetch stream's profiles are valid for the zone that follows them: the loader sends the PROFILE of each fetched zone before it (karidns_dbloader.c fetch_setup()), so the table is
+ * emptied when the zone ends (ZONE_END, ZONE_ABORT, ZONE_FAILED) and when the stream goes.  The bound of profile_store() (ING_MAX_PROFILES, ING_PROFILE_BYTES) is then per zone, as the
+ * stream's state machine counts it, not for the life of the stream; and a zone whose PROFILE did not come right before it is refused, never given an older text of the same name. */
+static void fetch_profiles_clear(ing_t *g) {
+  prof_swap(g);
+  clear_profiles(g);
+  prof_swap(g);
+}
+
 static void farm_write(ing_t *g, bool on) {
   if (g->fwrite_armed == on || g->fetch_fd < 0) return;
   struct kevent ev;
@@ -3760,9 +3797,7 @@ static void fetch_drop(ing_t *g) {
   g->fresume = false;
   job_free(g->fcur);
   g->fcur = NULL;
-  prof_swap(g);
-  clear_profiles(g);
-  prof_swap(g);
+  fetch_profiles_clear(g);
   kdb_enc_reset(&g->fenc);
 }
 
@@ -3803,18 +3838,10 @@ static bool fetch_queue(ing_t *g) {
     fetch_drop(g);
     return false;
   }
-  if (g->fout_off > 0 && g->fout_off == g->fout_len) g->fout_len = g->fout_off = 0;
-  if (g->fout_len + g->fenc.len > g->fout_cap) {
-    size_t nc = g->fout_cap ? g->fout_cap : 4096;
-    while (nc < g->fout_len + g->fenc.len) nc *= 2;
-    uint8_t *nb = realloc(g->fout, nc);
-    if (!nb) {
-      syslog(LOG_ERR, "[DB] out of memory queueing a fetch request; closing the fetch stream");
-      fetch_drop(g);
-      return false;
-    }
-    g->fout = nb;
-    g->fout_cap = nc;
+  if (!outq_room(&g->fout, &g->fout_len, &g->fout_off, &g->fout_cap, g->fenc.len)) {      /* (the sent head goes first, as for the loader stream: a reader that never drains the stream whole does not grow it) */
+    syslog(LOG_ERR, "[DB] out of memory queueing a fetch request; closing the fetch stream");
+    fetch_drop(g);
+    return false;
   }
   memcpy(g->fout + g->fout_len, g->fenc.buf, g->fenc.len);
   g->fout_len += g->fenc.len;
@@ -4304,8 +4331,13 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
 
 /* 0.7 WP7b: `karictl reload <zone>` with the store protocol.  The loader's CHANGES entry (FORCE) made the record want its body; the zone is read now, not when the scan comes to it, and the
  * answer of the request (and BATCH_RESULT, which the loader waits for) comes when it is here, so that the operator is told what became of the zone, as with the inventory. */
-static void req_fetch_start(ing_t *g, uint16_t view, const char *view_name, const char *zone, int64_t sid, bool nonstore) {
+static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, int64_t sid, bool nonstore) {
   if (g->fetch_fd < 0 || g->req_wait) return;
+  /* (the view's index in the newest table, which the loader's fetch stream and every other request use: the CHANGES message may be of a batch with an older CONFIG generation, numbered
+   * otherwise.  A view that is gone is not fetched: the request is answered as "unchanged", as with no free place) */
+  const int vi = view_db_index(g, view_name);
+  if (vi < 0) return;
+  const uint16_t view = (uint16_t)vi;
   ing_freq_t *e = fetch_find_zone(g, view, zone, KDB_FETCH_FULL);
   if (e) {                                               /* already on its way (the scan or a query asked): the answer waits for that one */
     e->reqfetch = true;
@@ -5052,6 +5084,7 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
 static void on_fetch_end(ing_t *g) {
   ing_job_t *j = g->fcur;
   g->fcur = NULL;
+  fetch_profiles_clear(g);                               /* (the zone's settings were resolved at its ZONE_BEGIN) */
   if (!j) return;
   if (j->unsolicited) {
     if (j->lk_skip) {                                    /* 0.7: the body that was not wanted has been read through: the lookup is over */
@@ -5065,6 +5098,7 @@ static void on_fetch_end(ing_t *g) {
 }
 
 static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
+  fetch_profiles_clear(g);
   ing_freq_t *r = fetch_find(g, zf->request_id);
   if (!r || r->view != zf->view || !domain_names_match_ci(r->zone, zf->name)) {
     fetch_discard(g, NULL, "a failure of no request");
@@ -5167,6 +5201,7 @@ static void handle_fetch_msg(ing_t *g, const kdb_msg_t *m) {
   case KDB_T_ZONE_ABORT: {
     ing_job_t *j = g->fcur;
     g->fcur = NULL;
+    fetch_profiles_clear(g);
     if (j && (!j->unsolicited || j->lk_skip)) {
       ing_freq_t *r = fetch_find(g, j->fetch_id);
       if (r) fetch_complete(g, r, j->lk_skip, "the loader gave the zone up");
@@ -5506,6 +5541,7 @@ static void *cache_thread(void *arg) {
     snapshot_cfg(&c);
     uint64_t lim = c.enabled ? c.memory_limit : 0;
     dbreg_cache_apply_limit(lim);
+    db_store_mem_limit_sync();                             /* (a reload that changes memory-limit: the store follows at once) */
     atomic_store_explicit(&g_limit_default, c.enabled && c.limit_default, memory_order_relaxed);
     atomic_store_explicit(&g_limit_auto, c.enabled && c.lim.is_auto, memory_order_relaxed);
     atomic_store_explicit(&g_limit_pct, c.enabled ? c.lim.pct : 0, memory_order_relaxed);
@@ -5703,15 +5739,16 @@ static int ing_kq_rebuild(const ing_t *g) {
   const int kq = kqueue();
   if (kq < 0) return -1;
   struct kevent ev[8];
-  EV_SET(&ev[0], g->ctrl_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-  EV_SET(&ev[1], ING_EVT_CONFIG, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  EV_SET(&ev[2], ING_EVT_RESULT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  EV_SET(&ev[3], ING_EVT_REQ, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  EV_SET(&ev[4], PARK_FETCH_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  EV_SET(&ev[5], ING_EVT_HOT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  EV_SET(&ev[6], ING_EVT_DEBUG, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  EV_SET(&ev[7], ING_EVT_RECON, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  int err = kevent(kq, ev, 8, NULL, 0, NULL) != 0 ? errno : 0;
+  EV_SET(&ev[0], ING_EVT_CONFIG, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[1], ING_EVT_RESULT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[2], ING_EVT_REQ, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[3], PARK_FETCH_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[4], ING_EVT_HOT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[5], ING_EVT_DEBUG, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[6], ING_EVT_RECON, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  int n = 7;
+  if (g->ctrl_fd >= 0) EV_SET(&ev[n++], g->ctrl_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);      /* (the control socket is -1 once it was closed, on_ctrl_readable(): EBADF would refuse the whole list) */
+  int err = kevent(kq, ev, n, NULL, 0, NULL) != 0 ? errno : 0;
   if (!err && g->stream_fd >= 0) {
     EV_SET(&ev[0], g->stream_fd, EVFILT_READ, EV_ADD | (g->read_off ? EV_DISABLE : 0), 0, 0, NULL);
     EV_SET(&ev[1], g->stream_fd, EVFILT_WRITE, EV_ADD | (g->write_armed ? 0 : EV_DISABLE), 0, 0, NULL);
@@ -5729,6 +5766,15 @@ static int ing_kq_rebuild(const ing_t *g) {
   }
   return kq;
 }
+#ifdef KARIDNS_UNIT_TEST
+/* ing_kq_rebuild() of a thread with this control socket (-1: closed) and no loader streams: the new kqueue, or -1 */
+int db_ingest_test_kq_rebuild(int ctrl_fd) {
+  static ing_t t;
+  t.ctrl_fd = ctrl_fd;
+  t.stream_fd = t.fetch_fd = -1;
+  return ing_kq_rebuild(&t);
+}
+#endif
 
 /* The new kqueue to every thread that triggers events on the ingest thread's (before the old one is closed), then each of its user events once: a
  * trigger that went to the old one meanwhile is not lost (every handler takes a trigger that finds nothing: the config event looks at g_cfg_dirty,
@@ -5988,6 +6034,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   if (fetch_fd >= 0) fetch_adopt(g, fetch_fd);
   park_fetch_set_notify(g->kq);
   dbreg_cache_apply_limit(snap.memory_limit);              /* before the first batch: the startup load already keeps within it */
+  db_store_mem_limit_sync();                               /* (the store opened before the limit was known: it gets it now, not at the ticker's first round) */
   atomic_store_explicit(&g_limit_default, snap.limit_default, memory_order_relaxed);
   atomic_store_explicit(&g_limit_auto, snap.lim.is_auto, memory_order_relaxed);
   atomic_store_explicit(&g_limit_pct, snap.lim.pct, memory_order_relaxed);

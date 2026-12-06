@@ -1848,7 +1848,7 @@ int main(void) {
     }
 
     /* -- NOTIFY and UPDATE for a zone that is out of memory (until the transfer / UPDATE step of D1 they neither park nor ask for the zone nor count
-     *    for its frequency): NOTIFY is REFUSED as for a primary zone; UPDATE is checked (SOA question, the apex, allow-update from the settings
+     *    for its frequency): NOTIFY is NOERROR as for a primary zone in memory (BIND 9.20); UPDATE is checked (SOA question, the apex, allow-update from the settings
      *    kept in the element): REFUSED without allow-update, NOTAUTH for a name that is not the apex, SERVFAIL + EDE 14 where it may be made */
     {
         w.park = &table;
@@ -1859,7 +1859,7 @@ int main(void) {
         CHECK(w.n_tx == 1 && table.nwait == 0 && !park_fetch_pop(park_fetch_ring(0), &q));
         FLUSH();
         a = read_answer(sk[1]);
-        CHECK(a.got && a.id == 0x7601 && a.rcode == 5);
+        CHECK(a.got && a.id == 0x7601 && a.rcode == 0);
         OPQ(0x7602, 5, "park.test");
         CHECK(w.n_tx == 1 && table.nwait == 0 && !park_fetch_pop(park_fetch_ring(0), &q));
         FLUSH();

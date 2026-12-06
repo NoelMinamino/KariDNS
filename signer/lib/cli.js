@@ -86,7 +86,8 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
       } catch (e) { problems.push(`conninfo-file ${s['conninfo-file']}: ${e.message}`); }
     }
   } else {
-    if ((nodeVersion.split('.').map(Number)[0] ?? 0) < 22) problems.push(`database = sqlite3 needs Node 22.13 or newer (this is ${nodeVersion})`);
+    const [major = 0, minor = 0] = nodeVersion.split('.').map(Number);
+    if (major < 22 || (major === 22 && minor < 13)) problems.push(`database = sqlite3 needs Node 22.13 or newer (this is ${nodeVersion})`);
     try {
       fs.accessSync(s['sqlite-file'], fs.constants.R_OK | fs.constants.W_OK);
       const p = sqliteModeProblem(s['sqlite-file'], st.sqlite);

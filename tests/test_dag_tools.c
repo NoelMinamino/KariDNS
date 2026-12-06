@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <pthread.h>
 #include <openssl/evp.h>
 
 #include "tools/dag_internal.h"
@@ -642,6 +643,17 @@ static void test_dag_transport_helpers(void) {
     // Incomplete HTTP header
     assert(decode_http_response_body((const uint8_t *)"HTTP/1.1 200 OK\r\n", 17, resp_dec, sizeof(resp_dec)) == -1);
 
+    // Close-delimited body (no Content-Length, not chunked; RFC 7230 section 3.3.3 item 7): only the
+    // end-of-connection decode may take it, the one used while still receiving must wait.
+    const char *http_close_hdr = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    assert(decode_http_response_body_partial((const uint8_t *)http_close_hdr, strlen(http_close_hdr), resp_dec, sizeof(resp_dec)) == -1);
+    assert(decode_http_response_body((const uint8_t *)http_close_hdr, strlen(http_close_hdr), resp_dec, sizeof(resp_dec)) == 0);
+    const char *http_close_body = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd";
+    assert(decode_http_response_body_partial((const uint8_t *)http_close_body, strlen(http_close_body), resp_dec, sizeof(resp_dec)) == -1);
+    assert(decode_http_response_body((const uint8_t *)http_close_body, strlen(http_close_body), resp_dec, sizeof(resp_dec)) == 4);
+    // with framing, the partial decode is complete as soon as the body is
+    assert(decode_http_response_body_partial(http_200_cl, total_http_len, resp_dec, sizeof(resp_dec)) == dec_len);
+
     // Non-200 HTTP response
     const char *http_404 =
         "HTTP/1.1 404 Not Found\r\n"
@@ -989,6 +1001,49 @@ static uint32_t drf_diff(const uint8_t *r1, size_t l1, const uint8_t *r2, size_t
     return d.diff_flags;
 }
 
+/* external audit 2026-12 (F-14): an NS target of 255 characters or more in the authority section (four labels of 63 octets) was copied for the
+ * glue check with strncpy(..., 255) and no NUL, and the strcmp() after it read the stack bytes behind the copy.  Only MemorySanitizer or valgrind
+ * sees that (the build with -fsanitize=memory reports it before the fix); this keeps the path run, on a stack that holds 'A'. */
+static __attribute__((noinline)) void drf_poison_stack(void) {
+    volatile char junk[16384];
+    for (size_t i = 0; i < sizeof(junk); i++) junk[i] = 'A';
+}
+
+static void test_dag_replay_long_ns_target(void) {
+    printf("[TEST] DAG Tools: diff_dns_responses with an NS target of 255+ characters...\n");
+    uint8_t r1[1024], r2[1024];
+    uint8_t target[260];
+    size_t tl = 0;
+    for (int i = 0; i < 4; i++) {
+        target[tl++] = 63;
+        memset(target + tl, 'a', 63);
+        tl += 63;
+    }
+    target[tl++] = 0;                                        /* 257 octets: over the 255 of a name, and the dump of it is 256 characters */
+    uint8_t *rs[2] = { r1, r2 };
+    size_t ls[2];
+    for (int k = 0; k < 2; k++) {
+        uint8_t *b = rs[k];
+        memset(b, 0, 1024);
+        b[0] = 0x44; b[1] = 0x55; b[2] = 0x85; b[3] = 0x80;
+        b[5] = 1; b[9] = 1;                                  /* one question, one authority RR */
+        size_t off = 12 + write_uncompressed_name(b, 12, 1024, "dr.example.");
+        b[off++] = 0; b[off++] = 2; b[off++] = 0; b[off++] = 1;
+        off += write_uncompressed_name(b, off, 1024, "example.");
+        b[off++] = 0; b[off++] = 2; b[off++] = 0; b[off++] = 1;
+        b[off++] = 0; b[off++] = 0; b[off++] = 1; b[off++] = k ? 0x2D : 0x2C;   /* (the TTL differs: the bytes are not the same, the records are compared) */
+        b[off++] = (uint8_t)(tl >> 8); b[off++] = (uint8_t)tl;
+        memcpy(b + off, target, tl);
+        ls[k] = off + tl;
+    }
+    drf_poison_stack();
+    diff_result_t d;
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, ls[0], r2, ls[1], false, &d);
+    assert(!d.match);                                        /* (the TTL) */
+    printf("  -> long NS target passed.\n");
+}
+
 static void test_dag_replay_diff_edns_and_dnssec(void) {
     printf("[TEST] DAG Tools: diff_dns_responses EDNS options and DNSSEC records...\n");
     uint8_t r1[512], r2[512];
@@ -1040,6 +1095,48 @@ static void test_dag_replay_diff_edns_and_dnssec(void) {
     l2 = drf_build(r2, 0xAA, "next.example.", false, 0, 0, 0, NULL, 0);
     assert(drf_diff(r1, l1, r2, l2) & DIFF_EDNS);                                        /* EDNS against none */
     printf("  -> diff_dns_responses EDNS and DNSSEC passed.\n");
+}
+
+/* 0.7: diff_dns_responses() reads names with expand_wire_name_to_buffer() (dns_wire.c): a name over 255 octets is malformed (it was read), and an
+ * owner whose label holds a '.' is not the name of two labels (both were "a.b." before: a false match) */
+static size_t drn_resp(uint8_t *b, const uint8_t *qname, size_t qlen, const uint8_t *owner, size_t olen) {
+    memset(b, 0, 12);
+    b[0] = 0x12; b[1] = 0x34; b[2] = 0x84; b[5] = 1; b[7] = owner ? 1 : 0;
+    size_t o = 12;
+    memcpy(b + o, qname, qlen); o += qlen;
+    b[o++] = 0; b[o++] = 1; b[o++] = 0; b[o++] = 1;
+    if (owner) {
+        memcpy(b + o, owner, olen); o += olen;
+        static const uint8_t rr[] = { 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+        memcpy(b + o, rr, sizeof(rr)); o += sizeof(rr);
+    }
+    return o;
+}
+
+static void test_dag_replay_diff_names(void) {
+    printf("[TEST] DAG Tools: diff_dns_responses reads names as dns_wire.c does (255 octets, escaped labels)...\n");
+    static uint8_t r1[1024], r2[1024];
+    uint8_t big[257];
+    for (int l = 0; l < 4; l++) { big[l * 64] = 63; memset(big + l * 64 + 1, 'a', 63); }
+    big[256] = 0;
+    diff_result_t d;
+    size_t l1 = drn_resp(r1, big, sizeof(big), NULL, 0), l2 = drn_resp(r2, big, sizeof(big), NULL, 0);
+    r2[1] ^= 1;                                                       /* (another ID: not the "Identical" shortcut) */
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, l1, r2, l2, false, &d);
+    assert(!d.match && strstr(d.diff_desc, "Malformed question section"));
+    static const uint8_t q[] = { 1, 'x', 0 };
+    static const uint8_t one[] = { 3, 'a', '.', 'b', 0 }, two[] = { 1, 'a', 1, 'b', 0 };
+    l1 = drn_resp(r1, q, sizeof(q), one, sizeof(one));
+    l2 = drn_resp(r2, q, sizeof(q), two, sizeof(two));
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, l1, r2, l2, false, &d);
+    assert(d.diff_flags & DIFF_ANSWER_RRSET);
+    l2 = drn_resp(r2, q, sizeof(q), one, sizeof(one));
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, l1, r2, l2, false, &d);
+    assert(d.diff_flags == 0);
+    printf("  -> diff_dns_responses names passed.\n");
 }
 
 static void test_dag_replay_diff_flags_all_bits(void) {
@@ -1541,6 +1638,76 @@ static void test_dag_transport_tcp_connection_refused(void) {
         close(fd);
     }
     printf("  -> TCP connection refused passed.\n");
+}
+
+/* A peer that resets every connection: the send in do_tcp_exchange fails, and without +keepopen the socket must
+ * not stay open (the TC retry of +trace and +iterative goes through this function). */
+static volatile int g_reset_listener_stop;
+static void *reset_listener_thread(void *arg) {
+    int lfd = *(int *)arg;
+    while (!g_reset_listener_stop) {
+        int c = accept(lfd, NULL, NULL);
+        if (c < 0) break;
+        struct linger lg = { 1, 0 };
+        setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        close(c);
+    }
+    return NULL;
+}
+
+/* the number of open descriptors (0..1023): a leak is a growth of it, whichever numbers the other threads of the process take or give back meanwhile */
+static int open_fd_count(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++)
+        if (fcntl(fd, F_GETFD) != -1) n++;
+    return n;
+}
+
+static void test_dag_transport_tcp_exchange_send_failure_closes_socket(void) {
+    printf("[TEST] DAG Tools: do_tcp_exchange closes the socket when the send fails...\n");
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd, 64) == 0);
+    socklen_t sl = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    int port = ntohs(sa.sin_port);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, reset_listener_thread, &lfd) == 0);
+
+    query_opts_t qo;
+    memset(&qo, 0, sizeof(qo));
+    static uint8_t pkt[65000];                                  /* a big message: the send is still going on when the peer resets */
+    uint8_t resp[512];
+    (void)do_tcp_exchange("127.0.0.1", port, &qo, pkt, sizeof(pkt), resp, sizeof(resp), 2);   /* (the first call may open what the C library keeps: names, random) */
+    int before = open_fd_count();
+    for (int i = 0; i < 200; i++) {
+        (void)do_tcp_exchange("127.0.0.1", port, &qo, pkt, sizeof(pkt), resp, sizeof(resp), 2);
+    }
+    g_reset_listener_stop = 1; /* wake the accept() with one more connection */
+    int wk = socket(AF_INET, SOCK_STREAM, 0);
+    assert(wk >= 0);
+    (void)connect(wk, (struct sockaddr *)&sa, sizeof(sa));
+    close(wk);
+    pthread_join(th, NULL);
+    int after = open_fd_count();
+    if (after > before) fprintf(stderr, "open descriptors: %d before, %d after\n", before, after);
+    assert(after <= before);   /* a leaked socket is a descriptor more for each of the 200 */
+    close(lfd);
+    printf("  -> do_tcp_exchange send failure closes the socket passed.\n");
+}
+
+static void test_dag_badcookie_retry_allowed(void) {
+    printf("[TEST] DAG Tools: BADCOOKIE is retried only outside TCP mode (dig recv_done())...\n");
+    assert(dag_badcookie_retry_allowed(false, false, false));
+    assert(!dag_badcookie_retry_allowed(true, false, false));   /* +tcp, a zone transfer */
+    assert(!dag_badcookie_retry_allowed(false, true, false));   /* +tls */
+    assert(!dag_badcookie_retry_allowed(false, false, true));   /* +https */
+    printf("  -> passed.\n");
 }
 
 static void test_dag_replay_pcap_truncated_ethernet_frame(void) {
@@ -3999,7 +4166,9 @@ int main(void) {
     test_dag_transport_helpers();
     test_dag_internal_helpers();
     test_dag_replay_diff_flags_all_bits();
+    test_dag_replay_long_ns_target();
     test_dag_replay_diff_edns_and_dnssec();
+    test_dag_replay_diff_names();
     test_dnstap_other_wire_types();
     test_dag_replay_ignore_ttl_flag();
     test_dag_tsig_client_multiple_algorithms();
@@ -4027,6 +4196,8 @@ int main(void) {
     test_dag_transport_doh_http_500_internal_error();
     test_dag_transport_doh_chunked_boundary_split();
     test_dag_transport_tcp_connection_refused();
+    test_dag_transport_tcp_exchange_send_failure_closes_socket();
+    test_dag_badcookie_retry_allowed();
     test_dag_replay_pcap_truncated_ethernet_frame();
     test_dag_replay_pcap_unsupported_linktype();
     test_dag_replay_stats_summary_json_output();

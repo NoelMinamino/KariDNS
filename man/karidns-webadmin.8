@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-11-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -131,7 +131,10 @@ start, served under \fB/\fR and \fB/ui/\fR
 at the first start; the directory is made by the rc script at the start (0700)
 when it is missing and its parent exists; an existing directory is never
 changed, and a \fB.\fR or \fB..\fR component or a symbolic link in its path is
-refused
+refused; a missing one is made only when every directory above it belongs to
+root and is closed to others (0.7: \fBinstall \-d\fR follows a symbolic link and
+gives what it finds to the user; a sticky directory such as \fB/tmp\fR only with
+an entry of root below it)
 .TP 8
 the auth file, \fBauth.sqlite3\fR (SQLite3)
 \fIOwner, mode:\fR karidns-webadmin, \fB0600\fR
@@ -958,11 +961,15 @@ service karidns_webadmin reload          # SIGHUP: reads the configuration again
 \fBkaridns_webadmin_flags\fR. The script makes the directory of the TOTP key and
 \fB/var/run/karidns_webadmin\fR for the service user, sets \fBulimit \-c 0\fR,
 and starts the program under \fBdaemon \-r\fR, which starts it again 10 seconds
-after it dies (for example because the database was down at boot). \fBStandard
-error goes to /dev/null under the rc script: set \fBlog = daemon\fB (or another
-syslog facility) in the configuration file.\fR If the database is on this host,
-start it first (add its service name to \fBREQUIRE\fR in the rc script or to the
-\fBrcorder\fR of your site).
+after it dies (for example because the database was down at
+boot). \fBdaemon(8)\fR writes the pid files as the service user, so \fBservice
+karidns_webadmin reload\fR and \fBstop\fR (run as root) signal the pid of a file
+only when it is a decimal process id of a running process of the service user
+(0.7: never \fB\-1\fR, which is every process, nor a process of somebody
+else). \fBStandard error goes to /dev/null under the rc script: set \fBlog =
+daemon\fB (or another syslog facility) in the configuration file.\fR If the
+database is on this host, start it first (add its service name to \fBREQUIRE\fR
+in the rc script or to the \fBrcorder\fR of your site).
 .PP
 SIGHUP changes the rate limits, the session times, \fBrequire\-totp\fR,
 \fBpublic\-origin\fR, \fBtrusted\-proxy\fR, \fBscrypt\-ln\fR and
