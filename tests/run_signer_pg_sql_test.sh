@@ -1,0 +1,151 @@
+#!/bin/sh
+# run_signer_pg_sql_test.sh - the SQL of karidns-signer's PostgreSQL side (signer/lib/db_pg.js) against a real server, with the npm package `pg`
+# (0.7, external audit F-16, F-17, F-48, F-49, F-50, F-69).  signer/test/db_pg.test.js checks the statements against a fake client; this runs them:
+#   - catchUp() with an SOA whose third word has 21 digits (disabled, and enabled) answers instead of failing with "out of range for type bigint"
+#     (the scan runs first in every pass of the daemon), and a disabled SOA row is not compared;
+#   - the advisory lock of a zone is the same for an instance without `schema` and one with `schema = public` (current_schema());
+#   - finishRequest(failed) keeps the note of the keys an earlier step stored, and storedKeysNote() finds it; insertKeys() with an answer finishes
+#     a request of kind add in the statement that inserts its key;
+#   - recordSuccess() takes signed_at from the server's clock (the one of karidns_changes.changed_at), not from the signer's;
+#   - the change log is read in pages (more, the cursor moves when a drain ends, every row once) and a log pruned past the cursor is a gap.
+# SKIP (exit 0, with the reason) without node 22, signer/node_modules/pg (npm ci in signer/) or a PostgreSQL server (tests/db/pg_lib.sh).
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" || exit 1
+
+NODE=${NODE:-node}
+command -v "$NODE" >/dev/null 2>&1 || { echo "SKIP: node is not installed"; exit 0; }
+"$NODE" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' || { echo "SKIP: node 22 or newer is needed"; exit 0; }
+[ -d signer/node_modules/pg ] || { echo "SKIP: signer/node_modules/pg is missing (run npm ci in signer/)"; exit 0; }
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_sigsql.XXXXXX") || exit 1
+chmod 755 "$T"
+. "$ROOT/tests/db/pg_lib.sh"
+cleanup() { pg_cleanup; rm -rf "$T"; }
+trap cleanup EXIT INT TERM
+pg_setup sigsql || exit 0
+
+pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null || { echo "  [FAIL] cannot create the schema"; exit 1; }
+pq "INSERT INTO domains (name, type) VALUES ('a.test', 'NATIVE');
+    INSERT INTO records (domain_id, name, type, content, ttl, disabled) SELECT id, 'a.test', 'SOA', 'ns1.a.test h.a.test 5 7200 3600 1209600 300', 300, false FROM domains WHERE name = 'a.test';
+    INSERT INTO records (domain_id, name, type, content, ttl, disabled) SELECT id, 'a.test', 'SOA', 'ns1.a.test h.a.test 123456789012345678901 7200 3600 1209600 300', 300, true FROM domains WHERE name = 'a.test';
+    INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, next_due) SELECT id, now() + interval '1 hour', 5, now() + interval '1 day' FROM domains WHERE name = 'a.test'" > /dev/null || { echo "  [FAIL] cannot fill the database"; exit 1; }
+
+# the server as psql reaches it: node's pg does not read psql's defaults (it would try TCP localhost:5432); the UNIX socket
+# directory and port of the server, as run_signer_pg_test.sh names them
+PGSOCK=$(pq "SHOW unix_socket_directories" | cut -d, -f1)
+PGPORT_=$(pq "SHOW port")
+# and the role psql connects as (su -m keeps USER=root in the environment, which pg would take as the role)
+PGROLE_=$(pq "SELECT current_user")
+cat > "$T/t.mjs" <<EOF
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { PgDb } from '$ROOT/signer/lib/db_pg.js';
+const pg = createRequire('$ROOT/signer/package.json')('pg');
+let pass = 0, fails = 0;
+const check = async (d, fn) => { try { await fn(); pass++; console.log('  [ OK ] ' + d); } catch (e) { fails++; console.log('  [FAIL] ' + d + ': ' + e.message.replace(/\s+/g, ' ').slice(0, 400)); } };
+const conn = { host: '$PGSOCK', port: $PGPORT_, user: '$PGROLE_', database: '$PGDB' };
+const db = new PgDb({ Client: pg.Client, conn, schema: undefined });
+const db2 = new PgDb({ Client: pg.Client, conn, schema: 'public' });
+await db.open();
+await db2.open();
+const q = async (t, p) => (await db.c.query(t, p)).rows;
+const A = (await q("SELECT id FROM domains WHERE name = 'a.test'"))[0].id;
+await check('catchUp answers with an SOA of 21 digits (a disabled row): no out-of-range cast', async () => assert.deepEqual(await db.catchUp(), []));
+await q("UPDATE records SET disabled = false WHERE content LIKE '% 123456789012345678901 %'");
+await check('...and with such an enabled row (not a serial: not compared, no error)', async () => assert.deepEqual(await db.catchUp(), []));
+await q("UPDATE records SET disabled = true WHERE content LIKE '% 123456789012345678901 %'");
+await q("UPDATE records SET disabled = true WHERE content LIKE '% 5 7200 %'");
+await q("INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (\$1, 'a.test', 'SOA', 'ns1.a.test h.a.test 6 7200 3600 1209600 300', 300, false)", [A]);
+await q("DELETE FROM karidns_changes");
+await check('a changed serial of the enabled SOA is still found (the disabled rows are not)', async () => assert.deepEqual(await db.catchUp(), [A]));
+await check('the zone lock: schema unset and schema = public are one lock', async () => {
+  assert.equal(await db.tryLock(A), true);
+  assert.equal(await db2.tryLock(A), false);
+  await db.unlock(A);
+  assert.equal(await db2.tryLock(A), true);
+  await db2.unlock(A);
+});
+await q("INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (\$1, 'enable', 13, 'csk')", [A]);
+let req = (await q("SELECT max(id)::int AS m FROM karidns_key_requests"))[0].m;
+const w = await db.insertKeys(A, [{ flags: 257, content: 'Private-key-format: v1.3' }], req);
+await check('finishRequest(failed) keeps the note of the stored keys in front of the new message', async () => {
+  await db.finishRequest(req, 'failed', 'the zone kept changing while it was signed');
+  const r = (await q('SELECT state, message FROM karidns_key_requests WHERE id = \$1', [req]))[0];
+  assert.equal(r.state, 'failed');
+  assert.equal(r.message, 'the zone is not signed, the new keys are kept (stored keys: cryptokeys ' + w.ids.join(',') + '; a new enable request of the zone signs with them): the zone kept changing while it was signed');
+  assert.equal(await db.storedKeysNote(A), r.message);
+});
+await q("INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (\$1, 'add', 13, 'zsk')", [A]);
+req = (await q("SELECT max(id)::int AS m FROM karidns_key_requests"))[0].m;
+await check('insertKeys with an answer: the add request is done in the statement of its key', async () => {
+  await db.insertKeys(A, [{ flags: 256, content: 'Private-key-format: v1.3' }], req, 'key 9 (algorithm 13, flags 256) added');
+  const r = (await q('SELECT state, message, done_at IS NOT NULL AS d FROM karidns_key_requests WHERE id = \$1', [req]))[0];
+  assert.deepEqual(r, { state: 'done', message: 'key 9 (algorithm 13, flags 256) added', d: true });
+  await db.finishRequest(req, 'done', 'again');
+  assert.equal((await q('SELECT message FROM karidns_key_requests WHERE id = \$1', [req]))[0].message, 'key 9 (algorithm 13, flags 256) added', 'a done request is not written again');
+});
+await check('a retry after a commit whose reply was lost inserts no second key (add: done; enable: the note names them)', async () => {
+  const n = async () => Number((await q('SELECT count(*)::int AS n FROM cryptokeys'))[0].n);
+  const k = await n();
+  const w2 = await db.insertKeys(A, [{ flags: 256, content: 'Private-key-format: v1.3' }], req, 'again');
+  assert.deepEqual([w2.already, w2.ids], [true, []]);
+  await q("INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (\$1, 'enable', 13, 'csk')", [A]);
+  const r5 = (await q("SELECT max(id)::int AS m FROM karidns_key_requests"))[0].m;
+  const w5 = await db.insertKeys(A, [{ flags: 257, content: 'K5' }], r5);
+  const again = await db.insertKeys(A, [{ flags: 257, content: 'K5' }], r5);
+  assert.deepEqual([again.already, again.ids], [true, w5.ids]);
+  assert.equal(await n(), k + 1);
+  await db.finishRequest(r5, 'failed', null);
+  assert.equal((await q('SELECT message FROM karidns_key_requests WHERE id = \$1', [r5]))[0].message,
+    'the zone is not signed, the new keys are kept (stored keys: cryptokeys ' + w5.ids[0] + '; a new enable request of the zone signs with them): ', 'a missing message: as on SQLite3');
+});
+await check("recordSuccess: signed_at from the server's clock, not the signer's", async () => {
+  await db.recordSuccess(A, { signedAt: 1, serial: 6, minExpire: null, nextDue: 2000000000, durationMs: 1 });
+  const r = (await q('SELECT abs(extract(epoch FROM signed_at) - extract(epoch FROM now())) < 5 AS near, signed_serial FROM karidns_signer_state WHERE domain_id = \$1', [A]))[0];
+  assert.deepEqual(r, { near: true, signed_serial: '6' });
+});
+await check('the change log in pages: more, every row once, the cursor moves when the drain ends', async () => {
+  db.changesPage = 2;
+  let cursor = await db.changesStart();
+  const before = Number((await q('SELECT coalesce(max(seq), 0)::text AS m FROM karidns_changes'))[0].m);
+  for (let i = 0; i < 5; i++) await q('UPDATE records SET ttl = ttl + 1 WHERE domain_id = \$1 AND NOT disabled', [A]);
+  const got = [];
+  const mores = [];
+  for (let i = 0; i < 10; i++) {
+    const r = await db.changesSince(cursor);
+    got.push(...r.rows.map((x) => x.seq));
+    mores.push(r.more);
+    assert.equal(r.gap, false);
+    if (!r.more) { assert.notEqual(r.cursor, cursor); cursor = r.cursor; break; }
+    assert.equal(r.cursor, cursor, 'the cursor stays within a drain');
+  }
+  assert.deepEqual(mores, [true, true, false]);
+  const all = (await q('SELECT seq::text FROM karidns_changes WHERE seq > \$1 ORDER BY seq', [before])).map((x) => Number(x.seq));
+  assert.deepEqual(got, all);
+  assert.equal(all.length, 5);
+  const again = await db.changesSince(cursor);
+  assert.deepEqual(again.rows, [], 'nothing twice');
+  db.cursor = again.cursor;
+});
+await check('a change log pruned past the cursor is a gap', async () => {
+  const cursor = await db.changesStart();
+  await q('UPDATE records SET ttl = ttl + 1 WHERE domain_id = \$1 AND NOT disabled', [A]);
+  await q('DELETE FROM karidns_changes WHERE seq < (SELECT max(seq) FROM karidns_changes)');
+  const c2 = await db.changesStart();
+  await q('UPDATE records SET ttl = ttl + 1 WHERE domain_id = \$1 AND NOT disabled', [A]);
+  await q('DELETE FROM karidns_changes WHERE seq < (SELECT max(seq) FROM karidns_changes)');
+  assert.equal((await db.changesSince(c2)).gap, true);
+  void cursor;
+});
+await db.close();
+await db2.close();
+console.log('');
+console.log('=== run_signer_pg_sql_test: ' + fails + ' failed, ' + pass + ' passed ===');
+process.exit(fails ? 1 : 0);
+EOF
+if [ -n "$PG_AS" ]; then
+    su -m "$PG_AS" -c "$NODE $T/t.mjs"
+else
+    "$NODE" "$T/t.mjs"
+fi

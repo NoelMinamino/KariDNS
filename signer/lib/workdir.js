@@ -55,9 +55,10 @@ export function wipeDir(dir) {
 
 let seq = 0;
 
-// <work>/<zone>.<pid>.<n>, 0700, exclusive
+// <work>/<zone>.<pid>.<n>, 0700, exclusive.  The zone part is cut to 200 octets: a file name has at most 255 (NAME_MAX), and the name only has to be
+// recognisable (wipeStale goes by the form and the pid).
 export function makeZoneDir(work, zone) {
-  const name = canonicalZone(zone);
+  const name = canonicalZone(zone).slice(0, 200);
   for (let tries = 0; tries < 100; tries++) {
     const dir = path.join(work, `${name}.${process.pid}.${++seq}`);
     try {
