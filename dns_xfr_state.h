@@ -81,7 +81,8 @@ enum { XFR_UP_STATE = 0, XFR_UP_PUT = 1 };
 int  xfr_uptodate_action(bool have_rec, uint8_t rec_state, uint16_t rec_flags, uint32_t rec_serial, uint32_t serial);
 /* a failure write is left out when it would change nothing but the attempt time (the settings id and the kind compared too) and the attempt on disk is younger than retry */
 bool xfr_failure_skip(const xfr_state_t *old, const xfr_state_t *upd, time_t now, uint32_t retry);
-/* next_check after a restore (4.5, D3): 0 (at the first tick), or after a recent failed attempt last_attempt + retry, never later than the deadline (0: none) */
+/* next_check after a restore (4.5, D3): 0 (at the first tick), or after a recent failed attempt last_attempt + retry, never later than the deadline (0: none);
+ * a last_attempt more than XFR_CLOCK_SLACK seconds ahead of now (the clock went back) counts as now */
 time_t xfr_restore_next_check(const xfr_state_t *s, uint32_t retry, time_t deadline, time_t now);
 
 /* R1 (D5, P4): the settings a primary sent with a zone (Extended AXFR version 3) are kept in the store's settings.dat as a second kind of text, beside the settings of the database

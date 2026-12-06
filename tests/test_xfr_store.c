@@ -280,6 +280,11 @@ static void test_rules(void) {
   CHECK_EQ(xfr_restore_next_check(&s, 60, 1020, 1000), 1020);              /* (never later than the deadline) */
   CHECK_EQ(xfr_restore_next_check(&s, 5, 0, 1000), 0);                    /* (the retry is over) */
   CHECK_EQ(xfr_restore_next_check(&s, 60, 999, 1000), 0);
+  /* F-57: an attempt time far in the future (the clock went back): taken as now, so the retry is now + retry, not the deadline (SOA EXPIRE) */
+  s.last_attempt = 1000 + XFR_CLOCK_SLACK + 1;
+  CHECK_EQ(xfr_restore_next_check(&s, 60, 1000 + 86400, 1000), 1060);
+  s.last_attempt = 1000 + XFR_CLOCK_SLACK;                                 /* (within the slack: kept) */
+  CHECK_EQ(xfr_restore_next_check(&s, 60, 1000 + 86400, 1000), 1000 + XFR_CLOCK_SLACK + 60);
 }
 
 /* P4 (R1, D5): the key of a received settings text in settings.dat, against the keys of the database zones; the form a build that does not know the kind reads (14, downgrade) */
