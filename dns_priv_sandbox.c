@@ -375,7 +375,7 @@ bool limit_server_socket_rights(int fd, bool is_listening_tcp) {
                     CAP_GETSOCKOPT, CAP_SETSOCKOPT, CAP_SHUTDOWN,
                     CAP_GETSOCKNAME, CAP_GETPEERNAME);
   bool ok = limit_fd_rights(fd, &rights, is_listening_tcp ? "listening socket" : "server socket");
-  if (ok) limit_fd_fcntls(fd, CAP_FCNTL_GETFL | CAP_FCNTL_SETFL, "server socket");   /* O_NONBLOCK is all the server sets */
+  if (ok && is_listening_tcp) limit_fd_fcntls(fd, CAP_FCNTL_GETFL | CAP_FCNTL_SETFL, "server socket");   /* O_NONBLOCK is all the server sets (the other set has no CAP_FCNTL: nothing to limit) */
   return ok;
 }
 

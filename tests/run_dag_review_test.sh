@@ -102,6 +102,19 @@ perl -e '
 "$DAG" --replay "$W/ns.pcap" --server1 "127.0.0.1:$P4" --timeout-ms 1000 > "$W/r3.out" 2> "$W/r3.err"
 kari_wait_log "$W/good.log" '^Q ns-pcap.example.test. 1 udp' 5 || fail "nanosecond pcap: the query was not replayed: $(cat "$W/r3.err" | head -3)"
 pass "replay: pcapng refused before sending, nanosecond pcap read"
+# external audit 2026-12 (F-68): the capture path in the JSON summary is escaped (RFC 8259 section 7)
+cp "$W/ns.pcap" "$W/q\"x.pcap"
+"$DAG" --replay "$W/q\"x.pcap" --compare-recorded --server1 "127.0.0.1:$P4" --timeout-ms 300 --output json > "$W/rj.out" 2> "$W/rj.err"
+grep -qF "\"source\": \"$W/q\\\"x.pcap\"," "$W/rj.out" || fail "replay JSON: the path with a quote is not escaped: $(cat "$W/rj.out" | head -12)"
+if perl -MJSON::PP -e 1 2>/dev/null; then
+    perl -MJSON::PP -e 'local $/; my $j = JSON::PP->new->decode(<STDIN>); exit($j->{recorded}{source} =~ /q"x\.pcap$/ ? 0 : 1)' < "$W/rj.out" 2>/dev/null || \
+        fail "replay JSON: not valid JSON, or the path is not the one given"
+fi
+BADU=$(printf 'u\377x')   # a byte that is no UTF-8: ÿ in the JSON string, not the raw byte
+cp "$W/ns.pcap" "$W/$BADU.pcap"
+"$DAG" --replay "$W/$BADU.pcap" --compare-recorded --server1 "127.0.0.1:$P4" --timeout-ms 300 --output json > "$W/rj2.out" 2> "$W/rj2.err"
+grep -q 'u\\u00ffx\.pcap' "$W/rj2.out" || fail "replay JSON: a byte that is no UTF-8 is not escaped: $(grep source "$W/rj2.out" | od -c | head -3)"
+pass "replay: the JSON summary escapes the capture path"
 
 # ---------------------------------------------------------------- T2-L1
 printf 'www.example.test A\n' > "$W/q1.txt"
@@ -126,6 +139,40 @@ if command -v openssl >/dev/null 2>&1 &&
         --timeout-ms 1000 > "$W/r8.out" 2> "$W/r8.err"
     grep -q "verification" "$W/r8.err" && fail "+tls-ca with the right CA and name: $(cat "$W/r8.err")"
     pass "replay tls: +tls-ca verifies the CA and the name (openssl s_server)"
+    # external audit 2026-12 (F-68): each line of a dag -f batch has the CA file of its own.  A TLS context shared by the lines kept the
+    # CA of the line before, so a line with +tls-ca=<another CA> was verified against both and passed
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' \
+        "$W/c.pem" "$W/other.pem" > "$W/batch_tls.txt"
+    "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls.txt" > "$W/r9.out" 2> "$W/r9.err"
+    [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r9.err")" -eq 1 ] || \
+        fail "dag -f batch: the line with another CA was not refused (once): $(cat "$W/r9.err")"
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' "$W/other.pem" > "$W/batch_tls2.txt"
+    "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls2.txt" > "$W/r10.out" 2> "$W/r10.err"
+    grep -q "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r10.err" || fail "dag +tls-ca with another CA alone: no failure: $(cat "$W/r10.err")"
+    pass "dag -f batch: the CA file of a line does not carry over to the next"
+    # the same with +keepopen: the cached connection of a line is for the same TLS settings only (CA file, certificate, host name, DoT / DoH)
+    # (a server that answers: only an answered connection is kept)
+    if perl -MIO::Socket::SSL -e 1 2>/dev/null; then
+        P7=$(kari_port 6 25737)
+        perl "$DIR/mock_dot_echo_server.pl" "$P7" "$W/c.pem" "$W/k.pem" > "$W/dot_echo.log" 2>&1 &
+        PIDS="$PIDS $!"
+        kari_wait_log "$W/dot_echo.log" '^ready' 10 || fail "the DoT echo server did not start: $(cat "$W/dot_echo.log")"
+        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\nwww.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\n' \
+            "$W/c.pem" "$W/other.pem" > "$W/batch_tls3.txt"
+        "$DAG" @127.0.0.1 -p "$P7" -f "$W/batch_tls3.txt" > "$W/r11.out" 2> "$W/r11.err"
+        grep -q "status: NOERROR" "$W/r11.out" || fail "dag -f +keepopen: the first line was not answered: $(cat "$W/r11.out" "$W/r11.err" | head -8)"
+        [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P7 failed" "$W/r11.err")" -eq 1 ] || \
+            fail "dag -f batch with +keepopen: the line with another CA reused the connection (or none failed): $(cat "$W/r11.err")"
+        pass "dag -f batch: a +keepopen connection is not reused for other TLS settings"
+        # +proxy is part of what the connection was made with: the line with a PROXY header is a connection of its own (its handshake fails here: the server has no PROXY header to read)
+        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\nwww.example.test A +tls +keepopen +proxy=192.0.2.1#1234-192.0.2.2#853 +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\n' \
+            "$W/c.pem" "$W/c.pem" > "$W/batch_tls4.txt"
+        "$DAG" @127.0.0.1 -p "$P7" -f "$W/batch_tls4.txt" > "$W/r12.out" 2> "$W/r12.err"
+        grep -q "TLS handshake with 127.0.0.1#$P7 failed" "$W/r12.err" || fail "dag -f +keepopen: a line with +proxy took the connection of the line before: $(cat "$W/r12.err")"
+        pass "dag -f batch: a +keepopen connection is not reused for another +proxy"
+    else
+        echo "SKIP: the +keepopen batch case (no IO::Socket::SSL)"
+    fi
 else
     echo "SKIP: the +tls-ca part with a TLS server (no openssl)"
 fi

@@ -112,7 +112,13 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
 Packages: `pkg add` the 0.7 packages. An installation keeps its `karidns.conf` and with it the user it names
 (`bind`, `named` or `karidns`); the rc scripts never change an existing `/var/log/named`, signer work directory or
 WebAdmin key directory (#181). If a directory is missing the start is refused and says what to set
-(`karidns_log_owner`). **Order with the signer and the WebAdmin**: `karidns-signer` and `karidns-webadmin` require
+(`karidns_log_owner`). **The signer's work directory**: every directory above it must now belong to root and be
+closed to others; an earlier rc script made `/var/db/karidns-signer` the signer user's. The 0.7 package's
+post-install script gives that directory (only it, not the `work` directory below it) to root:wheel, mode 0755; an
+installation from source does it by hand, else the start stops with the fix: `chown root:wheel /var/db/karidns-signer;
+chmod 0755 /var/db/karidns-signer` ([karidns-signer.md](karidns-signer.md), "Setup"). **Several signers on one
+PostgreSQL database**: the zone lock of 0.7 names the schema as the server resolves it; an older signer without
+`schema` takes another lock for the same zone, so upgrade every signer instance of a database together. **Order with the signer and the WebAdmin**: `karidns-signer` and `karidns-webadmin` require
 `karidns-zone` from a 0.7 database package: `pkg add` the database package first, or `pkg upgrade` (the table in
 [distribution.md](distribution.md), 2.6 "The signer package").
 
@@ -181,7 +187,13 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     (`db/karidns_writer_role.pgsql.sql`, `db/karidns_signer_role.pgsql.sql`, `db/karidns_check_role.pgsql.sql`):
     they add the table `karidns_auth.preferences`, the function `karidns_auth.group_tokens()`, an ordered
     `karidns_changes` write, and on PostgreSQL 17+ the `MAINTAIN` privilege on `records` for the writer, signer and
-    API roles (not the check role) so that `karidns-zone` can run `ANALYZE` after a large import;
+    API roles (not the check role) so that `karidns-zone` can run `ANALYZE` after a large import; applying the file
+    again also remakes the never-commit triggers of the check role, so that on PostgreSQL 16 and later an owner that
+    created the roles with `CREATEROLE` is no longer taken for the check role, the signer or the API
+    ([karidns-dbloader.md](karidns-dbloader.md), "Roles (PostgreSQL)"). Apply it again also after every later
+    `pg_upgrade` from PostgreSQL 15 or older to 16 or newer (the condition of those triggers is chosen when they are
+    made). No KariDNS role needs temporary tables:
+    `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
   - SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql` and `db/karidns_auth.sqlite3.sql` (the
     auth file gets the table `preferences` and its audit triggers).
 - Until the SQL is applied `karidns-webadmin --check` and the service refuse to start with `missing tables:

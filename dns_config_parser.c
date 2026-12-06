@@ -840,9 +840,18 @@ static const char *key_secret_of(const token_ctx_t *ctx, const server_config_t *
   return NULL;
 }
 
+/* The secret text is the shipped sample's (white space round it is no other secret: EVP_DecodeBlock() skips it). */
+static bool secret_is_placeholder(const char *s) {
+  if (!s) return false;
+  while (isspace((unsigned char)*s)) s++;
+  size_t n = strlen(s), pl = strlen(KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+  while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+  return n == pl && memcmp(s, KARIDNS_SAMPLE_SECRET_PLACEHOLDER, pl) == 0;
+}
+
 static bool key_placeholder_used(token_ctx_t *ctx, const server_config_t *cfg, const char *where, const char *name) {
   const char *s = key_secret_of(ctx, cfg, name);
-  if (!s || strcmp(s, KARIDNS_SAMPLE_SECRET_PLACEHOLDER) != 0) return false;
+  if (!secret_is_placeholder(s)) return false;
   syslog(LOG_ERR, "[Config] %s: key '%.64s' is used here but its secret is still the sample placeholder; "
          "replace it with the output of 'openssl rand -base64 32'", where, name);
   cfg_diag(ctx, DIAG_ERROR, DC_CONF_TSIG_SECRET_PLACEHOLDER_USED, "%s: key '%.64s' is used here but its secret is still the sample placeholder; "
@@ -3463,7 +3472,7 @@ static int parse_alerts_block(token_ctx_t *ctx, alerts_config_t *a, bool in_zone
     if (!numeric) {
       rc = alerts_error(ctx, DC_CONF_ALERTS_RANGE, what, "%s: '%.64s' is not a number", key, val);
     } else if (is_interval) {
-      if (d != (double)(uint32_t)d || d < ALERT_INTERVAL_MIN || d > ALERT_INTERVAL_MAX)
+      if (d < ALERT_INTERVAL_MIN || d > ALERT_INTERVAL_MAX || d != (double)(uint32_t)d)   /* (the range first: the cast of a value outside uint32_t is undefined) */
         rc = alerts_error(ctx, DC_CONF_ALERTS_RANGE, what, "interval %s is outside %d..%d seconds", val, ALERT_INTERVAL_MIN, ALERT_INTERVAL_MAX);
       else
         a->interval = (uint32_t)d;
@@ -5366,7 +5375,12 @@ static tsig_key_t *parse_key_block(token_ctx_t *ctx) {
         /* EVP_DecodeBlock() skips leading and trailing white space: the '=' are counted on the text without it */
         int padding = b64_padding(val, slen);
         tsig->secret_decoded_len = len - padding;
-        if (strcmp(val, KARIDNS_SAMPLE_SECRET_PLACEHOLDER) == 0) {
+        if (tsig->secret_decoded_len <= 0) {   /* "   ": no key at all (an HMAC over an empty key is no secret) */
+          syslog(LOG_ERR, "[Config] key '%s': secret has no base64 data", tsig->name);
+          cfg_diag(ctx, DIAG_ERROR, DC_CONF_TSIG_SECRET_BASE64, "key '%s': secret has no base64 data\n", tsig->name);
+          goto fail;
+        }
+        if (secret_is_placeholder(val)) {
           syslog(LOG_WARNING, "[Config] key '%s': secret is still the sample placeholder; "
                  "replace it with the output of 'openssl rand -base64 32'", tsig->name);
           cfg_diag(ctx, DIAG_WARNING, DC_CONF_TSIG_SECRET_PLACEHOLDER, "key '%s': secret is still the sample placeholder; "
@@ -8614,7 +8628,7 @@ static int control_keys_resolve(token_ctx_t *ctx, server_config_t *cfg) {
       aml_report(ctx, k->loc, "control-channel keys", "key '%.64s' has an empty secret", k->name);
       return -1;
     }
-    if (def->secret && strcmp(def->secret, KARIDNS_SAMPLE_SECRET_PLACEHOLDER) == 0) {
+    if (secret_is_placeholder(def->secret)) {
       aml_report(ctx, k->loc, "control-channel keys", "key '%.64s': the secret is still the sample placeholder; "
                  "replace it with the output of 'openssl rand -base64 32'", k->name);
       return -1;
@@ -9953,7 +9967,16 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             }
             int padding = b64_padding(config->control.secret, slen);
             config->control.secret_decoded_len = len - padding;
-            if (strcmp(config->control.secret, KARIDNS_SAMPLE_SECRET_PLACEHOLDER) == 0) {
+            if (config->control.secret_decoded_len <= 0) {
+              syslog(LOG_ERR, "[Config] control-channel: secret has no base64 data");
+              cfg_diag(ctx, DIAG_ERROR, DC_CONF_TSIG_SECRET_BASE64, "control-channel: secret has no base64 data\n");
+              free(key_prop);
+              free_secret_str(config->control.secret);
+              config->control.secret = NULL;
+              config->control.secret_decoded_len = 0;
+              return -1;
+            }
+            if (secret_is_placeholder(config->control.secret)) {
               /* anyone who has read the sample can sign a control command with it: not a warning but an error */
               syslog(LOG_ERR, "[Config] control-channel: secret is still the sample placeholder; "
                      "replace it with the output of 'openssl rand -base64 32'");
@@ -10170,6 +10193,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
                 z->domain, zx->tsig_key);
         return -1;
       }
+      if (zx->tsig_key && key_placeholder_used(ctx, config, "zone tsig-key", zx->tsig_key)) return -1;
       /* allow-transfer key: 存在しないキー名は起動失敗 */
       for (int i = 0; i < zx->tsig_keys_count; i++) {
         if (!key_is_defined(ctx, config, zx->tsig_keys[i])) {

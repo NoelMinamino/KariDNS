@@ -32,6 +32,8 @@
 #include <stdbool.h>
 #include <syslog.h>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/event.h>
 #include <sys/uio.h>
 
 #include "../dns_config_parser.h"
@@ -460,7 +462,63 @@ static void *yield_worker(void *arg) {
     return NULL;
 }
 
+/* the output queues of the two streams (outq_room()): a reader that takes most but never all of what is queued keeps the buffer at the size of the queued bytes, not of everything ever queued
+ * (0.7 review: the fetch stream's queue grew without bound behind such a reader) */
+static void test_outq_room(void) {
+    printf("[the output queue keeps no dead head]\n");
+    extern bool db_ingest_test_outq_room(uint8_t **buf, size_t *len, size_t *off, size_t *cap, size_t add);
+    uint8_t *buf = NULL;
+    size_t len = 0, off = 0, cap = 0, maxcap = 0;
+    bool ok = true;
+    for (int i = 0; i < 20000 && ok; i++) {
+        ok = db_ingest_test_outq_room(&buf, &len, &off, &cap, 1000);
+        if (!ok) break;
+        memset(buf + len, (int)(i & 0xff), 1000);
+        len += 1000;
+        off += len - off > 1500 ? len - off - 600 : 900;             /* (the reader leaves 100 .. 600 bytes behind every time: the queue never drains whole) */
+        if (cap > maxcap) maxcap = cap;
+    }
+    CHECK(ok);
+    CHECK_MSG(maxcap <= 8192, "the buffer grew to %zu bytes for at most 1600 queued", maxcap);
+    /* the live bytes are kept in order across the move */
+    len = off = 0;
+    CHECK(db_ingest_test_outq_room(&buf, &len, &off, &cap, 3000));
+    for (int i = 0; i < 3000; i++) buf[i] = (uint8_t)(i % 251);
+    len = 3000;
+    off = 2000;
+    CHECK(db_ingest_test_outq_room(&buf, &len, &off, &cap, cap - 500));
+    CHECK(off == 0 && len == 1000);
+    bool same = true;
+    for (int i = 0; i < 1000; i++) same = same && buf[i] == (uint8_t)((2000 + i) % 251);
+    CHECK(same);
+    free(buf);
+}
+
+/* the new kqueue of an ingest thread whose wait failed (ing_kq_rebuild()) is made after the control socket was closed too (0.7 review: its -1 was registered, kevent() refused the whole
+ * list with EBADF and every later rebuild failed) */
+static void test_kq_rebuild(void) {
+    printf("[a new kqueue for the ingest thread, with and without the control socket]\n");
+    extern int db_ingest_test_kq_rebuild(int ctrl_fd);
+    int sp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp) == 0);
+    int kq = db_ingest_test_kq_rebuild(sp[1]);
+    CHECK(kq >= 0);
+    if (kq >= 0) close(kq);
+    kq = db_ingest_test_kq_rebuild(-1);
+    CHECK_MSG(kq >= 0, "the rebuild with a closed control socket failed: %s", strerror(errno));
+    if (kq >= 0) {
+        struct kevent t;                                  /* (the user events of the list are there: a trigger finds them) */
+        EV_SET(&t, PARK_FETCH_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+        CHECK(kevent(kq, &t, 1, NULL, 0, NULL) == 0);
+        close(kq);
+    }
+    close(sp[0]);
+    close(sp[1]);
+}
+
 int main(void) {
+    test_outq_room();
+    test_kq_rebuild();
     printf("[the Backend side of the fetch stream]\n");
     static server_config_t cfg;
     int prc = parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; }; };\n"
@@ -1452,6 +1510,35 @@ int main(void) {
     }
     CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && k.failed);
     CHECK(zdir_entry(elem_of("default", "r.test.")) == NULL);
+    /* the profiles are valid for the zone that follows them (0.7 review): p1, sent before an earlier zone, is not there for the next one (it is refused, never given an old text) ... */
+    CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+    CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
+    {
+        zone_image_t *img = zi_zone("r.test.", 9, NULL, NULL, 0);
+        zi_zone_msgs(&e, 0, "r.test.", 11, 9, img, m.u.fetch_req.request_id, NULL, "p1", 0, 9);
+        zone_image_free(img);
+        ch_send(f[0], &e);
+    }
+    CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && k.failed);
+    CHECK(zdir_entry(elem_of("default", "r.test.")) == NULL);
+    /* ... and so the bound of the profile table (4096 names) is per zone, not for the life of the stream: more than 4096 zones, each with a profile of its own name, keep the stream open */
+    zone_image_t *uimg = zi_zone("u.test.", 3, NULL, NULL, 0);
+    for (int i = 0; i < 4200; i++) {
+        char pn[24];
+        snprintf(pn, sizeof(pn), "q%d", i);
+        kdb_enc_begin(&e, KDB_T_PROFILE);
+        kdb_enc_str(&e, 1, pn); kdb_enc_str(&e, 2, "notify no;");
+        kdb_enc_end(&e);
+        ch_send(f[0], &e);
+        zi_zone_msgs(&e, 0, "u.test.", 3, 3, uimg, 424240, NULL, pn, 0, 9);  /* (a request id that is not in flight: the zone is read through and thrown away) */
+        ch_send(f[0], &e);
+    }
+    zone_image_free(uimg);
+    CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+    CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);                    /* (the fetch stream is still the Backend's: a request goes out on it) */
+    send_zone(f[0], &e, 0, "r.test.", 9, m.u.fetch_req.request_id, 11);
+    CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && !k.failed);
+    evict("r.test.");
 
     /* -- a zone nobody asked for (a request id that is not in flight, and a request that wanted a summary) is thrown away */
     send_zone(f[0], &e, 0, "u.test.", 3, 424242, 99);

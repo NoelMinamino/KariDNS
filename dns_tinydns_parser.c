@@ -7,6 +7,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include "dns_log.h"
@@ -387,6 +388,18 @@ static dns_record_t *tinydns_new_record(zone_arena_t *arena, parse_context_t *ct
     return rec;
 }
 
+/* The value of a field that is decimal digits only (checked by the caller), read over its length: the fields are slices of the line, not C
+ * strings (strtoul() ran on as far as a non-digit: safe only while the next byte is the ':' or the end of the text).  Saturates. */
+static unsigned long tinydns_dec(const char *field, size_t len) {
+    unsigned long v = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned d = (unsigned)(field[i] - '0');
+        if (v > (ULONG_MAX - d) / 10) return ULONG_MAX;
+        v = v * 10 + d;
+    }
+    return v;
+}
+
 /* D13 (review low L4 dns_tinydns_parser.c [1]): a TTL (or SOA time) field is decimal digits and nothing else.  strtoul() read "abc" as 0 and a
  * signed "-1" as a huge value; an empty field keeps the default of the line (the callers test the length first).  Larger numbers saturate
  * and are cut to 2147483647 by tinydns_new_record() (RFC 8767 s4). */
@@ -402,7 +415,7 @@ static bool tinydns_ttl_field(parse_context_t *ctx, const char *line_start, cons
         }
         return false;
     }
-    *out = strtoul(field, NULL, 10);
+    *out = tinydns_dec(field, len);
     return true;
 }
 
@@ -413,7 +426,7 @@ static bool tinydns_num_field(parse_context_t *ctx, const char *line_start, cons
     bool ok = len > 0 && len <= 10;
     for (size_t i = 0; i < len && ok; i++)
         if (!isdigit((unsigned char)field[i])) ok = false;
-    unsigned long v = ok ? strtoul(field, NULL, 10) : 0;
+    unsigned long v = ok ? tinydns_dec(field, len) : 0;
     if (!ok || v > max) {
         if (ctx && ctx->err_out) {
             ctx->err_out->error_message = what;
@@ -1262,6 +1275,18 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
     }
 }
 
+/* The records a line made (from index `from`) hold every string they point to: the builders take arena_strdup() results into the fields without
+ * a test each, and a pool the arena could not grow gives NULL (the lint pass and the serializers read these fields as C strings). */
+static bool tinydns_records_complete(const zone_arena_t *arena, size_t from) {
+    for (size_t i = from; i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        if (!r->name || !r->type || !r->ttl) return false;
+        for (int j = 0; j < r->rdata_count; j++)
+            if (!r->rdata[j]) return false;
+    }
+    return true;
+}
+
 /* ============================================================================
  * parse_tinydns_data エントリポイント
  * ============================================================================ */
@@ -1332,7 +1357,16 @@ int parse_tinydns_data(char *buf, size_t len, zone_arena_t *arena, parse_context
             }
         }
 
+        const size_t rec_before = arena->count;
         if (!tinydns_process_line(arena, ctx, line, buf, line[0], f, flen, default_serial, linenum)) {
+            return -1;
+        }
+        if (!tinydns_records_complete(arena, rec_before)) {
+            if (ctx && ctx->err_out) {
+                ctx->err_out->error_message = "Out of memory";
+                ctx->err_out->error_offset = (size_t)(line - buf);
+                ctx->err_out->token_length = linelen;
+            }
             return -1;
         }
 

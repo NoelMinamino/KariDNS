@@ -1460,7 +1460,7 @@ static void test_nsec3_hashing_and_intervals(void) {
     compress_ctx_t comp_ctx;
     compress_ctx_init(&comp_ctx);   /* full init: init_packet() on an uninitialized stack ctx is UB (reads current_generation) */
     uint16_t nscount = 0;
-    const zone_image_rr_t *attached[8] = {0};
+    const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX] = {0};
     int attached_count = 0;
 
     bool attached_ok = attach_nsec3_record(arena.image, matched, res_buf, sizeof(res_buf),
@@ -2627,7 +2627,7 @@ static void test_query_engine_helpers_and_edge_cases(void) {
     assert(nsec3_arena.image == NULL);
     assert(find_matching_nsec3(nsec3_arena.image, test_chain_of(&nsec3_arena, p3), "AAAA", "example.com.") == ZONE_IMAGE_NONE);
     assert(find_covering_nsec3(nsec3_arena.image, test_chain_of(&nsec3_arena, p3), "AAAA") == ZONE_IMAGE_NONE);
-    const zone_image_rr_t *att[8];
+    const zone_image_rr_t *att[DENIAL_ATTACHED_MAX];
     int att_count = 0;
     assert(attach_nsec3_record(nsec3_arena.image, ZONE_IMAGE_NONE, dummy_res, sizeof(dummy_res), &dummy_off, &comp, &dummy_ar, att, &att_count) == true);
     zone_arena_destroy(&nsec3_arena);
@@ -11716,6 +11716,28 @@ static void test_require_server_cookie_and_view_udp_size(void) {
     printf("  -> require-server-cookie and max-udp-size of a view passed.\n");
 }
 
+/* a kernel without Capsicum (options CAPABILITY_MODE off): cap_rights_limit() fails with ENOSYS while pt_nocap is set; otherwise the real one.
+ * (Not in a sanitizer build: its runtime defines cap_rights_limit() itself, as an interceptor.) */
+#if defined(__FreeBSD__) && defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
+#define PT_NOCAP_HOOK 1
+#endif
+#endif
+#ifdef PT_NOCAP_HOOK
+#include <dlfcn.h>
+#include <sys/capsicum.h>
+static _Atomic bool pt_nocap;
+int cap_rights_limit(int fd, const cap_rights_t *rights) {
+    static int (*real)(int, const cap_rights_t *);
+    if (atomic_load(&pt_nocap)) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!real) real = (int (*)(int, const cap_rights_t *))dlsym(RTLD_NEXT, "cap_rights_limit");
+    return real ? real(fd, rights) : -1;
+}
+#endif
+
 /* 0.6.2: the Backend's table of plugins (dns_plugin_sup.c), with the test as the manager on the other end of the pair */
 static int pt_mgr = -1;
 
@@ -11981,6 +12003,20 @@ static void test_plugin_backend_table(void) {
         assert(atomic_load(&pt_find("c.test.")->dead));
         close(bad[1]); close(c2[1]); close(p2[1]);
     }
+#ifdef PT_NOCAP_HOOK
+    /* 0.7 review (sandbox-drivers#1): on a kernel without Capsicum (cap_rights_limit(): ENOSYS) the descriptors of an UP are taken, as every other
+     * descriptor is (limit_fd_rights()): the plugin is up, no KILL */
+    {
+        int n_in2, n_out2;
+        atomic_store(&pt_nocap, true);
+        pt_up(mc.slot, mc.gen, 2, &n_in2, &n_out2, NULL);
+        atomic_store(&pt_nocap, false);
+        program_plugin_t *pc = pt_find("c.test.");
+        assert(pc && pc->seq == 2 && !atomic_load(&pc->dead));
+        assert(pt_nothing());
+        close(n_in2); close(n_out2);
+    }
+#endif
 #endif
     zb.next = NULL;
 

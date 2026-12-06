@@ -239,6 +239,34 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     principal only, as `/datasets`; `PATCH` and `DELETE` of a zone read the zone under its lock (a concurrent deletion gave a 500, or a second success);
     a template refuses `TYPE6` like `SOA`; an https provider's documents may not name `localhost` (unless the issuer is such a name); every sign-in that waited
     for a failed refresh of a provider's key set gets the keys held, not only the first.
+- **Server core review, 0.7 batch** (#414): the routers' one-off NOTIFY socket takes only an IPv4 or IPv6 destination from a source of the
+  same family that is a NOTIFY source of the start-up configuration (a compromised Backend could have the router send an AF_UNIX
+  datagram to a local socket or bind any local address); started as root, a pid file or control socket whose checked directory
+  cannot be opened refuses the start instead of using the path, and a name directly in `/` or without a directory (a relative
+  `socket`: the working directory) gets the same check as any other (root-owned, not writable by group or other); the three descriptors of a started plugin are limited as every
+  other descriptor is, so a kernel without Capsicum (ENOSYS) no longer refuses every program zone; a UDP server socket no longer
+  logs a false `cap_fcntls_limit` error (its rights have no `CAP_FCNTL`, so there is nothing to limit).
+- **`karidns_auth.bump_serial()` checks the schema it is given in the catalog** (#413): it runs as the owner and accepted any schema with tables (or
+  views) named `domains`, `records` and `karidns_schema_version`, the caller's temporary schema too, where a view can call a function of the caller
+  that then ran with the owner's rights; any principal of the API role could do it. The three must now be permanent tables of the owner outside
+  the system and temporary schemas, in a schema of the owner, of a superuser or the database owner's `public`, and the principal must hold a grant in the schema before anything there is read. `REVOKE TEMPORARY ON
+  DATABASE ... FROM PUBLIC` is recommended (docs/karidns-dbloader.md).
+- **rc scripts of the signer and the WebAdmin** (#413): every directory above the signer's work directory (and above a TOTP key directory the
+  WebAdmin's script makes) must belong to root and be closed to others, and `/var/db/karidns-signer` is made root's (0755): the user owned it, and
+  could swap the work directory for a symbolic link between the checks and the tmpfs `mount` (or `install -d`, which gives what it finds to the
+  user). The package's post-install gives an existing `/var/db/karidns-signer` of the user back to root; without it the start stops with the fix
+  (docs/UPGRADING.md). `reload` and `stop` signal the pid of a pid file (written by the service user) only when it is one line with a decimal id of
+  a running process of that user: `-1` was every process. The server's `rc.d/karidns` reload without karictl reads the pid only from a regular
+  one-line file of root, of a running process.
+- **The audit's summary mode cannot be talked out of its row** (#413): a session could set the transaction-local counter of a summary row
+  (`karidns.as_<md5>`, a custom setting) before its first statement, and the transaction then left no audit row at all. The counter names its row
+  now and is believed only when that row is a summary row of the transaction.
+- **The walk of a question section is bounded per name and made once per request** (#411): every name walked cleared an 8 KiB map of the
+  offsets it had visited, and the FORMERR of a request with many questions walked the section four times, so a 65,531-octet TCP query of 10,920
+  questions cost a worker about 3 ms (and about 9 ms with names of long pointer chains). A name now follows at most 128 compression pointers and
+  is at most 255 octets (RFC 1035 sections 3.1, 4.1.4), which also ends any loop, with nothing to clear; the section is walked once and its error
+  answer uses that walk. The cost of such a request is now linear in its size (figures in the pull request). A name that needs more than 128
+  pointers, or is longer than 255 octets, is malformed (both were accepted before), also for `dag` (and its `replay` diff, which had its own walker).
 
 - **The SQLite3 loader opens the database file read only** (#341): `karidns-dbloader` (and `--dump`, `--check`) used
   `SQLITE_OPEN_READWRITE` with `PRAGMA query_only=1`. It needs only read permission on the file now; the directory (or
@@ -354,6 +382,85 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **karidns-signer** (#413): an SOA whose third word is a number too big for 64 bits (a disabled row too) made the PostgreSQL catch-up scan fail with
+  "out of range for type bigint", and that scan ran first in every pass and at the start: the daemon stopped signing and daemon(8) restarted it
+  every 10 s. The scan skips disabled SOA rows and words of more than 10 digits, and a failing scan is tried again after a backoff while the rest
+  goes on. A `[zone]` section applies to the zone when the database writes its name in upper case or with a final dot. A failed `enable` request
+  keeps the note of the keys an earlier step stored (the next request signed with them; a later "the zone kept changing" overwrote it). An `add`
+  request is answered by the statement that stores its key (a crash in between added a second key), a retry after a lost commit reply inserts
+  nothing again, and a new key never takes the algorithm and
+  key tag of a key of the zone. The advisory lock names the schema the server resolves (`schema` unset and `public` were two locks); zones that
+  changed while the database could not be written are no longer dropped until the hourly scan; zones that wait in memory no longer keep the
+  workers idle; `signed_at` comes from the PostgreSQL server's clock; the PostgreSQL change log is read 10,000 rows at a time and a pruned log is
+  noticed. A SIGHUP whose file does not fit the settings that need a restart is refused; `timeout` is at most 7 days; `NSEC3PARAM` with more than
+  65535 iterations is refused; `--check` wants Node 22.13, not 22.0; a zone name too long for BIND's key file names fails with a message.
+
+- **PostgreSQL 16 and later: the documented install by an owner with `CREATEROLE`** (#413): the owner becomes an ADMIN-only member of the roles the
+  role scripts create, and that membership made it the check role (every write of its own refused at `COMMIT`: "the check role never commits"),
+  the signer (its SOA inserts refused) and the API (its grants refused, no summary mode). On 16 and later a membership counts only when it inherits
+  the role or allows `SET ROLE`; apply `db/karidns_ext.pgsql.sql` again (it remakes the never-commit triggers).
+- **A wildcard CNAME whose chain stops early carries its DNSSEC proof** (#411): with DO=1 an answer that went through a wildcard CNAME and then stopped
+  (the target in no zone served here, in a zone not in memory or not permitted to the client, a CNAME loop, a referral, a name too long after a DNAME,
+  the 16-step limit) had no NSEC (RFC 4035 section 3.1.3.3) or NSEC3 (RFC 5155 section 7.2.6) proving that no closer name exists, so validators
+  found the common `*.zone CNAME <outside name>` answer bogus. The proof is in the Authority section now (before the referral's glue; a record that
+  proves both the wildcard and an insecure delegation is written once), and an answer it does not fit is truncated (TC) as for every other proof.
+- **NOTIFY is answered as BIND 9.20 answers it** (#411): a NOTIFY whose QNAME is not exactly a zone of the client's view (no zone, a name below a
+  zone's apex, which was taken as a NOTIFY of the enclosing zone with NOERROR, AA and a refresh, or a forward or program zone, which was NOTIMP with
+  EDE 21) is NOTAUTH with AA=0; a NOTIFY to a primary zone (also one out of memory) is NOERROR with AA and changes nothing (it was REFUSED). A
+  secondary still takes a NOTIFY only from its primaries or `allow-notify` (else REFUSED), and a client no view matches is REFUSED. AA is set on
+  NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
+- **Every answer after the request's OPT is read carries a server cookie of this server** (#411): NOTIFY, UPDATE, the answers for a zone not in
+  memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
+  zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server
+  cookie was sent back); RFC 7873 section 5.2.3 asks for a server cookie the server makes, as the answers to queries had. BADVERS carries one
+  too (BIND 9.20 reads the COOKIE also for an EDNS version it does not know). The FORMERR for a TSIG record that does not parse (not the last
+  record, several, RDATA cut short) has no OPT at all (it had one), as BIND 9.20's, whose parse of the message fails there; a MAC size outside
+  RFC 8945 section 5.2.2.1 is still a FORMERR with the OPT and a server cookie, as BIND's.
+- **Extended AXFR (version 3) sends the definition of every configuration tag the zone uses** (#411): a tag first used after 256 RRs of other
+  tags lost its `location-tags` / `ecs-tags` definition in the transfer, so a KariDNS secondary never matched the RRs of that tag.
+- **A standard IXFR whose differences hold a tagged RR is answered with the whole zone** (#411): a standard (not Extended) IXFR leaves out the RRs
+  with `$LOCATION` / `$ECS-SUBNET` tags or tinydns locations and time stamps, so the deletion of such an RR was lost and a secondary that had it
+  from an AXFR kept it. Such a history is now answered AXFR-style (RFC 1995 section 4); an Extended IXFR is unchanged.
+- **A secondary's stored copy is not given up for want of memory at a restart** (#411): an out-of-memory or read error (other than a wrong
+  checksum) while the copy was read or checked marked the copy damaged, and the zone had no data until a transfer came. Now the zone starts
+  without it that time and the copy stays for the next start; only a copy that is wrong is given up.
+- **A NOTIFY sent over TCP wipes its copy of the TSIG secret** (#411) before its memory is freed, as every other holder of it does.
+
+- **A restart during the first fill of a zone store no longer refuses the zones the fill has not listed yet** (#412): after a stop before the first pass
+  was complete, the next start did not mark the view's list of zones incomplete, so a query for a zone not listed yet was REFUSED until the pass ended,
+  instead of being looked up in the database. The same for a view added by a reload.
+- **Zone store, Backend side: smaller fixes from the 0.7 review** (#412): `karictl store` read the attach table outside a read section (a freed table could be
+  read); the store applied `memory-limit` only from the ticker's first round, a second after the start or a reload (until then the index delta and
+  builds were sized from `tables_private_max`); the table of shed names used one eighth of its slots; a busy background or hot-list attach sent a retry wake-up to every worker; the ticker's one-second wait used the wall clock (a clock step back stalled
+  commits and checkpoints for that long).
+- **Database ingest: fetch stream fixes** (#412): the fetch stream's output buffer kept its sent head and could grow behind a reader that never drained it;
+  its profile table lived as long as the stream, so more than 4096 distinct profiles (or 16 MiB of them) closed the stream again and again, and a zone could
+  take a stale profile text of the same name (the profiles now hold for the zone that follows them); a reload that renumbered the views could run two
+  builds of one zone at once, or send a `karictl reload <zone>` fetch with an old view number; after the control socket closed, a new kqueue for the ingest
+  thread could never be made; the builder threads triggered the ingest thread on a kqueue descriptor that a rebuild could replace (a data race).
+- **A zone fetched while the store could not take it (disk full) stays reachable** (#412): it reused the store's element of the fetch and the next full
+  rebuild of the index left it out while the registry still called it resident; and the rejection text of the zone is cleared after the registry lock.
+- **Zone store files** (#412): when `zt` grew and `zc` could not (disk full), the next checkpoint wrote a capacity `zc` did not hold and the next open moved the
+  store aside; the cleaner took a record it could not read for lack of memory or an I/O error for a damaged one and dropped the zone's image (now it tries the
+  segment again later); a delta run whose buffers could not be allocated removed the file of run 0.
+- **Out of memory while checking a zone image is no longer taken for a bad zone** (#412): an attach whose image check ran out of memory marked the stored
+  image damaged (the zone lost it and was read from the database for good), the scrub did the same, and a fetched body refused for lack of memory
+  marked the version refused so it was not asked for again. Now these are transient: the zone is read from the database this time, its image and
+  record stay, and the version is asked for again.
+- **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
+  the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
+  off (back to the last bulk checkpoint, every zone listed again).
+- **Server core** (review, 0.7 batch, #414): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
+  and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
+  (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the
+  zones of the views fill a page exactly (the zones of the store in memory and the zones that left memory were skipped). A reconfig
+  skips an unchanged zone file only when it is the same file (device and inode) with the same size and mtime to the nanosecond: a file
+  rewritten in the same second, or another file of the same size and mtime that the zone names now, was not read. The hot list orders
+  zones of equal counts by view and zone name (the zone name was not compared). The cache manager, room on demand and the damaged-image
+  path read a zone's version in a read section of their own (a dynamic UPDATE could free it under them). PostgreSQL: a REPEATABLE READ
+  write transaction (the signer, `karidns-zone apply`) takes the zone's lock before its snapshot, so a second writer waits and sees the
+  first one's rows instead of failing with a serialization error or working on rows it did not see (a session-level lock: not
+  through PgBouncer in transaction pooling mode, see docs/karidns-zone.md).
 - **dag** (#410): `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
   woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the
   first (the records of the addition blocks after the first one were never read; a whole zone answered to an IXFR still ends at the first repeat). The TCP retry
@@ -652,6 +759,21 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **dag**: `+idnin` follows dig 9.20 (#197, #200).
 - **karidns-zone**: an import reports a record that cannot be encoded as an error instead of dropping it; RRSIG times are
   read by the parser's reader (no 31 February); `export --force` keeps the permission bits (#247).
+- **Zone parser**, external audit of 2026-12 (#415): a `\<newline>` inside the quoted right-hand side of `$GENERATE` is an error (it made more lines, records and
+  directives than the caps and `max-records` counted), and the text may make no more than twice the `max-records` of the zone and 64 Ki records while it is read (a line, `$GENERATE`, `$INCLUDE`; `too many records (limit N)`; a memory backstop: the exact limit is still checked after the records that are left out, as BIND counts); a parenthesis in a `$GENERATE` line is "unbalanced parentheses" as in BIND, and a `$$ORIGIN` owner is a name (`\$ORIGIN`), not a directive; `\#` with no length is an error (BIND refuses it; it was read as text RDATA); an error in a relative RDATA name
+  points at the name; a `(` left open by a `;` comment at the very end of the text is an error (the record was dropped and the zone was valid); an SOA in the `\#` form is read into its seven text fields (serial, timers, lint, UPDATE and transfers see the same record as for the text form), and a ZONEMD in the `\#` form is read from its octets (`karicheck zone` verified the text form only).
+- **Configuration**, external audit of 2026-12 (#415): a `key { }` or `control-channel { }` secret of white space only is an error (it decoded to a key of no octets, and
+  `karictl` and the TSIG check used it); a sample placeholder secret with white space round it is still the placeholder; the placeholder as the `tsig-key` of a zone is an
+  error like in an ACL; an `alerts { interval }` outside the range of a 32-bit number is an error without undefined behaviour.
+- **karicheck / karictl**, external audit of 2026-12 (#415): `karicheck zone` and `zones` skip a zone that has no file (forward, or a master without `file`) instead of opening
+  a file named `(null)`; `karictl stats <zone> [<view>]` refuses a name with white space or a control character (a newline made a second command) and a name too long for the
+  line, and prints no stack garbage when the server closes the connection; `karictl status` accepts the exact reply length only.
+- **dag / dnsqps**, external audit of 2026-12 (#415): `dag --replay` copies an NS target of 255 characters or more with its NUL and escapes the capture path in the JSON
+  summary (and a byte that is no UTF-8 as `\u00XX`); the CA files and client certificate of one line of a `dag -f` batch no longer carry over to the next line (a TLS context for each set of settings; a `+keepopen` connection is reused only for the same CA file, certificate, host name and kind: TCP, DoT, DoH); `dnsqps` frees a
+  lost query behind a young slot at the timeout, as it did before the IDs skipped busy slots.
+- **tinydns data / PowerDNS rows**, external audit of 2026-12 (#415): a tinydns record is never made with a NULL string when the arena is full (the parse fails); numbers
+  are read over their length; an escaped dot (`a\.b`) is no label border in the occlusion, empty-non-terminal and NSEC `ordername` code of a presigned zone, and a NUL octet in a
+  LUA string is `\000` in its row, not the end of the code.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

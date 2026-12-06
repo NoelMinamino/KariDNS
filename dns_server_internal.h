@@ -536,6 +536,9 @@ struct zone_x_s {
   _Atomic(time_t) last_denial_gap_log;          /* 0.7 (audit): when a missing NSEC / NSEC3 proof of this zone was last logged (dns_query_engine.c note_denial_gap()) */
   time_t last_loaded_mtime;
   off_t last_loaded_size;                       /* with the mtime: a reload re-reads a file only when one of them changed (reload_master_zone()) */
+  long last_loaded_mtime_ns;                    /* 0.7 review: the file that was read is the same one (device and inode) and its mtime is the same to the nanosecond, */
+  dev_t last_loaded_dev;                        /* not only to the second: a file rewritten in the same second with the same size, or another file of that */
+  ino_t last_loaded_ino;                        /* size and mtime that the zone's file names now, is read again (zone_file_is_loaded()) */
   /* karictl rollback: the version that was served before the last zone-file reload or database install (not a dynamic UPDATE, not a transfer).  prev, prev_epoch and rolled_back's writers belong to
    * entry->writer_lock; readers of the zone never see prev (it is not reachable from rcu.active), so the query path is unchanged.  prev_next / prev_prev / prev_linked belong to g_prev_lock (the list
    * of the entries that hold a prev, oldest deadline first: the control thread's tick and the cache manager walk it; an entry on it has an extension).  prev_serial, prev_bytes, prev_deadline and
@@ -1318,7 +1321,7 @@ int zone_install_builder(zone_db_entry_t *entry, zone_arena_t *builder, const ch
 void zone_install_version(zone_db_entry_t *entry, zone_version_t *standby, const zone_version_t *cur_active, bool keep_prev);
 /* the size limits of the zone (max-records, ...) checked on a built zone before it is installed; 0 = ok (see dns_axfr_ixfr.c) */
 int zone_limits_gate(zone_db_entry_t *entry, zone_arena_t *builder, const char *what);
-/* the same on a zone image (0.7 M3, dns_db_install.c, dns_db_ingest.c): 0 = within the limits, -1 = refused (logged) */
+/* the same on a zone image (0.7 M3, dns_db_install.c, dns_db_ingest.c): 0 = within the limits, -1 = refused (logged), -2 = out of memory (logged) */
 int zone_limits_gate_image(zone_db_entry_t *entry, const struct zone_image_s *img, const char *what);
 /* ... for a zone that has no entry: the interned settings `shared` (NULL: none) are the zone's options; a primary of the database */
 int zone_limits_gate_settings(const char *view_name, const char *domain, zone_ext_shared_t *shared, const struct zone_image_s *img, const char *what);
@@ -1395,6 +1398,7 @@ uint64_t zone_prev_free_oldest(int cls, uint64_t want);
 uint64_t zone_prev_inflight(void);
 /* a rolled-back zone whose file is still the one that was read (same mtime and size): a reload keeps the rolled-back version unless it is forced */
 bool zone_rollback_keeps_file(const zone_db_entry_t *entry, const char *file);
+bool zone_file_is_loaded(const zone_db_entry_t *entry, const struct stat *st);
 /* drops all the diffs of the IXFR history of the zone (a local rollback: the serial goes back, the chain would not lead to it) */
 void ixfr_history_reset(zone_db_entry_t *entry);
 

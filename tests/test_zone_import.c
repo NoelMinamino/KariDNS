@@ -2754,13 +2754,17 @@ static void t_signer_driver(void) {
         CHECK(qn("SELECT count(*) FROM records WHERE id = %lld AND ordername = 'snap'", (long long)id1) == 1);
 #ifdef KARIDNS_DB_POSTGRESQL
         if (g_be == BE_PG) {
-            /* a row changed by another session after the snapshot is a serialization failure (40001): DB_ERR_CONFLICT, not a failure */
-            CHECK(g_drv->w_begin(c, "example.test") == 0);
+            /* a row changed by another session after the snapshot is a serialization failure (40001): DB_ERR_CONFLICT, not a failure.  The
+             * snapshot of a REPEATABLE READ transaction is taken by its first statement; since 0.7 w_begin() takes the zone lock before BEGIN
+             * (no statement in the transaction yet), so a read starts it here, as the importers' first find_zone() does (a plain SELECT: no row
+             * lock that the other session's UPDATE would wait for) */
+            bool snap_keys = true;
+            CHECK(g_drv->w_begin(c, "example.test") == 0 && g_drv->w_zone_has_keys(c, did, &snap_keys) == 0);
             be_exec("UPDATE records SET ttl = ttl WHERE type = 'SOA'");                                                         /* another session commits a new version */
             CHECK(g_drv->w_update_record(c, did, id1, NULL, "snap2", true) == DB_ERR_CONFLICT);
             CHECK(g_drv->w_rollback(c) == 0);
             CHECK(g_drv->w_set_snapshot(c, false) == 0);
-            CHECK(g_drv->w_begin(c, "example.test") == 0);                                                                      /* read committed: the update goes through */
+            CHECK(g_drv->w_begin(c, "example.test") == 0 && g_drv->w_zone_has_keys(c, did, &snap_keys) == 0);                     /* read committed: the update goes through */
             be_exec("UPDATE records SET ttl = ttl WHERE type = 'SOA'");
             CHECK(g_drv->w_update_record(c, did, id1, NULL, "snap2", true) == 0 && g_drv->w_commit(c) == 0);
         }
