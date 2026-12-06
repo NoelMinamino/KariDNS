@@ -1684,6 +1684,20 @@ static void test_not_ready_any_udp_tc(void) {
                                                    &route, &z, false);
             assert(len > 12 && (res[3] & 0x0F) == 1 && res[11] == 1);                            /* FORMERR with the OPT (RFC 6891 7) */
         }
+        /* a query whose MQTYPE-Query list names a type that is not data (AXFR) is a FORMERR at once, also when the zone is not in memory: it
+         * neither waits for the zone nor is it dropped (the list is checked with the message, RFC 10029 3.3) */
+        {
+            size_t n = nr_request(req, sizeof(req), "nr.example.com.", 1, -1, false, false);
+            req[11] = 1;
+            req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            req[n++] = 0; req[n++] = 6;
+            req[n++] = 0; req[n++] = 20; req[n++] = 0; req[n++] = 2; req[n++] = 0; req[n++] = 252;    /* MQTYPE-Query: AXFR */
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 1, "127.0.0.1", &cc, false, NULL, &snap,
+                                                   &route, &z, false);
+            assert(len > 12 && (res[3] & 0x0F) == 1 && res[11] == 1);
+        }
         atomic_store(&g_config_db.active, cfg0);
     }
     free(apex);

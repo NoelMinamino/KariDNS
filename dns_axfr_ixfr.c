@@ -489,6 +489,7 @@ void xfr_log_denied(const char *client_ip, int client_port, const char *zone, ui
     case XD_BAD_REQUEST:               /* RFC 5936 2.1, RFC 1995 3: the request is not shaped like a transfer request (xfr_request_shape()); `limit` is the reason */
       xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "bad zone transfer request: malformed request, %s (FORMERR)", xfr_shape_text((xfr_shape_t)limit));
       break;
+    case XD_MQTYPE: xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "bad zone transfer request: an MQTYPE option (RFC 10029 3.3, FORMERR)"); break;
     default: break;
   }
 }

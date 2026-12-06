@@ -294,13 +294,10 @@ static __attribute__((noinline)) bool mqtype_long_list_dup(const uint8_t *list, 
   return false;
 }
 
+/* RFC 10029 3.1 / 3.3: a QTYPE that is not a data RRTYPE (RFC 6895 3.1): 0 and 65535 are reserved, OPT (41) is a meta-type, and 128-255 are
+ * the Q and Meta types (NXNAME 128, RFC 9824 3.5; TKEY, TSIG, IXFR, AXFR, MAILB, MAILA, ANY ...) */
 static bool is_non_data_rrtype(uint16_t t) {
-    switch (t) {
-        case 41: case 128 /* NXNAME, a meta-type (RFC 9824 3.5) */: case 249: case 250: case 251: case 252: case 253: case 254: case 255:
-            return true;
-        default:
-            return false;
-    }
+    return t == 0 || t == 41 || (t >= 128 && t <= 255) || t == 65535;
 }
 
 /* RFC 5155 §7.2.8: NSEC3 RR とそれを覆う RRSIG はハッシュ化した名前の NSEC3 チェーンのデータで、通常の
@@ -4137,6 +4134,49 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why("MQTYPE-Query option in a request other than QUERY (RFC 10029 3.3)");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
+  /* RFC 10029 §3.3: the rest of the request checks of an MQTYPE-Query option, here with the other checks of the message (before the zone, the
+   * ACLs, the cookie policy and the ANY TC; a zone not in memory too): an empty list, a primary QTYPE that is not data, and every QTx -- an
+   * invalid one, one twice, one that repeats QTYPE -- also those past max-mqtypes, which are then not answered (§4: the limit only bounds the
+   * work), and those past the 16 the parser keeps (the list is read from the request; a longer one is checked for repeats apart,
+   * mqtype_long_list_dup(): linear, its bitmap off this frame).  Only for a query that carries the option.  (QDCOUNT 0 is the FORMERR of the
+   * cookie-only branch below.) */
+  if (edns.has_mqtype_query && qdcount == 1) {
+    if (edns.mqtype_count == 0 || is_non_data_rrtype(qtype)) {
+      qe_why("invalid MQTYPE-Query option: no type, or a type that is not data (RFC 10029 3.3)");
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+    }
+    const size_t mq_n = edns.mqtype_wire_count;
+    if ((size_t)edns.mqtype_wire_off + 2 * mq_n > req_len) return -1;   /* (not reached: the parser read the option inside the request) */
+    const bool mq_long = mq_n > 16;
+    const bool mq_long_dup = mq_long && mqtype_long_list_dup(req + edns.mqtype_wire_off, mq_n, qtype);
+    uint16_t mq_seen[17];
+    int mq_seen_n = 0;
+    mq_seen[mq_seen_n++] = qtype;
+    for (size_t i = 0; i < mq_n; i++) {
+      const uint16_t mq = (uint16_t)((req[edns.mqtype_wire_off + 2 * i] << 8) | req[edns.mqtype_wire_off + 2 * i + 1]);
+      if (is_non_data_rrtype(mq)) {
+        qe_why("invalid MQTYPE-Query option: a type that is not data (RFC 10029 3.3)");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+      }
+      if (mq == 46 && !(cfg_for_ede && cfg_for_ede->answer_rrsig_queries)) {
+        /* (an RRSIG question inside MQTYPE-Query is the standalone RRSIG query refused below) */
+        qe_why("MQTYPE-Query option that asks for RRSIG (standalone RRSIG queries are not supported; answer-rrsig-queries)");
+        add_ede(&edns, send_ede, 30, "RRSIG queries are not supported");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
+      }
+      bool dup = false;
+      if (!mq_long) {
+        for (int j = 0; j < mq_seen_n; j++) { if (mq_seen[j] == mq) { dup = true; break; } }
+        mq_seen[mq_seen_n++] = mq;
+      } else if (i + 1 == mq_n) {
+        dup = mq_long_dup;                    /* (said after the other checks of every QTx) */
+      }
+      if (dup) {
+        qe_why("invalid MQTYPE-Query option: a type twice (RFC 10029 3.3)");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+      }
+    }
+  }
 
   /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: a class other than IN
    * (ANY and NONE were a FORMERR above) has no view here -- NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
@@ -4995,49 +5035,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   qtypes[0] = qtype;
 
   if (edns.has_mqtype_query) {
-    if (edns.mqtype_count == 0 || is_non_data_rrtype(qtype)) {
-      qe_why("invalid MQTYPE-Query option: no type, or a type that is not data (RFC 10029 3.3)");
-      // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-    }
-    int limit = (cfg_for_ede && cfg_for_ede->max_mqtypes > 0) ? cfg_for_ede->max_mqtypes : 4;
-    /* RFC 10029 §3.3: every QTx is checked (an invalid one, one twice, one that repeats QTYPE: FORMERR), also those past the limit, which are
-     * then not answered (§4: the limit only bounds the work).  The list is read from the request: the parser keeps the first 16.  A list
-     * longer than that is checked for a repeated type apart (mqtype_long_list_dup(): linear, its bitmap off this frame). */
-    const size_t mq_n = edns.mqtype_wire_count;
-    if ((size_t)edns.mqtype_wire_off + 2 * mq_n > req_len) return -1;   /* (not reached: the parser read the option inside the request) */
-    const bool mq_long = mq_n > 16;
-    const bool mq_long_dup = mq_long && mqtype_long_list_dup(req + edns.mqtype_wire_off, mq_n, qtype);
-    uint16_t mq_seen[17];
-    int mq_seen_n = 0;
-    mq_seen[mq_seen_n++] = qtype;
-    for (size_t i = 0; i < mq_n; i++) {
-       const uint16_t mq = (uint16_t)((req[edns.mqtype_wire_off + 2 * i] << 8) | req[edns.mqtype_wire_off + 2 * i + 1]);
-       if (is_non_data_rrtype(mq)) {
-          qe_why("invalid MQTYPE-Query option: a type that is not data (RFC 10029 3.3)");
-          // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-       }
-       if (mq == 46 && !(cfg_for_ede && cfg_for_ede->answer_rrsig_queries)) {
-          /* (an RRSIG question inside MQTYPE-Query is the standalone RRSIG query refused before the zone above) */
-          qe_why("MQTYPE-Query option that asks for RRSIG (standalone RRSIG queries are not supported; answer-rrsig-queries)");
-          add_ede(&edns, send_ede, 30, "RRSIG queries are not supported");
-          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-       }
-       bool dup = false;
-       if (!mq_long) {
-         for (int j = 0; j < mq_seen_n; j++) { if (mq_seen[j] == mq) { dup = true; break; } }
-         mq_seen[mq_seen_n++] = mq;
-       } else if (i + 1 == mq_n) {
-         dup = mq_long_dup;                    /* (said after the other checks of every QTx) */
-       }
-       if (dup) {
-          qe_why("invalid MQTYPE-Query option: a type twice (RFC 10029 3.3)");
-          // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-       }
-       if (num_qtypes <= limit) qtypes[num_qtypes++] = mq;
-    }
+    /* (the list was checked with the message above, RFC 10029 §3.3: here the first max-mqtypes QTx are taken, §4) */
+    const int limit = (cfg_for_ede && cfg_for_ede->max_mqtypes > 0) ? cfg_for_ede->max_mqtypes : 4;
+    for (size_t i = 0; i < edns.mqtype_wire_count && num_qtypes <= limit; i++)
+      qtypes[num_qtypes++] = (uint16_t)((req[edns.mqtype_wire_off + 2 * i] << 8) | req[edns.mqtype_wire_off + 2 * i + 1]);
     edns.mqtype_count = num_qtypes - 1;
     for (int i = 0; i < edns.mqtype_count; i++) edns.mqtypes[i] = qtypes[i+1];
   }
