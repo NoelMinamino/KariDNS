@@ -1598,7 +1598,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (!found) {
       bool dname_found = false;
       const char *dname_parent = current_qname;
-      /* (in the root zone the walk ends at the root: a DNAME at the apex "." redirects every name below it, RFC 6672 §2.3) */
+      /* (in the root zone the walk ends at the root: a DNAME at the apex "." redirects every name below it: RFC 6672 §2.2 has no rule of its own for the root) */
       const bool root_zone = apex_is_root(db_entry->domain);
       while ((img->flags & ZONE_IMAGE_F_DNAME) && (dname_parent = name_parent_text(dname_parent, root_zone)) != NULL) {
         uint32_t pid = zone_image_find_name(img, dname_parent);

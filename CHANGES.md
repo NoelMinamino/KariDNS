@@ -391,19 +391,23 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A root zone (`zone "."`) answers its wildcard and its NSEC3 proofs**: a wildcard `*.` was never tried (the walk up the name stopped
   before the root), so `anything.` was NXDOMAIN where BIND answers the wildcard (RFC 4592); an NSEC3-signed root zone sent no NSEC3 RR at
   all in its NXDOMAIN and NODATA answers (its NSEC3 owners `HASH.` were not indexed), so validators found them bogus (RFC 5155 section 7.2);
-  and the wildcard name of the proofs at the root was written `*..` (NSEC and NSEC3, RFC 4035 section 3.1.3). A DNAME at the apex of the root
+  and the wildcard name of the proofs at the root was written `*..` (NSEC and NSEC3, RFC 4035 section 3.1.3). In an Opt-Out NSEC3 root the
+  closest provable encloser can be the root itself (RFC 5155 section 7.2.1), which the walk did not reach. A DNAME at the apex of the root
   zone is followed as well.
 - **A DNAME whose target is the root synthesizes its CNAME**: `sub.example.test. DNAME .` answered `foo.sub.example.test` with YXDOMAIN and the
   DNAME alone (the new name was built as `foo..`); it is NOERROR with `foo.sub.example.test. CNAME foo.`, as BIND (RFC 6672 sections 2.2, 3.1).
 - **Forward zones: a forwarder's answer with the OPT record before other additional records is relayed intact**: when this server took out the
   forwarder's cookie (or the whole OPT record), the records after it moved but the compression pointers to them did not (RFC 1035 section
-  4.1.4), so the client got a corrupt answer; the pointers are moved with them now (the same for a client query whose OPT record is not last).
+  4.1.4), so the client got a corrupt answer; the pointers are moved with them now (the same for a client query whose OPT record is not last),
+  and a message with a pointer whose name runs into the OPT record is not relayed.
 - **A zone not in memory: an ANY over UDP with a server cookie that is not valid is BADCOOKIE**, as for a zone in memory (RFC 7873 section
   5.2.3), not the empty TC=1 answer, and that answer is signed within the client's size limit (the TSIG RR was added past it).
-- **`rfc10029-mqtype`: the request checks of RFC 10029 section 3.3 in full**: BADVERS is answered before an MQTYPE error (RFC 6891 section
+- **`rfc10029-mqtype`: more of the request checks of RFC 10029 section 3.3**: BADVERS is answered before an MQTYPE error (RFC 6891 section
   6.1.3, as for the other options); an UPDATE with an MQTYPE-Query option for a zone not in memory is FORMERR (as a NOTIFY and a zone in memory
-  were); and every QTx is checked, also those past `max-mqtypes` and past the 16 that are kept: an invalid or repeated one is FORMERR (they
-  were ignored). The limit still bounds how many are answered (section 4).
+  were), and so is an AXFR or IXFR over TCP with one (it was streamed as usual); every QTx is checked, also those past `max-mqtypes` and past
+  the 16 that are kept: an invalid or repeated one is FORMERR (they were ignored), and every type that is not data counts as invalid (0,
+  128-255 and 65535, RFC 6895 section 3.1; only a few meta-types were). The list is checked with the rest of the message, before the zone,
+  the cookie policy and the TC answer to ANY over UDP. The limit still bounds how many are answered (section 4).
 - **A secondary restarted after the clock went back retries a failed transfer after `retry`**, not at SOA EXPIRE: a failed attempt time more
   than 300 s in the future is taken as now, as the last successful transfer already was.
 - **The error answer to a zone transfer request is built for TCP**: it was made in 512 octets, so a long zone name, an EDE text and cookie and a
