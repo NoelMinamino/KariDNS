@@ -84,6 +84,19 @@ case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*|*" 7 "*)
     echo "== the database: $NZ zones, the loader waits $DELAY ms before every read of its fetch pool"
     sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 11 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
     chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
+    # Room in $T for what the phases write next to the database: the store of a fill (about as large as the database), phase 6's copy of the database with
+    # its CNAME rows (about 1.15 times as large) and the store's own reserve for its cleaner (128 MiB, below which it stops storing images and goes
+    # degraded: "no room for zone images", the fill then stops short of the end).  A 1 GiB tmpfs /tmp holds the default 200000 zones with that; a smaller
+    # one makes the phases stall at some count, which is not a defect of the store.  Phase 6 removes its copy when it is over.
+    db_kb=$(du -sk "$T/db" | awk '{ print $1 }')
+    free_kb=$(df -k "$T" | awk 'NR == 2 { print $4 }')
+    case " $PHASES " in *" 6 "*) need_kb=$((db_kb * 115 / 100 + 163840)) ;; *) need_kb=$((db_kb + 163840)) ;; esac
+    if [ -n "$free_kb" ] && [ "$free_kb" -lt "$need_kb" ] 2>/dev/null; then
+        fail "no room in $T for the phases $PHASES: $((free_kb / 1024)) MB free, $((need_kb / 1024)) MB needed (database $((db_kb / 1024)) MB, its store or copy, 160 MB reserve); TMPDIR names a larger file system, or FFL_ZONES fewer zones"
+        echo
+        echo "run_db_firstfill_latency_test: $PASS passed, $FAILS failed"
+        exit 1
+    fi
 ;; esac
 install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader.real" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader.real"; chown 0:0 "$T/karidns-dbloader.real"; chmod 755 "$T/karidns-dbloader.real"; }
 # the supervisor starts the loader with a cleared environment: a script in loader-path sets the switch
@@ -120,6 +133,13 @@ sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 ctl_up() { $KA status > /dev/null 2>&1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
+# store_diag: why a fill stopped short: the store's state and its space (a store with no room for images is degraded and stops filling), the file system, the last warning of the server
+store_diag() {
+    $KA store -k 2>/dev/null | grep -E '^store\.(state|space\.|zones\.(known|stored)|ingest\.fetch_timeouts)' | tr '\n' ' '
+    echo
+    df -k "$T" | tail -1
+    grep 'no room for zone images' "$T/a.log" | tail -1
+}
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 
 # one class of queries, in slices of SLICE seconds with fresh names, until $T/fill.over exists: "t json" lines in $T/q_CLASS
@@ -562,6 +582,7 @@ waitfor 15 sh -c "[ \"\$($KA store -k 2>/dev/null | sed -n 's/^store.ingest.fill
     && pass "queries that park hold the fill (store.ingest.fill_throttled_ms $H0 -> $(sf store.ingest.fill_throttled_ms))" || fail "queries that park did not hold the fill: fill_throttled_ms ${H0:-?} -> $(sf store.ingest.fill_throttled_ms), stored $(sf store.zones.stored)"
 [ "$(sf store.attach.fg_drift)" = 0 ] && pass "no drift of the count (store.attach.fg_drift 0)" || fail "store.attach.fg_drift $(sf store.attach.fg_drift)"
 stop_srv
+rm -rf "$T/db6" "$T/store"     # (the copy of the database and the store are large: the phases after this one need the room; on a 1 GiB tmpfs /tmp the store of phase 3 went degraded with them still there)
 printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$DELAY" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
 ;; esac
 
@@ -587,7 +608,7 @@ FF=$(sf store.ingest.fill_failed_windows); FT=$(sf store.ingest.fetch_timeouts)
     && pass "the stall is said to be the queries' although bodies expired (store.ingest.fill_failed_windows 0: no read of the database failed)" \
     || fail "the stall is not told apart: store.ingest.fill_failed_windows ${FF:-?}, fetch_timeouts ${FT:-?}; $(grep 'made no progress' "$T/a.log" | tail -1)"
 waitfor 30 grep -q 'the fill of the store goes on' "$T/a.log" && pass "the NOTICE that the fill goes on" || fail "no NOTICE that the fill goes on"
-waitfor "$MAXS" stored_all && pass "the fill went on to the end: the store holds all $NZ zones" || fail "the fill did not end: $(sf store.zones.stored) of $NZ zones"
+waitfor "$MAXS" stored_all && pass "the fill went on to the end: the store holds all $NZ zones" || { fail "the fill did not end: $(sf store.zones.stored) of $NZ zones"; store_diag; }
 stop_srv
 printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$DELAY" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
 ;; esac

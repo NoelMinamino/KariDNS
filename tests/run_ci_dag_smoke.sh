@@ -10,11 +10,13 @@ cd "$(dirname "$0")/.."
 
 DAG="${DAG:-./dag}"
 PORT="${PORT:-$(kari_port 0 10553)}"
-LOG="mock_ci_smoke.log"
+# the mock's log goes to KARI_TMP / a temporary directory, not into the tree (a run as root left a root-owned file in the checkout)
+LOGDIR=$(mktemp -d "${KARI_TMP:-${TMPDIR:-/tmp}}/ci_smoke.XXXXXX") || exit 1
+LOG="$LOGDIR/mock_ci_smoke.log"
 
 perl tests/mock_dns_server.pl --port "$PORT" > "$LOG" 2>&1 &
 MOCK_PID=$!
-trap 'kill "$MOCK_PID" 2>/dev/null' EXIT INT TERM
+trap 'kill "$MOCK_PID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT INT TERM
 
 i=0
 until "$DAG" ttl-test.example A @127.0.0.1 -p "$PORT" +short +time=1 +tries=1 >/dev/null 2>&1; do

@@ -7,21 +7,45 @@
 # finishes. When the binary is still running after SECONDS, the thread backtraces are printed (procstat -kk and lldb
 # on FreeBSD, gdb on Linux, whatever is installed) and the process is killed: the exit status is then 124, as timeout(1)
 # reports it. A hung unit test thus fails in minutes with a trace instead of blocking a CI job until its own timeout.
+#
+# The binary runs in a session (and so a process group) of its own, and the whole group is killed on the time-out and when
+# the watchdog itself is stopped by a signal: a test that fork()s (test_store's crash-and-recover children) leaves no
+# child behind, and a caller that signals only the watchdog's group (tests/run_all_suite.sh --test-timeout) does not
+# strand the group of the binary. Without perl (no setsid) only the binary's own PID is killed.
 limit=$1
 shift
 [ -n "$limit" ] && [ "$#" -gt 0 ] || { echo "usage: $0 SECONDS BINARY [ARGS...]" >&2; exit 2; }
 
+name=$1
+# perl's setsid() makes the process a session leader; exec keeps the PID, so $! is the PID of the binary (or of stdbuf, which
+# execs it) and also the ID of its process group
 if command -v stdbuf >/dev/null 2>&1; then
-    stdbuf -o0 -e0 "$@" &
+    set -- stdbuf -o0 -e0 "$@"
+fi
+if command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' "$@" &
+    grouped=1
 else
     "$@" &
+    grouped=0
 fi
 pid=$!
+
+# TERM, then KILL, the process group of the binary (the binary alone without a group)
+kill_all() {
+    if [ "$grouped" -eq 1 ]; then
+        kill -TERM -- "-$pid" 2>/dev/null
+        sleep 1
+        kill -KILL -- "-$pid" 2>/dev/null
+    fi
+    kill -KILL "$pid" 2>/dev/null
+}
+trap 'kill_all; wait "$pid" 2>/dev/null; exit 143' INT TERM HUP
 
 waited=0
 while kill -0 "$pid" 2>/dev/null; do
     if [ "$waited" -ge "$limit" ]; then
-        echo "*** TIMEOUT: $1 (pid $pid) still running after ${limit} s; thread backtraces follow"
+        echo "*** TIMEOUT: $name (pid $pid) still running after ${limit} s; thread backtraces follow"
         if command -v procstat >/dev/null 2>&1; then
             procstat -kk "$pid" 2>&1
         fi
@@ -30,7 +54,7 @@ while kill -0 "$pid" 2>/dev/null; do
         elif command -v gdb >/dev/null 2>&1; then
             gdb -p "$pid" -batch -ex "thread apply all bt" 2>&1 | head -400
         fi
-        kill -KILL "$pid" 2>/dev/null
+        kill_all
         wait "$pid" 2>/dev/null
         exit 124
     fi
