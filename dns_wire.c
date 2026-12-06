@@ -4608,6 +4608,45 @@ int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, si
     return offset;
 }
 
+/* dns_wire.h: the EDNS checks of a request, shared by the query path and the AXFR / IXFR dispatch of the TCP worker */
+edns_req_err_t edns_request_opt_check(const struct server_config_s *cfg, int parse_rc, edns_info_t *edns) {
+    if (parse_rc < 0) return EDNS_REQ_OPT_UNUSABLE;
+    if (edns->has_opt_overrun) return EDNS_REQ_OPT_OVERRUN;
+    /* R-13: ecs-enable no のサーバーは ECS を実装していないものとして扱い、オプションを無視する
+     * (AUDIT_FINDINGS §8 の決定。RFC 6891 §6.1.2: 知らないオプションは無視する)。rfc10029-mqtype no の MQTYPE も同じ。 */
+    if (edns->has_malformed_ecs && !(cfg && cfg->ecs_enable)) edns->has_malformed_ecs = false;
+    if (!cfg || !cfg->rfc10029_mqtype_enable) {
+        edns->has_mqtype_query = false;
+        edns->saw_invalid_mqtype_response_in_query = false;
+        edns->mqtype_query_duplicated = false;
+        edns->mqtype_count = 0;
+    }
+    return EDNS_REQ_OK;
+}
+
+edns_req_err_t edns_request_option_check(const edns_info_t *edns, bool before_version) {
+    /* RFC 10029 §3.3: MQTYPE-Response in a query, or MQTYPE-Query twice */
+    if (before_version)
+        return edns->saw_invalid_mqtype_response_in_query || edns->mqtype_query_duplicated ? EDNS_REQ_MQTYPE : EDNS_REQ_OK;
+    /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §7.1.1、§7.1.2)、長さのある edns-tcp-keepalive (RFC 7828 §3.2.1)。
+     * BADVERS の後: オプションの意味はバージョンごとに決まる (RFC 6891 §6.1.3) */
+    return edns->has_malformed_cookie ? EDNS_REQ_COOKIE : edns->has_malformed_ecs ? EDNS_REQ_ECS
+         : edns->has_keepalive_nonzero ? EDNS_REQ_KEEPALIVE : EDNS_REQ_OK;
+}
+
+const char *edns_req_err_text(edns_req_err_t e) {
+    switch (e) {
+        case EDNS_REQ_OPT_UNUSABLE: return "the OPT record cannot be used (owner name, section, number or RDATA)";
+        case EDNS_REQ_OPT_OVERRUN: return "an EDNS option overruns the OPT RDATA";
+        case EDNS_REQ_MQTYPE: return "invalid MQTYPE-Query option (RFC 10029 3.3)";
+        case EDNS_REQ_COOKIE: return "malformed COOKIE option (RFC 7873 5.2.2)";
+        case EDNS_REQ_ECS: return "malformed EDNS Client Subnet option (RFC 7871 6)";
+        case EDNS_REQ_KEEPALIVE: return "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)";
+        case EDNS_REQ_OK: break;
+    }
+    return "";
+}
+
 int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                                   uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg) {
     /* RFC 6891 §6.1.3: 応答の VERSION はこのサーバーが実装する最大 (0)。BADVERS = 16 は

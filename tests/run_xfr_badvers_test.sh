@@ -10,6 +10,18 @@
 #  2. IXFR, EDNS version 1, signed with the allowed key: BADVERS, signed (MAC verified)
 #  3. AXFR, EDNS version 0, signed: the transfer still works (SOA ... SOA)
 #  4. A query with EDNS version 1 (query path, shared helper): BADVERS
+# 0.7: the other EDNS errors the query path answers FORMERR, found by the same
+# functions (dns_wire.h edns_request_opt_check() / edns_request_option_check()) in
+# the same order, before allow-transfer:
+#  5. a malformed COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §7.1.1, §7.1.2: family,
+#     padding bits), edns-tcp-keepalive with a length (RFC 7828 §3.2.1), MQTYPE-Response
+#     in a request (RFC 10029 §3.3): FORMERR with OPT, unsigned and signed (signed
+#     with the request key), not REFUSED and not a transfer; the A query the same
+#  6. two OPT RRs, or an option that overruns the OPT RDATA: FORMERR without OPT
+#     (RFC 6891 §6.1.1, §6.1.2)
+#  7. well-formed COOKIE + ECS options: the signed AXFR / IXFR still transfer, the
+#     unsigned AXFR is still REFUSED by allow-transfer
+#  8. the xfer-out log names the reason
 # ==============================================================================
 set -u
 
@@ -44,12 +56,19 @@ $ORIGIN ax.test.
 @ IN NS ns1.ax.test.
 ns1 IN A 192.0.2.1
 EOF
+mkdir -p "$TMP_DIR/logs"
+# ecs-enable / rfc10029-mqtype: without them the query path (and so the transfer) ignores a malformed ECS and every MQTYPE option (RFC 6891 §6.1.2)
 cat > "$TMP_DIR/k.conf" <<EOF
-options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT };
+options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; ecs-enable yes; rfc10029-mqtype yes; $USER_OPT };
 key "k1" { algorithm hmac-sha256; secret "$SECRET"; };
 zone "ax.test" { type master; file "$TMP_DIR/ax.zone"; allow-transfer { key "k1"; }; };
+logging {
+    channel xo { file "$TMP_DIR/logs/xfer.log"; severity info; print-category yes; };
+    category xfer-out { xo; };
+};
 EOF
-chmod 644 "$TMP_DIR"/*
+chmod 644 "$TMP_DIR"/ax.zone "$TMP_DIR"/k.conf
+chmod 777 "$TMP_DIR/logs"
 
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
@@ -84,10 +103,80 @@ case "$OUT" in
     *) fail "A query, EDNS version 1: $OUT" ;;
 esac
 
+echo "=== malformed EDNS options in AXFR/IXFR: FORMERR before allow-transfer, as the query path ==="
+# the option octets (RFC 6891 6.1.2: code, length, data) of each case
+for what in cookie ecs-family ecs-padding keepalive mqtype-response; do
+    case $what in
+        cookie)          hex=000a00050102030405 ;;         # COOKIE of 5 octets (RFC 7873 5.2.2: 8 or 16-40)
+        ecs-family)      hex=0008000400030000 ;;           # ECS FAMILY 3 (RFC 7871 6: 1 or 2)
+        ecs-padding)     hex=0008000700011400c00002 ;;     # ECS 192.0.2.0/20 with a bit set past the prefix (RFC 7871 6: zero-padded)
+        keepalive)       hex=000b00020064 ;;               # edns-tcp-keepalive with a TIMEOUT in a query (RFC 7828 3.2.1)
+        mqtype-response) hex=00150000 ;;                   # MQTYPE-Response in a request (RFC 10029 3.3)
+    esac
+    for t in AXFR IXFR; do
+        ix=""; [ "$t" = IXFR ] && ix="--ixfr-serial 1"
+        OUT=$($TQ --port "$PORT" --tcp --name ax.test --type $t $ix --edns-version 0 --opt-data "$hex")
+        case "$OUT" in
+            "rcode=1 "*"qd=1 an=0 "*"opt=0 tsig=none") pass "$t, $what, unsigned: FORMERR with OPT ($OUT)" ;;
+            *) fail "$t, $what, unsigned: $OUT" ;;
+        esac
+        OUT=$($TQ --port "$PORT" --tcp --name ax.test --type $t $ix --edns-version 0 --opt-data "$hex" --key "k1:$SECRET")
+        case "$OUT" in
+            "rcode=1 "*"qd=1 an=0 "*"opt=0 tsig=ok") pass "$t, $what, signed: FORMERR with OPT, signed ($OUT)" ;;
+            *) fail "$t, $what, signed: $OUT" ;;
+        esac
+    done
+    OUT=$($TQ --port "$PORT" --name ns1.ax.test --type A --edns-version 0 --opt-data "$hex")
+    case "$OUT" in
+        "rcode=1 "*"opt=0 "*) pass "A query, $what: FORMERR with OPT, the same answer ($OUT)" ;;
+        *) fail "A query, $what: $OUT" ;;
+    esac
+done
+
+for t in AXFR IXFR; do
+    ix=""; [ "$t" = IXFR ] && ix="--ixfr-serial 1"
+    OUT=$($TQ --port "$PORT" --tcp --name ax.test --type $t $ix --edns-version 0 --second-opt --key "k1:$SECRET")
+    case "$OUT" in
+        "rcode=1 "*"opt=none tsig=ok") pass "$t, two OPT RRs, signed: FORMERR without OPT, signed ($OUT)" ;;
+        *) fail "$t, two OPT RRs, signed: $OUT" ;;
+    esac
+    OUT=$($TQ --port "$PORT" --tcp --name ax.test --type $t $ix --edns-version 0 --opt-data 000a00100102)
+    case "$OUT" in
+        "rcode=1 "*"opt=none tsig=none") pass "$t, an option that overruns the OPT RDATA, unsigned: FORMERR without OPT ($OUT)" ;;
+        *) fail "$t, an option that overruns the OPT RDATA, unsigned: $OUT" ;;
+    esac
+done
+
+# well-formed: a client cookie (8 octets) and ECS 192.0.2.0/24 (RFC 7871 6): the transfer goes on
+GOOD=000a000801020304050607080008000700011800c00002
+OUT=$($TQ --port "$PORT" --tcp --name ax.test --type AXFR --edns-version 0 --opt-data "$GOOD" --key "k1:$SECRET")
+case "$OUT" in
+    "rcode=0 "*"an=4 "*"tsig=ok") pass "AXFR, well-formed COOKIE and ECS, signed: transfer ($OUT)" ;;
+    *) fail "AXFR, well-formed COOKIE and ECS, signed: $OUT" ;;
+esac
+OUT=$($TQ --port "$PORT" --tcp --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0 --opt-data "$GOOD" --key "k1:$SECRET")
+case "$OUT" in
+    "rcode=0 "*"an=4 "*"tsig=ok") pass "IXFR, well-formed COOKIE and ECS, signed: transfer ($OUT)" ;;
+    *) fail "IXFR, well-formed COOKIE and ECS, signed: $OUT" ;;
+esac
+OUT=$($TQ --port "$PORT" --tcp --name ax.test --type AXFR --edns-version 0 --opt-data "$GOOD")
+case "$OUT" in
+    "rcode=5 "*) pass "AXFR, well-formed options, unsigned: REFUSED by allow-transfer as before ($OUT)" ;;
+    *) fail "AXFR, well-formed options, unsigned: $OUT" ;;
+esac
+
+lg() { i=0; while [ $i -lt 50 ]; do grep -qF -- "$1" "$TMP_DIR/logs/xfer.log" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+for why in "malformed COOKIE option (RFC 7873 5.2.2)" "malformed EDNS Client Subnet option (RFC 7871 6)" \
+           "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)" "invalid MQTYPE-Query option (RFC 10029 3.3)" \
+           "the OPT record cannot be used (owner name, section, number or RDATA)" "an EDNS option overruns the OPT RDATA"; do
+    lg "bad zone transfer request: $why (FORMERR)" && pass "logged: $why" || fail "not logged: $why"
+done
+
 kill -0 "$SERVER_PID" 2>/dev/null && pass "server still running" || fail "server exited"
 if [ "$FAILED" -ne 0 ]; then
     echo "=== server log ==="; cat "$TMP_DIR/server.log"
+    echo "=== xfer-out log ==="; cat "$TMP_DIR/logs/xfer.log" 2>/dev/null
     echo "FAILED: $FAILED check(s)"; exit 1
 fi
-echo "PASSED: BADVERS for zone transfers (X-28)"
+echo "PASSED: BADVERS and malformed EDNS options for zone transfers"
 exit 0

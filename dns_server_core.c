@@ -5419,12 +5419,14 @@ process_tcp_client: ;
           edns_info_t edns;
           edns_info_reset(&edns); /* E11: the same as in process_query_body() */
           edns.present = false;
+          int edns_rc = 0;                    /* parse_edns_opt(): the transfer dispatch below answers a request whose OPT cannot be used (edns_request_opt_check()) */
           if (msg_len >= DNS_HEADER_SIZE) {
             uint16_t qd = (msg[4] << 8) | msg[5];
             uint16_t an = (msg[6] << 8) | msg[7];
             uint16_t ns = (msg[8] << 8) | msg[9];
             uint16_t ar = (msg[10] << 8) | msg[11];
-            if (parse_edns_opt(msg, msg_len, qd, an, ns, ar, &edns) == 0) {
+            edns_rc = parse_edns_opt(msg, msg_len, qd, an, ns, ar, &edns);
+            if (edns_rc == 0) {
               edns.ede_count = 0; // 反射防止
             }
           }
@@ -5532,12 +5534,21 @@ process_tcp_client: ;
             dns_qsection_t xqs;                                 /* (walked once for every answer below, 0.7) */
             dns_question_section_check(msg, msg_len, &xqs);
             const bool q_bad = !xqs.ok;
-            /* X-28, RFC 6891 §6.1.3: 実装していない EDNS VERSION は、クエリ経路と同じく TSIG の検証の後、
-             * allow-transfer より前に BADVERS (TSIG が正しければ署名する) */
-            bool badvers = !q_bad && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR &&
-                           edns_version_unsupported(&edns);
+            /* The EDNS errors of the request, with the functions and in the order of the query path (dns_wire.h; the query engine answers them for every
+             * other request, and for an AXFR / IXFR over UDP): an OPT that cannot be used or an option that overruns it is a FORMERR without OPT before the TSIG
+             * is looked at; after the TSIG, MQTYPE (RFC 10029 §3.3), the EDNS version (X-28, RFC 6891 §6.1.3: BADVERS), then a malformed COOKIE (RFC 7873 §5.2.2),
+             * ECS (RFC 7871 §7.1.1, §7.1.2) or edns-tcp-keepalive (RFC 7828 §3.2.1): a FORMERR with OPT (RFC 6891 §7), signed when the TSIG verified (RFC 8945
+             * §5.3).  All of them before allow-transfer: a request the query path would answer FORMERR never reaches the ACL or the zone.  BIND 9.20 fails these
+             * options while it parses the message (lib/dns/rdata/generic/opt_41.c fromwire_opt(): DNS_R_OPTERR; lib/ns/client.c ns__client_request(): "if
+             * (result == DNS_R_OPTERR) { (void)ns_client_addopt(...)" then ns_client_error()), before the request gets to ns_xfr_start(). */
+            const bool tsig_bad = tsig.status == TSIG_REQ_ERROR || tsig.status == TSIG_REQ_FORMERR;
+            edns_req_err_t edns_err = q_bad ? EDNS_REQ_OK : edns_request_opt_check(cfg, edns_rc, &edns);
+            const bool opt_unusable = edns_err != EDNS_REQ_OK;   /* (FORMERR without OPT, before the TSIG) */
+            if (!q_bad && !opt_unusable && !tsig_bad) edns_err = edns_request_option_check(&edns, true);
+            bool badvers = !q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && edns_version_unsupported(&edns);
+            if (!q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && !badvers) edns_err = edns_request_option_check(&edns, false);
             bool allowed = false;
-            if (zcfg && !q_bad && !badvers && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR) {
+            if (zcfg && !q_bad && edns_err == EDNS_REQ_OK && !badvers && !tsig_bad) {
               /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、
                * DB ゾーンの acl-ceiling は zone_transfer_acl_allows() が見る (dns_tsig_acl.c) */
               allowed = zone_transfer_acl_allows_in_view(cfg, zcfg, xfr_view ? xfr_view->name : NULL, ctx_tcp->client_ip,
@@ -5550,6 +5561,10 @@ process_tcp_client: ;
             zone_db_entry_t *entry = xfr_entry;   /* (the one reading above; with xfr_el NULL whenever it is not) */
             int xfr_deny = 0;                  /* batch 14: why the request is not served after it was allowed (XD_*, dns_axfr_ixfr.h), for the log */
             uint32_t xfr_deny_limit = 0;
+            if (edns_err != EDNS_REQ_OK) {
+              xfr_deny = XD_BAD_OPTION;
+              xfr_deny_limit = (uint32_t)edns_err;
+            }
             /* RFC 5936 §2.1 / RFC 1995 §3: a request that is not shaped like a transfer request (opcode, RCODE, the counts, the IXFR SOA, the Additional
              * section, trailing octets: xfr_request_shape()) is a FORMERR and no transfer, whatever else is wrong with it.  The place is BIND's: after the TSIG
              * (a request whose TSIG fails is NOTAUTH / FORMERR above; the FORMERR here is signed when the TSIG is good, RFC 8945 §5.3), the EDNS version and
@@ -5676,7 +5691,7 @@ process_tcp_client: ;
               }
             }
             if (!allowed || (!entry && !xfr_nr)) {
-              /* batch 14 (category xfer-out): the reason, first match: a quota or resource failure above, an EDNS version we do not speak (BADVERS), a TSIG
+              /* batch 14 (category xfer-out): the reason, first match: a quota or resource failure, a malformed request or EDNS option above, an EDNS version we do not speak (BADVERS), a TSIG
                * that cannot be parsed or does not verify, the transfer ACL, else the zone is not ours */
               const int deny = xfr_deny ? xfr_deny : badvers ? XD_BADVERS : tsig.status == TSIG_REQ_FORMERR ? XD_TSIG_FORMERR
                              : tsig.status == TSIG_REQ_ERROR ? XD_TSIG_NOTAUTH : (!zcfg && !entry && !xfr_nr) ? XD_NOZONE : !allowed ? XD_ACL : XD_NOZONE;
@@ -5698,6 +5713,11 @@ process_tcp_client: ;
               } else {
                 if (q_bad) {
                   rcode = 1;       /* no OPT: dns_build_error_response() leaves it out of a FORMERR for a bad question section */
+                } else if (opt_unusable) {
+                  rcode = 1;       /* RFC 6891 §6.1.1, §6.1.2: the OPT cannot be used: FORMERR without OPT, before the TSIG (as the query path) */
+                  err_edns = NULL;
+                } else if (deny == XD_BAD_OPTION) {
+                  rcode = 1;       /* MQTYPE, COOKIE, ECS, keepalive (above): FORMERR with OPT (RFC 6891 §7); only found when the TSIG had no error */
                 } else if (tsig.status == TSIG_REQ_FORMERR) {
                   rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT for an RR that does not parse, as BIND: see above) */
                   if (tsig.parse_failed) err_edns = NULL;
