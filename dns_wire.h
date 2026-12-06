@@ -663,13 +663,28 @@ void dns_init_response_header(uint8_t *res, const uint8_t *req, uint8_t rcode, b
 int dns_build_error_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                              uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
                              edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
+/* The question section of one request, walked once (dns_question_section_check()): ok is dns_question_section_ok(), echo is dns_error_qd_echo().
+ * 0.7: the callers that answer one request with an error keep it and pass it on, so that a request of many questions is walked once, not once
+ * for each check (a 65,531-octet TCP query of 10,920 questions was walked four times on the way to its FORMERR). */
+typedef struct {
+    bool ok;
+    uint16_t echo;
+    uint16_t n_read;     /* the questions read before the first bad one (all when ok) ... */
+    size_t read_end;     /* ... and the offset after them: an error answer that echoes n_read questions copies up to here without walking them again */
+} dns_qsection_t;
+void dns_question_section_check(const uint8_t *req, size_t req_len, dns_qsection_t *out);
+/* dns_build_error_response() with the walk of the request's question section already made (qs; NULL: walked here) */
+int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
+                                uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
+                                edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
 // OPT の VERSION がこのサーバーの実装 (0) を超える要求か (RFC 6891 §6.1.3)。
 static inline bool edns_version_unsupported(const edns_info_t *edns) {
     return edns->present && edns->version > 0;
 }
 // その要求への BADVERS 応答 (OPT VERSION 0、質問を qd_keep 個写す)。クエリ経路と AXFR/IXFR の受付で共有する。
-int dns_build_badvers_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
-                               uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
+// qs: the walk of the question section already made (NULL: walked here)
+int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
+                                  uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
 
 // UPDATE (RFC 2136) の処理結果。changed が false なら standby は active と同じ内容。
 typedef struct {

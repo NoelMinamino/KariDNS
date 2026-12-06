@@ -116,7 +116,7 @@ awk '/^; (NSID|CLIENT-SUBNET|COOKIE)/{print $2}' "$OUT" | head -3 | tr '\n' ' ' 
 if [ "$(cat "$TMP_DIR/order")" = "NSID: CLIENT-SUBNET: COOKIE: " ]; then ok; else echo "FAIL [$CUR]: option order $(cat "$TMP_DIR/order")"; FAILED=$((FAILED + 1)); fi
 
 echo "=== BADVERS and signed retries (X-36) ==="
-run esc.test SOA +edns=1 +noednsnegotiation; has "status: BADVERS," && hasnt "EXT RCODE" && hasnt "BADSIG" && has "(echoed)" && ok
+run esc.test SOA +edns=1 +noednsnegotiation; has "status: BADVERS," && hasnt "EXT RCODE" && hasnt "BADSIG" && has "(good)" && ok
 run ax.test SOA +edns=1 $K;                has ";; BADVERS, retrying with EDNS version 0." && has "status: NOERROR" && hasnt "Couldn't verify" && ok
 run ax.test SOA $K;                        has ";; TSIG PSEUDOSECTION:" && has "NOERROR 0" && ok
 run ax.test SOA -y hmac-sha256:k1:AAAA;    has ";; Couldn't verify signature: tsig indicates error" && has " BADSIG 0" && ok

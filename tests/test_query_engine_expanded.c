@@ -1460,7 +1460,7 @@ static void test_nsec3_hashing_and_intervals(void) {
     compress_ctx_t comp_ctx;
     compress_ctx_init(&comp_ctx);   /* full init: init_packet() on an uninitialized stack ctx is UB (reads current_generation) */
     uint16_t nscount = 0;
-    const zone_image_rr_t *attached[8] = {0};
+    const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX] = {0};
     int attached_count = 0;
 
     bool attached_ok = attach_nsec3_record(arena.image, matched, res_buf, sizeof(res_buf),
@@ -2627,7 +2627,7 @@ static void test_query_engine_helpers_and_edge_cases(void) {
     assert(nsec3_arena.image == NULL);
     assert(find_matching_nsec3(nsec3_arena.image, test_chain_of(&nsec3_arena, p3), "AAAA", "example.com.") == ZONE_IMAGE_NONE);
     assert(find_covering_nsec3(nsec3_arena.image, test_chain_of(&nsec3_arena, p3), "AAAA") == ZONE_IMAGE_NONE);
-    const zone_image_rr_t *att[8];
+    const zone_image_rr_t *att[DENIAL_ATTACHED_MAX];
     int att_count = 0;
     assert(attach_nsec3_record(nsec3_arena.image, ZONE_IMAGE_NONE, dummy_res, sizeof(dummy_res), &dummy_off, &comp, &dummy_ar, att, &att_count) == true);
     zone_arena_destroy(&nsec3_arena);
