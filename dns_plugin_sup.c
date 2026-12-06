@@ -1196,8 +1196,11 @@ static bool plug_limit_up_fds(const int *fds) {
   cap_rights_init(&rw, CAP_WRITE, CAP_EVENT, CAP_FCNTL);
   cap_rights_init(&rr, CAP_READ, CAP_EVENT, CAP_FCNTL);
   cap_rights_init(&rp, CAP_PDKILL);
+  /* limit_fd_rights(): a kernel without Capsicum (ENOSYS) has no rights to keep, as for every other descriptor (0.7 review: cap_rights_limit()
+   * itself refused the descriptors there, and a program zone never came up); another failure is logged and refuses them */
   return fstat(fds[0], &st) == 0 && S_ISFIFO(st.st_mode) && fstat(fds[1], &st) == 0 && S_ISFIFO(st.st_mode) &&
-         cap_rights_limit(fds[0], &rw) == 0 && cap_rights_limit(fds[1], &rr) == 0 && cap_rights_limit(fds[2], &rp) == 0;
+         limit_fd_rights(fds[0], &rw, "plugin request pipe") && limit_fd_rights(fds[1], &rr, "plugin answer pipe") &&
+         limit_fd_rights(fds[2], &rp, "plugin process descriptor");
 #else
   struct stat st;
   return fstat(fds[0], &st) == 0 && S_ISFIFO(st.st_mode) && fstat(fds[1], &st) == 0 && S_ISFIFO(st.st_mode);

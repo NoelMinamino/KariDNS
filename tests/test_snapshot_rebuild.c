@@ -1013,6 +1013,56 @@ static void test_snapshot_low_l2_reload_file(void) {
     release_zone_snapshot(s1);
 }
 
+/* 0.7 review (rcu-log#2): a reconfig skips a zone file only when it is the file that was read: the same device and inode, size and mtime to the
+ * nanosecond.  The seconds and the size alone skipped another file of the same size and mtime that the zone names now, and a file rewritten in
+ * the same second with the same size. */
+static bool smz_has(zone_db_snapshot_t *s, const char *name) {
+    zone_db_entry_t *z = snapshot_get_zone_in_view(s, "__default__", "sm.example.");
+    assert(z);
+    zone_version_t *v = atomic_load_explicit(&z->rcu.active, memory_order_acquire);
+    return v && v->image && zone_image_find_name(v->image, name) != ZONE_IMAGE_NONE;
+}
+static void smz_set_mtime(const char *name, time_t sec, long nsec) {
+    char p[300];
+    snprintf(p, sizeof(p), "%s/%s", g_dir, name);
+    struct timespec ts[2] = { { sec, nsec }, { sec, nsec } };
+    assert(utimensat(AT_FDCWD, p, ts, 0) == 0);
+}
+static void test_reconfig_skip_needs_same_file(void) {
+    printf("[TEST] Snapshot Rebuild: reconfig skips a zone file only when it is the same file (inode, mtime in ns, size)...\n");
+    static const char *fmt = "$ORIGIN sm.example.\n$TTL 60\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.1\n%s IN A 192.0.2.11\n";
+    char text[256];
+    snprintf(text, sizeof(text), fmt, "wa");
+    wfile("sm_a.zone", text);
+    snprintf(text, sizeof(text), fmt, "wb");
+    wfile("sm_b.zone", text);
+    const time_t t0 = time(NULL) - 100;
+    smz_set_mtime("sm_a.zone", t0, 500000000L);
+    smz_set_mtime("sm_b.zone", t0, 500000000L);          /* (the same size, the same mtime: only the inode tells them apart) */
+    server_config_t *cfg1 = load_conf("zone \"sm.example\" { type master; file \"%s/sm_a.zone\"; };\n", g_dir);
+    zone_db_snapshot_t *s1 = build(cfg1, false);
+    assert(smz_has(s1, "wa.sm.example."));
+    /* the zone names another file of the same size and mtime: it is read */
+    server_config_t *cfg2 = load_conf("zone \"sm.example\" { type master; file \"%s/sm_b.zone\"; };\n", g_dir);
+    zone_db_snapshot_t *s2 = build(cfg2, true);
+    if (!smz_has(s2, "wb.sm.example.")) printf("  [state] the reconfig kept sm_a.zone's data after the file changed to sm_b.zone\n");
+    assert(smz_has(s2, "wb.sm.example.") && !smz_has(s2, "wa.sm.example."));
+    /* nothing changed: skipped (the data stays) */
+    zone_db_snapshot_t *s3 = build(cfg2, true);
+    assert(smz_has(s3, "wb.sm.example."));
+    /* the same file rewritten with the same size in the same second (another nanosecond): it is read */
+    snprintf(text, sizeof(text), fmt, "wc");
+    wfile("sm_b.zone", text);
+    smz_set_mtime("sm_b.zone", t0, 600000000L);
+    zone_db_snapshot_t *s4 = build(cfg2, true);
+    if (!smz_has(s4, "wc.sm.example.")) printf("  [state] the reconfig skipped sm_b.zone rewritten in the same second\n");
+    assert(smz_has(s4, "wc.sm.example."));
+    release_zone_snapshot(s1);
+    release_zone_snapshot(s2);
+    release_zone_snapshot(s3);
+    release_zone_snapshot(s4);
+}
+
 static void test_snapshot_rebuild_case_33(void) {
     printf("[TEST] Snapshot Rebuild: ECS trusted resolvers array validation...\n");
     cidr_entry_t cidr;
@@ -1982,6 +2032,7 @@ int main(void) {
     test_snapshot_rebuild_case_32();
     test_snapshot_low_l2_catalog_version();
     test_snapshot_low_l2_reload_file();
+    test_reconfig_skip_needs_same_file();
     test_snapshot_rebuild_case_33();
     test_snapshot_rebuild_case_35();
     test_retire_object_and_entry_config();

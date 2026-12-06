@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-11-22" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -1104,9 +1104,17 @@ takes from the data file's modification time is stored as the number the
 importer saw (use a \fBZ\fR line, or \fB\-\-serial\fR), and the text of the data
 file (comments, order, \fB\-\fR lines) is not kept.
 .IP \(bu 2
-Two importers of one zone wait for each other (a transaction-level advisory lock
-on PostgreSQL, \fBBEGIN IMMEDIATE\fR on SQLite3) and give up after the busy
-timeout with \fBdb.import.busy\fR; try again.
+Two importers of one zone wait for each other (an advisory lock on PostgreSQL,
+\fBBEGIN IMMEDIATE\fR on SQLite3) and give up after the busy timeout with
+\fBdb.import.busy\fR; try again. A snapshot write (\fB\-\-signer\fR,
+\fBapply\fR) takes the lock before its REPEATABLE READ snapshot and holds it
+until the transaction ends, so the second importer works on what the first one
+committed. That lock belongs to the database session: behind PgBouncer in
+\fBpool_mode = transaction\fR the lock and the transaction can land on different
+server connections (the zone is then not locked, and the lock may stay on a
+server connection another client gets), so point \fBkaridns\-zone\fR (and the
+signer, which runs it) at PostgreSQL directly or at a pool in \fBpool_mode =
+session\fR.
 .IP \(bu 2
 \fBexport\fR of a zone with more records than \fBmax\-zone\-records\fR (default
 10,000,000 for the reader) fails like the loader does.

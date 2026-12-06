@@ -2448,15 +2448,23 @@ Not honoured, accepted with a warning: \fBbuffered yes\fR (every line is written
 at once); a \fBsyslog\fR facility name that does not exist (BIND silently uses
 \fBdaemon\fR; so does KariDNS).
 .PP
-\fBDirectories and files (root start).\fR karidns creates the directory of a log
-file when it is missing and hands over only a directory it created itself to
-\fBuser\fR/\fBgroup\fR; an existing directory keeps its owner and mode (as BIND
-does): prepare it so that the run user can write to it (and, for a rotation,
-create files in it). A start that is refused after the log files were opened (a
-port that cannot be bound, an unsafe pid file or control socket directory,
-another instance, a log file that cannot be opened) hands the files and
-directories it made to \fBuser\fR / \fBgroup\fR before it ends, as a start that
-goes on would (0.7; earlier versions left them root-owned, and the run user
+\fBDirectories and files (root start).\fR The directory of the pid file and of
+the control socket must be root-owned and not writable by group or others when
+karidns starts as root (a start that finds another one is refused: \fBRefusing
+to use directory\fR); since 0.7 this holds for a name directly in \fB/\fR and
+for a name without a directory (a relative \fBsocket "karidns.sock";\fR is made
+in the working directory, \fBoptions { directory }\fR, which must then be
+root-owned and not group or other writable as well), and a directory that cannot
+be opened refuses the start instead of the path being used (the file is always
+made through a descriptor of the checked directory). karidns creates the
+directory of a log file when it is missing and hands over only a directory it
+created itself to \fBuser\fR/\fBgroup\fR; an existing directory keeps its owner
+and mode (as BIND does): prepare it so that the run user can write to it (and,
+for a rotation, create files in it). A start that is refused after the log files
+were opened (a port that cannot be bound, an unsafe pid file or control socket
+directory, another instance, a log file that cannot be opened) hands the files
+and directories it made to \fBuser\fR / \fBgroup\fR before it ends, as a start
+that goes on would (0.7; earlier versions left them root-owned, and the run user
 could not roll the files in such a directory); a file or directory that was
 there before keeps its owner. Such a start also removes the control socket it
 bound and the pid file it locked; a socket that another server bound at that
