@@ -438,6 +438,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   EDE 21) is NOTAUTH with AA=0; a NOTIFY to a primary zone (also one out of memory) is NOERROR with AA and changes nothing (it was REFUSED). A
   secondary still takes a NOTIFY only from its primaries or `allow-notify` (else REFUSED), and a client no view matches is REFUSED. AA is set on
   NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
+- **A zone transfer request over TCP with a malformed EDNS option is a FORMERR, as a query** (#421): the AXFR / IXFR dispatch of the TCP
+  worker checked only the EDNS version (BADVERS) and MQTYPE (#416) and went on to `allow-transfer` and the transfer with a COOKIE option of a wrong length
+  (RFC 7873 section 5.2.2), an ECS option with a bad family, prefix or address bits (RFC 7871 sections 6 and 7.2.1, with `ecs-enable yes`),
+  an edns-tcp-keepalive option with a length (RFC 7828 section 3.2.1),
+  two OPT records or an option that overruns the OPT RDATA: a client allowed to transfer got the zone, any other client a REFUSED. These
+  requests now get the FORMERR a query gets, from the same checks in the same order (before `allow-transfer`; with the OPT, or without it
+  when the OPT itself cannot be used, RFC 6891 sections 6.1.1, 6.1.2 and 7), signed when the TSIG verifies, and logged in `xfer-out`
+  ("bad zone transfer request: ... (FORMERR)"); the MQTYPE errors of #416 are checked after these, as in the query path. BIND 9.20 fails these options while it parses the message, before the transfer is looked at.
 - **Every answer after the request's OPT is read carries a server cookie of this server** (#411): NOTIFY, UPDATE, the answers for a zone not in
   memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
   zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server

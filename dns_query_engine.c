@@ -4003,22 +4003,17 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   edns_info_t edns;
   edns_info_reset(&edns);
   edns.present = false;
-  if (parse_edns_opt(req, req_len, qdcount, ancount_req, nscount_req, arcount_req, &edns) < 0) {
-    /* OPT 自体が使えない (所有者名が root でない、追加セクション以外、複数、RDATA 切れ): OPT なしの FORMERR (RFC 6891 §6.1.1)。
-     * 質問は BIND と同じく質問セクションが正しければ写す (dns_error_qd_echo()): §7 の最小の応答はヘッダと質問で、
-     * BIND は質問セクションを解析できたメッセージの FORMERR には質問を付ける。 */
-    qe_why("the OPT record cannot be used (owner name, section, number or RDATA)");
-    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, NULL, is_tcp, cfg);
-  }
-  if (edns.has_opt_overrun) {
-    /* an option longer than the OPT RDATA, or 1-3 octets after the last one: BIND's OPT fromwire fails, so the message is FORMERR without an OPT (review low L4 dns_wire.c [2], RFC 6891 6.1.2) */
-    qe_why("an EDNS option overruns the OPT RDATA");
+  /* OPT 自体が使えない (所有者名が root でない、追加セクション以外、複数、RDATA 切れ: RFC 6891 §6.1.1)、またはオプションが OPT の RDATA を
+   * 越える (1-3 オクテットの端も。BIND の OPT fromwire が失敗する: review low L4 dns_wire.c [2], RFC 6891 §6.1.2): OPT なしの FORMERR。
+   * 質問は BIND と同じく質問セクションが正しければ写す (dns_error_qd_echo()): §7 の最小の応答はヘッダと質問で、
+   * BIND は質問セクションを解析できたメッセージの FORMERR には質問を付ける。ecs-enable / rfc10029-mqtype で切ったオプションもここで落とす。
+   * (AXFR / IXFR の受付 (dns_server_core.c) も同じ関数を同じ順序で使う: dns_wire.h) */
+  const edns_req_err_t opt_err = edns_request_opt_check(cfg, parse_edns_opt(req, req_len, qdcount, ancount_req, nscount_req, arcount_req, &edns), &edns);
+  if (opt_err != EDNS_REQ_OK) {
+    qe_why(edns_req_err_text(opt_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, NULL, is_tcp, cfg);
   }
   edns.ede_count = 0; // 反射防止
-  /* R-13: ecs-enable no のサーバーは ECS を実装していないものとして扱い、オプションを無視する
-   * (AUDIT_FINDINGS §8 の決定。RFC 6891 §6.1.2: 知らないオプションは無視する)。 */
-  if (edns.has_malformed_ecs && !(cfg && cfg->ecs_enable)) edns.has_malformed_ecs = false;
   if (edns.present && edns.udp_payload_size < 512) {
     edns.udp_payload_size = 512;
   }
@@ -4083,12 +4078,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, tsig->parse_failed ? NULL : &edns, is_tcp, cfg);
   }
   
-  if (!cfg_for_ede || !cfg_for_ede->rfc10029_mqtype_enable) {
-    edns.has_mqtype_query = false;
-    edns.saw_invalid_mqtype_response_in_query = false;
-    edns.mqtype_query_duplicated = false;
-    edns.mqtype_count = 0;
-  }
+  /* (an MQTYPE option without rfc10029-mqtype was dropped by edns_request_opt_check() above, RFC 6891 §6.1.2) */
 
   if (edns_version_unsupported(&edns)) {
     // RFC 6891 §6.1.3: BADVERS。オプションの意味はバージョンごとに決まるので、オプションの不正より先に返す。
@@ -4098,16 +4088,18 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return dns_build_badvers_response_qs(&qs, req, req_len, res, max_res_len, qs.echo, &edns, is_tcp, cfg);
   }
 
-  /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1) は FORMERR。
+  /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1)、長さのある edns-tcp-keepalive は FORMERR。
    * RFC 6891 §7: オプションの不正による FORMERR には OPT を付ける (R-13)。 */
-  if (edns.has_malformed_cookie || edns.has_malformed_ecs || edns.has_keepalive_nonzero) {
-    qe_why(edns.has_malformed_cookie ? "malformed COOKIE option (RFC 7873 5.2.2)" : edns.has_malformed_ecs ? "malformed EDNS Client Subnet option (RFC 7871 6)" : "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)");
+  const edns_req_err_t option_err = edns_request_option_check(&edns);
+  if (option_err != EDNS_REQ_OK) {
+    qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
   /* RFC 10029 §3.3: an MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with OPT (RFC 6891 §7).  After BADVERS, as
    * the other option errors (the meaning of an option is the EDNS version's) */
-  if (edns.saw_invalid_mqtype_response_in_query || edns.mqtype_query_duplicated) {
-    qe_why("invalid MQTYPE-Query option (RFC 10029 3.3)");
+  const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
+  if (mqtype_err != EDNS_REQ_OK) {
+    qe_why(edns_req_err_text(mqtype_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 

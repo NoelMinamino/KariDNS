@@ -683,6 +683,27 @@ int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, si
 static inline bool edns_version_unsupported(const edns_info_t *edns) {
     return edns->present && edns->version > 0;
 }
+/* The EDNS errors that make a request a FORMERR, in the order the query path checks them (dns_query_engine.c process_query_body()); the AXFR / IXFR
+ * dispatch of the TCP worker (dns_server_core.c) makes the same checks in the same order with these functions:
+ *   the question section (FORMERR without OPT)
+ *   edns_request_opt_check(): the OPT RR cannot be used, or an option overruns its RDATA: FORMERR without OPT (RFC 6891 §6.1.1, §6.1.2)
+ *   the TSIG (FORMERR / NOTAUTH, RFC 8945 §5.2)
+ *   the EDNS version (BADVERS, edns_version_unsupported(), RFC 6891 §6.1.3)
+ *   edns_request_option_check(): COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §6, §7.2.1), edns-tcp-keepalive (RFC 7828 §3.2.1):
+ *   FORMERR with OPT (RFC 6891 §7)
+ *   edns_request_mqtype_check(): MQTYPE-Response in a request, MQTYPE-Query twice (RFC 10029 §3.3): FORMERR with OPT.  The query path checks the
+ *   rest of an MQTYPE-Query later, with the opcode and the question; a transfer request (QTYPE AXFR / IXFR, not data) uses
+ *   edns_request_xfr_mqtype_check(), which is edns_request_mqtype_check() and then any MQTYPE-Query at all (§3.3: "a non-data RRTYPE (e.g., ANY, AXFR)") */
+typedef enum { EDNS_REQ_OK = 0, EDNS_REQ_OPT_UNUSABLE, EDNS_REQ_OPT_OVERRUN, EDNS_REQ_MQTYPE, EDNS_REQ_COOKIE, EDNS_REQ_ECS, EDNS_REQ_KEEPALIVE,
+               EDNS_REQ_MQTYPE_XFR } edns_req_err_t;
+/* parse_rc is what parse_edns_opt() returned for the request.  Also drops the options the configuration turns off (a malformed ECS without ecs-enable,
+ * MQTYPE without rfc10029-mqtype: the option of a feature this server does not implement is ignored, RFC 6891 §6.1.2). */
+edns_req_err_t edns_request_opt_check(const struct server_config_s *cfg, int parse_rc, edns_info_t *edns);
+edns_req_err_t edns_request_option_check(const edns_info_t *edns);
+edns_req_err_t edns_request_mqtype_check(const edns_info_t *edns);
+edns_req_err_t edns_request_xfr_mqtype_check(const edns_info_t *edns);
+/* the reason, for the logs ("" for EDNS_REQ_OK) */
+const char *edns_req_err_text(edns_req_err_t e);
 // その要求への BADVERS 応答 (OPT VERSION 0、質問を qd_keep 個写す)。クエリ経路と AXFR/IXFR の受付で共有する。
 // qs: the walk of the question section already made (NULL: walked here)
 int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,

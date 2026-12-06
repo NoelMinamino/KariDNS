@@ -4130,21 +4130,28 @@ static void test_dag_tools_feature_case_211(void) {
     assert(strlen(dag_sockerr_text(ECONNREFUSED, eb, sizeof eb)) > 3);
     errno = ENOENT;
     assert(dag_sockerr() == ENOENT);
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
-    assert(ls >= 0);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    assert(bind(ls, (struct sockaddr *)&a, sizeof a) == 0);
-    socklen_t al = sizeof a;
-    assert(getsockname(ls, (struct sockaddr *)&a, &al) == 0);
-    int port = ntohs(a.sin_port);
-    close(ls);   /* nobody listens on it now */
+    /* a port nobody listens on: bind one, free it, connect.  A test running at the same time may take the freed port and accept (flake 135):
+     * then try another port.  (A socket left bound without listening is refused at once on FreeBSD and Linux, but macOS lets the SYN time out.) */
     struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    int s = connect_tcp("127.0.0.1", port, NULL, 10);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int s = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        assert(ls >= 0);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(bind(ls, (struct sockaddr *)&a, sizeof a) == 0);
+        socklen_t al = sizeof a;
+        assert(getsockname(ls, (struct sockaddr *)&a, &al) == 0);
+        int port = ntohs(a.sin_port);
+        close(ls);   /* nobody listens on it now */
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        s = connect_tcp("127.0.0.1", port, NULL, 10);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (s < 0) break;
+        close(s);    /* another test took the port: try another one */
+    }
     assert(s < 0);
     assert(t1.tv_sec - t0.tv_sec < 5);   /* (a timeout of 10 s is not what ended it) */
     printf("  -> passed.\n");

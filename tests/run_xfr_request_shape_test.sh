@@ -146,8 +146,11 @@ t "16 octets after the request (AXFR)"          "$FE1" --name ax.test --type AXF
 t "16 octets after the request (AXFR with OPT)" "$FE1" --name ax.test --type AXFR --edns-version 0 --trailing 16
 t "16 octets after the request (IXFR)"          "$FE1" --name ax.test --type IXFR --ixfr-serial 1 --trailing 16
 t "6000 octets after the request"               "$FE1" --name ax.test --type AXFR --trailing 6000
-t "two OPT records"                             "$FE1" --name ax.test --type AXFR --edns-version 0 --second-opt
-t "two OPT records (IXFR)"                      "$FE1" --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0 --second-opt
+# (two OPT records: the OPT cannot be used, RFC 6891 6.1.1: FORMERR without OPT as the query path, before the ACL)
+t "two OPT records"                             '^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 ar=0 opt=none ' --name ax.test --type AXFR --edns-version 0 --second-opt
+t "two OPT records (IXFR)"                      '^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 ar=0 opt=none ' --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0 --second-opt
+# an A record in the Additional section (RFC 5936 2.1.5: only an OPT and a TSIG / SIG(0)): ax.test AXFR IN + ". 0 IN A 192.0.2.1"
+t "an A record in the Additional section"       "$FE1" --hex 00000000000100000000000102617804746573740000fc00010000010001000000000004c0000201
 
 echo "== TCP: the check comes after the TSIG and the ACL (only a client that may transfer sees the FORMERR)"
 t "good request, the client may not transfer: REFUSED"      '^rcode=5 ' --name kz.test --type AXFR
@@ -250,6 +253,9 @@ for why in "OPCODE is not QUERY" "RCODE is not NOERROR" "QDCOUNT is not 1" "ANCO
            "trailing octets after the last record" "request too long" "malformed or unexpected Additional record"; do
     lg "transfer of 'ax.test/IN': bad zone transfer request: malformed request, $why (FORMERR)" && pass "logged: $why" || fail "not logged: $why"
 done
+# two OPT records: the OPT cannot be used, found before the ACL as in the query path (edns_request_opt_check(); tests/run_xfr_badvers_test.sh)
+lg "transfer of 'ax.test/IN': bad zone transfer request: the OPT record cannot be used (owner name, section, number or RDATA) (FORMERR)" \
+    && pass "logged: two OPT records" || fail "not logged: two OPT records"
 for c in CH ANY NONE HS; do
     lg "transfer of 'ax.test/$c': bad zone transfer request: non-authoritative zone (REFUSED)" && pass "a transfer of class $c is logged as a non-authoritative zone of class $c" || fail "the transfer of class $c was not logged as 'ax.test/$c'"
 done

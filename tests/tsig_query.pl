@@ -25,6 +25,7 @@
 #   --class N                                 the QCLASS of the question (default 1, IN); the IXFR SOA keeps class IN
 #   --show-ede                                add " ede=<INFO-CODE of the first EDE option (RFC 8914 2)|->" to the line
 #   --show-ede-text                           and " ede-text=<EXTRA-TEXT of that option|->" after it
+#   --show-opts                               add " opts=<the OPTION-CODEs of the answer's OPT, comma-separated|->" at the end
 # Output, one line per answer:
 #   rcode=<12-bit extended rcode> tc=<0|1> aa=<0|1> qd=<n> an=<n> ns=<n> ar=<n> opt=<version|none> tsig=<none|ok|bad|error-N> [ede=<n|->]
 # A timeout prints "timeout".
@@ -42,7 +43,7 @@ my ($server, $port, $tcp, $name, $type, $ixfr_serial, $edns_version, $key, $hex,
     ('127.0.0.1', 53, 0, '.', 'A', undef, undef, undef, undef, 1);
 my ($opcode, $req_rcode, $hdr_qd, $hdr_an, $hdr_ns, $second_question, $auth_type, $second_opt, $trailing, $qclass) =
     (0, 0, undef, undef, undef, 0, 6, 0, 0, 1);
-my $show_ede = 0;
+my ($show_ede, $show_opts) = (0, 0);
 my ($show_ede_text, $q2_name, $q2_type, $q2_class, $opt_data) = (0, undef, undef, undef, q{});
 GetOptions('server=s' => \$server, 'port=i' => \$port, 'tcp' => \$tcp, 'name=s' => \$name,
            'type=s' => \$type, 'ixfr-serial=i' => \$ixfr_serial, 'edns-version=i' => \$edns_version,
@@ -51,7 +52,7 @@ GetOptions('server=s' => \$server, 'port=i' => \$port, 'tcp' => \$tcp, 'name=s' 
            'hdr-ns=i' => \$hdr_ns, 'second-question' => \$second_question, 'auth-type=i' => \$auth_type,
            'second-opt' => \$second_opt, 'trailing=i' => \$trailing, 'class=i' => \$qclass,
            'show-ede' => \$show_ede, 'show-ede-text' => \$show_ede_text, 'q2-name=s' => \$q2_name, 'q2-type=s' => \$q2_type,
-           'q2-class=i' => \$q2_class, 'opt-data=s' => \$opt_data) or die "bad options\n";
+           'q2-class=i' => \$q2_class, 'opt-data=s' => \$opt_data, 'show-opts' => \$show_opts) or die "bad options\n";
 $show_ede = 1 if $show_ede_text;
 
 my %types = (A => 1, NS => 2, SOA => 6, TXT => 16, AAAA => 28, IXFR => 251, AXFR => 252, ANY => 255);
@@ -135,6 +136,7 @@ sub report {
         $o += 10 + $rdlen;
     }
     my ($opt, $tsig, $ede, $ede_text) = ('none', 'none', '-', '-');
+    my @codes;
     for my $i (1 .. $ar) {
         my $rr_start = $o;
         $o = skip_name($m, $o);
@@ -146,6 +148,7 @@ sub report {
             $rcode |= (($ttl >> 24) & 0xFF) << 4;
             for (my $p = $rd_off; $p + 4 <= $rd_off + $rdlen; ) {    # the options (RFC 6891 6.1.2); EDE is code 15 (RFC 8914 2)
                 my ($code, $len) = unpack('nn', substr($m, $p, 4));
+                push @codes, $code;
                 if ($code == 15 && $len >= 2 && $ede eq '-') {
                     $ede = unpack('n', substr($m, $p + 4, 2));
                     $ede_text = $len > 2 ? '"' . substr($m, $p + 6, $len - 2) . '"' : '-';
@@ -177,9 +180,9 @@ sub report {
             }
         }
     }
-    return sprintf("rcode=%d tc=%d aa=%d qd=%d an=%d ns=%d ar=%d opt=%s tsig=%s%s%s",
+    return sprintf("rcode=%d tc=%d aa=%d qd=%d an=%d ns=%d ar=%d opt=%s tsig=%s%s%s%s",
                    $rcode, ($flags >> 9) & 1, ($flags >> 10) & 1, $qd, $an, $ns, $ar, $opt, $tsig, $show_ede ? " ede=$ede" : '',
-                   $show_ede_text ? " ede-text=$ede_text" : '');
+                   $show_ede_text ? " ede-text=$ede_text" : '', $show_opts ? ' opts=' . (@codes ? join(',', @codes) : '-') : '');
 }
 
 if ($tcp) {
