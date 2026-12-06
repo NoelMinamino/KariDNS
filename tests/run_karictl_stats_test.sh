@@ -42,7 +42,7 @@ cleanup() {
     kari_kill_conf "$T/karidns.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # ---------------------------------------------------------------- A. karicheck
 echo "== A. karicheck conf: alerts { }"

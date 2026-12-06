@@ -52,7 +52,7 @@ cleanup() {
     [ -n "$PID2" ] && kill "$PID2" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 USER_OPT=""
 if [ "$(id -u)" = "0" ]; then

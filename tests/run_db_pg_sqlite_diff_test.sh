@@ -49,7 +49,7 @@ stop_servers() {
 }
 . "$ROOT/tests/db/pg_lib.sh"
 cleanup() { stop_servers; pg_cleanup; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 pg_setup pgdiff || exit 0
 
 PASS=0; FAILS=0

@@ -31,16 +31,22 @@ else
 fi
 pid=$!
 
-# TERM, then KILL, the process group of the binary (the binary alone without a group)
+# kill_all [now]: TERM, a second, then KILL, the process group of the binary (the binary alone without a group); "now": KILL at once.  A signal
+# to the watchdog takes "now": a caller (tests/run_all_suite.sh kill_group) sends KILL to the watchdog 0.1 s after its TERM, and the group of the
+# binary must be gone by then, whatever the binary does with TERM.
 kill_all() {
     if [ "$grouped" -eq 1 ]; then
-        kill -TERM -- "-$pid" 2>/dev/null
-        sleep 1
+        if [ "${1:-}" != now ]; then
+            kill -TERM -- "-$pid" 2>/dev/null
+            sleep 1
+        fi
         kill -KILL -- "-$pid" 2>/dev/null
     fi
     kill -KILL "$pid" 2>/dev/null
 }
-trap 'kill_all; wait "$pid" 2>/dev/null; exit 143' INT TERM HUP
+trap 'kill_all now; wait "$pid" 2>/dev/null; exit 143' TERM
+trap 'kill_all now; wait "$pid" 2>/dev/null; exit 130' INT
+trap 'kill_all now; wait "$pid" 2>/dev/null; exit 129' HUP
 
 waited=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -62,3 +68,8 @@ while kill -0 "$pid" 2>/dev/null; do
     waited=$((waited + 1))
 done
 wait "$pid"
+rc=$?
+# whatever the binary left behind (a child it forked and did not wait for, after an exit or a crash) is in its group: the group is no longer
+# reachable by a caller that kills only the watchdog's group.  The ID of a group cannot be reused while a member lives.
+[ "$grouped" -eq 1 ] && kill -KILL -- "-$pid" 2>/dev/null
+exit "$rc"

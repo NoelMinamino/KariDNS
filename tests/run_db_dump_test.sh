@@ -45,7 +45,7 @@ Z2K=$ROOT/tests/db/zone2kdb
 SCHEMA=$ROOT/tests/db/pdns_schema.sqlite3.sql
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbdump.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # the loader must have the SQLite3 driver
 "$LOADER" --dump "$T/probe.kdb" --driver sqlite3 --database-file "$T/none.db" > "$T/probe.out" 2>&1

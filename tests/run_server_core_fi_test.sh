@@ -79,7 +79,7 @@ cleanup() {
     rm -f /var/tmp/kari_fi_preload.$$.so /tmp/kari_fi_preload.$$.so
     rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat > "$TMP/fi.zone" <<'ZEOF'
 $ORIGIN fi.test.

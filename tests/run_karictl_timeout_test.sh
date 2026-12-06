@@ -21,7 +21,7 @@ perl -MIO::Socket::UNIX -e 1 2>/dev/null || { echo "SKIP: perl with IO::Socket::
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/karictl_timeout.XXXXXX")"
 LPID=""
 cleanup() { [ -n "$LPID" ] && kill "$LPID" 2>/dev/null; rm -rf "$TMP"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }

@@ -59,7 +59,7 @@ cleanup() {
     [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PORT=$(kari_port 0 $((30000 + $$ % 4000)))
 MPORT=$(kari_port 1 $((34000 + $$ % 4000)))   # (the forward zone's forwarder, part D)

@@ -11,7 +11,7 @@ cd "$DIR/.." || exit 1
 [ "$(id -u)" = "0" ] || { echo "SKIP: not root"; exit 0; }
 id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 W=$(mktemp -d "${TMPDIR:-/tmp}/kc_root.XXXXXX")
-trap 'rm -rf "$W"' EXIT INT TERM
+trap 'rm -rf "$W"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 chmod 755 "$W"
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }

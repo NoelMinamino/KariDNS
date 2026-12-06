@@ -47,7 +47,7 @@ SERVER_PID=""
 SERVER2_PID=""
 FAILED=0
 cleanup() { kari_kill_tree "$SERVER_PID"; kari_kill_tree "$SERVER2_PID"; rm -rf "$TMP_DIR"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=$((FAILED + 1)); }
 

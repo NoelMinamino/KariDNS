@@ -32,7 +32,7 @@ cleanup() {
     [ -n "$MOCK_TCP_PID" ] && kill -9 "$MOCK_TCP_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 FAILED=0
 TEST_COUNT=0

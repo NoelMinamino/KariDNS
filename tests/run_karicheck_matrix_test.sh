@@ -30,7 +30,7 @@ if [ ! -x "$KC" ]; then
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/karicheck_matrix.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT INT TERM
+trap 'rm -rf "$TMP"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0
 FAIL=0
 

@@ -41,7 +41,7 @@ cleanup() {
     chmod -R u+rwx "$T" 2>/dev/null
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 ZONE_BIN=${ZONE:-$ROOT/karidns-zone}
 HASH_A='$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$aGFzaGhhc2g'

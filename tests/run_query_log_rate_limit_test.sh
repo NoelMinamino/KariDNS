@@ -82,7 +82,7 @@ cleanup() {
     rm -f "$CONF_LIMITED" "$CONF_UNLIMITED" "$LOG_LIMITED" "$LOG_UNLIMITED" "$ZONE_FILE" "$BATCH"
     rm -f "$DIR"/server_limited.log "$DIR"/server_unlimited.log "$DIR"/server_two.log "$DIR"/query_log_rate_limit_two.conf /tmp/karidns_queries_slow.log /tmp/karidns_queries_fast.log
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 BATCH="$DIR/query_log_rate_limit_batch.txt"
 

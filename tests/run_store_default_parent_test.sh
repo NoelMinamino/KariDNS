@@ -48,7 +48,7 @@ cleanup() {
     rm -rf "$W"
     exit "$_st"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat > "$CONF" <<EOF
 options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; user "nobody"; group "nobody"; };

@@ -79,7 +79,7 @@ cleanup() {
     fi
     rm -f "$CONF_FILE" "$LOG_FILE" "$BATCH_FILE" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=== 1. Testing +keepalive (EDNS TCP Keepalive, RFC 7828) Option Generation ==="
 # +keepalive generates Option Code 11 (0x000B) with length 0

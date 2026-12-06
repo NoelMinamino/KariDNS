@@ -19,7 +19,7 @@ KC=${KC:-$ROOT/karicheck}
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karicheck_dbout.XXXXXX") || exit 1
 chmod 755 "$T"
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PASS=0; FAILS=0
 ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

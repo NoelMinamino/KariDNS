@@ -23,7 +23,7 @@ cleanup() {
     [ -n "$TREFL_PID" ] && kill "$TREFL_PID" 2>/dev/null
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 fail() { echo "FAIL: $*"; FAILED=1; }
 ok() { echo "ok: $*"; }

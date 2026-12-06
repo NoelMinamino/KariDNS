@@ -43,7 +43,7 @@ stop_srv() {
     [ -n "$SRV" ] && kill -KILL "$SRV" 2>/dev/null
     SRV=""
 }
-trap 'stop_srv; umount "$T/zs" 2>/dev/null; rm -rf "$T"' EXIT INT TERM
+trap 'stop_srv; umount "$T/zs" 2>/dev/null; rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }

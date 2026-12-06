@@ -43,7 +43,7 @@ cleanup() {
     done
     rm -rf "$WORK"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 ip_available() {
     ifconfig lo0 2>/dev/null | grep -q "inet $1 " && return 0

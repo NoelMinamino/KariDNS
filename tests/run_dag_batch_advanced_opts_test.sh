@@ -44,7 +44,7 @@ cleanup() {
     [ -n "$MOCK_PID" ] && kill -9 "$MOCK_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Create a mock DNS server handling both UDP and TCP requests
 cat << 'PL_EOF' > "$TMP_DIR/mock_ns_server.pl"

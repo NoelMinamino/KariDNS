@@ -48,7 +48,7 @@ cleanup() {
     [ -n "$DEEP" ] && kari_kill_conf "$DEEP/etc/s1.conf" "$DEEP/etc/s2.conf" "$DEEP/etc/s3.conf" "$DEEP/etc/s4.conf"
     rm -rf "$W"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 for p in $P1 $P2 $P3; do
     if sockstat -4 -l -p "$p" 2>/dev/null | grep -q ":$p "; then echo "SKIP: port $p is in use"; exit 0; fi

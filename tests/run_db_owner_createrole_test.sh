@@ -28,7 +28,7 @@ cleanup() {
     for r in $API $SIG $CHK $GROUPS_NEW $OWN; do psql -X -q -d "$PGMAINT" -c "DROP ROLE IF EXISTS $r" > /dev/null 2>&1; done
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 pg_setup own16 || exit 0
 if [ "$(psql -X -q -At -d "$PGMAINT" -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")" != t ]; then
     echo "SKIP: the PostgreSQL user is not a superuser (the test makes an owner and sessions as other roles)"

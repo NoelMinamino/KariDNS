@@ -47,7 +47,7 @@ cleanup() {
     [ -n "$SRV_PID" ] && kill -9 "$SRV_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Start Mock DNS UDP server that returns EDE option code 18 (Prohibited)
 # with extra-text containing double-quotes and backslashes:

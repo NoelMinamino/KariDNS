@@ -22,7 +22,7 @@ if ! kari_make -j"$JOBS" tsan-test-bins >/dev/null 2>&1; then
 fi
 
 WORK="$(mktemp -d /tmp/karidns-rcu-tsan-units.XXXXXX)" || exit 1
-trap '[ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT INT TERM
+trap '[ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # run_unit BINARY SUMMARY_PATTERN : run one TSan unit test; an error exit or a ThreadSanitizer report fails the test
 run_unit() {

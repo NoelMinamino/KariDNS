@@ -11,7 +11,7 @@ UNIT=1
 # the build log goes to a temporary directory, not into the tree
 LOGDIR=$(mktemp -d "${KARI_TMP:-${TMPDIR:-/tmp}}/ci_dnsqps.XXXXXX") || exit 1
 LOG="$LOGDIR/dnsqps_build.log"
-trap 'rm -rf "$LOGDIR" 2>/dev/null || true' EXIT INT TERM
+trap 'rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 build() { # make target...: the sources of dnsqps are rebuilt, and a warning in them is a failure
     rm -f tools/dnsqps*.o tests/test_dnsqps*.o

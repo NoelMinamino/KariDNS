@@ -52,7 +52,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -rf "$SCRIPT_DIR/$TEST_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "========================================================"
 echo "Test 1: QDCOUNT=0 query with MQTYPE-Query option (Opcode=0)"

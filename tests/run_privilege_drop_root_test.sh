@@ -19,7 +19,7 @@ cleanup() {
     kari_kill_conf "$CONF_NO_USER" "$CONF_WITH_USER"
     rm -f "$CONF_NO_USER" "$CONF_WITH_USER"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat << 'EOF' > "$CONF_NO_USER"
 options {

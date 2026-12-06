@@ -91,7 +91,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -f "$CONF" "$ZONE" "$BADZONE" "$BADUNIT" "$DIR/server_ttl_clamp.log"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 sleep 2
 

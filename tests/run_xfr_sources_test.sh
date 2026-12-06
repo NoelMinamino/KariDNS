@@ -66,7 +66,7 @@ cleanup() {
     fi
     rm -rf "$W"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 has_ip() { ifconfig lo0 2>/dev/null | grep -q "inet $1 "; }
 add_alias() { # add_alias 127.0.0.N : 0 when the address is there afterwards

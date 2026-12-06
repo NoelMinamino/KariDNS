@@ -24,7 +24,7 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PORT1=$(kari_port 0 $((33000 + $$ % 4000)))
 PORT2=$((PORT1 + 1))

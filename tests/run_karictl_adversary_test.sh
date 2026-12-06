@@ -36,7 +36,7 @@ fi
 
 # 5. A secret of blanks is no key (external audit 2026-12, F-27): refused before any connection, exit 2
 ADV_TMP="$(mktemp -d "${TMPDIR:-/tmp}/karictl_adv.XXXXXX")"
-trap 'rm -rf "$ADV_TMP" || true' EXIT INT TERM
+trap 'rm -rf "$ADV_TMP" || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 printf 'socket "%s/none.sock";\nkey "karictl" { algorithm hmac-sha256; secret "   "; };\n' "$ADV_TMP" > "$ADV_TMP/blank.conf"
 chmod 600 "$ADV_TMP/blank.conf"
 rc=0

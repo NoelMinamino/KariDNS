@@ -39,7 +39,7 @@ cleanup() {
     cd "$SCRIPT_DIR"
     rm -rf "$TEST_DIR_ABS"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Create a master catalog zone file
 cat << 'EOF' > catalog.zone

@@ -30,7 +30,7 @@ cleanup() {
     kari_kill_conf "$TMP_DIR/karidns.conf"
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # the plugins run as nobody when the test runs as root: they must reach the plugin and write their event files
 chmod 755 "$TMP_DIR"

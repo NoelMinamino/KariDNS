@@ -16,7 +16,7 @@ LOG="$LOGDIR/mock_ci_smoke.log"
 
 perl tests/mock_dns_server.pl --port "$PORT" > "$LOG" 2>&1 &
 MOCK_PID=$!
-trap 'kill "$MOCK_PID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT INT TERM
+trap 'kill "$MOCK_PID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 i=0
 until "$DAG" ttl-test.example A @127.0.0.1 -p "$PORT" +short +time=1 +tries=1 >/dev/null 2>&1; do

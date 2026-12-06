@@ -17,7 +17,7 @@ for f in "$@"; do
 done
 here=$(dirname "$0")
 tmp=$(mktemp "${TMPDIR:-/tmp}/suite_durations.XXXXXX") || exit 1
-trap 'rm -f "$tmp"' EXIT HUP INT TERM
+trap 'rm -f "$tmp"' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM
 cat "$@" | sed 's/\x1b\[[0-9;]*m//g; s/\r$//' | awk '
     /\[ PASS \] / {
         i = index($0, "[ PASS ] ")

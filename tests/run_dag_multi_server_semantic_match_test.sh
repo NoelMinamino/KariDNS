@@ -51,7 +51,7 @@ cleanup() {
     [ -n "$SRV4_PID" ] && kill -9 "$SRV4_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Start Mock Server 1: Uncompressed response (Base)
 cat <<'PL_EOF' > "$TMP_DIR/mock_srv1.pl"

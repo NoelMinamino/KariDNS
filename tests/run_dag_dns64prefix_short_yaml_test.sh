@@ -117,7 +117,7 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=== 1. Testing Standard +dns64prefix Output ==="
 run_check "Standard query with +dns64prefix" \

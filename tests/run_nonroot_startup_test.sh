@@ -30,7 +30,7 @@ cleanup() {
     for p in $PIDS; do kill -9 "$p" 2>/dev/null; done
     rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # the unprivileged side needs its own copies (the checkout may not be
 # reachable by "nobody", e.g. under /root)

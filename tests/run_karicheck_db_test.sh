@@ -32,7 +32,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karicheck_db.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
 cleanup() { pg_cleanup; [ -n "${PGROLES:-}" ] && for r in $PGROLES; do psql -X -q -d "$PGMAINT" -c "DROP OWNED BY $r" -c "DROP ROLE IF EXISTS $r" >/dev/null 2>&1; done; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"; fi; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PASS=0; FAILS=0
 ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

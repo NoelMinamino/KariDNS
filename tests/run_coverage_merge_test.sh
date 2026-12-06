@@ -11,7 +11,7 @@ set -u
 ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT="${ROOT_DIR}/tests/coverage_merge.sh"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/karidns_covmerge.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT INT TERM
+trap 'rm -rf "$WORK"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 fail() { echo "FAIL: $1"; exit 1; }
 

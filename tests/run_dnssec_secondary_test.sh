@@ -64,7 +64,7 @@ cleanup() {
     kari_kill_conf "$W/primary.conf" "$W/ext.conf" "$W/ixfr.conf"
     rm -rf "$W"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 fail() {
     echo "[FAIL] $*"

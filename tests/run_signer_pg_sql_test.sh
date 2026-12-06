@@ -24,7 +24,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_sigsql.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
 cleanup() { pg_cleanup; rm -rf "$T"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 pg_setup sigsql || exit 0
 
 pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null || { echo "  [FAIL] cannot create the schema"; exit 1; }

@@ -78,7 +78,7 @@ cleanup() {
     fi
     rm -f "$CONF_FILE" "$LOG_FILE" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat <<EOF > "$CONF_FILE"
 options {

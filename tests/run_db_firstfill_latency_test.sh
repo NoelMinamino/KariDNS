@@ -70,7 +70,7 @@ cleanup() {
     kari_kill_conf "$T/a.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
@@ -84,13 +84,19 @@ case " $PHASES " in *" 1 "*|*" 3 "*|*" 4 "*|*" 5 "*|*" 6 "*|*" 7 "*)
     echo "== the database: $NZ zones, the loader waits $DELAY ms before every read of its fetch pool"
     sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 11 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
     chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
-    # Room in $T for what the phases write next to the database: the store of a fill (about as large as the database), phase 6's copy of the database with
-    # its CNAME rows (about 1.15 times as large) and the store's own reserve for its cleaner (128 MiB, below which it stops storing images and goes
-    # degraded: "no room for zone images", the fill then stops short of the end).  A 1 GiB tmpfs /tmp holds the default 200000 zones with that; a smaller
-    # one makes the phases stall at some count, which is not a defect of the store.  Phase 6 removes its copy when it is over.
+    # Room in $T for what the phases write next to the database, the most any one phase has on disk at once: the store of a fill (about as large as the
+    # database) or, in phase 6, its copy of the database with the CNAME rows (about 1.15 times as large) and the store of the zones it waits for (P6N of
+    # NZ), and in both the store's own reserve for its cleaner (128 MiB, below which it stops storing images and goes degraded: "no room for zone images",
+    # the fill then stops short of the end) and 32 MiB of slack.  A 1 GiB tmpfs /tmp holds the default 200000 zones with that; a smaller one makes the
+    # phases stall at some count, which is not a defect of the store.  Phase 6 removes its copy when it is over.
     db_kb=$(du -sk "$T/db" | awk '{ print $1 }')
     free_kb=$(df -k "$T" | awk 'NR == 2 { print $4 }')
-    case " $PHASES " in *" 6 "*) need_kb=$((db_kb * 115 / 100 + 163840)) ;; *) need_kb=$((db_kb + 163840)) ;; esac
+    need_kb=$((db_kb + 163840))
+    case " $PHASES " in *" 6 "*)
+        p6n=$((NZ / 5 < 4000 ? NZ / 5 : 4000))
+        need6_kb=$((db_kb * 115 / 100 + db_kb * p6n / NZ + 163840))
+        [ "$need6_kb" -gt "$need_kb" ] && need_kb=$need6_kb ;;
+    esac
     if [ -n "$free_kb" ] && [ "$free_kb" -lt "$need_kb" ] 2>/dev/null; then
         fail "no room in $T for the phases $PHASES: $((free_kb / 1024)) MB free, $((need_kb / 1024)) MB needed (database $((db_kb / 1024)) MB, its store or copy, 160 MB reserve); TMPDIR names a larger file system, or FFL_ZONES fewer zones"
         echo

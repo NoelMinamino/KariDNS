@@ -55,7 +55,7 @@ cleanup() {
     kari_kill_tree "${KARIDNS_PID:-}"
     kari_kill_conf "$SERVER_CONF"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=========================================="
 echo "Step 0: Build"

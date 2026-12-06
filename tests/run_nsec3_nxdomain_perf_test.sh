@@ -45,7 +45,7 @@ cleanup() {
     kari_kill_conf "$TMP_DIR/k.conf"
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 FAILED=0
 fail() { echo "  [FAIL] $1"; FAILED=1; }

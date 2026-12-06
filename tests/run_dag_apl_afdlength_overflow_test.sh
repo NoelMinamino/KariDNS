@@ -40,7 +40,7 @@ cleanup() {
     pkill -9 -f "mock_dns_server.pl --port $PORT" >/dev/null 2>&1
     rm -f "$MOCK_LOG" "$DAG_LOG" "$BUILD_LOG"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 if [ "${DAG:-}" = "dig" ]; then
     echo "PASS: APL afdlength overflow regression test (skipped for dig)"

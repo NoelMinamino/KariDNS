@@ -20,7 +20,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 kari_wait_answer ./dag-asan "$PORT" example.com. || true   # 起動待ち (the checks below report a server that did not start)
 
 if ! kill -0 $SERVER_PID 2>/dev/null; then

@@ -72,7 +72,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -rf "$SCRIPT_DIR/$TEST_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Output normalizer to mask only non-deterministic fields, tool banner, and dag-specific comparison summary
 normalize_output() {

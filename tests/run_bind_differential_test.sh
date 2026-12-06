@@ -36,7 +36,7 @@ cleanup() {
     kari_kill_conf "${TMP_DIR}/karidns.conf"
     rm -rf "${TMP_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Start KariDNS (user/group: karidns refuses to run as root without them)
 cat > "${TMP_DIR}/karidns.conf" <<EOF
