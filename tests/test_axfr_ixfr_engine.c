@@ -1645,6 +1645,47 @@ static void test_not_ready_any_udp_tc(void) {
                                            &cc, true, NULL, &snap, &route, &z, true);
         assert(len == DNS_NR_PERMITTED);                                                          /* TCP: may wait for the zone */
     }
+    /* F-55: a server cookie that is not valid is BADCOOKIE first, as for a zone in memory (RFC 7873 5.2.3; BIND ns__query_start()), not the
+     * empty TC=1 answer: the client gets the cookie to ask again with */
+    {
+        size_t n = nr_request(req, sizeof(req), "nr.example.com.", 255, -1, false, false);
+        req[11] = 1;
+        static const uint8_t forged[16] = { 1, 0, 0, 0, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
+        req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+        req[n++] = 0; req[n++] = 28;
+        req[n++] = 0; req[n++] = 10; req[n++] = 0; req[n++] = 24;
+        for (int i = 1; i <= 8; i++) req[n++] = (uint8_t)i;
+        memcpy(req + n, forged, 16); n += 16;
+        compress_ctx_t cc;
+        compress_ctx_init(&cc);
+        int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 255, "127.0.0.1", &cc, false, NULL, &snap,
+                                               &route, &z, true);
+        assert(len > 12 + 16 + 4 && res[11] == 1);
+        const size_t o = 12 + 16 + 4;                                                             /* the OPT: its TTL holds the upper RCODE bits */
+        assert((res[3] & 0x0F) == 7 && res[o + 5] == 1 && !(res[2] & 0x02) && !(res[2] & 0x04));   /* BADCOOKIE (23), no TC, AA=0 */
+    }
+    /* F-56 (RFC 10029 3.3): an MQTYPE-Query option in an UPDATE is a FORMERR also when the zone is not in memory (a NOTIFY was one already) */
+    {
+        server_config_t mcfg;
+        memset(&mcfg, 0, sizeof(mcfg));
+        mcfg.rfc10029_mqtype_enable = true;
+        server_config_t *cfg0 = atomic_load(&g_config_db.active);
+        atomic_store(&g_config_db.active, &mcfg);
+        for (int op = 4; op <= 5; op++) {
+            size_t n = nr_request(req, sizeof(req), "nr.example.com.", 6, -1, false, false);
+            req[2] = (uint8_t)(op << 3);
+            req[11] = 1;
+            req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            req[n++] = 0; req[n++] = 6;
+            req[n++] = 0; req[n++] = 20; req[n++] = 0; req[n++] = 2; req[n++] = 0; req[n++] = 1;      /* MQTYPE-Query: A */
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 6, "127.0.0.1", &cc, false, NULL, &snap,
+                                                   &route, &z, false);
+            assert(len > 12 && (res[3] & 0x0F) == 1 && res[11] == 1);                            /* FORMERR with the OPT (RFC 6891 7) */
+        }
+        atomic_store(&g_config_db.active, cfg0);
+    }
     free(apex);
     free(el);
     printf("  -> ANY over UDP for a zone out of memory passed.\n");

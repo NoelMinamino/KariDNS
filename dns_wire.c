@@ -4410,6 +4410,9 @@ int parse_edns_opt(const uint8_t *req, size_t req_len,
                                 if (opt_len % 2 == 0) {
                                     int count = opt_len / 2;
                                     edns->mqtype_count = 0;
+                                    /* every QTx is checked by the server (RFC 10029 3.3), also those past the 16 kept here */
+                                    edns->mqtype_wire_off = (uint16_t)rdata_offset;
+                                    edns->mqtype_wire_count = (uint16_t)count;
                                     for (int k = 0; k < count && edns->mqtype_count < 16; k++) {
                                         edns->mqtypes[edns->mqtype_count++] = (req[rdata_offset + k*2] << 8) | req[rdata_offset + k*2 + 1];
                                     }

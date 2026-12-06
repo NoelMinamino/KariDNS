@@ -280,6 +280,20 @@ static bool zone_nsec3(const zone_image_t *img, const char *apex_name, zone_n3_t
   return true;
 }
 
+/* RFC 10029 §3.3: does a QT list of n (> 16) entries name a type twice, or the QTYPE of the question?  Linear in n with a bitmap of the
+ * 65536 types (8 KB, on this frame only: a long list is rare, and no ordinary query pays for the room). */
+static __attribute__((noinline)) bool mqtype_long_list_dup(const uint8_t *list, size_t n, uint16_t qtype) {
+  uint64_t seen[65536 / 64];
+  memset(seen, 0, sizeof(seen));
+  seen[qtype >> 6] |= (uint64_t)1 << (qtype & 63);
+  for (size_t i = 0; i < n; i++) {
+    const uint16_t t = (uint16_t)((list[2 * i] << 8) | list[2 * i + 1]);
+    if ((seen[t >> 6] >> (t & 63)) & 1) return true;
+    seen[t >> 6] |= (uint64_t)1 << (t & 63);
+  }
+  return false;
+}
+
 static bool is_non_data_rrtype(uint16_t t) {
     switch (t) {
         case 41: case 128 /* NXNAME, a meta-type (RFC 9824 3.5) */: case 249: case 250: case 251: case 252: case 253: case 254: case 255:
@@ -3392,6 +3406,14 @@ static cookie_check_t qe_cookie_check(server_config_t *cfg, const char *client_i
   return ck;
 }
 
+/* Is the answer BADCOOKIE?  require-server-cookie (BIND lib/ns/query.c ns__query_start()): a UDP query that carries a client cookie but no
+ * valid server cookie gets BADCOOKIE, with a new server cookie to repeat the query with (RFC 7873 §5.2.3); a query without a cookie option
+ * is answered as usual.  A server cookie that is not valid is BADCOOKIE over UDP (§5.2.3).  For a zone in memory and one that is not. */
+static bool qe_badcookie(cookie_check_t ck, bool req_has_cookie, bool is_tcp, server_config_t *cfg, const view_snapshot_t *view) {
+  return req_has_cookie && !is_tcp &&
+         (ck == QE_COOKIE_INVALID || (ck == QE_COOKIE_CLIENT_ONLY && config_require_server_cookie(cfg, view ? view->name : NULL)));
+}
+
 /* 0.7: RFC 8482 §4.4: an ANY query over UDP whose source is not known to be genuine (no valid server cookie of this server, RFC 7873 §5.2.4) is
  * answered with an empty, truncated response, so that ANY cannot be used to reflect and amplify traffic towards a spoofed address; a client
  * retries over TCP (RFC 7766 §5, RFC 1035 §4.2.1), where ANY is answered as before.  As BIND (main, lib/ns/query.c ns__query_start(): "ANY
@@ -4070,11 +4092,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     edns.mqtype_count = 0;
   }
 
-  if (edns.saw_invalid_mqtype_response_in_query || edns.mqtype_query_duplicated) {
-    qe_why("invalid MQTYPE-Query option (RFC 10029 3.3)");
-    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
-  }
-
   if (edns_version_unsupported(&edns)) {
     // RFC 6891 §6.1.3: BADVERS。オプションの意味はバージョンごとに決まるので、オプションの不正より先に返す。
     // AXFR/IXFR の受付 (dns_server_core.c) も同じ順序 (TSIG の検証の後、他の検査の前) で同じ関数を使う (X-28)。
@@ -4088,6 +4105,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (edns.has_malformed_cookie || edns.has_malformed_ecs || edns.has_keepalive_nonzero) {
     qe_why(edns.has_malformed_cookie ? "malformed COOKIE option (RFC 7873 5.2.2)" : edns.has_malformed_ecs ? "malformed EDNS Client Subnet option (RFC 7871 6)" : "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
+  }
+  /* RFC 10029 §3.3: an MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with OPT (RFC 6891 §7).  After BADVERS, as
+   * the other option errors (the meaning of an option is the EDNS version's) */
+  if (edns.saw_invalid_mqtype_response_in_query || edns.mqtype_query_duplicated) {
+    qe_why("invalid MQTYPE-Query option (RFC 10029 3.3)");
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
   uint8_t opcode = (req[2] >> 3) & 0x0F;
@@ -4106,6 +4129,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (qdcount_invalid) {
     qe_why("the question count is not valid for this opcode (RFC 9619)");
     add_ede(&edns, send_ede, 0, NULL);
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+  }
+  /* RFC 10029 §3.3: an MQTYPE-Query option in a message whose opcode is not QUERY: FORMERR with OPT (RFC 6891 §7).  Once here, before the
+   * zone, for NOTIFY and UPDATE alike and whether the zone is in memory or not (the UPDATE of a zone out of memory had no such check) */
+  if (opcode != 0 && edns.has_mqtype_query) {
+    qe_why("MQTYPE-Query option in a request other than QUERY (RFC 10029 3.3)");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
@@ -4163,8 +4192,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* NOTIFY: the zone is a primary (a zone that is a secondary is never taken out of memory), so as for a primary zone in memory (below, BIND
        * 9.20): NOERROR with AA and nothing else; a name below the apex is no zone of this server: NOTAUTH, AA=0.  Nothing is read for it and
        * nothing is counted: only a query (below) waits for a zone.  The same checks and log line as the zone in memory (below). */
-      if (edns.has_mqtype_query)        /* RFC 10029 §3.3: MQTYPE-Query in a request other than QUERY is a FORMERR (RFC 6891 §7: with OPT) */
-        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
       const bool nr_apex = view && domain_names_match_ci(zref_name(not_ready_zone), current_qname);
       if (logev_wanted(LOGC_NOTIFY, 1)) {
         char zn[300];
@@ -4225,15 +4252,27 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
     }
     /* 0.7: ANY over UDP without a valid server cookie is answered empty with TC=1 (RFC 8482 §4.4, as for a zone in memory below): it neither
-     * waits for the zone nor makes the server read it */
+     * waits for the zone nor makes the server read it.  As there (and BIND's ns__query_start()), a server cookie that is not valid (or a client
+     * cookie alone with require-server-cookie) is BADCOOKIE first (RFC 7873 §5.2.3), and a signed answer is built within the client's limit
+     * less the room of the TSIG RR (RFC 8945 §5.3; the caller signs within tsig->res_limit). */
     if (opcode == 0 && qtype == 255 && !is_tcp && !server_cookie_ok) {
       const size_t q_end = get_question_end_offset(req, req_len, 1);
       const size_t alimit = edns_udp_limit_nocookie(&edns, is_tcp, cfg, view, client_ip, max_res_len, res_cap);
-      if (q_end > DNS_HEADER_SIZE && q_end <= alimit) {
+      size_t blimit = alimit;
+      const size_t tsig_limit = tsig ? tsig->res_limit : 0;
+      if (tsig) {
+        tsig->res_limit = alimit;
+        const size_t reserve = tsig_response_reserve(tsig);
+        if (reserve > 0 && blimit > reserve + DNS_HEADER_SIZE) blimit -= reserve;
+      }
+      if (q_end > DNS_HEADER_SIZE && q_end <= blimit) {
         memcpy(res, req, q_end);
         dns_init_response_header(res, req, 0, true);
-        return build_any_udp_tc_response(res, alimit, (uint16_t)q_end, &edns, cfg);
+        if (qe_badcookie(cookie_ck, req_has_cookie, is_tcp, cfg, view))
+          return build_badcookie_response(res, blimit, (uint16_t)q_end, &edns, 1, is_tcp, cfg);
+        return build_any_udp_tc_response(res, blimit, (uint16_t)q_end, &edns, cfg);
       }
+      if (tsig) tsig->res_limit = tsig_limit;
     }
     if (opcode == 0 && qtype == 6 && qdcount == 1 && view && domain_names_match_ci(zref_name(not_ready_zone), current_qname)) {
       const zdir_apex_t *ap = (not_ready_zone->el ? atomic_load_explicit(&not_ready_zone->el->apex, memory_order_acquire) : NULL);
@@ -4346,11 +4385,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return offset0;
   }
 
-  if (opcode == 4) { // NOTIFY
-    if (edns.has_mqtype_query) {
-      // RFC 10029 §3.3: QUERY 以外への MQTYPE-Query は FORMERR。RFC 6891 §7: OPT を付ける。
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-    }
+  if (opcode == 4) { // NOTIFY  (an MQTYPE-Query option in it was a FORMERR above, RFC 10029 §3.3)
     /* 0.7: the answers to a NOTIFY are BIND 9.20's (user decision 2026-12-05: "behave as BIND"; lib/ns/notify.c ns_notify_start() and
      * respond(), lib/dns/zone.c dns_zone_notifyreceive()).  RFC 1996 §4.5 makes the QNAME the zone's name and §4.7 says what a secondary does
      * with a NOTIFY "from one of its locally designated masters"; for everything else (§3.10: a NOTIFY from a host that is not a master
@@ -4427,10 +4462,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
         return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, qdcount, &edns, is_tcp, cfg);
       }
     }
-    if (edns.has_mqtype_query) {
-      // RFC 10029 §3.3: QUERY 以外への MQTYPE-Query は FORMERR。RFC 6891 §7: OPT を付ける。
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-    }
     /* RFC 2136 §3.1.1, §3.1.2: ZTYPE が SOA でなければ FORMERR。ZNAME がこのサーバー
      * (クライアントのビュー) のゾーンでなければ NOTAUTH。どちらも権限の確認 (§3.3) より前に行う。
      * ZOCOUNT (QDCOUNT) != 1 は上で FORMERR にしている。上位のゾーンに一致しただけのときも NOTAUTH。
@@ -4503,15 +4534,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   uint8_t ext_rcode_out = 0;
   bool is_badcookie = false;
 
-  if (req_has_cookie) {
-      const cookie_check_t ck = cookie_ck;   /* (checked before the opcodes) */
-      /* require-server-cookie (BIND lib/ns/query.c ns__query_start()): a UDP query that carries a client cookie but no valid server cookie gets
-       * BADCOOKIE, with a new server cookie to repeat the query with (RFC 7873 §5.2.3); a query without a cookie option is answered as usual.
-       * A server cookie that is not valid is BADCOOKIE over UDP (§5.2.3); BADCOOKIE = combined RCODE 23 = (ext=1 << 4) | base=7 */
-      if (!is_tcp && (ck == QE_COOKIE_INVALID || (ck == QE_COOKIE_CLIENT_ONLY && config_require_server_cookie(cfg, view ? view->name : NULL)))) {
-          is_badcookie = true;
-          ext_rcode_out = 1;
-      }
+  if (qe_badcookie(cookie_ck, req_has_cookie, is_tcp, cfg, view)) {   /* BADCOOKIE = combined RCODE 23 = (ext=1 << 4) | base=7 */
+      is_badcookie = true;
+      ext_rcode_out = 1;
   }
 
   max_res_len = edns_udp_limit(&edns, is_tcp, cfg, view, client_ip, max_res_len, res_cap);
@@ -4976,8 +5001,18 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
     }
     int limit = (cfg_for_ede && cfg_for_ede->max_mqtypes > 0) ? cfg_for_ede->max_mqtypes : 4;
-    for (int i = 0; i < edns.mqtype_count && num_qtypes <= limit; i++) {
-       uint16_t mq = edns.mqtypes[i];
+    /* RFC 10029 §3.3: every QTx is checked (an invalid one, one twice, one that repeats QTYPE: FORMERR), also those past the limit, which are
+     * then not answered (§4: the limit only bounds the work).  The list is read from the request: the parser keeps the first 16.  A list
+     * longer than that is checked for a repeated type apart (mqtype_long_list_dup(): linear, its bitmap off this frame). */
+    const size_t mq_n = edns.mqtype_wire_count;
+    if ((size_t)edns.mqtype_wire_off + 2 * mq_n > req_len) return -1;   /* (not reached: the parser read the option inside the request) */
+    const bool mq_long = mq_n > 16;
+    const bool mq_long_dup = mq_long && mqtype_long_list_dup(req + edns.mqtype_wire_off, mq_n, qtype);
+    uint16_t mq_seen[17];
+    int mq_seen_n = 0;
+    mq_seen[mq_seen_n++] = qtype;
+    for (size_t i = 0; i < mq_n; i++) {
+       const uint16_t mq = (uint16_t)((req[edns.mqtype_wire_off + 2 * i] << 8) | req[edns.mqtype_wire_off + 2 * i + 1]);
        if (is_non_data_rrtype(mq)) {
           qe_why("invalid MQTYPE-Query option: a type that is not data (RFC 10029 3.3)");
           // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
@@ -4990,13 +5025,18 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
           return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
        }
        bool dup = false;
-       for (int j = 0; j < num_qtypes; j++) { if (qtypes[j] == mq) { dup = true; break; } }
+       if (!mq_long) {
+         for (int j = 0; j < mq_seen_n; j++) { if (mq_seen[j] == mq) { dup = true; break; } }
+         mq_seen[mq_seen_n++] = mq;
+       } else if (i + 1 == mq_n) {
+         dup = mq_long_dup;                    /* (said after the other checks of every QTx) */
+       }
        if (dup) {
           qe_why("invalid MQTYPE-Query option: a type twice (RFC 10029 3.3)");
           // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
           return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
        }
-       qtypes[num_qtypes++] = mq;
+       if (num_qtypes <= limit) qtypes[num_qtypes++] = mq;
     }
     edns.mqtype_count = num_qtypes - 1;
     for (int i = 0; i < edns.mqtype_count; i++) edns.mqtypes[i] = qtypes[i+1];

@@ -381,6 +381,8 @@ typedef struct {
     bool saw_invalid_mqtype_response_in_query;
     uint16_t mqtypes[16];
     uint16_t mqtype_count;
+    uint16_t mqtype_wire_off;    // 受信: MQTYPE-Query の QT リストの位置 (要求の先頭から) と QTx の数 (17 個目以降も含む)
+    uint16_t mqtype_wire_count;
 
     // EDNS Client Subnet (ECS, RFC 7871)
     bool has_ecs;
