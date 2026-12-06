@@ -359,7 +359,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A full pass of the database no longer serves a zone that waits for karidns-signer unsigned**: the Backend dropped the signer-wait mark (KDB_EF_HOLD) of the entries of a
+- **A full pass of the database no longer serves a zone that waits for karidns-signer unsigned** (#417): the Backend dropped the signer-wait mark (KDB_EF_HOLD) of the entries of a
   manifest pass (a first fill, a change-log gap, a replaced database file): after a start whose first load had to list every zone, a zone the signer had not signed yet was
   fetched and served as it was although its signed version was in the store. And a pass of a running server (an auto batch that found a change-log gap) held no zone at
   all: the loader marked only the zones of a start. A pass now holds the zones the signer's state says still wait, at a start and while running, the zones on the loader's list
@@ -368,7 +368,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   loader queues (64, or a gap in `karidns_reload_requests`) made a diff of every zone that released every waiting zone; it now keeps them held. A body the Backend fetched
   after somebody edited a zone the signer had just signed replaced the signed version with the unsigned edit; such a body is now marked by the loader and does not (a
   forced reload, `karictl reload <zone> force`, still reads the version as it is).
-- **Database zones and the zone store: smaller fixes from the 0.7 external audit**: the count of the attach table and the highest settings id were plain variables read
+- **Database zones and the zone store: smaller fixes from the 0.7 external audit** (#417): the count of the attach table and the highest settings id were plain variables read
   without their lock (a data race; now atomics), the release of a stored image counted its segment reference down without release ordering (the cleaner could unmap a
   segment before the last read through it on a weakly ordered CPU such as arm64), `store.recon.queued` could show a wrapped number, the key of a parked query folded more
   than A-Z (two zones whose names differed in `_` / DEL or `@` / `` ` `` woke or failed each other's waiting queries), and the NS list of a zone summary was walked with a
