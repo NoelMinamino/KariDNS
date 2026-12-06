@@ -2904,12 +2904,15 @@ static void test_ipc_reply_flush(void) {
  * fq_errno; fq_refuse < 0: for good), then takes everything; fq_emsg refuses every datagram of more than one frame with EMSGSIZE.  The frames it took
  * are in fq_order (their sock_fd_idx), fq_calls counts the calls. */
 static int fq_take, fq_refuse, fq_errno, fq_calls, fq_emsg, fq_n;
+static int fq_hard_idx = -1;               /* (>= 0: a datagram with the frame of this sock_fd_idx is refused with EMSGSIZE, as by a lowered maxdgram) */
 static int fq_order[64];
 static uint32_t fq_seq[64];                /* (the frames' numbers, udp_ipc_t.seq: the depth-bounded admission) */
 static ssize_t fq_sendmsg(int fd, const struct msghdr *m, int flags) {
     (void)fd; (void)flags;
     fq_calls++;
     if (fq_emsg && m->msg_iovlen > 1) { errno = EMSGSIZE; return -1; }
+    for (int i = 0; fq_hard_idx >= 0 && i < (int)m->msg_iovlen; i++)
+        if (((const udp_ipc_t *)m->msg_iov[i].iov_base)->sock_fd_idx == fq_hard_idx) { errno = EMSGSIZE; return -1; }
     if (fq_take == 0 && fq_refuse != 0) {
         if (fq_refuse > 0) fq_refuse--;
         errno = fq_errno;
@@ -3310,6 +3313,25 @@ static void test_reply_depth(void) {
     fq_set(1, 0, 0);
     assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_seq[0] == 0 && qa->seq == 6);
     g_reply_admit = true;
+    memset(qa, 0, sizeof(*qa));
+    /* 0.7 review core#2: a tail that failed for its own reason (EMSGSIZE: frame 2 of 3 is refused alone too) gives its numbers back as a refused
+     * full tail does: 1 and 2 went, the worker's number is 2, and the router's 2 leaves a depth of 0 (the number 3 was kept before: depth 1 for
+     * good, the admission closed after 200 ms and never opened again); the next frame is 3.  A frame that fails before one that goes keeps its
+     * number (the router's later number covers it) */
+    fq_set(1, 0, 0);
+    fq_hard_idx = 2;
+    assert(ipc_reply_flush(qfd, b->tx_iov, 3) == 1 && fq_n == 2 && fq_seq[0] == 1 && fq_seq[1] == 2);
+    assert(qa->seq == 2 && qa->sent == 2 && reply_seq_depth(qa, 2) == 0);
+    fq_hard_idx = -1;
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 0 && fq_n == 1 && fq_seq[0] == 3 && qa->seq == 3 && qa->sent == 3);
+    fq_set(1, 0, 0);
+    fq_hard_idx = 1;
+    assert(ipc_reply_flush(qfd, b->tx_iov, 3) == 1 && fq_n == 2 && fq_seq[0] == 4 && fq_seq[1] == 6 && qa->seq == 6 && qa->sent == 6);
+    fq_hard_idx = 0;
+    fq_set(1, 0, 0);
+    assert(ipc_reply_flush(qfd, b->tx_iov, 1) == 1 && qa->seq == 6 && qa->sent == 6);   /* (nothing went: nothing changes) */
+    fq_hard_idx = -1;
     memset(qa, 0, sizeof(*qa));
     g_ipc_sendmsg_fn = saved;
     g_ipc_pack_max = saved_max;

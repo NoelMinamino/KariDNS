@@ -2688,6 +2688,7 @@ STATIC_TEST bool reply_seq_later(uint32_t cur, uint32_t s) {
   return d != 0 && d < REPLY_SEQ_HALF;
 }
 
+
 /* Router f took worker w's frames up to number seq (sent at ms), after reply_seen_publish() (router f is the only writer of the entry).  Never back,
  * as the time: an earlier number does not replace the entry, except with a later ms (a new life of the sender, numbering from 1 again) or an entry
  * REPLY_SEEN_STALE_MS ahead of the router's clock (reply_stamp_later()) */
@@ -2939,12 +2940,13 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   }
   udp_ipc_group_t g[UDP_BATCH_SIZE];
   const int ng = udp_ipc_pack(iov, n, g_ipc_pack_max, g);
-  int full = 0, hard = 0, last_err = 0, retried = 0;
+  int full = 0, hard = 0, last_err = 0, retried = 0, last_went = -1;   /* (last_went: the index of the last frame that went) */
   ipc_wait_t w = { 0, false, { 0, 0 } };
   for (int k = 0; k < ng; k++) {
     int e = ipc_send_frames_wait(fd, &iov[g[k].first], g[k].count, &w);
     if (e == 0) {
       if (w.tries > 0) retried += g[k].count;
+      last_went = g[k].first + g[k].count - 1;
       continue;
     }
     if (e == EMSGSIZE && g[k].count > 1) {
@@ -2953,6 +2955,7 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
         e = ipc_send_frames_wait(fd, &iov[g[k].first + i], 1, &w);
         if (e == 0) {
           if (w.tries > 0) retried++;
+          last_went = g[k].first + i;
           continue;
         }
         last_err = e;
@@ -2974,9 +2977,13 @@ STATIC_TEST int ipc_reply_flush(int fd, struct iovec *iov, int n) {
   }
 done:
   if (now_ms != 0 && full + hard < n) reply_age_sent(fd, now_ms);
-  if (sq) {                                                          /* (the tail a full queue refused never went: its numbers are used again) */
-    const uint32_t went = (uint32_t)(n - full);
-    sq->seq = (seq0 + went) & REPLY_SEQ_MASK;
+  if (sq && last_went >= 0) {
+    /* The numbers end at the last frame that went: a tail that did not go, refused by a full queue or for its own reason (EMSGSIZE), gives its
+     * numbers back.  (Until 0.7 review core#2 a hard-failed tail kept them: the router never handed back a number that high, the depth stayed
+     * >= 1 and the admission closed at REPLY_ADMIT_MS for good, as a closed worker sends nothing more.)  A frame that failed before one that
+     * went keeps its number: the router's later number covers it */
+    const uint32_t went = (uint32_t)(last_went + 1);
+    sq->seq = udp_ipc_seq_get((const udp_ipc_t *)iov[last_went].iov_base);
     sq->sent = sq->sent > REPLY_SEQ_MASK - went ? REPLY_SEQ_MASK : sq->sent + went;
   }
   if (full == 0 && t_ipc_nmarked > 0 && fd >= 0) {          /* (a whole batch went: the queue is waited for again) */
