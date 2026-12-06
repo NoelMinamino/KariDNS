@@ -438,7 +438,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   EDE 21) is NOTAUTH with AA=0; a NOTIFY to a primary zone (also one out of memory) is NOERROR with AA and changes nothing (it was REFUSED). A
   secondary still takes a NOTIFY only from its primaries or `allow-notify` (else REFUSED), and a client no view matches is REFUSED. AA is set on
   NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
-- **A zone transfer request over TCP with a malformed EDNS option is a FORMERR, as a query** (#TBD): the AXFR / IXFR dispatch of the TCP
+- **A zone transfer request over TCP with a malformed EDNS option is a FORMERR, as a query** (#421): the AXFR / IXFR dispatch of the TCP
   worker checked only the EDNS version (BADVERS) and MQTYPE (#416) and went on to `allow-transfer` and the transfer with a COOKIE option of a wrong length
   (RFC 7873 section 5.2.2), an ECS option with a bad family, prefix or address bits (RFC 7871 sections 6 and 7.2.1, with `ecs-enable yes`),
   an edns-tcp-keepalive option with a length (RFC 7828 section 3.2.1),
