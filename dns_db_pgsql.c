@@ -1806,13 +1806,17 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
      * when the window is empty); mn, mx and cnt describe the whole window; xl and xh are the lowest and highest xid of the domain's rows in the window (the loader's cover marks, cov_range()).
      * Of the rows the drains before delivered (db_change_pos_t hw, snap) only those of the transactions their snapshot did not see committed are read
      * again (external audit F-50: while a long transaction held the xmin, every drain read every row since then once more): seq above hw, or an xid
-     * that snapshot saw running (pg_snapshot_xip) or not yet begun (>= pg_snapshot_xmax).  hw 0 and snap NULL: every row (seq > 0). */
+     * that snapshot saw running (pg_snapshot_xip) or not yet begun (>= pg_snapshot_xmax).  hw 0 and snap NULL: every row (seq > 0).
+     * A snapshot taken in recovery (a hot standby, a documented source of the loader) is never kept: during recovery PostgreSQL keeps the running
+     * xids of the primary in the snapshot's subxip, and pg_current_snapshot() shows only xip, which is then empty (primary 739:741:739, standby
+     * 739:741:), so a transaction still open on the primary would look committed and its rows below hw were skipped for good once it committed.
+     * sn is NULL there, and every drain on a standby reads every row from the cursor, as before. */
     static const char sql[] =
         "WITH w AS (SELECT seq, domain_id, xid::text::bigint AS xi FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint "
         "AND (seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) ORDER BY seq LIMIT $3::bigint), "
         "a AS (SELECT domain_id, seq, min(seq) OVER () AS mn, max(seq) OVER () AS mx, count(*) OVER () AS cnt, "
         "max(seq) OVER (PARTITION BY domain_id) AS dm, min(xi) OVER (PARTITION BY domain_id) AS xl, max(xi) OVER (PARTITION BY domain_id) AS xh FROM w), "
-        "x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, pg_current_snapshot()::text AS sn) "
+        "x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS sn) "
         "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn "
         "FROM x LEFT JOIN a ON a.seq = a.dm ORDER BY a.seq";
     const bool known = pos->hw > 0 && pos->snap[0] != '\0';

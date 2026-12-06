@@ -230,13 +230,16 @@ export class PgDb {
   // Of the rows the drains before handed out (this.done: up to seq hw, of the transactions the snapshot `snap` of the first page of the last drain saw
   // committed) only those of the transactions that snapshot did not see are read again: seq above hw, or an xid it saw running (pg_snapshot_xip) or not
   // yet begun (>= pg_snapshot_xmax).  Before (external audit F-50), while a long transaction held the xmin every wake-up read every row since it again.
-  // (The loader's drain, dns_db_pgsql.c pg_changes_page, does the same.)
+  // (The loader's drain, dns_db_pgsql.c pg_changes_page, does the same.)  A snapshot taken in recovery (a hot standby) is never kept: there the
+  // running xids of the primary are in the snapshot's subxip and pg_current_snapshot() shows an empty xip, so a transaction still open on the primary
+  // would look committed and its rows below hw were skipped for good; snap is NULL then and every look reads every row from the cursor, as before.
   async changesSince(cursor) {
     const first = this.page === null;
     const d = first && this.done !== null && this.done.cursor === cursor ? this.done : null;
     const st = first ? { seq: '0', settle: null, hw: d ? d.hw : '0', snap: d ? d.snap : null, snapNext: null } : this.page;
     const after = st.seq;
-    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin, pg_current_snapshot()::text AS snap),
+    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin,
+          CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS snap),
         w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint
           AND (seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) ORDER BY seq LIMIT $3)
       SELECT s.xmin, s.snap, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,

@@ -5340,6 +5340,7 @@ have_zones:
         vstate_t *vs = &x->io->vst[x->vslot];
         vs->seq = new_seq;
         vs->seq_valid = true;
+        db_change_pos_init(&vs->chpos, new_seq);          /* (this path keeps no drain position: a drain from here reads every row) */
     }
 out_snap:
     x->drv->end_snapshot(x->conn);
@@ -6410,6 +6411,9 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         if (io->batch_store_err) {
             for (size_t i = 0; vsave && i < nsave; i++) { io->vst[i].seq = vsave[i].seq; io->vst[i].seq_valid = vsave[i].seq_valid; io->vst[i].need_full = vsave[i].need_full; }
             for (size_t i = nsave; i < io->nvn; i++) io->vst[i].seq_valid = false;   /* (a view first read by this batch: listed again) */
+            /* what the drains of this batch delivered was not recorded: the next drain from the old cursor reads every row again (a long transaction keeps
+             * the cursor where it was, and the carried position of the failed drain would skip the rows it sent; external review of #424) */
+            for (size_t i = 0; i < io->nvn; i++) db_change_pos_init(&io->vst[i].chpos, io->vst[i].seq);
             lg(LOG_ERR, "the Backend's store could not record batch %llu (%s): the changes of the batch are read again by the next load", (unsigned long long)x->batch_id,
                strerror((int)io->batch_store_err));
             io->batch_store_err = 0;

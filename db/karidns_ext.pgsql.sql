@@ -1724,7 +1724,7 @@ END $$;
 -- triggers are concerned (session_member_of() counts INHERIT or SET), and its own writes were refused again.  The role scripts call this for the roles that
 -- matter (their role; the check role script also for karidns_never_commit) right after they create them: a membership of the owner (current_user) that
 -- inherits the role or allows SET ROLE to it and that the owner granted itself is revoked (the ADMIN-only membership, granted by the bootstrap superuser,
--- stays: the owner can still grant the role); one granted by another role stops the script, as it is not the owner's to take back.  Returns the number of
+-- stays: the owner can still grant the role); one granted by another role, or a membership through another role (owner -> x -> rol), stops the script, as it is not the owner's to take back.  Returns the number of
 -- memberships revoked (0 before 16, where the creator gets no membership).
 CREATE OR REPLACE FUNCTION karidns_auth.drop_owner_membership(rol text) RETURNS integer LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -1743,6 +1743,13 @@ BEGIN
     EXECUTE format('REVOKE %I FROM %I', rol, current_user);       -- (GRANTED BY the current user: the one the loop found)
     cnt := cnt + 1;
   END LOOP;
+  -- and through other roles: the owner a member of a role that is a member of rol (session_member_of() and is_signer_caller() follow every chain)
+  IF pg_has_role(me, ro, 'USAGE') OR pg_has_role(me, ro, 'SET') THEN
+    RAISE EXCEPTION 'karidns_auth.drop_owner_membership: the owner % inherits % or may SET ROLE to it through %: the owner''s own writes would be held to the rules of that role', current_user, rol,
+      coalesce((SELECT string_agg(DISTINCT m.rolname, ', ') FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.roleid
+                 WHERE a.member = me AND a.roleid <> ro AND (a.inherit_option OR a.set_option) AND (pg_has_role(a.roleid, ro, 'USAGE') OR pg_has_role(a.roleid, ro, 'SET'))), 'another role')
+      USING ERRCODE = 'insufficient_privilege', HINT = format('REVOKE that role from %I (or %I from it), then run the script again', current_user, rol);
+  END IF;
   RETURN cnt;
 END $$;
 

@@ -28,11 +28,11 @@ fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_own16.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
-OWN=kt_own_$$; API=kt_oapi_$$; SIG=kt_osig_$$; CHK=kt_ochk_$$; DBO=kt_odbo_$$
+OWN=kt_own_$$; API=kt_oapi_$$; SIG=kt_osig_$$; CHK=kt_ochk_$$; DBO=kt_odbo_$$; MID=kt_omid_$$
 GROUPS_NEW=""
 cleanup() {
     pg_cleanup
-    for r in $API $SIG $CHK $GROUPS_NEW $OWN $DBO; do psql -X -q -d "$PGMAINT" -c "DROP ROLE IF EXISTS $r" > /dev/null 2>&1; done
+    for r in $MID $API $SIG $CHK $GROUPS_NEW $OWN $DBO; do psql -X -q -d "$PGMAINT" -c "DROP ROLE IF EXISTS $r" > /dev/null 2>&1; done
     rm -rf "$T"
 }
 trap cleanup EXIT INT TERM
@@ -145,6 +145,13 @@ if [ "$V" -ge 160000 ]; then
     if [ $? -ne 0 ] && grep -q "drop_owner_membership: the owner $OWN is a member of $API" "$T/f.out"; then pass "the API role script stops, naming the grant"; else fail "the API role script: $(head -c 300 "$T/f.out")"; fi
     pq "REVOKE $API FROM $OWN" > /dev/null
     asf db/karidns_api_role.pgsql.sql -v role=$API -v schema=public && pass "...and runs once it is revoked" || fail "API role script again: $(grep -m3 ERROR "$T/f.out")"
+    # a membership through another role: the owner a member of MID, MID a member of the API role (is_api_caller() follows the chain)
+    psql -X -q -d "$PGMAINT" -c "CREATE ROLE $MID NOLOGIN" > /dev/null
+    pq "GRANT $MID TO $OWN; GRANT $API TO $MID" > /dev/null
+    asf db/karidns_api_role.pgsql.sql -v role=$API -v schema=public
+    if [ $? -ne 0 ] && grep -q "the owner $OWN inherits $API or may SET ROLE to it through $MID" "$T/f.out"; then pass "...a membership through another role stops it too, naming that role"; else fail "...the chain: $(head -c 300 "$T/f.out")"; fi
+    pq "REVOKE $API FROM $MID" > /dev/null
+    asf db/karidns_api_role.pgsql.sql -v role=$API -v schema=public && pass "...and it runs once the chain is broken" || fail "API role script after the chain: $(grep -m3 ERROR "$T/f.out")"
 fi
 
 echo "-- R2: the counts of a summary row cannot be understated by the session (as the signer, in summary mode)"

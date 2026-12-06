@@ -8,6 +8,8 @@
 #     are CHANGES entries; a cursor from another database, or above the server's xmin, is a pass again
 #   - views that share the source (karidns_domain_views); a zone asked for by name and id; a plain schema (no karidns_zone_state)
 #   - memory: the resident size of the loader after a first fill and after a drain of every zone is the same at 100,000 zones as at 10,000
+#   - (review of #424) a batch the store could not record while a long transaction holds the cursor: the next drain sends its changes again; an optional
+#     hot standby (pg_basebackup -R of the test server, SKIP when it is missing or refused): a transaction open on the primary during a drain is read by the next
 # The cursor of PostgreSQL is not the highest seq: a restart may read the transaction that made the last change again (duplicates, never losses); the checks
 # allow it.  No root needed when the user can connect to PostgreSQL itself; as root the harness and the loader run as the unprivileged PostgreSQL user.
 # SKIP when PostgreSQL is not reachable (tests/db/pg_lib.sh: KARIDNS_TEST_PG, KARIDNS_TEST_PG_USER), the loader has no PostgreSQL driver or a binary is missing.
@@ -157,6 +159,73 @@ T1=$(date +%s)
 has "an auto batch follows the change" auto.out '^BB kind=4 '
 has "the zone that changed is an upsert" auto.log '^C 0 up 21 z21\.test\. '
 [ $((T1 - T0)) -lt 15 ] && pass "... at once (the notification, not the poll interval of 20 s: $((T1 - T0)) s)" || fail "the change took $((T1 - T0)) s"
+
+echo "== a batch the store could not record while a long transaction holds the cursor: the next drain sends its changes again"
+# The transaction on z40 stays open for the whole run, so every drain ends at the same cursor (its xid) and the loader keeps the position of the drain
+# before (what it delivered, F-50).  The third batch (a drain that carries z31) is answered with tag 7: the position must be dropped with it, or the next
+# drain from the same cursor skips z31 as delivered (external review of #424).
+( psql -X -q "$PGC" -c "BEGIN; UPDATE records SET ttl = 401 WHERE domain_id = 40 AND type = 'SOA'; SELECT pg_sleep(8); COMMIT" > /dev/null 2>&1 ) &
+LONG=$!
+sleep 1
+run lng --fail-batch=3 --cursor=state:"$T/st2" -- sleep:300 "sh:psql -X -q -At '$PGC' -c \"UPDATE records SET ttl = 402 WHERE domain_id = 30 AND type = 'SOA'\"" reload batches:2 sleep:300 \
+    "sh:psql -X -q -At '$PGC' -c \"UPDATE records SET ttl = 403 WHERE domain_id = 31 AND type = 'SOA'\"" reload batches:3 sleep:300 reload batches:4 sleep:300
+wait $LONG
+[ $RC -eq 0 ] && pass "the harness ran to the end" || { fail "the harness failed (status $RC)"; head "$T/o/lng.out"; }
+is "the third batch is answered with tag 7 (ENOSPC)" "$(grep -E '^BR ' "$T/o/lng.out" | sed -n 3p | sed 's/.* //')" "store_error=28"
+is "z31 is sent twice: in the failed batch and again in the next one" "$(cnt lng.log '^C 0 up 31 z31\.test\. ')" 2
+hasnt "the open transaction's zone is not sent while it is open" lng.log '^C 0 up 40 '
+
+echo "== a hot standby (optional): a transaction still open on the primary is not taken as committed"
+# In recovery pg_current_snapshot() shows no running xids (PostgreSQL keeps them in subxip there), so a drain on a standby must not keep its snapshot: the
+# transaction on z50 (a lower seq) is open when the first drain reads z60, and commits before the second (external review of #424).
+SB=""; SBPORT=""
+sb_stop() { [ -n "$SB" ] && [ -f "$SB/postmaster.pid" ] && as_pg pg_ctl -D "$SB" -m immediate -w stop > /dev/null 2>&1; }
+cleanup() { sb_stop; pg_cleanup; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi; }
+case $PGMAINT in *=*) CS=$PGMAINT ;; *) CS="dbname=$PGMAINT" ;; esac
+if ! command -v pg_basebackup > /dev/null 2>&1 || ! command -v pg_ctl > /dev/null 2>&1; then
+    echo "  [SKIP] pg_basebackup or pg_ctl is not installed"
+else
+    SB=$T/sb
+    mkdir "$SB" && { [ -z "$PG_AS" ] || chown "$PG_AS" "$SB"; } && chmod 700 "$SB"
+    if ! as_pg pg_basebackup -D "$SB" -R -X stream -c fast -d "$CS" > "$T/sb.err" 2>&1; then
+        echo "  [SKIP] pg_basebackup was refused (no replication for this user?): $(head -c 200 "$T/sb.err")"
+        SB=""
+    else
+        for p in 0 1 2 3 4 5 6 7; do
+            SBPORT=$((20000 + ($$ + p * 977) % 20000))
+            as_pg pg_ctl -D "$SB" -o "-p $SBPORT -k $SB -c listen_addresses=''" -l "$SB/server.log" -w -t 60 start > /dev/null 2>&1 && break
+            SBPORT=""
+        done
+    fi
+    if [ -n "$SB" ] && [ -z "$SBPORT" ]; then echo "  [SKIP] the standby did not start: $(tail -3 "$SB/server.log" 2>/dev/null)"; SB=""; fi
+fi
+if [ -n "$SB" ]; then
+    SBC="host=$SB port=$SBPORT dbname=$PGDB"
+    case $PGC in *user=*) SBC="$SBC user=$(echo "$PGC" | sed -n 's/.*user=\([^ ]*\).*/\1/p')" ;; esac
+    is "the standby is in recovery" "$(psql -X -q -At "$SBC" -c "SELECT pg_is_in_recovery()")" t
+    printf '%s\n' "$SBC" > "$T/cis"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/cis"; chmod 600 "$T/cis"
+    # waits until the standby replayed what the primary has written (and, with an argument, until that file exists first)
+    printf '%s\n' '[ -n "${1:-}" ] && while [ ! -e "$1" ]; do sleep 0.2; done' \
+        "L=\$(psql -X -q -At '$PGC' -c 'SELECT pg_current_wal_lsn()')" \
+        "n=0; until [ \"\$(psql -X -q -At '$SBC' -c \"SELECT pg_last_wal_replay_lsn() >= '\$L'\")\" = t ] || [ \$n -ge 300 ]; do sleep 0.1; n=\$((n + 1)); done" > "$T/sbwait.sh"
+    as_pg sh "$T/sbwait.sh"
+    SRC0=$SRC; SRC="$T/cis|public"
+    run sb0 -- sleep:500
+    grep '^STATE ' "$T/o/sb0.out" > "$T/sbst"
+    has "a first fill from the standby" sb0.out '^STATE view=0 cursor=[0-9]+ valid=1 '
+    ( psql -X -q "$PGC" -c "BEGIN; UPDATE records SET ttl = 501 WHERE domain_id = 50 AND type = 'SOA'; SELECT pg_sleep(4); COMMIT" > /dev/null 2>&1; : > "$T/long2.done" ) &
+    LONG=$!
+    sleep 1
+    pq "UPDATE records SET ttl = 601 WHERE domain_id = 60 AND type = 'SOA'" > /dev/null
+    as_pg sh "$T/sbwait.sh"
+    run sb1 --cursor=state:"$T/sbst" -- sleep:300 "sh:sh $T/sbwait.sh $T/long2.done" reload batches:2 sleep:300
+    wait $LONG
+    SRC=$SRC0
+    [ $RC -eq 0 ] && pass "the harness ran to the end (standby)" || { fail "the harness failed on the standby (status $RC)"; head "$T/o/sb1.out"; }
+    has "the first drain on the standby has z60" sb1.log '^C 0 up 60 z60\.test\. '
+    has "the second drain has z50, whose transaction was open on the primary during the first (its rows are below what the first read)" sb1.log '^C 0 up 50 z50\.test\. '
+    sb_stop
+fi
 
 echo "== a plain PowerDNS schema: no karidns_zone_state"
 fresh

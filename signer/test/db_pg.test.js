@@ -315,6 +315,18 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   r = await db.changesSince('604');
   assert.equal(r.gap, true);
   assert.equal(db.done, null);
+  // a hot standby: the snapshot is not given (in recovery its xip is empty), so nothing is kept and every look reads every row
+  assert.match(main.log.filter(([t]) => /pg_snapshot_xip/.test(t)).at(-1)[0], /CASE WHEN pg_is_in_recovery\(\) THEN NULL ELSE pg_current_snapshot\(\)::text END/);
+  FakeClient.script = (text, p) => {
+    const r = s.script(text, p);
+    for (const row of r.rows) row.snap = null;
+    return r;
+  };
+  db.done = null;
+  await db.changesSince('604');
+  assert.equal(db.done, null, 'a look on a standby keeps nothing');
+  await db.changesSince('604');
+  assert.deepEqual(cq(main).slice(3), ['0', null], '...so the next one reads every row');
   // a cursor that is not the one the last drain ended at uses nothing of it
   db.done = { cursor: '1', hw: '4', snap: '1:1:' };
   FakeClient.script = s.script;
