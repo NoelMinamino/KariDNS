@@ -450,7 +450,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   (owned by `pg_database_owner`) when a superuser owned the database, the common install where the owner of the tables gets `CREATE` on the
   database and on `public`, so the WebAdmin's change sets that raise the serial failed there; that schema is accepted now (it is in a
   superuser's hands), a database owned by another role is still refused, and the API and check role scripts refuse such a layout when they are
-  run, with a hint. The counts of an audit summary row were kept in a setting of the session, which it could set back before its `COMMIT`
+  run (by the owner or a superuser: the schema is compared with the owner of the KariDNS functions), with a hint. The counts of an audit summary row were kept in a setting of the session, which it could set back before its `COMMIT`
   (or make the counting trigger run early with `SET CONSTRAINTS ... IMMEDIATE`), so the row understated the rows and statements; they are kept
   in the owner's table `karidns_auth.audit_counts` now. With `createrole_self_grant = 'set, inherit'` (PostgreSQL 16 and later) the owner got
   full memberships in the roles the scripts create and was the API, the signer and the check role again; the scripts take them back (one
