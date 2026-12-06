@@ -8,6 +8,8 @@
 #     are CHANGES entries; a cursor from another database, or above the server's xmin, is a pass again
 #   - views that share the source (karidns_domain_views); a zone asked for by name and id; a plain schema (no karidns_zone_state)
 #   - memory: the resident size of the loader after a first fill and after a drain of every zone is the same at 100,000 zones as at 10,000
+#   - (review of #424) a batch the store could not record while a long transaction holds the cursor: the next drain sends its changes again; an optional
+#     hot standby (pg_basebackup -R of the test server, SKIP when it is missing or refused): a transaction open on the primary during a drain is read by the next
 # The cursor of PostgreSQL is not the highest seq: a restart may read the transaction that made the last change again (duplicates, never losses); the checks
 # allow it.  No root needed when the user can connect to PostgreSQL itself; as root the harness and the loader run as the unprivileged PostgreSQL user.
 # SKIP when PostgreSQL is not reachable (tests/db/pg_lib.sh: KARIDNS_TEST_PG, KARIDNS_TEST_PG_USER), the loader has no PostgreSQL driver or a binary is missing.
@@ -82,15 +84,15 @@ NLIST=$(pq "SELECT count(*) FROM domains WHERE type IN ('NATIVE','MASTER','SLAVE
 echo "== first fill: a pass over every zone"
 run first -- sleep:500
 [ $RC -eq 0 ] && pass "the harness ran to the end (every message went through the Backend's state machine)" || { fail "the harness failed (status $RC)"; head -20 "$T/o/first.out" "$T/o/first.err"; }
-has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=postgresql:public flags=0$"
-has "the pass ends complete, every entry counted, the ids ascending (ok=1), the PRODUCER zone not offered" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=postgresql:public ok=1$"
+has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=postgresql:public:[0-9a-f]{16} flags=0$"
+has "the pass ends complete, every entry counted, the ids ascending (ok=1), the PRODUCER zone not offered" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=postgresql:public:[0-9a-f]{16} ok=1$"
 is "every offered zone is in the log once" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/o/first.log" | sort -n | uniq | wc -l | tr -d ' ')" "$NLIST"
 is "... and no zone twice" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/o/first.log" | sort -n | uniq -d | wc -l | tr -d ' ')" 0
 has "a zone has its state row (stamped)" first.log '^M 0 3 z3\.test\. 0 1 '
 has "the SLAVE zone is a secondary" first.log '^M 0 301 slave\.test\. 1 '
 hasnt "the PRODUCER zone is not offered" first.log 'producer'
 grep '^STATE ' "$T/o/first.out" > "$T/st1"
-has "the cursor the Backend keeps" first.out '^STATE view=0 cursor=[0-9]+ valid=1 ident=postgresql:public$'
+has "the cursor the Backend keeps" first.out '^STATE view=0 cursor=[0-9]+ valid=1 ident=postgresql:public:[0-9a-f]{16}$'
 
 echo "== a restart with the cursor"
 run restart --cursor=state:"$T/st1" -- sleep:500
@@ -122,7 +124,8 @@ grep '^STATE ' "$T/o/chg.out" > "$T/st2"
 is "the cursor moved" "$([ "$(sed -n 's/.* cursor=\([0-9]*\) .*/\1/p' "$T/st2" | head -1)" -gt "$(sed -n 's/.* cursor=\([0-9]*\) .*/\1/p' "$T/st1" | head -1)" ] && echo yes || echo no)" yes
 
 echo "== a cursor above the server's, another database: a pass again"
-run above --cursor=0:99999999999:postgresql:public -- sleep:500
+IDENT1=$(sed -n 's/.* ident=\([^ ]*\).*/\1/p' "$T/st1" | head -1)      # (the identity of this database and server: only the cursor is wrong)
+run above --cursor=0:99999999999:$IDENT1 -- sleep:500
 has "a cursor above the xmin of the server is a gap: a pass" above.out '^MB view=0 '
 run ident --cursor=0:1:postgresql:other -- sleep:500
 has "another database identity makes a pass" ident.out '^MB view=0 '
@@ -157,6 +160,162 @@ T1=$(date +%s)
 has "an auto batch follows the change" auto.out '^BB kind=4 '
 has "the zone that changed is an upsert" auto.log '^C 0 up 21 z21\.test\. '
 [ $((T1 - T0)) -lt 15 ] && pass "... at once (the notification, not the poll interval of 20 s: $((T1 - T0)) s)" || fail "the change took $((T1 - T0)) s"
+
+echo "== a batch the store could not record while a long transaction holds the cursor: the next drain sends its changes again"
+# The transaction on z40 stays open for the whole run, so every drain ends at the same cursor (its xid) and the loader keeps the position of the drain
+# before (what it delivered, F-50).  The third batch (a drain that carries z31) is answered with tag 7: the position must be dropped with it, or the next
+# drain from the same cursor skips z31 as delivered (external review of #424).
+( psql -X -q "$PGC" -c "BEGIN; UPDATE records SET ttl = 401 WHERE domain_id = 40 AND type = 'SOA'; SELECT pg_sleep(8); COMMIT" > /dev/null 2>&1 ) &
+LONG=$!
+sleep 1
+run lng --fail-batch=3 --cursor=state:"$T/st2" -- sleep:300 "sh:psql -X -q -At '$PGC' -c \"UPDATE records SET ttl = 402 WHERE domain_id = 30 AND type = 'SOA'\"" reload batches:2 sleep:300 \
+    "sh:psql -X -q -At '$PGC' -c \"UPDATE records SET ttl = 403 WHERE domain_id = 31 AND type = 'SOA'\"" reload batches:3 sleep:300 reload batches:4 sleep:300
+wait $LONG
+[ $RC -eq 0 ] && pass "the harness ran to the end" || { fail "the harness failed (status $RC)"; head "$T/o/lng.out"; }
+is "the third batch is answered with tag 7 (ENOSPC)" "$(grep -E '^BR ' "$T/o/lng.out" | sed -n 3p | sed 's/.* //')" "store_error=28"
+is "z31 is sent twice: in the failed batch and again in the next one" "$(cnt lng.log '^C 0 up 31 z31\.test\. ')" 2
+hasnt "the open transaction's zone is not sent while it is open" lng.log '^C 0 up 40 '
+
+echo "== a hot standby (optional): a transaction still open on the primary is not taken as committed"
+# In recovery pg_current_snapshot() shows no running xids (PostgreSQL keeps them in subxip there), so a drain on a standby must not keep its snapshot: the
+# transaction on z50 (a lower seq) is open when the first drain reads z60, and commits before the second (external review of #424).
+SB=""; SBPORT=""
+sb_stop() { [ -n "$SB" ] && [ -f "$SB/postmaster.pid" ] && as_pg pg_ctl -D "$SB" -m immediate -w stop > /dev/null 2>&1; }
+cleanup() { sb_stop; pg_cleanup; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi; }
+case $PGMAINT in *=*) CS=$PGMAINT ;; *) CS="dbname=$PGMAINT" ;; esac
+if ! command -v pg_basebackup > /dev/null 2>&1 || ! command -v pg_ctl > /dev/null 2>&1; then
+    echo "  [SKIP] pg_basebackup or pg_ctl is not installed"
+else
+    SB=$T/sb
+    mkdir "$SB" && { [ -z "$PG_AS" ] || chown "$PG_AS" "$SB"; } && chmod 700 "$SB"
+    if ! as_pg pg_basebackup -D "$SB" -R -X stream -c fast -d "$CS" > "$T/sb.err" 2>&1; then
+        echo "  [SKIP] pg_basebackup was refused (no replication for this user?): $(head -c 200 "$T/sb.err")"
+        SB=""
+    else
+        for p in 0 1 2 3 4 5 6 7; do
+            SBPORT=$((20000 + ($$ + p * 977) % 20000))
+            as_pg pg_ctl -D "$SB" -o "-p $SBPORT -k $SB -c listen_addresses=''" -l "$SB/server.log" -w -t 60 start > /dev/null 2>&1 && break
+            SBPORT=""
+        done
+    fi
+    if [ -n "$SB" ] && [ -z "$SBPORT" ]; then echo "  [SKIP] the standby did not start: $(tail -3 "$SB/server.log" 2>/dev/null)"; SB=""; fi
+fi
+if [ -n "$SB" ]; then
+    SBC="host=$SB port=$SBPORT dbname=$PGDB"
+    case $PGC in *user=*) SBC="$SBC user=$(echo "$PGC" | sed -n 's/.*user=\([^ ]*\).*/\1/p')" ;; esac
+    is "the standby is in recovery" "$(psql -X -q -At "$SBC" -c "SELECT pg_is_in_recovery()")" t
+    printf '%s\n' "$SBC" > "$T/cis"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/cis"; chmod 600 "$T/cis"
+    # waits until the standby replayed what the primary has written (and, with an argument, until that file exists first); each up to 60 s (a slow runner)
+    printf '%s\n' 'm=0; [ -n "${1:-}" ] && while [ ! -e "$1" ] && [ $m -lt 300 ]; do sleep 0.2; m=$((m + 1)); done' \
+        "L=\$(psql -X -q -At '$PGC' -c 'SELECT pg_current_wal_lsn()')" \
+        "n=0; until [ \"\$(psql -X -q -At '$SBC' -c \"SELECT pg_last_wal_replay_lsn() >= '\$L'\")\" = t ] || [ \$n -ge 600 ]; do sleep 0.1; n=\$((n + 1)); done" > "$T/sbwait.sh"
+    as_pg sh "$T/sbwait.sh"
+    SRC0=$SRC; SRC="$T/cis|public"
+    run sb0 -- sleep:500
+    grep '^STATE ' "$T/o/sb0.out" > "$T/sbst"
+    has "a first fill from the standby" sb0.out '^STATE view=0 cursor=[0-9]+ valid=1 '
+    ( psql -X -q "$PGC" -c "BEGIN; UPDATE records SET ttl = 501 WHERE domain_id = 50 AND type = 'SOA'; SELECT pg_sleep(4); COMMIT" > /dev/null 2>&1; : > "$T/long2.done" ) &
+    LONG=$!
+    sleep 1
+    pq "UPDATE records SET ttl = 601 WHERE domain_id = 60 AND type = 'SOA'" > /dev/null
+    as_pg sh "$T/sbwait.sh"
+    run sb1 --cursor=state:"$T/sbst" -- sleep:300 "sh:sh $T/sbwait.sh $T/long2.done" reload batches:2 sleep:300
+    wait $LONG
+    SRC=$SRC0
+    [ $RC -eq 0 ] && pass "the harness ran to the end (standby)" || { fail "the harness failed on the standby (status $RC)"; head "$T/o/sb1.out"; }
+    has "the first drain on the standby has z60" sb1.log '^C 0 up 60 z60\.test\. '
+    has "the second drain has z50, whose transaction was open on the primary during the first (its rows are below what the first read)" sb1.log '^C 0 up 50 z50\.test\. '
+    # the driver on the standby keeps no position, for the store protocol (changes_page) and the legacy one of `store none` (changes_since)
+    TDP=${TEST_DB_PGSQL:-./test_db_pgsql}
+    if [ -x "$TDP" ]; then
+        [ -n "$PG_AS" ] && { cp "$TDP" "$T/test_db_pgsql" && chmod 755 "$T/test_db_pgsql" && TDP=$T/test_db_pgsql; }
+        as_pg env KARIDNS_TEST_PG_STANDBY="$T/cis" "$TDP" > "$T/o/tdp.out" 2>&1
+        has "test_db_pgsql on the standby: neither changes_since nor changes_page keeps a snapshot taken in recovery" tdp.out '^[0-9]+ checks, 0 failed$'
+    else
+        echo "  [SKIP] $TDP is not built: the driver's own check on the standby"
+    fi
+    sb_stop
+fi
+
+echo "== crash recovery (optional, a private cluster): a commit whose WAL was lost gives its xid and seq out again; the position kept before is not used"
+# Never the test server: the crash restarts every backend of its cluster.  The cluster is made here (initdb, pg_ctl) with wal_writer_delay = 10 s, so that a
+# commit with synchronous_commit = off is still unflushed when a backend is killed; test_db_pgsql does the rest (KARIDNS_TEST_PG_CRASH, review of #424).
+TDP=${TEST_DB_PGSQL:-./test_db_pgsql}
+CR=""
+cr_stop() { [ -n "$CR" ] && [ -f "$CR/postmaster.pid" ] && as_pg pg_ctl -D "$CR" -m immediate -w stop > /dev/null 2>&1; }
+cleanup() { sb_stop; cr_stop; pg_cleanup; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi; }
+if ! command -v initdb > /dev/null 2>&1 || ! command -v pg_ctl > /dev/null 2>&1; then
+    echo "  [SKIP] initdb or pg_ctl is not installed"
+elif [ ! -x "$TDP" ]; then
+    echo "  [SKIP] $TDP is not built"
+else
+    CR=$T/cr
+    mkdir "$CR" && { [ -z "$PG_AS" ] || chown "$PG_AS" "$CR"; } && chmod 700 "$CR"
+    [ -n "$PG_AS" ] && { cp "$TDP" "$T/test_db_pgsql_cr" && chmod 755 "$T/test_db_pgsql_cr" && TDP=$T/test_db_pgsql_cr; }
+    CRPORT=""
+    if as_pg initdb -D "$CR" -A trust > "$T/cr.err" 2>&1; then
+        printf "listen_addresses = ''\nunix_socket_directories = '%s'\nwal_writer_delay = 10000\nrestart_after_crash = on\n" "$CR" > "$T/cr.conf"
+        as_pg sh -c "cat '$T/cr.conf' >> '$CR/postgresql.conf'"
+        for p in 0 1 2 3 4 5 6 7; do
+            CRPORT=$((20000 + ($$ + 4099 + p * 977) % 20000))
+            as_pg pg_ctl -D "$CR" -o "-p $CRPORT" -l "$CR/server.log" -w -t 60 start > /dev/null 2>&1 && break
+            CRPORT=""
+        done
+    fi
+    if [ -z "$CRPORT" ]; then
+        echo "  [SKIP] the private cluster did not start: $(tail -2 "$T/cr.err" "$CR/server.log" 2>/dev/null | tr '\n' ' ' | head -c 200)"
+    else
+        CRU=$(as_pg id -un)                                         # (the initdb user: PGUSER in the environment must not decide)
+        CRC="host=$CR port=$CRPORT user=$CRU dbname=postgres"
+        as_pg psql -X -q "$CRC" -c "CREATE DATABASE k" > /dev/null
+        CRC="host=$CR port=$CRPORT user=$CRU dbname=k"
+        as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -f tests/db/pdns_schema.pgsql.sql > /dev/null 2>&1
+        as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -f db/karidns_ext.pgsql.sql > /dev/null 2>&1
+        as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -c "INSERT INTO domains (id, name, type) VALUES (100, 'a.test', 'NATIVE'), (200, 'b.test', 'NATIVE'), (300, 'c.test', 'NATIVE');
+            INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'SOA', 'ns1.' || name || ' h.' || name || ' 1 3600 600 86400 300', 300 FROM domains" > /dev/null
+        printf '%s\n' "$CRC" > "$T/cic"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/cic"; chmod 600 "$T/cic"
+        as_pg env KARIDNS_TEST_PG_CRASH="$T/cic" "$TDP" > "$T/o/tcr.out" 2>&1
+        has "test_db_pgsql on a crash restart: the commit after it is listed, the identity of the server changed" tcr.out '^[0-9]+ checks, 0 failed$'
+        grep -q "^[0-9]* checks, 0 failed$" "$T/o/tcr.out" || { grep -E "FAIL" "$T/o/tcr.out" | head -5 | sed 's/^/         /'; echo "         (server.log of the private cluster:)"; tail -8 "$CR/server.log" | sed 's/^/         /'; }
+        # The loader across a crash restart without any open transaction (review of #424): X commits with synchronous_commit = off, a drain delivers it and
+        # the cursor moves past its xid; the crash loses X, and the next commit takes its xid, below the cursor, where no gap check sees it.  The life of the
+        # server (server_epoch()) is part of the identity the cursor belongs to: the next load is a pass.  Then the same after a restart of the server.
+        crq() { as_pg psql -X -q -At -v ON_ERROR_STOP=1 "$CRC" -c "$1"; }
+        crash_now() {   # kill -9 the backend of an idle session: every backend ends, the postmaster stays and recovers
+            _sr=$(crq "SELECT stats_reset FROM pg_stat_bgwriter")       # (crash recovery resets it: the crash is over when it changed and the server answers)
+            ( as_pg psql -X -q "$CRC" -c "SELECT pg_sleep(60)" > /dev/null 2>&1 ) &
+            _bg=$!; _p=""; _n=0
+            while [ -z "$_p" ] && [ $_n -lt 50 ]; do sleep 0.1; _p=$(crq "SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)'"); _n=$((_n + 1)); done
+            [ -n "$_p" ] && as_pg kill -9 "$_p"
+            wait $_bg
+            _n=0
+            until [ "$(crq "SELECT stats_reset::text <> '$_sr' AND NOT pg_is_in_recovery() FROM pg_stat_bgwriter" 2>/dev/null)" = t ] || [ $_n -ge 300 ]; do sleep 0.2; _n=$((_n + 1)); done
+            if [ $_n -ge 300 ]; then fail "the private cluster did not come back from the crash restart within 60 s"; tail -5 "$CR/server.log" | sed 's/^/         /'; fi
+        }
+        SRC0=$SRC; SRC="$T/cic|public"
+        run cr0 -- sleep:500
+        grep '^STATE ' "$T/o/cr0.out" > "$T/crst0"
+        SEQN=$(crq "SELECT pg_get_serial_sequence('karidns_changes', 'seq')")
+        n=0; while [ "$(crq "SELECT log_cnt FROM $SEQN")" != 0 ] && [ $n -lt 100 ]; do crq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = 100" > /dev/null; n=$((n + 1)); done
+        crq "SELECT pg_switch_wal()" > /dev/null; crq "CHECKPOINT" > /dev/null
+        crq "SET synchronous_commit = off; UPDATE records SET ttl = 555 WHERE domain_id = 200" > /dev/null
+        run cr1 --cursor=state:"$T/crst0" -- sleep:500
+        grep '^STATE ' "$T/o/cr1.out" > "$T/crst1"
+        has "a drain delivers X (synchronous_commit = off) and the cursor moves past it" cr1.log '^C 0 up 200 b\.test\. '
+        crash_now
+        is "X was lost in the crash" "$(crq "SELECT count(*) FROM records WHERE ttl = 555")" 0
+        crq "UPDATE records SET ttl = 999 WHERE domain_id = 300" > /dev/null
+        run cr2 --cursor=state:"$T/crst1" -- sleep:500
+        has "after the crash the cursor is not followed: a pass (the life of the server changed)" cr2.out '^MB view=0 '
+        has "...which lists c.test, whose commit took the xid of the lost one" cr2.log '^M 0 300 c\.test\. '
+        grep '^STATE ' "$T/o/cr2.out" > "$T/crst2"
+        as_pg pg_ctl -D "$CR" -m fast -w restart -o "-p $CRPORT" -l "$CR/server.log" > /dev/null 2>&1
+        run cr3 --cursor=state:"$T/crst2" -- sleep:500
+        has "after a restart of the server: a pass" cr3.out '^MB view=0 '
+        SRC=$SRC0
+        cr_stop
+    fi
+fi
 
 echo "== a plain PowerDNS schema: no karidns_zone_state"
 fresh

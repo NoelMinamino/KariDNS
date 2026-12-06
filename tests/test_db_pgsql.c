@@ -39,6 +39,8 @@
 #ifdef KARIDNS_DB_POSTGRESQL
 
 #include "../dns_db_pgsql.c"
+/* changes_since() takes a position: a fresh one at a cursor (reads every row from it) */
+#define CSPOS(n) (&(db_change_pos_t){ .cursor = (n) })
 
 static int g_checks = 0, g_failed = 0;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; \
@@ -1212,7 +1214,7 @@ static uint64_t snap_since(db_conn_t *c, uint64_t after, cacc_t *a, bool *gap) {
     uint64_t last = 0;
     memset(a, 0, sizeof(*a));
     CHECK(D->begin_snapshot(c) == 0);
-    int rc = D->changes_since(c, after, cb_chg, a, &last, gap);
+    int rc = D->changes_since(c, CSPOS(after), cb_chg, a, &last, gap);
     CHECK_MSG(rc == 0, "changes_since: %s", D->errmsg(c));
     CHECK(D->end_snapshot(c) == 0);
     return last;
@@ -1360,7 +1362,7 @@ static void test_changes(void) {
     Q("DELETE FROM karidns_changes");
     snap_since(c, cur9, &a, &gap);
     CHECK_MSG(!gap && a.n == 0, "an empty log is no gap");
-    CHECK(D->changes_since(c, 0, cb_chg, &a, NULL, NULL) != 0);        /* needs a snapshot: the cursor query is a cursor scan */
+    CHECK(D->changes_since(c, CSPOS(0), cb_chg, &a, NULL, NULL) != 0);        /* needs a snapshot: the cursor query is a cursor scan */
 
     /* a database without karidns_changes.xid (schema version 1) has no change log */
     D->close(c);
@@ -1385,7 +1387,7 @@ static void test_v1_and_migration(void) {
     uint64_t m = 0;
     CHECK(D->begin_snapshot(c) == 0);
     CHECK(D->changes_max(c, &m) == DB_ERR_UNAVAILABLE);
-    CHECK(D->changes_since(c, 0, cb_chg, &(cacc_t){0}, NULL, NULL) == DB_ERR_UNAVAILABLE);
+    CHECK(D->changes_since(c, CSPOS(0), cb_chg, &(cacc_t){0}, NULL, NULL) == DB_ERR_UNAVAILABLE);
     int defs = 0;
     db_ext_sink_t sink = { cb_xnop_tag, cb_xnop_tdns, cb_xcount, &defs };
     CHECK(D->scan_ext(c, NULL, &sink) == 0 && defs == 4);              /* ctid order */
@@ -1554,7 +1556,7 @@ static int pgr_keys(db_conn_t *c) { return D->zones_with_keys(c, pgc_key, NULL);
 static int pgr_dv(db_conn_t *c) { return D->scan_domain_views(c, NULL, pgc_dv, NULL); }
 static int pgr_dv_in(db_conn_t *c) { int64_t ids[2] = { 1, 2 }; return D->scan_domain_views_in(c, ids, 2, pgc_dv, NULL); }
 static int pgr_prof(db_conn_t *c) { return D->scan_profiles(c, pgc_prof, NULL); }
-static int pgr_chg(db_conn_t *c) { uint64_t last; bool gap; return D->changes_since(c, 0, pgc_chg, NULL, &last, &gap); }
+static int pgr_chg(db_conn_t *c) { uint64_t last; bool gap; return D->changes_since(c, CSPOS(0), pgc_chg, NULL, &last, &gap); }
 static int pgr_ext(db_conn_t *c) { db_ext_sink_t s = { pgc_tags, pgc_td, pgc_def, NULL }; return D->scan_ext(c, NULL, &s); }
 
 /* a schema of its own (the tables of g_db belong to the other cases) with a row in every table the driver reads */
@@ -1650,7 +1652,7 @@ static void test_scan_failures(void) {
         {
             uint64_t last = 0;
             bool gap = false;
-            CHECK(D->changes_since(c, 0, pgc_stop_chg, NULL, &last, &gap) == DB_STOPPED);
+            CHECK(D->changes_since(c, CSPOS(0), pgc_stop_chg, NULL, &last, &gap) == DB_STOPPED);
         }
         {
             db_ext_sink_t s1 = { pgc_stop_tags, pgc_td, pgc_def, NULL };
@@ -2991,10 +2993,121 @@ static void test_paged(void) {
             CHECK(qx(t1, "COMMIT"));                                       /* the lower seq becomes visible after the page that skipped it */
             CHECK(D->changes_page(c, &pos, 1, cpg_cb, &p2, &more, &gap) == 0 && !more && cpg_find(&p2, 500) < 0);       /* not in this drain: its seq is below the progress */
             CHECK_MSG(pos.cursor <= strtoull(xs, NULL, 10), "the drain ends below the xid of the late transaction (%llu, xid %s)", (unsigned long long)pos.cursor, xs);
-            CHECK(D->changes_page(c, &(db_change_pos_t){ pos.cursor, 0, 0 }, 1000, cpg_cb, &d2, &more, &gap) == 0 && cpg_find(&d2, 500) >= 0);   /* the next drain has it */
+            /* the next drain has it, also from the same position (which skips what the drain before delivered: 500 was running in its first snapshot) */
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d2, &more, &gap) == 0 && cpg_find(&d2, 500) >= 0 && cpg_find(&d2, 502) < 0);
             cpg_free(&p1);
             cpg_free(&p2);
             cpg_free(&d2);
+        }
+        if (t1) PQfinish(t1);
+        if (t2) PQfinish(t2);
+    }
+
+    /* external audit F-50: a long transaction holds the xmin, so the cursor stays below it; the drains after the first read none of the rows they delivered
+     * (before: every row since the xmin, at every drain), a new commit once, and the long transaction's own rows when it commits */
+    {
+        PGconn *t1 = connect_db(g_db), *t2 = connect_db(g_db);
+        if (t1 && t2) {
+            qx(t1, "SET search_path TO karidns_test_wp3");
+            qx(t2, "SET search_path TO karidns_test_wp3");
+            wait_cluster_quiet();
+            uint64_t start = 0;
+            CHECK(D->current_cursor(c, &start) == 0);
+            CHECK(qx(t1, "BEGIN"));
+            CHECK(qx(t1, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (700, 'long.pg.test', 'A', '192.0.2.1', 60)"));   /* open: holds the xmin */
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (702, 'c1.pg.test', 'A', '192.0.2.2', 60)"));
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (704, 'c2.pg.test', 'A', '192.0.2.3', 60)"));
+            db_change_pos_t pos;
+            db_change_pos_init(&pos, start);
+            bool more = false, gap = false;
+            cpg_t d1 = {0};
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d1, &more, &gap) == 0 && !more && !gap);
+            CHECK(cpg_find(&d1, 702) >= 0 && cpg_find(&d1, 704) >= 0 && cpg_find(&d1, 700) < 0);
+            CHECK_MSG(pos.hw > 0 && pos.snap[0] != '\0', "the drain left what it delivered (hw %llu, snapshot '%s')", (unsigned long long)pos.hw, pos.snap);
+            {   /* the life of the server read in the statement of the first page: the one server_epoch() reads (the loader compares them) */
+                char ep[24] = "";
+                CHECK(D->server_epoch(c, ep, sizeof(ep)) == 0 && strlen(ep) == 16 && strcmp(ep, pos.epoch) == 0);
+            }
+            cpg_free(&d1);
+            for (int k = 0; k < 2; k++) {
+                cpg_t dn = {0};
+                CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &dn, &more, &gap) == 0 && !more && !gap);
+                CHECK_MSG(cpg_find(&dn, 702) < 0 && cpg_find(&dn, 704) < 0 && cpg_find(&dn, 700) < 0, "drain %d: %zu entries, none of the delivered rows", k + 2, dn.n);
+                cpg_free(&dn);
+            }
+            {   /* the control: a position that knows nothing (also hw without a snapshot) reads them again, as every drain did before */
+                db_change_pos_t fresh;
+                db_change_pos_init(&fresh, pos.cursor);
+                fresh.hw = pos.hw;
+                cpg_t df = {0};
+                CHECK(D->changes_page(c, &fresh, 1000, cpg_cb, &df, &more, &gap) == 0 && cpg_find(&df, 702) >= 0 && cpg_find(&df, 704) >= 0);
+                cpg_free(&df);
+            }
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (706, 'c3.pg.test', 'A', '192.0.2.4', 60)"));
+            cpg_t d3 = {0};
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d3, &more, &gap) == 0 && cpg_find(&d3, 706) >= 0 && cpg_find(&d3, 702) < 0 && cpg_find(&d3, 704) < 0);
+            cpg_free(&d3);
+            CHECK(qx(t1, "COMMIT"));
+            cpg_t d4 = {0};
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d4, &more, &gap) == 0 && cpg_find(&d4, 700) >= 0 && cpg_find(&d4, 702) < 0 && cpg_find(&d4, 706) < 0);
+            cpg_free(&d4);
+            /* a position kept from another server (a restart, a failover that lost a WAL tail and reuses xids and seq values) is dropped: every row again */
+            CHECK_MSG(strlen(pos.ident) == 32, "the position names its server (an md5: %s)", pos.ident);
+            /* (from the cursor of the first drain: the same server skips what it delivered, another one reads it all again) */
+            db_change_pos_t same = pos, other = pos;
+            same.cursor = other.cursor = start;
+            snprintf(other.ident, sizeof(other.ident), "0:1");
+            cpg_t d5 = {0}, d6 = {0};
+            CHECK(D->changes_page(c, &same, 1000, cpg_cb, &d6, &more, &gap) == 0 && cpg_find(&d6, 700) < 0 && cpg_find(&d6, 702) < 0);
+            CHECK(D->changes_page(c, &other, 1000, cpg_cb, &d5, &more, &gap) == 0 && cpg_find(&d5, 700) >= 0 && cpg_find(&d5, 702) >= 0);
+            cpg_free(&d5);
+            cpg_free(&d6);
+        }
+        if (t1) PQfinish(t1);
+        if (t2) PQfinish(t2);
+    }
+
+    /* the same for the legacy protocol (`store none`): changes_since() inside a snapshot, the position kept between the reads (F-50) */
+    {
+        PGconn *t1 = connect_db(g_db), *t2 = connect_db(g_db);
+        if (t1 && t2) {
+            qx(t1, "SET search_path TO karidns_test_wp3");
+            qx(t2, "SET search_path TO karidns_test_wp3");
+            wait_cluster_quiet();
+            uint64_t start = 0, last = 0;
+            bool gap = true;
+            CHECK(D->current_cursor(c, &start) == 0);
+            CHECK(qx(t1, "BEGIN"));
+            CHECK(qx(t1, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (710, 'long2.pg.test', 'A', '192.0.2.1', 60)"));
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (712, 'l1.pg.test', 'A', '192.0.2.2', 60)"));
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (714, 'l2.pg.test', 'A', '192.0.2.3', 60)"));
+            db_change_pos_t pos;
+            db_change_pos_init(&pos, start);
+            cacc_t a;
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(!gap && has_dom(&a, 712) && has_dom(&a, 714) && !has_dom(&a, 710));
+            CHECK_MSG(pos.cursor == last && pos.hw > 0 && pos.snap[0] != '\0' && pos.ident[0] != '\0', "the read left its position (cursor %llu, hw %llu)",
+                      (unsigned long long)pos.cursor, (unsigned long long)pos.hw);
+            for (int k = 0; k < 2; k++) {
+                memset(&a, 0, sizeof(a));
+                CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+                CHECK_MSG(!has_dom(&a, 712) && !has_dom(&a, 714) && !has_dom(&a, 710), "read %d: %d rows, none of the delivered ones", k + 2, a.n);
+            }
+            db_change_pos_t fresh;
+            db_change_pos_init(&fresh, pos.cursor);
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &fresh, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(has_dom(&a, 712) && has_dom(&a, 714));                  /* (the control: a position that knows nothing reads them again) */
+            db_change_pos_t other = pos;
+            snprintf(other.ident, sizeof(other.ident), "0:1");
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &other, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(has_dom(&a, 712));                                     /* another server: dropped */
+            CHECK(qx(t1, "COMMIT"));
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(has_dom(&a, 710) && !has_dom(&a, 712) && !has_dom(&a, 714));
         }
         if (t1) PQfinish(t1);
         if (t2) PQfinish(t2);
@@ -3061,7 +3174,150 @@ static void test_paged(void) {
     Q("DROP SCHEMA karidns_test_wp3 CASCADE");
 }
 
+/* KARIDNS_TEST_PG_STANDBY=FILE (tests/run_db_pg_manifest_test.sh, its optional hot standby): only this, on the standby that the conninfo file names.
+ * In recovery pg_current_snapshot() shows no running xids, so a position of the change log must keep no snapshot there (review of #424): neither
+ * changes_since() (the legacy protocol, `store none`) nor changes_page() leaves one, and each read lists every row from its cursor. */
+static int test_standby(const char *file) {
+    printf("hot standby: no position is kept from a snapshot taken in recovery\n");
+    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    char err[DB_ERRLEN];
+    db_conn_t *c = NULL;
+    int rc = D->open(&c, &src, err, sizeof(err));
+    CHECK_MSG(rc == 0 && c, "open: %s", err);
+    if (rc != 0 || !c) return 1;
+    db_schema_info_t si;
+    memset(&si, 0, sizeof(si));
+    CHECK(D->check_schema(c, &si) == 0 && si.has_changes);
+    uint64_t cur = 0, last = 0;
+    bool gap = false, more = false;
+    CHECK(D->begin_snapshot(c) == 0 && D->changes_max(c, &cur) == 0);
+    db_change_pos_t pos;
+    db_change_pos_init(&pos, cur);
+    pos.hw = 1;                                                    /* (a position as a primary would have left it: not to be kept either) */
+    cacc_t a;
+    memset(&a, 0, sizeof(a));
+    CHECK(D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+    CHECK_MSG(pos.hw == 0 && pos.snap[0] == '\0' && pos.ident[0] == '\0', "changes_since kept a position on the standby (hw %llu, snapshot '%s')",
+              (unsigned long long)pos.hw, pos.snap);
+    db_change_pos_init(&pos, cur);
+    cpg_t cp = {0};
+    CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &cp, &more, &gap) == 0 && !more);
+    CHECK_MSG(pos.hw == 0 && pos.snap[0] == '\0', "changes_page kept a position on the standby (hw %llu, snapshot '%s')", (unsigned long long)pos.hw, pos.snap);
+    cpg_free(&cp);
+    D->close(c);
+    printf("\n%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
+
+/* KARIDNS_TEST_PG_CRASH=FILE (tests/run_db_pg_manifest_test.sh, its optional private cluster with wal_writer_delay = 10 s; never the shared test server:
+ * the crash restarts every backend of the cluster): only this.  A commit made with synchronous_commit = off whose WAL is lost in a crash restart
+ * (restart_after_crash: the postmaster and its start time stay) gives its xid and seq out again; the position kept before the crash would take the next
+ * commit for a delivered row (review of #424).  Crash recovery ends with a checkpoint: the identity of the server changes, the position is not used. */
+static int crash_exec(PGconn *pc, const char *sql, char *out, size_t n) {
+    PGresult *r = PQexec(pc, sql);
+    const int st = PQresultStatus(r);
+    int ok = st == PGRES_TUPLES_OK || st == PGRES_COMMAND_OK;
+    if (out && n) snprintf(out, n, "%s", st == PGRES_TUPLES_OK && PQntuples(r) > 0 ? PQgetvalue(r, 0, 0) : "");
+    PQclear(r);
+    return ok;
+}
+static int test_crash(const char *file) {
+    printf("crash recovery: the position kept before it is not used after it\n");
+    char ci[600] = "";
+    FILE *f = fopen(file, "r");
+    if (!f || !fgets(ci, sizeof(ci), f)) {
+        if (f) fclose(f);
+        CHECK_MSG(0, "cannot read %s", file);
+        return 1;
+    }
+    fclose(f);
+    ci[strcspn(ci, "\r\n")] = '\0';
+    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    char err[DB_ERRLEN], v[64];
+    db_conn_t *c = NULL;
+    CHECK_MSG(D->open(&c, &src, err, sizeof(err)) == 0 && c, "open: %s", err);
+    PGconn *t1 = PQconnectdb(ci), *t2 = PQconnectdb(ci);
+    if (!c || PQstatus(t1) != CONNECTION_OK || PQstatus(t2) != CONNECTION_OK) {
+        CHECK_MSG(0, "connections: %s", PQerrorMessage(t1));
+        return 1;
+    }
+    db_schema_info_t si;
+    memset(&si, 0, sizeof(si));
+    CHECK(D->check_schema(c, &si) == 0 && si.has_changes);
+    uint64_t start = 0;
+    CHECK(D->current_cursor(c, &start) == 0);
+    db_change_pos_t pos;
+    db_change_pos_init(&pos, start);
+    CHECK(crash_exec(t1, "BEGIN", NULL, 0) && crash_exec(t1, "UPDATE records SET ttl = 301 WHERE domain_id = 100", NULL, 0));   /* holds the xmin */
+    CHECK(crash_exec(t1, "SELECT pg_backend_pid()", v, sizeof(v)));
+    const pid_t victim = (pid_t)atoi(v);
+    bool more = false, gap = false;
+    cpg_t d1 = {0}, d2 = {0}, d3 = {0};
+    CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d1, &more, &gap) == 0 && !gap);
+    /* durable commits until the sequence of the log has no value logged ahead (the next nextval writes a new WAL record), then a checkpoint */
+    char seq[200] = "";
+    CHECK(crash_exec(t2, "SELECT pg_get_serial_sequence('karidns_changes', 'seq')", seq, sizeof(seq)));
+    char q[300];
+    snprintf(q, sizeof(q), "SELECT log_cnt FROM %s", seq);
+    for (int i = 0; i < 100; i++) {
+        CHECK(crash_exec(t2, q, v, sizeof(v)));
+        if (strcmp(v, "0") == 0) break;
+        crash_exec(t2, "UPDATE records SET ttl = ttl + 1 WHERE domain_id = 200", NULL, 0);
+    }
+    CHECK(crash_exec(t2, "SELECT pg_switch_wal()", NULL, 0) && crash_exec(t2, "CHECKPOINT", NULL, 0));
+    CHECK(crash_exec(t2, "SET synchronous_commit = off", NULL, 0) && crash_exec(t2, "UPDATE records SET ttl = 555 WHERE domain_id = 200", NULL, 0));   /* X: its WAL is lost */
+    CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d2, &more, &gap) == 0 && cpg_find(&d2, 200) >= 0);
+    CHECK_MSG(pos.hw > 0 && pos.ident[0] != '\0', "a position is kept before the crash (hw %llu, ident '%s')", (unsigned long long)pos.hw, pos.ident);
+    char before[DB_CHANGE_IDENT_MAX];
+    snprintf(before, sizeof(before), "%s", pos.ident);
+    char ep0[24] = "", ep1[24] = "";
+    CHECK(D->server_epoch && D->server_epoch(c, ep0, sizeof(ep0)) == 0 && ep0[0] != 0);
+    CHECK(kill(victim, SIGKILL) == 0);                             /* crash restart: every backend ends, the postmaster stays */
+    PQfinish(t1);
+    PQfinish(t2);
+    D->close(c);
+    c = NULL;
+    /* The postmaster sees the death of the backend a little later, and then ends every backend and runs crash recovery: a connection made at once can
+     * still reach the server of before the crash (CI: a slow runner).  So the crash is taken to be over only when a connection works AND the life of the
+     * server (SERVER_EPOCH_SQL: stats_reset, which crash recovery resets) is another one than before; up to 60 s. */
+    PGconn *t3 = NULL;
+    char epn[64] = "";
+    for (int i = 0; i < 300; i++) {
+        t3 = PQconnectdb(ci);
+        if (PQstatus(t3) == CONNECTION_OK && crash_exec(t3, "SELECT left(md5(" SERVER_EPOCH_SQL "), 16)", epn, sizeof(epn)) && strcmp(epn, ep0) != 0
+            && crash_exec(t3, "SELECT pg_is_in_recovery()", v, sizeof(v)) && strcmp(v, "f") == 0)
+            break;
+        PQfinish(t3);
+        t3 = NULL;
+        usleep(200000);
+    }
+    CHECK_MSG(t3 != NULL, "the cluster did not come back from the crash restart within 60 s (or its life did not change: '%s'); see its server.log", epn);
+    if (!t3) return 1;
+    CHECK(crash_exec(t3, "SELECT count(*) FROM records WHERE ttl = 555", v, sizeof(v)) && strcmp(v, "0") == 0);     /* X is gone */
+    CHECK(crash_exec(t3, "UPDATE records SET ttl = 999 WHERE domain_id = 300", NULL, 0));                              /* takes X's xid and seq */
+    CHECK_MSG(D->open(&c, &src, err, sizeof(err)) == 0 && c, "open after the crash: %s", err);
+    if (c) {
+        CHECK(D->check_schema(c, &si) == 0);
+        CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d3, &more, &gap) == 0);
+        CHECK_MSG(cpg_find(&d3, 300) >= 0, "the commit after the crash is listed (%zu entries; identity before '%s', now '%s')", d3.n, before, pos.ident);
+        CHECK(strcmp(before, pos.ident) != 0);
+        CHECK(D->server_epoch(c, ep1, sizeof(ep1)) == 0);
+        CHECK_MSG(strcmp(ep0, ep1) != 0, "the life of the server changed with the crash restart (%s, %s): a cursor taken before is not followed", ep0, ep1);
+        D->close(c);
+    }
+    PQfinish(t3);
+    cpg_free(&d1);
+    cpg_free(&d2);
+    cpg_free(&d3);
+    printf("\n%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    const char *sbf = getenv("KARIDNS_TEST_PG_STANDBY");
+    if (sbf && *sbf) return test_standby(sbf);
+    const char *crf = getenv("KARIDNS_TEST_PG_CRASH");
+    if (crf && *crf) return test_crash(crf);
     snprintf(g_root, sizeof(g_root), "%s", argc > 1 ? argv[1] : "tests/db");
     const char *pg = getenv("KARIDNS_TEST_PG");
     snprintf(g_maint, sizeof(g_maint), "%s", pg && *pg ? pg : "dbname=postgres");

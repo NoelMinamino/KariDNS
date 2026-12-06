@@ -60,6 +60,11 @@ SELECT 'CREATE ROLE karidns_rls_trusted NOLOGIN' WHERE NOT EXISTS (SELECT 1 FROM
 \gexec
 -- stops the script here for a role that RLS would not bind
 SELECT karidns_auth.assert_service_role(:'schema', :'role') AS role_checked \gset
+-- and for a schema bump_serial would refuse (karidns_auth.check_data_schema: who owns the schema and the database)
+SELECT karidns_auth.check_data_schema(:'schema') AS schema_checked \gset
+-- PostgreSQL 16+: a membership of the owner in the role that inherits it or allows SET ROLE, which createrole_self_grant gave the owner when it created the
+-- role, is taken back: the owner would be the API otherwise (karidns_auth.drop_owner_membership)
+SELECT karidns_auth.drop_owner_membership(:'role') AS owner_memberships_dropped \gset
 
 -- the data schema: nothing the role had before stays
 GRANT USAGE ON SCHEMA :"schema" TO :"role";

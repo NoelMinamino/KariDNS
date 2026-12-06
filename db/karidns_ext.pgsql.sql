@@ -1148,8 +1148,6 @@ DECLARE
   gk   text;
   cur  text;
   aid  bigint;
-  st   bigint;
-  rw   bigint;
 BEGIN
   IF NOT karidns_auth.audit_summary() THEN RETURN NULL; END IF;
   -- The transition table is read alone (count, distinct zones, one domain id), then the name of the one zone is looked up by id: a join of the
@@ -1172,19 +1170,24 @@ BEGIN
   IF zone IS NULL AND nz = 1 AND did IS NOT NULL THEN      -- the zone is being deleted: karidns_audit_zone remembered its name
     zone := current_setting('karidns.zc_' || substr(md5(sch), 1, 8) || '_' || did, true);
   END IF;
-  -- The summary row of a transaction, table, operation and zone is inserted by its first statement.  The next statements only count, in a
-  -- transaction-local setting "statements,rows,id of the row" (updating the one row again and again is quadratic: its dead versions pile up in the unique
-  -- index until the commit); audit_summary_fin() writes the totals into the row when the transaction commits.  Any session can set a custom setting, so
-  -- the setting is believed only when the row it names is a summary row of this transaction, table, operation and zone (one primary key lookup; only the
-  -- owner writes audit_log): a setting made up before the first statement would otherwise skip the row, and the transaction would leave no audit row at all.
+  -- The summary row of a transaction, table, operation and zone is inserted by its first statement.  The next statements only count: a row (row id,
+  -- rows) in karidns_auth.audit_counts each (updating the one summary row again and again is quadratic: its dead versions pile up in the unique index
+  -- until the commit), and audit_counts_fin() adds them to the summary row when the transaction commits.  The counts are kept where only the owner
+  -- writes: a count in a setting of the session (before 0.7.0) could be set back by the session itself before its COMMIT, and the row then understated
+  -- the rows and statements.  The transaction-local setting below only remembers which row is the summary row; any session can set a custom setting, so
+  -- it is believed only when the row it names is a summary row of this transaction, table, operation and zone (one primary key lookup; only the owner
+  -- writes audit_log): a setting made up before the first statement would otherwise skip the row, or count the statements into another row.
   gk := 'karidns.as_' || md5(sch || '|' || tbl || '|' || left(TG_OP, 1) || '|' || coalesce(NULLIF(zone, ''), ''));
   cur := current_setting(gk, true);
-  IF cur ~ '^[0-9]{1,18},[0-9]{1,18},[0-9]{1,18}$'
+  IF cur ~ '^[0-9]{1,18}$'
      AND EXISTS (SELECT 1 FROM karidns_auth.audit_log a
-                  WHERE a.id = split_part(cur, ',', 3)::bigint AND a.xid = pg_current_xact_id() AND a.data_schema = sch AND a.table_name = tbl
+                  WHERE a.id = cur::bigint AND a.xid = pg_current_xact_id() AND a.data_schema = sch AND a.table_name = tbl
                     AND a.op = left(TG_OP, 1) AND coalesce(a.zone_name, '') = coalesce(NULLIF(zone, ''), '')
                     AND (coalesce(a.after, a.before) ->> 'summary') = 'true') THEN
-    PERFORM set_config(gk, (split_part(cur, ',', 1)::bigint + 1) || ',' || (split_part(cur, ',', 2)::bigint + n) || ',' || split_part(cur, ',', 3), true);
+    -- arm: the first count of the row since its counts were last added in (the deferred trigger of that row adds them all); also after
+    -- SET CONSTRAINTS ... IMMEDIATE, which runs the trigger at the end of each statement instead of at the COMMIT
+    INSERT INTO karidns_auth.audit_counts (aid, n, arm)
+      VALUES (cur::bigint, n, NOT EXISTS (SELECT 1 FROM karidns_auth.audit_counts c WHERE c.aid = cur::bigint));
     RETURN NULL;
   END IF;
   j := jsonb_build_object('summary', true, 'statements', 1, 'rows', n);
@@ -1198,36 +1201,38 @@ BEGIN
                                                                                       'rows', (a.before ->> 'rows')::bigint + n) END,
                   after  = CASE WHEN a.after IS NOT NULL THEN jsonb_build_object('summary', true, 'statements', (a.after ->> 'statements')::bigint + 1,
                                                                                     'rows', (a.after ->> 'rows')::bigint + n) END
-    RETURNING a.id, (coalesce(a.after, a.before) ->> 'statements')::bigint, (coalesce(a.after, a.before) ->> 'rows')::bigint INTO aid, st, rw;
-  -- (the row may have been there: a setting that named no row of ours, or a SET LOCAL of it to '' in between; the counts go on from the row's)
-  PERFORM set_config(gk, st || ',' || rw || ',' || aid, true);
+    RETURNING a.id INTO aid;
+  -- (the row may have been there: a setting that named no row of ours, or a SET LOCAL of it to '' in between; the statement was added to the row)
+  PERFORM set_config(gk, aid::text, true);
   RETURN NULL;
 END $$;
 
--- AFTER INSERT on audit_log, DEFERRED to the commit, for the summary rows: the totals of the statements audit_stmt() only counted
-CREATE OR REPLACE FUNCTION karidns_auth.audit_summary_fin() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+-- DEFERRED to the commit, for the armed rows of audit_counts (one per summary row and transaction, see audit_stmt()): every count of the summary row
+-- is added to it and deleted.  The table is UNLOGGED: its rows never outlive their transaction.  No role but the owner has a right on it.
+DROP TRIGGER IF EXISTS karidns_audit_summary_fin ON karidns_auth.audit_log;       -- (before 0.7.0: the counts were in a setting of the session)
+DROP FUNCTION IF EXISTS karidns_auth.audit_summary_fin();
+CREATE UNLOGGED TABLE IF NOT EXISTS karidns_auth.audit_counts (aid bigint NOT NULL, n bigint NOT NULL, arm boolean NOT NULL);
+CREATE INDEX IF NOT EXISTS audit_counts_aid_idx ON karidns_auth.audit_counts (aid);
+REVOKE ALL ON karidns_auth.audit_counts FROM PUBLIC;
+CREATE OR REPLACE FUNCTION karidns_auth.audit_counts_fin() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
 DECLARE
-  cur text := current_setting('karidns.as_' || md5(NEW.data_schema || '|' || NEW.table_name || '|' || NEW.op || '|' || coalesce(NEW.zone_name, '')), true);
-  s   bigint;
-  r   bigint;
+  s bigint;
+  r bigint;
 BEGIN
-  -- (audit_stmt's "statements,rows,id"; a setting for another row, or one the session made up, is not ours to apply)
-  IF cur IS NULL OR cur !~ '^[0-9]{1,18},[0-9]{1,18},[0-9]{1,18}$' OR split_part(cur, ',', 3)::bigint <> NEW.id THEN RETURN NULL; END IF;
-  s := split_part(cur, ',', 1)::bigint;
-  r := split_part(cur, ',', 2)::bigint;
-  IF s > 1 THEN
+  WITH d AS (DELETE FROM karidns_auth.audit_counts c WHERE c.aid = NEW.aid RETURNING c.n) SELECT count(*), sum(d.n) INTO s, r FROM d;
+  IF s > 0 THEN
     UPDATE karidns_auth.audit_log a
-       SET before = CASE WHEN a.before IS NOT NULL THEN jsonb_build_object('summary', true, 'statements', greatest(s, (a.before ->> 'statements')::bigint),
-                                                                               'rows', greatest(r, (a.before ->> 'rows')::bigint)) END,
-           after  = CASE WHEN a.after IS NOT NULL THEN jsonb_build_object('summary', true, 'statements', greatest(s, (a.after ->> 'statements')::bigint),
-                                                                              'rows', greatest(r, (a.after ->> 'rows')::bigint)) END
-     WHERE a.id = NEW.id;
+       SET before = CASE WHEN a.before IS NOT NULL THEN jsonb_build_object('summary', true, 'statements', (a.before ->> 'statements')::bigint + s,
+                                                                               'rows', (a.before ->> 'rows')::bigint + r) END,
+           after  = CASE WHEN a.after IS NOT NULL THEN jsonb_build_object('summary', true, 'statements', (a.after ->> 'statements')::bigint + s,
+                                                                              'rows', (a.after ->> 'rows')::bigint + r) END
+     WHERE a.id = NEW.aid;
   END IF;
   RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS karidns_audit_summary_fin ON karidns_auth.audit_log;
-CREATE CONSTRAINT TRIGGER karidns_audit_summary_fin AFTER INSERT ON karidns_auth.audit_log DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-  WHEN ((NEW.after ->> 'summary') = 'true' OR (NEW.before ->> 'summary') = 'true') EXECUTE FUNCTION karidns_auth.audit_summary_fin();
+DROP TRIGGER IF EXISTS karidns_audit_counts_fin ON karidns_auth.audit_counts;
+CREATE CONSTRAINT TRIGGER karidns_audit_counts_fin AFTER INSERT ON karidns_auth.audit_counts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  WHEN (NEW.arm) EXECUTE FUNCTION karidns_auth.audit_counts_fin();
 
 -- BEFORE DELETE on domains: remember the name for the rows of the zone that the cascade deletes next (the domains row is gone by then).
 -- The name is kept in a transaction-local setting karidns.zc_<hash of the schema>_<domain id> (one per deleted zone; it goes away with the
@@ -1462,6 +1467,43 @@ CREATE OR REPLACE FUNCTION karidns_auth.audit_visible(ds text, zone text, tbl te
              AND karidns_auth.zone_grant(CASE WHEN ds = 'karidns_auth' AND tbl = 'grants' THEN coalesce(a, b) ->> 'data_schema' ELSE ds END, zone) = 'domain_master')
 $$;
 
+-- Is sch a schema that a SECURITY DEFINER function of the owner (bump_serial) may name in its statements?  domains, records and karidns_schema_version
+-- must be ordinary (or partitioned), permanent tables of the owner of the KariDNS functions (the owner of bump_serial, whose rights it runs with;
+-- not the role that runs a role script, which may be a superuser), in a schema that is not a system or temporary one.  A name alone (to_regclass) would accept the caller's
+-- temporary schema, where a view named domains can call a function of the caller, which then runs with the owner's rights (PostgreSQL manual,
+-- CREATE FUNCTION, "Writing SECURITY DEFINER Functions Safely").  The schema's owner too: it could otherwise drop or rename domains and put a view in
+-- its place between this check and the statements that follow.  Accepted: the owner itself, a superuser, or pg_database_owner (PostgreSQL 15 and later:
+-- the public schema of a new database) when the database is owned by the owner or by a superuser.  pg_database_owner has exactly one member, the owner
+-- of the database, and no role can be made a member of it, so a public schema of a database a superuser owns is in a superuser's hands; that is the
+-- common install (CREATE DATABASE by the superuser, GRANT CREATE ON DATABASE and ON SCHEMA public to the owner of the tables).  A database owned by
+-- any other role is refused: that role could replace the tables.  The role scripts of the API and the check role call it too, so such an install is
+-- refused when it is made, not at the first bump of a serial.  Raises (invalid_schema_name) or returns.
+CREATE OR REPLACE FUNCTION karidns_auth.check_data_schema(sch text) RETURNS void LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  -- the owner of the KariDNS functions (bump_serial runs as it): current_user inside bump_serial, and the role to compare with also when a superuser runs a
+  -- role script, which used to compare the tables with the superuser and refused the owner's own schema
+  own   oid := coalesce((SELECT p.proowner FROM pg_proc p WHERE p.oid = to_regprocedure('karidns_auth.bump_serial(text, integer)')),
+                        (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user));
+  oname text := pg_get_userbyid(own);
+  msg constant text := 'karidns_auth: %s is not a KariDNS data schema (its domains, records and karidns_schema_version must be permanent tables of the owner of the KariDNS functions, %s, in a schema of that owner, of a superuser, or the public schema of a database that owner or a superuser owns)';
+BEGIN
+  IF sch IS NULL OR sch ~ '^pg_' OR sch = 'information_schema'
+     OR (SELECT count(*) FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+          WHERE ns.nspname = sch AND c.relname IN ('domains', 'records', 'karidns_schema_version') AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p'
+            AND c.relowner = own) <> 3 THEN
+    RAISE EXCEPTION USING MESSAGE = format(msg, coalesce(sch, 'NULL'), oname), ERRCODE = 'invalid_schema_name';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_namespace ns JOIN pg_roles o ON o.oid = ns.nspowner
+                  WHERE ns.nspname = sch
+                    AND (o.oid = own OR o.rolsuper
+                         OR (o.rolname = 'pg_database_owner'
+                             AND EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+                                          WHERE d.datname = current_database() AND (r.oid = own OR r.rolsuper))))) THEN
+    RAISE EXCEPTION USING MESSAGE = format(msg, sch, oname), ERRCODE = 'invalid_schema_name',
+      HINT = format('ALTER SCHEMA %I OWNER TO %I (or make %I or a superuser the owner of the database); docs/karidns-dbloader.md, "Roles and row level security"', sch, oname, oname);
+  END IF;
+END $$;
+
 -- bump_serial(schema, domain id): add 1 to the serial of the SOA of the zone (RFC 1982: 4294967295 + 1 = 0).  Any effective grant on the zone may do it
 -- (the SOA is otherwise not writable by the API); the update is audited as an UPDATE of records by the principal.  Returns the new serial.
 CREATE OR REPLACE FUNCTION karidns_auth.bump_serial(sch text, did integer) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
@@ -1476,24 +1518,8 @@ BEGIN
   IF karidns_auth.current_principal() IS NULL THEN
     RAISE EXCEPTION 'karidns_auth.bump_serial: no valid karidns.principal' USING ERRCODE = 'insufficient_privilege';
   END IF;
-  -- The schema names what the statements below read and write as the owner of this function (SECURITY DEFINER), so it is checked in the catalog first:
-  -- domains, records and karidns_schema_version must be ordinary (or partitioned), permanent tables of that owner, in a schema that is not a system or
-  -- temporary one.  A name alone (to_regclass) would accept the caller's temporary schema, where a view named domains can call a function of the
-  -- caller, which then runs with the owner's rights (PostgreSQL manual, CREATE FUNCTION, "Writing SECURITY DEFINER Functions Safely").
-  IF sch IS NULL OR sch ~ '^pg_' OR sch = 'information_schema'
-     OR (SELECT count(*) FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
-          WHERE ns.nspname = sch AND c.relname IN ('domains', 'records', 'karidns_schema_version') AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p'
-            AND c.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)) <> 3
-     -- the schema too: its owner could otherwise rename domains away and put a view in its place between this check and the statements below.
-     -- The owner of this function, a superuser, or pg_database_owner (PostgreSQL 15+, the public schema) when this function's owner owns the database.
-     OR NOT EXISTS (SELECT 1 FROM pg_namespace ns JOIN pg_roles o ON o.oid = ns.nspowner
-                     WHERE ns.nspname = sch
-                       AND (o.rolname = current_user OR o.rolsuper
-                            OR (o.rolname = 'pg_database_owner'
-                                AND (SELECT d.datdba FROM pg_database d WHERE d.datname = current_database()) = (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)))) THEN
-    RAISE EXCEPTION 'karidns_auth.bump_serial: % is not a KariDNS data schema (its domains, records and karidns_schema_version must be permanent tables of the owner of the KariDNS functions, %, in a schema of that owner, of a superuser, or the database owner''s public schema)', sch, current_user
-      USING ERRCODE = 'invalid_schema_name';
-  END IF;
+  -- The schema names what the statements below read and write as the owner of this function (SECURITY DEFINER), so it is checked in the catalog first
+  PERFORM karidns_auth.check_data_schema(sch);
   -- and a grant there before any statement on it: the zone's own grant is checked once its name is known
   IF NOT karidns_auth.is_global() AND NOT EXISTS (SELECT 1
                                                     FROM karidns_auth.principal_closure c
@@ -1695,6 +1721,41 @@ BEGIN
   SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) INTO cols
     FROM pg_attribute WHERE attrelid = 'records'::regclass AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('ordername', 'auth');
   EXECUTE 'CREATE TRIGGER karidns_signer_soa_upd BEFORE UPDATE OF ' || cols || ' ON records FOR EACH ROW EXECUTE FUNCTION karidns_auth.signer_soa_fn()';
+END $$;
+
+-- ---- PostgreSQL 16 and later: createrole_self_grant (a setting any role may set, also with ALTER ROLE ... SET) makes CREATE ROLE grant the new role to its
+-- creator once more, with the options it names ('set, inherit': a full membership, granted by the creator itself), beside the ADMIN-only one.  The owner
+-- would then be the API, the signer or the check role as far as is_api_caller(), is_signer_caller(), the audit's summary mode and the never-commit
+-- triggers are concerned (session_member_of() counts INHERIT or SET), and its own writes were refused again.  The role scripts call this for the roles that
+-- matter (their role; the check role script also for karidns_never_commit) right after they create them: a membership of the owner (current_user) that
+-- inherits the role or allows SET ROLE to it and that the owner granted itself is revoked (the ADMIN-only membership, granted by the bootstrap superuser,
+-- stays: the owner can still grant the role); one granted by another role, or a membership through another role (owner -> x -> rol), stops the script, as it is not the owner's to take back.  Returns the number of
+-- memberships revoked (0 before 16, where the creator gets no membership).
+CREATE OR REPLACE FUNCTION karidns_auth.drop_owner_membership(rol text) RETURNS integer LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  me  oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+  ro  oid := (SELECT oid FROM pg_roles WHERE rolname = rol);
+  g   record;
+  cnt integer := 0;
+BEGIN
+  IF current_setting('server_version_num')::integer < 160000 OR ro IS NULL OR (SELECT rolsuper FROM pg_roles WHERE oid = me) THEN RETURN 0; END IF;   -- (a superuser is never counted)
+  FOR g IN SELECT a.grantor, pg_get_userbyid(a.grantor) AS gname FROM pg_auth_members a
+            WHERE a.roleid = ro AND a.member = me AND (a.inherit_option OR a.set_option) LOOP
+    IF g.grantor <> me THEN
+      RAISE EXCEPTION 'karidns_auth.drop_owner_membership: the owner % is a member of % that inherits it or may SET ROLE to it, granted by %: the owner''s own writes would be held to the rules of that role', current_user, rol, g.gname
+        USING ERRCODE = 'insufficient_privilege', HINT = format('REVOKE %I FROM %I GRANTED BY %I (as %I or a superuser), then run the script again', rol, current_user, g.gname, g.gname);
+    END IF;
+    EXECUTE format('REVOKE %I FROM %I', rol, current_user);       -- (GRANTED BY the current user: the one the loop found)
+    cnt := cnt + 1;
+  END LOOP;
+  -- and through other roles: the owner a member of a role that is a member of rol (session_member_of() and is_signer_caller() follow every chain)
+  IF pg_has_role(me, ro, 'USAGE') OR pg_has_role(me, ro, 'SET') THEN
+    RAISE EXCEPTION 'karidns_auth.drop_owner_membership: the owner % inherits % or may SET ROLE to it through %: the owner''s own writes would be held to the rules of that role', current_user, rol,
+      coalesce((SELECT string_agg(DISTINCT m.rolname, ', ') FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.roleid
+                 WHERE a.member = me AND a.roleid <> ro AND (a.inherit_option OR a.set_option) AND (pg_has_role(a.roleid, ro, 'USAGE') OR pg_has_role(a.roleid, ro, 'SET'))), 'another role')
+      USING ERRCODE = 'insufficient_privilege', HINT = format('REVOKE that role from %I (or %I from it), then run the script again', current_user, rol);
+  END IF;
+  RETURN cnt;
 END $$;
 
 -- ---- the role scripts of the API and the signer call this first: the role must be one that RLS binds.  It is refused when it is a superuser or has
@@ -2171,18 +2232,18 @@ END $$;
 -- rr_types_ok stay with PUBLIC: CHECK constraints call them as the role that inserts the row.
 REVOKE EXECUTE ON FUNCTION karidns_auth.credentials_user_only_fn(), karidns_auth.principals_kind_fn(), karidns_auth.principals_self_fn(),
   karidns_auth.principals_delete_fn(), karidns_auth.memberships_check_fn(), karidns_auth.memberships_closure_fn(), karidns_auth.domains_grants_fn(),
-  karidns_auth.audit_row(), karidns_auth.audit_stmt(), karidns_auth.audit_summary_fin(), karidns_auth.audit_zone_fn(), karidns_auth.audit_summary(),
+  karidns_auth.audit_row(), karidns_auth.audit_stmt(), karidns_auth.audit_counts_fin(), karidns_auth.audit_zone_fn(), karidns_auth.audit_summary(),
   karidns_auth.enable_audit(text), karidns_auth.disable_audit(text), karidns_auth.templates_revision_fn(), karidns_auth.template_records_revision_fn(),
   karidns_auth.never_commit_fn() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION karidns_auth.current_principal(), karidns_auth.my_groups(), karidns_auth.zone_grant(text, text), karidns_auth.is_global(),
   karidns_auth.rr_ok(text, text, text, text, integer), karidns_auth.rr_visible(text, text, text, text), karidns_auth.audit_visible(text, text, text, jsonb, jsonb),
-  karidns_auth.bump_serial(text, integer), karidns_auth.is_api_caller(), karidns_auth.is_signer_caller(), karidns_auth.policy_subset(bigint, bigint),
+  karidns_auth.bump_serial(text, integer), karidns_auth.check_data_schema(text), karidns_auth.is_api_caller(), karidns_auth.is_signer_caller(), karidns_auth.policy_subset(bigint, bigint),
   karidns_auth.may_grant(text, text, text, bigint), karidns_auth.grants_escalation_fn(), karidns_auth.signer_soa_fn(), karidns_auth.assert_service_role(text, text),
   karidns_auth.set_policy(regclass, text, text, text, text, text, boolean), karidns_auth.create_policies(text),
   karidns_auth.create_signer_policies(text, text), karidns_auth.enable_rls(text), karidns_auth.disable_rls(text), karidns_auth.session_lookup(bytea),
   karidns_auth.api_token_lookup(bigint, bytea), karidns_auth.group_tokens(), karidns_auth.sweep_expired(), karidns_auth.prune_audit(integer), karidns_auth.oidc_state_put(bytea, bytea, text, text, text, text, integer),
   karidns_auth.oidc_state_take(bytea), karidns_auth.oidc_lookup(text, text), karidns_auth.enable_never_commit(text), karidns_auth.disable_never_commit(text),
-  karidns_auth.assert_check_role(text, text), karidns_auth.session_member_of(name[]) FROM PUBLIC;
+  karidns_auth.assert_check_role(text, text), karidns_auth.session_member_of(name[]), karidns_auth.drop_owner_membership(text) FROM PUBLIC;
 
 -- The never-commit triggers of the check role (enable_never_commit) are made again with the condition of this file, in every schema that has them:
 -- applying this file again is enough (0.7: an ADMIN-only membership no longer counts on PostgreSQL 16 and later; db/karidns_check_role.pgsql.sql).

@@ -219,17 +219,36 @@ typedef int (*db_change_entry_cb)(void *ud, const db_change_entry_t *e);
 /* The position of a change-log drain (a run of changes_page calls until `more` is false).  Initialise it with db_change_pos_init(cursor)
  * where cursor is the value of current_cursor() taken before a manifest pass, or the cursor the previous drain ended at, and pass the
  * same struct to every call.  After a call with *more == true it is the continuation; after a call with *more == false, pos->cursor is
- * the cursor to continue from (store it as the applied cursor; it is the only member to persist; seq and settle are 0 then).
- * Members are for the driver; the loader never interprets them. */
+ * the cursor to continue from (store it as the applied cursor; seq and settle are 0 then).  The next drain may start from the same struct
+ * (seq == 0 and the cursor it ended at): PostgreSQL then skips the rows the drains before it already delivered (hw, snap); a struct made
+ * again with db_change_pos_init() reads every row from the cursor on, which is never wrong, only more.  Members are for the driver; the
+ * loader never interprets them. */
+#define DB_CHANGE_SNAP_MAX 1024             /* the text of a pg_snapshot (xmin:xmax:xip,...) kept in db_change_pos_t; a longer one is not kept */
+#define DB_CHANGE_IDENT_MAX 96              /* the identity of the server a kept position was read from (PostgreSQL: system identifier, start time, last checkpoint) */
 typedef struct {
     uint64_t cursor;                        /* SQLite3: the highest seq consumed.  PostgreSQL: the xmin floor: transactions below it are consumed */
     uint64_t seq;                           /* PostgreSQL: seq consumed inside this drain (0 = at the start); SQLite3: unused */
     uint64_t settle;                        /* PostgreSQL: the cursor the drain ends at (the snapshot xmin of its first page); SQLite3: unused */
+    /* PostgreSQL (external audit F-50): what the drains before delivered.  Every row with xid >= cursor and seq <= hw whose transaction had
+     * committed when `snap` was taken (the snapshot of the first page of the drain before) was delivered; only the rows above hw and those of
+     * the transactions that snapshot did not see are read again.  hw == 0 (snap "") = nothing is known.  SQLite3: unused. */
+    uint64_t hw;
+    char snap[DB_CHANGE_SNAP_MAX];
+    char snap_next[DB_CHANGE_SNAP_MAX];     /* PostgreSQL: the snapshot of this drain's first page ("": too long to keep) */
+    char ident[DB_CHANGE_IDENT_MAX];        /* PostgreSQL: the server hw and snap were read from (dns_db_pgsql.c SERVER_IDENT_SQL); another one (a restart, crash
+                                             * recovery, a failover that lost a WAL tail: xids and seq values given out again) drops them: one full read */
+    char ident_next[DB_CHANGE_IDENT_MAX];   /* PostgreSQL: the server of this drain's first page */
+    bool used;                              /* PostgreSQL: this drain left out what the drain before delivered (its ident was the server's) */
+    char epoch[24];                         /* PostgreSQL, out: the life of the server (server_epoch()) read in the statement of this drain's first page */
 } db_change_pos_t;
 static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->cursor = cursor;
     p->seq = 0;
     p->settle = 0;
+    p->hw = 0;
+    p->snap[0] = p->snap_next[0] = p->ident[0] = p->ident_next[0] = '\0';
+    p->used = false;
+    p->epoch[0] = '\0';
 }
 
 /* Assembles a manifest row from the rows of the join (one per domain and view).  Shared by both drivers; the row's strings are copies. */
@@ -286,11 +305,15 @@ typedef struct db_driver {
     int (*scan_metadata)(db_conn_t *c, const int64_t *domain_id, db_meta_cb cb, void *ud);
     /* DISTINCT cryptokeys.domain_id (existence only: the loader never reads key material) */
     int (*zones_with_keys)(db_conn_t *c, db_key_cb cb, void *ud);
-    /* rows of karidns_changes after `after`, ORDER BY seq.  *last_seq = highest seq seen (or after); *gap = rows
+    /* rows of karidns_changes after the position pos->cursor (`after`), ORDER BY seq.  *last_seq = highest seq seen (or after); *gap = rows
      * after `after` were pruned (the first row is not after + 1).  DB_ERR_UNAVAILABLE when the table does not exist.
      * PostgreSQL: `after` and *last_seq are the cursor of changes_unsettled (below); the rows listed are those of
-     * transactions at or after the cursor, in seq order. */
-    int (*changes_since)(db_conn_t *c, uint64_t after, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap);
+     * transactions at or after the cursor, in seq order, less those the read before delivered (pos->hw, pos->snap: the rule of
+     * changes_page, external audit F-50); on success pos becomes the position of this read (cursor = *last_seq, hw, snap; a snapshot
+     * taken in recovery is not kept).  The caller keeps it for the next read only when it consumed this one (the load it was made
+     * for completed); otherwise it makes the position again with db_change_pos_init(), which reads every row.  SQLite3: only
+     * pos->cursor is used (set to *last_seq on success). */
+    int (*changes_since)(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap);
     int (*wait_fd)(db_conn_t *c);                                /* fd to poll for change notifications; -1 = poll by timer */
     int (*drain_notifications)(db_conn_t *c, bool *changed);
     /* B11, PostgreSQL only (SQLite3: no-op): upserts the row of st->server_id in karidns_server_status in a READ WRITE transaction of its
@@ -459,6 +482,11 @@ typedef struct db_driver {
      * committed after that snapshot is read again by the next drain (duplicates, never losses).  SQLite3: one writer, seq order is commit order.
      * DB_ERR_NEED_SCHEMA3 without karidns_changes.  Needs check_schema() first.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_NEED_SCHEMA3. */
     int (*changes_page)(db_conn_t *c, db_change_pos_t *pos, unsigned limit, db_change_entry_cb cb, void *ud, bool *more, bool *gap);
+    /* The life of the server (review of #424): a short text that changes when the server may have given out again the xids and seq values of lost
+     * commits (a restart, crash recovery, a failover; dns_db_pgsql.c SERVER_EPOCH_SQL).  A cursor taken under another one is not trusted: the caller
+     * makes a full pass (the store protocol: it is part of the identity of the database; `store none`: vstate_t.pepoch).  out: at least 17 bytes.
+     * NULL (SQLite3: one writer, nothing is lost that was read). */
+    int (*server_epoch)(db_conn_t *c, char *out, size_t n);
 
     /* ----------------------------------------------------------------------------------------------------------------------------
      * 0.6.0 ZoneImporter (M2): write access.  The loader never uses any of this: its connections come from open(), which is read only

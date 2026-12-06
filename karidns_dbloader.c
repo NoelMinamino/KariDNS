@@ -466,6 +466,8 @@ typedef struct {
     uint8_t ident_len;
     bool st_init, plain_warned;
     int64_t hold_until;
+    db_change_pos_t chpos;               /* the position of the last drain of the change log (st_drain()): its cursor and, PostgreSQL, what it delivered (external audit F-50) */
+    char pepoch[24];                     /* `store none`: the life of the server (server_epoch()) seq was taken under ("" = none: a full compare) */
 } vstate_t;
 
 struct idset;
@@ -536,6 +538,9 @@ typedef struct {
     int64_t fetch_source_id;          /* 0.7 WP7a: the domains.id the Backend asked for (FETCH_REQ tag 8), 0 = any */
     struct fbatch *fb;                /* 0.7: several queued requests read together (fetch_batch()); NULL = one request, as fetch_one() */
     bool store_proto, store_full;     /* 0.7 WP7a: the store protocol is on for this load; a full pass was asked for (reload -force) */
+    db_change_pos_t plan_pos;         /* the legacy protocol: the position of the change-log read of plan_diff() (F-50), kept in vstate_t.chpos when the load completes */
+    char plan_epoch[24];              /* ... and the life of the server it was read under, kept in vstate_t.pepoch */
+    bool plan_pos_ok;                 /* ... it was read (no error, no gap) */
     struct {                          /* the pass / drain being sent (st_* functions) */
         bool msg_open, fail, sent_changes;
         int dberr;
@@ -545,6 +550,7 @@ typedef struct {
         uint64_t entries, skipped, unmapped, orphans;
         uint8_t ident[KDB_IDENT_MAX];
         uint8_t ident_len;
+        char epoch[24];               /* the life of the server the identity above was made with (server_epoch()) */
         char skip_names[3][192];
         unsigned nskip_names;
         const struct idset *w;        /* 0.7 signer-wait (d): the first load after a start, or a pass of an auto batch: the zones the signer's state says wait (signer_wait_set()): their entries carry KDB_EF_HOLD */
@@ -1247,6 +1253,16 @@ static void cov_del(vstate_t *vs, int64_t id) {
 }
 
 /* the positions mean nothing any more (the change log was reset or pruned, or could not be read) */
+/* Sets the change-log cursor of a view in every place but the end of a drain (st_drain() leaves its position in vs->chpos for that cursor, and a completed
+ * legacy load keeps the position of its read, run_view_once()): the position of the drain before (what it delivered, external audit F-50) belongs to the
+ * cursor it ended at and is dropped with it, so the next read lists every row from the new cursor. */
+static void vs_cursor(vstate_t *vs, uint64_t seq, bool valid) {
+    vs->seq = seq;
+    vs->seq_valid = valid;
+    db_change_pos_init(&vs->chpos, seq);
+    vs->pepoch[0] = '\0';                  /* (`store none`: the life of the server it was taken under is not known: the next load compares every zone) */
+}
+
 static void cov_clear(vstate_t *vs) {
     free(vs->cov);
     vs->cov = NULL;
@@ -3166,15 +3182,23 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
     bool compare_all = x->reconcile || x->force || only_zone != NULL;
     bool lost = false;                       /* the positions of vstate_t.cov mean nothing: the change log was reset, pruned or could not be read */
     *have_seq = false;
+    x->plan_pos_ok = false;
+    x->plan_epoch[0] = '\0';
     if (!only_zone) {
         if (si->has_changes) {
             uint64_t mx = 0;
             int cr = x->drv->changes_max ? x->drv->changes_max(x->conn, &mx) : DB_ERR_UNAVAILABLE;
+            if (cr == 0 && x->drv->server_epoch) cr = x->drv->server_epoch(x->conn, x->plan_epoch, sizeof(x->plan_epoch));
             if (cr == 0) {
                 *have_seq = true;
                 *new_seq = mx;
                 if (!vs->seq_valid) {
                     compare_all = true;
+                } else if (strcmp(x->plan_epoch, vs->pepoch) != 0) {      /* (review of #424: server_epoch(), st_ident()) */
+                    lg(LOG_NOTICE, "view '%s': the database server was restarted, recovered from a crash or is another one since the change log was read; "
+                                   "comparing every zone", io->vnames[x->vslot]);
+                    compare_all = true;
+                    lost = true;
                 } else if (mx < vs->seq) {
                     lg(LOG_NOTICE, "view '%s': the change log was reset (seq %llu < %llu); comparing every zone",
                        io->vnames[x->vslot], (unsigned long long)mx, (unsigned long long)vs->seq);
@@ -3183,7 +3207,11 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
                 } else if (mx > vs->seq || x->drv->changes_unsettled) {      /* PostgreSQL: rows beyond the cursor may be visible */
                     uint64_t last = 0;
                     bool gap = false;
-                    cr = x->drv->changes_since(x->conn, vs->seq, chg_cb, x, &last, &gap);
+                    /* the position the read before left, when the last load ended at this cursor (else every row from it: vs_cursor()) */
+                    if (vs->chpos.cursor == vs->seq && vs->chpos.seq == 0) x->plan_pos = vs->chpos;
+                    else db_change_pos_init(&x->plan_pos, vs->seq);
+                    cr = x->drv->changes_since(x->conn, &x->plan_pos, chg_cb, x, &last, &gap);
+                    x->plan_pos_ok = cr == 0 && !gap;
                     if (x->oom) return -1;
                     if (cr != 0) {
                         lg(LOG_WARNING, "view '%s': cannot read the change log (%s); comparing every zone",
@@ -3639,16 +3667,17 @@ static bool st_ident_eq(const uint8_t *a, uint8_t al, const uint8_t *b, uint8_t 
     return al == bl && (al == 0 || memcmp(a, b, al) == 0);
 }
 
-/* the identity of the database a cursor belongs to: SQLite3 the device and inode of the file, PostgreSQL the schema.  (A restored PostgreSQL database
- * is seen by its change log: a cursor above the log's end is a gap.)  Opaque to the Backend. */
-static void st_ident(const db_source_t *src, uint8_t out[KDB_IDENT_MAX], uint8_t *len) {
+/* the identity of the database a cursor belongs to: SQLite3 the device and inode of the file, PostgreSQL the schema and the life of the server
+ * (server_epoch(): a restart, crash recovery or a failover may give the xids of lost commits out again, below the cursor, where no gap check sees them;
+ * review of #424: such a cursor is not followed, the view is listed again).  Opaque to the Backend. */
+static void st_ident(const db_source_t *src, const char *epoch, uint8_t out[KDB_IDENT_MAX], uint8_t *len) {
     char t[KDB_IDENT_MAX + 1];
     t[0] = '\0';
     if (src->database_file) {
         struct stat sb;
         if (stat(src->database_file, &sb) == 0) snprintf(t, sizeof(t), "sqlite3:%llx:%llx", (unsigned long long)sb.st_dev, (unsigned long long)sb.st_ino);
     } else {
-        snprintf(t, sizeof(t), "postgresql:%.40s", src->schema ? src->schema : "");
+        snprintf(t, sizeof(t), "postgresql:%.30s:%.16s", src->schema ? src->schema : "", epoch ? epoch : "");
     }
     size_t n = strlen(t);
     memcpy(out, t, n);
@@ -4247,11 +4276,12 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
     const bool hold = sigw_auto(x);
-    db_change_pos_t pos;
-    db_change_pos_init(&pos, *cursor);
+    db_change_pos_t *pos = &vs->chpos;                       /* (the drain before this one left what it delivered there, when it ended at this cursor: PostgreSQL skips those rows) */
+    if (pos->cursor != *cursor || pos->seq != 0) db_change_pos_init(pos, *cursor);
     const uint64_t start = *cursor;
     x->st.ch_cursor = start;                                 /* (a message st_ch_add() ends early carries the start, as a page that is not the last) */
     st_items_t it = { malloc(ST_PAGE * sizeof(st_item_t)), 0, ST_PAGE };
+    unsigned pages = 0;
     bool *held = calloc(ST_PAGE, sizeof(bool));
     bool *seen = calloc(ST_PAGE, sizeof(bool));
     int64_t *ids = malloc(ST_PAGE * sizeof(int64_t));
@@ -4302,11 +4332,20 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     for (;;) {
         bool more = false, gap = false;
         it.n = 0;
-        int rc = x->drv->changes_page(x->conn, &pos, ST_PAGE, st_item_cb, &it, &more, &gap);
+        int rc = x->drv->changes_page(x->conn, pos, ST_PAGE, st_item_cb, &it, &more, &gap);
         if (rc != 0) {
             status = db_err(x, rc, "reading the change log");
             goto out;
         }
+        /* The life of the server is read in the statement of the first page too: the one the identity was made with came from a statement of its own,
+         * and a pooler that moved the session to another server between the two (a failover it hides) must not make this drain follow the cursor of the
+         * other server.  Another life: a gap, so a pass (whose drain checks again: a mismatch there is retried).  `store none` needs no such check: its
+         * cursor, its read of the change log and the life of the server are read in one transaction (plan_diff(), inside the load's snapshot). */
+        if (!gap && pages == 0 && x->drv->server_epoch && strcmp(pos->epoch, x->st.epoch) != 0) {
+            lg(LOG_NOTICE, "view '%s': the life of the database server changed while the change log was read; listing every zone", io->vnames[x->vslot]);
+            gap = true;
+        }
+        pages++;
         if (gap) {
             *gap_out = true;
             kdb_enc_reset(&x->enc);
@@ -4405,7 +4444,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         }
         const bool last = !more;
         if (x->st.msg_open || (last && x->st.sent_changes)) {
-            if (st_ch_flush(x, last ? pos.cursor : start, last) != 0) {
+            if (st_ch_flush(x, last ? pos->cursor : start, last) != 0) {
                 x->io_error = true;
                 status = EXIT_ERROR;
                 goto out;
@@ -4417,9 +4456,10 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
             goto out;
         }
     }
-    *cursor = pos.cursor;
+    *cursor = pos->cursor;
 out:
     st_pend_clear(x);
+    if (status != EXIT_OK || *gap_out) db_change_pos_init(pos, *cursor);    /* (a drain that did not end: the next one reads every row from its cursor) */
     if (status != EXIT_OK) {
         kdb_enc_reset(&x->enc);
         x->st.msg_open = false;
@@ -4496,7 +4536,13 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         status = ST_PLAIN;
         goto out;
     }
-    st_ident(src, x->st.ident, &x->st.ident_len);
+    char epoch[24] = "";
+    if (x->drv->server_epoch && (rc = x->drv->server_epoch(x->conn, epoch, sizeof(epoch))) != 0) {
+        status = db_err(x, rc, "reading the life of the server");
+        goto out;
+    }
+    st_ident(src, epoch, x->st.ident, &x->st.ident_len);
+    memcpy(x->st.epoch, epoch, sizeof(x->st.epoch));
     x->st.w = NULL;
     x->st.w_read = false;
     x->st.sig = NULL;
@@ -4512,8 +4558,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     if (!vs->st_init) {                                    /* the first load of this process: the cursor the Backend kept (CONFIG) */
         vs->st_init = true;
         if (v->has_cursor && !vs->seq_valid) {
-            vs->seq = v->cursor;
-            vs->seq_valid = true;
+            vs_cursor(vs, v->cursor, true);
             memcpy(vs->ident, v->ident, v->ident_len);
             vs->ident_len = v->ident_len;
         }
@@ -4541,7 +4586,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     }
     if (full) {
         lg(vs->seq_valid || vs->need_full ? LOG_NOTICE : LOG_INFO, "view '%s': listing every zone (%s)", vn, why);
-        vs->seq_valid = false;                             /* a failed pass is made again, not followed from the old cursor */
+        vs_cursor(vs, vs->seq, false);                     /* a failed pass is made again, not followed from the old cursor; what a drain before delivered is not looked at */
         uint64_t c0 = 0;
         if (si.has_changes && (rc = x->drv->current_cursor(x->conn, &c0)) != 0) {
             status = db_err(x, rc, "reading the change log position");
@@ -4592,8 +4637,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
             bool gap = false;
             status = st_drain(x, &si, &cursor, &gap);
             if (status != EXIT_OK) {
-                vs->seq = c0;                              /* the pass is made; the drain is read again from where the pass began */
-                vs->seq_valid = true;
+                vs_cursor(vs, c0, true);                   /* the pass is made; the drain is read again from where the pass began */
                 goto out;
             }
             if (gap) {
@@ -5335,8 +5379,14 @@ have_zones:
     }
     if (x->io && have_seq && !only_zone) {                /* a complete load of this source: the log is read up to here */
         vstate_t *vs = &x->io->vst[x->vslot];
-        vs->seq = new_seq;
-        vs->seq_valid = true;
+        if (x->plan_pos_ok && x->plan_pos.cursor == new_seq) {        /* what the read of this load delivered, for the next one (F-50) */
+            vs->seq = new_seq;
+            vs->seq_valid = true;
+            vs->chpos = x->plan_pos;
+        } else {
+            vs_cursor(vs, new_seq, true);
+        }
+        memcpy(vs->pepoch, x->plan_epoch, sizeof(vs->pepoch));
     }
 out_snap:
     x->drv->end_snapshot(x->conn);
@@ -6330,9 +6380,15 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     bool seen_view = false;
     /* 0.7 (KDB_FEAT_BATCH_STATUS): where each view's change log stood before this batch; a batch the Backend's store could not record (BATCH_RESULT tag 7) sets them
      * back, so the next load reads those changes again instead of going past them */
-    struct vsave { uint64_t seq; bool seq_valid, need_full; } *vsave = io->nvn ? calloc(io->nvn, sizeof(*vsave)) : NULL;
+    struct vsave { uint64_t seq; bool seq_valid, need_full; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; } *vsave = io->nvn ? calloc(io->nvn, sizeof(*vsave)) : NULL;
     const size_t nsave = vsave ? io->nvn : 0;
-    for (size_t i = 0; vsave && i < nsave; i++) { vsave[i].seq = io->vst[i].seq; vsave[i].seq_valid = io->vst[i].seq_valid; vsave[i].need_full = io->vst[i].need_full; }
+    for (size_t i = 0; vsave && i < nsave; i++) {
+        vsave[i].seq = io->vst[i].seq;
+        vsave[i].seq_valid = io->vst[i].seq_valid;
+        vsave[i].need_full = io->vst[i].need_full;
+        memcpy(vsave[i].ident, io->vst[i].ident, sizeof(vsave[i].ident));      /* (the identity the cursor belongs to: a pass of the batch sets a new one) */
+        vsave[i].ident_len = io->vst[i].ident_len;
+    }
     io->batch_store_err = 0;
     lgd(1, "batch %llu (%s): reading %s%s%s%s%s", (unsigned long long)x->batch_id, batch_kind_name(kind), only_view >= 0 ? "one view" : "every view",
         only_zone ? ", zone " : "", only_zone ? only_zone : "", force ? ", forced" : "", req_id ? ", answers a request" : "");
@@ -6405,8 +6461,15 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
            x->n_unchanged, req_id ? " (answers a request)" : "", vtxt);
         if (io_wait_results(io) != 0) { free(vsave); return -1; }
         if (io->batch_store_err) {
-            for (size_t i = 0; vsave && i < nsave; i++) { io->vst[i].seq = vsave[i].seq; io->vst[i].seq_valid = vsave[i].seq_valid; io->vst[i].need_full = vsave[i].need_full; }
-            for (size_t i = nsave; i < io->nvn; i++) io->vst[i].seq_valid = false;   /* (a view first read by this batch: listed again) */
+            /* (vs_cursor(): what the reads of this batch delivered was not recorded, so the position each kept is dropped too: a long transaction keeps the
+             * cursor where it was, and the next read would skip the rows the failed one sent; external review of #424) */
+            for (size_t i = 0; vsave && i < nsave; i++) {
+                vs_cursor(&io->vst[i], vsave[i].seq, vsave[i].seq_valid);
+                io->vst[i].need_full = vsave[i].need_full;
+                memcpy(io->vst[i].ident, vsave[i].ident, sizeof(vsave[i].ident));
+                io->vst[i].ident_len = vsave[i].ident_len;
+            }
+            for (size_t i = nsave; i < io->nvn; i++) vs_cursor(&io->vst[i], io->vst[i].seq, false);   /* (a view first read by this batch: listed again) */
             lg(LOG_ERR, "the Backend's store could not record batch %llu (%s): the changes of the batch are read again by the next load", (unsigned long long)x->batch_id,
                strerror((int)io->batch_store_err));
             io->batch_store_err = 0;
@@ -7915,7 +7978,7 @@ static int run_stream(int fd) {
                 if (io->cfg.store_proto)                                          /* the new sources have their own cursors: the CONFIG's are looked at again */
                     for (size_t s = 0; s < io->nvn; s++) {
                         io->vst[s].st_init = false;
-                        io->vst[s].seq_valid = false;
+                        vs_cursor(&io->vst[s], io->vst[s].seq, false);
                         io->vst[s].ident_len = 0;
                     }
             }

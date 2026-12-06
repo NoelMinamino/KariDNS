@@ -11,6 +11,16 @@ const CHUNK = 5000;
 const RETRY_DUES = 16;                  // (recordFailure; scheduler.js backoff() is constant from the 7th failure on)
 const CHANGES_PAGE = 10000;             // rows of the change log read at a time
 const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text";
+// The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
+// identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
+// call pg_control_checkpoint(): then no position is kept.
+// SERVER_EPOCH, the life of the server (system identifier, start time, stats_reset of pg_stat_bgwriter, which crash recovery resets): when it changed since
+// the cursor was taken, the xids of lost commits may have been given out again below the cursor, so the look reports a gap and the daemon makes its
+// catch-up scan (dns_db_pgsql.c SERVER_EPOCH_SQL explains).
+const SERVER_EPOCH = `left(md5((CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END)
+  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '')), 16)`;
+const SERVER_IDENT = `CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN
+  md5(${SERVER_EPOCH} || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint())) END`;
 
 export class PgDb {
   // Client: pg's Client class; conn: its options; schema: undefined or a checked schema name
@@ -24,7 +34,9 @@ export class PgDb {
     this.tail = Promise.resolve();
     this.waiters = new Set();
     this.seen = new Map();              // seq -> xid of the log rows already handed out whose transaction may still be in the cursor window
-    this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page }
+    this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page, hw, snap, snapNext }
+    this.epoch = null;                  // the life of the server the cursor was taken under (changesStart, changesSince)
+    this.done = null;                   // what the drains before handed out: { cursor they ended at, hw: the highest seq, snap: the first snapshot of the last } (F-50)
     this.changesPage = CHANGES_PAGE;    // (the tests make it small)
   }
 
@@ -216,7 +228,8 @@ export class PgDb {
   // The cursor is the xmin of a snapshot, not a seq (dns_db_pgsql.c explains: seq is drawn when a statement ends, a row is visible when its transaction
   // commits).  Every transaction below the xmin has finished and its rows are visible, so they are final.
   async changesStart() {
-    const r = await this.query('SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS x');
+    const r = await this.query(`SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS x, ${SERVER_EPOCH} AS epoch`);
+    this.epoch = r.rows[0].epoch ?? null;                  // the life of the server the cursor is taken under
     return r.rows[0].x;
   }
 
@@ -226,13 +239,46 @@ export class PgDb {
   // first page was read, so its rows were in this drain; a transaction at or above it is read again by the next one, and `seen` drops what was handed out).
   // gap (the first page of a drain): the log was pruned beyond the cursor (it has rows, its first seq is not 1 and none is below the cursor), or the
   // cursor is above the server's xmin (not this cluster's counter); the caller then scans every zone.
+  // Of the rows the drains before handed out (this.done: up to seq hw, of the transactions the snapshot `snap` of the first page of the last drain saw
+  // committed) only those of the transactions that snapshot did not see are read again: seq above hw, or an xid it saw running (pg_snapshot_xip) or not
+  // yet begun (>= pg_snapshot_xmax).  Before (external audit F-50), while a long transaction held the xmin every wake-up read every row since it again.
+  // (The loader's drain, dns_db_pgsql.c pg_changes_page, does the same.)  A snapshot taken in recovery (a hot standby) is never kept: there the
+  // running xids of the primary are in the snapshot's subxip and pg_current_snapshot() shows an empty xip, so a transaction still open on the primary
+  // would look committed and its rows below hw were skipped for good; snap is NULL then and every look reads every row from the cursor, as before.
   async changesSince(cursor) {
     const first = this.page === null;
-    const after = first ? '0' : this.page.seq;
-    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin),
-        w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint ORDER BY seq LIMIT $3)
-      SELECT s.xmin, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`, [cursor, after, this.changesPage]);
+    const d = first && this.done !== null && this.done.cursor === cursor ? this.done : null;
+    const st = first ? { seq: '0', settle: null, hw: d ? d.hw : '0', snap: d ? d.snap : null, ident: d ? d.ident : null, snapNext: null, identNext: null, used: false } : this.page;
+    const after = st.seq;
+    // (s: the snapshot and the identity of the server in the statement of the page; what the drain before handed out is left out only when $6, the
+    // identity it was read on, is this server's: ok)
+    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin,
+          CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS snap, ${SERVER_IDENT} AS ident, ${SERVER_EPOCH} AS epoch),
+        k AS (SELECT coalesce($6::text = s.ident, false) AS ok FROM s),
+        w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint
+          AND (NOT (SELECT ok FROM k) OR seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot))
+          ORDER BY seq LIMIT $3)
+      SELECT s.xmin, s.snap, s.ident, s.epoch, (SELECT ok FROM k) AS ok, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,
+    [cursor, after, this.changesPage, st.hw, st.snap, st.ident]);
     const xmin = r.rows[0].xmin;
+    const ok = r.rows[0].ok === true;
+    const id = r.rows[0].ident ?? null;
+    if (first) {
+      st.snapNext = r.rows[0].snap ?? null;
+      st.identNext = id;
+      st.used = ok;
+    } else if (ok !== st.used || id !== st.identNext) {
+      st.snapNext = null;                                        // another server within the drain: nothing of it is kept
+    }
+    const epoch = r.rows[0].epoch ?? null;
+    const newLife = first ? this.epoch != null && epoch !== this.epoch : st.newLife === true;   // another life of the server (restart, crash recovery, failover): the catch-up scan
+    st.newLife = newLife;
+    if (newLife && first) {
+      // what was handed out belongs to the old life: its seq values may be given out again (a lost commit), so `seen` must not drop them as handed out,
+      // and the position the drains before kept is not this server's
+      this.seen.clear();
+      this.done = null;
+    }
     const rows = [];
     let count = 0;
     let last = after;
@@ -245,23 +291,30 @@ export class PgDb {
       rows.push({ domainId: row.domainId, seq: Number(row.seq), xid: row.xid });
     }
     let gap = false;
-    if (first && BigInt(cursor) > 0n) {
+    if (newLife && first) gap = true;
+    if (first) this.epoch = epoch;
+    if (!gap && first && BigInt(cursor) > 0n) {
       if (BigInt(cursor) > BigInt(xmin)) gap = true;
       else {
         const g = await this.query('SELECT (SELECT min(seq) FROM karidns_changes)::text AS mn, EXISTS (SELECT 1 FROM karidns_changes WHERE xid < $1::xid8) AS below', [cursor]);
         gap = g.rows[0].mn != null && BigInt(g.rows[0].mn) > 1n && !g.rows[0].below;
       }
     }
-    const settle = first ? xmin : this.page.settle;
+    const settle = first ? xmin : st.settle;
     const more = count >= this.changesPage;
     if (more) {
-      this.page = { seq: last, settle };
+      this.page = { ...st, seq: last, settle };
       return { rows, cursor, gap, more };
     }
     this.page = null;
-    const next = BigInt(settle) > BigInt(cursor) ? settle : cursor;
+    const next = newLife || BigInt(settle) > BigInt(cursor) ? settle : cursor;      // (a new life: the cursor of this server, which may be lower)
     const lim = BigInt(next);
     for (const [seq, xid] of this.seen) if (BigInt(xid) < lim) this.seen.delete(seq);
+    // what the drains so far handed out: every row up to the highest seq read whose transaction this drain's first snapshot saw committed (a row up to the
+    // old hw that the old snapshot did not see was in this drain's window); a gap starts over
+    // (only what this drain read when the kept position was not used); a look on another server, without its identity or on a standby keeps nothing
+    this.done = gap || st.snapNext === null || st.identNext === null ? null
+      : { cursor: next, hw: st.used && BigInt(st.hw) > BigInt(last) ? st.hw : last, snap: st.snapNext, ident: st.identNext };
     return { rows, cursor: next, gap, more: false };
   }
 

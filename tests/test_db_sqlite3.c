@@ -38,6 +38,8 @@ static void *ut_realloc(void *p, size_t n) {
 #define main dbloader_main
 #define realloc ut_realloc
 #include "../karidns_dbloader.c"
+/* changes_since() takes a position: a fresh one at a cursor */
+#define CSPOS(n) (&(db_change_pos_t){ .cursor = (n) })
 #undef realloc
 #undef main
 
@@ -905,7 +907,7 @@ static void test_changes(void) {
     chg_t ch = {0};
     uint64_t last = 99;
     bool gap = true;
-    CHECK(db_driver_sqlite3.changes_since(c, 0, collect_chg, &ch, &last, &gap) == DB_ERR_UNAVAILABLE);
+    CHECK(db_driver_sqlite3.changes_since(c, CSPOS(0), collect_chg, &ch, &last, &gap) == DB_ERR_UNAVAILABLE);
     CHECK(ch.n == 0);
     db_driver_sqlite3.close(c);
 
@@ -919,13 +921,13 @@ static void test_changes(void) {
         CHECK(db_driver_sqlite3.check_schema(c, &si) == 0 && si.has_changes);
         CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
         memset(&ch, 0, sizeof(ch));
-        CHECK(db_driver_sqlite3.changes_since(c, 0, collect_chg, &ch, &last, &gap) == 0);
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(0), collect_chg, &ch, &last, &gap) == 0);
         CHECK(ch.n == 5 && ch.seq[0] == 1 && ch.seq[4] == 5 && last == 5 && !gap);
         memset(&ch, 0, sizeof(ch));
-        CHECK(db_driver_sqlite3.changes_since(c, 3, collect_chg, &ch, &last, &gap) == 0);
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(3), collect_chg, &ch, &last, &gap) == 0);
         CHECK(ch.n == 2 && ch.seq[0] == 4 && last == 5 && !gap);
         memset(&ch, 0, sizeof(ch));
-        CHECK(db_driver_sqlite3.changes_since(c, 5, collect_chg, &ch, &last, &gap) == 0 && ch.n == 0 && last == 5 && !gap);
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(5), collect_chg, &ch, &last, &gap) == 0 && ch.n == 0 && last == 5 && !gap);
         CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
         db_driver_sqlite3.close(c);
     }
@@ -935,7 +937,7 @@ static void test_changes(void) {
     if (c) {
         CHECK(db_driver_sqlite3.check_schema(c, &si) == 0);
         memset(&ch, 0, sizeof(ch));
-        CHECK(db_driver_sqlite3.changes_since(c, 1, collect_chg, &ch, &last, &gap) == 0);
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(1), collect_chg, &ch, &last, &gap) == 0);
         CHECK(gap && ch.n == 2 && ch.seq[0] == 4);
         db_driver_sqlite3.close(c);
     }
@@ -1940,7 +1942,7 @@ static int cov_run_meta(db_conn_t *c) { return db_driver_sqlite3.scan_metadata(c
 static int cov_run_keys(db_conn_t *c) { return db_driver_sqlite3.zones_with_keys(c, cov_ok_key, NULL); }
 static int cov_run_dv(db_conn_t *c) { return db_driver_sqlite3.scan_domain_views(c, NULL, cov_ok_dv, NULL); }
 static int cov_run_prof(db_conn_t *c) { return db_driver_sqlite3.scan_profiles(c, cov_ok_prof, NULL); }
-static int cov_run_chg(db_conn_t *c) { uint64_t last; bool gap; return db_driver_sqlite3.changes_since(c, 0, cov_ok_chg, NULL, &last, &gap); }
+static int cov_run_chg(db_conn_t *c) { uint64_t last; bool gap; return db_driver_sqlite3.changes_since(c, CSPOS(0), cov_ok_chg, NULL, &last, &gap); }
 static int cov_run_ext(db_conn_t *c) {
     db_ext_sink_t s = { cov_ok_tags, cov_ok_td, cov_ok_def, NULL };
     return db_driver_sqlite3.scan_ext(c, NULL, &s);
@@ -2022,7 +2024,7 @@ static void test_scan_failures(void) {
     {
         uint64_t last = 99;
         bool gap = true;
-        CHECK(db_driver_sqlite3.changes_since(c, 0, cov_stop_chg, NULL, &last, &gap) == DB_STOPPED);
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(0), cov_stop_chg, NULL, &last, &gap) == DB_STOPPED);
         CHECK_MSG(last == 1 && !gap, "the cursor stops at the row the callback refused: %llu", (unsigned long long)last);
     }
     {
@@ -3897,7 +3899,7 @@ static void test_signer_cover(void) {
     CHECK(db_driver_sqlite3.begin_snapshot(c) == 0 && db_driver_sqlite3.changes_max(c, &mx) == 0 && mx == 4);
     CHECK(db_driver_sqlite3.changes_max(c, &mx) == 0 && mx == 4);                          /* the statement is kept between calls */
     CHECK(cov_set(&io->vst[0], 1, mx, NULL, 0) == 0);                                               /* a reload of zone 1 read the log up to seq 4 */
-    CHECK(db_driver_sqlite3.changes_since(c, 0, chg_cb, &x, &last, &gap) == 0);
+    CHECK(db_driver_sqlite3.changes_since(c, CSPOS(0), chg_cb, &x, &last, &gap) == 0);
     CHECK_MSG(x.nchg == 2 && x.chg[0] == 2 && x.chg[1] == 3, "%zu rows", x.nchg);        /* zone 2 and zone 3 changed; the rows of zone 1 are in what was read */
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
     db_driver_sqlite3.close(c);
@@ -3912,7 +3914,7 @@ static void test_signer_cover(void) {
     free(x.chg);
     x.chg = NULL;
     x.nchg = x.cchg = 0;
-    CHECK(db_driver_sqlite3.begin_snapshot(c) == 0 && db_driver_sqlite3.changes_since(c, 0, chg_cb, &x, &last, &gap) == 0);
+    CHECK(db_driver_sqlite3.begin_snapshot(c) == 0 && db_driver_sqlite3.changes_since(c, CSPOS(0), chg_cb, &x, &last, &gap) == 0);
     CHECK_MSG(x.nchg == 3 && x.chg[2] == 1, "%zu rows", x.nchg);                           /* ... and that one is a change of zone 1 */
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
     db_driver_sqlite3.close(c);
@@ -4506,15 +4508,17 @@ static void test_store_loader(void) {
     uint8_t id1[KDB_IDENT_MAX], id2[KDB_IDENT_MAX];
     uint8_t l1 = 0, l2 = 0;
     db_source_t pg = { "postgresql", NULL, "/ci", "myschema", 0 };
-    st_ident(&pg, id1, &l1);
-    CHECK(l1 == strlen("postgresql:myschema") && memcmp(id1, "postgresql:myschema", l1) == 0);
+    st_ident(&pg, "0123456789abcdef", id1, &l1);
+    CHECK(l1 == strlen("postgresql:myschema:0123456789abcdef") && memcmp(id1, "postgresql:myschema:0123456789abcdef", l1) == 0);
+    st_ident(&pg, "fedcba9876543210", id2, &l2);                   /* (another life of the server: another identity, a pass; review of #424) */
+    CHECK(!st_ident_eq(id1, l1, id2, l2));
     db_source_t pg2 = { "postgresql", NULL, "/ci", NULL, 0 };
-    st_ident(&pg2, id2, &l2);
-    CHECK(l2 == strlen("postgresql:") && !st_ident_eq(id1, l1, id2, l2));
+    st_ident(&pg2, NULL, id2, &l2);
+    CHECK(l2 == strlen("postgresql::") && !st_ident_eq(id1, l1, id2, l2));
     db_source_t gone = { "sqlite3", "/nonexistent/x.db", NULL, NULL, 0 };
-    st_ident(&gone, id2, &l2);
+    st_ident(&gone, NULL, id2, &l2);
     CHECK(l2 == 0 && st_ident_eq(id2, l2, id2, 0) && !st_ident_eq(id1, l1, id2, l2));
-    st_ident(&src, id1, &l1);
+    st_ident(&src, "", id1, &l1);
     CHECK(l1 > 8 && memcmp(id1, "sqlite3:", 8) == 0 && st_ident_eq(id1, l1, id1, l1));
     {
         db_manifest_row_t r;

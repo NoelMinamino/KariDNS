@@ -452,6 +452,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   requests now get the FORMERR a query gets, from the same checks in the same order (before `allow-transfer`; with the OPT, or without it
   when the OPT itself cannot be used, RFC 6891 sections 6.1.1, 6.1.2 and 7), signed when the TSIG verifies, and logged in `xfer-out`
   ("bad zone transfer request: ... (FORMERR)"); the MQTYPE errors of #416 are checked after these, as in the query path. BIND 9.20 fails these options while it parses the message, before the transfer is looked at.
+- **PostgreSQL: the residuals of the follow-up audit of #413** (#424): `bump_serial()` refused the `public` schema of PostgreSQL 15 and later
+  (owned by `pg_database_owner`) when a superuser owned the database, the common install where the owner of the tables gets `CREATE` on the
+  database and on `public`, so the WebAdmin's change sets that raise the serial failed there; that schema is accepted now (it is in a
+  superuser's hands), a database owned by another role is still refused, and the API and check role scripts refuse such a layout when they are
+  run (by the owner or a superuser: the schema is compared with the owner of the KariDNS functions), with a hint. The counts of an audit summary row were kept in a setting of the session, which it could set back before its `COMMIT`
+  (or make the counting trigger run early with `SET CONSTRAINTS ... IMMEDIATE`), so the row understated the rows and statements; they are kept
+  in the owner's table `karidns_auth.audit_counts` now. With `createrole_self_grant = 'set, inherit'` (PostgreSQL 16 and later) the owner got
+  full memberships in the roles the scripts create and was the API, the signer and the check role again; the scripts take them back (one
+  another role granted stops the script). While a long transaction held the xmin, every drain of the loader and every look of the signer read
+  every change-log row since it again; they read only the rows they have not delivered yet. (A drain on a hot standby keeps nothing: a snapshot taken in recovery does not list the running transactions.) The same for the loads of `store none` (the legacy protocol), and a kept position names its server (system identifier, start time and last checkpoint, read with the snapshot): after a restart, crash recovery or a failover it is dropped. A cursor is kept with the life of the server (system identifier, start time, `stats_reset` of `pg_stat_bgwriter`): after a restart, crash recovery or a failover, which can give the xids of lost commits out again below it, the loader makes a full pass and the signer its catch-up scan. The writer role script no longer grants writes on `karidns_changes` (its triggers run as the owner) nor `DELETE` on `karidns_reload_requests`, and takes them back from a role that had them: a writer could fake or hide a change. Apply `db/karidns_ext.pgsql.sql` and the role
+  scripts again (docs/UPGRADING.md).
 - **Every answer after the request's OPT is read carries a server cookie of this server** (#411): NOTIFY, UPDATE, the answers for a zone not in
   memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
   zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server

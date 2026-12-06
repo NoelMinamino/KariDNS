@@ -20,6 +20,8 @@
 #       that keeps the serial is not), the migration script db/karidns_ext_v1_to_v2.pgsql.sql turns the change log on.
 #   S3  two views, each with a database-schema of its own (loopback aliases 127.0.0.2/3): each has its data, an edit in one schema
 #       reaches only that view.
+#   S4  `store none` (the legacy protocol, changes_since): while a transaction stays open (the cursor stays at it) a load reads only the zones the
+#       load before did not deliver, and the open transaction's edit (a lower seq) when it commits (F-50, review of #424).
 #
 # Needs root (the server starts as root and drops to nobody, the loader must be root-owned and runs as the unprivileged user that
 # can connect to PostgreSQL).  SKIP otherwise, and when PostgreSQL is not reachable (tests/db/pg_lib.sh) or a binary is missing.
@@ -356,6 +358,39 @@ ENDCONF
     stop_server
 fi
 
+# ================================================================ S4
+echo "== S4: store none (the legacy protocol): a long transaction holds the cursor; a load reads only what the one before did not deliver (F-50)"
+resetdb
+newdb || { fail "cannot create the schema"; exit 1; }
+for i in 1 2 3 4 5; do addz z$i.test $((i * 10)) 192.0.2.$((i * 10)); done
+conf "$T/s4.conf" "store none; auto-reload yes; poll-interval 20; coalesce 300;"
+start_server "$T/s4.conf"
+check_ans "www.z2.test A" "192.0.2.20" www.z2.test
+sleep 1
+tx_open 1
+tx 1 "BEGIN;"
+tx 1 "UPDATE records SET content = '192.0.2.91' WHERE name = 'www.z2.test';"
+tx_sync 1 || fail "psql session 1 does not answer"
+last_read() { grep "\[DB\] batch [0-9]* (auto) sent" "$LOG" | tail -n 1 | sed -n 's/.* sent: \([0-9]*\) zone(s) read.*/\1/p'; }
+pq "UPDATE records SET content = '192.0.2.93' WHERE name = 'www.z3.test'" > /dev/null
+latency "a commit behind the open transaction" www.z3.test 192.0.2.93 "$BOUND_MS"
+sleep 0.5
+pq "UPDATE records SET content = '192.0.2.94' WHERE name = 'www.z4.test'" > /dev/null
+latency "the next commit" www.z4.test 192.0.2.94 "$BOUND_MS"
+sleep 0.5
+is_read=$(last_read)
+[ "$is_read" = 1 ] && pass "its load read 1 zone (z4), not z3 again (the cursor stayed at the open transaction)" || { fail "its load read ${is_read:-?} zone(s), want 1"; grep "(auto) sent" "$LOG" | tail -n 3 | sed 's/^/         /'; }
+check_ans "the open transaction's edit is not visible yet" "192.0.2.20" www.z2.test
+tx 1 "COMMIT;"
+tx_sync 1
+latency "the open transaction commits: its edit (a lower seq) is served" www.z2.test 192.0.2.91 "$BOUND_MS"
+sleep 0.5
+is_read=$(last_read)
+[ "$is_read" = 1 ] && pass "...and that load read 1 zone (z2)" || fail "that load read ${is_read:-?} zone(s), want 1"
+tx_close 1
+kill -0 "$SRV" 2>/dev/null && pass "the server is up" || fail "the server died"
+grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" && fail "sanitizer report in the server log" || true
+stop_server
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_db_pg_autoreload_test: all $PASS checks passed ==="; exit 0; fi
