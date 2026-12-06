@@ -6878,8 +6878,10 @@ static void test_group_journal(void) {
     store_opts_t o;
     small_opts(&o);
     store_t *a = NULL, *b = NULL;
+    atomic_store(&store_test_no_flusher, true);                            /* (the newest journals are compared byte for byte: a commit of the flusher switches the journal file on its own 100 ms clock, in each store at another record; flake 138) */
     CHECK_EQ(store_open(da.fd, &o, &a), 0);
     CHECK_EQ(store_open(db.fd, &o, &b), 0);
+    atomic_store(&store_test_no_flusher, false);
     if (a && b) {
       store_view_add(a, "v0"); store_view_add(b, "v0");
       for (uint32_t i = 0; i < 40; i++) {
@@ -6896,7 +6898,7 @@ static void test_group_journal(void) {
       CHECK_EQ(sa.lsn, sb.lsn);
       char pa[700], pb[700];
       CHECK(jrn_newest(&da, pa, sizeof(pa)) && jrn_newest(&db, pb, sizeof(pb)));
-      CHECK(file_tail_equal(pa, pb, 4096));                                       /* (past the file header of the journal: the records) */
+      CHECK(file_tail_equal(pa, pb, 64));                                         /* (past the file header of the journal, which holds the store's uuid: every record) */
       CHECK(same_tables(a, b, "groups of one"));
       store_close(a);
       store_close(b);

@@ -114,6 +114,9 @@ _i=0; while [ $_i -lt 20 ]; do d u.test SOA +short | grep -q hostmaster && break
 
 # ------------------------------------------------------------------------------------------------ U: update-security / update
 echo "== U: UPDATE"
+# update-security writes at most 10 lines (info and up) per calendar second (logev_rate_limit()).  The block below writes 9 update-security lines,
+# usually within one second; a check added to it needs another next_second() first, or its line can be the 11th and be suppressed (flake 139).
+next_second() { _s=$(date +%s); while [ "$(date +%s)" = "$_s" ]; do sleep 0.05; done; }
 d u.test A --update-add 'a1.u.test 300 A 192.0.2.101' -y "$KEY" | grep -q "status: NOERROR" && pass "U: a signed UPDATE is applied" || fail "U: signed UPDATE"
 has "U: signer approved (update-security, info)" "$LG/sec.log" 'update-security: info: client 127\.0\.0\.1#[0-9]*: signer "upd" approved'
 d u.test A --update-add 'a2.u.test 300 A 192.0.2.102' | grep -q "status: REFUSED" && pass "U: an unsigned UPDATE is REFUSED" || fail "U: unsigned UPDATE"
@@ -134,6 +137,7 @@ has "U: signer approved for the policy zone" "$LG/sec.log" 'signer "upd" approve
 d pol.test A --update-add 'a3.pol.test 300 A 192.0.2.108' | grep -q "status: REFUSED" && pass "U: update-policy: an unsigned UPDATE is REFUSED" || fail "U: policy unsigned"
 has "U: policy zone, unsigned: update denied (error: a policy is an update ACL)" "$LG/sec.log" "update-security: error: client 127\.0\.0\.1#[0-9]*: update 'pol\.test/IN' denied"
 
+next_second                                                     # (a budget of its own: the TCP refusal below was the 11th line of a second and suppressed)
 # allow-query applies to UPDATE, before allow-update / update-policy (BIND lib/ns/update.c checkqueryacl()): REFUSED, "denied due to allow-query"
 d aq.test A --update-add 'a1.aq.test 300 A 192.0.2.111' -y "$KEY" | grep -q "status: REFUSED" && pass "U: allow-query refuses a signed UPDATE that allow-update allows (UDP)" || fail "U: allow-query UDP"
 has "U: denied due to allow-query (error: the zone has an update ACL)" "$LG/sec.log" "update-security: error: client 127\.0\.0\.1#[0-9]*: update 'aq\.test/IN' denied due to allow-query"
