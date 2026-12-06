@@ -581,7 +581,7 @@ grep -q "status: REFUSED\|status: SERVFAIL" "$W/q.txt" || fail "12: a member was
 [ "$(xfr xfr.gc_deleted)" = 0 ] || fail "12: the GC deleted the members' copies while the catalog had not refreshed"
 start_primary
 wait_serial cat.test 1 15 || fail "12: the catalog was not transferred"
-wait_xfr_ge xfr.restored 3 15 || fail "12: the members were not restored from their kept copies when the catalog arrived"
+wait_xfr_ge xfr.restored 3 15 || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | grep -v "store -k" | tail -25; fail "12: the members were not restored from their kept copies when the catalog arrived"; }
 [ "$(xfr xfr.restore_identity)" = 0 ] || fail "12: identity mismatch of a member"
 pass "12: the catalog's copy unusable at the restart: the members' copies are kept and restored when the catalog arrives"
 # a change of ownership with the same unique-id (RFC 9432 §5.5), then a restart: the copy is kept

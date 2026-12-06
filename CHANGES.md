@@ -467,6 +467,39 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
   the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
   off (back to the last bulk checkpoint, every zone listed again).
+- **A root zone (`zone "."`) answers its wildcard and its NSEC3 proofs** (#416): a wildcard `*.` was never tried (the walk up the name stopped
+  before the root), so `anything.` was NXDOMAIN where BIND answers the wildcard (RFC 4592); an NSEC3-signed root zone sent no NSEC3 RR at
+  all in its NXDOMAIN and NODATA answers (its NSEC3 owners `HASH.` were not indexed), so validators found them bogus (RFC 5155 section 7.2);
+  and the wildcard name of the proofs at the root was written `*..` (NSEC and NSEC3, RFC 4035 section 3.1.3). In an Opt-Out NSEC3 root the
+  closest provable encloser can be the root itself (RFC 5155 section 7.2.1), which the walk did not reach. A DNAME at the apex of the root
+  zone is followed as well.
+- **A DNAME whose target is the root synthesizes its CNAME** (#416): `sub.example.test. DNAME .` answered `foo.sub.example.test` with YXDOMAIN and the
+  DNAME alone (the new name was built as `foo..`); it is NOERROR with `foo.sub.example.test. CNAME foo.`, as BIND (RFC 6672 sections 2.2, 3.1).
+- **Forward zones: a forwarder's answer with the OPT record before other additional records is relayed intact** (#416): when this server took out the
+  forwarder's cookie (or the whole OPT record), the records after it moved but the compression pointers to them did not (RFC 1035 section
+  4.1.4), so the client got a corrupt answer; the pointers are moved with them now (the same for a client query whose OPT record is not last),
+  and a message with a pointer whose name runs into the OPT record is not relayed.
+- **A zone not in memory: an ANY over UDP with a server cookie that is not valid is BADCOOKIE** (#416), as for a zone in memory (RFC 7873 section
+  5.2.3), not the empty TC=1 answer, and that answer is signed within the client's size limit (the TSIG RR was added past it).
+- **`rfc10029-mqtype`: more of the request checks of RFC 10029 section 3.3** (#416): BADVERS is answered before an MQTYPE error (RFC 6891 section
+  6.1.3, as for the other options); an UPDATE with an MQTYPE-Query option for a zone not in memory is FORMERR (as a NOTIFY and a zone in memory
+  were), and so is an AXFR or IXFR over TCP with one (it was streamed as usual); every QTx is checked, also those past `max-mqtypes` and past
+  the 16 that are kept: an invalid or repeated one is FORMERR (they were ignored), and every type that is not data counts as invalid (0,
+  128-255 and 65535, RFC 6895 section 3.1; only a few meta-types were). The list is checked with the rest of the message, before the zone,
+  the cookie policy and the TC answer to ANY over UDP. The limit still bounds how many are answered (section 4).
+- **A secondary restarted after the clock went back retries a failed transfer after `retry`** (#416), not at SOA EXPIRE: a failed attempt time more
+  than 300 s in the future is taken as now, as the last successful transfer already was.
+- **The error answer to a zone transfer request is built for TCP** (#416): it was made in 512 octets, so a long zone name, an EDE text and cookie and a
+  TSIG RR with a long key name and a 64-octet MAC did not fit and nothing was sent (RFC 5936 section 2.2, RFC 8945 section 5.3).
+- **A name of more than 255 octets in RDATA kept as octets is refused** (#416) (IPSECKEY, HIP, SVCB / HTTPS, DSYNC, AMTRELAY, TALINK, RRSIG / NSEC as
+  RFC 3597 generic data): only the 63-octet label limit was checked (RFC 1035 section 3.1).
+- **Extended AXFR in: ECS_TRUSTED and TINYDNS_LOCDEF records are bounded and linear** (#416): at most 4096 trusted resolvers and 4096 tinydns
+  locations (more ends the transfer, as for the tag definitions), the arrays grow geometrically, and the trusted resolvers are parsed once
+  when the zone is made instead of the whole list again for every record (N records cost O(N^2)).
+- **A secondary catalog's members keep their stored copies when the catalog refreshes** (#416): the restore pass judged the copies against
+  the snapshot it started with while it read the catalogs' refresh state live, so a pass that began just before a catalog published its new
+  members could find every catalog refreshed and the members unknown, and deleted the members' kept copies (they then transferred again). A
+  pass whose snapshot was replaced meanwhile now deletes nothing and is run again.
 - **Server core** (review, 0.7 batch, #414): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
   and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
   (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the

@@ -3343,6 +3343,23 @@ static void test_char_string_nul(void) {
     /* the generic-form check accepts it, and TXT "\# 4 03610062" */
     static const uint8_t g[] = { 3, 'a', 0, 'b' };
     CHECK(dns_generic_rdata_check(16, g, sizeof(g)) == NULL);
+    /* F-59: a name in the RDATA is at most 255 octets (RFC 1035 3.1): the target of a DSYNC (RFC 9859 2.1) of 255 octets passes, of 256 does
+     * not (for the types whose RDATA is kept as octets, the name was only checked label by label) */
+    {
+        uint8_t ds[5 + 256];
+        for (int extra = 0; extra < 2; extra++) {
+            memset(ds, 0, sizeof(ds));
+            ds[1] = 59; ds[2] = 1; ds[3] = 0x14; ds[4] = 0xEB;     /* RRtype CDS, scheme 1, port 5355 */
+            size_t p = 5;
+            for (int l = 0; l < 3; l++) { ds[p++] = 63; memset(ds + p, 'a', 63); p += 63; }
+            const uint8_t last = (uint8_t)(61 + extra);       /* 3 * 64 + 1 + 61 + the root = 255 (256 with one more) */
+            ds[p++] = last; memset(ds + p, 'b', last); p += last;
+            ds[p++] = 0;
+            CHECK(p - 5 == 255u + (size_t)extra);
+            CHECK((dns_generic_rdata_check(66, ds, p) == NULL) == (extra == 0));
+            CHECK((dns_rdata_structure_check(66, ds, p, NULL) == DNS_RDF_OK) == (extra == 0));
+        }
+    }
     /* generic form parser */
     char *tok[] = { (char *)"\\#", (char *)"4", (char *)"0361", (char *)"0062" };
     uint8_t blob[65535];

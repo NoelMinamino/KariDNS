@@ -5536,8 +5536,14 @@ process_tcp_client: ;
              * allow-transfer より前に BADVERS (TSIG が正しければ署名する) */
             bool badvers = !q_bad && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR &&
                            edns_version_unsupported(&edns);
+            /* RFC 10029 §3.3 (rfc10029-mqtype yes): an MQTYPE-Query option with a primary question that is not data (AXFR, IXFR), an
+             * MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with the OPT, in the query engine's order (after the
+             * TSIG and BADVERS, before the ACL), signed when the TSIG verified */
+            const bool mq_bad = !q_bad && !badvers && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR && cfg &&
+                                cfg->rfc10029_mqtype_enable &&
+                                (edns.has_mqtype_query || edns.saw_invalid_mqtype_response_in_query || edns.mqtype_query_duplicated);
             bool allowed = false;
-            if (zcfg && !q_bad && !badvers && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR) {
+            if (zcfg && !q_bad && !badvers && !mq_bad && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR) {
               /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、
                * DB ゾーンの acl-ceiling は zone_transfer_acl_allows() が見る (dns_tsig_acl.c) */
               allowed = zone_transfer_acl_allows_in_view(cfg, zcfg, xfr_view ? xfr_view->name : NULL, ctx_tcp->client_ip,
@@ -5550,6 +5556,7 @@ process_tcp_client: ;
             zone_db_entry_t *entry = xfr_entry;   /* (the one reading above; with xfr_el NULL whenever it is not) */
             int xfr_deny = 0;                  /* batch 14: why the request is not served after it was allowed (XD_*, dns_axfr_ixfr.h), for the log */
             uint32_t xfr_deny_limit = 0;
+            if (mq_bad) xfr_deny = XD_MQTYPE;
             /* RFC 5936 §2.1 / RFC 1995 §3: a request that is not shaped like a transfer request (opcode, RCODE, the counts, the IXFR SOA, the Additional
              * section, trailing octets: xfr_request_shape()) is a FORMERR and no transfer, whatever else is wrong with it.  The place is BIND's: after the TSIG
              * (a request whose TSIG fails is NOTAUTH / FORMERR above; the FORMERR here is signed when the TSIG is good, RFC 8945 §5.3), the EDNS version and
@@ -5704,6 +5711,8 @@ process_tcp_client: ;
                 } else if (tsig.status == TSIG_REQ_ERROR) {
                   rcode = 9;       /* RFC 8945 §5.2.1-§5.2.4: TSIG のエラーは NOTAUTH */
                   add_ede(&edns, send_ede, 18, "Invalid TSIG");
+                } else if (mq_bad) {
+                  rcode = 1;       /* RFC 10029 §3.3 (above) */
                 } else if (shape_bad) {
                   rcode = 1;       /* RFC 5936 §2.2.1 note e: a malformed request is a FORMERR */
                 } else if (deny == XD_QUOTA) {

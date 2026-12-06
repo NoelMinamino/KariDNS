@@ -381,6 +381,8 @@ typedef struct {
     bool saw_invalid_mqtype_response_in_query;
     uint16_t mqtypes[16];
     uint16_t mqtype_count;
+    uint16_t mqtype_wire_off;    // 受信: MQTYPE-Query の QT リストの位置 (要求の先頭から) と QTx の数 (17 個目以降も含む)
+    uint16_t mqtype_wire_count;
 
     // EDNS Client Subnet (ECS, RFC 7871)
     bool has_ecs;
@@ -838,6 +840,9 @@ typedef struct {
  * the database loader's stream. */
 #define XFR_TAGDEF_MAX                  4096
 #define XFR_TAGDEF_CIDR_MAX             65536u
+/* F-60: the most ECS trusted resolvers the ECS_TRUSTED records of one transferred zone may list (the same bound; TINYDNS_LOCDEF records are
+ * bounded by XFR_TAGDEF_MAX) */
+#define XFR_ECS_TRUSTED_MAX             4096
 /* I2 (RFC 8945 §5.3.1): a TSIG-verifying client MUST accept up to 99 unsigned messages between two signed ones; more means the
  * primary does not sign often enough and the transfer is given up. */
 #define XFR_TSIG_UNSIGNED_MAX           99

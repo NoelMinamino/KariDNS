@@ -1690,6 +1690,41 @@ static void test_response_header_and_error_builder(void) {
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
     check_hdr(&r, &q, 1, false, true);
     CHECK(&r, gr_count(&r, 3, 41) == 1);
+    /* F-56: BADVERS comes before the MQTYPE errors (RFC 6891 6.1.3: an option means what its EDNS version says; as the ECS and COOKIE checks) */
+    static const uint8_t mq_resp[] = { 0, 21, 0, 2, 0, 28 };          /* an MQTYPE-Response option in a query */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 1, 0, mq_resp, sizeof(mq_resp));
+    ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+    CHECK(&r, r.rcode == 0 && (gr_first(&r, 3, 41)->ttl >> 24) == 1);
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, mq_resp, sizeof(mq_resp));
+    ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+    check_hdr(&r, &q, 1, false, true);                                /* (version 0: the FORMERR of RFC 10029 3.3) */
+    /* F-56: every QTx is checked, also past the limit (max-mqtypes, 4 by default) and past the 16 the parser keeps: an invalid one or a repeat is a
+     * FORMERR (RFC 10029 3.3; the limit of section 4 only bounds what is answered) */
+    {
+        uint8_t mql[4 + 2 * 40];
+        static const uint16_t data_types[] = { 28, 16, 15, 2, 6, 33, 99, 13, 17, 18, 21, 24, 25, 29, 35, 36, 37, 38, 39, 42 };
+        static const uint16_t not_data[] = { 0, 200, 65535 };          /* RFC 6895 3.1: reserved, a Q/Meta number, reserved */
+        for (int kase = 0; kase < 8; kase++) {
+            size_t nq = (kase < 3 || kase > 4) ? 6 : 20;                /* 6: past the limit of 4; 20: past the 16 kept */
+            mql[0] = 0; mql[1] = 20; mql[2] = 0; mql[3] = (uint8_t)(2 * nq);
+            for (size_t i = 0; i < nq; i++) { mql[4 + 2 * i] = (uint8_t)(data_types[i] >> 8); mql[5 + 2 * i] = (uint8_t)data_types[i]; }
+            uint8_t rc = 1;
+            if (kase == 0 || kase == 3) rc = 0;                         /* all valid and distinct: answered (the first 4 QTx) */
+            else if (kase == 1) mql[5 + 2 * 5] = 252;                   /* the 6th is AXFR */
+            else if (kase == 2) mql[5 + 2 * 5] = 16;                    /* the 6th repeats the 2nd */
+            else if (kase == 4) mql[5 + 2 * 19] = 1;                    /* the 20th repeats the QTYPE */
+            else { mql[4 + 2 * 5] = (uint8_t)(not_data[kase - 5] >> 8); mql[5 + 2 * 5] = (uint8_t)not_data[kase - 5]; }   /* the 6th not data */
+            put_hdr(&q, 0x4592, HDR_FLAGS_ALL, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, mql, 4 + 2 * nq);
+            ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+            CHECK(&r, r.rcode == rc && gr_count(&r, 3, 41) == 1);
+        }
+        /* the MQTYPE checks come with the other checks of the message, before the cookie policy: an ANY over UDP without a valid server
+         * cookie (RFC 8482 4.4: empty with TC=1) is a FORMERR when it carries an MQTYPE-Query option (ANY is not a data type, RFC 10029 3.3) */
+        static const uint8_t mq_a[] = { 0, 20, 0, 2, 0, 1 };
+        put_hdr(&q, 0x4592, HDR_FLAGS_ALL, 1, 0, 0, 1); put_question(&q, "www.example.", 255, 1); put_opt(&q, 0, 0, 0, mq_a, sizeof(mq_a));
+        ask(&q, "www.example.", 255, "192.0.2.100", false, &r);
+        CHECK(&r, r.rcode == 1 && !(r.msg[2] & 0x02) && gr_count(&r, 3, 41) == 1);
+    }
     g_gr.cfg.rfc10029_mqtype_enable = false;
 
     /* RFC 5936 §4.2: AXFR over UDP from a client allow-transfer refuses (none here) -> REFUSED, AA=0, OPT kept, EDE 18 (the FORMERR comes after the ACL,

@@ -223,7 +223,7 @@ static void test_trusted_resolvers_unpack(void) {
 
     char **resolvers = NULL;
     int count = 0;
-    bool ok = unpack_trusted_resolvers_rdata(data, off, &resolvers, &count);
+    bool ok = unpack_trusted_resolvers_rdata(data, off, &resolvers, &count, NULL);
     assert(ok == true);
     assert(count == 2);
     assert(strcmp(resolvers[0], "192.0.2.53") == 0);
@@ -242,7 +242,7 @@ static void test_tinydns_loc_and_wrap(void) {
     uint8_t loc_data[7] = { 'j', 'p', 24, 192, 0, 2, 77 };
     tinydns_location_entry_t *locs = NULL;
     int loc_count = 0;
-    bool ok = unpack_tinydns_loc_rdata(loc_data, 7, &locs, &loc_count);
+    bool ok = unpack_tinydns_loc_rdata(loc_data, 7, &locs, &loc_count, NULL);
     assert(ok == true);
     assert(loc_count == 1);
     assert(locs[0].code[0] == 'j' && locs[0].code[1] == 'p');
@@ -250,9 +250,9 @@ static void test_tinydns_loc_and_wrap(void) {
     /* host bits beyond the prefix are cleared on receipt */
     assert(locs[0].prefix[0] == 192 && locs[0].prefix[1] == 0 && locs[0].prefix[2] == 2 && locs[0].prefix[3] == 0);
     /* the v1 layout (variable length) and prefix lengths above /32 are rejected */
-    assert(!unpack_tinydns_loc_rdata(loc_data, 6, &locs, &loc_count));
+    assert(!unpack_tinydns_loc_rdata(loc_data, 6, &locs, &loc_count, NULL));
     loc_data[2] = 33;
-    assert(!unpack_tinydns_loc_rdata(loc_data, 7, &locs, &loc_count));
+    assert(!unpack_tinydns_loc_rdata(loc_data, 7, &locs, &loc_count, NULL));
     assert(loc_count == 1);
     free(locs);
 

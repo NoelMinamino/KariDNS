@@ -1489,7 +1489,7 @@ static const char *v_owner(const vstr_t *vs, uint32_t text_off, uint32_t wire_of
  * build_nsec3_index() indexes); find_matching_nsec3() reads the name after the label as owner + hlen + 1 */
 static bool v_n3_owner(const char *t, size_t *hlen) {
     const char *dot = strchr(t, '.');
-    if (!dot || dot == t || dot[1] == '\0' || dot - t > 63) return false;
+    if (!dot || dot == t || dot - t > 63) return false;   /* ("HASH." is an owner in the root zone) */
     for (const char *p = t; p < dot; p++) {
         char c = (char)((*p >= 'a' && *p <= 'z') ? *p - 32 : *p);
         if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'V'))) return false;
