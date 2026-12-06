@@ -547,7 +547,15 @@ statement each. A \fBCHANGES\fR message has at most 2,048 entries and about 900
 KiB (the entries of the zones that wait for the signer at a start are as many as
 such zones; 0.7 review); a drain is as many messages as it needs. The last
 \fBCHANGES\fR of a drain has \fBlast = 1\fR and the cursor to keep; the Backend
-makes it durable when it has recorded the entries. An empty drain sends nothing.
+makes it durable when it has recorded the entries. An empty drain sends
+nothing. PostgreSQL: the cursor is the xmin of a snapshot, so while a long
+transaction stays open it does not move, and every drain used to read every row
+since it again; a drain now skips the rows the drain before it of the same view
+delivered (those up to the highest \fBseq\fR it read whose transaction its first
+snapshot saw committed) and reads only the newer rows and those of the
+transactions that were still open (0.7, external audit F-50; after a start of
+the loader, a pass or a failed drain the next drain reads every row from the
+cursor once).
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
 identity differs, the database file was replaced, \fBkarictl reload \-force\fR)
@@ -1381,15 +1389,53 @@ condition of the never-commit triggers is chosen when they are made, and the
 triggers made on 15 still count an ADMIN-only membership (an owner that then
 creates roles with \fBCREATEROLE\fR would be refused at \fBCOMMIT\fR).
 .PP
+\fB\fBcreaterole_self_grant\fB (PostgreSQL 16 and later).\fR This setting (any
+role may set it, also with \fBALTER ROLE ... SET\fR) makes \fBCREATE ROLE\fR
+grant the new role to its creator a second time, with the options it names: with
+\fB'set, inherit'\fR the owner would be a full member of every role the scripts
+create, and so the API, the signer or the check role again. The API, signer and
+check role scripts therefore take back, right after they create their role (and
+the check role script \fBkaridns_never_commit\fR), every membership of the owner
+in it that inherits the role or allows \fBSET ROLE\fR to it \fBand that the
+owner granted itself\fR (\fBkaridns_auth.drop_owner_membership()\fR; the
+ADMIN-only membership stays, so the owner can still grant the role). Such a
+membership that another role granted (\fBGRANT karidns_api TO <owner>\fR by a
+superuser) stops the script with the error \fBthe owner ... is a member
+of ...\fR and a hint (\fBREVOKE ... FROM <owner> GRANTED BY ...\fR): it is not
+the owner's to take back, and the owner must not be a member of these
+roles. Before 16 the setting does not exist and the creator gets no membership.
+.PP
+\fBWho owns the schema and the database.\fR \fBkaridns_auth.bump_serial()\fR
+(below) runs as the owner and names the tables of the schema it is given, so it
+also checks who owns that schema: anybody who owns it could drop or rename
+\fBdomains\fR and put a view in its place. Accepted are a schema of the owner of
+the tables, of a superuser, or the \fBpublic\fR schema of PostgreSQL 15 and
+later (owned by \fBpg_database_owner\fR) when the database belongs to the owner
+or to a superuser. The last one is the common install: the superuser makes the
+database and gives the owner \fBGRANT CREATE ON DATABASE <database> TO <owner>;
+GRANT CREATE ON SCHEMA public TO <owner>;\fR (\fBpg_database_owner\fR has
+exactly one member, the owner of the database, and no role can be made a member
+of it, so \fBpublic\fR is then in a superuser's hands). Before 0.7 that layout
+was refused, and the WebAdmin's change sets that raise the serial failed with
+\fBpublic is not a KariDNS data schema\fR. A database that belongs to another
+role that is not a superuser is refused, by \fBbump_serial()\fR and already by
+the API and check role scripts (\fBkaridns_auth.check_data_schema()\fR), with
+the rule in the message and the hint \fBALTER SCHEMA public OWNER TO <owner>\fR
+(or make the owner or a superuser the owner of the database). With \fBpublic\fR
+not the owner's, the scripts' \fBGRANT USAGE ON SCHEMA public\fR gives the
+warning \fBno privileges were granted for "public"\fR: harmless, \fBpublic\fR
+grants \fBUSAGE\fR to every role on PostgreSQL 15 and later.
+.PP
 \fB\fBTEMPORARY\fB on the database.\fR No KariDNS role needs temporary
 tables. \fBkaridns_auth.bump_serial(schema, domain_id)\fR runs as the owner
 (\fBSECURITY DEFINER\fR) and names tables of the schema it is given, so it
 accepts only a schema whose \fBdomains\fR, \fBrecords\fR and
 \fBkaridns_schema_version\fR are permanent tables of the owner (never a
 temporary schema, where a view could call a function of the caller with the
-owner's rights), and it checks that the principal holds a grant in that schema
-before it reads anything there. Take the right to make temporary objects away
-from everybody as well, so that no role of the API or the tools can make any:
+owner's rights), owned as described above, and it checks that the principal
+holds a grant in that schema before it reads anything there. Take the right to
+make temporary objects away from everybody as well, so that no role of the API
+or the tools can make any:
 .PP
 .RS 2
 .nf
@@ -1514,11 +1560,18 @@ new one). A role other than the API role may \fBSET LOCAL karidns.audit
 \-\-signer\fR does by default): the audit then writes one row per transaction,
 table, operation and zone that counts the statements and the rows
 (\fB{"summary": true, "statements": 100000, "rows": 100000}\fR), filled in when
-the transaction commits. The API role and any role that is a member of it (also
-after \fBSET ROLE\fR) cannot turn the detail off; the restricted roles are the
-rows of \fBkaridns_auth.audit_restricted_roles\fR, which only the owner
-writes. The tables of \fBkaridns_auth\fR are always logged row by row. SQLite3
-has no summary mode.
+the transaction commits. The first statement inserts the row; each later one
+adds a count to \fBkaridns_auth.audit_counts\fR (an \fBUNLOGGED\fR table of the
+owner that no other role may read or write), and a deferred trigger adds them to
+the row at \fBCOMMIT\fR (also after \fBSET CONSTRAINTS ... IMMEDIATE\fR, at the
+end of each statement then) and deletes them. The session cannot set the counts
+back (0.7; before, they were kept in a setting of the session, which it could
+change before its \fBCOMMIT\fR, and the row understated the rows and
+statements). The API role and any role that is a member of it (also after \fBSET
+ROLE\fR) cannot turn the detail off; the restricted roles are the rows of
+\fBkaridns_auth.audit_restricted_roles\fR, which only the owner writes. The
+tables of \fBkaridns_auth\fR are always logged row by row. SQLite3 has no
+summary mode.
 .PP
 \fBAppend only.\fR Only the owner has \fBINSERT\fR, \fBUPDATE\fR or \fBDELETE\fR
 on the log; the triggers are \fBSECURITY DEFINER\fR and insert as the

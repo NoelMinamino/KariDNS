@@ -446,6 +446,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   requests now get the FORMERR a query gets, from the same checks in the same order (before `allow-transfer`; with the OPT, or without it
   when the OPT itself cannot be used, RFC 6891 sections 6.1.1, 6.1.2 and 7), signed when the TSIG verifies, and logged in `xfer-out`
   ("bad zone transfer request: ... (FORMERR)"); the MQTYPE errors of #416 are checked after these, as in the query path. BIND 9.20 fails these options while it parses the message, before the transfer is looked at.
+- **PostgreSQL: the residuals of the follow-up audit of #413** (#NNN): `bump_serial()` refused the `public` schema of PostgreSQL 15 and later
+  (owned by `pg_database_owner`) when a superuser owned the database, the common install where the owner of the tables gets `CREATE` on the
+  database and on `public`, so the WebAdmin's change sets that raise the serial failed there; that schema is accepted now (it is in a
+  superuser's hands), a database owned by another role is still refused, and the API and check role scripts refuse such a layout when they are
+  run, with a hint. The counts of an audit summary row were kept in a setting of the session, which it could set back before its `COMMIT`
+  (or make the counting trigger run early with `SET CONSTRAINTS ... IMMEDIATE`), so the row understated the rows and statements; they are kept
+  in the owner's table `karidns_auth.audit_counts` now. With `createrole_self_grant = 'set, inherit'` (PostgreSQL 16 and later) the owner got
+  full memberships in the roles the scripts create and was the API, the signer and the check role again; the scripts take them back (one
+  another role granted stops the script). While a long transaction held the xmin, every drain of the loader and every look of the signer read
+  every change-log row since it again; they read only the rows they have not delivered yet. Apply `db/karidns_ext.pgsql.sql` and the role
+  scripts again (docs/UPGRADING.md).
 - **Every answer after the request's OPT is read carries a server cookie of this server** (#411): NOTIFY, UPDATE, the answers for a zone not in
   memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
   zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server

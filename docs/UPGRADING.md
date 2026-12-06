@@ -191,7 +191,11 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     API roles (not the check role) so that `karidns-zone` can run `ANALYZE` after a large import; applying the file
     again also remakes the never-commit triggers of the check role, so that on PostgreSQL 16 and later an owner that
     created the roles with `CREATEROLE` is no longer taken for the check role, the signer or the API
-    ([karidns-dbloader.md](karidns-dbloader.md), "Roles (PostgreSQL)"). Apply it again also after every later
+    ([karidns-dbloader.md](karidns-dbloader.md), "Roles (PostgreSQL)"). The file also moves the counts of the
+    audit's summary rows into the owner's table `karidns_auth.audit_counts` (the session can no longer understate
+    them) and lets `bump_serial` accept the `public` schema of a database a superuser owns (PostgreSQL 15+); the
+    API, signer and check role scripts take back the memberships that `createrole_self_grant` (PostgreSQL 16+) gave
+    the owner, and the API and check role scripts refuse a schema that `bump_serial` would refuse. Apply it again also after every later
     `pg_upgrade` from PostgreSQL 15 or older to 16 or newer (the condition of those triggers is chosen when they are
     made). No KariDNS role needs temporary tables:
     `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
