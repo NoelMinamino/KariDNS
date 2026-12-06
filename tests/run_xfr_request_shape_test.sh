@@ -104,7 +104,10 @@ logging {
 EOF
 }
 start_srv() {
-    "$KARIDNS" -f "$T/k.conf" >> "$T/server.log" 2>&1 &
+    # -d 1: the event lines are limited per category and calendar second (xfer-out 50 at debug level 0, logev_rate_limit()); the requests below
+    # wrote 31 xfer-out lines in one second on a test VM, and a line the rate limit drops fails its check further down (as flake 139 did).  At a
+    # debug level above 0 the limit is LOGEV_DEBUG_RATE.
+    "$KARIDNS" -d 1 -f "$T/k.conf" >> "$T/server.log" 2>&1 &
     SRV=$!
     kari_wait_answer "$DAG" "$PORT" ax.test. || { echo "FAIL: the server did not start"; cat "$T/server.log"; exit 1; }
 }
