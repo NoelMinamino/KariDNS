@@ -4624,11 +4624,13 @@ edns_req_err_t edns_request_opt_check(const struct server_config_s *cfg, int par
     return EDNS_REQ_OK;
 }
 
-edns_req_err_t edns_request_option_check(const edns_info_t *edns, bool before_version) {
+edns_req_err_t edns_request_mqtype_check(const edns_info_t *edns) {
     /* RFC 10029 §3.3: MQTYPE-Response in a query, or MQTYPE-Query twice */
-    if (before_version)
-        return edns->saw_invalid_mqtype_response_in_query || edns->mqtype_query_duplicated ? EDNS_REQ_MQTYPE : EDNS_REQ_OK;
-    /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §7.1.1、§7.1.2)、長さのある edns-tcp-keepalive (RFC 7828 §3.2.1)。
+    return edns->saw_invalid_mqtype_response_in_query || edns->mqtype_query_duplicated ? EDNS_REQ_MQTYPE : EDNS_REQ_OK;
+}
+
+edns_req_err_t edns_request_option_check(const edns_info_t *edns) {
+    /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1)、長さのある edns-tcp-keepalive (RFC 7828 §3.2.1)。
      * BADVERS の後: オプションの意味はバージョンごとに決まる (RFC 6891 §6.1.3) */
     return edns->has_malformed_cookie ? EDNS_REQ_COOKIE : edns->has_malformed_ecs ? EDNS_REQ_ECS
          : edns->has_keepalive_nonzero ? EDNS_REQ_KEEPALIVE : EDNS_REQ_OK;

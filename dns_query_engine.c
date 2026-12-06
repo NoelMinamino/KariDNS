@@ -4035,8 +4035,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
   
   /* (MQTYPE without rfc10029-mqtype was dropped by edns_request_opt_check() above) */
-  if (edns_request_option_check(&edns, true) != EDNS_REQ_OK) {
-    qe_why(edns_req_err_text(EDNS_REQ_MQTYPE));
+  const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
+  if (mqtype_err != EDNS_REQ_OK) {
+    qe_why(edns_req_err_text(mqtype_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
@@ -4050,7 +4051,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
 
   /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1)、長さのある edns-tcp-keepalive は FORMERR。
    * RFC 6891 §7: オプションの不正による FORMERR には OPT を付ける (R-13)。 */
-  const edns_req_err_t option_err = edns_request_option_check(&edns, false);
+  const edns_req_err_t option_err = edns_request_option_check(&edns);
   if (option_err != EDNS_REQ_OK) {
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);

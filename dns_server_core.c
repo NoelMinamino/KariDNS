@@ -5537,16 +5537,16 @@ process_tcp_client: ;
             /* The EDNS errors of the request, with the functions and in the order of the query path (dns_wire.h; the query engine answers them for every
              * other request, and for an AXFR / IXFR over UDP): an OPT that cannot be used or an option that overruns it is a FORMERR without OPT before the TSIG
              * is looked at; after the TSIG, MQTYPE (RFC 10029 §3.3), the EDNS version (X-28, RFC 6891 §6.1.3: BADVERS), then a malformed COOKIE (RFC 7873 §5.2.2),
-             * ECS (RFC 7871 §7.1.1, §7.1.2) or edns-tcp-keepalive (RFC 7828 §3.2.1): a FORMERR with OPT (RFC 6891 §7), signed when the TSIG verified (RFC 8945
+             * ECS (RFC 7871 §6, §7.2.1) or edns-tcp-keepalive (RFC 7828 §3.2.1): a FORMERR with OPT (RFC 6891 §7), signed when the TSIG verified (RFC 8945
              * §5.3).  All of them before allow-transfer: a request the query path would answer FORMERR never reaches the ACL or the zone.  BIND 9.20 fails these
              * options while it parses the message (lib/dns/rdata/generic/opt_41.c fromwire_opt(): DNS_R_OPTERR; lib/ns/client.c ns__client_request(): "if
              * (result == DNS_R_OPTERR) { (void)ns_client_addopt(...)" then ns_client_error()), before the request gets to ns_xfr_start(). */
             const bool tsig_bad = tsig.status == TSIG_REQ_ERROR || tsig.status == TSIG_REQ_FORMERR;
             edns_req_err_t edns_err = q_bad ? EDNS_REQ_OK : edns_request_opt_check(cfg, edns_rc, &edns);
             const bool opt_unusable = edns_err != EDNS_REQ_OK;   /* (FORMERR without OPT, before the TSIG) */
-            if (!q_bad && !opt_unusable && !tsig_bad) edns_err = edns_request_option_check(&edns, true);
+            if (!q_bad && !opt_unusable && !tsig_bad) edns_err = edns_request_mqtype_check(&edns);
             bool badvers = !q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && edns_version_unsupported(&edns);
-            if (!q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && !badvers) edns_err = edns_request_option_check(&edns, false);
+            if (!q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && !badvers) edns_err = edns_request_option_check(&edns);
             bool allowed = false;
             if (zcfg && !q_bad && edns_err == EDNS_REQ_OK && !badvers && !tsig_bad) {
               /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、
@@ -5703,10 +5703,11 @@ process_tcp_client: ;
               const bool send_ede = cfg ? cfg->send_extended_errors : false;
               /* 0.7, RFC 7873 §5.2.3, as the query path (dns_query_engine.c) and BIND 9.20: the answer carries a server cookie made now, not the
                * request's COOKIE, BADVERS included (process_opt() reads the COOKIE also then); a bad question section has no OPT, and the FORMERR
-               * of a TSIG RR that does not parse none either (BIND fails while it parses the message: DNS_R_BADTSIG, before process_opt()) */
-              edns_info_t *err_edns = &edns;
-              if (q_bad) edns.has_cookie = false;
-              else edns_set_answer_cookie(cfg, ctx_tcp->client_ip, &edns);
+               * of a TSIG RR that does not parse none either (BIND fails while it parses the message: DNS_R_BADTSIG, before process_opt()), nor the FORMERR
+               * of an OPT that cannot be used (edns_request_opt_check()).  An answer without OPT gets no cookie made for it. */
+              const bool no_opt = q_bad || opt_unusable || (tsig.status == TSIG_REQ_FORMERR && tsig.parse_failed);
+              edns_info_t *err_edns = no_opt ? NULL : &edns;
+              if (!no_opt) edns_set_answer_cookie(cfg, ctx_tcp->client_ip, &edns);
               if (badvers) {
                 /* the questions as BIND echoes them (dns_error_qd_echo(): none for an opcode other than QUERY, NOTIFY and UPDATE) */
                 built = dns_build_badvers_response_qs(&xqs, msg, msg_len, res_buf, sizeof(res_buf), xqs.echo, &edns, true, cfg);
@@ -5714,13 +5715,11 @@ process_tcp_client: ;
                 if (q_bad) {
                   rcode = 1;       /* no OPT: dns_build_error_response() leaves it out of a FORMERR for a bad question section */
                 } else if (opt_unusable) {
-                  rcode = 1;       /* RFC 6891 §6.1.1, §6.1.2: the OPT cannot be used: FORMERR without OPT, before the TSIG (as the query path) */
-                  err_edns = NULL;
+                  rcode = 1;       /* RFC 6891 §6.1.1, §6.1.2: the OPT cannot be used: FORMERR without OPT (no_opt), before the TSIG (as the query path) */
                 } else if (deny == XD_BAD_OPTION) {
                   rcode = 1;       /* MQTYPE, COOKIE, ECS, keepalive (above): FORMERR with OPT (RFC 6891 §7); only found when the TSIG had no error */
                 } else if (tsig.status == TSIG_REQ_FORMERR) {
-                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT for an RR that does not parse, as BIND: see above) */
-                  if (tsig.parse_failed) err_edns = NULL;
+                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT for an RR that does not parse, as BIND: no_opt above) */
                 } else if (tsig.status == TSIG_REQ_ERROR) {
                   rcode = 9;       /* RFC 8945 §5.2.1-§5.2.4: TSIG のエラーは NOTAUTH */
                   add_ede(&edns, send_ede, 18, "Invalid TSIG");

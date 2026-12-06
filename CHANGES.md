@@ -428,7 +428,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
 - **A zone transfer request over TCP with a malformed EDNS option is a FORMERR, as a query** (#TBD): the AXFR / IXFR dispatch of the TCP
   worker checked only the EDNS version (BADVERS) and went on to `allow-transfer` and the transfer with a COOKIE option of a wrong length
-  (RFC 7873 section 5.2.2), an ECS option with a bad family, prefix or address bits (RFC 7871 sections 7.1.1, 7.1.2, with `ecs-enable yes`),
+  (RFC 7873 section 5.2.2), an ECS option with a bad family, prefix or address bits (RFC 7871 sections 6 and 7.2.1, with `ecs-enable yes`),
   an edns-tcp-keepalive option with a length (RFC 7828 section 3.2.1), an MQTYPE error (RFC 10029 section 3.3, with `rfc10029-mqtype yes`),
   two OPT records or an option that overruns the OPT RDATA: a client allowed to transfer got the zone, any other client a REFUSED. These
   requests now get the FORMERR a query gets, from the same checks in the same order (before `allow-transfer`; with the OPT, or without it

@@ -13,7 +13,7 @@
 # 0.7: the other EDNS errors the query path answers FORMERR, found by the same
 # functions (dns_wire.h edns_request_opt_check() / edns_request_option_check()) in
 # the same order, before allow-transfer:
-#  5. a malformed COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §7.1.1, §7.1.2: family,
+#  5. a malformed COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §6, §7.2.1: family,
 #     padding bits), edns-tcp-keepalive with a length (RFC 7828 §3.2.1), MQTYPE-Response
 #     in a request (RFC 10029 §3.3): FORMERR with OPT, unsigned and signed (signed
 #     with the request key), not REFUSED and not a transfer; the A query the same
@@ -22,6 +22,10 @@
 #  7. well-formed COOKIE + ECS options: the signed AXFR / IXFR still transfer, the
 #     unsigned AXFR is still REFUSED by allow-transfer
 #  8. the xfer-out log names the reason
+#  9. the order: a wrong TSIG key with a malformed COOKIE is NOTAUTH; an overrunning option
+#     with a good TSIG is a FORMERR without OPT, signed
+# 10. MQTYPE-Query in requests that are not served (TSIG NOTAUTH, transfer REFUSED):
+#     no MQTYPE-Response, with rfc10029-mqtype yes and no (a second server)
 # ==============================================================================
 set -u
 
@@ -38,8 +42,9 @@ PORT=$(kari_port 0 $((37000 + $$ % 3000)))
 TMP_DIR="$(mktemp -d /tmp/xfr_badvers.XXXXXX)"
 chmod 755 "$TMP_DIR"
 SERVER_PID=""
+SERVER2_PID=""
 FAILED=0
-cleanup() { kari_kill_tree "$SERVER_PID"; rm -rf "$TMP_DIR"; }
+cleanup() { kari_kill_tree "$SERVER_PID"; kari_kill_tree "$SERVER2_PID"; rm -rf "$TMP_DIR"; }
 trap cleanup EXIT INT TERM
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=$((FAILED + 1)); }
@@ -147,6 +152,24 @@ for t in AXFR IXFR; do
     esac
 done
 
+echo "=== the order: OPT -> TSIG -> MQTYPE -> version -> options (as the query path) ==="
+BADSECRET=$(openssl rand -base64 32)
+for t in AXFR IXFR; do
+    ix=""; [ "$t" = IXFR ] && ix="--ixfr-serial 1"
+    # a TSIG that fails comes before a malformed COOKIE: NOTAUTH (RFC 8945 5.2), not FORMERR
+    OUT=$($TQ --port "$PORT" --tcp --name ax.test --type $t $ix --edns-version 0 --opt-data 000a00050102030405 --key "k1:$BADSECRET")
+    case "$OUT" in
+        "rcode=9 "*"opt=0 tsig=error-16") pass "$t, malformed COOKIE, wrong TSIG key: NOTAUTH, BADSIG ($OUT)" ;;
+        *) fail "$t, malformed COOKIE, wrong TSIG key: $OUT" ;;
+    esac
+    # an OPT that cannot be used comes before the TSIG: FORMERR without OPT, signed because the TSIG verifies
+    OUT=$($TQ --port "$PORT" --tcp --name ax.test --type $t $ix --edns-version 0 --opt-data 000a00100102 --key "k1:$SECRET")
+    case "$OUT" in
+        "rcode=1 "*"qd=1 an=0 "*"opt=none tsig=ok") pass "$t, option overruns the OPT RDATA, good TSIG: FORMERR without OPT, signed ($OUT)" ;;
+        *) fail "$t, option overruns the OPT RDATA, good TSIG: $OUT" ;;
+    esac
+done
+
 # well-formed: a client cookie (8 octets) and ECS 192.0.2.0/24 (RFC 7871 6): the transfer goes on
 GOOD=000a000801020304050607080008000700011800c00002
 OUT=$($TQ --port "$PORT" --tcp --name ax.test --type AXFR --edns-version 0 --opt-data "$GOOD" --key "k1:$SECRET")
@@ -165,6 +188,24 @@ case "$OUT" in
     *) fail "AXFR, well-formed options, unsigned: $OUT" ;;
 esac
 
+# MQTYPE-Query (RFC 10029 3.4: a valid query gets an MQTYPE-Response, option 21) in requests that are not served: the TSIG NOTAUTH and the
+# transfer refusals carry no MQTYPE-Response; $1 = port, $2 = label
+MQ=00140002001c                                      # MQTYPE-Query: AAAA
+no_mqtype_response() {
+    for c in "A query, wrong TSIG key, NOTAUTH|9|--name ns1.ax.test --type A --key k1:$BADSECRET" \
+             "TCP AXFR, wrong TSIG key, NOTAUTH|9|--tcp --name ax.test --type AXFR --key k1:$BADSECRET" \
+             "TCP AXFR, unsigned, REFUSED|5|--tcp --name ax.test --type AXFR" \
+             "TCP IXFR, no such zone, REFUSED|5|--tcp --name nx.test --type IXFR --ixfr-serial 1"; do
+        what=${c%%|*}; rest=${c#*|}; rc=${rest%%|*}; args=${rest#*|}
+        OUT=$($TQ --port "$1" $args --edns-version 0 --opt-data $MQ --show-opts)
+        case "$OUT" in
+            "rcode=$rc "*"opt=0 "*) case "$OUT" in *opts=*21*) fail "$2: $what: an MQTYPE-Response: $OUT" ;; *) pass "$2: $what: no MQTYPE-Response ($OUT)" ;; esac ;;
+            *) fail "$2: $what: $OUT" ;;
+        esac
+    done
+}
+no_mqtype_response "$PORT" "rfc10029-mqtype yes"
+
 lg() { i=0; while [ $i -lt 50 ]; do grep -qF -- "$1" "$TMP_DIR/logs/xfer.log" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 for why in "malformed COOKIE option (RFC 7873 5.2.2)" "malformed EDNS Client Subnet option (RFC 7871 6)" \
            "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)" "invalid MQTYPE-Query option (RFC 10029 3.3)" \
@@ -173,6 +214,26 @@ for why in "malformed COOKIE option (RFC 7873 5.2.2)" "malformed EDNS Client Sub
 done
 
 kill -0 "$SERVER_PID" 2>/dev/null && pass "server still running" || fail "server exited"
+
+echo "=== rfc10029-mqtype no: the MQTYPE options are ignored (RFC 6891 6.1.2) in every answer ==="
+PORT2=$(kari_port 1 $((40000 + $$ % 2000)))
+sed -e "s/port $PORT;/port $PORT2;/" -e 's/rfc10029-mqtype yes;/rfc10029-mqtype no;/' -e '/^logging/,/^};/d' "$TMP_DIR/k.conf" > "$TMP_DIR/k2.conf"
+chmod 644 "$TMP_DIR/k2.conf"
+"$KARIDNS" -f "$TMP_DIR/k2.conf" > "$TMP_DIR/server2.log" 2>&1 &
+SERVER2_PID=$!
+i=0
+while [ $i -lt 50 ]; do
+    "$DAG" @127.0.0.1 -p "$PORT2" ns1.ax.test A +short +time=1 +tries=1 2>/dev/null | grep -q 192.0.2.1 && break
+    sleep 0.1; i=$((i + 1))
+done
+no_mqtype_response "$PORT2" "rfc10029-mqtype no"
+OUT=$($TQ --port "$PORT2" --name ns1.ax.test --type A --edns-version 0 --opt-data 00150000 --show-opts)
+case "$OUT" in
+    "rcode=0 "*"an=1 "*) pass "rfc10029-mqtype no: MQTYPE-Response in a query is ignored, the A answer ($OUT)" ;;
+    *) fail "rfc10029-mqtype no: MQTYPE-Response in a query: $OUT" ;;
+esac
+kari_kill_tree "$SERVER2_PID"; SERVER2_PID=""
+
 if [ "$FAILED" -ne 0 ]; then
     echo "=== server log ==="; cat "$TMP_DIR/server.log"
     echo "=== xfer-out log ==="; cat "$TMP_DIR/logs/xfer.log" 2>/dev/null
