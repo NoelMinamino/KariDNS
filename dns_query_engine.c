@@ -614,6 +614,33 @@ STATIC_TEST bool name_exists_in_zone(const zone_image_t *img, const char *name, 
   return domain_name_is_at_or_below(rn, name) && !domain_names_match_ci(rn, name);
 }
 
+/* The parent of a name (text form, absolute: ends in '.'): the name after its first unescaped '.'.  The parent of a top-level name
+ * ("test.") is the root: with to_root the name's own final "." is returned, otherwise NULL (only a walk in the root zone goes up to the
+ * root; in any other zone the apex stops the walk first).  NULL for the root itself.  The result points into name (no copy). */
+static const char *name_parent_text(const char *name, bool to_root) {
+  const char *dot = strchr_unescaped(name, '.');
+  if (!dot || dot == name) return NULL;
+  if (dot[1] != '\0') return dot + 1;
+  return to_root ? dot : NULL;
+}
+
+/* the zone apex is the root (its text is "." or "") */
+static inline bool apex_is_root(const char *apex) {
+  return apex && (apex[0] == '\0' || (apex[0] == '.' && apex[1] == '\0'));
+}
+
+/* "*." followed by the name of the closest encloser (RFC 4592 §2.1.1, RFC 4035 §3.1.3, RFC 5155 §7.2): the wildcard of the root is
+ * "*.", not "*.." (an empty label: no hash, no lookup, a wrong canonical order).  enc_len: the length of encloser.  false = too long. */
+static bool wildcard_at(const char *encloser, size_t enc_len, char *out, size_t out_sz) {
+  if (apex_is_root(encloser)) enc_len = 0;
+  if (enc_len + 3 > out_sz) return false;
+  out[0] = '*';
+  out[1] = '.';
+  memcpy(out + 2, encloser, enc_len);
+  out[2 + enc_len] = '\0';
+  return true;
+}
+
 STATIC_TEST const char *find_closest_encloser(const zone_image_t *img, const char *qname, const char *zone_apex, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag) {
   if (!img || !qname || !zone_apex || img->n_names == 0)
     return zone_apex;
@@ -1559,9 +1586,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (!found) {
       bool dname_found = false;
       const char *dname_parent = current_qname;
-      while ((img->flags & ZONE_IMAGE_F_DNAME) && (dname_parent = strchr_unescaped(dname_parent, '.')) != NULL) {
-        dname_parent++;
-        if (*dname_parent == '\0') break;
+      /* (in the root zone the walk ends at the root: a DNAME at the apex "." redirects every name below it, RFC 6672 §2.3) */
+      const bool root_zone = apex_is_root(db_entry->domain);
+      while ((img->flags & ZONE_IMAGE_F_DNAME) && (dname_parent = name_parent_text(dname_parent, root_zone)) != NULL) {
         uint32_t pid = zone_image_find_name(img, dname_parent);
         if (pid != ZONE_IMAGE_NONE) {
           uint32_t k = img_names[pid].first_rr;
@@ -1591,11 +1618,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               // [RFC 6672 §4.1] 合成名が 255 オクテットを超えるなら、合成 CNAME は含めず、
               // DNAME のみを載せて YXDOMAIN を返す。長さはワイヤ形式で数える (テキストの長さは
               // エスケープの分だけ長い)。
-              size_t prefix_len = dname_parent - current_qname;
+              // RFC 6672 §2.2: the labels of the QNAME left of the owner, followed by the target.  The prefix keeps its last '.'
+              // (with the root as owner, dname_parent is the QNAME's own final "."); a target that is the root adds nothing
+              // (prefix "foo." + target "." is "foo.", not "foo..", which was refused as an empty label: YXDOMAIN).
+              size_t prefix_len = (size_t)(dname_parent - current_qname) + (apex_is_root(dname_parent) ? 1 : 0);
               char synth_name[DNS_NAME_TEXT_SIZE];
               uint8_t synth_wire[256];
               memcpy(synth_name, current_qname, prefix_len);
-              int written = snprintf(synth_name + prefix_len, sizeof(synth_name) - prefix_len, "%s", dname_target);
+              int written = snprintf(synth_name + prefix_len, sizeof(synth_name) - prefix_len, "%s",
+                                     apex_is_root(dname_target) ? "" : dname_target);
               if (written < 0 || (size_t)written >= sizeof(synth_name) - prefix_len ||
                   write_uncompressed_name_ext(synth_wire, 0, sizeof(synth_wire), synth_name, false) < 0) {
                 res[3] = (res[3] & 0xF0) | 6; // YXDOMAIN
@@ -1641,15 +1672,11 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           !name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
         const char *parent = current_qname;
         char wc_name[DNS_NAME_TEXT_SIZE];
-        wc_name[0] = '*';
-        wc_name[1] = '.';
-        while ((parent = strchr_unescaped(parent, '.')) != NULL) {
-          parent++;
-          if (*parent == '\0') break;
+        /* (the root zone's wildcard "*." is tried too, RFC 4592 §2.1.1: in any other zone the apex exists and stops the walk) */
+        while ((parent = name_parent_text(parent, root_zone)) != NULL) {
           size_t parent_len = current_qname_len - (size_t)(parent - current_qname);
-          if (parent_len + 3 > sizeof(wc_name)) break;
+          if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
           wc_found = false;
-          memcpy(&wc_name[2], parent, parent_len + 1);
           uint32_t wc_id = zone_image_find_name(img, wc_name);
           if (wc_id != ZONE_IMAGE_NONE) {
             uint16_t wc_written_types[64];
@@ -1839,13 +1866,11 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
             !name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
           const char *parent = current_qname;
           char wc_name[DNS_NAME_TEXT_SIZE];
-          wc_name[0] = '*'; wc_name[1] = '.';
-          while ((parent = strchr_unescaped(parent, '.')) != NULL) {
-            parent++; if (*parent == '\0') break;
+          const bool root_zone = apex_is_root(db_entry->domain);   /* (the root zone's "*." too, as in phase 4) */
+          while ((parent = name_parent_text(parent, root_zone)) != NULL) {
             size_t parent_len = current_qname_len - (size_t)(parent - current_qname);
-            if (parent_len + 3 > sizeof(wc_name)) break;
+            if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
             bool wcx_found = false;
-            memcpy(&wc_name[2], parent, parent_len + 1);
             uint32_t wc_id = zone_image_find_name(img, wc_name);
             if (wc_id != ZONE_IMAGE_NONE) {
               int ww = emit_rrset(img, wc_id, current_qname, qtx, qclass, &flt, qtx_mode,
@@ -1943,8 +1968,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           const char *encloser = find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag);
           if (encloser) {
             char wc_name[DNS_NAME_TEXT_SIZE];
-            snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
-            uint32_t wc_id = zone_image_find_name(img, wc_name);
+            uint32_t wc_id = wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name)) ? zone_image_find_name(img, wc_name)
+                                                                                               : ZONE_IMAGE_NONE;
             if (wc_id != ZONE_IMAGE_NONE) {
               uint32_t rk = zone_image_rrset_next(img, wc_id, 47, zone_image_name_first_rr(img, wc_id));
               if (rk == ZONE_IMAGE_NONE && nsec_signed) note_denial_gap(db_entry, wc_name, "NSEC of the wildcard owner (RFC 4035 3.1.3.4)");
@@ -1995,8 +2020,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           const char *encloser = find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag);
           if (encloser) {
             char wc_name[DNS_NAME_TEXT_SIZE];
-            int written = snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
-            if (written > 0 && (size_t)written < sizeof(wc_name)) {
+            if (wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name))) {
               if (cover == ZONE_IMAGE_NONE || !nsec_covers_name(img, cover, wc_name)) {
                 uint32_t wc_cover = find_covering_nsec(img, wc_name);
                 if (wc_cover == ZONE_IMAGE_NONE && nsec_signed) note_denial_gap(db_entry, wc_name, "NSEC that covers the wildcard (RFC 4035 3.1.3.2)");
@@ -2049,9 +2073,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
 
           if (!all_matched && !nsec_failed) {
             char wc_name[DNS_NAME_TEXT_SIZE];
-            snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
             char wc_hash[64];
-            if (compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
+            if (wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name)) &&
+                compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
               uint32_t wc_rec = find_matching_nsec3(img, n3.chain, wc_hash, db_entry->domain);
               if (wc_rec == ZONE_IMAGE_NONE) note_denial_gap(db_entry, wc_name, "NSEC3 that matches the wildcard (RFC 5155 7.2.5)");
               if (wc_rec != ZONE_IMAGE_NONE) {
@@ -2116,9 +2140,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           }
 
           char wc_name[DNS_NAME_TEXT_SIZE];
-          snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
           char wc_hash[64];
-          if (!nsec_failed && compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
+          if (!nsec_failed && wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name)) &&
+              compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
             uint32_t wc_cover = find_covering_nsec3(img, n3.chain, wc_hash);
             /* (a wildcard that exists at a closest provable encloser above the closest encloser cannot be covered: no proof can be
              * made, and signing again would not change that; not a gap) */
