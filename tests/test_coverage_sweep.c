@@ -2064,16 +2064,16 @@ static void test_ecs_cookie_rrl_dnstap_edges(void) {
         uint8_t rb[64]; for (size_t i = 0; i < sizeof(rb); i++) rb[i] = (uint8_t)(i % 5 == 0 ? 3 : 'a' + i % 26);
         rb[0] = (uint8_t)(cut % 4);
         char **res = NULL; int rc2 = 0;
-        (void)unpack_trusted_resolvers_rdata(rb, cut, &res, &rc2);
+        (void)unpack_trusted_resolvers_rdata(rb, cut, &res, &rc2, NULL);
         for (int i = 0; i < rc2; i++) free(res[i]);
         free(res);
         tinydns_location_entry_t *locs = NULL; int lc = 0;
         rb[2] = (uint8_t)(cut * 3 % 40);
-        (void)unpack_tinydns_loc_rdata(rb, cut, &locs, &lc);
+        (void)unpack_tinydns_loc_rdata(rb, cut, &locs, &lc, NULL);
         free(locs);
     }
-    { char **r = NULL; int c = 0; assert(!unpack_trusted_resolvers_rdata(NULL, 1, &r, &c)); uint8_t z0 = 0; assert(unpack_trusted_resolvers_rdata(&z0, 1, &r, &c)); }
-    { tinydns_location_entry_t *l = NULL; int c = 0; assert(!unpack_tinydns_loc_rdata(NULL, 3, &l, &c)); }
+    { char **r = NULL; int c = 0; assert(!unpack_trusted_resolvers_rdata(NULL, 1, &r, &c, NULL)); uint8_t z0 = 0; assert(unpack_trusted_resolvers_rdata(&z0, 1, &r, &c, NULL)); }
+    { tinydns_location_entry_t *l = NULL; int c = 0; assert(!unpack_tinydns_loc_rdata(NULL, 3, &l, &c, NULL)); }
 
     /* ---- tag resolution through zone / cfg / zcfg with parsed and string CIDRs ---- */
     zone_arena_t za; memset(&za, 0, sizeof(za)); zone_arena_init(&za);

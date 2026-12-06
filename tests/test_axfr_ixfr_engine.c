@@ -8717,6 +8717,67 @@ static void test_sr_i3_tagdef_limits(void) {
     printf("  -> I3 passed.\n");
 }
 
+/* F-60: ECS_TRUSTED and TINYDNS_LOCDEF records (class 65302) have a limit too (XFR_ECS_TRUSTED_MAX resolvers, XFR_TAGDEF_MAX locations, the bound
+ * the zone image keeps to), their arrays grow geometrically, and the trusted list is no longer parsed again for every record (once, when the
+ * image is made) */
+static void test_sr_f60_trusted_locdef_limits(void) {
+    printf("[TEST] AXFR/IXFR: F-60 ECS_TRUSTED / TINYDNS_LOCDEF: at most 4096, arrays grow geometrically, no parse per record...\n");
+    static uint8_t pkt[70000];
+    for (int mode = 0; mode < 2; mode++) {     /* 0: ECS_TRUSTED (one resolver per record), 1: TINYDNS_LOCDEF */
+        zone_arena_t standby;
+        zone_arena_init(&standby);
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_extended_mode = true;
+        int rc = 0, n = 0;
+        while (rc == 0 && n < 4200) {
+            size_t off = sr_hdr(pkt, 1, 0, 100);
+            for (int k = 0; k < 100; k++, n++) {
+                uint8_t rd[32];
+                size_t l = 0;
+                if (mode == 0) {
+                    rd[l++] = 1;                                  /* one resolver */
+                    int w = snprintf((char *)rd + l + 1, sizeof(rd) - l - 1, "10.%d.%d.0/24", (n >> 8) & 255, n & 255);
+                    rd[l++] = (uint8_t)w;
+                    l += (size_t)w;
+                } else {
+                    rd[l++] = (uint8_t)('a' + n % 26); rd[l++] = (uint8_t)('a' + (n / 26) % 26);
+                    rd[l++] = 24; rd[l++] = 10; rd[l++] = (uint8_t)(n >> 8); rd[l++] = (uint8_t)n; rd[l++] = 0;
+                }
+                off = sr_put(pkt, sizeof(pkt), off, "tags.example.com.", mode == 0 ? DNS_TYPE_KARIDNS_ECS_TRUSTED : DNS_TYPE_KARIDNS_TINYDNS_LOCDEF,
+                             DNS_CLASS_KARIDNS_EXT, rd, l);
+            }
+            rc = parse_xfr_packet(pkt, off, &standby, NULL, &s, "example.com.");
+            int cnt = mode == 0 ? standby.bind_ecs_trusted_resolver_count : standby.location_count;
+            int cap = mode == 0 ? s.trusted_cap : s.locdef_cap;
+            if (rc == 0) assert(cap >= cnt && cap <= 2 * cnt);
+            if (rc == 0 && mode == 0) assert(standby.bind_ecs_trusted_resolvers_parsed == NULL);   /* parsed once, by the image */
+        }
+        /* the 41st packet (records 4001..4100) holds the 4097th: the transfer fails there */
+        assert(rc == -1 && n == 4100);
+        zone_arena_destroy(&standby);
+    }
+    {   /* 9 records of one trusted resolver each leave a capacity of 16, not 9 */
+        zone_arena_t standby;
+        zone_arena_init(&standby);
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_extended_mode = true;
+        size_t off = sr_hdr(pkt, 1, 0, 9);
+        for (int k = 0; k < 9; k++) {
+            uint8_t rd[16] = { 1, 11 };
+            memcpy(rd + 2, "192.0.2.0/2", 11);
+            rd[12] = (uint8_t)('0' + k % 10);
+            rd[1] = 12;
+            off = sr_put(pkt, sizeof(pkt), off, "tags.example.com.", DNS_TYPE_KARIDNS_ECS_TRUSTED, DNS_CLASS_KARIDNS_EXT, rd, 14);
+        }
+        assert(parse_xfr_packet(pkt, off, &standby, NULL, &s, "example.com.") == 0);
+        assert(standby.bind_ecs_trusted_resolver_count == 9 && s.trusted_cap == 16);
+        zone_arena_destroy(&standby);
+    }
+    printf("  -> F-60 passed.\n");
+}
+
 static void test_sr_i4_long_escaped_apex(void) {
     printf("[TEST] AXFR/IXFR: I4 an apex name of 253 octets with escapes (996 characters of text) ends the transfer...\n");
     char apex[1100];
@@ -9536,6 +9597,7 @@ int main(void) {
     test_sr_i2_size_limits();
     test_sr_i2_tsig_unsigned_run();
     test_sr_i3_tagdef_limits();
+    test_sr_f60_trusted_locdef_limits();
     test_sr_i4_long_escaped_apex();
     test_sr_s_i1_record_class();
     test_sr_i5_txt_many_strings();

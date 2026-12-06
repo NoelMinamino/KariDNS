@@ -230,6 +230,7 @@ typedef struct {
   uint64_t max_bytes;
   uint64_t tagdef_cidrs;    /* I3: CIDRs read in LOC_TAGDEF / ECS_TAGDEF records so far (XFR_TAGDEF_CIDR_MAX) */
   int loc_tagdef_cap, ecs_tagdef_cap; /* I3: the capacity of the builder's tag arrays (unpack_tag_def_rdata() grows them geometrically) */
+  int trusted_cap, locdef_cap;        /* F-60: the same for the ECS trusted resolvers and the tinydns locations */
   /* I4: an escaped apex name can take up to DNS_NAME_TEXT_SIZE - 1 characters in text form */
   char initial_soa_name[DNS_NAME_TEXT_SIZE];
   bool is_extended_mode;
