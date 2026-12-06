@@ -296,9 +296,10 @@ transaction after its own writes; null when the database has no
 \fBkaridns_zone_state\fR. The signer stores it as
 \fBkaridns_signer_state.signed_generation\fR: the zone waits for the signer
 while its generation is another (karidns-signer.md). PostgreSQL: the transaction
-is REPEATABLE READ, so a writer that bumped the zone after its snapshot makes it
-fail (exit status 3), and a later one grows the generation past this value;
-SQLite3 has one writer at a time.
+is REPEATABLE READ, so a writer that commits after its snapshot and changed the
+zone before this write did makes it fail (exit status 3), and one that changes
+the zone after this write waits for its COMMIT and grows the generation past
+this value; SQLite3 has one writer at a time.
 .IP \(bu 2
 With \fBchanged\fR true there is no other key but \fBzone\fR and \fBcommitted\fR
 (false). A dry run gives the same numbers with \fBcommitted\fR false.

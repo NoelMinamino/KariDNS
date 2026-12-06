@@ -621,9 +621,11 @@ that was stopped or restarting then (or found the log pruned) never signed it,
 and a start of the server or the loader served it unsigned until the zone was
 signed again for another reason. The generation has no such gap: a writer that
 commits after the signature grows it past \fBsigned_generation\fR whenever its
-transaction began, and on PostgreSQL a writer that commits between the snapshot
-of the signature and its write makes the signature fail (a serialization
-failure, exit status 3: the zone is signed again). A row without
+transaction began, and on PostgreSQL any writer that commits after the snapshot
+of the signature and changes the zone before the signature has written to it
+makes the signature fail (a serialization failure, exit status 3: the zone is
+signed again); one that changes the zone after that waits for the signature's
+COMMIT and then grows the generation past it. A row without
 \fBsigned_generation\fR (written by 0.6, or a database without the column) keeps
 the time rule (on PostgreSQL \fBsigned_at\fR is the server's time, the clock of
 \fBchanged_at\fR) until the zone is signed again. Without the column the signer

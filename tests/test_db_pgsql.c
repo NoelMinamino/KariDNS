@@ -1040,7 +1040,7 @@ static void test_signer_waiting(void) {
       "(9004, to_timestamp(0), 7), (9005, to_timestamp(0), 6)");
     /* 0.7, the generation (signed_generation): 7 signed at the generation it has, with a signed_at that the time rule would take for older than its changes: does not
      * wait.  8 a writer whose transaction began before the signature (its now(), the changed_at of its rows, is older than signed_at) commits an edit after it, the SOA
-     * serial as the signer wrote it: waits (the time rule missed it: the defect).  9 a writer commits an edit between the snapshot of the signature and its write: the
+     * serial as the signer wrote it: waits (the time rule missed it: the defect).  9 a writer commits an edit after the snapshot of the signature, before its write: the
      * signature fails with a serialization failure (40001), and the zone, signed before at the older generation, waits. */
     Q("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (9007, 'X-KARIDNS-SIGNER', '1'), (9008, 'X-KARIDNS-SIGNER', '1'), (9009, 'X-KARIDNS-SIGNER', '1')");
     Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 9007, to_timestamp(0), 7, generation FROM karidns_zone_state WHERE domain_id = 9007");

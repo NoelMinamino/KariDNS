@@ -419,16 +419,22 @@ test('0.7: a database without karidns_signer_state.signed_generation: the older 
     db.open();
     try {
       assert.equal(db.hasGeneration, false);
-      assert.match(db.missingGeneration, /karidns_signer_state has no column signed_generation in .*p\.sqlite3 \(a database made before 0\.7: apply db\/karidns_ext_signed_generation\.sqlite3\.sql once\)/);
+      assert.match(db.missingGeneration, /karidns_signer_state has no column signed_generation in .*p\.sqlite3 \(a database made before 0\.7: apply db\/karidns_ext_signed_generation\.sqlite3\.sql once; the signer uses it from its next catch-up scan\)/);
       await db.recordSuccess(a, { signedAt: 2000, serial: 1, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: 5 });
       assert.equal(raw.prepare('SELECT signed_serial AS s FROM karidns_signer_state WHERE domain_id = ?').get(a).s, 1);
       raw.exec('DELETE FROM karidns_changes');
       assert.deepEqual(await db.catchUp(), []);
       raw.exec(`INSERT INTO karidns_changes (domain_id, changed_at) VALUES (${a}, 2001)`);
       assert.deepEqual(await db.catchUp(), [a]);
+      // db/karidns_ext_signed_generation.sqlite3.sql applied while the signer runs: the next catch-up scan uses the column, and the signer writes it
+      raw.exec(fs.readFileSync(new URL('../../db/karidns_ext_signed_generation.sqlite3.sql', import.meta.url), 'utf8'));
+      await db.catchUp();
+      assert.equal(db.hasGeneration, true);
+      assert.equal(db.missingGeneration, null);
+      await db.recordSuccess(a, { signedAt: 3000, serial: 1, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: 7 });
+      assert.equal(raw.prepare('SELECT signed_generation AS g FROM karidns_signer_state WHERE domain_id = ?').get(a).g, 7);
     } finally { db.close(); }
-    // db/karidns_ext_signed_generation.sqlite3.sql gives the column back (once; a second time it fails and changes nothing)
-    raw.exec(fs.readFileSync(new URL('../../db/karidns_ext_signed_generation.sqlite3.sql', import.meta.url), 'utf8'));
+    // (once: a second time it fails and changes nothing)
     assert.throws(() => raw.exec(fs.readFileSync(new URL('../../db/karidns_ext_signed_generation.sqlite3.sql', import.meta.url), 'utf8')), /duplicate column name: signed_generation/);
     const db2 = new SqliteDb({ file, sqlite, sleepFn: async () => {} });
     db2.open();

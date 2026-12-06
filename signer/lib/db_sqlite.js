@@ -171,16 +171,20 @@ export class SqliteDb {
           throw new Error(`table ${t} does not exist in ${this.file} (apply db/karidns_ext.sqlite3.sql)`);
         }
       }
-      // 0.7: karidns_signer_state.signed_generation and karidns_zone_state (catchUp()); without them the older rule of signed_at, and a warning (cli.js openDb)
-      this.hasGeneration = this.db.prepare("SELECT 1 FROM pragma_table_info('karidns_signer_state') WHERE name = 'signed_generation'").get() !== undefined
-        && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'karidns_zone_state'").get() !== undefined;
-      this.missingGeneration = this.hasGeneration ? null : `karidns_signer_state has no column signed_generation in ${this.file} (a database made before 0.7: `
-        + 'apply db/karidns_ext_signed_generation.sqlite3.sql once); until then a zone counts as changed since its signature by the time of the change, '
-        + 'which can miss a change written around the time of a signature';
+      this.lookGeneration();
     } catch (e) {
       this.close();
       throw e;
     }
+  }
+
+  // (as db_pg.js: looked at by open() and again by every catchUp())
+  lookGeneration() {
+    this.hasGeneration = this.db.prepare("SELECT 1 FROM pragma_table_info('karidns_signer_state') WHERE name = 'signed_generation'").get() !== undefined
+      && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'karidns_zone_state'").get() !== undefined;
+    this.missingGeneration = this.hasGeneration ? null : `karidns_signer_state has no column signed_generation in ${this.file} (a database made before 0.7: `
+      + 'apply db/karidns_ext_signed_generation.sqlite3.sql once; the signer uses it from its next catch-up scan); until then a zone counts as changed since its '
+      + 'signature by the time of the change, which can miss a change written around the time of a signature';
   }
 
   close() {
@@ -302,6 +306,7 @@ export class SqliteDb {
   // the zones the change log cannot tell us about (start, a log that was pruned past our position): signer zones without a state row, and zones
   // that changed after they were signed (the change log, or the serial of the SOA)
   async catchUp() {
+    this.lookGeneration();
     const a = this.db.prepare(`SELECT d.id FROM domains d JOIN domainmetadata m ON m.domain_id = d.id AND m.kind = 'X-KARIDNS-SIGNER' AND m.content = '1'
       WHERE NOT EXISTS (SELECT 1 FROM karidns_signer_state s WHERE s.domain_id = d.id)`).all();
     // (as db_pg.js: the generation where signed_generation is set, else the time of the change log rows, which misses a change written between the COMMIT of

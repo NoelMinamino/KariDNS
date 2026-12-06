@@ -45,12 +45,7 @@ export class PgDb {
       const r = await this.c.query('SELECT to_regclass($1) IS NOT NULL AS ok', [t]);
       if (!r.rows[0].ok) throw new Error(`table ${t} does not exist (apply db/karidns_ext.pgsql.sql${this.schema ? ` in the schema ${this.schema}` : ''})`);
     }
-    // 0.7: karidns_signer_state.signed_generation and karidns_zone_state (catchUp()); without them the older rule of signed_at, and a warning (cli.js openDb)
-    const g = await this.c.query(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'signed_generation'
-      AND attnum > 0 AND NOT attisdropped) AND to_regclass('karidns_zone_state') IS NOT NULL AS ok`);
-    this.hasGeneration = g.rows[0].ok === true;
-    this.missingGeneration = this.hasGeneration ? null : `karidns_signer_state has no column signed_generation (a database made before 0.7: apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}); `
-      + 'until then a zone counts as changed since its signature by the time of the change, which misses a writer whose transaction began before a signature and committed after it';
+    await this.lookGeneration((t) => this.c.query(t));
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
   }
@@ -62,6 +57,17 @@ export class PgDb {
     this.c = null;
     this.l = null;
     this.wake();
+  }
+
+  // 0.7: karidns_signer_state.signed_generation and karidns_zone_state exist (recordSuccess(), catchUp()); without them the older rule of signed_at, and a
+  // warning (cli.js openDb).  Looked at by open() and again by every catchUp(), so that a column added while the signer runs is used from the next scan on.
+  async lookGeneration(run = (t) => this.query(t)) {
+    const g = await run(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'signed_generation'
+      AND attnum > 0 AND NOT attisdropped) AND to_regclass('karidns_zone_state') IS NOT NULL AS ok`);
+    this.hasGeneration = g.rows[0]?.ok === true;
+    this.missingGeneration = this.hasGeneration ? null : `karidns_signer_state has no column signed_generation (a database made before 0.7: apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}; `
+      + 'the signer uses it from its next catch-up scan); until then a zone counts as changed since its signature by the time of the change, which misses a writer whose '
+      + 'transaction began before a signature and committed after it';
   }
 
   wake() {
@@ -194,6 +200,7 @@ export class PgDb {
   }
 
   async catchUp() {
+    await this.lookGeneration();
     const a = await this.query(`SELECT d.id FROM domains d JOIN domainmetadata m ON m.domain_id = d.id AND upper(m.kind) = 'X-KARIDNS-SIGNER' AND m.content = '1'
       WHERE NOT EXISTS (SELECT 1 FROM karidns_signer_state s WHERE s.domain_id = d.id)`);
     // changed since the signature: the zone generation is not the one the signature left (0.7, signed_generation: a writer grows it under the lock of the row

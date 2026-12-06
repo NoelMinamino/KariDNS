@@ -306,4 +306,7 @@ WARNING after it means the default keeps only part of the zones in memory; set `
   clocks (docs/karidns.md "Upgrade and downgrade").
 - **Database**: the SQL files only add objects (`auth.preferences`, `group_tokens()`, grants, the column
   `karidns_signer_state.signed_generation`) that 0.6 ignores; a schema rollback is not needed. Restore from the backup of step 1 if you changed data.
+  When a 0.6 `karidns-signer` runs on a database that a 0.7 signer wrote while a 0.7 server (loader) still reads it, run
+  `UPDATE karidns_signer_state SET signed_generation = NULL;` first: the 0.6 signer does not update the column, so the 0.7 loader
+  would hold those zones (waiting for the signer) until a 0.7 signer signs them again.
 - **WebAdmin**: rotate-key writes `totp.key.old`; to go back keep the key file that matches the database.

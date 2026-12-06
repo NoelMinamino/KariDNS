@@ -366,8 +366,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   change in the change log (stopped or restarting then, or a pruned log) never signed it, and a start of the server or the loader served it unsigned (store: instead
   of the signed image) until the signer signed the zone again, maybe days later. `karidns-zone import --signer` now reports the zone generation its transaction left
   (`"generation"` in the `signer` JSON), the signer stores it in the new column `karidns_signer_state.signed_generation`, and a zone waits while its generation is
-  another (the generation grows under the row lock with every later change, whenever the writer began; a writer that commits between the snapshot of the signature and
-  its write makes the signature fail and run again). A row without the generation (0.6) keeps the time rule until the zone is signed again. The SOA serial rule is
+  another (the generation grows under the row lock with every later change, whenever the writer began; a writer that commits after the snapshot of the signature and
+  reached the zone's generation row before it makes the signature fail and run again, one that reaches the row after it waits for its COMMIT). A row without the generation (0.6) keeps the time rule until the zone is signed again. The SOA serial rule is
   unchanged. Upgrade: PostgreSQL, apply `db/karidns_ext.pgsql.sql` again; SQLite3, apply `db/karidns_ext_signed_generation.sqlite3.sql` once (docs/UPGRADING.md);
   without the column the signer warns at every start and keeps the old rule.
 - **A full pass of the database no longer serves a zone that waits for karidns-signer unsigned** (#417): the Backend dropped the signer-wait mark (KDB_EF_HOLD) of the entries of a

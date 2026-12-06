@@ -74,7 +74,7 @@ test('open: a database without karidns_signer_state.signed_generation (0.6): the
   const db = new PgDb({ Client: FakeClient, conn: {}, schema: 'ks' });
   await db.open();
   assert.equal(db.hasGeneration, false);
-  assert.match(db.missingGeneration, /karidns_signer_state has no column signed_generation \(a database made before 0\.7: apply db\/karidns_ext\.pgsql\.sql again in the schema ks\)/);
+  assert.match(db.missingGeneration, /karidns_signer_state has no column signed_generation \(a database made before 0\.7: apply db\/karidns_ext\.pgsql\.sql again in the schema ks; the signer uses it from its next catch-up scan\)/);
   assert.match(db.missingGeneration, /misses a writer whose transaction began before a signature and committed after it/);
 });
 
@@ -197,8 +197,12 @@ test('markDue goes in chunks, never later than it is', async () => {
 test('catch-up and signer zones', async () => {
   const { db, main } = await open();
   let n = 0;
-  FakeClient.script = () => ({ rows: ++n === 1 ? [{ id: 1 }, { id: 2 }] : n === 2 ? [{ id: 2 }, { id: 3 }] : [{ id: 4 }] });
+  let gen = true;                                 // what the look for signed_generation answers
+  FakeClient.script = (t) => (/attname = 'signed_generation'/.test(t) ? { rows: [{ ok: gen }] }
+    : { rows: ++n === 1 ? [{ id: 1 }, { id: 2 }] : n === 2 ? [{ id: 2 }, { id: 3 }] : [{ id: 4 }] });
   assert.deepEqual((await db.catchUp()).sort(), [1, 2, 3, 4]);
+  // 0.7: every scan looks for the column again (a column added while the signer runs is used from the next scan on)
+  assert.match(main.log.shift()[0], /attname = 'signed_generation'/);
   assert.match(main.log[0][0], /NOT EXISTS \(SELECT 1 FROM karidns_signer_state/);
   // 0.7: changed since the signature = another generation than signed_generation; the time rule only for a row without it
   assert.match(main.log[1][0], /WHERE s\.signed_generation IS NOT NULL AND coalesce\(\(SELECT z\.generation FROM karidns_zone_state z WHERE z\.domain_id = s\.domain_id\), 0\) <> s\.signed_generation UNION /);
@@ -208,11 +212,17 @@ test('catch-up and signer zones', async () => {
   assert.match(main.log[2][0], /~ '\^\[0-9\]\{1,10\}\$'/);
   assert.match(main.log[2][0], /AND NOT coalesce\(r\.disabled, false\)/);
   main.log.length = 0;
-  db.hasGeneration = false;                       // (a database without the column: the time rule for every row, as before 0.7)
+  gen = false;                                    // (a database without the column: the time rule for every row, as before 0.7, and the warning)
   n = 0;
   await db.catchUp();
+  assert.equal(db.hasGeneration, false);
+  assert.match(db.missingGeneration, /the signer uses it from its next catch-up scan/);
+  main.log.shift();
   assert.match(main.log[1][0], /^SELECT DISTINCT s\.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c\.domain_id = s\.domain_id WHERE s\.signed_at IS NOT NULL AND c\.changed_at > extract\(epoch FROM s\.signed_at\)$/);
-  db.hasGeneration = true;
+  gen = true;                                     // the column was added while the signer ran: the next scan uses it
+  await db.catchUp();
+  assert.equal(db.hasGeneration, true);
+  assert.equal(db.missingGeneration, null);
   main.log.length = 0;
   FakeClient.script = () => ({ rows: [{ id: 9, name: 'z.test' }] });
   assert.deepEqual(await db.signerZones(Array.from({ length: 5001 }, (_, i) => i)), [{ id: 9, name: 'z.test' }, { id: 9, name: 'z.test' }]);
