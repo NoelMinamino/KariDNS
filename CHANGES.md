@@ -216,7 +216,7 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
-- **WebAdmin, the external audit of 0.7**:
+- **WebAdmin, the external audit of 0.7** (#419):
   - the input of every `karidns-zone apply` run of the API is bounded (a few hundred octets of `$GENERATE` made a million records and gigabytes of
     memory): the new setting `max-input-records` (default 20000; a run costs about 6 KB a record) goes to `karidns-zone apply --max-records N`; the zone
     parser reads the text with N as its `max-records` (it stops far over it) and the text is refused when it has more than N records after the records out
