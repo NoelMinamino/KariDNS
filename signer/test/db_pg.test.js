@@ -239,12 +239,12 @@ test('0.7: the change log is read in pages, the cursor moves when a drain ends, 
     return { rows: w.length ? w.map((r) => ({ xmin, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, seq: null, domainId: null, xid: null }] };
   };
   let r = await db.changesSince('500');
-  assert.match(main.log.at(-2)[0], /WHERE xid >= \$1::xid8 AND seq > \$2::bigint ORDER BY seq LIMIT \$3/);
-  assert.deepEqual(main.log.at(-2)[1], ['500', '0', 2]);
+  assert.match(main.log.at(-2)[0], /WHERE xid >= \$1::xid8 AND seq > \$2::bigint AND \(seq > \$4::bigint OR .* ORDER BY seq LIMIT \$3/);
+  assert.deepEqual(main.log.at(-2)[1], ['500', '0', 2, '0', null], 'nothing handed out before: every row (hw 0, no snapshot)');
   assert.deepEqual([r.rows.map((x) => x.seq), r.more, r.cursor, r.gap], [[1, 2], true, '500', false], 'a full page: more, the cursor stays');
   xmin = '520';
   r = await db.changesSince('500');
-  assert.deepEqual(last(main)[1], ['500', '2', 2], 'the next page starts after the last seq');
+  assert.deepEqual(last(main)[1], ['500', '2', 2, '0', null], 'the next page starts after the last seq');
   assert.deepEqual([r.rows.map((x) => x.seq), r.more, r.cursor], [[3], false, '510'], 'the drain ends: the xmin of its first page');
   r = await db.changesSince('510');
   assert.deepEqual([r.rows, r.more, r.cursor, r.gap], [[], false, '520', false]);
@@ -255,6 +255,71 @@ test('0.7: the change log is read in pages, the cursor moves when a drain ends, 
   assert.deepEqual([r.rows.map((x) => x.seq), r.gap], [[40], true]);
   r = await db.changesSince('999');
   assert.equal(r.gap, true, 'a cursor from the future');
+});
+
+// the parameters of the last read of the change log (the gap check may come after it)
+const cq = (c) => c.log.filter(([t]) => /pg_snapshot_xip/.test(t)).at(-1)[1];
+
+// a fake karidns_changes that applies the visibility rules: rows of transactions in `open` are not seen, the snapshot is xmin:xmax:xip
+function snapLog() {
+  const s = { log: [], open: new Set(), next: 600, queries: 0, served: 0 };
+  s.xmin = () => String(s.open.size ? Math.min(...[...s.open].map(Number)) : s.next);
+  s.snap = () => `${s.xmin()}:${s.next}:${[...s.open].sort().join(',')}`;
+  const seenBy = (snap, xid) => {
+    const [xn, xx, xip] = snap.split(':');
+    const x = BigInt(xid);
+    return x < BigInt(xn) || (x < BigInt(xx) && !xip.split(',').includes(xid));
+  };
+  s.script = (text, p) => {
+    if (/min\(seq\)/.test(text)) return { rows: [{ mn: '1', below: true }] };
+    s.queries++;
+    const w = s.log.filter((r) => !s.open.has(r.xid) && BigInt(r.xid) >= BigInt(p[0]) && r.seq > Number(p[1])
+      && (r.seq > Number(p[3]) || (p[4] !== null && !seenBy(p[4], r.xid)))).slice(0, p[2]);
+    s.served += w.length;
+    const xmin = s.xmin(), snap = s.snap();
+    return { rows: w.length ? w.map((r) => ({ xmin, snap, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, snap, seq: null, domainId: null, xid: null }] };
+  };
+  return s;
+}
+
+test('0.7: a long transaction holds the cursor, but the rows handed out are not read again (external audit F-50)', async () => {
+  const { db, main } = await open();
+  const s = snapLog();
+  FakeClient.script = s.script;
+  // xid 600 is open and took seq 1; 601 and 602 committed (seq 2, 3)
+  s.open.add('600');
+  s.log.push({ seq: 1, xid: '600', d: 10 }, { seq: 2, xid: '601', d: 11 }, { seq: 3, xid: '602', d: 12 });
+  s.next = 603;
+  let r = await db.changesSince('600');
+  assert.deepEqual([r.rows.map((x) => x.seq), r.cursor], [[2, 3], '600'], 'the committed rows; the cursor stays at the open transaction');
+  s.served = 0;
+  for (let i = 0; i < 3; i++) {
+    r = await db.changesSince(r.cursor);
+    assert.deepEqual(r.rows, []);
+    assert.deepEqual(cq(main).slice(3), ['3', '600:603:600'], 'the next drain names what was handed out: seq up to 3 and the snapshot it was read in');
+  }
+  assert.equal(s.served, 0, 'polls while the transaction stays open read no row again (before: seq 2 and 3 at every poll)');
+  // a new commit is read, once
+  s.log.push({ seq: 4, xid: '603', d: 13 });
+  s.next = 604;
+  r = await db.changesSince(r.cursor);
+  assert.deepEqual(r.rows.map((x) => x.seq), [4]);
+  // the open transaction commits: its row (seq 1, below everything handed out) is read, because the snapshot had seen it running
+  s.open.delete('600');
+  s.served = 0;
+  r = await db.changesSince(r.cursor);
+  assert.deepEqual([r.rows.map((x) => x.seq), r.cursor, s.served], [[1], '604', 1]);
+  // a drain that ends in a gap forgets what it knew: the next one reads every row from its cursor
+  db.done = { cursor: '604', hw: '4', snap: '604:604:' };
+  FakeClient.script = (text, p) => (/min\(seq\)/.test(text) ? { rows: [{ mn: '7', below: false }] } : s.script(text, p));
+  r = await db.changesSince('604');
+  assert.equal(r.gap, true);
+  assert.equal(db.done, null);
+  // a cursor that is not the one the last drain ended at uses nothing of it
+  db.done = { cursor: '1', hw: '4', snap: '1:1:' };
+  FakeClient.script = s.script;
+  await db.changesSince('604');
+  assert.deepEqual(cq(main).slice(3), ['0', null]);
 });
 
 test('waiting for a change: a notification wakes it, so does the timeout, close releases every waiter', async () => {

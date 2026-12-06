@@ -1803,25 +1803,37 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
     if (!c->has_changes) return need_schema3(c, "changes_page", "karidns_changes");
     /* The window: `limit` log rows of the transactions at or above the drain's floor (xid >= cursor) with seq above the drain's progress, one entry per
      * domain (its highest seq), the domain's existence and the snapshot's xmin from the same statement (x is always one row, so the xmin comes even
-     * when the window is empty); mn, mx and cnt describe the whole window; xl and xh are the lowest and highest xid of the domain's rows in the window (the loader's cover marks, cov_range()). */
+     * when the window is empty); mn, mx and cnt describe the whole window; xl and xh are the lowest and highest xid of the domain's rows in the window (the loader's cover marks, cov_range()).
+     * Of the rows the drains before delivered (db_change_pos_t hw, snap) only those of the transactions their snapshot did not see committed are read
+     * again (external audit F-50: while a long transaction held the xmin, every drain read every row since then once more): seq above hw, or an xid
+     * that snapshot saw running (pg_snapshot_xip) or not yet begun (>= pg_snapshot_xmax).  hw 0 and snap NULL: every row (seq > 0). */
     static const char sql[] =
-        "WITH w AS (SELECT seq, domain_id, xid::text::bigint AS xi FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint ORDER BY seq LIMIT $3::bigint), "
+        "WITH w AS (SELECT seq, domain_id, xid::text::bigint AS xi FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint "
+        "AND (seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) ORDER BY seq LIMIT $3::bigint), "
         "a AS (SELECT domain_id, seq, min(seq) OVER () AS mn, max(seq) OVER () AS mx, count(*) OVER () AS cnt, "
         "max(seq) OVER (PARTITION BY domain_id) AS dm, min(xi) OVER (PARTITION BY domain_id) AS xl, max(xi) OVER (PARTITION BY domain_id) AS xh FROM w), "
-        "x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm) "
-        "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh "
+        "x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, pg_current_snapshot()::text AS sn) "
+        "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn "
         "FROM x LEFT JOIN a ON a.seq = a.dm ORDER BY a.seq";
-    char p1[32], p2[32], p3[32];
+    const bool known = pos->hw > 0 && pos->snap[0] != '\0';
+    char p1[32], p2[32], p3[32], p4[32];
     snprintf(p1, sizeof(p1), "%llu", (unsigned long long)pos->cursor);
     snprintf(p2, sizeof(p2), "%llu", (unsigned long long)pos->seq);
     snprintf(p3, sizeof(p3), "%u", limit);
-    const char *pv[3] = { p1, p2, p3 };
+    snprintf(p4, sizeof(p4), "%llu", known ? (unsigned long long)pos->hw : 0ull);
+    const char *pv[5] = { p1, p2, p3, p4, known ? pos->snap : NULL };
     PGresult *r = NULL;
-    int ret = rs_exec(c, RS_CHANGES, sql, 3, pv, &r, "changes_page");
+    int ret = rs_exec(c, RS_CHANGES, sql, 5, pv, &r, "changes_page");
     if (ret != 0) return ret;
     bool first = pos->seq == 0, bad = false;
     uint64_t xmin = cell_u64(c, r, 0, 6, &bad);
     uint64_t settle = first ? xmin : pos->settle;
+    if (first) {                                                   /* this drain's snapshot, for the next drain ("" when it does not fit: that one reads every row) */
+        const char *sn = PQgetisnull(r, 0, 9) ? "" : PQgetvalue(r, 0, 9);
+        const size_t sl = strlen(sn);
+        if (sl < sizeof(pos->snap_next)) memcpy(pos->snap_next, sn, sl + 1);
+        else pos->snap_next[0] = '\0';
+    }
     uint64_t mx = pos->seq;
     int64_t cnt = 0;
     for (int i = 0; i < PQntuples(r) && !bad; i++) {
@@ -1863,6 +1875,17 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
         pos->settle = settle;
     } else {
         pos->cursor = settle > pos->cursor ? settle : pos->cursor;
+        /* what the drains so far delivered, for the next one: every row up to the highest seq read whose transaction this drain's first snapshot saw
+         * committed (the rows up to the old hw that the old snapshot did not see were in this drain's window).  Without the snapshot nothing is known. */
+        if (pos->snap_next[0] != '\0') {
+            if (!known) pos->hw = 0;
+            if (mx > pos->hw) pos->hw = mx;
+            memcpy(pos->snap, pos->snap_next, sizeof(pos->snap));
+        } else {
+            pos->hw = 0;
+            pos->snap[0] = '\0';
+        }
+        pos->snap_next[0] = '\0';
         pos->seq = pos->settle = 0;
     }
     return 0;

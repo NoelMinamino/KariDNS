@@ -24,7 +24,8 @@ export class PgDb {
     this.tail = Promise.resolve();
     this.waiters = new Set();
     this.seen = new Map();              // seq -> xid of the log rows already handed out whose transaction may still be in the cursor window
-    this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page }
+    this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page, hw, snap, snapNext }
+    this.done = null;                   // what the drains before handed out: { cursor they ended at, hw: the highest seq, snap: the first snapshot of the last } (F-50)
     this.changesPage = CHANGES_PAGE;    // (the tests make it small)
   }
 
@@ -226,13 +227,22 @@ export class PgDb {
   // first page was read, so its rows were in this drain; a transaction at or above it is read again by the next one, and `seen` drops what was handed out).
   // gap (the first page of a drain): the log was pruned beyond the cursor (it has rows, its first seq is not 1 and none is below the cursor), or the
   // cursor is above the server's xmin (not this cluster's counter); the caller then scans every zone.
+  // Of the rows the drains before handed out (this.done: up to seq hw, of the transactions the snapshot `snap` of the first page of the last drain saw
+  // committed) only those of the transactions that snapshot did not see are read again: seq above hw, or an xid it saw running (pg_snapshot_xip) or not
+  // yet begun (>= pg_snapshot_xmax).  Before (external audit F-50), while a long transaction held the xmin every wake-up read every row since it again.
+  // (The loader's drain, dns_db_pgsql.c pg_changes_page, does the same.)
   async changesSince(cursor) {
     const first = this.page === null;
-    const after = first ? '0' : this.page.seq;
-    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin),
-        w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint ORDER BY seq LIMIT $3)
-      SELECT s.xmin, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`, [cursor, after, this.changesPage]);
+    const d = first && this.done !== null && this.done.cursor === cursor ? this.done : null;
+    const st = first ? { seq: '0', settle: null, hw: d ? d.hw : '0', snap: d ? d.snap : null, snapNext: null } : this.page;
+    const after = st.seq;
+    const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin, pg_current_snapshot()::text AS snap),
+        w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint
+          AND (seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot)) ORDER BY seq LIMIT $3)
+      SELECT s.xmin, s.snap, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,
+    [cursor, after, this.changesPage, st.hw, st.snap]);
     const xmin = r.rows[0].xmin;
+    if (first) st.snapNext = r.rows[0].snap ?? null;
     const rows = [];
     let count = 0;
     let last = after;
@@ -252,16 +262,20 @@ export class PgDb {
         gap = g.rows[0].mn != null && BigInt(g.rows[0].mn) > 1n && !g.rows[0].below;
       }
     }
-    const settle = first ? xmin : this.page.settle;
+    const settle = first ? xmin : st.settle;
     const more = count >= this.changesPage;
     if (more) {
-      this.page = { seq: last, settle };
+      this.page = { ...st, seq: last, settle };
       return { rows, cursor, gap, more };
     }
     this.page = null;
     const next = BigInt(settle) > BigInt(cursor) ? settle : cursor;
     const lim = BigInt(next);
     for (const [seq, xid] of this.seen) if (BigInt(xid) < lim) this.seen.delete(seq);
+    // what the drains so far handed out: every row up to the highest seq read whose transaction this drain's first snapshot saw committed (a row up to the
+    // old hw that the old snapshot did not see was in this drain's window); a gap starts over
+    this.done = gap || st.snapNext === null ? null
+      : { cursor: next, hw: BigInt(last) > BigInt(st.hw) ? last : st.hw, snap: st.snapNext };
     return { rows, cursor: next, gap, more: false };
   }
 

@@ -132,6 +132,47 @@ await check('the change log in pages: more, every row once, the cursor moves whe
   assert.deepEqual(again.rows, [], 'nothing twice');
   db.cursor = again.cursor;
 });
+await check('0.7: while a long transaction holds the xmin, a look reads none of the rows it handed out; the long one is read when it commits (F-50)', async () => {
+  db.changesPage = 10000;
+  const o = new pg.Client(conn);
+  await o.connect();
+  const orig = db.c.query.bind(db.c);
+  let served = 0;                                            // the rows of the change log the server sent
+  db.c.query = async (t, p) => { const r = await orig(t, p); if (/pg_snapshot_xip/.test(t)) served += r.rows.filter((x) => x.seq != null).length; return r; };
+  try {
+    // (another zone: a writer of a zone holds the lock of its karidns_zone_state row until it ends)
+    const C = (await q("INSERT INTO domains (name, type) VALUES ('c.test', 'NATIVE') RETURNING id"))[0].id;
+    await o.query('BEGIN');
+    await o.query("INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (\$1, 'www.c.test', 'A', '192.0.2.3', 300, false)", [C]);   // open: holds the xmin, its log row is not seen
+    const oseq = Number((await o.query('SELECT max(seq)::text AS m FROM karidns_changes')).rows[0].m);
+    let cursor = await db.changesStart();
+    for (let i = 0; i < 2; i++) await q('UPDATE records SET ttl = ttl + 1 WHERE domain_id = \$1 AND NOT disabled', [A]);
+    let r = await db.changesSince(cursor);
+    assert.equal(r.rows.length, 2, 'the two committed rows');
+    assert.equal(r.cursor, cursor, 'the open transaction holds the cursor');
+    cursor = r.cursor;
+    served = 0;
+    for (let i = 0; i < 3; i++) {
+      r = await db.changesSince(cursor);
+      assert.deepEqual(r.rows, []);
+      cursor = r.cursor;
+    }
+    assert.equal(served, 0, 'the server sent none of them again (before: both, at every look)');
+    await q('UPDATE records SET ttl = ttl + 1 WHERE domain_id = \$1 AND NOT disabled', [A]);
+    served = 0;
+    r = await db.changesSince(cursor);
+    assert.deepEqual([r.rows.length, served], [1, 1], 'a new commit: read once');
+    cursor = r.cursor;
+    await o.query('COMMIT');
+    served = 0;
+    r = await db.changesSince(cursor);
+    assert.deepEqual([r.rows.map((x) => x.seq), served], [[oseq], 1], 'the long transaction committed: its row (a lower seq) and nothing else');
+    db.cursor = r.cursor;
+  } finally {
+    db.c.query = orig;
+    await o.end();
+  }
+});
 await check('a change log pruned past the cursor is a gap', async () => {
   const cursor = await db.changesStart();
   await q('UPDATE records SET ttl = ttl + 1 WHERE domain_id = \$1 AND NOT disabled', [A]);

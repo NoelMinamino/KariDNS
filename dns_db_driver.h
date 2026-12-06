@@ -219,17 +219,28 @@ typedef int (*db_change_entry_cb)(void *ud, const db_change_entry_t *e);
 /* The position of a change-log drain (a run of changes_page calls until `more` is false).  Initialise it with db_change_pos_init(cursor)
  * where cursor is the value of current_cursor() taken before a manifest pass, or the cursor the previous drain ended at, and pass the
  * same struct to every call.  After a call with *more == true it is the continuation; after a call with *more == false, pos->cursor is
- * the cursor to continue from (store it as the applied cursor; it is the only member to persist; seq and settle are 0 then).
- * Members are for the driver; the loader never interprets them. */
+ * the cursor to continue from (store it as the applied cursor; seq and settle are 0 then).  The next drain may start from the same struct
+ * (seq == 0 and the cursor it ended at): PostgreSQL then skips the rows the drains before it already delivered (hw, snap); a struct made
+ * again with db_change_pos_init() reads every row from the cursor on, which is never wrong, only more.  Members are for the driver; the
+ * loader never interprets them. */
+#define DB_CHANGE_SNAP_MAX 1024             /* the text of a pg_snapshot (xmin:xmax:xip,...) kept in db_change_pos_t; a longer one is not kept */
 typedef struct {
     uint64_t cursor;                        /* SQLite3: the highest seq consumed.  PostgreSQL: the xmin floor: transactions below it are consumed */
     uint64_t seq;                           /* PostgreSQL: seq consumed inside this drain (0 = at the start); SQLite3: unused */
     uint64_t settle;                        /* PostgreSQL: the cursor the drain ends at (the snapshot xmin of its first page); SQLite3: unused */
+    /* PostgreSQL (external audit F-50): what the drains before delivered.  Every row with xid >= cursor and seq <= hw whose transaction had
+     * committed when `snap` was taken (the snapshot of the first page of the drain before) was delivered; only the rows above hw and those of
+     * the transactions that snapshot did not see are read again.  hw == 0 (snap "") = nothing is known.  SQLite3: unused. */
+    uint64_t hw;
+    char snap[DB_CHANGE_SNAP_MAX];
+    char snap_next[DB_CHANGE_SNAP_MAX];     /* PostgreSQL: the snapshot of this drain's first page ("": too long to keep) */
 } db_change_pos_t;
 static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->cursor = cursor;
     p->seq = 0;
     p->settle = 0;
+    p->hw = 0;
+    p->snap[0] = p->snap_next[0] = '\0';
 }
 
 /* Assembles a manifest row from the rows of the join (one per domain and view).  Shared by both drivers; the row's strings are copies. */

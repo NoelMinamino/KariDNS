@@ -466,6 +466,7 @@ typedef struct {
     uint8_t ident_len;
     bool st_init, plain_warned;
     int64_t hold_until;
+    db_change_pos_t chpos;               /* the position of the last drain of the change log (st_drain()): its cursor and, PostgreSQL, what it delivered (external audit F-50) */
 } vstate_t;
 
 struct idset;
@@ -4247,8 +4248,8 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
     const bool hold = sigw_auto(x);
-    db_change_pos_t pos;
-    db_change_pos_init(&pos, *cursor);
+    db_change_pos_t *pos = &vs->chpos;                       /* (the drain before this one left what it delivered there, when it ended at this cursor: PostgreSQL skips those rows) */
+    if (pos->cursor != *cursor || pos->seq != 0) db_change_pos_init(pos, *cursor);
     const uint64_t start = *cursor;
     x->st.ch_cursor = start;                                 /* (a message st_ch_add() ends early carries the start, as a page that is not the last) */
     st_items_t it = { malloc(ST_PAGE * sizeof(st_item_t)), 0, ST_PAGE };
@@ -4302,7 +4303,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     for (;;) {
         bool more = false, gap = false;
         it.n = 0;
-        int rc = x->drv->changes_page(x->conn, &pos, ST_PAGE, st_item_cb, &it, &more, &gap);
+        int rc = x->drv->changes_page(x->conn, pos, ST_PAGE, st_item_cb, &it, &more, &gap);
         if (rc != 0) {
             status = db_err(x, rc, "reading the change log");
             goto out;
@@ -4405,7 +4406,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         }
         const bool last = !more;
         if (x->st.msg_open || (last && x->st.sent_changes)) {
-            if (st_ch_flush(x, last ? pos.cursor : start, last) != 0) {
+            if (st_ch_flush(x, last ? pos->cursor : start, last) != 0) {
                 x->io_error = true;
                 status = EXIT_ERROR;
                 goto out;
@@ -4417,9 +4418,10 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
             goto out;
         }
     }
-    *cursor = pos.cursor;
+    *cursor = pos->cursor;
 out:
     st_pend_clear(x);
+    if (status != EXIT_OK || *gap_out) db_change_pos_init(pos, *cursor);    /* (a drain that did not end: the next one reads every row from its cursor) */
     if (status != EXIT_OK) {
         kdb_enc_reset(&x->enc);
         x->st.msg_open = false;
@@ -4541,6 +4543,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     }
     if (full) {
         lg(vs->seq_valid || vs->need_full ? LOG_NOTICE : LOG_INFO, "view '%s': listing every zone (%s)", vn, why);
+        db_change_pos_init(&vs->chpos, 0);                /* (a pass starts the change log over: what a drain before delivered is not looked at) */
         vs->seq_valid = false;                             /* a failed pass is made again, not followed from the old cursor */
         uint64_t c0 = 0;
         if (si.has_changes && (rc = x->drv->current_cursor(x->conn, &c0)) != 0) {

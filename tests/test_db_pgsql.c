@@ -2991,10 +2991,60 @@ static void test_paged(void) {
             CHECK(qx(t1, "COMMIT"));                                       /* the lower seq becomes visible after the page that skipped it */
             CHECK(D->changes_page(c, &pos, 1, cpg_cb, &p2, &more, &gap) == 0 && !more && cpg_find(&p2, 500) < 0);       /* not in this drain: its seq is below the progress */
             CHECK_MSG(pos.cursor <= strtoull(xs, NULL, 10), "the drain ends below the xid of the late transaction (%llu, xid %s)", (unsigned long long)pos.cursor, xs);
-            CHECK(D->changes_page(c, &(db_change_pos_t){ pos.cursor, 0, 0 }, 1000, cpg_cb, &d2, &more, &gap) == 0 && cpg_find(&d2, 500) >= 0);   /* the next drain has it */
+            /* the next drain has it, also from the same position (which skips what the drain before delivered: 500 was running in its first snapshot) */
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d2, &more, &gap) == 0 && cpg_find(&d2, 500) >= 0 && cpg_find(&d2, 502) < 0);
             cpg_free(&p1);
             cpg_free(&p2);
             cpg_free(&d2);
+        }
+        if (t1) PQfinish(t1);
+        if (t2) PQfinish(t2);
+    }
+
+    /* external audit F-50: a long transaction holds the xmin, so the cursor stays below it; the drains after the first read none of the rows they delivered
+     * (before: every row since the xmin, at every drain), a new commit once, and the long transaction's own rows when it commits */
+    {
+        PGconn *t1 = connect_db(g_db), *t2 = connect_db(g_db);
+        if (t1 && t2) {
+            qx(t1, "SET search_path TO karidns_test_wp3");
+            qx(t2, "SET search_path TO karidns_test_wp3");
+            wait_cluster_quiet();
+            uint64_t start = 0;
+            CHECK(D->current_cursor(c, &start) == 0);
+            CHECK(qx(t1, "BEGIN"));
+            CHECK(qx(t1, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (700, 'long.pg.test', 'A', '192.0.2.1', 60)"));   /* open: holds the xmin */
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (702, 'c1.pg.test', 'A', '192.0.2.2', 60)"));
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (704, 'c2.pg.test', 'A', '192.0.2.3', 60)"));
+            db_change_pos_t pos;
+            db_change_pos_init(&pos, start);
+            bool more = false, gap = false;
+            cpg_t d1 = {0};
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d1, &more, &gap) == 0 && !more && !gap);
+            CHECK(cpg_find(&d1, 702) >= 0 && cpg_find(&d1, 704) >= 0 && cpg_find(&d1, 700) < 0);
+            CHECK_MSG(pos.hw > 0 && pos.snap[0] != '\0', "the drain left what it delivered (hw %llu, snapshot '%s')", (unsigned long long)pos.hw, pos.snap);
+            cpg_free(&d1);
+            for (int k = 0; k < 2; k++) {
+                cpg_t dn = {0};
+                CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &dn, &more, &gap) == 0 && !more && !gap);
+                CHECK_MSG(cpg_find(&dn, 702) < 0 && cpg_find(&dn, 704) < 0 && cpg_find(&dn, 700) < 0, "drain %d: %zu entries, none of the delivered rows", k + 2, dn.n);
+                cpg_free(&dn);
+            }
+            {   /* the control: a position that knows nothing (also hw without a snapshot) reads them again, as every drain did before */
+                db_change_pos_t fresh;
+                db_change_pos_init(&fresh, pos.cursor);
+                fresh.hw = pos.hw;
+                cpg_t df = {0};
+                CHECK(D->changes_page(c, &fresh, 1000, cpg_cb, &df, &more, &gap) == 0 && cpg_find(&df, 702) >= 0 && cpg_find(&df, 704) >= 0);
+                cpg_free(&df);
+            }
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (706, 'c3.pg.test', 'A', '192.0.2.4', 60)"));
+            cpg_t d3 = {0};
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d3, &more, &gap) == 0 && cpg_find(&d3, 706) >= 0 && cpg_find(&d3, 702) < 0 && cpg_find(&d3, 704) < 0);
+            cpg_free(&d3);
+            CHECK(qx(t1, "COMMIT"));
+            cpg_t d4 = {0};
+            CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d4, &more, &gap) == 0 && cpg_find(&d4, 700) >= 0 && cpg_find(&d4, 702) < 0 && cpg_find(&d4, 706) < 0);
+            cpg_free(&d4);
         }
         if (t1) PQfinish(t1);
         if (t2) PQfinish(t2);
