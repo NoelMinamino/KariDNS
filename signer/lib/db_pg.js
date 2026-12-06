@@ -26,6 +26,8 @@ export class PgDb {
     this.seen = new Map();              // seq -> xid of the log rows already handed out whose transaction may still be in the cursor window
     this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page }
     this.changesPage = CHANGES_PAGE;    // (the tests make it small)
+    this.hasGeneration = true;          // karidns_signer_state.signed_generation exists (open() looks; the tests of the statements keep true)
+    this.missingGeneration = null;      // the warning when it does not
   }
 
   async open() {
@@ -43,6 +45,12 @@ export class PgDb {
       const r = await this.c.query('SELECT to_regclass($1) IS NOT NULL AS ok', [t]);
       if (!r.rows[0].ok) throw new Error(`table ${t} does not exist (apply db/karidns_ext.pgsql.sql${this.schema ? ` in the schema ${this.schema}` : ''})`);
     }
+    // 0.7: karidns_signer_state.signed_generation and karidns_zone_state (catchUp()); without them the older rule of signed_at, and a warning (cli.js openDb)
+    const g = await this.c.query(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'signed_generation'
+      AND attnum > 0 AND NOT attisdropped) AND to_regclass('karidns_zone_state') IS NOT NULL AS ok`);
+    this.hasGeneration = g.rows[0].ok === true;
+    this.missingGeneration = this.hasGeneration ? null : `karidns_signer_state has no column signed_generation (a database made before 0.7: apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}); `
+      + 'until then a zone counts as changed since its signature by the time of the change, which misses a writer whose transaction began before a signature and committed after it';
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
   }
@@ -151,12 +159,15 @@ export class PgDb {
   // signed_at is compared with karidns_changes.changed_at, which the triggers write from the server's clock (extract(epoch FROM now())::bigint): it is
   // taken from the same clock here, one second after the second of this statement (s.signedAt, the signer's clock, is for SQLite3, whose triggers use
   // the clock of this host), so that a clock skew between the hosts neither makes the hourly scan re-sign every zone nor hides a change from it
+  // 0.7: signed_generation, the zone generation the signature left (karidns-zone import --signer reads it in its transaction; s.generation, null when it
+  // gave none): catchUp() compares it instead of the times where it is set
   async recordSuccess(id, s) {
-    await this.query(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms)
-      VALUES ($1, to_timestamp(extract(epoch FROM now())::bigint + 1), $2, to_timestamp($3::double precision), to_timestamp($4::double precision), 0, NULL, $5)
+    const gen = this.hasGeneration;
+    await this.query(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms${gen ? ', signed_generation' : ''})
+      VALUES ($1, to_timestamp(extract(epoch FROM now())::bigint + 1), $2, to_timestamp($3::double precision), to_timestamp($4::double precision), 0, NULL, $5${gen ? ', $6::bigint' : ''})
       ON CONFLICT (domain_id) DO UPDATE SET signed_at = excluded.signed_at, signed_serial = excluded.signed_serial, min_expire = excluded.min_expire,
-        next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms`,
-    [id, s.serial, s.minExpire, s.nextDue, s.durationMs]);
+        next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms${gen ? ', signed_generation = excluded.signed_generation' : ''}`,
+    [id, s.serial, s.minExpire, s.nextDue, s.durationMs, ...(gen ? [s.generation ?? null] : [])]);
   }
 
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the count.  One statement (review W1-L2, 0.7): the advisory lock of the
@@ -185,8 +196,16 @@ export class PgDb {
   async catchUp() {
     const a = await this.query(`SELECT d.id FROM domains d JOIN domainmetadata m ON m.domain_id = d.id AND upper(m.kind) = 'X-KARIDNS-SIGNER' AND m.content = '1'
       WHERE NOT EXISTS (SELECT 1 FROM karidns_signer_state s WHERE s.domain_id = d.id)`);
-    const b = await this.query(`SELECT DISTINCT s.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c.domain_id = s.domain_id
-      WHERE s.signed_at IS NOT NULL AND c.changed_at > extract(epoch FROM s.signed_at)`);
+    // changed since the signature: the zone generation is not the one the signature left (0.7, signed_generation: a writer grows it under the lock of the row
+    // whenever its transaction began).  A row without it (0.6, or a database without the column) keeps the time rule: a change log row after signed_at; but
+    // changed_at is the writer's now(), the start of its transaction, so a writer that began before the signature and committed after it is missed there.
+    const timed = (cond) => `SELECT DISTINCT s.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c.domain_id = s.domain_id
+      WHERE ${cond} s.signed_at IS NOT NULL AND c.changed_at > extract(epoch FROM s.signed_at)`;
+    const b = await this.query(this.hasGeneration
+      ? `SELECT s.domain_id AS id FROM karidns_signer_state s WHERE s.signed_generation IS NOT NULL
+           AND coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation
+         UNION ${timed('s.signed_generation IS NULL AND')}`
+      : timed(''));
     // the serial of the SOA is not the one the signer wrote: somebody changed the zone, also in the second of the last signature (the comparison of whole
     // seconds above cannot tell a change from the signer's own rows there).  A disabled SOA row is not the zone's; a serial is at most 10 digits (RFC 1035
     // section 3.3.13: 32 bits), and a longer word must not stop the scan with an out-of-range cast (the scan runs before anything else of a pass)

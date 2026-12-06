@@ -989,9 +989,45 @@ static int sst_add(void *ud, int64_t id, bool has_state, bool waiting) {
     if (s->n < 16) { s->id[s->n] = id; s->f[s->n++] = (has_state ? 1u : 0u) | (waiting ? 2u : 0u); }
     return 0;
 }
+/* the SQLSTATE of a statement that must fail ("" when it worked) */
+static void q_state(PGconn *c, const char *sql, char *out, size_t cap) {
+    PGresult *r = PQexec(c, sql);
+    const char *s = r && PQresultStatus(r) == PGRES_FATAL_ERROR ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
+    snprintf(out, cap, "%s", s ? s : "");
+    PQclear(r);
+}
+
+/* 0.7: the signature of zone `id` as karidns-zone import --signer and the signer make it (dns_zone_import.c zi_apply_signer(), signer/lib/db_pg.js recordSuccess()):
+ * a REPEATABLE READ transaction that writes the zone (here its SOA, serial 7 -> 8: the triggers grow the generation), reads the generation after its own write and
+ * commits; then the state row with that generation, signed_at from the server's clock plus one second.  pre: SQL on the signer's connection after BEGIN (its
+ * snapshot), mid: SQL of another session after that (autocommit).  Returns the SQLSTATE of the write ("" when the signature was made). */
+static void sign_like_signer(int id, const char *pre, const char *mid, char *state, size_t cap) {
+    PGconn *s = connect_db(g_db);
+    char sql[600], gen[32] = "";
+    state[0] = '\0';
+    if (!s) return;
+    CHECK(qx(s, "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE"));
+    CHECK(qx(s, pre));
+    if (mid) Q(mid);
+    snprintf(sql, sizeof(sql), "UPDATE records SET content = 'ns1.sw%d.test host.sw%d.test 8 3600 600 86400 300' WHERE domain_id = %d AND type = 'SOA'", id - 9000, id - 9000, id);
+    q_state(s, sql, state, cap);
+    if (state[0]) {
+        PQclear(PQexec(s, "ROLLBACK"));
+        PQfinish(s);
+        return;
+    }
+    snprintf(sql, sizeof(sql), "SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = %d), 0)", id);       /* (the statement W_ZGEN of the driver) */
+    qv(s, sql, gen, sizeof(gen));
+    CHECK(qx(s, "COMMIT"));
+    snprintf(sql, sizeof(sql), "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) VALUES (%d, to_timestamp(extract(epoch FROM now())::bigint + 1), 8, %s)",
+             id, gen[0] ? gen : "NULL");
+    CHECK(qx(s, sql));
+    PQfinish(s);
+}
+
 static void test_signer_waiting(void) {
     printf("signer_waiting\n");
-    for (int i = 1; i <= 6; i++) {
+    for (int i = 1; i <= 9; i++) {
         char sql[600];
         snprintf(sql, sizeof(sql), "INSERT INTO domains (id, name, type) VALUES (%d, 'sw%d.test', 'NATIVE'); INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) "
                  "VALUES (%d, 'sw%d.test', 'SOA', 'ns1.sw%d.test host.sw%d.test 7 3600 600 86400 300', 300, 0, false)", 9000 + i, i, 9000 + i, i, i, i);
@@ -1002,6 +1038,32 @@ static void test_signer_waiting(void) {
       "(9004, 'X-KARIDNS-SIGNER', '1'), (9006, 'X-KARIDNS-SIGNER', '1')");
     Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) VALUES (9001, to_timestamp(9999999999), 7), (9002, to_timestamp(9999999999), 6), (9003, NULL, NULL), "
       "(9004, to_timestamp(0), 7), (9005, to_timestamp(0), 6)");
+    /* 0.7, the generation (signed_generation): 7 signed at the generation it has, with a signed_at that the time rule would take for older than its changes: does not
+     * wait.  8 a writer whose transaction began before the signature (its now(), the changed_at of its rows, is older than signed_at) commits an edit after it, the SOA
+     * serial as the signer wrote it: waits (the time rule missed it: the defect).  9 a writer commits an edit between the snapshot of the signature and its write: the
+     * signature fails with a serialization failure (40001), and the zone, signed before at the older generation, waits. */
+    Q("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (9007, 'X-KARIDNS-SIGNER', '1'), (9008, 'X-KARIDNS-SIGNER', '1'), (9009, 'X-KARIDNS-SIGNER', '1')");
+    Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 9007, to_timestamp(0), 7, generation FROM karidns_zone_state WHERE domain_id = 9007");
+    {
+        PGconn *w = connect_db(g_db);
+        char st[8], v[32];
+        if (w) {
+            CHECK(qx(w, "BEGIN"));
+            CHECK(qx(w, "SELECT now()"));                                /* (the writer's transaction has begun: its now() is fixed) */
+            sign_like_signer(9008, "SELECT 1", NULL, st, sizeof(st));
+            CHECK_MSG(st[0] == '\0', "the signature of 9008 was made (%s)", st);
+            CHECK(qx(w, "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (9008, 'www.sw8.test', 'A', '192.0.2.8', 300, 0, false)"));
+            CHECK(qx(w, "COMMIT"));
+            PQfinish(w);
+            qv(g_admin, "SELECT (z.changed_at <= extract(epoch FROM s.signed_at))::text FROM karidns_zone_state z JOIN karidns_signer_state s ON s.domain_id = z.domain_id "
+                        "WHERE z.domain_id = 9008", v, sizeof(v));
+            CHECK_MSG(strcmp(v, "true") == 0, "the edit of 9008 is older than signed_at by the times (%s): the case of the defect", v);
+        }
+        Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 9009, to_timestamp(9999999999), 7, generation FROM karidns_zone_state WHERE domain_id = 9009");
+        sign_like_signer(9009, "SELECT count(*) FROM records WHERE domain_id = 9009",
+                         "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (9009, 'www.sw9.test', 'A', '192.0.2.9', 300, 0, false)", st, sizeof(st));
+        CHECK_MSG(strcmp(st, "40001") == 0, "a writer that committed after the snapshot of the signature makes its write fail with 40001 (got '%s')", st);
+    }
     db_conn_t *c = open_drv(NULL);
     if (!c) return;
     CHECK(D->signer_waiting != NULL);
@@ -1010,14 +1072,15 @@ static void test_signer_waiting(void) {
     CHECK(D->signer_waiting(c, keyset_add, &ks) == -1 && strstr(D->errmsg(c), "no snapshot") != NULL);      /* (a cursor needs the snapshot) */
     CHECK(D->begin_snapshot(c) == 0);
     CHECK(D->signer_waiting(c, keyset_add, &ks) == 0);
-    CHECK_MSG(ks.n == 3 && ks.v[0] == 9002 && ks.v[1] == 9003 && ks.v[2] == 9004, "%zu zones", ks.n);
+    CHECK_MSG(ks.n == 5 && ks.v[0] == 9002 && ks.v[1] == 9003 && ks.v[2] == 9004 && ks.v[3] == 9008 && ks.v[4] == 9009, "%zu zones (9007 must not wait, 9008 and 9009 must)", ks.n);
     size_t cnt = 0;
     CHECK(D->signer_waiting(c, stop_key, &cnt) == DB_STOPPED && cnt == 1);
     {   /* 0.7 review: signer_state_in(), the rule of signer_waiting() for listed zones */
-        const int64_t q[7] = { 9001, 9002, 9003, 9004, 9005, 9006, 9999 };
+        const int64_t q[10] = { 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9999 };
         sst_t ss = { .n = 0 };
-        CHECK(D->signer_state_in != NULL && D->signer_state_in(c, q, 7, sst_add, &ss) == 0);
-        CHECK_MSG(ss.n == 5 && ss.id[0] == 9001 && ss.f[0] == 1 && ss.id[1] == 9002 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 3 && ss.id[4] == 9006 && ss.f[4] == 0, "%zu rows", ss.n);
+        CHECK(D->signer_state_in != NULL && D->signer_state_in(c, q, 10, sst_add, &ss) == 0);
+        CHECK_MSG(ss.n == 8 && ss.id[0] == 9001 && ss.f[0] == 1 && ss.id[1] == 9002 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 3 && ss.id[4] == 9006 && ss.f[4] == 0
+                  && ss.id[5] == 9007 && ss.f[5] == 1 && ss.id[6] == 9008 && ss.f[6] == 3 && ss.id[7] == 9009 && ss.f[7] == 3, "%zu rows", ss.n);
         int64_t big[300];                                                /* (any n: one array, more than DB_IN_MAX ids) */
         for (int i = 0; i < 300; i++) big[i] = 8000 + i;
         big[299] = 9002;
@@ -1026,6 +1089,18 @@ static void test_signer_waiting(void) {
         CHECK(D->signer_zones != NULL);
     }
     D->end_snapshot(c);
+    {   /* a database without the column (0.6 schema, the file not applied again): the time rule, as before 0.7 (7 waits, 8 does not) */
+        Q("ALTER TABLE karidns_signer_state DROP COLUMN signed_generation");
+        keyset_t ko = { .n = 0 };
+        const int64_t q[2] = { 9007, 9008 };
+        sst_t so = { .n = 0 };
+        CHECK(D->begin_snapshot(c) == 0);
+        CHECK(D->signer_waiting(c, keyset_add, &ko) == 0);
+        CHECK_MSG(ko.n == 4 && ko.v[3] == 9007, "without signed_generation: %zu zones", ko.n);
+        CHECK(D->signer_state_in(c, q, 2, sst_add, &so) == 0 && so.n == 2 && so.f[0] == 3 && so.f[1] == 1);
+        D->end_snapshot(c);
+        Q("ALTER TABLE karidns_signer_state ADD COLUMN IF NOT EXISTS signed_generation BIGINT NULL CHECK (signed_generation IS NULL OR signed_generation >= 0)");
+    }
     D->close(c);
     Q("DELETE FROM karidns_signer_state WHERE domain_id > 9000; DELETE FROM domainmetadata WHERE domain_id > 9000; DELETE FROM records WHERE domain_id > 9000; DELETE FROM domains WHERE id > 9000");
 }

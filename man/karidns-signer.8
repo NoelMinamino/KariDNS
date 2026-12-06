@@ -522,7 +522,9 @@ ids, and are not in the change log), the SOA serial updated, \fBordername\fR /
 \fBauth\fR updated, the metadata set. If the zone changed since the export,
 nothing is written (exit status 3) and the signer starts again at once (up to 3
 times in a row, then it counts as an error). The result carries the new serial,
-the \fBearliest RRSIG expiration\fR and the id of the write.
+the \fBearliest RRSIG expiration\fR, the id of the write and (0.7) the \fBzone
+generation\fR the write left (\fBkaridns_zone_state.generation\fR, read in the
+transaction after its own writes; karidns-zone.md).
 .IP 7. 4
 \fBReload.\fR PostgreSQL: the row in \fBkaridns_reload_requests\fR is written by
 \fBimport \-\-signer \-\-reload\fR in the same transaction as the
@@ -531,9 +533,9 @@ key. A failed reload is a warning (the zone is signed; the server serves the old
 version until it reloads).
 .IP 8. 4
 \fBState.\fR \fBkaridns_signer_state\fR: \fBsigned_at\fR, \fBsigned_serial\fR,
-\fBmin_expire\fR, \fBnext_due\fR, \fBattempts\fR = 0, \fBlast_error\fR
-NULL. Keys of an \fBenable\fR request are stored now (see above) and the request
-is answered.
+\fBsigned_generation\fR (0.7: the generation of step 6), \fBmin_expire\fR,
+\fBnext_due\fR, \fBattempts\fR = 0, \fBlast_error\fR NULL. Keys of an
+\fBenable\fR request are stored now (see above) and the request is answered.
 .PP
 \fBDeviations from a plain \fBdnssec\-signzone\fB run, and why.\fR \fB\-i\fR is
 \fBrefresh + jitter\fR (the run is placed up to \fBjitter\fR before the refresh
@@ -601,9 +603,32 @@ of more than 10 digits is no serial). A change log that was pruned beyond the
 signer's position triggers the same scan. A scan that fails is logged and tried
 again after 1 minute, doubling to 1 hour; the change log, the key requests and
 the due zones go on meanwhile (0.7: a failure used to stop every pass, and the
-start). On PostgreSQL \fBsigned_at\fR is the server's time (the clock of
-\fBkaridns_changes.changed_at\fR), so a clock skew between the hosts does not
-upset the comparison; the change log is read 10,000 rows at a time.
+start). The change log is read 10,000 rows at a time on PostgreSQL.
+.IP \(bu 2
+\fB"Changed after its last signature"\fR (0.7) means: the zone's generation
+(\fBkaridns_zone_state.generation\fR, which every writer grows once per
+transaction on PostgreSQL and once per changed row on SQLite3, under the lock of
+the row) is not \fBsigned_generation\fR, the generation the signature left. The
+same rule tells the loader which zones wait (below). Before 0.7 it was a
+comparison of times, \fBkaridns_changes.changed_at\fR after \fBsigned_at\fR, and
+that missed changes: on PostgreSQL \fBchanged_at\fR is the writer's \fBnow()\fR,
+the time its transaction \fBbegan\fR, so a writer that began before a signature
+and committed after it, with the SOA serial as the signer wrote it, looked older
+than the signature; on both databases a change written between the commit of the
+signature and the time the signer recorded (one second after the end of its run)
+did too. A running signer still saw such a change in the change log, but one
+that was stopped or restarting then (or found the log pruned) never signed it,
+and a start of the server or the loader served it unsigned until the zone was
+signed again for another reason. The generation has no such gap: a writer that
+commits after the signature grows it past \fBsigned_generation\fR whenever its
+transaction began, and on PostgreSQL a writer that commits between the snapshot
+of the signature and its write makes the signature fail (a serialization
+failure, exit status 3: the zone is signed again). A row without
+\fBsigned_generation\fR (written by 0.6, or a database without the column) keeps
+the time rule (on PostgreSQL \fBsigned_at\fR is the server's time, the clock of
+\fBchanged_at\fR) until the zone is signed again. Without the column the signer
+warns at every start and writes no generation: apply the SQL (UPGRADING.md,
+section 5).
 .IP \(bu 2
 \fBWorkers.\fR \fBworkers\fR zones are signed at a time. A database that is busy
 (exit status 4 of \fBkaridns\-zone\fR, or a PostgreSQL write that was rolled
@@ -641,7 +666,8 @@ one.
 .IP \(bu 2
 \fBAcross restarts\fR (0.7, a change of behaviour: before, the start of the
 server or the loader released every hold): the loader reads from this program's
-state (\fBkaridns_signer_state\fR: \fBsigned_serial\fR, \fBsigned_at\fR) which
+state (\fBkaridns_signer_state\fR: \fBsigned_serial\fR, \fBsigned_generation\fR;
+\fBsigned_at\fR for a row without the generation, as under SCHEDULING) which
 zones wait, and the server keeps their signed version (the image in the zone
 store; without the store the version in memory when only the loader started
 again) until the signer has signed them. A zone whose metadata was removed

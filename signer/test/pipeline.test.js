@@ -131,6 +131,7 @@ test('a zone that is signed already: export, sign, check, import; the keys are i
     assert.equal(out.serial, 2);
     assert.equal(out.minExpire, 1795141752);
     assert.deepEqual(out.writeId, { xid: null, seq_first: 11, seq_last: 42 });
+    assert.equal(out.generation, null);                          // (the import gave no generation)
     assert.equal(out.request, null);
     assert.deepEqual(names(s.calls), ['zone', 'signzone', 'karicheck', 'zone', 'karictl']);
     const [exp, sign, check, imp, reload] = s.calls;
@@ -528,6 +529,15 @@ test('a result of karidns-zone that is not usable is an error', async () => {
     assert.equal(r.minExpire, null);
     assert.equal(r.writeId, null);
   } finally { s.done(); }
+  // 0.7: the zone generation the import left (signed_generation); anything but a whole number from 0 is none
+  for (const [g, want] of [[57, 57], [0, 0], [-1, null], ['57', null], [1.5, null], [null, null]]) {
+    const t = setup(SQLITE_CONF, { keys: [row(KSK, 257)], importOut: importJson({ generation: g }) });
+    try {
+      const r = await signZone(t.ctx, JOB);
+      assert.equal(r.status, 'signed');
+      assert.equal(r.generation, want, `generation ${g}`);
+    } finally { t.done(); }
+  }
 });
 
 test('the message of a failed import is the first error of its JSON document', async () => {

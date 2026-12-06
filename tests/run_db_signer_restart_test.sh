@@ -30,6 +30,10 @@
 #   R8  (store only) a zone newly marked for the signer, with no state row of the signer, waits because a drain held its change (the metadata rule); a gap pass does
 #       not release it (the pass holds what is on the list of the waiting zones and is still the signer's).
 #   R9  (PostgreSQL, store only) more than 64 zones in karidns_reload_requests at once make a diff of every zone; the zone that still waits for the signer stays held.
+#   R12 (0.7) a writer's transaction begins before a signature and commits after it with the SOA serial unchanged: its changed_at is not after signed_at, but
+#       the generation moved past signed_generation, so the edit waits while the server runs and after a restart (store: the signed version keeps serving).
+#       Before the fix the time rule took the edit for older than the signature: while the server ran the drain held it (the metadata rule), but every
+#       start named no zone as waiting and served the edit (store: instead of the signed image).
 #   R4  a signer that keeps a zone waiting is said: KARIDNS_SIGNER_STUCK_MS (a wrapper of the loader sets it) makes the hourly WARNING come after 2 s.
 #   C1  (c) `store none` + memory-limit: a big zone of the signer whose change waits stays in memory while a sweep over 200 other zones takes everything
 #       else out (dbstatus "held there", "held in memory now: 1 zone(s)", the WARNING that the holds keep the zones above memory-limit) and every zone of the
@@ -127,9 +131,10 @@ addsigner() {   # addsigner NAME SERIAL ADDRESS
     sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = '$1'"
     signed "$1" "$2"
 }
-signed() {   # signed NAME SERIAL: what the signer writes after it has signed the zone
+signed() {   # signed NAME SERIAL [SECONDS]: what the signer writes after it has signed the zone (signed_at SECONDS from now, default 1; 0.7: the generation it left)
     sq "DELETE FROM karidns_signer_state WHERE domain_id = (SELECT id FROM domains WHERE name = '$1')"
-    sq "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) SELECT id, $(TS "$NOW + 1"), $2 FROM domains WHERE name = '$1'"
+    sq "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT d.id, $(TS "$NOW + ${3:-1}"), $2,
+          (SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = d.id) FROM domains d WHERE d.name = '$1'"
 }
 # a gap in the change log, in one transaction with the statements given (if any): two rows of another zone are written and every row but the last goes, so the log
 # starts at least two rows above the cursor (SQLite3) and has a first row above 1 with nothing left below the cursor (PostgreSQL), whatever number of rows a change wrote
@@ -271,6 +276,45 @@ run_mode() {   # run_mode on|none
     signed sg.test 3
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.22 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
+
+    echo "== store $1: R12 a writer's transaction begins before a signature and commits after it, the SOA serial unchanged (0.7, signed_generation)"
+    # The writer's BEGIN comes first (PostgreSQL: its now(), the changed_at of its rows, is taken there; SQLite3: no statement yet, so no lock), then the signature
+    # (the state row; signed_at two seconds on: the signer's clock at the end of the run, plus one), then the writer's edit and its COMMIT.  By the times the edit
+    # is older than the signature; by the generation it is newer.  Before the fix the running server held the edit (its drain holds every change of a signer
+    # zone), but a start read the signer's state by the times, named no zone as waiting and served the edit (store: instead of the signed image).
+    rm -f "$T/go" "$T/go1"
+    {
+        echo "BEGIN;"
+        [ "$SIGNER_DB" = pg ] && echo "SELECT 'lw-begun';"
+        while [ ! -e "$T/go1" ]; do sleep 0.1; done
+        echo "UPDATE records SET content = '192.0.2.29' WHERE name = 'www.sg.test' AND type = 'A';"
+        while [ ! -e "$T/go" ]; do sleep 0.1; done
+        echo "COMMIT;"
+    } | if [ "$SIGNER_DB" = pg ]; then psql -X -q -v ON_ERROR_STOP=1 "$PGC" -f - > "$T/lw.out" 2>&1; else sqlite3 -cmd ".timeout 10000" "$DB" > "$T/lw.out" 2>&1; fi &
+    LW=$!
+    if [ "$SIGNER_DB" = pg ]; then
+        i=0; while [ $i -lt 100 ] && ! grep -q lw-begun "$T/lw.out"; do sleep 0.1; i=$((i + 1)); done
+    else
+        sleep 0.3
+    fi
+    signed sg.test 3 2
+    : > "$T/go1"; sleep 0.5; : > "$T/go"
+    wait "$LW" && pass "the writer committed its edit after the signature" || { fail "the writer failed"; sed 's/^/         /' "$T/lw.out"; }
+    [ "$(sqv "SELECT count(*) FROM karidns_signer_state s JOIN karidns_zone_state z ON z.domain_id = s.domain_id WHERE z.changed_at <= $( [ "$SIGNER_DB" = pg ] && echo "extract(epoch FROM s.signed_at)" || echo "s.signed_at")")" = 1 ] \
+        && pass "...its changed_at is not after signed_at (the time rule takes it for older than the signature)" || fail "the edit's changed_at is after signed_at: the case is not made"
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the edit waits for the signer while the server runs" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    stays_ans www.sg.test 192.0.2.22 2 && pass "...and the signed version keeps serving" || fail "the edit the signer has not signed is served"
+    stop_server
+    start_server
+    kari_wait_log "$LOG" "of karidns-signer have a version in the database that the signer has not signed yet" 5 && pass "after a restart the loader names the zone as waiting (its generation is not signed_generation)" || fail "no loader line about the waiting zone after the restart"
+    if [ "$1" = on ]; then
+        wait_ans www.sg.test 192.0.2.22 5 && stays_ans www.sg.test 192.0.2.22 3 && pass "store: after the restart the signed version (the image) keeps serving" || fail "store: after the restart the edit the signer has not signed is served"
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "store: ...and the zone waits again" || { fail "store: sg.test does not wait after the restart"; dbst | sed 's/^/         /'; }
+    fi
+    signed sg.test 3
+    $KCTL reload sg.test > /dev/null 2>&1
+    wait_ans www.sg.test 192.0.2.29 10 && pass "signed (the generation of the edit) and reloaded: the edit is served" || fail "after the reload: got '$(qa www.sg.test)'"
+    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
 
     echo "== store $1: R3 the signer's metadata is removed while the server is down"
     change sg.test 3 4 192.0.2.23

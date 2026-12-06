@@ -289,7 +289,7 @@ export class Daemon {
         await db.recordSuccess(id, {
           // one second after the end of the run: the change log rows of our own write have changed_at of the second they were made in (PostgreSQL rounds it, SQLite3 cuts it),
           // never later than this; the scan at the start (catchUp) takes the rows after this time for the changes of somebody else
-          signedAt: now + 1, serial: out.serial, minExpire,
+          signedAt: now + 1, serial: out.serial, minExpire, generation: out.generation ?? null,
           nextDue: nextDue({ minExpire, refresh: z.refresh, jitter: z.jitter, validity: z.validity, now, rand: this.rand }),
           durationMs: out.durationMs,
         });

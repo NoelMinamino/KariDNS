@@ -269,7 +269,7 @@ key, \fBsigner\fR, after \fBzones\fR:
             "dnssec_records_written": 20, "dnssec_records_removed": 0, "records_updated": 9,
             "rrsets_added": 16, "rrsets_replaced": 0, "rrsets_deleted": 0,
             "earliest_expire": "2026\-11\-20T02:29:12Z", "earliest_expire_epoch": 1795141752,
-            "write_id": { "xid": null, "seq_first": 11, "seq_last": 42 } }
+            "write_id": { "xid": null, "seq_first": 11, "seq_last": 42 }, "generation": 57 }
 .fi
 .RE
 .IP \(bu 2
@@ -289,6 +289,16 @@ null. SQLite3: \fBseq_first\fR and \fBseq_last\fR are the first and the last
 \fBkaridns_changes.seq\fR of the transaction (the transaction holds the one
 write lock, so all rows between them are its own; both null when it wrote no
 row, and \fBxid\fR is null).
+.IP \(bu 2
+\fBgeneration\fR (0.7) is the zone generation
+(\fBkaridns_zone_state.generation\fR) as the write leaves it, read in its
+transaction after its own writes; null when the database has no
+\fBkaridns_zone_state\fR. The signer stores it as
+\fBkaridns_signer_state.signed_generation\fR: the zone waits for the signer
+while its generation is another (karidns-signer.md). PostgreSQL: the transaction
+is REPEATABLE READ, so a writer that bumped the zone after its snapshot makes it
+fail (exit status 3), and a later one grows the generation past this value;
+SQLite3 has one writer at a time.
 .IP \(bu 2
 With \fBchanged\fR true there is no other key but \fBzone\fR and \fBcommitted\fR
 (false). A dry run gives the same numbers with \fBcommitted\fR false.

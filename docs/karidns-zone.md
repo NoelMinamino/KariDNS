@@ -93,11 +93,12 @@ The first signing needs nothing in the database but the zone: no `cryptokeys` ro
             "dnssec_records_written": 20, "dnssec_records_removed": 0, "records_updated": 9,
             "rrsets_added": 16, "rrsets_replaced": 0, "rrsets_deleted": 0,
             "earliest_expire": "2026-11-20T02:29:12Z", "earliest_expire_epoch": 1795141752,
-            "write_id": { "xid": null, "seq_first": 11, "seq_last": 42 } }
+            "write_id": { "xid": null, "seq_first": 11, "seq_last": 42 }, "generation": 57 }
 ```
 
 - `earliest_expire` is the earliest signature expiration of the zone **after** the write, as a UTC time (and `earliest_expire_epoch`, unix seconds). The expiration field of an RRSIG is a 32-bit number of seconds modulo 2^32, compared with serial number arithmetic (RFC 4034 section 3.1.5, RFC 1982), so the earliest is the one that comes first in that order, and the 32-bit value is put into the 64-bit time nearest to now. The signer schedules the next run from it: the earliest expiration minus its refresh interval.
 - `write_id` says which rows of `karidns_changes` this write made, so that the signer does not take its own write for a change of the zone. PostgreSQL: `xid` is `pg_current_xact_id()` of the write transaction (the `xid` column of the rows the triggers wrote), `seq_first` and `seq_last` are null. SQLite3: `seq_first` and `seq_last` are the first and the last `karidns_changes.seq` of the transaction (the transaction holds the one write lock, so all rows between them are its own; both null when it wrote no row, and `xid` is null).
+- `generation` (0.7) is the zone generation (`karidns_zone_state.generation`) as the write leaves it, read in its transaction after its own writes; null when the database has no `karidns_zone_state`. The signer stores it as `karidns_signer_state.signed_generation`: the zone waits for the signer while its generation is another ([karidns-signer.md](karidns-signer.md)). PostgreSQL: the transaction is REPEATABLE READ, so a writer that bumped the zone after its snapshot makes it fail (exit status 3), and a later one grows the generation past this value; SQLite3 has one writer at a time.
 - With `changed` true there is no other key but `zone` and `committed` (false). A dry run gives the same numbers with `committed` false.
 
 **Busy.** When another importer holds the zone, or the database is locked for longer than the tool waits (SQLite3: 5 seconds; PostgreSQL: `lock_timeout`, 10 seconds), nothing is written and the exit status is **4** (`db.import.busy`; `"signer": {"changed": false, "committed": false, "busy": true}` with `--json`), not 1: try again. Any other import exits with 1 in this case.

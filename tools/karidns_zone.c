@@ -588,12 +588,14 @@ static void kz_signer_json(const zi_result_t *res, int status, bool dry_run) {
         else
             nw = snprintf(wid, sizeof(wid), "{ \"xid\": null, \"seq_first\": null, \"seq_last\": null }");
         if (nw < 0 || (size_t)nw >= sizeof(wid)) return;
+        char gen[24] = "null";                          /* 0.7: the zone generation the write left (karidns_signer_state.signed_generation); null without karidns_zone_state */
+        if (res->has_generation) snprintf(gen, sizeof(gen), "%llu", (unsigned long long)res->generation_after);
         n = snprintf(body, sizeof(body),
                  "{ \"zone\": \"%s\", \"changed\": false, \"committed\": %s, \"serial\": %u, \"old_serial\": %u, \"dnssec_records_written\": %zu, "
                  "\"dnssec_records_removed\": %zu, \"records_updated\": %zu, \"rrsets_added\": %zu, \"rrsets_replaced\": %zu, \"rrsets_deleted\": %zu, "
-                 "\"earliest_expire\": \"%s\", \"earliest_expire_epoch\": %lld, \"write_id\": %s }",
+                 "\"earliest_expire\": \"%s\", \"earliest_expire_epoch\": %lld, \"write_id\": %s, \"generation\": %s }",
                  zone, res->committed && !dry_run ? "true" : "false", (unsigned)res->new_serial, (unsigned)res->old_serial, res->records_inserted, res->records_deleted,
-                 res->rows_updated, res->rrsets_added, res->rrsets_replaced, res->rrsets_deleted, ex, (long long)res->min_expire, wid);
+                 res->rows_updated, res->rrsets_added, res->rrsets_replaced, res->rrsets_deleted, ex, (long long)res->min_expire, wid, gen);
     } else {
         return;
     }

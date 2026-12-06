@@ -5005,6 +5005,92 @@ static bool keys_in_same(db_conn_t *c, const int64_t *ids, size_t n) {
     return ok;
 }
 
+/* 0.7 signer-wait: the generation rule of signer_waiting() and signer_state_in() (karidns_signer_state.signed_generation).  The signature is made as karidns-zone import
+ * --signer makes it (dns_zone_import.c zi_apply_signer(): BEGIN IMMEDIATE, the writes, the generation read in the transaction, COMMIT) and the signer records it
+ * (signer/lib/db_sqlite.js recordSuccess(): signed_at its clock plus one second, the generation).  Zones: 1 signed at the generation it has, with signed_at 0 (the time
+ * rule takes every change for newer): does not wait.  2 a writer's transaction begins before the signature and writes and commits after it, the SOA serial unchanged:
+ * its changed_at (the time of its statement) is not after signed_at, so the time rule missed it; by the generation it waits.  3 no signed_generation (a row of 0.6):
+ * the time rule.  Then the same database without the column (db/karidns_ext_signed_generation.sqlite3.sql not applied): the time rule for every row. */
+typedef struct { int64_t id[8]; unsigned f[8]; size_t n; } sgst_t;
+static int sgst_add(void *ud, int64_t id, bool has_state, bool waiting) {
+    sgst_t *s = ud;
+    if (s->n < 8) { s->id[s->n] = id; s->f[s->n++] = (has_state ? 1u : 0u) | (waiting ? 2u : 0u); }
+    return 0;
+}
+static int64_t sq_i64(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    int64_t v = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return v;
+}
+static void test_signer_generation(void) {
+    printf("signer-wait (0.7): the generation the signature left (karidns_signer_state.signed_generation), a writer that begins before the signature and commits after it\n");
+    const db_driver_t *D = &db_driver_sqlite3;
+    char path[600], err[DB_ERRLEN];
+    sqlite3 *db = make_db("sgen.db", path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) {
+        free(ext);
+        if (db) sqlite3_close(db);
+        return;
+    }
+    raw_exec(db, ext);
+    free(ext);
+    for (int i = 1; i <= 3; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "g%d.test", i);
+        add_simple_zone(db, i, i * 10, nm);
+        sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (%d, 'X-KARIDNS-SIGNER', '1')", i);
+    }
+    sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 1, 0, 7, generation FROM karidns_zone_state WHERE domain_id = 1");
+    sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) VALUES (3, CAST(strftime('%%s', 'now') AS INTEGER) + 1, 7)");
+    sqlite3 *w = raw_open(path, SQLITE_OPEN_READWRITE);
+    CHECK(w != NULL);
+    if (w) {
+        sqlite3_busy_timeout(w, 5000);
+        CHECK(raw_exec(w, "BEGIN"));                                     /* the writer's transaction begins (no statement yet: no lock) */
+        CHECK(raw_exec(db, "BEGIN IMMEDIATE"));                          /* the signature */
+        CHECK(raw_exec(db, "UPDATE records SET content = 'ns1.g2.test hostmaster.g2.test 8 7200 3600 1209600 300' WHERE domain_id = 2 AND type = 'SOA'"));
+        const int64_t g = sq_i64(db, "SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = 2), 0)");      /* (the statement of sq_w_zone_generation()) */
+        CHECK(raw_exec(db, "COMMIT"));
+        sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) VALUES (2, CAST(strftime('%%s', 'now') AS INTEGER) + 1, 8, %lld)", (long long)g);
+        CHECK(raw_exec(w, "UPDATE records SET content = '192.0.2.99' WHERE domain_id = 2 AND type = 'A'"));
+        CHECK(raw_exec(w, "COMMIT"));
+        sqlite3_close(w);
+        CHECK_MSG(sq_i64(db, "SELECT z.changed_at <= s.signed_at FROM karidns_zone_state z JOIN karidns_signer_state s ON s.domain_id = z.domain_id WHERE z.domain_id = 2") == 1,
+                  "the edit is not after signed_at by the times: the case of the defect");
+        CHECK(sq_i64(db, "SELECT generation FROM karidns_zone_state WHERE domain_id = 2") > g);
+    }
+    sqlite3_close(db);
+    for (int pass = 0; pass < 2; pass++) {                               /* 0: with the column; 1: without it (the time rule) */
+        if (pass == 1) {
+            sqlite3 *a = raw_open(path, SQLITE_OPEN_READWRITE);
+            CHECK(a != NULL && raw_exec(a, "ALTER TABLE karidns_signer_state DROP COLUMN signed_generation"));
+            if (a) sqlite3_close(a);
+        }
+        db_conn_t *c = open_driver(path, 0, err, sizeof(err), NULL);
+        CHECK(c != NULL && D->check_schema(c, NULL) == 0);
+        if (!c) return;
+        keyset_t ks = { .n = 0 };
+        const int64_t q[3] = { 1, 2, 3 };
+        sgst_t ss = { .n = 0 };
+        CHECK(D->begin_snapshot(c) == 0);
+        CHECK(D->signer_waiting(c, keyset_add, &ks) == 0);
+        CHECK(D->signer_state_in(c, q, 3, sgst_add, &ss) == 0 && ss.n == 3);
+        if (pass == 0) {
+            CHECK_MSG(ks.n == 1 && ks.v[0] == 2, "with the generation: %zu zones wait (2 must, 1 and 3 not)", ks.n);
+            CHECK(ss.f[0] == 1 && ss.f[1] == 3 && ss.f[2] == 1);
+        } else {
+            CHECK_MSG(ks.n == 1 && ks.v[0] == 1, "without the column: %zu zones wait (the time rule: 1)", ks.n);
+            CHECK(ss.f[0] == 3 && ss.f[1] == 1 && ss.f[2] == 1);
+        }
+        D->end_snapshot(c);
+        D->close(c);
+    }
+}
+
 static void test_scan_in(void) {
     printf("scan_records_in / scan_metadata_in / scan_ext_in (0.7): the rows of several zones are the rows of the zone-by-zone calls; the kept statements are not parsed again\n");
     char path[600], err[DB_ERRLEN];
@@ -6183,6 +6269,7 @@ int main(int argc, char **argv) {
     test_review_d567();
     test_store_loader();
     test_signer_waiting_set();
+    test_signer_generation();
     test_store_big_messages();
     test_lookup();
     test_scan_in();

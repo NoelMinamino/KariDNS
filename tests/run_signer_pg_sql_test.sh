@@ -7,7 +7,9 @@
 #   - finishRequest(failed) keeps the note of the keys an earlier step stored, and storedKeysNote() finds it; insertKeys() with an answer finishes
 #     a request of kind add in the statement that inserts its key;
 #   - recordSuccess() takes signed_at from the server's clock (the one of karidns_changes.changed_at), not from the signer's;
-#   - the change log is read in pages (more, the cursor moves when a drain ends, every row once) and a log pruned past the cursor is a gap.
+#   - the change log is read in pages (more, the cursor moves when a drain ends, every row once) and a log pruned past the cursor is a gap;
+#   - (0.7) recordSuccess() stores the generation the signature left (signed_generation), and catchUp() names a zone whose writer's transaction began before the
+#     signature and committed after it with the serial as signed: by the times (changed_at = the writer's now()) that edit is older than signed_at.
 # SKIP (exit 0, with the reason) without node 22, signer/node_modules/pg (npm ci in signer/) or a PostgreSQL server (tests/db/pg_lib.sh).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -137,6 +139,36 @@ await check('a change log pruned past the cursor is a gap', async () => {
   await q('DELETE FROM karidns_changes WHERE seq < (SELECT max(seq) FROM karidns_changes)');
   assert.equal((await db.changesSince(c2)).gap, true);
   void cursor;
+});
+await check('0.7: a writer whose transaction began before the signature and committed after it (the serial as signed) is a change for catchUp (signed_generation)', async () => {
+  const B = (await q("INSERT INTO domains (name, type) VALUES ('b.test', 'NATIVE') RETURNING id"))[0].id;
+  await q("INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (\$1, 'b.test', 'SOA', 'ns1.b.test h.b.test 1 7200 3600 1209600 300', 300, false)", [B]);
+  await q("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (\$1, 'X-KARIDNS-SIGNER', '1')", [B]);
+  const w = new pg.Client(conn);
+  const s = new pg.Client(conn);
+  await w.connect();
+  await s.connect();
+  try {
+    await w.query('BEGIN');
+    await w.query('SELECT now()');                               // the writer's transaction has begun: its now() (the changed_at of its rows) is fixed
+    // the signature as karidns-zone import --signer makes it: REPEATABLE READ, the write, the generation read in the transaction, COMMIT; then recordSuccess()
+    await s.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE');
+    await s.query("UPDATE records SET content = 'ns1.b.test h.b.test 2 7200 3600 1209600 300' WHERE domain_id = \$1 AND type = 'SOA'", [B]);
+    const g = Number((await s.query('SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = \$1), 0)::text AS g', [B])).rows[0].g);
+    await s.query('COMMIT');
+    await db.recordSuccess(B, { signedAt: 1, serial: 2, minExpire: null, nextDue: 2000000000, durationMs: 1, generation: g });
+    assert.ok(!(await db.catchUp()).includes(B), 'signed at the generation it has: not a change');
+    await w.query("INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (\$1, 'www.b.test', 'A', '192.0.2.2', 300, false)", [B]);
+    await w.query('COMMIT');
+    const r = (await q('SELECT (z.changed_at <= extract(epoch FROM s.signed_at)) AS older FROM karidns_zone_state z JOIN karidns_signer_state s ON s.domain_id = z.domain_id WHERE z.domain_id = \$1', [B]))[0];
+    assert.equal(r.older, true, 'by the times the edit is older than the signature (the case of the defect)');
+    assert.ok((await db.catchUp()).includes(B), 'the generation moved past signed_generation: the zone is signed again');
+    assert.equal(Number((await q('SELECT signed_generation::text AS g FROM karidns_signer_state WHERE domain_id = \$1', [B]))[0].g), g);
+    assert.equal(db.hasGeneration, true);
+  } finally {
+    await w.end();
+    await s.end();
+  }
 });
 await db.close();
 await db2.close();

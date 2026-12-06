@@ -182,7 +182,7 @@ test('the catch-up scan runs again every hour', async () => {
 test('signed: the state with next_due from the expiration, the request answered, warnings logged', async () => {
   const m = make();
   const exp = m.clock.now + 1209600;
-  m.outcomes.set(1, { status: 'signed', serial: 9, minExpire: exp, durationMs: 33, request: { state: 'done', message: 'enabled' }, warnings: ['karictl failed'] });
+  m.outcomes.set(1, { status: 'signed', serial: 9, minExpire: exp, generation: 17, durationMs: 33, request: { state: 'done', message: 'enabled' }, warnings: ['karictl failed'] });
   m.db.reqs = [{ id: 7, domainId: 1, zone: 'a.test', kind: 'enable' }];
   m.d.changed.set(1, 2);
   m.d.busy.set(1, 2);
@@ -191,7 +191,8 @@ test('signed: the state with next_due from the expiration, the request answered,
   await idle(m.d);
   const [, id, s] = find(m.calls, 'recordSuccess')[0];
   assert.equal(id, 1);
-  assert.deepEqual(s, { signedAt: m.clock.now + 1, serial: 9, minExpire: exp, nextDue: exp - 259200, durationMs: 33 });      // rand() = 0: no jitter taken off
+  // rand() = 0: no jitter taken off; 0.7: the generation the signature left goes into the state (signed_generation)
+  assert.deepEqual(s, { signedAt: m.clock.now + 1, serial: 9, minExpire: exp, generation: 17, nextDue: exp - 259200, durationMs: 33 });
   assert.deepEqual(find(m.calls, 'finishRequest')[0], ['finishRequest', 7, 'done', 'enabled', m.clock.now]);
   assert.ok(m.logs.some((l) => /signed a\.test: serial 9, 33 ms, request 7 done/.test(l)));
   assert.ok(m.logs.some((l) => /warn a\.test: karictl failed/.test(l)));
