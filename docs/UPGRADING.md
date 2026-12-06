@@ -218,7 +218,8 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
   auth.preferences` or the names of the missing privileges.
 - `karidns-webadmin --check` also warns about API tokens that belong to groups (the API no longer makes them).
 - The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
-  has nothing to apply.
+  has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
+  steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)
 
 ## 6. The zone store: first fill and disk use
 

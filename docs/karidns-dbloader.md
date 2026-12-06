@@ -240,6 +240,85 @@ The extension files create `karidns_zone_tagdefs_domain_idx` on `karidns_zone_ta
 
 **Zone names that differ only in case are not supported.** PowerDNS stores `domains.name` in lower case, and so should the data: two rows of one source such as `Example.test` and `example.test` are two rows for PostgreSQL's case-sensitive unique index (the PowerDNS PostgreSQL schema has a `CHECK` constraint `c_lowercase_name` that refuses upper case, and SQLite3's schema declares the column `COLLATE NOCASE`; such rows only exist when a constraint was dropped or the data was written around it). The loader keeps the one-zone lookup (`--zone`, used by reload requests and auto reload) fast: it matches the indexed name exactly first and falls back to `lower()` only when that finds nothing. With such duplicates a full read and a one-zone read may therefore pick different rows. `karicheck db` (`karidns-dbloader --check`) warns about every pair of `domains` rows of one source whose names are equal ignoring case, with both `domains.id` values (both drivers); fix the data, do not rely on either row.
 
+## MIGRATING FROM POWERDNS
+
+This section follows an operator of a PowerDNS 5.1 `gsqlite3` / `gpgsql` database from "KariDNS reads it as it is" to "KariDNS has everything it has to offer". The facts are the ones of the sections around it; this is the order to read them in. The data stays where it is: the loader reads the PowerDNS tables, and the files below add tables, triggers and functions of their own next to them (what they add: "Going back", below).
+
+**1. A plain PowerDNS database (no KariDNS file applied).** The loader reads the four tables `domains`, `records`, `domainmetadata` and `cryptokeys` as PowerDNS wrote them (`PRESIGNED` zones, `ALIAS` and `LUA` records, the metadata kinds of [`karidns(8)`](karidns.md), "Settings of database zones"; the zone types are in "Database zone types" there). Nothing has to be changed in the database, and `karicheck db` accepts it with a warning that says what is missing. By design a source without the extension is listed from the zone list, with the SOA serial in place of the version stamp of a zone. What you have and what you do not:
+
+| | Plain PowerDNS database | With `db/karidns_ext.*.sql` |
+|---|---|---|
+| Zones, records, metadata, presigned zones | served | served |
+| How a change is found | zones are compared by **SOA serial only**: an edit that keeps the serial is not picked up by `karictl reload` without a zone name nor by auto reload; `karictl reload <zone>` reads that one zone. Every change lists every zone again, and above 100,000 zones the loader warns that the change log is required for that size and waits ten times as long as the last pass took before the next one | the change log `karidns_changes` (one row per changed domain; SQLite3: per changed row) and the generation of each zone (`karidns_zone_state`) |
+| Auto reload (`auto-reload yes;`) | SQLite3: a commit is seen (`PRAGMA data_version`), then zones are compared by serial. PostgreSQL: nothing announces a commit (the `NOTIFY` is made by the triggers of the extension), so there is no auto reload. `karicheck db` and `karidns-dbloader --check --auto-reload` report `auto-reload yes` without `karidns_changes` as an error on both drivers (exit status 1, no zone is read); the server itself still runs the SQLite3 auto reload by serial comparison, and on PostgreSQL there is none | a change is found by the log: SQLite3 by the poll, PostgreSQL at once by `LISTEN` |
+| Which zones a view gets, profiles, location / ECS tags, tinydns attributes | every zone goes to every view that uses the database; a zone that names a profile fails to load; tags and tinydns attributes are ignored | `karidns_domain_views`, `karidns_profiles`, the tag tables |
+| `karidns-zone` (import, export, apply) | works on the four PowerDNS tables; `--view` (`karidns_domain_views`), tags and tinydns attributes, `--expect-generation` (`karidns_zone_state`), the zone-version rows and the change-log entry need the extension | all of it |
+| Several servers on one database (`karidns_reload_requests`, `karidns_server_status`, `server-id`) | the multi-server tables are missing | available |
+| Zone versions, the audit log, the WebAdmin (users, groups, grants, API tokens), `karidns-signer`, the PostgreSQL roles of the API, the signer and the check run | not available: the WebAdmin refuses to start without its tables, and `karidns-signer` needs schema version 3 with its tables |  after the files and role scripts of step 2 |
+
+What PowerDNS does and KariDNS does not is in the other sections: a zone with `cryptokeys` rows that are not `PRESIGNED=1` (PowerDNS would sign online) is an error of `karicheck db` and is not served (KariDNS serves signed data only; [`karicheck(8)`](karicheck.md), "Database checks"); `ENABLE-LUA-RECORDS=1` rejects the zone; the catalog `PRODUCER` zone itself is not served (`karicheck db`, [karicheck(8)](karicheck.md)).
+
+**2. Everything, step by step.** Once per database and data schema; every file can be applied again (they create what is missing and replace functions). The files are in `/usr/local/share/karidns/db/` of the database packages ("Packages"). PostgreSQL 13 or newer.
+
+*PostgreSQL*
+
+1. As the **owner of the PowerDNS tables**, the role that created them (not the role PowerDNS reads with, unless that is the same), who also has `CREATE` on the database, because the file creates the schema `karidns_auth` once per database:
+
+   ```
+   psql -v ON_ERROR_STOP=1 -f /usr/local/share/karidns/db/karidns_ext.pgsql.sql pdns
+   ```
+
+   For tables in a schema other than the default start the session with `SET search_path TO <schema>;` (the functions pin the path of the session that applies the file). Who may own the schema and the database, and what the owner needs on PostgreSQL 16 and later, is in "Roles (PostgreSQL)", below. The PowerDNS role needs no privilege on the new tables: the change-log triggers run as the owner.
+2. The role scripts of the KariDNS tools you use, `karidns_loader_role.pgsql.sql` and `karidns_writer_role.pgsql.sql` as a superuser or as the owner of the tables with `CREATEROLE`, `karidns_api_role.pgsql.sql`, `karidns_signer_role.pgsql.sql` and `karidns_check_role.pgsql.sql` as the owner of the tables with `CREATEROLE` (the head of each file says what it needs), each for a role of its own that you made (`CREATE ROLE ... LOGIN`; authentication is yours), once per data schema, in any order:
+
+   ```
+   psql -v ON_ERROR_STOP=1 -v role=karidns_loader -v schema=public -f /usr/local/share/karidns/db/karidns_loader_role.pgsql.sql pdns
+   ```
+
+   `karidns_loader_role.pgsql.sql` for the server's loader (always), `karidns_writer_role.pgsql.sql` for `karidns-zone`, `karidns_api_role.pgsql.sql`, `karidns_signer_role.pgsql.sql` and `karidns_check_role.pgsql.sql` for the WebAdmin and the signer (the files and their order: "Files and the order to apply them"). Never run one for the role PowerDNS uses: every script revokes the role's privileges on `cryptokeys` first (the API and signer scripts on every table of the schema), the loader script sets `default_transaction_read_only = on` for the role (PowerDNS could not write any more), and the check script makes it a never-commit role (every write of PowerDNS fails at `COMMIT`).
+3. Only after the API or the signer script (they switch row level security on): `GRANT karidns_rls_trusted TO <the PowerDNS gpgsql role>;`, or PowerDNS's queries get no rows or fail with `permission denied for function ...` ("karidns_rls_trusted").
+4. The `karidns.conf` block, with the conninfo file (`host=/tmp dbname=pdns user=karidns_loader`, mode 0600 or 0400, owned by `loader-user`):
+
+   ```
+   options {
+       database {
+           driver postgresql;
+           conninfo-file "/usr/local/etc/karidns/pdns.conninfo";
+           schema "public";
+           loader-user "karidns-db";
+           auto-reload yes;
+       };
+   };
+   ```
+
+*SQLite3*
+
+1. The file must be in WAL mode: `sqlite3 zones.sqlite3 'PRAGMA journal_mode=WAL;'` (once; the loader never changes it and refuses a file that is not).
+2. As the user who owns the file: `sqlite3 zones.sqlite3 < /usr/local/share/karidns/db/karidns_ext.sqlite3.sql`. A database that is new to KariDNS needs no other file for the loader (`karidns_ext_signed_generation.sqlite3.sql` is only for a file made by 0.6). For the WebAdmin or the signer also `karidns_audit.sqlite3.sql` on the zone file and `karidns_auth.sqlite3.sql` into the auth file of the API ([karidns-webadmin(8)](karidns-webadmin.md)). SQLite3 has no roles: `loader-user` needs read permission on the file and write permission on its directory ("Privileges").
+3. The block: `driver sqlite3; database-file "/var/db/karidns/zones.sqlite3"; loader-user "karidns-db"; auto-reload yes;` inside `options { database { ... }; }` ([`karidns(8)`](karidns.md), "`database { ... }`").
+
+*Checking the result.* Run the check as the user the loader runs as (`karicheck db` does it for you when root runs it, and reads the block of `karidns.conf`):
+
+```
+karicheck db /usr/local/etc/karidns/karidns.conf
+karidns-dbloader --check --driver sqlite3 --database-file /var/db/karidns/zones.sqlite3
+karidns-dbloader --check --driver postgresql --conninfo-file /usr/local/etc/karidns/pdns.conninfo --schema public
+```
+
+Add `--auto-reload` to `--check` when the block has `auto-reload yes;` (`karicheck db` passes it). The warning `none of the karidns_* extension tables exists` is gone and the line `karidns_* schema version 3` is there; every refusal of a zone is named with its `domains.id` and `records.id`, and the exit status is 1 when an error was found. After the start, `karictl dbstatus` shows the zones, the last error of each view and, with auto reload, the position in the change log; `karictl reload <zone>` reads one zone at once. To see the change log at work, change a record of a zone without touching the serial: with the extension the change is served after `poll-interval` + `coalesce`.
+
+**3. PowerDNS and KariDNS on the same database.** Both can run during the move:
+
+- The loader only reads (`READ ONLY` snapshot transactions on PostgreSQL, a read only connection on SQLite3 in WAL mode, which lets the reader and PowerDNS's writes run together; "Privileges"), so it does not block PowerDNS. Its one write is its own row in `karidns_server_status` (PostgreSQL, with the extension, and only when `server-id` is set).
+- PowerDNS keeps writing as before, and its writes are what the triggers log: a change made with `pdnsutil`, the PowerDNS API or SQL is found by KariDNS's auto reload (with the extension; without it only when the serial changed). `karidns-zone`, the WebAdmin and the signer write the same tables; PowerDNS reads them live ("The zones of the signer"), so keep it apart from the zones the signer signs.
+- PowerDNS's own signing does not carry over: KariDNS serves a zone that is signed already (`PRESIGNED=1`), see the table above.
+- The two servers answer on their own addresses; compare their answers with `dag @server name type +nohexdump`.
+
+**4. Going back.** Nothing in the PowerDNS tables is changed (no column, no constraint, no index), and no file removes what it added; the files only create what is missing and replace functions and triggers of their own. PowerDNS does not read any of it, so what stays costs it the work of the triggers on every write. To stop serving from the database, remove `database { }` from `karidns.conf` and reload; the loader never wrote to the PowerDNS tables.
+
+- *PostgreSQL.* `db/karidns_ext.pgsql.sql` adds the tables `karidns_*`, the schema `karidns_auth`, the triggers `karidns_trg_*` on `domains`, `records`, `domainmetadata` and `cryptokeys`, `karidns_trg_domains_grants` on `domains`, `karidns_signer_soa_ins`, `karidns_signer_soa_upd` and `karidns_signer_soa_del` on `records` (they fire on PowerDNS's own SOA changes too) and row level security policies on the four tables (inactive until RLS is switched on). The API and signer role scripts switch RLS on and add the audit triggers (`karidns_audit_*`); the check role script adds the `karidns_never_commit` triggers. As the owner of the tables (or a superuser; the PowerDNS role gets `permission denied`) `karidns_auth.disable_rls('<schema>')`, `karidns_auth.disable_audit('<schema>')` and `karidns_auth.disable_never_commit('<schema>')` undo those three; `karidns_trg_*`, `karidns_trg_domains_grants` and `karidns_signer_soa_*` stay, and so do the privileges the scripts gave their roles.
+- *SQLite3.* `db/karidns_ext.sqlite3.sql` adds the tables `karidns_*`, the triggers `karidns_trg_*` on `domains`, `records`, `domainmetadata` and `cryptokeys` and `karidns_zone_state_del` on `domains`. `db/karidns_audit.sqlite3.sql` (WebAdmin or signer only) adds the triggers `karidns_audit_<table>_ins`, `_upd` and `_del`. SQLite3 has no function that switches them off: drop the triggers by hand (`DROP TRIGGER ...`).
+
 ## THE AUTH SCHEMA, ROLES AND THE AUDIT LOG (0.6.0)
 
 Schema version 3 adds what the WebAdmin API and the signer daemon need: users, groups and grants, database roles held to their grants by row level security (RLS, PostgreSQL only), an audit log, and the signer's two tables. The server and `karidns-dbloader` use none of it (but for the metadata `X-KARIDNS-SIGNER`, below). A database that only has the loader's and the importer's roles behaves as it did before: RLS is off and nothing is logged.
@@ -599,8 +678,9 @@ $ karidns-dbloader --dump - --driver sqlite3 --database-file zones.sqlite3 --zon
 
 ```text
 $ karidns-dbloader --check --driver sqlite3 --database-file zones.sqlite3
-I		0	karidns_* schema version 2
+I		0	karidns_* schema version 3
 Z	example.test.	1	primary	*
+M	1	4
 R	1	0	0
 $ cat karidns.conf
 options {
@@ -610,9 +690,11 @@ options {
 $ karicheck db karidns.conf
 [INFO] Loading config karidns.conf...
 [INFO] Checking Database file '/home/dnsadmin/zones.sqlite3' (the default view) with the rights of the user dnsadmin (uid 1001)
-[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 2
+[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 3
 [RESULT] Database file '/home/dnsadmin/zones.sqlite3': 1 zone(s) read, 0 error(s), 0 warning(s)
 [OK] Database file '/home/dnsadmin/zones.sqlite3' is valid.
+[INFO] memory-limit is not set: 4969M is used (the default: half of the 9.9 GB of RAM above 256 MB, at least 64M); set memory-limit to change it, or `memory-limit unlimited;` to keep every database zone in memory (the RAM of this host)
+[INFO] memory sizing: 1 zone(s) (4 records counted in the database); every zone in memory needs a memory-limit of 64M (zone data 1 KB) and the Backend about 35 MB, the loader about 20 MB; memory-limit 4969M (the default from 9.9 GB of RAM) keeps 100% of the zones in memory, the Backend then needs about 35 MB (fixed part 70 MB, directory 0 B, zone data up to the limit) and the loader about 20 MB
 [INFO] Checked 1 database (1 zone). Errors: 0, warnings: 0
 ```
 
@@ -623,9 +705,11 @@ $ sqlite3 zones.sqlite3 "INSERT INTO records (domain_id, name, type, content, tt
 $ karicheck db karidns.conf
 [INFO] Loading config karidns.conf...
 [INFO] Checking Database file '/home/dnsadmin/zones.sqlite3' (the default view) with the rights of the user dnsadmin (uid 1001)
-[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 2
+[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 3
 [ERROR] Database file '/home/dnsadmin/zones.sqlite3': zone 'example.test.' (domains.id 1): records.id 5: invalid IPv4 address literal in A record
 [RESULT] Database file '/home/dnsadmin/zones.sqlite3': 1 zone(s) read, 1 error(s), 0 warning(s)
+[INFO] memory-limit is not set: 4969M is used (the default: half of the 9.9 GB of RAM above 256 MB, at least 64M); set memory-limit to change it, or `memory-limit unlimited;` to keep every database zone in memory (the RAM of this host)
+[INFO] memory sizing: 1 zone(s) (0 records counted in the database); every zone in memory needs a memory-limit of 64M (zone data 990 B) and the Backend about 35 MB, the loader about 20 MB; memory-limit 4969M (the default from 9.9 GB of RAM) keeps 100% of the zones in memory, the Backend then needs about 35 MB (fixed part 70 MB, directory 0 B, zone data up to the limit) and the loader about 20 MB
 [INFO] Checked 1 database (1 zone). Errors: 1, warnings: 0
 [FAIL] Database file '/home/dnsadmin/zones.sqlite3' has errors.
 ```
@@ -642,7 +726,8 @@ $ cat conninfo
 host=/tmp dbname=karidns
 $ karidns-dbloader --check --driver postgresql --conninfo-file conninfo
 W		0	the role dnsadmin can read cryptokeys.content (the private keys); the loader needs only domain_id (db/karidns_loader_role.pgsql.sql grants just that)
-I		0	karidns_* schema version 2
+I		0	karidns_* schema version 3
+M	0	0
 R	0	0	1
 ```
 

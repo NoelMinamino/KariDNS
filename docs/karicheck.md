@@ -218,7 +218,7 @@ Examples (the paths are those of a test installation; `example.test` and friends
 $ karicheck db /usr/local/etc/karidns/karidns.conf
 [INFO] Loading config /usr/local/etc/karidns/karidns.conf...
 [INFO] Checking Database file '/usr/local/etc/karidns/zones.sqlite3' (the default view) with the rights of the user dnsadmin (uid 1001)
-[INFO] Database file '/usr/local/etc/karidns/zones.sqlite3': karidns_* schema version 2
+[INFO] Database file '/usr/local/etc/karidns/zones.sqlite3': karidns_* schema version 3
 [WARNING] Database file '/usr/local/etc/karidns/zones.sqlite3': zone 'example.test.' (domains.id 1): records.id 4: 1 record(s) have a NULL ttl; default-ttl 3600 used (first shown)
 [WARNING] Database file '/usr/local/etc/karidns/zones.sqlite3': zone 'example.test.' (domains.id 1): allow-transfer entry '198.51.100.0/24' is outside acl-ceiling; a client there is refused
 [ERROR] Database file '/usr/local/etc/karidns/zones.sqlite3': zone 'broken.test.' (domains.id 2): records.id 9: invalid IPv4 address literal in A record
