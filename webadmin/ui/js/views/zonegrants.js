@@ -13,7 +13,8 @@ export function zoneGrantsView(ctx, { params }) {
   const ds = params.ds;
   return zoneFrame(ctx, { ds, zone: params.zone, active: 'zone-grants' }, (info) => {
     if (info.role === 'subdomain_master') return { node: h('p', { class: 'notice' }, t('grants.not-allowed')) };
-    const own = info.role === 'domain_master' ? (info.grants.find((g) => g.role === 'domain_master')?.policy ?? null) : null;
+    // (every domain-master grant on the zone counts: the service accepts a policy that is within any one of them, lib/perm.js mayGrant)
+    const owns = info.role === 'domain_master' ? info.grants.filter((g) => g.role === 'domain_master' && g.policy).map((g) => g.policy) : null;
     const body = h('div', { class: 'stack' }, h('p', { role: 'status' }, t('common.loading')));
     let alive = true;
     let said = null;                               // what was done last (the lists are drawn again after it)
@@ -27,7 +28,7 @@ export function zoneGrantsView(ctx, { params }) {
           said ? h('p', { class: 'msg ok', role: 'status' }, said) : null,
           grantsTable(ctx, list.grants, { adminLinks: isGlobal(ctx), onDeleted: done(t('grants.deleted')) }),
           h('h3', null, t('grants.new')),
-          grantForm(ctx, { policies: policies.policies, datasets: [], roles: ['domain_master', 'subdomain_master'], zone: info.name, dataset: ds, own, onDone: done(t('grants.added')) }).node);
+          grantForm(ctx, { policies: policies.policies, datasets: [], roles: ['domain_master', 'subdomain_master'], zone: info.name, dataset: ds, owns, onDone: done(t('grants.added')) }).node);
         said = null;
       } catch (e) {
         if (alive) fill(body, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));

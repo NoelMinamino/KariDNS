@@ -100,7 +100,7 @@ test('types: upper case, once each, in the order typed', () => {
 test('a policy from its form: what is sent, and the first field that cannot be', () => {
   const base = { name: ' web ', types: 'a txt', wildcard: true, delegation: false, dname: false, apex: true, ttl_min: '60', ttl_max: '86400', max_rr: '' };
   assert.deepEqual(policyBody(base), { body: { name: 'web', allowed_types: ['A', 'TXT'], allow_wildcard: true, allow_delegation: false, allow_dname: false, apex_editable: true, ttl_min: 60, ttl_max: 86400, max_rr: null } });
-  assert.deepEqual(policyBody({ ...base, ttl_min: '', ttl_max: '', max_rr: '100' }).body, { name: 'web', allowed_types: ['A', 'TXT'], allow_wildcard: true, allow_delegation: false, allow_dname: false, apex_editable: true, max_rr: 100 });
+  assert.deepEqual(policyBody({ ...base, ttl_min: '', ttl_max: '', max_rr: '100' }).body, { name: 'web', allowed_types: ['A', 'TXT'], allow_wildcard: true, allow_delegation: false, allow_dname: false, apex_editable: true, ttl_min: 0, ttl_max: 2147483647, max_rr: 100 }, 'an empty bound is "no limit", sent (a PATCH that leaves it out keeps the old one, F-79)');
   assert.deepEqual(policyBody({ ...base, name: ' ' }), { error: 'name' });
   assert.deepEqual(policyBody({ ...base, types: ' , ' }), { error: 'types' });
   assert.deepEqual(policyBody({ ...base, ttl_min: 'x' }), { error: 'ttl_min' });
@@ -134,7 +134,7 @@ test('the lookup of a principal by name: exact, whatever the case; the prefix is
   const calls = [];
   const api = { get: async (path, o) => { calls.push([path, o.query]); return { principals: [{ id: 1, name: 'alice2' }, { id: 2, name: 'Alice' }] }; } };
   assert.deepEqual(await lookupPrincipal(api, ' alice ', 'user'), { id: 2, name: 'Alice' });
-  assert.deepEqual(calls[0], ['/principals', { prefix: 'alice', kind: 'user', limit: 100 }]);
+  assert.deepEqual(calls[0], ['/principals', { prefix: 'alice', kind: 'user', limit: 100, cursor: undefined }]);
   assert.equal(await lookupPrincipal(api, 'nobody'), null);
   assert.equal(await lookupPrincipal(api, '   '), null);
   assert.equal(await lookupPrincipal(api, undefined), null);
@@ -166,10 +166,14 @@ test('the query of the audit log: the filters of the route, checked; the first t
   assert.equal(auditQuery({}, null).query.principal, undefined);
 });
 
-test('the dataset of an audit row: the only one, else the one the schema is named after', () => {
+test('the dataset of an audit row: the only one, else the one whose schema (not whose name) the row has', () => {
   assert.equal(datasetOfRow([{ name: 'main' }], 'public'), 'main');
-  assert.equal(datasetOfRow([{ name: 'main' }, { name: 'other' }], 'other'), 'other');
-  assert.equal(datasetOfRow([{ name: 'main' }, { name: 'other' }], 'public'), null);
+  const two = [{ name: 'main', schema: 'public' }, { name: 'external', schema: 'pdns_ext' }];
+  assert.equal(datasetOfRow(two, 'pdns_ext'), 'external');
+  assert.equal(datasetOfRow(two, 'public'), 'main');
+  assert.equal(datasetOfRow(two, 'other'), null);
+  // a dataset named like another one's schema is not that dataset (F-85)
+  assert.equal(datasetOfRow([{ name: 'public', schema: 'x' }, { name: 'x', schema: 'public' }], 'public'), 'x');
   assert.equal(datasetOfRow([], 'x'), null);
 });
 

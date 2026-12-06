@@ -102,6 +102,7 @@ export function zoneView(ctx, { params, query }) {
 
     // ------------------------------------------------------------------------------------------------------------ the draft
     function committed(r) {
+      if (!alive) return;                       // (the page was left while the commit ran: nothing is drawn, and no reload poll is started)
       fill(result, h('section', { class: 'card', 'aria-labelledby': 'last-title' }, h('h2', { id: 'last-title' }, t('result.last')),
         h('p', { class: 'msg ok', role: 'status' }, t(r.committed === false ? 'result.nothing' : 'result.committed')), summaryList(ctx, r, true), warningList(t, r.warnings), messageList(ctx, r.messages), diffView(ctx, r.diff ?? [], zname)));
       if (r.reload === 'requested') reload.watch();

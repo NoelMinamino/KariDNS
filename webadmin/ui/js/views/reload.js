@@ -54,10 +54,13 @@ export function reloadControl(ctx, { ds, zone, signer }) {
     timer = null;
   }
 
+  // (a page that was left must not keep polling: every poll is an authenticated request that moves the session's idle clock, F-14; `alive` is checked first, so that
+  // the interval is stopped, not only skipped)
   async function poll() {
+    if (!alive) { stop(); return; }
     try {
       const [z, s] = await Promise.all([api.get(zonePath(ds, zone)), api.get('/servers')]);
-      if (!alive) return;
+      if (!alive) { stop(); return; }
       const generation = z.zone.last_reload_request?.generation;
       const servers = (s.servers ?? []).filter((x) => x.dataset === ds);
       if (generation === undefined || servers.length === 0) { stop(); return; }
@@ -76,6 +79,7 @@ export function reloadControl(ctx, { ds, zone, signer }) {
 
   function watch() {
     stop();
+    if (!alive) return;
     until = now() + WATCH_MS;
     timer = timers.setInterval(poll, POLL_MS);
   }
@@ -86,10 +90,12 @@ export function reloadControl(ctx, { ds, zone, signer }) {
     button.disabled = true;
     try {
       const r = await api.post(`${zonePath(ds, zone)}/reload`, {});
+      if (!alive) return;
       status.set(t('reload.requested'));
       ctx.announce(t('reload.requested'));
       if (r.reload === 'requested') watch();
     } catch (e) {
+      if (!alive) return;
       err.setNodes(...problemNodes(i18n, e), e.status === 400 && e.detail ? [' ', plain(e.detail)] : null);
       if (e.status === 429 && e.retryAfter) { wait(e.retryAfter); return; }
     }

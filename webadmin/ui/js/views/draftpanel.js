@@ -48,7 +48,8 @@ export function draftPanel(ctx, o) {
       if (e.code !== 'precondition-failed') return false;
       conflicts = (e.errors ?? []).map((x) => ({ id: order[entryOf(x.pointer)?.index], current: x.current ?? null })).filter((c) => c.id !== undefined);
       drawConflicts();
-      return true;
+      // (an entry the person undid while the commit ran has no conflict left to show; when none is left the refusal is shown as any other, not swallowed)
+      return conflicts.length > 0;
     },
     onCommitted: (r) => {
       draft.clear();

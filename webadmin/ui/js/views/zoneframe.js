@@ -53,12 +53,15 @@ export function zoneFrame(ctx, { ds, zone, active }, build) {
       info.waiting_for_signer ? h('span', { class: 'badge warn' }, t('zone.b-waiting')) : null,
     ];
     const ss = info.signer_state;
+    // (the policy of every grant the person holds on the zone, once each: a person with two grants has the wider of the two where it fits)
+    const policies = [...new Map(info.grants.filter((g) => g.policy).map((g) => [g.policy.id ?? JSON.stringify(g.policy), g.policy])).values()];
+    const policyNodes = policies.length > 1 ? policies.map((p) => h('div', null, render(policyLine(t, p)))) : render(policyLine(t, policies[0]));
     const rows = [
       [t('zone.serial'), String(info.serial ?? '-')],
       [t('zone.generation'), String(info.generation)],
       [t('zone.changed'), info.changed_at ? timeNode(info.changed_at, i18n.lang) : '-'],
       [t('zone.role'), [t(`role.${role}`), ...(role === 'subdomain_master' && info.grants.find((g) => g.suffix) ? [' ', h('code', null, render(info.grants.find((g) => g.suffix).suffix))] : [])]],
-      [t('zone.policy'), render(policyLine(t, info.grants.find((g) => g.policy)?.policy))],
+      [t('zone.policy'), policyNodes],
       info.signer ? [t('zone.signed-serial'), ss?.signed_serial === null || ss?.signed_serial === undefined ? t('zone.not-signed-yet') : String(ss.signed_serial)] : null,
       info.last_reload_request ? [t('zone.last-reload'), [`#${info.last_reload_request.generation} `, timeNode(info.last_reload_request.at, i18n.lang)]] : null,
     ].filter(Boolean);

@@ -3,7 +3,7 @@
 
 import { h, fill } from '../dom.js';
 import { render } from '../format.js';
-import { field, select, checkbox, message, problemNodes, confirmButton, isGlobal } from '../widgets.js';
+import { field, select, checkbox, message, problemNodes, confirmButton, busy, isGlobal } from '../widgets.js';
 import { zonePath, datasetPath, recordLines, PRIMARY_KINDS, kindLabel } from '../zonelib.js';
 import { placeOnFields } from '../pointer.js';
 import { zoneFrame } from './zoneframe.js';
@@ -21,15 +21,21 @@ export function zoneSettingsView(ctx, { params }) {
 
     // ---------------------------------------------------------------------------------------------------------- attributes
     function attributes(views) {
-      const rows = [
-        [t('settings.kind'), [render(kindLabel(t, info.kind)), PRIMARY_KINDS.includes(info.kind) ? h('p', { class: 'hint' }, t('kind.hint')) : null]],
-        [t('settings.catalog'), info.catalog ? render(info.catalog) : '-'],
-        [t('settings.views'), info.views?.length ? render(info.views.join(', ')) : '-'],
-        info.master ? [t('settings.masters'), render(info.master)] : null,
-        info.account ? [t('settings.account'), render(info.account)] : null,
-        info.nsec3param ? ['NSEC3PARAM', render(info.nsec3param)] : null,
-      ].filter(Boolean);
-      const parts = [h('h2', { id: 'attr-title' }, t('settings.attributes')), h('dl', null, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)]))];
+      // (the list is drawn again after a change of the catalog or the views: it must not show the old ones beside the new)
+      const list = h('dl');
+      const drawRows = () => {
+        const rows = [
+          [t('settings.kind'), [render(kindLabel(t, info.kind)), PRIMARY_KINDS.includes(info.kind) ? h('p', { class: 'hint' }, t('kind.hint')) : null]],
+          [t('settings.catalog'), info.catalog ? render(info.catalog) : '-'],
+          [t('settings.views'), info.views?.length ? render(info.views.join(', ')) : '-'],
+          info.master ? [t('settings.masters'), render(info.master)] : null,
+          info.account ? [t('settings.account'), render(info.account)] : null,
+          info.nsec3param ? ['NSEC3PARAM', render(info.nsec3param)] : null,
+        ].filter(Boolean);
+        fill(list, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
+      };
+      drawRows();
+      const parts = [h('h2', { id: 'attr-title' }, t('settings.attributes')), list];
       if (global) {
         const catalog = field({ label: t('settings.catalog'), name: 'catalog', value: info.catalog ?? '', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('settings.catalog-hint') });
         const boxes = views.map((v) => ({ name: v, cb: checkbox({ label: v, name: `view-${v}`, checked: info.views?.includes(v) === true }) }));
@@ -48,12 +54,15 @@ export function zoneSettingsView(ctx, { params }) {
           save.disabled = true;
           try {
             const r = await api.patch(path, body);
+            if (!alive) return;
             info.catalog = r.catalog;
             info.views = r.views;
+            drawRows();
             ok.set(t('settings.saved'));
             ctx.announce(t('settings.saved'));
             frame.refresh();
           } catch (e) {
+            if (!alive) return;
             const loose = e.errors?.length ? placeOnFields(e.errors, { '/catalog': catalog, '/views': catalog }) : [];
             if (e.code === 'not-a-catalog') catalog.setError(i18n.errorText(e));
             else if (loose.length || !e.errors?.length) err.setNodes(...problemNodes(i18n, e));
@@ -92,9 +101,11 @@ export function zoneSettingsView(ctx, { params }) {
           try {
             await fn();
             await loadMeta();
+            if (!alive) return;
             metaOk.set(t('settings.saved'));
             ctx.announce(t('settings.saved'));
           } catch (e) {
+            if (!alive) return;
             const loose = e.errors?.length ? placeOnFields(e.errors, { '/content': values }) : [];
             if (!e.errors?.length || loose.length) err.setNodes(...problemNodes(i18n, e));
           }
@@ -105,7 +116,9 @@ export function zoneSettingsView(ctx, { params }) {
             confirmButton({ label: t('settings.m-delete'), confirmLabel: t('settings.m-delete-ask'), yes: t('common.yes'), no: t('common.no'), onConfirm: () => send(() => api.del(`${path}/metadata/${encodeURIComponent(sel.input.value)}`)) })));
         form.addEventListener('submit', (ev) => {
           ev.preventDefault();
-          send(() => api.put(`${path}/metadata/${encodeURIComponent(sel.input.value)}`, { content: recordLines(values.input.value) }));
+          const kindName = sel.input.value;
+          const content = recordLines(values.input.value);
+          busy(save, () => send(() => api.put(`${path}/metadata/${encodeURIComponent(kindName)}`, { content })));   // (a double click is one request)
         });
         parts.push(form);
       }
@@ -138,6 +151,7 @@ export function zoneSettingsView(ctx, { params }) {
           const r = await api.del(path, { body: { confirm: confirm.input.value.trim(), reload: reload.value() } });
           ctx.drafts.of(ds, info.name).clear();
           ctx.announce(t('settings.deleted', { zone: info.name }));
+          if (!alive) return;                      // (left meanwhile: the zone is gone all the same, but the person is not taken to the list)
           ctx.flash = t('settings.deleted-state', { zone: info.name, state: reloadText(ctx, r.reload) });
           router.go('zones', undefined, { ds });
         } catch (e) {

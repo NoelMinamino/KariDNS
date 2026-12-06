@@ -28,18 +28,28 @@ export function relName(name, zone) {
   return String(name);
 }
 
+// the dots of UTS #46 (U+3002, U+FF0E, U+FF61) that the service reads as "."
+const DOTS = /[。．｡]/g;
+
+// the name of a zone as typed (a new zone's name field) -> the absolute name the records of the form are relative to: lower case, the dots of UTS #46 as ".", one final dot
+// ("例え。テスト。" and "例え.テスト" are "例え.テスト."); "." for nothing
+export function zoneAbs(input) {
+  const n = lower(String(input ?? '').trim().replace(DOTS, '.')).replace(/\.$/, '');
+  return n === '' ? '.' : `${n}.`;
+}
+
 // What a person typed as an owner -> the absolute name in the zone, or null when it cannot be one.  "@" is the apex; a name that ends with a dot is absolute; a name that
 // is the zone or ends with the zone's name is taken as absolute; anything else is relative to the zone.  U-labels stay (0.7): the service turns them into A-labels
 // the way dig +idnin does (GET /idn; idnui.js asciiOf), which the URL parser of a browser does not quite; the dots of UTS #46 (。．｡) are dots here already.
 export function absName(input, zone) {
-  let s = String(input ?? '').trim().replace(/[。．｡]/g, '.');
+  let s = String(input ?? '').trim().replace(DOTS, '.');
   if (s === '') return null;
   if (s === '@') return lower(zone);
   s = lower(s);
   // (what an owner name may hold: letters, digits, - and _, a * label and /, and non-ASCII code points that are no space; the service checks it again and says where)
   // eslint-disable-next-line no-control-regex
   if (!/^(?:[a-z0-9_.*/-]|[^\x00-\x7f\s\p{Cc}])+$/u.test(s)) return null;
-  const z = lower(zone);
+  const z = lower(String(zone).replace(DOTS, '.'));      // (the zone as typed may have the dots of UTS #46 as well: "例え。テスト" is the zone "例え.テスト.")
   if (s.endsWith('.')) return s;
   const bare = stripDot(z);
   if (s === bare || s.endsWith(`.${bare}`)) return `${s}.`;
@@ -120,10 +130,11 @@ export function zoneEditable(zone) {
   return null;
 }
 
-// the TTL range the strongest grant allows: [min, max] or null
+// the TTL range the grants allow: [min, max] or null.  A change set needs ONE grant to allow it (perm.js), so a TTL is allowed when some grant's range holds it: the hint
+// is the span of all of them (lowest minimum, highest maximum); the service says which one applies
 export function ttlRange(grants) {
-  const p = (grants ?? []).find((g) => g.policy)?.policy;
-  return p ? [p.ttl_min, p.ttl_max] : null;
+  const ps = (grants ?? []).filter((g) => g.policy).map((g) => g.policy);
+  return ps.length === 0 ? null : [Math.min(...ps.map((p) => p.ttl_min)), Math.max(...ps.map((p) => p.ttl_max))];
 }
 
 // the types a person may choose for a new RRset: the service's list without the DNSSEC types and the SOA, narrowed to the policy of the grants when there is one

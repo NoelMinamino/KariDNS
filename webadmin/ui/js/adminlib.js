@@ -7,22 +7,24 @@
 export const parseTypes = (text) => [...new Set(String(text ?? '').split(/[\s,]+/).filter(Boolean).map((s) => s.toUpperCase()))];
 
 const INT = /^\d{1,10}$/;
+const TTL_MAX = 2147483647;
 
 // the form of a policy (strings and booleans) -> { body } for POST / PATCH /rr-policies, or { error: field } for the first field that cannot be sent.  An empty max_rr is
-// "no limit" (null); an empty TTL bound is left out (the service's defaults: 0 and 2147483647).
+// "no limit" (null); an empty TTL bound is "no limit" as well: 0 and 2147483647, sent explicitly, because a PATCH that leaves a bound out keeps the old one (the form
+// would say "saved" and the policy stay narrower than the form shows), and a POST takes the same values by default.
 export function policyBody(v) {
   const name = String(v.name ?? '').trim();
   if (name === '') return { error: 'name' };
   const types = parseTypes(v.types);
   if (types.length === 0) return { error: 'types' };
   const body = { name, allowed_types: types, allow_wildcard: v.wildcard === true, allow_delegation: v.delegation === true, allow_dname: v.dname === true, apex_editable: v.apex === true };
-  for (const [k, field] of [['ttl_min', 'ttl_min'], ['ttl_max', 'ttl_max']]) {
+  for (const [k, none] of [['ttl_min', 0], ['ttl_max', TTL_MAX]]) {
     const s = String(v[k] ?? '').trim();
-    if (s === '') continue;
-    if (!INT.test(s) || Number(s) > 2147483647) return { error: field };
-    body[field] = Number(s);
+    if (s === '') { body[k] = none; continue; }
+    if (!INT.test(s) || Number(s) > TTL_MAX) return { error: k };
+    body[k] = Number(s);
   }
-  if ((body.ttl_min ?? 0) > (body.ttl_max ?? 2147483647)) return { error: 'ttl_min' };
+  if (body.ttl_min > body.ttl_max) return { error: 'ttl_min' };
   const m = String(v.max_rr ?? '').trim();
   if (m === '') body.max_rr = null;
   else if (!INT.test(m) || Number(m) > 1000000000) return { error: 'max_rr' };
@@ -45,12 +47,22 @@ export function policyWithin(sub, sup) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------- principals
 // the user or group with exactly this name (names are unique whatever the case), or null.  GET /principals lists, for anybody but a global master, only the principals it may see (itself, its groups, and for a domain master the members of its groups and the holders of grants on its zones); its prefix is at most 64 characters.
+// The list is by id and the prefix is the first characters of the name, so "ops" is found among the names that begin with it: a name that many older principals begin with
+// ("ops-000" to "ops-099") is on a later page.  The pages are followed, up to LOOKUP_PAGES of 100 (F-84).
+export const LOOKUP_PAGES = 50;
 export async function lookupPrincipal(api, name, kind) {
   const n = String(name ?? '').trim();
   if (n === '') return null;
-  const r = await api.get('/principals', { query: { prefix: n.slice(0, 64), kind, limit: 100 } });
   const lc = n.toLowerCase();
-  return r.principals.find((p) => String(p.name).toLowerCase() === lc) ?? null;
+  let cursor;
+  for (let page = 0; page < LOOKUP_PAGES; page++) {
+    const r = await api.get('/principals', { query: { prefix: n.slice(0, 64), kind, limit: 100, cursor } });
+    const found = r.principals.find((p) => String(p.name).toLowerCase() === lc);
+    if (found) return found;
+    if (!r.next_cursor) return null;
+    cursor = r.next_cursor;
+  }
+  return null;
 }
 
 // the name of a principal for a list: the name, and the display name when there is one
@@ -68,7 +80,8 @@ export function auditQuery(q, principalId) {
   const out = { limit: 100 };
   const zone = String(q.zone ?? '').trim();
   if (zone !== '') {
-    if (!/^[A-Za-z0-9_.*-]+$/.test(zone) || zone.length > 255) return { error: 'zone' };
+    // (a zone may be typed as a U-label, with the dots of UTS #46: the service turns the filter into the A-label form, routes.js idn query ['zone'], F-88)
+    if (!/^(?:[A-Za-z0-9_.*-]|[^\x00-\x7f\s\p{Cc}])+$/u.test(zone) || zone.length > 255) return { error: 'zone' };
     out.zone = zone;
   }
   if (principalId !== undefined && principalId !== null) out.principal = principalId;
@@ -92,11 +105,12 @@ export function auditQuery(q, principalId) {
   return { query: out };
 }
 
-// The dataset an audit row belongs to, for a link to the versions of its zone: the only dataset when there is one, else the one whose name the row's schema equals;
-// null when it cannot be told.
+// The dataset an audit row belongs to, for a link to the versions of its zone: the only dataset when there is one, else the one whose schema (GET /datasets `schema`, the
+// name of the PostgreSQL schema; the row's `schema` is the same) equals the row's; null when it cannot be told.  (The dataset's NAME is not the schema's: comparing
+// them found no dataset, or the wrong one when a name equals another dataset's schema.)
 export function datasetOfRow(datasets, schema) {
   if (datasets.length === 1) return datasets[0].name;
-  return datasets.find((d) => d.name === schema)?.name ?? null;
+  return datasets.find((d) => (d.schema ?? '') === (schema ?? ''))?.name ?? null;
 }
 
 export const JSON_SHOWN = 20000;
