@@ -508,7 +508,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     whole burst look taken after its first reply: the worker read on while ~930 of 1000 replies waited and answered late (flake 124 of
     run_reply_admission_test.sh: 10-1409 late answers in 3 of 10 runs). Replies the router's number says still wait now count as waiting, and the
     depth rule applies at any age (it was judged only from 20 ms on, which a 10 ms tick kept a waiting burst below): 0 late in 10 of 10 runs.
-  - Until the worker had measured the rate at which its router takes the queue, the depth rule judged nothing, and only the age of the oldest
+  - (#418) Until the worker had measured the rate at which its router takes the queue, the depth rule judged nothing, and only the age of the oldest
     reply held. On a host short of CPU the worker's checks came about 11 ms apart, so the rate was never measured (a measurement needs checks at
     most 10 ms apart for 50 ms), and a worker read up to ~1900 replies into its queue before the oldest was 200 ms old: they were answered after
     1 s (flake 128 of run_reply_admission_test.sh: part B failed in 11 of 20 runs on a starved test VM). While no rate is known and replies
@@ -519,7 +519,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     On bare metal under starvation: the late answers went from ~7100 per run to 0 with the router and the worker starved (2.8 k in time,
     against 2.6 k with the start rate alone and 3.5-3.9 k + 7.1 k late before), and with only the worker starved 8.8-9.1 k in time
     (5.8 k with the start rate alone; 16.1 k before, with 0-1 k late). No change at normal load.
-  - Two ways a worker's admission could close for good: a reply tail the worker -> router queue refused for its own reason (EMSGSIZE, with
+  - (#418) Two ways a worker's admission could close for good: a reply tail the worker -> router queue refused for its own reason (EMSGSIZE, with
     `net.local.dgram.maxdgram` lowered below a reply) kept its frame numbers, and a burst that ended on frame number 0 at the 24-bit wrap was
     never handed back (the router skips 0); either left a depth of 1, the admission closed after 200 ms, and a closed worker sends nothing that
     could open it again. A failed tail now gives its numbers back and no frame is numbered 0 (review core#2, external audit F-54).
