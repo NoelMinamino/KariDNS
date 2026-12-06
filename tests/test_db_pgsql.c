@@ -1002,6 +1002,8 @@ static void test_signer_waiting(void) {
     keyset_t ks = { .n = 0 };
     CHECK(D->signer_waiting(c, keyset_add, &ks) == -1 && strstr(D->errmsg(c), "no snapshot") != NULL);      /* (a cursor needs the snapshot) */
     CHECK(D->begin_snapshot(c) == 0);
+    uint64_t now = 0;
+    CHECK(D->db_time != NULL && D->db_time(c, &now) == 0 && now > 1600000000u);      /* (0.7 review: the clock the wait set is read at) */
     CHECK(D->signer_waiting(c, keyset_add, &ks) == 0);
     CHECK_MSG(ks.n == 3 && ks.v[0] == 9002 && ks.v[1] == 9003 && ks.v[2] == 9004, "%zu zones", ks.n);
     size_t cnt = 0;

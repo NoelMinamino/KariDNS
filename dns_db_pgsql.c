@@ -1195,7 +1195,21 @@ static int kl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     return l->cb(l->ud, did) != 0 ? DB_STOPPED : 0;
 }
 
-/* 0.7 signer-wait (dns_db_driver.h signer_waiting): the rules of the signer's catch-up scan (signer/lib/db_pg.js catchUp()); once at a start of the loader */
+/* 0.7 signer-wait (dns_db_driver.h db_time): now(), the start of the open transaction, as karidns_log_domains() writes changed_at */
+static int pg_db_time(db_conn_t *c, uint64_t *now_s) {
+    PGresult *r = NULL;
+    int ret = exec_rows(c, "SELECT extract(epoch FROM now())::bigint", 0, NULL, &r, "db_time");
+    if (ret != 0) return ret;
+    bool bad = false;
+    const long long v = cell_i64(c, r, 0, 0, &bad);
+    PQclear(r);
+    if (bad || v < 0) return -1;
+    *now_s = (uint64_t)v;
+    return 0;
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_waiting): the rules of the signer's catch-up scan (signer/lib/db_pg.js catchUp()); at a start of the loader, in a pass of every zone and
+ * in a diff that keeps the holds */
 static int pg_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
     PGresult *r = NULL;
     int ret = exec_rows(c, "SELECT to_regclass('karidns_signer_state') IS NOT NULL", 0, NULL, &r, "signer_waiting");
@@ -2731,7 +2745,8 @@ const db_driver_t db_driver_postgresql = {
     .find_zones_nocase_in = pg_find_zones_nocase_in, .scan_apex_in = pg_scan_apex_in, .manifest_in = pg_manifest_in,      /* 0.7: fetch and lookup batches */
     .scan_records_in = pg_scan_records_in, .scan_metadata_in = pg_scan_metadata_in, .scan_ext_in = pg_scan_ext_in, .zones_with_keys_in = pg_zones_with_keys_in,      /* B13b */
     .scan_apex = pg_scan_apex,                  /* D1a step 6 */
-    .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer at a start */
+    .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
+    .db_time = pg_db_time,
     .count_domains = pg_count_domains, .manifest_page = pg_manifest_page, .current_cursor = pg_current_cursor, .changes_page = pg_changes_page,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = pg_open_write, .w_begin = pg_w_begin, .w_commit = pg_w_commit, .w_rollback = pg_w_rollback,

@@ -657,16 +657,25 @@ of the first load after a start, or of an auto batch (a change-log gap, a
 replaced database file, a source without a change log), does not know which
 zones changed: its entries carry \fBhold\fR for the zones the signer's state
 (\fBkaridns_signer_state\fR) says still wait, the same rule as at a start, so a
-zone the signer is working on keeps its signed version. Limit: the Backend
+zone the signer is working on keeps its signed version; also for a zone on the
+list of the waiting zones that still has the metadata (a zone the metadata rule
+of a drain held, which has no state row), and for a zone written since a little
+before the state was read (its \fBchanged_at\fR is at most 300 s older than the
+database's clock then: the loader puts its entry off until the page is read and
+reads the state again). A diff of every zone that only stands for one-zone
+reload requests that overflowed (more than 64 at once, or a gap in
+\fBkaridns_reload_requests\fR) keeps the holds the same way; a request of every
+zone (\fBkarictl reload\fR, a NULL zone) releases them. Limit: the Backend
 answers an upsert with \fBhold\fR that it did not hold (\fBZONE_RESULT\fR with
 the \fBsource_id\fR) only for \fBCHANGES\fR, not for a \fBMANIFEST\fR
 entry. With a change log the drain after the pass sends the waiting zones again
 as \fBCHANGES\fR upserts and their answers keep the list right; on a source
 without a change log the list (\fBdbstatus\fR, the WARNING of a signer that
-keeps a zone waiting) can name a zone the Backend had nothing signed of and read
-as it is (the Backend says that one in its own signer-wait WARNING and
-\fBstore.recon.signer.unsigned\fR) until the signer's reload or a reload of
-everything.
+keeps a zone waiting) keeps, after each pass, only the zones that pass held, so
+it can name a zone the Backend had nothing signed of and read as it is (the
+Backend says that one in its own signer-wait WARNING and
+\fBstore.recon.signer.unsigned\fR) until the signer has signed it or it is no
+longer the signer's.
 .IP \(bu 2
 \fBSources without the version 3 tables.\fR A PowerDNS schema without
 \fBkaridns_zone_state\fR has no stamps: every detected change is a pass, built

@@ -1082,7 +1082,20 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
     return ret;
 }
 
-/* 0.7 signer-wait (dns_db_driver.h signer_waiting): once at a start of the loader, so the statement is not kept.  The serial is the third word of the SOA content, as
+/* 0.7 signer-wait (dns_db_driver.h db_time): strftime('%s', 'now'), the clock the triggers write changed_at with; not kept (a few calls a pass) */
+static int sq_db_time(db_conn_t *c, uint64_t *now_s) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(c->db, "SELECT CAST(strftime('%s', 'now') AS INTEGER)", -1, &st, NULL);
+    if (rc != SQLITE_OK) return sql_fail(c, rc, "db_time");
+    int ret = 0;
+    rc = bstep(c, st);
+    if (rc == SQLITE_ROW) *now_s = (uint64_t)sqlite3_column_int64(st, 0);
+    else ret = sql_fail(c, rc, "db_time");
+    sqlite3_finalize(st);
+    return ret;
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_waiting): at a start of the loader, in a pass of every zone and in a diff that keeps the holds; not frequent, so the statement is not kept.  The serial is the third word of the SOA content, as
  * the signer reads it (signer/lib/db_sqlite.js catchUp()); SQLite3 has no correlated subquery in FROM, so the words are cut in the expression. */
 #define SQ_SOA_T1 "substr(r.content, instr(r.content, ' ') + 1)"
 #define SQ_SOA_T2 "substr(" SQ_SOA_T1 ", instr(" SQ_SOA_T1 ", ' ') + 1)"
@@ -2240,7 +2253,8 @@ const db_driver_t db_driver_sqlite3 = {
     .find_zones_nocase_in = sq_find_zones_in, .scan_apex_in = sq_scan_apex_in, .manifest_in = sq_manifest_in,      /* 0.7 (find_zones_in compares without regard to case already) */
     .scan_records_in = sq_scan_records_in, .scan_metadata_in = sq_scan_metadata_in, .scan_ext_in = sq_scan_ext_in, .zones_with_keys_in = sq_zones_with_keys_in,      /* B13b; SQLite3 since 0.7: the statements of a fetch of many zones */
     .scan_apex = sq_scan_apex,                  /* D1a step 6 */
-    .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer at a start */
+    .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
+    .db_time = sq_db_time,
     .count_domains = sq_count_domains, .manifest_page = sq_manifest_page, .current_cursor = sq_current_cursor, .changes_page = sq_changes_page,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = sq_open_write, .w_begin = sq_w_begin, .w_commit = sq_w_commit, .w_rollback = sq_w_rollback,

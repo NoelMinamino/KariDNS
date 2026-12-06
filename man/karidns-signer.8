@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-11-24" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -595,10 +595,13 @@ dbstatus\fR shows \fBwaiting for the signer: N zone(s): ...\fR; a count that
 does not go down means the signer is not working. \fBsigner\-wait no;\fR serves
 changes at once, unsigned.
 .IP \(bu 2
-\fBNot held back:\fR a zone the server does not have yet, a full comparison
-(\fBkarictl reload\fR of every zone, a replaced database file) and a refused
-zone. In those moments an unsigned change can be served; the signer catches up
-within seconds.
+\fBNot held back:\fR a zone the server does not have yet, \fBkarictl reload\fR
+of every zone (also \fB\-force\fR) and a refused zone. In those moments an
+unsigned change can be served; the signer catches up within seconds. A
+comparison of every zone that the loader makes on its own (0.7: a gap in the
+change log, a replaced database file, a source without a change log, more
+one-zone reload requests at once than it queues) holds the zones this program's
+state says still wait, and a zone written while it runs.
 .IP \(bu 2
 \fBAcross restarts\fR (0.7, a change of behaviour: before, the start of the
 server or the loader released every hold): the loader reads from this program's

@@ -399,6 +399,9 @@ typedef struct db_driver {
      * does not run), and its data is what was imported.  Ascending domain ids, one callback each, in a snapshot (PostgreSQL: a cursor).  NULL, or
      * DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state: nothing waits.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_UNAVAILABLE. */
     int (*signer_waiting)(db_conn_t *c, db_key_cb cb, void *ud);
+    /* 0.7 signer-wait: the database's clock in seconds since the epoch, the clock of karidns_zone_state.changed_at (PostgreSQL: now(), the start of the open transaction).  The
+     * loader reads it with the signer's state, so that a zone written after that read is told apart (karidns_dbloader.c st_pend_flush()).  Optional (NULL: every zone is such a one). */
+    int (*db_time)(db_conn_t *c, uint64_t *now_s);
 
     /* ---- 0.7 store, WP3: the paged calls (see the block above db_driver_t).  NULL = the driver has none. ---- */
     /* The number of domains, to size the index at a first fill.  view NULL: every row of `domains`.  view set: the zones the view mapping gives

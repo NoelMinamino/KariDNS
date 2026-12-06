@@ -2686,12 +2686,12 @@ static void at_scenarios(const dbdir_ops_t *ops) {
     atomic_store(&g_pp_hold, false);
     {
         uint64_t reads = 0;
-        for (int t = 0; t < 2000000 && ops->counters(8) == bg0; t++) {
+        for (int t = 0; t < 2000000 && (ops->counters(8) == bg0 || t < 1000); t++) {      /* (at least 1000 reads: none of them waits for the thread, whose put may come first) */
             CHECK(ops->counters(4) > 0);
             CHECK(ops->attach_sample((uint64_t)t * 0x9E3779B97F4A7C15ull) != NULL);
             reads++;
         }
-        CHECK(ops->counters(4) > 0 && reads > 0);
+        CHECK(ops->counters(4) > 0 && reads >= 1000);
     }
     CHECK(at_wait_prep(ops, false, 20000));
     CHECK(ops->counters(8) == bg0 + 1);                                          /* (the prepared table was put in) */
