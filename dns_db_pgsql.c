@@ -1505,25 +1505,43 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
 /* change log                                                                                                     */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* The identity of the server a kept change-log position (db_change_pos_t hw, snap, ident) was read from, read in the same statement as the snapshot
- * on every read (a pooler or a reconnect may reach another server).  A position is trusted only when this is the same, because a kept position says
- * "every row up to hw whose xid this snapshot saw committed was delivered", which holds only while xids and seq values are never given out twice:
+/* The life of the server: the cursor of the change log (an xid, the xmin of a snapshot) and a kept position (db_change_pos_t hw, snap, ident) hold only
+ * while xids and seq values are never given out twice.  A commit whose WAL is lost makes them be given out again:
  *   - crash recovery (a backend killed, restart_after_crash; also a crash of the host): a commit made with synchronous_commit = off whose WAL was not
- *     flushed is lost, and its xid and seq are given out again.  The postmaster and its start time can stay; crash recovery ends with a checkpoint
- *     (the end-of-recovery checkpoint), so checkpoint_lsn of pg_control_checkpoint() changes before any new transaction commits;
- *   - a failover / promotion of a standby that had not received the last WAL: another server, another postmaster start time (a kept position is never
- *     taken on a standby: no snapshot is kept in recovery, see pg_changes_page);
- *   - a restore from a backup, point-in-time recovery, pg_rewind: each needs the server started again, so its start time changes (and recovery
- *     ends with a checkpoint as well);
+ *     flushed is lost.  The postmaster and its start time stay; the cumulative statistics are reset after a crash, so stats_reset of
+ *     pg_stat_bgwriter changes (and crash recovery ends with a checkpoint);
+ *   - a failover / promotion of a standby that had not received the last WAL: another server, another postmaster start time (nothing is kept on a
+ *     standby: no snapshot in recovery, see pg_changes_page);
+ *   - a restore from a backup, point-in-time recovery, pg_rewind: each needs the server started again, so its start time changes;
  *   - a restart: the start time.
- * Any regular checkpoint changes checkpoint_lsn too: one full read per checkpoint interval, the price of the rule.  The system identifier is added when
- * the role may call pg_control_system().  When the role may not call pg_control_checkpoint() (it is not executable by every role on every version), the
- * identity is NULL and no position is kept at all: every read lists every row from its cursor, as before F-50.  Not the timeline: it is not yet raised
- * right after a fast promotion. */
+ * SERVER_EPOCH_SQL is that life: the system identifier (when the role may call pg_control_system()), the start time and stats_reset of pg_stat_bgwriter,
+ * every one readable by any role.  When it changes, a cursor taken before is not trusted: the new transaction may have the xid of a lost one, below the
+ * cursor, and the gap check sees nothing.  The loader keeps it with the cursor (server_epoch(): part of the identity of the database in the store
+ * protocol, and vstate_t.pepoch with `store none`) and makes a full pass; the signer makes its catch-up scan.  So one full pass follows every restart,
+ * crash recovery or failover of the server (and a pg_stat_reset_shared('bgwriter') by an operator).  Not the timeline: it is not raised right after a
+ * fast promotion.
+ * SERVER_IDENT_SQL, the identity a kept position is tied to, is the epoch and the last checkpoint (checkpoint_lsn of pg_control_checkpoint(); every
+ * checkpoint changes it: one full read per checkpoint interval), as an md5.  It is read in the statement of the snapshot on every read (a pooler or a
+ * reconnect may reach another server).  When the role may not call pg_control_checkpoint() it is NULL and no position is kept: every read lists
+ * every row from its cursor, as before F-50. */
+#define SERVER_EPOCH_SQL \
+    "((CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END) " \
+    "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), ''))"
 #define SERVER_IDENT_SQL \
     "CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN " \
-    "(CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END) " \
-    "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint()) END"
+    "md5(" SERVER_EPOCH_SQL " || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint())) END"
+
+/* the life of the server (SERVER_EPOCH_SQL), as 16 hex digits of its md5; the loader keeps it with its cursor (dns_db_driver.h server_epoch) */
+static int pg_server_epoch(db_conn_t *c, char *out, size_t n) {
+    if (n < 17) return -1;
+    out[0] = '\0';
+    PGresult *r = NULL;
+    int ret = exec_rows(c, "SELECT left(md5(" SERVER_EPOCH_SQL "), 16)", 0, NULL, &r, "server epoch");
+    if (ret != 0) return ret;
+    snprintf(out, n, "%s", PQgetisnull(r, 0, 0) ? "" : PQgetvalue(r, 0, 0));
+    PQclear(r);
+    return 0;
+}
 
 /* copies an identity cell (NULL, or too long to keep: "", which keeps nothing) */
 static void ident_cell(PGresult *r, int row, int col, char *out, size_t n) {
@@ -2921,7 +2939,7 @@ const db_driver_t db_driver_postgresql = {
     .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
     .signer_state_in = pg_signer_state_in,
     .signer_zones = pg_signer_zones,
-    .count_domains = pg_count_domains, .manifest_page = pg_manifest_page, .current_cursor = pg_current_cursor, .changes_page = pg_changes_page,      /* 0.7 store, WP3 */
+    .count_domains = pg_count_domains, .manifest_page = pg_manifest_page, .current_cursor = pg_current_cursor, .changes_page = pg_changes_page, .server_epoch = pg_server_epoch,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = pg_open_write, .w_begin = pg_w_begin, .w_commit = pg_w_commit, .w_rollback = pg_w_rollback,
     .w_create_zone = pg_w_create_zone, .w_delete_records = pg_w_delete_records, .w_insert_record = pg_w_insert_record,

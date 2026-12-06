@@ -4508,15 +4508,17 @@ static void test_store_loader(void) {
     uint8_t id1[KDB_IDENT_MAX], id2[KDB_IDENT_MAX];
     uint8_t l1 = 0, l2 = 0;
     db_source_t pg = { "postgresql", NULL, "/ci", "myschema", 0 };
-    st_ident(&pg, id1, &l1);
-    CHECK(l1 == strlen("postgresql:myschema") && memcmp(id1, "postgresql:myschema", l1) == 0);
+    st_ident(&pg, "0123456789abcdef", id1, &l1);
+    CHECK(l1 == strlen("postgresql:myschema:0123456789abcdef") && memcmp(id1, "postgresql:myschema:0123456789abcdef", l1) == 0);
+    st_ident(&pg, "fedcba9876543210", id2, &l2);                   /* (another life of the server: another identity, a pass; review of #424) */
+    CHECK(!st_ident_eq(id1, l1, id2, l2));
     db_source_t pg2 = { "postgresql", NULL, "/ci", NULL, 0 };
-    st_ident(&pg2, id2, &l2);
-    CHECK(l2 == strlen("postgresql:") && !st_ident_eq(id1, l1, id2, l2));
+    st_ident(&pg2, NULL, id2, &l2);
+    CHECK(l2 == strlen("postgresql::") && !st_ident_eq(id1, l1, id2, l2));
     db_source_t gone = { "sqlite3", "/nonexistent/x.db", NULL, NULL, 0 };
-    st_ident(&gone, id2, &l2);
+    st_ident(&gone, NULL, id2, &l2);
     CHECK(l2 == 0 && st_ident_eq(id2, l2, id2, 0) && !st_ident_eq(id1, l1, id2, l2));
-    st_ident(&src, id1, &l1);
+    st_ident(&src, "", id1, &l1);
     CHECK(l1 > 8 && memcmp(id1, "sqlite3:", 8) == 0 && st_ident_eq(id1, l1, id1, l1));
     {
         db_manifest_row_t r;

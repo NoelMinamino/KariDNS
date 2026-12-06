@@ -3048,7 +3048,7 @@ static void test_paged(void) {
             CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d4, &more, &gap) == 0 && cpg_find(&d4, 700) >= 0 && cpg_find(&d4, 702) < 0 && cpg_find(&d4, 706) < 0);
             cpg_free(&d4);
             /* a position kept from another server (a restart, a failover that lost a WAL tail and reuses xids and seq values) is dropped: every row again */
-            CHECK_MSG(strchr(pos.ident, ':') != NULL, "the position names its server (%s)", pos.ident);
+            CHECK_MSG(strlen(pos.ident) == 32, "the position names its server (an md5: %s)", pos.ident);
             /* (from the cursor of the first drain: the same server skips what it delivered, another one reads it all again) */
             db_change_pos_t same = pos, other = pos;
             same.cursor = other.cursor = start;
@@ -3266,6 +3266,8 @@ static int test_crash(const char *file) {
     CHECK_MSG(pos.hw > 0 && pos.ident[0] != '\0', "a position is kept before the crash (hw %llu, ident '%s')", (unsigned long long)pos.hw, pos.ident);
     char before[DB_CHANGE_IDENT_MAX];
     snprintf(before, sizeof(before), "%s", pos.ident);
+    char ep0[24] = "", ep1[24] = "";
+    CHECK(D->server_epoch && D->server_epoch(c, ep0, sizeof(ep0)) == 0 && ep0[0] != 0);
     CHECK(kill(victim, SIGKILL) == 0);                             /* crash restart: every backend ends, the postmaster stays */
     PQfinish(t1);
     PQfinish(t2);
@@ -3289,6 +3291,8 @@ static int test_crash(const char *file) {
         CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d3, &more, &gap) == 0);
         CHECK_MSG(cpg_find(&d3, 300) >= 0, "the commit after the crash is listed (%zu entries; identity before '%s', now '%s')", d3.n, before, pos.ident);
         CHECK(strcmp(before, pos.ident) != 0);
+        CHECK(D->server_epoch(c, ep1, sizeof(ep1)) == 0);
+        CHECK_MSG(strcmp(ep0, ep1) != 0, "the life of the server changed with the crash restart (%s, %s): a cursor taken before is not followed", ep0, ep1);
         D->close(c);
     }
     PQfinish(t3);

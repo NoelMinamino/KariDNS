@@ -480,6 +480,11 @@ typedef struct db_driver {
      * committed after that snapshot is read again by the next drain (duplicates, never losses).  SQLite3: one writer, seq order is commit order.
      * DB_ERR_NEED_SCHEMA3 without karidns_changes.  Needs check_schema() first.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_NEED_SCHEMA3. */
     int (*changes_page)(db_conn_t *c, db_change_pos_t *pos, unsigned limit, db_change_entry_cb cb, void *ud, bool *more, bool *gap);
+    /* The life of the server (review of #424): a short text that changes when the server may have given out again the xids and seq values of lost
+     * commits (a restart, crash recovery, a failover; dns_db_pgsql.c SERVER_EPOCH_SQL).  A cursor taken under another one is not trusted: the caller
+     * makes a full pass (the store protocol: it is part of the identity of the database; `store none`: vstate_t.pepoch).  out: at least 17 bytes.
+     * NULL (SQLite3: one writer, nothing is lost that was read). */
+    int (*server_epoch)(db_conn_t *c, char *out, size_t n);
 
     /* ----------------------------------------------------------------------------------------------------------------------------
      * 0.6.0 ZoneImporter (M2): write access.  The loader never uses any of this: its connections come from open(), which is read only

@@ -84,15 +84,15 @@ NLIST=$(pq "SELECT count(*) FROM domains WHERE type IN ('NATIVE','MASTER','SLAVE
 echo "== first fill: a pass over every zone"
 run first -- sleep:500
 [ $RC -eq 0 ] && pass "the harness ran to the end (every message went through the Backend's state machine)" || { fail "the harness failed (status $RC)"; head -20 "$T/o/first.out" "$T/o/first.err"; }
-has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=postgresql:public flags=0$"
-has "the pass ends complete, every entry counted, the ids ascending (ok=1), the PRODUCER zone not offered" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=postgresql:public ok=1$"
+has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=postgresql:public:[0-9a-f]{16} flags=0$"
+has "the pass ends complete, every entry counted, the ids ascending (ok=1), the PRODUCER zone not offered" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=postgresql:public:[0-9a-f]{16} ok=1$"
 is "every offered zone is in the log once" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/o/first.log" | sort -n | uniq | wc -l | tr -d ' ')" "$NLIST"
 is "... and no zone twice" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/o/first.log" | sort -n | uniq -d | wc -l | tr -d ' ')" 0
 has "a zone has its state row (stamped)" first.log '^M 0 3 z3\.test\. 0 1 '
 has "the SLAVE zone is a secondary" first.log '^M 0 301 slave\.test\. 1 '
 hasnt "the PRODUCER zone is not offered" first.log 'producer'
 grep '^STATE ' "$T/o/first.out" > "$T/st1"
-has "the cursor the Backend keeps" first.out '^STATE view=0 cursor=[0-9]+ valid=1 ident=postgresql:public$'
+has "the cursor the Backend keeps" first.out '^STATE view=0 cursor=[0-9]+ valid=1 ident=postgresql:public:[0-9a-f]{16}$'
 
 echo "== a restart with the cursor"
 run restart --cursor=state:"$T/st1" -- sleep:500
@@ -124,7 +124,8 @@ grep '^STATE ' "$T/o/chg.out" > "$T/st2"
 is "the cursor moved" "$([ "$(sed -n 's/.* cursor=\([0-9]*\) .*/\1/p' "$T/st2" | head -1)" -gt "$(sed -n 's/.* cursor=\([0-9]*\) .*/\1/p' "$T/st1" | head -1)" ] && echo yes || echo no)" yes
 
 echo "== a cursor above the server's, another database: a pass again"
-run above --cursor=0:99999999999:postgresql:public -- sleep:500
+IDENT1=$(sed -n 's/.* ident=\([^ ]*\).*/\1/p' "$T/st1" | head -1)      # (the identity of this database and server: only the cursor is wrong)
+run above --cursor=0:99999999999:$IDENT1 -- sleep:500
 has "a cursor above the xmin of the server is a gap: a pass" above.out '^MB view=0 '
 run ident --cursor=0:1:postgresql:other -- sleep:500
 has "another database identity makes a pass" ident.out '^MB view=0 '
@@ -264,9 +265,10 @@ else
     if [ -z "$CRPORT" ]; then
         echo "  [SKIP] the private cluster did not start: $(tail -2 "$T/cr.err" "$CR/server.log" 2>/dev/null | tr '\n' ' ' | head -c 200)"
     else
-        CRC="host=$CR port=$CRPORT dbname=postgres"
+        CRU=$(as_pg id -un)                                         # (the initdb user: PGUSER in the environment must not decide)
+        CRC="host=$CR port=$CRPORT user=$CRU dbname=postgres"
         as_pg psql -X -q "$CRC" -c "CREATE DATABASE k" > /dev/null
-        CRC="host=$CR port=$CRPORT dbname=k"
+        CRC="host=$CR port=$CRPORT user=$CRU dbname=k"
         as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -f tests/db/pdns_schema.pgsql.sql > /dev/null 2>&1
         as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -f db/karidns_ext.pgsql.sql > /dev/null 2>&1
         as_pg psql -X -q -v ON_ERROR_STOP=1 "$CRC" -c "INSERT INTO domains (id, name, type) VALUES (100, 'a.test', 'NATIVE'), (200, 'b.test', 'NATIVE'), (300, 'c.test', 'NATIVE');
@@ -275,6 +277,39 @@ else
         as_pg env KARIDNS_TEST_PG_CRASH="$T/cic" "$TDP" > "$T/o/tcr.out" 2>&1
         has "test_db_pgsql on a crash restart: the commit after it is listed, the identity of the server changed" tcr.out '^[0-9]+ checks, 0 failed$'
         grep -E "FAIL" "$T/o/tcr.out" | head -5 | sed 's/^/         /'
+        # The loader across a crash restart without any open transaction (review of #424): X commits with synchronous_commit = off, a drain delivers it and
+        # the cursor moves past its xid; the crash loses X, and the next commit takes its xid, below the cursor, where no gap check sees it.  The life of the
+        # server (server_epoch()) is part of the identity the cursor belongs to: the next load is a pass.  Then the same after a restart of the server.
+        crq() { as_pg psql -X -q -At -v ON_ERROR_STOP=1 "$CRC" -c "$1"; }
+        crash_now() {   # kill -9 the backend of an idle session: every backend ends, the postmaster stays and recovers
+            ( as_pg psql -X -q "$CRC" -c "SELECT pg_sleep(60)" > /dev/null 2>&1 ) &
+            _bg=$!; _p=""; _n=0
+            while [ -z "$_p" ] && [ $_n -lt 50 ]; do sleep 0.1; _p=$(crq "SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)'"); _n=$((_n + 1)); done
+            [ -n "$_p" ] && as_pg kill -9 "$_p"
+            wait $_bg
+            _n=0; until crq "SELECT 1" > /dev/null 2>&1 || [ $_n -ge 100 ]; do sleep 0.2; _n=$((_n + 1)); done
+        }
+        SRC0=$SRC; SRC="$T/cic|public"
+        run cr0 -- sleep:500
+        grep '^STATE ' "$T/o/cr0.out" > "$T/crst0"
+        SEQN=$(crq "SELECT pg_get_serial_sequence('karidns_changes', 'seq')")
+        n=0; while [ "$(crq "SELECT log_cnt FROM $SEQN")" != 0 ] && [ $n -lt 100 ]; do crq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = 100" > /dev/null; n=$((n + 1)); done
+        crq "SELECT pg_switch_wal()" > /dev/null; crq "CHECKPOINT" > /dev/null
+        crq "SET synchronous_commit = off; UPDATE records SET ttl = 555 WHERE domain_id = 200" > /dev/null
+        run cr1 --cursor=state:"$T/crst0" -- sleep:500
+        grep '^STATE ' "$T/o/cr1.out" > "$T/crst1"
+        has "a drain delivers X (synchronous_commit = off) and the cursor moves past it" cr1.log '^C 0 up 200 b\.test\. '
+        crash_now
+        is "X was lost in the crash" "$(crq "SELECT count(*) FROM records WHERE ttl = 555")" 0
+        crq "UPDATE records SET ttl = 999 WHERE domain_id = 300" > /dev/null
+        run cr2 --cursor=state:"$T/crst1" -- sleep:500
+        has "after the crash the cursor is not followed: a pass (the life of the server changed)" cr2.out '^MB view=0 '
+        has "...which lists c.test, whose commit took the xid of the lost one" cr2.log '^M 0 300 c\.test\. '
+        grep '^STATE ' "$T/o/cr2.out" > "$T/crst2"
+        as_pg pg_ctl -D "$CR" -m fast -w restart -o "-p $CRPORT" -l "$CR/server.log" > /dev/null 2>&1
+        run cr3 --cursor=state:"$T/crst2" -- sleep:500
+        has "after a restart of the server: a pass" cr3.out '^MB view=0 '
+        SRC=$SRC0
         cr_stop
     fi
 fi

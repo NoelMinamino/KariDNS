@@ -262,7 +262,7 @@ const cq = (c) => c.log.filter(([t]) => /pg_snapshot_xip/.test(t)).at(-1)[1];
 
 // a fake karidns_changes that applies the visibility rules: rows of transactions in `open` are not seen, the snapshot is xmin:xmax:xip
 function snapLog() {
-  const s = { log: [], open: new Set(), next: 600, queries: 0, served: 0, ident: 'S:1:0/1' };
+  const s = { log: [], open: new Set(), next: 600, queries: 0, served: 0, ident: 'S:1:0/1', epoch: 'E1' };
   s.xmin = () => String(s.open.size ? Math.min(...[...s.open].map(Number)) : s.next);
   s.snap = () => `${s.xmin()}:${s.next}:${[...s.open].sort().join(',')}`;
   const seenBy = (snap, xid) => {
@@ -277,8 +277,8 @@ function snapLog() {
     const w = s.log.filter((r) => !s.open.has(r.xid) && BigInt(r.xid) >= BigInt(p[0]) && r.seq > Number(p[1])
       && (!ok || r.seq > Number(p[3]) || (p[4] !== null && !seenBy(p[4], r.xid)))).slice(0, p[2]);
     s.served += w.length;
-    const xmin = s.xmin(), snap = s.snap(), ident = s.ident;
-    return { rows: w.length ? w.map((r) => ({ xmin, snap, ident, ok, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, snap, ident, ok, seq: null, domainId: null, xid: null }] };
+    const xmin = s.xmin(), snap = s.snap(), ident = s.ident, epoch = s.epoch;
+    return { rows: w.length ? w.map((r) => ({ xmin, snap, ident, epoch, ok, seq: String(r.seq), domainId: r.d, xid: r.xid })) : [{ xmin, snap, ident, epoch, ok, seq: null, domainId: null, xid: null }] };
   };
   return s;
 }
@@ -349,6 +349,19 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   FakeClient.script = s.script;
   await db.changesSince('604');
   assert.deepEqual(cq(main).slice(3), ['0', null, null]);
+  // another life of the server (crash recovery, a restart, a failover: the epoch changed): the xids of lost commits may be given out again below the
+  // cursor, where no gap check sees them; the look is a gap (the daemon makes its catch-up scan) and the cursor becomes this server's, even when lower
+  r = await db.changesSince('604');
+  assert.equal(r.gap, false, 'the same life: no gap');
+  s.epoch = 'E2';
+  r = await db.changesSince('604');
+  assert.deepEqual([r.gap, r.cursor], [true, '604'], 'a new life with the xmin at the cursor: a gap all the same');
+  s.epoch = 'E3';
+  s.next = 590;
+  r = await db.changesSince('604');
+  assert.deepEqual([r.gap, r.cursor], [true, '590'], 'a new life whose xmin is below the cursor: the cursor goes down to it');
+  r = await db.changesSince(r.cursor);
+  assert.equal(r.gap, false, '...and the next look goes on from there');
 });
 
 test('waiting for a change: a notification wakes it, so does the timeout, close releases every waiter', async () => {

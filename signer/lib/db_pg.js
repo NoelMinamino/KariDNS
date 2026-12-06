@@ -14,9 +14,13 @@ const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || 
 // The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
 // identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
 // call pg_control_checkpoint(): then no position is kept.
+// SERVER_EPOCH, the life of the server (system identifier, start time, stats_reset of pg_stat_bgwriter, which crash recovery resets): when it changed since
+// the cursor was taken, the xids of lost commits may have been given out again below the cursor, so the look reports a gap and the daemon makes its
+// catch-up scan (dns_db_pgsql.c SERVER_EPOCH_SQL explains).
+const SERVER_EPOCH = `left(md5((CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END)
+  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '')), 16)`;
 const SERVER_IDENT = `CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN
-  (CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END)
-  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint()) END`;
+  md5(${SERVER_EPOCH} || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint())) END`;
 
 export class PgDb {
   // Client: pg's Client class; conn: its options; schema: undefined or a checked schema name
@@ -31,6 +35,7 @@ export class PgDb {
     this.waiters = new Set();
     this.seen = new Map();              // seq -> xid of the log rows already handed out whose transaction may still be in the cursor window
     this.page = null;                   // a drain of the change log in pages: { seq: the last seq handed out, settle: the xmin of its first page, hw, snap, snapNext }
+    this.epoch = null;                  // the life of the server the cursor was taken under (changesStart, changesSince)
     this.done = null;                   // what the drains before handed out: { cursor they ended at, hw: the highest seq, snap: the first snapshot of the last } (F-50)
     this.changesPage = CHANGES_PAGE;    // (the tests make it small)
   }
@@ -223,7 +228,8 @@ export class PgDb {
   // The cursor is the xmin of a snapshot, not a seq (dns_db_pgsql.c explains: seq is drawn when a statement ends, a row is visible when its transaction
   // commits).  Every transaction below the xmin has finished and its rows are visible, so they are final.
   async changesStart() {
-    const r = await this.query('SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS x');
+    const r = await this.query(`SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS x, ${SERVER_EPOCH} AS epoch`);
+    this.epoch = r.rows[0].epoch ?? null;                  // the life of the server the cursor is taken under
     return r.rows[0].x;
   }
 
@@ -247,12 +253,12 @@ export class PgDb {
     // (s: the snapshot and the identity of the server in the statement of the page; what the drain before handed out is left out only when $6, the
     // identity it was read on, is this server's: ok)
     const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin,
-          CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS snap, ${SERVER_IDENT} AS ident),
+          CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS snap, ${SERVER_IDENT} AS ident, ${SERVER_EPOCH} AS epoch),
         k AS (SELECT coalesce($6::text = s.ident, false) AS ok FROM s),
         w AS (SELECT seq, domain_id, xid FROM karidns_changes WHERE xid >= $1::xid8 AND seq > $2::bigint
           AND (NOT (SELECT ok FROM k) OR seq > $4::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($5::pg_snapshot))) OR xid >= pg_snapshot_xmax($5::pg_snapshot))
           ORDER BY seq LIMIT $3)
-      SELECT s.xmin, s.snap, s.ident, (SELECT ok FROM k) AS ok, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,
+      SELECT s.xmin, s.snap, s.ident, s.epoch, (SELECT ok FROM k) AS ok, w.seq::text AS seq, w.domain_id AS "domainId", w.xid::text AS xid FROM s LEFT JOIN w ON true ORDER BY w.seq`,
     [cursor, after, this.changesPage, st.hw, st.snap, st.ident]);
     const xmin = r.rows[0].xmin;
     const ok = r.rows[0].ok === true;
@@ -276,7 +282,12 @@ export class PgDb {
       rows.push({ domainId: row.domainId, seq: Number(row.seq), xid: row.xid });
     }
     let gap = false;
-    if (first && BigInt(cursor) > 0n) {
+    const epoch = r.rows[0].epoch ?? null;
+    const newLife = first ? this.epoch != null && epoch !== this.epoch : st.newLife === true;   // another life of the server (restart, crash recovery, failover): the catch-up scan
+    st.newLife = newLife;
+    if (newLife && first) gap = true;
+    if (first) this.epoch = epoch;
+    if (!gap && first && BigInt(cursor) > 0n) {
       if (BigInt(cursor) > BigInt(xmin)) gap = true;
       else {
         const g = await this.query('SELECT (SELECT min(seq) FROM karidns_changes)::text AS mn, EXISTS (SELECT 1 FROM karidns_changes WHERE xid < $1::xid8) AS below', [cursor]);
@@ -290,7 +301,7 @@ export class PgDb {
       return { rows, cursor, gap, more };
     }
     this.page = null;
-    const next = BigInt(settle) > BigInt(cursor) ? settle : cursor;
+    const next = newLife || BigInt(settle) > BigInt(cursor) ? settle : cursor;      // (a new life: the cursor of this server, which may be lower)
     const lim = BigInt(next);
     for (const [seq, xid] of this.seen) if (BigInt(xid) < lim) this.seen.delete(seq);
     // what the drains so far handed out: every row up to the highest seq read whose transaction this drain's first snapshot saw committed (a row up to the
