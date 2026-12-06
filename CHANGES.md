@@ -359,7 +359,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A change committed around a signature of karidns-signer is no longer taken for signed** (#TBD, DNSSEC safety): the signer's catch-up scan and the loader's signer-wait
+- **A change committed around a signature of karidns-signer is no longer taken for signed** (#420, DNSSEC safety): the signer's catch-up scan and the loader's signer-wait
   (at a start, in a pass, and for the zones a drain reads) decided "changed since the signature" by time, `changed_at` after `signed_at`. PostgreSQL stamps `changed_at`
   with the writer's `now()`, the start of its transaction, so a writer that began before a signature and committed after it with the SOA serial unchanged looked older
   than the signature; on both databases so did a change written between the commit of the signature and the time the signer recorded. A signer that did not see such a

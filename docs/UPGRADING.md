@@ -197,7 +197,7 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
   - SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql` and `db/karidns_auth.sqlite3.sql` (the
     auth file gets the table `preferences` and its audit triggers).
-- **`karidns_signer_state.signed_generation`** (a DNSSEC safety fix, #TBD): the signer records the zone generation its
+- **`karidns_signer_state.signed_generation`** (a DNSSEC safety fix, #420): the signer records the zone generation its
   signature left, and a zone counts as changed since its signature (the signer's catch-up scan; the loader's
   `signer-wait` after a restart) when its generation is another, or when its state row has none. 0.6 compared times, which missed a writer whose
   transaction began before a signature and committed after it with the SOA serial unchanged: a signer that did not see
