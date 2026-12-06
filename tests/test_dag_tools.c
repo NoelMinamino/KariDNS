@@ -1001,6 +1001,49 @@ static uint32_t drf_diff(const uint8_t *r1, size_t l1, const uint8_t *r2, size_t
     return d.diff_flags;
 }
 
+/* external audit 2026-12 (F-14): an NS target of 255 characters or more in the authority section (four labels of 63 octets) was copied for the
+ * glue check with strncpy(..., 255) and no NUL, and the strcmp() after it read the stack bytes behind the copy.  Only MemorySanitizer or valgrind
+ * sees that (the build with -fsanitize=memory reports it before the fix); this keeps the path run, on a stack that holds 'A'. */
+static __attribute__((noinline)) void drf_poison_stack(void) {
+    volatile char junk[16384];
+    for (size_t i = 0; i < sizeof(junk); i++) junk[i] = 'A';
+}
+
+static void test_dag_replay_long_ns_target(void) {
+    printf("[TEST] DAG Tools: diff_dns_responses with an NS target of 255+ characters...\n");
+    uint8_t r1[1024], r2[1024];
+    uint8_t target[260];
+    size_t tl = 0;
+    for (int i = 0; i < 4; i++) {
+        target[tl++] = 63;
+        memset(target + tl, 'a', 63);
+        tl += 63;
+    }
+    target[tl++] = 0;                                        /* 257 octets: over the 255 of a name, and the dump of it is 256 characters */
+    uint8_t *rs[2] = { r1, r2 };
+    size_t ls[2];
+    for (int k = 0; k < 2; k++) {
+        uint8_t *b = rs[k];
+        memset(b, 0, 1024);
+        b[0] = 0x44; b[1] = 0x55; b[2] = 0x85; b[3] = 0x80;
+        b[5] = 1; b[9] = 1;                                  /* one question, one authority RR */
+        size_t off = 12 + write_uncompressed_name(b, 12, 1024, "dr.example.");
+        b[off++] = 0; b[off++] = 2; b[off++] = 0; b[off++] = 1;
+        off += write_uncompressed_name(b, off, 1024, "example.");
+        b[off++] = 0; b[off++] = 2; b[off++] = 0; b[off++] = 1;
+        b[off++] = 0; b[off++] = 0; b[off++] = 1; b[off++] = k ? 0x2D : 0x2C;   /* (the TTL differs: the bytes are not the same, the records are compared) */
+        b[off++] = (uint8_t)(tl >> 8); b[off++] = (uint8_t)tl;
+        memcpy(b + off, target, tl);
+        ls[k] = off + tl;
+    }
+    drf_poison_stack();
+    diff_result_t d;
+    memset(&d, 0, sizeof(d));
+    diff_dns_responses(r1, ls[0], r2, ls[1], false, &d);
+    assert(!d.match);                                        /* (the TTL) */
+    printf("  -> long NS target passed.\n");
+}
+
 static void test_dag_replay_diff_edns_and_dnssec(void) {
     printf("[TEST] DAG Tools: diff_dns_responses EDNS options and DNSSEC records...\n");
     uint8_t r1[512], r2[512];
@@ -1612,10 +1655,12 @@ static void *reset_listener_thread(void *arg) {
     return NULL;
 }
 
-static int lowest_free_fd(void) {
-    int fd = dup(0);
-    if (fd >= 0) close(fd);
-    return fd;
+/* the number of open descriptors (0..1023): a leak is a growth of it, whichever numbers the other threads of the process take or give back meanwhile */
+static int open_fd_count(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++)
+        if (fcntl(fd, F_GETFD) != -1) n++;
+    return n;
 }
 
 static void test_dag_transport_tcp_exchange_send_failure_closes_socket(void) {
@@ -1638,7 +1683,8 @@ static void test_dag_transport_tcp_exchange_send_failure_closes_socket(void) {
     memset(&qo, 0, sizeof(qo));
     static uint8_t pkt[65000];                                  /* a big message: the send is still going on when the peer resets */
     uint8_t resp[512];
-    int before = lowest_free_fd();
+    (void)do_tcp_exchange("127.0.0.1", port, &qo, pkt, sizeof(pkt), resp, sizeof(resp), 2);   /* (the first call may open what the C library keeps: names, random) */
+    int before = open_fd_count();
     for (int i = 0; i < 200; i++) {
         (void)do_tcp_exchange("127.0.0.1", port, &qo, pkt, sizeof(pkt), resp, sizeof(resp), 2);
     }
@@ -1648,8 +1694,9 @@ static void test_dag_transport_tcp_exchange_send_failure_closes_socket(void) {
     (void)connect(wk, (struct sockaddr *)&sa, sizeof(sa));
     close(wk);
     pthread_join(th, NULL);
-    int after = lowest_free_fd();
-    assert(before == after); /* a leaked socket would have taken the lowest free descriptor */
+    int after = open_fd_count();
+    if (after > before) fprintf(stderr, "open descriptors: %d before, %d after\n", before, after);
+    assert(after <= before);   /* a leaked socket is a descriptor more for each of the 200 */
     close(lfd);
     printf("  -> do_tcp_exchange send failure closes the socket passed.\n");
 }
@@ -4119,6 +4166,7 @@ int main(void) {
     test_dag_transport_helpers();
     test_dag_internal_helpers();
     test_dag_replay_diff_flags_all_bits();
+    test_dag_replay_long_ns_target();
     test_dag_replay_diff_edns_and_dnssec();
     test_dag_replay_diff_names();
     test_dnstap_other_wire_types();

@@ -591,6 +591,9 @@ raw_failed:
         uint32_t slots = dq_chan_slots(nchan);
         for (unsigned c = 0; c < nchan && okmem; c++) {
             w->chan[c].mask = slots - 1;
+            /* the looks behind a young slot (dq_chan_reap) of the channels are spread over the eighth of the timeout they are apart, not all in one pass */
+            uint64_t eighth = w->timeout_ns / 8;
+            w->chan[c].sweep_ns = dq_now_ns() - eighth + eighth / nchan * c + 1;
             if (!cfg->null_sink) {
                 w->chan[c].sent_ns = calloc(slots, sizeof(uint64_t));
                 okmem = w->chan[c].sent_ns != NULL;

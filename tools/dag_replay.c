@@ -353,6 +353,41 @@ static size_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size_t offse
     return cur;
 }
 
+/* The length of the valid UTF-8 sequence (RFC 3629: shortest form, no surrogates, nothing above U+10FFFF) at p, 0 when there is none. */
+static size_t replay_utf8_len(const unsigned char *p) {
+    if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+    if (p[0] >= 0xE0 && p[0] <= 0xEF) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+        if (p[0] == 0xE0 && p[1] < 0xA0) return 0;
+        if (p[0] == 0xED && p[1] >= 0xA0) return 0;
+        return 3;
+    }
+    if (p[0] >= 0xF0 && p[0] <= 0xF4) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
+        if (p[0] == 0xF0 && p[1] < 0x90) return 0;
+        if (p[0] == 0xF4 && p[1] >= 0x90) return 0;
+        return 4;
+    }
+    return 0;
+}
+
+/* A string for a JSON value (RFC 8259 sections 7 and 8.1): '"', '\' and the control characters escaped, a byte that is no valid UTF-8 as \u00XX.
+ * The text is the target and the capture path as the user typed them. */
+static void replay_json_str(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '"' || *p == '\\') printf("\\%c", *p);
+        else if (*p < 0x20 || *p == 0x7f) printf("\\u%04x", *p);
+        else if (*p >= 0x80) {
+            size_t n = replay_utf8_len(p);   /* a byte that is no part of valid UTF-8 would make the document invalid (RFC 8259 section 8.1) */
+            if (n == 0) printf("\\u%04x", *p);
+            else { fwrite(p, 1, n, stdout); p += n - 1; }
+        }
+        else putchar(*p);
+    }
+    putchar('"');
+}
+
 static int compare_replay_rr(const void *p1, const void *p2) {
     const replay_rr_t *r1 = (const replay_rr_t *)p1;
     const replay_rr_t *r2 = (const replay_rr_t *)p2;
@@ -540,7 +575,7 @@ void diff_dns_responses(const uint8_t *resp1, size_t len1, const uint8_t *resp2,
     size_t ns_target_count = 0;
     for (size_t i = 0; i < num_auth1 && ns_target_count < 32; i++) {
         if (sc->auth1[i].type == 2 /* NS */) {
-            strncpy(ns_targets[ns_target_count++], (char *)sc->auth1[i].rdata, MAX_NAME_BUF - 1);
+            snprintf(ns_targets[ns_target_count++], MAX_NAME_BUF, "%s", (char *)sc->auth1[i].rdata);   /* (strncpy leaves no NUL for a text of 255 bytes or more) */
         }
     }
     for (size_t i = 0; i < num_auth2 && ns_target_count < 32; i++) {
@@ -553,7 +588,7 @@ void diff_dns_responses(const uint8_t *resp1, size_t len1, const uint8_t *resp2,
                 }
             }
             if (!found) {
-                strncpy(ns_targets[ns_target_count++], (char *)sc->auth2[i].rdata, MAX_NAME_BUF - 1);
+                snprintf(ns_targets[ns_target_count++], MAX_NAME_BUF, "%s", (char *)sc->auth2[i].rdata);   /* (strncpy leaves no NUL for a text of 255 bytes or more) */
             }
         }
     }
@@ -2077,7 +2112,7 @@ int run_replay_mode(int argc, char **argv) {
         printf("{\n");
         printf("  \"total_queries\": %lu,\n", total_queries_count);
         printf("  \"server1\": {\n");
-        printf("    \"target\": \"%s\",\n", s1_target);
+        printf("    \"target\": "); replay_json_str(s1_target); printf(",\n");
         printf("    \"sent\": %lu,\n", (unsigned long)ws.s1_stats.queries_sent);
         printf("    \"received\": %lu,\n", (unsigned long)ws.s1_stats.responses_received);
         printf("    \"timeouts\": %lu,\n", (unsigned long)ws.s1_stats.timeouts);
@@ -2089,9 +2124,9 @@ int run_replay_mode(int argc, char **argv) {
         if (opts.has_server2 || opts.compare_recorded) {
             printf(",\n  \"%s\": {\n", s2_label_json);
             if (opts.compare_recorded) {
-                printf("    \"source\": \"%s\",\n", opts.input_path);
+                printf("    \"source\": "); replay_json_str(opts.input_path); printf(",\n");
             } else {
-                printf("    \"target\": \"%s\",\n", s2_target);
+                printf("    \"target\": "); replay_json_str(s2_target); printf(",\n");
             }
             printf("    \"sent\": %lu,\n", (unsigned long)ws.s2_stats.queries_sent);
             printf("    \"received\": %lu,\n", (unsigned long)ws.s2_stats.responses_received);

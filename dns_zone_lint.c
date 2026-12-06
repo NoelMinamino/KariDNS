@@ -382,6 +382,43 @@ static bool kc_zone_digest(const kc_canon_rr_t *rrs, size_t n, uint8_t halg, uin
     return ok;
 }
 
+/* The Scheme and Hash Algorithm of a ZONEMD (RFC 8976 section 2.2: serial 4 octets, scheme 1, hash algorithm 1, digest), whether
+ * it was written as text fields or in the RFC 3597 "\#" form (the octets are in generic_data, the text fields are only its tokens). */
+static bool zonemd_scheme_halg(const dns_record_t *zm, uint8_t *scheme, uint8_t *halg) {
+    if (zm->generic_data) {
+        if (zm->generic_len < 6) return false;
+        *scheme = zm->generic_data[4];
+        *halg = zm->generic_data[5];
+        return true;
+    }
+    return zm->rdata_count >= 4 && validate_zonemd_scheme_halg(zm, scheme, halg, false, NULL);
+}
+
+/* The serial and the digest (as hex text) of a ZONEMD.  false when the digest does not fit hexcap. */
+static bool zonemd_serial_digest(const dns_record_t *zm, uint32_t *serial, char *hex, size_t hexcap) {
+    size_t hex_len = 0;
+    hex[0] = '\0';
+    if (zm->generic_data) {
+        const uint8_t *d = zm->generic_data;
+        *serial = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+        for (size_t k = 6; k < zm->generic_len; k++) {
+            if (hex_len + 2 >= hexcap) return false;
+            snprintf(hex + hex_len, hexcap - hex_len, "%02x", d[k]);
+            hex_len += 2;
+        }
+        return true;
+    }
+    *serial = (uint32_t)strtoul(zm->rdata[0], NULL, 10);
+    for (int k = 3; k < zm->rdata_count; k++) {
+        size_t flen = strlen(zm->rdata[k]);
+        if (hex_len + flen >= hexcap) return false;
+        memcpy(hex + hex_len, zm->rdata[k], flen);
+        hex_len += flen;
+        hex[hex_len] = '\0';
+    }
+    return true;
+}
+
 /* RFC 8976 §4: apex の ZONEMD を全て検証する。対応している scheme と hash algorithm の ZONEMD は全て一致しなければ
  * エラーとする (§4 の注記は「どれか 1 つが一致すれば十分」だが、karicheck は公開する側の検査なので、受け手が
  * 扱えるどの ZONEMD も正しいことを求める)。 */
@@ -397,11 +434,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
     if (zm_count == 0) return true; // ZONEMD がなければ検証しない
 
     uint32_t soa_serial = 0;
-    if (soa && soa->is_cached) {
-        soa_serial = soa->cache.soa.serial;
-    } else if (soa && soa->rdata_count >= 3 && soa->rdata[2]) {
-        soa_serial = (uint32_t)strtoul(soa->rdata[2], NULL, 10);
-    }
+    if (soa) (void)dns_record_soa_serial(soa, &soa_serial);
 
     kc_canon_rr_t *rrs = calloc(arena->count, sizeof(*rrs));
     if (!rrs) {
@@ -416,7 +449,9 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         /* RFC 8976 §3.3.1.1: apex の ZONEMD とそれを覆う RRSIG は含めない。apex 以外の ZONEMD は普通の RR として
          * 含める (Appendix A.2 の non-apex)。ゾーン外のデータは zone_arena_drop_out_of_zone() で除いてある。 */
         if (at_apex && r->type_code == 63) continue;
-        if (at_apex && r->type_code == 46 && r->rdata_count > 0 && get_type_code(r->rdata[0]) == 63) continue;
+        if (at_apex && r->type_code == 46 &&
+            (r->generic_data ? (r->generic_len >= 2 && (((unsigned)r->generic_data[0] << 8) | r->generic_data[1]) == 63)
+                             : (r->rdata_count > 0 && get_type_code(r->rdata[0]) == 63))) continue;
         if (!kc_canonical_rr(r, &rrs[n])) {
             kc_error(t, DC_ZONE_ZONEMD_CANONICAL, "Record '%s %s' cannot be converted to canonical wire form; the ZONEMD digest of zone '%s' "
                         "is not computed\n", r->name, r->type ? r->type : "", domain);
@@ -436,10 +471,12 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         if (zm->type_code != 63 || !domain_names_match_ci(zm->name, domain)) continue;
         uint8_t scheme, halg;
         /* フィールドの不足や範囲外は check_zone() の RR ごとの検査で警告済み */
-        if (zm->rdata_count < 4 || !validate_zonemd_scheme_halg(zm, &scheme, &halg, false, NULL)) continue;
+        if (!zonemd_scheme_halg(zm, &scheme, &halg)) continue;
 
         /* RFC 8976 §4 step 5a */
-        uint32_t zm_serial = (uint32_t)strtoul(zm->rdata[0], NULL, 10);
+        uint32_t zm_serial;
+        char hex[2048];
+        bool hex_overflow = !zonemd_serial_digest(zm, &zm_serial, hex, sizeof(hex));
         if (soa && zm_serial != soa_serial) {
             kc_error(t, DC_ZONE_ZONEMD_SERIAL_MISMATCH, "ZONEMD serial %u does not match SOA serial %u in zone '%s'\n", zm_serial, soa_serial, domain);
             all_valid = false;
@@ -456,8 +493,8 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         for (size_t j = 0; j < arena->count; j++) {
             const dns_record_t *o = &arena->records[j];
             uint8_t os, oh;
-            if (j == i || o->type_code != 63 || !domain_names_match_ci(o->name, domain) || o->rdata_count < 4 ||
-                !validate_zonemd_scheme_halg(o, &os, &oh, false, NULL) || os != scheme || oh != halg) continue;
+            if (j == i || o->type_code != 63 || !domain_names_match_ci(o->name, domain) ||
+                !zonemd_scheme_halg(o, &os, &oh) || os != scheme || oh != halg) continue;
             if (j < i) dup_before = true;
             else dup_after = true;
         }
@@ -469,19 +506,6 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
             continue;
         }
         /* step 5d: ダイジェストの長さはハッシュの出力長 (SHA-384 は 48、SHA-512 は 64 オクテット) */
-        char hex[2048] = "";
-        size_t hex_len = 0;
-        bool hex_overflow = false;
-        for (int k = 3; k < zm->rdata_count; k++) {
-            size_t flen = strlen(zm->rdata[k]);
-            if (hex_len + flen >= sizeof(hex)) {
-                hex_overflow = true;
-                break;
-            }
-            memcpy(hex + hex_len, zm->rdata[k], flen);
-            hex_len += flen;
-            hex[hex_len] = '\0';
-        }
         uint8_t expected[EVP_MAX_MD_SIZE];
         size_t exp_len = hex_overflow ? (size_t)-1 : hex_decode(hex, expected, sizeof(expected));
         size_t want = halg == 1 ? 48 : 64;

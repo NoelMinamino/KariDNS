@@ -79,6 +79,25 @@ unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns) {
             break;
         }
     }
+    /* The IDs skip the busy slots (dq_chan_room), so the slot at tail can hold a query sent after the ones behind it (its old one was answered and
+     * the IDs came round to it again) while a lost query of an earlier lap sits among them: the slots are not in the order of their stamps.  The
+     * loop above stops at that young slot, so look on past it and free what is older than the timeout.  The window (tail to next) is about the
+     * queries in flight, a pass over it is cheap, but not for every loop: an eighth of the timeout apart.  tail stays: it moves on over the free
+     * slots the next time. */
+    if (ch->tail != ch->next && ch->inflight > 0 && (ch->sweep_ns == 0 || now - ch->sweep_ns >= timeout_ns / 8)) {
+        ch->sweep_ns = now;
+        uint32_t span = ch->next - ch->tail;
+        if (span > ch->mask) span = ch->mask + 1;                       /* (next may have come round to tail: the ring has mask + 1 slots) */
+        for (uint32_t k = 1; k < span; k++) {
+            uint32_t slot = (ch->tail + k) & ch->mask;
+            uint64_t st = ch->sent_ns[slot];
+            if (st != 0 && now > st && now - st > timeout_ns) {
+                ch->sent_ns[slot] = 0;
+                ch->inflight--;
+                lost++;
+            }
+        }
+    }
     return lost;
 }
 

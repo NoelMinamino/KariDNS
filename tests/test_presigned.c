@@ -878,11 +878,74 @@ static void test_presigned_rows_ents(void) {
     zrows_free(&z);
 }
 
+/* external audit 2026-12 (F-67): a '.' after a backslash is a character of its label ("a\.b" is one label), also where the rows are made presigned: the
+ * delegation and ENT walks and the NSEC ordername split on the dots that end a label only */
+static void test_presigned_rows_escaped_dot(void) {
+    printf("presigned rows: an escaped dot does not split a label\n");
+    db_record_row_t *rows = calloc(5, sizeof(*rows));
+    CHECK(rows != NULL);
+    if (!rows) return;
+    rows[0] = (db_record_row_t){ .name = "example.test", .type = "SOA", .content = "ns.example.test hm.example.test 1 2 3 4 5" };
+    rows[1] = (db_record_row_t){ .name = "example.test", .type = "NSEC", .content = "example.test SOA NSEC RRSIG" };
+    rows[2] = (db_record_row_t){ .name = "example.test", .type = "RRSIG", .content = "NSEC 13 2 300 20300101000000 20200101000000 1 example.test AAAA" };
+    rows[3] = (db_record_row_t){ .name = "a\\.b.example.test", .type = "A", .content = "192.0.2.1" };    /* one label below the apex: a.b */
+    rows[4] = (db_record_row_t){ .name = "x.c\\.d.example.test", .type = "A", .content = "192.0.2.2" };  /* the ENT is c\.d.example.test */
+    zrows_t z;
+    memset(&z, 0, sizeof(z));
+    snprintf(z.zone, sizeof(z.zone), "example.test");
+    z.rows = rows;
+    z.n = 5;
+    char err[300] = "";
+    CHECK_MSG(zrows_make_presigned(&z, err, sizeof(err)), "%s", err);
+    size_t ents = 0;
+    bool ent_ok = false;
+    const char *ord_a = NULL, *ord_x = NULL;
+    for (size_t i = 0; i < z.n; i++) {
+        if (!z.rows[i].type) {
+            ents++;
+            if (strcmp(z.rows[i].name, "c\\.d.example.test") == 0) ent_ok = true;
+        } else if (strcmp(z.rows[i].name, "a\\.b.example.test") == 0 && strcmp(z.rows[i].type, "A") == 0) {
+            ord_a = z.rows[i].ordername;
+        } else if (strcmp(z.rows[i].name, "x.c\\.d.example.test") == 0) {
+            ord_x = z.rows[i].ordername;
+        }
+    }
+    CHECK_MSG(ents == 1 && ent_ok, "%zu ENT rows (want c\\.d.example.test only; not b.example.test and d.example.test)", ents);
+    CHECK_MSG(ord_a && strcmp(ord_a, "a\\.b") == 0, "ordername of a\\.b: %s", ord_a ? ord_a : "(null)");
+    CHECK_MSG(ord_x && strcmp(ord_x, "c\\.d x") == 0, "ordername of x.c\\.d: %s", ord_x ? ord_x : "(null)");
+    zrows_free(&z);
+}
+
+/* external audit 2026-12 (F-67): the code of a LUA record is made of character-strings, and a NUL octet in one is \000 in the row, not the end of it */
+static void test_rows_lua_nul(void) {
+    printf("zone rows: a NUL octet in a LUA string is kept\n");
+    static const char text[] = "$ORIGIN example.test.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n"
+                               "x TYPE65402 \\# 6 000103610062\n";     /* LUA: type A, one string of three octets: 'a', 0, 'b' */
+    zone_arena_t za;
+    char ap[DNS_NAME_TEXT_SIZE], err[400] = "";
+    bool loaded = zrows_load_zone_text(text, sizeof(text) - 1, NULL, NULL, &za, ap, sizeof(ap), NULL, err, sizeof(err));
+    CHECK_MSG(loaded, "%s", err);
+    if (!loaded) return;
+    zrows_t z;
+    bool made = zrows_from_arena(&za, ap, &z, err, sizeof(err));
+    CHECK_MSG(made, "%s", err);
+    if (made) {
+        const char *content = NULL;
+        for (size_t i = 0; i < z.n; i++)
+            if (z.rows[i].type && strcmp(z.rows[i].type, "LUA") == 0) content = z.rows[i].content;
+        CHECK_MSG(content && strcmp(content, "A \"a\\000b\"") == 0, "LUA content: %s", content ? content : "(no LUA row)");
+        zrows_free(&z);
+    }
+    zone_arena_destroy(&za);
+}
+
 int main(void) {
     printf("=== presigned zones (dns_presigned.c) ===\n");
     test_module();
     test_root_nsec_ordername();
     test_presigned_rows_ents();
+    test_presigned_rows_escaped_dot();
+    test_rows_lua_nul();
     if (!tool("dnssec-signzone") || !tool("dnssec-keygen")) {
         printf("[SKIP] dnssec-signzone / dnssec-keygen are not installed: the rebuild tests need signed zones\n");
         printf("\n%d checks, %d failed\n", g_checks, g_failed);

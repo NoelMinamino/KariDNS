@@ -524,9 +524,9 @@ int zrows_blob_lead(uint16_t type) {
     }
 }
 
-static void ds_add_quoted(dstr_t *d, const char *s) {
+static void ds_add_quoted_n(dstr_t *d, const char *s, size_t n) {
     ds_adds(d, "\"");
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    for (const unsigned char *p = (const unsigned char *)s; n > 0; p++, n--) {
         if (*p == '"' || *p == '\\') {
             char b[3] = { '\\', (char)*p, 0 };
             ds_adds(d, b);
@@ -540,6 +540,10 @@ static void ds_add_quoted(dstr_t *d, const char *s) {
         }
     }
     ds_adds(d, "\"");
+}
+
+static void ds_add_quoted(dstr_t *d, const char *s) {
+    ds_add_quoted_n(d, s, strlen(s));
 }
 
 /* content (and prio) of a record in PowerDNS form.  false: not representable (message in err) */
@@ -568,11 +572,8 @@ static bool record_content(const dns_record_t *r, dstr_t *out, long *prio, char 
                 snprintf(err, errlen, "LUA RDATA runs past its end");
                 return false;
             }
-            char tmp[256];
-            memcpy(tmp, r->generic_data + p, l);
-            tmp[l] = '\0';
             ds_adds(out, " ");
-            ds_add_quoted(out, tmp);
+            ds_add_quoted_n(out, (const char *)r->generic_data + p, l);   /* (a string with a NUL octet: \000, not cut at it) */
             p += l;
         }
         return true;
@@ -824,10 +825,17 @@ static bool zrows_set_build(const zrows_t *o, const char *type, zrows_set_t *s) 
     return true;
 }
 
+/* The first '.' of name at or after `from` that ends a label: one after a backslash ("a\.b") is a character of the label (RFC 1035 section 5.1) */
+static const char *zrows_next_dot(const char *name, const char *from) {
+    for (const char *p = from; *p; p++)
+        if (*p == '.' && !dns_char_is_escaped(name, (size_t)(p - name))) return p;
+    return NULL;
+}
+
 /* strictly below a delegation point (RFC 1034 s4.2.1) */
 static bool zrows_occluded(const zrows_t *o, const zrows_set_t *deleg, const char *name) {
     if (strcmp(name, o->zone) == 0) return false;
-    for (const char *p = strchr(name, '.'); p; p = strchr(p + 1, '.')) {
+    for (const char *p = zrows_next_dot(name, name); p; p = zrows_next_dot(name, p + 1)) {
         const char *anc = p + 1;
         if (strcmp(anc, o->zone) == 0) return false;
         if (zrows_set_has(deleg, anc)) return true;
@@ -843,7 +851,7 @@ static void zrows_nsec_ordername(const zrows_t *o, const char *name, char *out, 
     size_t end = nl - zl - 1, w = 0;
     while (end > 0 && w + 2 < cap) {
         size_t st = end;
-        while (st > 0 && name[st - 1] != '.') st--;
+        while (st > 0 && (name[st - 1] != '.' || dns_char_is_escaped(name, st - 1))) st--;
         if (w) out[w++] = ' ';
         if (w + (end - st) + 1 >= cap) break;
         memcpy(out + w, name + st, end - st);
@@ -941,7 +949,7 @@ bool zrows_make_presigned(zrows_t *o, char *err, size_t errlen) {
             strncmp(o->rows[i].content, "NSEC3 ", 6) == 0)
             continue;                                           /* a hashed owner */
         if (i > 0 && strcmp(o->rows[i - 1].name, nm) == 0) continue;   /* (the previous row's owner: done; a skipped one has none to add) */
-        for (const char *p = strchr(nm, '.'); p; p = strchr(p + 1, '.')) {
+        for (const char *p = zrows_next_dot(nm, nm); p; p = zrows_next_dot(nm, p + 1)) {
             const char *anc = p + 1;
             if (strcmp(anc, o->zone) == 0) break;
             if (zrows_set_has(&all, anc)) continue;

@@ -597,7 +597,7 @@ jobs:
             # Base llvm-cov on FreeBSD 15 aborts in "show"; the llvmNN-lite package
             # provides llvm-covNN / llvm-profdataNN, which the Makefile picks up.
             V=$(cc --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
-            sh .github/scripts/pkg-install.sh perl5 sqlite3 "llvm${V}-lite"
+            sh .github/scripts/pkg-install.sh perl5 sqlite3 "llvm${V}-lite" p5-IO-Socket-SSL
             # the suite runs the karidns-signer tests (tests/run_signer_*.sh): Node.js, BIND tools, signer/node_modules and webadmin/node_modules (run_webadmin_*.sh), or they SKIP (shown as a note in the suite output)
             # curl: tests/run_release_roundtrip_test.sh talks to the karidns-webadmin API with it
             # bind920 (named, with bind-tools and libidn2): the differential checks against BIND (tests/run_bind_differential_test.sh,

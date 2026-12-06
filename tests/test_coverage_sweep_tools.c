@@ -31,6 +31,7 @@
 #undef main
 
 int karictl_main(int argc, char **argv);
+int karictl_test_read_line_ends(void);
 
 #define N(a) (sizeof(a) / sizeof((a)[0]))
 static char g_tmp[256];
@@ -362,7 +363,10 @@ static void test_karictl(void) {
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--limit", "3", "--after", "stale", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "a.test", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "a.test", "v1", "-f", "json", NULL);
-    const char *bad_stats[][4] = { { "-f", "xml", NULL, NULL }, { "--limit", "0", NULL, NULL }, { "--limit", "x", NULL, NULL }, { "--limit", "-3", NULL, NULL },
+    /* external audit 2026-12: F-29 a line the server cut ends with a NUL; F-30 a zone or view with a newline, a tab or a control character is refused */
+    assert(karictl_test_read_line_ends());
+    const char *bad_stats[][4] = { { "a.test\nstatus", NULL, NULL, NULL }, { "a.test", "v\tx", NULL, NULL }, { "a\001", NULL, NULL, NULL },
+                                   { "-f", "xml", NULL, NULL }, { "--limit", "0", NULL, NULL }, { "--limit", "x", NULL, NULL }, { "--limit", "-3", NULL, NULL },
                                    { "--zones", NULL, NULL, NULL }, { "--zones", "a b", NULL, NULL }, { "--bogus", NULL, NULL, NULL },
                                    { "a", "b", "c", NULL }, { "a.test", "--zones", "x", NULL }, { "--after-view", "v", NULL, NULL }, { "--after", "", NULL, NULL } };
     for (size_t bi = 0; bi < N(bad_stats); bi++)

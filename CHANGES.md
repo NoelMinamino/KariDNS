@@ -534,6 +534,21 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     whole burst look taken after its first reply: the worker read on while ~930 of 1000 replies waited and answered late (flake 124 of
     run_reply_admission_test.sh: 10-1409 late answers in 3 of 10 runs). Replies the router's number says still wait now count as waiting, and the
     depth rule applies at any age (it was judged only from 20 ms on, which a 10 ms tick kept a waiting burst below): 0 late in 10 of 10 runs.
+  - (#418) Until the worker had measured the rate at which its router takes the queue, the depth rule judged nothing, and only the age of the oldest
+    reply held. On a host short of CPU the worker's checks came about 11 ms apart, so the rate was never measured (a measurement needs checks at
+    most 10 ms apart for 50 ms), and a worker read up to ~1900 replies into its queue before the oldest was 200 ms old: they were answered after
+    1 s (flake 128 of run_reply_admission_test.sh: part B failed in 11 of 20 runs on a starved test VM). While no rate is known and replies
+    wait, the router is now taken to take 500 a second, so at most 100 replies (200 ms of it) are admitted before the first measurement: 0 of
+    20 failed. The rate is now also measured when the worker runs only in short slots (its CPU starved): a window goes on across a gap
+    while a reply sent before it still waits (the queue never emptied), the busy parts of windows cut short add up to a sample, ending at
+    the router's own time of its last number (the router stores it with the number), and such samples are never below the start rate.
+    On bare metal under starvation: the late answers went from ~7100 per run to 0 with the router and the worker starved (2.8 k in time,
+    against 2.6 k with the start rate alone and 3.5-3.9 k + 7.1 k late before), and with only the worker starved 8.8-9.1 k in time
+    (5.8 k with the start rate alone; 16.1 k before, with 0-1 k late). No change at normal load.
+  - (#418) Two ways a worker's admission could close for good: a reply tail the worker -> router queue refused for its own reason (EMSGSIZE, with
+    `net.local.dgram.maxdgram` lowered below a reply) kept its frame numbers, and a burst that ended on frame number 0 at the 24-bit wrap was
+    never handed back (the router skips 0); either left a depth of 1, the admission closed after 200 ms, and a closed worker sends nothing that
+    could open it again. A failed tail now gives its numbers back and no frame is numbered 0 (review core#2, external audit F-54).
   - **A parked query for a database zone is answered within 800 ms of its park or not at all** (any load phase: answer within 1 s or stay silent).
     `park-timeout` defaults to 800 (was 1500) and a larger value acts as 800 for the query (the database read it asked for may still wait up to
     `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not
@@ -762,6 +777,21 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **dag**: `+idnin` follows dig 9.20 (#197, #200).
 - **karidns-zone**: an import reports a record that cannot be encoded as an error instead of dropping it; RRSIG times are
   read by the parser's reader (no 31 February); `export --force` keeps the permission bits (#247).
+- **Zone parser**, external audit of 2026-12 (#415): a `\<newline>` inside the quoted right-hand side of `$GENERATE` is an error (it made more lines, records and
+  directives than the caps and `max-records` counted), and the text may make no more than twice the `max-records` of the zone and 64 Ki records while it is read (a line, `$GENERATE`, `$INCLUDE`; `too many records (limit N)`; a memory backstop: the exact limit is still checked after the records that are left out, as BIND counts); a parenthesis in a `$GENERATE` line is "unbalanced parentheses" as in BIND, and a `$$ORIGIN` owner is a name (`\$ORIGIN`), not a directive; `\#` with no length is an error (BIND refuses it; it was read as text RDATA); an error in a relative RDATA name
+  points at the name; a `(` left open by a `;` comment at the very end of the text is an error (the record was dropped and the zone was valid); an SOA in the `\#` form is read into its seven text fields (serial, timers, lint, UPDATE and transfers see the same record as for the text form), and a ZONEMD in the `\#` form is read from its octets (`karicheck zone` verified the text form only).
+- **Configuration**, external audit of 2026-12 (#415): a `key { }` or `control-channel { }` secret of white space only is an error (it decoded to a key of no octets, and
+  `karictl` and the TSIG check used it); a sample placeholder secret with white space round it is still the placeholder; the placeholder as the `tsig-key` of a zone is an
+  error like in an ACL; an `alerts { interval }` outside the range of a 32-bit number is an error without undefined behaviour.
+- **karicheck / karictl**, external audit of 2026-12 (#415): `karicheck zone` and `zones` skip a zone that has no file (forward, or a master without `file`) instead of opening
+  a file named `(null)`; `karictl stats <zone> [<view>]` refuses a name with white space or a control character (a newline made a second command) and a name too long for the
+  line, and prints no stack garbage when the server closes the connection; `karictl status` accepts the exact reply length only.
+- **dag / dnsqps**, external audit of 2026-12 (#415): `dag --replay` copies an NS target of 255 characters or more with its NUL and escapes the capture path in the JSON
+  summary (and a byte that is no UTF-8 as `\u00XX`); the CA files and client certificate of one line of a `dag -f` batch no longer carry over to the next line (a TLS context for each set of settings; a `+keepopen` connection is reused only for the same CA file, certificate, host name and kind: TCP, DoT, DoH); `dnsqps` frees a
+  lost query behind a young slot at the timeout, as it did before the IDs skipped busy slots.
+- **tinydns data / PowerDNS rows**, external audit of 2026-12 (#415): a tinydns record is never made with a NULL string when the arena is full (the parse fails); numbers
+  are read over their length; an escaped dot (`a\.b`) is no label border in the occlusion, empty-non-terminal and NSEC `ordername` code of a presigned zone, and a NUL octet in a
+  LUA string is `\000` in its row, not the end of the code.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

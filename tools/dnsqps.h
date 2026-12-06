@@ -232,6 +232,7 @@ typedef struct {
 typedef struct {
     uint64_t *sent_ns;   /* by ID; 0 = free */
     uint32_t next, tail; /* where the next ID is looked for, and the oldest slot that may still be busy (both count up, the slot is the low bits, mask) */
+    uint64_t sweep_ns;   /* reap: when the slots behind a young one at tail were last looked at for lost queries (0 = not yet) */
     uint32_t mask;       /* the slots are mask + 1, a power of two up to DQ_SLOTS: fewer with many channels: a worker's slots are 32 MiB at most up to 4096 channels, then 1024 (8 KiB) each */
     unsigned inflight;   /* the busy slots */
 } dq_chan_t;

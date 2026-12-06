@@ -1469,6 +1469,30 @@ static void test_tsig_key_blocks(void) {
     expect_reject("final ';' missing", txt);
 }
 
+/* external audit 2026-12 (F-27, F-64): a secret of white space or '=' decodes to no key at all, the sample placeholder is refused wherever a key is
+ * used (also with white space round it, and as the tsig-key of a zone), and an alerts interval outside uint32_t is an error (not a cast of it) */
+static void test_audit_gemini_config(void) {
+    printf("[TEST] audit: blank key secrets, placeholder as a zone tsig-key, alerts interval range...\n");
+    char txt[768];
+    expect_reject("key secret of blanks", "key \"k\" { algorithm hmac-sha256; secret \"   \"; };");
+    expect_reject("control-channel secret of blanks", "control-channel { secret \"   \"; };");
+    snprintf(txt, sizeof(txt), "key \"k1\" { algorithm hmac-sha256; secret \"%s\"; };"
+             "zone \"x.test\" { type slave; file \"z\"; masters { 192.0.2.1; }; tsig-key k1; };", KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+    expect_reject("sample placeholder as the tsig-key of a zone", txt);
+    snprintf(txt, sizeof(txt), "key \"k1\" { algorithm hmac-sha256; secret \"  %s \"; };"
+             "zone \"x.test\" { type slave; file \"z\"; masters { 192.0.2.1; }; tsig-key k1; };", KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+    expect_reject("sample placeholder with blanks round it as the tsig-key of a zone", txt);
+    snprintf(txt, sizeof(txt), "control-channel { secret \" %s\"; };", KARIDNS_SAMPLE_SECRET_PLACEHOLDER);
+    expect_reject("control-channel placeholder with a blank before it", txt);
+    server_config_t cfg;
+    snprintf(txt, sizeof(txt), "key \"k1\" { algorithm hmac-sha256; secret \"%s\"; };"
+             "zone \"x.test\" { type slave; file \"z\"; masters { 192.0.2.1; }; tsig-key k1; };", SECRET_OK);
+    if (parse_ok(txt, &cfg)) free_server_config_fields(&cfg);   /* (a real secret still goes) */
+    expect_reject("alerts interval below zero", "options { alerts { interval -1; }; };");
+    expect_reject("alerts interval above uint32_t", "options { alerts { interval 1e20; }; };");
+    expect_reject("alerts interval of 2^32", "options { alerts { interval 4294967296; }; };");
+}
+
 /* control-channel { allow-group }: a number, a name that exists, the unknown ones, and the capability-mode rule for a reload */
 extern _Atomic bool g_capsicum_enabled;
 static void test_control_allow_group(void) {
@@ -5626,6 +5650,7 @@ int main(void) {
     test_zone_program_and_forward();
     test_zone_rate_limit();
     test_alerts_block();
+    test_audit_gemini_config();
     test_acl_lists();
     test_tsig_key_blocks();
     test_control_channel();
