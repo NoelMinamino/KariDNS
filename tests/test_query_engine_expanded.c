@@ -11005,6 +11005,10 @@ static void test_cookie_client_msg(void) {
         m[cn + 13] = (uint8_t)(0xC0 | (mm.opt_off >> 8)); m[cn + 14] = (uint8_t)mm.opt_off;
         assert(ckc_msg_rewrite(m, k, out, sizeof(out), mine, myl, CKC_RW_KEEP, NULL) == 0);
         assert(ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL) == 0);
+        /* a pointer before the OPT RR whose label run goes on into it (octet 28, QCLASS 1, read as a 1-octet label): its name would change */
+        m[cn + 13] = 0xC0; m[cn + 14] = (uint8_t)(mm.opt_off - 1);
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), mine, myl, CKC_RW_KEEP, NULL) == 0);
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL) == 0);
         /* before the OPT RR: a pointer to the question name stays */
         m[cn + 13] = 0xC0; m[cn + 14] = 12;
         r = ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL);

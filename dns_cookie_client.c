@@ -273,6 +273,21 @@ static bool shift_name_ptr(uint8_t *p, size_t lim, size_t off, size_t opt_off, s
                 t = (size_t)nt;
             } else if (t >= opt_off) {
                 return false;
+            } else {
+                /* a target before the OPT RR stays where it is, but its labels must end before the OPT RR too: a run that goes on into
+                 * the OPT RR would read other octets once it changed (a pointer in the run ends it; the name it points to is walked where
+                 * it stands) */
+                for (size_t q = t;;) {
+                    if (q >= opt_off) return false;
+                    uint8_t ql = p[q];
+                    if ((ql & 0xC0) == 0xC0) {
+                        if (q + 2 > opt_off) return false;
+                        break;
+                    }
+                    if (ql & 0xC0) return false;
+                    if (ql == 0) break;
+                    q += 1 + (size_t)ql;
+                }
             }
             p[off] = (uint8_t)(0xC0 | (t >> 8));
             p[off + 1] = (uint8_t)t;
