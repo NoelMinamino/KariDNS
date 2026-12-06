@@ -313,7 +313,9 @@ test('state: success, failure with the backoff, due, mark due, drop', async () =
     const b = id(t.raw, 'b.test');
     await t.db.recordSuccess(a, { signedAt: 1000, serial: 7, minExpire: 5000, nextDue: 4000, durationMs: 12 });
     assert.deepEqual({ ...t.raw.prepare('SELECT * FROM karidns_signer_state WHERE domain_id = ?').get(a) },
-      { domain_id: a, signed_at: 1000, signed_serial: 7, min_expire: 5000, next_due: 4000, attempts: 0, last_error: null, last_duration_ms: 12 });
+      { domain_id: a, signed_at: 1000, signed_serial: 7, min_expire: 5000, next_due: 4000, attempts: 0, last_error: null, last_duration_ms: 12, signed_generation: null });
+    await t.db.recordSuccess(a, { signedAt: 1000, serial: 7, minExpire: 5000, nextDue: 4000, durationMs: 12, generation: 41 });      // 0.7: the generation the signature left
+    assert.equal(t.raw.prepare('SELECT signed_generation AS g FROM karidns_signer_state WHERE domain_id = ?').get(a).g, 41);
     assert.deepEqual(await t.db.dueZones(3999, 10), []);
     assert.deepEqual(await t.db.dueZones(4000, 10), [{ domainId: a, zone: 'a.test', attempts: 0 }]);
     const nd = (n) => 2000 + n * 100;
@@ -344,45 +346,108 @@ test('state: success, failure with the backoff, due, mark due, drop', async () =
   } finally { t.done(); }
 });
 
-test('catch-up: signer zones without a state row, and zones that changed after they were signed', async () => {
+test('catch-up: signer zones without a state row, and zones that changed after they were signed (the generation, 0.7)', async () => {
   const t = fresh();
   try {
     const [a, b, c] = ['a.test', 'b.test', 'c.test'].map((n) => id(t.raw, n));
+    const gen = (d) => t.raw.prepare('SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = ?), 0) AS g').get(d).g;
     const sig = (d) => t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${d}, 'X-KARIDNS-SIGNER', '1')`);
     sig(a); sig(b);
-    t.raw.exec('DELETE FROM karidns_changes');
     assert.deepEqual((await t.db.catchUp()).sort(), [a, b].sort());
-    await t.db.recordSuccess(a, { signedAt: 2000, serial: 1, minExpire: 9999, nextDue: 9999, durationMs: 1 });
-    await t.db.recordSuccess(b, { signedAt: 2000, serial: 1, minExpire: 9999, nextDue: 9999, durationMs: 1 });
+    await t.db.recordSuccess(a, { signedAt: 2000, serial: 1, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) });
+    await t.db.recordSuccess(b, { signedAt: 2000, serial: 1, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(b) });
     assert.deepEqual(await t.db.catchUp(), []);
-    t.raw.exec(`INSERT INTO karidns_changes (domain_id, changed_at) VALUES (${a}, 1999), (${b}, 2000), (${c}, 5000)`);
-    assert.deepEqual(await t.db.catchUp(), []);                    // before or at the signing time: ours; c is no signer zone
-    t.raw.exec(`INSERT INTO karidns_changes (domain_id, changed_at) VALUES (${b}, 2001)`);
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl) VALUES (${c}, 'www.c.test', 'A', '192.0.2.3', 300)`);
+    assert.deepEqual(await t.db.catchUp(), [], 'c is no signer zone');
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl) VALUES (${b}, 'www.b.test', 'A', '192.0.2.2', 300)`);
     assert.deepEqual(await t.db.catchUp(), [b]);
+    // a row signed without a generation (written before 0.7) is signed once again; a row that never signed (signed_serial NULL) is left to its next_due
+    t.raw.exec(`UPDATE karidns_signer_state SET signed_generation = NULL WHERE domain_id = ${a}`);
+    assert.deepEqual((await t.db.catchUp()).sort(), [a, b].sort());
+    await t.db.dropState(b);
+    await t.db.recordFailure(b, { error: 'x', nextDue: () => 5 });
+    assert.deepEqual(await t.db.catchUp(), [a]);
   } finally { t.done(); }
 });
 
-test('catch-up: the serial of the SOA is compared with the one the signer wrote (a change in the second of the last signature)', async () => {
+test('0.7 catch-up: changed since the signature = another generation than signed_generation (a writer that begins before the signature and writes after it)', async () => {
+  const t = fresh();
+  try {
+    const [a, b, c] = ['a.test', 'b.test', 'c.test'].map((n) => id(t.raw, n));
+    const gen = (d) => t.raw.prepare('SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = ?), 0) AS g').get(d).g;
+    for (const d of [a, b, c]) t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${d}, 'X-KARIDNS-SIGNER', '1')`);
+    for (const [d, n] of [[a, 'a.test'], [b, 'b.test'], [c, 'c.test']]) {
+      t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl) VALUES (${d}, '${n}', 'SOA', 'ns1.${n} hostmaster.${n} 7 7200 3600 1209600 300', 300)`);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    // a: signed at the generation it has, with a signed_at that the time rule takes for older than every change: not waiting
+    await t.db.recordSuccess(a, { signedAt: 0, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) });
+    // c: signed at the generation it has, signed_at as the signer writes it
+    await t.db.recordSuccess(c, { signedAt: now + 1, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(c) });
+    // b: the writer's transaction begins (no statement yet), the signature is made as karidns-zone import --signer makes it (BEGIN IMMEDIATE, the write, the generation
+    // read in the transaction, COMMIT) and recorded with signed_at = the signer's clock + 1 (daemon.js); then the writer edits the zone, the serial as it is, and commits
+    const w = new sqlite.DatabaseSync(t.file);
+    w.exec('PRAGMA busy_timeout = 5000');
+    w.exec('BEGIN');
+    t.raw.exec('BEGIN IMMEDIATE');
+    t.raw.exec(`UPDATE records SET content = 'ns1.b.test hostmaster.b.test 8 7200 3600 1209600 300' WHERE domain_id = ${b} AND type = 'SOA'`);
+    const g = gen(b);
+    t.raw.exec('COMMIT');
+    await t.db.recordSuccess(b, { signedAt: now + 1, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: g });
+    w.exec(`INSERT INTO records (domain_id, name, type, content, ttl) VALUES (${b}, 'www.b.test', 'A', '192.0.2.8', 300)`);
+    w.exec('COMMIT');
+    w.close();
+    assert.ok(gen(b) > g);
+    // the case of the defect: by the times the edit is not after the signature
+    assert.equal(t.raw.prepare(`SELECT count(*) AS n FROM karidns_changes WHERE domain_id = ${b} AND changed_at > ${now + 1}`).get().n, 0);
+    assert.deepEqual(await t.db.catchUp(), [b]);
+    // signed again at the new generation: nothing waits
+    await t.db.recordSuccess(b, { signedAt: now + 1, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(b) });
+    assert.deepEqual(await t.db.catchUp(), []);
+    // a generation that is not the zone's in either direction (a zone made again under the same id: it starts again from 1) is a change
+    await t.db.recordSuccess(a, { signedAt: 0, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) + 5 });
+    assert.deepEqual(await t.db.catchUp(), [a]);
+  } finally { t.done(); }
+});
+
+test('0.7: a database without karidns_signer_state.signed_generation: the signer refuses to start and names the file to apply', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-sq-'));
+  const file = path.join(dir, 'p.sqlite3');
+  const raw = new sqlite.DatabaseSync(file);
+  try {
+    for (const s of SCHEMA) raw.exec(fs.readFileSync(s, 'utf8'));
+    raw.exec('ALTER TABLE karidns_signer_state DROP COLUMN signed_generation');
+    const db = new SqliteDb({ file, sqlite, sleepFn: async () => {} });
+    assert.throws(() => db.open(), /karidns_signer_state has no column signed_generation, or karidns_zone_state is missing, in .*p\.sqlite3 \(a database made before 0\.7\): apply db\/karidns_ext\.sqlite3\.sql again, then db\/karidns_ext_signed_generation\.sqlite3\.sql once/);
+    // db/karidns_ext_signed_generation.sqlite3.sql gives the column (once: a second time it fails and changes nothing); then the signer starts
+    raw.exec(fs.readFileSync(new URL('../../db/karidns_ext_signed_generation.sqlite3.sql', import.meta.url), 'utf8'));
+    assert.throws(() => raw.exec(fs.readFileSync(new URL('../../db/karidns_ext_signed_generation.sqlite3.sql', import.meta.url), 'utf8')), /duplicate column name: signed_generation/);
+    const db2 = new SqliteDb({ file, sqlite, sleepFn: async () => {} });
+    db2.open();
+    db2.close();
+  } finally { raw.close(); rmDir(dir); }
+});
+
+test('catch-up: the serial of the SOA is compared with the one the signer wrote ', async () => {
   const t = fresh();
   try {
     const [a, b, c] = ['a.test', 'b.test', 'c.test'].map((n) => id(t.raw, n));
     const soa = (d, n, serial) => t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl) VALUES (${d}, '${n}', 'SOA', 'ns1.${n} hostmaster.${n} ${serial} 7200 3600 1209600 300', 300)`);
     soa(a, 'a.test', 7); soa(b, 'b.test', 7); soa(c, 'c.test', 12);
-    t.raw.exec('DELETE FROM karidns_changes');
-    for (const d of [a, b, c]) await t.db.recordSuccess(d, { signedAt: 2000, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1 });
-    assert.deepEqual(await t.db.catchUp(), [c]);                  // c.test has serial 12, the signer wrote 7; no row of the change log is after 2000
+    const gen = (d) => t.raw.prepare('SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = ?), 0) AS g').get(d).g;
+    for (const d of [a, b, c]) await t.db.recordSuccess(d, { signedAt: 2000, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(d) });
+    assert.deepEqual(await t.db.catchUp(), [c]);                  // c.test has serial 12, the signer wrote 7; the generations are the signed ones
     t.raw.exec(`UPDATE records SET content = 'ns1.a.test hostmaster.a.test 8 7200 3600 1209600 300' WHERE domain_id = ${a} AND type = 'SOA'`);
     assert.deepEqual((await t.db.catchUp()).sort(), [a, c].sort());
-    await t.db.recordSuccess(c, { signedAt: 2000, serial: 12, minExpire: 9999, nextDue: 9999, durationMs: 1 });
+    await t.db.recordSuccess(c, { signedAt: 2000, serial: 12, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(c) });
     await t.db.dropState(b);                                      // no state row, no signed_serial to compare
     t.raw.exec(`DELETE FROM domainmetadata`);
     assert.deepEqual(await t.db.catchUp(), [a]);
     await t.db.recordFailure(b, { error: 'x', nextDue: () => 5 });  // a state row with no signed_serial (never signed): not compared
     assert.deepEqual(await t.db.catchUp(), [a]);
     // 0.7 (external audit F-16): a disabled SOA row is not the zone's; a 21-digit word does not stop the scan
-    await t.db.recordSuccess(a, { signedAt: 2000, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1 });
     t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test 123456789012345678901 7200 3600 1209600 300', 300, 1)`);
-    t.raw.exec('DELETE FROM karidns_changes');                    // (the INSERT is in the change log, after the signing time)
+    await t.db.recordSuccess(a, { signedAt: 2000, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) });
     assert.deepEqual(await t.db.catchUp(), []);
   } finally { t.done(); }
 });

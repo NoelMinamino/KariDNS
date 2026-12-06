@@ -2193,6 +2193,14 @@ static int zi_apply_signer(zi_t *z, zrows_t *rows, zone_arena_t *farena, const c
         goto out;
     }
     res->has_write_id = true;
+    /* 0.7: the generation of the zone after this transaction's own writes, read in it (karidns_signer_state.signed_generation, db/karidns_ext.*.sql): the
+     * signer stores it, and the zone waits for the signer while its generation is another.  It is exact at the COMMIT: a writer that commits after the snapshot
+     * (PostgreSQL REPEATABLE READ) and bumped the zone's row before us made our bump of that row fail with a serialization failure (ZI_CHANGED), one that bumps
+     * it after us waits for our lock of the row (SQLite3: for the one writer) and grows it past this value, whenever its transaction began */
+    if (z->si.has_zone_state) {
+        if ((rc = d->w_zone_generation(c, zf.id, &res->generation_after)) != 0) ZI_SFAIL("reading the generation of the zone", rc);
+        res->has_generation = true;
+    }
     if (z->o.dry_run) {
         status = ZI_OK;
     } else {

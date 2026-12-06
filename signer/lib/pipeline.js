@@ -1,6 +1,6 @@
 // One zone (planning 3.3), and the two key requests (3.5).  signZone() never throws: every outcome is a value.
 //
-//   { status: 'signed', serial, minExpire, writeId, durationMs, request, warnings }    request: null, or { state, message } for the key request this run answers
+//   { status: 'signed', serial, minExpire, writeId, generation, durationMs, request, warnings }    request: null, or { state, message } for the key request this run answers
 //   { status: 'changed' }   karidns-zone found the zone changed since the export (exit status 3): sign again
 //   { status: 'busy' }      karidns-zone found the zone locked or the database busy (exit status 4): try again soon
 //   { status: 'locked' }    another signer instance holds the zone
@@ -344,6 +344,13 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (!sg || sg.committed !== true || !Number.isInteger(sg.serial)) throw fail('karidns-zone import --signer gave no usable result');
   const minExpire = Number.isFinite(sg.earliest_expire_epoch) ? sg.earliest_expire_epoch : null;
   const writeId = sg.write_id ?? null;
+  // 0.7: the zone generation the write left (read in its transaction); the daemon stores it as signed_generation.  Without it the state would say "waiting"
+  // for ever (the loader would hold the zone): a karidns-zone of another release, or a database without karidns_zone_state, is an error
+  const generation = sg.generation;
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    ctx.ownWrites?.add(writeId);                         // (the write was committed: its rows are ours all the same)
+    throw fail('karidns-zone import --signer gave no zone generation (a karidns-zone of another release, or a database without karidns_zone_state): the state of the zone is not recorded');
+  }
   // from here on the zone is signed: whatever goes wrong now is a warning, the run has succeeded
   ctx.ownWrites?.add(writeId);
 
@@ -357,7 +364,7 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.key.tag} (algorithm ${g.key.algorithm}, flags ${g.key.flags})`).join(', ')}`;
   else if (st.kept) message = `signing enabled with the keys an earlier try stored (cryptokeys ${st.kept.join(',')})`;
   else if (meta.signer) message = 'the zone was signed already';
-  return { status: 'signed', serial: sg.serial, minExpire, writeId, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings };
+  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings };
 }
 
 // SQLite3: ask the server to read the zone again through karictl and the restricted key of the signer (PostgreSQL: import --signer --reload puts the reload

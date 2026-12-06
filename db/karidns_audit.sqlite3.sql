@@ -311,7 +311,8 @@ BEGIN
           NULL);
 END;
 
--- karidns_signer_state
+-- karidns_signer_state (without signed_generation, 0.7: a database made before 0.7 has that column only after
+-- db/karidns_ext_signed_generation.sqlite3.sql, and a trigger that names a missing column would make every write of the signer fail)
 DROP TRIGGER IF EXISTS karidns_audit_karidns_signer_state_ins;
 CREATE TRIGGER karidns_audit_karidns_signer_state_ins AFTER INSERT ON karidns_signer_state
 BEGIN

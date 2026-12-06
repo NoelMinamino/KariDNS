@@ -4525,41 +4525,44 @@ is): the start of the server or of the loader does not let go of what waits. The
 loader reads which zones of the signer wait from the signer's state in the
 database: a zone with the metadata and a row in \fBkaridns_signer_state\fR whose
 \fBsigned_serial\fR is empty, is not the SOA serial of the zone now, or whose
-\fBsigned_at\fR is before the zone's last change
-(\fBkaridns_zone_state.changed_at\fR), the rules of the signer's own catch-up
-scan. A zone without a state row is not held (the signer never signed it, or
-does not run). Its first batch holds those zones back as an auto batch does; the
-Backend keeps the signed version it has (the image in the store, or, without the
-store, the version in memory after a restart of the loader alone) until the
-signer has signed the zone and asked for the reload, and lets go of the holds of
-before the start that the loader did not name again (the signer signed the zone
-or lost its metadata while the server was down: the version is read as it
-is). The loader logs \fBN zone(s) of karidns\-signer have a version in the
-database that the signer has not signed yet\fR, the server \fBN zone(s) still
-wait for karidns\-signer after the start\fR, \fBkarictl dbstatus\fR names them
-under \fBwaiting for the signer\fR, and \fBstore.recon.signer.carried\fR counts
-them. Without the store a restart of the server has no signed version of the
-zone: it is served as it is and said as above (the WARNING, the counter, the
-\fBsigner\-wait:\fR line of \fBkarictl dbstatus\fR). A zone that waits longer
-than an hour (a stopped or failing signer: nothing is served unsigned, also
-across restarts) gets a WARNING every hour, \fBN zone(s) have waited for
-karidns\-signer for more than 3600 s (the longest: ...)\fR; \fBsigner\-wait
-no;\fR serves the changes unsigned. \fBWith \fBmemory\-limit\fB and without the
-store\fR (0.7) the loader tells the Backend which zones wait (the stream message
-\fBZONE_HOLD\fR): the version in memory is kept there (as a pinned zone; the
-other zones are taken out first, and \fBkarictl dbstatus\fR says \fBheld in
-memory now: N zone(s), B bytes\fR on the \fBsigner\-wait:\fR line and "the
-version in memory (held there) keeps serving" for the zone). The held bytes
-count against the limit but do not keep a query from fetching another zone:
-availability first, so the zones in memory may exceed \fBmemory\-limit\fR by
-what is held, and a WARNING says so once a minute (\fBsigner\-wait: the database
-zones (...) are above memory\-limit (...) and N zone(s) of karidns\-signer
-(...) are held in memory\fR). A zone whose data was out of memory when its
-change came has no signed version here: the next query reads it as it is, and
-that is said (the WARNING, the counter). A plain \fBkaridns\-zone import\fR into
-such a zone replaces the data and keeps its DNSSEC records and the signer's
-metadata (\fBkaridns\-zone(8)\fR); the loader then holds the new data back until
-the signer has signed it.
+\fBsigned_generation\fR is empty (a row written by 0.6) or not the zone's
+generation (\fBkaridns_zone_state.generation\fR: somebody wrote the zone after
+the signature, however early that writer's transaction began; 0.7), the rules of
+the signer's own catch-up scan. A \fBkaridns_signer_state\fR without the column
+\fBsigned_generation\fR (the SQL of 0.7 not applied: UPGRADING.md) makes the
+load fail with a message that names the file to apply. A zone without a state
+row is not held (the signer never signed it, or does not run). Its first batch
+holds those zones back as an auto batch does; the Backend keeps the signed
+version it has (the image in the store, or, without the store, the version in
+memory after a restart of the loader alone) until the signer has signed the zone
+and asked for the reload, and lets go of the holds of before the start that the
+loader did not name again (the signer signed the zone or lost its metadata while
+the server was down: the version is read as it is). The loader logs \fBN zone(s)
+of karidns\-signer have a version in the database that the signer has not signed
+yet\fR, the server \fBN zone(s) still wait for karidns\-signer after the
+start\fR, \fBkarictl dbstatus\fR names them under \fBwaiting for the signer\fR,
+and \fBstore.recon.signer.carried\fR counts them. Without the store a restart of
+the server has no signed version of the zone: it is served as it is and said as
+above (the WARNING, the counter, the \fBsigner\-wait:\fR line of \fBkarictl
+dbstatus\fR). A zone that waits longer than an hour (a stopped or failing
+signer: nothing is served unsigned, also across restarts) gets a WARNING every
+hour, \fBN zone(s) have waited for karidns\-signer for more than 3600 s (the
+longest: ...)\fR; \fBsigner\-wait no;\fR serves the changes unsigned. \fBWith
+\fBmemory\-limit\fB and without the store\fR (0.7) the loader tells the Backend
+which zones wait (the stream message \fBZONE_HOLD\fR): the version in memory is
+kept there (as a pinned zone; the other zones are taken out first, and
+\fBkarictl dbstatus\fR says \fBheld in memory now: N zone(s), B bytes\fR on the
+\fBsigner\-wait:\fR line and "the version in memory (held there) keeps serving"
+for the zone). The held bytes count against the limit but do not keep a query
+from fetching another zone: availability first, so the zones in memory may
+exceed \fBmemory\-limit\fR by what is held, and a WARNING says so once a minute
+(\fBsigner\-wait: the database zones (...) are above memory\-limit (...) and N
+zone(s) of karidns\-signer (...) are held in memory\fR). A zone whose data was
+out of memory when its change came has no signed version here: the next query
+reads it as it is, and that is said (the WARNING, the counter). A plain
+\fBkaridns\-zone import\fR into such a zone replaces the data and keeps its
+DNSSEC records and the signer's metadata (\fBkaridns\-zone(8)\fR); the loader
+then holds the new data back until the signer has signed it.
 .IP \(bu 2
 PostgreSQL does not poll: see "PostgreSQL" below (\fBLISTEN\fR);
 \fBpoll\-interval\fR is then only the interval of a liveness check and of the

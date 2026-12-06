@@ -19,6 +19,7 @@ db 0555 ${LIBEXECDIR}/karidns-dbloader
 db 0555 ${PREFIX}/bin/karidns-zone
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext.sqlite3.sql db/karidns_ext.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext_v1_to_v2.sqlite3.sql db/karidns_ext_v1_to_v2.sqlite3.sql
+sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext_signed_generation.sqlite3.sql db/karidns_ext_signed_generation.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_audit.sqlite3.sql db/karidns_audit.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_auth.sqlite3.sql db/karidns_auth.sqlite3.sql
 postgresql 0444 ${PREFIX}/share/karidns/db/karidns_ext.pgsql.sql db/karidns_ext.pgsql.sql

@@ -1197,28 +1197,43 @@ static int kl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     return l->cb(l->ud, did) != 0 ? DB_STOPPED : 0;
 }
 
-/* 0.7 signer-wait (dns_db_driver.h signer_waiting): the rules of the signer's catch-up scan (signer/lib/db_pg.js catchUp()); at a start of the loader, in a pass of every zone and
- * in a diff that keeps the holds */
-static int pg_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
+/* 0.7 signer-wait: the rule "the zone of the state row s waits for the signer" (signer/lib/db_pg.js catchUp() has the same), a condition on s: the signer never
+ * signed it (signed_serial NULL); its generation is not the one the signature left (signed_generation, db/karidns_ext.pgsql.sql: a writer that changes the zone
+ * after the signature grows the generation under the lock of the row, however early its transaction began), or the row has none (written before 0.7: the
+ * zone is signed once again); or the SOA serial is not the one the signer wrote.  (No comparison of times: changed_at is the writer's now(), the start of
+ * its transaction, so a writer that began before a signature and committed after it looked older than the signature.) */
+#define PG_SW_RULE "(s.signed_serial IS NULL OR s.signed_generation IS NULL " \
+                   "OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation " \
+                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' " \
+                   "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial))"
+
+/* the tables of the rule: DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state (no signer); -1 without the column signed_generation */
+static int pg_signer_rule(db_conn_t *c, const char *fn) {
     PGresult *r = NULL;
-    int ret = exec_rows(c, "SELECT to_regclass('karidns_signer_state') IS NOT NULL", 0, NULL, &r, "signer_waiting");
+    int ret = exec_rows(c, "SELECT to_regclass('karidns_signer_state') IS NOT NULL, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') "
+                        "AND attname = 'signed_generation' AND attnum > 0 AND NOT attisdropped)", 0, NULL, &r, fn);
     if (ret != 0) return ret;
-    const bool have = cell_true(r, 0, 0);
+    const bool have = cell_true(r, 0, 0), gen = cell_true(r, 0, 1);
     PQclear(r);
     if (!have || !c->has_zone_state) {
         set_err(c, "karidns_signer_state or karidns_zone_state does not exist in this database");
         return DB_ERR_UNAVAILABLE;
     }
+    if (!gen) {
+        set_err(c, "%s: karidns_signer_state has no column signed_generation (a database made before 0.7): apply db/karidns_ext.pgsql.sql again", fn);
+        return -1;
+    }
+    return 0;
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_waiting): the rule above; at a start of the loader, in a pass of every zone and in a diff that keeps the holds */
+#define PG_SW_ALL(rule) "SELECT s.domain_id FROM karidns_signer_state s " \
+                        "WHERE EXISTS (SELECT 1 FROM domainmetadata m WHERE m.domain_id = s.domain_id AND upper(m.kind) = 'X-KARIDNS-SIGNER') AND " rule " ORDER BY s.domain_id"
+static int pg_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
+    int ret = pg_signer_rule(c, "signer_waiting");
+    if (ret != 0) return ret;
     kl_t l = { cb, ud };
-    return pg_scan(c, "signer_waiting",
-                   "SELECT s.domain_id FROM karidns_signer_state s "
-                   "WHERE EXISTS (SELECT 1 FROM domainmetadata m WHERE m.domain_id = s.domain_id AND upper(m.kind) = 'X-KARIDNS-SIGNER') "
-                   "AND (s.signed_serial IS NULL "
-                   "OR EXISTS (SELECT 1 FROM karidns_zone_state z WHERE z.domain_id = s.domain_id AND z.changed_at > extract(epoch FROM s.signed_at)) "
-                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' "
-                   "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial)) "
-                   "ORDER BY s.domain_id",
-                   0, NULL, kl_row, &l);
+    return pg_scan(c, "signer_waiting", PG_SW_ALL(PG_SW_RULE), 0, NULL, kl_row, &l);
 }
 
 /* 0.7 signer-wait (dns_db_driver.h signer_state_in): the rule of pg_signer_waiting() for the listed zones */
@@ -1230,16 +1245,12 @@ static int ssl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     if (bad) return -1;
     return l->cb(l->ud, did, cell_true(r, i, 1), cell_true(r, i, 2)) != 0 ? DB_STOPPED : 0;
 }
+#define PG_SS_IN(rule) "SELECT m.domain_id, s.domain_id IS NOT NULL, s.domain_id IS NOT NULL AND " rule " IS TRUE " \
+                       "FROM (SELECT DISTINCT domain_id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' AND domain_id = ANY ($1::bigint[])) m " \
+                       "LEFT JOIN karidns_signer_state s ON s.domain_id = m.domain_id ORDER BY m.domain_id"
 static int pg_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
-    PGresult *r = NULL;
-    int ret = exec_rows(c, "SELECT to_regclass('karidns_signer_state') IS NOT NULL", 0, NULL, &r, "signer_state_in");
+    int ret = pg_signer_rule(c, "signer_state_in");
     if (ret != 0) return ret;
-    const bool have = cell_true(r, 0, 0);
-    PQclear(r);
-    if (!have || !c->has_zone_state) {
-        set_err(c, "karidns_signer_state or karidns_zone_state does not exist in this database");
-        return DB_ERR_UNAVAILABLE;
-    }
     if (n == 0) return 0;
     char *arr = malloc(n * 21 + 3);                          /* (any n: the page of a pass in one array) */
     if (!arr) {
@@ -1253,14 +1264,7 @@ static int pg_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_sig
     arr[o] = '\0';
     ssl_t l = { cb, ud };
     const char *pv[1] = { arr };
-    ret = pg_scan(c, "signer_state_in",
-                   "SELECT m.domain_id, s.domain_id IS NOT NULL, s.domain_id IS NOT NULL AND (s.signed_serial IS NULL "
-                   "OR EXISTS (SELECT 1 FROM karidns_zone_state z WHERE z.domain_id = s.domain_id AND z.changed_at > extract(epoch FROM s.signed_at)) "
-                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' "
-                   "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial)) IS TRUE "
-                   "FROM (SELECT DISTINCT domain_id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' AND domain_id = ANY ($1::bigint[])) m "
-                   "LEFT JOIN karidns_signer_state s ON s.domain_id = m.domain_id ORDER BY m.domain_id",
-                   1, pv, ssl_row, &l);
+    ret = pg_scan(c, "signer_state_in", PG_SS_IN(PG_SW_RULE), 1, pv, ssl_row, &l);
     free(arr);
     return ret;
 }

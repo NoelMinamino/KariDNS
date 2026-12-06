@@ -965,6 +965,14 @@ Convert a database from schema version 1 (the extension files of the early
 betas) to version 2. The loader reads both versions and serves a version 1
 database without a change log.
 .TP 8
+\fBdb/karidns_ext_signed_generation.sqlite3.sql\fR
+SQLite3 (0.7): adds the column \fBkaridns_signer_state.signed_generation\fR to a
+database made before 0.7 (the schema version stays 3). Apply it once, after
+\fBdb/karidns_ext.sqlite3.sql\fR; a database that has the column refuses it
+(\fBduplicate column name\fR) and is not changed. SQLite3 has no \fBADD COLUMN
+IF NOT EXISTS\fR, so the extension file cannot do it and stay safe to apply
+again; on PostgreSQL \fBdb/karidns_ext.pgsql.sql\fR adds the column itself.
+.TP 8
 \fBdb/karidns_writer_role.pgsql.sql\fR
 PostgreSQL: the privileges of the role that \fBkaridns\-zone\fR imports with
 (\fBpsql \-v role=... \-v schema=...\fR). \fBSELECT, INSERT, UPDATE, DELETE\fR
@@ -1087,7 +1095,10 @@ WebAdmin's role may \fBINSERT\fR only the columns \fBdomain_id\fR, \fBkind\fR,
 \fBmin_expire\fR (the earliest RRSIG expiration of the zone, as \fBkaridns\-zone
 import \-\-signer\fR reports it), \fBnext_due\fR (when the signer wants to look
 at the zone again; indexed), \fBattempts\fR (failed runs since the last
-success), \fBlast_error\fR, \fBlast_duration_ms\fR. Only the signer writes it.
+success), \fBlast_error\fR, \fBlast_duration_ms\fR, \fBsigned_generation\fR
+(0.7: the zone generation, \fBkaridns_zone_state.generation\fR, that the
+signature left, as \fBkaridns\-zone import \-\-signer\fR reads it in its
+transaction; NULL in a row of 0.6). Only the signer writes it.
 .TP 8
 \fBkaridns_signer_monitor\fR (a view)
 one row per zone with \fBX\-KARIDNS\-SIGNER\fR = 1 (0.6.1): \fBdomain_id\fR,
@@ -1113,10 +1124,23 @@ served; at its start (0.7) it reads the signer's state
 (\fBkaridns_signer_state\fR, which it needs SELECT on: the \fBkaridns_*\fR grant
 of \fBdb/karidns_loader_role.pgsql.sql\fR) to tell which zones still wait, and
 holds them back in its first batch as well (\fBkaridns(8)\fR, "The signer's
-zones"). \fBPowerDNS\fR on the same database reads it live and serves a change
-at once, signed or not: there the zone is only as safe as the order of the
-writes; keep PowerDNS and the signer apart, or let the signer be the only writer
-of a signed zone's DNSSEC records.
+zones"). A zone waits when its state row has no \fBsigned_serial\fR, its SOA
+serial is not \fBsigned_serial\fR, or its generation
+(\fBkaridns_zone_state.generation\fR) is not \fBsigned_generation\fR, or the row
+has no \fBsigned_generation\fR (written by 0.6: the zone waits until the signer
+has signed it once more) (0.7). Before 0.7 the rule compared times,
+\fBkaridns_zone_state.changed_at\fR after \fBsigned_at\fR, which missed a writer
+whose transaction began before the signature (PostgreSQL stamps \fBchanged_at\fR
+with the writer's \fBnow()\fR) or that wrote just after it, and committed with
+the serial as signed: such a change was served unsigned after a restart. A
+\fBkaridns_signer_state\fR without the column \fBsigned_generation\fR is an
+error: the load fails with a message that names the SQL file to apply. The
+generation grows under the lock of the zone's row with every later change, so it
+has no such gap (\fBkaridns\-signer(8)\fR, SCHEDULING). \fBPowerDNS\fR on the
+same database reads it live and serves a change at once, signed or not: there
+the zone is only as safe as the order of the writes; keep PowerDNS and the
+signer apart, or let the signer be the only writer of a signed zone's DNSSEC
+records.
 .SS What version 3 adds
 .TP 8
 PostgreSQL (\fBdb/karidns_ext.pgsql.sql\fR)

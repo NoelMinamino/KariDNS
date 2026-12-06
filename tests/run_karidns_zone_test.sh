@@ -850,6 +850,8 @@ jget "...and its unix time" "signer.earliest_expire_epoch" 1893456000
 jget "...the write id: no transaction id on SQLite3" "signer.write_id.xid" null
 LASTSEQ=$(q "SELECT max(seq) FROM karidns_changes")
 jget "...the last change log row of the write" "signer.write_id.seq_last" "$LASTSEQ"
+# 0.7: the zone generation the write left, read in its transaction (karidns_signer_state.signed_generation)
+jget "...the generation of the zone after the write" "signer.generation" "$(q "SELECT generation FROM karidns_zone_state WHERE domain_id = (SELECT id FROM domains WHERE name = 'sig.test')")"
 if [ $HAVE_JSON = 1 ]; then
     FIRST=$($JC "$OUT" get signer.write_id.seq_first 2>/dev/null)
     same "...and the first one: the rows between them are all the write's ($CHG0 before)" "$((FIRST - 1))" "$CHG0"
