@@ -446,7 +446,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   requests now get the FORMERR a query gets, from the same checks in the same order (before `allow-transfer`; with the OPT, or without it
   when the OPT itself cannot be used, RFC 6891 sections 6.1.1, 6.1.2 and 7), signed when the TSIG verifies, and logged in `xfer-out`
   ("bad zone transfer request: ... (FORMERR)"); the MQTYPE errors of #416 are checked after these, as in the query path. BIND 9.20 fails these options while it parses the message, before the transfer is looked at.
-- **PostgreSQL: the residuals of the follow-up audit of #413** (#NNN): `bump_serial()` refused the `public` schema of PostgreSQL 15 and later
+- **PostgreSQL: the residuals of the follow-up audit of #413** (#424): `bump_serial()` refused the `public` schema of PostgreSQL 15 and later
   (owned by `pg_database_owner`) when a superuser owned the database, the common install where the owner of the tables gets `CREATE` on the
   database and on `public`, so the WebAdmin's change sets that raise the serial failed there; that schema is accepted now (it is in a
   superuser's hands), a database owned by another role is still refused, and the API and check role scripts refuse such a layout when they are
