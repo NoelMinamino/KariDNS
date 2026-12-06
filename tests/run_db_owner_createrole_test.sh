@@ -125,6 +125,12 @@ for r in $API $CHK; do
     err_as "F-01: $r cannot make bump_serial run on its temporary schema" "not a KariDNS data schema" $r "SET LOCAL karidns.principal = '$PID'; $TMPSQL SELECT karidns_auth.bump_serial(pg_my_temp_schema()::regnamespace::text, 1)"
     if grep -q 'evil ran' "$E"; then fail "...the caller's function ran: $(grep 'evil ran' "$E" | head -1)"; else pass "...the caller's function in the view never ran"; fi
 done
+# a superuser may run the role scripts too: the schema is compared with the owner of the KariDNS functions, not with the role that runs the script
+sur() { psql -X -q -At -v ON_ERROR_STOP=1 "$@" "$PGC" > "$T/f.out" 2>&1; }
+sur -v role=$API -v schema=public -f db/karidns_api_role.pgsql.sql && pass "a superuser runs the API role script on the owner's schema" || fail "the API role script as a superuser: $(grep -m2 ERROR "$T/f.out")"
+sur -v role=$CHK -v schema=public -f db/karidns_check_role.pgsql.sql && pass "...and the check role script" || fail "the check role script as a superuser: $(grep -m2 ERROR "$T/f.out")"
+as $API "$BUMP"
+[ $rc -eq 0 ] && pass "...bump_serial still works for the API role after it" || fail "bump_serial after the superuser's run: $(head -c 200 "$E")"
 if [ "$V" -ge 150000 ]; then
     psql -X -q -d "$PGMAINT" -c "CREATE ROLE $DBO NOLOGIN" > /dev/null
     pq "ALTER DATABASE $PGDB OWNER TO $DBO" > /dev/null
@@ -134,6 +140,8 @@ if [ "$V" -ge 150000 ]; then
     if [ $? -ne 0 ] && grep -q "not a KariDNS data schema" "$T/f.out"; then pass "...the API role script refuses it when it is run"; else fail "...the API role script ran: $(head -c 300 "$T/f.out")"; fi
     asf db/karidns_check_role.pgsql.sql -v role=$CHK -v schema=public
     if [ $? -ne 0 ] && grep -q "not a KariDNS data schema" "$T/f.out"; then pass "...so does the check role script"; else fail "...the check role script ran: $(head -c 300 "$T/f.out")"; fi
+    sur -v role=$API -v schema=public -f db/karidns_api_role.pgsql.sql
+    if [ $? -ne 0 ] && grep -q "not a KariDNS data schema .*the owner of the KariDNS functions, $OWN," "$T/f.out"; then pass "...run by a superuser too, and the message names the owner of the functions ($OWN)"; else fail "...the superuser's run: $(head -c 300 "$T/f.out")"; fi
     pq "ALTER DATABASE $PGDB OWNER TO CURRENT_USER" > /dev/null
     ok_as "...a superuser's again: accepted" $API "$BUMP"
 fi

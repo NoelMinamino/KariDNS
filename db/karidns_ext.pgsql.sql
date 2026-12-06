@@ -1468,8 +1468,8 @@ CREATE OR REPLACE FUNCTION karidns_auth.audit_visible(ds text, zone text, tbl te
 $$;
 
 -- Is sch a schema that a SECURITY DEFINER function of the owner (bump_serial) may name in its statements?  domains, records and karidns_schema_version
--- must be ordinary (or partitioned), permanent tables of the owner (current_user: the owner of the KariDNS functions, who runs this function or the
--- SECURITY DEFINER function that calls it), in a schema that is not a system or temporary one.  A name alone (to_regclass) would accept the caller's
+-- must be ordinary (or partitioned), permanent tables of the owner of the KariDNS functions (the owner of bump_serial, whose rights it runs with;
+-- not the role that runs a role script, which may be a superuser), in a schema that is not a system or temporary one.  A name alone (to_regclass) would accept the caller's
 -- temporary schema, where a view named domains can call a function of the caller, which then runs with the owner's rights (PostgreSQL manual,
 -- CREATE FUNCTION, "Writing SECURITY DEFINER Functions Safely").  The schema's owner too: it could otherwise drop or rename domains and put a view in
 -- its place between this check and the statements that follow.  Accepted: the owner itself, a superuser, or pg_database_owner (PostgreSQL 15 and later:
@@ -1480,22 +1480,27 @@ $$;
 -- refused when it is made, not at the first bump of a serial.  Raises (invalid_schema_name) or returns.
 CREATE OR REPLACE FUNCTION karidns_auth.check_data_schema(sch text) RETURNS void LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
+  -- the owner of the KariDNS functions (bump_serial runs as it): current_user inside bump_serial, and the role to compare with also when a superuser runs a
+  -- role script, which used to compare the tables with the superuser and refused the owner's own schema
+  own   oid := coalesce((SELECT p.proowner FROM pg_proc p WHERE p.oid = to_regprocedure('karidns_auth.bump_serial(text, integer)')),
+                        (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user));
+  oname text := pg_get_userbyid(own);
   msg constant text := 'karidns_auth: %s is not a KariDNS data schema (its domains, records and karidns_schema_version must be permanent tables of the owner of the KariDNS functions, %s, in a schema of that owner, of a superuser, or the public schema of a database that owner or a superuser owns)';
 BEGIN
   IF sch IS NULL OR sch ~ '^pg_' OR sch = 'information_schema'
      OR (SELECT count(*) FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
           WHERE ns.nspname = sch AND c.relname IN ('domains', 'records', 'karidns_schema_version') AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p'
-            AND c.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)) <> 3 THEN
-    RAISE EXCEPTION USING MESSAGE = format(msg, coalesce(sch, 'NULL'), current_user), ERRCODE = 'invalid_schema_name';
+            AND c.relowner = own) <> 3 THEN
+    RAISE EXCEPTION USING MESSAGE = format(msg, coalesce(sch, 'NULL'), oname), ERRCODE = 'invalid_schema_name';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_namespace ns JOIN pg_roles o ON o.oid = ns.nspowner
                   WHERE ns.nspname = sch
-                    AND (o.rolname = current_user OR o.rolsuper
+                    AND (o.oid = own OR o.rolsuper
                          OR (o.rolname = 'pg_database_owner'
                              AND EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
-                                          WHERE d.datname = current_database() AND (r.rolname = current_user OR r.rolsuper))))) THEN
-    RAISE EXCEPTION USING MESSAGE = format(msg, sch, current_user), ERRCODE = 'invalid_schema_name',
-      HINT = format('ALTER SCHEMA %I OWNER TO %I (or make %I or a superuser the owner of the database); docs/karidns-dbloader.md, "Roles and row level security"', sch, current_user, current_user);
+                                          WHERE d.datname = current_database() AND (r.oid = own OR r.rolsuper))))) THEN
+    RAISE EXCEPTION USING MESSAGE = format(msg, sch, oname), ERRCODE = 'invalid_schema_name',
+      HINT = format('ALTER SCHEMA %I OWNER TO %I (or make %I or a superuser the owner of the database); docs/karidns-dbloader.md, "Roles and row level security"', sch, oname, oname);
   END IF;
 END $$;
 

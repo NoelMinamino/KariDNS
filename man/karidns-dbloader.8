@@ -1429,12 +1429,14 @@ of it, so \fBpublic\fR is then in a superuser's hands). Before 0.7 that layout
 was refused, and the WebAdmin's change sets that raise the serial failed with
 \fBpublic is not a KariDNS data schema\fR. A database that belongs to another
 role that is not a superuser is refused, by \fBbump_serial()\fR and already by
-the API and check role scripts (\fBkaridns_auth.check_data_schema()\fR), with
-the rule in the message and the hint \fBALTER SCHEMA public OWNER TO <owner>\fR
-(or make the owner or a superuser the owner of the database). With \fBpublic\fR
-not the owner's, the scripts' \fBGRANT USAGE ON SCHEMA public\fR gives the
-warning \fBno privileges were granted for "public"\fR: harmless, \fBpublic\fR
-grants \fBUSAGE\fR to every role on PostgreSQL 15 and later.
+the API and check role scripts (\fBkaridns_auth.check_data_schema()\fR), whoever
+runs them (the owner of the tables, or a superuser: the schema is compared with
+the owner of the KariDNS functions), with the rule in the message and the hint
+\fBALTER SCHEMA public OWNER TO <owner>\fR (or make the owner or a superuser the
+owner of the database). With \fBpublic\fR not the owner's, the scripts' \fBGRANT
+USAGE ON SCHEMA public\fR gives the warning \fBno privileges were granted for
+"public"\fR: harmless, \fBpublic\fR grants \fBUSAGE\fR to every role on
+PostgreSQL 15 and later.
 .PP
 \fB\fBTEMPORARY\fB on the database.\fR No KariDNS role needs temporary
 tables. \fBkaridns_auth.bump_serial(schema, domain_id)\fR runs as the owner
