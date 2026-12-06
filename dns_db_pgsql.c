@@ -1197,7 +1197,8 @@ static int kl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     return l->cb(l->ud, did) != 0 ? DB_STOPPED : 0;
 }
 
-/* 0.7 signer-wait (dns_db_driver.h signer_waiting): the rules of the signer's catch-up scan (signer/lib/db_pg.js catchUp()); once at a start of the loader */
+/* 0.7 signer-wait (dns_db_driver.h signer_waiting): the rules of the signer's catch-up scan (signer/lib/db_pg.js catchUp()); at a start of the loader, in a pass of every zone and
+ * in a diff that keeps the holds */
 static int pg_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
     PGresult *r = NULL;
     int ret = exec_rows(c, "SELECT to_regclass('karidns_signer_state') IS NOT NULL", 0, NULL, &r, "signer_waiting");
@@ -1218,6 +1219,56 @@ static int pg_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
                    "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial)) "
                    "ORDER BY s.domain_id",
                    0, NULL, kl_row, &l);
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_state_in): the rule of pg_signer_waiting() for the listed zones */
+typedef struct { db_signer_state_cb cb; void *ud; } ssl_t;
+static int ssl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
+    ssl_t *l = ud;
+    bool bad = false;
+    const int64_t did = cell_i64(c, r, i, 0, &bad);
+    if (bad) return -1;
+    return l->cb(l->ud, did, cell_true(r, i, 1), cell_true(r, i, 2)) != 0 ? DB_STOPPED : 0;
+}
+static int pg_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
+    PGresult *r = NULL;
+    int ret = exec_rows(c, "SELECT to_regclass('karidns_signer_state') IS NOT NULL", 0, NULL, &r, "signer_state_in");
+    if (ret != 0) return ret;
+    const bool have = cell_true(r, 0, 0);
+    PQclear(r);
+    if (!have || !c->has_zone_state) {
+        set_err(c, "karidns_signer_state or karidns_zone_state does not exist in this database");
+        return DB_ERR_UNAVAILABLE;
+    }
+    if (n == 0) return 0;
+    char *arr = malloc(n * 21 + 3);                          /* (any n: the page of a pass in one array) */
+    if (!arr) {
+        set_err(c, "signer_state_in: out of memory");
+        return -1;
+    }
+    size_t o = 0;
+    arr[o++] = '{';
+    for (size_t i = 0; i < n; i++) o += (size_t)snprintf(arr + o, n * 21 + 3 - o, "%s%lld", i ? "," : "", (long long)ids[i]);
+    arr[o++] = '}';
+    arr[o] = '\0';
+    ssl_t l = { cb, ud };
+    const char *pv[1] = { arr };
+    ret = pg_scan(c, "signer_state_in",
+                   "SELECT m.domain_id, s.domain_id IS NOT NULL, s.domain_id IS NOT NULL AND (s.signed_serial IS NULL "
+                   "OR EXISTS (SELECT 1 FROM karidns_zone_state z WHERE z.domain_id = s.domain_id AND z.changed_at > extract(epoch FROM s.signed_at)) "
+                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' "
+                   "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial)) IS TRUE "
+                   "FROM (SELECT DISTINCT domain_id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' AND domain_id = ANY ($1::bigint[])) m "
+                   "LEFT JOIN karidns_signer_state s ON s.domain_id = m.domain_id ORDER BY m.domain_id",
+                   1, pv, ssl_row, &l);
+    free(arr);
+    return ret;
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_zones) */
+static int pg_signer_zones(db_conn_t *c, db_meta_cb cb, void *ud) {
+    ml_t l = { cb, ud };
+    return pg_scan(c, "signer_zones", "SELECT domain_id, kind, content, id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' ORDER BY domain_id, id", 0, NULL, ml_row, &l);
 }
 
 static int pg_zones_with_keys(db_conn_t *c, db_key_cb cb, void *ud) {
@@ -2767,7 +2818,9 @@ const db_driver_t db_driver_postgresql = {
     .find_zones_nocase_in = pg_find_zones_nocase_in, .scan_apex_in = pg_scan_apex_in, .manifest_in = pg_manifest_in,      /* 0.7: fetch and lookup batches */
     .scan_records_in = pg_scan_records_in, .scan_metadata_in = pg_scan_metadata_in, .scan_ext_in = pg_scan_ext_in, .zones_with_keys_in = pg_zones_with_keys_in,      /* B13b */
     .scan_apex = pg_scan_apex,                  /* D1a step 6 */
-    .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer at a start */
+    .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
+    .signer_state_in = pg_signer_state_in,
+    .signer_zones = pg_signer_zones,
     .count_domains = pg_count_domains, .manifest_page = pg_manifest_page, .current_cursor = pg_current_cursor, .changes_page = pg_changes_page,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = pg_open_write, .w_begin = pg_w_begin, .w_commit = pg_w_commit, .w_rollback = pg_w_rollback,

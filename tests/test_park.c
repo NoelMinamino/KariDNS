@@ -154,6 +154,15 @@ static void test_table(void) {
   while ((d = park_next_done(&t))) park_release(&t, d);
   CHECK(t.nfree == 4);
 
+  /* (Gemini audit F-52) the name key folds only A-Z: zones that differ in bit 5 of another octet ('_' and DEL, '@' and '`', '[' and '{') are other zones; A-Z still match a-z */
+  CHECK(park_name_key("v0", "a_b.test.") != park_name_key("v0", "a\x7f" "b.test.") && park_name_key("v0", "a@b.test.") != park_name_key("v0", "a`b.test.") &&
+        park_name_key("v0", "a[b.test.") != park_name_key("v0", "a{b.test.") && park_name_key("v0", "AB.Test.") == park_name_key("v0", "ab.test."));
+  CHECK(park_udp(&t, 0, 1500, "v0", "_sip.test.", 3, &ipc, pay, 20) >= 0 && park_udp(&t, 0, 1500, "v0", "\x7f" "sip.test.", 3, &ipc, pay, 20) >= 0);
+  CHECK(park_wake(&t, "v0", "_sip.test.") == 1 && park_has_wait(&t, "v0", "\x7f" "sip.test.") && park_fail(&t, "v0", "_sip.test.") == 0);   /* (one zone's wake did not wake the other) */
+  CHECK(park_wake_all(&t) == 1);
+  while ((d = park_next_done(&t))) park_release(&t, d);
+  CHECK(t.nfree == 4);
+
   /* the generation is never 0, also after the counter wraps */
   t.next_gen = UINT32_MAX;
   int32_t w1 = park_udp(&t, 0, 10, "v0", "w.test.", 3, &ipc, pay, 20), w2 = park_udp(&t, 0, 10, "v0", "w.test.", 3, &ipc, pay, 20);

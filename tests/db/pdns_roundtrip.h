@@ -159,7 +159,7 @@ static bool pdns_roundtrip(pdns_zone_t *z, rt_info_t *info, char *why, size_t wh
     if (!fbuf) RT_FAIL("out of memory");
 
     char err[400] = "";
-    pdns_kdb_params_t kp = { 3, 4711, KDB_ZK_PRIMARY, NULL, NULL, NULL, NULL, 0 };
+    pdns_kdb_params_t kp = { 3, 4711, KDB_ZK_PRIMARY, NULL, NULL, NULL, NULL, 0, 0 };
     int erc = pdns_zone_encode_kdb(z, &kp, rt_emit, &out, err, sizeof(err));
     if (erc != 0) RT_FAIL("encode: %s", err);
     inf.stream_len = out.len;

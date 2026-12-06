@@ -294,6 +294,8 @@ typedef struct {
     const char *profile_text;
     /* D1a, fetch stream: the FETCH_REQ the zone answers (ZONE_BEGIN tag 11); 0 = none (the batch stream) */
     uint64_t request_id;
+    /* 0.7: more ZONE_BEGIN flags (KDB_ZF_SIGNER_WAIT), ORed into tag 6 by pdns_zone_encode_image() */
+    uint32_t zflags;
 } pdns_kdb_params_t;
 
 /* Called once per complete KDB1 message (12-byte header + body); the memory is valid during the call only.

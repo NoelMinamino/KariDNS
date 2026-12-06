@@ -983,6 +983,12 @@ static void test_keys_in(void) {
 }
 
 /* 0.7 signer-wait (d): the zones that wait for the signer, from karidns_signer_state (the rules of signer/lib/db_pg.js catchUp()) */
+typedef struct { int64_t id[16]; unsigned f[16]; size_t n; } sst_t;
+static int sst_add(void *ud, int64_t id, bool has_state, bool waiting) {
+    sst_t *s = ud;
+    if (s->n < 16) { s->id[s->n] = id; s->f[s->n++] = (has_state ? 1u : 0u) | (waiting ? 2u : 0u); }
+    return 0;
+}
 static void test_signer_waiting(void) {
     printf("signer_waiting\n");
     for (int i = 1; i <= 6; i++) {
@@ -1007,6 +1013,18 @@ static void test_signer_waiting(void) {
     CHECK_MSG(ks.n == 3 && ks.v[0] == 9002 && ks.v[1] == 9003 && ks.v[2] == 9004, "%zu zones", ks.n);
     size_t cnt = 0;
     CHECK(D->signer_waiting(c, stop_key, &cnt) == DB_STOPPED && cnt == 1);
+    {   /* 0.7 review: signer_state_in(), the rule of signer_waiting() for listed zones */
+        const int64_t q[7] = { 9001, 9002, 9003, 9004, 9005, 9006, 9999 };
+        sst_t ss = { .n = 0 };
+        CHECK(D->signer_state_in != NULL && D->signer_state_in(c, q, 7, sst_add, &ss) == 0);
+        CHECK_MSG(ss.n == 5 && ss.id[0] == 9001 && ss.f[0] == 1 && ss.id[1] == 9002 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 3 && ss.id[4] == 9006 && ss.f[4] == 0, "%zu rows", ss.n);
+        int64_t big[300];                                                /* (any n: one array, more than DB_IN_MAX ids) */
+        for (int i = 0; i < 300; i++) big[i] = 8000 + i;
+        big[299] = 9002;
+        sst_t sb = { .n = 0 };
+        CHECK(D->signer_state_in(c, big, 300, sst_add, &sb) == 0 && sb.n == 1 && sb.id[0] == 9002 && sb.f[0] == 3);
+        CHECK(D->signer_zones != NULL);
+    }
     D->end_snapshot(c);
     D->close(c);
     Q("DELETE FROM karidns_signer_state WHERE domain_id > 9000; DELETE FROM domainmetadata WHERE domain_id > 9000; DELETE FROM records WHERE domain_id > 9000; DELETE FROM domains WHERE id > 9000");

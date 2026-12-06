@@ -716,10 +716,10 @@ static void test_tlv_rejects(void) {
     {   /* reserved zone flag bit */
         uint8_t dig[KDB_DIGEST_LEN] = { 0 };
         kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, ZN); kdb_enc_i64(&e, 3, 1); kdb_enc_u8(&e, 4, 0); kdb_enc_u32(&e, 5, 1);
-        kdb_enc_u32(&e, 6, 32); kdb_enc_u64(&e, 7, 4); kdb_enc_bytes(&e, 8, dig, sizeof(dig));
+        kdb_enc_u32(&e, 6, 64); kdb_enc_u64(&e, 7, 4); kdb_enc_bytes(&e, 8, dig, sizeof(dig));
     }
     kdb_enc_end(&e);
-    CHECK_RC("reserved zone flag (bit 5; bit 2 is the tinydns flag since B8, bit 3 the fetch summary of D1a, bit 4 the zone image of M3)", send_enc(KDB_S_IN_BATCH, &e), KDB_E_RANGE);
+    CHECK_RC("reserved zone flag (bit 6; bit 2 is the tinydns flag since B8, bit 3 the fetch summary of D1a, bit 4 the zone image of M3, bit 5 the signer-wait mark of 0.7)", send_enc(KDB_S_IN_BATCH, &e), KDB_E_RANGE);
     kdb_enc_free(&e);
 }
 
@@ -3312,7 +3312,8 @@ static void test_zone_image_frames(void) {
             { "image flag on a summary", KDB_ZF_IMAGE | KDB_ZF_SUMMARY, true, 4096, KDB_ZK_PRIMARY, KDB_E_RANGE },
             { "image flag on a secondary", KDB_ZF_IMAGE, true, 4096, KDB_ZK_SECONDARY, KDB_E_RANGE },
             { "image flag on a catalog consumer", KDB_ZF_IMAGE, true, 4096, KDB_ZK_CATALOG, KDB_E_RANGE },
-            { "flag bit 5 is reserved", 32, false, 0, KDB_ZK_PRIMARY, KDB_E_RANGE },
+            { "the signer-wait mark (0.7, bit 5) without a request id: not a body of the fetch stream", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, 4096, KDB_ZK_PRIMARY, KDB_E_RANGE },
+            { "flag bit 6 is reserved", 64, false, 0, KDB_ZK_PRIMARY, KDB_E_RANGE },
         };
         for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
             kdb_enc_reset(&e);
@@ -3322,6 +3323,29 @@ static void test_zone_image_frames(void) {
             kdb_rc_t rc = kdb_decode(&fr, NVIEWS, &m, why, sizeof(why));
             CHECK_RC(c[i].what, rc, c[i].want);
             if (rc == KDB_OK) CHECK(m.u.zone_begin.image_size == ((c[i].flags & KDB_ZF_IMAGE) ? c[i].sz : 0) && m.u.zone_begin.flags == c[i].flags);
+        }
+    }
+    /* 0.7: the signer-wait mark only on a body of the fetch stream (a primary with an image and a request id, no summary) */
+    {
+        kdb_frame_t fr;
+        kdb_framer_t f;
+        const struct { const char *what; uint32_t flags; bool size; uint8_t kind; uint64_t req; kdb_rc_t want; } c[] = {
+            { "signer-wait mark on a fetched body", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, KDB_ZK_PRIMARY, 9, KDB_OK },
+            { "signer-wait mark without a request id", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, KDB_ZK_PRIMARY, 0, KDB_E_RANGE },
+            { "signer-wait mark on a summary", KDB_ZF_SUMMARY | KDB_ZF_SIGNER_WAIT, false, KDB_ZK_PRIMARY, 9, KDB_E_RANGE },
+            { "signer-wait mark without an image", KDB_ZF_SIGNER_WAIT, false, KDB_ZK_PRIMARY, 9, KDB_E_RANGE },
+            { "signer-wait mark on a secondary", KDB_ZF_SIGNER_WAIT, false, KDB_ZK_SECONDARY, 9, KDB_E_RANGE },
+        };
+        for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            kdb_enc_reset(&e);
+            im_begin(&e, c[i].flags, c[i].kind == KDB_ZK_PRIMARY ? 4 : 0, c[i].size, 4096, c[i].kind, c[i].req);
+            kdb_framer_init(&f, KDB_FROM_LOADER, g_rbuf, sizeof(g_rbuf));
+            CHECK(kdb_framer_feed(&f, e.buf, e.len) == KDB_OK && kdb_framer_next(&f, &fr) == KDB_OK);
+            why[0] = '\0';
+            kdb_rc_t rc = kdb_decode(&fr, NVIEWS, &m, why, sizeof(why));
+            CHECK_RC(c[i].what, rc, c[i].want);
+            if (rc == KDB_OK) CHECK((m.u.zone_begin.flags & KDB_ZF_SIGNER_WAIT) && m.u.zone_begin.request_id == 9);
+            else CHECK(strstr(why, "signer-wait") != NULL);
         }
     }
 

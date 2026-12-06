@@ -36,7 +36,7 @@ static uint64_t name_key(const char *view, const char *zone) {
   uint64_t h = 1469598103934665603ULL;
   for (const char *p = view; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ULL;
   h = (h ^ 0xFF) * 1099511628211ULL;
-  for (const char *p = zone; *p; p++) h = (h ^ (uint8_t)(*p | 0x20)) * 1099511628211ULL;
+  for (const char *p = zone; *p; p++) h = (h ^ (uint8_t)(*p >= 'A' && *p <= 'Z' ? *p | 0x20 : *p)) * 1099511628211ULL;      /* (only A-Z fold: '_' and DEL, '@' and '`' are other names) */
   return h | 1;                                          /* (never 0, the free slot of the claims) */
 }
 

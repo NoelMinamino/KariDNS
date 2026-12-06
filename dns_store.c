@@ -9349,7 +9349,8 @@ void store_img_release(const store_t *s, store_img_t *img) {
   if (img->priv_) free(img->priv_);
   else if (img->seg_) {
     seg_t *g = atomic_load_explicit(&((store_t *)s)->segs[img->seg_], memory_order_acquire);
-    if (g) atomic_fetch_sub_explicit(&g->refs, 1, memory_order_relaxed);
+    /* release: the reads of the image through the mapping happen before the count that lets the segment go; the cleaner reads the count with acquire (seg_refs()) before it unmaps */
+    if (g) atomic_fetch_sub_explicit(&g->refs, 1, memory_order_release);
   }
   memset(img, 0, sizeof(*img));
 }

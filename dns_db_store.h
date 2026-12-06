@@ -197,6 +197,12 @@ enum { DBR_FETCHED = 0, DBR_FETCH_FAILED, DBR_IN_FLIGHT };
  * from it, and the check and the install may not have a writer of the stamp between them (the version that is put gets the record's stamp: an old body would be installed under the newer stamp, and a
  * deleted zone would come back).  Every writer of a record's stamp or existence holds one mutex for its step; the commit of a fetched body holds it from the check to the end of the install. */
 typedef struct { uint64_t gen, time; } db_stamp_t;
+/* 0.7 signer-wait: a body of the fetch stream that the loader marks KDB_ZF_SIGNER_WAIT while the record of the zone has the stamp *expect: the record is held for the signer, as a CHANGES entry with
+ * KDB_EF_HOLD holds it, when a signed version is here (the image, or the version in memory); true: held, the body is not installed.  false: nothing signed is here (or no such record): the body is
+ * read as it is. */
+bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *expect);
+/* ... unless a forced entry asked for that body (`karictl reload <zone> force`, `reload -force`: the operator wants the version as it is): true once for such a record (the mark is taken) */
+bool db_store_fetch_forced_take(const char *view, const char *zone);
 /* the stamp of the Backend's entry for the zone (the store's record, or the entry of a zone the store cannot name); *sid (may be NULL): its domain id.  false: there is no such entry (an unknown or deleted zone) */
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid);
 enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for */, DBC_GONE /* the entry is gone */ };

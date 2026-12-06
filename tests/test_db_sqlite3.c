@@ -3650,15 +3650,66 @@ static void test_signer_waiting_set(void) {
     kdb_enc_init(&x.enc);
     x.batch_kind = KDB_BATCH_STARTUP;
     idset_t w;
-    CHECK(signer_wait_set(&x, true, &w) == 0);
+    CHECK(signer_wait_set(&x, true, &w, true) == 0);
     CHECK_MSG(w.n == 3 && w.v[0] == 2 && w.v[1] == 3 && w.v[2] == 4, "%zu: %lld %lld %lld", w.n, w.n > 0 ? (long long)w.v[0] : -1LL, w.n > 1 ? (long long)w.v[1] : -1LL,
               w.n > 2 ? (long long)w.v[2] : -1LL);
     CHECK(idset_has(&w, 3) && !idset_has(&w, 1) && !idset_has(&w, 7) && !idset_has(NULL, 3));
     free(w.v);
     CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);                  /* (inside the caller's snapshot, as plan_diff() asks) */
-    CHECK(signer_wait_set(&x, false, &w) == 0 && w.n == 3);
+    CHECK(signer_wait_set(&x, false, &w, true) == 0 && w.n == 3);
     free(w.v);
     CHECK(db_driver_sqlite3.end_snapshot(c) == 0);
+    {   /* review 0.7: the signer's state of some zones (signer_state_of(), signer_state_in()), and the entries put off until it is read again (st_pend_flush()) */
+        const int64_t q[8] = { 7, 1, 4, 6, 5, 3, 2, 99 };             /* (any order) */
+        bool sg[8], row[8], wt[8];
+        CHECK(signer_state_of(&x, q, 8, true, sg, row, wt) == 0);
+        /* 7: the signer's, no row; 1: signed, not waiting; 4: changed after the signature; 6: a row, no metadata; 5: metadata 0; 3: never signed; 2: another serial; 99: none */
+        CHECK(sg[0] && !row[0] && !wt[0] && sg[1] && row[1] && !wt[1] && sg[2] && row[2] && wt[2] && !sg[3] && !wt[3] && !sg[4] && sg[5] && wt[5] && sg[6] && wt[6] && !sg[7] && !row[7] && !wt[7]);
+        {   /* signer_zones(): the zones with the metadata, the value as ids_are_signers() reads it (5 says 0); st_put_off() takes only them and the listed ones */
+            idset_t zs = { 0 };
+            CHECK(db_driver_sqlite3.begin_snapshot(c) == 0 && db_driver_sqlite3.signer_zones(c, signer_ids_cb, &zs) == 0 && db_driver_sqlite3.end_snapshot(c) == 0);
+            CHECK_MSG(zs.n == 5 && zs.v[0] == 1 && zs.v[1] == 2 && zs.v[2] == 3 && zs.v[3] == 4 && zs.v[4] == 7, "%zu", zs.n);
+            x.st.sig = &zs;
+            x.st.sig_known = true;
+            CHECK(st_put_off(&x, 4, true, false) && !st_put_off(&x, 6, true, false) && st_put_off(&x, 6, true, true));
+            x.st.sig_known = false;
+            CHECK(st_put_off(&x, 6, true, false) && !st_put_off(&x, 6, false, false));
+            x.st.sig = NULL;
+            free(zs.v);
+        }
+        vstate_t *pv = &io->vst[slot];
+        x.st.w_read = true;
+        x.batch_kind = KDB_BATCH_DIFF;                                 /* (a diff that keeps the holds: a listed zone stays held only without a state row) */
+        CHECK(st_pend_add(&x, 1, "w1.test", "w1.test.", 0, true, 1, 1, false, false) == 0);       /* signed and not changed since: goes out unheld */
+        CHECK(st_pend_add(&x, 4, "w4.test", "w4.test.", 0, true, 1, 1, false, false) == 0);       /* written after the signature: waits, held and listed */
+        CHECK(st_pend_add(&x, 7, "w7.test", "w7.test.", 0, true, 1, 1, true, false) == 0);        /* listed, the signer's, no state row: held */
+        CHECK(sigw_add(io, pv, 1, "w1.test") == 0);
+        CHECK(st_pend_add(&x, 1, "w1.test", "w1.test.", 0, true, 1, 1, true, false) == 0);        /* listed, signed, a row: released (taken off the list) */
+        CHECK(x.st.npend == 4);
+        CHECK(st_pend_flush(&x) == 0 && x.st.npend == 0);
+        CHECK(sigw_has(pv, 4) && sigw_has(pv, 7) && !sigw_has(pv, 1));
+        x.batch_kind = KDB_BATCH_AUTO;                                 /* (an auto batch: a listed zone of the signer stays held, row or not) */
+        CHECK(sigw_add(io, pv, 1, "w1.test") == 0);
+        CHECK(st_pend_add(&x, 1, "w1.test", "w1.test.", 0, true, 1, 1, true, false) == 0);
+        CHECK(st_pend_flush(&x) == 0 && sigw_has(pv, 1));
+        CHECK(st_pend_add(&x, 4, "w4.test", "w4.test.", 0, true, 1, 1, false, false) == 0);
+        ut_realloc_fail = 1;                                           /* (out of memory in the read of the state: an error, the entry is dropped with the load) */
+        CHECK(st_pend_flush(&x) == -1 && x.st.npend == 0);
+        ut_realloc_fail = 0;
+        db_driver_t d3 = db_driver_sqlite3;
+        d3.signer_state_in = NULL;                                     /* (a driver without the call: nothing waits, the metadata decides alone) */
+        x.drv = &d3;
+        CHECK(signer_state_of(&x, q, 8, true, sg, row, wt) == 0 && sg[0] && !wt[2] && !row[1] && !sg[3]);
+        x.drv = &db_driver_sqlite3;
+        sigw_free(pv);
+        free(x.st.pend);
+        x.st.pend = NULL;
+        x.st.cpend = 0;
+        kdb_enc_reset(&x.enc);
+        x.st.msg_open = false;
+        x.st.w_read = false;
+        x.batch_kind = KDB_BATCH_STARTUP;
+    }
     {   /* review 0.7: out of memory while the metadata X-KARIDNS-SIGNER is read is an error, not "none of them is the signer's" (the scan stopped with DB_STOPPED, which was taken
          * for an answer: the zones went out without KDB_EF_HOLD, and the Backend could take a version the signer had not signed) */
         int64_t ids[2] = { 2, 3 };
@@ -3669,7 +3720,7 @@ static void test_signer_waiting_set(void) {
         /* (signer_wait_set(): the realloc of the state rows first, idset_add_cb(), then the one of the metadata, signer_ids_cb(); each grows by 64 ids, so with the 3
          * waiting zones here each list has exactly one realloc: 2 is the metadata's.  More zones, or another growth step, change the count.) */
         ut_realloc_fail = 2;
-        CHECK(signer_wait_set(&x, true, &w) == SIGW_OOM && w.n == 0 && w.v == NULL);
+        CHECK(signer_wait_set(&x, true, &w, true) == SIGW_OOM && w.n == 0 && w.v == NULL);
         ut_realloc_fail = 0;
         zinfo_t zs[2];
         memset(zs, 0, sizeof(zs));
@@ -3685,20 +3736,20 @@ static void test_signer_waiting_set(void) {
         x.zones = NULL;
     }
     io->cfg.signer_wait = false;                                       /* signer-wait no: nothing waits */
-    CHECK(signer_wait_set(&x, true, &w) == 0 && w.n == 0 && w.v == NULL);
+    CHECK(signer_wait_set(&x, true, &w, true) == 0 && w.n == 0 && w.v == NULL);
     io->cfg.signer_wait = true;
     db_driver_t d2 = db_driver_sqlite3;
     d2.signer_waiting = sws_fail;                                      /* a read that fails: the error */
     x.drv = &d2;
-    CHECK(signer_wait_set(&x, true, &w) == -1 && w.n == 0 && w.v == NULL);
+    CHECK(signer_wait_set(&x, true, &w, true) == -1 && w.n == 0 && w.v == NULL);
     d2.signer_waiting = NULL;                                          /* a driver without it: nothing waits */
-    CHECK(signer_wait_set(&x, true, &w) == 0 && w.n == 0);
+    CHECK(signer_wait_set(&x, true, &w, true) == 0 && w.n == 0);
     x.drv = &db_driver_sqlite3;
     db_driver_sqlite3.close(c);
     c = open_driver(ppath, 0, err, sizeof(err), NULL);                 /* no karidns_signer_state: nothing waits */
     CHECK(c != NULL && db_driver_sqlite3.check_schema(c, NULL) == 0);
     x.conn = c;
-    CHECK(c && signer_wait_set(&x, true, &w) == 0 && w.n == 0);
+    CHECK(c && signer_wait_set(&x, true, &w, true) == 0 && w.n == 0);
     if (c) db_driver_sqlite3.close(c);
     x.conn = NULL;
 
