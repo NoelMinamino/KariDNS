@@ -79,6 +79,52 @@ static const struct { const char *line; size_t n; uint16_t must_have; } VALID[] 
     { "=a\\.b.example.com:192.0.2.10:300", 1, 1 },
 };
 
+/* external audit 2026-12 (F-65): the record builders took the arena_strdup() results into the records without a test; an arena whose pool is
+ * full (and that may not add another) gave NULL fields in a record of a parse that went on.  There is no hook in the arena: the pool is
+ * filled by hand so that it holds X more bytes and no pool can be added, and X is walked over the size of one line, so that each allocation
+ * of every builder is the first one that does not fit once.  The parse then fails, or every record it made is complete. */
+static void test_arena_exhaustion(void) {
+    printf("[TEST] tinydns: an arena without room for the next string never leaves a record with a NULL field...\n");
+    size_t failed = 0, parsed = 0;
+    for (size_t i = 0; i < N(VALID); i++) {
+        for (size_t room = 0; room <= 1024; room += 16) {
+            zone_arena_t a;
+            zone_arena_init(&a);
+            char *text = strdup(VALID[i].line);
+            assert(text && arena_alloc(&a, 16) != NULL);
+            a.current_pool_idx = a.current_pool_cap - room;          /* room bytes are left in the pool */
+            char *real_pool = a.data_pools[0];                         /* ... and no pool can be added: it is the last of the most there may be */
+            char **pools_v = realloc(a.data_pools, ZONE_ARENA_MAX_POOLS * sizeof(char *));
+            assert(pools_v);
+            for (int k = 0; k < ZONE_ARENA_MAX_POOLS - 1; k++) { pools_v[k] = malloc(16); assert(pools_v[k]); }
+            pools_v[ZONE_ARENA_MAX_POOLS - 1] = real_pool;
+            a.data_pools = pools_v;
+            a.data_pool_cap = ZONE_ARENA_MAX_POOLS;
+            a.data_pool_count = ZONE_ARENA_MAX_POOLS;
+            const char *zn[] = { "example.com." };
+            parse_error_t e;
+            memset(&e, 0, sizeof(e));
+            parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true,
+                                    .err_out = &e, .all_zone_names = zn, .all_zone_count = 1 };
+            int rc = parse_tinydns_data(text, strlen(text), &a, &ctx);
+            if (rc < 0) {
+                failed++;
+            } else {
+                parsed++;
+                for (size_t k = 0; k < a.count; k++) {
+                    const dns_record_t *r = &a.records[k];
+                    if (!r->name || !r->type || !r->ttl) { fprintf(stderr, "%s (room %zu): a record without a name, type or TTL\n", VALID[i].line, room); assert(0); }
+                    for (int j = 0; j < r->rdata_count; j++)
+                        if (!r->rdata[j]) { fprintf(stderr, "%s (room %zu): rdata[%d] is NULL\n", VALID[i].line, room, j); assert(0); }
+                }
+            }
+            free(text);
+            zone_arena_destroy(&a);
+        }
+    }
+    assert(failed > 0 && parsed > 0);                                  /* (both happened: the walk reached the allocations and the end) */
+}
+
 static void test_valid_lines(void) {
     printf("[TEST] tinydns: valid lines of every record type...\n");
     for (size_t i = 0; i < N(VALID); i++) {
@@ -660,6 +706,7 @@ int main(void) {
     printf("=== Starting tinydns Parser Path Coverage Tests ===\n");
     test_z_serial();
     test_valid_lines();
+    test_arena_exhaustion();
     test_fqdn_error_paths();
     test_generic_and_unknown();
     test_generic_known_types_agree();

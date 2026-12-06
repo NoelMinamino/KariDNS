@@ -736,6 +736,21 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **dag**: `+idnin` follows dig 9.20 (#197, #200).
 - **karidns-zone**: an import reports a record that cannot be encoded as an error instead of dropping it; RRSIG times are
   read by the parser's reader (no 31 February); `export --force` keeps the permission bits (#247).
+- **Zone parser**, external audit of 2026-12 (#415): a `\<newline>` inside the quoted right-hand side of `$GENERATE` is an error (it made more lines, records and
+  directives than the caps and `max-records` counted), and the text may make no more than twice the `max-records` of the zone and 64 Ki records while it is read (a line, `$GENERATE`, `$INCLUDE`; `too many records (limit N)`; a memory backstop: the exact limit is still checked after the records that are left out, as BIND counts); a parenthesis in a `$GENERATE` line is "unbalanced parentheses" as in BIND, and a `$$ORIGIN` owner is a name (`\$ORIGIN`), not a directive; `\#` with no length is an error (BIND refuses it; it was read as text RDATA); an error in a relative RDATA name
+  points at the name; a `(` left open by a `;` comment at the very end of the text is an error (the record was dropped and the zone was valid); an SOA in the `\#` form is read into its seven text fields (serial, timers, lint, UPDATE and transfers see the same record as for the text form), and a ZONEMD in the `\#` form is read from its octets (`karicheck zone` verified the text form only).
+- **Configuration**, external audit of 2026-12 (#415): a `key { }` or `control-channel { }` secret of white space only is an error (it decoded to a key of no octets, and
+  `karictl` and the TSIG check used it); a sample placeholder secret with white space round it is still the placeholder; the placeholder as the `tsig-key` of a zone is an
+  error like in an ACL; an `alerts { interval }` outside the range of a 32-bit number is an error without undefined behaviour.
+- **karicheck / karictl**, external audit of 2026-12 (#415): `karicheck zone` and `zones` skip a zone that has no file (forward, or a master without `file`) instead of opening
+  a file named `(null)`; `karictl stats <zone> [<view>]` refuses a name with white space or a control character (a newline made a second command) and a name too long for the
+  line, and prints no stack garbage when the server closes the connection; `karictl status` accepts the exact reply length only.
+- **dag / dnsqps**, external audit of 2026-12 (#415): `dag --replay` copies an NS target of 255 characters or more with its NUL and escapes the capture path in the JSON
+  summary (and a byte that is no UTF-8 as `\u00XX`); the CA files and client certificate of one line of a `dag -f` batch no longer carry over to the next line (a TLS context for each set of settings; a `+keepopen` connection is reused only for the same CA file, certificate, host name and kind: TCP, DoT, DoH); `dnsqps` frees a
+  lost query behind a young slot at the timeout, as it did before the IDs skipped busy slots.
+- **tinydns data / PowerDNS rows**, external audit of 2026-12 (#415): a tinydns record is never made with a NULL string when the arena is full (the parse fails); numbers
+  are read over their length; an escaped dot (`a\.b`) is no label border in the occlusion, empty-non-terminal and NSEC `ordername` code of a presigned zone, and a NUL octet in a
+  LUA string is `\000` in its row, not the end of the code.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

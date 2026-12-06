@@ -191,9 +191,12 @@ grep -q 'TCP:                  one query per connection; connections made' "$T/t
 "$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen --pipeline 16 -N 20000 -T 2 -c 4 --json > "$T/t2.json" 2>"$T/t2.err"; rc=$?
 d=$(jnum completed < "$T/t2.json")
 [ "$rc" -eq 0 ] && [ "${d:-0}" -ge 19000 ] 2>/dev/null && grep -q '"keepopen":true,"pipeline":16' "$T/t2.json" || fail "+tcp +keepopen --pipeline 16: exit $rc, completed ${d:-?} ($(head -1 "$T/t2.err"))"
-# open loop over TCP: the rate is kept
+# open loop over TCP: the rate is kept.  The token bucket of a worker holds max(2 * batch, rate / 100) tokens: 128 at -B 64 and 2000/s, 64 ms of the schedule.  Tokens earned in a
+# longer stall are lost (a late worker does not send a burst), so a run on a shared host (a sanitizer build on a macOS runner; 6 busy loops on a 6 CPU host gave 2717..2921 of 3000)
+# sends fewer than the 3000 when the worker was off the CPU for longer than the bucket.  The lower bound is two thirds: it still finds a rate that is not kept.  The 5000 qps check
+# below (Linux and FreeBSD only) and the closed-loop checks hold the rate itself.
 "$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen -Q 2000 -l 1.5 -T 1 -c 2 --json > "$T/t3.json" 2>/dev/null
-s=$(jnum sent < "$T/t3.json"); [ "${s:-0}" -ge 2800 ] && [ "${s:-0}" -le 3200 ] || fail "+tcp open loop: sent ${s:-?} for 2000/s over 1.5 s"
+s=$(jnum sent < "$T/t3.json"); [ "${s:-0}" -ge 2000 ] && [ "${s:-0}" -le 3200 ] || fail "+tcp open loop: sent ${s:-?} for 2000/s over 1.5 s"
 # the wait for the next send slot is a sleep, not a spin: 2000 qps over TCP on one thread uses a small part of a CPU (on Linux and FreeBSD, where the wait is in nanoseconds)
 case "$(uname -s)" in
 Linux|FreeBSD)
