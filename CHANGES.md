@@ -216,6 +216,13 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **Server core review, 0.7 batch** (#414): the routers' one-off NOTIFY socket takes only an IPv4 or IPv6 destination from a source of the
+  same family that is a NOTIFY source of the start-up configuration (a compromised Backend could have the router send an AF_UNIX
+  datagram to a local socket or bind any local address); started as root, a pid file or control socket whose checked directory
+  cannot be opened refuses the start instead of using the path, and a name directly in `/` or without a directory (a relative
+  `socket`: the working directory) gets the same check as any other (root-owned, not writable by group or other); the three descriptors of a started plugin are limited as every
+  other descriptor is, so a kernel without Capsicum (ENOSYS) no longer refuses every program zone; a UDP server socket no longer
+  logs a false `cap_fcntls_limit` error (its rights have no `CAP_FCNTL`, so there is nothing to limit).
 - **`karidns_auth.bump_serial()` checks the schema it is given in the catalog** (#413): it runs as the owner and accepted any schema with tables (or
   views) named `domains`, `records` and `karidns_schema_version`, the caller's temporary schema too, where a view can call a function of the caller
   that then ran with the owner's rights; any principal of the API role could do it. The three must now be permanent tables of the owner outside
@@ -449,6 +456,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Extended AXFR in: ECS_TRUSTED and TINYDNS_LOCDEF records are bounded and linear** (#416): at most 4096 trusted resolvers and 4096 tinydns
   locations (more ends the transfer, as for the tag definitions), the arrays grow geometrically, and the trusted resolvers are parsed once
   when the zone is made instead of the whole list again for every record (N records cost O(N^2)).
+- **Server core** (review, 0.7 batch, #414): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
+  and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
+  (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the
+  zones of the views fill a page exactly (the zones of the store in memory and the zones that left memory were skipped). A reconfig
+  skips an unchanged zone file only when it is the same file (device and inode) with the same size and mtime to the nanosecond: a file
+  rewritten in the same second, or another file of the same size and mtime that the zone names now, was not read. The hot list orders
+  zones of equal counts by view and zone name (the zone name was not compared). The cache manager, room on demand and the damaged-image
+  path read a zone's version in a read section of their own (a dynamic UPDATE could free it under them). PostgreSQL: a REPEATABLE READ
+  write transaction (the signer, `karidns-zone apply`) takes the zone's lock before its snapshot, so a second writer waits and sees the
+  first one's rows instead of failing with a serialization error or working on rows it did not see (a session-level lock: not
+  through PgBouncer in transaction pooling mode, see docs/karidns-zone.md).
 - **dag** (#410): `--replay --stop-after N` no longer hangs on a query file longer than the replay queue (the reading thread was blocked on the full queue and never
   woken when the workers stopped). An incremental IXFR answer ends at the second repeat of the new SOA (RFC 1995 section 4), as dig does, instead of at the
   first (the records of the addition blocks after the first one were never read; a whole zone answered to an IXFR still ends at the first repeat). The TCP retry
