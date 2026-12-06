@@ -66,13 +66,13 @@ export async function rrsetsPatch(ctx) {
   });
 }
 
-// A zone text goes to the zone-file parser of the server.  $INCLUDE is refused there (standard input has no directory).  $GENERATE is refused here: a line of 30
-// octets makes up to 100,000 records, so a text of a few megabytes could make more records than any host has memory for before a limit of the zone is checked.
-// It is refused wherever it stands (the parser also takes it after "(" or in quotes: gemini audit F-09); karidns-zone apply --max-records refuses it too and
-// bounds the records of the text (max-input-records), so a text of plain records cannot cost more than that either.
+// A zone text goes to the zone-file parser of the server.  $INCLUDE is refused there (standard input has no directory).  $GENERATE at the start of a line is
+// refused here, a friendly early answer (the directive, as BIND takes it); the bound itself is the parser's: karidns-zone apply --max-records (max-input-records)
+// stops reading a text that makes far more records ($GENERATE included) and refuses one over the limit, and the parser refuses $GENERATE after "(" or in
+// quotes as BIND does (gemini audit F-09).
 const NO_NUL = (text, pointer) => {
   if (text.includes('\0')) throw badRequest('the zone text has a NUL character', pointer);
-  if (/\$GENERATE\b/i.test(text)) throw badRequest('$GENERATE is not accepted: write the records out', pointer);
+  if (/(^|[\r\n])[ \t]*\$GENERATE\b/i.test(text)) throw badRequest('$GENERATE is not accepted: write the records out', pointer);
   return text;
 };
 

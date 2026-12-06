@@ -179,8 +179,8 @@ static void kz_usage(FILE *fp) {
         "                          the API, after a check run at the same generation)\n"
         "      --version-kind K    edit (default), template, import or rollback: the kind of the version row; --rollback-of N names the version a rollback restores\n"
         "      --comment TEXT      the comment of the version row (at most 1024 octets)\n"
-        "      --max-records N     refuse a change file or zone file of more than N records before it is parsed into the zone (and a zone file with\n"
-        "                          $GENERATE): the WebAdmin's bound on what one request may cost\n"
+        "      --max-records N     refuse a change file of more than N rr lines, or a zone file of more than N records (the zone\n"
+        "                          parser stops at N and as many again, at most 64 Ki more): the WebAdmin's bound on one request\n"
         "      --view, --reload, --strict, --verbose, --audit  as for import\n"
         "\n"
         "      --types-list        print the record types a change file may name (one per line, or in the JSON document) and exit\n"
@@ -878,75 +878,17 @@ static void kz_apply_json(const zi_result_t *res, int status, bool dry_run) {
     free(b.p);
 }
 
-/* --max-records (gemini audit F-09): the records of a zone text, counted before the zone parser builds them, so that a text of a few megabytes is refused
- * before it costs the memory of its records (the dry run of the WebAdmin's check costs some kilobytes a record).  The text is cut into the logical lines
- * the zone parser reads (RFC 1035 section 5.1: parentheses continue a line, ';' starts a comment, a quoted string and a backslash escape take the
- * next character literally); a logical line with a first field is one record, unless the field (without its quotes, escapes and an opening
- * parenthesis, which the parser also skips) starts with '$': a directive, no record.  $GENERATE makes records the count cannot see without
- * expanding them: it is refused.  -> the records, or (size_t)-1 for $GENERATE. */
-static size_t kz_text_records(const char *t, size_t len) {
+/* --max-records (gemini audit F-09): the rr lines of a change file, counted before it is parsed (one operation a line, the first field "rr";
+ * dns_zone_changes.c zc_parse()).  A zone text is bounded by the zone parser itself (zi_opts_t.max_input_records). */
+static size_t kz_change_rr_lines(const char *t, size_t len) {
     size_t n = 0;
-    int depth = 0;
-    bool inq = false, intok = false, have_first = false, first_done = false;
-    char first[10];
-    size_t fl = 0;
-    for (size_t i = 0; i <= len; i++) {
-        const char c = i < len ? t[i] : '\n';
-        if (c == '\n' && !inq && depth == 0) {                 /* the end of a logical line */
-            if (have_first) {
-                first[fl < sizeof(first) - 1 ? fl : sizeof(first) - 1] = '\0';
-                if (first[0] != '$') n++;
-                else if (fl == 9 && strncasecmp(first, "$GENERATE", 9) == 0) return (size_t)-1;
-            }
-            intok = have_first = first_done = false;
-            fl = 0;
-            continue;
-        }
-        if (c == '\\' && i + 1 < len) {                        /* an escaped character: part of the field (\$GENERATE is refused like $GENERATE) */
-            i++;
-            if (!inq) have_first = intok = true;
-            if (!first_done && have_first && fl < sizeof(first)) first[fl++] = t[i];
-            continue;
-        }
-        if (inq) {
-            if (c == '"') inq = false;
-            else if (!first_done && have_first && fl < sizeof(first)) first[fl++] = c;
-            continue;
-        }
-        if (c == ';') {                                       /* a comment, to the end of the line */
-            while (i + 1 < len && t[i + 1] != '\n') i++;
-            continue;
-        }
-        const bool space = c == ' ' || c == '\t' || c == '\r' || c == '\n';
-        if (space || c == '(' || c == ')') {
-            if (c == '(') depth++;
-            else if (c == ')' && depth > 0) depth--;
-            if (intok && have_first) first_done = true;
-            intok = false;
-            continue;
-        }
-        if (!have_first) have_first = true;
-        intok = true;
-        if (c == '"') {
-            inq = true;
-            continue;
-        }
-        if (!first_done && fl < sizeof(first)) first[fl++] = c;
+    for (size_t i = 0; i < len;) {
+        while (i < len && (t[i] == ' ' || t[i] == '\t')) i++;
+        if (i + 2 < len && t[i] == 'r' && t[i + 1] == 'r' && (t[i + 2] == ' ' || t[i + 2] == '\t')) n++;
+        const char *eol = memchr(t + i, '\n', len - i);
+        i = eol ? (size_t)(eol - t) + 1 : len;
     }
     return n;
-}
-
-/* --max-records: refuses (exit status 1, zone.limits) an input of more than the given number of records.  true: within the limit. */
-static bool kz_input_within(const kz_args_t *a, const char *shown, size_t records) {
-    if (!a->max_records) return true;
-    const unsigned long long max = strtoull(a->max_records, NULL, 10);
-    if (records == (size_t)-1) {
-        dns_diag(DIAG_ERROR, DC_ZONE_LIMITS, shown, 0, "%s: $GENERATE is not taken with --max-records (the records it makes are not counted before they are made)\n", shown);
-        return false;
-    }
-    if ((unsigned long long)records <= max) return true;
-    dns_diag(DIAG_ERROR, DC_ZONE_LIMITS, shown, 0, "%s: %zu records, more than --max-records %llu; nothing was read into the zone\n", shown, records, max);
-    return false;
 }
 
 static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
@@ -977,11 +919,14 @@ static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
             free(text);
             return 1;
         }
-        if (!kz_input_within(a, shown, kz_text_records(text, len))) {
+    } else {
+        const size_t rr = kz_change_rr_lines(text, len);
+        if (a->max_records && rr > strtoull(a->max_records, NULL, 10)) {
+            dns_diag(DIAG_ERROR, DC_ZONE_LIMITS, shown, 0, "%s: %zu rr lines, more than --max-records %s (the WebAdmin's max-input-records); nothing was written\n", shown,
+                     rr, a->max_records);
             free(text);
             return 1;
         }
-    } else {
         if (!zc_parse(text, len, zone, &ch, err, sizeof(err))) {
             dns_diag(DIAG_ERROR, DC_DB_APPLY_CHANGES, shown, 0, "%s: %s\n", shown, err);
             free(text);
@@ -989,13 +934,10 @@ static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
         }
         free(text);
         text = NULL;
-        if (!kz_input_within(a, shown, ch.n_rr)) {
-            zc_free(&ch);
-            return 1;
-        }
     }
     zi_opts_t o;
     kz_fill_opts(a, x, &o);
+    if (a->max_records) o.max_input_records = (size_t)strtoull(a->max_records, NULL, 10);
     o.serial = a->serial && kz_ieq(a->serial, "grow") ? ZI_SERIAL_GROW : a->serial && kz_ieq(a->serial, "keep") ? ZI_SERIAL_KEEP : ZI_SERIAL_INCREMENT;
     o.snapshot = true;
     if (a->dry_run || a->verbose) o.report = kz_report;

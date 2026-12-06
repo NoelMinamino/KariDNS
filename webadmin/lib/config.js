@@ -294,6 +294,12 @@ export function keepRestartKeys(running, next) {
     if (JSON.stringify(settings[k]) !== JSON.stringify(running.settings[k])) changed.push(k);
     settings[k] = running.settings[k];
   }
+  // TLS switched on or off needs a restart too (the server is made with or without it); a new certificate path while it stays on is read (reloadTls)
+  if (Boolean(settings['tls-cert']) !== Boolean(running.settings['tls-cert'])) {
+    changed.push('tls-cert');
+    settings['tls-cert'] = running.settings['tls-cert'];
+    settings['tls-key'] = running.settings['tls-key'];
+  }
   const sameDatasets = JSON.stringify([...next.datasets]) === JSON.stringify([...running.datasets]);
   if (!sameDatasets) changed.push('datasets');
   return { config: { ...next, settings, datasets: running.datasets }, changed };

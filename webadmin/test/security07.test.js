@@ -65,24 +65,27 @@ test('names of a body are converted only after the coarse authorization, and at 
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------- F-09
-test('$GENERATE is refused wherever it stands in a zone text, and karidns-zone gets --max-records', async () => {
+test('karidns-zone gets --max-records for every zone text; $GENERATE at the start of a line is refused early', async () => {
   const t = tools([entry('www.example.test.', 'A', null, ['300 A 192.0.2.1'])]);
   const d = await deploy({ run: t.run, settings: { 'karidns-zone': KZ } });
   try {
     await cast(d);
     const dom = d.as(await d.login('dom', 'dom password 12345'));
-    for (const line of ['($GENERATE 1-100000 h$ A 192.0.2.1)', '"$GENERATE" 1-100000 h$ A 192.0.2.1', 'x TXT "a" ; $generate in a comment too']) {
-      const r = await dom('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: `$ORIGIN example.test.\n${line}\n`, dry_run: true } });
+    for (const line of ['$GENERATE 1-100000 h$ A 192.0.2.1', '  $generate 1-100000 h$ A 192.0.2.1']) {
+      const r = await dom('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: `$ORIGIN example.test.\r\n${line}\n`, dry_run: true } });
       is(r, 400, 'bad-request');
       assert.match(r.body.detail, /\$GENERATE is not accepted/);
     }
     assert.equal(t.calls.length, 0);
-    is(await dom('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: '$ORIGIN example.test.\nwww 300 A 192.0.2.1\n', dry_run: true } }), 200);
-    assert.ok(t.calls.every((c) => c.argv.join(' ').includes('--max-records 20000')), JSON.stringify(t.calls.map((c) => c.argv)));
+    // the other spellings (refused by the zone parser, as BIND does) and the word in a comment go to the tool, with the bound
+    for (const line of ['($GENERATE 1-100000 h$ A 192.0.2.1)', '"$GENERATE" 1-100000 h$ A 192.0.2.1', 'www 300 TXT "a" ; $generate in a comment']) {
+      is(await dom('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: `$ORIGIN example.test.\n${line}\n`, dry_run: true } }), 200);
+    }
+    assert.ok(t.calls.length >= 3 && t.calls.every((c) => c.argv.join(' ').includes('--max-records 20000')), JSON.stringify(t.calls.map((c) => c.argv)));
   } finally { await d.close(); }
   // the refusal of karidns-zone for a text over the bound is a 422 with its code
   const over = makeRun(() => exit(1, { stdout: JSON.stringify({ ...applyDoc(), result: 'fail', apply: undefined,
-    messages: [{ severity: 'error', code: 'zone.limits', text: 'standard input: 20001 records, more than --max-records 20000; nothing was read into the zone', file: 'standard input', line: null }] }) }));
+    messages: [{ severity: 'error', code: 'zone.limits', text: 'standard input: 20001 records, more than --max-records 20000 (the WebAdmin\'s max-input-records); nothing was written', file: 'standard input', line: null }] }) }));
   const d2 = await deploy({ run: over.run, settings: { 'karidns-zone': KZ } });
   try {
     await cast(d2);
@@ -172,6 +175,8 @@ test('POST /grants: the authority first, then one 404 for a principal or policy 
   const n = await nobody(d);
   const g = (as, principal, policy) => as('POST', '/grants', { body: { principal, role: 'domain_master', zone: 'example.test', policy } });
   for (const [p, q] of [[c.root, c.all], [9999, c.all], [c.root, 9999]]) is(await g(n, p, q), 403, 'escalation');
+  // a dataset that is not there answers as one without a grant (it told which dataset names exist)
+  for (const dataset of ['main', 'nothere']) is(await n('POST', '/grants', { body: { principal: c.root, role: 'domain_master', dataset, zone: 'example.test', policy: c.all } }), 403, 'escalation');
   const dom = d.as(await d.login('dom', 'dom password 12345'));
   const missing = await g(dom, c.dom, 9999);
   const unseen = await g(dom, c.dom, c.all);

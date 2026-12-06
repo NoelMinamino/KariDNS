@@ -84,9 +84,15 @@ typedef struct {
      * refuses the zone: karicheck reports them as errors), and the owner and type of the first */
     bool include_refused;
     int diag_code;      /* the code of a failed parse more specific than zone.syntax (parse_error_t.diag_code), 0 = zone.syntax */
+    bool over_limit;    /* zrows_load_zone_text_max: the parse stopped at the backstop of max_records (the text has far more records) */
 } zrows_info_t;
 bool zrows_load_zone_text(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                           size_t apex_cap, zrows_info_t *info, char *err, size_t errlen);
+/* The same with the max-records of the zone parser (parse_context_t.max_records, 0 = none): the parse stops at its backstop (the limit and as many
+ * again, at most 64 Ki more; $GENERATE and $INCLUDE too), info->over_limit says so.  The exact limit is the caller's, on arena->count after the
+ * records out of the zone are dropped (zone_arena_check_limits()), as the server counts. */
+bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
+                              size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen);
 /* mtime: the SOA serial of a . line (the file's mtime; 0 = the time of the load) */
 bool zrows_load_tinydns_text(const char *text, size_t len, const char *path, time_t mtime, const char *apex_override, const char *const *zones, int nzones,
                              zone_arena_t *arena, char *apex_out, size_t apex_cap, zrows_info_t *info, char *err, size_t errlen);

@@ -436,6 +436,8 @@ export async function grantCreate(ctx) {
     if (body.role === 'subdomain_master' && body.suffix === undefined) throw badRequest('a subdomain master needs a suffix', '/suffix');
     if (body.role === 'domain_master' && body.suffix !== undefined) throw badRequest('a domain master has no suffix', '/suffix');
     ds = body.dataset === undefined && app.datasets.length === 1 ? app.datasets[0] : app.dataset(body.dataset);
+    // (to a principal that is no global master a dataset that is not there is refused like one it holds no grant in: the name tells nothing)
+    if (!ds && !isGlobal(auth.grants)) throw forbidden(ESCALATION, 'escalation');
     if (!ds) throw badRequest(body.dataset === undefined ? 'the dataset is required' : 'no such dataset', '/dataset');
     try { zone = canonicalZone(body.zone); } catch (e) { throw badRequest(e.message, '/zone'); }
     if (body.suffix !== undefined) {

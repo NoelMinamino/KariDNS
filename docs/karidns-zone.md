@@ -295,7 +295,7 @@ A line that is neither `a` nor `u`, a TAB and a name of 1 to 1024 octets, or mor
 : The kind of the version row (`create` is chosen by `--create`), the version a rollback restores (needed with `rollback`, an error otherwise), and the comment (at most 1024 octets).
 
 `--max-records N` (apply)
-: Refuse (exit status 1, `zone.limits`) a change file of more than N `rr` lines, or a zone file of more than N records, before it is parsed into a zone; a zone file with `$GENERATE` is refused too (its records cannot be counted before they are made). The records of a zone file are counted on its logical lines (RFC 1035 section 5.1: parentheses, comments, quoted strings): each one whose first field does not start with `$` is a record. The WebAdmin passes its `max-input-records` (0.7): a dry run costs some kilobytes of memory a record.
+: Bound the input of the run (exit status 1, `zone.limits`, nothing written): a change file of more than N `rr` lines is refused before it is parsed; a zone file is read by the zone parser with N as its `max-records` (it stops at N and as many again, at most 64 Ki more, `$GENERATE` and `$INCLUDE` included), and refused when it has more than N records after the records out of the zone are dropped, as the server counts. It bounds the input, not the zone (the zone read back keeps the limits of the configuration). The WebAdmin passes its `max-input-records` (0.7): a dry run costs some kilobytes of memory a record.
 
 `--types-list`
 : Print the record types a change file may name and exit.

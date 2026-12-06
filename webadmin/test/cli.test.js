@@ -505,12 +505,13 @@ test('the server: SIGHUP keeps what is used once at the start (the tools, the da
   const p = main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps });
   await sleep(50);
   const before = { ...app.settings };
-  extra = { 'karidns-zone': '/tmp/another-karidns-zone', 'sqlite-file': '/tmp/another.sqlite3', workers: before.workers + 1, 'rate-api': 77, 'max-input-records': 500 };
+  extra = { 'karidns-zone': '/tmp/another-karidns-zone', 'sqlite-file': '/tmp/another.sqlite3', workers: before.workers + 1, 'rate-api': 77, 'max-input-records': 500,
+    'tls-cert': '/tmp/cert.pem', 'tls-key': '/tmp/key.pem' };
   f.proc.emit('SIGHUP');
-  for (const k of ['karidns-zone', 'sqlite-file', 'workers']) assert.equal(app.settings[k], before[k], k);
+  for (const k of ['karidns-zone', 'sqlite-file', 'workers', 'tls-cert', 'tls-key']) assert.equal(app.settings[k], before[k], k);
   assert.equal(app.settings['rate-api'], 77);
   assert.equal(app.settings['max-input-records'], 500);
-  assert.ok(f.log.lines.includes('warn the configuration changes sqlite-file, karidns-zone, workers: that needs a restart, the running values stay until then'), f.log.lines.join('|'));
+  assert.ok(f.log.lines.includes('warn the configuration changes sqlite-file, karidns-zone, workers, tls-cert: that needs a restart, the running values stay until then'), f.log.lines.join('|'));
   assert.ok(f.log.lines.includes('info the configuration was read again'));
   f.proc.emit('SIGTERM');
   assert.equal(await p, 0);

@@ -365,7 +365,7 @@ aexp "--create --zone-file" 0 --create --type MASTER --principal 5 --zone-file "
 same "...the zone, its serial and its version 1 (kind create)" "$(q "SELECT type FROM domains WHERE name = 'made.test'")$(serial made.test)|$(q "SELECT kind FROM karidns_zone_versions v JOIN domains d ON d.id = v.domain_id WHERE d.name = 'made.test'")" "MASTER4|create"
 aexp "--create --zone-file of a zone that is there" 1 --create --zone-file "$T/made.zone" made.test
 
-echo "-- --max-records: the records of the input counted before it is parsed (0.7, the WebAdmin's max-input-records)"
+echo "-- --max-records: the records of the input, counted by the zone parser (0.7, the WebAdmin's max-input-records)"
 run "--max-records x" 2 apply --no-config --sqlite3 "$DB" --max-records x --zone-file "$T/made.zone" made.test
 run "--max-records 0" 2 apply --no-config --sqlite3 "$DB" --max-records 0 --zone-file "$T/made.zone" made.test
 run "--max-records on import" 2 import --no-config --sqlite3 "$DB" --max-records 5 example.test "$T/made.zone"
@@ -374,16 +374,26 @@ printf '$ORIGIN example.test.\n$TTL 60\n@ IN SOA ns1 hostmaster ( 20 7200\n  360
 aexp "a zone text of 5 records within --max-records 5" 0 --dry-run --max-records 5 --zone-file "$T/mr.zone" example.test
 aexp "...over --max-records 4" 1 --dry-run --json --max-records 4 --zone-file "$T/mr.zone" example.test
 outhas "...zone.limits" "zone.limits"
-outhas "...names the count" "5 records, more than --max-records 4"
-for g in '$GENERATE 1-3 h$ A 192.0.2.1' '($GENERATE 1-3 h$ A 192.0.2.1)' '"$GENERATE" 1-3 h$ A 192.0.2.1' '$generate 1-3 h$ A 192.0.2.1' '\$GENERATE 1-3 h$ A 192.0.2.1'; do
-    { printf '$ORIGIN example.test.\n$TTL 60\n'; printf '%s\n' "$g"; } > "$T/mr-gen.zone"
-    aexp "$g with --max-records is refused" 1 --dry-run --json --max-records 100000 --zone-file "$T/mr-gen.zone" example.test
-    outhas "...says why" 'GENERATE is not taken with --max-records'
-done
-printf 'rr a.example.test. 60 A 192.0.2.1\nrr b.example.test. 60 A 192.0.2.2\nrr c.example.test. 60 A 192.0.2.3\n' > "$CH"
+outhas "...names the count and max-input-records" "5 records, more than --max-records 4 (the WebAdmin's max-input-records)"
+printf 'x.other.test. IN A 192.0.2.9\n' >> "$T/mr.zone"
+aexp "...a record out of the zone is not counted (it is dropped, as the server counts)" 0 --dry-run --max-records 5 --zone-file "$T/mr.zone" example.test
+{ printf '$ORIGIN example.test.\n$TTL 60\n@ IN SOA ns1 hostmaster 20 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n'; printf '$GENERATE 1-100 h$ A 192.0.2.1\n'; } > "$T/mr-gen.zone"
+aexp "\$GENERATE: 103 records over --max-records 100" 1 --dry-run --json --max-records 100 --zone-file "$T/mr-gen.zone" example.test
+outhas "...counted exactly" "103 records, more than --max-records 100"
+aexp "...far over --max-records 10: the parser stops" 1 --dry-run --json --max-records 10 --zone-file "$T/mr-gen.zone" example.test
+outhas "...zone.limits" "zone.limits"
+outhas "...says so" "far more records than --max-records 10"
+aexp "...within --max-records 103" 0 --dry-run --max-records 103 --zone-file "$T/mr-gen.zone" example.test
+# inputs a separate counter could miscount: records separated by CR alone, a directive with an open parenthesis; the parser is the one that counts
+perl -e 'print "\$ORIGIN example.test.\n\$TTL 60\n\@ IN SOA ns1 hostmaster 20 7200 3600 1209600 300\n\@ IN NS ns1\n"; print map { "h$_ IN A 192.0.2.1\r" } 1 .. 200000; print "\n"' > "$T/mr-cr.zone"
+aexp "records separated by CR alone, over --max-records 100, are refused" 1 --dry-run --json --max-records 100 --zone-file "$T/mr-cr.zone" example.test
+perl -e 'print "\$ORIGIN example.test.\n\$TTL 60\n\@ IN SOA ns1 hostmaster 20 7200 3600 1209600 300\n\@ IN NS ns1\n\$LOCATION-TAG x ( 192.0.2.0/24 ; )\n"; print map { "h$_ IN A 192.0.2.1\n" } 1 .. 200000' > "$T/mr-loc.zone"
+aexp "a \$LOCATION-TAG with a parenthesis and 200000 records after it, over --max-records 100, is refused" 1 --dry-run --json --max-records 100 --zone-file "$T/mr-loc.zone" example.test
+printf 'rr a.example.test. 60 A 192.0.2.1\nrr b.example.test. 60 A 192.0.2.2\n  rr c.example.test. 60 A 192.0.2.3\n# rr d.example.test. 60 A 192.0.2.4\n' > "$CH"
 aexp "a change file of 3 rr lines within --max-records 3" 0 --dry-run --max-records 3 --changes "$CH" example.test
 aexp "...over --max-records 2" 1 --dry-run --json --max-records 2 --changes "$CH" example.test
 outhas "...zone.limits" "zone.limits"
+outhas "...before it is parsed" "3 rr lines, more than --max-records 2"
 
 echo "-- the retention of the versions"
 q "DROP TRIGGER karidns_zone_versions_prune; CREATE TRIGGER karidns_zone_versions_prune AFTER INSERT ON karidns_zone_versions BEGIN DELETE FROM karidns_zone_version_rrsets WHERE version_id IN (SELECT id FROM karidns_zone_versions WHERE domain_id = NEW.domain_id AND version <= NEW.version - 3); DELETE FROM karidns_zone_versions WHERE domain_id = NEW.domain_id AND version <= NEW.version - 3; END" >/dev/null
