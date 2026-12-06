@@ -54,9 +54,11 @@ export function principalsView(ctx, { query }, kind) {
         if (password) body.password = password.input.value;
         try {
           const r = await api.post('/principals', body);
+          if (!alive) return;                      // (left meanwhile: the person is not taken back, and the flash is not left for another screen)
           ctx.flash = t('admin.created', { name: r.principal.name });
           router.go('admin-principal', { id: String(r.principal.id) });
         } catch (e) {
+          if (!alive) return;
           const map = { '/name': name, '/display_name': display, '/email': email };
           if (password) map['/password'] = password;
           const loose = e.errors?.length ? placeOnFields(e.errors, map) : [];
@@ -243,7 +245,7 @@ export function grantsView(ctx, { query }) {
     Promise.all([api.get('/rr-policies', { query: { limit: 500 } }), api.get('/datasets')]).then(([p, d]) => {
       if (!alive) return;
       fill(formBox, h('section', { class: 'card', 'aria-labelledby': 'gf-title' }, h('h2', { id: 'gf-title' }, t('grants.new')),
-        grantForm(ctx, { policies: p.policies, datasets: d.datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], own: null, onDone: load }).node));
+        grantForm(ctx, { policies: p.policies, datasets: d.datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], onDone: load }).node));
     }, (e) => { if (alive) fill(formBox, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e))); });
   }
   return { node: adminFrame(ctx, 'admin-grants', h('section', { class: 'card', 'aria-labelledby': 'gl-title' }, h('h2', { id: 'gl-title' }, t('admin.grants')), box), formBox), dispose() { alive = false; } };

@@ -4,7 +4,7 @@
 
 import { h, openDialog } from '../dom.js';
 import { render } from '../format.js';
-import { field, select, message, problemText } from '../widgets.js';
+import { field, select, message, problemText, busy } from '../widgets.js';
 import { absName, relName, recordLines, recordsText, rdataOf, expectOf, ttlRange } from '../zonelib.js';
 import { replaceEntry, addEntry, deleteEntry, soaEntry } from '../draft.js';
 import { idnHint, asciiOf } from '../idnui.js';
@@ -34,10 +34,11 @@ export function openEditor(ctx, { kind, zone, info, draft, types, rr, entry }) {
   const dlg = h('dialog', { class: 'modal wide', 'aria-labelledby': 'edit-title' },
     h('h2', { id: 'edit-title' }, t(adding ? 'edit.title-add' : kind === 'soa' ? 'edit.title-soa' : 'edit.title'), ...(adding ? [] : [' ', h('code', null, render(relName((rr ?? entry).name, zone))), ' ', render((rr ?? entry).type)])), form);
 
-  if (name) idnHint(ctx, name, (s) => absName(s, zone));
+  const hint = name ? idnHint(ctx, name, (s) => absName(s, zone)) : null;
+  dlg.addEventListener('close', () => hint?.dispose());
+  ctx.ownDialog?.(dlg);                                // (the page closes it when the view is left, or the person signs out: it must not write into the next one's draft)
 
-  form.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
+  async function submit() {
     for (const f of [name, typeText, ttl, records]) f?.setError(null);
     err.set(null);
     let owner = null;
@@ -46,6 +47,7 @@ export function openEditor(ctx, { kind, zone, info, draft, types, rr, entry }) {
       if (owner === null) { name.setError(t('edit.bad-name')); name.focus(); return; }
       // (a U-label: the draft holds the A-labels the service stores, so that it meets the RRset of that name)
       if (/[^\x00-\x7f]/.test(owner)) try { owner = await asciiOf(ctx, owner); } catch (e) { name.setError(problemText(ctx.i18n, e)); name.focus(); return; }
+      if (!dlg.open) return;                           // (cancelled, or closed with the view, while the service answered: nothing is put into the draft)
     }
     const type = adding ? (typeSel ? typeSel.input.value : typeText.input.value.trim().toUpperCase()) : (rr ?? entry).type;
     if (adding && !/^[A-Z][A-Z0-9-]{0,31}$/.test(type)) { typeText.setError(t('edit.bad-type')); typeText.focus(); return; }
@@ -60,6 +62,10 @@ export function openEditor(ctx, { kind, zone, info, draft, types, rr, entry }) {
     else if (kind === 'soa') draft.put({ ...soaEntry(rr, lines), ttl: seconds });
     else draft.put(replaceEntry(rr, seconds, lines, expectOf(rr)));
     dlg.close();
+  }
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    busy(ok, submit);
   });
   openDialog(dlg);
   (name ?? ttl).focus();

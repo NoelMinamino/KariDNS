@@ -6,7 +6,8 @@
 //   writes last_seen at most once a minute, so the countdown ends a minute early.  With a short idle time (the person's own choice on the account screen, or a low
 //   session-idle) both scale down: leadTimes() below.
 // - Logout, and "log out everywhere", tell the other tabs through a BroadcastChannel; they go to the sign-in screen.
-// - A 401 anywhere asks the app to sign in again over the current screen (reauth); the answer says whether it was the same principal.
+// - A 401 anywhere asks the app to sign in again over the current screen (reauth); the answer says whether it was the same principal ('external': a sign-in or sign-out in
+//   another tab settled the question, the dialog was closed without an answer).
 
 export const CHANNEL = 'karidns-webadmin';
 export const WARN_BEFORE_MS = 120000;
@@ -197,7 +198,7 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
     st.pending = reauthHandler().then((outcome) => {
       st.pending = null;
       if (outcome === 'cancel') setOut('out');
-      else emit('reauthenticated', outcome);
+      else if (outcome !== 'external') emit('reauthenticated', outcome);   // ('external': a sign-in or sign-out in another tab settled it, 'change' has told the app)
       return outcome;
     });
     return st.pending;

@@ -148,7 +148,8 @@ export function principalView(ctx, { params }) {
     (ctx.providers?.() ?? Promise.resolve([])).then((list) => {
       if (!alive) return;
       if (list.length === 0) { fill(slot, link ? null : h('p', { class: 'hint' }, t('admin.oidc-no-providers'))); return; }
-      const which = select({ label: t('admin.oidc-provider'), name: 'provider', value: link?.issuer ?? list[0].issuer, options: list.map((x) => ({ value: x.issuer, label: plain(x.label) })) });
+      // (the issuer the user is linked to may no longer be a provider of the service: a select with no option for its value would send '' and be refused)
+      const which = select({ label: t('admin.oidc-provider'), name: 'provider', value: list.some((x) => x.issuer === link?.issuer) ? link.issuer : list[0].issuer, options: list.map((x) => ({ value: x.issuer, label: plain(x.label) })) });
       const subject = field({ label: t('admin.oidc-subject'), name: 'subject', value: '', required: true, maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('admin.oidc-subject-hint') });
       const submit = h('button', { type: 'submit' }, t('admin.oidc-link'));
       const form = h('form', { class: 'stack', novalidate: true }, h('h3', null, t('admin.oidc-link')), which.node, subject.node, link ? h('p', { class: 'hint' }, t('admin.oidc-change-note')) : null, h('div', { class: 'actions' }, submit));
@@ -163,7 +164,8 @@ export function principalView(ctx, { params }) {
             await api.put(`/principals/${id}/oidc`, { issuer: which.input.value, subject: s });
             await say(t('admin.oidc-linked'));
           } catch (e) {
-            if (e.status === 409 || e.status === 400) subject.setError(i18n.errorText(e)); else err.setNodes(...problemNodes(i18n, e));
+            // (a refusal of the provider is not about the subject: it is shown under the form, as the service words it)
+            if ((e.status === 409 || e.status === 400) && !e.errors?.some((x) => x.pointer === '/issuer')) subject.setError(i18n.errorText(e)); else err.setNodes(...problemNodes(i18n, e));
           }
         });
       });
@@ -222,7 +224,7 @@ export function principalView(ctx, { params }) {
     return h('section', { class: 'card', 'aria-labelledby': 'gt-title' }, h('h2', { id: 'gt-title' }, t('admin.p-grants')),
       grantsTable(ctx, list, { who: false, onDeleted: () => say(t('grants.deleted')) }),
       h('h3', null, t('grants.new')),
-      grantForm(ctx, { policies, datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], principal: { id: p.id, name: p.name }, own: null, onDone: () => say(t('grants.added')) }).node);
+      grantForm(ctx, { policies, datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], principal: { id: p.id, name: p.name }, onDone: () => say(t('grants.added')) }).node);
   }
 
   function danger(p) {
@@ -232,9 +234,11 @@ export function principalView(ctx, { params }) {
         err.set(null);
         try {
           await api.del(`/principals/${id}`);
+          if (!alive) return;
           ctx.flash = t('admin.deleted', { name: plain(p.name) });
           router.go(p.kind === 'user' ? 'admin-users' : 'admin-groups');
         } catch (e) {
+          if (!alive) return;
           err.setNodes(...problemNodes(i18n, e));
         }
       } })), err.node);

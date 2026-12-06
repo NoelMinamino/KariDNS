@@ -3,7 +3,7 @@
 // the service's (403 `escalation`); the page only offers what is likely to be accepted and shows the refusal.
 
 import { h, link, fill } from '../dom.js';
-import { render, timeNode } from '../format.js';
+import { render, plain, timeNode } from '../format.js';
 import { field, select, message, problemNodes, confirmButton, busy } from '../widgets.js';
 import { placeOnFields } from '../pointer.js';
 import { lookupPrincipal, policyWithin } from '../adminlib.js';
@@ -55,19 +55,21 @@ export function grantsTable(ctx, grants, o) {
 //   roles         the roles offered
 //   principal     { id, name } when the grant is for a known principal (the field is not shown)
 //   zone, dataset the zone (and dataset) when fixed (a zone's page)
-//   own           the policy a grant must stay within (a domain master), or null
+//   owns          the policies of the domain-master grants the person holds on the zone (a domain master): a policy is offered when it is no wider than one of them (the rule of
+//                 perm.js mayGrant: any grant of the person will do); null for no limit
 //   onDone()      after a grant was made
 export function grantForm(ctx, o) {
   const { api, i18n } = ctx;
   const t = i18n.t;
-  const usable = o.own ? o.policies.filter((p) => policyWithin(p, o.own)) : o.policies;
+  const limited = Array.isArray(o.owns) && o.owns.length > 0;
+  const usable = limited ? o.policies.filter((p) => o.owns.some((sup) => policyWithin(p, sup))) : o.policies;
   const who = o.principal ? null : field({ label: t('grants.f-principal'), name: 'principal', required: true, maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('grants.f-principal-hint') });
   const role = select({ label: t('grants.f-role'), name: 'role', options: o.roles.map((r) => ({ value: r, label: t(`role.${r}`) })), value: o.roles[o.roles.length > 1 ? 1 : 0] });
   const dataset = !o.dataset && o.datasets.length > 1 ? select({ label: t('grants.f-dataset'), name: 'dataset', options: o.datasets.map((d) => ({ value: d.name, label: d.name })), value: o.datasets[0].name }) : null;
   const zone = o.zone ? null : field({ label: t('grants.f-zone'), name: 'zone', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('grants.f-zone-hint') });
   const suffix = field({ label: t('grants.f-suffix'), name: 'suffix', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('grants.f-suffix-hint') });
-  const policy = select({ label: t('grants.f-policy'), name: 'policy', options: usable.map((p) => ({ value: String(p.id), label: p.name })), value: usable.length ? String(usable[0].id) : '' });
-  const policyHint = h('p', { class: 'hint' }, o.own ? t('grants.f-policy-own') : t('grants.f-policy-any'));
+  const policy = select({ label: t('grants.f-policy'), name: 'policy', options: usable.map((p) => ({ value: String(p.id), label: plain(p.name) })), value: usable.length ? String(usable[0].id) : '' });
+  const policyHint = h('p', { class: 'hint' }, limited ? t('grants.f-policy-own') : t('grants.f-policy-any'));
   const policyInfo = h('p', { class: 'hint' });
   const err = message('error');
   const ok = message('status');

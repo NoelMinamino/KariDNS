@@ -2,9 +2,9 @@
 // defaults of the form's), or a zone text (a file or pasted).  The dry run shows the whole new zone; the commit makes it and goes to its page.
 
 import { h, fill, link } from '../dom.js';
-import { render } from '../format.js';
-import { field, select, message, problemNodes } from '../widgets.js';
-import { datasetPath, absName, recordLines, parseRecordLine, PRIMARY_KINDS, kindLabel } from '../zonelib.js';
+import { render, plain } from '../format.js';
+import { field, select, message, problemNodes, isGlobal } from '../widgets.js';
+import { datasetPath, absName, zoneAbs, recordLines, parseRecordLine, PRIMARY_KINDS, kindLabel } from '../zonelib.js';
 import { placeOnFields } from '../pointer.js';
 import { changeFlow } from './change.js';
 import { zoneTextInput } from './zonetext.js';
@@ -31,10 +31,13 @@ export function zoneCreateView(ctx, { params }) {
   const { api, i18n, router } = ctx;
   const t = i18n.t;
   const ds = params.ds;
+  // (the link is drawn for global masters only; a person who comes by the address gets the notice, not a form the service refuses with 403)
+  if (!isGlobal(ctx)) return { node: h('section', { class: 'card' }, h('h1', null, t('create.title', { ds: plain(ds) })), h('p', { class: 'notice' }, t('create.global-only')), h('p', null, link(router.href('zones'), null, t('create.back')))) };
   const body = h('div', { class: 'stack' });
   const root = h('section', { class: 'card', 'aria-labelledby': 'create-title' }, h('h1', { id: 'create-title' }, t('create.title', { ds })), body);
   let alive = true;
   let flow = null;
+  let hint = null;
 
   async function load() {
     let templates = [];
@@ -50,10 +53,10 @@ export function zoneCreateView(ctx, { params }) {
 
   function draw(templates) {
     const name = field({ label: t('create.name'), name: 'name', required: true, maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('create.name-hint') });
-    idnHint(ctx, name);
+    hint = idnHint(ctx, name);
     const kind = select({ label: t('create.kind'), name: 'type', options: PRIMARY_KINDS.map((k) => ({ value: k, label: kindLabel(t, k) })), value: 'NATIVE', hint: t('kind.hint') });
     const how = select({ label: t('create.how'), name: 'how', options: [{ value: 'form', label: t('create.how-form') }, { value: 'template', label: t('create.how-template') }, { value: 'text', label: t('create.how-text') }], value: 'form' });
-    const tplSel = select({ label: t('create.template'), name: 'template', options: templates.map((x) => ({ value: x.name, label: x.name })), value: templates[0]?.name });
+    const tplSel = select({ label: t('create.template'), name: 'template', options: templates.map((x) => ({ value: x.name, label: plain(x.name) })), value: templates[0]?.name });
     const tplErr = message('error');
     const tplInfo = h('p', { class: 'hint' });
     const mname = field({ label: t('create.mname'), name: 'mname', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('create.mname-hint') });
@@ -84,11 +87,8 @@ export function zoneCreateView(ctx, { params }) {
     for (const k of SOA_FIELDS) fields[`/soa/${k}`] = nums[k];
     fields['/soa'] = mname;
 
-    // the name of the zone being made, absolute: the records of the extra box are relative to it
-    const zoneName = () => {
-      const n = name.input.value.trim().toLowerCase().replace(/\.$/, '');
-      return n === '' ? '.' : `${n}.`;
-    };
+    // the name of the zone being made, absolute: the records of the extra box are relative to it (the dots of UTS #46 are dots, F-88)
+    const zoneName = () => zoneAbs(name.input.value);
 
     function request(dry, v) {
       const b = { name: name.input.value.trim(), type: kind.input.value };
@@ -144,7 +144,7 @@ export function zoneCreateView(ctx, { params }) {
       check,
       run: (dry, v) => api.post(`${datasetPath(ds)}/zones`, request(dry, v)),
       place: (errs) => placeOnFields(errs, fields),
-      onCommitted: (r) => router.go('zone', { ds, zone: r.zone }),
+      onCommitted: (r) => { if (alive) router.go('zone', { ds, zone: r.zone }); },   // (left while it was made: the person is not taken to the new zone)
     });
     for (const f of [name, mname, rname, ns, more, ...Object.values(nums)]) f.input.addEventListener('input', () => flow.invalidate());
     text.node.addEventListener('input', () => flow.invalidate());
@@ -153,5 +153,5 @@ export function zoneCreateView(ctx, { params }) {
   }
 
   load();
-  return { node: root, dispose() { alive = false; flow?.dispose(); } };
+  return { node: root, dispose() { alive = false; flow?.dispose(); hint?.dispose(); } };
 }

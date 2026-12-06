@@ -89,7 +89,12 @@ export function makeFiles(dir) {
 // A running deployment: { app, backend, server, base, dir, request(), login(), close() }.  settings: more (or other) lines of the configuration; now: a clock.
 export async function deploy({ settings, now, run = runChild, key = Buffer.alloc(32, 7), ui = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-'));
-  makeFiles(dir);
+  try {
+    makeFiles(dir);
+  } catch (e) {
+    rmDir(dir);                                                 // (a deployment that cannot be made leaves no directory behind)
+    throw e;
+  }
   const config = parseConfig(confText(dir, settings));
   config.settings.listen = '127.0.0.1:0';                       // any free port (the file format takes 1 to 65535)
   config.settings['scrypt-ln'] = 10;                         // the file format takes 14 to 20; 10 is enough to test with

@@ -74,7 +74,15 @@ function templateForm(ctx, tpl, { onSaved }) {
     h('fieldset', null, h('legend', null, t('tpl.f-soa')), h('p', { class: 'hint' }, t('tpl.f-soa-hint')), h('div', { class: 'grid' }, SOA_FIELDS.map((k) => soa[k].node))),
     records.node, err.node, ok.node, h('div', { class: 'actions' }, check, save), out);
 
+  // (the check and the save are one request at a time: both buttons share the form and the answers would draw over each other)
+  let running = false;
   async function send(dry) {
+    if (running) return;
+    running = true;
+    try { await run(dry); } finally { running = false; }
+  }
+
+  async function run(dry) {
     err.set(null);
     ok.set(null);
     fill(out);
@@ -161,6 +169,7 @@ export function templateView(ctx, { params }) {
     const parts = [info];
     if (isGlobal(ctx)) {
       const form = templateForm(ctx, tpl, { onSaved: (saved, warnings) => {
+        if (!alive) return;                      // (left while it was saved: no flash for the next screen, no redraw of whatever is there now)
         ctx.flash = warnings > 0 ? t('tpl.saved-warnings', { count: warnings }) : t('tpl.saved');
         ctx.announce(t('tpl.saved'));
         router.refresh();
@@ -170,9 +179,11 @@ export function templateView(ctx, { params }) {
         del.set(null);
         try {
           await api.del(`/templates/${tpl.id}`);
+          if (!alive) return;
           ctx.flash = t('tpl.deleted', { name: plain(tpl.name) });
           router.go('templates');
         } catch (e) {
+          if (!alive) return;
           del.setNodes(...problemNodes(i18n, e));
         }
       } });
@@ -193,9 +204,11 @@ export function templateNewView(ctx) {
   const t = i18n.t;
   const back = link(router.href('templates'), null, t('tpl.back'));
   if (!isGlobal(ctx)) return { node: h('section', { class: 'card' }, h('h1', null, t('tpl.new')), h('p', { class: 'notice' }, t('tpl.global-only')), h('p', null, back)) };
+  let alive = true;
   const form = templateForm(ctx, null, { onSaved: (saved, warnings) => {
+    if (!alive) return;
     ctx.flash = warnings > 0 ? t('tpl.saved-warnings', { count: warnings }) : t('tpl.saved');
     router.go('template', { id: String(saved.id) });
   } });
-  return { node: h('section', { class: 'card', 'aria-labelledby': 'tpl-new' }, h('h1', { id: 'tpl-new' }, t('tpl.new')), h('p', null, t('tpl.new-text')), form.node, h('p', null, back)) };
+  return { node: h('section', { class: 'card', 'aria-labelledby': 'tpl-new' }, h('h1', { id: 'tpl-new' }, t('tpl.new')), h('p', null, t('tpl.new-text')), form.node, h('p', null, back)), dispose() { alive = false; } };
 }

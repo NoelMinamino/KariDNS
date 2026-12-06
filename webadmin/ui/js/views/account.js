@@ -2,7 +2,7 @@
 // whether TOTP may be switched off, who may make tokens); this screen shows what it answers.
 
 import { h, link, fill } from '../dom.js';
-import { render, timeNode } from '../format.js';
+import { render, plain, timeNode } from '../format.js';
 import { field, checkbox, select, message, problemNodes, busy, confirmButton, uid } from '../widgets.js';
 import { THEMES } from '../theme.js';
 
@@ -124,16 +124,18 @@ function tokenState(tok, nowMs) {
 }
 
 function tokensSection(ctx) {
-  const { api, i18n, now } = ctx;
+  const { api, i18n, now, session } = ctx;
   const t = i18n.t;
   const box = h('section', { class: 'card', 'aria-labelledby': 'acc-tokens' });
   const list = h('div');
   const shown = h('div');
   const err = message('error');
+  let alive = true;
 
   async function load() {
     try {
       const r = await api.get('/tokens', { query: { limit: 500 } });
+      if (!alive) return;
       const rows = r.tokens.map((tok) => {
         const state = tokenState(tok, now());
         return h('tr', null,
@@ -152,7 +154,7 @@ function tokensSection(ctx) {
         h('thead', null, h('tr', null, ...['name', 'access', 'created', 'expires', 'used', 'state', 'action'].map((k) => h('th', { scope: 'col' }, t(`account.tok-h-${k}`))))),
         h('tbody', null, rows)));
     } catch (e) {
-      fill(list, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));
+      if (alive) fill(list, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));
     }
   }
 
@@ -182,16 +184,38 @@ function tokensSection(ctx) {
     if (!Number.isInteger(d) || d < 1 || d > 365) { days.setError(t('account.tok-bad-days')); days.focus(); return; }
     busy(make, async () => {
       try {
-        const r = await api.post('/tokens', { name: name.input.value.trim(), read_only: ro.input.checked, days: d });
+        const tokenName = name.input.value.trim();
+        const creator = session.state.me?.principal.id;
+        const r = await api.post('/tokens', { name: tokenName, read_only: ro.input.checked, days: d });
+        if (!alive) { await abandon(r, tokenName, creator); return; }
         name.input.value = '';
         showToken(r.token);
         await load();
       } catch (e) {
+        if (!alive) return;
         if (e.code === 'bad-request' && e.errors.some((x) => x.pointer === '/name')) name.setError(i18n.errorText(e));
         else err.setNodes(...problemNodes(i18n, e));
       }
     });
   });
+
+  // The screen was left while the token was being made: nobody will see it (it is shown once, and the screen that would show it is gone), and a token nobody holds is a
+  // credential nobody can account for.  It is revoked at once, and the person is told in a notice that every screen shows (when the revoke failed, to revoke it from the list).
+  // Only for the person who made it, and only while that person is signed in: after a sign-out there is no session to revoke with (a request would open the sign-in dialog
+  // over the sign-in screen), and what happened to one person's token is nobody else's to be told.
+  async function abandon(r, tokenName, creator) {
+    const name = plain(tokenName);
+    const same = () => session.state.status === 'in' && session.state.me?.principal.id === creator;
+    if (!same()) return;
+    let text;
+    try {
+      await api.del(`/tokens/${r.info.id}`, { quiet: true });
+      text = t('account.tok-lost', { name });
+    } catch {
+      text = t('account.tok-lost-kept', { name });
+    }
+    if (same()) ctx.notify(text);
+  }
 
   // the token is shown once: here, with a button to copy it and a warning; it is removed from the page when the person is done (and with the screen)
   function showToken(token) {
@@ -217,7 +241,7 @@ function tokensSection(ctx) {
 
   fill(box, h('h2', { id: 'acc-tokens' }, t('account.tokens')), h('p', null, t('account.tok-intro')), list, shown, form);
   load();
-  return { node: box, dispose() { fill(shown); } };
+  return { node: box, dispose() { alive = false; fill(shown); } };
 }
 
 function languageSection(ctx) {

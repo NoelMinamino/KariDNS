@@ -17,6 +17,7 @@ export function totpView(ctx, { forced = false } = {}) {
   const error = message('error');
   let secret = null;
   let uri = null;
+  let alive = true;                                       // false once the screen is left: an answer that comes later writes nothing (the secret above all)
 
   function wipe() {
     secret = null;
@@ -27,6 +28,23 @@ export function totpView(ctx, { forced = false } = {}) {
   function failed(e, retry) {
     fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)),
       e.code === 'totp-enabled' ? h('p', null, link(router.href('account'), null, t('totp.to-account'))) : h('button', { type: 'button', on: { click: retry } }, t('common.try-again')));
+  }
+
+  // The session was replaced by the confirmation (the answer has the new CSRF token): this tab takes it even when the screen was left meanwhile.  When the new session
+  // cannot be read (GET /auth/me fails) the screen says so and offers to try again: TOTP is on already, and a blank card would leave the person with nothing.
+  async function finish(done) {
+    try {
+      await session.replaced(done);
+    } catch (e) {
+      if (!alive) return;
+      fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)),
+        h('button', { type: 'button', on: { click: () => finish(done) } }, t('common.try-again')));
+      return;
+    }
+    ctx.announce(t('totp.done'));
+    if (!alive) return;
+    fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { class: 'msg', role: 'status' }, t('totp.done')),
+      link(router.href('home'), { class: 'button primary' }, t('common.continue')));
   }
 
   function show(r) {
@@ -52,18 +70,18 @@ export function totpView(ctx, { forced = false } = {}) {
       const c = code.input.value.trim();
       if (!/^\d{6}$/.test(c)) { code.setError(t('totp.bad-code')); code.focus(); return; }
       busy(confirm, async () => {
+        let done;
         try {
-          const done = await api.post('/auth/totp', { action: 'confirm', code: c });
-          wipe();
-          await session.replaced(done);
-          fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { class: 'msg', role: 'status' }, t('totp.done')),
-            link(router.href('home'), { class: 'button primary' }, t('common.continue')));
-          ctx.announce(t('totp.done'));
+          done = await api.post('/auth/totp', { action: 'confirm', code: c });
         } catch (e) {
+          if (!alive) return;
           if (e.code === 'no-enrolment') { failed(e, start); return; }
           error.setNodes(...problemNodes(i18n, e));
           code.focus();
+          return;
         }
+        wipe();
+        await finish(done);
       });
     });
     fill(root,
@@ -79,9 +97,11 @@ export function totpView(ctx, { forced = false } = {}) {
   async function start() {
     fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { role: 'status' }, t('common.loading')));
     try {
-      show(await api.post('/auth/totp', { action: 'enroll' }));
+      const r = await api.post('/auth/totp', { action: 'enroll' });
+      if (!alive) return;                                 // (left meanwhile: the secret is not put on the page, which is gone)
+      show(r);
     } catch (e) {
-      failed(e, start);
+      if (alive) failed(e, start);
     }
   }
 
@@ -102,6 +122,7 @@ export function totpView(ctx, { forced = false } = {}) {
           await session.replaced(done);
           ctx.announce(t('totp.verify-done'));
         } catch (e) {
+          if (!alive) return;
           error.setNodes(...problemNodes(i18n, e));
           code.input.value = '';
           code.focus();
@@ -113,5 +134,5 @@ export function totpView(ctx, { forced = false } = {}) {
   }
 
   if (session.state.me?.session?.totp_step === 'verify') verify(); else start();
-  return { node: root, dispose: wipe };
+  return { node: root, dispose() { alive = false; wipe(); } };
 }

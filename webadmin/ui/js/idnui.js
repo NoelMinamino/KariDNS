@@ -29,14 +29,19 @@ export function warningList(t, warnings) {
 export const looksIdn = (s) => typeof s === 'string' && (/[^\x00-\x7f]/.test(s) || /(^|\.)xn--/i.test(s));
 
 // What a field of a name becomes, shown under it while the person types (300 ms after the last key, and when the field is left): the name the service stores and
-// its warnings.  toName: the text of the field -> the name to ask about (null: nothing to show).  -> { node, check() } (check: at once, for the tests and a submit).
+// its warnings.  toName: the text of the field -> the name to ask about (null: nothing to show).  -> { node, check(), dispose() } (check: at once, for the tests and a
+// submit; dispose: the field is gone with its screen or dialog, no timer fires and no answer is drawn after it, F-83).
 export function idnHint(ctx, f, toName = (s) => s.trim()) {
   const node = h('div', { class: 'hint idn-hint', 'aria-live': 'polite' });
   f.node.append(node);
+  const timers = ctx.timers ?? globalThis;
   let timer = null;
   let seq = 0;
+  let alive = true;
   async function check() {
-    clearTimeout(timer);
+    timers.clearTimeout(timer);
+    timer = null;
+    if (!alive) return;
     const mine = ++seq;
     const name = toName(f.input.value);
     if (!looksIdn(name)) { fill(node); return; }
@@ -47,9 +52,18 @@ export function idnHint(ctx, f, toName = (s) => s.trim()) {
       if (mine === seq) fill(node, h('p', { class: 'error' }, ...problemNodes(ctx.i18n, e)));
     }
   }
-  f.input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(check, 300); });
+  f.input.addEventListener('input', () => { timers.clearTimeout(timer); timer = timers.setTimeout(check, 300); });
   f.input.addEventListener('blur', check);
-  return { node, check };
+  return {
+    node,
+    check,
+    dispose() {
+      alive = false;
+      seq += 1;
+      timers.clearTimeout(timer);
+      timer = null;
+    },
+  };
 }
 
 // a name in the A-label form the service stores: asked of the service when it has non-ASCII code points (the same conversion as the write would make), else as it is

@@ -90,6 +90,8 @@ export function createApp(env) {
   let notice = null;                              // a text shown above the sign-in form ("you were signed out in another tab")
   let drawnKey = null;
   let warnDialog = null;
+  let reauthDialog = null;                        // the sign-in dialog of a 401, while it is open: { finish(outcome) }
+  const viewDialogs = new Set();                  // the dialogs a view of the screen opened (the RRset editor): they go with the view (F-76)
   let providersAsked = null;
   const politeEl = h('div', { class: 'sr-only', 'aria-live': 'polite', role: 'status' });
   const assertiveEl = h('div', { class: 'sr-only', 'aria-live': 'assertive', role: 'alert' });
@@ -107,6 +109,13 @@ export function createApp(env) {
       el.textContent = msg;
     },
     copy: (s) => env.clipboard.writeText(s),
+    // a dialog a view opened: it is closed when the screen is drawn again (another page, a sign-out, another person, a new language), so that it cannot outlive the view
+    // it belongs to and write into what the next person sees
+    ownDialog(dlg) {
+      viewDialogs.add(dlg);
+      dlg.addEventListener('close', () => viewDialogs.delete(dlg));
+      return dlg;
+    },
     // the identity providers of the service (GET /auth/providers, no login needed): [{ name, label }], asked once per page; a failure is no providers
     providers() {
       providersAsked ??= api.get('/auth/providers', { quiet: true }).then((r) => (Array.isArray(r?.providers) ? r.providers : []), () => { providersAsked = null; return []; });
@@ -123,6 +132,8 @@ export function createApp(env) {
 
   function swap(next) {
     view?.dispose?.();
+    for (const d of [...viewDialogs]) d.close();
+    viewDialogs.clear();
     view = next;
   }
 
@@ -156,9 +167,15 @@ export function createApp(env) {
   function refreshBanner() {
     if (bannerSlot === null) return;
     const v = session.state.version;
-    fill(bannerSlot, v && v.version !== GUI_VERSION ? h('p', { class: 'banner', role: 'alert' }, t('app.reload'), ' ', h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('app.reload-now'))) : null);
+    fill(bannerSlot, v && v.version !== GUI_VERSION ? h('p', { class: 'banner', role: 'alert' }, t('app.reload'), ' ', h('button', { type: 'button', on: { click: () => win.location.reload() } }, t('app.reload-now'))) : null,
+      // (the notices of the signed-in person: on every screen until they are closed, never on the sign-in screen, and gone with the person)
+      authed() ? notices.map((n) => h('p', { class: 'banner', role: 'alert' }, n.text, ' ', h('button', { type: 'button', on: { click: () => { notices = notices.filter((x) => x !== n); refreshBanner(); } } }, t('common.close')))) : null);
   }
   ctx.refreshBanner = refreshBanner;
+
+  // something the person must see although the screen that was to show it is gone (a token that was made and could not be shown): a notice above every screen, and read out
+  let notices = [];
+  ctx.notify = (text) => { notices.push({ text }); refreshBanner(); ctx.announce(text, 'assertive'); };
 
   // input the person made on the screen that is drawn (reset by every drawing): the late version does not draw it again over that
   let touched = false;
@@ -245,8 +262,10 @@ export function createApp(env) {
         done = true;
         form.dispose();
         dlg.close();
+        if (reauthDialog?.finish === finish) reauthDialog = null;
         resolve(outcome);
       };
+      reauthDialog = { finish };
       form = loginForm(ctx, { route: returnRoute(), onDone: (r) => finish(r.samePrincipal ? 'same' : 'other'), onCancel: () => finish('cancel') });
       fill(dlg, h('h2', { id: 'reauth-title' }, t('reauth.title')), h('p', null, t('reauth.text')), form.node);
       dlg.addEventListener('cancel', (ev) => { ev.preventDefault(); finish('cancel'); });
@@ -255,6 +274,10 @@ export function createApp(env) {
     });
   }
   session.setReauthHandler(signInAgain);
+
+  // a sign-in or a sign-out in another tab settled it: the dialog that asks this tab to sign in again closes, and the request that asked fails as after a refusal
+  // ('external': session.reauth() changes nothing)
+  const closeReauth = () => reauthDialog?.finish('external');
 
   function closeWarning() {
     if (warnDialog) { warnDialog.stop(); warnDialog.dlg.close(); }
@@ -302,7 +325,16 @@ export function createApp(env) {
       }
     });
   }
+  // Whoever the session is for owns the drafts and the flash.  Every way another person can come in (a sign-in at the form after a session that merely ended, a sign-in
+  // in another tab, the dialog of a 401, a write that found another person's token) ends in a change of the session: when the person is another one, what the first
+  // one had put together or was to be told goes (F-13; the explicit paths below do the same, this one is the net under all of them).
+  let owner = null;
   session.on('change', () => {
+    const id = session.state.me?.principal.id ?? null;
+    if (id !== null) {
+      if (owner !== null && owner !== id) { drafts.clear(); ctx.flash = null; notices = []; }
+      owner = id;
+    }
     if (route === null) return;
     if (keyOf() !== drawnKey) {
       closeWarning();
@@ -315,10 +347,10 @@ export function createApp(env) {
   session.on('expired', () => { closeWarning(); session.reauth(); });
   // (the same person: the screen stays as it is, with what is on it; another person: it was redrawn for them by the change of the session, and starts at home)
   session.on('reauthenticated', (outcome) => { if (outcome === 'other') { drafts.clear(); router.go('home'); } });
-  session.on('logout', () => drafts.clear());
-  session.on('other-tab-logout', () => { drafts.clear(); notice = t('login.other-tab'); closeWarning(); render(); });
+  session.on('logout', () => { drafts.clear(); notices = []; });
+  session.on('other-tab-logout', () => { drafts.clear(); notices = []; notice = t('login.other-tab'); closeWarning(); closeReauth(); render(); });
   // (a sign-in in another tab: when this tab now waits for the version, drawWithVersion draws it; drawn now it would stay without the version)
-  session.on('other-tab-login', () => { if (versionWait === null) render(); });
+  session.on('other-tab-login', () => { closeReauth(); if (versionWait === null && keyOf() !== drawnKey) render(); });   // (the same person signing in again: the screen and what is open on it stay)
   // (the screen is drawn again in the new language.  A control the person was using keeps the focus: the language is chosen with the arrow keys of a select, and a focus
   // that jumps to the top of the page after the first key is a keyboard trap in effect, WCAG 2.4.3 / 3.2.2)
   i18n.onChange((lang) => {

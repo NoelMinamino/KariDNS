@@ -558,7 +558,8 @@ signed (the page says so). After a request the page looks at the zone and at
 \fB/servers\fR every 5 seconds for at most two minutes and says how many servers
 have loaded the change (PostgreSQL; with SQLite3 there is no server status and
 the page asks nothing more). This is the only polling the page does; it extends
-the session like any request. The \fBServers\fR screen shows the same per
+the session like any request, and it stops when the page is left (also when the
+reload was answered after that). The \fBServers\fR screen shows the same per
 dataset and server (generation, time, whether every zone loaded, the zones that
 did not) and, on SQLite3, the service's note.
 .IP \(bu 2
@@ -654,10 +655,12 @@ end and its API tokens are revoked); the groups a user is in; for a group its
 members (add by exact name, remove after a question; groups nest). One cannot
 disable, delete or reset the two-step verification of oneself (the page does not
 offer it; the service answers 409 \fBself\fR). \fIRecord policies\fR (the types,
-wildcard, delegation, DNAME and apex flags, the TTL range, the most records; a
-policy in use is not deleted: 409). \fIGrants\fR (all grants with a filter by
-user or group and by zone; a new grant by role, zone, suffix and policy;
-removing asks first) and the same on the page of a principal.
+wildcard, delegation, DNAME and apex flags, the TTL range, the most records; an
+empty TTL bound or most-records field is "no limit" and is sent as such, so
+emptying a bound removes it; a policy in use is not deleted: 409). \fIGrants\fR
+(all grants with a filter by user or group and by zone; a new grant by role,
+zone, suffix and policy; removing asks first) and the same on the page of a
+principal.
 .IP \(bu 2
 \fBGrants of a zone\fR (section "Grants" of a zone, for its domain master and
 for global masters): who holds a grant on this zone and the form to give one. A
