@@ -47,7 +47,7 @@ cleanup() {
     [ -n "$SRV_PID" ] && kill -9 "$SRV_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Start Mock TCP server:
 # Connection 1: send 2-byte length (100) + 10 bytes of payload, then stall (trigger client timeout)

@@ -35,7 +35,7 @@ cleanup() {
     [ "$FAILS" -ne 0 ] && { ls -lR "$T" 2>/dev/null | head -60; tail -20 "$T/k.log" "$T/k2.log" 2>/dev/null; }
     if [ -n "${KARI_KEEP_TMP:-}" ]; then echo "kept: $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PORT=$(kari_port 0 $((22000 + $$ % 20000)))
 SECRET="cmVmdXNlZC1zdGFydC10ZXN0LWNvbnRyb2wta2V5LTAw"

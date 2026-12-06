@@ -54,7 +54,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -f "$CONF" "$ZONE" "$DIR/server_rrl.log"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Wait until the server answers (a fixed sleep is too short on a busy host: the burst of step 1 or 4a would meet a port nobody listens on).
 # The probe asks the apex SOA: another key than the www.rrl.test keys the bursts debit.

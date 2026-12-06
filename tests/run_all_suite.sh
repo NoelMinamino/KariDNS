@@ -299,7 +299,7 @@ while [ $# -gt 0 ]; do
             echo "  --full-log              Print the whole log (up to 2000 lines) of a failed test, not the failed checks and the tail"
             echo "  --test-timeout SECONDS  Stop a test still running after SECONDS (its process group); it fails with *** TIMEOUT in its log"
             echo "  --asan                  Run the unit test binaries as their -asan builds (make unit-test-bins-asan) under"
-            echo "                          tests/run_unit_with_watchdog.sh (UT_TIMEOUT, default 300 s; UT_ASAN_LEAKS=1 adds leak"
+            echo "                          tests/run_unit_with_watchdog.sh (UT_TIMEOUT, default 300 s, 900 s for the store tests; UT_ASAN_LEAKS=1 adds leak"
             echo "                          checks) like make unit-tests-asan; only the unit tests are run"
             echo "  --serial-as-par         Run the tests registered \"serial\" next to the others (only for a list whose tests own their ports,"
             echo "                          directories and databases; the group rules stay; a test that sources tests/db/pg_lib.sh"
@@ -396,29 +396,28 @@ suite_karidns_pids() {
     done
 }
 
-# Environment cleanup helper.  By name, host wide: call it only while no test
-# of this run is running (see above).
-cleanup_stale_processes() {
-    # 1. Kill stale background servers / mocks gracefully with TERM, then KILL
-    _stale=$(suite_karidns_pids)
-    [ -n "$_stale" ] && kill -TERM $_stale 2>/dev/null || true
-    pkill -TERM -f "mock_server.pl" 2>/dev/null || true
-    pkill -TERM -f "mock_anomalous_dns_server.pl" 2>/dev/null || true
-    pkill -TERM -f "mock_dnstap_receiver.pl" 2>/dev/null || true
-    pkill -TERM -f "mock_dns_server.pl" 2>/dev/null || true
-    pkill -TERM -f "rr_differential_test.pl" 2>/dev/null || true
-    sleep 0.1 2>/dev/null || true
-    _stale=$(suite_karidns_pids)
-    [ -n "$_stale" ] && kill -9 $_stale 2>/dev/null || true
-    pkill -9 -f "mock_server.pl" 2>/dev/null || true
-    pkill -9 -f "mock_anomalous_dns_server.pl" 2>/dev/null || true
-    pkill -9 -f "mock_dnstap_receiver.pl" 2>/dev/null || true
-    pkill -9 -f "mock_dns_server.pl" 2>/dev/null || true
-    pkill -9 -f "rr_differential_test.pl" 2>/dev/null || true
+# The mock servers of this run: processes with KARIDNS_SUITE_ID=<this run> in their environment, as suite_karidns_pids does for the servers.
+# Matching the name alone would also kill the mocks of a second suite on the same host (KARI_PORT_BASE_MIN exists so that two can share one).
+suite_mock_pids() {
+    for _p in $(pgrep -f 'mock_(server|anomalous_dns_server|dnstap_receiver|dns_server)\.pl|rr_differential_test\.pl' 2>/dev/null); do
+        case "$(ps -e -ww -o command= -p "$_p" 2>/dev/null)" in
+            *" KARIDNS_SUITE_ID=$KARIDNS_SUITE_ID"|*" KARIDNS_SUITE_ID=$KARIDNS_SUITE_ID "*) echo "$_p" ;;
+        esac
+    done
+}
 
-    # 2. Cleanup temporary sockets and test pipes
-    rm -f /tmp/karidns*.sock /tmp/dnstap*.sock /tmp/karidns_test_*.pipe 2>/dev/null || true
-    rm -f tests/*.tmp tests/zones/*.tmp /tmp/karictl*.sock 2>/dev/null || true
+# Environment cleanup helper.  Scoped to this run (KARIDNS_SUITE_ID): call it only while no test of this run is running (see above).
+# The tests keep their sockets and pipes in their own KARI_TMP / temporary directory, so nothing under /tmp is removed host-wide.
+cleanup_stale_processes() {
+    # 1. Kill stale background servers / mocks of this run gracefully with TERM, then KILL
+    _stale="$(suite_karidns_pids) $(suite_mock_pids)"
+    [ -n "${_stale# }" ] && kill -TERM $_stale 2>/dev/null || true
+    sleep 0.1 2>/dev/null || true
+    _stale="$(suite_karidns_pids) $(suite_mock_pids)"
+    [ -n "${_stale# }" ] && kill -9 $_stale 2>/dev/null || true
+
+    # 2. Cleanup temporary files of the tests in the tree
+    rm -f tests/*.tmp tests/zones/*.tmp 2>/dev/null || true
 
     # Small pause to allow kernel socket release
     sleep 0.05 2>/dev/null || true
@@ -456,13 +455,10 @@ reset_slot_tmp() {
 TEST_COUNT=0
 REGISTERED_TESTS=""
 
-# The watchdog limit of an ASan unit test: UT_TIMEOUT (default 300 s); the store tests run every phase of the store in one binary
-# (proto phases, kill loops, 60 evict / attach cycles) and need more under ASan on a slow CI VM (test_db_store took 309 s there).
+# The watchdog limit of an ASan unit test: UT_TIMEOUT (default 300 s), the store tests UT_TIMEOUT_LONG (default 900 s); the list is in
+# tests/ut_limit.sh, which make unit-tests-asan uses as well.
 ut_limit() {
-    case "$1" in
-        test_db_store|test_store|test_xfr_store) echo "${UT_TIMEOUT_LONG:-900}" ;;
-        *) echo "${UT_TIMEOUT:-300}" ;;
-    esac
+    sh tests/ut_limit.sh "$1"
 }
 
 register_test() {

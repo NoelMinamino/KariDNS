@@ -49,7 +49,7 @@ cleanup() {
     [ -n "$SRV6_PID" ] && kill -9 "$SRV6_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Start Mock DNS UDP server on IPv4 127.0.0.1
 cat <<'PL_EOF' > "$TMP_DIR/mock_udp4.pl"

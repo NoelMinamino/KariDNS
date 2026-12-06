@@ -44,7 +44,7 @@ cleanup() {
     [ -n "$MOCK_PID" ] && kill -9 "$MOCK_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Create a mock DNS server handling trace steps:
 # 1. Root query (". NS") -> returns NS "a.root-servers.net" with glue "127.0.0.1"

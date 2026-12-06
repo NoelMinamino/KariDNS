@@ -31,7 +31,7 @@ cleanup() {
     ip link del "$V0" 2>/dev/null
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 fail() { echo "FAIL: $*"; FAILED=1; }
 jnum() { sed -n "s/.*\"$1\":\([0-9.]*\).*/\1/p" | head -1; }
 
@@ -61,7 +61,7 @@ until grep -q reflecting "$T/refl4.log" 2>/dev/null && grep -q reflecting "$T/re
     i=$((i + 1)); [ "$i" -le 50 ] || { cat "$T/refl4.log" "$T/refl6.log"; fail "the reflectors did not start"; exit 1; }
     sleep 0.1
 done
-trap 'kill $REFL6 2>/dev/null; cleanup' EXIT INT TERM
+trap 'kill $REFL6 2>/dev/null; cleanup' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat > "$T/q.txt" <<EOF
 www.example.test A

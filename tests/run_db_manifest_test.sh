@@ -28,7 +28,7 @@ FB=${FETCH_BACKEND:-./fetch_backend}
 [ -x "$FB" ] || { echo "SKIP: $FB is not built (make fetch_backend)"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbmanifest.XXXXXX") || exit 1
-trap 'if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi' EXIT INT TERM
+trap 'if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }

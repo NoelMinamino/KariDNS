@@ -31,7 +31,7 @@ cleanup() {
     for p in $PIDS; do kill -KILL "$p" 2>/dev/null; done
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 bad() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -12 | sed 's/^/         /'; }

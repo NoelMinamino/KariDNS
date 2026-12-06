@@ -21,7 +21,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PORT=$(kari_port 0 $((31000 + $$ % 5000)))
 FAILED=0

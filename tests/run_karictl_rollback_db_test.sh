@@ -33,7 +33,7 @@ cleanup() {
     [ -n "$SRV" ] && kill -KILL "$SRV" 2>/dev/null
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 STORE=${DB_STORE:-off}                              # on: the zone store is the directory (run_karictl_rollback_db_store_test.sh)
 STORE_ML=""; [ "$STORE" = on ] && STORE_ML="memory-limit 64m;"          # (with the store and no memory-limit every zone is read into memory at the start: the zones would never be out of memory)

@@ -26,7 +26,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_pgmanifest.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
 cleanup() { pg_cleanup; if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 pg_setup pgmanifest || exit 0
 mkdir "$T/o"
 [ -n "$PG_AS" ] && chown "$PG_AS" "$T/o"

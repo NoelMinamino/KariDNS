@@ -72,7 +72,7 @@ run_check_zone "Unclosed parentheses" "example.com." "tests/zones/unclosed_paren
 # 6. Inline generated anomaly zones in temporary directory
 TMP_ZONE_DIR="/tmp/karidns_zone_err_$$"
 mkdir -p "${TMP_ZONE_DIR}"
-trap 'rm -rf "${TMP_ZONE_DIR}"' EXIT INT TERM
+trap 'rm -rf "${TMP_ZONE_DIR}"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # 6a. $GENERATE invalid modifiers
 cat << 'EOF' > "${TMP_ZONE_DIR}/bad_gen_mod.zone"

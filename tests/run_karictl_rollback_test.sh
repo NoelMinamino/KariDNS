@@ -43,7 +43,7 @@ cleanup() {
     kari_kill_conf "${TMP_DIR}/primary.conf" "${TMP_DIR}/secondary.conf"
     rm -rf "${TMP_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=$((FAILED + 1)); }

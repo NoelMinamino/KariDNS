@@ -54,7 +54,7 @@ cleanup() {
     stop_server
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PORT=$(kari_port 0 $((38000 + $$ % 4000)))
 CTRL_SOCK="$T/control.sock"

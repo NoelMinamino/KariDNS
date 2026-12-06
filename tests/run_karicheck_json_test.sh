@@ -23,7 +23,7 @@ perl -MJSON::PP -e 1 >/dev/null 2>&1 || { echo "SKIP: perl with JSON::PP is not 
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karicheck_json.XXXXXX") || exit 1
 chmod 755 "$T"
-trap 'if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"; fi' EXIT INT TERM
+trap 'if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"; fi' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PASS=0; FAILS=0
 ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

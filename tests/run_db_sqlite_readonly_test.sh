@@ -29,7 +29,7 @@ id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 LOADER=$ROOT/karidns-dbloader
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbro.XXXXXX") || exit 1
 chmod 755 "$T"
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }

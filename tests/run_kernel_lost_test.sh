@@ -7,7 +7,7 @@
 . "$(dirname "$0")/lib_proc.sh"
 set -u
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_klost.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILS=0
 check() {   # check WANT NAME DIR [KARICTL]: WANT is 0 (lost in the kernel) or 1
     if [ -n "${4:-}" ]; then kari_kernel_lost "$3" "$4"; else kari_kernel_lost "$3"; fi

@@ -52,7 +52,7 @@ cleanup() {
     fi
     if [ -n "${KARI_KEEP_TMP:-}" ]; then echo "kept: $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PP=$(kari_port 0) SP=$(kari_port 1) GP=$(kari_port 2)
 for p in $PP $SP $GP; do

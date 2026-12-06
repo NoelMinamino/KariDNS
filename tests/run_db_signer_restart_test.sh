@@ -79,7 +79,7 @@ cleanup() {
     [ "$SIGNER_DB" = pg ] && pg_cleanup
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 if [ "$SIGNER_DB" = pg ]; then
     pg_setup sigrst || exit 0
     [ -n "$PG_AS" ] || { echo "SKIP: no unprivileged PostgreSQL user (the loader cannot run as root); set KARIDNS_TEST_PG_USER"; exit 0; }

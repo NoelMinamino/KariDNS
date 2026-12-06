@@ -39,7 +39,7 @@ cleanup() {
     kari_kill_conf "${TMP_DIR}/valid.conf" "${TMP_DIR}/conflict.conf"
     rm -rf "${TMP_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # wait_exit PID SECONDS : wait (bounded) until PID is gone; 0 if it exited.
 wait_exit() {

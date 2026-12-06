@@ -298,7 +298,7 @@ jobs:
             # -fsanitize=address,undefined (UBSan findings are fatal); leak checks are off by default
             # (UT_ASAN_LEAKS=1 enables them once the tests' teardown is complete).
             # Blocking: any ASan/UBSan unit-test failure fails the job (a missing -asan binary too).
-            # --asan runs the same binaries as make unit-tests-asan does (tests/run_unit_with_watchdog.sh, UT_TIMEOUT 300 s each), 4 at a time;
+            # --asan runs the same binaries as make unit-tests-asan does (tests/run_unit_with_watchdog.sh, UT_TIMEOUT 300 s each, 900 s for the store tests: tests/ut_limit.sh), 4 at a time;
             # like it, not the test_fi_* fault-injection tests (no -asan build)
             sh tests/run_all_suite.sh -j 4 --test-timeout 1200 --full-log --pg-clusters --asan -e coverage_sweep,test_fi_ < /dev/null
             echo "::endgroup::"

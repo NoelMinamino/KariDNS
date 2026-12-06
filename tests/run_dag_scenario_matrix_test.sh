@@ -55,7 +55,7 @@ cleanup() {
     kari_kill_conf "$TMP_DIR/karidns.conf"
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 ok() { PASSED=$((PASSED + 1)); echo "  [OK] $1"; }
 ng() { FAILED=$((FAILED + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && sed 's/^/      /' "$2" | head -40; return 0; }

@@ -39,7 +39,7 @@ cleanup() {
     [ -n "$TAP_PID" ] && kill "$TAP_PID" 2>/dev/null
     rm -rf "$TMP_DIR" 2>/dev/null
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=$((FAILED + 1)); }

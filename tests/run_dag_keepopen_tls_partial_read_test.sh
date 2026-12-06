@@ -40,7 +40,7 @@ cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=== 1. Testing Live DoT Keepopen Connection Reuse & Continuity ==="
 # Check if public DoT servers (8.8.8.8 or 9.9.9.9) are reachable

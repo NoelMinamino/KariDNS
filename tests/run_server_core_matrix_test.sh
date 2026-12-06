@@ -45,7 +45,7 @@ cleanup() {
     pkill -9 -f "karidns.*$TMP" 2>/dev/null
     [ -n "${KEEP_TMP:-}" ] && echo "(kept $TMP)" || rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 FAILED=0
 CRASHES=0

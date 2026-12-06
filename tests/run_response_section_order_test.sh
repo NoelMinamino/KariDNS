@@ -60,7 +60,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -f "$CONF" "$ZONE" "$DIR/server_section_order.log"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 sleep 2
 

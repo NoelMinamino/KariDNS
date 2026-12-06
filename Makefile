@@ -1116,7 +1116,9 @@ unit-tests: dns_diag_test mem_advice_test said_once_test cidr_test tinydns_test 
 UT_ASAN_LEAKS ?= 0
 # each binary of unit-tests-asan gets at most UT_TIMEOUT seconds; a hung one prints its thread backtraces and fails
 # (tests/run_unit_with_watchdog.sh) instead of blocking CI until the job timeout
+# (tests/ut_limit.sh: the store tests get UT_TIMEOUT_LONG, as in tests/run_all_suite.sh --asan)
 UT_TIMEOUT ?= 300
+UT_TIMEOUT_LONG ?= 900
 UT_ASAN_CFLAGS = -O1 -g -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DSANITIZER_BUILD -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS)
 UT_ASAN_LDFLAGS = -fsanitize=address,undefined -pthread -lm $(BREW_LDFLAGS) $(DARWIN_LDFLAGS)
 
@@ -1333,7 +1335,7 @@ unit-tests-asan: $(UT_ASAN_BINS)
 	@rc=0; for t in $(UT_ASAN_BINS); do \
 	  echo "=== $$t"; \
 	  ASAN_OPTIONS="detect_leaks=$(UT_ASAN_LEAKS):abort_on_error=0:print_summary=1" \
-	  UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" sh tests/run_unit_with_watchdog.sh $(UT_TIMEOUT) ./$$t || { echo "*** FAILED: $$t"; rc=1; }; \
+	  UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" sh tests/run_unit_with_watchdog.sh "`UT_TIMEOUT=$(UT_TIMEOUT) UT_TIMEOUT_LONG=$(UT_TIMEOUT_LONG) sh tests/ut_limit.sh $$t`" ./$$t || { echo "*** FAILED: $$t"; rc=1; }; \
 	done; exit $$rc
 
 # --- Portable subset: unit tests that build and run on Linux/macOS without FreeBSD-only APIs

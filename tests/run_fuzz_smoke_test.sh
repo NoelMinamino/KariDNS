@@ -34,7 +34,7 @@ FUZZ_SMOKE_SECONDS="${FUZZ_SMOKE_SECONDS:-5}"
 FAILED=0
 fuzz_targets_check || FAILED=1          # every tests/fuzz/fuzz_*.c is in tests/fuzz/targets.sh
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/kari_fuzz_smoke.XXXXXX") || exit 1
-trap 'rm -rf "$SCRATCH"' EXIT INT TERM
+trap 'rm -rf "$SCRATCH"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 log_fail() { echo "  -> FAIL: $1"; FAILED=1; }
 log_ok()   { echo "  -> OK: $1"; }
 

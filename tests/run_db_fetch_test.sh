@@ -29,7 +29,7 @@ FB=${FETCH_BACKEND:-./fetch_backend}
 [ -x "$FB" ] || { echo "SKIP: $FB is not built (make fetch_backend)"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbfetch.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }

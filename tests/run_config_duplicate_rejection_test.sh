@@ -21,7 +21,7 @@ cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     rm -f "$CONF_DUP_ZONE" "$CONF_DUP_KEY" "$CONF_DUP_VIEW" "$CONF_DUP_VIEW_ZONE" "$CONF_GOOD"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # 1. Duplicate top-level zone
 cat << 'EOF' > "$CONF_DUP_ZONE"

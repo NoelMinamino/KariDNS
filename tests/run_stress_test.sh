@@ -45,7 +45,7 @@ cleanup() {
     rm -rf "$T"
     return 0
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=========================================="
 echo "Phase 1: TSan Data Race Test (reload + IXFR concurrency)"

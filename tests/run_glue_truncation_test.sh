@@ -18,7 +18,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 kari_wait_answer ./dag-asan "$PORT" example.com. || true   # the query below reports a server that did not start
 
 # Query for sub.glue.test A

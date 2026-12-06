@@ -50,7 +50,7 @@ cleanup() {
     [ -n "$MOCK_PID6" ] && kill -9 "$MOCK_PID6" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Create a mock TCP DNS server that returns a single SOA (RFC 1995 §3 Up-to-Date IXFR response)
 # and forks to keep each connection idle for 3 seconds without blocking the accept loop.

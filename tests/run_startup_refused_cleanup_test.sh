@@ -44,7 +44,7 @@ cleanup() {
     rm -f "/var/tmp/kari_fi_preload.$$.so"
     if [ -n "${KARI_KEEP_TMP:-}" ]; then echo "kept: $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # the shim, from the checked-out source; it must take effect (a noexec /tmp: a copy in /var/tmp)
 SHIM="$T/kari_fi_preload.so"

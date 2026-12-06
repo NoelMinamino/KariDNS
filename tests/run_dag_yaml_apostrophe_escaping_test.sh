@@ -104,7 +104,7 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=== 1. Testing YAML Escaping for Apostrophes in TXT RDATA ==="
 run_check "Single apostrophe in TXT record" \

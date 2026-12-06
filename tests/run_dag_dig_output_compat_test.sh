@@ -26,7 +26,7 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 chmod 755 "$TMP_DIR"
 
 cat > "$TMP_DIR/esc.zone" <<'EOF'

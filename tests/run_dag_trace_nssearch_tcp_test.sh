@@ -79,7 +79,7 @@ cleanup() {
     fi
     rm -f "$CONF_FILE" "$ZONE_FILE" "$LOG_FILE" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 echo "=== 1. Testing Help Message for +trace & +nssearch ==="
 if [ "$DAG" != "dig" ] && [ "$(basename "$DAG")" != "dig" ]; then

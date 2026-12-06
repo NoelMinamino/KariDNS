@@ -16,7 +16,7 @@ if ! command -v sqlite3 >/dev/null 2>&1; then echo "SKIP: the sqlite3 command li
 if ! "$LOADER" --drivers | grep -qx sqlite3; then echo "SKIP: karidns-dbloader has no SQLite3 driver"; exit 0; fi
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karicheck_dbconf.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILS=0
 ok() { echo "  [ OK ] $1"; }
 bad() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -12 | sed 's/^/         /'; }

@@ -36,7 +36,7 @@ cleanup() {
     if [ -n "$PGDB" ]; then psql -X -q -d "${KARIDNS_TEST_PG:-postgres}" -c "DROP DATABASE IF EXISTS $PGDB" >/dev/null 2>&1; fi
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # psql, as an unprivileged user when this test runs as root (PG_AS is chosen in the PostgreSQL section; empty = as
 # ourselves).  The arguments travel in the environment (PSQLA1, PSQLA2, ...) so that nothing has to be quoted for su.

@@ -47,7 +47,7 @@ cleanup() {
     [ "$DRV" = postgresql ] && pg_cleanup
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 if [ "$DRV" = postgresql ]; then
     . "$ROOT/tests/db/pg_lib.sh"
     pg_setup recon || exit 0

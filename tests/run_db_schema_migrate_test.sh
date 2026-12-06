@@ -26,7 +26,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_migrate.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
 cleanup() { pg_cleanup; rm -rf "$T"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PASS=0; FAILS=0; SKIPS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

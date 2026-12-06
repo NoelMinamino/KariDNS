@@ -46,7 +46,7 @@ cleanup() {
         kill "$MOCK_PID" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 kari_wait_port "$PORT" || true
 

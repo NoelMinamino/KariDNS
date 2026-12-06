@@ -39,7 +39,7 @@ cleanup() {
     for a in $ALIASES; do ifconfig lo0 inet "$a" -alias 2>/dev/null; done
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=$((FAILED + 1)); }

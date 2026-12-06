@@ -21,7 +21,7 @@ cleanup() {
     kari_kill_tree "${SERVER_PID:-}"
     rm -f "$CONF_FILE" "$ZONE_FILE" "$MIXED_ZONE" "$OTHER_ZONE" /tmp/karidns_axfr_multikey.$$.log
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat << 'EOF' > "$ZONE_FILE"
 $ORIGIN multikey.test.

@@ -38,7 +38,7 @@ stop_srv() {
     SRV=""
 }
 cleanup() { stop_srv; kari_kill_conf "$T/k.conf"; rm -rf "$T"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

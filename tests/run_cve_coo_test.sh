@@ -29,7 +29,7 @@ cleanup() {
     kari_kill_conf "$TEST_DIR/karidns.conf"
     rm -rf "$TEST_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 fail() {
     echo "[-] $*"

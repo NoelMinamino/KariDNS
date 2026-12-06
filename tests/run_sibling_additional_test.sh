@@ -240,7 +240,7 @@ cleanup() {
     rm -rf "$TMP_DIR" 2>/dev/null || true
     rm -f "$DIR"/server_sibling_*.log
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 sleep 1
 

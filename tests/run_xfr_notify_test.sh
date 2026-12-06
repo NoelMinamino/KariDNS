@@ -53,7 +53,7 @@ cleanup() {
     fi
     rm -rf "$W"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 for p in $PP $PS $PW $PK $SINK1 $SINK2 $SINK3 $SINK4 $MX1 $MX2 $MX3 $MX4 $MX5 $MX6; do
     if sockstat -4 -l -p "$p" 2>/dev/null | grep -q ":$p "; then echo "SKIP: port $p is in use"; exit 0; fi

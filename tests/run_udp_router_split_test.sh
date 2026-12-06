@@ -57,7 +57,7 @@ cleanup() {
     [ "$ALIAS_ADDED" = "1" ] && ifconfig lo0 inet "$ALIAS_IP" netmask 255.0.0.0 -alias 2>/dev/null
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 if [ "$(id -u)" = "0" ] && ifconfig lo0 inet "$ALIAS_IP" netmask 255.0.0.0 alias 2>/dev/null; then ALIAS_ADDED=1; fi
 [ "$ALIAS_ADDED" = "1" ] || echo "  (no loopback alias $ALIAS_IP: the checks through a second local address are skipped; run as root to have them)"

@@ -82,7 +82,7 @@ cleanup() {
     [ -n "$TMPFS_MP" ] && umount -f "$TMPFS_MP" > /dev/null 2>&1
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
@@ -486,6 +486,7 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
     stop_one "$SRV"; SRV=""
     stop_one "$REF"; REF=""
     unset DBFILE LPATH
+    rm -rf "$T/db2" "$T/store2"     # (nothing below reads them: the databases and stores of the next sections need the room on a small /tmp)
 
     echo "== heap: $HEAP_N zones in the store, none attached"
     mkdir "$T/db3"
@@ -522,6 +523,7 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
     [ "$DR" -le "${HEAP_RSS_MAX_KIB:-196608}" ] && pass "the Backend with $HEAP_N stored zones is within ${HEAP_RSS_MAX_KIB:-196608} KiB of the one with none ($DR KiB)" || fail "RSS grew by $DR KiB for $HEAP_N stored zones"
     stop_one "$SRV"; SRV=""
     unset DBFILE LPATH
+    rm -rf "$T/db3" "$T/db4" "$T/store3" "$T/store4"
 fi
 
 # ---------------------------------------------------------------- 0.7 S6: the cleaner

@@ -145,7 +145,7 @@ cleanup() {
     rm -f "$CONF" "$ZONE" "$OUT_NOTIFY" "$DIR/server_notify.log"
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 if ! kari_wait_answer "$DAG" 10053 notify.test. 30; then
     echo "[FAIL] the server did not answer notify.test SOA within 30 s"

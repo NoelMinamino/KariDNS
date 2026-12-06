@@ -28,7 +28,7 @@ cleanup() {
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
     rm -rf "$W"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 jnum() { sed -n "s/.*\"$1\":\([0-9.]*\).*/\1/p" | head -1; }

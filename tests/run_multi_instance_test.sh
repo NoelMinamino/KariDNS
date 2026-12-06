@@ -51,7 +51,7 @@ cleanup() {
     kari_kill_conf "$TMP_DIR/server1.conf" "$TMP_DIR/server2.conf" "$TMP_DIR/server_nopid.conf"
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Prepare sample static zone
 cat << 'EOF' > "$TMP_DIR/test.example.com.zone"

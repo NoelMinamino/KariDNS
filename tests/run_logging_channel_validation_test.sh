@@ -20,7 +20,7 @@ cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     rm -f "$CONF_VALID_LOG" "$CONF_UNDEF_QLOG" "$CONF_UNDEF_RLOG" "$CONF_MULTI_KEY"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cat << 'EOF' > "$CONF_VALID_LOG"
 options {

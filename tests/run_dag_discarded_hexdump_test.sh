@@ -33,7 +33,7 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 cp "$SCRIPT_DIR/mock_anomalous_dns_server.pl" "$TMP_DIR/mock.pl"
 chmod 755 "$TMP_DIR/mock.pl" "$TMP_DIR"

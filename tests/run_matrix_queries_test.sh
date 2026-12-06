@@ -31,7 +31,7 @@ cleanup() {
     pkill -9 -f "karidns.*${TMP_DIR}" 2>/dev/null || true
     rm -rf "${TMP_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Select random dynamic port
 PORT=$(kari_port 0 $((25000 + ( $$ % 15000 ))))

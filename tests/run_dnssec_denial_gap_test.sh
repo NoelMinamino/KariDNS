@@ -53,7 +53,7 @@ cleanup() {
     kari_kill_conf "$W/k.conf"
     rm -rf "$W"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 ok() { PASS=$((PASS + 1)); echo "[PASS] $*"; }
 bad() { FAIL=$((FAIL + 1)); echo "[FAIL] $*"; }

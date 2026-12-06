@@ -35,7 +35,7 @@ cleanup() {
     rm -rf "$T" 2>/dev/null || true
 }
 SERVER_PID=""
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # 2. ktrace を用いてシステムコールをトレースしながらサーバーを起動
 ktrace -f "$TRACE" ./karidns -f "$CONF" > "$LOG" 2>&1 &

@@ -53,7 +53,7 @@ cleanup() {
     [ -n "${MOCK_PID:-}" ] && kill -9 "$MOCK_PID" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Create mock DNS server handling 16-hop CNAME, excessive CNAME, and root NS
 cat << 'PL_EOF' > "$TMP_DIR/mock_trace_deep_cname.pl"
