@@ -350,10 +350,12 @@ typedef struct {
   /* depth-bounded admission (dns_server_core.c reply_depth_wait()), a worker thread's own frames only: seq, the 24-bit number of its last frame that
    * went (0: none yet); sent, the frames that went (held at 2^24: the bound of a depth); rate, the frames per second the router took from this queue
    * (a moving average; 0: not known yet), last sampled at rate_ms; the window it is measured over: since win_ms, from the router's number win_seen,
-   * while every check (the last at chk_ms) saw frames waiting */
+   * while every check (the last at chk_ms) saw frames waiting; chk_seq / chk_taken, the last frame sent and the router's number at that check;
+   * acc_n frames in acc_ms of the busy pieces of ended windows, the first from acc_t0; win_gap, the window spans a gap (flake 128 fix) */
   uint32_t seq, sent, rate, rate_ms;
-  uint32_t win_ms, win_seen, chk_ms;
-  bool win;
+  uint32_t win_ms, win_seen, chk_ms, chk_seq, chk_taken;
+  uint32_t acc_n, acc_ms, acc_t0;
+  bool win, win_gap;
 } reply_age_t;
 typedef struct {
   worker_ctx_t *ctx;
@@ -2210,6 +2212,7 @@ extern _Thread_local bool t_reply_seq_on;
 extern _Thread_local int t_ipcw_worker;
 reply_age_t *reply_age_of(int fd);
 bool reply_seq_later(uint32_t cur, uint32_t s);
+uint32_t reply_seq_next(uint32_t s);
 void reply_seq_publish(int f, int w, uint32_t seq, uint32_t ms);
 uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen);
 uint32_t reply_depth_wait(reply_age_t *a, int f, int w, uint32_t now);
