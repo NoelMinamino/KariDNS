@@ -676,16 +676,21 @@ newer than the one the Backend asked for: when the zone waits for the signer in
 the snapshot the body is read in, \fBZONE_BEGIN\fR carries the flag
 \fBKDB_ZF_SIGNER_WAIT\fR (0x20), and the Backend does not let that body replace
 a signed version it has (it holds the record instead, as for an upsert with
-\fBhold\fR). Limit: the Backend answers an upsert with \fBhold\fR that it did
-not hold (\fBZONE_RESULT\fR with the \fBsource_id\fR) only for \fBCHANGES\fR,
-not for a \fBMANIFEST\fR entry. With a change log the drain after the pass sends
-the waiting zones again as \fBCHANGES\fR upserts and their answers keep the list
-right; on a source without a change log the list (\fBdbstatus\fR, the WARNING of
-a signer that keeps a zone waiting) keeps, after each pass, only the zones that
-pass held, so it can name a zone the Backend had nothing signed of and read as
-it is (the Backend says that one in its own signer-wait WARNING and
-\fBstore.recon.signer.unsigned\fR) until the signer has signed it or it is no
-longer the signer's.
+\fBhold\fR, and a reload request of the zone answers "held for the signer"); a
+body that a forced reload asked for (\fBkarictl reload <zone> force\fR,
+\fBreload \-force\fR) is installed as it is. The loader sets the flag only for a
+Backend that announced it takes it (\fBCONFIG\fR tag 11, sent to a loader whose
+\fBHELLO\fR features have \fBKDB_FEAT_SIGW_MARK\fR), so a loader and a Backend
+of different versions still work together. Limit: the Backend answers an upsert
+with \fBhold\fR that it did not hold (\fBZONE_RESULT\fR with the
+\fBsource_id\fR) only for \fBCHANGES\fR, not for a \fBMANIFEST\fR entry. With a
+change log the drain after the pass sends the waiting zones again as
+\fBCHANGES\fR upserts and their answers keep the list right; on a source without
+a change log the list (\fBdbstatus\fR, the WARNING of a signer that keeps a zone
+waiting) keeps, after each pass, only the zones that pass held, so it can name a
+zone the Backend had nothing signed of and read as it is (the Backend says that
+one in its own signer-wait WARNING and \fBstore.recon.signer.unsigned\fR) until
+the signer has signed it or it is no longer the signer's.
 .IP \(bu 2
 \fBSources without the version 3 tables.\fR A PowerDNS schema without
 \fBkaridns_zone_state\fR has no stamps: every detected change is a pass, built

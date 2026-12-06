@@ -1615,6 +1615,7 @@ static int sq_scan_metadata_in(db_conn_t *c, const int64_t *ids, size_t n, db_me
 }
 
 /* 0.7 signer-wait (dns_db_driver.h signer_state_in) */
+static int sq_signer_state_chunk(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud);
 static int sq_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
     unsigned found;
     int rows, rc = table_columns(c, "karidns_signer_state", (const char *const[]){ "domain_id", "signed_at", "signed_serial", NULL }, &found, &rows);
@@ -1623,7 +1624,11 @@ static int sq_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_sig
         set_err(c, "karidns_signer_state or karidns_zone_state does not exist in this database");
         return DB_ERR_UNAVAILABLE;
     }
-    int err;
+    for (size_t pos = 0; rc == 0 && pos < n; pos += DB_IN_MAX) rc = sq_signer_state_chunk(c, ids + pos, n - pos > DB_IN_MAX ? DB_IN_MAX : n - pos, cb, ud);
+    return rc;
+}
+static int sq_signer_state_chunk(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud) {
+    int err, rc;
     sqlite3_stmt *st = in_stmt(c, IN_SIG, ids, n, &err);
     if (!st) return err;
     int ret = 0;
@@ -1646,6 +1651,16 @@ static int sq_signer_state_in(db_conn_t *c, const int64_t *ids, size_t n, db_sig
         }
     }
     rearm(st);
+    return ret;
+}
+
+/* 0.7 signer-wait (dns_db_driver.h signer_zones): not kept (once a pass) */
+static int sq_signer_zones(db_conn_t *c, db_meta_cb cb, void *ud) {
+    sqlite3_stmt *st = NULL;
+    const int rc = sqlite3_prepare_v2(c->db, "SELECT domain_id, kind, content, id FROM domainmetadata WHERE upper(kind) = 'X-KARIDNS-SIGNER' ORDER BY domain_id, id", -1, &st, NULL);
+    if (rc != SQLITE_OK) return sql_fail(c, rc, "signer_zones");
+    const int ret = meta_loop(c, st, cb, ud);
+    sqlite3_finalize(st);
     return ret;
 }
 
@@ -2284,6 +2299,7 @@ const db_driver_t db_driver_sqlite3 = {
     .scan_apex = sq_scan_apex,                  /* D1a step 6 */
     .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
     .signer_state_in = sq_signer_state_in,
+    .signer_zones = sq_signer_zones,
     .count_domains = sq_count_domains, .manifest_page = sq_manifest_page, .current_cursor = sq_current_cursor, .changes_page = sq_changes_page,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = sq_open_write, .w_begin = sq_w_begin, .w_commit = sq_w_commit, .w_rollback = sq_w_rollback,

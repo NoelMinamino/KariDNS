@@ -549,6 +549,8 @@ typedef struct {
         unsigned nskip_names;
         const struct idset *w;        /* 0.7 signer-wait (d): the first load after a start, or a pass of an auto batch: the zones the signer's state says wait (signer_wait_set()): their entries carry KDB_EF_HOLD */
         bool w_read;                  /* 0.7: the wait set above was read for this load (w may be NULL: none waits) */
+        const struct idset *sig;      /* ... and the zones with the metadata X-KARIDNS-SIGNER=1 then (signer_zones()); sig_known false: the driver cannot list them */
+        bool sig_known;
         struct st_pend *pend;         /* the entries put off until the wait set is read again (st_pend_flush()) */
         size_t npend, cpend;
     } st;
@@ -619,6 +621,7 @@ typedef struct {
     uint32_t default_ttl, loader_threads;
     bool dir_only;
     bool signer_wait;                        /* database { signer-wait }: a changed zone of the signer waits for the signer */
+    bool sigw_mark;                          /* 0.7: the Backend takes the ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT (CONFIG tag 11) */
     int bulk_threshold;
     bool store_proto;                        /* 0.7 WP7a: the store protocol (MANIFEST / CHANGES) instead of INVENTORY */
     lview_t *views;
@@ -1457,34 +1460,31 @@ static int signer_state_of(ctx_t *x, const int64_t *ids, size_t n, bool own_snap
     if (rc != 0) return rc;
     sigst_t s = { 0 };
     bool avail = x->drv->signer_state_in != NULL;
-    int64_t *chunk = malloc(DB_IN_MAX * sizeof(*chunk));
-    if (!chunk) rc = -1;
-    for (size_t pos = 0; rc == 0 && avail && pos < n; pos += DB_IN_MAX) {
-        const size_t m = n - pos > DB_IN_MAX ? DB_IN_MAX : n - pos;
-        memcpy(chunk, ids + pos, m * sizeof(*chunk));
-        qsort(chunk, m, sizeof(*chunk), cmp_i64);
-        rc = x->drv->signer_state_in(x->conn, chunk, m, sigst_cb, &s);
+    int64_t *sorted = malloc(n * sizeof(*sorted));             /* (the driver wants them ascending, and answers ascending: one call, the search below needs no sort) */
+    if (!sorted) rc = -1;
+    if (rc == 0 && avail) {
+        memcpy(sorted, ids, n * sizeof(*sorted));
+        qsort(sorted, n, sizeof(*sorted), cmp_i64);
+        rc = x->drv->signer_state_in(x->conn, sorted, n, sigst_cb, &s);
         if (rc == DB_STOPPED && s.oom) rc = -1;
         if (rc == DB_ERR_UNAVAILABLE) {                          /* (no state table: nothing waits, every zone is asked about its metadata) */
             rc = 0;
             avail = false;
             s.n = 0;
         }
+        for (size_t i = 1; rc == 0 && i < s.n; i++)
+            if (s.id[i - 1] > s.id[i]) {                         /* (not in order: a driver that broke its word; nothing is taken from it) */
+                rc = -1;
+                lg(LOG_ERR, "internal error: signer_state_in() answered out of order");
+            }
     }
-    free(chunk);
+    free(sorted);
     /* the zones the state call named have the metadata kind (or all of them, without the call): their value decides */
     int64_t *cand = rc == 0 ? malloc(n * sizeof(*cand)) : NULL;
     size_t *at = rc == 0 ? malloc(n * sizeof(*at)) : NULL;
     bool *yes = rc == 0 ? malloc(n * sizeof(*yes)) : NULL;
     if (rc == 0 && (!cand || !at || !yes)) rc = -1;
     size_t nc = 0;
-    if (rc == 0 && s.n > 1) {                                    /* (sorted for the search below: the chunks came each in order) */
-        for (size_t i = 1; i < s.n; i++)
-            for (size_t j = i; j > 0 && s.id[j - 1] > s.id[j]; j--) {
-                const int64_t ti = s.id[j]; s.id[j] = s.id[j - 1]; s.id[j - 1] = ti;
-                const uint8_t tf = s.f[j]; s.f[j] = s.f[j - 1]; s.f[j - 1] = tf;
-            }
-    }
     for (size_t i = 0; rc == 0 && i < n; i++) {
         size_t lo = 0, hi = s.n;
         while (lo < hi) {
@@ -2616,7 +2616,7 @@ static int send_hello(ctx_t *x, const char *driver_list, uint32_t pid) {
         kdb_enc_str(&x->enc, 2, KARIDNS_VERSION) != 0 || kdb_enc_str(&x->enc, 3, driver_list) != 0 ||
         kdb_enc_u32(&x->enc, 4, pid) != 0 ||
         /* 0.7 M3: every zone of the database travels as a zone image, in the image version of this build: the Backend takes no other loader (KDB_FEAT_IMAGE, tag 6) */
-        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
+        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP | KDB_FEAT_SIGW_MARK : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
         kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0)
         return -1;
     return 0;
@@ -3894,6 +3894,7 @@ static void st_pass_log(ctx_t *x) {
 static int st_pend_add(ctx_t *x, int64_t id, const char *name, const char *canon, uint8_t kind, bool has_state, uint64_t gen, uint64_t at, bool listed, bool pass);
 static int st_pend_flush(ctx_t *x);
 static void st_pend_clear(ctx_t *x);
+static bool st_put_off(const ctx_t *x, int64_t id, bool has_state, bool listed);
 static int st_man_cb(void *ud, const db_manifest_row_t *r) {
     ctx_t *x = ud;
     if (g_stop) return 1;
@@ -3918,7 +3919,7 @@ static int st_man_cb(void *ud, const db_manifest_row_t *r) {
     }
     const bool held = idset_has(x->st.w, r->id);              /* (0.7 signer-wait: a pass of a start or of an auto batch holds the zones that wait for the signer, store_view()) */
     vstate_t *vs = &x->io->vst[x->vslot];
-    if (!held && x->st.w_read && (r->has_state || sigw_has(vs, r->id))) {      /* (the signer's state is read again for it after the page, or it is on the list: st_pend_flush()) */
+    if (!held && x->st.w_read && st_put_off(x, r->id, r->has_state, sigw_has(vs, r->id))) {      /* (the signer's state is read again for it after the page: st_pend_flush()) */
         if (st_pend_add(x, r->id, r->name, canon, zone_sec_kind(r->type), r->has_state, r->stamp_gen, r->stamp_time, sigw_has(vs, r->id), true) != 0) {
             x->st.fail = true;
             return 1;
@@ -4157,7 +4158,7 @@ static int st_emit_row(ctx_t *x, int64_t id, const st_rowinfo_t *r, bool held, b
     if (r->found && r->mapped && have_canon && !zone_type_reason(r->has_type ? r->type : NULL)) {
         /* (0.7: a load that holds by the wait set and not by the metadata, a start or a diff that keeps the holds: the entry is put off until the signer's state is read again, st_pend_flush();
          * so is the release of a listed zone, st_sigw_release()) */
-        if (!held && !force && x->st.w_read && !sigw_auto(x) && (r->has_state || sigw_has(vs, id)))
+        if (!held && !force && x->st.w_read && !sigw_auto(x) && st_put_off(x, id, r->has_state, sigw_has(vs, id)))
             return st_pend_add(x, id, r->name, canon, zone_sec_kind(r->has_type ? r->type : NULL), r->has_state, r->gen, r->at, sigw_has(vs, id), false);
         if (held && !force && sigw_add(io, vs, id, r->name) != 0) return -1;
         if (!held || force) sigw_del(io, vs, id);
@@ -4432,10 +4433,29 @@ out:
 }
 
 
-/* the zones that wait for the signer (signer_wait_set()) into *w, and x->st.w; 0, or an EXIT_* status */
-static int st_wait_set(ctx_t *x, idset_t *w, bool say) {
+/* the zones that wait for the signer (signer_wait_set()) into *w, and x->st.w; the zones of the signer (signer_zones(), the metadata value as ids_are_signers() reads it) into *sg, and
+ * x->st.sig: only their entries, and those of the listed zones, are put off for the second look (st_pend_flush()).  A zone marked for the signer after this read is one with no signed version
+ * (no state row yet).  0, or an EXIT_* status */
+static int st_wait_set(ctx_t *x, idset_t *w, idset_t *sg, bool say) {
     free(w->v);
-    const int rc = signer_wait_set(x, true, w, say);
+    int rc = signer_wait_set(x, true, w, say);
+    free(sg->v);
+    memset(sg, 0, sizeof(*sg));
+    x->st.sig = NULL;
+    x->st.sig_known = false;
+    if (rc == 0 && x->drv->signer_zones) {
+        rc = x->drv->begin_snapshot(x->conn);
+        if (rc == 0) {
+            rc = x->drv->signer_zones(x->conn, signer_ids_cb, sg);
+            const int ec = x->drv->end_snapshot(x->conn);
+            if (rc == DB_STOPPED && sg->oom) rc = SIGW_OOM;
+            if (rc == 0) rc = ec;
+        }
+        if (rc == 0) {
+            x->st.sig = sg;
+            x->st.sig_known = true;
+        }
+    }
     if (rc == SIGW_OOM) {
         lg(LOG_ERR, "out of memory");
         x->oom = true;
@@ -4445,6 +4465,12 @@ static int st_wait_set(ctx_t *x, idset_t *w, bool say) {
     x->st.w = w->n ? w : NULL;
     x->st.w_read = true;
     return EXIT_OK;
+}
+
+/* the entry of this zone is put off for the second look at the signer's state (st_pend_flush()): a zone of the signer (or, when they cannot be listed, any zone with a state row), or a listed one */
+static bool st_put_off(const ctx_t *x, int64_t id, bool has_state, bool listed) {
+    if (listed) return true;
+    return x->st.sig_known ? idset_has(x->st.sig, id) : has_state;
 }
 
 /* One view of a source that has karidns_zone_state: a drain from the cursor, or a pass and a drain.  ST_PLAIN: the source has none (the caller lists it).
@@ -4459,7 +4485,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     int rc = conn_for(x, src, &reused, &fdev, &fino);
     if (rc != 0) return rc;
     int status = EXIT_OK;
-    idset_t wset = { 0 };
+    idset_t wset = { 0 }, sset = { 0 };
     db_schema_info_t si;
     memset(&si, 0, sizeof(si));
     if ((rc = x->drv->check_schema(x->conn, &si)) != 0) {
@@ -4473,10 +4499,12 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     st_ident(src, x->st.ident, &x->st.ident_len);
     x->st.w = NULL;
     x->st.w_read = false;
+    x->st.sig = NULL;
+    x->st.sig_known = false;
     /* 0.7 signer-wait (d): the first load after a start holds the zones that wait for the signer (a `reload -force` reads every zone as it is); so does a diff of everything that only stands
      * for one-zone requests that overflowed (sigw_keep): the requests of the signer it stands for are of zones that no longer wait */
     if ((x->reconcile || x->sigw_keep) && !x->store_full) {
-        if ((status = st_wait_set(x, &wset, true)) != EXIT_OK) goto out;
+        if ((status = st_wait_set(x, &wset, &sset, true)) != EXIT_OK) goto out;
 #ifdef KARIDNS_TEST_EVICT
         test_pause("KARIDNS_TEST_SIGW_PAUSE");
 #endif
@@ -4523,7 +4551,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
          * as at a start (signer_wait_set()); else a zone the signer is still working on went out without KDB_EF_HOLD and its unsigned version was read.  The set is read (again) after the
          * cursor: what is written after it is in the drain that follows; a zone written while the pass runs is put off and looked at again (st_pend_flush()), as is one on the list of the
          * waiting zones.  The drain after the pass says the waiting zones again as CHANGES upserts (st_drain()), whose answers keep the list right. */
-        if ((x->st.w_read || sigw_auto(x)) && !x->store_full && (status = st_wait_set(x, &wset, !x->st.w_read)) != EXIT_OK) goto out;      /* (said once a load) */
+        if ((x->st.w_read || sigw_auto(x)) && !x->store_full && (status = st_wait_set(x, &wset, &sset, !x->st.w_read)) != EXIT_OK) goto out;      /* (said once a load) */
         const bool holds = x->st.w_read;
         if (holds) {
             vs->sigw_pass++;
@@ -4584,7 +4612,10 @@ out:
     free(x->st.pend);
     x->st.pend = NULL;
     x->st.cpend = 0;
+    x->st.sig = NULL;
+    x->st.sig_known = false;
     free(wset.v);
+    free(sset.v);
     if (x->conn) x->drv->close(x->conn);
     x->conn = NULL;
     return status;
@@ -5699,6 +5730,7 @@ static int cfg_from_msg(const kdb_msg_t *m, lcfg_t *c) {
     c->signer_wait = m->u.config.signer_wait;
     c->bulk_threshold = m->u.config.bulk_threshold;
     c->store_proto = m->u.config.store_proto;
+    c->sigw_mark = m->u.config.sigw_mark;
     c->views = calloc(m->u.config.n_views ? m->u.config.n_views : 1, sizeof(lview_t));
     if (!c->views) return -1;
     kdb_iter_t it;
@@ -6495,7 +6527,7 @@ static void fetch_teardown(ctx_t *x) {
  * 0, or -1 when the stream is gone / the loader is told to stop / out of memory. */
 static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
     const db_driver_t *drv = lc->driver[0] ? driver_find(lc->driver) : NULL;
-    x->fetch_sigw = lc->store_proto && lc->signer_wait;          /* (0.7: the bodies of the zones that wait for the signer are marked, run_view()) */
+    x->fetch_sigw = lc->store_proto && lc->signer_wait && lc->sigw_mark;      /* (0.7: the bodies of the zones that wait for the signer are marked, run_view(); only for a Backend that takes it) */
     const lview_t *v = NULL;
     for (size_t i = 0; i < lc->nviews; i++)
         if (lc->views[i].index == fb->rq[0].view) v = &lc->views[i];
@@ -6585,7 +6617,7 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
 /* one request.  0, or -1 when the stream is gone / the loader is told to stop / out of memory */
 static int fetch_one(ctx_t *x, const lcfg_t *lc, const freq_t *r) {
     const db_driver_t *drv = lc->driver[0] ? driver_find(lc->driver) : NULL;
-    x->fetch_sigw = lc->store_proto && lc->signer_wait;          /* (0.7: the bodies of the zones that wait for the signer are marked, run_view()) */
+    x->fetch_sigw = lc->store_proto && lc->signer_wait && lc->sigw_mark;      /* (0.7: the bodies of the zones that wait for the signer are marked, run_view(); only for a Backend that takes it) */
     const lview_t *v = NULL;
     for (size_t i = 0; i < lc->nviews; i++)
         if (lc->views[i].index == r->view) v = &lc->views[i];

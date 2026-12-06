@@ -98,7 +98,7 @@ TDEF(td_cfg_view, "CONFIG.VIEW", sp_cfg_view);
 static const kdb_tspec_t sp_config[] = {
     S(KT_U64, KS_REQ, 0), S(KT_STR, KS_REQ | KS_NE, 32), S(KT_STR, 0, 64),
     { KT_NEST, 0, KDB_MAX_CONFIG_VIEWS, &td_cfg_view },
-    S(KT_U32, KS_MAXV, 2147483647u), S(KT_U8, KS_MAXV, 100), S(KT_U32, KS_MAXV, 16), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1) };
+    S(KT_U32, KS_MAXV, 2147483647u), S(KT_U8, KS_MAXV, 100), S(KT_U32, KS_MAXV, 16), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1) };
 TDEF(td_config, "CONFIG", sp_config);
 static const kdb_tspec_t sp_reload_req[] = {
     S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U16, KS_VIEW, 0), S(KT_NAME, 0, 0), S(KT_U8, KS_REQ | KS_MAXV, 1) };
@@ -449,6 +449,8 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         }
         if ((z->flags & KDB_ZF_SUMMARY) && z->zone_kind != KDB_ZK_PRIMARY)
             FAIL(why, wl, KDB_E_RANGE, "ZONE_BEGIN: the summary flag on a zone that is not a primary");
+        if ((z->flags & KDB_ZF_SIGNER_WAIT) && (!V(11).present || z->zone_kind != KDB_ZK_PRIMARY || !(z->flags & KDB_ZF_IMAGE) || (z->flags & KDB_ZF_SUMMARY)))
+            FAIL(why, wl, KDB_E_RANGE, "ZONE_BEGIN: the signer-wait mark on a zone that is not a body of the fetch stream (a primary with an image, a request id, no summary)");
         if (V(12).present != V(13).present || V(12).present != V(14).present)
             FAIL(why, wl, KDB_E_TLV_MISSING, "ZONE_BEGIN: the SOA timers (tags 12, 13, 14) come all together or not at all");
         if (V(12).present) {
@@ -592,6 +594,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.config.dir_only = V(8).present && V(8).u != 0;
         m->u.config.signer_wait = !V(9).present || V(9).u != 0;
         m->u.config.store_proto = V(10).present && V(10).u != 0;
+        m->u.config.sigw_mark = V(11).present && V(11).u != 0;
         m->u.config.n_views = nrep;
         m->u.config.body = fr->body;
         m->u.config.body_len = fr->len;

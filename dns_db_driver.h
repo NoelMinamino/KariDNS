@@ -400,12 +400,17 @@ typedef struct db_driver {
      * does not run), and its data is what was imported.  Ascending domain ids, one callback each, in a snapshot (PostgreSQL: a cursor).  NULL, or
      * DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state: nothing waits.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_UNAVAILABLE. */
     int (*signer_waiting)(db_conn_t *c, db_key_cb cb, void *ud);
-    /* 0.7 signer-wait: of the n domains in ids (at most DB_IN_MAX), those with a metadata row of the kind X-KARIDNS-SIGNER (any case and value; the loader checks the value,
-     * ids_are_signers()), ascending, one callback each: has_state (a row in karidns_signer_state) and waiting (the rule of signer_waiting(), for that one zone).  In the caller's
+    /* 0.7 signer-wait: of the n domains in ids (ascending, any n: SQLite3 asks in DB_IN_MAX chunks, PostgreSQL with one array), those with a metadata row of the kind X-KARIDNS-SIGNER (any
+     * case and value; the loader checks the value, ids_are_signers()), ascending, one callback each: has_state (a row in karidns_signer_state) and waiting (the rule of signer_waiting(), for
+     * that one zone; like it, still the time-based rule of the signer's catch-up: changed_at after signed_at, or another SOA serial).  In the caller's
      * snapshot (PostgreSQL: a cursor).  The loader asks it for the zones a page has just read, in a snapshot newer than that read, so that the version it read (or a newer one) is the
      * one it decides about (karidns_dbloader.c st_pend_flush()); a fetch asks it in the snapshot it reads the body in.  NULL, or DB_ERR_UNAVAILABLE without karidns_signer_state or
      * karidns_zone_state: no zone has a state row and none waits.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_UNAVAILABLE. */
     int (*signer_state_in)(db_conn_t *c, const int64_t *ids, size_t n, db_signer_state_cb cb, void *ud);
+    /* 0.7 signer-wait: every metadata row of the kind X-KARIDNS-SIGNER (any case; the loader checks the value), ascending by domain, in the caller's snapshot (PostgreSQL: a cursor).  The loader
+     * reads it with the wait set: only the entries of these zones (and of the zones on its list) are put off for the second look at the signer's state (karidns_dbloader.c st_pend_flush()).
+     * NULL: every zone with a state row is put off.  0, DB_STOPPED, -1, DB_ERR_RETRY. */
+    int (*signer_zones)(db_conn_t *c, db_meta_cb cb, void *ud);
 
     /* ---- 0.7 store, WP3: the paged calls (see the block above db_driver_t).  NULL = the driver has none. ---- */
     /* The number of domains, to size the index at a first fill.  view NULL: every row of `domains`.  view set: the zones the view mapping gives

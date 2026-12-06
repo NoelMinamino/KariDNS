@@ -3390,6 +3390,9 @@ static struct {
   bits_t np_done;
   /* signer-wait: the records held for the signer (DBR_HELD) since the loader connected (db_recon_held_reset()) */
   bits_t sig_held;
+  /* 0.7 signer-wait: the records whose body a forced entry asked for (a reload of the zone with `force`, an entry of `reload -force`): the operator wants the version as it is, so the fetch of it
+   * is installed even when the loader marks it as one that waits for the signer (db_store_fetch_forced_take()); the bit goes with that fetch */
+  bits_t force_fetch;
   /* 0.7 signer-wait (d): the holds of an earlier loader are kept until this one's first batch said which zones wait (db_recon_held_carry() .. _end()); carry_n: the holds it confirmed */
   bool carry;
   size_t carry_n;
@@ -3887,6 +3890,31 @@ static bool recon_hold_keeps(const char *view, const char *dname, const store_zo
   return *mem;
 }
 
+bool db_store_fetch_forced_take(const char *view, const char *zone) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !view || !zone) return false;
+  char name[DBS_NAME_MAX];
+  size_t nlen;
+  if (!store_name(zone, name, sizeof(name), &nlen)) return false;
+  bool forced = false;
+  rec_lock();
+  const int vid = view_ensure(st, view);
+  uint32_t zid = STORE_NONE;
+  if (vid >= 0) {
+    store_read_lock();
+    zid = store_find(st, (uint16_t)vid, name, nlen);
+    store_read_unlock();
+  }
+  if (zid != STORE_NONE) {
+    rc_lock();
+    forced = bits_get(&RC.force_fetch, zid);
+    if (forced) bits_clear(&RC.force_fetch, zid);
+    rc_unlock();
+  }
+  rec_unlock();
+  return forced;
+}
+
 bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *expect) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st || !view || !zone || !expect) return false;
@@ -4043,6 +4071,11 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     return DBR_ERROR;
   }
   if (np && (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED)) np_clear(zid);
+  if (!np && zid != STORE_NONE && (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED || res == DBR_PENDING)) {      /* (a body is asked for: a forced one is read as it is) */
+    rc_lock();
+    if (e->force || (t_pass_apply && RC.active && RC.force)) (void)bits_set(&RC.force_fetch, zid);
+    rc_unlock();
+  }
   if (zid_out) *zid_out = zid;
   return res;
 }

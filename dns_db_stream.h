@@ -172,7 +172,9 @@
  *                         summary (ZONE_BEGIN with the summary flag, settings and SOA timers, no zone image) also in a batch) |
  *                     9 signer_wait u8 O (0/1; 0.6.0 item C: database { signer-wait }; absent = 1) |
  *                     10 store_proto u8 O (0/1; 0.7 WP7a: use the store protocol: no INVENTORY is sent or wanted, the loader answers with MANIFEST / CHANGES; the Backend
- *                         sets it only when HELLO features has KDB_FEAT_STORE; absent = 0)
+ *                         sets it only when HELLO features has KDB_FEAT_STORE; absent = 0) |
+ *                     11 sigw_mark u8 O (0/1; 0.7: the Backend takes the ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; sent only to a loader whose HELLO features have
+ *                         KDB_FEAT_SIGW_MARK (an older loader refuses an unknown tag), and a loader sets the flag only when it got this tag (an older Backend refuses the bit))
  *   RELOAD_REQ (0x8002) 1 request_id u64 R | 2 scope u8 R (0 all, 1 one zone) | 3 view view O | 4 zone name O |
  *                     5 force u8 R (0/1); scope 1 needs tags 3 and 4, scope 0 forbids them.
  *                     Store protocol: scope 0 with force = 1 is a MANIFEST pass of every source (`karictl reload -force`); scope 0 without it drains the change log; scope 1
@@ -237,6 +239,7 @@
 #define KDB_FEAT_LOOKUP_BODY 0x4u    /* HELLO features: the loader answers FETCH_REQ mode KDB_FETCH_LOOKUP_FULL with LOOKUP_RESULT and, when it found a zone, the body of that zone (0.7 first start) */
 #define KDB_FEAT_IMAGE 0x8u          /* HELLO features: the loader sends a zone as a zone image (ZONE_BEGIN flag KDB_ZF_IMAGE, ZONE_IMAGE messages), tag 6 says which image version (0.7 M3) */
 #define KDB_FEAT_BATCH_STATUS 0x10u  /* HELLO features: the loader reads BATCH_RESULT tag 7 (the batch was not recorded by the store) and does not go past such a batch (0.7) */
+#define KDB_FEAT_SIGW_MARK 0x40u    /* HELLO features: the loader can mark a body of the fetch stream KDB_ZF_SIGNER_WAIT (0.7); the Backend that takes the flag says so in CONFIG tag 11 */
 #define KDB_FEAT_FGP 0x20u          /* HELLO features: the loader reads FETCH_REQ tag 9, the foreground pressure (0.7 plan A); the Backend sends the tag only to such a loader (an older one refuses an unknown tag) */
 #define KDB_FGP_MAX 4096u            /* FETCH_REQ tag 9: the largest value (the Backend clamps to it, the loader refuses more) */
 #define KDB_FGP_STALE_MS 1000        /* the loader takes a value of tag 9 older than this for 0 */
@@ -301,7 +304,8 @@ enum { KDB_ZK_PRIMARY = 0, KDB_ZK_SECONDARY, KDB_ZK_CATALOG };
 #define KDB_ZF_IMAGE 0x10u      /* 0.7 M3: the data of the zone is a zone image (ZONE_BEGIN tag 23 = its size, ZONE_IMAGE messages): required for every primary zone with data; rr_count is the n_rrs of the image */
 #define KDB_ZF_SUMMARY 0x8u     /* D1a, fetch stream: the zone's summary (serial, kind, settings), no data, rr_count 0, zero digest */
 #define KDB_ZF_SIGNER_WAIT 0x20u /* 0.7, fetch stream: the body is of a zone that waits for karidns-signer in the snapshot the loader read it in (it may be newer than the version the
-                                  * Backend asked for): it does not replace a signed version the Backend keeps (dns_db_store.c db_store_fetch_hold()) */
+                                  * Backend asked for): it does not replace a signed version the Backend keeps (dns_db_store.c db_store_fetch_hold()).  Only on a body of the fetch stream
+                                  * (a primary with an image and a request id, no summary), and only after CONFIG tag 11 said the Backend takes it */
 enum { KDB_ST_APPLIED = 0, KDB_ST_UNCHANGED, KDB_ST_REJECTED, KDB_ST_SHADOWED, KDB_ST_DELETED,
        KDB_ST_SEND_BODY,       /* D1a: SEND_BODY, to a summary (or to a zone body that was left out): the zone is in the Backend's memory in another version than the loader says, send it whole */
        KDB_ST_NOT_RESIDENT };  /* D1a: NOT_RESIDENT, to a zone body: the Backend took the version into its directory and left the data out (memory-limit), so it has no data of the zone */
@@ -422,6 +426,7 @@ typedef struct {
     bool dir_only;              /* tag 8 (D1a milestone 4): memory-limit is set; the loader sends the summary only (no data) for a zone the Backend does not have in memory */
     bool signer_wait;           /* tag 9 (0.6.0 item C): the loader does not reload a zone with the metadata X-KARIDNS-SIGNER=1 because of the change log; absent = true */
     bool store_proto;           /* tag 10 (0.7 WP7a): the store protocol (MANIFEST / CHANGES instead of INVENTORY); absent = false */
+    bool sigw_mark;             /* tag 11 (0.7): the Backend takes ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; absent = false */
     uint32_t n_views;
     const uint8_t *body; uint32_t body_len;       /* for kdb_config_views() */
 } kdb_config_t;

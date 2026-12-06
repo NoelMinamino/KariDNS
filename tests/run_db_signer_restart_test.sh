@@ -24,6 +24,8 @@
 #       signer's state: the start's drain reads the edit; its entry is put off and held (no clock: a transaction of any age).
 #   R10 (store only) the signer signs a new version and asks for its reload; while the fetch of that body waits (KARIDNS_TEST_FETCH_PAUSE), somebody edits the zone:
 #       the body read is the edit, which the signer has not signed.  It must not replace the signed version (ZONE_BEGIN KDB_ZF_SIGNER_WAIT, db_store_fetch_hold()).
+#   R11 (store only) `karictl reload <zone> force` of a zone that waits for the signer reads the version in the database as it is (the operator's override): the mark of
+#       the fetched body does not hold it again (db_store_fetch_forced_take()).
 #   R7, R7b and R10 need a loader built with the test switches (KARIDNS_TEST_EVICT: make karidns-dbloader-evict); they SKIP without one.
 #   R8  (store only) a zone newly marked for the signer, with no state row of the signer, waits because a drain held its change (the metadata rule); a gap pass does
 #       not release it (the pass holds what is on the list of the waiting zones and is still the signer's).
@@ -390,13 +392,14 @@ run_mode() {   # run_mode on|none
         rm -f "$FPAUSE.on"; : > "$FPAUSE"; chmod 666 "$FPAUSE"
         change sg.test "$S" $((S + 1)) 192.0.2.70
         signed sg.test $((S + 1))
-        $KCTL reload sg.test > /dev/null 2>&1 &
+        $KCTL reload sg.test > "$T/r10.out" 2>&1 &
         RP=$!
         i=0; while [ $i -lt 300 ] && [ ! -e "$FPAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
         [ -e "$FPAUSE.on" ] && pass "the fetch of the signed version waits" || fail "no fetch reached the test pause"
         change sg.test $((S + 1)) $((S + 2)) 192.0.2.71
         rm -f "$FPAUSE"
         wait "$RP" 2>/dev/null
+        grep -q "held for the signer" "$T/r10.out" && pass "the reload request says the zone is held for the signer" || { fail "the answer of the reload: $(cat "$T/r10.out")"; }
         # before the fix the body read was the edit, and the Backend installed it (its stamp check sees the record of the reload): the unsigned edit was served
         stays_ans www.sg.test "$A" 5 && pass "the edit read by the fetch does not replace the signed version" || fail "the fetch installed the version the signer has not signed (got '$(qa www.sg.test)')"
         wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
@@ -406,6 +409,17 @@ run_mode() {   # run_mode on|none
     else
         skip "R10: the loader has no test pauses (make karidns-dbloader-evict)"
     fi
+
+    echo "== store $1: R11 reload <zone> force of a zone that waits for the signer reads the version as it is"
+    S=$(cur_serial sg.test); A=$(qa www.sg.test)
+    change sg.test "$S" $((S + 1)) 192.0.2.80
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the edit waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    stays_ans www.sg.test "$A" 2 && pass "...and the signed version serves" || fail "the edit was served before the force (got '$(qa www.sg.test)')"
+    OUT=$($KCTL reload sg.test force 2>&1)
+    # before the fix the fetched body carried the signer-wait mark and the Backend held the zone again: the answer said unchanged and the signed version kept serving
+    wait_ans www.sg.test 192.0.2.80 10 && pass "force: the version in the database is served ($(echo "$OUT" | head -1))" || fail "force did not read the version as it is (got '$(qa www.sg.test)'; $OUT)"
+    echo "$OUT" | grep -q "applied" && pass "...and the request says applied" || fail "the answer of the forced reload: $OUT"
+    signed sg.test $((S + 1))
     stop_server
 }
 

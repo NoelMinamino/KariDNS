@@ -151,6 +151,7 @@ typedef struct ing_job {
   bool iv_valid;                         /* a fetch of the whole zone: the version the directory had when the request was made (the zone is not installed if it has another by now) */
   int64_t iv_sid;
   uint32_t iv_serial;
+  bool sig_held;                         /* 0.7 signer-wait: the body was dropped and the record held for the signer (db_store_fetch_hold()): a reload request says so */
   bool iv_st_valid;                      /* 0.7 WP7b: the stamp of the store's record when the request was made: a body for another stamp (the database changed again, or the zone is gone) is dropped */
   uint64_t iv_st_gen, iv_st_time;
 } ing_job_t;
@@ -324,6 +325,7 @@ typedef struct {
   bool rf_has;                   /* what the job of the request fetch became (fetch_job_finish() to fetch_complete()) */
   uint64_t rf_id;
   uint8_t rf_status;
+  bool rf_held;                  /* ... and it was held for the signer (ing_job_t.sig_held) */
   uint32_t rf_serial;
   char rf_reason[KDB_REASON_LEN];
   bool req_wait;               /* the zone of the request the batch answers is being fetched: the batch is not answered before it is here */
@@ -396,7 +398,7 @@ typedef struct {
   bool lq_turn;
 } ing_t;
 
-enum { ROUT_NONE = 0, ROUT_APPLIED, ROUT_SHADOWED, ROUT_REJECTED, ROUT_FAILED, ROUT_DELETED };
+enum { ROUT_NONE = 0, ROUT_APPLIED, ROUT_SHADOWED, ROUT_REJECTED, ROUT_FAILED, ROUT_DELETED, ROUT_HELD };
 static void answer_request(ing_t *g);
 static void fetch_adopt(ing_t *g, int fd);
 static void fetch_drop(ing_t *g);
@@ -785,6 +787,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
     if (snap->memory_limit && !dbdir()) kdb_enc_u8(&g->enc, 8, 1);       /* D1a milestone 4: the directory only for the zones that are not in memory (design 3.3); with the zone store (S3) the store is the directory and a zone is sent whole */
     kdb_enc_u8(&g->enc, 9, db->signer_wait ? 1 : 0);        /* 0.6.0 item C: a changed zone of the signer waits for the signer */
     if (store_proto) kdb_enc_u8(&g->enc, 10, 1);            /* 0.7 WP7b: the store protocol (no INVENTORY: the loader lists the zones or the changes, the Backend asks for the bodies) */
+    if (store_proto && (g->loader_feat & KDB_FEAT_SIGW_MARK)) kdb_enc_u8(&g->enc, 11, 1);      /* 0.7: the signer-wait mark of a fetched body is taken (only a loader that knows the tag gets it) */
     ok = kdb_enc_end(&g->enc) == 0 && !too_many && idx <= 0xFFFF &&(snap->nviews == 0 || (g->view_names && g->view_db));
   }
   rcu_aux_read_unlock();
@@ -1325,8 +1328,10 @@ static void job_execute(ing_job_t *j) {
     /* 0.7 signer-wait: the loader read the body in a snapshot where the zone waits for the signer (KDB_ZF_SIGNER_WAIT): it may be a version newer than the one asked for, which nobody has
      * signed.  It does not replace a signed version that is here (the image, or the version in memory): the record is held as a CHANGES entry with KDB_EF_HOLD holds it, and the body is
      * dropped.  Without a signed version here it is installed, as a held version is read then (availability first).  A loader that sets the flag wrongly only keeps an older version. */
-    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && db_store_fetch_hold(j->view_name, j->zone, &now)) {
+    const bool forced = db_store_fetch_forced_take(j->view_name, j->zone);      /* (a forced reload: the operator's version, as it is; the mark goes with this body either way) */
+    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && !forced && db_store_fetch_hold(j->view_name, j->zone, &now)) {
       j->status = KDB_ST_UNCHANGED;
+      j->sig_held = true;
       job_drop_image(j);
       return;
     }
@@ -3707,6 +3712,10 @@ static void request_clause(ing_t *g, int i, char *out, size_t cap, bool *ok, boo
   case ROUT_DELETED:
     snprintf(out, cap, "deleted (it is no longer in the database)");
     break;
+  case ROUT_HELD:                                        /* (0.7 signer-wait: the version read waits for karidns-signer; `force` reads it as it is) */
+    snprintf(out, cap, "held for the signer: the version in the database is not signed yet, the signed version%s keeps serving (reload <zone> force reads it as it is)",
+             n > 0 ? "" : " here");
+    break;
   default: /* nothing was sent for the zone: the loader found it unchanged, or the database does not have it */
     /* (a zone out of memory is a zone of the database too: the directory knows its version, a summary; only a zone the registry has no usable version of, or that is deleted, is not) */
     if (n > 0 && !(info.flags & ZDIR_F_DELETED) && (info.has_entry || info.last_result == DBREG_APPLIED)) {
@@ -4400,8 +4409,8 @@ static void req_fetch_done(ing_t *g, const ing_freq_t *done, bool ok, const char
       g->req_outcome = ROUT_REJECTED;
       snprintf(g->req_reason, sizeof(g->req_reason), "%s", g->rf_reason);
       break;
-    default:                                             /* the body was not needed after all (the version here is the database's): "unchanged" */
-      g->req_outcome = ROUT_NONE;
+    default:                                             /* the body was not needed after all (the version here is the database's): "unchanged"; or it waits for the signer */
+      g->req_outcome = g->rf_held ? ROUT_HELD : ROUT_NONE;
       break;
     }
     g->req_serial = g->rf_serial;
@@ -4423,6 +4432,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
         g->rf_has = true;
         g->rf_id = r->id;
         g->rf_status = j->status;
+        g->rf_held = j->sig_held;
         g->rf_serial = j->serial;
         snprintf(g->rf_reason, sizeof(g->rf_reason), "%s", j->reason);
       }

@@ -3665,6 +3665,18 @@ static void test_signer_waiting_set(void) {
         CHECK(signer_state_of(&x, q, 8, true, sg, row, wt) == 0);
         /* 7: the signer's, no row; 1: signed, not waiting; 4: changed after the signature; 6: a row, no metadata; 5: metadata 0; 3: never signed; 2: another serial; 99: none */
         CHECK(sg[0] && !row[0] && !wt[0] && sg[1] && row[1] && !wt[1] && sg[2] && row[2] && wt[2] && !sg[3] && !wt[3] && !sg[4] && sg[5] && wt[5] && sg[6] && wt[6] && !sg[7] && !row[7] && !wt[7]);
+        {   /* signer_zones(): the zones with the metadata, the value as ids_are_signers() reads it (5 says 0); st_put_off() takes only them and the listed ones */
+            idset_t zs = { 0 };
+            CHECK(db_driver_sqlite3.begin_snapshot(c) == 0 && db_driver_sqlite3.signer_zones(c, signer_ids_cb, &zs) == 0 && db_driver_sqlite3.end_snapshot(c) == 0);
+            CHECK_MSG(zs.n == 5 && zs.v[0] == 1 && zs.v[1] == 2 && zs.v[2] == 3 && zs.v[3] == 4 && zs.v[4] == 7, "%zu", zs.n);
+            x.st.sig = &zs;
+            x.st.sig_known = true;
+            CHECK(st_put_off(&x, 4, true, false) && !st_put_off(&x, 6, true, false) && st_put_off(&x, 6, true, true));
+            x.st.sig_known = false;
+            CHECK(st_put_off(&x, 6, true, false) && !st_put_off(&x, 6, false, false));
+            x.st.sig = NULL;
+            free(zs.v);
+        }
         vstate_t *pv = &io->vst[slot];
         x.st.w_read = true;
         x.batch_kind = KDB_BATCH_DIFF;                                 /* (a diff that keeps the holds: a listed zone stays held only without a state row) */

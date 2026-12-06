@@ -3312,7 +3312,7 @@ static void test_zone_image_frames(void) {
             { "image flag on a summary", KDB_ZF_IMAGE | KDB_ZF_SUMMARY, true, 4096, KDB_ZK_PRIMARY, KDB_E_RANGE },
             { "image flag on a secondary", KDB_ZF_IMAGE, true, 4096, KDB_ZK_SECONDARY, KDB_E_RANGE },
             { "image flag on a catalog consumer", KDB_ZF_IMAGE, true, 4096, KDB_ZK_CATALOG, KDB_E_RANGE },
-            { "image flag with the signer-wait mark (0.7, bit 5)", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, 4096, KDB_ZK_PRIMARY, KDB_OK },
+            { "the signer-wait mark (0.7, bit 5) without a request id: not a body of the fetch stream", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, 4096, KDB_ZK_PRIMARY, KDB_E_RANGE },
             { "flag bit 6 is reserved", 64, false, 0, KDB_ZK_PRIMARY, KDB_E_RANGE },
         };
         for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
@@ -3323,6 +3323,29 @@ static void test_zone_image_frames(void) {
             kdb_rc_t rc = kdb_decode(&fr, NVIEWS, &m, why, sizeof(why));
             CHECK_RC(c[i].what, rc, c[i].want);
             if (rc == KDB_OK) CHECK(m.u.zone_begin.image_size == ((c[i].flags & KDB_ZF_IMAGE) ? c[i].sz : 0) && m.u.zone_begin.flags == c[i].flags);
+        }
+    }
+    /* 0.7: the signer-wait mark only on a body of the fetch stream (a primary with an image and a request id, no summary) */
+    {
+        kdb_frame_t fr;
+        kdb_framer_t f;
+        const struct { const char *what; uint32_t flags; bool size; uint8_t kind; uint64_t req; kdb_rc_t want; } c[] = {
+            { "signer-wait mark on a fetched body", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, KDB_ZK_PRIMARY, 9, KDB_OK },
+            { "signer-wait mark without a request id", KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT, true, KDB_ZK_PRIMARY, 0, KDB_E_RANGE },
+            { "signer-wait mark on a summary", KDB_ZF_SUMMARY | KDB_ZF_SIGNER_WAIT, false, KDB_ZK_PRIMARY, 9, KDB_E_RANGE },
+            { "signer-wait mark without an image", KDB_ZF_SIGNER_WAIT, false, KDB_ZK_PRIMARY, 9, KDB_E_RANGE },
+            { "signer-wait mark on a secondary", KDB_ZF_SIGNER_WAIT, false, KDB_ZK_SECONDARY, 9, KDB_E_RANGE },
+        };
+        for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            kdb_enc_reset(&e);
+            im_begin(&e, c[i].flags, c[i].kind == KDB_ZK_PRIMARY ? 4 : 0, c[i].size, 4096, c[i].kind, c[i].req);
+            kdb_framer_init(&f, KDB_FROM_LOADER, g_rbuf, sizeof(g_rbuf));
+            CHECK(kdb_framer_feed(&f, e.buf, e.len) == KDB_OK && kdb_framer_next(&f, &fr) == KDB_OK);
+            why[0] = '\0';
+            kdb_rc_t rc = kdb_decode(&fr, NVIEWS, &m, why, sizeof(why));
+            CHECK_RC(c[i].what, rc, c[i].want);
+            if (rc == KDB_OK) CHECK((m.u.zone_begin.flags & KDB_ZF_SIGNER_WAIT) && m.u.zone_begin.request_id == 9);
+            else CHECK(strstr(why, "signer-wait") != NULL);
         }
     }
 

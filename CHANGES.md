@@ -337,7 +337,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   of waiting zones that still have the metadata (at a start and after overflowed requests only those the signer never signed), and a zone written while the pass runs,
   whatever the age of the writer's transaction (the state of the zones of each page is read again in a new snapshot). More one-zone reload requests at once than the
   loader queues (64, or a gap in `karidns_reload_requests`) made a diff of every zone that released every waiting zone; it now keeps them held. A body the Backend fetched
-  after somebody edited a zone the signer had just signed replaced the signed version with the unsigned edit; such a body is now marked by the loader and does not.
+  after somebody edited a zone the signer had just signed replaced the signed version with the unsigned edit; such a body is now marked by the loader and does not (a
+  forced reload, `karictl reload <zone> force`, still reads the version as it is).
 - **Database zones and the zone store: smaller fixes from the 0.7 external audit**: the count of the attach table and the highest settings id were plain variables read
   without their lock (a data race; now atomics), the release of a stored image counted its segment reference down without release ordering (the cleaner could unmap a
   segment before the last read through it on a weakly ordered CPU such as arm64), `store.recon.queued` could show a wrapped number, the key of a parked query folded more

@@ -1017,6 +1017,12 @@ static void test_signer_waiting(void) {
         sst_t ss = { .n = 0 };
         CHECK(D->signer_state_in != NULL && D->signer_state_in(c, q, 7, sst_add, &ss) == 0);
         CHECK_MSG(ss.n == 5 && ss.id[0] == 9001 && ss.f[0] == 1 && ss.id[1] == 9002 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 3 && ss.id[4] == 9006 && ss.f[4] == 0, "%zu rows", ss.n);
+        int64_t big[300];                                                /* (any n: one array, more than DB_IN_MAX ids) */
+        for (int i = 0; i < 300; i++) big[i] = 8000 + i;
+        big[299] = 9002;
+        sst_t sb = { .n = 0 };
+        CHECK(D->signer_state_in(c, big, 300, sst_add, &sb) == 0 && sb.n == 1 && sb.id[0] == 9002 && sb.f[0] == 3);
+        CHECK(D->signer_zones != NULL);
     }
     D->end_snapshot(c);
     D->close(c);
