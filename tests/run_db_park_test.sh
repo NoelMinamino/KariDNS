@@ -7,7 +7,7 @@
 # in the state of an evicted one: in the directory, no data in memory.  `evict` answers OK only for a zone that is in memory, so a second
 # `evict` after a query shows that the query brought the zone back through the fetch stream.  Checked:
 #   - a UDP query and a TCP query for an evicted zone are answered with the data of the database (parked, fetched, woken)
-#   - NOTIFY and UPDATE (UDP and TCP) for an evicted zone are answered at once (REFUSED; FORMERR without OPT for the class ANY / NONE) and do not fetch
+#   - NOTIFY and UPDATE (UDP and TCP) for an evicted zone are answered at once (NOTIFY NOERROR as BIND 9.20, UPDATE REFUSED; FORMERR without OPT for the class ANY / NONE) and do not fetch
 #     the zone; an AXFR over UDP is REFUSED (allow-transfer) or a FORMERR, and does not fetch the zone either
 #   - an UPDATE (UDP and TCP) for an evicted zone parks, the zone is read, the UPDATE is applied and the zone stays in memory (pinned, dbstatus)
 #   - a karictl reconfig that adds a zone does not drop the zone that is out of memory (it still parks, fetches and answers)
@@ -190,7 +190,7 @@ echo "== NOTIFY and UPDATE for an evicted zone neither park nor fetch"
 evicted a.test. "a.test is out of memory"
 for tr in udp tcp; do
     got=$(perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" "$tr-op" 4 a.test 2>&1)
-    echo "$got" | grep -q 'rcode=5$' && pass "$tr: NOTIFY is REFUSED at once ($got)" || fail "$tr: NOTIFY: $got"
+    echo "$got" | grep -q 'rcode=0$' && pass "$tr: NOTIFY to the primary is answered NOERROR at once, as BIND 9.20 ($got)" || fail "$tr: NOTIFY: $got"
     got=$(perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" "$tr-op" 5 a.test 2>&1)
     echo "$got" | grep -q 'rcode=5$' && pass "$tr: UPDATE without allow-update is REFUSED at once ($got)" || fail "$tr: UPDATE: $got"
     # a zone section of class ANY / NONE (BIND: the message does not parse): FORMERR without the zone section and without OPT

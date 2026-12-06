@@ -5449,7 +5449,9 @@ process_tcp_client: ;
             tsig_key_t *matched_key = (tsig.status == TSIG_REQ_VALID) ? tsig.key : NULL;
             /* A question section that does not parse (dns_question_section_ok()) is a FORMERR without OPT before everything else, for every client: BIND's
              * dns_message_parse() fails there, before the TSIG, the EDNS version, the zone and the ACL are looked at (the query engine does the same) */
-            const bool q_bad = !dns_question_section_ok(msg, msg_len);
+            dns_qsection_t xqs;                                 /* (walked once for every answer below, 0.7) */
+            dns_question_section_check(msg, msg_len, &xqs);
+            const bool q_bad = !xqs.ok;
             /* X-28, RFC 6891 §6.1.3: 実装していない EDNS VERSION は、クエリ経路と同じく TSIG の検証の後、
              * allow-transfer より前に BADVERS (TSIG が正しければ署名する) */
             bool badvers = !q_bad && tsig.status != TSIG_REQ_ERROR && tsig.status != TSIG_REQ_FORMERR &&
@@ -5604,14 +5606,21 @@ process_tcp_client: ;
               uint16_t qd_echo = 1;
               int built;
               const bool send_ede = cfg ? cfg->send_extended_errors : false;
+              /* 0.7, RFC 7873 §5.2.3, as the query path (dns_query_engine.c) and BIND 9.20: the answer carries a server cookie made now, not the
+               * request's COOKIE, BADVERS included (process_opt() reads the COOKIE also then); a bad question section has no OPT, and the FORMERR
+               * of a TSIG RR that does not parse none either (BIND fails while it parses the message: DNS_R_BADTSIG, before process_opt()) */
+              edns_info_t *err_edns = &edns;
+              if (q_bad) edns.has_cookie = false;
+              else edns_set_answer_cookie(cfg, ctx_tcp->client_ip, &edns);
               if (badvers) {
                 /* the questions as BIND echoes them (dns_error_qd_echo(): none for an opcode other than QUERY, NOTIFY and UPDATE) */
-                built = dns_build_badvers_response(msg, msg_len, res_buf, sizeof(res_buf), dns_error_qd_echo(msg, msg_len), &edns, true, cfg);
+                built = dns_build_badvers_response_qs(&xqs, msg, msg_len, res_buf, sizeof(res_buf), xqs.echo, &edns, true, cfg);
               } else {
                 if (q_bad) {
                   rcode = 1;       /* no OPT: dns_build_error_response() leaves it out of a FORMERR for a bad question section */
                 } else if (tsig.status == TSIG_REQ_FORMERR) {
-                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG */
+                  rcode = 1;       /* RFC 8945 §5.2: 解釈できない TSIG (no OPT for an RR that does not parse, as BIND: see above) */
+                  if (tsig.parse_failed) err_edns = NULL;
                 } else if (tsig.status == TSIG_REQ_ERROR) {
                   rcode = 9;       /* RFC 8945 §5.2.1-§5.2.4: TSIG のエラーは NOTAUTH */
                   add_ede(&edns, send_ede, 18, "Invalid TSIG");
@@ -5634,10 +5643,10 @@ process_tcp_client: ;
                   add_ede(&edns, send_ede, 18, "Query refused due to access control");
                 }
                 /* a FORMERR echoes the questions as BIND does (dns_error_qd_echo()) */
-                if (rcode == 1) qd_echo = dns_error_qd_echo(msg, msg_len);
+                if (rcode == 1) qd_echo = xqs.echo;
                 /* 質問セクションまで (Rule 3)。TSIG なしの要求への応答は署名しない (RFC 8945 §5.3) */
-                built = dns_build_error_response(msg, msg_len, res_buf, sizeof(res_buf), rcode, 0, qd_echo,
-                                                 &edns, true, cfg);
+                built = dns_build_error_response_qs(&xqs, msg, msg_len, res_buf, sizeof(res_buf), rcode, 0, qd_echo,
+                                                 err_edns, true, cfg);
               }
               int signed_len = tsig_finish_response(res_buf, (size_t)built, sizeof(res_buf), &tsig);
               if (signed_len < DNS_HEADER_SIZE) {

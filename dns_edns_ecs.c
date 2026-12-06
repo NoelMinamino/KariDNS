@@ -92,6 +92,16 @@ bool generate_server_cookie(const server_config_t *cfg, const char *client_ip,
                                       server_cookie, server_cookie + 8);   /* one parse of the address */
 }
 
+void edns_set_answer_cookie(const server_config_t *cfg, const char *client_ip, edns_info_t *edns) {
+    if (!edns || !edns->has_cookie) return;
+    if (client_ip && generate_server_cookie(cfg, client_ip, edns->client_cookie, edns->server_cookie, (uint32_t)time(NULL))) {
+        edns->server_cookie_len = SERVER_COOKIE_LEN;
+    } else {
+        edns->server_cookie_len = 0;
+        edns->has_cookie = false;
+    }
+}
+
 server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const char *client_ip,
                                             const uint8_t client_cookie[8],
                                             const uint8_t *server_cookie, size_t server_cookie_len,
