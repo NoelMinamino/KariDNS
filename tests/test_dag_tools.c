@@ -4140,11 +4140,13 @@ static void test_dag_tools_feature_case_211(void) {
     socklen_t al = sizeof a;
     assert(getsockname(ls, (struct sockaddr *)&a, &al) == 0);
     int port = ntohs(a.sin_port);
-    close(ls);   /* nobody listens on it now */
+    /* the socket stays bound and does not listen while we connect: the port is ours, so another test running at the same time cannot take it
+     * and accept the connection (flake 135: the port was closed first and taken by a parallel test), and a connect to it is refused */
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int s = connect_tcp("127.0.0.1", port, NULL, 10);
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    close(ls);
     assert(s < 0);
     assert(t1.tv_sec - t0.tv_sec < 5);   /* (a timeout of 10 s is not what ended it) */
     printf("  -> passed.\n");
