@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-11-24" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -85,7 +85,10 @@ that are being signed are finished (their key files are wiped), exit status 0; a
 second signal does not interrupt a zone. \fBSIGHUP\fR reads the configuration
 file again: a file with a mistake is refused and the old settings
 stay. \fBdatabase\fR, \fBconninfo\-file\fR, \fBsqlite\-file\fR, \fBschema\fR and
-\fBwork\-dir\fR need a restart (SIGHUP logs a warning and keeps the old value);
+\fBwork\-dir\fR need a restart (SIGHUP logs a warning and keeps the old value;
+when the new file does not fit the kept values, for instance \fBdatabase\fR
+changed from \fBsqlite3\fR to \fBpg\fR and the new file has no
+\fBkarictl\-config\fR, the whole new file is refused and the old settings stay);
 so do \fBlog\fR and the paths of the tools (\fBkaridns\-zone\fR,
 \fBkaricheck\fR, \fBkarictl\fR, \fBbind\-tools\fR), which are read at start
 only. Everything else (\fBworkers\fR, the signature times, \fBverify\fR,
@@ -241,8 +244,8 @@ again; a burst of changes waits at most 6 times as long (30 s).
 \fBtimeout\fR
 \fIDefault:\fR \fB1800\fR
 .br
-\fIMeaning:\fR Seconds a child process may run (at least 10); then it is killed
-and the zone fails.
+\fIMeaning:\fR Seconds a child process may run (10 seconds to 7 days); then it
+is killed and the zone fails.
 .TP 8
 \fBlog\fR
 \fIDefault:\fR \fBstderr\fR
@@ -254,10 +257,12 @@ and the zone fails.
 \fBvalidity\fR, \fBrefresh\fR, \fBjitter\fR, \fBverify\fR and
 \fBnsec3\-opt\-out\fR can also be set per zone, in a \fB[zone <name>]\fR
 section; the zone name is plain LDH (letters, digits, hyphen, underscore; IDNs
-in their punycode form) and written once. The whole must satisfy \fBrefresh >
-0\fR and \fB\fBrefresh + jitter < validity\fB\fR for the global values and for
-every zone (otherwise every signature would fall due at once); \fB\-\-check\fR
-and \fBSIGHUP\fR say which one does not.
+in their punycode form) and written once. A section applies to the zone however
+the database writes its name (\fBdomains.name\fR in upper case or with a final
+dot: the names are compared in lower case, without the dot). The whole must
+satisfy \fBrefresh > 0\fR and \fB\fBrefresh + jitter < validity\fB\fR for the
+global values and for every zone (otherwise every signature would fall due at
+once); \fB\-\-check\fR and \fBSIGHUP\fR say which one does not.
 .PP
 .RS 2
 .nf
@@ -316,9 +321,21 @@ changed: it must be a directory of the signer's user with mode \fB0700\fR (what
 \fB\-\-check\fR wants), else the start is refused. A missing one is made (the
 user's, \fB0700\fR) only in an existing parent, or in
 \fB/var/db/karidns\-signer\fR (the home of the package's user, the parent of the
-default), which is made too; any other missing parent, a relative path, a
-\fB.\fR or \fB..\fR component and a symbolic link in the path are refused (no
-chain of directories is made as root). The rc script mounts a tmpfs
+default), which is made too, as root's with mode \fB0755\fR; any other missing
+parent, a relative path, a \fB.\fR or \fB..\fR component and a symbolic link in
+the path are refused (no chain of directories is made as root). \fBEvery
+directory above the work directory must belong to root and be closed to
+others\fR (0.7): the work directory is the only one the user owns, so the user
+cannot rename a component of the path between the checks and what root does with
+it (\fBmount(8)\fR mounts on the target of a symbolic link, \fBinstall \-d\fR
+changes the owner of what it finds there). A directory that others may write is
+accepted only with the sticky bit and when its next component is root's; so
+\fB/var/tmp/...\fR as the work-dir is refused. A \fB/var/db/karidns\-signer\fR
+made by an earlier rc script belongs to the signer's user: the 0.7 package's
+post-install script gives it to root (that directory only); without the package
+the start and configtest are refused with the fix, \fBchown root:wheel
+/var/db/karidns\-signer; chmod 0755 /var/db/karidns\-signer\fR (the work
+directory below it stays the user's). The rc script mounts a tmpfs
 (\fBkaridns_signer_tmpfs_size\fR, default 256m, mode \fB0700\fR) on the
 \fBwork\-dir\fR of the configuration file, starts the daemon with
 \fBdaemon(8)\fR (restart after 10 s if it dies, for instance because the
@@ -362,7 +379,12 @@ a ZSK), signs the zone, stores the keys, and sets the metadata
 \fBX\-KARIDNS\-SIGNER\fR, \fBPRESIGNED\fR and (NSEC3)
 \fBNSEC3PARAM\fR. \fBadd\fR: one more key (\fBksk\fR or \fBzsk\fR; \fBcsk\fR
 makes a key with the SEP bit, like \fBksk\fR) for a zone the signer signs; the
-zone is signed again with it at once.
+zone is signed again with it at once. The statement that stores the key answers
+an \fBadd\fR request (0.7), so a crash in between never leaves it pending for a
+second key. A new key never has the algorithm and key tag of a key the zone has
+(RFC 4034 appendix B: the tag is 16 bits; \fBdnssec\-keygen\fR runs in an empty
+directory and cannot see the zone's keys): such a key is made again, up to 16
+times.
 .TP 8
 \fBalgorithm\fR
 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256, the default), 14
@@ -415,50 +437,56 @@ last one. The next try of the request, or a new \fBenable\fR request of the
 zone, finds the rows by that note and signs with exactly those keys (\fBsigning
 enabled with the keys an earlier try stored (cryptokeys <ids>)\fR); a failed
 request says so in its message (\fBthe zone is not signed, the new keys are kept
-(stored keys: cryptokeys <ids>; ...): <the reason>\fR). Keys the note does not
-name (a row added or removed by hand) make the zone refused as above.
+(stored keys: cryptokeys <ids>; ...): <the reason>\fR), whatever failed it: a
+failure recorded later (the zone kept changing, a database error before the note
+was read) keeps the note in front of its own reason (0.7). Keys the note does
+not name (a row added or removed by hand) make the zone refused as above.
 .SH HOW A ZONE IS SIGNED
 For each zone, in a work directory of its own (wiped on every path, also after
 an error and at start):
 .IP 1. 4
 \fBLock.\fR PostgreSQL:
-\fBpg_try_advisory_lock(hashtextextended('karidns\-signer:<id>', 0))\fR, so
-several signer instances can share a database and a zone is signed by one of
-them (a zone that another instance holds is tried again after 30 s). SQLite3:
-one signer per database file. Since 0.7 the lock is held by the kernel:
-\fB<file>.signer.lock\fR is a small SQLite file of its own that the signer locks
-with a \fBBEGIN EXCLUSIVE\fR transaction, switches to SQLite's exclusive locking
-mode inside it (\fBPRAGMA locking_mode = EXCLUSIVE\fR, one write, commit) and
-keeps open while it runs; SQLite keeps the file's lock (a \fBfcntl(2)\fR
-byte-range lock) until the file is closed, and the kernel drops it when the
-process ends, however it ends (\fBkill \-9\fR, a crash, a reboot), so there is
-no stale lock to remove and no pid to trust. A second signer started on the same
-database waits one second for the lock (so that signers started at the same
-instant settle on exactly one) and then stops with \fBanother karidns\-signer
-(pid N) works on this database: <file>.signer.lock is locked\fR (the pid is the
-one the holder wrote into the file, for this message only). The lock file is
-left in place when the signer stops (removing it could let two signers lock two
-different files). Its path is not trusted, since the directory is writable and
-another account may write it too (a WebAdmin sharing the file): the signer
-creates a missing lock file itself (\fBO_CREAT|O_EXCL|O_NOFOLLOW\fR, mode 0600)
-and accepts an existing one only as a regular file owned by the signer's user
-with one link; a symbolic link, a directory, a FIFO or device, a file of another
-user (after a run as root, for a test: chown it to the service user or remove it
-while no signer runs) or a hard link stops the start with \fBcannot take the
-lock file <file>.signer.lock: it is ...\fR and is left as it is. After SQLite
-has opened and locked the file, the signer checks that the path still names the
-same inode and that the file has no tables before it writes to
-it. \fBnode:sqlite\fR does not hand out SQLite's descriptor, so one window stays
-open: another account that can write the directory can swap the path between the
-check and SQLite's open and swap it back before the second look; the worst it
-gets is a short lock on the file it pointed to and a refused start, never a
-write to it unless that file is empty or a SQLite file without tables (then the
-pid goes into its header). Keep the database directory writable only by the
-signer's user (and the group of a WebAdmin you trust) to close it. A 0.6.x lock
-file (a pid as text) is not a database: the first 0.7 signer empties it and uses
-it, whatever pid it names, so stop the 0.6.x signer before you start 0.7 (a
-package upgrade restarts the service). The lock needs \fBfcntl\fR locks that
-work across processes, as on UFS and ZFS; a database on NFS is not supported.
+\fBpg_try_advisory_lock(hashtextextended('karidns\-signer:' || current_schema()
+|| ':<id>', 0))\fR, so several signer instances can share a database and a zone
+is signed by one of them (a zone that another instance holds is tried again
+after 30 s). The schema in the key is the one the server resolves (0.7): an
+instance without \fBschema\fR and one with \fBschema = public\fR take the same
+lock (an older instance without \fBschema\fR took another one: upgrade the
+instances together). SQLite3: one signer per database file. Since 0.7 the lock
+is held by the kernel: \fB<file>.signer.lock\fR is a small SQLite file of its
+own that the signer locks with a \fBBEGIN EXCLUSIVE\fR transaction, switches to
+SQLite's exclusive locking mode inside it (\fBPRAGMA locking_mode =
+EXCLUSIVE\fR, one write, commit) and keeps open while it runs; SQLite keeps the
+file's lock (a \fBfcntl(2)\fR byte-range lock) until the file is closed, and the
+kernel drops it when the process ends, however it ends (\fBkill \-9\fR, a crash,
+a reboot), so there is no stale lock to remove and no pid to trust. A second
+signer started on the same database waits one second for the lock (so that
+signers started at the same instant settle on exactly one) and then stops with
+\fBanother karidns\-signer (pid N) works on this database: <file>.signer.lock is
+locked\fR (the pid is the one the holder wrote into the file, for this message
+only). The lock file is left in place when the signer stops (removing it could
+let two signers lock two different files). Its path is not trusted, since the
+directory is writable and another account may write it too (a WebAdmin sharing
+the file): the signer creates a missing lock file itself
+(\fBO_CREAT|O_EXCL|O_NOFOLLOW\fR, mode 0600) and accepts an existing one only as
+a regular file owned by the signer's user with one link; a symbolic link, a
+directory, a FIFO or device, a file of another user (after a run as root, for a
+test: chown it to the service user or remove it while no signer runs) or a hard
+link stops the start with \fBcannot take the lock file <file>.signer.lock: it
+is ...\fR and is left as it is. After SQLite has opened and locked the file, the
+signer checks that the path still names the same inode and that the file has no
+tables before it writes to it. \fBnode:sqlite\fR does not hand out SQLite's
+descriptor, so one window stays open: another account that can write the
+directory can swap the path between the check and SQLite's open and swap it back
+before the second look; the worst it gets is a short lock on the file it pointed
+to and a refused start, never a write to it unless that file is empty or a
+SQLite file without tables (then the pid goes into its header). Keep the
+database directory writable only by the signer's user (and the group of a
+WebAdmin you trust) to close it. A 0.6.x lock file (a pid as text) is not a
+database: the first 0.7 signer empties it and uses it, whatever pid it names, so
+stop the 0.6.x signer before you start 0.7 (a package upgrade restarts the
+service). The lock needs \fBfcntl\fR locks that work across processes, as on UFS
+and ZFS; a database on NFS is not supported.
 .IP 2. 4
 \fBKeys.\fR The \fBcryptokeys\fR rows with \fBactive\fR or \fBpublished\fR
 become the DNSKEY RRs of the zone; the \fBactive\fR ones are written as key
@@ -568,8 +596,14 @@ the zone due.
 .IP \(bu 2
 \fBAt start and every hour\fR a catch-up scan makes due the zones that have no
 state row, that changed after their last signature, or whose SOA serial is not
-the one the signer wrote. A change log that was pruned beyond the signer's
-position triggers the same scan.
+the one the signer wrote (a disabled SOA row is not looked at, and a third word
+of more than 10 digits is no serial). A change log that was pruned beyond the
+signer's position triggers the same scan. A scan that fails is logged and tried
+again after 1 minute, doubling to 1 hour; the change log, the key requests and
+the due zones go on meanwhile (0.7: a failure used to stop every pass, and the
+start). On PostgreSQL \fBsigned_at\fR is the server's time (the clock of
+\fBkaridns_changes.changed_at\fR), so a clock skew between the hosts does not
+upset the comparison; the change log is read 10,000 rows at a time.
 .IP \(bu 2
 \fBWorkers.\fR \fBworkers\fR zones are signed at a time. A database that is busy
 (exit status 4 of \fBkaridns\-zone\fR, or a PostgreSQL write that was rolled
@@ -840,7 +874,11 @@ seen after it. Memory: a run of \fBkaridns\-zone import \-\-signer\fR for
 keep \fBworkers\fR low.
 .IP \(bu 2
 \fBAlgorithms\fR 8, 10, 13, 14, 15, 16. Algorithm 5 and 7 are refused. A zone
-name must be plain LDH.
+name must be plain LDH, and at most 235 octets long: BIND names the key files
+\fBK<zone>.+<alg>+<tag>.private\fR, and a longer name exceeds the 255 octets of
+a file name (\fBNAME_MAX\fR); such a zone fails at once with a message (BIND's
+own tools cannot sign it either). The \fBNSEC3PARAM\fR metadata of a signed zone
+must have at most 65535 iterations (RFC 5155: a 16-bit field).
 .IP \(bu 2
 \fBZone types.\fR Only primary zones (\fBNATIVE\fR, \fBMASTER\fR) with one SOA
 at the apex.
@@ -1041,7 +1079,11 @@ The pid files of \fBdaemon(8)\fR (\fBsupervisor.pid\fR for \fBservice
 karidns_signer stop\fR, \fBchild.pid\fR for \fBreload\fR); the directory belongs
 to the signer's user because the rc script runs \fBdaemon\fR as that user
 (rc.subr does it with \fBsu \-m\fR, for \fBkaridns_signer_user\fR), so
-\fBdaemon\fR writes them as that user.
+\fBdaemon\fR writes them as that user. So the rc script, which runs as root,
+trusts no more than a number from them (0.7): \fBreload\fR and \fBstop\fR signal
+the pid only when it is a decimal process id of a running process of the
+signer's user (never \fB\-1\fR, which is every process, nor a process of
+somebody else), and a pid file that is not a regular file is "not running".
 .TP 8
 \fB<sqlite\-file>.signer.lock\fR
 The lock file of a SQLite3 database: a SQLite file held locked by the running
