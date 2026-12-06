@@ -1293,10 +1293,10 @@ on \fBdomains\fR, \fBrecords\fR, \fBdomainmetadata\fR and \fBcryptokeys\fR,
 \fBkaridns_trg_domains_grants\fR on \fBdomains\fR, \fBkaridns_signer_soa_ins\fR,
 \fBkaridns_signer_soa_upd\fR and \fBkaridns_signer_soa_del\fR on \fBrecords\fR
 (they fire on PowerDNS's own SOA changes too) and row level security policies on
-the four tables (inactive until RLS is switched on). The API, signer and check
-role scripts switch RLS on, add the audit triggers (\fBkaridns_audit_*\fR) and,
-for the check role, the \fBkaridns_never_commit\fR triggers. As the owner of the
-tables (or a superuser; the PowerDNS role gets \fBpermission denied\fR)
+the four tables (inactive until RLS is switched on). The API and signer role
+scripts switch RLS on and add the audit triggers (\fBkaridns_audit_*\fR); the
+check role script adds the \fBkaridns_never_commit\fR triggers. As the owner of
+the tables (or a superuser; the PowerDNS role gets \fBpermission denied\fR)
 \fBkaridns_auth.disable_rls('<schema>')\fR,
 \fBkaridns_auth.disable_audit('<schema>')\fR and
 \fBkaridns_auth.disable_never_commit('<schema>')\fR undo those three;
