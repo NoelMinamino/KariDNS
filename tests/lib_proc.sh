@@ -61,7 +61,10 @@ kari_kill_tree() {
         case "$_kt_pid" in ''|*[!0-9]*) continue ;; esac
         kill -STOP "$_kt_pid" 2>/dev/null || continue
         kari_kill_tree $(pgrep -P "$_kt_pid" 2>/dev/null)
-        kill -9 "$_kt_pid" 2>/dev/null
+        # (a process that was already on its way out when it was stopped -- SIGKILLed a moment before, listed by kari_conf_pids() while it exited -- is a
+        # zombie or gone by now and kill says ESRCH.  That is the outcome wanted; a non-zero status here ended a caller under set -e, e.g.
+        # `[ -n "$PID" ] && kari_kill_tree "$PID"` as the last command of an AND list: run_secondary_store_test.sh "stopped ... under set -e")
+        kill -9 "$_kt_pid" 2>/dev/null || true
     done
     return 0
 }

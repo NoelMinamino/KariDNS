@@ -1774,6 +1774,7 @@ INST_DAG = $(BINMODE):dag:$(BINDIR)/dag $(BINMODE):dnsqps:$(BINDIR)/dnsqps
 INST_DB = $(BINMODE):karidns-dbloader:$(LIBEXECDIR)/karidns-dbloader $(BINMODE):karidns-zone:$(BINDIR)/karidns-zone
 INST_DB_SQLITE3 = 0444:db/karidns_ext.sqlite3.sql:$(DATADIR)/db/karidns_ext.sqlite3.sql \
 	0444:db/karidns_ext_v1_to_v2.sqlite3.sql:$(DATADIR)/db/karidns_ext_v1_to_v2.sqlite3.sql \
+	0444:db/karidns_ext_signed_generation.sqlite3.sql:$(DATADIR)/db/karidns_ext_signed_generation.sqlite3.sql \
 	0444:db/karidns_audit.sqlite3.sql:$(DATADIR)/db/karidns_audit.sqlite3.sql 0444:db/karidns_auth.sqlite3.sql:$(DATADIR)/db/karidns_auth.sqlite3.sql
 INST_DB_PGSQL = 0444:db/karidns_ext.pgsql.sql:$(DATADIR)/db/karidns_ext.pgsql.sql 0444:db/karidns_ext_v1_to_v2.pgsql.sql:$(DATADIR)/db/karidns_ext_v1_to_v2.pgsql.sql \
 	0444:db/karidns_loader_role.pgsql.sql:$(DATADIR)/db/karidns_loader_role.pgsql.sql 0444:db/karidns_writer_role.pgsql.sql:$(DATADIR)/db/karidns_writer_role.pgsql.sql \

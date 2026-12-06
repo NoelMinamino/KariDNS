@@ -11,8 +11,8 @@
 #  3. AXFR, EDNS version 0, signed: the transfer still works (SOA ... SOA)
 #  4. A query with EDNS version 1 (query path, shared helper): BADVERS
 # 0.7: the other EDNS errors the query path answers FORMERR, found by the same
-# functions (dns_wire.h edns_request_opt_check() / edns_request_option_check()) in
-# the same order, before allow-transfer:
+# functions (dns_wire.h edns_request_opt_check() / edns_request_option_check() /
+# edns_request_mqtype_check()) in the same order, before allow-transfer:
 #  5. a malformed COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §6, §7.2.1: family,
 #     padding bits), edns-tcp-keepalive with a length (RFC 7828 §3.2.1), MQTYPE-Response
 #     in a request (RFC 10029 §3.3): FORMERR with OPT, unsigned and signed (signed
@@ -24,8 +24,10 @@
 #  8. the xfer-out log names the reason
 #  9. the order: a wrong TSIG key with a malformed COOKIE is NOTAUTH; an overrunning option
 #     with a good TSIG is a FORMERR without OPT, signed
-# 10. MQTYPE-Query in requests that are not served (TSIG NOTAUTH, transfer REFUSED):
-#     no MQTYPE-Response, with rfc10029-mqtype yes and no (a second server)
+# 10. MQTYPE-Query in requests that are not served (TSIG NOTAUTH; transfer FORMERR with
+#     rfc10029-mqtype yes, REFUSED with no): no MQTYPE-Response (a second server for no)
+# 11. rfc10029-mqtype yes (RFC 10029 3.3): an AXFR / IXFR with an MQTYPE-Query option is FORMERR with the OPT, after the TSIG
+#     (signed when it verified) and BADVERS, before allow-transfer (an unsigned one is FORMERR, not REFUSED); also over UDP (IXFR)
 # ==============================================================================
 set -u
 
@@ -189,29 +191,54 @@ case "$OUT" in
 esac
 
 # MQTYPE-Query (RFC 10029 3.4: a valid query gets an MQTYPE-Response, option 21) in requests that are not served: the TSIG NOTAUTH and the
-# transfer refusals carry no MQTYPE-Response; $1 = port, $2 = label
-MQ=00140002001c                                      # MQTYPE-Query: AAAA
+# transfer refusals carry no MQTYPE-Response; $1 = port, $2 = label, $3 = the RCODE of the unsigned AXFR / the IXFR of no zone (1: rfc10029-mqtype
+# yes, an MQTYPE-Query with a QTYPE that is not data is a FORMERR before the ACL and the zone, RFC 10029 3.3; 5: no, the option is ignored)
+MQ_AAAA=00140002001c                                 # MQTYPE-Query: AAAA
 no_mqtype_response() {
     for c in "A query, wrong TSIG key, NOTAUTH|9|--name ns1.ax.test --type A --key k1:$BADSECRET" \
              "TCP AXFR, wrong TSIG key, NOTAUTH|9|--tcp --name ax.test --type AXFR --key k1:$BADSECRET" \
-             "TCP AXFR, unsigned, REFUSED|5|--tcp --name ax.test --type AXFR" \
-             "TCP IXFR, no such zone, REFUSED|5|--tcp --name nx.test --type IXFR --ixfr-serial 1"; do
+             "TCP AXFR, unsigned|$3|--tcp --name ax.test --type AXFR" \
+             "TCP IXFR, no such zone|$3|--tcp --name nx.test --type IXFR --ixfr-serial 1"; do
         what=${c%%|*}; rest=${c#*|}; rc=${rest%%|*}; args=${rest#*|}
-        OUT=$($TQ --port "$1" $args --edns-version 0 --opt-data $MQ --show-opts)
+        OUT=$($TQ --port "$1" $args --edns-version 0 --opt-data $MQ_AAAA --show-opts)
         case "$OUT" in
             "rcode=$rc "*"opt=0 "*) case "$OUT" in *opts=*21*) fail "$2: $what: an MQTYPE-Response: $OUT" ;; *) pass "$2: $what: no MQTYPE-Response ($OUT)" ;; esac ;;
             *) fail "$2: $what: $OUT" ;;
         esac
     done
 }
-no_mqtype_response "$PORT" "rfc10029-mqtype yes"
+no_mqtype_response "$PORT" "rfc10029-mqtype yes" 1
 
 lg() { i=0; while [ $i -lt 50 ]; do grep -qF -- "$1" "$TMP_DIR/logs/xfer.log" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 for why in "malformed COOKIE option (RFC 7873 5.2.2)" "malformed EDNS Client Subnet option (RFC 7871 6)" \
            "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)" "invalid MQTYPE-Query option (RFC 10029 3.3)" \
-           "the OPT record cannot be used (owner name, section, number or RDATA)" "an EDNS option overruns the OPT RDATA"; do
+           "the OPT record cannot be used (owner name, section, number or RDATA)" "an EDNS option overruns the OPT RDATA" \
+           "an MQTYPE-Query option with a QTYPE that is not data (RFC 10029 3.3)"; do
     lg "bad zone transfer request: $why (FORMERR)" && pass "logged: $why" || fail "not logged: $why"
 done
+
+echo "=== MQTYPE-Query in a zone transfer request (RFC 10029 3.3) ==="
+MQ=00140002000f                                   # MQTYPE-Query (20) asking for MX besides the primary QTYPE
+OUT=$($TQ --port "$PORT" --tcp --name ax.test --type AXFR --edns-version 0 --opt-data "$MQ" --key "k1:$SECRET")
+case "$OUT" in
+    "rcode=1 "*"opt=0 tsig=ok") pass "AXFR over TCP with MQTYPE-Query, signed: FORMERR with OPT, signed ($OUT)" ;;
+    *) fail "AXFR over TCP with MQTYPE-Query, signed: $OUT" ;;
+esac
+OUT=$($TQ --port "$PORT" --tcp --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0 --opt-data "$MQ")
+case "$OUT" in
+    "rcode=1 "*"opt=0 tsig=none") pass "IXFR over TCP with MQTYPE-Query, unsigned: FORMERR before allow-transfer ($OUT)" ;;
+    *) fail "IXFR over TCP with MQTYPE-Query, unsigned: $OUT" ;;
+esac
+OUT=$($TQ --port "$PORT" --tcp --name ax.test --type AXFR --edns-version 1 --opt-data "$MQ")
+case "$OUT" in
+    "rcode=16 "*) pass "AXFR over TCP with MQTYPE-Query and EDNS version 1: BADVERS first ($OUT)" ;;
+    *) fail "AXFR over TCP with MQTYPE-Query and EDNS version 1: $OUT" ;;
+esac
+OUT=$($TQ --port "$PORT" --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0 --opt-data "$MQ")
+case "$OUT" in
+    "rcode=1 "*"opt=0 "*) pass "IXFR over UDP with MQTYPE-Query: FORMERR ($OUT)" ;;
+    *) fail "IXFR over UDP with MQTYPE-Query: $OUT" ;;
+esac
 
 kill -0 "$SERVER_PID" 2>/dev/null && pass "server still running" || fail "server exited"
 
@@ -226,7 +253,7 @@ while [ $i -lt 50 ]; do
     "$DAG" @127.0.0.1 -p "$PORT2" ns1.ax.test A +short +time=1 +tries=1 2>/dev/null | grep -q 192.0.2.1 && break
     sleep 0.1; i=$((i + 1))
 done
-no_mqtype_response "$PORT2" "rfc10029-mqtype no"
+no_mqtype_response "$PORT2" "rfc10029-mqtype no" 5
 OUT=$($TQ --port "$PORT2" --name ns1.ax.test --type A --edns-version 0 --opt-data 00150000 --show-opts)
 case "$OUT" in
     "rcode=0 "*"an=1 "*) pass "rfc10029-mqtype no: MQTYPE-Response in a query is ignored, the A answer ($OUT)" ;;

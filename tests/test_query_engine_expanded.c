@@ -10961,6 +10961,59 @@ static void test_cookie_client_msg(void) {
     m[10] = 0xFF; m[11] = 0xFF;                                             /* ARCOUNT 65535 with no RRs to walk: malformed */
     assert(ckc_msg_rewrite(m, n, out, sizeof(out), mine, myl, CKC_RW_SET, NULL) == 0);
     assert(!ckc_msg_scan(m, 5, &mm));
+
+    /* F-21: an OPT RR before other additional RRs (RFC 6891 s6.1.1 allows it anywhere there) that changes length or goes away: the
+     * RRs after it move, and so must the compression pointers to them (RFC 1035 s4.1.4).  Additional: OPT (24-octet COOKIE), A
+     * ns1.example.test, AAAA with its owner a pointer to the A's owner, CNAME whose target (RDATA) is a pointer to it as well */
+    {
+        static const uint8_t ns1[] = { 3, 'n', 's', '1', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 4, 't', 'e', 's', 't', 0 };
+        size_t k = ckt_msg(m, 9, 0x81, 0x80, false, 0, NULL, 0);
+        uint8_t big[28];
+        size_t bl = ckc_option_put(big, sizeof(big), cc, sc, 16);
+        assert(bl == 28);
+        m[k++] = 0; m[k++] = 0; m[k++] = 41; m[k++] = 4; m[k++] = 0xD0; m[k++] = 0; m[k++] = 0; m[k++] = 0; m[k++] = 0;
+        m[k++] = 0; m[k++] = (uint8_t)bl; memcpy(m + k, big, bl); k += bl;
+        size_t a_owner = k;
+        memcpy(m + k, ns1, sizeof(ns1)); k += sizeof(ns1);
+        static const uint8_t a_rr[] = { 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+        memcpy(m + k, a_rr, sizeof(a_rr)); k += sizeof(a_rr);
+        size_t aaaa = k;
+        m[k++] = (uint8_t)(0xC0 | (a_owner >> 8)); m[k++] = (uint8_t)a_owner;
+        static const uint8_t aaaa_rr[] = { 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        memcpy(m + k, aaaa_rr, sizeof(aaaa_rr)); k += sizeof(aaaa_rr);
+        size_t cn = k;
+        static const uint8_t cn_rr[] = { 1, 'c', 0, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2 };
+        memcpy(m + k, cn_rr, sizeof(cn_rr)); k += sizeof(cn_rr);
+        m[k++] = (uint8_t)(0xC0 | (a_owner >> 8)); m[k++] = (uint8_t)a_owner;
+        m[11] = 4;
+        assert(ckc_msg_scan(m, k, &mm) && mm.opt_count == 1 && mm.opt_end == a_owner && mm.rr_end == k);
+        for (int mode = CKC_RW_KEEP; mode <= CKC_RW_DROP; mode++) {
+            r = ckc_msg_rewrite(m, k, out, sizeof(out), mode == CKC_RW_KEEP ? mine : NULL, mode == CKC_RW_KEEP ? myl : 0, mode, NULL);
+            size_t shift = k - r;                                           /* 16 (KEEP: 28 -> 12) or 39 (DROP: the whole OPT RR) */
+            assert(r > 0 && shift == (mode == CKC_RW_KEEP ? bl - myl : 11 + bl));
+            size_t na = a_owner - shift;
+            assert(memcmp(out + na, ns1, sizeof(ns1)) == 0);
+            size_t p1 = (size_t)(((out[aaaa - shift] & 0x3F) << 8) | out[aaaa - shift + 1]);
+            size_t p2 = (size_t)(((out[cn - shift + 13] & 0x3F) << 8) | out[cn - shift + 14]);
+            assert(p1 == na && p2 == na);                                   /* the owner pointer and the one in the RDATA moved */
+            assert(memcmp(out + 12, m + 12, 17) == 0);                      /* the question (no pointers to move) as it was */
+        }
+        /* SET (the request side) moves them as well */
+        r = ckc_msg_rewrite(m, k, out, sizeof(out), mine, myl, CKC_RW_SET, NULL);
+        assert(r == k - 16 && (size_t)(((out[aaaa - 16] & 0x3F) << 8) | out[aaaa - 16 + 1]) == a_owner - 16);
+        /* a pointer into the OPT RR (its root owner) has nothing to point to once the RR changed: not relayed */
+        m[cn + 13] = (uint8_t)(0xC0 | (mm.opt_off >> 8)); m[cn + 14] = (uint8_t)mm.opt_off;
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), mine, myl, CKC_RW_KEEP, NULL) == 0);
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL) == 0);
+        /* a pointer before the OPT RR whose label run goes on into it (octet 28, QCLASS 1, read as a 1-octet label): its name would change */
+        m[cn + 13] = 0xC0; m[cn + 14] = (uint8_t)(mm.opt_off - 1);
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), mine, myl, CKC_RW_KEEP, NULL) == 0);
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL) == 0);
+        /* before the OPT RR: a pointer to the question name stays */
+        m[cn + 13] = 0xC0; m[cn + 14] = 12;
+        r = ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL);
+        assert(r == k - 11 - bl && out[cn - 11 - bl + 13] == 0xC0 && out[cn - 11 - bl + 14] == 12);
+    }
     printf("  -> messages passed.\n");
 }
 

@@ -100,10 +100,11 @@ sub check_schema {
         } elsif (exists $s->{busy}) {
             fail("signer: a busy zone has the keys zone, changed, committed, busy") if keys %$s != 4 || $s->{committed} || ref $s->{busy} ne 'JSON::PP::Boolean' || !$s->{busy};
         } else {
-            for my $k (qw(serial old_serial dnssec_records_written dnssec_records_removed records_updated rrsets_added rrsets_replaced rrsets_deleted earliest_expire earliest_expire_epoch write_id)) {
+            for my $k (qw(serial old_serial dnssec_records_written dnssec_records_removed records_updated rrsets_added rrsets_replaced rrsets_deleted earliest_expire earliest_expire_epoch write_id generation)) {
                 fail("signer has no $k") unless exists $s->{$k};
             }
-            fail("signer has unexpected keys") if keys %$s != 14;
+            fail("signer has unexpected keys") if keys %$s != 15;
+            fail("signer.generation is neither an integer nor null") unless !defined $s->{generation} || is_int($s->{generation});      # 0.7
             for my $k (qw(serial old_serial dnssec_records_written dnssec_records_removed records_updated rrsets_added rrsets_replaced rrsets_deleted)) {
                 fail("signer.$k is not a non-negative integer") unless is_int($s->{$k});
             }

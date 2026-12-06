@@ -287,9 +287,8 @@ export class Daemon {
         // an expiration in the past, too near or absurd is never a reason to sign the zone every second (review W1-L5, 0.7): scheduler.js
         const minExpire = plausibleExpire(out.minExpire, now, z.validity);
         await db.recordSuccess(id, {
-          // one second after the end of the run: the change log rows of our own write have changed_at of the second they were made in (PostgreSQL rounds it, SQLite3 cuts it),
-          // never later than this; the scan at the start (catchUp) takes the rows after this time for the changes of somebody else
-          signedAt: now + 1, serial: out.serial, minExpire,
+          // signedAt: one second after the end of the run (shown, not compared: a change since the signature is told by the generation, signed_generation)
+          signedAt: now + 1, serial: out.serial, minExpire, generation: out.generation ?? null,
           nextDue: nextDue({ minExpire, refresh: z.refresh, jitter: z.jitter, validity: z.validity, now, rand: this.rand }),
           durationMs: out.durationMs,
         });

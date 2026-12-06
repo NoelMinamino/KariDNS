@@ -5536,17 +5536,20 @@ process_tcp_client: ;
             const bool q_bad = !xqs.ok;
             /* The EDNS errors of the request, with the functions and in the order of the query path (dns_wire.h; the query engine answers them for every
              * other request, and for an AXFR / IXFR over UDP): an OPT that cannot be used or an option that overruns it is a FORMERR without OPT before the TSIG
-             * is looked at; after the TSIG, MQTYPE (RFC 10029 §3.3), the EDNS version (X-28, RFC 6891 §6.1.3: BADVERS), then a malformed COOKIE (RFC 7873 §5.2.2),
-             * ECS (RFC 7871 §6, §7.2.1) or edns-tcp-keepalive (RFC 7828 §3.2.1): a FORMERR with OPT (RFC 6891 §7), signed when the TSIG verified (RFC 8945
-             * §5.3).  All of them before allow-transfer: a request the query path would answer FORMERR never reaches the ACL or the zone.  BIND 9.20 fails these
-             * options while it parses the message (lib/dns/rdata/generic/opt_41.c fromwire_opt(): DNS_R_OPTERR; lib/ns/client.c ns__client_request(): "if
+             * is looked at; after the TSIG, the EDNS version (X-28, RFC 6891 §6.1.3: BADVERS), then a malformed COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §6,
+             * §7.2.1) or edns-tcp-keepalive (RFC 7828 §3.2.1), then MQTYPE (RFC 10029 §3.3, rfc10029-mqtype yes: an MQTYPE-Response, two MQTYPE-Query, or
+             * any MQTYPE-Query, as AXFR and IXFR are not data): a FORMERR with OPT (RFC 6891 §7), signed when the TSIG verified (RFC 8945 §5.3).  All of
+             * them before allow-transfer: a request the query path would answer FORMERR never reaches the ACL or the zone.  BIND 9.20 fails these options
+             * while it parses the message (lib/dns/rdata/generic/opt_41.c fromwire_opt(): DNS_R_OPTERR; lib/ns/client.c ns__client_request(): "if
              * (result == DNS_R_OPTERR) { (void)ns_client_addopt(...)" then ns_client_error()), before the request gets to ns_xfr_start(). */
             const bool tsig_bad = tsig.status == TSIG_REQ_ERROR || tsig.status == TSIG_REQ_FORMERR;
             edns_req_err_t edns_err = q_bad ? EDNS_REQ_OK : edns_request_opt_check(cfg, edns_rc, &edns);
             const bool opt_unusable = edns_err != EDNS_REQ_OK;   /* (FORMERR without OPT, before the TSIG) */
-            if (!q_bad && !opt_unusable && !tsig_bad) edns_err = edns_request_mqtype_check(&edns);
-            bool badvers = !q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && edns_version_unsupported(&edns);
-            if (!q_bad && edns_err == EDNS_REQ_OK && !tsig_bad && !badvers) edns_err = edns_request_option_check(&edns);
+            bool badvers = !q_bad && !opt_unusable && !tsig_bad && edns_version_unsupported(&edns);
+            if (!q_bad && !opt_unusable && !tsig_bad && !badvers) {
+              edns_err = edns_request_option_check(&edns);
+              if (edns_err == EDNS_REQ_OK) edns_err = edns_request_xfr_mqtype_check(&edns);
+            }
             bool allowed = false;
             if (zcfg && !q_bad && edns_err == EDNS_REQ_OK && !badvers && !tsig_bad) {
               /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、

@@ -95,6 +95,7 @@ mail IN MX 10 www
 *.ref IN CNAME www.far.an.test.
 *.lp IN CNAME x.lp.an.test.
 dn IN DNAME www.an.test.
+droot IN DNAME .
 sec IN NS ns.sec
 sec IN DS 12345 13 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF
 ns.sec IN A 192.0.2.50
@@ -355,7 +356,107 @@ else
     echo "[NOTE] delv is not installed: validation of the answers not run"
 fi
 
+# --- F-20: a DNAME whose target is the root (RFC 6672 2.2, 3.1): the CNAME foo.droot.an.test. -> foo. is synthesized (NOERROR, as BIND 9.20);
+# it was YXDOMAIN with the DNAME alone (the new name was built as "foo..") ---
+has foo.droot.an.test A '^HEADER .*status: NOERROR' "foo.droot.an.test: not NOERROR (DNAME to the root)"
+has foo.droot.an.test A '^ANSWER foo\.droot\.an\.test\. [0-9]+ IN CNAME foo\.$' "foo.droot.an.test: no CNAME foo. synthesized from the DNAME to the root"
+has foo.droot.an.test A '^ANSWER droot\.an\.test\. [0-9]+ IN DNAME \.$' "foo.droot.an.test: the DNAME is missing"
+echo "[OK] F-20: DNAME to the root"
+
 if grep -qE "(AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:)" "$W/server.log"; then
     fail "sanitizer report in the server log"
 fi
+
+# --- F-19: a root zone (zone "."), signed with NSEC and with NSEC3, with and without the wildcard "*.": the wildcard is answered (RFC 4592),
+# the NSEC3 proofs are there (the owners "HASH." of the root zone were not indexed: no NSEC3 at all) and the wildcard name at the root is "*."
+# (RFC 4035 3.1.3, RFC 5155 7.2), all validated by delv with the root's KSK as trust anchor.  nsec3o: an Opt-Out NSEC3 root with an insecure
+# delegation a.b., whose empty non-terminal b. has no NSEC3 (RFC 5155 7.1): the closest provable encloser of x.b. and b. is the root
+# itself (7.2.1), which the walk did not reach ---
+kari_kill_tree "$SERVER_PID"
+wait "$SERVER_PID" 2>/dev/null || true   # (the port is free again only when it is gone)
+SERVER_PID=""
+for rc in nsec:0 nsec:1 nsec3:0 nsec3:1 nsec3o:0; do
+    kind=${rc%%:*}; wild=${rc##*:}
+    R="$W/root-$kind-$wild"
+    mkdir -p "$R"; chmod 755 "$R"
+    {
+        echo '$TTL 300'
+        echo '. IN SOA ns.nic. hostmaster.nic. 1 3600 600 86400 60'
+        echo '. IN NS ns.nic.'
+        echo 'ns.nic. IN A 192.0.2.1'
+        echo 'aaa. IN A 192.0.2.2'
+        if [ "$kind" = nsec3o ]; then
+            echo 'a.b. IN NS ns.a.b.'
+            echo 'ns.a.b. IN A 192.0.2.9'
+        fi
+        if [ "$wild" = 1 ]; then
+            echo '*. IN A 192.0.2.55'
+            echo '*. IN TXT "wild"'
+        fi
+    } > "$R/root.zone"
+    ( cd "$R" && dnssec-keygen -q -a ECDSAP256SHA256 -f KSK . >/dev/null 2>&1 && dnssec-keygen -q -a ECDSAP256SHA256 . >/dev/null 2>&1 ) ||
+        fail "dnssec-keygen failed for the root zone"
+    for k in "$R"/K.+*.key; do echo "\$INCLUDE $k" >> "$R/root.zone"; done
+    n3=""
+    [ "$kind" = nsec3 ] && n3="-3 AB12 -H 0"
+    [ "$kind" = nsec3o ] && n3="-3 AB12 -H 0 -A"
+    # shellcheck disable=SC2086
+    ( cd "$R" && dnssec-signzone -q -S -K . -O full $n3 -o . -f root.signed root.zone >/dev/null 2>&1 && chmod 644 root.signed ) ||
+        fail "dnssec-signzone failed for the root zone ($kind)"
+    awk '/^;/ { next } { for (d = 1; d <= NF && $d != "DNSKEY"; d++); }
+         d < NF && $(d + 1) == 257 { k = ""; for (i = d + 4; i <= NF; i++) k = k $i;
+         printf "trust-anchors { \".\" static-key 257 %s %s \"%s\"; };\n", $(d + 2), $(d + 3), k }' "$R"/K.+*.key > "$R/anchor.conf"
+    cat > "$R/k.conf" <<EOF
+options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; minimal-any no; $USER_OPT };
+zone "." { type master; file "$R/root.signed"; };
+EOF
+    "$BIN" -f "$R/k.conf" > "$W/server.log" 2>&1 &
+    SERVER_PID=$!
+    i=0
+    until "$DAG" . SOA @127.0.0.1 -p $PORT +short +nohexdump +tries=1 +time=1 2>/dev/null | grep -q hostmaster; do
+        i=$((i + 1)); [ $i -le 40 ] || fail "karidns did not start (root zone, $kind)"; sleep 0.25
+    done
+    if [ "$wild" = 1 ]; then
+        has anything. A '^HEADER .*status: NOERROR' "root $kind: anything. A is not NOERROR (the wildcard *.)"
+        has anything. A '^ANSWER anything\. [0-9]+ IN A 192\.0\.2\.55$' "root $kind: the wildcard *. is not answered for anything."
+        set -- "anything. A" "x.y. A" "anything. MX" "aaa. TXT" "aaa. A"
+    else
+        has zzz. A '^HEADER .*status: NXDOMAIN' "root $kind: zzz. A is not NXDOMAIN"
+        set -- "zzz. A" "x.aaa. A" "aaa. TXT" ". TXT" "bbb. A"
+    fi
+    if [ "$kind" = nsec3o ]; then
+        set -- "x.b. A" "b. TXT" "zzz. A"
+        rh=$(nsec3hash AB12 1 0 . | awk '{ print toupper($1) }')
+        for q in "x.b. A" "b. TXT"; do
+            # shellcheck disable=SC2086
+            ask $q > "$W/r.txt"
+            grep -Eiq "^AUTHORITY $rh\. [0-9]+ IN NSEC3 " "$W/r.txt" || { cat "$W/r.txt"; fail "root nsec3o: $q has no NSEC3 of the root (the closest provable encloser)"; }
+        done
+    fi
+    for q in "$@"; do
+        # shellcheck disable=SC2086
+        grouped $q
+        # shellcheck disable=SC2086
+        ask $q > "$W/r.txt"
+        if grep -q '\*\.\.' "$W/r.txt"; then cat "$W/r.txt"; fail "root $kind: '*..' in the answer to $q"; fi
+        if [ "$kind" != nsec ] && [ "$q" != "aaa. A" ] && ! grep -Eq '^AUTHORITY [0-9A-Va-v]+\. [0-9]+ IN NSEC3 ' "$W/r.txt"; then
+            cat "$W/r.txt"; fail "root nsec3: no NSEC3 in the answer to $q"
+        fi
+    done
+    if [ "$HAVE_DELV" = 1 ]; then
+        for q in "$@"; do
+            # shellcheck disable=SC2086
+            out=$(delv @127.0.0.1 -p $PORT -a "$R/anchor.conf" +root=. $q 2>&1 || true)
+            echo "$out" | grep -q "fully validated" || { echo "$out"; fail "delv: root zone ($kind, wildcard $wild): $q does not validate"; }
+        done
+    fi
+    if grep -qE "(AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:)" "$W/server.log"; then
+        fail "sanitizer report in the server log (root zone, $kind)"
+    fi
+    kari_kill_tree "$SERVER_PID"
+    wait "$SERVER_PID" 2>/dev/null || true   # (the port is free again only when it is gone)
+    SERVER_PID=""
+    if [ "$HAVE_DELV" = 1 ]; then v=", delv validated"; else v=""; fi
+    echo "[OK] F-19: root zone signed with $kind, wildcard $wild$v"
+done
 echo "[PASS] run_dnssec_answer_sections_test.sh"

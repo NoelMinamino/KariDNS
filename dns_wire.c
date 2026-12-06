@@ -944,8 +944,10 @@ static int rdata_char_strings(const uint8_t *rd, size_t len) {
     return n;
 }
 
-/* an uncompressed domain name at rd[*p] that ends inside the RDATA (RFC 3597 4) */
+/* an uncompressed domain name at rd[*p] that ends inside the RDATA (RFC 3597 4), of at most 255 octets with its length octets and the root
+ * label (RFC 1035 3.1) */
 static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
+    const size_t start = *p;
     for (;;) {
         if (*p >= len) return "domain name in RDATA is not terminated";
         uint8_t l = rd[(*p)++];
@@ -953,6 +955,7 @@ static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
         if (l > 63) return "domain name in RDATA is compressed or has an extended label (RFC 3597 4)";
         if (len - *p < l) return "domain name in RDATA runs past the end of the RDATA";
         *p += l;
+        if (*p - start + 1 > 255) return "domain name in RDATA is longer than 255 octets (RFC 1035 3.1)";
     }
 }
 
@@ -4425,6 +4428,9 @@ int parse_edns_opt(const uint8_t *req, size_t req_len,
                                 if (opt_len % 2 == 0) {
                                     int count = opt_len / 2;
                                     edns->mqtype_count = 0;
+                                    /* every QTx is checked by the server (RFC 10029 3.3), also those past the 16 kept here */
+                                    edns->mqtype_wire_off = (uint16_t)rdata_offset;
+                                    edns->mqtype_wire_count = (uint16_t)count;
                                     for (int k = 0; k < count && edns->mqtype_count < 16; k++) {
                                         edns->mqtypes[edns->mqtype_count++] = (req[rdata_offset + k*2] << 8) | req[rdata_offset + k*2 + 1];
                                     }
@@ -4629,6 +4635,13 @@ edns_req_err_t edns_request_mqtype_check(const edns_info_t *edns) {
     return edns->saw_invalid_mqtype_response_in_query || edns->mqtype_query_duplicated ? EDNS_REQ_MQTYPE : EDNS_REQ_OK;
 }
 
+edns_req_err_t edns_request_xfr_mqtype_check(const edns_info_t *edns) {
+    /* RFC 10029 §3.3: "An MQTYPE-Query option in a query where the primary question is a non-data RRTYPE (e.g., ANY, AXFR)" -- AXFR and IXFR are
+     * QTYPEs, not data (RFC 6895 §3.1), so any MQTYPE-Query in a transfer request; the other errors first, as the query path finds them */
+    const edns_req_err_t e = edns_request_mqtype_check(edns);
+    return e != EDNS_REQ_OK ? e : edns->has_mqtype_query ? EDNS_REQ_MQTYPE_XFR : EDNS_REQ_OK;
+}
+
 edns_req_err_t edns_request_option_check(const edns_info_t *edns) {
     /* 長さが不正な COOKIE (RFC 7873 §5.2.2)、不正な ECS (RFC 7871 §6、§7.2.1)、長さのある edns-tcp-keepalive (RFC 7828 §3.2.1)。
      * BADVERS の後: オプションの意味はバージョンごとに決まる (RFC 6891 §6.1.3) */
@@ -4644,6 +4657,7 @@ const char *edns_req_err_text(edns_req_err_t e) {
         case EDNS_REQ_COOKIE: return "malformed COOKIE option (RFC 7873 5.2.2)";
         case EDNS_REQ_ECS: return "malformed EDNS Client Subnet option (RFC 7871 6)";
         case EDNS_REQ_KEEPALIVE: return "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)";
+        case EDNS_REQ_MQTYPE_XFR: return "an MQTYPE-Query option with a QTYPE that is not data (RFC 10029 3.3)";
         case EDNS_REQ_OK: break;
     }
     return "";

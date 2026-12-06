@@ -1459,6 +1459,8 @@ typedef struct {
 } nr_reply_t;
 
 static bool g_nr_send_ede = true;
+static const char *g_nr_qname = "nr.example.com.";   /* (the zone the thread is given) */
+static const char *g_nr_tsig_name;                    /* a verified request signed with this key (hmac-sha512): the thread signs its answers */
 static bool g_nr_recheck = false;                 /* axfr_worker_args_t.recheck_acl of the next nr_run() (0.7 H2) */
 /* run axfr_worker_thread for a request and read what the client gets */
 static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t qtype, zone_db_entry_t *entry, zdir_elem_t *el,
@@ -1471,7 +1473,16 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     args->send_ede = g_nr_send_ede;                     /* send-extended-errors (the dispatch copies it from the configuration) */
     strlcpy(args->client_ip, "127.0.0.1", sizeof(args->client_ip));
     args->client_port = 54321;
-    strlcpy(args->qname, "nr.example.com.", sizeof(args->qname));
+    strlcpy(args->qname, g_nr_qname, sizeof(args->qname));
+    if (g_nr_tsig_name) {
+        args->has_tsig = true;
+        strlcpy(args->tsig_name, g_nr_tsig_name, sizeof(args->tsig_name));
+        strlcpy(args->tsig_algorithm, "hmac-sha512", sizeof(args->tsig_algorithm));
+        memset(args->tsig_secret_decoded, 0x42, 32);
+        args->tsig_secret_decoded_len = 32;
+        memset(args->tsig_mac, 0x5A, 64);                   /* (the request's MAC: 64 octets) */
+        args->tsig_mac_len = 64;
+    }
     args->qclass = 1;
     args->qtype = qtype;
     memcpy(args->req, req, req_len);
@@ -1634,6 +1645,61 @@ static void test_not_ready_any_udp_tc(void) {
                                            &cc, true, NULL, &snap, &route, &z, true);
         assert(len == DNS_NR_PERMITTED);                                                          /* TCP: may wait for the zone */
     }
+    /* F-55: a server cookie that is not valid is BADCOOKIE first, as for a zone in memory (RFC 7873 5.2.3; BIND ns__query_start()), not the
+     * empty TC=1 answer: the client gets the cookie to ask again with */
+    {
+        size_t n = nr_request(req, sizeof(req), "nr.example.com.", 255, -1, false, false);
+        req[11] = 1;
+        static const uint8_t forged[16] = { 1, 0, 0, 0, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
+        req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+        req[n++] = 0; req[n++] = 28;
+        req[n++] = 0; req[n++] = 10; req[n++] = 0; req[n++] = 24;
+        for (int i = 1; i <= 8; i++) req[n++] = (uint8_t)i;
+        memcpy(req + n, forged, 16); n += 16;
+        compress_ctx_t cc;
+        compress_ctx_init(&cc);
+        int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 255, "127.0.0.1", &cc, false, NULL, &snap,
+                                               &route, &z, true);
+        assert(len > 12 + 16 + 4 && res[11] == 1);
+        const size_t o = 12 + 16 + 4;                                                             /* the OPT: its TTL holds the upper RCODE bits */
+        assert((res[3] & 0x0F) == 7 && res[o + 5] == 1 && !(res[2] & 0x02) && !(res[2] & 0x04));   /* BADCOOKIE (23), no TC, AA=0 */
+    }
+    /* F-56 (RFC 10029 3.3): an MQTYPE-Query option in an UPDATE is a FORMERR also when the zone is not in memory (a NOTIFY was one already) */
+    {
+        server_config_t mcfg;
+        memset(&mcfg, 0, sizeof(mcfg));
+        mcfg.rfc10029_mqtype_enable = true;
+        server_config_t *cfg0 = atomic_load(&g_config_db.active);
+        atomic_store(&g_config_db.active, &mcfg);
+        for (int op = 4; op <= 5; op++) {
+            size_t n = nr_request(req, sizeof(req), "nr.example.com.", 6, -1, false, false);
+            req[2] = (uint8_t)(op << 3);
+            req[11] = 1;
+            req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            req[n++] = 0; req[n++] = 6;
+            req[n++] = 0; req[n++] = 20; req[n++] = 0; req[n++] = 2; req[n++] = 0; req[n++] = 1;      /* MQTYPE-Query: A */
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 6, "127.0.0.1", &cc, false, NULL, &snap,
+                                                   &route, &z, false);
+            assert(len > 12 && (res[3] & 0x0F) == 1 && res[11] == 1);                            /* FORMERR with the OPT (RFC 6891 7) */
+        }
+        /* a query whose MQTYPE-Query list names a type that is not data (AXFR) is a FORMERR at once, also when the zone is not in memory: it
+         * neither waits for the zone nor is it dropped (the list is checked with the message, RFC 10029 3.3) */
+        {
+            size_t n = nr_request(req, sizeof(req), "nr.example.com.", 1, -1, false, false);
+            req[11] = 1;
+            req[n++] = 0; req[n++] = 0; req[n++] = 41; req[n++] = 0x10; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            req[n++] = 0; req[n++] = 6;
+            req[n++] = 0; req[n++] = 20; req[n++] = 0; req[n++] = 2; req[n++] = 0; req[n++] = 252;    /* MQTYPE-Query: AXFR */
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 1, "127.0.0.1", &cc, false, NULL, &snap,
+                                                   &route, &z, false);
+            assert(len > 12 && (res[3] & 0x0F) == 1 && res[11] == 1);
+        }
+        atomic_store(&g_config_db.active, cfg0);
+    }
     free(apex);
     free(el);
     printf("  -> ANY over UDP for a zone out of memory passed.\n");
@@ -1792,6 +1858,30 @@ static void test_axfr_worker_zone_out_of_memory(void) {
     pthread_mutex_destroy(&entry.ixfr_history.lock);
     free(apex);
     free(el);
+
+    /* F-58: the one error message of a transfer is built for TCP, not in 512 octets: a long zone name (the question), an OPT with an EDE, a long key
+     * name and a 64-octet MAC (hmac-sha512) make it larger.  It used to fail to build or to sign, and nothing was sent (RFC 5936 2.2, RFC 8945 5.3) */
+    {
+        char longz[256], longk[256];
+        size_t zl = 0, kl = 0;
+        for (int i = 0; i < 3; i++) { memset(longz + zl, 'a' + i, 63); zl += 63; longz[zl++] = '.'; }
+        memcpy(longz + zl, "nr.example.com.", 16);
+        for (int i = 0; i < 3; i++) { memset(longk + kl, 'k' + i, 63); kl += 63; longk[kl++] = '.'; }
+        memcpy(longk + kl, "key.example.", 13);
+        zdir_apex_t *lapex = nr_apex(4242);
+        zdir_elem_t *lel = nr_elem(longz, 4242, lapex);
+        g_nr_qname = longz;
+        g_nr_tsig_name = longk;
+        n = nr_request(req, sizeof(req), longz, 252, -1, true, false);
+        nr_run(&rep, req, n, 252, NULL, lel, nr_await_stub);
+        assert(rep.nmsgs == 1 && rep.len > 512 && (rep.msg[3] & 0x0F) == 2 && rep.msg[5] == 1 && rep.msg[11] == 2);   /* SERVFAIL, OPT + TSIG */
+        tsig_rr_t trr;
+        assert(tsig_parse_rr(rep.msg, rep.len, &trr) == 1 && trr.mac_size == 64);
+        g_nr_qname = "nr.example.com.";
+        g_nr_tsig_name = NULL;
+        free(lapex);
+        free(lel);
+    }
     printf("  -> a zone that is not in memory passed.\n");
 }
 
@@ -8717,6 +8807,67 @@ static void test_sr_i3_tagdef_limits(void) {
     printf("  -> I3 passed.\n");
 }
 
+/* F-60: ECS_TRUSTED and TINYDNS_LOCDEF records (class 65302) have a limit too (XFR_ECS_TRUSTED_MAX resolvers, XFR_TAGDEF_MAX locations, the bound
+ * the zone image keeps to), their arrays grow geometrically, and the trusted list is no longer parsed again for every record (once, when the
+ * image is made) */
+static void test_sr_f60_trusted_locdef_limits(void) {
+    printf("[TEST] AXFR/IXFR: F-60 ECS_TRUSTED / TINYDNS_LOCDEF: at most 4096, arrays grow geometrically, no parse per record...\n");
+    static uint8_t pkt[70000];
+    for (int mode = 0; mode < 2; mode++) {     /* 0: ECS_TRUSTED (one resolver per record), 1: TINYDNS_LOCDEF */
+        zone_arena_t standby;
+        zone_arena_init(&standby);
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_extended_mode = true;
+        int rc = 0, n = 0;
+        while (rc == 0 && n < 4200) {
+            size_t off = sr_hdr(pkt, 1, 0, 100);
+            for (int k = 0; k < 100; k++, n++) {
+                uint8_t rd[32];
+                size_t l = 0;
+                if (mode == 0) {
+                    rd[l++] = 1;                                  /* one resolver */
+                    int w = snprintf((char *)rd + l + 1, sizeof(rd) - l - 1, "10.%d.%d.0/24", (n >> 8) & 255, n & 255);
+                    rd[l++] = (uint8_t)w;
+                    l += (size_t)w;
+                } else {
+                    rd[l++] = (uint8_t)('a' + n % 26); rd[l++] = (uint8_t)('a' + (n / 26) % 26);
+                    rd[l++] = 24; rd[l++] = 10; rd[l++] = (uint8_t)(n >> 8); rd[l++] = (uint8_t)n; rd[l++] = 0;
+                }
+                off = sr_put(pkt, sizeof(pkt), off, "tags.example.com.", mode == 0 ? DNS_TYPE_KARIDNS_ECS_TRUSTED : DNS_TYPE_KARIDNS_TINYDNS_LOCDEF,
+                             DNS_CLASS_KARIDNS_EXT, rd, l);
+            }
+            rc = parse_xfr_packet(pkt, off, &standby, NULL, &s, "example.com.");
+            int cnt = mode == 0 ? standby.bind_ecs_trusted_resolver_count : standby.location_count;
+            int cap = mode == 0 ? s.trusted_cap : s.locdef_cap;
+            if (rc == 0) assert(cap >= cnt && cap <= 2 * cnt);
+            if (rc == 0 && mode == 0) assert(standby.bind_ecs_trusted_resolvers_parsed == NULL);   /* parsed once, by the image */
+        }
+        /* the 41st packet (records 4001..4100) holds the 4097th: the transfer fails there */
+        assert(rc == -1 && n == 4100);
+        zone_arena_destroy(&standby);
+    }
+    {   /* 9 records of one trusted resolver each leave a capacity of 16, not 9 */
+        zone_arena_t standby;
+        zone_arena_init(&standby);
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_extended_mode = true;
+        size_t off = sr_hdr(pkt, 1, 0, 9);
+        for (int k = 0; k < 9; k++) {
+            uint8_t rd[16] = { 1, 11 };
+            memcpy(rd + 2, "192.0.2.0/2", 11);
+            rd[12] = (uint8_t)('0' + k % 10);
+            rd[1] = 12;
+            off = sr_put(pkt, sizeof(pkt), off, "tags.example.com.", DNS_TYPE_KARIDNS_ECS_TRUSTED, DNS_CLASS_KARIDNS_EXT, rd, 14);
+        }
+        assert(parse_xfr_packet(pkt, off, &standby, NULL, &s, "example.com.") == 0);
+        assert(standby.bind_ecs_trusted_resolver_count == 9 && s.trusted_cap == 16);
+        zone_arena_destroy(&standby);
+    }
+    printf("  -> F-60 passed.\n");
+}
+
 static void test_sr_i4_long_escaped_apex(void) {
     printf("[TEST] AXFR/IXFR: I4 an apex name of 253 octets with escapes (996 characters of text) ends the transfer...\n");
     char apex[1100];
@@ -9536,6 +9687,7 @@ int main(void) {
     test_sr_i2_size_limits();
     test_sr_i2_tsig_unsigned_run();
     test_sr_i3_tagdef_limits();
+    test_sr_f60_trusted_locdef_limits();
     test_sr_i4_long_escaped_apex();
     test_sr_s_i1_record_class();
     test_sr_i5_txt_many_strings();

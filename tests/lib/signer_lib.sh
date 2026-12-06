@@ -235,6 +235,8 @@ sg_phase_algorithms() {
     sg_eq "ex.test: the SOA serial was incremented once" "$(sg_serial ex.test)" 2
     sg_eq "ex.test: state: attempts 0, no error" "$(sg_state ex.test "attempts || '|' || coalesce(last_error, '-')")" "0|-"
     sg_has "ex.test: state: signed_serial is the serial" "$(sg_state ex.test signed_serial)" '^2$'
+    # 0.7: the zone generation the signature left (karidns-zone import --signer reads it in its transaction); nothing has written the zone since
+    sg_eq "ex.test: state: signed_generation is the zone's generation" "$(sg_state ex.test signed_generation)" "$(dbq "SELECT generation FROM karidns_zone_state WHERE domain_id = (SELECT id FROM domains WHERE name = 'ex.test')")"
     for z in ex.test alg8.test alg10.test alg14.test alg15.test alg16.test; do sg_verify "$z"; done
     sg_has "alg8.test: NSEC records (RSASHA256 key made by dnssec-keygen, public key computed by the signer)" "$(grep -c ' NSEC ' "$T/out/alg8.test.zone")" '^[1-9]'
     sg_has "ex.test: NSEC3 records" "$(grep -c ' NSEC3 ' "$T/out/ex.test.zone")" '^[1-9]'
@@ -256,6 +258,7 @@ sg_phase_own_writes() {
     printf '$ORIGIN ex.test.\n$TTL 300\nnew IN A 192.0.2.77\n' > "$T/z/new.part"; chmod 644 "$T/z/new.part"
     sg_import ex.test "$T/z/new.part" --mode merge
     sg_wait 60 "ex.test: the merge (no SOA, so no serial bump) is signed" '[ "$(sg_state ex.test signed_serial)" != "'"$s0"'" ]'
+    sg_eq "ex.test: ...at the generation the merge left (signed_generation)" "$(sg_state ex.test signed_generation)" "$(dbq "SELECT generation FROM karidns_zone_state WHERE domain_id = (SELECT id FROM domains WHERE name = 'ex.test')")"
     sg_verify ex.test
     sg_has "ex.test: new.ex.test A has a signature" "$(grep -c '^new RRSIG A ' "$T/out/ex.test.zone")" '^1$'
     sg_eq "ex.test: the serial grew" "$([ "$(sg_serial ex.test)" -gt "$s0" ] && echo yes)" yes

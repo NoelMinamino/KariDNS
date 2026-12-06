@@ -182,7 +182,7 @@ test('the catch-up scan runs again every hour', async () => {
 test('signed: the state with next_due from the expiration, the request answered, warnings logged', async () => {
   const m = make();
   const exp = m.clock.now + 1209600;
-  m.outcomes.set(1, { status: 'signed', serial: 9, minExpire: exp, durationMs: 33, request: { state: 'done', message: 'enabled' }, warnings: ['karictl failed'] });
+  m.outcomes.set(1, { status: 'signed', serial: 9, minExpire: exp, generation: 17, durationMs: 33, request: { state: 'done', message: 'enabled' }, warnings: ['karictl failed'] });
   m.db.reqs = [{ id: 7, domainId: 1, zone: 'a.test', kind: 'enable' }];
   m.d.changed.set(1, 2);
   m.d.busy.set(1, 2);
@@ -191,7 +191,8 @@ test('signed: the state with next_due from the expiration, the request answered,
   await idle(m.d);
   const [, id, s] = find(m.calls, 'recordSuccess')[0];
   assert.equal(id, 1);
-  assert.deepEqual(s, { signedAt: m.clock.now + 1, serial: 9, minExpire: exp, nextDue: exp - 259200, durationMs: 33 });      // rand() = 0: no jitter taken off
+  // rand() = 0: no jitter taken off; 0.7: the generation the signature left goes into the state (signed_generation)
+  assert.deepEqual(s, { signedAt: m.clock.now + 1, serial: 9, minExpire: exp, generation: 17, nextDue: exp - 259200, durationMs: 33 });
   assert.deepEqual(find(m.calls, 'finishRequest')[0], ['finishRequest', 7, 'done', 'enabled', m.clock.now]);
   assert.ok(m.logs.some((l) => /signed a\.test: serial 9, 33 ms, request 7 done/.test(l)));
   assert.ok(m.logs.some((l) => /warn a\.test: karictl failed/.test(l)));
@@ -519,6 +520,37 @@ test('a pass reads the change log before its first run: a change committed just 
   m.db.rows = [{ domainId: 1, seq: 2, xid: '61' }];
   await Promise.all([m.d.ingest(), m.d.ingest()]);
   assert.equal(m.d.debounce.size, 1);
+});
+
+test('a change that comes while a run signs the zone (after its import, before the result is recorded) makes the zone due again once the run is done', async () => {
+  // 0.7 review of signed_generation: the run's success (handle(): changed/busy/notBefore cleared, recordSuccess) must not drop such a change until the hourly scan
+  const m = make();
+  m.db.signer = [{ id: 1, name: 'a.test' }];
+  m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }];
+  let release;
+  m.outcomes.set(1, () => new Promise((r) => { release = () => { m.d.ownWrites.add({ xid: '70' }); r({ status: 'signed', serial: 6, minExpire: m.clock.now + 1209600, writeId: { xid: '70' }, generation: 9, durationMs: 1, request: null, warnings: [] }); }; }));
+  m.d.changed.set(1, 1);                                    // (an earlier run found the zone changed: the counter the success clears)
+  await m.d.tick();
+  assert.equal(m.d.inflight.size, 1);
+  m.db.due = [];
+  // somebody's write commits after the run's import: its row comes in while the run is not done yet (its own write, xid 70, comes too)
+  m.db.rows = [{ domainId: 1, seq: 20, xid: '71' }, { domainId: 1, seq: 21, xid: '70' }];
+  await m.d.ingest();
+  m.clock.now += 100;
+  await m.d.flushChanges();
+  assert.equal(find(m.calls, 'markDue').length, 0, 'kept while the zone is being signed');
+  release();
+  await idle(m.d);
+  assert.equal(find(m.calls, 'recordSuccess').length, 1);
+  assert.equal(m.d.changed.has(1), false);
+  await m.d.flushChanges();
+  assert.deepEqual(find(m.calls, 'markDue').map((c) => c[1]), [[1]], 'the foreign change makes the zone due at once, not at the hourly scan');
+  // only the run's own write: not due again
+  m.db.rows = [{ domainId: 1, seq: 22, xid: '70' }];
+  await m.d.ingest();
+  m.clock.now += 100;
+  await m.d.flushChanges();
+  assert.equal(find(m.calls, 'markDue').length, 1);
 });
 
 // ---- 0.7 (external audit F-16, F-46, F-47, F-69)

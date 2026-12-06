@@ -7,6 +7,7 @@
 #include "dns_zone_image.h"
 
 #include <arpa/inet.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -179,6 +180,24 @@ void add_ede(edns_info_t *edns, bool enabled, uint16_t code, const char *text) {
 
 /* pack_tag_def_rdata() and the 65406 wrapper encoders are in dns_wire.c (shared with karidns-dbloader, xext_*) */
 
+/* I3 / F-60: room for `need` entries of esize octets in *arr, which holds `count` of them.  The array grows geometrically (doubling, at least 8),
+ * not by the entries of one record, so that N records cost O(N).  *cap_inout is the number of entries the array holds; NULL, or a value below
+ * the count (an array that was not grown here, e.g. one thaw_zone_arena() made), means "exactly the count". */
+static bool xfr_array_room(void **arr, size_t esize, int count, int need, int *cap_inout) {
+  int cap = (*arr && cap_inout && *cap_inout >= count) ? *cap_inout : count;
+  if (need <= cap) return true;
+  int ncap = cap < 4 ? 8 : cap;
+  while (ncap < need) {
+    if (ncap > INT_MAX / 2) return false;
+    ncap *= 2;
+  }
+  void *n = realloc(*arr, (size_t)ncap * esize);
+  if (!n) return false;
+  *arr = n;
+  if (cap_inout) *cap_inout = ncap;
+  return true;
+}
+
 bool unpack_tag_def_rdata(const uint8_t *data, size_t len, ecs_tag_def_t **defs_out, int *count_out, int *cap_inout) {
   if (!data || len < 3 || !defs_out || !count_out) return false;
   size_t off = 0;
@@ -209,24 +228,13 @@ bool unpack_tag_def_rdata(const uint8_t *data, size_t len, ecs_tag_def_t **defs_
     off += clen + 1;
   }
 
-  /* I3: the array grows geometrically (doubling, at least 8), not by one definition per record.  *cap_inout is the number of
-   * entries the array holds; NULL, or a value below the count (an array that was not grown here, e.g. one thaw_zone_arena()
-   * made), means "exactly the count". */
+  /* I3: the array grows geometrically (xfr_array_room()) */
   /* (an array that is not there holds nothing, whatever the count and the capacity the caller kept say: the fuzzer found a transfer session whose
    * capacity outlived the array, and the store below went to NULL + 0) */
   int cur_count = *defs_out ? *count_out : 0;
-  int cap = (*defs_out && cap_inout && *cap_inout >= cur_count) ? *cap_inout : cur_count;
-  ecs_tag_def_t *new_defs = *defs_out;
-  if (cur_count >= cap) {
-    int ncap = cur_count < 4 ? 8 : cur_count * 2;
-    new_defs = realloc(*defs_out, (size_t)ncap * sizeof(ecs_tag_def_t));
-    if (!new_defs) goto fail;
-    cap = ncap;
-  }
-  new_defs[cur_count] = def;
-  *defs_out = new_defs;
+  if (!xfr_array_room((void **)defs_out, sizeof(ecs_tag_def_t), cur_count, cur_count + 1, cap_inout)) goto fail;
+  (*defs_out)[cur_count] = def;
   *count_out = cur_count + 1;
-  if (cap_inout) *cap_inout = cap;
   return true;
 
 fail:   /* the entries made so far (calloc: the ones not reached are NULL, free(NULL) is fine) */
@@ -237,16 +245,15 @@ fail:   /* the entries made so far (calloc: the ones not reached are NULL, free(
   return false;
 }
 
-bool unpack_trusted_resolvers_rdata(const uint8_t *data, size_t len, char ***resolvers_out, int *count_out) {
+bool unpack_trusted_resolvers_rdata(const uint8_t *data, size_t len, char ***resolvers_out, int *count_out, int *cap_inout) {
   if (!data || len < 1 || !resolvers_out || !count_out) return false;
   size_t off = 0;
   int count = data[off++];
   if (count <= 0) return true;
 
-  int cur_count = *count_out;
-  char **new_res = realloc(*resolvers_out, (cur_count + count) * sizeof(char *));
-  if (!new_res) return false;
-  *resolvers_out = new_res;
+  int cur_count = *resolvers_out ? *count_out : 0;
+  if (!xfr_array_room((void **)resolvers_out, sizeof(char *), cur_count, cur_count + count, cap_inout)) return false;
+  *count_out = cur_count;
 
   for (int i = 0; i < count; i++) {
     if (off >= len) return false;   /* the count says more entries than the data holds */
@@ -263,7 +270,7 @@ bool unpack_trusted_resolvers_rdata(const uint8_t *data, size_t len, char ***res
   return true;
 }
 
-bool unpack_tinydns_loc_rdata(const uint8_t *data, size_t len, tinydns_location_entry_t **locs_out, int *count_out) {
+bool unpack_tinydns_loc_rdata(const uint8_t *data, size_t len, tinydns_location_entry_t **locs_out, int *count_out, int *cap_inout) {
   /* Extended AXFR v2 の TYPE 65405: code(2) + prefix length in bits(1) + network(4) = 7 octets */
   if (!data || len != 7 || !locs_out || !count_out) return false;
   uint8_t prefix_bits = data[2];
@@ -281,11 +288,9 @@ bool unpack_tinydns_loc_rdata(const uint8_t *data, size_t len, tinydns_location_
     loc.prefix[i] &= (uint8_t)(keep == 0 ? 0 : (0xFFu << (8 - keep)));
   }
 
-  int cur_count = *count_out;
-  tinydns_location_entry_t *new_locs = realloc(*locs_out, (cur_count + 1) * sizeof(tinydns_location_entry_t));
-  if (!new_locs) return false;
-  new_locs[cur_count] = loc;
-  *locs_out = new_locs;
+  int cur_count = *locs_out ? *count_out : 0;
+  if (!xfr_array_room((void **)locs_out, sizeof(tinydns_location_entry_t), cur_count, cur_count + 1, cap_inout)) return false;
+  (*locs_out)[cur_count] = loc;
   *count_out = cur_count + 1;
   return true;
 }

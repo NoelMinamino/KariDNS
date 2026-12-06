@@ -280,13 +280,24 @@ static bool zone_nsec3(const zone_image_t *img, const char *apex_name, zone_n3_t
   return true;
 }
 
+/* RFC 10029 §3.3: does a QT list of n (> 16) entries name a type twice, or the QTYPE of the question?  Linear in n with a bitmap of the
+ * 65536 types (8 KB, on this frame only: a long list is rare, and no ordinary query pays for the room). */
+static __attribute__((noinline)) bool mqtype_long_list_dup(const uint8_t *list, size_t n, uint16_t qtype) {
+  uint64_t seen[65536 / 64];
+  memset(seen, 0, sizeof(seen));
+  seen[qtype >> 6] |= (uint64_t)1 << (qtype & 63);
+  for (size_t i = 0; i < n; i++) {
+    const uint16_t t = (uint16_t)((list[2 * i] << 8) | list[2 * i + 1]);
+    if ((seen[t >> 6] >> (t & 63)) & 1) return true;
+    seen[t >> 6] |= (uint64_t)1 << (t & 63);
+  }
+  return false;
+}
+
+/* RFC 10029 3.1 / 3.3: a QTYPE that is not a data RRTYPE (RFC 6895 3.1): 0 and 65535 are reserved, OPT (41) is a meta-type, and 128-255 are
+ * the Q and Meta types (NXNAME 128, RFC 9824 3.5; TKEY, TSIG, IXFR, AXFR, MAILB, MAILA, ANY ...) */
 static bool is_non_data_rrtype(uint16_t t) {
-    switch (t) {
-        case 41: case 128 /* NXNAME, a meta-type (RFC 9824 3.5) */: case 249: case 250: case 251: case 252: case 253: case 254: case 255:
-            return true;
-        default:
-            return false;
-    }
+    return t == 0 || t == 41 || (t >= 128 && t <= 255) || t == 65535;
 }
 
 /* RFC 5155 §7.2.8: NSEC3 RR とそれを覆う RRSIG はハッシュ化した名前の NSEC3 チェーンのデータで、通常の
@@ -614,6 +625,33 @@ STATIC_TEST bool name_exists_in_zone(const zone_image_t *img, const char *name, 
   return domain_name_is_at_or_below(rn, name) && !domain_names_match_ci(rn, name);
 }
 
+/* The parent of a name (text form, absolute: ends in '.'): the name after its first unescaped '.'.  The parent of a top-level name
+ * ("test.") is the root: with to_root the name's own final "." is returned, otherwise NULL (only a walk in the root zone goes up to the
+ * root; in any other zone the apex stops the walk first).  NULL for the root itself.  The result points into name (no copy). */
+static const char *name_parent_text(const char *name, bool to_root) {
+  const char *dot = strchr_unescaped(name, '.');
+  if (!dot || dot == name) return NULL;
+  if (dot[1] != '\0') return dot + 1;
+  return to_root ? dot : NULL;
+}
+
+/* the zone apex is the root (its text is "." or "") */
+static inline bool apex_is_root(const char *apex) {
+  return apex && (apex[0] == '\0' || (apex[0] == '.' && apex[1] == '\0'));
+}
+
+/* "*." followed by the name of the closest encloser (RFC 4592 §2.1.1, RFC 4035 §3.1.3, RFC 5155 §7.2): the wildcard of the root is
+ * "*.", not "*.." (an empty label: no hash, no lookup, a wrong canonical order).  enc_len: the length of encloser.  false = too long. */
+static bool wildcard_at(const char *encloser, size_t enc_len, char *out, size_t out_sz) {
+  if (apex_is_root(encloser)) enc_len = 0;
+  if (enc_len + 3 > out_sz) return false;
+  out[0] = '*';
+  out[1] = '.';
+  memcpy(out + 2, encloser, enc_len);
+  out[2 + enc_len] = '\0';
+  return true;
+}
+
 STATIC_TEST const char *find_closest_encloser(const zone_image_t *img, const char *qname, const char *zone_apex, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag) {
   if (!img || !qname || !zone_apex || img->n_names == 0)
     return zone_apex;
@@ -832,9 +870,10 @@ static const char *closest_provable_encloser(const zone_image_t *img, const zone
       return c;
     }
     if (domain_names_match_ci(c, zone_apex) || !nsec3_opt_out_at(img, n3->chain, h)) break;
-    const char *dot = strchr_unescaped(c, '.');
-    if (!dot || dot[1] == '\0' || !domain_name_is_at_or_below(dot + 1, zone_apex)) break;
-    c = dot + 1;
+    /* (up to the apex; in the root zone the apex is the root itself, which name_parent_text() reaches only there) */
+    const char *up = name_parent_text(c, apex_is_root(zone_apex));
+    if (!up || !domain_name_is_at_or_below(up, zone_apex)) break;
+    c = up;
   }
   return ce;
 }
@@ -1559,9 +1598,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (!found) {
       bool dname_found = false;
       const char *dname_parent = current_qname;
-      while ((img->flags & ZONE_IMAGE_F_DNAME) && (dname_parent = strchr_unescaped(dname_parent, '.')) != NULL) {
-        dname_parent++;
-        if (*dname_parent == '\0') break;
+      /* (in the root zone the walk ends at the root: a DNAME at the apex "." redirects every name below it: RFC 6672 §2.2 has no rule of its own for the root) */
+      const bool root_zone = apex_is_root(db_entry->domain);
+      while ((img->flags & ZONE_IMAGE_F_DNAME) && (dname_parent = name_parent_text(dname_parent, root_zone)) != NULL) {
         uint32_t pid = zone_image_find_name(img, dname_parent);
         if (pid != ZONE_IMAGE_NONE) {
           uint32_t k = img_names[pid].first_rr;
@@ -1591,11 +1630,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               // [RFC 6672 §4.1] 合成名が 255 オクテットを超えるなら、合成 CNAME は含めず、
               // DNAME のみを載せて YXDOMAIN を返す。長さはワイヤ形式で数える (テキストの長さは
               // エスケープの分だけ長い)。
-              size_t prefix_len = dname_parent - current_qname;
+              // RFC 6672 §2.2: the labels of the QNAME left of the owner, followed by the target.  The prefix keeps its last '.'
+              // (with the root as owner, dname_parent is the QNAME's own final "."); a target that is the root adds nothing
+              // (prefix "foo." + target "." is "foo.", not "foo..", which was refused as an empty label: YXDOMAIN).
+              size_t prefix_len = (size_t)(dname_parent - current_qname) + (apex_is_root(dname_parent) ? 1 : 0);
               char synth_name[DNS_NAME_TEXT_SIZE];
               uint8_t synth_wire[256];
               memcpy(synth_name, current_qname, prefix_len);
-              int written = snprintf(synth_name + prefix_len, sizeof(synth_name) - prefix_len, "%s", dname_target);
+              int written = snprintf(synth_name + prefix_len, sizeof(synth_name) - prefix_len, "%s",
+                                     apex_is_root(dname_target) ? "" : dname_target);
               if (written < 0 || (size_t)written >= sizeof(synth_name) - prefix_len ||
                   write_uncompressed_name_ext(synth_wire, 0, sizeof(synth_wire), synth_name, false) < 0) {
                 res[3] = (res[3] & 0xF0) | 6; // YXDOMAIN
@@ -1641,15 +1684,11 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           !name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
         const char *parent = current_qname;
         char wc_name[DNS_NAME_TEXT_SIZE];
-        wc_name[0] = '*';
-        wc_name[1] = '.';
-        while ((parent = strchr_unescaped(parent, '.')) != NULL) {
-          parent++;
-          if (*parent == '\0') break;
+        /* (the root zone's wildcard "*." is tried too, RFC 4592 §2.1.1: in any other zone the apex exists and stops the walk) */
+        while ((parent = name_parent_text(parent, root_zone)) != NULL) {
           size_t parent_len = current_qname_len - (size_t)(parent - current_qname);
-          if (parent_len + 3 > sizeof(wc_name)) break;
+          if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
           wc_found = false;
-          memcpy(&wc_name[2], parent, parent_len + 1);
           uint32_t wc_id = zone_image_find_name(img, wc_name);
           if (wc_id != ZONE_IMAGE_NONE) {
             uint16_t wc_written_types[64];
@@ -1839,13 +1878,11 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
             !name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
           const char *parent = current_qname;
           char wc_name[DNS_NAME_TEXT_SIZE];
-          wc_name[0] = '*'; wc_name[1] = '.';
-          while ((parent = strchr_unescaped(parent, '.')) != NULL) {
-            parent++; if (*parent == '\0') break;
+          const bool root_zone = apex_is_root(db_entry->domain);   /* (the root zone's "*." too, as in phase 4) */
+          while ((parent = name_parent_text(parent, root_zone)) != NULL) {
             size_t parent_len = current_qname_len - (size_t)(parent - current_qname);
-            if (parent_len + 3 > sizeof(wc_name)) break;
+            if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
             bool wcx_found = false;
-            memcpy(&wc_name[2], parent, parent_len + 1);
             uint32_t wc_id = zone_image_find_name(img, wc_name);
             if (wc_id != ZONE_IMAGE_NONE) {
               int ww = emit_rrset(img, wc_id, current_qname, qtx, qclass, &flt, qtx_mode,
@@ -1943,8 +1980,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           const char *encloser = find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag);
           if (encloser) {
             char wc_name[DNS_NAME_TEXT_SIZE];
-            snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
-            uint32_t wc_id = zone_image_find_name(img, wc_name);
+            uint32_t wc_id = wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name)) ? zone_image_find_name(img, wc_name)
+                                                                                               : ZONE_IMAGE_NONE;
             if (wc_id != ZONE_IMAGE_NONE) {
               uint32_t rk = zone_image_rrset_next(img, wc_id, 47, zone_image_name_first_rr(img, wc_id));
               if (rk == ZONE_IMAGE_NONE && nsec_signed) note_denial_gap(db_entry, wc_name, "NSEC of the wildcard owner (RFC 4035 3.1.3.4)");
@@ -1995,8 +2032,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           const char *encloser = find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag);
           if (encloser) {
             char wc_name[DNS_NAME_TEXT_SIZE];
-            int written = snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
-            if (written > 0 && (size_t)written < sizeof(wc_name)) {
+            if (wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name))) {
               if (cover == ZONE_IMAGE_NONE || !nsec_covers_name(img, cover, wc_name)) {
                 uint32_t wc_cover = find_covering_nsec(img, wc_name);
                 if (wc_cover == ZONE_IMAGE_NONE && nsec_signed) note_denial_gap(db_entry, wc_name, "NSEC that covers the wildcard (RFC 4035 3.1.3.2)");
@@ -2049,9 +2085,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
 
           if (!all_matched && !nsec_failed) {
             char wc_name[DNS_NAME_TEXT_SIZE];
-            snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
             char wc_hash[64];
-            if (compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
+            if (wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name)) &&
+                compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
               uint32_t wc_rec = find_matching_nsec3(img, n3.chain, wc_hash, db_entry->domain);
               if (wc_rec == ZONE_IMAGE_NONE) note_denial_gap(db_entry, wc_name, "NSEC3 that matches the wildcard (RFC 5155 7.2.5)");
               if (wc_rec != ZONE_IMAGE_NONE) {
@@ -2116,9 +2152,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           }
 
           char wc_name[DNS_NAME_TEXT_SIZE];
-          snprintf(wc_name, sizeof(wc_name), "*.%s", encloser);
           char wc_hash[64];
-          if (!nsec_failed && compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
+          if (!nsec_failed && wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name)) &&
+              compute_nsec3_hash(wc_name, algo, iterations, salt, salt_len, wc_hash, sizeof(wc_hash))) {
             uint32_t wc_cover = find_covering_nsec3(img, n3.chain, wc_hash);
             /* (a wildcard that exists at a closest provable encloser above the closest encloser cannot be covered: no proof can be
              * made, and signing again would not change that; not a gap) */
@@ -3368,6 +3404,14 @@ static cookie_check_t qe_cookie_check(server_config_t *cfg, const char *client_i
   return ck;
 }
 
+/* Is the answer BADCOOKIE?  require-server-cookie (BIND lib/ns/query.c ns__query_start()): a UDP query that carries a client cookie but no
+ * valid server cookie gets BADCOOKIE, with a new server cookie to repeat the query with (RFC 7873 §5.2.3); a query without a cookie option
+ * is answered as usual.  A server cookie that is not valid is BADCOOKIE over UDP (§5.2.3).  For a zone in memory and one that is not. */
+static bool qe_badcookie(cookie_check_t ck, bool req_has_cookie, bool is_tcp, server_config_t *cfg, const view_snapshot_t *view) {
+  return req_has_cookie && !is_tcp &&
+         (ck == QE_COOKIE_INVALID || (ck == QE_COOKIE_CLIENT_ONLY && config_require_server_cookie(cfg, view ? view->name : NULL)));
+}
+
 /* 0.7: RFC 8482 §4.4: an ANY query over UDP whose source is not known to be genuine (no valid server cookie of this server, RFC 7873 §5.2.4) is
  * answered with an empty, truncated response, so that ANY cannot be used to reflect and amplify traffic towards a spoofed address; a client
  * retries over TCP (RFC 7766 §5, RFC 1035 §4.2.1), where ANY is answered as before.  As BIND (main, lib/ns/query.c ns__query_start(): "ANY
@@ -4034,12 +4078,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, tsig->parse_failed ? NULL : &edns, is_tcp, cfg);
   }
   
-  /* (MQTYPE without rfc10029-mqtype was dropped by edns_request_opt_check() above) */
-  const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
-  if (mqtype_err != EDNS_REQ_OK) {
-    qe_why(edns_req_err_text(mqtype_err));
-    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
-  }
+  /* (an MQTYPE option without rfc10029-mqtype was dropped by edns_request_opt_check() above, RFC 6891 §6.1.2) */
 
   if (edns_version_unsupported(&edns)) {
     // RFC 6891 §6.1.3: BADVERS。オプションの意味はバージョンごとに決まるので、オプションの不正より先に返す。
@@ -4055,6 +4094,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (option_err != EDNS_REQ_OK) {
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
+  }
+  /* RFC 10029 §3.3: an MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with OPT (RFC 6891 §7).  After BADVERS, as
+   * the other option errors (the meaning of an option is the EDNS version's) */
+  const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
+  if (mqtype_err != EDNS_REQ_OK) {
+    qe_why(edns_req_err_text(mqtype_err));
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
   uint8_t opcode = (req[2] >> 3) & 0x0F;
@@ -4074,6 +4120,55 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why("the question count is not valid for this opcode (RFC 9619)");
     add_ede(&edns, send_ede, 0, NULL);
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+  }
+  /* RFC 10029 §3.3: an MQTYPE-Query option in a message whose opcode is not QUERY: FORMERR with OPT (RFC 6891 §7).  Once here, before the
+   * zone, for NOTIFY and UPDATE alike and whether the zone is in memory or not (the UPDATE of a zone out of memory had no such check) */
+  if (opcode != 0 && edns.has_mqtype_query) {
+    qe_why("MQTYPE-Query option in a request other than QUERY (RFC 10029 3.3)");
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+  }
+  /* RFC 10029 §3.3: the rest of the request checks of an MQTYPE-Query option, here with the other checks of the message (before the zone, the
+   * ACLs, the cookie policy and the ANY TC; a zone not in memory too): an empty list, a primary QTYPE that is not data, and every QTx -- an
+   * invalid one, one twice, one that repeats QTYPE -- also those past max-mqtypes, which are then not answered (§4: the limit only bounds the
+   * work), and those past the 16 the parser keeps (the list is read from the request; a longer one is checked for repeats apart,
+   * mqtype_long_list_dup(): linear, its bitmap off this frame).  Only for a query that carries the option.  (QDCOUNT 0 is the FORMERR of the
+   * cookie-only branch below.) */
+  if (edns.has_mqtype_query && qdcount == 1) {
+    if (edns.mqtype_count == 0 || is_non_data_rrtype(qtype)) {
+      qe_why("invalid MQTYPE-Query option: no type, or a type that is not data (RFC 10029 3.3)");
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+    }
+    const size_t mq_n = edns.mqtype_wire_count;
+    if ((size_t)edns.mqtype_wire_off + 2 * mq_n > req_len) return -1;   /* (not reached: the parser read the option inside the request) */
+    const bool mq_long = mq_n > 16;
+    const bool mq_long_dup = mq_long && mqtype_long_list_dup(req + edns.mqtype_wire_off, mq_n, qtype);
+    uint16_t mq_seen[17];
+    int mq_seen_n = 0;
+    mq_seen[mq_seen_n++] = qtype;
+    for (size_t i = 0; i < mq_n; i++) {
+      const uint16_t mq = (uint16_t)((req[edns.mqtype_wire_off + 2 * i] << 8) | req[edns.mqtype_wire_off + 2 * i + 1]);
+      if (is_non_data_rrtype(mq)) {
+        qe_why("invalid MQTYPE-Query option: a type that is not data (RFC 10029 3.3)");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+      }
+      if (mq == 46 && !(cfg_for_ede && cfg_for_ede->answer_rrsig_queries)) {
+        /* (an RRSIG question inside MQTYPE-Query is the standalone RRSIG query refused below) */
+        qe_why("MQTYPE-Query option that asks for RRSIG (standalone RRSIG queries are not supported; answer-rrsig-queries)");
+        add_ede(&edns, send_ede, 30, "RRSIG queries are not supported");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
+      }
+      bool dup = false;
+      if (!mq_long) {
+        for (int j = 0; j < mq_seen_n; j++) { if (mq_seen[j] == mq) { dup = true; break; } }
+        mq_seen[mq_seen_n++] = mq;
+      } else if (i + 1 == mq_n) {
+        dup = mq_long_dup;                    /* (said after the other checks of every QTx) */
+      }
+      if (dup) {
+        qe_why("invalid MQTYPE-Query option: a type twice (RFC 10029 3.3)");
+        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+      }
+    }
   }
 
   /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: a class other than IN
@@ -4130,8 +4225,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* NOTIFY: the zone is a primary (a zone that is a secondary is never taken out of memory), so as for a primary zone in memory (below, BIND
        * 9.20): NOERROR with AA and nothing else; a name below the apex is no zone of this server: NOTAUTH, AA=0.  Nothing is read for it and
        * nothing is counted: only a query (below) waits for a zone.  The same checks and log line as the zone in memory (below). */
-      if (edns.has_mqtype_query)        /* RFC 10029 §3.3: MQTYPE-Query in a request other than QUERY is a FORMERR (RFC 6891 §7: with OPT) */
-        return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
       const bool nr_apex = view && domain_names_match_ci(zref_name(not_ready_zone), current_qname);
       if (logev_wanted(LOGC_NOTIFY, 1)) {
         char zn[300];
@@ -4192,15 +4285,27 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
     }
     /* 0.7: ANY over UDP without a valid server cookie is answered empty with TC=1 (RFC 8482 §4.4, as for a zone in memory below): it neither
-     * waits for the zone nor makes the server read it */
+     * waits for the zone nor makes the server read it.  As there (and BIND's ns__query_start()), a server cookie that is not valid (or a client
+     * cookie alone with require-server-cookie) is BADCOOKIE first (RFC 7873 §5.2.3), and a signed answer is built within the client's limit
+     * less the room of the TSIG RR (RFC 8945 §5.3; the caller signs within tsig->res_limit). */
     if (opcode == 0 && qtype == 255 && !is_tcp && !server_cookie_ok) {
       const size_t q_end = get_question_end_offset(req, req_len, 1);
       const size_t alimit = edns_udp_limit_nocookie(&edns, is_tcp, cfg, view, client_ip, max_res_len, res_cap);
-      if (q_end > DNS_HEADER_SIZE && q_end <= alimit) {
+      size_t blimit = alimit;
+      const size_t tsig_limit = tsig ? tsig->res_limit : 0;
+      if (tsig) {
+        tsig->res_limit = alimit;
+        const size_t reserve = tsig_response_reserve(tsig);
+        if (reserve > 0 && blimit > reserve + DNS_HEADER_SIZE) blimit -= reserve;
+      }
+      if (q_end > DNS_HEADER_SIZE && q_end <= blimit) {
         memcpy(res, req, q_end);
         dns_init_response_header(res, req, 0, true);
-        return build_any_udp_tc_response(res, alimit, (uint16_t)q_end, &edns, cfg);
+        if (qe_badcookie(cookie_ck, req_has_cookie, is_tcp, cfg, view))
+          return build_badcookie_response(res, blimit, (uint16_t)q_end, &edns, 1, is_tcp, cfg);
+        return build_any_udp_tc_response(res, blimit, (uint16_t)q_end, &edns, cfg);
       }
+      if (tsig) tsig->res_limit = tsig_limit;
     }
     if (opcode == 0 && qtype == 6 && qdcount == 1 && view && domain_names_match_ci(zref_name(not_ready_zone), current_qname)) {
       const zdir_apex_t *ap = (not_ready_zone->el ? atomic_load_explicit(&not_ready_zone->el->apex, memory_order_acquire) : NULL);
@@ -4313,11 +4418,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return offset0;
   }
 
-  if (opcode == 4) { // NOTIFY
-    if (edns.has_mqtype_query) {
-      // RFC 10029 §3.3: QUERY 以外への MQTYPE-Query は FORMERR。RFC 6891 §7: OPT を付ける。
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-    }
+  if (opcode == 4) { // NOTIFY  (an MQTYPE-Query option in it was a FORMERR above, RFC 10029 §3.3)
     /* 0.7: the answers to a NOTIFY are BIND 9.20's (user decision 2026-12-05: "behave as BIND"; lib/ns/notify.c ns_notify_start() and
      * respond(), lib/dns/zone.c dns_zone_notifyreceive()).  RFC 1996 §4.5 makes the QNAME the zone's name and §4.7 says what a secondary does
      * with a NOTIFY "from one of its locally designated masters"; for everything else (§3.10: a NOTIFY from a host that is not a master
@@ -4394,10 +4495,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
         return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, qdcount, &edns, is_tcp, cfg);
       }
     }
-    if (edns.has_mqtype_query) {
-      // RFC 10029 §3.3: QUERY 以外への MQTYPE-Query は FORMERR。RFC 6891 §7: OPT を付ける。
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-    }
     /* RFC 2136 §3.1.1, §3.1.2: ZTYPE が SOA でなければ FORMERR。ZNAME がこのサーバー
      * (クライアントのビュー) のゾーンでなければ NOTAUTH。どちらも権限の確認 (§3.3) より前に行う。
      * ZOCOUNT (QDCOUNT) != 1 は上で FORMERR にしている。上位のゾーンに一致しただけのときも NOTAUTH。
@@ -4470,15 +4567,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   uint8_t ext_rcode_out = 0;
   bool is_badcookie = false;
 
-  if (req_has_cookie) {
-      const cookie_check_t ck = cookie_ck;   /* (checked before the opcodes) */
-      /* require-server-cookie (BIND lib/ns/query.c ns__query_start()): a UDP query that carries a client cookie but no valid server cookie gets
-       * BADCOOKIE, with a new server cookie to repeat the query with (RFC 7873 §5.2.3); a query without a cookie option is answered as usual.
-       * A server cookie that is not valid is BADCOOKIE over UDP (§5.2.3); BADCOOKIE = combined RCODE 23 = (ext=1 << 4) | base=7 */
-      if (!is_tcp && (ck == QE_COOKIE_INVALID || (ck == QE_COOKIE_CLIENT_ONLY && config_require_server_cookie(cfg, view ? view->name : NULL)))) {
-          is_badcookie = true;
-          ext_rcode_out = 1;
-      }
+  if (qe_badcookie(cookie_ck, req_has_cookie, is_tcp, cfg, view)) {   /* BADCOOKIE = combined RCODE 23 = (ext=1 << 4) | base=7 */
+      is_badcookie = true;
+      ext_rcode_out = 1;
   }
 
   max_res_len = edns_udp_limit(&edns, is_tcp, cfg, view, client_ip, max_res_len, res_cap);
@@ -4937,34 +5028,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   qtypes[0] = qtype;
 
   if (edns.has_mqtype_query) {
-    if (edns.mqtype_count == 0 || is_non_data_rrtype(qtype)) {
-      qe_why("invalid MQTYPE-Query option: no type, or a type that is not data (RFC 10029 3.3)");
-      // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-    }
-    int limit = (cfg_for_ede && cfg_for_ede->max_mqtypes > 0) ? cfg_for_ede->max_mqtypes : 4;
-    for (int i = 0; i < edns.mqtype_count && num_qtypes <= limit; i++) {
-       uint16_t mq = edns.mqtypes[i];
-       if (is_non_data_rrtype(mq)) {
-          qe_why("invalid MQTYPE-Query option: a type that is not data (RFC 10029 3.3)");
-          // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-       }
-       if (mq == 46 && !(cfg_for_ede && cfg_for_ede->answer_rrsig_queries)) {
-          /* (an RRSIG question inside MQTYPE-Query is the standalone RRSIG query refused before the zone above) */
-          qe_why("MQTYPE-Query option that asks for RRSIG (standalone RRSIG queries are not supported; answer-rrsig-queries)");
-          add_ede(&edns, send_ede, 30, "RRSIG queries are not supported");
-          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-       }
-       bool dup = false;
-       for (int j = 0; j < num_qtypes; j++) { if (qtypes[j] == mq) { dup = true; break; } }
-       if (dup) {
-          qe_why("invalid MQTYPE-Query option: a type twice (RFC 10029 3.3)");
-          // RFC 10029 §3.3 / RFC 6891 §7: FORMERR (OPT 付き、AA=0)
-          return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
-       }
-       qtypes[num_qtypes++] = mq;
-    }
+    /* (the list was checked with the message above, RFC 10029 §3.3: here the first max-mqtypes QTx are taken, §4) */
+    const int limit = (cfg_for_ede && cfg_for_ede->max_mqtypes > 0) ? cfg_for_ede->max_mqtypes : 4;
+    for (size_t i = 0; i < edns.mqtype_wire_count && num_qtypes <= limit; i++)
+      qtypes[num_qtypes++] = (uint16_t)((req[edns.mqtype_wire_off + 2 * i] << 8) | req[edns.mqtype_wire_off + 2 * i + 1]);
     edns.mqtype_count = num_qtypes - 1;
     for (int i = 0; i < edns.mqtype_count; i++) edns.mqtypes[i] = qtypes[i+1];
   }

@@ -395,14 +395,15 @@ typedef struct db_driver {
     int (*scan_apex_in)(db_conn_t *c, const int64_t *ids, size_t n, db_apex_cb cb, void *ud);
     /* 0.7 signer-wait: the zones that wait for karidns-signer, as the signer's state says it (db/karidns_ext.*.sql, karidns_signer_state; the rules of its catch-up
      * scan, signer/lib/db_*.js catchUp()): a zone with the metadata kind X-KARIDNS-SIGNER (any case; the loader checks the value, ids_are_signers()) and a row
-     * in karidns_signer_state whose signed_serial is NULL (it failed before it ever signed), is not the serial of the zone's SOA now, or whose signed_at is
-     * before karidns_zone_state.changed_at (somebody wrote the zone after the signer).  A zone without a state row is not one: the signer never signed it (or
+     * in karidns_signer_state whose signed_serial is NULL (it failed before it ever signed), is not the serial of the zone's SOA now, or whose signed_generation
+     * is NULL or not karidns_zone_state.generation (somebody wrote the zone after the signer, or the row was written before 0.7).  A table without the
+     * column signed_generation is an error (-1: apply the SQL of 0.7).  A zone without a state row is not one: the signer never signed it (or
      * does not run), and its data is what was imported.  Ascending domain ids, one callback each, in a snapshot (PostgreSQL: a cursor).  NULL, or
      * DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state: nothing waits.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_UNAVAILABLE. */
     int (*signer_waiting)(db_conn_t *c, db_key_cb cb, void *ud);
     /* 0.7 signer-wait: of the n domains in ids (ascending, any n: SQLite3 asks in DB_IN_MAX chunks, PostgreSQL with one array), those with a metadata row of the kind X-KARIDNS-SIGNER (any
      * case and value; the loader checks the value, ids_are_signers()), ascending, one callback each: has_state (a row in karidns_signer_state) and waiting (the rule of signer_waiting(), for
-     * that one zone; like it, still the time-based rule of the signer's catch-up: changed_at after signed_at, or another SOA serial).  In the caller's
+     * that one zone, the rule of the signer's catch-up: signed_generation NULL or not the zone's generation, or another SOA serial).  In the caller's
      * snapshot (PostgreSQL: a cursor).  The loader asks it for the zones a page has just read, in a snapshot newer than that read, so that the version it read (or a newer one) is the
      * one it decides about (karidns_dbloader.c st_pend_flush()); a fetch asks it in the snapshot it reads the body in.  NULL, or DB_ERR_UNAVAILABLE without karidns_signer_state or
      * karidns_zone_state: no zone has a state row and none waits.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_UNAVAILABLE. */

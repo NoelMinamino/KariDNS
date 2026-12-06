@@ -238,7 +238,9 @@ int xfr_rx_key_split(const void *key, size_t klen, const char **text, size_t *tl
 
 time_t xfr_restore_next_check(const xfr_state_t *s, uint32_t retry, time_t deadline, time_t now) {
   if (!(s->flags & XFR_SF_FAILED) || s->last_attempt == 0) return 0;
-  time_t at = (time_t)s->last_attempt + (time_t)retry;
+  time_t last = (time_t)s->last_attempt;
+  if (last > now + XFR_CLOCK_SLACK) last = now;   /* the clock went back since the attempt was written: it was now at the latest (as xfr_state_times()) */
+  time_t at = last + (time_t)retry;
   if (at <= now) return 0;
   if (deadline > 0 && at > deadline) at = deadline;
   return at <= now ? 0 : at;

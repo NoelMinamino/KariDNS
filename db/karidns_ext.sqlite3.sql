@@ -28,7 +28,8 @@
 -- Version 3 (0.6.0 item B) adds the audit tables karidns_audit_log and karidns_audit_actor; item C (the signer) adds karidns_key_requests and
 -- karidns_signer_state; items D and E (the API, zone versions) add karidns_zone_state (the zone generation, grown by the trigger karidns_changes_generation),
 -- karidns_zone_versions and karidns_zone_version_rrsets (apply this file again to a version 3 file that lacks them).  The loader reads versions 1 to 3 and
--- uses nothing of version 3.
+-- uses nothing of version 3.  0.7 adds the column karidns_signer_state.signed_generation (the version stays 3): a file made before 0.7 gets it from
+-- db/karidns_ext_signed_generation.sqlite3.sql, applied once.
 --
 -- The retention is the number 1000000 in karidns_changes_prune below; tests/run_db_ddl_test.sh replaces it by 5 to test
 -- the pruning on a small scale.
@@ -270,8 +271,9 @@ END;
 --                          14 (ECDSA), 15, 16 (EdDSA); key_type 'csk' (one key signs everything), 'ksk' or 'zsk'; nsec 'nsec3' (the default of the
 --                          signer) or 'nsec' for an 'enable' request.  state: 'pending' -> 'done' or 'failed' (message says why); done_at is set with the
 --                          state.  requested_by: the principal id of the requester.
---   karidns_signer_state   one row per signed zone: when it was signed, the SOA serial it wrote, the earliest RRSIG expiration of the zone (min_expire),
---                          when the signer wants to look at the zone again (next_due), the failed attempts since the last success and the last error.
+--   karidns_signer_state   one row per signed zone: when it was signed, the SOA serial it wrote, the zone generation it left (signed_generation, below), the
+--                          earliest RRSIG expiration of the zone (min_expire), when the signer wants to look at the zone again (next_due), the failed attempts
+--                          since the last success and the last error.
 -- Both go away with their zone when the connection runs PRAGMA foreign_keys=ON (ON DELETE CASCADE).
 CREATE TABLE IF NOT EXISTS karidns_key_requests (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -300,8 +302,15 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
   next_due         INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)),
   attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   last_error       TEXT NULL,
-  last_duration_ms INTEGER NULL CHECK (last_duration_ms IS NULL OR last_duration_ms >= 0)
+  last_duration_ms INTEGER NULL CHECK (last_duration_ms IS NULL OR last_duration_ms >= 0),
+  signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0)
 );
+-- signed_generation (0.7): karidns_zone_state.generation as the transaction of the signature (karidns-zone import --signer) left it, read in that transaction
+-- after its own writes.  The zone waits for the signer (the signer's catch-up scan, the loader's signer-wait) while its generation is another: SQLite3 has one
+-- writer at a time, so every later change grows the generation past it, however long the writer's transaction is.  signed_at (the signer's clock when it
+-- records the run, plus a second) was compared with changed_at (the time of the writer's statement): a change written after the COMMIT of the signature and
+-- before that time was missed.  NULL (a row written before 0.7): the zone waits (it is signed once again).  Times are not compared any more.  SQLite3 cannot add a column only when
+-- it is missing: a database made before 0.7 gets it from db/karidns_ext_signed_generation.sqlite3.sql (once).
 CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
 
 -- The monitoring view of the signer (0.6.1, docs/karidns-signer.md "Monitoring"): one row per zone the signer keeps (X-KARIDNS-SIGNER = 1), with its state row (unix

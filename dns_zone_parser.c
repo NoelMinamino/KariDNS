@@ -2892,7 +2892,7 @@ static bool nsec3_index_entry_init(dns_record_t *rec, nsec3_index_entry_t *e) {
       !nsec3_rdata_params(rec, &e->algorithm, &e->iterations, &e->salt))
     return false;
   const char *dot = strchr(rec->name, '.');
-  if (!dot || dot == rec->name || dot[1] == '\0' || dot - rec->name > 63) return false;
+  if (!dot || dot == rec->name || dot - rec->name > 63) return false;   /* ("HASH." is an owner in the root zone) */
   for (const char *p = rec->name; p < dot; p++) {
     char c = (char)toupper((unsigned char)*p);
     if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'V'))) return false;

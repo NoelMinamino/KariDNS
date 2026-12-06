@@ -142,7 +142,7 @@ kept() {
 DRV() { sed -n 's/^DB_DRIVERS = //p' config.mk; }
 db_comps() { _c=""; if [ $HAVE_DB = yes ]; then _c="db man-db docs-db"; for d in $(DRV); do _c="$_c $d"; done; fi; echo "$_c"; }
 # the number of SQL files of the drivers of config.mk
-nsql() { _n=0; for d in $(DRV); do case $d in sqlite3) _n=$((_n + 4)) ;; postgresql) _n=$((_n + 7)) ;; esac; done; echo $_n; }
+nsql() { _n=0; for d in $(DRV); do case $d in sqlite3) _n=$((_n + 5)) ;; postgresql) _n=$((_n + 7)) ;; esac; done; echo $_n; }
 all_comps() {
     _c="$COMPS"
     for x in $COMPS; do _c="$_c man-$x docs-$x"; done

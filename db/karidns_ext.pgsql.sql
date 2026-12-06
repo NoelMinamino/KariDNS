@@ -16,6 +16,7 @@
 -- Items D and E (the API, templates, zone versions) add, in the same way, the tables karidns_zone_state (the zone generation, grown by karidns_log_domains()),
 -- karidns_zone_versions and karidns_zone_version_rrsets (data schema) and the tables sessions, api_tokens, templates and template_records and the functions
 -- of the check role (karidns_auth); a version 3 database made before them gets them when this file is applied again (then run the role scripts again).
+-- 0.7 adds the column karidns_signer_state.signed_generation in the same way (the version stays 3).
 -- The loader and `karicheck db` use none of these tables.
 --
 -- What it gives karidns-dbloader:
@@ -396,9 +397,9 @@ CREATE TRIGGER karidns_reload_requests_prune AFTER INSERT ON karidns_reload_requ
 --                          algorithm: 8, 10 (RSA; bits 1024..8192), 13, 14 (ECDSA), 15, 16 (EdDSA); key_type 'csk' (one key signs everything), 'ksk' or
 --                          'zsk'; nsec 'nsec3' (the default of the signer) or 'nsec' for an 'enable' request.  state: 'pending' -> 'done' or 'failed'
 --                          (message says why); done_at is set with the state.  requested_by: the principal id (karidns_auth.principals) of the requester.
---   karidns_signer_state   one row per signed zone: when it was signed (signed_at), the SOA serial it wrote, the earliest RRSIG expiration of the zone
---                          (min_expire), when the signer wants to look at the zone again (next_due: the index serves "the zones that are due"), the failed
---                          attempts since the last success and the last error.
+--   karidns_signer_state   one row per signed zone: when it was signed (signed_at), the SOA serial it wrote, the zone generation it left (signed_generation,
+--                          below), the earliest RRSIG expiration of the zone (min_expire), when the signer wants to look at the zone again (next_due: the index
+--                          serves "the zones that are due"), the failed attempts since the last success and the last error.
 -- Both go away with their zone (ON DELETE CASCADE).
 CREATE TABLE IF NOT EXISTS karidns_key_requests (
   id           BIGSERIAL PRIMARY KEY,
@@ -429,6 +430,14 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
   last_error       TEXT NULL,
   last_duration_ms INTEGER NULL CHECK (last_duration_ms IS NULL OR last_duration_ms >= 0)
 );
+-- signed_generation (0.7): karidns_zone_state.generation as the transaction of the signature (karidns-zone import --signer, REPEATABLE READ) left it, read in
+-- that transaction after its own writes.  The zone waits for the signer (the signer's catch-up scan, the loader's signer-wait) while its generation is another:
+-- a writer that changes the zone later grows the generation under the lock of the row, whenever its transaction began (a writer that commits after the
+-- snapshot of the signature and reached the row before the signature makes the signature fail with a serialization failure; one that reaches the row after the
+-- signature waits for its COMMIT).  signed_at was compared with changed_at, the now() of the
+-- writer, which is when its transaction BEGAN: a writer that began before a signature and committed after it was missed; times are not compared any more.
+-- NULL (a row written before 0.7): the zone waits (it is signed once again).  Added by ALTER so that applying this file again gives a database made before 0.7 the column.
+ALTER TABLE karidns_signer_state ADD COLUMN IF NOT EXISTS signed_generation BIGINT NULL CHECK (signed_generation IS NULL OR signed_generation >= 0);
 CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
 
 -- The monitoring view of the signer (0.6.1, docs/karidns-signer.md "Monitoring"): one row per zone the signer keeps (X-KARIDNS-SIGNER = 1), with its state row (NULL

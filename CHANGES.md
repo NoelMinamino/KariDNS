@@ -385,6 +385,18 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A change committed around a signature of karidns-signer is no longer taken for signed** (#420, DNSSEC safety): the signer's catch-up scan and the loader's signer-wait
+  (at a start, in a pass, and for the zones a drain reads) decided "changed since the signature" by time, `changed_at` after `signed_at`. PostgreSQL stamps `changed_at`
+  with the writer's `now()`, the start of its transaction, so a writer that began before a signature and committed after it with the SOA serial unchanged looked older
+  than the signature; on both databases so did a change written between the commit of the signature and the time the signer recorded. A signer that did not see such a
+  change in the change log (stopped or restarting then, or a pruned log) never signed it, and a start of the server or the loader served it unsigned (store: instead
+  of the signed image) until the signer signed the zone again, maybe days later. `karidns-zone import --signer` now reports the zone generation its transaction left
+  (`"generation"` in the `signer` JSON), the signer stores it in the new column `karidns_signer_state.signed_generation`, and a zone waits while its generation is
+  another (the generation grows under the row lock with every later change, whenever the writer began; a writer that commits after the snapshot of the signature and
+  reached the zone's generation row before it makes the signature fail and run again, one that reaches the row after it waits for its COMMIT). No time is compared any more. A state row without the generation (written by 0.6) waits: every signer
+  zone is signed once after the upgrade. The SOA serial rule is unchanged. Upgrade (no compatibility path): apply the SQL before 0.7 starts (PostgreSQL:
+  `db/karidns_ext.pgsql.sql` again; SQLite3: `db/karidns_ext_signed_generation.sqlite3.sql` once; docs/UPGRADING.md); without the column the signer refuses to
+  start and the loader fails the load, both naming the file to apply.
 - **A full pass of the database no longer serves a zone that waits for karidns-signer unsigned** (#417): the Backend dropped the signer-wait mark (KDB_EF_HOLD) of the entries of a
   manifest pass (a first fill, a change-log gap, a replaced database file): after a start whose first load had to list every zone, a zone the signer had not signed yet was
   fetched and served as it was although its signed version was in the store. And a pass of a running server (an auto batch that found a change-log gap) held no zone at
@@ -427,13 +439,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   secondary still takes a NOTIFY only from its primaries or `allow-notify` (else REFUSED), and a client no view matches is REFUSED. AA is set on
   NOERROR only. (BIND `lib/ns/notify.c`, `lib/dns/zone.c`; RFC 1996 gives no answer for these cases.)
 - **A zone transfer request over TCP with a malformed EDNS option is a FORMERR, as a query** (#TBD): the AXFR / IXFR dispatch of the TCP
-  worker checked only the EDNS version (BADVERS) and went on to `allow-transfer` and the transfer with a COOKIE option of a wrong length
+  worker checked only the EDNS version (BADVERS) and MQTYPE (#416) and went on to `allow-transfer` and the transfer with a COOKIE option of a wrong length
   (RFC 7873 section 5.2.2), an ECS option with a bad family, prefix or address bits (RFC 7871 sections 6 and 7.2.1, with `ecs-enable yes`),
-  an edns-tcp-keepalive option with a length (RFC 7828 section 3.2.1), an MQTYPE error (RFC 10029 section 3.3, with `rfc10029-mqtype yes`),
+  an edns-tcp-keepalive option with a length (RFC 7828 section 3.2.1),
   two OPT records or an option that overruns the OPT RDATA: a client allowed to transfer got the zone, any other client a REFUSED. These
   requests now get the FORMERR a query gets, from the same checks in the same order (before `allow-transfer`; with the OPT, or without it
   when the OPT itself cannot be used, RFC 6891 sections 6.1.1, 6.1.2 and 7), signed when the TSIG verifies, and logged in `xfer-out`
-  ("bad zone transfer request: ... (FORMERR)"). BIND 9.20 fails these options while it parses the message, before the transfer is looked at.
+  ("bad zone transfer request: ... (FORMERR)"); the MQTYPE errors of #416 are checked after these, as in the query path. BIND 9.20 fails these options while it parses the message, before the transfer is looked at.
 - **Every answer after the request's OPT is read carries a server cookie of this server** (#411): NOTIFY, UPDATE, the answers for a zone not in
   memory and the error answers (FORMERR, NOTIMP, NOTAUTH, the NOTAUTH of a TSIG error, and the REFUSED / NOTAUTH / FORMERR / SERVFAIL of a
   zone transfer request over TCP) echoed the request's COOKIE option as it came (a client cookie alone got no server cookie, a forged server
@@ -475,6 +487,39 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A stop during the first fill of a zone store is a clean stop** (#412): when a bulk checkpoint was due at the stop, the checkpoint thread could write
   the superblock again after the clean checkpoint (the store stays open until the Backend exits), and the next start took the fill for one a crash had cut
   off (back to the last bulk checkpoint, every zone listed again).
+- **A root zone (`zone "."`) answers its wildcard and its NSEC3 proofs** (#416): a wildcard `*.` was never tried (the walk up the name stopped
+  before the root), so `anything.` was NXDOMAIN where BIND answers the wildcard (RFC 4592); an NSEC3-signed root zone sent no NSEC3 RR at
+  all in its NXDOMAIN and NODATA answers (its NSEC3 owners `HASH.` were not indexed), so validators found them bogus (RFC 5155 section 7.2);
+  and the wildcard name of the proofs at the root was written `*..` (NSEC and NSEC3, RFC 4035 section 3.1.3). In an Opt-Out NSEC3 root the
+  closest provable encloser can be the root itself (RFC 5155 section 7.2.1), which the walk did not reach. A DNAME at the apex of the root
+  zone is followed as well.
+- **A DNAME whose target is the root synthesizes its CNAME** (#416): `sub.example.test. DNAME .` answered `foo.sub.example.test` with YXDOMAIN and the
+  DNAME alone (the new name was built as `foo..`); it is NOERROR with `foo.sub.example.test. CNAME foo.`, as BIND (RFC 6672 sections 2.2, 3.1).
+- **Forward zones: a forwarder's answer with the OPT record before other additional records is relayed intact** (#416): when this server took out the
+  forwarder's cookie (or the whole OPT record), the records after it moved but the compression pointers to them did not (RFC 1035 section
+  4.1.4), so the client got a corrupt answer; the pointers are moved with them now (the same for a client query whose OPT record is not last),
+  and a message with a pointer whose name runs into the OPT record is not relayed.
+- **A zone not in memory: an ANY over UDP with a server cookie that is not valid is BADCOOKIE** (#416), as for a zone in memory (RFC 7873 section
+  5.2.3), not the empty TC=1 answer, and that answer is signed within the client's size limit (the TSIG RR was added past it).
+- **`rfc10029-mqtype`: more of the request checks of RFC 10029 section 3.3** (#416): BADVERS is answered before an MQTYPE error (RFC 6891 section
+  6.1.3, as for the other options); an UPDATE with an MQTYPE-Query option for a zone not in memory is FORMERR (as a NOTIFY and a zone in memory
+  were), and so is an AXFR or IXFR over TCP with one (it was streamed as usual); every QTx is checked, also those past `max-mqtypes` and past
+  the 16 that are kept: an invalid or repeated one is FORMERR (they were ignored), and every type that is not data counts as invalid (0,
+  128-255 and 65535, RFC 6895 section 3.1; only a few meta-types were). The list is checked with the rest of the message, before the zone,
+  the cookie policy and the TC answer to ANY over UDP. The limit still bounds how many are answered (section 4).
+- **A secondary restarted after the clock went back retries a failed transfer after `retry`** (#416), not at SOA EXPIRE: a failed attempt time more
+  than 300 s in the future is taken as now, as the last successful transfer already was.
+- **The error answer to a zone transfer request is built for TCP** (#416): it was made in 512 octets, so a long zone name, an EDE text and cookie and a
+  TSIG RR with a long key name and a 64-octet MAC did not fit and nothing was sent (RFC 5936 section 2.2, RFC 8945 section 5.3).
+- **A name of more than 255 octets in RDATA kept as octets is refused** (#416) (IPSECKEY, HIP, SVCB / HTTPS, DSYNC, AMTRELAY, TALINK, RRSIG / NSEC as
+  RFC 3597 generic data): only the 63-octet label limit was checked (RFC 1035 section 3.1).
+- **Extended AXFR in: ECS_TRUSTED and TINYDNS_LOCDEF records are bounded and linear** (#416): at most 4096 trusted resolvers and 4096 tinydns
+  locations (more ends the transfer, as for the tag definitions), the arrays grow geometrically, and the trusted resolvers are parsed once
+  when the zone is made instead of the whole list again for every record (N records cost O(N^2)).
+- **A secondary catalog's members keep their stored copies when the catalog refreshes** (#416): the restore pass judged the copies against
+  the snapshot it started with while it read the catalogs' refresh state live, so a pass that began just before a catalog published its new
+  members could find every catalog refreshed and the members unknown, and deleted the members' kept copies (they then transferred again). A
+  pass whose snapshot was replaced meanwhile now deletes nothing and is run again.
 - **Server core** (review, 0.7 batch, #414): with one worker (`cpuset -l 0`, `worker-threads 1`) the control socket can be descriptor 15,
   and the control thread took SIGTERM for a connection to it: the Backend ignored the manager's SIGTERM and was killed after 10 s
   (the event's filter is checked now, not only its ident). `karictl` observatory pages (`obspage`) no longer end the listing when the

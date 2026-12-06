@@ -43,6 +43,12 @@ export class PgDb {
       const r = await this.c.query('SELECT to_regclass($1) IS NOT NULL AS ok', [t]);
       if (!r.rows[0].ok) throw new Error(`table ${t} does not exist (apply db/karidns_ext.pgsql.sql${this.schema ? ` in the schema ${this.schema}` : ''})`);
     }
+    // 0.7: the zone generation (karidns_zone_state) and the generation of the last signature (karidns_signer_state.signed_generation): catchUp(), recordSuccess()
+    const g = await this.c.query(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'signed_generation'
+      AND attnum > 0 AND NOT attisdropped) AND to_regclass('karidns_zone_state') IS NOT NULL AS ok`);
+    if (g.rows[0]?.ok !== true) {
+      throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing (a database made before 0.7): apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}`);
+    }
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
   }
@@ -148,15 +154,14 @@ export class PgDb {
     return r.rows;
   }
 
-  // signed_at is compared with karidns_changes.changed_at, which the triggers write from the server's clock (extract(epoch FROM now())::bigint): it is
-  // taken from the same clock here, one second after the second of this statement (s.signedAt, the signer's clock, is for SQLite3, whose triggers use
-  // the clock of this host), so that a clock skew between the hosts neither makes the hourly scan re-sign every zone nor hides a change from it
+  // signed_at is the server's clock (s.signedAt, the signer's clock, is for SQLite3), for people and the monitor view; what tells a change since the signature is
+  // signed_generation (0.7), the zone generation the signature left (karidns-zone import --signer reads it in its transaction): catchUp() and the loader compare it
   async recordSuccess(id, s) {
-    await this.query(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms)
-      VALUES ($1, to_timestamp(extract(epoch FROM now())::bigint + 1), $2, to_timestamp($3::double precision), to_timestamp($4::double precision), 0, NULL, $5)
+    await this.query(`INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms, signed_generation)
+      VALUES ($1, to_timestamp(extract(epoch FROM now())::bigint + 1), $2, to_timestamp($3::double precision), to_timestamp($4::double precision), 0, NULL, $5, $6::bigint)
       ON CONFLICT (domain_id) DO UPDATE SET signed_at = excluded.signed_at, signed_serial = excluded.signed_serial, min_expire = excluded.min_expire,
-        next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms`,
-    [id, s.serial, s.minExpire, s.nextDue, s.durationMs]);
+        next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms, signed_generation = excluded.signed_generation`,
+    [id, s.serial, s.minExpire, s.nextDue, s.durationMs, s.generation ?? null]);
   }
 
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the count.  One statement (review W1-L2, 0.7): the advisory lock of the
@@ -185,10 +190,13 @@ export class PgDb {
   async catchUp() {
     const a = await this.query(`SELECT d.id FROM domains d JOIN domainmetadata m ON m.domain_id = d.id AND upper(m.kind) = 'X-KARIDNS-SIGNER' AND m.content = '1'
       WHERE NOT EXISTS (SELECT 1 FROM karidns_signer_state s WHERE s.domain_id = d.id)`);
-    const b = await this.query(`SELECT DISTINCT s.domain_id AS id FROM karidns_signer_state s JOIN karidns_changes c ON c.domain_id = s.domain_id
-      WHERE s.signed_at IS NOT NULL AND c.changed_at > extract(epoch FROM s.signed_at)`);
-    // the serial of the SOA is not the one the signer wrote: somebody changed the zone, also in the second of the last signature (the comparison of whole
-    // seconds above cannot tell a change from the signer's own rows there).  A disabled SOA row is not the zone's; a serial is at most 10 digits (RFC 1035
+    // changed since the signature (0.7): the zone generation is not the one the signature left (signed_generation: a writer grows it under the lock of the row
+    // whenever its transaction began), or the row has none (written before 0.7: signed once again).  A zone that never signed (signed_serial NULL: a failure,
+    // a row of markDue) is not taken here: its next_due (the backoff) decides.  (No comparison of times: changed_at is the writer's now(), the start of its
+    // transaction, so a writer that began before the signature and committed after it looked older than the signature.)
+    const b = await this.query(`SELECT s.domain_id AS id FROM karidns_signer_state s WHERE s.signed_serial IS NOT NULL
+      AND (s.signed_generation IS NULL OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation)`);
+    // the serial of the SOA is not the one the signer wrote: somebody changed the zone.  A disabled SOA row is not the zone's; a serial is at most 10 digits (RFC 1035
     // section 3.3.13: 32 bits), and a longer word must not stop the scan with an out-of-range cast (the scan runs before anything else of a pass)
     const c = await this.query(`SELECT s.domain_id AS id FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, false)
       WHERE s.signed_serial IS NOT NULL AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]{1,10}$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial`);

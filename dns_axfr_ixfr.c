@@ -695,13 +695,16 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
       } else if (type == DNS_TYPE_KARIDNS_ECS_TRUSTED) {
         standby->count--;
         session->ext_records++;
-        unpack_trusted_resolvers_rdata(rec->generic_data, rec->generic_len, &standby->bind_ecs_trusted_resolvers, &standby->bind_ecs_trusted_resolver_count);
-        if (standby->bind_ecs_trusted_resolvers_parsed) {
+        /* F-60: at most XFR_ECS_TRUSTED_MAX of them, the array grown geometrically, and the list parsed once, when the zone image is made
+         * (zone_image's freeze parses the strings when the builder has no parsed list): parsing the whole list again for every record made N
+         * records cost O(N^2) */
+        unpack_trusted_resolvers_rdata(rec->generic_data, rec->generic_len, &standby->bind_ecs_trusted_resolvers,
+                                       &standby->bind_ecs_trusted_resolver_count, &session->trusted_cap);
+        if (standby->bind_ecs_trusted_resolver_count > XFR_ECS_TRUSTED_MAX)
+          return xfr_ext_reject(domain, "more than 4096 ECS trusted resolvers in the ECS_TRUSTED records");
+        if (standby->bind_ecs_trusted_resolvers_parsed) {   /* (the list changed: a parsed copy from before would be stale) */
           free(standby->bind_ecs_trusted_resolvers_parsed);
           standby->bind_ecs_trusted_resolvers_parsed = NULL;
-        }
-        if (standby->bind_ecs_trusted_resolver_count > 0 && standby->bind_ecs_trusted_resolvers) {
-          standby->bind_ecs_trusted_resolvers_parsed = acl_list_parse(standby->bind_ecs_trusted_resolvers, standby->bind_ecs_trusted_resolver_count);
         }
         continue;
       } else if (type == DNS_TYPE_KARIDNS_SOA_SET) {
@@ -747,7 +750,9 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         standby->count--;
         session->ext_records++;
         standby->is_tinydns_format = true;
-        (void)unpack_tinydns_loc_rdata(rec->generic_data, rec->generic_len, &standby->locations, &standby->location_count);
+        (void)unpack_tinydns_loc_rdata(rec->generic_data, rec->generic_len, &standby->locations, &standby->location_count, &session->locdef_cap);
+        if (standby->location_count > XFR_TAGDEF_MAX)   /* F-60: the limit the zone image keeps to (the tinydns data parser's) */
+          return xfr_ext_reject(domain, "more than 4096 TINYDNS_LOCDEF records");
         continue;
       } else if (type == DNS_TYPE_KARIDNS_TINYDNS_WRAP) {
         /* The wrapper of wrap_tinydns_wire(): a 21-octet header (the original TYPE, CLASS, TTL, the tinydns location, time stamp and flags, the
@@ -917,6 +922,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
           return -1;
         }
         session->loc_tagdef_cap = session->ecs_tagdef_cap = 0;   /* I3: the thawed tag arrays are exactly their count */
+        session->trusted_cap = session->locdef_cap = 0;
         session->is_deleting = true;
       } else if (session->is_ixfr && session->is_deleting) {
         /* the newer SOA that starts the added RRs of this sequence: the next sequence must start from its serial */
@@ -2109,7 +2115,9 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
                             tsig_key_t *tsig_key, const uint8_t *req_mac, size_t req_mac_len,
                             const struct sockaddr_storage *client_addr, socklen_t client_len,
                             const struct sockaddr_storage *server_addr, bool has_server_addr) {
-  uint8_t res_buf[UDP_DEFAULT_MAX_RES_LEN];
+  /* a TCP message (RFC 7766 §8: no 512-octet limit): the question (a name of up to 255 octets), the OPT with a cookie and an EDE text, and the
+   * TSIG RR (a key name of up to 255 octets, a MAC of up to 64) can be more than 512 octets, and then nothing at all was sent */
+  uint8_t res_buf[4096];
   edns_info_t req_edns_r = {0};
   bool edns_ok = req_len >= DNS_HEADER_SIZE &&
                  parse_edns_opt(req, req_len, (uint16_t)((req[4] << 8) | req[5]), (uint16_t)((req[6] << 8) | req[7]),

@@ -185,6 +185,8 @@ static uint64_t rrl_key_hash(const struct sockaddr *client_addr, const rrl_key_t
     if (name_len > 1 && key->name[name_len - 1] == '.' &&
         !dns_char_is_escaped(key->name, name_len - 1))
       name_len--; /* "a.example." と "a.example" は同じ名前 */
+    if (key->wildcard && name_len == 1 && key->name[0] == '.')
+      name_len = 0; /* the wildcard of the root zone is "*.", not "*.." (as the query engine's wildcard_at()) */
     for (size_t i = 0; i < name_len && n < sizeof(buf); i++) {
       char c = key->name[i];
       buf[n++] = (uint8_t)((c >= 'A' && c <= 'Z') ? (c | 0x20) : c);

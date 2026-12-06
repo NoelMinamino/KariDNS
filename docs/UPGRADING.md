@@ -180,7 +180,8 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
 
 ## 5. Database schema and migrations
 
-- **Schema version stays 3.** No `karidns_ext_v1_to_v2` style migration is needed from 0.6.x. The SQL files changed,
+- **Schema version stays 3.** No `karidns_ext_v1_to_v2` style migration is needed from 0.6.x (one column on SQLite3 is
+  added by a small file of its own: the next item but one). The SQL files changed,
   so apply them again as the owner of the PowerDNS tables (they only create what is missing and replace functions;
   #187):
   - PostgreSQL: `db/karidns_ext.pgsql.sql`, then `db/karidns_api_role.pgsql.sql`, and the role scripts you use
@@ -196,6 +197,23 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
   - SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql` and `db/karidns_auth.sqlite3.sql` (the
     auth file gets the table `preferences` and its audit triggers).
+- **`karidns_signer_state.signed_generation`** (a DNSSEC safety fix, #420): the signer records the zone generation its
+  signature left, and a zone counts as changed since its signature (the signer's catch-up scan; the loader's
+  `signer-wait` after a restart) when its generation is another, or when its state row has none. 0.6 compared times, which missed a writer whose
+  transaction began before a signature and committed after it with the SOA serial unchanged: a signer that did not see
+  that change in the change log never signed it, and a restart of the server served it unsigned ([karidns-signer.md](karidns-signer.md), SCHEDULING).
+  - PostgreSQL: applying `db/karidns_ext.pgsql.sql` again (above) adds the column.
+  - SQLite3: apply `db/karidns_ext_signed_generation.sqlite3.sql` **once**, after `db/karidns_ext.sqlite3.sql`:
+    `sqlite3 /var/db/karidns/zones.sqlite3 < /usr/local/share/karidns/db/karidns_ext_signed_generation.sqlite3.sql`.
+    SQLite3 cannot add a column only when it is missing, so a second run (or a database made by 0.7) fails with
+    `duplicate column name: signed_generation` and changes nothing.
+  - **Apply the SQL before 0.7 starts** (stop `karidns-signer` and the server, apply, upgrade, start). There is no
+    compatibility path: without the column `karidns-signer` refuses to start (`karidns_signer_state has no column
+    signed_generation ...: apply ...`) and the loader fails the load of the database with the same hint.
+  - **Every signer zone is signed once after the upgrade.** A state row written by 0.6 has no generation, so the zone
+    counts as changed: the signer's first catch-up scan makes it due, and the loader keeps serving its last signed
+    version (`signer-wait`) until the signer has signed it again. Plan for the signing time of all signer zones
+    ([karidns-signer.md](karidns-signer.md), MEASUREMENTS).
 - Until the SQL is applied `karidns-webadmin --check` and the service refuse to start with `missing tables:
   auth.preferences` or the names of the missing privileges.
 - `karidns-webadmin --check` also warns about API tokens that belong to groups (the API no longer makes them).
@@ -287,6 +305,6 @@ WARNING after it means the default keeps only part of the zones in memory; set `
 - **The store**: 0.6 reads no store. Stop the server cleanly first (the manual says to downgrade only after a clean stop, #199), then the directory can be removed; database zones are read from the database as in 0.6.
   Secondary zones start as in 0.6 (zone file or nothing, then a transfer) and lose their stored copies and expire
   clocks (docs/karidns.md "Upgrade and downgrade").
-- **Database**: the SQL files only add objects (`auth.preferences`, `group_tokens()`, grants) that 0.6 ignores; a
-  schema rollback is not needed. Restore from the backup of step 1 if you changed data.
+- **Database**: the SQL files only add objects (`auth.preferences`, `group_tokens()`, grants, the column
+  `karidns_signer_state.signed_generation`) that 0.6 ignores; a schema rollback is not needed. Restore from the backup of step 1 if you changed data.
 - **WebAdmin**: rotate-key writes `totp.key.old`; to go back keep the key file that matches the database.
