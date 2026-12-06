@@ -205,10 +205,10 @@ if [ -n "$SB" ]; then
     case $PGC in *user=*) SBC="$SBC user=$(echo "$PGC" | sed -n 's/.*user=\([^ ]*\).*/\1/p')" ;; esac
     is "the standby is in recovery" "$(psql -X -q -At "$SBC" -c "SELECT pg_is_in_recovery()")" t
     printf '%s\n' "$SBC" > "$T/cis"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/cis"; chmod 600 "$T/cis"
-    # waits until the standby replayed what the primary has written (and, with an argument, until that file exists first)
-    printf '%s\n' '[ -n "${1:-}" ] && while [ ! -e "$1" ]; do sleep 0.2; done' \
+    # waits until the standby replayed what the primary has written (and, with an argument, until that file exists first); each up to 60 s (a slow runner)
+    printf '%s\n' 'm=0; [ -n "${1:-}" ] && while [ ! -e "$1" ] && [ $m -lt 300 ]; do sleep 0.2; m=$((m + 1)); done' \
         "L=\$(psql -X -q -At '$PGC' -c 'SELECT pg_current_wal_lsn()')" \
-        "n=0; until [ \"\$(psql -X -q -At '$SBC' -c \"SELECT pg_last_wal_replay_lsn() >= '\$L'\")\" = t ] || [ \$n -ge 300 ]; do sleep 0.1; n=\$((n + 1)); done" > "$T/sbwait.sh"
+        "n=0; until [ \"\$(psql -X -q -At '$SBC' -c \"SELECT pg_last_wal_replay_lsn() >= '\$L'\")\" = t ] || [ \$n -ge 600 ]; do sleep 0.1; n=\$((n + 1)); done" > "$T/sbwait.sh"
     as_pg sh "$T/sbwait.sh"
     SRC0=$SRC; SRC="$T/cis|public"
     run sb0 -- sleep:500
@@ -276,18 +276,21 @@ else
         printf '%s\n' "$CRC" > "$T/cic"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/cic"; chmod 600 "$T/cic"
         as_pg env KARIDNS_TEST_PG_CRASH="$T/cic" "$TDP" > "$T/o/tcr.out" 2>&1
         has "test_db_pgsql on a crash restart: the commit after it is listed, the identity of the server changed" tcr.out '^[0-9]+ checks, 0 failed$'
-        grep -E "FAIL" "$T/o/tcr.out" | head -5 | sed 's/^/         /'
+        grep -q "^[0-9]* checks, 0 failed$" "$T/o/tcr.out" || { grep -E "FAIL" "$T/o/tcr.out" | head -5 | sed 's/^/         /'; echo "         (server.log of the private cluster:)"; tail -8 "$CR/server.log" | sed 's/^/         /'; }
         # The loader across a crash restart without any open transaction (review of #424): X commits with synchronous_commit = off, a drain delivers it and
         # the cursor moves past its xid; the crash loses X, and the next commit takes its xid, below the cursor, where no gap check sees it.  The life of the
         # server (server_epoch()) is part of the identity the cursor belongs to: the next load is a pass.  Then the same after a restart of the server.
         crq() { as_pg psql -X -q -At -v ON_ERROR_STOP=1 "$CRC" -c "$1"; }
         crash_now() {   # kill -9 the backend of an idle session: every backend ends, the postmaster stays and recovers
+            _sr=$(crq "SELECT stats_reset FROM pg_stat_bgwriter")       # (crash recovery resets it: the crash is over when it changed and the server answers)
             ( as_pg psql -X -q "$CRC" -c "SELECT pg_sleep(60)" > /dev/null 2>&1 ) &
             _bg=$!; _p=""; _n=0
             while [ -z "$_p" ] && [ $_n -lt 50 ]; do sleep 0.1; _p=$(crq "SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)'"); _n=$((_n + 1)); done
             [ -n "$_p" ] && as_pg kill -9 "$_p"
             wait $_bg
-            _n=0; until crq "SELECT 1" > /dev/null 2>&1 || [ $_n -ge 100 ]; do sleep 0.2; _n=$((_n + 1)); done
+            _n=0
+            until [ "$(crq "SELECT stats_reset::text <> '$_sr' AND NOT pg_is_in_recovery() FROM pg_stat_bgwriter" 2>/dev/null)" = t ] || [ $_n -ge 300 ]; do sleep 0.2; _n=$((_n + 1)); done
+            if [ $_n -ge 300 ]; then fail "the private cluster did not come back from the crash restart within 60 s"; tail -5 "$CR/server.log" | sed 's/^/         /'; fi
         }
         SRC0=$SRC; SRC="$T/cic|public"
         run cr0 -- sleep:500

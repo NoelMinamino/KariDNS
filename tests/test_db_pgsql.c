@@ -3273,15 +3273,21 @@ static int test_crash(const char *file) {
     PQfinish(t2);
     D->close(c);
     c = NULL;
+    /* The postmaster sees the death of the backend a little later, and then ends every backend and runs crash recovery: a connection made at once can
+     * still reach the server of before the crash (CI: a slow runner).  So the crash is taken to be over only when a connection works AND the life of the
+     * server (SERVER_EPOCH_SQL: stats_reset, which crash recovery resets) is another one than before; up to 60 s. */
     PGconn *t3 = NULL;
-    for (int i = 0; i < 100; i++) {                                /* (up to 20 s for crash recovery) */
+    char epn[64] = "";
+    for (int i = 0; i < 300; i++) {
         t3 = PQconnectdb(ci);
-        if (PQstatus(t3) == CONNECTION_OK && crash_exec(t3, "SELECT 1", NULL, 0)) break;
+        if (PQstatus(t3) == CONNECTION_OK && crash_exec(t3, "SELECT left(md5(" SERVER_EPOCH_SQL "), 16)", epn, sizeof(epn)) && strcmp(epn, ep0) != 0
+            && crash_exec(t3, "SELECT pg_is_in_recovery()", v, sizeof(v)) && strcmp(v, "f") == 0)
+            break;
         PQfinish(t3);
         t3 = NULL;
         usleep(200000);
     }
-    CHECK_MSG(t3 != NULL, "the cluster is not back after the crash");
+    CHECK_MSG(t3 != NULL, "the cluster did not come back from the crash restart within 60 s (or its life did not change: '%s'); see its server.log", epn);
     if (!t3) return 1;
     CHECK(crash_exec(t3, "SELECT count(*) FROM records WHERE ttl = 555", v, sizeof(v)) && strcmp(v, "0") == 0);     /* X is gone */
     CHECK(crash_exec(t3, "UPDATE records SET ttl = 999 WHERE domain_id = 300", NULL, 0));                              /* takes X's xid and seq */
