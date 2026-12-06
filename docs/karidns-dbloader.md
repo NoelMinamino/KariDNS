@@ -674,8 +674,9 @@ $ karidns-dbloader --dump - --driver sqlite3 --database-file zones.sqlite3 --zon
 
 ```text
 $ karidns-dbloader --check --driver sqlite3 --database-file zones.sqlite3
-I		0	karidns_* schema version 2
+I		0	karidns_* schema version 3
 Z	example.test.	1	primary	*
+M	1	4
 R	1	0	0
 $ cat karidns.conf
 options {
@@ -685,9 +686,11 @@ options {
 $ karicheck db karidns.conf
 [INFO] Loading config karidns.conf...
 [INFO] Checking Database file '/home/dnsadmin/zones.sqlite3' (the default view) with the rights of the user dnsadmin (uid 1001)
-[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 2
+[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 3
 [RESULT] Database file '/home/dnsadmin/zones.sqlite3': 1 zone(s) read, 0 error(s), 0 warning(s)
 [OK] Database file '/home/dnsadmin/zones.sqlite3' is valid.
+[INFO] memory-limit is not set: 4969M is used (the default: half of the 9.9 GB of RAM above 256 MB, at least 64M); set memory-limit to change it, or `memory-limit unlimited;` to keep every database zone in memory (the RAM of this host)
+[INFO] memory sizing: 1 zone(s) (4 records counted in the database); every zone in memory needs a memory-limit of 64M (zone data 1 KB) and the Backend about 35 MB, the loader about 20 MB; memory-limit 4969M (the default from 9.9 GB of RAM) keeps 100% of the zones in memory, the Backend then needs about 35 MB (fixed part 70 MB, directory 0 B, zone data up to the limit) and the loader about 20 MB
 [INFO] Checked 1 database (1 zone). Errors: 0, warnings: 0
 ```
 
@@ -698,9 +701,11 @@ $ sqlite3 zones.sqlite3 "INSERT INTO records (domain_id, name, type, content, tt
 $ karicheck db karidns.conf
 [INFO] Loading config karidns.conf...
 [INFO] Checking Database file '/home/dnsadmin/zones.sqlite3' (the default view) with the rights of the user dnsadmin (uid 1001)
-[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 2
+[INFO] Database file '/home/dnsadmin/zones.sqlite3': karidns_* schema version 3
 [ERROR] Database file '/home/dnsadmin/zones.sqlite3': zone 'example.test.' (domains.id 1): records.id 5: invalid IPv4 address literal in A record
 [RESULT] Database file '/home/dnsadmin/zones.sqlite3': 1 zone(s) read, 1 error(s), 0 warning(s)
+[INFO] memory-limit is not set: 4969M is used (the default: half of the 9.9 GB of RAM above 256 MB, at least 64M); set memory-limit to change it, or `memory-limit unlimited;` to keep every database zone in memory (the RAM of this host)
+[INFO] memory sizing: 1 zone(s) (0 records counted in the database); every zone in memory needs a memory-limit of 64M (zone data 990 B) and the Backend about 35 MB, the loader about 20 MB; memory-limit 4969M (the default from 9.9 GB of RAM) keeps 100% of the zones in memory, the Backend then needs about 35 MB (fixed part 70 MB, directory 0 B, zone data up to the limit) and the loader about 20 MB
 [INFO] Checked 1 database (1 zone). Errors: 1, warnings: 0
 [FAIL] Database file '/home/dnsadmin/zones.sqlite3' has errors.
 ```
@@ -717,7 +722,7 @@ $ cat conninfo
 host=/tmp dbname=karidns
 $ karidns-dbloader --check --driver postgresql --conninfo-file conninfo
 W		0	the role dnsadmin can read cryptokeys.content (the private keys); the loader needs only domain_id (db/karidns_loader_role.pgsql.sql grants just that)
-I		0	karidns_* schema version 2
+I		0	karidns_* schema version 3
 R	0	0	1
 ```
 
