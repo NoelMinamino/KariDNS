@@ -224,6 +224,15 @@ if [ -n "$SB" ]; then
     [ $RC -eq 0 ] && pass "the harness ran to the end (standby)" || { fail "the harness failed on the standby (status $RC)"; head "$T/o/sb1.out"; }
     has "the first drain on the standby has z60" sb1.log '^C 0 up 60 z60\.test\. '
     has "the second drain has z50, whose transaction was open on the primary during the first (its rows are below what the first read)" sb1.log '^C 0 up 50 z50\.test\. '
+    # the driver on the standby keeps no position, for the store protocol (changes_page) and the legacy one of `store none` (changes_since)
+    TDP=${TEST_DB_PGSQL:-./test_db_pgsql}
+    if [ -x "$TDP" ]; then
+        [ -n "$PG_AS" ] && { cp "$TDP" "$T/test_db_pgsql" && chmod 755 "$T/test_db_pgsql" && TDP=$T/test_db_pgsql; }
+        as_pg env KARIDNS_TEST_PG_STANDBY="$T/cis" "$TDP" > "$T/o/tdp.out" 2>&1
+        has "test_db_pgsql on the standby: neither changes_since nor changes_page keeps a snapshot taken in recovery" tdp.out '^[0-9]+ checks, 0 failed$'
+    else
+        echo "  [SKIP] $TDP is not built: the driver's own check on the standby"
+    fi
     sb_stop
 fi
 

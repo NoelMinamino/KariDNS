@@ -980,6 +980,17 @@ a_ok "the writer role changes a record" $WR2 NONE "UPDATE records SET ttl = ttl 
 oeq "...and the change log got a row" "t" "SELECT count(*) >= 1 FROM karidns_changes WHERE seq > $CL2 AND domain_id = $OTHER"
 oeq "...its changes are audited under its database role" "t" "SELECT count(*) > 0 FROM karidns_auth.audit_log WHERE db_role = '$WR2'"
 a_err "writer role: cryptokeys.content stays unreadable" "permission denied" $WR2 NONE "SELECT content FROM cryptokeys"
+# 0.7 (review of #424): the change log is written by the triggers as the owner (the row above); the writer itself can neither add, change nor remove log rows
+a_err "writer role: no INSERT on karidns_changes (no fake change)" "permission denied" $WR2 NONE "INSERT INTO karidns_changes (domain_id, changed_at) VALUES ($OTHER, 0)"
+a_err "writer role: no UPDATE on karidns_changes" "permission denied" $WR2 NONE "UPDATE karidns_changes SET domain_id = 0"
+a_err "writer role: no DELETE on karidns_changes (no hidden change)" "permission denied" $WR2 NONE "DELETE FROM karidns_changes"
+a_err "writer role: no TRUNCATE on karidns_changes" "permission denied" $WR2 NONE "TRUNCATE karidns_changes"
+a_err "writer role: no DELETE on karidns_reload_requests" "permission denied" $WR2 NONE "DELETE FROM karidns_reload_requests"
+oeq "...and no right on the sequence of the change log" "false|false" "SELECT has_sequence_privilege('$WR2', pg_get_serial_sequence('karidns_changes', 'seq'), 'USAGE')::text || '|' || has_sequence_privilege('$WR2', pg_get_serial_sequence('karidns_changes', 'seq'), 'UPDATE')::text"
+# a role that had the rights of a run before 0.7 loses them when the script runs again
+pq "GRANT INSERT, DELETE ON karidns_changes, karidns_reload_requests TO $WR2" > /dev/null
+rs karidns_writer_role.pgsql.sql $WR2 public || fail "the writer role script again: $(head -c 200 "$T/rs.err")"
+oeq "...the script takes back what it granted on the change log before 0.7" "false|false|true" "SELECT has_table_privilege('$WR2', 'karidns_changes', 'INSERT')::text || '|' || has_table_privilege('$WR2', 'karidns_reload_requests', 'DELETE')::text || '|' || has_table_privilege('$WR2', 'karidns_reload_requests', 'INSERT')::text"
 
 echo "-- a role that is neither the API nor trusted"
 oq "CREATE ROLE $BARE NOLOGIN; GRANT USAGE ON SCHEMA public TO $BARE; GRANT SELECT ON domains, records TO $BARE" > /dev/null

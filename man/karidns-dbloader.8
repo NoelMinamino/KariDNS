@@ -555,7 +555,13 @@ delivered (those up to the highest \fBseq\fR it read whose transaction its first
 snapshot saw committed) and reads only the newer rows and those of the
 transactions that were still open (0.7, external audit F-50; after a start of
 the loader, a pass or a failed drain the next drain reads every row from the
-cursor once).
+cursor once; so does a drain on a hot standby, whose snapshots do not list the
+running transactions, and the first drain after the server was restarted or
+another server took over: a position is kept with the identity of the server,
+its system identifier and start time). The same holds with \fBstore none\fR (the
+legacy protocol: each load reads the change log once, \fBchanges_since\fR). A
+plain PowerDNS database without \fBkaridns_changes\fR has no change log to read
+and is not affected.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
 identity differs, the database file was replaced, \fBkarictl reload \-force\fR)
@@ -985,12 +991,14 @@ again; on PostgreSQL \fBdb/karidns_ext.pgsql.sql\fR adds the column itself.
 PostgreSQL: the privileges of the role that \fBkaridns\-zone\fR imports with
 (\fBpsql \-v role=... \-v schema=...\fR). \fBSELECT, INSERT, UPDATE, DELETE\fR
 on \fBdomains\fR, \fBrecords\fR and \fBdomainmetadata\fR, the \fBkaridns_*\fR
-zone tables, what the change-log triggers need, and only the column privilege
-\fBSELECT (domain_id)\fR on \fBcryptokeys\fR (never \fBcontent\fR, the private
-keys). On PostgreSQL 17 and later also \fBMAINTAIN\fR on \fBrecords\fR, so that
-\fBkaridns\-zone\fR can run \fBANALYZE records\fR after a large import
-(below). Not for the loader: give the loader
-\fBkaridns_loader_role.pgsql.sql\fR.
+zone tables, \fBINSERT\fR on \fBkaridns_reload_requests\fR, nothing that writes
+the change log \fBkaridns_changes\fR (its triggers run as the owner; a writer
+that could write it could fake or hide a change; 0.7: the script takes back what
+it granted there before), and only the column privilege \fBSELECT (domain_id)\fR
+on \fBcryptokeys\fR (never \fBcontent\fR, the private keys). On PostgreSQL 17
+and later also \fBMAINTAIN\fR on \fBrecords\fR, so that \fBkaridns\-zone\fR can
+run \fBANALYZE records\fR after a large import (below). Not for the loader: give
+the loader \fBkaridns_loader_role.pgsql.sql\fR.
 .PP
 A bulk import writes one change-log row per changed row (SQLite3) or per
 statement (PostgreSQL); a big import makes the next reload compare every zone
@@ -1401,9 +1409,11 @@ owner granted itself\fR (\fBkaridns_auth.drop_owner_membership()\fR; the
 ADMIN-only membership stays, so the owner can still grant the role). Such a
 membership that another role granted (\fBGRANT karidns_api TO <owner>\fR by a
 superuser) stops the script with the error \fBthe owner ... is a member
-of ...\fR and a hint (\fBREVOKE ... FROM <owner> GRANTED BY ...\fR): it is not
-the owner's to take back, and the owner must not be a member of these
-roles. Before 16 the setting does not exist and the creator gets no membership.
+of ...\fR and a hint (\fBREVOKE ... FROM <owner> GRANTED BY ...\fR), and so does
+a membership through another role (the owner a member of a role that is a member
+of the API role: \fBthe owner ... inherits ... through ...\fR): it is not the
+owner's to take back, and the owner must not be a member of these roles. Before
+16 the setting does not exist and the creator gets no membership.
 .PP
 \fBWho owns the schema and the database.\fR \fBkaridns_auth.bump_serial()\fR
 (below) runs as the owner and names the tables of the schema it is given, so it

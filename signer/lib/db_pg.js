@@ -50,6 +50,11 @@ export class PgDb {
     if (g.rows[0]?.ok !== true) {
       throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing (a database made before 0.7): apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}`);
     }
+    // the server this connection reached (system identifier when the role may read it, start time of the postmaster): a position kept from another one
+    // (a restart, a failover that lost a WAL tail and reuses its xids and seq values) is dropped (changesSince; the loader does the same, server_ident())
+    const si = await this.c.query(`SELECT CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system())
+      ELSE '' END || ':' || extract(epoch FROM pg_postmaster_start_time())::text AS ident`);
+    this.ident = si.rows[0]?.ident ?? null;
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
   }
@@ -235,7 +240,7 @@ export class PgDb {
   // would look committed and its rows below hw were skipped for good; snap is NULL then and every look reads every row from the cursor, as before.
   async changesSince(cursor) {
     const first = this.page === null;
-    const d = first && this.done !== null && this.done.cursor === cursor ? this.done : null;
+    const d = first && this.done !== null && this.done.cursor === cursor && this.done.ident === this.ident ? this.done : null;
     const st = first ? { seq: '0', settle: null, hw: d ? d.hw : '0', snap: d ? d.snap : null, snapNext: null } : this.page;
     const after = st.seq;
     const r = await this.query(`WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xmin,
@@ -278,7 +283,7 @@ export class PgDb {
     // what the drains so far handed out: every row up to the highest seq read whose transaction this drain's first snapshot saw committed (a row up to the
     // old hw that the old snapshot did not see was in this drain's window); a gap starts over
     this.done = gap || st.snapNext === null ? null
-      : { cursor: next, hw: BigInt(last) > BigInt(st.hw) ? last : st.hw, snap: st.snapNext };
+      : { cursor: next, hw: BigInt(last) > BigInt(st.hw) ? last : st.hw, snap: st.snapNext, ident: this.ident };
     return { rows, cursor: next, gap, more: false };
   }
 

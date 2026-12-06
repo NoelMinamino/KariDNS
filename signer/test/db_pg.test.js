@@ -52,6 +52,8 @@ test('open: schema, the tables are checked, LISTEN karidns_changes on a connecti
   assert.equal(last(listener)[0], 'LISTEN karidns_changes');
   // 0.7: the column signed_generation (and karidns_zone_state) are looked for
   assert.ok(main.log.some(([t]) => /attname = 'signed_generation'/.test(t) && /to_regclass\('karidns_zone_state'\) IS NOT NULL/.test(t)));
+  // and the identity of the server (a position of the change log is kept for it only)
+  assert.ok(main.log.some(([t]) => /pg_control_system\(\)/.test(t) && /pg_postmaster_start_time/.test(t)));
   const t = await open(undefined);
   assert.ok(!FakeClient.all.some((c) => c.log.some(([q]) => /search_path/.test(q))));
   void t;
@@ -309,6 +311,13 @@ test('0.7: a long transaction holds the cursor, but the rows handed out are not 
   s.served = 0;
   r = await db.changesSince(r.cursor);
   assert.deepEqual([r.rows.map((x) => x.seq), r.cursor, s.served], [[1], '604', 1]);
+  // a restart or a failover (open() asked the server again): the position kept from another server is dropped
+  db.ident = 'other:1';
+  await db.changesSince(r.cursor);
+  assert.deepEqual(cq(main).slice(3), ['0', null], 'another server: every row from the cursor');
+  assert.equal(db.done.ident, 'other:1');
+  await db.changesSince(db.done.cursor);
+  assert.notDeepEqual(cq(main).slice(3), ['0', null], '...and kept again for that server');
   // a drain that ends in a gap forgets what it knew: the next one reads every row from its cursor
   db.done = { cursor: '604', hw: '4', snap: '604:604:' };
   FakeClient.script = (text, p) => (/min\(seq\)/.test(text) ? { rows: [{ mn: '7', below: false }] } : s.script(text, p));

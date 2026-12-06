@@ -195,7 +195,10 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     audit's summary rows into the owner's table `karidns_auth.audit_counts` (the session can no longer understate
     them) and lets `bump_serial` accept the `public` schema of a database a superuser owns (PostgreSQL 15+); the
     API, signer and check role scripts take back the memberships that `createrole_self_grant` (PostgreSQL 16+) gave
-    the owner, and the API and check role scripts refuse a schema that `bump_serial` would refuse. Apply it again also after every later
+    the owner, and the API and check role scripts refuse a schema that `bump_serial` would refuse. Run
+    `db/karidns_writer_role.pgsql.sql` again for the role of `karidns-zone`: it takes back the write rights on the
+    change log `karidns_changes` and `DELETE` on `karidns_reload_requests` that earlier versions granted (the triggers
+    that write them run as the owner). Apply it again also after every later
     `pg_upgrade` from PostgreSQL 15 or older to 16 or newer (the condition of those triggers is chosen when they are
     made). No KariDNS role needs temporary tables:
     `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;

@@ -587,17 +587,18 @@ zone without a state row is due at once.
 \fBOn change.\fR PostgreSQL: \fBLISTEN karidns_changes\fR (and a look at the
 change log every 30 s as a safety net); a look reads only the rows of the log it
 has not handed out yet: those above the highest \fBseq\fR it read and those of
-the transactions that were still open then (0.7: before, every look read every
-row since the oldest open transaction of the server again); SQLite3: a poll of
-\fBkaridns_changes\fR every 2 s. A change to a signer zone makes it due
-\fBdebounce\fR seconds after the last change. The signer's own writes (the id
-the importer reports: the transaction id on PostgreSQL, the range of \fBseq\fR
-on SQLite3) are not changes; a record merged in without a serial bump is. A
-change that the signer had read when a run of the zone started (the signer reads
-the change log before it starts a run; a key request right after the zone was
-made) is covered by that run when it signs the zone: it is not signed a second
-time for it; a run that does not sign the zone (busy, locked, skipped, failed)
-leaves the change to make the zone due.
+the transactions that were still open then (on a hot standby, and after a
+restart of the server or a failover, every row again) (0.7: before, every look
+read every row since the oldest open transaction of the server again); SQLite3:
+a poll of \fBkaridns_changes\fR every 2 s. A change to a signer zone makes it
+due \fBdebounce\fR seconds after the last change. The signer's own writes (the
+id the importer reports: the transaction id on PostgreSQL, the range of
+\fBseq\fR on SQLite3) are not changes; a record merged in without a serial bump
+is. A change that the signer had read when a run of the zone started (the signer
+reads the change log before it starts a run; a key request right after the zone
+was made) is covered by that run when it signs the zone: it is not signed a
+second time for it; a run that does not sign the zone (busy, locked, skipped,
+failed) leaves the change to make the zone due.
 .IP \(bu 2
 \fBAt start and every hour\fR a catch-up scan makes due the zones that have no
 state row, that changed after their last signature, or whose SOA serial is not

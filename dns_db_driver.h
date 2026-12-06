@@ -224,6 +224,7 @@ typedef int (*db_change_entry_cb)(void *ud, const db_change_entry_t *e);
  * again with db_change_pos_init() reads every row from the cursor on, which is never wrong, only more.  Members are for the driver; the
  * loader never interprets them. */
 #define DB_CHANGE_SNAP_MAX 1024             /* the text of a pg_snapshot (xmin:xmax:xip,...) kept in db_change_pos_t; a longer one is not kept */
+#define DB_CHANGE_IDENT_MAX 64              /* the identity of the server a kept position was read from (PostgreSQL: system identifier and start time) */
 typedef struct {
     uint64_t cursor;                        /* SQLite3: the highest seq consumed.  PostgreSQL: the xmin floor: transactions below it are consumed */
     uint64_t seq;                           /* PostgreSQL: seq consumed inside this drain (0 = at the start); SQLite3: unused */
@@ -234,13 +235,15 @@ typedef struct {
     uint64_t hw;
     char snap[DB_CHANGE_SNAP_MAX];
     char snap_next[DB_CHANGE_SNAP_MAX];     /* PostgreSQL: the snapshot of this drain's first page ("": too long to keep) */
+    char ident[DB_CHANGE_IDENT_MAX];        /* PostgreSQL: the server hw and snap were read from; another one (a restart, a failover that lost a WAL tail and reuses xids and
+                                             * seq values) drops them: one full read */
 } db_change_pos_t;
 static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->cursor = cursor;
     p->seq = 0;
     p->settle = 0;
     p->hw = 0;
-    p->snap[0] = p->snap_next[0] = '\0';
+    p->snap[0] = p->snap_next[0] = p->ident[0] = '\0';
 }
 
 /* Assembles a manifest row from the rows of the join (one per domain and view).  Shared by both drivers; the row's strings are copies. */
@@ -297,11 +300,15 @@ typedef struct db_driver {
     int (*scan_metadata)(db_conn_t *c, const int64_t *domain_id, db_meta_cb cb, void *ud);
     /* DISTINCT cryptokeys.domain_id (existence only: the loader never reads key material) */
     int (*zones_with_keys)(db_conn_t *c, db_key_cb cb, void *ud);
-    /* rows of karidns_changes after `after`, ORDER BY seq.  *last_seq = highest seq seen (or after); *gap = rows
+    /* rows of karidns_changes after the position pos->cursor (`after`), ORDER BY seq.  *last_seq = highest seq seen (or after); *gap = rows
      * after `after` were pruned (the first row is not after + 1).  DB_ERR_UNAVAILABLE when the table does not exist.
      * PostgreSQL: `after` and *last_seq are the cursor of changes_unsettled (below); the rows listed are those of
-     * transactions at or after the cursor, in seq order. */
-    int (*changes_since)(db_conn_t *c, uint64_t after, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap);
+     * transactions at or after the cursor, in seq order, less those the read before delivered (pos->hw, pos->snap: the rule of
+     * changes_page, external audit F-50); on success pos becomes the position of this read (cursor = *last_seq, hw, snap; a snapshot
+     * taken in recovery is not kept).  The caller keeps it for the next read only when it consumed this one (the load it was made
+     * for completed); otherwise it makes the position again with db_change_pos_init(), which reads every row.  SQLite3: only
+     * pos->cursor is used (set to *last_seq on success). */
+    int (*changes_since)(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap);
     int (*wait_fd)(db_conn_t *c);                                /* fd to poll for change notifications; -1 = poll by timer */
     int (*drain_notifications)(db_conn_t *c, bool *changed);
     /* B11, PostgreSQL only (SQLite3: no-op): upserts the row of st->server_id in karidns_server_status in a READ WRITE transaction of its

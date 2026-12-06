@@ -94,6 +94,7 @@ struct db_conn {
     bool has_reload_requests, has_server_status;    /* B11 */
     bool chan_reload;               /* B11: LISTEN karidns_reload (watch_requests) instead of karidns_changes */
     bool listen_failed;             /* LISTEN was refused (a standby): wait_fd() stays -1, the caller polls by timer */
+    char sident[DB_CHANGE_IDENT_MAX];   /* server_ident(): the server this connection reached ("" = not asked yet) */
     int soa_cover_idx;              /* records (domain_id) INCLUDE (name, content) WHERE type = 'SOA' ...: 0 unknown, 1 yes, -1 no */
     bool writable;                  /* M2: opened with open_write() (the session is not default_transaction_read_only) */
     bool in_wtxn;                   /* M2: w_begin() is open (in_snapshot is set too, so the reads of the zone work inside it) */
@@ -1505,6 +1506,23 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
 /* change log                                                                                                     */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+/* The server this connection reached, for a kept change-log position (db_change_pos_t ident): its system identifier (when the role may call
+ * pg_control_system()) and the start time of its postmaster.  A restart, or a failover to a standby that had not received the last WAL (the promoted
+ * server gives the lost xids and seq values to new transactions, which a kept position would take for delivered rows), is another server: the kept
+ * position is dropped and the next read lists every row from the cursor.  Not the timeline (not yet raised right after a fast promote).  Asked once per
+ * connection: a restart ends the connection. */
+static int server_ident(db_conn_t *c) {
+    if (c->sident[0] != '\0') return 0;
+    PGresult *r = NULL;
+    int ret = exec_rows(c, "SELECT CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END "
+                           "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text", 0, NULL, &r, "server identity");
+    if (ret != 0) return ret;
+    const char *v = PQgetisnull(r, 0, 0) ? ":" : PQgetvalue(r, 0, 0);
+    snprintf(c->sident, sizeof(c->sident), "%s", v);
+    PQclear(r);
+    return 0;
+}
+
 /* the xmin of the current snapshot (the cursor), as an unsigned number */
 static int snapshot_xmin(db_conn_t *c, uint64_t *xmin) {
     PGresult *r = NULL;
@@ -1552,7 +1570,7 @@ static int pg_changes_cover(db_conn_t *c, int64_t domain_id, uint64_t *cursor, u
     return bad ? -1 : 0;
 }
 
-typedef struct { db_change_cb cb; void *ud; } cl_t;
+typedef struct { db_change_cb cb; void *ud; uint64_t top; } cl_t;     /* top: the highest seq listed */
 
 static int cl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     cl_t *l = ud;
@@ -1562,20 +1580,42 @@ static int cl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     row.domain_id = cell_i64(c, r, i, 1, &bad);
     row.pos = cell_u64(c, r, i, 2, &bad);
     if (bad) return -1;
+    if (row.seq > l->top) l->top = row.seq;
     return l->cb(l->ud, &row) != 0 ? DB_STOPPED : 0;
 }
 
-static int pg_changes_since(db_conn_t *c, uint64_t after, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap) {
+/* (the legacy protocol, `store none`: one read per load, inside its snapshot.)  Of the rows the read before delivered (pos->hw, pos->snap) only those of the
+ * transactions its snapshot did not see committed are listed again, as in pg_changes_page (external audit F-50: while a long transaction held the
+ * xmin, every load read every row since then once more).  The snapshot of this read is kept for the next one, not one taken in recovery (there
+ * pg_current_snapshot() shows no running xids: pg_changes_page explains). */
+static int pg_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap) {
     if (!c->has_changes) {
         set_err(c, "karidns_changes (schema version 2: with the xid column) does not exist in this database");
         return DB_ERR_UNAVAILABLE;
     }
-    uint64_t xmin = 0;
-    int ret = snapshot_xmin(c, &xmin);
+    const uint64_t after = pos->cursor;
+    int ret = server_ident(c);
     if (ret != 0) return ret;
-    char p[32];
+    const bool known = pos->hw > 0 && pos->snap[0] != '\0' && strcmp(pos->ident, c->sident) == 0;
+    uint64_t xmin = 0;
+    char snap[DB_CHANGE_SNAP_MAX];
+    {
+        PGresult *r = NULL;
+        int rc = exec_rows(c, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END",
+                           0, NULL, &r, "changes cursor");
+        if (rc != 0) return rc;
+        bool bad = false;
+        xmin = cell_u64(c, r, 0, 0, &bad);
+        const char *sn = PQgetisnull(r, 0, 1) ? "" : PQgetvalue(r, 0, 1);
+        if (strlen(sn) < sizeof(snap)) memcpy(snap, sn, strlen(sn) + 1);
+        else snap[0] = '\0';                                       /* (too long to keep: the next read lists every row) */
+        PQclear(r);
+        if (bad) return -1;
+    }
+    char p[32], p2[32];
     snprintf(p, sizeof(p), "%llu", (unsigned long long)after);
-    const char *pv[1] = { p };
+    snprintf(p2, sizeof(p2), "%llu", known ? (unsigned long long)pos->hw : 0ull);
+    const char *pv[3] = { p, p2, known ? pos->snap : NULL };
     bool g = false;
     if (after > 0) {
         /* pruned rows: the log has rows, the first seq is not 1, and nothing is left below the cursor (the rows the
@@ -1591,10 +1631,21 @@ static int pg_changes_since(db_conn_t *c, uint64_t after, db_change_cb cb, void 
         PQclear(r);
         if (bad) return -1;
     }
-    cl_t l = { cb, ud };
-    ret = pg_scan(c, "changes_since", "SELECT seq, domain_id, xid::text FROM karidns_changes WHERE xid >= $1::xid8 ORDER BY seq", 1, pv, cl_row, &l);
+    cl_t l = { cb, ud, 0 };
+    ret = pg_scan(c, "changes_since", "SELECT seq, domain_id, xid::text FROM karidns_changes WHERE xid >= $1::xid8 "
+                  "AND (seq > $2::bigint OR xid = ANY (ARRAY(SELECT pg_snapshot_xip($3::pg_snapshot))) OR xid >= pg_snapshot_xmax($3::pg_snapshot)) ORDER BY seq",
+                  3, pv, cl_row, &l);
     if (last_seq) *last_seq = xmin;
     if (gap) *gap = g;
+    if (ret == 0) {                                                /* the position of this read: what it delivered, for the next one */
+        const uint64_t hw = known && pos->hw > l.top ? pos->hw : l.top;
+        db_change_pos_init(pos, xmin);
+        if (snap[0] != '\0' && hw > 0) {
+            pos->hw = hw;
+            memcpy(pos->snap, snap, sizeof(pos->snap));
+            memcpy(pos->ident, c->sident, sizeof(pos->ident));
+        }
+    }
     return ret;
 }
 
@@ -1819,7 +1870,9 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
         "x AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS xm, CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_current_snapshot()::text END AS sn) "
         "SELECT a.domain_id, a.seq, EXISTS (SELECT 1 FROM domains d WHERE d.id = a.domain_id), a.mn, a.mx, a.cnt, x.xm, a.xl, a.xh, x.sn "
         "FROM x LEFT JOIN a ON a.seq = a.dm ORDER BY a.seq";
-    const bool known = pos->hw > 0 && pos->snap[0] != '\0';
+    int ret = server_ident(c);                                     /* (a kept position of another server, or of this one before a restart, is dropped) */
+    if (ret != 0) return ret;
+    const bool known = pos->hw > 0 && pos->snap[0] != '\0' && strcmp(pos->ident, c->sident) == 0;
     char p1[32], p2[32], p3[32], p4[32];
     snprintf(p1, sizeof(p1), "%llu", (unsigned long long)pos->cursor);
     snprintf(p2, sizeof(p2), "%llu", (unsigned long long)pos->seq);
@@ -1827,7 +1880,7 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
     snprintf(p4, sizeof(p4), "%llu", known ? (unsigned long long)pos->hw : 0ull);
     const char *pv[5] = { p1, p2, p3, p4, known ? pos->snap : NULL };
     PGresult *r = NULL;
-    int ret = rs_exec(c, RS_CHANGES, sql, 5, pv, &r, "changes_page");
+    ret = rs_exec(c, RS_CHANGES, sql, 5, pv, &r, "changes_page");
     if (ret != 0) return ret;
     bool first = pos->seq == 0, bad = false;
     uint64_t xmin = cell_u64(c, r, 0, 6, &bad);
@@ -1885,9 +1938,10 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
             if (!known) pos->hw = 0;
             if (mx > pos->hw) pos->hw = mx;
             memcpy(pos->snap, pos->snap_next, sizeof(pos->snap));
+            memcpy(pos->ident, c->sident, sizeof(pos->ident));
         } else {
             pos->hw = 0;
-            pos->snap[0] = '\0';
+            pos->snap[0] = pos->ident[0] = '\0';
         }
         pos->snap_next[0] = '\0';
         pos->seq = pos->settle = 0;

@@ -1152,7 +1152,8 @@ static int sq_zones_with_keys(db_conn_t *c, db_key_cb cb, void *ud) {
     return keys_loop(c, c->st_keys, cb, ud);
 }
 
-static int sq_changes_since(db_conn_t *c, uint64_t after, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap) {
+static int sq_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap) {
+    const uint64_t after = pos->cursor;                         /* (one writer: seq order is commit order, nothing to carry) */
     if (!c->has_changes) {
         set_err(c, "karidns_changes does not exist in this database");
         return DB_ERR_UNAVAILABLE;
@@ -1191,6 +1192,7 @@ static int sq_changes_since(db_conn_t *c, uint64_t after, db_change_cb cb, void 
     rearm(st);
     if (last_seq) *last_seq = last;
     if (gap) *gap = g;
+    if (ret == 0) pos->cursor = last;
     return ret;
 }
 

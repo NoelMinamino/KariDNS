@@ -39,6 +39,8 @@
 #ifdef KARIDNS_DB_POSTGRESQL
 
 #include "../dns_db_pgsql.c"
+/* changes_since() takes a position: a fresh one at a cursor (reads every row from it) */
+#define CSPOS(n) (&(db_change_pos_t){ .cursor = (n) })
 
 static int g_checks = 0, g_failed = 0;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; \
@@ -1212,7 +1214,7 @@ static uint64_t snap_since(db_conn_t *c, uint64_t after, cacc_t *a, bool *gap) {
     uint64_t last = 0;
     memset(a, 0, sizeof(*a));
     CHECK(D->begin_snapshot(c) == 0);
-    int rc = D->changes_since(c, after, cb_chg, a, &last, gap);
+    int rc = D->changes_since(c, CSPOS(after), cb_chg, a, &last, gap);
     CHECK_MSG(rc == 0, "changes_since: %s", D->errmsg(c));
     CHECK(D->end_snapshot(c) == 0);
     return last;
@@ -1360,7 +1362,7 @@ static void test_changes(void) {
     Q("DELETE FROM karidns_changes");
     snap_since(c, cur9, &a, &gap);
     CHECK_MSG(!gap && a.n == 0, "an empty log is no gap");
-    CHECK(D->changes_since(c, 0, cb_chg, &a, NULL, NULL) != 0);        /* needs a snapshot: the cursor query is a cursor scan */
+    CHECK(D->changes_since(c, CSPOS(0), cb_chg, &a, NULL, NULL) != 0);        /* needs a snapshot: the cursor query is a cursor scan */
 
     /* a database without karidns_changes.xid (schema version 1) has no change log */
     D->close(c);
@@ -1385,7 +1387,7 @@ static void test_v1_and_migration(void) {
     uint64_t m = 0;
     CHECK(D->begin_snapshot(c) == 0);
     CHECK(D->changes_max(c, &m) == DB_ERR_UNAVAILABLE);
-    CHECK(D->changes_since(c, 0, cb_chg, &(cacc_t){0}, NULL, NULL) == DB_ERR_UNAVAILABLE);
+    CHECK(D->changes_since(c, CSPOS(0), cb_chg, &(cacc_t){0}, NULL, NULL) == DB_ERR_UNAVAILABLE);
     int defs = 0;
     db_ext_sink_t sink = { cb_xnop_tag, cb_xnop_tdns, cb_xcount, &defs };
     CHECK(D->scan_ext(c, NULL, &sink) == 0 && defs == 4);              /* ctid order */
@@ -1554,7 +1556,7 @@ static int pgr_keys(db_conn_t *c) { return D->zones_with_keys(c, pgc_key, NULL);
 static int pgr_dv(db_conn_t *c) { return D->scan_domain_views(c, NULL, pgc_dv, NULL); }
 static int pgr_dv_in(db_conn_t *c) { int64_t ids[2] = { 1, 2 }; return D->scan_domain_views_in(c, ids, 2, pgc_dv, NULL); }
 static int pgr_prof(db_conn_t *c) { return D->scan_profiles(c, pgc_prof, NULL); }
-static int pgr_chg(db_conn_t *c) { uint64_t last; bool gap; return D->changes_since(c, 0, pgc_chg, NULL, &last, &gap); }
+static int pgr_chg(db_conn_t *c) { uint64_t last; bool gap; return D->changes_since(c, CSPOS(0), pgc_chg, NULL, &last, &gap); }
 static int pgr_ext(db_conn_t *c) { db_ext_sink_t s = { pgc_tags, pgc_td, pgc_def, NULL }; return D->scan_ext(c, NULL, &s); }
 
 /* a schema of its own (the tables of g_db belong to the other cases) with a row in every table the driver reads */
@@ -1650,7 +1652,7 @@ static void test_scan_failures(void) {
         {
             uint64_t last = 0;
             bool gap = false;
-            CHECK(D->changes_since(c, 0, pgc_stop_chg, NULL, &last, &gap) == DB_STOPPED);
+            CHECK(D->changes_since(c, CSPOS(0), pgc_stop_chg, NULL, &last, &gap) == DB_STOPPED);
         }
         {
             db_ext_sink_t s1 = { pgc_stop_tags, pgc_td, pgc_def, NULL };
@@ -3045,6 +3047,63 @@ static void test_paged(void) {
             cpg_t d4 = {0};
             CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &d4, &more, &gap) == 0 && cpg_find(&d4, 700) >= 0 && cpg_find(&d4, 702) < 0 && cpg_find(&d4, 706) < 0);
             cpg_free(&d4);
+            /* a position kept from another server (a restart, a failover that lost a WAL tail and reuses xids and seq values) is dropped: every row again */
+            CHECK_MSG(strchr(pos.ident, ':') != NULL, "the position names its server (%s)", pos.ident);
+            /* (from the cursor of the first drain: the same server skips what it delivered, another one reads it all again) */
+            db_change_pos_t same = pos, other = pos;
+            same.cursor = other.cursor = start;
+            snprintf(other.ident, sizeof(other.ident), "0:1");
+            cpg_t d5 = {0}, d6 = {0};
+            CHECK(D->changes_page(c, &same, 1000, cpg_cb, &d6, &more, &gap) == 0 && cpg_find(&d6, 700) < 0 && cpg_find(&d6, 702) < 0);
+            CHECK(D->changes_page(c, &other, 1000, cpg_cb, &d5, &more, &gap) == 0 && cpg_find(&d5, 700) >= 0 && cpg_find(&d5, 702) >= 0);
+            cpg_free(&d5);
+            cpg_free(&d6);
+        }
+        if (t1) PQfinish(t1);
+        if (t2) PQfinish(t2);
+    }
+
+    /* the same for the legacy protocol (`store none`): changes_since() inside a snapshot, the position kept between the reads (F-50) */
+    {
+        PGconn *t1 = connect_db(g_db), *t2 = connect_db(g_db);
+        if (t1 && t2) {
+            qx(t1, "SET search_path TO karidns_test_wp3");
+            qx(t2, "SET search_path TO karidns_test_wp3");
+            wait_cluster_quiet();
+            uint64_t start = 0, last = 0;
+            bool gap = true;
+            CHECK(D->current_cursor(c, &start) == 0);
+            CHECK(qx(t1, "BEGIN"));
+            CHECK(qx(t1, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (710, 'long2.pg.test', 'A', '192.0.2.1', 60)"));
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (712, 'l1.pg.test', 'A', '192.0.2.2', 60)"));
+            CHECK(qx(t2, "INSERT INTO records (domain_id, name, type, content, ttl) VALUES (714, 'l2.pg.test', 'A', '192.0.2.3', 60)"));
+            db_change_pos_t pos;
+            db_change_pos_init(&pos, start);
+            cacc_t a;
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(!gap && has_dom(&a, 712) && has_dom(&a, 714) && !has_dom(&a, 710));
+            CHECK_MSG(pos.cursor == last && pos.hw > 0 && pos.snap[0] != '\0' && pos.ident[0] != '\0', "the read left its position (cursor %llu, hw %llu)",
+                      (unsigned long long)pos.cursor, (unsigned long long)pos.hw);
+            for (int k = 0; k < 2; k++) {
+                memset(&a, 0, sizeof(a));
+                CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+                CHECK_MSG(!has_dom(&a, 712) && !has_dom(&a, 714) && !has_dom(&a, 710), "read %d: %d rows, none of the delivered ones", k + 2, a.n);
+            }
+            db_change_pos_t fresh;
+            db_change_pos_init(&fresh, pos.cursor);
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &fresh, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(has_dom(&a, 712) && has_dom(&a, 714));                  /* (the control: a position that knows nothing reads them again) */
+            db_change_pos_t other = pos;
+            snprintf(other.ident, sizeof(other.ident), "0:1");
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &other, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(has_dom(&a, 712));                                     /* another server: dropped */
+            CHECK(qx(t1, "COMMIT"));
+            memset(&a, 0, sizeof(a));
+            CHECK(D->begin_snapshot(c) == 0 && D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+            CHECK(has_dom(&a, 710) && !has_dom(&a, 712) && !has_dom(&a, 714));
         }
         if (t1) PQfinish(t1);
         if (t2) PQfinish(t2);
@@ -3111,7 +3170,44 @@ static void test_paged(void) {
     Q("DROP SCHEMA karidns_test_wp3 CASCADE");
 }
 
+/* KARIDNS_TEST_PG_STANDBY=FILE (tests/run_db_pg_manifest_test.sh, its optional hot standby): only this, on the standby that the conninfo file names.
+ * In recovery pg_current_snapshot() shows no running xids, so a position of the change log must keep no snapshot there (review of #424): neither
+ * changes_since() (the legacy protocol, `store none`) nor changes_page() leaves one, and each read lists every row from its cursor. */
+static int test_standby(const char *file) {
+    printf("hot standby: no position is kept from a snapshot taken in recovery\n");
+    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    char err[DB_ERRLEN];
+    db_conn_t *c = NULL;
+    int rc = D->open(&c, &src, err, sizeof(err));
+    CHECK_MSG(rc == 0 && c, "open: %s", err);
+    if (rc != 0 || !c) return 1;
+    db_schema_info_t si;
+    memset(&si, 0, sizeof(si));
+    CHECK(D->check_schema(c, &si) == 0 && si.has_changes);
+    uint64_t cur = 0, last = 0;
+    bool gap = false, more = false;
+    CHECK(D->begin_snapshot(c) == 0 && D->changes_max(c, &cur) == 0);
+    db_change_pos_t pos;
+    db_change_pos_init(&pos, cur);
+    pos.hw = 1;                                                    /* (a position as a primary would have left it: not to be kept either) */
+    cacc_t a;
+    memset(&a, 0, sizeof(a));
+    CHECK(D->changes_since(c, &pos, cb_chg, &a, &last, &gap) == 0 && D->end_snapshot(c) == 0);
+    CHECK_MSG(pos.hw == 0 && pos.snap[0] == '\0' && pos.ident[0] == '\0', "changes_since kept a position on the standby (hw %llu, snapshot '%s')",
+              (unsigned long long)pos.hw, pos.snap);
+    db_change_pos_init(&pos, cur);
+    cpg_t cp = {0};
+    CHECK(D->changes_page(c, &pos, 1000, cpg_cb, &cp, &more, &gap) == 0 && !more);
+    CHECK_MSG(pos.hw == 0 && pos.snap[0] == '\0', "changes_page kept a position on the standby (hw %llu, snapshot '%s')", (unsigned long long)pos.hw, pos.snap);
+    cpg_free(&cp);
+    D->close(c);
+    printf("\n%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    const char *sbf = getenv("KARIDNS_TEST_PG_STANDBY");
+    if (sbf && *sbf) return test_standby(sbf);
     snprintf(g_root, sizeof(g_root), "%s", argc > 1 ? argv[1] : "tests/db");
     const char *pg = getenv("KARIDNS_TEST_PG");
     snprintf(g_maint, sizeof(g_maint), "%s", pg && *pg ? pg : "dbname=postgres");
