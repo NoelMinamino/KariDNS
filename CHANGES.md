@@ -367,8 +367,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     most 10 ms apart for 50 ms), and a worker read up to ~1900 replies into its queue before the oldest was 200 ms old: they were answered after
     1 s (flake 128 of run_reply_admission_test.sh: part B failed in 11 of 20 runs on a starved test VM). While no rate is known and replies
     wait, the router is now taken to take 500 a second, so at most 100 replies (200 ms of it) are admitted before the first measurement: 0 of
-    20 failed. Under the same kind of starvation on bare metal the late answers went from ~7100 per run to 0; with only the worker starved
-    and the router idle, fewer queries are answered (5.8 k in time against 15.5 k, which came with 1 k late). No change at normal load.
+    20 failed. The rate is now also measured when the worker runs only in short slots (its CPU starved): a window goes on across a gap
+    while a reply sent before it still waits (the queue never emptied), the busy parts of windows cut short add up to a sample, ending at
+    the router's own time of its last number (the router stores it with the number), and such samples are never below the start rate.
+    On bare metal under starvation: the late answers went from ~7100 per run to 0 with the router and the worker starved (2.8 k in time,
+    against 2.6 k with the start rate alone and 3.5-3.9 k + 7.1 k late before), and with only the worker starved 8.8-9.1 k in time
+    (5.8 k with the start rate alone; 16.1 k before, with 0-1 k late). No change at normal load.
   - **A parked query for a database zone is answered within 800 ms of its park or not at all** (any load phase: answer within 1 s or stay silent).
     `park-timeout` defaults to 800 (was 1500) and a larger value acts as 800 for the query (the database read it asked for may still wait up to
     `park-timeout`, for the client's next try), also for the new wait a query got when the attach of its zone did not
