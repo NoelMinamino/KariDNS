@@ -2453,8 +2453,15 @@ int zi_apply_changes(zi_t *z, const zi_apply_in_t *in, zi_result_t *res) {
         if (text_mode) tl = in->zone_text_len;
         if (!src) {
             ZI_ERR(z, DC_INTERNAL_OOM, shown, "out of memory");
-        } else if (!zrows_load_zone_text(src, tl, NULL, in->zone, &arena, apex, sizeof(apex), &info, err, sizeof(err))) {
-            ZI_ERR(z, DC_DB_APPLY_CHANGES, shown, "%s", err);
+        } else if (!zrows_load_zone_text_max(src, tl, NULL, in->zone, &arena, apex, sizeof(apex), z->o.max_input_records, &info, err, sizeof(err))) {
+            if (info.over_limit)
+                ZI_ERR(z, DC_ZONE_LIMITS, shown, "%s: far more records than --max-records %zu (the WebAdmin's max-input-records); nothing was written", err,
+                       z->o.max_input_records);
+            else ZI_ERR(z, DC_DB_APPLY_CHANGES, shown, "%s", err);
+        } else if (z->o.max_input_records && arena.count > z->o.max_input_records) {
+            have_arena = true;
+            ZI_ERR(z, DC_ZONE_LIMITS, shown, "%s: %zu records, more than --max-records %zu (the WebAdmin's max-input-records); nothing was written", shown,
+                   arena.count, z->o.max_input_records);
         } else {
             have_arena = true;
             res->dry_run = z->o.dry_run;

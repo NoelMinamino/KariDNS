@@ -135,6 +135,11 @@ static void zrows_info_from_ctx(zrows_info_t *info, const parse_context_t *ctx) 
 
 bool zrows_load_zone_text(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                           size_t apex_cap, zrows_info_t *info, char *err, size_t errlen) {
+    return zrows_load_zone_text_max(text, len, path, apex_override, arena, apex_out, apex_cap, 0, info, err, errlen);
+}
+
+bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
+                              size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen) {
     zone_arena_init(arena);
     if (info) memset(info, 0, sizeof(*info));
     const char *shown = path ? path : "standard input";
@@ -176,6 +181,7 @@ bool zrows_load_zone_text(const char *text, size_t len, const char *path, const 
         return false;
     }
     ctx.is_standalone_mode = true;
+    ctx.max_records = max_records;
     ctx.err_out = &perr;
     ctx.visited_paths = visited_paths;
     ctx.visited_devs = visited_devs;
@@ -196,6 +202,8 @@ bool zrows_load_zone_text(const char *text, size_t len, const char *path, const 
     free(root_path);
     if (rc < 0) {
         zrows_parse_error(&perr, arena, shown, info, err, errlen);
+        /* (the two messages of the backstop, a record and a $GENERATE, name the parse limit) */
+        if (info && max_records && perr.error_message && strstr(perr.error_message, "parse limit")) info->over_limit = true;
         zone_arena_destroy(arena);
         return false;
     }

@@ -90,7 +90,8 @@ async function scopeCounts(ctx, spec, diff, records_after) {
   const sfx = new Map();
   for (const g of ctx.auth.grants) {
     if (g.role !== 'subdomain_master' || g.data_schema !== spec.ds.schema || g.zone_name !== spec.zone || g.policy.max_rr === null || sfx.has(g.name_suffix)) continue;
-    sfx.set(g.name_suffix, await ctx.db((tx) => S.countUnder(tx, spec.ds.schema, spec.facts.id, g.name_suffix)));
+    // (a zone that is being created has no records yet: no facts, gemini audit F-70)
+    sfx.set(g.name_suffix, spec.facts ? await ctx.db((tx) => S.countUnder(tx, spec.ds.schema, spec.facts.id, g.name_suffix)) : 0);
   }
   return (g) => {
     if (g.policy.max_rr === null) return null;

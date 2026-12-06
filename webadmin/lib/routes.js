@@ -1,6 +1,7 @@
 // The route table of /api/v1 (planning 4).  Paths are relative to /api/v1.  auth: 'none' needs no credential; the rest needs a session or a token.  preTotp: a
 // session that has not done its TOTP step yet may call it.  sessionOnly: a token may not (it would make tokens that make tokens).  bucket: one more rate limit of
-// app.buckets per principal, after rate-api and rate-write (the reloads: rate-reload).
+// app.buckets per principal, after rate-api and rate-write (the reloads: rate-reload).  idn: the fields that hold names (idn.js); preIdn: the route's coarse
+// authorization, run before the names of the body are converted (gemini audit F-10: the conversion is a tool run, and costs nothing to a principal the route refuses).
 
 import * as auth from './handlers/auth.js';
 import * as oidc from './handlers/oidc.js';
@@ -10,7 +11,11 @@ import * as write from './handlers/write.js';
 import * as versions from './handlers/versions.js';
 import * as templates from './handlers/templates.js';
 import { IMPORT_MS } from './http.js';
+import { dataset, zoneParam, zoneGrants, requireGlobal } from './handlers/common.js';
 import { ZONE_TEXT_LIMIT as ZIP } from './changes.js';           // a zone text travels in a JSON string: 16 MiB, received within 5 minutes (planning 8.2)
+
+// a zone of the path that the principal has no grant on: 404 (as the handler would answer it)
+const zoneScope = (ctx) => { zoneGrants(ctx, dataset(ctx), zoneParam(ctx)); };
 
 export const ROUTES = [
   { method: 'GET', path: '/health', auth: 'none', handler: zones.health },
@@ -51,7 +56,7 @@ export const ROUTES = [
   { method: 'DELETE', path: '/rr-policies/:id', handler: admin.policyDelete },
 
   { method: 'GET', path: '/grants', idn: { query: ['zone'] }, handler: admin.grantsList },
-  { method: 'POST', path: '/grants', idn: { body: ['zone', 'suffix'], warnings: true }, handler: admin.grantCreate },
+  { method: 'POST', path: '/grants', idn: { body: ['zone', 'suffix'], warnings: true }, preIdn: admin.grantCreateAllowed, handler: admin.grantCreate },
   { method: 'DELETE', path: '/grants/:id', handler: admin.grantDelete },
 
   { method: 'GET', path: '/datasets', handler: zones.datasets },
@@ -60,10 +65,10 @@ export const ROUTES = [
   { method: 'GET', path: '/datasets/:ds/zones/:zone/rrsets', idn: { query: ['name', 'from', 'contains'] }, handler: zones.rrsetsList },
   { method: 'GET', path: '/datasets/:ds/zones/:zone/export', handler: zones.zoneExport },
 
-  { method: 'POST', path: '/datasets/:ds/zones', bodyLimit: ZIP, readTimeoutMs: IMPORT_MS, idn: { body: ['name', 'rrsets.*.name'], warnings: true }, handler: write.zoneCreate },
+  { method: 'POST', path: '/datasets/:ds/zones', bodyLimit: ZIP, readTimeoutMs: IMPORT_MS, idn: { body: ['name', 'rrsets.*.name'], warnings: true }, preIdn: requireGlobal, handler: write.zoneCreate },
   { method: 'PATCH', path: '/datasets/:ds/zones/:zone', handler: write.zonePatch },
   { method: 'DELETE', path: '/datasets/:ds/zones/:zone', handler: write.zoneDelete },
-  { method: 'PATCH', path: '/datasets/:ds/zones/:zone/rrsets', idn: { body: ['rrsets.*.name'], warnings: true }, handler: write.rrsetsPatch },
+  { method: 'PATCH', path: '/datasets/:ds/zones/:zone/rrsets', idn: { body: ['rrsets.*.name'], warnings: true }, preIdn: zoneScope, handler: write.rrsetsPatch },
   { method: 'POST', path: '/datasets/:ds/zones/:zone/import', bodyLimit: ZIP, readTimeoutMs: IMPORT_MS, handler: write.importZone },
   { method: 'POST', path: '/datasets/:ds/zones/:zone/reload', bucket: 'reload', handler: write.reloadZone },
   { method: 'POST', path: '/datasets/:ds/reload', bucket: 'reload', handler: write.reloadAll },
@@ -80,9 +85,9 @@ export const ROUTES = [
   { method: 'POST', path: '/datasets/:ds/zones/:zone/apply-template', handler: templates.applyTemplate },
 
   { method: 'GET', path: '/templates', handler: templates.list },
-  { method: 'POST', path: '/templates', idn: { body: ['records.*.owner'], warnings: true }, handler: templates.create },
+  { method: 'POST', path: '/templates', idn: { body: ['records.*.owner'], warnings: true }, preIdn: requireGlobal, handler: templates.create },
   { method: 'GET', path: '/templates/:id', handler: templates.get },
-  { method: 'PATCH', path: '/templates/:id', idn: { body: ['records.*.owner'], warnings: true }, handler: templates.update },
+  { method: 'PATCH', path: '/templates/:id', idn: { body: ['records.*.owner'], warnings: true }, preIdn: requireGlobal, handler: templates.update },
   { method: 'DELETE', path: '/templates/:id', handler: templates.remove },
   { method: 'POST', path: '/templates/:id/validate', handler: templates.validate },
 

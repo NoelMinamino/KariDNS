@@ -59,6 +59,13 @@ const parseRetention = (v) => {
   return n;
 };
 
+// records a zone text or change set of one request may hold (0.7, gemini audit F-09): karidns-zone apply --max-records refuses a larger one before it is parsed
+const parseMaxInputRecords = (v) => {
+  const n = parseInt1(v);
+  if (n < 1 || n > 10000000) throw new Error('expected 1 to 10000000 (records a zone text or a change set of one request may hold)');
+  return n;
+};
+
 const GLOBAL_KEYS = {
   listen: parseListen,
   'tls-cert': parseAbsPath,
@@ -87,6 +94,7 @@ const GLOBAL_KEYS = {
   'rate-reload': parseRateReload,
   'scrypt-ln': parseScryptLn,
   'audit-retention': parseRetention,
+  'max-input-records': parseMaxInputRecords,
   ui: parseBool,
   'ldns-link': parseBool,
   'ldns-resolver': parseEnum('google', 'cloudflare', 'iij', 'alidns'),
@@ -150,6 +158,7 @@ export function defaults() {
     'rate-reload': 6,
     'scrypt-ln': 17,
     'audit-retention': 0,
+    'max-input-records': 20000,
     ui: true,
     'ldns-link': true,
     'ldns-resolver': 'google',
@@ -269,6 +278,31 @@ export function validate(cfg) {
   }
   if (cfg.oidc?.size > 8) problems.push('at most 8 [oidc] sections');
   return problems;
+}
+
+// The settings that are used once, at the start (the database and its files, the tools that were inspected, the pool, the GUI files, the log), and the datasets.
+// SIGHUP keeps them as they are running and names those the file changed (gemini audit F-41): taking a new tool path or database file without the checks of the
+// start (setup.js inspect) would run what nobody checked, and the open database would no longer be the one the settings name.
+export const RESTART_KEYS = ['listen', 'database', 'api-conninfo-file', 'check-conninfo-file', 'sqlite-file', 'auth-file', 'karidns-zone', 'karicheck', 'karictl',
+  'karictl-config', 'workers', 'totp-key-file', 'ui', 'ui-dir', 'log'];
+
+// (running, next) -> { config: next with RESTART_KEYS and the datasets of running, changed: [the keys, and 'datasets', that the file changed] }
+export function keepRestartKeys(running, next) {
+  const settings = { ...next.settings };
+  const changed = [];
+  for (const k of RESTART_KEYS) {
+    if (JSON.stringify(settings[k]) !== JSON.stringify(running.settings[k])) changed.push(k);
+    settings[k] = running.settings[k];
+  }
+  // TLS switched on or off needs a restart too (the server is made with or without it); a new certificate path while it stays on is read (reloadTls)
+  if (Boolean(settings['tls-cert']) !== Boolean(running.settings['tls-cert'])) {
+    changed.push('tls-cert');
+    settings['tls-cert'] = running.settings['tls-cert'];
+    settings['tls-key'] = running.settings['tls-key'];
+  }
+  const sameDatasets = JSON.stringify([...next.datasets]) === JSON.stringify([...running.datasets]);
+  if (!sameDatasets) changed.push('datasets');
+  return { config: { ...next, settings, datasets: running.datasets }, changed };
 }
 
 // the datasets as the API uses them: [{ name, schema, views }]; schema is '' for SQLite3 (the grants' data_schema there)

@@ -60,11 +60,11 @@ test('a change set: the check run, the permission check, the commit run', withTo
   const [check, commit] = t.calls;
   assert.equal(check.file, KZ);
   const file = d.config.settings['sqlite-file'];
-  assert.deepEqual(check.argv, ['apply', '--dry-run', '--json', '--no-config', '--sqlite3', file, '--changes', '-', 'example.test']);
+  assert.deepEqual(check.argv, ['apply', '--dry-run', '--json', '--no-config', '--sqlite3', file, '--max-records', '20000', '--changes', '-', 'example.test']);
   assert.equal(check.input, 'rr www.example.test. 300 A 192.0.2.50\n');
   const cs = r.body.change_set;
   assert.match(cs, /^[0-9a-f-]{36}$/);
-  assert.deepEqual(commit.argv, ['apply', '--json', '--no-config', '--sqlite3', file, '--changes', '-', '--expect-generation', '7', '--readback', 'changed', '--version-kind', 'edit',
+  assert.deepEqual(commit.argv, ['apply', '--json', '--no-config', '--sqlite3', file, '--max-records', '20000', '--changes', '-', '--expect-generation', '7', '--readback', 'changed', '--version-kind', 'edit',
     '--principal', String((await sql(d, "SELECT id FROM auth.principals WHERE name = 'dom'"))[0].id), '--principal-name', 'dom', '--change-set', cs, '--comment', 'move www', 'example.test']);
   assert.equal(commit.input, check.input);
   assert.equal(commit.opts.timeoutMs, 120000);
@@ -499,7 +499,7 @@ test('import: a zone text replaces (or merges) the RRsets of the zone, for the m
   assert.equal(t.calls.length, 2);
   const [check, commit] = t.calls;
   const file = d.config.settings['sqlite-file'];
-  assert.deepEqual(check.argv, ['apply', '--dry-run', '--json', '--no-config', '--sqlite3', file, '--zone-file', '-', '--delete-others', 'example.test']);
+  assert.deepEqual(check.argv, ['apply', '--dry-run', '--json', '--no-config', '--sqlite3', file, '--max-records', '20000', '--zone-file', '-', '--delete-others', 'example.test']);
   assert.equal(check.input, text);
   assert.equal(check.opts.timeoutMs, 300000);
   assert.ok(commit.argv.join(' ').includes('--zone-file - --delete-others --expect-generation 7 --readback changed --version-kind import'));

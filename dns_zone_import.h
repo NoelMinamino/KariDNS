@@ -92,6 +92,8 @@ typedef struct {
     const ecs_tag_def_t *loc_tags;
     int n_loc_tags;
     zone_limits_t limits;               /* max-records, max-records-per-type, max-types-per-name, max-zone-ttl; 0 = no limit */
+    size_t max_input_records;           /* apply --max-records: the records the change file or zone text may hold (0 = no limit); the parser stops at its
+                                         * backstop, the exact count is taken after the records out of the zone are dropped */
     pdns_opts_t reader;                 /* default-ttl, max-zone-records and max-zone-bytes of options { database { } } for the read-back; zero = the loader's defaults */
     bool snapshot;                      /* every write transaction is REPEATABLE READ (PostgreSQL): a row that another session changed after the tool read the zone is a conflict (apply, signer) */
     bool audit_summary;                 /* the audit log (schema version 3): PostgreSQL logs one row per statement and table instead of one per row */

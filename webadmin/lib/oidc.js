@@ -29,9 +29,12 @@ const RETRY_GAP_MS = 10000;              // after a failure the provider is left
 
 const isLoopbackHost = (h) => h === 'localhost' || h === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(h);
 const isIpLiteral = (h) => h.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(h);
+// a name of this machine (RFC 6761 section 6.3: localhost and the names below it are the loopback)
+const isLocalName = (h) => isLoopbackHost(h) || /\.localhost\.?$/i.test(h) || /^localhost\.$/i.test(h);
 
 // An address from the provider's document (or the issuer): absolute, https (http only when the issuer itself is an http address on this machine, as the tests use), no
-// credentials, no fragment, and a name, not an IP address (an https provider cannot send us to a machine of our own network by number).  -> the URL as text.
+// credentials, no fragment, and a name, not an IP address (an https provider cannot send us to a machine of our own network by number), and not a name of this machine
+// unless the issuer is one (gemini audit F-70: an https provider could name https://localhost:<port> of a service here).  -> the URL as text.
 export function checkEndpoint(text, issuer) {
   let u;
   try { u = new URL(text); } catch { throw new OidcError('unavailable', 'an address in the provider document is not a URL'); }
@@ -43,6 +46,7 @@ export function checkEndpoint(text, issuer) {
   }
   if (u.username || u.password || u.hash) throw new OidcError('unavailable', 'an address in the provider document has credentials or a fragment');
   if (!local && isIpLiteral(u.hostname)) throw new OidcError('unavailable', 'an address in the provider document is an IP address');
+  if (!local && isLocalName(u.hostname) && !isLocalName(iss.hostname)) throw new OidcError('unavailable', 'an address in the provider document names this machine (localhost)');
   return u.href;
 }
 
@@ -160,23 +164,24 @@ class Provider {
     if (this.jwks && now - this.jwksTriedAt < JWKS_MIN_GAP_MS) return this.jwks.keys;
     if (!this.jwks && this.jwksError && now - this.jwksTriedAt < RETRY_GAP_MS) throw this.jwksError;
     this.jwksTriedAt = now;
+    // (the fallback to the keys held is part of the promise: every caller that waits for this fetch gets it, not only the first; gemini audit F-70)
     this.jwksPending = (async () => {
-      const meta = await this.meta();
-      const r = await fetchLimited(this.mgr.fetch, meta.jwks_uri, { maxBytes: JWKS_MAX });
-      if (r.status !== 200) throw new OidcError('unavailable', `the key set answered ${r.status}`);
-      const keys = importJwks(json(r, 'the key set'));
-      if (keys.length === 0) throw new OidcError('unavailable', 'the key set has no key this service can use');
-      this.jwks = { keys, at: this.mgr.now() };
-      this.jwksError = null;
-      return keys;
+      try {
+        const meta = await this.meta();
+        const r = await fetchLimited(this.mgr.fetch, meta.jwks_uri, { maxBytes: JWKS_MAX });
+        if (r.status !== 200) throw new OidcError('unavailable', `the key set answered ${r.status}`);
+        const keys = importJwks(json(r, 'the key set'));
+        if (keys.length === 0) throw new OidcError('unavailable', 'the key set has no key this service can use');
+        this.jwks = { keys, at: this.mgr.now() };
+        this.jwksError = null;
+        return keys;
+      } catch (e) {
+        this.jwksError = e;
+        if (this.jwks) return this.jwks.keys;
+        throw e;
+      }
     })().finally(() => { this.jwksPending = null; });
-    try {
-      return await this.jwksPending;
-    } catch (e) {
-      this.jwksError = e;
-      if (this.jwks) return this.jwks.keys;
-      throw e;
-    }
+    return this.jwksPending;
   }
 
   // the address to send the browser to (Core 3.1.2.1)

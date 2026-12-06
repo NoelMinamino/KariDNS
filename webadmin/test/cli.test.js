@@ -12,7 +12,7 @@ import { parseArgs, main, USAGE, VERSION, DEFAULT_CONFIG } from '../lib/cli.js';
 import { openBackend, inspect, createAdmin, rotateTotpKey, rotationPending, syncDir } from '../lib/setup.js';
 import { wrapSecret, unwrapSecret } from '../lib/crypto.js';
 import * as S from '../lib/store.js';
-import { parseConfig, loadConfig, validate } from '../lib/config.js';
+import { parseConfig, loadConfig, validate, keepRestartKeys } from '../lib/config.js';
 import { SqliteBackend } from '../lib/db.js';
 import { runChild } from '../../node/lib/run.js';
 import { sqlite, makeFiles, confText, memLog, deploy, rmDir } from './helpers.js';
@@ -495,6 +495,32 @@ test('the server: a configuration that is wrong at SIGHUP is not taken; PostgreS
   g.proc.emit('SIGTERM');
   await q;
   assert.deepEqual(g.events.filter((e) => e[0] === 'tx' || e[0] === 'sql'), [['tx', true], ['sql', 'SELECT karidns_auth.sweep_expired() AS n']]);
+});
+
+test('the server: SIGHUP keeps what is used once at the start (the tools, the database, workers, the datasets) and names it; the rest changes', async () => {
+  let extra = {};
+  const f = fakes({ loadConfig: () => parseConfig(confText('/var/db/x', extra)) });
+  let app;
+  f.deps.listen = async (a) => { app = a; return { close: (cb) => cb(), closeIdleConnections: () => {} }; };
+  const p = main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps });
+  await sleep(50);
+  const before = { ...app.settings };
+  extra = { 'karidns-zone': '/tmp/another-karidns-zone', 'sqlite-file': '/tmp/another.sqlite3', workers: before.workers + 1, 'rate-api': 77, 'max-input-records': 500,
+    'tls-cert': '/tmp/cert.pem', 'tls-key': '/tmp/key.pem' };
+  f.proc.emit('SIGHUP');
+  for (const k of ['karidns-zone', 'sqlite-file', 'workers', 'tls-cert', 'tls-key']) assert.equal(app.settings[k], before[k], k);
+  assert.equal(app.settings['rate-api'], 77);
+  assert.equal(app.settings['max-input-records'], 500);
+  assert.ok(f.log.lines.includes('warn the configuration changes sqlite-file, karidns-zone, workers, tls-cert: that needs a restart, the running values stay until then'), f.log.lines.join('|'));
+  assert.ok(f.log.lines.includes('info the configuration was read again'));
+  f.proc.emit('SIGTERM');
+  assert.equal(await p, 0);
+  // the datasets (PostgreSQL) are kept as well
+  const pg = (schema) => parseConfig(`database = pg\napi-conninfo-file = /a\ncheck-conninfo-file = /c\n[dataset main]\nschema = ${schema}\n`);
+  const kept = keepRestartKeys(pg('public'), pg('other'));
+  assert.deepEqual(kept.changed, ['datasets']);
+  assert.equal(kept.config.datasets.get('main').schema, 'public');
+  assert.deepEqual(keepRestartKeys(pg('public'), pg('public')).changed, []);
 });
 
 test('the server: audit-retention prunes the audit log in batches at the sweep, and says how many rows went', async () => {

@@ -754,6 +754,17 @@ The kind of the version row (\fBcreate\fR is chosen by \fB\-\-create\fR), the
 version a rollback restores (needed with \fBrollback\fR, an error otherwise),
 and the comment (at most 1024 octets).
 .TP 8
+\fB\-\-max\-records N\fR (apply)
+Bound the input of the run (exit status 1, \fBzone.limits\fR, nothing written):
+a change file of more than N \fBrr\fR lines is refused before it is parsed; a
+zone file is read by the zone parser with N as its \fBmax\-records\fR (it stops
+at N and as many again, at most 64 Ki more, \fB$GENERATE\fR and \fB$INCLUDE\fR
+included), and refused when it has more than N records after the records out of
+the zone are dropped, as the server counts. It bounds the input, not the zone
+(the zone read back keeps the limits of the configuration). The WebAdmin passes
+its \fBmax\-input\-records\fR (0.7): a dry run costs some kilobytes of memory a
+record.
+.TP 8
 \fB\-\-types\-list\fR
 Print the record types a change file may name and exit.
 .TP 8

@@ -179,6 +179,8 @@ static void kz_usage(FILE *fp) {
         "                          the API, after a check run at the same generation)\n"
         "      --version-kind K    edit (default), template, import or rollback: the kind of the version row; --rollback-of N names the version a rollback restores\n"
         "      --comment TEXT      the comment of the version row (at most 1024 octets)\n"
+        "      --max-records N     refuse a change file of more than N rr lines, or a zone file of more than N records (the zone\n"
+        "                          parser stops at N and as many again, at most 64 Ki more): the WebAdmin's bound on one request\n"
         "      --view, --reload, --strict, --verbose, --audit  as for import\n"
         "\n"
         "      --types-list        print the record types a change file may name (one per line, or in the JSON document) and exit\n"
@@ -233,14 +235,14 @@ static int kz_usage_error(bool json, dns_diag_code_t code, const char *fmt, ...)
 typedef struct {
     bool json, verbose, dry_run, strict, reload, all, force, no_config, help, version, signer, create, types_list, delete_others;
     const char *conf, *view, *sqlite, *conninfo, *schema, *mode, *types, *serial, *type, *format, *dir, *audit;
-    const char *changes, *expect, *principal, *pname, *change_set, *readback, *vkind, *comment, *rollback_of, *zone_file;      /* apply */
+    const char *changes, *expect, *principal, *pname, *change_set, *readback, *vkind, *comment, *rollback_of, *zone_file, *max_records;      /* apply */
     int nargs;
     char **args;
     char perr[100];                         /* why the options could not be read */
 } kz_args_t;
 
 enum { KO_NOCONFIG = 256, KO_VIEW, KO_SQLITE, KO_CONNINFO, KO_SCHEMA, KO_ALL, KO_MODE, KO_TYPES, KO_SERIAL, KO_STRICT, KO_RELOAD, KO_TYPE, KO_FORMAT, KO_VERBOSE, KO_DIR,
-       KO_FORCE, KO_AUDIT, KO_SIGNER, KO_CHANGES, KO_CREATE, KO_EXPECT, KO_PRINCIPAL, KO_PNAME, KO_CHANGESET, KO_READBACK, KO_VKIND, KO_COMMENT, KO_ROLLBACKOF, KO_TYPESLIST, KO_ZONEFILE, KO_DELOTHERS };
+       KO_FORCE, KO_AUDIT, KO_SIGNER, KO_CHANGES, KO_CREATE, KO_EXPECT, KO_PRINCIPAL, KO_PNAME, KO_CHANGESET, KO_READBACK, KO_VKIND, KO_COMMENT, KO_ROLLBACKOF, KO_TYPESLIST, KO_ZONEFILE, KO_DELOTHERS, KO_MAXRECORDS };
 
 static const struct option k_long[] = {
     { "config", required_argument, NULL, 'c' }, { "no-config", no_argument, NULL, KO_NOCONFIG }, { "view", required_argument, NULL, KO_VIEW },
@@ -254,7 +256,7 @@ static const struct option k_long[] = {
     { "principal", required_argument, NULL, KO_PRINCIPAL }, { "principal-name", required_argument, NULL, KO_PNAME }, { "change-set", required_argument, NULL, KO_CHANGESET },
     { "readback", required_argument, NULL, KO_READBACK }, { "version-kind", required_argument, NULL, KO_VKIND }, { "comment", required_argument, NULL, KO_COMMENT },
     { "rollback-of", required_argument, NULL, KO_ROLLBACKOF }, { "types-list", no_argument, NULL, KO_TYPESLIST },
-    { "zone-file", required_argument, NULL, KO_ZONEFILE }, { "delete-others", no_argument, NULL, KO_DELOTHERS },
+    { "zone-file", required_argument, NULL, KO_ZONEFILE }, { "delete-others", no_argument, NULL, KO_DELOTHERS }, { "max-records", required_argument, NULL, KO_MAXRECORDS },
     { "help", no_argument, NULL, 'h' }, { "version", no_argument, NULL, 'v' }, { NULL, 0, NULL, 0 }
 };
 
@@ -318,6 +320,7 @@ static int kz_parse(int argc, char **argv, const char **cmd, kz_args_t *a) {
         case KO_TYPESLIST: a->types_list = true; break;
         case KO_ZONEFILE: a->zone_file = optarg; break;
         case KO_DELOTHERS: a->delete_others = true; break;
+        case KO_MAXRECORDS: a->max_records = optarg; break;
         case ':': snprintf(a->perr, sizeof(a->perr), "the option %.60s needs a value", argv[optind - 1]); return 2;
         default: snprintf(a->perr, sizeof(a->perr), "unknown option %.60s", argv[optind - 1]); return 2;
         }
@@ -875,6 +878,19 @@ static void kz_apply_json(const zi_result_t *res, int status, bool dry_run) {
     free(b.p);
 }
 
+/* --max-records (gemini audit F-09): the rr lines of a change file, counted before it is parsed (one operation a line, the first field "rr";
+ * dns_zone_changes.c zc_parse()).  A zone text is bounded by the zone parser itself (zi_opts_t.max_input_records). */
+static size_t kz_change_rr_lines(const char *t, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len;) {
+        while (i < len && (t[i] == ' ' || t[i] == '\t')) i++;
+        if (i + 2 < len && t[i] == 'r' && t[i + 1] == 'r' && (t[i + 2] == ' ' || t[i + 2] == '\t')) n++;
+        const char *eol = memchr(t + i, '\n', len - i);
+        i = eol ? (size_t)(eol - t) + 1 : len;
+    }
+    return n;
+}
+
 static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
     char canon[DNS_NAME_TEXT_SIZE];
     if (!pdns_canonical_zone_name(a->args[0], canon)) {
@@ -904,6 +920,13 @@ static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
             return 1;
         }
     } else {
+        const size_t rr = kz_change_rr_lines(text, len);
+        if (a->max_records && rr > strtoull(a->max_records, NULL, 10)) {
+            dns_diag(DIAG_ERROR, DC_ZONE_LIMITS, shown, 0, "%s: %zu rr lines, more than --max-records %s (the WebAdmin's max-input-records); nothing was written\n", shown,
+                     rr, a->max_records);
+            free(text);
+            return 1;
+        }
         if (!zc_parse(text, len, zone, &ch, err, sizeof(err))) {
             dns_diag(DIAG_ERROR, DC_DB_APPLY_CHANGES, shown, 0, "%s: %s\n", shown, err);
             free(text);
@@ -914,6 +937,7 @@ static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
     }
     zi_opts_t o;
     kz_fill_opts(a, x, &o);
+    if (a->max_records) o.max_input_records = (size_t)strtoull(a->max_records, NULL, 10);
     o.serial = a->serial && kz_ieq(a->serial, "grow") ? ZI_SERIAL_GROW : a->serial && kz_ieq(a->serial, "keep") ? ZI_SERIAL_KEEP : ZI_SERIAL_INCREMENT;
     o.snapshot = true;
     if (a->dry_run || a->verbose) o.report = kz_report;
@@ -1403,7 +1427,7 @@ static int kz_cmd_export(const kz_args_t *a, kz_ctx_t *x) {
 
 /* an option that only apply takes */
 static bool kz_apply_only(const kz_args_t *a) {
-    return a->changes || a->zone_file || a->delete_others || a->create || a->expect || a->principal || a->pname || a->change_set || a->readback || a->vkind || a->comment || a->rollback_of;
+    return a->changes || a->zone_file || a->delete_others || a->create || a->expect || a->principal || a->pname || a->change_set || a->readback || a->vkind || a->comment || a->rollback_of || a->max_records;
 }
 
 static bool kz_all_digits(const char *s, size_t min, size_t max) {
@@ -1450,6 +1474,8 @@ static int kz_check_apply_args(const kz_args_t *a) {
     if ((a->vkind && kz_ieq(a->vkind, "rollback")) != (a->rollback_of != NULL)) return kz_usage_error(j, DC_USAGE_OPTION, "--rollback-of names the version of a rollback, and a rollback needs it");
     if (a->rollback_of && (!kz_all_digits(a->rollback_of, 1, 9) || strtoul(a->rollback_of, NULL, 10) < 1)) return kz_usage_error(j, DC_USAGE_OPTION, "--rollback-of takes a version number");
     if (a->comment && strlen(a->comment) > 1024) return kz_usage_error(j, DC_USAGE_OPTION, "--comment is at most 1024 octets");
+    if (a->max_records && (!kz_all_digits(a->max_records, 1, 10) || strtoull(a->max_records, NULL, 10) < 1))
+        return kz_usage_error(j, DC_USAGE_OPTION, "--max-records takes a number of records, 1 to 10 digits");
     return 0;
 }
 
@@ -1484,7 +1510,7 @@ static int kz_check_args(const kz_args_t *a, bool import) {
     if (a->conf && a->no_config) return kz_usage_error(j, DC_USAGE_OPTION, "-c and --no-config exclude each other");
     if (import) {
         if (a->dir || a->force) return kz_usage_error(j, DC_USAGE_OPTION, "--dir and --force are options of export");
-        if (kz_apply_only(a)) return kz_usage_error(j, DC_USAGE_OPTION, "--changes, --create, --expect-generation, --principal, --principal-name, --change-set, --readback, --version-kind, --comment and --rollback-of are options of apply");
+        if (kz_apply_only(a)) return kz_usage_error(j, DC_USAGE_OPTION, "--changes, --create, --expect-generation, --principal, --principal-name, --change-set, --readback, --version-kind, --comment, --rollback-of and --max-records are options of apply");
         if (a->mode && !kz_ieq(a->mode, "replace") && !kz_ieq(a->mode, "merge")) return kz_usage_error(j, DC_USAGE_OPTION, "--mode must be replace or merge");
         if (a->serial && !kz_ieq(a->serial, "grow") && !kz_ieq(a->serial, "increment") && !kz_ieq(a->serial, "keep"))
             return kz_usage_error(j, DC_USAGE_OPTION, "--serial must be grow, increment or keep");

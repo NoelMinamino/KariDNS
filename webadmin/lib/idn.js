@@ -123,33 +123,61 @@ export async function unicodeNames(ctx, names) {
   return out;
 }
 
-// The fields of a route that hold names (routes.js): { params: [names], query: [names], body: ['name', 'rrsets.*.name', ...] } -> each value that holds
-// non-ASCII code points replaced with its A-labels; ctx.idnWarnings: the warnings of all of them (each once).  The checks of the fields come later, in the handler.
-export async function idnPrepass(ctx, spec) {
-  const slots = [];
-  // (a path or a query is only converted: an ASCII name there is not asked about, so a page of an IDN zone runs no tool)
-  for (const k of spec.params ?? []) if (typeof ctx.params?.[k] === 'string' && NON_ASCII.test(ctx.params[k])) slots.push({ value: ctx.params[k], pointer: undefined, set: (v) => { ctx.params[k] = v; } });
-  for (const k of spec.query ?? []) {
-    const v = ctx.query?.get(k);
-    if (typeof v === 'string' && NON_ASCII.test(v)) slots.push({ value: v, pointer: `?${k}`, set: (x) => { ctx.query.set(k, x); } });
-  }
-  const walk = (obj, parts, at) => {
-    if (obj === null || typeof obj !== 'object') return;
-    const [head, ...rest] = parts;
-    const keys = head === '*' ? (Array.isArray(obj) ? obj.keys() : []) : [head];
-    for (const key of keys) {
-      if (rest.length) walk(obj[key], rest, `${at}/${key}`);
-      else if (typeof obj[key] === 'string') slots.push({ value: obj[key], pointer: `${at}/${key}`, set: (v) => { obj[key] = v; } });
-    }
-  };
-  for (const path of spec.body ?? []) walk(ctx.body, path.split('.'), '');
+// The names one request may give in the fields of its body (gemini audit F-10): the routes take at most 1000 RRsets or template records (changes.js
+// MAX_RRSETS, templates.js MAX_TEMPLATE_RECORDS) and a name or two besides; a body with more is refused here, before the tool runs.
+export const MAX_IDN_SLOTS = 1024;
+
+// slots -> each value that holds non-ASCII code points replaced with its A-labels; its warnings added to `warnings`, each once (`seen`: code NUL label)
+async function convert(ctx, slots, warnings, seen) {
   const map = await asciiNames(ctx, slots.map((s) => s.value), (name) => slots.find((s) => s.value === name)?.pointer);
-  const warnings = [];
   for (const s of slots) {
     const r = map.get(s.value);
     if (!r) continue;
     s.set(r.ascii);
-    for (const w of r.warnings) if (!warnings.some((x) => x.code === w.code && x.label === w.label)) warnings.push(w);
+    for (const w of r.warnings) {
+      const key = `${w.code}\0${w.label}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        warnings.push(w);
+      }
+    }
   }
+}
+
+// The fields of a route that hold names (routes.js): { params: [names], query: [names], body: ['name', 'rrsets.*.name', ...] } -> each value that holds
+// non-ASCII code points replaced with its A-labels; ctx.idnWarnings: the warnings of all of them (each once).  The checks of the fields come later, in the handler.
+// authorize(ctx): the route's coarse authorization (routes.js `preIdn`), run when the path and the query are converted (it may need the zone of the path) and
+// before the names of the body are: a principal the route refuses gets its 403 or 404 without a tool run for its body (gemini audit F-10).
+export async function idnPrepass(ctx, spec, authorize) {
+  const warnings = [];
+  const seen = new Set();
   ctx.idnWarnings = warnings;
+  const head = [];
+  // (a path or a query is only converted: an ASCII name there is not asked about, so a page of an IDN zone runs no tool)
+  for (const k of spec.params ?? []) if (typeof ctx.params?.[k] === 'string' && NON_ASCII.test(ctx.params[k])) head.push({ value: ctx.params[k], pointer: undefined, set: (v) => { ctx.params[k] = v; } });
+  for (const k of spec.query ?? []) {
+    const v = ctx.query?.get(k);
+    if (typeof v === 'string' && NON_ASCII.test(v)) head.push({ value: v, pointer: `?${k}`, set: (x) => { ctx.query.set(k, x); } });
+  }
+  // (without an authorization the path, the query and the body go to the tool in one run)
+  if (authorize) {
+    await convert(ctx, head, warnings, seen);
+    authorize(ctx);
+  }
+  const slots = authorize ? [] : head;
+  let names = 0;
+  const walk = (obj, parts, at) => {
+    if (obj === null || typeof obj !== 'object') return;
+    const [first, ...rest] = parts;
+    const keys = first === '*' ? (Array.isArray(obj) ? obj.keys() : []) : [first];
+    for (const key of keys) {
+      if (rest.length) walk(obj[key], rest, `${at}/${key}`);
+      else if (typeof obj[key] === 'string') {
+        if (++names > MAX_IDN_SLOTS) throw badRequest(`a request gives at most ${MAX_IDN_SLOTS} names`, at || '/');
+        slots.push({ value: obj[key], pointer: `${at}/${key}`, set: (v) => { obj[key] = v; } });
+      }
+    }
+  };
+  for (const path of spec.body ?? []) walk(ctx.body, path.split('.'), '');
+  await convert(ctx, slots, warnings, seen);
 }

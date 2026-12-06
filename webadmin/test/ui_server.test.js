@@ -222,6 +222,16 @@ test('the GUI against the API: forced TOTP enrolment of a global master, the cod
     assert.match(pw2.querySelector('p[role=status]').textContent, /was changed/);
     assert.equal((await d.as(elsewhere)('GET', '/auth/me')).status, 401, 'the other session was ended');
     assert.equal((await p2.app.api.get('/auth/me')).principal.name, 'dom', 'this one goes on');
+    // the cookie becomes another person's (a sign-in in another tab): a write with the stale token is not made as that person, the page shows that person
+    await d.makeUser('eve', 'eve password 12345');
+    const eve = await d.login('eve', 'eve password 12345');
+    bf2.jar.cookie = `karidns_session=${eve.cookie}`;
+    const stale = await p2.app.api.post('/tokens', { name: 'not as eve' }).catch((e) => e);
+    await bf2.idle();
+    assert.equal(stale.code, 'csrf');
+    assert.equal(stale.otherPrincipal, true);
+    assert.equal(p2.app.session.state.me.principal.name, 'eve');
+    assert.equal((await d.as(eve)('GET', '/tokens')).body.tokens.length, 0, 'the write was not made as eve');
   } finally {
     await d.close();
   }

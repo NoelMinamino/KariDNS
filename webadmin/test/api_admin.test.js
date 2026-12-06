@@ -349,7 +349,8 @@ test('grants: no escalation (rule 2); who sees which grants', withCast(async (d,
   assert.equal(ok.body.grant.granted_by, 2);
   is(await dom('POST', '/grants', { body: { principal: svc, role: 'domain_master', zone: 'example.test', policy: web } }), 201);
   // too wide, another zone, a global grant, a role that is not its own to give
-  is(await dom('POST', '/grants', { body: { principal: svc, role: 'subdomain_master', zone: 'example.test', suffix: 'x.example.test', policy: all } }), 403, 'escalation');
+  // (a policy it does not see is "no such policy", as GET /rr-policies/:id says: gemini audit F-38)
+  is(await dom('POST', '/grants', { body: { principal: svc, role: 'subdomain_master', zone: 'example.test', suffix: 'x.example.test', policy: all } }), 404, 'not-found');
   is(await dom('POST', '/grants', { body: { principal: svc, role: 'domain_master', zone: 'other.test', policy: narrowId } }), 403, 'escalation');
   is(await dom('POST', '/grants', { body: { principal: svc, role: 'global_master', policy: narrowId } }), 403, 'escalation');
   // a subdomain master grants nothing
