@@ -31,6 +31,14 @@ fi
 pw groupshow karidns-signer >/dev/null 2>&1 || pw groupadd karidns-signer
 pw usershow karidns-signer >/dev/null 2>&1 || pw useradd karidns-signer -g karidns-signer -h - -d /var/db/karidns-signer -s /usr/sbin/nologin -c "KariDNS signer"
 EOD
+    post-install: <<EOD
+# 0.7: the directories above the work directory must be root's (rc.d/karidns_signer); the rc script of earlier versions made /var/db/karidns-signer the
+# user's.  Only that directory is given back to root (not a link, not the work directory below it), so that the upgraded service starts.
+d="${PKG_ROOTDIR}/var/db/karidns-signer"
+if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -f %Su "$d")" = karidns-signer ]; then
+    chown -h root:wheel "$d" && chmod 0755 "$d" && echo "karidns-signer: $d now belongs to root:wheel, mode 0755 (the work directory below it stays the user's)"
+fi
+EOD
 }
 deps: {
 __DEPS__

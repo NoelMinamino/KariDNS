@@ -7,7 +7,7 @@
 // signer zone that someone else changed is made due after a debounce; our own writes are skipped by their write id).  `workers` zones run at a time.
 
 import { Debounce, OwnWrites, nextDue, plausibleExpire, expireProblem, backoff, busyDelay, CHANGED_RETRIES } from './scheduler.js';
-import { zoneSettings } from './config.js';
+import { zoneSettings, validate } from './config.js';
 
 export const REQUEST_POLL = 5;            // seconds between two looks at the key requests
 export const CATCHUP_EVERY = 3600;        // seconds between two full catch-up scans (a safety net: the change log is the normal way)
@@ -40,6 +40,8 @@ export class Daemon {
     this.requestsDue = false;
     this.requestsFull = false;
     this.lastCatchUp = 0;
+    this.catchUpFails = 0;                 // consecutive failed catch-up scans, and when the next try may run (backoff)
+    this.catchUpRetry = 0;
     this.kick = null;
     this.loops = [];
     this.stats = { signed: 0, failed: 0 };
@@ -55,7 +57,7 @@ export class Daemon {
 
   async start() {
     this.cursor = await this.db.changesStart();
-    await this.catchUp();
+    await this.tryCatchUp();
     this.loops.push(this.mainLoop(), this.changeLoop());
   }
 
@@ -78,6 +80,9 @@ export class Daemon {
         config.settings[k] = old.settings[k];
       }
     }
+    // what is kept must fit the rest: a database kept as sqlite3 needs the new file's karictl-config (it reloads through karictl), and so on
+    const bad = validate(config);
+    if (bad.length) throw new Error(`with the settings that need a restart kept as they are: ${bad.join('; ')}`);
     this.ctx.config = config;
     this.debounce.debounce = config.settings.debounce;
     this.debounce.max = config.settings.debounce * 6;
@@ -95,6 +100,21 @@ export class Daemon {
     this.lastCatchUp = this.clock();
   }
 
+  // the scan, but a failure is not the daemon's end: it is logged and tried again after a backoff (1 minute doubling to 1 hour), while everything else
+  // (the change log, the key requests, the due zones) goes on
+  async tryCatchUp() {
+    try {
+      await this.catchUp();
+      this.catchUpFails = 0;
+      this.catchUpRetry = 0;
+    } catch (e) {
+      this.catchUpFails++;
+      const d = backoff(this.catchUpFails);
+      this.catchUpRetry = this.clock() + d;
+      this.log.error(`the catch-up scan failed (tried again in ${d} s): ${e.message}`);
+    }
+  }
+
   // the change loop and tick() (before it starts runs) both read the change log: one read at a time, each from the position the last one left
   ingest() {
     const p = (this.ingesting ?? Promise.resolve()).then(() => this.ingest1());
@@ -110,16 +130,26 @@ export class Daemon {
     for (const r of rows) this.debounce.add(r.domainId, { seq: r.seq, xid: r.xid }, now);
     if (gap) {
       this.log.warn('the change log was pruned beyond our position: scanning all zones');
-      await this.catchUp();
+      this.lastCatchUp = 0;                  // (a scan that fails here is made by the main loop after the backoff)
+      this.catchUpRetry = 0;
+      await this.tryCatchUp();
     }
     return more === true;
   }
 
   async flushChanges() {
-    const ids = this.debounce.flush(this.clock(), (row) => this.ownWrites.isOwn(row), (id) => this.inflight.has(id));
+    const now = this.clock();
+    const ids = this.debounce.flush(now, (row) => this.ownWrites.isOwn(row), (id) => this.inflight.has(id));
     if (ids.length === 0) return;
-    const zones = await this.db.signerZones(ids);
-    if (zones.length) await this.db.markDue(zones.map((z) => z.id), this.clock());
+    try {
+      const zones = await this.db.signerZones(ids);
+      if (zones.length) await this.db.markDue(zones.map((z) => z.id), now);
+    } catch (e) {
+      // the entries left the debounce: give them back (as changes of somebody else) so that a database error does not lose them until the hourly scan;
+      // they are flushed again after the debounce
+      for (const id of ids) this.debounce.putBack(id, { first: now, last: now, rows: [], overflow: true });
+      throw e;
+    }
   }
 
   // reads the change log whenever the database says something changed (PostgreSQL: NOTIFY; SQLite3: a poll)
@@ -155,8 +185,12 @@ export class Daemon {
   // one pass: flush the change log, look at the key requests, start as many jobs as there are free workers
   async tick() {
     const now = this.clock();
-    if (now - this.lastCatchUp >= CATCHUP_EVERY) await this.catchUp();
-    await this.flushChanges();
+    if (now - this.lastCatchUp >= CATCHUP_EVERY && now >= this.catchUpRetry) await this.tryCatchUp();
+    try {
+      await this.flushChanges();
+    } catch (e) {
+      this.log.error(`the changed zones were not marked due (tried again after the debounce): ${e.message}`);
+    }
     if (this.stopping) return;
     let free = this.workers - this.inflight.size;
     if (free <= 0) return;
@@ -192,7 +226,14 @@ export class Daemon {
     // every request of a full batch is started: the next batch is read at the next pass, not after the poll interval (a bulk of requests would be taken REQUEST_BATCH per REQUEST_POLL)
     if (this.requests.length === 0 && this.requestsFull) this.requestsDue = true;
     if (free <= 0) return;
-    const due = await this.db.dueZones(now, this.workers * 4 + this.inflight.size);
+    // the zones that wait in memory (notBefore: busy, locked, changed, a request just answered) are skipped below, so the list is longer by their number:
+    // otherwise as many waiting zones at the head of the due order as the limit would keep every worker idle until they are ready
+    let waiting = 0;
+    for (const [id, t] of this.notBefore) {
+      if (t > now) waiting++;
+      else if (!this.inflight.has(id)) this.notBefore.delete(id);
+    }
+    const due = await this.db.dueZones(now, this.workers * 4 + this.inflight.size + waiting);
     for (const z of due) {
       if (free <= 0) break;
       if (!ready(z.domainId)) continue;

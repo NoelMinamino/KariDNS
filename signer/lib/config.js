@@ -6,6 +6,7 @@ import { canonicalZone } from '../../node/lib/names.js';
 import { parseBool, parseDuration, parseInt1, parseEnum, parseAbsPath, parseSchema, parseLog, readConfigFile } from '../../node/lib/conf.js';
 
 const DAY = 86400;
+export const MAX_TIMEOUT = 7 * DAY;
 
 // the keys that can also be set per zone
 const ZONE_KEYS = {
@@ -61,7 +62,7 @@ export function defaults() {
 }
 
 function parseValue(table, key, value, where) {
-  const fn = table[key];
+  const fn = Object.hasOwn(table, key) ? table[key] : undefined;        // ('constructor' is no option)
   if (!fn) throw new Error(`${where}: unknown option '${key}'`);
   try {
     return fn(value);
@@ -108,9 +109,14 @@ export function parseConfig(text) {
 }
 
 // The settings of one zone: the global values with the zone's own on top; checked as a whole (a refresh interval must leave the signatures a life).
+// The sections are keyed by the canonical name, and so is the lookup: the database may hold the name in upper case or with a final dot (domains.name).
 export function zoneSettings(cfg, zone) {
   const out = { ...cfg.settings };
-  const own = cfg.zones.get(zone);
+  let key = zone;
+  if (zone !== undefined) {
+    try { key = canonicalZone(zone); } catch { /* not a name a section can have */ }
+  }
+  const own = cfg.zones.get(key);
   if (own) for (const [k, v] of own) out[k] = v;
   if (out.refresh <= 0) throw new Error(`refresh must be more than 0${own ? ` (zone ${zone})` : ''}`);
   if (out.validity < 60) throw new Error(`validity must be at least 60 seconds${own ? ` (zone ${zone})` : ''}`);
@@ -125,7 +131,8 @@ export function validate(cfg) {
   const s = cfg.settings;
   const problems = [];
   if (s.workers < 1 || s.workers > 256) problems.push('workers must be 1 to 256');
-  if (s.timeout < 10) problems.push('timeout must be at least 10 seconds');
+  // (the timeout of a child is a timer: node fires one of more than 2^31-1 ms, 24.8 days, at once)
+  if (s.timeout < 10 || s.timeout > MAX_TIMEOUT) problems.push(`timeout must be 10 seconds to ${MAX_TIMEOUT / DAY} days`);
   if (!s.database) problems.push("'database' is not set (pg or sqlite3)");
   else if (s.database === 'pg') {
     if (!s['conninfo-file']) problems.push("database = pg needs 'conninfo-file'");

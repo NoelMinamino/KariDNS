@@ -379,6 +379,57 @@ test('catch-up: the serial of the SOA is compared with the one the signer wrote 
     assert.deepEqual(await t.db.catchUp(), [a]);
     await t.db.recordFailure(b, { error: 'x', nextDue: () => 5 });  // a state row with no signed_serial (never signed): not compared
     assert.deepEqual(await t.db.catchUp(), [a]);
+    // 0.7 (external audit F-16): a disabled SOA row is not the zone's; a 21-digit word does not stop the scan
+    await t.db.recordSuccess(a, { signedAt: 2000, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1 });
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test 123456789012345678901 7200 3600 1209600 300', 300, 1)`);
+    t.raw.exec('DELETE FROM karidns_changes');                    // (the INSERT is in the change log, after the signing time)
+    assert.deepEqual(await t.db.catchUp(), []);
+  } finally { t.done(); }
+});
+
+test('0.7: a failed request keeps the note of the keys an earlier step stored; an add request is answered with its key (external audit F-17, F-49)', async () => {
+  const t = fresh();
+  try {
+    const a = id(t.raw, 'a.test');
+    t.raw.exec(`INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (${a}, 'enable', 13, 'csk')`);
+    const req = t.raw.prepare('SELECT max(id) AS m FROM karidns_key_requests').get().m;
+    const w = await t.db.insertKeys(a, [{ flags: 257, content: 'KSK' }], req);
+    // the zone kept changing: the daemon fails the request with its own message
+    await t.db.finishRequest(req, 'failed', 'the zone kept changing while it was signed', 3000);
+    const msg = t.raw.prepare('SELECT state, message FROM karidns_key_requests WHERE id = ?').get(req);
+    assert.equal(msg.state, 'failed');
+    assert.equal(msg.message, `the zone is not signed, the new keys are kept (stored keys: cryptokeys ${w.ids[0]}; a new enable request of the zone signs with them): the zone kept changing while it was signed`);
+    assert.equal(await t.db.storedKeysNote(a), msg.message, 'the next enable request finds the keys');
+    // a message that has the note already, a success, and a request without a note are written as they are
+    t.raw.exec(`INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, message) VALUES (${a}, 'enable', 13, 'csk', 'stored keys: cryptokeys 5')`);
+    const r2 = t.raw.prepare('SELECT max(id) AS m FROM karidns_key_requests').get().m;
+    await t.db.finishRequest(r2, 'done', 'signing enabled', 3001);
+    assert.equal(t.raw.prepare('SELECT message FROM karidns_key_requests WHERE id = ?').get(r2).message, 'signing enabled');
+    t.raw.exec(`INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (${a}, 'add', 13, 'zsk')`);
+    const r3 = t.raw.prepare('SELECT max(id) AS m FROM karidns_key_requests').get().m;
+    await t.db.finishRequest(r3, 'failed', 'boom', 3002);
+    assert.equal(t.raw.prepare('SELECT message FROM karidns_key_requests WHERE id = ?').get(r3).message, 'boom');
+    // add: the INSERT answers the request in its transaction
+    t.raw.exec(`INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (${a}, 'add', 13, 'zsk')`);
+    const r4 = t.raw.prepare('SELECT max(id) AS m FROM karidns_key_requests').get().m;
+    await t.db.insertKeys(a, [{ flags: 256, content: 'ZSK' }], r4, 'key 7 (algorithm 13, flags 256) added');
+    const row4 = t.raw.prepare('SELECT state, message, done_at FROM karidns_key_requests WHERE id = ?').get(r4);
+    assert.equal(row4.state, 'done');
+    assert.equal(row4.message, 'key 7 (algorithm 13, flags 256) added');
+    assert.ok(row4.done_at > 0);
+    // a retry after a commit whose reply was lost inserts nothing (review of F-49): the add request is done, the enable request names its keys
+    const n = () => t.raw.prepare('SELECT count(*) AS n FROM cryptokeys').get().n;
+    const k = n();
+    assert.deepEqual(await t.db.insertKeys(a, [{ flags: 256, content: 'ZSK' }], r4, 'again'), { xid: null, seq_first: null, seq_last: null, ids: [], already: true });
+    t.raw.exec(`INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (${a}, 'enable', 13, 'csk')`);
+    const r5 = t.raw.prepare('SELECT max(id) AS m FROM karidns_key_requests').get().m;
+    const w5 = await t.db.insertKeys(a, [{ flags: 257, content: 'K5' }], r5);
+    const again = await t.db.insertKeys(a, [{ flags: 257, content: 'K5' }], r5);
+    assert.deepEqual([again.already, again.ids], [true, w5.ids]);
+    assert.equal(n(), k + 1, 'one key, not two');
+    // a missing message is an empty one, as on PostgreSQL
+    await t.db.finishRequest(r5, 'failed', null, 3003);
+    assert.equal(t.raw.prepare('SELECT message FROM karidns_key_requests WHERE id = ?').get(r5).message, `the zone is not signed, the new keys are kept (stored keys: cryptokeys ${w5.ids[0]}; a new enable request of the zone signs with them): `);
   } finally { t.done(); }
 });
 

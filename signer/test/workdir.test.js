@@ -93,6 +93,12 @@ test('a directory per zone and run: mode 0700, never the same twice, the name is
     if (process.platform !== 'win32') assert.equal(fs.statSync(a).mode & 0o777, 0o700);
     assert.throws(() => makeZoneDir(d, '../etc'), /zone name/);
     assert.throws(() => makeZoneDir(path.join(d, 'nope'), 'example.test'), /ENOENT/);
+    // 0.7 (external audit F-72): the name of a zone of 253 octets is cut, so the directory stays under NAME_MAX (255), and wipeStale still knows it
+    const l63 = 'a'.repeat(63);
+    const long = makeZoneDir(d, `${l63}.${l63}.${l63}.${'b'.repeat(61)}`);
+    assert.ok(path.basename(long).length <= 255);
+    assert.match(path.basename(long), new RegExp(`^${l63}\\..*\\.${process.pid}\\.[0-9]+$`));
+    assert.deepEqual(wipeStale(d, { kill: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } }).sort(), [a, b, long].map((x) => path.basename(x)).sort());
   } finally { rm(d); }
 });
 
