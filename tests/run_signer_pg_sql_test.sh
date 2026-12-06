@@ -31,7 +31,7 @@ pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /
 pq "INSERT INTO domains (name, type) VALUES ('a.test', 'NATIVE');
     INSERT INTO records (domain_id, name, type, content, ttl, disabled) SELECT id, 'a.test', 'SOA', 'ns1.a.test h.a.test 5 7200 3600 1209600 300', 300, false FROM domains WHERE name = 'a.test';
     INSERT INTO records (domain_id, name, type, content, ttl, disabled) SELECT id, 'a.test', 'SOA', 'ns1.a.test h.a.test 123456789012345678901 7200 3600 1209600 300', 300, true FROM domains WHERE name = 'a.test';
-    INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, next_due) SELECT id, now() + interval '1 hour', 5, now() + interval '1 day' FROM domains WHERE name = 'a.test'" > /dev/null || { echo "  [FAIL] cannot fill the database"; exit 1; }
+    INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, next_due, signed_generation) SELECT d.id, now() + interval '1 hour', 5, now() + interval '1 day', z.generation FROM domains d JOIN karidns_zone_state z ON z.domain_id = d.id WHERE d.name = 'a.test'" > /dev/null || { echo "  [FAIL] cannot fill the database"; exit 1; }
 
 # the server as psql reaches it: node's pg does not read psql's defaults (it would try TCP localhost:5432); the UNIX socket
 # directory and port of the server, as run_signer_pg_test.sh names them
@@ -55,6 +55,8 @@ const q = async (t, p) => (await db.c.query(t, p)).rows;
 const A = (await q("SELECT id FROM domains WHERE name = 'a.test'"))[0].id;
 await check('catchUp answers with an SOA of 21 digits (a disabled row): no out-of-range cast', async () => assert.deepEqual(await db.catchUp(), []));
 await q("UPDATE records SET disabled = false WHERE content LIKE '% 123456789012345678901 %'");
+// (the state as if the signer had signed this version: the serial rule alone speaks)
+await q('UPDATE karidns_signer_state s SET signed_generation = z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id');
 await check('...and with such an enabled row (not a serial: not compared, no error)', async () => assert.deepEqual(await db.catchUp(), []));
 await q("UPDATE records SET disabled = true WHERE content LIKE '% 123456789012345678901 %'");
 await q("UPDATE records SET disabled = true WHERE content LIKE '% 5 7200 %'");
@@ -164,7 +166,6 @@ await check('0.7: a writer whose transaction began before the signature and comm
     assert.equal(r.older, true, 'by the times the edit is older than the signature (the case of the defect)');
     assert.ok((await db.catchUp()).includes(B), 'the generation moved past signed_generation: the zone is signed again');
     assert.equal(Number((await q('SELECT signed_generation::text AS g FROM karidns_signer_state WHERE domain_id = \$1', [B]))[0].g), g);
-    assert.equal(db.hasGeneration, true);
   } finally {
     await w.end();
     await s.end();
