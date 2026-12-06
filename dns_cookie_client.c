@@ -257,6 +257,83 @@ int ckc_msg_check(const uint8_t *pkt, size_t len, const uint8_t cc[8], ckc_seen_
     return 0;
 }
 
+/* The name at off in a rewritten message: a compression pointer to an offset at or after old_end (in the message before the OPT RR
+ * changed) moves by delta; one into the old OPT RR [opt_off, old_end) has nothing left to point to (false).  *end = the offset after
+ * the name; false when the name is malformed or ends past lim. */
+static bool shift_name_ptr(uint8_t *p, size_t lim, size_t off, size_t opt_off, size_t old_end, long delta, size_t *end) {
+    for (;;) {
+        if (off >= lim) return false;
+        uint8_t l = p[off];
+        if ((l & 0xC0) == 0xC0) {
+            if (off + 2 > lim) return false;
+            size_t t = ((size_t)(l & 0x3F) << 8) | p[off + 1];
+            if (t >= old_end) {
+                long nt = (long)t + delta;
+                if (nt < 0 || nt > 0x3FFF) return false;
+                t = (size_t)nt;
+            } else if (t >= opt_off) {
+                return false;
+            }
+            p[off] = (uint8_t)(0xC0 | (t >> 8));
+            p[off + 1] = (uint8_t)t;
+            *end = off + 2;
+            return true;
+        }
+        if (l & 0xC0) return false;
+        if (l == 0) {
+            *end = off + 1;
+            return true;
+        }
+        off += 1 + (size_t)l;
+    }
+}
+
+/* F-21: an OPT RR that is not the last RR changed length (or went away), so the RRs after it moved by delta: every compression pointer
+ * that points at or after the old end of the OPT RR is moved with them (RFC 1035 section 4.1.4: a pointer is an offset from the start of
+ * the message).  Names are where RFC 1035 section 3.3 and the types RFC 3597 section 4 lists may carry compressed names (the other
+ * types are sent uncompressed, RFC 3597 section 4): the question, the owners, and the RDATA of those types.  out[0..len) is the
+ * rewritten message.  false = it cannot be relocated (malformed, or a pointer into the old OPT RR). */
+static bool shift_ptrs(uint8_t *out, size_t len, size_t opt_off, size_t old_end, long delta) {
+    if (len < 12) return false;
+    unsigned qd = (unsigned)((out[4] << 8) | out[5]);
+    unsigned total = (unsigned)((out[6] << 8) | out[7]) + (unsigned)((out[8] << 8) | out[9]) + (unsigned)((out[10] << 8) | out[11]);
+    size_t off = 12;
+    for (unsigned i = 0; i < qd; i++) {
+        if (!shift_name_ptr(out, len, off, opt_off, old_end, delta, &off) || off + 4 > len) return false;
+        off += 4;
+    }
+    for (unsigned i = 0; i < total; i++) {
+        if (!shift_name_ptr(out, len, off, opt_off, old_end, delta, &off) || off + 10 > len) return false;
+        uint16_t type = (uint16_t)((out[off] << 8) | out[off + 1]);
+        size_t rd = off + 10, rdlen = (size_t)((out[off + 8] << 8) | out[off + 9]);
+        if (rdlen > len - rd) return false;
+        size_t rend = rd + rdlen, skip = 0;
+        int names = 0;
+        switch (type) {
+        case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12: case 30: names = 1; break;   /* NS MD MF CNAME MB MG MR PTR NXT */
+        case 6: case 14: case 17: names = 2; break;                                                 /* SOA MINFO RP */
+        case 15: case 18: case 21: skip = 2; names = 1; break;                                      /* MX AFSDB RT */
+        case 26: skip = 2; names = 2; break;                                                        /* PX */
+        case 33: skip = 6; names = 1; break;                                                        /* SRV */
+        case 24: skip = 18; names = 1; break;                                                       /* SIG */
+        case 35:                                                                                    /* NAPTR: 3 character-strings first */
+            skip = 4;
+            for (int s = 0; s < 3; s++) {
+                if (skip >= rdlen) return false;
+                skip += 1 + (size_t)out[rd + skip];
+            }
+            names = 1;
+            break;
+        default: break;
+        }
+        size_t p = rd + skip;
+        for (int n = 0; n < names; n++)
+            if (p > rend || !shift_name_ptr(out, rend, p, opt_off, old_end, delta, &p)) return false;
+        off = rend;
+    }
+    return true;
+}
+
 size_t ckc_msg_rewrite(const uint8_t *in, size_t len, uint8_t *out, size_t cap, const uint8_t *opt, size_t optlen, int mode, bool *added) {
     if (added) *added = false;
     ckc_msg_t m;
@@ -296,6 +373,7 @@ size_t ckc_msg_rewrite(const uint8_t *in, size_t len, uint8_t *out, size_t cap, 
         uint16_t ar = (uint16_t)(((in[10] << 8) | in[11]) - 1);   /* the OPT RR is in the additional section: ARCOUNT >= 1 */
         out[10] = (uint8_t)(ar >> 8);
         out[11] = (uint8_t)ar;
+        if (m.opt_end < m.rr_end && !shift_ptrs(out, n, m.opt_off, m.opt_end, -(long)(m.opt_end - m.opt_off))) return 0;
         return n;
     }
     /* the options without COOKIE, then opt (RFC 6891 section 6.1.2: the order of the options does not matter) */
@@ -322,5 +400,7 @@ size_t ckc_msg_rewrite(const uint8_t *in, size_t len, uint8_t *out, size_t cap, 
     out[m.rd_off - 2] = (uint8_t)(rdlen >> 8);
     out[m.rd_off - 1] = (uint8_t)rdlen;
     memcpy(out + o, in + m.opt_end, len - m.opt_end);
+    if (m.opt_end < m.rr_end && o != m.opt_end && !shift_ptrs(out, o + (len - m.opt_end), m.opt_off, m.opt_end, (long)o - (long)m.opt_end))
+        return 0;
     return o + (len - m.opt_end);
 }

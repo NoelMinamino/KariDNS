@@ -127,7 +127,9 @@ enum {
 /* in[0..len) copied to out with its OPT RR changed as mode says; opt[0..optlen) are the options put in place of the COOKIE options
  * (optlen 0: they are only removed).  An added OPT RR advertises 512 octets (RFC 6891 section 6.2.5: what a requestor without EDNS
  * gets anyway), version 0, no flags, and goes after the last RR.  0 when the message cannot be walked, has a TSIG / SIG(0) RR (it signs
- * the message as it is), its option list runs past the RDATA, or the result does not fit in cap.  in and out must not overlap. */
+ * the message as it is), its option list runs past the RDATA, or the result does not fit in cap.  in and out must not overlap.  When the
+ * OPT RR is not the last RR, the compression pointers to the RRs after it are moved with them; 0 when that cannot be done (a pointer
+ * into the OPT RR, a malformed name). */
 size_t ckc_msg_rewrite(const uint8_t *in, size_t len, uint8_t *out, size_t cap, const uint8_t *opt, size_t optlen, int mode, bool *added);
 
 #endif
