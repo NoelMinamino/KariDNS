@@ -543,7 +543,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.caa.tag-syntax` | error | a CAA tag does not match the RFC 8659 syntax |
 | `zone.caa.tag-critical` | error | an unknown CAA tag with the critical flag set |
 | `zone.caa.tag-unknown` | warning | an unrecognized CAA tag |
-| `zone.sshfp.fields` | error | an SSHFP record without three fields |
+| `zone.sshfp.fields` | error | an SSHFP record without its algorithm and fingerprint type |
 | `zone.sshfp.algorithm-range` | error | the algorithm of an SSHFP record is out of range |
 | `zone.sshfp.algorithm-unassigned` | warning | an SSHFP algorithm that is not assigned |
 | `zone.sshfp.fptype-range` | error | the fingerprint type of an SSHFP record is out of range |

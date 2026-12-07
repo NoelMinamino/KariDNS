@@ -127,7 +127,9 @@ zone_case caa_short   1 "CAA record requires 3 fields" 'c CAA 0 issue'
 zone_case caa_flags   1 "CAA flags '300' out of range (0-255)" 'c CAA 300 issue "x"'
 zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 bad-tag! "x"'   # (the tag is a plain token: a quoted one is refused before, as in BIND)
 zone_case caa_crit    1 "unknown tag 'foo' with the critical flag set" 'c CAA 128 foo "x"'
-zone_case sshfp_short 1 "SSHFP record requires 3 fields" 's SSHFP 1 1'
+zone_case sshfp_short 1 "SSHFP fingerprint does not have the size of its type" 's SSHFP 1 1'   # (no fingerprint: BIND takes that only for fp_type 0 and unknown types)
+zone_case sshfp_empty 0 "uses fp_type '0'" 's SSHFP 1 0'
+zone_case sshfp_one   1 "" 's SSHFP 1'
 zone_case sshfp_alg   1 "SSHFP algorithm '300' out of range (0-255)" 's SSHFP 300 1 AABB'
 zone_case sshfp_fp    1 "SSHFP fp_type '300' out of range (0-255)" 's SSHFP 1 300 AABB'
 zone_case sshfp_hex   1 "SSHFP invalid fingerprint hex string 'XYZ'" 's SSHFP 1 1 XYZ'
