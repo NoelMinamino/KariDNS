@@ -1960,7 +1960,7 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   is an error too (a comment is not text).
 - **A quoted string** is a `<character-string>`: where the type takes a name, a number or an address it is a zone file
   error (`x CNAME "a"`, `x MX 10 "a"`, `x A "192.0.2.1"`), as in BIND; before 0.7 the quotes were dropped. TXT and the
-  other string types, HINFO, X25, ISDN, the NAPTR strings, the URI target, the CAA value, the DOA media type and the
+  other string types, HINFO, X25, ISDN, GPOS, the NAPTR strings, the URI target, the CAA value, the DOA media type and the
   SVCB / HTTPS fields take quoted values.
 - **AMTRELAY** of relay type 0 has the relay field `.` (RFC 8777 §4.3.1); **RRSIG** has a Signer's Name with at most as
   many labels as its Labels field (RFC 4035 §5.3.1; BIND refuses more as "out of range").

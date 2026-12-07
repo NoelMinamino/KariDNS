@@ -237,7 +237,7 @@ static const sample_t k_samples[] = {
     { "IPSECKEY", "10 1 2 192.0.2.38 " B64 },
     { "RRSIG", "A 8 3 300 20300101000000 20200101000000 12345 example.test. AwEAAcvPyrbeMXE2CxVF Jhnp JAWoJJJMiqpbRVvIgN0o" },
     { "NSEC", "next A RRSIG NSEC" },
-    { "RRSIG", "A 8 3 300 20300101000000 20200101000000 12345 example.test " B64 },
+    { "RRSIG", "A 8 3 300 20300101000000 20200101000000 12345 @ " B64 },   /* (a relative signer gets the origin) */
     { "DNSKEY", "257 3 8 " B64 },
     { "DHCID", "AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=" },
     { "NSEC3", "1 0 5 AABB 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG" },
@@ -551,7 +551,7 @@ static void test_hostile(void) {
     /* a '\' that is the last byte of the file escapes nothing (RFC 1035 5.1: \X quotes X).  It used to end the field and then escape the '.'
      * the origin was appended with: the nightly fuzz_zone_text input made the name ":\215N\." without its final dot, which the writer gave
      * back as a relative name; under example.test. "a\" became "a\.example.test.", two labels instead of three */
-    static const char *const dangling[] = { "$ORIGIN  . 1\n@ NS :\327N\\", "$ORIGIN example.test.\n@ NS a\\", "$ORIGIN example.test.\na\\",
+    static const char *const dangling[] = { "$ORIGIN  .\n@ NS :\327N\\", "$ORIGIN example.test.\n@ NS a\\", "$ORIGIN example.test.\na\\",
                                             "$ORIGIN example.test.\nt TXT \"x\" y\\" };
     for (size_t i = 0; i < sizeof(dangling) / sizeof(dangling[0]); i++) {
         CHECK_MSG(!parse_bind(dangling[i], &b, err, sizeof(err)), "input %zu was read", i);
@@ -1464,7 +1464,7 @@ static void test_bind_parity(void) {
         zone_arena_destroy(&b);
     }
     snprintf(text, sizeof(text),
-             "%sq1 TXT \"a\" \"b c\"\nq2 CAA 0 issue \"ca.example\"\nq3 NAPTR 1 1 \"s\" \"E2U+sip\" \"\" a\nq4 HTTPS 1 \"a\"\nq5 HINFO \"c\" \"o\"\n"
+             "%sq1 TXT \"a\" \"b c\"\nq2 CAA 0 issue \"ca.example\"\nq3 NAPTR 1 1 \"s\" \"E2U+sip\" \"\" a\nq4 HTTPS 1 \"a\"\nq5 HINFO \"c\" \"o\"\nq6 GPOS \"-32.6\" \"116.8\" \"10.0\"\n"
              "m1 AMTRELAY 10 0 0 .\nm2 AMTRELAY 10 1 3 relay\n"
              "r1 RRSIG A 8 2 300 20300101000000 20200101000000 1 a.b. AAAA\nr2 RRSIG A 8 0 300 20300101000000 20200101000000 1 . AAAA\n"
              "r3 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\.b.c. AAAA\nr4 SIG A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);

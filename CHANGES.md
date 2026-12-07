@@ -417,7 +417,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     origin of `$INCLUDE` (`$TTL 60 x` set the TTL 60); a comment is no text. `$GENERATE` already refused it.
   - A quoted string where the type takes a name, a number or an address (`x CNAME "a"`, `x MX 10 "a"`, `x MX "10" a`, `x A "192.0.2.1"`) lost
     its quotes and was read as the bare token; it is an error now, as in BIND (unexpected token). Quoted values stay where the type has a
-    `<character-string>` (TXT and the like, HINFO, X25, ISDN, the NAPTR strings, the URI target, the CAA value, the DOA media type) and in
+    `<character-string>` (TXT and the like, HINFO, X25, ISDN, GPOS, the NAPTR strings, the URI target, the CAA value, the DOA media type) and in
     SVCB / HTTPS.
   - An AMTRELAY of relay type 0 loaded without its relay field or with a name there (`10 0 0`, `10 0 0 a`); the relay is `.` for type 0
     (RFC 8777 4.3.1), as BIND requires.

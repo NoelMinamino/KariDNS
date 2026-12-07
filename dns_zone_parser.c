@@ -1397,13 +1397,14 @@ static int zone_rdata_fixed_fields(uint16_t type) {
   }
 }
 
-/* May field j of the type be a quoted string?  Only a <character-string> (RFC 1035 5.1, 3.3): TXT and its kin, HINFO, X25, ISDN, the
- * NAPTR flags / services / regexp (RFC 3403), the URI target (RFC 7553), the CAA value (RFC 8659 4.1.1), the DOA media type;
+/* May field j of the type be a quoted string?  Only a <character-string> (RFC 1035 5.1, 3.3): TXT and its kin, HINFO, X25, ISDN, GPOS,
+ * the NAPTR flags / services / regexp (RFC 3403), the URI target (RFC 7553), the CAA value (RFC 8659 4.1.1), the DOA media type;
  * SVCB / HTTPS take quoted values (RFC 9460 2.1; BIND takes a quoted TargetName too).  Elsewhere BIND refuses a quoted token. */
 static bool zone_rdata_quoted_ok(uint16_t type, int j) {
   switch (type) {
     case 16: case 99: case 56: case 258: case 261: case 262:   /* TXT SPF NINFO AVC RESINFO WALLET */
     case 13: case 19: case 20:                                 /* HINFO X25 ISDN */
+    case 27:                                                   /* GPOS: three <character-string>s (RFC 1712 section 3) */
     case 64: case 65:                                          /* SVCB HTTPS */
       return true;
     case 35: return j >= 2 && j <= 4;                          /* NAPTR */
