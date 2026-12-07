@@ -396,6 +396,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   (new counter `store.cold_page.rejoin`), so a query that waits with another never waits for a dead hand-off. A cold hand-off that passes to another query (also one
   still to be made after a full queue) now carries that query's own name: before, it was read from a slot that could hold an older query's name (a store thread
   walked the wrong name and the query waited out park-timeout).
+- **A `\` as the last byte of a zone file is an error; the zone-file writer refuses a name without its final dot** (#428, nightly fuzz_zone_text): the
+  zone-file lexer ended a field at a `\` that escaped nothing (RFC 1035 section 5.1: `\X` quotes the character X), and the '.' appended with the
+  `$ORIGIN` was then escaped by it: `a\` at the end of a file without a final newline read as `a\.example.test.` (two labels instead of three), and
+  under `$ORIGIN .` as the one label `a.` without the final dot, which the exporter wrote back as a relative name, so the file it wrote read as
+  another zone. The line is an error now (`a '\' at the end of the file escapes nothing`), as in BIND. The writer (BIND format and tinydns data
+  file) refuses a name that does not end in an unescaped '.', and a SIG / RRSIG signer, NSEC next name or DSYNC target that ends in an escaped
+  '.' (`a\.`) gets its final dot when written.
 
 - **WebAdmin: what a screen leaves behind when it is left, and smaller defects of the interface** (#423, follow-up audit of 0.7: F-74, F-76 to F-79, F-82 to F-91; the page only, no change of the API):
   - The reload poll of a zone page kept running when the page was left while the reload (or a commit with "update the servers") was still being answered, two authenticated requests every 5 seconds for ever: the tab never reached the idle end of the session. It stops with the page now.

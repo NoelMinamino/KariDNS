@@ -250,11 +250,13 @@ static void put_token(dzt_out_t *o, const char *s) {
     else put_quoted(o, s);
 }
 
-/* is the name in the canonical text form of dns_wire.h (so that it holds no blank, control character or unescaped special)? */
+/* is the name in the canonical text form of dns_wire.h (so that it holds no blank, control character or unescaped special) and absolute (an
+ * unescaped '.' at the end)?  A name of the zone is absolute (the parser appends the $ORIGIN); one without the final dot would be written as a
+ * token that the parser reads as relative, another name ("a\." -> "a\..fuzz.test.", RFC 1035 5.1). */
 static bool name_canonical(const char *name) {
     char norm[DNS_NAME_TEXT_SIZE];
     size_t n = dns_name_normalize(name, norm, sizeof(norm));
-    return n != (size_t)-1 && strcmp(norm, name) == 0;
+    return n != (size_t)-1 && n > 0 && strcmp(norm, name) == 0 && norm[n - 1] == '.' && !dns_char_is_escaped(norm, n - 1);
 }
 
 /* 0: outside the zone, 1: the apex, 2: below it (*relen = the length of the part before the apex).  Only an exact match of the suffix is
@@ -300,7 +302,7 @@ static bool put_name(dzt_t *z, const char *name) {
 static void put_abs_name(dzt_t *z, const char *name) {
     size_t n = strlen(name);
     char tmp[DNS_NAME_TEXT_SIZE + 2];
-    if (n == 0 || name[n - 1] == '.' || n >= DNS_NAME_TEXT_SIZE) {
+    if (n == 0 || (name[n - 1] == '.' && !dns_char_is_escaped(name, n - 1)) || n >= DNS_NAME_TEXT_SIZE) {   /* "a\." ends in a label byte */
         put_token(&z->out, name);
         return;
     }

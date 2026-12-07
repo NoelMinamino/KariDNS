@@ -546,6 +546,21 @@ static void test_hostile(void) {
     }
     free(w);
 
+    /* a '\' that is the last byte of the file escapes nothing (RFC 1035 5.1: \X quotes X).  It used to end the field and then escape the '.'
+     * the origin was appended with: the nightly fuzz_zone_text input made the name ":\215N\." without its final dot, which the writer gave
+     * back as a relative name; under example.test. "a\" became "a\.example.test.", two labels instead of three */
+    static const char *const dangling[] = { "$ORIGIN  . 1\n@ NS :\327N\\", "$ORIGIN example.test.\n@ NS a\\", "$ORIGIN example.test.\na\\",
+                                            "$ORIGIN example.test.\nt TXT \"x\" y\\" };
+    for (size_t i = 0; i < sizeof(dangling) / sizeof(dangling[0]); i++) {
+        CHECK_MSG(!parse_bind(dangling[i], &b, err, sizeof(err)), "input %zu was read", i);
+        CHECK_HAS(err, "escapes nothing");
+        zone_arena_destroy(&b);
+    }
+    /* an escaped '\' at the end of the file is the octet '\' */
+    CHECK_MSG(parse_bind("$ORIGIN example.test.\n@ NS a\\\\", &b, err, sizeof(err)), "%s", err);
+    CHECK(b.count == 1 && strcmp(b.records[0].rdata[0], "a\\\\.example.test.") == 0);
+    zone_arena_destroy(&b);
+
     /* values no parser would make, put in by hand (hostile_base(): 0 SOA, 1 NS, 2 ns1 A, 3 t TXT, 4 c CNAME): a raw newline or a directive
      * in a string is escaped, in a name it is refused */
     hostile_base(&a);
@@ -569,7 +584,23 @@ static void test_hostile(void) {
     a.records[4].rdata[0] = "ns1.example.test."; a.records[4].is_cached = false;
     a.records[2].name = "a b.example.test.";
     expect_fail("owner with a blank", &a, DZT_BIND, "record 3");
+    /* a name without its final dot ("ns1\." is the one label "ns1."): written as it is, the parser reads it as relative and appends the
+     * $ORIGIN, another name (nightly fuzz_zone_text, RFC 1035 5.1).  Refused also when the writer does not verify its text */
+    static const char *const no_dot[] = { "ns1\\.", "ns1", "x\\\\\\." };
+    for (size_t i = 0; i < sizeof(no_dot) / sizeof(no_dot[0]); i++) {
+        a.records[2].name = (char *)no_dot[i];
+        for (int f = 0; f < 2; f++) {
+            char *nw = write_text(&a, "example.test.", f ? DZT_TINYDNS : DZT_BIND, true, err, sizeof(err));
+            CHECK_MSG(nw == NULL && strstr(err, "record 3"), "owner '%s' (%s): %s", no_dot[i], f ? "tinydns" : "BIND", nw ? nw : err);
+            free(nw);
+        }
+    }
     a.records[2].name = "ns1.example.test.";
+    a.records[4].rdata[0] = "ns1\\."; a.records[4].is_cached = false;
+    w = write_text(&a, "example.test.", DZT_BIND, true, err, sizeof(err));
+    CHECK_MSG(w == NULL && strstr(err, "record 5"), "CNAME target without its final dot: %s", w ? w : err);
+    free(w);
+    a.records[4].rdata[0] = "ns1.example.test."; a.records[4].is_cached = false;
     a.records[2].rdata[0] = "192.0.2.1 ; 198.51.100.1"; a.records[2].is_cached = false;
     expect_fail("an address that is not one", &a, DZT_BIND, "record 3");
     a.records[2].rdata[0] = "192.0.2.1"; a.records[2].is_cached = false;
