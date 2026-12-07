@@ -13,7 +13,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
-- **Zone files: a `\` at the end of a line and extra fields are errors** (#PR_NUMBER): outside quotes a `\` before the line break no longer joins the
+- **Zone files: a `\` at the end of a line and extra fields are errors** (#429): outside quotes a `\` before the line break no longer joins the
   next line into the field (it made the line break an octet of a name and lost the next record), and a type with a fixed number of fields (CNAME,
   NS, PTR, DNAME, MX, SRV, NAPTR, SOA, CAA, URI, DSYNC, ...) no longer drops what follows its last field. Both refuse the zone now, as in BIND
   (`a '\' at the end of a line escapes nothing`, `extra input text`). Run `karicheck zone` on your zone files before the upgrade.
@@ -397,7 +397,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   file) refuses a name that does not end in an unescaped '.', and a SIG / RRSIG signer, NSEC next name or DSYNC target that ends in an escaped
   '.' (`a\.`) gets its final dot when written.
 
-- **Zone parser: BIND parity of names and lines** (#PR_NUMBER, found in the review of #428; named-checkzone 9.20 checked on each case):
+- **Zone parser: BIND parity of names and lines** (#429, found in the review of #428; named-checkzone 9.20 checked on each case):
   - Outside quotes a `\` followed by LF or CR escaped the line break: it became an octet of the field and the next line was read into the same
     record, so `x CNAME a\` + `b A 192.0.2.2` loaded the CNAME target `a\010b.example.test.` and lost the A record of `b` (an owner `a\` gave
     `a\010b`, with CR LF `a\013`). The line is an error now (RFC 1035 5.1: an entry continues on the next line only inside `( )`; BIND: unexpected
