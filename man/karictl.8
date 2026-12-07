@@ -1571,32 +1571,35 @@ since the start), and how many took 1 ms or more and 100 ms or more (a
 page-table lock held long under memory pressure; the workers do not wait for it)
 .TP 8
 \fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR
-The names handed to the store threads (one per name and worker; the queries that
-come for the name meanwhile wait with the first); hand-offs dropped because the
-worker's slot was written again before a store thread came (that query has a
-hand-off of its own); the walks the store threads made (the pages come into
-memory on their threads, and the zone found is attached in the same step), and
-those that found a zone; the cold queries dropped at once and not handed off
-because the oldest request of the worker's queue to the store threads was more
-than 300 ms old (a cold flood above what the disk gives: answered now or not at
-all). A worker that would have waited for the disk goes on with the next query;
-the query is answered when the walk is over
+The names handed to the store threads (one per name and worker: the queries that
+come for the name meanwhile wait with the first, without a hand-off of their own
+and without the admission below; a hand-off made again for one of them is
+counted in \fB.rejoin\fR, not here); hand-offs dropped because the query that
+made them had left and its slot of the worker's table of names was written again
+for another query before a store thread came (or was being written at that
+moment): nobody waited for them any more; the walks the store threads made (the
+pages come into memory on their threads, and the zone found is attached in the
+same step), and those that found a zone; the cold queries dropped at once and
+not handed off because the oldest request of the worker's queue to the store
+threads that may still have its query was more than 300 ms old (a cold flood
+above what the disk gives: answered now or not at all). A worker that would have
+waited for the disk goes on with the next query; the query is answered when the
+walk is over
 .TP 8
 \fBstore.cold_page.dead\fR
 0.7: hand-offs a store thread dropped without a walk because the query that made
 them was certainly gone (the request is older than the 800 ms a parked query
-waits at most); they no longer count as a queue that is behind
-(\fB.shed_admit\fR). A query for a name whose hand-off is still queued waits
-with it only if that hand-off cannot become dead before the query's own time is
-up; otherwise it makes a hand-off of its own (counted in \fB.handed_off\fR)
+waits at most); they do not count as a queue that is behind
+(\fB.shed_admit\fR). A query that waits with another one's hand-off never waits
+for a dead one: see \fB.rejoin\fR
 .TP 8
 \fBstore.cold_page.rejoin\fR
-0.7: queries that found another query of their worker waiting for the same name
-(or zone) and asked for themselves instead of waiting with it, because the
-hand-offs of that wait could become dead (\fB.dead\fR) before they were
-answered: a cold query makes its own hand-off (then admitted or refused as any
-first one, \fB.shed_admit\fR), a query of the first start its own lookup, a
-query for a zone its own request for the zone
+0.7: hand-offs made again for a query that still waits: the query that made the
+hand-off left (answered, its time up, its connection closed) while the hand-off
+was still queued, so it was taken back and made again, with the time of now, for
+the query of the same name (of the same worker) that may wait longest. A name
+keeps one hand-off of a worker in the queue; the queries that joined it are not
+left with a hand-off that becomes dead (\fB.dead\fR) before their own time is up
 .TP 8
 \fBstore.lookup.available\fR, \fB.ready\fR
 0.7, the lookups of the first start (a query for a name that no stored zone
