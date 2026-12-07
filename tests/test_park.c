@@ -1541,6 +1541,20 @@ static void test_cold_hand_over(void) {
     CHECK(park_attach_next(&q) && q.cold && q.sview == 5 && cold_ref_idx(&q) == l && strcmp(q.zone, "f4.test.") == 0 && strcmp(q.view, "default") == 0);
     CHECK(!park_attach_next(&q));
     park_release(&t, &t.e[l]);
+    /* ... and not to a waiter that has a request of its own (one request of the name) */
+    const int32_t p2 = park_udp(&t, 7000, 800, "default", "g.test.", 3, &ipc, pay, 40);
+    CHECK(p2 >= 0);
+    t.e[p2].cold = 1;
+    CHECK(park_cold_ask(&t, p2, 5, "default", "g.test.", false) == 1);
+    park_pending_set(&t, &t.e[p2], PARK_PEND_COLD, 0, 0);
+    const int32_t o2 = park_udp(&t, 7100, 800, "default", "g.test.", 3, &ipc, pay, 40);
+    CHECK(o2 >= 0);
+    t.e[o2].cold = 1;
+    CHECK(park_cold_ask(&t, o2, 5, "default", "g.test.", true) == 1 && t.e[o2].cold_req == 1);
+    park_release(&t, &t.e[p2]);
+    CHECK(t.e[o2].pend == PARK_PEND_NONE && t.nunsent == 0);
+    CHECK(park_attach_next(&q) && cold_ref_idx(&q) == o2 && !park_attach_next(&q));
+    park_release(&t, &t.e[o2]);
   }
   CHECK(!park_attach_pending());
   park_free(&t);

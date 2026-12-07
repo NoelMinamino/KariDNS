@@ -511,7 +511,9 @@ static void pend_abandon(park_table_t *t, park_entry_t *e) {
     if (ENT(t, r)->key == e->key && ENT(t, r) != e) other = ENT(t, r);
   if (other) {
     if (other->pend != PARK_PEND_NONE) return;
-    if (e->pend == PARK_PEND_COLD) (void)cold_pass(t, e, other);
+    if (e->pend == PARK_PEND_COLD) {
+      if (!other->cold_req) (void)cold_pass(t, e, other);         /* (one with a request of its own carries the name already) */
+    }
     else park_pending_set(t, other, (park_pend_t)e->pend, e->preq, e->prio);
     return;
   }
