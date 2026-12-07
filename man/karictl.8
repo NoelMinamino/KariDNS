@@ -1587,11 +1587,14 @@ waited for the disk goes on with the next query; the query is answered when the
 walk is over
 .TP 8
 \fBstore.cold_page.dead\fR
-0.7: hand-offs a store thread dropped without a walk because the query that made
-them was certainly gone (the request is older than the 800 ms a parked query
-waits at most); they do not count as a queue that is behind
-(\fB.shed_admit\fR). A query that waits with another one's hand-off never waits
-for a dead one: see \fB.rejoin\fR
+0.7: hand-offs a store thread dropped without a walk because no query can be
+answered in time by them any more: the request is older than 1 s (the 800 ms a
+parked query waits at most and the 200 ms its answer may wait for the router). A
+hand-off older than 800 ms has lost its query already and does not count as a
+queue that is behind (\fB.shed_admit\fR); until it is 1 s old it is still walked
+when a store thread comes to it (the worker may not have ended that query
+yet). A query that waits with another one's hand-off never waits for a dead one:
+see \fB.rejoin\fR
 .TP 8
 \fBstore.cold_page.rejoin\fR
 0.7: hand-offs made again for a query that still waits: the query that made the
