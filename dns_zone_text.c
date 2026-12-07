@@ -298,19 +298,6 @@ static bool put_name(dzt_t *z, const char *name) {
     return true;
 }
 
-/* a name the parser keeps as typed (ZF_ABS): the absolute form, so that another server does not append the $ORIGIN to it */
-static void put_abs_name(dzt_t *z, const char *name) {
-    size_t n = strlen(name);
-    char tmp[DNS_NAME_TEXT_SIZE + 2];
-    if (n == 0 || (name[n - 1] == '.' && !dns_char_is_escaped(name, n - 1)) || n >= DNS_NAME_TEXT_SIZE) {   /* "a\." ends in a label byte */
-        put_token(&z->out, name);
-        return;
-    }
-    memcpy(tmp, name, n);
-    tmp[n] = '.';
-    tmp[n + 1] = '\0';
-    put_token(&z->out, tmp);
-}
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* tags and definitions                                                                                           */
@@ -420,8 +407,6 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
         unsigned ff = zrows_field_flags(r, j);
         if (ff & ZF_NAME) {
             if (!put_name(z, r->rdata[j])) return "a name in the RDATA is not in the canonical text form";
-        } else if (ff & ZF_ABS) {
-            put_abs_name(z, r->rdata[j]);
         } else if (ff & ZF_STRING) {
             put_quoted(o, r->rdata[j]);
         } else {

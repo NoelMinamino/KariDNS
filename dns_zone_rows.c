@@ -171,7 +171,7 @@ bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, co
     char origin0[DNS_NAME_TEXT_SIZE + 2];
     snprintf(origin0, sizeof(origin0), "%s", apex_override && apex_override[0] ? apex_override : ".");
     size_t olen = strlen(origin0);
-    if (olen > 0 && origin0[olen - 1] != '.') origin0[olen++] = '.', origin0[olen] = '\0';
+    if (olen > 0 && dns_name_len_no_root(origin0, olen) == olen && olen + 1 < sizeof(origin0)) origin0[olen++] = '.', origin0[olen] = '\0';   /* ("a\." has no final dot) */
     ctx.default_origin = arena_strdup(arena, origin0);   /* (the arena: a record at "@" keeps a pointer to the origin) */
     if (!ctx.default_origin) {
         free(base_dir);
@@ -322,7 +322,7 @@ bool zrows_load_tinydns_text(const char *text, size_t len, const char *path, tim
         free(names);
     }
     size_t al = strlen(apex);
-    if (al == 0 || apex[al - 1] != '.') {                    /* the data file parser wants the absolute form */
+    if (dns_name_len_no_root(apex, al) == al) {              /* the data file parser wants the absolute form ("a\." has no final dot) */
         if (al + 2 > sizeof(apex)) {
             snprintf(err, errlen, "zone name too long");
             return false;
@@ -384,8 +384,8 @@ bool zrows_load_tinydns_file(const char *path, const char *apex_override, const 
 
 bool zrows_names_equal(const char *a, const char *b) {
     size_t na = strlen(a), nb = strlen(b);
-    if (na > 1 && a[na - 1] == '.') na--;
-    if (nb > 1 && b[nb - 1] == '.') nb--;
+    if (na > 1) na = dns_name_len_no_root(a, na);
+    if (nb > 1) nb = dns_name_len_no_root(b, nb);
     return na == nb && strncasecmp(a, b, na) == 0;
 }
 
@@ -460,13 +460,13 @@ static const zrows_field_t zrows_field_table[] = {
     { 38, 1, 2, ZF_NAME | ZF_EXPAND },                  /* A6: prefix name (only with a prefix length above 0; field 1 for a prefix of 128, else field 2) */
     { 39, 0, 0, ZF_NAME | ZF_EXPAND | ZF_NODOT },       /* DNAME */
     { 45, 3, 3, ZF_NAME | ZF_EXPAND },           /* IPSECKEY: gateway (only of gateway type 3; RFC 4025 section 2.5) */
-    { 24, 7, 7, ZF_ABS },                               /* SIG: signer (the parser expands no name here: a BIND file needs it absolute) */
-    { 46, 7, 7, ZF_NODOT | ZF_ABS },                    /* RRSIG: signer (stored without the dot by AXFR-in, checked on 5.1.4, B5) */
-    { 47, 0, 0, ZF_ABS },                               /* NSEC: next name */
+    { 24, 7, 7, ZF_NAME | ZF_EXPAND },                  /* SIG: signer (RFC 2535 section 7.2) */
+    { 46, 7, 7, ZF_NAME | ZF_EXPAND | ZF_NODOT },       /* RRSIG: signer (RFC 4034 section 3.2; stored without the dot by AXFR-in, checked on 5.1.4, B5) */
+    { 47, 0, 0, ZF_NAME | ZF_EXPAND },                  /* NSEC: next name (RFC 4034 section 4.2) */
     { 58, 0, 1, ZF_NAME | ZF_EXPAND },                  /* TALINK */
     { 64, 1, 1, ZF_NAME | ZF_EXPAND },           /* SVCB: TargetName (RFC 9460 section 2.2; not "." ) */
     { 65, 1, 1, ZF_NAME | ZF_EXPAND },           /* HTTPS: TargetName (not "." ) */
-    { 66, 3, 3, ZF_ABS },                               /* DSYNC: target */
+    { 66, 3, 3, ZF_NAME | ZF_EXPAND },                  /* DSYNC: target (RFC 9859 section 2.2) */
     { 107, 1, 1, ZF_NAME | ZF_EXPAND },                 /* LP */
     { 260, 3, 3, ZF_NAME | ZF_EXPAND },          /* AMTRELAY: relay (only of relay type 3; RFC 8777 section 4.2.3) */
     { 55, 3, ZF_REST, ZF_NAME | ZF_EXPAND },     /* HIP: Rendezvous Servers (RFC 8005 section 5) */

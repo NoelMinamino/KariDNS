@@ -220,7 +220,7 @@ static char *expand_domain_name_raw(char *name, const char *origin,
     if (!origin)
       return name;
     size_t o_len = strlen(origin);
-    if (o_len > 0 && origin[o_len - 1] == '.')
+    if (dns_name_len_no_root(origin, o_len) != o_len)   /* ("a\." ends in a label byte, not in the root: it gets its final dot) */
       return (char *)origin;
     char *fqdn = (char *)arena_alloc(arena, o_len + 2);
     if (!fqdn)
@@ -1340,7 +1340,10 @@ static bool zone_rdata_name_field(uint16_t type, int j) {
   switch (type) {
     case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12: case 23: case 39:   /* NS MD MF CNAME MB MG MR PTR NSAP-PTR DNAME */
     case 30:                                                                              /* NXT (RFC 2535): Next Domain Name */
+    case 47:                                                                              /* NSEC: Next Domain Name (RFC 4034 s4.2) */
       return j == 0;
+    case 24: case 46: return j == 7;                                                      /* SIG, RRSIG: Signer's Name (RFC 2535 s7.2, RFC 4034 s3.2) */
+    case 66: return j == 3;                                                               /* DSYNC: Target (RFC 9859 s2.2) */
     case 15: case 18: case 21: case 36: case 107:                                         /* MX AFSDB RT KX LP */
     case 64: case 65:                                                                     /* SVCB HTTPS: TargetName */
       return j == 1;
@@ -1352,6 +1355,45 @@ static bool zone_rdata_name_field(uint16_t type, int j) {
     case 38: return j == 1 || j == 2;                                                     /* A6 (RFC 2874): prefix name (after the address suffix, which is not there for a prefix of 128; the suffix has no escapes) */
     case 55: return j >= 3;                                                               /* HIP: Rendezvous Servers */
     default: return false;
+  }
+}
+
+/* The number of RDATA fields of a type whose text form has a fixed number of them (each one token), or 0: the encoder reads the fields it
+ * needs and ignored the rest, so "x CNAME a b c" loaded as "x CNAME a" and "x MX 10 a b" as "x MX 10 a"; BIND refuses them ("extra input
+ * text", lib/dns/rdata.c dns_rdata_fromtext()).  Not here: the types whose last field is a list or a value that may be split into tokens
+ * (TXT and the other character-string lists, WKS, APL, LOC, the base64 / hex blobs, the type bit maps, HIP, IPSECKEY, SVCB, ...), and those
+ * the parser checks with a message of their own (A, AAAA, HINFO, X25, ISDN, GPOS, NSAP, A6).  The counts are those of the text forms of the
+ * RFCs (the section of each) and of BIND's fromtext functions, which read exactly that many tokens. */
+static int zone_rdata_fixed_fields(uint16_t type) {
+  switch (type) {
+    case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12:   /* NS MD MF CNAME MB MG MR PTR: one <domain-name> (RFC 1035 3.3) */
+    case 23:                                                            /* NSAP-PTR (RFC 1348): one name */
+    case 39:                                                            /* DNAME (RFC 6672 section 2.5): one name */
+    case 34:                                                            /* ATMA: one address token (BIND atma_34.c) */
+    case 108: case 109:                                                 /* EUI48, EUI64 (RFC 7043): one token */
+      return 1;
+    case 15:                                                            /* MX: preference exchange (RFC 1035 3.3.9) */
+    case 14: case 17:                                                   /* MINFO (RFC 1035 3.3.7), RP (RFC 1183): two names */
+    case 18: case 21: case 36:                                          /* AFSDB, RT (RFC 1183), KX (RFC 2230): preference name */
+    case 107:                                                           /* LP (RFC 6742): preference FQDN */
+    case 58:                                                            /* TALINK: previous and next name */
+    case 104: case 105: case 106:                                       /* NID, L32, L64 (RFC 6742): preference locator */
+      return 2;
+    case 26:                                                            /* PX (RFC 2163): preference MAP822 MAPX400 */
+    case 256:                                                           /* URI (RFC 7553): priority weight target */
+    case 257:                                                           /* CAA (RFC 8659 section 4.1.1): flags tag value */
+      return 3;
+    case 33:                                                            /* SRV (RFC 2782): priority weight port target */
+    case 51:                                                            /* NSEC3PARAM (RFC 5155 section 4.3): algorithm flags iterations salt */
+    case 66:                                                            /* DSYNC (RFC 9859 section 2.2): RRtype scheme port target */
+    case 260:                                                           /* AMTRELAY (RFC 8777): precedence D type relay */
+      return 4;
+    case 35:                                                            /* NAPTR (RFC 3403): order pref flags services regexp replacement */
+      return 6;
+    case 6:                                                             /* SOA (RFC 1035 3.3.13): two names and five numbers */
+      return 7;
+    default:
+      return 0;
   }
 }
 
@@ -1631,6 +1673,18 @@ STATE_FIND_TOKEN:
           ctx->err_out->error_message = "a '\\' at the end of the file escapes nothing (RFC 1035 5.1: \\X quotes the character X)";
           ctx->err_out->error_offset = (size_t)(token_start - buf);
           ctx->err_out->token_length = (size_t)(end - token_start);
+        }
+        return -1;
+      }
+      /* Outside quotes a '\' before the end of the line escapes the line break: the LF (or CR) became an octet of the field and the next
+       * line was joined into it, so "x CNAME a\" + "b A 192.0.2.2" read as the CNAME target "a\010b" and the record of b was lost.  A
+       * line break ends the entry (RFC 1035 5.1: an entry may span lines only inside "( )"); BIND: unexpected end of input.  Inside
+       * quotes "\" + LF stays an octet of the string, as in BIND */
+      if (!in_quotes && IS_NEWLINE(p[1])) {
+        if (ctx && ctx->err_out) {
+          ctx->err_out->error_message = "a '\\' at the end of a line escapes nothing (RFC 1035 5.1: an entry continues on the next line only inside '( )')";
+          ctx->err_out->error_offset = (size_t)(token_start - buf);
+          ctx->err_out->token_length = (size_t)(p + 1 - token_start);
         }
         return -1;
       }
@@ -2476,6 +2530,15 @@ PROCESS_RECORD:
           rec->rdata[1] = expand_domain_name(rec->rdata[1], *origin_io, arena);
         }
       }
+    } else if (rec->type_code == 24 || rec->type_code == 46) { // SIG, RRSIG: Signer's Name
+      if (rec->rdata_count > 7)
+        rec->rdata[7] = expand_domain_name(rec->rdata[7], *origin_io, arena);
+    } else if (rec->type_code == 47) { // NSEC: Next Domain Name
+      if (rec->rdata_count > 0)
+        rec->rdata[0] = expand_domain_name(rec->rdata[0], *origin_io, arena);
+    } else if (rec->type_code == 66) { // DSYNC: Target
+      if (rec->rdata_count > 3)
+        rec->rdata[3] = expand_domain_name(rec->rdata[3], *origin_io, arena);
     } else if (rec->type_code == 58) { // TALINK: prev + next
       if (rec->rdata_count > 0)
         rec->rdata[0] = expand_domain_name(rec->rdata[0], *origin_io, arena);
@@ -2504,6 +2567,17 @@ PROCESS_RECORD:
           return -1;
         }
       }
+    }
+    const int fixed_fields = zone_rdata_fixed_fields(rec->type_code);
+    if (fixed_fields > 0 && rec->rdata_count > fixed_fields) {
+      if (ctx && ctx->err_out) {
+        snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "extra input text: the RDATA of %s has %d field%s, this one has %d",
+                 rec->type, fixed_fields, fixed_fields == 1 ? "" : "s", rec->rdata_count);
+        ctx->err_out->error_message = ctx->err_out->detail;
+        ctx->err_out->error_offset = (size_t)(rdata_src[fixed_fields] - buf);
+        ctx->err_out->token_length = strlen(rdata_src[fixed_fields]);
+      }
+      return -1;
     }
 
     if (rec->type_code == 22) { // NSAP
