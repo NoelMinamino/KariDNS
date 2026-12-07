@@ -58,6 +58,9 @@
  * deadline of an entry is park-timeout from its park, held to PARK_ANSWER_BUDGET_MS from it (park_take()); a new deadline (park_retry_key()) is held
  * to that too, and a query parked again keeps its first deadline (park_limit()). */
 #define PARK_ANSWER_BUDGET_MS 800
+/* 0.7 (flake 137): a cold name's request older than this is dropped unwalked by the store threads (dns_park.c att_cold_dead()): the answer budget and the reply admission's 200 ms, the 1 s from
+ * the receipt within which an answer is in time; an older request cannot answer anybody in time */
+#define PARK_COLD_DEAD_MS (PARK_ANSWER_BUDGET_MS + 200)
 #define PARK_DEFAULT_TIMEOUT_MS 800  /* database { park-timeout }: shorter than a resolver's retry; 0.7 (#402): 800 (was 1500), = PARK_ANSWER_BUDGET_MS */
 /* park-timeout as the workers and the ingest thread use it: the configured value (0: the default), at most PARK_ANSWER_BUDGET_MS */
 static inline uint32_t park_timeout_effective(uint32_t cfg_ms) {
@@ -416,15 +419,15 @@ bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
 bool park_cold_push(park_table_t *t, int32_t idx);
 /* 0.7 (flake 137): a query that comes for a name that another query of the worker waits for joins that wait (park_has_wait(); park_cold_ask() with ask false: no request of its own, no admission),
- * whatever the other waits for (a cold walk, a lookup, a zone with the same key).  A store thread drops a cold request older than PARK_ANSWER_BUDGET_MS unwalked (dead), which no query that made
- * it outlives; so when the entry that made the request (cold_req) leaves (answered, its time up, its connection gone) while the request still waits in the ring, park_release() takes the request
+ * whatever the other waits for (a cold walk, a lookup, a zone with the same key).  A store thread drops a cold request older than PARK_COLD_DEAD_MS unwalked (dead), which the queries that joined
+ * may outlive; so when the entry that made the request (cold_req) leaves (answered, its time up, its connection gone) while the request still waits in the ring, park_release() takes the request
  * back and makes it again for a query of the same key that still waits (the one that may wait longest), with that query's own name in its slot and the time of now: a query that joined never waits
  * for a dead request, and a name has at most one request of a worker in the ring.  A request already taken (its walk wakes the name) is left alone, unless it is older than
- * PARK_ANSWER_BUDGET_MS by now (the worker came late: the take may have been the dead drop), when it is made again as well.  Counted in store.cold_page.rejoin (park_cold_rejoin_count()).
+ * PARK_COLD_DEAD_MS by now (the worker came late: the take may have been the dead drop), when it is made again as well.  Counted in store.cold_page.rejoin (park_cold_rejoin_count()).
  * A cold request that was still to be made (pending: a full ring) passes to another waiter the same way (pend_abandon(); its slot is written with its own name too) */
 void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests dropped because the entry's slot was written again for another query before a store thread came (or torn), the cold queries not admitted (park_cold_admit()) */
 uint64_t park_cold_rejoin_count(void);   /* 0.7 (flake 137): the cold requests made again for a query that still waits, when the query whose request it was left while it was still queued (park_release()) */
-uint64_t park_cold_dead_count(void);   /* 0.7 (flake 137): the cold requests a store thread dropped unwalked because their query was certainly gone (older than PARK_ANSWER_BUDGET_MS) */
+uint64_t park_cold_dead_count(void);   /* 0.7 (flake 137): the cold requests a store thread dropped unwalked because no query could be answered in time by their walk any more (older than PARK_COLD_DEAD_MS) */
 /* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most
  * PARK_ATT_BEHIND_MS old (the budget of the newest-first order, read in the same place).  Above that the store threads are behind (a cold flood: the disk is the ceiling), and a new cold query is dropped at once and counted (store.cold_page.shed_admit), not
  * parked to be answered too late: the worker stays free for the queries it can answer (warm zones, names with no zone), and the store threads keep answering what they were given in time.  A query

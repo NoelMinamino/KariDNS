@@ -388,8 +388,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Cold names: the queries after a cold flood are no longer refused at admission** (#427, flake 137 of run_db_cold_page_test.sh: "after the burst" answered 1948 of
   2000). A hand-off of a cold name whose query had already left at park-timeout stayed at the tail of the worker's queue to the store threads (they take the newest
   first while behind), so the queue still looked more than 300 ms behind after the flood and every new cold query was dropped at admission
-  (`store.cold_page.shed_admit`) while the old names were walked for nobody. A hand-off older than 800 ms (the longest a parked query waits) is now known to be
-  dead: it does not make the queue "behind", and a store thread drops it without a walk (new counter `store.cold_page.dead`). The test of "behind" looks past
+  (`store.cold_page.shed_admit`) while the old names were walked for nobody. A hand-off older than 800 ms (the longest a parked query waits) has now lost its query:
+  it does not make the queue "behind"; older than 1 s (no answer can be in time) a store thread drops it without a walk (new counter `store.cold_page.dead`). The test of "behind" looks past
   such hand-offs and past the slots taken out of order, and says "behind" when more than 64 of them come before the head. A query that comes for a name another
   query of the worker waits for still waits with it, without a hand-off of its own and without admission; when the query that made the hand-off leaves (answered,
   its time up, its connection closed) while the hand-off is still queued, the hand-off is taken back and made again for the query of the name that may wait longest

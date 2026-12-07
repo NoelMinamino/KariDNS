@@ -875,16 +875,21 @@ static uint64_t att_age_ms(uint64_t v, int64_t now_ms) { return att_stamp_age_ms
 static bool att_behind(uint64_t v, int64_t now_ms) { return att_age_ms(v, now_ms) > PARK_ATT_BEHIND_MS; }
 /* 0.7 (flake 137): a cold name's request older than PARK_ANSWER_BUDGET_MS has lost the query that made it.  The request is made when or after its query parks (park_cold_ask(), or
  * park_cold_push() later for a full ring), and no parked query waits longer than PARK_ANSWER_BUDGET_MS from its park (park_take(): limit_ms; park-timeout is held to it, park_timeout_effective()),
- * so its asker is gone, whatever park-timeout is configured.  It is dropped unwalked where a store thread meets it at the tail, and it does not make a ring "behind" (att_ring_behind()): after
+ * so its asker is gone, whatever park-timeout is configured (lost).  It does not make a ring "behind" (att_ring_behind()): after
  * a cold flood the store threads took the newest first, the requests of the flood's queries stayed at the tail older than PARK_ATT_BEHIND_MS, and every cold query of the calm load after it was
  * dropped at admission until they were walked one in PARK_ATT_FIFO_EVERY takes (tests/run_db_cold_page_test.sh "after the burst": 250 of 2000 dropped, store.cold_page.shed_admit, while ~650
  * walks of the flood's names ran for nobody).  A query that came for the name later and joined the wait (park_cold_ask() with ask false: no request of its own) is not left with a dead request:
  * when the query that made the request leaves while it is queued, the request is made again for one that still waits (cold_hand_over()).  Not for requests with a claim (att_nobody_waits() knows
  * those exactly), without one (a group's shared claim bit: whether one still waits cannot be told) or for an adopt (no query made it) */
-static bool att_cold_dead(uint64_t v, int64_t now_ms) {
+static bool att_cold_lost(uint64_t v, int64_t now_ms) {
   const uint16_t sv = (uint16_t)(v >> 32);
   return (sv & (PARK_ATT_COLD | PARK_ATT_ADOPT)) == PARK_ATT_COLD && att_age_ms(v, now_ms) > PARK_ANSWER_BUDGET_MS;
 }
+/* ... and it is dropped unwalked (dead) only once it is older than PARK_COLD_DEAD_MS: the 1 s from the receipt within which an answer is still in time (PARK_ANSWER_BUDGET_MS and the reply
+ * admission's REPLY_ADMIT_MS, dns_park.h), counted from the request, which is made at or after the park and so after the receipt: past it no query can be answered in time by its walk.  Between
+ * the two its query may still be parked: the worker passes a deadline at its next round, and it reads the wakes before it expires the entries (park_service()), so a walk taken then may still
+ * answer it (pc101, review of #427: with the drop at PARK_ANSWER_BUDGET_MS one query of 0.9x was lost so, dead 1 and park time-out 1, in 1 of 30 runs on 2 busy CPUs) */
+static bool att_cold_dead(uint64_t v, int64_t now_ms) { return att_cold_lost(v, now_ms) && att_age_ms(v, now_ms) > PARK_COLD_DEAD_MS; }
 /* (PARK_ATT_FIFO_EVERY is not a second threshold but a fairness ratio: while behind, one take in eight is still the oldest request, so that a request whose queries keep waiting (a busy zone's, on
  * the attach path, which has no admission) is never left behind for good; tests/test_park.c test_attach_shed_order() checks it: the oldest comes out once in PARK_ATT_FIFO_EVERY takes) */
 
@@ -1101,12 +1106,12 @@ static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o) {
 }
 
 /* 0.7 (flake 137): entry e, which made the cold request of its name (cold_req), leaves (park_release(): answered, its time up, its connection gone).  The queries that joined its wait have no request
- * of their own (park_has_wait(): they joined without admission), and a store thread drops the request unwalked once it is older than PARK_ANSWER_BUDGET_MS (att_cold_dead()), which e no longer
- * outlives.  So while the request is still queued it is taken back from its slot of the ring (compare-and-swap: a store thread that takes it first wins) and made again, with the time of now, for
+ * of their own (park_has_wait(): they joined without admission), and a store thread drops the request unwalked once it is older than PARK_COLD_DEAD_MS (att_cold_dead()), which the queries
+ * that joined may outlive.  So while the request is still queued it is taken back from its slot of the ring (compare-and-swap: a store thread that takes it first wins) and made again, with the time of now, for
  * the query of the key that may wait longest (cold_pass(): its own name in its slot); the name keeps one request of this worker in the ring.  Nothing is done when no query waits for the key (the
  * request stays: walked, or dropped as dead, as before), when another waiting query has a request of its own or one still to be made, or when every one has another request pending.  A request
  * that is no longer in its slot was taken by a store thread: its walk wakes the name, unless the take was the dead drop, which is possible only when the request is older than
- * PARK_ANSWER_BUDGET_MS by now (the worker released e late): then it is made again as well (at worst a second walk).  Counted: store.cold_page.rejoin.  The worker alone calls it (its table, the
+ * PARK_COLD_DEAD_MS by now (the worker released e late): then it is made again as well (at worst a second walk).  Counted: store.cold_page.rejoin.  The worker alone calls it (its table, the
  * producer side of its ring) */
 static void cold_hand_over(park_table_t *t, park_entry_t *e) {
   park_entry_t *to = NULL;
@@ -1131,7 +1136,7 @@ static void cold_hand_over(park_table_t *t, park_entry_t *e) {
       att_fg_dec();                                                                   /* (C8: a ring request taken, as att_slot_take()) */
       back = true;
     }
-  if (!back && att_stamp_age_ms(e->cold_t, att_now_ms()) <= PARK_ANSWER_BUDGET_MS) return;     /* (taken alive: its walk wakes the name) */
+  if (!back && att_stamp_age_ms(e->cold_t, att_now_ms()) <= PARK_COLD_DEAD_MS) return;     /* (taken alive: its walk wakes the name) */
   if (cold_pass(t, e, to)) atomic_fetch_add_explicit(&g_cold_rejoin, 1, memory_order_relaxed);
 }
 
@@ -1175,7 +1180,7 @@ static bool att_ring_behind(att_ring_t *r, int64_t now_ms, uint32_t *queued) {
   for (uint32_t p = tail, k = 0; p != head && k < ATT_DEAD_SCAN; p++, k++) {
     const uint64_t o = atomic_load_explicit(&r->q[p % PARK_ATTACH_RING], memory_order_acquire);
     if (!(o & ATT_V_LIVE)) continue;                                /* (a slot taken out of order (a newest-first take, a hand-over) or meanwhile: the next one decides) */
-    if (!att_cold_dead(o, now_ms)) return att_behind(o, now_ms);    /* (flake 137: the oldest request that may still have its query decides) */
+    if (!att_cold_lost(o, now_ms)) return att_behind(o, now_ms);    /* (flake 137: the oldest request that may still have its query decides) */
   }
   /* (flake 137 review: the slots looked at were dead or taken; more than ATT_DEAD_SCAN of them before the head: behind (the store threads have not reached them and drop them as they meet them,
    * att_ring_take()); a request behind them that still has its query may be older than PARK_ATT_BEHIND_MS, and an empty ring is not behind) */

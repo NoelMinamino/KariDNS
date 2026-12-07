@@ -1346,7 +1346,7 @@ static void test_cold_handoff(void) {
     CHECK(park_attach_next_at(&q, 50000 + 100) && q.zid == 77 && !q.cold);
     CHECK(!park_attach_next_at(&q, 50000 + 100) && park_cold_admit_at(&t, 50000 + 5000));     /* (taken: the ring keeps no promise any more) */
   }
-  /* flake 137: a cold request older than PARK_ANSWER_BUDGET_MS has lost its query: it does not make the ring behind (the next request decides) and a store thread drops it unwalked,
+  /* flake 137: a cold request older than PARK_ANSWER_BUDGET_MS has lost its query: it does not make the ring behind (the next request decides); older than PARK_COLD_DEAD_MS a store thread drops it unwalked,
    * counted (store.cold_page.dead); younger, it counts as before.  (A cold word made here directly: only its flags and its time matter until it is walked) */
   {
     uint64_t a0, st0, sh0, a1, st1, sh1;
@@ -1355,13 +1355,13 @@ static void test_cold_handoff(void) {
     CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 1, false, 60000));
     CHECK(park_attach_zid_at(13, 6, 78, false, 60000 + 700));
     CHECK(!park_cold_admit_at(&t, 60000 + 400));                                          /* (the cold one, 400 ms: may still have its query) */
-    CHECK(park_cold_admit_at(&t, 60000 + PARK_ANSWER_BUDGET_MS + 100));                    /* (900 ms: dead; the next one is 200 ms old) */
+    CHECK(park_cold_admit_at(&t, 60000 + PARK_ANSWER_BUDGET_MS + 100));                    /* (900 ms: lost; the next one is 200 ms old) */
     CHECK(!park_cold_admit_at(&t, 60000 + 700 + PARK_ATT_BEHIND_MS + 100));                /* (the live one is behind in its turn) */
     park_cold_counts(&a1, &st1, &sh1);
     CHECK(sh1 == sh0 + 2);
-    CHECK(park_attach_next_at(&q, 60000 + PARK_ANSWER_BUDGET_MS + 100) && q.zid == 78 && !q.cold);   /* (the dead one dropped on the way, unread) */
+    CHECK(park_attach_next_at(&q, 60000 + PARK_COLD_DEAD_MS + 100) && q.zid == 78 && !q.cold);   /* (1100 ms: the dead one dropped on the way, unread) */
     CHECK(park_cold_dead_count() == d0 + 1);
-    CHECK(!park_attach_next_at(&q, 60000 + PARK_ANSWER_BUDGET_MS + 100) && !park_attach_pending());
+    CHECK(!park_attach_next_at(&q, 60000 + PARK_COLD_DEAD_MS + 100) && !park_attach_pending());
     /* an adopt is never dead by age (no query made it); it is taken as before */
     CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | PARK_ATT_ADOPT | 5), 9, false, 61000));
     CHECK(park_attach_next_at(&q, 61000 + 5000) && q.adopt && q.zid == 9);
@@ -1392,7 +1392,7 @@ static void test_cold_handoff(void) {
     bool behind = false;
     park_fg_attach_at(&att, &behind, T + 900);
     CHECK(behind);
-    CHECK(park_attach_next_at(&q, T + 900) && q.zid == 3 && !park_attach_next_at(&q, T + 900));
+    CHECK(park_attach_next_at(&q, T + PARK_COLD_DEAD_MS + 100) && q.zid == 3 && !park_attach_next_at(&q, T + PARK_COLD_DEAD_MS + 100));
     CHECK(park_cold_dead_count() == d0 + 1);
     /* more dead ones at the tail than the scan looks at, then a plain request 800 ms old: behind; a few dead ones alone: not behind */
     const int64_t U = 80000;
@@ -1404,14 +1404,14 @@ static void test_cold_handoff(void) {
     behind = false;
     park_fg_attach_at(&att, &behind, U + 900);
     CHECK(behind);
-    CHECK(park_attach_next_at(&q, U + 900) && q.zid == 4 && !q.cold && !park_attach_next_at(&q, U + 900));
+    CHECK(park_attach_next_at(&q, U + PARK_COLD_DEAD_MS + 100) && q.zid == 4 && !q.cold && !park_attach_next_at(&q, U + PARK_COLD_DEAD_MS + 100));
     CHECK(park_cold_dead_count() == d0 + 71 && !park_attach_pending());
   }
   park_free(&t);
 }
 
 /* flake 137 (review of #427): a query for a name another query waits for joins it (park_has_wait(): no request of its own, no admission).  A store thread drops a cold request older than
- * PARK_ANSWER_BUDGET_MS unwalked, which no query that made it outlives, so when the query that made the request leaves while the request is still queued, the request is taken back and made again
+ * PARK_COLD_DEAD_MS unwalked, which the queries that joined may outlive, so when the query that made the request leaves while the request is still queued, the request is taken back and made again
  * for the waiter that may wait longest, with its own name in its slot and the time of now (park_release(): cold_hand_over(), store.cold_page.rejoin).  A cold request still to be made passes with
  * the other's slot written with its own name (pend_abandon(): before, the slot of a lookup's entry could hold an older entry's name, which a store thread walked) */
 static int cold_ref_idx(const park_attach_req_t *q) { return (int)(q->zid & 0xFFFFFu); }   /* (the entry of a cold word: COLD_IDX_BITS) */
@@ -1454,19 +1454,29 @@ static void test_cold_hand_over(void) {
   CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next(&q) && !t.e[k2].cold_req);
   park_release(&t, &t.e[k2]);                                                               /* (no request of its own: nothing) */
   CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_pending());
-  /* the worker comes late: H's request was dropped as dead (older than PARK_ANSWER_BUDGET_MS) before H was released: it is made again for K as well */
+  /* the worker comes late: H's request was dropped as dead (older than PARK_COLD_DEAD_MS) before H was released: it is made again for K as well */
   {
     const int32_t hh = park_udp(&t, 3000, 800, "default", "late.test.", 3, &ipc, pay, 40);
     const int32_t k = park_udp(&t, 3100, 800, "default", "late.test.", 3, &ipc, pay, 40);
     CHECK(hh >= 0 && k >= 0);
     t.e[hh].cold = t.e[k].cold = 1;
     CHECK(park_cold_ask(&t, hh, 5, "default", "late.test.", true) == 1 && park_cold_ask(&t, k, 5, "default", "late.test.", false) == 1);
-    t.e[hh].cold_t = (uint16_t)((t.e[hh].cold_t - (PARK_ANSWER_BUDGET_MS + 100) / 4) & 0x3FFFu);      /* (made 900 ms ago by the worker's clock) */
-    CHECK(!park_attach_next_at(&q, mono_ms() + PARK_ANSWER_BUDGET_MS + 100) && park_cold_dead_count() == d0 + 1);
+    t.e[hh].cold_t = (uint16_t)((t.e[hh].cold_t - (PARK_COLD_DEAD_MS + 100) / 4) & 0x3FFFu);      /* (made 1100 ms ago by the worker's clock) */
+    CHECK(!park_attach_next_at(&q, mono_ms() + PARK_COLD_DEAD_MS + 100) && park_cold_dead_count() == d0 + 1);
     park_release(&t, &t.e[hh]);
     CHECK(park_cold_rejoin_count() == rj0 + 2 && t.e[k].cold_req == 1);
     CHECK(park_attach_next(&q) && q.cold && cold_ref_idx(&q) == k && strcmp(q.zone, "late.test.") == 0 && !park_attach_next(&q));
     park_release(&t, &t.e[k]);
+  }
+  /* a request 900 ms old has lost its query by the limits (no ring is behind for it), but the worker may not have passed that query's deadline yet: it is still walked, not dropped */
+  {
+    const int32_t x = park_udp(&t, 3500, 800, "default", "lost.test.", 3, &ipc, pay, 40);
+    CHECK(x >= 0);
+    CHECK(park_cold_ask(&t, x, 5, "default", "lost.test.", true) == 1);
+    const uint64_t dd = park_cold_dead_count();
+    CHECK(park_cold_admit_at(&t, mono_ms() + PARK_ANSWER_BUDGET_MS + 100));
+    CHECK(park_attach_next_at(&q, mono_ms() + PARK_ANSWER_BUDGET_MS + 100) && q.cold && strcmp(q.zone, "lost.test.") == 0 && park_cold_dead_count() == dd);
+    park_release(&t, &t.e[x]);
   }
   /* nothing passes: no other waiter (the request stays, walked as before); another waiter with a request of its own; a waiter with another request pending */
   {
