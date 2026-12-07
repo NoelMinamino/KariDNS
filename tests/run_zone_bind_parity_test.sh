@@ -75,7 +75,8 @@ bind_name() {
         fail "$1" "karicheck refuses the line" "$out"; return
     fi
     if [ -n "$NCZ" ]; then
-        dump=$("$NCZ" -q -D -o - z.example. "$f" 2>&1)
+        dump=$("$NCZ" -D -o - z.example. "$f" 2>&1)
+        if printf '%s\n' "$dump" | grep -q 'not loaded due to errors'; then fail "$1" "named-checkzone refuses the zone" "$dump"; return; fi
         if ! printf '%s\n' "$dump" | grep -qF -- "$3"; then fail "$1" "BIND's dump lacks $3" "$dump"; return; fi
     fi
     PASS=$((PASS + 1))
@@ -102,7 +103,7 @@ bind_name nsec_relative     'n2 NSEC a A'                            'a.z.exampl
 bind_name nsec_escaped_end  'n3 NSEC a\. A'                          'a\..z.example. A'
 bind_name rrsig_ddd_dot     "s1 RRSIG $S a\\046b. AAAA"              ' a\.b. AAAA'
 bind_name rrsig_escaped_bs  "s2 RRSIG $S a\\\\. AAAA"                ' a\\. AAAA'
-bind_name rrsig_relative    "s3 RRSIG $S sub AAAA"                   ' sub.z.example. AAAA'
+bind_name rrsig_relative    's3 RRSIG A 8 3 300 20300101000000 20200101000000 1 sub AAAA' ' sub.z.example. AAAA'   # (BIND refuses a signer with more labels than the Labels field)
 bind_name dsync_escaped     'd1 DSYNC CDS NOTIFY 5359 a\.b'          '5359 a\.b.z.example.'
 
 # ---- 3. extra fields ------------------------------------------------------------------------------------------

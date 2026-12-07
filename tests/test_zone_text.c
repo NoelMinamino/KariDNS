@@ -1376,7 +1376,7 @@ static void test_bind_parity(void) {
              "n4 NSEC @ A\n"                                                              /* 7 */
              "s1 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\046b. AAAA\n"         /* 8: \046 is '.' inside the label */
              "s2 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\\\. AAAA\n"          /* 9: the label "a\" */
-             "s3 SIG A 8 2 300 20300101000000 20200101000000 1 sub AAAA\n"               /* 10 */
+             "s3 SIG A 8 3 300 20300101000000 20200101000000 1 sub AAAA\n"               /* 10 */
              "d1 DSYNC CDS NOTIFY 5359 a\\.b\n",                                          /* 11 */
              head);
     CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
