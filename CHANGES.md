@@ -419,7 +419,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - A quoted string where the type takes a name, a number or an address (`x CNAME "a"`, `x MX 10 "a"`, `x MX "10" a`, `x A "192.0.2.1"`) lost
     its quotes and was read as the bare token; it is an error now, as in BIND (unexpected token). Quoted values stay where the type has a
     `<character-string>` (TXT and the like, HINFO, X25, ISDN, GPOS, the NAPTR strings, the URI target, the CAA value, the DOA media type) and in
-    SVCB / HTTPS.
+    SVCB / HTTPS. The zone-file writer writes such a field bare with `\` escapes (it quoted one with a blank or a byte above 0x7E).
+  - A SIG whose type covered is not a type (`x SIG BOGUS ...`) was written with type 0; it is an error now, as for RRSIG and in BIND.
   - An AMTRELAY of relay type 0 loaded without its relay field or with a name there (`10 0 0`, `10 0 0 a`); the relay is `.` for type 0
     (RFC 8777 4.3.1), as BIND requires.
   - An RRSIG whose Signer's Name has more labels than its Labels field (`x RRSIG A 8 2 ... sub` under `z.example.`: the signer

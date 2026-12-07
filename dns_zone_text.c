@@ -244,10 +244,30 @@ static void put_quoted(dzt_out_t *o, const char *s) {
     out_addc(o, '"');
 }
 
-/* s as one token: bare when nothing in it needs care, else quoted (the parser unquotes and unescapes it) */
+/* the bytes of s as a bare token: \X for the characters the lexer reads as something else, \DDD for blanks, control characters and bytes
+ * above 0x7E (RFC 1035 section 5.1).  A field that is no <character-string> cannot be quoted: the parser refuses a quoted name, number or
+ * address, as BIND does (unexpected token) */
+static void put_bare_body(dzt_out_t *o, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20 || c >= 0x7F) {
+            out_addf(o, "\\%03u", (unsigned)c);
+        } else if (strchr("\"\\;()$@{}", c)) {
+            out_addc(o, '\\');
+            out_addc(o, (char)c);
+        } else {
+            out_addc(o, (char)c);
+        }
+    }
+}
+
+/* s as one token of a field that is no <character-string>: bare, escaped where it needs care (the parser unescapes it).  Only an empty
+ * value is quoted (no bare token is empty; the parser refuses it in such a field) */
 static void put_token(dzt_out_t *o, const char *s) {
-    if (plain_ok(s, strlen(s))) out_adds(o, s);
-    else put_quoted(o, s);
+    size_t n = strlen(s);
+    if (n == 0) put_quoted(o, s);
+    else if (plain_ok(s, n)) out_add(o, s, n);
+    else put_bare_body(o, s, n);
 }
 
 /* is the name in the canonical text form of dns_wire.h (so that it holds no blank, control character or unescaped special) and absolute (an
@@ -395,10 +415,10 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
                 total += l;
                 if (l && !plain_ok(r->rdata[m], l)) plain = false;
             }
-            if (!plain || total == 0) {
-                out_addc(o, '"');
-                for (int m = j; m < r->rdata_count; m++) put_quoted_body(o, r->rdata[m], strlen(r->rdata[m]));
-                out_addc(o, '"');
+            if (total == 0) {
+                out_adds(o, "\"\"");
+            } else if (!plain) {                                   /* (bare and escaped: a base64 / hex value is no quoted string) */
+                for (int m = j; m < r->rdata_count; m++) put_bare_body(o, r->rdata[m], strlen(r->rdata[m]));
             } else {
                 for (int m = j; m < r->rdata_count; m++) out_adds(o, r->rdata[m]);
             }

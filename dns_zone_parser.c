@@ -1468,9 +1468,10 @@ static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
         return (int)DC_ZONE_GPOS_COORDINATE;
       }
       return 0;
+    case 24:   /* SIG (RFC 2535 section 7.2), as BIND sig_24.c: an unknown type covered was written as type 0 */
     case 46:   /* RRSIG: the type covered is a mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5) */
       if (rec->rdata_count >= 1 && !zone_text_type_names(rec->rdata, 1)) {
-        *why = "RRSIG type covered is not a type mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5)";
+        *why = "RRSIG / SIG type covered is not a type mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5)";
         return (int)DC_ZONE_RDATA_TYPE_NAME;
       }
       return 0;

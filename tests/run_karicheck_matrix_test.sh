@@ -172,7 +172,8 @@ zone_case x25_alpha   1 "X25 needs one address of at least 4 decimal digits" 'a 
 zone_case gpos_text   1 "GPOS needs three decimal numbers" 'a GPOS x y z'
 zone_case gpos_range  0 "0 error(s)" 'a GPOS -32.6882 116.8652 10.0'   # (the example of RFC 1712 has no range to refuse)
 zone_case nsec_type   1 "NSEC type bit map names a type" 'a NSEC next.z.example. A BOGUSTYPE'
-zone_case rrsig_type  1 "RRSIG type covered is not a type mnemonic" 'a RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
+zone_case rrsig_type  1 "RRSIG / SIG type covered is not a type mnemonic" 'a RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
+zone_case sig_type    1 "RRSIG / SIG type covered is not a type mnemonic" 'a SIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
 zone_case a6_noname   1 "A6 needs the prefix length" 'a A6 64 ::1:2:3:4'
 zone_case a6_good     0 "0 error(s)" 'a A6 128 prefix.z.example.'
 
