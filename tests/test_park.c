@@ -1436,22 +1436,23 @@ static void test_cold_hand_over(void) {
   const int32_t k1 = park_udp(&t, 1300, 800, "default", "j.test.", 3, &ipc, pay, 40);
   const int32_t k2 = park_udp(&t, 1500, 800, "default", "j.test.", 3, &ipc, pay, 40);
   CHECK(k1 >= 0 && k2 >= 0);
+  park_limit(&t, k2, 1900);                                                                /* (K2 was read late: its limit 1900 is before K1's 2100) */
   t.e[k1].cold = t.e[k2].cold = 1;
   CHECK(park_cold_ask(&t, k1, 5, "default", "j.test.", false) == 1 && park_cold_ask(&t, k2, 5, "default", "j.test.", false) == 1);
   CHECK(!t.e[k1].cold_req && !t.e[k2].cold_req);
-  /* H leaves (its time is up) while its request is queued: the request is taken back and made for K2 (the latest limit), counted; still one request of the name, one hand-off */
+  /* H leaves (its time is up) while its request is queued: the request is taken back and made for K1 (the latest limit, though K2 came later), counted; still one request of the name, one hand-off */
   CHECK(park_expire(&t, 1800) == 1 && park_next_done(&t) == &t.e[h] && t.e[h].state == PARK_TIMEOUT);
   CHECK(park_cold_rejoin_count() == rj0);                                                   /* (H's request passes when H is released, after its answer or drop) */
   park_release(&t, &t.e[h]);
-  CHECK(park_cold_rejoin_count() == rj0 + 1 && t.e[k2].cold_req == 1 && !t.e[k1].cold_req);
+  CHECK(park_cold_rejoin_count() == rj0 + 1 && t.e[k1].cold_req == 1 && !t.e[k2].cold_req);
   park_cold_counts(&a1, &s1, &sh1);
   CHECK(a1 == a0 + 1 && s1 == s0);
-  CHECK(park_attach_next(&q) && q.cold && q.worker == 11 && q.sview == 5 && cold_ref_idx(&q) == k2 && strcmp(q.view, "default") == 0 && strcmp(q.zone, "j.test.") == 0);
+  CHECK(park_attach_next(&q) && q.cold && q.worker == 11 && q.sview == 5 && cold_ref_idx(&q) == k1 && strcmp(q.view, "default") == 0 && strcmp(q.zone, "j.test.") == 0);
   CHECK(!park_attach_next(&q));                                                             /* (H's word is gone) */
-  /* K2's request was taken (its walk wakes the name): K2 leaves, nothing is made again */
-  park_release(&t, &t.e[k2]);
-  CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next(&q) && !t.e[k1].cold_req);
-  park_release(&t, &t.e[k1]);                                                               /* (no request of its own: nothing) */
+  /* K1's request was taken (its walk wakes the name): K1 leaves, nothing is made again */
+  park_release(&t, &t.e[k1]);
+  CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next(&q) && !t.e[k2].cold_req);
+  park_release(&t, &t.e[k2]);                                                               /* (no request of its own: nothing) */
   CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_pending());
   /* the worker comes late: H's request was dropped as dead (older than PARK_ANSWER_BUDGET_MS) before H was released: it is made again for K as well */
   {
