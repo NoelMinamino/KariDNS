@@ -1430,7 +1430,8 @@ static void test_bind_parity(void) {
                                          "x DNAME a b\n", "x CAA 0 issue \"ca.example\" x\n", "x URI 1 1 \"https://a.example/\" x\n",
                                          "x NAPTR 1 1 \"s\" \"E2U+sip\" \"\" a b\n", "x RP a b c\n", "x AFSDB 1 a b\n",
                                          "x DSYNC CDS NOTIFY 5359 a b\n", "x NSEC3PARAM 1 0 0 - x\n", "x EUI48 00-00-5e-00-53-2a x\n",
-                                         "x 300 IN SOA a b 1 2 3 4 5 6\n" };
+                                         "x 300 IN SOA a b 1 2 3 4 5 6\n", "$TTL 60 x\n", "$TTL 60 60\n",
+                                         "$ORIGIN sub.example.test. x\n", "$LOCATION a b\n" };
     for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
         snprintf(text, sizeof(text), "%s%s", head, extra[i]);
         CHECK_MSG(!parse_bind(text, &b, err, sizeof(err)), "'%s' was read", extra[i]);
@@ -1440,6 +1441,33 @@ static void test_bind_parity(void) {
     /* the types whose last field is a list or a value split into tokens take any number of them */
     snprintf(text, sizeof(text), "%st1 TXT a b c\nm1 MX 10 a\nn1 NSEC a A AAAA TXT\nd1 DS 1 8 2 0123456789abcdef0123456789abcdef "
              "0123456789abcdef0123456789abcdef\nc1 CAA 0 issue \"ca.example\"\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    zone_arena_destroy(&b);
+    snprintf(text, sizeof(text), "%s$TTL 60 ; a comment\n$ORIGIN example.test. ; a comment\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    zone_arena_destroy(&b);
+
+    /* 4. what else BIND refuses: a quoted string where a name, a number or an address is (unexpected token), an AMTRELAY of type 0 without
+     *    the relay "." (RFC 8777 4.3.1), an RRSIG signer with more labels than the Labels field (RFC 4035 5.3.1; BIND: out of range) */
+    static const struct { const char *line, *msg; } refused[] = {
+        { "x CNAME \"a\"\n", "a quoted string" }, { "x MX 10 \"a\"\n", "a quoted string" }, { "x MX \"10\" a\n", "a quoted string" },
+        { "x A \"192.0.2.1\"\n", "a quoted string" }, { "x NSEC \"a\" A\n", "a quoted string" },
+        { "x RRSIG A 8 3 300 20300101000000 20200101000000 1 \"sub\" AAAA\n", "a quoted string" },
+        { "x AMTRELAY 10 0 0\n", "AMTRELAY" }, { "x AMTRELAY 10 0 0 a\n", "AMTRELAY" },
+        { "x RRSIG A 8 2 300 20300101000000 20200101000000 1 sub AAAA\n", "more labels" },
+        { "x RRSIG A 8 0 300 20300101000000 20200101000000 1 a. AAAA\n", "more labels" },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, refused[i].line);
+        CHECK_MSG(!parse_bind(text, &b, err, sizeof(err)), "'%s' was read", refused[i].line);
+        CHECK_HAS(err, refused[i].msg);
+        zone_arena_destroy(&b);
+    }
+    snprintf(text, sizeof(text),
+             "%sq1 TXT \"a\" \"b c\"\nq2 CAA 0 issue \"ca.example\"\nq3 NAPTR 1 1 \"s\" \"E2U+sip\" \"\" a\nq4 HTTPS 1 \"a\"\nq5 HINFO \"c\" \"o\"\n"
+             "m1 AMTRELAY 10 0 0 .\nm2 AMTRELAY 10 1 3 relay\n"
+             "r1 RRSIG A 8 2 300 20300101000000 20200101000000 1 a.b. AAAA\nr2 RRSIG A 8 0 300 20300101000000 20200101000000 1 . AAAA\n"
+             "r3 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\.b.c. AAAA\nr4 SIG A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
     CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
     zone_arena_destroy(&b);
 }

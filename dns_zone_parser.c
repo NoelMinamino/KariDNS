@@ -1397,6 +1397,32 @@ static int zone_rdata_fixed_fields(uint16_t type) {
   }
 }
 
+/* May field j of the type be a quoted string?  Only a <character-string> (RFC 1035 5.1, 3.3): TXT and its kin, HINFO, X25, ISDN, the
+ * NAPTR flags / services / regexp (RFC 3403), the URI target (RFC 7553), the CAA value (RFC 8659 4.1.1), the DOA media type;
+ * SVCB / HTTPS take quoted values (RFC 9460 2.1; BIND takes a quoted TargetName too).  Elsewhere BIND refuses a quoted token. */
+static bool zone_rdata_quoted_ok(uint16_t type, int j) {
+  switch (type) {
+    case 16: case 99: case 56: case 258: case 261: case 262:   /* TXT SPF NINFO AVC RESINFO WALLET */
+    case 13: case 19: case 20:                                 /* HINFO X25 ISDN */
+    case 64: case 65:                                          /* SVCB HTTPS */
+      return true;
+    case 35: return j >= 2 && j <= 4;                          /* NAPTR */
+    case 256: case 257: return j == 2;                         /* URI, CAA */
+    case 259: return j == 3;                                   /* DOA */
+    default: return false;
+  }
+}
+
+/* the labels of a name in the canonical text form, the root not counted ("a.b." 2, "a\.b." 1, "." 0) */
+static int dns_name_label_count(const char *name) {
+  size_t n = dns_name_len_no_root(name, strlen(name));
+  if (n == 0) return 0;
+  int labels = 1;
+  for (size_t i = 0; i < n; i++)
+    if (name[i] == '.' && !dns_char_is_escaped(name, i)) labels++;
+  return labels;
+}
+
 /* finalize: 最上位のファイルの読み込みの最後に、全レコードの前処理キャッシュを作る。
  * $INCLUDE と $GENERATE の行は最上位がまとめて処理するので false で呼ぶ。 */
 /* Text RDATA that encodes to a valid-looking wire form but is not what its type's text form allows: the encoder takes it (a type name it does not know is skipped, a
@@ -1853,6 +1879,23 @@ PROCESS_RECORD:
     goto DONE;
   }
   if (ctx && !ctx->in_generate) ctx->cur_line = rec_line;
+  /* A directive takes a fixed number of fields: "$TTL 60 x", "$ORIGIN a. x", "$INCLUDE f a. x" are refused by BIND ("extra input text",
+   * lib/dns/master.c); the rest was dropped here.  (A comment after them is no field.  $GENERATE: process_generate().)  The KariDNS
+   * directives $LOCATION and $ECS-SUBNET take one tag the same way. */
+  if (fields[0][0] == '$') {
+    int max = strcasecmp(fields[0], "$ORIGIN") == 0 || strcasecmp(fields[0], "$TTL") == 0 || strcasecmp(fields[0], "$LOCATION") == 0 ||
+              strcasecmp(fields[0], "$ECS-SUBNET") == 0 ? 2 : strcasecmp(fields[0], "$INCLUDE") == 0 ? 3 : 0;
+    if (max > 0 && field_idx > max) {
+      if (ctx && ctx->err_out) {
+        snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail), "extra input text: %s takes %d field%s", fields[0], max - 1,
+                 max == 2 ? "" : "s");
+        ctx->err_out->error_message = ctx->err_out->detail;
+        ctx->err_out->error_offset = (size_t)(fields[max] - buf);
+        ctx->err_out->token_length = strlen(fields[max]);
+      }
+      return -1;
+    }
+  }
   if (fields[0][0] == '$' && strcasecmp(fields[0], "$ORIGIN") == 0) {
     if (field_idx < 2) {
       /* review low L4 dns_zone_parser.c [13]: BIND (master.c) refuses "$ORIGIN" without a name */
@@ -2192,6 +2235,7 @@ PROCESS_RECORD:
       }
     }
   }
+  const int rdata_first = i;   /* field_quoted[rdata_first + j]: rdata[j] was a quoted string */
   while (i < field_idx && rec->rdata_count < MAX_RDATA)
     rec->rdata[rec->rdata_count++] = fields[i++];
 
@@ -2578,6 +2622,52 @@ PROCESS_RECORD:
         ctx->err_out->token_length = strlen(rdata_src[fixed_fields]);
       }
       return -1;
+    }
+    /* A quoted string only where the type takes a <character-string> (RFC 1035 5.1: a name, a number or an address is a plain token):
+     * BIND refuses "x CNAME \"a\"", "x MX 10 \"a\"", "x MX \"10\" a", "x A \"192.0.2.1\"" (unexpected token / not a valid number), and
+     * here the quotes were cut off and the field read as if bare.  (SVCB / HTTPS take quoted values, as BIND does.) */
+    for (int j = 0; j < rec->rdata_count && rdata_first + j < field_idx; j++) {
+      if (field_quoted[rdata_first + j] && !zone_rdata_quoted_ok(rec->type_code, j)) {
+        if (ctx && ctx->err_out) {
+          snprintf(ctx->err_out->detail, sizeof(ctx->err_out->detail),
+                   "a quoted string where %s takes a name, a number or another plain token (field %d; BIND: unexpected token)", rec->type, j + 1);
+          ctx->err_out->error_message = ctx->err_out->detail;
+          ctx->err_out->error_offset = (size_t)(rdata_src[j] - buf);
+          ctx->err_out->token_length = strlen(rdata_src[j]);
+        }
+        return -1;
+      }
+    }
+    /* RRSIG: the Signer's Name has at most as many labels as the Labels field counts in the owner (RFC 4035 5.3.1: the signer is the zone
+     * of the RRset and "the number of labels in the RRset owner name MUST be greater than or equal to the value in the RRSIG RR's Labels
+     * field"; RFC 4034 3.1.3).  BIND 9.20 refuses more ("out of range", rrsig_46.c); SIG (RFC 2535) is not held to it, as in BIND */
+    if (rec->type_code == 46 && rec->rdata_count > 7) {
+      uint8_t labels;
+      if (parse_u8(rec->rdata[2], &labels) && dns_name_label_count(rec->rdata[7]) > (int)labels) {
+        if (ctx && ctx->err_out) {
+          ctx->err_out->error_message = "RRSIG signer has more labels than the Labels field (RFC 4035 5.3.1; BIND: out of range)";
+          ctx->err_out->error_offset = (size_t)(rdata_src[7] - buf);
+          ctx->err_out->token_length = strlen(rdata_src[7]);
+        }
+        return -1;
+      }
+    }
+    /* AMTRELAY: the relay field is REQUIRED, and "." for relay type 0 (RFC 8777 4.3.1: "If the relay type field is 0, the relay field MUST
+     * be "."").  "10 0 0" and "10 0 0 a" loaded as a relay of type 0; BIND: unexpected end of input / syntax error */
+    if (rec->type_code == 260) {
+      uint8_t rtype;
+      const char *why = NULL;
+      if (rec->rdata_count < 4) why = "AMTRELAY needs four fields: precedence, D-bit, type and relay (\".\" for type 0; RFC 8777 4.3.1)";
+      else if (parse_u8(rec->rdata[2], &rtype) && rtype == 0 && strcmp(rec->rdata[3], ".") != 0)
+        why = "AMTRELAY of relay type 0 has the relay \".\" (RFC 8777 4.3.1)";
+      if (why) {
+        if (ctx && ctx->err_out) {
+          ctx->err_out->error_message = why;
+          ctx->err_out->error_offset = (size_t)(type_src - buf);
+          ctx->err_out->token_length = strlen(rec->type);
+        }
+        return -1;
+      }
     }
 
     if (rec->type_code == 22) { // NSAP
