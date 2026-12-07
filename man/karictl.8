@@ -1590,6 +1590,14 @@ waits at most); they no longer count as a queue that is behind
 with it only if that hand-off cannot become dead before the query's own time is
 up; otherwise it makes a hand-off of its own (counted in \fB.handed_off\fR)
 .TP 8
+\fBstore.cold_page.rejoin\fR
+0.7: queries that found another query of their worker waiting for the same name
+(or zone) and asked for themselves instead of waiting with it, because the
+hand-offs of that wait could become dead (\fB.dead\fR) before they were
+answered: a cold query makes its own hand-off (then admitted or refused as any
+first one, \fB.shed_admit\fR), a query of the first start its own lookup, a
+query for a zone its own request for the zone
+.TP 8
 \fBstore.lookup.available\fR, \fB.ready\fR
 0.7, the lookups of the first start (a query for a name that no stored zone
 covers while a view's first pass has not listed every zone): 1 when the figures
