@@ -22,6 +22,7 @@
 
 #include "../tools/dag_iter.h"
 #include "../tools/dag_roothints.h"
+#include "../tools/dag_trace_common.h"
 
 static int g_fail = 0;
 

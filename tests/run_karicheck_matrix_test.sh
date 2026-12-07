@@ -125,7 +125,7 @@ zone_case naptr_flags 1 "must contain only [A-Za-z0-9] characters" 'n NAPTR 1 1 
 zone_case naptr_both  1 "sets both a regexp and a non-root replacement" 'n NAPTR 1 1 "u" "E2U+sip" "!^.*$!sip:a@b!" x.z.example.'
 zone_case caa_short   1 "CAA record requires 3 fields" 'c CAA 0 issue'
 zone_case caa_flags   1 "CAA flags '300' out of range (0-255)" 'c CAA 300 issue "x"'
-zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 "bad tag!" "x"'
+zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 bad-tag! "x"'   # (the tag is a plain token: a quoted one is refused before, as in BIND)
 zone_case caa_crit    1 "unknown tag 'foo' with the critical flag set" 'c CAA 128 foo "x"'
 zone_case sshfp_short 1 "SSHFP record requires 3 fields" 's SSHFP 1 1'
 zone_case sshfp_alg   1 "SSHFP algorithm '300' out of range (0-255)" 's SSHFP 300 1 AABB'
