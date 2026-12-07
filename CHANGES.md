@@ -385,7 +385,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A `\` as the last byte of a zone file is an error; the zone-file writer refuses a name without its final dot** (#PR, nightly fuzz_zone_text): the
+- **A `\` as the last byte of a zone file is an error; the zone-file writer refuses a name without its final dot** (#428, nightly fuzz_zone_text): the
   zone-file lexer ended a field at a `\` that escaped nothing (RFC 1035 section 5.1: `\X` quotes the character X), and the '.' appended with the
   `$ORIGIN` was then escaped by it: `a\` at the end of a file without a final newline read as `a\.example.test.` (two labels instead of three), and
   under `$ORIGIN .` as the one label `a.` without the final dot, which the exporter wrote back as a relative name, so the file it wrote read as
