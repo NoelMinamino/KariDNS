@@ -970,7 +970,7 @@ static int pg_list_zones(db_conn_t *c, db_zone_cb cb, void *ud) {
  * stops at the lowest id, an exact spelling wins over another capitalisation of the same name (two such rows are a data error). */
 static int pg_find_zone(db_conn_t *c, const char *name, db_zone_cb cb, void *ud) {
     size_t n = strlen(name);
-    if (n > 1 && name[n - 1] == '.') n--;
+    if (n > 1) n = dns_name_len_no_root(name, n);
     char a[1100], b[1100];        /* the two spellings (PQexecParams takes C strings) */
     if (n > sizeof(a) - 2) return 0;       /* longer than any domain name (255 bytes, escapes included): no zone of that name */
     memcpy(a, name, n);
@@ -1008,7 +1008,7 @@ static char *names_array(db_conn_t *c, const char *what, const char *const *name
     bool first = true;
     for (size_t i = 0; i < n; i++) {
         size_t l = strlen(names[i]);
-        if (l > 1 && names[i][l - 1] == '.') l--;
+        if (l > 1) l = dns_name_len_no_root(names[i], l);
         if (l == 0 || l > 1100 - 2) continue;                  /* longer than any domain name: it matches nothing */
         for (int dot = 0; dot < 2; dot++) {
             if (!first) arr[o++] = ',';

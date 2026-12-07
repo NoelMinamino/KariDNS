@@ -756,7 +756,7 @@ static int sq_list_zones(db_conn_t *c, db_zone_cb cb, void *ud) {
  * zones), while IN is a SEARCH on name_index. */
 static int sq_find_zone(db_conn_t *c, const char *name, db_zone_cb cb, void *ud) {
     size_t n = strlen(name);
-    if (n > 1 && name[n - 1] == '.') n--;
+    if (n > 1) n = dns_name_len_no_root(name, n);
     char a[1100];                 /* the name without the dot, then the dot for the second spelling (SQLite copies the text: SQLITE_TRANSIENT) */
     if (n > sizeof(a) - 2) return 0;       /* longer than any domain name (255 bytes, escapes included): no zone of that name */
     memcpy(a, name, n);
@@ -803,7 +803,7 @@ static int sq_find_zones_in(db_conn_t *c, const char *const *names, size_t n, db
     char a[1100];                  /* the name without the dot, then the dot for the second spelling (SQLite copies the text: SQLITE_TRANSIENT) */
     for (size_t i = 0; i < cap; i++) {
         size_t l = i < n ? strlen(names[i]) : 0;
-        if (l > 1 && names[i][l - 1] == '.') l--;
+        if (l > 1) l = dns_name_len_no_root(names[i], l);
         if (i >= n || l > sizeof(a) - 2) {                  /* an unused slot, or a name longer than any domain name: it matches nothing (NULL is never equal to a name; an empty text would match the root zone) */
             bnull(c, st, (int)(2 * i + 1));
             bnull(c, st, (int)(2 * i + 2));

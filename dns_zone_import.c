@@ -414,7 +414,7 @@ typedef struct { dbrec_t *v; size_t n, cap; bool oom; bool order; } dbrecs_t;
 /* the form of a name the comparisons use: ASCII lower case, one final dot dropped (the root stays "") */
 static char *zi_canon(const char *s, bool upper) {
     size_t n = s ? strlen(s) : 0;
-    if (!upper && n > 0 && s[n - 1] == '.') n--;
+    if (!upper) n = dns_name_len_no_root(s, n);
     char *o = malloc(n + 1);
     if (!o) return NULL;
     for (size_t i = 0; i < n; i++) o[i] = (char)(upper ? toupper((unsigned char)s[i]) : tolower((unsigned char)s[i]));
@@ -1027,8 +1027,8 @@ static bool zi_soa_same_but_serial(const char *a, const char *b) {
         if (i == 2) continue;
         size_t la = na[i], lb = nb[i];
         if (i < 2) {
-            if (la > 1 && fa[i][la - 1] == '.') la--;
-            if (lb > 1 && fb[i][lb - 1] == '.') lb--;
+            if (la > 1) la = dns_name_len_no_root(fa[i], la);
+            if (lb > 1) lb = dns_name_len_no_root(fb[i], lb);
             if (la != lb || strncasecmp(fa[i], fb[i], la) != 0) return false;
         } else if (la != lb || strncmp(fa[i], fb[i], la) != 0) {
             return false;
@@ -1803,8 +1803,8 @@ typedef struct { const char *owner, *type, *content, *ordername; int64_t ttl, pr
 /* names: case does not matter, one final dot does not either (the database side is kept without it) */
 static int zi_name_cmp(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
-    if (la && a[la - 1] == '.' && la > 1) la--;
-    if (lb && b[lb - 1] == '.' && lb > 1) lb--;
+    if (la > 1) la = dns_name_len_no_root(a, la);
+    if (lb > 1) lb = dns_name_len_no_root(b, lb);
     size_t m = la < lb ? la : lb;
     for (size_t i = 0; i < m; i++) {
         int ca = tolower((unsigned char)a[i]), cb = tolower((unsigned char)b[i]);

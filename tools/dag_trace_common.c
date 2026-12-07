@@ -95,7 +95,7 @@ int trace_collect_glue(const uint8_t *pkt, size_t pkt_len, size_t *roff, int arc
 
 void trace_print_received(ssize_t n, const char *addr, int port, const char *name, int ms) {
     size_t len = strlen(name);
-    if (len > 1 && name[len - 1] == '.') len--;
+    if (len > 1) len = dns_name_len_no_root(name, len);
     printf(";; Received %zd bytes from %s#%d(%.*s) in %d ms\n\n", n, addr, port, (int)len, name, ms);
 }
 

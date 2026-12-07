@@ -2766,7 +2766,7 @@ static bool dag_check_answer(const uint8_t *q, size_t qlen, const uint8_t *r, si
         size_t dummy;
         if (dag_expand_name(r, rlen, name_off, &dummy, &g_dag_arena, &disp) != 0) disp = rname;
         size_t dl = strlen(disp);
-        if (dl > 1 && disp[dl - 1] == '.') dl--;
+        if (dl > 1) dl = dns_name_len_no_root(disp, dl);
         char tbuf[32], cbuf[32];
         printf(";; ;; Question section mismatch: got %.*s/%s/%s\n", (int)dl, disp,
                format_type_name((r[rnext] << 8) | r[rnext + 1], tbuf, sizeof(tbuf)),
@@ -4178,7 +4178,7 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
     int candidate_count = 0;
 
     size_t qname_len = strlen(qname);
-    bool is_absolute = (qname_len > 0 && qname[qname_len - 1] == '.');
+    bool is_absolute = dns_name_len_no_root(qname, qname_len) != qname_len;   /* ("a\." is relative: its dot is escaped) */
     int num_dots = 0;
     for (const char *p = qname; *p; p++) {
         if (*p == '.') num_dots++;

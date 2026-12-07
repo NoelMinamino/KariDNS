@@ -7214,7 +7214,7 @@ static bool obs_name_ok(const char *pattern, const char *domain) {
   char bare[256];
   strlcpy(bare, domain, sizeof(bare));
   size_t bl = strlen(bare);
-  if (bl > 1 && bare[bl - 1] == '.') bare[bl - 1] = '\0';
+  if (bl > 1) bare[dns_name_len_no_root(bare, bl)] = '\0';   /* ("a\." ends in a label byte) */
   return fnmatch(pattern, domain, FNM_CASEFOLD) == 0 || fnmatch(pattern, bare, FNM_CASEFOLD) == 0;
 }
 static bool obs_pattern_ok(const char *pattern, const zone_db_entry_t *e) { return obs_name_ok(pattern, e->domain); }

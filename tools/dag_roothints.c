@@ -54,7 +54,7 @@ static bool is_ttl_token(const char *s) {
 static void norm_name(char *dst, size_t cap, const char *src) {
     size_t n = 0;
     for (; *src && n + 2 < cap; src++) dst[n++] = (char)tolower((unsigned char)*src);
-    if (n == 0 || dst[n - 1] != '.') dst[n++] = '.';
+    if (dns_name_len_no_root(dst, n) == n) dst[n++] = '.';   /* ("a\." has no final dot) */
     dst[n] = '\0';
 }
 

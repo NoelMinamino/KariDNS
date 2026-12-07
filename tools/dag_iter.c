@@ -41,21 +41,21 @@ static void it_name_copy(char *dst, size_t cap, const char *src) {
         return;
     }
     size_t n = strlen(src);
-    if (src[n - 1] == '.') snprintf(dst, cap, "%s", src);
+    if (dns_name_len_no_root(src, n) != n) snprintf(dst, cap, "%s", src);   /* ("a\." ends in an escaped dot: it gets its final dot) */
     else snprintf(dst, cap, "%s.", src);
 }
 
 /* 表示用: 末尾ドットを除いた長さ (root は "." のまま) */
 static int it_disp_len(const char *name) {
     size_t n = strlen(name);
-    if (n > 1 && name[n - 1] == '.') n--;
+    if (n > 1) n = dns_name_len_no_root(name, n);
     return (int)n;
 }
 
 /* name の各ラベルの開始位置を求める (末尾ドットは除く)。戻り値はラベル数 */
 static int it_label_starts(const char *name, size_t starts[], int cap, size_t *len_out) {
     size_t len = strlen(name);
-    if (len > 0 && name[len - 1] == '.' && !(len >= 2 && name[len - 2] == '\\')) len--;
+    len = dns_name_len_no_root(name, len);   /* ("a\\." ends in an unescaped dot: the escape is counted, not the one byte before it) */
     *len_out = len;
     if (len == 0) return 0;
     int n = 0;

@@ -86,7 +86,7 @@ static int resolve_ns_addresses(char names[][256], int name_count, const ns_reso
         }
         if (count == before && report) {
             size_t nlen = strlen(names[j]);
-            if (nlen > 1 && names[j][nlen - 1] == '.') nlen--;
+            if (nlen > 1) nlen = dns_name_len_no_root(names[j], nlen);
             printf(";; couldn't get address for '%.*s' from %s#%d\n", (int)nlen, names[j], rsv->server, rsv->port);
         }
     }

@@ -2677,8 +2677,8 @@ static int send_batch_end(ctx_t *x) {
 
 static bool names_equal(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
-    if (la > 1 && a[la - 1] == '.') la--;
-    if (lb > 1 && b[lb - 1] == '.') lb--;
+    if (la > 1) la = dns_name_len_no_root(a, la);
+    if (lb > 1) lb = dns_name_len_no_root(b, lb);
     return la == lb && strncasecmp(a, b, la) == 0;
 }
 
@@ -5584,8 +5584,8 @@ static int dup_name_cmp(const void *pa, const void *pb) {
     if (!a) a = "";                                     /* domains.name is NOT NULL; a total order all the same */
     if (!b) b = "";
     size_t la = strlen(a), lb = strlen(b);
-    if (la > 1 && a[la - 1] == '.') la--;
-    if (lb > 1 && b[lb - 1] == '.') lb--;
+    if (la > 1) la = dns_name_len_no_root(a, la);
+    if (lb > 1) lb = dns_name_len_no_root(b, lb);
     size_t n = la < lb ? la : lb;
     int c = strncasecmp(a, b, n);
     if (c != 0) return c;

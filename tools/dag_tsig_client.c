@@ -229,7 +229,7 @@ static void extract_bind_key_info_from_filename(const char *path, char *out_name
     if (nlen > 0 && nlen < name_size && out_name && out_name[0] == '\0') {
         memcpy(out_name, p, nlen);
         out_name[nlen] = '\0';
-        if (out_name[nlen - 1] != '.' && nlen + 1 < name_size) {
+        if (dns_name_len_no_root(out_name, nlen) == nlen && nlen + 1 < name_size) {   /* ("a\." has no final dot) */
             out_name[nlen] = '.';
             out_name[nlen + 1] = '\0';
         }
@@ -464,7 +464,7 @@ bool load_bind_sig0_private_key(const char *path, sig0_key_t *key) {
                         if (dlen > 0 && dlen < sizeof(name_from_fn)) {
                             memcpy(name_from_fn, lp, dlen);
                             name_from_fn[dlen] = '\0';
-                            if (name_from_fn[dlen - 1] != '.' && dlen + 1 < sizeof(name_from_fn)) {
+                            if (dns_name_len_no_root(name_from_fn, dlen) == dlen && dlen + 1 < sizeof(name_from_fn)) {
                                 name_from_fn[dlen] = '.';
                                 name_from_fn[dlen + 1] = '\0';
                             }

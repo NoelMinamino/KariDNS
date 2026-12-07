@@ -1563,7 +1563,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 if (rcount > 1) {
                     const char *target = rdata[1];
                     size_t len = strlen(target);
-                    if (len > 0 && target[len - 1] != '.' && strcmp(target, ".") != 0) {
+                    if (len > 0 && dns_name_len_no_root(target, len) == len) {   /* ("a\." has no final dot) */
                         kc_warning(t, DC_ZONE_SVCB_TARGET_DOT, "%s record TargetName '%s' does not end with a dot in zone '%s' (%s)\n",
                                 tcode == 64 ? "SVCB" : "HTTPS",
                                 target, domain, in->src);
