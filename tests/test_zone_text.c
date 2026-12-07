@@ -1479,6 +1479,27 @@ static void test_bind_parity(void) {
     CHECK(!parse_bind(text, &b, err, sizeof(err)));
     CHECK_HAS(err, "type covered");
     zone_arena_destroy(&b);
+
+    /* an SSHFP without a fingerprint: BIND takes it for type 0 and a type it does not know, refuses it for SHA-1 / SHA-256.  The writer gives
+     * it as "1 0" (fuzz_zone_text: a tinydns '_' line made it, written as "1 0 \"\"", which is a quoted string where none may be) */
+    snprintf(text, sizeof(text), "%sf0 SSHFP 1 0\nf9 SSHFP 1 9\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    if (b.count == 6) {
+        char *t = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+        CHECK_MSG(t != NULL, "%s", err);
+        if (t) {
+            CHECK_HAS(t, "SSHFP 1 0\n");
+            CHECK_HAS(t, "SSHFP 1 9\n");
+            zone_arena_t c;
+            CHECK_MSG(parse_bind(t, &c, err, sizeof(err)), "%s", err);
+            zone_arena_destroy(&c);
+            free(t);
+        }
+    }
+    zone_arena_destroy(&b);
+    snprintf(text, sizeof(text), "%sf1 SSHFP 1 1\n", head);
+    CHECK(!parse_bind(text, &b, err, sizeof(err)));
+    zone_arena_destroy(&b);
 }
 
 static void test_field_table(void) {

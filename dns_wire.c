@@ -3417,7 +3417,9 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 break;
             }
             case 44: { // SSHFP
-                if (rec->rdata_count < 3) return -1;
+                /* the fingerprint may be empty ("1 0": BIND takes it for fingerprint type 0 and the types it does not know, the
+                 * structure check refuses it for SHA-1 / SHA-256, RFC 4255 3.1.3, RFC 6594 5); the zone-file writer writes no token for it */
+                if (rec->rdata_count < 2) return -1;
                 uint8_t alg, fptype;
                 if (!parse_u8(rec->rdata[0], &alg) ||
                     !parse_u8(rec->rdata[1], &fptype)) return -1;

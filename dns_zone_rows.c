@@ -631,6 +631,7 @@ static bool record_content(const dns_record_t *r, dstr_t *out, long *prio, char 
     }
     int lead = zrows_blob_lead(r->type_code);
     for (int j = from; j < r->rdata_count; j++) {
+        if (r->type_code == 44 && j == 2 && j == r->rdata_count - 1 && r->rdata[j][0] == '\0') break;   /* an empty SSHFP fingerprint: "1 0" (dns_zone_text.c) */
         bool glue = lead >= 0 && j > lead;     /* a split blob is one token */
         if (j > from && !glue) ds_adds(out, " ");
         unsigned ff = zrows_field_flags(r, j);

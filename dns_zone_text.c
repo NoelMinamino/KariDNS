@@ -406,6 +406,9 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
     }
     int lead = zrows_blob_lead(r->type_code);
     for (int j = 0; j < r->rdata_count; j++) {
+        /* an empty SSHFP fingerprint (a tinydns '_' line, the wire) is no token: "1 0", as BIND writes and reads it ("" is a quoted string,
+         * which the fingerprint is not) */
+        if (r->type_code == 44 && j == 2 && j == r->rdata_count - 1 && r->rdata[j][0] == '\0') break;
         if (j) out_addc(o, ' ');
         if (lead >= 0 && j == lead) {                              /* a split base64 / hex value: one token */
             bool plain = true;
