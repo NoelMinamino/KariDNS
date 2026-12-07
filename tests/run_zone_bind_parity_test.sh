@@ -2,16 +2,19 @@
 # ==============================================================================
 # run_zone_bind_parity_test.sh
 #
-# The zone-file parser against BIND (named-checkzone 9.20) on the defects of the PR "zone parser: BIND parity":
+# The zone-file parser against BIND (named-checkzone 9.20):
 #   1. outside quotes a '\' before a line break (LF or CR LF) escapes nothing: the line is an error (RFC 1035 5.1: an entry continues on the
 #      next line only inside "( )"); it used to join the next line into the field and lose its record.  Inside quotes "\" + LF stays the
 #      octet LF.
 #   2. the SIG / RRSIG signer, the NSEC next name and the DSYNC target are domain names (RFC 4034 3.2, 4.2; RFC 9859 2.2): their escapes
-#      are kept and a relative name gets the $ORIGIN.
-#   3. a type with a fixed number of fields takes no more ("extra input text" in BIND).
-# karicheck zone gives the verdict of every case (exit 1 with the message, or 0); with named-checkzone installed its verdict must be the same,
-# and for the names of case 2 its canonical dump (-D) must hold the name the unit test test_zone_text expects of KariDNS.
-# SKIPs only the BIND comparison when named-checkzone is not installed.  KARICHECK=/path overrides the binary.
+#      are kept and a relative name gets the $ORIGIN.  KariDNS's reading is compared with BIND's: the zone as KariDNS read it is written
+#      back by the zone-file writer (test_zone_text --dump), and named-checkzone's canonical form (-D) of that text must be the one of
+#      the original file.
+#   3. a type with a fixed number of fields takes no more ("extra input text"); a directive neither ($TTL, $ORIGIN, $INCLUDE).
+#   4. a quoted string where the type takes a name, a number or an address ("unexpected token"); an AMTRELAY of relay type 0 has the
+#      relay "." (RFC 8777 4.3.1); an RRSIG signer has no more labels than the Labels field (BIND: out of range).
+# karicheck zone gives the verdict of every case (exit 1 with the message, or 0); with named-checkzone installed its verdict must be the
+# same.  SKIPs only the BIND comparison when named-checkzone is not installed.  KARICHECK=/path, ZONE_TEXT=/path override the binaries.
 # ==============================================================================
 set -u
 
@@ -24,6 +27,11 @@ KC="${KARICHECK:-./karicheck}"
 if [ ! -x "$KC" ]; then
     echo "[+] Building karicheck..."
     kari_make karicheck >/dev/null 2>&1 || { echo "FAIL: cannot build karicheck"; exit 1; }
+fi
+ZT="${ZONE_TEXT:-./test_zone_text}"
+if [ ! -x "$ZT" ]; then
+    echo "[+] Building test_zone_text..."
+    kari_make test_zone_text >/dev/null 2>&1 || { echo "FAIL: cannot build test_zone_text"; exit 1; }
 fi
 NCZ=$(command -v named-checkzone 2>/dev/null || true)
 [ -n "$NCZ" ] || echo "  (named-checkzone is not installed: the BIND comparison is skipped)"
@@ -40,6 +48,7 @@ $TTL 300
 @ NS ns.z.example.
 ns A 192.0.2.1
 '
+printf 'inc A 192.0.2.9\n' > "$TMP/inc.zone"
 
 fail() { echo "  FAIL [$1]: $2"; [ -n "${3:-}" ] && printf '%s\n' "$3" | head -8 | sed 's/^/      /'; FAIL=$((FAIL + 1)); }
 
@@ -49,7 +58,7 @@ verdict() {
     if [ "$rc" -ne "$2" ]; then fail "$1" "karicheck exit $rc, expected $2" "$out"; return; fi
     if [ -n "$3" ] && ! printf '%s\n' "$out" | grep -qF -- "$3"; then fail "$1" "karicheck message not found: $3" "$out"; return; fi
     if [ -n "$NCZ" ]; then
-        bout=$("$NCZ" -q z.example. "$4" 2>&1); brc=$?
+        "$NCZ" -q z.example. "$4" > /dev/null 2>&1; brc=$?
         [ "$brc" -ne 0 ] && brc=1
         if [ "$brc" -ne "$2" ]; then
             out=$("$NCZ" z.example. "$4" 2>&1)
@@ -65,19 +74,32 @@ zone_fmt() {
     { printf '%s' "$HEAD"; printf "$4"; } > "$f"
     verdict "$1" "$2" "$3" "$f"
 }
+# zone_line <label> <expected exit> <pattern> <one line after HEAD, as it is>
+zone_line() {
+    f="$TMP/$1.zone"
+    { printf '%s' "$HEAD"; printf '%s\n' "$4"; } > "$f"
+    verdict "$1" "$2" "$3" "$f"
+}
 
-# bind_name <label> <line after HEAD> <the text BIND's canonical dump must hold>: the same name in KariDNS is checked by test_zone_text
-bind_name() {
+# canon <zone file>: BIND's canonical form of the records, sorted (no comments)
+canon() { "$NCZ" -q -D -o - z.example. "$1" 2>&1 | grep -v '^;' | sort; }
+
+# reading <label> <line after HEAD> <the text BIND's canonical form must hold>: KariDNS reads the zone, its writer gives the text back, and
+# BIND must read that text as it reads the original (and find the expected name in it)
+reading() {
     f="$TMP/$1.zone"
     { printf '%s' "$HEAD"; printf '%s\n' "$2"; } > "$f"
+    if ! "$ZT" --dump z.example. "$f" bind > "$f.kari" 2> "$TMP/err"; then fail "$1" "KariDNS does not read or write the zone" "$(cat "$TMP/err")"; return; fi
     out=$("$KC" zone z.example. "$f" 2>&1)
-    if printf '%s\n' "$out" | grep -q '\[ERROR\]' && printf '%s\n' "$out" | grep -Eqi 'syntax|escape|label'; then
+    if printf '%s\n' "$out" | grep -q '\[ERROR\]' && printf '%s\n' "$out" | grep -Eqi 'syntax|escape|label|range'; then
         fail "$1" "karicheck refuses the line" "$out"; return
     fi
     if [ -n "$NCZ" ]; then
-        dump=$("$NCZ" -D -o - z.example. "$f" 2>&1)
-        if printf '%s\n' "$dump" | grep -q 'not loaded due to errors'; then fail "$1" "named-checkzone refuses the zone" "$dump"; return; fi
-        if ! printf '%s\n' "$dump" | grep -qF -- "$3"; then fail "$1" "BIND's dump lacks $3" "$dump"; return; fi
+        if "$NCZ" -D -o - z.example. "$f" 2>&1 | grep -q 'not loaded due to errors'; then fail "$1" "named-checkzone refuses the zone" "$("$NCZ" z.example. "$f" 2>&1)"; return; fi
+        canon "$f" > "$TMP/b"
+        canon "$f.kari" > "$TMP/k"
+        if ! cmp -s "$TMP/b" "$TMP/k"; then fail "$1" "KariDNS reads another zone than BIND" "$(diff "$TMP/b" "$TMP/k")"; return; fi
+        if ! grep -qF -- "$3" "$TMP/b"; then fail "$1" "BIND's canonical form lacks $3" "$(cat "$TMP/b")"; return; fi
     fi
     PASS=$((PASS + 1))
 }
@@ -96,17 +118,18 @@ f="$TMP/bs_root.zone"
 printf '$ORIGIN .\n$TTL 300\nz.example. SOA ns.z.example. h.z.example. 1 7200 3600 1209600 300\nz.example. NS ns.z.example.\nns.z.example. A 192.0.2.1\nx.z.example. CNAME a\\\nb.z.example. A 192.0.2.2\n' > "$f"
 verdict bs_lf_root_origin 1 "end of a line" "$f"
 
-# ---- 2. the names of SIG / RRSIG, NSEC, DSYNC ----------------------------------------------------------------
-S='A 8 2 300 20300101000000 20200101000000 1'
-bind_name nsec_escaped_dot  'n1 NSEC a\.b. A'                        'a\.b. A'
-bind_name nsec_relative     'n2 NSEC a A'                            'a.z.example. A'
-bind_name nsec_escaped_end  'n3 NSEC a\. A'                          'a\..z.example. A'
-bind_name rrsig_ddd_dot     "s1 RRSIG $S a\\046b. AAAA"              ' a\.b. AAAA'
-bind_name rrsig_escaped_bs  "s2 RRSIG $S a\\\\. AAAA"                ' a\\. AAAA'
-bind_name rrsig_relative    's3 RRSIG A 8 3 300 20300101000000 20200101000000 1 sub AAAA' ' sub.z.example. AAAA'   # (BIND refuses a signer with more labels than the Labels field)
-bind_name dsync_escaped     'd1 DSYNC CDS NOTIFY 5359 a\.b'          '5359 a\.b.z.example.'
+# ---- 2. the names of SIG / RRSIG, NSEC, DSYNC: KariDNS's reading against BIND's ----------------------------------
+reading nsec_escaped_dot  'n1 NSEC a\.b. A'                                                    'a\.b. A'
+reading nsec_relative     'n2 NSEC a A'                                                        'a.z.example. A'
+reading nsec_escaped_end  'n3 NSEC a\. A'                                                      'a\..z.example. A'
+reading nsec_apex         'n4 NSEC @ A'                                                        'NSEC	z.example. A'
+reading rrsig_ddd_dot     's1 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\046b. AAAA'    ' a\.b. AAAA'
+reading rrsig_escaped_bs  's2 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\. AAAA'       ' a\\. AAAA'
+reading rrsig_relative    's3 RRSIG A 8 3 300 20300101000000 20200101000000 1 sub AAAA'        ' sub.z.example. AAAA'
+reading sig_relative      's4 SIG A 8 1 300 20300101000000 20200101000000 1 sub AAAA'          ' sub.z.example. AAAA'
+reading dsync_escaped     'd1 DSYNC CDS NOTIFY 5359 a\.b'                                      '5359 a\.b.z.example.'
 
-# ---- 3. extra fields ------------------------------------------------------------------------------------------
+# ---- 3. extra fields and directives ---------------------------------------------------------------------------
 zone_fmt extra_cname 1 "extra input text" 'x CNAME a b c\n'
 zone_fmt extra_mx    1 "extra input text" 'x MX 10 a b\n'
 zone_fmt extra_srv   1 "extra input text" '_s._tcp SRV 0 0 53 a b\n'
@@ -117,6 +140,44 @@ zone_fmt extra_soa   1 "extra input text" 'x SOA a b 1 2 3 4 5 6\n'
 zone_fmt extra_dsync 1 "extra input text" 'x DSYNC CDS NOTIFY 5359 a b\n'
 zone_fmt list_txt    0 ""                 'x TXT a b c\n'
 zone_fmt one_mx      0 ""                 'x MX 10 a\n'
+zone_line ttl_extra      1 "extra input text" '$TTL 60 x'
+zone_line ttl_two        1 "extra input text" '$TTL 60 60'
+zone_line ttl_comment    0 ""                 '$TTL 60 ; a comment'
+zone_line origin_extra   1 "extra input text" '$ORIGIN sub.z.example. x'
+zone_line origin_comment 0 ""                 '$ORIGIN sub.z.example. ; a comment'
+zone_line include_extra  1 "extra input text" "\$INCLUDE $TMP/inc.zone sub.z.example. x"
+zone_line include_ok     0 ""                 "\$INCLUDE $TMP/inc.zone sub.z.example. ; a comment"
+zone_line generate_extra 1 ""                 '$GENERATE 1-2 g$ A 192.0.2.$ x'
+zone_line generate_ok    0 ""                 '$GENERATE 1-2 g$ A 192.0.2.$ ; a comment'
+
+# ---- 4. quoted strings, AMTRELAY type 0, the RRSIG Labels field ------------------------------------------------
+zone_line q_cname   1 "a quoted string" 'x CNAME "a"'
+zone_line q_mx_name 1 "a quoted string" 'x MX 10 "a"'
+zone_line q_mx_num  1 "a quoted string" 'x MX "10" a'
+zone_line q_a       1 "a quoted string" 'x A "192.0.2.1"'
+zone_line q_srv     1 "a quoted string" 'x SRV 0 0 1 "a"'
+zone_line q_nsec    1 "a quoted string" 'x NSEC "a" A'
+zone_line q_rrsig   1 "a quoted string" 'x RRSIG A 8 3 300 20300101000000 20200101000000 1 "sub" AAAA'
+zone_line q_soa     1 "a quoted string" 'x SOA "a" b 1 2 3 4 5'
+zone_line q_naptr_r 1 "a quoted string" 'x NAPTR 1 1 "s" "E2U+sip" "" "a"'
+zone_line q_txt     0 ""                'x TXT "a" "b c"'
+zone_line q_caa     0 ""                'x CAA 0 issue "ca.example"'
+zone_line q_naptr   0 ""                'x NAPTR 1 1 "s" "E2U+sip" "" a'
+zone_line q_https   0 ""                'x HTTPS 1 "a"'
+zone_line q_hinfo   0 ""                'x HINFO "cpu" "os"'
+zone_line amt0_none 1 "AMTRELAY"        'x AMTRELAY 10 0 0'
+zone_line amt0_name 1 "AMTRELAY"        'x AMTRELAY 10 0 0 a'
+zone_line amt0_dot  0 ""                'x AMTRELAY 10 0 0 .'
+zone_line amt1      0 ""                'x AMTRELAY 10 0 1 192.0.2.1'
+zone_line amt3      0 ""                'x AMTRELAY 10 1 3 relay'
+zone_line sig_lbl_rel   1 "more labels" 'x RRSIG A 8 2 300 20300101000000 20200101000000 1 sub AAAA'
+zone_line sig_lbl_abs   1 "more labels" 'x RRSIG A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA'
+zone_line sig_lbl_root  1 "more labels" 'x RRSIG A 8 0 300 20300101000000 20200101000000 1 a. AAAA'
+zone_line sig_lbl_eq    0 ""            'x RRSIG A 8 2 300 20300101000000 20200101000000 1 a.b. AAAA'
+zone_line sig_lbl_zero  0 ""            'x RRSIG A 8 0 300 20300101000000 20200101000000 1 . AAAA'
+zone_line sig_lbl_esc   0 ""            'x RRSIG A 8 2 300 20300101000000 20200101000000 1 a\.b.c. AAAA'
+zone_line sig_lbl_wild  0 ""            '*.x RRSIG A 8 2 300 20300101000000 20200101000000 1 z.example. AAAA'
+zone_line sig_lbl_sig   0 ""            'x SIG A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA'
 
 echo "  $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

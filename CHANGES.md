@@ -15,8 +15,10 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 - **Zone files: a `\` at the end of a line and extra fields are errors** (#429): outside quotes a `\` before the line break no longer joins the
   next line into the field (it made the line break an octet of a name and lost the next record), and a type with a fixed number of fields (CNAME,
-  NS, PTR, DNAME, MX, SRV, NAPTR, SOA, CAA, URI, DSYNC, ...) no longer drops what follows its last field. Both refuse the zone now, as in BIND
-  (`a '\' at the end of a line escapes nothing`, `extra input text`). Run `karicheck zone` on your zone files before the upgrade.
+  NS, PTR, DNAME, MX, SRV, NAPTR, SOA, CAA, URI, DSYNC, ...) no longer drops what follows its last field; nor does `$TTL`, `$ORIGIN` or
+  `$INCLUDE`. A quoted name, number or address (`x CNAME "a"`, `x MX 10 "a"`), an AMTRELAY of type 0 without the relay `.`, and an RRSIG
+  whose signer has more labels than its Labels field are refused too. All of these refuse the zone now, as in BIND (`a '\' at the end of a
+  line escapes nothing`, `extra input text`, `a quoted string where ...`). Run `karicheck zone` on your zone files before the upgrade.
 - **A text record that cannot be encoded refuses the zone, it is no longer dropped** (#386, re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
   TLSA that is not hex, a WKS port that is none, a number out of range and the like were left out with a warning (`ignoring record ... its RDATA cannot be encoded`) and the
   zone was loaded without them. They are an error of the line now, as in BIND (`zone.rdata.unencodable`; `zone.apl.item` for APL): at the first start the zone is not loaded
@@ -404,12 +406,24 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     end of input). Inside quotes `\` + LF stays the octet LF, as in BIND.
   - The SIG / RRSIG signer, the NSEC next name and the DSYNC target were unescaped like text and then read again as a name: `x NSEC a\.b. A` had
     the next name `a.b.` (two labels, BIND one), the signer `a\046b.` two labels, `a\\.` the label `a.` instead of `a\`, and a relative name got
-    the root (`x NSEC a A` gave `a.`, BIND `a.<origin>`). A signed zone with escaped owner names served NSEC / RRSIG that validate as bogus. They
+    the root (`x NSEC a A` gave `a.`, BIND `a.<origin>`). A zone signed by dnssec-signzone whose owner names have an escaped dot did not load
+    at all with NSEC (the next names read as other names broke the chain): every query of the zone was SERVFAIL; other escapes gave NSEC /
+    RRSIG that validate as bogus. Such zones load and pass dnssec-verify after an AXFR now (NSEC and NSEC3). They
     are names like the others now (RFC 4034 3.2, 4.2; RFC 9859 2.2): escapes kept and the `$ORIGIN` appended. The PowerDNS reader reads its
     rows through the same parser, so a database zone gets the same names. The zone-file writer writes them as names (relative inside the zone);
     it used to quote one with an escape (`"a\\."`), which named-checkzone refuses.
   - Fields after the last one of a type with a fixed number of fields (`x CNAME a b c`, `x MX 10 a b`) were dropped without a word; they are an
-    error now (`extra input text`, as BIND).
+    error now (`extra input text`, as BIND). So is text after the value of `$TTL`, `$ORIGIN` (and `$LOCATION`, `$ECS-SUBNET`) and after the
+    origin of `$INCLUDE` (`$TTL 60 x` set the TTL 60); a comment is no text. `$GENERATE` already refused it.
+  - A quoted string where the type takes a name, a number or an address (`x CNAME "a"`, `x MX 10 "a"`, `x MX "10" a`, `x A "192.0.2.1"`) lost
+    its quotes and was read as the bare token; it is an error now, as in BIND (unexpected token). Quoted values stay where the type has a
+    `<character-string>` (TXT and the like, HINFO, X25, ISDN, the NAPTR strings, the URI target, the CAA value, the DOA media type) and in
+    SVCB / HTTPS.
+  - An AMTRELAY of relay type 0 loaded without its relay field or with a name there (`10 0 0`, `10 0 0 a`); the relay is `.` for type 0
+    (RFC 8777 4.3.1), as BIND requires.
+  - An RRSIG whose Signer's Name has more labels than its Labels field (`x RRSIG A 8 2 ... sub` under `z.example.`: the signer
+    `sub.z.example.` has three) is refused, as BIND does ("out of range"): the signer is the zone of the RRset, and the owner has at least
+    Labels labels (RFC 4035 5.3.1). SIG is not held to it, as in BIND.
   - A trailing dot after an escaped backslash (`a\\.`, the label `a\` and the root) was taken for an escaped dot, and an escaped dot (`a\.`) for
     the root, where names lose or get their final dot: the event log's names, the transfer state keys, the store's zone names, `karictl status`,
     `karidns-zone apply`, the zone loader's `$ORIGIN` of a file zone, the SVCB target warning of `karicheck`, the name comparisons of

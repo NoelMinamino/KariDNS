@@ -1956,7 +1956,14 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   `x SRV 0 0 53 a b`, an SOA with eight fields, ...) are a zone file error (`extra input text`), as in BIND; they used
   to be dropped without a word. The types whose last field is a list or a value split into tokens (TXT, the type bit
   maps of NSEC / NSEC3 / CSYNC, the base64 and hex values of DNSKEY, RRSIG, DS, TLSA, ..., WKS, APL, HIP, SVCB) take any
-  number of them.
+  number of them. Text after the value of `$TTL`, `$ORIGIN`, `$LOCATION`, `$ECS-SUBNET` or after the origin of `$INCLUDE`
+  is an error too (a comment is not text).
+- **A quoted string** is a `<character-string>`: where the type takes a name, a number or an address it is a zone file
+  error (`x CNAME "a"`, `x MX 10 "a"`, `x A "192.0.2.1"`), as in BIND; before 0.7 the quotes were dropped. TXT and the
+  other string types, HINFO, X25, ISDN, the NAPTR strings, the URI target, the CAA value, the DOA media type and the
+  SVCB / HTTPS fields take quoted values.
+- **AMTRELAY** of relay type 0 has the relay field `.` (RFC 8777 §4.3.1); **RRSIG** has a Signer's Name with at most as
+  many labels as its Labels field (RFC 4035 §5.3.1; BIND refuses more as "out of range").
 - **The RRSIG / SIG signer, the NSEC next name and the DSYNC target** are domain names like the other names of the
   RDATA (RFC 4034 §3.2, §4.2; RFC 9859 §2.2): their escapes are kept (`a\.b.` is the one label `a.b`) and a relative
   name gets the `$ORIGIN`, as in BIND. Before 0.7 they were unescaped first (`a\.b.` became two labels, which a signed
