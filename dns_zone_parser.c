@@ -1623,11 +1623,19 @@ STATE_FIND_TOKEN:
   token_start = p;
   while (p < end) {
     if (*p == '\\') {
-      p++;
-      if (p < end) {
-        if (*p == '\n') line_no++;
-        p++;
+      /* RFC 1035 5.1: "\X" quotes the character X; a '\' that is the last byte of the file quotes nothing.  Kept, it ended the field and
+       * then escaped the '.' that expand_domain_name() appends: "a\" read as the one label "a." (with the root origin, a name without its
+       * final dot that the zone-file writer could not give back) or "a\.fuzz.test." (two labels instead of three).  BIND: unexpected end */
+      if (p + 1 >= end) {
+        if (ctx && ctx->err_out) {
+          ctx->err_out->error_message = "a '\\' at the end of the file escapes nothing (RFC 1035 5.1: \\X quotes the character X)";
+          ctx->err_out->error_offset = (size_t)(token_start - buf);
+          ctx->err_out->token_length = (size_t)(end - token_start);
+        }
+        return -1;
       }
+      p += 2;
+      if (p[-1] == '\n') line_no++;
       continue;
     }
     if (*p == '"') {
