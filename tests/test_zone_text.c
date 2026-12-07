@@ -1470,19 +1470,14 @@ static void test_bind_parity(void) {
              "r3 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\.b.c. AAAA\nr4 SIG A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
     CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
     zone_arena_destroy(&b);
-
-    /* the writer gives a field that is no <character-string> bare and escaped, never quoted (the parser refuses a quoted one; fuzz_zone_text:
-     * a SIG type covered of bytes above 0x7E was written quoted and could not be read back) */
-    snprintf(text, sizeof(text), "%sx NID 10 0014:4fff:ff20:ee64\n", head);
-    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
-    if (b.count == 5) {
-        b.records[4].rdata[1] = "a;b \"c\xff";
-        b.records[4].is_cached = false;
-        char *t = write_text(&b, "example.test.", DZT_BIND, true, err, sizeof(err));
-        CHECK_MSG(t != NULL, "%s", err);
-        if (t) CHECK_HAS(t, "NID 10 a\\;b\\032\\\"c\\255\n");
-        free(t);
-    }
+    /* the fuzz_zone_text case: a SIG type covered of bytes above 0x7E was taken (as type 0), written quoted and not read back; it is
+     * refused now (as an RRSIG's) */
+    snprintf(text, sizeof(text), "%sx SIG \"\xff\xff" "A\" 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
+    CHECK(!parse_bind(text, &b, err, sizeof(err)));
+    zone_arena_destroy(&b);
+    snprintf(text, sizeof(text), "%sx SIG \\255\\255A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
+    CHECK(!parse_bind(text, &b, err, sizeof(err)));
+    CHECK_HAS(err, "type covered");
     zone_arena_destroy(&b);
 }
 
