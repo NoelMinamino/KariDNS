@@ -385,7 +385,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **Cold names: the queries after a cold flood are no longer refused at admission** (#PRNUM, flake 137 of run_db_cold_page_test.sh: "after the burst" answered 1948 of
+- **Cold names: the queries after a cold flood are no longer refused at admission** (#427, flake 137 of run_db_cold_page_test.sh: "after the burst" answered 1948 of
   2000). A hand-off of a cold name whose query had already left at park-timeout stayed at the tail of the worker's queue to the store threads (they take the newest
   first while behind), so the queue still looked more than 300 ms behind after the flood and every new cold query was dropped at admission
   (`store.cold_page.shed_admit`) while the old names were walked for nobody. A hand-off older than 800 ms (the longest a parked query waits) is now known to be
