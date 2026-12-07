@@ -422,7 +422,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     SVCB / HTTPS. The zone-file writer writes such a field bare with `\` escapes (it quoted one with a blank or a byte above 0x7E).
   - An SSHFP without a fingerprint (`x SSHFP 1 0`) was refused; BIND takes it for fingerprint type 0 and the types it does not know (the
     sizes of SHA-1 and SHA-256 are still checked). It is read and written so now (a tinydns `_` line could make one, which the writer
-    gave as `1 0 ""`).
+    gave as `1 0 ""`), and `karicheck` no longer reports it as `zone.sshfp.fields`.
   - A SIG whose type covered is not a type (`x SIG BOGUS ...`) was written with type 0; it is an error now, as for RRSIG and in BIND.
   - An AMTRELAY of relay type 0 loaded without its relay field or with a name there (`10 0 0`, `10 0 0 a`); the relay is `.` for type 0
     (RFC 8777 4.3.1), as BIND requires.
