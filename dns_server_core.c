@@ -3630,13 +3630,13 @@ typedef struct {
   bool ask, attach;
   int gate;
 } park_plan_t;
-static park_plan_t park_plan(const park_table_t *pt, const view_snapshot_t *view, const zref_t *pel, bool woken, int64_t now, int64_t limit) {
+static park_plan_t park_plan(const park_table_t *pt, const view_snapshot_t *view, const zref_t *pel, bool woken) {
   park_plan_t p;
   /* a zone that the view shares by in-view from the database of another view (D1a phase 2) is asked for, and woken, in the name of the view that holds it */
   p.hv = pel->hview ? pel->hview : view->name;
   p.name = zref_name(pel);
   const bool absent = zref_state(pel) == ZDIR_ST_ABSENT;
-  p.ask = (!woken || absent) && !park_cold_join(pt, p.hv, p.name, now, limit);   /* (flake 137: a cold walk's wait with the same key is joined only while its request outlives this wait) */
+  p.ask = (!woken || absent) && !park_has_wait(pt, p.hv, p.name);
   p.attach = p.ask && absent && !pel->el && (pel->busy || pel->zstate == ZREF_ST_ABSENT);
   p.gate = p.ask && !p.attach ? zref_fetch_gate(p.hv, pel) : FETCH_GATE_ASK;
   return p;
@@ -3723,7 +3723,7 @@ static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *p
     w->park_drop = PARK_CNT_ZONE_TIMEOUT + 1;           /* (0.7: the time of a query that was woken without its zone is up, or #402 a first run's unread wait took its answer budget: it is dropped, not answered "not ready") */
     return false;
   }
-  park_plan_t pp = park_plan(w->park, view, pel, w->woken, now, now + budget);
+  park_plan_t pp = park_plan(w->park, view, pel, w->woken);
   const char *hv = pp.hv, *zname = pp.name;
   const bool attach = pp.attach;
   const int gate = pp.gate;
@@ -3807,7 +3807,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
     park_cnt_note(PARK_CNT_LK_ROOM);
     return -1;
   }
-  const bool joined = park_cold_join(w->park, view->name, lname, now, now + budget);   /* (flake 137: as udp_park_cold(): a cold walk's wait only while its request outlives this one) */
+  const bool joined = park_has_wait(w->park, view->name, lname);
   const uint64_t full0 = w->park->n_full;
   const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
   if (pi >= 0) park_limit(w->park, pi, now + budget);      /* (0.7 #402: parked again, it keeps its first deadline; a first run, its budget) */
@@ -3825,7 +3825,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
  * of a fault that holds the worker for the disk (on the 8-CPU Xeon test server with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
  * queries waited past their clients' time-out).  The query is parked by its name (the key of a lookup: the view and the name, lookup_name()) and the name is handed to the store threads (park_cold_ask()):
  * one of them walks it, taking the faults on its own thread (several at once), and wakes the name; the query runs again with faults allowed (once: it has waited) and is answered from what the walk
- * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first, while its request lives as long as they may wait: park_cold_join()), the newest-first
+ * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first, without admission; when the first leaves while its hand-off is still queued, the hand-off is made again for one of them: dns_park.c cold_hand_over()), the newest-first
  * order of the store threads applies when they are behind, park-timeout ends every wait, and a query that cannot be parked is dropped and counted (no answer, no SERVFAIL), as a cold query is. */
 static void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined) {
   park_entry_t *e = &pt->e[pi];
@@ -3845,7 +3845,7 @@ static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_
     park_cnt_note(PARK_CNT_ZONE_TIMEOUT);
     return -1;
   }
-  const bool joined = park_cold_join(w->park, view->name, lname, now, now + budget);   /* (flake 137: only a wait whose request lives as long as this query may wait) */
+  const bool joined = park_has_wait(w->park, view->name, lname);
   if (!joined && !park_cold_admit(w->park)) return -1;   /* (0.7: the store threads are behind: dropped now, counted (store.cold_page.shed_admit), rather than answered after its client gave up) */
   const uint64_t full0 = w->park->n_full;
   const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
@@ -5800,7 +5800,7 @@ process_tcp_client: ;
               const int64_t pnow = park_now_ms();
               uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
               if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, pel.sview, route.view->name, lname)) {
-                const bool joined = park_cold_join(&park, route.view->name, lname, pnow, pnow + PARK_ANSWER_BUDGET_MS);   /* (flake 137: as udp_park_cold(); park_tcp()'s limit) */
+                const bool joined = park_has_wait(&park, route.view->name, lname);
                 if (!joined && !park_cold_admit(&park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
                   tcp_drop_message(ctx_tcp);
                   rcu_reader_exit(ctx);
@@ -5878,7 +5878,7 @@ process_tcp_client: ;
                 continue;
               }
               if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname))) {
-                const bool joined = park_cold_join(&park, route.view->name, lname, pnow, again ? pnow + left : pnow + PARK_ANSWER_BUDGET_MS);   /* (flake 137: as udp_park_lookup(); the entry's limit) */
+                const bool joined = park_has_wait(&park, route.view->name, lname);
                 const uint64_t full0 = park.n_full;
                 int32_t pi = park_tcp(&park, pnow, (uint32_t)left, route.view->name, lname, client_fd, cidx, ctx_tcp->gen);
                 if (pi >= 0) {
@@ -5907,7 +5907,7 @@ process_tcp_client: ;
               int64_t left = ctx_tcp->park_deadline_ms ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
               if (park_on && !ctx_tcp->not_ready_now && left > 0) {
                 if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, ctx_tcp->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
-                park_plan_t pp = park_plan(&park, route.view, &pel, ctx_tcp->park_deadline_ms != 0, pnow, ctx_tcp->park_deadline_ms != 0 ? pnow + left : pnow + PARK_ANSWER_BUDGET_MS);       /* (as udp_park(): the view that holds the zone, the claim, the attach; the entry's limit) */
+                park_plan_t pp = park_plan(&park, route.view, &pel, ctx_tcp->park_deadline_ms != 0);       /* (as udp_park(): the view that holds the zone, the claim, the attach) */
                 const char *hv = pp.hv, *zname = pp.name;
                 const bool attach = pp.attach;
                 const int gate = pp.gate;

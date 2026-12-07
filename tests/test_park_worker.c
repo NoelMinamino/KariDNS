@@ -1570,9 +1570,11 @@ int main(void) {
         CHECK(a.got && a.rcode == 5);
         a = read_answer(sk[1]);
         CHECK(a.got && a.rcode == 5 && table.nwait == 0 && table.nlook == 0);
-        /* flake 137: the name's only wait is a cold walk's whose request is gone (a query that joined a hand-off a store thread then dropped as dead: no request of its own): the query of the
-         * first start does not join it (nobody would wake either before park-timeout) but asks for its own lookup, counted (store.cold_page.rejoin; park_has_wait() joined it) */
+        /* flake 137 (review of #427): a query of the first start for a name that a cold walk's query waits for joins it (no lookup of its own, as any query for a key another waits for).  The
+         * query that made the cold request leaves (its time is up) while the request is queued: the request is made again for the lookup's entry, with its own name in its slot (the slot of
+         * that index held an older entry's name: review finding 4), counted (store.cold_page.rejoin), and the walk's wake answers the query */
         {
+            park_set_worker(&table, 0);                                                            /* (the worker's table of cold names: worker 0) */
             struct timespec ts_;
             clock_gettime(CLOCK_MONOTONIC, &ts_);
             const int64_t n_ = (int64_t)ts_.tv_sec * 1000 + ts_.tv_nsec / 1000000;
@@ -1580,19 +1582,29 @@ int main(void) {
             uint8_t cp_[32];
             memset(cp_, 0, sizeof(cp_));
             mk_ipc(&ci_, 7, sizeof(cp_));
-            const int32_t cj = park_udp(&table, n_, 800, "default", "www.late.test.", sk[0], &ci_, cp_, sizeof(cp_));
-            CHECK(cj >= 0);
-            table.e[cj].cold = 1;                                                                  /* (as cold_ask() with joined: no request) */
+            const int32_t ch = park_udp(&table, n_, 800, "default", "www.late.test.", sk[0], &ci_, cp_, sizeof(cp_));
+            CHECK(ch >= 0);
+            table.e[ch].cold = 1;                                                                  /* (as cold_ask(): the hand-off of the name) */
+            CHECK(park_cold_ask(&table, ch, 3, "default", "www.late.test.", true) == 1 && table.e[ch].cold_req == 1);
+            const int32_t cx = park_udp(&table, n_, 800, "default", "old.late.test.", sk[0], &ci_, cp_, sizeof(cp_));
+            CHECK(cx >= 0 && park_cold_ask(&table, cx, 3, "default", "old.late.test.", false) == 1);
+            park_release(&table, &table.e[cx]);                                                    /* (its index keeps old.late.test. in its slot) */
             const uint64_t rj0 = park_cold_rejoin_count();
             SEND_LK(0x7108);
-            CHECK(table.nwait == 2 && park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "www.late.test.") == 0 && q.mode == KDB_FETCH_LOOKUP && !park_fetch_pop(park_fetch_ring(0), &q));
-            CHECK(park_cold_rejoin_count() == rj0 + 1);
-            park_release(&table, &table.e[cj]);
-            CHECK(park_wake_push(park_wake_ring(0), "default", "www.late.test.", false));
+            CHECK(table.nwait == 2 && table.nlook == 1 && !park_fetch_pop(park_fetch_ring(0), &q));  /* (joined: no lookup request) */
+            CHECK(table.e[cx].state == PARK_WAIT && table.e[cx].lookup);                        /* (the lookup's entry took that index) */
+            park_release(&table, &table.e[ch]);
+            CHECK(park_cold_rejoin_count() == rj0 + 1 && table.e[cx].cold_req == 1);
+            park_attach_req_t aq_;
+            CHECK(park_attach_next(&aq_) && aq_.cold && aq_.worker == 0 && aq_.sview == 3 && strcmp(aq_.view, "default") == 0 && strcmp(aq_.zone, "www.late.test.") == 0);
+            CHECK(!park_attach_next(&aq_));
+            CHECK(park_wake_push(park_wake_ring(0), "default", "www.late.test.", false));          /* (the walk is over: the name's wake) */
             park_service(&w, -1);
             a = read_answer(sk[1]);
             CHECK(a.got && a.id == 0x7108 && a.rcode == 5 && table.nwait == 0 && table.nlook == 0);
+            park_set_worker(&table, -1);
         }
+
         /* the entries that wait for a lookup may take three quarters of the park table: the query that finds no room is dropped (nothing is answered, counted), never refused; the others are answered when the lookup is */
         {
             park_table_t small;

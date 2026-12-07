@@ -1367,14 +1367,56 @@ static void test_cold_handoff(void) {
     CHECK(park_attach_next_at(&q, 61000 + 5000) && q.adopt && q.zid == 9);
     CHECK(park_cold_dead_count() == d0 + 1);
   }
+  /* review of #427: the scan past dead cold requests (att_ring_behind()) goes on past a hole (a slot a newest-first take or a hand-over left), and a scan that ends among dead ones short of the
+   * head says "behind" (a live request after them may be old); only dead ones and no more: not behind */
+  {
+    const int64_t T = 70000;
+    const uint64_t d0 = park_cold_dead_count();
+    /* the turn of the takes (one in PARK_ATT_FIFO_EVERY takes the oldest): find it, so that the take below is a newest-first one (three takes a round: every turn is met) */
+    bool synced = false;
+    for (int k = 0; k < 2 * PARK_ATT_FIFO_EVERY && !synced; k++) {
+      CHECK(park_attach_zid_at(13, 6, 31, false, T) && park_attach_zid_at(13, 6, 32, false, T));
+      CHECK(park_attach_next_at(&q, T + 400));
+      synced = q.zid == 31;
+      CHECK(park_attach_next_at(&q, T + 400) && q.zid == (synced ? 32u : 31u));
+      if (!synced) CHECK(!park_attach_next_at(&q, T + 400));
+    }
+    CHECK(synced);
+    /* a cold request C1 and a plain A2 made at T; at T+400 the store threads are behind: the newest (A2) is taken, a hole after C1; A3 comes at T+450 */
+    CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 1, false, T) && park_attach_zid_at(13, 6, 2, false, T));
+    CHECK(park_attach_next_at(&q, T + 400) && q.zid == 2 && !q.cold);
+    CHECK(park_attach_zid_at(13, 6, 3, false, T + 450));
+    /* at T+900 C1 is dead, A3 is 450 ms old: behind (the hole does not end the scan) */
+    CHECK(!park_cold_admit_at(&t, T + 900));
+    uint32_t att;
+    bool behind = false;
+    park_fg_attach_at(&att, &behind, T + 900);
+    CHECK(behind);
+    CHECK(park_attach_next_at(&q, T + 900) && q.zid == 3 && !park_attach_next_at(&q, T + 900));
+    CHECK(park_cold_dead_count() == d0 + 1);
+    /* more dead ones at the tail than the scan looks at, then a plain request 800 ms old: behind; a few dead ones alone: not behind */
+    const int64_t U = 80000;
+    for (uint32_t i = 0; i < 3; i++) CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 100 + i, false, U));
+    CHECK(park_cold_admit_at(&t, U + 900));
+    for (uint32_t i = 3; i < 70; i++) CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 100 + i, false, U));
+    CHECK(park_attach_zid_at(13, 6, 4, false, U + 100));
+    CHECK(!park_cold_admit_at(&t, U + 900));
+    behind = false;
+    park_fg_attach_at(&att, &behind, U + 900);
+    CHECK(behind);
+    CHECK(park_attach_next_at(&q, U + 900) && q.zid == 4 && !q.cold && !park_attach_next_at(&q, U + 900));
+    CHECK(park_cold_dead_count() == d0 + 71 && !park_attach_pending());
+  }
   park_free(&t);
 }
 
-/* flake 137: a cold query joins a wait for its name (no request of its own) only while a request of the name lives as long as the query may wait (park_cold_join()): a store thread drops a cold
- * request older than PARK_ANSWER_BUDGET_MS unwalked, so a query that joined a request older than its own wait could lose the walk and wait out park-timeout.  The rule: a request made by an entry
- * H lives at least until H's limit_ms; one taken while alive is being walked.  park_has_wait() (the join test before) says true in the cases marked "own request" */
-static void test_cold_join(void) {
-  printf("[cold names: a query joins a request that outlives its wait, else asks its own]\n");
+/* flake 137 (review of #427): a query for a name another query waits for joins it (park_has_wait(): no request of its own, no admission).  A store thread drops a cold request older than
+ * PARK_ANSWER_BUDGET_MS unwalked, which no query that made it outlives, so when the query that made the request leaves while the request is still queued, the request is taken back and made again
+ * for the waiter that may wait longest, with its own name in its slot and the time of now (park_release(): cold_hand_over(), store.cold_page.rejoin).  A cold request still to be made passes with
+ * the other's slot written with its own name (pend_abandon(): before, the slot of a lookup's entry could hold an older entry's name, which a store thread walked) */
+static int cold_ref_idx(const park_attach_req_t *q) { return (int)(q->zid & 0xFFFFFu); }   /* (the entry of a cold word: COLD_IDX_BITS) */
+static void test_cold_hand_over(void) {
+  printf("[cold names: the request of a query that leaves passes to one that waits]\n");
   park_table_t t;
   CHECK(park_init(&t, 64));
   park_set_worker(&t, 11);
@@ -1382,46 +1424,124 @@ static void test_cold_join(void) {
   memset(pay, 0x5A, sizeof(pay));
   udp_ipc_t ipc = mk_ipc(3);
   park_attach_req_t q;
-  CHECK(!park_cold_join(&t, "default", "j.test.", 1000, 1800));                             /* (nobody waits) */
-  /* H parks at 1000 (limit 1800) and makes the name's request */
+  uint64_t a0, s0, sh0, a1, s1, sh1;
+  park_cold_counts(&a0, &s0, &sh0);
+  const uint64_t rj0 = park_cold_rejoin_count(), d0 = park_cold_dead_count();
+  /* H makes the request of the name; K1 and K2 come later and join it (the callers' test: park_has_wait()) */
   const int32_t h = park_udp(&t, 1000, 800, "default", "j.test.", 3, &ipc, pay, 40);
   CHECK(h >= 0);
   t.e[h].cold = 1;                                                                          /* (as the worker's cold_ask()) */
-  CHECK(park_cold_ask(&t, h, 5, "default", "j.test.", true) == 1);
-  CHECK(t.e[h].cold_req == 1);
-  CHECK(park_cold_join(&t, "default", "j.test.", 1000, 1800));                              /* (the same limit: the request outlives the wait) */
-  CHECK(park_cold_join(&t, "default", "j.test.", 1300, 1700));                              /* (a query read late: a shorter budget) */
-  CHECK(park_has_wait(&t, "default", "j.test.") && !park_cold_join(&t, "default", "j.test.", 1300, 2100));   /* own request: queued, may be dead from 1801 */
-  CHECK(!park_cold_join(&t, "default", "j.test.", 1300, 1801));                             /* own request (by 1 ms) */
-  /* a joined entry has no request: it changes nothing */
-  const int32_t jn = park_udp(&t, 1300, 800, "default", "j.test.", 3, &ipc, pay, 40);
-  CHECK(jn >= 0);
-  t.e[jn].cold = 1;
-  CHECK(park_cold_ask(&t, jn, 5, "default", "j.test.", false) == 1 && t.e[jn].cold_req == 0);
-  CHECK(!park_cold_join(&t, "default", "j.test.", 1300, 2100));                             /* own request */
-  CHECK(!park_cold_join(&t, "other", "j.test.", 1300, 1700) && !park_cold_join(&t, "default", "k.test.", 1300, 1700));   /* (another key) */
-  /* the request taken by a store thread while alive: its walk wakes the name, so a later query joins until H's limit; after it the take may have been a drop (dead) */
-  CHECK(park_attach_next(&q) && q.cold && q.worker == 11 && strcmp(q.zone, "j.test.") == 0);
-  CHECK(park_cold_join(&t, "default", "j.test.", 1300, 2100));
-  CHECK(park_cold_join(&t, "default", "j.test.", 1800, 2600));
-  CHECK(!park_cold_join(&t, "default", "j.test.", 1801, 2601));                             /* own request */
-  /* H gone (its time was up): only the joined entry waits, with no request: own request (park_has_wait() still says true) */
+  CHECK(park_cold_ask(&t, h, 5, "default", "j.test.", true) == 1 && t.e[h].cold_req == 1);
+  CHECK(park_has_wait(&t, "default", "j.test."));
+  const int32_t k1 = park_udp(&t, 1300, 800, "default", "j.test.", 3, &ipc, pay, 40);
+  const int32_t k2 = park_udp(&t, 1500, 800, "default", "j.test.", 3, &ipc, pay, 40);
+  CHECK(k1 >= 0 && k2 >= 0);
+  t.e[k1].cold = t.e[k2].cold = 1;
+  CHECK(park_cold_ask(&t, k1, 5, "default", "j.test.", false) == 1 && park_cold_ask(&t, k2, 5, "default", "j.test.", false) == 1);
+  CHECK(!t.e[k1].cold_req && !t.e[k2].cold_req);
+  /* H leaves (its time is up) while its request is queued: the request is taken back and made for K2 (the latest limit), counted; still one request of the name, one hand-off */
+  CHECK(park_expire(&t, 1800) == 1 && park_next_done(&t) == &t.e[h] && t.e[h].state == PARK_TIMEOUT);
+  CHECK(park_cold_rejoin_count() == rj0);                                                   /* (H's request passes when H is released, after its answer or drop) */
   park_release(&t, &t.e[h]);
-  const uint64_t rj0 = park_cold_rejoin_count();
-  CHECK(park_has_wait(&t, "default", "j.test.") && !park_cold_join(&t, "default", "j.test.", 1300, 1700));
-  CHECK(park_cold_rejoin_count() == rj0 + 1);                                               /* (counted: an entry waited) */
-  CHECK(!park_cold_join(&t, "default", "none.test.", 1300, 1700) && park_cold_rejoin_count() == rj0 + 1);   /* (nobody waits: a first ask, not counted) */
-  /* a request still to be made (a full ring left it pending): made at or after now, it outlives any wait that starts now */
-  const int32_t p = park_udp(&t, 2000, 800, "default", "p.test.", 3, &ipc, pay, 40);
-  CHECK(p >= 0);
-  t.e[p].cold = 1;
-  park_pending_set(&t, &t.e[p], PARK_PEND_COLD, 0, 0);
-  CHECK(park_cold_join(&t, "default", "p.test.", 2500, 3300));
-  /* a wait that is not a cold walk's (a lookup of the name): joined as before */
-  const int32_t l = park_udp(&t, 2000, 800, "default", "l.test.", 3, &ipc, pay, 40);
-  CHECK(l >= 0);
-  CHECK(park_cold_join(&t, "default", "l.test.", 2500, 3300));
-  CHECK(!park_attach_next(&q));
+  CHECK(park_cold_rejoin_count() == rj0 + 1 && t.e[k2].cold_req == 1 && !t.e[k1].cold_req);
+  park_cold_counts(&a1, &s1, &sh1);
+  CHECK(a1 == a0 + 1 && s1 == s0);
+  CHECK(park_attach_next(&q) && q.cold && q.worker == 11 && q.sview == 5 && cold_ref_idx(&q) == k2 && strcmp(q.view, "default") == 0 && strcmp(q.zone, "j.test.") == 0);
+  CHECK(!park_attach_next(&q));                                                             /* (H's word is gone) */
+  /* K2's request was taken (its walk wakes the name): K2 leaves, nothing is made again */
+  park_release(&t, &t.e[k2]);
+  CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next(&q) && !t.e[k1].cold_req);
+  park_release(&t, &t.e[k1]);                                                               /* (no request of its own: nothing) */
+  CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_pending());
+  /* the worker comes late: H's request was dropped as dead (older than PARK_ANSWER_BUDGET_MS) before H was released: it is made again for K as well */
+  {
+    const int32_t hh = park_udp(&t, 3000, 800, "default", "late.test.", 3, &ipc, pay, 40);
+    const int32_t k = park_udp(&t, 3100, 800, "default", "late.test.", 3, &ipc, pay, 40);
+    CHECK(hh >= 0 && k >= 0);
+    t.e[hh].cold = t.e[k].cold = 1;
+    CHECK(park_cold_ask(&t, hh, 5, "default", "late.test.", true) == 1 && park_cold_ask(&t, k, 5, "default", "late.test.", false) == 1);
+    t.e[hh].cold_t = (uint16_t)((t.e[hh].cold_t - (PARK_ANSWER_BUDGET_MS + 100) / 4) & 0x3FFFu);      /* (made 900 ms ago by the worker's clock) */
+    CHECK(!park_attach_next_at(&q, mono_ms() + PARK_ANSWER_BUDGET_MS + 100) && park_cold_dead_count() == d0 + 1);
+    park_release(&t, &t.e[hh]);
+    CHECK(park_cold_rejoin_count() == rj0 + 2 && t.e[k].cold_req == 1);
+    CHECK(park_attach_next(&q) && q.cold && cold_ref_idx(&q) == k && strcmp(q.zone, "late.test.") == 0 && !park_attach_next(&q));
+    park_release(&t, &t.e[k]);
+  }
+  /* nothing passes: no other waiter (the request stays, walked as before); another waiter with a request of its own; a waiter with another request pending */
+  {
+    const int32_t x = park_udp(&t, 4000, 800, "default", "x.test.", 3, &ipc, pay, 40);
+    CHECK(x >= 0);
+    t.e[x].cold = 1;
+    CHECK(park_cold_ask(&t, x, 5, "default", "x.test.", true) == 1);
+    park_release(&t, &t.e[x]);
+    CHECK(park_cold_rejoin_count() == rj0 + 2 && park_attach_next(&q) && strcmp(q.zone, "x.test.") == 0 && !park_attach_next(&q));
+    const int32_t y1 = park_udp(&t, 4000, 800, "default", "y.test.", 3, &ipc, pay, 40);
+    const int32_t y2 = park_udp(&t, 4100, 800, "default", "y.test.", 3, &ipc, pay, 40);
+    CHECK(y1 >= 0 && y2 >= 0);
+    t.e[y1].cold = t.e[y2].cold = 1;
+    CHECK(park_cold_ask(&t, y1, 5, "default", "y.test.", true) == 1 && park_cold_ask(&t, y2, 5, "default", "y.test.", true) == 1);
+    park_release(&t, &t.e[y1]);
+    CHECK(park_cold_rejoin_count() == rj0 + 2);
+    CHECK(park_attach_next(&q) && strcmp(q.zone, "y.test.") == 0 && cold_ref_idx(&q) == y1);   /* (y1's word stays, its slot not written again yet) */
+    CHECK(park_attach_next(&q) && strcmp(q.zone, "y.test.") == 0 && cold_ref_idx(&q) == y2 && !park_attach_next(&q));
+    park_release(&t, &t.e[y2]);
+    const int32_t z = park_udp(&t, 4000, 800, "default", "z.test.", 3, &ipc, pay, 40);
+    const int32_t zl = park_udp(&t, 4100, 800, "default", "z.test.", 3, &ipc, pay, 40);
+    CHECK(z >= 0 && zl >= 0);
+    t.e[z].cold = 1;
+    CHECK(park_cold_ask(&t, z, 5, "default", "z.test.", true) == 1);
+    park_pending_set(&t, &t.e[zl], PARK_PEND_LOOKUP, 0, 0);                                  /* (a lookup's request a full ring left pending) */
+    park_release(&t, &t.e[z]);
+    CHECK(park_cold_rejoin_count() == rj0 + 2 && t.e[zl].pend == PARK_PEND_LOOKUP && !t.e[zl].cold_req);
+    CHECK(park_attach_next(&q) && cold_ref_idx(&q) == z && !park_attach_next(&q));
+    park_release(&t, &t.e[zl]);
+  }
+  /* a full ring: the request taken back is made for the waiter later (pending, park_ask_again() pushes it) */
+  {
+    CHECK(park_attach_zid_at(11, 6, 1, false, 0));                                           /* (one before it: the request is not at the tail) */
+    const int32_t f = park_udp(&t, 5000, 800, "default", "full.test.", 3, &ipc, pay, 40);
+    const int32_t fk = park_udp(&t, 5100, 800, "default", "full.test.", 3, &ipc, pay, 40);
+    CHECK(f >= 0 && fk >= 0);
+    t.e[f].cold = t.e[fk].cold = 1;
+    CHECK(park_cold_ask(&t, f, 5, "default", "full.test.", true) == 1 && park_cold_ask(&t, fk, 5, "default", "full.test.", false) == 1);
+    for (int i = 2; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid_at(11, 6, (uint32_t)i, false, 0));
+    CHECK(!park_attach_room(11));
+    park_release(&t, &t.e[f]);
+    CHECK(park_cold_rejoin_count() == rj0 + 3 && t.e[fk].pend == PARK_PEND_COLD && !t.e[fk].cold_req && t.nunsent == 1);
+    int left = 0;
+    while (park_attach_next_at(&q, 0)) {
+      CHECK(!q.cold);
+      left++;
+    }
+    CHECK(left == PARK_ATTACH_RING - 1);
+    CHECK(park_cold_push(&t, fk));
+    park_pending_done(&t, &t.e[fk]);
+    CHECK(park_attach_next(&q) && q.cold && cold_ref_idx(&q) == fk && strcmp(q.zone, "full.test.") == 0 && !park_attach_next(&q));
+    park_release(&t, &t.e[fk]);
+  }
+  /* review finding 4: a cold request still to be made passes to a lookup's entry whose slot holds an older entry's name: the slot is written with its own name, and that name is walked */
+  {
+    const int32_t p = park_udp(&t, 6000, 800, "default", "f4.test.", 3, &ipc, pay, 40);
+    CHECK(p >= 0);
+    t.e[p].cold = 1;
+    CHECK(park_cold_ask(&t, p, 5, "default", "f4.test.", false) == 1);
+    park_pending_set(&t, &t.e[p], PARK_PEND_COLD, 0, 0);                                      /* (as cold_ask() with a full ring) */
+    const int32_t x = park_udp(&t, 6000, 800, "default", "old.test.", 3, &ipc, pay, 40);
+    CHECK(x >= 0);
+    CHECK(park_cold_ask(&t, x, 5, "default", "old.test.", false) == 1);
+    park_release(&t, &t.e[x]);
+    const int32_t l = park_udp(&t, 6100, 800, "default", "f4.test.", 3, &ipc, pay, 40);      /* (a lookup of the first start that joined: the index x had, its slot old.test.) */
+    CHECK(l == x);
+    park_release(&t, &t.e[p]);
+    if (t.e[l].pend == PARK_PEND_COLD) {                                                      /* (as park_ask_again()) */
+      CHECK(park_cold_push(&t, l));
+      park_pending_done(&t, &t.e[l]);
+    }
+    CHECK(park_attach_next(&q) && q.cold && q.sview == 5 && cold_ref_idx(&q) == l && strcmp(q.zone, "f4.test.") == 0 && strcmp(q.view, "default") == 0);
+    CHECK(!park_attach_next(&q));
+    park_release(&t, &t.e[l]);
+  }
+  CHECK(!park_attach_pending());
   park_free(&t);
 }
 
@@ -2187,7 +2307,7 @@ int main(int argc, char **argv) {
   test_attach_ring();
   test_attach_adopt();
   test_cold_handoff();
-  test_cold_join();
+  test_cold_hand_over();
   test_fg_attach();
   test_fg_count();
   test_attach_shed_order();
