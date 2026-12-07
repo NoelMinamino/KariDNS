@@ -888,7 +888,7 @@ static bool att_cold_lost(uint64_t v, int64_t now_ms) {
 /* ... and it is dropped unwalked (dead) only once it is older than PARK_COLD_DEAD_MS: the 1 s from the receipt within which an answer is still in time (PARK_ANSWER_BUDGET_MS and the reply
  * admission's REPLY_ADMIT_MS, dns_park.h), counted from the request, which is made at or after the park and so after the receipt: past it no query can be answered in time by its walk.  Between
  * the two its query may still be parked: the worker passes a deadline at its next round, and it reads the wakes before it expires the entries (park_service()), so a walk taken then may still
- * answer it (pc101, review of #427: with the drop at PARK_ANSWER_BUDGET_MS one query of 0.9x was lost so, dead 1 and park time-out 1, in 1 of 30 runs on 2 busy CPUs) */
+ * answer it */
 static bool att_cold_dead(uint64_t v, int64_t now_ms) { return att_cold_lost(v, now_ms) && att_age_ms(v, now_ms) > PARK_COLD_DEAD_MS; }
 /* (PARK_ATT_FIFO_EVERY is not a second threshold but a fairness ratio: while behind, one take in eight is still the oldest request, so that a request whose queries keep waiting (a busy zone's, on
  * the attach path, which has no admission) is never left behind for good; tests/test_park.c test_attach_shed_order() checks it: the oldest comes out once in PARK_ATT_FIFO_EVERY takes) */
