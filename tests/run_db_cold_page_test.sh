@@ -93,8 +93,15 @@ waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0;
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 queue_empty() { [ "$(sf store.attach.queued)" = 0 ]; }
 jv() { sed -n "s/.*\"$2\":\([0-9.]*\).*/\1/p" "$1" | head -1; }
-snap() { for k in cold_page.handed_off cold_page.stale cold_page.walks cold_page.shed_admit attach.shed cold.fetch; do eval "$1_$(echo $k | tr . _)=\$(sf store.$k)"; done; }
+ipf() { $KA ipcstats 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+snap() {
+    for k in cold_page.handed_off cold_page.stale cold_page.walks cold_page.shed_admit cold_page.dead attach.shed park.drop.timeout cold.fetch; do eval "$1_$(echo $k | tr . _)=\$(sf store.$k)"; done
+    eval "$1_admit_paused=\$(ipf ipc.worker.admit.paused) $1_admit_stale=\$(ipf ipc.worker.admit.dropped_stale)"
+}
 d() { eval "echo \$((\${$2_$3:-0} - \${$1_$3:-0}))"; }
+# what a phase between the snaps A and B dropped, and where (flake 137): queries refused at the cold admission, cold requests dropped as dead and walks shed,
+# park time-outs, the walks against the names handed off, and the reply admission's pauses and stale drops
+diag() { echo "shed_admit=$(d $1 $2 cold_page_shed_admit) dead=$(d $1 $2 cold_page_dead) attach_shed=$(d $1 $2 attach_shed) park_timeout=$(d $1 $2 park_drop_timeout) walks=$(d $1 $2 cold_page_walks) handed_off=$(d $1 $2 cold_page_handed_off) admit_paused=$(d $1 $2 admit_paused) admit_stale=$(d $1 $2 admit_stale)"; }
 
 echo "== the first fill"
 conf "memory-limit 4g;"
@@ -123,16 +130,17 @@ for step in "half $((CEIL / 2))" "near $((CEIL * 9 / 10))"; do
     set -- $step
     snap A; load "$1" "$2" "$SECS"; waitfor 30 queue_empty; snap B
     st="handed_off=$(d A B cold_page_handed_off) walks=$(d A B cold_page_walks) shed=$(d A B attach_shed) stale=$(d A B cold_page_stale)"
-    [ "${SENT:-0}" -gt 0 ] && [ "${COMP:-0}" = "$SENT" ] && [ "${LATE:-1}" = 0 ] && pass "$1 ($2 a second): every query answered in time ($st)" || fail "$1 ($2 a second): $COMP of $SENT answered in time, $LATE late ($st)"
+    dg=$(diag A B)
+    [ "${SENT:-0}" -gt 0 ] && [ "${COMP:-0}" = "$SENT" ] && [ "${LATE:-1}" = 0 ] && pass "$1 ($2 a second): every query answered in time ($st)" || fail "$1 ($2 a second): $COMP of $SENT answered in time, $LATE late ($dg)"
     [ "$(d A B cold_page_handed_off)" -gt 0 ] && [ "$(d A B cold_page_walks)" -gt 0 ] && pass "$1: names were handed off and walked" || fail "$1: no hand-off ($st)"
-    [ "$(d A B attach_shed)" = 0 ] && [ "$(d A B cold_page_stale)" = 0 ] && [ "$(d A B cold_page_shed_admit)" = 0 ] && pass "$1: nothing dropped below the ceiling (no walk shed, no query refused at admission)" || fail "$1: dropped below the ceiling ($st)"
+    [ "$(d A B attach_shed)" = 0 ] && [ "$(d A B cold_page_stale)" = 0 ] && [ "$(d A B cold_page_shed_admit)" = 0 ] && pass "$1: nothing dropped below the ceiling (no walk shed, no query refused at admission)" || fail "$1: dropped below the ceiling ($dg)"
     [ "$SRVF" = 0 ] || fail "$1: $SRVF SERVFAIL"
 done
 
 echo "== a burst (3x for 2 s), then 0.5x"
-load burst $((CEIL * 3)) 2
+snap Z; load burst $((CEIL * 3)) 2
 snap A; load after $((CEIL / 2)) "$SECS"; snap B
-[ "${COMP:-0}" -ge $((SENT * 98 / 100)) ] && pass "after the burst: $COMP of $SENT answered in time (the overload left nothing behind)" || fail "after the burst: $COMP of $SENT answered in time, $LATE late (shed $(d A B attach_shed))"
+[ "${COMP:-0}" -ge $((SENT * 98 / 100)) ] && pass "after the burst: $COMP of $SENT answered in time (the overload left nothing behind)" || fail "after the burst: $COMP of $SENT answered in time, $LATE late (this phase: $(diag A B); the burst: $(diag Z A))"
 waitfor 30 queue_empty
 
 echo "== no starvation: 10x, then the same names at 0.5x"
@@ -142,8 +150,8 @@ OVERQ="$T/over.q"
 echo "    over: shed so far $(sf store.attach.shed), queued $(sf store.attach.queued)"
 waitfor 30 queue_empty && pass "the queue is empty after the overload" || fail "the queue holds $(sf store.attach.queued) slots 30 s after the overload"
 head -n $((CEIL / 2 * SECS)) "$OVERQ" > "$T/again.src"
-load again $((CEIL / 2)) "$SECS" "$T/again.src"
-[ "${SENT:-0}" -gt 0 ] && [ "${COMP:-0}" = "$SENT" ] && [ "${LATE:-1}" = 0 ] && pass "the names of the overload are answered at 0.5x ($COMP of $SENT)" || fail "the names of the overload at 0.5x: $COMP of $SENT answered in time, $LATE late"
+snap A; load again $((CEIL / 2)) "$SECS" "$T/again.src"; snap B
+[ "${SENT:-0}" -gt 0 ] && [ "${COMP:-0}" = "$SENT" ] && [ "${LATE:-1}" = 0 ] && pass "the names of the overload are answered at 0.5x ($COMP of $SENT)" || fail "the names of the overload at 0.5x: $COMP of $SENT answered in time, $LATE late ($(diag A B))"
 
 echo "== TCP and names that no zone has"
 ok=0; bad=""

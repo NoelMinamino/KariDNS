@@ -413,6 +413,7 @@ bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
 bool park_cold_push(park_table_t *t, int32_t idx);
 void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests that were torn and dropped, the cold queries not admitted (park_cold_admit()) */
+uint64_t park_cold_dead_count(void);   /* 0.7 (flake 137): the cold requests a store thread dropped unwalked because their query was certainly gone (older than PARK_ANSWER_BUDGET_MS) */
 /* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most
  * PARK_ATT_BEHIND_MS old (the budget of the newest-first order, read in the same place).  Above that the store threads are behind (a cold flood: the disk is the ceiling), and a new cold query is dropped at once and counted (store.cold_page.shed_admit), not
  * parked to be answered too late: the worker stays free for the queries it can answer (warm zones, names with no zone), and the store threads keep answering what they were given in time.  A query

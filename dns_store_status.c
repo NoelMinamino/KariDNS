@@ -704,6 +704,7 @@ static void add_extra(list_t *l) {
   U("store.cold_page.walks", x.cold_walks);
   U("store.cold_page.walks_found", x.cold_found);
   U("store.cold_page.shed_admit", x.cold_shed_admit);
+  U("store.cold_page.dead", x.cold_dead);
   {
     static const char *const hs[] = { "none", "attaching", "done", "high-mark", "off" };
     add_s(l, "store.hot.state", x.hot_state < 5 ? hs[x.hot_state] : "none");

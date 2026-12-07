@@ -849,6 +849,7 @@ static _Atomic uint32_t g_attach_rr;
 static _Atomic uint32_t g_attach_turn;                   /* the takes from the rings: one in PARK_ATT_FIFO_EVERY takes the oldest request */
 static _Atomic int g_attach_wmax;                        /* the highest worker that asked, plus one */
 static _Atomic uint64_t g_att_shed, g_att_newest;
+static _Atomic uint64_t g_cold_dead;                     /* 0.7 (flake 137): cold requests dropped unwalked as dead (att_cold_dead()) */
 
 static int64_t att_now_ms(void) {
   struct timespec ts;
@@ -860,6 +861,18 @@ static int64_t att_now_ms(void) {
 static uint64_t att_age_ms(uint64_t v, int64_t now_ms) { return ((((uint64_t)now_ms >> 2) - ((v >> ATT_V_TSHIFT) & ATT_V_TMASK)) & ATT_V_TMASK) << 2; }
 /* the store threads are behind on this ring: its oldest request (the word v) waits longer than the one budget (PARK_ATT_BEHIND_MS: the newest-first takes, the admission of cold names) */
 static bool att_behind(uint64_t v, int64_t now_ms) { return att_age_ms(v, now_ms) > PARK_ATT_BEHIND_MS; }
+/* 0.7 (flake 137): a cold name's request older than PARK_ANSWER_BUDGET_MS has lost the query that made it.  The request is made when or after its query parks (park_cold_ask(), or
+ * park_cold_push() later for a full ring), and no parked query waits longer than PARK_ANSWER_BUDGET_MS from its park (park_take(): limit_ms; park-timeout is held to it, park_timeout_effective()),
+ * so its asker is gone, whatever park-timeout is configured.  It is dropped unwalked where a store thread meets it at the tail, and it does not make a ring "behind" (att_ring_behind()): after
+ * a cold flood the store threads took the newest first, the requests of the flood's queries stayed at the tail older than PARK_ATT_BEHIND_MS, and every cold query of the calm load after it was
+ * dropped at admission until they were walked one in PARK_ATT_FIFO_EVERY takes (tests/run_db_cold_page_test.sh "after the burst": 250 of 2000 dropped, store.cold_page.shed_admit, while ~650
+ * walks of the flood's names ran for nobody; planning/results gap3w).  A query that joined the name later (park_cold_ask() with ask false: no request of its own) and still waits loses that
+ * walk; it ends at its park-timeout, as when its walk is not reached in time.  Not for requests with a claim (att_nobody_waits() knows those exactly), without one (a group's shared claim
+ * bit: whether one still waits cannot be told) or for an adopt (no query made it) */
+static bool att_cold_dead(uint64_t v, int64_t now_ms) {
+  const uint16_t sv = (uint16_t)(v >> 32);
+  return (sv & (PARK_ATT_COLD | PARK_ATT_ADOPT)) == PARK_ATT_COLD && att_age_ms(v, now_ms) > PARK_ANSWER_BUDGET_MS;
+}
 /* (PARK_ATT_FIFO_EVERY is not a second threshold but a fairness ratio: while behind, one take in eight is still the oldest request, so that a request whose queries keep waiting (a busy zone's, on
  * the attach path, which has no admission) is never left behind for good; tests/test_park.c test_attach_shed_order() checks it: the oldest comes out once in PARK_ATT_FIFO_EVERY takes) */
 
@@ -1073,13 +1086,17 @@ void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit) {
 /* 0.7: the store threads are behind on ring r: its oldest live request (at the settled tail) waits longer than the one budget (att_behind(), PARK_ATT_BEHIND_MS).  The one test of "behind" for a
  * ring: the cold admission (park_cold_admit_at()) and the foreground pressure of the fill (park_fg_attach()) both ask it.  *queued: the slots between the tail and the head (an upper bound of the
  * requests that wait: a slot that a newest-first take left behind the tail is counted until the next settle) */
+#define ATT_DEAD_SCAN 64u               /* the dead cold requests att_ring_behind() looks past at the tail at the most (a store thread drops them as it meets them: att_ring_take()) */
 static bool att_ring_behind(att_ring_t *r, int64_t now_ms, uint32_t *queued) {
   uint32_t head;
   const uint32_t tail = att_ring_settle(r, &head);
   if (queued) *queued = head - tail;
-  if (tail == head) return false;
-  const uint64_t o = atomic_load_explicit(&r->q[tail % PARK_ATTACH_RING], memory_order_acquire);
-  return (o & ATT_V_LIVE) && att_behind(o, now_ms);                 /* (a slot taken meanwhile: not behind) */
+  for (uint32_t p = tail, k = 0; p != head && k < ATT_DEAD_SCAN; p++, k++) {
+    const uint64_t o = atomic_load_explicit(&r->q[p % PARK_ATTACH_RING], memory_order_acquire);
+    if (!(o & ATT_V_LIVE)) return false;                            /* (a slot taken meanwhile: not behind) */
+    if (!att_cold_dead(o, now_ms)) return att_behind(o, now_ms);    /* (flake 137: the oldest request that may still have its query decides) */
+  }
+  return false;                                                     /* (empty, or only dead ones looked at) */
 }
 
 bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
@@ -1090,6 +1107,7 @@ bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
   return false;
 }
 bool park_cold_admit(const park_table_t *t) { return park_cold_admit_at(t, att_now_ms()); }
+uint64_t park_cold_dead_count(void) { return atomic_load_explicit(&g_cold_dead, memory_order_relaxed); }
 
 /* 0.7 (plan A, the foreground pressure of the fill): the attach requests that a query waits for (*att: g_att_fg, C8; background ones are not counted, nor the slots that a newest-first take left behind a
  * tail) and whether the store threads are behind on some ring (*behind: att_ring_behind(), the same test as the cold admission).  Lock-free: the loads of the readers that exist, and the tail settle
@@ -1203,7 +1221,7 @@ static bool att_ring_take(att_ring_t *r, int64_t now_ms, bool oldest, uint64_t *
     if (!(o & ATT_V_LIVE)) continue;                     /* (taken meanwhile) */
     uint64_t v = 0;
     bool newest = false;
-    if (oldest || !att_behind(o, now_ms) || att_nobody_waits(o)) {
+    if (oldest || !att_behind(o, now_ms) || att_nobody_waits(o) || att_cold_dead(o, now_ms)) {
       if (!att_slot_take(r, tail, &v)) continue;
     } else {                                             /* the store threads are behind: the newest request, looked for in the last ATT_SCAN_MAX slots (taken ones are skipped), else the oldest */
       const uint32_t stop = head - tail > ATT_SCAN_MAX ? head - ATT_SCAN_MAX : tail;
@@ -1212,6 +1230,10 @@ static bool att_ring_take(att_ring_t *r, int64_t now_ms, bool oldest, uint64_t *
     }
     if (att_nobody_waits(v)) {
       atomic_fetch_add_explicit(&g_att_shed, 1, memory_order_relaxed);
+      continue;
+    }
+    if (att_cold_dead(v, now_ms)) {                      /* (flake 137: not walked) */
+      atomic_fetch_add_explicit(&g_cold_dead, 1, memory_order_relaxed);
       continue;
     }
     if (newest) atomic_fetch_add_explicit(&g_att_newest, 1, memory_order_relaxed);

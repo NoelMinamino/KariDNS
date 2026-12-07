@@ -1346,6 +1346,27 @@ static void test_cold_handoff(void) {
     CHECK(park_attach_next_at(&q, 50000 + 100) && q.zid == 77 && !q.cold);
     CHECK(!park_attach_next_at(&q, 50000 + 100) && park_cold_admit_at(&t, 50000 + 5000));     /* (taken: the ring keeps no promise any more) */
   }
+  /* flake 137: a cold request older than PARK_ANSWER_BUDGET_MS has lost its query: it does not make the ring behind (the next request decides) and a store thread drops it unwalked,
+   * counted (store.cold_page.dead); younger, it counts as before.  (A cold word made here directly: only its flags and its time matter until it is walked) */
+  {
+    uint64_t a0, st0, sh0, a1, st1, sh1;
+    const uint64_t d0 = park_cold_dead_count();
+    park_cold_counts(&a0, &st0, &sh0);
+    CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 1, false, 60000));
+    CHECK(park_attach_zid_at(13, 6, 78, false, 60000 + 700));
+    CHECK(!park_cold_admit_at(&t, 60000 + 400));                                          /* (the cold one, 400 ms: may still have its query) */
+    CHECK(park_cold_admit_at(&t, 60000 + PARK_ANSWER_BUDGET_MS + 100));                    /* (900 ms: dead; the next one is 200 ms old) */
+    CHECK(!park_cold_admit_at(&t, 60000 + 700 + PARK_ATT_BEHIND_MS + 100));                /* (the live one is behind in its turn) */
+    park_cold_counts(&a1, &st1, &sh1);
+    CHECK(sh1 == sh0 + 2);
+    CHECK(park_attach_next_at(&q, 60000 + PARK_ANSWER_BUDGET_MS + 100) && q.zid == 78 && !q.cold);   /* (the dead one dropped on the way, unread) */
+    CHECK(park_cold_dead_count() == d0 + 1);
+    CHECK(!park_attach_next_at(&q, 60000 + PARK_ANSWER_BUDGET_MS + 100) && !park_attach_pending());
+    /* an adopt is never dead by age (no query made it); it is taken as before */
+    CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | PARK_ATT_ADOPT | 5), 9, false, 61000));
+    CHECK(park_attach_next_at(&q, 61000 + 5000) && q.adopt && q.zid == 9);
+    CHECK(park_cold_dead_count() == d0 + 1);
+  }
   park_free(&t);
 }
 
