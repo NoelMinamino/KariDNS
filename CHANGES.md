@@ -385,6 +385,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Cold names: the queries after a cold flood are no longer refused at admission** (#PRNUM, flake 137 of run_db_cold_page_test.sh: "after the burst" answered 1948 of
+  2000). A hand-off of a cold name whose query had already left at park-timeout stayed at the tail of the worker's queue to the store threads (they take the newest
+  first while behind), so the queue still looked more than 300 ms behind after the flood and every new cold query was dropped at admission
+  (`store.cold_page.shed_admit`) while the old names were walked for nobody. A hand-off older than 800 ms (the longest a parked query waits) is now known to be
+  dead: it does not make the queue "behind", and a store thread drops it without a walk (new counter `store.cold_page.dead`). A query that comes for a name whose
+  hand-off is still queued waits with it only if that hand-off cannot become dead before the query's own time is up; otherwise it makes its own hand-off.
+
 - **WebAdmin: what a screen leaves behind when it is left, and smaller defects of the interface** (#423, follow-up audit of 0.7: F-74, F-76 to F-79, F-82 to F-91; the page only, no change of the API):
   - The reload poll of a zone page kept running when the page was left while the reload (or a commit with "update the servers") was still being answered, two authenticated requests every 5 seconds for ever: the tab never reached the idle end of the session. It stops with the page now.
   - The RRset editor stayed open over the sign-in screen after a sign-out (here, in another tab, or as another person) and then wrote its entry into the drafts the next person finds; and a person who signed in as another one (at the form after a session that merely ended, or in another tab) found the first one's drafts. The drafts and the flash now go with the person on every way another person comes in. The editor is closed with the view, and an entry cancelled while its name was being converted is not put into the draft. The "session ended" dialog stays no longer when another tab signs in or out (Cancel signed this tab out although the session was valid).

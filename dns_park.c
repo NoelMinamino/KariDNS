@@ -866,8 +866,8 @@ static bool att_behind(uint64_t v, int64_t now_ms) { return att_age_ms(v, now_ms
  * so its asker is gone, whatever park-timeout is configured.  It is dropped unwalked where a store thread meets it at the tail, and it does not make a ring "behind" (att_ring_behind()): after
  * a cold flood the store threads took the newest first, the requests of the flood's queries stayed at the tail older than PARK_ATT_BEHIND_MS, and every cold query of the calm load after it was
  * dropped at admission until they were walked one in PARK_ATT_FIFO_EVERY takes (tests/run_db_cold_page_test.sh "after the burst": 250 of 2000 dropped, store.cold_page.shed_admit, while ~650
- * walks of the flood's names ran for nobody; planning/results gap3w).  A query that joined the name later (park_cold_ask() with ask false: no request of its own) and still waits loses that
- * walk; it ends at its park-timeout, as when its walk is not reached in time.  Not for requests with a claim (att_nobody_waits() knows those exactly), without one (a group's shared claim
+ * walks of the flood's names ran for nobody).  A query that comes for the name later joins the wait (park_cold_ask() with ask false: no request of its own) only while a request of the name lives
+ * as long as it may wait, or was taken alive (park_cold_join()); otherwise it makes a request of its own.  Not for requests with a claim (att_nobody_waits() knows those exactly), without one (a group's shared claim
  * bit: whether one still waits cannot be told) or for an adopt (no query made it) */
 static bool att_cold_dead(uint64_t v, int64_t now_ms) {
   const uint16_t sv = (uint16_t)(v >> 32);
@@ -927,7 +927,8 @@ static void att_fg_dec(void) {
 
 bool park_attach_adopt(int w, uint16_t sview, uint32_t zid) { return park_attach_zid(w, (uint16_t)(sview | PARK_ATT_ADOPT), zid); }
 
-bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms) {
+/* the request is put at the head of worker w's ring; *pos (when not NULL): its position (park_cold_push(): park_cold_join() looks whether it is still there) */
+static bool att_push(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms, uint32_t *pos) {
   if (w < 0 || w >= PARK_MAX_WORKERS) return false;
   att_ring_t *r = &g_attach[w];
   int cur = atomic_load_explicit(&g_attach_wmax, memory_order_relaxed);
@@ -939,9 +940,11 @@ bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64
   atomic_store_explicit(&r->q[head % PARK_ATTACH_RING], v, memory_order_release);
   atomic_store_explicit(&r->head, head + 1, memory_order_release);
   trigger_attach();
+  if (pos) *pos = head;
   return true;
 }
 
+bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms) { return att_push(w, sview, zid, claimed, now_ms, NULL); }
 bool park_attach_zid(int w, uint16_t sview, uint32_t zid) { return park_attach_zid_at(w, sview, zid, false, att_now_ms()); }
 /* (a worker from 15 up shares the bit of its claim with the others of its group, which leave it without clearing it and drop a claim of only that bit with no request in a ring: whether one of them
  * still waits cannot be told, so its request is made as one without a claim and never dropped) */
@@ -1035,7 +1038,40 @@ bool park_cold_push(park_table_t *t, int32_t idx) {
   const uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);         /* (this worker wrote it) */
   const uint16_t sid = (uint16_t)(atomic_load_explicit(&s->w[0], memory_order_relaxed) >> 16);
   const uint64_t v = cold_word(idx, seq, sid);
-  return park_attach_zid(w, (uint16_t)(v >> 32), (uint32_t)v);
+  uint32_t pos;
+  if (!att_push(w, (uint16_t)(v >> 32), (uint32_t)v, false, att_now_ms(), &pos)) return false;
+  if (t->e && (uint32_t)idx < t->cap) {                                              /* (flake 137: where the request is, for park_cold_join()) */
+    t->e[idx].cold_req = 1;
+    t->e[idx].cold_pos = pos;
+  }
+  return true;
+}
+
+/* 0.7 (flake 137): the request of entry e (cold_req) still waits in its slot, not taken: the slot holds the word park_cold_push() made for it (its time aside) */
+static bool cold_queued(const park_table_t *t, const park_entry_t *e) {
+  const int w = t->att_w;
+  const uint32_t idx = (uint32_t)(e - t->e);
+  const cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
+  if (!tab || idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed)) return false;
+  const uint64_t seq = atomic_load_explicit(&tab[idx].seq, memory_order_relaxed);   /* (this worker wrote it) */
+  const uint16_t sid = (uint16_t)(atomic_load_explicit(&tab[idx].w[0], memory_order_relaxed) >> 16);
+  const uint64_t o = atomic_load_explicit(&g_attach[w].q[e->cold_pos % PARK_ATTACH_RING], memory_order_acquire);
+  return (o & ATT_V_LIVE) && (o & ((1ull << ATT_V_TSHIFT) - 1u)) == cold_word((int32_t)idx, seq, sid);
+}
+
+bool park_cold_join(const park_table_t *t, const char *view, const char *name, int64_t now_ms, int64_t limit_ms) {
+  size_t vl, zl;
+  if (!t->e || t->nwait == 0 || !key_fits(view, name, &vl, &zl)) return false;
+  const uint64_t key = name_key(view, name);
+  for (uint32_t r = t->bucket[key & t->bmask]; r; r = ENT(t, r)->hnext) {
+    const park_entry_t *e = ENT(t, r);
+    if (e->key != key) continue;
+    if (!e->cold || e->pend == PARK_PEND_COLD) return true;                         /* (not a cold walk's wait (as before); a request still to be made) */
+    if (!e->cold_req) continue;                                                     /* (joined: no request of its own) */
+    if (limit_ms <= e->limit_ms) return true;                                       /* (its request lives at least as long as this query may wait) */
+    if (now_ms <= e->limit_ms && !cold_queued(t, e)) return true;                   /* (taken while it was alive: the walk is on, or over and its wake on the way) */
+  }
+  return false;
 }
 
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask) {

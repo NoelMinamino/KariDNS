@@ -1370,6 +1370,58 @@ static void test_cold_handoff(void) {
   park_free(&t);
 }
 
+/* flake 137: a cold query joins a wait for its name (no request of its own) only while a request of the name lives as long as the query may wait (park_cold_join()): a store thread drops a cold
+ * request older than PARK_ANSWER_BUDGET_MS unwalked, so a query that joined a request older than its own wait could lose the walk and wait out park-timeout.  The rule: a request made by an entry
+ * H lives at least until H's limit_ms; one taken while alive is being walked.  park_has_wait() (the join test before) says true in the cases marked "own request" */
+static void test_cold_join(void) {
+  printf("[cold names: a query joins a request that outlives its wait, else asks its own]\n");
+  park_table_t t;
+  CHECK(park_init(&t, 64));
+  park_set_worker(&t, 11);
+  uint8_t pay[64];
+  memset(pay, 0x5A, sizeof(pay));
+  udp_ipc_t ipc = mk_ipc(3);
+  park_attach_req_t q;
+  CHECK(!park_cold_join(&t, "default", "j.test.", 1000, 1800));                             /* (nobody waits) */
+  /* H parks at 1000 (limit 1800) and makes the name's request */
+  const int32_t h = park_udp(&t, 1000, 800, "default", "j.test.", 3, &ipc, pay, 40);
+  CHECK(h >= 0);
+  t.e[h].cold = 1;                                                                          /* (as the worker's cold_ask()) */
+  CHECK(park_cold_ask(&t, h, 5, "default", "j.test.", true) == 1);
+  CHECK(t.e[h].cold_req == 1);
+  CHECK(park_cold_join(&t, "default", "j.test.", 1000, 1800));                              /* (the same limit: the request outlives the wait) */
+  CHECK(park_cold_join(&t, "default", "j.test.", 1300, 1700));                              /* (a query read late: a shorter budget) */
+  CHECK(park_has_wait(&t, "default", "j.test.") && !park_cold_join(&t, "default", "j.test.", 1300, 2100));   /* own request: queued, may be dead from 1801 */
+  CHECK(!park_cold_join(&t, "default", "j.test.", 1300, 1801));                             /* own request (by 1 ms) */
+  /* a joined entry has no request: it changes nothing */
+  const int32_t jn = park_udp(&t, 1300, 800, "default", "j.test.", 3, &ipc, pay, 40);
+  CHECK(jn >= 0);
+  t.e[jn].cold = 1;
+  CHECK(park_cold_ask(&t, jn, 5, "default", "j.test.", false) == 1 && t.e[jn].cold_req == 0);
+  CHECK(!park_cold_join(&t, "default", "j.test.", 1300, 2100));                             /* own request */
+  CHECK(!park_cold_join(&t, "other", "j.test.", 1300, 1700) && !park_cold_join(&t, "default", "k.test.", 1300, 1700));   /* (another key) */
+  /* the request taken by a store thread while alive: its walk wakes the name, so a later query joins until H's limit; after it the take may have been a drop (dead) */
+  CHECK(park_attach_next(&q) && q.cold && q.worker == 11 && strcmp(q.zone, "j.test.") == 0);
+  CHECK(park_cold_join(&t, "default", "j.test.", 1300, 2100));
+  CHECK(park_cold_join(&t, "default", "j.test.", 1800, 2600));
+  CHECK(!park_cold_join(&t, "default", "j.test.", 1801, 2601));                             /* own request */
+  /* H gone (its time was up): only the joined entry waits, with no request: own request (park_has_wait() still says true) */
+  park_release(&t, &t.e[h]);
+  CHECK(park_has_wait(&t, "default", "j.test.") && !park_cold_join(&t, "default", "j.test.", 1300, 1700));
+  /* a request still to be made (a full ring left it pending): made at or after now, it outlives any wait that starts now */
+  const int32_t p = park_udp(&t, 2000, 800, "default", "p.test.", 3, &ipc, pay, 40);
+  CHECK(p >= 0);
+  t.e[p].cold = 1;
+  park_pending_set(&t, &t.e[p], PARK_PEND_COLD, 0, 0);
+  CHECK(park_cold_join(&t, "default", "p.test.", 2500, 3300));
+  /* a wait that is not a cold walk's (a lookup of the name): joined as before */
+  const int32_t l = park_udp(&t, 2000, 800, "default", "l.test.", 3, &ipc, pay, 40);
+  CHECK(l >= 0);
+  CHECK(park_cold_join(&t, "default", "l.test.", 2500, 3300));
+  CHECK(!park_attach_next(&q));
+  park_free(&t);
+}
+
 /* 0.7 (plan A, C3): the attach side of the foreground pressure (park_fg_attach()) and the one test of "behind" it shares with the cold admission (att_ring_behind() under park_cold_admit_at()) */
 static _Atomic bool g_fga_stop;
 static void *fga_consumer(void *arg) {
@@ -2132,6 +2184,7 @@ int main(int argc, char **argv) {
   test_attach_ring();
   test_attach_adopt();
   test_cold_handoff();
+  test_cold_join();
   test_fg_attach();
   test_fg_count();
   test_attach_shed_order();

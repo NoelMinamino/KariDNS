@@ -94,6 +94,7 @@ typedef struct park_entry {
   uint8_t lookup;                    /* 0.7: parked for the by-name lookup of its name (park_mark_lookup()); cleared by the wake or the failure by key (the lookup's answer), kept by park_wake_all() (a wake that says nothing: the query waits again) */
   uint8_t cold;                      /* 0.7: parked for the walk of its name by a store thread (park_cold_ask()): woken, it runs as the first run of a query does for a name with no zone (the lookup of the first pass), not as one that waited for its zone */
   uint8_t azid;                      /* 0.7 store: the entry waits for the attach of the stored zone `preq` (set by park_entry_attach_zid(); cleared when the wait changes to a fetch): a store thread that cannot name the zone says "zone id X failed" */
+  uint8_t cold_req;                  /* 0.7 (flake 137): the entry made the request of its cold name (park_cold_push()), the word at position cold_pos of its worker's attach ring (park_cold_join()) */
   uint32_t gen;                      /* changes every time the entry is given out */
   uint32_t blk;                      /* the payload block: class << 31 | index */
   uint32_t hnext, wprev, wnext, dprev, dnext, uprev, unext;   /* links (index + 1, 0 = none) of the hash chain, the wheel slot, the done list, the pending list */
@@ -105,6 +106,7 @@ typedef struct park_entry {
   uint64_t key;                      /* park_name_key(view, zone) */
   uint64_t preq;                     /* PARK_PEND_ATTACH_ZID: the zone (store view << 32 | zone id) */
   uint8_t prio;                      /* PARK_PEND_FETCH: the priority to ask with (with PARK_PRIO_CLAIMED when the worker holds the claim) */
+  uint32_t cold_pos;                 /* cold_req: the position of that word in the ring (head at the push) */
   uint8_t *pl;                       /* the payload block: zone NUL, view NUL, (UDP) padding to 8, udp_ipc_t, the request */
 } park_entry_t;
 
@@ -412,6 +414,14 @@ bool park_attach_room(int w);
 bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char *name);
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
 bool park_cold_push(park_table_t *t, int32_t idx);
+/* 0.7 (flake 137): may a cold query for (view, name) that waits until limit_ms at the latest (its park + budget, park_limit()) join a query of table t that waits for the name, without a request of
+ * its own (park_cold_ask() with ask false)?  A store thread drops a cold request older than PARK_ANSWER_BUDGET_MS unwalked (dead), so a request made for an earlier query must still be alive when it
+ * is taken.  The request of an entry H is made at or after H's park and lives until PARK_ANSWER_BUDGET_MS after it, so at least until H's limit_ms (at most its park + PARK_ANSWER_BUDGET_MS).
+ * true: an entry of the name waits for something that is not a cold walk (a lookup), or with its cold request still to be made (pending: made at or after now), or with a request in the ring that
+ * lives past limit_ms (limit_ms <= H's limit_ms), or with a request a store thread took already while it was alive (no longer in its slot, and now <= H's limit_ms: the walk is on and wakes the
+ * name).  false: none waits, or every request of the name may be dead before limit_ms while it is not taken yet: the query hands the name off itself (a new request, through park_cold_admit()).
+ * The worker alone calls it (its own table; one load of a ring slot) */
+bool park_cold_join(const park_table_t *t, const char *view, const char *name, int64_t now_ms, int64_t limit_ms);
 void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests that were torn and dropped, the cold queries not admitted (park_cold_admit()) */
 uint64_t park_cold_dead_count(void);   /* 0.7 (flake 137): the cold requests a store thread dropped unwalked because their query was certainly gone (older than PARK_ANSWER_BUDGET_MS) */
 /* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most

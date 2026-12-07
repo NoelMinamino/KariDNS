@@ -3825,7 +3825,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
  * of a fault that holds the worker for the disk (on the 8-CPU Xeon test server with 100M zones, four workers that took those faults one by one were the whole ceiling of the cold queries: 6.9k a second, and above it the
  * queries waited past their clients' time-out).  The query is parked by its name (the key of a lookup: the view and the name, lookup_name()) and the name is handed to the store threads (park_cold_ask()):
  * one of them walks it, taking the faults on its own thread (several at once), and wakes the name; the query runs again with faults allowed (once: it has waited) and is answered from what the walk
- * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first), the newest-first
+ * brought in, or parks for the attach of its zone as any query for a zone out of memory.  One hand-off per name per worker (the queries that come for the name meanwhile join the first, while its request lives as long as they may wait: park_cold_join()), the newest-first
  * order of the store threads applies when they are behind, park-timeout ends every wait, and a query that cannot be parked is dropped and counted (no answer, no SERVFAIL), as a cold query is. */
 static void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined) {
   park_entry_t *e = &pt->e[pi];
@@ -3845,7 +3845,7 @@ static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_
     park_cnt_note(PARK_CNT_ZONE_TIMEOUT);
     return -1;
   }
-  const bool joined = park_has_wait(w->park, view->name, lname);
+  const bool joined = park_cold_join(w->park, view->name, lname, now, now + budget);   /* (flake 137: only a wait whose request lives as long as this query may wait) */
   if (!joined && !park_cold_admit(w->park)) return -1;   /* (0.7: the store threads are behind: dropped now, counted (store.cold_page.shed_admit), rather than answered after its client gave up) */
   const uint64_t full0 = w->park->n_full;
   const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
@@ -5800,7 +5800,7 @@ process_tcp_client: ;
               const int64_t pnow = park_now_ms();
               uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
               if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, pel.sview, route.view->name, lname)) {
-                const bool joined = park_has_wait(&park, route.view->name, lname);
+                const bool joined = park_cold_join(&park, route.view->name, lname, pnow, pnow + PARK_ANSWER_BUDGET_MS);   /* (flake 137: as udp_park_cold(); park_tcp()'s limit) */
                 if (!joined && !park_cold_admit(&park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
                   tcp_drop_message(ctx_tcp);
                   rcu_reader_exit(ctx);
