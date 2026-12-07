@@ -1273,6 +1273,8 @@ static void *as_consumer(void *arg) {
   }
 }
 
+extern void park_test_turn_newest(void);   /* (dns_park.c, KARIDNS_UNIT_TEST: the next take is not the one in PARK_ATT_FIFO_EVERY that takes the oldest) */
+
 /* 0.7: the hand-off of a cold name (dns_park.h park_cold_ask()): the name goes through the worker's table of names and a word of its attach ring; a store thread reads it back whole; a slot that
  * the worker wrote again since the word was made drops the old word (counted); a joined entry writes its slot without a request, and a pending request that passes to it reads it; a full ring
  * leaves the request to park_cold_push() */
@@ -1355,10 +1357,14 @@ static void test_cold_handoff(void) {
     CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 1, false, 60000));
     CHECK(park_attach_zid_at(13, 6, 78, false, 60000 + 700));
     CHECK(!park_cold_admit_at(&t, 60000 + 400));                                          /* (the cold one, 400 ms: may still have its query) */
-    CHECK(park_cold_admit_at(&t, 60000 + PARK_ANSWER_BUDGET_MS + 100));                    /* (900 ms: lost; the next one is 200 ms old) */
+    CHECK(!park_cold_admit_at(&t, 60000 + PARK_ANSWER_BUDGET_MS + 100));                   /* (900 ms: lost, but nothing of the ring was taken in time lately: behind, below) */
+    CHECK(park_attach_zid_at(13, 6, 79, false, 60000 + 850));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, 60000 + 860) && q.zid == 79);                           /* (taken 10 ms after it was made: the store threads keep up with what comes) */
+    CHECK(park_cold_admit_at(&t, 60000 + PARK_ANSWER_BUDGET_MS + 100));                    /* (now the lost one is looked past; the next one is 200 ms old) */
     CHECK(!park_cold_admit_at(&t, 60000 + 700 + PARK_ATT_BEHIND_MS + 100));                /* (the live one is behind in its turn) */
     park_cold_counts(&a1, &st1, &sh1);
-    CHECK(sh1 == sh0 + 2);
+    CHECK(sh1 == sh0 + 3);
     CHECK(park_attach_next_at(&q, 60000 + PARK_COLD_DEAD_MS + 100) && q.zid == 78 && !q.cold);   /* (1100 ms: the dead one dropped on the way, unread) */
     CHECK(park_cold_dead_count() == d0 + 1);
     CHECK(!park_attach_next_at(&q, 60000 + PARK_COLD_DEAD_MS + 100) && !park_attach_pending());
@@ -1372,21 +1378,15 @@ static void test_cold_handoff(void) {
   {
     const int64_t T = 70000;
     const uint64_t d0 = park_cold_dead_count();
-    /* the turn of the takes (one in PARK_ATT_FIFO_EVERY takes the oldest): find it, so that the take below is a newest-first one (three takes a round: every turn is met) */
-    bool synced = false;
-    for (int k = 0; k < 2 * PARK_ATT_FIFO_EVERY && !synced; k++) {
-      CHECK(park_attach_zid_at(13, 6, 31, false, T) && park_attach_zid_at(13, 6, 32, false, T));
-      CHECK(park_attach_next_at(&q, T + 400));
-      synced = q.zid == 31;
-      CHECK(park_attach_next_at(&q, T + 400) && q.zid == (synced ? 32u : 31u));
-      if (!synced) CHECK(!park_attach_next_at(&q, T + 400));
-    }
-    CHECK(synced);
-    /* a cold request C1 and a plain A2 made at T; at T+400 the store threads are behind: the newest (A2) is taken, a hole after C1; A3 comes at T+450 */
+    /* a cold request C1 and a plain A2 made at T; at T+400 the store threads are behind: the newest (A2) is taken (a newest-first take: park_test_turn_newest()), a hole after C1; A3 comes
+     * at T+450; A4 made at T+880 is taken at T+890, in time (the lost C1 is looked past below) */
     CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 1, false, T) && park_attach_zid_at(13, 6, 2, false, T));
+    park_test_turn_newest();
     CHECK(park_attach_next_at(&q, T + 400) && q.zid == 2 && !q.cold);
-    CHECK(park_attach_zid_at(13, 6, 3, false, T + 450));
-    /* at T+900 C1 is dead, A3 is 450 ms old: behind (the hole does not end the scan) */
+    CHECK(park_attach_zid_at(13, 6, 3, false, T + 450) && park_attach_zid_at(13, 6, 5, false, T + 880));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, T + 890) && q.zid == 5);
+    /* at T+900 C1 is lost, A3 is 450 ms old: behind (the hole does not end the scan) */
     CHECK(!park_cold_admit_at(&t, T + 900));
     uint32_t att;
     bool behind = false;
@@ -1394,9 +1394,12 @@ static void test_cold_handoff(void) {
     CHECK(behind);
     CHECK(park_attach_next_at(&q, T + PARK_COLD_DEAD_MS + 100) && q.zid == 3 && !park_attach_next_at(&q, T + PARK_COLD_DEAD_MS + 100));
     CHECK(park_cold_dead_count() == d0 + 1);
-    /* more dead ones at the tail than the scan looks at, then a plain request 800 ms old: behind; a few dead ones alone: not behind */
+    /* more dead ones at the tail than the scan looks at, then a plain request 800 ms old: behind; a few dead ones alone while the store threads take what comes in time: not behind */
     const int64_t U = 80000;
     for (uint32_t i = 0; i < 3; i++) CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 100 + i, false, U));
+    CHECK(park_attach_zid_at(13, 6, 6, false, U + 880));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, U + 890) && q.zid == 6);
     CHECK(park_cold_admit_at(&t, U + 900));
     for (uint32_t i = 3; i < 70; i++) CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 100 + i, false, U));
     CHECK(park_attach_zid_at(13, 6, 4, false, U + 100));
@@ -1406,6 +1409,34 @@ static void test_cold_handoff(void) {
     CHECK(behind);
     CHECK(park_attach_next_at(&q, U + PARK_COLD_DEAD_MS + 100) && q.zid == 4 && !q.cold && !park_attach_next_at(&q, U + PARK_COLD_DEAD_MS + 100));
     CHECK(park_cold_dead_count() == d0 + 71 && !park_attach_pending());
+  }
+  /* review of #427 (its scenario d: a starved worker, or store threads that wait for the disk): lost requests alone in the ring look the same after a
+   * flood that the store threads have left behind (a) and when they do not keep up (b).  (b) a worker that last ran 900 ms ago: only lost requests of its last run, and the store threads took
+   * nothing of the ring in time since: behind; a take of an old request changes nothing.  (a) a request made 10 ms before it is taken: the store threads keep up with what comes, the lost ones are
+   * looked past, a new cold query is admitted; with nothing taken in time for longer than PARK_ATT_BEHIND_MS it is behind again, and once the store threads drop the dead ones it is empty */
+  {
+    const int64_t V = 90000;
+    const uint64_t d0 = park_cold_dead_count();
+    uint32_t att;
+    bool behind = false;
+    for (uint32_t i = 0; i < 5; i++) CHECK(park_attach_zid_at(13, (uint16_t)(PARK_ATT_COLD | 5), 200 + i, false, V));
+    CHECK(!park_cold_admit_at(&t, V + 900));                                                  /* (b) */
+    park_fg_attach_at(&att, &behind, V + 900);
+    CHECK(behind);
+    CHECK(park_attach_zid_at(13, 6, 7, false, V + 100));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, V + 880) && q.zid == 7);                                   /* (780 ms after it was made: not in time) */
+    CHECK(!park_cold_admit_at(&t, V + 900));
+    CHECK(park_attach_zid_at(13, 6, 8, false, V + 890));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, V + 900) && q.zid == 8);                                   /* (a) */
+    CHECK(park_cold_admit_at(&t, V + 900));
+    behind = true;
+    park_fg_attach_at(&att, &behind, V + 900);
+    CHECK(!behind);
+    CHECK(!park_cold_admit_at(&t, V + 900 + PARK_ATT_BEHIND_MS + 50));
+    CHECK(!park_attach_next_at(&q, V + 900 + PARK_ATT_BEHIND_MS + 50) && park_cold_dead_count() == d0 + 5);
+    CHECK(park_cold_admit_at(&t, V + 900 + PARK_ATT_BEHIND_MS + 50) && !park_attach_pending());
   }
   park_free(&t);
 }
@@ -1468,13 +1499,13 @@ static void test_cold_hand_over(void) {
     CHECK(park_attach_next(&q) && q.cold && cold_ref_idx(&q) == k && strcmp(q.zone, "late.test.") == 0 && !park_attach_next(&q));
     park_release(&t, &t.e[k]);
   }
-  /* a request 900 ms old has lost its query by the limits (no ring is behind for it), but the worker may not have passed that query's deadline yet: it is still walked, not dropped */
+  /* a request 900 ms old has lost its query by the limits (it makes no ring behind while the store threads keep up; here they took nothing in time lately: behind), but the worker may not have passed that query's deadline yet: it is still walked, not dropped */
   {
     const int32_t x = park_udp(&t, 3500, 800, "default", "lost.test.", 3, &ipc, pay, 40);
     CHECK(x >= 0);
     CHECK(park_cold_ask(&t, x, 5, "default", "lost.test.", true) == 1);
     const uint64_t dd = park_cold_dead_count();
-    CHECK(park_cold_admit_at(&t, mono_ms() + PARK_ANSWER_BUDGET_MS + 100));
+    CHECK(!park_cold_admit_at(&t, mono_ms() + PARK_ANSWER_BUDGET_MS + 100));
     CHECK(park_attach_next_at(&q, mono_ms() + PARK_ANSWER_BUDGET_MS + 100) && q.cold && strcmp(q.zone, "lost.test.") == 0 && park_cold_dead_count() == dd);
     park_release(&t, &t.e[x]);
   }

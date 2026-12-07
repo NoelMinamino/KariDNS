@@ -1591,10 +1591,13 @@ walk is over
 answered in time by them any more: the request is older than 1 s (the 800 ms a
 parked query waits at most and the 200 ms its answer may wait for the router). A
 hand-off older than 800 ms has lost its query already and does not count as a
-queue that is behind (\fB.shed_admit\fR); until it is 1 s old it is still walked
-when a store thread comes to it (the worker may not have ended that query
-yet). A query that waits with another one's hand-off never waits for a dead one:
-see \fB.rejoin\fR
+queue that is behind (\fB.shed_admit\fR) while the store threads take what comes
+in time (they took a request of that queue within 300 ms of its making in the
+last 300 ms); when they do not, it does (a worker that ran only now and then
+would otherwise see its queue hold nothing but such hand-offs and admit
+everything); until it is 1 s old it is still walked when a store thread comes to
+it (the worker may not have ended that query yet). A query that waits with
+another one's hand-off never waits for a dead one: see \fB.rejoin\fR
 .TP 8
 \fBstore.cold_page.rejoin\fR
 0.7: hand-offs made again for a query that still waits: the query that made the

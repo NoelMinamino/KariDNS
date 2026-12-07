@@ -431,7 +431,8 @@ uint64_t park_cold_dead_count(void);   /* 0.7 (flake 137): the cold requests a s
 /* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most
  * PARK_ATT_BEHIND_MS old (the budget of the newest-first order, read in the same place).  Above that the store threads are behind (a cold flood: the disk is the ceiling), and a new cold query is dropped at once and counted (store.cold_page.shed_admit), not
  * parked to be answered too late: the worker stays free for the queries it can answer (warm zones, names with no zone), and the store threads keep answering what they were given in time.  A query
- * that joins a walk of its name already on the way is not asked about (it costs nothing). */
+ * that joins a walk of its name already on the way is not asked about (it costs nothing).  (0.7 flake 137: a cold request that has lost its query, older than PARK_ANSWER_BUDGET_MS, is looked past
+ * while the store threads took a request of the ring within PARK_ATT_BEHIND_MS of its making in the last PARK_ATT_BEHIND_MS, and counts as behind when they did not: dns_park.c att_ring_behind()) */
 bool park_cold_admit(const park_table_t *t);
 /* 0.7 (plan A): the attach side of the foreground pressure of the fill (dns_db_ingest.c): the attach requests that a query waits for, queued and not taken yet (C8: a counter; the engine's background
  * attaches of priority 2 are not counted; a request whose query left, at park-timeout or when its worker gave up, is counted until a store thread takes it, which is within PARK_ATT_BEHIND_MS while the
