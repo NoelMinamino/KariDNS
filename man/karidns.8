@@ -1463,7 +1463,20 @@ fields, ...) are a zone file error (\fBextra input text\fR), as in BIND; they
 used to be dropped without a word. The types whose last field is a list or a
 value split into tokens (TXT, the type bit maps of NSEC / NSEC3 / CSYNC, the
 base64 and hex values of DNSKEY, RRSIG, DS, TLSA, ..., WKS, APL, HIP, SVCB) take
-any number of them.
+any number of them. Text after the value of \fB$TTL\fR, \fB$ORIGIN\fR,
+\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR or after the origin of \fB$INCLUDE\fR is an
+error too (a comment is not text).
+.IP \(bu 2
+\fBA quoted string\fR is a \fB<character\-string>\fR: where the type takes a
+name, a number or an address it is a zone file error (\fBx CNAME "a"\fR, \fBx MX
+10 "a"\fR, \fBx A "192.0.2.1"\fR), as in BIND; before 0.7 the quotes were
+dropped. TXT and the other string types, HINFO, X25, ISDN, GPOS, the NAPTR
+strings, the URI target, the CAA value, the DOA media type and the SVCB / HTTPS
+fields take quoted values.
+.IP \(bu 2
+\fBAMTRELAY\fR of relay type 0 has the relay field \fB.\fR (RFC 8777
+\[u00A7]4.3.1); \fBRRSIG\fR has a Signer's Name with at most as many labels as
+its Labels field (RFC 4035 \[u00A7]5.3.1; BIND refuses more as "out of range").
 .IP \(bu 2
 \fBThe RRSIG / SIG signer, the NSEC next name and the DSYNC target\fR are domain
 names like the other names of the RDATA (RFC 4034 \[u00A7]3.2, \[u00A7]4.2; RFC
