@@ -13,6 +13,10 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **Zone files: a `\` at the end of a line and extra fields are errors** (#PR_NUMBER): outside quotes a `\` before the line break no longer joins the
+  next line into the field (it made the line break an octet of a name and lost the next record), and a type with a fixed number of fields (CNAME,
+  NS, PTR, DNAME, MX, SRV, NAPTR, SOA, CAA, URI, DSYNC, ...) no longer drops what follows its last field. Both refuse the zone now, as in BIND
+  (`a '\' at the end of a line escapes nothing`, `extra input text`). Run `karicheck zone` on your zone files before the upgrade.
 - **A text record that cannot be encoded refuses the zone, it is no longer dropped** (#386, re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
   TLSA that is not hex, a WKS port that is none, a number out of range and the like were left out with a warning (`ignoring record ... its RDATA cannot be encoded`) and the
   zone was loaded without them. They are an error of the line now, as in BIND (`zone.rdata.unencodable`; `zone.apl.item` for APL): at the first start the zone is not loaded
@@ -392,6 +396,25 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   another zone. The line is an error now (`a '\' at the end of the file escapes nothing`), as in BIND. The writer (BIND format and tinydns data
   file) refuses a name that does not end in an unescaped '.', and a SIG / RRSIG signer, NSEC next name or DSYNC target that ends in an escaped
   '.' (`a\.`) gets its final dot when written.
+
+- **Zone parser: BIND parity of names and lines** (#PR_NUMBER, found in the review of #428; named-checkzone 9.20 checked on each case):
+  - Outside quotes a `\` followed by LF or CR escaped the line break: it became an octet of the field and the next line was read into the same
+    record, so `x CNAME a\` + `b A 192.0.2.2` loaded the CNAME target `a\010b.example.test.` and lost the A record of `b` (an owner `a\` gave
+    `a\010b`, with CR LF `a\013`). The line is an error now (RFC 1035 5.1: an entry continues on the next line only inside `( )`; BIND: unexpected
+    end of input). Inside quotes `\` + LF stays the octet LF, as in BIND.
+  - The SIG / RRSIG signer, the NSEC next name and the DSYNC target were unescaped like text and then read again as a name: `x NSEC a\.b. A` had
+    the next name `a.b.` (two labels, BIND one), the signer `a\046b.` two labels, `a\\.` the label `a.` instead of `a\`, and a relative name got
+    the root (`x NSEC a A` gave `a.`, BIND `a.<origin>`). A signed zone with escaped owner names served NSEC / RRSIG that validate as bogus. They
+    are names like the others now (RFC 4034 3.2, 4.2; RFC 9859 2.2): escapes kept and the `$ORIGIN` appended. The PowerDNS reader reads its
+    rows through the same parser, so a database zone gets the same names. The zone-file writer writes them as names (relative inside the zone);
+    it used to quote one with an escape (`"a\\."`), which named-checkzone refuses.
+  - Fields after the last one of a type with a fixed number of fields (`x CNAME a b c`, `x MX 10 a b`) were dropped without a word; they are an
+    error now (`extra input text`, as BIND).
+  - A trailing dot after an escaped backslash (`a\\.`, the label `a\` and the root) was taken for an escaped dot, and an escaped dot (`a\.`) for
+    the root, where names lose or get their final dot: the event log's names, the transfer state keys, the store's zone names, `karictl status`,
+    `karidns-zone apply`, the zone loader's `$ORIGIN` of a file zone, the SVCB target warning of `karicheck`, the name comparisons of
+    `karidns-zone` and `karidns-dbloader`, and in dag the `+trace` / iterative names, the search list's absolute test, root hints and TSIG key
+    names. They count the escapes now (`dns_name_len_no_root()`).
 
 - **WebAdmin: what a screen leaves behind when it is left, and smaller defects of the interface** (#423, follow-up audit of 0.7: F-74, F-76 to F-79, F-82 to F-91; the page only, no change of the API):
   - The reload poll of a zone page kept running when the page was left while the reload (or a commit with "update the servers") was still being answered, two authenticated requests every 5 seconds for ever: the tab never reached the idle end of the session. It stops with the page now.

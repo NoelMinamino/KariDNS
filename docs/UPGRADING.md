@@ -53,7 +53,9 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
    - a quoted string that is not a field of its own (`"abc"def`), tag names above 63 characters, bad tinydns IPv6,
      location code (above 2 characters), time stamp, NAPTR strings or SSHFP fingerprint;
    - a file above 256 MiB (also for `karidns-zone import`);
-   - a record that cannot be encoded (it was dropped silently, `zone.record.wire`).
+   - a record that cannot be encoded (it was dropped silently, `zone.record.wire`);
+   - a `\` at the end of a line outside quotes (it joined the next line into the record) and fields after the last
+     one of a type with a fixed number of fields (`x MX 10 a b`: `extra input text`; they were dropped silently).
 
    `karicheck zone` also stops reporting `zone.tinydns.skipped` (the cases are errors now): update any script that
    matches on that code.

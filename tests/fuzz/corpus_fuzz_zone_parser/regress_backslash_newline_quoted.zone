@@ -1,0 +1,5 @@
+$ORIGIN fuzz.test.
+@ SOA ns h 1 2 3 4 5
+t TXT "a\
+b"
+x CNAME a\\

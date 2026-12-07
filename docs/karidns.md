@@ -1947,6 +1947,20 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   inside a field (`ab"c d"`) is a zone file error (BIND reads both as two fields; before 0.7 KariDNS kept one field
   `abc"def`). The one exception is the value of a `key="value"` pair (RFC 9460 §2.1, `alpn="h2,h3"`). A `"` that
   belongs to the text is written `\"`.
+- **A `\` before the end of a line** (LF or CR LF) outside quotes is a zone file error (`a '\' at the end of a line
+  escapes nothing`), as in BIND: an entry continues on the next line only inside `( )` (RFC 1035 §5.1). Before 0.7 the
+  line break became an octet of the field and the next line was joined into the record, so `x CNAME a\` followed by
+  `b A 192.0.2.2` was the CNAME target `a\010b` and the A record of `b` was lost. Inside quotes `\` + LF is still the
+  octet LF of the string, and `\\` at the end of a line is the octet `\`.
+- **Extra fields** after the last field of a type with a fixed number of fields (`x CNAME a b`, `x MX 10 a b`,
+  `x SRV 0 0 53 a b`, an SOA with eight fields, ...) are a zone file error (`extra input text`), as in BIND; they used
+  to be dropped without a word. The types whose last field is a list or a value split into tokens (TXT, the type bit
+  maps of NSEC / NSEC3 / CSYNC, the base64 and hex values of DNSKEY, RRSIG, DS, TLSA, ..., WKS, APL, HIP, SVCB) take any
+  number of them.
+- **The RRSIG / SIG signer, the NSEC next name and the DSYNC target** are domain names like the other names of the
+  RDATA (RFC 4034 §3.2, §4.2; RFC 9859 §2.2): their escapes are kept (`a\.b.` is the one label `a.b`) and a relative
+  name gets the `$ORIGIN`, as in BIND. Before 0.7 they were unescaped first (`a\.b.` became two labels, which a signed
+  zone with such names served as NSEC / RRSIG that validate as bogus) and a relative name got the root.
 - **Tag names** of `$LOCATION-TAG`, `$ECS-SUBNET-TAG`, `$LOCATION` and `$ECS-SUBNET` are at most 63 characters, as in
   the database tables; a longer name is a zone file error (it used to be cut to 63, so two names that differ after
   the 63rd character were one tag).
