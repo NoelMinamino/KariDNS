@@ -850,6 +850,7 @@ static _Atomic uint32_t g_attach_turn;                   /* the takes from the r
 static _Atomic int g_attach_wmax;                        /* the highest worker that asked, plus one */
 static _Atomic uint64_t g_att_shed, g_att_newest;
 static _Atomic uint64_t g_cold_dead;                     /* 0.7 (flake 137): cold requests dropped unwalked as dead (att_cold_dead()) */
+static _Atomic uint64_t g_cold_rejoin;                   /* 0.7 (flake 137): queries that found a wait for their key and asked for themselves, its cold requests may be dead first (park_cold_join()) */
 
 static int64_t att_now_ms(void) {
   struct timespec ts;
@@ -1063,14 +1064,17 @@ bool park_cold_join(const park_table_t *t, const char *view, const char *name, i
   size_t vl, zl;
   if (!t->e || t->nwait == 0 || !key_fits(view, name, &vl, &zl)) return false;
   const uint64_t key = name_key(view, name);
+  bool waits = false;
   for (uint32_t r = t->bucket[key & t->bmask]; r; r = ENT(t, r)->hnext) {
     const park_entry_t *e = ENT(t, r);
     if (e->key != key) continue;
+    waits = true;
     if (!e->cold || e->pend == PARK_PEND_COLD) return true;                         /* (not a cold walk's wait (as before); a request still to be made) */
     if (!e->cold_req) continue;                                                     /* (joined: no request of its own) */
     if (limit_ms <= e->limit_ms) return true;                                       /* (its request lives at least as long as this query may wait) */
     if (now_ms <= e->limit_ms && !cold_queued(t, e)) return true;                   /* (taken while it was alive: the walk is on, or over and its wake on the way) */
   }
+  if (waits) atomic_fetch_add_explicit(&g_cold_rejoin, 1, memory_order_relaxed);
   return false;
 }
 
@@ -1144,6 +1148,7 @@ bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
 }
 bool park_cold_admit(const park_table_t *t) { return park_cold_admit_at(t, att_now_ms()); }
 uint64_t park_cold_dead_count(void) { return atomic_load_explicit(&g_cold_dead, memory_order_relaxed); }
+uint64_t park_cold_rejoin_count(void) { return atomic_load_explicit(&g_cold_rejoin, memory_order_relaxed); }
 
 /* 0.7 (plan A, the foreground pressure of the fill): the attach requests that a query waits for (*att: g_att_fg, C8; background ones are not counted, nor the slots that a newest-first take left behind a
  * tail) and whether the store threads are behind on some ring (*behind: att_ring_behind(), the same test as the cold admission).  Lock-free: the loads of the readers that exist, and the tail settle

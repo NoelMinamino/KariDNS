@@ -95,13 +95,13 @@ queue_empty() { [ "$(sf store.attach.queued)" = 0 ]; }
 jv() { sed -n "s/.*\"$2\":\([0-9.]*\).*/\1/p" "$1" | head -1; }
 ipf() { $KA ipcstats 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 snap() {
-    for k in cold_page.handed_off cold_page.stale cold_page.walks cold_page.shed_admit cold_page.dead attach.shed park.drop.timeout cold.fetch; do eval "$1_$(echo $k | tr . _)=\$(sf store.$k)"; done
+    for k in cold_page.handed_off cold_page.stale cold_page.walks cold_page.shed_admit cold_page.dead cold_page.rejoin attach.shed park.drop.timeout cold.fetch; do eval "$1_$(echo $k | tr . _)=\$(sf store.$k)"; done
     eval "$1_admit_paused=\$(ipf ipc.worker.admit.paused) $1_admit_stale=\$(ipf ipc.worker.admit.dropped_stale)"
 }
 d() { eval "echo \$((\${$2_$3:-0} - \${$1_$3:-0}))"; }
 # what a phase between the snaps A and B dropped, and where (flake 137): queries refused at the cold admission, cold requests dropped as dead and walks shed,
 # park time-outs, the walks against the names handed off, and the reply admission's pauses and stale drops
-diag() { echo "shed_admit=$(d $1 $2 cold_page_shed_admit) dead=$(d $1 $2 cold_page_dead) attach_shed=$(d $1 $2 attach_shed) park_timeout=$(d $1 $2 park_drop_timeout) walks=$(d $1 $2 cold_page_walks) handed_off=$(d $1 $2 cold_page_handed_off) admit_paused=$(d $1 $2 admit_paused) admit_stale=$(d $1 $2 admit_stale)"; }
+diag() { echo "shed_admit=$(d $1 $2 cold_page_shed_admit) dead=$(d $1 $2 cold_page_dead) rejoin=$(d $1 $2 cold_page_rejoin) attach_shed=$(d $1 $2 attach_shed) park_timeout=$(d $1 $2 park_drop_timeout) walks=$(d $1 $2 cold_page_walks) handed_off=$(d $1 $2 cold_page_handed_off) admit_paused=$(d $1 $2 admit_paused) admit_stale=$(d $1 $2 admit_stale)"; }
 
 echo "== the first fill"
 conf "memory-limit 4g;"
@@ -140,6 +140,8 @@ done
 echo "== a burst (3x for 2 s), then 0.5x"
 snap Z; load burst $((CEIL * 3)) 2
 snap A; load after $((CEIL / 2)) "$SECS"; snap B
+echo "    the burst: $(diag Z A)"
+echo "    after it:  $(diag A B)"
 [ "${COMP:-0}" -ge $((SENT * 98 / 100)) ] && pass "after the burst: $COMP of $SENT answered in time (the overload left nothing behind)" || fail "after the burst: $COMP of $SENT answered in time, $LATE late (this phase: $(diag A B); the burst: $(diag Z A))"
 waitfor 30 queue_empty
 

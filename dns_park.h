@@ -414,15 +414,17 @@ bool park_attach_room(int w);
 bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char *name);
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
 bool park_cold_push(park_table_t *t, int32_t idx);
-/* 0.7 (flake 137): may a cold query for (view, name) that waits until limit_ms at the latest (its park + budget, park_limit()) join a query of table t that waits for the name, without a request of
+/* 0.7 (flake 137): may a query for (view, name) that waits until limit_ms at the latest (its park + budget, park_limit()) join a query of table t that waits for the name, without a request of
  * its own (park_cold_ask() with ask false)?  A store thread drops a cold request older than PARK_ANSWER_BUDGET_MS unwalked (dead), so a request made for an earlier query must still be alive when it
  * is taken.  The request of an entry H is made at or after H's park and lives until PARK_ANSWER_BUDGET_MS after it, so at least until H's limit_ms (at most its park + PARK_ANSWER_BUDGET_MS).
  * true: an entry of the name waits for something that is not a cold walk (a lookup), or with its cold request still to be made (pending: made at or after now), or with a request in the ring that
  * lives past limit_ms (limit_ms <= H's limit_ms), or with a request a store thread took already while it was alive (no longer in its slot, and now <= H's limit_ms: the walk is on and wakes the
- * name).  false: none waits, or every request of the name may be dead before limit_ms while it is not taken yet: the query hands the name off itself (a new request, through park_cold_admit()).
- * The worker alone calls it (its own table; one load of a ring slot) */
+ * name).  false: none waits, or every request of the name may be dead before limit_ms while it is not taken yet: the query asks for itself (a cold hand-off through park_cold_admit(),
+ * a lookup, a zone's fetch or attach), counted when some entry waited (store.cold_page.rejoin).  Every join of a parked query asks it, not only the cold hand-offs: a lookup and a zone's
+ * wait have the key of a cold name (view, name) when the names are the same, and a cold walk's wake is what would wake them.  The worker alone calls it (its own table; one load of a ring slot) */
 bool park_cold_join(const park_table_t *t, const char *view, const char *name, int64_t now_ms, int64_t limit_ms);
 void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests that were torn and dropped, the cold queries not admitted (park_cold_admit()) */
+uint64_t park_cold_rejoin_count(void);   /* 0.7 (flake 137): the queries that found a wait for their key and asked for themselves (park_cold_join() false while an entry waited) */
 uint64_t park_cold_dead_count(void);   /* 0.7 (flake 137): the cold requests a store thread dropped unwalked because their query was certainly gone (older than PARK_ANSWER_BUDGET_MS) */
 /* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most
  * PARK_ATT_BEHIND_MS old (the budget of the newest-first order, read in the same place).  Above that the store threads are behind (a cold flood: the disk is the ceiling), and a new cold query is dropped at once and counted (store.cold_page.shed_admit), not

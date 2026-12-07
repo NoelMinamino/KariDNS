@@ -2040,6 +2040,7 @@ static bool extra_status_cb(store_extra_t *x) {
   store_residency_counts(&x->res);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
   x->cold_dead = park_cold_dead_count();
+  x->cold_rejoin = park_cold_rejoin_count();
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;
 }

@@ -1407,7 +1407,10 @@ static void test_cold_join(void) {
   CHECK(!park_cold_join(&t, "default", "j.test.", 1801, 2601));                             /* own request */
   /* H gone (its time was up): only the joined entry waits, with no request: own request (park_has_wait() still says true) */
   park_release(&t, &t.e[h]);
+  const uint64_t rj0 = park_cold_rejoin_count();
   CHECK(park_has_wait(&t, "default", "j.test.") && !park_cold_join(&t, "default", "j.test.", 1300, 1700));
+  CHECK(park_cold_rejoin_count() == rj0 + 1);                                               /* (counted: an entry waited) */
+  CHECK(!park_cold_join(&t, "default", "none.test.", 1300, 1700) && park_cold_rejoin_count() == rj0 + 1);   /* (nobody waits: a first ask, not counted) */
   /* a request still to be made (a full ring left it pending): made at or after now, it outlives any wait that starts now */
   const int32_t p = park_udp(&t, 2000, 800, "default", "p.test.", 3, &ipc, pay, 40);
   CHECK(p >= 0);

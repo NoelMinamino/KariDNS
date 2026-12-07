@@ -390,7 +390,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   first while behind), so the queue still looked more than 300 ms behind after the flood and every new cold query was dropped at admission
   (`store.cold_page.shed_admit`) while the old names were walked for nobody. A hand-off older than 800 ms (the longest a parked query waits) is now known to be
   dead: it does not make the queue "behind", and a store thread drops it without a walk (new counter `store.cold_page.dead`). A query that comes for a name whose
-  hand-off is still queued waits with it only if that hand-off cannot become dead before the query's own time is up; otherwise it makes its own hand-off.
+  hand-off is still queued waits with it only if that hand-off cannot become dead before the query's own time is up; otherwise it makes its own hand-off. The same
+  rule holds for a query of the first start (the lookup of a name) and a query for a zone that would wait with a cold name's hand-off of the same name: they ask for
+  their own lookup or zone instead. New counter `store.cold_page.rejoin` (queries that asked for themselves instead of waiting with such a hand-off).
 
 - **WebAdmin: what a screen leaves behind when it is left, and smaller defects of the interface** (#423, follow-up audit of 0.7: F-74, F-76 to F-79, F-82 to F-91; the page only, no change of the API):
   - The reload poll of a zone page kept running when the page was left while the reload (or a commit with "update the servers") was still being answered, two authenticated requests every 5 seconds for ever: the tab never reached the idle end of the session. It stops with the page now.

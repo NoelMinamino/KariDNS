@@ -3630,13 +3630,13 @@ typedef struct {
   bool ask, attach;
   int gate;
 } park_plan_t;
-static park_plan_t park_plan(const park_table_t *pt, const view_snapshot_t *view, const zref_t *pel, bool woken) {
+static park_plan_t park_plan(const park_table_t *pt, const view_snapshot_t *view, const zref_t *pel, bool woken, int64_t now, int64_t limit) {
   park_plan_t p;
   /* a zone that the view shares by in-view from the database of another view (D1a phase 2) is asked for, and woken, in the name of the view that holds it */
   p.hv = pel->hview ? pel->hview : view->name;
   p.name = zref_name(pel);
   const bool absent = zref_state(pel) == ZDIR_ST_ABSENT;
-  p.ask = (!woken || absent) && !park_has_wait(pt, p.hv, p.name);
+  p.ask = (!woken || absent) && !park_cold_join(pt, p.hv, p.name, now, limit);   /* (flake 137: a cold walk's wait with the same key is joined only while its request outlives this wait) */
   p.attach = p.ask && absent && !pel->el && (pel->busy || pel->zstate == ZREF_ST_ABSENT);
   p.gate = p.ask && !p.attach ? zref_fetch_gate(p.hv, pel) : FETCH_GATE_ASK;
   return p;
@@ -3723,7 +3723,7 @@ static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *p
     w->park_drop = PARK_CNT_ZONE_TIMEOUT + 1;           /* (0.7: the time of a query that was woken without its zone is up, or #402 a first run's unread wait took its answer budget: it is dropped, not answered "not ready") */
     return false;
   }
-  park_plan_t pp = park_plan(w->park, view, pel, w->woken);
+  park_plan_t pp = park_plan(w->park, view, pel, w->woken, now, now + budget);
   const char *hv = pp.hv, *zname = pp.name;
   const bool attach = pp.attach;
   const int gate = pp.gate;
@@ -3807,7 +3807,7 @@ static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const cha
     park_cnt_note(PARK_CNT_LK_ROOM);
     return -1;
   }
-  const bool joined = park_has_wait(w->park, view->name, lname);
+  const bool joined = park_cold_join(w->park, view->name, lname, now, now + budget);   /* (flake 137: as udp_park_cold(): a cold walk's wait only while its request outlives this one) */
   const uint64_t full0 = w->park->n_full;
   const int32_t pi = park_udp(w->park, now, (uint32_t)left, view->name, lname, w->active_fd, ipc, req, len);
   if (pi >= 0) park_limit(w->park, pi, now + budget);      /* (0.7 #402: parked again, it keeps its first deadline; a first run, its budget) */
@@ -5878,7 +5878,7 @@ process_tcp_client: ;
                 continue;
               }
               if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname))) {
-                const bool joined = park_has_wait(&park, route.view->name, lname);
+                const bool joined = park_cold_join(&park, route.view->name, lname, pnow, again ? pnow + left : pnow + PARK_ANSWER_BUDGET_MS);   /* (flake 137: as udp_park_lookup(); the entry's limit) */
                 const uint64_t full0 = park.n_full;
                 int32_t pi = park_tcp(&park, pnow, (uint32_t)left, route.view->name, lname, client_fd, cidx, ctx_tcp->gen);
                 if (pi >= 0) {
@@ -5907,7 +5907,7 @@ process_tcp_client: ;
               int64_t left = ctx_tcp->park_deadline_ms ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
               if (park_on && !ctx_tcp->not_ready_now && left > 0) {
                 if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, ctx_tcp->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
-                park_plan_t pp = park_plan(&park, route.view, &pel, ctx_tcp->park_deadline_ms != 0);       /* (as udp_park(): the view that holds the zone, the claim, the attach) */
+                park_plan_t pp = park_plan(&park, route.view, &pel, ctx_tcp->park_deadline_ms != 0, pnow, ctx_tcp->park_deadline_ms != 0 ? pnow + left : pnow + PARK_ANSWER_BUDGET_MS);       /* (as udp_park(): the view that holds the zone, the claim, the attach; the entry's limit) */
                 const char *hv = pp.hv, *zname = pp.name;
                 const bool attach = pp.attach;
                 const int gate = pp.gate;
