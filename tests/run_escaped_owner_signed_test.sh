@@ -4,8 +4,8 @@
 #
 # A zone whose owner names have escapes (an escaped dot "a\.b", an escaped backslash "c\\", "\032", "\(", "\;") is signed by BIND's
 # dnssec-signzone twice, with NSEC and with NSEC3 (-3 - -H 0), and served by karidns.  The NSEC next names and the RRSIG signer are
-# domain names (RFC 4034 3.2, 4.2): before the zone parser kept their escapes, the NSEC zone did not load (the next name "a\.b" read as
-# two labels broke the chain) and every query of it was SERVFAIL.
+# domain names (RFC 4034 3.2, 4.2): before the zone parser kept their escapes, the NSEC zone served next names that were other names
+# ("a\.b" read as two labels), and its AXFR is refused by dnssec-verify (with other names such a zone did not load at all).
 #   - karicheck zone accepts both signed files;
 #   - karidns serves both; the AXFR of each is the same set of RRs as the signed file (BIND's canonical form of both, named-checkzone -D)
 #     and dnssec-verify accepts it;

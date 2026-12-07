@@ -406,9 +406,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     end of input). Inside quotes `\` + LF stays the octet LF, as in BIND.
   - The SIG / RRSIG signer, the NSEC next name and the DSYNC target were unescaped like text and then read again as a name: `x NSEC a\.b. A` had
     the next name `a.b.` (two labels, BIND one), the signer `a\046b.` two labels, `a\\.` the label `a.` instead of `a\`, and a relative name got
-    the root (`x NSEC a A` gave `a.`, BIND `a.<origin>`). A zone signed by dnssec-signzone whose owner names have an escaped dot did not load
-    at all with NSEC (the next names read as other names broke the chain): every query of the zone was SERVFAIL; other escapes gave NSEC /
-    RRSIG that validate as bogus. Such zones load and pass dnssec-verify after an AXFR now (NSEC and NSEC3). They
+    the root (`x NSEC a A` gave `a.`, BIND `a.<origin>`). An NSEC zone signed by dnssec-signzone whose owner names have escapes served next
+    names that were other names, so its NSEC records validate as bogus (dnssec-verify refuses its AXFR), and with some names the zone did not
+    load at all: every query of it was SERVFAIL (found in the review of #429). Such zones load and pass dnssec-verify after an AXFR now
+    (NSEC and NSEC3). They
     are names like the others now (RFC 4034 3.2, 4.2; RFC 9859 2.2): escapes kept and the `$ORIGIN` appended. The PowerDNS reader reads its
     rows through the same parser, so a database zone gets the same names. The zone-file writer writes them as names (relative inside the zone);
     it used to quote one with an escape (`"a\\."`), which named-checkzone refuses.
