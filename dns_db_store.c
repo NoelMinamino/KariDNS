@@ -1748,6 +1748,8 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
 
 /* An image goes to the store (0.7 M3: the loader built it, the stream thread validated it; there is no entry for a zone that a bulk fetch brings).  *zid: the zone's id.
  * 0, or a negative errno; -ENOTSUP: not a zone the store can hold (the root zone, a name too long, no records). */
+static void force_fetch_clear(uint32_t zid);
+
 static int dir_put_img_locked(const char *view, const char *zone, const zone_image_t *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid_out) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st) return -ENODEV;
@@ -1783,7 +1785,7 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
     if (old != STORE_NONE && store_zone_get(st, old, &oz) == 0) snprintf(oldname, sizeof(oldname), "%s.", oz.name);
     store_read_unlock();
     if (oldname[0] && dbreg_delete(view, oldname, source_id) > 0) r = store_put(st, (uint16_t)vid, name, nlen, &m, img, img->total_size, &zid);
-    else if (old != STORE_NONE && !oldname[0] && store_delete(st, old) == 0) r = store_put(st, (uint16_t)vid, name, nlen, &m, img, img->total_size, &zid);       /* (a record whose name cannot be read) */
+    else if (old != STORE_NONE && !oldname[0] && store_delete(st, old) == 0) { force_fetch_clear(old); r = store_put(st, (uint16_t)vid, name, nlen, &m, img, img->total_size, &zid); }       /* (a record whose name cannot be read) */
   }
   if (r == 0) {
     dmax_raise(vid, labels);
@@ -1888,6 +1890,7 @@ static int dir_del_locked(const char *view, const char *zone, int64_t source_id,
   if (gr == 0 && source_id != 0 && cur.source_id != 0 && cur.source_id != source_id) return 0;      /* (another source id owns the name) */
   int r = store_delete(st, zid);
   if (r == 0) {
+    force_fetch_clear(zid);
     *had = true;
     atomic_fetch_add(&G.wt_deleted, 1);
     dmax_refresh(st, vid);
@@ -2227,10 +2230,11 @@ static void att_gone_wake(uint16_t sview, uint32_t zid, uint32_t ws, bool gone) 
   if (gone) park_wake_queue_zid(sview, zid, ws);
 }
 
-static void attach_fallback(const char *view, const char *zone, uint16_t sview, uint32_t zid) {
-  atomic_fetch_add(&G.attach_fallback, 1);
+static void attach_fallback(const char *view, const char *zone, uint16_t sview, uint32_t zid, bool nowait) {
   bool gone = false;
   const uint32_t ws = zid != STORE_NONE ? att_take(view, zone, sview, zid, &gone) : PARK_ATT_ALL;
+  if (nowait && ws == PARK_ATT_ALL) return;                  /* (R2 db-store#2: a background/quiet attach that no query claimed must not request a query fetch or broadcast PARK_ATT_ALL) */
+  atomic_fetch_add(&G.attach_fallback, 1);
   if (park_fetch_request_any(view, zone, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL)) park_wake_queue_retry(view, zone, ws, true);
   else park_wake_queue_ask(view, zone, ws);                  /* (every shared slot is taken: the workers that asked ask from their own rings, and the queries stay parked until their park-timeout; no SERVFAIL for a busy moment) */
   att_gone_wake(sview, zid, ws, gone);
@@ -2561,7 +2565,7 @@ static void attach_fail(const char *view, const char *zone, uint16_t sview, uint
   }
   logev_post(LOGC_DATABASE, 2, NULL, 0, "[Store] zone '%s' (view '%s') not attached from the store: %s%s", zone, view, b->why, (fl & ATTF_QUIET) ? "" : "; fetched from the database");
   store_status_note_attach(0, b->cause);
-  if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid);
+  if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid, (fl & (ATTF_BG | ATTF_QUIET)) != 0);
 }
 
 static void attach_core(const char *view, const char *zone, uint16_t sview, uint32_t zid, const store_zone_t *sz, int64_t t0, unsigned fl, int tries);
@@ -2584,7 +2588,7 @@ static void attach_finish(const char *view, const char *zone, uint16_t sview, ui
       const int rr = store_zone_get(atomic_load_explicit(&G.st, memory_order_acquire), zid, &again);
       store_read_unlock();
       if (rr == 0 && again.view == sz->view && again.klen == sz->klen) attach_core(view, zone, sview, zid, &again, t0, fl, tries + 1);
-      else if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid);
+      else if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid, nowait);
     } else if (c == DBREG_ATT_BUSY) {
       /* a fetch (or another attach) of the zone is on its way and wakes the queries that wait when it is done.  They were parked for the attach deadline, though: they are
        * given the park-timeout (a retry key), or they would be answered "not ready" at 200 ms behind a cold read that takes longer */
@@ -2596,7 +2600,7 @@ static void attach_finish(const char *view, const char *zone, uint16_t sview, ui
       att_gone_wake(sview, zid, ws, gone);
     } else {
       atomic_fetch_add(&G.attach_stale, 1);
-      if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid);
+      if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid, nowait);
       store_status_note_attach(0, STORE_ATT_ERR_OTHER);
     }
     return;
@@ -2843,9 +2847,9 @@ static void attach_zone_x(const char *view, const char *zone, uint32_t zid, unsi
     atomic_fetch_add(&G.attach_missing, 1);
     const bool dmg = r == -EBADMSG;
     if (dmg) atomic_fetch_add(&G.attach_damaged, 1);
-    logev_post(LOGC_DATABASE, 2, NULL, 0, "[Store] zone '%s' (view '%s') not attached from the store: %s; fetched from the database", zone, view, dmg ? "damaged" : "missing");
+    logev_post(LOGC_DATABASE, 2, NULL, 0, "[Store] zone '%s' (view '%s') not attached from the store: %s%s", zone, view, dmg ? "damaged" : "missing", (fl & ATTF_QUIET) ? "" : "; fetched from the database");
     store_status_note_attach(0, dmg ? STORE_ATT_ERR_RECORD : STORE_ATT_ERR_OTHER);
-    attach_fallback(view, zone, sview, zid);
+    if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid, (fl & (ATTF_BG | ATTF_QUIET)) != 0);
     return;
   }
   attach_core(view, zone, sview, zid, &sz, t0, fl, 0);
@@ -3330,7 +3334,7 @@ static void purge_view(store_t *st, int vid) {
     }
     store_read_unlock();
     for (size_t i = 0; i < nz; i++)
-      if (store_delete(st, zids[i]) == 0) n_del++;
+      if (store_delete(st, zids[i]) == 0) { force_fetch_clear(zids[i]); n_del++; }
     if (more == 0) break;
   }
   if (n_del) syslog(LOG_WARNING, "[Store] the store held %u zone(s) of view %d that were read from another database: they are dropped", (unsigned)n_del, vid);
@@ -3928,6 +3932,13 @@ bool db_store_fetch_forced_take(const char *view, const char *zone) {
   return forced;
 }
 
+static void force_fetch_clear(uint32_t zid) {
+  if (zid == STORE_NONE) return;
+  rc_lock();
+  bits_clear(&RC.force_fetch, zid);
+  rc_unlock();
+}
+
 bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *expect) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st || !view || !zone || !expect) return false;
@@ -3990,6 +4001,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
       }
     } else {
       int dr = store_delete(st, zs);
+      if (dr == 0) force_fetch_clear(zs);
       if (dr < 0 && dr != -ENOENT) {
         if (zid_out) *zid_out = zs;                         /* (the record is still there: a pass counts it as listed, it is not for the sweep) */
         return DBR_ERROR;
@@ -4087,6 +4099,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
   if (!np && zid != STORE_NONE && (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED || res == DBR_PENDING)) {      /* (a body is asked for: a forced one is read as it is) */
     rc_lock();
     if (e->force || (t_pass_apply && RC.active && RC.force)) (void)bits_set(&RC.force_fetch, zid);
+    else if (res == DBR_NEW) bits_clear(&RC.force_fetch, zid);
     rc_unlock();
   }
   if (zid_out) *zid_out = zid;
@@ -4123,6 +4136,7 @@ typedef struct {
   size_t at[RG_MAX];             /* the index of the entry in the call */
   uint64_t nh[RG_MAX];           /* a hash of the name (names that differ only in case are one name) */
   int64_t src[RG_MAX];
+  bool force[RG_MAX];
   int vid;
 } rc_group_t;
 
@@ -4148,6 +4162,12 @@ static void rg_flush(store_t *st, const char *view, rc_group_t *g, int *res, uin
     }
     dmax_raise(g->vid, store_name_labels(g->name[i], g->in[i].len));
     if (g->meta[i].flags & STORE_F_NONSTORE) np_clear(sz[i]);
+    else if (sz[i] != STORE_NONE) {
+      rc_lock();
+      if (g->force[i] || (t_pass_apply && RC.active && RC.force)) (void)bits_set(&RC.force_fetch, sz[i]);
+      else bits_clear(&RC.force_fetch, sz[i]);
+      rc_unlock();
+    }
     if (g->meta[i].flags & STORE_F_SIGNER_UNSIGNED) {           /* (a new zone of the signer: read as it is, recon_meta()) */
       char dn[DBS_NAME_MAX + 1];
       snprintf(dn, sizeof(dn), "%s.", g->name[i]);
@@ -4169,6 +4189,7 @@ static void rg_add(rc_group_t *g, const rc_look_t *lk, const db_recon_entry_t *e
   g->at[i] = at;
   g->nh[i] = rg_hash(e->name);
   g->src[i] = e->source_id;
+  g->force[i] = e->force;
   g->vid = lk->vid;
 }
 
