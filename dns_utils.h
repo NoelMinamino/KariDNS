@@ -6,6 +6,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 
 #ifndef KARIDNS_VERSION
 #define KARIDNS_VERSION "dev"     /* the Makefile passes the number of the file VERSION (docs/RELEASING.md) */
@@ -211,5 +214,24 @@ static inline bool domain_name_is_at_or_below(const char *name, const char *apex
     size_t dot = nl - al - 1;
     return name[dot] == '.' && !dns_char_is_escaped(name, dot);
 }
+
+
+#ifndef _WIN32
+static inline int64_t dns_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static inline int64_t dns_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+static inline uint64_t dns_mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000);
+}
+#endif
 
 #endif

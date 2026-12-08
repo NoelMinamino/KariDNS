@@ -1831,13 +1831,12 @@ void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg, z
  * that reads a few bytes now and then (each wait of poll() ends with some progress) cannot keep it there; the connection is closed after the
  * failed send.  Nothing of this runs for a send that does not block: the clock is read on the first EAGAIN only. */
 static _Thread_local uint32_t g_tcp_send_limit_ms = 0;
-static int64_t park_now_ms(void);
 
 /* The wait of a TCP send for the client to read (only after EAGAIN).  *until: the absolute deadline (monotonic ms, 0 = none), set at the first
  * wait of the message (*armed) from the per-message limit (a worker) and the deadline of the whole transfer (an AXFR/IXFR thread), whichever
  * comes first.  wait_ms: the longest one wait may be (no progress for that long is a failure).  true: try the send again. */
 static bool tcp_send_wait(int fd, int64_t *until, bool *armed, int64_t wait_ms) {
-  int64_t now = park_now_ms();
+  int64_t now = dns_mono_ms();
   if (!*armed) {
     *armed = true;
     *until = g_tcp_send_limit_ms ? now + g_tcp_send_limit_ms : 0;
@@ -1894,7 +1893,7 @@ ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
   /* S-1: the socket is non-blocking; every wait for the client is bounded by one deadline for the whole message (tcp_send_wait()), so a client that
    * reads a little at a time cannot stretch it.  max-transfer-idle-out (an outbound AXFR/IXFR thread): a wait with no progress for the idle time
    * ends the transfer; otherwise one wait is at most 30 s.  max-transfer-time-out is also checked before each message (that thread only). */
-  if (g_tcp_send_deadline_ms && park_now_ms() >= g_tcp_send_deadline_ms)
+  if (g_tcp_send_deadline_ms && dns_mono_ms() >= g_tcp_send_deadline_ms)
     return -1;
   int64_t until = 0;
   bool armed = false;
@@ -3576,17 +3575,7 @@ static void __attribute__((constructor)) bg_fetch_hook_init(void) {
 
 /* (udp_pass_t is in dns_server_internal.h: what one pass over a batch of UDP requests needs besides the request) */
 
-static int64_t park_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
-static int64_t park_now_ns(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
-}
 
 /* The worker's decision before it parks a query for a zone that is out of memory and asks for it (dns_park.h, "the worker's decision").  The query is never refused here (0.7
  * P-B: fetch-concurrency, fetch-rate and the memory limit make a request wait in the ingest thread, not a query fail): the gate only marks the zone as claimed, so that one
@@ -3705,7 +3694,7 @@ STATIC_TEST int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budg
   if (w->woken) return *budget = w->woken_deadline_ms - now;
   int64_t b = PARK_ANSWER_BUDGET_MS;
   if (w->rx_clock_ms != 0) {
-    const int32_t waited = (int32_t)((uint32_t)now - w->rx_clock_ms);    /* (admit_now_ms()'s clock: CLOCK_MONOTONIC in ms modulo 2^32, as park_now_ms()) */
+    const int32_t waited = (int32_t)((uint32_t)now - w->rx_clock_ms);    /* (admit_now_ms()'s clock: CLOCK_MONOTONIC in ms modulo 2^32, as dns_mono_ms()) */
     if (waited > 0) b -= waited;
   }
   *budget = b;
@@ -3717,7 +3706,7 @@ STATIC_TEST int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budg
 static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *pel, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
   w->park_drop = 0;
   if (!w->park || !view->name) return false;
-  int64_t now = park_now_ms(), budget;
+  int64_t now = dns_mono_ms(), budget;
   int64_t left = park_left_ms(w, now, &budget);
   if (left <= 0) {
     w->park_drop = PARK_CNT_ZONE_TIMEOUT + 1;           /* (0.7: the time of a query that was woken without its zone is up, or #402 a first run's unread wait took its answer budget: it is dropped, not answered "not ready") */
@@ -3735,7 +3724,7 @@ static bool udp_park(udp_pass_t *w, const view_snapshot_t *view, const zref_t *p
     if (w->park->n_full != full0) w->park_drop = PARK_CNT_ZONE_ROOM + 1;       /* (0.7: no room in the park table is overload: the query is dropped and counted, not answered; one that is too big is answered "not ready" as before) */
     return false;
   }
-  if (attach) park_mark_attach(w->park, pi, park_now_ns());
+  if (attach) park_mark_attach(w->park, pi, dns_mono_ns());
   if (pp.ask) park_ask(w->park, w->worker_idx, pi, &pp, pel);
   if (!w->woken) dbreg_cache_note_miss();            /* a query that had to wait for its zone (the cache manager counts misses) */
   return true;
@@ -3792,7 +3781,7 @@ static void lookup_ask(park_table_t *pt, int widx, int32_t pi, bool joined) {
 static int udp_park_lookup(udp_pass_t *w, const view_snapshot_t *view, const char *qname, uint16_t qtype, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
   char lname[DNS_NAME_TEXT_SIZE];
   if (!w->park || !view->name || w->park_timeout_ms == 0 || !lookup_name(qname, qtype, lname, sizeof(lname))) return 0;
-  const int64_t now = park_now_ms();
+  const int64_t now = dns_mono_ms();
   int64_t budget;
   const int64_t left = park_left_ms(w, now, &budget);      /* (a query that is parked again keeps its first deadline; 0.7 #402: a first run, the answer budget) */
   if (left <= 0) {
@@ -3838,7 +3827,7 @@ static void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined) {
 static int udp_park_cold(udp_pass_t *w, const view_snapshot_t *view, const zref_t *pel, const char *qname, uint16_t qtype, const udp_ipc_t *ipc, const uint8_t *req, size_t len) {
   char lname[DNS_NAME_TEXT_SIZE];
   if (!w->park || !view || !view->name || w->park_timeout_ms == 0 || !lookup_name(qname, qtype, lname, sizeof(lname)) || !park_cold_fits(w->park, pel->sview, view->name, lname)) return 0;
-  const int64_t now = park_now_ms();
+  const int64_t now = dns_mono_ms();
   int64_t budget;
   const int64_t left = park_left_ms(w, now, &budget);      /* (as udp_park()) */
   if (left <= 0) {
@@ -4212,13 +4201,13 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
   park_key_t k;
   while (ring && park_wake_pop(ring, &k)) {
     if (k.ask == 1) {                                   /* 0.7 store: no shared slot was free to ask the ingest thread: this worker asks from its own ring, the queries stay parked */
-      const uint32_t n = park_ask_fetch_key(t, w->worker_idx, k.key, park_now_ms() + (int64_t)w->park_timeout_ms);
+      const uint32_t n = park_ask_fetch_key(t, w->worker_idx, k.key, dns_mono_ms() + (int64_t)w->park_timeout_ms);
       for (uint32_t i = 0; i < n; i++) store_status_note_cold(0, STORE_COLD_FETCH);
     } else if (k.ask == 2) {                            /* the attach of a zone id failed and has no name: the queries that wait for the id ask for their zones */
-      const uint32_t n = park_ask_fetch_zid(t, w->worker_idx, k.key, park_now_ms() + (int64_t)w->park_timeout_ms);
+      const uint32_t n = park_ask_fetch_zid(t, w->worker_idx, k.key, dns_mono_ms() + (int64_t)w->park_timeout_ms);
       for (uint32_t i = 0; i < n; i++) store_status_note_cold(0, STORE_COLD_FETCH);
     } else if (k.retry) {                                      /* 0.7 store S2: the attach did not work, or the zone is on its way by another route; the queries wait for it the park-timeout */
-      uint32_t n = park_retry_key(t, k.key, park_now_ms() + (int64_t)w->park_timeout_ms);
+      uint32_t n = park_retry_key(t, k.key, dns_mono_ms() + (int64_t)w->park_timeout_ms);
       if (k.fetch)                                      /* (only a read from the database counts as one: a zone that another attach or fetch has is waited for) */
         for (uint32_t i = 0; i < n; i++) store_status_note_cold(0, STORE_COLD_FETCH);
     } else if (k.ask == PARK_ASK_DROP) {                  /* 0.7: the ingest thread dropped the lookup, or the fetch, that they wait for (its queue was full, or it waited too long): they are dropped (below) */
@@ -4230,19 +4219,19 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
     }
   }
   if (ring && park_wake_take_overflow(ring)) (void)park_wake_all(t);          /* a wake was lost: every query looks again */
-  (void)park_expire(t, park_now_ms());
+  (void)park_expire(t, dns_mono_ms());
   if (t->nunsent) park_ask_again(t, w->worker_idx);     /* the requests that a full ring refused */
   if (t->nready == 0) return;
   park_entry_t *e;
   while ((e = park_next_done(t))) {
     bool timed_out = e->state == PARK_TIMEOUT;
-    if (e->attach) store_status_note_cold(timed_out ? 0 : (uint64_t)(park_now_ns() - e->t_park_ns), timed_out ? STORE_COLD_TIMEOUT : STORE_COLD_ATTACH);       /* (0.7 store S2) */
+    if (e->attach) store_status_note_cold(timed_out ? 0 : (uint64_t)(dns_mono_ns() - e->t_park_ns), timed_out ? STORE_COLD_TIMEOUT : STORE_COLD_ATTACH);       /* (0.7 store S2) */
     /* 0.7: a cold query that cannot be served is dropped and counted, like a query that RRL drops: never REFUSED or SERVFAIL for a zone the database may have.  The ingest thread said it dropped what the query waits for
      * (PARK_END_DROP): dropped now.  The time of the query is up (or a lookup was woken without its answer after that): the request is looked at once more, as the zone may have come with no wake-up; it is answered if it is there
      * and dropped if it is not (udp_one(), the TCP path: w->expired).  SERVFAIL + EDE 14 is for a failure (the fetch or the lookup failed). */
     const bool failed = timed_out && e->end == PARK_END_FAIL;
     const bool lk = e->lookup != 0;
-    const bool late = !timed_out && lk && park_now_ms() >= e->deadline_ms;
+    const bool late = !timed_out && lk && dns_mono_ms() >= e->deadline_ms;
     if (timed_out && e->end == PARK_END_DROP) {
       park_cnt_note(lk ? PARK_CNT_LK_QUEUE : PARK_CNT_ZONE_QUEUE);
       if (e->kind == PARK_UDP) {
@@ -4882,7 +4871,7 @@ static int worker_kq_rebuild(const worker_watch_t *ww) {
   }
   EV_SET(&ev, ww->parent_pid, EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT, 0, (void *)(uintptr_t)1001);
   (void)kevent(kq, &ev, 1, NULL, 0, NULL);      /* (as at the start: the loop also looks at getppid() before it serves) */
-  const int64_t now = park_now_ms();
+  const int64_t now = dns_mono_ms();
   for (size_t k = 0; g_tcp_pool && k < sizeof(t_tcp_own) / sizeof(t_tcp_own[0]); k++) {
     for (uint64_t b = t_tcp_own[k]; b; b &= b - 1) {   /* (a copy: tcp_client_close() clears the bit) */
       tcp_stream_ctx_t *c = &g_tcp_pool[k * 64 + (size_t)__builtin_ctzll(b)];
@@ -5137,7 +5126,7 @@ worker_startup_success:;
     /* with queries parked the wait ends at the first deadline (and at a wake-up: EVFILT_USER, PARK_WAKE_IDENT) */
     struct timespec park_ts, *park_tp = NULL;
     if (park_on && park.nwait > 0) {
-      int64_t left = park_next_deadline_ms(&park, park_now_ms());
+      int64_t left = park_next_deadline_ms(&park, dns_mono_ms());
       if (park.nunsent && left > 1) left = 1;            /* (a request that a full ring refused is made again: look again soon) */
       park_ts.tv_sec = left / 1000;
       park_ts.tv_nsec = (left % 1000) * 1000000;
@@ -5213,7 +5202,7 @@ worker_startup_success:;
         {
           /* D1a: a 1 ms resume timer of a parked request that a READ event already ran is not the idle timeout: the connection is looked at
            * again when its real deadline comes (a timer that fired early is the same case) */
-          int64_t tnow = park_now_ms();
+          int64_t tnow = dns_mono_ms();
           if (tnow + 2 < ctx_tcp->idle_deadline_ms) {
             struct kevent ev_t;
             EV_SET(&ev_t, client_fd, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, tcp_ms_until(ctx_tcp->idle_deadline_ms, tnow), ctx_tcp);
@@ -5797,7 +5786,7 @@ process_tcp_client: ;
             }
             if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: as udp_park_cold(): the connection is parked by the name and a store thread walks it */
               char lname[DNS_NAME_TEXT_SIZE];
-              const int64_t pnow = park_now_ms();
+              const int64_t pnow = dns_mono_ms();
               uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
               if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(&park, pel.sview, route.view->name, lname)) {
                 const bool joined = park_has_wait(&park, route.view->name, lname);
@@ -5860,7 +5849,7 @@ process_tcp_client: ;
             if (__builtin_expect(!route.entry && !zref_present(&pel) && park_on && (ctx_tcp->park_deadline_ms == 0 || ctx_tcp->lookup_respark) && !ctx_tcp->not_ready_now, 0) && lookup_wanted(route.view, msg[2], qclass)) {
               /* 0.7: as udp_one(): a name that no zone of the store covers while the first pass of the view is going on is looked up, and the connection parked (a request that was woken without the answer is parked again, until its first deadline) */
               char lname[DNS_NAME_TEXT_SIZE];
-              const int64_t pnow = park_now_ms();
+              const int64_t pnow = dns_mono_ms();
               const bool again = ctx_tcp->park_deadline_ms != 0;
               const int64_t left = again ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
               uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
@@ -5903,7 +5892,7 @@ process_tcp_client: ;
             }
             if (__builtin_expect(!route.entry && zref_present(&pel) && !answered, 0)) {
               if (ctx_tcp->park_deadline_ms == 0 && pel.el && ((msg[2] >> 3) & 0x0F) == 0) atomic_fetch_add_explicit(&pel.el->freq, 1, memory_order_relaxed);   /* once per query (an UPDATE does not count) */
-              int64_t pnow = park_now_ms();
+              int64_t pnow = dns_mono_ms();
               int64_t left = ctx_tcp->park_deadline_ms ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
               if (park_on && !ctx_tcp->not_ready_now && left > 0) {
                 if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, ctx_tcp->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
@@ -5923,7 +5912,7 @@ process_tcp_client: ;
                 }
                 if (pi >= 0) {
                   if (ctx_tcp->park_deadline_ms != 0) park_limit(&park, pi, pnow + left);      /* (0.7 #402: parked again, it keeps its first deadline) */
-                  if (attach) park_mark_attach(&park, pi, park_now_ns());
+                  if (attach) park_mark_attach(&park, pi, dns_mono_ns());
                   if (pp.ask) park_ask(&park, ctx->thread_id, pi, &pp, &pel);
                   if (ctx_tcp->park_deadline_ms == 0) dbreg_cache_note_miss();
                   ctx_tcp->park_deadline_ms = pnow + left;
@@ -6718,12 +6707,12 @@ static bool ctl_send_until(int fd, const void *buf, size_t len, int64_t deadline
     ssize_t n = send(fd, p + sent, len - sent, 0);
     if (n > 0) {
       sent += (size_t)n;
-      if (sent < len && park_now_ms() >= deadline_ms) return false;
+      if (sent < len && dns_mono_ms() >= deadline_ms) return false;
       continue;
     }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      int64_t left = deadline_ms - park_now_ms();
+      int64_t left = deadline_ms - dns_mono_ms();
       if (left <= 0) return false;
       struct pollfd pfd = {.fd = fd, .events = POLLOUT};
       int pr = poll(&pfd, 1, left < CTL_SEND_WAIT_MS ? (int)left : CTL_SEND_WAIT_MS);
@@ -6735,7 +6724,7 @@ static bool ctl_send_until(int fd, const void *buf, size_t len, int64_t deadline
 }
 
 static bool ctl_send_all(int fd, const void *buf, size_t len) {
-  return ctl_send_until(fd, buf, len, park_now_ms() + CTL_REPLY_MS);
+  return ctl_send_until(fd, buf, len, dns_mono_ms() + CTL_REPLY_MS);
 }
 
 /* 0.7 WP5: the memory figures of `karictl store` (the inputs of dns_db_ingest.c's ma_inputs(), fetch-concurrency left at its default) */
@@ -7407,11 +7396,6 @@ static struct {
 uint64_t g_alerts_active;
 uint64_t g_alerts_zones, g_alerts_check_us, g_alerts_build_us;
 
-static uint64_t alerts_clock_us(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
-}
 
 static void alert_scope_zone(alert_log_ctx_t *c, const char *zone, const char *view) {
   snprintf(c->scope, sizeof(c->scope), "zone %.255s (view %.63s)", zone, view);
@@ -7478,7 +7462,7 @@ STATIC_TEST void alerts_tick(time_t now) {
   if (now < g_alerts.next_run) return;
   server_config_t *cfg = acquire_config_snapshot();
   if (!cfg) return;
-  const uint64_t t_start = alerts_clock_us();
+  const uint64_t t_start = dns_mono_us();
   const uint32_t interval = cfg->alerts.interval ? cfg->alerts.interval : ALERT_INTERVAL_DEFAULT;
   alert_log_ctx_t lc;
   lc.interval = interval;
@@ -7486,9 +7470,9 @@ STATIC_TEST void alerts_tick(time_t now) {
     g_alerts.built = true;
     g_alerts.cfg_generation = cfg->generation;
     g_alerts.server.have_prev = false;
-    const uint64_t t_build = alerts_clock_us();
+    const uint64_t t_build = dns_mono_us();
     alerts_build_zone_list(cfg, &lc);
-    g_alerts_build_us = alerts_clock_us() - t_build;
+    g_alerts_build_us = dns_mono_us() - t_build;
   }
   uint64_t active = 0;
 
@@ -7540,7 +7524,7 @@ STATIC_TEST void alerts_tick(time_t now) {
   }
   g_alerts_active = active;
   g_alerts_zones = g_alerts.nzones;
-  g_alerts_check_us = alerts_clock_us() - t_start;
+  g_alerts_check_us = dns_mono_us() - t_start;
   g_alerts.next_run = now + (time_t)interval;
   release_config_snapshot(cfg);
 }
@@ -8219,7 +8203,7 @@ void *control_thread_func(void *arg) {
               } else {
                 char resp_hdr[64];
                 int hlen = snprintf(resp_hdr, sizeof(resp_hdr), "OK %zu\n", (size_t)match_count + obs_fold_n);
-                const int64_t obs_deadline = park_now_ms() + CTL_REPLY_MS;   // (one deadline for the header and every item)
+                const int64_t obs_deadline = dns_mono_ms() + CTL_REPLY_MS;   // (one deadline for the header and every item)
                 bool obs_ok = ctl_send_until(cfd, resp_hdr, snprintf_len(hlen, sizeof(resp_hdr)), obs_deadline);
 
                 for (uint32_t k = 0; obs_ok && k < match_count; k++) {
@@ -8323,7 +8307,7 @@ void *control_thread_func(void *arg) {
                     }
                   }
                   int hlen = snprintf(resp_hdr, sizeof(resp_hdr), "OK %zu %s\n", pn + fn, next[0] ? next : "-");
-                  const int64_t pdeadline = park_now_ms() + CTL_REPLY_MS;
+                  const int64_t pdeadline = dns_mono_ms() + CTL_REPLY_MS;
                   bool pok = ctl_send_until(cfd, resp_hdr, snprintf_len(hlen, sizeof(resp_hdr)), pdeadline);
                   for (size_t k = 0; pok && k < pn; k++) {
                     zone_observatory_snapshot_t snap_item;

@@ -613,11 +613,6 @@ static void as_reset(void) {                                /* a new loader: wha
   for (size_t i = 0; i < KARIDNS_DB_MAX_VIEWS; i++) atomic_store_explicit(&g_as[i].valid, false, memory_order_relaxed);
 }
 
-static int64_t now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* rights                                                                                                         */
@@ -1242,7 +1237,6 @@ rejected:
 /* 0.7 M3: the zone images that came (store.fill.*, karictl store): validated, their octets and the time of the validation, the ones that were refused, and what became of the others: put in the
  * store alone (a bulk body of a zone without a version here) or installed as an entry (a query's fetch, a changed zone, heap mode).  Relaxed atomics: the stream thread or a builder writes. */
 static _Atomic uint64_t g_fill_images, g_fill_image_bytes, g_fill_validate_ns, g_fill_invalid, g_fill_store_only, g_fill_resident;
-static int64_t mono_ns(void);
 
 /* ZONE_END work, on the stream thread (ingest-threads 1) or a builder: check the image, put it in the store alone or publish it
  * into the entry, enter the zone in the registry.  Sets j->status / j->reason; the reply is the caller's. */
@@ -1350,7 +1344,7 @@ static void job_execute(ing_job_t *j) {
   {
     const zone_image_policy_t pol = { j->zone, j->serial, j->rr_count, j->img_size, j->lim_bytes, j->lim_records, (j->zflags & KDB_ZF_EXTENDED) != 0, (j->zflags & KDB_ZF_TINYDNS) != 0, false };
     char vw[160];
-    const int64_t tv0 = mono_ns();
+    const int64_t tv0 = dns_mono_ns();
     int vr = zone_image_validate_ex(j->img, j->img_len, &pol, vw, sizeof(vw));
 #ifdef KARIDNS_UNIT_TEST
     if (atomic_load_explicit(&db_ingest_test_validate_oom, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&db_ingest_test_validate_oom, 1, memory_order_relaxed) > 0) {
@@ -1359,7 +1353,7 @@ static void job_execute(ing_job_t *j) {
     }
 #endif
     if (vr == -2) j->oom = true;                         /* (no memory for the check: no verdict on the image) */
-    atomic_fetch_add_explicit(&g_fill_validate_ns, (uint64_t)(mono_ns() - tv0), memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fill_validate_ns, (uint64_t)(dns_mono_ns() - tv0), memory_order_relaxed);
     atomic_fetch_add_explicit(&g_fill_images, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_fill_image_bytes, j->img_len, memory_order_relaxed);
     if (vr != 0) {
@@ -1636,7 +1630,7 @@ static void retire_if_due(ing_t *g, bool force) {
 static void apply_delta(ing_t *g) {
   if (dbreg_pending_count() == 0) return;
   g->delta_failed = snapshot_apply_db_delta() < 0;
-  g->last_delta_ms = now_ms();
+  g->last_delta_ms = dns_mono_ms();
 }
 
 /* publish new zones when a second has passed since the last time (design 4.4: the first DB zones appear early) */
@@ -1747,7 +1741,7 @@ static uint16_t fgp_u16(uint32_t v) { return v > 0xFFFFu ? 0xFFFFu : (uint16_t)v
 static void fgp_read(ing_t *g, fgp_t *o) {
   o->wait = g->nwq + g->nlq;
   o->fly = g->nfreq > g->nbulk ? g->nfreq - g->nbulk : 0;
-  const int64_t now = mono_ns();
+  const int64_t now = dns_mono_ns();
   if (g->fgp_at_ns == 0 || now - g->fgp_at_ns >= FGP_ATT_CACHE_NS) {
     park_fg_attach(&g->fgp_att, &g->fgp_behind);
     g->fgp_at_ns = now;
@@ -1777,13 +1771,13 @@ static void fill_thr_note(uint8_t *st, int64_t *since, uint8_t why, int64_t now)
 }
 /* the fill stops asking for its limit without ending (a retry wait, no loader, no store, the journal wait): no hold of it is counted until it asks again */
 static void fill_thr_end(ing_t *g) {
-  if (g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, 0, mono_ns());
+  if (g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, 0, dns_mono_ns());
 }
 /* the fill asks for its limit (bulk_take()) */
-static bool fill_asks(const ing_t *g) { return g->bg_on && g->fetch_fd >= 0 && dbdir() && !(g->bg_retry_ms && now_ms() < g->bg_retry_ms); }
+static bool fill_asks(const ing_t *g) { return g->bg_on && g->fetch_fd >= 0 && dbdir() && !(g->bg_retry_ms && dns_mono_ms() < g->bg_retry_ms); }
 /* queries wait: the fill is held for them also in a pass of fetch_issue() that does not ask for its limit (its limit is below the maximum while they wait: fill_limit_of()) */
 static void fill_thr_check(ing_t *g) {
-  if (!g->qonly && (g->nwq || g->nlq) && g->fill_thr != FILL_THR_OTHER && fill_asks(g)) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, FILL_THR_OTHER, mono_ns());
+  if (!g->qonly && (g->nwq || g->nlq) && g->fill_thr != FILL_THR_OTHER && fill_asks(g)) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, FILL_THR_OTHER, dns_mono_ns());
 }
 static uint32_t fill_limit(ing_t *g) {
   fgp_t p;
@@ -1795,7 +1789,7 @@ static uint32_t fill_limit(ing_t *g) {
   if (hold && !g->fill_held) atomic_fetch_add_explicit(&g_fill_throttled, 1, memory_order_relaxed);
   g->fill_held = hold;
   const uint8_t why = !hold ? 0 : fill_thr_why(p.wait > 0 || p.behind || !p.ck, false, true);   /* (a checkpoint is the only reason when no query waits for the ingest thread and the store threads are not behind: then only attaches lower the limit, att > 0, and they wait behind it) */
-  if (why != g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, why, mono_ns());
+  if (why != g->fill_thr) fill_thr_note(&g->fill_thr, &g->fill_thr_ns, why, dns_mono_ns());
   atomic_store_explicit(&g_fill_limit_last, lim, memory_order_relaxed);
   atomic_store_explicit(&g_fgp_pub, (uint64_t)fgp_u16(p.wait) | ((uint64_t)fgp_u16(p.fly) << 16) | ((uint64_t)fgp_u16(p.att) << 32) | ((uint64_t)p.behind << 48) | ((uint64_t)p.ck << 49) | ((uint64_t)hold << 50), memory_order_relaxed);
   return lim;
@@ -2017,11 +2011,6 @@ static void fq_hist_add(int64_t ms) {
   int b = ms <= 1 ? 0 : ms <= 10 ? 1 : ms <= 100 ? 2 : ms <= 1000 ? 3 : 4;
   atomic_fetch_add_explicit(&g_fq_hist[b], 1, memory_order_relaxed);
 }
-static int64_t mono_ns(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
 static _Atomic uint32_t g_xfr_timeout_ms = KARIDNS_DB_XFR_FETCH_TIMEOUT_DEFAULT;   /* database { transfer-fetch-timeout } */
 static _Atomic uint64_t g_apex_asked, g_apex_answered, g_apex_walks;   /* D1a step 6: summaries asked for (for the apex of a zone out of memory, after a reload) / their fetches that ended */
 static _Atomic uint32_t g_warm_n;                         /* the length of the list of zones to read (g->nwarm, for dbstatus) */
@@ -2048,7 +2037,7 @@ static int64_t delta_interval_ms(void) { return dbreg_cache_limit() ? ING_DELTA_
 
 static void maybe_apply_delta(ing_t *g) {
   /* the garbage of summaries past its bound is published at once, not at the pace of the delta interval */
-  if (dbreg_pending_count() > 0 && ((dbreg_garbage_due() && !g->delta_failed) || now_ms() - g->last_delta_ms >= delta_interval_ms())) apply_delta(g);
+  if (dbreg_pending_count() > 0 && ((dbreg_garbage_due() && !g->delta_failed) || dns_mono_ms() - g->last_delta_ms >= delta_interval_ms())) apply_delta(g);
 }
 
 static void drain_results(ing_t *g) {
@@ -2513,7 +2502,7 @@ static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   atomic_store_explicit(&g_st.batch_kind, g->batch_kind, memory_order_relaxed);
   atomic_store_explicit(&g_st.batch_done, false, memory_order_relaxed);
   atomic_store_explicit(&g_st.batch_time, (int64_t)time(NULL), memory_order_relaxed);
-  g->last_delta_ms = now_ms();
+  g->last_delta_ms = dns_mono_ms();
 }
 
 /* D1a step 5 (design 3.3, 8.3): is this zone of a batch left out of memory?  Only with memory-limit, only when the database zones are above the
@@ -2877,7 +2866,7 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   if (g->req_wait) {                                     /* 0.7 WP7b: a reload of one zone: the body is being fetched, and the answer says what became of it: the loader (it waits for BATCH_RESULT) and the request wait for it */
     g->defer_end = true;
     g->defer_batch = b->batch_id;
-    g->defer_ms = now_ms();
+    g->defer_ms = dns_mono_ms();
     return;
   }
   batch_finish(g, b->batch_id);
@@ -3173,7 +3162,7 @@ static void protocol_error(ing_t *g, const char *reason) {
 STATIC_TEST _Atomic int64_t g_ing_yield_ns = 1000000;      /* (a variable so that a test can make every pass yield: test_db_fetch.c) */
 #define ING_YIELD_EVERY 1
 static inline bool ing_yield(int64_t t0, unsigned handled) {
-  if ((handled % ING_YIELD_EVERY) != 0 || mono_ns() - t0 < atomic_load_explicit(&g_ing_yield_ns, memory_order_relaxed)) return false;
+  if ((handled % ING_YIELD_EVERY) != 0 || dns_mono_ns() - t0 < atomic_load_explicit(&g_ing_yield_ns, memory_order_relaxed)) return false;
   return park_fetch_pending();
 }
 
@@ -3245,7 +3234,7 @@ static bool stream_frame(ing_t *g, const kdb_frame_t *fr) {
 }
 
 static void stream_pass(ing_t *g) {
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   for (int round = 0; round < ING_READ_ROUNDS && g->stream_fd >= 0; round++) {
     if (g->sresume || g->held_valid) {
       g->sresume = false;                                /* (the frames the last pass left, or the one that waits, are handled first) */
@@ -3263,7 +3252,7 @@ static void stream_pass(ing_t *g) {
         drop_stream(g);
         return;
       }
-      g->s_rx_ms = now_ms();
+      g->s_rx_ms = dns_mono_ms();
       if (kdb_framer_feed(&g->fr, g->rbuf, (size_t)n) != KDB_OK) {
         protocol_error(g, g->fr.reason);
         return;
@@ -3287,7 +3276,7 @@ static void stream_pass(ing_t *g) {
       if (g->stream_fd < 0) return;
       /* (0.7 M2: a pass of the stream thread is not longer than the time slice whether or not a request waits: the pages of a manifest pass are copies, a megabyte of them is a few hundred microseconds, and
        * the fetch stream, the answers of the lookups and the bodies that wake the queries are served between the passes) */
-      if (mono_ns() - t0 >= atomic_load_explicit(&g_ing_yield_ns, memory_order_relaxed)) {
+      if (dns_mono_ns() - t0 >= atomic_load_explicit(&g_ing_yield_ns, memory_order_relaxed)) {
         g->sresume = true;
         return;
       }
@@ -3296,9 +3285,9 @@ static void stream_pass(ing_t *g) {
 }
 
 static void on_stream_readable(ing_t *g) {
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   stream_pass(g);
-  db_recon_note_stream(mono_ns() - t0);                 /* 0.7 M2: store.ingest.stream_max_us */
+  db_recon_note_stream(dns_mono_ns() - t0);                 /* 0.7 M2: store.ingest.stream_max_us */
 }
 
 /* the reconcile thread has said something (EVFILT_USER ING_EVT_RECON): a protocol error it found in what the loader sent, bodies that are wanted, a free slot or an idle thread for the frame that waits */
@@ -3952,7 +3941,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
         g->bg_again = false;
         g->bg_zid = 0;
       } else if (g->bg_fail > 0) {
-        g->bg_retry_ms = now_ms() + 5000;
+        g->bg_retry_ms = dns_mono_ms() + 5000;
         fill_thr_end(g);                                 /* (a retry wait is no hold) */
         g->bg_zid = 0;
         g->bg_fail = 0;
@@ -4074,7 +4063,7 @@ static int64_t s_shed_rel_ms;                            /* ... and when the nam
 static bool s_shed_since;                                /* a name was remembered after the last release (not s_shed_last_ms > s_shed_rel_ms: both can fall in one millisecond) */
 static void shed_remember(uint64_t ckey) {
   if (!ckey) return;
-  s_shed_last_ms = now_ms();
+  s_shed_last_ms = dns_mono_ms();
   s_shed_since = true;
   park_shed_remember(ckey, s_shed_last_ms);
 }
@@ -4084,7 +4073,7 @@ static void shed_remember(uint64_t ckey) {
  * right after the release in the same millisecond is held; the names shed in the current millisecond before it are released at the next look (the loop looks every ING_WQ_TICK_MS while names are remembered). */
 static void shed_release_check(const ing_t *g) {
   if (!s_shed_since || g->nlq != 0 || !lookup_ready(g)) return;      /* (nothing was remembered since the last release, or not caught up) */
-  const int64_t now = now_ms();
+  const int64_t now = dns_mono_ms();
   const int64_t gap = (int64_t)atomic_load_explicit(&g_park_timeout_ms, memory_order_relaxed) / 8;
   if (now - s_shed_rel_ms < (gap > 10 ? gap : 10) || now <= s_shed_last_ms) return;      /* (a name was remembered in this millisecond: it would be kept, the next look releases it) */
   s_shed_rel_ms = now;
@@ -4153,8 +4142,8 @@ static void lookup_start(ing_t *g, const park_fetch_req_t *q, int vi, uint64_t c
   r->lkst = LKS_ASK;
   r->placed = true;                                      /* (the place stays with the request: the lookup, and the fetch of the zone that comes of it) */
   r->ckey = ckey;
-  r->sent_ms = now_ms();
-  r->lk_t0 = mono_ns();
+  r->sent_ms = dns_mono_ms();
+  r->lk_t0 = dns_mono_ns();
   snprintf(r->view_name, sizeof(r->view_name), "%s", g->view_names[vi]);
   snprintf(r->zone, sizeof(r->zone), "%s", q->zone);
   r->zh = dns_name_hash_ci(r->zone);
@@ -4239,7 +4228,7 @@ static void lookup_offer(ing_t *g, const park_fetch_req_t *q, int vi) {
   struct ing_lq *e = &g->lq[(g->lq_head + g->nlq) % ING_LQ_MAX];
   e->q = *q;
   e->key = key;
-  e->deadline_ms = now_ms() + (int64_t)atomic_load_explicit(&g_park_timeout_ms, memory_order_relaxed);
+  e->deadline_ms = dns_mono_ms() + (int64_t)atomic_load_explicit(&g_park_timeout_ms, memory_order_relaxed);
   g->nlq++;
   if (g->nlq > atomic_load_explicit(&g_lk_peak, memory_order_relaxed)) atomic_store_explicit(&g_lk_peak, g->nlq, memory_order_relaxed);
   lookup_note(g);
@@ -4263,8 +4252,8 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     if (done.ckey) park_claim_clear(done.ckey);
     return;
   }
-  if (ok) fq_hist_add(now_ms() - done.sent_ms);
-  if (ok && !done.bulk && done.prio == KDB_FETCH_PRIO_QUERY) qf_hist_add((now_ms() - done.sent_ms) * 1000000LL);      /* (0.7 first-fill latency: the time of a query's fetch, store.fetch.query.rtt.*) */
+  if (ok) fq_hist_add(dns_mono_ms() - done.sent_ms);
+  if (ok && !done.bulk && done.prio == KDB_FETCH_PRIO_QUERY) qf_hist_add((dns_mono_ms() - done.sent_ms) * 1000000LL);      /* (0.7 first-fill latency: the time of a query's fetch, store.fetch.query.rtt.*) */
   /* (review #279, 1, C, D) a body of the fill that failed while a query asks for the zone itself (its own request on its way, or waiting in the wait queue with the zone's claim held): the zone's
    * state (LOADING, or the element of a zone of the store) is the query's request's, and so are the queries that wait; the end of that request ends it and wakes them (a body of the fill that
    * failed must not drop queries that their own read answers).  A body that came is installed: it ends the state and wakes them as it always did (they are answered from it, not after their
@@ -4289,7 +4278,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     logev_post(LOGC_DATABASE, 2, NULL, 0, "[DB] fetch of zone '%s' (view '%s') failed: %s", done.zone, done.view_name, why && why[0] ? why : "no reason given");
   else
     logev_post(LOGC_DATABASE, 2, NULL, 0, "[DB] fetch %llu of zone '%s' (view '%s') done in %lld ms%s", (unsigned long long)done.id, done.zone, done.view_name,
-               (long long)(now_ms() - done.sent_ms), done.dropped ? ": unchanged, the version in memory stays" : "");
+               (long long)(dns_mono_ms() - done.sent_ms), done.dropped ? ": unchanged, the version in memory stays" : "");
   if (done.bulk) {                                       /* 0.7 WP7b: the background fetch of the wanted bodies */
     if (g->nbulk) g->nbulk--;
     db_recon_note_fetch(DBR_IN_FLIGHT, g->nbulk);
@@ -4373,7 +4362,7 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   r->sid = sid;
   r->nonstore = nonstore;
   r->reqfetch = true;
-  r->sent_ms = now_ms();
+  r->sent_ms = dns_mono_ms();
   snprintf(r->view_name, sizeof(r->view_name), "%s", view_name);
   snprintf(r->zone, sizeof(r->zone), "%s", zone);
   r->zh = dns_name_hash_ci(r->zone);
@@ -4450,7 +4439,7 @@ static void fetch_fail_all(ing_t *g, const char *why) {
 
 static void fetch_expire(ing_t *g) {
   if (g->nfreq == 0) return;
-  int64_t now = now_ms();
+  int64_t now = dns_mono_ms();
   for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
     if (g->freq[i].active && now - g->freq[i].sent_ms >= g_ing_fetch_timeout_ms) {
       g->freq[i].timedout = true;
@@ -4535,7 +4524,7 @@ static int warm_hot_gate(ing_t *g) {
     }
     if (g->nfreq - g->nbulk >= atomic_load_explicit(&g_fetch_conc, memory_order_relaxed) || dbreg_cache_over_limit()) return 0;
   }
-  return park_rate_check(now_ms(), true) ? 1 : 0;        /* the bucket is at least half full (and has a token): the queries come first */
+  return park_rate_check(dns_mono_ms(), true) ? 1 : 0;        /* the bucket is at least half full (and has a token): the queries come first */
 }
 
 /* B2 W5: one pass of fetch_issue() runs about ING_FETCH_SLICE_NS (a time slice, checked every eighth request) and then the main loop serves the streams (the loader's answers, the
@@ -4699,14 +4688,14 @@ int db_ingest_test_fill_thr_ev(int ev, int64_t held_ns) {
   t.bg_on = true;
   t.fetch_fd = 0;
   t.fill_thr = FILL_THR_CK;
-  t.fill_thr_ns = mono_ns() - held_ns;
+  t.fill_thr_ns = dns_mono_ns() - held_ns;
   const dbdir_ops_t *was = atomic_exchange(&g_dbdir, &dir);
   if (ev == 0) {
     park_fetch_req_t q;
     uint32_t zid, back;
     bool np;
     int64_t sid;
-    t.bg_retry_ms = now_ms() + 5000;
+    t.bg_retry_ms = dns_mono_ms() + 5000;
     (void)bulk_take(&t, &q, &zid, &back, &np, &sid);
   } else {
     t.nwq = 1;
@@ -4730,16 +4719,16 @@ static void fetch_issue(ing_t *g) {
   int64_t wq_deadline = 0;                               /* ... and its deadline */
   fill_thr_check(g);
   int handled = 0;
-  int64_t t0 = mono_ns();
+  int64_t t0 = dns_mono_ns();
   g->fmore = false;
-  if (g->nwq > 0) wq_expire(g, now_ms());                /* (the requests that waited until park-timeout) */
-  if (g->nlq > 0) lq_expire(g, now_ms());                /* (and the lookups) */
+  if (g->nwq > 0) wq_expire(g, dns_mono_ms());                /* (the requests that waited until park-timeout) */
+  if (g->nlq > 0) lq_expire(g, dns_mono_ms());                /* (and the lookups) */
   for (;;) {
     fetch_release(&hold_place, &hold_tok, &hold_key);    /* (the request of the last round did not become a fetch: it was refused, a duplicate, or in memory) */
     from_wq = wq_room = false;
     bulk = false;
     wq_deadline = 0;
-    if (++handled > ING_FETCH_SLICE_N || ((handled & 7) == 0 && mono_ns() - t0 >= ING_FETCH_SLICE_NS)) {
+    if (++handled > ING_FETCH_SLICE_N || ((handled & 7) == 0 && dns_mono_ns() - t0 >= ING_FETCH_SLICE_NS)) {
       g->fmore = true;
       break;
     }
@@ -4749,7 +4738,7 @@ static void fetch_issue(ing_t *g) {
     } else if (g->nlq > 0 && g->lq_turn && lq_pump_one(g)) {      /* 0.7: a lookup, in its turn (the lookups and the fetches that wait take places by turns) */
       g->lq_turn = false;
       continue;
-    } else if (g->nwq > 0 && wq_head_ready(g, now_ms())) {      /* the oldest request that waited goes first (it holds its claim mark and nothing else) */
+    } else if (g->nwq > 0 && wq_head_ready(g, dns_mono_ms())) {      /* the oldest request that waited goes first (it holds its claim mark and nothing else) */
       struct ing_wq e;
       g->lq_turn = true;
       wq_take_head(g, &e);
@@ -4852,7 +4841,7 @@ static void fetch_issue(ing_t *g) {
      * requests do not (they are not queries): they are put back, or refused as they always were. */
     const bool can_wait = !warm && q.mode == KDB_FETCH_FULL && q.prio == KDB_FETCH_PRIO_QUERY;
     if (can_wait && !from_wq && g->nwq > 0) {            /* others wait: this one goes behind them */
-      if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, 0, false, false, now_ms())) wq_overflow(&q);
+      if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, 0, false, false, dns_mono_ms())) wq_overflow(&q);
       continue;
     }
     if (q.mode != KDB_FETCH_SUMMARY) {
@@ -4868,7 +4857,7 @@ static void fetch_issue(ing_t *g) {
         if (over && can_wait) {
           /* (0.7 B2 W8) room on demand: with none waiting before it, room is made now (the zones that the cache manager would take at its next round, the coldest first); if that
            * does not bring the zones in memory under the hard line the request waits for it (wq_head_ready() makes room again) */
-          int64_t tn = now_ms();
+          int64_t tn = dns_mono_ms();
           if (g->nwq == 0 && tn >= g->room_next_ms) {
             (void)dbreg_cache_make_room(1, NULL);
             over = dbreg_cache_over_limit();
@@ -4882,7 +4871,7 @@ static void fetch_issue(ing_t *g) {
         if (!over && !hold_place && !bulk && (can_wait || g->nwq == 0)) hold_place = park_place_take();
         if (over || (!hold_place && !bulk)) {      /* (0.7 first-fill latency: a body of the fill takes no place, bulk_take() kept it to fill_limit()) */
           if (can_wait) {                                /* every place is taken */
-            if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, now_ms())) wq_overflow(&q);
+            if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, dns_mono_ms())) wq_overflow(&q);
             continue;
           }
           if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
@@ -4909,10 +4898,10 @@ static void fetch_issue(ing_t *g) {
       /* the queries come first: a summary for the apex (the walk after a reload) takes a token only from a bucket that is more than half full, so that the walk
        * cannot leave the queries without one; ... and so does a whole zone that the query path asks for in the background (a CNAME or glue leads into it, D1a step 8) */
       bool half = (warm && q.mode == KDB_FETCH_SUMMARY) || (q.prio == KDB_FETCH_PRIO_BACKGROUND && q.mode == KDB_FETCH_FULL);
-      hold_tok = park_rate_take(now_ms(), half);
+      hold_tok = park_rate_take(dns_mono_ms(), half);
       if (!hold_tok) {
         if (can_wait) {
-          if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, now_ms())) wq_overflow(&q);
+          if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, dns_mono_ms())) wq_overflow(&q);
           continue;
         }
         if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
@@ -4937,7 +4926,7 @@ static void fetch_issue(ing_t *g) {
       if (!g->freq[i].active) r = &g->freq[i];
     if (!r) {                                            /* every slot is taken */
       if (can_wait) {                                    /* a query's request waits for a slot, as for a place */
-        if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, now_ms())) wq_overflow(&q);
+        if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, dns_mono_ms())) wq_overflow(&q);
         continue;
       }
       if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
@@ -5006,7 +4995,7 @@ static void fetch_issue(ing_t *g) {
       g->nhot_flight++;
       atomic_store_explicit(&g_wl_flight, g->nhot_flight, memory_order_relaxed);
     }
-    r->sent_ms = now_ms();
+    r->sent_ms = dns_mono_ms();
     snprintf(r->view_name, sizeof(r->view_name), "%s", g->view_names[vi]);
     snprintf(r->zone, sizeof(r->zone), "%s", q.zone);
     r->zh = dns_name_hash_ci(r->zone);
@@ -5022,7 +5011,7 @@ static void fetch_issue(ing_t *g) {
   {                                                      /* the pass, for store.lookup.drain_* (a pass that handled nothing is not counted) */
     const uint32_t n = handled > 1 ? (uint32_t)(handled - 1) : 0;      /* (the count is one ahead at the end: it was raised to look at the next request) */
     if (n > 0) {
-      const uint64_t ns = (uint64_t)(mono_ns() - t0);
+      const uint64_t ns = (uint64_t)(dns_mono_ns() - t0);
       atomic_fetch_add_explicit(&g_fp_passes, 1, memory_order_relaxed);
       if (g->fmore) atomic_fetch_add_explicit(&g_fp_cut, 1, memory_order_relaxed);
       if (n > atomic_load_explicit(&g_fp_max_n, memory_order_relaxed)) atomic_store_explicit(&g_fp_max_n, n, memory_order_relaxed);
@@ -5139,7 +5128,7 @@ static void on_lookup_result(ing_t *g, const kdb_lookup_result_t *l) {
     fetch_discard(g, NULL, "an answer of no lookup");
     return;
   }
-  lookup_hist(mono_ns() - r->lk_t0);
+  lookup_hist(dns_mono_ns() - r->lk_t0);
   if (!l->found) {
     atomic_fetch_add_explicit(&g_lk_none, 1, memory_order_relaxed);
     fetch_complete(g, r, true, NULL);                    /* (the place is free at once) */
@@ -5236,7 +5225,7 @@ static void handle_fetch_msg(ing_t *g, const kdb_msg_t *m) {
 }
 
 static void on_fetch_readable(ing_t *g) {
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   unsigned handled = 0;
   for (int round = 0; round < ING_READ_ROUNDS && g->fetch_fd >= 0; round++) {
     if (g->fresume) {
@@ -5255,7 +5244,7 @@ static void on_fetch_readable(ing_t *g) {
         fetch_drop(g);
         return;
       }
-      g->f_rx_ms = now_ms();
+      g->f_rx_ms = dns_mono_ms();
       if (kdb_framer_feed(&g->ffr, g->frbuf, (size_t)n) != KDB_OK) {
         fetch_protocol_error(g, g->ffr.reason);
         return;
@@ -5276,9 +5265,9 @@ static void on_fetch_readable(ing_t *g) {
         return;
       }
       const bool fillmsg = g->fcur && g->fcur->fill && (msg.type == KDB_T_ZONE_IMAGE || msg.type == KDB_T_ZONE_END);
-      const int64_t tm0 = fillmsg ? mono_ns() : 0;
+      const int64_t tm0 = fillmsg ? dns_mono_ns() : 0;
       handle_fetch_msg(g, &msg);
-      if (fillmsg) g->fill_ns += mono_ns() - tm0;
+      if (fillmsg) g->fill_ns += dns_mono_ns() - tm0;
       if (g->fetch_fd < 0) return;
       if (ing_yield(t0, ++handled)) {
         g->fresume = true;
@@ -5318,7 +5307,7 @@ static void hot_send(ing_t *g) {
 /* warm-before-serve: the workers wait (db_ingest_hold_queries) until the loader's hot list is received and read, or the time is up; this says how it ended */
 static void hold_check(ing_t *g) {
   if (!g->hold) return;
-  int64_t now = now_ms();
+  int64_t now = dns_mono_ms();
   bool done = atomic_load_explicit(&g_wl_received, memory_order_acquire) && g->nhot == 0 && g->nhot_flight == 0 && !db_store_directory_wait();      /* (0.7: with a first fill of the store the list of the zones is complete when the first pass has ended) */     /* (zones of the list only: a pinned zone that waits for room must not hold the queries back) */
   if (!done && now < atomic_load_explicit(&g_hold_deadline_ms, memory_order_relaxed)) return;
   g->hold = false;
@@ -5336,7 +5325,7 @@ static void hold_check(ing_t *g) {
 bool db_ingest_hold_queries(void) {
   int64_t dl = atomic_load_explicit(&g_hold_deadline_ms, memory_order_relaxed);
   if (dl == 0 || atomic_load_explicit(&g_warm_done, memory_order_acquire)) return false;
-  return now_ms() < dl;
+  return dns_mono_ms() < dl;
 }
 
 static void fetch_adopt(ing_t *g, int fd) {
@@ -5375,7 +5364,7 @@ static void fetch_adopt(ing_t *g, int fd) {
         }
         if (r->lkst == LKS_ASK && r->mode == KDB_FETCH_LOOKUP_FULL && !(g->loader_feat & KDB_FEAT_LOOKUP_BODY)) r->mode = KDB_FETCH_LOOKUP;      /* (the new loader has not said it has the body: it is asked what every loader that looks up answers) */
       }
-      r->sent_ms = now_ms();
+      r->sent_ms = dns_mono_ms();
       (void)fetch_send_req(g, r);
     }
   if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
@@ -5392,7 +5381,7 @@ static void hot_add_cb(void *ud, const char *view, const char *zone) {
 static void hot_tick(const ing_cfg_t *c) {
   static dbreg_hot_t *s_hot;
   static int64_t s_due;
-  int64_t now = now_ms();
+  int64_t now = dns_mono_ms();
   if (dbdir()) return;                       /* 0.7 S3: no hot list: a zone is attached from the store when it is asked for (50 us), and the page cache / ARC survived the restart (design 6.2) */
   if (!s_hot) {
     if (s_due == 0) s_due = now + (int64_t)c->hot_interval * 1000;
@@ -5562,14 +5551,14 @@ static void *cache_thread(void *arg) {
     atomic_store_explicit(&g_limit_pct, c.enabled ? c.lim.pct : 0, memory_order_relaxed);
     set_fetch_limits(&c);
     atomic_store_explicit(&g_xfr_timeout_ms, c.xfr_timeout_ms ? c.xfr_timeout_ms : KARIDNS_DB_XFR_FETCH_TIMEOUT_DEFAULT, memory_order_relaxed);
-    if (c.enabled) ma_tick(lim, now_ms());                  /* 0.7 P-F: the sizing lines and the run-time warning */
+    if (c.enabled) ma_tick(lim, dns_mono_ms());                  /* 0.7 P-F: the sizing lines and the run-time warning */
     struct timespec ts = { 0, lim ? 50 * 1000000L : 0 };
     if (!lim) {
       ts.tv_sec = 1;
     } else {
-      int64_t t0 = now_ms();
+      int64_t t0 = dns_mono_ms();
       uint32_t n = dbreg_cache_manager_paused() ? 0 : dbreg_cache_round();   /* (a unit test that paused the manager makes the rounds itself: two of them at once would take out more and fight for the lock, CI flakes row 79) */
-      int64_t dt = now_ms() - t0;
+      int64_t dt = dns_mono_ms() - t0;
       if (n || dt > 50) syslog(LOG_DEBUG, "[DB] cache round: %u zone(s) taken out in %lld ms", n, (long long)dt);
       if (c.state_file) hot_tick(&c);
     }
@@ -5713,7 +5702,7 @@ static bool zone_stalled(const ing_job_t *j, int64_t *rx, bool paused, int64_t n
 }
 
 static void zone_stall_check(ing_t *g) {
-  const int64_t now = now_ms();
+  const int64_t now = dns_mono_ms();
   char why[KDB_REASON_LEN + DNS_NAME_TEXT_SIZE];
   if (g->stream_fd >= 0 && zone_stalled(g->cur, &g->s_rx_ms, g->read_off || g->held_valid || g->sresume, now)) {
     snprintf(why, sizeof(why), "zone '%s' was begun and nothing more came for %lld ms", g->cur->zone, (long long)(now - g->s_rx_ms));
@@ -5815,7 +5804,7 @@ static void *ingest_thread(void *arg) {
   rcu_aux_thread_pin();
   db_store_defer_thread(true);                          /* 0.7: its store calls do not wait for the journal; the commit at the end of a batch does (db_store_batch_end()) */
   struct kevent evs[8];
-  int64_t win_start = mono_ns(), busy_ns = 0, t_wake = win_start;
+  int64_t win_start = dns_mono_ns(), busy_ns = 0, t_wake = win_start;
   int kq_fails = 0;                                      /* (0.7: failed waits in a row, dns_kq_retry.h) */
   kq_rl_t kq_rl = { { 0, 0 }, { 0, 0 } };
 #ifdef KARIDNS_TEST_EVICT
@@ -5828,7 +5817,7 @@ static void *ingest_thread(void *arg) {
     struct timespec ts, *tp = NULL;
     int64_t wait_ms = -1;
     if (dbreg_pending_count() > 0) {                     /* new zones are waiting to become visible */
-      wait_ms = (dbreg_garbage_due() && !g->delta_failed) ? 0 : g->last_delta_ms + delta_interval_ms() - now_ms();
+      wait_ms = (dbreg_garbage_due() && !g->delta_failed) ? 0 : g->last_delta_ms + delta_interval_ms() - dns_mono_ms();
       if (wait_ms < 0) wait_ms = 0;
     }
     if (g->nfreq > 0) {                                  /* fetches in flight: look at their deadlines */
@@ -5840,7 +5829,7 @@ static void *ingest_thread(void *arg) {
     if ((g->nwarm > 0 || (g->apex_walk && g->fetch_fd >= 0)) && (wait_ms < 0 || wait_ms > 50)) wait_ms = 50;      /* zones to read before a query asks, or the walk for apexes (while there is a fetch stream): try again soon */
     if (g->bg_on && g->fetch_fd >= 0 && (wait_ms < 0 || wait_ms > 50)) wait_ms = 50;           /* 0.7 WP7b: the bodies the reconcile wants are being asked for: look again soon (a pause after a failed round, a free place) */
     if ((g->nwq > 0 || g->nlq > 0) && (wait_ms < 0 || wait_ms > ING_WQ_TICK_MS)) wait_ms = ING_WQ_TICK_MS;     /* 0.7 P-B: requests wait (for the bucket, room, a place): look again, and at their deadlines */
-    if (s_shed_since && now_ms() < s_shed_last_ms + (int64_t)atomic_load_explicit(&g_park_timeout_ms, memory_order_relaxed) && (wait_ms < 0 || wait_ms > ING_WQ_TICK_MS))
+    if (s_shed_since && dns_mono_ms() < s_shed_last_ms + (int64_t)atomic_load_explicit(&g_park_timeout_ms, memory_order_relaxed) && (wait_ms < 0 || wait_ms > ING_WQ_TICK_MS))
       wait_ms = ING_WQ_TICK_MS;                          /* 0.7: names are remembered as shed: look again soon, to forget them when this thread has caught up (shed_release_check()) */
     if (g->hold && (wait_ms < 0 || wait_ms > 50)) wait_ms = 50;           /* warm-before-serve: look at the warm-up and the time often */
     if (g->cur || g->fcur) {                                               /* D-L4: a zone is open on a stream: look at its stall clock (zone_stall_check()) */
@@ -5883,7 +5872,7 @@ static void *ingest_thread(void *arg) {
       continue;
     }
     kq_fails = 0;
-    t_wake = mono_ns();
+    t_wake = dns_mono_ns();
     bool ran_s = false, ran_f = false;
     for (int i = 0; i < n; i++) {
       const struct kevent *e = &evs[i];
@@ -5930,14 +5919,14 @@ static void *ingest_thread(void *arg) {
     shed_release_check(g);
     apex_walk_step(g);
     fetch_expire(g);
-    dd_tick(g, now_ms());                               /* (0.7 first-fill latency: the line of the queries a database that cannot be read left unanswered) */
+    dd_tick(g, dns_mono_ms());                               /* (0.7 first-fill latency: the line of the queries a database that cannot be read left unanswered) */
     wake_flush(g);
     hold_check(g);
     if (g->stream_fd >= 0 && g->out_off < g->out_len) out_flush(g);
     if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
     ing_journal_wait(g);                                 /* 0.7: the hard bound of the store's journal (4 x its limit; the reconcile thread waits at 2 x), with no lock held */
     {
-      int64_t t1 = mono_ns();
+      int64_t t1 = dns_mono_ns();
       busy_ns += t1 - t_wake;
       db_recon_note_loop(t1 - t_wake);                   /* 0.7 M2: the longest pass of this loop (store.ingest.loop_max_us) */
       if (t1 - win_start >= ING_BUSY_WINDOW_NS) {
@@ -6059,7 +6048,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   }
   if (snap.warm_wait) {                              /* warm-before-serve: the workers wait for the hot list to be read, at most this long (db_ingest_hold_queries) */
     g->hold = true;
-    g->hold_start_ms = now_ms();
+    g->hold_start_ms = dns_mono_ms();
     atomic_store_explicit(&g_hold_deadline_ms, g->hold_start_ms + (int64_t)snap.warm_wait * 1000, memory_order_relaxed);
   }
   set_fetch_limits(&snap);
@@ -6081,7 +6070,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
 #define XFR_REREQUEST_MS 100        /* ... and asks again this often while nothing is on its way (a request that was shed, or lost with a restarted loader) */
 
 zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view) {
-  const int64_t end = now_ms() + (int64_t)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed);
+  const int64_t end = dns_mono_ms() + (int64_t)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed);
   int64_t next_ask = 0;
   bool waited = false;
   for (;;) {
@@ -6098,7 +6087,7 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view) {
       dbreg_xfr_note(DBREG_XFR_WAITED);
     }
     const uint8_t st = atomic_load_explicit(&el->state, memory_order_acquire);
-    const int64_t now = now_ms();
+    const int64_t now = dns_mono_ms();
     if (st == ZDIR_ST_ERROR || now >= end) break;       /* no usable version in the registry (a rejected zone), or the time is up */
     if (st == ZDIR_ST_ABSENT && now >= next_ask) {
       /* (the ingest thread keeps the request in its wait queue for a place, a token or room, as it does for a query, and drops it after park-timeout;
@@ -6115,7 +6104,7 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view) {
 /* 0.7 store S3: the same for a zone of the store that is not in memory (it has no element): the thread has a store thread's job done on its own thread (the attach of a stored zone), or
  * asks the ingest thread for the zone (a zone the store knows without an image), until the zone is in memory or the time is up.  The entry is held as db_ingest_xfr_await() holds it. */
 zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
-  const int64_t end = now_ms() + (int64_t)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed);
+  const int64_t end = dns_mono_ms() + (int64_t)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed);
   int64_t next_ask = 0;
   bool waited = false;
   for (;;) {
@@ -6131,7 +6120,7 @@ zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
       waited = true;
       dbreg_xfr_note(DBREG_XFR_WAITED);
     }
-    const int64_t now = now_ms();
+    const int64_t now = dns_mono_ms();
     if (now >= end) break;
     if (now >= next_ask) {
       dbdir_rec_t rec;
@@ -6434,7 +6423,7 @@ static void residency_cached(dbreg_residency_t *rs, uint64_t *rbytes) {
     *rbytes = zdb.resident;
     return;
   }
-  int64_t now = now_ms();
+  int64_t now = dns_mono_ms();
   if (at == 0 || now - at >= 1000) {
     dbreg_residency(&cache);
     zone_bytes_get(ZBYTES_DB, &zdb);
@@ -6689,7 +6678,7 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
       else if (atomic_load_explicit(&g_warm_done, memory_order_acquire))
         st_append(&c, "warm-before-serve: queries accepted after %lld ms\n", (long long)atomic_load_explicit(&g_warm_done_ms, memory_order_relaxed));
       else
-        st_append(&c, "warm-before-serve: holding the queries (%lld ms left)\n", (long long)(hold_dl - now_ms() > 0 ? hold_dl - now_ms() : 0));
+        st_append(&c, "warm-before-serve: holding the queries (%lld ms left)\n", (long long)(hold_dl - dns_mono_ms() > 0 ? hold_dl - dns_mono_ms() : 0));
       char sfp[1100] = "";
       rcu_aux_read_lock();
       const server_config_t *scfg = acquire_config_snapshot();

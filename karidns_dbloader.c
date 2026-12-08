@@ -1391,7 +1391,6 @@ static int idset_add_cb(void *ud, int64_t id) {
     return 0;
 }
 
-static int64_t now_ms(void);
 static int ids_are_signers(const ctx_t *x, const int64_t *ids, size_t n, bool *yes, bool own_snap);
 
 /* 0.7 signer-wait (d): which zones wait for karidns-signer now, as the database says it (the signer's state, dns_db_driver.h signer_waiting(), and the metadata X-KARIDNS-SIGNER=1 as
@@ -1540,7 +1539,7 @@ static int signer_state_of(ctx_t *x, const int64_t *ids, size_t n, bool own_snap
 #define SIGW_STUCK_MS (3600 * 1000)
 static int64_t g_sigw_stuck_ms = SIGW_STUCK_MS;
 static void sigw_stuck_check(struct lio *io) {
-    const int64_t now = now_ms();
+    const int64_t now = dns_mono_ms();
     for (size_t s = 0; s < io->nvn; s++) {
         vstate_t *vs = &io->vst[s];
         if (!vs->nsigw || (vs->sigw_warned && now - vs->sigw_warned < g_sigw_stuck_ms)) continue;
@@ -3132,7 +3131,7 @@ static int sigw_update(struct lio *io, vstate_t *vs, ctx_t *x, bool one, const i
                 return -1;
             }
             isnew[n] = 1;
-            nw[n++] = (struct sigw){ nz->id, nm, now_ms(), 0 };
+            nw[n++] = (struct sigw){ nz->id, nm, dns_mono_ms(), 0 };
             b++;
             changed = true;
         }
@@ -3635,7 +3634,6 @@ static int conn_for(ctx_t *x, const db_source_t *src, bool *reused, dev_t *dev, 
     return 0;
 }
 
-static int64_t now_ms(void);
 #define FETCH_SCHEMA_RECHECK_MS 5000
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -3712,7 +3710,7 @@ static int sigw_add(struct lio *io, vstate_t *vs, int64_t id, const char *name) 
     memmove(&n[lo + 1], &n[lo], (vs->nsigw - lo) * sizeof(*n));
     n[lo].id = id;
     n[lo].name = nm;
-    n[lo].since = now_ms();
+    n[lo].since = dns_mono_ms();
     n[lo].mark = 0;
     vs->nsigw++;
     io->status_dirty = true;
@@ -4605,7 +4603,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
 #endif
         }
         x->change_seq = c0;
-        int64_t t0 = now_ms();
+        int64_t t0 = dns_mono_ms();
         status = st_pass(x, c0, si.has_changes);
         if (status != EXIT_OK) goto out;
         cov_clear(vs);
@@ -4624,7 +4622,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
                 lg(LOG_NOTICE, "view '%s': the database has no karidns_changes table; every change lists every zone again (apply db/karidns_ext.*.sql)", vn);
             }
             if (x->st.entries > ST_PLAIN_WARN) {
-                vs->hold_until = now_ms() + 10 * (now_ms() - t0);
+                vs->hold_until = dns_mono_ms() + 10 * (dns_mono_ms() - t0);
                 if (!vs->plain_warned) {
                     vs->plain_warned = true;
                     lg(LOG_WARNING, "view '%s': a source without karidns_changes is unsuited above %u zones (%llu here): the change log is required for this size", vn,
@@ -5151,7 +5149,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
     db_schema_info_t si;
     memset(&si, 0, sizeof(si));
     bool snapped = false;
-    if (reused && x->keep_si_ok && now_ms() - x->keep_si_at < FETCH_SCHEMA_RECHECK_MS) {
+    if (reused && x->keep_si_ok && dns_mono_ms() - x->keep_si_at < FETCH_SCHEMA_RECHECK_MS) {
         /* the schema is the one the kept connection was checked against a moment ago: its first statement is the snapshot; when that fails the
          * connection went bad, and the path below opens a new one and checks it */
         si = x->keep_si;
@@ -5186,7 +5184,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
         }
         if (x->fetch) {
             x->keep_si = si;
-            x->keep_si_at = now_ms();
+            x->keep_si_at = dns_mono_ms();
             x->keep_si_ok = true;
         }
         if ((rc = x->drv->begin_snapshot(x->conn)) != 0) {
@@ -5983,9 +5981,9 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         pthread_mutex_lock(&io->fq_lock);                      /* (only the fetch stream gets a FETCH_REQ, and its lock is initialised) */
         if (q->has_fgp) {                                      /* (0.7 plan A: kept even when the request itself finds no place) */
             io->fq_fgp = q->fg_pressure;
-            io->fq_fgp_at = now_ms();
+            io->fq_fgp_at = dns_mono_ms();
         }
-        if (io->nfq == FQ_MAX) (void)fq_drop_stale(io, now_ms());      /* (review #279, 2: the requests of the fill the Backend gave up make room first) */
+        if (io->nfq == FQ_MAX) (void)fq_drop_stale(io, dns_mono_ms());      /* (review #279, 2: the requests of the fill the Backend gave up make room first) */
         if (io->nfq < FQ_MAX) f = &io->fq[io->nfq++];
         else if (io->nfbusy < sizeof(io->fbusy) / sizeof(io->fbusy[0])) f = &io->fbusy[io->nfbusy++];
         else io->fq_busy++;                                    /* beyond even that: the Backend's request times out */
@@ -5996,7 +5994,7 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
             f->mode = q->mode;
             f->range = q->has_range;
             f->source_id = q->source_id;
-            f->at = now_ms();
+            f->at = dns_mono_ms();
             snprintf(f->zone, sizeof(f->zone), "%s", q->name);
             pthread_cond_broadcast(&io->fq_cond);          /* (broadcast: a worker above fq_allowed would take the wake-up) */
         }
@@ -6858,7 +6856,7 @@ static void *fetch_worker(void *arg) {
     struct fbatch *fb = calloc(1, sizeof(*fb));            /* (NULL: no batches, every request is read alone) */
     for (;;) {
         pthread_mutex_lock(&io->fq_lock);
-        while (!atomic_load(&io->wstop) && !(a->idx < io->fq_allowed && (fq_drop_stale(io, now_ms()), fq_takeable(io)))) {      /* (review #279, 2: a request of the fill the Backend gave up is not read) */
+        while (!atomic_load(&io->wstop) && !(a->idx < io->fq_allowed && (fq_drop_stale(io, dns_mono_ms()), fq_takeable(io)))) {      /* (review #279, 2: a request of the fill the Backend gave up is not read) */
             io->fq_idle++;
             pthread_cond_wait(&io->fq_cond, &io->fq_lock);
             io->fq_idle--;
@@ -6867,7 +6865,7 @@ static void *fetch_worker(void *arg) {
             pthread_mutex_unlock(&io->fq_lock);
             break;
         }
-        const int64_t tnow = now_ms();
+        const int64_t tnow = dns_mono_ms();
         const bool fill_ok = io->fq_bg_active < fq_bg_limit(io->fq_allowed);
         const size_t best = fill_ok ? fq_pick(io->fq, io->nfq, tnow, g_fq_aging_ms) : fq_pick_fg(io->fq, io->nfq, tnow, g_fq_aging_ms);
         freq_t r = io->fq[best];                                  /* (fq_takeable(): there is one) */
@@ -7003,7 +7001,7 @@ static void *fetch_main(void *arg) {
     unsigned nw = 0;
     fr_state_t fr;
     memset(&fr, 0, sizeof(fr));
-    fr.since = now_ms();
+    fr.since = dns_mono_ms();
     while (!g_stop && !atomic_load(&g_fetch_stop) && !atomic_load(&io->wstop) && !io->eof && !io->failed) {
         while (io->nfbusy > 0) {                              /* the requests that did not fit the queue (only this thread uses them) */
             freq_t *b = &io->fbusy[--io->nfbusy];
@@ -7013,7 +7011,7 @@ static void *fetch_main(void *arg) {
         int pr = poll(&p, 1, 200);
         if (pr < 0 && errno != EINTR) break;
         if (pr > 0) io_pump(io);
-        fr_report(&fr, now_ms());
+        fr_report(&fr, dns_mono_ms());
         pthread_mutex_lock(&g_fcfg_lock);
         unsigned want = g_fcfg.loader_threads >= 1 && g_fcfg.loader_threads <= FW_MAX ? g_fcfg.loader_threads : 1;
         pthread_mutex_unlock(&g_fcfg_lock);
@@ -7078,11 +7076,6 @@ static void fetch_thread_stop(void) {
     pthread_mutex_unlock(&g_fcfg_lock);
 }
 
-static int64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* auto reload (B9, design 6): `auto-reload yes;`                                                                 */
@@ -7144,7 +7137,7 @@ static void auto_mark(vstate_t *vs, int64_t now, uint32_t coalesce_ms, uint32_t 
 static bool auto_open(struct lio *io, const lview_t *v, uint16_t slot, bool startup_pending) {
     vstate_t *vs = &io->vst[slot];
     const db_driver_t *drv = driver_find(io->cfg.driver);
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     vs->open_retry_at = now + (int64_t)auto_poll_ms(v);
     if (!drv || !drv->poll_version) {
         auto_set_err(io, slot, false, "cannot watch the database", "the driver has no change detector");
@@ -7203,7 +7196,7 @@ static bool auto_open(struct lio *io, const lview_t *v, uint16_t slot, bool star
 /* top of the loop, before a load: views that have auto reload on get their connection (and baseline) first; views that
  * have it off, or left the configuration, lose theirs.  A change of karidns.conf takes effect here. */
 static void auto_prepare(struct lio *io, bool load_follows) {
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     for (size_t s = 0; s < io->nvn; s++) {
         const lview_t *v = NULL;
         for (size_t i = 0; i < io->cfg.nviews; i++)
@@ -7235,7 +7228,7 @@ static void auto_changed(vstate_t *vs, const lview_t *v, int64_t now) {
 /* one view: poll when it is due, then make the batch when the coalesce window has ended.  0, or -1 (fatal: stream, stop) */
 static int auto_view(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, bool *dirty) {
     vstate_t *vs = &io->vst[slot];
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     uint64_t poll_ms = auto_poll_ms(v);
     if (!vs->pconn) {
         if (now >= vs->open_retry_at) {
@@ -7270,8 +7263,8 @@ static int auto_view(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, 
         }
     }
     vs = &io->vst[slot];
-    if (vs->flush_at && vs->hold_until && now_ms() < vs->hold_until && now_ms() >= vs->flush_at) vs->flush_at = vs->hold_until;     /* D3: a big source without a change log */
-    if (vs->flush_at && now_ms() >= vs->flush_at) {
+    if (vs->flush_at && vs->hold_until && dns_mono_ms() < vs->hold_until && dns_mono_ms() >= vs->flush_at) vs->flush_at = vs->hold_until;     /* D3: a big source without a change log */
+    if (vs->flush_at && dns_mono_ms() >= vs->flush_at) {
         vs->flush_at = 0;
         int rc = do_load(x, io, KDB_BATCH_AUTO, v->index, NULL, 0, false, vs->need_full);
         if (rc < 0) return -1;
@@ -7282,7 +7275,7 @@ static int auto_view(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, 
             vs->need_full = false;
             vs->lerr[0] = '\0';
         } else {                                                       /* the database could not be read: try again at the next poll time */
-            vs->flush_at = now_ms() + (int64_t)poll_ms;
+            vs->flush_at = dns_mono_ms() + (int64_t)poll_ms;
             auto_set_err(io, slot, true, "cannot read the database", x->errtext[0] ? x->errtext : "the database could not be read");
         }
     }
@@ -7398,7 +7391,7 @@ static const rw_t *rw_for_view(const struct lio *io, const lview_t *v) {
  * (startup_pending), else 0 (whatever the table holds is looked at: one diff, like auto reload that was just switched on); a
  * reopened watcher keeps its position and checks what came meanwhile. */
 static bool rw_open(struct lio *io, rw_t *r, bool startup_pending) {
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     const lview_t *v = rw_view0(io, r);
     uint64_t poll_ms = rw_poll_ms(io, r);
     r->open_retry_at = now + (int64_t)poll_ms;
@@ -7468,7 +7461,7 @@ static bool rw_open(struct lio *io, rw_t *r, bool startup_pending) {
 
 /* top of the loop: the watchers follow the CONFIG (one per source), and the ones that have no connection get one */
 static void rw_prepare(struct lio *io, bool load_follows) {
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     for (size_t i = 0; i < io->nrw; i++) {
         io->rw[i].in_cfg = false;
         io->rw[i].nv = 0;
@@ -7525,7 +7518,7 @@ static void rw_try_report(struct lio *io, rw_t *r) {
     if (!r->rep_pending || !r->conn) return;
     db_status_t st = { r->rep_gen, r->rep_ok, r->rep_text, io->sid };
     int rc = r->drv->report_status(r->conn, &st);
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     if (rc == 0) {
         r->rep_pending = false;
         r->rep_time = (int64_t)time(NULL);
@@ -7609,7 +7602,7 @@ static int rq_row(void *ud, const db_reload_row_t *row) {
 
 /* Read the requests above r->last; when there are some, reload and report.  0, or -1 (fatal: stream, memory, stop). */
 static int rw_process(ctx_t *x, struct lio *io, rw_t *r) {
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     uint64_t poll_ms = rw_poll_ms(io, r);
     if (!r->zbuf && !(r->zbuf = calloc(RW_ZONES, DNS_NAME_TEXT_SIZE))) {
         lg(LOG_ERR, "out of memory");
@@ -7663,7 +7656,7 @@ static int rw_process(ctx_t *x, struct lio *io, rw_t *r) {
     if (g_stop) return -1;                                   /* told to stop between two loads: nothing is counted as applied */
     if (fail) {                                              /* the position stays: the same requests are read again */
         rw_set_err(io, r, false, "cannot read the database", x->errtext[0] ? x->errtext : "the database could not be read");
-        r->flush_at = now_ms() + (int64_t)poll_ms;
+        r->flush_at = dns_mono_ms() + (int64_t)poll_ms;
         goto out;
     }
     r->last = maxg;
@@ -7708,7 +7701,7 @@ static void rw_ready(struct lio *io, size_t ri) {
     rw_t *r = &io->rw[ri];
     bool changed = false;
     int rc = r->drv->drain_notifications(r->conn, &changed);
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     const lview_t *v0 = rw_view0(io, r);
     if (rc != 0) {
         rw_set_err(io, r, false, "the connection was lost", r->drv->errmsg(r->conn));
@@ -7724,7 +7717,7 @@ static int rw_run(ctx_t *x, struct lio *io) {
     if (io->have_newcfg) return 0;                           /* a CONFIG is waiting: adopt it first */
     for (size_t i = 0; i < io->nrw && !g_stop; i++) {
         rw_t *r = &io->rw[i];
-        int64_t now = now_ms();
+        int64_t now = dns_mono_ms();
         if (!rw_view0(io, r)) continue;
         if (!r->conn) {
             if (now >= r->open_retry_at) rw_open(io, r, false);
@@ -7732,11 +7725,11 @@ static int rw_run(ctx_t *x, struct lio *io) {
             r->next_poll = now + (int64_t)rw_poll_ms(io, r);
             if (!r->flush_at) r->flush_at = now;
         }
-        if (r->conn && r->flush_at && now_ms() >= r->flush_at) {
+        if (r->conn && r->flush_at && dns_mono_ms() >= r->flush_at) {
             r->flush_at = 0;
             if (rw_process(x, io, r) != 0) return -1;
         }
-        if (r->conn && r->rep_pending && now_ms() >= r->report_retry_at) rw_try_report(io, r);
+        if (r->conn && r->rep_pending && dns_mono_ms() >= r->report_retry_at) rw_try_report(io, r);
         if (io->eof || io->failed) return 0;
     }
     return 0;
@@ -7820,7 +7813,7 @@ static int auto_run(ctx_t *x, struct lio *io) {
 
 /* milliseconds until the next poll / coalesce deadline / reopen of any view with auto reload on, at most `limit` */
 static int auto_wait_ms(const struct lio *io, int limit) {
-    int64_t now = now_ms();
+    int64_t now = dns_mono_ms();
     for (size_t i = 0; i < io->cfg.nviews; i++) {
         const lview_t *v = &io->cfg.views[i];
         if (!v->auto_reload) continue;
@@ -8002,7 +7995,7 @@ static int run_stream(int fd) {
             io->all_asked = false;
             need_load = true;
         }
-        if (retry_pending && now_ms() >= retry_at) {
+        if (retry_pending && dns_mono_ms() >= retry_at) {
             retry_pending = false;
             need_load = true;
         }
@@ -8028,7 +8021,7 @@ static int run_stream(int fd) {
             } else {
                 io->fz.on = false;                           /* a database error: retry with backoff, do not crash (design 1.2) */
                 retry_pending = true;
-                retry_at = now_ms() + (int64_t)backoff * 1000;
+                retry_at = dns_mono_ms() + (int64_t)backoff * 1000;
                 lg(LOG_WARNING, "retrying in %u s", backoff);
                 if (backoff < 30) backoff *= 2;
             }
@@ -8067,7 +8060,7 @@ static int run_stream(int fd) {
         }
         int timeout = 1000;
         if (retry_pending) {
-            int64_t left = retry_at - now_ms();
+            int64_t left = retry_at - dns_mono_ms();
             if (left < 0) left = 0;
             if (left < timeout) timeout = (int)left;
         }

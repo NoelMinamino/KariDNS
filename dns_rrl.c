@@ -317,11 +317,6 @@ static uint32_t rrl_window(const rate_limit_config_t *cfg) {
   return window_sec > 3600 ? 3600 : window_sec;
 }
 
-static int64_t rrl_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate_limit_config_t *cfg,
                    bool *out_slip) {
@@ -334,7 +329,7 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
   if (rate == 0 && cfg->all_per_second == 0) return true; // 0 means no limit
   if (rrl_is_exempt(client_addr, cfg)) return true;
 
-  int64_t now_ms = rrl_now_ms();
+  int64_t now_ms = dns_mono_ms();
   uint32_t window_sec = rrl_window(cfg);
   bool allow = true;
   if (rate > 0) {
@@ -422,7 +417,7 @@ bool rrl_key_exhausted(const void *client_addr_ptr, const rrl_key_t *key, const 
   uint32_t rate = rrl_rate(cfg, key->cls);
   if (rate == 0 && cfg->all_per_second == 0) return false;
   if (rrl_is_exempt(client_addr, cfg)) return false;
-  int64_t now_ms = rrl_now_ms();
+  int64_t now_ms = dns_mono_ms();
   uint32_t window_sec = rrl_window(cfg);
   if (rate > 0 && rrl_bucket_empty(rrl_key_hash(client_addr, key, cfg), rate, window_sec, now_ms)) return true;
   if (cfg->all_per_second > 0) {

@@ -44,11 +44,6 @@ _Static_assert(ZREF_NAME_SIZE >= STORE_NAME_MAX + 3, "ZREF_NAME_SIZE");
 #define DBS_GUARD_PCT 20u                  /* decision D7: the sweep of a pass deletes nothing when it would delete more than this share of the view's zones ... */
 #define DBS_GUARD_MIN 1000u                /* ... and more than this many */
 
-static int64_t mono_ns(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
-}
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* the directory                                                                                                  */
@@ -370,7 +365,7 @@ static void rec_took(const char *site, int64_t w0) {
   t_rec_depth = 1;
   t_df_st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (t_df_st) (void)store_defer(t_df_st, true);      /* (idempotent for a thread that defers for good; -EAGAIN without a flusher: the calls then wait as before) */
-  g_rec_t0 = mono_ns();
+  g_rec_t0 = dns_mono_ns();
   if (w0) rec_max(&g_rec_wait_max_us, (uint64_t)(g_rec_t0 - w0) / 1000u);
   g_rec_site = site;
 }
@@ -378,7 +373,7 @@ static void rec_lock_at(const char *site) {
   if (t_rec_depth++ != 0) return;
   int64_t w0 = 0;
   if (pthread_mutex_trylock(&g_rec_mu) != 0) {
-    w0 = mono_ns();
+    w0 = dns_mono_ns();
     atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     pthread_mutex_lock(&g_rec_mu);
     atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
@@ -397,14 +392,14 @@ static void rec_lock_staged(const char *site) {
     int64_t w0 = 0;
     bool got = pthread_mutex_trylock(&g_rec_mu) == 0;
     if (!got) {
-      w0 = mono_ns();
+      w0 = dns_mono_ns();
       const int64_t dl = w0 + (int64_t)REC_STAGE_WAIT_MS * 1000000;
       atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
       do {
         const struct timespec nap = { 0, REC_STAGE_POLL_US * 1000L };
         nanosleep(&nap, NULL);
         got = pthread_mutex_trylock(&g_rec_mu) == 0;
-      } while (!got && mono_ns() < dl);
+      } while (!got && dns_mono_ns() < dl);
       if (got) atomic_fetch_sub_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     }
     if (got) {
@@ -414,7 +409,7 @@ static void rec_lock_staged(const char *site) {
     /* the lock stayed taken: the stage is given up and the wait goes on as rec_lock() waits (still a waiter), and the wait counts from the first try (records_wait_max_us) */
     store_put_stage_giveup();                          /* (counted: store.writes.stage_fallbacks) */
     if (!w0) {                                         /* (cannot be: the first trylock failed) */
-      w0 = mono_ns();
+      w0 = dns_mono_ns();
       atomic_fetch_add_explicit(&g_rec_waiters, 1, memory_order_relaxed);
     }
     pthread_mutex_lock(&g_rec_mu);
@@ -427,7 +422,7 @@ static void rec_lock_staged(const char *site) {
 }
 static void rec_unlock(void) {
   if (--t_rec_depth != 0) return;
-  const uint64_t h = (uint64_t)(mono_ns() - g_rec_t0) / 1000u;
+  const uint64_t h = (uint64_t)(dns_mono_ns() - g_rec_t0) / 1000u;
   atomic_fetch_add_explicit(&g_rec_holds, 1, memory_order_relaxed);
   if (h >= 1000) atomic_fetch_add_explicit(&g_rec_slow, 1, memory_order_relaxed);
   if (rec_max(&g_rec_hold_max_us, h)) atomic_store_explicit(&g_rec_max_site, g_rec_site, memory_order_relaxed);   /* (still under the mutex: a hold and its site go together) */
@@ -483,7 +478,7 @@ static unsigned g_sig_warn_n;                  /* (g_rec_mu) lines in it */
 static uint64_t g_sig_warn_quiet;              /* (g_rec_mu) zones it did not name */
 static void sig_unsigned_note(const char *view, const char *zone) {
   atomic_fetch_add_explicit(&g_sig_unsigned, 1, memory_order_relaxed);
-  const int64_t now = mono_ns();
+  const int64_t now = dns_mono_ns();
   if (g_sig_warn_t0 == 0 || now - g_sig_warn_t0 >= 60000000000ll) {
     if (g_sig_warn_quiet)
       syslog(LOG_WARNING, "[Store] signer-wait: %llu more zone(s) were served with a version karidns-signer has not signed yet in the last minute (not named; see store.recon.signer.unsigned)",
@@ -531,7 +526,7 @@ uint64_t db_store_index_wait(void) { return store_index_wait(atomic_load_explici
 /* the zones the list has attached in a second, from its start until now (until its end, when it has ended) */
 static uint64_t hot_rate(uint64_t attached) {
   const int64_t t0 = atomic_load(&G.hot_t0_ns), te = atomic_load(&G.hot_end_ns);
-  const int64_t el = t0 ? (te ? te : mono_ns()) - t0 : 0;
+  const int64_t el = t0 ? (te ? te : dns_mono_ns()) - t0 : 0;
   return el > 0 ? (uint64_t)((double)attached * 1e9 / (double)el) : 0;
 }
 
@@ -596,7 +591,7 @@ static void store_log_cb(void *ctx, int level, const char *msg) {
 
 static void note_error(const char *what, const char *zone, int rc) {
   atomic_fetch_add(&G.wt_errors, 1);
-  int64_t now = mono_ns();
+  int64_t now = dns_mono_ns();
   if (now - atomic_load_explicit(&G.last_err_log_ns, memory_order_relaxed) > 5000000000ll) {          /* (at most one line in five seconds: a full disk fails every zone) */
     atomic_store_explicit(&G.last_err_log_ns, now, memory_order_relaxed);
     syslog(LOG_ERR, "[Store] %s of zone '%s' failed: %s; the zone is served from memory and read from the database again when it is asked for", what, zone, strerror(rc < 0 ? -rc : rc));
@@ -2113,7 +2108,7 @@ _Atomic int64_t db_store_test_bulk_early_max_ms;           /* (tests: a shorter 
 static void bulk_end_check(store_t *st) {
   {                                                          /* (0.7 first-fill latency: a fill begun at the start whose first pass never began: the database cannot be read, no loader came) */
     const int64_t e = atomic_load_explicit(&G.bulk_early_ms, memory_order_relaxed);
-    if (e && store_bulk(st) == 1 && mono_ns() / 1000000 - e >= (int64_t)BULK_EARLY_BOUND()) {
+    if (e && store_bulk(st) == 1 && dns_mono_ns() / 1000000 - e >= (int64_t)BULK_EARLY_BOUND()) {
       syslog(LOG_NOTICE, "[Store] no pass of the database began in %d minutes since the start: the unlogged first fill is given up, the store keeps its journal (the fill goes on logged when the loader comes)",
              BULK_EARLY_MAX_MS / 60000);
       atomic_store_explicit(&G.bulk_early_ms, 0, memory_order_relaxed);
@@ -2170,7 +2165,7 @@ static void *ticker_thread(void *arg) {
       bulk_end_check(st);
       store_stats_t ss;
       store_stats(st, &ss);
-      if (TABLES_CHARGE_ON()) tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
+      if (TABLES_CHARGE_ON()) tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, dns_mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
       pthread_mutex_lock(&G.wlock);
     }
   }
@@ -2352,7 +2347,7 @@ bool db_store_filling(void) {
  * brings the zones back under the limit).  Without this a burst of queries for cold zones (or transfers) attached every zone it asked for faster than the manager's rounds took them out (4.5 MB resident under a limit of 1 MB). */
 static void attach_make_room(void) {
   if (!dbreg_cache_limit() || !dbreg_cache_over_limit()) return;
-  const int64_t now = mono_ns();
+  const int64_t now = dns_mono_ns();
   int64_t next = atomic_load_explicit(&G.room_next_ns, memory_order_relaxed);
   if (now < next || !atomic_compare_exchange_strong_explicit(&G.room_next_ns, &next, now + 1000000, memory_order_relaxed, memory_order_relaxed)) return;
   (void)dbreg_cache_make_room(32, NULL);
@@ -2404,7 +2399,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
   }
   static _Thread_local unsigned bld_n;
   const bool btimed = !wview && (bld_n++ % VAL_SAMPLE) == 0;
-  const int64_t tb0 = btimed ? mono_ns() : 0;
+  const int64_t tb0 = btimed ? dns_mono_ns() : 0;
   if (!wview) store_read_lock();
   int r = store_image_read(st, zid, &img);
   if (!wview) store_read_unlock();
@@ -2438,7 +2433,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
     /* the time of the validations is counted for one in VAL_SAMPLE of them (scaled): where the clock is a system call (a virtual machine without a TSC clock) two readings were a tenth of all the CPU an attach took */
     static _Thread_local unsigned val_n;
     const bool timed = (val_n++ % VAL_SAMPLE) == 0;
-    const int64_t tv0 = timed ? mono_ns() : 0;
+    const int64_t tv0 = timed ? dns_mono_ns() : 0;
     int vr = zone_image_validate(img.data, img.len, vw, sizeof(vw));
     /* the rules of the zone and of every source of a zone (RFC 9276 iterations are in the structure check; the owners under the apex, the RRs, the SOA, ALIAS and singleton rules): an image that an older build wrote,
      * or that was stored before a rule was made, is looked at as an image that comes from the loader now.  The limits of the configuration follow below, when the settings of the zone are known. */
@@ -2446,7 +2441,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
       const zone_image_policy_t pol = { zone, sz->serial, UINT64_MAX, 0, 0, 0, true, (zi->flags & ZONE_IMAGE_F_TINYDNS) != 0, false };
       vr = zone_image_check_policy(img.data, img.len, &pol, vw, sizeof(vw));
     }
-    if (timed) atomic_fetch_add(&G.validate_ns, (uint64_t)(mono_ns() - tv0) * VAL_SAMPLE);
+    if (timed) atomic_fetch_add(&G.validate_ns, (uint64_t)(dns_mono_ns() - tv0) * VAL_SAMPLE);
     atomic_fetch_add(&G.validated, 1);
 #ifdef KARIDNS_UNIT_TEST
     if (atomic_load_explicit(&db_store_test_validate_oom, memory_order_relaxed)) vr = -2;
@@ -2544,7 +2539,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
   zone_install_version(entry, ver, NULL, false);
   b->entry = entry;
   if (btimed) {
-    atomic_fetch_add_explicit(&G.build_ns, (uint64_t)(mono_ns() - tb0), memory_order_relaxed);
+    atomic_fetch_add_explicit(&G.build_ns, (uint64_t)(dns_mono_ns() - tb0), memory_order_relaxed);
     atomic_fetch_add_explicit(&G.build_n, 1, memory_order_relaxed);
   }
   return ATB_OK;
@@ -2608,7 +2603,7 @@ static void attach_finish(const char *view, const char *zone, uint16_t sview, ui
   }
   zone_ext_shared_unref(b->sh);
   atomic_fetch_add(&G.attach_ok, 1);
-  const int64_t took = mono_ns() - t0;                       /* (one reading of the clock: where it is a system call, it is the dearest thing a small attach does)  */
+  const int64_t took = dns_mono_ns() - t0;                       /* (one reading of the clock: where it is a system call, it is the dearest thing a small attach does)  */
   store_status_note_attach((uint64_t)took, STORE_ATT_OK);
   logev_post(LOGC_DATABASE, 2, NULL, 0, "[Store] zone '%s' (view '%s'), serial %u attached from the store in %lld us", zone, view, sz->serial, (long long)(took / 1000));
   if (b->sib) {
@@ -2674,7 +2669,7 @@ static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx
   if (!st) return false;
   /* (the entry's settings are looked up in auxiliary read sections (db_ingest_new_entry()): the worker is in its own read section, which covers them without a slot of the table of auxiliary readers
    * (rcu_aux_read_lock()); no slot is pinned for the worker, 126 of them could not all have one) */
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   const uint16_t sview = (uint16_t)pel->sview;
   store_zone_t sz;
   if (store_zone_get(st, pel->zid, &sz) != 0 || sz.state != STORE_STATE_STORED || (sz.flags & STORE_F_NONSTORE) || sz.view != sview || (size_t)sz.klen + 1 != strlen(pel->name) ||
@@ -2720,7 +2715,7 @@ static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx
   }
   (void)park_attach_adopt(widx, sview, pel->zid);             /* (room was made sure of above: only this worker pushes to its ring) */
   const uint32_t ws = park_att_take(sview, pel->zid);        /* the workers that joined while this one worked: their queries are looked up again */
-  const uint64_t ns = (uint64_t)(mono_ns() - t0);
+  const uint64_t ns = (uint64_t)(dns_mono_ns() - t0);
   atomic_fetch_add_explicit(&G.wa_ok, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&G.wa_ns, ns, memory_order_relaxed);
   if (ns >= 1000000u) atomic_fetch_add_explicit(&G.wa_slow, 1, memory_order_relaxed);
@@ -2826,7 +2821,7 @@ static void attach_zone_x(const char *view, const char *zone, uint32_t zid, unsi
     park_wake_queue_all(view, zone, true);
     return;
   }
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   attach_make_room();
   char name[DBS_NAME_MAX];
   size_t nlen = 0;
@@ -2901,7 +2896,7 @@ static size_t attach_batch_run(att_job_t *jobs, size_t n, dbreg_att_item_t *ri) 
 static bool attach_job_prep(const park_attach_req_t *q, att_job_t *j) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st) return false;
-  j->t0 = mono_ns();
+  j->t0 = dns_mono_ns();
   j->fl = ATTF_SIB;
   const char *vn;
   store_read_lock();
@@ -3004,28 +2999,28 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
       if (n) {
         const int64_t bt0 = jobs[0].t0;
         (void)attach_batch_run(jobs, n, ri);
-        park_attach_note_work(false, (uint32_t)n, mono_ns() - bt0);
+        park_attach_note_work(false, (uint32_t)n, dns_mono_ns() - bt0);
         n = 0;
       }
-      const int64_t jt0 = mono_ns();
+      const int64_t jt0 = dns_mono_ns();
       if (q.adopt) {
         adopt_job(q.sview, q.zid);
-        park_attach_note_work(false, 1, mono_ns() - jt0);
+        park_attach_note_work(false, 1, dns_mono_ns() - jt0);
       } else if (q.cold) {
         cold_job(&q);
-        park_attach_note_work(true, 1, mono_ns() - jt0);
+        park_attach_note_work(true, 1, dns_mono_ns() - jt0);
       } else {
         attach_job(&q, 0);
-        if (q.prio < KDB_FETCH_PRIO_BACKGROUND) park_attach_note_work(false, 1, mono_ns() - jt0);
+        if (q.prio < KDB_FETCH_PRIO_BACKGROUND) park_attach_note_work(false, 1, dns_mono_ns() - jt0);
       }
     } else if (attach_job_prep(&q, &jobs[n])) {
       n++;
       /* The queries of the first jobs wait while the others are made (a read of an image that is not in the cache takes milliseconds, and the attach deadline of a query is 200 ms): a batch is only what is
        * there already and can be made in a moment: it goes when it is full, when nothing else waits, and when the first job is ATT_BATCH_US old. */
-      if (n == ATT_BATCH || !park_attach_pending() || mono_ns() - jobs[0].t0 > ATT_BATCH_US * 1000ll) {
+      if (n == ATT_BATCH || !park_attach_pending() || dns_mono_ns() - jobs[0].t0 > ATT_BATCH_US * 1000ll) {
         const int64_t bt0 = jobs[0].t0;
         (void)attach_batch_run(jobs, n, ri);
-        park_attach_note_work(false, (uint32_t)n, mono_ns() - bt0);
+        park_attach_note_work(false, (uint32_t)n, dns_mono_ns() - bt0);
         n = 0;
       }
     }
@@ -3034,7 +3029,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
   if (n) {
     const int64_t bt0 = jobs[0].t0;
     (void)attach_batch_run(jobs, n, ri);
-    park_attach_note_work(false, (uint32_t)n, mono_ns() - bt0);
+    park_attach_note_work(false, (uint32_t)n, dns_mono_ns() - bt0);
   }
   (void)store_reader_record(false);
   return any;
@@ -3049,7 +3044,7 @@ static void *attach_thread(void *arg) {
   while (!atomic_load_explicit(&G.astop, memory_order_acquire)) {
     if (attach_drain(jobs, ri)) park_wake_flush();
     if (park_attach_sleep_prepare()) continue;
-    if (park_fg_drift_check(mono_ns() / 1000000))                 /* (plan A C8: nothing is pending and the count of waited-for attaches stayed above 0 for 10 s: a bug, said once, store.attach.fg_drift) */
+    if (park_fg_drift_check(dns_mono_ns() / 1000000))                 /* (plan A C8: nothing is pending and the count of waited-for attaches stayed above 0 for 10 s: a bug, said once, store.attach.fg_drift) */
       syslog(LOG_WARNING, "[Store] the count of attach requests that queries wait for stays above 0 with none pending (store.attach.fg_drift): the fill and the checkpoints are held for nothing; please report it");
     struct kevent ev;
     struct timespec to = { 0, 200000000L };
@@ -3121,7 +3116,7 @@ static void hot_write(store_t *st) {
  * The zones ids[0..n) of the list: skipped (in memory already, deleted, not stored) or attached; an attach that did not work is counted and logged as any attach is. */
 static void hot_attach_batch(store_t *st, const uint32_t *ids, size_t n, att_job_t *it, dbreg_att_item_t *ri) {
   size_t m = 0;
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   void (*hook)(uint32_t) = atomic_load_explicit(&db_store_test_hot_hook, memory_order_acquire);
   for (size_t i = 0; i < n; i++) {
     const uint32_t zid = ids[i];
@@ -3169,7 +3164,7 @@ static void hot_attach_batch(store_t *st, const uint32_t *ids, size_t n, att_job
 
 /* the thread of the list that leaves last says how it ended */
 static void hot_finish(void) {
-  atomic_store(&G.hot_end_ns, mono_ns());
+  atomic_store(&G.hot_end_ns, dns_mono_ns());
   const bool lim = atomic_load(&G.hot_limit), failed = atomic_load(&G.hot_failed);
   atomic_store(&G.hot_state, failed ? DBS_HOT_NONE : lim ? DBS_HOT_LIMIT : DBS_HOT_DONE);
   if (failed) syslog(LOG_WARNING, "[Store] hot.list: a thread of the list had no memory for its batch and ended; %llu zone(s) were attached", (unsigned long long)atomic_load(&G.hot_attached));
@@ -3237,7 +3232,7 @@ void db_store_hot_start(void) {
   atomic_store(&G.hot_failed, false);
   atomic_store(&G.hot_next, 0);
   atomic_store(&G.hot_end_ns, 0);
-  atomic_store(&G.hot_t0_ns, mono_ns());
+  atomic_store(&G.hot_t0_ns, dns_mono_ns());
   atomic_store(&G.hot_state, DBS_HOT_RUNNING);
   atomic_store(&G.hot_live, 1);                               /* (this function's own count: the list cannot end before the last thread is started) */
   int started = 0;
@@ -3515,7 +3510,7 @@ static int reg_delete(const char *view, const char *name, int64_t sid) {
 static bool ren_delete(const char *view, const char *old, int64_t sid) {
   if (reg_delete(view, old, sid) >= 0) return true;
   atomic_fetch_add(&G.wt_errors, 1);
-  const int64_t now = mono_ns();
+  const int64_t now = dns_mono_ns();
   if (now - atomic_load_explicit(&G.last_err_log_ns, memory_order_relaxed) > 5000000000ll) {
     atomic_store_explicit(&G.last_err_log_ns, now, memory_order_relaxed);
     syslog(LOG_ERR, "[Store] view '%s': the old name '%s' of a renamed zone could not be deleted; it stays, the entry fails and the next pass renames the zone again", view, old);
@@ -3686,7 +3681,7 @@ void db_recon_status(db_recon_status_t *out) {
   out->active = RC.active;
   if (RC.active) {
     snprintf(out->view, sizeof(out->view), "%s", RC.view);
-    out->duration_ms = (uint64_t)((mono_ns() - RC.t0_ns) / 1000000);
+    out->duration_ms = (uint64_t)((dns_mono_ns() - RC.t0_ns) / 1000000);
   }
   unsigned gv = 0;
   for (int i = 0; i < STORE_MAX_VIEWS; i++) gv += RC.held[i] ? 1 : 0;
@@ -4365,7 +4360,7 @@ bool db_recon_begin(const char *view, uint64_t estimate, bool force, char *why, 
   RC.failed = false;
   RC.vid = vid;
   snprintf(RC.view, sizeof(RC.view), "%s", view);
-  RC.t0_ns = mono_ns();
+  RC.t0_ns = dns_mono_ns();
   struct timespec rt;
   clock_gettime(CLOCK_REALTIME, &rt);
   db_recon_status_t *s = &RC.s;
@@ -4468,7 +4463,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
   rc_unlock();
   if (!active) return;
   store_journal_boost(st, false);                           /* (the entries are in: a first fill is over, the journal goes back to its size; the sweep and the cursor follow) */
-  out->duration_ms = (uint64_t)((mono_ns() - t0_ns) / 1000000);
+  out->duration_ms = (uint64_t)((dns_mono_ns() - t0_ns) / 1000000);
   if (complete && !pass_failed && vid >= 0 && vid < 32) atomic_fetch_and(&G.dir_pending, ~(1u << vid));         /* (every zone of the view is listed in the name index now, whatever the sweep does) */
   if (!complete) {
     syslog(LOG_WARNING, "[Store] view '%s': the pass was not complete (the loader had a database error): nothing is swept, no cursor is kept; the next pass starts again", view);
@@ -4942,7 +4937,7 @@ static void bulk_begin_early(store_t *st) {
   if (atomic_load_explicit(&db_store_test_no_early_bulk, memory_order_relaxed)) return;
 #endif
   /* (a fill that a stop left before its passes ended goes on, and is given up the same way when no pass comes) */
-  if (store_bulk(st) == 1 || (!store_bulk(st) && store_bulk_begin(st) == 0)) atomic_store_explicit(&G.bulk_early_ms, mono_ns() / 1000000, memory_order_relaxed);
+  if (store_bulk(st) == 1 || (!store_bulk(st) && store_bulk_begin(st) == 0)) atomic_store_explicit(&G.bulk_early_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
 }
 
 bool db_store_ck_running(void) { return store_ck_running(atomic_load_explicit(&G.st, memory_order_acquire)); }
@@ -5117,7 +5112,7 @@ void db_store_stop(void) {
   if (!st) return;
   /* (0.7: the time of each part of the stop: the Manager kills a Backend that has not ended in SHUTDOWN_KILL_MS, and a kill before the clean checkpoint is a crash of the store (an unlogged first
    * fill goes back to its last bulk checkpoint; run_db_store_test 2026-11-25: a stop of 10.1 s and an empty store at the next start).  Said when the stop takes a second or more) */
-  const int64_t t0 = mono_ns();
+  const int64_t t0 = dns_mono_ns();
   xfr_store_stop();                                           /* 0.7 (secondary store 10): the restore thread first */
   atomic_store(&G.hstop, true);                               /* 0.7 fix 8: the background attach of hot.list ends first */
   for (int i = 0; G.hthr_started && i < G.hot_nstarted; i++) pthread_join(G.hthr[i], NULL);
@@ -5139,7 +5134,7 @@ void db_store_stop(void) {
   for (int i = 0; i < G.nathr; i++) pthread_join(G.athr[i], NULL);
   G.nathr = 0;
   park_attach_set_threads(0);
-  const int64_t t1 = mono_ns();
+  const int64_t t1 = dns_mono_ns();
   att_prep_wait();                                            /* (the threads that register zones are gone: the growth that was in progress is done before the store goes) */
   (void)rcu_writer_wait_until_safe(rcu_writer_advance_epoch(), 5000);          /* (the staged elements that were registered are freed when the readers that may have found them have left) */
   stgr_run(false);
@@ -5150,15 +5145,15 @@ void db_store_stop(void) {
   pthread_mutex_unlock(&G.wlock);
   if (G.wthr_started) pthread_join(G.wthr, NULL);
   G.wthr_started = false;
-  const int64_t t2 = mono_ns();
+  const int64_t t2 = dns_mono_ns();
   /* a clean stop: the flag says so on disk, so the next start does not log an unclean stop and (after a reboot) does not rebuild the tables.  The store stays open, as
    * workers may still look; a write after this (a straggler) clears the flag again before it changes anything.  First: the Manager's kill (SHUTDOWN_KILL_MS) must not come
    * before it. */
   int r = store_checkpoint_clean(st);
   if (r < 0) syslog(LOG_WARNING, "[Store] the clean checkpoint at the stop failed: %s; the next start recovers from the journal", strerror(-r));
-  const int64_t t3 = mono_ns();
+  const int64_t t3 = dns_mono_ns();
   if (G.hot_on) hot_write(st);                                /* 0.7 fix 8: what is in memory, the most used first, for the next start (the attach threads are gone: nothing registers a zone meanwhile); a hint, written with no fsync (store_hot_write()) */
-  const int64_t t4 = mono_ns();
+  const int64_t t4 = dns_mono_ns();
   if (t4 - t0 >= 1000000000ll)
     syslog(LOG_NOTICE, "[Store] the stop took %lld ms: the attach threads %lld ms, the ticker %lld ms, the clean checkpoint %lld ms, hot.list %lld ms", (long long)((t4 - t0) / 1000000),
            (long long)((t1 - t0) / 1000000), (long long)((t2 - t1) / 1000000), (long long)((t3 - t2) / 1000000), (long long)((t4 - t3) / 1000000));

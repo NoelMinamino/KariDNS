@@ -36,12 +36,7 @@
 #define XFR_SUMMARY_ABOVE    20         /* D9: more expired zones than this: one summary line instead of the per-zone hourly lines */
 #define XFR_HOURLY_S         3600
 
-static int64_t mono_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-static void progress_stamp(void) { atomic_store_explicit(&g_xfr_restore_progress_ms, mono_ms(), memory_order_release); }
+static void progress_stamp(void) { atomic_store_explicit(&g_xfr_restore_progress_ms, dns_mono_ms(), memory_order_release); }
 
 /* the zone ids of the reserved view: a bitmap (zone ids are dense), maintained by the puts and deletes of this module; built by one store_iter() at the start (W7) */
 typedef struct { uint64_t *w; size_t nw; } zbits_t;
@@ -380,7 +375,7 @@ static int xs_unbulk(store_t *st) {
     pthread_cond_broadcast(&X.cv);
     pthread_mutex_unlock(&X.mu);
   }
-  if (dns_said_once_per(&X.unbulk_logged_ms, mono_ms(), 60000))
+  if (dns_said_once_per(&X.unbulk_logged_ms, dns_mono_ms(), 60000))
     syslog(LOG_NOTICE, "[Store] the copies of secondary zones are stored once the end of the unlogged fill of the store is on disk (%" PRIu64 " write(s) put off so far); the zones are served meanwhile",
            atomic_load_explicit(&X.put_off, memory_order_relaxed));
   return -EAGAIN;
@@ -511,7 +506,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
     atomic_fetch_add_explicit(&X.puts, 1, memory_order_relaxed);
   } else if (r == -ENOSPC || r == -EDQUOT) {
     atomic_fetch_add_explicit(&X.put_nospc, 1, memory_order_relaxed);
-    if (dns_said_once_per(&X.nospc_logged_ms, mono_ms(), 60000)) {
+    if (dns_said_once_per(&X.nospc_logged_ms, dns_mono_ms(), 60000)) {
       syslog(LOG_WARNING, "[Store] no room for the copy of secondary zone '%s' (view '%s'): the copy stored before (if any) and its state are kept, the next refresh stores it again "
                           "(xfr.put_nospc; after a restart in this state the zone may expire earlier than it would have)", e->domain, zone_vname(e));
     }
@@ -1154,7 +1149,7 @@ static void *restore_thread(void *arg) {
     X.done_gen = g;
     if (!X.first_done) {
       X.first_done = true;
-      const int64_t ms = mono_ms() - X.t0_ms;
+      const int64_t ms = dns_mono_ms() - X.t0_ms;
       atomic_store_explicit(&X.restore_ms, (uint64_t)(ms > 0 ? ms : 0), memory_order_relaxed);
       syslog(LOG_NOTICE, "[Store] secondaries: %" PRIu64 " restored (%" PRIu64 " expired while stopped), %" PRIu64 " kept the file, %" PRIu64 " without a copy, %lld ms",
              atomic_load(&X.s_restored), atomic_load(&X.s_expired), atomic_load(&X.s_file), atomic_load(&X.s_none), (long long)ms);
@@ -1379,7 +1374,7 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
   atomic_store_explicit(&X.vid, vid, memory_order_release);
   X.quarantined = quarantined;
   X.created = created;
-  X.t0_ms = mono_ms();
+  X.t0_ms = dns_mono_ms();
   X.stop = false;
   X.req_gen = 1;                                      /* (the start pass) */
   X.done_gen = 0;
@@ -1438,9 +1433,9 @@ bool xfr_restore_stuck(void) {
   const int64_t p = atomic_load_explicit(&g_xfr_restore_progress_ms, memory_order_acquire);
   const int64_t allow = atomic_load_explicit(&X.item_allow_ms, memory_order_relaxed);   /* (the item in work: a big image) */
 #ifdef KARIDNS_TEST_EVICT
-  if (X.net_ms) return mono_ms() - p > (int64_t)X.net_ms + allow;
+  if (X.net_ms) return dns_mono_ms() - p > (int64_t)X.net_ms + allow;
 #endif
-  return mono_ms() - p > XFR_RESTORE_NET_MS + allow;
+  return dns_mono_ms() - p > XFR_RESTORE_NET_MS + allow;
 }
 
 void xfr_restore_note_timeouts(uint64_t n) {

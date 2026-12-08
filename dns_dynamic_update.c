@@ -540,16 +540,11 @@ typedef struct {
 
 int notify_tcp_in_flight(void) { return atomic_load_explicit(&g_notify_tcp_active, memory_order_acquire); }
 
-static int64_t notify_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* Wait until fd is ready for ev or deadline_ms (CLOCK_MONOTONIC) has passed */
 static int notify_tcp_wait(int fd, short ev, int64_t deadline_ms) {
   for (;;) {
-    int64_t left = deadline_ms - notify_now_ms();
+    int64_t left = deadline_ms - dns_mono_ms();
     if (left <= 0) return NOTIFY_TCP_TIMEOUT;
     struct pollfd pfd = {.fd = fd, .events = ev};
     int r = poll(&pfd, 1, left > 60000 ? 60000 : (int)left);
@@ -584,7 +579,7 @@ int notify_tcp_roundtrip(int fd, const uint8_t *msg, size_t len, uint8_t *resp, 
   frame[0] = (uint8_t)(len >> 8);
   frame[1] = (uint8_t)(len & 0xFF);
   memcpy(frame + 2, msg, len);
-  int64_t deadline = notify_now_ms() + (timeout_ms > 0 ? timeout_ms : 1);
+  int64_t deadline = dns_mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);
   int rc = notify_tcp_io(fd, frame, 2 + len, true, deadline);
   if (rc != NOTIFY_TCP_OK) return rc;
   uint8_t lp[2];
@@ -614,7 +609,7 @@ static bool notify_tcp_attempt(notify_pending_t *p, unsigned *rcode, char *why, 
     o.has_src = 1;
     memcpy(o.src, p->src, sizeof(o.src));
   }
-  int64_t deadline = notify_now_ms() + p->tcp_timeout_ms;
+  int64_t deadline = dns_mono_ms() + p->tcp_timeout_ms;
   int fd = broker_connect_opts(p->dest.ss_family, SOCK_STREAM, (struct sockaddr *)&p->dest, p->dest_len, &o);
   if (fd < 0) {
     snprintf(why, whysz, "cannot connect%s", p->has_src ? " (from the configured notify source address)" : "");
@@ -627,7 +622,7 @@ static bool notify_tcp_attempt(notify_pending_t *p, unsigned *rcode, char *why, 
   }
   uint8_t resp[NOTIFY_TCP_RESP_MAX];
   size_t rlen = 0;
-  int64_t left = deadline - notify_now_ms();
+  int64_t left = deadline - dns_mono_ms();
   int rc = notify_tcp_roundtrip(fd, p->pkt, p->pkt_len, resp, sizeof(resp), &rlen, left > 0 ? (int)left : 1);
   close(fd);
   if (rc != NOTIFY_TCP_OK) {
@@ -1124,11 +1119,6 @@ typedef struct {
 } notify_wait_t;
 static notify_wait_t g_nwait[NOTIFY_WAIT_MAX];
 
-static int64_t nwait_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 static int nwait_find(const char *view, const char *zone) {
   for (int i = 0; i < NOTIFY_WAIT_MAX; i++)
     if (g_nwait[i].used && strcmp(g_nwait[i].view, view) == 0 && domain_names_match_ci(g_nwait[i].zone, zone)) return i;
@@ -1169,7 +1159,7 @@ static bool nwait_resched(int i) {
   g_nwait[i].tries++;
   g_nwait[i].queued = true;
   g_nwait[i].rerun = false;
-  g_nwait[i].due_ms = nwait_now_ms() + ms;
+  g_nwait[i].due_ms = dns_mono_ms() + ms;
   return true;
 }
 static void nwait_dest_key(const struct sockaddr_storage *a, nwait_dest_t *k) {
@@ -1210,7 +1200,7 @@ void notify_wait_drop(const char *view, const char *zone) {
 }
 /* the next NOTIFY whose time has come (it stays in the table, with its tries and the destinations it has done, until notify_wait_drop() or a notify_wait_add() that says no) */
 bool notify_wait_pop(char *view, size_t vcap, char *zone, size_t zcap) {
-  const int64_t now = nwait_now_ms();
+  const int64_t now = dns_mono_ms();
   for (int i = 0; i < NOTIFY_WAIT_MAX; i++) {
     if (!g_nwait[i].used || !g_nwait[i].queued || g_nwait[i].due_ms > now) continue;
     g_nwait[i].queued = false;
