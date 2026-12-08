@@ -3150,7 +3150,7 @@ static bool nsec3_wire_params(const dns_record_t *rec, uint8_t *algorithm, uint8
 }
 
 static void nsec3_hex_fmt(const uint8_t *b, uint8_t n, char *out) {
-  static const char hx[] = "0123456789abcdef";
+  static const char hx[] = "0123456789ABCDEF";
   if (n == 0) { out[0] = '-'; out[1] = '\0'; return; }
   for (uint8_t i = 0; i < n; i++) { out[i * 2] = hx[b[i] >> 4]; out[i * 2 + 1] = hx[b[i] & 0x0f]; }
   out[n * 2] = '\0';
