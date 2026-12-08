@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-05" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-08" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -1570,17 +1570,20 @@ thread's read sets it)
 since the start), and how many took 1 ms or more and 100 ms or more (a
 page-table lock held long under memory pressure; the workers do not wait for it)
 .TP 8
-\fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR
+\fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR, \fB.dead\fR, \fB.rejoin\fR
 The names handed to the store threads (one per name and worker; the queries that
 come for the name meanwhile wait with the first); hand-offs dropped because the
-worker's slot was written again before a store thread came (that query has a
-hand-off of its own); the walks the store threads made (the pages come into
-memory on their threads, and the zone found is attached in the same step), and
-those that found a zone; the cold queries dropped at once and not handed off
-because the oldest request of the worker's queue to the store threads was more
-than 300 ms old (a cold flood above what the disk gives: answered now or not at
-all). A worker that would have waited for the disk goes on with the next query;
-the query is answered when the walk is over
+worker's slot was written again before a store thread came (or torn); the walks
+the store threads made (the pages come into memory on their threads, and the
+zone found is attached in the same step), and those that found a zone; the cold
+queries dropped at once and not handed off because the store threads are behind
+(either queued foreground work exceeds 300 ms at the measured service time, or
+the oldest live request of the worker's ring waited more than 300 ms); cold
+requests cancelled unwalked when their query left (or dropped unwalked past 1 s
+if the worker was starved); cold requests handed over to a remaining waiter when
+the query that made them left while they were still queued (or past 1 s). A
+worker that would have waited for the disk goes on with the next query; the
+query is answered when the walk is over
 .TP 8
 \fBstore.lookup.available\fR, \fB.ready\fR
 0.7, the lookups of the first start (a query for a name that no stored zone

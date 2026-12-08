@@ -2039,6 +2039,8 @@ static bool extra_status_cb(store_extra_t *x) {
   store_mincore_times(&x->cold_mc_max_us, &x->cold_mc_slow1, &x->cold_mc_slow100);
   store_residency_counts(&x->res);
   park_cold_counts(&x->cold_asked, &x->cold_stale, &x->cold_shed_admit);
+  x->cold_dead = park_cold_dead_count();
+  x->cold_rejoin = park_cold_rejoin_count();
   db_store_cold_counts(&x->cold_walks, &x->cold_found);
   return true;
 }
@@ -3000,24 +3002,40 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
     (void)store_reader_record(true);                           /* (flake 103: the pages this request reads are noted in the residency bitmaps, the workers' look at them) */
     if (q.adopt || q.by_name || q.cold) {                      /* (another kind of job, and a slow one: what is made waits for it no longer) */
       if (n) {
+        const int64_t bt0 = jobs[0].t0;
         (void)attach_batch_run(jobs, n, ri);
+        park_attach_note_work(false, (uint32_t)n, mono_ns() - bt0);
         n = 0;
       }
-      if (q.adopt) adopt_job(q.sview, q.zid);
-      else if (q.cold) cold_job(&q);
-      else attach_job(&q, 0);
+      const int64_t jt0 = mono_ns();
+      if (q.adopt) {
+        adopt_job(q.sview, q.zid);
+        park_attach_note_work(false, 1, mono_ns() - jt0);
+      } else if (q.cold) {
+        cold_job(&q);
+        park_attach_note_work(true, 1, mono_ns() - jt0);
+      } else {
+        attach_job(&q, 0);
+        if (q.prio < KDB_FETCH_PRIO_BACKGROUND) park_attach_note_work(false, 1, mono_ns() - jt0);
+      }
     } else if (attach_job_prep(&q, &jobs[n])) {
       n++;
       /* The queries of the first jobs wait while the others are made (a read of an image that is not in the cache takes milliseconds, and the attach deadline of a query is 200 ms): a batch is only what is
        * there already and can be made in a moment: it goes when it is full, when nothing else waits, and when the first job is ATT_BATCH_US old. */
       if (n == ATT_BATCH || !park_attach_pending() || mono_ns() - jobs[0].t0 > ATT_BATCH_US * 1000ll) {
+        const int64_t bt0 = jobs[0].t0;
         (void)attach_batch_run(jobs, n, ri);
+        park_attach_note_work(false, (uint32_t)n, mono_ns() - bt0);
         n = 0;
       }
     }
     atomic_fetch_add_explicit(&G.att_served, 1, memory_order_relaxed);     /* (the request is in hand: its image is read, which is where a store thread waits when the cache is cold) */
   }
-  if (n) (void)attach_batch_run(jobs, n, ri);
+  if (n) {
+    const int64_t bt0 = jobs[0].t0;
+    (void)attach_batch_run(jobs, n, ri);
+    park_attach_note_work(false, (uint32_t)n, mono_ns() - bt0);
+  }
   (void)store_reader_record(false);
   return any;
 }
@@ -5054,6 +5072,7 @@ bool db_store_start(const server_config_t *cfg) {
     syslog(LOG_ERR, "[Store] no attach thread could be started; zones are read from the database only");
     return true;
   }
+  park_attach_set_threads((uint32_t)G.nathr);
   atomic_store(&G.attach_on, true);
   /* 0.7 fix 7: the worker attaches a zone whose image is in the page cache; only the MAP mode has a page cache to ask (COPY reads with pread) */
   {
@@ -5119,6 +5138,7 @@ void db_store_stop(void) {
 #endif
   for (int i = 0; i < G.nathr; i++) pthread_join(G.athr[i], NULL);
   G.nathr = 0;
+  park_attach_set_threads(0);
   const int64_t t1 = mono_ns();
   att_prep_wait();                                            /* (the threads that register zones are gone: the growth that was in progress is done before the store goes) */
   (void)rcu_writer_wait_until_safe(rcu_writer_advance_epoch(), 5000);          /* (the staged elements that were registered are freed when the readers that may have found them have left) */

@@ -499,14 +499,28 @@ park_entry_t *park_next_done(park_table_t *t) {
   return ENT(t, t->dhead);
 }
 
+static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o, int64_t now_ms);
+static void cold_leave(park_table_t *t, park_entry_t *e, int64_t now_ms);
+static uint32_t cold_cap_of(int w);
+
 /* A pending request that is dropped with its entry (a cancelled connection, an answer sent) is taken over by another query of the same worker that waits for the zone: that one
- * is what the zone's other waiters rely on.  With no other, the marks that the request held are given up. */
+ * is what the zone's other waiters rely on.  With no other, the marks that the request held are given up.  (0.7, flake 137 review: a cold name's request is read from the slot of the entry that
+ * makes it, so it passes with the slot of the other written with that one's own name: cold_pass(); before, the other's slot could hold an older entry's name, a lookup's none) */
 static void pend_abandon(park_table_t *t, park_entry_t *e) {
+  const uint32_t ccap = (e->pend == PARK_PEND_COLD) ? cold_cap_of(t->att_w) : 0;
   park_entry_t *other = NULL;
-  for (uint32_t r = t->bucket[e->key & t->bmask]; r && !other; r = ENT(t, r)->hnext)
-    if (ENT(t, r)->key == e->key && ENT(t, r) != e) other = ENT(t, r);
+  for (uint32_t r = t->bucket[e->key & t->bmask]; r; r = ENT(t, r)->hnext) {
+    park_entry_t *o = ENT(t, r);
+    if (o == e || o->key != e->key) continue;
+    if (o->pend == e->pend || (e->pend == PARK_PEND_COLD && o->cold_req)) return;   /* another waiter already owns this pending / active request */
+    if (o->pend != PARK_PEND_NONE) continue;                                         /* L6: skip waiters carrying an unrelated pending kind */
+    if (e->pend == PARK_PEND_COLD && (uint32_t)(o - t->e) >= ccap) continue;
+    if (!other || (e->pend == PARK_PEND_COLD && o->limit_ms > other->limit_ms)) other = o;
+    if (e->pend != PARK_PEND_COLD) break;
+  }
   if (other) {
-    if (other->pend == PARK_PEND_NONE) park_pending_set(t, other, (park_pend_t)e->pend, e->preq, e->prio);
+    if (e->pend == PARK_PEND_COLD) (void)cold_pass(t, e, other, -1);
+    else park_pending_set(t, other, (park_pend_t)e->pend, e->preq, e->prio);
     return;
   }
   if (e->pend == PARK_PEND_FETCH && (e->prio & PARK_PRIO_CLAIMED)) park_claim_release(park_entry_view(e), park_entry_zone(e));
@@ -535,8 +549,12 @@ static void att_wait_end(park_table_t *t, park_entry_t *e) {
   if (t->att_w >= 0) (void)park_att_leave((uint16_t)(e->preq >> 32), (uint32_t)e->preq, t->att_w);
 }
 
-void park_release(park_table_t *t, park_entry_t *e) {
+void park_release_at(park_table_t *t, park_entry_t *e, int64_t now_ms) {
   if (!t->e || e < t->e || e >= t->e + t->cap || e->state == PARK_FREE) return;
+  if (e->cold_req) {
+    cold_leave(t, e, now_ms);
+    e->cold_req = 0;
+  }
   if (e->pend) pend_abandon(t, e);
   else if (e->azid) att_wait_end(t, e);
   lookup_unmark(t, e);
@@ -554,6 +572,8 @@ void park_release(park_table_t *t, park_entry_t *e) {
   e->pend = PARK_PEND_NONE;
   t->free_idx[t->nfree++] = (uint32_t)(e - t->e);
 }
+
+void park_release(park_table_t *t, park_entry_t *e) { park_release_at(t, e, -1); }
 
 bool park_cancel_tcp(park_table_t *t, int32_t idx, uint32_t gen) {
   park_entry_t *e = park_get(t, idx, gen);
@@ -841,6 +861,7 @@ void park_wake_broadcast(const char *view, const char *zone, bool failed) {
 typedef struct {
   _Atomic uint64_t q[PARK_ATTACH_RING];
   _Atomic uint32_t head, tail;
+  _Atomic int64_t in_time_ms;           /* when a store thread last took a request of the ring within PARK_ATT_BEHIND_MS of its making, + 1 (0: never) */
 } att_ring_t;
 static att_ring_t g_attach[PARK_MAX_WORKERS];
 static _Atomic int g_attach_kq = -1;
@@ -849,6 +870,8 @@ static _Atomic uint32_t g_attach_rr;
 static _Atomic uint32_t g_attach_turn;                   /* the takes from the rings: one in PARK_ATT_FIFO_EVERY takes the oldest request */
 static _Atomic int g_attach_wmax;                        /* the highest worker that asked, plus one */
 static _Atomic uint64_t g_att_shed, g_att_newest;
+static _Atomic uint64_t g_cold_dead;                     /* 0.7 (flake 137): cold requests cancelled unwalked in park_release() or dropped by a store thread past PARK_COLD_DEAD_MS */
+static _Atomic uint64_t g_cold_rejoin;                   /* 0.7 (flake 137): cold requests handed over to a remaining waiter in park_release() */
 
 static int64_t att_now_ms(void) {
   struct timespec ts;
@@ -856,10 +879,23 @@ static int64_t att_now_ms(void) {
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* the age of the request v at now_ms, in ms (4 ms units; modulo 65.5 s) */
-static uint64_t att_age_ms(uint64_t v, int64_t now_ms) { return ((((uint64_t)now_ms >> 2) - ((v >> ATT_V_TSHIFT) & ATT_V_TMASK)) & ATT_V_TMASK) << 2; }
-/* the store threads are behind on this ring: its oldest request (the word v) waits longer than the one budget (PARK_ATT_BEHIND_MS: the newest-first takes, the admission of cold names) */
+/* the age at now_ms of the 14-bit 4 ms stamp ts (modulo 65.5 s).  A stamp up to 4096 ms ahead of now_ms (a worker pushed after a store thread or ingest thread read att_now_ms(), or a brief
+ * preemption across a 4 ms tick boundary) is age 0, never wrapped to ~65.5 s (which made att_cold_dead() drop brand-new requests in calm phases).  Ages up to 61.4 s still read right. */
+#define ATT_FUTURE_TICKS 1024u
+static uint64_t att_stamp(int64_t now_ms) { return ((uint64_t)now_ms >> 2) & ATT_V_TMASK; }
+static uint64_t att_stamp_age_ms(uint64_t ts, int64_t now_ms) {
+  const uint64_t ticks = (att_stamp(now_ms) - ts) & ATT_V_TMASK;
+  return ticks >= (ATT_V_TMASK + 1u) - ATT_FUTURE_TICKS ? 0 : ticks << 2;
+}
+static uint64_t att_age_ms(uint64_t v, int64_t now_ms) { return att_stamp_age_ms((v >> ATT_V_TSHIFT) & ATT_V_TMASK, now_ms); }
+/* the store threads are behind on this ring: its oldest live request waits longer than the one budget (PARK_ATT_BEHIND_MS) */
 static bool att_behind(uint64_t v, int64_t now_ms) { return att_age_ms(v, now_ms) > PARK_ATT_BEHIND_MS; }
+static bool att_is_cold_sv(uint16_t sv) { return (sv & (PARK_ATT_COLD | PARK_ATT_ADOPT)) == PARK_ATT_COLD; }
+static bool att_is_cold(uint64_t v) { return att_is_cold_sv((uint16_t)(v >> 32)); }
+/* 0.7 (flake 137): a cold request older than PARK_ANSWER_BUDGET_MS has lost the query that made it (defense in depth when a worker was starved before park_release() cancelled the slot). */
+static bool att_cold_lost(uint64_t v, int64_t now_ms) { return att_is_cold(v) && att_age_ms(v, now_ms) > PARK_ANSWER_BUDGET_MS; }
+/* ... and past PARK_COLD_DEAD_MS (1 s) a store thread drops it unwalked as a safety net for a starved worker. */
+static bool att_cold_dead(uint64_t v, int64_t now_ms) { return att_is_cold(v) && att_age_ms(v, now_ms) > PARK_COLD_DEAD_MS; }
 /* (PARK_ATT_FIFO_EVERY is not a second threshold but a fairness ratio: while behind, one take in eight is still the oldest request, so that a request whose queries keep waiting (a busy zone's, on
  * the attach path, which has no admission) is never left behind for good; tests/test_park.c test_attach_shed_order() checks it: the oldest comes out once in PARK_ATT_FIFO_EVERY takes) */
 
@@ -870,13 +906,15 @@ static void trigger_attach(void) {
   if (atomic_load_explicit(&g_attach_asleep, memory_order_relaxed) > 0) trigger(atomic_load_explicit(&g_attach_kq, memory_order_relaxed), PARK_ATTACH_IDENT);
 }
 
-/* the tail goes past the slots at its end that are taken (0); returns the tail and the head it saw */
+/* the tail goes past all consecutive slots at its end that are taken or cancelled (0) in one compare-and-swap; returns the settled tail and the head it saw */
 static uint32_t att_ring_settle(att_ring_t *r, uint32_t *head) {
   uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
   for (;;) {
     *head = atomic_load_explicit(&r->head, memory_order_acquire);
-    if (tail == *head || atomic_load_explicit(&r->q[tail % PARK_ATTACH_RING], memory_order_acquire) != 0) return tail;
-    if (atomic_compare_exchange_weak_explicit(&r->tail, &tail, tail + 1, memory_order_acq_rel, memory_order_acquire)) tail++;
+    uint32_t p = tail;
+    while (p != *head && atomic_load_explicit(&r->q[p % PARK_ATTACH_RING], memory_order_acquire) == 0) p++;
+    if (p == tail) return tail;
+    if (atomic_compare_exchange_weak_explicit(&r->tail, &tail, p, memory_order_acq_rel, memory_order_acquire)) return p;
   }
 }
 
@@ -898,36 +936,131 @@ bool park_attach_room(int w) {
 
 /* 0.7 plan A C8: the attach requests that a query waits for, queued and not taken yet: every request of a worker's ring (a parked query, claimed or not, a cold name, an adopt) and the any-slots of
  * priority 0 and 1 (a thread that cannot name the zone's id); not the engine's background attaches (priority 2, any-slots only).  One increment before the release store that publishes a request, one
- * decrement right after the compare-and-swap that takes it, so a take always follows its increment.  A request that lost its waiters (park-timeout, a worker gave up) stays counted until a store
- * thread takes it: no waiter record says when the last one left (dns_park.h).  Signed: a bug shows as a value below 0, not a wrap. */
+ * decrement right after the compare-and-swap that takes it (or cancels it in cold_leave() for a cold name), so a take/cancel always follows its increment.  Non-cold requests that lost their waiters
+ * stay counted until a store thread takes them (dns_park.h).  Signed: a bug shows as a value below 0, not a wrap. */
 static _Atomic int64_t g_att_fg;
+static _Atomic int64_t g_att_cold_fg;                    /* 0.7 (flake 137): live PARK_ATT_COLD requests in worker rings (subset of g_att_fg) */
 static _Atomic uint64_t g_att_bg_requests, g_att_fg_drift;
-static void att_fg_inc(void) { atomic_fetch_add_explicit(&g_att_fg, 1, memory_order_relaxed); }
-static void att_fg_dec(void) {
+static void att_fg_inc(bool cold) {
+  atomic_fetch_add_explicit(&g_att_fg, 1, memory_order_relaxed);
+  if (cold) atomic_fetch_add_explicit(&g_att_cold_fg, 1, memory_order_relaxed);
+}
+static void att_fg_dec(bool cold) {
   const int64_t was = atomic_fetch_sub_explicit(&g_att_fg, 1, memory_order_relaxed);
 #ifdef KARIDNS_UNIT_TEST
   assert(was >= 1);
 #else
   (void)was;
 #endif
+  if (cold) {
+    const int64_t cwas = atomic_fetch_sub_explicit(&g_att_cold_fg, 1, memory_order_relaxed);
+#ifdef KARIDNS_UNIT_TEST
+    assert(cwas >= 1);
+#else
+    (void)cwas;
+#endif
+  }
+}
+
+/* 0.7 (flake 137): 2-class store-thread service-time estimator for depth-bounded admission (att_depth_behind()).
+ * Class 0: non-cold foreground attaches/adopts; class 1: cold walks.  Keeping them separate prevents fast warm attaches (50 us) from hiding slow cold walks (2 ms) or vice versa.
+ * Warm-up (first 16 samples): running average with 50 ms cap; steady state: alpha = 1/16 EWMA with upward spikes clamped to max(old * 4, 20 ms) so one scheduling stall cannot collapse the limit,
+ * while downward updates are unclamped for fast recovery when cache warms. */
+#define ATT_SVC_MIN_SAMPLES 4u
+#define ATT_SVC_WARMUP 16u
+#define ATT_SVC_TTL_MS 30000
+#define ATT_SVC_INIT_CAP_US 50000u
+#define ATT_SVC_FLOOR_CAP_US 20000u
+#define ATT_SVC_MAX_US 1000000u
+typedef struct {
+  _Atomic uint32_t us;
+  _Atomic uint32_t n;
+  _Atomic int64_t ms;
+} att_svc_t;
+static _Atomic uint32_t g_att_threads;
+static att_svc_t g_att_svc[2];
+
+void park_attach_set_threads(uint32_t n) {
+  atomic_store_explicit(&g_att_threads, n, memory_order_relaxed);
+  if (n == 0) {
+    for (int i = 0; i < 2; i++) {
+      atomic_store_explicit(&g_att_svc[i].us, 0, memory_order_relaxed);
+      atomic_store_explicit(&g_att_svc[i].n, 0, memory_order_relaxed);
+      atomic_store_explicit(&g_att_svc[i].ms, 0, memory_order_relaxed);
+    }
+  }
+}
+
+void park_attach_note_work_at(bool cold, uint32_t jobs, int64_t dt_ns, int64_t now_ms) {
+  if (jobs == 0) return;
+  uint64_t us = dt_ns <= 0 ? 1 : (uint64_t)(dt_ns / 1000ll) / jobs;
+  if (us == 0) us = 1;
+  if (us > ATT_SVC_MAX_US) us = ATT_SVC_MAX_US;
+  att_svc_t *s = &g_att_svc[cold ? 1 : 0];
+  const int64_t prev_ms = atomic_load_explicit(&s->ms, memory_order_relaxed);
+  const bool expired = prev_ms == 0 || now_ms - (prev_ms - 1) > ATT_SVC_TTL_MS || (prev_ms - 1) - now_ms > ATT_SVC_TTL_MS;
+  uint32_t n = expired ? 0 : atomic_load_explicit(&s->n, memory_order_relaxed);
+  uint32_t old = expired ? 0 : atomic_load_explicit(&s->us, memory_order_relaxed);
+  uint32_t nw;
+  if (n < ATT_SVC_WARMUP) {
+    if (us > ATT_SVC_INIT_CAP_US) us = ATT_SVC_INIT_CAP_US;
+    nw = n == 0 ? (uint32_t)us : (uint32_t)(((uint64_t)old * n + us) / (n + 1));
+    n++;
+    atomic_store_explicit(&s->n, n, memory_order_relaxed);
+  } else {
+    uint64_t cap = (uint64_t)old * 4u;
+    if (cap < ATT_SVC_FLOOR_CAP_US) cap = ATT_SVC_FLOOR_CAP_US;
+    if (us > cap) us = cap;
+    nw = (uint32_t)(((uint64_t)old * 15u + us + 8u) / 16u);
+    if (nw == 0) nw = 1;
+  }
+  atomic_store_explicit(&s->us, nw, memory_order_relaxed);
+  if (prev_ms != now_ms + 1) atomic_store_explicit(&s->ms, now_ms + 1, memory_order_relaxed);
+}
+
+void park_attach_note_work(bool cold, uint32_t jobs, int64_t dt_ns) { park_attach_note_work_at(cold, jobs, dt_ns, att_now_ms()); }
+
+static uint32_t att_svc_read(const att_svc_t *s, int64_t now_ms) {
+  if (atomic_load_explicit(&s->n, memory_order_relaxed) < ATT_SVC_MIN_SAMPLES) return 0;
+  const int64_t at = atomic_load_explicit(&s->ms, memory_order_relaxed);
+  if (at == 0 || now_ms - (at - 1) > ATT_SVC_TTL_MS || (at - 1) - now_ms > ATT_SVC_TTL_MS) return 0;
+  return atomic_load_explicit(&s->us, memory_order_relaxed);
+}
+
+static bool att_depth_behind(int64_t now_ms) {
+  const uint32_t thr = atomic_load_explicit(&g_att_threads, memory_order_relaxed);
+  if (thr == 0) return false;
+  const int64_t fg = atomic_load_explicit(&g_att_fg, memory_order_relaxed);
+  if (fg <= (int64_t)thr) return false;                  /* (at most one per store thread: no queue wait, and never deadlocks admission) */
+  int64_t cold_fg = atomic_load_explicit(&g_att_cold_fg, memory_order_relaxed);
+  if (cold_fg < 0) cold_fg = 0;
+  if (cold_fg > fg) cold_fg = fg;
+  const uint64_t other_fg = (uint64_t)(fg - cold_fg);
+  const uint32_t cold_us = att_svc_read(&g_att_svc[1], now_ms);
+  const uint32_t other_us = att_svc_read(&g_att_svc[0], now_ms);
+  const uint64_t work_us = (uint64_t)cold_fg * cold_us + other_fg * other_us;
+  return work_us > (uint64_t)thr * (uint64_t)PARK_ATT_BEHIND_MS * 1000ull;
 }
 
 bool park_attach_adopt(int w, uint16_t sview, uint32_t zid) { return park_attach_zid(w, (uint16_t)(sview | PARK_ATT_ADOPT), zid); }
 
-bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms) {
+static bool att_push_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms, uint32_t *pos_out) {
   if (w < 0 || w >= PARK_MAX_WORKERS) return false;
   att_ring_t *r = &g_attach[w];
   int cur = atomic_load_explicit(&g_attach_wmax, memory_order_relaxed);
   while (cur < w + 1 && !atomic_compare_exchange_weak_explicit(&g_attach_wmax, &cur, w + 1, memory_order_relaxed, memory_order_relaxed)) {}
   uint32_t head;
   if (!head_room(r, &head)) return false;                                 /* (full: the query stays parked and the worker asks again) */
-  const uint64_t v = ATT_V_LIVE | (claimed ? ATT_V_CLAIMED : 0) | ((((uint64_t)now_ms >> 2) & ATT_V_TMASK) << ATT_V_TSHIFT) | ((uint64_t)sview << 32) | zid;
-  att_fg_inc();                                                           /* (C8: before the store that publishes it) */
+  const uint64_t v = ATT_V_LIVE | (claimed ? ATT_V_CLAIMED : 0) | (att_stamp(now_ms) << ATT_V_TSHIFT) | ((uint64_t)sview << 32) | zid;
+  att_fg_inc(att_is_cold_sv(sview));                                      /* (C8: before the store that publishes it) */
   atomic_store_explicit(&r->q[head % PARK_ATTACH_RING], v, memory_order_release);
   atomic_store_explicit(&r->head, head + 1, memory_order_release);
+  if (pos_out) *pos_out = head;
   trigger_attach();
   return true;
 }
+
+bool park_attach_zid_at(int w, uint16_t sview, uint32_t zid, bool claimed, int64_t now_ms) { return att_push_at(w, sview, zid, claimed, now_ms, NULL); }
 
 bool park_attach_zid(int w, uint16_t sview, uint32_t zid) { return park_attach_zid_at(w, sview, zid, false, att_now_ms()); }
 /* (a worker from 15 up shares the bit of its claim with the others of its group, which leave it without clearing it and drop a claim of only that bit with no request in a ring: whether one of them
@@ -953,7 +1086,7 @@ static bool attach_request_any(const char *view, const char *zone, uint8_t prio)
     memcpy(q->view, view, vl + 1);
     memcpy(q->zone, zone, zl + 1);
     q->prio = prio;
-    if (prio < KDB_FETCH_PRIO_BACKGROUND) att_fg_inc();                  /* (C8: a query waits for it; before the store that publishes it) */
+    if (prio < KDB_FETCH_PRIO_BACKGROUND) att_fg_inc(false);             /* (C8: a query waits for it; before the store that publishes it) */
     else atomic_fetch_add_explicit(&g_att_bg_requests, 1, memory_order_relaxed);
     atomic_store_explicit(&g_att_st[i], 2, memory_order_release);
     trigger_attach();
@@ -1014,22 +1147,11 @@ static uint64_t cold_word(int32_t idx, uint64_t seq, uint16_t sid) {
   return ((uint64_t)(uint16_t)(PARK_ATT_COLD | sid) << 32) | ref;
 }
 
-bool park_cold_push(park_table_t *t, int32_t idx) {
-  const int w = t->att_w;
-  cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
-  if (!tab || idx < 0 || (uint32_t)idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed)) return true;      /* (nothing to ask: the query waits for its deadline) */
-  const cold_slot_t *s = &tab[idx];
-  const uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);         /* (this worker wrote it) */
-  const uint16_t sid = (uint16_t)(atomic_load_explicit(&s->w[0], memory_order_relaxed) >> 16);
-  const uint64_t v = cold_word(idx, seq, sid);
-  return park_attach_zid(w, (uint16_t)(v >> 32), (uint32_t)v);
-}
-
-int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask) {
+static bool cold_slot_put(const park_table_t *t, int32_t idx, int sid, const char *view, const char *name) {
   size_t vl, zl;
   const int w = t->att_w;
   cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
-  if (!tab || idx < 0 || (uint32_t)idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) || sid < 0 || sid >= PARK_COLD_SID_MAX || !key_fits(view, name, &vl, &zl)) return 1;     /* (no hand-off: the query waits for its deadline; park_cold_fits() said so before) */
+  if (!tab || idx < 0 || (uint32_t)idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) || sid < 0 || sid >= PARK_COLD_SID_MAX || !key_fits(view, name, &vl, &zl)) return false;
   cold_slot_t *s = &tab[idx];
   const uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
   atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);                   /* odd: being written */
@@ -1038,8 +1160,100 @@ int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const
   cold_words_put(&s->w[COLD_W_VIEW], view, vl + 1, COLD_W_NAME - COLD_W_VIEW);
   cold_words_put(&s->w[COLD_W_NAME], name, zl + 1, COLD_WORDS - COLD_W_NAME);
   atomic_store_explicit(&s->seq, seq + 2, memory_order_release);                   /* even: complete */
+  return true;
+}
+
+bool park_cold_push_at(park_table_t *t, int32_t idx, int64_t now_ms) {
+  const int w = t->att_w;
+  cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
+  if (!tab || idx < 0 || (uint32_t)idx >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed)) return true;      /* (nothing to ask: the query waits for its deadline) */
+  const cold_slot_t *s = &tab[idx];
+  const uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);         /* (this worker wrote it) */
+  const uint16_t sid = (uint16_t)(atomic_load_explicit(&s->w[0], memory_order_relaxed) >> 16);
+  const uint64_t v = cold_word(idx, seq, sid);
+  uint32_t pos = 0;
+  if (!att_push_at(w, (uint16_t)(v >> 32), (uint32_t)v, false, now_ms, &pos)) return false;
+  if (t->e && (uint32_t)idx < t->cap) {
+    park_entry_t *e = &t->e[idx];
+    e->cold_req = 1;
+    e->cold_pos = pos;
+    e->cold_t = (uint16_t)att_stamp(now_ms);
+  }
+  return true;
+}
+
+bool park_cold_push(park_table_t *t, int32_t idx) { return park_cold_push_at(t, idx, att_now_ms()); }
+
+int park_cold_ask_at(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask, int64_t now_ms) {
+  if (!cold_slot_put(t, idx, sid, view, name)) return 1;                            /* (no hand-off: the query waits for its deadline; park_cold_fits() said so before) */
   if (ask) atomic_fetch_add_explicit(&g_cold_asked, 1, memory_order_relaxed);
-  return !ask || park_cold_push(t, idx) ? 1 : 0;                   /* (a joined entry writes its slot only: a pending request that passes to it, park_release(), reads it) */
+  return !ask || park_cold_push_at(t, idx, now_ms) ? 1 : 0;                         /* (a joined entry writes its slot only; a request passing to it later writes its own name, cold_pass()) */
+}
+
+int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask) { return park_cold_ask_at(t, idx, sid, view, name, ask, att_now_ms()); }
+
+/* 0.7 (flake 137 review): pass the cold request of entry e to o, a query waiting for the same key (pend_abandon() or cold_leave()).  Writes o's own view and name into o's cold slot first so a
+ * store thread always walks o's name (not an older entry's or a lookup's empty slot), then pushes or leaves it pending if the ring is full. */
+static uint32_t cold_cap_of(int w) {
+  return (w >= 0 && w < PARK_MAX_WORKERS) ? atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) : 0;
+}
+
+static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o, int64_t now_ms) {
+  const int w = t->att_w;
+  const cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
+  const uint32_t ei = (uint32_t)(e - t->e);
+  if (!tab || ei >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) || atomic_load_explicit(&tab[ei].seq, memory_order_relaxed) == 0) return false;
+  const int sid = (int)(uint16_t)(atomic_load_explicit(&tab[ei].w[0], memory_order_relaxed) >> 16);
+  const int32_t oi = (int32_t)(o - t->e);
+  if (!cold_slot_put(t, oi, sid, park_entry_view(o), park_entry_zone(o))) return false;
+  if (!(now_ms >= 0 ? park_cold_push_at(t, oi, now_ms) : park_cold_push(t, oi))) park_pending_set(t, o, PARK_PEND_COLD, 0, 0);
+  return true;
+}
+
+/* 0.7 (flake 137): entry e (which made a cold request) is leaving (park_release_at()).  If its slot in the worker's attach ring still holds e's live request, take it back with a single CAS
+ * (a store thread that took it first wins):
+ *   - if another query still waits for the same key (none already carrying its own cold request), hand the request over to the waiter with the latest limit (cold_pass(), g_cold_rejoin);
+ *   - if nobody waits (or no waiter fits the worker's cold table), drop the slot unwalked (g_cold_dead), so dead cold requests are removed immediately on timeout/cancel and never linger at the ring's tail or inflate g_att_fg.
+ * Fast path (answered queries, TCP cancel with no same-key joiner): slot is already 0 and no same-key waiter exists -> no CAS, no clock_gettime().  now_ms < 0 reads att_now_ms() lazily only if needed. */
+static void cold_leave(park_table_t *t, park_entry_t *e, int64_t now_ms) {
+  const int w = t->att_w;
+  const cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
+  const uint32_t ccap = tab ? atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) : 0;
+  const uint32_t ei = (uint32_t)(e - t->e);
+  if (!tab || ei >= ccap) return;
+  const uint64_t seq = atomic_load_explicit(&tab[ei].seq, memory_order_relaxed);
+  const uint16_t sid = (uint16_t)(atomic_load_explicit(&tab[ei].w[0], memory_order_relaxed) >> 16);
+  const uint64_t want = cold_word((int32_t)ei, seq, sid);
+  _Atomic uint64_t *s = &g_attach[w].q[e->cold_pos % PARK_ATTACH_RING];
+  uint64_t x = atomic_load_explicit(s, memory_order_acquire);
+  bool back = false;
+  while (!back && (x & ATT_V_LIVE) && (x & ((1ull << ATT_V_TSHIFT) - 1u)) == want) {
+    if (atomic_compare_exchange_weak_explicit(s, &x, 0, memory_order_acq_rel, memory_order_acquire)) {
+      att_fg_dec(true);
+      back = true;
+    }
+  }
+  const uint32_t bhead = t->bucket[e->key & t->bmask];
+  park_entry_t *to = NULL;
+  for (uint32_t r = bhead; r; r = ENT(t, r)->hnext) {
+    park_entry_t *o = ENT(t, r);
+    if (o == e || o->key != e->key) continue;
+    if (o->cold_req || o->pend == PARK_PEND_COLD) {
+      to = NULL;
+      break;
+    }
+    if (o->pend == PARK_PEND_NONE && (uint32_t)(o - t->e) < ccap && (!to || o->limit_ms > to->limit_ms)) to = o;
+  }
+  if (!back) {
+    if (!to) return;
+    if (now_ms < 0) now_ms = att_now_ms();
+    if (att_stamp_age_ms(e->cold_t, now_ms) <= PARK_COLD_DEAD_MS) return;
+  }
+  if (to && cold_pass(t, e, to, now_ms)) {
+    atomic_fetch_add_explicit(&g_cold_rejoin, 1, memory_order_relaxed);
+  } else if (back) {
+    atomic_fetch_add_explicit(&g_cold_dead, 1, memory_order_relaxed);
+  }
 }
 
 /* the name of the cold request v of worker w (a store thread); false: torn or out of range (dropped, counted) */
@@ -1070,16 +1284,38 @@ void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit) {
   *shed_admit = atomic_load_explicit(&g_cold_shed_admit, memory_order_relaxed);
 }
 
-/* 0.7: the store threads are behind on ring r: its oldest live request (at the settled tail) waits longer than the one budget (att_behind(), PARK_ATT_BEHIND_MS).  The one test of "behind" for a
- * ring: the cold admission (park_cold_admit_at()) and the foreground pressure of the fill (park_fg_attach()) both ask it.  *queued: the slots between the tail and the head (an upper bound of the
- * requests that wait: a slot that a newest-first take left behind the tail is counted until the next settle) */
+static bool att_nobody_waits(uint64_t v);
+
+static void att_took(att_ring_t *r, uint64_t v, int64_t now_ms) {
+  if (att_age_ms(v, now_ms) > PARK_ATT_BEHIND_MS) return;
+  if (atomic_load_explicit(&r->in_time_ms, memory_order_relaxed) != now_ms + 1) atomic_store_explicit(&r->in_time_ms, now_ms + 1, memory_order_relaxed);
+}
+static bool att_in_time(att_ring_t *r, int64_t now_ms) {
+  const int64_t y = atomic_load_explicit(&r->in_time_ms, memory_order_relaxed);
+  const int64_t d = now_ms - (y - 1);
+  return y != 0 && d <= PARK_ATT_BEHIND_MS && d >= -PARK_ATT_BEHIND_MS;
+}
+
+/* 0.7 (flake 137): the store threads are behind on ring r if EITHER:
+ *   1. predicted wait of queued foreground work across the store-thread pool exceeds PARK_ATT_BEHIND_MS (att_depth_behind(): catches bursts younger than 300 ms behind a starved router), OR
+ *   2. the oldest live request at the settled tail (skipping holes, dead claimed attaches, and lost cold requests while store threads keep up) waited more than PARK_ATT_BEHIND_MS.
+ * Shared by park_cold_admit_at() and park_fg_attach_at(). */
+#define ATT_DEAD_SCAN 64u
 static bool att_ring_behind(att_ring_t *r, int64_t now_ms, uint32_t *queued) {
   uint32_t head;
   const uint32_t tail = att_ring_settle(r, &head);
   if (queued) *queued = head - tail;
-  if (tail == head) return false;
-  const uint64_t o = atomic_load_explicit(&r->q[tail % PARK_ATTACH_RING], memory_order_acquire);
-  return (o & ATT_V_LIVE) && att_behind(o, now_ms);                 /* (a slot taken meanwhile: not behind) */
+  if (att_depth_behind(now_ms)) return true;
+  bool lost = false;
+  for (uint32_t p = tail, k = 0; p != head && k < ATT_DEAD_SCAN; p++, k++) {
+    const uint64_t o = atomic_load_explicit(&r->q[p % PARK_ATTACH_RING], memory_order_acquire);
+    if (!(o & ATT_V_LIVE)) continue;
+    if (att_nobody_waits(o)) continue;
+    if (!att_cold_lost(o, now_ms)) return att_behind(o, now_ms);
+    if (!lost && !att_in_time(r, now_ms)) return true;
+    lost = true;
+  }
+  return head - tail > ATT_DEAD_SCAN;
 }
 
 bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
@@ -1090,6 +1326,8 @@ bool park_cold_admit_at(const park_table_t *t, int64_t now_ms) {
   return false;
 }
 bool park_cold_admit(const park_table_t *t) { return park_cold_admit_at(t, att_now_ms()); }
+uint64_t park_cold_dead_count(void) { return atomic_load_explicit(&g_cold_dead, memory_order_relaxed); }
+uint64_t park_cold_rejoin_count(void) { return atomic_load_explicit(&g_cold_rejoin, memory_order_relaxed); }
 
 /* 0.7 (plan A, the foreground pressure of the fill): the attach requests that a query waits for (*att: g_att_fg, C8; background ones are not counted, nor the slots that a newest-first take left behind a
  * tail) and whether the store threads are behind on some ring (*behind: att_ring_behind(), the same test as the cold admission).  Lock-free: the loads of the readers that exist, and the tail settle
@@ -1144,6 +1382,20 @@ int64_t park_test_fg_recount(void) {
   return n;
 }
 int64_t park_test_fg_count(void) { return atomic_load_explicit(&g_att_fg, memory_order_relaxed); }
+int64_t park_test_cold_fg_count(void) { return atomic_load_explicit(&g_att_cold_fg, memory_order_relaxed); }
+int64_t park_test_cold_fg_recount(void) {
+  int64_t n = 0;
+  const int wm = atomic_load_explicit(&g_attach_wmax, memory_order_relaxed);
+  for (int w = 0; w < wm; w++) {
+    const uint32_t head = atomic_load_explicit(&g_attach[w].head, memory_order_acquire), tail = atomic_load_explicit(&g_attach[w].tail, memory_order_acquire);
+    for (uint32_t p = tail; p != head; p++) {
+      const uint64_t v = atomic_load_explicit(&g_attach[w].q[p % PARK_ATTACH_RING], memory_order_acquire);
+      if ((v & ATT_V_LIVE) && att_is_cold(v)) n++;
+    }
+  }
+  return n;
+}
+void park_test_turn_newest(void) { atomic_store_explicit(&g_attach_turn, 1, memory_order_relaxed); }
 #endif
 void park_fg_attach(uint32_t *att, bool *behind) { park_fg_attach_at(att, behind, att_now_ms()); }
 
@@ -1176,15 +1428,15 @@ static bool att_slot_take(att_ring_t *r, uint32_t p, uint64_t *v) {
   while (x & ATT_V_LIVE) {
     if (atomic_compare_exchange_weak_explicit(s, &x, 0, memory_order_acq_rel, memory_order_acquire)) {
       *v = x;
-      att_fg_dec();                                                       /* (C8: every ring request is counted; served, dropped as nobody waits, newest first or oldest) */
+      att_fg_dec(att_is_cold(x));                                         /* (C8: every ring request is counted; served, dropped as nobody waits, newest first or oldest) */
       return true;
     }
   }
   return false;
 }
 
-/* nobody waits for the request v: it was made with the zone's claim and the claim is gone (dns_park.h park_attach_claimed()).  (0.7: a cold name's walk has no claim and is never dropped here: its
- * query waits for it until its park-timeout; the overload is decided before the walk is asked for, park_cold_admit()) */
+/* nobody waits for the request v: it was made with the zone's claim and the claim is gone (dns_park.h park_attach_claimed()).  (0.7: a cold name's walk has no claim; dead cold requests are
+ * cancelled in park_release() -> cold_leave() and, if a worker was starved past PARK_COLD_DEAD_MS, dropped by att_cold_dead() in att_ring_take()) */
 static bool att_nobody_waits(uint64_t v) {
   const uint16_t sv = (uint16_t)(v >> 32);
   uint32_t set;
@@ -1203,7 +1455,7 @@ static bool att_ring_take(att_ring_t *r, int64_t now_ms, bool oldest, uint64_t *
     if (!(o & ATT_V_LIVE)) continue;                     /* (taken meanwhile) */
     uint64_t v = 0;
     bool newest = false;
-    if (oldest || !att_behind(o, now_ms) || att_nobody_waits(o)) {
+    if (oldest || !att_behind(o, now_ms) || att_nobody_waits(o) || att_cold_dead(o, now_ms)) {
       if (!att_slot_take(r, tail, &v)) continue;
     } else {                                             /* the store threads are behind: the newest request, looked for in the last ATT_SCAN_MAX slots (taken ones are skipped), else the oldest */
       const uint32_t stop = head - tail > ATT_SCAN_MAX ? head - ATT_SCAN_MAX : tail;
@@ -1214,7 +1466,12 @@ static bool att_ring_take(att_ring_t *r, int64_t now_ms, bool oldest, uint64_t *
       atomic_fetch_add_explicit(&g_att_shed, 1, memory_order_relaxed);
       continue;
     }
+    if (att_cold_dead(v, now_ms)) {                      /* (flake 137 safety net: worker starved past PARK_COLD_DEAD_MS before park_release() cancelled the slot) */
+      atomic_fetch_add_explicit(&g_cold_dead, 1, memory_order_relaxed);
+      continue;
+    }
     if (newest) atomic_fetch_add_explicit(&g_att_newest, 1, memory_order_relaxed);
+    att_took(r, v, now_ms);
     *out = v;
     return true;
   }
@@ -1226,7 +1483,7 @@ bool park_attach_next_at(park_attach_req_t *out, int64_t now_ms) {
     uint8_t ready = 2;
     if (atomic_load_explicit(&g_att_st[k], memory_order_relaxed) != 2 || !atomic_compare_exchange_strong_explicit(&g_att_st[k], &ready, 3, memory_order_acquire, memory_order_relaxed)) continue;
     const park_fetch_req_t *q = &g_att_q[k];
-    if (q->prio < KDB_FETCH_PRIO_BACKGROUND) att_fg_dec();             /* (C8: the slot is this thread's after the 2 -> 3 compare-and-swap) */
+    if (q->prio < KDB_FETCH_PRIO_BACKGROUND) att_fg_dec(false);        /* (C8: the slot is this thread's after the 2 -> 3 compare-and-swap) */
     out->by_name = true;
     out->cold = false;
     out->adopt = false;

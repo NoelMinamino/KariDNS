@@ -58,6 +58,8 @@
  * deadline of an entry is park-timeout from its park, held to PARK_ANSWER_BUDGET_MS from it (park_take()); a new deadline (park_retry_key()) is held
  * to that too, and a query parked again keeps its first deadline (park_limit()). */
 #define PARK_ANSWER_BUDGET_MS 800
+/* 0.7 (flake 137): a cold name's request older than this is dropped unwalked by a store thread (dns_park.c att_cold_dead()) if its worker was starved past park_release(): 800 ms park budget + 200 ms reply budget */
+#define PARK_COLD_DEAD_MS (PARK_ANSWER_BUDGET_MS + 200)
 #define PARK_DEFAULT_TIMEOUT_MS 800  /* database { park-timeout }: shorter than a resolver's retry; 0.7 (#402): 800 (was 1500), = PARK_ANSWER_BUDGET_MS */
 /* park-timeout as the workers and the ingest thread use it: the configured value (0: the default), at most PARK_ANSWER_BUDGET_MS */
 static inline uint32_t park_timeout_effective(uint32_t cfg_ms) {
@@ -94,6 +96,7 @@ typedef struct park_entry {
   uint8_t lookup;                    /* 0.7: parked for the by-name lookup of its name (park_mark_lookup()); cleared by the wake or the failure by key (the lookup's answer), kept by park_wake_all() (a wake that says nothing: the query waits again) */
   uint8_t cold;                      /* 0.7: parked for the walk of its name by a store thread (park_cold_ask()): woken, it runs as the first run of a query does for a name with no zone (the lookup of the first pass), not as one that waited for its zone */
   uint8_t azid;                      /* 0.7 store: the entry waits for the attach of the stored zone `preq` (set by park_entry_attach_zid(); cleared when the wait changes to a fetch): a store thread that cannot name the zone says "zone id X failed" */
+  uint8_t cold_req;                  /* 0.7 (flake 137): the entry made the cold request at position cold_pos of its worker's attach ring at cold_t; park_release() cancels it or hands it over to a remaining waiter */
   uint32_t gen;                      /* changes every time the entry is given out */
   uint32_t blk;                      /* the payload block: class << 31 | index */
   uint32_t hnext, wprev, wnext, dprev, dnext, uprev, unext;   /* links (index + 1, 0 = none) of the hash chain, the wheel slot, the done list, the pending list */
@@ -105,6 +108,8 @@ typedef struct park_entry {
   uint64_t key;                      /* park_name_key(view, zone) */
   uint64_t preq;                     /* PARK_PEND_ATTACH_ZID: the zone (store view << 32 | zone id) */
   uint8_t prio;                      /* PARK_PEND_FETCH: the priority to ask with (with PARK_PRIO_CLAIMED when the worker holds the claim) */
+  uint16_t cold_t;                   /* cold_req: the 14-bit stamp (4 ms units) when the request was pushed */
+  uint32_t cold_pos;                 /* cold_req: the ring position (head at push) of the request */
   uint8_t *pl;                       /* the payload block: zone NUL, view NUL, (UDP) padding to 8, udp_ipc_t, the request */
 } park_entry_t;
 
@@ -194,6 +199,7 @@ uint32_t park_expire(park_table_t *t, int64_t now_ms);
 /* The oldest entry that is READY or TIMEOUT, NULL when there is none.  The caller serves it and calls park_release() (which takes it off the list). */
 park_entry_t *park_next_done(park_table_t *t);
 void park_release(park_table_t *t, park_entry_t *e);
+void park_release_at(park_table_t *t, park_entry_t *e, int64_t now_ms);   /* (the same with an explicit monotonic clock for deterministic tests; now_ms < 0 reads the clock lazily) */
 /* The connection was closed (or handed to another thread): drop its entry, if the handle (park_tcp()'s index and the entry's generation) still names it.  true when there was one. */
 bool park_cancel_tcp(park_table_t *t, int32_t idx, uint32_t gen);
 /* Milliseconds until the first deadline (not before it: a slot of the wheel that holds a later one is reported too), 0 when it is past, -1 when nothing waits. */
@@ -411,16 +417,29 @@ bool park_attach_room(int w);
 #define PARK_COLD_SID_MAX 0x4000   /* the view ids a hand-off can carry: 14 bits beside PARK_ATT_COLD and PARK_ATT_ADOPT in the request word (cold_word()) */
 bool park_cold_fits(const park_table_t *t, int sid, const char *view, const char *name);
 int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask);
+int park_cold_ask_at(park_table_t *t, int32_t idx, int sid, const char *view, const char *name, bool ask, int64_t now_ms);
 bool park_cold_push(park_table_t *t, int32_t idx);
-void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests that were torn and dropped, the cold queries not admitted (park_cold_admit()) */
-/* 0.7 admission: may the worker of table t hand off another cold name?  Only while its attach ring keeps the promise of an answer within a second: the oldest request waiting in it is at most
- * PARK_ATT_BEHIND_MS old (the budget of the newest-first order, read in the same place).  Above that the store threads are behind (a cold flood: the disk is the ceiling), and a new cold query is dropped at once and counted (store.cold_page.shed_admit), not
- * parked to be answered too late: the worker stays free for the queries it can answer (warm zones, names with no zone), and the store threads keep answering what they were given in time.  A query
- * that joins a walk of its name already on the way is not asked about (it costs nothing). */
+bool park_cold_push_at(park_table_t *t, int32_t idx, int64_t now_ms);
+/* 0.7 (flake 137): a query for a name another query of the worker already waits for joins unconditionally (park_has_wait(), no admission).  When the entry that made the cold request (cold_req)
+ * leaves (park_release(): answered, timed out, cancelled), its queued slot is taken back by compare-and-swap (a store thread that took it first wins): if another query still waits for the key,
+ * the request is pushed again with that waiter's own name (cold_pass(), counted in store.cold_page.rejoin); if nobody waits, the slot is cleared unwalked (store.cold_page.dead) so dead requests
+ * never linger at the ring's tail.  If a worker was starved past PARK_COLD_DEAD_MS, a store thread also drops the cold request unwalked (store.cold_page.dead), and a late worker re-pushes for
+ * any remaining waiter.  A pending cold request (full ring) passes to another waiter with cold_pass() too (writing that waiter's own name into its slot). */
+void park_cold_counts(uint64_t *asked, uint64_t *stale, uint64_t *shed_admit);   /* the names handed off, the requests dropped as torn/overwritten, the cold queries not admitted (park_cold_admit()) */
+uint64_t park_cold_dead_count(void);     /* 0.7 (flake 137): cold requests cancelled unwalked when their query left (park_release()) or dropped by a store thread past PARK_COLD_DEAD_MS */
+uint64_t park_cold_rejoin_count(void);   /* 0.7 (flake 137): cold requests handed over to a remaining waiter when their maker left (park_release()) */
+/* 0.7 admission: may the worker of table t hand off another cold name?  Only while the store threads keep the promise of an answer within a second: neither the predicted queue wait of queued
+ * foreground work (2-class Little's Law from the store threads' measured per-job service time and thread count) nor the age of the ring's oldest live request exceeds PARK_ATT_BEHIND_MS (300 ms).
+ * Above that the store threads are behind (steady flood or a burst arriving in < 300 ms behind a starved router), and a new cold query is dropped at once (store.cold_page.shed_admit).  A query
+ * that joins a walk of its name already on the way is not asked about. */
 bool park_cold_admit(const park_table_t *t);
+/* 0.7 (flake 137): store-thread pool size and foreground service-time feedback for depth-bounded admission (att_depth_behind()).  n == 0 resets the estimator (store stop / tests). */
+void park_attach_set_threads(uint32_t n);
+void park_attach_note_work(bool cold, uint32_t jobs, int64_t dt_ns);
+void park_attach_note_work_at(bool cold, uint32_t jobs, int64_t dt_ns, int64_t now_ms);
 /* 0.7 (plan A): the attach side of the foreground pressure of the fill (dns_db_ingest.c): the attach requests that a query waits for, queued and not taken yet (C8: a counter; the engine's background
- * attaches of priority 2 are not counted; a request whose query left, at park-timeout or when its worker gave up, is counted until a store thread takes it, which is within PARK_ATT_BEHIND_MS while the
- * store threads are not behind: no record says when the last waiter of a request left) and whether the store threads are behind on some ring (the test of park_cold_admit(), PARK_ATT_BEHIND_MS) */
+ * attaches of priority 2 are not counted; cold requests are decremented immediately on cancel in cold_leave(), while other requests whose query left stay counted until a store thread takes them)
+ * and whether the store threads are behind on some ring (the test of park_cold_admit(), PARK_ATT_BEHIND_MS) */
 void park_fg_attach(uint32_t *att, bool *behind);
 bool park_fg_waiting(void);                     /* (an attach that a query waits for is queued: the bulk checkpoint's slowdown, store_set_ck_slow_fn()) */
 bool park_fg_drift_check(int64_t now_ms);       /* (a store thread about to sleep with nothing pending: true when the counter stayed above 0 for 10 s, the first time) */
