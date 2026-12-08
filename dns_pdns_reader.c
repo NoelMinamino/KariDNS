@@ -1729,6 +1729,7 @@ int pdns_zone_finish(pdns_zone_t *z) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.default_origin = ".";
     ctx.err_out = &err;
+    ctx.no_check_svcb = true;   /* (PowerDNS serves an SVCB that BIND's check-svcb refuses) */
     int rc = parse_zone_fast(z->text, z->text_len, &z->arena, &ctx);
     if (rc < 0) {
         size_t r = (size_t)-1;

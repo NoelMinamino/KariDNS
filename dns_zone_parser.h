@@ -82,6 +82,9 @@ typedef struct parse_context_s {
      * ($INCLUDE files too), at most ZONE_GENERATE_TOTAL_MAX. */
     size_t max_records;
     size_t generated_count;
+    /* PowerDNS data (dns_pdns_reader.c): BIND's check-svcb rules (dns_svcb_bind_check(): an SVCB in AliasMode with SvcParams, a _dns SVCB without
+     * alpn or dohpath) are not applied, as PowerDNS loads and serves those records; a zone file is held to them as named-checkzone holds it */
+    bool no_check_svcb;
 } parse_context_t;
 
 typedef struct {

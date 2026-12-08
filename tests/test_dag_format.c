@@ -146,6 +146,10 @@ static const char *ROUNDTRIP_LINES[] = {
     "IN HTTPS 1 . alpn=h2",
     "IN HTTPS 0 svc.example.",
     "IN SVCB 1 svc.example. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1",
+    "IN SVCB 1 . alpn=h2 dohpath=/dns-query{?dns}",
+    "IN SVCB 1 . key8",
+    "IN CSYNC 1 0",
+    "IN CERT PGP 0 4 AQAB",
     "IN IPSECKEY 10 1 2 192.0.2.38 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
     "IN IPSECKEY 10 2 2 2001:db8::38 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
     "IN IPSECKEY 10 3 2 gw.example. AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
@@ -409,6 +413,33 @@ static void test_round_trip_all_types(void) {
 }
 
 /* ---------------------------------------------------------------- 3. truncation robustness */
+/* dig 9.20 writes the CERT algorithm by name (RFC 4398 2.2), dohpath as key7 and a key without a value as the key alone */
+static void test_dig_names(void) {
+    printf("[TEST] dag: CERT algorithm names, key7, a SvcParam without a value...\n");
+    static const struct { const char *line, *want; } cases[] = {
+        { "IN CERT 1 0 8 AQAB", "PKIX 0 RSASHA256 AQAB" },
+        { "IN CERT 254 0 4 AQAB", "OID 0 4 AQAB" },
+        { "IN CERT 9 0 253 AQAB", "9 0 PRIVATEDNS AQAB" },
+        { "IN SVCB 1 . dohpath=/q{?dns} key8", "1 . key7=\"/q{?dns}\" key8" },
+        { "IN SVCB 1 . mandatory=dohpath dohpath=/q{?dns}", "1 . mandatory=key7 key7=\"/q{?dns}\"" },
+        { "IN CSYNC 1 0", "1 0" },
+    };
+    for (size_t i = 0; i < N(cases); i++) {
+        zone_arena_t a;
+        uint8_t rd[512]; size_t rdlen; uint16_t type;
+        bool ok = parse_line(&a, cases[i].line) && wire_rdata(&a, rd, sizeof(rd), &rdlen, &type);
+        if (!ok) { fprintf(stderr, "the form of the test cannot be encoded: %s\n", cases[i].line); assert(0); }
+        zone_arena_destroy(&a);
+        char text[1024];
+        show(type, rd, rdlen, text, sizeof(text), false);
+        if (strcmp(text, cases[i].want) != 0) {
+            fprintf(stderr, "%s: dag shows \"%s\", dig \"%s\"\n", cases[i].line, text, cases[i].want);
+            assert(0);
+        }
+    }
+    printf("  -> %zu forms as dig writes them.\n", N(cases));
+}
+
 static void test_truncation_robustness(void) {
     printf("[TEST] dag: RDATA truncated at every length is displayed without out-of-bounds reads...\n");
     size_t runs = 0;
@@ -1168,6 +1199,7 @@ int main(void) {
     test_dig_compat_formatting();
     test_rrsig_cache_signature();
     test_round_trip_all_types();
+    test_dig_names();
     test_truncation_robustness();
     test_dag_cli_parsing_helpers_and_error_paths();
         test_dag_format_case_1();

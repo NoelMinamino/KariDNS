@@ -62,7 +62,10 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
      an escape in `mandatory` / `port` / `ipv4hint` / `ipv6hint` / `ech`, an empty alpn-id (`alpn=h2,`), `keyNNNNN`
      of a named key whose value is not that key's wire form (`key1=h2`); `key="value"` outside SVCB / HTTPS
      (`x TXT a="b"`); a DOA without its data field (write `-` for empty data); a 32-bit number that is no
-     decimal number in DOA, CSYNC, ZONEMD or the RRSIG Original TTL (`1h`).
+     decimal number in DOA, CSYNC, ZONEMD or the RRSIG Original TTL (`1h`);
+   - an SVCB in AliasMode with SvcParams, a `_dns` SVCB without `alpn` or without `dohpath` when its alpn names
+     HTTP (BIND's check-svcb), a `dohpath` / `key7` that is not a relative URI template with the variable `dns`
+     (RFC 9461 5), and a KEY / DNSKEY number of more than 12 characters.
 
    `karicheck zone` also stops reporting `zone.tinydns.skipped` (the cases are errors now): update any script that
    matches on that code.

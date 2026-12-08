@@ -412,6 +412,19 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
             }
             break;
         }
+        if (r->type_code == 37 && (j == 0 || j == 2)) {
+            /* CERT: the type and the algorithm by the name BIND writes when there is one (RFC 4398 2.2: a number or a mnemonic; named-compilezone
+             * 9.20 writes "PKIX 0 RSASHA256"); the parser keeps numbers (the PowerDNS content takes only numbers) */
+            uint16_t t16 = 0;
+            uint8_t t8 = 0;
+            const char *m = NULL;
+            if (j == 0 && dns_cert_type_from_text(r->rdata[j], &t16)) m = dns_cert_type_mnemonic(t16);
+            if (j == 2 && dns_secalg_from_text(r->rdata[j], &t8)) m = dns_secalg_mnemonic(t8);
+            if (m) {
+                out_adds(o, m);
+                continue;
+            }
+        }
         unsigned ff = zrows_field_flags(r, j);
         if ((r->type_code == 64 || r->type_code == 65) && j >= 2) {
             /* a SvcParam: the parser keeps it in the canonical text form of dns_svcparam_canon(), key or key=value or key="value" with

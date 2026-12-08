@@ -1525,7 +1525,12 @@ static void test_svcb_params(void) {
         { "key65000=", "key65000" },
         { "key65000==", "key65000==" },
         { "port=\"53\"", "port=53" },
-        { "ech=\"AA AA\"", "ech=\"AA AA\"" },
+        { "ech=\"AA AA\"", "ech=AAAA" },                                    /* the blanks BIND skips inside ech are left out */
+        { "ech=\"AA\tAA\"", "ech=AAAA" },                                   /* (a tab: svc_canon() refused it, the encoder's skip was dead) */
+        { "ech=\"AA\r AA \"", "ech=AAAA" },
+        { "ech=\"\t \"", "ech" },
+        { "dohpath=/q{?dns}", "dohpath=\"/q{?dns}\"" },                       /* RFC 9461 5: the name as written (BIND writes key7) */
+        { "dohpath=\"/q{?dns} \\001\"", "dohpath=\"/q{?dns} \\001\"" },
     };
     for (size_t i = 0; i < sizeof(cv) / sizeof(cv[0]); i++) {
         char out[256];
@@ -1542,7 +1547,7 @@ static void test_svcb_params(void) {
     }
     static const char *const bad[] = { "ALPN=h2", "KEY65000=x", "=x", "key65000=a=\"b\"", "key65000=a\"b", "key65000=\\1a", "key65000=\\256",
                                        "key65000=a\\", "key65000=\"a", "ipv4hint=192.0.2.1\\,192.0.2.2", "mandatory=alpn\\,port", "port=\\053",
-                                       "ech=\"AA\\065A\"", "ech=\"AA\tAA\"" };
+                                       "ech=\"AA\\065A\"", "ech=\"AA\vAA\"", "ech=\"AA\fAA\"", "ech=\"AA\\009AA\"" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         char out[256];
         CHECK_MSG(dns_svcparam_canon(bad[i], out, sizeof(out), NULL) == (size_t)-1, "%s was taken", bad[i]);
@@ -1642,6 +1647,196 @@ static void test_svcb_params(void) {
         size_t lua = 0;
         for (size_t r = 0; r < b.count; r++) lua += b.records[r].type_code == 65402;
         CHECK_MSG(lua == 1, "%s: %zu LUA records", pdns_kept[i], lua);
+        zone_arena_destroy(&b);
+    }
+}
+
+/* the record of owner x (the last one of the zone) */
+static const dns_record_t *rec_x(const zone_arena_t *a) {
+    for (size_t i = a->count; i-- > 0;)
+        if (a->records[i].name && strncmp(a->records[i].name, "x.", 2) == 0) return &a->records[i];
+    return NULL;
+}
+
+/* BIND parity 2 (named-checkzone 9.20.31 is the reference; tests/run_zone_bind_parity_test.sh section 8 compares with it) */
+static void test_bind_parity_2(void) {
+    printf("BIND parity 2: dohpath, DNSSEC / CERT mnemonics, CSYNC without types, check-svcb, ech blanks\n");
+    zone_arena_t b;
+    char err[512], text[2048];
+    static const char head[] = "$ORIGIN example.test.\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
+    static const char h64[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /* the mnemonics and numbers as BIND reads them (dns_wire.c) */
+    uint16_t v16 = 0;
+    uint8_t v8 = 0;
+    static const struct { const char *s; long v; } kf[] = {
+        { "256", 256 }, { "0101", 101 }, { "0xC000", 0xC000 }, { "0XC000", 0xC000 }, { "0x0", 0 }, { "1f", 31 }, { "0b1", 0xB1 },
+        { "000000000256", 256 }, { "NOKEY", 0xC000 }, { "nokey", 0xC000 }, { "NOAUTH|NOCONF|EXTEND", 0xD000 }, { "ZONE|SIG0", 256 },
+        { "zone|host", 0x300 }, { "Z", 256 }, { "N", 0x4000 }, { "FLAG1", 0x20 }, { "S", 0 }, { "K", 1 }, { "KSK|ZONE", 257 },
+        { "ZONE|", 256 }, { "SIG15", 15 }, { "USER", 0 }, { "NTYP3", 0x300 },
+        { "0x", -1 }, { "0x10000", -1 }, { "65536", -1 }, { "0000000000256", -1 }, { "ab", -1 }, { "FF", -1 }, { "A", -1 }, { "-1", -1 },
+        { "+256", -1 }, { "256|ZONE", -1 }, { "ZONE|1", -1 }, { "ZONEX", -1 }, { "SIG16", -1 }, { "SEP", -1 }, { "REVOKE", -1 },
+        { "|ZONE", -1 }, { "ZONE||HOST", -1 }, { "", -1 }, { "0o10", -1 }, { "4294967296", -1 }, { "0x100000000", -1 },
+    };
+    for (size_t i = 0; i < sizeof(kf) / sizeof(kf[0]); i++) {
+        bool ok = dns_keyflags_from_text(kf[i].s, &v16);
+        CHECK_MSG(ok == (kf[i].v >= 0) && (!ok || v16 == kf[i].v), "flags %s: %d %u", kf[i].s, ok, v16);
+    }
+    CHECK(dns_secproto_from_text("dnssec", &v8) && v8 == 3 && dns_secproto_from_text("ALL", &v8) && v8 == 255);
+    CHECK(dns_secproto_from_text("003", &v8) && v8 == 3 && !dns_secproto_from_text("0x03", &v8) && !dns_secproto_from_text("256", &v8));
+    CHECK(!dns_secproto_from_text("DNS", &v8));
+    CHECK(dns_secalg_from_text("ECDSA256", &v8) && v8 == 13 && dns_secalg_from_text("rsasha256", &v8) && v8 == 8);
+    CHECK(dns_secalg_from_text("NSEC3RSASHA1", &v8) && v8 == 7 && dns_secalg_from_text("00008", &v8) && v8 == 8);
+    CHECK(!dns_secalg_from_text("ECC", &v8) && !dns_secalg_from_text("RSASHA1-NSEC3-SHA1", &v8) && !dns_secalg_from_text("0x08", &v8));
+    CHECK(!dns_secalg_from_text("RSA", &v8) && !dns_secalg_from_text("DELETE", &v8) && !dns_secalg_from_text(NULL, &v8));
+    CHECK(dns_dsdigest_from_text("SHA-256", &v8) && v8 == 2 && dns_dsdigest_from_text("sha1", &v8) && v8 == 1);
+    CHECK(dns_dsdigest_from_text("SHA384", &v8) && v8 == 4 && dns_dsdigest_from_text("GOST", &v8) && v8 == 3);
+    CHECK(!dns_dsdigest_from_text("SHA", &v8) && !dns_dsdigest_from_text("GOST94", &v8));
+    CHECK(dns_cert_type_from_text("pkix", &v16) && v16 == 1 && dns_cert_type_from_text("0001", &v16) && v16 == 1);
+    CHECK(!dns_cert_type_from_text("0x01", &v16) && !dns_cert_type_from_text("X509", &v16) && !dns_cert_type_from_text("65536", &v16));
+    CHECK(strcmp(dns_secalg_mnemonic(13), "ECDSAP256SHA256") == 0 && dns_secalg_mnemonic(4) == NULL && dns_secalg_mnemonic(255) == NULL);
+    CHECK(strcmp(dns_cert_type_mnemonic(254), "OID") == 0 && dns_cert_type_mnemonic(0) == NULL);
+
+    /* the parser keeps the numbers (every writer writes them; CERT by name, as BIND writes it) */
+    snprintf(text, sizeof(text),
+             "%s"
+             "k1 KEY 0xC000 3 0\n"
+             "k2 KEY NOAUTH|NOCONF|EXTEND DNSSEC 0\n"
+             "k3 DNSKEY ZONE|KSK 3 RSASHA256 AQAB\n"
+             "k4 CDNSKEY 0x101 3 ECDSAP256SHA256 AQAB\n"
+             "d1 DS 1 ECDSA256 SHA-256 %s\n"
+             "d2 CDS 1 008 002 %s\n"
+             "s1 RRSIG A RSASHA256 2 300 20300101000000 20200101000000 1 example.test. AAAA\n"
+             "s2 SIG A dsa 2 300 20300101000000 20200101000000 1 example.test. AAAA\n"
+             "c1 CERT pkix 0 rsasha1 AQAB\n"
+             "c2 CERT 1 0 4 AQAB\n"
+             "c3 CERT 65535 0 PRIVATEOID AQAB\n"
+             "y1 CSYNC 1 0\n"
+             "y2 CSYNC 4294967295 65535\n",
+             head, h64, h64);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    static const struct { const char *owner, *f0, *f1, *f2; } num[] = {
+        { "k1.", "49152", "3", "0" }, { "k2.", "53248", "3", "0" }, { "k3.", "257", "3", "8" }, { "k4.", "257", "3", "13" },
+        { "d1.", "1", "13", "2" }, { "d2.", "1", "8", "2" }, { "s1.", "A", "8", "2" }, { "s2.", "A", "3", "2" },
+        { "c1.", "1", "0", "5" }, { "c2.", "1", "0", "4" }, { "c3.", "65535", "0", "254" }, { "y1.", "1", "0", NULL },
+    };
+    for (size_t i = 0; i < sizeof(num) / sizeof(num[0]); i++) {
+        const dns_record_t *r = NULL;
+        for (size_t k = 0; k < b.count; k++)
+            if (strncmp(b.records[k].name, num[i].owner, strlen(num[i].owner)) == 0) r = &b.records[k];
+        CHECK_MSG(r && r->rdata_count >= (num[i].f2 ? 3 : 2), "%s", num[i].owner);
+        if (!r) continue;
+        CHECK_STR(r->rdata[0], num[i].f0);
+        CHECK_STR(r->rdata[1], num[i].f1);
+        if (num[i].f2) CHECK_STR(r->rdata[2], num[i].f2);
+    }
+    char *w = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+    CHECK_MSG(w, "%s", err);
+    if (w) {
+        CHECK_HAS(w, " KEY 49152 3 0\n");
+        CHECK_HAS(w, " DNSKEY 257 3 8 AQAB\n");
+        CHECK_HAS(w, " DS 1 13 2 ");
+        CHECK_HAS(w, " RRSIG A 8 2 300 ");
+        CHECK_HAS(w, " CERT PKIX 0 RSASHA1 AQAB\n");
+        CHECK_HAS(w, " CERT PKIX 0 4 AQAB\n");
+        CHECK_HAS(w, " CERT 65535 0 PRIVATEOID AQAB\n");
+        CHECK_HAS(w, " CSYNC 1 0\n");
+        free(w);
+    }
+    uint8_t wire[512];
+    long n = -1;
+    for (size_t k = 0; k < b.count; k++)
+        if (strncmp(b.records[k].name, "y1.", 3) == 0) n = rdata_wire(&b, k, wire, sizeof(wire));
+    CHECK_MSG(n == 6 && memcmp(wire, "\0\0\0\1\0\0", 6) == 0, "CSYNC 1 0 is %ld octets", n);   /* RFC 7477 2.1.1: no type, an empty bit map */
+    zrows_t rows;   /* the PowerDNS content: numbers (PowerDNS reads no mnemonic) */
+    CHECK_MSG(zrows_from_arena(&b, "example.test.", &rows, err, sizeof(err)), "%s", err);
+    const db_record_row_t *row = find_row(&rows, "c1.example.test", "CERT", NULL);
+    CHECK_MSG(row && strcmp(row->content, "1 0 5 AQAB") == 0, "%s", row ? row->content : "(none)");
+    row = find_row(&rows, "k1.example.test", "KEY", NULL);
+    CHECK_MSG(row && strcmp(row->content, "49152 3 0") == 0, "%s", row ? row->content : "(none)");
+    row = find_row(&rows, "d1.example.test", "DS", NULL);
+    CHECK_MSG(row && strncmp(row->content, "1 13 2 ", 7) == 0, "%s", row ? row->content : "(none)");
+    row = find_row(&rows, "y1.example.test", "CSYNC", NULL);
+    CHECK_MSG(row && strcmp(row->content, "1 0") == 0, "%s", row ? row->content : "(none)");
+    zrows_free(&rows);
+    zone_arena_destroy(&b);
+    RENDERS("example.test\tDS\t-\t1 ECDSA256 SHA-256 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "1 13 2 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");   /* PowerDNS content: numbers */
+    RENDERS("example.test\tCERT\t-\t1 0 8 AQAB", "PKIX 0 RSASHA256 AQAB");   /* the zone-file text (karidns-zone render): CERT by name */
+
+    /* dohpath (RFC 9461 5) as BIND checks it, and BIND's check-svcb */
+    static const char *const ok[] = {
+        "x SVCB 1 . alpn=h2 dohpath=/dns-query{?dns}\n", "x SVCB 1 . key7=/q{?dns}\n", "x SVCB 1 . mandatory=dohpath dohpath=/{?dns}\n",
+        "x SVCB 1 . dohpath=/q{+dns}{#x}{.y}{/z}{&w}?a={dns}\n", "x SVCB 1 . dohpath=/q{?x_y*,dns:9999,%41}\n",
+        "x SVCB 1 . dohpath=/q{?dns}}#f%aF\n", "x SVCB 1 . dohpath=\"/q \\001\\\"\\\\<>|\\195\\169\\240\\159\\152\\128\\237\\160\\128{?dns}\"\n",
+        "x SVCB 1 . dohpath=/q{?x:3,dns}\n",                                         /* (BIND refuses it: RFC 6570 2.4 takes it) */
+        "x HTTPS 0 h.example. alpn=h2\n", "x SVCB 0 h.example.\n", "x SVCB 1 . ech=\"AE\tAB\"\n", "x SVCB 1 . ech=\"AE \t AB\"\n",
+        "_dns.x SVCB 1 h.example. alpn=dot\n", "_dns.x SVCB 1 h.example. alpn=h2 dohpath=/q{?dns}\n", "x._dns.x SVCB 1 . alpn=h2\n",
+        "_08._dns.x SVCB 1 . alpn=h2\n", "_65536._dns.x SVCB 1 . alpn=h2\n", "_dns.x HTTPS 1 . alpn=h2\n", "_dns.x SVCB 1 . alpn=h3c,H2\n",
+        "x CSYNC \\# 6 00000001 0003\n",
+    };
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, ok[i]);
+        CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s: %s", ok[i], err);
+        zone_arena_destroy(&b);
+    }
+    snprintf(text, sizeof(text), "%sx SVCB 1 . ech=\"AE\tAB\"\n", head);
+    if (parse_bind(text, &b, err, sizeof(err))) {
+        const dns_record_t *r = rec_x(&b);
+        CHECK(r && r->rdata_count == 3 && strcmp(r->rdata[2], "ech=AEAB") == 0);
+        n = r ? dns_record_canonical_rdata(r, wire, sizeof(wire)) : -1;
+        CHECK_MSG(n == 10 && memcmp(wire + 3, "\0\5\0\3\0\x40\1", 7) == 0, "ech wire %ld", n);   /* base64 AEAB: 00 40 01 */
+    }
+    zone_arena_destroy(&b);
+    static const struct { const char *line, *needle; } bad[] = {
+        { "x SVCB 1 . dohpath=/dns-query\n", "no variable" }, { "x SVCB 1 . dohpath=https://h.example/q{?dns}\n", "begins with" },
+        { "x SVCB 1 . dohpath=q{?dns}\n", "begins with" }, { "x SVCB 1 . dohpath=\n", "" }, { "x SVCB 1 . dohpath\n", "" },
+        { "x SVCB 1 . dohpath=/q{;dns}\n", "expression" }, { "x SVCB 1 . dohpath=/q{=dns}\n", "" }, { "x SVCB 1 . dohpath=/q{?DNS}\n", "no variable" },
+        { "x SVCB 1 . dohpath=/q{?x.y,dns}\n", "" }, { "x SVCB 1 . dohpath=/q{?a-b,dns}\n", "" }, { "x SVCB 1 . dohpath=/q{?dns:0}\n", "prefix" },
+        { "x SVCB 1 . dohpath=/q{?dns:10000}\n", "" }, { "x SVCB 1 . dohpath=/q{?dns:01}\n", "prefix" }, { "x SVCB 1 . dohpath=/q{?dns:}\n", "prefix" },
+        { "x SVCB 1 . dohpath=/q{?dns*:3}\n", "" }, { "x SVCB 1 . dohpath=/q{?dns**}\n", "" }, { "x SVCB 1 . dohpath=/q{?dns\n", "" },
+        { "x SVCB 1 . dohpath=/q{}{?dns}\n", "variable name" }, { "x SVCB 1 . dohpath=/q{?}{?dns}\n", "variable name" },
+        { "x SVCB 1 . dohpath=/q{?,dns}\n", "" }, { "x SVCB 1 . dohpath=/q{?dns,}\n", "" }, { "x SVCB 1 . dohpath=/q{{?dns}}\n", "" },
+        { "x SVCB 1 . dohpath=/q%2{?dns}\n", "hex" }, { "x SVCB 1 . dohpath=/q{?dns}%4\n", "hex" }, { "x SVCB 1 . dohpath=/q{?%64ns}\n", "no variable" },
+        { "x SVCB 1 . dohpath=\"/q\\195{?dns}\"\n", "UTF-8" }, { "x SVCB 1 . dohpath=\"/q\\192\\128{?dns}\"\n", "UTF-8" },
+        { "x SVCB 1 . dohpath=\"/q\\224\\128\\128{?dns}\"\n", "UTF-8" }, { "x SVCB 1 . dohpath=\"/q\\244\\144\\128\\128{?dns}\"\n", "UTF-8" },
+        { "x SVCB 1 . dohpath=\"/q\\248\\136\\128\\128\\128{?dns}\"\n", "UTF-8" }, { "x SVCB 1 . dohpath=\"/q\\255{?dns}\"\n", "UTF-8" },
+        { "x SVCB 1 . key7=/q\n", "no variable" }, { "x SVCB \\# 9 0001 00 0007 0002 2f71\n", "" },
+        { "x SVCB 1 . dohpath=/q{?dns} key7=/x{?dns}\n", "" }, { "x SVCB 1 . DOHPATH=/q{?dns}\n", "lower case" },
+        { "x SVCB 0 h.example. alpn=h2\n", "AliasMode" }, { "x SVCB 0 . key65000\n", "AliasMode" }, { "x SVCB 0 . mandatory=alpn alpn=h2\n", "AliasMode" },
+        { "x SVCB \\# 9 0000 00 0003 0002 0035\n", "AliasMode" }, { "_dns.x SVCB 0 h.example. alpn=h2\n", "AliasMode" },
+        { "_dns.x SVCB 0 h.example.\n", "without alpn" }, { "_dns.x SVCB 1 h.example. port=53\n", "without alpn" },
+        { "_dns.x SVCB \\# 3 0001 00\n", "without alpn" }, { "_dns.x SVCB 1 h.example. alpn=h2\n", "dohpath" },
+        { "_853._dns.x SVCB 1 . alpn=dot,h3\n", "dohpath" }, { "_0._dns.x SVCB 1 . alpn=h2c\n", "dohpath" }, { "_DNS.x SVCB 1 . alpn=http/1.1\n", "dohpath" },
+        { "_dns.x._dns.x SVCB 1 . alpn=http/1.0\n", "dohpath" }, { "_dns SVCB 1 . key1=\\002h2\n", "dohpath" },
+        { "x SVCB 1 . ech=\"AE\\009AB\"\n", "an escape" }, { "x SVCB 1 . ech=\"AE\vAB\"\n", "an escape" },
+        { "x KEY |ZONE 3 5 AQAB\n", "" }, { "x KEY 256 0x03 5 AQAB\n", "" }, { "x DS 1 ECC 2 bb\n", "" }, { "x DS 1 8 GOST94 bb\n", "" },
+        { "x CERT 0x01 0 0 AQAB\n", "" }, { "x CERT PKIX 0 ECC AQAB\n", "" }, { "x RRSIG A 0x08 2 300 20300101000000 20200101000000 1 example.test. AAAA\n", "" },
+        { "x CSYNC 1\n", "" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, bad[i].line);
+        bool ok2 = parse_bind(text, &b, err, sizeof(err));
+        CHECK_MSG(!ok2, "%s was taken", bad[i].line);
+        if (!ok2 && bad[i].needle[0]) CHECK_MSG(strstr(err, bad[i].needle) != NULL, "%s: %s", bad[i].line, err);
+        zone_arena_destroy(&b);
+    }
+    /* PowerDNS data (no_check_svcb): the check-svcb rules are not applied; the RFC rules of dohpath are */
+    static const char *const pdns[] = { "x SVCB 0 h.example. alpn=h2\n", "_dns.x SVCB 1 h.example. alpn=h2\n", "x SVCB \\# 9 0000 00 0003 0002 0035\n" };
+    for (size_t i = 0; i < 4; i++) {
+        snprintf(text, sizeof(text), "%s%s", head, i < 3 ? pdns[i] : "x SVCB 1 . dohpath=/q\n");
+        zone_arena_init(&b);
+        char *buf = strdup(text);
+        CHECK(buf && zone_arena_add_file(&b, buf, strdup(text), strdup("test")) == 0);
+        parse_error_t perr;
+        memset(&perr, 0, sizeof(perr));
+        parse_context_t ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.default_origin = ".";
+        ctx.err_out = &perr;
+        ctx.no_check_svcb = true;
+        int rc = buf ? parse_zone_fast(buf, strlen(buf), &b, &ctx) : -1;
+        CHECK_MSG((rc >= 0) == (i < 3), "PowerDNS case %zu: %d %s", i, rc, perr.error_message ? perr.error_message : "");
         zone_arena_destroy(&b);
     }
 }
@@ -1775,6 +1970,7 @@ int main(int argc, char **argv) {
     test_field_table();
     test_bind_parity();
     test_svcb_params();
+    test_bind_parity_2();
     const char *tmp = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/test_zone_text.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(g_dir)) {

@@ -1,0 +1,14 @@
+$ORIGIN fuzz.test.
+@ SOA ns h 1 2 3 4 5
+s1 SVCB 1 . alpn=h2 dohpath=/dns-query{?dns} mandatory=dohpath
+s2 SVCB 1 . key7="/q{+dns}{#x}{.y}{/z}{&w}?a={dns}%aF\195\169" ech="AE	AB "
+_dns.s3 SVCB 1 h.example. alpn=h2,dot dohpath=/{?x_y*,dns:9999,%41}
+s4 HTTPS 0 h.example. alpn=h2
+k1 KEY 0xC000 DNSSEC 0
+k2 DNSKEY ZONE|KSK 3 RSASHA256 AQAB
+k3 KEY Z|FLAG1|SIG15 ALL 1f AQAB
+d1 DS 1 ECDSA256 SHA-256 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+r1 RRSIG A RSASHA256 2 300 20300101000000 20200101000000 1 fuzz.test. AAAA
+c1 CERT pkix 0 rsasha1 AQAB
+c2 CERT 1 0 4 AQAB
+y1 CSYNC 1 0

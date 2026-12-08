@@ -163,6 +163,13 @@ zone_case lp_other    0 "0 error(s), 0 warning(s)" 'l LP 10 l64.z.example.'
 zone_case tlsa_len    1 "TLSA data does not have the size of its matching type" 't TLSA 3 1 1 AABB'
 zone_case hinfo_three 1 "HINFO requires exactly 2 parameters" 'h HINFO "a" "b" "c"'
 zone_case svcb_nda    1 "no-default-alpn without alpn (RFC 9460 7.1.1)" 's SVCB 1 . no-default-alpn'
+# BIND's check-svcb (RFC 9460 2.4.2, RFC 9461 4.1 / 5) and dohpath (RFC 9461 5): errors of the line, with a message that says the rule
+zone_case svcb_alias  1 "SVCB in AliasMode (SvcPriority 0) with SvcParams" 's SVCB 0 t.example. alpn=h2'
+zone_case svcb_dns    1 "SVCB of a DNS server (_dns) whose alpn names HTTP (h2, h3, ...) without dohpath" '_dns SVCB 1 t.example. alpn=h2'
+zone_case svcb_dnsalpn 1 "SVCB of a DNS server (_dns) without alpn" '_dns SVCB 1 t.example. port=53'
+zone_case svcb_dohpath 1 "dohpath has no variable \"dns\" (RFC 9461 5)" 's SVCB 1 . dohpath=/dns-query'
+zone_case https_alias 0 "0 error(s)" 's HTTPS 0 t.example. alpn=h2'
+zone_case csync_empty 0 "0 error(s)" '@ CSYNC 66 3'
 # RFC 3123 5: a malformed text APL is an error of its line (it was dropped at publish); no items is valid
 zone_case apl_prefix  1 "APL item is not [!]family:address/prefix" 'a APL 1:192.0.2.0/33'
 zone_case apl_family  1 "(RFC 3123 section 5)" 'a APL 3:192.0.2.0/8'

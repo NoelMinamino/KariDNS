@@ -592,6 +592,22 @@ size_t dns_name_zone_token(const char *name, char *out, size_t cap);
 size_t dns_svcparam_canon(const char *tok, char *out, size_t cap, const char **why);
 /* is s a SvcParam in exactly that canonical form? */
 bool dns_svcparam_is_canon(const char *s);
+/* The SVCB checks of BIND's check-svcb (on by default in named-checkzone 9.20; KariDNS applies them to a zone
+ * file, "\#" included, not to the wire): an SVCB (not HTTPS) in AliasMode has no SvcParams (RFC 9460 2.4.2), and an SVCB of a DNS server (owner _dns.<name> or _<port>._dns.<name>,
+ * RFC 9461 3) has alpn (RFC 9461 4.1), and dohpath when alpn names HTTP (RFC 9461 4.1, 5; h2, h3, h2c, http/1.x as BIND).  Not applied to
+ * PowerDNS data (parse_context_t.no_check_svcb).  rd: the RDATA in wire form, owner: the owner in text.  NULL, or why it is refused (*alias: the AliasMode rule) */
+const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len, bool *alias);
+
+/* The DNSSEC and CERT fields as BIND 9.20 reads them (dns_wire.c): a decimal number or the mnemonic of RFC 2535 7.1 / RFC 4034 A.1 /
+ * A.2 / RFC 4398 2.1; the KEY flags also hexadecimal and mnemonics joined by '|' */
+bool dns_keyflags_from_text(const char *s, uint16_t *out);
+bool dns_secproto_from_text(const char *s, uint8_t *out);
+bool dns_secalg_from_text(const char *s, uint8_t *out);
+bool dns_dsdigest_from_text(const char *s, uint8_t *out);
+bool dns_cert_type_from_text(const char *s, uint16_t *out);
+/* the name BIND writes, NULL for a value without one */
+const char *dns_secalg_mnemonic(uint8_t alg);
+const char *dns_cert_type_mnemonic(uint16_t type);
 
 /* メッセージ中の TSIG RR (RFC 8945 §4.2) */
 typedef struct {

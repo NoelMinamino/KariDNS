@@ -345,7 +345,7 @@ A configuration that has a number in milliseconds between 1 and 1200 (for exampl
 | `check-dup-records` | the same RR twice in an RRset | no finding |
 | `check-mx` | an MX whose target is an IP address | no finding |
 | `check-names` | host names: owners of A, AAAA and MX, targets of NS, MX, SRV and the SOA MNAME made of letters, digits and hyphens (a leading `*` label in an owner) | no finding. In `options` / `view`: `check-names primary\|secondary\|response <mode>;`; in `zone`: `check-names <mode>;` |
-| `check-sibling`, `check-spf`, `check-svcb` | not implemented | read, with a note that they have no effect |
+| `check-sibling`, `check-spf`, `check-svcb` | not implemented | read, with a note that they have no effect (the SVCB rules of `check-svcb` are always zone file errors: ZONE FILE FORMAT below) |
 
 **`update-policy`** (primary zones; `grant` / `deny` `<key>` `<match type>` `[<name>]` `<types>;`). The identity is the TSIG key that signed the UPDATE (`*.suffix` matches any key below the suffix). Match types: `name`, `subdomain`, `zonesub`, `wildcard`, `self`, `selfsub`, `selfwild`; the first rule that matches decides; with no type list a rule covers every type except NS, SOA and RRSIG; `ANY` covers all. The UPDATE must be signed; one change that no rule grants makes the whole UPDATE REFUSED before anything is applied; a delete of every RRset of a name checks each type found there. `krb5-*`, `ms-*`, `tcp-self`, `6to4-self` and `external` need Kerberos, the transport address or a helper: such a `grant` is dropped with a warning (it can only refuse more than BIND), such a `deny` is an error. `update-policy local;` and type counts such as `A(3)` are errors. `allow-update` in the same zone is an error (BIND `check.c`).
 
@@ -1970,7 +1970,26 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   with a name (`key3=ab` is port 24930). The values of `mandatory`, `port`, `ipv4hint`, `ipv6hint` and `ech` take no
   escape. The zone-file writer (and `karidns-zone export`) writes `key`, `key=value`, or `key="value"` with `\"`,
   `\\` and `\DDD` inside. A `key="value"` pair is an error outside SVCB / HTTPS (`x TXT a="b"`, which BIND reads as the
-  two strings `a=` and `b`). `dohpath` is not known by name: write `key7=...` (RFC 9461).
+  two strings `a=` and `b`). `dohpath` (RFC 9461 §5) is read by name and as `key7`, and
+  checked as BIND checks it: a URI template (RFC 6570) that begins with `/`, in UTF-8, with the variable `dns`
+  (`dohpath=/dns-query{?dns}`); the expressions take the operators `+ # . / ? &` (not `;`), variable names of letters,
+  digits, `_` and `%XX`, and `*` or a prefix `:1`-`:9999`. The writer writes the name as it was read (BIND writes
+  `key7`). Inside `ech` blanks (space, tab, CR) are skipped, as in BIND, and left out when written. `ohttp` (RFC 9540)
+  is not known by name, as in BIND 9.20: write `key8`.
+- **SVCB checks of BIND's `check-svcb`** (on in named-checkzone by default) are zone file errors: an SVCB (not
+  HTTPS) in AliasMode (SvcPriority 0) with SvcParams (RFC 9460 §2.4.2, `zone.svcb.alias-params`), and an SVCB of a DNS
+  server (`_dns.<name>` or `_<port>._dns.<name>`, RFC 9461 §3) without `alpn`, or without `dohpath` when its alpn names
+  HTTP (`h2`, `h3`, `h2c`, `http/1.1`, ...; RFC 9461 §4.1, §5; `zone.svcb.dns-params`). The `check-svcb` option does not turn
+  them off. Rows of a PowerDNS database are not held to them (PowerDNS serves such records).
+- **DNSSEC and CERT fields** take numbers and the mnemonics BIND 9.20 takes, in any case: the KEY / DNSKEY / CDNSKEY flags
+  as a decimal or hexadecimal number (`0xC000`, `1f`) or mnemonics joined by `|` (`NOAUTH|NOCONF`, `ZONE|KSK`; RFC 2535
+  §7.1; a mnemonic may be cut short as in BIND: `Z` is `ZONE`, an empty one is an error), the protocol (`DNSSEC`, `ALL`,
+  ...), the algorithm of these and of DS / CDS / TA / DLV, RRSIG / SIG and CERT (`RSASHA256`, `ECDSAP256SHA256`,
+  `ECDSA256`, `NSEC3RSASHA1`, `PRIVATEOID`, ...; RFC 4034 Appendix A.1; not `ECC`, nor the IANA names
+  `RSASHA1-NSEC3-SHA1` and `DSA-NSEC3-SHA1`), the DS digest type (`SHA-1`, `SHA-256`, `SHA384`, `GOST`, ...) and the CERT
+  type (`PKIX`, `PGP`, `URI`, `OID`, ...; RFC 4398 §2.1). A number has at most 12 characters. They are kept as numbers:
+  the zone-file writer writes numbers, CERT type and algorithm by name as BIND does (`CERT PKIX 0 RSASHA256 ...`), and the
+  PowerDNS content gets numbers. **CSYNC** may have no type after its flags (`CSYNC 1 0`, RFC 7477 §2.1.1).
 - **KEY** with both "no key" bits of the flags set (`KEY 49152 3 0`) has no key field (RFC 2535 §3.1.2, §7.1).
   **DOA** data is base64 or `-` when it is empty (draft-durand-doa-over-dns-03 §3.3); the field is required.
 - **AMTRELAY** of relay type 0 has the relay field `.` (RFC 8777 §4.3.1); **RRSIG** has a Signer's Name with at most as
