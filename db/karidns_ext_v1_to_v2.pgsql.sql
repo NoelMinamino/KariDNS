@@ -44,14 +44,18 @@ CREATE TABLE IF NOT EXISTS karidns_schema_version (version INTEGER NOT NULL);
 INSERT INTO karidns_schema_version (version) SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM karidns_schema_version);
 UPDATE karidns_schema_version SET version = 2 WHERE version < 2;
 
--- The functions of version 1 resolved karidns_log_domains / karidns_changes / records through the writer's search_path.  Pin the
--- search_path of this session (the schema that holds the tables) into every karidns_* function of that schema.
+-- The functions of version 1 resolved karidns_log_domains / karidns_changes / records through the writer's search_path.  Pin
+-- search_path only on non-SECURITY DEFINER functions that do not already have one, so re-applying this script on a version 2/3
+-- database never weakens the hardened search_path of SECURITY DEFINER triggers.
 DO $$
 DECLARE f regprocedure;
 BEGIN
-  FOR f IN SELECT p.oid::regprocedure FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.proname LIKE 'karidns_%'
+  FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+            WHERE p.pronamespace = current_schema()::regnamespace AND p.proname LIKE 'karidns\_%'
+              AND NOT p.prosecdef
+              AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(p.proconfig, ARRAY[]::text[])) cfg WHERE cfg LIKE 'search_path=%')
   LOOP
-    EXECUTE format('ALTER FUNCTION %s SET search_path FROM CURRENT', f);
+    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
   END LOOP;
 END $$;
 
