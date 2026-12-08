@@ -133,6 +133,10 @@ test('a zone: the reload requests are read, the zone state may be missing', asyn
   const none = fakeTx([[/FROM "s".domains d WHERE d.name IN/, [{ id: 8, name: 'example.test.', type: 'MASTER', soa: null }]], [/max\(generation\)/, [{ g: null, at: null }]]]);
   assert.equal((await S.getZone(none, 's', 'example.test')).last_reload_request, null);
   assert.equal(await S.getZone(fakeTx(), 's', 'nothing.test'), undefined);
+  const zSec = await S.getZone(fakeTx([[/FROM "s".domains d WHERE d.name IN/, [{ id: 8, name: 'example.test', type: 'MASTER', soa: null }]], [/karidns_zone_state/, [{ generation: 2, changed_at: 1700000000 }]]]), 's', 'example.test');
+  assert.equal(zSec.changed_at, '2023-11-14T22:13:20Z');
+  const zUs = await S.getZone(fakeTx([[/FROM "s".domains d WHERE d.name IN/, [{ id: 8, name: 'example.test', type: 'MASTER', soa: null }]], [/karidns_zone_state/, [{ generation: 3, changed_at: 1700000000123456 }]]]), 's', 'example.test');
+  assert.equal(zUs.changed_at, '2023-11-14T22:13:20Z');
   assert.equal((await S.zoneId(fakeTx([[/SELECT d.id/, [{ id: 3 }]]]), 's', 'x.test')), 3);
 });
 
