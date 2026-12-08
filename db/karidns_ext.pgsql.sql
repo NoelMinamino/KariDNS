@@ -2212,18 +2212,121 @@ DO $$ BEGIN PERFORM karidns_auth.create_policies('karidns_auth'); PERFORM karidn
 
 -- The maintenance triggers of the data tables (the change log, its prune, the reload requests: all of the version 2 part of this file) run as the owner,
 -- not as the role that writes: the roles of the API and the signer need no right to write karidns_changes (the signer may read it, to see which zones
--- changed; neither can forge the log the loader's auto reload depends on) and cannot delete reload requests.  Their search_path is pinned to pg_catalog, this schema, pg_temp (the temporary schema
--- last: a temporary table cannot shadow a table of the log); a SECURITY DEFINER function must not use the writer's path.
+-- changed; neither can forge the log the loader's auto reload depends on) and cannot delete reload requests.  Every relation and helper call inside them is
+-- schema-qualified to current_schema() and their search_path is pinned to pg_catalog, pg_temp (without the data schema: a role with CREATE on the data
+-- schema, such as PUBLIC on PostgreSQL 14's default public schema, cannot hijack unqualified functions like unnest() or upper() under SECURITY DEFINER).
 DO $$
 DECLARE
-  f regprocedure;
+  sch text := current_schema();
+  t   text;
+  f   regprocedure;
 BEGIN
+  EXECUTE format($fn$
+    CREATE OR REPLACE FUNCTION %1$I.karidns_changes_prune_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    DECLARE
+      cut  bigint := (SELECT max(seq) FROM new_rows) - 1000000;
+      prev bigint := coalesce((SELECT s::bigint FROM (SELECT current_setting('karidns.prune_cut', true) AS s) x WHERE s ~ '^[0-9]{1,18}$'), 0);
+    BEGIN
+      IF prev > cut THEN prev := 0; END IF;
+      IF cut > prev THEN
+        DELETE FROM %1$I.karidns_changes WHERE seq > prev AND seq <= cut;
+        PERFORM set_config('karidns.prune_cut', cut::text, true);
+      END IF;
+      RETURN NULL;
+    END $b$;
+  $fn$, sch);
+
+  EXECUTE format($fn$
+    CREATE OR REPLACE FUNCTION %1$I.karidns_log_domains(ids INTEGER[]) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN
+      INSERT INTO %1$I.karidns_changes (domain_id, changed_at)
+        SELECT DISTINCT d, extract(epoch FROM now())::bigint FROM unnest(ids) AS d WHERE d IS NOT NULL ORDER BY d;
+      INSERT INTO %1$I.karidns_zone_state AS s (domain_id, generation, changed_at)
+        SELECT d, 1, floor(extract(epoch FROM clock_timestamp()) * 1000000)::bigint FROM (SELECT DISTINCT x AS d FROM unnest(ids) AS x WHERE x IS NOT NULL) y
+         WHERE EXISTS (SELECT 1 FROM %1$I.domains WHERE id = d)
+        ON CONFLICT (domain_id) DO UPDATE SET generation = s.generation + 1, changed_at = EXCLUDED.changed_at WHERE s.xmin <> pg_current_xact_id()::xid;
+      PERFORM pg_notify('karidns_changes', '');
+    END $b$;
+  $fn$, sch);
+
+  EXECUTE format($fn$
+    CREATE OR REPLACE FUNCTION %1$I.karidns_trg_domains_ins_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT id FROM new_rows)); RETURN NULL; END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_trg_domains_upd_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT id FROM old_rows UNION SELECT id FROM new_rows)); RETURN NULL; END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_trg_domains_del_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT id FROM old_rows)); RETURN NULL; END $b$;
+  $fn$, sch);
+
+  FOREACH t IN ARRAY ARRAY['records', 'domainmetadata', 'cryptokeys', 'domain_views', 'zone_tagdefs'] LOOP
+    EXECUTE format($fn$
+      CREATE OR REPLACE FUNCTION %1$I.%2$I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT domain_id FROM new_rows)); RETURN NULL; END $b$;
+      CREATE OR REPLACE FUNCTION %1$I.%3$I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT domain_id FROM old_rows UNION SELECT domain_id FROM new_rows)); RETURN NULL; END $b$;
+      CREATE OR REPLACE FUNCTION %1$I.%4$I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT domain_id FROM old_rows)); RETURN NULL; END $b$;
+    $fn$, sch, 'karidns_trg_' || t || '_ins_fn', 'karidns_trg_' || t || '_upd_fn', 'karidns_trg_' || t || '_del_fn');
+  END LOOP;
+
+  FOREACH t IN ARRAY ARRAY['record_tags', 'record_tinydns'] LOOP
+    EXECUTE format($fn$
+      CREATE OR REPLACE FUNCTION %1$I.%2$I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT r.domain_id FROM %1$I.records r JOIN new_rows n ON n.record_id = r.id)); RETURN NULL; END $b$;
+      CREATE OR REPLACE FUNCTION %1$I.%3$I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT r.domain_id FROM %1$I.records r JOIN old_rows o ON o.record_id = r.id
+                                              UNION SELECT r.domain_id FROM %1$I.records r JOIN new_rows n ON n.record_id = r.id)); RETURN NULL; END $b$;
+      CREATE OR REPLACE FUNCTION %1$I.%4$I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT r.domain_id FROM %1$I.records r JOIN old_rows o ON o.record_id = r.id)); RETURN NULL; END $b$;
+    $fn$, sch, 'karidns_trg_' || t || '_ins_fn', 'karidns_trg_' || t || '_upd_fn', 'karidns_trg_' || t || '_del_fn');
+  END LOOP;
+
+  EXECUTE format($fn$
+    CREATE OR REPLACE FUNCTION %1$I.karidns_trg_profiles_ins_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT m.domain_id FROM %1$I.domainmetadata m JOIN new_rows n ON btrim(m.content, E' 	') = n.name
+                                                 WHERE upper(m.kind) = 'X-KARIDNS-PROFILE')); RETURN NULL; END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_trg_profiles_upd_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT m.domain_id FROM %1$I.domainmetadata m
+                                                 WHERE upper(m.kind) = 'X-KARIDNS-PROFILE'
+                                                   AND btrim(m.content, E' 	') IN (SELECT name FROM old_rows UNION SELECT name FROM new_rows))); RETURN NULL; END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_trg_profiles_del_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN PERFORM %1$I.karidns_log_domains(ARRAY(SELECT m.domain_id FROM %1$I.domainmetadata m JOIN old_rows o ON btrim(m.content, E' 	') = o.name
+                                                 WHERE upper(m.kind) = 'X-KARIDNS-PROFILE')); RETURN NULL; END $b$;
+  $fn$, sch);
+
+  EXECUTE format($fn$
+    CREATE OR REPLACE FUNCTION %1$I.karidns_reload_requests_lock_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN
+      PERFORM pg_advisory_xact_lock(%2$L::regclass::oid::bigint);
+      RETURN NULL;
+    END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_reload_requests_notify_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN
+      PERFORM pg_notify('karidns_reload', (SELECT max(generation)::text FROM new_rows));
+      RETURN NULL;
+    END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_reload_requests_prune_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN
+      BEGIN
+        DELETE FROM %1$I.karidns_reload_requests WHERE generation <= (SELECT max(generation) FROM new_rows) - 1000;
+      EXCEPTION WHEN serialization_failure THEN
+        NULL;
+      END;
+      RETURN NULL;
+    END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_zone_versions_prune_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN
+      DELETE FROM %1$I.karidns_zone_versions WHERE domain_id = NEW.domain_id AND version <= NEW.version - 100;
+      RETURN NULL;
+    END $b$;
+  $fn$, sch, format('%I.karidns_reload_requests', sch));
+
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
-            WHERE p.pronamespace = current_schema()::regnamespace AND p.prokind = 'f'
+            WHERE p.pronamespace = sch::regnamespace AND p.prokind = 'f'
               AND (p.proname LIKE 'karidns\_trg\_%\_fn' OR p.proname IN ('karidns_log_domains', 'karidns_changes_prune_fn', 'karidns_reload_requests_lock_fn',
                                                                          'karidns_reload_requests_notify_fn', 'karidns_reload_requests_prune_fn', 'karidns_zone_versions_prune_fn'))
   LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
+    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = pg_catalog, pg_temp', f);
     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
   END LOOP;
 END $$;

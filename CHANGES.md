@@ -407,6 +407,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - `dns_db_ingest.c`: guards `STORE_F_REJECTED_NEW` marking in `fetch_complete()` with `db_store_commit_begin(..., &want)` so a stale loader failure cannot mark a newer version stamp refused; matches `g->reqs[g->cur_req]` by `view_name` (`strcasecmp`) instead of wire view ID across all five request-matching sites so view renumbering after reload cannot misattribute outcomes.
   - `karidns_dbloader.c`: `ids_are_signers()` and `signer_state_of()` now return `SIGW_OOM` (`-100`) instead of `-1` on out-of-memory so driver errors (`-1`) are never misclassified as OOM; `ids_are_signers()` and `zones_are_signers()` now sort `s.v` before binary search so unsorted caller lists (such as `cand` in `signer_state_of()`) and multi-chunk `DB_IN_MAX` scans always match accurately.
 
+- **Database SQL hardening and migrations (0.7 review round 2)**:
+  - PostgreSQL `db/karidns_ext.pgsql.sql`: all `SECURITY DEFINER` change-log, reload-request and version-prune trigger/helper functions in the data schema now schema-qualify their own tables and calls and pin `SET search_path = pg_catalog, pg_temp` (removing the data schema from `search_path` so a role with `CREATE` there cannot shadow `unnest()`/`upper()` under `SECURITY DEFINER`).
+  - PostgreSQL `db/karidns_ext_v1_to_v2.pgsql.sql`: re-applying on a version 2/3 database now skips `SECURITY DEFINER` functions and functions that already pin `search_path` (instead of overwriting them with `SET search_path FROM CURRENT`), and pins `pg_catalog, <schema>, pg_temp` on version 1 functions.
+  - SQLite3 `db/karidns_audit.sqlite3.sql`: creates `karidns_key_requests` and `karidns_signer_state` with `IF NOT EXISTS` so applying it to a schema version 2 database succeeds without failing on the signer audit triggers.
+  - SQLite3 `db/karidns_ext_v1_to_v2.sqlite3.sql`: preserves `karidns_zone_tagdefs.id` (`SELECT rowid`) when re-applied instead of renumbering rows from 1, and documents re-applying `karidns_audit.sqlite3.sql` if audit triggers were installed.
+
 - **Zone store stamp: sub-second resolution in `karidns_zone_state.changed_at`**: PostgreSQL (`clock_timestamp()`, microseconds) and
   SQLite3 (`julianday('now')`, microsecond scale) now write sub-second timestamps to `karidns_zone_state.changed_at` instead of whole
   seconds so a crash-lost commit followed by a new commit to the same zone within the same second cannot collide on
