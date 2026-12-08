@@ -238,6 +238,9 @@ if command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q "DiG 9\.20\."; then
             else
                 echo "FAIL [$CUR]: exit code dig=$drc dag=$grc"
                 diff "$TMP_DIR/dig.txt" "$TMP_DIR/dag.txt" | head -20 | sed 's/^/    /'
+                echo "    --- dig.raw ---"; head -20 "$TMP_DIR/dig.raw" 2>/dev/null | sed 's/^/    | /' || true
+                echo "    --- dag.raw ---"; head -20 "$TMP_DIR/dag.raw" 2>/dev/null | sed 's/^/    | /' || true
+                echo "    --- karidns.log (tail) ---"; tail -15 "$TMP_DIR/karidns.log" 2>/dev/null | sed 's/^/    | /' || true
                 FAILED=$((FAILED + 1))
             fi
         done

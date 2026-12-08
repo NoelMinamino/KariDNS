@@ -1179,6 +1179,20 @@ cleanup:
     return ret_len;
 }
 
+static void cache_tcp_conn(int sock, const char *server, int port, const query_opts_t *qo) {
+    if (!qo || !qo->keep_tcp_open) return;
+    g_cached_conn.sock = sock;
+    g_cached_conn.ssl = NULL;
+    snprintf(g_cached_conn.server, sizeof(g_cached_conn.server), "%s", server);
+    g_cached_conn.port = port;
+    g_cached_conn.pref_family = qo->pref_family;
+    g_cached_conn.family = g_last_socket_family;
+    snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
+    g_cached_conn.bind_port = qo->bind_port;
+    cache_key_set(qo, 0);
+    g_cached_conn.is_tls = false;
+}
+
 ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
                                const uint8_t *pkt, size_t pkt_len,
                                uint8_t *resp, size_t resp_cap, int timeout_sec) {
@@ -1206,18 +1220,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
         sock = connect_tcp(server, port, qo, timeout_sec);
         if (sock < 0) return -1;
         send_proxyv2_if_enabled(sock, qo, true);
-        if (qo && qo->keep_tcp_open) {
-            g_cached_conn.sock = sock;
-            g_cached_conn.ssl = NULL;
-            snprintf(g_cached_conn.server, sizeof(g_cached_conn.server), "%s", server);
-            g_cached_conn.port = port;
-            g_cached_conn.pref_family = qo->pref_family;
-            g_cached_conn.family = g_last_socket_family;
-            snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
-            g_cached_conn.bind_port = qo->bind_port;
-            cache_key_set(qo, 0);
-            g_cached_conn.is_tls = false;
-        }
+        cache_tcp_conn(sock, server, port, qo);
     }
 
     set_socket_timeouts(sock, timeout_sec);
@@ -1232,18 +1235,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
         if (sock < 0) return -1;
         send_proxyv2_if_enabled(sock, qo, true);
         set_socket_timeouts(sock, timeout_sec);
-        if (qo && qo->keep_tcp_open) {
-            g_cached_conn.sock = sock;
-            g_cached_conn.ssl = NULL;
-            snprintf(g_cached_conn.server, sizeof(g_cached_conn.server), "%s", server);
-            g_cached_conn.port = port;
-            g_cached_conn.pref_family = qo->pref_family;
-            g_cached_conn.family = g_last_socket_family;
-            snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
-            g_cached_conn.bind_port = qo->bind_port;
-            cache_key_set(qo, 0);
-            g_cached_conn.is_tls = false;
-        }
+        cache_tcp_conn(sock, server, port, qo);
         if (!tcp_send_all(sock, len_prefix, 2) || !tcp_send_all(sock, pkt, pkt_len)) {
             close_cached_tcp();
             return -1;
@@ -1262,18 +1254,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
         if (sock < 0) return -1;
         send_proxyv2_if_enabled(sock, qo, true);
         set_socket_timeouts(sock, timeout_sec);
-        if (qo && qo->keep_tcp_open) {
-            g_cached_conn.sock = sock;
-            g_cached_conn.ssl = NULL;
-            snprintf(g_cached_conn.server, sizeof(g_cached_conn.server), "%s", server);
-            g_cached_conn.port = port;
-            g_cached_conn.pref_family = qo->pref_family;
-            g_cached_conn.family = g_last_socket_family;
-            snprintf(g_cached_conn.bind_addr, sizeof(g_cached_conn.bind_addr), "%s", qo->bind_addr);
-            g_cached_conn.bind_port = qo->bind_port;
-            cache_key_set(qo, 0);
-            g_cached_conn.is_tls = false;
-        }
+        cache_tcp_conn(sock, server, port, qo);
         if (tcp_send_all(sock, len_prefix, 2) && tcp_send_all(sock, pkt, pkt_len)) {
             n = do_tcp_recv_response(sock, resp, resp_cap);
         }
