@@ -300,7 +300,7 @@ run_mode() {   # run_mode on|none
     signed sg.test 3 2
     : > "$T/go1"; sleep 0.5; : > "$T/go"
     wait "$LW" && pass "the writer committed its edit after the signature" || { fail "the writer failed"; sed 's/^/         /' "$T/lw.out"; }
-    [ "$(sqv "SELECT count(*) FROM karidns_signer_state s JOIN karidns_zone_state z ON z.domain_id = s.domain_id WHERE z.changed_at <= $( [ "$SIGNER_DB" = pg ] && echo "extract(epoch FROM s.signed_at)" || echo "s.signed_at")")" = 1 ] \
+    [ "$(sqv "SELECT count(*) FROM karidns_signer_state s WHERE (SELECT max(c.changed_at) FROM karidns_changes c WHERE c.domain_id = s.domain_id) <= $( [ "$SIGNER_DB" = pg ] && echo "extract(epoch FROM s.signed_at)" || echo "s.signed_at")")" = 1 ] \
         && pass "...its changed_at is not after signed_at (the time rule takes it for older than the signature)" || fail "the edit's changed_at is after signed_at: the case is not made"
     wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the edit waits for the signer while the server runs" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     stays_ans www.sg.test 192.0.2.22 2 && pass "...and the signed version keeps serving" || fail "the edit the signer has not signed is served"

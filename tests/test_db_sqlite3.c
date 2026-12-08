@@ -5065,7 +5065,7 @@ static void test_signer_generation(void) {
         CHECK(raw_exec(w, "UPDATE records SET content = '192.0.2.99' WHERE domain_id = 2 AND type = 'A'"));
         CHECK(raw_exec(w, "COMMIT"));
         sqlite3_close(w);
-        CHECK_MSG(sq_i64(db, "SELECT z.changed_at <= s.signed_at FROM karidns_zone_state z JOIN karidns_signer_state s ON s.domain_id = z.domain_id WHERE z.domain_id = 2") == 1,
+        CHECK_MSG(sq_i64(db, "SELECT (SELECT max(c.changed_at) FROM karidns_changes c WHERE c.domain_id = s.domain_id) <= s.signed_at FROM karidns_signer_state s WHERE s.domain_id = 2") == 1,
                   "the edit is not after signed_at by the times: the case of the defect");
         CHECK(sq_i64(db, "SELECT generation FROM karidns_zone_state WHERE domain_id = 2") > g);
     }
