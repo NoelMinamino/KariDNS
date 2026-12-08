@@ -269,33 +269,42 @@ int get_server_addr_count(const char *server, int port, int pref_family) {
     return 1;
 }
 
+static int bind_local_source(int sock, int family, const char *server, int port,
+                             const char *bind_addr, int bind_port, bool is_tcp) {
+    if (!bind_addr || bind_addr[0] == '\0') return 0;
+    struct sockaddr_storage baddr; socklen_t blen; int bfam = family;
+    if (!resolve_server_addr(bind_addr, bind_port, AF_UNSPEC, &baddr, &blen, &bfam, false)) {
+        fprintf(stderr, "Error: -b address '%s' could not be resolved\n", bind_addr);
+        return -1;
+    }
+    if (bfam != family) {
+        fprintf(stderr, "Error: -b address '%s' is %s, but destination server '%s' resolved to %s; "
+                        "the source address family must match the destination\n",
+                bind_addr, bfam == AF_INET6 ? "IPv6" : "IPv4",
+                server, family == AF_INET6 ? "IPv6" : "IPv4");
+        return -1;
+    }
+    if (bind(sock, (struct sockaddr *)&baddr, blen) != 0) {
+        if (is_tcp) {
+            dag_sockerr_print("bind (tcp)");
+        } else {
+            char eb[256];
+            fprintf(stderr, ";; UDP setup with %s#%d(%s) failed: %s.\n", server, port, server, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
+        }
+        return -1;
+    }
+    return 0;
+}
+
 int connect_udp(const char *server, int port, int pref_family, const char *bind_addr, int bind_port, struct sockaddr_storage *dest, socklen_t *dest_len) {
     int family = AF_INET;
     if (!resolve_server_addr(server, port, pref_family, dest, dest_len, &family, true)) return -1;
     g_last_socket_family = family;
     int sock = socket(family, SOCK_DGRAM, 0);
     if (sock < 0) { dag_sockerr_print("socket"); return -1; }
-    if (bind_addr && bind_addr[0] != '\0') {
-        struct sockaddr_storage baddr; socklen_t blen; int bfam = family;
-        if (!resolve_server_addr(bind_addr, bind_port, AF_UNSPEC, &baddr, &blen, &bfam, false)) {
-            fprintf(stderr, "Error: -b address '%s' could not be resolved\n", bind_addr);
-            close(sock);
-            return -1;
-        }
-        if (bfam != family) {
-            fprintf(stderr, "Error: -b address '%s' is %s, but destination server '%s' resolved to %s; "
-                            "the source address family must match the destination\n",
-                    bind_addr, bfam == AF_INET6 ? "IPv6" : "IPv4",
-                    server, family == AF_INET6 ? "IPv6" : "IPv4");
-            close(sock);
-            return -1;
-        }
-        if (bind(sock, (struct sockaddr *)&baddr, blen) != 0) {
-            char eb[256];
-            fprintf(stderr, ";; UDP setup with %s#%d(%s) failed: %s.\n", server, port, server, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
-            close(sock);
-            return -1;
-        }
+    if (bind_local_source(sock, family, server, port, bind_addr, bind_port, false) != 0) {
+        close(sock);
+        return -1;
     }
     /*
      * RFC 5452 §9.1: Connect UDP socket to the destination address/port.
@@ -333,26 +342,9 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
         setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&wsize, sizeof(wsize));
     }
 
-    if (bind_addr && bind_addr[0] != '\0') {
-        struct sockaddr_storage baddr; socklen_t blen; int bfam = family;
-        if (!resolve_server_addr(bind_addr, bind_port, AF_UNSPEC, &baddr, &blen, &bfam, false)) {
-            fprintf(stderr, "Error: -b address '%s' could not be resolved\n", bind_addr);
-            close(sock);
-            return -1;
-        }
-        if (bfam != family) {
-            fprintf(stderr, "Error: -b address '%s' is %s, but destination server '%s' resolved to %s; "
-                            "the source address family must match the destination\n",
-                    bind_addr, bfam == AF_INET6 ? "IPv6" : "IPv4",
-                    server, family == AF_INET6 ? "IPv6" : "IPv4");
-            close(sock);
-            return -1;
-        }
-        if (bind(sock, (struct sockaddr *)&baddr, blen) != 0) {
-            dag_sockerr_print("bind (tcp)");
-            close(sock);
-            return -1;
-        }
+    if (bind_local_source(sock, family, server, port, bind_addr, bind_port, true) != 0) {
+        close(sock);
+        return -1;
     }
 
 #ifdef _WIN32

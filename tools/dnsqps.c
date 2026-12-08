@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
@@ -78,10 +79,6 @@ static void chan_drop_cb(void *ctx, unsigned c) {
     unsigned n = dq_chan_drop(&w->chan[c]);
     w->cnt.lost += n;
     w->inflight_all -= n;
-}
-
-static unsigned total_inflight(const worker_t *w) {
-    return w->inflight_all;
 }
 
 static void publish(worker_t *w) {
@@ -162,7 +159,7 @@ static void *worker_main(void *arg) {
         if (sending && (atomic_load_explicit(&g_stop, memory_order_relaxed) || (dur_ns && now - t0 >= dur_ns) ||
                         (w->count_limit && w->cnt.sent >= w->count_limit)))
             sending = false;
-        if (!sending && (fire || total_inflight(w) == 0)) break;
+        if (!sending && (fire || w->inflight_all == 0)) break;
 
         unsigned n = 0, sent = 0;
         if (sending) {
@@ -175,7 +172,7 @@ static void *worker_main(void *arg) {
                 if ((uint64_t)tokens < cap) cap = (uint64_t)tokens;
             }
             if (!fire && (!open_loop || cfg->inflight)) {
-                unsigned inf = total_inflight(w);
+                unsigned inf = w->inflight_all;
                 uint64_t room = w->inflight_w > inf ? w->inflight_w - inf : 0;
                 if (room < cap) cap = room;
             }
@@ -514,7 +511,12 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
                 struct sockaddr_in *sa = (struct sockaddr_in *)&wtg.dst;
                 struct sockaddr_in bs;
                 socklen_t bl = sizeof bs;
-                getsockname(refl[i].s, (struct sockaddr *)&bs, &bl);
+                if (getsockname(refl[i].s, (struct sockaddr *)&bs, &bl) < 0) {
+                    snprintf(err, errlen, "getsockname on reflector: %s", strerror(errno));
+                    for (unsigned k = 0; k < i; k++) ops->close(ws[k].io);
+                    nopen = 0;
+                    goto out;
+                }
                 sa->sin_port = bs.sin_port;
             }
             ws[i].cfg = cfg;
@@ -538,7 +540,6 @@ raw_failed:
         auto_note = " (auto, fell back)";
         if (check_chan_limit(ops, cfg, nthr, nchan, err, errlen) < 0) goto out;
     }
-    if (!opened_ok) goto out;
     if (cfg->srcpfx.on && !ops->send_frames) {   /* an automatic fall-back to sockets: the source prefix cannot be kept */
         snprintf(err, errlen, "-b ADDR/LEN (a source prefix) needs a kernel-bypass path, and %s is not one", ops->name);
         goto out;
@@ -593,7 +594,8 @@ raw_failed:
             w->chan[c].mask = slots - 1;
             /* the looks behind a young slot (dq_chan_reap) of the channels are spread over the eighth of the timeout they are apart, not all in one pass */
             uint64_t eighth = w->timeout_ns / 8;
-            w->chan[c].sweep_ns = dq_now_ns() - eighth + eighth / nchan * c + 1;
+            uint64_t now_sw = dq_now_ns();
+            w->chan[c].sweep_ns = (now_sw > eighth ? now_sw - eighth : 0) + eighth / nchan * c + 1;
             if (!cfg->null_sink) {
                 w->chan[c].sent_ns = calloc(slots, sizeof(uint64_t));
                 okmem = w->chan[c].sent_ns != NULL;
