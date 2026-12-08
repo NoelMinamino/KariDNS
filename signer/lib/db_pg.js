@@ -210,7 +210,8 @@ export class PgDb {
       AND (s.signed_generation IS NULL OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation)`);
     // the serial of the SOA is not the one the signer wrote: somebody changed the zone.  A disabled SOA row is not the zone's; a serial is at most 10 digits (RFC 1035
     // section 3.3.13: 32 bits), and a longer word must not stop the scan with an out-of-range cast (the scan runs before anything else of a pass)
-    const c = await this.query(`SELECT s.domain_id AS id FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, false)
+    const c = await this.query(`SELECT s.domain_id AS id FROM karidns_signer_state s JOIN domains d ON d.id = s.domain_id
+      JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, false) AND lower(r.name) = lower(d.name)
       WHERE s.signed_serial IS NOT NULL AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]{1,10}$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial`);
     return [...new Set([...a.rows, ...b.rows, ...c.rows].map((r) => r.id))];
   }

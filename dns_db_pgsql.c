@@ -1204,8 +1204,9 @@ static int kl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
  * its transaction, so a writer that began before a signature and committed after it looked older than the signature.) */
 #define PG_SW_RULE "(s.signed_serial IS NULL OR s.signed_generation IS NULL " \
                    "OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation " \
-                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' " \
-                   "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]+$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial))"
+                   "OR EXISTS (SELECT 1 FROM records r JOIN domains d ON d.id = r.domain_id " \
+                   "WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, false) AND lower(r.name) = lower(d.name) " \
+                   "AND CASE WHEN split_part(r.content, ' ', 3) ~ '^[0-9]{1,10}$' THEN split_part(r.content, ' ', 3)::bigint END <> s.signed_serial))"
 
 /* the tables of the rule: DB_ERR_UNAVAILABLE without karidns_signer_state or karidns_zone_state (no signer); -1 without the column signed_generation */
 static int pg_signer_rule(db_conn_t *c, const char *fn) {

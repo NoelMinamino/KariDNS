@@ -402,6 +402,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Query engine, NOTIFY router ACL, plugin table bounds and signer-wait SOA filter (0.7 review round 2)**:
+  - `dns_query_engine.c`: copies non-resident `not_ready_zone` names (`el == NULL`, e.g. stack-local `own_pel`) into `t_query_rrl_info.zone_buf` so `t_query_rrl_info.zone` never dangles after `process_dns_query_impl_cap_routed()` returns; truncated oversized plugin replies now use `question_end_strict()` so malformed/cut plugin questions fall back to the request's question (or 12-byte header with `QDCOUNT=0`) instead of sending stale bytes.
+  - `dns_server_core.c`: checks `config_xfr_source_allowed()` on Backend-supplied NOTIFY source addresses before falling back to a wildcard UDP socket (closing the wildcard `IP_SENDSRCADDR`/`IPV6_PKTINFO` bypass).
+  - `dns_plugin_sup.c`: enforces `t->count < PLUG_MAX_ZONES` on single-zone (`only_zone`) reconfigure so appending a zone when `PLUG_MAX_ZONES` other plugins are already running cannot write past `t->p[PLUG_MAX_ZONES]`.
+  - `dns_db_pgsql.c`, `dns_db_sqlite3.c`, `signer/lib/db_pg.js`, `signer/lib/db_sqlite.js`: signer-wait / catch-up SOA serial checks now filter enabled apex SOA rows only (`NOT disabled`, `lower(r.name) = lower(d.name)`) and require a 1–10 digit decimal third word consistently on both PostgreSQL and SQLite3.
+
 - **Zone store stamp: sub-second resolution in `karidns_zone_state.changed_at`**: PostgreSQL (`clock_timestamp()`, microseconds) and
   SQLite3 (`julianday('now')`, microsecond scale) now write sub-second timestamps to `karidns_zone_state.changed_at` instead of whole
   seconds so a crash-lost commit followed by a new commit to the same zone within the same second cannot collide on
