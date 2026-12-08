@@ -46,6 +46,13 @@ const parseRateReload = (v) => {
   return n;
 };
 
+// positive rate limit (R2 js-server#3: 0 would make every request 429 with Retry-After: Infinity)
+const parseRatePos = (v) => {
+  const n = parseInt1(v);
+  if (n < 1) throw new Error('expected a positive integer (>= 1)');
+  return n;
+};
+
 const parseScryptLn = (v) => {
   const n = parseInt1(v);
   if (n < 14 || n > 20) throw new Error('expected 14 to 20 (the cost of a password hash is 2^n; 17 is the default)');
@@ -87,9 +94,9 @@ const GLOBAL_KEYS = {
   'session-idle': parseDuration,
   'session-max': parseDuration,
   'totp-key-file': parseAbsPath,
-  'rate-login': parseInt1,
-  'rate-api': parseInt1,
-  'rate-write': parseInt1,
+  'rate-login': parseRatePos,
+  'rate-api': parseRatePos,
+  'rate-write': parseRatePos,
   'rate-oidc-start': parseOidcStart,
   'rate-reload': parseRateReload,
   'scrypt-ln': parseScryptLn,
@@ -204,7 +211,7 @@ export function parseConfig(text) {
     if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
     else value = value.replace(/\s+#.*$/, '');
     const table = section ? section.table : GLOBAL_KEYS;
-    const fn = table[key];
+    const fn = Object.hasOwn(table, key) ? table[key] : undefined;
     if (!fn) throw new Error(`${where}: unknown option '${key}'${section ? ` in [${section.oidc ? 'oidc' : 'dataset'} ${section.name}]` : ''}`);
     const seenKeys = section ? section.seen : seen;
     if (seenKeys.has(key)) throw new Error(`${where}: '${key}' is set twice`);

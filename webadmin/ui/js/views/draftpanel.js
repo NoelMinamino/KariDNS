@@ -21,6 +21,7 @@ export function draftPanel(ctx, o) {
   const conflictBox = h('div', { class: 'stack' });
   const box = h('section', { class: 'card draft', 'aria-labelledby': 'draft-title' });
   let order = [];                                   // the ids of the entries in the order of the last request (pointers /rrsets/N)
+  let sent = new Map();                             // entry id -> entry snapshot sent in the commit (R2 js-ui#2)
   let errors = new Map();                           // entry id -> errors of the service
   let conflicts = [];                               // [{ id, current }]
 
@@ -36,6 +37,7 @@ export function draftPanel(ctx, o) {
     run: (dry, v) => {
       const r = draft.request({ comment: v.comment, reload: v.reload, dryRun: dry });
       order = r.order;
+      sent = new Map(draft.entries.map((e) => [e.id, e]));
       return api.patch(`${zonePath(o.ds, zone)}/rrsets`, r.body);
     },
     place: (errs) => {
@@ -52,7 +54,9 @@ export function draftPanel(ctx, o) {
       return conflicts.length > 0;
     },
     onCommitted: (r) => {
-      draft.clear();
+      /* R2 js-ui#2: remove only the entries actually sent (and unmodified since), preserving entries added/edited in flight */
+      for (const e of [...draft.entries]) if (sent.get(e.id) === e) draft.remove(e.id);
+      sent = new Map();
       o.onCommitted(r);
     },
   });

@@ -68,7 +68,11 @@ export class App {
   // a hash that no password matches, computed once at the cost of the real ones: a login for a name that does not exist (or cannot log in) verifies against it, so
   // the time does not tell which names exist
   dummyHash() {
-    this.dummy ??= hashPassword('no password is this one', { ln: this.settings['scrypt-ln'] });
+    if (!this.dummy) {
+      const p = hashPassword('no password is this one', { ln: this.settings['scrypt-ln'] });
+      this.dummy = p;
+      p.catch(() => { if (this.dummy === p) this.dummy = null; });
+    }
     return this.dummy;
   }
 
