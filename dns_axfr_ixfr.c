@@ -1025,7 +1025,7 @@ int zone_limits_gate(zone_db_entry_t *entry, zone_arena_t *builder, const char *
   release_config_snapshot(lim_cfg);
   rcu_aux_read_unlock();
   if (!lim.max_records && !lim.max_per_type && !lim.max_types_per_name && !lim.max_zone_ttl) return 0;
-  if ((lim.max_per_type || lim.max_types_per_name) && !builder->hash_table && build_zone_index(builder, true) != 0) {
+  if ((lim.max_per_type || lim.max_types_per_name) && build_zone_index(builder, true) != 0) {
     syslog(LOG_ERR, "[Zone] Memory allocation failed while checking the limits of '%s' after %s", entry->domain, what);
     return -1;
   }

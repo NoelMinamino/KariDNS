@@ -619,7 +619,7 @@ static bool lint_not_beside_cname(const dns_record_t *r, const void *ctx) {
 }
 /* an NS record whose target is the name ctx (the glue test of a delegation) */
 static bool lint_ns_to(const dns_record_t *r, const void *ctx) {
-    return r->type_code == 2 && r->rdata_count >= 1 && domain_names_match_ci((const char *)ctx, r->rdata[0]);
+    return r->type_code == 2 && !r->generic_data && r->rdata_count >= 1 && domain_names_match_ci((const char *)ctx, r->rdata[0]);
 }
 
 static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
@@ -912,7 +912,7 @@ static void lint_mx_address(const zone_lint_in_t *in, const zone_arena_t *arena,
     if (sev == CHK_DEFAULT || sev == CHK_IGNORE) return;
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r = &arena->records[i];
-        if (r->type_code != 15 || r->rdata_count < 2 || !r->rdata[1]) continue;
+        if (r->type_code != 15 || r->generic_data || r->rdata_count < 2 || !r->rdata[1]) continue;
         uint8_t b[16];
         size_t tl = dns_name_len_no_root(r->rdata[1], strlen(r->rdata[1]));
         char tmp[64];
@@ -953,10 +953,12 @@ static void lint_check_names(const zone_lint_in_t *in, const zone_arena_t *arena
         if (!r->name) continue;
         const char *target = NULL;
         bool owner = r->type_code == 1 || r->type_code == 28 || r->type_code == 15;   /* A, AAAA, MX: the owner is a host */
-        if (r->type_code == 2 && r->rdata_count >= 1) target = r->rdata[0];
-        else if (r->type_code == 15 && r->rdata_count >= 2) target = r->rdata[1];
-        else if (r->type_code == 33 && r->rdata_count >= 4) target = r->rdata[3];
-        else if (r->type_code == 6 && r->rdata_count >= 1) target = r->rdata[0];
+        if (!r->generic_data) {
+            if (r->type_code == 2 && r->rdata_count >= 1) target = r->rdata[0];
+            else if (r->type_code == 15 && r->rdata_count >= 2) target = r->rdata[1];
+            else if (r->type_code == 33 && r->rdata_count >= 4) target = r->rdata[3];
+            else if (r->type_code == 6 && r->rdata_count >= 1) target = r->rdata[0];
+        }
         if (owner && !lint_is_hostname(r->name, true))
             kc_finding(t, sev, 'E', DC_ZONE_NAMES_OWNER, "%s record owner '%s' is not a valid host name (check-names)\n", r->type ? r->type : "?", r->name);
         if (target && strcmp(target, ".") != 0 && !lint_is_hostname(target, false))
@@ -980,7 +982,7 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
     size_t params = 0, usable = 0;
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r = &arena->records[i];
-        if (r->type_code != 51 || r->rdata_count < 4) continue; // 欠けたフィールドはシリアライズの試行で報告される
+        if (r->type_code != 51 || r->generic_data || r->rdata_count < 4) continue; // 欠けたフィールドはシリアライズの試行で報告される
         if (!domain_names_match_ci(r->name, domain)) {
             kc_warning(t, DC_ZONE_NSEC3PARAM_NOT_APEX, "NSEC3PARAM '%s' is not at the zone apex '%s'; the owner name of an NSEC3PARAM is the zone "
                           "apex (RFC 5155 section 4), so the server ignores it\n", r->name, domain);
@@ -1020,24 +1022,36 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
     }
     const nsec3_params_t *active = &arena->nsec3_active;
     if (active->param && !active->chain) {
+        char sbuf[512];
+        static const char hx[] = "0123456789abcdef";
+        if (active->salt_len == 0) { sbuf[0] = '-'; sbuf[1] = '\0'; }
+        else {
+            for (uint8_t si = 0; si < active->salt_len; si++) { sbuf[si * 2] = hx[active->salt[si] >> 4]; sbuf[si * 2 + 1] = hx[active->salt[si] & 0x0f]; }
+            sbuf[active->salt_len * 2] = '\0';
+        }
         kc_warning(t, DC_ZONE_NSEC3_CHAIN_MISSING, "Zone '%s' has no NSEC3 RRs with the parameters of the NSEC3PARAM the server uses "
                       "(1 0 %u %s); the zone MUST contain a complete NSEC3 chain with these parameters (RFC 5155 section 4)\n",
-                   domain, active->iterations, kc_salt_text(active->param->rdata[3]));
+                   domain, active->iterations, sbuf);
     }
 
     for (size_t c = 0; c < arena->nsec3_chain_count; c++) {
         const nsec3_chain_t *ch = &arena->nsec3_chains[c];
         size_t optout = 0, reserved = 0;
         for (size_t k = 0; k < ch->count; k++) {
-            long flags = strtol(ch->entries[k].rec->rdata[1], NULL, 10);
+            const dns_record_t *nr = ch->entries[k].rec;
+            long flags = (nr->generic_data && nr->generic_len >= 2) ? (long)nr->generic_data[1] : strtol(nr->rdata[1], NULL, 10);
             if (flags & 0x01) optout++;
             if (flags & ~0x01) reserved++;
         }
         bool matched = false;
         for (size_t i = 0; i < arena->count && !matched; i++) {
             const dns_record_t *p = &arena->records[i];
-            if (p->type_code != 51 || p->rdata_count < 4 || !domain_names_match_ci(p->name, domain)) continue;
-            if (strtol(p->rdata[1], NULL, 10) != 0) continue; // RFC 5155 §4.1.2: 無視される NSEC3PARAM
+            if (p->type_code != 51 || !domain_names_match_ci(p->name, domain)) continue;
+            if (p->generic_data) {
+                if (p->generic_len < 5 || p->generic_data[1] != 0) continue;
+            } else {
+                if (p->rdata_count < 4 || strtol(p->rdata[1], NULL, 10) != 0) continue; // RFC 5155 §4.1.2: 無視される NSEC3PARAM
+            }
             matched = zone_find_nsec3_chain(arena, p) == ch;
         }
         const char *salt = kc_salt_text(ch->salt);
@@ -1152,6 +1166,7 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
     /* the next names, and the closure at the apex */
     for (size_t k = 0; k < nc; k++) {
         const dns_record_t *r = nv[chain[k]];
+        if (r->generic_data) continue;
         const char *next = r->rdata_count >= 1 ? r->rdata[0] : NULL;
         const char *want = k + 1 < nc ? nv[chain[k + 1]]->name : domain;
         if (next && domain_names_match_ci(next, want)) continue;
@@ -1182,6 +1197,7 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
     /* the type bitmaps */
     for (size_t k = 0; k < nc; k++) {
         const dns_record_t *r = nv[chain[k]];
+        if (r->generic_data) continue;
         uint16_t have[LINT_NSEC_TYPES], listed[LINT_NSEC_TYPES], missing[LINT_NSEC_TYPES], extra[LINT_NSEC_TYPES];
         const int nh = lint_nsec_types_at(arena, r->name, lint_nsec_name_kind(arena, domain, r->name) == 1, have);
         int nl = 0, nm = 0, ne = 0;
@@ -1329,7 +1345,7 @@ void zone_lint_pdns_types(const zone_arena_t *arena, const char *domain, kc_tall
 
 /* RFC 9432 section 4.1: a member node is one label directly below "zones.<catalog>" */
 static bool lint_catalog_member(const dns_record_t *r, const char *suffix, size_t suffix_len) {
-    if (r->type_code != 12 || !r->name || r->rdata_count < 1 || !r->rdata[0]) return false;
+    if (r->type_code != 12 || r->generic_data || !r->name || r->rdata_count < 1 || !r->rdata[0]) return false;
     size_t nl = strlen(r->name);
     if (nl <= suffix_len || strcasecmp(r->name + nl - suffix_len, suffix) != 0) return false;
     for (size_t i = 0; i < nl - suffix_len; i++) {
