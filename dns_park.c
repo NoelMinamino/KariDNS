@@ -499,23 +499,28 @@ park_entry_t *park_next_done(park_table_t *t) {
   return ENT(t, t->dhead);
 }
 
-static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o);
-static void cold_leave(park_table_t *t, park_entry_t *e);
+static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o, int64_t now_ms);
+static void cold_leave(park_table_t *t, park_entry_t *e, int64_t now_ms);
+static uint32_t cold_cap_of(int w);
 
 /* A pending request that is dropped with its entry (a cancelled connection, an answer sent) is taken over by another query of the same worker that waits for the zone: that one
  * is what the zone's other waiters rely on.  With no other, the marks that the request held are given up.  (0.7, flake 137 review: a cold name's request is read from the slot of the entry that
  * makes it, so it passes with the slot of the other written with that one's own name: cold_pass(); before, the other's slot could hold an older entry's name, a lookup's none) */
 static void pend_abandon(park_table_t *t, park_entry_t *e) {
+  const uint32_t ccap = (e->pend == PARK_PEND_COLD) ? cold_cap_of(t->att_w) : 0;
   park_entry_t *other = NULL;
-  for (uint32_t r = t->bucket[e->key & t->bmask]; r && !other; r = ENT(t, r)->hnext)
-    if (ENT(t, r)->key == e->key && ENT(t, r) != e) other = ENT(t, r);
+  for (uint32_t r = t->bucket[e->key & t->bmask]; r; r = ENT(t, r)->hnext) {
+    park_entry_t *o = ENT(t, r);
+    if (o == e || o->key != e->key) continue;
+    if (o->pend == e->pend || (e->pend == PARK_PEND_COLD && o->cold_req)) return;   /* another waiter already owns this pending / active request */
+    if (o->pend != PARK_PEND_NONE) continue;                                         /* L6: skip waiters carrying an unrelated pending kind */
+    if (e->pend == PARK_PEND_COLD && (uint32_t)(o - t->e) >= ccap) continue;
+    if (!other || (e->pend == PARK_PEND_COLD && o->limit_ms > other->limit_ms)) other = o;
+    if (e->pend != PARK_PEND_COLD) break;
+  }
   if (other) {
-    if (other->pend != PARK_PEND_NONE) return;
-    if (e->pend == PARK_PEND_COLD) {
-      if (!other->cold_req) (void)cold_pass(t, e, other);
-    } else {
-      park_pending_set(t, other, (park_pend_t)e->pend, e->preq, e->prio);
-    }
+    if (e->pend == PARK_PEND_COLD) (void)cold_pass(t, e, other, -1);
+    else park_pending_set(t, other, (park_pend_t)e->pend, e->preq, e->prio);
     return;
   }
   if (e->pend == PARK_PEND_FETCH && (e->prio & PARK_PRIO_CLAIMED)) park_claim_release(park_entry_view(e), park_entry_zone(e));
@@ -544,10 +549,10 @@ static void att_wait_end(park_table_t *t, park_entry_t *e) {
   if (t->att_w >= 0) (void)park_att_leave((uint16_t)(e->preq >> 32), (uint32_t)e->preq, t->att_w);
 }
 
-void park_release(park_table_t *t, park_entry_t *e) {
+void park_release_at(park_table_t *t, park_entry_t *e, int64_t now_ms) {
   if (!t->e || e < t->e || e >= t->e + t->cap || e->state == PARK_FREE) return;
   if (e->cold_req) {
-    cold_leave(t, e);
+    cold_leave(t, e, now_ms);
     e->cold_req = 0;
   }
   if (e->pend) pend_abandon(t, e);
@@ -567,6 +572,8 @@ void park_release(park_table_t *t, park_entry_t *e) {
   e->pend = PARK_PEND_NONE;
   t->free_idx[t->nfree++] = (uint32_t)(e - t->e);
 }
+
+void park_release(park_table_t *t, park_entry_t *e) { park_release_at(t, e, -1); }
 
 bool park_cancel_tcp(park_table_t *t, int32_t idx, uint32_t gen) {
   park_entry_t *e = park_get(t, idx, gen);
@@ -929,8 +936,8 @@ bool park_attach_room(int w) {
 
 /* 0.7 plan A C8: the attach requests that a query waits for, queued and not taken yet: every request of a worker's ring (a parked query, claimed or not, a cold name, an adopt) and the any-slots of
  * priority 0 and 1 (a thread that cannot name the zone's id); not the engine's background attaches (priority 2, any-slots only).  One increment before the release store that publishes a request, one
- * decrement right after the compare-and-swap that takes it, so a take always follows its increment.  A request that lost its waiters (park-timeout, a worker gave up) stays counted until a store
- * thread takes it: no waiter record says when the last one left (dns_park.h).  Signed: a bug shows as a value below 0, not a wrap. */
+ * decrement right after the compare-and-swap that takes it (or cancels it in cold_leave() for a cold name), so a take/cancel always follows its increment.  Non-cold requests that lost their waiters
+ * stay counted until a store thread takes them (dns_park.h).  Signed: a bug shows as a value below 0, not a wrap. */
 static _Atomic int64_t g_att_fg;
 static _Atomic int64_t g_att_cold_fg;                    /* 0.7 (flake 137): live PARK_ATT_COLD requests in worker rings (subset of g_att_fg) */
 static _Atomic uint64_t g_att_bg_requests, g_att_fg_drift;
@@ -1187,7 +1194,11 @@ int park_cold_ask(park_table_t *t, int32_t idx, int sid, const char *view, const
 
 /* 0.7 (flake 137 review): pass the cold request of entry e to o, a query waiting for the same key (pend_abandon() or cold_leave()).  Writes o's own view and name into o's cold slot first so a
  * store thread always walks o's name (not an older entry's or a lookup's empty slot), then pushes or leaves it pending if the ring is full. */
-static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o) {
+static uint32_t cold_cap_of(int w) {
+  return (w >= 0 && w < PARK_MAX_WORKERS) ? atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) : 0;
+}
+
+static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o, int64_t now_ms) {
   const int w = t->att_w;
   const cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
   const uint32_t ei = (uint32_t)(e - t->e);
@@ -1195,20 +1206,21 @@ static bool cold_pass(park_table_t *t, const park_entry_t *e, park_entry_t *o) {
   const int sid = (int)(uint16_t)(atomic_load_explicit(&tab[ei].w[0], memory_order_relaxed) >> 16);
   const int32_t oi = (int32_t)(o - t->e);
   if (!cold_slot_put(t, oi, sid, park_entry_view(o), park_entry_zone(o))) return false;
-  if (!park_cold_push(t, oi)) park_pending_set(t, o, PARK_PEND_COLD, 0, 0);
+  if (!(now_ms >= 0 ? park_cold_push_at(t, oi, now_ms) : park_cold_push(t, oi))) park_pending_set(t, o, PARK_PEND_COLD, 0, 0);
   return true;
 }
 
-/* 0.7 (flake 137): entry e (which made a cold request) is leaving (park_release()).  If its slot in the worker's attach ring still holds e's live request, take it back with a single CAS
+/* 0.7 (flake 137): entry e (which made a cold request) is leaving (park_release_at()).  If its slot in the worker's attach ring still holds e's live request, take it back with a single CAS
  * (a store thread that took it first wins):
  *   - if another query still waits for the same key (none already carrying its own cold request), hand the request over to the waiter with the latest limit (cold_pass(), g_cold_rejoin);
- *   - if nobody waits, drop the slot unwalked (g_cold_dead), so dead cold requests are removed immediately on timeout/cancel and never linger at the ring's tail or inflate g_att_fg.
- * Fast path (99.9% of answered queries): slot is already 0 and bucket is empty -> one acquire load, no CAS, no clock read. */
-static void cold_leave(park_table_t *t, park_entry_t *e) {
+ *   - if nobody waits (or no waiter fits the worker's cold table), drop the slot unwalked (g_cold_dead), so dead cold requests are removed immediately on timeout/cancel and never linger at the ring's tail or inflate g_att_fg.
+ * Fast path (answered queries, TCP cancel with no same-key joiner): slot is already 0 and no same-key waiter exists -> no CAS, no clock_gettime().  now_ms < 0 reads att_now_ms() lazily only if needed. */
+static void cold_leave(park_table_t *t, park_entry_t *e, int64_t now_ms) {
   const int w = t->att_w;
   const cold_slot_t *tab = w >= 0 && w < PARK_MAX_WORKERS ? atomic_load_explicit(&g_cold[w], memory_order_acquire) : NULL;
+  const uint32_t ccap = tab ? atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed) : 0;
   const uint32_t ei = (uint32_t)(e - t->e);
-  if (!tab || ei >= atomic_load_explicit(&g_cold_cap[w], memory_order_relaxed)) return;
+  if (!tab || ei >= ccap) return;
   const uint64_t seq = atomic_load_explicit(&tab[ei].seq, memory_order_relaxed);
   const uint16_t sid = (uint16_t)(atomic_load_explicit(&tab[ei].w[0], memory_order_relaxed) >> 16);
   const uint64_t want = cold_word((int32_t)ei, seq, sid);
@@ -1222,7 +1234,6 @@ static void cold_leave(park_table_t *t, park_entry_t *e) {
     }
   }
   const uint32_t bhead = t->bucket[e->key & t->bmask];
-  if (!back && (bhead == 0 || att_stamp_age_ms(e->cold_t, att_now_ms()) <= PARK_COLD_DEAD_MS)) return;
   park_entry_t *to = NULL;
   for (uint32_t r = bhead; r; r = ENT(t, r)->hnext) {
     park_entry_t *o = ENT(t, r);
@@ -1231,10 +1242,15 @@ static void cold_leave(park_table_t *t, park_entry_t *e) {
       to = NULL;
       break;
     }
-    if (o->pend == PARK_PEND_NONE && (!to || o->limit_ms > to->limit_ms)) to = o;
+    if (o->pend == PARK_PEND_NONE && (uint32_t)(o - t->e) < ccap && (!to || o->limit_ms > to->limit_ms)) to = o;
   }
-  if (to) {
-    if (cold_pass(t, e, to)) atomic_fetch_add_explicit(&g_cold_rejoin, 1, memory_order_relaxed);
+  if (!back) {
+    if (!to) return;
+    if (now_ms < 0) now_ms = att_now_ms();
+    if (att_stamp_age_ms(e->cold_t, now_ms) <= PARK_COLD_DEAD_MS) return;
+  }
+  if (to && cold_pass(t, e, to, now_ms)) {
+    atomic_fetch_add_explicit(&g_cold_rejoin, 1, memory_order_relaxed);
   } else if (back) {
     atomic_fetch_add_explicit(&g_cold_dead, 1, memory_order_relaxed);
   }
@@ -1419,8 +1435,8 @@ static bool att_slot_take(att_ring_t *r, uint32_t p, uint64_t *v) {
   return false;
 }
 
-/* nobody waits for the request v: it was made with the zone's claim and the claim is gone (dns_park.h park_attach_claimed()).  (0.7: a cold name's walk has no claim and is never dropped here: its
- * query waits for it until its park-timeout; the overload is decided before the walk is asked for, park_cold_admit()) */
+/* nobody waits for the request v: it was made with the zone's claim and the claim is gone (dns_park.h park_attach_claimed()).  (0.7: a cold name's walk has no claim; dead cold requests are
+ * cancelled in park_release() -> cold_leave() and, if a worker was starved past PARK_COLD_DEAD_MS, dropped by att_cold_dead() in att_ring_take()) */
 static bool att_nobody_waits(uint64_t v) {
   const uint16_t sv = (uint16_t)(v >> 32);
   uint32_t set;

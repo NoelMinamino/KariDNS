@@ -2177,24 +2177,22 @@ static void test_cold_admission_and_cancel(void) {
     CHECK(park_test_cold_fg_count() == 1);
     CHECK(park_attach_next(&q) && q.cold && strcmp(q.zone, "join.test.") == 0);
     CHECK(!park_attach_next(&q));
-    /* w2 was taken alive -> releasing w2 while w1 waits does NOT re-push */
-    struct timespec ts_;
-    clock_gettime(CLOCK_MONOTONIC, &ts_);
-    const int64_t real_now = (int64_t)ts_.tv_sec * 1000 + ts_.tv_nsec / 1000000;
-    const int32_t m2 = park_udp(&t, real_now, 800, "default", "alive.test.", 5, &ipc, pay, 40);
-    const int32_t w3 = park_udp(&t, real_now, 800, "default", "alive.test.", 5, &ipc, pay, 40);
-    CHECK(m2 >= 0 && w3 >= 0 && park_cold_ask_at(&t, m2, 7, "default", "alive.test.", true, real_now) == 1);
-    CHECK(park_attach_next_at(&q, real_now + 4) && q.cold && strcmp(q.zone, "alive.test.") == 0);
-    park_release(&t, &t.e[m2]);
-    CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next_at(&q, real_now + 8));
+    /* w2 was taken alive -> releasing m2 while w3 waits does NOT re-push (deterministic clock: no >1 s wall-clock flake) */
+    const int64_t t_base = 30500;
+    const int32_t m2 = park_udp(&t, t_base, 800, "default", "alive.test.", 5, &ipc, pay, 40);
+    const int32_t w3 = park_udp(&t, t_base, 800, "default", "alive.test.", 5, &ipc, pay, 40);
+    CHECK(m2 >= 0 && w3 >= 0 && park_cold_ask_at(&t, m2, 7, "default", "alive.test.", true, t_base) == 1);
+    CHECK(park_attach_next_at(&q, t_base + 4) && q.cold && strcmp(q.zone, "alive.test.") == 0);
+    park_release_at(&t, &t.e[m2], t_base + 8);
+    CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next_at(&q, t_base + 12));
     /* late worker after dead drop -> re-pushes for remaining waiter */
-    const int32_t m3 = park_udp(&t, real_now - 1200, 800, "default", "late.test.", 5, &ipc, pay, 40);
-    const int32_t w4 = park_udp(&t, real_now, 800, "default", "late.test.", 5, &ipc, pay, 40);
-    CHECK(m3 >= 0 && w4 >= 0 && park_cold_ask_at(&t, m3, 7, "default", "late.test.", true, real_now - 1200) == 1);
-    CHECK(!park_attach_next_at(&q, real_now));
-    park_release(&t, &t.e[m3]);
+    const int32_t m3 = park_udp(&t, t_base, 800, "default", "late.test.", 5, &ipc, pay, 40);
+    const int32_t w4 = park_udp(&t, t_base + 1200, 800, "default", "late.test.", 5, &ipc, pay, 40);
+    CHECK(m3 >= 0 && w4 >= 0 && park_cold_ask_at(&t, m3, 7, "default", "late.test.", true, t_base) == 1);
+    CHECK(!park_attach_next_at(&q, t_base + 1200));
+    park_release_at(&t, &t.e[m3], t_base + 1204);
     CHECK(park_cold_rejoin_count() == rj0 + 2 && t.e[w4].cold_req == 1);
-    CHECK(park_attach_next_at(&q, real_now + 4) && q.cold && strcmp(q.zone, "late.test.") == 0);
+    CHECK(park_attach_next_at(&q, t_base + 1208) && q.cold && strcmp(q.zone, "late.test.") == 0);
     /* pend_abandon finding 4: pending PARK_PEND_COLD passes to waiter whose slot held an older name */
     for (int i = 0; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid_at(25, 6, (uint32_t)i, false, 31000));
     const int32_t pm = park_udp(&t, 31000, 800, "default", "pend.test.", 5, &ipc, pay, 40);

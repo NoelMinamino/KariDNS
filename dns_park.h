@@ -199,6 +199,7 @@ uint32_t park_expire(park_table_t *t, int64_t now_ms);
 /* The oldest entry that is READY or TIMEOUT, NULL when there is none.  The caller serves it and calls park_release() (which takes it off the list). */
 park_entry_t *park_next_done(park_table_t *t);
 void park_release(park_table_t *t, park_entry_t *e);
+void park_release_at(park_table_t *t, park_entry_t *e, int64_t now_ms);   /* (the same with an explicit monotonic clock for deterministic tests; now_ms < 0 reads the clock lazily) */
 /* The connection was closed (or handed to another thread): drop its entry, if the handle (park_tcp()'s index and the entry's generation) still names it.  true when there was one. */
 bool park_cancel_tcp(park_table_t *t, int32_t idx, uint32_t gen);
 /* Milliseconds until the first deadline (not before it: a slot of the wheel that holds a later one is reported too), 0 when it is past, -1 when nothing waits. */
@@ -437,8 +438,8 @@ void park_attach_set_threads(uint32_t n);
 void park_attach_note_work(bool cold, uint32_t jobs, int64_t dt_ns);
 void park_attach_note_work_at(bool cold, uint32_t jobs, int64_t dt_ns, int64_t now_ms);
 /* 0.7 (plan A): the attach side of the foreground pressure of the fill (dns_db_ingest.c): the attach requests that a query waits for, queued and not taken yet (C8: a counter; the engine's background
- * attaches of priority 2 are not counted; a request whose query left, at park-timeout or when its worker gave up, is counted until a store thread takes it, which is within PARK_ATT_BEHIND_MS while the
- * store threads are not behind: no record says when the last waiter of a request left) and whether the store threads are behind on some ring (the test of park_cold_admit(), PARK_ATT_BEHIND_MS) */
+ * attaches of priority 2 are not counted; cold requests are decremented immediately on cancel in cold_leave(), while other requests whose query left stay counted until a store thread takes them)
+ * and whether the store threads are behind on some ring (the test of park_cold_admit(), PARK_ATT_BEHIND_MS) */
 void park_fg_attach(uint32_t *att, bool *behind);
 bool park_fg_waiting(void);                     /* (an attach that a query waits for is queued: the bulk checkpoint's slowdown, store_set_ck_slow_fn()) */
 bool park_fg_drift_check(int64_t now_ms);       /* (a store thread about to sleep with nothing pending: true when the counter stayed above 0 for 10 s, the first time) */
