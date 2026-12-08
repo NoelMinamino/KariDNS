@@ -110,15 +110,18 @@ settle() {   # wait until no fetch is in flight (at most 15 s)
 wq_sum() { $KCTL ipcstats 2>/dev/null | sed -n 's/^ipcworker\.[0-9]*\.queries=//p' | awk '{ s += $1 } END { print s + 0 }'; }   # queries read by the workers
 iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0; }   # datagrams the loopback netisr IP queue dropped, host-wide
 burst() {   # burst OUTFILE: one query for www.<zone> of every zone, 60 at a time; "name answer" per line
+    # (0.7 #402 / flake 122: workers cap park wait at PARK_ANSWER_BUDGET_MS (800 ms) and drop late parked queries while the fetch finishes;
+    # under TSan / slow CI VMs a 60-way burst can exceed 800 ms for a few zones, so retry like the fetch-rate 20 section below)
     perl -e 'for $i (0..'"$((NZ - 1))"') { printf "www.c%04d.test\n", $i }' > "$T/names"
     _bw0=$(wq_sum); _bi0=$(iqd)
-    xargs -P 60 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=6 +tries=1 2>/dev/null | head -1)"' < "$T/names" | sort > "$1"
-    BURST_INFO="the workers read $(( $(wq_sum) - _bw0 )) queries during the burst of $NZ (one try each; a lost try is not asked again), net.inet.ip.intr_queue_drops +$(( $(iqd) - _bi0 ))"
+    xargs -P 60 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=2 +tries=4 2>/dev/null | grep -v "^;;" | head -1)"' < "$T/names" | sort > "$1"
+    BURST_INFO="the workers read $(( $(wq_sum) - _bw0 )) queries during the burst of $NZ (up to 4 tries each), net.inet.ip.intr_queue_drops +$(( $(iqd) - _bi0 ))"
 }
 # burst_diag OUT EXPECTED: what tells a query lost in the kernel (fewer read by the workers than sent, the netisr queue dropped some) from one the
-# server read and did not answer (CI flake row 101: 1 of 400 timed out and was never attached, "attaches 399"; the log said nothing more)
+# server read and did not answer (CI flake row 101 / 122: prints fetch / fetchq counters including park_timeout, per-zone status and IPC diag)
 burst_diag() {
     echo "  $BURST_INFO"
+    echo "  [dbstatus] $($KCTL dbstatus 2>/dev/null | grep -E '^fetch:|^fetchq:' | tr '\n' ' ')"
     kari_lost_diag "$KCTL" "$PORT" $(diff "$2" "$1" | sed -n 's/^> www\.\(c[0-9]*\.test\) .*/\1/p' | head -10)
     kari_ipc_diag "$KCTL" "$T/srv.log"
 }

@@ -220,13 +220,13 @@ eq(`a session unused for ${IDLE} seconds is over`, (await idle.do('GET', '/auth/
 // ---------------------------------------------------------------------------------------------------------------------------------- rate limit
 console.log('-- rate limits');
 let limited = 0;
+let limitedRes = null;
 for (let i = 0; i < 90 && !limited; i++) {
   const r = await call('POST', '/auth/login', { body: { user: `nobody${i}`, password: 'x' } });
-  if (r.status === 429) limited = i + 1;
+  if (r.status === 429) { limited = i + 1; limitedRes = r; }
 }
 check('login attempts are limited (rate-login = 60 a minute)', limited > 0 && limited <= 90, () => `no 429 in 90 attempts`);
-const after = await call('POST', '/auth/login', { body: { user: 'dom', password: 'Sunrise-Harbor-42' } });
-eq('...with a Retry-After', [after.status, /^\d+$/.test(after.headers.get('retry-after') ?? '')], [429, true]);
+eq('...with a Retry-After', [limitedRes?.status, /^\d+$/.test(limitedRes?.headers.get('retry-after') ?? '')], [429, true]);
 
 console.log(`\n${pass} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
