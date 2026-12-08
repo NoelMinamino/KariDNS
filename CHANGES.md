@@ -13,7 +13,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
-- **Zone files: BIND's SVCB checks and the dohpath rules refuse the zone** (#PR): an SVCB (not HTTPS) in AliasMode with SvcParams
+- **Zone files: BIND's SVCB checks and the dohpath rules refuse the zone** (#431): an SVCB (not HTTPS) in AliasMode with SvcParams
   (`x SVCB 0 h.example. alpn=h2`; it loaded with no word), an SVCB of a DNS server (`_dns.<name>`) without `alpn`, or without `dohpath`
   when its alpn names HTTP, and a `dohpath` / `key7` that is not a relative URI template with the variable `dns` (RFC 9460 2.4.2, RFC 9461
   4.1, 5) are errors of their line now, as named-checkzone refuses them (`check-svcb`, on by default; KariDNS's `check-svcb` option does not
@@ -409,7 +409,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   file) refuses a name that does not end in an unescaped '.', and a SIG / RRSIG signer, NSEC next name or DSYNC target that ends in an escaped
   '.' (`a\.`) gets its final dot when written.
 
-- **Zone parser: BIND parity 2, dohpath, DNSSEC mnemonics, CSYNC, check-svcb, ech** (#PR; named-compilezone / named-checkzone 9.20.31
+- **Zone parser: BIND parity 2, dohpath, DNSSEC mnemonics, CSYNC, check-svcb, ech** (#431; named-compilezone / named-checkzone 9.20.31
   checked on each case):
   - `dohpath=` (RFC 9461 5) was refused as an unknown key; it is read by name, and a `dohpath` / `key7` value (also from `\#` and the wire) is
     checked as BIND checks it: a URI template that begins with `/`, UTF-8 (no overlong form, nothing above U+10FFFF), `%` with two hex
