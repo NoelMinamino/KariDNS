@@ -1419,6 +1419,9 @@ static void test_fg_attach(void) {
  * order and past PARK_ATT_BEHIND_MS (newest first), full rings; after every step the count is never below 0 and every 16 steps it equals the recount, and it is 0 when the rings are drained */
 extern int64_t park_test_fg_recount(void);
 extern int64_t park_test_fg_count(void);
+extern int64_t park_test_cold_fg_recount(void);
+extern int64_t park_test_cold_fg_count(void);
+extern void park_test_turn_newest(void);
 static uint64_t fgm_rand(uint64_t *x) { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; return *x; }
 static _Atomic bool g_fgt_stop;
 static _Atomic int g_fgt_any_ok;
@@ -1484,13 +1487,14 @@ static void test_fg_count(void) {
     if (c < 0 && neg < 0) neg = step;
     if (step % 16 == 15 && bad < 0) {                                  /* (a recount every 16 steps: a count that went wrong stays wrong, and a recount costs a scan of the rings) */
       const int64_t rc = park_test_fg_recount();
-      if (c != rc) { bad = step; badc = c; badr = rc; }
+      const int64_t cc = park_test_cold_fg_count(), crc = park_test_cold_fg_recount();
+      if (c != rc || cc != crc) { bad = step; badc = c != rc ? c : cc; badr = c != rc ? rc : crc; }
     }
   }
   if (bad >= 0 || neg >= 0) printf("  seed %#llx: count %lld against the recount %lld at step %ld; below 0 at step %ld\n", (unsigned long long)seed, (long long)badc, (long long)badr, bad, neg);
   CHECK(bad < 0 && neg < 0);
   while (park_attach_next_at(&q, now)) {}
-  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0);
+  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0 && park_test_cold_fg_count() == 0 && park_test_cold_fg_recount() == 0);
   /* threads: 8 producers on their own rings (the workers), one of queries' and one of background any-slots, 4 consumers (the store threads); drained at the end: 0 */
   atomic_store(&g_fga_stop, false);
   atomic_store(&g_fgt_stop, false);
@@ -1512,7 +1516,7 @@ static void test_fg_count(void) {
   for (int i = 0; i < 4; i++) pthread_join(cons[i], NULL);
   while (park_attach_next(&q)) {}
   if (park_test_fg_count() != 0 || park_test_fg_recount() != 0) printf("  after the threads: count %lld, recount %lld\n", (long long)park_test_fg_count(), (long long)park_test_fg_recount());
-  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0);
+  CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0 && park_test_cold_fg_count() == 0 && park_test_cold_fg_recount() == 0);
   CHECK(atomic_load(&g_fgt_any_ok) > 0);
   /* the drift check: 0 resets it; above 0 at two sleeps 10 s apart is one drift, said once */
   park_fg_counts(&wt0, &bg0, &dr0);
@@ -2091,6 +2095,255 @@ static void test_wake_ring_lock(void) {
   CHECK(!atomic_load(&g_wl_ring.plock));
 }
 
+/* 0.7 (flake 137): exact cold-request cancel/hand-over in park_release(), 2-class depth-bounded admission, future-stamp protection, and concurrent TSan stress */
+static _Atomic bool g_ca_stop;
+static void *ca_consumer(void *arg) {
+  (void)arg;
+  park_attach_req_t q;
+  while (!atomic_load(&g_ca_stop)) {
+    if (park_attach_next(&q)) park_attach_note_work(q.cold, 1, 2000000);
+    else sched_yield();
+  }
+  return NULL;
+}
+
+static void test_cold_admission_and_cancel(void) {
+  printf("[cold admission: exact cancel, joiner hand-over, 2-class depth bound, future-stamp guard, TSan]\n");
+  park_attach_req_t q;
+  while (park_attach_next_at(&q, 0)) {}
+  park_attach_set_threads(0);
+  park_table_t t;
+  CHECK(park_init(&t, 1024));
+  park_set_worker(&t, 25);
+  uint8_t pay[64];
+  memset(pay, 0x3C, sizeof(pay));
+  udp_ipc_t ipc = mk_ipc(5);
+
+  /* 1. Exact cancel on park_release() (flake 137): timed-out cold requests leave the ring immediately, zero leftover walks, calm phase admits */
+  {
+    const uint64_t d0 = park_cold_dead_count();
+    for (int i = 0; i < 100; i++) {
+      char zn[64];
+      snprintf(zn, sizeof(zn), "burst%d.test.", i);
+      const int32_t idx = park_udp(&t, 10000, 800, "default", zn, 5, &ipc, pay, 40);
+      CHECK(idx >= 0 && park_cold_ask_at(&t, idx, 7, "default", zn, true, 10000) == 1);
+      CHECK(t.e[idx].cold_req == 1);
+    }
+    CHECK(park_test_fg_count() == 100 && park_test_cold_fg_count() == 100);
+    CHECK(!park_cold_admit_at(&t, 10000 + PARK_ATT_BEHIND_MS + 100));
+    CHECK(park_expire(&t, 10800) == 100);
+    park_entry_t *e;
+    while ((e = park_next_done(&t))) park_release(&t, e);
+    CHECK(park_cold_dead_count() == d0 + 100);
+    CHECK(park_test_fg_count() == 0 && park_test_cold_fg_count() == 0);
+    CHECK(park_cold_admit_at(&t, 10804));
+    CHECK(!park_attach_next_at(&q, 10804) && !park_attach_pending());
+  }
+
+  /* 2. Future-stamp guard (requirement d: half 1999/2000): push stamped ahead of consumer now_ms (4 ms tick crossing or preemption) is age 0, never dropped as dead */
+  {
+    const uint64_t d0 = park_cold_dead_count();
+    const int32_t i1 = park_udp(&t, 20004, 800, "default", "tick4.test.", 5, &ipc, pay, 40);
+    const int32_t i2 = park_udp(&t, 21000, 800, "default", "preempt1s.test.", 5, &ipc, pay, 40);
+    CHECK(i1 >= 0 && i2 >= 0);
+    CHECK(park_cold_ask_at(&t, i1, 7, "default", "tick4.test.", true, 20004) == 1);
+    CHECK(park_cold_ask_at(&t, i2, 7, "default", "preempt1s.test.", true, 21000) == 1);
+    /* consumer read now_ms = 20000 before worker pushed at 20004 / 21000 */
+    CHECK(park_attach_next_at(&q, 20000) && q.cold && strcmp(q.zone, "tick4.test.") == 0);
+    CHECK(park_attach_next_at(&q, 20000) && q.cold && strcmp(q.zone, "preempt1s.test.") == 0);
+    CHECK(park_cold_dead_count() == d0);
+    park_release(&t, &t.e[i1]);
+    park_release(&t, &t.e[i2]);
+    /* genuine > PARK_COLD_DEAD_MS (starved worker): still dropped unwalked by store thread */
+    const int32_t i3 = park_udp(&t, 20000, 800, "default", "starved.test.", 5, &ipc, pay, 40);
+    CHECK(i3 >= 0 && park_cold_ask_at(&t, i3, 7, "default", "starved.test.", true, 20000) == 1);
+    CHECK(!park_attach_next_at(&q, 20000 + PARK_COLD_DEAD_MS + 8));
+    CHECK(park_cold_dead_count() == d0 + 1 && park_test_cold_fg_count() == 0);
+    park_release(&t, &t.e[i3]);
+  }
+
+  /* 3. Joiner hand-over (requirement c): maker leaves while queued -> picks waiter with latest limit_ms and writes waiter's own name; taken alive -> no re-push; pend_abandon rewrites slot */
+  {
+    const uint64_t rj0 = park_cold_rejoin_count();
+    const int32_t m = park_udp(&t, 30000, 800, "default", "join.test.", 5, &ipc, pay, 40);
+    const int32_t w1 = park_udp(&t, 30100, 800, "default", "join.test.", 5, &ipc, pay, 40);
+    const int32_t w2 = park_udp(&t, 30500, 800, "default", "join.test.", 5, &ipc, pay, 40);
+    CHECK(m >= 0 && w1 >= 0 && w2 >= 0);
+    /* dirty w2's cold slot first (simulating reuse from an older query or lookup wait, finding 4) */
+    CHECK(park_cold_ask_at(&t, w2, 7, "default", "wrong.test.", false, 30000) == 1);
+    CHECK(park_cold_ask_at(&t, m, 7, "default", "join.test.", true, 30000) == 1);
+    park_release(&t, &t.e[m]);
+    CHECK(park_cold_rejoin_count() == rj0 + 1 && t.e[w2].cold_req == 1 && t.e[w1].cold_req == 0);
+    CHECK(park_test_cold_fg_count() == 1);
+    CHECK(park_attach_next(&q) && q.cold && strcmp(q.zone, "join.test.") == 0);
+    CHECK(!park_attach_next(&q));
+    /* w2 was taken alive -> releasing w2 while w1 waits does NOT re-push */
+    struct timespec ts_;
+    clock_gettime(CLOCK_MONOTONIC, &ts_);
+    const int64_t real_now = (int64_t)ts_.tv_sec * 1000 + ts_.tv_nsec / 1000000;
+    const int32_t m2 = park_udp(&t, real_now, 800, "default", "alive.test.", 5, &ipc, pay, 40);
+    const int32_t w3 = park_udp(&t, real_now, 800, "default", "alive.test.", 5, &ipc, pay, 40);
+    CHECK(m2 >= 0 && w3 >= 0 && park_cold_ask_at(&t, m2, 7, "default", "alive.test.", true, real_now) == 1);
+    CHECK(park_attach_next_at(&q, real_now + 4) && q.cold && strcmp(q.zone, "alive.test.") == 0);
+    park_release(&t, &t.e[m2]);
+    CHECK(park_cold_rejoin_count() == rj0 + 1 && !park_attach_next_at(&q, real_now + 8));
+    /* late worker after dead drop -> re-pushes for remaining waiter */
+    const int32_t m3 = park_udp(&t, real_now - 1200, 800, "default", "late.test.", 5, &ipc, pay, 40);
+    const int32_t w4 = park_udp(&t, real_now, 800, "default", "late.test.", 5, &ipc, pay, 40);
+    CHECK(m3 >= 0 && w4 >= 0 && park_cold_ask_at(&t, m3, 7, "default", "late.test.", true, real_now - 1200) == 1);
+    CHECK(!park_attach_next_at(&q, real_now));
+    park_release(&t, &t.e[m3]);
+    CHECK(park_cold_rejoin_count() == rj0 + 2 && t.e[w4].cold_req == 1);
+    CHECK(park_attach_next_at(&q, real_now + 4) && q.cold && strcmp(q.zone, "late.test.") == 0);
+    /* pend_abandon finding 4: pending PARK_PEND_COLD passes to waiter whose slot held an older name */
+    for (int i = 0; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid_at(25, 6, (uint32_t)i, false, 31000));
+    const int32_t pm = park_udp(&t, 31000, 800, "default", "pend.test.", 5, &ipc, pay, 40);
+    const int32_t pw = park_udp(&t, 31000, 800, "default", "pend.test.", 5, &ipc, pay, 40);
+    CHECK(pm >= 0 && pw >= 0);
+    CHECK(park_cold_ask_at(&t, pw, 7, "default", "stale_other.test.", false, 31000) == 1);
+    CHECK(park_cold_ask_at(&t, pm, 7, "default", "pend.test.", true, 31000) == 0);
+    park_pending_set(&t, &t.e[pm], PARK_PEND_COLD, 0, 0);
+    park_release(&t, &t.e[pm]);
+    CHECK(t.e[pw].pend == PARK_PEND_COLD);
+    while (park_attach_next_at(&q, 31000)) {}
+    CHECK(park_cold_push_at(&t, pw, 31000));
+    park_pending_done(&t, &t.e[pw]);
+    CHECK(park_attach_next_at(&q, 31000) && q.cold && strcmp(q.zone, "pend.test.") == 0);
+    park_release(&t, &t.e[pw]);
+    park_release(&t, &t.e[w1]);
+    park_release(&t, &t.e[w2]);
+    park_release(&t, &t.e[w3]);
+    park_release(&t, &t.e[w4]);
+  }
+
+  /* 4. 2-class depth-bounded admission (requirement b: bursty arrival < 300 ms behind a starved router) */
+  {
+    park_attach_set_threads(2);
+    const int64_t T0 = 100000;
+    /* warm up class 1 (cold walk = 2 ms) and class 0 (warm attach = 50 us) */
+    for (int i = 0; i < 16; i++) {
+      park_attach_note_work_at(true, 1, 2000000, T0);
+      park_attach_note_work_at(false, 1, 50000, T0);
+    }
+    /* push 300 cold requests ALL at T0 (age = 0 ms): 300 * 2000 us = 600 ms <= 2 * 300 ms -> still admits */
+    int32_t ids[310];
+    for (int i = 0; i < 300; i++) {
+      char zn[64];
+      snprintf(zn, sizeof(zn), "d%d.test.", i);
+      ids[i] = park_udp(&t, T0, 800, "default", zn, 5, &ipc, pay, 40);
+      CHECK(ids[i] >= 0 && park_cold_ask_at(&t, ids[i], 7, "default", zn, true, T0) == 1);
+    }
+    CHECK(park_cold_admit_at(&t, T0));
+    /* #301 pushes queued cold work to 602 ms > 600 ms -> sheds immediately at age 0 ms! */
+    ids[300] = park_udp(&t, T0, 800, "default", "d300.test.", 5, &ipc, pay, 40);
+    CHECK(ids[300] >= 0 && park_cold_ask_at(&t, ids[300], 7, "default", "d300.test.", true, T0) == 1);
+    uint64_t a0, st0, sh0, a1, st1, sh1;
+    park_cold_counts(&a0, &st0, &sh0);
+    CHECK(!park_cold_admit_at(&t, T0));
+    park_cold_counts(&a1, &st1, &sh1);
+    CHECK(sh1 == sh0 + 1);
+    uint32_t att = 0;
+    bool behind = false;
+    park_fg_attach_at(&att, &behind, T0);
+    CHECK(att == 301 && behind);
+    /* release 1 -> 300 -> admits again immediately */
+    park_release(&t, &t.e[ids[300]]);
+    CHECK(park_cold_admit_at(&t, T0));
+    /* outlier resistance: a single 500 ms scheduling stall must not collapse admission for 100 queued requests */
+    for (int i = 100; i < 300; i++) park_release(&t, &t.e[ids[i]]);
+    park_attach_note_work_at(true, 1, 500000000, T0 + 10);
+    CHECK(park_cold_admit_at(&t, T0 + 10));
+    for (int i = 0; i < 100; i++) park_release(&t, &t.e[ids[i]]);
+    CHECK(park_test_fg_count() == 0 && park_test_cold_fg_count() == 0);
+    /* fast warm attaches (50 us) do not pollute cold service time, nor falsely shed when 500 fast attaches wait */
+    park_attach_set_threads(0);
+    park_attach_set_threads(2);
+    for (int i = 0; i < 16; i++) {
+      park_attach_note_work_at(true, 1, 2000000, T0);
+      park_attach_note_work_at(false, 1, 50000, T0);
+    }
+    for (int i = 0; i < 500; i++) CHECK(park_attach_zid_at(25, 7, (uint32_t)(1000 + i), false, T0));
+    CHECK(park_cold_admit_at(&t, T0));                                /* 500 * 50 us = 25 ms << 600 ms */
+    while (park_attach_next_at(&q, T0)) {}
+    /* slow non-cold attaches (2 ms) DO trigger behind when 301 wait */
+    park_attach_set_threads(0);
+    park_attach_set_threads(2);
+    for (int i = 0; i < 16; i++) park_attach_note_work_at(false, 1, 2000000, T0);
+    for (int i = 0; i < 301; i++) CHECK(park_attach_zid_at(25, 7, (uint32_t)(2000 + i), false, T0));
+    CHECK(!park_cold_admit_at(&t, T0));
+    while (park_attach_next_at(&q, T0)) {}
+    /* TTL expiry: > 30 s silence forgets stale latency */
+    for (int i = 0; i < 301; i++) CHECK(park_attach_zid_at(25, 7, (uint32_t)(3000 + i), false, T0 + 35000));
+    CHECK(park_cold_admit_at(&t, T0 + 35000));
+    while (park_attach_next_at(&q, T0 + 35000)) {}
+    /* no-deadlock invariant: even with 500 ms service time, fg <= thr (2) still admits */
+    park_attach_set_threads(0);
+    park_attach_set_threads(2);
+    for (int i = 0; i < 20; i++) park_attach_note_work_at(true, 1, 500000000, T0);
+    CHECK(park_attach_zid_at(25, (uint16_t)(PARK_ATT_COLD | 7), 1, false, T0));
+    CHECK(park_attach_zid_at(25, (uint16_t)(PARK_ATT_COLD | 7), 2, false, T0));
+    CHECK(park_cold_admit_at(&t, T0));
+    while (park_attach_next_at(&q, T0)) {}
+    park_attach_set_threads(0);
+  }
+
+  /* 5. Defense-in-depth att_ring_behind(): hole after lost request, > 64 lost requests, lost without recent in-time take */
+  {
+    const int64_t T = 200000;
+    CHECK(park_attach_zid_at(25, (uint16_t)(PARK_ATT_COLD | 7), 1, false, T));
+    CHECK(park_attach_zid_at(25, 7, 2, false, T));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, T + 400) && q.zid == 2);            /* newest-first leaves a hole behind the cold slot */
+    CHECK(park_attach_zid_at(25, 7, 3, false, T + 450));
+    CHECK(!park_cold_admit_at(&t, T + 900));                          /* hole skipped, zid 3 is 450 ms old -> behind */
+    while (park_attach_next_at(&q, T + 2000)) {}
+    /* 70 lost cold requests followed by a live behind request -> scan limit says behind */
+    for (int i = 0; i < 70; i++) CHECK(park_attach_zid_at(25, (uint16_t)(PARK_ATT_COLD | 7), (uint32_t)i, false, T));
+    CHECK(park_attach_zid_at(25, 7, 999, false, T + 450));
+    CHECK(!park_cold_admit_at(&t, T + 900));
+    while (park_attach_next_at(&q, T + 2000)) {}
+    /* single lost cold request with NO recent in-time take -> behind; after an in-time take -> looked past */
+    CHECK(park_attach_zid_at(25, (uint16_t)(PARK_ATT_COLD | 7), 1, false, T));
+    CHECK(!park_cold_admit_at(&t, T + 900));
+    CHECK(park_attach_zid_at(25, 7, 50, false, T + 850));
+    park_test_turn_newest();
+    CHECK(park_attach_next_at(&q, T + 900) && q.zid == 50);           /* in-time take (50 ms old) at T + 900 */
+    CHECK(park_cold_admit_at(&t, T + 900));
+    while (park_attach_next_at(&q, T + 2000)) {}
+  }
+
+  /* 6. Concurrent TSan stress: worker pushing & cancelling cold requests while 2 store threads take & report work */
+  {
+    park_attach_set_threads(2);
+    atomic_store(&g_ca_stop, false);
+    pthread_t cth[2];
+    for (int i = 0; i < 2; i++) pthread_create(&cth[i], NULL, ca_consumer, NULL);
+    for (int round = 0; round < 500; round++) {
+      int32_t batch[16];
+      int nb = 0;
+      for (int j = 0; j < 16; j++) {
+        (void)park_cold_admit(&t);
+        char zn[64];
+        snprintf(zn, sizeof(zn), "ts%d_%d.test.", round, j);
+        int32_t idx = park_udp(&t, 500000 + round, 800, "default", zn, 5, &ipc, pay, 40);
+        if (idx >= 0) {
+          (void)park_cold_ask(&t, idx, 7, "default", zn, true);
+          batch[nb++] = idx;
+        }
+      }
+      for (int j = 0; j < nb; j++) park_release(&t, &t.e[batch[j]]);
+    }
+    atomic_store(&g_ca_stop, true);
+    for (int i = 0; i < 2; i++) pthread_join(cth[i], NULL);
+    while (park_attach_next(&q)) {}
+    CHECK(park_test_fg_count() == 0 && park_test_fg_recount() == 0);
+    CHECK(park_test_cold_fg_count() == 0 && park_test_cold_fg_recount() == 0);
+    park_attach_set_threads(0);
+  }
+
+  park_free(&t);
+}
+
 int main(int argc, char **argv) {
   g_self = argv[0];
   if (argc > 1 && strcmp(argv[1], "parkmem") == 0) return park_mem_child();
@@ -2111,6 +2364,7 @@ int main(int argc, char **argv) {
   test_attach_ring();
   test_attach_adopt();
   test_cold_handoff();
+  test_cold_admission_and_cancel();
   test_fg_attach();
   test_fg_count();
   test_attach_shed_order();
