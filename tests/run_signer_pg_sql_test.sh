@@ -203,7 +203,7 @@ await check('0.7: a writer whose transaction began before the signature and comm
     assert.ok(!(await db.catchUp()).includes(B), 'signed at the generation it has: not a change');
     await w.query("INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (\$1, 'www.b.test', 'A', '192.0.2.2', 300, false)", [B]);
     await w.query('COMMIT');
-    const r = (await q('SELECT (z.changed_at <= extract(epoch FROM s.signed_at)) AS older FROM karidns_zone_state z JOIN karidns_signer_state s ON s.domain_id = z.domain_id WHERE z.domain_id = \$1', [B]))[0];
+    const r = (await q('SELECT ((SELECT max(c.changed_at) FROM karidns_changes c WHERE c.domain_id = s.domain_id) <= extract(epoch FROM s.signed_at)) AS older FROM karidns_signer_state s WHERE s.domain_id = \$1', [B]))[0];
     assert.equal(r.older, true, 'by the times the edit is older than the signature (the case of the defect)');
     assert.ok((await db.catchUp()).includes(B), 'the generation moved past signed_generation: the zone is signed again');
     assert.equal(Number((await q('SELECT signed_generation::text AS g FROM karidns_signer_state WHERE domain_id = \$1', [B]))[0].g), g);

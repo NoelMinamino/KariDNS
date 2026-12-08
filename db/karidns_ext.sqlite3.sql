@@ -100,10 +100,12 @@ END;
 
 -- the generation follows the change log: every row the log gets grows the generation of its zone, if the zone still exists (a zone that is deleted loses its
 -- state row and its versions with it: the foreign keys do it when PRAGMA foreign_keys=ON, the second trigger when it is off)
+-- karidns_zone_state.changed_at uses sub-second precision (microsecond scale) to avoid same-second stamp collisions.
+DROP TRIGGER IF EXISTS karidns_changes_generation;
 CREATE TRIGGER IF NOT EXISTS karidns_changes_generation AFTER INSERT ON karidns_changes
 BEGIN
   INSERT INTO karidns_zone_state (domain_id, generation, changed_at)
-    SELECT NEW.domain_id, 1, NEW.changed_at WHERE EXISTS (SELECT 1 FROM domains WHERE id = NEW.domain_id)
+    SELECT NEW.domain_id, 1, CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER) WHERE EXISTS (SELECT 1 FROM domains WHERE id = NEW.domain_id)
     ON CONFLICT (domain_id) DO UPDATE SET generation = generation + 1, changed_at = excluded.changed_at;
 END;
 CREATE TRIGGER IF NOT EXISTS karidns_zone_state_del AFTER DELETE ON domains

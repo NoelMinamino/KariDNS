@@ -194,6 +194,12 @@ else
     [ "$(sq "SELECT count(*) FROM karidns_changes c1 JOIN karidns_changes c2 ON c2.seq > c1.seq WHERE c2.domain_id = 21 AND c1.domain_id = 20")" = "1" ] &&
         pass "seq grows with each change" || fail "seq order"
     [ "$(sq "SELECT count(*) FROM karidns_changes WHERE changed_at > 1700000000")" = "2" ] && pass "changed_at is a unix time" || fail "changed_at"
+    # karidns_zone_state.changed_at uses sub-second (microsecond-scale) resolution
+    zs_t1=$(sq "SELECT changed_at FROM karidns_zone_state WHERE domain_id = 20")
+    sleep 0.02
+    sqf "UPDATE domains SET type = 'MASTER' WHERE id = 20"
+    zs_t2=$(sq "SELECT changed_at FROM karidns_zone_state WHERE domain_id = 20")
+    [ "$zs_t1" -gt 1700000000000000 ] && [ "$zs_t2" -gt "$zs_t1" ] && pass "karidns_zone_state.changed_at has sub-second resolution ($zs_t1 -> $zs_t2)" || fail "zone_state changed_at: $zs_t1 -> $zs_t2"
 
     # the prune trigger, retention 5 instead of 1000000
     sed 's/1000000/5/g' "$EXT" > "$T/ext5.sql"
@@ -378,6 +384,11 @@ else
             psql -X "$PGC" > "$T/pg_notify.out" 2>&1
         grep -q 'Asynchronous notification "karidns_changes" received' "$T/pg_notify.out" && pass "pg_notify('karidns_changes') reaches a listener" ||
             { fail "no notification"; sed 's/^/         /' "$T/pg_notify.out"; }
+        # karidns_zone_state.changed_at uses microsecond resolution (clock_timestamp)
+        pg_t1=$(pq "SELECT changed_at FROM karidns_zone_state s JOIN domains d ON d.id = s.domain_id WHERE d.name = 'notify.test'")
+        pq "UPDATE domains SET type = 'MASTER' WHERE name = 'notify.test'" >/dev/null
+        pg_t2=$(pq "SELECT changed_at FROM karidns_zone_state s JOIN domains d ON d.id = s.domain_id WHERE d.name = 'notify.test'")
+        [ "$pg_t1" -gt 1700000000000000 ] && [ "$pg_t2" -gt "$pg_t1" ] && pass "PG karidns_zone_state.changed_at has microsecond resolution ($pg_t1 -> $pg_t2)" || fail "PG zone_state changed_at: $pg_t1 -> $pg_t2"
 
         # B11 (multi-server): karidns_reload_requests numbers the requests, NOTIFYs karidns_reload with the generation, keeps the
         # newest 1000, and the INSERT takes a lock that is held until commit (generations become visible in order)

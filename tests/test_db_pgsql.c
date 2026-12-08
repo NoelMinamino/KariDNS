@@ -1059,8 +1059,8 @@ static void test_signer_waiting(void) {
             CHECK(qx(w, "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (9008, 'www.sw8.test', 'A', '192.0.2.8', 300, 0, false)"));
             CHECK(qx(w, "COMMIT"));
             PQfinish(w);
-            qv(g_admin, "SELECT (z.changed_at <= extract(epoch FROM s.signed_at))::text FROM karidns_zone_state z JOIN karidns_signer_state s ON s.domain_id = z.domain_id "
-                        "WHERE z.domain_id = 9008", v, sizeof(v));
+            qv(g_admin, "SELECT ((SELECT max(c.changed_at) FROM karidns_changes c WHERE c.domain_id = s.domain_id) <= extract(epoch FROM s.signed_at))::text FROM karidns_signer_state s "
+                        "WHERE s.domain_id = 9008", v, sizeof(v));
             CHECK_MSG(strcmp(v, "true") == 0, "the edit of 9008 is older than signed_at by the times (%s): the case of the defect", v);
         }
         Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 9009, to_timestamp(9999999999), 7, generation FROM karidns_zone_state WHERE domain_id = 9009");

@@ -383,7 +383,8 @@ export async function getZone(tx, schema, zone) {
   const z = { ...zoneRow(r), master: r.master ?? null, account: r.account ?? null, notified_serial: r.notified_serial ?? null };
   const gen = await tx.get(`SELECT generation, changed_at FROM ${Z}karidns_zone_state WHERE domain_id = $1`, [z.id]);
   z.generation = gen ? gen.generation : 0;
-  z.changed_at = gen && gen.changed_at ? new Date(Number(gen.changed_at) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') : null;
+  const rawAt = gen && gen.changed_at ? Number(gen.changed_at) : 0;
+  z.changed_at = rawAt ? new Date(rawAt >= 1e12 ? Math.trunc(rawAt / 1000) : rawAt * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') : null;
   z.views = (await tx.all(`SELECT view_name FROM ${Z}karidns_domain_views WHERE domain_id = $1 ORDER BY view_name`, [z.id])).map((v) => v.view_name);
   const nsec3 = await tx.get(`SELECT content FROM ${Z}domainmetadata WHERE domain_id = $1 AND upper(kind) = 'NSEC3PARAM' ORDER BY id LIMIT 1`, [z.id]);
   z.nsec3param = nsec3 ? nsec3.content : null;

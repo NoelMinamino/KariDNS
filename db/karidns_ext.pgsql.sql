@@ -140,8 +140,10 @@ CREATE OR REPLACE FUNCTION karidns_log_domains(ids INTEGER[]) RETURNS void LANGU
 BEGIN
   INSERT INTO karidns_changes (domain_id, changed_at)
     SELECT DISTINCT d, extract(epoch FROM now())::bigint FROM unnest(ids) AS d WHERE d IS NOT NULL ORDER BY d;
+  -- karidns_zone_state.changed_at is a microsecond stamp (clock_timestamp) so a crash-lost commit
+  -- followed by a new commit within the same second cannot collide on (generation, changed_at).
   INSERT INTO karidns_zone_state AS s (domain_id, generation, changed_at)
-    SELECT d, 1, extract(epoch FROM now())::bigint FROM (SELECT DISTINCT x AS d FROM unnest(ids) AS x WHERE x IS NOT NULL) y
+    SELECT d, 1, floor(extract(epoch FROM clock_timestamp()) * 1000000)::bigint FROM (SELECT DISTINCT x AS d FROM unnest(ids) AS x WHERE x IS NOT NULL) y
      WHERE EXISTS (SELECT 1 FROM domains WHERE id = d)
     ON CONFLICT (domain_id) DO UPDATE SET generation = s.generation + 1, changed_at = EXCLUDED.changed_at WHERE s.xmin <> pg_current_xact_id()::xid;
   PERFORM pg_notify('karidns_changes', '');
