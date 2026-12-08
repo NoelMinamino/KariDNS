@@ -250,8 +250,8 @@ gives a warning. \fBupdate\-policy\fR rules are checked (an unsupported
 \fBdeny\fR, \fBlocal\fR, a count such as \fBA(3)\fR, and \fBallow\-update\fR in
 the same zone are errors; an unsupported \fBgrant\fR is dropped with a
 warning). What is accepted without effect gives a warning (\fBcheck\-sibling\fR,
-\fBcheck\-spf\fR, \fBcheck\-svcb\fR, \fBedns\-udp\-size\fR,
-\fBtcp\-keepalive\-timeout\fR, \fBfstrm\-set\-*\fR, \fBdefault\-primaries\fR).
+\fBcheck\-spf\fR, \fBedns\-udp\-size\fR, \fBtcp\-keepalive\-timeout\fR,
+\fBfstrm\-set\-*\fR, \fBdefault\-primaries\fR).
 .IP \(bu 2
 \fBcontrol\-channel { keys { } }\fR (karidns(8) "Restricted control keys"): an
 \fBallow\-group\fR that names no group (or a bad gid) is an error with file and
@@ -579,8 +579,9 @@ the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
 template with the variable \fBdns\fR, RFC 9461 5), BIND's check-svcb rules (an
 SVCB in AliasMode with SvcParams, \fBzone.svcb.alias\-params\fR; a \fB_dns\fR
 SVCB without \fBalpn\fR, or without \fBdohpath\fR when its alpn names HTTP,
-\fBzone.svcb.dns\-params\fR; not for HTTPS and not in \fBkaricheck db\fR, as
-PowerDNS serves them), a text APL item that is not
+\fBzone.svcb.dns\-params\fR; turned off by \fBcheck\-svcb no;\fR in
+\fBoptions\fR, \fBview\fR or \fBzone\fR, not applied to HTTPS or \fBkaricheck
+db\fR, as PowerDNS serves them), a text APL item that is not
 \fB[!]family:address/prefix\fR with family 1 or 2 and a prefix in range (RFC
 3123 \[u00A7]5, \fBzone.apl.item\fR; an APL with no items is valid), an X25
 address that is not at least 4 decimal digits (\fBzone.x25.address\fR), a GPOS

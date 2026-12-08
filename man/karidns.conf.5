@@ -835,10 +835,12 @@ warning).
 \fBcheck\-names\fR, \fBcheck\-integrity\fR, \fBcheck\-mx\fR, \fBcheck\-mx\-cname\fR, \fBcheck\-srv\-cname\fR, \fBcheck\-dup\-records\fR, \fBcheck\-wildcard\fR, \fBcheck\-sibling\fR, \fBcheck\-spf\fR, \fBcheck\-svcb\fR
 \fIDefault:\fR see below
 .br
-\fIDescription:\fR BIND's zone checks. They set the severity (\fBfail\fR,
+\fIDescription:\fR BIND's zone checks. Most set the severity (\fBfail\fR,
 \fBwarn\fR, \fBignore\fR; booleans: \fByes\fR = fail, \fBno\fR = ignore) of the
-findings of \fBkaricheck zone\fR, \fBkaricheck zones\fR and \fBkaricheck db\fR;
-the server does not run these checks itself.
+findings of \fBkaricheck zone\fR, \fBkaricheck zones\fR and \fBkaricheck db\fR
+only; \fBcheck\-svcb\fR (\fByes\fR by default, in \fBoptions\fR, \fBview\fR and
+\fBzone\fR) is honoured by both the server and \fBkaricheck\fR when reading zone
+files (\fBno\fR turns BIND's SVCB checks off).
 .TP 8
 \fBcatalog\-zones { zone "<name>" [default\-primaries { ... }] [zone\-directory "<dir>"] [in\-memory <bool>] [min\-update\-interval <ttl>]; ... };\fR
 \fIDefault:\fR none
@@ -1096,51 +1098,61 @@ with its glue, whatever the setting.
 \-\-check\fR through \fB\-\-zone\-checks\fR). Written values replace the
 severity a finding has without them; without any \fBcheck\-*\fR the findings are
 the ones KariDNS always reported.
-.PP
-.TS
-lbw(21) lbw(21) lbw(26)
-lw(21) lw(21) lw(26).
-\&Option	\&Finding	\&Without the option
-_
-\&\fBcheck\-integrity\fR	T{
-an in-bailiwick NS target without A/AAAA glue (error), an MX / SRV target in the
-zone without an address (warning)
-T}	T{
-as written; \fBno\fR turns both off
-T}
-\&\fBcheck\-mx\-cname\fR	T{
-an MX target that is a CNAME
-T}	T{
-error (BIND's default is warn); an NS target that is a CNAME is always an error
-T}
-\&\fBcheck\-srv\-cname\fR	T{
-an SRV target that is a CNAME
-T}	\&warning
-\&\fBcheck\-wildcard\fR	T{
-an owner name with a \fB*\fR label that is not the first
-T}	T{
-no finding; \fByes\fR / \fBno\fR: a warning
-T}
-\&\fBcheck\-dup\-records\fR	T{
-the same RR twice in an RRset
-T}	\&no finding
-\&\fBcheck\-mx\fR	T{
-an MX whose target is an IP address
-T}	\&no finding
-\&\fBcheck\-names\fR	T{
-host names: owners of A, AAAA and MX, targets of NS, MX, SRV and the SOA MNAME
-made of letters, digits and hyphens (a leading \fB*\fR label in an owner)
-T}	T{
-no finding. In \fBoptions\fR / \fBview\fR: \fBcheck\-names
-primary|secondary|response <mode>;\fR; in \fBzone\fR: \fBcheck\-names <mode>;\fR
-T}
-T{
-\fBcheck\-sibling\fR, \fBcheck\-spf\fR, \fBcheck\-svcb\fR
-T}	\&not implemented	T{
-read, with a note that they have no effect (the SVCB rules of \fBcheck\-svcb\fR
-are always zone file errors: ZONE FILE FORMAT below)
-T}
-.TE
+.TP 8
+\fBcheck\-integrity\fR
+\fIFinding:\fR an in-bailiwick NS target without A/AAAA glue (error), an MX /
+SRV target in the zone without an address (warning)
+.br
+\fIWithout the option:\fR as written; \fBno\fR turns both off
+.TP 8
+\fBcheck\-mx\-cname\fR
+\fIFinding:\fR an MX target that is a CNAME
+.br
+\fIWithout the option:\fR error (BIND's default is warn); an NS target that is a
+CNAME is always an error
+.TP 8
+\fBcheck\-srv\-cname\fR
+\fIFinding:\fR an SRV target that is a CNAME
+.br
+\fIWithout the option:\fR warning
+.TP 8
+\fBcheck\-wildcard\fR
+\fIFinding:\fR an owner name with a \fB*\fR label that is not the first
+.br
+\fIWithout the option:\fR no finding; \fByes\fR / \fBno\fR: a warning
+.TP 8
+\fBcheck\-dup\-records\fR
+\fIFinding:\fR the same RR twice in an RRset
+.br
+\fIWithout the option:\fR no finding
+.TP 8
+\fBcheck\-mx\fR
+\fIFinding:\fR an MX whose target is an IP address
+.br
+\fIWithout the option:\fR no finding
+.TP 8
+\fBcheck\-names\fR
+\fIFinding:\fR host names: owners of A, AAAA and MX, targets of NS, MX, SRV and
+the SOA MNAME made of letters, digits and hyphens (a leading \fB*\fR label in an
+owner)
+.br
+\fIWithout the option:\fR no finding. In \fBoptions\fR / \fBview\fR:
+\fBcheck\-names primary|secondary|response <mode>;\fR; in \fBzone\fR:
+\fBcheck\-names <mode>;\fR
+.TP 8
+\fBcheck\-svcb\fR
+\fIFinding:\fR BIND's SVCB rules on zone files (an SVCB in AliasMode with
+SvcParams; a \fB_dns\fR SVCB without \fBalpn\fR, or without \fBdohpath\fR when
+its alpn names HTTP; ZONE FILE FORMAT below)
+.br
+\fIWithout the option:\fR on (\fByes\fR) by default in both \fBkaridns\fR and
+\fBkaricheck\fR; \fBno\fR turns them off (in \fBoptions\fR, \fBview\fR or
+\fBzone\fR; zone wins over view over options)
+.TP 8
+\fBcheck\-sibling\fR, \fBcheck\-spf\fR
+\fIFinding:\fR not implemented
+.br
+\fIWithout the option:\fR read, with a note that they have no effect
 .PP
 \fB\fBupdate\-policy\fB\fR (primary zones; \fBgrant\fR / \fBdeny\fR \fB<key>\fR
 \fB<match type>\fR \fB[<name>]\fR \fB<types>;\fR). The identity is the TSIG key
