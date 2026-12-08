@@ -3682,13 +3682,13 @@ static void test_zc_grow_fail(void) {
     store_view_add(s, "default");
     store_stats(s, &st);
     const uint64_t c0 = st.zt_capacity;
-    for (uint32_t i = 0; i < c0; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
-    CHECK_EQ(store_checkpoint_clean(s), 0);
-    CHECK_EQ(store_close(s), 0);
     char zcp[PATH_MAX];
     fpath(&d, "zc.1", zcp, sizeof(zcp));
     struct stat zcst;
-    CHECK_EQ(stat(zcp, &zcst), 0);
+    CHECK_EQ(stat(zcp, &zcst), 0);                    /* record initial c0-cell size before ahead-allocation can extend zc.1 */
+    for (uint32_t i = 0; i < c0; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+    CHECK_EQ(store_checkpoint_clean(s), 0);
+    CHECK_EQ(store_close(s), 0);
     /* child opens store, writes one zone beyond c0 into the journal (no checkpoint), and exits abruptly */
     pid_t pid = fork();
     if (pid == 0) {
