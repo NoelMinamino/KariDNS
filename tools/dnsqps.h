@@ -340,7 +340,7 @@ typedef struct {
 } dq_target_t;
 
 typedef struct { const uint8_t *buf; uint16_t len; } dq_tx_t;
-typedef struct { const uint8_t *buf; uint16_t len; uint16_t chan; uint16_t wire; } dq_rx_t;   /* wire: the length of the message on the wire when more than len octets were kept (a TCP answer beyond DQ_RXMAX), else 0 */
+typedef struct { const uint8_t *buf; uint16_t len; uint16_t chan; uint16_t wire; } dq_rx_t;   /* wire: nonzero when the answer was truncated at DQ_RXMAX (wire length on TCP and Linux UDP, or DQ_RXMAX when only truncation is known), else 0 */
 typedef struct dq_io dq_io_t;
 
 typedef struct {

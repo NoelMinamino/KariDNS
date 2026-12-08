@@ -1016,6 +1016,10 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
     int sock = -1;
     SSL *ssl = NULL;
     ssize_t ret_len = -1;
+    bool reused = false;
+    bool can_retry = false;
+    bool framing_complete = false;
+    size_t http_len = 0;
 
     if (qo && qo->keep_tcp_open) {
         if (g_cached_conn.sock >= 0 && g_cached_conn.is_tls == qo->doh_tls &&
@@ -1028,12 +1032,19 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
             sock = g_cached_conn.sock;
             ssl = g_cached_conn.ssl;
             g_last_socket_family = g_cached_conn.family;
+            reused = true;
         } else {
             close_cached_tcp();
         }
     } else {
         close_cached_tcp();
     }
+
+retry:
+    ret_len = -1;
+    can_retry = false;
+    framing_complete = false;
+    http_len = 0;
 
     if (sock < 0) {
         sock = connect_tcp(server, port, qo, timeout_sec);
@@ -1095,6 +1106,7 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
         goto cleanup;
     }
 
+    can_retry = reused;
     if (ssl) {
         if (SSL_write(ssl, req_hdr, req_hdr_len) <= 0) goto cleanup;
         if (qo->doh_method == DOH_POST) {
@@ -1108,9 +1120,7 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     uint8_t http_buf[65535 + 4096];
-    size_t http_len = 0;
     http_buf[0] = '\0';
-    bool framing_complete = false;
     bool clean_eof = false;
     while (http_len + 1 < sizeof(http_buf)) {
         int r = 0;
@@ -1161,6 +1171,13 @@ ssize_t do_doh_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
 cleanup:
+    if (can_retry && ret_len <= 0 && !framing_complete && http_len == 0) {
+        close_cached_tcp();
+        sock = -1;
+        ssl = NULL;
+        reused = false;
+        goto retry;
+    }
     if (ret_len <= 0 || !(qo && qo->keep_tcp_open) || !framing_complete) {
         close_cached_tcp();
         if (!(qo && qo->keep_tcp_open)) {

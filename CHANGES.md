@@ -402,6 +402,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **CLI tools (`dag`, `dnsqps`) fixes (0.7 review round 2)**:
+  - `dag` (`tools/dag.c`): text-mode IXFR RR counting now passes `axfr_state` only for ANSWER section RRs (excluding AUTHORITY/ADDITIONAL RRs such as TSIG), preventing premature incremental IXFR termination.
+  - `dag` (`tools/dag_transport.c`): DoH `+keepopen` now retries once on a fresh connection when a reused connection fails before receiving any response bytes, matching its TCP and DoT siblings.
+  - `dag --replay` (`tools/dag_replay.c`): stops parsing subsequent DNS sections when an earlier section fails to parse (instead of restarting from offset 0), and evicts the oldest entry round-robin with a one-time warning when the `--compare-recorded` pair table fills instead of silently dropping all later messages.
+  - `dnsqps` (`tools/dnsqps.c`, `tools/dnsqps_io.c`): `free_worker()` guards against a NULL `w->chan` on out-of-memory cleanup, and UDP `scan_sock()` detects datagrams truncated above `DQ_RXMAX` via `MSG_TRUNC` so `dq_rx_t.wire` is set and large UDP answers are not miscounted as malformed.
+
 - **Database SQL hardening and migrations (0.7 review round 2)**:
   - PostgreSQL `db/karidns_ext.pgsql.sql`: all `SECURITY DEFINER` change-log, reload-request and version-prune trigger/helper functions in the data schema now schema-qualify their own tables and calls and pin `SET search_path = pg_catalog, pg_temp` (removing the data schema from `search_path` so a role with `CREATE` there cannot shadow `unnest()`/`upper()` under `SECURITY DEFINER`).
   - PostgreSQL `db/karidns_ext_v1_to_v2.pgsql.sql`: re-applying on a version 2/3 database now skips `SECURITY DEFINER` functions and functions that already pin `search_path` (instead of overwriting them with `SET search_path FROM CURRENT`), and pins `pg_catalog, <schema>, pg_temp` on version 1 functions.
