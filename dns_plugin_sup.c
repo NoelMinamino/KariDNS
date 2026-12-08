@@ -41,11 +41,6 @@
 
 int g_plug_ctrl_fd = -1;
 
-static int64_t mono_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* One record, with nfd descriptors (SCM_RIGHTS), on the non-blocking datagram socket of the pair.  A full socket buffer is waited for at most
  * wait_ms (0: not at all). */
@@ -70,14 +65,14 @@ static bool send_record(int fd, const plug_msg_t *m, const int *fds, int nfd, in
     c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfd);
     memcpy(CMSG_DATA(c), fds, sizeof(int) * (size_t)nfd);
   }
-  int64_t deadline = mono_ms() + wait_ms;
+  int64_t deadline = dns_mono_ms() + wait_ms;
   for (;;) {
     ssize_t n = sendmsg(fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL);
     if (n == (ssize_t)sizeof(*m)) return true;
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == ENOBUFS)) {
       /* a datagram socket polls writable while the peer's queue is full (ENOBUFS): sleep a little instead of polling it */
-      int64_t left = deadline - mono_ms();
+      int64_t left = deadline - dns_mono_ms();
       if (left <= 0) return false;
       (void)poll(NULL, 0, left > 10 ? 10 : (int)left);
       continue;
@@ -97,7 +92,7 @@ void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config
   snprintf(s->config_path, sizeof(s->config_path), "%s", config_path ? config_path : "");
   for (int i = 0; i < PLUG_SLOTS; i++) s->s[i].pd = -1;
   s->tokens = PLUG_START_BURST;
-  s->refill_ms = mono_ms();
+  s->refill_ms = dns_mono_ms();
 }
 
 bool plug_sup_open_pair(plug_sup_t *s, char *err, size_t errlen) {
@@ -267,7 +262,7 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
   const zone_config_t *z = m_find_zone(s->cfg, m->view, m->zone, m->fingerprint, &differs);
   /* the file again, at most once a second: a Backend cannot make the manager (root) parse it for every START.  The STARTs of a reload
    * come in one burst and are all answered from that one reading; one refused meanwhile is asked for again by the Backend's backoff. */
-  int64_t now = mono_ms();
+  int64_t now = dns_mono_ms();
   if (!z && (s->rereads == 0 || now - s->reread_ms >= 1000)) {
     s->reread_ms = now;
     s->rereads++;
@@ -326,7 +321,7 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
   sl->uid = uid;
   sl->gid = gid;
   sl->state = PLUG_MS_WAIT;
-  sl->start_at_ms = mono_ms();
+  sl->start_at_ms = dns_mono_ms();
   sl->backoff_s = 1;
 }
 
@@ -582,7 +577,7 @@ static void m_read(plug_sup_t *s) {
 
 void plug_sup_tick(plug_sup_t *s) {
   if (s->fd >= 0) m_read(s);
-  int64_t now = mono_ms();
+  int64_t now = dns_mono_ms();
   for (uint32_t i = 0; i < PLUG_SLOTS; i++) {
     plug_mslot_t *sl = &s->s[i];
     if (sl->state != PLUG_MS_RUN || sl->pid <= 0) continue;
@@ -606,7 +601,7 @@ void plug_sup_tick(plug_sup_t *s) {
 }
 
 int plug_sup_wait_ms(const plug_sup_t *s) {
-  int64_t now = mono_ms();
+  int64_t now = dns_mono_ms();
   int64_t t = -1;
   bool running = s->nstopping > 0;
   for (int i = 0; i < PLUG_SLOTS; i++) {
@@ -626,7 +621,7 @@ bool plug_sup_child_exited(plug_sup_t *s, pid_t pid, int status) {
   if (pid <= 0) return false;
   for (uint32_t i = 0; i < PLUG_SLOTS; i++)
     if (s->s[i].state == PLUG_MS_RUN && s->s[i].pid == pid) {
-      m_ended(s, i, status, mono_ms());
+      m_ended(s, i, status, dns_mono_ms());
       return true;
     }
   for (int i = 0; i < s->nstopping; i++)
@@ -910,7 +905,7 @@ static void bk_schedule_retry(int i, const char *why) {
   bslot_t *b = &s_bs[i];
   if (b->backoff_s == 0) b->backoff_s = 1;
   b->start_sent_ms = 0;
-  b->retry_at_ms = mono_ms() + (int64_t)b->backoff_s * 1000;
+  b->retry_at_ms = dns_mono_ms() + (int64_t)b->backoff_s * 1000;
   syslog(LOG_NOTICE, "[Plugin] zone '%s' in view '%s': %s; asking the manager again in %u s", b->obj->domain, b->obj->view_name, why,
          b->backoff_s);
   if (b->backoff_s < PLUG_BACKOFF_MAX) {
@@ -931,7 +926,7 @@ static void bk_start(int i) {
   b->retry_at_ms = 0;
   b->answered = false;
   if (bk_send(&m, 2000)) {
-    b->start_sent_ms = mono_ms();
+    b->start_sent_ms = dns_mono_ms();
   } else {
     syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': cannot ask the manager to start the plugin: %m (the zone answers SERVFAIL)", o->domain,
            o->view_name);
@@ -1268,13 +1263,13 @@ void plug_backend_handle_ctrl(void) {
 
 void plug_backend_wait_startup(int ms) {
   if (g_plug_ctrl_fd < 0) return;
-  int64_t deadline = mono_ms() + ms;
+  int64_t deadline = dns_mono_ms() + ms;
   for (;;) {
     int waiting = 0;
     for (int i = 0; i < PLUG_SLOTS; i++)
       if (s_bs[i].gen && s_bs[i].obj && !s_bs[i].first_answered) waiting++;
     if (waiting == 0) return;
-    int64_t left = deadline - mono_ms();
+    int64_t left = deadline - dns_mono_ms();
     if (left <= 0 || s_ctrl_eof) {
       syslog(LOG_WARNING, "[Plugin] %d plugin(s) are not up after %d ms; their zones answer SERVFAIL until they are", waiting, ms);
       return;
@@ -1306,7 +1301,7 @@ void plug_backend_kill(program_plugin_t *p) {
 
 void plug_backend_timer(void) {
   plug_backend_reap();
-  int64_t now = mono_ms();
+  int64_t now = dns_mono_ms();
   for (int i = 0; i < PLUG_SLOTS; i++) {
     bslot_t *b = &s_bs[i];
     if (!b->gen || !b->obj || b->retiring) continue;

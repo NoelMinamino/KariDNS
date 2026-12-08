@@ -3287,7 +3287,6 @@ void dbreg_notify_stats(uint64_t *queued, uint64_t *dropped) {
     *dropped = atomic_load_explicit(&g_nrn_dropped, memory_order_relaxed);
 }
 
-static int64_t cache_mono_ms(void);
 static _Atomic uint64_t g_cache_peak;       /* the most the database zones held (resident + retired + previous) when a zone was installed or a round ran, with a limit set */
 static void cache_peak_note(void);
 
@@ -4161,7 +4160,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     if (created) {
         z->flags &= (uint16_t)~(ZDIR_F_EVICT_NEXT | ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD);
         z->qseen = 0;
-        z->t_load = (uint32_t)cache_mono_ms();
+        z->t_load = (uint32_t)dns_mono_ms();
         z->t_age = z->t_load;
     }
     zdir_elem_sync(z, entry);
@@ -4306,7 +4305,7 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     if (created) {                                                  /* new data in memory: the cache manager starts counting from here */
         z->flags &= (uint16_t)~(ZDIR_F_EVICT_NEXT | ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD);
         z->qseen = 0;
-        z->t_load = (uint32_t)cache_mono_ms();
+        z->t_load = (uint32_t)dns_mono_ms();
     }
     zdir_elem_sync(z, entry);
     /* D1a step 7: data for a zone that was out of memory brings another serial than the directory had (the body of a changed zone that the loader sent because
@@ -5402,11 +5401,6 @@ void dbreg_xfr_note(int kind) {
 static int64_t g_cache_last_age_ms;
 static _Atomic int64_t g_cache_last_warn_ms;
 
-static int64_t cache_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* 0.7 (option B): the bytes the cache manager weighs against memory-limit for its evictions and for leaving zones out: what the database zones
  * serve, the previous versions and the retired versions, less the retired bytes that a reader or a transfer holds (zone_bytes_retired_held(): no
@@ -5474,7 +5468,7 @@ void dbreg_touch_loaded(const char *view, const char *zone) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
-    if (z && zdir_entry(z)) z->t_load = (uint32_t)cache_mono_ms();
+    if (z && zdir_entry(z)) z->t_load = (uint32_t)dns_mono_ms();
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
 
@@ -5832,7 +5826,7 @@ uint32_t dbreg_cache_round(void) {
     if (need == 0 && !next_pending) return 0;
     atomic_fetch_add_explicit(&g_cache_rounds, 1, memory_order_relaxed);
 
-    int64_t now = cache_mono_ms();
+    int64_t now = dns_mono_ms();
     uint32_t now32 = (uint32_t)now;
     size_t nc = 0, visited = 0;
     uint32_t evicted = 0;
@@ -6010,7 +6004,7 @@ size_t dbreg_hot_collect(uint64_t *out, size_t cap) {
     size_t n = 0, pos = 0;
     rcu_aux_read_lock();
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
-    const uint32_t now32 = (uint32_t)cache_mono_ms();
+    const uint32_t now32 = (uint32_t)dns_mono_ms();
     for (zdir_elem_t *z; n < cap && (z = ops->attach_next(&pos)) != NULL;) {
         zone_db_entry_t *e = zdir_entry(z);
         if (!e || e->source != ZONE_SRC_DB || !(z->kind & ZDIR_K_STORED)) continue;
@@ -6045,7 +6039,7 @@ uint32_t dbreg_cache_make_room(uint32_t nwant, uint32_t *relaxed_out) {
     uint32_t boundary = 0;
     bool took_unflagged = false;
     for (int slice = 0; slice < CACHE_ROOM_SLICES; slice++) {
-        int64_t now = cache_mono_ms();
+        int64_t now = dns_mono_ms();
         uint32_t now32 = (uint32_t)now;
         size_t nc = 0, visited = 0;
         uint64_t sumb = 0, nres = 0;

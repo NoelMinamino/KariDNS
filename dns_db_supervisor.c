@@ -30,11 +30,6 @@ int g_db_fetch_fd = -1;
 #define DB_SUP_UPTIME_RESET_MS (10 * 60 * 1000)
 #define DB_SUP_BACKOFF_MAX 60
 
-static int64_t mono_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* ---- the messages of the loader: its stderr pipe, read line by line (see the header) ---- */
 
@@ -173,14 +168,14 @@ static void log_close(db_sup_t *s) {
 
 bool db_sup_log_read(db_sup_t *s) {
   if (s->log_fd < 0) return false;
-  db_logrd_tick(&s->log_rd, mono_ms(), db_log_sink, NULL);        /* (a flood that stopped is reported when its second is over, not with the next line) */
+  db_logrd_tick(&s->log_rd, dns_mono_ms(), db_log_sink, NULL);        /* (a flood that stopped is reported when its second is over, not with the next line) */
   char buf[4096];
   size_t total = 0;
   while (total < DB_LOG_READ_BUDGET) {
     ssize_t r = read(s->log_fd, buf, sizeof(buf));
     if (r > 0) {
       total += (size_t)r;
-      db_logrd_feed(&s->log_rd, buf, (size_t)r, mono_ms(), db_log_sink, NULL);
+      db_logrd_feed(&s->log_rd, buf, (size_t)r, dns_mono_ms(), db_log_sink, NULL);
     } else if (r < 0 && errno == EINTR) {
       continue;
     } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -190,7 +185,7 @@ bool db_sup_log_read(db_sup_t *s) {
        * life, and nothing said so.  It is said once (the pipe goes, so this is the last read of it); the loader's next write fails with EPIPE (it
        * ignores SIGPIPE) and its messages go to syslog instead (karidns_dbloader.c vlg()), so they are not lost. */
       const int rerr = r < 0 ? errno : 0;
-      db_logrd_flush(&s->log_rd, mono_ms(), db_log_sink, NULL);
+      db_logrd_flush(&s->log_rd, dns_mono_ms(), db_log_sink, NULL);
       log_close(s);
       if (rerr)                                 /* (in the category of the loader's messages, where they are missed) */
         kdns_logc(LOGC_DATABASE, LOG_ERR, "[Manager] Cannot read the database loader's messages: %s; the pipe is closed, the loader (pid %d) logs to syslog itself from now on",
@@ -206,7 +201,7 @@ void db_sup_log_finish(db_sup_t *s) {
   for (int i = 0; i < 4 && s->log_fd >= 0 && db_sup_log_read(s); i++) {
   }
   if (s->log_fd >= 0) {
-    db_logrd_flush(&s->log_rd, mono_ms(), db_log_sink, NULL);
+    db_logrd_flush(&s->log_rd, dns_mono_ms(), db_log_sink, NULL);
     log_close(s);
   }
 }
@@ -451,7 +446,7 @@ static void schedule_restart(db_sup_t *s, int64_t now) {
 
 bool db_sup_spawn(db_sup_t *s) {
   if (!s->enabled || s->pid > 0) return false;      /* (one loader at a time: its exit has not been seen yet) */
-  int64_t now = mono_ms();
+  int64_t now = dns_mono_ms();
   s->restart_pending = false;
   char err[300];
   int loader_fd = -1, backend_fd = -1, loader_fetch_fd = -1, backend_fetch_fd = -1;
@@ -578,7 +573,7 @@ bool db_sup_spawn(db_sup_t *s) {
 
 bool db_sup_child_exited(db_sup_t *s, pid_t pid, int status) {
   if (!s->enabled || s->pid == 0 || pid != s->pid) return false;
-  int64_t now = mono_ms();
+  int64_t now = dns_mono_ms();
   db_sup_log_finish(s);                  /* the rest of its messages first */
   if (WIFEXITED(status))
     syslog(WEXITSTATUS(status) == 0 ? LOG_NOTICE : LOG_ERR, "[Manager] Database loader (pid %d) exited (status=%d)",
@@ -597,14 +592,14 @@ bool db_sup_child_exited(db_sup_t *s, pid_t pid, int status) {
 
 int db_sup_timeout_ms(const db_sup_t *s) {
   if (!s->enabled || !s->restart_pending) return -1;
-  int64_t left = s->restart_at_ms - mono_ms();
+  int64_t left = s->restart_at_ms - dns_mono_ms();
   if (left < 0) left = 0;
   if (left > 3600 * 1000) left = 3600 * 1000;
   return (int)left;
 }
 
 void db_sup_tick(db_sup_t *s) {
-  if (s->enabled && s->restart_pending && mono_ms() >= s->restart_at_ms) db_sup_spawn(s);
+  if (s->enabled && s->restart_pending && dns_mono_ms() >= s->restart_at_ms) db_sup_spawn(s);
 }
 
 void db_sup_signal(const db_sup_t *s, int sig) {
