@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-07" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-08" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -1472,7 +1472,28 @@ name, a number or an address it is a zone file error (\fBx CNAME "a"\fR, \fBx MX
 10 "a"\fR, \fBx A "192.0.2.1"\fR), as in BIND; before 0.7 the quotes were
 dropped. TXT and the other string types, HINFO, X25, ISDN, GPOS, the NAPTR
 strings, the URI target, the CAA value, the DOA media type and the SVCB / HTTPS
-fields take quoted values.
+TargetName take quoted values.
+.IP \(bu 2
+\fBSVCB / HTTPS SvcParams\fR are read as RFC 9460 \[u00A7]2.1 and Appendix A
+say, and as BIND reads them: \fBkey\fR or \fBkey=value\fR, where the value may
+be quoted only as \fBkey="value"\fR (a SvcParam or SvcPriority quoted as a whole
+is an error) and is a char-string (\fB\eX\fR, \fB\eDDD\fR). The \fBalpn\fR value
+is then a comma-separated list in which \fB\e,\fR and \fB\e\e\fR are a comma and
+a backslash inside an alpn-id (\fBalpn="f\e\e\e\eoo\e\e,bar,h2"\fR is
+\fBf\eoo,bar\fR and \fBh2\fR); an empty alpn-id is an error. Keys are lower
+case; \fBkeyNNNNN\fR has no leading zeros and its value is the wire form, also
+for a key with a name (\fBkey3=ab\fR is port 24930). The values of
+\fBmandatory\fR, \fBport\fR, \fBipv4hint\fR, \fBipv6hint\fR and \fBech\fR take
+no escape. The zone-file writer (and \fBkaridns\-zone export\fR) writes
+\fBkey\fR, \fBkey=value\fR, or \fBkey="value"\fR with \fB\e"\fR, \fB\e\e\fR and
+\fB\eDDD\fR inside. A \fBkey="value"\fR pair is an error outside SVCB / HTTPS
+(\fBx TXT a="b"\fR, which BIND reads as the two strings \fBa=\fR and
+\fBb\fR). \fBdohpath\fR is not known by name: write \fBkey7=...\fR (RFC 9461).
+.IP \(bu 2
+\fBKEY\fR with both "no key" bits of the flags set (\fBKEY 49152 3 0\fR) has no
+key field (RFC 2535 \[u00A7]3.1.2, \[u00A7]7.1). \fBDOA\fR data is base64 or
+\fB\-\fR when it is empty (draft-durand-doa-over-dns-03 \[u00A7]3.3); the field
+is required.
 .IP \(bu 2
 \fBAMTRELAY\fR of relay type 0 has the relay field \fB.\fR (RFC 8777
 \[u00A7]4.3.1); \fBRRSIG\fR has a Signer's Name with at most as many labels as

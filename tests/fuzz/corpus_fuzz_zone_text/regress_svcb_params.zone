@@ -1,0 +1,8 @@
+$ORIGIN fuzz.test.
+@ SOA ns h 1 2 3 4 5
+s1 SVCB 1 . alpn="h2,h3" mandatory=alpn port="53" ipv4hint="192.0.2.1,192.0.2.2"
+s2 SVCB 16 foo.example.org. alpn="f\\\\oo\\,bar,h2"
+s3 SVCB 1 . key65000="a b" key65001="a\"b\\" key65002="\000\255" key65003=\"ab\" key65004=""
+s4 HTTPS 1 . ech="AA AA" key3=ab no-default-alpn="" alpn=h2\,h3
+k1 KEY 49152 3 0
+d1 DOA 0 1 2 "" -

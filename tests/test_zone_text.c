@@ -1502,6 +1502,138 @@ static void test_bind_parity(void) {
     zone_arena_destroy(&b);
 }
 
+/* SVCB / HTTPS SvcParams (RFC 9460 2.1, Appendix A), KEY without a key (RFC 2535 3.1.2, 7.1), DOA with empty data (draft-durand-doa-over-dns-03
+ * 3.3).  The writer wrote alpn="h2,h3" as alpn=\"h2,h3\", which BIND reads as the alpn-id "h2,h3" in quotes; the parser now keeps a SvcParam in
+ * the canonical text form of dns_svcparam_canon(), which the writers write as it is (tests/run_zone_bind_parity_test.sh reads it with BIND) */
+static void test_svcb_params(void) {
+    printf("SVCB / HTTPS SvcParams, KEY without a key, DOA without data\n");
+    static const struct { const char *in, *canon; } cv[] = {
+        { "alpn", "alpn" },
+        { "alpn=h2,h3", "alpn=h2,h3" },
+        { "alpn=\"h2,h3\"", "alpn=h2,h3" },
+        { "alpn=h2\\,h3", "alpn=h2,h3" },                                   /* char-string decoding first: two alpn-ids */
+        { "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"", "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"" },   /* Figure 10 */
+        { "alpn=f\\\\\\092oo\\092,bar,h2", "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"" },     /* Figure 10, the other form */
+        { "key65000=\"a b\"", "key65000=\"a b\"" },
+        { "key65000=\\\"ab\\\"", "key65000=\"\\\"ab\\\"\"" },
+        { "key65000=\"a\\\"b\"", "key65000=\"a\\\"b\"" },
+        { "key65000=\"\\000x\\255\"", "key65000=\"\\000x\\255\"" },
+        { "key65000=\"a\tb\"", "key65000=\"a\\009b\"" },
+        { "key65000=\"a;b(c)\"", "key65000=\"a;b(c)\"" },
+        { "key65000=a\\;b", "key65000=\"a;b\"" },
+        { "key65000=\"\"", "key65000" },
+        { "key65000=", "key65000" },
+        { "key65000==", "key65000==" },
+        { "port=\"53\"", "port=53" },
+        { "ech=\"AA AA\"", "ech=\"AA AA\"" },
+    };
+    for (size_t i = 0; i < sizeof(cv) / sizeof(cv[0]); i++) {
+        char out[256];
+        const char *why = NULL;
+        size_t n = dns_svcparam_canon(cv[i].in, out, sizeof(out), &why);
+        CHECK_MSG(n != (size_t)-1, "%s: %s", cv[i].in, why ? why : "?");
+        if (n != (size_t)-1) {
+            CHECK_STR(out, cv[i].canon);
+            CHECK_MSG(n == strlen(out) && dns_svcparam_is_canon(out), "%s", out);
+            char again[256];
+            CHECK(dns_svcparam_canon(out, again, sizeof(again), NULL) == n && strcmp(again, out) == 0);   /* idempotent */
+        }
+        CHECK_MSG(strcmp(cv[i].in, cv[i].canon) == 0 || !dns_svcparam_is_canon(cv[i].in), "%s", cv[i].in);
+    }
+    static const char *const bad[] = { "ALPN=h2", "KEY65000=x", "=x", "key65000=a=\"b\"", "key65000=a\"b", "key65000=\\1a", "key65000=\\256",
+                                       "key65000=a\\", "key65000=\"a", "ipv4hint=192.0.2.1\\,192.0.2.2", "mandatory=alpn\\,port", "port=\\053",
+                                       "ech=\"AA\\065A\"", "ech=\"AA\tAA\"" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char out[256];
+        CHECK_MSG(dns_svcparam_canon(bad[i], out, sizeof(out), NULL) == (size_t)-1, "%s was taken", bad[i]);
+        CHECK(!dns_svcparam_is_canon(bad[i]));
+    }
+    char small[6];
+    CHECK(dns_svcparam_canon("alpn=h2", small, sizeof(small), NULL) == (size_t)-1);   /* no room */
+
+    zone_arena_t b;
+    char err[512];
+    static const char head[] = "$ORIGIN example.test.\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
+    char text[2048];
+    snprintf(text, sizeof(text),
+             "%s"
+             "s1 SVCB 1 . alpn=\"h2,h3\" mandatory=alpn\n"                          /* 3 */
+             "s2 SVCB 16 foo.example.org. alpn=\"f\\\\\\\\oo\\\\,bar,h2\"\n"        /* 4: Figure 10 */
+             "s3 SVCB 1 . key65000=\"a b\" key65001=\"a\\\"b\\\\\" key65002=\"\\000\"\n"   /* 5 */
+             "s4 HTTPS 1 . ech=\"\" key3=ab no-default-alpn=\"\" alpn=h2\n"         /* 6 */
+             "k1 KEY 49152 3 0\n"                                                    /* 7 */
+             "d1 DOA 0 1 2 \"\" -\n"                                                 /* 8 */
+             "d2 DOA 0 1 2 x AAAA BBBB\n",                                           /* 9 */
+             head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    CHECK(b.count == 10);
+    if (b.count == 10) {
+        CHECK_STR(b.records[3].rdata[2], "alpn=h2,h3");
+        CHECK_STR(b.records[4].rdata[2], "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"");
+        CHECK_STR(b.records[5].rdata[2], "key65000=\"a b\"");
+        CHECK_STR(b.records[5].rdata[3], "key65001=\"a\\\"b\\\\\"");
+        CHECK_STR(b.records[5].rdata[4], "key65002=\"\\000\"");
+        uint8_t w[512];
+        /* Figure 10: alpn-ids "f\oo,bar" and "h2" */
+        static const uint8_t fig10[] = { 0, 16, 3, 'f', 'o', 'o', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'o', 'r', 'g', 0,
+                                         0, 1, 0, 12, 8, 'f', '\\', 'o', 'o', ',', 'b', 'a', 'r', 2, 'h', '2' };
+        long n = rdata_wire(&b, 4, w, sizeof(w));
+        CHECK(n == (long)sizeof(fig10) && memcmp(w, fig10, sizeof(fig10)) == 0);
+        static const uint8_t keys[] = { 0, 1, 0, 0xfd, 0xe8, 0, 3, 'a', ' ', 'b', 0xfd, 0xe9, 0, 4, 'a', '"', 'b', '\\', 0xfd, 0xea, 0, 1, 0 };
+        n = rdata_wire(&b, 5, w, sizeof(w));
+        CHECK(n == (long)sizeof(keys) && memcmp(w, keys, sizeof(keys)) == 0);
+        /* key3=ab is the wire form of port (RFC 9460 2.1: 0x6162 = 24930); ech="" an empty value */
+        static const uint8_t https[] = { 0, 1, 0, 0, 1, 0, 3, 2, 'h', '2', 0, 2, 0, 0, 0, 3, 0, 2, 'a', 'b', 0, 5, 0, 0 };
+        n = rdata_wire(&b, 6, w, sizeof(w));
+        CHECK(n == (long)sizeof(https) && memcmp(w, https, sizeof(https)) == 0);
+        static const uint8_t nokey[] = { 0xc0, 0, 3, 0 };
+        n = rdata_wire(&b, 7, w, sizeof(w));
+        CHECK(n == (long)sizeof(nokey) && memcmp(w, nokey, sizeof(nokey)) == 0);
+        static const uint8_t doa[] = { 0, 0, 0, 0, 0, 0, 0, 1, 2, 0 };
+        n = rdata_wire(&b, 8, w, sizeof(w));
+        CHECK(n == (long)sizeof(doa) && memcmp(w, doa, sizeof(doa)) == 0);
+        char *t = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+        CHECK_MSG(t != NULL, "%s", err);
+        if (t) {
+            CHECK_LACKS(t, "\\\"h2");
+            CHECK_HAS(t, "SVCB 1 . alpn=h2,h3 mandatory=alpn\n");
+            CHECK_HAS(t, "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"\n");
+            CHECK_HAS(t, "key65000=\"a b\" key65001=\"a\\\"b\\\\\" key65002=\"\\000\"\n");
+            CHECK_HAS(t, "HTTPS 1 . ech key3=ab no-default-alpn alpn=h2\n");
+            CHECK_HAS(t, "KEY 49152 3 0\n");
+            CHECK_HAS(t, "DOA 0 1 2 \"\" -\n");
+            CHECK_HAS(t, "DOA 0 1 2 \"x\" AAAA BBBB\n");
+            zone_arena_t c;
+            CHECK_MSG(parse_bind(t, &c, err, sizeof(err)), "%s", err);
+            char why[256];
+            CHECK_MSG(dns_zone_text_same_zone(&b, &c, why, sizeof(why)), "%s", why);
+            zone_arena_destroy(&c);
+            free(t);
+        }
+    }
+    zone_arena_destroy(&b);
+
+    static const char *const refused[] = {
+        "x SVCB 1 . \"alpn=h2\"\n", "x SVCB \"1\" . alpn=h2\n", "x SVCB 1 . alpn=\"\"\n", "x SVCB 1 . alpn=h2,\n", "x SVCB 1 . alpn=,h2\n",
+        "x SVCB 1 . alpn=\"a\\\\\"\n", "x SVCB 1 . key00001=h2\n", "x SVCB 1 . key1=h2\n", "x SVCB 1 . ipv4hint=192.0.2.1,\n",
+        "x SVCB 1 . mandatory=alpn, alpn=h2\n", "x SVCB 1 . mandatory=key065000 key65000=x\n", "x SVCB 1 . ech=AAAA=\n",
+        "x TXT a=\"b\"\n", "x CAA 0 issue a=\"b\"\n",
+        "x KEY 49152 3 0 AAAA\n", "x KEY 256 3 8\n", "x DNSKEY 49152 3 8\n",
+        "x DOA 0 1 2 \"\"\n", "x DOA 0 1 2 \"\" - AAAA\n", "x DOA 0 1 2 \"\" \"-\"\n", "x DOA abc 1 2 \"\" -\n", "x DOA 4294967296 1 2 \"\" -\n",
+        "x RRSIG A 8 2 1h 20300101000000 20200101000000 1 example.test. AAAA\n", "x CSYNC abc 0 A\n",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, refused[i]);
+        bool ok = parse_bind(text, &b, err, sizeof(err));
+        if (ok) {   /* (some are refused when the record is encoded, as the loader does) */
+            uint8_t w[512];
+            ok = rdata_wire(&b, b.count - 1, w, sizeof(w)) >= 0;
+        }
+        CHECK_MSG(!ok, "%s was taken", refused[i]);
+        zone_arena_destroy(&b);
+    }
+}
+
 static void test_field_table(void) {
     printf("field table\n");
     dns_record_t r;
@@ -1630,6 +1762,7 @@ int main(int argc, char **argv) {
     test_render();
     test_field_table();
     test_bind_parity();
+    test_svcb_params();
     const char *tmp = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/test_zone_text.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(g_dir)) {

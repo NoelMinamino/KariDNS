@@ -2,7 +2,8 @@
 # ==============================================================================
 # run_escaped_owner_signed_test.sh
 #
-# A zone whose owner names have escapes (an escaped dot "a\.b", an escaped backslash "c\\", "\032", "\(", "\;") is signed by BIND's
+# A zone whose owner names have escapes (an escaped dot "a\.b", a last label ending in an escaped dot "z\.", an escaped backslash "c\\",
+# "\032", "\(", "\;") is signed by BIND's
 # dnssec-signzone twice, with NSEC and with NSEC3 (-3 - -H 0), and served by karidns.  The NSEC next names and the RRSIG signer are
 # domain names (RFC 4034 3.2, 4.2): before the zone parser kept their escapes, the NSEC zone served next names that were other names
 # ("a\.b" read as two labels), and its AXFR is refused by dnssec-verify (with other names such a zone did not load at all).
@@ -40,7 +41,7 @@ for z in $ZONES; do
     # (the owners are written with printf %s: the backslashes stay as they are)
     {
         printf '%s\n' "\$ORIGIN $z." '$TTL 300' "@ SOA ns1 hostmaster 1 7200 3600 1209600 300" '@ NS ns1' 'ns1 A 192.0.2.1'
-        printf '%s\n' 'a\.b A 192.0.2.10' 'c\\ A 192.0.2.11' 'd\032e A 192.0.2.12' 'x\(y TXT "paren"' 'semi\; A 192.0.2.13' 'www A 192.0.2.14'
+        printf '%s\n' 'a\.b A 192.0.2.10' 'c\\ A 192.0.2.11' 'd\032e A 192.0.2.12' 'x\(y TXT "paren"' 'semi\; A 192.0.2.13' 'www A 192.0.2.14' 'z\. A 192.0.2.16'
         printf '%s\n' 'sub\.dot NS ns.sub\.dot' 'ns.sub\.dot A 192.0.2.15'
     } > "$T/$z.zone"
     case "$z" in *nsec3*) opt="-3 - -H 0" ;; *) opt="" ;; esac
@@ -81,6 +82,11 @@ for z in $ZONES; do
     if printf '%s\n' "$out" | grep -q 'status: NOERROR' && printf '%s\n' "$out" | grep -q '192.0.2.10' && printf '%s\n' "$out" | grep -q 'RRSIG'; then
         pass "$z: a\\.b answers A with its RRSIG"
     else fail "$z: a\\.b A" "$out"; fi
+    # a last label that ends in an escaped dot: z\. is the label "z." under the apex (with it, main's NSEC zone did not load)
+    out=$(./dag @127.0.0.1 -p "$PORT" "z\\..$z" A +dnssec +nohexdump +norec 2>&1)
+    if printf '%s\n' "$out" | grep -q 'status: NOERROR' && printf '%s\n' "$out" | grep -q '192.0.2.16' && printf '%s\n' "$out" | grep -q 'RRSIG'; then
+        pass "$z: z\\. answers A with its RRSIG"
+    else fail "$z: z\\. A" "$out"; fi
     out=$(./dag @127.0.0.1 -p "$PORT" "a\\.c.$z" A +dnssec +nohexdump +norec 2>&1)
     case "$z" in *nsec3*) want=NSEC3 ;; *) want=NSEC ;; esac
     if printf '%s\n' "$out" | grep -q 'status: NXDOMAIN' && printf '%s\n' "$out" | grep -Eq "IN[[:space:]]+$want[[:space:]]"; then pass "$z: a\\.c is NXDOMAIN with $want"

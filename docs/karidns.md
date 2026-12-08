@@ -1961,7 +1961,18 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
 - **A quoted string** is a `<character-string>`: where the type takes a name, a number or an address it is a zone file
   error (`x CNAME "a"`, `x MX 10 "a"`, `x A "192.0.2.1"`), as in BIND; before 0.7 the quotes were dropped. TXT and the
   other string types, HINFO, X25, ISDN, GPOS, the NAPTR strings, the URI target, the CAA value, the DOA media type and the
-  SVCB / HTTPS fields take quoted values.
+  SVCB / HTTPS TargetName take quoted values.
+- **SVCB / HTTPS SvcParams** are read as RFC 9460 §2.1 and Appendix A say, and as BIND reads them: `key` or
+  `key=value`, where the value may be quoted only as `key="value"` (a SvcParam or SvcPriority quoted as a whole is an
+  error) and is a char-string (`\X`, `\DDD`). The `alpn` value is then a comma-separated list in which `\,` and `\\`
+  are a comma and a backslash inside an alpn-id (`alpn="f\\\\oo\\,bar,h2"` is `f\oo,bar` and `h2`); an empty alpn-id
+  is an error. Keys are lower case; `keyNNNNN` has no leading zeros and its value is the wire form, also for a key
+  with a name (`key3=ab` is port 24930). The values of `mandatory`, `port`, `ipv4hint`, `ipv6hint` and `ech` take no
+  escape. The zone-file writer (and `karidns-zone export`) writes `key`, `key=value`, or `key="value"` with `\"`,
+  `\\` and `\DDD` inside. A `key="value"` pair is an error outside SVCB / HTTPS (`x TXT a="b"`, which BIND reads as the
+  two strings `a=` and `b`). `dohpath` is not known by name: write `key7=...` (RFC 9461).
+- **KEY** with both "no key" bits of the flags set (`KEY 49152 3 0`) has no key field (RFC 2535 §3.1.2, §7.1).
+  **DOA** data is base64 or `-` when it is empty (draft-durand-doa-over-dns-03 §3.3); the field is required.
 - **AMTRELAY** of relay type 0 has the relay field `.` (RFC 8777 §4.3.1); **RRSIG** has a Signer's Name with at most as
   many labels as its Labels field (RFC 4035 §5.3.1; BIND refuses more as "out of range").
 - **The RRSIG / SIG signer, the NSEC next name and the DSYNC target** are domain names like the other names of the

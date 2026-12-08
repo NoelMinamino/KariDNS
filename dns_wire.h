@@ -38,6 +38,16 @@ static inline bool parse_u16(const char *s, uint16_t *out) {
     return true;
 }
 
+/* a decimal number 0-4294967295 (no sign, no blank, no other base: BIND's isc_parse_uint32 base 10 for DOA, CSYNC and ZONEMD) */
+static inline bool parse_u32(const char *s, uint32_t *out) {
+    if (!s || *s < '0' || *s > '9') return false;
+    char *endptr;
+    unsigned long long val = strtoull(s, &endptr, 10);
+    if (*endptr != '\0' || val > 0xFFFFFFFFull) return false;
+    if (out) *out = (uint32_t)val;
+    return true;
+}
+
 /* WKS の PROTOCOL (RFC 1035 §3.4.2: マスターファイルでは名前か 10 進数)。名前は WKS の用途である
  * TCP と UDP (大文字小文字を区別しない、BIND と同じ) だけ。シリアライザと karicheck が共有する (K-03)。 */
 static inline bool dns_wks_protocol_from_text(const char *s, uint8_t *out) {
@@ -573,6 +583,15 @@ size_t dns_name_normalize(const char *in, char *out, size_t cap);
 // ゾーンファイルの字句解析で意味を持つもの (RFC 1035 §5.1: ';' '"' '(' ')'、行頭の '$'、'@') にも
 // '\' を付ける。戻り値は strlen(out)、入りきらなければ (size_t)-1。out の大きさは 2 * strlen(name) + 1 あれば足りる。
 size_t dns_name_zone_token(const char *name, char *out, size_t cap);
+/* A SvcParam of SVCB / HTTPS as one zone-file token (RFC 9460 2.1: key, or key=value with the value a char-string, bare or quoted, Appendix A)
+ * in the canonical text form the zone parser keeps and the writers write as it is: the key, the key alone for an empty value; else
+ * key=value, bare when every octet is printable and not special to the lexer, otherwise key="..." with \" \\ and \DDD (the qvpair form BIND
+ * reads).  Refused (*why): a key that is not lower case letters, digits and '-' (BIND 9.20 refuses "ALPN"), a bad escape, a '"' inside the
+ * value, an escape in the value of mandatory / no-default-alpn / port / ipv4hint / ipv6hint / ech (RFC 9460 7.3; BIND: syntax error).
+ * Returns strlen(out), or (size_t)-1.  4 * strlen(tok) + 3 octets of out are always enough. */
+size_t dns_svcparam_canon(const char *tok, char *out, size_t cap, const char **why);
+/* is s a SvcParam in exactly that canonical form? */
+bool dns_svcparam_is_canon(const char *s);
 
 /* メッセージ中の TSIG RR (RFC 8945 §4.2) */
 typedef struct {

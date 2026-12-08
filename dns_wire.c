@@ -2758,6 +2758,187 @@ static int decode_concat_hex_rdata(char *const *fields, int count, uint8_t *res,
     return 0;
 }
 
+/* ---- SVCB / HTTPS SvcParams in presentation form (RFC 9460 section 2.1, Appendix A) ---- */
+
+/* The value of a SvcParam (the text after '=') is a char-string: contiguous, or quoted (RFC 9460 Appendix A).  [*b, *e): the characters
+ * inside the quotes or the token as it is; -1: a quote that does not close at the end */
+static int svc_value_span(const char *v, const char **b, const char **e) {
+    size_t n = strlen(v);
+    if (n && v[0] == '"') {
+        if (n < 2 || v[n - 1] != '"' || dns_char_is_escaped(v, n - 1)) return -1;
+        *b = v + 1;
+        *e = v + n - 1;
+    } else {
+        *b = v;
+        *e = v + n;
+    }
+    return 0;
+}
+
+/* The next octet of a char-string (RFC 9460 Appendix A, RFC 1035 5.1): a plain character (*raw), "\" and a non-digit, or "\DDD" with DDD a
+ * dec-octet 000-255.  1: an octet in *c, 0: the end, -1: a bad escape ("\1a", "\256", a "\" at the end; BIND: syntax error) */
+static int svc_dec_next(const char **p, const char *end, uint8_t *c, bool *raw) {
+    const char *s = *p;
+    if (s >= end) return 0;
+    *raw = *s != '\\';
+    if (*raw) {
+        *c = (uint8_t)*s;
+        *p = s + 1;
+        return 1;
+    }
+    if (end - s < 2) return -1;
+    if (!isdigit((unsigned char)s[1])) {
+        *c = (uint8_t)s[1];
+        *p = s + 2;
+        return 1;
+    }
+    if (end - s < 4 || !isdigit((unsigned char)s[2]) || !isdigit((unsigned char)s[3])) return -1;
+    int v = (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    if (v > 255) return -1;
+    *c = (uint8_t)v;
+    *p = s + 4;
+    return 1;
+}
+
+/* The SvcParamKey of n characters at s: its number, -1 if it is none.  A registered name (RFC 9460 section 14.3.2; lower case, the ABNF of
+ * section 2.1), or "keyNNNNN" without leading zeros (*raw: its value is the wire form).  ci: the names of the mandatory list, which BIND 9.20
+ * takes in any case */
+static long svc_key_from_name(const char *s, size_t n, bool ci, bool *raw) {
+    static const char *const names[] = { "mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint" };
+    *raw = false;
+    for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++)
+        if (strlen(names[k]) == n && (ci ? strncasecmp(names[k], s, n) : strncmp(names[k], s, n)) == 0) return (long)k;
+    if (n < 4 || n > 8 || (ci ? strncasecmp(s, "key", 3) : strncmp(s, "key", 3)) != 0) return -1;
+    if (s[3] == '0' && n > 4) return -1;   /* "key01" (BIND: syntax error) */
+    long v = 0;
+    for (size_t k = 3; k < n; k++) {
+        if (s[k] < '0' || s[k] > '9') return -1;
+        v = v * 10 + (s[k] - '0');
+    }
+    if (v > 65535) return -1;
+    *raw = true;
+    return v;
+}
+
+/* the octets of a SvcParamValue (the text after '='); -1: not a char-string, or more than cap octets */
+static int svc_value_octets(const char *v, uint8_t *out, size_t cap, size_t *len) {
+    const char *p, *end;
+    *len = 0;
+    if (svc_value_span(v, &p, &end) != 0) return -1;
+    for (;;) {
+        uint8_t c;
+        bool raw;
+        int r = svc_dec_next(&p, end, &c, &raw);
+        if (r == 0) return 0;
+        if (r < 0 || (raw && c == '"') || *len >= cap) return -1;
+        out[(*len)++] = c;
+    }
+}
+
+/* the next item of a simple-comma-separated list (RFC 9460 Appendix A.1: no empty item, no "\"), NUL-terminated in item */
+static int svc_simple_item(const uint8_t *v, size_t vlen, size_t *pos, char *item, size_t cap) {
+    size_t n = 0;
+    while (*pos < vlen && v[*pos] != ',') {
+        uint8_t c = v[(*pos)++];
+        if (c == '\0' || c == '\\' || n + 1 >= cap) return -1;
+        item[n++] = (char)c;
+    }
+    if (n == 0) return -1;
+    item[n] = '\0';
+    if (*pos < vlen && ++*pos == vlen) return -1;   /* a ',' at the end */
+    return 0;
+}
+
+/* where the canonical text goes: out (cap with the NUL), or compared with cmp */
+typedef struct {
+    char *out;
+    size_t cap;
+    const char *cmp;
+    size_t n;
+    bool bad;
+} svc_emit_t;
+
+static void svc_put(svc_emit_t *e, char ch) {
+    if (e->bad) return;
+    if (e->cmp) {
+        if (e->cmp[e->n] != ch) e->bad = true;   /* (ch is never NUL: a shorter cmp stops here) */
+    } else if (e->n + 1 >= e->cap) {
+        e->bad = true;
+    } else {
+        e->out[e->n] = ch;
+    }
+    e->n++;
+}
+
+/* an octet that a bare token can hold as it is (the zone-file lexer reads none of these as something else) */
+static bool svc_bare_ok(uint8_t c) { return c > 0x20 && c < 0x7F && !strchr("\"\\;()$@{}", c); }
+
+static const char *svc_canon(const char *tok, svc_emit_t *e) {
+    const char *eq = strchr(tok, '=');
+    size_t klen = eq ? (size_t)(eq - tok) : strlen(tok);
+    if (klen == 0 || klen > 63) return "SvcParamKey is not 1-63 characters (RFC 9460 2.1)";
+    for (size_t i = 0; i < klen; i++)
+        if (!((tok[i] >= 'a' && tok[i] <= 'z') || (tok[i] >= '0' && tok[i] <= '9') || tok[i] == '-'))
+            return "SvcParamKey is not lower case letters, digits and '-' (RFC 9460 2.1)";
+    for (size_t i = 0; i < klen; i++) svc_put(e, tok[i]);
+    if (!eq) return NULL;
+    /* BIND 9.20 refuses an escape in the values of these keys, and so does RFC 9460 7.3 for the address hints: then the value is printable
+     * ASCII without '"' or '\' and its canonical text has no escape either */
+    static const char *const plain_keys[] = { "mandatory", "no-default-alpn", "port", "ipv4hint", "ipv6hint", "ech" };
+    bool plain = false;
+    for (size_t k = 0; k < sizeof(plain_keys) / sizeof(plain_keys[0]); k++)
+        if (strlen(plain_keys[k]) == klen && strncmp(plain_keys[k], tok, klen) == 0) plain = true;
+    const char *b, *end, *p;
+    if (svc_value_span(eq + 1, &b, &end) != 0) return "a quoted SvcParamValue does not end with its closing '\"'";
+    size_t n = 0;
+    bool bare = true;
+    uint8_t c;
+    bool raw;
+    int r;
+    for (p = b; (r = svc_dec_next(&p, end, &c, &raw)) != 0; n++) {
+        if (r < 0) return "bad escape in a SvcParamValue (RFC 9460 Appendix A: \\DDD is a decimal number from 000 to 255)";
+        if (raw && c == '"') return "a '\"' inside a SvcParamValue (RFC 9460 Appendix A: only key=\"value\" is quoted; BIND: unexpected token)";
+        if (plain && (!raw || c < 0x20 || c >= 0x7F || c == '"' || c == '\\'))
+            return "an escape in the value of mandatory, no-default-alpn, port, ipv4hint, ipv6hint or ech (RFC 9460 7.3; BIND: syntax error)";
+        if (!svc_bare_ok(c)) bare = false;
+    }
+    if (n == 0) return NULL;   /* "key=" and "key=\"\"" are the key alone: "the value is interpreted as empty" (RFC 9460 2.1) */
+    svc_put(e, '=');
+    if (!bare) svc_put(e, '"');
+    for (p = b; svc_dec_next(&p, end, &c, &raw) == 1;) {
+        if (bare) {
+            svc_put(e, (char)c);
+        } else if (c == '"' || c == '\\') {
+            svc_put(e, '\\');
+            svc_put(e, (char)c);
+        } else if (c < 0x20 || c >= 0x7F) {
+            svc_put(e, '\\');
+            svc_put(e, (char)('0' + c / 100));
+            svc_put(e, (char)('0' + c / 10 % 10));
+            svc_put(e, (char)('0' + c % 10));
+        } else {
+            svc_put(e, (char)c);
+        }
+    }
+    if (!bare) svc_put(e, '"');
+    return NULL;
+}
+
+size_t dns_svcparam_canon(const char *tok, char *out, size_t cap, const char **why) {
+    svc_emit_t e = { out, cap, NULL, 0, false };
+    const char *w = cap ? svc_canon(tok, &e) : "no room";
+    if (!w && e.bad) w = "SvcParam is too long";
+    if (why) *why = w;
+    if (w) return (size_t)-1;
+    out[e.n] = '\0';
+    return e.n;
+}
+
+bool dns_svcparam_is_canon(const char *s) {
+    svc_emit_t e = { NULL, 0, s, 0, false };
+    return svc_canon(s, &e) == NULL && !e.bad && s[e.n] == '\0';
+}
+
 // RFC非公式だがBIND由来の事実上標準的なTTL表記(w/d/h/m/s)をパースする。
 // 例: "1h30m", "2D", "1W", "90" (単位なしは秒として扱う)
 uint32_t parse_ttl_value(const char *ttl_str) {
@@ -3455,7 +3636,8 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                     type_covered = get_type_code(rec->rdata[0]);
                     if (!parse_u8(rec->rdata[1], &algorithm) ||
                         !parse_u8(rec->rdata[2], &labels)) return -1;
-                    orig_ttl = strtoul(rec->rdata[3], NULL, 10);
+                    /* the Original TTL is a decimal number (RFC 4034 3.2; BIND: no unit, "1h" and "abc" refused, where strtoul gave 1 and 0) */
+                    if (!parse_u32(rec->rdata[3], &orig_ttl)) return -1;
                     if (!dns_dnssec_time_from_text(rec->rdata[4], &sig_exp) ||
                         !dns_dnssec_time_from_text(rec->rdata[5], &sig_inc)) return -1;
                     if (!parse_u16(rec->rdata[6], &key_tag)) return -1;
@@ -3672,199 +3854,123 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 bool has_mandatory_param = false;
 
                 for (int i = 2; i < rec->rdata_count; i++) {
+                    /* the SvcParam in the canonical text form the zone parser keeps (dns_svcparam_canon()): the key, or key=value
+                     * with the value bare or quoted; the value is char-string decoded here (RFC 9460 2.1, Appendix A) */
                     const char *param = rec->rdata[i];
-                    char *eq = strchr(param, '=');
-                    char key_str[64];
-                    const char *val_str = NULL;
-                    if (eq) {
-                        size_t klen = eq - param;
-                        if (klen >= sizeof(key_str)) klen = sizeof(key_str) - 1;
-                        memcpy(key_str, param, klen);
-                        key_str[klen] = '\0';
-                        val_str = eq + 1;
-                    } else {
-                        strncpy(key_str, param, sizeof(key_str) - 1);
-                        key_str[sizeof(key_str) - 1] = '\0';
-                    }
-                    /* RFC 9460 section 2.1: a SvcParamValue may be written contiguous or as a quoted string
-                     * (alpn="h2,h3"). dag and dig print the quoted form for some values, so it must read back. */
-                    char unquoted_val[4096];
-                    if (val_str) {
-                        size_t vl = strlen(val_str);
-                        if (vl >= 2 && val_str[0] == '"' && val_str[vl - 1] == '"') {
-                            if (vl - 2 >= sizeof(unquoted_val)) return -1;
-                            memcpy(unquoted_val, val_str + 1, vl - 2);
-                            unquoted_val[vl - 2] = '\0';
-                            val_str = unquoted_val;
-                        }
-                    }
-                    
-                    uint16_t key = 0;
-                    if (strcasecmp(key_str, "mandatory") == 0) key = 0;
-                    else if (strcasecmp(key_str, "alpn") == 0) key = 1;
-                    else if (strcasecmp(key_str, "no-default-alpn") == 0) key = 2;
-                    else if (strcasecmp(key_str, "port") == 0) key = 3;
-                    else if (strcasecmp(key_str, "ipv4hint") == 0) key = 4;
-                    else if (strcasecmp(key_str, "ech") == 0) key = 5;
-                    else if (strcasecmp(key_str, "ipv6hint") == 0) key = 6;
-                    else if (strncasecmp(key_str, "key", 3) == 0) {
-                        char *endptr;
-                        if (!isdigit((unsigned char)key_str[3])) return -1; // "key", "key+1", "key 1"
-                        long kval = strtol(key_str + 3, &endptr, 10);
-                        if (*endptr != '\0' || kval < 0 || kval > 65535) return -1; // 不正なkeyNNN
-                        key = (uint16_t)kval;
-                    } else return -1; /* RFC 9460 s2.1: a key is a registered name or keyNNN; review low L4 dns_wire.c [11]:
-                                       * a typo ("alnp=h2") was dropped and the record loaded without it (BIND rejects) */
-
+                    const char *eq = strchr(param, '=');
+                    size_t klen = eq ? (size_t)(eq - param) : strlen(param);
+                    bool raw_key = false;
+                    long key = svc_key_from_name(param, klen, false, &raw_key);
+                    if (key < 0) return -1;   /* RFC 9460 s2.1: a registered name or keyNNNNN; review low L4 dns_wire.c [11] */
                     // RFC 9460 §14.3.2: 65535 は "Invalid key" として予約されており使用不可
                     if (key == 65535) return -1;
-                    
                     if (param_count >= 64) return -1;
                     // RFC 9460 §2.1: keys MUST NOT be repeated
                     for (int j = 0; j < param_count; j++) {
                         if (params[j].key == key) return -1;
                     }
+                    uint8_t val[4096];
+                    size_t vlen = 0;
+                    if (eq && svc_value_octets(eq + 1, val, sizeof(val), &vlen) != 0) return -1;
 
                     uint8_t val_wire[4096];
-                    uint16_t val_len = 0;
-                    if (val_str) {
-                        if (key == 0) { // mandatory (RFC 9460 §8)
-                            uint16_t mkeys[64];
-                            size_t mkey_count = 0;
-                            const char *p = val_str;
-                            while (*p) {
-                                const char *comma = strchr(p, ',');
-                                size_t len = comma ? (size_t)(comma - p) : strlen(p);
-                                char mkey_str[64];
-                                if (len >= sizeof(mkey_str)) return -1;
-                                memcpy(mkey_str, p, len); mkey_str[len] = '\0';
-
-                                uint16_t mkey = 0;
-                                if (strcasecmp(mkey_str, "alpn") == 0) mkey = 1;
-                                else if (strcasecmp(mkey_str, "no-default-alpn") == 0) mkey = 2;
-                                else if (strcasecmp(mkey_str, "port") == 0) mkey = 3;
-                                else if (strcasecmp(mkey_str, "ipv4hint") == 0) mkey = 4;
-                                else if (strcasecmp(mkey_str, "ech") == 0) mkey = 5;
-                                else if (strcasecmp(mkey_str, "ipv6hint") == 0) mkey = 6;
-                                else if (strncasecmp(mkey_str, "key", 3) == 0) {
-                                    char *endptr;
-                                    if (!isdigit((unsigned char)mkey_str[3])) return -1;
-                                    long kval = strtol(mkey_str + 3, &endptr, 10);
-                                    if (*endptr != '\0' || kval <= 0 || kval >= 65535) return -1;
-                                    mkey = (uint16_t)kval;
-                                } else return -1; // 未知のキー名は不正
-
-                                if (mkey == 0 || mkey_count >= 64) return -1;
-                                for (size_t j = 0; j < mkey_count; j++) {
-                                    if (mkeys[j] == mkey) return -1; // 重複不可
-                                }
-                                mkeys[mkey_count++] = mkey;
-                                if (!comma) break;
-                                p = comma + 1;
+                    size_t val_len = 0;
+                    if (raw_key) {
+                        /* RFC 9460 s2.1: "keyNNNNN" (also of a key with a name: key3=ab is port 24930, as in BIND): "the decoded value
+                         * SHALL be used as its wire-format encoding"; svcb_params_check() then checks it as the key's value */
+                        memcpy(val_wire, val, vlen);
+                        val_len = vlen;
+                    } else if (key == 0 || key == 4 || key == 6) {
+                        /* mandatory (s8), ipv4hint / ipv6hint (s7.3): a comma-separated list of simple items (Appendix A.1: no empty
+                         * item; the value has no escape, dns_svcparam_canon() refuses one) */
+                        char item[64];
+                        size_t pos = 0;
+                        do {
+                            if (svc_simple_item(val, vlen, &pos, item, sizeof(item)) != 0) return -1;
+                            if (key == 0) {
+                                bool r;
+                                long mkey = svc_key_from_name(item, strlen(item), true, &r);   /* (BIND takes mandatory=ALPN) */
+                                if (mkey <= 0 || mkey >= 65535) return -1;   /* RFC 9460 s8: not "mandatory" itself */
+                                if (val_len >= 2 * 64) return -1;   /* (mandatory_refs[64]; there are at most 64 SvcParams) */
+                                for (size_t m = 0; m < val_len; m += 2)
+                                    if (((val_wire[m] << 8) | val_wire[m + 1]) == mkey) return -1;   /* s8: a key only once */
+                                val_wire[val_len++] = (uint8_t)(mkey >> 8);
+                                val_wire[val_len++] = (uint8_t)(mkey & 0xFF);
+                            } else {
+                                size_t al = key == 4 ? 4 : 16;
+                                if (val_len + al > sizeof(val_wire)) return -1;
+                                if (inet_pton(key == 4 ? AF_INET : AF_INET6, item, &val_wire[val_len]) != 1) return -1;
+                                val_len += al;
+                            }
+                        } while (pos < vlen);
+                        if (key == 0) {
+                            /* RFC 9460 §8: mandatory値リストも昇順ソート; the keys listed are checked against the RR below */
+                            size_t mkey_count = val_len / 2;
+                            for (size_t a = 0; a < mkey_count; a++)
+                                mandatory_refs[a] = (uint16_t)((val_wire[2 * a] << 8) | val_wire[2 * a + 1]);
+                            for (size_t a = 0; a + 1 < mkey_count; a++)
+                                for (size_t b = a + 1; b < mkey_count; b++)
+                                    if (mandatory_refs[b] < mandatory_refs[a]) {
+                                        uint16_t tmp = mandatory_refs[a];
+                                        mandatory_refs[a] = mandatory_refs[b];
+                                        mandatory_refs[b] = tmp;
+                                    }
+                            for (size_t a = 0; a < mkey_count; a++) {
+                                val_wire[2 * a] = (uint8_t)(mandatory_refs[a] >> 8);
+                                val_wire[2 * a + 1] = (uint8_t)(mandatory_refs[a] & 0xFF);
                             }
                             has_mandatory_param = true;
                             mandatory_ref_count = mkey_count;
-                            memcpy(mandatory_refs, mkeys, sizeof(uint16_t) * mkey_count);
-
-                            // RFC 9460 §8: mandatory値リストも昇順ソート
-                            for (size_t a = 0; a + 1 < mkey_count; a++) {
-                                for (size_t b = a + 1; b < mkey_count; b++) {
-                                    if (mkeys[b] < mkeys[a]) {
-                                        uint16_t tmp = mkeys[a];
-                                        mkeys[a] = mkeys[b];
-                                        mkeys[b] = tmp;
-                                    }
-                                }
-                            }
-                            if (val_len + mkey_count * 2 > sizeof(val_wire)) return -1;
-                            for (size_t k = 0; k < mkey_count; k++) {
-                                val_wire[val_len++] = mkeys[k] >> 8;
-                                val_wire[val_len++] = mkeys[k] & 0xFF;
-                            }
-                        } else if (key == 1) { // alpn
-                            const char *p = val_str;
-                            size_t total_vlen = strlen(p);
-                            if (total_vlen >= 2 && p[0] == '"' && p[total_vlen - 1] == '"') {
-                                p++;
-                                total_vlen -= 2;
-                            }
-                            const char *p_end = p + total_vlen;
-                            while (p < p_end) {
-                                const char *comma = memchr(p, ',', (size_t)(p_end - p));
-                                size_t len = comma ? (size_t)(comma - p) : (size_t)(p_end - p);
-                                if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
-                                    p++;
-                                    len -= 2;
-                                }
-                                if (len > 255) return -1;
-                                if (val_len + 1 + len > sizeof(val_wire)) return -1;
-                                val_wire[val_len++] = (uint8_t)len;
-                                memcpy(&val_wire[val_len], p, len);
-                                val_len += len;
-                                if (!comma) break;
-                                p = comma + 1;
-                            }
-                        } else if (key == 3) { // port
-                            uint16_t p;
-                            if (!parse_u16(val_str, &p)) return -1;
-                            val_wire[val_len++] = p >> 8;
-                            val_wire[val_len++] = p & 0xFF;
-                        } else if (key == 4) { // ipv4hint
-                            const char *p = val_str;
-                            while (*p) {
-                                char buf[64];
-                                const char *comma = strchr(p, ',');
-                                size_t len = comma ? (size_t)(comma - p) : strlen(p);
-                                if (len >= sizeof(buf)) return -1;
-                                memcpy(buf, p, len); buf[len] = '\0';
-                                struct in_addr a;
-                                if (inet_pton(AF_INET, buf, &a) != 1) return -1;
-                                if ((size_t)(val_len + 4) > sizeof(val_wire)) return -1;
-                                memcpy(&val_wire[val_len], &a.s_addr, 4);
-                                val_len += 4;
-                                if (!comma) break;
-                                p = comma + 1;
-                            }
-                        } else if (key == 6) { // ipv6hint
-                            const char *p = val_str;
-                            while (*p) {
-                                char buf[64];
-                                const char *comma = strchr(p, ',');
-                                size_t len = comma ? (size_t)(comma - p) : strlen(p);
-                                if (len >= sizeof(buf)) return -1;
-                                memcpy(buf, p, len); buf[len] = '\0';
-                                struct in6_addr a;
-                                if (inet_pton(AF_INET6, buf, &a) != 1) return -1;
-                                if ((size_t)(val_len + 16) > sizeof(val_wire)) return -1;
-                                memcpy(&val_wire[val_len], &a.s6_addr, 16);
-                                val_len += 16;
-                                if (!comma) break;
-                                p = comma + 1;
-                            }
-                        } else if (key == 5) { // ech
-                            size_t blen = strlen(val_str);
-                            if (blen == 0 || (blen % 4) != 0) return -1;
-                            size_t decoded_upper_bound = ((blen + 3) / 4) * 3;
-                            if ((size_t)(val_len + decoded_upper_bound) > sizeof(val_wire)) return -1;
-                            int declen = EVP_DecodeBlock(&val_wire[val_len], (const unsigned char *)val_str, blen);
-                            if (declen < 0) return -1;
-                            int pad = 0;
-                            if (blen > 0 && val_str[blen-1] == '=') pad++;
-                            if (blen > 1 && val_str[blen-2] == '=') pad++;
-                            if (declen < pad) return -1;
-                            val_len += (size_t)(declen - pad);
-                        } else {
-                            // 汎用 keyNNN (RFC 9460 §2.1, Appendix D.2 Figure 5/6):
-                            const char *p = val_str;
-                            size_t vlen = strlen(p);
-                            if (vlen >= 2 && p[0] == '"' && p[vlen - 1] == '"') {
-                                p++;
-                                vlen -= 2;
-                            }
-                            if ((size_t)(val_len + vlen) > sizeof(val_wire)) return -1;
-                            memcpy(&val_wire[val_len], p, vlen);
-                            val_len += vlen;
                         }
+                    } else if (key == 1) {
+                        /* alpn (s7.1.1): a comma-separated list (Appendix A.1) of alpn-ids of 1-255 octets, decoded after the
+                         * char-string decoding: "\," is a comma and "\\" a backslash inside an alpn-id (Figure 10: alpn="f\\\\oo\\,bar,h2"
+                         * is f\oo,bar and h2).  BIND 9.20 also takes "\" before any other octet as that octet; so here */
+                        size_t pos = 0;
+                        do {
+                            size_t lenpos = val_len++, l = 0;
+                            if (lenpos >= sizeof(val_wire)) return -1;
+                            while (pos < vlen && val[pos] != ',') {
+                                uint8_t c = val[pos++];
+                                if (c == '\\') {
+                                    if (pos >= vlen) return -1;   /* a "\" at the end escapes nothing */
+                                    c = val[pos++];
+                                }
+                                if (l >= 255 || val_len >= sizeof(val_wire)) return -1;
+                                val_wire[val_len++] = c;
+                                l++;
+                            }
+                            if (l == 0) return -1;   /* an empty alpn-id: "", "a,,b", "a," (BIND: syntax error) */
+                            val_wire[lenpos] = (uint8_t)l;
+                            if (pos < vlen) {
+                                pos++;   /* the ',' */
+                                if (pos == vlen) return -1;
+                            }
+                        } while (pos < vlen);
+                    } else if (key == 3) {
+                        /* port (s7.2): a decimal number 0-65535 */
+                        char num[8];
+                        uint16_t p;
+                        if (vlen == 0 || vlen >= sizeof(num) || memchr(val, '\0', vlen)) return -1;
+                        memcpy(num, val, vlen);
+                        num[vlen] = '\0';
+                        if (!parse_u16(num, &p)) return -1;
+                        val_wire[val_len++] = (uint8_t)(p >> 8);
+                        val_wire[val_len++] = (uint8_t)(p & 0xFF);
+                    } else if (key == 5) {
+                        /* ech: base64 (RFC 4648), blanks inside skipped and an empty value taken, as BIND 9.20 does */
+                        char b64[4096];
+                        size_t bl = 0;
+                        for (size_t k = 0; k < vlen; k++) {
+                            if (val[k] == ' ' || val[k] == '\t') continue;
+                            if (bl + 1 >= sizeof(b64)) return -1;
+                            b64[bl++] = (char)val[k];
+                        }
+                        if (bl > 0 && decode_b64_buffer(b64, bl, val_wire, sizeof(val_wire), &val_len) != 0) return -1;
+                    } else {
+                        /* no-default-alpn: no value (s7.1.1; svcb_params_check() refuses one) */
+                        memcpy(val_wire, val, vlen);
+                        val_len = vlen;
                     }
 
                     if ((size_t)(storage_offset + val_len) > sizeof(val_storage)) return -1;
@@ -3994,7 +4100,8 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
             }
             case 63: { // ZONEMD
                 if (rec->rdata_count < 4) return -1;
-                uint32_t serial = strtoul(rec->rdata[0], NULL, 10);
+                uint32_t serial;
+                if (!parse_u32(rec->rdata[0], &serial)) return -1;   /* RFC 8976 2.3: a decimal number */
                 uint8_t scheme, halg;
                 if (!parse_u8(rec->rdata[1], &scheme) ||
                     !parse_u8(rec->rdata[2], &halg)) return -1;
@@ -4085,7 +4192,8 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
             }
             case 62: { // CSYNC
                 if (rec->rdata_count < 3) return -1; // Serial, Flags, at least one type
-                uint32_t serial = strtoul(rec->rdata[0], NULL, 10);
+                uint32_t serial;
+                if (!parse_u32(rec->rdata[0], &serial)) return -1;   /* RFC 7477 2.1.1: a decimal number */
                 uint16_t flags;
                 if (!parse_u16(rec->rdata[1], &flags)) return -1;
                 if ((size_t)offset + 6 > max_res_len) return -1;
@@ -4114,7 +4222,7 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
             }
             case 57: // RKEY — wire format identical to DNSKEY/KEY
             case 25: case 48: case 60: { // KEY, DNSKEY, CDNSKEY
-                if (rec->rdata_count < 4) return -1;
+                if (rec->rdata_count < 3) return -1;
                 uint16_t flags;
                 uint8_t proto, alg;
                 if (!parse_u16(rec->rdata[0], &flags) ||
@@ -4124,7 +4232,15 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 res[offset++] = flags >> 8; res[offset++] = flags & 0xFF;
                 res[offset++] = proto;
                 res[offset++] = alg;
-                
+                /* KEY with both bits 0 and 1 of the flags set, the "no key" value: "there is no key information and the RR stops after the
+                 * algorithm octet", and "nothing appears after the algorithm octet" in the text (RFC 2535 3.1.2, 7.1).  BIND 9.20 reads
+                 * "KEY 49152 3 0" and refuses a key after it (extra input text); DNSKEY / CDNSKEY (RFC 4034 2.1) always have a key */
+                if (rec->type_code == 25 && (flags & 0xC000) == 0xC000) {
+                    if (rec->rdata_count != 3) return -1;
+                    break;
+                }
+                if (rec->rdata_count < 4) return -1;
+
                 size_t off = offset;
                 if (decode_concat_b64_rdata(&rec->rdata[3], rec->rdata_count - 3, res, max_res_len, &off) != 0) return -1;
                 offset = off;
@@ -4246,17 +4362,16 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 }
                 break;
             }
-            case 259: { // DOA (RFC 7169 §4.4.2): Digital Object Architecture
+            case 259: { // DOA (draft-durand-doa-over-dns-03 3.2, 3.3; IANA type 259): Digital Object Architecture
                 // rdata[0] = DOA-ENTERPRISE (uint32, decimal)
                 // rdata[1] = DOA-TYPE      (uint32, decimal)
                 // rdata[2] = DOA-LOCATION  (uint8,  decimal)
                 // rdata[3] = DOA-MEDIA-TYPE (quoted string, e.g. "" or "text/plain")
                 // rdata[4..] = DOA-DATA (base64)
                 if (rec->rdata_count < 4) return -1;
-                uint32_t doa_ent  = (uint32_t)strtoul(rec->rdata[0], NULL, 10);
-                uint32_t doa_type = (uint32_t)strtoul(rec->rdata[1], NULL, 10);
+                uint32_t doa_ent, doa_type;
                 uint8_t  doa_loc;
-                if (!parse_u8(rec->rdata[2], &doa_loc)) return -1;
+                if (!parse_u32(rec->rdata[0], &doa_ent) || !parse_u32(rec->rdata[1], &doa_type) || !parse_u8(rec->rdata[2], &doa_loc)) return -1;
                 const char *media   = rec->rdata[3];
                 size_t      mlen    = strlen(media);
                 if (mlen > 255) return -1;
@@ -4275,8 +4390,12 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                     memcpy(&res[offset], media, mlen);
                     offset += mlen;
                 }
-                // DOA-DATA: base64 (省略可)
-                if (rec->rdata_count >= 5) {
+                /* DOA-DATA: base64, white space allowed inside, or a single "-" when it is empty (draft-durand-doa-over-dns-03 3.3).
+                 * The field is not optional: BIND 9.20 refuses "DOA 0 1 2 \"\"" (unexpected end of input) and "- AAAA" (extra input) */
+                if (rec->rdata_count < 5) return -1;
+                if (strcmp(rec->rdata[4], "-") == 0) {
+                    if (rec->rdata_count != 5) return -1;
+                } else {
                     size_t off = offset;
                     if (decode_concat_b64_rdata(&rec->rdata[4], rec->rdata_count - 4,
                                                 res, max_res_len, &off) != 0) return -1;
@@ -5440,10 +5559,10 @@ void dns_record_preparse_cache(struct zone_arena_s *arena, dns_record_t *rec) {
                 if (parse_u8(rec->rdata[1], &rec->cache.rrsig.algorithm) &&
                     parse_u8(rec->rdata[2], &rec->cache.rrsig.labels) &&
                     parse_u16(rec->rdata[6], &rec->cache.rrsig.key_tag) &&
+                    parse_u32(rec->rdata[3], &rec->cache.rrsig.orig_ttl) &&
                     dns_dnssec_time_from_text(rec->rdata[4], &rec->cache.rrsig.sig_exp) &&
                     dns_dnssec_time_from_text(rec->rdata[5], &rec->cache.rrsig.sig_inc)) {
                     rec->cache.rrsig.type_covered = get_type_code(rec->rdata[0]);
-                    rec->cache.rrsig.orig_ttl = strtoul(rec->rdata[3], NULL, 10);
                     rec->cache.rrsig.signer = rec->rdata[7];
                     rec->cache.rrsig.signature = NULL; 
                     rec->cache.rrsig.signature_len = 0;

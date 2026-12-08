@@ -1399,14 +1399,16 @@ static int zone_rdata_fixed_fields(uint16_t type) {
 
 /* May field j of the type be a quoted string?  Only a <character-string> (RFC 1035 5.1, 3.3): TXT and its kin, HINFO, X25, ISDN, GPOS,
  * the NAPTR flags / services / regexp (RFC 3403), the URI target (RFC 7553), the CAA value (RFC 8659 4.1.1), the DOA media type;
- * SVCB / HTTPS take quoted values (RFC 9460 2.1; BIND takes a quoted TargetName too).  Elsewhere BIND refuses a quoted token. */
+ * the SVCB / HTTPS TargetName (BIND takes it quoted).  A SvcParam is quoted only as key="value" (RFC 9460 2.1, Appendix A; BIND's qvpair
+ * token): BIND refuses "alpn=h2" in quotes (unexpected token) and a quoted SvcPriority (not a valid number).  Elsewhere BIND refuses a
+ * quoted token. */
 static bool zone_rdata_quoted_ok(uint16_t type, int j) {
   switch (type) {
     case 16: case 99: case 56: case 258: case 261: case 262:   /* TXT SPF NINFO AVC RESINFO WALLET */
     case 13: case 19: case 20:                                 /* HINFO X25 ISDN */
     case 27:                                                   /* GPOS: three <character-string>s (RFC 1712 section 3) */
-    case 64: case 65:                                          /* SVCB HTTPS */
       return true;
+    case 64: case 65: return j == 1;                           /* SVCB HTTPS: the TargetName */
     case 35: return j >= 2 && j <= 4;                          /* NAPTR */
     case 256: case 257: return j == 2;                         /* URI, CAA */
     case 259: return j == 3;                                   /* DOA */
@@ -2290,6 +2292,26 @@ PROCESS_RECORD:
     }
     return -1;
   }
+  /* The lexer lets a '"' open after a '=' inside a field: that is the key="value" of a SvcParam (RFC 9460 2.1; BIND's qvpair token, which
+   * only SVCB / HTTPS read).  In any other field BIND ends the token at the quote ("x TXT a=\"b\"" is the two strings a= and b, "x CAA 0
+   * issue a=\"b\"" extra input text), where KariDNS kept one field with the quotes in it; the line is refused, as "ab\"c\"" is (review Z-6) */
+  {
+    const bool svc = rec->type_code == 64 || rec->type_code == 65;
+    const int last = txt_wire_from >= 0 ? txt_wire_to : field_idx;   /* (the ALIAS / LUA rewrite has other rdata[] than the fields) */
+    for (int k = 0; k < last; k++) {
+      if (!fields[k] || field_quoted[k] || (svc && k >= rdata_first + 2)) continue;
+      const char *q = fields[k];
+      while (*q && *q != '"') q += (*q == '\\' && q[1]) ? 2 : 1;
+      if (*q) {
+        if (ctx && ctx->err_out) {
+          ctx->err_out->error_message = "a '\"' inside a field (only a SvcParam of SVCB / HTTPS is written key=\"value\"; a quoted string must be a field of its own: put a blank before it)";
+          ctx->err_out->error_offset = (size_t)(fields[k] - buf);
+          ctx->err_out->token_length = strlen(fields[k]);
+        }
+        return -1;
+      }
+    }
+  }
   
   /* TTL を省略したときの値 (R-22 c)。BIND (lib/dns/master.c) と同じ順で決める:
    * 明示した TTL > $TTL (RFC 2308 §4) > 最後に明示された TTL (RFC 1035 §5.1) >
@@ -2375,7 +2397,9 @@ PROCESS_RECORD:
   for (int j = 0; j < rec->rdata_count && !raw_generic; j++) {
       /* a domain name keeps its escapes: expand_domain_name() and the name writer read them ("a\.b" is one label) */
       bool is_domain_name = zone_rdata_name_field(rec->type_code, j);
-      if (!is_domain_name) {
+      if ((rec->type_code == 64 || rec->type_code == 65) && j >= 2) {
+          txt_len[j] = 0;   /* a SvcParam: put in its canonical form below, not unescaped */
+      } else if (!is_domain_name) {
           const char *bad = unescape_string_in_place(rec->rdata[j], txt_like, &txt_len[j]);
           if (bad) {
               if (ctx && ctx->err_out) {
@@ -2474,6 +2498,24 @@ PROCESS_RECORD:
    * (a pointer difference of two allocations is no offset) */
   const char *rdata_src[MAX_RDATA];
   for (int j = 0; j < rec->rdata_count; j++) rdata_src[j] = rec->rdata[j];
+  /* A SvcParam of SVCB / HTTPS is kept in its canonical text form (dns_svcparam_canon()), not unescaped: its value is a char-string that
+   * may be quoted (RFC 9460 2.1, Appendix A), decoded by the encoder, so that key="a\"b", key=\"ab\", a \000 octet and the value-list
+   * escapes of alpn (alpn="f\\\\oo\\,bar,h2" is f\oo,bar and h2, Figure 10) keep their meaning.  The writers write that form as it is.
+   * (It used to be unescaped with the quotes kept, and written as alpn=\"h2,h3\", which BIND reads as the alpn-id "h2,h3" in quotes.) */
+  for (int j = 2; (rec->type_code == 64 || rec->type_code == 65) && !raw_generic && j < rec->rdata_count; j++) {
+    const char *why = NULL;
+    size_t cap = 4 * strlen(rec->rdata[j]) + 4;
+    char *canon = (char *)arena_alloc(arena, cap);
+    if (!canon || dns_svcparam_canon(rec->rdata[j], canon, cap, &why) == (size_t)-1) {
+      if (ctx && ctx->err_out) {
+        ctx->err_out->error_message = canon ? why : "Out of memory";
+        ctx->err_out->error_offset = (size_t)(rdata_src[j] - buf);
+        ctx->err_out->token_length = strlen(rdata_src[j]);
+      }
+      return -1;
+    }
+    rec->rdata[j] = canon;
+  }
   if (raw_generic) {   /* (a bare "\#" with no length is an error from dns_generic_rdata_parse(), as in BIND, not text RDATA) */
     /* RFC 3597 section 5: "\# <length> <hex rdata>". The declared length is a decimal number, the rdata is an
      * even number of hex digits (possibly split into several tokens) and its size MUST equal <length>. Anything

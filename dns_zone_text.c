@@ -428,7 +428,13 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
             break;
         }
         unsigned ff = zrows_field_flags(r, j);
-        if (ff & ZF_NAME) {
+        if ((r->type_code == 64 || r->type_code == 65) && j >= 2) {
+            /* a SvcParam: the parser keeps it in the canonical text form of dns_svcparam_canon(), key or key=value or key="value" with
+             * \" \\ \DDD inside (RFC 9460 2.1, Appendix A), which BIND reads as the same value.  It is no single token for put_token():
+             * written that way, alpn="h2,h3" became alpn=\"h2,h3\", which BIND reads as the alpn-id "h2,h3" with the quotes in it */
+            if (!dns_svcparam_is_canon(r->rdata[j])) return "a SvcParam is not in the canonical text form";
+            out_adds(o, r->rdata[j]);
+        } else if (ff & ZF_NAME) {
             if (!put_name(z, r->rdata[j])) return "a name in the RDATA is not in the canonical text form";
         } else if (ff & ZF_STRING) {
             put_quoted(o, r->rdata[j]);

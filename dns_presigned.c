@@ -71,18 +71,6 @@ static void sb_printf(ps_sb_t *b, const char *fmt, ...) {
     else b->oom = true;          /* callers only format short numbers */
 }
 
-static bool parse_u32(const char *s, uint32_t *v) {
-    if (!s || !*s) return false;
-    uint64_t x = 0;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return false;
-        x = x * 10 + (uint64_t)(*p - '0');
-        if (x > 0xFFFFFFFFull) return false;
-    }
-    *v = (uint32_t)x;
-    return true;
-}
-
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;

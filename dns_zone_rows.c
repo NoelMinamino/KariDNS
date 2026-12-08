@@ -635,7 +635,13 @@ static bool record_content(const dns_record_t *r, dstr_t *out, long *prio, char 
         bool glue = lead >= 0 && j > lead;     /* a split blob is one token */
         if (j > from && !glue) ds_adds(out, " ");
         unsigned ff = zrows_field_flags(r, j);
-        if (ff & ZF_NODOT) ds_add_name(out, r->rdata[j]);
+        if ((r->type_code == 64 || r->type_code == 65) && j >= 2) {   /* a SvcParam, in its canonical text form (dns_zone_text.c) */
+            if (!dns_svcparam_is_canon(r->rdata[j])) {
+                snprintf(err, errlen, "a SvcParam is not in the canonical text form");
+                return false;
+            }
+            ds_adds(out, r->rdata[j]);
+        } else if (ff & ZF_NODOT) ds_add_name(out, r->rdata[j]);
         else if ((ff & ZF_STRING) || r->rdata[j][0] == '\0') ds_add_quoted(out, r->rdata[j]);   /* an empty token would vanish */
         else ds_adds(out, r->rdata[j]);
     }

@@ -17,7 +17,11 @@ ones the pull request bodies report; the host, load and method are in the pull r
   next line into the field (it made the line break an octet of a name and lost the next record), and a type with a fixed number of fields (CNAME,
   NS, PTR, DNAME, MX, SRV, NAPTR, SOA, CAA, URI, DSYNC, ...) no longer drops what follows its last field; nor does `$TTL`, `$ORIGIN` or
   `$INCLUDE`. A quoted name, number or address (`x CNAME "a"`, `x MX 10 "a"`), an AMTRELAY of type 0 without the relay `.`, and an RRSIG
-  whose signer has more labels than its Labels field are refused too. All of these refuse the zone now, as in BIND (`a '\' at the end of a
+  whose signer has more labels than its Labels field are refused too. So are, in SVCB / HTTPS, a SvcParam quoted as a whole (`"alpn=h2"`),
+  an upper-case key (`ALPN=h2`), a `keyNNNNN` with leading zeros, an escape in the value of `mandatory`, `port`, `ipv4hint`, `ipv6hint` or
+  `ech`, an empty alpn-id (`alpn=h2,`) and a `"` inside a value (`key65000=a="b"`); a `key="value"` pair outside SVCB / HTTPS (`x TXT a="b"`,
+  which BIND reads as two fields); a DOA without its data field (`-` when it is empty); and a 32-bit number that is no decimal number in DOA,
+  CSYNC, ZONEMD and the RRSIG Original TTL (`1h`, `abc`). All of these refuse the zone now, as in BIND (`a '\' at the end of a
   line escapes nothing`, `extra input text`, `a quoted string where ...`). Run `karicheck zone` on your zone files before the upgrade.
 - **A text record that cannot be encoded refuses the zone, it is no longer dropped** (#386, re-audit L-2, user decision 2026-12-03): an MX without a name, a TXT without a string, a
   TLSA that is not hex, a WKS port that is none, a number out of range and the like were left out with a warning (`ignoring record ... its RDATA cannot be encoded`) and the
@@ -434,6 +438,24 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     `karidns-zone apply`, the zone loader's `$ORIGIN` of a file zone, the SVCB target warning of `karicheck`, the name comparisons of
     `karidns-zone` and `karidns-dbloader`, and in dag the `+trace` / iterative names, the search list's absolute test, root hints and TSIG key
     names. They count the escapes now (`dns_name_len_no_root()`).
+  - SVCB / HTTPS SvcParams (found in the confirmation review of #429): the parser kept `alpn="h2,h3"` unescaped with its quotes, and the
+    zone-file writer (also `karidns-zone export`) wrote it as `alpn=\"h2,h3\"`, which BIND reads as the alpn-id `"h2,h3"` with the quotes in
+    it, so every SVCB / HTTPS zone written by named-compilezone came back as another ALPN for BIND; `key65000="a b"` likewise. A SvcParam
+    is now kept in a canonical text form and decoded by the encoder as RFC 9460 2.1 and Appendix A say: the value is a char-string, then
+    for alpn a comma-separated list in which `\,` and `\\` are a comma and a backslash (`alpn="f\\\\oo\\,bar,h2"` is `f\oo,bar` and `h2`,
+    Figure 10; it was cut at the escaped comma). The writers give `key`, `key=value` or BIND's `key="value"` with `\"`, `\\` and `\DDD`.
+    A `\000` octet in a value and an empty `ech` are taken, as in BIND; `keyNNNNN=` is the wire form of the value also for a key with a
+    name (`key3=ab` is port 24930, `key1=h2` an error, RFC 9460 2.1), where it was read as the named key's text. Refused as in BIND: a
+    SvcParam or SvcPriority quoted as a whole, an upper-case key, a `keyNNNNN` with leading zeros (also in `mandatory`), a bad escape
+    (`\1a`, `\256`), an escape in the value of `mandatory`, `port`, `ipv4hint`, `ipv6hint` or `ech` (RFC 9460 7.3), an empty item
+    (`alpn=h2,`, `ipv4hint=192.0.2.1,`), a lone `\` at the end of an alpn-id, a `"` inside a value. `ech` skips blanks in its base64, as BIND.
+  - The lexer let a quote open after a `=` in any field (`x TXT a="b"` was one string with the quotes in it; BIND reads the strings `a=` and
+    `b`); outside a SvcParam that is an error now, as `ab"c"` is.
+  - `KEY 49152 3 0` (both "no key" bits of the flags set) was refused; the RDATA stops after the algorithm then (RFC 2535 3.1.2, 7.1), and
+    BIND reads it and refuses a key after it. Both are so now. DNSKEY and CDNSKEY still need their key.
+  - DOA: the data `-` (empty, draft-durand-doa-over-dns-03 3.3) was refused, and a DOA without the data field loaded; now as in BIND.
+  - The 32-bit numbers of DOA (enterprise, type), CSYNC and ZONEMD (serial) and the RRSIG / SIG Original TTL were read with strtoul without a
+    check: `abc` was 0, `1h` was 1 and `4294967296` wrapped. They are decimal numbers 0-4294967295 now, as in BIND.
 
 - **WebAdmin: what a screen leaves behind when it is left, and smaller defects of the interface** (#423, follow-up audit of 0.7: F-74, F-76 to F-79, F-82 to F-91; the page only, no change of the API):
   - The reload poll of a zone page kept running when the page was left while the reload (or a commit with "update the servers") was still being answered, two authenticated requests every 5 seconds for ever: the tab never reached the idle end of the session. It stops with the page now.
