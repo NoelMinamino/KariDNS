@@ -3681,6 +3681,25 @@ static int run_proto(int phase, const char *dir) {
                 CHECK(wk_wait_answer(&lw, lgot, &llen, 5000) && llen > 12 && (lgot[3] & 0x0F) == 0 && (lgot[2] & 0x04) != 0);        /* (NOERROR, authoritative) */
                 CHECK(places_are(0, 2000) && lw.table.nwait == 0 && lw.table.nlook == 0);
                 CHECK(db_recon_delete("default", 777100, NULL) == 1);
+                /* (0.7 review R2 db-store#1) force_fetch bit cleared on delete / zid reuse and preserved on rg_flush */
+                {
+                    db_recon_entry_t re1 = { .source_id = 777101, .name = "ff-old.test.", .stamped = true, .gen = 1, .time = 100, .force = true };
+                    uint32_t z1 = STORE_NONE, z2 = STORE_NONE;
+                    CHECK(db_recon_apply("default", &re1, &z1) == DBR_NEW && z1 != STORE_NONE);
+                    CHECK(db_recon_delete("default", 777101, NULL) == 1);
+                    db_recon_entry_t re2 = { .source_id = 777102, .name = "ff-new.test.", .stamped = true, .gen = 1, .time = 100, .force = false };
+                    CHECK(db_recon_apply("default", &re2, &z2) == DBR_NEW && z2 != STORE_NONE);
+                    CHECK(!db_store_fetch_forced_take("default", "ff-new.test."));
+                    CHECK(db_recon_delete("default", 777102, NULL) == 1);
+                    db_recon_entry_t re3 = { .source_id = 777103, .name = "ff-batch.test.", .stamped = true, .gen = 1, .time = 100, .force = true };
+                    int r3 = DBR_ERROR;
+                    uint32_t z3 = STORE_NONE;
+                    db_recon_apply_n("default", &re3, 1, &r3, &z3);
+                    CHECK(r3 == DBR_NEW && z3 != STORE_NONE);
+                    CHECK(db_store_fetch_forced_take("default", "ff-batch.test."));
+                    CHECK(!db_store_fetch_forced_take("default", "ff-batch.test."));
+                    CHECK(db_recon_delete("default", 777103, NULL) == 1);
+                }
                 /* no zone: the query is refused when the answer comes (the normal answer for a name that is not served) */
                 wk_send(&lw, "nothing2.test.", 1);
                 CHECK(lw.w.n_tx == 0 && lw.table.nwait == 1);
