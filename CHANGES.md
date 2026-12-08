@@ -402,6 +402,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Zone store stamp: sub-second resolution in `karidns_zone_state.changed_at`**: PostgreSQL (`clock_timestamp()`, microseconds) and
+  SQLite3 (`julianday('now')`, microsecond scale) now write sub-second timestamps to `karidns_zone_state.changed_at` instead of whole
+  seconds so a crash-lost commit followed by a new commit to the same zone within the same second cannot collide on
+  `(generation, changed_at)` (`karidns_changes.changed_at` stays Unix seconds; no KDB1 format change).
 - **Cold-page hand-off: exact cancel/hand-over on release, depth admission and 14-bit stamp wrap guard** (#432, flake 137):
   - Expired or cancelled cold-page queries (`PARK_ATT_COLD`) used to leave their hand-off entries at the tail of the worker's attach ring because only claimed zone-attach entries were dropped on release; under bursts, store threads taking newest-first left dead cold requests at the tail, keeping `att_ring_behind()` true into the calm phase after the burst and shedding fresh cold queries at admission. `park_release()` now CAS-clears a still-queued cold slot directly, hands it over to the remaining same-key waiter with the latest deadline (`cold_pass()`, `store.cold_page.rejoin`, rewriting its slot with that waiter's own name), or counts it dead unwalked (`store.cold_page.dead`). `pend_abandon()` likewise passes a pending cold request on with the receiver's own name.
   - Added two-class Little's-Law depth admission (`att_depth_behind()`, separate service-time EWMAs for cold walks vs other foreground attaches, outlier-clamped, `fg <= store_threads` always admitted) alongside the 300 ms tail-age rule, catching sub-300 ms cold bursts that arrive right after a reply-admission pause.
