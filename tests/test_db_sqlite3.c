@@ -3724,8 +3724,12 @@ static void test_signer_waiting_set(void) {
         int64_t ids[2] = { 2, 3 };
         bool yes[2];
         ut_realloc_fail = 1;                                           /* (the first realloc of the call: the list of signer zones, signer_ids_cb()) */
-        CHECK(ids_are_signers(&x, ids, 2, yes, true) == -1 && !yes[0] && !yes[1]);
+        CHECK(ids_are_signers(&x, ids, 2, yes, true) == SIGW_OOM && !yes[0] && !yes[1]);
         CHECK(ids_are_signers(&x, ids, 2, yes, true) == 0 && yes[0] && yes[1]);
+        {   /* (0.7 review R2 loader#2) unsorted ids still match */
+            int64_t rids[2] = { 3, 2 };
+            CHECK(ids_are_signers(&x, rids, 2, yes, true) == 0 && yes[0] && yes[1]);
+        }
         /* (signer_wait_set(): the realloc of the state rows first, idset_add_cb(), then the one of the metadata, signer_ids_cb(); each grows by 64 ids, so with the 3
          * waiting zones here each list has exactly one realloc: 2 is the metadata's.  More zones, or another growth step, change the count.) */
         ut_realloc_fail = 2;
