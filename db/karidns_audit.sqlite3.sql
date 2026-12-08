@@ -50,6 +50,39 @@ CREATE TABLE IF NOT EXISTS karidns_audit_actor (
   db_role        TEXT NULL
 );
 
+-- Signer tables (version 3): created IF NOT EXISTS here so applying this file to a schema version 2 database does not fail on the triggers below.
+CREATE TABLE IF NOT EXISTS karidns_key_requests (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain_id    INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+  kind         VARCHAR(6) NOT NULL DEFAULT 'enable' CHECK (kind IN ('enable', 'add')),
+  algorithm    INTEGER NOT NULL DEFAULT 13 CHECK (algorithm IN (8, 10, 13, 14, 15, 16)),
+  bits         INTEGER NULL CHECK (bits IS NULL OR (bits BETWEEN 1024 AND 8192 AND algorithm IN (8, 10))),
+  key_type     VARCHAR(3) NOT NULL DEFAULT 'csk' CHECK (key_type IN ('csk', 'ksk', 'zsk')),
+  nsec         VARCHAR(5) NULL CHECK (nsec IS NULL OR (nsec IN ('nsec3', 'nsec') AND kind = 'enable')),
+  state        VARCHAR(7) NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'done', 'failed')),
+  message      TEXT NULL,
+  requested_by INTEGER NULL,
+  created_at   INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)),
+  done_at      INTEGER NULL,
+  CONSTRAINT karidns_key_requests_done_chk CHECK ((state = 'pending') = (done_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS karidns_key_requests_domain_idx ON karidns_key_requests (domain_id);
+CREATE INDEX IF NOT EXISTS karidns_key_requests_pending_idx ON karidns_key_requests (id) WHERE state = 'pending';
+CREATE UNIQUE INDEX IF NOT EXISTS karidns_key_requests_one_pending_idx ON karidns_key_requests (domain_id) WHERE state = 'pending';
+
+CREATE TABLE IF NOT EXISTS karidns_signer_state (
+  domain_id        INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
+  signed_at        INTEGER NULL,
+  signed_serial    INTEGER NULL CHECK (signed_serial IS NULL OR signed_serial BETWEEN 0 AND 4294967295),
+  min_expire       INTEGER NULL,
+  next_due         INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)),
+  attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  last_error       TEXT NULL,
+  last_duration_ms INTEGER NULL CHECK (last_duration_ms IS NULL OR last_duration_ms >= 0),
+  signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0)
+);
+CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
+
 -- domains
 DROP TRIGGER IF EXISTS karidns_audit_domains_ins;
 CREATE TRIGGER karidns_audit_domains_ins AFTER INSERT ON domains
