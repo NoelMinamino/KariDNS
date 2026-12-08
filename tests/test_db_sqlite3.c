@@ -3792,7 +3792,7 @@ static void test_signer_waiting_set(void) {
     got = recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT);
     CHECK(got > 0);
     /* a zone that waits longer than the time of the warning: said once a period per view */
-    vs->sigw[0].since = now_ms() - 2 * g_sigw_stuck_ms;
+    vs->sigw[0].since = dns_mono_ms() - 2 * g_sigw_stuck_ms;
     vs->sigw_warned = 0;
     sigw_stuck_check(io);
     const int64_t w1 = vs->sigw_warned;
