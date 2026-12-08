@@ -468,7 +468,13 @@ int zx_export_zone_ex(zx_t *x, const char *zone, const char *view, const dzt_opt
         goto out;
     }
     char err[600];
-    if (!dns_zone_text_write(&z->arena, z->name, fmt, sink, ud, err, sizeof(err))) {
+    /* the zone was read without BIND's check-svcb rules (pdns_zone_finish(): PowerDNS serves such an SVCB); the parse that verifies the text
+     * must not apply them either, or a zone the server serves could not be exported */
+    dzt_opts_t f;
+    memset(&f, 0, sizeof(f));
+    if (fmt) f = *fmt;
+    f.no_check_svcb = true;
+    if (!dns_zone_text_write(&z->arena, z->name, &f, sink, ud, err, sizeof(err))) {
         ZX_ERR(x, DC_DB_EXPORT_WRITE, "Zone '%s': %s", zone, err);
         goto out;
     }

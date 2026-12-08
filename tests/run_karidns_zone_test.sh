@@ -20,6 +20,8 @@
 #  8. import --signer (0.6.0 item C): the usage errors, a signed zone written over an unsigned one (serial, DNSSEC rows, ordername / auth, the metadata),
 #     the --json result (new serial, counts, earliest RRSIG expiration, write id), standard input, a dry run, a zone that changed since the file was made
 #     (exit status 3, nothing written), a file that is not signed, and, with BIND's dnssec-keygen / dnssec-signzone / dnssec-verify, a real signed zone.
+#  9. PowerDNS SVCB rows that BIND's check-svcb refuses are exported and imported again; ohttp / tls-supported-groups are key8 / key9 in the
+#     text and the PowerDNS names in the rows; a bad tls-supported-groups value is refused.
 #
 # Environment: ZONE (default ./karidns-zone; ./karidns-zone-asan runs the ASan build), TZT (./test_zone_text).  SKIP (exit 0, with the reason)
 # without the binary or the sqlite3 command line tool, or with a karidns-zone without the SQLite3 driver.  The json part SKIPs without perl
@@ -1044,6 +1046,38 @@ if command -v dnssec-keygen >/dev/null 2>&1 && command -v dnssec-signzone >/dev/
 else
     ok "xs3: BIND's dnssec tools are not installed (skipped)"
 fi
+
+# ================================================================ 9. PowerDNS SVCB rows (review of #431)
+# PowerDNS serves an SVCB that BIND's check-svcb refuses (a _dns SVCB without alpn, AliasMode with SvcParams): the server reads such rows
+# (dns_pdns_reader.c, no_check_svcb), so export writes them (the text is parsed again without the check-svcb rules) and import / apply
+# take the text back.  ohttp (RFC 9540) and tls-supported-groups (key 9), which PowerDNS 5.1 writes by name: key8 / key9 in the zone text
+# (BIND 9.20 reads that form), the names again in the rows.
+echo "== PowerDNS SVCB rows"
+DB=$T/sv.db
+newdb "$DB"
+mkzone "$T/sv.zone" sv.test. 1
+expect "sv: set up" 0 import sv.test "$T/sv.zone"
+svrow() { q "INSERT INTO records (domain_id, name, type, content, ttl, disabled) SELECT id, '$1', '$2', '$3', 300, 0 FROM domains WHERE name = 'sv.test'"; }
+svrow _dns.sv.test SVCB '1 ns1.sv.test. port=53'
+svrow a.sv.test SVCB '0 b.sv.test. port=53'
+svrow h.sv.test HTTPS '1 . mandatory=ohttp alpn=h2 ohttp tls-supported-groups=29,23'
+expect "sv: export of SVCB rows that BIND's check-svcb refuses and PowerDNS serves" 0 export sv.test
+outhas "...the _dns SVCB without alpn" '^_dns[[:space:]].*SVCB[[:space:]]*1 ns1 port=53$'
+outhas "...the SVCB in AliasMode with a SvcParam" '^a[[:space:]].*SVCB[[:space:]]*0 b port=53$'
+outhas "...ohttp and tls-supported-groups as key8 and key9 (the form BIND reads)" 'HTTPS[[:space:]]*1 . mandatory=key8 alpn=h2 key8 key9="\\000\\029\\000\\023"$'
+cp "$OUT" "$T/sv.out"
+expect "sv: the exported text is imported again" 0 import --serial keep sv.test "$T/sv.out"
+same "...the HTTPS row by the names PowerDNS writes" "$(q "SELECT content FROM records WHERE type = 'HTTPS'")" '1 . mandatory=ohttp alpn=h2 ohttp tls-supported-groups=29,23'
+same "...the _dns SVCB row" "$(q "SELECT content FROM records WHERE name = '_dns.sv.test'")" '1 ns1.sv.test. port=53'
+expect "sv: export again" 0 export sv.test
+cmp -s "$OUT" "$T/sv.out" && ok "...the same text" || bad "...the second export differs" "$(diff "$T/sv.out" "$OUT" | head -6)"
+svrow t.sv.test HTTPS '1 . key9=1'
+expect "sv: a key9 value that is no list of 2-octet numbers (draft-ietf-tls-key-share-prediction-05 3.1) is refused" 1 export sv.test
+q "DELETE FROM records WHERE name = 't.sv.test'"
+svrow t.sv.test HTTPS '1 . tls-supported-groups=29,29'
+expect "sv: a group listed twice is refused" 1 export sv.test
+errhas "...says so" "twice"
+q "DELETE FROM records WHERE name = 't.sv.test'"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_karidns_zone_test: all $PASS checks passed ==="; exit 0; fi

@@ -85,7 +85,7 @@ static int sink_collect(void *ud, const char *d, size_t n) {
 /* the text of a zone; NULL (and err) when the writer fails.  Caller frees. */
 static char *write_text(const zone_arena_t *a, const char *apex, dzt_format_t fmt, bool no_verify, char *err, size_t errlen) {
     sinkbuf_t s = { 0 };
-    dzt_opts_t o = { fmt, no_verify };
+    dzt_opts_t o = { fmt, no_verify, false };
     err[0] = '\0';
     if (!dns_zone_text_write(a, apex, &o, sink_collect, &s, err, errlen)) {
         free(s.p);
@@ -1144,7 +1144,7 @@ static void test_same_zone(void) {
 
     /* sinks: a failing one stops the write, with and without verification; a file */
     sinkbuf_t s = { 0 };
-    dzt_opts_t o = { DZT_AUTO, false };
+    dzt_opts_t o = { DZT_AUTO, false, false };
     s.fail_at = 1;
     CHECK(!dns_zone_text_write(&a, "example.test.", &o, sink_collect, &s, err, sizeof(err)));
     CHECK_HAS(err, "could not be written");
@@ -1841,6 +1841,127 @@ static void test_bind_parity_2(void) {
     }
 }
 
+/* review of #431: ohttp (RFC 9540, key 8) and tls-supported-groups (draft-ietf-tls-key-share-prediction-05, key 9), which PowerDNS 5.1 writes by
+ * name; and the zone text of a PowerDNS zone with SVCB records that BIND's check-svcb refuses */
+static void test_pdns_svc_keys(void) {
+    printf("SvcParams ohttp / tls-supported-groups, check-svcb and the writer's parse again\n");
+    static const struct { const char *in, *canon; } cv[] = {
+        { "ohttp", "key8" }, { "ohttp=", "key8" }, { "ohttp=1", "key8=1" }, { "tls-supported-groups=29,23", "key9=\"\\000\\029\\000\\023\"" },
+        { "tls-supported-groups=\"29,23\"", "key9=\"\\000\\029\\000\\023\"" }, { "tls-supported-groups=16706", "key9=AB" },
+        { "tls-supported-groups=00029,65535", "key9=\"\\000\\029\\255\\255\"" }, { "tls-supported-groups", "key9" },
+        { "mandatory=ohttp,alpn,TLS-Supported-Groups", "mandatory=key8,alpn,key9" }, { "mandatory=alpn", "mandatory=alpn" },
+        { "key8", "key8" }, { "key9=\"\\000\\029\"", "key9=\"\\000\\029\"" },
+        { "tls-supported-groups=29,,23", NULL }, { "tls-supported-groups=29,", NULL }, { "tls-supported-groups=,29", NULL },
+        { "tls-supported-groups=65536", NULL }, { "tls-supported-groups=000029", NULL }, { "tls-supported-groups=x", NULL },
+        { "tls-supported-groups=-1", NULL }, { "tls-supported-groups=\\050\\057", NULL }, { "OHTTP", NULL },
+    };
+    for (size_t i = 0; i < sizeof(cv) / sizeof(cv[0]); i++) {
+        char out[256];
+        const char *why = NULL;
+        size_t n = dns_svcparam_canon(cv[i].in, out, sizeof(out), &why);
+        if (!cv[i].canon) {
+            CHECK_MSG(n == (size_t)-1, "%s was taken as %s", cv[i].in, out);
+            continue;
+        }
+        CHECK_MSG(n != (size_t)-1 && strcmp(out, cv[i].canon) == 0, "%s: %s (%s)", cv[i].in, n == (size_t)-1 ? "refused" : out, why ? why : "");
+        CHECK_MSG(dns_svcparam_is_canon(cv[i].canon), "%s is not canonical", cv[i].canon);
+    }
+    static const struct { const char *canon, *pdns; } pv[] = {
+        { "key8", "ohttp" }, { "key9=\"\\000\\029\\000\\023\"", "tls-supported-groups=29,23" }, { "key9=AB", "tls-supported-groups=16706" },
+        { "mandatory=key8,alpn,key9", "mandatory=ohttp,alpn,tls-supported-groups" }, { "alpn=h2", "alpn=h2" }, { "key65000=x", "key65000=x" },
+        { "key9=A", NULL }, { "key9", NULL },
+    };
+    for (size_t i = 0; i < sizeof(pv) / sizeof(pv[0]); i++) {
+        char out[256];
+        size_t n = dns_svcparam_pdns(pv[i].canon, out, sizeof(out));
+        if (!pv[i].pdns) CHECK_MSG(n == (size_t)-1, "%s was written as %s", pv[i].canon, out);
+        else CHECK_MSG(n != (size_t)-1 && strcmp(out, pv[i].pdns) == 0, "%s: %s", pv[i].canon, n == (size_t)-1 ? "refused" : out);
+    }
+    char out4[4];
+    CHECK(dns_svcparam_pdns("key9=\"\\000\\029\"", out4, sizeof(out4)) == (size_t)-1);   /* no room */
+
+    zone_arena_t b;
+    char err[512], text[2048];
+    static const char head[] = "$ORIGIN example.test.\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
+    snprintf(text, sizeof(text), "%sx HTTPS 1 . mandatory=ohttp alpn=h2 ohttp tls-supported-groups=29,23\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    const dns_record_t *r = rec_x(&b);
+    CHECK(r && r->rdata_count == 6 && strcmp(r->rdata[2], "mandatory=key8") == 0 && strcmp(r->rdata[4], "key8") == 0 &&
+          strcmp(r->rdata[5], "key9=\"\\000\\029\\000\\023\"") == 0);
+    uint8_t wire[512];
+    long n = r ? dns_record_canonical_rdata(r, wire, sizeof(wire)) : -1;
+    static const uint8_t want[] = { 0, 1, 0, 0, 0, 0, 2, 0, 8, 0, 1, 0, 3, 2, 'h', '2', 0, 8, 0, 0, 0, 9, 0, 4, 0, 29, 0, 23 };
+    CHECK_MSG(n == (long)sizeof(want) && memcmp(wire, want, sizeof(want)) == 0, "HTTPS wire: %ld octets", n);
+    char *w = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+    CHECK_MSG(w, "%s", err);
+    if (w) {
+        CHECK_HAS(w, " HTTPS 1 . mandatory=key8 alpn=h2 key8 key9=\"\\000\\029\\000\\023\"\n");   /* as named-compilezone 9.20.31 writes it */
+        free(w);
+    }
+    zrows_t rows;
+    CHECK_MSG(zrows_from_arena(&b, "example.test.", &rows, err, sizeof(err)), "%s", err);
+    const db_record_row_t *row = find_row(&rows, "x.example.test", "HTTPS", NULL);
+    CHECK_MSG(row && strcmp(row->content, "1 . mandatory=ohttp alpn=h2 ohttp tls-supported-groups=29,23") == 0, "%s", row ? row->content : "(none)");
+    zrows_free(&rows);
+    zone_arena_destroy(&b);
+    static const struct { const char *line, *needle; } bad[] = {
+        { "x HTTPS 1 . tls-supported-groups=29,29\n", "twice" }, { "x HTTPS 1 . key9\n", "non-empty" }, { "x HTTPS 1 . key9=\\000\n", "non-empty" },
+        { "x HTTPS 1 . tls-supported-groups\n", "non-empty" }, { "x HTTPS 1 . ohttp=1\n", "ohttp" }, { "x HTTPS 1 . key8=1\n", "ohttp" },
+        { "x HTTPS 1 . ohttp key8\n", "" }, { "x HTTPS 1 . tls-supported-groups=1 key9=\\000\\002\n", "" },
+        { "x HTTPS 1 . mandatory=ohttp alpn=h2\n", "" }, { "x HTTPS 1 . tls-supported-groups=1,a\n", "tls-supported-groups" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, bad[i].line);
+        bool ok2 = parse_bind(text, &b, err, sizeof(err));
+        CHECK_MSG(!ok2, "%s was taken", bad[i].line);
+        if (!ok2 && bad[i].needle[0]) CHECK_MSG(strstr(err, bad[i].needle) != NULL, "%s: %s", bad[i].line, err);
+        zone_arena_destroy(&b);
+    }
+
+    /* > 32 groups exercises the bitmap duplicate-check helper (svcb_groups_has_dup_large) for both valid and duplicate lists */
+    {
+        char big[1024];
+        size_t pos = (size_t)snprintf(big, sizeof(big), "%sx HTTPS 1 . tls-supported-groups=", head);
+        for (int g = 1; g <= 34; g++) pos += (size_t)snprintf(big + pos, sizeof(big) - pos, "%s%d", g == 1 ? "" : ",", g);
+        snprintf(big + pos, sizeof(big) - pos, "\n");
+        CHECK_MSG(parse_bind(big, &b, err, sizeof(err)), "34 unique groups: %s", err);
+        zone_arena_destroy(&b);
+        snprintf(big + pos, sizeof(big) - pos, ",17\n");
+        CHECK_MSG(!parse_bind(big, &b, err, sizeof(err)) && strstr(err, "twice") != NULL, "34+dup groups: %s", err);
+        zone_arena_destroy(&b);
+    }
+
+    /* a zone read without the check-svcb rules (a PowerDNS database, check-svcb no): its text is parsed again without them when the caller
+     * says so (dzt_opts_t.no_check_svcb, set by the exporter); with the rules, the parse again refuses it */
+    snprintf(text, sizeof(text), "%s_dns SVCB 1 ns port=53\na SVCB 0 b port=53\n", head);
+    zone_arena_init(&b);
+    char *buf = strdup(text);
+    CHECK(buf && zone_arena_add_file(&b, buf, strdup(text), strdup("test")) == 0);
+    parse_error_t perr;
+    memset(&perr, 0, sizeof(perr));
+    parse_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.default_origin = ".";
+    ctx.err_out = &perr;
+    ctx.no_check_svcb = true;
+    int rc = buf ? parse_zone_fast(buf, strlen(buf), &b, &ctx) : -1;
+    CHECK_MSG(rc >= 0, "%s", perr.error_message ? perr.error_message : "");
+    if (rc >= 0) {
+        w = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+        CHECK_MSG(!w && strstr(err, "does not parse again") && strstr(err, "alpn"), "%s", err);
+        free(w);
+        sinkbuf_t s = { 0 };
+        dzt_opts_t o = { DZT_BIND, false, true };
+        CHECK_MSG(dns_zone_text_write(&b, "example.test.", &o, sink_collect, &s, err, sizeof(err)), "%s", err);
+        if (s.p) {
+            CHECK_HAS(s.p, "_dns SVCB 1 ns port=53\n");
+            CHECK_HAS(s.p, "a SVCB 0 b port=53\n");
+        }
+        free(s.p);
+    }
+    zone_arena_destroy(&b);
+}
+
 static void test_field_table(void) {
     printf("field table\n");
     dns_record_t r;
@@ -1909,7 +2030,7 @@ static int dump(const char *apex, const char *path, dzt_format_t fmt) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    ok = dns_zone_text_write_file(&a, apex, &(dzt_opts_t){ fmt, false }, stdout, err, sizeof(err));
+    ok = dns_zone_text_write_file(&a, apex, &(dzt_opts_t){ fmt, false, false }, stdout, err, sizeof(err));
     if (!ok) fprintf(stderr, "%s\n", err);
     zone_arena_destroy(&a);
     return ok ? 0 : 1;
@@ -1971,6 +2092,7 @@ int main(int argc, char **argv) {
     test_bind_parity();
     test_svcb_params();
     test_bind_parity_2();
+    test_pdns_svc_keys();
     const char *tmp = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/test_zone_text.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(g_dir)) {

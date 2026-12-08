@@ -1092,7 +1092,7 @@ static void t_round_trip(void) {
             CHECK(strstr(out, "$ORIGIN") == NULL);
         }
         free(out);
-        dzt_opts_t bind = { DZT_BIND, false };
+        dzt_opts_t bind = { DZT_BIND, false, false };
         out = do_export("tdz.test", NULL, &bind);                  /* BIND cannot hold the time stamps and locations */
         CHECK(out == NULL);
         LOG_HAS("db.export.write");

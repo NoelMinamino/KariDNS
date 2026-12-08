@@ -182,6 +182,9 @@ bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, co
     }
     ctx.is_standalone_mode = true;
     ctx.max_records = max_records;
+    /* the rows go into a PowerDNS database, which the server reads without BIND's check-svcb rules (pdns_zone_finish(), as PowerDNS serves such an
+     * SVCB): the text made from such rows (karidns-zone export, then apply --zone-text) reads back here too */
+    ctx.no_check_svcb = true;
     ctx.err_out = &perr;
     ctx.visited_paths = visited_paths;
     ctx.visited_devs = visited_devs;
@@ -640,7 +643,16 @@ static bool record_content(const dns_record_t *r, dstr_t *out, long *prio, char 
                 snprintf(err, errlen, "a SvcParam is not in the canonical text form");
                 return false;
             }
-            ds_adds(out, r->rdata[j]);
+            /* key8 / key9 by the names PowerDNS writes and reads (ohttp, tls-supported-groups=29,23: PowerDNS 5.1 reads a key9 value as that list) */
+            const size_t cl = 5 * strlen(r->rdata[j]) + 32;
+            char *pc = malloc(cl);
+            if (!pc || dns_svcparam_pdns(r->rdata[j], pc, cl) == (size_t)-1) {
+                snprintf(err, errlen, pc ? "a SvcParam cannot be written as PowerDNS content" : "out of memory");
+                free(pc);
+                return false;
+            }
+            ds_adds(out, pc);
+            free(pc);
         } else if (ff & ZF_NODOT) ds_add_name(out, r->rdata[j]);
         else if ((ff & ZF_STRING) || r->rdata[j][0] == '\0') ds_add_quoted(out, r->rdata[j]);   /* an empty token would vanish */
         else ds_adds(out, r->rdata[j]);

@@ -854,7 +854,7 @@ done:
 /* ------------------------------------------------------------------------------------------------------------- */
 
 /* parse the text again and compare */
-static bool verify_text(dzt_t *z, bool tinydns) {
+static bool verify_text(dzt_t *z, bool tinydns, bool no_check_svcb) {
     char why[300];
     bool ok = false;
     char *copy = malloc(z->out.len + 1);                          /* the parser cuts its buffer in place */
@@ -872,6 +872,7 @@ static bool verify_text(dzt_t *z, bool tinydns) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.err_out = &perr;
     ctx.default_origin = tinydns ? z->apex : ".";
+    ctx.no_check_svcb = no_check_svcb;
     int rc = tinydns ? parse_tinydns_data(copy, z->out.len, &pa, &ctx) : parse_zone_fast(copy, z->out.len, &pa, &ctx);
     if (rc < 0) {
         fail_msg(z->err, z->errlen, "the text does not parse again (%s): it is not written", perr.error_message ? perr.error_message : "parse error");
@@ -887,7 +888,7 @@ static bool verify_text(dzt_t *z, bool tinydns) {
 
 bool dns_zone_text_write(const zone_arena_t *arena, const char *apex, const dzt_opts_t *opts, dzt_sink_t sink, void *ud, char *err,
                          size_t errlen) {
-    dzt_opts_t def = { DZT_AUTO, false };
+    dzt_opts_t def = { DZT_AUTO, false, false };
     if (!opts) opts = &def;
     dzt_t z;
     memset(&z, 0, sizeof(z));
@@ -924,7 +925,7 @@ bool dns_zone_text_write(const zone_arena_t *arena, const char *apex, const dzt_
         fail_msg(err, errlen, "the output could not be written");
         goto done;
     }
-    if (!opts->no_verify && !verify_text(&z, tinydns)) goto done;
+    if (!opts->no_verify && !verify_text(&z, tinydns, opts->no_check_svcb)) goto done;
     if (z.out.len && sink(ud, z.out.p, z.out.len) != 0) {
         fail_msg(err, errlen, "the output could not be written");
         goto done;

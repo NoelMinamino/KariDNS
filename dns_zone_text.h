@@ -45,6 +45,8 @@ typedef enum {
 typedef struct {
     dzt_format_t format;
     bool no_verify;     /* do not parse the text again; it is then handed to the sink in pieces while it is made */
+    bool no_check_svcb; /* the parse again does not apply BIND's check-svcb rules (parse_context_t.no_check_svcb): set for a zone of a PowerDNS database,
+                         * which was read without them (dns_pdns_reader.c), so that the text of such a zone verifies */
 } dzt_opts_t;
 
 /* Gets the text in pieces; 0 = ok, anything else stops the write. */

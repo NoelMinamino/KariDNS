@@ -1036,7 +1036,19 @@ static const char *svcb_dohpath_check(const uint8_t *v, size_t n) {
  * none twice).  The values of the keys with a defined format: mandatory (8: two-octet keys in increasing order, at least one, not
  * key 0, each present in the RR), alpn (7.1.1: one or more non-empty alpn-ids filling the value), no-default-alpn (7.1.1: empty,
  * and alpn present), port (7.2: 2 octets), ipv4hint / ipv6hint (7.3: a non-empty list of 4 / 16 octet addresses), ohttp
- * (RFC 9540 4: empty), dohpath (RFC 9461 5: svcb_dohpath_check()).  ech (5) and unknown keys are opaque. */
+ * (RFC 9540 4: empty), dohpath (RFC 9461 5: svcb_dohpath_check()), tls-supported-groups (key 9, draft-ietf-tls-key-share-prediction-05 3.1: a non-empty
+ * list of 2-octet numbers without a repeat).  ech (5) and unknown keys are opaque. */
+static __attribute__((noinline)) bool svcb_groups_has_dup_large(const uint8_t *v, size_t vl) {
+    uint8_t seen[65536 / 8];
+    memset(seen, 0, sizeof(seen));
+    for (size_t i = 0; i < vl; i += 2) {
+        const unsigned g = (unsigned)((v[i] << 8) | v[i + 1]);
+        if (seen[g >> 3] & (1u << (g & 7))) return true;
+        seen[g >> 3] |= (uint8_t)(1u << (g & 7));
+    }
+    return false;
+}
+
 static const char *svcb_params_check(const uint8_t *s, size_t len) {
     long prev = -1;
     bool have_alpn = false, have_nda = false;
@@ -1091,6 +1103,19 @@ static const char *svcb_params_check(const uint8_t *s, size_t len) {
         case 8:
             if (vl != 0) return "ohttp value is not empty (RFC 9540 4)";
             break;
+        case 9: {
+            /* tls-supported-groups: "a sequence of 2-octet numeric values ... An empty list of values is invalid, as is a list containing duplicates"
+             * (draft-ietf-tls-key-share-prediction-05 3.1) */
+            if (vl == 0 || vl % 2) return "tls-supported-groups value is not a non-empty list of 2-octet group numbers (draft-ietf-tls-key-share-prediction-05 3.1)";
+            if (vl > 64) {
+                if (svcb_groups_has_dup_large(v, vl)) return "tls-supported-groups lists a group twice (draft-ietf-tls-key-share-prediction-05 3.1)";
+            } else {
+                for (size_t i = 0; i < vl; i += 2)
+                    for (size_t j = i + 2; j < vl; j += 2)
+                        if (v[i] == v[j] && v[i + 1] == v[j + 1]) return "tls-supported-groups lists a group twice (draft-ietf-tls-key-share-prediction-05 3.1)";
+            }
+            break;
+        }
         default:
             break;
         }
@@ -3057,7 +3082,7 @@ static int svc_dec_next(const char **p, const char *end, uint8_t *c, bool *raw) 
  * section 2.1), or "keyNNNNN" without leading zeros (*raw: its value is the wire form).  ci: the names of the mandatory list, which BIND 9.20
  * takes in any case */
 static long svc_key_from_name(const char *s, size_t n, bool ci, bool *raw) {
-    static const char *const names[] = { "mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath" };   /* (+ RFC 9461 5; BIND 9.20 has no ohttp) */
+    static const char *const names[] = { "mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath" };   /* (+ RFC 9461 5; the names BIND 9.20 does not know, ohttp and tls-supported-groups, are key8 and key9 in the canonical text: svc_pdns_only_key()) */
     *raw = false;
     for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++)
         if (strlen(names[k]) == n && (ci ? strncasecmp(names[k], s, n) : strncmp(names[k], s, n)) == 0) return (long)k;
@@ -3126,6 +3151,62 @@ static void svc_put(svc_emit_t *e, char ch) {
 /* an octet that a bare token can hold as it is (the zone-file lexer reads none of these as something else) */
 static bool svc_bare_ok(uint8_t c) { return c > 0x20 && c < 0x7F && !strchr("\"\\;()$@{}", c); }
 
+/* one octet of a value: as it is when the value is bare, else inside the quotes with \" \\ and \DDD for the octets that need it */
+static void svc_put_octet(svc_emit_t *e, uint8_t c, bool bare) {
+    if (bare) {
+        svc_put(e, (char)c);
+    } else if (c == '"' || c == '\\') {
+        svc_put(e, '\\');
+        svc_put(e, (char)c);
+    } else if (c < 0x20 || c >= 0x7F) {
+        svc_put(e, '\\');
+        svc_put(e, (char)('0' + c / 100));
+        svc_put(e, (char)('0' + c / 10 % 10));
+        svc_put(e, (char)('0' + c % 10));
+    } else {
+        svc_put(e, (char)c);
+    }
+}
+
+/* The SvcParamKeys that PowerDNS 5.1 writes by name and BIND 9.20 does not know (named-checkzone: "syntax error"): ohttp (RFC 9540 4, key 8) and
+ * tls-supported-groups (draft-ietf-tls-key-share-prediction-05 3, key 9; PowerDNS svc-records.cc).  The canonical text has them as key8 and
+ * key9="<wire form>", which BIND reads and named-compilezone writes; dns_svcparam_pdns() writes the names again for the PowerDNS content.
+ * n characters at s, in any case in a mandatory list (as svc_key_from_name() takes the names there); -1: none of them */
+static int svc_pdns_only_key(const char *s, size_t n, bool ci) {
+    if (n == 5 && (ci ? strncasecmp(s, "ohttp", 5) : strncmp(s, "ohttp", 5)) == 0) return 8;
+    if (n == 20 && (ci ? strncasecmp(s, "tls-supported-groups", 20) : strncmp(s, "tls-supported-groups", 20)) == 0) return 9;
+    return -1;
+}
+
+/* "=" and the value of tls-supported-groups=29,23 as key9 has it: draft-ietf-tls-key-share-prediction-05 3.1, "a non-empty comma-separated list" of
+ * decimal numbers 0-65535 (no escape: the caller refused one), each the two octets of a TLS NamedGroup in network byte order ("29,23" is 001d0017).
+ * [b, end): the characters of the value.  A repeated number is refused by svcb_params_check() on the wire form */
+static const char *svc_canon_groups(const char *b, const char *end, svc_emit_t *e) {
+    bool bare = true;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            svc_put(e, '=');
+            if (!bare) svc_put(e, '"');
+        }
+        for (const char *p = b; p < end;) {
+            unsigned long v = 0;
+            size_t d = 0;
+            for (; p < end && *p >= '0' && *p <= '9'; p++, d++)
+                if (d < 5) v = v * 10 + (unsigned long)(*p - '0');
+            if (d == 0 || d > 5 || v > 65535 || (p < end && (*p != ',' || p + 1 == end)))
+                return "tls-supported-groups value is not a comma-separated list of numbers 0-65535 (draft-ietf-tls-key-share-prediction-05 3.1)";
+            if (p < end) p++;   /* the ',' */
+            const uint8_t o[2] = { (uint8_t)(v >> 8), (uint8_t)(v & 0xFF) };
+            for (int k = 0; k < 2; k++) {
+                if (pass == 0 && !svc_bare_ok(o[k])) bare = false;
+                if (pass == 1) svc_put_octet(e, o[k], bare);
+            }
+        }
+    }
+    if (!bare) svc_put(e, '"');
+    return NULL;
+}
+
 static const char *svc_canon(const char *tok, svc_emit_t *e) {
     const char *eq = strchr(tok, '=');
     size_t klen = eq ? (size_t)(eq - tok) : strlen(tok);
@@ -3133,11 +3214,20 @@ static const char *svc_canon(const char *tok, svc_emit_t *e) {
     for (size_t i = 0; i < klen; i++)
         if (!((tok[i] >= 'a' && tok[i] <= 'z') || (tok[i] >= '0' && tok[i] <= '9') || tok[i] == '-'))
             return "SvcParamKey is not lower case letters, digits and '-' (RFC 9460 2.1)";
-    for (size_t i = 0; i < klen; i++) svc_put(e, tok[i]);
+    const int pk = svc_pdns_only_key(tok, klen, false);
+    if (pk >= 0) {
+        svc_put(e, 'k');
+        svc_put(e, 'e');
+        svc_put(e, 'y');
+        svc_put(e, (char)('0' + pk));
+    } else {
+        for (size_t i = 0; i < klen; i++) svc_put(e, tok[i]);
+    }
     if (!eq) return NULL;
-    /* BIND 9.20 refuses an escape in the values of these keys, and so does RFC 9460 7.3 for the address hints: then the value is printable
-     * ASCII without '"' or '\' and its canonical text has no escape either */
-    static const char *const plain_keys[] = { "mandatory", "no-default-alpn", "port", "ipv4hint", "ipv6hint", "ech" };
+    /* BIND 9.20 refuses an escape in the values of these keys, and so does RFC 9460 7.3 for the address hints (and
+     * draft-ietf-tls-key-share-prediction-05 3.1 for tls-supported-groups): then the value is printable ASCII without '"' or '\' and its
+     * canonical text has no escape either */
+    static const char *const plain_keys[] = { "mandatory", "no-default-alpn", "port", "ipv4hint", "ipv6hint", "ech", "tls-supported-groups" };
     bool plain = false;
     for (size_t k = 0; k < sizeof(plain_keys) / sizeof(plain_keys[0]); k++)
         if (strlen(plain_keys[k]) == klen && strncmp(plain_keys[k], tok, klen) == 0) plain = true;
@@ -3158,30 +3248,80 @@ static const char *svc_canon(const char *tok, svc_emit_t *e) {
             continue;
         }
         if (plain && (!raw || c < 0x20 || c >= 0x7F || c == '"' || c == '\\'))
-            return "an escape in the value of mandatory, no-default-alpn, port, ipv4hint, ipv6hint or ech (RFC 9460 7.3; BIND: syntax error)";
+            return "an escape in the value of mandatory, no-default-alpn, port, ipv4hint, ipv6hint, ech or tls-supported-groups (RFC 9460 7.3; BIND: syntax error)";
         if (!svc_bare_ok(c)) bare = false;
     }
     if (n == 0) return NULL;   /* "key=" and "key=\"\"" are the key alone: "the value is interpreted as empty" (RFC 9460 2.1) */
+    if (pk == 9) return svc_canon_groups(b, end, e);
     svc_put(e, '=');
     if (!bare) svc_put(e, '"');
-    for (p = b; svc_dec_next(&p, end, &c, &raw) == 1;) {
-        if (ech && raw && (c == ' ' || c == '\t' || c == '\r')) continue;
-        if (bare) {
-            svc_put(e, (char)c);
-        } else if (c == '"' || c == '\\') {
-            svc_put(e, '\\');
-            svc_put(e, (char)c);
-        } else if (c < 0x20 || c >= 0x7F) {
-            svc_put(e, '\\');
-            svc_put(e, (char)('0' + c / 100));
-            svc_put(e, (char)('0' + c / 10 % 10));
-            svc_put(e, (char)('0' + c % 10));
-        } else {
-            svc_put(e, (char)c);
+    if (klen == 9 && strncmp(tok, "mandatory", 9) == 0) {
+        /* the keys of the list (no escape in it: the octets are the characters), ohttp and tls-supported-groups as key8 and key9 */
+        for (p = b; p < end;) {
+            const char *comma = memchr(p, ',', (size_t)(end - p));
+            const char *ie = comma ? comma : end;
+            const int ik = svc_pdns_only_key(p, (size_t)(ie - p), true);
+            if (ik >= 0) {
+                svc_put(e, 'k');
+                svc_put(e, 'e');
+                svc_put(e, 'y');
+                svc_put(e, (char)('0' + ik));
+            } else {
+                for (const char *q = p; q < ie; q++) svc_put_octet(e, (uint8_t)*q, bare);
+            }
+            if (!comma) break;
+            svc_put(e, ',');
+            p = comma + 1;
+        }
+    } else {
+        for (p = b; svc_dec_next(&p, end, &c, &raw) == 1;) {
+            if (ech && raw && (c == ' ' || c == '\t' || c == '\r')) continue;
+            svc_put_octet(e, c, bare);
         }
     }
     if (!bare) svc_put(e, '"');
     return NULL;
+}
+
+size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap) {
+    const char *eq = strchr(canon, '=');
+    const size_t klen = eq ? (size_t)(eq - canon) : strlen(canon);
+    size_t n = 0;
+#define SVC_PDNS_ADD(s, l) do { if (n + (l) >= cap) return (size_t)-1; memcpy(out + n, (s), (l)); n += (l); } while (0)
+    if (klen == 4 && strncmp(canon, "key8", 4) == 0) {
+        SVC_PDNS_ADD("ohttp", 5);
+        if (eq) SVC_PDNS_ADD(eq, strlen(eq));   /* (a value: refused before it gets here, svcb_params_check()) */
+    } else if (klen == 4 && strncmp(canon, "key9", 4) == 0) {
+        /* PowerDNS 5.1 reads the value of key9 as tls-supported-groups reads it (rcpgenerator.cc), a list of numbers: the wire form is written as one */
+        uint8_t v[4096];
+        size_t vl = 0;
+        if (!eq || svc_value_octets(eq + 1, v, sizeof(v), &vl) != 0 || vl == 0 || vl % 2) return (size_t)-1;
+        SVC_PDNS_ADD("tls-supported-groups=", 21);
+        for (size_t i = 0; i < vl; i += 2) {
+            char num[8];
+            const int w = snprintf(num, sizeof(num), "%s%u", i ? "," : "", (unsigned)((v[i] << 8) | v[i + 1]));
+            SVC_PDNS_ADD(num, (size_t)w);
+        }
+    } else if (klen == 9 && strncmp(canon, "mandatory", 9) == 0 && eq) {
+        /* the names in the list, as PowerDNS writes them (SvcParam::keyToString()) */
+        SVC_PDNS_ADD("mandatory=", 10);
+        for (const char *p = eq + 1; *p;) {
+            const size_t il = strcspn(p, ",");
+            if (il == 4 && strncmp(p, "key8", 4) == 0) SVC_PDNS_ADD("ohttp", 5);
+            else if (il == 4 && strncmp(p, "key9", 4) == 0) SVC_PDNS_ADD("tls-supported-groups", 20);
+            else SVC_PDNS_ADD(p, il);
+            p += il;
+            if (*p == ',') {
+                SVC_PDNS_ADD(",", 1);
+                p++;
+            }
+        }
+    } else {
+        SVC_PDNS_ADD(canon, strlen(canon));
+    }
+#undef SVC_PDNS_ADD
+    out[n] = '\0';
+    return n;
 }
 
 size_t dns_svcparam_canon(const char *tok, char *out, size_t cap, const char **why) {

@@ -423,6 +423,10 @@ static void test_dig_names(void) {
         { "IN SVCB 1 . dohpath=/q{?dns} key8", "1 . key7=\"/q{?dns}\" key8" },
         { "IN SVCB 1 . mandatory=dohpath dohpath=/q{?dns}", "1 . mandatory=key7 key7=\"/q{?dns}\"" },
         { "IN CSYNC 1 0", "1 0" },
+        { "IN SVCB 1 . alpn=h2 ohttp tls-supported-groups=29,23", "1 . alpn=\"h2\" key8 key9=\"\\000\\029\\000\\023\"" },   /* (dig 9.20 has no names for them) */
+        { "IN SVCB 1 . mandatory=ohttp ohttp", "1 . mandatory=key8 key8" },
+        { "IN KEY 0xC000 3 3", "49152 3 3" },   /* the key type "no key": flags, protocol, algorithm (BIND generic_key_nokey()) */
+        { "IN KEY NOKEY|HOST ALL DSA", "49664 255 3" },
     };
     for (size_t i = 0; i < N(cases); i++) {
         zone_arena_t a;
@@ -437,7 +441,33 @@ static void test_dig_names(void) {
             assert(0);
         }
     }
-    printf("  -> %zu forms as dig writes them.\n", N(cases));
+    /* KEY "no key" in every style dig 9.20 has (+multiline, +nocrypto, +rrcomments, +yaml, +short): flags, protocol and algorithm only; DNSKEY with
+     * the same flags is a key (generic_key_nokey(): KEY only) */
+    static const uint8_t nokey[] = { 0xC2, 0x00, 3, 3 }, nokey_data[] = { 0xC2, 0x00, 3, 3, 1, 0, 1 };
+    for (int v = 0; v < 6; v++) {
+        display_opts_t d;
+        memset(&d, 0, sizeof(d));
+        d.show_crypto = v != 2;
+        d.multiline = v == 1 || v == 3;
+        d.rrcomments = v == 3;
+        d.rrcomments_set = v == 3;
+        d.yaml = v == 4;
+        d.short_mode = v == 5;
+        char text[256];
+        format_rdata_for_display(nokey, sizeof(nokey), 25, 0, sizeof(nokey), text, sizeof(text), &d);
+        if (strcmp(text, "49664 3 3") != 0) { fprintf(stderr, "KEY no key, style %d: \"%s\"\n", v, text); assert(0); }
+        format_rdata_for_display(nokey_data, sizeof(nokey_data), 25, 0, sizeof(nokey_data), text, sizeof(text), &d);
+        if (strncmp(text, "49664 3 3 ", 10) != 0 || !(v == 2 ? strstr(text, "[key id = ") : strstr(text, "AQAB"))) {
+            fprintf(stderr, "KEY no key with trailing data, style %d: \"%s\"\n", v, text);
+            assert(0);
+        }
+        format_rdata_for_display(nokey_data, sizeof(nokey_data), 48, 0, sizeof(nokey_data), text, sizeof(text), &d);
+        if (strncmp(text, "49664 3 3 ", 10) != 0 || !(v == 2 ? strstr(text, "[key id = ") : strstr(text, "AQAB"))) {
+            fprintf(stderr, "DNSKEY 49664, style %d: \"%s\"\n", v, text);
+            assert(0);
+        }
+    }
+    printf("  -> %zu forms as dig writes them, KEY without a key in 6 styles.\n", N(cases));
 }
 
 static void test_truncation_robustness(void) {

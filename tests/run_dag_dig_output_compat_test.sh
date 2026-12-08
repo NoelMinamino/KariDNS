@@ -59,6 +59,8 @@ u2 UID \# 4 000003e8
 g2 GID \# 4 000003e9
 un UNSPEC \# 2 0102
 nu NULL \# 2 dead
+nk KEY NOKEY|HOST DNSSEC DSA
+sv SVCB 1 . alpn=h2 ohttp tls-supported-groups=29,23
 EOF
 cp "$SCRIPT_DIR/zones/example.com.zone" "$SCRIPT_DIR/zones/example.com.dnskey" "$SCRIPT_DIR/zones/example.com.hosts" "$TMP_DIR/"
 SECRET="cGhhc2UxNS14MzYtdGVzdC1rZXktMDEyMzQ1Njc4OQ=="
@@ -161,6 +163,13 @@ run g2.rr9.test GID +noall +answer;        has "g2.rr9.test. 300 IN GID \# 4 000
 run un.rr9.test UNSPEC +noall +answer;     has "un.rr9.test. 300 IN UNSPEC \# 2 0102" && ok
 run nu.rr9.test NULL +noall +answer;       has "nu.rr9.test. 300 IN NULL \# 2 DEAD" && ok
 run ri.rr9.test TYPE261 +noall +answer;    has "IN RESINFO \"qnamemin\"" && ok
+# KEY of the key type "no key" (RFC 2535 3.1.2): dig 9.20 writes flags, protocol and algorithm only, in every style (BIND generic_key_nokey())
+run nk.rr9.test KEY +noall +answer;        has "nk.rr9.test. 300 IN KEY 49664 3 3" && ok
+run nk.rr9.test KEY +multiline +noall +answer; has "nk.rr9.test. 300 IN KEY 49664 3 3" && hasnt "(" && hasnt "key id" && ok
+run nk.rr9.test KEY +short;                lines 1 && has "49664 3 3" && ok
+run nk.rr9.test KEY +nocrypto +noall +answer; has "IN KEY 49664 3 3" && hasnt "key id" && ok
+# ohttp (RFC 9540) and tls-supported-groups (key 9): dig 9.20 has no names for them
+run sv.rr9.test SVCB +noall +answer;       has 'sv.rr9.test. 300 IN SVCB 1 . alpn="h2" key8 key9="\000\029\000\023"' && ok
 
 echo "=== search list (D-14) ==="
 run nx A +search +domain=esc.test;         has "status: REFUSED" && hasnt "status: NXDOMAIN" && hasnt "MULTI-SERVER" && ok
@@ -279,6 +288,13 @@ g2.rr9.test GID
 un.rr9.test UNSPEC
 nu.rr9.test NULL
 ri.rr9.test RESINFO +yaml
+nk.rr9.test KEY
+nk.rr9.test KEY +multiline
+nk.rr9.test KEY +short
+nk.rr9.test KEY +yaml
+nk.rr9.test KEY +nocrypto
+sv.rr9.test SVCB
+sv.rr9.test SVCB +multiline
 EOF
     # several queries on the command line: +nohexdump must precede the first query to be global for dag
     c="esc.test SOA ns1.esc.test A ax.test SOA +tcp"

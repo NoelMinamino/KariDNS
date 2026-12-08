@@ -1591,6 +1591,12 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
         }
         case 57: // RKEY — display identical to DNSKEY/KEY
         case 25: case 48: case 60: { // KEY, DNSKEY, CDNSKEY
+            /* KEY of the key type "no key" (flags bits 0-1 both set, RFC 2535 3.1.2, rdlen == 4): dig 9.20 writes flags, protocol and algorithm only,
+             * in every style (BIND generic_key_nokey(): KEY only, not DNSKEY / CDNSKEY / RKEY; rdlen > 4 is malformed and not silently stripped) */
+            if (type == 25 && rdlen == 4 && (pkt[abs_offset] & 0xC0) == 0xC0) {
+                sink_printf(sink, "%u %u %u", (unsigned)((pkt[abs_offset] << 8) | pkt[abs_offset + 1]), pkt[abs_offset + 2], pkt[abs_offset + 3]);
+                return;
+            }
             sink_dnskey_like(sink, &pkt[abs_offset], rdlen, dopt, type == 48 || type == 60);
             return;
         }

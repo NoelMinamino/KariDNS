@@ -492,6 +492,10 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
         zone_limits_t lim0;
         zone_limits_effective(cfg, zcfg, view ? view->name : NULL, &lim0);
         ctx.max_records = (size_t)lim0.max_records;
+        /* check-svcb no: the zone parser leaves BIND's SVCB rules out, as the server does (reload_master_zone()) */
+        zone_veff_t veff0;
+        zone_vopts_effective(cfg, zcfg, view ? view->name : NULL, &veff0);
+        ctx.no_check_svcb = veff0.chk[ZC_SVCB] == CHK_IGNORE;
     }
     int res;
     if (file_format && strcasecmp(file_format, "tinydns") == 0) {

@@ -161,8 +161,32 @@ expect_zones "an NS with no glue is an error by default" 1 "$W/c5.conf" "In-bail
 sed 's/options { not-ready-answer servfail; directory "\(.*\)"; };/options { not-ready-answer servfail; directory "\1"; check-integrity no; };/' "$W/c5.conf" > "$W/c6.conf"
 expect_zones "check-integrity no: the missing glue and MX addresses are not looked for" 0 "$W/c6.conf" "\[OK\] Zone .* is valid\."
 mkconf "$W/c7.conf" "check-sibling no; check-svcb no; check-spf ignore;"
-expect_check "check-sibling, check-svcb and check-spf: read, with a note that they have no effect" 0 "$W/c7.conf" \
-    "check-sibling is accepted, no effect in KariDNS" "check-svcb is accepted" "check-spf is accepted"
+expect_check "check-sibling and check-spf: read, with a note that they have no effect (check-svcb has effect)" 0 "$W/c7.conf" \
+    "check-sibling is accepted, no effect in KariDNS" "check-spf is accepted"
+"$KARICHECK" conf "$W/c7.conf" 2>&1 | grep -q "check-svcb is accepted" && fail "check-svcb should not warn 'no effect'" || pass "check-svcb: no 'no effect' warning"
+# check-svcb yes (default) refuses BIND's SVCB errors; check-svcb no turns them off in options, view and zone (karicheck + server)
+printf '$TTL 300\n$ORIGIN sv.test.\n@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n_dns IN SVCB 1 ns1 port=53\na IN SVCB 0 b port=53\n' > "$W/sv.zone"
+cat > "$W/sv_def.conf" <<EOF
+options { not-ready-answer servfail; directory "$W"; };
+zone "sv.test" { type master; file "$W/sv.zone"; };
+EOF
+expect_zones "check-svcb default (yes): _dns without alpn / AliasMode with params fails karicheck" 1 "$W/sv_def.conf" "alpn"
+cat > "$W/sv_opt_no.conf" <<EOF
+options { not-ready-answer servfail; directory "$W"; check-svcb no; };
+zone "sv.test" { type master; file "$W/sv.zone"; };
+EOF
+expect_zones "check-svcb no in options: karicheck accepts the zone" 0 "$W/sv_opt_no.conf" "\[OK\] Zone .* is valid\."
+cat > "$W/sv_zone_yes.conf" <<EOF
+options { not-ready-answer servfail; directory "$W"; check-svcb no; };
+zone "sv.test" { type master; file "$W/sv.zone"; check-svcb yes; };
+EOF
+expect_zones "check-svcb yes in zone overrides options check-svcb no" 1 "$W/sv_zone_yes.conf" "alpn"
+cat > "$W/sv_zone_no.conf" <<EOF
+options { not-ready-answer servfail; directory "$W"; };
+zone "sv.test" { type master; file "$W/sv.zone"; check-svcb no; };
+EOF
+expect_zones "check-svcb no in zone: karicheck accepts the zone" 0 "$W/sv_zone_no.conf" "\[OK\] Zone .* is valid\."
+"$KARICHECK" zone sv.test "$W/sv_zone_no.conf" > "$W/sv_kz.out" 2>&1 && pass "karicheck zone honours check-svcb no" || fail "karicheck zone check-svcb no: $(cat "$W/sv_kz.out")"
 mkconf "$W/c8.conf" "check-mx maybe;"
 expect_check "an unknown check mode is an error with file:line" 1 "$W/c8.conf" "\[ERROR\] .*c8\.conf:1: options: check-mx: invalid value 'maybe'"
 
@@ -331,6 +355,30 @@ EOF
         kari_kill_tree $S7
     done
 fi
+
+# server 8: check-svcb yes (default) refuses to load the zone; check-svcb no loads and serves both SVCB records
+P8=$(kari_port 8 15908)
+cat > "$W/s8a.conf" <<EOF
+options { not-ready-answer servfail; port $P8; pid-file "none"; bind-address { 127.0.0.1; }; $USER_OPT };
+zone "ex.test" { type master; file "$W/s.zone"; };
+zone "sv.test" { type master; file "$W/sv.zone"; };
+EOF
+start s8a
+if ! wait_up $P8; then fail "server 8a did not start"; tail -20 "$W/s8a.log"; else
+    d $P8 _dns.sv.test SVCB | grep -q "status: SERVFAIL" && pass "server default (check-svcb yes): sv.test fails to load (SERVFAIL)" || fail "server 8a served sv.test: $(d $P8 _dns.sv.test SVCB | head -10)"
+fi
+kari_kill_tree $PIDS; PIDS=""
+cat > "$W/s8b.conf" <<EOF
+options { not-ready-answer servfail; port $P8; pid-file "none"; bind-address { 127.0.0.1; }; $USER_OPT };
+zone "ex.test" { type master; file "$W/s.zone"; };
+zone "sv.test" { type master; file "$W/sv.zone"; check-svcb no; };
+EOF
+start s8b
+if ! wait_up $P8; then fail "server 8b did not start"; tail -20 "$W/s8b.log"; else
+    d $P8 _dns.sv.test SVCB +short | grep -q "1 ns1.sv.test. port=53" && pass "server check-svcb no: _dns.sv.test SVCB is served" || fail "server 8b _dns: $(d $P8 _dns.sv.test SVCB +short)"
+    d $P8 a.sv.test SVCB +short | grep -q "0 b.sv.test. port=53" && pass "server check-svcb no: AliasMode SVCB with params is served" || fail "server 8b a: $(d $P8 a.sv.test SVCB +short)"
+fi
+kari_kill_tree $PIDS; PIDS=""
 
 # karidns-dbloader --check --zone-checks: the policy text is read before the database is opened (karicheck db passes the check-* options this way)
 LOADER="${LOADER:-$ROOT/karidns-dbloader}"
