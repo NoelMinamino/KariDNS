@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-08" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1915,8 +1915,18 @@ log are these tables).
 log, grows it the first time a transaction changes a zone, so a row-by-row
 import of a million records bumps it once; SQLite3: the trigger
 \fBkaridns_changes_generation\fR on \fBkaridns_changes\fR, once per changed
-row). It follows exactly the set of tables that write \fBkaridns_changes\fR. A
-zone with no row has generation 0. \fBON DELETE CASCADE\fR.
+row). \fBchanged_at\fR is stored in microseconds since the Unix epoch:
+PostgreSQL writes \fBclock_timestamp()\fR of the writing statement (microsecond
+resolution), while SQLite3 writes from \fBjulianday('now')\fR (microsecond unit,
+actual millisecond resolution because SQLite's \fB'now'\fR has millisecond
+precision and is fixed within one statement). It is only compared for equality
+as part of the version stamp \fB(generation, changed_at)\fR and is not read as
+seconds by the server or loader (\fBkaridns_changes.changed_at\fR stays Unix
+seconds); on a database whose rows were stamped in seconds before 0.7, the next
+change of a zone writes the new unit, which differs from the stored stamp so
+that zone is fetched once (harmless). It follows exactly the set of tables that
+write \fBkaridns_changes\fR. A zone with no row has generation 0. \fBON DELETE
+CASCADE\fR.
 .TP 8
 \fBkaridns_zone_versions\fR, \fBkaridns_zone_version_rrsets\fR
 \fIWhere:\fR each data schema / the zone file
