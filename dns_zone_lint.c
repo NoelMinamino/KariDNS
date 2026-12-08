@@ -1563,7 +1563,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 if (rcount > 1) {
                     const char *target = rdata[1];
                     size_t len = strlen(target);
-                    if (len > 0 && target[len - 1] != '.' && strcmp(target, ".") != 0) {
+                    if (len > 0 && dns_name_len_no_root(target, len) == len) {   /* ("a\." has no final dot) */
                         kc_warning(t, DC_ZONE_SVCB_TARGET_DOT, "%s record TargetName '%s' does not end with a dot in zone '%s' (%s)\n",
                                 tcode == 64 ? "SVCB" : "HTTPS",
                                 target, domain, in->src);
@@ -1778,8 +1778,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 }
             }
             if (tcode == 44) { // SSHFP
-                if (rcount < 3) {
-                    kc_error(t, DC_ZONE_SSHFP_FIELDS, "SSHFP record requires 3 fields (algorithm, fp_type, fingerprint) for name '%s' in zone '%s'\n",
+                if (rcount < 2) {   /* (the fingerprint may be empty: "1 0", as BIND takes it for fp_type 0 and unknown types) */
+                    kc_error(t, DC_ZONE_SSHFP_FIELDS, "SSHFP record requires the algorithm and the fp_type (and the fingerprint) for name '%s' in zone '%s'\n",
                             arena->records[i].name, domain);
                 } else {
                     char *endp;
@@ -1799,8 +1799,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         kc_warning(t, DC_ZONE_SSHFP_FPTYPE_UNASSIGNED, "SSHFP record for '%s' uses fp_type '%lu' which is outside standard RFC assignments (1=SHA-1, 2=SHA-256)\n",
                                 arena->records[i].name, fpt);
                     }
-                    long fplen = hex_fields_octets(&rdata[2], rcount - 2);
-                    if (fplen <= 0) {
+                    long fplen = rcount > 2 ? hex_fields_octets(&rdata[2], rcount - 2) : 0;
+                    if (fplen < 0) {
                         kc_error(t, DC_ZONE_SSHFP_FINGERPRINT_HEX, "SSHFP invalid fingerprint hex string '%s' for name '%s' in zone '%s'\n",
                                 rdata[2], arena->records[i].name, domain);
                     } else if (*endp == '\0' && (fpt == 1 || fpt == 2)) {

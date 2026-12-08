@@ -53,7 +53,16 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
    - a quoted string that is not a field of its own (`"abc"def`), tag names above 63 characters, bad tinydns IPv6,
      location code (above 2 characters), time stamp, NAPTR strings or SSHFP fingerprint;
    - a file above 256 MiB (also for `karidns-zone import`);
-   - a record that cannot be encoded (it was dropped silently, `zone.record.wire`).
+   - a record that cannot be encoded (it was dropped silently, `zone.record.wire`);
+   - a `\` at the end of a line outside quotes (it joined the next line into the record) and fields after the last
+     one of a type with a fixed number of fields (`x MX 10 a b`: `extra input text`; they were dropped silently),
+     text after the value of `$TTL`, `$ORIGIN` or `$INCLUDE`, a quoted name, number or address (`x CNAME "a"`), an
+     AMTRELAY of type 0 without the relay `.`, and an RRSIG signer with more labels than its Labels field;
+   - in SVCB / HTTPS a SvcParam quoted as a whole (`"alpn=h2"`), an upper-case key, `keyNNNNN` with leading zeros,
+     an escape in `mandatory` / `port` / `ipv4hint` / `ipv6hint` / `ech`, an empty alpn-id (`alpn=h2,`), `keyNNNNN`
+     of a named key whose value is not that key's wire form (`key1=h2`); `key="value"` outside SVCB / HTTPS
+     (`x TXT a="b"`); a DOA without its data field (write `-` for empty data); a 32-bit number that is no
+     decimal number in DOA, CSYNC, ZONEMD or the RRSIG Original TTL (`1h`).
 
    `karicheck zone` also stops reporting `zone.tinydns.skipped` (the cases are errors now): update any script that
    matches on that code.

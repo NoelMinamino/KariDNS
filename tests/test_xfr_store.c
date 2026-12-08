@@ -144,6 +144,11 @@ static void test_key(void) {
   CHECK_EQ(xfr_view_tag("Internal"), xfr_view_tag("INTERNAL"));
   CHECK_EQ(xfr_key_parse(k, (size_t)n, &tag, &kc, z, sizeof(z)), 0);
   CHECK(strcmp(z, "www.example.test.") == 0 && kc == 'd');
+  /* the final dot is the root only when it is not escaped: "a\\." is the label "a\" (its dot dropped), "a\." the label "a." (kept) */
+  n = xfr_key_make("v", XFR_K_CONFIG, "a\\\\.test\\\\.", k, sizeof(k));
+  CHECK(n > 0 && strcmp(k + 9, ".a\\\\.test\\\\") == 0);
+  n = xfr_key_make("v", XFR_K_CONFIG, "a.test\\.", k, sizeof(k));
+  CHECK(n > 0 && strcmp(k + 9, ".a.test\\.") == 0);
   /* 245 octets fit, 246 do not (W12) */
   char nm[300];
   memset(nm, 'a', 245);

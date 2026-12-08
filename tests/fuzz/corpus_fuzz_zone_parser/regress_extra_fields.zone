@@ -1,0 +1,3 @@
+$ORIGIN fuzz.test.
+@ SOA ns h 1 2 3 4 5
+x MX 10 a b

@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-07" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -547,8 +547,15 @@ Zone file syntax that BIND also refuses: a \fB$\fR word that is not a directive,
 \fB$ORIGIN\fR without a name, a record line that starts with a blank before any
 record ("no current owner name"), a \fB\eDDD\fR escape above 255, \fB\e000\fR in
 a field that is not a TXT string, an entry of a \fB$LOCATION\-TAG\fR /
-\fB$ECS\-SUBNET\-TAG\fR definition that is not an address or CIDR; in tinydns
-data a TTL that is not decimal digits and more than 4096 \fB%\fR location lines
+\fB$ECS\-SUBNET\-TAG\fR definition that is not an address or CIDR, a \fB\e\fR
+before the end of a line outside quotes (it does not continue the entry: RFC
+1035 \[u00A7]5.1), fields after the last one of a type with a fixed number of
+fields (\fBx MX 10 a b\fR: \fBextra input text\fR) or after the value of
+\fB$TTL\fR / \fB$ORIGIN\fR / \fB$INCLUDE\fR, a quoted string where a name, a
+number or an address is (\fBx CNAME "a"\fR), an AMTRELAY of type 0 without the
+relay \fB.\fR, an RRSIG signer with more labels than the Labels field; in
+tinydns data a TTL that is not decimal digits and more than 4096 \fB%\fR
+location lines
 .IP \(bu 2
 Catalog zones (\fBcatalog\-zone yes;\fR): \fBversion.<zone> TXT "2"\fR is
 required, and group TXT records without a member PTR record give warnings
@@ -2270,7 +2277,7 @@ digits (the parser refuses the line)
 \fBzone.sshfp.fields\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR an SSHFP record without three fields
+\fIMeaning:\fR an SSHFP record without its algorithm and fingerprint type
 .TP 8
 \fBzone.sshfp.algorithm\-range\fR
 \fISeverity:\fR error

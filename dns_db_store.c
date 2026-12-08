@@ -581,7 +581,7 @@ void db_store_counters(db_store_counters_t *o) {
 /* the store's name of a zone of the registry: no trailing dot (the registry's key keeps it); false: the root zone or too long */
 static bool store_name(const char *zone, char *out, size_t cap, size_t *len) {
   size_t n = strlen(zone);
-  if (n > 0 && zone[n - 1] == '.') n--;
+  n = dns_name_len_no_root(zone, n);   /* ("a\." ends in a label byte) */
   if (n == 0 || n >= cap || n > STORE_NAME_MAX) return false;
   memcpy(out, zone, n);
   out[n] = '\0';

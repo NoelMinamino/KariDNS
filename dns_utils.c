@@ -1037,7 +1037,7 @@ void logev_name_text(const char *name, char *out, size_t n) {
   if (!out || n == 0) return;
   size_t o = 0;
   size_t len = name ? strlen(name) : 0;
-  if (len > 1 && name[len - 1] == '.' && name[len - 2] != '\\') len--;        /* (a final "\." is an escaped dot of the last label) */
+  if (len > 1) len = dns_name_len_no_root(name, len);   /* (a final "\." is an escaped dot of the last label; "a\\." ends in the root) */
   for (size_t i = 0; i < len; i++) {
     unsigned char c = (unsigned char)name[i];
     if (c >= 0x21 && c <= 0x7e && c != '"' && c != ';') {

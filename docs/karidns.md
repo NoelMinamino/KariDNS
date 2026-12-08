@@ -1947,6 +1947,38 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   inside a field (`ab"c d"`) is a zone file error (BIND reads both as two fields; before 0.7 KariDNS kept one field
   `abc"def`). The one exception is the value of a `key="value"` pair (RFC 9460 §2.1, `alpn="h2,h3"`). A `"` that
   belongs to the text is written `\"`.
+- **A `\` before the end of a line** (LF or CR LF) outside quotes is a zone file error (`a '\' at the end of a line
+  escapes nothing`), as in BIND: an entry continues on the next line only inside `( )` (RFC 1035 §5.1). Before 0.7 the
+  line break became an octet of the field and the next line was joined into the record, so `x CNAME a\` followed by
+  `b A 192.0.2.2` was the CNAME target `a\010b` and the A record of `b` was lost. Inside quotes `\` + LF is still the
+  octet LF of the string, and `\\` at the end of a line is the octet `\`.
+- **Extra fields** after the last field of a type with a fixed number of fields (`x CNAME a b`, `x MX 10 a b`,
+  `x SRV 0 0 53 a b`, an SOA with eight fields, ...) are a zone file error (`extra input text`), as in BIND; they used
+  to be dropped without a word. The types whose last field is a list or a value split into tokens (TXT, the type bit
+  maps of NSEC / NSEC3 / CSYNC, the base64 and hex values of DNSKEY, RRSIG, DS, TLSA, ..., WKS, APL, HIP, SVCB) take any
+  number of them. Text after the value of `$TTL`, `$ORIGIN`, `$LOCATION`, `$ECS-SUBNET` or after the origin of `$INCLUDE`
+  is an error too (a comment is not text).
+- **A quoted string** is a `<character-string>`: where the type takes a name, a number or an address it is a zone file
+  error (`x CNAME "a"`, `x MX 10 "a"`, `x A "192.0.2.1"`), as in BIND; before 0.7 the quotes were dropped. TXT and the
+  other string types, HINFO, X25, ISDN, GPOS, the NAPTR strings, the URI target, the CAA value, the DOA media type and the
+  SVCB / HTTPS TargetName take quoted values.
+- **SVCB / HTTPS SvcParams** are read as RFC 9460 §2.1 and Appendix A say, and as BIND reads them: `key` or
+  `key=value`, where the value may be quoted only as `key="value"` (a SvcParam or SvcPriority quoted as a whole is an
+  error) and is a char-string (`\X`, `\DDD`). The `alpn` value is then a comma-separated list in which `\,` and `\\`
+  are a comma and a backslash inside an alpn-id (`alpn="f\\\\oo\\,bar,h2"` is `f\oo,bar` and `h2`); an empty alpn-id
+  is an error. Keys are lower case; `keyNNNNN` has no leading zeros and its value is the wire form, also for a key
+  with a name (`key3=ab` is port 24930). The values of `mandatory`, `port`, `ipv4hint`, `ipv6hint` and `ech` take no
+  escape. The zone-file writer (and `karidns-zone export`) writes `key`, `key=value`, or `key="value"` with `\"`,
+  `\\` and `\DDD` inside. A `key="value"` pair is an error outside SVCB / HTTPS (`x TXT a="b"`, which BIND reads as the
+  two strings `a=` and `b`). `dohpath` is not known by name: write `key7=...` (RFC 9461).
+- **KEY** with both "no key" bits of the flags set (`KEY 49152 3 0`) has no key field (RFC 2535 §3.1.2, §7.1).
+  **DOA** data is base64 or `-` when it is empty (draft-durand-doa-over-dns-03 §3.3); the field is required.
+- **AMTRELAY** of relay type 0 has the relay field `.` (RFC 8777 §4.3.1); **RRSIG** has a Signer's Name with at most as
+  many labels as its Labels field (RFC 4035 §5.3.1; BIND refuses more as "out of range").
+- **The RRSIG / SIG signer, the NSEC next name and the DSYNC target** are domain names like the other names of the
+  RDATA (RFC 4034 §3.2, §4.2; RFC 9859 §2.2): their escapes are kept (`a\.b.` is the one label `a.b`) and a relative
+  name gets the `$ORIGIN`, as in BIND. Before 0.7 they were unescaped first (`a\.b.` became two labels, which a signed
+  zone with such names served as NSEC / RRSIG that validate as bogus) and a relative name got the root.
 - **Tag names** of `$LOCATION-TAG`, `$ECS-SUBNET-TAG`, `$LOCATION` and `$ECS-SUBNET` are at most 63 characters, as in
   the database tables; a longer name is a zone file error (it used to be cut to 63, so two names that differ after
   the 63rd character were one tag).

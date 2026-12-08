@@ -6,6 +6,7 @@
  * key and leaves the histogram buckets out.
  */
 #include "dns_store_status.h"
+#include "dns_utils.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -1024,7 +1025,7 @@ static int add_zone(list_t *l, const store_t *s, const char *spec, char *err, si
   int n = sscanf(spec, "%256s %64s", name, view);
   if (n < 1) { snprintf(err, errn, "ERROR zone name missing\n"); return -1; }
   size_t nl = strlen(name);
-  while (nl > 1 && name[nl - 1] == '.') name[--nl] = '\0';
+  if (nl > 1) name[nl = dns_name_len_no_root(name, nl)] = '\0';   /* one final dot, not an escaped one ("a\." is the label "a.") */
   if (nl > STORE_NAME_MAX) { snprintf(err, errn, "ERROR zone not found\n"); return -1; }
   store_stats_t *st = malloc(sizeof(*st));
   if (!st) { snprintf(err, errn, "ERROR out of memory\n"); return -1; }

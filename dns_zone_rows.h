@@ -121,8 +121,9 @@ void zrows_free(zrows_t *r);
  *              MX and AFSDB target, the SRV target, both SOA names, both RP names and the RRSIG signer.  It keeps the dot (as the zone
  *              file has the absolute name) in NAPTR, SVCB / HTTPS, NSEC (next name), KX, LP and MINFO.
  *   ZF_STRING  the bytes of a <character-string>: written in quotes
- *   ZF_ABS     a name the zone parser keeps as typed (it expands none: SIG / RRSIG signer, NSEC next name, DSYNC target): a zone file for
- *              another server needs the absolute form, so the writer gives it the dot it lacks
+ *   (The SIG / RRSIG signer, the NSEC next name and the DSYNC target are ZF_NAME | ZF_EXPAND like the other names: the zone parser
+ *   keeps their escapes and expands them against $ORIGIN, as BIND does; RFC 4034 sections 3.2 and 4.2, RFC 9859 section 2.2.  They
+ *   had a flag of their own, ZF_ABS, while the parser unescaped them and expanded none.)
  * zrows_field_flags() looks at the record for the fields whose meaning depends on another field (A6, IPSECKEY, AMTRELAY, SVCB, HTTPS).
  * zrows_blob_lead(): the number of leading fields before a base64 / hex blob that may be split into several tokens (-1: none) - the same
  * table as the zone parser's trailing_blob_lead_fields().
@@ -131,7 +132,6 @@ void zrows_free(zrows_t *r);
 #define ZF_EXPAND 0x02u
 #define ZF_NODOT  0x04u
 #define ZF_STRING 0x08u
-#define ZF_ABS    0x10u
 unsigned zrows_field_flags(const dns_record_t *r, int j);
 int zrows_blob_lead(uint16_t type);
 

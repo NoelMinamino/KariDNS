@@ -903,7 +903,7 @@ static int kz_cmd_apply(const kz_args_t *a, kz_ctx_t *x) {
     snprintf(zone, sizeof(zone), "%s", canon);
     for (char *p = zone; *p; p++) *p = (char)tolower((unsigned char)*p);
     size_t zl = strlen(zone);
-    if (zl == 0 || zone[zl - 1] != '.') {
+    if (dns_name_len_no_root(zone, zl) == zl && zl + 1 < sizeof(zone)) {   /* ("a\." has no final dot) */
         zone[zl++] = '.';
         zone[zl] = '\0';
     }

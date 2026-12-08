@@ -760,6 +760,11 @@ static void test_store(int mode, const char *base) {
   CHECK(kv_get("store.zones.stored") == NULL);                       /* the zone form is only the zone */
   store_status_format(js, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, "EXAMPLE.ORG.");
   CHECK(parse_json(js) && strcmp(kv_str("store.zone.name"), "example.org") == 0);          /* case and a trailing dot */
+  /* one final dot only, and not an escaped one: "example.org.." (an empty label) and "example.org\." (the label "org.") are other names */
+  store_status_format(js, STORE_STATUS_OUT_MAX, STORE_FMT_TEXT, "example.org..");
+  CHECK(strcmp(js, "ERROR zone not found\n") == 0);
+  store_status_format(js, STORE_STATUS_OUT_MAX, STORE_FMT_TEXT, "example.org\\.");
+  CHECK(strcmp(js, "ERROR zone not found\n") == 0);
   store_status_format(js, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, "example.com external");
   CHECK(parse_json(js));
   CHECK_EQ(kv_num("store.zone.serial"), 13);

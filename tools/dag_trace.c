@@ -86,7 +86,7 @@ static int resolve_ns_addresses(char names[][256], int name_count, const ns_reso
         }
         if (count == before && report) {
             size_t nlen = strlen(names[j]);
-            if (nlen > 1 && names[j][nlen - 1] == '.') nlen--;
+            if (nlen > 1) nlen = dns_name_len_no_root(names[j], nlen);
             printf(";; couldn't get address for '%.*s' from %s#%d\n", (int)nlen, names[j], rsv->server, rsv->port);
         }
     }
@@ -521,9 +521,7 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
         char clean_name[256];
         snprintf(clean_name, sizeof(clean_name), "%s", ns_names[j]);
         size_t c_len = strlen(clean_name);
-        if (c_len > 1 && clean_name[c_len - 1] == '.') {
-            clean_name[c_len - 1] = '\0';
-        }
+        if (c_len > 1) clean_name[dns_name_len_no_root(clean_name, c_len)] = '\0';   /* ("a\." keeps its escaped dot) */
 
         struct addrinfo hints, *res = NULL;
         memset(&hints, 0, sizeof(hints));
@@ -562,7 +560,7 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
         char clean_first[256];
         snprintf(clean_first, sizeof(clean_first), "%s", ns_names[0]);
         size_t c_len = strlen(clean_first);
-        if (c_len > 0 && clean_first[c_len - 1] == '.') clean_first[c_len - 1] = '\0';
+        if (c_len > 0) clean_first[dns_name_len_no_root(clean_first, c_len)] = '\0';
         fprintf(stderr, "dig: couldn't get address for '%s': no more\n", clean_first);
         return 9;
     }

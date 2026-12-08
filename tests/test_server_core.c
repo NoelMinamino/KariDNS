@@ -1383,6 +1383,8 @@ static void test_logev_helpers(void) {
     assert(strcmp(b, ".") == 0);
     logev_name_text("a\\.b.example.test\\.", b, sizeof(b));                  /* an escaped dot at the end is part of the label */
     assert(strcmp(b, "a\\.b.example.test\\.") == 0);
+    logev_name_text("example.test\\\\.", b, sizeof(b));                      /* "\\" is an escaped backslash: the dot after it is the root */
+    assert(strcmp(b, "example.test\\\\") == 0);
     logev_name_text("a b\"c;d\x01\x7f\xff.test.", b, sizeof(b));
     assert(strcmp(b, "a\\032b\\034c\\059d\\001\\127\\255.test") == 0);
     logev_name_text("abcdefghij.test.", b, 8);                              /* cut, terminated */

@@ -125,9 +125,11 @@ zone_case naptr_flags 1 "must contain only [A-Za-z0-9] characters" 'n NAPTR 1 1 
 zone_case naptr_both  1 "sets both a regexp and a non-root replacement" 'n NAPTR 1 1 "u" "E2U+sip" "!^.*$!sip:a@b!" x.z.example.'
 zone_case caa_short   1 "CAA record requires 3 fields" 'c CAA 0 issue'
 zone_case caa_flags   1 "CAA flags '300' out of range (0-255)" 'c CAA 300 issue "x"'
-zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 "bad tag!" "x"'
+zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 bad-tag! "x"'   # (the tag is a plain token: a quoted one is refused before, as in BIND)
 zone_case caa_crit    1 "unknown tag 'foo' with the critical flag set" 'c CAA 128 foo "x"'
-zone_case sshfp_short 1 "SSHFP record requires 3 fields" 's SSHFP 1 1'
+zone_case sshfp_short 1 "SSHFP fingerprint does not have the size of its type" 's SSHFP 1 1'   # (no fingerprint: BIND takes that only for fp_type 0 and unknown types)
+zone_case sshfp_empty 0 "uses fp_type '0'" 's SSHFP 1 0'
+zone_case sshfp_one   1 "" 's SSHFP 1'
 zone_case sshfp_alg   1 "SSHFP algorithm '300' out of range (0-255)" 's SSHFP 300 1 AABB'
 zone_case sshfp_fp    1 "SSHFP fp_type '300' out of range (0-255)" 's SSHFP 1 300 AABB'
 zone_case sshfp_hex   1 "SSHFP invalid fingerprint hex string 'XYZ'" 's SSHFP 1 1 XYZ'
@@ -172,7 +174,8 @@ zone_case x25_alpha   1 "X25 needs one address of at least 4 decimal digits" 'a 
 zone_case gpos_text   1 "GPOS needs three decimal numbers" 'a GPOS x y z'
 zone_case gpos_range  0 "0 error(s)" 'a GPOS -32.6882 116.8652 10.0'   # (the example of RFC 1712 has no range to refuse)
 zone_case nsec_type   1 "NSEC type bit map names a type" 'a NSEC next.z.example. A BOGUSTYPE'
-zone_case rrsig_type  1 "RRSIG type covered is not a type mnemonic" 'a RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
+zone_case rrsig_type  1 "RRSIG / SIG type covered is not a type mnemonic" 'a RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
+zone_case sig_type    1 "RRSIG / SIG type covered is not a type mnemonic" 'a SIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
 zone_case a6_noname   1 "A6 needs the prefix length" 'a A6 64 ::1:2:3:4'
 zone_case a6_good     0 "0 error(s)" 'a A6 128 prefix.z.example.'
 

@@ -6464,7 +6464,7 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
       char canon[260];
       snprintf(canon, sizeof(canon), "%s", zone);
       size_t cl = strlen(canon);
-      if (cl > 0 && canon[cl - 1] != '.' && cl + 1 < sizeof(canon)) {
+      if (cl > 0 && dns_name_len_no_root(canon, cl) == cl && cl + 1 < sizeof(canon)) {   /* ("a\." has no final dot) */
         canon[cl] = '.';
         canon[cl + 1] = '\0';
       }

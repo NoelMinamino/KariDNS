@@ -36,20 +36,14 @@ void trace_collect_rrs_by_type(const uint8_t *pkt, size_t pkt_len, size_t *roff,
     }
 }
 
+/* the final dot and the label boundary are those of the presentation form: "x\.example.test" is the one label "x.example" under test,
+ * not a name under example.test, and "a\." ends in a label byte (domain_name_is_at_or_below() of dns_utils.h) */
 bool trace_name_is_subdomain(const char *name, const char *owner) {
-    size_t nl = strlen(name), ol = strlen(owner);
-    while (nl > 0 && name[nl - 1] == '.') nl--;
-    while (ol > 0 && owner[ol - 1] == '.') ol--;
-    if (ol == 0) return true; /* root */
-    if (nl < ol) return false;
-    if (strncasecmp(name + nl - ol, owner, ol) != 0) return false;
-    return nl == ol || name[nl - ol - 1] == '.';
+    return domain_name_is_at_or_below(name, owner);
 }
 
 bool trace_name_equal(const char *a, const char *b) {
-    size_t al = strlen(a), bl = strlen(b);
-    while (al > 0 && a[al - 1] == '.') al--;
-    while (bl > 0 && b[bl - 1] == '.') bl--;
+    size_t al = dns_name_len_no_root(a, strlen(a)), bl = dns_name_len_no_root(b, strlen(b));   /* ("a\." keeps its escaped dot) */
     return al == bl && strncasecmp(a, b, al) == 0;
 }
 
@@ -95,7 +89,7 @@ int trace_collect_glue(const uint8_t *pkt, size_t pkt_len, size_t *roff, int arc
 
 void trace_print_received(ssize_t n, const char *addr, int port, const char *name, int ms) {
     size_t len = strlen(name);
-    if (len > 1 && name[len - 1] == '.') len--;
+    if (len > 1) len = dns_name_len_no_root(name, len);
     printf(";; Received %zd bytes from %s#%d(%.*s) in %d ms\n\n", n, addr, port, (int)len, name, ms);
 }
 

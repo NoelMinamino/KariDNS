@@ -237,7 +237,7 @@ static int zx_cb_collect(void *ud, int64_t did, const db_record_row_t *r) {
     zx_feed_t *f = ud;
     if (r->name && !(r->type && (strcasecmp(r->type, "RRSIG") == 0 || zx_chain_type(r->type)))) {          /* (a signature is not what makes a name) */
         size_t n = strlen(r->name);
-        if (n > 1 && r->name[n - 1] == '.') n--;
+        if (n > 1) n = dns_name_len_no_root(r->name, n);
         zx_set_add(&f->names, r->name, n);
     }
     if (r->ordername && r->ordername[0]) zx_set_add(&f->orders, r->ordername, strlen(r->ordername));
@@ -270,7 +270,7 @@ static bool zx_chain_sig_kept(const zx_feed_t *f, const db_record_row_t *r, cons
     if (strcasecmp(covered, "NSEC3PARAM") == 0 || strcasecmp(covered, "TYPE51") == 0) return true;
     const char *name = r->name ? r->name : "";
     size_t n = strlen(name);
-    if (n > 1 && name[n - 1] == '.') n--;
+    if (n > 1) n = dns_name_len_no_root(name, n);
     if (strcasecmp(covered, "NSEC") == 0 || strcasecmp(covered, "TYPE47") == 0) return zx_set_has(&f->names, name, n);
     size_t l = 0;
     while (l < n && name[l] != '.') l++;
@@ -301,7 +301,7 @@ static void zx_add_sig_line(zx_text_t *b, const db_record_row_t *r) {
         if (*q < 0x20 || *q > 0x7e) return;
     char head[512];
     size_t nm = strlen(r->name);
-    if (nm > 1 && r->name[nm - 1] == '.') nm--;
+    if (nm > 1) nm = dns_name_len_no_root(r->name, nm);
     int h = snprintf(head, sizeof(head), "%.*s. %lld IN RRSIG ", (int)nm, r->name, r->ttl_null ? 0LL : (long long)r->ttl);   /* (0..PDNS_MAX_TTL) */
     if (h < 0 || (size_t)h >= sizeof(head)) return;
     zx_text_add(b, head, (size_t)h);

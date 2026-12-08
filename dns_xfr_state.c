@@ -4,6 +4,7 @@
 #include "dns_xfr_state.h"
 
 #include <string.h>
+#include "dns_utils.h"
 
 static void put32(uint8_t *p, uint32_t v) {
   p[0] = (uint8_t)v;
@@ -67,8 +68,7 @@ uint32_t xfr_view_tag(const char *view) {
 /* the canonical zone name without its trailing dot ("" for the root) */
 static size_t zone_len(const char *zone) {
   size_t n = zone ? strlen(zone) : 0;
-  if (n > 0 && zone[n - 1] == '.' && (n < 2 || zone[n - 2] != '\\')) n--;
-  return n;
+  return zone ? dns_name_len_no_root(zone, n) : 0;   /* ("a\\." ends in the root: the escapes before the dot are counted) */
 }
 
 int xfr_key_make(const char *view, int kind, const char *zone, char *out, size_t cap) {

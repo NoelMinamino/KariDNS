@@ -22,6 +22,7 @@
 
 #include "../tools/dag_iter.h"
 #include "../tools/dag_roothints.h"
+#include "../tools/dag_trace_common.h"
 
 static int g_fail = 0;
 
@@ -142,6 +143,18 @@ static void test_name_helpers(void) {
     CHECK(dag_iter_label_count("com.") == 1);
     CHECK(dag_iter_label_count("www.example.com") == 3);
     CHECK(dag_iter_label_count("a\\.b.example.") == 2);
+    /* the final dot: "a\\." is the label a\ and the root, "x.test\." the labels x and "test." (the escapes before the dot are counted) */
+    CHECK(dag_iter_label_count("a\\\\.") == 1);
+    CHECK(dag_iter_label_count("x.test\\.") == 2);
+    /* the trace helpers: the boundary before the owner and the final dot are unescaped ones */
+    CHECK(trace_name_is_subdomain("a.example.test.", "example.test"));
+    CHECK(trace_name_is_subdomain("example.test", "example.test."));
+    CHECK(!trace_name_is_subdomain("x\\.example.test.", "example.test."));
+    CHECK(trace_name_is_subdomain("x\\.example.test.", "test."));
+    CHECK(trace_name_is_subdomain("a.example.test.", "."));
+    CHECK(trace_name_equal("a.example.", "A.example"));
+    CHECK(!trace_name_equal("a\\.", "a\\"));
+    CHECK(trace_name_equal("a\\\\.", "a\\\\"));
 
     dag_iter_name_suffix("www.example.com.", 1, out, sizeof(out));
     CHECK(strcmp(out, "com.") == 0);

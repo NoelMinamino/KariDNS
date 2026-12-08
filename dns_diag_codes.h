@@ -269,7 +269,7 @@ X (ZONE_CAA_FLAGS_UNDEFINED, "zone.caa.flags-undefined", 'W', "a CAA record sets
 X (ZONE_CAA_TAG_SYNTAX, "zone.caa.tag-syntax", 'E', "a CAA tag does not match the RFC 8659 syntax")
 X (ZONE_CAA_TAG_CRITICAL, "zone.caa.tag-critical", 'E', "an unknown CAA tag with the critical flag set")
 X (ZONE_CAA_TAG_UNKNOWN, "zone.caa.tag-unknown", 'W', "an unrecognized CAA tag")
-X (ZONE_SSHFP_FIELDS, "zone.sshfp.fields", 'E', "an SSHFP record without three fields")
+X (ZONE_SSHFP_FIELDS, "zone.sshfp.fields", 'E', "an SSHFP record without its algorithm and fingerprint type")
 X (ZONE_SSHFP_ALGORITHM_RANGE, "zone.sshfp.algorithm-range", 'E', "the algorithm of an SSHFP record is out of range")
 X (ZONE_SSHFP_ALGORITHM_UNASSIGNED, "zone.sshfp.algorithm-unassigned", 'W', "an SSHFP algorithm that is not assigned")
 X (ZONE_SSHFP_FPTYPE_RANGE, "zone.sshfp.fptype-range", 'E', "the fingerprint type of an SSHFP record is out of range")

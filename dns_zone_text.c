@@ -244,10 +244,15 @@ static void put_quoted(dzt_out_t *o, const char *s) {
     out_addc(o, '"');
 }
 
-/* s as one token: bare when nothing in it needs care, else quoted (the parser unquotes and unescapes it) */
-static void put_token(dzt_out_t *o, const char *s) {
-    if (plain_ok(s, strlen(s))) out_adds(o, s);
-    else put_quoted(o, s);
+/* s as one token of a field that is no <character-string> (a number, a mnemonic, an address, base64 or hex: the record was encoded before
+ * it is written, so it holds none of the bytes plain_ok() refuses).  Only an empty value is quoted (no bare token is empty).  false: s is no
+ * plain token, which no record that encodes has; it is refused, not quoted (the parser refuses a quoted number or address, as BIND does) */
+static bool put_token(dzt_out_t *o, const char *s) {
+    size_t n = strlen(s);
+    if (n == 0) put_quoted(o, s);
+    else if (plain_ok(s, n)) out_add(o, s, n);
+    else return false;
+    return true;
 }
 
 /* is the name in the canonical text form of dns_wire.h (so that it holds no blank, control character or unescaped special) and absolute (an
@@ -298,19 +303,6 @@ static bool put_name(dzt_t *z, const char *name) {
     return true;
 }
 
-/* a name the parser keeps as typed (ZF_ABS): the absolute form, so that another server does not append the $ORIGIN to it */
-static void put_abs_name(dzt_t *z, const char *name) {
-    size_t n = strlen(name);
-    char tmp[DNS_NAME_TEXT_SIZE + 2];
-    if (n == 0 || (name[n - 1] == '.' && !dns_char_is_escaped(name, n - 1)) || n >= DNS_NAME_TEXT_SIZE) {   /* "a\." ends in a label byte */
-        put_token(&z->out, name);
-        return;
-    }
-    memcpy(tmp, name, n);
-    tmp[n] = '.';
-    tmp[n + 1] = '\0';
-    put_token(&z->out, tmp);
-}
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* tags and definitions                                                                                           */
@@ -399,6 +391,9 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
     }
     int lead = zrows_blob_lead(r->type_code);
     for (int j = 0; j < r->rdata_count; j++) {
+        /* an empty SSHFP fingerprint (a tinydns '_' line, the wire) is no token: "1 0", as BIND writes and reads it ("" is a quoted string,
+         * which the fingerprint is not) */
+        if (r->type_code == 44 && j == 2 && j == r->rdata_count - 1 && r->rdata[j][0] == '\0') break;
         if (j) out_addc(o, ' ');
         if (lead >= 0 && j == lead) {                              /* a split base64 / hex value: one token */
             bool plain = true;
@@ -408,24 +403,28 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
                 total += l;
                 if (l && !plain_ok(r->rdata[m], l)) plain = false;
             }
-            if (!plain || total == 0) {
-                out_addc(o, '"');
-                for (int m = j; m < r->rdata_count; m++) put_quoted_body(o, r->rdata[m], strlen(r->rdata[m]));
-                out_addc(o, '"');
+            if (total == 0) {
+                out_adds(o, "\"\"");
+            } else if (!plain) {                                   /* (no record that encodes gets here: see put_token()) */
+                return "a base64 or hex value holds a byte that is not plain text";
             } else {
                 for (int m = j; m < r->rdata_count; m++) out_adds(o, r->rdata[m]);
             }
             break;
         }
         unsigned ff = zrows_field_flags(r, j);
-        if (ff & ZF_NAME) {
+        if ((r->type_code == 64 || r->type_code == 65) && j >= 2) {
+            /* a SvcParam: the parser keeps it in the canonical text form of dns_svcparam_canon(), key or key=value or key="value" with
+             * \" \\ \DDD inside (RFC 9460 2.1, Appendix A), which BIND reads as the same value.  It is no single token for put_token():
+             * written that way, alpn="h2,h3" became alpn=\"h2,h3\", which BIND reads as the alpn-id "h2,h3" with the quotes in it */
+            if (!dns_svcparam_is_canon(r->rdata[j])) return "a SvcParam is not in the canonical text form";
+            out_adds(o, r->rdata[j]);
+        } else if (ff & ZF_NAME) {
             if (!put_name(z, r->rdata[j])) return "a name in the RDATA is not in the canonical text form";
-        } else if (ff & ZF_ABS) {
-            put_abs_name(z, r->rdata[j]);
         } else if (ff & ZF_STRING) {
             put_quoted(o, r->rdata[j]);
         } else {
-            put_token(o, r->rdata[j]);
+            if (!put_token(o, r->rdata[j])) return "a field that is no string holds a blank, a control character or a special character";
         }
     }
     return NULL;

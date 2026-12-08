@@ -1905,7 +1905,7 @@ int main() {
             "@ IN SOA ns1.example.com. hostmaster.example.com. 1 7200 3600 1209600 3600\n"
             "@ IN NS ns1.example.com.\n"
             "host1 IN IPSECKEY 10 03 2 gw AQIDBA==\n"
-            "host2 IN AMTRELAY 10 0 03 gw AQIDBA==\n";
+            "host2 IN AMTRELAY 10 0 03 gw\n";   /* (AMTRELAY has no key: RFC 8777 4.3.1 has four fields; BIND: extra input text) */
 
         char *zone_buf = strdup(zone_str);
         parse_context_t ctx = {

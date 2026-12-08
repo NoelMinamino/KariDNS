@@ -12,6 +12,8 @@
  *     the data file can say.
  *  6. database zones: rows -> reader -> writer (a presigned NSEC3 zone made with the signer tools when they are installed, a tinydns zone).
  *  7. dns_zone_text_same_zone() reports each kind of difference; sinks that fail; the field table.
+ *  8. BIND parity of the parser: '\' before a line break, the escapes of the DNSSEC names (RRSIG / SIG signer, NSEC next, DSYNC target)
+ *     and their $ORIGIN, extra fields of the fixed-count types.
  *
  * Usage: test_zone_text [tests-dir]   (default tests; reads tests/db/tdz.test.data)
  */
@@ -235,7 +237,7 @@ static const sample_t k_samples[] = {
     { "IPSECKEY", "10 1 2 192.0.2.38 " B64 },
     { "RRSIG", "A 8 3 300 20300101000000 20200101000000 12345 example.test. AwEAAcvPyrbeMXE2CxVF Jhnp JAWoJJJMiqpbRVvIgN0o" },
     { "NSEC", "next A RRSIG NSEC" },
-    { "RRSIG", "A 8 3 300 20300101000000 20200101000000 12345 example.test " B64 },
+    { "RRSIG", "A 8 3 300 20300101000000 20200101000000 12345 @ " B64 },   /* (a relative signer gets the origin) */
     { "DNSKEY", "257 3 8 " B64 },
     { "DHCID", "AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=" },
     { "NSEC3", "1 0 5 AABB 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG" },
@@ -549,7 +551,7 @@ static void test_hostile(void) {
     /* a '\' that is the last byte of the file escapes nothing (RFC 1035 5.1: \X quotes X).  It used to end the field and then escape the '.'
      * the origin was appended with: the nightly fuzz_zone_text input made the name ":\215N\." without its final dot, which the writer gave
      * back as a relative name; under example.test. "a\" became "a\.example.test.", two labels instead of three */
-    static const char *const dangling[] = { "$ORIGIN  . 1\n@ NS :\327N\\", "$ORIGIN example.test.\n@ NS a\\", "$ORIGIN example.test.\na\\",
+    static const char *const dangling[] = { "$ORIGIN  .\n@ NS :\327N\\", "$ORIGIN example.test.\n@ NS a\\", "$ORIGIN example.test.\na\\",
                                             "$ORIGIN example.test.\nt TXT \"x\" y\\" };
     for (size_t i = 0; i < sizeof(dangling) / sizeof(dangling[0]); i++) {
         CHECK_MSG(!parse_bind(dangling[i], &b, err, sizeof(err)), "input %zu was read", i);
@@ -1330,6 +1332,320 @@ static void test_render(void) {
     }
 }
 
+/* the wire RDATA of record i of a; the length, -1 when it does not encode */
+static long rdata_wire(const zone_arena_t *a, size_t i, uint8_t *w, size_t cap) {
+    return i < a->count ? dns_record_canonical_rdata(&a->records[i], w, cap) : -1;
+}
+
+/* BIND parity of the zone parser (named-checkzone 9.20 is the reference; tests/run_zone_bind_parity_test.sh compares with it when installed) */
+static void test_bind_parity(void) {
+    printf("BIND parity of the parser\n");
+    zone_arena_t b;
+    char err[512];
+    static const char head[] = "$ORIGIN example.test.\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nns AAAA 2001:db8::1\n";
+    char text[1024];
+
+    /* 1. outside quotes a '\' before a line break escapes nothing (RFC 1035 5.1: an entry continues only inside "( )").  It used to make the
+     *    LF / CR an octet of the field and join the next line into the record: "x CNAME a\" + "b A 192.0.2.2" was the CNAME "a\010b" and
+     *    the A record of b was lost.  BIND: unexpected end of input */
+    static const char *const bs_nl[] = { "x CNAME a\\\nb A 192.0.2.2\n", "a\\\nb A 192.0.2.2\n", "a\\\r\nb A 192.0.2.2\n",
+                                         "x MX 10 a\\\nb A 192.0.2.2\n", "x MX ( 10 a\\\n b )\n" };
+    for (size_t i = 0; i < sizeof(bs_nl) / sizeof(bs_nl[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, bs_nl[i]);
+        CHECK_MSG(!parse_bind(text, &b, err, sizeof(err)), "case %zu was read", i);
+        CHECK_HAS(err, "end of a line");
+        zone_arena_destroy(&b);
+    }
+    CHECK(!parse_bind("$ORIGIN .\nx.test. CNAME a\\\nb.test. A 192.0.2.2\n", &b, err, sizeof(err)));
+    CHECK_HAS(err, "end of a line");
+    zone_arena_destroy(&b);
+    /* an escaped '\' before the line break is the octet '\'; inside quotes "\" + LF is the octet LF (as in BIND) */
+    snprintf(text, sizeof(text), "%sx CNAME a\\\\\nt TXT \"a\\\nb\"\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    CHECK(b.count == 6 && strcmp(b.records[4].rdata[0], "a\\\\.example.test.") == 0 && strcmp(b.records[5].rdata[0], "a\nb") == 0);
+    zone_arena_destroy(&b);
+
+    /* 2. the SIG / RRSIG signer, the NSEC next name and the DSYNC target are domain names (RFC 4034 sections 3.2 and 4.2, RFC 2535 section
+     *    7.2, RFC 9859 section 2.2): their escapes are kept (they were unescaped first and read again as text: "a\.b." became two labels)
+     *    and a relative name gets the $ORIGIN (it got the root) */
+    snprintf(text, sizeof(text),
+             "%s"
+             "n1 NSEC a\\.b. A\n"                                                         /* 4: one label "a.b" */
+             "n2 NSEC a A\n"                                                              /* 5: a.example.test. */
+             "n3 NSEC a\\. A\n"                                                           /* 6: the label "a." under the origin */
+             "n4 NSEC @ A\n"                                                              /* 7 */
+             "s1 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\046b. AAAA\n"         /* 8: \046 is '.' inside the label */
+             "s2 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\\\. AAAA\n"          /* 9: the label "a\" */
+             "s3 SIG A 8 3 300 20300101000000 20200101000000 1 sub AAAA\n"               /* 10 */
+             "d1 DSYNC CDS NOTIFY 5359 a\\.b\n",                                          /* 11 */
+             head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    CHECK(b.count == 12);
+    if (b.count == 12) {
+        CHECK_STR(b.records[4].rdata[0], "a\\.b.");
+        CHECK_STR(b.records[5].rdata[0], "a.example.test.");
+        CHECK_STR(b.records[6].rdata[0], "a\\..example.test.");
+        CHECK_STR(b.records[7].rdata[0], "example.test.");
+        CHECK_STR(b.records[9].rdata[7], "a\\\\.");
+        CHECK_STR(b.records[10].rdata[7], "sub.example.test.");
+        CHECK_STR(b.records[11].rdata[3], "a\\.b.example.test.");
+        uint8_t w[512];
+        static const uint8_t ab[] = { 3, 'a', '.', 'b', 0 };
+        long n = rdata_wire(&b, 4, w, sizeof(w));
+        CHECK(n > 5 && memcmp(w, ab, sizeof(ab)) == 0);
+        static const uint8_t adot[] = { 2, 'a', '.', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 4, 't', 'e', 's', 't', 0 };
+        n = rdata_wire(&b, 6, w, sizeof(w));
+        CHECK(n > (long)sizeof(adot) && memcmp(w, adot, sizeof(adot)) == 0);
+        n = rdata_wire(&b, 8, w, sizeof(w));                                                /* 18 octets of fixed fields, then the signer */
+        CHECK(n > 18 + 5 && memcmp(w + 18, ab, sizeof(ab)) == 0);
+        static const uint8_t abs_[] = { 2, 'a', '\\', 0 };
+        n = rdata_wire(&b, 9, w, sizeof(w));
+        CHECK(n > 18 + 4 && memcmp(w + 18, abs_, sizeof(abs_)) == 0);
+        static const uint8_t dsync[] = { 3, 'a', '.', 'b', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 4, 't', 'e', 's', 't', 0 };
+        n = rdata_wire(&b, 11, w, sizeof(w));
+        CHECK(n == 5 + (long)sizeof(dsync) && memcmp(w + 5, dsync, sizeof(dsync)) == 0);
+        /* the writer gives them as names (relative inside the zone, never a quoted token, which named-checkzone refuses) and reading its
+         * text gives the same zone */
+        char *t = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+        CHECK_MSG(t != NULL, "%s", err);
+        if (t) {
+            CHECK_LACKS(t, "\"a");
+            CHECK_HAS(t, "NSEC a\\.b. A");
+            CHECK_HAS(t, "NSEC a\\. A");      /* the label "a." under the apex, relative */
+            CHECK_HAS(t, " a\\\\. AAAA");
+            CHECK_HAS(t, "5359 a\\.b\n");
+            zone_arena_t c;
+            CHECK_MSG(parse_bind(t, &c, err, sizeof(err)), "%s", err);
+            char why[256];
+            CHECK_MSG(dns_zone_text_same_zone(&b, &c, why, sizeof(why)), "%s", why);
+            zone_arena_destroy(&c);
+            free(t);
+        }
+    }
+    zone_arena_destroy(&b);
+
+    /* 3. a type with a fixed number of fields takes no more (BIND: extra input text); the encoder used to read the fields it needs and drop
+     *    the rest */
+    static const char *const extra[] = { "x CNAME a b c\n", "x MX 10 a b\n", "x SRV 0 0 53 a b\n", "x NS a b\n", "x PTR a b\n",
+                                         "x DNAME a b\n", "x CAA 0 issue \"ca.example\" x\n", "x URI 1 1 \"https://a.example/\" x\n",
+                                         "x NAPTR 1 1 \"s\" \"E2U+sip\" \"\" a b\n", "x RP a b c\n", "x AFSDB 1 a b\n",
+                                         "x DSYNC CDS NOTIFY 5359 a b\n", "x NSEC3PARAM 1 0 0 - x\n", "x EUI48 00-00-5e-00-53-2a x\n",
+                                         "x 300 IN SOA a b 1 2 3 4 5 6\n", "$TTL 60 x\n", "$TTL 60 60\n",
+                                         "$ORIGIN sub.example.test. x\n", "$LOCATION a b\n" };
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, extra[i]);
+        CHECK_MSG(!parse_bind(text, &b, err, sizeof(err)), "'%s' was read", extra[i]);
+        CHECK_HAS(err, "extra input text");
+        zone_arena_destroy(&b);
+    }
+    /* the types whose last field is a list or a value split into tokens take any number of them */
+    snprintf(text, sizeof(text), "%st1 TXT a b c\nm1 MX 10 a\nn1 NSEC a A AAAA TXT\nd1 DS 1 8 2 0123456789abcdef0123456789abcdef "
+             "0123456789abcdef0123456789abcdef\nc1 CAA 0 issue \"ca.example\"\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    zone_arena_destroy(&b);
+    snprintf(text, sizeof(text), "%s$TTL 60 ; a comment\n$ORIGIN example.test. ; a comment\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    zone_arena_destroy(&b);
+
+    /* 4. what else BIND refuses: a quoted string where a name, a number or an address is (unexpected token), an AMTRELAY of type 0 without
+     *    the relay "." (RFC 8777 4.3.1), an RRSIG signer with more labels than the Labels field (RFC 4035 5.3.1; BIND: out of range) */
+    static const struct { const char *line, *msg; } refused[] = {
+        { "x CNAME \"a\"\n", "a quoted string" }, { "x MX 10 \"a\"\n", "a quoted string" }, { "x MX \"10\" a\n", "a quoted string" },
+        { "x A \"192.0.2.1\"\n", "a quoted string" }, { "x NSEC \"a\" A\n", "a quoted string" },
+        { "x RRSIG A 8 3 300 20300101000000 20200101000000 1 \"sub\" AAAA\n", "a quoted string" },
+        { "x AMTRELAY 10 0 0\n", "AMTRELAY" }, { "x AMTRELAY 10 0 0 a\n", "AMTRELAY" },
+        { "x RRSIG A 8 2 300 20300101000000 20200101000000 1 sub AAAA\n", "more labels" },
+        { "x RRSIG A 8 0 300 20300101000000 20200101000000 1 a. AAAA\n", "more labels" },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, refused[i].line);
+        CHECK_MSG(!parse_bind(text, &b, err, sizeof(err)), "'%s' was read", refused[i].line);
+        CHECK_HAS(err, refused[i].msg);
+        zone_arena_destroy(&b);
+    }
+    snprintf(text, sizeof(text),
+             "%sq1 TXT \"a\" \"b c\"\nq2 CAA 0 issue \"ca.example\"\nq3 NAPTR 1 1 \"s\" \"E2U+sip\" \"\" a\nq4 HTTPS 1 \"a\"\nq5 HINFO \"c\" \"o\"\nq6 GPOS \"-32.6\" \"116.8\" \"10.0\"\n"
+             "m1 AMTRELAY 10 0 0 .\nm2 AMTRELAY 10 1 3 relay\n"
+             "r1 RRSIG A 8 2 300 20300101000000 20200101000000 1 a.b. AAAA\nr2 RRSIG A 8 0 300 20300101000000 20200101000000 1 . AAAA\n"
+             "r3 RRSIG A 8 2 300 20300101000000 20200101000000 1 a\\.b.c. AAAA\nr4 SIG A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    zone_arena_destroy(&b);
+    /* the fuzz_zone_text case: a SIG type covered of bytes above 0x7E was taken (as type 0), written quoted and not read back; it is
+     * refused now (as an RRSIG's) */
+    snprintf(text, sizeof(text), "%sx SIG \"\xff\xff" "A\" 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
+    CHECK(!parse_bind(text, &b, err, sizeof(err)));
+    zone_arena_destroy(&b);
+    snprintf(text, sizeof(text), "%sx SIG \\255\\255A 8 1 300 20300101000000 20200101000000 1 a.b. AAAA\n", head);
+    CHECK(!parse_bind(text, &b, err, sizeof(err)));
+    CHECK_HAS(err, "type covered");
+    zone_arena_destroy(&b);
+
+    /* an SSHFP without a fingerprint: BIND takes it for type 0 and a type it does not know, refuses it for SHA-1 / SHA-256.  The writer gives
+     * it as "1 0" (fuzz_zone_text: a tinydns '_' line made it, written as "1 0 \"\"", which is a quoted string where none may be) */
+    snprintf(text, sizeof(text), "%sf0 SSHFP 1 0\nf9 SSHFP 1 9\n", head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    if (b.count == 6) {
+        char *t = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+        CHECK_MSG(t != NULL, "%s", err);
+        if (t) {
+            CHECK_HAS(t, "SSHFP 1 0\n");
+            CHECK_HAS(t, "SSHFP 1 9\n");
+            zone_arena_t c;
+            CHECK_MSG(parse_bind(t, &c, err, sizeof(err)), "%s", err);
+            zone_arena_destroy(&c);
+            free(t);
+        }
+    }
+    zone_arena_destroy(&b);
+    snprintf(text, sizeof(text), "%sf1 SSHFP 1 1\n", head);
+    CHECK(!parse_bind(text, &b, err, sizeof(err)));
+    zone_arena_destroy(&b);
+}
+
+/* SVCB / HTTPS SvcParams (RFC 9460 2.1, Appendix A), KEY without a key (RFC 2535 3.1.2, 7.1), DOA with empty data (draft-durand-doa-over-dns-03
+ * 3.3).  The writer wrote alpn="h2,h3" as alpn=\"h2,h3\", which BIND reads as the alpn-id "h2,h3" in quotes; the parser now keeps a SvcParam in
+ * the canonical text form of dns_svcparam_canon(), which the writers write as it is (tests/run_zone_bind_parity_test.sh reads it with BIND) */
+static void test_svcb_params(void) {
+    printf("SVCB / HTTPS SvcParams, KEY without a key, DOA without data\n");
+    static const struct { const char *in, *canon; } cv[] = {
+        { "alpn", "alpn" },
+        { "alpn=h2,h3", "alpn=h2,h3" },
+        { "alpn=\"h2,h3\"", "alpn=h2,h3" },
+        { "alpn=h2\\,h3", "alpn=h2,h3" },                                   /* char-string decoding first: two alpn-ids */
+        { "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"", "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"" },   /* Figure 10 */
+        { "alpn=f\\\\\\092oo\\092,bar,h2", "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"" },     /* Figure 10, the other form */
+        { "key65000=\"a b\"", "key65000=\"a b\"" },
+        { "key65000=\\\"ab\\\"", "key65000=\"\\\"ab\\\"\"" },
+        { "key65000=\"a\\\"b\"", "key65000=\"a\\\"b\"" },
+        { "key65000=\"\\000x\\255\"", "key65000=\"\\000x\\255\"" },
+        { "key65000=\"a\tb\"", "key65000=\"a\\009b\"" },
+        { "key65000=\"a;b(c)\"", "key65000=\"a;b(c)\"" },
+        { "key65000=a\\;b", "key65000=\"a;b\"" },
+        { "key65000=\"\"", "key65000" },
+        { "key65000=", "key65000" },
+        { "key65000==", "key65000==" },
+        { "port=\"53\"", "port=53" },
+        { "ech=\"AA AA\"", "ech=\"AA AA\"" },
+    };
+    for (size_t i = 0; i < sizeof(cv) / sizeof(cv[0]); i++) {
+        char out[256];
+        const char *why = NULL;
+        size_t n = dns_svcparam_canon(cv[i].in, out, sizeof(out), &why);
+        CHECK_MSG(n != (size_t)-1, "%s: %s", cv[i].in, why ? why : "?");
+        if (n != (size_t)-1) {
+            CHECK_STR(out, cv[i].canon);
+            CHECK_MSG(n == strlen(out) && dns_svcparam_is_canon(out), "%s", out);
+            char again[256];
+            CHECK(dns_svcparam_canon(out, again, sizeof(again), NULL) == n && strcmp(again, out) == 0);   /* idempotent */
+        }
+        CHECK_MSG(strcmp(cv[i].in, cv[i].canon) == 0 || !dns_svcparam_is_canon(cv[i].in), "%s", cv[i].in);
+    }
+    static const char *const bad[] = { "ALPN=h2", "KEY65000=x", "=x", "key65000=a=\"b\"", "key65000=a\"b", "key65000=\\1a", "key65000=\\256",
+                                       "key65000=a\\", "key65000=\"a", "ipv4hint=192.0.2.1\\,192.0.2.2", "mandatory=alpn\\,port", "port=\\053",
+                                       "ech=\"AA\\065A\"", "ech=\"AA\tAA\"" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char out[256];
+        CHECK_MSG(dns_svcparam_canon(bad[i], out, sizeof(out), NULL) == (size_t)-1, "%s was taken", bad[i]);
+        CHECK(!dns_svcparam_is_canon(bad[i]));
+    }
+    char small[6];
+    CHECK(dns_svcparam_canon("alpn=h2", small, sizeof(small), NULL) == (size_t)-1);   /* no room */
+
+    zone_arena_t b;
+    char err[512];
+    static const char head[] = "$ORIGIN example.test.\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
+    char text[2048];
+    snprintf(text, sizeof(text),
+             "%s"
+             "s1 SVCB 1 . alpn=\"h2,h3\" mandatory=alpn\n"                          /* 3 */
+             "s2 SVCB 16 foo.example.org. alpn=\"f\\\\\\\\oo\\\\,bar,h2\"\n"        /* 4: Figure 10 */
+             "s3 SVCB 1 . key65000=\"a b\" key65001=\"a\\\"b\\\\\" key65002=\"\\000\"\n"   /* 5 */
+             "s4 HTTPS 1 . ech=\"\" key3=ab no-default-alpn=\"\" alpn=h2\n"         /* 6 */
+             "k1 KEY 49152 3 0\n"                                                    /* 7 */
+             "d1 DOA 0 1 2 \"\" -\n"                                                 /* 8 */
+             "d2 DOA 0 1 2 x AAAA BBBB\n",                                           /* 9 */
+             head);
+    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    CHECK(b.count == 10);
+    if (b.count == 10) {
+        CHECK_STR(b.records[3].rdata[2], "alpn=h2,h3");
+        CHECK_STR(b.records[4].rdata[2], "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"");
+        CHECK_STR(b.records[5].rdata[2], "key65000=\"a b\"");
+        CHECK_STR(b.records[5].rdata[3], "key65001=\"a\\\"b\\\\\"");
+        CHECK_STR(b.records[5].rdata[4], "key65002=\"\\000\"");
+        uint8_t w[512];
+        /* Figure 10: alpn-ids "f\oo,bar" and "h2" */
+        static const uint8_t fig10[] = { 0, 16, 3, 'f', 'o', 'o', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'o', 'r', 'g', 0,
+                                         0, 1, 0, 12, 8, 'f', '\\', 'o', 'o', ',', 'b', 'a', 'r', 2, 'h', '2' };
+        long n = rdata_wire(&b, 4, w, sizeof(w));
+        CHECK(n == (long)sizeof(fig10) && memcmp(w, fig10, sizeof(fig10)) == 0);
+        static const uint8_t keys[] = { 0, 1, 0, 0xfd, 0xe8, 0, 3, 'a', ' ', 'b', 0xfd, 0xe9, 0, 4, 'a', '"', 'b', '\\', 0xfd, 0xea, 0, 1, 0 };
+        n = rdata_wire(&b, 5, w, sizeof(w));
+        CHECK(n == (long)sizeof(keys) && memcmp(w, keys, sizeof(keys)) == 0);
+        /* key3=ab is the wire form of port (RFC 9460 2.1: 0x6162 = 24930); ech="" an empty value */
+        static const uint8_t https[] = { 0, 1, 0, 0, 1, 0, 3, 2, 'h', '2', 0, 2, 0, 0, 0, 3, 0, 2, 'a', 'b', 0, 5, 0, 0 };
+        n = rdata_wire(&b, 6, w, sizeof(w));
+        CHECK(n == (long)sizeof(https) && memcmp(w, https, sizeof(https)) == 0);
+        static const uint8_t nokey[] = { 0xc0, 0, 3, 0 };
+        n = rdata_wire(&b, 7, w, sizeof(w));
+        CHECK(n == (long)sizeof(nokey) && memcmp(w, nokey, sizeof(nokey)) == 0);
+        static const uint8_t doa[] = { 0, 0, 0, 0, 0, 0, 0, 1, 2, 0 };
+        n = rdata_wire(&b, 8, w, sizeof(w));
+        CHECK(n == (long)sizeof(doa) && memcmp(w, doa, sizeof(doa)) == 0);
+        char *t = write_text(&b, "example.test.", DZT_BIND, false, err, sizeof(err));
+        CHECK_MSG(t != NULL, "%s", err);
+        if (t) {
+            CHECK_LACKS(t, "\\\"h2");
+            CHECK_HAS(t, "SVCB 1 . alpn=h2,h3 mandatory=alpn\n");
+            CHECK_HAS(t, "alpn=\"f\\\\\\\\oo\\\\,bar,h2\"\n");
+            CHECK_HAS(t, "key65000=\"a b\" key65001=\"a\\\"b\\\\\" key65002=\"\\000\"\n");
+            CHECK_HAS(t, "HTTPS 1 . ech key3=ab no-default-alpn alpn=h2\n");
+            CHECK_HAS(t, "KEY 49152 3 0\n");
+            CHECK_HAS(t, "DOA 0 1 2 \"\" -\n");
+            CHECK_HAS(t, "DOA 0 1 2 \"x\" AAAA BBBB\n");
+            zone_arena_t c;
+            CHECK_MSG(parse_bind(t, &c, err, sizeof(err)), "%s", err);
+            char why[256];
+            CHECK_MSG(dns_zone_text_same_zone(&b, &c, why, sizeof(why)), "%s", why);
+            zone_arena_destroy(&c);
+            free(t);
+        }
+    }
+    zone_arena_destroy(&b);
+
+    static const char *const refused[] = {
+        "x SVCB 1 . \"alpn=h2\"\n", "x SVCB \"1\" . alpn=h2\n", "x SVCB 1 . alpn=\"\"\n", "x SVCB 1 . alpn=h2,\n", "x SVCB 1 . alpn=,h2\n",
+        "x SVCB 1 . alpn=\"a\\\\\"\n", "x SVCB 1 . key00001=h2\n", "x SVCB 1 . key1=h2\n", "x SVCB 1 . ipv4hint=192.0.2.1,\n",
+        "x SVCB 1 . mandatory=alpn, alpn=h2\n", "x SVCB 1 . mandatory=key065000 key65000=x\n", "x SVCB 1 . ech=AAAA=\n",
+        "x TXT a=\"b\"\n", "x CAA 0 issue a=\"b\"\n",
+        "x KEY 49152 3 0 AAAA\n", "x KEY 256 3 8\n", "x DNSKEY 49152 3 8\n",
+        "x DOA 0 1 2 \"\"\n", "x DOA 0 1 2 \"\" - AAAA\n", "x DOA 0 1 2 \"\" \"-\"\n", "x DOA abc 1 2 \"\" -\n", "x DOA 4294967296 1 2 \"\" -\n",
+        "x RRSIG A 8 2 1h 20300101000000 20200101000000 1 example.test. AAAA\n", "x CSYNC abc 0 A\n",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, refused[i]);
+        bool ok = parse_bind(text, &b, err, sizeof(err));
+        if (ok) {   /* (some are refused when the record is encoded, as the loader does) */
+            uint8_t w[512];
+            ok = rdata_wire(&b, b.count - 1, w, sizeof(w)) >= 0;
+        }
+        CHECK_MSG(!ok, "%s was taken", refused[i]);
+        zone_arena_destroy(&b);
+    }
+
+    /* PowerDNS's LUA / ALIAS are no BIND types: the rule of a '"' inside a field is not theirs (their fields are unescaped in place by the
+     * rewrite to TYPE65402 / TYPE65401; a LUA of a PowerDNS database with \" in its content was refused, where it is kept with a warning) */
+    static const char *const pdns_kept[] = { "x LUA A \\\"return 1\\\"\n", "x LUA A \"return \\\"192.0.2.1\\\"\"\n", "x LUA TXT a=\"b\"\n" };
+    for (size_t i = 0; i < sizeof(pdns_kept) / sizeof(pdns_kept[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, pdns_kept[i]);
+        CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s: %s", pdns_kept[i], err);
+        size_t lua = 0;
+        for (size_t r = 0; r < b.count; r++) lua += b.records[r].type_code == 65402;
+        CHECK_MSG(lua == 1, "%s: %zu LUA records", pdns_kept[i], lua);
+        zone_arena_destroy(&b);
+    }
+}
+
 static void test_field_table(void) {
     printf("field table\n");
     dns_record_t r;
@@ -1345,9 +1661,13 @@ static void test_field_table(void) {
     r.type_code = 35;
     CHECK(zrows_field_flags(&r, 5) == (ZF_NAME | ZF_EXPAND) && zrows_field_flags(&r, 2) == ZF_STRING);
     r.type_code = 46;
-    CHECK(zrows_field_flags(&r, 7) == (ZF_NODOT | ZF_ABS));
+    CHECK(zrows_field_flags(&r, 7) == (ZF_NAME | ZF_EXPAND | ZF_NODOT) && zrows_field_flags(&r, 8) == 0);
+    r.type_code = 24;
+    CHECK(zrows_field_flags(&r, 7) == (ZF_NAME | ZF_EXPAND));
     r.type_code = 47;
-    CHECK(zrows_field_flags(&r, 0) == ZF_ABS);
+    CHECK(zrows_field_flags(&r, 0) == (ZF_NAME | ZF_EXPAND) && zrows_field_flags(&r, 1) == 0);
+    r.type_code = 66;
+    CHECK(zrows_field_flags(&r, 3) == (ZF_NAME | ZF_EXPAND) && zrows_field_flags(&r, 2) == 0);
     r.type_code = 16;
     CHECK(zrows_field_flags(&r, 0) == ZF_STRING && zrows_field_flags(&r, 40) == ZF_STRING);
     r.type_code = 1;
@@ -1453,6 +1773,8 @@ int main(int argc, char **argv) {
     test_same_zone();
     test_render();
     test_field_table();
+    test_bind_parity();
+    test_svcb_params();
     const char *tmp = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/test_zone_text.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(g_dir)) {

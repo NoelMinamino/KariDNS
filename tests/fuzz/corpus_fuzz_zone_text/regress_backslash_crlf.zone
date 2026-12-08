@@ -1,0 +1,4 @@
+$ORIGIN fuzz.test.
+@ SOA ns h 1 2 3 4 5
+a\
+b A 192.0.2.2
