@@ -395,6 +395,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Cold-page hand-off: exact cancel/hand-over on release, depth admission and 14-bit stamp wrap guard** (#432, flake 137):
+  - Expired or cancelled cold-page queries (`PARK_ATT_COLD`) used to leave their hand-off entries at the tail of the worker's attach ring because only claimed zone-attach entries were dropped on release; under bursts, store threads taking newest-first left dead cold requests at the tail, keeping `att_ring_behind()` true into the calm phase after the burst and shedding fresh cold queries at admission. `park_release()` now CAS-clears a still-queued cold slot directly, hands it over to the remaining same-key waiter with the latest deadline (`cold_pass()`, `store.cold_page.rejoin`, rewriting its slot with that waiter's own name), or counts it dead unwalked (`store.cold_page.dead`). `pend_abandon()` likewise passes a pending cold request on with the receiver's own name.
+  - Added two-class Little's-Law depth admission (`att_depth_behind()`, separate service-time EWMAs for cold walks vs other foreground attaches, outlier-clamped, `fg <= store_threads` always admitted) alongside the 300 ms tail-age rule, catching sub-300 ms cold bursts that arrive right after a reply-admission pause.
+  - Guarded `att_stamp_age_ms()` against 14-bit unsigned timestamp underflow (`ATT_FUTURE_TICKS = 1024`, ~4.1 s): `park_attach_next()` reads `att_now_ms()` once before scanning rings, so a push stamped 1+ 4 ms ticks ahead previously wrapped to 65,532 ms (on `main`, this flipped one take out of order to newest-first; with a dead-request drop it could drop a brand-new request).
+
 - **A `\` as the last byte of a zone file is an error; the zone-file writer refuses a name without its final dot** (#428, nightly fuzz_zone_text): the
   zone-file lexer ended a field at a `\` that escaped nothing (RFC 1035 section 5.1: `\X` quotes the character X), and the '.' appended with the
   `$ORIGIN` was then escaped by it: `a\` at the end of a file without a final newline read as `a\.example.test.` (two labels instead of three), and
