@@ -425,9 +425,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - `CSYNC 1 0` (no type) was refused; RFC 7477 2.1.1 lets the bit map be empty, and BIND reads it.
   - A tab inside `ech="..."` was refused (and the encoder's skip of a tab never ran); BIND skips space, tab and CR in the base64, and so does
     KariDNS now; the writer leaves them out (`ech=AEAB`).
-  - `ohttp` (RFC 9540 4, key 8) and `tls-supported-groups` (draft-ietf-tls-key-share-prediction-05 3.1, key 9), which PowerDNS 5.1 writes by
-    name, are accepted in zone files and PowerDNS rows; canonical BIND text writes `key8` and `key9="<wire>"` (as BIND 9.20 reads), and
-    PowerDNS rows keep the names (`ohttp`, `tls-supported-groups=<list>`).
+  - `ohttp` (RFC 9540 4, key 8) and `tls-supported-groups` (draft-ietf-tls-key-share-prediction-05 3.1, key 9, validated as a non-empty list of
+    unique 2-octet group numbers in zone files and on the wire), which PowerDNS 5.1 writes by name, are accepted in zone files and PowerDNS rows;
+    canonical BIND text writes `key8` and `key9="<wire>"` (as BIND 9.20 reads), and PowerDNS rows keep the names (`ohttp`,
+    `tls-supported-groups=<list>`).
   - `check-svcb no;` in `options`, `view` or `zone` switches off the two BIND `check-svcb` rules in both `karidns` and `karicheck`;
     `karidns-zone export` (and `import` / `apply`) verifies exported PowerDNS database zones with `no_check_svcb` so valid PowerDNS SVCB rows
     round-trip.

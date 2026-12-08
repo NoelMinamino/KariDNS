@@ -65,8 +65,10 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
      decimal number in DOA, CSYNC, ZONEMD or the RRSIG Original TTL (`1h`);
    - an SVCB in AliasMode with SvcParams, a `_dns` SVCB without `alpn` or without `dohpath` when its alpn names
      HTTP (BIND's `check-svcb`, on by default; write `check-svcb no;` in `options`, `view` or `zone` to turn these two
-     checks off), a `dohpath` / `key7` that is not a relative URI template with the variable `dns` (RFC 9461 5), and a
-     KEY / DNSKEY number of more than 12 characters.
+     checks off), a `dohpath` / `key7` that is not a relative URI template with the variable `dns` (RFC 9461 5), a
+     `tls-supported-groups` / `key9` that is empty, odd-length or lists a group twice
+     (draft-ietf-tls-key-share-prediction-05 3.1, also checked on the wire), and a KEY / DNSKEY number of more than
+     12 characters.
 
    `karicheck zone` also stops reporting `zone.tinydns.skipped` (the cases are errors now): update any script that
    matches on that code.

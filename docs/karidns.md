@@ -1869,7 +1869,9 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   two uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 §3, expired); SVCB and HTTPS have an uncompressed target and
   SvcParams in strictly increasing key order, `mandatory` lists keys that are in the record and not itself, `alpn` holds
   non-empty alpn-ids, `no-default-alpn` is empty and needs `alpn`, `port` is 2 octets, `ipv4hint` / `ipv6hint` non-empty lists
-  of addresses, `ohttp` empty (RFC 9460 §2.2, §7, §8, RFC 9540 §4; `ech`, `dohpath` and unknown keys are opaque). An IPSECKEY
+  of addresses, `dohpath` a relative URI template containing the variable `dns` (RFC 9461 §5), `ohttp` empty
+  (RFC 9540 §4), and `tls-supported-groups` (`key9`) a non-empty list of unique 2-octet group numbers
+  (draft-ietf-tls-key-share-prediction-05 §3.1; RFC 9460 §2.2, §7, §8; `ech` and other unknown keys are opaque). An IPSECKEY
   gateway type, an AMTRELAY relay type or an APL address family that is not defined takes any octets.
   A TXT with RDLENGTH 0 in a transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035 §3.3.14): the transfer is
   rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND (before 0.7 it was dropped and the rest applied).

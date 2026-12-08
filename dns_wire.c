@@ -3292,16 +3292,26 @@ size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap) {
         SVC_PDNS_ADD("ohttp", 5);
         if (eq) SVC_PDNS_ADD(eq, strlen(eq));   /* (a value: refused before it gets here, svcb_params_check()) */
     } else if (klen == 4 && strncmp(canon, "key9", 4) == 0) {
-        /* PowerDNS 5.1 reads the value of key9 as tls-supported-groups reads it (rcpgenerator.cc), a list of numbers: the wire form is written as one */
-        uint8_t v[4096];
-        size_t vl = 0;
-        if (!eq || svc_value_octets(eq + 1, v, sizeof(v), &vl) != 0 || vl == 0 || vl % 2) return (size_t)-1;
+        /* PowerDNS 5.1 reads the value of key9 as tls-supported-groups reads it (rcpgenerator.cc), a list of numbers: stream pairs of wire octets
+         * directly so there is no artificial length cap (L-1) */
+        const char *p, *end;
+        if (!eq || svc_value_span(eq + 1, &p, &end) != 0) return (size_t)-1;
         SVC_PDNS_ADD("tls-supported-groups=", 21);
-        for (size_t i = 0; i < vl; i += 2) {
+        size_t groups = 0;
+        for (;;) {
+            uint8_t hi = 0, lo = 0;
+            bool raw = false;
+            int r1 = svc_dec_next(&p, end, &hi, &raw);
+            if (r1 == 0) break;
+            if (r1 < 0 || (raw && hi == '"')) return (size_t)-1;
+            int r2 = svc_dec_next(&p, end, &lo, &raw);
+            if (r2 != 1 || (raw && lo == '"')) return (size_t)-1;
             char num[8];
-            const int w = snprintf(num, sizeof(num), "%s%u", i ? "," : "", (unsigned)((v[i] << 8) | v[i + 1]));
+            const int w = snprintf(num, sizeof(num), "%s%u", groups ? "," : "", (unsigned)((hi << 8) | lo));
             SVC_PDNS_ADD(num, (size_t)w);
+            groups++;
         }
+        if (groups == 0) return (size_t)-1;
     } else if (klen == 9 && strncmp(canon, "mandatory", 9) == 0 && eq) {
         /* the names in the list, as PowerDNS writes them (SvcParam::keyToString()) */
         SVC_PDNS_ADD("mandatory=", 10);
