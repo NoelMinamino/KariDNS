@@ -402,6 +402,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **FreeBSD rc.d scripts and signer sample config fixes (0.7 review round 2)**:
+  - `packaging/freebsd/rc.d/karidns_signer`: `karidns_signer_mounted()` now normalizes trailing and repeated slashes in `work-dir` before matching `mount -p` so tmpfs mounts are always detected and unmounted cleanly.
+  - `packaging/freebsd/rc.d/karidns`: `karidns_reload()` now falls back to the hardened SIGHUP path when `karictl reload` fails (e.g. when `control-channel` is not configured).
+  - `karidns-signer.conf.sample`: updated the commented `karictl-socket` path to `/var/run/karidns/control.sock` to match the server's default control socket.
+
 - **Database SQL hardening and migrations (0.7 review round 2)**:
   - PostgreSQL `db/karidns_ext.pgsql.sql`: all `SECURITY DEFINER` change-log, reload-request and version-prune trigger/helper functions in the data schema now schema-qualify their own tables and calls and pin `SET search_path = pg_catalog, pg_temp` (removing the data schema from `search_path` so a role with `CREATE` there cannot shadow `unnest()`/`upper()` under `SECURITY DEFINER`).
   - PostgreSQL `db/karidns_ext_v1_to_v2.pgsql.sql`: re-applying on a version 2/3 database now skips `SECURITY DEFINER` functions and functions that already pin `search_path` (instead of overwriting them with `SET search_path FROM CURRENT`), and pins `pg_catalog, <schema>, pg_temp` on version 1 functions.
