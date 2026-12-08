@@ -2002,6 +2002,10 @@ static inline const _Atomic uint64_t *zt_cell(const store_t *s, uint32_t z) { re
 static inline const _Atomic uint64_t *zc_cell(const store_t *s, uint32_t z) { return (const _Atomic uint64_t *)(s->zc.base + (size_t)z * ST_REC); }
 static inline uint64_t st_zt_cap(const store_t *s) { return atomic_load_explicit(&s->zt.mapped, memory_order_acquire) / ST_REC; }
 static inline uint64_t st_zc_cap(const store_t *s) { return atomic_load_explicit(&s->zc.mapped, memory_order_acquire) / ST_REC; }
+static inline uint64_t st_cell_cap(const store_t *s) {
+  const uint64_t zt = st_zt_cap(s), zc = st_zc_cap(s);
+  return zt < zc ? zt : zc;
+}
 
 /* Write the zt and zc cells of one zone in place.  Readers are lock-free, so the cell pair is a seqlock: the sequence counter lives in
  * the top half of the last word of the zc cell (bytes 60..63; not part of the CRC).  The writer makes it odd, writes the words, and
@@ -2042,7 +2046,7 @@ static int zrec_read_cells(const store_t *s, uint32_t z, r64_t *zt, r64_t *zc) {
 /* Reader: a consistent copy of the zt and zc cells of z (see zrec_write).  -ENOENT: z is beyond the files; -EBADMSG: the CRC does not
  * match (a damaged cell) or the cell stays in the middle of a write for longer than a crashed or very slow writer can explain. */
 static int zrec_read_seq(const store_t *s, uint32_t z, r64_t *zt, r64_t *zc, uint32_t *seq_out) {
-  if ((uint64_t)z >= st_zt_cap(s) || (uint64_t)z >= st_zc_cap(s)) return -ENOENT;
+  if ((uint64_t)z >= st_cell_cap(s)) return -ENOENT;
   const _Atomic uint64_t *cc = zc_cell(s, z);
   seqwait_t sw = { 0, 0 };
   for (;;) {
@@ -2065,7 +2069,7 @@ static int zrec_read_seq(const store_t *s, uint32_t z, r64_t *zt, r64_t *zc, uin
 static int zrec_read(const store_t *s, uint32_t z, r64_t *zt, r64_t *zc) { return zrec_read_seq(s, z, zt, zc, NULL); }
 /* Writer (holds the writer mutex, so no cell is changing): the same without the sequence protocol */
 static int zrec_read_locked(const store_t *s, uint32_t z, r64_t *zt, r64_t *zc) {
-  if ((uint64_t)z >= st_zt_cap(s) || (uint64_t)z >= st_zc_cap(s)) return -ENOENT;
+  if ((uint64_t)z >= st_cell_cap(s)) return -ENOENT;
   return zrec_read_cells(s, z, zt, zc);
 }
 
@@ -2080,7 +2084,8 @@ static inline uint8_t zt_state_fast(const store_t *s, uint32_t z) {
  * their reserves are the limits of zone ids and name offsets). */
 static bool v_value_ok(const store_t *s, uint32_t fid, uint64_t val) {
   if (fid >= ST_NV) return false;
-  uint64_t zmax = (uint64_t)s->zt.reserve / ST_REC;
+  uint64_t zmax = (uint64_t)s->zt.reserve / ST_REC, zcmax = (uint64_t)s->zc.reserve / ST_REC;
+  if (zcmax < zmax) zmax = zcmax;
   switch (fid) {
   case V_HWM:
   case V_FREE_COUNT: return val <= zmax;
@@ -2146,7 +2151,7 @@ static bool zt_fullname(const store_t *s, const zt_t *z, uint8_t *out) {
  * cell's sequence counter (see zrec_write): a cell that is being rewritten (a delete turns it into a FREE cell, a reuse writes another name) is
  * never compared half old, half new. */
 static bool st_name_eq(const store_t *s, uint32_t z, uint16_t view, const uint8_t *fn, size_t len) {
-  if ((uint64_t)z >= st_zt_cap(s) || (uint64_t)z >= st_zc_cap(s)) return false;
+  if ((uint64_t)z >= st_cell_cap(s)) return false;
   const _Atomic uint64_t *c = zt_cell(s, z), *cc = zc_cell(s, z);
   seqwait_t sw = { 0, 0 };
   for (;;) {
@@ -2660,7 +2665,7 @@ static uint64_t slot_find_insert(const ixgen_t *g, uint64_t h, bool *was_empty, 
   return tomb;
 }
 static bool sx_match(const store_t *s, uint32_t z, uint16_t source, uint16_t view, int64_t dom) {
-  if ((uint64_t)z >= st_zt_cap(s) || (uint64_t)z >= st_zc_cap(s)) return false;
+  if ((uint64_t)z >= st_cell_cap(s)) return false;
   const _Atomic uint64_t *c = zc_cell(s, z);
   seqwait_t sw = { 0, 0 };
   for (;;) {                /* (under the sequence counter of the cell, as st_name_eq()) */
@@ -5873,7 +5878,7 @@ static int ix_build(store_t *s, uint32_t ixg, uint64_t ix_slots, uint32_t sxg, u
 static int regrow_locked(store_t *s, uint64_t ix_slots, uint64_t sx_slots) {
   if (s->rg_active) atomic_store_explicit(&s->rg_cancel, true, memory_order_relaxed);
   uint64_t hwm = VG(s, V_HWM), live_ix = 0, live_sx = 0;
-  if (hwm > st_zt_cap(s)) hwm = st_zt_cap(s);
+  if (hwm > st_cell_cap(s)) hwm = st_cell_cap(s);
   const bool anon = ix_slots * 8 <= RG_SMALL_NOW() && sx_slots * 8 <= RG_SMALL_NOW();
   if (!anon) {
     atomic_fetch_add_explicit(&s->n_fb_inlock, 1, memory_order_relaxed);
@@ -6049,7 +6054,7 @@ static bool rg_start_locked(store_t *s, uint64_t nix, uint64_t nsx, bool spawn) 
   if (spawn && atomic_load_explicit(&store_test_no_rg_spawn, memory_order_relaxed)) return false;     /* (tests: the growth inside the mutex, for sure) */
 #endif
   uint64_t hwm = VG(s, V_HWM);
-  if (hwm > st_zt_cap(s)) hwm = st_zt_cap(s);
+  if (hwm > st_cell_cap(s)) hwm = st_cell_cap(s);
   s->rg_nix = nix;
   s->rg_nsx = nsx;
   s->rg_ixgen = nix ? s->ix_gen_next++ : 0;
@@ -7088,7 +7093,7 @@ static int put_locked(store_t *s, uint16_t view, const char *name, size_t nlen, 
     bool from_free = false;
     /* a zone id comes back only after the grace period of the delete that freed it: a reader that found the zone by the index before the delete may still be
      * looking at its cell (design 3.4).  Until then the table grows and the list keeps the cell. */
-    if (fh != STORE_NONE && fh < st_zt_cap(s) && rcu_writer_is_safe(s->free_epoch)) {
+    if (fh != STORE_NONE && fh < st_cell_cap(s) && rcu_writer_is_safe(s->free_epoch)) {
       r64_t fr, fc;
       zt_t ft;
       memset(&ft, 0, sizeof(ft));
@@ -7101,7 +7106,7 @@ static int put_locked(store_t *s, uint16_t view, const char *name, size_t nlen, 
       } else {                /* a damaged cell, or one that is not FREE, on the free list: drop the list (store_repair finds the cells again) and grow */
         if ((r = jb_vset(j, V_FREE_HEAD, STORE_NONE)) < 0 || (r = jb_vset(j, V_FREE_COUNT, 0)) < 0) return r;
       }
-    } else if (fh != STORE_NONE && fh >= st_zt_cap(s)) {
+    } else if (fh != STORE_NONE && fh >= st_cell_cap(s)) {
       if ((r = jb_vset(j, V_FREE_HEAD, STORE_NONE)) < 0 || (r = jb_vset(j, V_FREE_COUNT, 0)) < 0) return r;
     }
     if (!from_free) {
@@ -7527,7 +7532,7 @@ static int cl_step_locked(store_t *s, uint64_t *quota, unsigned nrec_max, store_
   int ret = 0;
   unsigned looked = 0;
   uint64_t used = VG(s, V_SEG(S, 0)), hwm = VG(s, V_HWM);
-  if (hwm > st_zt_cap(s)) hwm = st_zt_cap(s);
+  if (hwm > st_cell_cap(s)) hwm = st_cell_cap(s);
   while (looked < nrec_max) {
     if (VG(s, V_SEG(S, 1)) == 0) { ret = 1; break; }
     uint64_t off = s->cl_off;
@@ -7683,7 +7688,7 @@ static int nx_reclaim_locked(store_t *s, bool force, uint64_t *reclaimed) {
   uint64_t minb = s->o.nx_reclaim_min ? s->o.nx_reclaim_min : (4ull << 20);
   if (dead == 0 || (!force && (dead < minb || dead * 2 < used))) return 0;
   uint64_t hwm = VG(s, V_HWM);
-  if (hwm > st_zt_cap(s)) hwm = st_zt_cap(s);
+  if (hwm > st_cell_cap(s)) hwm = st_cell_cap(s);
   nxent_t *e = NULL;
   size_t n = 0, cap = 0;
   int r = 0;
@@ -8032,7 +8037,7 @@ int store_set_known_n(store_t *s, uint16_t view, const store_known_t *in, size_t
 
 static int delete_locked(store_t *s, uint32_t z) {
   jb_t *j = &s->jb;
-  if ((uint64_t)z >= st_zt_cap(s)) return -ENOENT;
+  if ((uint64_t)z >= st_cell_cap(s)) return -ENOENT;
   r64_t rt, rc;
   if (zt_state_fast(s, z) == STORE_STATE_FREE) return -ENOENT;
   int rr = zrec_read_locked(s, z, &rt, &rc);
@@ -8123,7 +8128,7 @@ int store_set_flags(store_t *s, uint32_t zid, uint16_t set, uint16_t clear) {
   int r = wr_lock(s);
   if (r < 0) return r;
   r64_t rt, rc;
-  if ((uint64_t)zid >= st_zt_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) r = -ENOENT;
+  if ((uint64_t)zid >= st_cell_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) r = -ENOENT;
   else if ((r = zrec_read_locked(s, zid, &rt, &rc)) == 0) {
     zt_t t;
     zt_unpack(&rt, &t);
@@ -8155,7 +8160,7 @@ int store_set_stamp(store_t *s, uint32_t zid, uint64_t gen, uint64_t time, uint1
   int r = wr_lock(s);
   if (r < 0) return r;
   r64_t rt, rc;
-  if ((uint64_t)zid >= st_zt_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) r = -ENOENT;
+  if ((uint64_t)zid >= st_cell_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) r = -ENOENT;
   else if ((r = zrec_read_locked(s, zid, &rt, &rc)) == 0) {
     zt_t t;
     zc_t c;
@@ -8197,7 +8202,7 @@ int store_set_digest(store_t *s, uint16_t view, const char *name, size_t len, ui
   if (r < 0) return r;
   const uint32_t zid = ix_find(s, view, fn, len, st_hash_name(s, view, fn, len));
   r64_t rt, rc;
-  if (zid == STORE_NONE || (uint64_t)zid >= st_zt_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) r = -ENOENT;
+  if (zid == STORE_NONE || (uint64_t)zid >= st_cell_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) r = -ENOENT;
   else if ((r = zrec_read_locked(s, zid, &rt, &rc)) == 0) {
     zt_t t;
     zc_t c;
@@ -9001,7 +9006,7 @@ static void zone_fill(const store_t *s, uint32_t z, const zt_t *t, const zc_t *c
 }
 
 int store_zone_get(const store_t *s, uint32_t zid, store_zone_t *out) {
-  if ((uint64_t)zid >= st_zt_cap(s)) return -ENOENT;
+  if ((uint64_t)zid >= st_cell_cap(s)) return -ENOENT;
   if (zt_state_fast(s, zid) == STORE_STATE_FREE) return -ENOENT;
   for (int tries = 0;; tries++) {
     r64_t rt, rc;
@@ -9226,7 +9231,7 @@ int store_flag_next(const store_t *s, uint32_t *cursor, uint16_t flag, store_zon
 }
 
 int store_iter(const store_t *s, uint32_t *cursor, store_zone_t *out) {
-  uint64_t hwm = VG(s, V_HWM), cap = st_zt_cap(s);
+  uint64_t hwm = VG(s, V_HWM), cap = st_cell_cap(s);
   if (hwm > cap) hwm = cap;
   while (*cursor < hwm) {
     uint32_t z = (*cursor)++;
@@ -9277,7 +9282,7 @@ static uint8_t *st_rbuf(size_t need) {
 int store_image_read(const store_t *cs, uint32_t zid, store_img_t *img) {
   store_t *s = (store_t *)cs;      /* seg_get opens a segment on first use (internal mutex) */
   memset(img, 0, sizeof(*img));
-  if ((uint64_t)zid >= st_zt_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) return -ENOENT;
+  if ((uint64_t)zid >= st_cell_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) return -ENOENT;
   r64_t rt, rc;
   int r = zrec_read(s, zid, &rt, &rc);
   if (r < 0) return r;
@@ -9401,7 +9406,7 @@ void store_stats(const store_t *s, store_stats_t *o) {
   o->zones_nonstore = VG(s, V_NONSTORE);
   o->zones_free = VG(s, V_FREE_COUNT);
   o->zt_records = VG(s, V_HWM);
-  o->zt_capacity = st_zt_cap(s);
+  o->zt_capacity = st_cell_cap(s);
   o->nx_used = VG(s, V_NX_USED);
   o->nx_dead = VG(s, V_NX_DEAD);
   const ixgen_t *ix = atomic_load_explicit(&s->ix, memory_order_acquire), *sx = atomic_load_explicit(&s->sx, memory_order_acquire);
@@ -9869,7 +9874,7 @@ int store_check(store_t *s, store_check_report_t *rep) {
   uint64_t depth[ST_MAXV][64];
   memset(depth, 0, sizeof(depth));
   uint32_t nviews = atomic_load_explicit(&s->nviews, memory_order_relaxed);
-  if (hwm > st_zt_cap(s)) { CHK_FAIL("hwm %" PRIu64 " beyond zt capacity", hwm); hwm = st_zt_cap(s); }
+  if (hwm > st_cell_cap(s)) { CHK_FAIL("hwm %" PRIu64 " beyond zt/zc capacity", hwm); hwm = st_cell_cap(s); }
   for (uint64_t z = 0; z < hwm; z++) {
     r64_t rt, rc;
     if (zrec_read_locked(s, (uint32_t)z, &rt, &rc) < 0) { CHK_FAIL("zone %" PRIu64 ": record CRC", z); continue; }
@@ -10006,7 +10011,7 @@ static int rebuild_locked(store_t *s, unsigned how) {
     const uint64_t m = atomic_load_explicit(&s->nx.mapped, memory_order_relaxed);
     if (m > atomic_load_explicit(&s->nx_avail, memory_order_relaxed)) atomic_store_explicit(&s->nx_avail, m, memory_order_release);
   }
-  uint64_t hwm = NG(V_HWM), cap = st_zt_cap(s);
+  uint64_t hwm = NG(V_HWM), cap = st_cell_cap(s);
   if (hwm > cap) hwm = cap;
   uint32_t nviews = atomic_load_explicit(&s->nviews, memory_order_relaxed);
   ixgen_t *nix = NULL, *nsx = NULL;

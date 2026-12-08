@@ -402,6 +402,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Zone store, RCU registry and diagnostic sink (0.7 review round 2)**:
+  - Replacing a resident stored zone (`ZDIR_K_STORED`) with a new entry when `ops->put()` fails now keeps it as a pinned stored element instead of queuing it into the heap directory while it remains in the attach table (preventing an RCU use-after-free on later detach/eviction), and a concurrent attach racing with `-2` re-enters the store path; `dplan_db()` also skips `ZDIR_K_STORED` elements.
+  - `dns_store.c` now clamps `hwm` and all cell-table bounds (`rebuild_locked`, `store_check_locked`, `store_iter`, `store_stats`, `regrow_locked`, `rg_start_locked`, `cleaner`, `nx_reclaim_locked`, `put_locked` free-list, `delete_locked`, `store_set_flags`/`store_set_stamp`, `store_zone_get`, `store_image_read`) against `st_cell_cap(s) = min(st_zt_cap(s), st_zc_cap(s))` (and `v_value_ok` against `min(zt.reserve, zc.reserve)`), preventing a SIGSEGV in `zc`'s `PROT_NONE` range when `zt` grew and `zc` failed to grow before a rebuild.
+  - `dns_vdiag_detail()` in JSON mode now checks `m->text != NULL` before appending, preventing a NULL dereference after an OOM in `text_dup()`.
+
 - **Zone store stamp: sub-second resolution in `karidns_zone_state.changed_at`**: PostgreSQL (`clock_timestamp()`, microseconds) and
   SQLite3 (`julianday('now')`, microsecond scale) now write sub-second timestamps to `karidns_zone_state.changed_at` instead of whole
   seconds so a crash-lost commit followed by a new commit to the same zone within the same second cannot collide on

@@ -433,6 +433,7 @@ void dns_vdiag_detail(const char *fmt, va_list ap) {
         vfprintf(stderr, fmt, ap);
     } else if (g.nmsgs > 0 && g.dropped == 0) {
         diag_msg_t *m = &g.msgs[g.nmsgs - 1];
+        if (!m->text) return;
         char *add = text_dup(fmt, ap);
         if (add) {
             size_t a = strlen(m->text), b = strlen(add);

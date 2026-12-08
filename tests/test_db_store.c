@@ -1361,6 +1361,46 @@ static int run_mode(const char *mode) {
         snap0 = atomic_load(&g_zone_db_active);
     }
 
+    /* -- (0.7 review R2 rcu-log#1) a resident ZDIR_K_STORED zone replaced with created=true while ops->put() fails:
+     *    it must stay a pinned stored element (never queued into the heap index while still in the attach table) and survive eviction attempts without UAF. */
+    {
+        typedef struct { store_t *st; store_img_t img; } timg_t;
+        dbdir_rec_t rr;
+        CHECK(in_memory("a0.test.") && dbdir()->rec_get("default", "a0.test.", &rr) && rr.state == STORE_STATE_STORED);
+        timg_t *ti = calloc(1, sizeof(*ti));
+        ti->st = st;
+        store_read_lock();
+        CHECK(store_image_read(st, rr.zid, &ti->img) == 0);
+        store_read_unlock();
+        zone_db_entry_t *ne = db_ingest_new_entry("default", "a0.test.", NULL);
+        zone_version_t *nv = ti->img.data ? zone_version_new_ext((zone_image_t *)(uintptr_t)ti->img.data, ti->img.len, timg_free, ti) : NULL;
+        CHECK(ne != NULL && nv != NULL);
+        if (ne && nv) {
+            atomic_store_explicit(&ne->serial, rr.serial + 1, memory_order_relaxed);
+            zone_install_version(ne, nv, NULL, false);
+            g_real_ops = atomic_load(&g_dbdir);
+            g_spy_ops = *g_real_ops;
+            g_spy_ops.put = failing_put;
+            atomic_store(&g_dbdir, &g_spy_ops);
+            bool shd = false;
+            const int cr = dbreg_commit("default", "a0.test.", ne, true, rr.source_id, rr.serial + 1, rr.digest, &shd);
+            atomic_store(&g_dbdir, g_real_ops);
+            CHECK(cr == 0 && dbreg_lookup_entry("default", "a0.test.") == ne);
+            snapshot_apply_db_delta();
+            /* Must remain in the attach table as a pinned stored element (not in the heap index, and eviction must not detach it) */
+            CHECK(!evict_zone("a0.test."));
+            wait_retired();
+            zref_t z;
+            CHECK(zref_of("a0.test.", &z) && z.entry == ne);
+            /* A subsequent normal update restores the store record and clears the pin */
+            batch_begin(a[0], &e, 121, KDB_BATCH_DIFF);
+            send_zone(a[0], &e, "a0.test.", 2, 0, 100);
+            batch_end(a[0], &e, &mainc, 121, 1, 0);
+            CHECK(in_memory("a0.test."));
+            snap0 = atomic_load(&g_zone_db_active);
+        }
+    }
+
     /* -- a record whose image has the right checksum and a wrong structure (a forgery: the checksum is not keyed) is not served: it is found invalid at the attach */
     {
         uint8_t *forged = old_len ? malloc(old_len) : NULL;
