@@ -4198,10 +4198,12 @@ static void test_stage(void) {
 /* a store whose zones are all replaced again and again has one big open segment that is almost all dead: it is closed and cleaned (a segment of 8 MiB, 200 zones, 150 rounds) */
 /* late: the thread that makes the next segment's file ahead is held (the hook, site 2) until the writer has filled the first segment and made the second itself, as a loaded host or a
  * slow disk can hold it: the segment numbers are then 3 with one free, deterministically (without the hook the thread is usually in time: 2) */
-static _Atomic int g_open_seg_release;
+static _Atomic int g_open_seg_release, g_open_seg_held;
 static void open_seg_hold_hook(store_t *s, int site) {
   (void)s;
-  for (int i = 0; site == 2 && i < 20000 && !atomic_load(&g_open_seg_release); i++) usleep(1000);
+  if (site != 2) return;
+  atomic_store(&g_open_seg_held, 1);
+  for (int i = 0; i < 20000 && !atomic_load(&g_open_seg_release); i++) usleep(1000);
 }
 static void test_compact_open_segment(bool late) {
   printf("[cleaner: the open segment is the dead one%s]\n", late ? ", the next segment made ahead too late" : "");
@@ -4218,13 +4220,27 @@ static void test_compact_open_segment(bool late) {
   store_view_add(s, "default");
   if (late) {
     atomic_store(&g_open_seg_release, 0);
+    atomic_store(&g_open_seg_held, 0);
     atomic_store(&store_test_ahead_hook, open_seg_hold_hook);
   }
-  for (int round = 1; round <= 60; round++)
+  bool waited_hold = false;
+  for (int round = 1; round <= 60; round++) {
     for (uint32_t i = 0; i < 200; i++) CHECK_EQ(put_i(s, 0, i, (uint64_t)round, NULL), 0);
+    if (late && !waited_hold) {
+      store_stats_t mid;
+      store_stats(s, &mid);
+      if (mid.seg_used_bytes >= o.seg_size / 2) {
+        /* Wait until kd-flseg has claimed the next segment number (PRE_BUSY) and entered the hook before the first segment fills. */
+        for (int w = 0; w < 5000 && !atomic_load(&g_open_seg_held); w++) usleep(1000);
+        waited_hold = true;
+      }
+    }
+  }
   store_stats_t st;
   store_stats(s, &st);
   if (late) {
+    if (!(st.seg_count == 3 && st.seg_free_numbers == 1))
+      printf("  (late: seg_count=%u seg_free_numbers=%u held=%d)\n", st.seg_count, st.seg_free_numbers, atomic_load(&g_open_seg_held));
     CHECK(st.seg_count == 3 && st.seg_free_numbers == 1);
     atomic_store(&g_open_seg_release, 1);
     atomic_store(&store_test_ahead_hook, NULL);
