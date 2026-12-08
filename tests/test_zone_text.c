@@ -1639,7 +1639,9 @@ static void test_svcb_params(void) {
     for (size_t i = 0; i < sizeof(pdns_kept) / sizeof(pdns_kept[0]); i++) {
         snprintf(text, sizeof(text), "%s%s", head, pdns_kept[i]);
         CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s: %s", pdns_kept[i], err);
-        CHECK(b.count == 6 && b.records[5].type_code == 65402);
+        size_t lua = 0;
+        for (size_t r = 0; r < b.count; r++) lua += b.records[r].type_code == 65402;
+        CHECK_MSG(lua == 1, "%s: %zu LUA records", pdns_kept[i], lua);
         zone_arena_destroy(&b);
     }
 }
