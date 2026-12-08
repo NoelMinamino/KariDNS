@@ -1351,7 +1351,8 @@ static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool 
             rc = drv->scan_metadata(x->conn, &id, signer_ids_cb, &s);
         }
     }
-    if (rc == 0 && !s.oom)
+    if (rc == 0 && !s.oom) {
+        if (s.n > 1) qsort(s.v, s.n, sizeof(*s.v), cmp_i64);
         for (size_t k = 0; k < n; k++) {
             const int64_t id = x->zones[idx[k]].id;
             size_t lo = 0, hi = s.n;
@@ -1362,6 +1363,7 @@ static int zones_are_signers(const ctx_t *x, const int64_t *idx, size_t n, bool 
             }
             yes[k] = lo < s.n && s.v[lo] == id;
         }
+    }
     free(s.v);
     if (s.oom) return -1;
     *dberr = rc;
@@ -1415,7 +1417,7 @@ static int signer_wait_set(ctx_t *x, bool own_snap, idset_t *w, bool say) {
             w->oom = true;
         } else {
             rc = ids_are_signers(x, w->v, w->n, yes, false);
-            if (rc == -1) {                       /* (out of memory: below, not a database error) */
+            if (rc == SIGW_OOM) {                 /* (out of memory: below, not a database error) */
                 rc = 0;
                 w->oom = true;
             }
@@ -1447,7 +1449,7 @@ static bool sigw_auto(const ctx_t *x) { return x->batch_kind == KDB_BATCH_AUTO &
 
 /* 0.7 signer-wait: the signer's state of the n zones in ids (any order): signer[i] (the metadata X-KARIDNS-SIGNER=1, ids_are_signers()), has_row[i] (a row in karidns_signer_state) and
  * waiting[i] (the rule of signer_waiting(): the zone waits for the signer), read with signer_state_in() in DB_IN_MAX chunks and the metadata of the zones it names, in one snapshot (own_snap:
- * one of its own, else the caller's).  A driver or a database without the signer's state: no row and nothing waits, the metadata is read for every zone.  0, -1 (out of memory), or a
+ * one of its own, else the caller's).  A driver or a database without the signer's state: no row and nothing waits, the metadata is read for every zone.  0, SIGW_OOM (out of memory), or a
  * database error (x->conn has the message). */
 typedef struct { int64_t *id; uint8_t *f; size_t n, cap; bool oom; } sigst_t;
 static int sigst_cb(void *ud, int64_t id, bool has_state, bool waiting) {
@@ -1476,12 +1478,12 @@ static int signer_state_of(ctx_t *x, const int64_t *ids, size_t n, bool own_snap
     sigst_t s = { 0 };
     bool avail = x->drv->signer_state_in != NULL;
     int64_t *sorted = malloc(n * sizeof(*sorted));             /* (the driver wants them ascending, and answers ascending: one call, the search below needs no sort) */
-    if (!sorted) rc = -1;
+    if (!sorted) rc = SIGW_OOM;
     if (rc == 0 && avail) {
         memcpy(sorted, ids, n * sizeof(*sorted));
         qsort(sorted, n, sizeof(*sorted), cmp_i64);
         rc = x->drv->signer_state_in(x->conn, sorted, n, sigst_cb, &s);
-        if (rc == DB_STOPPED && s.oom) rc = -1;
+        if (rc == DB_STOPPED && s.oom) rc = SIGW_OOM;
         if (rc == DB_ERR_UNAVAILABLE) {                          /* (no state table: nothing waits, every zone is asked about its metadata) */
             rc = 0;
             avail = false;
@@ -1498,7 +1500,7 @@ static int signer_state_of(ctx_t *x, const int64_t *ids, size_t n, bool own_snap
     int64_t *cand = rc == 0 ? malloc(n * sizeof(*cand)) : NULL;
     size_t *at = rc == 0 ? malloc(n * sizeof(*at)) : NULL;
     bool *yes = rc == 0 ? malloc(n * sizeof(*yes)) : NULL;
-    if (rc == 0 && (!cand || !at || !yes)) rc = -1;
+    if (rc == 0 && (!cand || !at || !yes)) rc = SIGW_OOM;
     size_t nc = 0;
     for (size_t i = 0; rc == 0 && i < n; i++) {
         size_t lo = 0, hi = s.n;
@@ -3745,10 +3747,10 @@ static void sigw_del(struct lio *io, vstate_t *vs, int64_t id) {
     io->status_dirty = true;
 }
 
-/* Which of the ids (ascending) have the metadata X-KARIDNS-SIGNER=1: yes[k].  As zones_are_signers() (one query per DB_IN_MAX ids where the driver has
+/* Which of the ids (any order) have the metadata X-KARIDNS-SIGNER=1: yes[k].  As zones_are_signers() (one query per DB_IN_MAX ids where the driver has
  * scan_metadata_in).  own_snap: the caller holds no snapshot (the store protocol reads page by page, store_view()): the scans are made in one of their own, as the
  * driver wants them (PostgreSQL scans are cursors, which need a transaction; without one every scan failed and every zone of the signer was sent at once).
- * 0, or the error of the read (then no id is one; x->conn has the message), or -1 (out of memory). */
+ * 0, or the error of the read (then no id is one; x->conn has the message), or SIGW_OOM (out of memory). */
 static int ids_are_signers(const ctx_t *x, const int64_t *ids, size_t n, bool *yes, bool own_snap) {
     const db_driver_t *drv = x->drv;
     idset_t s = {0};
@@ -3766,7 +3768,8 @@ static int ids_are_signers(const ctx_t *x, const int64_t *ids, size_t n, bool *y
         int ec = drv->end_snapshot(x->conn);
         if (rc == 0) rc = ec;
     }
-    if (rc == 0 && !s.oom)
+    if (rc == 0 && !s.oom) {
+        if (s.n > 1) qsort(s.v, s.n, sizeof(*s.v), cmp_i64);   /* (R2 loader#2: ids may be unsorted or span DB_IN_MAX chunks, so s.v must be sorted before bsearch) */
         for (size_t k = 0; k < n; k++) {
             size_t lo = 0, hi = s.n;
             while (lo < hi) {
@@ -3776,8 +3779,9 @@ static int ids_are_signers(const ctx_t *x, const int64_t *ids, size_t n, bool *y
             }
             yes[k] = lo < s.n && s.v[lo] == ids[k];
         }
+    }
     free(s.v);
-    if (s.oom) return -1;                                     /* (signer_ids_cb() stopped the scan: DB_STOPPED is the memory, not an answer; no zone may go out unheld) */
+    if (s.oom) return SIGW_OOM;                               /* (R2 loader#1: distinct from driver error -1; signer_ids_cb() stopped on OOM) */
     return rc == DB_STOPPED ? 0 : rc;
 }
 
@@ -4150,7 +4154,7 @@ static int st_pend_flush(ctx_t *x) {
     for (size_t i = 0; ret == 0 && i < n; i++) ids[i] = x->st.pend[i].id;
     if (ret == 0) {
         const int rc = signer_state_of(x, ids, n, true, sg, sg + n, sg + 2 * n);
-        if (rc == -1) ret = -1;
+        if (rc == SIGW_OOM) ret = -1;
         else if (rc != 0) x->st.dberr = rc, ret = -2;
     }
     const bool auto_b = sigw_auto(x);
@@ -4253,7 +4257,7 @@ static int st_sigw_release(ctx_t *x, vstate_t *vs, bool all) {
     if (rc != 0) {
         free(ids);
         free(yes);
-        if (rc == -1) return -1;
+        if (rc == SIGW_OOM) return -1;
         x->st.dberr = rc;
         return -2;
     }
@@ -4363,7 +4367,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
             for (size_t i = 0; i < it.n; i++)
                 if (it.v[i].op == KDB_CH_UPSERT) ids[k++] = it.v[i].id;
             int rs = ids_are_signers(x, ids, k, yes, true);
-            if (rs == -1) {
+            if (rs == SIGW_OOM) {
                 status = EXIT_ERROR;
                 lg(LOG_ERR, "out of memory");
                 x->oom = true;
@@ -5271,14 +5275,14 @@ have_zones:
     if (x->fetch && x->fetch_sigw && x->nz) {
         int64_t *fids = malloc(x->nz * sizeof(*fids));
         bool *fs = malloc(x->nz * 3 * sizeof(*fs));
-        rc = fids && fs ? 0 : -1;
+        rc = fids && fs ? 0 : SIGW_OOM;
         for (size_t i = 0; rc == 0 && i < x->nz; i++) fids[i] = x->zones[i].id;
         if (rc == 0) rc = signer_state_of(x, fids, x->nz, false, fs, fs + x->nz, fs + 2 * x->nz);
         for (size_t i = 0; rc == 0 && i < x->nz; i++) x->zones[i].sigwait = fs[i] && fs[2 * x->nz + i];
         free(fids);
         free(fs);
         if (rc != 0) {                                    /* (not known: the body does not go out unmarked) */
-            if (rc == -1) {
+            if (rc == SIGW_OOM) {
                 lg(LOG_ERR, "out of memory");
                 x->oom = true;
                 status = EXIT_ERROR;
