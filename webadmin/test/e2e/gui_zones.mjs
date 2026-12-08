@@ -553,7 +553,16 @@ try {
     const end = Date.now() + 20000;
     let saved = null;
     while (Date.now() < end && !saved) {
-      saved = fs.readdirSync(dl).find((f) => f.startsWith('text.test') && !f.endsWith('.part'));
+      const entries = fs.readdirSync(dl);
+      // Firefox creates a 0-byte placeholder alongside <name>.part and renames .part over it on completion.
+      const cand = !entries.some((f) => f.endsWith('.part'))
+        ? entries.find((f) => f.startsWith('text.test'))
+        : null;
+      if (cand) {
+        try {
+          if (fs.statSync(path.join(dl, cand)).size > 0) saved = cand;
+        } catch { /* renamed concurrently */ }
+      }
       if (!saved) await sleep(250);
     }
     must(saved, `no downloaded file in ${dl}: ${fs.readdirSync(dl)}`);
