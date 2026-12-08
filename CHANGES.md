@@ -408,8 +408,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - SQLite3 `db/karidns_audit.sqlite3.sql`: creates `karidns_key_requests` and `karidns_signer_state` with `IF NOT EXISTS` so applying it to a schema version 2 database succeeds without failing on the signer audit triggers.
   - SQLite3 `db/karidns_ext_v1_to_v2.sqlite3.sql`: preserves `karidns_zone_tagdefs.id` (`SELECT rowid`) when re-applied instead of renumbering rows from 1, and documents re-applying `karidns_audit.sqlite3.sql` if audit triggers were installed.
 
-- **Zone store stamp: sub-second resolution in `karidns_zone_state.changed_at`**: PostgreSQL (`clock_timestamp()`, microseconds) and
-  SQLite3 (`julianday('now')`, microsecond scale) now write sub-second timestamps to `karidns_zone_state.changed_at` instead of whole
+- **Zone store stamp: sub-second resolution in `karidns_zone_state.changed_at`** (#434): PostgreSQL (`clock_timestamp()`, microsecond resolution) and
+  SQLite3 (`julianday('now')`, microsecond unit with millisecond resolution) now write sub-second timestamps to `karidns_zone_state.changed_at` instead of whole
   seconds so a crash-lost commit followed by a new commit to the same zone within the same second cannot collide on
   `(generation, changed_at)` (`karidns_changes.changed_at` stays Unix seconds; no KDB1 format change).
 - **Cold-page hand-off: exact cancel/hand-over on release, depth admission and 14-bit stamp wrap guard** (#432, flake 137):
