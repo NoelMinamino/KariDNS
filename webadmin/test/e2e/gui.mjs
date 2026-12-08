@@ -363,14 +363,14 @@ try {
   // ------------------------------------------------------------------------------------------------------------------------------------------ rate limit
   console.log('-- the rate limit (429)');
   await scenario('after too many attempts the button waits for Retry-After and then works again', async () => {
+    await fill('user', 'dom');
+    await fill('password', 'a long enough new password');
     let limited = 0;
     for (let i = 0; i < 60 && !limited; i++) {
       const r = await fetch(`${BASE}/api/v1/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user: `nobody${i}`, password: 'x' }) });
       if (r.status === 429) limited = i + 1;
     }
     must(limited > 0, 'the service never limited the logins');
-    await fill('user', 'dom');
-    await fill('password', 'a long enough new password');
     await click('Sign in');
     await b.waitText('form button[type=submit]', /Try again in \d+ s/, { timeout: 5000 });
     must(!(await (await b.$('form button[type=submit]')).enabled()), 'the button is not disabled');

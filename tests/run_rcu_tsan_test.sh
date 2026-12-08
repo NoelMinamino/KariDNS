@@ -341,6 +341,7 @@ if [ "$(id -u)" = "0" ] && loader_ok; then
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_db_cache_test.sh with karidns-tsan"
+        echo "$out" | grep -F -A 25 "[FAIL]" | head -80
         rc=1
     fi
 else
@@ -355,6 +356,7 @@ if [ "$(id -u)" = "0" ] && loader_ok; then
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_db_xfer_test.sh with karidns-tsan"
+        echo "$out" | grep -F -A 25 "[FAIL]" | head -80
         rc=1
     fi
 else
@@ -369,6 +371,7 @@ if [ "$(id -u)" = "0" ] && loader_ok && loader_tsan_ok; then
     echo "$out" | tail -5
     if [ $cr -ne 0 ] || echo "$out" | grep -q "ThreadSanitizer"; then
         echo "FAIL: run_db_fetchconc_test.sh with karidns-tsan and karidns-dbloader-tsan"
+        echo "$out" | grep -F -A 25 "[FAIL]" | head -80
         rc=1
     fi
 else
