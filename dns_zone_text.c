@@ -412,6 +412,19 @@ static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
             }
             break;
         }
+        if (r->type_code == 37 && (j == 0 || j == 2)) {
+            /* CERT: the type and the algorithm by the name BIND writes when there is one (RFC 4398 2.2: a number or a mnemonic; named-compilezone
+             * 9.20 writes "PKIX 0 RSASHA256"); the parser keeps numbers (the PowerDNS content takes only numbers) */
+            uint16_t t16 = 0;
+            uint8_t t8 = 0;
+            const char *m = NULL;
+            if (j == 0 && dns_cert_type_from_text(r->rdata[j], &t16)) m = dns_cert_type_mnemonic(t16);
+            if (j == 2 && dns_secalg_from_text(r->rdata[j], &t8)) m = dns_secalg_mnemonic(t8);
+            if (m) {
+                out_adds(o, m);
+                continue;
+            }
+        }
         unsigned ff = zrows_field_flags(r, j);
         if ((r->type_code == 64 || r->type_code == 65) && j >= 2) {
             /* a SvcParam: the parser keeps it in the canonical text form of dns_svcparam_canon(), key or key=value or key="value" with
@@ -841,7 +854,7 @@ done:
 /* ------------------------------------------------------------------------------------------------------------- */
 
 /* parse the text again and compare */
-static bool verify_text(dzt_t *z, bool tinydns) {
+static bool verify_text(dzt_t *z, bool tinydns, bool no_check_svcb) {
     char why[300];
     bool ok = false;
     char *copy = malloc(z->out.len + 1);                          /* the parser cuts its buffer in place */
@@ -859,6 +872,7 @@ static bool verify_text(dzt_t *z, bool tinydns) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.err_out = &perr;
     ctx.default_origin = tinydns ? z->apex : ".";
+    ctx.no_check_svcb = no_check_svcb;
     int rc = tinydns ? parse_tinydns_data(copy, z->out.len, &pa, &ctx) : parse_zone_fast(copy, z->out.len, &pa, &ctx);
     if (rc < 0) {
         fail_msg(z->err, z->errlen, "the text does not parse again (%s): it is not written", perr.error_message ? perr.error_message : "parse error");
@@ -874,7 +888,7 @@ static bool verify_text(dzt_t *z, bool tinydns) {
 
 bool dns_zone_text_write(const zone_arena_t *arena, const char *apex, const dzt_opts_t *opts, dzt_sink_t sink, void *ud, char *err,
                          size_t errlen) {
-    dzt_opts_t def = { DZT_AUTO, false };
+    dzt_opts_t def = { DZT_AUTO, false, false };
     if (!opts) opts = &def;
     dzt_t z;
     memset(&z, 0, sizeof(z));
@@ -911,7 +925,7 @@ bool dns_zone_text_write(const zone_arena_t *arena, const char *apex, const dzt_
         fail_msg(err, errlen, "the output could not be written");
         goto done;
     }
-    if (!opts->no_verify && !verify_text(&z, tinydns)) goto done;
+    if (!opts->no_verify && !verify_text(&z, tinydns, opts->no_check_svcb)) goto done;
     if (z.out.len && sink(ud, z.out.p, z.out.len) != 0) {
         fail_msg(err, errlen, "the output could not be written");
         goto done;

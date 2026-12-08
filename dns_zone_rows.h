@@ -86,6 +86,8 @@ typedef struct {
     int diag_code;      /* the code of a failed parse more specific than zone.syntax (parse_error_t.diag_code), 0 = zone.syntax */
     bool over_limit;    /* zrows_load_zone_text_max: the parse stopped at the backstop of max_records (the text has far more records) */
 } zrows_info_t;
+/* A BIND zone file (or text) for the rows of a PowerDNS database: read without BIND's check-svcb rules (parse_context_t.no_check_svcb), as the server
+ * reads such a database */
 bool zrows_load_zone_text(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                           size_t apex_cap, zrows_info_t *info, char *err, size_t errlen);
 /* The same with the max-records of the zone parser (parse_context_t.max_records, 0 = none): the parse stops at its backstop (the limit and as many

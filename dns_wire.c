@@ -959,11 +959,96 @@ static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
     }
 }
 
+/* UTF-8 (RFC 3629 4) as BIND 9.20 checks it (isc_utf8_valid): no overlong form, nothing above U+10FFFF; the surrogates pass */
+static size_t utf8_seq_len(const uint8_t *v, size_t n) {
+    if (v[0] < 0x80) return 1;
+    size_t l = (v[0] & 0xE0) == 0xC0 ? 2 : (v[0] & 0xF0) == 0xE0 ? 3 : (v[0] & 0xF8) == 0xF0 ? 4 : 0;
+    if (l == 0 || n < l) return 0;
+    uint32_t cp = v[0] & (0x7F >> l);
+    for (size_t i = 1; i < l; i++) {
+        if ((v[i] & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (v[i] & 0x3F);
+    }
+    if ((l == 2 && cp < 0x80) || (l == 3 && cp < 0x800) || (l == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return 0;
+    return l;
+}
+
+/* dohpath (RFC 9461 5): "a URI Template in relative form (RFC 6570, Section 1.1) encoded in UTF-8" that "MUST contain a "dns" variable",
+ * checked as BIND 9.20 checks it (named-checkzone 9.20.31 is the reference; also for key7 and from the wire): it begins with '/'; outside
+ * an expression any UTF-8 text, a '%' with two hex digits; an expression is '{', an operator of RFC 6570 2.2 level 2 or 3 except ';'
+ * ("+#./?&"), then varspecs separated by ',' and '}'; a varname is ALPHA / DIGIT / '_' / pct-encoded (no '.'), with '*' or ':' and a
+ * max-length of 1-9999 (RFC 6570 2.3, 2.4); some varname is "dns", written as such */
+static const char *svcb_dohpath_check(const uint8_t *v, size_t n) {
+    if (n == 0 || v[0] != '/') return "dohpath is not a relative URI template that begins with '/' (RFC 9461 5)";
+    bool dns = false;
+    for (size_t i = 0; i < n;) {
+        if (v[i] >= 0x80) {
+            size_t l = utf8_seq_len(v + i, n - i);
+            if (l == 0) return "dohpath is not UTF-8 (RFC 9461 5, RFC 3629)";
+            i += l;
+            continue;
+        }
+        if (v[i] == '%') {
+            if (!(i + 2 < n && isxdigit(v[i + 1]) && isxdigit(v[i + 2]))) return "dohpath has a '%' without two hex digits (RFC 6570 2.1)";
+            i += 3;
+            continue;
+        }
+        if (v[i++] != '{') continue;
+        if (i < n && v[i] && strchr("+#./?&", v[i])) i++;
+        for (;;) {
+            const size_t from = i;
+            bool pct = false;
+            while (i < n) {
+                if (isalnum(v[i]) || v[i] == '_') {
+                    i++;
+                } else if (v[i] == '%' && i + 2 < n && isxdigit(v[i + 1]) && isxdigit(v[i + 2])) {
+                    pct = true;
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+            if (i == from) return "dohpath has an expression without a variable name (RFC 6570 2.2, 2.3)";
+            if (!pct && i - from == 3 && memcmp(v + from, "dns", 3) == 0) dns = true;
+            if (i < n && v[i] == '*') {
+                i++;
+            } else if (i < n && v[i] == ':') {
+                size_t d = ++i;
+                if (i < n && v[i] >= '1' && v[i] <= '9')
+                    while (i < n && i - d < 4 && isdigit(v[i])) i++;
+                if (i == d) return "dohpath has a prefix that is not 1-9999 (RFC 6570 2.4.1)";
+            }
+            if (i < n && v[i] == ',') {
+                i++;
+                continue;
+            }
+            if (i < n && v[i] == '}') {
+                i++;
+                break;
+            }
+            return "dohpath has an expression that is not {[operator]varspec,...} (RFC 6570 2.2; the operator ';' is refused as BIND does)";
+        }
+    }
+    return dns ? NULL : "dohpath has no variable \"dns\" (RFC 9461 5)";
+}
+
 /* The SvcParams of SVCB / HTTPS (RFC 9460 2.2): key 2, length 2, value, filling the RDATA; keys in strictly increasing order (so
  * none twice).  The values of the keys with a defined format: mandatory (8: two-octet keys in increasing order, at least one, not
  * key 0, each present in the RR), alpn (7.1.1: one or more non-empty alpn-ids filling the value), no-default-alpn (7.1.1: empty,
  * and alpn present), port (7.2: 2 octets), ipv4hint / ipv6hint (7.3: a non-empty list of 4 / 16 octet addresses), ohttp
- * (RFC 9540 4: empty).  ech (5), dohpath (7, RFC 9461) and unknown keys are opaque. */
+ * (RFC 9540 4: empty), dohpath (RFC 9461 5: svcb_dohpath_check()), tls-supported-groups (key 9, draft-ietf-tls-key-share-prediction-05 3.1: a non-empty
+ * list of 2-octet numbers without a repeat).  ech (5) and unknown keys are opaque. */
+static __attribute__((noinline)) bool svcb_groups_has_dup_large(const uint8_t *v, size_t vl) {
+    uint8_t seen[65536 / 8];
+    memset(seen, 0, sizeof(seen));
+    for (size_t i = 0; i < vl; i += 2) {
+        const unsigned g = (unsigned)((v[i] << 8) | v[i + 1]);
+        if (seen[g >> 3] & (1u << (g & 7))) return true;
+        seen[g >> 3] |= (uint8_t)(1u << (g & 7));
+    }
+    return false;
+}
+
 static const char *svcb_params_check(const uint8_t *s, size_t len) {
     long prev = -1;
     bool have_alpn = false, have_nda = false;
@@ -1010,9 +1095,27 @@ static const char *svcb_params_check(const uint8_t *s, size_t len) {
         case 6:
             if (vl == 0 || vl % 16) return "ipv6hint value is not a list of IPv6 addresses (RFC 9460 7.3)";
             break;
+        case 7: {
+            const char *w = svcb_dohpath_check(v, vl);
+            if (w) return w;
+            break;
+        }
         case 8:
             if (vl != 0) return "ohttp value is not empty (RFC 9540 4)";
             break;
+        case 9: {
+            /* tls-supported-groups: "a sequence of 2-octet numeric values ... An empty list of values is invalid, as is a list containing duplicates"
+             * (draft-ietf-tls-key-share-prediction-05 3.1) */
+            if (vl == 0 || vl % 2) return "tls-supported-groups value is not a non-empty list of 2-octet group numbers (draft-ietf-tls-key-share-prediction-05 3.1)";
+            if (vl > 64) {
+                if (svcb_groups_has_dup_large(v, vl)) return "tls-supported-groups lists a group twice (draft-ietf-tls-key-share-prediction-05 3.1)";
+            } else {
+                for (size_t i = 0; i < vl; i += 2)
+                    for (size_t j = i + 2; j < vl; j += 2)
+                        if (v[i] == v[j] && v[i + 1] == v[j + 1]) return "tls-supported-groups lists a group twice (draft-ietf-tls-key-share-prediction-05 3.1)";
+            }
+            break;
+        }
         default:
             break;
         }
@@ -1033,6 +1136,63 @@ static const char *svcb_params_check(const uint8_t *s, size_t len) {
             if (!found) return "mandatory lists a key that the RR does not have (RFC 9460 8)";
         }
     }
+    return NULL;
+}
+
+/* is the first label of the owner (text, up to its first unescaped '.') s[0..n) equal to "_dns" (any case), or "_<port>" (a decimal number
+ * 0-65535 without a leading zero) followed by the label "_dns": the names of RFC 9461 3, as BIND's dns_name_isdnssvcb() takes them.  A label
+ * with an escape is none of them */
+static bool svcb_dns_label(const char *s, size_t n) { return n == 4 && strncasecmp(s, "_dns", 4) == 0; }
+
+static bool svcb_dns_owner(const char *owner) {
+    const char *dot = strchr(owner, '.');
+    size_t n = dot ? (size_t)(dot - owner) : strlen(owner);
+    if (memchr(owner, '\\', n)) return false;
+    if (svcb_dns_label(owner, n)) return true;
+    if (n < 2 || n > 6 || owner[0] != '_' || (owner[1] == '0' && n > 2) || !dot) return false;
+    unsigned long port = 0;
+    for (size_t i = 1; i < n; i++) {
+        if (!isdigit((unsigned char)owner[i])) return false;
+        port = port * 10 + (unsigned long)(owner[i] - '0');
+    }
+    if (port > 65535) return false;
+    const char *l2 = dot + 1, *dot2 = strchr(l2, '.');
+    return svcb_dns_label(l2, dot2 ? (size_t)(dot2 - l2) : strlen(l2));
+}
+
+const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len, bool *alias) {
+    if (alias) *alias = false;
+    size_t p = 2;
+    if (len < 3 || rdata_plain_name(rd, len, &p) != NULL) return NULL;   /* (the structure check refuses it) */
+    const bool params = p < len;
+    if (rd[0] == 0 && rd[1] == 0 && params) {
+        if (alias) *alias = true;
+        return "SVCB in AliasMode (SvcPriority 0) with SvcParams (RFC 9460 2.4.2: \"SHOULD NOT\"; BIND: unexpected service parameter keys)";
+    }
+    if (!owner || !svcb_dns_owner(owner)) return NULL;
+    const uint8_t *alpn = NULL;
+    size_t alpn_len = 0;
+    bool dohpath = false;
+    while (len - p >= 4) {
+        unsigned key = (unsigned)((rd[p] << 8) | rd[p + 1]);
+        size_t vl = (size_t)((rd[p + 2] << 8) | rd[p + 3]);
+        p += 4;
+        if (len - p < vl) break;
+        if (key == 1) { alpn = rd + p; alpn_len = vl; }
+        if (key == 7) dohpath = true;
+        p += vl;
+    }
+    if (!alpn) return "SVCB of a DNS server (_dns) without alpn (RFC 9461 4.1; BIND: no ALPN)";
+    bool http = false;
+    for (size_t i = 0; i < alpn_len && !http;) {
+        size_t l = alpn[i++];
+        if (alpn_len - i < l) break;
+        static const char *const ids[] = { "http/0.9", "http/1.0", "http/1.1", "h2", "h2c", "h3" };   /* the HTTP ids of the ALPN registry, as BIND has them */
+        for (size_t k = 0; k < sizeof(ids) / sizeof(ids[0]); k++)
+            if (strlen(ids[k]) == l && memcmp(ids[k], alpn + i, l) == 0) http = true;
+        i += l;
+    }
+    if (http && !dohpath) return "SVCB of a DNS server (_dns) whose alpn names HTTP (h2, h3, ...) without dohpath (RFC 9461 5: \"MUST be present\"; BIND: no DOHPATH)";
     return NULL;
 }
 
@@ -1722,19 +1882,137 @@ bool dns_dnssec_time_from_text(const char *str, uint32_t *out) {
     return true;
 }
 
-static bool cert_type_to_num(const char *s, uint16_t *out) {
-    if (!s || !out) return false;
-    if (strcasecmp(s, "PKIX") == 0) { *out = 1; return true; }
-    if (strcasecmp(s, "SPKI") == 0) { *out = 2; return true; }
-    if (strcasecmp(s, "PGP") == 0) { *out = 3; return true; }
-    if (strcasecmp(s, "IPKIX") == 0) { *out = 4; return true; }
-    if (strcasecmp(s, "ISPKI") == 0) { *out = 5; return true; }
-    if (strcasecmp(s, "IPGP") == 0) { *out = 6; return true; }
-    if (strcasecmp(s, "ACPKIX") == 0) { *out = 7; return true; }
-    if (strcasecmp(s, "IACPKIX") == 0) { *out = 8; return true; }
-    if (strcasecmp(s, "URI") == 0) { *out = 253; return true; }
-    if (strcasecmp(s, "OID") == 0) { *out = 254; return true; }
-    return parse_u16(s, out);
+/* ---- The numbers of the DNSSEC / CERT fields in presentation form, as BIND 9.20 reads them ----
+ * A number is a token that starts with a digit and has at most 12 characters: decimal, and for the KEY flags also hexadecimal with or
+ * without "0x" (BIND: "0xC000", "1f"; RFC 2535 7.1 says only "an unsigned integer").  Anything else is a mnemonic, case-insensitive:
+ * the protocols and algorithms of RFC 2535 7.1, the algorithms of RFC 4034 Appendix A.1 and its successors (the IANA registry), the
+ * digest types of RFC 4034 Appendix A.2 / RFC 4509 / RFC 5933 / RFC 6605 and the certificate types of RFC 4398 2.1.  The tables are
+ * BIND's: ECC (4) is not taken (BIND writes 4 as "4"), nor DSA-NSEC3-SHA1 / RSASHA1-NSEC3-SHA1 (the IANA names; BIND: NSEC3DSA,
+ * NSEC3RSASHA1).  1: a number (in *v), 0: no number (look for a mnemonic), -1: a number out of range. */
+static int bind_number(const char *s, unsigned long max, bool hex, unsigned long *v) {
+    size_t n = s ? strlen(s) : 0;
+    if (n == 0 || n > 12 || !isdigit((unsigned char)s[0])) return 0;
+    size_t i = 0;
+    unsigned long x = 0;
+    while (i < n && isdigit((unsigned char)s[i])) x = x * 10 + (unsigned long)(s[i++] - '0');   /* (may wrap with 32 bits: checked below) */
+    if (i < n) {
+        if (!hex) return 0;
+        i = (s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && n > 2) ? 2 : 0;
+        x = 0;
+        for (; i < n; i++) {
+            if (!isxdigit((unsigned char)s[i])) return 0;
+            if (x > 0xFFFFFFFul) return -1;   /* above 32 bits: BIND's range error */
+            x = x * 16 + (unsigned long)(isdigit((unsigned char)s[i]) ? s[i] - '0' : (tolower((unsigned char)s[i]) - 'a' + 10));
+        }
+    } else {
+        const char *d = s + strspn(s, "0");
+        size_t dn = strlen(d);
+        if (dn > 10 || (dn == 10 && strcmp(d, "4294967295") > 0)) return -1;   /* above 32 bits (the loop may have wrapped): BIND's range error */
+    }
+    if (x > max) return -1;
+    *v = x;
+    return 1;
+}
+
+typedef struct { const char *name; unsigned value; } dns_mnemonic_t;
+
+static const dns_mnemonic_t k_secalgs[] = {   /* BIND 9.20 secalgnames; the first name of a value is the one written */
+    { "RSAMD5", 1 }, { "DH", 2 }, { "DSA", 3 }, { "RSASHA1", 5 }, { "NSEC3DSA", 6 }, { "NSEC3RSASHA1", 7 }, { "RSASHA256", 8 },
+    { "RSASHA512", 10 }, { "ECCGOST", 12 }, { "ECDSAP256SHA256", 13 }, { "ECDSA256", 13 }, { "ECDSAP384SHA384", 14 }, { "ECDSA384", 14 },
+    { "ED25519", 15 }, { "ED448", 16 }, { "INDIRECT", 252 }, { "PRIVATEDNS", 253 }, { "PRIVATEOID", 254 }, { NULL, 0 } };
+static const dns_mnemonic_t k_secprotos[] = {   /* RFC 2535 7.1 */
+    { "NONE", 0 }, { "TLS", 1 }, { "EMAIL", 2 }, { "DNSSEC", 3 }, { "IPSEC", 4 }, { "ALL", 255 }, { NULL, 0 } };
+static const dns_mnemonic_t k_dsdigests[] = {   /* RFC 4034 A.2, RFC 4509, RFC 5933, RFC 6605 (BIND's names) */
+    { "SHA-1", 1 }, { "SHA1", 1 }, { "SHA-256", 2 }, { "SHA256", 2 }, { "GOST", 3 }, { "SHA-384", 4 }, { "SHA384", 4 }, { NULL, 0 } };
+static const dns_mnemonic_t k_certtypes[] = {   /* RFC 4398 2.1 */
+    { "PKIX", 1 }, { "SPKI", 2 }, { "PGP", 3 }, { "IPKIX", 4 }, { "ISPKI", 5 }, { "IPGP", 6 }, { "ACPKIX", 7 }, { "IACPKIX", 8 },
+    { "URI", 253 }, { "OID", 254 }, { NULL, 0 } };
+/* RFC 2535 7.1 (bit 0 is the 0x8000 bit), KSK as BIND has it (RFC 4034 2.1.1: the SEP bit 15) */
+static const dns_mnemonic_t k_keyflags[] = {
+    { "NOCONF", 0x4000 }, { "NOAUTH", 0x8000 }, { "NOKEY", 0xC000 }, { "FLAG2", 0x2000 }, { "EXTEND", 0x1000 }, { "FLAG4", 0x0800 },
+    { "FLAG5", 0x0400 }, { "USER", 0x0000 }, { "ZONE", 0x0100 }, { "HOST", 0x0200 }, { "NTYP3", 0x0300 }, { "FLAG8", 0x0080 },
+    { "FLAG9", 0x0040 }, { "FLAG10", 0x0020 }, { "FLAG11", 0x0010 }, { "SIG0", 0 }, { "SIG1", 1 }, { "SIG2", 2 }, { "SIG3", 3 },
+    { "SIG4", 4 }, { "SIG5", 5 }, { "SIG6", 6 }, { "SIG7", 7 }, { "SIG8", 8 }, { "SIG9", 9 }, { "SIG10", 10 }, { "SIG11", 11 },
+    { "SIG12", 12 }, { "SIG13", 13 }, { "SIG14", 14 }, { "SIG15", 15 }, { "KSK", 1 }, { NULL, 0 } };
+
+static bool mnemonic_number(const char *s, const dns_mnemonic_t *t, unsigned long max, unsigned long *v) {
+    int r = bind_number(s, max, false, v);
+    if (r != 0) return r > 0;
+    for (; t->name; t++)
+        if (strcasecmp(s, t->name) == 0) {
+            *v = t->value;
+            return true;
+        }
+    return false;
+}
+
+bool dns_secalg_from_text(const char *s, uint8_t *out) {
+    unsigned long v;
+    if (!s || !mnemonic_number(s, k_secalgs, 255, &v)) return false;
+    if (out) *out = (uint8_t)v;
+    return true;
+}
+
+bool dns_secproto_from_text(const char *s, uint8_t *out) {
+    unsigned long v;
+    if (!s || !mnemonic_number(s, k_secprotos, 255, &v)) return false;
+    if (out) *out = (uint8_t)v;
+    return true;
+}
+
+bool dns_dsdigest_from_text(const char *s, uint8_t *out) {
+    unsigned long v;
+    if (!s || !mnemonic_number(s, k_dsdigests, 255, &v)) return false;
+    if (out) *out = (uint8_t)v;
+    return true;
+}
+
+bool dns_cert_type_from_text(const char *s, uint16_t *out) {
+    unsigned long v;
+    if (!s || !mnemonic_number(s, k_certtypes, 65535, &v)) return false;
+    if (out) *out = (uint16_t)v;
+    return true;
+}
+
+/* KEY / DNSKEY / CDNSKEY flags: a number (decimal, or hexadecimal as BIND takes it), or mnemonics joined by '|' (RFC 2535 7.1), each
+ * the first name of the table it begins (BIND 9.20 compares the length of what was written: "Z" is ZONE, "FLAG1" FLAG10), the values
+ * or-ed together.  An empty mnemonic ("ZONE||HOST", "|ZONE") is refused: BIND reads it as NOCONF, the first name of the table */
+bool dns_keyflags_from_text(const char *s, uint16_t *out) {
+    unsigned long v = 0;
+    int r = bind_number(s, 65535, true, &v);
+    if (r != 0) {
+        if (r < 0) return false;
+        if (out) *out = (uint16_t)v;
+        return true;
+    }
+    if (!s || !*s) return false;
+    for (const char *p = s;;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        if (len == 0) return false;
+        const dns_mnemonic_t *t = k_keyflags;
+        while (t->name && !(strlen(t->name) >= len && strncasecmp(t->name, p, len) == 0)) t++;
+        if (!t->name) return false;
+        v |= t->value;
+        if (!bar) break;
+        p = bar + 1;
+        if (!*p) break;   /* "ZONE|": BIND ends there */
+    }
+    if (out) *out = (uint16_t)v;
+    return true;
+}
+
+/* the name BIND writes for an algorithm / a certificate type (CERT: RFC 4398 2.2; dig and named-compilezone write them), NULL for none */
+const char *dns_secalg_mnemonic(uint8_t alg) {
+    for (const dns_mnemonic_t *t = k_secalgs; t->name; t++)
+        if (t->value == alg) return t->name;
+    return NULL;
+}
+
+const char *dns_cert_type_mnemonic(uint16_t type) {
+    for (const dns_mnemonic_t *t = k_certtypes; t->name; t++)
+        if (t->value == type) return t->name;
+    return NULL;
 }
 
 static size_t wire_name_length(const char *name) {
@@ -2804,7 +3082,7 @@ static int svc_dec_next(const char **p, const char *end, uint8_t *c, bool *raw) 
  * section 2.1), or "keyNNNNN" without leading zeros (*raw: its value is the wire form).  ci: the names of the mandatory list, which BIND 9.20
  * takes in any case */
 static long svc_key_from_name(const char *s, size_t n, bool ci, bool *raw) {
-    static const char *const names[] = { "mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint" };
+    static const char *const names[] = { "mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath" };   /* (+ RFC 9461 5; the names BIND 9.20 does not know, ohttp and tls-supported-groups, are key8 and key9 in the canonical text: svc_pdns_only_key()) */
     *raw = false;
     for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++)
         if (strlen(names[k]) == n && (ci ? strncasecmp(names[k], s, n) : strncmp(names[k], s, n)) == 0) return (long)k;
@@ -2873,6 +3151,62 @@ static void svc_put(svc_emit_t *e, char ch) {
 /* an octet that a bare token can hold as it is (the zone-file lexer reads none of these as something else) */
 static bool svc_bare_ok(uint8_t c) { return c > 0x20 && c < 0x7F && !strchr("\"\\;()$@{}", c); }
 
+/* one octet of a value: as it is when the value is bare, else inside the quotes with \" \\ and \DDD for the octets that need it */
+static void svc_put_octet(svc_emit_t *e, uint8_t c, bool bare) {
+    if (bare) {
+        svc_put(e, (char)c);
+    } else if (c == '"' || c == '\\') {
+        svc_put(e, '\\');
+        svc_put(e, (char)c);
+    } else if (c < 0x20 || c >= 0x7F) {
+        svc_put(e, '\\');
+        svc_put(e, (char)('0' + c / 100));
+        svc_put(e, (char)('0' + c / 10 % 10));
+        svc_put(e, (char)('0' + c % 10));
+    } else {
+        svc_put(e, (char)c);
+    }
+}
+
+/* The SvcParamKeys that PowerDNS 5.1 writes by name and BIND 9.20 does not know (named-checkzone: "syntax error"): ohttp (RFC 9540 4, key 8) and
+ * tls-supported-groups (draft-ietf-tls-key-share-prediction-05 3, key 9; PowerDNS svc-records.cc).  The canonical text has them as key8 and
+ * key9="<wire form>", which BIND reads and named-compilezone writes; dns_svcparam_pdns() writes the names again for the PowerDNS content.
+ * n characters at s, in any case in a mandatory list (as svc_key_from_name() takes the names there); -1: none of them */
+static int svc_pdns_only_key(const char *s, size_t n, bool ci) {
+    if (n == 5 && (ci ? strncasecmp(s, "ohttp", 5) : strncmp(s, "ohttp", 5)) == 0) return 8;
+    if (n == 20 && (ci ? strncasecmp(s, "tls-supported-groups", 20) : strncmp(s, "tls-supported-groups", 20)) == 0) return 9;
+    return -1;
+}
+
+/* "=" and the value of tls-supported-groups=29,23 as key9 has it: draft-ietf-tls-key-share-prediction-05 3.1, "a non-empty comma-separated list" of
+ * decimal numbers 0-65535 (no escape: the caller refused one), each the two octets of a TLS NamedGroup in network byte order ("29,23" is 001d0017).
+ * [b, end): the characters of the value.  A repeated number is refused by svcb_params_check() on the wire form */
+static const char *svc_canon_groups(const char *b, const char *end, svc_emit_t *e) {
+    bool bare = true;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            svc_put(e, '=');
+            if (!bare) svc_put(e, '"');
+        }
+        for (const char *p = b; p < end;) {
+            unsigned long v = 0;
+            size_t d = 0;
+            for (; p < end && *p >= '0' && *p <= '9'; p++, d++)
+                if (d < 5) v = v * 10 + (unsigned long)(*p - '0');
+            if (d == 0 || d > 5 || v > 65535 || (p < end && (*p != ',' || p + 1 == end)))
+                return "tls-supported-groups value is not a comma-separated list of numbers 0-65535 (draft-ietf-tls-key-share-prediction-05 3.1)";
+            if (p < end) p++;   /* the ',' */
+            const uint8_t o[2] = { (uint8_t)(v >> 8), (uint8_t)(v & 0xFF) };
+            for (int k = 0; k < 2; k++) {
+                if (pass == 0 && !svc_bare_ok(o[k])) bare = false;
+                if (pass == 1) svc_put_octet(e, o[k], bare);
+            }
+        }
+    }
+    if (!bare) svc_put(e, '"');
+    return NULL;
+}
+
 static const char *svc_canon(const char *tok, svc_emit_t *e) {
     const char *eq = strchr(tok, '=');
     size_t klen = eq ? (size_t)(eq - tok) : strlen(tok);
@@ -2880,14 +3214,25 @@ static const char *svc_canon(const char *tok, svc_emit_t *e) {
     for (size_t i = 0; i < klen; i++)
         if (!((tok[i] >= 'a' && tok[i] <= 'z') || (tok[i] >= '0' && tok[i] <= '9') || tok[i] == '-'))
             return "SvcParamKey is not lower case letters, digits and '-' (RFC 9460 2.1)";
-    for (size_t i = 0; i < klen; i++) svc_put(e, tok[i]);
+    const int pk = svc_pdns_only_key(tok, klen, false);
+    if (pk >= 0) {
+        svc_put(e, 'k');
+        svc_put(e, 'e');
+        svc_put(e, 'y');
+        svc_put(e, (char)('0' + pk));
+    } else {
+        for (size_t i = 0; i < klen; i++) svc_put(e, tok[i]);
+    }
     if (!eq) return NULL;
-    /* BIND 9.20 refuses an escape in the values of these keys, and so does RFC 9460 7.3 for the address hints: then the value is printable
-     * ASCII without '"' or '\' and its canonical text has no escape either */
-    static const char *const plain_keys[] = { "mandatory", "no-default-alpn", "port", "ipv4hint", "ipv6hint", "ech" };
+    /* BIND 9.20 refuses an escape in the values of these keys, and so does RFC 9460 7.3 for the address hints (and
+     * draft-ietf-tls-key-share-prediction-05 3.1 for tls-supported-groups): then the value is printable ASCII without '"' or '\' and its
+     * canonical text has no escape either */
+    static const char *const plain_keys[] = { "mandatory", "no-default-alpn", "port", "ipv4hint", "ipv6hint", "ech", "tls-supported-groups" };
     bool plain = false;
     for (size_t k = 0; k < sizeof(plain_keys) / sizeof(plain_keys[0]); k++)
         if (strlen(plain_keys[k]) == klen && strncmp(plain_keys[k], tok, klen) == 0) plain = true;
+    /* ech: base64 with blanks inside, which BIND 9.20 skips (a tab and a CR too: ech="AE<TAB>AB" is ech=AEAB; BIND refuses VT, FF and a line break); the canonical text leaves them out */
+    const bool ech = klen == 3 && strncmp(tok, "ech", 3) == 0;
     const char *b, *end, *p;
     if (svc_value_span(eq + 1, &b, &end) != 0) return "a quoted SvcParamValue does not end with its closing '\"'";
     size_t n = 0;
@@ -2898,30 +3243,95 @@ static const char *svc_canon(const char *tok, svc_emit_t *e) {
     for (p = b; (r = svc_dec_next(&p, end, &c, &raw)) != 0; n++) {
         if (r < 0) return "bad escape in a SvcParamValue (RFC 9460 Appendix A: \\DDD is a decimal number from 000 to 255)";
         if (raw && c == '"') return "a '\"' inside a SvcParamValue (RFC 9460 Appendix A: only key=\"value\" is quoted; BIND: unexpected token)";
+        if (ech && raw && (c == ' ' || c == '\t' || c == '\r')) {
+            n--;   /* (not an octet of the value; the loop counts it: n wraps to (size_t)-1 and back, which is defined) */
+            continue;
+        }
         if (plain && (!raw || c < 0x20 || c >= 0x7F || c == '"' || c == '\\'))
-            return "an escape in the value of mandatory, no-default-alpn, port, ipv4hint, ipv6hint or ech (RFC 9460 7.3; BIND: syntax error)";
+            return "an escape in the value of mandatory, no-default-alpn, port, ipv4hint, ipv6hint, ech or tls-supported-groups (RFC 9460 7.3; BIND: syntax error)";
         if (!svc_bare_ok(c)) bare = false;
     }
     if (n == 0) return NULL;   /* "key=" and "key=\"\"" are the key alone: "the value is interpreted as empty" (RFC 9460 2.1) */
+    if (pk == 9) return svc_canon_groups(b, end, e);
     svc_put(e, '=');
     if (!bare) svc_put(e, '"');
-    for (p = b; svc_dec_next(&p, end, &c, &raw) == 1;) {
-        if (bare) {
-            svc_put(e, (char)c);
-        } else if (c == '"' || c == '\\') {
-            svc_put(e, '\\');
-            svc_put(e, (char)c);
-        } else if (c < 0x20 || c >= 0x7F) {
-            svc_put(e, '\\');
-            svc_put(e, (char)('0' + c / 100));
-            svc_put(e, (char)('0' + c / 10 % 10));
-            svc_put(e, (char)('0' + c % 10));
-        } else {
-            svc_put(e, (char)c);
+    if (klen == 9 && strncmp(tok, "mandatory", 9) == 0) {
+        /* the keys of the list (no escape in it: the octets are the characters), ohttp and tls-supported-groups as key8 and key9 */
+        for (p = b; p < end;) {
+            const char *comma = memchr(p, ',', (size_t)(end - p));
+            const char *ie = comma ? comma : end;
+            const int ik = svc_pdns_only_key(p, (size_t)(ie - p), true);
+            if (ik >= 0) {
+                svc_put(e, 'k');
+                svc_put(e, 'e');
+                svc_put(e, 'y');
+                svc_put(e, (char)('0' + ik));
+            } else {
+                for (const char *q = p; q < ie; q++) svc_put_octet(e, (uint8_t)*q, bare);
+            }
+            if (!comma) break;
+            svc_put(e, ',');
+            p = comma + 1;
+        }
+    } else {
+        for (p = b; svc_dec_next(&p, end, &c, &raw) == 1;) {
+            if (ech && raw && (c == ' ' || c == '\t' || c == '\r')) continue;
+            svc_put_octet(e, c, bare);
         }
     }
     if (!bare) svc_put(e, '"');
     return NULL;
+}
+
+size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap) {
+    const char *eq = strchr(canon, '=');
+    const size_t klen = eq ? (size_t)(eq - canon) : strlen(canon);
+    size_t n = 0;
+#define SVC_PDNS_ADD(s, l) do { if (n + (l) >= cap) return (size_t)-1; memcpy(out + n, (s), (l)); n += (l); } while (0)
+    if (klen == 4 && strncmp(canon, "key8", 4) == 0) {
+        SVC_PDNS_ADD("ohttp", 5);
+        if (eq) SVC_PDNS_ADD(eq, strlen(eq));   /* (a value: refused before it gets here, svcb_params_check()) */
+    } else if (klen == 4 && strncmp(canon, "key9", 4) == 0) {
+        /* PowerDNS 5.1 reads the value of key9 as tls-supported-groups reads it (rcpgenerator.cc), a list of numbers: stream pairs of wire octets
+         * directly so there is no artificial length cap (L-1) */
+        const char *p, *end;
+        if (!eq || svc_value_span(eq + 1, &p, &end) != 0) return (size_t)-1;
+        SVC_PDNS_ADD("tls-supported-groups=", 21);
+        size_t groups = 0;
+        for (;;) {
+            uint8_t hi = 0, lo = 0;
+            bool raw = false;
+            int r1 = svc_dec_next(&p, end, &hi, &raw);
+            if (r1 == 0) break;
+            if (r1 < 0 || (raw && hi == '"')) return (size_t)-1;
+            int r2 = svc_dec_next(&p, end, &lo, &raw);
+            if (r2 != 1 || (raw && lo == '"')) return (size_t)-1;
+            char num[8];
+            const int w = snprintf(num, sizeof(num), "%s%u", groups ? "," : "", (unsigned)((hi << 8) | lo));
+            SVC_PDNS_ADD(num, (size_t)w);
+            groups++;
+        }
+        if (groups == 0) return (size_t)-1;
+    } else if (klen == 9 && strncmp(canon, "mandatory", 9) == 0 && eq) {
+        /* the names in the list, as PowerDNS writes them (SvcParam::keyToString()) */
+        SVC_PDNS_ADD("mandatory=", 10);
+        for (const char *p = eq + 1; *p;) {
+            const size_t il = strcspn(p, ",");
+            if (il == 4 && strncmp(p, "key8", 4) == 0) SVC_PDNS_ADD("ohttp", 5);
+            else if (il == 4 && strncmp(p, "key9", 4) == 0) SVC_PDNS_ADD("tls-supported-groups", 20);
+            else SVC_PDNS_ADD(p, il);
+            p += il;
+            if (*p == ',') {
+                SVC_PDNS_ADD(",", 1);
+                p++;
+            }
+        }
+    } else {
+        SVC_PDNS_ADD(canon, strlen(canon));
+    }
+#undef SVC_PDNS_ADD
+    out[n] = '\0';
+    return n;
 }
 
 size_t dns_svcparam_canon(const char *tok, char *out, size_t cap, const char **why) {
@@ -3634,7 +4044,7 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                     signer = rec->cache.rrsig.signer;
                 } else {
                     type_covered = get_type_code(rec->rdata[0]);
-                    if (!parse_u8(rec->rdata[1], &algorithm) ||
+                    if (!dns_secalg_from_text(rec->rdata[1], &algorithm) ||
                         !parse_u8(rec->rdata[2], &labels)) return -1;
                     /* the Original TTL is a decimal number (RFC 4034 3.2; BIND: no unit, "1h" and "abc" refused, where strtoul gave 1 and 0) */
                     if (!parse_u32(rec->rdata[3], &orig_ttl)) return -1;
@@ -3732,9 +4142,9 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 if (rec->rdata_count < 4) return -1;
                 uint16_t cert_type, key_tag;
                 uint8_t algorithm;
-                if (!cert_type_to_num(rec->rdata[0], &cert_type) ||
+                if (!dns_cert_type_from_text(rec->rdata[0], &cert_type) ||   /* RFC 4398 2.2: a number or a mnemonic */
                     !parse_u16(rec->rdata[1], &key_tag) ||
-                    !parse_u8(rec->rdata[2], &algorithm)) return -1;
+                    !dns_secalg_from_text(rec->rdata[2], &algorithm)) return -1;
                 if ((size_t)offset + 5 > max_res_len) return -1;
                 res[offset++] = cert_type >> 8; res[offset++] = cert_type & 0xFF;
                 res[offset++] = key_tag >> 8; res[offset++] = key_tag & 0xFF;
@@ -3958,15 +4368,9 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                         val_wire[val_len++] = (uint8_t)(p >> 8);
                         val_wire[val_len++] = (uint8_t)(p & 0xFF);
                     } else if (key == 5) {
-                        /* ech: base64 (RFC 4648), blanks inside skipped and an empty value taken, as BIND 9.20 does */
-                        char b64[4096];
-                        size_t bl = 0;
-                        for (size_t k = 0; k < vlen; k++) {
-                            if (val[k] == ' ' || val[k] == '\t') continue;
-                            if (bl + 1 >= sizeof(b64)) return -1;
-                            b64[bl++] = (char)val[k];
-                        }
-                        if (bl > 0 && decode_b64_buffer(b64, bl, val_wire, sizeof(val_wire), &val_len) != 0) return -1;
+                        /* ech: base64 (RFC 4648), an empty value taken, as BIND 9.20 does; the blanks BIND skips inside (space, tab, CR) are
+                         * not in the canonical text (dns_svcparam_canon()) */
+                        if (vlen > 0 && decode_b64_buffer((const char *)val, vlen, val_wire, sizeof(val_wire), &val_len) != 0) return -1;
                     } else {
                         /* no-default-alpn: no value (s7.1.1; svcb_params_check() refuses one) */
                         memcpy(val_wire, val, vlen);
@@ -4191,7 +4595,7 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 break;
             }
             case 62: { // CSYNC
-                if (rec->rdata_count < 3) return -1; // Serial, Flags, at least one type
+                if (rec->rdata_count < 2) return -1;   /* Serial, Flags, the types: RFC 7477 2.1.1 lets the bit map be empty (no type; BIND 9.20 reads "CSYNC 1 0") */
                 uint32_t serial;
                 if (!parse_u32(rec->rdata[0], &serial)) return -1;   /* RFC 7477 2.1.1: a decimal number */
                 uint16_t flags;
@@ -4208,8 +4612,8 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 uint16_t keytag;
                 uint8_t alg, dtype;
                 if (!parse_u16(rec->rdata[0], &keytag) ||
-                    !parse_u8(rec->rdata[1], &alg) ||
-                    !parse_u8(rec->rdata[2], &dtype)) return -1;
+                    !dns_secalg_from_text(rec->rdata[1], &alg) ||   /* RFC 4034 5.3: a number or a mnemonic (A.1, A.2) */
+                    !dns_dsdigest_from_text(rec->rdata[2], &dtype)) return -1;
                 if ((size_t)offset + 4 > max_res_len) return -1;
                 res[offset++] = keytag >> 8; res[offset++] = keytag & 0xFF;
                 res[offset++] = alg;
@@ -4225,9 +4629,10 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 if (rec->rdata_count < 3) return -1;
                 uint16_t flags;
                 uint8_t proto, alg;
-                if (!parse_u16(rec->rdata[0], &flags) ||
-                    !parse_u8(rec->rdata[1], &proto) ||
-                    !parse_u8(rec->rdata[2], &alg)) return -1;
+                /* KEY, DNSKEY, CDNSKEY: numbers or mnemonics (RFC 2535 7.1, RFC 4034 2.2) as BIND 9.20 reads them; RKEY (BIND: flags 0 only) numbers */
+                if (rec->type_code == 57 ? !parse_u16(rec->rdata[0], &flags) || !parse_u8(rec->rdata[1], &proto) || !parse_u8(rec->rdata[2], &alg)
+                                          : !dns_keyflags_from_text(rec->rdata[0], &flags) || !dns_secproto_from_text(rec->rdata[1], &proto) ||
+                                            !dns_secalg_from_text(rec->rdata[2], &alg)) return -1;
                 if ((size_t)offset + 4 > max_res_len) return -1;
                 res[offset++] = flags >> 8; res[offset++] = flags & 0xFF;
                 res[offset++] = proto;
@@ -5556,7 +5961,7 @@ void dns_record_preparse_cache(struct zone_arena_s *arena, dns_record_t *rec) {
             if (rec->rdata_count >= 9 && rec->rdata[0] && rec->rdata[1] && rec->rdata[2] &&
                 rec->rdata[3] && rec->rdata[4] && rec->rdata[5] && rec->rdata[6] &&
                 rec->rdata[7] && rec->rdata[8]) {
-                if (parse_u8(rec->rdata[1], &rec->cache.rrsig.algorithm) &&
+                if (dns_secalg_from_text(rec->rdata[1], &rec->cache.rrsig.algorithm) &&
                     parse_u8(rec->rdata[2], &rec->cache.rrsig.labels) &&
                     parse_u16(rec->rdata[6], &rec->cache.rrsig.key_tag) &&
                     parse_u32(rec->rdata[3], &rec->cache.rrsig.orig_ttl) &&

@@ -2725,6 +2725,12 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   zone_limits_t limits;   /* max-records, max-records-per-type, max-types-per-name, max-zone-ttl (batch 7) */
   zone_limits_effective(active_cfg, zcfg, zone_vname(entry), &limits);
   ctx.max_records = (size_t)limits.max_records;   /* review Z-1: a $GENERATE over it fails while parsing */
+  {
+      /* check-svcb no: BIND's SVCB rules are left out (BIND 9.20 applies them to a zone file only with check-svcb yes, the default) */
+      zone_veff_t veff;
+      zone_vopts_effective(active_cfg, zcfg, zone_vname(entry), &veff);
+      ctx.no_check_svcb = veff.chk[ZC_SVCB] == CHK_IGNORE;
+  }
   int count;
   /* (read_entire_file_stat() refused a file with a NUL byte, so strlen() is the length of the file) */
   if (zext(zcfg)->file_format && strcasecmp(zext(zcfg)->file_format, "tinydns") == 0) {

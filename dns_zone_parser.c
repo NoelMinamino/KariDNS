@@ -1512,15 +1512,57 @@ static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
   }
 }
 
+/* The fields of the DNSSEC and CERT types that may be written as mnemonics (KEY / DNSKEY / CDNSKEY flags, protocol and algorithm: RFC 2535
+ * 7.1, RFC 4034 2.2; the algorithm of RRSIG / SIG: RFC 4034 3.2; the algorithm and digest type of DS / CDS / TA / DLV: RFC 4034 5.3; the
+ * type and algorithm of CERT: RFC 4398 2.2), and the KEY flags also in hexadecimal, as BIND 9.20 reads them (dns_keyflags_from_text() and
+ * its siblings), are kept as decimal numbers: the writers (zone text, PowerDNS content, which takes only numbers) write the number, and
+ * the code that reads these fields reads numbers only.  A field that is neither is left as it is (the encoder refuses it).  false: no memory */
+static bool zone_text_numeric_fields(dns_record_t *rec, zone_arena_t *arena) {
+  int idx[3], n = 0;
+  switch (rec->type_code) {
+    case 25: case 48: case 60: idx[n++] = 0; idx[n++] = 1; idx[n++] = 2; break;
+    case 43: case 59: case 32768: case 32769: idx[n++] = 1; idx[n++] = 2; break;
+    case 24: case 46: idx[n++] = 1; break;
+    case 37: idx[n++] = 0; idx[n++] = 2; break;
+    default: return true;
+  }
+  for (int k = 0; k < n; k++) {
+    const int j = idx[k];
+    if (j >= rec->rdata_count || !rec->rdata[j]) continue;
+    const char *s = rec->rdata[j];
+    uint16_t v16 = 0;
+    uint8_t v8 = 0;
+    bool ok;
+    if (j == 0) ok = rec->type_code == 37 ? dns_cert_type_from_text(s, &v16) : dns_keyflags_from_text(s, &v16);
+    else if (j == 1 && (rec->type_code == 25 || rec->type_code == 48 || rec->type_code == 60)) ok = dns_secproto_from_text(s, &v8);
+    else if (j == 2 && (rec->type_code == 43 || rec->type_code == 59 || rec->type_code == 32768 || rec->type_code == 32769)) ok = dns_dsdigest_from_text(s, &v8);
+    else ok = dns_secalg_from_text(s, &v8);
+    if (!ok) continue;
+    char num[8];
+    snprintf(num, sizeof(num), "%u", j == 0 ? (unsigned)v16 : (unsigned)v8);
+    if (strcmp(num, s) == 0) continue;
+    char *c = arena_strdup(arena, num);
+    if (!c) return false;
+    rec->rdata[j] = c;
+  }
+  return true;
+}
+
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
 bool (*zone_unencodable_explainer)(const dns_record_t *rec, char *out, size_t cap);
 
 static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, size_t err_off) {
-  if (!rec || rec->generic_data) return 0;   /* (the octets of "\#" were checked where they came in) */
+  if (!rec) return 0;
   dns_rdata_fault_t kind = DNS_RDF_OK;
   const char *why = NULL;
-  int code = zone_text_rdata_invalid(rec, &why);
+  bool alias = false;
+  if (rec->generic_data) {
+    /* the octets of "\#" were checked where they came in; BIND's check-svcb takes them too (named-checkzone 9.20: SVCB \# 9 0000 00 0003 0002 0035
+     * is refused) */
+    if (rec->type_code != 64 || !rec->name || (ctx && ctx->no_check_svcb) || !(why = dns_svcb_bind_check(rec->name, rec->generic_data, rec->generic_len, &alias))) return 0;
+  }
+  int code = why ? (alias ? (int)DC_ZONE_SVCB_ALIAS_PARAMS : (int)DC_ZONE_SVCB_DNS_PARAMS) : zone_text_rdata_invalid(rec, &why);
   if (!code) {
     /* The RDATA must write in wire form, for every type: a text record that does not (MX without a name, a TXT without a string, a TLSA that is not hex, a number out of range, ...)
      * is an error of its line, as BIND refuses the zone, and the same RDATA is refused from "\#", a tinydns ':' line and the wire.  It was left out at publish with a warning,
@@ -1548,6 +1590,8 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
            : kind == DNS_RDF_SVCB_PARAMS ? (int)DC_ZONE_SVCB_PARAMS
            : 0;
     }
+    if (kind == DNS_RDF_OK && !code && rec->type_code == 64 && rec->name && !(ctx && ctx->no_check_svcb) && (why = dns_svcb_bind_check(rec->name, sb, (size_t)n, &alias)) != NULL)
+      code = alias ? (int)DC_ZONE_SVCB_ALIAS_PARAMS : (int)DC_ZONE_SVCB_DNS_PARAMS;   /* BIND check-svcb (SVCB only, not HTTPS) */
     free(sb);
     if (kind == DNS_RDF_OK && !code) return 0;
   }
@@ -2518,6 +2562,14 @@ PROCESS_RECORD:
     }
     rec->rdata[j] = canon;
   }
+  if (!raw_generic && !zone_text_numeric_fields(rec, arena)) {
+    if (ctx && ctx->err_out) {
+      ctx->err_out->error_message = "Out of memory";
+      ctx->err_out->error_offset = (size_t)(type_src - buf);
+      ctx->err_out->token_length = strlen(type_src);
+    }
+    return -1;
+  }
   if (raw_generic) {   /* (a bare "\#" with no length is an error from dns_generic_rdata_parse(), as in BIND, not text RDATA) */
     /* RFC 3597 section 5: "\# <length> <hex rdata>". The declared length is a decimal number, the rdata is an
      * even number of hex digits (possibly split into several tokens) and its size MUST equal <length>. Anything
@@ -2555,6 +2607,7 @@ PROCESS_RECORD:
       zone_generic_rdata_error(ctx, type_src, buf, "The SOA RDATA does not hold two names and five numbers");
       return -1;
     }
+    if (zone_text_rdata_check(rec, ctx, type_src - buf) != 0) return -1;   /* (for "\#": BIND's check-svcb only) */
   } else if (rec->type) {
     if (rec->type_code == 5 || rec->type_code == 12 || rec->type_code == 2 ||
         rec->type_code == 39 || rec->type_code == 23 || 

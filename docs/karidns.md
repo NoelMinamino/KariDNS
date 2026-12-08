@@ -292,7 +292,7 @@ Duplicate zones (in the same view or at top level), duplicate views, duplicate k
 | `serial-update-method increment\|unixtime\|date;` | `increment` | How a dynamic update that changes a zone sets the SOA serial (BIND `dns_update_soaserial()`): `increment` adds 1; `unixtime` uses the clock; `date` uses `YYYYMMDD00` of the local date. A value that is not ahead of the current serial (RFC 1982) falls back to `increment`. In `options`, `view` and `zone`. |
 | `rollback-window <time>;` | `1h` | KariDNS. How long the server keeps the version that a zone-file reload or an install from the database replaces, so that [`karictl rollback`](karictl.md) can put it back (see "Rollback" below). A number of seconds or a time with the units `s m h d w` (`90m`, `1d`); `0` keeps nothing. In `options`, `view` and `zone` (the zone's value wins, then the view's, then options'); a database zone follows the view's or options' value. A change applies from the next reload or install on: a version that is kept already ends at the time it was given. |
 | `masterfile-format text\|raw;` | `text` | `text` is accepted (zone files are read as text); `raw` is an error: a raw file read as text would fail in a confusing way. `masterfile-style` is a BIND option that KariDNS does not implement (a warning). |
-| `check-names`, `check-integrity`, `check-mx`, `check-mx-cname`, `check-srv-cname`, `check-dup-records`, `check-wildcard`, `check-sibling`, `check-spf`, `check-svcb` | see below | BIND's zone checks. They set the severity (`fail`, `warn`, `ignore`; booleans: `yes` = fail, `no` = ignore) of the findings of `karicheck zone`, `karicheck zones` and `karicheck db`; the server does not run these checks itself. |
+| `check-names`, `check-integrity`, `check-mx`, `check-mx-cname`, `check-srv-cname`, `check-dup-records`, `check-wildcard`, `check-sibling`, `check-spf`, `check-svcb` | see below | BIND's zone checks. Most set the severity (`fail`, `warn`, `ignore`; booleans: `yes` = fail, `no` = ignore) of the findings of `karicheck zone`, `karicheck zones` and `karicheck db` only; `check-svcb` (`yes` by default, in `options`, `view` and `zone`) is honoured by both the server and `karicheck` when reading zone files (`no` turns BIND's SVCB checks off). |
 | `catalog-zones { zone "<name>" [default-primaries { ... }] [zone-directory "<dir>"] [in-memory <bool>] [min-update-interval <ttl>]; ... };` | none | BIND 9.20 syntax, in `options` or `view`: the zone of that name is a catalog zone (as `catalog-zone yes;` in the zone). The other parts are read and have no effect (members use the primaries of the catalog zone and are always in memory). |
 | `cookie-secret "<32 hex digits>";` | random per process | 128-bit SipHash-2-4 server cookie secret (RFC 7873 / RFC 9018). Up to 4 entries: the first creates cookies, all of them are accepted (secret rollover); a cookie made with an entry other than the first is answered with a new cookie from the first, so that clients move to the new secret before the old one is removed. Use the same secret on all servers of an anycast set. |
 | `cookie-algorithm siphash24;` | `siphash24` | The only supported algorithm (RFC 9018); any other value is an error. |
@@ -345,7 +345,8 @@ A configuration that has a number in milliseconds between 1 and 1200 (for exampl
 | `check-dup-records` | the same RR twice in an RRset | no finding |
 | `check-mx` | an MX whose target is an IP address | no finding |
 | `check-names` | host names: owners of A, AAAA and MX, targets of NS, MX, SRV and the SOA MNAME made of letters, digits and hyphens (a leading `*` label in an owner) | no finding. In `options` / `view`: `check-names primary\|secondary\|response <mode>;`; in `zone`: `check-names <mode>;` |
-| `check-sibling`, `check-spf`, `check-svcb` | not implemented | read, with a note that they have no effect |
+| `check-svcb` | BIND's SVCB rules on zone files (an SVCB in AliasMode with SvcParams; a `_dns` SVCB without `alpn`, or without `dohpath` when its alpn names HTTP; ZONE FILE FORMAT below) | on (`yes`) by default in both `karidns` and `karicheck`; `no` turns them off (in `options`, `view` or `zone`; zone wins over view over options) |
+| `check-sibling`, `check-spf` | not implemented | read, with a note that they have no effect |
 
 **`update-policy`** (primary zones; `grant` / `deny` `<key>` `<match type>` `[<name>]` `<types>;`). The identity is the TSIG key that signed the UPDATE (`*.suffix` matches any key below the suffix). Match types: `name`, `subdomain`, `zonesub`, `wildcard`, `self`, `selfsub`, `selfwild`; the first rule that matches decides; with no type list a rule covers every type except NS, SOA and RRSIG; `ANY` covers all. The UPDATE must be signed; one change that no rule grants makes the whole UPDATE REFUSED before anything is applied; a delete of every RRset of a name checks each type found there. `krb5-*`, `ms-*`, `tcp-self`, `6to4-self` and `external` need Kerberos, the transport address or a helper: such a `grant` is dropped with a warning (it can only refuse more than BIND), such a `deny` is an error. `update-policy local;` and type counts such as `A(3)` are errors. `allow-update` in the same zone is an error (BIND `check.c`).
 
@@ -1868,7 +1869,9 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   two uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 §3, expired); SVCB and HTTPS have an uncompressed target and
   SvcParams in strictly increasing key order, `mandatory` lists keys that are in the record and not itself, `alpn` holds
   non-empty alpn-ids, `no-default-alpn` is empty and needs `alpn`, `port` is 2 octets, `ipv4hint` / `ipv6hint` non-empty lists
-  of addresses, `ohttp` empty (RFC 9460 §2.2, §7, §8, RFC 9540 §4; `ech`, `dohpath` and unknown keys are opaque). An IPSECKEY
+  of addresses, `dohpath` a relative URI template containing the variable `dns` (RFC 9461 §5), `ohttp` empty
+  (RFC 9540 §4), and `tls-supported-groups` (`key9`) a non-empty list of unique 2-octet group numbers
+  (draft-ietf-tls-key-share-prediction-05 §3.1; RFC 9460 §2.2, §7, §8; `ech` and other unknown keys are opaque). An IPSECKEY
   gateway type, an AMTRELAY relay type or an APL address family that is not defined takes any octets.
   A TXT with RDLENGTH 0 in a transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035 §3.3.14): the transfer is
   rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND (before 0.7 it was dropped and the rest applied).
@@ -1970,7 +1973,31 @@ The default `file-format` is the master file format of RFC 1035 §5 as BIND read
   with a name (`key3=ab` is port 24930). The values of `mandatory`, `port`, `ipv4hint`, `ipv6hint` and `ech` take no
   escape. The zone-file writer (and `karidns-zone export`) writes `key`, `key=value`, or `key="value"` with `\"`,
   `\\` and `\DDD` inside. A `key="value"` pair is an error outside SVCB / HTTPS (`x TXT a="b"`, which BIND reads as the
-  two strings `a=` and `b`). `dohpath` is not known by name: write `key7=...` (RFC 9461).
+  two strings `a=` and `b`). `dohpath` (RFC 9461 §5) is read by name and as `key7`, and
+  checked as BIND checks it: a URI template (RFC 6570) that begins with `/`, in UTF-8, with the variable `dns`
+  (`dohpath=/dns-query{?dns}`); the expressions take the operators `+ # . / ? &` (not `;`), variable names of letters,
+  digits, `_` and `%XX`, and `*` or a prefix `:1`-`:9999`. The writer writes the name as it was read (BIND writes
+  `key7`). Inside `ech` blanks (space, tab, CR) are skipped, as in BIND, and left out when written. `ohttp` (RFC 9540 §4,
+  key 8, empty value) and `tls-supported-groups` (key 9, non-empty comma-separated list of unique uint16 group numbers,
+  draft-ietf-tls-key-share-prediction-05 §3.1; written by name by PowerDNS 5.1) are accepted by name as well as
+  `key8` / `key9`; the zone-file writer writes `key8` and `key9="<wire>"` (the form BIND 9.20 reads), while PowerDNS
+  database rows receive `ohttp` and `tls-supported-groups=<list>`.
+- **SVCB checks of BIND's `check-svcb`** (on in named-checkzone by default) are zone file errors unless
+  `check-svcb no;` is configured for the zone (in `options`, `view` or `zone`, honoured by both the server and
+  `karicheck`): an SVCB (not HTTPS) in AliasMode (SvcPriority 0) with SvcParams (RFC 9460 §2.4.2,
+  `zone.svcb.alias-params`), and an SVCB of a DNS server (`_dns.<name>` or `_<port>._dns.<name>`, RFC 9461 §3) without
+  `alpn`, or without `dohpath` when its alpn names HTTP (`h2`, `h3`, `h2c`, `http/1.1`, ...; RFC 9461 §4.1, §5;
+  `zone.svcb.dns-params`). Rows of a PowerDNS database (and `karidns-zone export` / `import` / `apply`) are not held to
+  them (PowerDNS serves such records).
+- **DNSSEC and CERT fields** take numbers and the mnemonics BIND 9.20 takes, in any case: the KEY / DNSKEY / CDNSKEY flags
+  as a decimal or hexadecimal number (`0xC000`, `1f`) or mnemonics joined by `|` (`NOAUTH|NOCONF`, `ZONE|KSK`; RFC 2535
+  §7.1; a mnemonic may be cut short as in BIND: `Z` is `ZONE`, an empty one is an error), the protocol (`DNSSEC`, `ALL`,
+  ...), the algorithm of these and of DS / CDS / TA / DLV, RRSIG / SIG and CERT (`RSASHA256`, `ECDSAP256SHA256`,
+  `ECDSA256`, `NSEC3RSASHA1`, `PRIVATEOID`, ...; RFC 4034 Appendix A.1; not `ECC`, nor the IANA names
+  `RSASHA1-NSEC3-SHA1` and `DSA-NSEC3-SHA1`), the DS digest type (`SHA-1`, `SHA-256`, `SHA384`, `GOST`, ...) and the CERT
+  type (`PKIX`, `PGP`, `URI`, `OID`, ...; RFC 4398 §2.1). A number has at most 12 characters. They are kept as numbers:
+  the zone-file writer writes numbers, CERT type and algorithm by name as BIND does (`CERT PKIX 0 RSASHA256 ...`), and the
+  PowerDNS content gets numbers. **CSYNC** may have no type after its flags (`CSYNC 1 0`, RFC 7477 §2.1.1).
 - **KEY** with both "no key" bits of the flags set (`KEY 49152 3 0`) has no key field (RFC 2535 §3.1.2, §7.1).
   **DOA** data is base64 or `-` when it is empty (draft-durand-doa-over-dns-03 §3.3); the field is required.
 - **AMTRELAY** of relay type 0 has the relay field `.` (RFC 8777 §4.3.1); **RRSIG** has a Signer's Name with at most as

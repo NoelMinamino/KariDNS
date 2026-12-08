@@ -434,13 +434,10 @@ KARIDNS_TOOL_FN void loc_format_coord(uint32_t wire_val, bool is_lat, char *out,
 }
 
 KARIDNS_TOOL_FN const char *cert_type_name(uint16_t type, char *buf, size_t buf_size) {
-    switch (type) {
-        case 1: return "PKIX"; case 2: return "SPKI"; case 3: return "PGP";
-        case 4: return "IPKIX"; case 5: return "ISPKI"; case 6: return "IPGP";
-        case 7: return "ACPKIX"; case 8: return "IACPKIX";
-        case 253: return "URI"; case 254: return "OID";
-        default: snprintf(buf, buf_size, "%u", type); return buf;
-    }
+    const char *m = dns_cert_type_mnemonic(type);   /* RFC 4398 2.1, the names dig writes (dns_wire.c) */
+    if (m) return m;
+    snprintf(buf, buf_size, "%u", type);
+    return buf;
 }
 
 KARIDNS_TOOL_FN void decode_type_bitmap(const uint8_t *bitmap, size_t bitmap_len, char *out, size_t out_cap) {
@@ -767,7 +764,7 @@ KARIDNS_TOOL_FN void sink_nsec3_params(rdata_sink_t *sink, const uint8_t *rdata,
         if (dopt && !dopt->yaml && dopt->multiline) {
             sink_printf(sink, "%u %u %u %s (\n\t\t\t\t%s\n\t\t\t\t%s )", hash_alg, flags, iterations, salt_hex, hash_b32, types_buf);
         } else {
-            sink_printf(sink, "%u %u %u %s %s %s", hash_alg, flags, iterations, salt_hex, hash_b32, types_buf);
+            sink_printf(sink, "%u %u %u %s %s%s%s", hash_alg, flags, iterations, salt_hex, hash_b32, types_buf[0] ? " " : "", types_buf);   /* (no blank before an empty bit map, as dig) */
         }
     } else {
         sink_printf(sink, "%u %u %u %s", hash_alg, flags, iterations, salt_hex);
@@ -850,11 +847,12 @@ KARIDNS_TOOL_FN void sink_svcparams(rdata_sink_t *sink, const uint8_t *rdata, si
             case 6: sink_svcparam_ipvXhint(sink, value, vlen, true); break;
             case 7: // dohpath / key7 (RFC 9460 / RFC 9461 / RFC 9462)
             default: { // unknown / generic keyNNN (RFC 9460 §2.1 character-string value)
-                if (key == 7) {
-                    sink_printf(sink, "key7=\"");
-                } else {
-                    sink_printf(sink, "key%u=\"", key);
+                /* dig 9.20 writes dohpath as key7 (it has the name only for reading) and a key without a value as the key alone */
+                if (vlen == 0) {
+                    sink_printf(sink, "key%u", key);
+                    break;
                 }
+                sink_printf(sink, "key%u=\"", key);
                 for (uint16_t i = 0; i < vlen; i++) {
                     if (value[i] == '"' || value[i] == '\\') {
                         sink_printf(sink, "\\%c", value[i]);
@@ -1243,8 +1241,14 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                 uint8_t alg = pkt[abs_offset + 4];
                 char cbuf[32];
                 const char *cname = cert_type_name(ctype, cbuf, sizeof(cbuf));
+                char abuf[8];
+                const char *aname = dns_secalg_mnemonic(alg);   /* dig writes the algorithm by name (RFC 4398 2.2) */
+                if (!aname) {
+                    snprintf(abuf, sizeof(abuf), "%u", alg);
+                    aname = abuf;
+                }
                 if (dopt && !dopt->yaml && dopt->multiline) {
-                    sink_printf(sink, "%s %u %u (\n", cname, keytag, alg);
+                    sink_printf(sink, "%s %u %s (\n", cname, keytag, aname);
                     if (rdlen > 5) {
                         int n = 0;
                         char *b64 = base64_encode_alloc(&pkt[abs_offset + 5], rdlen - 5, &n);
@@ -1258,7 +1262,7 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                         sink_printf(sink, "\t\t\t\t)");
                     }
                 } else {
-                    sink_printf(sink, "%s %u %u", cname, keytag, alg);
+                    sink_printf(sink, "%s %u %s", cname, keytag, aname);
                     if (rdlen > 5) {
                         int n = 0;
                         char *b64 = base64_encode_alloc(&pkt[abs_offset + 5], rdlen - 5, &n);
@@ -1587,6 +1591,12 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
         }
         case 57: // RKEY — display identical to DNSKEY/KEY
         case 25: case 48: case 60: { // KEY, DNSKEY, CDNSKEY
+            /* KEY of the key type "no key" (flags bits 0-1 both set, RFC 2535 3.1.2, rdlen == 4): dig 9.20 writes flags, protocol and algorithm only,
+             * in every style (BIND generic_key_nokey(): KEY only, not DNSKEY / CDNSKEY / RKEY; rdlen > 4 is malformed and not silently stripped) */
+            if (type == 25 && rdlen == 4 && (pkt[abs_offset] & 0xC0) == 0xC0) {
+                sink_printf(sink, "%u %u %u", (unsigned)((pkt[abs_offset] << 8) | pkt[abs_offset + 1]), pkt[abs_offset + 2], pkt[abs_offset + 3]);
+                return;
+            }
             sink_dnskey_like(sink, &pkt[abs_offset], rdlen, dopt, type == 48 || type == 60);
             return;
         }
@@ -1600,7 +1610,7 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                 next <= abs_offset + rdlen) {
                 char types_buf[512];
                 decode_type_bitmap(&pkt[next], abs_offset + rdlen - next, types_buf, sizeof(types_buf));
-                sink_printf(sink, "%s %s", next_name, types_buf);
+                sink_printf(sink, "%s%s%s", next_name, types_buf[0] ? " " : "", types_buf);
                 return;
             }
             break;
@@ -1611,7 +1621,7 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                 uint16_t flags = (pkt[abs_offset+4]<<8)|pkt[abs_offset+5];
                 char types_buf[512];
                 decode_type_bitmap(&pkt[abs_offset+6], rdlen - 6, types_buf, sizeof(types_buf));
-                sink_printf(sink, "%u %u %s", serial, flags, types_buf);
+                sink_printf(sink, "%u %u%s%s", serial, flags, types_buf[0] ? " " : "", types_buf);   /* RFC 7477 2.1.1: the bit map may be empty */
                 return;
             }
             break;

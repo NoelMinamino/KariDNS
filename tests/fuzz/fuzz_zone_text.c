@@ -107,7 +107,7 @@ static void check_lines(const zone_arena_t *a, const char *text, size_t len, boo
 static void roundtrip(const zone_arena_t *a, dzt_format_t fmt, bool tinydns) {
     buf_t out = { 0 };
     char err[500], why[500];
-    dzt_opts_t o = { fmt, true };
+    dzt_opts_t o = { fmt, true, false };
     if (dns_zone_text_write(a, APEX, &o, sink, &out, err, sizeof(err))) {
         if (out.len) check_lines(a, out.p, out.len, tinydns);
         zone_arena_t b;

@@ -4590,13 +4590,29 @@ static void test_bind_option_values_zone(void) {
     if (ok_with("checks",
                 "options { check-names primary ignore; check-names slave warn; check-names response fail; check-dup-records fail; check-mx ignore;\n"
                 "  check-mx-cname warn; check-srv-cname ignore; check-integrity no; check-wildcard yes; check-sibling no; check-svcb no; check-spf ignore; };\n"
-                "zone \"z.test\" { type master; file \"z\"; };\n", "check-sibling is accepted, no effect|check-svcb is accepted|check-spf is accepted", &cfg)) {
+                "zone \"z.test\" { type master; file \"z\"; };\n", "check-sibling is accepted, no effect|check-spf is accepted", &cfg)) {
         zone_vopts_effective(&cfg, first_zone(&cfg), "__default__", &v);
         CHECK(v.chk[ZC_NAMES_PRIMARY] == CHK_IGNORE && v.chk[ZC_NAMES_SECONDARY] == CHK_WARN && v.chk[ZC_NAMES_RESPONSE] == CHK_FAIL);
         CHECK(v.chk[ZC_DUP_RECORDS] == CHK_FAIL && v.chk[ZC_MX] == CHK_IGNORE && v.chk[ZC_MX_CNAME] == CHK_WARN && v.chk[ZC_SRV_CNAME] == CHK_IGNORE);
         CHECK(v.chk[ZC_INTEGRITY] == CHK_IGNORE && v.chk[ZC_WILDCARD] == CHK_FAIL && v.chk[ZC_SIBLING] == CHK_IGNORE && v.chk[ZC_SVCB] == CHK_IGNORE);
         CHECK(v.chk[ZC_SPF] == CHK_IGNORE);
         CHECK(v.check_names == CHK_IGNORE);                 /* a primary zone takes check-names primary */
+        free_server_config_fields(&cfg);
+    }
+    /* check-svcb is honored (no "no effect" warning) and inherits options -> view -> zone */
+    if (ok_with("check-svcb inheritance",
+                "options { check-svcb no; };\n"
+                "view v1 { match-clients { 127.0.0.1; }; check-svcb yes;\n"
+                "  zone \"a.test\" { type master; file \"a\"; };\n"
+                "  zone \"b.test\" { type master; file \"b\"; check-svcb no; }; };\n"
+                "view v2 { match-clients { any; };\n"
+                "  zone \"c.test\" { type master; file \"c\"; };\n"
+                "  zone \"d.test\" { type master; file \"d\"; check-svcb yes; }; };\n", "", &cfg)) {
+        view_config_t *v1 = cfg.views, *v2 = cfg.views ? cfg.views->next : NULL;
+        zone_vopts_effective(&cfg, view_find_zone_config(v1, "a.test"), "v1", &v); CHECK(v.chk[ZC_SVCB] == CHK_FAIL);
+        zone_vopts_effective(&cfg, view_find_zone_config(v1, "b.test"), "v1", &v); CHECK(v.chk[ZC_SVCB] == CHK_IGNORE);
+        zone_vopts_effective(&cfg, view_find_zone_config(v2, "c.test"), "v2", &v); CHECK(v.chk[ZC_SVCB] == CHK_IGNORE);
+        zone_vopts_effective(&cfg, view_find_zone_config(v2, "d.test"), "v2", &v); CHECK(v.chk[ZC_SVCB] == CHK_FAIL);
         free_server_config_fields(&cfg);
     }
     /* zone: check-names <mode> is the zone's own and wins; a secondary zone takes the secondary value of options */

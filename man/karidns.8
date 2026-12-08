@@ -1273,11 +1273,14 @@ expired); SVCB and HTTPS have an uncompressed target and SvcParams in strictly
 increasing key order, \fBmandatory\fR lists keys that are in the record and not
 itself, \fBalpn\fR holds non-empty alpn-ids, \fBno\-default\-alpn\fR is empty
 and needs \fBalpn\fR, \fBport\fR is 2 octets, \fBipv4hint\fR / \fBipv6hint\fR
-non-empty lists of addresses, \fBohttp\fR empty (RFC 9460 \[u00A7]2.2,
-\[u00A7]7, \[u00A7]8, RFC 9540 \[u00A7]4; \fBech\fR, \fBdohpath\fR and unknown
-keys are opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an APL
-address family that is not defined takes any octets. A TXT with RDLENGTH 0 in a
-transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035
+non-empty lists of addresses, \fBdohpath\fR a relative URI template containing
+the variable \fBdns\fR (RFC 9461 \[u00A7]5), \fBohttp\fR empty (RFC 9540
+\[u00A7]4), and \fBtls\-supported\-groups\fR (\fBkey9\fR) a non-empty list of
+unique 2-octet group numbers (draft-ietf-tls-key-share-prediction-05
+\[u00A7]3.1; RFC 9460 \[u00A7]2.2, \[u00A7]7, \[u00A7]8; \fBech\fR and other
+unknown keys are opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an
+APL address family that is not defined takes any octets. A TXT with RDLENGTH 0
+in a transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035
 \[u00A7]3.3.14): the transfer is rejected and the old zone kept, the UPDATE gets
 FORMERR, as in BIND (before 0.7 it was dropped and the rest applied). SIG and
 NXT from the wire may have compressed names (RFC 3597 \[u00A7]4: a receiver
@@ -1488,7 +1491,50 @@ no escape. The zone-file writer (and \fBkaridns\-zone export\fR) writes
 \fBkey\fR, \fBkey=value\fR, or \fBkey="value"\fR with \fB\e"\fR, \fB\e\e\fR and
 \fB\eDDD\fR inside. A \fBkey="value"\fR pair is an error outside SVCB / HTTPS
 (\fBx TXT a="b"\fR, which BIND reads as the two strings \fBa=\fR and
-\fBb\fR). \fBdohpath\fR is not known by name: write \fBkey7=...\fR (RFC 9461).
+\fBb\fR). \fBdohpath\fR (RFC 9461 \[u00A7]5) is read by name and as \fBkey7\fR,
+and checked as BIND checks it: a URI template (RFC 6570) that begins with
+\fB/\fR, in UTF-8, with the variable \fBdns\fR
+(\fBdohpath=/dns\-query{?dns}\fR); the expressions take the operators \fB+ # . /
+? &\fR (not \fB;\fR), variable names of letters, digits, \fB_\fR and \fB%XX\fR,
+and \fB*\fR or a prefix \fB:1\fR-\fB:9999\fR. The writer writes the name as it
+was read (BIND writes \fBkey7\fR). Inside \fBech\fR blanks (space, tab, CR) are
+skipped, as in BIND, and left out when written. \fBohttp\fR (RFC 9540 \[u00A7]4,
+key 8, empty value) and \fBtls\-supported\-groups\fR (key 9, non-empty
+comma-separated list of unique uint16 group numbers,
+draft-ietf-tls-key-share-prediction-05 \[u00A7]3.1; written by name by PowerDNS
+5.1) are accepted by name as well as \fBkey8\fR / \fBkey9\fR; the zone-file
+writer writes \fBkey8\fR and \fBkey9="<wire>"\fR (the form BIND 9.20 reads),
+while PowerDNS database rows receive \fBohttp\fR and
+\fBtls\-supported\-groups=<list>\fR.
+.IP \(bu 2
+\fBSVCB checks of BIND's \fBcheck\-svcb\fB\fR (on in named-checkzone by default)
+are zone file errors unless \fBcheck\-svcb no;\fR is configured for the zone (in
+\fBoptions\fR, \fBview\fR or \fBzone\fR, honoured by both the server and
+\fBkaricheck\fR): an SVCB (not HTTPS) in AliasMode (SvcPriority 0) with
+SvcParams (RFC 9460 \[u00A7]2.4.2, \fBzone.svcb.alias\-params\fR), and an SVCB
+of a DNS server (\fB_dns.<name>\fR or \fB_<port>._dns.<name>\fR, RFC 9461
+\[u00A7]3) without \fBalpn\fR, or without \fBdohpath\fR when its alpn names HTTP
+(\fBh2\fR, \fBh3\fR, \fBh2c\fR, \fBhttp/1.1\fR, ...; RFC 9461 \[u00A7]4.1,
+\[u00A7]5; \fBzone.svcb.dns\-params\fR). Rows of a PowerDNS database (and
+\fBkaridns\-zone export\fR / \fBimport\fR / \fBapply\fR) are not held to them
+(PowerDNS serves such records).
+.IP \(bu 2
+\fBDNSSEC and CERT fields\fR take numbers and the mnemonics BIND 9.20 takes, in
+any case: the KEY / DNSKEY / CDNSKEY flags as a decimal or hexadecimal number
+(\fB0xC000\fR, \fB1f\fR) or mnemonics joined by \fB|\fR (\fBNOAUTH|NOCONF\fR,
+\fBZONE|KSK\fR; RFC 2535 \[u00A7]7.1; a mnemonic may be cut short as in BIND:
+\fBZ\fR is \fBZONE\fR, an empty one is an error), the protocol (\fBDNSSEC\fR,
+\fBALL\fR, ...), the algorithm of these and of DS / CDS / TA / DLV, RRSIG / SIG
+and CERT (\fBRSASHA256\fR, \fBECDSAP256SHA256\fR, \fBECDSA256\fR,
+\fBNSEC3RSASHA1\fR, \fBPRIVATEOID\fR, ...; RFC 4034 Appendix A.1; not \fBECC\fR,
+nor the IANA names \fBRSASHA1\-NSEC3\-SHA1\fR and \fBDSA\-NSEC3\-SHA1\fR), the
+DS digest type (\fBSHA\-1\fR, \fBSHA\-256\fR, \fBSHA384\fR, \fBGOST\fR, ...) and
+the CERT type (\fBPKIX\fR, \fBPGP\fR, \fBURI\fR, \fBOID\fR, ...; RFC 4398
+\[u00A7]2.1). A number has at most 12 characters. They are kept as numbers: the
+zone-file writer writes numbers, CERT type and algorithm by name as BIND does
+(\fBCERT PKIX 0 RSASHA256 ...\fR), and the PowerDNS content gets
+numbers. \fBCSYNC\fR may have no type after its flags (\fBCSYNC 1 0\fR, RFC 7477
+\[u00A7]2.1.1).
 .IP \(bu 2
 \fBKEY\fR with both "no key" bits of the flags set (\fBKEY 49152 3 0\fR) has no
 key field (RFC 2535 \[u00A7]3.1.2, \[u00A7]7.1). \fBDOA\fR data is base64 or

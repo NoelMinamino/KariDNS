@@ -280,6 +280,8 @@ X (ZONE_SOA_MNAME_CNAME, "zone.soa.mname-cname", 'W', "the SOA MNAME points to a
 X (ZONE_META_TYPE, "zone.meta-type", 'E', "a meta-type appears as a standalone RRset")
 X (ZONE_DSYNC_TYPE_UNKNOWN, "zone.dsync.type-unknown", 'W', "a DSYNC record names an unknown RR type")
 X (ZONE_SVCB_PARAMS, "zone.svcb.params", 'E', "the SvcParams of an SVCB or HTTPS record break RFC 9460 (order, mandatory, a value of a known key)")
+X (ZONE_SVCB_ALIAS_PARAMS, "zone.svcb.alias-params", 'E', "an SVCB record in AliasMode (SvcPriority 0) has SvcParams (RFC 9460 section 2.4.2; BIND check-svcb)")
+X (ZONE_SVCB_DNS_PARAMS, "zone.svcb.dns-params", 'E', "an SVCB record of a DNS server (_dns) has no alpn, or no dohpath with an alpn that names HTTP (RFC 9461 sections 4.1 and 5; BIND check-svcb)")
 X (ZONE_RDATA_UNENCODABLE, "zone.rdata.unencodable", 'E', "the RDATA of a record in its text form cannot be written in wire format (a field is missing, out of range or not of the form its type needs)")
 X (ZONE_X25_ADDRESS, "zone.x25.address", 'E', "the address of an X25 record is not a string of at least 4 decimal digits (RFC 1183 section 3.1, BIND)")
 X (ZONE_GPOS_COORDINATE, "zone.gpos.coordinate", 'E', "a GPOS longitude, latitude or altitude is not a decimal number (RFC 1712 section 3)")

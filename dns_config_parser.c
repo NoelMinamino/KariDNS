@@ -4030,7 +4030,7 @@ static int parse_zv_option(token_ctx_t *ctx, const char *what, const char *key, 
       return -1;
     }
     /* checks that KariDNS does not have: the value is read, and said to have no effect (nothing is checked, nothing is silently different) */
-    if (ci == ZC_SIBLING || ci == ZC_SVCB || ci == ZC_SPF)
+    if (ci == ZC_SIBLING || ci == ZC_SPF)
       conf_warn_here(ctx, what, "%s is accepted, no effect in KariDNS (zone_lint has no such check)", key);
   }
   free_token(&tok);

@@ -166,6 +166,8 @@ fx zone.ttl.missing zone nottl.test "$T/nottl.zone"
 zfix zone.limits lim.test 'max-records 2;' ''
 zfix zone.pdns-types pd.test '' 'www ALIAS target.test.
 www A 192.0.2.5'
+zfix zone.svcb.alias-params sva.test '' 'x SVCB 0 h.example. alpn=h2'
+zfix zone.svcb.dns-params svd.test '' '_dns SVCB 1 h.example. alpn=h2'
 ZM='AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899'
 zfix zone.zonemd.mismatch zm.test '' "@ ZONEMD 1 1 1 $ZM"
 zfix zone.zonemd.duplicate zmd.test '' "@ ZONEMD 1 1 1 $ZM
