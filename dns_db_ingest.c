@@ -1611,7 +1611,7 @@ static void job_finish(ing_t *g, ing_job_t *j) {
     }
     break;
   }
-  if (g->cur_req >= 0 && g->reqs[g->cur_req].view == j->view && domain_names_match_ci(g->reqs[g->cur_req].zone, j->zone)) {
+  if (g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, j->view_name) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, j->zone)) {
     g->req_outcome = j->status == KDB_ST_SHADOWED ? ROUT_SHADOWED : j->status == KDB_ST_REJECTED ? ROUT_REJECTED : ROUT_APPLIED;
     g->req_serial = j->serial;
     snprintf(g->req_reason, sizeof(g->req_reason), "%s", j->status == KDB_ST_REJECTED ? j->reason : "");
@@ -2741,7 +2741,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
     drain_name(g, vname, zf->name);
     (void)dbreg_reject(vname, zf->name, zf->source_id, reason);
   }
-  if (g->cur_req >= 0 && g->reqs[g->cur_req].view == zf->view && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
+  if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;
     snprintf(g->req_reason, sizeof(g->req_reason), "%s", reason);
   }
@@ -2756,7 +2756,7 @@ static void on_zone_delete(ing_t *g, const kdb_msg_t *m) {
     int r = dbreg_delete(vname, zd->name, zd->source_id);
     if (r > 0) {
       st = KDB_ST_DELETED;
-      if (g->cur_req >= 0 && g->reqs[g->cur_req].view == zd->view && domain_names_match_ci(g->reqs[g->cur_req].zone, zd->name))
+      if (g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zd->name))
         g->req_outcome = ROUT_DELETED;
       g->b_deleted++;
       atomic_fetch_add_explicit(&g_st.tot_deleted, 1, memory_order_relaxed);
@@ -3049,7 +3049,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
       if (dd > 0) {
         g->b_deleted++;
         atomic_fetch_add_explicit(&g_st.tot_deleted, 1, memory_order_relaxed);
-        if (g->cur_req >= 0 && g->reqs[g->cur_req].view == c->view && e->has_name && domain_names_match_ci(g->reqs[g->cur_req].zone, e->name)) g->req_outcome = ROUT_DELETED;
+        if (g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && e->has_name && domain_names_match_ci(g->reqs[g->cur_req].zone, e->name)) g->req_outcome = ROUT_DELETED;
         logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] zone '%s' (view '%s', id %lld) deleted", e->has_name ? e->name : "?", vname, (long long)e->source_id);
       } else if (dd < 0) {                                 /* the store could not delete it: the zone stays, and the cursor is not kept, so that the delete is made again */
         g->b_rejected++;
@@ -3074,7 +3074,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     r->serial = e->serial;
     /* the loader marks the entry of a one-zone reload FORCE; the body is read whatever the stamp says only when the operator said `force` (karictl reload <zone> force): without it the stamp decides, and
      * a zone that did not change is "unchanged" and is not read, whether or not its data is in memory */
-    is_req[nq] = g->cur_req >= 0 && g->reqs[g->cur_req].view == c->view && domain_names_match_ci(g->reqs[g->cur_req].zone, e->name);
+    is_req[nq] = g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, e->name);
     r->force = e->force && (!is_req[nq] || g->reqs[g->cur_req].force);
     r->hold = e->hold && !r->force;                      /* (signer-wait: a zone the Backend has keeps its version, db_recon_change_n()) */
     if (++nq == ING_CHG_GROUP) {
@@ -4299,9 +4299,14 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     const db_stamp_t inst = { done.st_gen, done.st_time };
     if (db_store_wanted_again(done.view_name, done.zone, done.dropped ? NULL : &inst)) bulk_kick(g);
   }
-  if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: the record is marked refused (not asked for again before the database says another version) */
-    dbdir_rec_t rec;
-    if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, STORE_F_REJECTED_NEW, 0);
+  if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
+    const db_stamp_t want = { done.st_gen, done.st_time };
+    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &want : NULL);
+    if (gd == DBC_OK) {
+      dbdir_rec_t rec;
+      if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, STORE_F_REJECTED_NEW, 0);
+    }
+    db_store_commit_end();
   }
   req_fetch_done(g, &done, ok, why);
   g->delta_wake = true;                                  /* a zone that was new to the index becomes visible before its queries are woken: the delta is published once, by wake_flush(), before the triggers go out (0.7 M3: at 10k zones a second a publish per zone was most of the work) */
