@@ -1632,6 +1632,16 @@ static void test_svcb_params(void) {
         CHECK_MSG(!ok, "%s was taken", refused[i]);
         zone_arena_destroy(&b);
     }
+
+    /* PowerDNS's LUA / ALIAS are no BIND types: the rule of a '"' inside a field is not theirs (their fields are unescaped in place by the
+     * rewrite to TYPE65402 / TYPE65401; a LUA of a PowerDNS database with \" in its content was refused, where it is kept with a warning) */
+    static const char *const pdns_kept[] = { "x LUA A \\\"return 1\\\"\n", "x LUA A \"return \\\"192.0.2.1\\\"\"\n", "x LUA TXT a=\"b\"\n" };
+    for (size_t i = 0; i < sizeof(pdns_kept) / sizeof(pdns_kept[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, pdns_kept[i]);
+        CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s: %s", pdns_kept[i], err);
+        CHECK(b.count == 6 && b.records[5].type_code == 65402);
+        zone_arena_destroy(&b);
+    }
 }
 
 static void test_field_table(void) {

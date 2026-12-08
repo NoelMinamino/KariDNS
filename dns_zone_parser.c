@@ -2262,10 +2262,12 @@ PROCESS_RECORD:
   }
   
   const char *type_src = rec->type;   /* (the type token as written, in buf: error offsets are taken from it, not from an arena copy) */
+  bool pdns_type = false;   /* ALIAS / LUA, rewritten to TYPE65401 / TYPE65402 below: their fields are no BIND RDATA (and are unescaped in place) */
   if (strcasecmp(rec->type, "ALIAS") == 0 || strcasecmp(rec->type, "LUA") == 0) {
     if (zone_pdns_type_rewrite(rec, toupper((unsigned char)rec->type[0]) == 'A', *origin_io, arena, ctx, buf) != 0)
       return -1;
     raw_generic = true;   /* (rdata[] is now "\# <len> <hex>") */
+    pdns_type = true;
   }
   rec->type_code = get_type_code(rec->type);
   if (rec->type_code == 0) {
@@ -2295,7 +2297,7 @@ PROCESS_RECORD:
   /* The lexer lets a '"' open after a '=' inside a field: that is the key="value" of a SvcParam (RFC 9460 2.1; BIND's qvpair token, which
    * only SVCB / HTTPS read).  In any other field BIND ends the token at the quote ("x TXT a=\"b\"" is the two strings a= and b, "x CAA 0
    * issue a=\"b\"" extra input text), where KariDNS kept one field with the quotes in it; the line is refused, as "ab\"c\"" is (review Z-6) */
-  {
+  if (!pdns_type) {
     const bool svc = rec->type_code == 64 || rec->type_code == 65;
     const int last = txt_wire_from >= 0 ? txt_wire_to : field_idx;   /* (the ALIAS / LUA rewrite has other rdata[] than the fields) */
     for (int k = 0; k < last; k++) {
