@@ -6,7 +6,8 @@
 --
 -- Apply it once, as the owner of the database, while nothing else writes to it:
 --     sqlite3 /var/db/karidns/zones.sqlite3 < karidns_ext_v1_to_v2.sqlite3.sql
--- Applying it to a version 2 database rebuilds the table once more with the same content and the same order; it changes nothing.
+-- Applying it to a version 2 database rebuilds the table with the same ids, content and order; if db/karidns_audit.sqlite3.sql
+-- was already applied, re-apply it afterwards because DROP TABLE removes any audit triggers on karidns_zone_tagdefs.
 --
 -- What changes: karidns_zone_tagdefs gets `id INTEGER PRIMARY KEY AUTOINCREMENT`, the order of the definitions of a zone (the
 -- first match wins).  Version 1 had no id and the order was the rowid, so the rows are copied in rowid order and keep their
@@ -23,8 +24,8 @@ CREATE TABLE karidns_zone_tagdefs_v2 (
   tag       VARCHAR(63) NOT NULL,
   cidr      VARCHAR(64) NOT NULL
 );
-INSERT INTO karidns_zone_tagdefs_v2 (domain_id, kind, tag, cidr)
-  SELECT domain_id, kind, tag, cidr FROM karidns_zone_tagdefs ORDER BY rowid;
+INSERT INTO karidns_zone_tagdefs_v2 (id, domain_id, kind, tag, cidr)
+  SELECT rowid, domain_id, kind, tag, cidr FROM karidns_zone_tagdefs ORDER BY rowid;
 DROP TABLE karidns_zone_tagdefs;
 ALTER TABLE karidns_zone_tagdefs_v2 RENAME TO karidns_zone_tagdefs;
 CREATE INDEX IF NOT EXISTS karidns_zone_tagdefs_domain_idx ON karidns_zone_tagdefs (domain_id);

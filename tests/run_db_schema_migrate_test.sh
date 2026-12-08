@@ -78,6 +78,13 @@ else
     NDEF=$(wc -l < "$T/order.before" | tr -d ' ')
     sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m1.err" && pass "the migration applies" || { fail "the migration: $(head -2 "$T/m1.err")"; }
     sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m2.err" && pass "the migration applies a second time" || { fail "second migration: $(head -2 "$T/m2.err")"; }
+    # (0.7 review R2 db-sql#4) re-applying v1->v2 preserves existing ids (even with gaps)
+    sqlite3 "$DB" "INSERT INTO karidns_zone_tagdefs (id, domain_id, kind, tag, cidr) VALUES (99, 2, 'location', 'gap-keep', '203.0.113.128/25')" > /dev/null
+    sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m2b.err" && [ "$(sqlite3 "$DB" "SELECT id FROM karidns_zone_tagdefs WHERE tag = 'gap-keep'")" = "99" ] && pass "re-applying SQLite v1->v2 preserves karidns_zone_tagdefs.id" || fail "re-applying SQLite v1->v2 renumbered ids"
+    sqlite3 "$DB" "DELETE FROM karidns_zone_tagdefs WHERE tag = 'gap-keep'" > /dev/null
+    # (0.7 review R2 db-sql#3) karidns_audit.sqlite3.sql applies cleanly to a schema version 2 database
+    cp "$DB" "$T/s_v2_audit.db"
+    sqlite3 "$T/s_v2_audit.db" < db/karidns_audit.sqlite3.sql > /dev/null 2> "$T/aud_v2.err" && [ "$(sqlite3 "$T/s_v2_audit.db" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'karidns_audit_%'")" -ge 30 ] && pass "karidns_audit.sqlite3.sql applies cleanly to a version 2 database" || { fail "karidns_audit.sqlite3.sql on v2: $(head -2 "$T/aud_v2.err")"; }
     [ "$(sqlite3 "$DB" "SELECT version FROM karidns_schema_version")" = "2" ] && [ "$(sqlite3 "$DB" "SELECT count(*) FROM karidns_schema_version")" = "1" ] && pass "version 2, one row" || fail "version row after the migration"
     [ "$(sqlite3 "$DB" "SELECT count(*) FROM pragma_table_info('karidns_zone_tagdefs') WHERE name = 'id' AND pk = 1")" = "1" ] && pass "karidns_zone_tagdefs.id is the primary key" || fail "id column"
     sqlite3 "$DB" "SELECT domain_id || ':' || tag FROM karidns_zone_tagdefs ORDER BY id" > "$T/order.after"
@@ -152,6 +159,14 @@ else
         [ "$r" -eq 0 ] && pass "the loader reads the migrated database" || { fail "dump after the migration: exit $r"; head -3 "$T/p2.err"; }
         cmp -s "$T/p1.kdb" "$T/p2.kdb" && pass "the dump of the migrated database equals the dump of the version 1 database (byte for byte)" || fail "the dump changed with the migration"
         pf db/karidns_ext.pgsql.sql > /dev/null 2>&1 && [ "$(pq "SELECT version FROM karidns_schema_version")" = "3" ] && pass "the version 3 file applies to a migrated database: version 3 (idempotent)" || fail "version 3 file on a migrated database"
+        # (0.7 review R2 db-sql#1) SECURITY DEFINER triggers in the data schema do not search the data schema (immune to CVE-2018-1058 shadowing of unnest/upper)
+        [ "$(pq "SELECT count(*) FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef AND array_to_string(p.proconfig, ',') <> 'search_path=pg_catalog, pg_temp'")" = "0" ] && pass "all SECURITY DEFINER data-schema functions pin search_path = pg_catalog, pg_temp" || fail "SECURITY DEFINER data-schema function includes data schema in search_path"
+        pq "CREATE FUNCTION unnest(integer[]) RETURNS SETOF integer LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'hijacked unnest'; END \$\$;" > /dev/null
+        pq "CREATE FUNCTION upper(varchar) RETURNS text LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'hijacked upper'; END \$\$;" > /dev/null
+        pq "INSERT INTO karidns_profiles (name, settings) VALUES ('hijack-test', '')" > /dev/null 2> "$T/hijack.err" && pass "poisoned unnest()/upper() in data schema are not called by SECURITY DEFINER triggers" || { fail "SECURITY DEFINER trigger hijacked: $(head -2 "$T/hijack.err")"; }
+        pq "DELETE FROM karidns_profiles WHERE name = 'hijack-test'; DROP FUNCTION unnest(integer[]); DROP FUNCTION upper(varchar);" > /dev/null
+        # (0.7 review R2 db-sql#2) re-applying v1->v2 on a v3 database does not strip hardened search_path of SECURITY DEFINER triggers
+        pf db/karidns_ext_v1_to_v2.pgsql.sql > /dev/null 2> "$T/pm_v3.err" && [ "$(pq "SELECT count(*) FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef AND array_to_string(p.proconfig, ',') <> 'search_path=pg_catalog, pg_temp'")" = "0" ] && pass "re-applying PostgreSQL v1->v2 on v3 preserves SECURITY DEFINER search_path" || { fail "re-applying PostgreSQL v1->v2 weakened SECURITY DEFINER search_path"; }
         as_pg "$PGLOADER" --dump "$T/p3b.kdb" --driver postgresql --conninfo-file "$T/ci" 2> "$T/p3b.err"; r=$?
         [ "$r" -eq 0 ] && pass "the loader reads the version 3 database (exit 0)" || { fail "version 3 database: exit $r"; head -2 "$T/p3b.err"; }
         # items D and E: a version 3 database made before the generation and the versions gets them when the ext file is applied again
