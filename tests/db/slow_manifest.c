@@ -148,7 +148,7 @@ int main(int argc, char **argv) {
             if (held == 0 && type == T_MANIFEST_BEGIN) held = 1;       /* (the MANIFEST_BEGIN goes, what follows waits) */
             if (PACE_US > 0 && held == 2 && --budget <= 0) break;
         }
-        if ((held == 2 && PACE_US == 0) || !loader_open) fwd = from_loader.len;        /* (a loader that is gone: what it said goes on, as a stream that ends) */
+        if ((held == 2 && PACE_US == 0) || (!loader_open && held != 1)) fwd = from_loader.len;        /* (do not flush held manifest frames if the loader exits on SIGTERM while held == 1) */
         struct pollfd p[2];
         p[0].fd = backend_open ? 3 : -1;
         p[0].events = POLLIN | (from_loader.off < fwd ? POLLOUT : 0);
@@ -171,7 +171,7 @@ int main(int argc, char **argv) {
             close(a);
             loader_open = false;
         }
-        if (!loader_open && backend_open && from_loader.off >= from_loader.len) backend_open = false;   /* (everything the loader said has gone on) */
+        if (!loader_open && backend_open && from_loader.off >= fwd) backend_open = false;   /* (everything allowed to go on has been flushed) */
     }
     int st = 0;
     (void)waitpid(pid, &st, 0);
