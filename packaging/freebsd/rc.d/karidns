@@ -157,23 +157,25 @@ karidns_reload()
 {
     if [ -x /usr/local/bin/karictl ]; then
         echo "Reloading ${name} via karictl..."
-        /usr/local/bin/karictl reload
-    else
-        # (0.7: only a number from a regular file of root, one line, of a running process; never "-1", every process, or several pids)
-        _pid=""
-        if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ] && [ "$(stat -f %u "${pidfile}")" = "${_karidns_pid_owner}" ]; then
-            _pid=$(head -c 32 "${pidfile}" 2>/dev/null)
+        if /usr/local/bin/karictl reload; then
+            return 0
         fi
-        case "${_pid}" in
-            ''|0*|*[!0-9]*) warn "${pidfile} holds no process id (a file of root with one number): nothing is signalled"; return 1 ;;
-        esac
-        if ! ps -p "${_pid}" >/dev/null 2>&1; then
-            echo "${name} is not running."
-            return 1
-        fi
-        echo "Reloading ${name} via SIGHUP..."
-        kill -HUP "${_pid}"
+        echo "karictl reload failed; falling back to SIGHUP..."
     fi
+    # (0.7: only a number from a regular file of root, one line, of a running process; never "-1", every process, or several pids)
+    _pid=""
+    if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ] && [ "$(stat -f %u "${pidfile}")" = "${_karidns_pid_owner}" ]; then
+        _pid=$(head -c 32 "${pidfile}" 2>/dev/null)
+    fi
+    case "${_pid}" in
+        ''|0*|*[!0-9]*) warn "${pidfile} holds no process id (a file of root with one number): nothing is signalled"; return 1 ;;
+    esac
+    if ! ps -p "${_pid}" >/dev/null 2>&1; then
+        echo "${name} is not running."
+        return 1
+    fi
+    echo "Reloading ${name} via SIGHUP..."
+    kill -HUP "${_pid}"
 }
 
 karidns_checkconf()
