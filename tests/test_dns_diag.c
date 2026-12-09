@@ -438,6 +438,18 @@ static void test_suspend_and_log(void) {
     char *log = slurp(path);
     CHECK(log && strcmp(log, "zone.soa.missing\nconf.ecs.disabled\n") == 0);
     free(log);
+
+    /* (0.7 review R2 rcu-log#2) dns_vdiag_detail must ignore NULL m->text (e.g. OOM in text_dup) without crashing */
+    dns_diag_json_start("zone", "1");
+    dns_diag(DIAG_ERROR, DC_ZONE_SOA_MISSING, NULL, 0, "oom-target\n");
+    CHECK(g.nmsgs == 1);
+    free(g.msgs[0].text);
+    g.msgs[0].text = NULL;
+    dns_diag_detail("detail dropped when text is NULL\n");
+    char *doc2 = finish_to_string(1);
+    CHECK(doc2 && strstr(doc2, "\"text\": null") != NULL && strstr(doc2, "detail dropped") == NULL);
+    free(doc2);
+    dns_diag_json_reset();
 }
 
 int main(void) {
