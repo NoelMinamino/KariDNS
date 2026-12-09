@@ -402,6 +402,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **WebAdmin server and UI fixes (0.7 review round 2)**:
+  - `webadmin/lib/app.js`: `App.dummyHash()` now clears `this.dummy` if the scrypt hash promise rejects instead of caching a rejected 503 promise forever.
+  - `webadmin/lib/config.js`: `parseConfig()` checks `Object.hasOwn(table, key)` so inherited prototype property names (e.g. `constructor = x`) are rejected as unknown options; `rate-login`, `rate-api` and `rate-write` now require a positive integer (`>= 1`) instead of accepting `0` (`Retry-After: Infinity`).
+  - `webadmin/ui/js/views/change.js`: `changeFlow` tracks an invalidation generation counter so a dry-run preview in flight when input changes cannot enable Commit for never-previewed content.
+  - `webadmin/ui/js/views/draftpanel.js`: `onCommitted` removes only the entries snapshot-sent in the commit (and unmodified since), preserving entries added or edited while the commit was in flight.
+  - `webadmin/ui/js/views/editor.js`: adding an RRset that already exists in the draft preserves its existing `expect` precondition and `before` state instead of replacing it with an empty-precondition `addEntry`.
+  - `webadmin/ui/js/views/totp.js`: OIDC TOTP `verify()` now runs `finish(done)` (`session.replaced(done)` with a retry button) outside the `POST /auth/totp` try/catch block, matching `enroll()`.
+  - `webadmin/ui/js/adminlib.js`: `datasetOfRow()` returns `null` unless the schema uniquely matches exactly one dataset.
+  - `webadmin/ui/js/session.js`: BroadcastChannel `login` messages are now handled even when the tab is already `'in'`, reloading `/auth/me` and clearing drafts (`logout` + `other-tab-login`) if another tab signed in as a different user.
 - **CLI tools (`dag`, `dnsqps`) fixes (0.7 review round 2)**:
   - `dag` (`tools/dag.c`): text-mode IXFR RR counting now passes `axfr_state` only for ANSWER section RRs (excluding AUTHORITY/ADDITIONAL RRs such as TSIG), preventing premature incremental IXFR termination.
   - `dag` (`tools/dag_transport.c`): DoH `+keepopen` now retries once on a fresh connection when a reused connection fails before receiving any response bytes, matching its TCP and DoT siblings.
