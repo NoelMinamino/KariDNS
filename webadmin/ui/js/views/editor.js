@@ -57,7 +57,11 @@ export function openEditor(ctx, { kind, zone, info, draft, types, rr, entry }) {
     if (lines.length === 0) { records.setError(t('edit.no-records')); records.focus(); return; }
     if (kind === 'soa' && lines.length !== 1) { records.setError(t('edit.one-soa')); records.focus(); return; }
     if (kind === 'replace' && !entry && sameRecords(lines, (rr.records ?? []).map(rdataOf)) && seconds === rr.ttl) { err.set(t('edit.unchanged')); return; }
-    if (adding) draft.put(addEntry(owner, type, seconds, lines));
+    if (adding) {
+      const existing = draft.entries.find((e) => e.name.toLowerCase() === owner.toLowerCase() && e.type === type);
+      if (existing) draft.put({ ...existing, op: existing.op === 'add' ? 'add' : 'replace', ttl: seconds, records: lines });
+      else draft.put(addEntry(owner, type, seconds, lines));
+    }
     else if (entry) draft.put({ ...entry, ttl: seconds, records: lines });
     else if (kind === 'soa') draft.put({ ...soaEntry(rr, lines), ttl: seconds });
     else draft.put(replaceEntry(rr, seconds, lines, expectOf(rr)));
