@@ -110,7 +110,8 @@ export function auditQuery(q, principalId) {
 // them found no dataset, or the wrong one when a name equals another dataset's schema.)
 export function datasetOfRow(datasets, schema) {
   if (datasets.length === 1) return datasets[0].name;
-  return datasets.find((d) => (d.schema ?? '') === (schema ?? ''))?.name ?? null;
+  const matches = datasets.filter((d) => (d.schema ?? '') === (schema ?? ''));
+  return matches.length === 1 ? matches[0].name : null;
 }
 
 export const JSON_SHOWN = 20000;
