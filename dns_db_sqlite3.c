@@ -1089,10 +1089,13 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
 /* The rule "the zone of the state row s waits for the signer" (as dns_db_pgsql.c PG_SW_RULE, which says why): signed_serial NULL; signed_generation NULL (a row
  * written before 0.7) or not the zone's generation; another SOA serial.  No comparison of times (changed_at is the time of the writer's statement, which missed a
  * change written between the COMMIT of a signature and the time the signer recorded). */
+#define SQ_SOA_W3 "substr(" SQ_SOA_T2 ", 1, instr(" SQ_SOA_T2 " || ' ', ' ') - 1)"
 #define SQ_SW_RULE "(s.signed_serial IS NULL OR s.signed_generation IS NULL " \
                    "OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation " \
-                   "OR EXISTS (SELECT 1 FROM records r WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND CAST(substr(" SQ_SOA_T2 ", 1, instr(" SQ_SOA_T2 \
-                   " || ' ', ' ') - 1) AS INTEGER) <> s.signed_serial))"
+                   "OR EXISTS (SELECT 1 FROM records r JOIN domains d ON d.id = r.domain_id " \
+                   "WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, 0) AND lower(r.name) = lower(d.name) " \
+                   "AND " SQ_SOA_W3 " GLOB '[0-9]*' AND NOT " SQ_SOA_W3 " GLOB '*[^0-9]*' AND length(" SQ_SOA_W3 ") <= 10 " \
+                   "AND CAST(" SQ_SOA_W3 " AS INTEGER) <> s.signed_serial))"
 #define SQ_SW_ALL(rule) "SELECT s.domain_id FROM karidns_signer_state s " \
                         "WHERE EXISTS (SELECT 1 FROM domainmetadata m WHERE m.domain_id = s.domain_id AND upper(m.kind) = 'X-KARIDNS-SIGNER') AND " rule " ORDER BY s.domain_id"
 /* signer_state_in(): the two parts around the id list */
