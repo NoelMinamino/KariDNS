@@ -107,11 +107,18 @@ static void check_nsec3_active(zone_arena_t *arena) {
     const nsec3_params_t *p = &arena->nsec3_active;
     if (!p->param) return;
     uint8_t flags, salt[255];
-    if (p->param->type_code != 51 || p->algorithm != 1 || p->param->rdata_count < 4) abort();
-    if (!parse_u8(p->param->rdata[1], &flags) || flags != 0) abort();
+    if (p->param->type_code != 51 || p->algorithm != 1) abort();
     if (p->chain != zone_find_nsec3_chain(arena, p->param)) abort();
-    size_t n = hex_to_bytes(p->param->rdata[3], salt, sizeof(salt));
-    if (n == (size_t)-1 || n != p->salt_len || memcmp(salt, p->salt, n) != 0) abort();
+    if (p->param->generic_data) {
+        if (p->param->generic_len < 5 || p->param->generic_data[1] != 0) abort();
+        uint8_t n = p->param->generic_data[4];
+        if (5u + n != p->param->generic_len || n != p->salt_len || (n && memcmp(p->param->generic_data + 5, p->salt, n) != 0)) abort();
+    } else {
+        if (p->param->rdata_count < 4) abort();
+        if (!parse_u8(p->param->rdata[1], &flags) || flags != 0) abort();
+        size_t n = hex_to_bytes(p->param->rdata[3], salt, sizeof(salt));
+        if (n == (size_t)-1 || n != p->salt_len || memcmp(salt, p->salt, n) != 0) abort();
+    }
 }
 
 /* Phase 9: DO=1 queries against the fuzzed zone (answer sections, RRSIG attachment, NSEC/NSEC3 proofs, glue),
