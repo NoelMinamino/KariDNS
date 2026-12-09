@@ -4059,19 +4059,23 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     dbdir_rec_t prev;
     bool had_rec = false;
     bool pin_keep = false;        /* the store could not take the new version of a zone that is in memory: the zone is pinned (it must not be taken out of memory while its record is the old version) */
+    bool have_lock = false;
+    int pin_fail_err = 0;
     if (!offered) {
         had_rec = ops->rec_get(view, name, &prev) && (prev.state == 2 /* STORE_STATE_STORED */ || prev.serial != 0);      /* (a record of the reconcile that no version came for yet is no version: a first fill is no change, no NOTIFY) */
         int pr = ops->put(view, name, entry, source_id, serial, digest, ops->settings_id(store_entry_settings(entry)), &zid);
         if (pr != 0) {
-            if (!created) {                       /* the zone is in memory and the store could not take its new version: it stays there, and is not taken out of memory (the record is the old version) */
-                pthread_mutex_lock(&g_zone_db_rebuild_lock);
-                dbreg_view_t *prv = dbreg_view_get(view, false);
-                dbreg_zone_t *pz = prv ? dbreg_find(prv, name, zdir_name_hash(name)) : NULL;
+            pthread_mutex_lock(&g_zone_db_rebuild_lock);
+            dbreg_view_t *prv = dbreg_view_get(view, false);
+            dbreg_zone_t *pz = prv ? dbreg_find(prv, name, zdir_name_hash(name)) : NULL;
+            const bool resident_stored = pz && (pz->kind & ZDIR_K_STORED) && zdir_entry(pz) != NULL;
+            if (!created || resident_stored) {    /* the zone is in memory (in-place update or replacing a resident stored element) and the store could not take its new version: keep it as a pinned stored element */
                 if (pz && (pz->kind & ZDIR_K_STORED)) pz->flags |= ZDIR_F_PIN;
                 pin_keep = true;
-                pthread_mutex_unlock(&g_zone_db_rebuild_lock);
-                if (pr != -ECANCELED) syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the store could not take the new version (%s); it is served from memory and kept there", name, view, strerror(pr < 0 ? -pr : pr));
+                pin_fail_err = pr;
+                have_lock = true;
             } else {
+                pthread_mutex_unlock(&g_zone_db_rebuild_lock);
                 return -2;
             }
         }
@@ -4079,7 +4083,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     int rc = -1;
     bool err_sink = false;                                  /* the text of the zone is forgotten in the file ring too: after the lock (dbreg_err_forget()) */
     uint32_t err_zid = ZREF_NOZID;
-    if (!locked) pthread_mutex_lock(&g_zone_db_rebuild_lock);       /* (locked: the caller holds it, and has made the element of the zone: dbreg_attach_store()) */
+    if (!locked && !have_lock) pthread_mutex_lock(&g_zone_db_rebuild_lock);       /* (locked: the caller holds it, and has made the element of the zone: dbreg_attach_store()) */
     const bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
     const bool sh = sh_cfg || sh_cat;
     dbreg_view_t *rv = dbreg_view_get(view, true);
@@ -4192,6 +4196,9 @@ out:
         return rc;
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (pin_keep && pin_fail_err != -ECANCELED)
+        syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the store could not take the new version (%s); it is served from memory and kept there",
+               name, view, strerror(pin_fail_err < 0 ? -pin_fail_err : pin_fail_err));
     if (err_sink) dbreg_err_sink_clear(err_zid);
     if (shadowed) *shadowed = sh;
     if (created && atomic_load_explicit(&g_cache_limit, memory_order_relaxed)) cache_peak_note();
@@ -4200,6 +4207,8 @@ out:
 
 static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                           uint32_t serial, const uint8_t digest[32], bool *shadowed) {
+    bool store_retried = false;
+retry_store:
     if (dbdir() && store_zone_entry(entry)) {
         /* the zone goes to the store unless a zone of the heap directory has this name already (one that the store could not take earlier): that one stays as it is */
         bool legacy = false;
@@ -4227,6 +4236,12 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     uint32_t h = zdir_name_hash(name);
     dbreg_zone_t *z = dbreg_find(rv, name, h);
     const dbdir_ops_t *dops = dbdir();
+    if (z && created && dops && store_zone_entry(entry) && (z->kind & ZDIR_K_STORED) && zdir_entry(z) != NULL && !store_retried) {
+        /* A concurrent attach made the stored element resident after dbreg_commit_store() returned -2: re-enter the store path so the resident stored element is pinned instead of entering the heap index. */
+        pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+        store_retried = true;
+        goto retry_store;
+    }
     if (z && created && dops && (z->kind & ZDIR_K_STORED) && !zdir_entry(z) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_LOADING &&
         dops->attach_get(z->zid) != z && !(z->flags & ZDIR_F_DELETED)) {
         /* An element of the store with no entry (the one a fetch made for the zone's record, store_elem_make_locked(): LOADING) when the store did not take the new version (dbreg_commit_store() -2):
@@ -6667,7 +6682,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
     /* additions that are still wanted and not in the index yet */
     for (size_t i = 0; ok && i < rv->n_adds; i++) {
         zdir_elem_t *a = rv->adds[i];
-        if ((a->flags & ZDIR_F_DELETED) || (!zdir_entry(a) && atomic_load_explicit(&a->state, memory_order_relaxed) == ZDIR_ST_ERROR) || a->shadowed || dbreg_find(rv, a->name, a->hash) != a) continue;
+        if ((a->flags & ZDIR_F_DELETED) || (a->kind & ZDIR_K_STORED) || (!zdir_entry(a) && atomic_load_explicit(&a->state, memory_order_relaxed) == ZDIR_ST_ERROR) || a->shadowed || dbreg_find(rv, a->name, a->hash) != a) continue;
         zdir_elem_t *ex = zdir_lookup(d, a->name);
         if (ex == a) continue;
         if (ex && !(p->nrem && ptr_in_sorted(p->rem, p->nrem, ex))) {

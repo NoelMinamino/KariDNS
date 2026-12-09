@@ -3669,6 +3669,55 @@ static void test_zc_grow_fail(void) {
     CHECK_EQ(store_close(s), 0);
   }
   tdir_free(&d);
+
+  /* (0.7 review R2 store#1) replay where zt grows and zc fails leaves V_HWM > st_zc_cap(s) and triggers rebuild_locked():
+   * rebuild_locked() must clamp hwm to min(st_zt_cap, st_zc_cap) instead of writing zc's PROT_NONE range. */
+  tdir_new(&d, "zcgrowrb");
+  small_opts(&o);
+  o.checkpoint_interval_ms = UINT32_MAX;
+  o.scrub_interval_s = UINT32_MAX;
+  s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s) {
+    store_view_add(s, "default");
+    store_stats(s, &st);
+    const uint64_t c0 = st.zt_capacity;
+    char zcp[PATH_MAX];
+    fpath(&d, "zc.1", zcp, sizeof(zcp));
+    struct stat zcst;
+    CHECK_EQ(stat(zcp, &zcst), 0);                    /* record initial c0-cell size before ahead-allocation can extend zc.1 */
+    for (uint32_t i = 0; i < c0; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+    CHECK_EQ(store_checkpoint_clean(s), 0);
+    CHECK_EQ(store_close(s), 0);
+    /* child opens store, writes one zone beyond c0 into the journal (no checkpoint), and exits abruptly */
+    pid_t pid = fork();
+    if (pid == 0) {
+      store_t *cs = NULL;
+      o.create = false;
+      if (store_open(d.fd, &o, &cs) != 0 || !cs) _exit(2);
+      if (put_i(cs, 0, (uint32_t)c0, 1, NULL) != 0) _exit(3);
+      _exit(0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* shrink zc.1 back to its pre-growth size so replay sees zt.1 > zc.1 while zc.1 growth fails */
+    CHECK_EQ(truncate(zcp, zcst.st_size), 0);
+    atomic_store(&store_test_zc_grow_fail, true);
+    s = NULL;
+    o.create = false;
+    CHECK_EQ(store_open(d.fd, &o, &s), 0);
+    atomic_store(&store_test_zc_grow_fail, false);
+    if (s) {
+      store_stats(s, &st);
+      CHECK(st.recovery.rebuilt);
+      CHECK_EQ(st.zt_capacity, c0);
+      CHECK_EQ(st.zones_stored, c0);
+      CHECK(verify_i(s, 0, 0, 1) && verify_i(s, 0, (uint32_t)(c0 - 1), 1));
+      check_consistent(s, "after replay rebuild with zc shorter than zt");
+      CHECK_EQ(store_close(s), 0);
+    }
+  }
+  tdir_free(&d);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */

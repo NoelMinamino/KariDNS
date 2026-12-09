@@ -20,6 +20,7 @@
 typedef struct {
   const char *zone;
   bool wildcard;
+  char zone_buf[256];
 } query_rrl_info_t;
 extern _Thread_local query_rrl_info_t t_query_rrl_info;
 

@@ -307,9 +307,11 @@ export class SqliteDb {
       AND (s.signed_generation IS NULL OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation)`).all();
     // the serial of the SOA is not the one the signer wrote (the third word of the content): somebody changed the zone (a disabled SOA row is not the zone's)
     const c = this.db.prepare(`WITH s1 AS (SELECT s.domain_id AS id, s.signed_serial AS ss, substr(r.content, instr(r.content, ' ') + 1) AS t
-        FROM karidns_signer_state s JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, 0) WHERE s.signed_serial IS NOT NULL),
-      s2 AS (SELECT id, ss, substr(t, instr(t, ' ') + 1) AS t FROM s1)
-      SELECT id FROM s2 WHERE CAST(substr(t, 1, instr(t || ' ', ' ') - 1) AS INTEGER) <> ss`).all();
+        FROM karidns_signer_state s JOIN domains d ON d.id = s.domain_id
+        JOIN records r ON r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, 0) AND lower(r.name) = lower(d.name) WHERE s.signed_serial IS NOT NULL),
+      s2 AS (SELECT id, ss, substr(t, instr(t, ' ') + 1) AS t FROM s1),
+      s3 AS (SELECT id, ss, substr(t, 1, instr(t || ' ', ' ') - 1) AS w FROM s2)
+      SELECT id FROM s3 WHERE w GLOB '[0-9]*' AND NOT w GLOB '*[^0-9]*' AND length(w) <= 10 AND CAST(w AS INTEGER) <> ss`).all();
     return [...new Set([...a, ...b, ...c].map((r) => r.id))];
   }
 
