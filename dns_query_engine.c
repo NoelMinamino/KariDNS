@@ -2621,12 +2621,13 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
       res[6] = 0; res[7] = 0;           // ANCOUNT=0
       res[8] = 0; res[9] = 0;           // NSCOUNT=0
       res[10] = 0; res[11] = 0;         // ARCOUNT=0
-      size_t qlen = get_question_end_offset(res, first_chunk, qdcount);
-      if (qlen < DNS_HEADER_SIZE || qlen > first_chunk) {
+      size_t qlen = 0;
+      if (!question_end_strict(res, first_chunk, qdcount, &qlen) || qlen < DNS_HEADER_SIZE || qlen > first_chunk) {
         if (req_qend >= DNS_HEADER_SIZE && req_qend <= max_res_len) {
           memcpy(res + DNS_HEADER_SIZE, req + DNS_HEADER_SIZE, req_qend - DNS_HEADER_SIZE);
           qlen = req_qend;
         } else {
+          res[4] = 0; res[5] = 0;       /* Rule 3: QDCOUNT must match the 12-byte header when the question does not fit */
           qlen = DNS_HEADER_SIZE;
         }
       }
@@ -4213,7 +4214,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * checks of the message above (a malformed request is still a FORMERR), before any work on the zone.  The answer is an error answer of that
      * zone for rate limiting (the global limits), and goes through the TSIG handling of the caller like every other answer: signed with the
      * key of a verified request, RFC 8945 5.3 (the request given here has the TSIG record taken off, 5.2). */
-    t_query_rrl_info.zone = zref_name(not_ready_zone);
+    const char *nr_name = zref_name(not_ready_zone);
+    if (!not_ready_zone->el && nr_name) {
+      snprintf(t_query_rrl_info.zone_buf, sizeof(t_query_rrl_info.zone_buf), "%s", nr_name);
+      t_query_rrl_info.zone = t_query_rrl_info.zone_buf;
+    } else {
+      t_query_rrl_info.zone = nr_name;
+    }
     /* the zone's own settings come from the interned block the element kept when its data left memory (zdir_elem_t.sh); only the ACL levels read them */
     zone_config_t zc;
     memset(&zc, 0, sizeof(zc));

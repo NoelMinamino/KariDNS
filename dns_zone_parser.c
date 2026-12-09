@@ -2377,7 +2377,7 @@ PROCESS_RECORD:
   }
   /* The SOA fields refresh, retry, expire and minimum are written like TTLs (RFC 1035 §3.3.13; BIND parses them with
    * dns_ttl_fromtext): text that is not a number with optional units used to become 3600 in the SOA. */
-  if (rec->type_code == 6 && rec->rdata_count == 7) {
+  if (!raw_generic && rec->type_code == 6 && rec->rdata_count == 7) {
     /* the serial is a plain number up to 4294967295 (BIND soa_6.c fromtext_soa: a number token, then uint32_tobuffer); anything else rejects
      * the zone in BIND, here it used to be read as 0 or truncated */
     uint32_t serial_v;
@@ -2410,7 +2410,7 @@ PROCESS_RECORD:
     rec->ttl = *default_ttl_str_io;
   } else if (*st->last_ttl_io) {
     rec->ttl = *st->last_ttl_io;
-  } else if (rec->type_code == 6 && rec->rdata_count == 7) {
+  } else if (!raw_generic && rec->type_code == 6 && rec->rdata_count == 7) {
     rec->ttl = rec->rdata[6];
     *default_ttl_str_io = rec->rdata[6];
   }
@@ -2603,9 +2603,16 @@ PROCESS_RECORD:
       rec->generic_data = (uint8_t *)"";
     }
     free(tmp);
-    if (rec->type_code == 6 && rec->generic_data && rec->generic_len > 0 && !zone_generic_soa_to_text(arena, rec)) {
-      zone_generic_rdata_error(ctx, type_src, buf, "The SOA RDATA does not hold two names and five numbers");
-      return -1;
+    if (rec->type_code == 6 && rec->generic_data && rec->generic_len > 0) {
+      if (!zone_generic_soa_to_text(arena, rec)) {
+        zone_generic_rdata_error(ctx, type_src, buf, "The SOA RDATA does not hold two names and five numbers");
+        return -1;
+      }
+      if (!explicit_ttl && !*default_ttl_str_io && !*st->last_ttl_io && rec->rdata_count == 7) {
+        rec->ttl = rec->rdata[6];
+        *default_ttl_str_io = rec->rdata[6];
+        rec->ttl_value = parse_ttl_value(rec->ttl);
+      }
     }
     if (zone_text_rdata_check(rec, ctx, type_src - buf) != 0) return -1;   /* (for "\#": BIND's check-svcb only) */
   } else if (rec->type) {
@@ -3118,8 +3125,57 @@ void zone_arena_free_sorted_indexes(zone_arena_t *arena) {
   arena->sorted_unique_count = 0;
 }
 
+static bool nsec3_wire_params(const dns_record_t *rec, uint8_t *algorithm, uint8_t *flags, uint16_t *iterations, const uint8_t **salt, uint8_t *salt_len, const uint8_t **next_hash, uint8_t *next_hash_len) {
+  if (!rec || !rec->generic_data || rec->generic_len < 5) return false;
+  const uint8_t *d = rec->generic_data;
+  const uint8_t slen = d[4];
+  if (5u + slen > rec->generic_len) return false;
+  if (rec->type_code == 51 && 5u + slen != rec->generic_len) return false;
+  if (rec->type_code == 50) {
+    if (5u + slen + 1u > rec->generic_len) return false;
+    const uint8_t hlen = d[5u + slen];
+    if (hlen == 0 || 5u + slen + 1u + hlen > rec->generic_len) return false;
+    if (next_hash) *next_hash = d + 6u + slen;
+    if (next_hash_len) *next_hash_len = hlen;
+  } else {
+    if (next_hash) *next_hash = NULL;
+    if (next_hash_len) *next_hash_len = 0;
+  }
+  if (algorithm) *algorithm = d[0];
+  if (flags) *flags = d[1];
+  if (iterations) *iterations = (uint16_t)(((uint16_t)d[2] << 8) | d[3]);
+  if (salt) *salt = d + 5;
+  if (salt_len) *salt_len = slen;
+  return true;
+}
+
+static void nsec3_hex_fmt(const uint8_t *b, uint8_t n, char *out) {
+  static const char hx[] = "0123456789ABCDEF";
+  if (n == 0) { out[0] = '-'; out[1] = '\0'; return; }
+  for (uint8_t i = 0; i < n; i++) { out[i * 2] = hx[b[i] >> 4]; out[i * 2 + 1] = hx[b[i] & 0x0f]; }
+  out[n * 2] = '\0';
+}
+
+static size_t nsec3_b32hex_fmt(const uint8_t *b, uint8_t n, char *out, size_t cap) {
+  static const char a[] = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+  size_t pos = 0;
+  unsigned acc = 0;
+  int bits = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    acc = (acc << 8) | b[i];
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      if (pos + 1 < cap) out[pos++] = a[(acc >> bits) & 0x1f];
+    }
+  }
+  if (bits > 0 && pos + 1 < cap) out[pos++] = a[(acc << (5 - bits)) & 0x1f];
+  if (cap) out[pos] = '\0';
+  return pos;
+}
+
 bool nsec3_rdata_params(const dns_record_t *rec, uint8_t *algorithm, uint16_t *iterations, const char **salt) {
-  if (!rec || rec->rdata_count < 4 || !rec->rdata[3] ||
+  if (!rec || rec->generic_data || rec->rdata_count < 4 || !rec->rdata[3] ||
       !parse_u8(rec->rdata[0], algorithm) || !parse_u16(rec->rdata[2], iterations))
     return false;
   *salt = rec->rdata[3];
@@ -3156,22 +3212,35 @@ static int cmp_nsec3_entry(const void *a, const void *b) {
   return c != 0 ? c : cmp_nsec3_hash(x->hash, x->hash_len, y->hash, y->hash_len);
 }
 
-/* Fills `e` for an NSEC3 RR that can be indexed: all five fixed RDATA fields, and an owner whose first label is
- * base32hex digits only (RFC 4648 §7, at most 63 octets) followed by the zone name. */
-static bool nsec3_index_entry_init(dns_record_t *rec, nsec3_index_entry_t *e) {
-  if (!rec->name || rec->type_code != 50 || rec->rdata_count < 5 || !rec->rdata[4] ||
-      !nsec3_rdata_params(rec, &e->algorithm, &e->iterations, &e->salt))
-    return false;
+/* Fills `e` for an NSEC3 RR that can be indexed: all five fixed RDATA fields (or wire generic_data), and an owner whose first label is
+ * base32hex digits only (RFC 4648 §7, at most 63 octets) followed by the zone name. Returns 1 = indexed, 0 = skip, -1 = OOM. */
+static int nsec3_index_entry_init(zone_arena_t *arena, dns_record_t *rec, nsec3_index_entry_t *e) {
+  if (!rec->name || rec->type_code != 50) return 0;
+  if (rec->generic_data) {
+    const uint8_t *sb = NULL;
+    uint8_t slen = 0;
+    if (!nsec3_wire_params(rec, &e->algorithm, NULL, &e->iterations, &sb, &slen, NULL, NULL)) return 0;
+    if (arena) {
+      char *hex = arena_alloc(arena, slen ? (size_t)slen * 2 + 1 : 2);
+      if (!hex) return -1;
+      nsec3_hex_fmt(sb, slen, hex);
+      e->salt = hex;
+    } else {
+      e->salt = "-";
+    }
+  } else {
+    if (rec->rdata_count < 5 || !rec->rdata[4] || !nsec3_rdata_params(rec, &e->algorithm, &e->iterations, &e->salt)) return 0;
+  }
   const char *dot = strchr(rec->name, '.');
-  if (!dot || dot == rec->name || dot - rec->name > 63) return false;   /* ("HASH." is an owner in the root zone) */
+  if (!dot || dot == rec->name || dot - rec->name > 63) return 0;   /* ("HASH." is an owner in the root zone) */
   for (const char *p = rec->name; p < dot; p++) {
     char c = (char)toupper((unsigned char)*p);
-    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'V'))) return false;
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'V'))) return 0;
   }
   e->hash = rec->name;
   e->hash_len = (uint8_t)(dot - rec->name);
   e->rec = rec;
-  return true;
+  return 1;
 }
 
 /* RFC 5155 §7.2: the covering and matching NSEC3 RRs of an answer come from one chain. Group the NSEC3 RRs by
@@ -3180,14 +3249,17 @@ static int build_nsec3_index(zone_arena_t *arena) {
   size_t n = 0;
   nsec3_index_entry_t tmp;
   for (size_t i = 0; i < arena->count; i++)
-    if (nsec3_index_entry_init(&arena->records[i], &tmp)) n++;
+    if (nsec3_index_entry_init(NULL, &arena->records[i], &tmp) > 0) n++;
   if (n == 0) return 0;
 
   nsec3_index_entry_t *entries = malloc(sizeof(*entries) * n);
   if (!entries) return -1;
   size_t k = 0;
-  for (size_t i = 0; i < arena->count && k < n; i++)
-    if (nsec3_index_entry_init(&arena->records[i], &entries[k])) k++;
+  for (size_t i = 0; i < arena->count && k < n; i++) {
+    int r = nsec3_index_entry_init(arena, &arena->records[i], &entries[k]);
+    if (r < 0) { free(entries); return -1; }
+    if (r > 0) k++;
+  }
   qsort(entries, k, sizeof(*entries), cmp_nsec3_entry);
 
   size_t chains = 0;
@@ -3215,16 +3287,30 @@ static int build_nsec3_index(zone_arena_t *arena) {
   return 0;
 }
 
-const nsec3_chain_t *zone_find_nsec3_chain(const zone_arena_t *arena, const dns_record_t *param) {
-  uint8_t alg;
-  uint16_t it;
-  const char *salt;
-  if (!arena || !nsec3_rdata_params(param, &alg, &it, &salt)) return NULL;
+static const nsec3_chain_t *zone_find_nsec3_chain_params(const zone_arena_t *arena, uint8_t alg, uint16_t it, const char *salt) {
+  if (!arena || !salt) return NULL;
   for (size_t i = 0; i < arena->nsec3_chain_count; i++) {
     const nsec3_chain_t *ch = &arena->nsec3_chains[i];
     if (cmp_nsec3_params(ch->algorithm, ch->iterations, ch->salt, alg, it, salt) == 0) return ch;
   }
   return NULL;
+}
+
+const nsec3_chain_t *zone_find_nsec3_chain(const zone_arena_t *arena, const dns_record_t *param) {
+  if (!arena || !param) return NULL;
+  uint8_t alg;
+  uint16_t it;
+  if (param->generic_data) {
+    const uint8_t *sb = NULL;
+    uint8_t slen = 0;
+    char hex[512];
+    if (!nsec3_wire_params(param, &alg, NULL, &it, &sb, &slen, NULL, NULL)) return NULL;
+    nsec3_hex_fmt(sb, slen, hex);
+    return zone_find_nsec3_chain_params(arena, alg, it, hex);
+  }
+  const char *salt;
+  if (!nsec3_rdata_params(param, &alg, &it, &salt)) return NULL;
+  return zone_find_nsec3_chain_params(arena, alg, it, salt);
 }
 
 size_t hex_to_bytes(const char *hex, uint8_t *out, size_t max_out) {
@@ -3244,8 +3330,19 @@ size_t hex_to_bytes(const char *hex, uint8_t *out, size_t max_out) {
 static bool nsec3_chain_complete(const nsec3_chain_t *ch) {
   for (size_t i = 0; i < ch->count; i++) {
     const nsec3_index_entry_t *next = &ch->entries[(i + 1) % ch->count];
-    const char *nh = ch->entries[i].rec->rdata[4];
-    if (strlen(nh) != next->hash_len || strncasecmp(nh, next->hash, next->hash_len) != 0) return false;
+    const dns_record_t *rec = ch->entries[i].rec;
+    char nh_buf[128];
+    const char *nh = NULL;
+    if (rec->generic_data) {
+      const uint8_t *hb = NULL;
+      uint8_t hlen = 0;
+      if (!nsec3_wire_params(rec, NULL, NULL, NULL, NULL, NULL, &hb, &hlen) || !hb) return false;
+      nsec3_b32hex_fmt(hb, hlen, nh_buf, sizeof(nh_buf));
+      nh = nh_buf;
+    } else {
+      nh = rec->rdata[4];
+    }
+    if (!nh || strlen(nh) != next->hash_len || strncasecmp(nh, next->hash, next->hash_len) != 0) return false;
   }
   return ch->count > 0;
 }
@@ -3269,17 +3366,28 @@ static void select_nsec3_params(zone_arena_t *arena) {
     seen++;
     uint8_t alg, flags;
     uint16_t it;
-    const char *salt_text;
     nsec3_params_t p;
     memset(&p, 0, sizeof(p));
-    if (!nsec3_rdata_params(rec, &alg, &it, &salt_text) || !parse_u8(rec->rdata[1], &flags) || flags != 0 ||
-        alg != 1)
-      continue;
-    size_t salt_len = hex_to_bytes(salt_text, p.salt, sizeof(p.salt));
-    if (salt_len == (size_t)-1) continue;
+    char salt_hex[512];
+    const char *salt_text = NULL;
+    size_t salt_len = 0;
+    if (rec->generic_data) {
+      const uint8_t *sb = NULL;
+      uint8_t sl = 0;
+      if (!nsec3_wire_params(rec, &alg, &flags, &it, &sb, &sl, NULL, NULL) || flags != 0 || alg != 1) continue;
+      if (sl) memcpy(p.salt, sb, sl);
+      salt_len = sl;
+      nsec3_hex_fmt(sb, sl, salt_hex);
+      salt_text = salt_hex;
+    } else {
+      if (!nsec3_rdata_params(rec, &alg, &it, &salt_text) || !parse_u8(rec->rdata[1], &flags) || flags != 0 || alg != 1)
+        continue;
+      salt_len = hex_to_bytes(salt_text, p.salt, sizeof(p.salt));
+      if (salt_len == (size_t)-1) continue;
+    }
     usable++;
     p.param = rec;
-    p.chain = zone_find_nsec3_chain(arena, rec);
+    p.chain = zone_find_nsec3_chain_params(arena, alg, it, salt_text);
     p.algorithm = alg;
     p.iterations = it;
     p.salt_len = (uint8_t)salt_len;
@@ -3296,9 +3404,11 @@ static void select_nsec3_params(zone_arena_t *arena) {
     syslog(LOG_NOTICE, "[Zone] %s: none of the %zu NSEC3PARAM RRs is usable (Flags 0, algorithm 1, salt of at most "
            "255 octets; RFC 5155 s4.1.2); NSEC3 is not used for denial of existence", apex, seen);
   } else if (usable > 1 || best_rank < 3) {
+    char sbuf[512];
+    nsec3_hex_fmt(a->salt, a->salt_len, sbuf);
     /* log only: which NSEC3PARAM the server uses; the lint reports zone.nsec3.chain-missing and zone.nsec3.chain-orphan */
     syslog(LOG_NOTICE, "[Zone] %s: using NSEC3PARAM 1 0 %u %s (%zu usable of %zu; chain %s)", apex, a->iterations,
-           a->param->rdata[3], usable, seen,
+           sbuf, usable, seen,
            best_rank == 3 ? "complete" : (best_rank == 2 ? "INCOMPLETE" : "MISSING"));
   }
 }
@@ -3435,7 +3545,7 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
     size_t idx = hash & (arena->hash_size - 1);
     rec->next_record = arena->hash_table[idx];
     arena->hash_table[idx] = i;
-    if (rec->type_code == 47 && rec->rdata_count >= 1 && rec->rdata[0]) {
+    if (rec->type_code == 47 && ((rec->generic_data && rec->generic_len >= 1) || (!rec->generic_data && rec->rdata_count >= 1 && rec->rdata[0]))) {
       nsec_cnt++;
     }
   }
@@ -3450,7 +3560,7 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
       size_t idx = 0;
       for (size_t i = 0; i < arena->count; i++) {
         dns_record_t *rec = &arena->records[i];
-        if (rec->name && rec->type_code == 47 && rec->rdata_count >= 1 && rec->rdata[0]) {
+        if (rec->name && rec->type_code == 47 && ((rec->generic_data && rec->generic_len >= 1) || (!rec->generic_data && rec->rdata_count >= 1 && rec->rdata[0]))) {
           arena->nsec_records[idx++] = rec;
         }
       }

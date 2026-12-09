@@ -1778,17 +1778,18 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
     free_token(&tok);
 
     int brace_depth = 1;
-    bool in_negated_block = false;
+    int neg_depth = 0;   /* R2 config#5: brace_depth at which the enclosing !{ ... } block opened (0 = not inside one) */
 
     while (brace_depth > 0) {
         tok = get_next_token(ctx);
         if (tok.type == TOKEN_EOF) { free_token(&tok); return -1; }
 
         if (tok.type == TOKEN_RBRACE) {
+            const bool closing_neg = (neg_depth > 0 && brace_depth == neg_depth);
             brace_depth--;
             free_token(&tok);
-            if (brace_depth == 1 && in_negated_block) {
-                in_negated_block = false;
+            if (closing_neg) {
+                neg_depth = 0;
                 tok = get_next_token(ctx);
                 if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
                 free_token(&tok);
@@ -1801,7 +1802,7 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
 
         if (strcmp(tok.value, "key") == 0) {
             free_token(&tok);
-            if (in_negated_block) {   /* a flat list cannot say "not this key": it would become an allowed key */
+            if (neg_depth > 0) {   /* a flat list cannot say "not this key": it would become an allowed key */
                 conf_error(ctx, "database acl-ceiling", "a key inside a negated list (!{ ... }) is not supported; list the addresses and keys that are allowed");
                 return -1;
             }
@@ -1832,10 +1833,17 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             free_token(&tok);
             tok = get_next_token(ctx);
             if (tok.type == TOKEN_LBRACE) {
-                brace_depth++; in_negated_block = true; free_token(&tok); continue;
+                free_token(&tok);
+                if (neg_depth > 0) {
+                    conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
+                    return -1;
+                }
+                brace_depth++;
+                neg_depth = brace_depth;
+                continue;
             }
             if (tok.type != TOKEN_STRING) { free_token(&tok); return -1; }
-            if (in_negated_block) {
+            if (neg_depth > 0) {
                 /* a negative match inside a nested list is no match (lib/dns/acl.c), so "!{ !X; }" is not X: not supported */
                 free_token(&tok);
                 conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
@@ -1855,17 +1863,17 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             char *val = tok.value;
             tok.value = NULL;
             free_token(&tok);
-            if (in_negated_block && val[0] == '!') {   /* see above */
+            if (neg_depth > 0 && val[0] == '!') {   /* see above */
                 free(val);
                 conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
                 return -1;
             }
-            if (in_negated_block && strcmp(val, "any") == 0) {
+            if (neg_depth > 0 && strcmp(val, "any") == 0) {
                 /* dropping it would let the entries after the list match what the list kept out (and "!{ any; }" matches nobody) */
                 free(val);
                 conf_error(ctx, "database acl-ceiling", "an any inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
                 return -1;
-            } else if (in_negated_block) {
+            } else if (neg_depth > 0) {
                 size_t buflen = strlen(val) + 2;
                 char *negated = malloc(buflen);
                 if (!negated) {
@@ -5103,7 +5111,11 @@ static int servers_check_keys(token_ctx_t *ctx, server_config_t *cfg) {
     const server_stmt_t *list = v->servers ? v->servers : cfg->servers;
     ctx->scope_keys = v->keys;
     for (const server_stmt_t *s = list; s; s = s->next) {
-      if (!(s->set & SV_KEYS) || key_is_defined(ctx, cfg, s->key)) continue;
+      if (!(s->set & SV_KEYS)) continue;
+      if (key_is_defined(ctx, cfg, s->key)) {
+        if (key_placeholder_used(ctx, cfg, "server keys", s->key)) { ctx->scope_keys = NULL; return -1; }
+        continue;
+      }
       char pt[96];
       server_prefix_text(s, pt, sizeof(pt));
       bool dflt = strcmp(v->name, "__default__") == 0;
@@ -6248,6 +6260,10 @@ static bool db_ip_literal_ok(const char *s) {
 zone_ext_shared_t *db_settings_parse(const char *text, size_t len, char *err, size_t errlen) {
   if (err && errlen) err[0] = '\0';
   if (!text) return NULL;
+  if (memchr(text, '\0', len) != NULL) {
+    db_set_err(err, errlen, "settings text contains a NUL byte");
+    return NULL;
+  }
   if (len > (size_t)262144) {
     db_set_err(err, errlen, "settings text is too long");
     return NULL;
@@ -6284,8 +6300,8 @@ zone_ext_shared_t *db_settings_parse(const char *text, size_t len, char *err, si
   int rc = parse_zone_body(&ctx, zone, &out);      /* frees zone on failure */
   zone_ext_shared_t *sh = NULL;
   if (rc == 0 && !ctx.error_occurred) {
-    conf_token_t tail = get_next_token(&ctx);       /* a stray '}' in the text would end the block early */
-    bool trailing = tail.type != TOKEN_EOF;
+    conf_token_t tail = get_next_token(&ctx);       /* a stray '}' or unterminated block comment in the text would end the block early (R2 config#4) */
+    bool trailing = tail.type != TOKEN_EOF || ctx.error_occurred;
     free_token(&tail);
     if (trailing) db_set_err(err, errlen, "unbalanced braces in the settings text");
     else if (!out->ext) out->ext = calloc(1, sizeof(zone_ext_t));
@@ -7224,6 +7240,7 @@ static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const ch
       notify_cfg_error(ctx, s->where, what, "key '%.64s' is not defined in any key {} block", s->key);
       return -1;
     }
+    if (s->key && key_placeholder_used(ctx, cfg, what, s->key)) return -1;
     if (s->list) {
       const remote_list_t *l = cfg->remote_lists;
       while (l && strcasecmp(l->name, s->list) != 0) l = l->next;
@@ -9557,8 +9574,19 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
               free_partial_view(view);
               return -1;
             }
-            free(view->match_clients_parsed);
-            view->match_clients_parsed = acl_list_parse(view->match_clients, view->match_clients_count);
+            if (mclients_inexact) {
+              /* R2 config#2: lossy flattening (e.g. negated nested list) must be evaluated via aml_match(), not the flat list */
+              view->acl.match->flat_inexact = true;
+              for (int mi = 0; mi < view->match_clients_count; mi++) free(view->match_clients[mi]);
+              free(view->match_clients);
+              view->match_clients = NULL;
+              view->match_clients_count = 0;
+              free(view->match_clients_parsed);
+              view->match_clients_parsed = NULL;
+            } else {
+              free(view->match_clients_parsed);
+              view->match_clients_parsed = acl_list_parse(view->match_clients, view->match_clients_count);
+            }
           }
         } else if (strcmp(tok.value, "notify") == 0) {
           free_token(&tok);
@@ -10142,15 +10170,15 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     for (view_config_t *v = config->views; v; v = v->next) {
       ctx->scope_keys = v->keys;
       snprintf(where, sizeof(where), "view '%s' match-clients", v->name);
-      if (v->acl.match && v->acl.match->has_key) {
-        /* chosen with the TSIG key of the request (aml_match()); a name that was kept in the flat list is not expanded */
+      if (v->acl.match && (v->acl.match->has_key || v->acl.match->flat_inexact)) {
+        /* chosen with aml_match() (TSIG key or inexact flattening); a name that was kept in the flat list is not expanded (R2 config#2) */
         for (int i = 0; i < v->match_clients_count; i++) free(v->match_clients[i]);
         free(v->match_clients);
         free(v->match_clients_parsed);
         v->match_clients = NULL;
         v->match_clients_parsed = NULL;
         v->match_clients_count = 0;
-      } else if (acl_expand_field(ctx, config, where, ACL_USE_ADDRESS, false, &v->match_clients, &v->match_clients_count,
+      } else if (acl_expand_field(ctx, config, where, ACL_USE_ADDRESS, true, &v->match_clients, &v->match_clients_count,
                                   &v->match_clients_parsed, NULL, NULL) != 0) {
         return -1;
       }
@@ -10490,7 +10518,7 @@ size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcf
   /* allow-transfer: the addresses, the keys, and (file zone of type master) the zone's tsig-key, which also may transfer */
   const char *zone_key = (is_master && !ceil && x->tsig_key) ? x->tsig_key : NULL;
   if (x->allow_transfer_count > 0 || x->tsig_keys_count > 0 || zone_key) {
-    if (no_ceiling || (x->acl.transfer && (x->acl.transfer->has_neg_key || x->acl.transfer->has_neg_any))) {   /* a negated key, or an any inside a negated list, cannot be written in the flat form: nobody */
+    if (no_ceiling || (x->acl.transfer && (x->acl.transfer->has_neg_key || x->acl.transfer->has_neg_any || x->acl.transfer->flat_inexact))) {   /* a negated key, an any inside a negated list, or inexact flattening cannot be written in the flat form: nobody (R2 config#1) */
       rs_add(&r, "allow-transfer { none; };\n");
     } else {
       rs_acl(&r, "allow-transfer", x->allow_transfer, x->allow_transfer_count, x->tsig_keys, x->tsig_keys_count, zone_key, ceil, cfg);

@@ -988,8 +988,9 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
         syslog(LOG_ERR, "[Plugin] zone '%s' has type program but no 'program' path set; skipping (will SERVFAIL)", z->domain);
         continue;
       }
-      if (nzones >= PLUG_MAX_ZONES) {   /* (the configuration parser refuses more; the table and want[] hold one per zone) */
+      if (nzones >= PLUG_MAX_ZONES || t->count >= PLUG_MAX_ZONES) {   /* (the configuration parser refuses more; in only_zone mode step 1 already filled t->count slots) */
         syslog(LOG_ERR, "[Plugin] more than %d program zones; zone '%s' answers SERVFAIL", PLUG_MAX_ZONES, z->domain);
+        if (only_zone) res = PLUG_ZR_NOMEM;
         continue;
       }
       nzones++;
@@ -1005,7 +1006,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
         /* Decision 4: unchanged settings leave the plugin alone; program-reload-line yes gets the RELOAD line.  One that has never been
          * up (refused, unanswered) is asked for again. */
         keep[a] = true;
-        t->p[t->count++] = s_bs[a].obj;
+        if (t->count < PLUG_MAX_ZONES) t->p[t->count++] = s_bs[a].obj;
         if (s_bs[a].obj->seq == 0) {
           again[nagain++] = a;
           res = PLUG_ZR_STARTING;
@@ -1024,7 +1025,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
         }
         if (a >= 0) {
           keep[a] = true;
-          t->p[t->count++] = s_bs[a].obj;
+          if (t->count < PLUG_MAX_ZONES) t->p[t->count++] = s_bs[a].obj;
         }
         continue;
       }
@@ -1036,7 +1037,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
       nwant++;
       if (a >= 0) {
         keep[a] = true;                           /* the running plugin keeps answering until the new one is up */
-        t->p[t->count++] = s_bs[a].obj;
+        if (t->count < PLUG_MAX_ZONES) t->p[t->count++] = s_bs[a].obj;
       }
     }
   }
@@ -1067,7 +1068,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
     s_bs[ns].pending = want[w].a >= 0;
     s_bs[ns].replaces = want[w].a;
     s_bs[ns].backoff_s = 1;
-    if (want[w].a < 0) t->p[t->count++] = o;
+    if (want[w].a < 0 && t->count < PLUG_MAX_ZONES) t->p[t->count++] = o;
     bk_start(ns);
   }
   /* 5. the switch; the plugins of removed zones are stopped once no reader can hold them */

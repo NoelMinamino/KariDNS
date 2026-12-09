@@ -9499,6 +9499,19 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
           }
           if (target_sock < 0 && msg->has_source_addr) {
+            /* 0.7 review (Gemini F-02 / R2 core#1): verify the Backend-supplied source against start-up NOTIFY sources BEFORE
+             * falling back to a wildcard socket (which would otherwise send with IP_SENDSRCADDR/IPV6_PKTINFO unchecked) or a one-off socket. */
+            uint8_t src16[16] = {0};
+            if (nfam == AF_INET) memcpy(src16, &msg->source_addr.sin.sin_addr, sizeof(msg->source_addr.sin.sin_addr));
+            else memcpy(src16, &msg->source_addr.sin6.sin6_addr, sizeof(msg->source_addr.sin6.sin6_addr));
+            if (!config_xfr_source_allowed(nfam, src16, false)) {
+              static _Thread_local log_rl_t rl_nsrc;
+              unsigned long held = 0;
+              if (log_rl_ok(&rl_nsrc, 1, &held))
+                syslog(LOG_WARNING, "[Frontend %d] Dropping NOTIFY message: its source address is not a NOTIFY source of the start-up configuration "
+                                    "(+%lu suppressed in the last second)", router_id, held);
+              continue;
+            }
             for (int k = 0; k < local_num_udp_fds; k++) {
               if (local_udp_is_wildcard[k]) {
                 struct sockaddr_storage ss;
@@ -9513,19 +9526,6 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
           }
           if (target_sock < 0 && msg->has_source_addr) {
-            /* 0.7 review (Gemini F-02): only a NOTIFY source of the start-up configuration is bound, as the connect broker does for its sources
-             * (config_xfr_source_allowed(); the Backend checks the same before it asks, dns_dynamic_update.c) */
-            uint8_t src16[16] = {0};
-            if (nfam == AF_INET) memcpy(src16, &msg->source_addr.sin.sin_addr, sizeof(msg->source_addr.sin.sin_addr));
-            else memcpy(src16, &msg->source_addr.sin6.sin6_addr, sizeof(msg->source_addr.sin6.sin6_addr));
-            if (!config_xfr_source_allowed(nfam, src16, false)) {
-              static _Thread_local log_rl_t rl_nsrc;
-              unsigned long held = 0;
-              if (log_rl_ok(&rl_nsrc, 1, &held))
-                syslog(LOG_WARNING, "[Frontend %d] Dropping NOTIFY message: its source address is not a NOTIFY source of the start-up configuration "
-                                    "(+%lu suppressed in the last second)", router_id, held);
-              continue;
-            }
             int s = socket(nfam, SOCK_DGRAM, 0);
             if (s >= 0) {
               int opt_reuse = 1;

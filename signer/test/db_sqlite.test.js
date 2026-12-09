@@ -449,6 +449,11 @@ test('catch-up: the serial of the SOA is compared with the one the signer wrote 
     t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test 123456789012345678901 7200 3600 1209600 300', 300, 1)`);
     await t.db.recordSuccess(a, { signedAt: 2000, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) });
     assert.deepEqual(await t.db.catchUp(), []);
+    // 0.7 review R2 sandbox-drivers#2: non-apex SOA and non-numeric 3rd word are ignored
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'sub.a.test', 'SOA', 'ns1.a.test hostmaster.a.test 99 7200 3600 1209600 300', 300, 0)`);
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test badword 7200 3600 1209600 300', 300, 0)`);
+    await t.db.recordSuccess(a, { signedAt: 2000, serial: 8, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) });
+    assert.deepEqual(await t.db.catchUp(), []);
   } finally { t.done(); }
 });
 

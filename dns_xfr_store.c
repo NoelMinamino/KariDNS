@@ -1013,7 +1013,8 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
   return deleted;
 }
 
-static uint64_t pass_run(void) {
+static uint64_t pass_run(bool *snap_deferred) {
+  if (snap_deferred) *snap_deferred = false;
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
   const int vid = xfr_store_vid();
   if (!st || vid < 0) return 0;
@@ -1023,6 +1024,7 @@ static uint64_t pass_run(void) {
   size_t np = 0, cap = 0, nr = 0, rcap = 0;
   hset_t cur = { 0 }, exempt = { 0 }, consok = { 0 };
   bool cur_ok = true;
+  bool has_catalog = false;
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   (void)xfr_store_config_check(cfg);                  /* (2.2: first, so that the keys of this pass are the ones of the configuration in force) */
@@ -1038,6 +1040,7 @@ static uint64_t pass_run(void) {
       if (e->source == ZONE_SRC_DB) {
         /* (a database catalog consumer that has not refreshed keeps its members' copies too: M6 per view) */
         const zone_config_t *dz = zone_entry_config((server_config_t *)cfg, e);
+        if (dz && dz->is_catalog) has_catalog = true;
         if (dz && dz->is_catalog && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
         else if (dz && dz->is_catalog) {               /* (a consumer that refreshed: its copy, which the walk of the GC sees, does not hold its view's members) */
           char ck[XFR_KEY_MAX + 1];
@@ -1050,6 +1053,7 @@ static uint64_t pass_run(void) {
         /* (an entry with no key, a name too long or a view whose tag collides, is not in the set; its pending bit is cleared by the restore like any other: RS_NOINFO) */
         if (entry_info(e, cfg, snap, &xi)) {
           cur_ok = hset_add(&cur, key_hash(xi.key, (size_t)xi.klen)) && cur_ok;
+          if (xi.kind == XFR_K_CATALOG) has_catalog = true;
           if (xi.kind == XFR_K_CATALOG && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire))
             cur_ok = hset_add(&exempt, (uint64_t)xi.view_tag + 1) && cur_ok;
         }
@@ -1094,11 +1098,10 @@ static uint64_t pass_run(void) {
    * installs its version, publishes the snapshot with the new members, then sets xfr_refreshed) can make the two disagree: the flag says the catalog refreshed while
    * cur does not hold its members yet, and their kept copies were deleted (CI #416, run_secondary_store_test.sh 12: "the members were not restored").  Then nothing
    * is deleted this pass and another pass is asked for, which sees the new snapshot (a publish by rebuild_zone_db_snapshot() asks for one too). */
-  if (cur_ok && atomic_load_explicit(&g_zone_db_active, memory_order_acquire) != snap) {
+  if (has_catalog && cur_ok && atomic_load_explicit(&g_zone_db_active, memory_order_acquire) != snap) {
+    /* R2 xfr-features#1: only defer GC when a catalog consumer is present, and let restore_thread() pace retries instead of spinning */
     cur_ok = false;
-    pthread_mutex_lock(&X.mu);
-    X.req_gen++;
-    pthread_mutex_unlock(&X.mu);
+    if (snap_deferred) *snap_deferred = true;
   }
   const uint64_t del = dv ? gc_run(st, (uint16_t)vid, &cur, &exempt, &consok, cur_ok, dv) : 0;
   free(consok.h);
@@ -1122,6 +1125,7 @@ static void *restore_thread(void *arg) {
   /* (the thread is stalled with entries pending, and makes no progress: the tick's skip of pending entries and the 30 s safety net are tested with it) */
   for (unsigned waited = 0; X.hold_ms && waited < X.hold_ms && !X.stop; waited += 50) usleep(50000);
 #endif
+  unsigned snap_defer_cnt = 0;
   pthread_mutex_lock(&X.mu);
   while (!X.stop) {
     if (X.req_gen == X.done_gen && atomic_load_explicit(&X.retry_want, memory_order_acquire)) {
@@ -1144,9 +1148,25 @@ static void *restore_thread(void *arg) {
     const uint64_t g = X.req_gen;
     pthread_mutex_unlock(&X.mu);
     progress_stamp();
-    (void)pass_run();
+    bool snap_deferred = false;
+    (void)pass_run(&snap_deferred);
     pthread_mutex_lock(&X.mu);
     X.done_gen = g;
+    if (snap_deferred) {
+      if (snap_defer_cnt < 8) {
+        snap_defer_cnt++;
+        if (X.req_gen == g) X.req_gen++;
+        if (!X.stop) {
+          struct timespec ts;
+          clock_gettime(CLOCK_REALTIME, &ts);
+          ts.tv_nsec += 100000000L;   /* 100 ms backoff under snapshot churn */
+          if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+          (void)pthread_cond_timedwait(&X.cv, &X.mu, &ts);
+        }
+      }
+    } else {
+      snap_defer_cnt = 0;
+    }
     if (!X.first_done) {
       X.first_done = true;
       const int64_t ms = dns_mono_ms() - X.t0_ms;

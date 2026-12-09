@@ -3629,6 +3629,11 @@ static void test_signer_waiting_set(void) {
              "(4, 'X-KARIDNS-SIGNER', '1'), (5, 'X-KARIDNS-SIGNER', '0'), (7, 'X-KARIDNS-SIGNER', '1')");
     /* 1 signed and not changed since; 2 another serial; 3 failed before it ever signed; 4 changed after the signature; 5 not the signer's (0); 6 no metadata; 7 no state row */
     sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) VALUES (1, 9999999999, 7), (2, 9999999999, 6), (3, NULL, NULL), (4, 0, 7), (5, 0, 6), (6, 0, 6)");
+    /* (0.7 review R2 sandbox-drivers#2) disabled SOA, non-apex SOA, and non-numeric 3rd word on signed zone 1 must not make it wait */
+    sqlf(db, "INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES "
+             "(1, 'w1.test', 'SOA', 'ns1.w1.test hostmaster.w1.test 999 7200 3600 1209600 300', 300, 1),"
+             "(1, 'sub.w1.test', 'SOA', 'ns1.w1.test hostmaster.w1.test 888 7200 3600 1209600 300', 300, 0),"
+             "(1, 'w1.test', 'SOA', 'ns1.w1.test hostmaster.w1.test notanum 7200 3600 1209600 300', 300, 0)");
     /* (0.7: 1, 2, 5 and 6 signed at the generation they have; 4 has none, a row of before 0.7: it waits, as "changed after the signature" did) */
     sqlf(db, "UPDATE karidns_signer_state SET signed_generation = (SELECT generation FROM karidns_zone_state z WHERE z.domain_id = karidns_signer_state.domain_id) WHERE domain_id IN (1, 2, 5, 6)");
     sqlite3_close(db);

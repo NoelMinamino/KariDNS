@@ -2288,18 +2288,24 @@ static void test_named_acls(void) {
         }
         free_server_config_fields(&cfg);
     }
-    /* !name negates each entry, as "! { ... };" does; match-clients and ecs-trusted-resolvers expand too */
-    if (parse_ok("acl lan { 192.0.2.0/24; !192.0.2.9; };"
+    /* (0.7 review R2 config#2) !lan where lan has a negated element (!192.0.2.9) is flat_inexact: match-clients keeps the AML tree
+     * (evaluated via aml_allows_ip()) instead of lossy flat expansion, so !lan alone denies 192.0.2.9 while !lan; any; allows it. */
+    if (parse_ok("acl lan { !192.0.2.9; 192.0.2.0/24; };"
                  "options { ecs-trusted-resolvers { lan; }; };"
-                 "view \"v\" { match-clients { !lan; any; }; zone \"example.com\" { type master; file \"z\"; }; };", &cfg)) {
+                 "view \"v\" { match-clients { !lan; any; }; zone \"example.com\" { type master; file \"z\"; }; };"
+                 "view \"v2\" { match-clients { !lan; }; zone \"example.org\" { type master; file \"z\"; }; };", &cfg)) {
         const view_config_t *v = cfg.views;
-        CHECK(v && v->match_clients_count == 3);
-        if (v && v->match_clients_count == 3) {
-            CHECK_STR(v->match_clients[0], "!192.0.2.0/24");
-            CHECK_STR(v->match_clients[1], "192.0.2.9");
-            CHECK_STR(v->match_clients[2], "any");
-            CHECK(!check_acl_bin("192.0.2.1", v->match_clients_parsed, v->match_clients_count));
-            CHECK(check_acl_bin("203.0.113.1", v->match_clients_parsed, v->match_clients_count));
+        const view_config_t *v2 = v ? v->next : NULL;
+        CHECK(v && v->acl.match && v->acl.match->flat_inexact && v->match_clients_count == 0);
+        if (v && v->acl.match) {
+            CHECK(!aml_allows_ip(v->acl.match, "192.0.2.1", NULL));
+            CHECK(aml_allows_ip(v->acl.match, "192.0.2.9", NULL));
+            CHECK(aml_allows_ip(v->acl.match, "203.0.113.1", NULL));
+        }
+        CHECK(v2 && v2->acl.match && v2->acl.match->flat_inexact && v2->match_clients_count == 0);
+        if (v2 && v2->acl.match) {
+            CHECK(!aml_allows_ip(v2->acl.match, "192.0.2.9", NULL));
+            CHECK(!aml_allows_ip(v2->acl.match, "192.0.2.1", NULL));
         }
         CHECK(cfg.ecs_trusted_resolvers_count == 2);
         free_server_config_fields(&cfg);
