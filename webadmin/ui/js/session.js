@@ -212,8 +212,17 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
       if (type === 'logout' && st.status !== 'out') {
         setOut('out');
         emit('other-tab-logout');
-      } else if (type === 'login' && st.status !== 'in') {
-        restore().then((ok) => ok && emit('other-tab-login')).catch(() => {});
+      } else if (type === 'login') {
+        const wasIn = st.status === 'in';
+        const prevId = st.me?.principal?.id ?? null;
+        restore().then((ok) => {
+          if (!ok) return;
+          if (!wasIn) emit('other-tab-login');
+          else if (st.me?.principal?.id !== prevId) {
+            emit('logout');
+            emit('other-tab-login');
+          }
+        }).catch(() => {});
       } else if (type === 'idle') {
         applyIdle(ev.data);
       }

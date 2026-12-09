@@ -402,6 +402,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **WebAdmin server and UI fixes (0.7 review round 2)**:
+  - `webadmin/lib/app.js`: `App.dummyHash()` now clears `this.dummy` if the scrypt hash promise rejects instead of caching a rejected 503 promise forever.
+  - `webadmin/lib/config.js`: `parseConfig()` checks `Object.hasOwn(table, key)` so inherited prototype property names (e.g. `constructor = x`) are rejected as unknown options; `rate-login`, `rate-api` and `rate-write` now require a positive integer (`>= 1`) instead of accepting `0` (`Retry-After: Infinity`).
+  - `webadmin/ui/js/views/change.js`: `changeFlow` tracks an invalidation generation counter so a dry-run preview in flight when input changes cannot enable Commit for never-previewed content.
+  - `webadmin/ui/js/views/draftpanel.js`: `onCommitted` removes only the entries snapshot-sent in the commit (and unmodified since), preserving entries added or edited while the commit was in flight.
+  - `webadmin/ui/js/views/editor.js`: adding an RRset that already exists in the draft preserves its existing `expect` precondition and `before` state instead of replacing it with an empty-precondition `addEntry`.
+  - `webadmin/ui/js/views/totp.js`: OIDC TOTP `verify()` now runs `finish(done)` (`session.replaced(done)` with a retry button) outside the `POST /auth/totp` try/catch block, matching `enroll()`.
+  - `webadmin/ui/js/adminlib.js`: `datasetOfRow()` returns `null` unless the schema uniquely matches exactly one dataset.
+  - `webadmin/ui/js/session.js`: BroadcastChannel `login` messages are now handled even when the tab is already `'in'`, reloading `/auth/me` and clearing drafts (`logout` + `other-tab-login`) if another tab signed in as a different user.
 - **Query engine, NOTIFY router ACL, plugin table bounds and signer-wait SOA filter (0.7 review round 2)**:
   - `dns_query_engine.c`: copies non-resident `not_ready_zone` names (`el == NULL`, e.g. stack-local `own_pel`) into `t_query_rrl_info.zone_buf` so `t_query_rrl_info.zone` never dangles after `process_dns_query_impl_cap_routed()` returns; truncated oversized plugin replies now use `question_end_strict()` so malformed/cut plugin questions fall back to the request's question (or 12-byte header with `QDCOUNT=0`) instead of sending stale bytes.
   - `dns_server_core.c`: checks `config_xfr_source_allowed()` on Backend-supplied NOTIFY source addresses before falling back to a wildcard UDP socket (closing the wildcard `IP_SENDSRCADDR`/`IPV6_PKTINFO` bypass).

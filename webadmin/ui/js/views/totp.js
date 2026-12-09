@@ -32,18 +32,18 @@ export function totpView(ctx, { forced = false } = {}) {
 
   // The session was replaced by the confirmation (the answer has the new CSRF token): this tab takes it even when the screen was left meanwhile.  When the new session
   // cannot be read (GET /auth/me fails) the screen says so and offers to try again: TOTP is on already, and a blank card would leave the person with nothing.
-  async function finish(done) {
+  async function finish(done, titleKey = 'totp.title', doneKey = 'totp.done') {
     try {
       await session.replaced(done);
     } catch (e) {
       if (!alive) return;
-      fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)),
-        h('button', { type: 'button', on: { click: () => finish(done) } }, t('common.try-again')));
+      fill(root, h('h1', { id: 'totp-title' }, t(titleKey)), h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)),
+        h('button', { type: 'button', on: { click: () => finish(done, titleKey, doneKey) } }, t('common.try-again')));
       return;
     }
-    ctx.announce(t('totp.done'));
+    ctx.announce(t(doneKey));
     if (!alive) return;
-    fill(root, h('h1', { id: 'totp-title' }, t('totp.title')), h('p', { class: 'msg', role: 'status' }, t('totp.done')),
+    fill(root, h('h1', { id: 'totp-title' }, t(titleKey)), h('p', { class: 'msg', role: 'status' }, t(doneKey)),
       link(router.href('home'), { class: 'button primary' }, t('common.continue')));
   }
 
@@ -117,16 +117,17 @@ export function totpView(ctx, { forced = false } = {}) {
       const c = code.input.value.trim();
       if (!/^\d{6}$/.test(c)) { code.setError(t('totp.bad-code')); code.focus(); return; }
       busy(go, async () => {
+        let done;
         try {
-          const done = await api.post('/auth/totp', { action: 'verify', code: c });
-          await session.replaced(done);
-          ctx.announce(t('totp.verify-done'));
+          done = await api.post('/auth/totp', { action: 'verify', code: c });
         } catch (e) {
           if (!alive) return;
           error.setNodes(...problemNodes(i18n, e));
           code.input.value = '';
           code.focus();
+          return;
         }
+        await finish(done, 'totp.verify-title', 'totp.verify-done');
       });
     });
     fill(root, h('h1', { id: 'totp-title' }, t('totp.verify-title')), h('p', { class: 'notice' }, t('totp.verify-text')), form);
