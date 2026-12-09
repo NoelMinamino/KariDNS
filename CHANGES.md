@@ -411,6 +411,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - `webadmin/ui/js/views/totp.js`: OIDC TOTP `verify()` now runs `finish(done)` (`session.replaced(done)` with a retry button) outside the `POST /auth/totp` try/catch block, matching `enroll()`.
   - `webadmin/ui/js/adminlib.js`: `datasetOfRow()` returns `null` unless the schema uniquely matches exactly one dataset.
   - `webadmin/ui/js/session.js`: BroadcastChannel `login` messages are now handled even when the tab is already `'in'`, reloading `/auth/me` and clearing drafts (`logout` + `other-tab-login`) if another tab signed in as a different user.
+- **FreeBSD rc.d scripts and signer sample config fixes (0.7 review round 2)**:
+  - `packaging/freebsd/rc.d/karidns_signer`: `karidns_signer_mounted()` now normalizes trailing and repeated slashes in `work-dir` before matching `mount -p` so tmpfs mounts are always detected and unmounted cleanly.
+  - `packaging/freebsd/rc.d/karidns`: `karidns_reload()` now falls back to the hardened SIGHUP path when `karictl reload` fails (e.g. when `control-channel` is not configured).
+  - `karidns-signer.conf.sample`: updated the commented `karictl-socket` path to `/var/run/karidns/control.sock` to match the server's default control socket.
 - **Query engine, NOTIFY router ACL, plugin table bounds and signer-wait SOA filter (0.7 review round 2)**:
   - `dns_query_engine.c`: copies non-resident `not_ready_zone` names (`el == NULL`, e.g. stack-local `own_pel`) into `t_query_rrl_info.zone_buf` so `t_query_rrl_info.zone` never dangles after `process_dns_query_impl_cap_routed()` returns; truncated oversized plugin replies now use `question_end_strict()` so malformed/cut plugin questions fall back to the request's question (or 12-byte header with `QDCOUNT=0`) instead of sending stale bytes.
   - `dns_server_core.c`: checks `config_xfr_source_allowed()` on Backend-supplied NOTIFY source addresses before falling back to a wildcard UDP socket (closing the wildcard `IP_SENDSRCADDR`/`IPV6_PKTINFO` bypass).

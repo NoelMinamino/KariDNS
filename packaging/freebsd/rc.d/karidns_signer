@@ -68,7 +68,9 @@ karidns_signer_workdir()
 
 karidns_signer_mounted()
 {
-    mount -p | awk -v d="$1" '$2 == d && $3 == "tmpfs" { found = 1 } END { exit !found }'
+    _nd=$(printf '%s' "$1" | sed -E 's#/+#/#g; s#/$##')
+    [ -n "${_nd}" ] || _nd="/"
+    mount -p | awk -v d="${_nd}" '$2 == d && $3 == "tmpfs" { found = 1 } END { exit !found }'
 }
 
 # karidns_signer_path_ok PATH: an absolute path with no "." or ".." component and no symbolic link among the components that exist
