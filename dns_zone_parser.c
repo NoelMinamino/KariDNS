@@ -3404,9 +3404,9 @@ static void select_nsec3_params(zone_arena_t *arena) {
     syslog(LOG_NOTICE, "[Zone] %s: none of the %zu NSEC3PARAM RRs is usable (Flags 0, algorithm 1, salt of at most "
            "255 octets; RFC 5155 s4.1.2); NSEC3 is not used for denial of existence", apex, seen);
   } else if (usable > 1 || best_rank < 3) {
-    /* log only: which NSEC3PARAM the server uses; the lint reports zone.nsec3.chain-missing and zone.nsec3.chain-orphan */
     char sbuf[512];
     nsec3_hex_fmt(a->salt, a->salt_len, sbuf);
+    /* log only: which NSEC3PARAM the server uses; the lint reports zone.nsec3.chain-missing and zone.nsec3.chain-orphan */
     syslog(LOG_NOTICE, "[Zone] %s: using NSEC3PARAM 1 0 %u %s (%zu usable of %zu; chain %s)", apex, a->iterations,
            sbuf, usable, seen,
            best_rank == 3 ? "complete" : (best_rank == 2 ? "INCOMPLETE" : "MISSING"));
