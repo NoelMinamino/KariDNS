@@ -402,6 +402,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **WebAdmin server and UI fixes (0.7 review round 2)**:
+  - `webadmin/lib/app.js`: `App.dummyHash()` now clears `this.dummy` if the scrypt hash promise rejects instead of caching a rejected 503 promise forever.
+  - `webadmin/lib/config.js`: `parseConfig()` checks `Object.hasOwn(table, key)` so inherited prototype property names (e.g. `constructor = x`) are rejected as unknown options; `rate-login`, `rate-api` and `rate-write` now require a positive integer (`>= 1`) instead of accepting `0` (`Retry-After: Infinity`).
+  - `webadmin/ui/js/views/change.js`: `changeFlow` tracks an invalidation generation counter so a dry-run preview in flight when input changes cannot enable Commit for never-previewed content.
+  - `webadmin/ui/js/views/draftpanel.js`: `onCommitted` removes only the entries snapshot-sent in the commit (and unmodified since), preserving entries added or edited while the commit was in flight.
+  - `webadmin/ui/js/views/editor.js`: adding an RRset that already exists in the draft preserves its existing `expect` precondition and `before` state instead of replacing it with an empty-precondition `addEntry`.
+  - `webadmin/ui/js/views/totp.js`: OIDC TOTP `verify()` now runs `finish(done)` (`session.replaced(done)` with a retry button) outside the `POST /auth/totp` try/catch block, matching `enroll()`.
+  - `webadmin/ui/js/adminlib.js`: `datasetOfRow()` returns `null` unless the schema uniquely matches exactly one dataset.
+  - `webadmin/ui/js/session.js`: BroadcastChannel `login` messages are now handled even when the tab is already `'in'`, reloading `/auth/me` and clearing drafts (`logout` + `other-tab-login`) if another tab signed in as a different user.
 - **Zone store, RCU registry and diagnostic sink (0.7 review round 2)**:
   - Replacing a resident stored zone (`ZDIR_K_STORED`) with a new entry when `ops->put()` fails now keeps it as a pinned stored element instead of queuing it into the heap directory while it remains in the attach table (preventing an RCU use-after-free on later detach/eviction), and a concurrent attach racing with `-2` re-enters the store path; `dplan_db()` also skips `ZDIR_K_STORED` elements.
   - `dns_store.c` now clamps `hwm` and all cell-table bounds (`rebuild_locked`, `store_check_locked`, `store_iter`, `store_stats`, `regrow_locked`, `rg_start_locked`, `cleaner`, `nx_reclaim_locked`, `put_locked` free-list, `delete_locked`, `store_set_flags`/`store_set_stamp`, `store_zone_get`, `store_image_read`) against `st_cell_cap(s) = min(st_zt_cap(s), st_zc_cap(s))` (and `v_value_ok` against `min(zt.reserve, zc.reserve)`), preventing a SIGSEGV in `zc`'s `PROT_NONE` range when `zt` grew and `zc` failed to grow before a rebuild.
