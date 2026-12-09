@@ -108,6 +108,7 @@ export function changeFlow(ctx, o) {
   const commitBtn = o.previewOnly ? null : h('button', { type: 'button', class: 'primary', disabled: true, on: { click: () => go(false) } }, o.commitLabel ?? t('flow.commit'));
   let previewed = false;
   let running = false;
+  let gen = 0;
   let waitLeft = 0;
   let waiter = null;
 
@@ -144,6 +145,7 @@ export function changeFlow(ctx, o) {
   }
 
   function invalidate() {
+    gen += 1;
     if (!previewed && out.childNodes.length === 0) return;
     reset();
   }
@@ -176,11 +178,15 @@ export function changeFlow(ctx, o) {
     err.set(null);
     if (dry) fill(out);
     if (o.check?.() === true) return;
+    const myGen = gen;
     running = true;
     sync();
     try {
       const r = await o.run(dry, { comment: comment.input.value, reload: reload ? reload.value() : undefined });
-      if (dry && r.allowed === false) {
+      if (dry && myGen !== gen) {
+        /* R2 js-ui#1: input changed while preview was in flight; discard stale preview so Commit stays disabled */
+        previewed = false;
+      } else if (dry && r.allowed === false) {
         o.place?.([r.denied]);
         err.setNodes(t('flow.denied'), ' ', plain(r.denied?.text ?? ''));
         previewed = false;
@@ -196,7 +202,7 @@ export function changeFlow(ctx, o) {
       }
     } catch (e) {
       previewed = false;
-      showProblem(e, dry ? 'preview' : 'commit');
+      if (!dry || myGen === gen) showProblem(e, dry ? 'preview' : 'commit');
     } finally {
       running = false;
       sync();
