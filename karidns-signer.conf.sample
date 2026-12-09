@@ -16,7 +16,7 @@ conninfo-file = /usr/local/etc/karidns/signer.conninfo
 # database = sqlite3
 # sqlite-file = /var/db/karidns/zones.sqlite3
 # karictl-config = /usr/local/etc/karidns/signer-karictl.conf
-# karictl-socket = /var/run/karidns/karidns.sock
+# karictl-socket = /var/run/karidns/control.sock
 
 # --- where it works ------------------------------------------------------------------------------------------------------------------
 # The work directory holds the key files while a zone is signed: its own, mode 0700, on tmpfs (the rc script mounts one).
