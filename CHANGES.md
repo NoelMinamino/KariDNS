@@ -411,6 +411,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - `webadmin/ui/js/views/totp.js`: OIDC TOTP `verify()` now runs `finish(done)` (`session.replaced(done)` with a retry button) outside the `POST /auth/totp` try/catch block, matching `enroll()`.
   - `webadmin/ui/js/adminlib.js`: `datasetOfRow()` returns `null` unless the schema uniquely matches exactly one dataset.
   - `webadmin/ui/js/session.js`: BroadcastChannel `login` messages are now handled even when the tab is already `'in'`, reloading `/auth/me` and clearing drafts (`logout` + `other-tab-login`) if another tab signed in as a different user.
+- **FreeBSD rc.d scripts and signer sample config fixes (0.7 review round 2)**:
+  - `packaging/freebsd/rc.d/karidns_signer`: `karidns_signer_mounted()` now normalizes trailing and repeated slashes in `work-dir` before matching `mount -p` so tmpfs mounts are always detected and unmounted cleanly.
+  - `packaging/freebsd/rc.d/karidns`: `karidns_reload()` now falls back to the hardened SIGHUP path when `karictl reload` fails (e.g. when `control-channel` is not configured).
+  - `karidns-signer.conf.sample`: updated the commented `karictl-socket` path to `/var/run/karidns/control.sock` to match the server's default control socket.
 
 - **DB store, ingest stream and dbloader fixes (0.7 review round 2)**:
   - `dns_db_store.c`: clears `RC.force_fetch` bits on every `store_delete()` path (`dir_del_locked()`, `dir_put_img_locked()`, `purge_view()`, `recon_decide_locked()`), on non-forced `DBR_NEW`, and in `rg_flush()` (which also preserves `e->force` for batched new entries), preventing recycled `zid`s from inheriting stale forced-fetch bits; `attach_fallback()` now skips `KDB_FETCH_PRIO_QUERY` requests and `PARK_ATT_ALL` broadcasts when `nowait` (`ATTF_BG`/`ATTF_QUIET`) has no waiting query claim (`ws == PARK_ATT_ALL`), and `attach_zone_x()` respects `ATTF_QUIET`.
