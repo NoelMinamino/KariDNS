@@ -381,8 +381,10 @@ static int die(const char *msg) {
 
 static void free_worker(worker_t *w, const dq_io_ops_t *ops, bool opened) {
     if (opened && w->io) ops->close(w->io);
-    for (unsigned c = 0; c < w->nchan; c++) free(w->chan[c].sent_ns);
-    free(w->chan);
+    if (w->chan) {
+        for (unsigned c = 0; c < w->nchan; c++) free(w->chan[c].sent_ns);
+        free(w->chan);
+    }
     free(w->txbuf); free(w->fscratch); free(w->tx); free(w->fx); free(w->rx);
 }
 

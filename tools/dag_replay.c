@@ -549,15 +549,15 @@ void diff_dns_responses(const uint8_t *resp1, size_t len1, const uint8_t *resp2,
     }
 
     size_t num_auth1 = 0, num_auth2 = 0;
-    off1 = parse_section_rrs(resp1, len1, off1, nscount1, false, sc->auth1, &num_auth1, NULL);
-    off2 = parse_section_rrs(resp2, len2, off2, nscount2, false, sc->auth2, &num_auth2, NULL);
+    if (off1 > 0) off1 = parse_section_rrs(resp1, len1, off1, nscount1, false, sc->auth1, &num_auth1, NULL);
+    if (off2 > 0) off2 = parse_section_rrs(resp2, len2, off2, nscount2, false, sc->auth2, &num_auth2, NULL);
     if (off1 == 0 || off2 == 0) {
         out_diff->diff_flags |= DIFF_AUTH_RRSET;
     }
 
     size_t num_add1 = 0, num_add2 = 0;
-    off1 = parse_section_rrs(resp1, len1, off1, arcount1, true, sc->add1, &num_add1, &sc->edns1);
-    off2 = parse_section_rrs(resp2, len2, off2, arcount2, true, sc->add2, &num_add2, &sc->edns2);
+    if (off1 > 0) off1 = parse_section_rrs(resp1, len1, off1, arcount1, true, sc->add1, &num_add1, &sc->edns1);
+    if (off2 > 0) off2 = parse_section_rrs(resp2, len2, off2, arcount2, true, sc->add2, &num_add2, &sc->edns2);
     if (off1 == 0 || off2 == 0) {
         out_diff->diff_flags |= DIFF_ADD_RRSET;
     }
@@ -1354,6 +1354,8 @@ typedef struct {
 
 typedef struct {
     dns_pair_slot_t slots[PAIR_TABLE_SIZE];
+    size_t next_evict;
+    uint64_t evicted;
 } dns_pair_table_t;
 
 static uint32_t hash_pair_key(const uint8_t *addr_key, const uint16_t *port_key, uint16_t txid, uint8_t proto) {
@@ -1404,8 +1406,18 @@ static bool dns_pair_table_feed_wire(dns_pair_table_t *table,
     }
 
     if (!slot) {
-        if (!empty_slot) return true; // Table full, drop best-effort
-        slot = empty_slot;
+        if (!empty_slot) {
+            /* R2 dag#4: evict round-robin instead of permanently dropping all later packets once unmatched entries fill the table */
+            slot = &table->slots[table->next_evict % PAIR_TABLE_SIZE];
+            table->next_evict = (table->next_evict + 1) % PAIR_TABLE_SIZE;
+            if (table->evicted == 0) {
+                fprintf(stderr, ";; Warning: --compare-recorded pair table full (%d unmatched entries); evicting entries round-robin\n", PAIR_TABLE_SIZE);
+            }
+            table->evicted++;
+            memset(slot, 0, sizeof(*slot));
+        } else {
+            slot = empty_slot;
+        }
         slot->in_use = true;
         memcpy(slot->addr_key, addr_key, 32);
         slot->port_key[0] = port_key[0];

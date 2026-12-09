@@ -2343,6 +2343,7 @@ KARIDNS_TOOL_FN int count_non_opt_rrs(const uint8_t *pkt, size_t pkt_len, size_t
 /* 戻り値: -1 = RR の解析に失敗、1 = 見出しか疑似セクションを出した、0 = それ以外 */
 static int print_additional_section(const uint8_t *pkt, size_t pkt_len, size_t *offset, uint16_t arcount,
                                      axfr_state_t *axfr_state, const display_opts_t *dopt, bool gap) {
+    (void)axfr_state;
     int shown = 0;
     size_t sig_off = 0;
     const char *sig_label = find_sig_pseudo_rr(pkt, pkt_len, *offset, arcount, &sig_off);
@@ -2359,7 +2360,7 @@ static int print_additional_section(const uint8_t *pkt, size_t pkt_len, size_t *
             *offset = next + 10 + ((pkt[next + 8] << 8) | pkt[next + 9]);
             continue;
         }
-        if (!print_one_rr(pkt, pkt_len, offset, axfr_state, dopt)) {
+        if (!print_one_rr(pkt, pkt_len, offset, NULL, dopt)) {
             g_dag_suppress_stdout = false;
             return -1;
         }
@@ -2370,7 +2371,7 @@ static int print_additional_section(const uint8_t *pkt, size_t pkt_len, size_t *
             shown = 1;
         }
         size_t po = sig_off;
-        print_one_rr(pkt, pkt_len, &po, axfr_state, dopt);
+        print_one_rr(pkt, pkt_len, &po, NULL, dopt);
     }
     g_dag_suppress_stdout = false;
     return shown;
@@ -2818,7 +2819,7 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
             offset = next + 4;
         }
         for (int i = 0; i < ps.count[1] + ps.count[2] + ps.count[3]; i++) {
-            if (!print_one_rr(pkt, pkt_len, &offset, axfr_state, dopt)) break;
+            if (!print_one_rr(pkt, pkt_len, &offset, i < ps.count[1] ? axfr_state : NULL, dopt)) break;
         }
         if (full_rcode != 0) {
             printf("; Transfer failed.\n");
@@ -2906,7 +2907,7 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
         }
         if (!sec_show[s]) g_dag_suppress_stdout = true;
         for (int i = 0; i < ps.count[s + 1]; i++) {
-            if (!print_one_rr(pkt, pkt_len, &offset, axfr_state, dopt)) break;
+            if (!print_one_rr(pkt, pkt_len, &offset, s == 0 ? axfr_state : NULL, dopt)) break;
         }
         g_dag_suppress_stdout = false;
     }

@@ -374,12 +374,18 @@ static void scan_sock(sockio_t *io, unsigned idx, dq_rx_t *p, unsigned *got, uns
             io->rmh[j].msg_hdr.msg_iov = &io->riov[j];
             io->rmh[j].msg_hdr.msg_iovlen = 1;
         }
+#ifdef __linux__
+        int r = (int)recvmmsg(io->s[idx], io->rmh, want, MSG_DONTWAIT | MSG_TRUNC, NULL);
+#else
         int r = (int)recvmmsg(io->s[idx], io->rmh, want, MSG_DONTWAIT, NULL);
+#endif
         for (int j = 0; j < r; j++) {
             size_t l = (size_t)io->rmh[j].msg_len;
+            bool trunc = l > DQ_RXMAX || (io->rmh[j].msg_hdr.msg_flags & MSG_TRUNC) != 0;
             p[*got].buf = io->rxbuf + (size_t)*got * DQ_RXMAX;
             p[*got].len = (uint16_t)(l > DQ_RXMAX ? DQ_RXMAX : l);
             p[*got].chan = (uint16_t)idx;
+            p[*got].wire = trunc ? (uint16_t)(l > 65535 ? 65535 : l) : 0;
             (*got)++;
         }
         return;
@@ -387,11 +393,46 @@ static void scan_sock(sockio_t *io, unsigned idx, dq_rx_t *p, unsigned *got, uns
 #endif
     while (*got < max) {
         uint8_t *b = io->rxbuf + (size_t)*got * DQ_RXMAX;
-        int r = (int)recv(io->s[idx], (char *)b, DQ_RXMAX, 0);
+#ifdef __linux__
+        ssize_t r = recv(io->s[idx], (char *)b, DQ_RXMAX, MSG_TRUNC);
         if (r < 0) break;   /* nothing waiting, or an ICMP error of an earlier datagram: not an answer */
+        size_t l = (size_t)r;
+        p[*got].buf = b;
+        p[*got].len = (uint16_t)(l > DQ_RXMAX ? DQ_RXMAX : l);
+        p[*got].chan = (uint16_t)idx;
+        p[*got].wire = l > DQ_RXMAX ? (uint16_t)(l > 65535 ? 65535 : l) : 0;
+#elif !defined(_WIN32)
+        struct iovec iov = { .iov_base = b, .iov_len = DQ_RXMAX };
+        struct msghdr mh;
+        memset(&mh, 0, sizeof mh);
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        ssize_t r = recvmsg(io->s[idx], &mh, 0);
+        if (r < 0) break;
+        size_t l = (size_t)r;
+        bool trunc = l > DQ_RXMAX || (mh.msg_flags & MSG_TRUNC) != 0;
+        p[*got].buf = b;
+        p[*got].len = (uint16_t)(l > DQ_RXMAX ? DQ_RXMAX : l);
+        p[*got].chan = (uint16_t)idx;
+        p[*got].wire = trunc ? (uint16_t)(l > 65535 ? 65535 : l) : 0;
+#else
+        int r = (int)recv(io->s[idx], (char *)b, DQ_RXMAX, 0);
+        if (r < 0) {
+            if (WSAGetLastError() == WSAEMSGSIZE) {
+                p[*got].buf = b;
+                p[*got].len = DQ_RXMAX;
+                p[*got].chan = (uint16_t)idx;
+                p[*got].wire = DQ_RXMAX;
+                (*got)++;
+                continue;
+            }
+            break;   /* nothing waiting, or an ICMP error of an earlier datagram: not an answer */
+        }
         p[*got].buf = b;
         p[*got].len = (uint16_t)r;
         p[*got].chan = (uint16_t)idx;
+        p[*got].wire = 0;
+#endif
         (*got)++;
     }
 }
