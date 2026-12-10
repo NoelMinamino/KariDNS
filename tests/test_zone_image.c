@@ -29,6 +29,7 @@
 #include <limits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "../dns_wire.h"
 #include "../dns_utils.h"
@@ -2735,6 +2736,105 @@ static void m3_review_rules(void) {
     }
 }
 
+/* R3 PR3 xfr-features#1 / H5-1: the singleton check of the policy compares each RR once.  validate allows RDATA that overlap, so 1024 RESINFO RRs of one owner
+ * can all be the same 60236 octets of the image: 523776 comparisons of the whole RDATA before.  The zone has 1024 RRs kept apart by 1024 location tags; the
+ * image is then made to point them all at the first RDATA and at the first tag */
+static double r3_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* the RESINFO RRs of the image of run_r3_singleton_cost() made to share RDATA: class A (the tag of the first RR and its 60236 octets) for every RR, or, with
+ * `two`, class B (the tag of the second RR and the first 256 octets of the same RDATA) for the odd ones.  *first is the first RR, *second the second one. */
+static void r3_patch_singletons(uint8_t *b, bool two, uint32_t *first, uint32_t *second) {
+    zone_image_t *H = (zone_image_t *)(void *)b;
+    zone_image_rr_t *R = (zone_image_rr_t *)(void *)(b + H->off_rrs);
+    zone_image_ext_t *X = (zone_image_ext_t *)(void *)(b + H->off_ext);
+    uint32_t base = UINT32_MAX, alt = UINT32_MAX, nres = 0;
+    for (uint32_t k = 0; k < H->n_rrs; k++)
+        if (R[k].type == 261 && (base == UINT32_MAX || R[k].rdata_len > R[base].rdata_len)) base = k;
+    for (uint32_t k = 0; k < H->n_rrs && base != UINT32_MAX; k++)
+        if (R[k].type == 261 && k != base) { alt = k; break; }
+    CHECK(base != UINT32_MAX && alt != UINT32_MAX && R[base].rdata_len > 60000 && R[base].ext_idx != 0 && R[alt].ext_idx != 0);
+    if (base == UINT32_MAX || alt == UINT32_MAX) return;
+    const uint32_t tag_a = X[R[base].ext_idx - 1].loc_tag_off, tag_b = X[R[alt].ext_idx - 1].loc_tag_off;
+    const uint32_t off = R[base].rdata_off, len_a = R[base].rdata_len;
+    for (uint32_t k = 0; k < H->n_rrs; k++) {
+        if (R[k].type != 261) continue;
+        const bool b_class = two && (nres++ & 1);
+        R[k].rdata_off = off;
+        R[k].rdata_len = b_class ? 256 : len_a;                  /* (256: the first character-string and nothing else) */
+        X[R[k].ext_idx - 1].loc_tag_off = b_class ? tag_b : tag_a;
+    }
+    *first = base;
+    *second = alt;
+}
+
+static void run_r3_singleton_cost(void) {
+    g_label = "r3 singleton cost";
+    const int n = 1024;
+    const size_t cap = (size_t)n * 96 + 70000;
+    char *txt = malloc(cap);
+    CHECK(txt != NULL);
+    if (!txt) return;
+    size_t o = (size_t)snprintf(txt, cap, "$ORIGIN ex.test.\n$TTL 300\n@ IN SOA ns1 host 7 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+    for (int i = 0; i < n; i++) o += (size_t)snprintf(txt + o, cap - o, "$LOCATION-TAG t%d 10.%d.%d.0/24\n", i, i >> 8, i & 255);
+    for (int i = 0; i < n; i++) {
+        o += (size_t)snprintf(txt + o, cap - o, "$LOCATION t%d\nr IN RESINFO \"", i);
+        if (i == 0) {
+            memset(txt + o, 'a', 60000);
+            o += 60000;
+            o += (size_t)snprintf(txt + o, cap - o, "\"\n");
+        } else {
+            o += (size_t)snprintf(txt + o, cap - o, "k%d\"\n", i);
+        }
+    }
+    zone_image_t *img = m3_image_of(txt, "ex.test.", false, false);
+    free(txt);
+    CHECK(img != NULL);
+    if (!img) return;
+    zone_image_policy_t p = m3_pol(img, "ex.test.", 7);
+    M3_POS(img, img->total_size, &p);                                    /* (kept apart by the tags: 1024 classes, no error) */
+    uint32_t first = 0, second = 0, big = 0;
+    for (uint32_t k = 0; k < img->n_rrs; k++)
+        if (zone_image_rrs(img)[k].type == 261 && zone_image_rrs(img)[k].rdata_len > big) big = zone_image_rrs(img)[k].rdata_len;
+    for (int two = 0; two < 2; two++) {
+        uint8_t *b = m3_copy(img);
+        CHECK(b != NULL);
+        if (!b) break;
+        r3_patch_singletons(b, two != 0, &first, &second);
+        zone_image_t *H = (zone_image_t *)(void *)b;
+        zone_image_rr_t *R = (zone_image_rr_t *)(void *)(b + H->off_rrs);
+        zone_image_policy_t pp = m3_pol(H, "ex.test.", 7);
+        char why[300] = "";
+        const double t0 = r3_now();
+        int rc = m3_vex(b, H->total_size, &pp, why, sizeof(why));
+        const double dt = r3_now() - t0;
+        CHECK(rc == 0 && dt < 5.0);
+        if (rc != 0 || dt >= 5.0) printf("    singleton cost (%d classes): rc %d in %.2f s: %s\n", two ? 2 : 1, rc, dt, why);
+        /* the last RR of a class with the RDATA of the other class is still found, in the first class and in the second */
+        for (int cls = 0; cls <= two; cls++) {
+            uint32_t victim = UINT32_MAX, ord = 0;
+            for (uint32_t k = 0; k < H->n_rrs; k++) {
+                if (R[k].type != 261) continue;
+                const int c = two ? (int)(ord & 1) : 0;                /* (the class r3_patch_singletons() gave it) */
+                ord++;
+                if (c == cls && k != first && k != second) victim = k;
+            }
+            CHECK(victim != UINT32_MAX);
+            if (victim == UINT32_MAX) continue;
+            const uint32_t keep = R[victim].rdata_len;
+            R[victim].rdata_len = keep == 256 ? big : 256;            /* the other class's length: valid RDATA, not the same */
+            pp = m3_pol(H, "ex.test.", 7);
+            M3_NEG(b, H->total_size, &pp, "multiple RRs of singleton type");
+            R[victim].rdata_len = keep;
+        }
+        free(b);
+    }
+    zone_image_free(img);
+}
+
 int main(void) {
     printf("=== test_zone_image ===\n");
     run_m3_step1();
@@ -2742,6 +2842,8 @@ int main(void) {
     m3_review_rules();
     printf("[TEST] two CNAMEs on one name are refused at freeze\n");
     run_singleton_refused();
+    printf("[TEST] R3 PR3: the singleton check compares each RR once\n");
+    run_r3_singleton_cost();
     printf("[TEST] synthetic zones: one line per RR type\n");
     run_type_lines();
     printf("[TEST] tinydns time stamps, countdown TTLs, locations\n");

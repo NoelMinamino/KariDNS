@@ -28,7 +28,7 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
 
    | Statement | What 0.7 refuses |
    |---|---|
-   | `rate-limit { ... }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix length out of range (an unknown option in the block stays a warning) |
+   | `rate-limit { ... }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix length out of range, an unknown option in the block |
    | `alias-max-refresh-time` | below 5 seconds or above 1 day (`conf.alias-max-refresh-time`) |
    | `store-max-zones` | below 1024 or above 2^31 |
    | `router-threads`, `worker-threads` | outside 1..8 and 1..128 |

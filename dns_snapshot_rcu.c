@@ -6471,7 +6471,7 @@ static bool view_set_match_clients(view_snapshot_t *vs, char *const *names, int 
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
-    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact)) ? aml_ref(aml) : NULL;
+    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
     if (count <= 0) return true;
     vs->match_clients = calloc(count, sizeof(char *));
     if (!vs->match_clients) return false;

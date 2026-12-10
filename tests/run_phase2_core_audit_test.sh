@@ -101,7 +101,7 @@ options {
     allow-program-zones yes;
     rate-limit {
         responses-per-second 1000;
-        window-seconds 5;
+        window 5;
     };
 };
 

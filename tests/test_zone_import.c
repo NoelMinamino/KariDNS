@@ -1925,7 +1925,7 @@ static int imp_signed(const zi_opts_t *o, const char *text, zi_result_t *r) { re
 
 /* the signer's calls of the driver that can fail */
 enum { SF_NONE = -1, SF_AUTH, SF_UPD, SF_MARK, SF_WID, SF_DELREC, SF_INSDN, SF_UPDORD, SF_DELMETA, SF_INSMETA, SF_N,
-       SF_CONFLICT_UPD = SF_N, SF_CONFLICT_DEL, SF_CONFLICT_INS, SF_CONFLICT_ORD, SF_SNAP };         /* from SF_CONFLICT_UPD: the driver reports a concurrent change (DB_ERR_CONFLICT) */
+       SF_CONFLICT_UPD = SF_N, SF_CONFLICT_DEL, SF_CONFLICT_INS, SF_CONFLICT_ORD, SF_CONFLICT_COMMIT, SF_SNAP };         /* from SF_CONFLICT_UPD: the driver reports a concurrent change (DB_ERR_CONFLICT) */
 static int g_sfail = SF_NONE;
 static const db_driver_t *g_sreal;
 static int sf_auth(db_conn_t *c, int64_t d, db_auth_cb cb, void *ud) { if (g_sfail == SF_AUTH) return -1; return g_sreal->w_scan_auth(c, d, cb, ud); }
@@ -1951,6 +1951,8 @@ static int sf_updord(db_conn_t *c, int64_t d, const db_order_t *v, size_t n) {
     if (g_sfail == SF_CONFLICT_ORD) return DB_ERR_CONFLICT;
     return g_sreal->w_update_orders(c, d, v, n);
 }
+/* the COMMIT itself finds the concurrent change (PostgreSQL SERIALIZABLE / REPEATABLE READ can fail there): zi_apply_signer() has freed its rows by then (R3 PR3, zone-parse-io#3) */
+static int sf_commit(db_conn_t *c) { if (g_sfail == SF_CONFLICT_COMMIT) return DB_ERR_CONFLICT; return g_sreal->w_commit(c); }
 static int sf_snap(db_conn_t *c, bool on) { if (g_sfail == SF_SNAP) return -1; return g_sreal->w_set_snapshot(c, on); }
 static int sf_delmeta(db_conn_t *c, int64_t d, const char *k) { if (g_sfail == SF_DELMETA) return -1; return g_sreal->w_delete_meta(c, d, k); }
 static int sf_insmeta(db_conn_t *c, int64_t d, const char *k, const char *v) { if (g_sfail == SF_INSMETA) return -1; return g_sreal->w_insert_meta(c, d, k, v); }
@@ -2442,6 +2444,7 @@ static void t_signer(void) {
     g_sdrv.w_set_snapshot = sf_snap;
     g_sdrv.w_delete_meta = sf_delmeta;
     g_sdrv.w_insert_meta = sf_insmeta;
+    g_sdrv.w_commit = sf_commit;
     for (int op = 0; op < SF_SNAP; op++) {
         if (!signer_base()) break;
         zi_opts_t f = signer_opts();
@@ -2457,6 +2460,7 @@ static void t_signer(void) {
         if (op >= SF_CONFLICT_UPD) {                                        /* a concurrent change: the zone changed, the signer signs again (status 3) */
             CHECK_MSG(st == ZI_CHANGED, "concurrent change %d: status %d\n%s", op, st, g_log);
             LOG_HAS("db.import.changed");
+            CHECK_HAS(g_log, "Zone 'example.test' changed while the signed file was being written");       /* (the name of the zone is still there when the COMMIT fails) */
             CHECK(!r.committed);
         } else {
             CHECK_MSG(st == ZI_FAIL, "driver call %d: status %d\n%s", op, st, g_log);
