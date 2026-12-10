@@ -6461,7 +6461,7 @@ static int run_signer_presign(const char *dir) {
     t_fail_calloc = true;
     const int lost_rc = dbreg_store_image_lost(z.zid, p_backed_any);
     t_fail_calloc = false;
-    CHECK_MSG(lost_rc == 0 && t_failed_callocs > 0, "the image lost with no retire node: rc %d, %u failed calloc(s)", lost_rc, t_failed_callocs);
+    CHECK_MSG(lost_rc == 0 && t_failed_callocs == 1, "the image lost with no retire node: rc %d, %u failed calloc(s) (exactly one: the retire node of the element)", lost_rc, t_failed_callocs);
     wait_retired();
     CHECK(!in_memory(nl));
     CHECK(park_fetch_request(0, "default", nl, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));

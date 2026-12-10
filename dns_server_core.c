@@ -7803,7 +7803,10 @@ void *control_thread_func(void *arg) {
           
           char msg[128];
           int mlen = snprintf(msg, sizeof(msg), "CHALLENGE %s\n", c->challenge);
-          (void)ctl_send_all(cfd, msg, snprintf_len(mlen, sizeof(msg)));
+          if (!ctl_send_all(cfd, msg, snprintf_len(mlen, sizeof(msg)))) {   /* a client that does not take its challenge is dropped (the control thread waited CTL_REPLY_MS for it) */
+            free_ctrl_client(cfd);
+            continue;
+          }
           c->state = CTRL_STATE_AUTH_WAIT;
         }
       } else if (ev_list[i].filter == EVFILT_READ && ev_list[i].udata == (void*)1) {   /* (a control connection) */
@@ -7847,7 +7850,10 @@ void *control_thread_func(void *arg) {
             /* 0.7 M3: the result of the challenge, by the key's name only (never the secret, the challenge's HMAC or the line the client sent) */
             if (auth_ok) {
               logev_post(LOGC_SECURITY, 3, NULL, 0, "[Control] connection %d: authenticated with key \"%s\"", cfd, c->key_name);
-              (void)ctl_send_all(cfd, "OK\n", 3);
+              if (!ctl_send_all(cfd, "OK\n", 3)) {
+                free_ctrl_client(cfd);
+                continue;
+              }
               c->state = CTRL_STATE_CMD_WAIT;
             } else {
               logev_post(LOGC_SECURITY, 1, NULL, 0, "[Control] connection %d: authentication failed (%s); the connection is closed", cfd,
@@ -7914,7 +7920,10 @@ void *control_thread_func(void *arg) {
               char deny[192];
               int dl = snprintf(deny, sizeof(deny), "ERROR command not allowed for key \"%.100s\"\n", c->key_name);
               syslog(LOG_NOTICE, "[Control] key \"%s\": refused: %s", c->key_name, logline);
-              (void)ctl_send_all(cfd, deny, snprintf_len(dl, sizeof(deny)));
+              if (!ctl_send_all(cfd, deny, snprintf_len(dl, sizeof(deny)))) {   /* the connection stays open after a refusal: one that does not read the answers would hold this thread CTL_REPLY_MS per line */
+                free_ctrl_client(cfd);
+                continue;
+              }
             }
 
             if (!allowed) {

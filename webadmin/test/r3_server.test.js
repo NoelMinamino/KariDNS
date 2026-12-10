@@ -72,6 +72,16 @@ test('an entry of X-Forwarded-For with a port is the address without it: IPv4 `a
   for (const bad of ['203.0.113.5:', '203.0.113.5:0', '203.0.113.5:65536', '203.0.113.5:99999', '203.0.113.5:80x', '203.0.113.5:080000', '203.0.113.5:80:90', '203.0.113.5:-1', '01.2.3.4:80',
                      '[2001:db8::1]:', '[2001:db8::1]:0', '[2001:db8::1]:65536', '[2001:db8::1]:80x', '[2001:db8::1]x', '[2001:db8::1', '2001:db8::1]', '[]:80', '[2001:db8::zz]:80',
                      'local', 'abc:80', '', undefined]) assert.equal(addressOfNode(bad), null, String(bad));
+  // brackets belong to an IPv6 address only; a zone id is a zone id (RFC 6874 characters, at the end of the address) and nothing else
+  for (const bad of ['[192.0.2.1]:80', '[192.0.2.1]', '[2001:db8::1%eth0]:99999', '2001:db8::1%x:99999', '[2001:db8::1%]:80', '192.0.2.1%eth0', '[2001:db8::1%a%b]'])
+    assert.equal(addressOfNode(bad), null, bad);
+});
+
+test('an entry that is no address stays as it was written, the zone id of a bare IPv6 address is dropped (docs/karidns-api.md)', () => {
+  const req = (peer, xff) => ({ socket: { remoteAddress: peer }, headers: xff === undefined ? {} : { 'x-forwarded-for': xff } });
+  const trusted = parseConfig(`${SQLITE}trusted-proxy = 192.0.2.7`).settings['trusted-proxy'];
+  for (const raw of ['[192.0.2.1]:80', '[2001:db8::1%eth0]:99999', '2001:db8::1%x:99999']) assert.equal(clientAddress(req('192.0.2.7', raw), trusted), raw);
+  assert.equal(clientAddress(req('192.0.2.7', '2001:db8::1%eth0'), trusted), '2001:db8::1');
 });
 
 test('the client address: entries with a port are compared as addresses, for the proxies and for the client (review L5 of PR 452)', () => {

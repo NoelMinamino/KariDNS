@@ -962,10 +962,10 @@ the database is busy for longer than the tool waits. Nothing was written
 .SH THE WRITER ROLE (PostgreSQL)
 \fBimport\fR writes \fBdomains\fR, \fBrecords\fR, \fBdomainmetadata\fR and the
 \fBkaridns_*\fR zone tables; \fBexport\fR only
-reads. \fBdb/karidns_writer_role.pgsql.sql\fR gives a role exactly that and no
-more (the database packages install it in \fB/usr/local/share/karidns/db/\fR,
-next to \fBkaridns_loader_role.pgsql.sql\fR, which the server's loader uses; do
-not give the loader this role):
+reads. \fBdb/karidns_writer_role.pgsql.sql\fR gives a role the rights listed
+below and no more (the database packages install it in
+\fB/usr/local/share/karidns/db/\fR, next to \fBkaridns_loader_role.pgsql.sql\fR,
+which the server's loader uses; do not give the loader this role):
 .PP
 .RS 2
 .nf
@@ -987,14 +987,14 @@ write the change log\fR: the triggers that write \fBkaridns_changes\fR and
 reads them (a writer that could write the log could fake a change the loader
 then sees, or hide one; a run of the script takes back the \fBINSERT\fR,
 \fBUPDATE\fR, \fBDELETE\fR and \fBTRUNCATE\fR on \fBkaridns_changes\fR, the
-\fBDELETE\fR on \fBkaridns_reload_requests\fR and the sequence of
-\fBkaridns_changes\fR that versions before 0.7 granted). For \fBimport
-\-\-reload\fR it has \fBINSERT (zone, force)\fR on
-\fBkaridns_reload_requests\fR, the \fBcolumns\fR the tool sets and no more (not
-\fBgeneration\fR or \fBrequested_at\fR: a forged generation would stall every
-loader). For the history of a zone (\fBimport\fR and \fBapply\fR write one
-version in the transaction of the change) it has \fBINSERT\fR on
-\fBkaridns_zone_version_rrsets\fR and \fBINSERT\fR on
+\fBUPDATE\fR, \fBDELETE\fR, \fBTRUNCATE\fR and the table-level \fBINSERT\fR on
+\fBkaridns_reload_requests\fR and the sequence of \fBkaridns_changes\fR that
+versions before 0.7 granted). For \fBimport \-\-reload\fR it has \fBINSERT
+(zone, force)\fR on \fBkaridns_reload_requests\fR, the \fBcolumns\fR the tool
+sets and no more (not \fBgeneration\fR or \fBrequested_at\fR: a forged
+generation would stall every loader). For the history of a zone (\fBimport\fR
+and \fBapply\fR write one version in the transaction of the change) it has
+\fBINSERT\fR on \fBkaridns_zone_version_rrsets\fR and \fBINSERT\fR on
 \fBkaridns_zone_versions\fR for every column but \fBid\fR and \fBat\fR (a
 trigger gives a version the next number of its zone, the name of its principal
 and the session user as \fBdb_role\fR); only the owner's prune trigger deletes

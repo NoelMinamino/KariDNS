@@ -2481,6 +2481,27 @@ static void test_bind_zonefile_batch11(void) {
                 zt_free(&z);
             }
         }
+        /* a tinydns time-stamp cutover pair differs only in tinydns_ttl_countdown (ttl 0 = "until", ttl > 0 = "from"): two classes, both are kept
+         * (dns_record_same_visibility(), the lint and the zone text agree); the same pair with the same TTL kind is one class and refused */
+        static const struct { const char *data; int want; } cd[] = {
+            { "Cwww.example:old.example.:0:4000000070000000\nCwww.example:new.example.::4000000070000000\n", 0 },
+            { "Cwww.example:old.example.:60:4000000070000000\nCwww.example:new.example.:90:4000000070000000\n", -1 },
+        };
+        for (size_t t = 0; t < sizeof(cd) / sizeof(cd[0]); t++) {
+            zone_arena_t ta;
+            zone_arena_init(&ta);
+            parse_error_t te = { 0 };
+            parse_context_t tc = { .default_origin = "example.", .err_out = &te };
+            char tb[256];
+            snprintf(tb, sizeof(tb), "%s", cd[t].data);
+            assert(parse_tinydns_data(tb, strlen(tb), &ta, &tc) >= 0 && ta.count == 2);
+            assert(ta.records[0].tinydns_ttl_countdown != ta.records[1].tinydns_ttl_countdown || cd[t].want == -1);
+            assert(build_zone_index(&ta, true) == 0);
+            int vrc = validate_zone_pdns_types(&ta, &pe, why, sizeof(why));
+            if (vrc != cd[t].want) fprintf(stderr, "singleton countdown pair %zu: rc %d (%s)\n", t, vrc, why);
+            assert(vrc == cd[t].want);
+            zone_arena_destroy(&ta);
+        }
     }
 
     /* 5. a character-string of more than 255 octets is counted (karicheck warns); 255 octets are fine */
