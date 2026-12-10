@@ -205,7 +205,7 @@ test('S11: the grants of a zone for a domain master: the grants on the zone, onl
     'POST /grants': (b) => { sent.push(b); return reply(201, { grant: GR(8, 'sub-person', b.role) }); },
     'DELETE /grants/1': () => reply(204, null),
   }), hash: ZG, me: { global: false, grants: [DOMAIN_GRANT] } });
-  assert.equal(ui.last('GET', '/grants').url, '/api/v1/grants?zone=example.test.&limit=100');
+  assert.equal(ui.last('GET', '/grants').url, '/api/v1/grants?zone=example.test.&limit=500');
   assert.equal(findAll(ui.root, (e) => e.tagName === 'A' && e.textContent === 'Grants')[0].getAttribute('aria-current'), 'page');
   const f = form(ui, 'select[name=role]');
   assert.deepEqual(ui.input('role', f).children.map((o) => o.textContent), ['Domain master', 'Subdomain master']);

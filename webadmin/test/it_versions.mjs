@@ -195,6 +195,13 @@ eq('version 8 changes www, version 9 rolls back to 7', [c8.body.version, r9.body
 const r10 = await admin('POST', `${V}/8/rollback`, { body: {} });
 eq('a rollback of a rollback is an ordinary rollback to an earlier version (to 8: before the rollback)', [r10.body.version, r10.body.rollback_of, contents(await rrsetOf('www.example.test', 'A'))], [10, 8, ['192.0.2.88']]);
 eq('the newest version is rolled back to: nothing to do', (await admin('POST', `${V}/10/rollback`, { body: {} })).body.committed, false);
+// R3 PR 6 (H7-1): the commit carries the newest version the preview saw; a version made since is a 409 and nothing is written
+const hdry = await admin('POST', `${V}/9/rollback`, { body: { dry_run: true } });
+eq('a dry run answers the newest version it saw (head_version)', [hdry.status, hdry.body.head_version], [200, 10]);
+const hstale = await admin('POST', `${V}/9/rollback`, { body: { expect_version: 9 } });
+eq('a commit that expects an older head is a 409 version-changed and writes nothing', [hstale.status, type(hstale), (await versions()).versions[0].version], [409, 'version-changed', 10]);
+const hok = await admin('POST', `${V}/9/rollback`, { body: { expect_version: 10, dry_run: true } });
+eq('...with the head of the preview it is accepted (a dry run, so that the history stays as the next checks expect)', [hok.status, hok.body.allowed, hok.body.head_version], [200, true, 10]);
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the signer
 console.log('-- the signer re-signs: its writes are no change outside the versions');
@@ -292,6 +299,10 @@ eq('...only a global master changes templates', [type(await D('POST', '/template
 const rev0 = tc.body.template.revision;
 const tu = await admin('PATCH', `/templates/${tid}`, { body: { description: 'mail, web and policy' } });
 eq('an update raises the revision', [tu.status, tu.body.template.revision > rev0], [200, true]);
+const tstale = await admin('PATCH', `/templates/${tid}`, { body: { description: 'stale', expect_revision: rev0 } });
+eq('a PATCH that expects the revision it read before is a 409 revision-changed and stores nothing', [tstale.status, type(tstale), (await admin('GET', `/templates/${tid}`)).body.template.description], [409, 'revision-changed', 'mail, web and policy']);
+const tfresh = await admin('PATCH', `/templates/${tid}`, { body: { description: 'mail, web and policy', expect_revision: tu.body.template.revision } });
+eq('...with the revision it read it is stored', [tfresh.status, tfresh.body.template.revision > tu.body.template.revision], [200, true]);
 const tv = await admin('POST', `/templates/${tid}/validate`);
 eq('validate: the stored template through karicheck again', [tv.status, tv.body.valid, tv.body.template.name], [200, true, 'basic']);
 

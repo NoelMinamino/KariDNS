@@ -23,6 +23,7 @@ export default {
   'common.continue': '続ける',
   'common.yes': 'はい',
   'common.no': 'いいえ',
+  'list.capped': '先頭の {n} 件だけを表示しています。ほかにもあります。',
 
   'login.title': 'ログイン',
   'login.user': 'ユーザー名',
@@ -951,6 +952,8 @@ export default {
   'api.request-pending': 'このゾーンの要求がすでに待機中です。',
   'api.already-signed': 'このゾーンはすでに署名されています。',
   'api.not-signed': 'このゾーンは署名されていません。',
+  'api.version-changed': 'プレビューのあとに新しいバージョンが作られました。何も書き込んでいません。もう一度プレビューしてください。',
+  'api.revision-changed': 'このテンプレートは、その間に別の人が変更しました。何も書き込んでいません。編集中だった場合は、ページを読み込み直すと入力内容が失われるので、先に控えておいてください。プレビューだった場合は、もう一度プレビューしてください。',
   'api.version-conflict': '元に戻そうとしているバージョンの後に、変更された RRset があります。',
   'api.delta-incomplete': 'この範囲のバージョンに、RRset を保持できないほど大きな変更があります。',
   'api.cannot-restore': '履歴に、書き戻せない内容が含まれています。',

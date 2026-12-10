@@ -34,6 +34,8 @@ const FIELDS = (required) => ({
   soa: { type: 'object', nullable: true, fields: SOA_FIELDS },
   records: { type: 'array', max: MAX_TEMPLATE_RECORDS, items: { type: 'object', fields: RECORD_FIELDS } },
   dry_run: { type: 'bool' },
+  // (an update only) the revision the caller read: a template that has another revision now is a 409 `revision-changed`, nothing is written (H7-2)
+  ...(required ? {} : { expect_revision: { type: 'int', min: 1, max: 2147483647 } }),
 });
 
 // One record of a template: the owner relative (no final dot), the type upper case and not SOA or a DNSSEC type, the RDATA safe in a zone file.
@@ -65,10 +67,11 @@ function ttlProblem(records) {
   }
 }
 
-// -> { name?, description?, soa?, records?, dryRun }; only what the body has (a PATCH changes only that).  create: name is required.  soa: null clears the defaults.
+// -> { name?, description?, soa?, records?, dryRun, expectRevision? }; only what the body has (a PATCH changes only that).  create: name is required.  soa: null clears the defaults.
 export function parseTemplate(body, { types, create = false } = {}) {
   const b = shape(body, FIELDS(create));
   const out = { dryRun: b.dry_run === true };
+  if (b.expect_revision !== undefined) out.expectRevision = b.expect_revision;
   if (b.name !== undefined) out.name = b.name;
   if (b.description !== undefined) out.description = b.description;
   if (b.soa !== undefined) {

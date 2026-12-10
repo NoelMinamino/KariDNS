@@ -23,6 +23,7 @@ export default {
   'common.continue': 'Continue',
   'common.yes': 'Yes',
   'common.no': 'No',
+  'list.capped': 'Only the first {n} are shown; the service has more.',
 
   'login.title': 'Sign in',
   'login.user': 'User name',
@@ -951,6 +952,8 @@ export default {
   'api.request-pending': 'A request for this zone is waiting already.',
   'api.already-signed': 'The zone is signed already.',
   'api.not-signed': 'The zone is not signed.',
+  'api.version-changed': 'A version was made since the preview. Nothing was written: preview again.',
+  'api.revision-changed': 'The template was changed by somebody else in the meantime. Nothing was written. If you were editing it, copy what you typed first: loading the page again discards it. If you were previewing, preview again.',
   'api.version-conflict': 'Some record sets were changed after the versions you undo.',
   'api.delta-incomplete': 'A version in this range was too big to keep its record sets.',
   'api.cannot-restore': 'The history holds something that cannot be written back.',

@@ -227,6 +227,7 @@ export const CREATE_SPEC = {
   zone_text: { type: 'string', min: 1, max: 16 << 20, noControl: false },
   template: { type: 'string', min: 1, max: 255 },
   template_id: { type: 'int', min: 1, max: 999999999999999 },
+  expect_template_revision: { type: 'int', min: 1, max: 2147483647 },
   default_ttl: { type: 'int', min: 0, max: 2147483647 },
   comment: COMMENT,
   dry_run: { type: 'bool' },
@@ -243,9 +244,10 @@ export function parseCreate(body, { types, now = new Date() } = {}) {
   const usesTemplate = b.template !== undefined || b.template_id !== undefined;
   if (b.template !== undefined && b.template_id !== undefined) throw badRequest('give the template by name or by id, not both', '/template_id');
   if (b.zone_text !== undefined) {
-    for (const k of ['soa', 'nameservers', 'rrsets', 'ns_ttl', 'template', 'template_id', 'default_ttl']) if (b[k] !== undefined) throw badRequest('a zone text brings its own SOA, name servers and records', `/${k}`);
+    for (const k of ['soa', 'nameservers', 'rrsets', 'ns_ttl', 'template', 'template_id', 'default_ttl', 'expect_template_revision']) if (b[k] !== undefined) throw badRequest('a zone text brings its own SOA, name servers and records', `/${k}`);
     return { ...common, name: b.name, zoneText: b.zone_text };
   }
+  if (b.expect_template_revision !== undefined && !usesTemplate) throw badRequest('expect_template_revision is for a zone made from a template', '/expect_template_revision');
   if (!usesTemplate) {
     if (b.soa === undefined) throw badRequest('the SOA values (mname, rname) are needed, or a zone_text', '/soa');
     for (const k of ['mname', 'rname']) if (b.soa[k] === undefined) throw badRequest(`the SOA ${k} is needed (or a template that has one)`, `/soa/${k}`);
@@ -253,7 +255,7 @@ export function parseCreate(body, { types, now = new Date() } = {}) {
   }
   return {
     ...common, name: b.name, soa: b.soa, nameservers: b.nameservers, nsTtl: b.ns_ttl, rrsets: b.rrsets, types, today: ymd(now),
-    template: b.template, templateId: b.template_id, defaultTtl: b.default_ttl,
+    template: b.template, templateId: b.template_id, defaultTtl: b.default_ttl, expectTemplateRevision: b.expect_template_revision,
   };
 }
 

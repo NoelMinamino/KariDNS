@@ -3,12 +3,13 @@
 
 import { h, fill, link } from '../dom.js';
 import { render, plain } from '../format.js';
-import { field, select, message, problemNodes, isGlobal } from '../widgets.js';
+import { field, select, message, problemNodes, isGlobal, capNotice } from '../widgets.js';
 import { datasetPath, absName, zoneAbs, recordLines, parseRecordLine, PRIMARY_KINDS, kindLabel } from '../zonelib.js';
 import { placeOnFields } from '../pointer.js';
 import { changeFlow } from './change.js';
 import { zoneTextInput } from './zonetext.js';
 import { idnHint } from '../idnui.js';
+import { listAll } from '../adminlib.js';
 
 const SOA_FIELDS = ['refresh', 'retry', 'expire', 'minimum', 'ttl'];
 
@@ -38,11 +39,13 @@ export function zoneCreateView(ctx, { params }) {
   let alive = true;
   let flow = null;
   let hint = null;
+  let zoneText = null;
+  let revision;                              // the revision of the template that the preview copied: a template saved since is 409 `revision-changed` (PR 6 M2)
 
   async function load() {
-    let templates = [];
+    let templates;
     try {
-      templates = (await api.get('/templates', { query: { limit: 500 } })).templates;
+      templates = await listAll(api, '/templates', 'templates', {}, { alive: () => alive });
     } catch (e) {
       if (!alive) return;
       fill(body, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));
@@ -51,7 +54,8 @@ export function zoneCreateView(ctx, { params }) {
     if (alive) draw(templates);
   }
 
-  function draw(templates) {
+  function draw(all) {
+    const templates = all.items;
     const name = field({ label: t('create.name'), name: 'name', required: true, maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('create.name-hint') });
     hint = idnHint(ctx, name);
     const kind = select({ label: t('create.kind'), name: 'type', options: PRIMARY_KINDS.map((k) => ({ value: k, label: kindLabel(t, k) })), value: 'NATIVE', hint: t('kind.hint') });
@@ -64,10 +68,11 @@ export function zoneCreateView(ctx, { params }) {
     const nums = Object.fromEntries(SOA_FIELDS.map((k) => [k, field({ label: t(`create.${k}`), name: k, inputmode: 'numeric', maxlength: 10 })]));
     const ns = field({ label: t('create.ns'), name: 'nameservers', kind: 'textarea', rows: 3, spellcheck: false, autocapitalize: 'none', hint: t('create.ns-hint') });
     const more = field({ label: t('create.more'), name: 'records', kind: 'textarea', rows: 5, spellcheck: false, autocapitalize: 'none', hint: t('create.more-hint') });
-    const text = zoneTextInput(ctx, { label: t('create.text'), hint: t('create.text-hint') });
+    const text = zoneTextInput(ctx, { label: t('create.text'), hint: t('create.text-hint'), onChange: () => flow?.invalidate() });
+    zoneText = text;
     const soaBox = h('fieldset', null, h('legend', null, t('create.soa')), mname.node, rname.node, h('div', { class: 'grid' }, SOA_FIELDS.map((k) => nums[k].node)));
     const formBox = h('div', { class: 'stack' }, soaBox, ns.node, more.node);
-    const tplBox = h('div', { class: 'stack' }, tplSel.node, tplErr.node, tplInfo);
+    const tplBox = h('div', { class: 'stack' }, tplSel.node, capNotice(t, all), tplErr.node, tplInfo);
     const textBox = h('div', { hidden: true }, text.node);
 
     const mode = () => how.input.value;
@@ -105,7 +110,10 @@ export function zoneCreateView(ctx, { params }) {
       if (servers.length > 0) b.nameservers = servers;
       const extra = rrsetsFromLines(more.input.value, zoneName()).rrsets ?? [];
       if (extra.length > 0) b.rrsets = extra;
-      if (mode() === 'template') b.template = tplSel.input.value;
+      if (mode() === 'template') {
+        b.template = tplSel.input.value;
+        if (!dry && revision !== undefined) b.expect_template_revision = revision;
+      }
       return b;
     }
 
@@ -144,14 +152,18 @@ export function zoneCreateView(ctx, { params }) {
       check,
       run: (dry, v) => api.post(`${datasetPath(ds)}/zones`, request(dry, v)),
       place: (errs) => placeOnFields(errs, fields),
+      onPreview: (r) => { revision = r.template_revision; },
       onCommitted: (r) => { if (alive) router.go('zone', { ds, zone: r.zone }); },   // (left while it was made: the person is not taken to the new zone)
     });
     for (const f of [name, mname, rname, ns, more, ...Object.values(nums)]) f.input.addEventListener('input', () => flow.invalidate());
     text.node.addEventListener('input', () => flow.invalidate());
+    // (js-ui#3: every input that the commit sends and the preview reads or shows invalidates the preview, the kind of the zone included: it is the zone's type once made.  The
+    // comment and the reload box do not: the dry run does not depend on them and the commit sends what the screen shows then, H7-3)
+    kind.input.addEventListener('change', () => flow.invalidate());
     showHow();
     fill(body, name.node, kind.node, how.node, tplBox, formBox, textBox, flow.node, h('p', null, link(router.href('zones', undefined, { ds }), null, t('create.back'))));
   }
 
   load();
-  return { node: root, dispose() { alive = false; flow?.dispose(); hint?.dispose(); } };
+  return { node: root, dispose() { alive = false; flow?.dispose(); hint?.dispose(); zoneText?.dispose(); } };
 }

@@ -60,9 +60,9 @@ test('history, templates, administration and audit against the API: every reques
     if (c.file === KCK) return kcOk();
     if (c.argv.includes('--dry-run')) {
       const moved = c.input === EXPECT_1 ? [] : null;                                   // (the run of the expectations finds nothing different)
-      return ok(applyDoc({ apply: { dry_run: true, generation: 20, diff: moved ?? (String(c.input).includes('600 A') || String(c.input).includes('www.example.test. 600') ? TPL_DIFF : RESTORE_DIFF) } }));
+      return ok(applyDoc({ apply: { dry_run: true, generation: 15, diff: moved ?? (String(c.input).includes('600 A') || String(c.input).includes('www.example.test. 600') ? TPL_DIFF : RESTORE_DIFF) } }));
     }
-    return ok(applyDoc({ apply: { dry_run: false, committed: true, version: 4, generation: 20, generation_after: 21, diff: String(c.input).includes('600') ? TPL_DIFF : RESTORE_DIFF } }));
+    return ok(applyDoc({ apply: { dry_run: false, committed: true, version: 4, generation: 15, generation_after: 16, diff: String(c.input).includes('600') ? TPL_DIFF : RESTORE_DIFF } }));
   });
   const d = await deploy({ ui: loadStatic(defaultUiDir()), run: t.run, settings: { 'karidns-zone': KZ, karicheck: KCK, 'reload-after-change': 'no' } });
   d.app.sleep = async () => {};

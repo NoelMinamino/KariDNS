@@ -14,7 +14,8 @@ const KZ = '/opt/karidns-zone';
 
 // the usual tools: render gives "<type>:<prio>:<content>", apply answers a check run with `diff` and a commit run as committed
 const DIFF = [entry('www.example.test.', 'A', ['300 A 192.0.2.10', '300 A 192.0.2.11'], ['60 A 192.0.2.99'])];
-const tools = (calls) => (c) => {
+// (`generation` is the zone's own: the check run of a change guarded by the version reports the generation the head was read with, PR 6 M1)
+const tools = (calls, generation) => async (c) => {
   calls.push(c);
   if (c.argv[0] === 'render') {
     const lines = String(c.input).split('\n').filter(Boolean).map((l) => l.split('\t'));
@@ -23,12 +24,12 @@ const tools = (calls) => (c) => {
   const isCheck = c.argv.includes('--dry-run');
   const create = c.argv.includes('--create');
   const diff = create ? [entry('new.test.', 'SOA', null, ['3600 SOA ns1.new.test. hm.new.test. 2026110900 7200 3600 1209600 300'])] : (String(c.input).includes('192.0.2.99') ? DIFF : []);   // (the run of a precondition has the records as they were: no difference)
-  return ok(applyDoc({ apply: isCheck ? { zone: create ? 'new.test.' : 'example.test.', dry_run: true, diff, created: create } : { zone: create ? 'new.test.' : 'example.test.', dry_run: false, committed: true, version: 3, generation_after: 8, diff, created: create } }));
+  return ok(applyDoc({ apply: isCheck ? { zone: create ? 'new.test.' : 'example.test.', dry_run: true, generation: create ? 0 : await generation(), diff, created: create } : { zone: create ? 'new.test.' : 'example.test.', dry_run: false, committed: true, version: 3, generation_after: 8, diff, created: create } }));
 };
 
 test('the zone screens against the API: list, zone, edit with preview and commit, reload, create, import, settings, metadata, DNSSEC, servers', async () => {
   const calls = [];
-  const t = makeRun(tools(calls));
+  const t = makeRun(tools(calls, async () => Number((await d.backend.tx({}, (tx) => tx.all('SELECT generation AS g FROM karidns_zone_state WHERE domain_id = 1')))[0].g)));
   const d = await deploy({ ui: loadStatic(defaultUiDir()), run: t.run, settings: { 'karidns-zone': KZ, 'reload-after-change': 'no' } });
   d.app.sleep = async () => {};
   try {

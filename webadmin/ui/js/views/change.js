@@ -85,6 +85,9 @@ export function reloadChoice(ctx) {
   return { node: box.node, value: () => box.input.checked };
 }
 
+// the refusals that say the preview the commit was made after is out of date (H7-1, H7-2, M2)
+const STALE_PREVIEW = new Set(['version-changed', 'revision-changed']);
+
 // A flow "preview, then commit".  o:
 //   run(dry, { comment, reload }) -> the answer of the service (an ApiProblem is thrown)
 //   zone               the zone's absolute name, for names in the diff (or null)
@@ -157,6 +160,7 @@ export function changeFlow(ctx, o) {
     err.setNodes(...problemNodes(ctx.i18n, e));
     const list = messageList(ctx, loose);
     if (list) fill(out, list);
+    else if (phase === 'commit' && STALE_PREVIEW.has(e.code)) fill(out);   // (the diff on the screen is of a preview that no longer holds: not shown next to "preview again", PR 6 L5)
     if (e.retryAfter) hold(e.retryAfter);
   }
 

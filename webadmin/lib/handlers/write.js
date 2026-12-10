@@ -45,6 +45,21 @@ export function wantReload(app, requested) {
   return Boolean(want);
 }
 
+// `expect_version` of the change sets that fold a version's or a template's worth of RRsets into the zone (rollback, apply-template, import): the newest version of the
+// zone that the preview saw (`head_version` of its dry run; 0: none).  Left out, the change is made on the zone as it is (the API's own clients); the GUI always sends it
+// after a preview (H7-1: a commit that did not know the preview folded a version made in between away unseen).
+export const EXPECT_VERSION = { type: 'int', min: 0, max: 2147483647 };
+
+// `expect_template_revision` of the requests that copy a template into a zone (apply-template, a zone made from a template): the revision of the template that the preview
+// applied (`template_revision` of its dry run).  A template saved since is a 409 `revision-changed` and nothing is written, so the commit is what was previewed (the same
+// defect as H7-1 / H7-2: the template is read again by id or name at the commit).  Left out, the template is applied as it is.
+export const EXPECT_REVISION = { type: 'int', min: 1, max: 2147483647 };
+export function checkRevision(tpl, expected) {
+  if (expected !== undefined && tpl.revision !== expected) {
+    throw conflict(`the template was changed since the preview (it has revision ${tpl.revision}, the request expected ${expected}): nothing was written, preview again`, 'revision-changed');
+  }
+}
+
 export const noChangeSet = (ctx) => {
   ctx.changeSet = crypto.randomUUID();
   return ctx.changeSet;
@@ -76,7 +91,7 @@ const NO_NUL = (text, pointer) => {
   return text;
 };
 
-// POST .../import {zone_text, mode: replace | merge, comment, dry_run, reload}: the RRsets of a zone text (BIND format; $INCLUDE refused; plain records only) become
+// POST .../import {zone_text, mode: replace | merge, comment, dry_run, reload, expect_version}: the RRsets of a zone text (BIND format; $INCLUDE refused; plain records only) become
 // the zone's: merge replaces those RRsets, replace also deletes the RRsets the text does not have.  The SOA of the zone is kept when the text's differs only in the
 // serial.  For the masters of the whole zone: a subdomain master's import would also reveal, by its diff, what lies outside its suffix.
 export async function importZone(ctx) {
@@ -91,13 +106,14 @@ export async function importZone(ctx) {
     comment: { type: 'string', max: 1024 },
     dry_run: { type: 'bool' },
     reload: { type: 'bool' },
+    expect_version: EXPECT_VERSION,
   });
   NO_NUL(body.zone_text, '/zone_text');
   const facts = await loadFacts(ctx, ds, zone);
   editable(facts);
   return runChange(ctx, {
     ds, zone, facts, kind: 'import', zoneText: body.zone_text, deleteOthers: (body.mode ?? 'replace') === 'replace', comment: body.comment, dryRun: body.dry_run === true,
-    want: wantReload(app, body.reload), timeoutMs: IMPORT_RUN_MS,
+    want: wantReload(app, body.reload), guardVersion: true, expectVersion: body.expect_version, timeoutMs: IMPORT_RUN_MS,
   });
 }
 
@@ -113,20 +129,21 @@ export async function zoneCreate(ctx) {
   const want = wantReload(app, c.reload);
   const base = { ds, zone, facts: null, create: true, zoneType: c.kind, kind: 'create', comment: c.comment, dryRun: c.dryRun, want, timeoutMs: EDIT_MS };
   let spec;
+  let tpl;
   if (c.zoneText !== undefined) {
     spec = { ...base, zoneText: NO_NUL(c.zoneText, '/zone_text'), timeoutMs: IMPORT_RUN_MS };
   } else {
     // a template: copied into the zone (planning 5.4); the version keeps its name, id and revision in the comment
-    let tpl;
     if (c.templateId !== undefined || c.template !== undefined) {
       tpl = await ctx.db((tx) => (c.templateId !== undefined ? S.getTemplate(tx, c.templateId) : S.getTemplateByName(tx, c.template)));
       if (!tpl) throw notFound('no such template');
+      checkRevision(tpl, c.expectTemplateRevision);
     }
     const made = createRRsets(c, zone, tpl);
     spec = { ...base, rrsets: made.rrsets, label: made.label, maps: renderChangeFile(made.rrsets, made.label), ...(tpl ? { comment: templateComment(tpl, c.comment) } : {}) };
   }
   const r = await runChange(ctx, spec);
-  if (!r.committed) return r;
+  if (!r.committed) return r.dry_run && tpl ? { ...r, template_revision: tpl.revision } : r;
   return reply(201, { zone: absolute(zone), ...r }, { headers: { Location: `/api/v1/datasets/${ds.name}/zones/${absolute(zone)}` } });
 }
 

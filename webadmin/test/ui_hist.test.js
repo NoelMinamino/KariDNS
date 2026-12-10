@@ -423,7 +423,7 @@ test('S10: a global master edits a template: the text form, a check, a save, the
   typed(ui, ui.input('name'), 'basic2');
   typed(ui, ui.input('description'), '');
   await ui.click(buttonIn(ui.root, /^Check$/));
-  assert.deepEqual(sent[0], { name: 'basic2', records: [{ owner: '@', type: 'NS', content: 'ns1.nsprovider.test.' }], description: null, soa: { mname: 'ns1.nsprovider.test.', rname: 'hostmaster.nsprovider.test.', refresh: 1800, minimum: 120 }, dry_run: true });
+  assert.deepEqual(sent[0], { name: 'basic2', records: [{ owner: '@', type: 'NS', content: 'ns1.nsprovider.test.' }], description: null, soa: { mname: 'ns1.nsprovider.test.', rname: 'hostmaster.nsprovider.test.', refresh: 1800, minimum: 120 }, dry_run: true, expect_revision: 3 });
   assert.match(ui.text(), /The zone checks accept this template\./);
   await ui.submit(findAll(ui.root, (e) => e.tagName === 'FORM')[0]);
   assert.equal(sent[1].dry_run, undefined);

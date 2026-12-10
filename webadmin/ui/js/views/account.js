@@ -3,7 +3,8 @@
 
 import { h, link, fill } from '../dom.js';
 import { render, plain, timeNode } from '../format.js';
-import { field, checkbox, select, message, problemNodes, busy, confirmButton, uid } from '../widgets.js';
+import { field, checkbox, select, message, problemNodes, busy, confirmButton, uid, capNotice } from '../widgets.js';
+import { listAll } from '../adminlib.js';
 import { THEMES } from '../theme.js';
 
 const PASSWORD_MIN = 12;
@@ -136,9 +137,9 @@ function tokensSection(ctx) {
 
   async function load() {
     try {
-      const r = await api.get('/tokens', { query: { limit: 500 } });
+      const r = await listAll(api, '/tokens', 'tokens', {}, { alive: () => alive });
       if (!alive) return;
-      const rows = r.tokens.map((tok) => {
+      const rows = r.items.map((tok) => {
         const state = tokenState(tok, now());
         return h('tr', null,
           h('th', { scope: 'row' }, render(tok.name)),
@@ -151,10 +152,10 @@ function tokensSection(ctx) {
             ? confirmButton({ label: t('account.tok-revoke'), confirmLabel: t('account.tok-revoke-ask'), yes: t('common.yes'), no: t('common.no'), onConfirm: () => revoke(tok) })
             : null));
       });
-      fill(list, r.tokens.length === 0 ? h('p', null, t('account.tok-none')) : h('table', null,
+      fill(list, r.items.length === 0 ? h('p', null, t('account.tok-none')) : h('table', null,
         h('caption', { class: 'sr-only' }, t('account.tokens')),
         h('thead', null, h('tr', null, ...['name', 'access', 'created', 'expires', 'used', 'state', 'action'].map((k) => h('th', { scope: 'col' }, t(`account.tok-h-${k}`))))),
-        h('tbody', null, rows)));
+        h('tbody', null, rows)), capNotice(t, r));
     } catch (e) {
       if (alive) fill(list, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));
     }

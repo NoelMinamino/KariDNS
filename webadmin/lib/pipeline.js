@@ -140,6 +140,9 @@ export async function reloadState(ctx, { ds, zone, facts, want, views = [], dele
 //   rollbackOf                  the version a rollback restores (kind rollback)
 //   build                       instead of rrsets / label / maps / expectations: async () => { rrsets, label, maps, expectations } | { none: true }, called with
 //                               the zone locked at the start of each round (a rollback reads the history there, so a change set of this process cannot slip in between)
+//   guardVersion, expectVersion (rollback, apply-template, import; never a new zone) guardVersion: a dry run answers `head_version`, and expectVersion is the number of the newest version of the zone that the request's preview saw (`head_version` of the dry
+//                               run, 0: none): another number is a 409 `version-changed` - the change was worked out for a zone that a version has changed since, and
+//                               would fold it away unseen.  Checked in every round under the lock; a dry run of a zone that is not new answers `head_version`
 //   comment, dryRun, want       a comment for the version; a dry run; whether to reload afterwards
 //   timeoutMs                   for the tool runs
 export async function runChange(ctx, spec) {
@@ -173,16 +176,27 @@ export async function runChange(ctx, spec) {
 
   const release = await app.locks.acquire(`${spec.ds.name}/${spec.zone}`);
   try {
+    const readState = () => ctx.db((tx) => S.headState(tx, spec.ds.schema, spec.facts.id));
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (attempt > 1) await app.sleep(Math.floor(40 + app.random() * 120 * attempt));
       let cur = spec;
       if (spec.build) {
         const b = await spec.build();
-        if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true } : {}) };
+        if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: (await readState()).head } : {}) } : {}) };
         await tagged(b.rrsets);
         cur = { ...spec, ...b };
       }
-      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth });
+      // (after the build: a version made while the history was read is not in what the build folded, and is seen here as a head that is not the expected one)
+      // (the generation is read with the head: a writer of another process that commits between this read and the check run is seen by the check run as another
+      // generation, and `once` goes round again - it reads the new head and refuses with 409, or the dry run shows it)
+      let head, gen;
+      if (spec.guardVersion && (spec.dryRun || spec.expectVersion !== undefined)) {
+        ({ head, gen } = await readState());
+        if (spec.expectVersion !== undefined && head !== spec.expectVersion) {
+          throw conflict(`a version was made since the preview (the newest is ${head}, the request expected ${spec.expectVersion}): nothing was written, preview again`, 'version-changed');
+        }
+      }
+      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen });
       if (!r.retry) return r.value;
     }
   } finally {
@@ -219,6 +233,7 @@ async function once(ctx, spec, c) {
   if (chk.code !== 0 || !chk.doc?.apply) throw failure(ctx, chk, c.maps);
   const ap = chk.doc.apply;
   if (expectGeneration !== null && expectGeneration !== ap.generation) return { retry: true };
+  if (c.gen !== undefined && c.gen !== ap.generation) return { retry: true };   // (the zone moved after the head was read: the head is not the one this diff is made on)
   const messages = mapMessages(chk.doc.messages, c.maps);
   // 3. the permission check on the diff
   const entries = diffItems(ap.diff);
@@ -232,7 +247,7 @@ async function once(ctx, spec, c) {
   if (spec.dryRun) {
     const extra = conflicts ? { conflicts } : {};
     if (verdict) return { value: { dry_run: true, allowed: false, denied: verdict.errors[0], ...extra, messages } };
-    return { value: { dry_run: true, allowed: true, ...summary(ap), diff: showDiff(ap.diff), ...extra, messages } };
+    return { value: { dry_run: true, allowed: true, ...summary(ap), ...(c.head === undefined ? {} : { head_version: c.head }), diff: showDiff(ap.diff), ...extra, messages } };
   }
   if (verdict) throw verdict;
   if (!spec.create && ap.diff.length === 0) {

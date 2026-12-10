@@ -7,7 +7,7 @@
 //   session-idle) both scale down: leadTimes() below.
 // - Logout, and "log out everywhere", tell the other tabs through a BroadcastChannel; they go to the sign-in screen.
 // - A 401 anywhere asks the app to sign in again over the current screen (reauth); the answer says whether it was the same principal ('external': a sign-in or sign-out in
-//   another tab settled the question, the dialog was closed without an answer).
+//   another tab settled the question, the dialog was closed without an answer; 'same': the same person signed in in another tab, which is as good as in the dialog).
 
 export const CHANNEL = 'karidns-webadmin';
 export const WARN_BEFORE_MS = 120000;
@@ -192,7 +192,9 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
 
   // a 401 came: ask the app to sign in again; one dialog at a time
   function reauth() {
-    if (!reauthHandler || st.leaving) return Promise.resolve('cancel');
+    // (js-ui#4: a late 401 after a sign-out here, after "Cancel" of this dialog, or after a sign-out in another tab finds the tab signed out already: no dialog over the
+    // sign-in screen.  Every caller goes through api.js: reload poll, /version, the IDN hint, the account screen)
+    if (!reauthHandler || st.leaving || (st.status !== 'in' && st.status !== 'expired')) return Promise.resolve('cancel');
     if (st.pending) return st.pending;
     st.previous = st.me?.principal.id ?? st.previous;
     st.pending = reauthHandler().then((outcome) => {
@@ -221,7 +223,7 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
           else if (st.me?.principal?.id !== prevId) {
             emit('logout');
             emit('other-tab-login');
-          }
+          } else if (st.pending) emit('other-tab-login', 'same');   // (js-ui#1: the same person, and a sign-in dialog of a 401 is open: it closes as if it had signed in, so the read that was refused is made again, and "Cancel" must not sign this tab out)
         }).catch(() => {});
       } else if (type === 'idle') {
         applyIdle(ev.data);
