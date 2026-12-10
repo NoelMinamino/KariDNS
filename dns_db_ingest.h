@@ -108,6 +108,10 @@ bool db_ingest_xfr_restore_post(const char *view, const char *zone);
 #ifdef KARIDNS_UNIT_TEST
 /* tests: called by the ingest thread before every restore job (a test holds the jobs there: R3) */
 extern void (*_Atomic db_ingest_test_xfr_job_hook)(const char *zone);
+extern _Atomic uint64_t db_ingest_test_warm_scan;    /* round 3 ingest-stream#1 and review M2: the items of the warm list its takes looked at or moved besides the one taken */
+struct zone_db_entry_s;
+extern void (*_Atomic db_ingest_test_handover_hook)(struct zone_db_entry_s *old);   /* round 3 EXTRA-1: called between the copy of a primary's data and the commit of the secondary */
+extern _Atomic uint64_t db_ingest_test_handover_busy;    /* round 3 EXTRA-1: the commits of a secondary that the old entry refused for now (DBREG_COMMIT_BUSY) */
 #endif
 
 /* Which view a command about the zone means: view_arg if given, else the only view that takes zones from the database.

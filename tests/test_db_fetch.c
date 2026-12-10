@@ -1192,6 +1192,7 @@ int main(void) {
             atomic_store_explicit(&g_config_db.active, &cfgT, memory_order_release);
             for (int i = 0; i < 100 && dbreg_cache_limit() != cfgT.database.memory_limit; i++) usleep(50000);
             CHECK(dbreg_cache_limit() == cfgT.database.memory_limit);
+            const uint64_t dsc0 = atomic_load(&db_ingest_test_warm_scan);
             send_zone(f[0], &e, 0, "wh1.test.", 3, rid1, 70001);
             for (int i = 0; i < 100 && !dbreg_lookup_entry("default", "wh1.test."); i++) usleep(50000);
             CHECK(dbreg_lookup_entry("default", "wh1.test.") != NULL);
@@ -1202,6 +1203,9 @@ int main(void) {
                 usleep(50000);
             }
             CHECK(strstr(sbuf, "loaded=1 ") && strstr(sbuf, "(memory limit 1,"));          /* wh3 was dropped; wh2 was not counted as dropped */
+            /* (round 3 review, Low 2) the drop at the mark looks at the hot items and merges the kept one: the counter that the O(1) checks below read counts what is looked at or moved */
+            const uint64_t dsc = atomic_load(&db_ingest_test_warm_scan) - dsc0;
+            CHECK_MSG(dsc >= 2, "the drop of the hot items at the mark counted %llu looks or moves (2 hot items waited)", (unsigned long long)dsc);
             CHECK(!(elem_of("default", "wh3.test.")->flags & ZDIR_F_WARM));
             atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);     /* room again: the pinned zone is read, the dropped one is not asked for */
             for (int i = 0; i < 100 && dbreg_cache_limit() != 0; i++) usleep(50000);
@@ -1308,6 +1312,140 @@ int main(void) {
             atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
             for (int i = 0; i < 100 && dbreg_cache_limit() != 0; i++) usleep(50000);
             dbreg_cache_test_pause(false);
+            while (wake_next(&k, 100)) {}
+        }
+
+        /* (round 3, ingest-stream#1) a long hot list: every zone is read, in the order of the list, and a take from the head of the warm list moves nothing (before: each take moved the rest
+         * of the list down by one, n^2/2 entries of 328 bytes: about 16 GB at the default hot-list-size 10000) */
+        {
+            static server_config_t cfgW;
+            static const char *const wconf = "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; }; };\n"
+                                             "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n";
+            CHECK(parse_named_conf(wconf, &cfgW) == 0);
+            atomic_store_explicit(&g_config_db.active, &cfgW, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() == 0; i++) usleep(50000);
+            CHECK(dbreg_cache_limit() != 0);
+            enum { WN = 300 };
+            static char wn[WN][32];
+            kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+            kdb_enc_u64(&e, 1, 9); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            for (int i = 0; i < WN; i++) {
+                snprintf(wn[i], sizeof(wn[i]), "wq%03d.test.", i);
+                send_dir_zone(a[0], &e, 0, wn[i], 3, 72000 + i, NULL);
+            }
+            kdb_enc_begin(&e, KDB_T_BATCH_END);
+            kdb_enc_u64(&e, 1, 9); kdb_enc_u32(&e, 2, WN); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            while (ch_next(&mainc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
+            for (int i = 0; i < 100 && !elem_of("default", wn[WN - 1]); i++) usleep(50000);
+            CHECK(elem_of("default", wn[0]) && elem_of("default", wn[WN - 1]));
+            const uint64_t mv0 = atomic_load(&db_ingest_test_warm_scan);
+            kdb_hotl_t hl;
+            kdb_hotl_init(&hl);
+            bool added = true;
+            for (int i = 0; i < WN; i++) added = added && kdb_hotl_add(&hl, "default", wn[i]);
+            CHECK(added);
+            hot_sink_t hs = { a[0], &e };
+            CHECK(kdb_hot_encode(&hl, &e, KDB_T_WARM_LIST, 4, 0, KDB_HF_LOADED, 5, hot_sink_emit, &hs) == 0);
+            kdb_hotl_free(&hl);
+            int got = 0, order_bad = 0;
+            for (; got < WN; got++) {
+                if (!ch_next(&fetchc, &m, 5000) || m.type != KDB_T_FETCH_REQ) break;
+                if (strcmp(m.u.fetch_req.name, wn[got]) != 0 || m.u.fetch_req.priority != KDB_FETCH_PRIO_WARM) order_bad++;
+                send_zone(f[0], &e, 0, m.u.fetch_req.name, 3, m.u.fetch_req.request_id, 72000 + atoi(m.u.fetch_req.name + 2));
+            }
+            for (int i = 0; i < 100 && !dbreg_lookup_entry("default", wn[WN - 1]); i++) usleep(50000);
+            const uint64_t moved = atomic_load(&db_ingest_test_warm_scan) - mv0;
+            printf("  a hot list of %d zones: %d read, %d out of order, %llu entries looked at or moved by the takes\n", WN, got, order_bad, (unsigned long long)moved);
+            CHECK(got == WN && order_bad == 0 && dbreg_lookup_entry("default", wn[WN - 1]) != NULL);
+            CHECK_MSG(moved <= WN, "the takes looked at or moved %llu entries of the warm list (%d zones)", (unsigned long long)moved, WN);
+            CHECK(!ch_next(&fetchc, &m, 300));
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() != 0; i++) usleep(50000);
+            while (wake_next(&k, 100)) {}
+        }
+
+        /* (round 3, review M2) hot items that wait at the gate (the first zone of the list is on its way, its size is not known) and pinned zones that come behind them: a pinned zone is
+         * taken without looking at the hot items, and the passes of the ingest thread while the hot items wait look at none of them (before: every take and every pass scanned the
+         * whole hot list, and a take behind them moved the shorter side) */
+        {
+            static server_config_t cfgG;
+            static const char *const gconf = "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; }; };\n"
+                                             "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n";
+            CHECK(parse_named_conf(gconf, &cfgG) == 0);
+            atomic_store_explicit(&g_config_db.active, &cfgG, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() == 0; i++) usleep(50000);
+            CHECK(dbreg_cache_limit() != 0);
+            enum { GH = 300, GP = 40 };
+            static char gh[GH][32], gp[GP][32];
+            kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+            kdb_enc_u64(&e, 1, 10); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            for (int i = 0; i < GH; i++) {
+                snprintf(gh[i], sizeof(gh[i]), "wg%03d.test.", i);
+                send_dir_zone(a[0], &e, 0, gh[i], 3, 74000 + i, NULL);
+            }
+            kdb_enc_begin(&e, KDB_T_BATCH_END);
+            kdb_enc_u64(&e, 1, 10); kdb_enc_u32(&e, 2, GH); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            while (ch_next(&mainc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
+            for (int i = 0; i < 100 && !elem_of("default", gh[GH - 1]); i++) usleep(50000);
+            CHECK(elem_of("default", gh[0]) && elem_of("default", gh[GH - 1]));
+            kdb_hotl_t hl;
+            kdb_hotl_init(&hl);
+            bool added = true;
+            for (int i = 0; i < GH; i++) added = added && kdb_hotl_add(&hl, "default", gh[i]);
+            CHECK(added);
+            hot_sink_t hs = { a[0], &e };
+            CHECK(kdb_hot_encode(&hl, &e, KDB_T_WARM_LIST, 5, 0, KDB_HF_LOADED, 5, hot_sink_emit, &hs) == 0);
+            kdb_hotl_free(&hl);
+            CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, gh[0]) == 0);
+            const uint64_t rid0 = m.u.fetch_req.request_id;
+            CHECK(!ch_next(&fetchc, &m, 300));                                          /* (the others wait: the size of a zone of the list is not known yet) */
+            const uint64_t sc0 = atomic_load(&db_ingest_test_warm_scan);
+            kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+            kdb_enc_u64(&e, 1, 11); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            for (int i = 0; i < GP; i++) {
+                snprintf(gp[i], sizeof(gp[i]), "wgp%02d.test.", i);
+                send_dir_zone(a[0], &e, 0, gp[i], 3, 74500 + i, "cache pin;");
+            }
+            kdb_enc_begin(&e, KDB_T_BATCH_END);
+            kdb_enc_u64(&e, 1, 11); kdb_enc_u32(&e, 2, GP); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            while (ch_next(&mainc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
+            int gotp = 0, badp = 0;
+            for (; gotp < GP; gotp++) {
+                if (!ch_next(&fetchc, &m, 5000) || m.type != KDB_T_FETCH_REQ) break;
+                if (strncmp(m.u.fetch_req.name, "wgp", 3) != 0 || m.u.fetch_req.mode != KDB_FETCH_FULL) badp++;
+                send_zone(f[0], &e, 0, m.u.fetch_req.name, 3, m.u.fetch_req.request_id, 74500 + atoi(m.u.fetch_req.name + 3));
+            }
+            for (int i = 0; i < 100 && !dbreg_lookup_entry("default", gp[GP - 1]); i++) usleep(50000);
+            CHECK(!ch_next(&fetchc, &m, 1000));                                         /* (the hot items still wait; the ingest thread makes its passes meanwhile) */
+            const uint64_t scan = atomic_load(&db_ingest_test_warm_scan) - sc0;
+            printf("  %d hot zones waiting, %d pinned behind them: %d read (%d wrong), %llu entries looked at or moved by the takes and the passes\n", GH, GP, gotp, badp,
+                   (unsigned long long)scan);
+            CHECK(gotp == GP && badp == 0 && dbreg_lookup_entry("default", gp[GP - 1]) != NULL);
+            CHECK_MSG(scan == 0, "the takes and passes looked at or moved %llu entries of the warm list (%d hot zones waiting)", (unsigned long long)scan, GH);
+            send_zone(f[0], &e, 0, gh[0], 3, rid0, 74000);
+            int goth = 1, orderh = 0;
+            for (; goth < GH; goth++) {
+                if (!ch_next(&fetchc, &m, 5000) || m.type != KDB_T_FETCH_REQ) break;
+                if (strcmp(m.u.fetch_req.name, gh[goth]) != 0) orderh++;
+                send_zone(f[0], &e, 0, m.u.fetch_req.name, 3, m.u.fetch_req.request_id, 74000 + atoi(m.u.fetch_req.name + 2));
+            }
+            for (int i = 0; i < 100 && !dbreg_lookup_entry("default", gh[GH - 1]); i++) usleep(50000);
+            CHECK(goth == GH && orderh == 0 && dbreg_lookup_entry("default", gh[GH - 1]) != NULL);
+            CHECK(!ch_next(&fetchc, &m, 300));
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() != 0; i++) usleep(50000);
             while (wake_next(&k, 100)) {}
         }
 

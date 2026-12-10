@@ -3224,6 +3224,40 @@ static void test_handle_axfr_event_serial_not_newer(void) {
 
     int res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
     assert(res == -1);
+    assert(session.serial_behind);
+
+    /* round 3 (P1-B): the first AXFR after a database primary became a secondary (take_any_serial) is not compared with the old primary's serial: a smaller serial (200 < 300) and the
+     * same serial are taken as a transfer (the stream of the mock ends after the SOA: the attempt fails for that, not as "behind" or "up to date") */
+    for (int same = 0; same <= 1; same++) {
+        reset_mock_tcp_stream();
+        p1[off - 17] = same ? 44 : 200;          /* (the serial's low octets, before the four other fields: 300 = 0x012C, 200 = 0x00C8) */
+        p1[off - 18] = same ? 1 : 0;
+        push_mock_tcp_msg(p1, (uint16_t)off);
+        memset(&stream_ctx, 0, sizeof(stream_ctx));
+        memset(&session, 0, sizeof(session));
+        session.query_id = 0x1122; session.query_type = 252;
+        session.client_serial = 300;
+        session.client_has_version = true;
+        session.take_any_serial = true;
+        res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+        printf("  P1-B take_any_serial, serial %u vs ours 300: result %d, behind %d, finished %d\n", session.initial_soa_serial, res, session.serial_behind, session.is_finished);
+        assert(session.initial_soa_serial == (same ? 300u : 200u));
+        assert(!session.serial_behind && !session.is_finished && res != 2);
+    }
+    /* the same answers without it: behind, and up to date */
+    for (int same = 0; same <= 1; same++) {
+        reset_mock_tcp_stream();
+        p1[off - 17] = same ? 44 : 200;
+        p1[off - 18] = same ? 1 : 0;
+        push_mock_tcp_msg(p1, (uint16_t)off);
+        memset(&stream_ctx, 0, sizeof(stream_ctx));
+        memset(&session, 0, sizeof(session));
+        session.query_id = 0x1122; session.query_type = 252;
+        session.client_serial = 300;
+        session.client_has_version = true;
+        res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+        assert(same ? (res == 2 && session.is_finished) : (res == -1 && session.serial_behind));
+    }
 
     printf("  -> handle_axfr_event serial rollback rejected.\n");
 }

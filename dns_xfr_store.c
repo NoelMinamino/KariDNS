@@ -404,14 +404,17 @@ typedef struct {
   time_t last_ok, expire_at;
   uint8_t origin;
   bool rx;
+  bool any;                                           /* (round 3, P1-B) xfr_take_any_serial: the data of the primary the zone was, not a transfer */
   zone_ext_shared_t *rxsh;                            /* P4 (R1): the settings the primary sent (a reference; NULL: none) */
 } pin_t;
 
 /* R2 (D5): settings the primary sent are in force for the zone (rxcfg; with primary-settings no they are kept aside and not used: nothing is lost by not persisting them) */
 static bool rx_in_force(const zone_db_entry_t *e) {
   const zone_x_t *x = zone_x(e);
-  /* (xfr_axfr_once: the settings of this copy are still lost, as the restore found it, until the whole transfer it asks for has come: a state write meanwhile keeps the bit) */
-  return x && (atomic_load_explicit(&x->rxcfg, memory_order_acquire) != NULL || atomic_load_explicit(&x->xfr_axfr_once, memory_order_relaxed));
+  /* (xfr_axfr_once: the settings of this copy are still lost, as the restore found it, until the whole transfer it asks for has come: a state write meanwhile keeps the bit.  Not when the
+   * AXFR is asked for because the zone was a primary (xfr_take_any_serial, P1-B): no settings were received, XFR_SF_ANY_SERIAL asks for the AXFR after a restart) */
+  return x && (atomic_load_explicit(&x->rxcfg, memory_order_acquire) != NULL ||
+               (atomic_load_explicit(&x->xfr_axfr_once, memory_order_relaxed) && !atomic_load_explicit(&x->xfr_take_any_serial, memory_order_relaxed)));
 }
 
 /* the values of a state write, under the writer lock (rx_sh belongs to the writers) */
@@ -422,6 +425,7 @@ static void collect_locked(zone_db_entry_t *e, pin_t *p) {
   p->origin = e->xfr_origin;
   p->rx = rx_in_force(e);
   const zone_x_t *x = zone_x(e);
+  p->any = x && atomic_load_explicit(&x->xfr_take_any_serial, memory_order_relaxed);
   p->rxsh = x && x->rx_sh ? zone_ext_shared_ref(x->rx_sh) : NULL;
 }
 
@@ -464,6 +468,7 @@ static void state_of(const xinfo_t *xi, const pin_t *p, uint32_t rx_id, time_t a
   if (p->origin == XFR_ORIGIN_FILE || p->origin == XFR_ORIGIN_STORE_FILE) s->flags |= XFR_SF_FROM_FILE;
   s->rx_settings = rx_id;
   if (p->rx && !rx_id) s->flags |= XFR_SF_RX_LOST;
+  if (p->any) s->flags |= XFR_SF_ANY_SERIAL;
   s->last_attempt = attempt_at <= 0 ? 0 : attempt_at > (time_t)UINT32_MAX ? UINT32_MAX : (uint32_t)attempt_at;
 }
 
@@ -817,6 +822,10 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   }
   zone_x_t *x = zone_x_need(e);
   if (rx_lost && x) atomic_store_explicit(&x->xfr_axfr_once, true, memory_order_relaxed);
+  if ((s.flags & XFR_SF_ANY_SERIAL) && x) {          /* (round 3, P1-B: the copy is the data of the primary the zone was; no transfer came yet: the first one is an AXFR taken whatever its serial) */
+    atomic_store_explicit(&x->xfr_take_any_serial, true, memory_order_relaxed);
+    atomic_store_explicit(&x->xfr_axfr_once, true, memory_order_relaxed);
+  }
   if (rx_lost) atomic_fetch_add_explicit(&X.rx_lost, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&X.restored, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&X.s_restored, 1, memory_order_relaxed);
@@ -1314,6 +1323,30 @@ void xfr_store_db_copy_drop(const char *view, const char *zone, uint64_t identit
 bool xfr_store_db_restore(zone_db_entry_t *e) {
   if (!e || e->source != ZONE_SRC_DB || !e->is_secondary || !xfr_store_active()) return false;
   return restore_do(e, false) == RS_RESTORED;
+}
+
+/* Round 3 (P1-B): a database primary that became a secondary starts with a copy of the primary's data (dns_db_ingest.c handover_copy(), xfr_take_any_serial set); it is stored as
+ * the secondary's copy (the key and identity of XFR_K_DB_SLAVE: the GC, db_copy_current() and db_gone() take it as any copy of the zone), with XFR_SF_ANY_SERIAL, so that a restart
+ * before the first transfer answers from it (availability first) and still takes the masters' first AXFR whatever its serial.  The write of a refresh's end, made as the one writer
+ * of the entry (is_transferring); a refresh that holds it already ends with its own write, and a failure of it finds no copy: the write is put off to the restore thread's next pass
+ * (xfr_store_retry).  The caller is the ingest thread after the commit (pinned in the auxiliary RCU, no lock held).  No store (store none): nothing. */
+void xfr_store_db_handover(zone_db_entry_t *e) {
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  if (!st || vid < 0 || !e) return;
+  const time_t now = time(NULL);
+  bool idle = false;
+  if (!atomic_compare_exchange_strong_explicit(&e->is_transferring, &idle, true, memory_order_acq_rel, memory_order_relaxed)) {
+    zone_x_t *const x = zone_x_need(e);
+    if (x) {
+      atomic_store_explicit(&x->xfr_store_retry_at, now, memory_order_relaxed);
+      atomic_store_explicit(&x->xfr_store_retry, XFR_OUT_TRANSFERRED, memory_order_release);
+      ask_pass();
+    }
+    return;
+  }
+  after_refresh_pinned(st, (uint16_t)vid, e, XFR_OUT_TRANSFERRED, now);
+  atomic_store_explicit(&e->is_transferring, false, memory_order_release);
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */

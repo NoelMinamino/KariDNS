@@ -155,6 +155,75 @@ static void batch_begin(int fd, kdb_enc_t *e, uint64_t id, int kind) {
     ch_send(fd, e);
 }
 
+/* the summary of a zone in a batch (the directory entry the loader sends after CONFIG dir_only: serial, SOA timers, no data) */
+static void send_batch_summary(int fd, kdb_enc_t *e, const char *zone, uint32_t serial, int64_t sid) {
+    uint8_t dig[KDB_DIGEST_LEN] = { 0 };
+    kdb_enc_begin(e, KDB_T_ZONE_BEGIN);
+    kdb_enc_u16(e, 1, 0); kdb_enc_name(e, 2, zone); kdb_enc_i64(e, 3, sid); kdb_enc_u8(e, 4, KDB_ZK_PRIMARY);
+    kdb_enc_u32(e, 5, serial); kdb_enc_u32(e, 6, KDB_ZF_SUMMARY); kdb_enc_u64(e, 7, 0); kdb_enc_bytes(e, 8, dig, sizeof(dig));
+    kdb_enc_u32(e, 12, 4444); kdb_enc_u32(e, 13, 555); kdb_enc_u32(e, 14, 66666);
+    kdb_enc_end(e);
+    kdb_enc_begin(e, KDB_T_ZONE_END);
+    kdb_enc_u64(e, 1, 0);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+}
+
+/* (round 3, EXTRA-1) a secondary (SLAVE) zone of a batch: no data, its masters in the settings */
+static void send_secondary(int fd, kdb_enc_t *e, const char *zone, int64_t sid) {
+    uint8_t dg[KDB_DIGEST_LEN];
+    memset(dg, 0xCD, sizeof(dg));
+    kdb_enc_begin(e, KDB_T_ZONE_BEGIN);
+    kdb_enc_u16(e, 1, 0); kdb_enc_name(e, 2, zone); kdb_enc_i64(e, 3, sid); kdb_enc_u8(e, 4, KDB_ZK_SECONDARY);
+    kdb_enc_u32(e, 5, 0); kdb_enc_u32(e, 6, 0); kdb_enc_u64(e, 7, 0); kdb_enc_bytes(e, 8, dg, sizeof(dg));
+    kdb_enc_str(e, 9, "masters { 192.0.2.1; };");
+    kdb_enc_end(e);
+    ch_send(fd, e);
+    kdb_enc_begin(e, KDB_T_ZONE_END);
+    kdb_enc_u64(e, 1, 0);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+}
+
+/* (round 3, EXTRA-1) what happens to the primary between the copy of its data and the commit of the secondary (db_ingest_test_handover_hook), the first time: 1: an UPDATE holds its writer lock
+ * for 30 ms (another thread: the commit cannot close the entry now); 2: an UPDATE published a new version, serial 6 */
+static int g_ho_mode, g_ho_calls;
+static _Atomic int g_ho_held;
+static pthread_t g_ho_th;
+static void *ho_hold_thread(void *p) {
+    zone_db_entry_t *oe = p;
+    pthread_mutex_lock(&oe->writer_lock);
+    atomic_store(&g_ho_held, 1);
+    usleep(30000);
+    pthread_mutex_unlock(&oe->writer_lock);
+    return NULL;
+}
+/* the entry is closed to UPDATEs (evicted: written under its writer lock, read under it) */
+static bool entry_closed(zone_db_entry_t *oe) {
+    pthread_mutex_lock(&oe->writer_lock);
+    const bool c = oe->evicted;
+    pthread_mutex_unlock(&oe->writer_lock);
+    return c;
+}
+static void ho_hook(zone_db_entry_t *old) {
+    if (g_ho_calls++ != 0) return;
+    if (g_ho_mode == 1) {
+        if (pthread_create(&g_ho_th, NULL, ho_hold_thread, old) != 0) return;
+        for (int i = 0; i < 5000 && !atomic_load(&g_ho_held); i++) usleep(200);
+    } else {
+        zone_image_t *img = zone_img(old->domain, 6);
+        zone_version_t *nv = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+        if (!nv) {
+            free(img);
+            return;
+        }
+        pthread_mutex_lock(&old->writer_lock);
+        atomic_store(&old->serial, 6);
+        zone_install_version(old, nv, atomic_load(&old->rcu.active), false);
+        pthread_mutex_unlock(&old->writer_lock);
+    }
+}
+
 /* BATCH_END and the answers up to BATCH_RESULT */
 static void batch_end(int fd, kdb_enc_t *e, ch_t *mainc, uint64_t id, uint32_t nz, uint32_t ndel) {
     kdb_msg_t m;
@@ -460,6 +529,16 @@ static bool in_memory(const char *zone) {
     zref_t z;
     return zref_of(zone, &z) && z.entry != NULL;
 }
+/* (round 3 review, Low 1) an element of the store that a new element of the heap directory replaced (dbreg_commit_x()) waits in the attach table, out of the registry (DELETED), until the delta.
+ * true: the attach table has no element for zid (it went, or the delta came) or that one; *waits: it is there.  Read in a section: the ingest thread's delta may retire it meanwhile. */
+static bool sold_waits(uint32_t zid, const zdir_elem_t *old, bool *waits) {
+    rcu_aux_read_lock();
+    const zdir_elem_t *ae = dbdir()->attach_get(zid);
+    *waits = ae != NULL;
+    const bool ok = !ae || (ae == old && (ae->flags & ZDIR_F_DELETED));
+    rcu_aux_read_unlock();
+    return ok;
+}
 /* the zone is in the store and not in memory: the lookup says so, and no registry element is kept for it */
 static bool stored_only(const char *zone) {
     zref_t z;
@@ -723,6 +802,54 @@ static bool wk_wait_answer(wk_t *k, uint8_t *out, int *len, int ms) {
     return false;
 }
 
+/* an entry of the zone made from its record in the store, with the serial given (NULL: no record, no memory) */
+static zone_db_entry_t *entry_from_store(store_t *st, const char *zone, uint32_t serial) {
+    typedef struct { store_t *st; store_img_t img; } timg_t;
+    dbdir_rec_t rr;
+    if (!dbdir()->rec_get("default", zone, &rr) || rr.state != STORE_STATE_STORED) return NULL;
+    timg_t *ti = calloc(1, sizeof(*ti));
+    if (!ti) return NULL;
+    ti->st = st;
+    store_read_lock();
+    const int r = store_image_read(st, rr.zid, &ti->img);
+    store_read_unlock();
+    if (r != 0) { free(ti); return NULL; }
+    zone_db_entry_t *ne = db_ingest_new_entry("default", zone, NULL);
+    zone_version_t *nv = ne ? zone_version_new_ext((zone_image_t *)(uintptr_t)ti->img.data, ti->img.len, timg_free, ti) : NULL;
+    if (!nv) {
+        if (ne) free_zone_db_entry(ne);
+        timg_free(ti);
+        return NULL;
+    }
+    atomic_store_explicit(&ne->serial, serial, memory_order_relaxed);
+    zone_install_version(ne, nv, NULL, false);
+    return ne;
+}
+
+/* (round 3, rcu-log#2) the windows of dbreg_commit() between the store path's -2 and the registry lock: an attach makes the zone resident each time, and the second put of the store detaches it
+ * first, so that the one retry of the store path meets a resident element of the store again */
+static store_t *g_m2_st;
+static int g_m2_hooks, g_m2_attached, g_m2_puts, g_m2_detached;
+static void m2_hook(const char *view, const char *name) {
+    (void)view;
+    g_m2_hooks++;
+    dbdir_rec_t rec;
+    zone_db_entry_t *ent = entry_from_store(g_m2_st, name, 0);
+    if (ent && g_real_ops->rec_get("default", name, &rec)) {
+        atomic_store_explicit(&ent->serial, rec.serial, memory_order_relaxed);
+        if (dbreg_attach_store("default", name, &rec, ent, false, NULL, NULL) == DBREG_ATT_STARTED) {
+            g_m2_attached++;
+            return;
+        }
+    }
+    if (ent) free_zone_db_entry(ent);
+}
+static int m2_put(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid) {
+    (void)view; (void)entry; (void)source_id; (void)serial; (void)digest; (void)settings; (void)zid;
+    if (++g_m2_puts == 2 && dbreg_test_evict("default", zone)) g_m2_detached++;
+    return -ENOSPC;
+}
+
 static const char *g_self = "";
 extern _Atomic bool db_store_test_no_early_bulk;
 extern _Atomic bool db_store_test_no_tables_charge;
@@ -777,7 +904,7 @@ static int run_mode(const char *mode) {
     kdb_msg_t m;
     park_key_t k;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE | KDB_FEAT_BATCH_STATUS); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);       /* (round 3: BATCH_RESULT tag 7, the retry of a kept version) */
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_CONFIG);
@@ -1059,6 +1186,234 @@ static int run_mode(const char *mode) {
     CHECK(stored_only("a2.test."));                                          /* (the fetch that did not bring the zone leaves no element) */
     CHECK(attach_by_worker("a2.test.", &k) == 1);
 
+    /* -- (round 3, rcu-log#1) a summary while a fetch of a zone of the store is on its way (its element: ZDIR_K_STORED, LOADING, no entry).  With the store the store is the directory: a batch summary
+     *    is refused (the genuine loader sends none, CONFIG dir_only is not set), and dbreg_commit_cold() never queues an element of the store for the heap index.  Before, the element was queued in
+     *    rv->adds and freed by the fetch's end (dbreg_fetch_end()) while it was there: the next delta read it after the free. */
+    {
+        batch_begin(a[0], &e, 50, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "sm1.test.", 5, 0, 150);
+        batch_end(a[0], &e, &mainc, 50, 1, 0);
+        CHECK(in_memory("sm1.test.") && evict_zone("sm1.test.") && stored_only("sm1.test."));
+        CHECK(dbreg_cache_limit() != 0);                                     /* (the summary is refused for the store, not for want of memory-limit) */
+        CHECK(dbreg_fetch_begin("default", "sm1.test.") == DBREG_FETCH_STARTED);
+        uint8_t dg[32];
+        memset(dg, 5, sizeof(dg));
+        const int cc = dbreg_commit_cold("default", "sm1.test.", 150, 5, dg, NULL);
+        CHECK_MSG(cc == DBREG_COLD_RESIDENT && !(dbreg_test_flags("default", "sm1.test.") & ZDIR_F_QUEUED), "dbreg_commit_cold() of a stored element: %d, flags %#x", cc,
+                  (unsigned)dbreg_test_flags("default", "sm1.test."));
+        snapshot_apply_db_delta();                                           /* (the queue is empty before the element can go) */
+        batch_begin(a[0], &e, 51, KDB_BATCH_DIFF);
+        send_batch_summary(a[0], &e, "sm1.test.", 5, 150);
+        kdb_enc_begin(&e, KDB_T_BATCH_END);
+        kdb_enc_u64(&e, 1, 51); kdb_enc_u32(&e, 2, 1); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        int st_sum = -1;
+        while (ch_next(&mainc, &m, 5000) && m.type != KDB_T_BATCH_RESULT)
+            if (m.type == KDB_T_ZONE_RESULT && strcmp(m.u.zone_result.name, "sm1.test.") == 0) st_sum = m.u.zone_result.status;
+        CHECK_MSG(m.type == KDB_T_BATCH_RESULT && st_sum == KDB_ST_REJECTED && m.u.batch_result.n_rejected == 1 && m.u.batch_result.n_applied == 0,
+                  "a batch summary with the store: status %d, applied %u, rejected %u", st_sum, m.u.batch_result.n_applied, m.u.batch_result.n_rejected);
+        {   /* (round 3 review L1) the refusal is no verdict on the zone: the element of the fetch on its way stays (LOADING, so no second fetch), the good record is not marked refused */
+            dbdir_rec_t r1;
+            const bool hr = dbdir()->rec_get("default", "sm1.test.", &r1);
+            const int fb = dbreg_fetch_begin("default", "sm1.test.");          /* (BUSY: the fetch is still on its way; STARTED: its element was dropped, a second fetch would go out) */
+            CHECK_MSG(hr && !(r1.flags & STORE_F_REJECTED_NEW) && fb == DBREG_FETCH_BUSY,
+                      "the refused summary: record %d flags %#x, a new fetch of the zone %d (%d: busy)", hr, hr ? (unsigned)r1.flags : 0u, fb, DBREG_FETCH_BUSY);
+        }
+        snapshot_apply_db_delta();
+        dbreg_fetch_end("default", "sm1.test.");
+        snapshot_apply_db_delta();
+        CHECK(stored_only("sm1.test."));
+        CHECK(dbreg_delete("default", "sm1.test.", 150) == 1);              /* (the other parts of this test count the zones a0..a7) */
+        wait_retired();
+    }
+    /* -- (round 3, rcu-log#1, the delete sibling) the same commit, then the zone is deleted before the next delta (no fault needed): dbreg_delete_store() freed the element of the fetch at once
+     *    while rv->adds still held it, and the delta read it (ASan: heap-use-after-free in dplan_db()).  Now the summary is refused and nothing of the store is in the queue. */
+    {
+        batch_begin(a[0], &e, 52, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "sm2.test.", 5, 0, 151);
+        batch_end(a[0], &e, &mainc, 52, 1, 0);
+        CHECK(in_memory("sm2.test.") && evict_zone("sm2.test."));
+        CHECK(dbreg_fetch_begin("default", "sm2.test.") == DBREG_FETCH_STARTED);
+        uint8_t dg2[32];
+        memset(dg2, 5, sizeof(dg2));
+        const int cc2 = dbreg_commit_cold("default", "sm2.test.", 151, 5, dg2, NULL);   /* (the commit the summary made before the fix: the element of the fetch was queued) */
+        CHECK(cc2 == DBREG_COLD_RESIDENT);
+        CHECK_MSG(!(dbreg_test_flags("default", "sm2.test.") & ZDIR_F_QUEUED), "the element of the store is queued for the heap index: %#x", (unsigned)dbreg_test_flags("default", "sm2.test."));
+        CHECK(dbreg_delete("default", "sm2.test.", 151) == 1);
+        snapshot_apply_db_delta();                                           /* (before the fix: the delta read the freed element here) */
+        dbreg_fetch_end("default", "sm2.test.");
+        wait_retired();
+        zref_t zs;
+        CHECK(!zref_of("sm2.test.", &zs));
+    }
+    /* -- (round 3, H3-1, the defence) an element of the store in the queue of the heap directory's index is a bug (no path queues one now): were it there, the store's paths that free an
+     *    element (the detach of an eviction, the delete) leave it to the queue, say so in the log, and the queue's end retires it (before: freed at once while rv->adds held it, and the delta read it) */
+    {
+        batch_begin(a[0], &e, 53, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "h31.test.", 5, 0, 171);
+        batch_end(a[0], &e, &mainc, 53, 1, 0);
+        CHECK(in_memory("h31.test."));
+        const uint64_t d0 = dbreg_test_queued_defers();
+        CHECK(dbreg_test_queue_elem("default", "h31.test."));
+        const bool ev = dbreg_test_evict("default", "h31.test.");
+        const uint64_t d1 = dbreg_test_queued_defers();
+        CHECK_MSG(!ev && d1 == d0 + 1 && in_memory("h31.test."), "a queued element of the store: evicted %d (want 0), the defers %llu -> %llu", ev, (unsigned long long)d0, (unsigned long long)d1);
+        CHECK(dbreg_delete("default", "h31.test.", 171) == 1);
+        const uint64_t d2 = dbreg_test_queued_defers();
+        CHECK_MSG(d2 == d1 + 1, "the delete of a queued element of the store: the defers %llu -> %llu", (unsigned long long)d1, (unsigned long long)d2);
+        snapshot_apply_db_delta();                                           /* (before the fix: the delta read the element the delete freed) */
+        wait_retired();
+        zref_t zq;
+        CHECK(!zref_of("h31.test.", &zq) && dbreg_lookup_entry("default", "h31.test.") == NULL);
+    }
+    /* -- (round 3, review M1) a primary of the store that is in memory becomes a secondary (domains.type): the heap directory does not take the element of the store (it was queued in rv->adds
+     *    while it was still in the attach table, and the delete below freed it there: ASan, heap-use-after-free in dplan_db()).  The secondary is a new element of the heap directory; the
+     *    element of the store leaves the registry and (review Low 1) waits in the attach table for the delta, or for the delete, which takes it at once. */
+    {
+        batch_begin(a[0], &e, 54, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "sm3.test.", 5, 0, 152);
+        batch_end(a[0], &e, &mainc, 54, 1, 0);
+        zref_t z3;
+        CHECK(in_memory("sm3.test.") && zref_of("sm3.test.", &z3) && z3.zid != ZREF_NOZID && dbdir()->attach_get(z3.zid) != NULL);
+        batch_begin(a[0], &e, 55, KDB_BATCH_DIFF);
+        uint8_t dg3[KDB_DIGEST_LEN];
+        memset(dg3, 0xCD, sizeof(dg3));
+        kdb_enc_begin(&e, KDB_T_ZONE_BEGIN);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "sm3.test."); kdb_enc_i64(&e, 3, 152); kdb_enc_u8(&e, 4, KDB_ZK_SECONDARY);
+        kdb_enc_u32(&e, 5, 0); kdb_enc_u32(&e, 6, 0); kdb_enc_u64(&e, 7, 0); kdb_enc_bytes(&e, 8, dg3, sizeof(dg3));
+        kdb_enc_str(&e, 9, "masters { 192.0.2.1; };");
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        kdb_enc_begin(&e, KDB_T_ZONE_END);
+        kdb_enc_u64(&e, 1, 0);
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        batch_end(a[0], &e, &mainc, 55, 1, 0);
+        zone_db_entry_t *se = dbreg_lookup_entry("default", "sm3.test.");
+        const bool sec = se && se->is_secondary;
+        bool w3 = false;
+        const bool ok3 = sold_waits(z3.zid, z3.el, &w3);
+        CHECK_MSG(sec && ok3, "a primary of the store turned secondary: secondary %d, the attach table has the old element of the store, out of the registry, until the delta %d (it waits %d; flags %#x)",
+                  sec, ok3, w3, (unsigned)dbreg_test_flags("default", "sm3.test."));
+        CHECK(dbreg_delete("default", "sm3.test.", 152) == 1);
+        CHECK(dbdir()->attach_get(z3.zid) == NULL);                          /* (round 3 review, Low 1: the element that waited for the delta goes with the deleted zone, at once) */
+        snapshot_apply_db_delta();                                           /* (before the fix: the delta read the freed element here) */
+        wait_retired();
+        CHECK(!in_memory("sm3.test.") && dbreg_lookup_entry("default", "sm3.test.") == NULL);
+    }
+    /* -- (round 3, EXTRA-1) a primary of the store that is in memory becomes a secondary (domains.type MASTER -> SLAVE, a batch through the ingest thread): the new secondary entry starts with a copy
+     *    of the data the primary served, so a reader that asks all the time is answered through the commit, the delta and after it (before: the secondary entry was empty, and from the delta
+     *    on the zone was not answered at all, DNS_NR_DROP, until its first transfer).  Its serial and timers are the SOA's, the expire clock starts at the change, the first refresh is due at
+     *    once and asks for the whole zone; the old entry is closed to UPDATEs.  The transfer that does not come: the expire deadline passes, and the zone answers SERVFAIL, or with
+     *    serve-stale its data (RFC 8767), as any secondary. */
+    {
+        batch_begin(a[0], &e, 57, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "sm4.test.", 5, 0, 153);
+        batch_end(a[0], &e, &mainc, 57, 1, 0);
+        zref_t z4;
+        CHECK(in_memory("sm4.test.") && zref_of("sm4.test.", &z4) && z4.zid != ZREF_NOZID && dbdir()->attach_get(z4.zid) == z4.el);
+        zone_db_entry_t *old4 = dbreg_pin_entry("default", "sm4.test.");    /* (held by the test: its mark is read after the change) */
+        CHECK(old4 != NULL && !entry_closed(old4));
+        atomic_store(&g_rd_stop, false);
+        atomic_store(&g_rd_ok, 0);
+        atomic_store(&g_rd_gone, 0);
+        atomic_store(&g_rd_bad, 0);
+        atomic_store(&g_rd_pause_us, 0);
+        pthread_t rt4;
+        CHECK(pthread_create(&rt4, NULL, reader_thread, (void *)"www.sm4.test.") == 0);
+        for (int i = 0; i < 2000 && atomic_load(&g_rd_ok) < 20; i++) usleep(1000);
+        const uint64_t ok_before = atomic_load(&g_rd_ok);
+        zone_db_snapshot_t *s4 = atomic_load(&g_zone_db_active);
+        const time_t t4 = time(NULL);
+        batch_begin(a[0], &e, 58, KDB_BATCH_DIFF);
+        send_secondary(a[0], &e, "sm4.test.", 153);
+        batch_end(a[0], &e, &mainc, 58, 1, 0);
+        for (int i = 0; i < 2000 && atomic_load(&g_zone_db_active) == s4; i++) {      /* (the delta that publishes the new element: the ingest thread's, or this one) */
+            snapshot_apply_db_delta();
+            usleep(1000);
+        }
+        const uint64_t ok_pub = atomic_load(&g_rd_ok);
+        for (int i = 0; i < 3000 && atomic_load(&g_rd_ok) < ok_pub + 50; i++) usleep(1000);   /* (the reader asks the published snapshot) */
+        atomic_store(&g_rd_stop, true);
+        pthread_join(rt4, NULL);
+        const uint64_t ok4 = atomic_load(&g_rd_ok), gone4 = atomic_load(&g_rd_gone), bad4 = atomic_load(&g_rd_bad);
+        printf("  EXTRA-1: a primary turned secondary: %llu answers before the change, %llu after the publication, %llu not answered, %llu wrong\n", (unsigned long long)ok_before,
+               (unsigned long long)(ok4 - ok_pub), (unsigned long long)gone4, (unsigned long long)bad4);
+        CHECK_MSG(atomic_load(&g_zone_db_active) != s4 && ok_before >= 20 && ok4 >= ok_pub + 50 && gone4 == 0 && bad4 == 0,
+                  "the zone was not answered while it turned secondary: %llu not answered, %llu wrong, %llu after the publication", (unsigned long long)gone4,
+                  (unsigned long long)bad4, (unsigned long long)(ok4 - ok_pub));
+        zref_t n4;
+        const bool f4 = zref_of("sm4.test.", &n4);
+        zone_db_entry_t *ne4 = f4 ? n4.entry : NULL;                          /* (the registry's: nothing deletes it before the end of this block) */
+        const zone_version_t *v4 = ne4 ? atomic_load(&ne4->rcu.active) : NULL;
+        const zone_x_t *x4 = ne4 ? zone_x(ne4) : NULL;
+        const time_t lok4 = ne4 ? atomic_load(&ne4->last_successful_transfer) : 0;
+        CHECK_MSG(ne4 && ne4->is_secondary && n4.el && !(n4.el->kind & ZDIR_K_STORED) && v4 && v4->image && v4->image->n_rrs > 0 && atomic_load(&ne4->serial) == 5 &&
+                  atomic_load(&ne4->refresh) == 3600 && atomic_load(&ne4->retry) == 600 && atomic_load(&ne4->expire) == 86400 && atomic_load(&ne4->expire_at) == 0 &&
+                  lok4 >= t4 && lok4 <= time(NULL) && atomic_load(&ne4->refresh_now) && x4 && atomic_load(&x4->xfr_axfr_once) && atomic_load(&x4->xfr_take_any_serial) && dbdir()->attach_get(z4.zid) == NULL,
+                  "the secondary after the delta: entry %d, secondary %d, data %d, serial %u, timers %u/%u/%u, expire_at %lld, last ok %lld (change at %lld), refresh now %d, AXFR once %d, any serial %d, the old element in the table %d",
+                  ne4 != NULL, ne4 && ne4->is_secondary, v4 && v4->image && v4->image->n_rrs > 0, ne4 ? (unsigned)atomic_load(&ne4->serial) : 0u,
+                  ne4 ? (unsigned)atomic_load(&ne4->refresh) : 0u, ne4 ? (unsigned)atomic_load(&ne4->retry) : 0u, ne4 ? (unsigned)atomic_load(&ne4->expire) : 0u,
+                  ne4 ? (long long)atomic_load(&ne4->expire_at) : -1LL, (long long)lok4, (long long)t4, ne4 && atomic_load(&ne4->refresh_now), x4 && atomic_load(&x4->xfr_axfr_once), x4 && atomic_load(&x4->xfr_take_any_serial),
+                  dbdir()->attach_get(z4.zid) != NULL);
+        CHECK_MSG(old4 && entry_closed(old4), "the primary's entry is not closed to UPDATEs (an UPDATE of the window would be lost)");
+        if (old4) xfr_entry_release(old4);
+        if (ne4) {
+            /* no transfer comes (the masters are not reachable): once the expire deadline has passed, SERVFAIL; with serve-stale the data (RFC 8767 §4, no secondary-stale-max) */
+            CHECK(zone_expire_deadline(ne4) == lok4 + 86400);
+            atomic_store(&ne4->last_successful_transfer, time(NULL) - 86400 - 10);
+            uint8_t out4[1232];
+            const bool ss0 = cfg.serve_stale;
+            cfg.serve_stale = false;
+            const int rl1 = ask_engine(&g_wctx, &g_cc, "www.sm4.test.", 1, out4);
+            const int rc1 = rl1 > 12 ? (out4[3] & 0x0F) : -1;
+            cfg.serve_stale = true;
+            const int rl2 = ask_engine(&g_wctx, &g_cc, "www.sm4.test.", 1, out4);
+            const int rc2 = rl2 > 12 ? (out4[3] & 0x0F) : -1, an2 = rl2 > 12 ? ((out4[6] << 8) | out4[7]) : -1;
+            cfg.serve_stale = ss0;
+            CHECK_MSG(rc1 == 2 && rc2 == 0 && an2 == 1, "the expired secondary: rcode %d without serve-stale (want 2), rcode %d and %d answers with it (want 0, 1)", rc1, rc2, an2);
+        }
+        CHECK(dbreg_delete("default", "sm4.test.", 153) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+        CHECK(!in_memory("sm4.test.") && dbreg_lookup_entry("default", "sm4.test.") == NULL);
+    }
+    /* -- (round 3, EXTRA-1) the same change while the primary is being changed.  1: an UPDATE holds the primary's writer lock between the copy and the commit: the commit is put off (before:
+     *    the old entry was left open when its lock was busy, and an UPDATE then went into an entry that goes, told NOERROR); 2: an UPDATE published a new version of the primary after the
+     *    copy: the commit is refused and the secondary is made again from the new version (serial 6, not 5) */
+    for (int mode = 1; mode <= 2; mode++) {
+        char zn[32];
+        snprintf(zn, sizeof(zn), "sm%d.test.", 4 + mode);
+        batch_begin(a[0], &e, 59 + 2 * (uint64_t)mode, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, zn, 5, 0, 153 + mode);
+        batch_end(a[0], &e, &mainc, 59 + 2 * (uint64_t)mode, 1, 0);
+        zone_db_entry_t *old5 = dbreg_pin_entry("default", zn);
+        CHECK(old5 != NULL && in_memory(zn));
+        const uint64_t b0 = atomic_load(&db_ingest_test_handover_busy);
+        g_ho_mode = mode;
+        g_ho_calls = 0;
+        atomic_store(&g_ho_held, 0);
+        atomic_store(&db_ingest_test_handover_hook, ho_hook);
+        batch_begin(a[0], &e, 60 + 2 * (uint64_t)mode, KDB_BATCH_DIFF);
+        send_secondary(a[0], &e, zn, 153 + mode);
+        batch_end(a[0], &e, &mainc, 60 + 2 * (uint64_t)mode, 1, 0);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        if (mode == 1) pthread_join(g_ho_th, NULL);
+        snapshot_apply_db_delta();
+        zone_db_entry_t *ne5 = dbreg_lookup_entry("default", zn);
+        const uint64_t busy = atomic_load(&db_ingest_test_handover_busy) - b0;
+        printf("  EXTRA-1 (%s): the commit was put off %llu time(s), copies %d, the secondary's serial %u\n", mode == 1 ? "the writer lock held" : "a version after the copy",
+               (unsigned long long)busy, g_ho_calls, ne5 ? (unsigned)atomic_load(&ne5->serial) : 0u);
+        CHECK_MSG(ne5 && ne5->is_secondary && busy >= 1 && g_ho_calls >= 2 && atomic_load(&ne5->serial) == (mode == 1 ? 5u : 6u) && old5 && entry_closed(old5),
+                  "%s: secondary %d, put off %llu, copies %d, serial %u (want %u), the old entry closed %d", zn, ne5 && ne5->is_secondary, (unsigned long long)busy, g_ho_calls,
+                  ne5 ? (unsigned)atomic_load(&ne5->serial) : 0u, mode == 1 ? 5u : 6u, old5 && entry_closed(old5));
+        if (old5) xfr_entry_release(old5);
+        CHECK(dbreg_delete("default", zn, 153 + mode) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+    }
+
     /* -- (M2 of the review of S5 + S6) the scrub finds the image of a zone that is attached damaged.  In MAP mode the zone serves the pages of the segment: it is taken out of memory, the record is KNOWN, and the zone is read from
      *    the database again (the answers are the ones it had).  In COPY mode the zone has a copy of its own and stays. */
     {
@@ -1258,6 +1613,49 @@ static int run_mode(const char *mode) {
             CHECK(atomic_load(&g_bh_arm) == 0);                                      /* (the hook changed the record of the job) */
             CHECK(in_memory("a2.test.") && cs1.attach_ok == cs0.attach_ok + 1);     /* (attached by the second try, counted once) */
         }
+        {
+            /* (round 3, db-store#1) the cell read again is another zone's now, one whose name has the same length (a3.test. for a2.test.): it is not attached under this name (before: the view
+             * and the length matched, the image of a3 failed the apex check of a2, "damaged", and a2 was asked for again); the same for an attach by name with a zone id the caller read */
+            CHECK(evict_zone("a2.test.") && !in_memory("a2.test."));
+            zref_t z3;
+            dbdir_rec_t r2;
+            bool h3 = false;
+            static const char *const other[] = { "a3.test.", "a4.test.", "a5.test.", "a6.test.", "a7.test.", "a1.test." };      /* (a zone of the store whose name has the length of a2's) */
+            for (size_t o = 0; o < sizeof(other) / sizeof(other[0]) && !h3; o++) h3 = zref_of(other[o], &z3) && z3.zid != ZREF_NOZID;
+            const bool h2 = dbdir()->rec_get("default", "a2.test.", &r2);
+            CHECK_MSG(h3 && h2 && r2.state == STORE_STATE_STORED && z3.zid != r2.zid, "other zone: %d zid %u; a2: %d state %d", h3, (unsigned)z3.zid, h2, h2 ? (int)r2.state : -1);
+            db_store_counters_t cs0, cs1;
+            db_store_counters(&cs0);
+            atomic_store(&db_store_test_stale_zid, z3.zid);
+            atomic_store(&g_bh_arm, 1);
+            db_store_test_batch_hook = batch_stale_hook;
+            drain_wakes();
+            CHECK(attach_request("a2.test."));
+            const bool freq = ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ;
+            db_store_test_batch_hook = NULL;
+            atomic_store(&db_store_test_stale_zid, 0);
+            db_store_counters(&cs1);
+            printf("  db-store#1: the other zone %s (zid %u); fetch asked %d (%s); attach ok %llu->%llu, stale %llu->%llu, damaged %llu->%llu, missing %llu->%llu, resident %llu->%llu, fallback %llu->%llu, in memory %d\n",
+                   zref_name(&z3), (unsigned)z3.zid, freq, freq ? m.u.fetch_req.name : "-", (unsigned long long)cs0.attach_ok, (unsigned long long)cs1.attach_ok,
+                   (unsigned long long)cs0.attach_stale, (unsigned long long)cs1.attach_stale, (unsigned long long)cs0.attach_damaged, (unsigned long long)cs1.attach_damaged,
+                   (unsigned long long)cs0.attach_missing, (unsigned long long)cs1.attach_missing, (unsigned long long)cs0.attach_resident, (unsigned long long)cs1.attach_resident,
+                   (unsigned long long)cs0.attach_fallback, (unsigned long long)cs1.attach_fallback, in_memory("a2.test."));
+            CHECK(freq && strcmp(m.u.fetch_req.name, "a2.test.") == 0);   /* (the fallback: the zone is read from the database) */
+            CHECK_MSG(cs1.attach_damaged == cs0.attach_damaged, "the record of another zone was taken for a2.test.: damaged %llu -> %llu",
+                      (unsigned long long)cs0.attach_damaged, (unsigned long long)cs1.attach_damaged);
+            send_zone(f[0], &e, "a2.test.", r2.serial, m.u.fetch_req.request_id, r2.source_id);
+            CHECK(wake_for("a2.test.", &k, 5000) && !k.failed);
+            for (int i = 0; i < 200 && !in_memory("a2.test."); i++) usleep(10000);
+            CHECK(in_memory("a2.test."));
+            CHECK(evict_zone("a2.test."));
+            db_store_counters(&cs0);
+            db_store_test_attach_zid("default", "a2.test.", z3.zid);
+            db_store_counters(&cs1);
+            CHECK_MSG(cs1.attach_damaged == cs0.attach_damaged && cs1.attach_missing == cs0.attach_missing + 1 && !in_memory("a2.test."),
+                      "attach by name with another zone's id: damaged %llu -> %llu, missing %llu -> %llu", (unsigned long long)cs0.attach_damaged,
+                      (unsigned long long)cs1.attach_damaged, (unsigned long long)cs0.attach_missing, (unsigned long long)cs1.attach_missing);
+            CHECK(attach_by_worker("a2.test.", &k) == 1);                    /* (the zone is as it was) */
+        }
     }
 
     /* -- the commit of an attach is conditional: a delete that comes after the record was read wins, nothing is made */
@@ -1399,6 +1797,79 @@ static int run_mode(const char *mode) {
             CHECK(in_memory("a0.test."));
             snap0 = atomic_load(&g_zone_db_active);
         }
+    }
+
+    /* -- (round 3, rcu-log#2, the deciding test) two puts of the store fail, and in each window between the store path's -2 and the registry lock an attach makes the zone resident (the second
+     *    time after the second put detached it): the one retry of the store path meets a resident element of the store again.  The heap path must not take it (it would queue an element of
+     *    the store for the heap index, and the detach that follows frees it while queued): the version is refused, the zone keeps the one it has. */
+    {
+        dbdir_rec_t rr;
+        CHECK(in_memory("a0.test.") && evict_zone("a0.test.") && dbdir()->rec_get("default", "a0.test.", &rr) && rr.state == STORE_STATE_STORED);
+        zone_db_entry_t *ne = entry_from_store(st, "a0.test.", rr.serial + 1);
+        CHECK(ne != NULL);
+        if (ne) {
+            g_m2_st = st;
+            g_m2_hooks = g_m2_attached = g_m2_puts = g_m2_detached = 0;
+            g_real_ops = atomic_load(&g_dbdir);
+            g_spy_ops = *g_real_ops;
+            g_spy_ops.put = m2_put;
+            atomic_store(&g_dbdir, &g_spy_ops);
+            dbreg_test_store_fallback_hook = m2_hook;
+            bool shd = false;
+            const int cr = dbreg_commit("default", "a0.test.", ne, true, rr.source_id, rr.serial + 1, rr.digest, &shd);
+            dbreg_test_store_fallback_hook = NULL;
+            atomic_store(&g_dbdir, g_real_ops);
+            const uint16_t fl = dbreg_test_flags("default", "a0.test.");
+            printf("  rcu-log#2: puts %d, windows %d, attaches %d, detaches %d; commit %d, flags %#x\n", g_m2_puts, g_m2_hooks, g_m2_attached, g_m2_detached, cr, (unsigned)fl);
+            CHECK(g_m2_puts == 2 && g_m2_hooks == 2 && g_m2_attached == 2 && g_m2_detached == 1);         /* (the precondition was reached) */
+            CHECK_MSG(!(fl & ZDIR_F_QUEUED), "an element of the store is queued for the heap index (flags %#x)", (unsigned)fl);
+            CHECK(cr == DBREG_COMMIT_KEPT && dbreg_lookup_entry("default", "a0.test.") != ne && in_memory("a0.test."));   /* (refused: the zone keeps the version of the record) */
+            snapshot_apply_db_delta();                                           /* (the queue is empty before anything can leave) */
+            if (cr != 0) free_zone_db_entry(ne);
+            wait_retired();
+            snap0 = atomic_load(&g_zone_db_active);
+        }
+        /* (round 3 review L2) the same through the ingest thread: the refusal is not "out of memory" and no verdict on the zone, which serves the version of its record (the registry does not
+         *  say "rejected" of it, its record is not marked) */
+        CHECK(in_memory("a0.test.") && evict_zone("a0.test.") && dbdir()->rec_get("default", "a0.test.", &rr) && rr.state == STORE_STATE_STORED);
+        g_m2_st = st;
+        g_m2_hooks = g_m2_attached = g_m2_puts = g_m2_detached = 0;
+        g_real_ops = atomic_load(&g_dbdir);
+        g_spy_ops = *g_real_ops;
+        g_spy_ops.put = m2_put;
+        atomic_store(&g_dbdir, &g_spy_ops);
+        dbreg_test_store_fallback_hook = m2_hook;
+        batch_begin(a[0], &e, 56, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "a0.test.", rr.serial + 1, 0, rr.source_id);
+        kdb_enc_begin(&e, KDB_T_BATCH_END);
+        kdb_enc_u64(&e, 1, 56); kdb_enc_u32(&e, 2, 1); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        int st_k = -1;
+        char why_k[160] = "";
+        while (ch_next(&mainc, &m, 5000) && m.type != KDB_T_BATCH_RESULT)
+            if (m.type == KDB_T_ZONE_RESULT && strcmp(m.u.zone_result.name, "a0.test.") == 0) {
+                st_k = m.u.zone_result.status;
+                snprintf(why_k, sizeof(why_k), "%.*s", m.u.zone_result.reason.p ? (int)m.u.zone_result.reason.len : 0, m.u.zone_result.reason.p ? m.u.zone_result.reason.p : "");
+            }
+        const int se_k = m.type == KDB_T_BATCH_RESULT ? (int)m.u.batch_result.store_error : -1;     /* (round 3, rcu-log#2: the loader is told to send the batch again) */
+        dbreg_test_store_fallback_hook = NULL;
+        atomic_store(&g_dbdir, g_real_ops);
+        dbreg_info_t inf;
+        memset(&inf, 0, sizeof(inf));
+        const int ni = dbreg_find_info("default", "a0.test.", &inf, 1);
+        dbdir_rec_t rk;
+        const bool hk = dbdir()->rec_get("default", "a0.test.", &rk);
+        printf("  rcu-log#2 through a batch: puts %d, windows %d, attaches %d; status %d (%s), last result %d, error \"%s\"\n", g_m2_puts, g_m2_hooks, g_m2_attached, st_k, why_k,
+               (int)inf.last_result, inf.error);
+        CHECK(g_m2_puts == 2 && g_m2_hooks == 2 && g_m2_attached == 2);
+        CHECK_MSG(se_k == EAGAIN, "a kept version: BATCH_RESULT tag 7 is %d (want EAGAIN %d: the loader sends the change again)", se_k, EAGAIN);
+        CHECK_MSG(st_k == KDB_ST_REJECTED && strstr(why_k, "out of memory") == NULL && ni == 1 && inf.last_result == DBREG_APPLIED && inf.error[0] == '\0' && hk &&
+                  !(rk.flags & STORE_F_REJECTED_NEW) && in_memory("a0.test."),
+                  "a version the store could not take while the zone is in memory from the store: status %d \"%s\", last result %d, error \"%s\"", st_k, why_k, (int)inf.last_result, inf.error);
+        snapshot_apply_db_delta();
+        wait_retired();
+        snap0 = atomic_load(&g_zone_db_active);
     }
 
     /* -- a record whose image has the right checksum and a wrong structure (a forgery: the checksum is not keyed) is not served: it is found invalid at the attach */
@@ -1582,6 +2053,109 @@ static int run_mode(const char *mode) {
         CHECK(find_calls_for(dv, "www.c.dsp.test.", &z) == 1 && z.entry);
         atomic_store(&g_dbdir, g_real_ops);
         release_zone_snapshot(sn);
+    }
+
+    /* -- (round 3, EXTRA-2) the zone of karidns.conf that hid static.test. (a zone of the store, in memory, out of the attach table) leaves the configuration: the zone of the store is put back
+     *    in the attach table and answered (before: it stayed in memory, found by no query, never taken out; every query parked for an attach the registry answered "resident").  No room in the
+     *    table: it leaves memory and is attached from its record by the next query.  The configuration comes back: the zone of karidns.conf wins again. */
+    {
+        static server_config_t cfgx;
+        char confx[2048];
+        snprintf(confx, sizeof(confx),
+                 "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                 "store-threads 2; }; };\n"
+                 "view \"default\" { match-clients { any; }; zone \"cat.test\" { type master; file \"%s/cat.zone\"; catalog-zone yes; }; };\n", sdir, mode, dir);
+        CHECK(parse_named_conf(confx, &cfgx) == 0);
+        dbdir_rec_t rs;
+        zone_db_entry_t *se = dbreg_lookup_entry("default", "static.test.");
+        CHECK(se != NULL && dbdir()->rec_get("default", "static.test.", &rs) && dbdir()->attach_get(rs.zid) == NULL);       /* (in memory, hidden: out of the table) */
+        for (int round = 0; round < 2; round++) {
+            if (round == 1) {                                                /* (again, with no room in the table: the zone leaves memory instead) */
+                batch_begin(a[0], &e, 26, KDB_BATCH_DIFF);
+                send_zone(a[0], &e, "static.test.", 4, 0, 150);                /* (a new version while it is hidden: out of the table again) */
+                CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_ZONE_RESULT && m.u.zone_result.status == KDB_ST_SHADOWED);
+                batch_end(a[0], &e, &mainc, 26, 1, 0);
+                se = dbreg_lookup_entry("default", "static.test.");
+                CHECK(se != NULL && dbdir()->attach_get(rs.zid) == NULL);
+                db_store_test_attach_reserve_fail = 1;
+            }
+            atomic_store_explicit(&g_config_db.active, &cfgx, memory_order_release);
+            rebuild_zone_db_from_config(&cfgx, false);
+            db_store_test_attach_reserve_fail = 0;
+            uint8_t outs[1232];
+            const zdir_elem_t *ae = dbdir()->attach_get(rs.zid);
+            const bool resident = dbreg_lookup_entry("default", "static.test.") != NULL;
+            int rl = ask_engine(&g_wctx, &g_cc, "www.static.test.", 1, outs);
+            if (round == 1 && rl == DNS_NR_DROP && attach_by_worker("static.test.", &k) == 1) rl = ask_engine(&g_wctx, &g_cc, "www.static.test.", 1, outs);
+            printf("  EXTRA-2 (%s): in the attach table %d, in memory %d, answer %d (rcode %d)\n", round == 0 ? "room" : "no room", ae != NULL, resident, rl, rl > 12 ? outs[3] & 0x0F : -1);
+            CHECK_MSG(round == 0 ? (ae != NULL && resident) : (ae == NULL && !resident),
+                      "the zone of the store shown again (%s): in the attach table %d, in memory %d", round == 0 ? "room" : "no room", ae != NULL, resident);
+            CHECK_MSG(rl > 12 && (outs[3] & 0x0F) == 0 && ((outs[6] << 8) | outs[7]) == 1, "static.test. is not answered from the store after its zone of karidns.conf left: %d", rl);
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            rebuild_zone_db_from_config(&cfg, false);
+            zref_t zs;
+            rcu_aux_read_lock();
+            const bool st_wins = zref_find_suffix(snapshot_find_view(acquire_zone_snapshot(), "default"), "www.static.test.", &zs) && zs.el && (zs.el->kind & ZDIR_K_STATIC);
+            rcu_aux_read_unlock();
+            CHECK(st_wins);
+        }
+    }
+    /* -- (round 3, the catalog sibling of EXTRA-2) a catalog member hides a zone of the store (D17-1); the member leaves (a catalog update): the zone of the store is never put in the index of
+     *    the heap directory (before: dplan of the catalog change put it there, and the delete of the store retired it while the index still had it), it is attached and answered */
+    {
+        static server_config_t cfgc;
+        char confc[2048];
+        snprintf(confc, sizeof(confc),
+                 "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                 "store-threads 2; }; };\n"
+                 "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; zone \"cat.test\" { type master; catalog-zone yes; }; };\n", sdir, mode);
+        CHECK(parse_named_conf(confc, &cfgc) == 0);
+        atomic_store_explicit(&g_config_db.active, &cfgc, memory_order_release);
+        rebuild_zone_db_from_config(&cfgc, false);
+        const zone_config_t *catcfg = NULL;
+        for (view_config_t *v = cfgc.views; v; v = v->next)
+            for (zone_config_t *zc = v->zones; zc; zc = zc->next)
+                if (zc->is_catalog) catcfg = zc;
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        zone_db_entry_t *cat = find_zone_exact_in_view(snapshot_find_view(s, "default"), "cat.test.");
+        release_zone_snapshot(s);
+        CHECK(cat != NULL && catcfg != NULL);
+        batch_begin(a[0], &e, 27, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "cm1.test.", 3, 0, 170);
+        batch_end(a[0], &e, &mainc, 27, 1, 0);
+        dbdir_rec_t rc1;
+        CHECK(dbreg_lookup_entry("default", "cm1.test.") != NULL && dbdir()->rec_get("default", "cm1.test.", &rc1));
+        catalog_member_id_t *one = calloc(1, sizeof(*one));
+        CHECK(one != NULL);
+        snprintf(one->unique_id, sizeof(one->unique_id), "u1");
+        snprintf(one->domain, sizeof(one->domain), "cm1.test.");
+        CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one, 1) != NULL);       /* (the member comes: the zone of the store is hidden) */
+        s = acquire_retained_zone_snapshot();
+        zone_db_entry_t *mem = find_zone_exact_in_view(snapshot_find_view(s, "default"), "cm1.test.");
+        release_zone_snapshot(s);
+        CHECK(mem && mem->is_catalog_member);
+        catalog_member_id_t *none = calloc(1, sizeof(*none));
+        CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL);   /* (the member leaves) */
+        s = acquire_retained_zone_snapshot();
+        const zdir_elem_t *hx = zdir_find_exact(snapshot_find_view(s, "default"), "cm1.test.");          /* (the index of the heap directory alone) */
+        const bool hx_stored = hx && (hx->kind & ZDIR_K_STORED);
+        release_zone_snapshot(s);
+        const zdir_elem_t *ae = dbdir()->attach_get(rc1.zid);
+        uint8_t outc[1232];
+        int rl = ask_engine(&g_wctx, &g_cc, "www.cm1.test.", 1, outc);
+        if (rl == DNS_NR_DROP && attach_by_worker("cm1.test.", &k) == 1) rl = ask_engine(&g_wctx, &g_cc, "www.cm1.test.", 1, outc);
+        printf("  catalog member gone: an element in the heap index %d (of the store %d), in the attach table %d, answer %d (rcode %d)\n", hx != NULL, hx_stored, ae != NULL, rl,
+               rl > 12 ? outc[3] & 0x0F : -1);
+        CHECK_MSG(hx == NULL, "the zone of the store that the member hid is in the index of the heap directory (of the store: %d)", hx_stored);
+        CHECK_MSG(rl > 12 && (outc[3] & 0x0F) == 0 && ((outc[6] << 8) | outc[7]) == 1, "cm1.test. is not answered from the store after its member left: %d", rl);
+        CHECK(dbreg_delete("default", "cm1.test.", 170) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+        s = acquire_retained_zone_snapshot();
+        CHECK(zdir_find_exact(snapshot_find_view(s, "default"), "cm1.test.") == NULL);        /* (before the fix: an element that was retired) */
+        release_zone_snapshot(s);
+        atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+        rebuild_zone_db_from_config(&cfg, false);
     }
 
     /* -- the first fill over the limit: the zone is in the store, and not kept in memory */
@@ -2639,7 +3213,7 @@ static zdir_elem_t *at_new(uint32_t zid) {
     el->zid = zid;
     return el;
 }
-static bool at_put(const dbdir_ops_t *ops, zdir_elem_t *el) { return ops->attach_reserve() && ops->attach_put(el); }
+static bool at_put(const dbdir_ops_t *ops, zdir_elem_t *el) { return ops->attach_reserve(1) && ops->attach_put(el); }
 static void at_rekey(zdir_elem_t *el, uint32_t zid) { __atomic_store_n(&el->zid, zid, __ATOMIC_RELAXED); }
 static bool at_wait_prep(const dbdir_ops_t *ops, bool on, int ms) {
     for (int t = 0; t < ms; t++) {
@@ -2931,7 +3505,7 @@ static int run_attab(const char *dir) {
         g_at_el[i] = el;
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        const bool ok = ops->attach_reserve() && ops->attach_put(el);
+        const bool ok = ops->attach_reserve(1) && ops->attach_put(el);
         clock_gettime(CLOCK_MONOTONIC, &b);
         if (!ok) CHECK(false);
         const int64_t d = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec);

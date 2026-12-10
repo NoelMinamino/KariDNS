@@ -70,7 +70,7 @@ static int g_checks = 0, g_failed = 0;
 
 static void test_state(void) {
   printf("[the state: encode / decode, refused garbage]\n");
-  xfr_state_t s = { .kind = XFR_K_MEMBER, .flags = XFR_SF_FAILED | XFR_SF_EXPIRE_OPT | XFR_SF_FROM_FILE | XFR_SF_RX_LOST, .primaries = 0xA1B2C3D4u,
+  xfr_state_t s = { .kind = XFR_K_MEMBER, .flags = XFR_SF_FAILED | XFR_SF_EXPIRE_OPT | XFR_SF_FROM_FILE | XFR_SF_RX_LOST | XFR_SF_ANY_SERIAL, .primaries = 0xA1B2C3D4u,
                     .identity = 0x0102030405060708ull, .last_ok = 4000000000u, .expire_delta = 14515200u, .last_attempt = 4000000100u, .rx_settings = 77 };
   uint8_t b[XFR_STATE_LEN];
   xfr_state_encode(&s, b);
@@ -88,7 +88,8 @@ static void test_state(void) {
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
   memcpy(g, b, sizeof(g)); g[1] = 6;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
-  memcpy(g, b, sizeof(g)); g[2] = 0x10;
+  CHECK_EQ(b[2], 0x1F);                                                   /* (round 3 P1-B: XFR_SF_ANY_SERIAL is a flag of the state) */
+  memcpy(g, b, sizeof(g)); g[2] = 0x20;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
   memcpy(g, b, sizeof(g)); g[3] = 1;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
@@ -1731,6 +1732,40 @@ static int lifed1(void) {
   (void)db_ingest_status("s1.test.", "v1", ds, sizeof(ds));
   CHECK(strstr(ds, "\n  Store: copy serial 10, ") != NULL && strstr(ds, "\n  Last-refresh: ") != NULL);
   if (!strstr(ds, "\n  Store: copy serial 10, ")) printf("%s", ds);
+  /* round 3 (P1-B): a database primary that became a secondary starts with a copy of the primary's data (serial 2026010110, xfr_take_any_serial); the copy is stored as the secondary's,
+   * with XFR_SF_ANY_SERIAL, under the key and identity of the SLAVE (life D2 restores it) */
+  {
+    const dz_t ho = { 0, "ho.test.", 512, KDB_ZK_SECONDARY };
+    db_batch(5, &ho, 1);
+    zone_db_entry_t *he = dent("v1", "ho.test.", 2000);
+    CHECK(he != NULL);
+    if (he) {
+      install(he, 2026010110u, XFR_ORIGIN_NONE, now, 0);
+      zone_x_t *hx = zone_x_need(he);
+      CHECK(hx != NULL);
+      if (hx) {
+        atomic_store(&hx->xfr_take_any_serial, true);
+        atomic_store(&hx->xfr_axfr_once, true);
+      }
+      xfr_store_counters_t h0 = ctr();
+      xfr_store_db_handover(he);
+      CHECK_EQ(ctr().puts, h0.puts + 1);
+      CHECK(!atomic_load(&he->is_transferring));
+      CHECK(drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s) && z.state == STORE_STATE_STORED && z.serial == 2026010110u);
+      CHECK((s.flags & XFR_SF_ANY_SERIAL) && !(s.flags & XFR_SF_RX_LOST) && s.identity == xfr_identity(XFR_K_DB_SLAVE, "ho.test.", "v1", NULL, 512));
+      /* a refresh holds the entry (is_transferring): the write is put off to the restore thread's pass, which writes it */
+      snapshot_apply_db_delta();                                         /* (the pass walks the published snapshot) */
+      atomic_store(&he->is_transferring, true);
+      CHECK(store_delete_name(db_store_handle(), (uint16_t)xfr_store_vid(), z.name, strlen(z.name)) == 0);
+      xfr_store_db_handover(he);
+      CHECK(hx && atomic_load(&hx->xfr_store_retry) == XFR_OUT_TRANSFERRED);
+      atomic_store(&he->is_transferring, false);
+      bool back = false;
+      for (int i = 0; i < 500 && !(back = drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s)); i++) usleep(10000);
+      CHECK(back && (s.flags & XFR_SF_ANY_SERIAL) && z.serial == 2026010110u);
+      nonstore("v1", "ho.test.", 512);
+    }
+  }
   damage_d("v1", "bad.test.");                                           /* (a bad checksum for the restart) */
   db_store_stop();
   return g_failed;
@@ -1784,6 +1819,21 @@ static int lifed2(void) {
   }
   CHECK(dent("v1", "kind.test.", 0) != ke);
   CHECK(drec_gone("v1", "kind.test.", 5000));
+  /* round 3 (P1-B): the copy of the primary's data is restored (no transfer came before the restart) and its first refresh is still an AXFR taken whatever its serial; that transfer
+   * clears the flag, in memory and in the stored state */
+  {
+    zone_db_entry_t *he = dent("v1", "ho.test.", 5000);
+    const zone_x_t *hx = he ? zone_x(he) : NULL;
+    CHECK(he && served_serial(he) == 2026010110u && hx && atomic_load(&hx->xfr_take_any_serial) && atomic_load(&hx->xfr_axfr_once));
+    if (he && hx) {
+      install(he, 100, XFR_ORIGIN_XFR, time(NULL), 0);                   /* (the masters' AXFR, serial 100 < 2026010110; handle_axfr_event() clears the two flags) */
+      atomic_store(&((zone_x_t *)hx)->xfr_axfr_once, false);
+      atomic_store(&((zone_x_t *)hx)->xfr_take_any_serial, false);
+      refresh_end(he, XFR_OUT_TRANSFERRED, time(NULL));
+      xfr_state_t hs;
+      CHECK(drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &hs) && z.serial == 100 && !(hs.flags & XFR_SF_ANY_SERIAL));
+    }
+  }
   /* the copies that have their zone are kept by the GC */
   const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
   if (o) o->rebuilt();

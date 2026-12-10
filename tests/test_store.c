@@ -70,6 +70,8 @@ static int g_checks, g_failed;
     printf("  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); fflush(stdout); } } while (0)
 #define CHECK_EQ(a, b) do { long long _a = (long long)(a), _b = (long long)(b); g_checks++; if (_a != _b) { g_failed++; \
     printf("  [FAIL] %s:%d: %s == %s (%lld vs %lld)\n", __FILE__, __LINE__, #a, #b, _a, _b); fflush(stdout); } } while (0)
+#define CHECK_MSG(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; \
+    printf("  [FAIL] %s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
 
 static char g_base[512];
 
@@ -5180,6 +5182,70 @@ static int scrub_validate(const void *img, size_t len, char *why, size_t n) {
   if (i == 9) { snprintf(why, n, "out of memory"); return -2; }       /* (0.7 review: no memory for the check is no verdict: zone 9 keeps its image) */
   return 0;
 }
+/* (round 3, store#2) the scrub's hook: the zone is deleted once, after its cell was read */
+static uint32_t g_scrub_del_zid;
+static int g_scrub_del_done;
+static void scrub_del_hook(store_t *s, uint32_t z) {
+  if (z != g_scrub_del_zid || g_scrub_del_done) return;
+  g_scrub_del_done = 1;
+  store_read_unlock();                                  /* (the scrub's read section: a writer may wait for the readers) */
+  if (store_delete(s, z) != 0) g_scrub_del_done = 2;
+  store_read_lock();
+}
+/* (round 3 review nit b, L3) writers in the middle of a change of zone g_mw_zid's index slot (a tombstone) while its cell is unchanged */
+static store_t *g_mw_s;
+static uint32_t g_mw_zid;
+static uint64_t g_mw_off, g_mw_val;
+static int g_mw_first, g_mw_second;
+static _Atomic int g_mw_written;
+static pthread_t g_mw_thr;
+static bool g_mw_started;
+static _Atomic int g_mw_waits;                         /* (round 3 review Low 3) the scrub found the slot changed and waits for the writer mutex: the first writer may finish */
+static void mw_written(void) { atomic_store(&g_mw_written, 1); }
+static bool mw_scrub_waits(void) { return atomic_load(&g_mw_waits) != 0; }
+static void scrub_mw_wait_hook(store_t *s, uint32_t z) {
+  (void)s;
+  if (z == g_mw_zid) atomic_store(&g_mw_waits, 1);
+}
+/* the first writer keeps its change until the scrub has seen it and waits for the mutex (a handshake, at most 10 s: a scrub that stalls longer than a fixed hold looked at the restored slot and
+ * never waited); the second holds its change 150 ms */
+static void *mw_thread(void *arg) {
+  const bool first = arg != NULL;
+  store_test_midwrite(g_mw_s, 3, g_mw_off, g_mw_val | 0xffffffffull, first ? 10000 : 150, first ? mw_scrub_waits : NULL, mw_written);
+  return NULL;
+}
+static bool mw_start(bool first) {
+  atomic_store(&g_mw_written, 0);
+  if (pthread_create(&g_mw_thr, NULL, mw_thread, first ? (void *)1 : NULL) != 0) return false;
+  g_mw_started = true;
+  return true;
+}
+/* the scrub read the cell: the first writer is in the middle of its change when the scrub looks the zone up */
+static void scrub_mw_hook(store_t *s, uint32_t z) {
+  (void)s;
+  if (z != g_mw_zid || g_mw_first) return;
+  store_read_unlock();
+  if (mw_start(true)) {
+    for (int i = 0; i < 2000 && !atomic_load(&g_mw_written); i++) usleep(1000);
+    g_mw_first = 1;
+    usleep(200000);                                     /* (round 3 review Low 3: a scrub that stalls here, as a loaded host makes it: longer than the fixed hold of 150 ms that the first writer had) */
+  }
+  store_read_lock();
+}
+/* the scrub waited for the first writer: a second one starts; whether it is in the middle of its change before the scrub looks again (it is when the scrub does not hold the writer mutex: 2) */
+static void scrub_mw_recheck_hook(store_t *s, uint32_t z) {
+  (void)s;
+  if (z != g_mw_zid || g_mw_second) return;
+  store_read_unlock();
+  pthread_join(g_mw_thr, NULL);
+  g_mw_started = false;
+  g_mw_second = 1;
+  if (mw_start(false)) {
+    for (int i = 0; i < 300 && !atomic_load(&g_mw_written); i++) usleep(1000);
+    if (atomic_load(&g_mw_written)) g_mw_second = 2;
+  }
+  store_read_lock();
+}
 static void test_scrub(int mode) {
   printf("[scrub: damaged image, structure check, damaged cell, index that does not lead to its zone (%s)]\n", mode == STORE_MODE_MAP ? "MAP" : "COPY");
   tdir_t d;
@@ -5255,6 +5321,48 @@ static void test_scrub(int mode) {
   CHECK(rep.repaired);
   CHECK(find_i(s, 0, 40) == zx);
   check_consistent(s, "scrub index");
+  /* (round 3, store#2) a zone deleted between the scrub's read of its cell and its index lookups is no broken index: no repair (before: counted, and store_repair() rebuilt the tables) */
+  g_scrub_del_zid = find_i(s, 0, 50);
+  g_scrub_del_done = 0;
+  CHECK(g_scrub_del_zid != STORE_NONE);
+  atomic_store(&store_test_scrub_hook, scrub_del_hook);
+  CHECK_EQ(store_scrub_run(s, &rep), 0);
+  atomic_store(&store_test_scrub_hook, NULL);
+  CHECK_EQ(g_scrub_del_done, 1);
+  CHECK_MSG(rep.bad_index == 0 && rep.bad_cells == 0 && !rep.repaired, "a concurrent delete: bad_index %llu, bad_cells %llu, repaired %d", (unsigned long long)rep.bad_index,
+            (unsigned long long)rep.bad_cells, rep.repaired);
+  CHECK_EQ(find_i(s, 0, 50), STORE_NONE);
+  CHECK(verify_i(s, 0, 51, 1));
+  check_consistent(s, "scrub and a delete");
+  /* (round 3 review nit b, L3) the cell is unchanged and the index slot is in the middle of a writer's change: the scrub waits for the writer and looks again holding the writer mutex.  A second
+   * writer that comes between the wait and the look (before: the look was made without the mutex) is not taken for a broken index either: no repair */
+  {
+    store_stats(s, &st);
+    g_mw_s = s;
+    g_mw_zid = find_i(s, 0, 60);
+    g_mw_off = UINT64_MAX;
+    for (uint64_t k = 0; k < st.ix_slots && g_mw_off == UINT64_MAX; k++) {
+      uint64_t v = store_test_peek(s, 3, k * 8);
+      if ((uint32_t)v == g_mw_zid) { g_mw_off = k * 8; g_mw_val = v; }
+    }
+    CHECK(g_mw_zid != STORE_NONE && g_mw_off != UINT64_MAX);
+    g_mw_first = g_mw_second = 0;
+    g_mw_started = false;
+    atomic_store(&g_mw_waits, 0);
+    atomic_store(&store_test_scrub_hook, scrub_mw_hook);
+    atomic_store(&store_test_scrub_wait_hook, scrub_mw_wait_hook);
+    atomic_store(&store_test_scrub_recheck_hook, scrub_mw_recheck_hook);
+    CHECK_EQ(store_scrub_run(s, &rep), 0);
+    atomic_store(&store_test_scrub_hook, NULL);
+    atomic_store(&store_test_scrub_wait_hook, NULL);
+    atomic_store(&store_test_scrub_recheck_hook, NULL);
+    if (g_mw_started) pthread_join(g_mw_thr, NULL);
+    CHECK_MSG(g_mw_first == 1 && atomic_load(&g_mw_waits) == 1 && g_mw_second >= 1 && rep.bad_index == 0 && rep.bad_cells == 0 && !rep.repaired,
+              "writers in the middle of a change: first %d, the scrub waited for it %d, second %d (2: before the scrub looked again); bad_index %llu, repaired %d", g_mw_first,
+              atomic_load(&g_mw_waits), g_mw_second, (unsigned long long)rep.bad_index, rep.repaired);
+    CHECK(find_i(s, 0, 60) == g_mw_zid && store_test_peek(s, 3, g_mw_off) == g_mw_val);
+    check_consistent(s, "scrub and writers in the middle of a change");
+  }
   CHECK_EQ(store_close(s), 0);
   tdir_free(&d);
 }
@@ -9720,8 +9828,9 @@ static void test_reserve_sizing(void) {
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (s) {
     store_stats(s, &st);
-    CHECK_EQ(st.reserve_zones, 3000);
-    CHECK_EQ(st.reserve_nx_bytes, 3000 * 32);
+    const uint64_t pg = (uint64_t)getpagesize();                                    /* (round 3, store#3: the reserves are whole pages) */
+    CHECK_EQ(st.reserve_zones, ((3000 * 64 + pg - 1) & ~(pg - 1)) / 64);
+    CHECK_EQ(st.reserve_nx_bytes, (3000 * 32 + pg - 1) & ~(pg - 1));
     CHECK_EQ(store_close(s), 0);
   }
   o.create = false;                                                                 /* (a store that was made small: the files hold a growth step already, the start reserves twice that) */
@@ -9740,13 +9849,18 @@ static void reserve_name(char *nm, size_t n, int i, bool lng) {
   if (lng) snprintf(nm, n, "long-name-of-a-zone-that-goes-to-nx-%06d.example.test", i);
   else snprintf(nm, n, "z%06d.example.test", i);
 }
-static void test_reserve_ceiling(bool lng) {
-  printf("[a table at its reserved address space (%s): the write is refused, loudly; the next start has room]\n", lng ? "long names, nx" : "zones, zt and zc");
+/* mz: store-max-zones.  (round 3, store#3) a value that is not a whole number of pages of zt / zc (64 bytes a zone) or nx (32): the reserves are whole pages, and the last growth is a growth, not an
+ * mmap() of 0 bytes (-EINVAL instead of the refusal with its log and counter) */
+static void test_reserve_ceiling(bool lng, uint32_t mz) {
+  printf("[a table at its reserved address space (%s, store-max-zones %u): the write is refused, loudly; the next start has room]\n", lng ? "long names, nx" : "zones, zt and zc", mz);
+  const uint64_t pg = (uint64_t)getpagesize();
+  const uint32_t rz = (uint32_t)((((uint64_t)mz * 64 + pg - 1) & ~(pg - 1)) / 64);       /* (the zones the rounded reserve holds) */
+  const uint64_t rnx = ((uint64_t)mz * 32 + pg - 1) & ~(pg - 1);
   tdir_t d;
   tdir_new(&d, lng ? "resv_nx" : "resv_zt");
   store_opts_t o;
   small_opts(&o);
-  o.max_zones = 1024;
+  o.max_zones = mz;
   o.log = log_cb;
   o.checkpoint_interval_ms = UINT32_MAX;
   o.scrub_interval_s = UINT32_MAX;
@@ -9755,7 +9869,11 @@ static void test_reserve_ceiling(bool lng) {
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (!s) { tdir_free(&d); return; }
   CHECK_EQ(store_view_add(s, "default"), 0);
-  CHECK(log_count(6, "address space reserved for the tables: 1024 zones (store-max-zones)") == 1);
+  {
+    char want[96];
+    snprintf(want, sizeof(want), "address space reserved for the tables: %u zones (store-max-zones)", rz);      /* (round 3 review: the zones of the rounded reserve) */
+    CHECK(log_count(6, want) == 1);
+  }
   uint8_t img[100];
   memset(img, 7, sizeof(img));
   int ok = 0, refused = 0;
@@ -9770,13 +9888,13 @@ static void test_reserve_ceiling(bool lng) {
   printf("  %d stored, %d refused\n", ok, refused);
   CHECK(refused > 0);
   CHECK(ok > 400);
-  CHECK(lng ? ok < 1024 : ok == 1024);
+  CHECK_MSG(lng ? ok < (int)rz : ok == (int)rz, "%d stored, the reserve holds %u zones", ok, rz);
   CHECK_EQ(ok + refused, 1100);
   store_stats_t st;
   store_stats(s, &st);
   CHECK(st.reserve_refused >= (uint64_t)refused);
-  CHECK_EQ(st.reserve_zones, 1024);
-  CHECK_EQ(st.reserve_nx_bytes, 1024 * 32);
+  CHECK_EQ(st.reserve_zones, rz);
+  CHECK_EQ(st.reserve_nx_bytes, rnx);
   CHECK_EQ(st.degraded_puts, 0);                                                    /* (no disk-full state: nothing is made KNOWN, the cleaner does not run) */
   CHECK_EQ(st.state & STORE_ST_DEGRADED_NOSPC, 0);
   CHECK(log_count(3, "store-max-zones") == 1);                                      /* (one ERROR a minute, not one for every zone) */
@@ -9815,7 +9933,7 @@ static void test_reserve_ceiling(bool lng) {
     CHECK_EQ(store_close(s), 0);
   }
   /* a store that holds more than the option reserves opens (it is the files that count) */
-  o.max_zones = 1024;
+  o.max_zones = mz;
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
   if (s) {
     store_stats(s, &st);
@@ -10314,6 +10432,42 @@ static void test_dx_pass(void) {
     check_consistent(s, "reopened");
     CHECK_EQ(store_close(s), 0);
   }
+  ix_knobs(false);
+  tdir_free(&d);
+}
+
+/* (round 3, store#1) the Bloom filter of the delta at its bound: past its count of keys a spill adds the run's keys to the filter in force.  Before, every spill past the count made a new filter of the
+ * same capped size and put every key of every run into it again (about 300 rebuilds of a 64 MiB filter over a 200M-hint fill at memory-limit 2G). */
+static void test_dx_bloom_cap(void) {
+  printf("[the delta's Bloom filter at its bound: made once, not again at every spill]\n");
+  ix_knobs(true);
+  atomic_store(&store_test_dx_bloom_cap, 4096u);      /* (3276 keys: the 6000 hints of the pass are far past it) */
+  tdir_t d;
+  tdir_new(&d, "dxbloom");
+  store_opts_t o;
+  bulk_opts(&o);
+  store_t *s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (!s) { atomic_store(&store_test_dx_bloom_cap, 0u); ix_knobs(false); tdir_free(&d); return; }
+  CHECK_EQ(store_view_add(s, "default"), 0);
+  CHECK_EQ(store_bulk_begin(s), 0);
+  store_bulk_phase(s, STORE_BULK_PASS);
+  const uint64_t b0 = atomic_load(&store_test_dbloom_builds);
+  const uint32_t N = 3000;
+  for (uint32_t i = 0; i < N; i++) CHECK_EQ(known_w(s, i, 1), 0);
+  CHECK(ix_wait(s, get_dx_settled, "the spills"));
+  store_stats_t st;
+  store_stats(s, &st);
+  const uint64_t builds = atomic_load(&store_test_dbloom_builds) - b0;
+  printf("  %llu spills, %llu merges, Bloom %llu bytes, %llu filters made\n", (unsigned long long)st.index_delta_spills, (unsigned long long)st.index_delta_merges,
+         (unsigned long long)st.index_delta_bloom_bytes, (unsigned long long)builds);
+  CHECK(st.index_delta_spills >= 20);
+  CHECK_EQ(st.index_delta_bloom_bytes, 4096);
+  CHECK_MSG(builds <= 2, "%llu filters made for %llu spills", (unsigned long long)builds, (unsigned long long)st.index_delta_spills);
+  CHECK_EQ(ix_unreached(s, 0, N), 0);                 /* (every zone is found: the bits of every run are in the one filter) */
+  CHECK_EQ(store_bulk_end(s, STORE_BULK_END_WAIT), 0);
+  CHECK_EQ(store_close(s), 0);
+  atomic_store(&store_test_dx_bloom_cap, 0u);
   ix_knobs(false);
   tdir_free(&d);
 }
@@ -11543,6 +11697,7 @@ int main(void) {
   if (WANT("ixsx")) {                                    /* (0.7: the index delta of a bulk pass and the file builder) */
     test_fence_search();
     test_dx_pass();
+    test_dx_bloom_cap();
     test_dx_name_reuse();
     test_dx_end_and_stop();
     test_dx_small();
@@ -11559,7 +11714,7 @@ int main(void) {
     test_dx_kill();
   }
   if (WANT("ixsx") || WANT("conc")) test_dx_conc();
-  if (WANT("reserve")) { test_reserve_sizing(); test_reserve_ceiling(false); test_reserve_ceiling(true); }
+  if (WANT("reserve")) { test_reserve_sizing(); test_reserve_ceiling(false, 1024); test_reserve_ceiling(true, 1024); test_reserve_ceiling(false, 1000); test_reserve_ceiling(true, 1000); }
   if (WANT("resident")) test_table_residency();
   if (WANT("bulk") || WANT("pairs")) { test_torn_pairs(true); test_torn_pairs(false); }
   if (WANT("clk")) {
