@@ -251,6 +251,8 @@ unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns);   /* fr
 void dq_hist_init(dq_hist_t *h);
 void dq_hist_add(dq_hist_t *h, uint64_t ns);
 void dq_hist_merge(dq_hist_t *d, const dq_hist_t *s);
+/* a + b, UINT64_MAX when it does not fit: the sums of ns and octets of several senders (tools#1) */
+uint64_t dq_sat_add(uint64_t a, uint64_t b);
 uint64_t dq_hist_pct(const dq_hist_t *h, double p);   /* the upper edge of the bucket the percentile falls in */
 size_t dq_hist_bucket(uint64_t ns);
 uint64_t dq_hist_bucket_hi(size_t idx);
@@ -423,6 +425,7 @@ typedef struct { char *verb; unsigned n; char *k[DQ_MSG_MAXKV], *v[DQ_MSG_MAXKV]
 int dq_msg_parse(char *buf, size_t len, dq_msg_t *m, char *err, size_t errlen);
 const char *dq_msg_get(const dq_msg_t *m, const char *key);
 bool dq_msg_u64(const dq_msg_t *m, const char *key, uint64_t *out);   /* decimal digits only, at most 2^58 */
+bool dq_msg_sum(const dq_msg_t *m, const char *key, uint64_t *out);   /* a sum of ns or octets: decimal digits, any 64-bit value (tools#1) */
 typedef struct { char *p; size_t len; bool ovf; } dq_msgb_t;           /* p: 4 bytes of length, then the lines */
 bool dq_msgb_init(dq_msgb_t *b, const char *verb);
 bool dq_msgb_kv(dq_msgb_t *b, const char *key, const char *val);
