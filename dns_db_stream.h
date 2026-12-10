@@ -53,7 +53,7 @@
  *   INVENTORY_REQ (2) no tags (empty body)
  *   BATCH_BEGIN (3)   1 batch_id u64 R | 2 kind u8 R (0 startup,1 full,2 diff,3 zone,4 auto) | 3 change_seq u64 R |
  *                     4 request_id u64 O (B6a: the batch answers that RELOAD_REQ; absent or 0 = not an answer)
- *   ZONE_BEGIN (4)    1 view view R | 2 zone name R | 3 source_id i64 R | 4 zone_kind u8 R (0 primary,1 secondary,
+ *   ZONE_BEGIN (4)    1 view view R | 2 zone name R | 3 source_id i64 R (above 0) | 4 zone_kind u8 R (0 primary,1 secondary,
  *                     2 catalog) | 5 serial u32 R | 6 flags u32 R (bit0 presigned, bit1 extended, bit2 tinydns, bit3 summary, bit4 image, bit5 signer-wait (0.7, KDB_ZF_SIGNER_WAIT); others 0) |
  *                     7 rr_count u64 R (primary: the RRs of the zone image, >= 1; secondary and catalog: 0, no data, B7b) | 8 digest bytes R (exactly 32) |
  *                     9 settings text<=65535 O | 10 profile str ne <=255 O |
@@ -86,8 +86,8 @@
  *                     size.  What is inside is the business of zone_image_validate_ex() (dns_zone_image.h), run by the Backend on the whole image.
  *   ZONE_END (6)      1 rr_count u64 R
  *   ZONE_ABORT (7)    1 reason str<=255 R
- *   ZONE_FAILED (8)   1 view view R | 2 zone name R | 3 source_id i64 R | 4 reason str<=255 R | 5 request_id u64 O (D1a: fetch stream only, required there)
- *   ZONE_DELETE (9)   1 view view R | 2 zone name R | 3 source_id i64 R
+ *   ZONE_FAILED (8)   1 view view R | 2 zone name R | 3 source_id i64 R (0: a request for a zone the database may not have; not negative) | 4 reason str<=255 R | 5 request_id u64 O (D1a: fetch stream only, required there)
+ *   ZONE_DELETE (9)   1 view view R | 2 zone name R | 3 source_id i64 R (0: by name; not negative)
  *   PROFILE (10)      1 name str ne <=255 R | 2 settings text<=65535 R
  *   BATCH_END (11)    1 batch_id u64 R | 2 n_zones u32 R | 3 n_failed u32 R | 4 n_deleted u32 R | 5 flags u8 O (0.7, bit0 KDB_BEF_SIGNER_SET: the batch said which
  *                     zones of karidns-signer still wait for it (MANIFEST / CHANGES entries with KDB_EF_HOLD, or ZONE_HOLD): the holds of an earlier loader that it did not
@@ -111,7 +111,7 @@
  *                     6 file_state u8 O (KDB_HF_*: what the loader found in its state file at its start) | 7 file_zones u32 O (the zones the file held).
  *                     Tag 5 is not used by this message.  The Backend treats the entries as untrusted: a name that is not a zone of its directory is ignored.
  *   ZONE_HOLD (21)    0.7 signer-wait without the store protocol (only then; inside a batch, IN_BATCH, no state change, not counted in BATCH_END): 1 view view R |
- *                     2 zone name R | 3 source_id i64 R | 4 state u8 R (<= 2): 1 KDB_HOLD_KEEP: the database has a version of the zone that waits for karidns-signer and the loader does
+ *                     2 zone name R | 3 source_id i64 R (above 0) | 4 state u8 R (<= 2): 1 KDB_HOLD_KEEP: the database has a version of the zone that waits for karidns-signer and the loader does
  *                     not send it: the Backend keeps the version it has in memory (memory-limit does not take it out) or, when it has none there, says so when a fetch reads the
  *                     zone as it is; 0 KDB_HOLD_RELEASE: the zone does not wait any more (its version follows, or it is no longer the signer's); 2 KDB_HOLD_UNSIGNED: the zone waits,
  *                     but the Backend has no version of it, so the loader sends it as it is (the Backend says so).  A claim of an untrusted loader: it can only keep a version that is
