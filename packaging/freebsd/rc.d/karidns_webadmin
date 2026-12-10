@@ -37,7 +37,7 @@ rundir="/var/run/${name}"                          # the service user's: the soc
 piddir="/var/run/${name}_pid"                     # root's directory; the two pid files in it are the service user's: daemon(8) runs as that user (rc.subr: su(1)) and writes into them (prestart makes them)
 pid_super="${piddir}/supervisor.pid"                # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
 pid_child="${piddir}/child.pid"                     # the daemon itself: reload sends SIGHUP to it
-pidfile="${pid_super}"                              # (what rc.subr and reload read: the files of an instance that 0.7 started in ${rundir} are used until it is stopped, see karidns_webadmin_adopt)
+pidfile="${pid_super}"                              # (what rc.subr and reload read: always in root's ${piddir}; the pid of an instance that 0.7 started in ${rundir} is copied there, see karidns_webadmin_adopt)
 childpidfile="${pid_child}"
 # -r: start it again if it dies (after 10 seconds); -f: standard input, output and error to /dev/null (the daemon logs to syslog, see `log` in the configuration file)
 command="/usr/sbin/daemon"
@@ -187,7 +187,7 @@ karidns_webadmin_prestart()
 
 karidns_webadmin_poststop()
 {
-    rm -f "${pidfile}" "${childpidfile}" "${pid_super}" "${pid_child}"
+    rm -f "${pid_super}" "${pid_child}" "${rundir}/supervisor.pid" "${rundir}/child.pid"
     return 0
 }
 
@@ -221,16 +221,24 @@ karidns_webadmin_stale()
 }
 
 # An instance that an older 0.7 started has its pid files in ${rundir} (the user's directory), not in ${piddir}: without them stop and restart would take
-# it for not running and start another one beside it (EADDRINUSE, or two daemons for the socket).  When ${pid_super} is not there and ${rundir} has a
-# supervisor.pid of a process of the service user, rc.subr and reload use the two old files (stop removes them, poststop); a start made after it
-# writes the new ones (command_args, prestart).
+# it for not running and start another one beside it (EADDRINUSE, or two daemons for the socket).  rc.subr never reads a file of ${rundir} (the user could
+# put a FIFO in its place after any test and hold root in check_pidfile): when ${pid_super} is not there and ${rundir} has a supervisor.pid of a process of
+# the service user, the number (checked here: digits only, a process of the user, the file read with a time limit) is written into root's ${piddir}, for
+# the supervisor and, when it names a process of the user too, for the daemon.  poststop removes the old files; a start made after it writes the new ones.
 karidns_webadmin_adopt()
 {
     [ -f "${pid_super}" ] && return 0
     _op=$(karidns_webadmin_pid_of "${rundir}/supervisor.pid")
     karidns_webadmin_users_pid "${_op}" || return 0
-    pidfile="${rundir}/supervisor.pid"
-    childpidfile="${rundir}/child.pid"
+    karidns_webadmin_piddir || return 0
+    printf '%s\n' "${_op}" > "${pid_super}" || return 0
+    _oc=$(karidns_webadmin_pid_of "${rundir}/child.pid")
+    if karidns_webadmin_users_pid "${_oc}"; then
+        printf '%s\n' "${_oc}" > "${pid_child}"
+    else
+        rm -f "${pid_child}"
+    fi
+    return 0
 }
 
 karidns_webadmin_reload()

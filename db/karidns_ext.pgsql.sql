@@ -528,6 +528,7 @@ BEGIN
   SELECT coalesce(max(v.version), 0) + 1 INTO NEW.version FROM karidns_zone_versions v WHERE v.domain_id = NEW.domain_id;
   NEW.principal_name := (SELECT p.name FROM karidns_auth.principals p WHERE p.id = NEW.principal_id);
   NEW.db_role := session_user;
+  NEW.at := now();
   RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS karidns_zone_versions_seq ON karidns_zone_versions;
@@ -537,14 +538,17 @@ CREATE OR REPLACE FUNCTION karidns_zone_version_rrsets_new_fn() RETURNS trigger 
 DECLARE
   cur bigint;     -- the xid8 of this transaction, as a number
   vx  bigint;     -- the xmin of the version row
+  vx_at timestamptz;   -- its at (the table's default now(): the start time of the transaction, which a subtransaction shares)
 BEGIN
   IF pg_has_role(CASE WHEN current_setting('role') <> 'none' THEN current_setting('role') ELSE session_user::text END, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN RETURN NEW; END IF;
   -- the version row (visible: it is committed or ours) was written by this transaction when its xmin is the xid of the transaction or of one of its
-  -- subtransactions (a SAVEPOINT, an EXCEPTION block; the xid of a subtransaction is above the xid of the transaction, in the same epoch).  A row that
+  -- subtransactions (a SAVEPOINT, an EXCEPTION block; the xid of a subtransaction is above the xid of the transaction, in its epoch; at the wrap of the 32 bits the check refuses, 2^-32 of the cases).  The caller cannot set at (no column right; the trigger above sets it)
+  -- to now(), the start of the transaction, which its subtransactions share), so the at of a row of an earlier transaction is not now(): that is tested first, so that an old xmin
+  -- (a frozen row keeps its raw xmin, which may equal the xid of a live session) is never taken for ours.  A row that
   -- another transaction wrote and committed is not "in progress" (pg_xact_status): one of ours is, also after RELEASE SAVEPOINT.
-  SELECT v.xmin::text::bigint INTO vx FROM karidns_zone_versions v WHERE v.id = NEW.version_id;
+  SELECT v.xmin::text::bigint, v.at INTO vx, vx_at FROM karidns_zone_versions v WHERE v.id = NEW.version_id;
   cur := pg_current_xact_id()::text::bigint;
-  IF vx IS NULL OR NOT (vx = cur & 4294967295
+  IF vx IS NULL OR vx_at <> now() OR NOT (vx = cur & 4294967295
                         OR (vx > cur & 4294967295 AND vx - (cur & 4294967295) < 2147483648
                             AND pg_xact_status(((cur - (cur & 4294967295)) + vx)::text::xid8) = 'in progress')) THEN
     RAISE EXCEPTION 'karidns_zone_version_rrsets: version % was not written by this transaction (the history is append only)', NEW.version_id
@@ -2381,17 +2385,19 @@ BEGIN
       SELECT coalesce(max(v.version), 0) + 1 INTO NEW.version FROM %1$I.karidns_zone_versions v WHERE v.domain_id = NEW.domain_id;
       NEW.principal_name := (SELECT p.name FROM karidns_auth.principals p WHERE p.id = NEW.principal_id);
       NEW.db_role := session_user;
+      NEW.at := now();
       RETURN NEW;
     END $b$;
     CREATE OR REPLACE FUNCTION %1$I.karidns_zone_version_rrsets_new_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
     DECLARE
       cur bigint;
       vx  bigint;
+      vx_at timestamptz;
     BEGIN
       IF pg_has_role(CASE WHEN current_setting('role') <> 'none' THEN current_setting('role') ELSE session_user::text END, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN RETURN NEW; END IF;
-      SELECT v.xmin::text::bigint INTO vx FROM %1$I.karidns_zone_versions v WHERE v.id = NEW.version_id;
+      SELECT v.xmin::text::bigint, v.at INTO vx, vx_at FROM %1$I.karidns_zone_versions v WHERE v.id = NEW.version_id;
       cur := pg_current_xact_id()::text::bigint;
-      IF vx IS NULL OR NOT (vx = cur & 4294967295
+      IF vx IS NULL OR vx_at <> now() OR NOT (vx = cur & 4294967295
                             OR (vx > cur & 4294967295 AND vx - (cur & 4294967295) < 2147483648
                                 AND pg_xact_status(((cur - (cur & 4294967295)) + vx)::text::xid8) = 'in progress')) THEN
         RAISE EXCEPTION 'karidns_zone_version_rrsets: version %% was not written by this transaction (the history is append only)', NEW.version_id

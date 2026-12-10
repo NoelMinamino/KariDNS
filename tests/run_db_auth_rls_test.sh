@@ -1121,7 +1121,7 @@ else
     skip "cannot create a second database: the order loader script first, the dump and the import are not tested"
 fi
 
-echo "-- 0.7.x (R3 PR 4): reload requests, zone versions and signer policy names are the server's, not the caller's"
+echo "-- 0.7.x (Review 3): reload requests, zone versions and signer policy names are the server's, not the caller's"
 # db-sql#1: INSERT (zone, force) only on karidns_reload_requests: no generation (OVERRIDING SYSTEM VALUE would stall every loader for good), no requested_at
 for r in "$API $DM" "$SIG NONE" "$WR2 NONE"; do
     set -- $r
@@ -1158,6 +1158,11 @@ a_ok "a version of the transaction, its RRset inside a SAVEPOINT" $API $DM "BEGI
 a_ok "a version and its RRset inside an EXCEPTION block of plpgsql" $API $DM "DO \$\$ BEGIN BEGIN $spv; $(spr 4); EXCEPTION WHEN unique_violation THEN NULL; END; END \$\$"
 a_err "...but still not to the version of an earlier transaction, inside a SAVEPOINT either" "append only" $API $DM "BEGIN; SAVEPOINT s1; INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT min(id), 'sp5.example.com', 'A', NULL, '300 A 192.0.2.77' FROM karidns_zone_versions WHERE domain_id = $EX; COMMIT"
 oeq "...and its RRset is not in the history" "0" "SELECT count(*) FROM karidns_zone_version_rrsets WHERE owner = 'sp5.example.com'"
+# Review 3 (L5): the table dates the version of the API role itself with the start of the transaction (the role has no right on at), and the RRset trigger asks for that date
+# before it asks pg_xact_status: a version of an earlier transaction has an older at, whatever its xmin looks like.  A SAVEPOINT / EXCEPTION block shares the date
+a_ok "a version of the API role has the start time of its transaction as at (also inside a SAVEPOINT)" $API $DM "BEGIN; SAVEPOINT s1; $spv; DO \$\$ BEGIN IF (SELECT v.at FROM karidns_zone_versions v ORDER BY v.id DESC LIMIT 1) <> now() THEN RAISE EXCEPTION 'at is not now()'; END IF; END \$\$; RELEASE SAVEPOINT s1; COMMIT"
+oq "UPDATE karidns_zone_versions SET at = at - interval '1 day' WHERE id = (SELECT max(id) FROM karidns_zone_versions WHERE domain_id = $EX)" > /dev/null
+a_err "...a version of an earlier transaction (its at older than now()) takes no RRset, also in a SAVEPOINT" "append only" $API $DM "BEGIN; SAVEPOINT s1; $(spr 6); RELEASE SAVEPOINT s1; COMMIT"
 # the owner (a restore, a repair) keeps the number and the name it inserts
 oq "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_name, db_role, generation_before, generation_after) VALUES ($EX, 4242, 'edit', 'restored', 'dump_role', 0, 0)" > /dev/null
 oeq "...(the owner's row is as inserted)" "4242|restored|dump_role" "SELECT version || '|' || principal_name || '|' || db_role FROM karidns_zone_versions WHERE version = 4242"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # run_pkg_rootdir_test.sh - the install scripts of the FreeBSD packages (packaging/freebsd/MANIFEST.in, MANIFEST.signer.in, MANIFEST.webadmin.in) with
-# PKG_ROOTDIR, the directory of `pkg -r DIR` (R3 PR 4, 0.7.x; docs/distribution.md "Created by the package").  pkg runs the scripts of a package that is
+# PKG_ROOTDIR, the directory of `pkg -r DIR` (Review 3, 0.7.x; docs/distribution.md "Created by the package").  pkg runs the scripts of a package that is
 # installed into DIR on the host, with PKG_ROOTDIR=DIR: they must make the user and the group in DIR (pw -R DIR), the directories below DIR and look
 # for karidns-zone and karicheck below DIR, never on the host.  /var/db/karidns is made only when it does not exist: an existing one belongs to the
 # operator (its owner and mode are not reset by an install or an upgrade).  The scripts run with stubs of pw(8) and install(1) that record their

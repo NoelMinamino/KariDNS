@@ -256,7 +256,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     `supervisor.pid` left by an exit that was not the rc script's (a `kill`, a crash: the user's `daemon(8)` cannot remove its file in root's directory)
     is removed when it names no process of the service user, so another `daemon(8)` that got the number no longer makes the service "already running"
     for good. The WebAdmin's `stop`, `restart`, `status` and `reload` still find an instance that was started with the pid files in
-    `/var/run/karidns_webadmin/` (`pkg upgrade` without a stop: a start beside it ended with `EADDRINUSE`), and the post-install of `karidns-signer`
+    `/var/run/karidns_webadmin/` (`pkg upgrade` without a stop: a start beside it ended with `EADDRINUSE`; the numbers are checked and copied into root's directory, rc.subr never reads a file of the user's), and the post-install of `karidns-signer`
     makes `/var/run/karidns_signer` root's;
   - the package scripts of `karidns`, `karidns-signer` and `karidns-webadmin` work in `PKG_ROOTDIR` (`pkg -r`): `pw -R`, the directories and the programs they look for
     are below it, not those of the host (the post-install of `karidns-signer` compares the owner of `/var/db/karidns-signer` with the uid of the user in
