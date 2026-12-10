@@ -10,7 +10,7 @@ import { reply } from '../http.js';
 import { isGlobal } from '../perm.js';
 import { absolute } from '../names.js';
 import { requireGlobal, idParam, idCursor, page, clean } from './common.js';
-import { lockNetwork } from '../ratelimit.js';
+import { lockNetwork, rateKey } from '../ratelimit.js';
 
 const PASSWORD = { type: 'string', min: 12, max: 1024, noControl: false };
 
@@ -62,7 +62,9 @@ export async function login(ctx) {
   // address, let anyone who knows a user name keep it empty and its owner out (a lockout DoS, which the per-network locks of 0.6.2 had removed);
   // now an address empties only its own buckets, and the owner signs in from another one.  Guesses from many addresses are held back by the
   // per-network locks of loginFailed().  (The name holds no control character: shape() refuses them, so "\n" cannot be part of it.)
-  const wait = app.buckets.loginIp.take(ctx.ip) || app.buckets.loginUser.take(`${body.user.toLowerCase()}\n${ctx.ip}`);
+  // (the address is its IPv4 address or its IPv6 /64, ratelimit.js rateKey: a host that takes a new address of its /64 for every try has the buckets of the /64; H7-A3)
+  const rk = rateKey(ctx.ip);
+  const wait = app.buckets.loginIp.take(rk) || app.buckets.loginUser.take(`${body.user.toLowerCase()}\n${rk}`);
   if (wait) throw new ApiError(429, 'rate-limited', 'too many login attempts', { headers: { 'Retry-After': String(wait) } });
 
   const found = await app.backend.tx({}, async (tx) => {
@@ -278,14 +280,20 @@ export async function password(ctx) {
   checkPassword(body.new, auth.principal.name);
   await reauth(ctx, body.current);
   const hash = await hashPassword(body.new, { ln: app.settings['scrypt-ln'] });
-  await ctx.db(async (tx) => {
-    await S.setPassword(tx, auth.principal.id, hash, app.now());
-    if (body.all) await S.deleteSessionsOf(tx, auth.principal.id, auth.idHash);
-    // tokens: the person's API tokens are revoked as well (audit, 0.6.2: a token taken with the old password stayed valid); a choice of its
-    // own, as tokens are often used by automation that a password change need not stop
-    if (body.tokens) await S.revokeTokensOf(tx, auth.principal.id, app.now());
+  const id = auth.principal.id;
+  // The session that made the change is replaced by a new one, as a TOTP confirmation does (R3, H7-A1): a cookie that was taken with the old password does not outlive it.
+  // The other sessions end too unless `all` is false (the default is yes; the GUI sends what its box says).  `tokens` stays off unless asked: automation often uses
+  // them, and a password change need not stop it (audit, 0.6.2: it can be asked for).  The lockouts of other networks stay (H7-A2: the lock of an account from the
+  // network of an attacker is the account's defence; the network the owner is on has none, the password check just passed).
+  const sess = await ctx.db(async (tx) => {
+    await S.setPassword(tx, id, hash, app.now());
+    if (body.all ?? true) await S.deleteSessionsOf(tx, id);
+    else await S.deleteSession(tx, auth.idHash);
+    if (body.tokens) await S.revokeTokensOf(tx, id, app.now());
+    return newSession(app, tx, id, { totpOk: true, client: clientText(ctx) });
   }, { write: true });
-  return { password: 'changed' };
+  return reply(200, { password: 'changed', csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString() },
+    { headers: { 'Set-Cookie': cookieHeader(sess.value, app.settings['session-max'], secure(app)) } });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- tokens

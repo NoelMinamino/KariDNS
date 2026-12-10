@@ -148,11 +148,58 @@ test('left-overs of a dead signer are wiped at start, a live one and other thing
   } finally { rm(d); }
 });
 
-test('wipeStale with the real kill: our own pid is alive, an unused pid is not', () => {
+test('wipeStale with the real kill: an unused pid is wiped; our own is too, at the start nothing of this process exists yet (H7-S4)', () => {
   const d = tmp();
   try {
     fs.mkdirSync(path.join(d, `a.test.${process.pid}.1`));
     fs.mkdirSync(path.join(d, 'b.test.2147483646.1'));
-    assert.deepEqual(wipeStale(d), ['b.test.2147483646.1']);
+    assert.deepEqual(wipeStale(d).sort(), [`a.test.${process.pid}.1`, 'b.test.2147483646.1']);
+  } finally { rm(d); }
+});
+
+test('a pid that was given out again does not keep a directory for good: the pid of this process, or nothing written for maxAgeMs (H7-S4)', () => {
+  const d = tmp();
+  try {
+    const alive = () => true;                                           // every pid is a live process now
+    const mk = (n, ageMs, fileAgeMs = ageMs) => {
+      const dir = path.join(d, n);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'Kx.private'), 'SECRET');
+      const at = (ms) => new Date(Date.now() - ms);
+      fs.utimesSync(path.join(dir, 'Kx.private'), at(fileAgeMs), at(fileAgeMs));
+      fs.utimesSync(dir, at(ageMs), at(ageMs));
+    };
+    const H = 3600 * 1000;
+    mk('old.test.4242.1', 5 * H);                                       // nothing written for 5 hours
+    mk('young.test.4343.1', 60 * 1000);                                 // a signing run that is going
+    mk('busy.test.4444.1', 5 * H, 60 * 1000);                           // the directory is old, but a tool writes a file in it
+    mk(`mine.test.${process.pid}.7`, 60 * 1000);                        // a pid that is ours, at the start
+    assert.deepEqual(wipeStale(d, { kill: alive, maxAgeMs: 2 * H }).sort(), ['mine.test.' + process.pid + '.7', 'old.test.4242.1']);
+    assert.ok(fs.existsSync(path.join(d, 'young.test.4343.1/Kx.private')));
+    assert.ok(fs.existsSync(path.join(d, 'busy.test.4444.1/Kx.private')));
+    // without a limit only the pid decides (and nothing of a live other process is touched)
+    assert.deepEqual(wipeStale(d, { kill: alive }), []);
+    // a directory that cannot be looked at is not judged old
+    assert.deepEqual(wipeStale(d, { kill: alive, maxAgeMs: 0, now: () => { throw new Error('clock'); } }), []);
+    assert.ok(fs.existsSync(path.join(d, 'young.test.4343.1')));
+  } finally { rm(d); }
+});
+
+test('only the files that hold keys are overwritten before they are unlinked; the zone files are only unlinked (H7-S1)', () => {
+  const d = tmp();
+  try {
+    const dir = path.join(d, 'z');
+    fs.mkdirSync(dir);
+    const names = ['Kexample.test.+013+12345.private', 'Kexample.test.+013+12345.key', 'k.PEM', 'export.zone', 'in.zone', 'out.zone', 'notes.private.txt'];
+    const open = {};
+    for (const n of names) {
+      fs.writeFileSync(path.join(dir, n), 'CONTENT-OF-THE-FILE');
+      open[n] = fs.openSync(path.join(dir, n), 'r');                    // keeps the inode: what is on disk after the unlink
+    }
+    wipeDir(dir);
+    assert.ok(!fs.existsSync(dir));
+    const seen = (n) => { const b = Buffer.alloc(19); fs.readSync(open[n], b, 0, 19, 0); fs.closeSync(open[n]); return b.toString('latin1'); };
+    for (const n of names.slice(0, 3)) assert.equal(seen(n), '\0'.repeat(19), `${n} was overwritten`);
+    for (const n of names.slice(3)) assert.equal(seen(n), 'CONTENT-OF-THE-FILE', `${n} was not written to`);
   } finally { rm(d); }
 });

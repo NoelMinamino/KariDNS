@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -1182,10 +1182,13 @@ wrong password cost the same time and give the same answer; ten failures lock
 the account for 15 minutes and longer. Asking for the password again (change it,
 switch TOTP off) is limited like a login.
 .IP \(bu 2
-\fBRate limits\fR (in memory): 5 logins a minute per address and per user name,
-20 requests a second and 2 writes a second per principal. A flood of requests
-with bad credentials is limited per address but still costs a database lookup
-each: put a rate limit in the proxy (the nginx example does).
+\fBRate limits\fR (in memory): 5 logins a minute per client and per user name,
+20 requests a second and 2 writes a second per principal. Per client means an
+IPv4 address or an IPv6 /64. A client whose bad credentials have used its tokens
+is refused with 429 before the database is asked (0.7, review round 3; a request
+with good credentials takes no token); a flood of requests that each get past
+that bucket (many clients) still costs a database lookup each: put a rate limit
+in the proxy (the nginx example does).
 .IP \(bu 2
 \fBIdentity providers\fR: an ID token is accepted only with a signature of the
 provider's own key set (never \fBnone\fR, never a shared secret), for this
@@ -1413,142 +1416,127 @@ limits bound it; nothing was loaded to find the limit), several DNS hosts, a
 database on another host, and the loader's reload of a big zone (that is the
 loader's: \fBkaridns\-dbloader(8)\fR, "Measurements").
 .SH TROUBLESHOOTING
-.TS
-lbw(20) lbw(21) lbw(27)
-lw(20) lw(21) lw(27).
-\&You see	\&Because	\&Do
-_
-T{
+.TP 8
 \fB\-\-check\fR: \fBapi\-conninfo\-file: ... has mode 0644\fR
-T}	T{
-the connection file is readable by others
-T}	T{
-\fBchmod 0600\fR, \fBchown karidns\-webadmin\fR
-T}
-T{
+\fIBecause:\fR the connection file is readable by others
+.br
+\fIDo:\fR \fBchmod 0600\fR, \fBchown karidns\-webadmin\fR
+.TP 8
 \fB\-\-check\fR: \fBkaridns\-zone has no postgresql driver\fR
-T}	T{
-the package with \fBkaridns\-zone\fR has another driver than \fBdatabase\fR
-T}	T{
-install \fBkaridns\-postgresql\fR or \fBkaridns\-db\fR (or
+\fIBecause:\fR the package with \fBkaridns\-zone\fR has another driver than
+\fBdatabase\fR
+.br
+\fIDo:\fR install \fBkaridns\-postgresql\fR or \fBkaridns\-db\fR (or
 \fBkaridns\-sqlite3\fR for SQLite3)
-T}
-T{
+.TP 8
 \fB\-\-check\fR: \fBthe schema version is 2/3 (auth/data), 3 is needed\fR
-T}	T{
-the SQL files of this release are not applied
-T}	\&apply them (above)
-T{
-\fB\-\-check\fR: \fBlisten ... is not a loopback address: plain HTTP is only
-allowed on ...\fR
-T}	T{
-a public address without TLS
-T}	T{
-\fB127.0.0.1\fR, a UNIX socket, or \fBtls\-cert\fR and \fBtls\-key\fR
-T}
-T{
+\fIBecause:\fR the SQL files of this release are not applied
+.br
+\fIDo:\fR apply them (above)
+.TP 8
+\fB\-\-check\fR: \fBlisten ... is not a loopback address: plain HTTP is only allowed on ...\fR
+\fIBecause:\fR a public address without TLS
+.br
+\fIDo:\fR \fB127.0.0.1\fR, a UNIX socket, or \fBtls\-cert\fR and \fBtls\-key\fR
+.TP 8
 \fB\-\-check\fR: \fBconninfo: sslmode=prefer to HOST would be plain text ...\fR
-T}	T{
-\fBallow\fR and \fBprefer\fR do not try TLS in this service; to another host
-they are refused (0.7)
-T}	T{
-\fBsslmode=verify\-full\fR (or \fBrequire\fR), or \fBsslmode=disable\fR for
-plain text on purpose
-T}
-T{
+\fIBecause:\fR \fBallow\fR and \fBprefer\fR do not try TLS in this service; to
+another host they are refused (0.7)
+.br
+\fIDo:\fR \fBsslmode=verify\-full\fR (or \fBrequire\fR), or
+\fBsslmode=disable\fR for plain text on purpose
+.TP 8
 \fB\-\-check\fR: \fBwarning: N API token(s) of groups still work ...\fR
-T}	T{
-tokens made for a group before 0.7 (a group does not sign in; \fBPOST /tokens\fR
-now refuses a group with 409 \fBnot\-a\-user\fR)
-T}	T{
-make a token for a user (a service account: a user without a password), switch
-the automation to it, revoke the listed tokens (\fBDELETE
+\fIBecause:\fR tokens made for a group before 0.7 (a group does not sign in;
+\fBPOST /tokens\fR now refuses a group with 409 \fBnot\-a\-user\fR)
+.br
+\fIDo:\fR make a token for a user (a service account: a user without a
+password), switch the automation to it, revoke the listed tokens (\fBDELETE
 /api/v1/tokens/{id}\fR)
-T}
-T{
-the start: \fBcannot listen on /path: the socket /path has mode 0755, 0660 is
-needed\fR
-T}	T{
-the path after the bind is not the socket of mode 0660 the service made (another
-program replaced it, or the system did not apply the umask)
-T}	T{
-look at the directory of the socket: only the service user may write it
-(\fB/var/run/karidns_webadmin\fR)
-T}
-T{
+.TP 8
+the start: \fBcannot listen on /path: the socket /path has mode 0755, 0660 is needed\fR
+\fIBecause:\fR the path after the bind is not the socket of mode 0660 the
+service made (another program replaced it, or the system did not apply the
+umask)
+.br
+\fIDo:\fR look at the directory of the socket: only the service user may write
+it (\fB/var/run/karidns_webadmin\fR)
+.TP 8
 the service restarts every 10 seconds
-T}	T{
-it cannot start (the database is down, a file has the wrong mode); standard
-error is /dev/null
-T}	T{
-\fBservice karidns_webadmin configtest\fR; look in the syslog
-T}
-T{
+\fIBecause:\fR it cannot start (the database is down, a file has the wrong
+mode); standard error is /dev/null
+.br
+\fIDo:\fR \fBservice karidns_webadmin configtest\fR; look in the syslog
+.TP 8
 login: 401 \fBinvalid\-credentials\fR for a right password
-T}	T{
-the account is locked from this network (ten failures), disabled, or has no
+\fIBecause:\fR the account is locked from this network (ten failures), disabled,
+or has no password
+.br
+\fIDo:\fR another network, wait, or an administrator unlocks it or sets a
 password
-T}	T{
-another network, wait, or an administrator unlocks it or sets a password
-T}
-\&login: 403 \fBcsrf\fR	T{
-the \fBOrigin\fR header is not exactly \fBpublic\-origin\fR (scheme, host, port)
-T}	T{
-fix \fBpublic\-origin\fR or the proxy's host name
-T}
-\&login: 429	T{
-five logins a minute per address or per name; behind a proxy without
-\fBtrusted\-proxy\fR every client is one address
-T}	\&set \fBtrusted\-proxy\fR
-T{
+.TP 8
+login: 403 \fBcsrf\fR
+\fIBecause:\fR the \fBOrigin\fR header is not exactly \fBpublic\-origin\fR
+(scheme, host, port)
+.br
+\fIDo:\fR fix \fBpublic\-origin\fR or the proxy's host name
+.TP 8
+login: 429
+\fIBecause:\fR five logins a minute per client (an IPv4 address or an IPv6 /64)
+or per name; behind a proxy without \fBtrusted\-proxy\fR every client is one
+address
+.br
+\fIDo:\fR set \fBtrusted\-proxy\fR
+.TP 8
 the update button: 429 (the button counts down)
-T}	T{
-\fBrate\-reload\fR reloads a minute per principal (6, up to 3 at once)
-T}	T{
-wait; raise \fBrate\-reload\fR (SIGHUP)
-T}
-\&a write: 403 \fBcsrf\fR	T{
-the cookie request lacks \fBX\-KariDNS\-CSRF\fR or \fBOrigin\fR
-T}	T{
-send both (the token is in the login answer and in \fBGET /auth/me\fR), or use a
-token
-T}
-T{
-every TOTP code is refused (login 401, or the confirm step of the enrolment)
-although the app shows the right one
-T}	T{
-the clock of the server is more than about 30 s off: a code is accepted for its
-own 30 s step and one step either side (RFC 6238, section 5.2)
-T}	T{
-set the clock right (\fBntpd\fR, \fBntpdate \-b\fR), then try again; the clock
-of the phone matters less than the server's
-T}
-T{
+\fIBecause:\fR \fBrate\-reload\fR reloads a minute per principal (6, up to 3 at
+once)
+.br
+\fIDo:\fR wait; raise \fBrate\-reload\fR (SIGHUP)
+.TP 8
+a write: 403 \fBcsrf\fR
+\fIBecause:\fR the cookie request lacks \fBX\-KariDNS\-CSRF\fR or \fBOrigin\fR
+.br
+\fIDo:\fR send both (the token is in the login answer and in \fBGET
+/auth/me\fR), or use a token
+.TP 8
+every TOTP code is refused (login 401, or the confirm step of the enrolment) although the app shows the right one
+\fIBecause:\fR the clock of the server is more than about 30 s off: a code is
+accepted for its own 30 s step and one step either side (RFC 6238, section 5.2)
+.br
+\fIDo:\fR set the clock right (\fBntpd\fR, \fBntpdate \-b\fR), then try again;
+the clock of the phone matters less than the server's
+.TP 8
 a write: 403 \fBtotp\-required\fR
-T}	T{
-a global master's session before its TOTP step
-T}	T{
-enrol and confirm (The first login)
-T}
-\&500 \fBinternal\fR	T{
-a bug or a broken installation; the body has only the request id
-T}	\&find the id in the log
-\&503 \fBbusy\fR	T{
-the pool of tool runs is full (\fBworkers\fR + 64), or the database is busy
-(SQLite3 \fBbusy_timeout\fR 5 s)
-T}	\&retry; raise \fBworkers\fR
-\&409 \fBchanged\fR	T{
-the zone kept changing under the request (another writer, the signer)
-T}	\&retry
-T{
+\fIBecause:\fR a global master's session before its TOTP step
+.br
+\fIDo:\fR enrol and confirm (The first login)
+.TP 8
+500 \fBinternal\fR
+\fIBecause:\fR a bug or a broken installation; the body has only the request id
+.br
+\fIDo:\fR find the id in the log
+.TP 8
+503 \fBbusy\fR
+\fIBecause:\fR the pool of tool runs is full (\fBworkers\fR + 64), or the
+database is busy (SQLite3: a write waits up to 5 s for the write lock of another
+process, for instance \fBkaridns\-zone apply\fR, trying again every 5 to 100 ms
+without stopping the other requests)
+.br
+\fIDo:\fR retry; raise \fBworkers\fR
+.TP 8
+409 \fBchanged\fR
+\fIBecause:\fR the zone kept changing under the request (another writer, the
+signer)
+.br
+\fIDo:\fR retry
+.TP 8
 a change is in the database but the DNS answer is old
-T}	T{
-no reload was asked for
-T}	T{
-\fBPOST .../reload\fR, or \fBreload: true\fR, or \fBreload\-after\-change =
-yes\fR; a zone the signer keeps signed is reloaded by the signer
-T}
-.TE
+\fIBecause:\fR no reload was asked for
+.br
+\fIDo:\fR \fBPOST .../reload\fR, or \fBreload: true\fR, or
+\fBreload\-after\-change = yes\fR; a zone the signer keeps signed is reloaded by
+the signer
 .SH SEE ALSO
 User manual of the web interface (the screens by role, the messages, the
 measurements, the glossary) and its accessibility and browser checklist, API

@@ -29,14 +29,15 @@ const view = (v) => ({
 
 // An unexplained change of the zone between two versions (planning 6.2): the generation grew in between although no version says why.  The audit log tells what it
 // was; a change of nothing but DNSSEC records and the SOA serial (the signer re-signing) is no change of the RRsets.  -> null (none), or { basis: 'audit', count,
-// rrsets } / { basis: 'generation' } (the audit log has no row of the zone in the window, so it cannot tell)
+// rrsets } / { basis: 'generation' } (the audit log has no row of the zone in the window, so it cannot tell, or the first rows of a long window are all the signer's and the
+// rest was not read: the marker says that something happened, not what).  `truncated: true` on an audit marker: the count is what the first rows hold, at least
 async function outsideMarker(tx, ds, facts, prev, next, exclude) {
   const a = await S.auditRecordChanges(tx, ds.schema, facts.name, {
     since: prev.id, sinceIncl: prev.change_set !== null, until: next?.id, untilIncl: next !== undefined && next.change_set !== null, exclude,
   });
   const found = outsideChanges(a.rows);
-  if (found.count > 0) return { basis: 'audit', count: found.count, rrsets: found.rrsets };
-  return a.any ? null : { basis: 'generation', count: null, rrsets: [] };
+  if (found.count > 0) return { basis: 'audit', count: found.count, rrsets: found.rrsets, ...(a.truncated ? { truncated: true } : {}) };
+  return a.any && !a.truncated ? null : { basis: 'generation', count: null, rrsets: [] };
 }
 
 // GET .../versions?limit=&cursor=: newest first.  `changed_outside_before` on a version: the zone was changed by something other than a version between the version

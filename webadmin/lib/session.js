@@ -6,6 +6,7 @@ import { ApiError } from './errors.js';
 import { parseToken, tokenHash, sessionHash, csrfToken, csrfHash, safeEqual, randomToken } from './crypto.js';
 import * as S from './store.js';
 import { isGlobal } from './perm.js';
+import { rateKey } from './ratelimit.js';
 
 export const COOKIE = 'karidns_session';
 const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -44,6 +45,12 @@ export function needsTotp(settings, grants) {
   return mode === 'all' || (mode === 'global' && isGlobal(grants));
 }
 
+// A session that says the TOTP step is done, while the configuration (now) requires it of this principal: is it done?  It is when the user has TOTP on (a sign-in with a
+// password or with a provider asks for the code then), or when the user signs in with a provider that answers for the second factor (mfa = idp, handlers/oidc.js).  A
+// user of neither kind, promoted or under a stricter `require-totp` since the session was made, has the session of one who has to enrol.  (A bearer token has no
+// interactive TOTP step and stays exempt, as docs/karidns-api.md says: a login session made it, and a token is no way to a route that needs a session.)
+export const totpDone = (app, creds) => Boolean(creds?.totp_enabled) || app.oidc.byIssuer(creds?.oidc_issuer)?.mfa === 'idp';
+
 // the idle time of a session in seconds: the service's session-idle, or the shorter time the user chose on its account screen (preferences; a choice above
 // session-idle, left from before a SIGHUP lowered it, gives way to session-idle)
 export const idleSeconds = (settings, choice) => (choice ? Math.min(settings['session-idle'], choice) : settings['session-idle']);
@@ -58,9 +65,16 @@ export async function authenticate(app, ctx, route) {
   if (cookie && authz) throw new ApiError(400, 'both-credentials', 'send either the session cookie or a bearer token, not both');
   if (!cookie && !authz) throw unauthenticated('a session cookie or a bearer token is required');
   const now = app.now();
+  // The pace of bad credentials, per client (an IPv4 address, an IPv6 /64): a failure takes a token (failed()), and a client that has none left is refused here, before the
+  // database is asked (js-server#3, R3: a flood of made-up cookies and tokens cost a transaction each).  Good credentials take nothing, so only a client that has just
+  // failed too often, or a network that shares its address with such a client, waits.
+  const key = `auth:${rateKey(ctx.ip)}`;
+  const tooMany = (wait) => new ApiError(429, 'rate-limited', 'too many requests with bad credentials', { headers: { 'Retry-After': String(wait) } });
+  const pre = app.buckets.loginIp.peek(key);
+  if (pre) throw tooMany(pre);
   const failed = () => {
-    const wait = app.buckets.loginIp.take(`auth:${ctx.ip}`);
-    return wait ? new ApiError(429, 'rate-limited', 'too many requests with bad credentials', { headers: { 'Retry-After': String(wait) } }) : unauthenticated('the credential is not valid');
+    const wait = app.buckets.loginIp.take(key);
+    return wait ? tooMany(wait) : unauthenticated('the credential is not valid');
   };
 
   if (authz) {
@@ -86,7 +100,11 @@ export async function authenticate(app, ctx, route) {
     const row = await S.lookupSession(tx, idHash, now);
     if (!row) return null;
     await tx.setPrincipal(row.principal_id);
-    return { row, principal: await S.getPrincipal(tx, row.principal_id), grants: await S.effectiveGrants(tx, row.principal_id), idleChoice: await S.getIdleTimeout(tx, row.principal_id) };
+    const grants = await S.effectiveGrants(tx, row.principal_id);
+    // js-server#4 (R3): `totp_ok` was fixed at the sign-in, but `require-totp` is read again on SIGHUP and a grant may be made later (a user promoted to global master).
+    // Whether the step is still owed is judged at every request: the credentials are read only when it is owed and the session says it is done.
+    const owed = row.totp_ok && needsTotp(app.settings, grants);
+    return { row, principal: await S.getPrincipal(tx, row.principal_id), grants, idleChoice: await S.getIdleTimeout(tx, row.principal_id), owed, creds: owed ? await S.getCredentials(tx, row.principal_id) : null };
   });
   // the idle time is checked here (the row's expires_at is the absolute end): last_seen alone is written on requests, and the audit log ignores that.  It is the
   // shorter of session-idle and the user's own choice, taken at every request: a SIGHUP that lowers session-idle, or a new choice, holds from the next request on
@@ -99,8 +117,9 @@ export async function authenticate(app, ctx, route) {
     const given = req.headers['x-karidns-csrf'];
     if (typeof given !== 'string' || !safeEqual(sha(given), found.row.csrf_hash) || !safeEqual(csrfToken(cookie), given)) throw new ApiError(403, 'csrf', 'the X-KariDNS-CSRF header is missing or wrong');
   }
-  if (!found.row.totp_ok && !route.preTotp) throw new ApiError(403, 'totp-required', 'this session has not done the TOTP step: enrol or confirm at /api/v1/auth/totp first');
-  ctx.auth = { kind: 'session', principal: found.principal, grants: found.grants, totpOk: found.row.totp_ok, readOnly: false, idHash, cookie, csrf: csrfToken(cookie), sessionExpires: found.row.expires, idleChoice: found.idleChoice };
+  const totpOk = found.row.totp_ok && !(found.owed && !totpDone(app, found.creds));
+  if (!totpOk && !route.preTotp) throw new ApiError(403, 'totp-required', 'this session has not done the TOTP step: enrol or confirm at /api/v1/auth/totp first');
+  ctx.auth = { kind: 'session', principal: found.principal, grants: found.grants, totpOk, readOnly: false, idHash, cookie, csrf: csrfToken(cookie), sessionExpires: found.row.expires, idleChoice: found.idleChoice };
   // last_seen is written at most once a minute (every quarter of the idle time where that is short): the audit log ignores it, but the database is not asked on
   // every request.  The GUI ends its countdown that much early (ui/js/session.js leadTimes).
   if (found.row.last_seen + Math.min(60000, idleMs / 4) < now) {

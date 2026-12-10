@@ -7,6 +7,9 @@ import { toIso, toMs } from './db.js';
 
 const bool = (v) => v === true || v === 1;
 
+// a record that is served: `disabled` is false or 0 -- NULL is not served (the loader and the signer read `disabled = false` / `disabled = 0`), so `IS NOT TRUE` would count and show what no server answers
+const enabled = (tx, col) => `${col} = ${tx.dialect === 'pg' ? 'false' : '0'}`;
+
 // a statement under construction: add() binds a value and returns its placeholder
 class Q {
   constructor() { this.params = []; }
@@ -463,10 +466,12 @@ export async function listAudit(tx, f, after, limit) {
     if (f.table) w.push(`table_name = ${q.add(f.table)}`);
     if (f.since !== undefined) w.push(`at >= ${q.add(tx.ts(f.since))}`);
     if (f.until !== undefined) w.push(`at <= ${q.add(tx.ts(f.until))}`);
-    if (after) {
+    if (after && tx.dialect === 'pg') {
+      // (the id alone: a parameter that no part of the statement refers to has no type, and PostgreSQL refuses the statement with 42P18, so every page after the first was a 500)
+      w.push(`id < ${q.add(after.id)}`);
+    } else if (after) {
       const at = q.add(tx.ts(toMs(after.at)));
-      if (tx.dialect === 'pg') w.push(`id < ${q.add(after.id)}`);
-      else if (rank < after.rank) w.push(`at < ${at}`);               // the rows of this second that come first are before the cursor
+      if (rank < after.rank) w.push(`at < ${at}`);                    // the rows of this second that come first are before the cursor
       else if (rank > after.rank) w.push(`at <= ${at}`);              // ... those that come later are after it
       else w.push(`(at < ${at} OR (at = ${at} AND id < ${q.add(after.id)}))`);
     }
@@ -562,7 +567,7 @@ export async function taggedRRsets(tx, schema, domainId, pairs) {
 // the enabled records at or below a name of the zone (max_rr counts them, A-24)
 export async function countUnder(tx, schema, domainId, name) {
   const Z = tx.z(schema);
-  const r = await tx.get(`SELECT count(*) AS n FROM ${Z}records r WHERE r.domain_id = $1 AND r.type IS NOT NULL AND r.type <> '' AND r.disabled IS NOT TRUE
+  const r = await tx.get(`SELECT count(*) AS n FROM ${Z}records r WHERE r.domain_id = $1 AND r.type IS NOT NULL AND r.type <> '' AND ${enabled(tx, 'r.disabled')}
                             AND (r.name = $2 OR substr(r.name, length(r.name) - $3) = $4)`, [domainId, name, name.length, `.${name}`]);
   return Number(r.n);
 }
@@ -622,7 +627,7 @@ export async function setViews(tx, schema, domainId, views) {
 
 // the DNSKEY RRset of the apex, and the key rows the API may read (never the key material)
 export async function dnskeyRecords(tx, schema, domainId, zone) {
-  return (await tx.all(`SELECT ttl, content FROM ${tx.z(schema)}records WHERE domain_id = $1 AND name = $2 AND upper(type) = 'DNSKEY' AND disabled IS NOT TRUE ORDER BY id`, [domainId, zone]))
+  return (await tx.all(`SELECT ttl, content FROM ${tx.z(schema)}records WHERE domain_id = $1 AND name = $2 AND upper(type) = 'DNSKEY' AND ${enabled(tx, 'disabled')} ORDER BY id`, [domainId, zone]))
     .map((r) => ({ ttl: r.ttl, content: r.content }));
 }
 
@@ -813,10 +818,11 @@ const json = (v) => (typeof v === 'string' ? JSON.parse(v) : v ?? null);
 // without a change set (an operator's) is excluded: its rows cannot be told from others'.  Left out too: the rows of every change set in `exclude` (the versions'), the DNSSEC
 // types (the signer's), an update that changed nothing but ordername / auth (the signer's), and the summary rows (no detail to judge).  -> { any, rows }: `any` is whether the
 // audit log has any row of this zone in the window (when none, the log cannot tell what happened), `rows` are { op, before, after } for the JavaScript to judge the rest (an
-// SOA update that changed the serial alone).
+// SOA update that changed the serial alone); `truncated`: there are more rows than the AUDIT_WINDOW_ROWS that were read (the JavaScript may have judged only the first ones).
+const AUDIT_WINDOW_ROWS = 2000;
 export async function auditRecordChanges(tx, schema, zone, { since, sinceIncl = false, until, untilIncl = false, exclude }) {
   const sqlite = tx.dialect === 'sqlite';
-  if (sqlite && !(await tx.get("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'karidns_audit_log'"))) return { any: false, rows: [] };
+  if (sqlite && !(await tx.get("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'karidns_audit_log'"))) return { any: false, rows: [], truncated: false };
   const Z = tx.z(schema);
   const q = new Q();
   const w = [`a.zone_name IN (${q.add(zone)}, ${q.add(`${zone}.`)})`, `a.at ${sinceIncl ? '>=' : '>'} (SELECT v.at FROM ${Z}karidns_zone_versions v WHERE v.id = ${q.add(since)})`];
@@ -835,8 +841,8 @@ export async function auditRecordChanges(tx, schema, zone, { since, sinceIncl = 
     : `a.table_name = 'records' AND (coalesce(a.after, a.before) ->> 'summary') IS NULL
        AND upper(coalesce(a.after, a.before) ->> 'type') NOT IN (${DNSSEC_LIST})
        AND (a.op <> 'U' OR (a.before - 'ordername' - 'auth') IS DISTINCT FROM (a.after - 'ordername' - 'auth'))`;
-  const rows = await tx.all(`SELECT a.op, a.before, a.after FROM ${table} a WHERE ${w.join(' AND ')} AND ${body} ORDER BY a.id LIMIT 2000`, q.params);
-  return { any: Boolean(any), rows: rows.map((r) => ({ op: r.op, before: json(r.before), after: json(r.after) })) };
+  const rows = await tx.all(`SELECT a.op, a.before, a.after FROM ${table} a WHERE ${w.join(' AND ')} AND ${body} ORDER BY a.id LIMIT ${AUDIT_WINDOW_ROWS + 1}`, q.params);
+  return { any: Boolean(any), truncated: rows.length > AUDIT_WINDOW_ROWS, rows: rows.slice(0, AUDIT_WINDOW_ROWS).map((r) => ({ op: r.op, before: json(r.before), after: json(r.after) })) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- zone templates (M4)

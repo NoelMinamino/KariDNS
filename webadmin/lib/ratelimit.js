@@ -30,6 +30,14 @@ export class Buckets {
     return Math.max(1, Math.ceil((1 - b.tokens) / this.rate));
   }
 
+  // -> 0 when a take() of this key would pass, else the seconds to wait; takes nothing and remembers nothing (a check before the work that a failure is then counted for)
+  peek(key) {
+    const b = this.map.get(key);
+    if (!b) return 0;
+    const tokens = Math.min(this.burst, b.tokens + ((this.now() - b.at) / 1000) * this.rate);
+    return tokens >= 1 ? 0 : Math.max(1, Math.ceil((1 - tokens) / this.rate));
+  }
+
   sweep(t) {
     for (const [k, b] of this.map) {
       if (b.tokens + ((t - b.at) / 1000) * this.rate >= this.burst) this.map.delete(k);
@@ -87,6 +95,14 @@ export function lockNetwork(ip) {
   const groups = halves.length === 2 ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left;
   if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return a;
   return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
+// The key of a client in the rate limits of logins, bad credentials and sign-in starts (H7-A3, R3): an IPv4 address is its own key, an IPv6 address is its /64.  A host
+// of a /64 has 2^64 addresses to take from, so a key per address let one network empty no bucket, hold unlimited scrypt runs and fill the 1000 sign-in states of
+// all (handlers/oidc.js).  (The locks of failed logins are per /24 and /64 already: lockNetwork.)
+export function rateKey(ip) {
+  const n = lockNetwork(ip);
+  return n.endsWith('::/64') ? n : String(ip);
 }
 
 // The lock of an account after failed logins, per account and client network (audit, 0.6.2): before, ten failures from anywhere locked the account for everybody, so

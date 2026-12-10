@@ -77,13 +77,13 @@ test('versions: the list, one version, the delta, the sizes; a subdomain master\
 test('the audit rows that are changes of the records of a zone between two versions: jsonb on PostgreSQL, the versions\' own times', async () => {
   const tx = fakeTx([[/SELECT 1 AS ok FROM karidns_auth\.audit_log/, [{ ok: 1 }]], [/SELECT a\.op, a\.before, a\.after/, [{ op: 'I', before: null, after: { type: 'A', name: 'x.example.test' } }]]]);
   const r = await S.auditRecordChanges(tx, 's', 'example.test', { since: 7, until: 9, exclude: ['cs-1', 'cs-2'] });
-  assert.deepEqual(r, { any: true, rows: [{ op: 'I', before: null, after: { type: 'A', name: 'x.example.test' } }] });
+  assert.deepEqual(r, { any: true, truncated: false, rows: [{ op: 'I', before: null, after: { type: 'A', name: 'x.example.test' } }] });
   const win = String.raw`WHERE a\.zone_name IN \(\$1, \$2\) AND a\.at (>=?) \(SELECT v\.at FROM "s"\.karidns_zone_versions v WHERE v\.id = \$3\) AND a\.data_schema = \$4 AND a\.at (<=?) \(SELECT v\.at FROM "s"\.karidns_zone_versions v WHERE v\.id = \$5\) AND \(a\.change_set IS NULL OR NOT \(a\.change_set = ANY\(\$6::text\[\]\)\)\)`;
   assert.match(tx.log[0][0], new RegExp(`${win} LIMIT 1$`));
   assert.deepEqual(tx.log[0][1], ['example.test', 'example.test.', 7, 's', 9, ['cs-1', 'cs-2']]);
   assert.deepEqual(new RegExp(win).exec(tx.log[0][0]).slice(1), ['>', '<'], 'both ends excluded: the rows of an operator\'s version cannot be told from others\'');
   assert.match(tx.log[1][0], /AND a\.table_name = 'records' AND \(coalesce\(a\.after, a\.before\) ->> 'summary'\) IS NULL/);
-  assert.match(tx.log[1][0], /NOT IN \('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY'\) AND \(a\.op <> 'U' OR \(a\.before - 'ordername' - 'auth'\) IS DISTINCT FROM \(a\.after - 'ordername' - 'auth'\)\) ORDER BY a\.id LIMIT 2000$/);
+  assert.match(tx.log[1][0], /NOT IN \('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY'\) AND \(a\.op <> 'U' OR \(a\.before - 'ordername' - 'auth'\) IS DISTINCT FROM \(a\.after - 'ordername' - 'auth'\)\) ORDER BY a\.id LIMIT 2001$/);
   assert.deepEqual(tx.log[1][1], tx.log[0][1]);
   // the ends of versions that have a change set are in the window (their own rows are left out by the change set)
   const incl = fakeTx();
@@ -92,7 +92,13 @@ test('the audit rows that are changes of the records of a zone between two versi
   // up to now: no second version
   const open = fakeTx();
   const o = await S.auditRecordChanges(open, 's', 'example.test', { since: 7, exclude: [] });
-  assert.deepEqual(o, { any: false, rows: [] });
+  assert.deepEqual(o, { any: false, truncated: false, rows: [] });
+  // H7-D3 (R3): 2001 rows were read, so there are more than the 2000 that are judged: the answer says so, and keeps 2000
+  const many = fakeTx([[/SELECT 1 AS ok FROM karidns_auth\.audit_log/, [{ ok: 1 }]], [/SELECT a\.op, a\.before, a\.after/, Array.from({ length: 2001 }, () => ({ op: 'I', before: null, after: { type: 'A' } }))]]);
+  const m = await S.auditRecordChanges(many, 's', 'example.test', { since: 7, exclude: [] });
+  assert.deepEqual([m.any, m.truncated, m.rows.length], [true, true, 2000]);
+  const exact = fakeTx([[/SELECT a\.op, a\.before, a\.after/, Array.from({ length: 2000 }, () => ({ op: 'I', before: null, after: { type: 'A' } }))]]);
+  assert.deepEqual([(await S.auditRecordChanges(exact, 's', 'example.test', { since: 7, exclude: [] })).truncated], [false]);
   assert.ok(!/a\.at < /.test(open.log[0][0]));
 });
 

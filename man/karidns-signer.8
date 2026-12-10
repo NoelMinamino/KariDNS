@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -760,10 +760,18 @@ they reach a file name or an argv word.
 .IP \(bu 2
 \fBKey material\fR exists only in the database, in the \fB0700\fR work directory
 (on tmpfs) for the time a zone is signed, and in the memory of
-\fBdnssec\-signzone\fR. The files are overwritten and unlinked after each zone
-and on every error path; leftovers of a crash (\fBkill \-9\fR) are wiped at the
-next start. The rc script and the wrapper set \fBulimit \-c 0\fR. Keys and key
-text are never logged; messages of the tools are cut to 1 KB.
+\fBdnssec\-signzone\fR. The key files (\fB.private\fR, \fB.key\fR) are
+overwritten and unlinked after each zone and on every error path (0.7: the zone
+files of a run, which are public and can be hundreds of MB, are only unlinked;
+on a copy-on-write file system such as ZFS an overwrite does not reach the old
+blocks anyway, so keep the work directory on tmpfs); leftovers of a crash
+(\fBkill \-9\fR) are wiped at the next start, also those of a pid that a live
+process has now, once nothing in the directory has been written for twice
+\fBtimeout\fR and an hour (and always those of the signer's own pid). The key
+text is not zeroed in memory (JavaScript strings are immutable and small buffers
+share a pool, so a zeroing would give a false assurance). The rc script and the
+wrapper set \fBulimit \-c 0\fR. Keys and key text are never logged; messages of
+the tools are cut to 1 KB.
 .IP \(bu 2
 \fBPrivilege.\fR Its own user, no root. The database role cannot write user data
 (above). The conninfo file is checked like the loader's; the configuration file

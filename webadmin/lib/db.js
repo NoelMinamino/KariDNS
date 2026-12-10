@@ -63,6 +63,15 @@ class SqliteTx {
   async run(sql, params = []) { return { changes: Number(this.stmt(sql).run(...params.map(sqliteParam)).changes) }; }
 }
 
+// SQLITE_BUSY (the primary code of every busy variant): another connection holds the write lock (karidns-zone apply holds one BEGIN IMMEDIATE for a whole zone)
+const isBusy = (e) => (typeof e?.errcode === 'number' ? (e.errcode & 0xff) === 5 : /database is locked/i.test(e?.message ?? ''));
+
+// How long a statement inside a transaction waits for a lock in SQLite itself.  DatabaseSync blocks the whole event loop while it waits, so this is short: the long wait for
+// the write lock is done by tx() in slices that give the loop back (busyMs, the total, is 5 seconds by default)
+const BUSY_SLICE_MS = 50;
+const RETRY_FIRST_MS = 5;
+const RETRY_MAX_MS = 100;
+
 export class SqliteBackend {
   constructor({ sqlite, file, authFile, busyMs = 5000 }) {
     this.sqlite = sqlite;
@@ -72,11 +81,12 @@ export class SqliteBackend {
     this.db = null;
     this.tail = Promise.resolve();
     this.dialect = 'sqlite';
+    this.sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });       // (the tests replace it)
   }
 
   open() {
     this.db = new this.sqlite.DatabaseSync(this.file);
-    this.db.exec(`PRAGMA busy_timeout = ${Number(this.busyMs)}`);
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.prepare('ATTACH DATABASE ?1 AS auth').run(this.authFile);
     // the audit triggers of the zone file (db/karidns_audit.sqlite3.sql) read who writes from a row of their own database: written with the actor row of the auth file
@@ -89,10 +99,32 @@ export class SqliteBackend {
     this.db = null;
   }
 
+  // BEGIN IMMEDIATE, and while another connection holds the write lock a try again after 5 ms, doubling to 100 ms, for busyMs at most (js-server#2, R3): the wait is
+  // a timer, so the requests that need no lock, the health check and the timers of the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).
+  // The lock covers every attached file, so nothing after it can be busy.
+  async beginImmediate() {
+    const t0 = Date.now();
+    this.db.exec('PRAGMA busy_timeout = 0');
+    try {
+      for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
+        try {
+          this.db.exec('BEGIN IMMEDIATE');
+          return;
+        } catch (e) {
+          if (!isBusy(e) || Date.now() - t0 + wait > this.busyMs) throw e;
+        }
+        await this.sleep(wait);
+      }
+    } finally {
+      this.db?.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);          // (a connection closed while the write waited is no second error)
+    }
+  }
+
   // one transaction at a time: the connection is shared, so two requests must not interleave their statements
   tx({ principal = null, name = null, changeSet = null, write = false } = {}, fn) {
     const run = this.tail.then(async () => {
-      this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      if (write) await this.beginImmediate();
+      else this.db.exec('BEGIN');
       try {
         if (write) {
           this.db.prepare("INSERT OR REPLACE INTO auth.karidns_auth_actor (id, principal_id, principal_name, change_set, db_role) VALUES (1, ?1, ?2, ?3, 'karidns-webadmin')")

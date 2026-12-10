@@ -395,14 +395,15 @@ test('the password: changing it asks for the old one', withDeploy({}, async (d) 
   problem(await change({ current: 'dom password 12345' }), 400, 'bad-request');
   const tok = (await d.as(a)('POST', '/tokens', { body: { name: 'ci' } })).body.token;
   assert.equal((await change({ current: 'dom password 12345', new: 'a new password 123', all: true })).status, 200);
-  assert.equal((await d.as(a)('GET', '/auth/me')).status, 200);
+  problem(await d.as(a)('GET', '/auth/me'), 401, 'unauthenticated');          // the session that made the change is replaced (R3, H7-A1; r3_server.test.js has the new one)
   problem(await d.as(b)('GET', '/auth/me'), 401, 'unauthenticated');          // the other session ended
   assert.equal((await d.request('GET', '/auth/me', { token: tok })).status, 200, 'all alone keeps the API tokens');
   problem(await d.request('POST', '/auth/login', { body: { user: 'dom', password: 'dom password 12345' } }), 401, 'invalid-credentials');
   assert.equal((await d.login('dom', 'a new password 123')).status, 200);
   // without all the other sessions stay; tokens revokes the API tokens (audit, 0.6.2), sessions or not
   const c = await d.login('dom', 'a new password 123');
-  assert.equal((await change({ current: 'a new password 123', new: 'yet another one 12', tokens: true })).status, 200);
+  const c2 = await d.login('dom', 'a new password 123');
+  assert.equal((await change({ current: 'a new password 123', new: 'yet another one 12', tokens: true, all: false }, c2)).status, 200);
   assert.equal((await d.as(c)('GET', '/auth/me')).status, 200);
   problem(await d.request('GET', '/auth/me', { token: tok }), 401, 'unauthenticated');
 }));

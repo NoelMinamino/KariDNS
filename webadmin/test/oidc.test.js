@@ -548,6 +548,19 @@ test('start: one client address starts at most 20 sign-ins in 10 minutes (0.6.1,
   } finally { await w.close(); }
 });
 
+test('start: the sign-ins of one IPv6 /64 are counted together, however many addresses it has (H7-A3)', async () => {
+  const w = await world({}, { settings: { 'rate-login': 1000, 'rate-oidc-start': 2, 'trusted-proxy': '127.0.0.1' } });
+  try {
+    const go = async (ip) => (await fetch(`${w.d.base}/auth/oidc/idp/start`, { redirect: 'manual', headers: { 'X-Forwarded-For': ip } })).headers.get('location');
+    assert.match(await go('2001:db8:5:6::1'), /\/authorize/);
+    assert.match(await go('2001:db8:5:6:1::2'), /\/authorize/);
+    assert.equal(await go('2001:db8:5:6:ffff::3'), `${ORIGIN}/#/?oidc=busy`);
+    assert.equal(await states(w.d), 2, 'the refused start made no state');
+    assert.match(await go('2001:db8:5:7::1'), /\/authorize/);          // another /64
+    assert.match(await go('192.0.2.1'), /\/authorize/);
+  } finally { await w.close(); }
+});
+
 test('start: rate-oidc-start is the limit, and a new value (SIGHUP, app.setConfig) is taken at once', async () => {
   const w = await world({}, { settings: { 'rate-login': 1000, 'rate-oidc-start': 2 } });
   try {

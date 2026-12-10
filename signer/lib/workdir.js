@@ -1,4 +1,4 @@
-// The work directory (planning 3.9): <work>/<zone>.<pid>/ with mode 0700, files 0600; key files are overwritten before they are unlinked; the left-overs
+// The work directory (planning 3.9): <work>/<zone>.<pid>.<n>/ with mode 0700, files 0600; key files are overwritten before they are unlinked; the left-overs
 // of a process that died (kill -9) are wiped at the next start.  <work> itself must be ours and closed to others.
 
 import fs from 'node:fs';
@@ -37,7 +37,14 @@ export function wipeFile(file) {
   try { fs.unlinkSync(file); } catch { /* gone */ }
 }
 
-// wipe every entry of a directory, then the directory.  Symbolic links are unlinked, never followed.
+// The files that hold key material: the private key files of dnssec-keygen (K<zone>+<alg>+<tag>.private) and the public ones (.key) next to them, and anything in PEM.  Only
+// these are overwritten before they are unlinked (H7-S1, R3): the zone files of a signing run (export.zone, in.zone, out.zone) are public data, hundreds of MB for a big
+// zone, and writing zeros over each of them and flushing it cost a signing run more than the signing; on a copy-on-write file system (ZFS) the overwrite does not reach the old
+// blocks of any file anyway.
+const KEY_FILE = /\.(private|key|pem)$/i;
+
+// wipe every entry of a directory, then the directory.  Key files are overwritten first (wipeFile), the other files are only unlinked.  Symbolic links are unlinked, never
+// followed.
 export function wipeDir(dir) {
   let entries;
   try {
@@ -48,7 +55,8 @@ export function wipeDir(dir) {
   for (const e of entries) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) wipeDir(p);
-    else wipeFile(p);
+    else if (KEY_FILE.test(e.name)) wipeFile(p);
+    else { try { fs.unlinkSync(p); } catch { /* gone */ } }
   }
   try { fs.rmdirSync(dir); } catch { /* not empty or gone: the caller notices */ }
 }
@@ -85,10 +93,24 @@ function pidAlive(pid, kill = process.kill) {
   }
 }
 
+// when something in a zone directory was last written: the newest time of the directory (files made or removed) and of its files (a tool writing to its output)
+function lastTouched(dir) {
+  let t = fs.statSync(dir).mtimeMs;
+  for (const e of fs.readdirSync(dir)) {
+    try { t = Math.max(t, fs.lstatSync(path.join(dir, e)).mtimeMs); } catch { /* gone */ }
+  }
+  return t;
+}
+
 // At start: wipe the zone directories of processes that are gone (kill -9 leaves them).  Only entries that are directories named like ours
-// (<zone>.<pid>.<n>) are touched, so a work-dir that was pointed at some other directory of ours loses nothing else; a directory whose pid is alive
-// (another instance on the same work-dir) is left alone.  Returns the names that were wiped.
-export function wipeStale(work, { kill = process.kill } = {}) {
+// (<zone>.<pid>.<n>) are touched, so a work-dir that was pointed at some other directory of ours loses nothing else.  A directory whose pid is alive is the directory of
+// another instance on the same work-dir and is left alone, unless (H7-S4, R3: the pids of a rebooted machine are given out again, so a dead signer's pid may be a live
+// process of anything now, and its directory, which holds keys, would stay for good):
+//   - the pid is ours: this is the start of this process, it has made no directory yet, so the directory is a dead one's;
+//   - nothing in it was written for maxAgeMs (cli.js: twice the `timeout` of a tool and an hour: a signing run that lives writes within one `timeout`, a tool that is
+//     quiet longer is killed by it).  Infinity: only the pid decides.
+// Returns the names that were wiped.
+export function wipeStale(work, { kill = process.kill, pid = process.pid, maxAgeMs = Infinity, now = Date.now } = {}) {
   let entries;
   try {
     entries = fs.readdirSync(work, { withFileTypes: true });
@@ -99,8 +121,13 @@ export function wipeStale(work, { kill = process.kill } = {}) {
   for (const e of entries) {
     const m = /^[a-z0-9_.-]+\.([0-9]+)\.[0-9]+$/.exec(e.name);
     if (!m || !e.isDirectory()) continue;
-    if (pidAlive(Number(m[1]), kill)) continue;
-    wipeDir(path.join(work, e.name));
+    const dir = path.join(work, e.name);
+    if (Number(m[1]) !== pid && pidAlive(Number(m[1]), kill)) {
+      let idle = 0;
+      try { idle = now() - lastTouched(dir); } catch { /* unreadable: not ours to judge */ }
+      if (idle <= maxAgeMs) continue;
+    }
+    wipeDir(dir);
     wiped.push(e.name);
   }
   return wiped;

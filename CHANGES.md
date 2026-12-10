@@ -13,6 +13,13 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **WebAdmin: `POST /auth/password` replaces the session, and `all` defaults to `true`** (0.7 review round 3, PR 5): the session that changes the password is
+  replaced by a new one, as the TOTP confirmation does (the answer has the new `csrf` and `expires_at` and a `Set-Cookie`; a script that kept its cookie and CSRF token
+  across the call must take the new ones), and the other sessions of the person end unless the request says `"all": false` (the GUI sends what its box says,
+  as before). `tokens` stays `false`. `require-totp` is judged at every request of a session: after a SIGHUP that makes it stricter, or when a user is made a
+  global master, a session of a user with no TOTP can do nothing but enrol until it has (API tokens are not affected). `trusted-proxy` entries are kept in their
+  canonical form and a value that is no IP address is refused at the start and at SIGHUP (`karidns-webadmin --check` before the upgrade). The rate limits of logins,
+  of bad credentials and of sign-in starts count an IPv6 /64 as one client.
 - **Configuration: `dnstap { }` and `rate-limit { }` are strict, a second `dnstap { }` is an error** (0.7 review round 3): an option in the KariDNS
   `dnstap { }` block that is not in the manual (`socket`, `socket-path`, `identity`, `version`, `queue-size` (or `queue_size`), `log-queries`, `log-responses`,
   `auth-query`, `auth-response`, `require-connect`) is an error (a misspelt `socket` left dnstap enabled and doing nothing), and so is a block with no
@@ -425,6 +432,27 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     its class instead of every pair: 1024 RRs of one owner whose RDATA overlap in the image made 3e10 octet comparisons, and an inbound transfer of any
     number of identical CNAMEs n(n-1)/2 comparisons of two canonical RDATAs. The table is sized for the RRs of the owner (an owner with two CNAMEs does not
     clear 4 KiB), and its hash starts from a number drawn once per process, so a loader cannot choose RRs that collide.
+- **WebAdmin server and signer (0.7 review round 3, PR 5)**:
+  - `GET /audit` on PostgreSQL: the page after the first was a 500 (the cursor's time was bound to a parameter that no part of the statement uses, and PostgreSQL
+    gives such a parameter no type: 42P18). The test that fixed the statement with the gap in it is corrected, and the integration run follows `next_cursor`.
+  - SQLite3: a write that finds the write lock taken by another process (`karidns-zone apply` holds one for a whole zone) no longer stops the process for up
+    to 5 s: SQLite waits 50 ms at most, and the transaction tries again every 5 to 100 ms from a timer until `busyMs` (5 s) is over, so the other requests, the
+    health check and the timers go on.
+  - Bad credentials: a client (an IPv4 address, an IPv6 /64) that has used the tokens of `rate-login` is refused with 429 before the database is asked; good
+    credentials take no token.
+  - A session is judged against `require-totp` and the principal's grants at every request (see the upgrade notes); a password change replaces the session.
+  - `trusted-proxy`: canonical addresses at the start and in the comparison (`2001:DB8::1`, leading zeros, `::ffff:192.0.2.1`), so a proxy written in another
+    form than the kernel shows no longer makes every client the proxy's address. A new `scrypt-ln` at SIGHUP gives a new dummy hash (the time of an unknown
+    name no longer tells the old cost).
+  - Metadata writes and DNSSEC key requests read the zone and write in one transaction under the zone's lock (a zone deleted meanwhile is a 404, not a 500 or
+    a row of a zone that is gone). The list of versions reads one row more than it judges (2000) and says so when the window was longer: a window whose first
+    2000 rows are the signer's serial updates is a marker (`basis: "generation"`), no longer "nothing happened".
+  - `countUnder` (max_rr) and the DNSKEY/DS listing take `disabled = false` (`= 0` on SQLite), as the loader does: a record with `disabled` NULL is not served,
+    so it is neither counted nor shown as a key.
+  - Signer: only key files (`.private`, `.key`) are overwritten before they are unlinked (the zone files of a run were zeroed and flushed too, hundreds of MB
+    for a big zone); the work directory of a dead signer whose pid a live process has got is wiped at the start when it is our own pid or nothing was written
+    in it for twice `timeout` and an hour; a changed `log` at SIGHUP is kept as it is with the usual warning (the logger is made once); the key text is not
+    zeroed in memory on purpose (see the note in `signer/lib/keys.js`).
 - **dag, dnsqps and karidns-zone fixes (0.7 review round 3)**:
   - `dag --hex`: the packet is sent as given, and what dag expects of the answer now follows it: the dig defaults (EDNS, a random client
     COOKIE) and `+cookie` no longer apply, so an answer that echoes the COOKIE of the packet is taken (over UDP it was dropped as a
