@@ -154,6 +154,15 @@ jvalid "...a document with the failure"
 jget "...io.stdin.too-large" messages.0.code io.stdin.too-large
 same "...and no second message (no out of memory after it)" "$($JC "$OUT" count messages)" 1
 rm -f "$T/big.in"
+# tools#3: an input of exactly 64 MiB is read (it was refused as soon as the buffer was full, as karicheck's reader does not)
+truncate -s 67108864 "$T/big.in"; IN="$T/big.in"
+"$ZONE" render --json example.test > "$OUT" 2> "$ERR" < "$IN"
+st=$?
+code=$($JC "$OUT" get messages.0.code 2>&1)
+# (64 MiB of NULs is read whole and is no zone input: the render of its first "line" fails, exit 1, as for any line that is not four fields)
+if [ "$st" = 1 ] && [ "$code" = "db.render.input" ] && ! grep -q "larger than" "$ERR" "$OUT"; then ok "render of an input of exactly 64 MiB is read (exit $st, $code)"
+else bad "render of an input of exactly 64 MiB: exit $st (wanted 1), code '$code' (wanted db.render.input), refused as too large?" "$(head -c 400 "$OUT"; head -c 400 "$ERR")"; fi
+rm -f "$T/big.in"
 printf 'only-an-owner\n' > "$T/render.in"; IN="$T/render.in"
 run "render of a line that is not four fields" 1 render --json example.test
 jvalid "...a document with the failure"

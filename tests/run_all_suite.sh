@@ -899,6 +899,8 @@ register_test "dag" "sh" "tests/run_dag_multiline_ds_single_line_test.sh" "dag +
 register_test "dag" "sh" "tests/run_dag_replay_compare_recorded_test.sh" "dag replay --compare-recorded regression test"
 register_test "dag" "sh" "tests/run_dag_replay_diff_test.sh" "dag replay --diff and diff-file validation"
 register_test "dag" "sh" "tests/run_dag_review_test.sh" "dag (tools review 2026-11-23): +trace / +nssearch / +trace2 do not follow a response that fails TSIG verification, +trace NS addresses of the NS name only, --replay UDP answers by ID, no cut TCP comparison, bad text names skipped, pcapng refused, nanosecond pcap read, +tls-ca for tls/doh (openssl s_server; SKIP without)"
+register_test "dag" "sh" "tests/run_dag_review3_test.sh" "dag (review 3): --hex keeps its own COOKIE and OPT (UDP/TCP, +qr, BADCOOKIE not retried), a 2000-message AXFR without 64 KiB per row (-m), --replay refuses a UDP answer over its buffer"
+register_test "dag" "sh" "tests/run_dag_escape_test.sh" "dag (review 3): URI / alpn / CAA tag / DOA media type / EDE EXTRA-TEXT escaped as dig 9.20 in every style, YAML stays valid; compared with dig 9.20 when installed"
 register_test "core" "sh" "tests/run_karicheck_root_note_test.sh" "karicheck as root: a zone file is read as root and parsed as nobody (-u user, -u root), -u nobody conf (SKIP unless root)"
 register_test "dag" "sh" "tests/run_dag_rr_differential_test.sh" "dag RR wire differential test"
 register_test "dag" "sh" "tests/run_dag_sig0_update_test.sh" "dag RFC 3007 / RFC 2931 SIG(0) client-side transaction updates"

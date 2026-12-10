@@ -298,6 +298,73 @@ static void test_character_string_escaping(void) {
     printf("  -> character-string escaping passed.\n");
 }
 
+/* dag#3, H8-1: the URI target, the SVCB alpn ids and the DOA media type were printed raw ("%.*s", or '?' for DOA); a CAA tag that is
+ * not letters and digits too.  The strings are what dig 9.20.30 prints for the same RDATA (tests/mock_dag_escape_server.pl). */
+static void test_review3_escapes(void) {
+    printf("[TEST] dag: URI / alpn / CAA tag / DOA media type escaped as dig 9.20...\n");
+    char out[512];
+    static const uint8_t uri[] = { 0, 10, 0, 1, 'a', '"', 'b', '\\', 'c', 0x01, ' ', 'd', 0x7f, 0xc3, 0xa9, ';', '@', '(', 'x', ')' };
+    show(256, uri, sizeof(uri), out, sizeof(out), false);
+    assert(strcmp(out, "10 1 \"a\\\"b\\\\c\\001 d\\127\\195\\169;@(x)\"") == 0);
+    static const uint8_t sv[] = { 0, 1, 0, 0, 1, 0, 36,
+                                  2, 'h', '2', 3, 'a', ',', 'b', 3, 'q', '"', 'x', 3, 'b', '\\', 's', 3, 'c', 0x01, 'd',
+                                  6, 's', 'p', ' ', 'a', 'c', 'e', 2, 0xc3, 0xa9, 6, 's', ';', '@', '(', 'x', ')' };
+    assert(sizeof(sv) == 7 + 36);
+    show(64, sv, sizeof(sv), out, sizeof(out), false);
+    assert(strcmp(out, "1 . alpn=\"h2,a\\\\,b,q\\\"x,b\\\\\\\\s,c\\001d,sp\\032ace,\\195\\169,s;@(x)\"") == 0);
+    show(65, sv, sizeof(sv), out, sizeof(out), false);   /* HTTPS shares it */
+    assert(strstr(out, "alpn=\"h2,a\\\\,b,") != NULL);
+    /* RFC 8659 4.1: a tag of letters and digits only, at least one; otherwise the generic form (dig refuses the record) */
+    static const uint8_t caa_bad[] = { 0, 4, 'i', 's', 0x01, 's', 'v' };
+    show(257, caa_bad, sizeof(caa_bad), out, sizeof(out), false);
+    assert(strcmp(out, "\\# 7 00046973017376") == 0);
+    static const uint8_t caa_empty[] = { 0, 0, 'v' };
+    show(257, caa_empty, sizeof(caa_empty), out, sizeof(out), false);
+    assert(strcmp(out, "\\# 3 000076") == 0);
+    static const uint8_t caa_ok[] = { 128, 5, 'i', 's', 's', 'u', 'E', 'x' };
+    show(257, caa_ok, sizeof(caa_ok), out, sizeof(out), false);
+    assert(strcmp(out, "128 issuE \"x\"") == 0);
+    static const uint8_t doa[] = { 0, 0, 0, 1, 0, 0, 0, 2, 3, 10, 't', 'e', '"', 'x', 0x01, 't', '\\', ' ', 0xc3, 0xa9, 1, 2 };
+    show(259, doa, sizeof(doa), out, sizeof(out), false);
+    assert(strcmp(out, "1 2 3 \"te\\\"x\\001t\\\\ \\195\\169\" AQI=") == 0);
+
+    /* YAML: a control character cannot break the single-quoted scalar (YAML 1.2 7.3.2) */
+    char y[64];
+    yaml_single_quote_escape("it's\nok\x7f\x01", y, sizeof(y));
+    assert(strcmp(y, "it''s\\010ok\\127\\001") == 0);
+    yaml_single_quote_escape("ab\n", y, 5);              /* no room for the \DDD: cut before it */
+    assert(strcmp(y, "ab") == 0);
+    printf("  -> URI / alpn / CAA / DOA escaping passed.\n");
+}
+
+/* dag#1: what dag expects of the answer to a --hex packet is read from the packet */
+static void test_hex_query_opts(void) {
+    printf("[TEST] dag: --hex packets keep their own EDNS and COOKIE...\n");
+    query_opts_t qo;
+    memset(&qo, 0, sizeof(qo));
+    qo.want_opt = qo.want_cookie = true;                 /* as the dig defaults or +cookie would have set them */
+    qo.want_padding = true;                              /* +padding: no PADDING of dag's is in the packet either */
+    memset(qo.client_cookie, 0xee, 8);
+    /* ck.example.test A, OPT udp 4096, DO, version 0, COOKIE 0102030405060708 */
+    dag_hex_query_opts(&qo, "123401000001000000000001026b63076578616d706c650474657374000001000100002910000000800000"
+                            "0c000a00080102030405060708");
+    static const uint8_t cc[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    assert(qo.want_opt && qo.udp_payload_size == 4096 && qo.dnssec_ok && qo.edns_version == 0);
+    assert(qo.want_cookie && memcmp(qo.client_cookie, cc, 8) == 0);
+    assert(!qo.want_padding);
+    /* no OPT: no cookie is expected and no OPT is shown, whatever +cookie said */
+    dag_hex_query_opts(&qo, "123401000001000000000000026b63076578616d706c6504746573740000010001");
+    assert(!qo.want_opt && !qo.want_cookie);
+    qo.want_cookie = true;
+    /* an OPT without a COOKIE, EDNS version 1 */
+    dag_hex_query_opts(&qo, "123401000001000000000001026b63076578616d706c65047465737400000100010000290200000100000000");
+    assert(qo.want_opt && !qo.want_cookie && qo.edns_version == 1 && qo.udp_payload_size == 512 && !qo.dnssec_ok);
+    qo.want_opt = true;
+    dag_hex_query_opts(&qo, "1234");                       /* shorter than a header */
+    assert(!qo.want_opt && !qo.want_cookie);
+    printf("  -> --hex query options passed.\n");
+}
+
 /* ---------------------------------------------------------------- 2. round trip */
 static bool parse_line(zone_arena_t *a, const char *line) {
     char text[4096];
@@ -705,6 +772,49 @@ static void test_dag_cli_parsing_helpers_and_error_paths(void) {
     // 7. alloc_result_row
     server_result_t *row = alloc_result_row();
     assert(row != NULL);
+    /* dag#4: a row holds a copy of its message, of its own length */
+    static const uint8_t msg5[5] = { 1, 2, 3, 4, 5 };
+    assert(result_row_set_resp(row, msg5, sizeof(msg5)) && row->resp_len == 5 && memcmp(row->resp_buf, msg5, 5) == 0);
+    assert(result_row_set_resp(row, msg5, 0) && row->resp_len == 0 && row->resp_buf == NULL);
+    assert(result_row_set_resp(row, msg5, 3) && row->resp_len == 3);
+    /* a message that cannot be kept (no allocation of that size) leaves the row empty, and says so once on stderr
+     * (not under ASan: its allocator ends the process on a request that large) */
+#if defined(__SANITIZE_ADDRESS__)
+#define DAG_FMT_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define DAG_FMT_ASAN 1
+#endif
+#endif
+#ifndef DAG_FMT_ASAN
+    {
+        char tmpl[] = "/tmp/dag_fmt_oom.XXXXXX";
+        int efd = mkstemp(tmpl), saved = dup(2);
+        assert(efd >= 0 && saved >= 0);
+        fflush(stderr);
+        dup2(efd, 2);
+        assert(!result_row_set_resp(row, msg5, (size_t)1 << 62) && row->resp_len == 0 && row->resp_buf == NULL);
+        assert(!result_row_set_resp(row, msg5, (size_t)1 << 62) && row->resp_len == 0);
+        fflush(stderr);
+        dup2(saved, 2);
+        close(saved);
+        char got[512];
+        ssize_t gn = pread(efd, got, sizeof(got) - 1, 0);
+        assert(gn > 0);
+        got[gn] = '\0';
+        int lines = 0;
+        for (const char *q = got; (q = strstr(q, ";; warning: out of memory")) != NULL; q++) lines++;
+        assert(lines == 1);
+        close(efd);
+        unlink(tmpl);
+        assert(result_row_set_resp(row, msg5, 3) && row->resp_len == 3);
+    }
+#endif
+    row = alloc_result_row();                               /* the same row again (not counted): its copy is freed, the row is empty */
+    assert(row != NULL && row->resp_buf == NULL && row->resp_len == 0);
+    assert(sizeof(server_result_t) < 1024);
+    free_result_rows();
+    assert(g_server_count == 0);
     reset_dag_arena();
 
     // 8. hexdump & print_ldnsz_payload
@@ -1222,6 +1332,8 @@ static void test_compression_limits(void) {
 int main(void) {
     printf("=== Starting dag RDATA Display Tests ===\n");
     test_character_string_escaping();
+    test_review3_escapes();
+    test_hex_query_opts();
     test_compression_limits();
     test_txt_like_wire_check();
     test_amtrelay_layout();
