@@ -702,7 +702,14 @@ static char *kz_read_all(const char *path, size_t *len) {
     while (buf) {
         if (n == cap) {
             if (cap >= ((size_t)64 << 20)) {
-                dns_diag(DIAG_ERROR, DC_IO_STDIN_TOO_LARGE, path, 0, "The input is larger than %zu bytes\n", cap);
+                /* full, and there may be more: one more byte decides (an input of exactly 64 MiB is taken, as by karicheck's
+                 * kc_read_stdin(); tools#3) */
+                char probe;
+                ssize_t more;
+                while ((more = read(fd, &probe, 1)) < 0 && errno == EINTR) {}
+                if (more == 0) break;
+                if (more < 0) dns_diag(DIAG_ERROR, DC_IO_READ, path, 0, "Could not read %s: %s\n", path, strerror(errno));
+                else dns_diag(DIAG_ERROR, DC_IO_STDIN_TOO_LARGE, path, 0, "The input is larger than %zu bytes\n", (size_t)64 << 20);
                 reported = true;
                 free(buf);
                 buf = NULL;

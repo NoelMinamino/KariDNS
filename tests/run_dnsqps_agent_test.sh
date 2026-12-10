@@ -371,6 +371,35 @@ if [ "$(uname -s)" = "FreeBSD" ]; then
     echo "ok: the sending path is the agent's own; netmap on the control interface is refused on both sides"
 fi
 
+# ---------------------------------------------------------------- 7b. tools#2: the reason in an agent's ERR is printed: no escape sequence reaches the terminal
+A7=$(kari_port 7 15758)
+cat > "$W/esc.pl" <<'PERL'
+use strict; use warnings; use IO::Socket::INET;
+my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $ARGV[0], Proto => 'tcp', Listen => 2, ReuseAddr => 1) or die "listen: $!";
+print STDERR "listening\n";
+my $c = $s->accept or die;
+my $m = "HELLO\nv=2\nnonce=00112233445566778899aabbccddeeff\nauth=0\n";
+print $c pack('N', length $m), $m;
+my $h = '';
+read($c, $h, 4) == 4 or exit 0;          # the RUN: read and refused with a reason full of control bytes
+my $run = '';
+read($c, $run, unpack('N', $h));
+$m = "ERR\nmsg=x\x1b]0;title\x07\x1b[2Jy\x9bz\n";
+print $c pack('N', length $m), $m;
+sleep 10;
+PERL
+perl "$W/esc.pl" "$A7" 2> "$W/esc.err" &
+PIDS="$PIDS $!"
+kari_wait_log "$W/esc.err" listening 10 || fail "the agent with the escape sequence did not start"
+# shellcheck disable=SC2086
+"$DQ" -r --agents "127.0.0.1:$A7" --no-local $CTL -N 100 --agent-timeout 5 > "$W/r18.out" 2> "$W/r18.err"; rc=$?
+ESC=$(printf '\033')
+if grep -qF "agent 127.0.0.1:$A7: x?]0;title??[2Jy?z" "$W/r18.err" && ! grep -q "$ESC" "$W/r18.err"; then
+    echo "ok: the reason of an agent's ERR is printed without its control bytes (exit $rc)"
+else
+    fail "an ERR with control bytes: exit $rc: $(od -c "$W/r18.err" | head -8)"
+fi
+
 # ---------------------------------------------------------------- 8. usage errors
 for bad in "--agent 0.0.0.0:5301" "--agent 127.0.0.1" "--agents nohost" "--no-local" "--agent-key $W/key"; do
     # shellcheck disable=SC2086

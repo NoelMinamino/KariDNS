@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -832,7 +833,23 @@ static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
         }
         ssize_t received = -1;
         for (int tries = 0; tries < 8; tries++) {
-            received = recv(fd, resp, resp_cap, 0);
+#ifdef _WIN32
+            received = recv(fd, resp, resp_cap, 0);   /* (a datagram larger than resp_cap fails here: WSAEMSGSIZE) */
+#else
+            /* dag#5: a datagram larger than the buffer is cut by recv() without a word; MSG_TRUNC (POSIX recvmsg) tells.  Such an answer
+             * is a failure, said once, as over TCP and TLS: it was compared cut before */
+            struct iovec iov = { resp, resp_cap };
+            struct msghdr mh;
+            memset(&mh, 0, sizeof(mh));
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            received = recvmsg(fd, &mh, 0);
+            if (received >= 12 && (mh.msg_flags & MSG_TRUNC) && resp[0] == pkt[0] && resp[1] == pkt[1]) {
+                replay_warn_too_large(server, port, "UDP", 0, resp_cap);   /* (0: the size of a cut datagram is not known) */
+                received = -1;
+                break;
+            }
+#endif
             if (received < 0) break;
             if (received >= 12 && resp[0] == pkt[0] && resp[1] == pkt[1]) break;
             received = -1;
@@ -933,8 +950,10 @@ static bool replay_once(atomic_flag *f) { return !atomic_flag_test_and_set(f); }
 static void replay_warn_too_large(const char *server, int port, const char *tr, size_t len, size_t cap) {
     static atomic_flag told = ATOMIC_FLAG_INIT;
     if (replay_once(&told)) {
-        fprintf(stderr, "[WARNING] a %s answer of %zu bytes from %s:%d is larger than the %zu-byte replay buffer: such answers "
-                        "count as failed, they are not compared cut (said once)\n", tr, len, server, port, cap);
+        char size[40] = "";
+        if (len) snprintf(size, sizeof(size), " of %zu bytes", len);
+        fprintf(stderr, "[WARNING] a %s answer%s from %s:%d is larger than the %zu-byte replay buffer: such answers "
+                        "count as failed, they are not compared cut (said once)\n", tr, size, server, port, cap);
     }
 }
 

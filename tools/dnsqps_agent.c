@@ -1,6 +1,7 @@
 /* dnsqps: the agent and the controller (docs/dnsqps.md "Several client hosts").
  * Messages: a 4-byte big-endian length (1 .. DQ_MSG_MAX) and that many bytes of lines, "VERB\n" then "key=value\n".  Everything that arrives is untrusted:
- * the length, the number of lines, the characters of a key, every number (decimal digits, at most 2^58, so that the sums of 17 senders cannot overflow),
+ * the length, the number of lines, the characters of a key, every number (decimal digits; a count at most 2^58, so that the sums of 17 senders cannot
+ * overflow; a sum of ns or octets any 64-bit value, added saturating: dq_msg_sum()), the I/O path name, the text of an ERR (printable() before it is shown),
  * the histogram (bucket indexes in rising order), and the counts against each other (a result that does not add up is refused).
  * With a key both sides authenticate every message after the HELLO, the RUN with its options and the RESULT included (HMAC-SHA256, RFC 2104, bound
  * to the other side's fresh nonce, the direction and a sequence number: dq_conn_t in dnsqps.h; OpenSSL, which dnsqps links already).  Nothing is
@@ -96,21 +97,40 @@ const char *dq_msg_get(const dq_msg_t *m, const char *key) {
     return NULL;
 }
 
-static bool str_u64(const char *s, uint64_t *out) {
+/* decimal digits only, at most lim */
+static bool str_u64_lim(const char *s, uint64_t lim, uint64_t *out) {
     if (*s < '0' || *s > '9') return false;
     uint64_t x = 0;
     for (; *s; s++) {
         if (*s < '0' || *s > '9') return false;
-        x = x * 10 + (uint64_t)(*s - '0');
-        if (x > NUM_LIM) return false;
+        uint64_t d = (uint64_t)(*s - '0');
+        if (x > (lim - d) / 10) return false;
+        x = x * 10 + d;
     }
     *out = x;
     return true;
 }
 
+static bool str_u64(const char *s, uint64_t *out) { return str_u64_lim(s, NUM_LIM, out); }
+
 bool dq_msg_u64(const dq_msg_t *m, const char *key, uint64_t *out) {
     const char *v = dq_msg_get(m, key);
     return v && str_u64(v, out);
+}
+
+/* tools#1: a sum of nanoseconds or octets (lat_sum, hsum, t_conn_sum, sent_bytes, recv_bytes) is not a count: it grows past 2^58 within
+ * the run lengths -l allows (2 Mqps at 2 ms adds 4e12 ns a second: 2^58 in 20 hours), and the agent was failed for it.  Any 64-bit value
+ * is taken; the controller adds such sums with dq_sat_add() */
+bool dq_msg_sum(const dq_msg_t *m, const char *key, uint64_t *out) {
+    const char *v = dq_msg_get(m, key);
+    return v && str_u64_lim(v, UINT64_MAX, out);
+}
+
+/* tools#2: a text an agent sent (the I/O path name, the reason of an ERR) goes to the terminal: every byte but printable ASCII is a '?',
+ * so that an agent (or the path to it) cannot send escape sequences */
+static void printable(char *s) {
+    for (; *s; s++)
+        if ((unsigned char)*s < 0x20 || (unsigned char)*s >= 0x7f) *s = '?';
 }
 
 static bool msgb_put(dq_msgb_t *b, const char *s, size_t n) {
@@ -243,7 +263,10 @@ int dq_conn_recv(dq_conn_t *c, unsigned wait_ms, dq_msg_t *m, char *err, size_t 
                     if (!ok) {   /* say what the peer said, if it is an ERR, but take nothing of it */
                         const char *w = NULL;
                         if (dq_msg_parse(c->buf, c->plen, m, NULL, 0) == 0 && !strcmp(m->verb, "ERR")) w = dq_msg_get(m, "msg");
-                        if (err && errlen) snprintf(err, errlen, "a message that is not authenticated%s%.120s", w ? ": ERR " : "", w ? w : "");
+                        if (err && errlen) {
+                            snprintf(err, errlen, "a message that is not authenticated%s%.120s", w ? ": ERR " : "", w ? w : "");
+                            printable(err);
+                        }
                         return -1;
                     }
                     c->rseq++;
@@ -305,15 +328,17 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
     uint64_t run_ns, thr, sock, hmin, hmax;
     if (!dq_msg_u64(m, "sent", &c->sent) || !dq_msg_u64(m, "completed", &c->completed) || !dq_msg_u64(m, "lost", &c->lost) ||
         !dq_msg_u64(m, "malformed", &c->malformed) || !dq_msg_u64(m, "unmatched", &c->unmatched) || !dq_msg_u64(m, "foreign", &c->foreign) ||
-        !dq_msg_u64(m, "send_errs", &c->send_errs) || !dq_msg_u64(m, "recv_errs", &c->recv_errs) || !dq_msg_u64(m, "sent_bytes", &c->sent_bytes) ||
-        !dq_msg_u64(m, "recv_bytes", &c->recv_bytes) || !dq_msg_u64(m, "run_ns", &run_ns) || !dq_msg_u64(m, "threads", &thr) ||
-        !dq_msg_u64(m, "sockets", &sock) || !dq_msg_u64(m, "hcount", &r->h.count) || !dq_msg_u64(m, "hsum", &r->h.sum_ns) ||
+        !dq_msg_u64(m, "send_errs", &c->send_errs) || !dq_msg_u64(m, "recv_errs", &c->recv_errs) || !dq_msg_sum(m, "sent_bytes", &c->sent_bytes) ||
+        !dq_msg_sum(m, "recv_bytes", &c->recv_bytes) || !dq_msg_u64(m, "run_ns", &run_ns) || !dq_msg_u64(m, "threads", &thr) ||
+        !dq_msg_u64(m, "sockets", &sock) || !dq_msg_u64(m, "hcount", &r->h.count) || !dq_msg_sum(m, "hsum", &r->h.sum_ns) ||
         !dq_msg_u64(m, "hmin", &hmin) || !dq_msg_u64(m, "hmax", &hmax)) {
         mset(err, errlen, "a result field is missing or not a number");
         return -1;
     }
     const char *rc = dq_msg_get(m, "rc"), *io = dq_msg_get(m, "io"), *hb = dq_msg_get(m, "hb");
     if (!rc || !io || !hb || strlen(io) >= sizeof r->io_buf) { mset(err, errlen, "a result field is missing"); return -1; }
+    for (const char *p = io; *p; p++)   /* tools#2: a path name (sendto, mmsg, tcp, netmap, xdp) is printed: nothing else is taken */
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) { mset(err, errlen, "bad I/O path name"); return -1; }
     uint64_t rsum = 0;
     for (int i = 0; i < DQ_NRCODE; i++) {
         if (!*rc) { mset(err, errlen, "bad rcode list"); return -1; }
@@ -331,7 +356,7 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
     uint64_t hcount = r->h.count;
     if (!dq_hist_decode(&r->h, hb) || r->h.count != hcount) { mset(err, errlen, "bad histogram"); return -1; }
     r->h.sum_ns = 0;
-    dq_msg_u64(m, "hsum", &r->h.sum_ns);
+    dq_msg_sum(m, "hsum", &r->h.sum_ns);
     /* "truncated" is newer than the other fields: an agent built before it does not send it (0); one that does must send a number */
     if (dq_msg_get(m, "truncated") && !dq_msg_u64(m, "truncated", &c->truncated)) { mset(err, errlen, "a result field is not a number"); return -1; }
     {   /* the TCP fields: each present one must be a number (the agent is not trusted); they are counts, nothing to add up with the rest */
@@ -340,7 +365,7 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
             if (!dq_msg_u64(m, "tcp", &tv) || (dq_msg_get(m, "keepopen") && !dq_msg_u64(m, "keepopen", &kv)) || (dq_msg_get(m, "pipeline") && !dq_msg_u64(m, "pipeline", &pv)) ||
                 (dq_msg_get(m, "t_connects") && !dq_msg_u64(m, "t_connects", &c->connects)) || (dq_msg_get(m, "t_connect_fails") && !dq_msg_u64(m, "t_connect_fails", &c->connect_fails)) ||
                 (dq_msg_get(m, "t_resets") && !dq_msg_u64(m, "t_resets", &c->resets)) || (dq_msg_get(m, "t_server_closes") && !dq_msg_u64(m, "t_server_closes", &c->server_closes)) ||
-                (dq_msg_get(m, "t_short_reads") && !dq_msg_u64(m, "t_short_reads", &c->short_reads)) || (dq_msg_get(m, "t_conn_sum") && !dq_msg_u64(m, "t_conn_sum", &c->conn_sum_ns)) ||
+                (dq_msg_get(m, "t_short_reads") && !dq_msg_u64(m, "t_short_reads", &c->short_reads)) || (dq_msg_get(m, "t_conn_sum") && !dq_msg_sum(m, "t_conn_sum", &c->conn_sum_ns)) ||
                 (dq_msg_get(m, "t_conn_cnt") && !dq_msg_u64(m, "t_conn_cnt", &c->conn_cnt)) || (dq_msg_get(m, "t_conn_max") && !dq_msg_u64(m, "t_conn_max", &c->conn_max_ns))) {
                 mset(err, errlen, "a result field is not a number");
                 return -1;
@@ -791,7 +816,8 @@ typedef struct {
 static void fail_agent(ctl_ctx_t *x, ctl_agent_t *a, const char *why) {
     a->failed = true;
     snprintf(a->why, sizeof a->why, "%s", why);
-    if (!x->fail[0]) snprintf(x->fail, sizeof x->fail, "agent %.100s: %.140s", a->name, why);
+    printable(a->why);   /* (the msg of an agent's ERR) */
+    if (!x->fail[0]) snprintf(x->fail, sizeof x->fail, "agent %.100s: %.140s", a->name, a->why);
 }
 
 /* one look at every agent's connection; a PROG, READY or RESULT is taken, anything else fails the agent */
@@ -813,7 +839,7 @@ static void ctl_poll(ctl_ctx_t *x, unsigned wait_ms) {
             else if (!strcmp(m.verb, "PROG") && a->ready) {
                 dq_livesum_t p;
                 if (!dq_msg_u64(&m, "sent", &p.sent) || !dq_msg_u64(&m, "done", &p.done) || !dq_msg_u64(&m, "lost", &p.lost) ||
-                    !dq_msg_u64(&m, "lat_sum", &p.lat_sum) || !dq_msg_u64(&m, "lat_cnt", &p.lat_cnt)) { fail_agent(x, a, "bad progress message"); break; }
+                    !dq_msg_sum(&m, "lat_sum", &p.lat_sum) || !dq_msg_u64(&m, "lat_cnt", &p.lat_cnt)) { fail_agent(x, a, "bad progress message"); break; }
                 a->prog = p;
             } else if (!strcmp(m.verb, "RESULT") && a->ready) {
                 if (dq_result_get(&m, &a->rep, err, sizeof err) < 0) { fail_agent(x, a, err); break; }
@@ -872,7 +898,7 @@ static int ctl_tick(void *p, dq_livesum_t *live) {
         live->sent += x->ag[i].prog.sent;
         live->done += x->ag[i].prog.done;
         live->lost += x->ag[i].prog.lost;
-        live->lat_sum += x->ag[i].prog.lat_sum;
+        live->lat_sum = dq_sat_add(live->lat_sum, x->ag[i].prog.lat_sum);
         live->lat_cnt += x->ag[i].prog.lat_cnt;
     }
     return 0;

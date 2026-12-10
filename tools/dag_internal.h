@@ -233,7 +233,7 @@ typedef struct {
     uint16_t qdcount, ancount, nscount, arcount;
     bool qr, aa, tc, rd, ra, ad, cd;
     ssize_t resp_len;
-    uint8_t resp_buf[65535];
+    uint8_t *resp_buf;      // the message, resp_len octets (malloc, result_row_set_resp(); NULL when none): not a 64 KiB array per row (dag#4)
     uint32_t semantic_hash; // 順不同ハッシュの合計値 (Wire format)
     uint32_t record_hash;   // 順不同レコードハッシュの合計値 (Canonical Text)
     long elapsed_ms;
@@ -569,6 +569,8 @@ const char *get_system_resolver(void);
 
 extern int g_server_count;
 server_result_t *alloc_result_row(void);
+bool result_row_set_resp(server_result_t *row, const uint8_t *resp, size_t n);
+void free_result_rows(void);
 void calculate_packet_hashes(const uint8_t *pkt, size_t pkt_len, uint32_t *wire_hash_out, uint32_t *record_hash_out);
 
 ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap);

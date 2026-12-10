@@ -259,12 +259,15 @@ static void test_classify_many_rrs(void) {
 static void test_comparison_rows(void) {
     printf("[TEST] comparison summary: rows are compared only for the same question\n");
     static server_result_t a, b;
+    static uint8_t abuf[4096], bbuf[4096];   /* (resp_buf points to the message: dag#4) */
     pkt_t p;
     pkt_begin(&p, QR, "www.example.test.", 1);
     memset(&a, 0, sizeof(a));
+    a.resp_buf = abuf;
     memcpy(a.resp_buf, p.b, p.len); a.resp_len = (ssize_t)p.len; a.qdcount = 1; a.msg_index = 1;
     pkt_begin(&p, QR, "WWW.Example.TEST.", 1);
     memset(&b, 0, sizeof(b));
+    b.resp_buf = bbuf;
     memcpy(b.resp_buf, p.b, p.len); b.resp_len = (ssize_t)p.len; b.qdcount = 1; b.msg_index = 1;
     CHECK(results_comparable(&a, &b));
     b.msg_index = 2;                                   /* AXFR の別メッセージ */

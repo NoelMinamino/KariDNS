@@ -1259,6 +1259,14 @@ static void test_agent_msgs(void) {
         CHECK(dq_conn_recv(&ct, 1000, &m, err, sizeof err) == -1 && strstr(err, "not authenticated: ERR authentication failed"));
         dq_conn_close(&ct);
         close(sv[1]);
+        /* tools#2: the text of such an ERR is printed: an escape sequence in it reaches the terminal as '?' */
+        CHECK(sockpair(sv));
+        dq_conn_init(&ct, sv[0]);
+        dq_conn_auth(&ct, key, strlen(key), false, na, nc);
+        CHECK(write(sv[1], "\0\0\0\x10" "ERR\nmsg=a\033[2Jb\x9b\n", 20) == 20);
+        CHECK(dq_conn_recv(&ct, 1000, &m, err, sizeof err) == -1 && strstr(err, "not authenticated: ERR a?[2Jb?") && !strchr(err, '\033'));
+        dq_conn_close(&ct);
+        close(sv[1]);
     }
     /* T3-L3: a transmit buffer smaller than the largest frame is refused when the path opens */
     CHECK(dq_frame_cap_check(DQ_FRMAX, "x", err, sizeof err) == 0);
@@ -1442,6 +1450,64 @@ static void test_result_msgs(void) {
         for (unsigned k = 0; k < m2.n; k++)
             if (!strcmp(m2.k[k], tam[i].key)) m2.v[k] = (char *)tam[i].val;
         CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1);
+    }
+    /* tools#2: the I/O path name is printed by the controller: only [a-z0-9_-] is taken */
+    const char *bad_io[] = { "net\033[2Jmap", "NETMAP", "net map", "x\177" };
+    for (size_t i = 0; i < sizeof bad_io / sizeof bad_io[0]; i++) {
+        dq_msg_t m2 = m;
+        for (unsigned k = 0; k < m2.n; k++)
+            if (!strcmp(m2.k[k], "io")) m2.v[k] = (char *)bad_io[i];
+        CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1 && strstr(err, "I/O path"));
+    }
+    /* tools#1: a sum of ns or octets (hsum, sent_bytes, recv_bytes, t_conn_sum) takes any 64-bit value: 2^58 is reached in a long run */
+    {
+        dq_msg_t m2 = m;
+        for (unsigned k = 0; k < m2.n; k++) {
+            if (!strcmp(m2.k[k], "hsum")) m2.v[k] = (char *)"288230376151711745";          /* 2^58 + 1 */
+            if (!strcmp(m2.k[k], "sent_bytes")) m2.v[k] = (char *)"18446744073709551615";  /* UINT64_MAX */
+            if (!strcmp(m2.k[k], "recv_bytes")) m2.v[k] = (char *)"9223372036854775808";
+        }
+        CHECK(m2.n + 2 <= DQ_MSG_MAXKV);
+        m2.k[m2.n] = (char *)"tcp"; m2.v[m2.n++] = (char *)"1";
+        m2.k[m2.n] = (char *)"t_conn_sum"; m2.v[m2.n++] = (char *)"1000000000000000000";
+        int g = dq_result_get(&m2, &r2, err, sizeof err);
+        if (g) fprintf(stderr, "result with large sums: %s\n", err);
+        CHECK(g == 0 && r2.h.sum_ns == ((uint64_t)1 << 58) + 1 && r2.c.sent_bytes == UINT64_MAX && r2.c.recv_bytes == ((uint64_t)1 << 63) &&
+              r2.c.conn_sum_ns == 1000000000000000000ULL && r2.tcp);
+        for (unsigned k = 0; k < m2.n; k++)
+            if (!strcmp(m2.k[k], "hsum")) m2.v[k] = (char *)"18446744073709551616";   /* UINT64_MAX + 1 */
+        CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1);
+        for (unsigned k = 0; k < m2.n; k++) {
+            if (!strcmp(m2.k[k], "hsum")) m2.v[k] = (char *)"5";
+            if (!strcmp(m2.k[k], "sent")) m2.v[k] = (char *)"288230376151711745";       /* a count stays at most 2^58 */
+        }
+        CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1);
+    }
+    {
+        char t3[128];
+        uint64_t u = 0;
+        snprintf(t3, sizeof t3, "X\nn=18446744073709551615\nb=18446744073709551616\nc=288230376151711745\n");
+        dq_msg_t mn;
+        CHECK(dq_msg_parse(t3, strlen(t3), &mn, err, sizeof err) == 0);
+        CHECK(dq_msg_sum(&mn, "n", &u) && u == UINT64_MAX && !dq_msg_sum(&mn, "b", &u) && !dq_msg_sum(&mn, "none", &u));
+        CHECK(dq_msg_sum(&mn, "c", &u) && u == ((uint64_t)1 << 58) + 1 && !dq_msg_u64(&mn, "c", &u));
+        /* the controller adds such sums saturating */
+        CHECK(dq_sat_add(UINT64_MAX - 1, 5) == UINT64_MAX && dq_sat_add(2, 3) == 5 && dq_sat_add(UINT64_MAX, 0) == UINT64_MAX);
+        dq_counts_t ca, cb;
+        memset(&ca, 0, sizeof ca);
+        memset(&cb, 0, sizeof cb);
+        ca.sent_bytes = ca.recv_bytes = ca.conn_sum_ns = UINT64_MAX - 1;
+        cb.sent_bytes = cb.recv_bytes = cb.conn_sum_ns = 7;
+        ca.sent = 1; cb.sent = 2;
+        dq_counts_add(&ca, &cb);
+        CHECK(ca.sent_bytes == UINT64_MAX && ca.recv_bytes == UINT64_MAX && ca.conn_sum_ns == UINT64_MAX && ca.sent == 3);
+        dq_hist_t ha, hb2;
+        dq_hist_init(&ha);
+        dq_hist_init(&hb2);
+        ha.sum_ns = UINT64_MAX - 2;
+        hb2.sum_ns = 10;
+        dq_hist_merge(&ha, &hb2);
+        CHECK(ha.sum_ns == UINT64_MAX);
     }
     dq_msg_t m3 = m;
     m3.n--;   /* the last field (hb) is missing */
