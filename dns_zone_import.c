@@ -1853,7 +1853,7 @@ static int zi_sfail(zi_t *z, const char *what, int rc, const char *shown, const 
     return zi_dbfail(z, what);
 }
 
-#define ZI_SFAIL(what, rc) do { status = zi_sfail(z, (what), (rc), shown, rows->zone); goto out; } while (0)
+#define ZI_SFAIL(what, rc) do { status = zi_sfail(z, (what), (rc), shown, zone); goto out; } while (0)   /* (zone: the copy made at the start; zrows_free() clears rows) */
 
 /* Everything of a signer import in the transaction.  ZI_OK, ZI_FAIL, ZI_BUSY, ZI_CHANGED; the caller rolls back unless this committed.  farena: the parsed file. */
 /* farena: the zone arena of the file; it is destroyed here as soon as it has been compared (the caller's destroy of the emptied arena is harmless).  The memory

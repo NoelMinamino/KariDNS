@@ -629,6 +629,7 @@ register_test "core" "sh" "tests/run_roundtrip_test.sh" "Zone parser to wire ser
 register_test "core" "sh" "tests/run_karicheck_glue_test.sh" "karicheck in-bailiwick glue record verification"
 register_test "core" "sh" "tests/run_karicheck_semantic_lint_test.sh" "karicheck RFC semantic linter checks"
 register_test "core" "sh" "tests/run_karicheck_nsec_soa_test.sh" "karicheck zone: the NSEC chain (order, closure, gaps, bitmaps) and the SOA timers (RFC 4034, RFC 4035, RFC 1912, RFC 2308), warnings only"
+register_test "core" "sh" "tests/run_karicheck_r3_pr3_lint_test.sh" "karicheck zone: the catalog version TXT in the RFC 3597 form, and an NSEC bitmap check of an owner with more than 256 types (R3 PR3)"
 register_test "core" "sh" "tests/run_karicheck_matrix_test.sh" "karicheck diagnostic matrix: RDATA/DNSSEC/structure/tinydns/catalog/config lint, exit status contract"
 register_test "core" "sh" "tests/run_karicheck_zonemd_ldns_test.sh" "karicheck ZONEMD digests against ldns-signzone (SKIP without ldns)"
 register_test "core" "sh" "tests/run_phase2_core_audit_test.sh" "Phase 2 Core architecture audit test"
