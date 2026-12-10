@@ -40,6 +40,25 @@ static _Thread_local bool t_resolve_sibling_glue;
  * is not stored in the shared response cache; and the SERVFAIL gets an extended error */
 static _Thread_local bool t_resolve_alias_expanded;
 static _Thread_local bool t_resolve_alias_failed;
+/* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
+ * zone is a secondary whose SOA EXPIRE has passed (RFC 1034 §4.3.5, RFC 1035 §3.3.13).  The routed zone's own expiry is decided in process_query_body()
+ * before the lookup; this is the same decision for a zone the lookup reaches.  xzone_expired: the chain leads into such a zone that does not serve stale
+ * (serve-stale no, or secondary-stale-max has passed): the chain stops there, and process_query_body() answers SERVFAIL with EDE 24 to a query with RD=1 and the
+ * chain up to there to one with RD=0 (as BIND 9.20 does, measured; see there).  xzone_stale: data of such a zone that serves stale is in the answer: EDE 3
+ * (RFC 8767 §4, RFC 8914 §4.4); a chain sets the flag, and so does the glue of a sibling zone as soon as one of its records is written (also when the rest did not fit). */
+static _Thread_local bool t_resolve_xzone_expired;
+static _Thread_local bool t_resolve_xzone_stale;
+
+enum { ZX_LIVE = 0, ZX_STALE, ZX_EXPIRED };
+/* The state of the zone `e` for an answer that reads it without having been routed to it (the same test as process_query_body()'s for the routed zone):
+ * ZX_LIVE (a primary, a zone not transferred yet, or an expire timer that has not run out), ZX_STALE (expired, and it answers with its data) or ZX_EXPIRED */
+static int zone_expiry_state(server_config_t *cfg, zone_db_entry_t *e) {
+  const time_t deadline = zone_expire_deadline(e);
+  if (deadline <= 0) return ZX_LIVE;
+  const time_t now = time(NULL);
+  if (now <= deadline) return ZX_LIVE;
+  return zone_expired_serves_stale(cfg, cfg ? zone_entry_config(cfg, e) : NULL, zone_vname(e), deadline, now) ? ZX_STALE : ZX_EXPIRED;
+}
 
 /* D1a step 8 (design 5): a CNAME / DNAME chain or the glue of an NS / MX / SRV target leads into a zone of the view that is in the directory and whose data
  * is not in memory.  The answer is what it is without it -- the chain stops there (RFC 1034 4.3.2: the resolver follows it itself) and the sibling's glue is left
@@ -553,6 +572,14 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
       if (sib && sib != img && sib_ctx->cfg && sib_ctx->cfg->acl_query_active &&
           !zone_query_permitted(sib_ctx->cfg, zone_entry_config(sib_ctx->cfg, sib_entry), sib_ctx->view->name, sib_ctx->client_ip))
         return true;
+      /* RFC 1034 §4.3.5, RFC 1035 §3.3.13: a sibling secondary whose EXPIRE has passed gives no glue, unless it serves stale (RFC 8767 §4: then the
+       * glue is its data, and the answer carries EDE 3, RFC 8914 §4.4; set below when an address was added) */
+      bool sib_stale = false;
+      if (sib && sib != img) {
+        const int zx = zone_expiry_state(sib_ctx->cfg, sib_entry);
+        if (zx == ZX_EXPIRED) return true;
+        sib_stale = zx == ZX_STALE;
+      }
       if (sib && sib != img) {
         /* C2: the sibling's records are chosen with the sibling's own tag definitions, as for a CNAME into another zone
          * (resolve_name_answer()); a sibling whose SOA this client does not see gives no glue (B8t-1).  Its view is taken
@@ -562,9 +589,12 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
         zone_client_view(sib, sib_ctx->cfg, sib_zcfg, sib_ctx->client_ip, false, NULL, 0, &sv, NULL);
         if ((sib->flags & ZONE_IMAGE_F_SOA_ATTR) && zone_image_visible_soa(sib, &sv, NULL) == ZONE_IMAGE_NONE) return true;
         rr_filter_t sf = { sv.loc, NULL, sv.loc_tag, 0, NULL };
-        if (append_additional_from_zone(sib, sib_entry->domain, target, zone_image_find_name(sib, target), dnssec_ok,
-                                        &sf, res, max_res_len, offset, comp_ctx, arcount) < 0)
-          return false;
+        const uint16_t sib_arcount0 = *arcount;
+        const int sib_rc = append_additional_from_zone(sib, sib_entry->domain, target, zone_image_find_name(sib, target), dnssec_ok,
+                                                       &sf, res, max_res_len, offset, comp_ctx, arcount);
+        /* (also when the A fits and the AAAA does not: the address that stays is stale data) */
+        if (sib_stale && *arcount != sib_arcount0) t_resolve_xzone_stale = true;
+        if (sib_rc < 0) return false;
       }
     }
   }
@@ -1725,6 +1755,18 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 k = wend;                         /* (the wildcard's own records are not listed) */
               }
             }
+            /* H2-U1: RFC 4592 §3.3.3 treats a CNAME at the source of synthesis "essentially" as part 'a' treats one at an existing name, so what RFC
+             * 4035 §2.5 / RFC 2181 §10.1 allow beside a CNAME applies here too: a question for NSEC or RRSIG is about the name itself, and the NSEC
+             * (RRSIG) RRset the wildcard has, with the QNAME as owner, is the answer whichever of the records comes first in the zone; the CNAME is
+             * not followed (BIND 9.20 answers the same at an existing name and at a wildcard).  The same test as at the existing name above. */
+            bool wc_qtype_at_cname_owner = false;
+            if (qtypes[0] == 47 || qtypes[0] == 46) {
+              for (uint32_t s = k; s < wend; s++) {
+                if (img_rrs[s].type != qtypes[0] || !(qclass == 255 || qclass == img_rrs[s].class_val) || rr_not_served(img, s)) continue;
+                uint32_t s_ttl;
+                if (rr_valid(img, s, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &s_ttl)) { wc_qtype_at_cname_owner = true; break; }
+              }
+            }
             for (; k < wend; k++) {
               uint16_t r_class = img_rrs[k].class_val;
               bool class_matches = (qclass == 255 || qclass == r_class);
@@ -1739,7 +1781,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               uint16_t rec_type = img_rrs[k].type;
               bool follow_cname = false;
               if (rec_type == 5) {
-                if (qtypes[0] != 5 && qtypes[0] != 255) { follow_cname = true; }
+                if (qtypes[0] != 5 && qtypes[0] != 255 && !wc_qtype_at_cname_owner) { follow_cname = true; }
               }
               if (follow_cname) {
                 wc_proof_add(&wc_proofs, current_qname, db_entry->domain, current_zone, db_entry);   /* one proof per expansion (see wc_proof_t) */
@@ -1831,6 +1873,20 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           WC_PROOFS_AT_STOP();
           return;
         }
+        /* RFC 1034 §4.3.5, RFC 1035 §3.3.13: the zone the chain leads into has expired: it is not answered from, as the routed zone is not (a
+         * CNAME, a DNAME or a wildcard CNAME all come here).  The chain stops here, nothing of that zone is read, and the answer is not stored (as for an
+         * allow-query refusal above).  What the query then gets is decided by process_query_body() as BIND 9.20.31 does (measured: an expired secondary,
+         * serve-stale not set; a primary's CNAME, a CNAME chain and a DNAME into it, a CNAME to a name it does not have): RD=0, the chain up to here, NOERROR, no EDE;
+         * RD=1, SERVFAIL, no EDE (here with EDE 24, as for the routed zone).  Serving stale (RFC 8767 §4) continues with the zone's data and the answer
+         * carries EDE 3 (RFC 8914 §4.4). */
+        const int zx = zone_expiry_state(cfg, new_db_entry);
+        if (zx == ZX_EXPIRED) {
+          t_resolve_xzone_expired = true;
+          t_resolve_crossed_zone = true;
+          WC_PROOFS_AT_STOP();
+          return;
+        }
+        if (zx == ZX_STALE) t_resolve_xzone_stale = true;
         *db_entry_ptr = new_db_entry;
         *current_zone_ptr = atomic_load_explicit(&new_db_entry->rcu.active, memory_order_acquire);
         t_resolve_crossed_zone = true;
@@ -2807,8 +2863,18 @@ size_t dns_rrl_slip_response(uint8_t *res, size_t res_len, size_t buf_cap) {
   res[2] |= 0x02; // TC=1
   /* 質問の終わりは応答自身から求める (要求の質問を写していない応答 (QDCOUNT=0 の FORMERR など) でも
    * OPT の途中で切らない)。質問セクションまで切り詰めるが、OPT は残す (RFC 6891 §7) */
-  size_t q_end = get_question_end_offset(res, res_len, (uint16_t)((res[4] << 8) | res[5]));
-  size_t len = dns_truncate_keep_opt(res, res_len, q_end);
+  size_t q_end;
+  size_t len;
+  if (question_end_strict(res, res_len, (uint16_t)((res[4] << 8) | res[5]), &q_end)) {
+    len = dns_truncate_keep_opt(res, res_len, q_end);
+  } else {
+    /* A relayed answer (a forward zone, a program zone) whose question section is malformed or runs past the message: where its question ends
+     * and where an OPT RR starts cannot be told, so nothing of the payload is kept (get_question_end_offset() would give res_len here and
+     * dns_truncate_keep_opt() would leave all of it: no slip, and stale bytes after the counts).  The header alone with TC=1 and every count 0
+     * (RFC 1035 §4.1.1: the counts say what follows; TC=1: the client asks again over TCP, RFC 1035 §4.2.1). */
+    memset(res + 4, 0, DNS_HEADER_SIZE - 4);
+    len = DNS_HEADER_SIZE;
+  }
   if (t_query_tsig.status == TSIG_REQ_NONE || t_query_tsig.status == TSIG_REQ_FORMERR) return len;
   size_t limit = t_query_tsig.res_limit;
   if (limit == 0 || limit > buf_cap) limit = buf_cap;
@@ -4615,6 +4681,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 18, "Query refused due to access control");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
+    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
     if (db_entry) {
         time_t deadline = zone_expire_deadline(db_entry);
         const time_t qnow = deadline > 0 ? time(NULL) : 0;
@@ -4631,6 +4698,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                 return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
             } else {
                 add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
+                stale_ede_added = true;
             }
         }
     }
@@ -5049,6 +5117,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_sibling_glue = false;
   t_resolve_alias_expanded = false;
   t_resolve_alias_failed = false;
+  t_resolve_xzone_expired = false;
+  t_resolve_xzone_stale = false;
   int minimal_mode = mr_mode;   /* minimal-responses of the client's view, no-auth-recursive resolved by the RD bit (above) */
   resolve_name(current_qname, qclass, qtypes, num_qtypes, &db_entry, &current_zone, res, body_max_len,
                &offset, comp_ctx, &ancount, &nscount, &arcount,
@@ -5060,6 +5130,22 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                edns.ecs_source_prefix,
                &edns.ecs_scope_prefix);
   if (t_resolve_alias_failed && (res[3] & 0x0F) == 2) add_ede(&edns, send_ede, 22, "ALIAS target could not be resolved");   // 22: No Reachable Authority (RFC 8914)
+  if (t_resolve_xzone_expired && (req[2] & 0x01)) {
+    /* a chain into a zone of the view that has expired and does not serve stale, asked with RD=1: BIND 9.20.31 chases the chain into the zone and answers SERVFAIL
+     * (measured: with recursion yes and with recursion no, no EDE; the same for the zone asked directly).  As for the routed zone (above): SERVFAIL with EDE 24 and
+     * nothing else, so no EDE 3 and no count of a stale answer of the routed zone that the answer does not carry (R3 review L-1).  A query with RD=0 (a resolver
+     * asking an authoritative server) gets the chain up to the expired zone instead (BIND does not chase it: NOERROR, no EDE, measured), so a live CNAME of this
+     * zone is not hidden by the expiry of another zone (RFC 1034 §4.3.2 step 3a: the resolver follows it). */
+    if (stale_ede_added) atomic_fetch_sub_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+    edns.ede_count = 0;
+    add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
+  }
+  /* data of a stale sibling zone that is in the answer (a chain, glue): EDE 3, once */
+  if (t_resolve_xzone_stale && !stale_ede_added) {
+    atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+    add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
+  }
 
   if (edns.has_mqtype_query) {
     if (res[2] & 0x02) {

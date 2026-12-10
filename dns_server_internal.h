@@ -2220,6 +2220,7 @@ extern ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int);
 extern size_t g_ipc_pack_max;
 extern bool g_reply_admit;
 extern _Atomic uint32_t g_test_now_ms;   /* (admit_now_ms() returns it while it is not 0) */
+extern _Atomic int g_test_async_tcp_res_fail_at, g_test_async_tcp_res_allocs, g_test_async_tcp_res_live;   /* (async_tcp_res_alloc(): fail buffer number N / count them) */
 uint32_t admit_now_ms(void);
 uint32_t reply_age_ms(reply_age_t *a, uint32_t seen, uint64_t seqv, uint32_t now);
 bool reply_stamp_later(uint32_t cur, uint32_t sent_ms, uint32_t now);

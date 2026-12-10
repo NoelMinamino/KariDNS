@@ -246,6 +246,16 @@ static void test_times(void) {
   CHECK_EQ(s.last_ok, 0);
 }
 
+static void test_gc_defer_pacing(void) {
+  printf("[R3 xfr-features#2: a pass whose GC was put off for a changed snapshot is asked again, paced, and never given up]\n");
+  unsigned cnt = 0;
+  for (int i = 0; i < 8; i++) CHECK_EQ(xfr_gc_defer_wait_ms(true, &cnt), 100);   /* the fast tries */
+  for (int i = 0; i < 50; i++) CHECK_EQ(xfr_gc_defer_wait_ms(true, &cnt), 1000);   /* then 1 s for as long as the snapshots keep changing (the old thread stopped after 8: 0) */
+  CHECK_EQ(xfr_gc_defer_wait_ms(false, &cnt), 0);                               /* a pass that was not deferred: nothing to ask, the count starts again */
+  CHECK_EQ(cnt, 0);
+  CHECK_EQ(xfr_gc_defer_wait_ms(true, &cnt), 100);
+}
+
 static void test_rules(void) {
   printf("[D7, the up-to-date rule (M2), the failure skip, next_check after a restore]\n");
   /* D7: the file wins only when newer than the copy's save time and of a greater serial (RFC 1982) */
@@ -540,6 +550,12 @@ static void catalog_members(const char *const *names, const char *const *uids, i
   release_config_snapshot(cfg);
 }
 
+/* R3 review M-3: the pass publishes another snapshot before its GC decides, as a stream of database deltas does (no rebuild) */
+static _Atomic int g_churned;
+static void churn_hook(void) {
+  if (snapshot_test_publish_copy()) atomic_fetch_add(&g_churned, 1);
+}
+
 /* life 1: a fresh store; the writes */
 static int life1(void) {
   printf("[life 1: the writes at the end of a refresh]\n");
@@ -705,6 +721,28 @@ static int life1(void) {
   CHECK(!rec("x.test.", XFR_K_MEMBER, &z));                              /* (now it goes) */
   CHECK(rec("m.test.", XFR_K_MEMBER, &z));
   CHECK(ctr().gc_deleted >= 1);
+  /* R3 review M-3 (xfr-features#2): with a catalog consumer in the configuration, the GC was put off whenever the active snapshot was not the one the pass started with.  Snapshots
+   * that are not rebuilds (a delta of the database registry publishes one, and cannot change a catalog's members) came faster than a pass lasts, so the GC never ran and the copy
+   * of a zone that left stayed for good.  Now only a rebuild during the pass puts it off.  Here every pass publishes a snapshot (no rebuild) before its GC decides: the copy
+   * of a member that left the catalog must go all the same (the pass is asked for by the rebuild of catalog_members(), which is over before the pass starts) */
+  {
+    catalog_members(xn, xu, 2);                                           /* x.test is a member again, its copy is written, then it leaves */
+    wait_pass();
+    zone_db_entry_t *x2 = ent("x.test.");
+    CHECK(x2 != NULL);
+    if (x2) { install(x2, 1, XFR_ORIGIN_XFR, now, 0); refresh_end(x2, XFR_OUT_TRANSFERRED, now); }
+    CHECK(rec("x.test.", XFR_K_MEMBER, &z));
+    atomic_store(&g_churned, 0);
+    atomic_store(&xfr_store_test_pass_hook, churn_hook);
+    catalog_members(mn, u2, 1);
+    wait_pass();
+    bool gone = false;
+    for (int i = 0; i < 500 && !(gone = !rec("x.test.", XFR_K_MEMBER, &z)); i++) usleep(10000);
+    atomic_store(&xfr_store_test_pass_hook, NULL);
+    printf("  GC under snapshot churn: copy of x.test. %s, %d snapshots published by the passes\n", gone ? "deleted" : "KEPT", atomic_load(&g_churned));
+    CHECK(gone);
+    CHECK(atomic_load(&g_churned) >= 1);
+  }
   /* zonestatus */
   char zs[1024];
   rcu_aux_read_lock();
@@ -1932,6 +1970,7 @@ int main(void) {
   test_key();
   test_identity();
   test_times();
+  test_gc_defer_pacing();
   test_rules();
   test_rxkey();
   snprintf(g_dir, sizeof(g_dir), "/tmp/test_xfr_store.XXXXXX");

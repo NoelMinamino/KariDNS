@@ -80,6 +80,9 @@ void xfr_expiry_end(time_t now);
 /* the tick's 30 s safety net (R2'): true when entries wait for a restore and the restore thread made no progress for 30 s (the tick then clears every bit it meets) */
 bool xfr_restore_stuck(void);
 void xfr_restore_note_timeouts(uint64_t n);
+/* the wait (ms) before the restore thread's next pass after a pass that put its GC off because the snapshot changed (deferred); 0 when it did not (*cnt is the count of the
+ * fast tries, kept by the thread): after the fast tries the wait is longer but never a stop (R3 xfr-features#2).  Exported for the unit test. */
+unsigned xfr_gc_defer_wait_ms(bool deferred, unsigned *cnt);
 
 /* ---- counters (karictl store: xfr.*, secondary.*) ---- */
 typedef store_xfr_t xfr_store_counters_t;           /* (dns_store_status.h) */
@@ -94,6 +97,8 @@ extern void (*_Atomic xfr_store_test_restore_hook)(struct zone_db_entry_s *e);
 extern const char *_Atomic xfr_store_test_read_enomem;
 /* tests: the time the item in work may take beyond the safety net's 30 s (what the restore thread sets from the size of the image it reads) */
 void xfr_store_test_item_allow(int64_t ms);
+/* tests: a pass calls this after its walk and restores, before the GC decides whether to defer (a test publishes snapshots there, as a stream of database deltas does) */
+extern void (*_Atomic xfr_store_test_pass_hook)(void);
 #endif
 
 #endif /* DNS_XFR_STORE_H */

@@ -75,6 +75,8 @@ perl tests/lib/tcpadv.pl giant_len 127.0.0.1 "${PORT}"
 perl tests/lib/tcpadv.pl partial_msg 127.0.0.1 "${PORT}"
 # 4. Pipeline queries
 perl tests/lib/tcpadv.pl pipeline 127.0.0.1 "${PORT}"
+# 4b. Queries and the FIN together (shutdown(SHUT_WR)): every query is answered before the server closes (fails on EV_EOF closing at once)
+perl tests/lib/tcpadv.pl halfclose 127.0.0.1 "${PORT}"
 # 5. Byte by byte trickle
 perl tests/lib/tcpadv.pl byte_by_byte 127.0.0.1 "${PORT}"
 # 6. QR=1 packet sent to query port

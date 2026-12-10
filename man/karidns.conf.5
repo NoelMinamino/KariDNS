@@ -8078,17 +8078,25 @@ view, zone; default 0 = no limit) ends that: a zone whose deadline is more than
 that in the past answers SERVFAIL + EDE 24 even with \fBserve\-stale\fR (the
 copy is kept as the base of the next transfer). RFC 8767 \[u00A7]5 suggests a
 maximum stale timer of "between 1 and 3 days" for resolvers; KariDNS applies the
-idea to an expired secondary and leaves the choice to the operator. While a
-secondary is expired the log has lines with the fixed prefix \fB[Zone]
-secondary\-expired:\fR and a stable event token (an interface for log monitors;
-the rest of the line may gain fields): \fBexpired\fR (WARNING, when the deadline
-passes, \fBexpired while stopped\fR at a restore), \fBstill\-expired\fR
-(WARNING, every hour), \fBstale\-limit\fR (ERROR, once, when
-\fBsecondary\-stale\-max\fR is reached), \fBrefreshed\fR (NOTICE, the first
-successful refresh after it), and \fBsummary\fR (WARNING, hourly, instead of the
-per-zone hourly lines when more than 20 zones are expired). At most 20 event
-lines a minute; the others are counted in the next summary (\fBN event line(s)
-suppressed\fR).
+idea to an expired secondary and leaves the choice to the operator. The same
+holds for what an answer reads from an expired secondary that is not the zone
+the query was routed to (RFC 1034 \[u00A7]4.3.5): the target of a CNAME, DNAME
+or wildcard CNAME in it is not read when that zone does not serve stale: a query
+with RD=1 gets SERVFAIL + EDE 24 (as a query for that zone does; BIND 9.20
+answers SERVFAIL there too), a query with RD=0 (a resolver asking an
+authoritative server) gets the chain up to that zone with NOERROR and no EDE
+(BIND does not chase it either), and the glue of a delegation, MX, SRV or NS
+target (\fBadditional\-from\-auth yes\fR) is left out; when it serves stale, its
+data is used and the answer carries EDE 3. While a secondary is expired the log
+has lines with the fixed prefix \fB[Zone] secondary\-expired:\fR and a stable
+event token (an interface for log monitors; the rest of the line may gain
+fields): \fBexpired\fR (WARNING, when the deadline passes, \fBexpired while
+stopped\fR at a restore), \fBstill\-expired\fR (WARNING, every hour),
+\fBstale\-limit\fR (ERROR, once, when \fBsecondary\-stale\-max\fR is reached),
+\fBrefreshed\fR (NOTICE, the first successful refresh after it), and
+\fBsummary\fR (WARNING, hourly, instead of the per-zone hourly lines when more
+than 20 zones are expired). At most 20 event lines a minute; the others are
+counted in the next summary (\fBN event line(s) suppressed\fR).
 .IP \(bu 2
 \fBStatus.\fR \fBkarictl zonestatus <zone>\fR of a secondary (of karidns.conf, a
 catalog member or a database secondary) adds \fBStore: copy serial N, B bytes,

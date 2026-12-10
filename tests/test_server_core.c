@@ -5231,6 +5231,31 @@ static void test_async_io_pool_and_tasks(void) {
     for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {
         pthread_join(g_async_io_pool.threads[i], NULL);
     }
+    /* core#1 (Rule 1): the TCP answer buffer is taken once for each thread, by init_async_io_pool(), not by each query (the TCP task above was one query: the
+     * old code took a buffer for it and none at the start, so the count was 1, not ASYNC_IO_POOL_SIZE) */
+    assert(atomic_load(&g_test_async_tcp_res_allocs) == ASYNC_IO_POOL_SIZE);
+    assert(atomic_load(&g_test_async_tcp_res_live) == 0);
+
+    /* core#1 (R3 review M-2): the answer buffers are taken by init_async_io_pool() before any thread starts, so out of memory stops the start (false, as a
+     * thread that cannot start does, O-15) and no thread exists that would drop every TCP query.  The 6th buffer fails here: the 5 taken before it are
+     * freed (g_test_async_tcp_res_live counts any left: FreeBSD has no LeakSanitizer), no thread was started, and nothing is racing with the test (the old hook was read by the starting threads) */
+    {
+        const int a0 = atomic_load(&g_test_async_tcp_res_allocs);
+        atomic_store(&g_test_async_tcp_res_fail_at, a0 + 5);
+        assert(!init_async_io_pool());
+        atomic_store(&g_test_async_tcp_res_fail_at, -1);
+        assert(atomic_load(&g_test_async_tcp_res_allocs) == a0 + 6);         /* (the sixth was the last one asked for) */
+        assert(atomic_load(&g_test_async_tcp_res_live) == 0);                /* (the five taken before it are freed: nothing is left, LeakSanitizer or not) */
+        /* and a start that is not short of memory takes one buffer for each thread again, after the failed one */
+        assert(init_async_io_pool());
+        assert(atomic_load(&g_test_async_tcp_res_allocs) == a0 + 6 + ASYNC_IO_POOL_SIZE);
+        pthread_mutex_lock(&g_async_io_pool.lock);
+        g_async_io_pool.running = false;
+        pthread_cond_broadcast(&g_async_io_pool.cond_not_empty);
+        pthread_mutex_unlock(&g_async_io_pool.lock);
+        for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) pthread_join(g_async_io_pool.threads[i], NULL);
+        assert(atomic_load(&g_test_async_tcp_res_live) == 0);                /* (each thread freed its own when it ended) */
+    }
     zone_arena_destroy(&arena);
 
     printf("  -> async_io_pool passed.\n");

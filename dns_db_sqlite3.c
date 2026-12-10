@@ -1093,7 +1093,7 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
 #define SQ_SW_RULE "(s.signed_serial IS NULL OR s.signed_generation IS NULL " \
                    "OR coalesce((SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = s.domain_id), 0) <> s.signed_generation " \
                    "OR EXISTS (SELECT 1 FROM records r JOIN domains d ON d.id = r.domain_id " \
-                   "WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND NOT coalesce(r.disabled, 0) AND lower(r.name) = lower(d.name) " \
+                   "WHERE r.domain_id = s.domain_id AND r.type = 'SOA' AND r.disabled = 0 AND lower(r.name) = lower(d.name) " \
                    "AND " SQ_SOA_W3 " GLOB '[0-9]*' AND NOT " SQ_SOA_W3 " GLOB '*[^0-9]*' AND length(" SQ_SOA_W3 ") <= 10 " \
                    "AND CAST(" SQ_SOA_W3 " AS INTEGER) <> s.signed_serial))"
 #define SQ_SW_ALL(rule) "SELECT s.domain_id FROM karidns_signer_state s " \

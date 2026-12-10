@@ -1794,6 +1794,56 @@ static void test_ds_from_parent_zone(void) {
     printf("  -> DS comes from the parent when it is served, otherwise from the child apex.\n");
 }
 
+/* ---- H2-U1 (R3 PR 2): the same at a wildcard CNAME.  RFC 4592 §3.3.3 gives the CNAME at the source of synthesis the processing of part 'a' (an existing name), so
+ * a question for NSEC or RRSIG at a name the wildcard expands is answered with the wildcard's NSEC / RRSIG RRset (owner: the QNAME), whichever record comes
+ * first in the zone, and the CNAME is not followed; BIND 9.20.31 answers so (checked against named on a zone signed with dnssec-signzone: `x.example.test NSEC`
+ * gives the NSEC of the wildcard with the QNAME as owner, `x.example.test RRSIG` its CNAME and NSEC signatures, no chain).  The old code followed the CNAME
+ * when it came first, and when the NSEC came first wrote the NSEC and then followed the CNAME as well: a mixed answer that depended on the record order. */
+static const char *zone_wc_cname_nsec(bool nsec_first) {
+    static char buf[4096];
+    snprintf(buf, sizeof(buf),
+        "$ORIGIN wn.test.\n$TTL 300\n"
+        "@ SOA ns1.out.test. h 1 3600 600 86400 60\n"
+        "@ RRSIG SOA 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n"
+        "@ NS ns1.out.test.\n"
+        "@ RRSIG NS 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n"
+        "@ NSEC *.wn.test. NS SOA RRSIG NSEC\n"
+        "@ RRSIG NSEC 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n"
+        "%s"
+        "t A 192.0.2.2\n"
+        "t RRSIG A 8 3 300 " P9_SIG " wn.test. AAAAAAAA\n"
+        "t NSEC wn.test. A RRSIG NSEC\n"
+        "t RRSIG NSEC 8 3 300 " P9_SIG " wn.test. AAAAAAAA\n",
+        nsec_first
+            ? "* NSEC t.wn.test. CNAME RRSIG NSEC\n* RRSIG NSEC 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n* CNAME t\n* RRSIG CNAME 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n"
+            : "* CNAME t\n* RRSIG CNAME 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n* NSEC t.wn.test. CNAME RRSIG NSEC\n* RRSIG NSEC 8 2 300 " P9_SIG " wn.test. AAAAAAAA\n");
+    return buf;
+}
+
+static void test_wildcard_cname_nsec_rrsig_questions(void) {
+    printf("[TEST] DNSSEC: QTYPE NSEC / RRSIG at a name a wildcard CNAME expands answers the wildcard's own records, in either order (RFC 4592 3.3.3, RFC 4035 2.5)...\n");
+    for (int order = 0; order < 2; order++) {                    /* 0: the CNAME first (dnssec-signzone's order), 1: the NSEC first */
+        gr_setup("wn.test.", zone_wc_cname_nsec(order == 1));
+        gr_resp_t r;
+        gr_query("x.wn.test.", 47, true, &r);                    /* NSEC + its RRSIG, owner x.wn.test., no CNAME, nothing of the target */
+        CHECK(&r, r.rcode == 0 && r.aa && gr_count(&r, 1, 47) == 1 && gr_count(&r, 1, 46) == 1 && gr_count(&r, 1, 5) == 0 && gr_count(&r, 1, -1) == 2);
+        CHECK(&r, p9_count_owner(&r, 1, 47, "x.wn.test.") == 1 && p9_count_owner(&r, 1, 47, "t.wn.test.") == 0);
+        gr_query("x.wn.test.", 47, false, &r);
+        CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 47) == 1 && gr_count(&r, 1, -1) == 1);
+        g_gr.cfg.answer_rrsig_queries = true;                    /* answer-rrsig-queries yes: the signatures of the CNAME and of the NSEC, nothing else */
+        gr_query("x.wn.test.", 46, true, &r);
+        CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 46) == 2 && gr_count(&r, 1, -1) == 2);
+        CHECK(&r, p9_count_owner(&r, 1, 46, "x.wn.test.") == 2);
+        g_gr.cfg.answer_rrsig_queries = false;
+        gr_query("x.wn.test.", 1, true, &r);                     /* any other type follows the CNAME */
+        CHECK(&r, gr_count(&r, 1, 5) == 1 && gr_count(&r, 1, 1) == 1);
+        gr_query("x.wn.test.", 5, true, &r);                     /* CNAME itself: the CNAME only */
+        CHECK(&r, gr_count(&r, 1, 5) == 1 && gr_count(&r, 1, 1) == 0);
+        zone_arena_destroy(&g_gr.arena);
+    }
+    printf("  -> NSEC / RRSIG questions at a wildcard CNAME.\n");
+}
+
 /* ---- low batch L3, dns_query_engine.c [3]: NSEC / RRSIG questions at the owner of a CNAME ------------------------------------------------
  * RFC 4035 §2.5 (and RFC 2181 §10.1): a CNAME owner of a signed zone also holds NSEC and RRSIG records.  A question for NSEC or RRSIG is about
  * the name itself and is answered with them, whichever record comes first in the zone; a name without such an RRset follows its CNAME. */
@@ -2153,6 +2203,7 @@ static void test_nsec3_optout_empty_non_terminal(void) {
 int main(void) {
     printf("=== Starting DNSSEC Negative-Proof Tests ===\n");
     test_cname_owner_nsec_rrsig_questions();
+    test_wildcard_cname_nsec_rrsig_questions();
     test_wildcard_cname_chain_proofs_nsec();
     test_wildcard_cname_chain_proofs_nsec3();
     test_nsec3_optout_empty_non_terminal();

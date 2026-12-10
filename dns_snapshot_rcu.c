@@ -45,6 +45,7 @@ int g_pending_coo_count = 0;
 int g_pending_coo_capacity = 0;
 
 _Atomic(zone_db_snapshot_t *) g_zone_db_active = ATOMIC_VAR_INIT(NULL);
+_Atomic uint64_t g_zone_db_rebuild_gen = ATOMIC_VAR_INIT(0);
 _Atomic uint32_t g_zone_notify_pending = ATOMIC_VAR_INIT(0);
 
 zone_db_snapshot_t *acquire_zone_snapshot(void) {
@@ -6978,6 +6979,24 @@ int snapshot_apply_db_delta(void) {
     return changes;
 }
 
+#ifdef KARIDNS_UNIT_TEST
+/* tests: publishes a copy of the active snapshot as a database delta does (another snapshot, the same zones, no rebuild: g_zone_db_rebuild_gen stays) */
+bool snapshot_test_publish_copy(void) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    zone_db_snapshot_t *old_snap = atomic_load_explicit(&g_zone_db_active, memory_order_acquire);
+    zone_db_snapshot_t *ns = old_snap ? snap_clone_locked(old_snap) : NULL;
+    if (!ns) {
+        pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+        return false;
+    }
+    old_snap->retire_epoch = rcu_writer_publish(&g_zone_db_active, ns);
+    gc_retire_locked(old_snap);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    gc_start_pending();
+    return true;
+}
+#endif
+
 bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud) {
     bool done = true;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
@@ -8529,6 +8548,7 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
      * dbreg_pending_drop_gone_locked() dropped the queues of the views that left the configuration) */
     if (active_config && !reused) dbreg_pending_drop_locked();
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, new_snap);
+    atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_release);   /* (after the publish: a reader of the generation that sees it count finds this snapshot or a later one) */
     if (active_config && !reused) sold_drain_locked();        /* (round 3 review, Low 1: after the publication of the registry's elements that replaced them; the other modes keep the queue, as above) */
     logev_post(LOGC_GENERAL, 2, NULL, 0, "[Core] zone snapshot published (%s, %zu view(s), epoch %llu)%s", !active_config ? "catalog change" : reused ? "views copied" : "views rebuilt",
                new_snap->view_count, (unsigned long long)retire_epoch, old_snap ? "; the one before goes to the garbage collector after a grace period" : "");
