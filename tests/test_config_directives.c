@@ -5652,7 +5652,8 @@ static void test_r3_pr3_config(void) {
     printf("[TEST] R3 PR3: negation in a nested list, database alias-resolver cap, strict dnstap and rate-limit, second rate-limit block...\n");
     server_config_t cfg;
     /* config#1: a negated element of a nested (or named) list is "no match" there, the flat list denies it: when anything follows the nested
-     * list the view has to be chosen by the list itself (192.0.2.9 is in no `lan`, so `any` takes it) */
+     * list the view has to be chosen by the list itself (192.0.2.9 is in no `lan`, so `any` takes it).  The flat list only denies more than the
+     * list does (flat_narrower, not flat_inexact), which the other users of the flat list can live with (below) */
     static const char *const nested_views[] = {
         "view \"v\" { match-clients { { !192.0.2.9; 192.0.2.0/24; }; any; }; zone \"example.com\" { type master; file \"z\"; }; };",
         "acl lan { !192.0.2.9; 192.0.2.0/24; }; view \"v\" { match-clients { lan; any; }; zone \"example.com\" { type master; file \"z\"; }; };",
@@ -5662,7 +5663,7 @@ static void test_r3_pr3_config(void) {
     for (size_t i = 0; i < sizeof(nested_views) / sizeof(nested_views[0]); i++) {
         if (parse_ok(nested_views[i], &cfg)) {
             const view_config_t *v = cfg.views;
-            CHECK(v && v->acl.match && v->acl.match->flat_inexact && v->match_clients_count == 0);
+            CHECK(v && v->acl.match && v->acl.match->flat_narrower && !v->acl.match->flat_inexact && v->match_clients_count == 0);
             if (v && v->acl.match) {
                 CHECK(aml_allows_ip(v->acl.match, "192.0.2.1", NULL));
                 if (i < 3) CHECK(aml_allows_ip(v->acl.match, "192.0.2.9", NULL));       /* (the flat list would deny it) */
@@ -5680,28 +5681,74 @@ static void test_r3_pr3_config(void) {
     for (size_t i = 0; i < sizeof(tail_views) / sizeof(tail_views[0]); i++) {
         if (parse_ok(tail_views[i], &cfg)) {
             const view_config_t *v = cfg.views;
-            CHECK(v && v->acl.match && !v->acl.match->flat_inexact && v->match_clients_count >= 2);
+            CHECK(v && v->acl.match && !v->acl.match->flat_inexact && !v->acl.match->flat_narrower && v->match_clients_count >= 2);
             free_server_config_fields(&cfg);
         }
     }
-    /* the zone lists: allow-transfer with a negation in a nested list that something follows cannot be said flat (rendered `none`; refused in the settings text) */
+    /* the other lists: a negation in a nested list that something follows only makes the flat list deny more than BIND does (flat_narrower), so
+     * allow-transfer keeps its flat list in the settings a secondary gets, the settings text of a database zone is accepted, and ecs-trusted-resolvers
+     * and acl-ceiling take an acl like that (R3 review M1, M2).  What the flat list would allow too much (a double negation) is still `none` / refused. */
     if (parse_ok("zone \"z.test\" { type master; file \"z\"; allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; }; };", &cfg)) {
         const zone_config_t *z = first_zone(&cfg);
-        CHECK(z && zext(z)->acl.transfer && zext(z)->acl.transfer->flat_inexact);
+        CHECK(z && zext(z)->acl.transfer && zext(z)->acl.transfer->flat_narrower && !zext(z)->acl.transfer->flat_inexact);
+        char out[1024];
+        size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") == NULL && strstr(out, "198.51.100.0/24") != NULL && strstr(out, "!192.0.2.9") != NULL);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("acl internal { !192.0.2.9; 192.0.2.0/24; }; zone \"z.test\" { type master; file \"z\"; allow-transfer { internal; 198.51.100.0/24; }; };", &cfg)) {
+        const zone_config_t *z = first_zone(&cfg);
+        char out[1024];
+        size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") == NULL && strstr(out, "198.51.100.0/24") != NULL);
         free_server_config_fields(&cfg);
     }
     if (parse_ok("zone \"z.test\" { type master; file \"z\"; allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; }; };", &cfg)) {
         const zone_config_t *z = first_zone(&cfg);
-        CHECK(z && zext(z)->acl.transfer && !zext(z)->acl.transfer->flat_inexact);
+        CHECK(z && zext(z)->acl.transfer && !zext(z)->acl.transfer->flat_inexact && !zext(z)->acl.transfer->flat_narrower);
         free_server_config_fields(&cfg);
     }
-    expect_db_reject("allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };", "allow-transfer");
-    expect_db_reject("allow-update { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };", "allow-update");
+    if (parse_ok("zone \"z.test\" { type master; file \"z\"; allow-transfer { !{ !10.0.0.1; }; 198.51.100.0/24; }; };", &cfg)) {   /* a double negation: wider */
+        const zone_config_t *z = first_zone(&cfg);
+        char out[1024];
+        size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
+        CHECK(z && zext(z)->acl.transfer && zext(z)->acl.transfer->flat_inexact);
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") != NULL);
+        free_server_config_fields(&cfg);
+    }
     {
         char err[200];
-        zone_ext_shared_t *sh = db_parse_quiet("allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; };", err, sizeof(err));
+        zone_ext_shared_t *sh = db_parse_quiet("allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };", err, sizeof(err));
         CHECK(sh != NULL);
         zone_ext_shared_unref(sh);
+        sh = db_parse_quiet("allow-update { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };", err, sizeof(err));
+        CHECK(sh != NULL);
+        zone_ext_shared_unref(sh);
+        sh = db_parse_quiet("allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; };", err, sizeof(err));
+        CHECK(sh != NULL);
+        zone_ext_shared_unref(sh);
+    }
+    expect_db_reject("allow-transfer { !{ !192.0.2.9; }; 198.51.100.0/24; };", "allow-transfer");
+    expect_db_reject("allow-update { !{ !192.0.2.9; }; 198.51.100.0/24; };", "allow-update");
+    {
+        static const char *const nacl = "acl x { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };";
+        char cfgtxt[512];
+        snprintf(cfgtxt, sizeof(cfgtxt), "%s options { ecs-trusted-resolvers { x; }; };", nacl);
+        if (parse_ok(cfgtxt, &cfg)) {
+            CHECK(cfg.ecs_trusted_resolvers_count > 0);
+            free_server_config_fields(&cfg);
+        }
+        snprintf(cfgtxt, sizeof(cfgtxt), "%s " R3_DBP "acl-ceiling { x; }; }; };", nacl);
+        if (parse_ok(cfgtxt, &cfg)) {
+            CHECK(cfg.database.acl_ceiling_count > 0);
+            free_server_config_fields(&cfg);
+        }
+        snprintf(cfgtxt, sizeof(cfgtxt), "%s zone \"z.test\" { type master; file \"z\"; ecs-trusted-resolvers { x; }; };", nacl);
+        if (parse_ok(cfgtxt, &cfg)) free_server_config_fields(&cfg);
+        /* what a flat list cannot say stays refused, with the message that says why */
+        expect_an_error("ecs-trusted-resolvers: an acl with a double negation", "acl y { !{ !10.0.0.1; }; 198.51.100.0/24; }; options { ecs-trusted-resolvers { y; }; };",
+                        "negated element inside a negated list");
+        expect_reject("acl-ceiling: an acl with a double negation", "acl y { !{ !10.0.0.1; }; 198.51.100.0/24; };" R3_DBP "acl-ceiling { y; }; }; };");
     }
 
     /* config#2: the database block has the limit of 8 resolvers that options and zone have */

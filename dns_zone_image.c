@@ -13,6 +13,7 @@
  *    rec->name_wire, or through write_dns_name_str() for an override name.
  */
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -1909,10 +1910,26 @@ static bool img_same_visibility(const vstr_t *vs, const zone_image_ext_t *a, con
            ext_tag_eq(vs, a->ecs_tag_off, b->ecs_tag_off);
 }
 
+/* The FNV-1a basis is mixed with a number drawn once per process (arc4random), so a loader that sends the image cannot choose RRs of different classes that
+ * share a slot: the comparisons in img_same_visibility() stay about one per RR (xfr-features#1; a hostile loader could otherwise make it quadratic).  0 = not
+ * drawn yet; two threads that draw at once agree on the value of the first to store it. */
+static _Atomic uint32_t g_img_hash_seed;
+
+static uint32_t img_hash_seed(void) {
+    uint32_t s = atomic_load_explicit(&g_img_hash_seed, memory_order_relaxed);
+    if (s == 0) {
+        uint32_t n = arc4random();
+        if (n == 0) n = 1;
+        uint32_t none = 0;
+        s = atomic_compare_exchange_strong_explicit(&g_img_hash_seed, &none, n, memory_order_relaxed, memory_order_relaxed) ? n : none;
+    }
+    return s;
+}
+
 /* A hash of what img_same_visibility() compares (and of the type), so that the RRs of one class meet in one slot: case-insensitive tags, an RR without extras
- * as one with an empty one. */
-static uint32_t img_visibility_hash(const vstr_t *vs, const zone_image_ext_t *e, uint16_t type) {
-    uint32_t h = 2166136261u;
+ * as one with an empty one.  seed: img_hash_seed(). */
+static uint32_t img_visibility_hash(const vstr_t *vs, const zone_image_ext_t *e, uint16_t type, uint32_t seed) {
+    uint32_t h = 2166136261u ^ seed;
 #define IMG_MIX(b) (h = (h ^ (uint32_t)(uint8_t)(b)) * 16777619u)
     IMG_MIX(type);
     IMG_MIX(type >> 8);
@@ -2022,16 +2039,22 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
          * of the first RRs by the hash of its class, and the RR is compared once, with that one: the number of comparisons of RDATA is the number of RRs, and of
          * visibilities (img_same_visibility()) one for each RR unless hashes collide.  The pairwise comparison this replaces read the RDATA of every pair, and validate allows
          * RRs whose RDATA overlap (1024 RRs can share 64 KiB): 3e10 octets for one owner (xfr-features#1). */
-        uint16_t firsts[2 * IMG_MAX_SINGLETONS] = { 0 };   /* open addressing: index + 1 into sidx[] of the first RR of a class, 0 = free */
+        /* the table is the smallest power of two that holds 2 slots for each RR (at most 2 * IMG_MAX_SINGLETONS), and only that much is cleared: an owner with 2 or 3
+         * RRs (a tinydns location CNAME) must not cost 4 KiB */
+        uint16_t firsts[2 * IMG_MAX_SINGLETONS];   /* open addressing: index + 1 into sidx[] of the first RR of a class, 0 = free */
+        size_t tsz = 4;
+        while (tsz < 2 * (size_t)nsingle) tsz <<= 1;   /* nsingle <= IMG_MAX_SINGLETONS (a power of two), so tsz <= 2 * IMG_MAX_SINGLETONS */
+        memset(firsts, 0, tsz * sizeof(firsts[0]));
+        const uint32_t tmask = (uint32_t)tsz - 1, seed = img_hash_seed();
         for (uint32_t b = 0; b < nsingle; b++) {
             const zone_image_rr_t *rb = &rrs[sidx[b]];
             const zone_image_ext_t *eb = rb->ext_idx ? &exts[rb->ext_idx - 1] : NULL;
-            uint32_t slot = img_visibility_hash(&vs, eb, rb->type) & (2 * IMG_MAX_SINGLETONS - 1);
+            uint32_t slot = img_visibility_hash(&vs, eb, rb->type, seed) & tmask;
             const zone_image_rr_t *ra = NULL;
             while (firsts[slot]) {
                 const zone_image_rr_t *c = &rrs[sidx[firsts[slot] - 1]];
                 if (c->type == rb->type && img_same_visibility(&vs, c->ext_idx ? &exts[c->ext_idx - 1] : NULL, eb)) { ra = c; break; }
-                slot = (slot + 1) & (2 * IMG_MAX_SINGLETONS - 1);
+                slot = (slot + 1) & tmask;
             }
             if (!ra) {   /* the first of its class */
                 firsts[slot] = (uint16_t)(b + 1);

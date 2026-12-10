@@ -14,7 +14,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
 ### Upgrade notes / incompatible changes
 
 - **Configuration: `dnstap { }` and `rate-limit { }` are strict, a second `dnstap { }` is an error** (0.7 review round 3): an option in the KariDNS
-  `dnstap { }` block that is not in the manual (`socket`, `socket-path`, `identity`, `version`, `queue-size`, `log-queries`, `log-responses`,
+  `dnstap { }` block that is not in the manual (`socket`, `socket-path`, `identity`, `version`, `queue-size` (or `queue_size`), `log-queries`, `log-responses`,
   `auth-query`, `auth-response`, `require-connect`) is an error (a misspelt `socket` left dnstap enabled and doing nothing), and so is a block with no
   `socket` (unless `dnstap-output unix` gives it). A second `dnstap { }` block, at the top level or in `options`, is an error (it replaced the
   first one's settings in part). An unknown option in `rate-limit { }` is an error too (a misspelt limit stayed `0`, which is no limit at all);
@@ -411,16 +411,20 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 - **Configuration, zone parsing and import (0.7 review round 3, PR 3)**:
   - `match-clients`, `allow-transfer` and `allow-update`: a negated element inside a nested list or a named `acl` that is followed by another element
-    (`match-clients { lan; any; }` with `!192.0.2.9` in `lan`) makes the list `flat_inexact`, so the view is chosen by the list itself
+    (`match-clients { lan; any; }` with `!192.0.2.9` in `lan`) makes the list `flat_narrower`, so the view is chosen by the list itself
     (`aml_match()`: a negative match in a nested list is no match, `lib/dns/acl.c`) and not by the flat list, which denied the address first. A nested
-    list with nothing after it is the same in both and keeps the flat list.
+    list with nothing after it is the same in both and keeps the flat list. The flat list of such a list only denies more than BIND does, so it is
+    not `flat_inexact`: `allow-transfer` keeps it in the settings a secondary gets (no `none`), the settings text of a database zone is accepted, and an
+    `acl` like that can be used in `ecs-trusted-resolvers` and `acl-ceiling`. Only what the flat list would allow too much (a negated key, an `any` or a
+    negated element inside a negated list) is `flat_inexact`, as before.
   - A second `rate-limit { }` block in a scope starts from the defaults for every field (`early-drop` stayed from the first block).
   - `karicheck`: a SOA in the RFC 3597 `\#` form that gives the default TTL is no longer counted as a record without a TTL (`no_ttl_count`); the catalog
     zone check reads the `version` TXT of a `\#` record from its octets; the NSEC type bitmap check holds every type of an owner (it cut them at 256).
   - `karidns-zone import --signer`: the message of a concurrent change found by the COMMIT or the read of the zone generation names the zone (it was `Zone ''`).
   - The singleton check (CNAME, DNAME, RESINFO) of `zone_image_check_policy()` and `validate_zone_singletons()` compares each RR once with the first of
     its class instead of every pair: 1024 RRs of one owner whose RDATA overlap in the image made 3e10 octet comparisons, and an inbound transfer of any
-    number of identical CNAMEs n(n-1)/2 comparisons of two canonical RDATAs.
+    number of identical CNAMEs n(n-1)/2 comparisons of two canonical RDATAs. The table is sized for the RRs of the owner (an owner with two CNAMEs does not
+    clear 4 KiB), and its hash starts from a number drawn once per process, so a loader cannot choose RRs that collide.
 - **WebAdmin server and UI fixes (0.7 review round 2)**:
   - `webadmin/lib/app.js`: `App.dummyHash()` now clears `this.dummy` if the scrypt hash promise rejects instead of caching a rejected 503 promise forever.
   - `webadmin/lib/config.js`: `parseConfig()` checks `Object.hasOwn(table, key)` so inherited prototype property names (e.g. `constructor = x`) are rejected as unknown options; `rate-login`, `rate-api` and `rate-write` now require a positive integer (`>= 1`) instead of accepting `0` (`Retry-After: Infinity`).

@@ -49,4 +49,4 @@ grep -q "bitmap of the NSEC record at 'x.nt.test.'" "$W/nt.out" && pass "the 300
 if grep -q "listed but not there" "$W/nt.out"; then fail "a type that x has is reported as listed but not there (types beyond the 256th are lost): $(grep 'listed but not' "$W/nt.out")"
 else pass "TYPE1299, the 300th type of x, is known to the check"; fi
 
-[ "$FAILED" = 0 ] && echo "run_karicheck_r3_pr3_lint_test: all passed" || { echo "run_karicheck_r3_pr3_lint_test: FAILED"; exit 1; }
+[ "$FAILED" = 0 ] && echo "run_karicheck_generic_catalog_nsec_test: all passed" || { echo "run_karicheck_generic_catalog_nsec_test: FAILED"; exit 1; }
