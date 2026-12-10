@@ -403,23 +403,28 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 ### Bug fixes
 
 - **Server core, query engine, secondary store and database drivers (0.7 review round 3)**:
-  - A TCP query to a program or forward zone no longer allocates a 64 KiB buffer for each query: each asynchronous thread takes its answer buffer
-    once, when it starts. When that allocation failed at the start, the query was closed with no word and no count; it is counted now
-    (`ipc.dropped`, the same as a full queue) and logged.
+  - A TCP query to a program or forward zone no longer allocates a 64 KiB buffer for each query: the buffers of the asynchronous threads are taken once,
+    by `init_async_io_pool()` before the threads start. When one cannot be allocated the start fails like a thread that cannot start (the Backend
+    exits with a log line): no thread is left that closes every TCP query it gets.
   - A client that sends its queries and then closes its sending side (`shutdown(SHUT_WR)`) gets its answers: the worker closed the connection on
     `EV_EOF` before it had read the queries already in the receive buffer (RFC 1035 section 4.2.2, RFC 7766 section 6.2.1.1). A reset still closes at once.
   - An answer that reads another zone of the view (the target of a CNAME, a DNAME or a wildcard CNAME, and the glue of a delegation, an MX, an SRV or an
-    NS target) from a secondary whose SOA EXPIRE has passed no longer serves it (RFC 1034 section 4.3.5, RFC 1035 section 3.3.13): a chain into it is
-    SERVFAIL with EDE 24 (RFC 8914 section 4.25) as a query for that zone is, and no glue comes from it. With `serve-stale yes` (until
+    NS target) from a secondary whose SOA EXPIRE has passed no longer serves it (RFC 1034 section 4.3.5, RFC 1035 section 3.3.13), and no glue comes
+    from it. A chain into it stops at the expired zone and gives, as BIND 9.20.31 does (measured with a primary's CNAME, CNAME chain, DNAME and CNAME to a
+    missing name, `recursion yes` and `no`), the chain up to there with NOERROR and no EDE to a query with RD=0 (a resolver asking an authoritative server: the
+    live CNAME is not hidden by another zone's expiry, RFC 1034 section 4.3.2 step 3a), and SERVFAIL to a query with RD=1 (here with EDE 24, RFC 8914 section 4.25,
+    as a query for that zone gets; carrying nothing of the routed zone's stale answer: no EDE 3, no count). With `serve-stale yes` (until
     `secondary-stale-max`) its data is used as before and the answer carries EDE 3 (RFC 8767 section 4, RFC 8914 section 4.4), which the routed zone's own stale
-    answer had and these did not.
+    answer had and these did not (also when only part of the glue fitted: the address that is in the answer is stale data), and it does not stay on a SERVFAIL.
   - The RRL slip response of a relayed answer (forward or program zone) whose question section is malformed is the 12-octet header with TC=1 and no
     counts; the whole relayed payload used to go out after the counts.
   - A question for NSEC or RRSIG at a name a wildcard CNAME expands is answered with the wildcard's own NSEC / RRSIG RRset (owner: the QNAME) and the CNAME is not
     followed, as at an existing name and as BIND 9.20 answers (RFC 4592 section 3.3.3, RFC 4035 section 2.5, RFC 2181 section 10.1). The answer used to depend
     on the order of the records (the CNAME followed, or the NSEC and the CNAME's target mixed).
-  - The garbage collection of the secondaries' copies in the zone store is asked again, once a second, for as long as the snapshots keep changing under a
-    catalog consumer; it gave up after eight tries (100 ms apart), and copies of zones that were gone stayed in the store until the next reload.
+  - The garbage collection of the secondaries' copies in the zone store, put off for a catalog consumer when the snapshot was rebuilt while its pass ran, is
+    asked again (paced: 100 ms for eight tries, then once a second) for as long as rebuilds keep coming; it gave up after eight tries, and copies of zones that
+    were gone stayed in the store until the next reload. A snapshot that is not a rebuild (a database delta, which cannot change a catalog's members) no
+    longer puts it off: under a stream of database changes every pass found another snapshot and the GC never ran (`g_zone_db_rebuild_gen`).
   - A `records.disabled` that is NULL is a disabled row in the signer's wait rule too (`karidns-dbloader` and the zone joins read it so): a second SOA row
     of another serial with a NULL `disabled` made the zone wait for the signer for good. `dns_db_sqlite3.c`, `dns_db_pgsql.c`, `signer/lib/db_sqlite.js` and
     `signer/lib/db_pg.js`.

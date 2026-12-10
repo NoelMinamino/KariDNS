@@ -3169,16 +3169,37 @@ STATIC_TEST int enqueue_async_io_task(const async_io_task_t *task) {
 }
 
 #ifdef KARIDNS_UNIT_TEST
-_Atomic int g_test_async_tcp_res_oom;      /* (unit tests only: 1 = the answer buffer of the next async thread to start is not allocated) */
-_Atomic int g_test_async_tcp_res_allocs;   /* (unit tests only: the answer buffers taken; one for each thread, never one for each query) */
+_Atomic int g_test_async_tcp_res_fail_at = -1;   /* (unit tests only: the answer buffer taken as number N, counted from 0 over all starts of the pool, is not allocated) */
+_Atomic int g_test_async_tcp_res_allocs;         /* (unit tests only: the answer buffers taken; one for each thread, never one for each query) */
+_Atomic int g_test_async_tcp_res_live;           /* (unit tests only: the answer buffers taken and not freed yet: LeakSanitizer is not there on every platform) */
 #endif
-/* The answer buffer of one async thread for its TCP queries (Rule 1: taken once at the thread's start, async_io_worker_func()) */
+/* The answer buffers of the async threads for their TCP queries (Rule 1, D-04: 64 KiB, too big for a thread's stack): taken by init_async_io_pool() before the
+ * threads, so a thread that cannot answer a TCP query never exists; each thread frees its own when it ends (async_io_worker_func()) */
+static uint8_t *g_async_tcp_res[ASYNC_IO_POOL_SIZE];
+_Static_assert(ASYNC_IO_POOL_SIZE <= MAX_ASYNC_IO_RCU_WORKERS, "a thread index is never clamped by async_io_worker_func(): each thread has its own buffer");
 static uint8_t *async_tcp_res_alloc(void) {
 #ifdef KARIDNS_UNIT_TEST
-  atomic_fetch_add_explicit(&g_test_async_tcp_res_allocs, 1, memory_order_relaxed);
-  if (atomic_load_explicit(&g_test_async_tcp_res_oom, memory_order_relaxed)) return NULL;
+  if (atomic_fetch_add_explicit(&g_test_async_tcp_res_allocs, 1, memory_order_relaxed) == atomic_load_explicit(&g_test_async_tcp_res_fail_at, memory_order_relaxed))
+    return NULL;
 #endif
-  return malloc(65535);
+  uint8_t *const p = malloc(65535);
+#ifdef KARIDNS_UNIT_TEST
+  if (p) atomic_fetch_add_explicit(&g_test_async_tcp_res_live, 1, memory_order_relaxed);
+#endif
+  return p;
+}
+static void async_tcp_res_free(uint8_t *p) {
+#ifdef KARIDNS_UNIT_TEST
+  if (p) atomic_fetch_sub_explicit(&g_test_async_tcp_res_live, 1, memory_order_relaxed);
+#endif
+  free(p);
+}
+/* frees the buffers of the threads first..ASYNC_IO_POOL_SIZE-1, which have not started */
+static void async_tcp_res_free_from(int first) {
+  for (int i = first; i < ASYNC_IO_POOL_SIZE; i++) {
+    async_tcp_res_free(g_async_tcp_res[i]);
+    g_async_tcp_res[i] = NULL;
+  }
 }
 
 STATIC_TEST void *async_io_worker_func(void *arg) {
@@ -3191,9 +3212,9 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
    * init_async_io_pool() does not make, keeps the thread without a sink) */
   if (thread_idx < ASYNC_IO_POOL_SIZE && g_async_ev_rings[thread_idx].events) logev_set_thread_sink(async_event_sink, &g_async_ev_rings[thread_idx]);
   compress_ctx_t thread_compress_ctx = {0};
-  /* Rule 1 / D-04: the answer buffer of the TCP queries (64 KiB, too big for this thread's stack) is taken once, here, and freed when the thread
-   * ends: never per query.  NULL (out of memory): a TCP task is dropped and counted below (async_drop_note()), not closed silently. */
-  uint8_t *const tcp_res = async_tcp_res_alloc();
+  /* Rule 1 / D-04: the answer buffer of the TCP queries was taken by init_async_io_pool() before this thread started, and is freed when the thread
+   * ends: never per query */
+  uint8_t *const tcp_res = g_async_tcp_res[thread_idx];
   while (1) {
     pthread_mutex_lock(&g_async_io_pool.lock);
     while (g_async_io_pool.running && g_async_io_pool.count == 0) {
@@ -3287,35 +3308,28 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     } else {
       // TCP async resolution
-      if (tcp_res) {
-        query_set_client_addr(&task.client_addr);
-        query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
-        int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
-                                        task.qname, task.qtype, task.client_ip,
-                                        &thread_compress_ctx, true, NULL, task.snap);
-        free(task.req_buf);
-        // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
-        // send_tcp_robust() はブロックしうるので区間の外で行う。
-        if (res_len > 0) {
-          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              tcp_res[3] & 0x0F, task.has_edns, task.dnssec_ok);
-        } else {
-          submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
-        }
-        rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
-        release_zone_snapshot(task.snap);
-        if (res_len > 0) {
-          write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, tcp_res, res_len,
-                             &task.client_addr, task.client_len,
-                             task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_TCP);
-          g_tcp_send_limit_ms = task.tcp_send_limit_ms;   /* S-1: as the worker's own answers (a client that reads slowly does not keep this thread) */
-          (void)send_tcp_dns_message(task.client_fd, tcp_res, (size_t)res_len); /* RFC 7766 §8 */
-        }
+      query_set_client_addr(&task.client_addr);
+      query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
+      int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
+                                      task.qname, task.qtype, task.client_ip,
+                                      &thread_compress_ctx, true, NULL, task.snap);
+      free(task.req_buf);
+      // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
+      // send_tcp_robust() はブロックしうるので区間の外で行う。
+      if (res_len > 0) {
+        submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
+                            tcp_res[3] & 0x0F, task.has_edns, task.dnssec_ok);
       } else {
-        rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
-        release_zone_snapshot(task.snap);
-        free(task.req_buf);
-        async_drop_note(ASYNC_ADMIT_FULL, task.rw);   /* (no answer buffer: counted as the other drops are, IPCD_WASYNC_FULL) */
+        submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
+      }
+      rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
+      release_zone_snapshot(task.snap);
+      if (res_len > 0) {
+        write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, tcp_res, res_len,
+                           &task.client_addr, task.client_len,
+                           task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_TCP);
+        g_tcp_send_limit_ms = task.tcp_send_limit_ms;   /* S-1: as the worker's own answers (a client that reads slowly does not keep this thread) */
+        (void)send_tcp_dns_message(task.client_fd, tcp_res, (size_t)res_len); /* RFC 7766 §8 */
       }
       close(task.client_fd);
       dec_tcp_clients();
@@ -3325,7 +3339,8 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
   }
-  free(tcp_res);
+  async_tcp_res_free(tcp_res);
+  g_async_tcp_res[thread_idx] = NULL;
   return NULL;
 }
 
@@ -3352,9 +3367,18 @@ bool init_async_io_pool(void) {
       r->mask = ASYNC_EV_RING_SIZE - 1;
     }
   }
+  for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {   /* the TCP answer buffers of the threads, before the threads: out of memory stops the start, as a thread that cannot start does */
+    g_async_tcp_res[i] = async_tcp_res_alloc();
+    if (!g_async_tcp_res[i]) {
+      syslog(LOG_ERR, "[Backend] Failed to allocate the TCP answer buffer of async I/O thread %d", i);
+      async_tcp_res_free_from(0);
+      return false;
+    }
+  }
   for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {
     if (pthread_create(&g_async_io_pool.threads[i], NULL, async_io_worker_func, (void *)(uintptr_t)i) != 0) {
       syslog(LOG_ERR, "[Backend] Failed to start async I/O thread %d: %m", i);
+      async_tcp_res_free_from(i);   /* (the threads before it own theirs) */
       return false;
     }
   }
@@ -5340,7 +5364,8 @@ process_tcp_client: ;
          * (the server SHOULD answer all pipelined queries): a client that sends its queries and then closes its sending side (shutdown(SHUT_WR))
          * still gets its answers.  kqueue(2) reports EV_EOF while the data the peer sent before its FIN is still in the receive buffer, so EV_EOF
          * alone does not close: the queries in the buffer are read and answered below, and the read that finds the end of the stream (recv() == 0,
-         * read_dns_tcp_message() < 0) closes.  EV_ERROR closes at once (a reset: recv() reports it as an error). */
+         * read_dns_tcp_message() < 0) closes.  A reset arrives as EV_EOF too (fflags = the socket error, ECONNRESET), and the same read closes at once: recv() reports it
+         * as an error (tests/run_tcp_halfclose_test.sh).  EV_ERROR is for an element of the changelist that could not be registered: closes at once. */
         if (ev_list[i].flags & EV_ERROR) {
           tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
           continue;

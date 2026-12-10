@@ -1505,6 +1505,23 @@ static int gr_ede(const gr_resp_t *r) {
     return -1;
 }
 
+/* the number of Extended DNS Error options (RFC 8914) in the OPT of a response */
+static int gr_ede_n(const gr_resp_t *r) {
+    int n = 0;
+    for (int i = 0; i < r->nrr; i++) {
+        if (r->rr[i].sect != 3 || r->rr[i].type != 41) continue;
+        size_t off = r->rr[i].rdoff, end = off + r->rr[i].rdlen;
+        while (off + 4 <= end) {
+            uint16_t code = (uint16_t)((r->msg[off] << 8) | r->msg[off + 1]);
+            uint16_t len = (uint16_t)((r->msg[off + 2] << 8) | r->msg[off + 3]);
+            if (off + 4 + len > end) break;
+            if (code == 15) n++;
+            off += 4 + (size_t)len;
+        }
+    }
+    return n;
+}
+
 static bool gr_has_option(const gr_resp_t *r, uint16_t want) {
     for (int i = 0; i < r->nrr; i++) {
         if (r->rr[i].sect != 3 || r->rr[i].type != 41) continue;
@@ -1538,8 +1555,10 @@ static void check_hdr(const gr_resp_t *r, const req_t *q, uint8_t rcode, bool aa
 
 /* R3 query-wire#1: what an answer reads from ANOTHER zone of the view -- the target of a CNAME / DNAME / wildcard CNAME (resolve_name_answer() phase 5) and the glue of a
  * delegation, of an MX or an NS target (append_glue_records() step 3) -- is read from a secondary whose SOA EXPIRE has passed only as the routed zone's own data is
- * (RFC 1034 §4.3.5, RFC 1035 §3.3.13): not at all (a chain into it is SERVFAIL with EDE 24, RFC 8914 §4.25; no glue from it), unless serve-stale lets it answer
- * (RFC 8767 §4, until secondary-stale-max has passed, §5), and then the answer carries EDE 3 (RFC 8914 §4.4).  The zone `pa.test.` is live, `sb.test.` is the secondary. */
+ * (RFC 1034 §4.3.5, RFC 1035 §3.3.13): not at all (a chain into it ends there: SERVFAIL with EDE 24, RFC 8914 §4.25, to a query with RD=1, the chain up to there to one
+ * with RD=0; no glue from it), unless serve-stale lets it answer (RFC 8767 §4, until secondary-stale-max has passed, §5), and then the answer carries EDE 3
+ * (RFC 8914 §4.4).  The RD split is what BIND 9.20.31 does, measured on a primary's CNAME / CNAME chain / DNAME / CNAME to a missing name into a secondary whose EXPIRE had
+ * passed (serve-stale not set; recursion yes and no alike): RD=0 NOERROR with the chain and no EDE, RD=1 SERVFAIL (no EDE).  The zone `pa.test.` is live, `sb.test.` is the secondary. */
 static const char *ZONE_XZ_A =
     "$ORIGIN pa.test.\n$TTL 300\n"
     "@ SOA ns1.sb.test. h 1 3600 600 86400 60\n"
@@ -1554,6 +1573,7 @@ static const char *ZONE_XZ_B =
     "@ NS ns1.sb.test.\n"
     "ns1 A 198.51.100.1\n"
     "mail A 198.51.100.8\n"
+    "mail AAAA 2001:db8::8\n"
     "t A 198.51.100.7\n";
 
 static zone_arena_t xz_parse(const char *origin, const char *text) {
@@ -1600,13 +1620,14 @@ static void test_cross_zone_expired_secondary(void) {
     enum { Q_CNAME, Q_WILDCARD, Q_MX_GLUE, Q_DELEG_GLUE };
     /* the state of sb.test.: 0 live, 1 expired and serve-stale no, 2 expired and serve-stale yes, 3 expired, serve-stale yes, secondary-stale-max passed */
     for (int st = 0; st < 4; st++) {
-        atomic_store(&eb.last_successful_transfer, time(NULL) - (st == 0 ? 50 : 1000));
-        cfg.serve_stale = st == 2 || st == 3;
-        cfg.zv.set = st == 3 ? ZV_STALE_MAX : 0;
-        cfg.zv.stale_max = st == 3 ? 10 : 0;
+      atomic_store(&eb.last_successful_transfer, time(NULL) - (st == 0 ? 50 : 1000));
+      cfg.serve_stale = st == 2 || st == 3;
+      cfg.zv.set = st == 3 ? ZV_STALE_MAX : 0;
+      cfg.zv.stale_max = st == 3 ? 10 : 0;
+      for (int rd = 0; rd < 2; rd++) {
         for (int qi = 0; qi < 4; qi++) {
             req_t q;
-            put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 1); put_question(&q, qs[qi].qname, qs[qi].qtype, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+            put_hdr(&q, 0x4592, rd ? 0x0100 : 0x0000, 1, 0, 0, 1); put_question(&q, qs[qi].qname, qs[qi].qtype, 1); put_opt(&q, 0, 0, 0, NULL, 0);
             compress_ctx_t comp;
             memset(&comp, 0, sizeof(comp));
             compress_ctx_init_packet(&comp);
@@ -1621,8 +1642,10 @@ static void test_cross_zone_expired_secondary(void) {
             const int ede = gr_ede(&r);
             if (qi == Q_CNAME || qi == Q_WILDCARD) {
                 if (served) CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 5) == 1 && gr_count(&r, 1, 1) == 1);
-                else CHECK(&r, r.rcode == 2 && r.counts[0] == 0 && gr_count(&r, 1, -1) == 0 && !r.aa);
-                CHECK(&r, ede == (st == 0 ? -1 : st == 2 ? 3 : 24));
+                else if (rd) CHECK(&r, r.rcode == 2 && r.counts[0] == 0 && gr_count(&r, 1, -1) == 0 && !r.aa);
+                else CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 5) == 1 && gr_count(&r, 1, 1) == 0 && r.counts[0] == 1 && r.aa);   /* the chain up to the expired zone: nothing of it */
+                CHECK(&r, ede == (st == 0 ? -1 : st == 2 ? 3 : rd ? 24 : -1));
+                CHECK(&r, gr_ede_n(&r) == (ede == -1 ? 0 : 1));
             } else if (qi == Q_MX_GLUE) {                         /* the MX is pa.test.'s own data: NOERROR; the address of mail.sb.test. is sb.test.'s */
                 CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 15) == 1);
                 CHECK(&r, gr_count(&r, 3, 1) == (served ? 2 : 0));                  /* (mail.sb.test. for the MX and ns1.sb.test. for the NS RRset of the Authority section) */
@@ -1633,6 +1656,67 @@ static void test_cross_zone_expired_secondary(void) {
                 CHECK(&r, ede == (st == 0 ? -1 : st == 2 ? 3 : -1));
             }
         }
+      }
+    }
+    /* R3 review L-1 / Nit: the routed zone pa.test. is expired and serves stale (5 s past its deadline, secondary-stale-max 10 s) and the chain leads into sb.test., whose
+     * stale period has passed.  RD=1: SERVFAIL with the one EDE 24 -- not EDE 3 of the stale routed zone as well, and no count of a stale answer (nothing stale is sent).
+     * RD=0: the chain up to sb.test. is pa.test.'s own stale data, so EDE 3 (once) and the count stay */
+    {
+        cfg.serve_stale = true;
+        cfg.zv.set = ZV_STALE_MAX;
+        cfg.zv.stale_max = 10;
+        atomic_store(&ea.expire, 100);
+        atomic_store(&ea.last_successful_transfer, time(NULL) - 105);
+        atomic_store(&eb.last_successful_transfer, time(NULL) - 1000);
+        for (int rd = 0; rd < 2; rd++) {
+            req_t q;
+            put_hdr(&q, 0x4592, rd ? 0x0100 : 0x0000, 1, 0, 0, 1); put_question(&q, "www.pa.test.", 1, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+            compress_ctx_t comp;
+            memset(&comp, 0, sizeof(comp));
+            compress_ctx_init_packet(&comp);
+            const rate_limit_config_t *rrl_out = NULL;
+            zone_db_entry_t *matched = NULL;
+            uint8_t res[4096];
+            const uint64_t stale0 = atomic_load(&g_secondary_stale_answers);
+            int n = process_dns_query_impl(q.b, q.n, res, sizeof(res), "www.pa.test.", 1, "192.0.2.10", &comp, false, &rrl_out, &snap, &cfg, &matched);
+            assert(n >= DNS_HEADER_SIZE);
+            gr_resp_t r;
+            assert(gr_parse(res, (size_t)n, &r));
+            if (rd) CHECK(&r, r.rcode == 2 && r.counts[0] == 0 && gr_ede(&r) == 24 && gr_ede_n(&r) == 1);
+            else CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 5) == 1 && gr_count(&r, 1, 1) == 0 && gr_ede(&r) == 3 && gr_ede_n(&r) == 1);
+            CHECK(&r, atomic_load(&g_secondary_stale_answers) == stale0 + (rd ? 0 : 1));
+        }
+    }
+    /* R3 review Nit: the glue of a stale sibling zone that is cut half way (the A of mail.sb.test. is in the Additional section, the AAAA does not fit) is stale data in the
+     * answer, so EDE 3: the flag was set only when the whole glue was written.  A buffer length is found where exactly that happens (it has to exist) */
+    {
+        cfg.serve_stale = true;
+        cfg.zv.set = 0;
+        atomic_store(&ea.expire, 0);
+        atomic_store(&ea.last_successful_transfer, 0);
+        atomic_store(&eb.last_successful_transfer, time(NULL) - 1000);
+        int cut_half = 0;
+        for (size_t max_len = 120; max_len <= 400; max_len++) {
+            req_t q;
+            put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 1); put_question(&q, "pa.test.", 15, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+            compress_ctx_t comp;
+            memset(&comp, 0, sizeof(comp));
+            compress_ctx_init_packet(&comp);
+            const rate_limit_config_t *rrl_out = NULL;
+            zone_db_entry_t *matched = NULL;
+            uint8_t res[4096];
+            const uint64_t stale0 = atomic_load(&g_secondary_stale_answers);
+            int n = process_dns_query_impl(q.b, q.n, res, max_len, "pa.test.", 15, "192.0.2.10", &comp, false, &rrl_out, &snap, &cfg, &matched);
+            if (n < DNS_HEADER_SIZE) continue;
+            gr_resp_t r;
+            assert(gr_parse(res, (size_t)n, &r));
+            const int glue = gr_count(&r, 3, 1) + gr_count(&r, 3, 28);
+            if (r.rcode != 0) continue;
+            /* stale data in the answer, whole or cut, is a stale answer (the count), whether the EDE 3 still has room in the OPT of so short a buffer or not; none: not */
+            CHECK(&r, atomic_load(&g_secondary_stale_answers) == stale0 + (glue > 0 ? 1 : 0));
+            if (glue > 0 && glue < 3) cut_half++;                   /* (mail A, mail AAAA and ns1 A are all of it) */
+        }
+        assert(cut_half > 0);
     }
     zone_arena_destroy(&arena_a);
     zone_arena_destroy(&arena_b);

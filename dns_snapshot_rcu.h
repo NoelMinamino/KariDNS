@@ -17,6 +17,12 @@ typedef enum {
 } reload_result_t;
 
 extern _Atomic(zone_db_snapshot_t *) g_zone_db_active;
+/* counts the snapshots published by rebuild_zone_db_snapshot() (a reconfiguration, a catalog's member set), not those of snapshot_apply_db_delta(): the GC of the
+ * secondaries' copies defers only for a rebuild that happened while its pass ran (pass_run()) */
+extern _Atomic uint64_t g_zone_db_rebuild_gen;
+#ifdef KARIDNS_UNIT_TEST
+bool snapshot_test_publish_copy(void);
+#endif
 zone_db_snapshot_t *acquire_zone_snapshot(void);
 void retain_zone_snapshot(zone_db_snapshot_t *snap);
 zone_db_snapshot_t *acquire_retained_zone_snapshot(void);

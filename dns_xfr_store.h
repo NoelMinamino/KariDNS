@@ -94,6 +94,8 @@ extern void (*_Atomic xfr_store_test_restore_hook)(struct zone_db_entry_s *e);
 extern const char *_Atomic xfr_store_test_read_enomem;
 /* tests: the time the item in work may take beyond the safety net's 30 s (what the restore thread sets from the size of the image it reads) */
 void xfr_store_test_item_allow(int64_t ms);
+/* tests: a pass calls this after its walk and restores, before the GC decides whether to defer (a test publishes snapshots there, as a stream of database deltas does) */
+extern void (*_Atomic xfr_store_test_pass_hook)(void);
 #endif
 
 #endif /* DNS_XFR_STORE_H */

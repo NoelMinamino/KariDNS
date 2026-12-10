@@ -5231,39 +5231,30 @@ static void test_async_io_pool_and_tasks(void) {
     for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {
         pthread_join(g_async_io_pool.threads[i], NULL);
     }
-    /* core#1 (Rule 1): the TCP answer buffer is taken once by each thread when it starts, not by each query (the TCP task above was one query: the
+    /* core#1 (Rule 1): the TCP answer buffer is taken once for each thread, by init_async_io_pool(), not by each query (the TCP task above was one query: the
      * old code took a buffer for it and none at the start, so the count was 1, not ASYNC_IO_POOL_SIZE) */
     assert(atomic_load(&g_test_async_tcp_res_allocs) == ASYNC_IO_POOL_SIZE);
+    assert(atomic_load(&g_test_async_tcp_res_live) == 0);
 
-    /* core#1: a thread that has no answer buffer (out of memory at its start) drops the TCP query counted (IPCD_WASYNC_FULL) and closes the
-     * connection, not silently (the old code closed it and counted nothing) */
+    /* core#1 (R3 review M-2): the answer buffers are taken by init_async_io_pool() before any thread starts, so out of memory stops the start (false, as a
+     * thread that cannot start does, O-15) and no thread exists that would drop every TCP query.  The 6th buffer fails here: the 5 taken before it are
+     * freed (g_test_async_tcp_res_live counts any left: FreeBSD has no LeakSanitizer), no thread was started, and nothing is racing with the test (the old hook was read by the starting threads) */
     {
-        atomic_store(&g_test_async_tcp_res_oom, 1);
-        init_async_io_pool();
-        for (int i = 0; i < 5000 && atomic_load(&g_test_async_tcp_res_allocs) < 2 * ASYNC_IO_POOL_SIZE; i++) usleep(1000);   /* (every thread has made its allocation: the failed one) */
-        assert(atomic_load(&g_test_async_tcp_res_allocs) == 2 * ASYNC_IO_POOL_SIZE);
-        atomic_store(&g_test_async_tcp_res_oom, 0);
-        int sp[2];
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
-        async_io_task_t t = tcp_task;
-        t.client_fd = sp[0];
-        t.req_buf = malloc(qlen);
-        assert(t.req_buf != NULL);
-        memcpy(t.req_buf, qbuf, qlen);
-        const uint64_t f0 = ipcd_total(IPCD_WASYNC_FULL);
-        assert(enqueue_async_io_task(&t) == ASYNC_ADMIT_OK);
-        struct pollfd pf = { .fd = sp[1], .events = POLLIN };
-        assert(poll(&pf, 1, 10000) > 0);
-        uint8_t b;
-        assert(recv(sp[1], &b, 1, 0) == 0);                                  /* (closed, no answer) */
-        for (int i = 0; i < 5000 && ipcd_total(IPCD_WASYNC_FULL) == f0; i++) usleep(1000);
-        assert(ipcd_total(IPCD_WASYNC_FULL) == f0 + 1);
-        close(sp[1]);
+        const int a0 = atomic_load(&g_test_async_tcp_res_allocs);
+        atomic_store(&g_test_async_tcp_res_fail_at, a0 + 5);
+        assert(!init_async_io_pool());
+        atomic_store(&g_test_async_tcp_res_fail_at, -1);
+        assert(atomic_load(&g_test_async_tcp_res_allocs) == a0 + 6);         /* (the sixth was the last one asked for) */
+        assert(atomic_load(&g_test_async_tcp_res_live) == 0);                /* (the five taken before it are freed: nothing is left, LeakSanitizer or not) */
+        /* and a start that is not short of memory takes one buffer for each thread again, after the failed one */
+        assert(init_async_io_pool());
+        assert(atomic_load(&g_test_async_tcp_res_allocs) == a0 + 6 + ASYNC_IO_POOL_SIZE);
         pthread_mutex_lock(&g_async_io_pool.lock);
         g_async_io_pool.running = false;
         pthread_cond_broadcast(&g_async_io_pool.cond_not_empty);
         pthread_mutex_unlock(&g_async_io_pool.lock);
         for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) pthread_join(g_async_io_pool.threads[i], NULL);
+        assert(atomic_load(&g_test_async_tcp_res_live) == 0);                /* (each thread freed its own when it ended) */
     }
     zone_arena_destroy(&arena);
 

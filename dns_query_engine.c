@@ -43,8 +43,9 @@ static _Thread_local bool t_resolve_alias_failed;
 /* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
  * zone is a secondary whose SOA EXPIRE has passed (RFC 1034 §4.3.5, RFC 1035 §3.3.13).  The routed zone's own expiry is decided in process_query_body()
  * before the lookup; this is the same decision for a zone the lookup reaches.  xzone_expired: the chain leads into such a zone that does not serve stale
- * (serve-stale no, or secondary-stale-max has passed): the answer is SERVFAIL with EDE 24.  xzone_stale: data of such a zone that serves stale is in the
- * answer: EDE 3 (RFC 8767 §4, RFC 8914 §4.4). */
+ * (serve-stale no, or secondary-stale-max has passed): the chain stops there, and process_query_body() answers SERVFAIL with EDE 24 to a query with RD=1 and the
+ * chain up to there to one with RD=0 (as BIND 9.20 does, measured; see there).  xzone_stale: data of such a zone that serves stale is in the answer: EDE 3
+ * (RFC 8767 §4, RFC 8914 §4.4); a chain sets the flag, and so does the glue of a sibling zone as soon as one of its records is written (also when the rest did not fit). */
 static _Thread_local bool t_resolve_xzone_expired;
 static _Thread_local bool t_resolve_xzone_stale;
 
@@ -589,10 +590,11 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
         if ((sib->flags & ZONE_IMAGE_F_SOA_ATTR) && zone_image_visible_soa(sib, &sv, NULL) == ZONE_IMAGE_NONE) return true;
         rr_filter_t sf = { sv.loc, NULL, sv.loc_tag, 0, NULL };
         const uint16_t sib_arcount0 = *arcount;
-        if (append_additional_from_zone(sib, sib_entry->domain, target, zone_image_find_name(sib, target), dnssec_ok,
-                                        &sf, res, max_res_len, offset, comp_ctx, arcount) < 0)
-          return false;
+        const int sib_rc = append_additional_from_zone(sib, sib_entry->domain, target, zone_image_find_name(sib, target), dnssec_ok,
+                                                       &sf, res, max_res_len, offset, comp_ctx, arcount);
+        /* (also when the A fits and the AAAA does not: the address that stays is stale data) */
         if (sib_stale && *arcount != sib_arcount0) t_resolve_xzone_stale = true;
+        if (sib_rc < 0) return false;
       }
     }
   }
@@ -1872,9 +1874,11 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           return;
         }
         /* RFC 1034 §4.3.5, RFC 1035 §3.3.13: the zone the chain leads into has expired: it is not answered from, as the routed zone is not (a
-         * CNAME, a DNAME or a wildcard CNAME all come here).  The whole answer is SERVFAIL with EDE 24 (process_query_body()); BIND treats a zone that
-         * has expired as not loaded, and a chain into it ends the query in SERVFAIL.  Serving stale (RFC 8767 §4) continues with the zone's data and
-         * the answer carries EDE 3 (RFC 8914 §4.4). */
+         * CNAME, a DNAME or a wildcard CNAME all come here).  The chain stops here, nothing of that zone is read, and the answer is not stored (as for an
+         * allow-query refusal above).  What the query then gets is decided by process_query_body() as BIND 9.20.31 does (measured: an expired secondary,
+         * serve-stale not set; a primary's CNAME, a CNAME chain and a DNAME into it, a CNAME to a name it does not have): RD=0, the chain up to here, NOERROR, no EDE;
+         * RD=1, SERVFAIL, no EDE (here with EDE 24, as for the routed zone).  Serving stale (RFC 8767 §4) continues with the zone's data and the answer
+         * carries EDE 3 (RFC 8914 §4.4). */
         const int zx = zone_expiry_state(cfg, new_db_entry);
         if (zx == ZX_EXPIRED) {
           t_resolve_xzone_expired = true;
@@ -5126,11 +5130,18 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                edns.ecs_source_prefix,
                &edns.ecs_scope_prefix);
   if (t_resolve_alias_failed && (res[3] & 0x0F) == 2) add_ede(&edns, send_ede, 22, "ALIAS target could not be resolved");   // 22: No Reachable Authority (RFC 8914)
-  if (t_resolve_xzone_expired) {
-    /* a chain into a zone of the view that has expired and does not serve stale: as for the routed zone (above), SERVFAIL with EDE 24 and nothing else */
+  if (t_resolve_xzone_expired && (req[2] & 0x01)) {
+    /* a chain into a zone of the view that has expired and does not serve stale, asked with RD=1: BIND 9.20.31 chases the chain into the zone and answers SERVFAIL
+     * (measured: with recursion yes and with recursion no, no EDE; the same for the zone asked directly).  As for the routed zone (above): SERVFAIL with EDE 24 and
+     * nothing else, so no EDE 3 and no count of a stale answer of the routed zone that the answer does not carry (R3 review L-1).  A query with RD=0 (a resolver
+     * asking an authoritative server) gets the chain up to the expired zone instead (BIND does not chase it: NOERROR, no EDE, measured), so a live CNAME of this
+     * zone is not hidden by the expiry of another zone (RFC 1034 §4.3.2 step 3a: the resolver follows it). */
+    if (stale_ede_added) atomic_fetch_sub_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+    edns.ede_count = 0;
     add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
   }
+  /* data of a stale sibling zone that is in the answer (a chain, glue): EDE 3, once */
   if (t_resolve_xzone_stale && !stale_ede_added) {
     atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
     add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");

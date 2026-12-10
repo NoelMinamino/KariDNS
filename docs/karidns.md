@@ -1510,9 +1510,10 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   base of the next transfer). RFC 8767 §5 suggests a maximum stale timer of "between 1 and 3 days" for resolvers; KariDNS applies the
   idea to an expired secondary and leaves the choice to the operator.
   The same holds for what an answer reads from an expired secondary that is not the zone the query was routed to (RFC 1034 §4.3.5): the
-  target of a CNAME, DNAME or wildcard CNAME in it is SERVFAIL + EDE 24 when that zone does not serve stale (the whole answer, as a query for
-  that zone is), and the glue of a delegation, MX, SRV or NS target (`additional-from-auth yes`) is left out; when it serves stale, its data is
-  used and the answer carries EDE 3. While a secondary is expired the log has lines with the fixed prefix
+  target of a CNAME, DNAME or wildcard CNAME in it is not read when that zone does not serve stale: a query with RD=1 gets SERVFAIL + EDE 24 (as a
+  query for that zone does; BIND 9.20 answers SERVFAIL there too), a query with RD=0 (a resolver asking an authoritative server) gets the chain up to that
+  zone with NOERROR and no EDE (BIND does not chase it either), and the glue of a delegation, MX, SRV or NS target (`additional-from-auth yes`) is left
+  out; when it serves stale, its data is used and the answer carries EDE 3. While a secondary is expired the log has lines with the fixed prefix
   `[Zone] secondary-expired:` and a stable event token (an interface for log monitors; the rest of the line may gain fields): `expired`
   (WARNING, when the deadline passes, `expired while stopped` at a restore), `still-expired` (WARNING, every hour), `stale-limit` (ERROR,
   once, when `secondary-stale-max` is reached), `refreshed` (NOTICE, the first successful refresh after it), and `summary` (WARNING,

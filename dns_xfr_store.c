@@ -88,6 +88,7 @@ static struct {
 void (*_Atomic xfr_store_test_restore_hook)(zone_db_entry_t *e);
 const char *_Atomic xfr_store_test_read_enomem;
 void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow_ms, ms, memory_order_relaxed); }
+void (*_Atomic xfr_store_test_pass_hook)(void);
 #endif
 
 int xfr_store_vid(void) { return atomic_load_explicit(&X.vid, memory_order_acquire); }
@@ -1018,6 +1019,8 @@ static uint64_t pass_run(bool *snap_deferred) {
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
   const int vid = xfr_store_vid();
   if (!st || vid < 0) return 0;
+  /* (before the snapshot is taken: a rebuild counted by the end of the pass was published after this, so the snapshot may not hold it; one counted now is in it) */
+  const uint64_t rebuild_gen0 = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   if (!snap) return 0;
   zone_db_entry_t **pend = NULL, **retry = NULL;
@@ -1097,8 +1100,15 @@ static uint64_t pass_run(bool *snap_deferred) {
   /* The GC judges the copies against this pass's snapshot (cur) and the catalogs' xfr_refreshed read during the walk.  A snapshot published since (a catalog's refresh
    * installs its version, publishes the snapshot with the new members, then sets xfr_refreshed) can make the two disagree: the flag says the catalog refreshed while
    * cur does not hold its members yet, and their kept copies were deleted (CI #416, run_secondary_store_test.sh 12: "the members were not restored").  Then nothing
-   * is deleted this pass and another pass is asked for, which sees the new snapshot (a publish by rebuild_zone_db_snapshot() asks for one too). */
-  if (has_catalog && cur_ok && atomic_load_explicit(&g_zone_db_active, memory_order_acquire) != snap) {
+   * is deleted this pass and another pass is asked for, which sees the new snapshot (a publish by rebuild_zone_db_snapshot() asks for one too).
+   * R3 review M-3: only a rebuild decides this, not any other snapshot: snapshot_apply_db_delta() publishes a snapshot per delta and cannot change a catalog's members
+   * (rebuild_zone_db_snapshot() does), so under a stream of database changes the pointer of the active snapshot differed at the end of every pass, and the GC was put off
+   * for good (a full pass a second for nothing).  The counter of the rebuilds is read before the snapshot was taken (above). */
+#ifdef KARIDNS_UNIT_TEST
+  void (*const pass_hook)(void) = atomic_load_explicit(&xfr_store_test_pass_hook, memory_order_acquire);
+  if (pass_hook) pass_hook();
+#endif
+  if (has_catalog && cur_ok && atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) != rebuild_gen0) {
     /* R2 xfr-features#1: only defer GC when a catalog consumer is present, and let restore_thread() pace retries instead of spinning */
     cur_ok = false;
     if (snap_deferred) *snap_deferred = true;
@@ -1112,11 +1122,11 @@ static uint64_t pass_run(bool *snap_deferred) {
   return del;
 }
 
-/* How long the restore thread waits before it asks itself for another pass when a pass put its GC off because the snapshot changed while it ran (pass_run(), with a
+/* How long the restore thread waits before it asks itself for another pass when a pass put its GC off because a rebuild of the snapshot happened while it ran (pass_run(), with a
  * catalog consumer): XFR_GC_RETRY_FAST_MS for the first XFR_GC_RETRY_FAST tries, then XFR_GC_RETRY_SLOW_MS for as long as it goes on, never a stop (R3 xfr-features#2).
- * It stopped after 8 tries: snapshot_apply_db_delta() publishes a snapshot per delta and asks for no pass, so under a stream of database changes (a database that
- * keeps changing) all 8 tries could meet a changed snapshot, and no pass was asked for again until a reload, a catalog refresh or a database zone that left: the
- * copies of the zones that were gone stayed in the store.  0: the pass was not deferred (the count starts again). */
+ * It stopped after 8 tries: with all 8 meeting a rebuild no pass was asked for again until a reload, a catalog refresh or a database zone that left, and the
+ * copies of the zones that were gone stayed in the store (the snapshots of the database deltas, which are not rebuilds, no longer put a pass off at all).
+ * 0: the pass was not deferred (the count starts again). */
 #define XFR_GC_RETRY_FAST 8
 #define XFR_GC_RETRY_FAST_MS 100
 #define XFR_GC_RETRY_SLOW_MS 1000
