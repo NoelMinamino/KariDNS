@@ -1768,7 +1768,11 @@ static int lifed1(void) {
       CHECK(hx && atomic_load(&hx->xfr_store_retry) == XFR_OUT_TRANSFERRED && atomic_load(&he->is_transferring));
       atomic_store(&he->is_transferring, false);
       bool back = false;
-      for (int i = 0; i < 500 && !(back = drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s)); i++) usleep(10000);
+      for (int i = 0; i < 500; i++) {
+        back = drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s);
+        if (back && !atomic_load(&he->is_transferring) && (!hx || atomic_load(&hx->xfr_store_retry) == 0)) break;
+        usleep(10000);
+      }
       CHECK(back && (s.flags & XFR_SF_ANY_SERIAL) && z.serial == 2026010110u);
       CHECK(!atomic_load(&he->is_transferring) && hx && atomic_load(&hx->xfr_store_retry) == 0);
       /* (review L6) a transfer that came in since the commit cleared xfr_take_any_serial and wrote its own version: the handover writes nothing over it */
