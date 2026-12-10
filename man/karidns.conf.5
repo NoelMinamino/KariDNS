@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-08" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -1379,7 +1379,10 @@ Every value is an integer from 0 to 2147483647 (\fBwindow\fR from 1, the prefix
 lengths in their ranges); any other value is a configuration error with
 file:line, as for the other numeric options (\fBkaricheck conf\fR reports it;
 before 0.7 it was ignored with a warning and the default stayed). An unknown
-option in the block is a warning.
+option in the block is a configuration error too (since 0.7): a misspelt limit
+would stay \fB0\fR, which is no limit at all. A second \fBrate\-limit\fR block
+in the same scope replaces the first completely (every option, \fBearly\-drop\fR
+and \fBexempt\-clients\fR included, goes back to its default).
 .TP 8
 \fBresponses\-per\-second <n>;\fR
 \fIDefault:\fR \fB0\fR
@@ -1465,8 +1468,9 @@ QNAME/QTYPE (or its \fBall\-per\-second\fR budget) is already exhausted.
 prefixes: a named ACL, a negation or a nested list is an error (BIND accepts an
 address match list here).
 .PP
-Negative or non-numeric values are ignored with a warning; unknown keys are
-ignored with a warning.
+Negative or non-numeric values, and unknown keys, are configuration errors (see
+above); only \fBqps\-scale\fR, \fBmin\-table\-size\fR and \fBmax\-table\-size\fR
+are accepted with a warning.
 .SS alerts { ... } (in options or zone; KariDNS only, 0.6.1)
 Threshold alerts. The control thread reads the counters every \fBinterval\fR
 seconds, works out what happened since the last check, and writes \fBone\fR line
@@ -1573,7 +1577,7 @@ written. \fBkarictl stats\fR shows how many alerts are raised
 .SS dnstap { ... } (top level or in options)
 .TP 8
 \fBsocket "<path>";\fR (alias \fBsocket\-path\fR)
-\fIDefault:\fR none
+\fIDefault:\fR required
 .br
 \fIDescription:\fR UNIX socket of the Frame Streams collector
 (e.g. \fBfstrm_capture\fR). The first connection is made at startup. When the
@@ -1615,6 +1619,12 @@ startup continues and the server keeps trying to connect).
 \fIDefault:\fR see below
 .br
 \fIDescription:\fR Emit \fBAUTH_RESPONSE\fR messages.
+.PP
+\fBsocket\fR is required (a block without it, and without \fBdnstap\-output\fR,
+is a configuration error), an option that is not in this table is an error, and
+a second \fBdnstap\fR block (at the top level or in \fBoptions\fR) is an error
+too: the block used to be read with an unknown option dropped, or with no
+socket, and then did nothing.
 .PP
 When neither \fBlog\-queries\fR nor \fBlog\-responses\fR is given, both queries
 and responses are logged. When one of them is given, only the types set to
@@ -4265,10 +4275,10 @@ bytes means no status row is written (one warning in the log, \fBdbstatus\fR
 says so) until \fBserver\-id\fR is set. A warning in \fBkaricheck conf\fR with
 sqlite3 (ignored). See "Several servers on one PostgreSQL database" below. |
 .PP
-| \fBalias\-resolver { <ip>; ... };\fR | none | The resolvers for the ALIAS
-records of the zones of the database when neither the zone's settings nor
-\fBoptions { alias\-resolver }\fR name any (port 53; see POWERDNS ALIAS AND LUA
-RECORDS). |
+| \fBalias\-resolver { <ip>; ... };\fR | none | 1 to 8 IP addresses (more is an
+error, as in \fBoptions\fR and \fBzone\fR). The resolvers for the ALIAS records
+of the zones of the database when neither the zone's settings nor \fBoptions {
+alias\-resolver }\fR name any (port 53; see POWERDNS ALIAS AND LUA RECORDS). |
 .PP
 | \fBalias\-max\-refresh\-time <duration>;\fR | \fB3600\fR |
 \fBalias\-max\-refresh\-time\fR (5 s to 1 day) of the zones of the database when

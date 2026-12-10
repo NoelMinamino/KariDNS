@@ -1085,6 +1085,10 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
       if (c->has_neg_any || (e->neg && c->has_any)) l->has_neg_any = true;
       if (c->has_neg_elem) l->has_neg_elem = true;
       if (c->flat_inexact || (e->neg && (c->has_any || c->has_key || c->has_neg_elem))) l->flat_inexact = true;
+      /* a negated element anywhere inside a nested (or named) list is "no match" there (lib/dns/acl.c), but the flat list lets it deny: they differ
+       * as soon as an element follows the nested list (`{ lan; any; }` with `!a` in lan), config#1.  Last in its list, the flat list says the same
+       * (a is denied in both); a list that is itself followed by something is marked by its parent's pass. */
+      if (c->has_neg_elem && i + 1 < l->count) l->flat_inexact = true;
       if (c->depth + 1 > l->depth) l->depth = (uint8_t)(c->depth + 1);
       break;
     }
@@ -2375,6 +2379,10 @@ static int chaos_finish(token_ctx_t *ctx, server_config_t *cfg) {
     conf_error(ctx, "dnstap", "'dnstap-output' must be set if 'dnstap' is set (dnstap-output unix \"/path/to/socket\";)");
     return -1;
   }
+  if (cfg->dnstap.enabled && !cfg->dnstap.socket_path) {   /* the KariDNS form: enabled with nowhere to send to did nothing, silently (config#3) */
+    conf_error(ctx, "dnstap", "'socket' must be set if 'dnstap' is set (socket \"/path/to/socket\";)");
+    return -1;
+  }
   for (const view_config_t *v = cfg->views; v; v = v->next) {
     if (v->max_udp_size) cfg->any_view_max_udp = true;
     if (v->nocookie_udp_size) cfg->any_view_nocookie = true;
@@ -2642,14 +2650,17 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
  * element negated, a double negation positive, `any` dropped inside a negated list), and `key` elements go to keys_out (allow-transfer),
  * are listed by their name (allow-update) or carry ACL_KEY_MARK (acl blocks).  A negated key cannot be said that way: *inexact. */
 static int aml_flatten(token_ctx_t *ctx, const aml_t *l, bool negate, acl_key_mode_t km, char ***list, int *count,
-                       char ***keys_out, int *keys_count, bool *inexact, int depth) {
+                       char ***keys_out, int *keys_count, bool *inexact, int depth, bool tail) {
   if (depth > AML_PARSE_DEPTH_MAX) return -1;
   for (int i = 0; i < l->count; i++) {
     const aml_elem_t *e = &l->elems[i];
     if (negate && e->neg) *inexact = true;   /* a negative match inside a negated list is no match, not a match of the element: the flat list is not the list */
+    /* tail: nothing follows this list in any list around it.  A negated element of a nested list is "no match" there, so something after the
+     * nested list may match what the flat list denies (config#1); at the tail both lists deny it, as aml_resolve() */
+    if (depth > 0 && e->neg && !tail) *inexact = true;
     bool neg = negate != e->neg;
     if (e->kind == AML_E_LIST) {
-      if (aml_flatten(ctx, e->u.list, neg, km, list, count, keys_out, keys_count, inexact, depth + 1) != 0) return -1;
+      if (aml_flatten(ctx, e->u.list, neg, km, list, count, keys_out, keys_count, inexact, depth + 1, tail && i + 1 == l->count) != 0) return -1;
       continue;
     }
     if (e->kind == AML_E_KEY) {
@@ -2735,7 +2746,7 @@ static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t
   }
   bool inexact = false;
   if (aml_flatten(ctx, l, false, transfer ? ACL_KEY_AS_TSIG_FIELD : ACL_KEY_AS_LIST_ENTRY, list, count,
-                  transfer ? &x->tsig_keys : NULL, transfer ? &x->tsig_keys_count : NULL, &inexact, 0) != 0) {
+                  transfer ? &x->tsig_keys : NULL, transfer ? &x->tsig_keys_count : NULL, &inexact, 0, true) != 0) {
     aml_unref(l);
     return -1;
   }
@@ -3180,26 +3191,13 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     return -1;
   }
   free_token(&tok);
+  free_rate_limit_config(rrl);   /* a second rate-limit block replaces the first: its exempt-clients are freed, not dropped */
+  memset(rrl, 0, sizeof(*rrl));  /* and nothing of it stays (early_drop was left by the reset that listed the fields one by one, H6-1) */
   rrl->configured = true;
-  rrl->log_only = false;
-  rrl->responses_per_second = 0;
-  rrl->nodata_per_second = 0;
-  rrl->nodata_per_second_set = false;
-  rrl->nxdomains_per_second = 0;
-  rrl->errors_per_second = 0;
-  rrl->referrals_per_second = 0;
-  rrl->referrals_per_second_set = false;
-  rrl->all_per_second = 0;
   rrl->ipv4_prefix_length = 24;
   rrl->ipv6_prefix_length = 56;
-  rrl->ipv4_prefix_length_set = false;
-  rrl->ipv6_prefix_length_set = false;
   rrl->window_seconds = 15;
   rrl->slip = 2;
-  free_rate_limit_config(rrl);   /* a second rate-limit block replaces the first: its exempt-clients are freed, not dropped */
-  rrl->exempt_clients = NULL;
-  rrl->exempt_clients_count = 0;
-  rrl->exempt_clients_parsed = NULL;
 
   while (1) {
     tok = get_next_token(ctx);
@@ -3316,7 +3314,11 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
         return -1;
       }
     } else {
-      rrl_ignored(ctx, "Unknown rate-limit option '%s'", key);
+      /* H6-2: a misspelt limit would stay 0, which is no limit at all: the block is refused */
+      conf_error(ctx, "rate-limit", "unknown option '%.64s'", key);
+      free(key);
+      free(val);
+      return -1;
     }
     if (bad) {
       conf_error(ctx, "rate-limit", "invalid value '%s' for '%s' (an integer %s)", val, key, range);
@@ -6619,6 +6621,10 @@ static int parse_dnstap_block(token_ctx_t *ctx, server_config_t *config) {
   conf_token_t tok = get_next_token(ctx);
   if (tok.type != TOKEN_LBRACE) { free_token(&tok); return -1; }
   free_token(&tok);
+  if (config->dnstap.enabled) {   /* as database { }: a second block would silently replace the first one's settings (H6-I1) */
+    conf_error(ctx, "dnstap", "the block is given twice");
+    return -1;
+  }
   config->dnstap.enabled = true;
   config->dnstap.queue_size = 4096;
   bool msg_type_specified = false;
@@ -6681,7 +6687,11 @@ static int parse_dnstap_block(token_ctx_t *ctx, server_config_t *config) {
       }
       free(val);
     } else {
+      /* config#3: an option that is not one of these (a misspelt `socket`, say) used to be dropped, and the block still enabled dnstap */
+      conf_error(ctx, "dnstap", "unknown option '%.64s'", key_prop);
       free(val);
+      free(key_prop);
+      return -1;
     }
     free(key_prop);
   }
@@ -6998,6 +7008,11 @@ static int parse_database_option(token_ctx_t *ctx, database_config_t *db, const 
     db->alias_resolver = NULL;
     db->alias_resolver_count = 0;
     if (parse_string_list(ctx, &db->alias_resolver, &db->alias_resolver_count) != 0) return -1;
+    /* the same limit as options and zone (parse_alias_resolvers()); dns_alias.c cuts a longer list without a word */
+    if (db->alias_resolver_count > KARIDNS_ALIAS_RESOLVERS_MAX) {
+      db_cfg_error(ctx, "database: alias-resolver has more than %d entries", KARIDNS_ALIAS_RESOLVERS_MAX);
+      return -1;
+    }
     for (int i = 0; i < db->alias_resolver_count; i++) {
       struct in_addr a4;
       struct in6_addr a6;
@@ -9570,7 +9585,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           if (!aml_tree_has_key(view->acl.match, 0)) {
             bool mclients_inexact = false;
             if (aml_flatten(ctx, view->acl.match, false, ACL_KEY_AS_LIST_ENTRY, &view->match_clients, &view->match_clients_count,
-                            NULL, NULL, &mclients_inexact, 0) != 0) {
+                            NULL, NULL, &mclients_inexact, 0, true) != 0) {
               free_partial_view(view);
               return -1;
             }
@@ -9867,7 +9882,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         acl->aml = parse_aml_statement(ctx, awhat);
         if (!acl->aml) return -1;
         bool inexact = false;
-        if (aml_flatten(ctx, acl->aml, false, ACL_KEY_MARKED, &acl->entries, &acl->count, NULL, NULL, &inexact, 0) != 0) return -1;
+        if (aml_flatten(ctx, acl->aml, false, ACL_KEY_MARKED, &acl->entries, &acl->count, NULL, NULL, &inexact, 0, true) != 0) return -1;
         acl->flat_inexact = inexact;
       }
     } else if (strcmp(tok.value, "key") == 0) {
