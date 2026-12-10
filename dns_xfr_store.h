@@ -64,6 +64,9 @@ bool xfr_store_db_copy(const char *view, const char *zone, int *kind, uint32_t *
 void xfr_store_db_copy_drop(const char *view, const char *zone, uint64_t identity);
 /* restore the copy into a new entry of a database secondary before it is registered (the ingest thread; the entry's xfr_db_sid is set); true: installed */
 bool xfr_store_db_restore(struct zone_db_entry_s *e);
+/* round 3 (P1-B): the copy of the primary's data that a database secondary starts with after a type change is stored as its copy (XFR_SF_ANY_SERIAL), after the commit (the ingest
+ * thread); no store: nothing */
+void xfr_store_db_handover(struct zone_db_entry_s *e);
 
 /* ---- the control channel ---- */
 /* zonestatus of a secondary: the `Store:` and `Last-refresh` lines (and `Expired:` when it is) appended to out (a NUL-terminated text); the length written */

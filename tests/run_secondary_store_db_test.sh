@@ -11,7 +11,10 @@
 #      no transfer: the copy is up to date); a row deleted while stopped, a row renamed (same domains.id) and a SLAVE made NATIVE take their copies with them
 #      (the zone goes, the renamed zone is transferred under its new name, the NATIVE zone answers from its rows);
 #   4. purge_view: S reads the zones of another database file (the view's identity changes): the store drops the view's records and with them the copies of its
-#      secondaries, which are transferred again.
+#      secondaries, which are transferred again;
+#   5. (0.7 round 3, P1-B) a NATIVE zone becomes a SLAVE whose masters' serial is smaller (100 < 2026010110): it answers with its data throughout and takes the masters' AXFR;
+#      another one whose masters are down is restarted before any transfer: it answers from the stored copy of its data as a primary, and takes the masters' smaller serial
+#      once they are up.
 #
 # Needs root (the loader must be root-owned and runs as nobody).  SKIP otherwise, and when karidns, dag, karictl, karidns-dbloader (SQLite3 driver), zone2sql
 # or the sqlite3 CLI is missing.  KARIDNS=./karidns-asan runs it on the ASan build.
@@ -31,7 +34,7 @@ id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_secstdb.XXXXXX") || exit 1
 chmod 755 "$T"
-P1=""; SRV=""
+P1=""; P2=""; SRV=""
 stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it stops its children first), then whatever is left of CONF is killed
     [ -n "$1" ] || return 0
     kill -TERM "$1" 2>/dev/null
@@ -45,6 +48,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
 cleanup() {
     stop_pid "$SRV" "$T/s.conf"
     stop_pid "$P1" "$T/p1.conf"
+    stop_pid "$P2" "$T/p2.conf"
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -53,7 +57,7 @@ PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -f "$T/s.log" ] && tail -n 25 "$T/s.log" | sed 's/^/         s: /'; }
 BASE=$(kari_port 0 $((20000 + $$ % 20000)))
-PM1=$BASE; PS=$((BASE + 1))
+PM1=$BASE; PS=$((BASE + 1)); PM2=$((BASE + 2))
 DAG="./dag @127.0.0.1 -p $PS"
 S_CTL="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 
@@ -85,8 +89,18 @@ uid1.zones PTR m1.test.
 EOF
 {
     echo "options { user \"nobody\"; pid-file \"none\"; listen-on { 127.0.0.1; }; port $PM1; };"
-    for z in slv del ren ren2 nat m1 cat; do echo "zone \"$z.test\" { type primary; file \"$T/z/$z.zone\"; allow-transfer { 127.0.0.1; }; };"; done
+    for z in slv del ren ren2 nat m1 cat hand; do echo "zone \"$z.test\" { type primary; file \"$T/z/$z.zone\"; allow-transfer { 127.0.0.1; }; };"; done
 } > "$T/p1.conf"
+# (part 5) the masters' hand.test (P1) and hand2.test (P2, started late) have serial 100; the database's primaries had 2026010110 and 2026010120 (retry 2: a refresh that failed is
+# tried again in seconds, min-retry-time 1)
+mkzone_r() {   # mkzone_r NAME SERIAL WWW-ADDRESS
+    printf '$ORIGIN %s.\n$TTL 300\n@ SOA ns1.%s. host.%s. %s 3600 2 86400 300\n@ NS ns1\nns1 A 192.0.2.1\nwww A %s\n' "$1" "$1" "$1" "$2" "$3"
+}
+mkzone_r hand.test 100 192.0.2.61 > "$T/z/hand.zone"
+mkzone_r hand2.test 100 192.0.2.71 > "$T/z/hand2.zone"
+mkzone_r hand.test 2026010110 192.0.2.60 > "$T/z/handdb.zone"
+mkzone_r hand2.test 2026010120 192.0.2.70 > "$T/z/hand2db.zone"
+echo "options { user \"nobody\"; pid-file \"none\"; listen-on { 127.0.0.1; }; port $PM2; }; zone \"hand2.test\" { type primary; file \"$T/z/hand2.zone\"; allow-transfer { 127.0.0.1; }; };" > "$T/p2.conf"
 
 sqlite3 "$T/db/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
 sqlite3 "$T/db/z.db" < db/karidns_ext.sqlite3.sql
@@ -104,10 +118,10 @@ EOF
 chmod 600 "$T/karictl.conf"
 KCTL="./karictl -c $T/karictl.conf"
 mkdir "$T/store"
-write_sconf() {   # write_sconf DBFILE
+write_sconf() {   # write_sconf DBFILE [OPTIONS]
     cat > "$T/s.conf" <<EOF
 options {
-    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PS;
+    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PS; ${2:-}
     database { driver sqlite3; database-file "$1"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; db-reload-timeout 4; store "$T/store"; };
 };
 control-channel { socket "$T/ctl.sock"; secret "$S_CTL"; };
@@ -239,7 +253,51 @@ wait_ans 192.0.2.10 www.slv.test A 20 && pass "slv.test is transferred again" ||
 i=0; while [ $i -lt 100 ] && [ "$(transfers slv.test)" != "AXFR=1 IXFR=0" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(transfers slv.test)" = "AXFR=1 IXFR=0" ] && pass "one AXFR of slv.test (its copy had gone with the view)" || fail "slv.test transfers: '$(transfers slv.test)'"
 
-if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
+# ================================================================ 5. a primary turned secondary (round 3, P1-B)
+echo "== 5. a database primary turned SLAVE: the masters' smaller serial is taken; a restart before the first transfer answers from the stored copy"
+sq2() { sqlite3 "$T/db/z2.db" "$@"; }
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+for z in handdb hand2db; do ./tests/db/zone2sql --dialect sqlite3 "$T/z/$z.zone" 2>/dev/null | sq2; done
+chown nobody "$T/db/z2.db"*; chmod 600 "$T/db/z2.db"
+write_sconf "$T/db/z2.db" "min-retry-time 1;"
+start_s
+wait_ans 192.0.2.60 www.hand.test A 20 && pass "hand.test is a database primary (serial 2026010110)" || fail "hand.test as a primary"
+wait_ans 192.0.2.70 www.hand2.test A 20 && pass "hand2.test is a database primary (serial 2026010120)" || fail "hand2.test as a primary"
+# A: the masters (P1) are up: every answer while it changes is the old data or the new one, and the AXFR of serial 100 is taken
+sq2 "UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM1' WHERE name = 'hand.test'"
+$KCTL reload hand.test > /dev/null 2>&1
+gap=0; got=0; seen=""; i=0
+while [ $i -lt 200 ]; do
+    a=$(ans www.hand.test A)
+    case "$a" in
+        192.0.2.60) ;;
+        192.0.2.61) got=1; break ;;
+        *) gap=$((gap + 1)); seen="$seen '$a'" ;;
+    esac
+    sleep 0.1; i=$((i + 1))
+done
+[ "$got" = 1 ] && pass "hand.test became a SLAVE and took the masters' AXFR of serial 100 (< 2026010110)" || { fail "hand.test did not take the masters' smaller serial (www $(ans www.hand.test A))"; dbst hand.test | sed 's/^/         /'; }
+[ "$gap" = 0 ] && pass "hand.test answered with its data while it changed" || fail "hand.test: $gap answer(s) neither the old nor the new data:$seen"
+i=0; until $KCTL zonestatus hand.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+$KCTL zonestatus hand.test 2>&1 | grep -q "^Store: copy serial 100, " && pass "hand.test: the stored copy is the masters' (serial 100)" || { fail "zonestatus hand.test"; $KCTL zonestatus hand.test 2>&1 | sed 's/^/         /'; }
+# B: the masters (P2) are down: the copy of the primary's data is stored as the secondary's and serves after a restart, before any transfer
+sq2 "UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM2' WHERE name = 'hand2.test'"
+$KCTL reload hand2.test > /dev/null 2>&1
+kari_wait_log "$T/s.log" "zone 'hand2.test.*becomes a secondary: it answers with the data it had as a primary (serial 2026010120)" 20 && pass "hand2.test becomes a secondary with the primary's data" || fail "no 'becomes a secondary' line for hand2.test"
+i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+$KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, " && pass "hand2.test: the primary's data is stored as the secondary's copy" || { fail "zonestatus hand2.test: no stored copy of serial 2026010120"; $KCTL zonestatus hand2.test 2>&1 | sed 's/^/         /'; }
+[ "$(ans www.hand2.test A)" = 192.0.2.70 ] && pass "hand2.test answers with its data (the masters are down)" || fail "hand2.test: www $(ans www.hand2.test A)"
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+start_s
+wait_ans 192.0.2.70 www.hand2.test A 20 && pass "after a restart before any transfer hand2.test answers from its stored copy (no transfer, masters down)" || { fail "hand2.test is not answered after the restart"; dbst hand2.test | sed 's/^/         /'; }
+"$KARIDNS" -c "$T/p2.conf" -f > "$T/p2.log" 2>&1 &
+P2=$!
+kari_wait_answer ./dag "$PM2" hand2.test. 15 || fail "P2 did not start"
+wait_ans 192.0.2.71 www.hand2.test A 30 && pass "after the restart hand2.test takes the masters' AXFR of serial 100 (< 2026010120)" || { fail "hand2.test did not take the masters' smaller serial after the restart (www $(ans www.hand2.test A))"; dbst hand2.test | sed 's/^/         /'; grep -E "hand2" "$T/s.log" | tail -8 | sed 's/^/         /'; }
+i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+$KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 100, " && pass "hand2.test: the stored copy is the masters' (serial 100)" || { fail "zonestatus hand2.test after the transfer"; $KCTL zonestatus hand2.test 2>&1 | sed 's/^/         /'; }
+
+if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" "$T/p2.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_secondary_store_db_test: all $PASS checks passed ==="; exit 0; fi
 echo "=== run_secondary_store_db_test: $FAILS check(s) FAILED ($PASS passed) ==="

@@ -4727,6 +4727,11 @@ _Atomic unsigned store_test_dx_fan;           /* runs merged at once (0: DX_FAN)
 _Atomic uint64_t store_test_fb_window;        /* the builder's window in slots (0: FB_WIN / 8) */
 void (*_Atomic store_test_dx_hook)(store_t *s, int step);  /* the steps of the delta and of the builder (DXS_*): a test kills the process there */
 int (*_Atomic store_test_ix_fault)(int what);              /* a write of a run (1), a bucket (2), a generation (3) fails with the -errno this returns (0: none) */
+_Atomic uint64_t store_test_dx_bloom_cap;      /* the bound of the Bloom filter in bytes (0: a quarter of ix_budget()) */
+_Atomic uint64_t store_test_dbloom_builds;     /* Bloom filters made (dbloom_new()) */
+void (*_Atomic store_test_scrub_hook)(store_t *s, uint32_t zid);   /* the scrub read the cell of zid and is about to look it up in the indexes (a test deletes the zone there) */
+void (*_Atomic store_test_scrub_recheck_hook)(store_t *s, uint32_t zid);   /* round 3 review L3: the scrub waited for the writer and is about to look the zone up again */
+void (*_Atomic store_test_scrub_wait_hook)(store_t *s, uint32_t zid);      /* round 3 review Low 3: the scrub found the index broken with the cell unchanged and waits for the writer mutex next */
 #define DX_HOOK(s, k) do { void (*h_)(store_t *, int) = atomic_load_explicit(&store_test_dx_hook, memory_order_acquire); if (h_) h_((s), (k)); } while (0)
 #define IX_FAULT(w) (atomic_load_explicit(&store_test_ix_fault, memory_order_acquire) ? atomic_load_explicit(&store_test_ix_fault, memory_order_acquire)(w) : 0)
 #define DX_FAN_NOW() (atomic_load_explicit(&store_test_dx_fan, memory_order_relaxed) >= 2 ? atomic_load_explicit(&store_test_dx_fan, memory_order_relaxed) : (unsigned)DX_FAN)
@@ -4825,11 +4830,22 @@ static void dx_mem_put(dmem_t *m, uint64_t h, uint32_t z, unsigned which) {
 }
 /* the Bloom filter of the runs: 10 bits a key, one 64 B line a key (bloom_maybe()), at most a quarter of the bound of the private tables (the 8-CPU Xeon test server: 128 MiB; past its count the false positives
  * rise: a cost in speed, never in correctness) */
-static dbloom_t *dbloom_new(store_t *s, uint64_t keys) {
-  const uint64_t capb = ix_budget(s) / 4 < 4096 ? 4096 : ix_budget(s) / 4;
+/* the bytes of a filter for `keys` keys, at its bound */
+static uint64_t dbloom_bytes(const store_t *s, uint64_t keys) {
+  uint64_t capb = ix_budget(s) / 4 < 4096 ? 4096 : ix_budget(s) / 4;
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load_explicit(&store_test_dx_bloom_cap, memory_order_relaxed)) capb = atomic_load_explicit(&store_test_dx_bloom_cap, memory_order_relaxed);
+#endif
   uint64_t bytes = (keys * 10 / 8 + 63) & ~63ull;
   if (bytes < 4096) bytes = 4096;
   if (bytes > capb) bytes = capb & ~63ull;
+  return bytes;
+}
+static dbloom_t *dbloom_new(store_t *s, uint64_t keys) {
+#ifdef KARIDNS_UNIT_TEST
+  atomic_fetch_add_explicit(&store_test_dbloom_builds, 1, memory_order_relaxed);
+#endif
+  const uint64_t bytes = dbloom_bytes(s, keys);
   dbloom_t *b = calloc(1, sizeof(*b));
   if (!b) return NULL;
   void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | ST_NOCORE, -1, 0);
@@ -5088,7 +5104,7 @@ static dbloom_t *dx_bloom_for(store_t *s, dx_t *x, const dview_t *v, const drun_
   uint64_t keys = nr->n;
   for (unsigned i = 0; i < v->nr; i++) keys += v->r[i]->n;
   const uint64_t want = 2 * keys > 2 * x->est ? 2 * keys : 2 * x->est;
-  if (b && want * 10 / 8 <= b->bytes) { dbloom_put_run(b, nr); return b; }   /* (it is at its bound already) */
+  if (b && dbloom_bytes(s, want) <= b->bytes) { dbloom_put_run(b, nr); return b; }   /* (it is at its bound already: a filter of the same size made again would only cost the keys of every run once more, round 3 store#1) */
   dbloom_t *nb = dbloom_new(s, want);
   if (!nb) {
     if (b) dbloom_put_run(b, nr);
@@ -8442,6 +8458,11 @@ static void scrub_note_bad_image(store_t *s, uint32_t z, const store_zone_t *zz,
   }
 }
 
+/* the indexes lead to the zone of the cell that was read (the name, and the source when it has one) */
+static bool scrub_idx_ok(store_t *s, uint32_t z, const store_zone_t *zz) {
+  return store_find(s, zz->view, zz->name, zz->klen) == z && (zz->source_id == 0 || store_find_source(s, zz->source, zz->source_id, zz->view) == z);
+}
+
 /* one zone of the scrub (the thread that runs the pass) */
 static void scrub_zone(store_t *s, uint32_t z) {
   store_zone_t zz;
@@ -8455,9 +8476,43 @@ static void scrub_zone(store_t *s, uint32_t z) {
     store_read_unlock();
     return;
   }
-  if (store_find(s, zz.view, zz.name, zz.klen) != z || (zz.source_id != 0 && store_find_source(s, zz.source, zz.source_id, zz.view) != z)) {
-    s->sc_p_bad_idx++;
-    s->sc_need_repair = true;
+#ifdef KARIDNS_UNIT_TEST
+  {
+    void (*h)(store_t *, uint32_t) = atomic_load_explicit(&store_test_scrub_hook, memory_order_acquire);
+    if (h) h(s, z);
+  }
+#endif
+  if (!scrub_idx_ok(s, z, &zz)) {
+    /* (round 3, store#2) a delete or a new source of the zone between the read of its cell and the lookups is no damage: the cell changed.  The apply of a change writes the index slots before
+     * the cell, so with the cell unchanged the writer mutex is waited for once (outside the read section) and the zone looked at again */
+    bool bad_idx = store_zone_unchanged(s, z, zz.seq);
+    if (bad_idx) {
+      /* (round 3 review L3) the zone is looked at again holding the writer mutex (the order of the scrub's locks: sc_mu, then the writer mutex), so that no other writer can be between its
+       * index slots and its cell then: waiting for the writer once and looking again without it let a second writer make the same false "broken index" and a full repair */
+      store_read_unlock();
+#ifdef KARIDNS_UNIT_TEST
+      {
+        void (*h)(store_t *, uint32_t) = atomic_load_explicit(&store_test_scrub_wait_hook, memory_order_acquire);
+        if (h) h(s, z);
+      }
+#endif
+      wr_lock_raw(s);
+      store_read_lock();
+#ifdef KARIDNS_UNIT_TEST
+      {
+        void (*h)(store_t *, uint32_t) = atomic_load_explicit(&store_test_scrub_recheck_hook, memory_order_acquire);
+        if (h) h(s, z);
+      }
+#endif
+      bad_idx = store_zone_unchanged(s, z, zz.seq) && !scrub_idx_ok(s, z, &zz);
+      store_read_unlock();                               /* (the mutex is given up outside the read section: its release frees what was retired) */
+      wr_unlock_raw(s);
+      store_read_lock();
+    }
+    if (bad_idx) {
+      s->sc_p_bad_idx++;
+      s->sc_need_repair = true;
+    }
   }
   bool bad = false;
   char why[200] = "";
@@ -8925,6 +8980,19 @@ int store_test_forge_dup(store_t *s, uint32_t from, uint32_t to, bool source) {
 void store_test_hold(store_t *s, const char *site, uint64_t us) {
   wr_lock_raw_at(s, site);
   s->wl_t0 -= us;
+  wr_unlock_raw(s);
+}
+void store_test_midwrite(store_t *s, int which, uint64_t off, uint64_t v, uint32_t ms, bool (*until)(void), void (*written)(void)) {
+  wr_lock_raw(s);
+  dmap_t *d;
+  _Atomic uint64_t *w = test_word(s, which, off, &d);
+  if (w) {
+    const uint64_t was = atomic_load_explicit(w, memory_order_relaxed);
+    atomic_store_explicit(w, v, memory_order_relaxed);
+    if (written) written();
+    for (uint32_t i = 0; i < ms && !(until && until()); i++) usleep(1000);     /* (round 3 review Low 3: until() ends the hold early, ms is its bound) */
+    atomic_store_explicit(w, was, memory_order_relaxed);
+  }
   wr_unlock_raw(s);
 }
 bool store_test_writer_free(store_t *s) { return atomic_load_explicit(&s->wl_owner, memory_order_relaxed) != (uintptr_t)pthread_self(); }
@@ -10233,11 +10301,16 @@ static int open_tables(store_t *s, uint64_t zt_cap, uint64_t nx_cap, bool create
   uint64_t zres = (uint64_t)zones * ST_REC, nres = s->o.nx_max ? s->o.nx_max : (uint64_t)zones * 32;
   if (zt_cap && zt_cap * 2 * ST_REC + ST_CHUNK > zres) zres = zt_cap * 2 * ST_REC + ST_CHUNK;
   if (nx_cap && nx_cap * 2 + ST_CHUNK > nres) nres = nx_cap * 2 + ST_CHUNK;
+  /* (round 3, store#3) whole pages: the growths map whole pages (mtab_want()), so a reserve that ends inside a page left its last bytes unreachable, and a growth into them mapped 0 bytes
+   * (mmap() -EINVAL) instead of the refusal of a full table (reserve_hit()) */
+  const uint64_t pm1 = (uint64_t)s->pagesz - 1;
+  zres = (zres + pm1) & ~pm1;
+  nres = (nres + pm1) & ~pm1;
   int r = mtab_open(s, &s->zt, "zt.1", FK_ZT, 64, (size_t)zres, create);
   if (r == 0) r = mtab_open(s, &s->zc, "zc.1", FK_ZC, 64, (size_t)zres, create);
   if (r == 0) r = mtab_open(s, &s->nx, "nx.1", FK_NX, 1, (size_t)nres, create);
-  if (r == 0) st_log(s, 6, "store: address space reserved for the tables: %u zones (%s), %" PRIu64 " bytes for zt and zc each, %" PRIu64 " for nx", zones,
-                     s->resv_from_opt ? "store-max-zones" : "from the RAM", zres, nres);
+  if (r == 0) st_log(s, 6, "store: address space reserved for the tables: %" PRIu64 " zones (%s), %" PRIu64 " bytes for zt and zc each, %" PRIu64 " for nx",
+                     zres / ST_REC, s->resv_from_opt ? "store-max-zones" : "from the RAM", zres, nres);      /* (round 3 review: the zones of the rounded reserve, as store.reserve.zones) */
   return r;
 }
 

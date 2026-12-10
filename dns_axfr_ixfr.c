@@ -886,7 +886,10 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
           return 0;
         }
 
-        if (session->client_has_version || session->client_serial != 0) {   /* X-1: a version at serial 0 is compared too (RFC 1982 §3.2) */
+        /* (0.7 round 3, P1-B: the first AXFR after a primary -> secondary change is not compared: our serial is the old primary's, the masters' is another lineage, smaller or equal
+         * included.  RFC 1982 compares serials of one zone's history only; BIND's retransfer takes the whole zone whatever its serial the same way) */
+        const bool any = session->take_any_serial && !session->is_ixfr;
+        if (!any && (session->client_has_version || session->client_serial != 0)) {   /* X-1: a version at serial 0 is compared too (RFC 1982 §3.2) */
           if (current_serial == session->client_serial && !(session->take_same_serial && !session->is_ixfr)) {
             session->is_finished = true;
             standby->count = 0;
@@ -1443,6 +1446,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
         {
           zone_x_t *ax = zone_x(entry);
           if (ax) atomic_store_explicit(&ax->xfr_axfr_once, false, memory_order_relaxed);
+          if (ax) atomic_store_explicit(&ax->xfr_take_any_serial, false, memory_order_relaxed);   /* (P1-B: the masters' version is in: their serials are compared from here, RFC 1982) */
         }
 
         {
@@ -1699,6 +1703,7 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockad
     session->client_has_version = cur && cur != &zone_version_empty;
   }
   session->take_same_serial = ixfr_serial == 0 && ctx->entry && atomic_load_explicit(&zone_xr(ctx->entry)->xfr_axfr_once, memory_order_relaxed);
+  session->take_any_serial = ixfr_serial == 0 && ctx->entry && atomic_load_explicit(&zone_xr(ctx->entry)->xfr_take_any_serial, memory_order_relaxed);
   session->max_records = ctx->max_records;         /* I2: the limits of the zone (max-zone-records / max-zone-bytes) */
   session->max_bytes = ctx->max_bytes;
   session->eff = ctx->has_eff ? &ctx->eff : NULL;                        /* batch 4: the timers are held to min/max-refresh/retry-time */
@@ -1798,7 +1803,9 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
   bool probed_newer = false;
   /* 0.7 (secondary store R2): a copy restored without the settings its primary had sent asks for the whole zone once, so the SOA check of request-ixfr no is not made: its
    * "same serial" answer would end the refresh as up to date and the settings would be fetched only when the serial changes (xfr_axfr_once below) */
-  const bool axfr_once = ctx->entry && atomic_load_explicit(&zone_xr(ctx->entry)->xfr_axfr_once, memory_order_relaxed);
+  /* (round 3, P1-B: so does the first refresh after a primary -> secondary change, whose SOA answer would be compared with the old primary's serial) */
+  const bool axfr_once = ctx->entry && (atomic_load_explicit(&zone_xr(ctx->entry)->xfr_axfr_once, memory_order_relaxed) ||
+                                        atomic_load_explicit(&zone_xr(ctx->entry)->xfr_take_any_serial, memory_order_relaxed));
   if (!ctx_request_ixfr(ctx, p) && active_serial != 0 && !axfr_once) {
     /* request-ixfr no: SOA first, and the AXFR only when the primary is ahead */
     int pr = xfr_soa_probe(ctx, p, &master_addr, domain_family, tsig_key_ptr, active_serial, &session);

@@ -40,7 +40,9 @@ enum { XFR_K_CONFIG = 1, XFR_K_CATALOG = 2, XFR_K_MEMBER = 3, XFR_K_DB_SLAVE = 4
 #define XFR_SF_EXPIRE_OPT 0x02u    /* the deadline came from an EXPIRE option (RFC 7314) */
 #define XFR_SF_FROM_FILE  0x04u    /* the image came from `file` (stored on an up-to-date refresh, never transferred) */
 #define XFR_SF_RX_LOST    0x08u    /* settings were received (Extended AXFR v3) but not persisted (R2): the first refresh after a restore asks for the whole zone */
-#define XFR_SF_ALL        0x0Fu
+#define XFR_SF_ANY_SERIAL 0x10u    /* (0.7 round 3, P1-B) the copy is the data of a database primary that became a secondary, not a transfer: the first refresh asks for the whole zone
+                                    * and takes it whatever its serial (the masters' serials are another lineage); a restore sets xfr_take_any_serial and xfr_axfr_once */
+#define XFR_SF_ALL        0x1Fu
 
 typedef struct {
   uint8_t kind, flags;

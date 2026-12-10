@@ -800,6 +800,9 @@ bool store_test_res_pressed(void);              /* fix B: no image bit is truste
 void store_test_hold(store_t *s, const char *site, uint64_t us);
 /* is the writer mutex not held by the calling thread?  and: called before each retired index generation or segment is released (its memory unmapped, its descriptor closed) */
 bool store_test_writer_free(store_t *s);
+/* round 3 review L3: a writer in the middle of a change: holding the writer mutex, the word changes to v, written() is called, and once until() is true (NULL: never), at most ms milliseconds
+ * later, the word is what it was */
+void store_test_midwrite(store_t *s, int which, uint64_t off, uint64_t v, uint32_t ms, bool (*until)(void), void (*written)(void));
 extern void (*store_test_retire_free)(store_t *s);
 /* the journal ring: the leader's write of [pos, pos + len) fails with the errno this returns (0: it is written); a hook at the leader's steps (1: a round begins, 2: a span was
  * written); the rule-T wait of the checkpoint is left out (the negative control of the tests); the ring's size for the stores opened while it is set (0: 64 MiB) */
@@ -860,6 +863,12 @@ extern _Atomic uint64_t store_test_rg_small;
 extern _Atomic bool store_test_no_rg_spawn;
 extern void (*_Atomic store_test_dx_hook)(store_t *s, int step);
 extern int (*_Atomic store_test_ix_fault)(int what);
+/* round 3: the bound of the delta's Bloom filter in bytes (0: the default) and the filters made so far (store#1); a hook of the scrub between the read of a cell and its index lookups (store#2) */
+extern _Atomic uint64_t store_test_dx_bloom_cap;
+extern _Atomic uint64_t store_test_dbloom_builds;
+extern void (*_Atomic store_test_scrub_hook)(store_t *s, uint32_t zid);
+extern void (*_Atomic store_test_scrub_recheck_hook)(store_t *s, uint32_t zid);   /* round 3 review L3: the scrub waited for the writer and looks the zone up again next */
+extern void (*_Atomic store_test_scrub_wait_hook)(store_t *s, uint32_t zid);      /* round 3 review Low 3: the scrub found the index broken, the cell unchanged; it waits for the writer mutex next */
 enum { STORE_DXS_SPILL_SORTED = 1, STORE_DXS_SPILL_WRITTEN, STORE_DXS_SPILL_PUBLISHED, STORE_DXS_MERGE_WRITTEN, STORE_DXS_MERGE_PUBLISHED, STORE_FBS_SCANNED, STORE_FBS_PLACED,
        STORE_FBS_MAPPED, STORE_FBS_CAUGHT_UP, STORE_FBS_PUBLISHED, STORE_DXS_MERGE_BEGUN };
 uint64_t store_test_fence_lb(const uint64_t *f, uint64_t n, uint64_t h);

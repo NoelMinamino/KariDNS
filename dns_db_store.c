@@ -1311,12 +1311,12 @@ static void att_prep_wait(void) {
   }
 }
 
-/* the table has room for one more element (the lock is held); false: no memory for a bigger one */
-static bool att_room_locked(void) {
+/* the table has room for `n` (>= 1) more elements (the lock is held); false: no memory for a bigger one */
+static bool att_room_locked(size_t n) {
   att_retired_run_locked(false);
   att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_relaxed);
-  if (!t || (AT.used + 1) * 2 > t->cap) {                       /* load above 1/2 (tombstones count): a bigger table, or the same size without the tombstones */
-    if (!att_rehash_locked(att_cap_for(atomic_load_explicit(&AT.live, memory_order_relaxed)))) return false;
+  if (!t || (AT.used + n) * 2 > t->cap) {                       /* load above 1/2 (tombstones count): a bigger table, or the same size without the tombstones */
+    if (!att_rehash_locked(att_cap_for(atomic_load_explicit(&AT.live, memory_order_relaxed) + n - 1))) return false;
   } else if (!AT.prep && t->cap >= ATT_PREP_MIN_CAP && AT.used * 8 > t->cap * 3) {
     att_prep_start_locked();                                    /* (three eighths full, with the elements or the tombstones: the next table is made outside the lock) */
   }
@@ -1356,20 +1356,21 @@ static void att_presize(size_t n) {
 }
 
 /* The registry makes the room before it changes anything (dbreg_commit_store()): an element that is registered with its entry and then cannot be put in the table is a zone that the caller frees the entry of,
- * under the registry's feet.  The registry lock is held by every caller of both, so the room is still there at the put. */
-static bool dir_attach_reserve(void) {
+ * under the registry's feet.  The registry lock is held by every caller of both, so the room is still there at the puts.  n: the elements that will be put (round 3 EXTRA-2: the zones of the store
+ * that a reconfiguration or a catalog change shows again, reserved before any of them is changed). */
+static bool dir_attach_reserve(size_t n) {
 #ifdef KARIDNS_UNIT_TEST
   if (db_store_test_attach_reserve_fail > 0 && --db_store_test_attach_reserve_fail == 0) return false;
 #endif
   pthread_mutex_lock(&AT.lock);
-  bool ok = att_room_locked();
+  bool ok = att_room_locked(n ? n : 1);
   pthread_mutex_unlock(&AT.lock);
   return ok;
 }
 
 static bool dir_attach_put(zdir_elem_t *el) {
   pthread_mutex_lock(&AT.lock);
-  if (!att_room_locked()) {
+  if (!att_room_locked(1)) {
     pthread_mutex_unlock(&AT.lock);
     return false;
   }
@@ -2308,6 +2309,10 @@ static void sib_attach(const char *view, const sib_targets_t *tg) {
 }
 
 void db_store_attach_zone(const char *view, const char *zone) { attach_zone_x(view, zone, STORE_NONE, ATTF_SIB); }
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_store_test_stale_zid;
+void db_store_test_attach_zid(const char *view, const char *zone, uint32_t zid) { attach_zone_x(view, zone, zid, ATTF_QUIET); }
+#endif
 
 void db_store_ma_inputs(ma_in_t *in) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
@@ -2570,6 +2575,12 @@ static void attach_fail(const char *view, const char *zone, uint16_t sview, uint
 
 static void attach_core(const char *view, const char *zone, uint16_t sview, uint32_t zid, const store_zone_t *sz, int64_t t0, unsigned fl, int tries);
 
+/* the record read by a zone id is the zone of this view and name (round 3 db-store#1: a freed cell is reused after the grace period, by any zone; the view and the length of the name were compared,
+ * and a zone whose name has the same length was taken for this one: its image failed the apex check, "damaged") */
+static bool sz_is_zone(const store_zone_t *sz, uint16_t sview, const char *name, size_t nlen) {
+  return sz->view == sview && sz->klen == nlen && dns_ascii_ncase_eq(sz->name, name, nlen);
+}
+
 /* What follows the registry's answer `c` (DBREG_ATT_*) for the attach of a zone whose entry b->entry was made (attach_build()) and offered to the registry (dbreg_attach_store(), or one item of
  * dbreg_attach_store_n()): the entry is the registry's when it started, and otherwise freed here; the zone is told (the queries that wait are woken).  The settings reference and the list of
  * targets of b are given back.  sz: the record the entry was made from. */
@@ -2584,10 +2595,14 @@ static void attach_finish(const char *view, const char *zone, uint16_t sview, ui
       attach_wake(view, zone, sview, zid, nowait);
     } else if (c == DBREG_ATT_STALE && tries < 2) {           /* a newer version, a delete or a cell that was being written came after the record was read: read it again */
       store_zone_t again;
+      uint32_t rzid = zid;
+#ifdef KARIDNS_UNIT_TEST
+      if (atomic_load_explicit(&db_store_test_stale_zid, memory_order_relaxed)) rzid = atomic_load_explicit(&db_store_test_stale_zid, memory_order_relaxed);
+#endif
       store_read_lock();
-      const int rr = store_zone_get(atomic_load_explicit(&G.st, memory_order_acquire), zid, &again);
+      const int rr = store_zone_get(atomic_load_explicit(&G.st, memory_order_acquire), rzid, &again);
       store_read_unlock();
-      if (rr == 0 && again.view == sz->view && again.klen == sz->klen) attach_core(view, zone, sview, zid, &again, t0, fl, tries + 1);
+      if (rr == 0 && sz_is_zone(&again, sz->view, sz->name, sz->klen)) attach_core(view, zone, sview, rzid, &again, t0, fl, tries + 1);
       else if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid, nowait);
     } else if (c == DBREG_ATT_BUSY) {
       /* a fetch (or another attach) of the zone is on its way and wakes the queries that wait when it is done.  They were parked for the attach deadline, though: they are
@@ -2842,7 +2857,7 @@ static void attach_zone_x(const char *view, const char *zone, uint32_t zid, unsi
     }
     store_read_unlock();
   }
-  if (r == 0 && !(sz.view == sview && sz.klen == nlen)) r = -ENOENT;     /* (the zone id is another zone's now) */
+  if (r == 0 && !sz_is_zone(&sz, sview, name, nlen)) r = -ENOENT;        /* (the zone id is another zone's now) */
   if (r != 0) {
     atomic_fetch_add(&G.attach_missing, 1);
     const bool dmg = r == -EBADMSG;

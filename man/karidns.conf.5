@@ -7152,13 +7152,22 @@ is started at once (an IXFR from the serial it holds; use \fBkarictl retransfer
 <zone>\fR for a full transfer when the new master has an older serial, which a
 secondary refuses to follow). A zone whose type changes between \fBNATIVE\fR and
 \fBSLAVE\fR, or between \fBSLAVE\fR and \fBCONSUMER\fR, gets a new entry (the
-data of the old one goes). A deleted row removes the zone with the next reload,
-and a deleted \fBCONSUMER\fR takes the member zones it created with
-it. \fBkarictl retransfer <zone>\fR works for \fBSLAVE\fR and \fBCONSUMER\fR
-zones; \fBkarictl reload <zone>\fR re-reads the settings (it does not start a
-transfer), \fBkarictl notify <zone>\fR sends NOTIFY to the zone's
-\fBalso\-notify\fR addresses; \fBkarictl dbstatus <zone>\fR shows the masters,
-the key, the last successful transfer and its serial.
+data of the old one goes), except that a \fBNATIVE\fR or \fBMASTER\fR zone that
+becomes a \fBSLAVE\fR keeps answering with the data it had as a primary until
+its first transfer: the secondary starts with a copy of it (the SOA's serial and
+timers, EXPIRE counted from the change), its first refresh is started at once
+and asks for the whole zone (AXFR), and that transfer is taken whatever its
+serial, also one smaller than the primary's (the masters' serials are another
+history; afterwards the serial rules of RFC 1982 apply). With the zone store the
+copy is kept as the secondary's copy, so a restart before the first transfer
+answers from it too. A transfer that does not come: retry, then EXPIRE
+(serve-stale and \fBsecondary\-stale\-max\fR apply) as for any secondary. A
+deleted row removes the zone with the next reload, and a deleted \fBCONSUMER\fR
+takes the member zones it created with it. \fBkarictl retransfer <zone>\fR works
+for \fBSLAVE\fR and \fBCONSUMER\fR zones; \fBkarictl reload <zone>\fR re-reads
+the settings (it does not start a transfer), \fBkarictl notify <zone>\fR sends
+NOTIFY to the zone's \fBalso\-notify\fR addresses; \fBkarictl dbstatus <zone>\fR
+shows the masters, the key, the last successful transfer and its serial.
 .PP
 \fBPrecedence (D17-1).\fR A catalog member of the same name hides a database
 zone of that name on every path, a \fBSLAVE\fR or \fBCONSUMER\fR included, and
@@ -8037,9 +8046,10 @@ any more (the row was deleted or renamed while the server was stopped, or the
 view now reads another database file) or whose view takes no database zones any
 more is deleted; a copy whose settings are not in \fBsettings.dat\fR waits for
 the loader. At run time a row that is deleted, renamed or changes its type
-(SLAVE <-> CONSUMER, SLAVE -> NATIVE) takes its copy with it. Not stored: the
-root zone and the names the store cannot name in a database view (they live
-outside the store's index, as before).
+(SLAVE <-> CONSUMER, SLAVE -> NATIVE) takes its copy with it; a NATIVE or MASTER
+row that becomes a SLAVE stores the data it had as a primary as its copy until
+the first transfer (above). Not stored: the root zone and the names the store
+cannot name in a database view (they live outside the store's index, as before).
 .IP \(bu 2
 \fBNot stored\fR (memory only, counted as \fBxfr.unstorable\fR): a zone name
 longer than 245 octets; zones of a store whose 32 views are all used by the
