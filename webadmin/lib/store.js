@@ -149,17 +149,17 @@ export async function recordLoginSuccess(tx, id, wrappedTotp, oldTotp) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- sessions, tokens
-export const createSession = (tx, s) => tx.run(`INSERT INTO ${tx.A}sessions (id_hash, principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, client) VALUES ($1, $2, $3, $4, $4, $5, $6, $7)`,
-  [s.idHash, s.principalId, s.csrfHash, tx.ts(s.createdMs), tx.ts(s.expiresMs), s.totpOk, s.client]);
+export const createSession = (tx, s) => tx.run(`INSERT INTO ${tx.A}sessions (id_hash, principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, mfa_ok, client) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8)`,
+  [s.idHash, s.principalId, s.csrfHash, tx.ts(s.createdMs), tx.ts(s.expiresMs), s.totpOk, s.mfaOk, s.client]);
 
-// -> { principal_id, csrf_hash, created, last_seen, expires, totp_ok } of an unexpired session of a principal that is not disabled, else undefined.
+// -> { principal_id, csrf_hash, created, last_seen, expires, totp_ok, mfa_ok } of an unexpired session of a principal that is not disabled, else undefined.
 // PostgreSQL: through the function that finds it before a principal is known (the policy shows a principal its own sessions only)
 export async function lookupSession(tx, idHash, nowMs) {
   const r = tx.dialect === 'pg'
-    ? await tx.get(`SELECT principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok FROM ${tx.A}session_lookup($1)`, [idHash])
-    : await tx.get(`SELECT s.principal_id, s.csrf_hash, s.created_at, s.last_seen, s.expires_at, s.totp_ok FROM ${tx.A}sessions s
+    ? await tx.get(`SELECT principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, mfa_ok FROM ${tx.A}session_lookup($1)`, [idHash])
+    : await tx.get(`SELECT s.principal_id, s.csrf_hash, s.created_at, s.last_seen, s.expires_at, s.totp_ok, s.mfa_ok FROM ${tx.A}sessions s
                       JOIN ${tx.A}principals p ON p.id = s.principal_id AND NOT p.disabled WHERE s.id_hash = $1 AND s.expires_at > $2`, [idHash, tx.ts(nowMs)]);
-  return r && { principal_id: r.principal_id, csrf_hash: Buffer.from(r.csrf_hash), created: toMs(r.created_at), last_seen: toMs(r.last_seen), expires: toMs(r.expires_at), totp_ok: bool(r.totp_ok) };
+  return r && { principal_id: r.principal_id, csrf_hash: Buffer.from(r.csrf_hash), created: toMs(r.created_at), last_seen: toMs(r.last_seen), expires: toMs(r.expires_at), totp_ok: bool(r.totp_ok), mfa_ok: bool(r.mfa_ok) };
 }
 
 // the idle time a user chose for its sessions (0.7, preferences): seconds, or null (the service's session-idle).  The upsert needs no read first: the policies
@@ -516,6 +516,14 @@ export async function missingTables(tx, schema, tables) {
     if (!found.ok) missing.push(t);
   }
   return missing;
+}
+
+// Does the sessions table have mfa_ok?  (a version 3 schema made before 0.7 lacks it: R3 js-server#4, the startup check says how to add it)
+export async function hasSessionMfa(tx) {
+  const r = tx.dialect === 'pg'
+    ? await tx.get("SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'karidns_auth' AND table_name = 'sessions' AND column_name = 'mfa_ok'")
+    : await tx.get("SELECT count(*) AS n FROM pragma_table_info('sessions', 'auth') WHERE name = 'mfa_ok'");
+  return Number(r.n) === 1;
 }
 
 // What db/karidns_api_role.pgsql.sql gives the API role on karidns_auth (the privileges the service uses) and where row level security must bind it.  A schema made

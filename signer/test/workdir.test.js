@@ -185,12 +185,14 @@ test('a pid that was given out again does not keep a directory for good: the pid
   } finally { rm(d); }
 });
 
-test('only the files that hold keys are overwritten before they are unlinked; the zone files are only unlinked (H7-S1)', () => {
+test('every file but the public ones of a run is overwritten before it is unlinked: the zone files and the DS sets are only unlinked (H7-S1)', () => {
   const d = tmp();
   try {
     const dir = path.join(d, 'z');
     fs.mkdirSync(dir);
-    const names = ['Kexample.test.+013+12345.private', 'Kexample.test.+013+12345.key', 'k.PEM', 'export.zone', 'in.zone', 'out.zone', 'notes.private.txt'];
+    // (the last four are what an interrupted dnssec-keygen may leave: a name that no extension shows; and the public files that stay as they are)
+    const names = ['Kexample.test.+013+12345.private', 'Kexample.test.+013+12345.key', 'k.PEM', 'Kexample.test.+013+.private.tmp', 'keygen.8Xq2', 'notes.private.txt', '.hidden',
+      'export.zone', 'in.zone', 'out.zone', 'dsset-example.test.'];
     const open = {};
     for (const n of names) {
       fs.writeFileSync(path.join(dir, n), 'CONTENT-OF-THE-FILE');
@@ -199,7 +201,7 @@ test('only the files that hold keys are overwritten before they are unlinked; th
     wipeDir(dir);
     assert.ok(!fs.existsSync(dir));
     const seen = (n) => { const b = Buffer.alloc(19); fs.readSync(open[n], b, 0, 19, 0); fs.closeSync(open[n]); return b.toString('latin1'); };
-    for (const n of names.slice(0, 3)) assert.equal(seen(n), '\0'.repeat(19), `${n} was overwritten`);
-    for (const n of names.slice(3)) assert.equal(seen(n), 'CONTENT-OF-THE-FILE', `${n} was not written to`);
+    for (const n of names.slice(0, 7)) assert.equal(seen(n), '\0'.repeat(19), `${n} was overwritten`);
+    for (const n of names.slice(7)) assert.equal(seen(n), 'CONTENT-OF-THE-FILE', `${n} was not written to`);
   } finally { rm(d); }
 });

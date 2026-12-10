@@ -1,7 +1,7 @@
 // The state the handlers share: the configuration (read again on SIGHUP), the datasets, the database, the logger, the rate limiters, the tools and the
 // key of the TOTP secrets.  One App per process.
 
-import { Buckets, Window, Lockouts } from './ratelimit.js';
+import { Buckets, Window, Lockouts, Recent } from './ratelimit.js';
 import { hashPassword } from './crypto.js';
 import { datasetList } from './config.js';
 import { Pool, KeyedLock } from './pool.js';
@@ -25,6 +25,7 @@ export class App {
     // bucket paces the starts, this bounds how many of the 1000 one client can hold.  A client is an IPv4 address or an IPv6 /64 (ratelimit.js rateKey, H7-A3: a host
     // can take any address of its /64, so a key per address would bound nothing)
     this.oidcStarts = new Window({ limit: config.settings['rate-oidc-start'], windowMs: 600000, now: () => this.now() });
+    this.recentAuth = new Recent({ now: () => this.now() });             // the credentials that worked lately (session.js authenticate: they pass the pre-database check of a busy client)
     this.lockouts = new Lockouts({ now: () => this.now() });             // failed logins: the lock per account and client network (handlers/auth.js)
     this.versions = {};                   // filled by the startup checks: the tools' versions, for /version
     this.dummy = null;

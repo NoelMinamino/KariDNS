@@ -2,6 +2,39 @@
 // the API, so one process counts.  Keys that have been idle long enough to be full again are dropped, so an attacker cannot grow the table by sending
 // many different keys.
 
+// The credentials (hashes of a session cookie or of a token) that worked lately: a bounded LRU with a short life.  It never lets a request in: it only keeps the pre-database
+// check of authenticate() (a client whose bucket of bad credentials is empty waits) from refusing a credential that is known to be good, so a flood of made-up cookies from a
+// shared address (a NAT, an IPv6 /64) cannot lock the real users of that address out (R3 js-server#3).  The database still decides: a request of a cached credential that
+// the database refuses removes the entry and takes a token like any other bad one.
+export class Recent {
+  constructor({ max = 1024, ttlMs = 60000, now = () => Date.now() } = {}) {
+    this.max = max;
+    this.ttlMs = ttlMs;
+    this.now = now;
+    this.map = new Map();            // key -> the end of its life; Map keeps the order of insertion, the oldest first
+  }
+
+  has(key) {
+    const end = this.map.get(key);
+    if (end === undefined) return false;
+    if (end <= this.now()) {
+      this.map.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  add(key) {
+    this.map.delete(key);            // (a key that is added again is the newest again)
+    this.map.set(key, this.now() + this.ttlMs);
+    if (this.map.size > this.max) this.map.delete(this.map.keys().next().value);
+  }
+
+  delete(key) {
+    this.map.delete(key);
+  }
+}
+
 export class Buckets {
   // rate: tokens per second; burst: the size of the bucket; max: the most keys remembered
   constructor({ rate, burst, max = 100000, now = () => Date.now() }) {

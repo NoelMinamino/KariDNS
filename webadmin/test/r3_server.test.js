@@ -8,7 +8,7 @@ import { hotp, totpStep, base32Decode } from '../lib/crypto.js';
 import { canonicalIp } from '../lib/ip.js';
 import { parseConfig } from '../lib/config.js';
 import { clientAddress } from '../lib/http.js';
-import { Buckets, rateKey } from '../lib/ratelimit.js';
+import { Buckets, Recent, rateKey } from '../lib/ratelimit.js';
 import * as S from '../lib/store.js';
 
 const withDeploy = (opts, fn) => async () => {
@@ -123,6 +123,87 @@ test('bad credentials: a client without tokens left is refused before the databa
   assert.equal((await d.request('GET', '/auth/me', { cookie, headers: xff('192.0.2.50') })).status, 200);
 }));
 
+test('a credential that worked lately is not refused with the bad ones of its client (M2 of the review of PR 5): a flood of made-up cookies from one /64 cannot lock out its real users', withDeploy({ settings: { 'rate-login': 3, 'trusted-proxy': '127.0.0.1' } }, async (d) => {
+  await cast(d);
+  const clock = { t: Date.now() };
+  d.app.now = () => clock.t;                                   // (the buckets keep the real time: they stay empty while this clock moves)
+  const xff = (ip) => ({ 'X-Forwarded-For': ip });
+  const login = async (ip) => {
+    const r = await d.request('POST', '/auth/login', { body: { user: 'root', password: 'correct horse battery' }, headers: xff(ip) });
+    return /karidns_session=([^;]+)/.exec(r.headers.get('set-cookie'))[1];
+  };
+  const cookie = await login('2001:db8:7:7::1');
+  const cookie2 = await login('2001:db8:7:7::2');                // a session that has not been used since: it is not in the memory of good credentials
+  const me = (c, ip, extra = {}) => d.request('GET', '/auth/me', { cookie: c, headers: xff(ip), ...extra });
+  assert.equal((await me(cookie, '2001:db8:7:7::1')).status, 200);        // (it is remembered from here on)
+  let txs = 0;
+  const tx = d.backend.tx.bind(d.backend);
+  d.backend.tx = (...a) => { txs++; return tx(...a); };
+  // the flood: three made-up cookies from the /64 empty the bucket of the client
+  for (let i = 0; i < 3; i++) problem(await me('y'.repeat(43), `2001:db8:7:7::${100 + i}`), 401, 'unauthenticated');
+  txs = 0;
+  problem(await me('z'.repeat(43), '2001:db8:7:7::200'), 429, 'rate-limited');
+  assert.equal(txs, 0, 'a made-up cookie of a client without tokens is refused before the database');
+  // ... and the real user of the same /64 goes on (it was 429 before the memory of good credentials)
+  assert.equal((await me(cookie, '2001:db8:7:7::1')).status, 200);
+  assert.ok(txs >= 1, 'a remembered credential is looked up in the database, which decides');
+  // a good credential that was not used lately waits with the bad ones
+  problem(await me(cookie2, '2001:db8:7:7::2'), 429, 'rate-limited');
+  // the memory is short: after a minute the same cookie is a stranger to it
+  clock.t += 61000;
+  problem(await me(cookie, '2001:db8:7:7::1'), 429, 'rate-limited');
+  assert.equal(d.app.recentAuth.map.size, 0, 'the entry that had run out was dropped');
+}));
+
+test('the memory of good credentials never lets a credential in: the database decides, a refusal there takes a token and forgets it (M2)', withDeploy({ settings: { 'rate-login': 3, 'trusted-proxy': '127.0.0.1' } }, async (d) => {
+  await cast(d);
+  const xff = (ip) => ({ 'X-Forwarded-For': ip });
+  const r = await d.request('POST', '/auth/login', { body: { user: 'root', password: 'correct horse battery' }, headers: xff('192.0.2.9') });
+  const cookie = /karidns_session=([^;]+)/.exec(r.headers.get('set-cookie'))[1];
+  const csrf = r.body.csrf;
+  const tok = (await d.as({ cookie, csrf })('POST', '/tokens', { body: { name: 'ci' }, headers: xff('192.0.2.9') })).body.token;
+  assert.equal((await d.request('GET', '/auth/me', { token: tok, headers: xff('192.0.2.9') })).status, 200);
+  assert.equal((await d.request('GET', '/auth/me', { cookie, headers: xff('192.0.2.9') })).status, 200);
+  assert.equal(d.app.recentAuth.map.size, 2, 'the cookie and the token');
+  // the session ends by a delete in the database (an administrator, another instance): the entry is still there, the database says no, and the entry goes
+  await d.backend.tx({ write: true }, (tx) => tx.run('DELETE FROM auth.sessions'));
+  problem(await d.request('GET', '/auth/me', { cookie, headers: xff('192.0.2.9') }), 401, 'unauthenticated');
+  assert.equal(d.app.recentAuth.map.size, 1);
+  // the token is revoked: the same
+  await d.backend.tx({ write: true }, (tx) => tx.run('UPDATE auth.api_tokens SET revoked_at = $1', [tx.ts(Date.now())]));
+  problem(await d.request('GET', '/auth/me', { token: tok, headers: xff('192.0.2.9') }), 401, 'unauthenticated');
+  assert.equal(d.app.recentAuth.map.size, 0);
+  // a logout forgets the cookie at once
+  const again = await d.login('root', 'correct horse battery');
+  assert.equal((await d.as(again)('GET', '/auth/me')).status, 200);
+  assert.equal(d.app.recentAuth.map.size, 1);
+  assert.equal((await d.as(again)('POST', '/auth/logout')).status, 204);
+  assert.equal(d.app.recentAuth.map.size, 0);
+}));
+
+test('Recent: a bounded memory with a short life, the oldest goes first, a key added again is the newest', () => {
+  let t = 1000;
+  const r = new Recent({ max: 3, ttlMs: 100, now: () => t });
+  for (const k of ['a', 'b', 'c']) r.add(k);
+  r.add('a');                                                     // a is the newest now; b is the oldest
+  r.add('d');
+  assert.deepEqual([...r.map.keys()], ['c', 'a', 'd']);
+  assert.equal(r.has('b'), false, 'the oldest was dropped for the fourth');
+  assert.equal(r.has('a'), true);
+  t += 99;
+  assert.equal(r.has('d'), true);
+  t += 1;
+  assert.equal(r.has('d'), false, 'its life is over');
+  assert.equal(r.map.has('d'), false, 'and it is forgotten');
+  r.add('e');
+  r.delete('e');
+  assert.equal(r.has('e'), false);
+  const dflt = new Recent();
+  assert.deepEqual([dflt.max, dflt.ttlMs], [1024, 60000]);
+  dflt.add('x');
+  assert.equal(dflt.has('x'), true);
+});
+
 // ---------------------------------------------------------------------------------------------------------------------------------- js-server#4
 const tighten = (d, mode) => d.app.setConfig({ ...d.config, settings: { ...d.app.settings, 'require-totp': mode } });
 
@@ -171,12 +252,87 @@ test('require-totp: an API token is exempt from the interactive step; a user of 
   tighten(d, 'global');
   problem(await root('GET', '/principals'), 403, 'totp-required');
   assert.equal((await d.request('GET', '/principals', { token: tok })).status, 200, 'a token has no TOTP step');
-  // linked to the provider that says it asked for two factors: its sessions have done the step
+  // linked to the provider that says it asked for two factors: a session that the PASSWORD made has not passed one (M1 of the review of PR 5: it was taken for done because the
+  // account is linked to such a provider), the session of the provider's own sign-in has (handlers/oidc.js, tested in oidc.test.js)
   await d.backend.tx({ write: true }, (tx) => S.setOidc(tx, rootId, 'https://idp.example.test', 'subject-1'));
-  assert.equal((await root('GET', '/principals')).status, 200);
+  problem(await root('GET', '/principals'), 403, 'totp-required');
   // ... and to one that does not
   await d.backend.tx({ write: true }, (tx) => S.setOidc(tx, rootId, 'https://plain.example.test', 'subject-1'));
   problem(await root('GET', '/principals'), 403, 'totp-required');
+}));
+
+// M1 of the review of PR 5: the second factor is a fact about THE SESSION (sessions.mfa_ok), not about the account
+test('mfa_ok: a password-only session is no better for what the account has later: a link to an mfa = idp provider, TOTP turned on in another tab (js-server#4)', withDeploy({}, async (d) => {
+  await cast(d);
+  const rootPw = d.as(await d.login('root', 'correct horse battery'));
+  const domPw = d.as(await d.login('dom', 'dom password 12345'));
+  const ids = Object.fromEntries(await Promise.all(['root', 'dom'].map(async (n) => [n, (await d.backend.tx({}, (tx) => S.principalByName(tx, n))).id])));
+  const mfa = async (name) => (await d.backend.tx({}, (tx) => tx.get('SELECT mfa_ok FROM auth.sessions WHERE principal_id = $1', [ids[name]]))).mfa_ok;
+  assert.equal(await mfa('root'), 0, 'a password sign-in has passed no second factor');
+  // path 1: the user is linked to a provider with mfa = idp after the session was made, and require-totp becomes strict
+  d.app.oidc.configure([{ name: 'idp', issuer: 'https://idp.example.test', clientId: 'c', clientSecret: 's', scopes: ['openid'], label: 'Example', mfa: 'idp' }]);
+  await d.backend.tx({ write: true }, (tx) => S.setOidc(tx, ids.root, 'https://idp.example.test', 'subject-1'));
+  tighten(d, 'global');
+  problem(await rootPw('GET', '/principals'), 403, 'totp-required');
+  // path 2: a password-only session (a thief's) of dom exists; the owner turns TOTP on elsewhere; require-totp becomes strict.  (Here the TOTP is switched on in the
+  // database: the confirmation of the API ends the other sessions, below)
+  assert.equal((await domPw('GET', '/datasets')).status, 200, 'not owed under global: dom is no global master');
+  await d.backend.tx({ write: true }, (tx) => S.setTotp(tx, ids.dom, 'x', true));
+  tighten(d, 'all');
+  problem(await domPw('GET', '/datasets'), 403, 'totp-required');
+  assert.equal((await domPw('GET', '/auth/me')).body.session.totp_step, 'verify', 'the step is the code, as the account has TOTP on');
+  // under none the session is as good as it was
+  tighten(d, 'none');
+  assert.equal((await domPw('GET', '/datasets')).status, 200);
+}));
+
+test('mfa_ok: a TOTP code at the sign-in, a verification and a confirmation make a session that passes; a password change keeps what the session had (js-server#4)', withDeploy({ settings: { 'require-totp': 'none' } }, async (d) => {
+  await cast(d);
+  const clock = { t: Date.now() };
+  d.app.now = () => clock.t;
+  const step = () => { clock.t += 31000; return clock.t; };          // (a code is used once: the next one is of the next step)
+  const sessions = async () => (await d.backend.tx({}, (tx) => tx.all('SELECT mfa_ok, totp_ok FROM auth.sessions s JOIN auth.principals p ON p.id = s.principal_id WHERE p.name = $1 ORDER BY s.rowid', ['dom']))).map((r) => `${r.totp_ok}${r.mfa_ok}`);
+  // T: the owner's session enrols and confirms; S: a session made by the password only, before.  Confirming ends S (as a disable does) and the new session passed a factor
+  const S1 = await d.login('dom', 'dom password 12345');
+  const T = await d.login('dom', 'dom password 12345');
+  assert.deepEqual(await sessions(), ['10', '10']);
+  const enrol = await d.as(T)('POST', '/auth/totp', { body: { action: 'enroll' } });
+  const secret = enrol.body.secret;
+  const done = await d.as(T)('POST', '/auth/totp', { body: { action: 'confirm', code: code(secret, clock.t) } });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  problem(await d.as(S1)('GET', '/datasets'), 401, 'unauthenticated');
+  problem(await d.as(T)('GET', '/datasets'), 401, 'unauthenticated');
+  const T2 = { cookie: /karidns_session=([^;]+)/.exec(done.headers.get('set-cookie'))[1], csrf: done.body.csrf };
+  assert.deepEqual(await sessions(), ['11'], 'the confirmation left one session, and it passed the factor');
+  // the sign-in with the code
+  step();
+  const L = await d.login('dom', 'dom password 12345', { totp: code(secret, clock.t) });
+  assert.equal(L.status, 200, JSON.stringify(L.body));
+  assert.deepEqual(await sessions(), ['11', '11']);
+  // a password change keeps what its session had (it is no second factor, and no reason to lose the one that was shown)
+  const ch = await d.as(L)('POST', '/auth/password', { body: { current: 'dom password 12345', new: 'a new password 123', all: false } });
+  assert.equal(ch.status, 200, JSON.stringify(ch.body));
+  assert.deepEqual(await sessions(), ['11', '11']);
+  const L2 = { cookie: /karidns_session=([^;]+)/.exec(ch.headers.get('set-cookie'))[1], csrf: ch.body.csrf };
+  tighten(d, 'all');
+  assert.equal((await d.as(L2)('GET', '/datasets')).status, 200, 'the session that was replaced by a password change still has its factor');
+  assert.equal((await d.as(T2)('GET', '/datasets')).status, 200);
+  // a session with no factor of a user with TOTP on, the sign-in of a provider (no code asked on the way): verify makes the factor
+  await d.backend.tx({ write: true }, (tx) => tx.run('UPDATE auth.sessions SET mfa_ok = 0 WHERE principal_id = (SELECT id FROM auth.principals WHERE name = $1)', ['dom']));
+  problem(await d.as(L2)('GET', '/datasets'), 403, 'totp-required');
+  step();
+  const v = await d.as(L2)('POST', '/auth/totp', { body: { action: 'verify', code: code(secret, clock.t) } });
+  assert.equal(v.status, 200, JSON.stringify(v.body));
+  const V = { cookie: /karidns_session=([^;]+)/.exec(v.headers.get('set-cookie'))[1], csrf: v.body.csrf };
+  assert.equal((await d.as(V)('GET', '/datasets')).status, 200);
+  // a password change of a session that has no factor does not give it one
+  await d.backend.tx({ write: true }, (tx) => tx.run('UPDATE auth.sessions SET mfa_ok = 0 WHERE principal_id = (SELECT id FROM auth.principals WHERE name = $1)', ['dom']));
+  tighten(d, 'none');
+  const ch2 = await d.as(V)('POST', '/auth/password', { body: { current: 'a new password 123', new: 'a third password 12', all: false } });
+  assert.equal(ch2.status, 200, JSON.stringify(ch2.body));
+  const V2 = { cookie: /karidns_session=([^;]+)/.exec(ch2.headers.get('set-cookie'))[1], csrf: ch2.body.csrf };
+  tighten(d, 'all');
+  problem(await d.as(V2)('GET', '/datasets'), 403, 'totp-required');
 }));
 
 // ---------------------------------------------------------------------------------------------------------------------------------- H7-A1

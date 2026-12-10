@@ -11,7 +11,12 @@ export function canonicalIp(text) {
   if (net.isIPv4(a)) return a;
   if (!net.isIPv6(a) || a.includes('%')) return null;
   // (the URL parser writes an IPv6 address in the compressed lower case form, and an embedded dotted IPv4 as two groups)
-  const h = new URL(`http://[${a}]/`).hostname.slice(1, -1);
+  let h;
+  try {
+    h = new URL(`http://[${a}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;                 // (net.isIPv6 took it and the URL parser did not: no address is no reason for a 500 on a header an attacker writes)
+  }
   const m = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
   if (!m) return h;
   const hi = parseInt(m[1], 16);

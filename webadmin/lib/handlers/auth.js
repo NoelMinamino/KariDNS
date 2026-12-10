@@ -5,7 +5,7 @@ import { ApiError, forbidden, notFound, conflict } from '../errors.js';
 import { shape, query, LIMIT, CURSOR } from '../validate.js';
 import * as S from '../store.js';
 import { hashPassword, verifyPassword, totpVerify, wrapSecret, unwrapSecret, base32, otpauthUri, randomToken, tokenText, tokenHash } from '../crypto.js';
-import { newSession, cookieHeader, needsTotp, mayHaveSession, idleSeconds } from '../session.js';
+import { newSession, cookieHeader, needsTotp, mayHaveSession, idleSeconds, forgetSession } from '../session.js';
 import { reply } from '../http.js';
 import { isGlobal } from '../perm.js';
 import { absolute } from '../names.js';
@@ -101,7 +101,7 @@ export async function login(ctx) {
     // (a code that a concurrent login used first is refused like a used one: the step is advanced by compare-and-swap)
     if (!(await S.recordLoginSuccess(tx, p.id, wrapped, creds.totp_secret))) return null;
     await S.deleteExpiredSessions(tx, now, p.id);
-    return newSession(app, tx, p.id, { totpOk: !enrolRequired, client: clientText(ctx) });
+    return newSession(app, tx, p.id, { totpOk: !enrolRequired, mfaOk: Boolean(creds.totp_enabled), client: clientText(ctx) });
   });
   if (!sess) {
     loginFailed(app, p, ctx.ip);
@@ -120,6 +120,7 @@ export async function logout(ctx) {
   const body = shape(ctx.body ?? {}, { all: { type: 'bool' } });
   if (ctx.auth.kind !== 'session') throw new ApiError(400, 'no-session', 'there is no session to end');
   await ctx.db((tx) => (body.all ? S.deleteSessionsOf(tx, ctx.auth.principal.id) : S.deleteSession(tx, ctx.auth.idHash)), { write: true });
+  forgetSession(app, ctx.auth.idHash);
   return reply(204, null, { headers: { 'Set-Cookie': cookieHeader('', 0, secure(app)) } });
 }
 
@@ -211,11 +212,12 @@ export async function totp(ctx) {
     if (!sec) throw conflict('there is no pending enrolment: enrol first', 'no-enrolment');
     const step = totpVerify(Buffer.from(sec.s, 'hex'), body.code, app.now() / 1000);
     if (step === null) throw forbidden('the code is wrong', 'wrong-code');
-    // the session is replaced by one that has done the second step (the old id is worthless from now on)
+    // the session is replaced by one that has done the second step (the old id is worthless from now on), and so are the others of this user, as a disable does: a session that
+    // the password alone made (one of a thief, made before the owner turned TOTP on) did not do the step, and must not go on once TOTP is on (R3 js-server#4)
     const sess = await ctx.db(async (tx) => {
       await S.setTotp(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: sec.s, u: step })), true);
-      await S.deleteSession(tx, auth.idHash);
-      return newSession(app, tx, id, { totpOk: true, client: clientText(ctx) });
+      await S.deleteSessionsOf(tx, id);
+      return newSession(app, tx, id, { totpOk: true, mfaOk: true, client: clientText(ctx) });
     }, { write: true });
     return reply(200, { csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString(), totp: { enabled: true, enrollment_required: false } },
       { headers: { 'Set-Cookie': cookieHeader(sess.value, app.settings['session-max'], secure(app)) } });
@@ -240,7 +242,7 @@ export async function totp(ctx) {
       // (the step advances by compare-and-swap, as for a login: F-37)
       if (!(await S.recordLoginSuccess(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: sec.s, u: step })), creds.totp_secret))) return null;
       await S.deleteSession(tx, auth.idHash);
-      return newSession(app, tx, id, { totpOk: true, client: clientText(ctx) });
+      return newSession(app, tx, id, { totpOk: true, mfaOk: true, client: clientText(ctx) });
     }, { write: true });
     if (!sess) {
       loginFailed(app, auth.principal, ctx.ip);
@@ -290,7 +292,8 @@ export async function password(ctx) {
     if (body.all ?? true) await S.deleteSessionsOf(tx, id);
     else await S.deleteSession(tx, auth.idHash);
     if (body.tokens) await S.revokeTokensOf(tx, id, app.now());
-    return newSession(app, tx, id, { totpOk: true, client: clientText(ctx) });
+    // (it has done the second step as much as the session it replaces did: the new password is no second factor, and no reason to lose the one that was shown)
+    return newSession(app, tx, id, { totpOk: true, mfaOk: auth.mfaOk, client: clientText(ctx) });
   }, { write: true });
   return reply(200, { password: 'changed', csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString() },
     { headers: { 'Set-Cookie': cookieHeader(sess.value, app.settings['session-max'], secure(app)) } });

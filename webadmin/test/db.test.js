@@ -152,16 +152,53 @@ test('SQLite3: a write that waits for the lock of another process gives the even
     clearInterval(timer);
     assert.ok(ticks >= 10, `the timers run while the write waits (${ticks} ticks)`);
     assert.equal(settled, false, 'the write still waits for the lock');
-    // a request that needs no lock is not held up behind the waiting write in the event loop: a read of its own connection, at once
-    const other = new sqlite.DatabaseSync(path.join(dir, 'zones.sqlite3'));
-    assert.equal(other.prepare('SELECT count(*) AS n FROM domains').get().n >= 0, true);
-    other.close();
+    // a request that needs no write lock goes through b.tx() while the write waits (M3 of the review of PR 5: the waiting write held the queue of the connection, and this
+    // read, like the authentication of every request and the health check, stood behind it for the whole busyMs): bounded, so that a read that is held shows as a failure
+    let early = null;
+    const read = b.tx({}, (tx) => tx.get('SELECT count(*) AS n FROM auth.principals'));
+    for (let i = 0; i < 200 && early === null; i++) {
+      early = await Promise.race([read, new Promise((r) => { setTimeout(() => r(null), 10); })]);
+    }
+    assert.ok(early !== null && early.n >= 0, 'a read by b.tx() is done while the write waits');
+    assert.equal(settled, false, 'the write still waits after the read');
     await holder.release();
     holder = null;
     assert.equal(await write, 1, 'the write is done once the lock is free');
     assert.equal((await b.tx({}, (tx) => tx.get("SELECT count(*) AS n FROM auth.principals WHERE name = 'late'"))).n, 1);
   } finally {
     if (holder) await holder.release();
+    done();
+  }
+});
+
+test('SQLite3: a COMMIT that waits for a reader of another process is tried again, and the writer goes on (L1)', async () => {
+  const { b, dir, done } = sqliteBackend(20000);
+  const naps = [];
+  b.sleep = (ms) => { naps.push(ms); return new Promise((r) => { setTimeout(r, ms); }); };
+  // the auth file keeps the rollback journal: a connection with a read open holds a shared lock, and a COMMIT of another connection waits for it
+  const reader = new sqlite.DatabaseSync(path.join(dir, 'auth.sqlite3'));
+  try {
+    reader.exec('BEGIN');
+    reader.prepare('SELECT count(*) AS n FROM principals').get();
+    let ran = 0;
+    const write = b.tx({ write: true }, async (tx) => { ran++; return (await tx.run("INSERT INTO auth.principals (kind, name) VALUES ('group', 'c')")).changes; });
+    for (let i = 0; i < 400 && naps.length < 3; i++) await new Promise((r) => { setTimeout(r, 10); });
+    assert.ok(naps.length >= 3, `the COMMIT is tried again with pauses (${naps})`);
+    assert.deepEqual(naps.slice(0, 3), [5, 10, 20]);
+    reader.exec('ROLLBACK');
+    assert.equal(await write, 1);
+    assert.equal(ran, 1, 'the body of the transaction is not run again');
+    assert.equal((await b.tx({}, (tx) => tx.get("SELECT count(*) AS n FROM auth.principals WHERE name = 'c'"))).n, 1);
+    // a reader that does not let go: the COMMIT ends after busyMs with the busy error, and the transaction is rolled back (the connection is free again)
+    b.busyMs = 100;
+    reader.exec('BEGIN');
+    reader.prepare('SELECT count(*) AS n FROM principals').get();
+    const err = await b.tx({ write: true }, async (tx) => tx.run("INSERT INTO auth.principals (kind, name) VALUES ('group', 'd')")).catch((e) => e);
+    assert.match(String(err?.message), /database is locked/);
+    reader.exec('ROLLBACK');
+    assert.equal((await b.tx({}, (tx) => tx.get("SELECT count(*) AS n FROM auth.principals WHERE name = 'd'"))).n, 0);
+  } finally {
+    reader.close();
     done();
   }
 });

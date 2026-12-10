@@ -34,9 +34,12 @@ test('the marker "changed outside the versions": the audit basis, the generation
   assert.equal(outsideOf(null), null);
   assert.equal(outsideOf(undefined), null);
   assert.equal(outsideOf('x'), null);
-  assert.deepEqual(outsideOf({ basis: 'audit', count: 2, rrsets: [{ name: 'www.example.test.', type: 'A' }, { name: 5, type: 'A' }, null] }), { basis: 'audit', count: 2, rrsets: [{ name: 'www.example.test.', type: 'A' }] });
-  assert.deepEqual(outsideOf({ basis: 'generation', count: null, rrsets: [] }), { basis: 'generation', count: null, rrsets: [] });
-  assert.deepEqual(outsideOf({ basis: '<b>', count: 'x' }), { basis: 'generation', count: null, rrsets: [] });
+  assert.deepEqual(outsideOf({ basis: 'audit', count: 2, rrsets: [{ name: 'www.example.test.', type: 'A' }, { name: 5, type: 'A' }, null] }), { basis: 'audit', count: 2, rrsets: [{ name: 'www.example.test.', type: 'A' }], truncated: false });
+  assert.deepEqual(outsideOf({ basis: 'generation', count: null, rrsets: [] }), { basis: 'generation', count: null, rrsets: [], truncated: false });
+  assert.deepEqual(outsideOf({ basis: '<b>', count: 'x' }), { basis: 'generation', count: null, rrsets: [], truncated: false });
+  // a window the service read only in part (H7-D3): the count is a lower bound, and only a real `true` says so
+  assert.equal(outsideOf({ basis: 'audit', count: 2000, rrsets: [], truncated: true }).truncated, true);
+  assert.equal(outsideOf({ basis: 'audit', count: 2000, rrsets: [], truncated: 'yes' }).truncated, false);
 });
 
 test('the conflicts of a rollback: only the version-conflict errors with a name and type; lines that are not records are dropped', () => {

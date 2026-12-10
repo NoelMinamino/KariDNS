@@ -635,12 +635,17 @@ test('mfa = idp: the TOTP step is not asked when the token shows two factors; mf
   const w = await world({}, { settings: { 'require-totp': 'global' }, provider: { mfa: 'idp' } });
   try {
     const step = async () => { const r = await browse(w.d); return r.session ? (await w.me(r.session)).body.session.totp_ok : null; };
+    // sessions.mfa_ok (js-server#4): set by the sign-in that showed two factors, and by no other
+    const mfa = async () => (await w.d.backend.tx({}, (tx) => tx.get('SELECT coalesce(sum(mfa_ok), 0) AS n, count(*) AS c FROM auth.sessions'))).n;
     w.idp.person.amr = ['pwd', 'otp'];
     assert.equal(await step(), true);
+    assert.equal(await mfa(), 1);
     w.idp.person.amr = ['mfa'];
     assert.equal(await step(), true);
+    assert.equal(await mfa(), 2);
     w.idp.person.amr = ['pwd'];
     assert.equal(await step(), false);
+    assert.equal(await mfa(), 2, 'a sign-in without the claim passed no factor');
     w.idp.person.amr = undefined;
     assert.equal(await step(), false);
     w.idp.person.amr = ['pwd', 'kba'];

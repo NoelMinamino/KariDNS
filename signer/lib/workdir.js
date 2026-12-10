@@ -37,14 +37,14 @@ export function wipeFile(file) {
   try { fs.unlinkSync(file); } catch { /* gone */ }
 }
 
-// The files that hold key material: the private key files of dnssec-keygen (K<zone>+<alg>+<tag>.private) and the public ones (.key) next to them, and anything in PEM.  Only
-// these are overwritten before they are unlinked (H7-S1, R3): the zone files of a signing run (export.zone, in.zone, out.zone) are public data, hundreds of MB for a big
-// zone, and writing zeros over each of them and flushing it cost a signing run more than the signing; on a copy-on-write file system (ZFS) the overwrite does not reach the old
-// blocks of any file anyway.
-const KEY_FILE = /\.(private|key|pem)$/i;
+// The files of a signing run that hold no key material: the zone files (export.zone, in.zone, out.zone) and the DS sets dnssec-signzone writes (dsset-*).  They are public data,
+// hundreds of MB for a big zone, and writing zeros over each of them and flushing it cost a signing run more than the signing; on a copy-on-write file system (ZFS) the
+// overwrite does not reach the old blocks of any file anyway.  EVERY other file of a work directory is overwritten before it is unlinked (H7-S1, R3: the first form named the
+// key files by their extension, and a key that dnssec-keygen had begun to write when it was killed by the timeout stays under a name that no extension shows).
+const PUBLIC_FILE = /^(export\.zone|in\.zone|out\.zone|dsset-.*)$/;
 
-// wipe every entry of a directory, then the directory.  Key files are overwritten first (wipeFile), the other files are only unlinked.  Symbolic links are unlinked, never
-// followed.
+// wipe every entry of a directory, then the directory.  Every file but the public ones (PUBLIC_FILE) is overwritten first (wipeFile), those are only unlinked.  Symbolic links
+// are unlinked, never followed.
 export function wipeDir(dir) {
   let entries;
   try {
@@ -55,8 +55,8 @@ export function wipeDir(dir) {
   for (const e of entries) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) wipeDir(p);
-    else if (KEY_FILE.test(e.name)) wipeFile(p);
-    else { try { fs.unlinkSync(p); } catch { /* gone */ } }
+    else if (PUBLIC_FILE.test(e.name)) { try { fs.unlinkSync(p); } catch { /* gone */ } }
+    else wipeFile(p);
   }
   try { fs.rmdirSync(dir); } catch { /* not empty or gone: the caller notices */ }
 }

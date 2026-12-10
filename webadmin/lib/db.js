@@ -99,55 +99,91 @@ export class SqliteBackend {
     this.db = null;
   }
 
-  // BEGIN IMMEDIATE, and while another connection holds the write lock a try again after 5 ms, doubling to 100 ms, for busyMs at most (js-server#2, R3): the wait is
-  // a timer, so the requests that need no lock, the health check and the timers of the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).
-  // The lock covers every attached file, so nothing after it can be busy.
-  async beginImmediate() {
-    const t0 = Date.now();
-    this.db.exec('PRAGMA busy_timeout = 0');
+  // One transaction at a time: the connection is shared, so two requests must not interleave their statements.  fn runs in its slot of the queue (this.tail).
+  queue(fn) {
+    const run = this.tail.then(fn);
+    this.tail = run.catch(() => {});
+    return run;
+  }
+
+  // A read, or the body of a write whose BEGIN IMMEDIATE has been made, in the slot of the queue the caller holds.
+  async body({ principal = null, name = null, changeSet = null, write = false }, fn) {
     try {
-      for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
-        try {
-          this.db.exec('BEGIN IMMEDIATE');
-          return;
-        } catch (e) {
-          if (!isBusy(e) || Date.now() - t0 + wait > this.busyMs) throw e;
+      if (write) {
+        this.db.prepare("INSERT OR REPLACE INTO auth.karidns_auth_actor (id, principal_id, principal_name, change_set, db_role) VALUES (1, ?1, ?2, ?3, 'karidns-webadmin')")
+          .run(principal, name, changeSet);
+        if (this.zoneActor) {
+          this.db.prepare("INSERT OR REPLACE INTO main.karidns_audit_actor (id, principal_id, principal_name, change_set, db_role) VALUES (1, ?1, ?2, ?3, 'karidns-webadmin')")
+            .run(principal, name, changeSet);
         }
-        await this.sleep(wait);
       }
-    } finally {
-      this.db?.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);          // (a connection closed while the write waited is no second error)
+      const r = await fn(this.tx0);
+      if (write) {
+        this.db.exec('DELETE FROM auth.karidns_auth_actor WHERE id = 1');
+        if (this.zoneActor) this.db.exec('DELETE FROM main.karidns_audit_actor WHERE id = 1');
+        await this.commit();
+      } else {
+        this.db.exec('COMMIT');
+      }
+      return r;
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { /* the transaction is gone already */ }
+      throw e;
     }
   }
 
-  // one transaction at a time: the connection is shared, so two requests must not interleave their statements
-  tx({ principal = null, name = null, changeSet = null, write = false } = {}, fn) {
-    const run = this.tail.then(async () => {
-      if (write) await this.beginImmediate();
-      else this.db.exec('BEGIN');
+  // COMMIT of a write.  The files are in the rollback journal mode (nothing sets WAL): a COMMIT needs the exclusive lock, and waits for the shared locks of other processes (`karidns-webadmin --check`, a backup with the sqlite3 command).  SQLite leaves the transaction open when COMMIT is busy, so the
+  // COMMIT is tried again at the same pace as BEGIN IMMEDIATE and with the same total.  (The slot of the queue is kept meanwhile: the open transaction belongs to the shared
+  // connection, and a request that began in it would read what is not committed.  The wait is a timer, so the process goes on; the wait itself is short, the others hold a
+  // shared lock for a moment.)  fn is not run again: nothing has to be undone or repeated.
+  async commit() {
+    const t0 = Date.now();
+    for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
       try {
-        if (write) {
-          this.db.prepare("INSERT OR REPLACE INTO auth.karidns_auth_actor (id, principal_id, principal_name, change_set, db_role) VALUES (1, ?1, ?2, ?3, 'karidns-webadmin')")
-            .run(principal, name, changeSet);
-          if (this.zoneActor) {
-            this.db.prepare("INSERT OR REPLACE INTO main.karidns_audit_actor (id, principal_id, principal_name, change_set, db_role) VALUES (1, ?1, ?2, ?3, 'karidns-webadmin')")
-              .run(principal, name, changeSet);
-          }
-        }
-        const r = await fn(this.tx0);
-        if (write) {
-          this.db.exec('DELETE FROM auth.karidns_auth_actor WHERE id = 1');
-          if (this.zoneActor) this.db.exec('DELETE FROM main.karidns_audit_actor WHERE id = 1');
-        }
         this.db.exec('COMMIT');
-        return r;
+        return;
       } catch (e) {
-        try { this.db.exec('ROLLBACK'); } catch { /* the transaction is gone already */ }
-        throw e;
+        if (!isBusy(e) || Date.now() - t0 + wait > this.busyMs) throw e;
       }
+      await this.sleep(wait);
+    }
+  }
+
+  // BEGIN IMMEDIATE once, with no wait inside SQLite: -> { busy: the error } while another connection holds the write lock (karidns-zone apply holds one BEGIN IMMEDIATE for a
+  // whole zone), else { value } of the transaction.
+  async attempt(opts, fn) {
+    this.db.exec('PRAGMA busy_timeout = 0');
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+    } catch (e) {
+      if (isBusy(e)) return { busy: e };
+      throw e;
+    } finally {
+      this.db?.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);          // (a connection closed while the write waited is no second error)
+    }
+    return { value: await this.body(opts, fn) };
+  }
+
+  // A write waits for the write lock of another connection (js-server#2, R3) by trying again after 5 ms, doubling to 100 ms, for busyMs at most.  Only an attempt holds the queue:
+  // between two attempts the slot is given up and the wait is a timer, so the reads (b.tx({}, ...): the authentication of every request, the health check) and the timers of
+  // the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).  A write that waits does not hold the others of its kind back in order, either: each
+  // tries again by itself, and the one that finds the lock free goes first.
+  async writeTx(opts, fn) {
+    const t0 = Date.now();
+    for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
+      const r = await this.queue(() => this.attempt(opts, fn));
+      if (!r.busy) return r.value;
+      if (Date.now() - t0 + wait > this.busyMs) throw r.busy;
+      await this.sleep(wait);
+    }
+  }
+
+  tx(opts = {}, fn) {
+    if (opts.write) return this.writeTx(opts, fn);
+    return this.queue(() => {
+      this.db.exec('BEGIN');
+      return this.body(opts, fn);
     });
-    this.tail = run.catch(() => {});
-    return run;
   }
 }
 

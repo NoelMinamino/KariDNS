@@ -114,7 +114,7 @@ export async function callback(ctx) {
     const sess = await app.backend.tx({ principal: p.id, name: p.name, write: true }, async (tx) => {
       await S.recordLoginSuccess(tx, p.id);
       await S.deleteExpiredSessions(tx, now, p.id);
-      return newSession(app, tx, p.id, { totpOk: !stepNeeded, client: `${ctx.ip} oidc ${prov.name} ${clean(ctx.req.headers['user-agent'] ?? '')}`.slice(0, 255) });
+      return newSession(app, tx, p.id, { totpOk: !stepNeeded, mfaOk: idp, client: `${ctx.ip} oidc ${prov.name} ${clean(ctx.req.headers['user-agent'] ?? '')}`.slice(0, 255) });
     });
     app.log.info(`auth: ${clean(p.name)} logged in with ${clean(prov.name)} from ${ctx.ip}${stepNeeded ? ' (the TOTP step is still to do)' : ''}`);
     return back(app, cleanRoute(row.return_route), { 'Set-Cookie': [cookieHeader(sess.value, app.settings['session-max'], secure(app)), clear['Set-Cookie']] });

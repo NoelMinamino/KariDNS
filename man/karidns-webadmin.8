@@ -1186,9 +1186,12 @@ switch TOTP off) is limited like a login.
 20 requests a second and 2 writes a second per principal. Per client means an
 IPv4 address or an IPv6 /64. A client whose bad credentials have used its tokens
 is refused with 429 before the database is asked (0.7, review round 3; a request
-with good credentials takes no token); a flood of requests that each get past
-that bucket (many clients) still costs a database lookup each: put a rate limit
-in the proxy (the nginx example does).
+with good credentials takes no token, and a credential that worked in the last
+minute (up to 1024 of them are remembered) still goes on to the database when
+its client has no token left, so made-up cookies from the address of real users
+do not lock them out); a flood of requests that each get past that bucket (many
+clients) still costs a database lookup each: put a rate limit in the proxy (the
+nginx example does).
 .IP \(bu 2
 \fBIdentity providers\fR: an ID token is accepted only with a signature of the
 provider's own key set (never \fBnone\fR, never a shared secret), for this
@@ -1520,8 +1523,10 @@ a write: 403 \fBtotp\-required\fR
 503 \fBbusy\fR
 \fIBecause:\fR the pool of tool runs is full (\fBworkers\fR + 64), or the
 database is busy (SQLite3: a write waits up to 5 s for the write lock of another
-process, for instance \fBkaridns\-zone apply\fR, trying again every 5 to 100 ms
-without stopping the other requests)
+process, for instance \fBkaridns\-zone apply\fR, trying again every 5 to 100 ms;
+the reads, such as the authentication of the other requests and the health
+check, go on between the tries, and a write that has its lock but waits at
+COMMIT for a reader of another process is held for at most the same 5 s)
 .br
 \fIDo:\fR retry; raise \fBworkers\fR
 .TP 8

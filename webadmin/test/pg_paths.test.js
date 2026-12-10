@@ -31,12 +31,12 @@ function fakeTx(script = []) {
 
 test('sessions and tokens are looked up by the functions of the schema', async () => {
   const tx = fakeTx([
-    [/session_lookup/, [{ principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created_at: new Date(1000), last_seen: new Date(2000), expires_at: new Date(3000), totp_ok: true }]],
+    [/session_lookup/, [{ principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created_at: new Date(1000), last_seen: new Date(2000), expires_at: new Date(3000), totp_ok: true, mfa_ok: true }]],
     [/api_token_lookup/, [{ principal_id: 5, read_only: false, expires_at: new Date(9000) }]],
   ]);
   const h = Buffer.alloc(32, 9);
-  assert.deepEqual(await S.lookupSession(tx, h, 1), { principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created: 1000, last_seen: 2000, expires: 3000, totp_ok: true });
-  assert.deepEqual(tx.log[0], ['SELECT principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok FROM karidns_auth.session_lookup($1)', [h]]);
+  assert.deepEqual(await S.lookupSession(tx, h, 1), { principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created: 1000, last_seen: 2000, expires: 3000, totp_ok: true, mfa_ok: true });
+  assert.deepEqual(tx.log[0], ['SELECT principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, mfa_ok FROM karidns_auth.session_lookup($1)', [h]]);
   assert.deepEqual(await S.lookupToken(tx, 7, h, 1), { principal_id: 5, read_only: false, expires: 9000 });
   assert.deepEqual(tx.log[1], ['SELECT principal_id, read_only, expires_at FROM karidns_auth.api_token_lookup($1, $2)', [7, h]]);
   assert.equal(await S.lookupSession(fakeTx(), h, 1), undefined);
@@ -172,6 +172,11 @@ test('server status and the schema checks', async () => {
   assert.deepEqual(await S.schemaVersions(tx, 's'), { auth: 3, data: 3 });
   assert.deepEqual(await S.missingTables(fakeTx([[/to_regclass/, [{ ok: false }]]]), 's', ['domains']), ['domains']);
   assert.deepEqual(await S.schemaVersions(fakeTx(), 's'), { auth: null, data: null });
+});
+
+test('hasSessionMfa: the column is looked up in information_schema (PostgreSQL) or pragma_table_info (SQLite3)', async () => {
+  assert.equal(await S.hasSessionMfa(fakeTx([[/information_schema\.columns/, [{ n: '1' }]]])), true);
+  assert.equal(await S.hasSessionMfa(fakeTx([[/information_schema\.columns/, [{ n: '0' }]]])), false);
 });
 
 test('the arguments of karidns-zone: the check role on PostgreSQL, the file on SQLite3', () => {

@@ -17,7 +17,11 @@ ones the pull request bodies report; the host, load and method are in the pull r
   replaced by a new one, as the TOTP confirmation does (the answer has the new `csrf` and `expires_at` and a `Set-Cookie`; a script that kept its cookie and CSRF token
   across the call must take the new ones), and the other sessions of the person end unless the request says `"all": false` (the GUI sends what its box says,
   as before). `tokens` stays `false`. `require-totp` is judged at every request of a session: after a SIGHUP that makes it stricter, or when a user is made a
-  global master, a session of a user with no TOTP can do nothing but enrol until it has (API tokens are not affected). `trusted-proxy` entries are kept in their
+  global master, a session that did not pass a second factor itself (a TOTP code, or a provider with `mfa = idp`) can do nothing but enrol or verify (API tokens are not
+  affected); confirming TOTP ends the user's other sessions. **Schema:** `sessions` has a new column `mfa_ok` (version 3 stays). PostgreSQL: apply
+  `db/karidns_ext.pgsql.sql` again, then `db/karidns_api_role.pgsql.sql` (the column is added, `session_lookup()` is made again and needs its EXECUTE grant). SQLite3:
+  run `DROP TABLE sessions` in the auth file (everybody signs in again), then apply `db/karidns_auth.sqlite3.sql` again; `karidns-webadmin --check` names the column when it is
+  missing. `trusted-proxy` entries are kept in their
   canonical form and a value that is no IP address is refused at the start and at SIGHUP (`karidns-webadmin --check` before the upgrade). The rate limits of logins,
   of bad credentials and of sign-in starts count an IPv6 /64 as one client.
 - **Configuration: `dnstap { }` and `rate-limit { }` are strict, a second `dnstap { }` is an error** (0.7 review round 3): an option in the KariDNS
@@ -436,21 +440,26 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - `GET /audit` on PostgreSQL: the page after the first was a 500 (the cursor's time was bound to a parameter that no part of the statement uses, and PostgreSQL
     gives such a parameter no type: 42P18). The test that fixed the statement with the gap in it is corrected, and the integration run follows `next_cursor`.
   - SQLite3: a write that finds the write lock taken by another process (`karidns-zone apply` holds one for a whole zone) no longer stops the process for up
-    to 5 s: SQLite waits 50 ms at most, and the transaction tries again every 5 to 100 ms from a timer until `busyMs` (5 s) is over, so the other requests, the
-    health check and the timers go on.
+    to 5 s: SQLite waits 50 ms at most, and the transaction tries again every 5 to 100 ms from a timer until `busyMs` (5 s) is over. The waiting write gives up its
+    place in the queue of the connection between the tries, so the reads (the authentication of every request, the health check) and the timers go on. A COMMIT
+    that finds a reader of another process (the auth file keeps the rollback journal) is tried again the same way, with the transaction kept open.
   - Bad credentials: a client (an IPv4 address, an IPv6 /64) that has used the tokens of `rate-login` is refused with 429 before the database is asked; good
-    credentials take no token.
-  - A session is judged against `require-totp` and the principal's grants at every request (see the upgrade notes); a password change replaces the session.
+    credentials take no token, and a session or token that worked in the last minute (1024 are remembered) still goes on to the database, so a flood of made-up
+    cookies from a shared address does not lock out the users of that address. The database still decides: a refusal there takes a token.
+  - A session is judged against `require-totp` and the principal's grants at every request by what that session did (`sessions.mfa_ok`: see the upgrade notes), not by
+    what the account has now; a password change replaces the session and keeps its `mfa_ok`; a TOTP confirmation ends the user's other sessions.
   - `trusted-proxy`: canonical addresses at the start and in the comparison (`2001:DB8::1`, leading zeros, `::ffff:192.0.2.1`), so a proxy written in another
-    form than the kernel shows no longer makes every client the proxy's address. A new `scrypt-ln` at SIGHUP gives a new dummy hash (the time of an unknown
-    name no longer tells the old cost).
+    form than the kernel shows no longer makes every client the proxy's address. A new `scrypt-ln` at SIGHUP gives a new dummy hash, as a restart does. The hashes
+    that are stored keep the cost they were made with until the password is changed, so for a while the time of an unknown name differs from that of a known one
+    (as it does after a restart); this is not made equal.
   - Metadata writes and DNSSEC key requests read the zone and write in one transaction under the zone's lock (a zone deleted meanwhile is a 404, not a 500 or
     a row of a zone that is gone). The list of versions reads one row more than it judges (2000) and says so when the window was longer: a window whose first
-    2000 rows are the signer's serial updates is a marker (`basis: "generation"`), no longer "nothing happened".
+    2000 rows are the signer's serial updates is a marker (`basis: "generation"`), no longer "nothing happened". The GUI shows a count that was cut as `2000+`.
   - `countUnder` (max_rr) and the DNSKEY/DS listing take `disabled = false` (`= 0` on SQLite), as the loader does: a record with `disabled` NULL is not served,
     so it is neither counted nor shown as a key.
-  - Signer: only key files (`.private`, `.key`) are overwritten before they are unlinked (the zone files of a run were zeroed and flushed too, hundreds of MB
-    for a big zone); the work directory of a dead signer whose pid a live process has got is wiped at the start when it is our own pid or nothing was written
+  - Signer: every file of the work directory but the zone files of a run (`export.zone`, `in.zone`, `out.zone`) and the DS sets (`dsset-*`) is overwritten before
+    it is unlinked (the zone files were zeroed and flushed too, hundreds of MB for a big zone), so the temporary key file of a `dnssec-keygen` killed by the
+    timeout is wiped too; the work directory of a dead signer whose pid a live process has got is wiped at the start when it is our own pid or nothing was written
     in it for twice `timeout` and an hour; a changed `log` at SIGHUP is kept as it is with the usual warning (the logger is made once); the key text is not
     zeroed in memory on purpose (see the note in `signer/lib/keys.js`).
 - **dag, dnsqps and karidns-zone fixes (0.7 review round 3)**:
