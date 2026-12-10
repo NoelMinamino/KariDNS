@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-08" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -8058,8 +8058,14 @@ view, zone; default 0 = no limit) ends that: a zone whose deadline is more than
 that in the past answers SERVFAIL + EDE 24 even with \fBserve\-stale\fR (the
 copy is kept as the base of the next transfer). RFC 8767 \[u00A7]5 suggests a
 maximum stale timer of "between 1 and 3 days" for resolvers; KariDNS applies the
-idea to an expired secondary and leaves the choice to the operator. While a
-secondary is expired the log has lines with the fixed prefix \fB[Zone]
+idea to an expired secondary and leaves the choice to the operator. The same
+holds for what an answer reads from an expired secondary that is not the zone
+the query was routed to (RFC 1034 \[u00A7]4.3.5): the target of a CNAME, DNAME
+or wildcard CNAME in it is SERVFAIL + EDE 24 when that zone does not serve stale
+(the whole answer, as a query for that zone is), and the glue of a delegation,
+MX, SRV or NS target (\fBadditional\-from\-auth yes\fR) is left out; when it
+serves stale, its data is used and the answer carries EDE 3. While a secondary
+is expired the log has lines with the fixed prefix \fB[Zone]
 secondary\-expired:\fR and a stable event token (an interface for log monitors;
 the rest of the line may gain fields): \fBexpired\fR (WARNING, when the deadline
 passes, \fBexpired while stopped\fR at a restore), \fBstill\-expired\fR

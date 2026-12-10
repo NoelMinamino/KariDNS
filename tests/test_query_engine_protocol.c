@@ -1536,6 +1536,149 @@ static void check_hdr(const gr_resp_t *r, const req_t *q, uint8_t rcode, bool aa
     CHECK(r, gr_end(r) == r->len);
 }
 
+/* R3 query-wire#1: what an answer reads from ANOTHER zone of the view -- the target of a CNAME / DNAME / wildcard CNAME (resolve_name_answer() phase 5) and the glue of a
+ * delegation, of an MX or an NS target (append_glue_records() step 3) -- is read from a secondary whose SOA EXPIRE has passed only as the routed zone's own data is
+ * (RFC 1034 §4.3.5, RFC 1035 §3.3.13): not at all (a chain into it is SERVFAIL with EDE 24, RFC 8914 §4.25; no glue from it), unless serve-stale lets it answer
+ * (RFC 8767 §4, until secondary-stale-max has passed, §5), and then the answer carries EDE 3 (RFC 8914 §4.4).  The zone `pa.test.` is live, `sb.test.` is the secondary. */
+static const char *ZONE_XZ_A =
+    "$ORIGIN pa.test.\n$TTL 300\n"
+    "@ SOA ns1.sb.test. h 1 3600 600 86400 60\n"
+    "@ NS ns1.sb.test.\n"
+    "@ MX 10 mail.sb.test.\n"
+    "www CNAME t.sb.test.\n"
+    "*.w CNAME t.sb.test.\n"
+    "sub NS ns1.sb.test.\n";
+static const char *ZONE_XZ_B =
+    "$ORIGIN sb.test.\n$TTL 300\n"
+    "@ SOA ns1.sb.test. h 1 3600 600 86400 60\n"
+    "@ NS ns1.sb.test.\n"
+    "ns1 A 198.51.100.1\n"
+    "mail A 198.51.100.8\n"
+    "t A 198.51.100.7\n";
+
+static zone_arena_t xz_parse(const char *origin, const char *text) {
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = origin, .is_standalone_mode = true, .err_out = &err };
+    char *buf = arena_strdup(&a, text);
+    assert(buf != NULL && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0 && test_build_index(&a, true) == 0);
+    return a;
+}
+
+static void test_cross_zone_expired_secondary(void) {
+    printf("[TEST] Query engine: a CNAME chain / glue into an expired secondary of the view: SERVFAIL + EDE 24, no glue, or EDE 3 when it serves stale...\n");
+    zone_arena_t arena_a = xz_parse("pa.test.", ZONE_XZ_A), arena_b = xz_parse("sb.test.", ZONE_XZ_B);
+    zone_db_entry_t ea, eb;
+    memset(&ea, 0, sizeof(ea));
+    memset(&eb, 0, sizeof(eb));
+    ea.domain = "pa.test.";
+    eb.domain = "sb.test.";
+    atomic_store_explicit(&ea.rcu.active, &arena_a.ver, memory_order_release);
+    atomic_store_explicit(&eb.rcu.active, &arena_b.ver, memory_order_release);
+    zone_db_entry_t *entries[2] = { &ea, &eb };
+    char *acl_any[1] = { (char *)"any" };
+    view_snapshot_t view;
+    memset(&view, 0, sizeof(view));
+    view.name = "default";
+    view_set_entries(&view, entries, 2);
+    view.match_clients = acl_any;
+    view.match_clients_count = 1;
+    zone_db_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.views = &view;
+    snap.view_count = 1;
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.additional_from_auth = ADDITIONAL_AUTH_YES;
+    cfg.send_extended_errors = true;
+    atomic_store(&eb.expire, 100);
+
+    static const struct { const char *qname; uint16_t qtype; } qs[] = {
+        { "www.pa.test.", 1 }, { "x.w.pa.test.", 1 }, { "pa.test.", 15 }, { "a.sub.pa.test.", 1 },
+    };
+    enum { Q_CNAME, Q_WILDCARD, Q_MX_GLUE, Q_DELEG_GLUE };
+    /* the state of sb.test.: 0 live, 1 expired and serve-stale no, 2 expired and serve-stale yes, 3 expired, serve-stale yes, secondary-stale-max passed */
+    for (int st = 0; st < 4; st++) {
+        atomic_store(&eb.last_successful_transfer, time(NULL) - (st == 0 ? 50 : 1000));
+        cfg.serve_stale = st == 2 || st == 3;
+        cfg.zv.set = st == 3 ? ZV_STALE_MAX : 0;
+        cfg.zv.stale_max = st == 3 ? 10 : 0;
+        for (int qi = 0; qi < 4; qi++) {
+            req_t q;
+            put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 1); put_question(&q, qs[qi].qname, qs[qi].qtype, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+            compress_ctx_t comp;
+            memset(&comp, 0, sizeof(comp));
+            compress_ctx_init_packet(&comp);
+            const rate_limit_config_t *rrl_out = NULL;
+            zone_db_entry_t *matched = NULL;
+            uint8_t res[4096];
+            int n = process_dns_query_impl(q.b, q.n, res, sizeof(res), qs[qi].qname, qs[qi].qtype, "192.0.2.10", &comp, false, &rrl_out, &snap, &cfg, &matched);
+            assert(n >= DNS_HEADER_SIZE);
+            gr_resp_t r;
+            assert(gr_parse(res, (size_t)n, &r));
+            const bool served = st == 0 || st == 2;               /* the data of sb.test. may be read */
+            const int ede = gr_ede(&r);
+            if (qi == Q_CNAME || qi == Q_WILDCARD) {
+                if (served) CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 5) == 1 && gr_count(&r, 1, 1) == 1);
+                else CHECK(&r, r.rcode == 2 && r.counts[0] == 0 && gr_count(&r, 1, -1) == 0 && !r.aa);
+                CHECK(&r, ede == (st == 0 ? -1 : st == 2 ? 3 : 24));
+            } else if (qi == Q_MX_GLUE) {                         /* the MX is pa.test.'s own data: NOERROR; the address of mail.sb.test. is sb.test.'s */
+                CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 15) == 1);
+                CHECK(&r, gr_count(&r, 3, 1) == (served ? 2 : 0));                  /* (mail.sb.test. for the MX and ns1.sb.test. for the NS RRset of the Authority section) */
+                CHECK(&r, ede == (st == 0 ? -1 : st == 2 ? 3 : -1));
+            } else {                                              /* the referral is pa.test.'s own data; the address of ns1.sb.test. is sb.test.'s */
+                CHECK(&r, r.rcode == 0 && gr_count(&r, 2, 2) == 1);
+                CHECK(&r, gr_count(&r, 3, 1) == (served ? 1 : 0));
+                CHECK(&r, ede == (st == 0 ? -1 : st == 2 ? 3 : -1));
+            }
+        }
+    }
+    zone_arena_destroy(&arena_a);
+    zone_arena_destroy(&arena_b);
+    printf("  -> cross-zone expiry passed.\n");
+}
+
+/* R3 query-wire#2: the slip response of the RRL (dns_rrl_slip_response()) is the header, the question and the OPT with TC=1, whatever the answer was.  A relayed answer
+ * (a forward or program zone) whose question section is malformed has no question to keep and no OPT that can be found: the old code gave get_question_end_offset()'s
+ * "the whole message" to dns_truncate_keep_opt(), which cut nothing, so the whole relayed payload went out (no slip, stale bytes after the counts).  Now: the 12-octet header. */
+static void test_rrl_slip_malformed_question(void) {
+    printf("[TEST] RRL slip response: a malformed relayed question leaves the header only (no stale payload)...\n");
+    uint8_t buf[512];
+    req_t q;
+    /* a label of 63 octets with 10 following, in a message that ends there: the question runs past the message; AN=1, AR=1 claim more */
+    put_hdr(&q, 0x4592, 0x8180, 1, 1, 0, 1);
+    q.b[q.n++] = 63; memset(q.b + q.n, 'a', 10); q.n += 10;
+    memset(q.b + q.n, 0x55, 30); q.n += 30;                                   /* (what follows is not a record) */
+    memcpy(buf, q.b, q.n);
+    size_t n = dns_rrl_slip_response(buf, q.n, sizeof(buf));
+    assert(n == DNS_HEADER_SIZE && (buf[2] & 0x02) && buf[0] == 0x45 && buf[1] == 0x92 && (buf[2] & 0x80));
+    for (int i = 4; i < 12; i++) assert(buf[i] == 0);                         /* QD = AN = NS = AR = 0 */
+    /* a question whose name ends in a compression pointer past the message */
+    put_hdr(&q, 0x4592, 0x8180, 1, 1, 0, 0);
+    q.b[q.n++] = 0xC0; q.b[q.n++] = 0xFF;                                      /* (the pointer is 2 octets, but QTYPE / QCLASS are missing) */
+    memcpy(buf, q.b, q.n);
+    n = dns_rrl_slip_response(buf, q.n, sizeof(buf));
+    assert(n == DNS_HEADER_SIZE && (buf[2] & 0x02) && buf[4] == 0 && buf[5] == 0 && buf[6] == 0 && buf[7] == 0);
+    /* a well-formed answer: the question and the OPT stay, the answer goes (as before) */
+    put_hdr(&q, 0x4592, 0x8580, 1, 1, 0, 1);
+    put_question(&q, "www.example.", 1, 1);
+    const size_t qend = q.n;
+    q.b[q.n++] = 0xC0; q.b[q.n++] = 0x0C; put16(&q, 1); put16(&q, 1); put32(&q, 60); put16(&q, 4);
+    q.b[q.n++] = 192; q.b[q.n++] = 0; q.b[q.n++] = 2; q.b[q.n++] = 1;
+    const size_t opt_off = q.n;
+    put_opt(&q, 0, 0, 0, NULL, 0);
+    const size_t opt_len = q.n - opt_off;
+    memcpy(buf, q.b, q.n);
+    n = dns_rrl_slip_response(buf, q.n, sizeof(buf));
+    assert(n == qend + opt_len && (buf[2] & 0x02));
+    assert(buf[4] == 0 && buf[5] == 1 && buf[6] == 0 && buf[7] == 0 && buf[10] == 0 && buf[11] == 1);   /* QD 1, AN 0, AR 1 */
+    assert(memcmp(buf + qend, q.b + opt_off, opt_len) == 0);
+    /* a response shorter than a header is returned as it is */
+    assert(dns_rrl_slip_response(buf, 5, sizeof(buf)) == 5);
+    printf("  -> RRL slip malformed question passed.\n");
+}
+
 static void test_response_header_and_error_builder(void) {
     printf("[TEST] Query engine: response header bits and error responses (R-05, R-06, R-12, R-13, R-18, R-27)...\n");
     gr_resp_t r;
@@ -1934,6 +2077,8 @@ int main(void) {
     test_any_udp_tc_and_rrsig_formerr();
     test_minimal_any_styles();
     test_sibling_zone_additional_glue_and_limits();
+    test_cross_zone_expired_secondary();
+    test_rrl_slip_malformed_question();
     test_eff_ttl_resolution_and_clamp();
     test_response_header_and_error_builder();
     test_udp_limit_follows_edns_size();
