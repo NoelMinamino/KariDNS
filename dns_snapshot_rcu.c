@@ -4259,11 +4259,13 @@ void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);
 #endif
 
 /* (round 3, EXTRA-1) The entry of the zone that a new entry replaces is closed to UPDATEs as an eviction closes it (evicted, under its writer lock, so that an UPDATE that waited for the lock is
- * told to try again instead of changing an entry that goes).  expect: the version the new entry was given a copy of (dbreg_commit_handover()); the old entry must still have it, or an UPDATE
- * came after the copy and the commit is refused (DBREG_COMMIT_BUSY: the caller copies again).  false: its writer lock is held (an UPDATE, a transfer, a settings change) or it changed: not now. */
-static bool commit_close_old(zone_db_entry_t *oe, const zone_version_t *expect) {
+ * told to try again instead of changing an entry that goes).  expect: the publication order (zone_publish_ex(): the value of one global counter, never given twice) of the version the new entry was given a copy of
+ * (dbreg_commit_handover(); 0: no check); the old entry must still have it, or an UPDATE came after the copy and the commit is refused (DBREG_COMMIT_BUSY: the caller copies again).  (Review L4: not
+ * the address of the version; one that an UPDATE and its grace period freed could come back as the address of the next, and the check would pass.)  false: its writer lock is held (an UPDATE, a
+ * transfer, a settings change) or it changed: not now. */
+static bool commit_close_old(zone_db_entry_t *oe, uint64_t expect) {
     if (pthread_mutex_trylock(&oe->writer_lock) != 0) return false;
-    if (expect && atomic_load_explicit(&oe->rcu.active, memory_order_acquire) != expect) {
+    if (expect && atomic_load_explicit(&oe->publish_order, memory_order_seq_cst) != expect) {
         pthread_mutex_unlock(&oe->writer_lock);
         return false;
     }
@@ -4273,7 +4275,7 @@ static bool commit_close_old(zone_db_entry_t *oe, const zone_version_t *expect) 
 }
 
 static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
-                          uint32_t serial, const uint8_t digest[32], bool *shadowed, const zone_db_entry_t *handover, const zone_version_t *expect) {
+                          uint32_t serial, const uint8_t digest[32], bool *shadowed, const zone_db_entry_t *handover, uint64_t expect) {
     bool store_retried = false;
 retry_store:
     if (dbdir() && store_zone_entry(entry)) {
@@ -4343,6 +4345,13 @@ retry_store:
          * the registry once nothing below can fail, and (review Low 1) stays in the attach table, answering with the old data, until the delta publishes the new element (rv->sold,
          * sold_retire_locked()).  The record stays: the reconcile made it the memory of the new kind.  (EXTRA-1: a secondary gets a copy of the old data first,
          * dbreg_commit_handover(), so that the new element answers too.) */
+        if (z->flags & ZDIR_F_QUEUED) {
+            /* (round 3 review, L1) one that the queue holds (a bug) is not set aside: dbreg_pending_drop_view_locked() would retire it as a DELETED one of the store, and the drain of rv->sold
+             * after it would retire it once more (a double free, and an element left in the attach table).  Refused, as for an element without data above */
+            syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): an element of the store that the queue of the index holds cannot be replaced (flags %#x, a bug); the version is not registered", name, view,
+                   (unsigned)z->flags);
+            goto out;
+        }
         sold = z;
         z = NULL;
     }
@@ -4380,7 +4389,7 @@ retry_store:
          * tried it went into an entry that went: lost, with NOERROR), a replaced entry of the heap directory when the new one has a copy of its data (handover).  Not now: nothing changed */
         zone_db_entry_t *oe = sold ? zdir_entry(sold) : (handover && replace && cur == handover) ? cur : NULL;
         /* (sold && handover: the copy must be of the entry that goes; another one came between: copied again) */
-        if ((sold && handover && oe != handover) || (oe && !commit_close_old(oe, oe == handover ? expect : NULL))) {
+        if ((sold && handover && oe != handover) || (oe && !commit_close_old(oe, oe == handover ? expect : 0))) {
             if (fresh) {
                 dbreg_unlink(rv, z);
                 free(z);
@@ -4478,11 +4487,11 @@ out:
 
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed) {
-    return dbreg_commit_x(view, name, entry, created, source_id, serial, digest, shadowed, NULL, NULL);
+    return dbreg_commit_x(view, name, entry, created, source_id, serial, digest, shadowed, NULL, 0);
 }
 
 int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,
-                          const zone_db_entry_t *old, const zone_version_t *copied) {
+                          const zone_db_entry_t *old, uint64_t copied) {
     return dbreg_commit_x(view, name, entry, true, source_id, serial, digest, shadowed, old, copied);
 }
 
@@ -6623,7 +6632,8 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t
     size_t n = 0;
     burst_yield_t by = BURST_YIELD_INIT;
     for (size_t b = 0; b < rv->nb; b++) {
-        for (dbreg_zone_t *z = rv->tab[b]; z; z = z->next) {
+        for (dbreg_zone_t *z = rv->tab[b], *next; z; z = next) {
+            next = z->next;                                              /* (round 3 review, L2: store_unhide_locked() below can retire z, and free it at once when no retire node can be made) */
             if (!dbreg_zone_known(z)) continue;
             burst_yield(&by);
             bool by_cfg = view_cfg_has(vc, z->name);
@@ -6769,7 +6779,7 @@ static void dplan_apply(dplan_t *p) {
         p->unhide[i]->shadow_by = DBREG_SH_NONE;
         if ((p->unhide[i]->kind & ZDIR_K_STORED) && zdir_entry(p->unhide[i]) && p->vname) {
             dbreg_view_t *rv = dbreg_view_get(p->vname, false);
-            if (rv) store_unhide_locked(rv, p->unhide[i]);       /* (round 3: the room was made by dplan_finish()) */
+            if (rv) store_unhide_locked(rv, p->unhide[i]);       /* (round 3: dplan_finish() tried to make the room; with none the zone leaves memory) */
         }
     }
     for (size_t i = 0; i < p->nadd; i++) {
@@ -6799,8 +6809,9 @@ static bool dplan_finish(dplan_t *p) {
         if (!zdir_tick_make(p->dir, p->full_tick, p->rem, p->nrem, p->add, p->nadd, &p->tick)) return false;
         p->tick_set = true;
     }
-    /* (round 3) the zones of the store that come back go into the attach table: its room too, before anything changes */
-    if (p->nst_unhide && dbdir() && !dbdir()->attach_reserve(p->nst_unhide)) return false;
+    /* (round 3) the zones of the store that come back go into the attach table: room is made for them here, before anything changes.  Best effort (review L3): no room is not a failure of the
+     * plan (it would stop the publication of every view); store_unhide_locked() takes the zone out of memory when the table has no room, and a query attaches it from the store. */
+    if (p->nst_unhide && dbdir()) (void)dbdir()->attach_reserve(p->nst_unhide);
     return zdir_reserve(p->dir, p->nadd);
 }
 

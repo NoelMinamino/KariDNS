@@ -3614,11 +3614,28 @@ static void test_st_bad_id(void) {
     memset(&x, 0, sizeof(x));
     const unsigned b0 = g_st_bad_ids;
     CHECK(st_man_add(&x, 0, "z0.test.", KDB_ZK_PRIMARY, false, 0, 0, false, 0, 0) == 0);
+    CHECK_MSG(x.st.skipped == 1 && x.st.nskip_names == 1, "the zone is counted as skipped (MANIFEST_END, the line of the pass): %llu, %u names", (unsigned long long)x.st.skipped, (unsigned)x.st.nskip_names);   /* (review N2) */
     CHECK(st_ch_add(&x, -1, KDB_CH_UPSERT, "z1.test.", KDB_ZK_PRIMARY, false, 0, 0, 0, false, 0) == 0);
     CHECK(st_ch_add(&x, 0, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0) == 0);
     CHECK_MSG(g_st_bad_ids == b0 + 3 && x.st.entries == 0 && x.n_zones == 0 && x.enc.len == 0,
               "the bad ids: counted %u (want 3), entries %llu, zones %llu, bytes encoded %zu", g_st_bad_ids - b0, (unsigned long long)x.st.entries, (unsigned long long)x.n_zones, x.enc.len);
     CHECK(!st_bad_id(1, "ok.test."));
+    /* (review L5) the other messages: a zone with such an id is not read into the list of the zones of a stream, and a ZONE_HOLD for it is not sent (the Backend refuses both) */
+    struct lio *dio = calloc(1, sizeof(*dio));
+    CHECK(dio != NULL);
+    if (dio) {
+        db_zone_row_t zr;
+        memset(&zr, 0, sizeof(zr));
+        zr.id = 0;
+        zr.name = "z2.test.";
+        x.io = dio;
+        const unsigned b1 = g_st_bad_ids;
+        CHECK(zone_cb(&x, &zr) == 0 && x.nz == 0 && x.zones == NULL);
+        CHECK(send_zone_hold(&x, -4, "z3.test.", KDB_HOLD_KEEP) == 0 && x.enc.len == 0);
+        CHECK_MSG(g_st_bad_ids == b1 + 2, "the zone of the list and the hold are counted: %u (want 2)", g_st_bad_ids - b1);
+        x.io = NULL;
+        free(dio);
+    }
 }
 
 static void test_signer_waiting_set(void) {

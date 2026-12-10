@@ -436,6 +436,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         z->view = (uint16_t)V(1).u;
         gname(z->name, &V(2));
         z->source_id = (int64_t)V(3).u;
+        if (z->source_id <= 0) FAIL(why, wl, KDB_E_RANGE, "ZONE_BEGIN: a source id (tag 3) must be above 0");      /* (round 3 review, L5: as MANIFEST and CHANGES; the store's record of a zone without an id matches any source) */
         z->zone_kind = (uint8_t)V(4).u;
         z->serial = (uint32_t)V(5).u;
         z->flags = (uint32_t)V(6).u;
@@ -528,6 +529,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.zone_failed.view = (uint16_t)V(1).u;
         gname(m->u.zone_failed.name, &V(2));
         m->u.zone_failed.source_id = (int64_t)V(3).u;
+        if (m->u.zone_failed.source_id < 0) FAIL(why, wl, KDB_E_RANGE, "ZONE_FAILED: negative source id");        /* (0: the failure of a request for a zone the database may not have, fetch_fail()) */
         m->u.zone_failed.reason = gstr(&V(4));
         if (V(5).present) {
             if (V(5).u == 0) FAIL(why, wl, KDB_E_RANGE, "ZONE_FAILED: request id 0");
@@ -538,6 +540,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.zone_delete.view = (uint16_t)V(1).u;
         gname(m->u.zone_delete.name, &V(2));
         m->u.zone_delete.source_id = (int64_t)V(3).u;
+        if (m->u.zone_delete.source_id < 0) FAIL(why, wl, KDB_E_RANGE, "ZONE_DELETE: negative source id");        /* (0: a delete by name, WP7b) */
         break;
     case KDB_T_PROFILE:
         m->u.profile.name = gstr(&V(1));
@@ -554,6 +557,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.zone_hold.view = (uint16_t)V(1).u;
         gname(m->u.zone_hold.name, &V(2));
         m->u.zone_hold.source_id = (int64_t)V(3).u;
+        if (m->u.zone_hold.source_id <= 0) FAIL(why, wl, KDB_E_RANGE, "ZONE_HOLD: a source id (tag 3) must be above 0");
         m->u.zone_hold.state = (uint8_t)V(4).u;
         break;
     case KDB_T_AUTO_STATUS:
@@ -670,7 +674,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
             uint32_t k = 0;
             kdb_manifest_entries(m, &it);
             while (kdb_manifest_entries_next(&it, &en)) k++;
-            if (k != nrep) FAIL(why, wl, KDB_E_RANGE, "MANIFEST.ENTRY: a source id (tag 1) must be above 0");
+            if (k != nrep) FAIL(why, wl, KDB_E_RANGE, "MANIFEST.ENTRY: an entry that cannot be read, or whose source id (tag 1) is not above 0");
         }
         break;
     case KDB_T_MANIFEST_END: {

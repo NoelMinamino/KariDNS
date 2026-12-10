@@ -1379,6 +1379,78 @@ static int run_mode(const char *mode) {
         wait_retired();
         CHECK(!in_memory("sm4.test.") && dbreg_lookup_entry("default", "sm4.test.") == NULL);
     }
+    /* -- (review L1) an element of the store that the queue of the heap index holds (a bug) is not set aside for the heap directory's new element: the end of the queue and the drain of the waiting
+     *    elements would both retire it (a double free, and an element left in the attach table).  The change of kind is refused, as for an element without data: the zone keeps its primary. */
+    {
+        batch_begin(a[0], &e, 9101, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "sm9.test.", 5, 0, 191);
+        batch_end(a[0], &e, &mainc, 9101, 1, 0);
+        zref_t z9;
+        CHECK(in_memory("sm9.test.") && zref_of("sm9.test.", &z9) && z9.zid != ZREF_NOZID && dbdir()->attach_get(z9.zid) != NULL);
+        CHECK(dbreg_test_queue_elem("default", "sm9.test."));
+        batch_begin(a[0], &e, 9102, KDB_BATCH_DIFF);
+        send_secondary(a[0], &e, "sm9.test.", 191);
+        batch_end(a[0], &e, &mainc, 9102, 1, 0);
+        zone_db_entry_t *pe9 = dbreg_lookup_entry("default", "sm9.test.");
+        const bool kept9 = dbdir()->attach_get(z9.zid) == z9.el;               /* (still the registered element: not set aside, not marked DELETED) */
+        CHECK_MSG(pe9 && !pe9->is_secondary && kept9 && !(dbreg_test_flags("default", "sm9.test.") & ZDIR_F_DELETED),
+                  "a queued element of the store was replaced: entry %d, secondary %d, the element kept %d, flags %#x", pe9 != NULL, pe9 && pe9->is_secondary, kept9,
+                  (unsigned)dbreg_test_flags("default", "sm9.test."));
+        snapshot_apply_db_delta();                                           /* (before the fix: the queue's end retired the element, and the drain of the waiting ones retired it again) */
+        wait_retired();
+        CHECK(in_memory("sm9.test.") && dbdir()->attach_get(z9.zid) != NULL);
+        CHECK(dbreg_delete("default", "sm9.test.", 191) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+        CHECK(!in_memory("sm9.test.") && dbdir()->attach_get(z9.zid) == NULL);
+    }
+    /* -- (review L7) the copy of a primary's data that turns secondary is held to the limits of the configuration (as a restart holds a stored copy): a zone over max-records 1 is not kept, the
+     *    secondary answers when its first transfer is done (before: it served the copy now, and a restart made the stored copy KNOWN and the zone empty) */
+    {
+        batch_begin(a[0], &e, 9103, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "sm10.test.", 5, 0, 192);
+        batch_end(a[0], &e, &mainc, 9103, 1, 0);
+        CHECK(in_memory("sm10.test."));
+        cfg.zv.max_records = 1;
+        cfg.zv.set |= ZV_MAX_RECORDS;
+        batch_begin(a[0], &e, 9104, KDB_BATCH_DIFF);
+        uint8_t dg10[KDB_DIGEST_LEN];
+        memset(dg10, 0xCD, sizeof(dg10));
+        kdb_enc_begin(&e, KDB_T_ZONE_BEGIN);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "sm10.test."); kdb_enc_i64(&e, 3, 192); kdb_enc_u8(&e, 4, KDB_ZK_SECONDARY);
+        kdb_enc_u32(&e, 5, 0); kdb_enc_u32(&e, 6, 0); kdb_enc_u64(&e, 7, 0); kdb_enc_bytes(&e, 8, dg10, sizeof(dg10));
+        kdb_enc_str(&e, 9, "masters { 192.0.2.1; };");
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        kdb_enc_begin(&e, KDB_T_ZONE_END);
+        kdb_enc_u64(&e, 1, 0);
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        kdb_enc_begin(&e, KDB_T_BATCH_END);
+        kdb_enc_u64(&e, 1, 9104); kdb_enc_u32(&e, 2, 1); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        int st10 = -1;
+        char why10[200] = "";
+        while (ch_next(&mainc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {
+            if (m.type == KDB_T_ZONE_RESULT) {
+                st10 = m.u.zone_result.status;
+                snprintf(why10, sizeof(why10), "%.*s", (int)m.u.zone_result.reason.len, m.u.zone_result.reason.p ? m.u.zone_result.reason.p : "");
+            }
+        }
+        cfg.zv.set &= ~ZV_MAX_RECORDS;
+        cfg.zv.max_records = 0;
+        snapshot_apply_db_delta();
+        zone_db_entry_t *ne10 = dbreg_lookup_entry("default", "sm10.test.");
+        const zone_version_t *v10 = ne10 ? atomic_load(&ne10->rcu.active) : NULL;
+        const zone_x_t *x10 = ne10 ? zone_x(ne10) : NULL;
+        CHECK_MSG(ne10 && ne10->is_secondary && (!v10 || !v10->image || v10->image->n_rrs == 0) && !(x10 && atomic_load(&x10->xfr_take_any_serial)),
+                  "the copy of a primary over the secondary's max-records was kept (result %d, \"%s\"): secondary %d, RRs %u, any serial %d", st10, why10, ne10 && ne10->is_secondary,
+                  v10 && v10->image ? (unsigned)v10->image->n_rrs : 0u, x10 && atomic_load(&x10->xfr_take_any_serial));
+        CHECK(dbreg_delete("default", "sm10.test.", 192) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+    }
     /* -- (round 3, EXTRA-1) the same change while the primary is being changed.  1: an UPDATE holds the primary's writer lock between the copy and the commit: the commit is put off (before:
      *    the old entry was left open when its lock was busy, and an UPDATE then went into an entry that goes, told NOERROR); 2: an UPDATE published a new version of the primary after the
      *    copy: the commit is refused and the secondary is made again from the new version (serial 6, not 5) */
@@ -2135,7 +2207,12 @@ static int run_mode(const char *mode) {
         release_zone_snapshot(s);
         CHECK(mem && mem->is_catalog_member);
         catalog_member_id_t *none = calloc(1, sizeof(*none));
+        /* (review L3) the room in the attach table that the plan asks for first is best effort: with none, the change is published all the same (before: the plan failed, and so did every change
+         * of every view, for as long as the table could not grow) and the zone is attached by store_unhide_locked() or, with no room there either, leaves memory */
+        db_store_test_attach_reserve_fail = 1;
         CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL);   /* (the member leaves) */
+        CHECK(db_store_test_attach_reserve_fail == 0);                       /* (the plan asked for the room, and was refused) */
+        db_store_test_attach_reserve_fail = 0;
         s = acquire_retained_zone_snapshot();
         const zdir_elem_t *hx = zdir_find_exact(snapshot_find_view(s, "default"), "cm1.test.");          /* (the index of the heap directory alone) */
         const bool hx_stored = hx && (hx->kind & ZDIR_K_STORED);

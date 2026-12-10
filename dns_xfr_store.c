@@ -65,6 +65,7 @@ static struct {
   _Atomic int64_t nospc_logged_ms, unstorable_logged;
   _Atomic int64_t unbulk_logged_ms;                   /* 0.7: the last line about a write put off for the end of an unlogged fill (xs_unbulk()) */
   _Atomic bool retry_want;                            /* ... a write was put off: the restore thread makes a pass once the end is on disk */
+  _Atomic bool retry_pace;                            /* ... a put off write found a transfer running (is_transferring): the next pass waits a second (pass_run()) */
   _Atomic uint64_t put_off;                           /* the writes put off so */
   /* the start's figures */
   _Atomic uint64_t s_restored, s_expired, s_file, s_none;
@@ -1100,7 +1101,24 @@ static uint64_t pass_run(bool *snap_deferred) {
     zone_db_entry_t *e = retry[i];
     zone_x_t *const x = zone_x(e);
     const int outcome = x ? atomic_exchange_explicit(&x->xfr_store_retry, 0, memory_order_acq_rel) : 0;
-    if (outcome != 0) after_refresh_pinned(st, (uint16_t)vid, e, outcome, atomic_load_explicit(&x->xfr_store_retry_at, memory_order_relaxed));
+    if (outcome == 0) continue;
+    /* (review L6) as the one writer of the entry, like the end of a refresh (is_transferring): a transfer that runs would install a newer version and write it while this one pins the version
+     * it had before it, and this write would land after it and put the older copy (and XFR_SF_ANY_SERIAL) back.  A transfer that runs: the write is put back (unless a newer one was
+     * put off since), and the next pass is a second later, not at once (the transfer takes as long as it takes) */
+    bool idle = false;
+    if (!atomic_compare_exchange_strong_explicit(&e->is_transferring, &idle, true, memory_order_acq_rel, memory_order_relaxed)) {
+      int none = 0;
+      (void)atomic_compare_exchange_strong_explicit(&x->xfr_store_retry, &none, outcome, memory_order_acq_rel, memory_order_relaxed);
+      atomic_store_explicit(&X.retry_pace, true, memory_order_relaxed);
+      if (!atomic_exchange_explicit(&X.retry_want, true, memory_order_acq_rel)) {
+        pthread_mutex_lock(&X.mu);
+        pthread_cond_broadcast(&X.cv);
+        pthread_mutex_unlock(&X.mu);
+      }
+      continue;
+    }
+    after_refresh_pinned(st, (uint16_t)vid, e, outcome, atomic_load_explicit(&x->xfr_store_retry_at, memory_order_relaxed));
+    atomic_store_explicit(&e->is_transferring, false, memory_order_release);
   }
   free(retry);
   /* The GC judges the copies against this pass's snapshot (cur) and the catalogs' xfr_refreshed read during the walk.  A snapshot published since (a catalog's refresh
@@ -1139,7 +1157,7 @@ static void *restore_thread(void *arg) {
   while (!X.stop) {
     if (X.req_gen == X.done_gen && atomic_load_explicit(&X.retry_want, memory_order_acquire)) {
       /* (0.7: writes were put off for the end of an unlogged fill: a pass once it is on disk, looked at every second) */
-      if (st && !store_bulk_pending(st)) {
+      if (st && !store_bulk_pending(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
         atomic_store_explicit(&X.retry_want, false, memory_order_relaxed);
         X.req_gen++;
         continue;
@@ -1345,7 +1363,10 @@ void xfr_store_db_handover(zone_db_entry_t *e) {
     }
     return;
   }
-  after_refresh_pinned(st, (uint16_t)vid, e, XFR_OUT_TRANSFERRED, now);
+  /* (review L6) the copy is written only while it is what the zone holds: a transfer that came in since the commit (the first refresh is at once) cleared xfr_take_any_serial and wrote the
+   * masters' version with its own end; this write would be the older one (and, with the flag, a copy that takes any serial again after a restart) */
+  const zone_x_t *const hx = zone_x(e);
+  if (hx && atomic_load_explicit(&hx->xfr_take_any_serial, memory_order_acquire)) after_refresh_pinned(st, (uint16_t)vid, e, XFR_OUT_TRANSFERRED, now);
   atomic_store_explicit(&e->is_transferring, false, memory_order_release);
 }
 

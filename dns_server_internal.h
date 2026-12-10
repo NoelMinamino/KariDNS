@@ -1474,10 +1474,10 @@ void view_clear_dir(view_snapshot_t *view);
 #define DBREG_COMMIT_BUSY (-4)
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed);
-/* round 3 EXTRA-1: the commit of a new entry (a database secondary) that has a copy of the data of `old`, the zone's entry until now (a primary of the database): `copied` is the version of old that
- * was copied.  old is closed to UPDATEs (as an eviction closes it) only if it still has that version; DBREG_COMMIT_BUSY otherwise.  As dbreg_commit() with created = true. */
+/* round 3 EXTRA-1: the commit of a new entry (a database secondary) that has a copy of the data of `old`, the zone's entry until now (a primary of the database): `copied` is the publication order (publish_order, never 0 for a
+ * version that was published) of the version of old that was copied.  old is closed to UPDATEs (as an eviction closes it) only if it still has that version; DBREG_COMMIT_BUSY otherwise.  As dbreg_commit() with created = true. */
 int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,
-                          const zone_db_entry_t *old, const zone_version_t *copied);
+                          const zone_db_entry_t *old, uint64_t copied);
 /* 0.7 M3: the image of a body that nobody waits for goes to the store alone (dns_snapshot_rcu.c): DBREG_STORE_ONLY, or DBREG_STORE_ENTRY (the caller installs an entry as before) */
 #define DBREG_STORE_ONLY 0
 #define DBREG_STORE_ENTRY 1

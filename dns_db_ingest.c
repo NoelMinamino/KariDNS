@@ -1207,25 +1207,43 @@ static void consumer_members(zone_db_entry_t *e, const char *view);
  * xfr_axfr_once: the primary's IXFR history is not the lineage of the masters) and takes it whatever its serial (xfr_take_any_serial, P1-B: the masters' serial may be smaller than
  * the primary's, RFC 1982 compares the serials of one history only).  A transfer that does not come: retry, then EXPIRE and serve-stale / secondary-stale-max as for any secondary.
  * With the store the copy is stored as the secondary's (xfr_store_db_handover() after the commit, XFR_SF_ANY_SERIAL), so that a restart before the first transfer answers from it
- * too.  The copy is made under old's writer lock; dbreg_commit_handover() refuses the commit when an UPDATE published another version of old after it.  Returns the version of old that was copied (NULL: none: no data, no SOA, no memory, old taken out of memory). */
-static const zone_version_t *handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
+ * too.  The copy is made under old's writer lock; dbreg_commit_handover() refuses the commit when an UPDATE published another version of old after it.  Returns the publication order of the version of old that was copied (review L4: not its address, which a freed
+ * version's successor can take again; 0: none: no data, no SOA, no memory, old taken out of memory). */
+static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
   pthread_mutex_lock(&old->writer_lock);
   const zone_version_t *cv = old->evicted ? NULL : atomic_load_explicit(&old->rcu.active, memory_order_acquire);
   const zone_image_t *img = cv ? cv->image : NULL;
+  const uint64_t order = cv ? atomic_load_explicit(&old->publish_order, memory_order_seq_cst) : 0;      /* (set by the publish, under the writer lock held here) */
   zone_image_soa_t nums;
   memset(&nums, 0, sizeof(nums));
   const uint32_t soa = img && img->n_rrs > 0 ? zone_image_apex_soa(img) : ZONE_IMAGE_NONE;
   void *copy = NULL;
   if (soa != ZONE_IMAGE_NONE && zone_image_soa(img, soa, NULL, 0, NULL, 0, &nums) == 0 && (copy = malloc(img->total_size)) != NULL) memcpy(copy, img, img->total_size);
   const size_t len = copy ? img->total_size : 0;
+  const bool had_data = img && img->n_rrs > 0;
   pthread_mutex_unlock(&old->writer_lock);
+  /* (review L7) the copy is held to what a restart holds a stored copy of the secondary to (dns_xfr_store.c restore_do()): the rules of the zone and of every source, then the limits of the
+   * secondary as the configuration has them now (a primary may be bigger than max-records of a secondary).  One that fails is not kept: the zone answers when the first transfer is done, and
+   * does not answer now with what a restart would not serve.  (The image is read from the copy: the version of old may be retired once its lock is released.) */
+  char refused[96] = "";
+  if (copy) {
+    const zone_image_t *ci = copy;
+    const zone_image_policy_t pol = { ne->domain, nums.serial, UINT64_MAX, 0, 0, 0, true, (ci->flags & ZONE_IMAGE_F_TINYDNS) != 0, true };
+    int gr = zone_image_check_policy(copy, len, &pol, refused, sizeof(refused));
+    if (gr == 0) gr = zone_limits_gate_image(ne, ci, "the data of the primary the zone was");       /* (logged by it) */
+    if (gr != 0) {
+      if (!refused[0]) snprintf(refused, sizeof(refused), "%s", gr == -2 ? "out of memory checking the limits" : "over a limit of the configuration");
+      free(copy);
+      copy = NULL;
+    }
+  }
   zone_version_t *ver = copy ? zone_version_new_ext((zone_image_t *)copy, dns_alloc_size(copy, len), NULL, NULL) : NULL;      /* (the version frees the copy with free()) */
   if (!ver) {
     free(copy);
-    if (cv && img && img->n_rrs > 0)
+    if (had_data)
       syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') becomes a secondary: its data as a primary could not be kept (%s); it answers when the first transfer is done", ne->domain,
-             zone_vname(ne), soa == ZONE_IMAGE_NONE ? "no SOA at the apex" : "out of memory");
-    return NULL;
+             zone_vname(ne), refused[0] ? refused : soa == ZONE_IMAGE_NONE ? "no SOA at the apex" : "out of memory");
+    return 0;
   }
   xfr_eff_t eff;
   rcu_aux_read_lock();
@@ -1253,7 +1271,7 @@ static const zone_version_t *handover_copy(zone_db_entry_t *ne, zone_db_entry_t 
   syslog(LOG_NOTICE, "[DB] zone '%s' (view '%s') becomes a secondary: it answers with the data it had as a primary (serial %u) until the first transfer from its masters (asked at once, AXFR, "
          "taken whatever its serial)",
          ne->domain, zone_vname(ne), nums.serial);
-  return cv;
+  return order;
 }
 
 #define HANDOVER_TRIES 50                                 /* (round 3 EXTRA-1: an UPDATE of the old entry between the copy and the commit: copied again, 2 ms apart, then the loader sends it again) */
@@ -1265,7 +1283,7 @@ static void job_execute_secondary(ing_job_t *j) {
   zone_db_entry_t *entry = dbreg_lookup_entry(j->view_name, j->zone);
   zone_db_entry_t *prim = NULL;                           /* (round 3, EXTRA-1) the primary of the database that this secondary replaces, held while its data is copied */
   bool created = false, restored = false;
-  const zone_version_t *copied = NULL;
+  uint64_t copied = 0;                                    /* (the publication order of the version of prim that was copied, handover_copy(); 0: none) */
   if (entry) {
     const zone_config_t *oc = atomic_load_explicit(&entry->dbcfg, memory_order_acquire);
     /* the zone was a primary, or a SLAVE became a CONSUMER (or back): a new entry replaces it */
@@ -1319,7 +1337,7 @@ again:
     /* (round 3, EXTRA-1) the entry it replaces is being changed (an UPDATE holds its writer lock, or published a version after the copy): nothing changed; copied and tried again, a few times */
     free_zone_db_entry(entry);
     entry = NULL;
-    copied = NULL;
+    copied = 0;
     restored = false;
     if (++tries < HANDOVER_TRIES) {
       usleep(2000);

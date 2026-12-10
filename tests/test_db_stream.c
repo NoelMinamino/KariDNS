@@ -63,7 +63,7 @@ static void zb_required(kdb_enc_t *e, uint16_t view, const char *name, uint64_t 
     memset(dig, 0xAB, sizeof(dig));
     kdb_enc_u16(e, 1, view);
     kdb_enc_name(e, 2, name);
-    kdb_enc_i64(e, 3, -5);
+    kdb_enc_i64(e, 3, 5);
     kdb_enc_u8(e, 4, KDB_ZK_PRIMARY);
     kdb_enc_u32(e, 5, 2024010101u);
     kdb_enc_u32(e, 6, KDB_ZF_PRESIGNED | KDB_ZF_IMAGE);
@@ -350,7 +350,7 @@ static void test_roundtrip_loader(void) {
                 case 1: CHECK(m->type == KDB_T_INVENTORY_REQ); break;
                 case 2: CHECK(m->u.batch_begin.batch_id == 7 && m->u.batch_begin.kind == KDB_BATCH_FULL && m->u.batch_begin.change_seq == 99); break;
                 case 3: CHECK(m->u.profile.name.len == 7 && m->u.profile.settings.len == 37 && m->u.profile.settings.p[27] == '\n'); break;
-                case 4: CHECK(m->u.zone_begin.view == 2 && m->u.zone_begin.source_id == -5 && m->u.zone_begin.rr_count == 4);
+                case 4: CHECK(m->u.zone_begin.view == 2 && m->u.zone_begin.source_id == 5 && m->u.zone_begin.rr_count == 4);
                     CHECK_STR(m->u.zone_begin.name, ZN);
                     CHECK(m->u.zone_begin.serial == 2024010101u && m->u.zone_begin.flags == (KDB_ZF_PRESIGNED | KDB_ZF_IMAGE) && m->u.zone_begin.image_size == IMG_SZ);
                     CHECK(m->u.zone_begin.digest[0] == 0xAB && m->u.zone_begin.digest[31] == 0xAB);
@@ -2805,6 +2805,21 @@ static void test_store_proto(void) {
         CHECK_RC(bad == 0 ? "an upsert with source id 0" : "an upsert with source id -1", dec_loader(&e, &m, why), KDB_E_TLV_MISSING);
         kdb_enc_reset(&e); ms_changes_hdr(&e, 7, 0, 1, 0, NULL); ms_entry(&e, bad, KDB_CH_DELETE, NULL, -1, 0); kdb_enc_end(&e);
         CHECK_RC(bad == 0 ? "a delete with source id 0" : "a delete with source id -1", dec_loader(&e, &m, why), KDB_E_TLV_MISSING);
+    }
+    /* (round 3 review, L5) the same for the other messages that name a zone by its source id: a ZONE_BEGIN and a ZONE_HOLD with an id that is not above 0 are refused (a body with no id would put a
+     * record in the store that matches any source); ZONE_FAILED and ZONE_DELETE take 0 (a request for a zone the database may not have, a delete by name) and refuse a negative id */
+    for (int64_t bad = 0; bad >= -1; bad--) {
+        uint8_t dgb[KDB_DIGEST_LEN];
+        memset(dgb, 0xCD, sizeof(dgb));
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_BEGIN); kdb_enc_u16(&e, 1, 1); kdb_enc_name(&e, 2, "b.test."); kdb_enc_i64(&e, 3, bad); kdb_enc_u8(&e, 4, KDB_ZK_SECONDARY);
+        kdb_enc_u32(&e, 5, 0); kdb_enc_u32(&e, 6, 0); kdb_enc_u64(&e, 7, 0); kdb_enc_bytes(&e, 8, dgb, sizeof(dgb)); kdb_enc_str(&e, 9, "masters { 192.0.2.1; };"); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "ZONE_BEGIN with source id 0" : "ZONE_BEGIN with source id -1", dec_loader(&e, &m, why), KDB_E_RANGE);
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_HOLD); kdb_enc_u16(&e, 1, 1); kdb_enc_name(&e, 2, "h.test."); kdb_enc_i64(&e, 3, bad); kdb_enc_u8(&e, 4, KDB_HOLD_KEEP); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "ZONE_HOLD with source id 0" : "ZONE_HOLD with source id -1", dec_loader(&e, &m, why), KDB_E_RANGE);
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_FAILED); kdb_enc_u16(&e, 1, 1); kdb_enc_name(&e, 2, "f.test."); kdb_enc_i64(&e, 3, bad); kdb_enc_str(&e, 4, "no such zone"); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "ZONE_FAILED with source id 0" : "ZONE_FAILED with source id -1", dec_loader(&e, &m, why), bad == 0 ? KDB_OK : KDB_E_RANGE);
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_DELETE); kdb_enc_u16(&e, 1, 1); kdb_enc_name(&e, 2, "d.test."); kdb_enc_i64(&e, 3, bad); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "ZONE_DELETE with source id 0" : "ZONE_DELETE with source id -1", dec_loader(&e, &m, why), bad == 0 ? KDB_OK : KDB_E_RANGE);
     }
     kdb_enc_reset(&e); ms_changes_hdr(&e, 7, 0, 1, 0, NULL); kdb_enc_end(&e);
     CHECK_RC("CHANGES without entries", dec_loader(&e, &m, why), KDB_OK);

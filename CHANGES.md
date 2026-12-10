@@ -451,14 +451,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   - `dns_db_ingest.c`: a take from the warm list (hot list, pinned zones) moves no entries (was a move of the whole list per take).
   - `karidns-dbloader`: `signer-wait no` holds nothing under the store protocol (the zones of the signer were still put off and sent with `KDB_EF_HOLD`); a summary fetch refuses what the body
     refuses (cryptokeys without `PRESIGNED=1`, a metadata the conversion refuses such as `ENABLE-LUA-RECORDS=1`, an unknown or unusable `X-KARIDNS-PROFILE`).
-  - Review of round 3 (M1, M2, L1, L2, L3 and nits): a primary of the store that is in memory and turns secondary (or another kind the store does not keep) leaves the attach table and the
+  - Registry, warm list, scrub: a primary of the store that is in memory and turns secondary (or another kind the store does not keep) leaves the attach table and the
     registry as a delete of the store takes it, and the new entry is a new element of the heap directory (before: the element of the store was queued for the heap index while it was still in
     the attach table, and a delete or a detach freed it there); the warm list is two queues in the order of the list, the hot items and the others, so a take is O(1) and nothing scans the hot
     items that wait at the gate (before: every take behind them and every pass of the ingest thread looked at all of them); the batch summary that the store refuses is no verdict on the zone
     (the fetch on its way, the record and the last result stay as they are); a version the store could not take while the zone is in memory from the store is answered without "out of memory"
     and leaves the zone's last result alone (`DBREG_COMMIT_KEPT`); the scrub looks at an index slot again holding the writer mutex, so a second writer is no false broken index and no repair;
     the log line of the reserve says the zones of the rounded reserve; a summary fetch that runs out of memory reading the profiles says so in the log.
-  - Follow-up of that review (Low 1-3, Nit 1): the element of the store that the new heap element replaces stays in the attach table, out of the registry, until the delta (or full rebuild)
+  - The element of the store that the new heap element replaces stays in the attach table, out of the registry, until the delta (or full rebuild)
     that publishes the new element, and is retired right after it (at once when the zone is deleted, its view leaves or the registry is reset): the zone answers with its old data in that
     window instead of "no such zone", no detach, eviction or image-loss path takes the waiting element, and an UPDATE of the old entry in the window is told to try again; the test counter of
     the warm list counts what the queue compaction and the drop at the high water mark look at or move (the O(1) checks could not fail before); the scrub test's first writer keeps its change
@@ -473,6 +473,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     parked for an attach the registry answered "resident"); no room: it leaves memory and is attached from its record when asked.  A zone of the store that a catalog member hid is never put
     in the index of the heap directory when the member goes (it was reachable there after a delete freed it).  The drops of the store defer an element that a bug queued for the heap index
     (logged, counted) instead of freeing it under the queue.  `karidns-dbloader` stream: a MANIFEST or CHANGES entry whose source id is not above 0 is refused (db-store#2).
+  - Hardening of the same changes: a ZONE_BEGIN or ZONE_HOLD whose source id is not above 0 is refused too (and a negative id in ZONE_FAILED or ZONE_DELETE), and the loader does not offer
+    such a zone; the zones it skips for that are counted in the `skipped` of MANIFEST_END and in the line of the pass.  The commit of a secondary that has a copy of its primary's data
+    compares the publication order of the version that was copied, not its address (a freed version's address can come back); the copy is held to the same rules and limits as a stored
+    copy at a restart, and one that fails them is not kept (the zone answers when the first transfer is done).  The write of that copy to the store is made as the one writer of the
+    entry (a write put off for a transfer that runs waits for it, one second apart) and is skipped when a transfer has replaced the copy meanwhile.  A zone that was hidden and is shown
+    again no longer reads its registry chain after the element may be freed (out of memory), room in the attach table for such zones is best effort (no room: the zone leaves memory, and
+    the delta is published all the same), and an element of the store that the index queue holds is not set aside for a replacement (it was retired twice).
 
 - **Database SQL hardening and migrations (0.7 review round 2)**:
   - PostgreSQL `db/karidns_ext.pgsql.sql`: all `SECURITY DEFINER` change-log, reload-request and version-prune trigger/helper functions in the data schema now schema-qualify their own tables and calls and pin `SET search_path = pg_catalog, pg_temp` (removing the data schema from `search_path` so a role with `CREATE` there cannot shadow `unnest()`/`upper()` under `SECURITY DEFINER`).

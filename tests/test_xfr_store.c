@@ -1759,10 +1759,28 @@ static int lifed1(void) {
       CHECK(store_delete_name(db_store_handle(), (uint16_t)xfr_store_vid(), z.name, strlen(z.name)) == 0);
       xfr_store_db_handover(he);
       CHECK(hx && atomic_load(&hx->xfr_store_retry) == XFR_OUT_TRANSFERRED);
+      /* (review L6) the pass that finds the entry held (the refresh still runs) writes nothing and puts the write back: the write is made as the one writer of the entry, or it could land after the
+       * newer version a transfer wrote, and put the copy of the primary (and XFR_SF_ANY_SERIAL) over it */
+      const xfr_store_counters_t h1 = ctr();
+      wait_pass();
+      CHECK_EQ(ctr().puts, h1.puts);
+      CHECK(!drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s));
+      CHECK(hx && atomic_load(&hx->xfr_store_retry) == XFR_OUT_TRANSFERRED && atomic_load(&he->is_transferring));
       atomic_store(&he->is_transferring, false);
       bool back = false;
       for (int i = 0; i < 500 && !(back = drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s)); i++) usleep(10000);
       CHECK(back && (s.flags & XFR_SF_ANY_SERIAL) && z.serial == 2026010110u);
+      CHECK(!atomic_load(&he->is_transferring) && hx && atomic_load(&hx->xfr_store_retry) == 0);
+      /* (review L6) a transfer that came in since the commit cleared xfr_take_any_serial and wrote its own version: the handover writes nothing over it */
+      CHECK(store_delete_name(db_store_handle(), (uint16_t)xfr_store_vid(), z.name, strlen(z.name)) == 0);
+      atomic_store(&hx->xfr_take_any_serial, false);
+      const xfr_store_counters_t h2 = ctr();
+      xfr_store_db_handover(he);
+      CHECK_EQ(ctr().puts, h2.puts);
+      CHECK(!drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s) && !atomic_load(&he->is_transferring));
+      atomic_store(&hx->xfr_take_any_serial, true);                        /* (as the life D2 below restores it) */
+      xfr_store_db_handover(he);
+      CHECK(drec("v1", XFR_K_DB_SLAVE, "ho.test.", &z, &s) && (s.flags & XFR_SF_ANY_SERIAL));
       nonstore("v1", "ho.test.", 512);
     }
   }

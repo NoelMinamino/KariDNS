@@ -1131,10 +1131,12 @@ static void fz_report(const fz_t *f, const uint16_t *views, size_t nv, char *out
 /* ------------------------------------------------------------------------------------------------------------- */
 
 static bool names_equal(const char *a, const char *b);
+static bool st_bad_id(int64_t id, const char *canon);
 
 static int zone_cb(void *ud, const db_zone_row_t *r) {
     ctx_t *x = ud;
     if (x->only_name && !(r->name && names_equal(r->name, x->only_name))) return 0;
+    if (x->io && st_bad_id(r->id, r->name)) return 0;      /* (round 3 review, L5: a stream that carries a zone with an id that is not above 0 is refused whole by the Backend (kdb_decode()); the zone is not offered, and the Backend never had it) */
     if (x->nz >= x->zcap) {
         size_t nc = x->zcap ? x->zcap * 2 : 256;
         zinfo_t *nzs = realloc(x->zones, nc * sizeof(*nzs));
@@ -3072,7 +3074,7 @@ static bool sigw_has(const vstate_t *vs, int64_t id) {
 /* 0.7 signer-wait without the store protocol: ZONE_HOLD for the zone (its database name, made canonical; one that cannot be is not the Backend's).  0, or -1 (the stream: x->io_error). */
 static int send_zone_hold(ctx_t *x, int64_t id, const char *name, uint8_t state) {
     char canon[DNS_NAME_TEXT_SIZE];
-    if (!name || !pdns_canonical_zone_name(name, canon)) return 0;
+    if (!name || !pdns_canonical_zone_name(name, canon) || st_bad_id(id, canon)) return 0;      /* (round 3 review, L5: the Backend refuses a hold with an id that is not above 0) */
     if (send_simple_header(x) != 0 || kdb_enc_begin(&x->enc, KDB_T_ZONE_HOLD) != 0 || kdb_enc_u16(&x->enc, 1, x->view) != 0 || kdb_enc_name(&x->enc, 2, canon) != 0 ||
         kdb_enc_i64(&x->enc, 3, id) != 0 || kdb_enc_u8(&x->enc, 4, state) != 0 || kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0) {
         x->io_error = true;
@@ -3845,6 +3847,7 @@ static int st_man_flush(ctx_t *x) {
 /* (round 3, db-store#2) a domain whose id is not above 0 is not sent: the Backend's store names a zone of a source by its id (0 is "no id": a delete by name, or a record
  * that matches any source), and refuses such an entry (kdb_decode()).  Said in the log, the first few times. */
 static unsigned g_st_bad_ids;
+static void st_skip_note(ctx_t *x, const char *name, const char *why);
 static bool st_bad_id(int64_t id, const char *canon) {
     if (id > 0) return false;
     if (++g_st_bad_ids <= 8)
@@ -3853,7 +3856,10 @@ static bool st_bad_id(int64_t id, const char *canon) {
 }
 
 static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, bool has_serial, uint32_t serial, uint8_t eflags) {
-    if (st_bad_id(id, canon)) return 0;
+    if (st_bad_id(id, canon)) {
+        st_skip_note(x, canon, "its domain id is not above 0");           /* (review N2: counted in MANIFEST_END's skipped, and in the line of the pass, like any zone the loader cannot send) */
+        return 0;
+    }
     if (st_man_open(x) != 0) return -1;
     const uint8_t fl = (uint8_t)((stamped ? KDB_EF_STAMPED : 0) | eflags);          /* (eflags: KDB_EF_HOLD) */
     if (kdb_enc_nest_begin(&x->enc, 4) != 0 || kdb_enc_i64(&x->enc, 1, id) != 0 || kdb_enc_name(&x->enc, 2, canon) != 0 || kdb_enc_u8(&x->enc, 3, kind) != 0 ||
@@ -3952,7 +3958,7 @@ static void st_skip_note(ctx_t *x, const char *name, const char *why) {
 static void st_pass_log(ctx_t *x) {
     const char *vn = x->io->vnames[x->vslot];
     if (x->st.skipped)
-        lg(LOG_WARNING, "view '%s': %llu zone(s) are not offered to the Backend (a type or a name the loader cannot send), for example %s%s%s%s%s", vn,
+        lg(LOG_WARNING, "view '%s': %llu zone(s) are not offered to the Backend (a type, a name or an id the loader cannot send), for example %s%s%s%s%s", vn,
            (unsigned long long)x->st.skipped, x->st.skip_names[0], x->st.nskip_names > 1 ? ", " : "", x->st.nskip_names > 1 ? x->st.skip_names[1] : "",
            x->st.nskip_names > 2 ? ", " : "", x->st.nskip_names > 2 ? x->st.skip_names[2] : "");
     if (x->st.orphans)
