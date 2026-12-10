@@ -960,7 +960,7 @@ static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
 }
 
 /* UTF-8 (RFC 3629 4) as BIND 9.20 checks it (isc_utf8_valid): no overlong form, nothing above U+10FFFF; the surrogates pass */
-static size_t utf8_seq_len(const uint8_t *v, size_t n) {
+size_t dns_utf8_seq_len(const uint8_t *v, size_t n) {
     if (v[0] < 0x80) return 1;
     size_t l = (v[0] & 0xE0) == 0xC0 ? 2 : (v[0] & 0xF0) == 0xE0 ? 3 : (v[0] & 0xF8) == 0xF0 ? 4 : 0;
     if (l == 0 || n < l) return 0;
@@ -983,7 +983,7 @@ static const char *svcb_dohpath_check(const uint8_t *v, size_t n) {
     bool dns = false;
     for (size_t i = 0; i < n;) {
         if (v[i] >= 0x80) {
-            size_t l = utf8_seq_len(v + i, n - i);
+            size_t l = dns_utf8_seq_len(v + i, n - i);
             if (l == 0) return "dohpath is not UTF-8 (RFC 9461 5, RFC 3629)";
             i += l;
             continue;

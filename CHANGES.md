@@ -13,6 +13,13 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **Configuration: `dnstap { }` and `rate-limit { }` are strict, a second `dnstap { }` is an error** (0.7 review round 3): an option in the KariDNS
+  `dnstap { }` block that is not in the manual (`socket`, `socket-path`, `identity`, `version`, `queue-size` (or `queue_size`), `log-queries`, `log-responses`,
+  `auth-query`, `auth-response`, `require-connect`) is an error (a misspelt `socket` left dnstap enabled and doing nothing), and so is a block with no
+  `socket` (unless `dnstap-output unix` gives it). A second `dnstap { }` block, at the top level or in `options`, is an error (it replaced the
+  first one's settings in part). An unknown option in `rate-limit { }` is an error too (a misspelt limit stayed `0`, which is no limit at all);
+  only `qps-scale`, `min-table-size` and `max-table-size` are still accepted, with a warning. `options { database { alias-resolver } }` takes at
+  most 8 addresses, like `options` and `zone` (more were cut without a word). Run `karicheck conf` before the upgrade.
 - **Zone files: BIND's SVCB checks and the dohpath rules refuse the zone** (#431): an SVCB (not HTTPS) in AliasMode with SvcParams
   (`x SVCB 0 h.example. alpn=h2`; it loaded with no word), an SVCB of a DNS server (`_dns.<name>`) without `alpn`, or without `dohpath`
   when its alpn names HTTP, and a `dohpath` / `key7` that is not a relative URI template with the variable `dns` (RFC 9460 2.4.2, RFC 9461
@@ -431,6 +438,45 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Configuration, zone parsing and import (0.7 review round 3, PR 3)**:
+  - `match-clients`, `allow-transfer` and `allow-update`: a negated element inside a nested list or a named `acl` that is followed by another element
+    (`match-clients { lan; any; }` with `!192.0.2.9` in `lan`) makes the list `flat_narrower`, so the view is chosen by the list itself
+    (`aml_match()`: a negative match in a nested list is no match, `lib/dns/acl.c`) and not by the flat list, which denied the address first. A nested
+    list with nothing after it is the same in both and keeps the flat list. The flat list of such a list only denies more than BIND does, so it is
+    not `flat_inexact`: `allow-transfer` keeps it in the settings a secondary gets (no `none`), the settings text of a database zone is accepted, and an
+    `acl` like that can be used in `ecs-trusted-resolvers` and `acl-ceiling`. Only what the flat list would allow too much (a negated key, an `any` or a
+    negated element inside a negated list) is `flat_inexact`, as before.
+  - A second `rate-limit { }` block in a scope starts from the defaults for every field (`early-drop` stayed from the first block).
+  - `karicheck`: a SOA in the RFC 3597 `\#` form that gives the default TTL is no longer counted as a record without a TTL (`no_ttl_count`); the catalog
+    zone check reads the `version` TXT of a `\#` record from its octets; the NSEC type bitmap check holds every type of an owner (it cut them at 256).
+  - `karidns-zone import --signer`: the message of a concurrent change found by the COMMIT or the read of the zone generation names the zone (it was `Zone ''`).
+  - The singleton check (CNAME, DNAME, RESINFO) of `zone_image_check_policy()` and `validate_zone_singletons()` compares each RR once with the first of
+    its class instead of every pair: 1024 RRs of one owner whose RDATA overlap in the image made 3e10 octet comparisons, and an inbound transfer of any
+    number of identical CNAMEs n(n-1)/2 comparisons of two canonical RDATAs. The table is sized for the RRs of the owner (an owner with two CNAMEs does not
+    clear 4 KiB), and its hash starts from a number drawn once per process, so a loader cannot choose RRs that collide.
+- **dag, dnsqps and karidns-zone fixes (0.7 review round 3)**:
+  - `dag --hex`: the packet is sent as given, and what dag expects of the answer now follows it: the dig defaults (EDNS, a random client
+    COOKIE) and `+cookie` no longer apply, so an answer that echoes the COOKIE of the packet is taken (over UDP it was dropped as a
+    "Client COOKIE mismatch" until the timeout; over TCP it was marked `(bad)`), `+qr` shows the packet's own OPT record (none without
+    one), and a BADCOOKIE or BADVERS answer is shown instead of retried with a query built from the name (`. NS`) (RFC 7873 section 5.3).
+    With `+trace` / `+nssearch` only the `--hex` exchange takes its expectations from the packet: the queries built from
+    names (the priming query of `+trace`, the NS query of `+nssearch`) keep EDNS and the client COOKIE. The header flags and `-y` still apply to the packet.
+  - `dag`: text fields of an answer are escaped as dig 9.20 escapes them in every style (`+short`, `+multiline`, `+yaml`): the URI target
+    and the DOA media type as character-strings (they were printed raw, or with `?`), the SVCB / HTTPS `alpn` ids with `\\,`, `\\\\`,
+    `\"` and `\DDD`; a CAA tag that is not letters and digits (RFC 8659 section 4.1, refused by dig) is shown in the generic `\#` form.
+    The EDE EXTRA-TEXT prints control bytes and a NUL as `.` (as dig) and the whole text (a NUL ended it), in text and YAML. A control
+    byte that reaches a YAML single-quoted scalar is written `\DDD` (it broke the document). In YAML a C1 control character (U+0080..U+009F)
+    of the EDE text is written `\uXXXX` and a surrogate or U+FFFE / U+FFFF as `.` per octet (YAML 1.2 c-printable: a raw one made the
+    document invalid); the text mode prints them as dig does. A response that cannot be kept (out of memory) is now said once.
+  - `dag`: a zone transfer keeps one copy of each message of its own length, not a 64 KiB array per message (4096 messages took 270 MB;
+    2000 messages: maxrss 282 MB before, 10 MB after).
+  - `dag --replay`: a UDP answer larger than the 4096-octet buffer counts as failed with a warning, as over TCP and TLS (POSIX: MSG_TRUNC);
+    it was compared cut.
+  - `dnsqps --agents`: the sums of nanoseconds and octets of an agent's progress and result (latency, connect time, bytes) take any 64-bit
+    value and are added up saturating; a long run (2 Mqps at 2 ms passes 2^58 ns in about 20 hours) failed the agent and the run (exit 3).
+    The I/O path name of a result must be `[a-z0-9_-]`, and the reason of an agent's `ERR` is printed with every byte other than printable
+    ASCII as `?` (an agent could send escape sequences to the controller's terminal).
+  - `karidns-zone`: an input of exactly 64 MiB (`render`, `apply`, standard input) is read; it was refused as too large.
 - **WebAdmin server and UI fixes (0.7 review round 2)**:
   - `webadmin/lib/app.js`: `App.dummyHash()` now clears `this.dummy` if the scrypt hash promise rejects instead of caching a rejected 503 promise forever.
   - `webadmin/lib/config.js`: `parseConfig()` checks `Object.hasOwn(table, key)` so inherited prototype property names (e.g. `constructor = x`) are rejected as unknown options; `rate-login`, `rate-api` and `rate-write` now require a positive integer (`>= 1`) instead of accepting `0` (`Retry-After: Infinity`).

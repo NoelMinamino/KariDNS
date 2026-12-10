@@ -95,7 +95,7 @@ When dual servers are specified (`--server1` and `--server2`), or when single se
 `+tls-hostname=<name>`
 : The name the certificate must carry (and the SNI) instead of the `--server1` / `--server2` host, e.g. when the server is given by address.
 
-UDP answers are read on a connected socket (only from the server's address and port) and must carry the query's ID (RFC 5452 §9.1); another datagram is not taken for the answer. A TCP or DoT answer larger than the 4096-byte replay buffer, or cut short, counts as failed (a warning is printed once); it is never compared cut.
+UDP answers are read on a connected socket (only from the server's address and port) and must carry the query's ID (RFC 5452 §9.1); another datagram is not taken for the answer. A UDP, TCP or DoT answer larger than the 4096-byte replay buffer, or cut short, counts as failed (a warning is printed once); it is never compared cut (UDP: a datagram cut by the receive is seen by its MSG_TRUNC flag; on Windows the receive fails).
 
 `--server1-transport <udp|tcp|tls|doh>`
 : Force the transport protocol specifically for queries sent to `--server1`. Allows cross-transport differential testing (e.g., UDP vs. TCP validation on the same server).

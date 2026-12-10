@@ -884,6 +884,43 @@ static void print_option_hex_ascii(const uint8_t *data, uint16_t len) {
     printf("\")");
 }
 
+/* EDE EXTRA-TEXT (RFC 8914 section 2: UTF-8, not NUL-terminated: all len octets are text) as dig 9.20 prints it (checked against
+ * dig 9.20.30): printable ASCII and every valid UTF-8 sequence as they are, any other octet (a control, NUL, DEL) as '.'.  In YAML the
+ * text is a double-quoted scalar, so '"' and '\' are escaped there as well.  dig refuses a text that is not UTF-8 (malformed OPT
+ * option); dag shows the octets of no valid sequence as '.', so nothing reaches the terminal raw but whole UTF-8 characters.
+ * The text mode keeps dig's output for every valid sequence, C1 controls (U+0080..U+009F) included.  In YAML the document must stay
+ * valid (YAML 1.2 section 5.1, c-printable): a C1 control is written as the \uXXXX escape of a double-quoted scalar (section 5.7; U+0085
+ * too, as a raw one is a line break; U+2028 / U+2029 likewise, which YAML parsers fold as line breaks), and a surrogate (U+D800..U+DFFF, which dns_utf8_seq_len lets through as BIND does) or U+FFFE /
+ * U+FFFF, which no YAML stream may hold, is shown as '.' per octet. */
+static void print_ede_text(const uint8_t *d, size_t len, bool yaml) {
+    for (size_t i = 0; i < len;) {
+        size_t l = dns_utf8_seq_len(d + i, len - i);
+        if (l > 1) {
+            if (yaml) {
+                const uint32_t cp = l == 2 ? ((uint32_t)(d[i] & 0x1F) << 6) | (d[i + 1] & 0x3F)
+                                  : l == 3 ? ((uint32_t)(d[i] & 0x0F) << 12) | ((uint32_t)(d[i + 1] & 0x3F) << 6) | (d[i + 2] & 0x3F)
+                                           : 0x10000;
+                if ((cp >= 0x80 && cp <= 0x9F) || cp == 0x2028 || cp == 0x2029) {
+                    printf("\\u%04X", (unsigned)cp);
+                    i += l;
+                    continue;
+                }
+                if ((cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xFFFE || cp == 0xFFFF) {
+                    for (size_t k = 0; k < l; k++) putchar('.');
+                    i += l;
+                    continue;
+                }
+            }
+            fwrite(d + i, 1, l, stdout);
+            i += l;
+            continue;
+        }
+        unsigned char c = d[i++];
+        if (yaml && (c == '"' || c == '\\')) printf("\\%c", c);
+        else putchar(c >= 0x20 && c < 0x7f ? c : '.');
+    }
+}
+
 /* EDNS オプション 1 個を dig 9.20 と同じ形で出す。indent が ';' で始まれば通常表示、それ以外は YAML。 */
 void decode_and_print_edns_option(const uint8_t *pkt, size_t p,
                                          uint16_t code, uint16_t olen,
@@ -965,11 +1002,7 @@ void decode_and_print_edns_option(const uint8_t *pkt, size_t p,
         }
         uint16_t info_code = (d[0] << 8) | d[1];
         const char *msg = get_ede_error_string(info_code);
-        char ede_text[512];
         size_t tlen = olen - 2;
-        if (tlen >= sizeof(ede_text)) tlen = sizeof(ede_text) - 1;
-        memcpy(ede_text, &d[2], tlen);
-        ede_text[tlen] = '\0';
         /* codes dig has no name for are printed by number only */
         char named[96] = "";
         if (msg) snprintf(named, sizeof(named), " (%s)", msg);
@@ -977,12 +1010,14 @@ void decode_and_print_edns_option(const uint8_t *pkt, size_t p,
             printf("%sEDE:\n", indent);
             printf("%s  INFO-CODE: %u%s\n", indent, info_code, named);
             if (tlen > 0) {
-                char text_esc[1024];
-                yaml_double_quote_escape(ede_text, text_esc, sizeof(text_esc));
-                printf("%s  EXTRA-TEXT: \"%s\"\n", indent, text_esc);
+                printf("%s  EXTRA-TEXT: \"", indent);
+                print_ede_text(&d[2], tlen, true);
+                printf("\"\n");
             }
         } else if (tlen > 0) {
-            printf("%sEDE: %u%s: (%s)\n", indent, info_code, named, ede_text);
+            printf("%sEDE: %u%s: (", indent, info_code, named);
+            print_ede_text(&d[2], tlen, false);
+            printf(")\n");
         } else {
             printf("%sEDE: %u%s\n", indent, info_code, named);
         }

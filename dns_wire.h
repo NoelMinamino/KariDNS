@@ -575,6 +575,9 @@ int sig0_sign_packet(uint8_t *packet, size_t *packet_len, size_t max_len, sig0_k
 #define DNS_NAME_TEXT_SIZE 1025
 // 1 ラベル (len オクテット) を正規形で out に書く。書いた文字数、入りきらなければ (size_t)-1。NUL は付けない。
 size_t dns_label_to_text(const uint8_t *label, size_t len, char *out, size_t cap);
+// v[0..n) の先頭にある UTF-8 の 1 文字 (RFC 3629 §4、BIND 9.20 isc_utf8_valid と同じ: 冗長形と U+10FFFF 超は不可、サロゲートは可) の
+// オクテット数。ASCII は 1、正しい列でなければ 0。n は 1 以上。
+size_t dns_utf8_seq_len(const uint8_t *v, size_t n);
 // 表示形式の名前 (\X, \DDD を含んでよい) を正規形にする。末尾ドットの有無は入力に従う。
 // 戻り値は strlen(out)。不正なエスケープ、空ラベル、63 オクテット超のラベル、
 // 255 オクテット超の名前 (RFC 1035 §2.3.4)、バッファ不足なら (size_t)-1。

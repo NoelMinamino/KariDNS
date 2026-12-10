@@ -1,4 +1,4 @@
-.TH DAG\-REPLAY 1 "2026-11-24" "KariDNS" "KariDNS Manual"
+.TH DAG\-REPLAY 1 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag_replay.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag\-replay \- High-Performance DNS Traffic Replay and Differential Testing
@@ -147,9 +147,10 @@ address.
 .PP
 UDP answers are read on a connected socket (only from the server's address and
 port) and must carry the query's ID (RFC 5452 \[u00A7]9.1); another datagram is
-not taken for the answer. A TCP or DoT answer larger than the 4096-byte replay
-buffer, or cut short, counts as failed (a warning is printed once); it is never
-compared cut.
+not taken for the answer. A UDP, TCP or DoT answer larger than the 4096-byte
+replay buffer, or cut short, counts as failed (a warning is printed once); it is
+never compared cut (UDP: a datagram cut by the receive is seen by its MSG_TRUNC
+flag; on Windows the receive fails).
 .TP 8
 \fB\-\-server1\-transport <udp|tcp|tls|doh>\fR
 Force the transport protocol specifically for queries sent to

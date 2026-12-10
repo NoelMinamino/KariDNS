@@ -109,10 +109,12 @@ void dq_hist_add(dq_hist_t *h, uint64_t ns) {
     if (ns > h->max_ns) h->max_ns = ns;
 }
 
+uint64_t dq_sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
 void dq_hist_merge(dq_hist_t *d, const dq_hist_t *s) {
     for (size_t i = 0; i < DQ_HBUCKETS; i++) d->b[i] += s->b[i];
     d->count += s->count;
-    d->sum_ns += s->sum_ns;
+    d->sum_ns = dq_sat_add(d->sum_ns, s->sum_ns);
     if (s->min_ns < d->min_ns) d->min_ns = s->min_ns;
     if (s->max_ns > d->max_ns) d->max_ns = s->max_ns;
 }
@@ -143,7 +145,7 @@ void dq_counts_add(dq_counts_t *d, const dq_counts_t *s) {
     d->resets += s->resets;
     d->server_closes += s->server_closes;
     d->short_reads += s->short_reads;
-    d->conn_sum_ns += s->conn_sum_ns;
+    d->conn_sum_ns = dq_sat_add(d->conn_sum_ns, s->conn_sum_ns);
     d->conn_cnt += s->conn_cnt;
     if (s->conn_max_ns > d->conn_max_ns) d->conn_max_ns = s->conn_max_ns;
     d->completed += s->completed;
@@ -154,8 +156,8 @@ void dq_counts_add(dq_counts_t *d, const dq_counts_t *s) {
     d->foreign += s->foreign;
     d->send_errs += s->send_errs;
     d->recv_errs += s->recv_errs;
-    d->sent_bytes += s->sent_bytes;
-    d->recv_bytes += s->recv_bytes;
+    d->sent_bytes = dq_sat_add(d->sent_bytes, s->sent_bytes);
+    d->recv_bytes = dq_sat_add(d->recv_bytes, s->recv_bytes);
     for (int i = 0; i < DQ_NRCODE; i++) d->rcode[i] += s->rcode[i];
 }
 

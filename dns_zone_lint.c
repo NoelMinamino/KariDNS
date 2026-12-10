@@ -1107,33 +1107,73 @@ static int lint_nsec_name_kind(const zone_arena_t *a, const char *domain, const 
     return (!apex && lint_first_at(a, name, SIZE_MAX, lint_is_ns, NULL) >= 0) ? 1 : 0;
 }
 
-#define LINT_NSEC_TYPES 256
-static bool lint_type_in(const uint16_t *v, int n, uint16_t x) {
-    for (int i = 0; i < n; i++)
-        if (v[i] == x) return true;
-    return false;
+/* A set of RR types: the type bitmap of an NSEC can name any of the 65536 codes (RFC 4034 section 4.1.2), so no fixed-size list (a name used to
+ * be cut at 256 types, H5-2).  bits answers "is it in", v keeps the order of arrival (and what lint_tset_clear() has to reset). */
+typedef struct {
+    uint8_t *bits;       /* 8192 bytes */
+    uint16_t *v;
+    size_t n, cap;
+} lint_tset_t;
+
+static bool lint_tset_init(lint_tset_t *s) {
+    memset(s, 0, sizeof(*s));
+    s->bits = calloc(65536 / 8, 1);
+    return s->bits != NULL;
+}
+
+static void lint_tset_free(lint_tset_t *s) {
+    free(s->bits);
+    free(s->v);
+    memset(s, 0, sizeof(*s));
+}
+
+static bool lint_tset_has(const lint_tset_t *s, uint16_t ty) { return (s->bits[ty >> 3] >> (ty & 7)) & 1; }
+
+/* false: out of memory */
+static bool lint_tset_add(lint_tset_t *s, uint16_t ty) {
+    if (lint_tset_has(s, ty)) return true;
+    if (s->n == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 64;
+        uint16_t *nv = realloc(s->v, cap * sizeof(*nv));
+        if (!nv) return false;
+        s->v = nv;
+        s->cap = cap;
+    }
+    s->v[s->n++] = ty;
+    s->bits[ty >> 3] |= (uint8_t)(1u << (ty & 7));
+    return true;
+}
+
+static void lint_tset_clear(lint_tset_t *s) {
+    for (size_t i = 0; i < s->n; i++) s->bits[s->v[i] >> 3] = 0;   /* (the other types of that byte are in v too) */
+    s->n = 0;
 }
 
 /* the types the NSEC of `name` must list (RFC 4034 4.1.2): every type at the name, the NSEC and its RRSIGs included; at a delegation point
- * only NS, DS, NSEC and RRSIG (the rest there is glue or occluded, RFC 4035 2.3) */
-static int lint_nsec_types_at(const zone_arena_t *a, const char *name, bool cut, uint16_t *out) {
-    int n = 0;
-    for (long j = lint_at_from(a, name, 0, SIZE_MAX, NULL, NULL); j >= 0 && n < LINT_NSEC_TYPES; j = lint_at_from(a, name, (size_t)j + 1, SIZE_MAX, NULL, NULL)) {
+ * only NS, DS, NSEC and RRSIG (the rest there is glue or occluded, RFC 4035 2.3).  false: out of memory */
+static bool lint_nsec_types_at(const zone_arena_t *a, const char *name, bool cut, lint_tset_t *out) {
+    for (long j = lint_at_from(a, name, 0, SIZE_MAX, NULL, NULL); j >= 0; j = lint_at_from(a, name, (size_t)j + 1, SIZE_MAX, NULL, NULL)) {
         const uint16_t ty = a->records[j].type_code;
         if (ty == 0 || (cut && ty != 2 && ty != 43 && ty != 46 && ty != 47)) continue;
-        if (!lint_type_in(out, n, ty)) out[n++] = ty;
+        if (!lint_tset_add(out, ty)) return false;
     }
-    return n;
+    return true;
 }
 
-static void lint_type_list(const uint16_t *v, int n, char *out, size_t cap) {
-    size_t o = 0;
+/* the types of a that are not in b, by name into out (cut at cap, which is only the text); returns how many there are */
+static size_t lint_type_diff(const lint_tset_t *a, const lint_tset_t *b, char *out, size_t cap) {
+    size_t o = 0, n = 0;
     out[0] = '\0';
-    for (int i = 0; i < n && o + 16 < cap; i++) {
-        char tb[24];
-        const char *tn = format_type_name(v[i], tb, sizeof(tb));
-        o += (size_t)snprintf(out + o, cap - o, "%s%s", i ? " " : "", tn);
+    for (size_t i = 0; i < a->n; i++) {
+        if (lint_tset_has(b, a->v[i])) continue;
+        if (o + 16 < cap) {
+            char tb[24];
+            const char *tn = format_type_name(a->v[i], tb, sizeof(tb));
+            o += (size_t)snprintf(out + o, cap - o, "%s%s", n ? " " : "", tn);
+        }
+        n++;
     }
+    return n;
 }
 
 /* The chain of a zone that has NSEC records: one NSEC per name with authoritative data and per delegation point, none elsewhere
@@ -1195,27 +1235,37 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
                        lint_nsec_name_kind(arena, domain, name) == 1 ? "a delegation" : "authoritative data");
     }
     /* the type bitmaps */
+    lint_tset_t have, listed;
+    if (!lint_tset_init(&have) || !lint_tset_init(&listed)) {
+        lint_tset_free(&have);
+        lint_tset_free(&listed);
+        free(chain);
+        kc_error(t, DC_INTERNAL_OOM, "out of memory while checking the NSEC chain of zone '%s'\n", domain);
+        return;
+    }
     for (size_t k = 0; k < nc; k++) {
         const dns_record_t *r = nv[chain[k]];
         if (r->generic_data) continue;
-        uint16_t have[LINT_NSEC_TYPES], listed[LINT_NSEC_TYPES], missing[LINT_NSEC_TYPES], extra[LINT_NSEC_TYPES];
-        const int nh = lint_nsec_types_at(arena, r->name, lint_nsec_name_kind(arena, domain, r->name) == 1, have);
-        int nl = 0, nm = 0, ne = 0;
-        for (int f = 1; f < r->rdata_count && nl < LINT_NSEC_TYPES; f++) {
+        bool ok = lint_nsec_types_at(arena, r->name, lint_nsec_name_kind(arena, domain, r->name) == 1, &have);
+        for (int f = 1; ok && f < r->rdata_count; f++) {
             const uint16_t ty = get_type_code(r->rdata[f]);
-            if (ty && !lint_type_in(listed, nl, ty)) listed[nl++] = ty;
+            if (ty) ok = lint_tset_add(&listed, ty);
         }
-        for (int i = 0; i < nh; i++)
-            if (!lint_type_in(listed, nl, have[i])) missing[nm++] = have[i];
-        for (int i = 0; i < nl; i++)
-            if (!lint_type_in(have, nh, listed[i])) extra[ne++] = listed[i];
-        if (nm == 0 && ne == 0) continue;
+        if (!ok) {
+            kc_error(t, DC_INTERNAL_OOM, "out of memory while checking the NSEC chain of zone '%s'\n", domain);
+            break;
+        }
         char ms[512], es[512];
-        lint_type_list(missing, nm, ms, sizeof(ms));
-        lint_type_list(extra, ne, es, sizeof(es));
+        const size_t nm = lint_type_diff(&have, &listed, ms, sizeof(ms));
+        const size_t ne = lint_type_diff(&listed, &have, es, sizeof(es));
+        lint_tset_clear(&have);
+        lint_tset_clear(&listed);
+        if (nm == 0 && ne == 0) continue;
         kc_warning(t, DC_ZONE_NSEC_BITMAP, "The type bitmap of the NSEC record at '%s' in zone '%s' does not match the types there:%s%s%s%s (RFC 4034 section 4.1.2)\n", r->name, domain,
                    nm ? " not listed: " : "", ms, ne ? (nm ? "; listed but not there: " : " listed but not there: ") : "", es);
     }
+    lint_tset_free(&have);
+    lint_tset_free(&listed);
     free(chain);
 }
 
@@ -1964,7 +2014,12 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         bool found_version = false;
         for (size_t i = 0; i < arena->count; i++) {
             if (arena->records[i].type_code == 16 && domain_names_match_ci(arena->records[i].name, version_txt)) {
-                if (arena->records[i].rdata_count > 0 && strcmp(arena->records[i].rdata[0], "2") == 0) {
+                /* the first character-string, as the server reads it (dns_catalog_zone.c); of a "\#" record that is the first length-prefixed string of
+                 * its octets, its text fields being only the tokens of that form (zone-parse-io#2) */
+                const dns_record_t *vr = &arena->records[i];
+                const bool is_two = vr->generic_data ? (vr->generic_len >= 2 && vr->generic_data[0] == 1 && vr->generic_data[1] == '2')
+                                                     : (vr->rdata_count > 0 && vr->rdata[0] && strcmp(vr->rdata[0], "2") == 0);
+                if (is_two) {
                     found_version = true;
                     break;
                 }

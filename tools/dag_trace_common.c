@@ -13,9 +13,7 @@ void trace_record_result(const char *server, ssize_t n, const uint8_t *resp, lon
     sres->ra = resp[3] & 0x80; sres->ad = resp[3] & 0x20; sres->cd = resp[3] & 0x10;
     sres->msg_index = 1;
     sres->msg_total = 1;
-    size_t to_copy = (size_t)n < sizeof(sres->resp_buf) ? (size_t)n : sizeof(sres->resp_buf);
-    memcpy(sres->resp_buf, resp, to_copy);
-    sres->resp_len = (ssize_t)to_copy;
+    result_row_set_resp(sres, resp, (size_t)n);
     calculate_packet_hashes(resp, n, &sres->semantic_hash, &sres->record_hash);
     snprintf(sres->server_ip, sizeof(sres->server_ip), "%s", server);
     snprintf(sres->proto, sizeof(sres->proto), "%s", proto ? proto : "UDP");
