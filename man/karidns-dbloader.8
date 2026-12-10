@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-08" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1005,14 +1005,16 @@ again; on PostgreSQL \fBdb/karidns_ext.pgsql.sql\fR adds the column itself.
 PostgreSQL: the privileges of the role that \fBkaridns\-zone\fR imports with
 (\fBpsql \-v role=... \-v schema=...\fR). \fBSELECT, INSERT, UPDATE, DELETE\fR
 on \fBdomains\fR, \fBrecords\fR and \fBdomainmetadata\fR, the \fBkaridns_*\fR
-zone tables, \fBINSERT\fR on \fBkaridns_reload_requests\fR, nothing that writes
-the change log \fBkaridns_changes\fR (its triggers run as the owner; a writer
-that could write it could fake or hide a change; 0.7: the script takes back what
-it granted there before), and only the column privilege \fBSELECT (domain_id)\fR
-on \fBcryptokeys\fR (never \fBcontent\fR, the private keys). On PostgreSQL 17
-and later also \fBMAINTAIN\fR on \fBrecords\fR, so that \fBkaridns\-zone\fR can
-run \fBANALYZE records\fR after a large import (below). Not for the loader: give
-the loader \fBkaridns_loader_role.pgsql.sql\fR.
+zone tables, \fBINSERT (zone, force)\fR on \fBkaridns_reload_requests\fR (not
+\fBgeneration\fR: a forged one would stall every loader; R3 PR 4), nothing that
+writes the change log \fBkaridns_changes\fR (its triggers run as the owner; a
+writer that could write it could fake or hide a change; 0.7: the script takes
+back what it granted there before), and only the column privilege \fBSELECT
+(domain_id)\fR on \fBcryptokeys\fR (never \fBcontent\fR, the private keys). On
+PostgreSQL 17 and later also \fBMAINTAIN\fR on \fBrecords\fR, so that
+\fBkaridns\-zone\fR can run \fBANALYZE records\fR after a large import
+(below). Not for the loader: give the loader
+\fBkaridns_loader_role.pgsql.sql\fR.
 .PP
 A bulk import writes one change-log row per changed row (SQLite3) or per
 statement (PostgreSQL); a big import makes the next reload compare every zone
@@ -1565,9 +1567,13 @@ tables, only the column privilege \fBSELECT (id, domain_id, flags, active,
 published)\fR on \fBcryptokeys\fR (never \fBcontent\fR), the users, groups,
 grants and credentials of \fBkaridns_auth\fR (the only role that reads
 \fBcredentials\fR), \fBSELECT\fR on the audit log, \fBEXECUTE\fR on
-\fBkaridns_auth.bump_serial()\fR. \fBSELECT\fR and \fBINSERT\fR (no
-\fBDELETE\fR) on \fBkaridns_reload_requests\fR; nothing on
-\fBkaridns_changes\fR. On PostgreSQL 17 and later \fBMAINTAIN\fR on
+\fBkaridns_auth.bump_serial()\fR. \fBSELECT\fR and \fBINSERT (zone, force)\fR
+(no \fBDELETE\fR, not \fBgeneration\fR) on \fBkaridns_reload_requests\fR;
+\fBINSERT\fR on \fBkaridns_zone_versions\fR and
+\fBkaridns_zone_version_rrsets\fR (not the columns \fBid\fR and \fBat\fR; a
+trigger gives a version the next number of its zone and the name of its
+principal, and lets an RRset go only to a version of the same transaction);
+nothing on \fBkaridns_changes\fR. On PostgreSQL 17 and later \fBMAINTAIN\fR on
 \fBrecords\fR (the WebAdmin's imports run \fBkaridns\-zone\fR as this role, and
 it runs \fBANALYZE records\fR after a large import). No \fBTRUNCATE\fR, no write
 to the audit log. It switches RLS and the audit log on. The script stops, before

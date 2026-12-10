@@ -233,6 +233,25 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **PostgreSQL roles, zone history and the packages' scripts** (R3 PR 4; the number is set when the pull request is opened):
+  - the API, writer and signer roles may `INSERT (zone, force)` into `karidns_reload_requests` only: with the table-level `INSERT` a role could write a
+    `generation` of its own (`OVERRIDING SYSTEM VALUE`), and every loader then waited for requests that never came. The three role scripts take
+    back the old table-level `INSERT` when they run again (the writer script had no `REVOKE ALL`);
+  - `karidns_zone_versions` is append only for the API and writer roles in more than the missing `UPDATE` and `DELETE`: a BEFORE INSERT trigger numbers a
+    version (the next one of the zone; a forged `2000000000` made the prune trigger delete the history of the zone and the next number overflow the
+    INTEGER) and takes `principal_name` from `karidns_auth.principals` for `principal_id`; the roles may not choose `id` and `at` (column privileges);
+    an RRset is added only to a version of the same transaction, not to the version of an earlier one (the rollback of somebody else would have
+    written it back). The owner and a superuser (a restore) are not bound by the triggers;
+  - the policies of a signer role are named with the role name only when it is at most 39 bytes (it was 40 characters: a multibyte name or the 24-byte
+    prefix of the RESTRICTIVE policies went over the 63 bytes of a name, which PostgreSQL cuts, so two roles with the same first bytes took over
+    each other's policies and one lost its RESTRICTIVE ones); `create_signer_policies` takes back the policies a role had from an older run first;
+  - the rc scripts of `karidns-signer` and `karidns-webadmin`: the directory of the pid files is root's and the two files in it are made for the service
+    user at each start (the WebAdmin's are now in `/var/run/karidns_webadmin_pid/`; `/var/run/karidns_webadmin` stays the user's for the socket of `listen`),
+    so the service user cannot put a FIFO in their place after the rc script tested the file (root's `head`, and rc.subr's `check_pidfile`, would wait for it
+    for good); `reload` reads the file with `timeout` too;
+  - the package scripts of `karidns`, `karidns-signer` and `karidns-webadmin` work in `PKG_ROOTDIR` (`pkg -r`): `pw -R`, the directories and the programs they look for
+    are below it, not those of the host; `/var/db/karidns` is made only when it does not exist (an install or upgrade reset the owner and mode of the
+    operator's directory to root:wheel 0755; `docs/distribution.md` said so, `docs/karidns-webadmin.md` and `packaging/install.sh` said it is left as it is).
 - **WebAdmin, the external audit of 0.7** (#419):
   - the input of every `karidns-zone apply` run of the API is bounded (a few hundred octets of `$GENERATE` made a million records and gigabytes of
     memory): the new setting `max-input-records` (default 20000; a run costs about 6 KB a record) goes to `karidns-zone apply --max-records N`; the zone

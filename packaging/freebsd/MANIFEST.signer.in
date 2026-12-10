@@ -24,7 +24,9 @@ categories: [
 requires: [ "karidns-zone" ]
 scripts: {
     pre-install: <<EOD
-if [ ! -x /usr/local/bin/karidns-zone ]; then
+# pkg -r DIR: the user and the group are made in DIR (pw -R), the programs are looked for there, not on the host
+pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
+if [ ! -x "${PKG_ROOTDIR}/usr/local/bin/karidns-zone" ]; then
     echo "karidns-signer needs karidns-zone: install karidns-sqlite3, karidns-postgresql or karidns-db first" >&2
     exit 1
 fi

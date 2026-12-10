@@ -33,9 +33,10 @@ load_rc_config "${name}"
 : ${karidns_webadmin_flags:=""}
 
 webadmin_program="${karidns_webadmin_wrapper:-/usr/local/sbin/karidns-webadmin}"      # (karidns_webadmin_wrapper is for tests with another build; not karidns_webadmin_program, which rc.subr takes for `command`)
-rundir="/var/run/${name}"                          # daemon(8) writes both pid files as the service user (rc.subr runs the command as ${name}_user with su(1)): a directory of that user
-pidfile="${rundir}/supervisor.pid"                  # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
-childpidfile="${rundir}/child.pid"                  # the daemon itself: reload sends SIGHUP to it
+rundir="/var/run/${name}"                          # the service user's: the socket of `listen` may be made here (docs/karidns-webadmin.md)
+piddir="/var/run/${name}_pid"                     # root's directory; the two pid files in it are the service user's: daemon(8) runs as that user (rc.subr: su(1)) and writes into them (prestart makes them)
+pidfile="${piddir}/supervisor.pid"                  # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
+childpidfile="${piddir}/child.pid"                  # the daemon itself: reload sends SIGHUP to it
 # -r: start it again if it dies (after 10 seconds); -f: standard input, output and error to /dev/null (the daemon logs to syslog, see `log` in the configuration file)
 command="/usr/sbin/daemon"
 command_args="-r -R 10 -f -P ${pidfile} -p ${childpidfile} -t karidns-webadmin -- ${webadmin_program} -c ${karidns_webadmin_config} ${karidns_webadmin_flags}"
@@ -151,8 +152,11 @@ karidns_webadmin_dirs()
             install -d -o "${karidns_webadmin_user}" -g "${_group}" -m 0700 "${_keydir}" || return 1
         fi
     fi
-    # the pid directory: a fixed directory of this service, which daemon(8) writes as the service user
+    # the socket directory: the service user's (the service makes its socket there)
     [ "$1" = check ] || install -d -o "${karidns_webadmin_user}" -g "${_group}" -m 0755 "${rundir}" || return 1
+    # the pid directory: root's: the service user can neither remove a pid file in it nor put another in its place (a FIFO there would hold the read of root,
+    # and of rc.subr: check_pidfile)
+    [ "$1" = check ] || install -d -o root -g wheel -m 0755 "${piddir}" || return 1
 }
 
 karidns_webadmin_prestart()
@@ -160,13 +164,17 @@ karidns_webadmin_prestart()
     # no core dump: the process memory holds the password hashes of the logins in flight and the key of the TOTP secrets
     ulimit -c 0
     karidns_webadmin_dirs make || return 1
-    # an old pidfile of a daemon that died must not stop a start (rc.subr checks the supervisor's)
-    rm -f "${childpidfile}"
+    # an old pid file of a daemon that died must not stop a start (rc.subr checks the supervisor's): both are made again, empty, for the service user
+    # (daemon(8) opens a file that exists and writes the pid into it; the directory is root's, so the user cannot swap the file)
+    rm -f "${pidfile}" "${childpidfile}"
+    for _pf in "${pidfile}" "${childpidfile}"; do
+        install -o "${karidns_webadmin_user}" -g "${_group}" -m 0600 /dev/null "${_pf}" || return 1
+    done
 }
 
 karidns_webadmin_poststop()
 {
-    rm -f "${childpidfile}"
+    rm -f "${pidfile}" "${childpidfile}"
     return 0
 }
 
@@ -184,8 +192,8 @@ karidns_webadmin_users_pid()
 karidns_webadmin_reload()
 {
     _pid=""
-    # (a regular file only: a FIFO would hold the reload; one line of digits: anything else, several lines too, is refused below)
-    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(head -c 32 "${childpidfile}" 2>/dev/null)
+    # (a regular file only, and read with a time limit: a FIFO put in its place between the test and the read would hold the reload; one line of digits: anything else, several lines too, is refused below)
+    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(timeout 5 head -c 32 "${childpidfile}" 2>/dev/null)
     case "${_pid}" in
         '') echo "${name} is not running."; return 1 ;;
         0*|*[!0-9]*) warn "${childpidfile} holds no process id: nothing is signalled"; return 1 ;;

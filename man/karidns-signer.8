@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -1118,12 +1118,15 @@ The default work directory (tmpfs, \fB0700\fR, owned by \fBkaridns\-signer\fR).
 .TP 8
 \fB/var/run/karidns_signer/\fR
 The pid files of \fBdaemon(8)\fR (\fBsupervisor.pid\fR for \fBservice
-karidns_signer stop\fR, \fBchild.pid\fR for \fBreload\fR); the directory belongs
-to the signer's user because the rc script runs \fBdaemon\fR as that user
-(rc.subr does it with \fBsu \-m\fR, for \fBkaridns_signer_user\fR), so
-\fBdaemon\fR writes them as that user. So the rc script, which runs as root,
-trusts no more than a number from them (0.7): \fBreload\fR and \fBstop\fR signal
-the pid only when it is a decimal process id of a running process of the
+karidns_signer stop\fR, \fBchild.pid\fR for \fBreload\fR); \fBdaemon\fR runs as
+the signer's user (rc.subr does it with \fBsu \-m\fR, for
+\fBkaridns_signer_user\fR) and writes the numbers into them, but the directory
+belongs to root and the rc script makes both files for that user at each start
+(0.7.x): the user can change what is in them, not remove or replace them, so a
+FIFO cannot be put in their place to hold the \fBread\fR of root (the rc
+script's own and that of \fBrc.subr\fR). The rc script, which runs as root,
+still trusts no more than a number from them (0.7): \fBreload\fR and \fBstop\fR
+signal the pid only when it is a decimal process id of a running process of the
 signer's user (never \fB\-1\fR, which is every process, nor a process of
 somebody else), and a pid file that is not a regular file is "not running".
 .TP 8

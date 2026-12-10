@@ -990,7 +990,7 @@ oeq "...and no right on the sequence of the change log" "false|false" "SELECT ha
 # a role that had the rights of a run before 0.7 loses them when the script runs again
 pq "GRANT INSERT, DELETE ON karidns_changes, karidns_reload_requests TO $WR2" > /dev/null
 rs karidns_writer_role.pgsql.sql $WR2 public || fail "the writer role script again: $(head -c 200 "$T/rs.err")"
-oeq "...the script takes back what it granted on the change log before 0.7" "false|false|true" "SELECT has_table_privilege('$WR2', 'karidns_changes', 'INSERT')::text || '|' || has_table_privilege('$WR2', 'karidns_reload_requests', 'DELETE')::text || '|' || has_table_privilege('$WR2', 'karidns_reload_requests', 'INSERT')::text"
+oeq "...the script takes back what it granted on the change log before 0.7" "false|false|true" "SELECT has_table_privilege('$WR2', 'karidns_changes', 'INSERT')::text || '|' || has_table_privilege('$WR2', 'karidns_reload_requests', 'DELETE')::text || '|' || has_column_privilege('$WR2', 'karidns_reload_requests', 'zone', 'INSERT')::text"
 
 echo "-- a role that is neither the API nor trusted"
 oq "CREATE ROLE $BARE NOLOGIN; GRANT USAGE ON SCHEMA public TO $BARE; GRANT SELECT ON domains, records TO $BARE" > /dev/null
@@ -1120,6 +1120,55 @@ EOF
 else
     skip "cannot create a second database: the order loader script first, the dump and the import are not tested"
 fi
+
+echo "-- 0.7.x (R3 PR 4): reload requests, zone versions and signer policy names are the server's, not the caller's"
+# db-sql#1: INSERT (zone, force) only on karidns_reload_requests: no generation (OVERRIDING SYSTEM VALUE would stall every loader for good), no requested_at
+for r in "$API $DM" "$SIG NONE" "$WR2 NONE"; do
+    set -- $r
+    a_err "$1: a request with a forged generation is refused (OVERRIDING SYSTEM VALUE)" "permission denied" $1 $2 "INSERT INTO karidns_reload_requests (generation, zone) OVERRIDING SYSTEM VALUE VALUES (9000000000000, 'example.com')"
+    a_err "$1: ...and one with a forged time" "permission denied" $1 $2 "INSERT INTO karidns_reload_requests (requested_at, zone) VALUES (now(), 'example.com')"
+    a_ok "$1: ...a request (zone, force) is still filed" $1 $2 "INSERT INTO karidns_reload_requests (zone, force) VALUES ('example.com', false)"
+done
+oeq "no forged generation is in the table" "0" "SELECT count(*) FROM karidns_reload_requests WHERE generation >= 9000000000000"
+# a table-level INSERT of an older run (the writer script has no REVOKE ALL) is taken back by a new run of each script
+pq "GRANT INSERT ON karidns_reload_requests TO $API, $SIG, $WR2" > /dev/null
+rs karidns_api_role.pgsql.sql $API public && rs karidns_signer_role.pgsql.sql $SIG public && rs karidns_writer_role.pgsql.sql $WR2 public && pass "the API, signer and writer scripts run again over a table-level INSERT" || fail "re-run over a table-level INSERT: $(head -c 200 "$T/rs.err")"
+oeq "...which is gone: the three roles may insert zone and force only" "false|true|true|false|false|false|false|true|true|false" \
+    "SELECT has_table_privilege('$API', 'karidns_reload_requests', 'INSERT') || '|' || has_column_privilege('$API', 'karidns_reload_requests', 'zone', 'INSERT') || '|' || has_column_privilege('$API', 'karidns_reload_requests', 'force', 'INSERT') || '|' || has_column_privilege('$API', 'karidns_reload_requests', 'generation', 'INSERT') || '|' || has_column_privilege('$SIG', 'karidns_reload_requests', 'generation', 'INSERT') || '|' || has_column_privilege('$WR2', 'karidns_reload_requests', 'generation', 'INSERT') || '|' || has_table_privilege('$WR2', 'karidns_reload_requests', 'INSERT') || '|' || has_column_privilege('$WR2', 'karidns_reload_requests', 'zone', 'INSERT') || '|' || has_column_privilege('$SIG', 'karidns_reload_requests', 'zone', 'INSERT') || '|' || has_column_privilege('$WR2', 'karidns_reload_requests', 'requested_at', 'INSERT')"
+a_err "...OVERRIDING SYSTEM VALUE is refused for the writer role after the re-run" "permission denied" $WR2 NONE "INSERT INTO karidns_reload_requests (generation, zone) OVERRIDING SYSTEM VALUE VALUES (9000000000001, 'example.com')"
+
+# db-sql#2: the history is append only for the API role: the table numbers a version, names the principal and dates it; an RRset goes to a version of its own transaction
+VN=$(pq "SELECT count(*) FROM karidns_zone_versions WHERE domain_id = $EX")
+a_ok "a version with a forged number and a forged principal name is written" $API $DM "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_id, principal_name, generation_before, generation_after) VALUES ($EX, 2000000000, 'edit', $DM, 'root-fake', 0, 0)"
+oeq "...as the next number of the zone, not as 2000000000, and the history is whole (no prune)" "0|$((VN + 1))" "SELECT (SELECT count(*) FROM karidns_zone_versions WHERE version >= 2000000000) || '|' || count(*) FROM karidns_zone_versions WHERE domain_id = $EX"
+oeq "...under the name of the principal in karidns_auth.principals" "dm" "SELECT principal_name FROM karidns_zone_versions WHERE domain_id = $EX AND principal_id = $DM ORDER BY version DESC LIMIT 1"
+a_err "the API role cannot choose the id of a version" "permission denied" $API $DM "INSERT INTO karidns_zone_versions (id, domain_id, version, kind, principal_id, generation_before, generation_after) VALUES (9000000000, $EX, 1, 'edit', $DM, 0, 0)"
+a_err "...nor its time" "permission denied" $API $DM "INSERT INTO karidns_zone_versions (at, domain_id, version, kind, principal_id, generation_before, generation_after) VALUES ('2001-01-01', $EX, 1, 'edit', $DM, 0, 0)"
+a_ok "an RRset is added to the version of the same transaction (what karidns-zone does)" $API $DM "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_id, generation_before, generation_after) VALUES ($EX, 7, 'edit', $DM, 0, 0); INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT max(id), 'www.example.com', 'A', NULL, '300 A 192.0.2.1' FROM karidns_zone_versions WHERE domain_id = $EX"
+a_err "...but not to a version that an earlier transaction wrote" "append only" $API $DM "INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT min(id), 'www.example.com', 'A', NULL, '300 A 192.0.2.77' FROM karidns_zone_versions WHERE domain_id = $EX"
+# the owner (a restore, a repair) keeps the number and the name it inserts
+oq "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_name, generation_before, generation_after) VALUES ($EX, 4242, 'edit', 'restored', 0, 0)" > /dev/null
+oeq "...(the owner's row is as inserted)" "4242|restored" "SELECT version || '|' || principal_name FROM karidns_zone_versions WHERE version = 4242"
+oq "DELETE FROM karidns_zone_versions WHERE version = 4242" > /dev/null
+
+# db-sql#3: the policy names of the signer role are at most 63 bytes, so two roles with a long name in common do not take over each other's policies
+LB=$(printf '%-39s' "kt_lg_$$_" | tr ' ' x)
+MB="kt_mb_$$_$(printf 'é%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)"
+for pair in "${LB}a ${LB}b" "${MB}a ${MB}b"; do
+    set -- $pair
+    ROLES="$ROLES $1 $2"
+    rs karidns_signer_role.pgsql.sql $1 public && rs karidns_signer_role.pgsql.sql $2 public && rs karidns_signer_role.pgsql.sql $1 public || fail "the signer script for the roles $1 / $2: $(head -c 200 "$T/rs.err")"
+    SC=$(pq "SELECT count(*) FROM pg_policy WHERE polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$SIG')]")
+    oeq "two signer roles with names of $(printf '%s' "$1" | wc -c | tr -d ' ') bytes that differ in the last character each have all $SC policies" "$SC $SC" \
+        "SELECT (SELECT count(*) FROM pg_policy WHERE polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$1')]) || ' ' || (SELECT count(*) FROM pg_policy WHERE polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$2')])"
+    oeq "...among them the 6 RESTRICTIVE ones each" "6 6" \
+        "SELECT (SELECT count(*) FROM pg_policy WHERE NOT polpermissive AND polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$1')]) || ' ' || (SELECT count(*) FROM pg_policy WHERE NOT polpermissive AND polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$2')])"
+    oeq "...and no policy name is longer than 63 bytes" "0" "SELECT count(*) FROM pg_policy WHERE polname LIKE 'karidns\_signer\_%' AND octet_length(polname) > 63"
+    pq "CREATE POLICY karidns_signer_r_insert_stale ON records AS RESTRICTIVE FOR INSERT TO $1 WITH CHECK (true)" > /dev/null
+    rs karidns_signer_role.pgsql.sql $1 public
+    oeq "...a policy of an older run (a name that is not the one of today) is taken back by the next run, those of the other role stay" "0 $SC" \
+        "SELECT (SELECT count(*) FROM pg_policy WHERE polname = 'karidns_signer_r_insert_stale') || ' ' || (SELECT count(*) FROM pg_policy WHERE polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$2')])"
+done
 
 echo "-- switching RLS off and on again"
 oeq "disable_rls('public') and ('karidns_auth') turn it off on 14 + 12 tables" "14 12" "SELECT karidns_auth.disable_rls('public') || ' ' || karidns_auth.disable_rls('karidns_auth')"

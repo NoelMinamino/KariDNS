@@ -50,6 +50,11 @@ install() { echo "install $*" >> "$RC_LOG"; }
 mount() { [ "$1" = -p ] && return 0; echo "mount $*" >> "$RC_LOG"; }
 su() { while [ $# -gt 0 ]; do [ "$1" = -c ] && { sh -c "$2"; return; }; shift; done; }
 kill() { echo "kill $*" >> "$RC_LOG"; }
+# 0.7.x (R3 PR 4): SWAP_FILE names a pid file that the service user replaces by a FIFO after the tests of the rc script and before its read (head and timeout are the
+# commands that open it): the race itself, made certain
+_swap() { [ -n "${SWAP_FILE:-}" ] && [ -f "$SWAP_FILE" ] && { rm -f "$SWAP_FILE"; mkfifo "$SWAP_FILE"; }; return 0; }
+head() { _swap; command head "$@"; }
+timeout() { _swap; command timeout "$@"; }
 EOF
 printf '#!/bin/sh\necho "program $*" >> "$RC_LOG"\n' > "$T/program"
 chmod 755 "$T/program"
@@ -75,7 +80,8 @@ made() { awk '$1 == "install" { print $NF }' "$T/log" | grep -v '/var/run/' ; }
 echo "-- karidns-signer: the default work-dir ($T/var/db standing for /var/db)"
 if sig karidns_signer_prestart none; then ok "a fresh installation: the start goes on"; else bad "fresh installation refused" "$(cat "$T/out")"; fi
 same "...it makes /var/db/karidns-signer (root's, 0755: 0.7) and the work directory, the user's, 0700" "$(awk '$1 == "install" && $NF !~ /var\/run/ { sub(/^install /, ""); print }' "$T/log" | tr '\n' '|')" "-d -o root -g wheel -m 0755 $T/var/db/karidns-signer|-d -o svc -g svcg -m 0700 $T/var/db/karidns-signer/work|"
-grep -qx "install -d -o svc -g svcg -m 0755 $T/var/run/karidns_signer" "$T/log" && ok "...and the pid directory" || bad "no pid directory" "$(cat "$T/log")"
+grep -qx "install -d -o root -g wheel -m 0755 $T/var/run/karidns_signer" "$T/log" && ok "...and the pid directory: root's (the user cannot swap a pid file in it)" || bad "no pid directory" "$(cat "$T/log")"
+grep -qx "install -o svc -g svcg -m 0600 /dev/null $T/var/run/karidns_signer/supervisor.pid" "$T/log" && grep -qx "install -o svc -g svcg -m 0600 /dev/null $T/var/run/karidns_signer/child.pid" "$T/log" && ok "...with both pid files made for the user, empty (daemon opens them)" || bad "no pid files made" "$(cat "$T/log")"
 sig karidns_signer_configtest none
 same "configtest on it makes nothing" "$(grep -c '^install' "$T/log")" 0
 grep -q 'does not exist yet: start makes it' "$T/out" && grep -q '^program --check' "$T/log" && ok "...says the start makes the work directory, and runs --check" || bad "configtest, fresh" "$(cat "$T/out" "$T/log")"
@@ -145,11 +151,11 @@ same "...a fresh installation: nothing to do (the rc script makes it root's)" "$
 
 echo "-- reload and stop signal only a process of the service user (0.7: the pid files are the user's)"
 RUN=$T/var/run/karidns_signer
-mkdir -p "$RUN" "$T/var/run/karidns_webadmin"
+mkdir -p "$RUN" "$T/var/run/karidns_webadmin" "$T/var/run/karidns_webadmin_pid"
 sleep 300 &
 SLP=$!
 for s in signer webadmin; do
-    R=$T/var/run/karidns_$s
+    case $s in signer) R=$T/var/run/karidns_signer ;; *) R=$T/var/run/karidns_webadmin_pid ;; esac
     rc() { : > "$T/log"; env SVC_UID="$2" RC_LOG="$T/log" "karidns_${s}_user=svc" "karidns_${s}_config=$T/s.conf" "karidns_${s}_wrapper=$T/program" timeout 20 sh "$T/rc_$s" "$1" > "$T/out" 2>&1; }
     printf '%s\n' "$SLP" > "$R/child.pid"
     rc karidns_${s}_reload "$ME" && grep -qx "kill -HUP $SLP" "$T/log" && ok "$s: reload signals the user's process" || bad "$s reload" "$(cat "$T/out" "$T/log")"
@@ -163,8 +169,18 @@ $SLP" "$SLP $SLP"; do
     rm -f "$R/child.pid" && mkfifo "$R/child.pid"
     rc karidns_${s}_reload "$ME" && bad "$s: a FIFO accepted" || { grep -q 'is not running' "$T/out" && ok "$s: a FIFO as the pid file does not hold the reload" || bad "$s FIFO" "$(cat "$T/out")"; }
     rm -f "$R/child.pid"
+    # the swap between the tests and the read: the FIFO appears after [ -f ] and [ ! -L ] passed (a FIFO that is there from the start is refused by them)
+    printf '%s\n' "$SLP" > "$R/child.pid"
+    SWAP_FILE=$R/child.pid; export SWAP_FILE
+    rc karidns_${s}_reload "$ME"; _st=$?; unset SWAP_FILE
+    if [ $_st = 124 ]; then bad "$s: a FIFO put in place of child.pid after the tests held the reload (timeout of the test)" "$(cat "$T/out")"
+    elif [ $_st != 0 ] && grep -q 'is not running' "$T/out" && [ -z "$(cat "$T/log")" ]; then ok "$s: a FIFO swapped in after the tests does not hold the reload (read with a time limit)"
+    else bad "$s FIFO swap" "status $_st: $(cat "$T/out" "$T/log")"; fi
+    rm -f "$R/child.pid"
     rc "rc_pid=$SLP; karidns_${s}_prestop" "$ME" && ok "$s: stop goes on for the user's supervisor" || bad "$s prestop" "$(cat "$T/out")"
     rc "rc_pid=$SLP; karidns_${s}_prestop" 4242 && bad "$s: stop signalled another user's process" || { grep -q "supervisor.pid names $SLP, which is not a process of svc" "$T/out" && ok "$s: ...not a process of another user" || bad "$s prestop other" "$(cat "$T/out")"; }
+    printf '%s\n' 1 > "$R/supervisor.pid"; printf '%s\n' 1 > "$R/child.pid"
+    rc karidns_${s}_poststop "$ME"; [ ! -e "$R/supervisor.pid" ] && [ ! -e "$R/child.pid" ] && ok "$s: after the stop both pid files are removed (the daemon cannot remove its own in root's directory)" || bad "$s poststop" "$(cat "$T/out")"
 done
 command kill "$SLP" 2>/dev/null; wait "$SLP" 2>/dev/null
 
@@ -175,6 +191,7 @@ wa() {
     SVC_UID=${3:-$ME} RC_LOG=$T/log karidns_webadmin_user=svc karidns_webadmin_config=$T/w.conf karidns_webadmin_wrapper=$T/program sh "$T/rc_webadmin" "$1" > "$T/out" 2>&1
 }
 wa karidns_webadmin_prestart none && same "the default (/var/db/karidns-webadmin): made at start, the user's, 0700" "$(made | tr '\n' '|')" "$T/var/db/karidns-webadmin|" || bad "webadmin default" "$(cat "$T/out")"
+grep -qx "install -d -o root -g wheel -m 0755 $T/var/run/karidns_webadmin_pid" "$T/log" && grep -qx "install -d -o svc -g svcg -m 0755 $T/var/run/karidns_webadmin" "$T/log" && grep -qx "install -o svc -g svcg -m 0600 /dev/null $T/var/run/karidns_webadmin_pid/supervisor.pid" "$T/log" && grep -qx "install -o svc -g svcg -m 0600 /dev/null $T/var/run/karidns_webadmin_pid/child.pid" "$T/log" && ok "...the pid directory is root's with both pid files made for the user, the directory of the socket stays the user's" || bad "webadmin pid directory" "$(cat "$T/log")"
 wa karidns_webadmin_configtest none
 same "...configtest makes nothing" "$(grep -c '^install' "$T/log")" 0
 grep -q 'does not exist yet: start makes it' "$T/out" && grep -q '^program --check' "$T/log" && ok "...says so and runs --check" || bad "webadmin configtest" "$(cat "$T/out" "$T/log")"
