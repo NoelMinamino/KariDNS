@@ -3168,6 +3168,19 @@ STATIC_TEST int enqueue_async_io_task(const async_io_task_t *task) {
   return ASYNC_ADMIT_OK;
 }
 
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int g_test_async_tcp_res_oom;      /* (unit tests only: 1 = the answer buffer of the next async thread to start is not allocated) */
+_Atomic int g_test_async_tcp_res_allocs;   /* (unit tests only: the answer buffers taken; one for each thread, never one for each query) */
+#endif
+/* The answer buffer of one async thread for its TCP queries (Rule 1: taken once at the thread's start, async_io_worker_func()) */
+static uint8_t *async_tcp_res_alloc(void) {
+#ifdef KARIDNS_UNIT_TEST
+  atomic_fetch_add_explicit(&g_test_async_tcp_res_allocs, 1, memory_order_relaxed);
+  if (atomic_load_explicit(&g_test_async_tcp_res_oom, memory_order_relaxed)) return NULL;
+#endif
+  return malloc(65535);
+}
+
 STATIC_TEST void *async_io_worker_func(void *arg) {
   dns_thread_namef("kd-aio", (unsigned)(uintptr_t)arg);
   int thread_idx = (int)(uintptr_t)arg;
@@ -3178,6 +3191,9 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
    * init_async_io_pool() does not make, keeps the thread without a sink) */
   if (thread_idx < ASYNC_IO_POOL_SIZE && g_async_ev_rings[thread_idx].events) logev_set_thread_sink(async_event_sink, &g_async_ev_rings[thread_idx]);
   compress_ctx_t thread_compress_ctx = {0};
+  /* Rule 1 / D-04: the answer buffer of the TCP queries (64 KiB, too big for this thread's stack) is taken once, here, and freed when the thread
+   * ends: never per query.  NULL (out of memory): a TCP task is dropped and counted below (async_drop_note()), not closed silently. */
+  uint8_t *const tcp_res = async_tcp_res_alloc();
   while (1) {
     pthread_mutex_lock(&g_async_io_pool.lock);
     while (g_async_io_pool.running && g_async_io_pool.count == 0) {
@@ -3271,7 +3287,6 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     } else {
       // TCP async resolution
-      uint8_t *tcp_res = malloc(65535);
       if (tcp_res) {
         query_set_client_addr(&task.client_addr);
         query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
@@ -3296,11 +3311,11 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           g_tcp_send_limit_ms = task.tcp_send_limit_ms;   /* S-1: as the worker's own answers (a client that reads slowly does not keep this thread) */
           (void)send_tcp_dns_message(task.client_fd, tcp_res, (size_t)res_len); /* RFC 7766 §8 */
         }
-        free(tcp_res);
       } else {
         rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
         release_zone_snapshot(task.snap);
         free(task.req_buf);
+        async_drop_note(ASYNC_ADMIT_FULL, task.rw);   /* (no answer buffer: counted as the other drops are, IPCD_WASYNC_FULL) */
       }
       close(task.client_fd);
       dec_tcp_clients();
@@ -3310,6 +3325,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
   }
+  free(tcp_res);
   return NULL;
 }
 
@@ -5320,7 +5336,12 @@ process_tcp_client: ;
         tcp_stream_ctx_t *ctx_tcp = (tcp_stream_ctx_t *)ev_list[i].udata;
         if (!ctx_tcp) continue;
         if (ctx_tcp->parked) continue;       /* D1a: parked for a zone; the connection is looked at again when the zone is there (park_service()) */
-        if (ev_list[i].flags & (EV_EOF | EV_ERROR)) {
+        /* RFC 1035 §4.2.2 (the server delays closing its end until all outstanding client requests have been satisfied) and RFC 7766 §6.2.1.1
+         * (the server SHOULD answer all pipelined queries): a client that sends its queries and then closes its sending side (shutdown(SHUT_WR))
+         * still gets its answers.  kqueue(2) reports EV_EOF while the data the peer sent before its FIN is still in the receive buffer, so EV_EOF
+         * alone does not close: the queries in the buffer are read and answered below, and the read that finds the end of the stream (recv() == 0,
+         * read_dns_tcp_message() < 0) closes.  EV_ERROR closes at once (a reset: recv() reports it as an error). */
+        if (ev_list[i].flags & EV_ERROR) {
           tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
           continue;
         }

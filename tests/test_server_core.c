@@ -5231,6 +5231,40 @@ static void test_async_io_pool_and_tasks(void) {
     for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {
         pthread_join(g_async_io_pool.threads[i], NULL);
     }
+    /* core#1 (Rule 1): the TCP answer buffer is taken once by each thread when it starts, not by each query (the TCP task above was one query: the
+     * old code took a buffer for it and none at the start, so the count was 1, not ASYNC_IO_POOL_SIZE) */
+    assert(atomic_load(&g_test_async_tcp_res_allocs) == ASYNC_IO_POOL_SIZE);
+
+    /* core#1: a thread that has no answer buffer (out of memory at its start) drops the TCP query counted (IPCD_WASYNC_FULL) and closes the
+     * connection, not silently (the old code closed it and counted nothing) */
+    {
+        atomic_store(&g_test_async_tcp_res_oom, 1);
+        init_async_io_pool();
+        for (int i = 0; i < 5000 && atomic_load(&g_test_async_tcp_res_allocs) < 2 * ASYNC_IO_POOL_SIZE; i++) usleep(1000);   /* (every thread has made its allocation: the failed one) */
+        assert(atomic_load(&g_test_async_tcp_res_allocs) == 2 * ASYNC_IO_POOL_SIZE);
+        atomic_store(&g_test_async_tcp_res_oom, 0);
+        int sp[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        async_io_task_t t = tcp_task;
+        t.client_fd = sp[0];
+        t.req_buf = malloc(qlen);
+        assert(t.req_buf != NULL);
+        memcpy(t.req_buf, qbuf, qlen);
+        const uint64_t f0 = ipcd_total(IPCD_WASYNC_FULL);
+        assert(enqueue_async_io_task(&t) == ASYNC_ADMIT_OK);
+        struct pollfd pf = { .fd = sp[1], .events = POLLIN };
+        assert(poll(&pf, 1, 10000) > 0);
+        uint8_t b;
+        assert(recv(sp[1], &b, 1, 0) == 0);                                  /* (closed, no answer) */
+        for (int i = 0; i < 5000 && ipcd_total(IPCD_WASYNC_FULL) == f0; i++) usleep(1000);
+        assert(ipcd_total(IPCD_WASYNC_FULL) == f0 + 1);
+        close(sp[1]);
+        pthread_mutex_lock(&g_async_io_pool.lock);
+        g_async_io_pool.running = false;
+        pthread_cond_broadcast(&g_async_io_pool.cond_not_empty);
+        pthread_mutex_unlock(&g_async_io_pool.lock);
+        for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) pthread_join(g_async_io_pool.threads[i], NULL);
+    }
     zone_arena_destroy(&arena);
 
     printf("  -> async_io_pool passed.\n");
