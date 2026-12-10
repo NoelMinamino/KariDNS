@@ -517,6 +517,49 @@ DROP TRIGGER IF EXISTS karidns_zone_versions_prune ON karidns_zone_versions;
 CREATE TRIGGER karidns_zone_versions_prune AFTER INSERT ON karidns_zone_versions
   FOR EACH ROW EXECUTE FUNCTION karidns_zone_versions_prune_fn();
 
+-- append only (0.7): a role that is neither the owner nor a superuser (the API, the importer, the check role) does not choose the number of a version
+-- (the next one of the zone: a forged 2000000000 would make the prune trigger delete the history of the zone and the next number overflow the INTEGER) nor the
+-- name of the principal (the name of principal_id in karidns_auth.principals, as the audit log has it) nor the db_role (always session_user), and can add an RRset only to a version of its own
+-- transaction (not to the version of somebody else).  The owner and a superuser (a restore from a dump, a repair) keep what they insert.
+-- The SECURITY DEFINER version of both functions is made at the end of this file.
+CREATE OR REPLACE FUNCTION karidns_zone_versions_seq_fn() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+  IF pg_has_role(CASE WHEN current_setting('role') <> 'none' THEN current_setting('role') ELSE session_user::text END, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN RETURN NEW; END IF;
+  SELECT coalesce(max(v.version), 0) + 1 INTO NEW.version FROM karidns_zone_versions v WHERE v.domain_id = NEW.domain_id;
+  NEW.principal_name := (SELECT p.name FROM karidns_auth.principals p WHERE p.id = NEW.principal_id);
+  NEW.db_role := session_user;
+  NEW.at := now();
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS karidns_zone_versions_seq ON karidns_zone_versions;
+CREATE TRIGGER karidns_zone_versions_seq BEFORE INSERT ON karidns_zone_versions
+  FOR EACH ROW EXECUTE FUNCTION karidns_zone_versions_seq_fn();
+CREATE OR REPLACE FUNCTION karidns_zone_version_rrsets_new_fn() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE
+  cur bigint;     -- the xid8 of this transaction, as a number
+  vx  bigint;     -- the xmin of the version row
+  vx_at timestamptz;   -- its at (the table's default now(): the start time of the transaction, which a subtransaction shares)
+BEGIN
+  IF pg_has_role(CASE WHEN current_setting('role') <> 'none' THEN current_setting('role') ELSE session_user::text END, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN RETURN NEW; END IF;
+  -- the version row (visible: it is committed or ours) was written by this transaction when its xmin is the xid of the transaction or of one of its
+  -- subtransactions (a SAVEPOINT, an EXCEPTION block; the xid of a subtransaction is above the xid of the transaction, in its epoch; at the wrap of the 32 bits the check refuses, 2^-32 of the cases).  The caller cannot set at (no column right; the trigger above sets it)
+  -- to now(), the start of the transaction, which its subtransactions share), so the at of a row of an earlier transaction is not now(): that is tested first, so that an old xmin
+  -- (a frozen row keeps its raw xmin, which may equal the xid of a live session) is never taken for ours.  A row that
+  -- another transaction wrote and committed is not "in progress" (pg_xact_status): one of ours is, also after RELEASE SAVEPOINT.
+  SELECT v.xmin::text::bigint, v.at INTO vx, vx_at FROM karidns_zone_versions v WHERE v.id = NEW.version_id;
+  cur := pg_current_xact_id()::text::bigint;
+  IF vx IS NULL OR vx_at <> now() OR NOT (vx = cur & 4294967295
+                        OR (vx > cur & 4294967295 AND vx - (cur & 4294967295) < 2147483648
+                            AND pg_xact_status(((cur - (cur & 4294967295)) + vx)::text::xid8) = 'in progress')) THEN
+    RAISE EXCEPTION 'karidns_zone_version_rrsets: version % was not written by this transaction (the history is append only)', NEW.version_id
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS karidns_zone_version_rrsets_new ON karidns_zone_version_rrsets;
+CREATE TRIGGER karidns_zone_version_rrsets_new BEFORE INSERT ON karidns_zone_version_rrsets
+  FOR EACH ROW EXECUTE FUNCTION karidns_zone_version_rrsets_new_fn();
+
 -- ---------------------------------------------------------------------------------------------------------------------------------
 -- == karidns_auth (schema version 3) ==    0.6.0 item B, milestone M1.  Everything above is version 2.
 --
@@ -1882,6 +1925,12 @@ END $$;
 DROP FUNCTION IF EXISTS karidns_auth.set_policy(regclass, text, text, text, text, text);
 CREATE OR REPLACE FUNCTION karidns_auth.set_policy(tbl regclass, pname text, cmd text, using_e text, check_e text, to_role text DEFAULT NULL, restrictive boolean DEFAULT false) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
+  -- a policy of this name that belongs to another role (a name an older run cut to 63 bytes is the new name of a role whose name starts the same) is replaced too:
+  -- say so, the other role is without it until its script runs again (docs/UPGRADING.md)
+  IF to_role IS NOT NULL AND EXISTS (SELECT 1 FROM pg_policy x WHERE x.polrelid = tbl AND x.polname = pname
+                                      AND x.polroles <> ARRAY(SELECT r.oid FROM pg_roles r WHERE r.rolname = to_role)) THEN
+    RAISE WARNING 'karidns_auth.set_policy: the policy % on % belongs to another role: it is replaced; run the script of every role that has policies on this schema again', pname, tbl;
+  END IF;
   EXECUTE format('DROP POLICY IF EXISTS %I ON %s', pname, tbl);
   EXECUTE format('CREATE POLICY %I ON %s AS %s FOR %s%s%s%s', pname, tbl, CASE WHEN restrictive THEN 'RESTRICTIVE' ELSE 'PERMISSIVE' END, cmd,
                  CASE WHEN to_role IS NOT NULL THEN format(' TO %I', to_role) ELSE '' END,
@@ -2119,10 +2168,21 @@ DECLARE
   cnt integer := 0;
   nm  text;
   rel regclass;
-  sfx text := CASE WHEN length(rol) <= 40 THEN rol ELSE left(md5(rol), 16) END;
+  -- the longest policy name is 'karidns_signer_r_delete_' (24 bytes) + sfx, and a name is 63 BYTES at most (NAMEDATALEN - 1; PostgreSQL cuts a longer one,
+  -- and two roles with the same first 39 bytes would then share, and overwrite, the policies): the role name when it is at most 39 bytes (octet_length, not
+  -- length: a multibyte name is longer than its characters), else 16 hex digits of its md5
+  sfx text := CASE WHEN octet_length(rol) <= 39 THEN rol ELSE left(md5(rol), 16) END;
+  pol record;
   pr  text;
   pm  text;
 BEGIN
+  -- a run again (or after an upgrade) first takes back every policy of this role that an older run made, under a name that was cut or is not the one of today
+  FOR pol IN SELECT x.polname, x.polrelid::regclass AS tbl FROM pg_policy x JOIN pg_class c ON c.oid = x.polrelid
+              WHERE c.relnamespace = sch::regnamespace AND x.polname LIKE 'karidns\_signer\_%'
+                AND x.polroles = ARRAY(SELECT r.oid FROM pg_roles r WHERE r.rolname = rol)
+  LOOP
+    EXECUTE format('DROP POLICY %I ON %s', pol.polname, pol.tbl);
+  END LOOP;
   FOREACH nm IN ARRAY ARRAY['domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns', 'karidns_zone_tagdefs',
                             'karidns_domain_views', 'karidns_reload_requests', 'karidns_key_requests', 'karidns_signer_state', 'karidns_zone_state', 'karidns_zone_versions', 'karidns_zone_version_rrsets'] LOOP
     IF to_regclass(format('%I.%I', sch, nm)) IS NULL THEN CONTINUE; END IF;
@@ -2319,12 +2379,39 @@ BEGIN
       DELETE FROM %1$I.karidns_zone_versions WHERE domain_id = NEW.domain_id AND version <= NEW.version - 100;
       RETURN NULL;
     END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_zone_versions_seq_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    BEGIN
+      IF pg_has_role(CASE WHEN current_setting('role') <> 'none' THEN current_setting('role') ELSE session_user::text END, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN RETURN NEW; END IF;
+      SELECT coalesce(max(v.version), 0) + 1 INTO NEW.version FROM %1$I.karidns_zone_versions v WHERE v.domain_id = NEW.domain_id;
+      NEW.principal_name := (SELECT p.name FROM karidns_auth.principals p WHERE p.id = NEW.principal_id);
+      NEW.db_role := session_user;
+      NEW.at := now();
+      RETURN NEW;
+    END $b$;
+    CREATE OR REPLACE FUNCTION %1$I.karidns_zone_version_rrsets_new_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+    DECLARE
+      cur bigint;
+      vx  bigint;
+      vx_at timestamptz;
+    BEGIN
+      IF pg_has_role(CASE WHEN current_setting('role') <> 'none' THEN current_setting('role') ELSE session_user::text END, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN RETURN NEW; END IF;
+      SELECT v.xmin::text::bigint, v.at INTO vx, vx_at FROM %1$I.karidns_zone_versions v WHERE v.id = NEW.version_id;
+      cur := pg_current_xact_id()::text::bigint;
+      IF vx IS NULL OR vx_at <> now() OR NOT (vx = cur & 4294967295
+                            OR (vx > cur & 4294967295 AND vx - (cur & 4294967295) < 2147483648
+                                AND pg_xact_status(((cur - (cur & 4294967295)) + vx)::text::xid8) = 'in progress')) THEN
+        RAISE EXCEPTION 'karidns_zone_version_rrsets: version %% was not written by this transaction (the history is append only)', NEW.version_id
+          USING ERRCODE = 'insufficient_privilege';
+      END IF;
+      RETURN NEW;
+    END $b$;
   $fn$, sch, format('%I.karidns_reload_requests', sch));
 
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
             WHERE p.pronamespace = sch::regnamespace AND p.prokind = 'f'
               AND (p.proname LIKE 'karidns\_trg\_%\_fn' OR p.proname IN ('karidns_log_domains', 'karidns_changes_prune_fn', 'karidns_reload_requests_lock_fn',
-                                                                         'karidns_reload_requests_notify_fn', 'karidns_reload_requests_prune_fn', 'karidns_zone_versions_prune_fn'))
+                                                                         'karidns_reload_requests_notify_fn', 'karidns_reload_requests_prune_fn', 'karidns_zone_versions_prune_fn',
+                                                                         'karidns_zone_versions_seq_fn', 'karidns_zone_version_rrsets_new_fn'))
   LOOP
     EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = pg_catalog, pg_temp', f);
     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);

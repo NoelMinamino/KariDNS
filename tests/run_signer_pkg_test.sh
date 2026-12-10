@@ -36,7 +36,7 @@ for k in PROVIDE REQUIRE KEYWORD; do grep -q "^# $k:" packaging/freebsd/rc.d/kar
 # ${name}_program is rc.subr's `command`
 grep -Eq '^[^#]*daemon.* -u ' packaging/freebsd/rc.d/karidns_signer && bad "the rc script uses daemon -u (rc.subr already runs it as the service user)" || ok "the rc script does not use daemon -u"
 grep -Eq '^[^#]*(^|[^_A-Za-z])karidns_signer_program' packaging/freebsd/rc.d/karidns_signer && bad "the rc script uses karidns_signer_program (rc.subr takes it for command)" || ok "the rc script does not use karidns_signer_program"
-grep -q '^pidfile="\${rundir}/supervisor.pid"' packaging/freebsd/rc.d/karidns_signer && grep -q '^rundir="/var/run/\${name}"' packaging/freebsd/rc.d/karidns_signer && ok "the pid files are in /var/run/karidns_signer/" || bad "the pid files are not in /var/run/\${name}/"
+grep -q '^pid_super="\${rundir}/supervisor.pid"' packaging/freebsd/rc.d/karidns_signer && grep -q '^rundir="/var/run/\${name}"' packaging/freebsd/rc.d/karidns_signer && ok "the pid files are in /var/run/karidns_signer/" || bad "the pid files are not in /var/run/\${name}/"
 
 command -v pkg > /dev/null 2>&1 || { echo "SKIP: pkg is not installed (this is not FreeBSD): the package parts"; done_; }
 for p in node24 bind-tools; do
@@ -98,7 +98,7 @@ grep -v '^/usr/local/\(sbin/karidns-signer\|etc/rc.d/karidns_signer\|etc/karidns
 # the scripts and the user
 mkdir "$T/root" && tar -xf "$PKG" -C "$T/root" 2> /dev/null
 grep -q 'pw groupadd karidns-signer' "$T/root/+MANIFEST" && grep -q 'pw useradd karidns-signer .*-d /var/db/karidns-signer -s /usr/sbin/nologin' "$T/root/+MANIFEST" && ok "the pre-install script makes the group and the user (no login shell, no password)" || bad "pre-install script: no groupadd / useradd"
-grep -q 'if \[ ! -x /usr/local/bin/karidns-zone \]' "$T/root/+MANIFEST" && grep -q 'exit 1' "$T/root/+MANIFEST" && ok "...and refuses to install without karidns-zone" || bad "pre-install script: no check of karidns-zone"
+grep -q 'PKG_ROOTDIR.*/usr/local/bin/karidns-zone' "$T/root/+MANIFEST" && grep -q 'exit 1' "$T/root/+MANIFEST" && ok "...and refuses to install without karidns-zone" || bad "pre-install script: no check of karidns-zone"
 L=$T/root/usr/local/libexec/karidns-signer
 same "the wrapper is mode 0555" "$(stat -f %Lp "$T/root/usr/local/sbin/karidns-signer")" 555
 same "the rc script is mode 0555" "$(stat -f %Lp "$T/root/usr/local/etc/rc.d/karidns_signer")" 555
@@ -189,7 +189,8 @@ SUP=""; CHILD=""
 i=0; while [ $i -lt 100 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_signer/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_signer/child.pid 2> /dev/null); sleep 0.1; i=$((i + 1)); done
 { [ -n "$SUP" ] && kill -0 "$SUP" 2> /dev/null; } && ok "the supervisor pid file names a live process" || bad "no live supervisor ($SUP)"
 { [ -n "$CHILD" ] && kill -0 "$CHILD" 2> /dev/null; } && ok "the child pid file names a live process" || bad "no live child ($CHILD)"
-same "the pid directory is the service user's" "$(stat -f %Su /var/run/karidns_signer)" nobody
+same "the pid directory is root's (0.7.x: the service user cannot swap a pid file)" "$(stat -f %Su /var/run/karidns_signer)" root
+same "...and both pid files are the service user's" "$(stat -f %Su /var/run/karidns_signer/supervisor.pid /var/run/karidns_signer/child.pid | tr '\n' ' ')" "nobody nobody "
 same "the daemon runs as the service user" "$(ps -o user= -p "$CHILD" 2> /dev/null | tr -d ' ')" nobody
 $RC onestatus > /dev/null 2>&1 && ok "status finds it" || bad "status"
 [ -d "$RCDIR/work" ] && same "the start made the work directory, mode 0700" "$(stat -f %Lp "$RCDIR/work")" 700 || bad "the work directory was not made"

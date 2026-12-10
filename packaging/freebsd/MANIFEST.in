@@ -24,12 +24,15 @@ categories: [
 provides: [ __PROVIDES__ ]
 scripts: {
     pre-install: <<EOD
+# pkg -r DIR: the user and the group are made in DIR (pw -R), not on the host
+pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
 pw groupshow karidns >/dev/null 2>&1 || pw groupadd karidns
 pw usershow karidns >/dev/null 2>&1 || pw useradd karidns -g karidns -h - -d /nonexistent -s /usr/sbin/nologin -c "KariDNS server"
 EOD
     post-install: <<EOD
-install -d -o root -g wheel -m 0755 /var/run/karidns
-install -d -o root -g wheel -m 0755 /var/db/karidns
+install -d -o root -g wheel -m 0755 "${PKG_ROOTDIR}/var/run/karidns"
+# /var/db/karidns is the operator's once it exists (the zone store, database files for SQLite3: their owner and mode are theirs, an upgrade does not reset them)
+[ -d "${PKG_ROOTDIR}/var/db/karidns" ] || install -d -o root -g wheel -m 0755 "${PKG_ROOTDIR}/var/db/karidns"
 EOD
 }
 messages: [

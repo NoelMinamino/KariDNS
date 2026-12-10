@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -432,7 +432,7 @@ server {
 .PP
 With a UNIX socket put \fBlisten = /var/run/karidns_webadmin/api.sock\fR and
 \fBtrusted\-proxy = local\fR in the configuration (the rc script makes
-\fB/var/run/karidns_webadmin\fR for the pid files and the service makes the
+\fB/var/run/karidns_webadmin\fR for the service user and the service makes the
 socket with mode 0660 from the start, under the umask 0117 while it binds, and
 refuses to start when the socket is not a socket of mode 0660 afterwards; the
 proxy's user must be in the group \fBkaridns\-webadmin\fR to open it). Any other
@@ -963,17 +963,28 @@ service karidns_webadmin reload          # SIGHUP: reads the configuration again
 \fBkaridns_webadmin_user\fR (default \fBkaridns\-webadmin\fR; rc.subr runs
 \fBdaemon(8)\fR as this user with \fBsu \-m\fR),
 \fBkaridns_webadmin_flags\fR. The script makes the directory of the TOTP key and
-\fB/var/run/karidns_webadmin\fR for the service user, sets \fBulimit \-c 0\fR,
+\fB/var/run/karidns_webadmin\fR (for the socket of \fBlisten\fR) for the service
+user, and \fB/var/run/karidns_webadmin_pid\fR for root (0.7.x), with the two pid
+files in it made for the service user at each start, sets \fBulimit \-c 0\fR,
 and starts the program under \fBdaemon \-r\fR, which starts it again 10 seconds
 after it dies (for example because the database was down at
-boot). \fBdaemon(8)\fR writes the pid files as the service user, so \fBservice
-karidns_webadmin reload\fR and \fBstop\fR (run as root) signal the pid of a file
-only when it is a decimal process id of a running process of the service user
-(0.7: never \fB\-1\fR, which is every process, nor a process of somebody
-else). \fBStandard error goes to /dev/null under the rc script: set \fBlog =
-daemon\fB (or another syslog facility) in the configuration file.\fR If the
-database is on this host, start it first (add its service name to \fBREQUIRE\fR
-in the rc script or to the \fBrcorder\fR of your site).
+boot). \fBdaemon(8)\fR writes the numbers into the pid files as the service
+user, but the service user cannot remove or replace them (a FIFO in their place
+would hold the \fBread\fR of root), so \fBservice karidns_webadmin reload\fR and
+\fBstop\fR (run as root) signal the pid of a file only when it is a decimal
+process id of a running process of the service user (0.7: never \fB\-1\fR, which
+is every process, nor a process of somebody else). A \fBsupervisor.pid\fR that
+an exit of the rc script's own did not remove (a \fBkill\fR, a crash) is removed
+before \fBrc.subr\fR reads it when it names no process of the service user, and
+the start makes a pid directory that is not root's again and removes a directory
+or a FIFO in the place of a pid file. An instance that an earlier build started
+with its pid files in \fB/var/run/karidns_webadmin/\fR is still found by
+\fBstop\fR, \fBrestart\fR, \fBstatus\fR and \fBreload\fR while the new directory
+has no \fBsupervisor.pid\fR (\fBpkg upgrade\fR needs no stop first). \fBStandard
+error goes to /dev/null under the rc script: set \fBlog = daemon\fB (or another
+syslog facility) in the configuration file.\fR If the database is on this host,
+start it first (add its service name to \fBREQUIRE\fR in the rc script or to the
+\fBrcorder\fR of your site).
 .PP
 SIGHUP changes the rate limits, the session times, \fBrequire\-totp\fR,
 \fBpublic\-origin\fR, \fBtrusted\-proxy\fR, \fBscrypt\-ln\fR,
