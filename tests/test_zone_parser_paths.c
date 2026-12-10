@@ -18,6 +18,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "dns_utils.h"
@@ -3014,8 +3015,91 @@ static void test_audit_gemini_zone(void) {
     printf("  -> external audit 2026-12 zone parser fixes passed.\n");
 }
 
+/* R3 PR3 zone-parse-io#1 and H5-1 */
+static double r3_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void test_r3_pr3_zone_parser(void) {
+    printf("[TEST] R3 PR3: the SOA of the generic form that gives the TTL is no record without one; singleton check cost...\n");
+    zt_t z;
+    /* zone-parse-io#1: a SOA in the RFC 3597 form ("\# <length> <hex>": ns.example. h.example. 1 2 3 4 5) with no TTL anywhere before it takes the MINIMUM (5) as
+     * its TTL and as the default of the records after it, as a text SOA does, and is not counted as a record with no TTL (karicheck: "no TTL specified") */
+    static const char *const SOA_HEX = "026e73076578616d706c65000168076578616d706c65000000000100000002000000030000000400000005";
+    char text[512];
+    snprintf(text, sizeof(text), "$ORIGIN example.\n@ SOA \\# 43 %s\nw A 192.0.2.2\n", SOA_HEX);
+    zt_load(&z, text);
+    ASSERT_PARSED(&z);
+    assert(z.no_ttl == 0);
+    assert(zt_find(&z, "w.example.", 1)->ttl_value == 5);
+    zt_free(&z);
+    zt_load(&z, "$ORIGIN example.\n@ SOA ns.example. h.example. 1 2 3 4 5\nw A 192.0.2.2\n");           /* the text form: the same count */
+    ASSERT_PARSED(&z);
+    assert(z.no_ttl == 0);
+    zt_free(&z);
+    snprintf(text, sizeof(text), "$ORIGIN example.\nv A 192.0.2.3\n@ SOA \\# 43 %s\nw A 192.0.2.2\n", SOA_HEX);   /* the record before it had no clue: still counted, once */
+    zt_load(&z, text);
+    ASSERT_PARSED(&z);
+    assert(z.no_ttl == 1 && z.no_ttl_line == 2);
+    zt_free(&z);
+    snprintf(text, sizeof(text), "$ORIGIN example.\nv A 192.0.2.3\nu A 192.0.2.4\n@ SOA \\# 43 %s\n", SOA_HEX);   /* ... also when it is not the first one counted */
+    zt_load(&z, text);
+    ASSERT_PARSED(&z);
+    assert(z.no_ttl == 2 && z.no_ttl_line == 2);
+    zt_free(&z);
+    snprintf(text, sizeof(text), "$ORIGIN example.\n$TTL 60\n@ SOA \\# 43 %s\n", SOA_HEX);
+    zt_load(&z, text);
+    ASSERT_PARSED(&z);
+    assert(z.no_ttl == 0);
+    zt_free(&z);
+
+    /* H5-1: the singleton check of validate_zone_pdns_types() looks at each RR once.  The same CNAME 20000 times (one RR: no error) made 200 million pairs of
+     * canonical RDATA before */
+    {
+        const int n = 20000;
+        const size_t cap = (size_t)n * 24 + 4096;
+        char *big = malloc(cap);
+        assert(big);
+        size_t o = (size_t)snprintf(big, cap, "%s", SOA_HEAD);
+        for (int i = 0; i < n; i++) o += (size_t)snprintf(big + o, cap - o, "a CNAME b.example.\n");
+        zt_load(&z, big);
+        assert(z.rc >= 0 && build_zone_index(&z.arena, true) == 0);
+        parse_error_t e = {0};
+        char why[400] = "";
+        const double t0 = r3_now();
+        int rc = validate_zone_pdns_types(&z.arena, &e, why, sizeof(why));
+        const double dt = r3_now() - t0;
+        if (rc != 0 || dt > 3.0) fprintf(stderr, "singleton check: rc %d in %.2f s: %s\n", rc, dt, why);
+        assert(rc == 0 && dt < 3.0);          /* (a few milliseconds; the pairwise comparison took minutes) */
+        zt_free(&z);
+        /* ... and one that differs among them is still found */
+        o = (size_t)snprintf(big, cap, "%s", SOA_HEAD);
+        for (int i = 0; i < n; i++) o += (size_t)snprintf(big + o, cap - o, "%s", i == n - 1 ? "a CNAME c.example.\n" : "a CNAME b.example.\n");
+        zt_load(&z, big);
+        assert(z.rc >= 0 && build_zone_index(&z.arena, true) == 0);
+        assert(validate_zone_pdns_types(&z.arena, &e, why, sizeof(why)) == -1 && strstr(why, "'a.example.'") && strstr(why, "more than one CNAME"));
+        zt_free(&z);
+        free(big);
+    }
+    /* the classes (a location is a class of its own) are compared with their own first RR, interleaved, and the owner too */
+    char d[400];
+    assert(validate_text("$LOCATION-TAG lo 127.0.0.0/8\n$LOCATION lo\nb CNAME x.example.\n$LOCATION\nb CNAME y.example.\n$LOCATION lo\nb CNAME x.example.\n"
+                         "$LOCATION\nb CNAME y.example.\n", d, sizeof(d)) == 0);
+    assert(validate_text("$LOCATION-TAG lo 127.0.0.0/8\n$LOCATION lo\nb CNAME x.example.\n$LOCATION\nb CNAME y.example.\n$LOCATION lo\nb CNAME x.example.\n"
+                         "$LOCATION\nb CNAME y.example.\n$LOCATION lo\nb CNAME w.example.\n", d, sizeof(d)) < 0 && strstr(d, "more than one CNAME"));
+    assert(validate_text("$LOCATION-TAG lo 127.0.0.0/8\n$LOCATION lo\nb CNAME x.example.\n$LOCATION\nb CNAME y.example.\n$LOCATION lo\nb CNAME x.example.\n"
+                         "$LOCATION\nb CNAME z.example.\n", d, sizeof(d)) < 0);
+    assert(validate_text("a CNAME x.example.\nb CNAME y.example.\na CNAME x.example.\nb CNAME y.example.\na CNAME x.example.\n", d, sizeof(d)) == 0);
+    assert(validate_text("a CNAME x.example.\nb CNAME y.example.\na CNAME x.example.\nb CNAME z.example.\n", d, sizeof(d)) < 0 && strstr(d, "'b.example.'"));
+    printf("  -> R3 PR3 zone parser passed.\n");
+}
+
+
 int main(void) {
     printf("=== Starting Zone Parser Path Coverage Tests ===\n");
+    test_r3_pr3_zone_parser();
     test_review_2026_11_22();
     test_low_l4_zone_parser();
     test_low_l4_zone_validation();

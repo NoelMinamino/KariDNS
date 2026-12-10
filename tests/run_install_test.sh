@@ -338,8 +338,8 @@ pkgcheck karidns "$(ls "$P"/out/karidns-9.9.9-*.pkg)" "$P/s1"
 mkdir -p "$P/m1" && tar -xf "$P"/out/karidns-9.9.9-*.pkg -C "$P/m1" +MANIFEST
 M=$P/m1/+MANIFEST
 grep -q 'pw groupshow karidns >/dev/null 2>&1 || pw groupadd karidns' "$M" && grep -q 'pw useradd karidns -g karidns -h - -d /nonexistent -s /usr/sbin/nologin' "$M" && ok "pre-install creates the group and the user karidns (no login, no home)" || bad "pre-install: no user karidns"
-grep -q 'install -d -o root -g wheel -m 0755 /var/run/karidns' "$M" && ok "post-install makes /var/run/karidns" || bad "post-install: no /var/run/karidns"
-grep -q 'install -d -o root -g wheel -m 0755 /var/db/karidns' "$M" && ok "post-install makes /var/db/karidns (the default zone store is made in it)" || bad "post-install: no /var/db/karidns"
+grep -q 'install -d -o root -g wheel -m 0755.*PKG_ROOTDIR}/var/run/karidns' "$M" && ok "post-install makes /var/run/karidns" || bad "post-install: no /var/run/karidns"
+grep -q '\[ -d .*PKG_ROOTDIR}/var/db/karidns.*\] || install -d -o root -g wheel -m 0755.*PKG_ROOTDIR}/var/db/karidns' "$M" && ok "post-install makes /var/db/karidns (preserving existing owner/mode)" || bad "post-install: no /var/db/karidns"
 grep -o '"post-install":"[^"]*"' "$M" | grep -q 'log/named' && bad "post-install makes /var/log/named (the rc script makes it, for the user of the configuration)" || ok "...and leaves /var/log/named to the rc script"
 pkg info -R -F "$P"/out/karidns-9.9.9-*.pkg > "$T/raw" 2> /dev/null
 grep -q "^conflicts" "$T/raw" && bad "the manifest of karidns lists conflicts (pkg 2.9 fails to add a package whose conflicts name one that is not installed)" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "karidns lists no conflicts (the shared files keep the four packages apart)"

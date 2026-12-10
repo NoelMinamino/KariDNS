@@ -1,36 +1,22 @@
 #include "dag_output_yaml.h"
 
-// YAML single-quoted scalar内で安全な形にエスケープする（'を''に置換するのみ）
+/* YAML single-quoted scalar内で安全な形にエスケープする: ' を '' にする (YAML 1.2 §7.3.2)。
+ * 単一引用符の中では改行や制御文字をエスケープできない (改行は折り畳まれ、制御文字は YAML として不正) ので、
+ * 0x00-0x1f と 0x7f はゾーンファイルと同じ \DDD (10 進) で書く。名前と RDATA の表示形式はもともと制御文字を
+ * \DDD で出すので dig と同じ出力のまま。表示形式を通らずに制御文字が来ても文書が壊れないための防御 (dag#3)。 */
 void yaml_single_quote_escape(const char *src, char *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return;
     if (!src) { dst[0] = '\0'; return; }
     size_t d = 0;
     for (size_t s = 0; src[s] != '\0' && d + 1 < dst_cap; s++) {
-        if (src[s] == '\'') {
-            if (d + 2 >= dst_cap) break;
-            dst[d++] = '\'';
-            dst[d++] = '\'';
-        } else {
-            dst[d++] = src[s];
-        }
-    }
-    dst[d] = '\0';
-}
-
-// YAML double-quoted scalar内で安全な形にエスケープする（" \ および制御文字を処理）
-void yaml_double_quote_escape(const char *src, char *dst, size_t dst_cap) {
-    if (!dst || dst_cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    size_t d = 0;
-    for (size_t s = 0; src[s] != '\0' && d + 1 < dst_cap; s++) {
         unsigned char c = (unsigned char)src[s];
-        if (c == '"' || c == '\\') {
+        if (c == '\'') {
             if (d + 2 >= dst_cap) break;
-            dst[d++] = '\\';
-            dst[d++] = (char)c;
-        } else if (c < 0x20) {
+            dst[d++] = '\'';
+            dst[d++] = '\'';
+        } else if (c < 0x20 || c == 0x7f) {
             if (d + 4 >= dst_cap) break;
-            d += (size_t)snprintf(dst + d, dst_cap - d, "\\x%02x", c);
+            d += (size_t)snprintf(dst + d, dst_cap - d, "\\%03u", (unsigned)c);
         } else {
             dst[d++] = (char)c;
         }

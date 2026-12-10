@@ -54,6 +54,11 @@ export function algorithmName(alg) {
   return a.name;
 }
 
+// NOTE (H7-S3, R3: wontfix, on purpose): the key material is not zeroed in memory.  The private key text comes from the database as an immutable JavaScript string
+// (pipeline.js reads the row), and every Buffer made from it that is small lives in Node's shared pool slab, so zeroing a Buffer neither reaches the string nor the
+// slab's other copies, and the garbage collector moves strings.  What the signer does instead: a key goes to disk only in the 0700 work directory, is overwritten and
+// unlinked at the end of the run (workdir.js), and never into a log or an error message (parsePrivate's messages hold no key material).
+
 // the fields of a private key file that belong to the key itself (everything else, such as the timing lines Created/Publish/Activate, is dropped: the
 // columns `active` and `published` of cryptokeys decide what a key does)
 const KEY_FIELDS = {

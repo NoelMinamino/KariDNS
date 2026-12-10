@@ -888,7 +888,7 @@ static void test_dnstap_block(void) {
     server_config_t cfg;
     static const char *body =
         "{ socket \"/var/run/dnstap.sock\"; identity \"ns1\"; version \"KariDNS test\"; queue-size 8192; "
-        "auth-query yes; auth-response true; require-connect 1; some-future-option x; };";
+        "auth-query yes; auth-response true; require-connect 1; };";
     char txt[512];
 
     snprintf(txt, sizeof(txt), "options { dnstap %s };", body);
@@ -920,16 +920,16 @@ static void test_dnstap_block(void) {
         CHECK(cfg.dnstap.require_connect == false);
         free_server_config_fields(&cfg);
     }
-    if (parse_ok("dnstap { log-queries true; log-responses 1; };", &cfg)) {
+    if (parse_ok("dnstap { socket \"/s\"; log-queries true; log-responses 1; };", &cfg)) {
         CHECK(cfg.dnstap.log_auth_query == true);
         CHECK(cfg.dnstap.log_auth_response == true);
         free_server_config_fields(&cfg);
     }
-    /* an empty block still enables dnstap with the documented default queue size */
-    if (parse_ok("dnstap { };", &cfg)) {
+    /* a block with a socket only enables dnstap with the documented default queue size (an empty one is refused since R3 PR 3, config#3) */
+    if (parse_ok("dnstap { socket \"/s\"; };", &cfg)) {
         CHECK(cfg.dnstap.enabled == true);
         CHECK(cfg.dnstap.queue_size == 4096);
-        CHECK(cfg.dnstap.socket_path == NULL);
+        CHECK_STR(cfg.dnstap.socket_path, "/s");
         /* neither message type given: both queries and responses are logged */
         CHECK(cfg.dnstap.log_auth_query == true);
         CHECK(cfg.dnstap.log_auth_response == true);
@@ -1296,11 +1296,16 @@ static void test_zone_rate_limit(void) {
     expect_reject("rate-limit in a zone", "zone \"r.test\" { type master; file \"z\"; rate-limit { errors-per-second 1x; }; };");
     expect_an_error("rate-limit: the message names the option and the range", "options { rate-limit { window 0; }; };",
                     "rate-limit: invalid value '0' for 'window' (an integer 1-2147483647)");
-    if (parse_ok("options { rate-limit { window 7; slip 0; some-future-knob 1; }; };", &cfg)) {
+    if (parse_ok("options { rate-limit { window 7; slip 0; }; };", &cfg)) {
         CHECK(cfg.rrl.window_seconds == 7);
         CHECK(cfg.rrl.slip == 0);
         free_server_config_fields(&cfg);
     }
+    /* H6-2 (R3 PR 3): an option that is not one of the BIND rate-limit options is an error; a misspelt limit used to stay 0 = no limit */
+    expect_an_error("rate-limit: an unknown option", "options { rate-limit { responses-per-second 5; some-future-knob 1; }; };",
+                    "rate-limit: unknown option 'some-future-knob'");
+    expect_an_error("rate-limit: a misspelt limit", "zone \"r.test\" { type master; file \"z\"; rate-limit { response-per-second 5; }; };",
+                    "rate-limit: unknown option 'response-per-second'");
     /* D-05: BIND options: prefix lengths, referrals-per-second (defaults to responses-per-second),
      * all-per-second; qps-scale / min-table-size / max-table-size are accepted but have no effect */
     if (parse_ok("options { rate-limit { responses-per-second 8; all-per-second 30; ipv4-prefix-length 32; "
@@ -5640,8 +5645,154 @@ static void test_review_lows_g4(void) {
     rmdir(root);
 }
 
+
+/* R3 PR 3 (review of 0.7, config#1, config#2, config#3, H6-1, H6-2, H6-I1) */
+#define R3_DBP "options { database { driver sqlite3; database-file \"/x\"; "
+static void test_r3_pr3_config(void) {
+    printf("[TEST] R3 PR3: negation in a nested list, database alias-resolver cap, strict dnstap and rate-limit, second rate-limit block...\n");
+    server_config_t cfg;
+    /* config#1: a negated element of a nested (or named) list is "no match" there, the flat list denies it: when anything follows the nested
+     * list the view has to be chosen by the list itself (192.0.2.9 is in no `lan`, so `any` takes it).  The flat list only denies more than the
+     * list does (flat_narrower, not flat_inexact), which the other users of the flat list can live with (below) */
+    static const char *const nested_views[] = {
+        "view \"v\" { match-clients { { !192.0.2.9; 192.0.2.0/24; }; any; }; zone \"example.com\" { type master; file \"z\"; }; };",
+        "acl lan { !192.0.2.9; 192.0.2.0/24; }; view \"v\" { match-clients { lan; any; }; zone \"example.com\" { type master; file \"z\"; }; };",
+        "acl lan { !192.0.2.9; 192.0.2.0/24; }; view \"v\" { match-clients { { lan; }; any; }; zone \"example.com\" { type master; file \"z\"; }; };",
+        "acl lan { !192.0.2.9; 192.0.2.0/24; }; acl outer { lan; 198.51.100.0/24; }; view \"v\" { match-clients { outer; }; zone \"example.com\" { type master; file \"z\"; }; };",
+    };
+    for (size_t i = 0; i < sizeof(nested_views) / sizeof(nested_views[0]); i++) {
+        if (parse_ok(nested_views[i], &cfg)) {
+            const view_config_t *v = cfg.views;
+            CHECK(v && v->acl.match && v->acl.match->flat_narrower && !v->acl.match->flat_inexact && v->match_clients_count == 0);
+            if (v && v->acl.match) {
+                CHECK(aml_allows_ip(v->acl.match, "192.0.2.1", NULL));
+                if (i < 3) CHECK(aml_allows_ip(v->acl.match, "192.0.2.9", NULL));       /* (the flat list would deny it) */
+                else CHECK(!aml_allows_ip(v->acl.match, "192.0.2.9", NULL));            /* outer: lan says no match for it, nothing else takes it */
+            }
+            free_server_config_fields(&cfg);
+        }
+    }
+    /* ... and when nothing follows, the flat list says the same (192.0.2.9 is denied in both), so the view keeps its flat list */
+    static const char *const tail_views[] = {
+        "view \"v\" { match-clients { { !192.0.2.9; 192.0.2.0/24; }; }; zone \"example.com\" { type master; file \"z\"; }; };",
+        "acl lan { !192.0.2.9; 192.0.2.0/24; }; view \"v\" { match-clients { lan; }; zone \"example.com\" { type master; file \"z\"; }; };",
+        "acl lan { !192.0.2.9; 192.0.2.0/24; }; view \"v\" { match-clients { any; lan; }; zone \"example.com\" { type master; file \"z\"; }; };",
+    };
+    for (size_t i = 0; i < sizeof(tail_views) / sizeof(tail_views[0]); i++) {
+        if (parse_ok(tail_views[i], &cfg)) {
+            const view_config_t *v = cfg.views;
+            CHECK(v && v->acl.match && !v->acl.match->flat_inexact && !v->acl.match->flat_narrower && v->match_clients_count >= 2);
+            free_server_config_fields(&cfg);
+        }
+    }
+    /* the other lists: a negation in a nested list that something follows only makes the flat list deny more than BIND does (flat_narrower), so
+     * allow-transfer keeps its flat list in the settings a secondary gets, the settings text of a database zone is accepted, and ecs-trusted-resolvers
+     * and acl-ceiling take an acl like that (R3 review M1, M2).  What the flat list would allow too much (a double negation) is still `none` / refused. */
+    if (parse_ok("zone \"z.test\" { type master; file \"z\"; allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; }; };", &cfg)) {
+        const zone_config_t *z = first_zone(&cfg);
+        CHECK(z && zext(z)->acl.transfer && zext(z)->acl.transfer->flat_narrower && !zext(z)->acl.transfer->flat_inexact);
+        char out[1024];
+        size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") == NULL && strstr(out, "198.51.100.0/24") != NULL && strstr(out, "!192.0.2.9") != NULL);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("acl internal { !192.0.2.9; 192.0.2.0/24; }; zone \"z.test\" { type master; file \"z\"; allow-transfer { internal; 198.51.100.0/24; }; };", &cfg)) {
+        const zone_config_t *z = first_zone(&cfg);
+        char out[1024];
+        size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") == NULL && strstr(out, "198.51.100.0/24") != NULL);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("zone \"z.test\" { type master; file \"z\"; allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; }; };", &cfg)) {
+        const zone_config_t *z = first_zone(&cfg);
+        CHECK(z && zext(z)->acl.transfer && !zext(z)->acl.transfer->flat_inexact && !zext(z)->acl.transfer->flat_narrower);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("zone \"z.test\" { type master; file \"z\"; allow-transfer { !{ !10.0.0.1; }; 198.51.100.0/24; }; };", &cfg)) {   /* a double negation: wider */
+        const zone_config_t *z = first_zone(&cfg);
+        char out[1024];
+        size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
+        CHECK(z && zext(z)->acl.transfer && zext(z)->acl.transfer->flat_inexact);
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") != NULL);
+        free_server_config_fields(&cfg);
+    }
+    {
+        char err[200];
+        zone_ext_shared_t *sh = db_parse_quiet("allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };", err, sizeof(err));
+        CHECK(sh != NULL);
+        zone_ext_shared_unref(sh);
+        sh = db_parse_quiet("allow-update { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };", err, sizeof(err));
+        CHECK(sh != NULL);
+        zone_ext_shared_unref(sh);
+        sh = db_parse_quiet("allow-transfer { { !192.0.2.9; 192.0.2.0/24; }; };", err, sizeof(err));
+        CHECK(sh != NULL);
+        zone_ext_shared_unref(sh);
+    }
+    expect_db_reject("allow-transfer { !{ !192.0.2.9; }; 198.51.100.0/24; };", "allow-transfer");
+    expect_db_reject("allow-update { !{ !192.0.2.9; }; 198.51.100.0/24; };", "allow-update");
+    {
+        static const char *const nacl = "acl x { { !192.0.2.9; 192.0.2.0/24; }; 198.51.100.0/24; };";
+        char cfgtxt[512];
+        snprintf(cfgtxt, sizeof(cfgtxt), "%s options { ecs-trusted-resolvers { x; }; };", nacl);
+        if (parse_ok(cfgtxt, &cfg)) {
+            CHECK(cfg.ecs_trusted_resolvers_count > 0);
+            free_server_config_fields(&cfg);
+        }
+        snprintf(cfgtxt, sizeof(cfgtxt), "%s " R3_DBP "acl-ceiling { x; }; }; };", nacl);
+        if (parse_ok(cfgtxt, &cfg)) {
+            CHECK(cfg.database.acl_ceiling_count > 0);
+            free_server_config_fields(&cfg);
+        }
+        snprintf(cfgtxt, sizeof(cfgtxt), "%s zone \"z.test\" { type master; file \"z\"; ecs-trusted-resolvers { x; }; };", nacl);
+        if (parse_ok(cfgtxt, &cfg)) free_server_config_fields(&cfg);
+        /* what a flat list cannot say stays refused, with the message that says why */
+        expect_an_error("ecs-trusted-resolvers: an acl with a double negation", "acl y { !{ !10.0.0.1; }; 198.51.100.0/24; }; options { ecs-trusted-resolvers { y; }; };",
+                        "negated element inside a negated list");
+        expect_reject("acl-ceiling: an acl with a double negation", "acl y { !{ !10.0.0.1; }; 198.51.100.0/24; };" R3_DBP "acl-ceiling { y; }; }; };");
+    }
+
+    /* config#2: the database block has the limit of 8 resolvers that options and zone have */
+    expect_reject("database alias-resolver: 9 entries",
+                  R3_DBP "alias-resolver { 192.0.2.1; 192.0.2.2; 192.0.2.3; 192.0.2.4; 192.0.2.5; 192.0.2.6; 192.0.2.7; 192.0.2.8; 192.0.2.9; }; }; };");
+    if (parse_ok(R3_DBP "alias-resolver { 192.0.2.1; 192.0.2.2; 192.0.2.3; 192.0.2.4; 192.0.2.5; 192.0.2.6; 192.0.2.7; 192.0.2.8; }; }; };", &cfg)) {
+        CHECK(cfg.database.alias_resolver_count == 8);
+        free_server_config_fields(&cfg);
+    }
+    expect_an_error("database alias-resolver: the message", R3_DBP "alias-resolver { 192.0.2.1; 192.0.2.2; 192.0.2.3; 192.0.2.4; 192.0.2.5; 192.0.2.6; "
+                    "192.0.2.7; 192.0.2.8; 192.0.2.9; }; }; };", "database: alias-resolver has more than 8 entries");
+
+    /* config#3, H6-I1: dnstap { } of KariDNS has no unknown option, needs its socket, and is written once */
+    expect_an_error("dnstap: an unknown option", "dnstap { socket \"/s\"; sokcet \"/t\"; };", "dnstap: unknown option 'sokcet'");
+    expect_an_error("dnstap: a misspelt socket leaves none", "dnstap { sokcet \"/s\"; };", "dnstap: unknown option 'sokcet'");
+    expect_an_error("dnstap: an empty block", "dnstap { };", "dnstap: 'socket' must be set");
+    expect_an_error("dnstap: no socket", "options { dnstap { identity \"ns1\"; queue-size 128; }; };", "dnstap: 'socket' must be set");
+    if (parse_ok("options { dnstap { identity \"ns1\"; }; dnstap-output unix \"/s\"; };", &cfg)) {   /* the BIND statement may give the socket, in any order */
+        CHECK_STR(cfg.dnstap.socket_path, "/s");
+        free_server_config_fields(&cfg);
+    }
+    expect_an_error("dnstap: the block twice", "dnstap { socket \"/a\"; }; dnstap { socket \"/b\"; };", "dnstap: the block is given twice");
+    expect_an_error("dnstap: in options and at the top level", "options { dnstap { socket \"/a\"; }; }; dnstap { socket \"/b\"; };",
+                    "dnstap: the block is given twice");
+    expect_an_error("dnstap: the BIND list twice", "options { dnstap { auth; }; dnstap { all; }; dnstap-output unix \"/s\"; };", "dnstap: the block is given twice");
+
+    /* H6-1: a second rate-limit block starts from the defaults, nothing of the first stays (early-drop was left) */
+    if (parse_ok("options { rate-limit { responses-per-second 9; nodata-per-second 7; nxdomains-per-second 6; errors-per-second 5; referrals-per-second 4; "
+                 "all-per-second 3; ipv4-prefix-length 20; ipv6-prefix-length 50; window 9; slip 1; log-only yes; early-drop yes; "
+                 "exempt-clients { 192.0.2.1; }; }; rate-limit { responses-per-second 2; }; };", &cfg)) {
+        const rate_limit_config_t *r = &cfg.rrl;
+        CHECK(r->configured && r->responses_per_second == 2);
+        CHECK(!r->early_drop && !r->log_only);
+        CHECK(r->nodata_per_second == 2 && !r->nodata_per_second_set && r->referrals_per_second == 2 && !r->referrals_per_second_set);
+        CHECK(r->nxdomains_per_second == 0 && r->errors_per_second == 0 && r->all_per_second == 0);
+        CHECK(r->ipv4_prefix_length == 24 && !r->ipv4_prefix_length_set && r->ipv6_prefix_length == 56 && !r->ipv6_prefix_length_set);
+        CHECK(r->window_seconds == 15 && r->slip == 2);
+        CHECK(r->exempt_clients == NULL && r->exempt_clients_count == 0 && r->exempt_clients_parsed == NULL);
+        free_server_config_fields(&cfg);
+    }
+}
 int main(void) {
     printf("=== Starting Config Directive Tests ===\n");
+    test_r3_pr3_config();
     test_review_lows_g4();
     test_in_view();
     test_bind_option_values_update_policy();

@@ -13,6 +13,24 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **WebAdmin: `POST /auth/password` replaces the session, and `all` defaults to `true`** (0.7 review round 3, PR 5): the session that changes the password is
+  replaced by a new one, as the TOTP confirmation does (the answer has the new `csrf` and `expires_at` and a `Set-Cookie`; a script that kept its cookie and CSRF token
+  across the call must take the new ones), and the other sessions of the person end unless the request says `"all": false` (the GUI sends what its box says,
+  as before). `tokens` stays `false`. `require-totp` is judged at every request of a session: after a SIGHUP that makes it stricter, or when a user is made a
+  global master, a session that did not pass a second factor itself (a TOTP code, or a provider with `mfa = idp`) can do nothing but enrol or verify (API tokens are not
+  affected); confirming TOTP ends the user's other sessions. **Schema:** `sessions` has a new column `mfa_ok` (version 3 stays). PostgreSQL: apply
+  `db/karidns_ext.pgsql.sql` again, then `db/karidns_api_role.pgsql.sql` (the column is added, `session_lookup()` is made again and needs its EXECUTE grant). SQLite3:
+  run `DROP TABLE sessions` in the auth file (everybody signs in again), then apply `db/karidns_auth.sqlite3.sql` again; `karidns-webadmin --check` names the column when it is
+  missing. `trusted-proxy` entries are kept in their
+  canonical form and a value that is no IP address is refused at the start and at SIGHUP (`karidns-webadmin --check` before the upgrade). The rate limits of logins,
+  of bad credentials and of sign-in starts count an IPv6 /64 as one client.
+- **Configuration: `dnstap { }` and `rate-limit { }` are strict, a second `dnstap { }` is an error** (0.7 review round 3): an option in the KariDNS
+  `dnstap { }` block that is not in the manual (`socket`, `socket-path`, `identity`, `version`, `queue-size` (or `queue_size`), `log-queries`, `log-responses`,
+  `auth-query`, `auth-response`, `require-connect`) is an error (a misspelt `socket` left dnstap enabled and doing nothing), and so is a block with no
+  `socket` (unless `dnstap-output unix` gives it). A second `dnstap { }` block, at the top level or in `options`, is an error (it replaced the
+  first one's settings in part). An unknown option in `rate-limit { }` is an error too (a misspelt limit stayed `0`, which is no limit at all);
+  only `qps-scale`, `min-table-size` and `max-table-size` are still accepted, with a warning. `options { database { alias-resolver } }` takes at
+  most 8 addresses, like `options` and `zone` (more were cut without a word). Run `karicheck conf` before the upgrade.
 - **Zone files: BIND's SVCB checks and the dohpath rules refuse the zone** (#431): an SVCB (not HTTPS) in AliasMode with SvcParams
   (`x SVCB 0 h.example. alpn=h2`; it loaded with no word), an SVCB of a DNS server (`_dns.<name>`) without `alpn`, or without `dohpath`
   when its alpn names HTTP, and a `dohpath` / `key7` that is not a relative URI template with the variable `dns` (RFC 9460 2.4.2, RFC 9461
@@ -233,6 +251,35 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **PostgreSQL roles, zone history and the packages' scripts**:
+  - the API, writer and signer roles may `INSERT (zone, force)` into `karidns_reload_requests` only: with the table-level `INSERT` a role could write a
+    `generation` of its own (`OVERRIDING SYSTEM VALUE`), and every loader then waited for requests that never came. The three role scripts take
+    back the old table-level `INSERT` when they run again (the writer script had no `REVOKE ALL`);
+  - `karidns_zone_versions` is append only for the API and writer roles in more than the missing `UPDATE` and `DELETE`: a BEFORE INSERT trigger numbers a
+    version (the next one of the zone; a forged `2000000000` made the prune trigger delete the history of the zone and the next number overflow the
+    INTEGER), takes `principal_name` from `karidns_auth.principals` for `principal_id` and sets `db_role` to the session user; the roles may not choose
+    `id` and `at` (column privileges); an RRset is added only to a version of the same transaction (also one written inside a `SAVEPOINT` or an
+    `EXCEPTION` block), not to the version of an earlier one (the rollback of somebody else would have written it back). The owner and a superuser (a
+    restore) are not bound by the triggers;
+  - the policies of a signer role are named with the role name only when it is at most 39 bytes (it was 40 characters: a multibyte name or the 24-byte
+    prefix of the RESTRICTIVE policies went over the 63 bytes of a name, which PostgreSQL cuts, so two roles with the same first bytes took over
+    each other's policies and one lost its RESTRICTIVE ones); `create_signer_policies` takes back the policies a role had from an older run first, and
+    `set_policy` warns when the policy it replaces belongs to another role (run the script of **every** signer role again after the upgrade:
+    `docs/UPGRADING.md`, section 5);
+  - the rc scripts of `karidns-signer` and `karidns-webadmin`: the directory of the pid files is root's and the two files in it are made for the service
+    user at each start (the WebAdmin's are now in `/var/run/karidns_webadmin_pid/`; `/var/run/karidns_webadmin` stays the user's for the socket of `listen`),
+    so the service user cannot put a FIFO in their place after the rc script tested the file (root's `head`, and rc.subr's `check_pidfile`, would wait for it
+    for good); `reload` reads the file with `timeout` too. A pid directory that is not root's (the user's of 0.6 and the 0.7 betas, a link) is made again
+    at the start, so is whatever stands in the place of a pid file (`install` put `null` into a directory there and said it was done; the daemon then failed). A
+    `supervisor.pid` left by an exit that was not the rc script's (a `kill`, a crash: the user's `daemon(8)` cannot remove its file in root's directory)
+    is removed when it names no process of the service user, so another `daemon(8)` that got the number no longer makes the service "already running"
+    for good. The WebAdmin's `stop`, `restart`, `status` and `reload` still find an instance that was started with the pid files in
+    `/var/run/karidns_webadmin/` (`pkg upgrade` without a stop: a start beside it ended with `EADDRINUSE`; the numbers are checked and copied into root's directory, rc.subr never reads a file of the user's), and the post-install of `karidns-signer`
+    makes `/var/run/karidns_signer` root's;
+  - the package scripts of `karidns`, `karidns-signer` and `karidns-webadmin` work in `PKG_ROOTDIR` (`pkg -r`): `pw -R`, the directories and the programs they look for
+    are below it, not those of the host (the post-install of `karidns-signer` compares the owner of `/var/db/karidns-signer` with the uid of the user in
+    that root directory, not with the passwd of the host); `/var/db/karidns` is made only when it does not exist (an install or upgrade reset the owner and mode of the
+    operator's directory to root:wheel 0755; `docs/distribution.md` said so, `docs/karidns-webadmin.md` and `packaging/install.sh` said it is left as it is).
 - **WebAdmin, the external audit of 0.7** (#419):
   - the input of every `karidns-zone apply` run of the API is bounded (a few hundred octets of `$GENERATE` made a million records and gigabytes of
     memory): the new setting `max-input-records` (default 20000; a run costs about 6 KB a record) goes to `karidns-zone apply --max-records N`; the zone
@@ -402,6 +449,71 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Configuration, zone parsing and import (0.7 review round 3, PR 3)**:
+  - `match-clients`, `allow-transfer` and `allow-update`: a negated element inside a nested list or a named `acl` that is followed by another element
+    (`match-clients { lan; any; }` with `!192.0.2.9` in `lan`) makes the list `flat_narrower`, so the view is chosen by the list itself
+    (`aml_match()`: a negative match in a nested list is no match, `lib/dns/acl.c`) and not by the flat list, which denied the address first. A nested
+    list with nothing after it is the same in both and keeps the flat list. The flat list of such a list only denies more than BIND does, so it is
+    not `flat_inexact`: `allow-transfer` keeps it in the settings a secondary gets (no `none`), the settings text of a database zone is accepted, and an
+    `acl` like that can be used in `ecs-trusted-resolvers` and `acl-ceiling`. Only what the flat list would allow too much (a negated key, an `any` or a
+    negated element inside a negated list) is `flat_inexact`, as before.
+  - A second `rate-limit { }` block in a scope starts from the defaults for every field (`early-drop` stayed from the first block).
+  - `karicheck`: a SOA in the RFC 3597 `\#` form that gives the default TTL is no longer counted as a record without a TTL (`no_ttl_count`); the catalog
+    zone check reads the `version` TXT of a `\#` record from its octets; the NSEC type bitmap check holds every type of an owner (it cut them at 256).
+  - `karidns-zone import --signer`: the message of a concurrent change found by the COMMIT or the read of the zone generation names the zone (it was `Zone ''`).
+  - The singleton check (CNAME, DNAME, RESINFO) of `zone_image_check_policy()` and `validate_zone_singletons()` compares each RR once with the first of
+    its class instead of every pair: 1024 RRs of one owner whose RDATA overlap in the image made 3e10 octet comparisons, and an inbound transfer of any
+    number of identical CNAMEs n(n-1)/2 comparisons of two canonical RDATAs. The table is sized for the RRs of the owner (an owner with two CNAMEs does not
+    clear 4 KiB), and its hash starts from a number drawn once per process, so a loader cannot choose RRs that collide.
+- **WebAdmin server and signer (0.7 review round 3, PR 5)**:
+  - `GET /audit` on PostgreSQL: the page after the first was a 500 (the cursor's time was bound to a parameter that no part of the statement uses, and PostgreSQL
+    gives such a parameter no type: 42P18). The test that fixed the statement with the gap in it is corrected, and the integration run follows `next_cursor`.
+  - SQLite3: a write that finds the write lock taken by another process (`karidns-zone apply` holds one for a whole zone) no longer stops the process for up
+    to 5 s: SQLite waits 50 ms at most, and the transaction tries again every 5 to 100 ms from a timer until `busyMs` (5 s) is over. The waiting write gives up its
+    place in the queue of the connection between the tries, so the reads (the authentication of every request, the health check) and the timers go on. A COMMIT
+    that finds a reader of another process (the auth file keeps the rollback journal) is tried again the same way, with the transaction kept open.
+  - Bad credentials: a client (an IPv4 address, an IPv6 /64) that has used the tokens of `rate-login` is refused with 429 before the database is asked; good
+    credentials take no token, and a session or token that worked in the last minute (1024 are remembered) still goes on to the database, so a flood of made-up
+    cookies from a shared address does not lock out the users of that address. The database still decides: a refusal there takes a token.
+  - A session is judged against `require-totp` and the principal's grants at every request by what that session did (`sessions.mfa_ok`: see the upgrade notes), not by
+    what the account has now; a password change replaces the session and keeps its `mfa_ok`; a TOTP confirmation ends the user's other sessions.
+  - `trusted-proxy`: canonical addresses at the start and in the comparison (`2001:DB8::1`, leading zeros, `::ffff:192.0.2.1`), so a proxy written in another
+    form than the kernel shows no longer makes every client the proxy's address. A new `scrypt-ln` at SIGHUP gives a new dummy hash, as a restart does. The hashes
+    that are stored keep the cost they were made with until the password is changed, so for a while the time of an unknown name differs from that of a known one
+    (as it does after a restart); this is not made equal.
+  - Metadata writes and DNSSEC key requests read the zone and write in one transaction under the zone's lock (a zone deleted meanwhile is a 404, not a 500 or
+    a row of a zone that is gone). The list of versions reads one row more than it judges (2000) and says so when the window was longer: a window whose first
+    2000 rows are the signer's serial updates is a marker (`basis: "generation"`), no longer "nothing happened". The GUI shows a count that was cut as `2000+`.
+  - `countUnder` (max_rr) and the DNSKEY/DS listing take `disabled = false` (`= 0` on SQLite), as the loader does: a record with `disabled` NULL is not served,
+    so it is neither counted nor shown as a key.
+  - Signer: every file of the work directory but the zone files of a run (`export.zone`, `in.zone`, `out.zone`) and the DS sets (`dsset-*`) is overwritten before
+    it is unlinked (the zone files were zeroed and flushed too, hundreds of MB for a big zone), so the temporary key file of a `dnssec-keygen` killed by the
+    timeout is wiped too; the work directory of a dead signer whose pid a live process has got is wiped at the start when it is our own pid or nothing was written
+    in it for twice `timeout` and an hour; a changed `log` at SIGHUP is kept as it is with the usual warning (the logger is made once); the key text is not
+    zeroed in memory on purpose (see the note in `signer/lib/keys.js`).
+- **dag, dnsqps and karidns-zone fixes (0.7 review round 3)**:
+  - `dag --hex`: the packet is sent as given, and what dag expects of the answer now follows it: the dig defaults (EDNS, a random client
+    COOKIE) and `+cookie` no longer apply, so an answer that echoes the COOKIE of the packet is taken (over UDP it was dropped as a
+    "Client COOKIE mismatch" until the timeout; over TCP it was marked `(bad)`), `+qr` shows the packet's own OPT record (none without
+    one), and a BADCOOKIE or BADVERS answer is shown instead of retried with a query built from the name (`. NS`) (RFC 7873 section 5.3).
+    With `+trace` / `+nssearch` only the `--hex` exchange takes its expectations from the packet: the queries built from
+    names (the priming query of `+trace`, the NS query of `+nssearch`) keep EDNS and the client COOKIE. The header flags and `-y` still apply to the packet.
+  - `dag`: text fields of an answer are escaped as dig 9.20 escapes them in every style (`+short`, `+multiline`, `+yaml`): the URI target
+    and the DOA media type as character-strings (they were printed raw, or with `?`), the SVCB / HTTPS `alpn` ids with `\\,`, `\\\\`,
+    `\"` and `\DDD`; a CAA tag that is not letters and digits (RFC 8659 section 4.1, refused by dig) is shown in the generic `\#` form.
+    The EDE EXTRA-TEXT prints control bytes and a NUL as `.` (as dig) and the whole text (a NUL ended it), in text and YAML. A control
+    byte that reaches a YAML single-quoted scalar is written `\DDD` (it broke the document). In YAML a C1 control character (U+0080..U+009F)
+    of the EDE text is written `\uXXXX` and a surrogate or U+FFFE / U+FFFF as `.` per octet (YAML 1.2 c-printable: a raw one made the
+    document invalid); the text mode prints them as dig does. A response that cannot be kept (out of memory) is now said once.
+  - `dag`: a zone transfer keeps one copy of each message of its own length, not a 64 KiB array per message (4096 messages took 270 MB;
+    2000 messages: maxrss 282 MB before, 10 MB after).
+  - `dag --replay`: a UDP answer larger than the 4096-octet buffer counts as failed with a warning, as over TCP and TLS (POSIX: MSG_TRUNC);
+    it was compared cut.
+  - `dnsqps --agents`: the sums of nanoseconds and octets of an agent's progress and result (latency, connect time, bytes) take any 64-bit
+    value and are added up saturating; a long run (2 Mqps at 2 ms passes 2^58 ns in about 20 hours) failed the agent and the run (exit 3).
+    The I/O path name of a result must be `[a-z0-9_-]`, and the reason of an agent's `ERR` is printed with every byte other than printable
+    ASCII as `?` (an agent could send escape sequences to the controller's terminal).
+  - `karidns-zone`: an input of exactly 64 MiB (`render`, `apply`, standard input) is read; it was refused as too large.
 - **WebAdmin server and UI fixes (0.7 review round 2)**:
   - `webadmin/lib/app.js`: `App.dummyHash()` now clears `this.dummy` if the scrypt hash promise rejects instead of caching a rejected 503 promise forever.
   - `webadmin/lib/config.js`: `parseConfig()` checks `Object.hasOwn(table, key)` so inherited prototype property names (e.g. `constructor = x`) are rejected as unknown options; `rate-login`, `rate-api` and `rate-write` now require a positive integer (`>= 1`) instead of accepting `0` (`Retry-After: Infinity`).

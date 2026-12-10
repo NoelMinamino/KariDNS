@@ -13,6 +13,7 @@
  *    rec->name_wire, or through write_dns_name_str() for an override name.
  */
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@ _Static_assert(sizeof(zone_image_t) % 8 == 0, "zone_image_t alignment");
 
 #define IMG_MAX_RDLEN 65524u /* 65535 - 11: a root owner and the fixed fields precede the RDATA when captured */
 #define IMG_MAX_PRELINK_TARGETS 256 /* MAX_PRELINK_TARGETS in dns_snapshot_rcu.c */
+#define IMG_MAX_SINGLETONS 1024     /* the most CNAME, DNAME and RESINFO RRs the policy check takes at one owner */
 static bool image_soa_restricted(const zone_image_t *img);
 #define IMG_FAIL() do { syslog(LOG_ERR, "[Image] freeze failed at dns_zone_image.c:%d", __LINE__); goto out; } while (0)
 
@@ -1908,6 +1910,50 @@ static bool img_same_visibility(const vstr_t *vs, const zone_image_ext_t *a, con
            ext_tag_eq(vs, a->ecs_tag_off, b->ecs_tag_off);
 }
 
+/* The FNV-1a basis is mixed with a number drawn once per process (arc4random), so a loader that sends the image cannot choose RRs of different classes that
+ * share a slot: the comparisons in img_same_visibility() stay about one per RR (xfr-features#1; a hostile loader could otherwise make it quadratic).  0 = not
+ * drawn yet; two threads that draw at once agree on the value of the first to store it. */
+static _Atomic uint32_t g_img_hash_seed;
+
+static uint32_t img_hash_seed(void) {
+    uint32_t s = atomic_load_explicit(&g_img_hash_seed, memory_order_relaxed);
+    if (s == 0) {
+        uint32_t n = arc4random();
+        if (n == 0) n = 1;
+        uint32_t none = 0;
+        s = atomic_compare_exchange_strong_explicit(&g_img_hash_seed, &none, n, memory_order_relaxed, memory_order_relaxed) ? n : none;
+    }
+    return s;
+}
+
+/* A hash of what img_same_visibility() compares (and of the type), so that the RRs of one class meet in one slot: case-insensitive tags, an RR without extras
+ * as one with an empty one.  seed: img_hash_seed(). */
+static uint32_t img_visibility_hash(const vstr_t *vs, const zone_image_ext_t *e, uint16_t type, uint32_t seed) {
+    uint32_t h = 2166136261u ^ seed;
+#define IMG_MIX(b) (h = (h ^ (uint32_t)(uint8_t)(b)) * 16777619u)
+    IMG_MIX(type);
+    IMG_MIX(type >> 8);
+    if (e) {
+        IMG_MIX(e->loc[0]);
+        IMG_MIX(e->loc[1]);
+        IMG_MIX(e->flags & ZONE_IMAGE_EXT_COUNTDOWN);
+        for (int i = 0; i < 8; i++) IMG_MIX((uint64_t)e->ttd >> (8 * i));
+        const uint32_t tags[2] = { e->loc_tag_off, e->ecs_tag_off };
+        for (int t = 0; t < 2; t++) {
+            IMG_MIX(0xA5 + t);
+            for (const unsigned char *c = tags[t] ? vs->s + tags[t] : NULL; c && *c; c++) IMG_MIX(*c >= 'A' && *c <= 'Z' ? *c | 0x20 : *c);
+        }
+    } else {
+        IMG_MIX(0);
+        IMG_MIX(0);
+        IMG_MIX(0);
+        for (int i = 0; i < 8; i++) IMG_MIX(0);
+        for (int t = 0; t < 2; t++) IMG_MIX(0xA5 + t);
+    }
+#undef IMG_MIX
+    return h;
+}
+
 int zone_image_validate_ex(const void *buf, size_t len, const zone_image_policy_t *pol, char *why, size_t whylen) {
     if (!pol) return zone_image_validate(buf, len, why, whylen);
     int rc = 0;
@@ -1976,31 +2022,56 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
         const uint32_t first = names[id].first_rr, last = first + (names[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK);
         bool has_alias = false, has_addr = false;
         uint32_t nsingle = 0;
+        uint32_t sidx[IMG_MAX_SINGLETONS];   /* the singleton RRs of this owner (the first IMG_MAX_SINGLETONS of them; more is refused below) */
         for (uint32_t k = first; k < last; k++) {
             const uint16_t t = rrs[k].type;
             if (t == DNS_TYPE_PDNS_ALIAS) has_alias = true;
             else if (t == 1 || t == 28) has_addr = true;
-            else if (t == 5 || t == 39 || t == 261) nsingle++;
+            else if (t == 5 || t == 39 || t == 261) {
+                if (nsingle < IMG_MAX_SINGLETONS) sidx[nsingle] = k;
+                nsingle++;
+            }
         }
         if (has_alias && has_addr) PBAD("'%.200s' has an ALIAS record and an A or AAAA record: the ALIAS stands for those RRsets", zone_image_name_text(img, id));
         if (nsingle < 2) continue;
-        if (nsingle > 1024) PBAD("'%.200s' has %u CNAME, DNAME or RESINFO records", zone_image_name_text(img, id), nsingle);
-        for (uint32_t i = first; i < last; i++) {
-            const uint16_t t = rrs[i].type;
-            if (t != 5 && t != 39 && t != 261) continue;
-            for (uint32_t j = i + 1; j < last; j++) {
-                if (rrs[j].type != t || !img_same_visibility(&vs, rrs[i].ext_idx ? &exts[rrs[i].ext_idx - 1] : NULL, rrs[j].ext_idx ? &exts[rrs[j].ext_idx - 1] : NULL)) continue;
-                bool same = rrs[i].rdata_len == rrs[j].rdata_len;
-                for (uint32_t b = 0; same && b < rrs[i].rdata_len; b++) {
-                    uint8_t x = vs.s[rrs[i].rdata_off + b], y = vs.s[rrs[j].rdata_off + b];
-                    if (t != 261) {                       /* (a name: case does not count; a length octet is below 64 and not a letter) */
+        if (nsingle > IMG_MAX_SINGLETONS) PBAD("'%.200s' has %u CNAME, DNAME or RESINFO records", zone_image_name_text(img, id), nsingle);
+        /* Every RR must equal the first RR of its class (type and visibility: an equivalence, and so is the equality of the RDATA).  The class of an RR is found in a table
+         * of the first RRs by the hash of its class, and the RR is compared once, with that one: the number of comparisons of RDATA is the number of RRs, and of
+         * visibilities (img_same_visibility()) one for each RR unless hashes collide.  The pairwise comparison this replaces read the RDATA of every pair, and validate allows
+         * RRs whose RDATA overlap (1024 RRs can share 64 KiB): 3e10 octets for one owner (xfr-features#1). */
+        /* the table is the smallest power of two that holds 2 slots for each RR (at most 2 * IMG_MAX_SINGLETONS), and only that much is cleared: an owner with 2 or 3
+         * RRs (a tinydns location CNAME) must not cost 4 KiB */
+        uint16_t firsts[2 * IMG_MAX_SINGLETONS];   /* open addressing: index + 1 into sidx[] of the first RR of a class, 0 = free */
+        size_t tsz = 4;
+        while (tsz < 2 * (size_t)nsingle) tsz <<= 1;   /* nsingle <= IMG_MAX_SINGLETONS (a power of two), so tsz <= 2 * IMG_MAX_SINGLETONS */
+        memset(firsts, 0, tsz * sizeof(firsts[0]));
+        const uint32_t tmask = (uint32_t)tsz - 1, seed = img_hash_seed();
+        for (uint32_t b = 0; b < nsingle; b++) {
+            const zone_image_rr_t *rb = &rrs[sidx[b]];
+            const zone_image_ext_t *eb = rb->ext_idx ? &exts[rb->ext_idx - 1] : NULL;
+            uint32_t slot = img_visibility_hash(&vs, eb, rb->type, seed) & tmask;
+            const zone_image_rr_t *ra = NULL;
+            while (firsts[slot]) {
+                const zone_image_rr_t *c = &rrs[sidx[firsts[slot] - 1]];
+                if (c->type == rb->type && img_same_visibility(&vs, c->ext_idx ? &exts[c->ext_idx - 1] : NULL, eb)) { ra = c; break; }
+                slot = (slot + 1) & tmask;
+            }
+            if (!ra) {   /* the first of its class */
+                firsts[slot] = (uint16_t)(b + 1);
+                continue;
+            }
+            bool same = ra->rdata_len == rb->rdata_len;
+            if (same && ra->rdata_off != rb->rdata_off) {   /* (the same octets twice is the same RDATA) */
+                for (uint32_t q = 0; same && q < ra->rdata_len; q++) {
+                    uint8_t x = vs.s[ra->rdata_off + q], y = vs.s[rb->rdata_off + q];
+                    if (ra->type != 261) {                      /* (a name: case does not count; a length octet is below 64 and not a letter) */
                         if (x >= 'A' && x <= 'Z') x |= 0x20;
                         if (y >= 'A' && y <= 'Z') y |= 0x20;
                     }
                     same = x == y;
                 }
-                if (!same) PBAD("multiple RRs of singleton type: '%.200s' has more than one %s record", zone_image_name_text(img, id), t == 5 ? "CNAME" : t == 39 ? "DNAME" : "RESINFO");
             }
+            if (!same) PBAD("multiple RRs of singleton type: '%.200s' has more than one %s record", zone_image_name_text(img, id), ra->type == 5 ? "CNAME" : ra->type == 39 ? "DNAME" : "RESINFO");
         }
     }
 

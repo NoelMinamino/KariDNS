@@ -28,7 +28,7 @@ is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [ka
 
    | Statement | What 0.7 refuses |
    |---|---|
-   | `rate-limit { ... }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix length out of range (an unknown option in the block stays a warning) |
+   | `rate-limit { ... }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix length out of range, an unknown option in the block |
    | `alias-max-refresh-time` | below 5 seconds or above 1 day (`conf.alias-max-refresh-time`) |
    | `store-max-zones` | below 1024 or above 2^31 |
    | `router-threads`, `worker-threads` | outside 1..8 and 1..128 |
@@ -215,7 +215,12 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
     change log `karidns_changes` and `DELETE` on `karidns_reload_requests` that earlier versions granted (the triggers
     that write them run as the owner). Apply it again also after every later
     `pg_upgrade` from PostgreSQL 15 or older to 16 or newer (the condition of those triggers is chosen when they are
-    made). No KariDNS role needs temporary tables:
+    made). **Run the script of every signer role again, all of them, in one go** (`db/karidns_signer_role.pgsql.sql`, once for each signer role): the policy
+    names of a signer role are now at most 63 bytes, and a name that an older version cut to 63 bytes can be the new name of another role whose name begins the
+    same (a role name of 40 bytes or more, or with multibyte characters). The script of one role replaces such a policy of the other role and prints a
+    `WARNING: ... belongs to another role`; that other role has no RESTRICTIVE policy until its own script has run (its writes are then bound by its permissive
+    policies only). The roles of the API, the writer and the signer take back the table-level `INSERT` on `karidns_reload_requests` (they may insert `zone` and
+    `force` only) and on `karidns_zone_versions` (every column but `id` and `at`): run those scripts again too. No KariDNS role needs temporary tables:
     `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
   - SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql` and `db/karidns_auth.sqlite3.sql` (the
     auth file gets the table `preferences` and its audit triggers).
@@ -277,6 +282,9 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
 - Upgrade `karidns-webadmin`, `karidns-signer`, `karidns-zone` and `karicheck` **with the same release**: the service
   refuses a `karidns-zone` that speaks another JSON schema.
 - Apply the SQL files (section 5), then `service karidns_webadmin configtest`, then restart.
+- The pid files of both services are in a directory of root's (`/var/run/karidns_signer`, `/var/run/karidns_webadmin_pid`). A `karidns_webadmin` that an
+  earlier build started with its pid files in `/var/run/karidns_webadmin/` is still found by `service karidns_webadmin stop`, `restart` and `status` until it
+  is stopped, so `pkg upgrade` while it runs needs no stop first.
 - New settings and behaviour (docs/karidns-webadmin.md, docs/karidns-api.md): `rate-reload` (6 reloads a minute per
   principal; the GUI counts down), a per-user idle sign-out (the effective idle is the smaller of `session-idle` and the
   user's choice), `karidns-webadmin --rotate-totp-key` (with the service stopped; the old key stays as `totp.key.old`,

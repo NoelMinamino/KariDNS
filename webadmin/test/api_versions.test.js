@@ -176,6 +176,32 @@ test('a change outside the versions: the generation grew and the audit log says 
   assert.equal((await marker(dom)).versions[0].changed_outside_before.basis, 'generation');
 }));
 
+test('a window with more than 2000 audit rows: the first ones are all serial updates of the signer, the change of somebody else comes after them (H7-D3)', withTools(() => exit(0), async (d, { root }) => {
+  await run(d, 'DELETE FROM karidns_audit_log');
+  await history(d, { lastAt: '2099-01-01T00:00:00Z' });
+  const serials = (from, n) => d.backend.tx({ write: true }, async (tx) => {
+    for (let i = 0; i < n; i++) await tx.run("UPDATE records SET content = $1 WHERE type = 'SOA' AND domain_id = 1", [`ns1.example.test hostmaster.example.test ${from + i} 7200 3600 1209600 300`]);
+  });
+  await serials(100, 2001);                                                  // what the signer does at every signing: only the serial of the SOA changes
+  await run(d, "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'sneaky.example.test', 'A', '192.0.2.98', 300, 0, 0)");
+  const marker = async () => (await root('GET', V)).body;
+  let b = await marker();
+  // 2000 rows are judged, and the 2001st says that there are more: the marker is there (it cannot say what), not "nothing happened"
+  assert.deepEqual(b.versions[0].changed_outside_before, { basis: 'generation', count: null, rrsets: [] });
+  // a change among the first rows: its count is what the first rows hold, and the answer says that it may be more
+  await run(d, 'DELETE FROM karidns_audit_log');
+  await run(d, "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'first.example.test', 'A', '192.0.2.97', 300, 0, 0)");
+  await serials(5000, 2001);
+  b = await marker();
+  assert.deepEqual(b.versions[0].changed_outside_before, { basis: 'audit', count: 1, rrsets: [{ name: 'first.example.test.', type: 'A' }], truncated: true });
+  // 2000 rows exactly are not a truncation
+  await run(d, 'DELETE FROM karidns_audit_log');
+  await run(d, "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'first.example.test', 'A', '192.0.2.97', 300, 0, 0)");
+  await serials(9000, 1999);
+  b = await marker();
+  assert.deepEqual(b.versions[0].changed_outside_before, { basis: 'audit', count: 1, rrsets: [{ name: 'first.example.test.', type: 'A' }] });
+}));
+
 // ---------------------------------------------------------------------------------------------------------------------------------- the diff
 test('the diff between two versions, and against the zone as it is', async () => {
   const toCurrent = (c) => {

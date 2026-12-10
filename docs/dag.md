@@ -119,7 +119,7 @@ dag [global-queryopt...] [query...]
 : Sign queries using TSIG with the provided base64-encoded shared secret. The algorithm prefix can be `hmac-md5`, `hmac-sha1`, `hmac-sha224`, `hmac-sha256` (default), `hmac-sha384`, or `hmac-sha512`.
 
 `--hex <hex>`, `--hex=<hex>`
-: Transmit an arbitrary raw DNS wire-format packet provided as a hexadecimal string (up to 65,535 bytes). Allows direct crafting and replay of custom or malformed DNS messages.
+: Transmit an arbitrary raw DNS wire-format packet provided as a hexadecimal string (up to 65,535 bytes). Allows direct crafting and replay of custom or malformed DNS messages. The EDNS/OPT record is sent as the packet has it: the dig defaults (EDNS, a random client COOKIE), `+cookie` and the other EDNS options do not change it. The header flags `+norecurse`, `+adflag`, `+cdflag`, `+aaflag`, `+tcflag` and `+zflag` are still applied to the packet header, and `-y` / `-k` still sign it with TSIG. With `+trace` or `+nssearch` only the `--hex` exchange follows the packet: the queries `dag` builds from names (the priming query of `+trace`, the NS query of `+nssearch`) keep the dig defaults. What `dag` expects of the answer follows the packet: the client cookie an answer must echo is the COOKIE in the packet (none without one), `+qr` shows its OPT record, and a BADCOOKIE or BADVERS answer is shown as it is, not retried (a retry would be a query built from the name and type, not the packet; RFC 7873 section 5.3).
 
 ---
 

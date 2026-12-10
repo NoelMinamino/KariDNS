@@ -19,14 +19,14 @@
 -- What it does:
 --   * role: every earlier privilege of the role on the tables and sequences of the schema is revoked first, then: USAGE on the schema and on karidns_auth.
 --     Data schema: SELECT, INSERT, UPDATE, DELETE on domains, records, domainmetadata, karidns_record_tags, karidns_record_tinydns, karidns_zone_tagdefs,
---     karidns_domain_views; SELECT and INSERT on karidns_reload_requests (the rows it sees and inserts are those of the zones it has a grant on); SELECT and INSERT on
+--     karidns_domain_views; SELECT and INSERT (zone, force) on karidns_reload_requests (never the generation or the time: the table numbers its requests; the rows it sees and inserts are those of the zones it has a grant on); SELECT and INSERT on
 --     karidns_key_requests (a global master or the domain master of the zone files a request for keys; the signer answers it); SELECT on karidns_signer_state
 --     (the signer's schedule and last error of the zones it has a grant on; the signer writes it); SELECT on karidns_schema_version; on cryptokeys only the COLUMN privilege SELECT (id, domain_id, flags, active, published), never `content`; USAGE on the
 --     sequences behind the serial columns.  Nothing on karidns_changes: the change log and the prune of the reload requests are written by the
 --     triggers of the data tables, which run as the owner.  karidns_auth: SELECT, INSERT, UPDATE, DELETE on principals, memberships, rr_policies, grants and
 --     credentials (the only role that reads them); SELECT, INSERT, UPDATE, DELETE on sessions, api_tokens, preferences (0.7), templates and template_records;
 --     SELECT on principal_closure, audit_log and schema_version; EXECUTE on the RLS functions, bump_serial, session_lookup, api_token_lookup, group_tokens, sweep_expired, oidc_state_put, oidc_state_take and oidc_lookup (no privilege on oidc_states itself).  Data schema, besides:
---     SELECT on karidns_server_status and karidns_zone_state, SELECT and INSERT on karidns_zone_versions and karidns_zone_version_rrsets (item E).
+--     SELECT on karidns_server_status and karidns_zone_state, SELECT on karidns_zone_versions and karidns_zone_version_rrsets, INSERT on the RRsets and INSERT of every column but id and at on the versions (item E; a trigger of karidns_ext.pgsql.sql numbers a version and sets principal_name and db_role).
 --     PostgreSQL 17 and later: MAINTAIN on records (0.7: karidns-zone, which the WebAdmin's imports run as this role, runs ANALYZE records after an import
 --     that wrote or removed 1000 records or more; the locks MAINTAIN allows are no more than UPDATE and DELETE already allow).
 --     Nothing else: no TRUNCATE, no write to the audit log, nothing on the key material or karidns_profiles.
@@ -72,14 +72,18 @@ REVOKE ALL ON ALL TABLES IN SCHEMA :"schema" FROM :"role";
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA :"schema" FROM :"role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".domains, :"schema".records, :"schema".domainmetadata, :"schema".karidns_record_tags,
   :"schema".karidns_record_tinydns, :"schema".karidns_zone_tagdefs, :"schema".karidns_domain_views TO :"role";
-GRANT SELECT, INSERT ON :"schema".karidns_reload_requests TO :"role";
+GRANT SELECT ON :"schema".karidns_reload_requests TO :"role";
+GRANT INSERT (zone, force) ON :"schema".karidns_reload_requests TO :"role";           -- a request, not its generation or its time (they are the table's: OVERRIDING SYSTEM VALUE would stall every loader)
 GRANT SELECT ON :"schema".karidns_schema_version TO :"role";
 GRANT SELECT ON :"schema".karidns_key_requests TO :"role";
 GRANT INSERT (domain_id, kind, algorithm, bits, key_type, nsec, requested_by) ON :"schema".karidns_key_requests TO :"role";     -- a request, not its answer (state, message, done_at, created_at keep their defaults)
 GRANT SELECT ON :"schema".karidns_signer_state TO :"role";                         -- when a zone was signed, and why it was not (the signer owns the table)
 GRANT SELECT ON :"schema".karidns_server_status TO :"role";                        -- per server: the generation it applied, ok, the zones that failed (the loaders write it)
 GRANT SELECT ON :"schema".karidns_zone_state TO :"role";                            -- the generation of the zones it has a grant on (the triggers of the owner write it)
-GRANT SELECT, INSERT ON :"schema".karidns_zone_versions, :"schema".karidns_zone_version_rrsets TO :"role";   -- the history of a zone: read it, append to it; no UPDATE, no DELETE
+GRANT SELECT ON :"schema".karidns_zone_versions, :"schema".karidns_zone_version_rrsets TO :"role";            -- the history of a zone: read it (the two INSERT grants below append to it); no UPDATE, no DELETE
+GRANT INSERT (domain_id, version, kind, change_set, principal_id, principal_name, db_role, comment, serial_before, serial_after, generation_before, generation_after,
+  rollback_of, delta_complete) ON :"schema".karidns_zone_versions TO :"role";                        -- not id and at: the table numbers and dates a version (a forged id would collide with the sequence)
+GRANT INSERT ON :"schema".karidns_zone_version_rrsets TO :"role";
 GRANT SELECT (id, domain_id, flags, active, published) ON :"schema".cryptokeys TO :"role";
 -- PostgreSQL 17 and later: MAINTAIN on records, so that the WebAdmin's imports (karidns-zone as this role) can ANALYZE it after a large import (0.7)
 SELECT current_setting('server_version_num')::int >= 170000 AS pg17 \gset

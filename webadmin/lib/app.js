@@ -1,7 +1,7 @@
 // The state the handlers share: the configuration (read again on SIGHUP), the datasets, the database, the logger, the rate limiters, the tools and the
 // key of the TOTP secrets.  One App per process.
 
-import { Buckets, Window, Lockouts } from './ratelimit.js';
+import { Buckets, Window, Lockouts, Recent } from './ratelimit.js';
 import { hashPassword } from './crypto.js';
 import { datasetList } from './config.js';
 import { Pool, KeyedLock } from './pool.js';
@@ -21,9 +21,11 @@ export class App {
     this.run = run;
     this.key = key;
     this.now = now;
-    // sign-ins one client address may have waiting at a provider (a state lives 10 minutes, store.js OIDC_STATE_TTL; 1000 wait at the most in all): the rate-login
-    // bucket paces the starts, this bounds how many of the 1000 one address can hold (IPv6: per address, not per prefix)
+    // sign-ins one client may have waiting at a provider (a state lives 10 minutes, store.js OIDC_STATE_TTL; 1000 wait at the most in all): the rate-login
+    // bucket paces the starts, this bounds how many of the 1000 one client can hold.  A client is an IPv4 address or an IPv6 /64 (ratelimit.js rateKey, H7-A3: a host
+    // can take any address of its /64, so a key per address would bound nothing)
     this.oidcStarts = new Window({ limit: config.settings['rate-oidc-start'], windowMs: 600000, now: () => this.now() });
+    this.recentAuth = new Recent({ now: () => this.now() });             // the credentials that worked lately (session.js authenticate: they pass the pre-database check of a busy client)
     this.lockouts = new Lockouts({ now: () => this.now() });             // failed logins: the lock per account and client network (handlers/auth.js)
     this.versions = {};                   // filled by the startup checks: the tools' versions, for /version
     this.dummy = null;
@@ -49,6 +51,8 @@ export class App {
     this.datasets = datasetList(config);
     this.dsByName = new Map(this.datasets.map((d) => [d.name, d]));
     this.oidcStarts.limit = config.settings['rate-oidc-start'];          // (SIGHUP)
+    // the dummy hash is computed at the cost of the real ones: a new scrypt-ln needs a new one, or the time of an unknown name tells the old cost from the new (H7-A5)
+    if (this.dummyLn !== undefined && this.dummyLn !== config.settings['scrypt-ln']) this.dummy = null;
     const s = this.settings;
     const old = this.buckets;
     // the counters survive a reload when the rates did not change
@@ -68,7 +72,10 @@ export class App {
   // a hash that no password matches, computed once at the cost of the real ones: a login for a name that does not exist (or cannot log in) verifies against it, so
   // the time does not tell which names exist
   async dummyHash() {
-    if (!this.dummy) this.dummy = hashPassword('no password is this one', { ln: this.settings['scrypt-ln'] });
+    if (!this.dummy) {
+      this.dummyLn = this.settings['scrypt-ln'];
+      this.dummy = hashPassword('no password is this one', { ln: this.dummyLn });
+    }
     const p = this.dummy;
     try { return await p; } catch (e) { if (this.dummy === p) this.dummy = null; throw e; }
   }

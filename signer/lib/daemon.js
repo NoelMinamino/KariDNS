@@ -70,10 +70,10 @@ export class Daemon {
     await Promise.allSettled(this.loops);
   }
 
-  // SIGHUP: the new settings for the zones to come; the database and the work directory stay as they are (they need a restart)
+  // SIGHUP: the new settings for the zones to come; the database, the work directory and the log stay as they are (they need a restart: the logger is made once, cli.js)
   reconfigure(config) {
     const old = this.ctx.config;
-    const keep = ['database', 'conninfo-file', 'sqlite-file', 'schema', 'work-dir'];
+    const keep = ['database', 'conninfo-file', 'sqlite-file', 'schema', 'work-dir', 'log'];
     for (const k of keep) {
       if (config.settings[k] !== old.settings[k]) {
         this.log.warn(`the setting '${k}' changed in the configuration: it needs a restart, the old value stays`);

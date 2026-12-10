@@ -60,7 +60,36 @@ bool g_dag_show_stray_opt = false;     /* print_response(): print other OPT reco
 
 static server_result_t *g_results = NULL;
 static int g_result_cap = 0;
+static int g_result_inited = 0; // rows whose resp_buf is valid (a copy or NULL): rows past g_server_count are reused, their copy freed then
 int g_server_count = 0; // Number of registered rows
+
+/* The message of a row: a copy of exactly n octets (a zone transfer keeps one row per message, up to MAX_DAG_RESULT_ROWS: a 64 KiB
+ * buffer in every row made 4096 messages 270 MB, dag#4).  false (resp_len 0) when out of memory: said once, as the callers go on
+ * (the row is counted, shown without its message). */
+bool result_row_set_resp(server_result_t *row, const uint8_t *resp, size_t n) {
+    static bool warned = false;
+    free(row->resp_buf);
+    row->resp_buf = NULL;
+    row->resp_len = 0;
+    if (n == 0) return true;
+    if (!(row->resp_buf = malloc(n))) {
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, ";; warning: out of memory keeping a response; its row is shown without the message\n");
+        }
+        return false;
+    }
+    memcpy(row->resp_buf, resp, n);
+    row->resp_len = (ssize_t)n;
+    return true;
+}
+
+void free_result_rows(void) {
+    for (int i = 0; i < g_result_inited; i++) free(g_results[i].resp_buf);
+    free(g_results);
+    g_results = NULL;
+    g_result_cap = g_result_inited = g_server_count = 0;
+}
 
 server_result_t *alloc_result_row(void) {
     if (g_server_count >= MAX_DAG_RESULT_ROWS) {
@@ -83,6 +112,8 @@ server_result_t *alloc_result_row(void) {
         g_result_cap = new_cap;
     }
     server_result_t *row = &g_results[g_server_count];
+    if (g_server_count < g_result_inited) free(row->resp_buf);   /* a row used before (a search-list candidate, an uncommitted row) */
+    else g_result_inited = g_server_count + 1;
     memset(row, 0, sizeof(*row));
     return row;
 }
@@ -771,6 +802,9 @@ KARIDNS_TOOL_FN void sink_nsec3_params(rdata_sink_t *sink, const uint8_t *rdata,
     }
 }
 
+/* RFC 9460 section 7.1.1 / appendix A.1: the alpn-ids are a comma-separated list, a ',' or '\' inside an id escaped with '\', and that
+ * list is then one character-string.  As dig 9.20 (BIND svcb_64.c, checked against dig 9.20.30): ',' -> "\\,", '\' -> "\\\\", '"' -> "\"",
+ * a space, a control byte and every byte from 0x7f as \DDD (decimal), the rest as is. */
 KARIDNS_TOOL_FN void sink_svcparam_alpn(rdata_sink_t *sink, const uint8_t *value, uint16_t value_len) {
     sink_printf(sink, "alpn=\"");
     size_t pos = 0;
@@ -779,7 +813,14 @@ KARIDNS_TOOL_FN void sink_svcparam_alpn(rdata_sink_t *sink, const uint8_t *value
         uint8_t len = value[pos++];
         if (pos + len > value_len) break;
         if (!first) sink_printf(sink, ",");
-        sink_printf(sink, "%.*s", len, &value[pos]);
+        for (size_t i = pos; i < pos + len; i++) {
+            unsigned char c = value[i];
+            if (c == ',') sink_printf(sink, "\\\\,");
+            else if (c == '\\') sink_printf(sink, "\\\\\\\\");
+            else if (c == '"') sink_printf(sink, "\\\"");
+            else if (c > 0x20 && c < 0x7f) sink_printf(sink, "%c", c);
+            else sink_printf(sink, "\\%03u", (unsigned)c);
+        }
         pos += len;
         first = false;
     }
@@ -1523,7 +1564,9 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
             if (rdlen >= 4) {
                 uint16_t prio = (pkt[abs_offset]<<8)|pkt[abs_offset+1];
                 uint16_t weight = (pkt[abs_offset+2]<<8)|pkt[abs_offset+3];
-                sink_printf(sink, "%u %u \"%.*s\"", prio, weight, (int)(rdlen - 4), &pkt[abs_offset + 4]);
+                /* RFC 7553 section 4.5: the target is one character-string (escaped as dig 9.20: '"' '\', \DDD) */
+                sink_printf(sink, "%u %u ", prio, weight);
+                sink_char_string(sink, &pkt[abs_offset + 4], rdlen - 4);
                 return;
             }
             break;
@@ -1699,7 +1742,14 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
             if (rdlen >= 2) {
                 uint8_t flags = pkt[abs_offset];
                 uint8_t tag_len = pkt[abs_offset + 1];
-                if (2 + tag_len <= rdlen) {
+                /* RFC 8659 section 4.1: the tag is at least one octet of ASCII letters and digits only.  BIND refuses another tag
+                 * (dig 9.20: FORMERR); here such RDATA is shown in the generic form below, so no byte of it reaches the output raw. */
+                bool tag_ok = tag_len > 0 && 2 + tag_len <= rdlen;
+                for (uint8_t i = 0; tag_ok && i < tag_len; i++) {
+                    uint8_t c = pkt[abs_offset + 2 + i];   /* (ASCII only: not isalnum(), which follows the locale) */
+                    tag_ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+                }
+                if (tag_ok) {
                     sink_printf(sink, "%u %.*s ", flags, tag_len, &pkt[abs_offset + 2]);
                     sink_char_string(sink, &pkt[abs_offset + 2 + tag_len], rdlen - 2 - tag_len);
                     return;
@@ -1902,12 +1952,10 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                 sink_printf(sink, "(malformed DOA media-type)");
                 return;
             }
-            sink_printf(sink, "%u %u %u \"", doa_ent, doa_type, doa_loc);
-            for (uint8_t i = 0; i < mlen; i++) {
-                uint8_t c = pkt[abs_offset + 10 + i];
-                sink_printf(sink, "%c", (c >= 0x20 && c < 0x7F) ? c : '?');
-            }
-            sink_printf(sink, "\"");
+            /* the media type is a character-string (RFC 7169 section 4.4.2), escaped as dig 9.20 does ('"' '\', \DDD): a '?' for other
+             * bytes and a raw '"' made it ambiguous */
+            sink_printf(sink, "%u %u %u ", doa_ent, doa_type, doa_loc);
+            sink_char_string(sink, &pkt[abs_offset + 10], mlen);
             // DOA-DATA: base64 (データがある場合)
             size_t doa_data_off = abs_offset + 10 + mlen;
             size_t doa_data_len = (abs_offset + rdlen) - doa_data_off;
@@ -3354,8 +3402,10 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         g_dag_suppress_stdout = saved_suppress;
 
         /* RFC 7873 §5.3: a client that sent a cookie retries a BADCOOKIE answer with the new Server Cookie and, if
-         * that is answered with BADCOOKIE again, over TCP (dig: "BADCOOKIE, retrying." / "... retrying in TCP mode.") */
-        for (int bc_round = 0; n >= 12 && eff_qo.retry_on_badcookie && eff_qo.want_cookie && bc_round < 2; bc_round++) {
+         * that is answered with BADCOOKIE again, over TCP (dig: "BADCOOKIE, retrying." / "... retrying in TCP mode.").
+         * Not for a --hex packet (nor BADVERS below): the retry is a query built from the name and type, which is not the packet
+         * given; the answer is shown as it is (dag#1). */
+        for (int bc_round = 0; n >= 12 && !hex_payload && eff_qo.retry_on_badcookie && eff_qo.want_cookie && bc_round < 2; bc_round++) {
             edns_info_t bc_edns;
             parse_edns_opt(resp, n, (resp[4] << 8) | resp[5], (resp[6] << 8) | resp[7], (resp[8] << 8) | resp[9],
                            (resp[10] << 8) | resp[11], &bc_edns);
@@ -3381,7 +3431,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             n = do_dns_exchange_by_transport(server, port, &eff_qo, use_tcp, pkt, pkt_len, resp, sizeof(resp), eff_qo.timeout_sec);
         }
 
-        if (n >= 12 && eff_qo.edns_negotiation && eff_qo.want_opt) {
+        if (n >= 12 && !hex_payload && eff_qo.edns_negotiation && eff_qo.want_opt) {
             uint16_t bv_rcode = response_full_rcode(resp, (size_t)n);
             if (bv_rcode == 16 && eff_qo.edns_version > 0) {
                 /* dig はゾーン転送の BADVERS を表示せずに再送する */
@@ -3406,9 +3456,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             sres = alloc_result_row();
             if (sres) {
                 sres->rcode = 3;
-                size_t to_copy = (size_t)n < sizeof(sres->resp_buf) ? (size_t)n : sizeof(sres->resp_buf);
-                memcpy(sres->resp_buf, resp, to_copy);
-                sres->resp_len = (ssize_t)to_copy;
+                result_row_set_resp(sres, resp, (size_t)n);
                 g_server_count++;
             }
             if (tcp_sock >= 0) close(tcp_sock);
@@ -3484,9 +3532,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 sres->msg_index = msg_index;
                 sres->msg_total = 0;
 
-                size_t to_copy = (size_t)n < sizeof(sres->resp_buf) ? (size_t)n : sizeof(sres->resp_buf);
-                memcpy(sres->resp_buf, resp, to_copy);
-                sres->resp_len = (ssize_t)to_copy;
+                result_row_set_resp(sres, resp, (size_t)n);
                 calculate_packet_hashes(resp, n, &sres->semantic_hash, &sres->record_hash);
                 if (port != 53) {
                     snprintf(sres->server_ip, sizeof(sres->server_ip), "%s#%d", (g_last_server_ip[0] ? g_last_server_ip : server), port);
@@ -5691,6 +5737,36 @@ KARIDNS_TOOL_FN void dag_apply_dig_defaults(query_opts_t *qo) {
     }
 }
 
+/* A --hex packet is sent as it is: dag adds no OPT and no COOKIE to it.  What dag knows of the query (the client cookie an answer must
+ * echo, RFC 7873 section 5.3; the EDNS fields +qr prints) is therefore read from the packet, not from the dig defaults or +cookie /
+ * +bufsize, which never reach the wire: a random default cookie made every answer to a packet with a COOKIE a "Client COOKIE mismatch"
+ * (UDP: dropped, then a timeout; TCP: "(bad)") (dag#1).  It is applied to a copy of the options for the --hex exchange alone: +trace and
+ * +nssearch also build queries from names (the priming query, NS addresses, the SOA queries), and those keep the dig defaults. */
+void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
+    qo->want_opt = false;
+    qo->want_cookie = false;
+    qo->want_padding = false;   /* the packet carries no PADDING of dag's: +padding must not show query_auto_padding for it */
+    uint8_t *pkt = malloc(65535);
+    if (!pkt) return;
+    size_t len = parse_hex_string(hex_payload, pkt, 65535);
+    if (len >= 12) {
+        edns_info_t e;
+        (void)parse_edns_opt(pkt, len, (pkt[4] << 8) | pkt[5], (pkt[6] << 8) | pkt[7], (pkt[8] << 8) | pkt[9], (pkt[10] << 8) | pkt[11], &e);
+        if (e.present) {   /* (what was read before a malformed part is what the server sees too) */
+            qo->want_opt = true;
+            qo->edns_version = e.version;
+            qo->udp_payload_size = e.udp_payload_size;
+            qo->dnssec_ok = e.dnssec_ok;
+            qo->compact_answers_ok = e.compact_answers_ok;
+            if (e.has_cookie) {
+                qo->want_cookie = true;
+                memcpy(qo->client_cookie, e.client_cookie, 8);
+            }
+        }
+    }
+    free(pkt);
+}
+
 int execute_query_spec(query_spec_t *spec) {
     dag_apply_dig_defaults(&spec->qo);
     /* RFC 2136 §2.2: in an UPDATE header everything between Opcode and RCODE (the bits of AA/TC/RD/
@@ -5770,10 +5846,12 @@ int execute_query_spec(query_spec_t *spec) {
         exit_code = run_nssearch(spec->qname, spec->server_arg, spec->port, spec->use_tcp, spec->force_udp,
                                  spec->no_hexdump_query, spec->no_hexdump_response, spec->qo, spec->hex_payload, &spec->dopt);
     } else {
+        query_opts_t job_qo = spec->qo;
+        if (spec->hex_payload) dag_hex_query_opts(&job_qo, spec->hex_payload);
         exit_code = run_single_job(spec->qname, spec->qtype_s, spec->server_arg, spec->port, spec->use_tcp, spec->force_udp,
                                    spec->test_all, spec->norecurse,
                                    spec->adflag, spec->cdflag, spec->aaflag, spec->tcflag, spec->zflag,
-                                   spec->no_hexdump_query, spec->no_hexdump_response, spec->qo, spec->hex_payload, &spec->dopt);
+                                   spec->no_hexdump_query, spec->no_hexdump_response, job_qo, spec->hex_payload, &spec->dopt);
     }
 
     g_discard_dopt = NULL;
@@ -6026,7 +6104,7 @@ int main(int argc, char **argv) {
         close_cached_tcp();
         zone_arena_destroy(&g_dag_arena);
         free_query_opts(&global_spec.qo);
-        if (g_results) free(g_results);
+        free_result_rows();
         return batch_rc;
     }
 
@@ -6089,7 +6167,7 @@ int main(int argc, char **argv) {
     close_cached_tcp();
     zone_arena_destroy(&g_dag_arena);
     free_query_opts(&global_spec.qo);
-    if (g_results) free(g_results);
+    free_result_rows();
 #ifdef _WIN32
     WSACleanup();
 #endif

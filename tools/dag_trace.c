@@ -241,6 +241,10 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
 
     query_opts_t hop_qo = *qo;
     hop_qo.rd_flag = false;
+    /* hop_qo: the queries built from names (the NS address lookups of a hop) keep the dig defaults; only the --hex exchange of a hop
+     * takes its EDNS expectations from the packet (hex_qo) */
+    query_opts_t hex_qo = hop_qo;
+    if (hex_payload) dag_hex_query_opts(&hex_qo, hex_payload);
 
     for (int hop = 1; hop < 32 && target_count > 0; hop++) {
         reset_dag_arena();
@@ -260,7 +264,7 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
                 ret = 1;
                 goto cleanup;
             }
-            qlen = build_and_sign_query(qbuf, 65535, current_qname, (uint16_t)qtype_val, &hop_qo, hop_req_mac, &hop_req_mac_len);
+            qlen = build_and_sign_query(qbuf, 65535, current_qname, (uint16_t)qtype_val, &hex_qo, hop_req_mac, &hop_req_mac_len);
             if (qlen == 0) break;
         }
 
@@ -274,7 +278,7 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
                 printf("\n");
             }
             clock_gettime(CLOCK_MONOTONIC, &start_ts);
-            n = do_dns_exchange_auto(target_ips[ti], port, &hop_qo, qbuf, qlen, resp, 65535, hop_qo.timeout_sec, eff_use_tcp);
+            n = do_dns_exchange_auto(target_ips[ti], port, &hex_qo, qbuf, qlen, resp, 65535, hex_qo.timeout_sec, eff_use_tcp);
             clock_gettime(CLOCK_MONOTONIC, &end_ts);
             if (n > 0) {
                 active_target_idx = ti;
@@ -307,7 +311,7 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
         }
 
         bool hop_signed_ok = n <= 12 ||
-                             trace_tsig_verified(hop_qo.want_tsig, &hop_qo.tsig_key, resp, (size_t)n, hop_req_mac, hop_req_mac_len, true);
+                             trace_tsig_verified(hex_qo.want_tsig, &hex_qo.tsig_key, resp, (size_t)n, hop_req_mac, hop_req_mac_len, true);
 
         if (dopt->yaml) {
             print_response_yaml(resp, n, target_ips[active_target_idx], port, eff_use_tcp, dopt);
@@ -565,6 +569,8 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
         return 9;
     }
 
+    query_opts_t soa_qo = qo;   /* a --hex packet is what the SOA exchange expects an answer to; the NS query and the addresses above keep the dig defaults */
+    if (hex_payload) dag_hex_query_opts(&soa_qo, hex_payload);
     for (int k = 0; k < all_ns_count; k++) {
         size_t slen = 0;
         uint8_t soa_req_mac[64];
@@ -584,7 +590,7 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
             printf("\n");
         }
         clock_gettime(CLOCK_MONOTONIC, &start_ts);
-        ssize_t sn = do_dns_exchange_auto(all_ns_ips[k].ip, port, &qo, qbuf, slen, resp, sizeof(resp), qo.timeout_sec, eff_use_tcp);
+        ssize_t sn = do_dns_exchange_auto(all_ns_ips[k].ip, port, &soa_qo, qbuf, slen, resp, sizeof(resp), soa_qo.timeout_sec, eff_use_tcp);
         clock_gettime(CLOCK_MONOTONIC, &end_ts);
         int dt_ms = 0;
         if (sn > 0) {

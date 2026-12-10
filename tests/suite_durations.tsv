@@ -324,6 +324,7 @@ tests/run_nsec3_owner_query_test.sh	5
 tests/run_paren_check_test.sh	1
 tests/run_phase2_audit_part2_test.sh	1
 tests/run_phase2_core_audit_test.sh	1
+tests/run_pkg_rootdir_test.sh	1
 tests/run_privilege_drop_root_test.sh	0
 tests/run_program_zone_reload_views_test.sh	2
 tests/run_program_zone_supervisor_test.sh	20

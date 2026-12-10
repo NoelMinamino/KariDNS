@@ -2,6 +2,7 @@
 // the value parsers are the shared ones (node/lib/conf.js).  parseConfig() is pure (text in, object out); loadConfig() reads the file.
 
 import os from 'node:os';
+import { canonicalIp } from './ip.js';
 import { parseBool, parseDuration, parseInt1, parseEnum, parseAbsPath, parseSchema, parseLog, readConfigFile } from '../../node/lib/conf.js';
 
 const parseListen = (v) => {
@@ -19,10 +20,16 @@ const parseOrigin = (v) => {
   return v;
 };
 
-// IP addresses, and `local`: the peer of a UNIX socket (it has no address; a proxy that connects to `listen = /path/to/socket` is trusted by naming it)
+// IP addresses, and `local`: the peer of a UNIX socket (it has no address; a proxy that connects to `listen = /path/to/socket` is trusted by naming it).  An address is
+// kept in its canonical form (ip.js: 2001:DB8::1 and ::ffff:192.0.2.1 become 2001:db8::1 and 192.0.2.1), the form the peer's address is compared in (H7-A4); text that
+// is no address is refused
 const parseAddresses = (v) => {
-  const out = v.split(',').map((s) => s.trim()).filter(Boolean);
-  for (const a of out) if (a !== 'local' && !/^[0-9a-fA-F:.]+$/.test(a)) throw new Error(`expected a list of IP addresses (or local, for a UNIX socket), got ${JSON.stringify(a)}`);
+  const out = [];
+  for (const a of v.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const c = a === 'local' ? a : canonicalIp(a);
+    if (c === null) throw new Error(`expected a list of IP addresses (or local, for a UNIX socket), got ${JSON.stringify(a)}`);
+    if (!out.includes(c)) out.push(c);
+  }
   return out;
 };
 

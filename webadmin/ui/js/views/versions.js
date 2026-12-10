@@ -32,7 +32,7 @@ function outsideNode(ctx, m, zone, where) {
   const names = o.rrsets.map((r) => h('code', null, render(`${relName(r.name, zone)} ${r.type}`)));
   return h('p', { class: 'notice outside' },
     h('strong', null, t(where)), ' ',
-    o.basis === 'audit' ? t('versions.outside-audit', { count: o.count ?? 0 }) : t('versions.outside-generation'),
+    o.basis === 'audit' ? t('versions.outside-audit', { count: `${o.count ?? 0}${o.truncated ? '+' : ''}` }) : t('versions.outside-generation'),
     names.length === 0 ? null : [' ', names.flatMap((n, i) => (i === 0 ? [n] : [', ', n]))],
     ' ', link(router.href('audit', undefined, { zone }), null, t('versions.see-audit')));
 }

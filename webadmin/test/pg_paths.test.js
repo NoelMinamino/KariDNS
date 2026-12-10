@@ -31,12 +31,12 @@ function fakeTx(script = []) {
 
 test('sessions and tokens are looked up by the functions of the schema', async () => {
   const tx = fakeTx([
-    [/session_lookup/, [{ principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created_at: new Date(1000), last_seen: new Date(2000), expires_at: new Date(3000), totp_ok: true }]],
+    [/session_lookup/, [{ principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created_at: new Date(1000), last_seen: new Date(2000), expires_at: new Date(3000), totp_ok: true, mfa_ok: true }]],
     [/api_token_lookup/, [{ principal_id: 5, read_only: false, expires_at: new Date(9000) }]],
   ]);
   const h = Buffer.alloc(32, 9);
-  assert.deepEqual(await S.lookupSession(tx, h, 1), { principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created: 1000, last_seen: 2000, expires: 3000, totp_ok: true });
-  assert.deepEqual(tx.log[0], ['SELECT principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok FROM karidns_auth.session_lookup($1)', [h]]);
+  assert.deepEqual(await S.lookupSession(tx, h, 1), { principal_id: 4, csrf_hash: Buffer.alloc(32, 1), created: 1000, last_seen: 2000, expires: 3000, totp_ok: true, mfa_ok: true });
+  assert.deepEqual(tx.log[0], ['SELECT principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, mfa_ok FROM karidns_auth.session_lookup($1)', [h]]);
   assert.deepEqual(await S.lookupToken(tx, 7, h, 1), { principal_id: 5, read_only: false, expires: 9000 });
   assert.deepEqual(tx.log[1], ['SELECT principal_id, read_only, expires_at FROM karidns_auth.api_token_lookup($1, $2)', [7, h]]);
   assert.equal(await S.lookupSession(fakeTx(), h, 1), undefined);
@@ -153,7 +153,11 @@ test('the audit log is one table; the cursor is the id', async () => {
   const rows = await S.listAudit(tx, { zone: 'z.test', since: 5, until: 6, principalId: 1, changeSet: 'c', table: 'grants' }, { at: '2026-01-02T00:00:00Z', rank: 0, id: 20 }, 50);
   assert.equal(rows[0].source, 'audit');
   assert.equal(rows[0].at, '2026-01-01T00:00:00Z');
-  assert.match(tx.log[0][0], /FROM karidns_auth\.audit_log WHERE 1 = 1 AND zone_name = \$1 AND principal_id = \$2 AND change_set = \$3 AND table_name = \$4 AND at >= \$5 AND at <= \$6 AND id < \$8 ORDER BY id DESC, id DESC LIMIT \$9/);
+  assert.match(tx.log[0][0], /FROM karidns_auth\.audit_log WHERE 1 = 1 AND zone_name = \$1 AND principal_id = \$2 AND change_set = \$3 AND table_name = \$4 AND at >= \$5 AND at <= \$6 AND id < \$7 ORDER BY id DESC, id DESC LIMIT \$8/);
+  // js-server#1 (R3): every parameter is used.  A parameter that no placeholder names has no type on PostgreSQL (42P18 "could not determine data type of parameter $7"):
+  // every page after the first of /audit was a 500, and this test used to expect the statement with the gap ($8, $9, and no $7)
+  assert.deepEqual(tx.log[0][1].map((_, i) => `$${i + 1}`).filter((p) => !tx.log[0][0].includes(`${p} `) && !tx.log[0][0].endsWith(p)), []);
+  assert.equal(tx.log[0][1].length, 8);
 });
 
 test('server status and the schema checks', async () => {
@@ -168,6 +172,11 @@ test('server status and the schema checks', async () => {
   assert.deepEqual(await S.schemaVersions(tx, 's'), { auth: 3, data: 3 });
   assert.deepEqual(await S.missingTables(fakeTx([[/to_regclass/, [{ ok: false }]]]), 's', ['domains']), ['domains']);
   assert.deepEqual(await S.schemaVersions(fakeTx(), 's'), { auth: null, data: null });
+});
+
+test('hasSessionMfa: the column is looked up in information_schema (PostgreSQL) or pragma_table_info (SQLite3)', async () => {
+  assert.equal(await S.hasSessionMfa(fakeTx([[/information_schema\.columns/, [{ n: '1' }]]])), true);
+  assert.equal(await S.hasSessionMfa(fakeTx([[/information_schema\.columns/, [{ n: '0' }]]])), false);
 });
 
 test('the arguments of karidns-zone: the check role on PostgreSQL, the file on SQLite3', () => {
@@ -245,7 +254,9 @@ test('writing zones on PostgreSQL: the statements and their parameters', async (
   assert.match(tx.log.at(-1)[0], /LIMIT 1$/);
   assert.equal(await S.countUnder(tx, 's', 8, 'sub.example.test'), 41);
   assert.deepEqual(tx.log.at(-1)[1], [8, 'sub.example.test', 16, '.sub.example.test']);
-  assert.match(tx.log.at(-1)[0], /r\.disabled IS NOT TRUE/);
+  // js-server / M-4 (R3): a record is counted when `disabled = false`, as the loader reads it; NULL is not served, so `IS NOT TRUE` counted what no server answers
+  assert.match(tx.log.at(-1)[0], /r\.disabled = false/);
+  assert.ok(!/IS NOT TRUE/.test(tx.log.at(-1)[0]));
   // a zone goes by its foreign keys; the reload request is one row
   const d = fakeTx();
   await S.deleteZone(d, 's', 8, 'example.test');
@@ -264,6 +275,7 @@ test('writing zones on PostgreSQL: the statements and their parameters', async (
   assert.equal(await S.producerZone(fakeTx(), 's', 'cat.test'), false);
   assert.deepEqual(await S.zoneViews(tx, 's', 8), ['a']);
   assert.deepEqual(await S.dnskeyRecords(tx, 's', 8, 'example.test'), [{ ttl: 300, content: '257 3 13 AAAA' }]);
+  assert.match(tx.log.at(-1)[0], /AND disabled = false ORDER BY id$/);
   assert.deepEqual(await S.cryptoKeys(tx, 's', 8), [{ id: 1, flags: 257, active: true, published: false }]);
   assert.equal(await S.pendingKeyRequest(tx, 's', 8), 4);
   assert.equal(await S.insertKeyRequest(tx, 's', 8, { kind: 'enable', algorithm: 13, key_type: 'csk' }, 3), 5);
