@@ -123,7 +123,8 @@ CREATE INDEX IF NOT EXISTS grants_policy_idx ON grants (rr_policy_id);
 
 -- The API's own tables (0.6.0 items D and E; the same as in db/karidns_ext.pgsql.sql, docs/karidns-dbloader.md "The WebAdmin tables").
 --   sessions      a browser session: the SHA-256 of the 256-bit cookie value is the key (the cookie itself is never stored), the SHA-256 of the CSRF token, when it was
---                 made, last seen, expires, whether the TOTP step was done, the client (address, user agent; capped).  The audit does not log a change of last_seen alone.
+--                 made, last seen, expires, whether the TOTP step was done (totp_ok) and whether THIS session passed a second factor (mfa_ok: a TOTP code, or
+--                 a provider that answers for it; R3 js-server#4), the client (address, user agent; capped).  The audit does not log a change of last_seen alone.
 --   api_tokens    an API token of a principal ("kdt_<id>_<secret>": the SHA-256 of the secret is stored): its name, read only or not, when it expires (at most a year
 --                 after it was made), when it was last used and when it was revoked.
 --   templates, template_records   zone data templates (E): a named set of records with owners relative to the zone ('@' is the apex; no final dot), copied into a zone
@@ -137,6 +138,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   last_seen    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
   expires_at   TEXT NOT NULL,
   totp_ok      INTEGER NOT NULL DEFAULT 0 CHECK (totp_ok IN (0, 1)),
+  mfa_ok       INTEGER NOT NULL DEFAULT 0 CHECK (mfa_ok IN (0, 1)),
   client       TEXT NULL CHECK (client IS NULL OR length(client) <= 255)
 );
 CREATE INDEX IF NOT EXISTS sessions_principal_idx ON sessions (principal_id);
@@ -564,18 +566,18 @@ BEGIN
   VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
           (SELECT change_set FROM karidns_auth_actor), 'sessions', 'I', NULL, NULL,
           NULL,
-          json_object('id_hash', '<redacted>', 'principal_id', NEW.principal_id, 'csrf_hash', '<redacted>', 'created_at', NEW.created_at, 'last_seen', NEW.last_seen, 'expires_at', NEW.expires_at, 'totp_ok', NEW.totp_ok, 'client', NEW.client));
+          json_object('id_hash', '<redacted>', 'principal_id', NEW.principal_id, 'csrf_hash', '<redacted>', 'created_at', NEW.created_at, 'last_seen', NEW.last_seen, 'expires_at', NEW.expires_at, 'totp_ok', NEW.totp_ok, 'mfa_ok', NEW.mfa_ok, 'client', NEW.client));
 END;
 DROP TRIGGER IF EXISTS karidns_audit_sessions_upd;
 CREATE TRIGGER karidns_audit_sessions_upd AFTER UPDATE ON sessions
 WHEN NOT (OLD.id_hash IS NEW.id_hash AND OLD.principal_id IS NEW.principal_id AND OLD.csrf_hash IS NEW.csrf_hash AND OLD.created_at IS NEW.created_at
-          AND OLD.expires_at IS NEW.expires_at AND OLD.totp_ok IS NEW.totp_ok AND OLD.client IS NEW.client)
+          AND OLD.expires_at IS NEW.expires_at AND OLD.totp_ok IS NEW.totp_ok AND OLD.mfa_ok IS NEW.mfa_ok AND OLD.client IS NEW.client)
 BEGIN
   INSERT INTO karidns_auth_audit (db_role, principal_id, principal_name, change_set, table_name, op, zone_name, row_id, before, after)
   VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
           (SELECT change_set FROM karidns_auth_actor), 'sessions', 'U', NULL, NULL,
-          json_object('id_hash', '<redacted>', 'principal_id', OLD.principal_id, 'csrf_hash', '<redacted>', 'created_at', OLD.created_at, 'last_seen', OLD.last_seen, 'expires_at', OLD.expires_at, 'totp_ok', OLD.totp_ok, 'client', OLD.client),
-          json_object('id_hash', '<redacted>', 'principal_id', NEW.principal_id, 'csrf_hash', '<redacted>', 'created_at', NEW.created_at, 'last_seen', NEW.last_seen, 'expires_at', NEW.expires_at, 'totp_ok', NEW.totp_ok, 'client', NEW.client));
+          json_object('id_hash', '<redacted>', 'principal_id', OLD.principal_id, 'csrf_hash', '<redacted>', 'created_at', OLD.created_at, 'last_seen', OLD.last_seen, 'expires_at', OLD.expires_at, 'totp_ok', OLD.totp_ok, 'mfa_ok', OLD.mfa_ok, 'client', OLD.client),
+          json_object('id_hash', '<redacted>', 'principal_id', NEW.principal_id, 'csrf_hash', '<redacted>', 'created_at', NEW.created_at, 'last_seen', NEW.last_seen, 'expires_at', NEW.expires_at, 'totp_ok', NEW.totp_ok, 'mfa_ok', NEW.mfa_ok, 'client', NEW.client));
 END;
 DROP TRIGGER IF EXISTS karidns_audit_sessions_del;
 CREATE TRIGGER karidns_audit_sessions_del AFTER DELETE ON sessions
@@ -583,7 +585,7 @@ BEGIN
   INSERT INTO karidns_auth_audit (db_role, principal_id, principal_name, change_set, table_name, op, zone_name, row_id, before, after)
   VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
           (SELECT change_set FROM karidns_auth_actor), 'sessions', 'D', NULL, NULL,
-          json_object('id_hash', '<redacted>', 'principal_id', OLD.principal_id, 'csrf_hash', '<redacted>', 'created_at', OLD.created_at, 'last_seen', OLD.last_seen, 'expires_at', OLD.expires_at, 'totp_ok', OLD.totp_ok, 'client', OLD.client),
+          json_object('id_hash', '<redacted>', 'principal_id', OLD.principal_id, 'csrf_hash', '<redacted>', 'created_at', OLD.created_at, 'last_seen', OLD.last_seen, 'expires_at', OLD.expires_at, 'totp_ok', OLD.totp_ok, 'mfa_ok', OLD.mfa_ok, 'client', OLD.client),
           NULL);
 END;
 

@@ -279,6 +279,7 @@ test('the daemon: starts, reads the configuration again on SIGHUP, stops on SIGT
   for (const sig of ['SIGTERM', 'SIGINT']) {
     const log = [];
     const proc = new EventEmitter();
+    const wipeArgs = [];
     let loads = 0;
     const deps = {
       loadConfig: () => {
@@ -290,7 +291,7 @@ test('the daemon: starts, reads the configuration again on SIGHUP, stops on SIGT
       createLogger: () => ({ info: (m) => log.push(`info ${m}`), warn: (m) => log.push(`warn ${m}`), error: (m) => log.push(`error ${m}`), close: () => log.push('log closed') }),
       openDb: async () => fakeDb(log),
       checkWorkDir: () => null,
-      wipeStale: () => ['x.test.1.1'],
+      wipeStale: (...a) => { wipeArgs.push(a); return ['x.test.1.1']; },
     };
     const p = main(['-c', '/c.conf'], { proc, deps, stdout: out(), stderr: out() });
     while (!log.some((l) => /started/.test(l))) await new Promise((r) => setTimeout(r, 5));
@@ -301,6 +302,7 @@ test('the daemon: starts, reads the configuration again on SIGHUP, stops on SIGT
     assert.equal(await p, 0);
     assert.ok(log.some((l) => l.includes(`karidns-signer ${VERSION} started (sqlite3, 1 worker(s))`)));
     assert.ok(log.some((l) => /wiped 1 work directory/.test(l)));
+    assert.deepEqual(wipeArgs, [['/var/db/karidns-signer/work', { maxAgeMs: (1800 * 2 + 3600) * 1000 }]], 'a directory of a live pid that nothing has written to for twice the timeout and an hour is a dead signer (H7-S4)');
     assert.ok(log.some((l) => /configuration read again/.test(l)));
     assert.ok(log.some((l) => /error the configuration was not read: syntax error in line 2/.test(l)));
     assert.ok(log.some((l) => /error the configuration was not read: .*needs 'sqlite-file'/.test(l)));

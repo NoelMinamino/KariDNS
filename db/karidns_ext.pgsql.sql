@@ -858,8 +858,11 @@ CREATE TABLE IF NOT EXISTS karidns_auth.sessions (
   last_seen    TIMESTAMPTZ NOT NULL DEFAULT now(),
   expires_at   TIMESTAMPTZ NOT NULL,
   totp_ok      BOOLEAN NOT NULL DEFAULT false,
+  mfa_ok       BOOLEAN NOT NULL DEFAULT false,
   client       TEXT NULL CHECK (client IS NULL OR length(client) <= 255)
 );
+-- (a file of this schema version made before mfa_ok: the sessions of its people are made again by a sign-in)
+ALTER TABLE karidns_auth.sessions ADD COLUMN IF NOT EXISTS mfa_ok BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS sessions_principal_idx ON karidns_auth.sessions (principal_id);
 CREATE INDEX IF NOT EXISTS sessions_expires_idx ON karidns_auth.sessions (expires_at);
 
@@ -957,10 +960,12 @@ CREATE TRIGGER karidns_template_records_revision AFTER INSERT OR UPDATE OR DELET
 -- policies of sessions and api_tokens show a principal its own rows, so a request that carries nothing but the cookie or the token could not find its
 -- own row; these two functions (SECURITY DEFINER, EXECUTE granted to the API role by its script) return the row of an unexpired, unrevoked credential
 -- of a principal that is not disabled, and nothing else.
-CREATE OR REPLACE FUNCTION karidns_auth.session_lookup(h bytea) RETURNS TABLE (principal_id bigint, csrf_hash bytea, created_at timestamptz, last_seen timestamptz,
-                                                                           expires_at timestamptz, totp_ok boolean)
+-- (the columns it returns changed with mfa_ok: CREATE OR REPLACE cannot do that, so it is dropped first; apply db/karidns_api_role.pgsql.sql again for its EXECUTE grant)
+DROP FUNCTION IF EXISTS karidns_auth.session_lookup(bytea);
+CREATE FUNCTION karidns_auth.session_lookup(h bytea) RETURNS TABLE (principal_id bigint, csrf_hash bytea, created_at timestamptz, last_seen timestamptz,
+                                                                           expires_at timestamptz, totp_ok boolean, mfa_ok boolean)
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
-  SELECT s.principal_id, s.csrf_hash, s.created_at, s.last_seen, s.expires_at, s.totp_ok
+  SELECT s.principal_id, s.csrf_hash, s.created_at, s.last_seen, s.expires_at, s.totp_ok, s.mfa_ok
     FROM karidns_auth.sessions s JOIN karidns_auth.principals p ON p.id = s.principal_id AND NOT p.disabled
    WHERE s.id_hash = h AND s.expires_at > now()
 $$;

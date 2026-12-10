@@ -191,7 +191,8 @@ export async function main(argv, io = {}) {
     log.close();
     return 1;
   }
-  const wiped = (deps.wipeStale ?? wipeStale)(s['work-dir']);
+  // (a directory of a live pid that nothing has written to for this long is a dead signer's: workdir.js wipeStale)
+  const wiped = (deps.wipeStale ?? wipeStale)(s['work-dir'], { maxAgeMs: (s.timeout * 2 + 3600) * 1000 });
   if (wiped.length) log.warn(`wiped ${wiped.length} work directory(ies) of a signer that died`);
   const ctx = {
     config, db, log, tools: tools(s), work: s['work-dir'],

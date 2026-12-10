@@ -164,6 +164,10 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
           // (a version 3 schema made by an earlier release lacks the tables added since: the files of this release add them when they are applied again)
           problems.push(`dataset ${d.name}: missing tables: ${r.missing.join(', ')} (apply ${s.database === 'pg' ? 'db/karidns_ext.pgsql.sql, then db/karidns_api_role.pgsql.sql,' : 'db/karidns_ext.sqlite3.sql and db/karidns_auth.sqlite3.sql'} of this release again)`);
         }
+        else if (!(await backend.tx({}, (tx) => S.hasSessionMfa(tx)))) {
+          // (0.7: a session says whether it passed a second factor; the column is new, and the file of SQLite3 cannot add it when it is applied again)
+          problems.push(`dataset ${d.name}: auth.sessions has no column mfa_ok (${s.database === 'pg' ? 'apply db/karidns_ext.pgsql.sql, then db/karidns_api_role.pgsql.sql, of this release again' : 'run DROP TABLE sessions in the auth file (the sessions end), then apply db/karidns_auth.sqlite3.sql of this release again'})`);
+        }
         else notes.push(`dataset ${d.name}: schema version 3, all tables there`);
       }
     } catch (e) {

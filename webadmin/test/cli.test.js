@@ -789,6 +789,20 @@ test('inspect: the files, the tools, the schema', async () => {
   }
 });
 
+test('inspect: a sessions table without mfa_ok (made before 0.7) is a problem, and the answer says how to add it (R3 js-server#4)', async () => {
+  const d = await deploy();
+  try {
+    fs.chmodSync(path.join(d.dir, 'auth.sqlite3'), 0o600);
+    assert.ok((await inspect(d.config, { backend: d.backend, uid: undefined })).notes.some((n) => /schema version 3, all tables there/.test(n)));
+    // (the audit triggers of the table name the column: they go with the table, as `DROP TABLE sessions` of the upgrade notes does)
+    d.backend.db.exec('DROP TABLE auth.sessions; CREATE TABLE auth.sessions (id_hash BLOB PRIMARY KEY, principal_id INTEGER NOT NULL, csrf_hash BLOB NOT NULL, created_at TEXT, last_seen TEXT, expires_at TEXT NOT NULL, totp_ok INTEGER NOT NULL DEFAULT 0, client TEXT)');
+    const r = await inspect(d.config, { backend: d.backend, uid: undefined });
+    assert.ok(r.problems.some((p) => /dataset main: auth\.sessions has no column mfa_ok \(run DROP TABLE sessions in the auth file/.test(p)), r.problems.join('|'));
+  } finally {
+    await d.close();
+  }
+});
+
 test('inspect: the types karidns-zone names, and the restricted control key of SQLite3 (the file and karictl)', async () => {
   const d = await deploy();
   try {
@@ -827,13 +841,17 @@ test('inspect on PostgreSQL: both connection files are checked, the datasets are
   const seen = [];
   // the privileges of the API role (0.7, S.authAccess): one row per table and privilege of the VALUES list, with what the fake says
   const access = (deny = {}) => async (q) => [...q.matchAll(/\('(\w+)', '(\w+)'\)/g)].map(([, t, p]) => ({ t, p, may: !deny.may?.includes(`${t}:${p}`), rls: !deny.rls?.includes(t) }));
-  const backend = { tx: async (o, fn) => fn({ dialect: 'pg', A: 'karidns_auth.', z: (s) => { seen.push(s); return `"${s}".`; }, get: async (sql) => (/max\(version\)/.test(sql) ? { v: 3 } : { ok: true }), all: access() }) };
+  const backend = { tx: async (o, fn) => fn({ dialect: 'pg', A: 'karidns_auth.', z: (s) => { seen.push(s); return `"${s}".`; }, get: async (sql) => (/max\(version\)/.test(sql) ? { v: 3 } : /column_name = 'mfa_ok'/.test(sql) ? { n: 1 } : { ok: true }), all: access() }) };
   const read = (mode) => (file, o) => {
     assert.deepEqual([file, o.uid, o.program], ['/api.ci', 1000, 'karidns-webadmin']);
     if (mode !== 0o600) throw new Error(`/api.ci has mode ${mode.toString(8).padStart(4, '0')}, it must be 0600 or 0400`);
     return 'host=/tmp';
   };
   const ok = await inspect(cfg, { backend, readPrivate: read(0o600), st: { check: st(0o100400) }, uid: 1000 });
+  // a sessions table without mfa_ok (made before 0.7, R3 js-server#4): PostgreSQL gets the files to apply again
+  const noMfa = { tx: async (o, fn) => backend.tx(o, (tx) => fn({ ...tx, get: async (sql) => (/column_name = 'mfa_ok'/.test(sql) ? { n: 0 } : tx.get(sql)) })) };
+  const lacks = await inspect(cfg, { backend: noMfa, readPrivate: read(0o600), st: { check: st(0o100400) }, uid: 1000 });
+  assert.ok(lacks.problems.includes('dataset one: auth.sessions has no column mfa_ok (apply db/karidns_ext.pgsql.sql, then db/karidns_api_role.pgsql.sql, of this release again)'), lacks.problems.join('|'));
   assert.deepEqual(ok.problems.filter((p) => !/totp-key-file/.test(p)), []);
   assert.deepEqual([...new Set(seen)], ['s1', 's2']);
   assert.ok(ok.notes.includes('api-conninfo-file /api.ci: fine'));
@@ -846,7 +864,7 @@ test('inspect on PostgreSQL: both connection files are checked, the datasets are
   // the tokens of groups (0.7): listed by the SECURITY DEFINER function, a warning that names them; a database without the function is a warning that says what to apply
   const tokens = Array.from({ length: 22 }, (_, i) => ({ id: String(i + 1), name: i ? `t${i}` : 'deploy "ci"', principal: 'ops' }));
   const sqls = [];
-  const withTokens = (all) => ({ tx: async (o, fn) => fn({ dialect: 'pg', A: 'karidns_auth.', z: (s) => `"${s}".`, get: async (sql) => (/max\(version\)/.test(sql) ? { v: 3 } : { ok: true }), all: async (q) => (/has_table_privilege/.test(q) ? access()(q) : all(q)) }) });
+  const withTokens = (all) => ({ tx: async (o, fn) => fn({ dialect: 'pg', A: 'karidns_auth.', z: (s) => `"${s}".`, get: async (sql) => (/max\(version\)/.test(sql) ? { v: 3 } : /column_name = 'mfa_ok'/.test(sql) ? { n: 1 } : { ok: true }), all: async (q) => (/has_table_privilege/.test(q) ? access()(q) : all(q)) }) });
   const g = await inspect(dflt, { backend: withTokens(async (q) => { sqls.push(q); return tokens; }), readPrivate: read(0o600), st: { check: st(0o100400) }, uid: 1000 });
   assert.deepEqual(sqls, ['SELECT id, name, principal FROM karidns_auth.group_tokens() ORDER BY id']);
   assert.equal(g.warnings.length, 1);
@@ -857,7 +875,7 @@ test('inspect on PostgreSQL: both connection files are checked, the datasets are
   assert.deepEqual(old.warnings, ['the tokens of groups could not be listed (function karidns_auth.group_tokens() does not exist): on PostgreSQL apply db/karidns_ext.pgsql.sql and db/karidns_api_role.pgsql.sql of this release']);
   assert.deepEqual(old.problems.filter((p) => !/totp-key-file/.test(p)), [], 'a warning, not a problem');
   // an ext file applied again without the role script after it: a table the API role may not use, or where row level security does not bind it, stops the start
-  const priv = (deny, fail) => ({ tx: async (o, fn) => fn({ dialect: 'pg', A: 'karidns_auth.', z: (s) => `"${s}".`, get: async (sql) => (/max\(version\)/.test(sql) ? { v: 3 } : { ok: true }),
+  const priv = (deny, fail) => ({ tx: async (o, fn) => fn({ dialect: 'pg', A: 'karidns_auth.', z: (s) => `"${s}".`, get: async (sql) => (/max\(version\)/.test(sql) ? { v: 3 } : /column_name = 'mfa_ok'/.test(sql) ? { n: 1 } : { ok: true }),
     all: async (q) => { if (fail) throw new Error(fail); return /has_table_privilege/.test(q) ? access(deny)(q) : []; } }) });
   const look = (b) => inspect(dflt, { backend: b, readPrivate: read(0o600), st: { check: st(0o100400) }, uid: 1000 }).then((r) => r.problems.filter((p) => !/totp-key-file/.test(p)));
   assert.deepEqual(await look(priv({ may: ['preferences:SELECT', 'preferences:DELETE'] })),
