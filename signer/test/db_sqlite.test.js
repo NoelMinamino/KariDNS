@@ -410,6 +410,28 @@ test('0.7 catch-up: changed since the signature = another generation than signed
   } finally { t.done(); }
 });
 
+test('catch-up: a disabled SOA row is not an SOA of the zone, and a NULL `disabled` is a disabled row (as the loader and the joins read it; R3 sandbox-drivers#1)', async () => {
+  const t = fresh();
+  try {
+    const a = id(t.raw, 'a.test');
+    const gen = (d) => t.raw.prepare('SELECT coalesce((SELECT generation FROM karidns_zone_state WHERE domain_id = ?), 0) AS g').get(d).g;
+    t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${a}, 'X-KARIDNS-SIGNER', '1')`);
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test 7 7200 3600 1209600 300', 300)`);
+    const signed = () => t.db.recordSuccess(a, { signedAt: 0, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: gen(a) });   // (a write to the zone grows its generation: signed again at the one it has, so that only the serial rule is looked at)
+    await signed();
+    assert.deepEqual(await t.db.catchUp(), []);
+    // a second SOA row, of another serial, whose disabled is NULL: not the zone's SOA (the old `NOT coalesce(r.disabled, 0)` took it for an enabled one: the zone was due for good)
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test 99 7200 3600 1209600 300', 300, NULL)`);
+    t.raw.exec(`INSERT INTO records (domain_id, name, type, content, ttl, disabled) VALUES (${a}, 'a.test', 'SOA', 'ns1.a.test hostmaster.a.test 98 7200 3600 1209600 300', 300, 1)`);
+    await signed();
+    assert.deepEqual(await t.db.catchUp(), []);
+    // the same row enabled: the serial is not the one the signer wrote, the zone waits
+    t.raw.exec(`UPDATE records SET disabled = 0 WHERE domain_id = ${a} AND content LIKE '% 99 %'`);
+    await signed();
+    assert.deepEqual(await t.db.catchUp(), [a]);
+  } finally { t.done(); }
+});
+
 test('0.7: a database without karidns_signer_state.signed_generation: the signer refuses to start and names the file to apply', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-sq-'));
   const file = path.join(dir, 'p.sqlite3');

@@ -1068,6 +1068,14 @@ static void test_signer_waiting(void) {
                          "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (9009, 'www.sw9.test', 'A', '192.0.2.9', 300, 0, false)", st, sizeof(st));
         CHECK_MSG(strcmp(st, "40001") == 0, "a writer that committed after the snapshot of the signature makes its write fail with 40001 (got '%s')", st);
     }
+    /* R3 sandbox-drivers#1: 9010 is signed at the generation it has, with its SOA serial (7), and has a second SOA row of another serial (99) whose `disabled` is NULL.  A NULL
+     * `disabled` is a disabled row (the loader and the joins read it so: `disabled = false` does not match it), so the row is not the zone's SOA and the zone does not wait;
+     * the rule had `NOT coalesce(r.disabled, false)`, which took it for an enabled SOA of another serial, and the zone waited for the signer for good */
+    Q("INSERT INTO domains (id, name, type) VALUES (9010, 'sw10.test', 'NATIVE'); INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES "
+      "(9010, 'sw10.test', 'SOA', 'ns1.sw10.test host.sw10.test 7 3600 600 86400 300', 300, 0, false), "
+      "(9010, 'sw10.test', 'SOA', 'ns1.sw10.test host.sw10.test 99 3600 600 86400 300', 300, 0, NULL)");
+    Q("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (9010, 'X-KARIDNS-SIGNER', '1')");
+    Q("INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 9010, to_timestamp(0), 7, generation FROM karidns_zone_state WHERE domain_id = 9010");
     db_conn_t *c = open_drv(NULL);
     if (!c) return;
     CHECK(D->signer_waiting != NULL);
@@ -1080,10 +1088,10 @@ static void test_signer_waiting(void) {
     size_t cnt = 0;
     CHECK(D->signer_waiting(c, stop_key, &cnt) == DB_STOPPED && cnt == 1);
     {   /* 0.7 review: signer_state_in(), the rule of signer_waiting() for listed zones */
-        const int64_t q[10] = { 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9999 };
+        const int64_t q[11] = { 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9999 };
         sst_t ss = { .n = 0 };
-        CHECK(D->signer_state_in != NULL && D->signer_state_in(c, q, 10, sst_add, &ss) == 0);
-        CHECK_MSG(ss.n == 8 && ss.id[0] == 9001 && ss.f[0] == 1 && ss.id[1] == 9002 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 3 && ss.id[4] == 9006 && ss.f[4] == 0
+        CHECK(D->signer_state_in != NULL && D->signer_state_in(c, q, 11, sst_add, &ss) == 0);
+        CHECK_MSG(ss.n == 9 && ss.id[8] == 9010 && ss.f[8] == 1 && ss.id[0] == 9001 && ss.f[0] == 1 && ss.id[1] == 9002 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 3 && ss.id[4] == 9006 && ss.f[4] == 0
                   && ss.id[5] == 9007 && ss.f[5] == 1 && ss.id[6] == 9008 && ss.f[6] == 3 && ss.id[7] == 9009 && ss.f[7] == 3, "%zu rows", ss.n);
         int64_t big[300];                                                /* (any n: one array, more than DB_IN_MAX ids) */
         for (int i = 0; i < 300; i++) big[i] = 8000 + i;

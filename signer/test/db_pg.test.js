@@ -196,7 +196,8 @@ test('catch-up and signer zones', async () => {
   assert.match(main.log[2][0], /split_part\(r\.content, ' ', 3\)::bigint END <> s\.signed_serial/);
   // 0.7 (F-16): no out-of-range cast of a long word, and a disabled SOA row is not the zone's
   assert.match(main.log[2][0], /~ '\^\[0-9\]\{1,10\}\$'/);
-  assert.match(main.log[2][0], /AND NOT coalesce\(r\.disabled, false\)/);
+  assert.match(main.log[2][0], /AND r\.disabled = false AND lower\(r\.name\)/);   // (R3 sandbox-drivers#1: a NULL disabled is a disabled row, as the loader reads it)
+  assert.doesNotMatch(main.log[2][0], /coalesce\(r\.disabled/);
   main.log.length = 0;
   FakeClient.script = () => ({ rows: [{ id: 9, name: 'z.test' }] });
   assert.deepEqual(await db.signerZones(Array.from({ length: 5001 }, (_, i) => i)), [{ id: 9, name: 'z.test' }, { id: 9, name: 'z.test' }]);

@@ -5061,6 +5061,14 @@ static void test_signer_generation(void) {
     }
     sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 1, 0, 7, generation FROM karidns_zone_state WHERE domain_id = 1");
     sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial) VALUES (3, CAST(strftime('%%s', 'now') AS INTEGER) + 1, 7)");
+    /* R3 sandbox-drivers#1: zone 4 is signed at the generation it has, with its SOA serial (7), and has a second SOA row of another serial (99) whose `disabled` is NULL.  A NULL
+     * `disabled` is a disabled row (the loader and the joins read it so: `disabled = 0` does not match it), so the row is not the zone's SOA and the zone does not wait; the rule
+     * had `NOT coalesce(r.disabled, 0)`, which took the row for an enabled SOA of another serial, and the zone waited for the signer for good (a signature leaves the row alone) */
+    add_simple_zone(db, 4, 40, "g4.test");
+    sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (4, 'X-KARIDNS-SIGNER', '1')");
+    raw_exec(db, "INSERT INTO records (id, domain_id, name, type, content, ttl, prio, disabled, ordername)"
+                 " VALUES (49, 4, 'g4.test', 'SOA', 'ns1.g4.test hostmaster.g4.test 99 7200 3600 1209600 300', 3600, 0, NULL, NULL)");
+    sqlf(db, "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT 4, 0, 7, generation FROM karidns_zone_state WHERE domain_id = 4");   /* (after the extra row: a write grows the generation) */
     sqlite3 *w = raw_open(path, SQLITE_OPEN_READWRITE);
     CHECK(w != NULL);
     if (w) {
@@ -5089,19 +5097,19 @@ static void test_signer_generation(void) {
         CHECK(c != NULL && D->check_schema(c, NULL) == 0);
         if (!c) return;
         keyset_t ks = { .n = 0 };
-        const int64_t q[3] = { 1, 2, 3 };
+        const int64_t q[4] = { 1, 2, 3, 4 };
         sgst_t ss = { .n = 0 };
         CHECK(D->begin_snapshot(c) == 0);
         if (pass == 0) {
             CHECK(D->signer_waiting(c, keyset_add, &ks) == 0);
-            CHECK(D->signer_state_in(c, q, 3, sgst_add, &ss) == 0 && ss.n == 3);
-            CHECK_MSG(ks.n == 2 && ks.v[0] == 2 && ks.v[1] == 3, "with the generation: %zu zones wait (2 and 3 must, 1 not)", ks.n);
-            CHECK(ss.f[0] == 1 && ss.f[1] == 3 && ss.f[2] == 3);
+            CHECK(D->signer_state_in(c, q, 4, sgst_add, &ss) == 0 && ss.n == 4);
+            CHECK_MSG(ks.n == 2 && ks.v[0] == 2 && ks.v[1] == 3, "with the generation: %zu zones wait (2 and 3 must, 1 and 4 not)", ks.n);
+            CHECK(ss.f[0] == 1 && ss.f[1] == 3 && ss.f[2] == 3 && ss.f[3] == 1);
         } else {
             CHECK(D->signer_waiting(c, keyset_add, &ks) == -1 && ks.n == 0);
             CHECK_MSG(strstr(D->errmsg(c), "signer_waiting: karidns_signer_state has no column signed_generation") &&
                       strstr(D->errmsg(c), "apply db/karidns_ext_signed_generation.sqlite3.sql once"), "%s", D->errmsg(c));
-            CHECK(D->signer_state_in(c, q, 3, sgst_add, &ss) == -1 && ss.n == 0);
+            CHECK(D->signer_state_in(c, q, 4, sgst_add, &ss) == -1 && ss.n == 0);
         }
         D->end_snapshot(c);
         D->close(c);
