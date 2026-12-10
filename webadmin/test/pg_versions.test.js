@@ -140,4 +140,22 @@ test('templates: the statements; the SOA defaults are six columns; the records a
   // a template that is not there: nothing is written to its records
   const gone = { ...fakeTx(), run: async () => ({ changes: 0 }) };
   assert.equal(await S.updateTemplate(gone, 99, { records: [] }), 0);
+  // H7-2: the revision that was read is in the UPDATE itself (the checks before it take time); a template of another revision is changed by no statement
+  const guarded = fakeTx();
+  await S.updateTemplate(guarded, 4, { description: 'd', records: [] }, 6);
+  assert.match(guarded.log[0][0], /^UPDATE karidns_auth\.templates SET description = \$1 WHERE id = \$2 AND revision = \$3$/);
+  assert.deepEqual(guarded.log[0][1], ['d', 4, 6]);
+  const stale = { ...fakeTx(), run: async () => ({ changes: 0 }) };
+  const staleLog = [];
+  stale.run = async (sql) => { staleLog.push(sql); return { changes: 0 }; };
+  assert.equal(await S.updateTemplate(stale, 4, { records: [{ owner: '@', type: 'A', content: 'x' }] }, 1), 0);
+  assert.equal(staleLog.length, 1, 'the records of a template that was not changed are not replaced');
+});
+
+test('H7-1: the newest version of a zone is a max() of its versions; none is 0', async () => {
+  const tx = fakeTx([[/max\(v\.version\)/, [{ n: 12 }]]]);
+  assert.equal(await S.headVersion(tx, 's', 8), 12);
+  assert.deepEqual(tx.log[0], ['SELECT max(v.version) AS n FROM "s".karidns_zone_versions v WHERE v.domain_id = $1', [8]]);
+  assert.equal(await S.headVersion(fakeTx([[/max/, [{ n: null }]]]), 's', 8), 0);
+  assert.equal(await S.headVersion(fakeTx(), 's', 8), 0);
 });

@@ -192,7 +192,9 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
 
   // a 401 came: ask the app to sign in again; one dialog at a time
   function reauth() {
-    if (!reauthHandler || st.leaving) return Promise.resolve('cancel');
+    // (js-ui#4: a late 401 after a sign-out here, after "Cancel" of this dialog, or after a sign-out in another tab finds the tab signed out already: no dialog over the
+    // sign-in screen.  Every caller goes through api.js: reload poll, /version, the IDN hint, the account screen)
+    if (!reauthHandler || st.leaving || (st.status !== 'in' && st.status !== 'expired')) return Promise.resolve('cancel');
     if (st.pending) return st.pending;
     st.previous = st.me?.principal.id ?? st.previous;
     st.pending = reauthHandler().then((outcome) => {
@@ -221,7 +223,7 @@ export function createSession({ api, timers, now, BroadcastChannel: BC }) {
           else if (st.me?.principal?.id !== prevId) {
             emit('logout');
             emit('other-tab-login');
-          }
+          } else if (st.pending) emit('other-tab-login');   // (js-ui#1: the same person, and a sign-in dialog of a 401 is open: it closes, "Cancel" must not sign this tab out)
         }).catch(() => {});
       } else if (type === 'idle') {
         applyIdle(ev.data);

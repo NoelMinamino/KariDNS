@@ -767,6 +767,13 @@ export async function getVersion(tx, schema, domainId, version, { zone, visibili
   return r && versionHeader(r);
 }
 
+// The number of the newest version of a zone (0: it has none): what a change that must not overtake a version made in between compares (`expect_version`, H7-1).  The
+// numbers only grow (the oldest versions are pruned, the newest stays), so a version made after the preview is a larger number whatever was pruned.
+export async function headVersion(tx, schema, domainId) {
+  const r = await tx.get(`SELECT max(v.version) AS n FROM ${tx.z(schema)}karidns_zone_versions v WHERE v.domain_id = $1`, [domainId]);
+  return Number(r?.n ?? 0);
+}
+
 // the delta of one version, `limit` + 1 RRsets after the cursor { name, type }, in (owner, type) order: [{ owner, type, before, after }] (the lines are LF separated text)
 export async function versionRRsets(tx, schema, versionId, { zone, visibility, after, limit }) {
   const Z = tx.z(schema);
@@ -900,15 +907,16 @@ export async function createTemplate(tx, t, createdBy) {
   return id;
 }
 
-// patch: any of name, description, soa (null clears), records (the whole list); -> the number of templates changed (0: there is none)
-export async function updateTemplate(tx, id, patch) {
+// patch: any of name, description, soa (null clears), records (the whole list); expectRevision (optional): only a template that has this revision is changed;
+// -> the number of templates changed (0: there is none, or its revision is another)
+export async function updateTemplate(tx, id, patch, expectRevision) {
   const q = new Q();
   const set = [];
   if (patch.name !== undefined) set.push(`name = ${q.add(patch.name)}`);
   if (patch.description !== undefined) set.push(`description = ${q.add(patch.description)}`);
   if (patch.soa !== undefined) SOA_COLS.forEach((c, i) => set.push(`${c} = ${q.add(soaValues(patch.soa)[i])}`));
   if (set.length === 0) set.push('name = name');
-  const n = (await tx.run(`UPDATE ${tx.A}templates SET ${set.join(', ')} WHERE id = ${q.add(id)}`, q.params)).changes;
+  const n = (await tx.run(`UPDATE ${tx.A}templates SET ${set.join(', ')} WHERE id = ${q.add(id)}${expectRevision === undefined ? '' : ` AND revision = ${q.add(expectRevision)}`}`, q.params)).changes;
   if (n && patch.records !== undefined) await putRecords(tx, id, patch.records);
   return n;
 }

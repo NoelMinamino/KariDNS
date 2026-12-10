@@ -10,7 +10,7 @@ import { renderChangeFile, renderExpectations, parseLine } from '../changes.js';
 import { runChange, checkDiff } from '../pipeline.js';
 import { fold, diffEntries, showEntry, rollbackRRsets, outsideChanges, MAX_FOLD_ROWS } from '../versions.js';
 import { dataset, zoneParam, zoneGrants, versionParam, page } from './common.js';
-import { loadFacts, editable, wantReload } from './write.js';
+import { loadFacts, editable, wantReload, EXPECT_VERSION } from './write.js';
 
 const EDIT_MS = 120000;
 const VERSION_CURSOR = (o) => Number.isSafeInteger(o?.v) && o.v >= 1 && o.v <= 2147483647;
@@ -162,7 +162,7 @@ const CONFLICT = {
   }),
 };
 
-// POST .../versions/{n}/rollback {comment?, dry_run?, force?, reload?}: a change set that restores every RRset the versions after n touched to its state at n.  A
+// POST .../versions/{n}/rollback {comment?, dry_run?, force?, reload?, expect_version?}: a change set that restores every RRset the versions after n touched to its state at n.  A
 // new version of kind `rollback` (rollback_of n), the serial raised, validated and checked against the grants like any change set: the caller needs one grant that allows
 // every RRset restored.  An RRset that was changed after the newest version that touched it is a conflict (409; the dry run lists them in `conflicts`), unless `force`.
 export async function rollback(ctx) {
@@ -171,7 +171,7 @@ export async function rollback(ctx) {
   const zone = zoneParam(ctx);
   const gs = zoneGrants(ctx, ds, zone);
   const n = versionParam(ctx);
-  const body = shape(ctx.body, { comment: { type: 'string', max: 900 }, dry_run: { type: 'bool' }, force: { type: 'bool' }, reload: { type: 'bool' } });
+  const body = shape(ctx.body, { comment: { type: 'string', max: 900 }, dry_run: { type: 'bool' }, force: { type: 'bool' }, reload: { type: 'bool' }, expect_version: EXPECT_VERSION });
   const facts = await loadFacts(ctx, ds, zone);
   editable(facts);
   const want = wantReload(app, body.reload);
@@ -185,6 +185,6 @@ export async function rollback(ctx) {
     return { rrsets: plan.rrsets, label, maps: renderChangeFile(plan.rrsets, label), expectations: renderExpectations(plan.rrsets) };
   };
   const comment = body.comment ? `rollback to version ${n}: ${body.comment}` : `rollback to version ${n}`;
-  const out = await runChange(ctx, { ds, zone, facts, kind: 'rollback', rollbackOf: n, build, conflict: CONFLICT, comment, dryRun: body.dry_run === true, want, timeoutMs: EDIT_MS });
+  const out = await runChange(ctx, { ds, zone, facts, kind: 'rollback', rollbackOf: n, build, conflict: CONFLICT, comment, dryRun: body.dry_run === true, want, guardVersion: true, expectVersion: body.expect_version, timeoutMs: EDIT_MS });
   return { ...out, rollback_of: n, ...info };
 }

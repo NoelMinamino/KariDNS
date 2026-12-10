@@ -3,9 +3,10 @@
 // 404); the page lists the policies it believes are within the person's own and shows the service's refusal otherwise.
 
 import { h, fill } from '../dom.js';
-import { problemNodes, isGlobal } from '../widgets.js';
+import { problemNodes, isGlobal, capNotice } from '../widgets.js';
 import { zoneFrame } from './zoneframe.js';
 import { grantsTable, grantForm } from './grants.js';
+import { listAll } from '../adminlib.js';
 
 export function zoneGrantsView(ctx, { params }) {
   const { api, i18n } = ctx;
@@ -22,13 +23,14 @@ export function zoneGrantsView(ctx, { params }) {
 
     async function load() {
       try {
-        const [list, policies] = await Promise.all([api.get('/grants', { query: { zone: info.name, limit: 100 } }), api.get('/rr-policies', { query: { limit: 500 } })]);
+        const [list, policies] = await Promise.all([listAll(api, '/grants', 'grants', { zone: info.name }), listAll(api, '/rr-policies', 'policies')]);
         if (!alive) return;
         fill(body,
           said ? h('p', { class: 'msg ok', role: 'status' }, said) : null,
-          grantsTable(ctx, list.grants, { adminLinks: isGlobal(ctx), onDeleted: done(t('grants.deleted')) }),
+          grantsTable(ctx, list.items, { adminLinks: isGlobal(ctx), onDeleted: done(t('grants.deleted')) }),
+          capNotice(t, list),
           h('h3', null, t('grants.new')),
-          grantForm(ctx, { policies: policies.policies, datasets: [], roles: ['domain_master', 'subdomain_master'], zone: info.name, dataset: ds, owns, onDone: done(t('grants.added')) }).node);
+          grantForm(ctx, { policies: policies.items, datasets: [], roles: ['domain_master', 'subdomain_master'], zone: info.name, dataset: ds, owns, onDone: done(t('grants.added')) }).node);
         said = null;
       } catch (e) {
         if (alive) fill(body, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));

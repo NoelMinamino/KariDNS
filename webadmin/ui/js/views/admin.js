@@ -4,9 +4,9 @@
 
 import { h, link, fill } from '../dom.js';
 import { render } from '../format.js';
-import { field, checkbox, message, problemNodes, confirmButton, busy, isGlobal } from '../widgets.js';
+import { field, checkbox, message, problemNodes, confirmButton, busy, isGlobal, capNotice } from '../widgets.js';
 import { placeOnFields } from '../pointer.js';
-import { policyBody, lookupPrincipal } from '../adminlib.js';
+import { policyBody, lookupPrincipal, listAll } from '../adminlib.js';
 import { grantsTable, grantForm } from './grants.js';
 
 const PASSWORD_MIN = 12;
@@ -111,6 +111,7 @@ export function policiesView(ctx) {
   const flash = flashOf(ctx);
   let alive = true;
   let policies = [];
+  let policiesAll = { items: [], more: false };
   let editing = null;                              // the policy being edited, or null for a new one
   let said = flash;
 
@@ -184,14 +185,15 @@ export function policiesView(ctx) {
     fill(list, said ? h('p', { class: 'msg ok', role: 'status' }, said) : null,
       policies.length === 0 ? h('p', null, t('pol.none')) : h('table', null, h('caption', { class: 'sr-only' }, t('admin.policies')),
         h('thead', null, h('tr', null, ...['name', 'types', 'ttl', 'flags', 'max-rr', 'actions'].map((k) => h('th', { scope: 'col' }, t(`pol.h-${k}`))))), h('tbody', null, rows)),
-      del.node);
+      capNotice(t, policiesAll), del.node);
   }
 
   async function load() {
     try {
-      const r = await api.get('/rr-policies', { query: { limit: 500 } });
+      const r = await listAll(api, '/rr-policies', 'policies');
       if (!alive) return;
-      policies = r.policies;
+      policies = r.items;
+      policiesAll = r;
       drawList();
     } catch (e) {
       if (alive) fill(list, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));
@@ -242,10 +244,10 @@ export function grantsView(ctx, { query }) {
 
   if (isGlobal(ctx)) {
     load();
-    Promise.all([api.get('/rr-policies', { query: { limit: 500 } }), api.get('/datasets')]).then(([p, d]) => {
+    Promise.all([listAll(api, '/rr-policies', 'policies'), api.get('/datasets')]).then(([p, d]) => {
       if (!alive) return;
       fill(formBox, h('section', { class: 'card', 'aria-labelledby': 'gf-title' }, h('h2', { id: 'gf-title' }, t('grants.new')),
-        grantForm(ctx, { policies: p.policies, datasets: d.datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], onDone: load }).node));
+        grantForm(ctx, { policies: p.items, datasets: d.datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], onDone: load }).node));
     }, (e) => { if (alive) fill(formBox, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e))); });
   }
   return { node: adminFrame(ctx, 'admin-grants', h('section', { class: 'card', 'aria-labelledby': 'gl-title' }, h('h2', { id: 'gl-title' }, t('admin.grants')), box), formBox), dispose() { alive = false; } };

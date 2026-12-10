@@ -65,6 +65,22 @@ export async function lookupPrincipal(api, name, kind) {
   return null;
 }
 
+// Every page of a list of the service (it gives at most 500 items a page and `next_cursor` while there are more), for the lists that have no pager of their own: the
+// grants of a zone or of a principal, the policies, the tokens, the templates of a select (H7-4: `limit=100` without the cursor hid, and so made undeletable, the 101st grant).
+// At most LIST_PAGES pages: -> { items, more }; `more`: the cap was reached while the service had more (the screen says so).
+export const LIST_PAGES = 10;
+export async function listAll(api, path, key, query = {}) {
+  const items = [];
+  let cursor;
+  for (let page = 0; page < LIST_PAGES; page++) {
+    const r = await api.get(path, { query: { ...query, limit: 500, cursor } });
+    items.push(...r[key]);
+    if (!r.next_cursor) return { items, more: false };
+    cursor = r.next_cursor;
+  }
+  return { items, more: true };
+}
+
 // the name of a principal for a list: the name, and the display name when there is one
 export const principalLabel = (p) => (p.display_name ? `${p.name} (${p.display_name})` : String(p.name));
 

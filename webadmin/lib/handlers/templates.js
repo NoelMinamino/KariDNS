@@ -1,7 +1,7 @@
 // Zone templates (planning 5): /templates (everyone reads, global masters write), the validation of a template with karicheck, and "apply a template to a zone"
 // (a change set of REPLACE operations).  Making a zone from a template is POST /datasets/{ds}/zones with `template` (handlers/write.js).
 
-import { ApiError, badRequest, notFound } from '../errors.js';
+import { ApiError, badRequest, conflict, notFound } from '../errors.js';
 import { shape, query, LIMIT, CURSOR } from '../validate.js';
 import * as S from '../store.js';
 import { reply } from '../http.js';
@@ -10,7 +10,7 @@ import { runChange } from '../pipeline.js';
 import { parseTemplate, templateZoneText, templateMessages, templateComment } from '../templates.js';
 import { clip } from '../../../node/lib/run.js';
 import { dataset, zoneParam, zoneGrants, requireGlobal, idParam, idCursor, page } from './common.js';
-import { loadFacts, editable, wantReload, noChangeSet } from './write.js';
+import { loadFacts, editable, wantReload, noChangeSet, EXPECT_VERSION } from './write.js';
 
 const EDIT_MS = 120000;
 
@@ -64,20 +64,28 @@ export async function create(ctx) {
   return reply(201, { template: view(await ctx.db((tx) => S.getTemplate(tx, id))), messages }, { headers: { Location: `/api/v1/templates/${id}` } });
 }
 
-// PATCH /templates/{id}: any of name, description, soa (null clears), records (the whole list).  The revision grows.
+// PATCH /templates/{id}: any of name, description, soa (null clears), records (the whole list).  The revision grows.  `expect_revision`: the revision the caller read; a
+// template that has another one now (somebody saved in between) is a 409 `revision-changed` and nothing is written, so two editors cannot overwrite each other unseen (H7-2).
+// Left out, the patch is made on the template as it is.
 export async function update(ctx) {
   requireGlobal(ctx);
   const id = idParam(ctx);
   const t = parseTemplate(ctx.body, { types: ctx.app.types });
-  const { dryRun, ...patch } = t;
+  const { dryRun, expectRevision, ...patch } = t;
   if (Object.keys(patch).length === 0) throw badRequest('nothing to change: give name, description, soa or records', '/');
   const old = await ctx.db((tx) => S.getTemplate(tx, id));
   if (!old) throw notFound('no such template');
+  const stale = () => conflict(`the template was changed since it was read (the request expected revision ${expectRevision}): nothing was written, read it again`, 'revision-changed');
+  if (expectRevision !== undefined && old.revision !== expectRevision) throw stale();
   const messages = await checkRecords(ctx, patch.records ?? old.records);
   if (hasErrors(messages)) throw refused(messages);
   if (dryRun) return { dry_run: true, valid: true, messages };
-  const n = await ctx.db((tx) => S.updateTemplate(tx, id, patch), { write: true, changeSet: noChangeSet(ctx) });
-  if (!n) throw notFound('no such template');
+  // (the revision is checked again by the UPDATE itself: the checks above take time, and somebody may have saved meanwhile)
+  const n = await ctx.db((tx) => S.updateTemplate(tx, id, patch, expectRevision), { write: true, changeSet: noChangeSet(ctx) });
+  if (!n) {
+    if (await ctx.db((tx) => S.getTemplate(tx, id))) throw stale();
+    throw notFound('no such template');
+  }
   return { template: view(await ctx.db((tx) => S.getTemplate(tx, id))), messages };
 }
 
@@ -106,7 +114,7 @@ export async function applyTemplate(ctx) {
   zoneGrants(ctx, ds, zone);
   const b = shape(ctx.body, {
     template: { type: 'string', min: 1, max: 255 }, template_id: { type: 'int', min: 1, max: 999999999999999 }, default_ttl: { type: 'int', min: 0, max: 2147483647 },
-    comment: { type: 'string', max: 700 }, dry_run: { type: 'bool' }, reload: { type: 'bool' },
+    comment: { type: 'string', max: 700 }, dry_run: { type: 'bool' }, reload: { type: 'bool' }, expect_version: EXPECT_VERSION,
   });
   if ((b.template === undefined) === (b.template_id === undefined)) throw badRequest('name the template: template (its name) or template_id, not both', b.template === undefined ? '/template' : '/template_id');
   const facts = await loadFacts(ctx, ds, zone);
@@ -118,6 +126,6 @@ export async function applyTemplate(ctx) {
   const label = templateLabel(rrsets);
   return runChange(ctx, {
     ds, zone, facts, kind: 'template', rrsets, label, maps: renderChangeFile(rrsets, label), expectations: null, comment: templateComment(tpl, b.comment),
-    dryRun: b.dry_run === true, want: wantReload(app, b.reload), timeoutMs: EDIT_MS,
+    dryRun: b.dry_run === true, want: wantReload(app, b.reload), guardVersion: true, expectVersion: b.expect_version, timeoutMs: EDIT_MS,
   });
 }

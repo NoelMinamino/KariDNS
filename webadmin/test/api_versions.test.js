@@ -630,3 +630,99 @@ test('a template applied to a zone: a change set of REPLACE operations, kind tem
     is(await root('POST', AP, { body: { template_id: empty } }), 400, 'bad-request');
   })();
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R3 PR 6: H7-1, H7-2
+test('H7-1: a rollback with expect_version is refused (409 version-changed, nothing run) when a version was made after the preview; the dry run says the head', withTools(rollbackTools(), async (d, { root }, t) => {
+  await history(d);
+  const dry = await root('POST', `${V}/1/rollback`, { body: { dry_run: true } });
+  is(dry, 200);
+  assert.equal(dry.body.head_version, 3, 'the newest version the preview saw');
+  // the commit of that preview goes through
+  t.calls.length = 0;
+  is(await root('POST', `${V}/1/rollback`, { body: { expect_version: 3 } }), 200);
+  assert.ok(t.calls.length >= 2, 'the change was made');
+  // a version made after the preview: refused before any tool runs
+  await addVersion(d, 4, {}, [['www.example.test', 'A', A('192.0.2.51'), A('192.0.2.99')]]);
+  t.calls.length = 0;
+  const stale = await root('POST', `${V}/1/rollback`, { body: { expect_version: 3 } });
+  is(stale, 409, 'version-changed');
+  assert.match(stale.body.detail, /newest is 4, the request expected 3/);
+  assert.equal(t.calls.length, 0, 'nothing was run, nothing written');
+  is(await root('POST', `${V}/1/rollback`, { body: { expect_version: 3, dry_run: true } }), 409, 'version-changed');
+  is(await root('POST', `${V}/1/rollback`, { body: { expect_version: 4, force: true } }), 200);
+  // without it the change is made on the zone as it is (the API's own clients)
+  is(await root('POST', `${V}/1/rollback`, { body: { force: true } }), 200);
+  // the shape
+  is(await root('POST', `${V}/1/rollback`, { body: { expect_version: -1 } }), 400, 'bad-request');
+  is(await root('POST', `${V}/1/rollback`, { body: { expect_version: 'x' } }), 400, 'bad-request');
+  // a rollback that has nothing to do still says the head
+  const none = await root('POST', `${V}/4/rollback`, { body: { dry_run: true } });
+  assert.deepEqual([none.body.restored, none.body.head_version], [0, 4]);
+  is(await root('POST', `${V}/4/rollback`, { body: { expect_version: 2 } }), 200);   // (nothing to do: nothing is written, so nothing is refused)
+}, { 'karictl-config': CTL_CONF }));
+
+test('H7-1: apply-template and import carry expect_version too; a zone without a version has the head 0', async () => {
+  const diff = [entry('www.example.test.', 'A', ['300 A 192.0.2.50'], ['300 A 192.0.2.1'])];
+  const tools = (c) => {
+    if (c.file === KCK) return kcOk();
+    return ok(applyDoc({ apply: c.argv.includes('--dry-run') ? { dry_run: true, diff } : { dry_run: false, committed: true, version: 4, diff } }));
+  };
+  await withTools(tools, async (d, { root, dom }, t) => {
+    await root('POST', '/templates', { body: { name: 'web', records: [{ owner: 'www', type: 'A', ttl: 300, content: '192.0.2.1' }] } });
+    const AP = '/datasets/main/zones/example.test/apply-template';
+    const IM = '/datasets/main/zones/example.test/import';
+    const text = '$ORIGIN example.test.\n$TTL 300\nwww A 192.0.2.50\n';
+    const dry = await dom('POST', AP, { body: { template: 'web', dry_run: true } });
+    assert.equal(dry.body.head_version, 0);
+    assert.equal((await dom('POST', IM, { body: { zone_text: text, dry_run: true } })).body.head_version, 0);
+    await addVersion(d, 1, {}, [['www.example.test', 'A', null, A('192.0.2.50')]]);
+    t.calls.length = 0;
+    is(await dom('POST', AP, { body: { template: 'web', expect_version: 0 } }), 409, 'version-changed');
+    is(await dom('POST', IM, { body: { zone_text: text, expect_version: 0 } }), 409, 'version-changed');
+    assert.equal(t.calls.filter((c) => c.file === KZ).length, 0, 'no karidns-zone run');
+    is(await dom('POST', AP, { body: { template: 'web', expect_version: 1 } }), 200);
+    is(await dom('POST', IM, { body: { zone_text: text, expect_version: 1 } }), 200);
+    is(await dom('POST', IM, { body: { zone_text: text, expect_version: -3 } }), 400, 'bad-request');
+    // (a dry run of another kind of change does not answer a head: the field is for the three that fold)
+    const rr = await dom('PATCH', '/datasets/main/zones/example.test/rrsets', { body: { dry_run: true, rrsets: [{ name: 'www.example.test.', type: 'A', changetype: 'REPLACE', ttl: 300, records: [{ content: '192.0.2.1' }] }] } });
+    assert.equal(rr.body.head_version, undefined);
+  })();
+});
+
+test('H7-2: a template PATCH with expect_revision is refused (409 revision-changed) when the template was saved meanwhile; nothing is written, a create has no such field', async () => {
+  let bump = null;
+  const tools = async (c) => {
+    if (c.file === KCK && bump) { const f = bump; bump = null; await f(); }
+    return kcOk();
+  };
+  await withTools(tools, async (d, { root, dom }) => {
+    const id = (await root('POST', '/templates', { body: STD })).body.template.id;
+    const get = async () => (await root('GET', `/templates/${id}`)).body.template;
+    const r0 = (await get()).revision;
+    // the right revision: saved, and the revision grows
+    const ok1 = await root('PATCH', `/templates/${id}`, { body: { description: 'one', expect_revision: r0 } });
+    is(ok1, 200);
+    assert.ok(ok1.body.template.revision > r0);
+    // the same request again is stale now: nothing changes, also as a dry run
+    const stale = await root('PATCH', `/templates/${id}`, { body: { description: 'two', expect_revision: r0 } });
+    is(stale, 409, 'revision-changed');
+    is(await root('PATCH', `/templates/${id}`, { body: { description: 'two', expect_revision: r0, dry_run: true } }), 409, 'revision-changed');
+    const after = await get();
+    assert.deepEqual([after.description, after.revision], ['one', ok1.body.template.revision]);
+    // somebody saves while the checks of this request run: the UPDATE itself refuses
+    bump = () => run(d, "UPDATE templates SET description = 'theirs' WHERE id = $1", [id]);
+    const race = await root('PATCH', `/templates/${id}`, { body: { records: [{ owner: 'mail', type: 'MX', content: '10 mx.example.test.' }], expect_revision: after.revision } });
+    is(race, 409, 'revision-changed');
+    const kept = await get();
+    assert.equal(kept.description, 'theirs', 'their save stays');
+    assert.equal(kept.records.length, 4, 'the records of this request were not written');
+    // a template that is gone is still 404; without the field the patch is made as before; a create refuses the field; the shape
+    bump = () => run(d, 'DELETE FROM templates WHERE id = $1', [id]);
+    is(await root('PATCH', `/templates/${id}`, { body: { description: 'x', expect_revision: kept.revision } }), 404, 'not-found');
+    const id2 = (await root('POST', '/templates', { body: { name: 'plain' } })).body.template.id;
+    is(await root('PATCH', `/templates/${id2}`, { body: { description: 'lww' } }), 200);
+    is(await root('POST', '/templates', { body: { name: 'bad', expect_revision: 1 } }), 400, 'bad-request');
+    is(await root('PATCH', `/templates/${id2}`, { body: { description: 'x', expect_revision: 0 } }), 400, 'bad-request');
+    is(await dom('PATCH', `/templates/${id2}`, { body: { description: 'x', expect_revision: 1 } }), 403, 'forbidden');
+  })();
+});

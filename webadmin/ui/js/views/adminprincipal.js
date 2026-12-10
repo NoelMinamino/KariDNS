@@ -4,9 +4,9 @@
 
 import { h, link, fill } from '../dom.js';
 import { render, plain, timeNode } from '../format.js';
-import { field, checkbox, select, message, problemNodes, confirmButton, busy, isGlobal } from '../widgets.js';
+import { field, checkbox, select, message, problemNodes, confirmButton, busy, isGlobal, capNotice } from '../widgets.js';
 import { placeOnFields } from '../pointer.js';
-import { lookupPrincipal, principalLabel } from '../adminlib.js';
+import { lookupPrincipal, principalLabel, listAll } from '../adminlib.js';
 import { grantsTable, grantForm } from './grants.js';
 import { adminFrame } from './admin.js';
 
@@ -220,9 +220,10 @@ export function principalView(ctx, { params }) {
   }
 
   // ---------------------------------------------------------------------------------------------------------------------------- grants
-  function grants(p, list, policies, datasets) {
+  function grants(p, all, policies, datasets) {
     return h('section', { class: 'card', 'aria-labelledby': 'gt-title' }, h('h2', { id: 'gt-title' }, t('admin.p-grants')),
-      grantsTable(ctx, list, { who: false, onDeleted: () => say(t('grants.deleted')) }),
+      grantsTable(ctx, all.items, { who: false, onDeleted: () => say(t('grants.deleted')) }),
+      capNotice(t, all),
       h('h3', null, t('grants.new')),
       grantForm(ctx, { policies, datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], principal: { id: p.id, name: p.name }, onDone: () => say(t('grants.added')) }).node);
   }
@@ -250,8 +251,8 @@ export function principalView(ctx, { params }) {
       if (!alive) return;
       const p = r.principal;
       const [list, policies, datasets, mem] = await Promise.all([
-        api.get('/grants', { query: { principal: id, limit: 100 } }),
-        api.get('/rr-policies', { query: { limit: 500 } }),
+        listAll(api, '/grants', 'grants', { principal: id }),
+        listAll(api, '/rr-policies', 'policies'),
         api.get('/datasets'),
         p.kind === 'group' ? api.get(`/principals/${id}/members`) : Promise.resolve(null),
       ]);
@@ -262,7 +263,7 @@ export function principalView(ctx, { params }) {
         attributes(p, r.principal),
         p.kind === 'user' ? [signIn(p, r.credentials ?? null), identity(p, r.credentials ?? null)] : members(p, mem.members),
         p.kind === 'user' ? groupsOf(r.groups ?? []) : null,
-        grants(p, list.grants, policies.policies, datasets.datasets),
+        grants(p, list, policies.items, datasets.datasets),
         self ? null : danger(p));
       said = null;
     } catch (e) {

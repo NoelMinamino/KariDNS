@@ -17,7 +17,8 @@ export function zoneImportView(ctx, { params }) {
   return zoneFrame(ctx, { ds, zone: params.zone, active: 'zone-import' }, (info, frame) => {
     if (info.role === 'subdomain_master') return { node: h('p', { class: 'notice' }, t('import.not-allowed')) };
     const mode = select({ label: t('import.mode'), name: 'mode', options: [{ value: 'replace', label: t('import.replace') }, { value: 'merge', label: t('import.merge') }], value: 'replace' });
-    const text = zoneTextInput(ctx, { label: t('import.text'), hint: t('import.text-hint') });
+    const text = zoneTextInput(ctx, { label: t('import.text'), hint: t('import.text-hint'), onChange: () => flow.invalidate() });
+    let head;                                // the newest version of the zone that the preview saw (H7-1)
     const flow = changeFlow(ctx, {
       zone: info.name,
       reloadable: !info.signer,
@@ -34,8 +35,10 @@ export function zoneImportView(ctx, { params }) {
         if (v.comment.trim() !== '') b.comment = v.comment.trim();
         if (v.reload !== undefined) b.reload = v.reload;
         if (dry) b.dry_run = true;
+        else if (head !== undefined) b.expect_version = head;
         return api.post(`${zonePath(ds, info.name)}/import`, b);
       },
+      onPreview: (r) => { head = r.head_version; },
       place: (errs) => placeOnFields(errs, { '/zone_text': text }),
       onCommitted: () => frame.refresh(),
     });
@@ -43,6 +46,6 @@ export function zoneImportView(ctx, { params }) {
     text.node.addEventListener('input', () => flow.invalidate());
     const node = h('section', { class: 'card', 'aria-labelledby': 'import-title' }, h('h2', { id: 'import-title' }, t('import.title')),
       h('p', null, t('import.intro')), mode.node, text.node, flow.node);
-    return { node, dispose: () => flow.dispose() };
+    return { node, dispose: () => { text.dispose(); flow.dispose(); } };
   });
 }

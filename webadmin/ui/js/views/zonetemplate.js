@@ -8,6 +8,7 @@ import { field, select, problemNodes } from '../widgets.js';
 import { zonePath, zoneEditable } from '../zonelib.js';
 import { changeFlow } from './change.js';
 import { zoneFrame } from './zoneframe.js';
+import { listAll } from '../adminlib.js';
 
 export function zoneTemplateView(ctx, { params }) {
   const { api, i18n, router } = ctx;
@@ -20,6 +21,7 @@ export function zoneTemplateView(ctx, { params }) {
     const body = h('div', { class: 'stack' }, h('p', { role: 'status' }, t('common.loading')));
     let alive = true;
     let flow = null;
+    let head;                                // the newest version of the zone that the preview saw (H7-1)
 
     function draw(list) {
       if (list.length === 0) { fill(body, h('p', null, t('tpl.apply-none'))); return; }
@@ -44,8 +46,10 @@ export function zoneTemplateView(ctx, { params }) {
           if (v.comment.trim() !== '') b.comment = v.comment.trim();
           if (v.reload !== undefined) b.reload = v.reload;
           if (dry) b.dry_run = true;
+          else if (head !== undefined) b.expect_version = head;
           return api.post(`${zonePath(ds, info.name)}/apply-template`, b);
         },
+        onPreview: (r) => { head = r.head_version; },
         onCommitted: () => frame.refresh(),
       });
       pick.input.addEventListener('change', () => { refreshLink(); flow.invalidate(); });
@@ -53,7 +57,7 @@ export function zoneTemplateView(ctx, { params }) {
       fill(body, pick.node, view, ttl.node, flow.node);
     }
 
-    api.get('/templates', { query: { limit: 500 } }).then((r) => { if (alive) draw(r.templates); },
+    listAll(api, '/templates', 'templates').then((r) => { if (alive) draw(r.items); },
       (e) => { if (alive) fill(body, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e))); });
     return {
       node: h('section', { class: 'card', 'aria-labelledby': 'tplapply-title' }, h('h2', { id: 'tplapply-title' }, t('tpl.apply-title')), h('p', null, t('tpl.apply-intro')), body),

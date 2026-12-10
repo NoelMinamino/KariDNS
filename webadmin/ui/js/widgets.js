@@ -50,6 +50,9 @@ export function select({ label, options, value, name, hint }) {
   return { node: h('div', { class: 'field' }, h('label', { for: id }, label), input, hintNode), input };
 }
 
+// the line under a list that `listAll` (adminlib.js) cut at its cap; null when it was whole
+export const capNotice = (t, all) => (all.more ? h('p', { class: 'notice' }, t('list.capped', { n: all.items.length })) : null);
+
 // a line of text that screen readers announce when it changes: kind 'error' (assertive) or 'status' (polite)
 export function message(kind = 'status') {
   const node = h('p', { class: kind === 'error' ? 'msg error' : 'msg', role: kind === 'error' ? 'alert' : 'status', hidden: true });

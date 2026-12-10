@@ -573,9 +573,12 @@ goes to its page. A refusal is shown at the field its pointer names.
 .IP \(bu 2
 \fBImport and export.\fR The import takes a zone file the same way (mode replace
 or merge, a dry run first, the diff in pages) and is for the masters of the
-whole zone. The export is a plain link to \fB.../export\fR (the service answers
-with \fBContent\-Disposition: attachment\fR; the cookie goes with it because it
-is the page's own address).
+whole zone. Its commit carries \fBexpect_version\fR (the newest version the
+preview saw, as for the rollback below), and typing, choosing the mode or
+reading a file into the box makes the preview stale: the commit waits for a new
+one. The export is a plain link to \fB.../export\fR (the service answers with
+\fBContent\-Disposition: attachment\fR; the cookie goes with it because it is
+the page's own address).
 .IP \(bu 2
 \fBSettings.\fR The attributes (kind, catalog, views, masters), the metadata the
 zone has (the kinds the API writes are editable by global masters: one value a
@@ -622,7 +625,11 @@ stays off, a table lists each (what the newest version left, what is there now)
 and the way on is a second question, "Roll back anyway and overwrite these",
 that names the number of record sets it overwrites; that one commit carries
 \fBforce\fR. A conflict that appears only at the commit (409
-\fBversion\-conflict\fR) is shown the same way. One grant must allow every
+\fBversion\-conflict\fR) is shown the same way. The commit also carries
+\fBexpect_version\fR, the newest version of the zone that the dry run saw: a
+version made in between is a 409 \fBversion\-changed\fR (the rollback would have
+undone it unseen), nothing is written and the person previews again;
+\fBapply\-template\fR and \fBimport\fR do the same. One grant must allow every
 record set restored (403 otherwise, at the record set). \fBkarictl rollback\fR
 (the server's memory, for emergencies) and this rollback (the database, durable,
 re-signed for signed zones) are told apart in the API reference.
@@ -634,12 +641,14 @@ list with a search by name, a template with its SOA defaults and its records
 name, description, the six SOA fields, and the records as text, one a line,
 \fBowner [TTL] TYPE data\fR (lines that begin with \fB;\fR are
 ignored). \fBCheck\fR is a dry run; a refusal of the zone checks (422) is shown
-with the line of each record in the box. Deleting asks first; zones made from a
-template keep their records. In the section "Template" of a zone (the masters of
-the whole zone) a template is \fBapplied\fR: its record sets replace the zone's
-record sets of the same name and type, with a preview (what would be
-overwritten) and the same commit as any change; to undo it, roll back to the
-version before.
+with the line of each record in the box. Saving sends the revision that was read
+(\fBexpect_revision\fR): a template that somebody else saved in the meantime is
+a 409 \fBrevision\-changed\fR, nothing is saved, and the person reloads and
+makes the change again. Deleting asks first; zones made from a template keep
+their records. In the section "Template" of a zone (the masters of the whole
+zone) a template is \fBapplied\fR: its record sets replace the zone's record
+sets of the same name and type, with a preview (what would be overwritten) and
+the same commit as any change; to undo it, roll back to the version before.
 .IP \(bu 2
 \fBAdministration\fR (menu "Administration", global masters; a domain master and
 a subdomain master get a notice and the page makes no request): \fIUsers\fR and
@@ -663,11 +672,12 @@ zone, suffix and policy; removing asks first) and the same on the page of a
 principal.
 .IP \(bu 2
 \fBGrants of a zone\fR (section "Grants" of a zone, for its domain master and
-for global masters): who holds a grant on this zone and the form to give one. A
-domain master may give domain-master and subdomain-master grants on \fBits\fR
-zone with a policy no wider than its own; the form offers the policies that look
-so (types a subset, each flag not more, TTL range inside, \fBmax_rr\fR not more)
-and the service decides (403 \fBescalation\fR).
+for global masters): who holds a grant on this zone (every page of the list is
+read, up to 5000; a list cut there says so) and the form to give one. A domain
+master may give domain-master and subdomain-master grants on \fBits\fR zone with
+a policy no wider than its own; the form offers the policies that look so (types
+a subset, each flag not more, TTL range inside, \fBmax_rr\fR not more) and the
+service decides (403 \fBescalation\fR).
 .IP \(bu 2
 \fBAudit log\fR (menu "Audit log", global masters and domain masters; a domain
 master reads the rows of its zones): newest first, 100 a page ("next page"),

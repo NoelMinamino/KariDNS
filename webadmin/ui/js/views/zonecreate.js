@@ -9,6 +9,7 @@ import { placeOnFields } from '../pointer.js';
 import { changeFlow } from './change.js';
 import { zoneTextInput } from './zonetext.js';
 import { idnHint } from '../idnui.js';
+import { listAll } from '../adminlib.js';
 
 const SOA_FIELDS = ['refresh', 'retry', 'expire', 'minimum', 'ttl'];
 
@@ -38,11 +39,12 @@ export function zoneCreateView(ctx, { params }) {
   let alive = true;
   let flow = null;
   let hint = null;
+  let zoneText = null;
 
   async function load() {
     let templates = [];
     try {
-      templates = (await api.get('/templates', { query: { limit: 500 } })).templates;
+      templates = (await listAll(api, '/templates', 'templates')).items;
     } catch (e) {
       if (!alive) return;
       fill(body, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));
@@ -64,7 +66,8 @@ export function zoneCreateView(ctx, { params }) {
     const nums = Object.fromEntries(SOA_FIELDS.map((k) => [k, field({ label: t(`create.${k}`), name: k, inputmode: 'numeric', maxlength: 10 })]));
     const ns = field({ label: t('create.ns'), name: 'nameservers', kind: 'textarea', rows: 3, spellcheck: false, autocapitalize: 'none', hint: t('create.ns-hint') });
     const more = field({ label: t('create.more'), name: 'records', kind: 'textarea', rows: 5, spellcheck: false, autocapitalize: 'none', hint: t('create.more-hint') });
-    const text = zoneTextInput(ctx, { label: t('create.text'), hint: t('create.text-hint') });
+    const text = zoneTextInput(ctx, { label: t('create.text'), hint: t('create.text-hint'), onChange: () => flow?.invalidate() });
+    zoneText = text;
     const soaBox = h('fieldset', null, h('legend', null, t('create.soa')), mname.node, rname.node, h('div', { class: 'grid' }, SOA_FIELDS.map((k) => nums[k].node)));
     const formBox = h('div', { class: 'stack' }, soaBox, ns.node, more.node);
     const tplBox = h('div', { class: 'stack' }, tplSel.node, tplErr.node, tplInfo);
@@ -148,10 +151,13 @@ export function zoneCreateView(ctx, { params }) {
     });
     for (const f of [name, mname, rname, ns, more, ...Object.values(nums)]) f.input.addEventListener('input', () => flow.invalidate());
     text.node.addEventListener('input', () => flow.invalidate());
+    // (js-ui#3: every input that the commit sends and the preview reads or shows invalidates the preview, the kind of the zone included: it is the zone's type once made.  The
+    // comment and the reload box do not: the dry run does not depend on them and the commit sends what the screen shows then, H7-3)
+    kind.input.addEventListener('change', () => flow.invalidate());
     showHow();
     fill(body, name.node, kind.node, how.node, tplBox, formBox, textBox, flow.node, h('p', null, link(router.href('zones', undefined, { ds }), null, t('create.back'))));
   }
 
   load();
-  return { node: root, dispose() { alive = false; flow?.dispose(); hint?.dispose(); } };
+  return { node: root, dispose() { alive = false; flow?.dispose(); hint?.dispose(); zoneText?.dispose(); } };
 }

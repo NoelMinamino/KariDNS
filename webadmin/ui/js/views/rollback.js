@@ -19,6 +19,7 @@ export function rollbackPanel(ctx, { ds, zone, info, n, frame }) {
   const notes = h('div', { class: 'stack' });
   const conflictBox = h('div');
   let force = false;
+  let head;                                 // the newest version of the zone that the preview saw: the commit goes with it (H7-1), or is refused when a version came since
 
   function showNotes(r) {
     const skipped = Array.isArray(r.skipped) ? r.skipped : [];
@@ -61,12 +62,15 @@ export function rollbackPanel(ctx, { ds, zone, info, n, frame }) {
       if (v.comment.trim() !== '') b.comment = v.comment.trim();
       if (v.reload !== undefined) b.reload = v.reload;
       if (dry) b.dry_run = true;
-      else if (force) b.force = true;
+      else {
+        if (force) b.force = true;
+        if (head !== undefined) b.expect_version = head;
+      }
       return api.post(`${versionPath(ds, zone, n)}/rollback`, b);
     },
     // a conflict makes the commit wait: the person decides in the box below (force), or looks again
     blockCommit: (r) => conflictsOf(r.conflicts).length > 0,
-    onPreview: (r) => { showNotes(r); showConflicts(conflictsOf(r.conflicts)); },
+    onPreview: (r) => { head = r.head_version; showNotes(r); showConflicts(conflictsOf(r.conflicts)); },
     onProblem: (e) => {
       fill(notes);
       showConflicts(e.code === 'version-conflict' ? conflictsOf(e.errors) : []);

@@ -45,6 +45,11 @@ export function wantReload(app, requested) {
   return Boolean(want);
 }
 
+// `expect_version` of the change sets that fold a version's or a template's worth of RRsets into the zone (rollback, apply-template, import): the newest version of the
+// zone that the preview saw (`head_version` of its dry run; 0: none).  Left out, the change is made on the zone as it is (the API's own clients); the GUI always sends it
+// after a preview (H7-1: a commit that did not know the preview folded a version made in between away unseen).
+export const EXPECT_VERSION = { type: 'int', min: 0, max: 2147483647 };
+
 export const noChangeSet = (ctx) => {
   ctx.changeSet = crypto.randomUUID();
   return ctx.changeSet;
@@ -76,7 +81,7 @@ const NO_NUL = (text, pointer) => {
   return text;
 };
 
-// POST .../import {zone_text, mode: replace | merge, comment, dry_run, reload}: the RRsets of a zone text (BIND format; $INCLUDE refused; plain records only) become
+// POST .../import {zone_text, mode: replace | merge, comment, dry_run, reload, expect_version}: the RRsets of a zone text (BIND format; $INCLUDE refused; plain records only) become
 // the zone's: merge replaces those RRsets, replace also deletes the RRsets the text does not have.  The SOA of the zone is kept when the text's differs only in the
 // serial.  For the masters of the whole zone: a subdomain master's import would also reveal, by its diff, what lies outside its suffix.
 export async function importZone(ctx) {
@@ -91,13 +96,14 @@ export async function importZone(ctx) {
     comment: { type: 'string', max: 1024 },
     dry_run: { type: 'bool' },
     reload: { type: 'bool' },
+    expect_version: EXPECT_VERSION,
   });
   NO_NUL(body.zone_text, '/zone_text');
   const facts = await loadFacts(ctx, ds, zone);
   editable(facts);
   return runChange(ctx, {
     ds, zone, facts, kind: 'import', zoneText: body.zone_text, deleteOthers: (body.mode ?? 'replace') === 'replace', comment: body.comment, dryRun: body.dry_run === true,
-    want: wantReload(app, body.reload), timeoutMs: IMPORT_RUN_MS,
+    want: wantReload(app, body.reload), guardVersion: true, expectVersion: body.expect_version, timeoutMs: IMPORT_RUN_MS,
   });
 }
 

@@ -97,6 +97,7 @@ function templateForm(ctx, tpl, { onSaved }) {
     if (d !== '' || tpl) body.description = d === '' ? null : d;
     if (s.soa !== null) body.soa = s.soa; else if (tpl) body.soa = null;
     if (dry) body.dry_run = true;
+    if (tpl) body.expect_revision = tpl.revision;       // (H7-2: somebody who saved since this was read is not overwritten unseen: 409 `revision-changed`)
     try {
       const r = tpl ? await api.patch(`/templates/${tpl.id}`, body) : await api.post('/templates', body);
       const warnings = withLineNumbers(r.messages ?? [], parsed.lines, (n) => t('tpl.line', { n }));
