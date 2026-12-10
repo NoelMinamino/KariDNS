@@ -241,6 +241,7 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
 
     query_opts_t hop_qo = *qo;
     hop_qo.rd_flag = false;
+    if (hex_payload) dag_hex_query_opts(&hop_qo, hex_payload);   /* the --hex hops alone: the priming query above keeps the dig defaults */
 
     for (int hop = 1; hop < 32 && target_count > 0; hop++) {
         reset_dag_arena();
@@ -565,6 +566,8 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
         return 9;
     }
 
+    query_opts_t soa_qo = qo;   /* a --hex packet is what the SOA exchange expects an answer to; the NS query and the addresses above keep the dig defaults */
+    if (hex_payload) dag_hex_query_opts(&soa_qo, hex_payload);
     for (int k = 0; k < all_ns_count; k++) {
         size_t slen = 0;
         uint8_t soa_req_mac[64];
@@ -584,7 +587,7 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
             printf("\n");
         }
         clock_gettime(CLOCK_MONOTONIC, &start_ts);
-        ssize_t sn = do_dns_exchange_auto(all_ns_ips[k].ip, port, &qo, qbuf, slen, resp, sizeof(resp), qo.timeout_sec, eff_use_tcp);
+        ssize_t sn = do_dns_exchange_auto(all_ns_ips[k].ip, port, &soa_qo, qbuf, slen, resp, sizeof(resp), soa_qo.timeout_sec, eff_use_tcp);
         clock_gettime(CLOCK_MONOTONIC, &end_ts);
         int dt_ms = 0;
         if (sn > 0) {

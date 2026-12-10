@@ -64,12 +64,21 @@ static int g_result_inited = 0; // rows whose resp_buf is valid (a copy or NULL)
 int g_server_count = 0; // Number of registered rows
 
 /* The message of a row: a copy of exactly n octets (a zone transfer keeps one row per message, up to MAX_DAG_RESULT_ROWS: a 64 KiB
- * buffer in every row made 4096 messages 270 MB, dag#4).  false (resp_len 0) when out of memory. */
+ * buffer in every row made 4096 messages 270 MB, dag#4).  false (resp_len 0) when out of memory: said once, as the callers go on
+ * (the row is counted, shown without its message). */
 bool result_row_set_resp(server_result_t *row, const uint8_t *resp, size_t n) {
+    static bool warned = false;
     free(row->resp_buf);
     row->resp_buf = NULL;
     row->resp_len = 0;
-    if (n == 0 || !(row->resp_buf = malloc(n))) return n == 0;
+    if (n == 0) return true;
+    if (!(row->resp_buf = malloc(n))) {
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, ";; warning: out of memory keeping a response; its row is shown without the message\n");
+        }
+        return false;
+    }
     memcpy(row->resp_buf, resp, n);
     row->resp_len = (ssize_t)n;
     return true;
@@ -5731,10 +5740,12 @@ KARIDNS_TOOL_FN void dag_apply_dig_defaults(query_opts_t *qo) {
 /* A --hex packet is sent as it is: dag adds no OPT and no COOKIE to it.  What dag knows of the query (the client cookie an answer must
  * echo, RFC 7873 section 5.3; the EDNS fields +qr prints) is therefore read from the packet, not from the dig defaults or +cookie /
  * +bufsize, which never reach the wire: a random default cookie made every answer to a packet with a COOKIE a "Client COOKIE mismatch"
- * (UDP: dropped, then a timeout; TCP: "(bad)") (dag#1). */
-KARIDNS_TOOL_FN void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
+ * (UDP: dropped, then a timeout; TCP: "(bad)") (dag#1).  It is applied to a copy of the options for the --hex exchange alone: +trace and
+ * +nssearch also build queries from names (the priming query, NS addresses, the SOA queries), and those keep the dig defaults. */
+void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
     qo->want_opt = false;
     qo->want_cookie = false;
+    qo->want_padding = false;   /* the packet carries no PADDING of dag's: +padding must not show query_auto_padding for it */
     uint8_t *pkt = malloc(65535);
     if (!pkt) return;
     size_t len = parse_hex_string(hex_payload, pkt, 65535);
@@ -5757,8 +5768,7 @@ KARIDNS_TOOL_FN void dag_hex_query_opts(query_opts_t *qo, const char *hex_payloa
 }
 
 int execute_query_spec(query_spec_t *spec) {
-    if (spec->hex_payload) dag_hex_query_opts(&spec->qo, spec->hex_payload);
-    else dag_apply_dig_defaults(&spec->qo);
+    dag_apply_dig_defaults(&spec->qo);
     /* RFC 2136 §2.2: in an UPDATE header everything between Opcode and RCODE (the bits of AA/TC/RD/
      * RA/Z/AD/CD in a query) is "Z: reserved, should be zero" (nsupdate sends them clear). The query
      * defaults (RD=1, AD=1 like dig) are therefore not applied to UPDATE unless given explicitly. */
@@ -5836,10 +5846,12 @@ int execute_query_spec(query_spec_t *spec) {
         exit_code = run_nssearch(spec->qname, spec->server_arg, spec->port, spec->use_tcp, spec->force_udp,
                                  spec->no_hexdump_query, spec->no_hexdump_response, spec->qo, spec->hex_payload, &spec->dopt);
     } else {
+        query_opts_t job_qo = spec->qo;
+        if (spec->hex_payload) dag_hex_query_opts(&job_qo, spec->hex_payload);
         exit_code = run_single_job(spec->qname, spec->qtype_s, spec->server_arg, spec->port, spec->use_tcp, spec->force_udp,
                                    spec->test_all, spec->norecurse,
                                    spec->adflag, spec->cdflag, spec->aaflag, spec->tcflag, spec->zflag,
-                                   spec->no_hexdump_query, spec->no_hexdump_response, spec->qo, spec->hex_payload, &spec->dopt);
+                                   spec->no_hexdump_query, spec->no_hexdump_response, job_qo, spec->hex_payload, &spec->dopt);
     }
 
     g_discard_dopt = NULL;

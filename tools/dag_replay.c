@@ -834,7 +834,12 @@ static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
         ssize_t received = -1;
         for (int tries = 0; tries < 8; tries++) {
 #ifdef _WIN32
-            received = recv(fd, resp, resp_cap, 0);   /* (a datagram larger than resp_cap fails here: WSAEMSGSIZE) */
+            received = recv(fd, resp, resp_cap, 0);
+            if (received < 0 && WSAGetLastError() == WSAEMSGSIZE) {
+                /* dag#5: a datagram larger than resp_cap fails here, resp holds its first resp_cap octets: a failure, said once, as on POSIX */
+                if (resp_cap >= 2 && resp[0] == pkt[0] && resp[1] == pkt[1]) replay_warn_too_large(server, port, "UDP", 0, resp_cap);
+                break;
+            }
 #else
             /* dag#5: a datagram larger than the buffer is cut by recv() without a word; MSG_TRUNC (POSIX recvmsg) tells.  Such an answer
              * is a failure, said once, as over TCP and TLS: it was compared cut before */

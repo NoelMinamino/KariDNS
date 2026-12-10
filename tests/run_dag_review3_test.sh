@@ -95,6 +95,18 @@ if grep -q "udp: 1232" "$W/h6.sent" && grep -q "COOKIE: 0102030405060708" "$W/h6
 else
     fail "--hex +qr: the sent OPT is not the packet's: exit $rc: $(head -30 "$W/h6.out")"
 fi
+# +trace / +nssearch with --hex: only the --hex exchange takes its expectations from the packet; the queries dag builds from names (the
+# priming ". NS" of +trace, the NS query of +nssearch) keep the dig defaults, an OPT with a random client COOKIE (the NOOPT packet has none)
+t_ok=1
+n0=$(grep -c '^Q ' "$W/ck.log")
+# shellcheck disable=SC2086
+"$DAG" @127.0.0.1 -p "$P1" "--hex=$NOOPT" +trace +udp $Q > "$W/t1.out" 2>&1; rc=$?
+kari_wait_log "$W/ck.log" '^Q \. 2 udp [0-9a-f]\{16\}$' 5 || { t_ok=0; fail "+trace --hex: the priming query lost the dig default EDNS / COOKIE: exit $rc: $(tail -n +$((n0 + 1)) "$W/ck.log")"; }
+n1=$(grep -c '^Q ' "$W/ck.log")
+# shellcheck disable=SC2086
+"$DAG" @127.0.0.1 -p "$P1" "--hex=$NOOPT" example.test +nssearch +udp $Q > "$W/t2.out" 2>&1; rc=$?
+kari_wait_log "$W/ck.log" '^Q example\.test\. 2 udp [0-9a-f]\{16\}$' 5 || { t_ok=0; fail "+nssearch --hex: the NS query lost the dig default EDNS / COOKIE: exit $rc: $(tail -n +$((n1 + 1)) "$W/ck.log")"; }
+if [ "$t_ok" -eq 1 ]; then pass "+trace / +nssearch with --hex: the queries built from names keep EDNS and COOKIE"; fi
 
 # ---------------------------------------------------------------- dag#4
 start_mock xfr "$P2" xfr --count 2000
@@ -107,11 +119,17 @@ else
     fail "AXFR of 2000 messages: exit $rc: $(tail -5 "$W/x1.out")"
 fi
 # (a 64 KiB array in each of the 2000 rows: a maxrss of about 290 MB before; now each row holds its message only)
-if [ -n "$rss" ] && [ "$rss" -lt 65536 ]; then
-    pass "AXFR of 2000 messages: maxrss ${rss:-?} KB"
-else
-    fail "AXFR of 2000 messages: maxrss ${rss:-?} KB (64 KiB per message row?): $(cat "$W/x1.err")"
-fi
+# (an ASan build keeps shadow memory and a quarantine: its RSS says nothing of the rows, only the records are checked there)
+case "$DAG" in
+    *asan*) pass "AXFR of 2000 messages: maxrss ${rss:-?} KB not checked ($DAG is an ASan build)" ;;
+    *)
+        if [ -n "$rss" ] && [ "$rss" -lt 65536 ]; then
+            pass "AXFR of 2000 messages: maxrss ${rss:-?} KB"
+        else
+            fail "AXFR of 2000 messages: maxrss ${rss:-?} KB (64 KiB per message row?): $(cat "$W/x1.err")"
+        fi
+        ;;
+esac
 # +ldnsz still has every message
 # shellcheck disable=SC2086
 "$DAG" @127.0.0.1 -p "$P2" example.test AXFR +ldnsz +nohexdump +time=10 +tries=1 > "$W/x2.out" 2>&1

@@ -188,13 +188,19 @@ algorithm prefix can be \fBhmac\-md5\fR, \fBhmac\-sha1\fR, \fBhmac\-sha224\fR,
 \fB\-\-hex <hex>\fR, \fB\-\-hex=<hex>\fR
 Transmit an arbitrary raw DNS wire-format packet provided as a hexadecimal
 string (up to 65,535 bytes). Allows direct crafting and replay of custom or
-malformed DNS messages. The packet is sent as given: the dig defaults (EDNS, a
-random client COOKIE), \fB+cookie\fR and the other EDNS options do not change
-it. What \fBdag\fR expects of the answer follows the packet: the client cookie
-an answer must echo is the COOKIE in the packet (none without one), \fB+qr\fR
-shows its OPT record, and a BADCOOKIE or BADVERS answer is shown as it is, not
-retried (a retry would be a query built from the name and type, not the packet;
-RFC 7873 section 5.3).
+malformed DNS messages. The EDNS/OPT record is sent as the packet has it: the
+dig defaults (EDNS, a random client COOKIE), \fB+cookie\fR and the other EDNS
+options do not change it. The header flags \fB+norecurse\fR, \fB+adflag\fR,
+\fB+cdflag\fR, \fB+aaflag\fR, \fB+tcflag\fR and \fB+zflag\fR are still applied
+to the packet header, and \fB\-y\fR / \fB\-k\fR still sign it with TSIG. With
+\fB+trace\fR or \fB+nssearch\fR only the \fB\-\-hex\fR exchange follows the
+packet: the queries \fBdag\fR builds from names (the priming query of
+\fB+trace\fR, the NS query of \fB+nssearch\fR) keep the dig defaults. What
+\fBdag\fR expects of the answer follows the packet: the client cookie an answer
+must echo is the COOKIE in the packet (none without one), \fB+qr\fR shows its
+OPT record, and a BADCOOKIE or BADVERS answer is shown as it is, not retried (a
+retry would be a query built from the name and type, not the packet; RFC 7873
+section 5.3).
 .SH TRANSPORT & PROTOCOL OPTIONS
 .TP 8
 \fB+[no]tcp\fR, \fB+[no]vc\fR

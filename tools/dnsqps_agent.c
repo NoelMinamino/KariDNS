@@ -337,6 +337,7 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
     }
     const char *rc = dq_msg_get(m, "rc"), *io = dq_msg_get(m, "io"), *hb = dq_msg_get(m, "hb");
     if (!rc || !io || !hb || strlen(io) >= sizeof r->io_buf) { mset(err, errlen, "a result field is missing"); return -1; }
+    if (!*io) { mset(err, errlen, "bad I/O path name"); return -1; }   /* (an empty one would print an empty name in the [Agent] line) */
     for (const char *p = io; *p; p++)   /* tools#2: a path name (sendto, mmsg, tcp, netmap, xdp) is printed: nothing else is taken */
         if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) { mset(err, errlen, "bad I/O path name"); return -1; }
     uint64_t rsum = 0;

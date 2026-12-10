@@ -1452,7 +1452,7 @@ static void test_result_msgs(void) {
         CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1);
     }
     /* tools#2: the I/O path name is printed by the controller: only [a-z0-9_-] is taken */
-    const char *bad_io[] = { "net\033[2Jmap", "NETMAP", "net map", "x\177" };
+    const char *bad_io[] = { "net\033[2Jmap", "NETMAP", "net map", "x\177", "" };
     for (size_t i = 0; i < sizeof bad_io / sizeof bad_io[0]; i++) {
         dq_msg_t m2 = m;
         for (unsigned k = 0; k < m2.n; k++)

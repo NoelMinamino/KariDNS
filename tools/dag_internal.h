@@ -544,6 +544,8 @@ void reset_dag_arena(void);
 void hexdump(const uint8_t *buf, size_t len);
 int parse_qtype(const char *s);
 size_t parse_hex_string(const char *hex, uint8_t *out, size_t out_cap);
+/* what dag expects of the answer to a --hex packet (EDNS fields, client cookie), read from the packet: for the --hex exchange only */
+void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload);
 size_t build_and_sign_query(uint8_t *pkt, size_t max_len,
                            const char *qname, uint16_t qtype,
                            const query_opts_t *qo,

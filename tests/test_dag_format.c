@@ -343,6 +343,7 @@ static void test_hex_query_opts(void) {
     query_opts_t qo;
     memset(&qo, 0, sizeof(qo));
     qo.want_opt = qo.want_cookie = true;                 /* as the dig defaults or +cookie would have set them */
+    qo.want_padding = true;                              /* +padding: no PADDING of dag's is in the packet either */
     memset(qo.client_cookie, 0xee, 8);
     /* ck.example.test A, OPT udp 4096, DO, version 0, COOKIE 0102030405060708 */
     dag_hex_query_opts(&qo, "123401000001000000000001026b63076578616d706c650474657374000001000100002910000000800000"
@@ -350,6 +351,7 @@ static void test_hex_query_opts(void) {
     static const uint8_t cc[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     assert(qo.want_opt && qo.udp_payload_size == 4096 && qo.dnssec_ok && qo.edns_version == 0);
     assert(qo.want_cookie && memcmp(qo.client_cookie, cc, 8) == 0);
+    assert(!qo.want_padding);
     /* no OPT: no cookie is expected and no OPT is shown, whatever +cookie said */
     dag_hex_query_opts(&qo, "123401000001000000000000026b63076578616d706c6504746573740000010001");
     assert(!qo.want_opt && !qo.want_cookie);
@@ -775,6 +777,39 @@ static void test_dag_cli_parsing_helpers_and_error_paths(void) {
     assert(result_row_set_resp(row, msg5, sizeof(msg5)) && row->resp_len == 5 && memcmp(row->resp_buf, msg5, 5) == 0);
     assert(result_row_set_resp(row, msg5, 0) && row->resp_len == 0 && row->resp_buf == NULL);
     assert(result_row_set_resp(row, msg5, 3) && row->resp_len == 3);
+    /* a message that cannot be kept (no allocation of that size) leaves the row empty, and says so once on stderr
+     * (not under ASan: its allocator ends the process on a request that large) */
+#if defined(__SANITIZE_ADDRESS__)
+#define DAG_FMT_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define DAG_FMT_ASAN 1
+#endif
+#endif
+#ifndef DAG_FMT_ASAN
+    {
+        char tmpl[] = "/tmp/dag_fmt_oom.XXXXXX";
+        int efd = mkstemp(tmpl), saved = dup(2);
+        assert(efd >= 0 && saved >= 0);
+        fflush(stderr);
+        dup2(efd, 2);
+        assert(!result_row_set_resp(row, msg5, (size_t)1 << 62) && row->resp_len == 0 && row->resp_buf == NULL);
+        assert(!result_row_set_resp(row, msg5, (size_t)1 << 62) && row->resp_len == 0);
+        fflush(stderr);
+        dup2(saved, 2);
+        close(saved);
+        char got[512];
+        ssize_t gn = pread(efd, got, sizeof(got) - 1, 0);
+        assert(gn > 0);
+        got[gn] = '\0';
+        int lines = 0;
+        for (const char *q = got; (q = strstr(q, ";; warning: out of memory")) != NULL; q++) lines++;
+        assert(lines == 1);
+        close(efd);
+        unlink(tmpl);
+        assert(result_row_set_resp(row, msg5, 3) && row->resp_len == 3);
+    }
+#endif
     row = alloc_result_row();                               /* the same row again (not counted): its copy is freed, the row is empty */
     assert(row != NULL && row->resp_buf == NULL && row->resp_len == 0);
     assert(sizeof(server_result_t) < 1024);

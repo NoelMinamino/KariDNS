@@ -407,11 +407,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     COOKIE) and `+cookie` no longer apply, so an answer that echoes the COOKIE of the packet is taken (over UDP it was dropped as a
     "Client COOKIE mismatch" until the timeout; over TCP it was marked `(bad)`), `+qr` shows the packet's own OPT record (none without
     one), and a BADCOOKIE or BADVERS answer is shown instead of retried with a query built from the name (`. NS`) (RFC 7873 section 5.3).
+    With `+trace` / `+nssearch` only the `--hex` exchange takes its expectations from the packet: the queries built from
+    names (the priming query of `+trace`, the NS query of `+nssearch`) keep EDNS and the client COOKIE. The header flags and `-y` still apply to the packet.
   - `dag`: text fields of an answer are escaped as dig 9.20 escapes them in every style (`+short`, `+multiline`, `+yaml`): the URI target
     and the DOA media type as character-strings (they were printed raw, or with `?`), the SVCB / HTTPS `alpn` ids with `\\,`, `\\\\`,
     `\"` and `\DDD`; a CAA tag that is not letters and digits (RFC 8659 section 4.1, refused by dig) is shown in the generic `\#` form.
     The EDE EXTRA-TEXT prints control bytes and a NUL as `.` (as dig) and the whole text (a NUL ended it), in text and YAML. A control
-    byte that reaches a YAML single-quoted scalar is written `\DDD` (it broke the document).
+    byte that reaches a YAML single-quoted scalar is written `\DDD` (it broke the document). In YAML a C1 control character (U+0080..U+009F)
+    of the EDE text is written `\uXXXX` and a surrogate or U+FFFE / U+FFFF as `.` per octet (YAML 1.2 c-printable: a raw one made the
+    document invalid); the text mode prints them as dig does. A response that cannot be kept (out of memory) is now said once.
   - `dag`: a zone transfer keeps one copy of each message of its own length, not a 64 KiB array per message (4096 messages took 270 MB;
     2000 messages: maxrss 282 MB before, 10 MB after).
   - `dag --replay`: a UDP answer larger than the 4096-octet buffer counts as failed with a warning, as over TCP and TLS (POSIX: MSG_TRUNC);
