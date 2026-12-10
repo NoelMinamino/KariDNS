@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-11-28" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-10" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -188,7 +188,13 @@ algorithm prefix can be \fBhmac\-md5\fR, \fBhmac\-sha1\fR, \fBhmac\-sha224\fR,
 \fB\-\-hex <hex>\fR, \fB\-\-hex=<hex>\fR
 Transmit an arbitrary raw DNS wire-format packet provided as a hexadecimal
 string (up to 65,535 bytes). Allows direct crafting and replay of custom or
-malformed DNS messages.
+malformed DNS messages. The packet is sent as given: the dig defaults (EDNS, a
+random client COOKIE), \fB+cookie\fR and the other EDNS options do not change
+it. What \fBdag\fR expects of the answer follows the packet: the client cookie
+an answer must echo is the COOKIE in the packet (none without one), \fB+qr\fR
+shows its OPT record, and a BADCOOKIE or BADVERS answer is shown as it is, not
+retried (a retry would be a query built from the name and type, not the packet;
+RFC 7873 section 5.3).
 .SH TRANSPORT & PROTOCOL OPTIONS
 .TP 8
 \fB+[no]tcp\fR, \fB+[no]vc\fR
