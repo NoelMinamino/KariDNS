@@ -2794,6 +2794,18 @@ static void test_store_proto(void) {
         CHECK_STR(en.name, "d.test.");
         CHECK(!kdb_changes_entries_next(&it, &en));
     }
+    /* (round 3, db-store#2) a source id that is not above 0 names no zone (0 is "no id" in the store: its record matches any source); the MANIFEST and CHANGES that carry one are refused,
+     * and the entry iterators stop at it */
+    for (int64_t bad = 0; bad >= -1; bad--) {
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_MANIFEST); kdb_enc_u64(&e, 1, 7); kdb_enc_u16(&e, 2, 1); kdb_enc_u32(&e, 3, 0);
+        kdb_enc_nest_begin(&e, 4); kdb_enc_i64(&e, 1, 1); kdb_enc_name(&e, 2, "a.test."); kdb_enc_u8(&e, 3, 0); kdb_enc_u64(&e, 4, 0); kdb_enc_u64(&e, 5, 0); kdb_enc_nest_end(&e);
+        kdb_enc_nest_begin(&e, 4); kdb_enc_i64(&e, 1, bad); kdb_enc_name(&e, 2, "b.test."); kdb_enc_u8(&e, 3, 0); kdb_enc_u64(&e, 4, 0); kdb_enc_u64(&e, 5, 0); kdb_enc_nest_end(&e); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "a manifest entry with source id 0" : "a manifest entry with source id -1", dec_loader(&e, &m, why), KDB_E_RANGE);
+        kdb_enc_reset(&e); ms_changes_hdr(&e, 7, 0, 1, 0, NULL); ms_entry(&e, 1, KDB_CH_UPSERT, "a.test.", 0, 0); ms_entry(&e, bad, KDB_CH_UPSERT, "b.test.", 0, 0); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "an upsert with source id 0" : "an upsert with source id -1", dec_loader(&e, &m, why), KDB_E_TLV_MISSING);
+        kdb_enc_reset(&e); ms_changes_hdr(&e, 7, 0, 1, 0, NULL); ms_entry(&e, bad, KDB_CH_DELETE, NULL, -1, 0); kdb_enc_end(&e);
+        CHECK_RC(bad == 0 ? "a delete with source id 0" : "a delete with source id -1", dec_loader(&e, &m, why), KDB_E_TLV_MISSING);
+    }
     kdb_enc_reset(&e); ms_changes_hdr(&e, 7, 0, 1, 0, NULL); kdb_enc_end(&e);
     CHECK_RC("CHANGES without entries", dec_loader(&e, &m, why), KDB_OK);
     CHECK(m.u.changes.n_entries == 0 && !m.u.changes.last);

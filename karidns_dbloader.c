@@ -2003,6 +2003,27 @@ static void chk_zone_report(ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, const s
     }
 }
 
+/* What refuses the zone z (its metadata fed): pdns_zone_finish() (the settings, every metadata it refuses, and the rows of a zone with data), cryptokeys without PRESIGNED=1 (a primary), and the profile it
+ * names (B7a: in karidns_profiles and fit for the stream, design 3.7, 1.4; *pf, NULL when it names none).  NULL: none; else the reason (z->error or buf).  The body (convert_zone()) and the summary of a fetch
+ * (fetch_summary()) refuse the same zones (round 3 loader#2: the summary went out for a zone whose body always fails). */
+static const char *zone_refusal(const ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, uint8_t skind, const struct lprof **pf, char *buf, size_t bl) {
+    *pf = NULL;
+    if (pdns_zone_finish(z) != 0) return z->error;
+    if (skind == KDB_ZK_PRIMARY && zone_has_keys(x, zi->id) && !(z->flags & PDNS_F_PRESIGNED))
+        return "the zone has cryptokeys but no PRESIGNED=1 metadata (online signing is not supported)";      /* design 3.5: PowerDNS would sign the zone online, KariDNS serves pre-signed data only */
+    if (!z->profile[0]) return NULL;
+    *pf = lprof_find(x, z->profile);
+    if (!*pf) {
+        snprintf(buf, bl, "the profile '%.64s' (X-KARIDNS-PROFILE) is not defined in karidns_profiles", z->profile);
+        return buf;
+    }
+    if ((*pf)->bad) {
+        snprintf(buf, bl, "the profile '%.64s' cannot be used: %s", z->profile, (*pf)->bad);
+        return buf;
+    }
+    return NULL;
+}
+
 /* Convert the zone zi (its rows were added to w->cur) into w->res.  Never fails: a bad zone is a ZR_FAILED result. */
 static void convert_zone(wk_t *w, const zinfo_t *zi) {
     ctx_t *x = w->x;
@@ -2037,29 +2058,12 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
             pdns_zone_add_meta(z, &row);
         }
         if (skind == KDB_ZK_PRIMARY && !zi->summary && x->has_ext) eset_feed(w->bulk_meta ? &x->ext : &w->zext, zi->id, z);      // B8: tags, tinydns attributes, tag definitions
-        const char *why = NULL;
-        if (pdns_zone_finish(z) != 0) {
-            why = z->error;
-        } else if (skind == KDB_ZK_PRIMARY && zone_has_keys(x, zi->id) && !(z->flags & PDNS_F_PRESIGNED)) {
-            /* design 3.5: PowerDNS would sign the zone online, KariDNS serves pre-signed data only */
-            why = "the zone has cryptokeys but no PRESIGNED=1 metadata (online signing is not supported)";
-        }
+        const struct lprof *pf = NULL;
+        char pwhy[200];
+        const char *why = zone_refusal(x, zi, z, skind, &pf, pwhy, sizeof(pwhy));
         if (!x->check)
             for (size_t i = 0; i < z->n_warnings; i++)
                 lg(LOG_WARNING, "warning: %s", z->warnings[i]);
-        /* B7a: the profile a zone names must be in karidns_profiles and fit the stream (design 3.7, 1.4) */
-        const struct lprof *pf = NULL;
-        char pwhy[200];
-        if (!why && z->profile[0]) {
-            pf = lprof_find(x, z->profile);
-            if (!pf) {
-                snprintf(pwhy, sizeof(pwhy), "the profile '%.64s' (X-KARIDNS-PROFILE) is not defined in karidns_profiles", z->profile);
-                why = pwhy;
-            } else if (pf->bad) {
-                snprintf(pwhy, sizeof(pwhy), "the profile '%.64s' cannot be used: %s", z->profile, pf->bad);
-                why = pwhy;
-            }
-        }
         if (x->check) chk_zone_report(x, zi, z, pf && !pf->bad ? pf : NULL);        // B12: warnings, the zone checks of karicheck, the settings text
         if (why) {
             zres_fail(r, why);
@@ -3517,7 +3521,7 @@ static int apply_mapping(ctx_t *x, const db_schema_info_t *si) {
  * ZONE_BEGIN with the summary flag (rr_count 0, a zero digest) and ZONE_END, with the apex (tags 15..21) and the NOTIFY addresses of the name servers
  * outside the zone (tag 22, design 7) when apex_gather() made one.  The settings text is not sent (the Backend keeps the zone's own).  0, or an EXIT_*
  * status with the reason in x->errtext. */
-static int fetch_summary(ctx_t *x) {
+static int fetch_summary(ctx_t *x, const db_schema_info_t *si) {
     const zinfo_t *zi = &x->zones[0];
     if (!zi->canon) {
         snprintf(x->errtext, sizeof(x->errtext), "the zone name cannot be written as a canonical name");
@@ -3535,21 +3539,44 @@ static int fetch_summary(ctx_t *x) {
     x->zones[0].summary = true;                           /* (what apex_gather() looks for) */
     int arc = apex_gather(x);
     if (arc != 0) return arc;
+    /* round 3 loader#2: the zone is refused as its body is (zone_refusal(): the metadata through pdns_zone_finish(), e.g. ENABLE-LUA-RECORDS=1, cryptokeys without PRESIGNED=1, an unknown or
+     * unusable profile), read in this snapshot as the body reads them; before, the summary went out and the Backend kept the apex of a zone whose every body fetch failed */
+    int rc = x->drv->zones_with_keys_in ? x->drv->zones_with_keys_in(x->conn, &zi->id, 1, key_cb, x) : x->drv->zones_with_keys(x->conn, key_cb, x);
+    if (rc == 0) qsort(x->keys, x->nk, sizeof(int64_t), cmp_i64);
+    if (rc != 0 || x->oom) return x->oom ? (lg(LOG_ERR, "out of memory"), EXIT_ERROR) : db_err(x, rc, "reading metadata");
+    x->prof_oom = false;
+    if (si->has_profiles && x->drv->scan_profiles && (rc = x->drv->scan_profiles(x->conn, prof_cb, x)) != 0)
+        return x->prof_oom ? (x->oom = true, lg(LOG_ERR, "out of memory"), EXIT_ERROR) : db_err(x, rc, "reading karidns_profiles");      /* (as the batch path says it) */
     mset_t m;
     memset(&m, 0, sizeof(m));
-    int rc = x->drv->scan_metadata(x->conn, &zi->id, meta_cb, &m);
+    rc = x->drv->scan_metadata(x->conn, &zi->id, meta_cb, &m);
     if (rc != 0) {
         bool oom = m.oom;
         mset_free(&m);
         return oom ? (x->oom = true, EXIT_ERROR) : db_err(x, rc, "reading metadata");
     }
-    bool presigned = false;                               /* (the rule of the zone body, build_settings(): the first PRESIGNED row) */
-    for (size_t i = 0; i < m.n; i++)
-        if (m.v[i].kind && strcasecmp(m.v[i].kind, "PRESIGNED") == 0 && !(m.v[i].content && strlen(m.v[i].content) > PDNS_MAX_META_CONTENT)) {   /* (a row the body ignores) */
-            presigned = pdns_presigned_value(m.v[i].content);
-            break;
-        }
+    pdns_zone_t *z = pdns_zone_new(zi->name, &x->opts);
+    if (!z) {
+        mset_free(&m);
+        x->oom = true;
+        return EXIT_ERROR;
+    }
+    pdns_zone_set_summary(z, zi->serial, zi->has_timers, zi->t_refresh, zi->t_retry, zi->t_expire);
+    for (size_t i = 0; !z->failed && i < m.n; i++) {
+        db_meta_row_t row = { zi->id, m.v[i].kind, m.v[i].content };
+        pdns_zone_add_meta(z, &row);
+    }
     mset_free(&m);
+    const struct lprof *pf;
+    char pwhy[200];
+    const char *why = zone_refusal(x, zi, z, KDB_ZK_PRIMARY, &pf, pwhy, sizeof(pwhy));
+    if (why) {
+        snprintf(x->errtext, sizeof(x->errtext), "%s", why);
+        pdns_zone_free(z);
+        return EXIT_ERROR;
+    }
+    const bool presigned = (z->flags & PDNS_F_PRESIGNED) != 0;      /* (the rule of the zone body, build_settings(): the first PRESIGNED row) */
+    pdns_zone_free(z);
     uint8_t zero[KDB_DIGEST_LEN];
     memset(zero, 0, sizeof(zero));
     if (kdb_enc_begin(&x->enc, KDB_T_ZONE_BEGIN) != 0 || kdb_enc_u16(&x->enc, 1, x->view) != 0 || kdb_enc_name(&x->enc, 2, zi->canon) != 0 ||
@@ -3815,7 +3842,18 @@ static int st_man_flush(ctx_t *x) {
     return send_enc(x);
 }
 
+/* (round 3, db-store#2) a domain whose id is not above 0 is not sent: the Backend's store names a zone of a source by its id (0 is "no id": a delete by name, or a record
+ * that matches any source), and refuses such an entry (kdb_decode()).  Said in the log, the first few times. */
+static unsigned g_st_bad_ids;
+static bool st_bad_id(int64_t id, const char *canon) {
+    if (id > 0) return false;
+    if (++g_st_bad_ids <= 8)
+        lg(LOG_WARNING, "zone '%s' is not sent: its domain id %lld is not above 0 (domains.id must be a positive number)", canon ? canon : "(no name)", (long long)id);
+    return true;
+}
+
 static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, bool has_serial, uint32_t serial, uint8_t eflags) {
+    if (st_bad_id(id, canon)) return 0;
     if (st_man_open(x) != 0) return -1;
     const uint8_t fl = (uint8_t)((stamped ? KDB_EF_STAMPED : 0) | eflags);          /* (eflags: KDB_EF_HOLD) */
     if (kdb_enc_nest_begin(&x->enc, 4) != 0 || kdb_enc_i64(&x->enc, 1, id) != 0 || kdb_enc_name(&x->enc, 2, canon) != 0 || kdb_enc_u8(&x->enc, 3, kind) != 0 ||
@@ -3859,6 +3897,7 @@ static int st_ch_flush(ctx_t *x, uint64_t cursor, bool last) {
 
 static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *canon, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, uint8_t eflags, bool has_serial,
                      uint32_t serial) {
+    if (st_bad_id(id, canon)) return 0;
     if (st_ch_open(x) != 0) return -1;
     uint8_t fl = (uint8_t)((stamped ? KDB_EF_STAMPED : 0) | eflags);          /* (eflags: KDB_EF_FORCE, KDB_EF_HOLD) */
     if (kdb_enc_nest_begin(&x->enc, 6) != 0 || kdb_enc_i64(&x->enc, 1, id) != 0 || kdb_enc_u8(&x->enc, 2, op) != 0 || (canon && kdb_enc_name(&x->enc, 3, canon) != 0) ||
@@ -4157,10 +4196,10 @@ static int st_pend_flush(ctx_t *x) {
         if (rc == SIGW_OOM) ret = -1;
         else if (rc != 0) x->st.dberr = rc, ret = -2;
     }
-    const bool auto_b = sigw_auto(x);
+    const bool auto_b = sigw_auto(x), sw = io->cfg.signer_wait;
     for (size_t i = 0; ret == 0 && i < n; i++) {
         const st_pend_t *p = &x->st.pend[i];
-        const bool held = sg[i] && (sg[2 * n + i] || (p->listed && (auto_b || !sg[n + i])));
+        const bool held = sw && sg[i] && (sg[2 * n + i] || (p->listed && (auto_b || !sg[n + i])));      /* (signer-wait no holds nothing, round 3 loader#1) */
         if (p->pass) {
             if ((held && sigw_hold(io, vs, p->id, p->name) != 0) ||
                 st_man_add(x, p->id, p->canon, p->kind, p->has_state, p->gen, p->at, false, 0, held ? KDB_EF_HOLD : 0) != 0)
@@ -4480,11 +4519,17 @@ out:
  * (no state row yet).  0, or an EXIT_* status */
 static int st_wait_set(ctx_t *x, idset_t *w, idset_t *sg, bool say) {
     free(w->v);
-    int rc = signer_wait_set(x, true, w, say);
     free(sg->v);
     memset(sg, 0, sizeof(*sg));
     x->st.sig = NULL;
     x->st.sig_known = false;
+    if (!x->io || !x->io->cfg.signer_wait) {             /* signer-wait no: nothing waits and nothing is put off (round 3 loader#1: the zones of the signer were still put off and held) */
+        memset(w, 0, sizeof(*w));
+        x->st.w = NULL;
+        x->st.w_read = false;
+        return EXIT_OK;
+    }
+    int rc = signer_wait_set(x, true, w, say);
     if (rc == 0 && x->drv->signer_zones) {
         rc = x->drv->begin_snapshot(x->conn);
         if (rc == 0) {
@@ -4614,9 +4659,11 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         vs->need_full = false;
         memcpy(vs->ident, x->st.ident, x->st.ident_len);
         vs->ident_len = x->st.ident_len;
-        if (!si.has_changes && holds) {                   /* 0.7: no drain follows, whose answers would correct the list: what this pass did not hold leaves the list of the waiting zones */
+        /* 0.7: no drain follows, whose answers would correct the list: what this pass did not hold leaves the list of the waiting zones.  (Round 3 loader#1: also after a reconfiguration to
+         * `signer-wait no`, when the pass held nothing: the zones a load before held stayed on the list, said to wait for ever in dbstatus and the stuck warning.) */
+        if (!si.has_changes && (holds || !io->cfg.signer_wait)) {
             for (size_t i = 0; i < vs->nsigw;) {
-                if (vs->sigw[i].mark != vs->sigw_pass && !idset_has(x->st.w, vs->sigw[i].id)) sigw_del(io, vs, vs->sigw[i].id);
+                if (!io->cfg.signer_wait || (vs->sigw[i].mark != vs->sigw_pass && !idset_has(x->st.w, vs->sigw[i].id))) sigw_del(io, vs, vs->sigw[i].id);
                 else i++;
             }
         }
@@ -5248,7 +5295,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
         }
         x->zones[0].want = true;
         if (x->fetch_summary && zone_sec_kind(x->zones[0].type) == KDB_ZK_PRIMARY) {      /* no records: serial, SOA timers, presigned (a secondary has no records anyway) */
-            status = fetch_summary(x);
+            status = fetch_summary(x, &si);
             goto out_snap;
         }
     }

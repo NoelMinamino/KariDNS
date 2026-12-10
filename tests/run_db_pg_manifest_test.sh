@@ -328,6 +328,36 @@ has "... listing the zones with their serials, unstamped" plain.log '^M 0 1 plai
 has "a one-zone reload is a CHANGES entry that forces the body" plain.log '^C 0 up 1 plain1\.test\. 0 0 1 0 0 77$'
 has "a one-zone reload of a zone that is not there is a ZONE_DELETE by name" plain.out '^ZD view=0 id=0 name=nope\.test\.$'
 
+echo "== round 3 (review e): signer-wait no holds nothing, and a summary refuses what the body refuses (the SQLite3 checks of test_db_sqlite3, on PostgreSQL)"
+fresh
+pf db/karidns_ext.pgsql.sql > /dev/null || { fail "cannot apply db/karidns_ext.pgsql.sql"; exit 1; }
+mkzones 1 30 || { fail "cannot fill the database"; exit 1; }
+pq "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (20, 'X-KARIDNS-SIGNER', '1');
+    UPDATE karidns_zone_state SET generation = generation + 5 WHERE domain_id = 20;
+    INSERT INTO karidns_signer_state (domain_id, signed_generation) VALUES (20, 0)" > /dev/null      # (z20 waits for the signer: its generation is not the signed one)
+for sw in 1 0; do
+    SWO=""; [ $sw -eq 0 ] && SWO=--signer-wait=0
+    # shellcheck disable=SC2086
+    run sw$sw $SWO -- sleep:500
+    grep '^STATE ' "$T/o/sw$sw.out" > "$T/sw$sw"
+    # (an auto drain: the changed zones of the signer are the ones it holds, as in run_db_manifest_test.sh)
+    # shellcheck disable=SC2086
+    run swa$sw $SWO --auto=20 --cursor=state:"$T/sw$sw" -- sleep:300 "sh:psql -X -q -At '$PGC' -c \"UPDATE records SET ttl = ttl + 1 WHERE domain_id IN (20, 21) AND type = 'SOA'\"" batches:2 sleep:300
+done
+has "signer-wait yes: the start (its pass and drain) holds the zone that waits for the signer (the setup holds)" sw1.log '^(M 0|C 0 up) 20 z20\.test\. .* hold$'
+has "signer-wait yes: the changed zone of the signer is sent with the hold flag" swa1.log '^C 0 up 20 z20\.test\. .* hold$'
+has "signer-wait no: the changed zone of the signer is sent" swa0.log '^C 0 up 20 z20\.test\. '
+hasnt "signer-wait no: ... without the hold flag (loader#1: the waiting set was read and the entry held)" swa0.log '^C 0 up 20 .* hold$'
+hasnt "signer-wait no: the start holds nothing either (loader#1: the zone that waits was put off and sent held)" sw0.log ' hold$'
+pq "INSERT INTO cryptokeys (domain_id, flags, active, content) VALUES (22, 257, true, 'x'), (25, 257, true, 'x');
+    INSERT INTO domainmetadata (domain_id, kind, content) VALUES (23, 'ENABLE-LUA-RECORDS', '1'), (24, 'X-KARIDNS-PROFILE', 'nosuch'), (25, 'PRESIGNED', '1')" > /dev/null
+run refuse -- "req:31:z22.test.:0:1:22" "req:32:z23.test.:0:1:23" "req:33:z24.test.:0:1:24" "req:34:z25.test.:0:1:25" "req:35:z22.test.:0:0:22" wait:5
+has "a summary of a zone with cryptokeys and without PRESIGNED is refused (loader#2)" refuse.out '^FAILED id=31 zone=z22\.test\. '
+has "a summary of a zone with ENABLE-LUA-RECORDS=1 is refused" refuse.out '^FAILED id=32 zone=z23\.test\. '
+has "a summary of a zone whose profile is not defined is refused" refuse.out '^FAILED id=33 zone=z24\.test\. '
+has "a summary of a zone with cryptokeys and PRESIGNED=1 is sent, presigned" refuse.out '^ANS id=34 zone=z25\.test\. kind=primary summary=1 presigned=1 '
+has "the body of the first is refused the same way" refuse.out '^FAILED id=35 zone=z22\.test\. '
+
 echo "== memory: the loader keeps no table of the zones"
 rss() { field "$1" '^RSS' kb; }
 BIG=${MANIFEST_BIG:-100000}; SMALL=10000
