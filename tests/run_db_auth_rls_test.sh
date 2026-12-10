@@ -1161,6 +1161,11 @@ oeq "...and its RRset is not in the history" "0" "SELECT count(*) FROM karidns_z
 # Review 3 (L5): the table dates the version of the API role itself with the start of the transaction (the role has no right on at), and the RRset trigger asks for that date
 # before it asks pg_xact_status: a version of an earlier transaction has an older at, whatever its xmin looks like.  A SAVEPOINT / EXCEPTION block shares the date
 a_ok "a version of the API role has the start time of its transaction as at (also inside a SAVEPOINT)" $API $DM "BEGIN; SAVEPOINT s1; $spv; DO \$\$ BEGIN IF (SELECT v.at FROM karidns_zone_versions v ORDER BY v.id DESC LIMIT 1) <> now() THEN RAISE EXCEPTION 'at is not now()'; END IF; END \$\$; RELEASE SAVEPOINT s1; COMMIT"
+# defense in depth: even with a column right on at (a site that grants it, an older script), the trigger writes the time of the transaction, not the caller's
+oq "GRANT INSERT (at) ON karidns_zone_versions TO $API" > /dev/null
+a_ok "...also when the role has a right on at: a forged at is written" $API $DM "INSERT INTO karidns_zone_versions (at, domain_id, version, kind, principal_id, generation_before, generation_after) VALUES ('2001-01-01', $EX, 1, 'edit', $DM, 0, 0)"
+oq "REVOKE INSERT (at) ON karidns_zone_versions FROM $API" > /dev/null
+oeq "...as the time of the transaction (no row of 2001)" "0" "SELECT count(*) FROM karidns_zone_versions WHERE at < '2002-01-01'"
 oq "UPDATE karidns_zone_versions SET at = at - interval '1 day' WHERE id = (SELECT max(id) FROM karidns_zone_versions WHERE domain_id = $EX)" > /dev/null
 a_err "...a version of an earlier transaction (its at older than now()) takes no RRset, also in a SAVEPOINT" "append only" $API $DM "BEGIN; SAVEPOINT s1; $(spr 6); RELEASE SAVEPOINT s1; COMMIT"
 # the owner (a restore, a repair) keeps the number and the name it inserts
