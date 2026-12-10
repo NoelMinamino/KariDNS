@@ -23,6 +23,8 @@ mkdir -p "$T/bin" "$R"
 cat > "$T/bin/pw" <<'EOF'
 #!/bin/sh
 echo "pw $*" >> "$STUB_LOG"
+# PW_UID: the service user is in the passwd of DIR with that uid (the post-install of karidns-signer asks for it); else it is never there
+case " $* " in *" usershow "*) [ -n "${PW_UID:-}" ] && { echo "karidns-signer:*:$PW_UID:$PW_UID::0:0:KariDNS signer:/var/db/karidns-signer:/usr/sbin/nologin"; exit 0; } ;; esac
 case " $* " in *" groupshow "*|*" usershow "*) exit 1 ;; esac
 exit 0
 EOF
@@ -30,6 +32,7 @@ cat > "$T/bin/install" <<'EOF'
 #!/bin/sh
 echo "install $*" >> "$STUB_LOG"
 EOF
+for c in chown chmod; do printf '#!/bin/sh\necho "%s $*" >> "$STUB_LOG"\n' "$c" > "$T/bin/$c"; chmod 755 "$T/bin/$c"; done
 chmod 755 "$T/bin/pw" "$T/bin/install"
 
 # script_of FILE SECTION: the body of `SECTION: <<EOD` ... EOD of a MANIFEST (the package scripts are not run by pkg here)
@@ -91,6 +94,30 @@ mkdir -p "$R/var/db/karidns"
 run "$post" "$R"
 same "an existing /var/db/karidns is left as it is (no install, no change of owner or mode); /var/run/karidns is still made" \
     "$(tr '\n' '|' < "$LOG")" "install -d -o root -g wheel -m 0755 $R/var/run/karidns|"
+
+echo "-- MANIFEST.signer.in: post-install (pkg -r DIR: the user of DIR, by its uid)"
+# /var/db/karidns-signer of the user (the layout of 0.6) is given back to root.  The user is looked for in the passwd of DIR (pw -R DIR) and the owner of the
+# directory is compared as a number: `stat -f %Su` named the owner by the passwd of the host, which has no such user, so a pkg -r upgrade did not chown it.
+post=$(script_of MANIFEST.signer.in post-install)
+[ -n "$post" ] || bad "MANIFEST.signer.in has no post-install script"
+if [ "$(uname -s)" != FreeBSD ]; then
+    echo "  [SKIP] not FreeBSD: the script uses stat -f %u"
+else
+    rm -rf "$R"; mkdir -p "$R/var/db/karidns-signer"
+    ME=$(id -u)
+    export PW_UID=$ME
+    run "$post" "$R"
+    same "the directory is the user's (its uid in DIR, a name the host does not know): root:wheel 0755, asked with pw -R DIR" "$(tr '\n' '|' < "$LOG")" \
+        "pw -R $R usershow karidns-signer|chown -h root:wheel $R/var/db/karidns-signer|chmod 0755 $R/var/db/karidns-signer|"
+    run "$post" ""
+    same "...without PKG_ROOTDIR: pw has no -R (the directory is the host's, not below DIR)" "$(grep -c '^pw -R' "$LOG")" 0
+    export PW_UID=$((ME + 1))
+    run "$post" "$R"
+    same "the user of DIR has another uid than the owner of the directory: nothing is changed" "$(grep -vc '^pw ' "$LOG")" 0
+    unset PW_UID
+    run "$post" "$R"
+    same "no such user in DIR: nothing is changed" "$(grep -vc '^pw ' "$LOG")" 0
+fi
 
 echo
 echo "=== run_pkg_rootdir_test: $FAILS failed, $PASS passed ==="

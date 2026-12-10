@@ -34,11 +34,22 @@ pw groupshow karidns-signer >/dev/null 2>&1 || pw groupadd karidns-signer
 pw usershow karidns-signer >/dev/null 2>&1 || pw useradd karidns-signer -g karidns-signer -h - -d /var/db/karidns-signer -s /usr/sbin/nologin -c "KariDNS signer"
 EOD
     post-install: <<EOD
+# pkg -r DIR: the user is in the passwd of DIR (pw -R), not in the host's: the owner of a directory is compared as a number (stat -f %Su would ask the host)
+pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
 # 0.7: the directories above the work directory must be root's (rc.d/karidns_signer); the rc script of earlier versions made /var/db/karidns-signer the
 # user's.  Only that directory is given back to root (not a link, not the work directory below it), so that the upgraded service starts.
 d="${PKG_ROOTDIR}/var/db/karidns-signer"
-if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -f %Su "$d")" = karidns-signer ]; then
+u=$(pw usershow karidns-signer 2>/dev/null | cut -d: -f3)
+if [ -n "$u" ] && [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -f %u "$d")" = "$u" ]; then
     chown -h root:wheel "$d" && chmod 0755 "$d" && echo "karidns-signer: $d now belongs to root:wheel, mode 0755 (the work directory below it stays the user's)"
+fi
+# the pid directory of a service that runs now was the user's (0.6, the 0.7 betas): root's from here on (the rc script makes it so at each start too), and
+# a pid file that is not a plain file (a FIFO would hold rc.subr) is removed
+r="${PKG_ROOTDIR}/var/run/karidns_signer"
+if [ -d "$r" ] && [ ! -L "$r" ] && chown -h root:wheel "$r" && chmod 0755 "$r"; then
+    for f in supervisor.pid child.pid; do
+        [ -f "$r/$f" ] && [ ! -L "$r/$f" ] || rm -rf "$r/$f"
+    done
 fi
 EOD
 }

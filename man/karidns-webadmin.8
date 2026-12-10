@@ -973,10 +973,17 @@ user, but the service user cannot remove or replace them (a FIFO in their place
 would hold the \fBread\fR of root), so \fBservice karidns_webadmin reload\fR and
 \fBstop\fR (run as root) signal the pid of a file only when it is a decimal
 process id of a running process of the service user (0.7: never \fB\-1\fR, which
-is every process, nor a process of somebody else). \fBStandard error goes to
-/dev/null under the rc script: set \fBlog = daemon\fB (or another syslog
-facility) in the configuration file.\fR If the database is on this host, start
-it first (add its service name to \fBREQUIRE\fR in the rc script or to the
+is every process, nor a process of somebody else). A \fBsupervisor.pid\fR that
+an exit of the rc script's own did not remove (a \fBkill\fR, a crash) is removed
+before \fBrc.subr\fR reads it when it names no process of the service user, and
+the start makes a pid directory that is not root's again and removes a directory
+or a FIFO in the place of a pid file. An instance that an earlier build started
+with its pid files in \fB/var/run/karidns_webadmin/\fR is still found by
+\fBstop\fR, \fBrestart\fR, \fBstatus\fR and \fBreload\fR while the new directory
+has no \fBsupervisor.pid\fR (\fBpkg upgrade\fR needs no stop first). \fBStandard
+error goes to /dev/null under the rc script: set \fBlog = daemon\fB (or another
+syslog facility) in the configuration file.\fR If the database is on this host,
+start it first (add its service name to \fBREQUIRE\fR in the rc script or to the
 \fBrcorder\fR of your site).
 .PP
 SIGHUP changes the rate limits, the session times, \fBrequire\-totp\fR,

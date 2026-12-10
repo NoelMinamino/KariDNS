@@ -36,7 +36,7 @@ for k in PROVIDE REQUIRE KEYWORD; do grep -q "^# $k:" packaging/freebsd/rc.d/kar
 # ${name}_program is rc.subr's `command`
 grep -Eq '^[^#]*daemon.* -u ' packaging/freebsd/rc.d/karidns_signer && bad "the rc script uses daemon -u (rc.subr already runs it as the service user)" || ok "the rc script does not use daemon -u"
 grep -Eq '^[^#]*(^|[^_A-Za-z])karidns_signer_program' packaging/freebsd/rc.d/karidns_signer && bad "the rc script uses karidns_signer_program (rc.subr takes it for command)" || ok "the rc script does not use karidns_signer_program"
-grep -q '^pidfile="\${rundir}/supervisor.pid"' packaging/freebsd/rc.d/karidns_signer && grep -q '^rundir="/var/run/\${name}"' packaging/freebsd/rc.d/karidns_signer && ok "the pid files are in /var/run/karidns_signer/" || bad "the pid files are not in /var/run/\${name}/"
+grep -q '^pid_super="\${rundir}/supervisor.pid"' packaging/freebsd/rc.d/karidns_signer && grep -q '^rundir="/var/run/\${name}"' packaging/freebsd/rc.d/karidns_signer && ok "the pid files are in /var/run/karidns_signer/" || bad "the pid files are not in /var/run/\${name}/"
 
 command -v pkg > /dev/null 2>&1 || { echo "SKIP: pkg is not installed (this is not FreeBSD): the package parts"; done_; }
 for p in node24 bind-tools; do

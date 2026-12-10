@@ -1142,13 +1142,25 @@ VN=$(pq "SELECT count(*) FROM karidns_zone_versions WHERE domain_id = $EX")
 a_ok "a version with a forged number and a forged principal name is written" $API $DM "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_id, principal_name, generation_before, generation_after) VALUES ($EX, 2000000000, 'edit', $DM, 'root-fake', 0, 0)"
 oeq "...as the next number of the zone, not as 2000000000, and the history is whole (no prune)" "0|$((VN + 1))" "SELECT (SELECT count(*) FROM karidns_zone_versions WHERE version >= 2000000000) || '|' || count(*) FROM karidns_zone_versions WHERE domain_id = $EX"
 oeq "...under the name of the principal in karidns_auth.principals" "dm" "SELECT principal_name FROM karidns_zone_versions WHERE domain_id = $EX AND principal_id = $DM ORDER BY version DESC LIMIT 1"
+# the db_role column says which database role wrote the version (the audit side of principal_name): the session user, not what the caller writes
+a_ok "a version with a forged db_role is written" $API $DM "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_id, db_role, generation_before, generation_after) VALUES ($EX, 1, 'edit', $DM, 'forged_role', 0, 0)"
+oeq "...with the session user as db_role, not the forged one" "$(pq "SELECT session_user")|0" "SELECT (SELECT db_role FROM karidns_zone_versions WHERE domain_id = $EX ORDER BY id DESC LIMIT 1) || '|' || (SELECT count(*) FROM karidns_zone_versions WHERE db_role = 'forged_role')"
 a_err "the API role cannot choose the id of a version" "permission denied" $API $DM "INSERT INTO karidns_zone_versions (id, domain_id, version, kind, principal_id, generation_before, generation_after) VALUES (9000000000, $EX, 1, 'edit', $DM, 0, 0)"
 a_err "...nor its time" "permission denied" $API $DM "INSERT INTO karidns_zone_versions (at, domain_id, version, kind, principal_id, generation_before, generation_after) VALUES ('2001-01-01', $EX, 1, 'edit', $DM, 0, 0)"
 a_ok "an RRset is added to the version of the same transaction (what karidns-zone does)" $API $DM "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_id, generation_before, generation_after) VALUES ($EX, 7, 'edit', $DM, 0, 0); INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT max(id), 'www.example.com', 'A', NULL, '300 A 192.0.2.1' FROM karidns_zone_versions WHERE domain_id = $EX"
 a_err "...but not to a version that an earlier transaction wrote" "append only" $API $DM "INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT min(id), 'www.example.com', 'A', NULL, '300 A 192.0.2.77' FROM karidns_zone_versions WHERE domain_id = $EX"
+# a version written inside a SAVEPOINT or an EXCEPTION block has the xid of a subtransaction: its RRsets are still those of "the same transaction"
+spv="INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_id, generation_before, generation_after) VALUES ($EX, 1, 'edit', $DM, 0, 0)"
+spr() { echo "INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT max(id), 'sp$1.example.com', 'A', NULL, '300 A 192.0.2.1' FROM karidns_zone_versions WHERE domain_id = $EX"; }
+a_ok "a version and its RRset written inside a SAVEPOINT" $API $DM "BEGIN; SAVEPOINT s1; $spv; $(spr 1); RELEASE SAVEPOINT s1; COMMIT"
+a_ok "a version written in a released SAVEPOINT, its RRset after the release" $API $DM "BEGIN; SAVEPOINT s1; $spv; RELEASE SAVEPOINT s1; $(spr 2); COMMIT"
+a_ok "a version of the transaction, its RRset inside a SAVEPOINT" $API $DM "BEGIN; $spv; SAVEPOINT s1; $(spr 3); RELEASE SAVEPOINT s1; COMMIT"
+a_ok "a version and its RRset inside an EXCEPTION block of plpgsql" $API $DM "DO \$\$ BEGIN BEGIN $spv; $(spr 4); EXCEPTION WHEN unique_violation THEN NULL; END; END \$\$"
+a_err "...but still not to the version of an earlier transaction, inside a SAVEPOINT either" "append only" $API $DM "BEGIN; SAVEPOINT s1; INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT min(id), 'sp5.example.com', 'A', NULL, '300 A 192.0.2.77' FROM karidns_zone_versions WHERE domain_id = $EX; COMMIT"
+oeq "...and its RRset is not in the history" "0" "SELECT count(*) FROM karidns_zone_version_rrsets WHERE owner = 'sp5.example.com'"
 # the owner (a restore, a repair) keeps the number and the name it inserts
-oq "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_name, generation_before, generation_after) VALUES ($EX, 4242, 'edit', 'restored', 0, 0)" > /dev/null
-oeq "...(the owner's row is as inserted)" "4242|restored" "SELECT version || '|' || principal_name FROM karidns_zone_versions WHERE version = 4242"
+oq "INSERT INTO karidns_zone_versions (domain_id, version, kind, principal_name, db_role, generation_before, generation_after) VALUES ($EX, 4242, 'edit', 'restored', 'dump_role', 0, 0)" > /dev/null
+oeq "...(the owner's row is as inserted)" "4242|restored|dump_role" "SELECT version || '|' || principal_name || '|' || db_role FROM karidns_zone_versions WHERE version = 4242"
 oq "DELETE FROM karidns_zone_versions WHERE version = 4242" > /dev/null
 
 # db-sql#3: the policy names of the signer role are at most 63 bytes, so two roles with a long name in common do not take over each other's policies
@@ -1169,6 +1181,16 @@ for pair in "${LB}a ${LB}b" "${MB}a ${MB}b"; do
     oeq "...a policy of an older run (a name that is not the one of today) is taken back by the next run, those of the other role stay" "0 $SC" \
         "SELECT (SELECT count(*) FROM pg_policy WHERE polname = 'karidns_signer_r_insert_stale') || ' ' || (SELECT count(*) FROM pg_policy WHERE polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '$2')])"
 done
+
+# a policy of the same name that belongs to another role (a name an older run cut to 63 bytes) is replaced by the run of the next role: it says so
+LC=$(printf '%-38s' "kt_wn_$$_" | tr ' ' x)
+ROLES="$ROLES ${LC}a ${LC}b"
+rs karidns_signer_role.pgsql.sql ${LC}a public && rs karidns_signer_role.pgsql.sql ${LC}b public || fail "the signer script for the roles ${LC}a / ${LC}b: $(head -c 200 "$T/rs.err")"
+if ! grep -q 'belongs to another role' "$T/rs.err"; then pass "the policies of two signer roles do not take over each other's: no warning"; else fail "a warning for two roles with separate names: $(head -c 300 "$T/rs.err")"; fi
+pq "ALTER POLICY karidns_signer_select_${LC}b ON domains TO ${LC}a" > /dev/null          # the policy under the name of role b is role a's
+rs karidns_signer_role.pgsql.sql ${LC}b public
+if grep -q "WARNING.*policy karidns_signer_select_${LC}b on public.domains belongs to another role" "$T/rs.err"; then pass "the policy of another role under the name of this role's is replaced with a WARNING (an older run cut the names to 63 bytes)"; else fail "no warning for a policy of another role: $(head -c 300 "$T/rs.err")"; fi
+oeq "...and the policy is this role's now" "1" "SELECT count(*) FROM pg_policy WHERE polrelid = 'domains'::regclass AND polname = 'karidns_signer_select_${LC}b' AND polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '${LC}b')]"
 
 echo "-- switching RLS off and on again"
 oeq "disable_rls('public') and ('karidns_auth') turn it off on 14 + 12 tables" "14 12" "SELECT karidns_auth.disable_rls('public') || ' ' || karidns_auth.disable_rls('karidns_auth')"

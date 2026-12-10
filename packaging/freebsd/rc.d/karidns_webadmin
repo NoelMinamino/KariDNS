@@ -35,11 +35,13 @@ load_rc_config "${name}"
 webadmin_program="${karidns_webadmin_wrapper:-/usr/local/sbin/karidns-webadmin}"      # (karidns_webadmin_wrapper is for tests with another build; not karidns_webadmin_program, which rc.subr takes for `command`)
 rundir="/var/run/${name}"                          # the service user's: the socket of `listen` may be made here (docs/karidns-webadmin.md)
 piddir="/var/run/${name}_pid"                     # root's directory; the two pid files in it are the service user's: daemon(8) runs as that user (rc.subr: su(1)) and writes into them (prestart makes them)
-pidfile="${piddir}/supervisor.pid"                  # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
-childpidfile="${piddir}/child.pid"                  # the daemon itself: reload sends SIGHUP to it
+pid_super="${piddir}/supervisor.pid"                # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
+pid_child="${piddir}/child.pid"                     # the daemon itself: reload sends SIGHUP to it
+pidfile="${pid_super}"                              # (what rc.subr and reload read: the files of an instance that 0.7 started in ${rundir} are used until it is stopped, see karidns_webadmin_adopt)
+childpidfile="${pid_child}"
 # -r: start it again if it dies (after 10 seconds); -f: standard input, output and error to /dev/null (the daemon logs to syslog, see `log` in the configuration file)
 command="/usr/sbin/daemon"
-command_args="-r -R 10 -f -P ${pidfile} -p ${childpidfile} -t karidns-webadmin -- ${webadmin_program} -c ${karidns_webadmin_config} ${karidns_webadmin_flags}"
+command_args="-r -R 10 -f -P ${pid_super} -p ${pid_child} -t karidns-webadmin -- ${webadmin_program} -c ${karidns_webadmin_config} ${karidns_webadmin_flags}"
 
 required_files="${karidns_webadmin_config}"
 extra_commands="reload configtest"
@@ -156,7 +158,17 @@ karidns_webadmin_dirs()
     [ "$1" = check ] || install -d -o "${karidns_webadmin_user}" -g "${_group}" -m 0755 "${rundir}" || return 1
     # the pid directory: root's: the service user can neither remove a pid file in it nor put another in its place (a FIFO there would hold the read of root,
     # and of rc.subr: check_pidfile)
-    [ "$1" = check ] || install -d -o root -g wheel -m 0755 "${piddir}" || return 1
+    [ "$1" = check ] || karidns_webadmin_piddir || return 1
+}
+
+# the pid directory is root's (the same rule as karidns_signer_piddir).  One that is not (a user's, a link, a file) is made again: /var/run is root's, so
+# the user can neither put another in its place nor swap it while it is removed.
+karidns_webadmin_piddir()
+{
+    if [ -L "${piddir}" ] || { [ -e "${piddir}" ] && { [ ! -d "${piddir}" ] || [ "$(stat -f %u "${piddir}")" != "${_rcdirs_trusted_uid}" ]; }; }; then
+        rm -rf "${piddir}" || return 1
+    fi
+    install -d -o root -g wheel -m 0755 "${piddir}"
 }
 
 karidns_webadmin_prestart()
@@ -165,16 +177,17 @@ karidns_webadmin_prestart()
     ulimit -c 0
     karidns_webadmin_dirs make || return 1
     # an old pid file of a daemon that died must not stop a start (rc.subr checks the supervisor's): both are made again, empty, for the service user
-    # (daemon(8) opens a file that exists and writes the pid into it; the directory is root's, so the user cannot swap the file)
-    rm -f "${pidfile}" "${childpidfile}"
-    for _pf in "${pidfile}" "${childpidfile}"; do
+    # (daemon(8) opens a file that exists and writes the pid into it; the directory is root's, so the user cannot swap the file).  Whatever is there is
+    # removed first, a directory or a FIFO too (install would make "null" in a directory and say it is done)
+    for _pf in "${pid_super}" "${pid_child}"; do
+        rm -rf "${_pf}"
         install -o "${karidns_webadmin_user}" -g "${_group}" -m 0600 /dev/null "${_pf}" || return 1
     done
 }
 
 karidns_webadmin_poststop()
 {
-    rm -f "${pidfile}" "${childpidfile}"
+    rm -f "${pidfile}" "${childpidfile}" "${pid_super}" "${pid_child}"
     return 0
 }
 
@@ -189,11 +202,41 @@ karidns_webadmin_users_pid()
     [ -n "${_puid}" ] && [ "${_puid}" = "$(id -u "${karidns_webadmin_user}")" ]
 }
 
+# karidns_webadmin_pid_of FILE: the first 32 octets of FILE, a regular file only, read with a time limit (a FIFO put in its place between the test and the
+# read would hold root)
+karidns_webadmin_pid_of()
+{
+    [ -f "$1" ] && [ ! -L "$1" ] && timeout 5 head -c 32 "$1" 2>/dev/null
+}
+
+# the supervisor's pid file that is left after an exit rc did not do (kill, a crash; the directory is root's, so daemon(8) cannot remove its own file) names
+# a process that is not the service user's, or none: another daemon(8) that got the number would make rc.subr (check_pidfile looks at the name of the
+# process only) say "already running" for good, and stop is refused for it.  Such a file is removed.  An empty file is the one prestart made, not yet
+# written by daemon(8): it stays.
+karidns_webadmin_stale()
+{
+    _sp=$(karidns_webadmin_pid_of "${pid_super}")
+    [ -n "${_sp}" ] || return 0
+    karidns_webadmin_users_pid "${_sp}" || rm -f "${pid_super}" 2>/dev/null
+}
+
+# An instance that an older 0.7 started has its pid files in ${rundir} (the user's directory), not in ${piddir}: without them stop and restart would take
+# it for not running and start another one beside it (EADDRINUSE, or two daemons for the socket).  When ${pid_super} is not there and ${rundir} has a
+# supervisor.pid of a process of the service user, rc.subr and reload use the two old files (stop removes them, poststop); a start made after it
+# writes the new ones (command_args, prestart).
+karidns_webadmin_adopt()
+{
+    [ -f "${pid_super}" ] && return 0
+    _op=$(karidns_webadmin_pid_of "${rundir}/supervisor.pid")
+    karidns_webadmin_users_pid "${_op}" || return 0
+    pidfile="${rundir}/supervisor.pid"
+    childpidfile="${rundir}/child.pid"
+}
+
 karidns_webadmin_reload()
 {
-    _pid=""
-    # (a regular file only, and read with a time limit: a FIFO put in its place between the test and the read would hold the reload; one line of digits: anything else, several lines too, is refused below)
-    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(timeout 5 head -c 32 "${childpidfile}" 2>/dev/null)
+    _pid=$(karidns_webadmin_pid_of "${childpidfile}")
+    # (one line of digits: anything else, several lines too, is refused below)
     case "${_pid}" in
         '') echo "${name} is not running."; return 1 ;;
         0*|*[!0-9]*) warn "${childpidfile} holds no process id: nothing is signalled"; return 1 ;;
@@ -227,4 +270,6 @@ karidns_webadmin_configtest()
     su -m "${karidns_webadmin_user}" -c "${webadmin_program} --check -c ${karidns_webadmin_config}"
 }
 
+karidns_webadmin_stale
+karidns_webadmin_adopt
 run_rc_command "$1"

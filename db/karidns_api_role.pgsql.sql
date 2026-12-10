@@ -26,7 +26,7 @@
 --     triggers of the data tables, which run as the owner.  karidns_auth: SELECT, INSERT, UPDATE, DELETE on principals, memberships, rr_policies, grants and
 --     credentials (the only role that reads them); SELECT, INSERT, UPDATE, DELETE on sessions, api_tokens, preferences (0.7), templates and template_records;
 --     SELECT on principal_closure, audit_log and schema_version; EXECUTE on the RLS functions, bump_serial, session_lookup, api_token_lookup, group_tokens, sweep_expired, oidc_state_put, oidc_state_take and oidc_lookup (no privilege on oidc_states itself).  Data schema, besides:
---     SELECT on karidns_server_status and karidns_zone_state, SELECT and INSERT on karidns_zone_versions and karidns_zone_version_rrsets (item E).
+--     SELECT on karidns_server_status and karidns_zone_state, SELECT on karidns_zone_versions and karidns_zone_version_rrsets, INSERT on the RRsets and INSERT of every column but id and at on the versions (item E; a trigger of karidns_ext.pgsql.sql numbers a version and sets principal_name and db_role).
 --     PostgreSQL 17 and later: MAINTAIN on records (0.7: karidns-zone, which the WebAdmin's imports run as this role, runs ANALYZE records after an import
 --     that wrote or removed 1000 records or more; the locks MAINTAIN allows are no more than UPDATE and DELETE already allow).
 --     Nothing else: no TRUNCATE, no write to the audit log, nothing on the key material or karidns_profiles.
@@ -80,7 +80,7 @@ GRANT INSERT (domain_id, kind, algorithm, bits, key_type, nsec, requested_by) ON
 GRANT SELECT ON :"schema".karidns_signer_state TO :"role";                         -- when a zone was signed, and why it was not (the signer owns the table)
 GRANT SELECT ON :"schema".karidns_server_status TO :"role";                        -- per server: the generation it applied, ok, the zones that failed (the loaders write it)
 GRANT SELECT ON :"schema".karidns_zone_state TO :"role";                            -- the generation of the zones it has a grant on (the triggers of the owner write it)
-GRANT SELECT ON :"schema".karidns_zone_versions, :"schema".karidns_zone_version_rrsets TO :"role";            -- the history of a zone: read it, append to it; no UPDATE, no DELETE
+GRANT SELECT ON :"schema".karidns_zone_versions, :"schema".karidns_zone_version_rrsets TO :"role";            -- the history of a zone: read it (the two INSERT grants below append to it); no UPDATE, no DELETE
 GRANT INSERT (domain_id, version, kind, change_set, principal_id, principal_name, db_role, comment, serial_before, serial_after, generation_before, generation_after,
   rollback_of, delta_complete) ON :"schema".karidns_zone_versions TO :"role";                        -- not id and at: the table numbers and dates a version (a forged id would collide with the sequence)
 GRANT INSERT ON :"schema".karidns_zone_version_rrsets TO :"role";

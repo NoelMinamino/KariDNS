@@ -1128,7 +1128,14 @@ script's own and that of \fBrc.subr\fR). The rc script, which runs as root,
 still trusts no more than a number from them (0.7): \fBreload\fR and \fBstop\fR
 signal the pid only when it is a decimal process id of a running process of the
 signer's user (never \fB\-1\fR, which is every process, nor a process of
-somebody else), and a pid file that is not a regular file is "not running".
+somebody else), and a pid file that is not a regular file is "not running". A
+\fBsupervisor.pid\fR that an exit of the rc script's own did not remove (a
+\fBkill\fR, a crash: the user's \fBdaemon\fR cannot remove its file in the
+directory of root) is removed before \fBrc.subr\fR reads it when it names no
+process of the signer's user (another \fBdaemon(8)\fR that got the number would
+make the service "already running" for good); the start makes a pid directory
+that is not root's (the user's, of 0.6 and the 0.7 betas) again, and removes a
+directory or a FIFO in the place of a pid file.
 .TP 8
 \fB<sqlite\-file>.signer.lock\fR
 The lock file of a SQLite3 database: a SQLite file held locked by the running

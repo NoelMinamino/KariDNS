@@ -1006,15 +1006,18 @@ PostgreSQL: the privileges of the role that \fBkaridns\-zone\fR imports with
 (\fBpsql \-v role=... \-v schema=...\fR). \fBSELECT, INSERT, UPDATE, DELETE\fR
 on \fBdomains\fR, \fBrecords\fR and \fBdomainmetadata\fR, the \fBkaridns_*\fR
 zone tables, \fBINSERT (zone, force)\fR on \fBkaridns_reload_requests\fR (not
-\fBgeneration\fR: a forged one would stall every loader; R3 PR 4), nothing that
-writes the change log \fBkaridns_changes\fR (its triggers run as the owner; a
-writer that could write it could fake or hide a change; 0.7: the script takes
-back what it granted there before), and only the column privilege \fBSELECT
-(domain_id)\fR on \fBcryptokeys\fR (never \fBcontent\fR, the private keys). On
-PostgreSQL 17 and later also \fBMAINTAIN\fR on \fBrecords\fR, so that
-\fBkaridns\-zone\fR can run \fBANALYZE records\fR after a large import
-(below). Not for the loader: give the loader
-\fBkaridns_loader_role.pgsql.sql\fR.
+\fBgeneration\fR: a forged one would stall every loader), \fBINSERT\fR on
+\fBkaridns_zone_versions\fR for every column but \fBid\fR and \fBat\fR (a
+trigger gives a version the next number of its zone, the name of its principal
+and the session user as \fBdb_role\fR) and on \fBkaridns_zone_version_rrsets\fR
+(an RRset goes only to a version of the same transaction), nothing that writes
+the change log \fBkaridns_changes\fR (its triggers run as the owner; a writer
+that could write it could fake or hide a change; 0.7: the script takes back what
+it granted there before), and only the column privilege \fBSELECT (domain_id)\fR
+on \fBcryptokeys\fR (never \fBcontent\fR, the private keys). On PostgreSQL 17
+and later also \fBMAINTAIN\fR on \fBrecords\fR, so that \fBkaridns\-zone\fR can
+run \fBANALYZE records\fR after a large import (below). Not for the loader: give
+the loader \fBkaridns_loader_role.pgsql.sql\fR.
 .PP
 A bulk import writes one change-log row per changed row (SQLite3) or per
 statement (PostgreSQL); a big import makes the next reload compare every zone
@@ -1571,15 +1574,16 @@ grants and credentials of \fBkaridns_auth\fR (the only role that reads
 (no \fBDELETE\fR, not \fBgeneration\fR) on \fBkaridns_reload_requests\fR;
 \fBINSERT\fR on \fBkaridns_zone_versions\fR and
 \fBkaridns_zone_version_rrsets\fR (not the columns \fBid\fR and \fBat\fR; a
-trigger gives a version the next number of its zone and the name of its
-principal, and lets an RRset go only to a version of the same transaction);
-nothing on \fBkaridns_changes\fR. On PostgreSQL 17 and later \fBMAINTAIN\fR on
-\fBrecords\fR (the WebAdmin's imports run \fBkaridns\-zone\fR as this role, and
-it runs \fBANALYZE records\fR after a large import). No \fBTRUNCATE\fR, no write
-to the audit log. It switches RLS and the audit log on. The script stops, before
-it changes anything, if the role is a superuser or has \fBBYPASSRLS\fR, is a
-member of \fBkaridns_rls_trusted\fR, or is, or is a member of, the owner of the
-tables (directly or through other roles).
+trigger gives a version the next number of its zone, the name of its principal
+and the session user as \fBdb_role\fR, and lets an RRset go only to a version of
+the same transaction); nothing on \fBkaridns_changes\fR. On PostgreSQL 17 and
+later \fBMAINTAIN\fR on \fBrecords\fR (the WebAdmin's imports run
+\fBkaridns\-zone\fR as this role, and it runs \fBANALYZE records\fR after a
+large import). No \fBTRUNCATE\fR, no write to the audit log. It switches RLS and
+the audit log on. The script stops, before it changes anything, if the role is a
+superuser or has \fBBYPASSRLS\fR, is a member of \fBkaridns_rls_trusted\fR, or
+is, or is a member of, the owner of the tables (directly or through other
+roles).
 .TP 8
 \fBdb/karidns_signer_role.pgsql.sql\fR
 The signer: reads every table including \fBcryptokeys.content\fR and the change

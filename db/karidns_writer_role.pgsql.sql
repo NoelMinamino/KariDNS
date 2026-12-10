@@ -27,7 +27,7 @@
 --   write the log, and must have none (it could otherwise insert, change or delete log rows and make the loader see a change that was not made, or
 --   miss one that was).  INSERT (zone, force) on karidns_reload_requests (`import --reload` files a request itself; no right on generation and requested_at, so OVERRIDING SYSTEM VALUE is refused and a table-level INSERT of an older run is taken back).  A run of this script takes back the INSERT,
 --   UPDATE, DELETE and TRUNCATE on karidns_changes, the DELETE on karidns_reload_requests and the sequence of karidns_changes that it granted before 0.7.
---   INSERT on karidns_zone_versions and karidns_zone_version_rrsets (the history of a zone: `import` and `apply` write a version row in the transaction of the
+--   INSERT on karidns_zone_version_rrsets and INSERT of every column but id and at on karidns_zone_versions (a trigger numbers a version and sets principal_name and db_role; the history of a zone: `import` and `apply` write a version row in the transaction of the
 --   change; nothing but the prune trigger of the owner deletes them).
 --   USAGE on the sequences of the tables above (domains.id, records.id, karidns_zone_tagdefs.id, karidns_zone_versions.id are serial columns).
 --   cryptokeys: everything is revoked first, then only the COLUMN privilege SELECT (domain_id): the importer asks whether a zone has keys (to warn
