@@ -331,6 +331,15 @@ test('S15: the account page has the sections; the password form checks what it c
   assert.equal(ui.last('POST', '/auth/password').body.tokens, true);
   assert.equal(form.querySelector('p[role=status]').textContent, en['account.pw-changed']);
   for (const n of ['current', 'new', 'again']) assert.equal(ui.input(n).value, '', `${n} is cleared after the change`);
+  // R3, H7-A1: the service replaces the session that changed the password, and its answer has the new CSRF token: this tab takes it (and reads the session again)
+  ui.state.sessOver = { csrf: 'csrf-9' };
+  routes['POST /auth/password'] = reply(200, { api: 1, password: 'changed', csrf: 'csrf-9', expires_at: 'x' });
+  const reads = ui.count('GET', '/auth/me');
+  const retype = async () => { ui.type(ui.input('current'), 'old password 1'); ui.type(ui.input('new'), 'a long enough password'); ui.type(ui.input('again'), 'a long enough password'); await ui.submit(form); };
+  await retype();
+  assert.equal(ui.count('GET', '/auth/me'), reads + 1);
+  await retype();
+  assert.equal(ui.last('POST', '/auth/password').headers['X-KariDNS-CSRF'], 'csrf-9');
   noForeignElements(ui);
 });
 

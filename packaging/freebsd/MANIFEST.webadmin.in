@@ -26,7 +26,9 @@ categories: [
 requires: [ "karidns-zone", "karicheck" ]
 scripts: {
     pre-install: <<EOD
-if [ ! -x /usr/local/bin/karidns-zone ] || [ ! -x /usr/local/bin/karicheck ]; then
+# pkg -r DIR: the user and the group are made in DIR (pw -R), the programs are looked for there, not on the host
+pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
+if [ ! -x "${PKG_ROOTDIR}/usr/local/bin/karidns-zone" ] || [ ! -x "${PKG_ROOTDIR}/usr/local/bin/karicheck" ]; then
     echo "karidns-webadmin needs karidns-zone and karicheck: install karidns-sqlite3, karidns-postgresql or karidns-db first" >&2
     exit 1
 fi

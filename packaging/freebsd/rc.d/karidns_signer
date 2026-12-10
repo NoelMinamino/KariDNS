@@ -35,15 +35,17 @@ load_rc_config "${name}"
 : ${karidns_signer_flags:=""}
 
 signer_program="${karidns_signer_wrapper:-/usr/local/sbin/karidns-signer}"      # (karidns_signer_wrapper is for tests with another build; not karidns_signer_program, which rc.subr takes for `command`)
-rundir="/var/run/${name}"                          # daemon(8) writes both pid files as the signer's user (rc.subr runs the command as ${name}_user with su(1)): a directory of that user
-pidfile="${rundir}/supervisor.pid"                  # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
-childpidfile="${rundir}/child.pid"                  # the daemon itself: reload sends SIGHUP to it
+rundir="/var/run/${name}"                          # root's directory (karidns_signer_dirs); the two pid files in it are the service user's: daemon(8) runs as that user (rc.subr: su(1)) and writes into them (prestart makes them)
+pid_super="${rundir}/supervisor.pid"                # daemon(8)'s supervisor: stop sends SIGTERM to it, it passes the signal on
+pid_child="${rundir}/child.pid"                     # the daemon itself: reload sends SIGHUP to it
+pidfile="${pid_super}"
+childpidfile="${pid_child}"
 # -r: start it again if it dies (after 10 seconds); -f: standard input, output and error to /dev/null (the daemon logs to syslog, see `log` in the configuration file)
 command="/usr/sbin/daemon"
 : ${karidns_signer_cpuset:=""}
 signer_command="${signer_program}"
 [ -n "${karidns_signer_cpuset}" ] && signer_command="/usr/bin/cpuset -l ${karidns_signer_cpuset} ${signer_program}"      # cpuset(1) execs the program: the pid is the same
-command_args="-r -R 10 -f -P ${pidfile} -p ${childpidfile} -t karidns-signer -- ${signer_command} -c ${karidns_signer_config} ${karidns_signer_flags}"
+command_args="-r -R 10 -f -P ${pid_super} -p ${pid_child} -t karidns-signer -- ${signer_command} -c ${karidns_signer_config} ${karidns_signer_flags}"
 
 required_files="${karidns_signer_config}"
 extra_commands="reload configtest"
@@ -182,8 +184,19 @@ karidns_signer_dirs()
             install -d -o "${karidns_signer_user}" -g "${_group}" -m 0700 "${_wd}" || return 1
         fi
     fi
-    # the pid directory: a fixed directory of this service, which daemon(8) writes as the service user
-    [ "$1" = check ] || install -d -o "${karidns_signer_user}" -g "${_group}" -m 0755 "${rundir}" || return 1
+    # the pid directory: a fixed directory of this service, root's: the service user can neither remove a pid file in it nor put another in its place (a FIFO
+    # there would hold the read of root, and of rc.subr: check_pidfile)
+    [ "$1" = check ] || karidns_signer_piddir || return 1
+}
+
+# the pid directory is root's.  One that is not (the user's, of 0.6 and the 0.7 betas, a link, a file) is made again: /var/run is root's, so the user can
+# neither put another in its place nor swap it while it is removed.
+karidns_signer_piddir()
+{
+    if [ -L "${rundir}" ] || { [ -e "${rundir}" ] && { [ ! -d "${rundir}" ] || [ "$(stat -f %u "${rundir}")" != "${_rcdirs_trusted_uid}" ]; }; }; then
+        rm -rf "${rundir}" || return 1
+    fi
+    install -d -o root -g wheel -m 0755 "${rundir}"
 }
 
 karidns_signer_prestart()
@@ -195,13 +208,18 @@ karidns_signer_prestart()
         # (numeric ids: the options go to the kernel as they are, mount_tmpfs(8) lists uid and gid as numbers)
         mount -t tmpfs -o "size=${karidns_signer_tmpfs_size},mode=0700,uid=$(id -u "${karidns_signer_user}"),gid=$(id -g "${karidns_signer_user}")" tmpfs "${_wd}" || return 1
     fi
-    # an old pidfile of a daemon that died must not stop a start (rc.subr checks the supervisor's)
-    rm -f "${childpidfile}"
+    # an old pid file of a daemon that died must not stop a start (rc.subr checks the supervisor's): both are made again, empty, for the service user
+    # (daemon(8) opens a file that exists and writes the pid into it; the directory is root's, so the user cannot swap the file).  Whatever is there is
+    # removed first, a directory or a FIFO too (install would make "null" in a directory and say it is done)
+    for _pf in "${pid_super}" "${pid_child}"; do
+        rm -rf "${_pf}"
+        install -o "${karidns_signer_user}" -g "${_group}" -m 0600 /dev/null "${_pf}" || return 1
+    done
 }
 
 karidns_signer_poststop()
 {
-    rm -f "${childpidfile}"
+    rm -f "${pid_super}" "${pid_child}"
     # the key files are wiped after every zone; unmounting drops what a crash left in memory
     if checkyesno karidns_signer_tmpfs; then
         _wd=$(karidns_signer_workdir)
@@ -213,8 +231,8 @@ karidns_signer_poststop()
 }
 
 # karidns_signer_users_pid PID: PID is a decimal process id (no sign, not 0) of a running process of the service user.  The pid files are written by
-# daemon(8) as that user, in a directory of that user, so root reads only a number from them and signals only a process the user owns anyway (never
-# -1, every process, or the process of somebody else).
+# daemon(8) as that user (the files are the user's, the directory root's), so root reads only a number from them and signals only a process the user
+# owns anyway (never -1, every process, or the process of somebody else).
 karidns_signer_users_pid()
 {
     case "$1" in
@@ -224,11 +242,28 @@ karidns_signer_users_pid()
     [ -n "${_puid}" ] && [ "${_puid}" = "$(id -u "${karidns_signer_user}")" ]
 }
 
+# karidns_signer_pid_of FILE: the first 32 octets of FILE, a regular file only, read with a time limit (a FIFO put in its place between the test and the
+# read would hold root)
+karidns_signer_pid_of()
+{
+    [ -f "$1" ] && [ ! -L "$1" ] && timeout 5 head -c 32 "$1" 2>/dev/null
+}
+
+# the supervisor's pid file that is left after an exit rc did not do (kill, a crash; the directory is root's, so daemon(8) cannot remove its own file) names
+# a process that is not the service user's, or none: another daemon(8) that got the number would make rc.subr (check_pidfile looks at the name of the
+# process only) say "already running" for good, and stop is refused for it.  Such a file is removed.  An empty file is the one prestart made, not yet
+# written by daemon(8): it stays.
+karidns_signer_stale()
+{
+    _sp=$(karidns_signer_pid_of "${pid_super}")
+    [ -n "${_sp}" ] || return 0
+    karidns_signer_users_pid "${_sp}" || rm -f "${pid_super}" 2>/dev/null
+}
+
 karidns_signer_reload()
 {
-    _pid=""
-    # (a regular file only: a FIFO would hold the reload; one line of digits: anything else, several lines too, is refused below)
-    [ -f "${childpidfile}" ] && [ ! -L "${childpidfile}" ] && _pid=$(head -c 32 "${childpidfile}" 2>/dev/null)
+    _pid=$(karidns_signer_pid_of "${childpidfile}")
+    # (one line of digits: anything else, several lines too, is refused below)
     case "${_pid}" in
         '') echo "${name} is not running."; return 1 ;;
         0*|*[!0-9]*) warn "${childpidfile} holds no process id: nothing is signalled"; return 1 ;;
@@ -262,4 +297,5 @@ karidns_signer_configtest()
     su -m "${karidns_signer_user}" -c "${signer_program} --check -c ${karidns_signer_config}"
 }
 
+karidns_signer_stale
 run_rc_command "$1"

@@ -46,6 +46,11 @@ RKD=""
 cleanup() {
     if [ -n "$SRV" ]; then kill -KILL "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; fi
     [ -n "$RKD" ] && rm -rf "$RKD"
+    # the rc part made both directories (root's pid directory, the user's socket directory): whatever is left of them, also after an abort
+    if [ -n "${RCDIRS:-}" ]; then
+        for p in $(cat /var/run/karidns_webadmin_pid/child.pid /var/run/karidns_webadmin_pid/supervisor.pid 2> /dev/null); do kill -KILL "$p" 2> /dev/null; done
+        rm -rf /var/run/karidns_webadmin /var/run/karidns_webadmin_pid
+    fi
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"; fi
 }
 trap cleanup EXIT
@@ -201,7 +206,10 @@ same "the TOTP key file was made with mode 0600" "$(stat -f %Lp "$T/key/totp.key
 echo "-- the rc script (root)"
 if [ "$(id -u)" != 0 ]; then echo "SKIP: not root: the rc script is started only as root"; done_; fi
 id nobody > /dev/null 2>&1 || { echo "SKIP: no user nobody for the rc script test"; done_; }
-[ -e /var/run/karidns_webadmin ] && { echo "SKIP: /var/run/karidns_webadmin exists (a real karidns_webadmin service?): the rc script test would use its directory"; done_; }
+for _d in /var/run/karidns_webadmin /var/run/karidns_webadmin_pid; do
+    [ -e "$_d" ] && { echo "SKIP: $_d exists (a real karidns_webadmin service?): the rc script test would use its directory"; done_; }
+done
+RCDIRS=1
 # the service user of the test is `nobody`: the files it uses are its own, and the directories above them can be entered
 chown nobody "$DB" "$AUTH"
 chown nobody "$T/key" && rm -f "$T/key/totp.key"
@@ -229,10 +237,11 @@ i=0; while [ $i -lt 100 ] && ! $NODE -e "fetch('http://127.0.0.1:$PORT/api/v1/he
 $NODE -e "fetch('http://127.0.0.1:$PORT/api/v1/health').then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))" && ok "the daemon answers /health" || bad "the daemon does not answer" "$(cat "$T/rc_start.out")"
 # both pid files through a bounded wait, as in run_signer_pkg_test.sh (CI flake row 60)
 SUP=""; CHILD=""
-i=0; while [ $i -lt 100 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_webadmin/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_webadmin/child.pid 2> /dev/null); [ -n "$SUP" ] && [ -n "$CHILD" ] && break; sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 100 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_webadmin_pid/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_webadmin_pid/child.pid 2> /dev/null); [ -n "$SUP" ] && [ -n "$CHILD" ] && break; sleep 0.1; i=$((i + 1)); done
 { [ -n "$SUP" ] && kill -0 "$SUP" 2> /dev/null; } && ok "the supervisor pid file names a live process" || bad "no live supervisor ($SUP)"
 { [ -n "$CHILD" ] && kill -0 "$CHILD" 2> /dev/null; } && ok "the child pid file names a live process" || bad "no live child ($CHILD)"
-same "the pid directory is the service user's" "$(stat -f %Su /var/run/karidns_webadmin)" nobody
+same "the pid directory is root's (0.7.x: the service user cannot swap a pid file), the directory of the socket the service user's" "$(stat -f %Su /var/run/karidns_webadmin_pid /var/run/karidns_webadmin | tr '\n' ' ')" "root nobody "
+same "...and both pid files are the service user's" "$(stat -f %Su /var/run/karidns_webadmin_pid/supervisor.pid /var/run/karidns_webadmin_pid/child.pid | tr '\n' ' ')" "nobody nobody "
 same "the daemon runs as the service user" "$(ps -o user= -p "$CHILD" 2> /dev/null | tr -d ' ')" nobody
 $RC onestatus > /dev/null 2>&1 && ok "status finds it" || bad "status"
 # reload = SIGHUP: public-origin is read again (a login that names the new origin is refused before, accepted after)
@@ -243,14 +252,14 @@ sed -i '' "s|^public-origin = .*|public-origin = http://127.0.0.1:$((PORT + 1))|
 $RC onereload > "$T/rc_reload.out" 2>&1 && ok "reload" || bad "reload" "$(cat "$T/rc_reload.out")"
 sleep 1
 same "...and accepted after the reload (SIGHUP read the configuration again)" "$(login http://127.0.0.1:$((PORT + 1)))" 200
-{ kill -0 "$CHILD" 2> /dev/null && [ "$(cat /var/run/karidns_webadmin/child.pid)" = "$CHILD" ]; } && ok "the same process went on (no restart)" || bad "the process was restarted by the reload"
+{ kill -0 "$CHILD" 2> /dev/null && [ "$(cat /var/run/karidns_webadmin_pid/child.pid)" = "$CHILD" ]; } && ok "the same process went on (no restart)" || bad "the process was restarted by the reload"
 $RC onestop > "$T/rc_stop.out" 2>&1 && ok "onestop" || bad "onestop" "$(cat "$T/rc_stop.out")"
 i=0; while [ $i -lt 100 ] && kill -0 "$CHILD" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$CHILD" 2> /dev/null && { bad "the daemon is still running"; kill -KILL "$CHILD" "$SUP" 2> /dev/null; } || ok "the daemon is gone"
 # the supervisor exits after it has reaped the child: wait for it too (bounded), not one look right after the child is gone
 i=0; while [ $i -lt 100 ] && kill -0 "$SUP" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$SUP" 2> /dev/null && { bad "the supervisor is still running 10 s after the stop" "$(ps -o pid,stat,etime,command -p "$SUP" 2> /dev/null)"; kill -KILL "$SUP" 2> /dev/null; } || ok "...and the supervisor"
-[ ! -e /var/run/karidns_webadmin/child.pid ] && ok "the child pid file is removed after the stop" || bad "child.pid is left"
-rm -rf /var/run/karidns_webadmin
+[ ! -e /var/run/karidns_webadmin_pid/child.pid ] && ok "the child pid file is removed after the stop" || bad "child.pid is left"
+rm -rf /var/run/karidns_webadmin /var/run/karidns_webadmin_pid
 $RC onereload > /dev/null 2>&1 && bad "reload of a service that is not running succeeded" || ok "reload says 'not running' and fails when nothing runs"
 done_

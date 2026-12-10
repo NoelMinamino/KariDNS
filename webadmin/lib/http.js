@@ -10,6 +10,7 @@ import { authenticate } from './session.js';
 import { listenHost } from './config.js';
 import { serveStatic } from './static.js';
 import { idnPrepass } from './idn.js';
+import { canonicalIp } from './ip.js';
 import { readPrivateFile } from '../../node/lib/conf.js';
 
 export const PREFIX = '/api/v1';
@@ -137,9 +138,10 @@ export function readBody(req, limit, timeoutMs = REQUEST_MS) {
 }
 
 // The client's address: the peer's, unless the peer is a configured trusted proxy, then the first address from the right of X-Forwarded-For that is not
-// a trusted proxy itself
+// a trusted proxy itself.  Every address is compared in its canonical form (ip.js; the configuration holds the list in that form): the kernel shows a peer as
+// 2001:db8::1 or as ::ffff:192.0.2.1, a proxy writes X-Forwarded-For as it likes (H7-A4).  Text that is no address (the `local` of a UNIX socket) is compared as it is.
 export function clientAddress(req, trusted) {
-  const strip = (a) => (a ?? 'local').replace(/^::ffff:/, '');
+  const strip = (a) => { const s = (a ?? 'local').trim().replace(/%.*$/, ''); return canonicalIp(s) ?? s; };
   const peer = strip(req.socket.remoteAddress);
   if (!trusted.includes(peer)) return peer;
   const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => strip(s.trim())).filter(Boolean);

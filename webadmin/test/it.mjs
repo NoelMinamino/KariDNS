@@ -164,6 +164,24 @@ const dAudit = (await D.do('GET', '/audit?limit=500')).body.audit;
 check('a domain master reads the rows of its zone only', dAudit.length > 0 && dAudit.every((r) => r.zone === 'example.test.'), () => JSON.stringify(dAudit.map((r) => r.zone)));
 check('...among them the grants made on it', dAudit.some((r) => r.table === 'grants' && r.op === 'I' && r.principal === 'dom'), () => JSON.stringify(dAudit.map((r) => [r.table, r.op, r.principal])));
 eq('a subdomain master reads none', (await U.do('GET', '/audit?limit=500')).body.audit, []);
+{
+  // js-server#1 (R3): the pages after the first, by next_cursor (on PostgreSQL the parameter of the cursor's time had no type: 42P18, every one of them a 500)
+  const key = (r) => `${r.source}:${r.id}`;
+  const seen = [];
+  let cursor = '';
+  let statuses = [];
+  for (let pages = 0; pages < 200; pages++) {
+    const r = await admin.do('GET', `/audit?limit=2${cursor}`);
+    statuses.push(r.status);
+    if (r.status !== 200) break;
+    seen.push(...r.body.audit.map(key));
+    if (!r.body.next_cursor) break;
+    cursor = `&cursor=${encodeURIComponent(r.body.next_cursor)}`;
+  }
+  check('the audit log is read page by page by next_cursor, every page 200', statuses.length > 2 && statuses.every((s) => s === 200), () => JSON.stringify(statuses.slice(0, 5)));
+  check('...the pages are the whole log once, in the order of the single page', seen.length === audit.length && new Set(seen).size === seen.length && JSON.stringify(seen) === JSON.stringify(audit.map(key)),
+    () => `${seen.length} rows in pages, ${audit.length} in one page`);
+}
 
 console.log('-- the filters of the lists (every statement they make runs on this database)');
 const f = async (p) => (await admin.do('GET', p));

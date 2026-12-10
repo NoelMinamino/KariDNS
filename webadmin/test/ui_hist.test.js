@@ -242,6 +242,14 @@ test('S9: rollback: a preview, the SOA that is left alone, the commit with the c
   labelled(ui);
 });
 
+test('S9: a marker of a window the service read in part says "at least" (2000+ changes), a complete one does not (H7-D3)', async () => {
+  const cut = { ...VERSIONS, changed_outside_since: { basis: 'audit', count: 2000, rrsets: [{ name: 'new.example.test.', type: 'CNAME' }], truncated: true } };
+  const ui = await bootApp({ routes: histRoutes({ [`GET ${V}`]: () => reply(200, cut) }), hash: `${ZONE}/versions` });
+  const text = ui.q('table.versions').parentNode.textContent;
+  assert.match(text, /Since the newest version: the zone was changed outside the versions \(2000\+ changes of records that no version explains\)/);
+  assert.match(ui.q('table.versions').textContent, /\(2 changes of records/, 'a window read to its end keeps its plain count');
+});
+
 test('S9: rollback: conflicts keep the commit off; the force is a second question that lists what it overwrites', async () => {
   const sent = [];
   const conflicts = [CONFLICT('www.example.test.', 'A', [line(300, '192.0.2.50')], [line(60, '192.0.2.99')]), CONFLICT('gone.example.test.', 'TXT', [line(300, '"x"')], null)];

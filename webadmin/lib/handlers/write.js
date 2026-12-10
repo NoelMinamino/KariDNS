@@ -261,9 +261,19 @@ async function writeMetadata(ctx, kindText, values) {
   if (!kind) throw badRequest(`${JSON.stringify(String(kindText).slice(0, 40))} is not metadata the API writes (${Object.keys(KINDS).join(', ')})`, '/kind');
   const bad = metaProblem(kind, values);
   if (bad) throw badRequest(bad, '/content');
-  const facts = await loadFacts(ctx, ds, zone);
   const changeSet = noChangeSet(ctx);
-  await ctx.db((tx) => S.setMetadata(tx, ds.schema, facts.id, kind, values), { write: true, changeSet });
+  // (the zone is locked as a change set and a deletion lock it, and its facts are read and the rows written in one transaction: a zone deleted meanwhile is a 404, not a foreign
+  // key error that is a 500, nor rows of a zone that is gone; H7-D1, like gemini audit F-70)
+  const release = await ctx.app.locks.acquire(`${ds.name}/${zone}`);
+  try {
+    await ctx.db(async (tx) => {
+      const facts = await S.zoneFacts(tx, ds.schema, zone);
+      if (!facts) throw notFound('no such zone');
+      await S.setMetadata(tx, ds.schema, facts.id, kind, values);
+    }, { write: true, changeSet });
+  } finally {
+    release();
+  }
   return { zone: absolute(zone), kind, content: values, change_set: changeSet };
 }
 
@@ -321,15 +331,24 @@ export async function dnssecRequest(ctx) {
   if (!ALGORITHMS.includes(k.algorithm)) throw badRequest(`the algorithm must be one of ${ALGORITHMS.join(', ')}`, '/algorithm');
   if (k.bits !== undefined && ![8, 10].includes(k.algorithm)) throw badRequest('bits is for the RSA algorithms (8 and 10)', '/bits');
   if (k.nsec !== undefined && k.kind !== 'enable') throw badRequest('nsec is for an enable request', '/nsec');
-  const facts = await loadFacts(ctx, ds, zone);
-  editable(facts);
-  if (k.kind === 'enable' && facts.signer) throw conflict('the zone is kept signed by karidns-signer already', 'already-signed');
-  if (k.kind === 'add' && !facts.signer) throw conflict('the zone is not kept signed by karidns-signer: ask to enable signing first', 'not-signed');
   const changeSet = noChangeSet(ctx);
-  const made = await ctx.db(async (tx) => {
-    if (await S.pendingKeyRequest(tx, ds.schema, facts.id)) throw conflict('a request for this zone is waiting for the signer', 'request-pending');
-    await S.insertKeyRequest(tx, ds.schema, facts.id, k, auth.principal.id);
-    return (await S.listKeyRequests(tx, ds.schema, facts.id, 1))[0];
-  }, { write: true, changeSet });
+  // (locked like a change set and a deletion, and the facts, the checks and the insert are one transaction: a zone deleted or signed meanwhile is a 404 or a 409, not a
+  // foreign key error that is a 500; H7-D2)
+  const release = await ctx.app.locks.acquire(`${ds.name}/${zone}`);
+  let made;
+  try {
+    made = await ctx.db(async (tx) => {
+      const facts = await S.zoneFacts(tx, ds.schema, zone);
+      if (!facts) throw notFound('no such zone');
+      editable(facts);
+      if (k.kind === 'enable' && facts.signer) throw conflict('the zone is kept signed by karidns-signer already', 'already-signed');
+      if (k.kind === 'add' && !facts.signer) throw conflict('the zone is not kept signed by karidns-signer: ask to enable signing first', 'not-signed');
+      if (await S.pendingKeyRequest(tx, ds.schema, facts.id)) throw conflict('a request for this zone is waiting for the signer', 'request-pending');
+      await S.insertKeyRequest(tx, ds.schema, facts.id, k, auth.principal.id);
+      return (await S.listKeyRequests(tx, ds.schema, facts.id, 1))[0];
+    }, { write: true, changeSet });
+  } finally {
+    release();
+  }
   return reply(201, { request: made, change_set: changeSet });
 }

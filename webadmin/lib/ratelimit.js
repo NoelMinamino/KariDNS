@@ -2,6 +2,39 @@
 // the API, so one process counts.  Keys that have been idle long enough to be full again are dropped, so an attacker cannot grow the table by sending
 // many different keys.
 
+// The credentials (hashes of a session cookie or of a token) that worked lately: a bounded LRU with a short life.  It never lets a request in: it only keeps the pre-database
+// check of authenticate() (a client whose bucket of bad credentials is empty waits) from refusing a credential that is known to be good, so a flood of made-up cookies from a
+// shared address (a NAT, an IPv6 /64) cannot lock the real users of that address out (R3 js-server#3).  The database still decides: a request of a cached credential that
+// the database refuses removes the entry and takes a token like any other bad one.
+export class Recent {
+  constructor({ max = 1024, ttlMs = 60000, now = () => Date.now() } = {}) {
+    this.max = max;
+    this.ttlMs = ttlMs;
+    this.now = now;
+    this.map = new Map();            // key -> the end of its life; Map keeps the order of insertion, the oldest first
+  }
+
+  has(key) {
+    const end = this.map.get(key);
+    if (end === undefined) return false;
+    if (end <= this.now()) {
+      this.map.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  add(key) {
+    this.map.delete(key);            // (a key that is added again is the newest again)
+    this.map.set(key, this.now() + this.ttlMs);
+    if (this.map.size > this.max) this.map.delete(this.map.keys().next().value);
+  }
+
+  delete(key) {
+    this.map.delete(key);
+  }
+}
+
 export class Buckets {
   // rate: tokens per second; burst: the size of the bucket; max: the most keys remembered
   constructor({ rate, burst, max = 100000, now = () => Date.now() }) {
@@ -28,6 +61,14 @@ export class Buckets {
       return 0;
     }
     return Math.max(1, Math.ceil((1 - b.tokens) / this.rate));
+  }
+
+  // -> 0 when a take() of this key would pass, else the seconds to wait; takes nothing and remembers nothing (a check before the work that a failure is then counted for)
+  peek(key) {
+    const b = this.map.get(key);
+    if (!b) return 0;
+    const tokens = Math.min(this.burst, b.tokens + ((this.now() - b.at) / 1000) * this.rate);
+    return tokens >= 1 ? 0 : Math.max(1, Math.ceil((1 - tokens) / this.rate));
   }
 
   sweep(t) {
@@ -87,6 +128,14 @@ export function lockNetwork(ip) {
   const groups = halves.length === 2 ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left;
   if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return a;
   return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
+// The key of a client in the rate limits of logins, bad credentials and sign-in starts (H7-A3, R3): an IPv4 address is its own key, an IPv6 address is its /64.  A host
+// of a /64 has 2^64 addresses to take from, so a key per address let one network empty no bucket, hold unlimited scrypt runs and fill the 1000 sign-in states of
+// all (handlers/oidc.js).  (The locks of failed logins are per /24 and /64 already: lockNetwork.)
+export function rateKey(ip) {
+  const n = lockNetwork(ip);
+  return n.endsWith('::/64') ? n : String(ip);
 }
 
 // The lock of an account after failed logins, per account and client network (audit, 0.6.2): before, ten failures from anywhere locked the account for everybody, so

@@ -25,9 +25,9 @@
 --   The change log: nothing beyond SELECT.  The triggers of db/karidns_ext.pgsql.sql that write karidns_changes and karidns_zone_state and prune
 --   karidns_changes and karidns_reload_requests are SECURITY DEFINER: they run as the owner (the end of that file), so the importer needs no right to
 --   write the log, and must have none (it could otherwise insert, change or delete log rows and make the loader see a change that was not made, or
---   miss one that was).  INSERT on karidns_reload_requests (`import --reload` files a request itself).  A run of this script takes back the INSERT,
+--   miss one that was).  INSERT (zone, force) on karidns_reload_requests (`import --reload` files a request itself; no right on generation and requested_at, so OVERRIDING SYSTEM VALUE is refused and a table-level INSERT of an older run is taken back).  A run of this script takes back the INSERT,
 --   UPDATE, DELETE and TRUNCATE on karidns_changes, the DELETE on karidns_reload_requests and the sequence of karidns_changes that it granted before 0.7.
---   INSERT on karidns_zone_versions and karidns_zone_version_rrsets (the history of a zone: `import` and `apply` write a version row in the transaction of the
+--   INSERT on karidns_zone_version_rrsets and INSERT of every column but id and at on karidns_zone_versions (a trigger numbers a version and sets principal_name and db_role; the history of a zone: `import` and `apply` write a version row in the transaction of the
 --   change; nothing but the prune trigger of the owner deletes them).
 --   USAGE on the sequences of the tables above (domains.id, records.id, karidns_zone_tagdefs.id, karidns_zone_versions.id are serial columns).
 --   cryptokeys: everything is revoked first, then only the COLUMN privilege SELECT (domain_id): the importer asks whether a zone has keys (to warn
@@ -72,7 +72,15 @@ SELECT format('GRANT INSERT, UPDATE, DELETE ON %I.%I TO %I', :'schema', c.relnam
 -- the zone versions (item E): `import` and `apply` write one row per change; the prune trigger of the table deletes the old ones as the owner
 SELECT format('GRANT INSERT ON %I.%I TO %I', :'schema', c.relname, :'role')
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
- WHERE n.nspname = :'schema' AND c.relkind IN ('r', 'p') AND c.relname IN ('karidns_zone_versions', 'karidns_zone_version_rrsets')
+ WHERE n.nspname = :'schema' AND c.relkind IN ('r', 'p') AND c.relname = 'karidns_zone_version_rrsets'
+\gexec
+
+-- the version rows: the columns the importer sets, not id and at (the table numbers and dates a version: a forged id would collide with the sequence);
+-- a table-level INSERT of a run before 0.7.x is taken back first
+SELECT format('REVOKE INSERT ON %I.karidns_zone_versions FROM %I', :'schema', :'role') WHERE to_regclass(format('%I.karidns_zone_versions', :'schema')) IS NOT NULL
+\gexec
+SELECT format('GRANT INSERT (domain_id, version, kind, change_set, principal_id, principal_name, db_role, comment, serial_before, serial_after, generation_before, generation_after, rollback_of, delta_complete) ON %I.karidns_zone_versions TO %I', :'schema', :'role')
+ WHERE to_regclass(format('%I.karidns_zone_versions', :'schema')) IS NOT NULL
 \gexec
 
 -- the change log is written and pruned by the triggers as the owner (SECURITY DEFINER): no write right on it, and none left from a run before 0.7;
@@ -84,7 +92,9 @@ SELECT format('REVOKE UPDATE, DELETE, TRUNCATE ON %I.karidns_reload_requests FRO
 SELECT format('REVOKE ALL ON SEQUENCE %s FROM %I', pg_get_serial_sequence(format('%I.karidns_changes', :'schema'), 'seq'), :'role')
  WHERE pg_get_serial_sequence(format('%I.karidns_changes', :'schema'), 'seq') IS NOT NULL
 \gexec
-SELECT format('GRANT INSERT ON %I.karidns_reload_requests TO %I', :'schema', :'role') WHERE to_regclass(format('%I.karidns_reload_requests', :'schema')) IS NOT NULL
+SELECT format('REVOKE INSERT ON %I.karidns_reload_requests FROM %I', :'schema', :'role') WHERE to_regclass(format('%I.karidns_reload_requests', :'schema')) IS NOT NULL
+\gexec
+SELECT format('GRANT INSERT (zone, force) ON %I.karidns_reload_requests TO %I', :'schema', :'role') WHERE to_regclass(format('%I.karidns_reload_requests', :'schema')) IS NOT NULL
 \gexec
 
 -- the sequences behind the serial columns of the tables the importer inserts into

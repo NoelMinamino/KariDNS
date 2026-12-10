@@ -16,6 +16,7 @@ import { reply } from '../http.js';
 import { parseCookies, newSession, cookieHeader, needsTotp, mayHaveSession } from '../session.js';
 import { amrSecondFactor } from '../jwt.js';
 import { OidcError, newSecret, pkceChallenge } from '../oidc.js';
+import { rateKey } from '../ratelimit.js';
 import * as S from '../store.js';
 import { clean } from './common.js';
 
@@ -43,8 +44,9 @@ export async function start(ctx) {
   if (!prov) throw notFound('no such provider');
   const route = cleanRoute(ctx.query.get('return') ?? '/');
   try {
-    if (app.buckets.loginIp.take(`oidc:${ctx.ip}`)) return failure(app, 'busy');
-    if (app.oidcStarts.take(ctx.ip)) return failure(app, 'busy');          // (no log line: a flood would be a flood of lines)
+    // (per IPv4 address and per IPv6 /64, ratelimit.js rateKey: one /64 cannot fill the 1000 states of all; H7-A3)
+    if (app.buckets.loginIp.take(`oidc:${rateKey(ctx.ip)}`)) return failure(app, 'busy');
+    if (app.oidcStarts.take(rateKey(ctx.ip))) return failure(app, 'busy');          // (no log line: a flood would be a flood of lines)
     const state = newSecret();
     const verifier = newSecret();
     const nonce = newSecret();
@@ -73,7 +75,7 @@ export async function callback(ctx) {
     return failure(app, kind, clear);
   };
   try {
-    if (app.buckets.loginIp.take(`oidc:${ctx.ip}`)) return failure(app, 'busy', clear);
+    if (app.buckets.loginIp.take(`oidc:${rateKey(ctx.ip)}`)) return failure(app, 'busy', clear);
     const q = ctx.query;
     const state = q.get('state');
     if (typeof state !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(state)) return refuse('no valid state');
@@ -112,7 +114,7 @@ export async function callback(ctx) {
     const sess = await app.backend.tx({ principal: p.id, name: p.name, write: true }, async (tx) => {
       await S.recordLoginSuccess(tx, p.id);
       await S.deleteExpiredSessions(tx, now, p.id);
-      return newSession(app, tx, p.id, { totpOk: !stepNeeded, client: `${ctx.ip} oidc ${prov.name} ${clean(ctx.req.headers['user-agent'] ?? '')}`.slice(0, 255) });
+      return newSession(app, tx, p.id, { totpOk: !stepNeeded, mfaOk: idp, client: `${ctx.ip} oidc ${prov.name} ${clean(ctx.req.headers['user-agent'] ?? '')}`.slice(0, 255) });
     });
     app.log.info(`auth: ${clean(p.name)} logged in with ${clean(prov.name)} from ${ctx.ip}${stepNeeded ? ' (the TOTP step is still to do)' : ''}`);
     return back(app, cleanRoute(row.return_route), { 'Set-Cookie': [cookieHeader(sess.value, app.settings['session-max'], secure(app)), clear['Set-Cookie']] });

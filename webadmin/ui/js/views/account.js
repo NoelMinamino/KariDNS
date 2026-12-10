@@ -40,7 +40,9 @@ function passwordSection(ctx) {
     if (n !== again.input.value) { again.setError(t('account.pw-mismatch')); again.focus(); return; }
     busy(submit, async () => {
       try {
-        await api.post('/auth/password', { current: current.input.value, new: n, all: others.input.checked, tokens: tokens.input.checked });
+        const r = await api.post('/auth/password', { current: current.input.value, new: n, all: others.input.checked, tokens: tokens.input.checked });
+        // this session was replaced by the change (the answer has the new CSRF token), as by a TOTP confirmation
+        if (r?.csrf) await session.replaced(r);
         current.input.value = '';
         next.input.value = '';
         again.input.value = '';

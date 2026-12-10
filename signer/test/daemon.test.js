@@ -434,10 +434,11 @@ test('no new job is started once the daemon stops', async () => {
   assert.equal(m.signed.length, 0);
 });
 
-test('SIGHUP: new settings for the zones to come; the database and the work-dir need a restart', () => {
+test('SIGHUP: new settings for the zones to come; the database, the work-dir and the log need a restart', () => {
   const m = make();
   const next = parseConfig(`${CONF.replace('workers = 2', 'workers = 5').replace('debounce = 5', 'debounce = 10')}\nwork-dir = /elsewhere`);
   next.settings['sqlite-file'] = '/other.db';
+  next.settings.log = 'local3';                      // (H7-S2: the logger is made once, so the old one stays and the log says so)
   m.d.lastCatchUp = 12345;
   m.d.reconfigure(next);
   assert.equal(m.d.workers, 5);
@@ -445,7 +446,9 @@ test('SIGHUP: new settings for the zones to come; the database and the work-dir 
   assert.equal(m.d.debounce.max, 60);
   assert.equal(m.ctx.config.settings['sqlite-file'], '/db');
   assert.equal(m.ctx.config.settings['work-dir'], '/var/db/karidns-signer/work');
-  assert.equal(m.logs.filter((l) => /needs a restart/.test(l)).length, 2);
+  assert.equal(m.ctx.config.settings.log, 'stderr');
+  assert.equal(m.logs.filter((l) => /needs a restart/.test(l)).length, 3);
+  assert.ok(m.logs.some((l) => /the setting 'log' changed in the configuration: it needs a restart/.test(l)));
   assert.ok(m.logs.some((l) => /configuration read again/.test(l)));
   assert.equal(m.d.lastCatchUp, 0);
 });

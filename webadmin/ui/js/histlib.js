@@ -19,13 +19,15 @@ export function parseCompare(from, to) {
   return { from: Number(a), to: Number(b) };
 }
 
-// "changed outside the versions" (planning 6.2, docs "Changes outside the versions") as the list gives it -> null (none) or { basis: 'audit' | 'generation', count, rrsets }
+// "changed outside the versions" (planning 6.2, docs "Changes outside the versions") as the list gives it -> null (none) or { basis: 'audit' | 'generation', count, rrsets, truncated }
+// (`truncated`: the service read only the first rows of a long window, so `count` is "at least"; H7-D3)
 export function outsideOf(m) {
   if (m === null || m === undefined || typeof m !== 'object') return null;
   return {
     basis: m.basis === 'audit' ? 'audit' : 'generation',
     count: Number.isInteger(m.count) ? m.count : null,
     rrsets: (Array.isArray(m.rrsets) ? m.rrsets : []).filter((r) => r && typeof r.name === 'string' && typeof r.type === 'string'),
+    truncated: m.truncated === true,
   };
 }
 
