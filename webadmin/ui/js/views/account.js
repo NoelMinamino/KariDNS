@@ -137,7 +137,7 @@ function tokensSection(ctx) {
 
   async function load() {
     try {
-      const r = await listAll(api, '/tokens', 'tokens');
+      const r = await listAll(api, '/tokens', 'tokens', {}, { alive: () => alive });
       if (!alive) return;
       const rows = r.items.map((tok) => {
         const state = tokenState(tok, now());

@@ -176,25 +176,27 @@ export async function runChange(ctx, spec) {
 
   const release = await app.locks.acquire(`${spec.ds.name}/${spec.zone}`);
   try {
-    const readHead = () => ctx.db((tx) => S.headVersion(tx, spec.ds.schema, spec.facts.id));
+    const readState = () => ctx.db((tx) => S.headState(tx, spec.ds.schema, spec.facts.id));
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (attempt > 1) await app.sleep(Math.floor(40 + app.random() * 120 * attempt));
       let cur = spec;
       if (spec.build) {
         const b = await spec.build();
-        if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: await readHead() } : {}) } : {}) };
+        if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: (await readState()).head } : {}) } : {}) };
         await tagged(b.rrsets);
         cur = { ...spec, ...b };
       }
       // (after the build: a version made while the history was read is not in what the build folded, and is seen here as a head that is not the expected one)
-      let head;
+      // (the generation is read with the head: a writer of another process that commits between this read and the check run is seen by the check run as another
+      // generation, and `once` goes round again - it reads the new head and refuses with 409, or the dry run shows it)
+      let head, gen;
       if (spec.guardVersion && (spec.dryRun || spec.expectVersion !== undefined)) {
-        head = await readHead();
+        ({ head, gen } = await readState());
         if (spec.expectVersion !== undefined && head !== spec.expectVersion) {
           throw conflict(`a version was made since the preview (the newest is ${head}, the request expected ${spec.expectVersion}): nothing was written, preview again`, 'version-changed');
         }
       }
-      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head });
+      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen });
       if (!r.retry) return r.value;
     }
   } finally {
@@ -231,6 +233,7 @@ async function once(ctx, spec, c) {
   if (chk.code !== 0 || !chk.doc?.apply) throw failure(ctx, chk, c.maps);
   const ap = chk.doc.apply;
   if (expectGeneration !== null && expectGeneration !== ap.generation) return { retry: true };
+  if (c.gen !== undefined && c.gen !== ap.generation) return { retry: true };   // (the zone moved after the head was read: the head is not the one this diff is made on)
   const messages = mapMessages(chk.doc.messages, c.maps);
   // 3. the permission check on the diff
   const entries = diffItems(ap.diff);

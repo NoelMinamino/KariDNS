@@ -276,8 +276,8 @@ export function createApp(env) {
   session.setReauthHandler(signInAgain);
 
   // a sign-in or a sign-out in another tab settled it: the dialog that asks this tab to sign in again closes, and the request that asked fails as after a refusal
-  // ('external': session.reauth() changes nothing)
-  const closeReauth = () => reauthDialog?.finish('external');
+  // ('external': session.reauth() changes nothing; 'same': the same person signed in in the other tab, so a read that was refused is made again, as after the dialog's own sign-in)
+  const closeReauth = (outcome = 'external') => reauthDialog?.finish(outcome);
 
   function closeWarning() {
     if (warnDialog) { warnDialog.stop(); warnDialog.dlg.close(); }
@@ -350,7 +350,7 @@ export function createApp(env) {
   session.on('logout', () => { drafts.clear(); notices = []; });
   session.on('other-tab-logout', () => { drafts.clear(); notices = []; notice = t('login.other-tab'); closeWarning(); closeReauth(); render(); });
   // (a sign-in in another tab: when this tab now waits for the version, drawWithVersion draws it; drawn now it would stay without the version)
-  session.on('other-tab-login', () => { closeReauth(); if (versionWait === null && keyOf() !== drawnKey) render(); });   // (the same person signing in again: the screen and what is open on it stay)
+  session.on('other-tab-login', (how) => { closeReauth(how === 'same' ? 'same' : 'external'); if (versionWait === null && keyOf() !== drawnKey) render(); });   // (the same person signing in again: the screen and what is open on it stay)
   // (the screen is drawn again in the new language.  A control the person was using keeps the focus: the language is chosen with the arrow keys of a select, and a focus
   // that jumps to the top of the page after the first key is a keyboard trap in effect, WCAG 2.4.3 / 3.2.2)
   i18n.onChange((lang) => {

@@ -45,6 +45,7 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES
  (2, 'other.test', 'NS', 'ns1.other.test', 3600, 0, 0),
  (2, 'www.other.test', 'A', '198.51.100.1', 300, 0, 0);
 INSERT INTO domainmetadata (domain_id, kind, content) VALUES (2, 'PRESIGNED', '1');
+UPDATE karidns_zone_state SET generation = 7 WHERE domain_id = 1;
 `;
 
 // the configuration text of a test deployment

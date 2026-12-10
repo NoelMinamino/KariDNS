@@ -50,6 +50,16 @@ export function wantReload(app, requested) {
 // after a preview (H7-1: a commit that did not know the preview folded a version made in between away unseen).
 export const EXPECT_VERSION = { type: 'int', min: 0, max: 2147483647 };
 
+// `expect_template_revision` of the requests that copy a template into a zone (apply-template, a zone made from a template): the revision of the template that the preview
+// applied (`template_revision` of its dry run).  A template saved since is a 409 `revision-changed` and nothing is written, so the commit is what was previewed (the same
+// defect as H7-1 / H7-2: the template is read again by id or name at the commit).  Left out, the template is applied as it is.
+export const EXPECT_REVISION = { type: 'int', min: 1, max: 2147483647 };
+export function checkRevision(tpl, expected) {
+  if (expected !== undefined && tpl.revision !== expected) {
+    throw conflict(`the template was changed since the preview (it has revision ${tpl.revision}, the request expected ${expected}): nothing was written, preview again`, 'revision-changed');
+  }
+}
+
 export const noChangeSet = (ctx) => {
   ctx.changeSet = crypto.randomUUID();
   return ctx.changeSet;
@@ -119,20 +129,21 @@ export async function zoneCreate(ctx) {
   const want = wantReload(app, c.reload);
   const base = { ds, zone, facts: null, create: true, zoneType: c.kind, kind: 'create', comment: c.comment, dryRun: c.dryRun, want, timeoutMs: EDIT_MS };
   let spec;
+  let tpl;
   if (c.zoneText !== undefined) {
     spec = { ...base, zoneText: NO_NUL(c.zoneText, '/zone_text'), timeoutMs: IMPORT_RUN_MS };
   } else {
     // a template: copied into the zone (planning 5.4); the version keeps its name, id and revision in the comment
-    let tpl;
     if (c.templateId !== undefined || c.template !== undefined) {
       tpl = await ctx.db((tx) => (c.templateId !== undefined ? S.getTemplate(tx, c.templateId) : S.getTemplateByName(tx, c.template)));
       if (!tpl) throw notFound('no such template');
+      checkRevision(tpl, c.expectTemplateRevision);
     }
     const made = createRRsets(c, zone, tpl);
     spec = { ...base, rrsets: made.rrsets, label: made.label, maps: renderChangeFile(made.rrsets, made.label), ...(tpl ? { comment: templateComment(tpl, c.comment) } : {}) };
   }
   const r = await runChange(ctx, spec);
-  if (!r.committed) return r;
+  if (!r.committed) return r.dry_run && tpl ? { ...r, template_revision: tpl.revision } : r;
   return reply(201, { zone: absolute(zone), ...r }, { headers: { Location: `/api/v1/datasets/${ds.name}/zones/${absolute(zone)}` } });
 }
 

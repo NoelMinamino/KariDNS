@@ -10,7 +10,7 @@ import { runChange } from '../pipeline.js';
 import { parseTemplate, templateZoneText, templateMessages, templateComment } from '../templates.js';
 import { clip } from '../../../node/lib/run.js';
 import { dataset, zoneParam, zoneGrants, requireGlobal, idParam, idCursor, page } from './common.js';
-import { loadFacts, editable, wantReload, noChangeSet, EXPECT_VERSION } from './write.js';
+import { loadFacts, editable, wantReload, noChangeSet, EXPECT_VERSION, EXPECT_REVISION, checkRevision } from './write.js';
 
 const EDIT_MS = 120000;
 
@@ -114,18 +114,21 @@ export async function applyTemplate(ctx) {
   zoneGrants(ctx, ds, zone);
   const b = shape(ctx.body, {
     template: { type: 'string', min: 1, max: 255 }, template_id: { type: 'int', min: 1, max: 999999999999999 }, default_ttl: { type: 'int', min: 0, max: 2147483647 },
-    comment: { type: 'string', max: 700 }, dry_run: { type: 'bool' }, reload: { type: 'bool' }, expect_version: EXPECT_VERSION,
+    comment: { type: 'string', max: 700 }, dry_run: { type: 'bool' }, reload: { type: 'bool' }, expect_version: EXPECT_VERSION, expect_template_revision: EXPECT_REVISION,
   });
   if ((b.template === undefined) === (b.template_id === undefined)) throw badRequest('name the template: template (its name) or template_id, not both', b.template === undefined ? '/template' : '/template_id');
   const facts = await loadFacts(ctx, ds, zone);
   editable(facts);
   const tpl = await ctx.db((tx) => (b.template_id !== undefined ? S.getTemplate(tx, b.template_id) : S.getTemplateByName(tx, b.template)));
   if (!tpl) throw notFound('no such template');
+  checkRevision(tpl, b.expect_template_revision);
   const rrsets = templateRRsets(tpl, zone, b.default_ttl ?? 3600);
   if (rrsets.length === 0) throw badRequest('the template has no records', '/template');
   const label = templateLabel(rrsets);
-  return runChange(ctx, {
+  const out = await runChange(ctx, {
     ds, zone, facts, kind: 'template', rrsets, label, maps: renderChangeFile(rrsets, label), expectations: null, comment: templateComment(tpl, b.comment),
     dryRun: b.dry_run === true, want: wantReload(app, b.reload), guardVersion: true, expectVersion: b.expect_version, timeoutMs: EDIT_MS,
   });
+  // (the preview says the revision of the template it applied: the commit that sends it back is refused when the template was saved since, PR 6 M2)
+  return out.dry_run ? { ...out, template_revision: tpl.revision } : out;
 }

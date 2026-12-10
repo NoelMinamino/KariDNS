@@ -23,14 +23,15 @@ export function zoneGrantsView(ctx, { params }) {
 
     async function load() {
       try {
-        const [list, policies] = await Promise.all([listAll(api, '/grants', 'grants', { zone: info.name }), listAll(api, '/rr-policies', 'policies')]);
+        const [list, policies] = await Promise.all([listAll(api, '/grants', 'grants', { zone: info.name }, { alive: () => alive }), listAll(api, '/rr-policies', 'policies', {}, { alive: () => alive })]);
         if (!alive) return;
         fill(body,
           said ? h('p', { class: 'msg ok', role: 'status' }, said) : null,
           grantsTable(ctx, list.items, { adminLinks: isGlobal(ctx), onDeleted: done(t('grants.deleted')) }),
           capNotice(t, list),
           h('h3', null, t('grants.new')),
-          grantForm(ctx, { policies: policies.items, datasets: [], roles: ['domain_master', 'subdomain_master'], zone: info.name, dataset: ds, owns, onDone: done(t('grants.added')) }).node);
+          grantForm(ctx, { policies: policies.items, datasets: [], roles: ['domain_master', 'subdomain_master'], zone: info.name, dataset: ds, owns, onDone: done(t('grants.added')) }).node,
+          capNotice(t, policies));
         said = null;
       } catch (e) {
         if (alive) fill(body, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e)));

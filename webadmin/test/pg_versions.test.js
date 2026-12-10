@@ -152,10 +152,11 @@ test('templates: the statements; the SOA defaults are six columns; the records a
   assert.equal(staleLog.length, 1, 'the records of a template that was not changed are not replaced');
 });
 
-test('H7-1: the newest version of a zone is a max() of its versions; none is 0', async () => {
-  const tx = fakeTx([[/max\(v\.version\)/, [{ n: 12 }]]]);
-  assert.equal(await S.headVersion(tx, 's', 8), 12);
-  assert.deepEqual(tx.log[0], ['SELECT max(v.version) AS n FROM "s".karidns_zone_versions v WHERE v.domain_id = $1', [8]]);
-  assert.equal(await S.headVersion(fakeTx([[/max/, [{ n: null }]]]), 's', 8), 0);
-  assert.equal(await S.headVersion(fakeTx(), 's', 8), 0);
+test('H7-1, PR 6 M1: the newest version of a zone (a max(), none is 0) and its generation are read by one statement', async () => {
+  const tx = fakeTx([[/max\(v\.version\)/, [{ n: 12, g: 31 }]]]);
+  assert.deepEqual(await S.headState(tx, 's', 8), { head: 12, gen: 31 });
+  assert.equal(tx.log.length, 1, 'one statement: one snapshot');
+  assert.deepEqual(tx.log[0], ['SELECT max(v.version) AS n, (SELECT s.generation FROM "s".karidns_zone_state s WHERE s.domain_id = $1) AS g FROM "s".karidns_zone_versions v WHERE v.domain_id = $1', [8]]);
+  assert.deepEqual(await S.headState(fakeTx([[/max/, [{ n: null, g: null }]]]), 's', 8), { head: 0, gen: 0 });
+  assert.deepEqual(await S.headState(fakeTx(), 's', 8), { head: 0, gen: 0 });
 });

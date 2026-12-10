@@ -288,8 +288,8 @@ const RESTORE_DIFF = [
 // the expectation run is the dry run whose input is the expectation; `moved` is what it finds different from the expectation
 const rollbackTools = ({ moved = [], diff = RESTORE_DIFF, expect = EXPECT_1 } = {}) => (c) => {
   if (c.file === KCTL) return exit(0, { stdout: 'OK reloaded\n' });
-  if (c.argv.includes('--dry-run')) return ok(applyDoc({ apply: { dry_run: true, generation: 20, diff: c.input === expect ? moved : diff } }));
-  return ok(applyDoc({ apply: { dry_run: false, committed: true, version: 4, generation: 20, generation_after: 21, diff } }));
+  if (c.argv.includes('--dry-run')) return ok(applyDoc({ apply: { dry_run: true, generation: 7, diff: c.input === expect ? moved : diff } }));
+  return ok(applyDoc({ apply: { dry_run: false, committed: true, version: 4, generation: 7, generation_after: 8, diff } }));
 };
 
 test('a rollback is a change set that restores every RRset the later versions touched', withTools(rollbackTools(), async (d, { root }, t) => {
@@ -302,7 +302,7 @@ test('a rollback is a change set that restores every RRset the later versions to
   assert.equal(check.input, CHANGE_1);
   assert.equal(commit.input, CHANGE_1);
   const arg = (name) => commit.argv[commit.argv.indexOf(name) + 1];
-  assert.deepEqual([arg('--version-kind'), arg('--rollback-of'), arg('--comment'), arg('--expect-generation'), arg('--principal-name')], ['rollback', '1', 'rollback to version 1: oops', '20', 'root']);
+  assert.deepEqual([arg('--version-kind'), arg('--rollback-of'), arg('--comment'), arg('--expect-generation'), arg('--principal-name')], ['rollback', '1', 'rollback to version 1: oops', '7', 'root']);
   assert.deepEqual([r.body.committed, r.body.version, r.body.rollback_of, r.body.restored, r.body.versions_undone, r.body.reload], [true, 4, 1, 4, 2, 'requested']);
   assert.deepEqual(r.body.skipped.map((s) => [s.name, s.type]), [['example.test.', 'SOA']]);
   assert.equal(r.body.diff.length, 4);
@@ -357,11 +357,14 @@ test('a rollback finds what changed after the versions: a conflict (409) unless 
   })();
   // the zone moved between the plan and the commit: the whole plan is made again (the history is read again too)
   let commits = 0;
-  await withTools((c) => {
-    if (c.argv.includes('--dry-run')) return ok(applyDoc({ apply: { dry_run: true, generation: 20 + commits, diff: c.input === EXPECT_1 ? [] : RESTORE_DIFF } }));
+  let db;
+  await withTools(async (c) => {
+    if (c.argv.includes('--dry-run')) return ok(applyDoc({ apply: { dry_run: true, generation: 7 + commits, diff: c.input === EXPECT_1 ? [] : RESTORE_DIFF } }));
     commits++;
+    if (commits === 1) await run(db, 'UPDATE karidns_zone_state SET generation = 8 WHERE domain_id = 1');   // (the writer that made the commit run refuse)
     return commits === 1 ? exit(3, { stdout: JSON.stringify(applyDoc({ apply: { changed: true } })) }) : ok(applyDoc({ apply: { dry_run: false, committed: true, version: 4, diff: RESTORE_DIFF } }));
   }, async (d, { root }, t) => {
+    db = d;
     await history(d);
     is(await root('POST', `${V}/1/rollback`, { body: {} }), 200);
     assert.equal(t.calls.length, 6);
@@ -661,6 +664,47 @@ test('H7-1: a rollback with expect_version is refused (409 version-changed, noth
   is(await root('POST', `${V}/4/rollback`, { body: { expect_version: 2 } }), 200);   // (nothing to do: nothing is written, so nothing is refused)
 }, { 'karictl-config': CTL_CONF }));
 
+test('H7-1, PR 6 M1: a version that another process commits between the read of the head and the check run is not folded in: the round is made again, and 409 version-changed follows', async () => {
+  let db;
+  let writer = null;
+  const generation = async () => Number((await sql(db, 'SELECT generation AS g FROM karidns_zone_state WHERE domain_id = 1'))[0].g);
+  // the tools report the generation the zone has when they run, as karidns-zone does; `writer` is a writer of another process that commits just before the first run
+  const tools = async (c) => {
+    if (c.file === KCTL) return exit(0, { stdout: 'OK reloaded\n' });
+    if (writer) { const w = writer; writer = null; await w(); }
+    const g = await generation();
+    if (c.argv.includes('--dry-run')) return ok(applyDoc({ apply: { dry_run: true, generation: g, diff: c.input === EXPECT_1 ? [] : RESTORE_DIFF } }));
+    return ok(applyDoc({ apply: { dry_run: false, committed: true, version: 5, generation: g, generation_after: g + 1, diff: RESTORE_DIFF } }));
+  };
+  const other = async () => {
+    await addVersion(db, 4, {}, [['www.example.test', 'A', A('192.0.2.51'), A('192.0.2.99')]]);
+    await run(db, 'UPDATE karidns_zone_state SET generation = generation + 1 WHERE domain_id = 1');
+  };
+  const commits = (t) => t.calls.filter((c) => c.file === KZ && !c.argv.includes('--dry-run')).length;
+  await withTools(tools, async (d, { root }, t) => {
+    db = d;
+    await history(d);
+    // the commit of a preview that saw head 3: the other writer's version 4 comes after the head was read, before the check run
+    writer = other;
+    const stale = await root('POST', `${V}/1/rollback`, { body: { expect_version: 3 } });
+    is(stale, 409, 'version-changed');
+    assert.match(stale.body.detail, /newest is 4, the request expected 3/);
+    assert.equal(commits(t), 0, 'nothing was committed');
+    assert.equal((await sql(d, 'SELECT max(version) AS n FROM karidns_zone_versions WHERE domain_id = 1'))[0].n, 4, 'no version of ours');
+    // the dry run is made again the same way: it says the head it made its diff on
+    await run(d, 'DELETE FROM karidns_zone_versions WHERE version = 4');
+    await run(d, 'UPDATE karidns_zone_state SET generation = 7 WHERE domain_id = 1');
+    writer = other;
+    const dry = await root('POST', `${V}/1/rollback`, { body: { dry_run: true, force: true } });
+    is(dry, 200);
+    assert.equal(dry.body.head_version, 4, 'not the 3 that was read before the writer');
+    // a zone that does not move: the same request goes through at once (no round is lost)
+    t.calls.length = 0;
+    is(await root('POST', `${V}/1/rollback`, { body: { expect_version: 4, force: true } }), 200);
+    assert.equal(commits(t), 1);
+  }, { 'karictl-config': CTL_CONF })();
+});
+
 test('H7-1: apply-template and import carry expect_version too; a zone without a version has the head 0', async () => {
   const diff = [entry('www.example.test.', 'A', ['300 A 192.0.2.50'], ['300 A 192.0.2.1'])];
   const tools = (c) => {
@@ -686,6 +730,57 @@ test('H7-1: apply-template and import carry expect_version too; a zone without a
     // (a dry run of another kind of change does not answer a head: the field is for the three that fold)
     const rr = await dom('PATCH', '/datasets/main/zones/example.test/rrsets', { body: { dry_run: true, rrsets: [{ name: 'www.example.test.', type: 'A', changetype: 'REPLACE', ttl: 300, records: [{ content: '192.0.2.1' }] }] } });
     assert.equal(rr.body.head_version, undefined);
+  })();
+});
+
+test('H7-2, PR 6 M2: apply-template and a zone made from a template say the revision of the template they previewed, and refuse (409 revision-changed, nothing run) a template saved since', async () => {
+  const diff = [entry('www.example.test.', 'A', ['300 A 192.0.2.50'], ['300 A 192.0.2.1'])];
+  const made = [entry('new.test.', 'NS', null, ['3600 NS ns1.example.test.'])];
+  const tools = (c) => {
+    if (c.file === KCK) return kcOk();
+    const create = c.argv.includes('--create');
+    return ok(applyDoc({ apply: c.argv.includes('--dry-run') ? { dry_run: true, diff: create ? made : diff } : { dry_run: false, committed: true, created: create, version: 4, diff: create ? made : diff } }));
+  };
+  await withTools(tools, async (d, { root, dom }, t) => {
+    const id = (await root('POST', '/templates', { body: STD })).body.template.id;
+    const AP = '/datasets/main/zones/example.test/apply-template';
+    const ZC = '/datasets/main/zones';
+    const r0 = (await root('GET', `/templates/${id}`)).body.template.revision;
+    // the previews say the revision they used
+    const dry = await root('POST', AP, { body: { template: 'standard', dry_run: true } });
+    is(dry, 200);
+    assert.equal(dry.body.template_revision, r0);
+    const dryNew = await root('POST', ZC, { body: { name: 'new.test', template_id: id, dry_run: true } });
+    is(dryNew, 200);
+    assert.equal(dryNew.body.template_revision, r0);
+    assert.equal((await root('POST', ZC, { body: { name: 'plain.test', soa: { mname: 'ns1.plain.test', rname: 'h.plain.test' }, nameservers: ['ns1.plain.test.'], dry_run: true } })).body.template_revision, undefined, 'a zone without a template has none');
+    // the template as previewed: both go through (a commit does not say the revision back)
+    is(await root('POST', AP, { body: { template: 'standard', expect_template_revision: r0 } }), 200);
+    is(await root('POST', ZC, { body: { name: 'new.test', template: 'standard', expect_template_revision: r0 } }), 201);
+    // somebody saves the template after the preview
+    const saved = await root('PATCH', `/templates/${id}`, { body: { description: 'changed' } });
+    is(saved, 200);
+    assert.ok(saved.body.template.revision > r0);
+    t.calls.length = 0;
+    const stale = await root('POST', AP, { body: { template: 'standard', expect_template_revision: r0 } });
+    is(stale, 409, 'revision-changed');
+    assert.match(stale.body.detail, new RegExp(`has revision ${saved.body.template.revision}, the request expected ${r0}`));
+    is(await root('POST', AP, { body: { template_id: id, expect_template_revision: r0, dry_run: true } }), 409, 'revision-changed');
+    is(await root('POST', ZC, { body: { name: 'newer.test', template: 'standard', expect_template_revision: r0 } }), 409, 'revision-changed');
+    is(await root('POST', ZC, { body: { name: 'newer.test', template_id: id, expect_template_revision: r0, dry_run: true } }), 409, 'revision-changed');
+    assert.equal(t.calls.filter((c) => c.file === KZ).length, 0, 'no karidns-zone run: nothing written');
+    // the new revision goes through; without the field the template is applied as it is
+    is(await root('POST', AP, { body: { template: 'standard', expect_template_revision: saved.body.template.revision } }), 200);
+    is(await root('POST', AP, { body: { template: 'standard' } }), 200);
+    // the shape: a number from 1; a zone made without a template has no template to expect
+    is(await root('POST', AP, { body: { template: 'standard', expect_template_revision: 0 } }), 400, 'bad-request');
+    is(await root('POST', AP, { body: { template: 'standard', expect_template_revision: 'x' } }), 400, 'bad-request');
+    const lone = await root('POST', ZC, { body: { name: 'lone.test', soa: { mname: 'ns1.lone.test', rname: 'h.lone.test' }, nameservers: ['ns1.lone.test.'], expect_template_revision: 1 } });
+    is(lone, 400, 'bad-request');
+    assert.equal(lone.body.errors[0].pointer, '/expect_template_revision');
+    is(await root('POST', ZC, { body: { name: 'text.test', zone_text: '$ORIGIN text.test.\n', expect_template_revision: 1 } }), 400, 'bad-request');
+    // (a domain master may not apply a template to a zone it does not own, nor make zones)
+    is(await dom('POST', ZC, { body: { name: 'x.test', template: 'standard', expect_template_revision: r0 } }), 403, 'forbidden');
   })();
 });
 

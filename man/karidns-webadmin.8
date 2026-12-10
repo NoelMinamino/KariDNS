@@ -648,7 +648,13 @@ makes the change again. Deleting asks first; zones made from a template keep
 their records. In the section "Template" of a zone (the masters of the whole
 zone) a template is \fBapplied\fR: its record sets replace the zone's record
 sets of the same name and type, with a preview (what would be overwritten) and
-the same commit as any change; to undo it, roll back to the version before.
+the same commit as any change; to undo it, roll back to the version before. The
+commit sends the revision of the template that the preview used
+(\fBexpect_template_revision\fR, also for a new zone made from a template): a
+template saved in the meantime is a 409 \fBrevision\-changed\fR, nothing is
+written and the old preview is cleared, so the person previews again. The
+selects of templates (and of policies in the forms that give a grant) say so
+when the list was cut at 5000.
 .IP \(bu 2
 \fBAdministration\fR (menu "Administration", global masters; a domain master and
 a subdomain master get a notice and the page makes no request): \fIUsers\fR and

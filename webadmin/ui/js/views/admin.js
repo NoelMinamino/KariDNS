@@ -190,7 +190,7 @@ export function policiesView(ctx) {
 
   async function load() {
     try {
-      const r = await listAll(api, '/rr-policies', 'policies');
+      const r = await listAll(api, '/rr-policies', 'policies', {}, { alive: () => alive });
       if (!alive) return;
       policies = r.items;
       policiesAll = r;
@@ -244,10 +244,10 @@ export function grantsView(ctx, { query }) {
 
   if (isGlobal(ctx)) {
     load();
-    Promise.all([listAll(api, '/rr-policies', 'policies'), api.get('/datasets')]).then(([p, d]) => {
+    Promise.all([listAll(api, '/rr-policies', 'policies', {}, { alive: () => alive }), api.get('/datasets')]).then(([p, d]) => {
       if (!alive) return;
       fill(formBox, h('section', { class: 'card', 'aria-labelledby': 'gf-title' }, h('h2', { id: 'gf-title' }, t('grants.new')),
-        grantForm(ctx, { policies: p.items, datasets: d.datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], onDone: load }).node));
+        grantForm(ctx, { policies: p.items, datasets: d.datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], onDone: load }).node, capNotice(t, p)));
     }, (e) => { if (alive) fill(formBox, h('p', { class: 'msg error', role: 'alert' }, ...problemNodes(i18n, e))); });
   }
   return { node: adminFrame(ctx, 'admin-grants', h('section', { class: 'card', 'aria-labelledby': 'gl-title' }, h('h2', { id: 'gl-title' }, t('admin.grants')), box), formBox), dispose() { alive = false; } };

@@ -767,11 +767,14 @@ export async function getVersion(tx, schema, domainId, version, { zone, visibili
   return r && versionHeader(r);
 }
 
-// The number of the newest version of a zone (0: it has none): what a change that must not overtake a version made in between compares (`expect_version`, H7-1).  The
-// numbers only grow (the oldest versions are pruned, the newest stays), so a version made after the preview is a larger number whatever was pruned.
-export async function headVersion(tx, schema, domainId) {
-  const r = await tx.get(`SELECT max(v.version) AS n FROM ${tx.z(schema)}karidns_zone_versions v WHERE v.domain_id = $1`, [domainId]);
-  return Number(r?.n ?? 0);
+// The number of the newest version of a zone (0: it has none) and the generation of the zone, read by ONE statement (one snapshot, also in PostgreSQL's READ COMMITTED):
+// what a change that must not overtake a version made in between compares (`expect_version`, H7-1).  The numbers only grow (the oldest versions are pruned, the newest
+// stays), so a version made after the preview is a larger number whatever was pruned.  The generation lets the caller see a writer that committed after this read: the
+// check run that follows reports the generation it saw, and a different one means that the head is no longer the one that was read (PR 6 review, M1).
+export async function headState(tx, schema, domainId) {
+  const Z = tx.z(schema);
+  const r = await tx.get(`SELECT max(v.version) AS n, (SELECT s.generation FROM ${Z}karidns_zone_state s WHERE s.domain_id = $1) AS g FROM ${Z}karidns_zone_versions v WHERE v.domain_id = $1`, [domainId]);
+  return { head: Number(r?.n ?? 0), gen: Number(r?.g ?? 0) };
 }
 
 // the delta of one version, `limit` + 1 RRsets after the cursor { name, type }, in (owner, type) order: [{ owner, type, before, after }] (the lines are LF separated text)

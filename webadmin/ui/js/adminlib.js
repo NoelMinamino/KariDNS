@@ -2,6 +2,8 @@
 // the lookup of a user or group by name, the filters of the audit log and its rows.  Everything here is a hint for the person: the service decides (5.4) - above all the
 // rule against escalation (a domain master grants only on its own zone with a policy no wider than its own: 403 `escalation`).
 
+import { ApiProblem } from './api.js';
+
 // ---------------------------------------------------------------------------------------------------------------------------------- policies
 // "a, aaaa  mx" -> ['A', 'AAAA', 'MX'] (upper case, once each, in the order typed)
 export const parseTypes = (text) => [...new Set(String(text ?? '').split(/[\s,]+/).filter(Boolean).map((s) => s.toUpperCase()))];
@@ -67,13 +69,17 @@ export async function lookupPrincipal(api, name, kind) {
 
 // Every page of a list of the service (it gives at most 500 items a page and `next_cursor` while there are more), for the lists that have no pager of their own: the
 // grants of a zone or of a principal, the policies, the tokens, the templates of a select (H7-4: `limit=100` without the cursor hid, and so made undeletable, the 101st grant).
-// At most LIST_PAGES pages: -> { items, more }; `more`: the cap was reached while the service had more (the screen says so).
+// At most LIST_PAGES pages: -> { items, more }; `more`: the cap was reached while the service had more (the screen says so).  `alive()` (optional): false once the
+// screen that asked has gone, and the paging stops before the next request (a request of a screen that is no more would renew the session and open the sign-in dialog
+// for nobody).  An answer that is not a page, or that repeats the cursor it was asked for, is `bad-response`: a service that does that would be listed over and over.
 export const LIST_PAGES = 10;
-export async function listAll(api, path, key, query = {}) {
+export async function listAll(api, path, key, query = {}, { alive } = {}) {
   const items = [];
   let cursor;
   for (let page = 0; page < LIST_PAGES; page++) {
+    if (alive && !alive()) return { items, more: false };
     const r = await api.get(path, { query: { ...query, limit: 500, cursor } });
+    if (!Array.isArray(r?.[key]) || (r.next_cursor && r.next_cursor === cursor)) throw new ApiProblem({ status: 200, code: 'bad-response' });
     items.push(...r[key]);
     if (!r.next_cursor) return { items, more: false };
     cursor = r.next_cursor;

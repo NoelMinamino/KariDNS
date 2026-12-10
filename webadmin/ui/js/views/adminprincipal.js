@@ -220,12 +220,13 @@ export function principalView(ctx, { params }) {
   }
 
   // ---------------------------------------------------------------------------------------------------------------------------- grants
-  function grants(p, all, policies, datasets) {
+  function grants(p, all, policyList, datasets) {
     return h('section', { class: 'card', 'aria-labelledby': 'gt-title' }, h('h2', { id: 'gt-title' }, t('admin.p-grants')),
       grantsTable(ctx, all.items, { who: false, onDeleted: () => say(t('grants.deleted')) }),
       capNotice(t, all),
       h('h3', null, t('grants.new')),
-      grantForm(ctx, { policies, datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], principal: { id: p.id, name: p.name }, onDone: () => say(t('grants.added')) }).node);
+      grantForm(ctx, { policies: policyList.items, datasets, roles: ['global_master', 'domain_master', 'subdomain_master'], principal: { id: p.id, name: p.name }, onDone: () => say(t('grants.added')) }).node,
+      capNotice(t, policyList));
   }
 
   function danger(p) {
@@ -251,8 +252,8 @@ export function principalView(ctx, { params }) {
       if (!alive) return;
       const p = r.principal;
       const [list, policies, datasets, mem] = await Promise.all([
-        listAll(api, '/grants', 'grants', { principal: id }),
-        listAll(api, '/rr-policies', 'policies'),
+        listAll(api, '/grants', 'grants', { principal: id }, { alive: () => alive }),
+        listAll(api, '/rr-policies', 'policies', {}, { alive: () => alive }),
         api.get('/datasets'),
         p.kind === 'group' ? api.get(`/principals/${id}/members`) : Promise.resolve(null),
       ]);
@@ -263,7 +264,7 @@ export function principalView(ctx, { params }) {
         attributes(p, r.principal),
         p.kind === 'user' ? [signIn(p, r.credentials ?? null), identity(p, r.credentials ?? null)] : members(p, mem.members),
         p.kind === 'user' ? groupsOf(r.groups ?? []) : null,
-        grants(p, list, policies.items, datasets.datasets),
+        grants(p, list, policies, datasets.datasets),
         self ? null : danger(p));
       said = null;
     } catch (e) {

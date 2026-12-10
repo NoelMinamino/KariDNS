@@ -8,8 +8,9 @@ import { field } from '../widgets.js';
 const DEFAULT_LIMIT = 16 << 20;
 
 // -> { node, text(), setError(text|null), focus(), problem(), dispose() }; problem() is the text of what keeps the zone text from being sent, or null.
-// onChange(): the text was replaced by a file that was read (js-ui#2: setting `value` from the program fires no 'input' event, so a preview that was asked for, or
-// finished, while the file was being read would otherwise stay valid for text it never saw); the screen invalidates its preview there, as it does at a key press.
+// onChange(): a file was chosen (js-ui#2: setting `value` from the program fires no 'input' event, so a preview that was asked for, or finished, while the file was being
+// read would otherwise stay valid for text it never saw); the screen invalidates its preview there, as it does at a key press.  It is called when the choice is made, and
+// again when the text is replaced: a file that is read slowly, or is refused (too large, not UTF-8), leaves no Commit that sends the text of the earlier preview.
 export function zoneTextInput(ctx, { label, hint, name = 'zone_text', onChange }) {
   const t = ctx.i18n.t;
   const limit = ctx.session.state.version?.ui?.zone_text_limit ?? DEFAULT_LIMIT;
@@ -23,6 +24,7 @@ export function zoneTextInput(ctx, { label, hint, name = 'zone_text', onChange }
 
   file.addEventListener('change', async () => {
     fileErr.hidden = true;
+    onChange?.();
     const f = file.files?.[0];
     reading += 1;
     if (!f) return;

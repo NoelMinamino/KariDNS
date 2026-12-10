@@ -494,17 +494,24 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **WebAdmin screens and API preconditions (0.7 review round 3, PR 6)**:
   - Rollback, `apply-template` and `import` take an optional `expect_version` (the newest version of the zone that the preview saw; the dry run answers it as
     `head_version`, 0 for a zone with no version). A version made between the preview and the commit is a 409 `version-changed` and nothing is written: the commit used to
-    fold whatever was the head at that moment, so it undid a version nobody had looked at. The check runs in every round under the zone's lock, after the history was read.
-    The GUI always sends it for a commit that follows a preview; a client that leaves it out gets the old behaviour.
+    fold whatever was the head at that moment, so it undid a version nobody had looked at. The check runs in every round under the zone's lock, after the history was read;
+    the head is read with the zone's generation in one statement and the round starts again when the check run saw another generation (a writer of another process that
+    committed between the two reads: the lock covers one process only). The GUI always sends it for a commit that follows a preview; a client that leaves it out gets the old behaviour.
+  - `apply-template` and the creation of a zone from a template answer `template_revision` in the dry run and take an optional `expect_template_revision`: a template saved
+    since the preview is a 409 `revision-changed` and nothing is written (the template used to be read again at the commit, so records the preview never showed were written).
   - `PATCH /templates/{id}` takes an optional `expect_revision`: a template saved by somebody else since it was read is a 409 `revision-changed` (checked before the
     karicheck run and again by the `UPDATE` itself), so two editors no longer overwrite each other unseen. The form sends the revision it read. No schema change (the column
     `revision` was there).
-  - Sign-in dialog: a sign-in of the same person in another tab now closes an open dialog of a 401 (its "Cancel" used to sign this tab out); a 401 that comes after this tab
+  - Sign-in dialog: a sign-in of the same person in another tab now closes an open dialog of a 401 as a sign-in (the read that got the 401 is made again; its "Cancel"
+    used to sign this tab out); a 401 that comes after this tab
     signed out, after "Cancel", or after another tab signed out no longer opens a sign-in dialog over the sign-in screen (the reload poll, `/version`, the IDN hint).
   - A zone file read into the box of an import or of a new zone makes a preview that was asked for, or was in flight, stale (Commit used to import text the preview never
-    saw); a file that is read after the screen was left, or after another file was chosen, changes nothing. The kind of a new zone makes the preview stale too.
+    saw); a file that is read after the screen was left, or after another file was chosen, changes nothing; choosing a file makes the preview stale at once, so a slow or
+    refused file leaves no Commit for the old text. The kind of a new zone makes the preview stale too. A commit refused as out of date (`version-changed`,
+    `revision-changed`) clears the diff of the old preview.
   - Lists without a pager (the grants of a zone and of a principal, record policies, tokens, the templates of the selects) read every page, up to 5000 items, and say
-    so when they are cut: the 101st grant used to be neither shown nor removable. Texts for the new codes and the notice are in English and Japanese.
+    so when they are cut (also the selects of templates and of policies): the 101st grant used to be neither shown nor removable. A list that is not a list, or that
+    repeats its cursor, is a `bad-response`, and a screen that was left stops paging. Texts for the new codes and the notice are in English and Japanese.
 - **dag, dnsqps and karidns-zone fixes (0.7 review round 3)**:
   - `dag --hex`: the packet is sent as given, and what dag expects of the answer now follows it: the dig defaults (EDNS, a random client
     COOKIE) and `+cookie` no longer apply, so an answer that echoes the COOKIE of the packet is taken (over UDP it was dropped as a
