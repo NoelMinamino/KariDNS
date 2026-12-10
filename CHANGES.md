@@ -402,6 +402,27 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Server core, query engine, secondary store and database drivers (0.7 review round 3)**:
+  - A TCP query to a program or forward zone no longer allocates a 64 KiB buffer for each query: each asynchronous thread takes its answer buffer
+    once, when it starts. When that allocation failed at the start, the query was closed with no word and no count; it is counted now
+    (`ipc.dropped`, the same as a full queue) and logged.
+  - A client that sends its queries and then closes its sending side (`shutdown(SHUT_WR)`) gets its answers: the worker closed the connection on
+    `EV_EOF` before it had read the queries already in the receive buffer (RFC 1035 section 4.2.2, RFC 7766 section 6.2.1.1). A reset still closes at once.
+  - An answer that reads another zone of the view (the target of a CNAME, a DNAME or a wildcard CNAME, and the glue of a delegation, an MX, an SRV or an
+    NS target) from a secondary whose SOA EXPIRE has passed no longer serves it (RFC 1034 section 4.3.5, RFC 1035 section 3.3.13): a chain into it is
+    SERVFAIL with EDE 24 (RFC 8914 section 4.25) as a query for that zone is, and no glue comes from it. With `serve-stale yes` (until
+    `secondary-stale-max`) its data is used as before and the answer carries EDE 3 (RFC 8767 section 4, RFC 8914 section 4.4), which the routed zone's own stale
+    answer had and these did not.
+  - The RRL slip response of a relayed answer (forward or program zone) whose question section is malformed is the 12-octet header with TC=1 and no
+    counts; the whole relayed payload used to go out after the counts.
+  - A question for NSEC or RRSIG at a name a wildcard CNAME expands is answered with the wildcard's own NSEC / RRSIG RRset (owner: the QNAME) and the CNAME is not
+    followed, as at an existing name and as BIND 9.20 answers (RFC 4592 section 3.3.3, RFC 4035 section 2.5, RFC 2181 section 10.1). The answer used to depend
+    on the order of the records (the CNAME followed, or the NSEC and the CNAME's target mixed).
+  - The garbage collection of the secondaries' copies in the zone store is asked again, once a second, for as long as the snapshots keep changing under a
+    catalog consumer; it gave up after eight tries (100 ms apart), and copies of zones that were gone stayed in the store until the next reload.
+  - A `records.disabled` that is NULL is a disabled row in the signer's wait rule too (`karidns-dbloader` and the zone joins read it so): a second SOA row
+    of another serial with a NULL `disabled` made the zone wait for the signer for good. `dns_db_sqlite3.c`, `dns_db_pgsql.c`, `signer/lib/db_sqlite.js` and
+    `signer/lib/db_pg.js`.
 - **dag, dnsqps and karidns-zone fixes (0.7 review round 3)**:
   - `dag --hex`: the packet is sent as given, and what dag expects of the answer now follows it: the dig defaults (EDNS, a random client
     COOKIE) and `+cookie` no longer apply, so an answer that echoes the COOKIE of the packet is taken (over UDP it was dropped as a
