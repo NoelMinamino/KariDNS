@@ -295,6 +295,8 @@ extern _Atomic uint64_t db_store_test_hot_naps;                /* the naps the t
 extern int db_store_test_set_fail;                      /* the n-th set_put_slot() of the settings table fails (0: off) */
 extern int db_store_test_attach_reserve_fail;           /* the n-th reserve of room in the attach table fails (0: off) */
 extern _Atomic(const char *) db_store_test_rec_fault_zone;   /* the store cannot read the record of this zone (name with its trailing dot; NULL: off): a damaged cell */
+extern _Atomic uint32_t db_store_test_stale_zid;        /* round 3 db-store#1: the record read again after a STALE attach is the one of this zone id (0: off): as if the cell had been reused meanwhile */
+void db_store_test_attach_zid(const char *view, const char *zone, uint32_t zid);      /* round 3 db-store#1: the attach of a zone by name with the zone id the caller read (quiet: no fetch) */
 #endif
 
 /* ---- 0.7 store S5 (design 6.7): the texts of rejected zones ----

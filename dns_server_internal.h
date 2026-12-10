@@ -261,6 +261,7 @@ typedef struct {
   /* batch 4 (BIND 9.20 zone.c refresh_callback(), zone_xfrdone()) */
   bool serial_behind;     /* the primary's serial is older than ours: "serial number received from primary < ours" -- not a failure, the next primary is asked */
   bool take_same_serial;  /* 0.7 (secondary store R2): an AXFR of our own serial is taken whole (a restored copy asks once for the settings its primary sends), not "up to date" */
+  bool take_any_serial;   /* 0.7 round 3 (P1-B): an AXFR of the first refresh after a primary -> secondary change is taken whatever its serial (xfr_take_any_serial) */
   const xfr_eff_t *eff;   /* the transfer / timer options of the zone (NULL: the SOA timers are stored as received, no time limit) */
   time_t deadline;        /* max-transfer-time-in: the time at which the transfer is given up (0 = none) */
   uint32_t idle_secs;     /* max-transfer-idle-in: the longest wait for the next message (0 = none) */
@@ -531,6 +532,9 @@ struct zone_x_s {
   bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
   _Atomic bool xfr_refreshed;
   _Atomic bool xfr_axfr_once;
+  /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):
+   * the first refresh asks for the whole zone and takes it whatever its serial, smaller or equal too (the masters' serials are not the primary's lineage); cleared by that transfer */
+  _Atomic bool xfr_take_any_serial;
   /* 0.7 (the unlogged first fill of the store): the store write of the last refresh was put off while the fill ended (XFR_OUT_* of it, 0: none) and the time of that attempt; the restore
    * thread's next pass writes it once the end is on disk (dns_xfr_store.c) */
   _Atomic int xfr_store_retry;
@@ -1039,7 +1043,7 @@ typedef struct dbdir_ops {
   int (*del)(const char *view, const char *zone, int64_t source_id, bool *had);   /* delete by name (when source_id is 0 or the record's) */
   void (*set_known)(uint32_t zid);                                           /* the record loses its image (damaged, or the version is not trusted) */
   void (*note_flags)(uint32_t zid, uint16_t set, uint16_t clear);
-  bool (*attach_reserve)(void);                                              /* room for one more element in the attach table (the registry lock is held): done before the registry changes anything, so that attach_put() cannot fail then */
+  bool (*attach_reserve)(size_t n);                                          /* room for n more elements in the attach table (the registry lock is held): done before the registry changes anything, so that attach_put() cannot fail then */
   bool (*attach_put)(zdir_elem_t *el);                                       /* the attach table: the registry lock is held (all three) */
   void (*attach_remove)(const zdir_elem_t *el);
   size_t (*attach_count)(void);
@@ -1462,10 +1466,18 @@ void view_clear_dir(view_snapshot_t *view);
 
 /* Commit an installed zone.  entry is either a new entry (created = true, the registry takes over its initial
  * reference and the entry is queued to enter the view snapshot, unless a configured zone shadows it) or the entry
- * already registered under name.  *shadowed tells whether a zone of karidns.conf hides it.  0, or -1 (out of
- * memory: the caller keeps ownership of a new entry). */
+ * already registered under name.  *shadowed tells whether a zone of karidns.conf hides it.  0, -1 (out of
+ * memory: the caller keeps ownership of a new entry), or DBREG_COMMIT_KEPT (round 3: the store could not take the new version of a zone that is in memory from the store, which keeps
+ * serving the version of its record; no verdict on the version, the caller keeps ownership of a new entry), or DBREG_COMMIT_BUSY (round 3 EXTRA-1: the entry the new one replaces
+ * could not be closed to UPDATEs now, its writer lock is held, or it changed after the copy of dbreg_commit_handover(); nothing changed, the caller keeps a new entry and tries again). */
+#define DBREG_COMMIT_KEPT (-3)
+#define DBREG_COMMIT_BUSY (-4)
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed);
+/* round 3 EXTRA-1: the commit of a new entry (a database secondary) that has a copy of the data of `old`, the zone's entry until now (a primary of the database): `copied` is the publication order (publish_order, never 0 for a
+ * version that was published) of the version of old that was copied.  old is closed to UPDATEs (as an eviction closes it) only if it still has that version; DBREG_COMMIT_BUSY otherwise.  As dbreg_commit() with created = true. */
+int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,
+                          const zone_db_entry_t *old, uint64_t copied);
 /* 0.7 M3: the image of a body that nobody waits for goes to the store alone (dns_snapshot_rcu.c): DBREG_STORE_ONLY, or DBREG_STORE_ENTRY (the caller installs an entry as before) */
 #define DBREG_STORE_ONLY 0
 #define DBREG_STORE_ENTRY 1
@@ -1645,6 +1657,9 @@ void dbreg_test_reg_waiter(int d);                                 /* TEST ONLY:
 uint16_t dbreg_test_flags(const char *view, const char *name);               /* TEST ONLY: the flags of the registry's element (under the registry lock) */
 void dbreg_cache_test_set_victim_freq(uint32_t f);                 /* TEST ONLY: the frequency a zone that is loaded now is compared with */
 void dbreg_cache_test_room_pause(bool on);                         /* TEST ONLY: dbreg_cache_make_room() takes nothing out while paused */
+extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
+bool dbreg_test_queue_elem(const char *view, const char *name);   /* TEST ONLY (round 3 H3-1): the zone's element is queued for the heap index as a bug would queue it */
+uint64_t dbreg_test_queued_defers(void);                           /* TEST ONLY (round 3 H3-1): the drops of the store that found an element queued and left it to the queue */
 #endif
 /* D1a step 7 (design 7): AXFR / IXFR of a zone that is in the directory and not in memory.  The transfer thread waits for the zone (a fetch it asks for), then
  * holds it with dbreg_xfr_acquire(): under the registry lock it reads the element's entry and holds it (xfr_entry_hold(): active_axfr and a reference), so that the

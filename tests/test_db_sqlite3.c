@@ -3607,6 +3607,37 @@ static int sws_fail(db_conn_t *c, db_key_cb cb, void *ud) {
     return -1;
 }
 
+/* (round 3, db-store#2) a zone whose domains.id is not above 0 is not sent in a MANIFEST or CHANGES (the Backend refuses the whole message): the entry is skipped and said in the log */
+static void test_st_bad_id(void) {
+    printf("[the loader does not send a zone with a source id that is not above 0]\n");
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    const unsigned b0 = g_st_bad_ids;
+    CHECK(st_man_add(&x, 0, "z0.test.", KDB_ZK_PRIMARY, false, 0, 0, false, 0, 0) == 0);
+    CHECK_MSG(x.st.skipped == 1 && x.st.nskip_names == 1, "the zone is counted as skipped (MANIFEST_END, the line of the pass): %llu, %u names", (unsigned long long)x.st.skipped, (unsigned)x.st.nskip_names);   /* (review N2) */
+    CHECK(st_ch_add(&x, -1, KDB_CH_UPSERT, "z1.test.", KDB_ZK_PRIMARY, false, 0, 0, 0, false, 0) == 0);
+    CHECK(st_ch_add(&x, 0, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0) == 0);
+    CHECK_MSG(g_st_bad_ids == b0 + 3 && x.st.entries == 0 && x.n_zones == 0 && x.enc.len == 0,
+              "the bad ids: counted %u (want 3), entries %llu, zones %llu, bytes encoded %zu", g_st_bad_ids - b0, (unsigned long long)x.st.entries, (unsigned long long)x.n_zones, x.enc.len);
+    CHECK(!st_bad_id(1, "ok.test."));
+    /* (review L5) the other messages: a zone with such an id is not read into the list of the zones of a stream, and a ZONE_HOLD for it is not sent (the Backend refuses both) */
+    struct lio *dio = calloc(1, sizeof(*dio));
+    CHECK(dio != NULL);
+    if (dio) {
+        db_zone_row_t zr;
+        memset(&zr, 0, sizeof(zr));
+        zr.id = 0;
+        zr.name = "z2.test.";
+        x.io = dio;
+        const unsigned b1 = g_st_bad_ids;
+        CHECK(zone_cb(&x, &zr) == 0 && x.nz == 0 && x.zones == NULL);
+        CHECK(send_zone_hold(&x, -4, "z3.test.", KDB_HOLD_KEEP) == 0 && x.enc.len == 0);
+        CHECK_MSG(g_st_bad_ids == b1 + 2, "the zone of the list and the hold are counted: %u (want 2)", g_st_bad_ids - b1);
+        x.io = NULL;
+        free(dio);
+    }
+}
+
 static void test_signer_waiting_set(void) {
     printf("signer-wait (0.7 (d)): the zones that wait for the signer at a start (karidns_signer_state), ZONE_HOLD, the warning of a signer that keeps zones waiting\n");
     signal(SIGPIPE, SIG_IGN);
@@ -3705,6 +3736,27 @@ static void test_signer_waiting_set(void) {
         ut_realloc_fail = 1;                                           /* (out of memory in the read of the state: an error, the entry is dropped with the load) */
         CHECK(st_pend_flush(&x) == -1 && x.st.npend == 0);
         ut_realloc_fail = 0;
+        {   /* (round 3, loader#1) signer-wait no: the store protocol holds nothing.  st_wait_set() reads no set (before: the zones of the signer were put off, w_read), and an entry that was put
+             * off goes out unheld (before: w4, written after the signature, was held and listed, so `signer-wait no` still kept the signer's zones back) */
+            io->cfg.signer_wait = false;
+            sigw_free(pv);
+            x.batch_kind = KDB_BATCH_DIFF;
+            CHECK(st_pend_add(&x, 4, "w4.test", "w4.test.", 0, true, 1, 1, false, false) == 0);
+            CHECK(st_pend_flush(&x) == 0 && x.st.npend == 0);
+            CHECK_MSG(!sigw_has(pv, 4), "signer-wait no: w4.test is held");
+            idset_t w9 = { 0 }, s9 = { 0 };
+            x.st.w_read = false;
+            CHECK(st_wait_set(&x, &w9, &s9, false) == EXIT_OK);
+            CHECK_MSG(!x.st.w_read && !x.st.sig_known && x.st.w == NULL && x.st.sig == NULL, "signer-wait no: w_read %d, sig_known %d", x.st.w_read, x.st.sig_known);
+            free(w9.v);
+            free(s9.v);
+            x.st.w = NULL;
+            x.st.sig = NULL;
+            x.st.sig_known = false;
+            x.st.w_read = true;
+            io->cfg.signer_wait = true;
+            x.batch_kind = KDB_BATCH_AUTO;
+        }
         db_driver_t d3 = db_driver_sqlite3;
         d3.signer_state_in = NULL;                                     /* (a driver without the call: nothing waits, the metadata decides alone) */
         x.drv = &d3;
@@ -5411,6 +5463,14 @@ static void test_fetch_batch(void) {
     add_simple_zone(db, 8, 80, "ps1.test");
     add_simple_zone(db, 9, 90, "ps2.test");
     raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (8, 'PRESIGNED', '0'), (8, 'PRESIGNED', '1'), (9, 'presigned', '1 ')");
+    /* (round 3, loader#2) the summary refuses what the body refuses: cryptokeys without PRESIGNED, a metadata the conversion refuses (ENABLE-LUA-RECORDS=1), a profile that is not defined;
+     * cryptokeys with PRESIGNED=1 are a zone */
+    add_simple_zone(db, 10, 100, "rk.test");
+    add_simple_zone(db, 11, 110, "rl.test");
+    add_simple_zone(db, 12, 120, "rp.test");
+    add_simple_zone(db, 13, 130, "rs.test");
+    raw_exec(db, "INSERT INTO cryptokeys (domain_id, flags, active, content) VALUES (10, 257, 1, 'x'), (13, 257, 1, 'x');"
+                 "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (11, 'ENABLE-LUA-RECORDS', '1'), (12, 'X-KARIDNS-PROFILE', 'nosuch'), (13, 'PRESIGNED', '1')");
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     struct lio *io = calloc(1, sizeof(*io));
@@ -5472,6 +5532,22 @@ static void test_fetch_batch(void) {
         fb_events(sv[1], e);
         CHECK_MSG(e->begin[ps[i].id] == 1 && e->presigned[ps[i].id] == ps[i].presigned, "request %llu (%s, mode %u): presigned %d, want %d: %s",
                   (unsigned long long)ps[i].id, ps[i].zone, (unsigned)ps[i].mode, e->presigned[ps[i].id], ps[i].presigned, e->ev);
+    }
+    keep_drop(&x);
+    /* (round 3, loader#2) the summary (mode 1) and the body (mode 0) of a zone the body refuses: both refused (before: the summary went out with the apex of a zone whose body always fails) */
+    static const struct { uint64_t id; uint8_t mode; const char *zone; int64_t sid; int ok; } rf[] = {
+        { 161, KDB_FETCH_SUMMARY, "rk.test.", 10, 0 }, { 162, KDB_FETCH_FULL, "rk.test.", 10, 0 },
+        { 163, KDB_FETCH_SUMMARY, "rl.test.", 11, 0 }, { 164, KDB_FETCH_FULL, "rl.test.", 11, 0 },
+        { 165, KDB_FETCH_SUMMARY, "rp.test.", 12, 0 }, { 166, KDB_FETCH_FULL, "rp.test.", 12, 0 },
+        { 167, KDB_FETCH_SUMMARY, "rs.test.", 13, 1 }, { 168, KDB_FETCH_FULL, "rs.test.", 13, 1 },
+    };
+    for (size_t i = 0; i < sizeof(rf) / sizeof(rf[0]); i++) {
+        fb->n = 0;
+        fb_req(fb, rf[i].id, rf[i].mode, rf[i].zone, rf[i].sid);
+        CHECK(fetch_one(&x, &lc, &fb->rq[0]) == 0);
+        fb_events(sv[1], e);
+        CHECK_MSG(e->begin[rf[i].id] == rf[i].ok && e->failed[rf[i].id] == !rf[i].ok, "request %llu (%s, mode %u): sent %d, failed %d, want sent %d: %s",
+                  (unsigned long long)rf[i].id, rf[i].zone, (unsigned)rf[i].mode, e->begin[rf[i].id], e->failed[rf[i].id], rf[i].ok, e->ev);
     }
     keep_drop(&x);
 
@@ -6189,7 +6265,7 @@ static void test_batches_07(void) {
             uint8_t drain[4096];                                            /* (what the parts above wrote to the stream) */
             while (recv(sv[1], drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
         }
-        CHECK(fetch_summary(&x) == 0);
+        CHECK(fetch_summary(&x, &si) == 0);
         const lapex_t *ap = x.zones[0].apex;
         CHECK(ap != NULL && ap->naddr_len == 6);
         static uint8_t sbody[KDB_MAX_BODY];
@@ -6286,6 +6362,7 @@ int main(int argc, char **argv) {
     test_review_d567();
     test_store_loader();
     test_signer_waiting_set();
+    test_st_bad_id();
     test_signer_generation();
     test_store_big_messages();
     test_lookup();

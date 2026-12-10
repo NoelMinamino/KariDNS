@@ -12,6 +12,8 @@
 #   - a key that karidns.conf does not define, a missing master, a host name as master, a PRODUCER zone: the zone is rejected
 #     (dbstatus says why), the others are not affected;
 #   - a master changed in the database re-points the zone (karictl reload <zone>); a SLAVE that becomes NATIVE and back;
+#   - (0.7 round 3, P1-B, no store) a NATIVE zone whose serial is greater than its new masters' becomes a SLAVE: it answers with its data throughout, and the masters' first AXFR is
+#     taken although its serial is smaller (100 < 2026010110);
 #   - a restarted loader (kill -9) causes no transfer: the zones keep their data and counters, the new batch sends nothing;
 #   - a row deleted from the database removes the zone;
 #   - CONSUMER: the members of the catalog appear (and win over a database zone of the same name, D17-1), a member the catalog
@@ -77,6 +79,7 @@ mkzone plain.test 10 192.0.2.11 > "$T/z/plain.zone"
 mkzone recon.test 10 192.0.2.31 > "$T/z/recon.zone"
 mkzone del.test 10 192.0.2.12 > "$T/z/del.zone"
 mkzone flip.test 20 192.0.2.51 > "$T/z/flip.zone"
+mkzone flop.test 100 192.0.2.53 > "$T/z/flop.zone"
 mkzone m1.test 1 192.0.2.41 > "$T/z/m1.zone"
 mkzone m2.test 1 192.0.2.42 > "$T/z/m2.zone"
 mkzone m3.test 1 192.0.2.43 > "$T/z/m3.zone"
@@ -93,6 +96,7 @@ mkzone recon.test 20 192.0.2.32 > "$T/z/recon2.zone"
 # the primary zone of S's database that the catalog member m3.test will hide (D17-1), and flip.test as a primary
 mkzone m3.test 7 192.0.2.99 > "$T/z/m3db.zone"
 mkzone flip.test 5 192.0.2.50 > "$T/z/flipdb.zone"
+mkzone flop.test 2026010110 192.0.2.52 > "$T/z/flopdb.zone"
 
 cat > "$T/p1.conf" <<EOF
 options { not-ready-answer servfail; user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PM1; };
@@ -104,6 +108,7 @@ zone "plain.test" { type primary; file "$T/z/plain.zone"; allow-transfer { 127.0
 zone "recon.test" { type primary; file "$T/z/recon.zone"; allow-transfer { 127.0.0.1; }; };
 zone "del.test" { type primary; file "$T/z/del.zone"; allow-transfer { 127.0.0.1; }; };
 zone "flip.test" { type primary; file "$T/z/flip.zone"; allow-transfer { 127.0.0.1; }; };
+zone "flop.test" { type primary; file "$T/z/flop.zone"; allow-transfer { 127.0.0.1; }; };
 zone "m1.test" { type primary; file "$T/z/m1.zone"; allow-transfer { 127.0.0.1; }; };
 zone "m2.test" { type primary; file "$T/z/m2.zone"; allow-transfer { 127.0.0.1; }; };
 zone "m3.test" { type primary; file "$T/z/m3.zone"; allow-transfer { 127.0.0.1; }; };
@@ -141,7 +146,7 @@ slave hostm.test "ns1.example.net"
 sq "INSERT INTO domains (name, master, type) VALUES ('cat.test', '127.0.0.1:$PM1', 'CONSUMER')"
 sq "INSERT INTO domains (name, type) VALUES ('prod.test', 'PRODUCER')"
 # zone2sql names the zone by its $ORIGIN: m3.test and flip.test (NATIVE)
-for z in m3db flipdb; do ./tests/db/zone2sql --dialect sqlite3 "$T/z/$z.zone" 2>/dev/null | sq; done
+for z in m3db flipdb flopdb; do ./tests/db/zone2sql --dialect sqlite3 "$T/z/$z.zone" 2>/dev/null | sq; done
 chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
 install -o root -g wheel -m 755 ./karidns-dbloader "$T/karidns-dbloader" 2>/dev/null || { cp ./karidns-dbloader "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
 cat > "$T/karictl.conf" <<EOF
@@ -287,6 +292,26 @@ sq "UPDATE domains SET type = 'NATIVE', master = NULL WHERE name = 'flip.test'"
 $KCTL reload flip.test > /dev/null 2>&1
 wait_ans 192.0.2.50 www.flip.test A 15 && pass "flip.test became NATIVE again: its own rows answer (www 192.0.2.50)" || { fail "flip.test back to NATIVE"; dbst flip.test | sed 's/^/         /'; }
 dbst flip.test | grep -q "type: secondary" && fail "dbstatus still says secondary" || pass "dbstatus: flip.test is a primary again"
+
+echo "== a NATIVE zone turned SLAVE whose masters' serial is smaller (round 3, P1-B; no store)"
+[ "$(ans www.flop.test A)" = "192.0.2.52" ] && pass "flop.test is a database primary (serial 2026010110, www 192.0.2.52)" || fail "flop.test as a primary"
+sq "UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM1' WHERE name = 'flop.test'"
+$KCTL reload flop.test > /dev/null 2>&1
+# every answer while it changes is the old data or the new one (the secondary starts with the primary's data), and the masters' AXFR of serial 100 is taken
+gap=0; got=0; seen=""; i=0
+while [ $i -lt 200 ]; do
+    a=$(ans www.flop.test A)
+    case "$a" in
+        192.0.2.52) ;;
+        192.0.2.53) got=1; break ;;
+        *) gap=$((gap + 1)); seen="$seen '$a'" ;;
+    esac
+    sleep 0.1; i=$((i + 1))
+done
+[ "$got" = 1 ] && pass "flop.test became a SLAVE: the masters' AXFR of serial 100 (< 2026010110) was taken (www 192.0.2.53)" || { fail "flop.test as a SLAVE did not take the masters' smaller serial (www $(ans www.flop.test A))"; dbst flop.test | sed 's/^/         /'; grep -E "flop.test" "$T/s.log" | tail -6 | sed 's/^/         /'; }
+[ "$gap" = 0 ] && pass "flop.test answered with its data while it changed (no unanswered query)" || fail "flop.test: $gap answer(s) neither the old nor the new data:$seen"
+[ "$(ans flop.test SOA | awk '{ print $3 }')" = 100 ] && pass "flop.test serves the masters' serial 100" || fail "flop.test SOA: $(ans flop.test SOA)"
+grep -q "zone 'flop.test.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" "$T/s.log" && pass "the log says the secondary starts with the primary's data" || fail "no 'becomes a secondary' line for flop.test"
 
 # ================================================================ CONSUMER
 echo "== catalog consumer"

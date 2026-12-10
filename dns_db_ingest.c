@@ -131,6 +131,8 @@ typedef struct ing_job {
   bool skip;                             /* decided at ZONE_BEGIN: the data is discarded, the zone is rejected */
   bool failed;                           /* a ZONE_IMAGE message could not be kept (out of memory) */
   bool oom;                              /* the zone is refused for lack of memory, not for what it is: no verdict on this version, so the store's record is not marked refused (it is asked for again) */
+  bool no_verdict;                       /* (round 3 review L1) refused for the way it came, not for what it is: the registry is not told (as a zone nobody asked for) */
+  int again_err;                         /* (round 3, rcu-log#2 / EXTRA-1) no verdict, and the version is sent again: the errno that BATCH_RESULT tag 7 gives the loader (it reads the changes of the batch again), 0 none */
   uint8_t zkind;                          /* B7b: KDB_ZK_*; secondary (SLAVE) and catalog (CONSUMER) zones have no data: the masters are in the settings */
   zone_ext_shared_t *shared;             /* B7a: the interned settings of the zone (this job holds a reference), NULL = none */
   uint8_t status;                        /* KDB_ST_* */
@@ -359,8 +361,12 @@ typedef struct {
   uint32_t nsum;                         /* ... of which summary fetches (D1a step 6) */
   bool delta_failed;                     /* the last publication failed (out of memory): the delta interval paces the next try, whatever the garbage says */
   ing_freq_t freq[ING_FETCH_MAX];
-  struct ing_warm { char view[PARK_VIEW_MAX + 1]; char zone[PARK_ZONE_MAX + 1]; bool hot; } *warm;     /* D1a milestone 4: zones to read before a query asks (pins) */
-  size_t nwarm, cwarm;
+  /* D1a milestone 4: the zones to read before a query asks (pins, apexes, the hot list).  The list is two queues in the order the items came (seq): the hot items, which are taken from
+   * their head only when they can be read, and the others, which do not wait for them; the head of the list is the head with the lower seq.  A take is O(1) and moves nothing (round 3
+   * ingest-stream#1 and its review: before, one array, and a take behind hot items that waited scanned them and moved the shorter side) */
+  struct ing_warmq { struct ing_warm { char view[PARK_VIEW_MAX + 1]; char zone[PARK_ZONE_MAX + 1]; bool hot; uint64_t seq; } *a; size_t h, n, c; bool hot; } wq_hot, wq_cold;
+  size_t nwarm;                           /* the items of both queues */
+  uint64_t warm_seq;
   uint32_t hot_issued;                     /* the zones of the hot list asked for so far (their rank, see fetch_complete()) */
   uint32_t nhot, nhot_flight;           /* D1a step 7: of the list, the zones of the hot list; of the fetches in flight, the ones for the hot list */
   uint64_t warm_l0;                       /* g_wl_loaded when the hot list came (the counter is cumulative over loader sessions; the estimate divides by the zones read since) */
@@ -404,6 +410,13 @@ static void fetch_adopt(ing_t *g, int fd);
 static void fetch_drop(ing_t *g);
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int db_ingest_test_validate_oom;    /* the next n checks of a zone's image have no memory (zone_image_validate_ex() -2) */
+_Atomic uint64_t db_ingest_test_warm_scan;   /* round 3 ingest-stream#1 and review M2: the items of the warm list a take looked at or moved besides the one it took (0: the takes are O(1)) */
+_Atomic uint64_t db_ingest_test_warm_scan_hot;   /* review B2: the part of it that the hot items cost (warm_drop_hot(), the compaction of the hot queue); the cold queue's compaction (a pinned zone that waits at its end for a free place) is not in it */
+#define WARM_SCAN(n) atomic_fetch_add_explicit(&db_ingest_test_warm_scan, (uint64_t)(n), memory_order_relaxed)
+#define WARM_SCAN_HOT(n) atomic_fetch_add_explicit(&db_ingest_test_warm_scan_hot, (uint64_t)(n), memory_order_relaxed)
+#else
+#define WARM_SCAN(n) ((void)0)
+#define WARM_SCAN_HOT(n) ((void)0)
 #endif
 static void fetch_fail_all(ing_t *g, const char *why);
 
@@ -1189,14 +1202,103 @@ static bool entry_has_settings(const zone_db_entry_t *e, const zone_ext_shared_t
  * from the masters) is not touched here.  0.7 P3: with the zone store its copy is kept there (dns_xfr_store.h): a new entry gets the stored
  * copy before it is registered, so that it answers and refreshes from it (IXFR) instead of starting empty. */
 static void consumer_members(zone_db_entry_t *e, const char *view);
+
+/* (round 3, EXTRA-1) A primary of the database that becomes a secondary (domains.type MASTER -> SLAVE) keeps answering, as a secondary that has a copy does: the new entry `ne` starts with a copy of
+ * the version the primary `old` serves (before: an empty secondary, no answer until the first transfer, and with the store not even a refresh: the element of the store was never ticked).  Its
+ * serial and timers are the SOA's, held to the zone's limits as after a transfer (xfr_clamp_timers(), as the restore of a stored copy does); the expire clock starts now (the data was the
+ * primary's, current, when the kind changed: RFC 1034 §4.3.5 counts EXPIRE from the last time the data was known good); the first refresh is at once and asks for the whole zone (AXFR,
+ * xfr_axfr_once: the primary's IXFR history is not the lineage of the masters) and takes it whatever its serial (xfr_take_any_serial, P1-B: the masters' serial may be smaller than
+ * the primary's, RFC 1982 compares the serials of one history only).  A transfer that does not come: retry, then EXPIRE and serve-stale / secondary-stale-max as for any secondary.
+ * With the store the copy is stored as the secondary's (xfr_store_db_handover() after the commit, XFR_SF_ANY_SERIAL), so that a restart before the first transfer answers from it
+ * too.  The copy is made under old's writer lock; dbreg_commit_handover() refuses the commit when an UPDATE published another version of old after it.  Returns the publication order of the version of old that was copied (review L4: not its address, which a freed
+ * version's successor can take again; 0: none: no data, no SOA, no memory, old taken out of memory). */
+static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
+  pthread_mutex_lock(&old->writer_lock);
+  const zone_version_t *cv = old->evicted ? NULL : atomic_load_explicit(&old->rcu.active, memory_order_acquire);
+  const zone_image_t *img = cv ? cv->image : NULL;
+  const uint64_t order = cv ? atomic_load_explicit(&old->publish_order, memory_order_seq_cst) : 0;      /* (set by the publish, under the writer lock held here) */
+  zone_image_soa_t nums;
+  memset(&nums, 0, sizeof(nums));
+  const uint32_t soa = img && img->n_rrs > 0 ? zone_image_apex_soa(img) : ZONE_IMAGE_NONE;
+  void *copy = NULL;
+  if (soa != ZONE_IMAGE_NONE && zone_image_soa(img, soa, NULL, 0, NULL, 0, &nums) == 0 && (copy = malloc(img->total_size)) != NULL) memcpy(copy, img, img->total_size);
+  const size_t len = copy ? img->total_size : 0;
+  const bool had_data = img && img->n_rrs > 0;
+  pthread_mutex_unlock(&old->writer_lock);
+  /* (review L7) the copy is held to what a restart holds a stored copy of the secondary to (dns_xfr_store.c restore_do()): the rules of the zone and of every source, then the limits of the
+   * secondary as the configuration has them now (a primary may be bigger than max-records of a secondary).  One that fails is not kept: the zone answers when the first transfer is done, and
+   * does not answer now with what a restart would not serve.  (The image is read from the copy: the version of old may be retired once its lock is released.) */
+  char refused[96] = "";
+  if (copy) {
+    const zone_image_t *ci = copy;
+    const zone_image_policy_t pol = { ne->domain, nums.serial, UINT64_MAX, 0, 0, 0, true, (ci->flags & ZONE_IMAGE_F_TINYDNS) != 0, true };
+    int gr = zone_image_check_policy(copy, len, &pol, refused, sizeof(refused));
+    if (gr == 0) gr = zone_limits_gate_image(ne, ci, "the data of the primary the zone was");       /* (logged by it) */
+    if (gr != 0) {
+      if (!refused[0]) snprintf(refused, sizeof(refused), "%s", gr == -2 ? "out of memory checking the limits" : "over a limit of the configuration");
+      free(copy);
+      copy = NULL;
+    }
+  }
+  zone_version_t *ver = copy ? zone_version_new_ext((zone_image_t *)copy, dns_alloc_size(copy, len), NULL, NULL) : NULL;      /* (the version frees the copy with free()) */
+  if (!ver) {
+    free(copy);
+    if (had_data)
+      syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') becomes a secondary: its data as a primary could not be kept (%s); it answers when the first transfer is done", ne->domain,
+             zone_vname(ne), refused[0] ? refused : soa == ZONE_IMAGE_NONE ? "no SOA at the apex" : "out of memory");
+    return 0;
+  }
+  xfr_eff_t eff;
+  rcu_aux_read_lock();
+  server_config_t *cfg = acquire_config_snapshot();
+  xfr_opts_effective(cfg, zone_entry_config(cfg, ne), zone_vname(ne), &eff);
+  rcu_aux_read_unlock();
+  uint32_t rf = nums.refresh, rt = nums.retry, ex = nums.expire;
+  xfr_clamp_timers(&eff, nums.refresh, nums.retry, nums.expire, &rf, &rt, &ex);
+  const time_t now = time(NULL);
+  pthread_mutex_lock(&ne->writer_lock);                  /* (nobody else has the entry yet: the order of the writers, as a restore) */
+  atomic_store_explicit(&ne->serial, nums.serial, memory_order_relaxed);
+  atomic_store_explicit(&ne->refresh, rf, memory_order_relaxed);
+  atomic_store_explicit(&ne->retry, rt, memory_order_relaxed);
+  atomic_store_explicit(&ne->expire, ex, memory_order_relaxed);
+  atomic_store_explicit(&ne->last_successful_transfer, now, memory_order_release);
+  atomic_store_explicit(&ne->expire_at, 0, memory_order_release);
+  zone_install_version(ne, ver, NULL, false);           /* (no IXFR difference: the copy is no change the masters made, RFC 1995 §4) */
+  atomic_store_explicit(&ne->refresh_now, true, memory_order_release);
+  pthread_mutex_unlock(&ne->writer_lock);
+  zone_x_t *x = zone_x_need(ne);
+  if (x) {
+    atomic_store_explicit(&x->xfr_take_any_serial, true, memory_order_relaxed);
+    atomic_store_explicit(&x->xfr_axfr_once, true, memory_order_relaxed);
+  }
+  syslog(LOG_NOTICE, "[DB] zone '%s' (view '%s') becomes a secondary: it answers with the data it had as a primary (serial %u) until the first transfer from its masters (asked at once, AXFR, "
+         "taken whatever its serial)",
+         ne->domain, zone_vname(ne), nums.serial);
+  return order;
+}
+
+#define HANDOVER_TRIES 50                                 /* (round 3 EXTRA-1: an UPDATE of the old entry between the copy and the commit: copied again, 2 ms apart, then the loader sends it again) */
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic db_ingest_test_handover_hook)(zone_db_entry_t *old);
+_Atomic uint64_t db_ingest_test_handover_busy;
+#endif
 static void job_execute_secondary(ing_job_t *j) {
   zone_db_entry_t *entry = dbreg_lookup_entry(j->view_name, j->zone);
+  zone_db_entry_t *prim = NULL;                           /* (round 3, EXTRA-1) the primary of the database that this secondary replaces, held while its data is copied */
   bool created = false, restored = false;
+  uint64_t copied = 0;                                    /* (the publication order of the version of prim that was copied, handover_copy(); 0: none) */
   if (entry) {
     const zone_config_t *oc = atomic_load_explicit(&entry->dbcfg, memory_order_acquire);
     /* the zone was a primary, or a SLAVE became a CONSUMER (or back): a new entry replaces it */
     if (entry->source != ZONE_SRC_DB || !entry->is_secondary || !oc || oc->is_catalog != (j->zkind == KDB_ZK_CATALOG)) entry = NULL;
   }
+  if (!entry && j->zkind == KDB_ZK_SECONDARY && (prim = dbreg_pin_entry(j->view_name, j->zone)) != NULL &&
+      (prim->source != ZONE_SRC_DB || prim->is_secondary || prim->is_catalog_member || prim->kind != ZONE_KIND_PRIMARY)) {
+    xfr_entry_release(prim);                              /* (a catalog consumer gets no copy: its members would come from the primary's data, round 3 decision) */
+    prim = NULL;
+  }
+  int tries = 0;
+again:
   if (!entry) {
     entry = new_db_entry(j->view_name, j->zone, j->shared, j->zkind);
     if (!entry) {
@@ -1219,18 +1321,53 @@ static void job_execute_secondary(ing_job_t *j) {
      * then and does nothing: M4 c) */
     zone_x_t *sx = zone_x_need(entry);
     if (sx) atomic_store_explicit(&sx->xfr_db_sid, j->source_id, memory_order_release);
-    if (created && sx && xfr_store_active()) restored = xfr_store_db_restore(entry);
+    if (created && prim) copied = handover_copy(entry, prim);     /* (round 3 EXTRA-1: the data of the primary, before a stored copy of an earlier life as a secondary) */
+#ifdef KARIDNS_UNIT_TEST
+    if (copied) {
+      void (*h)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_handover_hook, memory_order_acquire);
+      if (h) h(prim);                                    /* (a test changes the old entry between the copy and the commit: an UPDATE) */
+    }
+#endif
+    if (created && !copied && sx && xfr_store_active()) restored = xfr_store_db_restore(entry);
   }
   bool shadowed = false;
-  if (dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed) != 0) {
+  const int cr = copied ? dbreg_commit_handover(j->view_name, j->zone, entry, j->source_id, j->serial, j->digest, &shadowed, prim, copied)
+                        : dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed);
+  if (cr == DBREG_COMMIT_BUSY && created) {
+#ifdef KARIDNS_UNIT_TEST
+    atomic_fetch_add_explicit(&db_ingest_test_handover_busy, 1, memory_order_relaxed);
+#endif
+    /* (round 3, EXTRA-1) the entry it replaces is being changed (an UPDATE holds its writer lock, or published a version after the copy): nothing changed; copied and tried again, a few times */
+    free_zone_db_entry(entry);
+    entry = NULL;
+    copied = 0;
+    restored = false;
+    if (++tries < HANDOVER_TRIES) {
+      usleep(2000);
+      goto again;
+    }
+    /* (no verdict on the zone, as KEPT in job_execute(): the registry and the record are not told, the zone it replaces keeps serving; the loader sends it again: tag 7) */
+    if (prim) xfr_entry_release(prim);
+    j->again_err = EAGAIN;
+    job_reject(j, "the zone it replaces is being changed (an UPDATE); the zone keeps serving as it was, and the loader sends it again");
+    return;
+  }
+  if (cr != 0) {
     if (created) free_zone_db_entry(entry);
     job_oom(j, "out of memory registering the zone");
     goto rejected;
+  }
+  if (prim) xfr_entry_release(prim);
+  if (copied) {                                          /* (P1-B: registered now, the copy is the secondary's: kept in the store when there is one; held while it is written) */
+    zone_db_entry_t *he = dbreg_pin_entry(j->view_name, j->zone);
+    if (he == entry) xfr_store_db_handover(he);
+    if (he) xfr_entry_release(he);
   }
   j->status = shadowed ? KDB_ST_SHADOWED : KDB_ST_APPLIED;
   if (restored && j->zkind == KDB_ZK_CATALOG) consumer_members(entry, j->view_name);
   return;
 rejected:
+  if (prim) xfr_entry_release(prim);
   (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
@@ -1243,7 +1380,7 @@ static _Atomic uint64_t g_fill_images, g_fill_image_bytes, g_fill_validate_ns, g
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
-    if (j->view_name[0] && !j->unsolicited && !j->fetch_id) (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
+    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
     return;
   }
   if (j->summary) {                                      /* D1a: serial and SOA timers for the directory; nothing to install */
@@ -1465,6 +1602,22 @@ static void job_execute(ing_job_t *j) {
   if (j->fetch_id && !dbdir() && dbreg_signer_unsigned_take(j->view_name, j->zone)) db_signer_unsigned_note(j->view_name, j->zone);      /* (0.7, the same without the store: ZONE_HOLD) */
   const int cr = dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, serial_now, j->digest, &shadowed);
   db_store_commit_end();
+  if (cr == DBREG_COMMIT_KEPT) {
+    /* (round 3 review L2, rcu-log#2) no verdict on the version and no lack of memory: the zone serves the version of its record, and the version is asked for again (a transient failure of the
+     * store must not drop it for good).  A body of a batch: the loader is told the batch was not recorded (tag 7) and reads its changes again at the next load (a loader without tag 7: its
+     * inventory offers a rejected zone again).  A fetched body: "unchanged" (the version in memory stays), and the record, which still wants the version, is asked for again by the scan
+     * of the wanted bodies (fetch_complete(): dropped, db_store_wanted_again()) */
+    if (created) free_zone_db_entry(entry);
+    if (j->fetch_id) {
+      j->status = KDB_ST_UNCHANGED;
+      snprintf(j->reason, sizeof(j->reason), "%s", "the zone store could not take the version; the zone keeps serving the version it has, and the version is asked for again");
+    } else {
+      job_reject(j, "the zone store could not take the version; the zone keeps serving the version it has, and the loader sends it again");
+      j->again_err = EAGAIN;
+    }
+    job_drop_image(j);
+    return;
+  }
   if (cr != 0) {
     if (created) free_zone_db_entry(entry);
     job_oom(j, "out of memory registering the zone");
@@ -1604,6 +1757,7 @@ static void job_finish(ing_t *g, ing_job_t *j) {
   default:
     g->b_rejected++;
     atomic_fetch_add_explicit(&g_st.tot_rejected, 1, memory_order_relaxed);
+    if (j->again_err && !g->b_store_err) g->b_store_err = j->again_err;      /* (round 3: no verdict, the loader reads the changes of the batch again: BATCH_RESULT tag 7) */
     if (g->rejects_logged < ING_REJECTS_LOGGED) {
       g->rejects_logged++;
       syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') rejected: %s; the last good version, if any, keeps serving",
@@ -2655,6 +2809,11 @@ static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, bool of_b
     if (!dbreg_cache_limit()) {
       j->skip = true;
       job_reject(j, "a summary was sent, but memory-limit is not set");
+    } else if (dbdir()) {
+      /* (round 3, rcu-log#1) with the zone store the store is the directory: CONFIG never asks for summaries (dir_only), a zone is sent whole.  Taken, the summary made the store's element
+       * of a zone whose fetch is on its way (LOADING) an element of the heap directory's queue, which the end of that fetch freed while it was queued */
+      j->skip = j->no_verdict = true;                   /* (no verdict on the zone: its element, a fetch of it on its way and its record stay as they are) */
+      job_reject(j, "a summary was sent, but the zone store is the directory (a zone is sent whole)");
     } else if (!resolve_zone_settings(g, j, zb)) {
       j->skip = true;
     } else if (j->shared && j->shared->ext.masters_count > 0) {
@@ -2828,7 +2987,7 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   const kdb_batch_end_t *b = &m->u.batch_end;
   sync_all(g);
   const int sr = db_store_batch_end();                   /* 0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) */
-  g->b_store_err = sr < 0 ? -sr : 0;
+  if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
     syslog(LOG_ERR, "[DB] batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
            (unsigned long long)b->batch_id, strerror(-sr));
@@ -4458,21 +4617,43 @@ static void fetch_expire(ing_t *g) {
  * same list).  They go after the requests of the queries, at most ING_WARM_NFREQ in flight, and a zone that cannot be asked for now (the rate, the
  * limit) waits at the end of the list. */
 /* hot: a zone of the hot list (read whole, in the order of the list); fresh: it comes from the list now (counted), not a zone that goes back for a free place */
+/* a queue of the warm list: items a[h .. h + n); the room the takes left at the head is used again when it is half of the array (each item is moved once per half of the array that was
+ * taken: a constant per take).  false: no memory */
+static bool warmq_push(struct ing_warmq *q, const struct ing_warm *it) {
+  if (q->h > 0 && q->h + q->n == q->c && q->h >= q->c / 2) {
+    if (q->hot) WARM_SCAN_HOT(q->n);
+    WARM_SCAN(q->n);                                     /* (round 3 review, Low 2: what the counter of the tests sees moved, as every other look at or move of an item that is not taken) */
+    memmove(q->a, q->a + q->h, q->n * sizeof(*q->a));
+    q->h = 0;
+  }
+  if (q->h + q->n == q->c) {
+    size_t nc = q->c ? q->c * 2 : 64;
+    struct ing_warm *n = realloc(q->a, nc * sizeof(*n));
+    if (!n) return false;
+    q->a = n;
+    q->c = nc;
+  }
+  q->a[q->h + q->n++] = *it;
+  return true;
+}
+static struct ing_warm *warmq_head(struct ing_warmq *q) { return q->n ? &q->a[q->h] : NULL; }
+static void warmq_pop(struct ing_warmq *q) {
+  q->h++;
+  if (--q->n == 0) q->h = 0;
+}
+
 static void warm_add_ex(ing_t *g, const char *view, const char *zone, bool hot, bool fresh) {
   if (!dbreg_warm_mark(view, zone)) return;              /* in the list already (a summary for the same pinned zone again), or not a zone of the registry */
-  if (g->nwarm == g->cwarm) {
-    size_t nc = g->cwarm ? g->cwarm * 2 : 64;
-    struct ing_warm *n = realloc(g->warm, nc * sizeof(*n));
-    if (!n) {
-      (void)dbreg_warm_take(view, zone, NULL);
-      return;                                            /* out of memory: the zone is read when a query asks for it */
-    }
-    g->warm = n;
-    g->cwarm = nc;
+  struct ing_warm it;
+  memset(&it, 0, sizeof(it));
+  snprintf(it.view, sizeof(it.view), "%s", view);
+  snprintf(it.zone, sizeof(it.zone), "%s", zone);
+  it.hot = hot;
+  it.seq = g->warm_seq++;
+  if (!warmq_push(hot ? &g->wq_hot : &g->wq_cold, &it)) {
+    (void)dbreg_warm_take(view, zone, NULL);
+    return;                                              /* out of memory: the zone is read when a query asks for it */
   }
-  snprintf(g->warm[g->nwarm].view, sizeof(g->warm[0].view), "%s", view);
-  snprintf(g->warm[g->nwarm].zone, sizeof(g->warm[0].zone), "%s", zone);
-  g->warm[g->nwarm].hot = hot;
   g->nwarm++;
   if (hot) {
     g->nhot++;
@@ -4489,23 +4670,53 @@ static void warm_add(ing_t *g, const char *view, const char *zone) { warm_add_ex
  * list is dropped (design 8.4: warming never takes memory from the zones that are in use).  1: read the head now; 0: not now (it stays); -1: the hot items were
  * dropped, look at the list again. */
 static void warm_drop_hot(ing_t *g) {
+  struct ing_warmq *hq = &g->wq_hot, *cq = &g->wq_cold;
   size_t k = 0;
-  for (size_t i = 0; i < g->nwarm; i++) {
+  for (size_t i = 0; i < hq->n; i++) {                  /* (the kept items go to the start of the hot queue's array: k <= h + i) */
+    struct ing_warm *it = &hq->a[hq->h + i];
     bool whole = false;
-    if (g->warm[i].hot) {
-      /* a pinned zone is never dropped: it is read whole whatever the memory says (dbreg_warm_take() says it is pinned), so it stays as a zone of the list that is
-       * not hot (the flag is set again: it was the hot item that had put it in the list, and a pin summary for it was refused as a duplicate) */
-      if (dbreg_warm_take(g->warm[i].view, g->warm[i].zone, &whole) && whole && dbreg_warm_mark(g->warm[i].view, g->warm[i].zone)) {
-        g->warm[k] = g->warm[i];
-        g->warm[k++].hot = false;
-      } else {
-        atomic_fetch_add_explicit(&g_wl_dropmem, 1, memory_order_relaxed);
-      }
+    /* a pinned zone is never dropped: it is read whole whatever the memory says (dbreg_warm_take() says it is pinned), so it stays as a zone of the list that is
+     * not hot (the flag is set again: it was the hot item that had put it in the list, and a pin summary for it was refused as a duplicate) */
+    if (dbreg_warm_take(it->view, it->zone, &whole) && whole && dbreg_warm_mark(it->view, it->zone)) {
+      hq->a[k] = *it;
+      hq->a[k++].hot = false;
     } else {
-      g->warm[k++] = g->warm[i];
+      atomic_fetch_add_explicit(&g_wl_dropmem, 1, memory_order_relaxed);
     }
   }
-  g->nwarm = k;
+  g->nwarm -= hq->n - k;
+  WARM_SCAN_HOT(hq->n + (k ? cq->n + k : 0));
+  WARM_SCAN(hq->n + (k ? cq->n + k : 0));               /* (once at the mark: the hot items looked at, and what the merge moves) */
+  /* the kept ones join the other queue in the order of the list (a merge by seq, once at the mark): in place (round 3 review, Nit 1: no copy of the other queue), the queue at the start of its
+   * array and k more slots, then from the tail, the greater seq first (the seqs are unique: the order is the one a merge from the head gives) */
+  bool merged = false;
+  if (k) {
+    if (cq->h > 0) {
+      memmove(cq->a, cq->a + cq->h, cq->n * sizeof(*cq->a));
+      cq->h = 0;
+    }
+    if (cq->c < cq->n + k) {
+      struct ing_warm *na = realloc(cq->a, (cq->n + k) * sizeof(*na));
+      if (na) {
+        cq->a = na;
+        cq->c = cq->n + k;
+      }
+    }
+    if (cq->c >= cq->n + k) {
+      size_t a = cq->n, b = k, o = cq->n + k;
+      while (b > 0) cq->a[--o] = (a > 0 && cq->a[a - 1].seq > hq->a[b - 1].seq) ? cq->a[--a] : hq->a[--b];
+      cq->n += k;
+      merged = true;
+    }
+  }
+  if (!merged) {
+    for (size_t b = 0; b < k; b++)                       /* (no memory for the merge: at the end of the queue; a failed push leaves the zone to the queries) */
+      if (!warmq_push(cq, &hq->a[b])) {
+        (void)dbreg_warm_take(hq->a[b].view, hq->a[b].zone, NULL);
+        g->nwarm--;
+      }
+  }
+  hq->h = hq->n = 0;
   g->nhot = 0;
   atomic_store_explicit(&g_wl_pending, 0, memory_order_relaxed);
   atomic_store_explicit(&g_warm_n, (uint32_t)g->nwarm, memory_order_relaxed);
@@ -4763,27 +4974,28 @@ static void fetch_issue(ing_t *g) {
         park_claim_note_worker(hold_key, q.worker);
       }
     } else if (g->nwarm > 0 && warm_left > 0 && g->nwq == 0 && g->nlq == 0 && !g->qonly) {      /* (the warm-up does not take what queries wait for) */
-      size_t wi = 0;                                     /* the item to take: the head, or (hot items that cannot be read now) the first that is not hot */
-      if (g->warm[0].hot) {                              /* (a hot item is not taken out of the list until it can be read, so that the order of the list holds) */
+      /* the item to take: the head of the list, or (the head is a hot item that cannot be read now) the first that is not hot, the head of the other queue */
+      const struct ing_warm *hh = warmq_head(&g->wq_hot), *ch = warmq_head(&g->wq_cold);
+      struct ing_warmq *tq = ch ? &g->wq_cold : &g->wq_hot;
+      if (hh && (!ch || hh->seq < ch->seq)) {            /* (a hot item is not taken out of the list until it can be read, so that the order of the list holds) */
         int gate = warm_hot_gate(g);
         if (gate < 0) {
           warm_left = g->nwarm < warm_left ? g->nwarm : warm_left;
           continue;
         }
-        if (gate == 0) {                                 /* a pinned zone or an apex behind the hot items does not wait for them */
-          while (wi < g->nwarm && g->warm[wi].hot) wi++;
-          if (wi == g->nwarm) break;
-        }
+        if (gate == 0 && !ch) break;                     /* a pinned zone or an apex behind the hot items does not wait for them */
+        if (gate > 0) tq = &g->wq_hot;
       }
       warm = true;
       warm_left--;
       memset(&q, 0, sizeof(q));
       q.worker = -1;
-      snprintf(q.view, sizeof(q.view), "%s", g->warm[wi].view);
-      snprintf(q.zone, sizeof(q.zone), "%s", g->warm[wi].zone);
+      const struct ing_warm *it = warmq_head(tq);
+      snprintf(q.view, sizeof(q.view), "%s", it->view);
+      snprintf(q.zone, sizeof(q.zone), "%s", it->zone);
       q.prio = KDB_FETCH_PRIO_WARM;
-      hot = g->warm[wi].hot;
-      memmove(g->warm + wi, g->warm + wi + 1, (g->nwarm - wi - 1) * sizeof(*g->warm));
+      hot = it->hot;
+      warmq_pop(tq);
       g->nwarm--;
       if (hot) {
         g->nhot--;
@@ -5962,6 +6174,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   static struct ing_wq *s_wq;
   static struct ing_lq *s_lq;
   memset(g, 0, sizeof(*g));
+  g->wq_hot.hot = true;
   if (!s_wq) s_wq = calloc(ING_WQ_MAX, sizeof(*s_wq));       /* (NULL: nothing can wait, a request that cannot be made is refused) */
   g->wq = s_wq;
   if (!s_lq) s_lq = calloc(ING_LQ_MAX, sizeof(*s_lq));       /* (NULL: a lookup that finds no place is dropped) */
