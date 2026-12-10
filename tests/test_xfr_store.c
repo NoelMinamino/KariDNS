@@ -245,6 +245,16 @@ static void test_times(void) {
   CHECK_EQ(s.last_ok, 0);
 }
 
+static void test_gc_defer_pacing(void) {
+  printf("[R3 xfr-features#2: a pass whose GC was put off for a changed snapshot is asked again, paced, and never given up]\n");
+  unsigned cnt = 0;
+  for (int i = 0; i < 8; i++) CHECK_EQ(xfr_gc_defer_wait_ms(true, &cnt), 100);   /* the fast tries */
+  for (int i = 0; i < 50; i++) CHECK_EQ(xfr_gc_defer_wait_ms(true, &cnt), 1000);   /* then 1 s for as long as the snapshots keep changing (the old thread stopped after 8: 0) */
+  CHECK_EQ(xfr_gc_defer_wait_ms(false, &cnt), 0);                               /* a pass that was not deferred: nothing to ask, the count starts again */
+  CHECK_EQ(cnt, 0);
+  CHECK_EQ(xfr_gc_defer_wait_ms(true, &cnt), 100);
+}
+
 static void test_rules(void) {
   printf("[D7, the up-to-date rule (M2), the failure skip, next_check after a restore]\n");
   /* D7: the file wins only when newer than the copy's save time and of a greater serial (RFC 1982) */
@@ -1860,6 +1870,7 @@ int main(void) {
   test_key();
   test_identity();
   test_times();
+  test_gc_defer_pacing();
   test_rules();
   test_rxkey();
   snprintf(g_dir, sizeof(g_dir), "/tmp/test_xfr_store.XXXXXX");

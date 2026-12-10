@@ -1112,6 +1112,26 @@ static uint64_t pass_run(bool *snap_deferred) {
   return del;
 }
 
+/* How long the restore thread waits before it asks itself for another pass when a pass put its GC off because the snapshot changed while it ran (pass_run(), with a
+ * catalog consumer): XFR_GC_RETRY_FAST_MS for the first XFR_GC_RETRY_FAST tries, then XFR_GC_RETRY_SLOW_MS for as long as it goes on, never a stop (R3 xfr-features#2).
+ * It stopped after 8 tries: snapshot_apply_db_delta() publishes a snapshot per delta and asks for no pass, so under a stream of database changes (a database that
+ * keeps changing) all 8 tries could meet a changed snapshot, and no pass was asked for again until a reload, a catalog refresh or a database zone that left: the
+ * copies of the zones that were gone stayed in the store.  0: the pass was not deferred (the count starts again). */
+#define XFR_GC_RETRY_FAST 8
+#define XFR_GC_RETRY_FAST_MS 100
+#define XFR_GC_RETRY_SLOW_MS 1000
+unsigned xfr_gc_defer_wait_ms(bool deferred, unsigned *cnt) {
+  if (!deferred) {
+    *cnt = 0;
+    return 0;
+  }
+  if (*cnt < XFR_GC_RETRY_FAST) {
+    (*cnt)++;
+    return XFR_GC_RETRY_FAST_MS;
+  }
+  return XFR_GC_RETRY_SLOW_MS;
+}
+
 static void db_start_scan(store_t *st, uint16_t vid);
 static void *restore_thread(void *arg) {
   dns_thread_name("kd-xfrrestore");
@@ -1152,20 +1172,17 @@ static void *restore_thread(void *arg) {
     (void)pass_run(&snap_deferred);
     pthread_mutex_lock(&X.mu);
     X.done_gen = g;
-    if (snap_deferred) {
-      if (snap_defer_cnt < 8) {
-        snap_defer_cnt++;
-        if (X.req_gen == g) X.req_gen++;
-        if (!X.stop) {
-          struct timespec ts;
-          clock_gettime(CLOCK_REALTIME, &ts);
-          ts.tv_nsec += 100000000L;   /* 100 ms backoff under snapshot churn */
-          if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
-          (void)pthread_cond_timedwait(&X.cv, &X.mu, &ts);
-        }
+    const unsigned defer_ms = xfr_gc_defer_wait_ms(snap_deferred, &snap_defer_cnt);
+    if (defer_ms) {
+      if (X.req_gen == g) X.req_gen++;
+      if (!X.stop) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += defer_ms / 1000;
+        ts.tv_nsec += (long)(defer_ms % 1000) * 1000000L;   /* the backoff under snapshot churn (a pass asked for meanwhile wakes the wait) */
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        (void)pthread_cond_timedwait(&X.cv, &X.mu, &ts);
       }
-    } else {
-      snap_defer_cnt = 0;
     }
     if (!X.first_done) {
       X.first_done = true;
