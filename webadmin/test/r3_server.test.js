@@ -82,6 +82,12 @@ test('an entry that is no address stays as it was written, the zone id of a bare
   const trusted = parseConfig(`${SQLITE}trusted-proxy = 192.0.2.7`).settings['trusted-proxy'];
   for (const raw of ['[192.0.2.1]:80', '[2001:db8::1%eth0]:99999', '2001:db8::1%x:99999']) assert.equal(clientAddress(req('192.0.2.7', raw), trusted), raw);
   assert.equal(clientAddress(req('192.0.2.7', '2001:db8::1%eth0'), trusted), '2001:db8::1');
+  // B1: a long run of ':' without '%' must finish in linear time, not backtrack O(n^2) (32k colons took ~600 ms before)
+  const colons = ':'.repeat(32000);
+  const t0 = performance.now();
+  assert.equal(addressOfNode(colons), null);
+  assert.equal(addressOfNode(`${colons}%eth0`), null);
+  assert.ok(performance.now() - t0 < 250, 'linear time on 32 KB of colons');
 });
 
 test('the client address: entries with a port are compared as addresses, for the proxies and for the client (review L5 of PR 452)', () => {

@@ -34,8 +34,11 @@ export function addressOfNode(text) {
   const t = String(text ?? '').trim();
   const portOk = (p) => p === undefined || (/^\d{1,5}$/.test(p) && Number(p) >= 1 && Number(p) <= 65535);
   const ipv6 = (a) => {
-    const z = /^([^%]*:[^%]*)%[0-9A-Za-z._~-]+$/.exec(a);   // (a zone id belongs to an IPv6 address, and ends the text)
-    return canonicalIp(z ? z[1] : a);
+    // (a zone id belongs to an IPv6 address and ends the text; split at the first '%' so a long run of ':' without '%' is O(n), never O(n^2))
+    const k = a.indexOf('%');
+    const c = k > 0 ? a.indexOf(':') : -1;
+    const addr = c >= 0 && c < k && /^[0-9A-Za-z._~-]+$/.test(a.slice(k + 1)) ? a.slice(0, k) : a;
+    return canonicalIp(addr);
   };
   const br = /^\[([^\]]*)\](?::(.*))?$/.exec(t);
   if (br) return br[1].includes(':') && portOk(br[2]) ? ipv6(br[1]) : null;
