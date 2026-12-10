@@ -278,6 +278,11 @@ same "webadmin: the old directory has the user's process: pidfile and childpidfi
 [ "$(cat "$PD/supervisor.pid" 2>/dev/null)" = "$SLP" ] && [ "$(cat "$PD/child.pid" 2>/dev/null)" = "$SLP" ] && ok "...its checked pids were copied there (supervisor and child)" || bad "adopt did not copy the pids" "$(ls -l "$PD"; cat "$T/out")"
 rcx "$T/rc_webadmin" "echo \"\$pidfile\"; $RCREAD" "$ME"
 same "...and what rc.subr reads is the copy: the number, not a file of the user's directory" "$(cat "$T/out" | tr '\n' ' ')" "$PD/supervisor.pid $SLP "
+# the race itself: the user puts a FIFO in the place of the old file after adopt checked it and before rc.subr reads $pidfile (it held rc.subr for good before the fix)
+rcx "$T/rc_webadmin" "rm -f \"$OLD/supervisor.pid\"; mkfifo \"$OLD/supervisor.pid\"; $RCREAD" "$ME"
+same "...a FIFO put in place of the old file after adopt: rc.subr still reads the number (the time limit of the test would stop it before the fix)" "$(cat "$T/out")" "$SLP"
+printf '%s
+' "$SLP" > "$OLD/supervisor.pid.new" && mv -f "$OLD/supervisor.pid.new" "$OLD/supervisor.pid"
 rcx "$T/rc_webadmin" 'echo "$command_args"' "$ME"
 grep -q -- "-P $PD/supervisor.pid -p $PD/child.pid " "$T/out" && ok "...a start still writes the new files (daemon -P, -p)" || bad "command_args" "$(cat "$T/out")"
 rcx "$T/rc_webadmin" karidns_webadmin_reload "$ME"
