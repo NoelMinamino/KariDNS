@@ -890,7 +890,7 @@ static void print_option_hex_ascii(const uint8_t *data, uint16_t len) {
  * option); dag shows the octets of no valid sequence as '.', so nothing reaches the terminal raw but whole UTF-8 characters.
  * The text mode keeps dig's output for every valid sequence, C1 controls (U+0080..U+009F) included.  In YAML the document must stay
  * valid (YAML 1.2 section 5.1, c-printable): a C1 control is written as the \uXXXX escape of a double-quoted scalar (section 5.7; U+0085
- * too, as a raw one is a line break), and a surrogate (U+D800..U+DFFF, which dns_utf8_seq_len lets through as BIND does) or U+FFFE /
+ * too, as a raw one is a line break; U+2028 / U+2029 likewise, which YAML parsers fold as line breaks), and a surrogate (U+D800..U+DFFF, which dns_utf8_seq_len lets through as BIND does) or U+FFFE /
  * U+FFFF, which no YAML stream may hold, is shown as '.' per octet. */
 static void print_ede_text(const uint8_t *d, size_t len, bool yaml) {
     for (size_t i = 0; i < len;) {
@@ -900,7 +900,7 @@ static void print_ede_text(const uint8_t *d, size_t len, bool yaml) {
                 const uint32_t cp = l == 2 ? ((uint32_t)(d[i] & 0x1F) << 6) | (d[i + 1] & 0x3F)
                                   : l == 3 ? ((uint32_t)(d[i] & 0x0F) << 12) | ((uint32_t)(d[i + 1] & 0x3F) << 6) | (d[i + 2] & 0x3F)
                                            : 0x10000;
-                if (cp >= 0x80 && cp <= 0x9F) {
+                if ((cp >= 0x80 && cp <= 0x9F) || cp == 0x2028 || cp == 0x2029) {
                     printf("\\u%04X", (unsigned)cp);
                     i += l;
                     continue;

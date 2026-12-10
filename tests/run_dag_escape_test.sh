@@ -83,6 +83,8 @@ run ede1.example.test A +yaml;      has 'EXTRA-TEXT: "a.b.c"' && noctl && ok
 # surrogate and U+FFFF, which no YAML stream may hold, are '.' per octet
 run ede7.example.test A +yaml;      has 'EXTRA-TEXT: ".[31mred\u009Bok"' && noctl && ok
 run ede8.example.test A +yaml;      has 'EXTRA-TEXT: "a...b...c"' && ok
+run ede9.example.test A +yaml;      has 'EXTRA-TEXT: "a\u2028b\u2029c"' && noctl && ok
+run ede9.example.test A;            has "; EDE: 3 (Stale Answer): (a$(printf '\342\200\250')b$(printf '\342\200\251')c)" && ok
 run ede2.example.test A +yaml;      has 'EXTRA-TEXT: "ab.cd"' && ok
 run ede5.example.test A +yaml;      has "EXTRA-TEXT: \"q\\\"x\\\\y'z\"" && ok
 # every +yaml document above is well formed: the scalars dag writes are checked here (no module needed: a single-quoted one holds its
@@ -93,13 +95,14 @@ yaml_check() {
               elsif ($v =~ /^"(.*)"$/) { my $in = $1; $in =~ s/\x5c.//g; if ($in =~ /["\x5c]/) { print STDERR "line $.: an unescaped quote\n"; $bad = 1 } }
               if (/[\x00-\x08\x0b-\x1f\x7f]/) { print STDERR "line $.: a control byte\n"; $bad = 1 }
               if (/\xc2[\x80-\x9f]/) { print STDERR "line $.: a raw C1 control (not c-printable, YAML 1.2 5.1)\n"; $bad = 1 }
+              if (/\xe2\x80[\xa8\xa9]/) { print STDERR "line $.: a raw U+2028/U+2029 (YAML parsers fold it)\n"; $bad = 1 }
               if (/\xed[\xa0-\xbf][\x80-\xbf]|\xef\xbf[\xbe\xbf]/) { print STDERR "line $.: a surrogate or U+FFFE/U+FFFF (not c-printable)\n"; $bad = 1 }
               END { exit($bad ? 1 : 0) }' < "$OUT" 2> "$W/yaml.err" || return 1
     if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' 2>/dev/null; then
         python3 -c 'import sys, yaml; list(yaml.safe_load_all(sys.stdin))' < "$OUT" 2> "$W/yaml.err"
     fi
 }
-for n in ede1 ede2 ede5 ede6 ede7 ede8 uri1 sv1 doa1 caa1; do
+for n in ede1 ede2 ede5 ede6 ede7 ede8 ede9 uri1 sv1 doa1 caa1; do
     t=A; case $n in uri*) t=URI;; sv*) t=SVCB;; doa*) t=DOA;; caa*) t=CAA;; esac
     run $n.example.test $t +yaml
     if yaml_check; then ok; else fail "[$CUR]: not well-formed YAML: $(head -3 "$W/yaml.err")"; sed 's/^/    | /' "$OUT" | head -30; fi

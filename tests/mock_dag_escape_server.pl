@@ -10,9 +10,10 @@
 #   sv3           SVCB 1 . key65000 with a space, ',', '"', '\', a control byte and UTF-8 (the generic key: already escaped before)
 #   caa1 / caa2   CAA 0 with a tag that is not letters and digits (BIND refuses it) / CAA 128 issue "ca.example.test"
 #   doa1 / doa2   DOA 1 2 3 with a media type holding '"', a control byte, '\' and UTF-8 / one ending in '"'
-#   ede1 .. ede8  A 192.0.2.1 and an EDE 3 (Stale Answer) whose EXTRA-TEXT holds: control bytes and a newline; a NUL; a byte that is no
+#   ede1 .. ede9  A 192.0.2.1 and an EDE 3 (Stale Answer) whose EXTRA-TEXT holds: control bytes and a newline; a NUL; a byte that is no
 #                 UTF-8; UTF-8; '"' '\' and "'"; a tab and DEL; an ESC sequence and a UTF-8 encoded C1 control (U+009B); a UTF-8
-#                 encoded surrogate (U+D800) and U+FFFF (BIND lets them pass, no YAML stream may hold them)
+#                 encoded surrogate (U+D800) and U+FFFF (BIND lets them pass, no YAML stream may hold them); U+2028 and U+2029
+#                 (valid, but YAML parsers fold them as line breaks)
 #   anything else A 192.0.2.1
 # Every query is logged on stdout as "Q <qname> <qtype>"; "ready" once it listens.  UDP only.  No real names: .test only.
 # ==============================================================================
@@ -52,6 +53,7 @@ my %ede = (
     ede6 => "tab\there\x7f!",
     ede7 => "\x1b[31mred\xc2\x9bok",
     ede8 => "a\xed\xa0\x80b\xef\xbf\xbfc",
+    ede9 => "a\xe2\x80\xa8b\xe2\x80\xa9c",
 );
 
 while (1) {

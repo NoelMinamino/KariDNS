@@ -16,7 +16,7 @@ DAG="${DAG:-./dag}"
 [ -x "$DAG" ] || { echo "SKIP: no $DAG"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
 MOCK="$DIR/mock_dag_review3_server.pl"
-P1=$(kari_port 0 25771); P2=$(kari_port 1 25772); P3=$(kari_port 2 25773)
+P1=$(kari_port 0 25771); P2=$(kari_port 1 25772); P3=$(kari_port 2 25773); P4=$(kari_port 3 25774)
 W=$(mktemp -d "${TMPDIR:-/tmp}/dag_review3.XXXXXX")
 PIDS=""
 cleanup() {
@@ -107,6 +107,16 @@ n1=$(grep -c '^Q ' "$W/ck.log")
 "$DAG" @127.0.0.1 -p "$P1" "--hex=$NOOPT" example.test +nssearch +udp $Q > "$W/t2.out" 2>&1; rc=$?
 kari_wait_log "$W/ck.log" '^Q example\.test\. 2 udp [0-9a-f]\{16\}$' 5 || { t_ok=0; fail "+nssearch --hex: the NS query lost the dig default EDNS / COOKIE: exit $rc: $(tail -n +$((n1 + 1)) "$W/ck.log")"; }
 if [ "$t_ok" -eq 1 ]; then pass "+trace / +nssearch with --hex: the queries built from names keep EDNS and COOKIE"; fi
+# the same for the NS address lookup of a hop: the first hop answers a referral without glue, the name of its NS is looked up through @server and
+# keeps the dig default OPT and COOKIE (the NOOPT packet of the hop itself has none)
+start_mock tr "$P4" trace
+# shellcheck disable=SC2086
+"$DAG" @127.0.0.1 -p "$P4" "--hex=$NOOPT" +trace +udp $Q > "$W/t3.out" 2>&1; rc=$?
+if kari_wait_log "$W/tr.log" '^Q ns2\.example\.test\. 1 udp [0-9a-f]\{16\}$' 5; then
+    pass "+trace --hex: the NS address lookup of a hop keeps EDNS and COOKIE"
+else
+    fail "+trace --hex: the NS address lookup of a hop lost the dig default EDNS / COOKIE: exit $rc: $(cat "$W/tr.log")"
+fi
 
 # ---------------------------------------------------------------- dag#4
 start_mock xfr "$P2" xfr --count 2000
