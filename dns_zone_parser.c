@@ -2612,6 +2612,9 @@ PROCESS_RECORD:
         rec->ttl = rec->rdata[6];
         *default_ttl_str_io = rec->rdata[6];
         rec->ttl_value = parse_ttl_value(rec->ttl);
+        /* this record was counted as one without a TTL clue when the TTL was decided above (no explicit TTL, so ttl_val_known was false and
+         * rec->ttl empty): the MINIMUM supplies the TTL now, as for a text SOA (zone-parse-io#1) */
+        if (ctx && ctx->no_ttl_count > 0) ctx->no_ttl_count--;
       }
     }
     if (zone_text_rdata_check(rec, ctx, type_src - buf) != 0) return -1;   /* (for "\#": BIND's check-svcb only) */
@@ -3691,29 +3694,38 @@ static bool str_eq_or_null(const char *a, const char *b) {
 
 static int validate_zone_singletons(const zone_arena_t *arena, char *detail, size_t detail_cap) {
   if (!arena->hash_table) return 0;
-  uint8_t *ba = NULL, *bb = NULL;
+  uint8_t *ba = NULL, *bb = NULL, *done = NULL;
   int rc = 0;
+  /* Every RR must equal the first RR of its class (owner, type, class, location, tags, time stamp: an equivalence, and so is the equality of the
+   * RDATA).  The first RR of a class is compared with the others, which are then marked done and are not looked at again: each RR is made canonical
+   * once and compared once (the pairwise comparison this replaces took n(n-1)/2 comparisons of two canonical RDATAs for the n RRs of an owner, and
+   * an inbound transfer can bring any number of them, H5-1). */
   for (size_t i = 0; i < arena->count && rc == 0; i++) {
     const dns_record_t *a = &arena->records[i];
     if ((a->type_code != 261 && a->type_code != 5 && a->type_code != 39) || !a->name) continue;
+    if (!ba) {
+      ba = (uint8_t *)malloc(65535);
+      bb = (uint8_t *)malloc(65535);
+      done = (uint8_t *)calloc(arena->count / 8 + 1, 1);   /* (one bit for each RR) */
+      if (!ba || !bb || !done) {
+        snprintf(detail, detail_cap, "out of memory checking the singleton records");
+        rc = -1;
+        break;
+      }
+    }
+    if (done[i >> 3] & (1u << (i & 7))) continue;
+    long la = -2;   /* (canonical RDATA of a: made when the first RR of its class turns up) */
     size_t idx = calc_fnv1a_str(a->name) & (arena->hash_size - 1);
     for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
       const dns_record_t *b = &arena->records[j];
-      if ((size_t)j <= i || b->type_code != a->type_code || !b->name || b->class_val != a->class_val || !domain_names_match_ci(a->name, b->name))
+      if ((size_t)j <= i || (done[(size_t)j >> 3] & (1u << ((size_t)j & 7))) || b->type_code != a->type_code || !b->name || b->class_val != a->class_val || !domain_names_match_ci(a->name, b->name))
         continue;
       if (a->tinydns_loc[0] != b->tinydns_loc[0] || a->tinydns_loc[1] != b->tinydns_loc[1] || a->tinydns_ttd != b->tinydns_ttd ||
           !str_eq_or_null(a->bind_location_tag, b->bind_location_tag) || !str_eq_or_null(a->ecs_subnet_tag, b->ecs_subnet_tag))
         continue;
-      if (!ba) {
-        ba = (uint8_t *)malloc(65535);
-        bb = (uint8_t *)malloc(65535);
-        if (!ba || !bb) {
-          snprintf(detail, detail_cap, "out of memory checking the singleton records");
-          rc = -1;
-          break;
-        }
-      }
-      long la = dns_record_canonical_rdata(a, ba, 65535), lb = dns_record_canonical_rdata(b, bb, 65535);
+      done[(size_t)j >> 3] |= (uint8_t)(1u << ((size_t)j & 7));
+      if (la == -2) la = dns_record_canonical_rdata(a, ba, 65535);
+      long lb = dns_record_canonical_rdata(b, bb, 65535);
       if (la >= 0 && lb >= 0 && la == lb && memcmp(ba, bb, (size_t)la) == 0) continue;   /* the same RR twice */
       snprintf(detail, detail_cap, "multiple RRs of singleton type: '%.200s' has more than one %s record (%s)", a->name,
                a->type_code == 5 ? "CNAME" : a->type_code == 39 ? "DNAME" : "RESINFO",
@@ -3724,6 +3736,7 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
   }
   free(ba);
   free(bb);
+  free(done);
   return rc;
 }
 

@@ -49,6 +49,7 @@ struct aml {
     bool has_neg_any;  /* an `any` inside a negated nested list somewhere: the flat lists cannot say that (aml_flatten() sets *inexact) */
     bool has_neg_elem; /* some negated element, also inside nested lists */
     bool flat_inexact; /* the flat list of its elements (aml_flatten()) is not the list: a negated key, or a negative match inside a negated list (no match, lib/dns/acl.c); a view is then matched by the list itself */
+    bool flat_narrower; /* a negated element of a nested list is followed by another element (config#1): the flat list denies where the list does not, never the other way, so it stays good for allow-transfer and the like; a view is still matched by the list itself */
 };
 
 aml_t *aml_new(void);
