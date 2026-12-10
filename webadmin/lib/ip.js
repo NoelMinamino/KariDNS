@@ -23,3 +23,18 @@ export function canonicalIp(text) {
   const lo = parseInt(m[2], 16);
   return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
 }
+
+// The address in one entry of X-Forwarded-For (or in the peer's text) that may carry a port: a proxy that writes the client's socket address gives `203.0.113.5:54321`, or
+// `[2001:db8::1]:54321` for IPv6 (RFC 7239 section 6 writes a node the same way: an IPv6 address is in brackets, the port after the `]`; the brackets alone, `[2001:db8::1]`, are
+// allowed too, and a zone id sits inside them).  -> the canonical address (canonicalIp), or null: no address, or a port that is no number of 1 to 65535 (`:`, `:0`, `:65536`,
+// `:80x`, any text after the `]`).  A bare IPv6 address is never taken for `host:port`: only an IPv4 address (one colon, never in an IPv6 text) or the bracketed form carries a port.
+// The caller keeps what is null as it was written, as it does for `local`; such an entry is never equal to an entry of `trusted-proxy`.
+export function addressOfNode(text) {
+  const t = String(text ?? '').trim();
+  const portOk = (p) => p === undefined || (/^\d{1,5}$/.test(p) && Number(p) >= 1 && Number(p) <= 65535);
+  const br = /^\[([^\]]*)\](?::(.*))?$/.exec(t);
+  if (br) return portOk(br[2]) ? canonicalIp(br[1].replace(/%.*$/, '')) : null;
+  const v4 = /^([0-9.]+):(.*)$/.exec(t);
+  if (v4 && net.isIPv4(v4[1])) return portOk(v4[2]) ? v4[1] : null;     // (not an IPv4 address before the colon: a bare IPv6 address, `2001:db8::1`, is no `host:port`)
+  return canonicalIp(t.replace(/%.*$/, ''));
+}

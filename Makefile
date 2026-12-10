@@ -548,15 +548,16 @@ test_db_fetch-tsan: $(TEST_DB_FETCH_SRCS)
 
 # 0.7 store S2: the zone store in the server (write-through, attach, accounting; MAP and COPY in two processes)
 TEST_DB_STORE_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_db_store.c) $(TEST_SYSLOG_QUIET)
+DB_STORE_WRAP_LDFLAGS = -Wl,--wrap=calloc
 
 test_db_store: $(TEST_DB_STORE_SRCS)
-	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o test_db_store $(LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o test_db_store $(LDFLAGS) $(DB_STORE_WRAP_LDFLAGS) -lcrypto -lpthread -lm
 
 db_store_test: test_db_store
 	./test_db_store
 
 test_db_store-tsan: $(TEST_DB_STORE_SRCS)
-	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o $@ $(TSAN_LDFLAGS) $(DB_STORE_WRAP_LDFLAGS) -lcrypto -lpthread -lm
 
 # 0.7: the secondaries' copies in the zone store (dns_xfr_store.c, dns_xfr_state.c); the same objects as test_db_store
 TEST_XFR_STORE_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_xfr_store.c) $(TEST_SYSLOG_QUIET)
@@ -1151,7 +1152,7 @@ test_park-asan: $(TEST_PARK_SRCS:.c=.uta.o)
 test_db_fetch-asan: $(TEST_DB_FETCH_SRCS:.c=.uta.o)
 	$(CC) $(TEST_DB_FETCH_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto -lpthread -lm
 test_db_store-asan: $(TEST_DB_STORE_SRCS:.c=.uta.o)
-	$(CC) $(TEST_DB_STORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto -lpthread -lm
+	$(CC) $(TEST_DB_STORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) $(DB_STORE_WRAP_LDFLAGS) -lcrypto -lpthread -lm
 
 test_xfr_store-asan: $(TEST_XFR_STORE_SRCS:.c=.uta.o)
 	$(CC) $(TEST_XFR_STORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto -lpthread -lm

@@ -116,9 +116,9 @@ check_server_ok() { # label
     fi
 }
 
-# attack <mode> <expected reply regex>
+# attack <mode> <expected reply regex> [<base64 secret>]
 attack() {
-    out=$(perl tests/lib/ctrl_client.pl "${CTRL_SOCK}" "$1" 2>&1) || true
+    out=$(perl tests/lib/ctrl_client.pl "${CTRL_SOCK}" "$1" ${3:+"$3"} 2>&1) || true
     if echo "${out}" | grep -E -q "^REPLY: ($2)\$"; then
         echo "  [OK] $1 -> $(echo "${out}" | sed -n 's/^REPLY: //p')"
     else
@@ -138,6 +138,10 @@ else
     fail "giant_cmd: '[Control] Command buffer overflow' not logged"
 fi
 attack silent "<closed>"
+# a client that writes AUTH (and a command) and half-closes at once: kqueue reports EV_EOF together with the bytes still in the receive buffer, and the server answers them before it closes
+# (fails on the control thread closing at EV_EOF before it read: the reply is "<closed>")
+attack fin_cmd "OK serial=1 refresh=7200.*" "${SECRET}"
+attack fin_auth "OK" "${SECRET}"
 
 # expect_exit <expected status> <output regex or ""> <label> <command...>
 expect_exit() {

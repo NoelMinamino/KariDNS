@@ -184,7 +184,7 @@ Then make the real users and grants ([API reference](karidns-api.md), "Permissio
 
 The service listens on **127.0.0.1** or a **UNIX socket** and speaks plain HTTP there; it refuses to start with plain HTTP on any other address. TLS is the job of a reverse proxy in front. `public-origin` must be the https origin a browser uses (an unsafe request with a cookie must carry exactly this `Origin`, and the cookie gets the `Secure` flag and HSTS from it).
 
-**Set `trusted-proxy`** to the proxy's address (`local` for a UNIX socket): the rate limits and the log use the address the proxy reports in `X-Forwarded-For` (the first from the right that is not a trusted proxy), and only from a trusted proxy is the header believed. Without it every client has the proxy's address and shares one login limit.
+**Set `trusted-proxy`** to the proxy's address (`local` for a UNIX socket): the rate limits and the log use the address the proxy reports in `X-Forwarded-For` (the first from the right that is not a trusted proxy), and only from a trusted proxy is the header believed (an entry with a port, `203.0.113.5:54321` or `[2001:db8::1]:54321`, counts as its address). Without it every client has the proxy's address and shares one login limit.
 
 ### nginx
 

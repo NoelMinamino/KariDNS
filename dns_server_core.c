@@ -7810,13 +7810,13 @@ void *control_thread_func(void *arg) {
         int cfd = ev_list[i].ident;
         ctrl_client_t *c = get_ctrl_client(cfd);
         if (!c) continue;
-        if (ev_list[i].flags & EV_EOF) {
-          free_ctrl_client(cfd);
-          continue;
-        }
+        /* EV_EOF is the peer's FIN (or a reset), and kqueue(2) reports it while the bytes the peer sent before it are still in the receive buffer (ev_list[i].data):
+         * a client that writes `AUTH ...` and its command and half-closes (shutdown(SHUT_WR)) is answered like any other (RFC 9293 section 3.6: a half-closed connection
+         * still receives).  The buffer is read and its lines are handled first; what is left is closed below.  A reset fails the recv() and closes at once. */
+        const bool ctl_eof = (ev_list[i].flags & EV_EOF) != 0;
         if (c->state == CTRL_STATE_PARKED) { /* waiting for the loader: nothing more is expected; a closed socket frees it */
           char junk[128];
-          ssize_t pr = recv(cfd, junk, sizeof(junk), 0);
+          ssize_t pr = ctl_eof ? 0 : recv(cfd, junk, sizeof(junk), 0);
           if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) free_ctrl_client(cfd);
           continue;
         }
@@ -8540,6 +8540,18 @@ void *control_thread_func(void *arg) {
           (void)ctl_send_all(cfd, "ERROR buffer overflow\n", 22);
           syslog(LOG_ERR, "[Control] Command buffer overflow, dropping client");
           free_ctrl_client(cfd);
+          continue;
+        }
+        if (ctl_eof) {   /* every line that was in the buffer is handled (a command that was answered has closed the client above): read what the peer sent after them, then close */
+          size_t sl = sizeof(c->buf) - c->buf_len - 1;
+          ssize_t r2 = recv(cfd, c->buf + c->buf_len, sl, 0);
+          if (r2 > 0) {
+            c->buf_len += (size_t)r2;
+            c->buf[c->buf_len] = '\0';
+            goto ctrl_next_line;
+          }
+          free_ctrl_client(cfd);
+          continue;
         }
       } else if (ev_list[i].filter == EVFILT_SIGNAL && ev_list[i].ident == SIGHUP) {
         /* O-10: EVFILT_SIGNAL (EV_CLEAR) は前回の取り出し以降の SIGHUP をまとめて1件にし、

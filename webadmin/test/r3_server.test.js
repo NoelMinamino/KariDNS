@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deploy, cast } from './helpers.js';
 import { hotp, totpStep, base32Decode } from '../lib/crypto.js';
-import { canonicalIp } from '../lib/ip.js';
+import { canonicalIp, addressOfNode } from '../lib/ip.js';
 import { parseConfig } from '../lib/config.js';
 import { clientAddress } from '../lib/http.js';
 import { Buckets, Recent, rateKey } from '../lib/ratelimit.js';
@@ -57,6 +57,56 @@ test('the client address: a peer and X-Forwarded-For in any form are compared wi
   assert.equal(clientAddress(req('fe80::1%em0', '198.51.100.9'), trusted), 'fe80::1');
   assert.equal(clientAddress(req('2001:db8::2', '198.51.100.9'), trusted), '2001:db8::2');
 });
+
+test('an entry of X-Forwarded-For with a port is the address without it: IPv4 `a.b.c.d:port`, IPv6 `[addr]:port`; a bare IPv6 address is never host:port (review L5 of PR 452)', () => {
+  const same = (list, want) => { for (const a of list) assert.equal(addressOfNode(a), want, a); };
+  same(['203.0.113.5:54321', '203.0.113.5', ' 203.0.113.5:1 ', '203.0.113.5:65535'], '203.0.113.5');
+  same(['[2001:db8::1]:54321', '[2001:DB8:0:0:0:0:0:1]:443', '[2001:db8::1]', '[2001:db8:0:0::1%eth0]:443', '[2001:db8::1%eth0]', '2001:db8::1', '2001:db8::1%eth0'], '2001:db8::1');
+  same(['[::ffff:192.0.2.1]:8080', '[::ffff:192.0.2.1]', '::ffff:192.0.2.1', '192.0.2.1:8080'], '192.0.2.1');
+  // a bare IPv6 address that ends in digits after a colon, or starts with digits, is no host:port
+  assert.equal(addressOfNode('2001:db8::1:80'), '2001:db8::1:80');
+  assert.equal(addressOfNode('1::2'), '1::2');
+  assert.equal(addressOfNode('::1'), '::1');
+  assert.equal(addressOfNode('[::1]:65535'), '::1');
+  // a port that is no number of 1 to 65535, text after the bracket, a half bracket, a second port: no address (null); undefined and '' too
+  for (const bad of ['203.0.113.5:', '203.0.113.5:0', '203.0.113.5:65536', '203.0.113.5:99999', '203.0.113.5:80x', '203.0.113.5:080000', '203.0.113.5:80:90', '203.0.113.5:-1', '01.2.3.4:80',
+                     '[2001:db8::1]:', '[2001:db8::1]:0', '[2001:db8::1]:65536', '[2001:db8::1]:80x', '[2001:db8::1]x', '[2001:db8::1', '2001:db8::1]', '[]:80', '[2001:db8::zz]:80',
+                     'local', 'abc:80', '', undefined]) assert.equal(addressOfNode(bad), null, String(bad));
+});
+
+test('the client address: entries with a port are compared as addresses, for the proxies and for the client (review L5 of PR 452)', () => {
+  const req = (peer, xff) => ({ socket: { remoteAddress: peer }, headers: xff === undefined ? {} : { 'x-forwarded-for': xff } });
+  const trusted = parseConfig(`${SQLITE}trusted-proxy = 2001:DB8::1, 192.0.2.7`).settings['trusted-proxy'];
+  // the client, with its port, in every form
+  assert.equal(clientAddress(req('192.0.2.7', '203.0.113.5:54321'), trusted), '203.0.113.5');
+  assert.equal(clientAddress(req('192.0.2.7', '[2001:db8:aa::5]:54321'), trusted), '2001:db8:aa::5');
+  assert.equal(clientAddress(req('192.0.2.7', '[2001:DB8:AA:0:0:0:0:5%eth0]:443'), trusted), '2001:db8:aa::5');
+  assert.equal(clientAddress(req('192.0.2.7', '[::ffff:198.51.100.9]:8080'), trusted), '198.51.100.9');
+  // the proxies behind the first one, with their ports, are skipped as the proxies they are
+  assert.equal(clientAddress(req('192.0.2.7', '203.0.113.5:1000, 192.0.2.7:443, [2001:db8::1]:8443'), trusted), '203.0.113.5');
+  assert.equal(clientAddress(req('192.0.2.7', '[2001:db8:aa::5]:1000, [2001:DB8::1]:8443'), trusted), '2001:db8:aa::5');
+  // an entry whose port is no port is no address: kept as written, never equal to a proxy (so a proxy that is written with a bad port is the client, as before for any text)
+  assert.equal(clientAddress(req('192.0.2.7', '203.0.113.5, 192.0.2.7:99999'), trusted), '192.0.2.7:99999');
+  assert.equal(clientAddress(req('192.0.2.7', '203.0.113.5:'), trusted), '203.0.113.5:');
+  // a bare IPv6 client is not cut at its last group
+  assert.equal(clientAddress(req('192.0.2.7', '2001:db8:aa::1:80'), trusted), '2001:db8:aa::1:80');
+  // the peer itself, in any form (a kernel does not write a port, a socket library may)
+  assert.equal(clientAddress(req('192.0.2.7:4444', '203.0.113.5'), trusted), '203.0.113.5');
+  assert.equal(clientAddress(req('203.0.113.9:4444', '198.51.100.1'), trusted), '203.0.113.9');
+});
+
+test('the logins of one client share their bucket whatever source port the proxy writes into X-Forwarded-For (review L5 of PR 452)', withDeploy({ settings: { 'rate-login': 3, 'trusted-proxy': '127.0.0.1' } }, async (d) => {
+  await cast(d);
+  const login = (ip) => d.request('POST', '/auth/login', { body: { user: 'nobody', password: 'x' }, headers: { 'X-Forwarded-For': ip } });
+  for (let i = 1; i <= 3; i++) problem(await login(`192.0.2.1:${40000 + i}`), 401, 'invalid-credentials');
+  problem(await login('192.0.2.1:50000'), 429, 'rate-limited');
+  problem(await login('192.0.2.1'), 429, 'rate-limited');
+  // an IPv6 /64 with the ports
+  for (let i = 1; i <= 3; i++) problem(await login(`[2001:db8:1:2::${i}]:${40000 + i}`), 401, 'invalid-credentials');
+  problem(await login('[2001:db8:1:2:aaaa::9]:1'), 429, 'rate-limited');
+  problem(await login('2001:db8:1:2::77'), 429, 'rate-limited');
+  problem(await login('[2001:db8:1:3::1]:1'), 401, 'invalid-credentials');           // another /64
+}));
 
 // ---------------------------------------------------------------------------------------------------------------------------------- H7-A3: the key of a client
 test('rateKey: an IPv4 address is its own key, an IPv6 address is its /64', () => {

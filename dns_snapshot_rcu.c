@@ -5464,8 +5464,10 @@ int dbreg_store_image_lost(uint32_t zid, bool (*backed)(const zone_version_t *v)
         if (gr < 0) {
             rc = 1;                                           /* (a cell that is being written) */
         } else if (gr == 1 && r.zid == zid && r.state != 2 /* STORE_STATE_STORED */) {          /* (a record that is STORED again has a good image: the zone was read again and this is its new version) */
+            char zname[ZREF_NAME_SIZE];                       /* (the detach can free z at once when no retire node can be made, store_retire_locked(): the log reads a copy; e is not read after a detach that returned non-zero) */
+            snprintf(zname, sizeof zname, "%s", z->name);
             const uint64_t got = store_detach_x_locked(rv, z, true, false);
-            if (got) syslog(LOG_WARNING, "[Store] zone '%s' (view '%s'): its image in the store is damaged and the zone is served from it; it is taken out of memory and read from the database again", z->name, rv->name);
+            if (got) syslog(LOG_WARNING, "[Store] zone '%s' (view '%s'): its image in the store is damaged and the zone is served from it; it is taken out of memory and read from the database again", zname, rv->name);
             else rc = (atomic_load_explicit(&e->updated, memory_order_relaxed) ? 0 : 1);
         }
     }

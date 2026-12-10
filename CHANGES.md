@@ -449,6 +449,25 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Siblings of the 0.7 review round 3 (PRs 448 to 453)**:
+  - The singleton rule (one CNAME, DNAME or RESINFO RR for a name) compared the `$LOCATION-TAG` / `$ECS-SUBNET-TAG` names of two RRs with `strcmp()`, while a query,
+    the zone image and the lint match a tag without regard to case: `foo` and `FOO` are one tag there, so two different CNAMEs under them were two classes and the zone was
+    accepted. They are one class here too and the zone is refused (RFC 1034 section 3.6.2, RFC 6672 section 2.4).
+  - `dbreg_store_image_lost()` read the name of the zone for its log line after the detach had retired the element, which frees it at once when no retire node can be made
+    (the same defect as PR 453 B1 in `store_unhide_locked()`); the name is copied first. Every other caller of the detach, drop and retire functions of
+    `dns_snapshot_rcu.c` was read for a use of the element after the call: no other one.
+  - A control client that writes `AUTH ...` and its command and then closes its sending side (`shutdown(SHUT_WR)`) is answered: kqueue reports `EV_EOF` together with
+    the bytes that are still in the receive buffer, and the control thread closed the connection at once without reading them (the same defect as the TCP worker of
+    PR 451, RFC 9293 section 3.6). The buffer is read and its lines are handled, then the connection is closed; a reset still closes at once.
+  - WebAdmin: an entry of `X-Forwarded-For` with a port (`203.0.113.5:54321`, `[2001:db8::1]:54321`, `[2001:db8::1%eth0]:443`) is the address without it, for the
+    proxies that are skipped and for the client. Before, such an entry was compared as text: a proxy written with its port was taken for the client, and a client that
+    came with a new source port each time had a new rate-limit bucket each time. A bare IPv6 address is never cut at its last group; a port that is no number from 1 to
+    65535 leaves the entry as it was written (it is no address and equals no proxy).
+  - `docs/karidns-zone.md` described the privileges of the PostgreSQL writer role as before 0.7 (`INSERT, DELETE` on `karidns_changes` and `karidns_reload_requests`); the
+    role has `SELECT` only on the change log, `INSERT (zone, force)` on `karidns_reload_requests`, the zone version tables and `MAINTAIN` on `records` (PostgreSQL 17+).
+  - Tests: `test_dag_format` no longer leaks 196,704 bytes (three arena blocks of `g_dag_arena`) under LeakSanitizer on Linux; the test used the arena that `dag`'s
+    `main()` initialises once for a process.
+
 - **Server core, query engine, secondary store and database drivers (0.7 review round 3)**:
   - A TCP query to a program or forward zone no longer allocates a 64 KiB buffer for each query: the buffers of the asynchronous threads are taken once,
     by `init_async_io_pool()` before the threads start. When one cannot be allocated the start fails like a thread that cannot start (the Backend

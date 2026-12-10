@@ -2456,6 +2456,31 @@ static void test_bind_zonefile_batch11(void) {
         assert(build_zone_index(&z.arena, true) == 0);
         assert(validate_zone_pdns_types(&z.arena, &pe, why, sizeof(why)) == 0);
         zt_free(&z);
+        /* tag names are matched without regard to case (zone_image_record_visible(), dns_record_same_visibility()): two different CNAMEs / DNAMEs / RESINFOs
+         * under `foo` and `FOO` are one class, so the singleton rule refuses them; under two different tags they are two classes and stay allowed */
+        static const struct { const char *dir, *tag_a, *tag_b, *rr_a, *rr_b; } tg[] = {
+            { "$ECS-SUBNET", "foo", "FOO", "c CNAME x.example.", "c CNAME y.example." },
+            { "$LOCATION", "foo", "FOO", "c CNAME x.example.", "c CNAME y.example." },
+            { "$LOCATION", "foo", "FoO", "d DNAME x.example.", "d DNAME y.example." },
+            { "$ECS-SUBNET", "foo", "FOO", "r RESINFO a", "r RESINFO b" },
+        };
+        for (size_t t = 0; t < sizeof(tg) / sizeof(tg[0]); t++) {
+            for (int same_tag = 0; same_tag < 2; same_tag++) {
+                bool ecs = strcmp(tg[t].dir, "$ECS-SUBNET") == 0;
+                snprintf(text, sizeof(text), "$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n%s-TAG foo 192.0.2.0/24\n%s-TAG bar 198.51.100.0/24\n"
+                         "%s %s\n%s\n%s %s\n%s\n",
+                         ecs ? "$ECS-SUBNET" : "$LOCATION", ecs ? "$ECS-SUBNET" : "$LOCATION", tg[t].dir, tg[t].tag_a, tg[t].rr_a, tg[t].dir,
+                         same_tag ? tg[t].tag_b : "bar", tg[t].rr_b);
+                zt_load(&z, text);
+                ASSERT_PARSED(&z);
+                assert(build_zone_index(&z.arena, true) == 0);
+                int vrc = validate_zone_pdns_types(&z.arena, &pe, why, sizeof(why));
+                if (vrc != (same_tag ? -1 : 0)) fprintf(stderr, "singleton tags %s %s/%s same_tag=%d: rc %d (%s)\n", tg[t].dir, tg[t].tag_a, tg[t].tag_b, same_tag, vrc, why);
+                assert(vrc == (same_tag ? -1 : 0));
+                if (same_tag) assert(strstr(why, "multiple RRs of singleton type"));
+                zt_free(&z);
+            }
+        }
     }
 
     /* 5. a character-string of more than 255 octets is counted (karicheck warns); 255 octets are fine */

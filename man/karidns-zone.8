@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-12-06" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-11" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -980,16 +980,34 @@ again.) The role gets \fBSELECT, INSERT, UPDATE, DELETE\fR on \fBdomains\fR,
 \fBrecords\fR and \fBdomainmetadata\fR; \fBSELECT\fR on every \fBkaridns_*\fR
 table and \fBINSERT, UPDATE, DELETE\fR on the zone tables
 (\fBkaridns_domain_views\fR, \fBkaridns_record_tags\fR,
-\fBkaridns_record_tinydns\fR, \fBkaridns_zone_tagdefs\fR); what the change log
-and the reload requests need (\fBINSERT, DELETE\fR on \fBkaridns_changes\fR and
-\fBkaridns_reload_requests\fR, because the triggers run with the rights of the
-writer); \fBUSAGE\fR on the sequences. For \fBcryptokeys\fR all rights are
-revoked and only the \fBcolumn\fR privilege \fBSELECT (domain_id)\fR is granted
-(the importer asks whether a zone has keys, to warn that unsigned data makes the
-loader refuse a zone with keys): \fBthe role can never read
-\fBcryptokeys.content\fB\fR, the private keys. Authentication is yours: a UNIX
-socket with peer authentication for the user who runs the tool is the simplest;
-put the connection string in a file of mode 0600:
+\fBkaridns_record_tinydns\fR, \fBkaridns_zone_tagdefs\fR). It has \fBno right to
+write the change log\fR: the triggers that write \fBkaridns_changes\fR and
+\fBkaridns_zone_state\fR and prune \fBkaridns_changes\fR and
+\fBkaridns_reload_requests\fR run as the owner of the tables, so the role only
+reads them (a writer that could write the log could fake a change the loader
+then sees, or hide one; a run of the script takes back the \fBINSERT\fR,
+\fBUPDATE\fR, \fBDELETE\fR and \fBTRUNCATE\fR on \fBkaridns_changes\fR, the
+\fBDELETE\fR on \fBkaridns_reload_requests\fR and the sequence of
+\fBkaridns_changes\fR that versions before 0.7 granted). For \fBimport
+\-\-reload\fR it has \fBINSERT (zone, force)\fR on
+\fBkaridns_reload_requests\fR, the \fBcolumns\fR the tool sets and no more (not
+\fBgeneration\fR or \fBrequested_at\fR: a forged generation would stall every
+loader). For the history of a zone (\fBimport\fR and \fBapply\fR write one
+version in the transaction of the change) it has \fBINSERT\fR on
+\fBkaridns_zone_version_rrsets\fR and \fBINSERT\fR on
+\fBkaridns_zone_versions\fR for every column but \fBid\fR and \fBat\fR (a
+trigger gives a version the next number of its zone, the name of its principal
+and the session user as \fBdb_role\fR); only the owner's prune trigger deletes
+versions. On PostgreSQL 17 and later it has \fBMAINTAIN\fR on \fBrecords\fR, so
+that \fBimport\fR can run \fBANALYZE records\fR after a large
+import. \fBUSAGE\fR on the sequences of the tables it inserts into. For
+\fBcryptokeys\fR all rights are revoked and only the \fBcolumn\fR privilege
+\fBSELECT (domain_id)\fR is granted (the importer asks whether a zone has keys,
+to warn that unsigned data makes the loader refuse a zone with keys): \fBthe
+role can never read \fBcryptokeys.content\fB\fR, the private
+keys. Authentication is yours: a UNIX socket with peer authentication for the
+user who runs the tool is the simplest; put the connection string in a file of
+mode 0600:
 .PP
 .RS 2
 .nf
