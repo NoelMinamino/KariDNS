@@ -1407,7 +1407,7 @@ int main(void) {
             CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, gh[0]) == 0);
             const uint64_t rid0 = m.u.fetch_req.request_id;
             CHECK(!ch_next(&fetchc, &m, 300));                                          /* (the others wait: the size of a zone of the list is not known yet) */
-            const uint64_t sc0 = atomic_load(&db_ingest_test_warm_scan);
+            const uint64_t sc0 = atomic_load(&db_ingest_test_warm_scan), hs0 = atomic_load(&db_ingest_test_warm_scan_hot);
             kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
             kdb_enc_u64(&e, 1, 11); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
             kdb_enc_end(&e);
@@ -1429,11 +1429,11 @@ int main(void) {
             }
             for (int i = 0; i < 100 && !dbreg_lookup_entry("default", gp[GP - 1]); i++) usleep(50000);
             CHECK(!ch_next(&fetchc, &m, 1000));                                         /* (the hot items still wait; the ingest thread makes its passes meanwhile) */
-            const uint64_t scan = atomic_load(&db_ingest_test_warm_scan) - sc0;
+            const uint64_t scan = atomic_load(&db_ingest_test_warm_scan) - sc0, hscan = atomic_load(&db_ingest_test_warm_scan_hot) - hs0;
             printf("  %d hot zones waiting, %d pinned behind them: %d read (%d wrong), %llu entries looked at or moved by the takes and the passes\n", GH, GP, gotp, badp,
                    (unsigned long long)scan);
             CHECK(gotp == GP && badp == 0 && dbreg_lookup_entry("default", gp[GP - 1]) != NULL);
-            CHECK_MSG(scan == 0, "the takes and passes looked at or moved %llu entries of the warm list (%d hot zones waiting)", (unsigned long long)scan, GH);
+            CHECK_MSG(hscan == 0, "the takes and passes looked at or moved %llu hot entries of the warm list (%llu in all, %d hot zones waiting)", (unsigned long long)hscan, (unsigned long long)scan, GH);
             send_zone(f[0], &e, 0, gh[0], 3, rid0, 74000);
             int goth = 1, orderh = 0;
             for (; goth < GH; goth++) {

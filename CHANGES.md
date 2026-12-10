@@ -448,7 +448,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     write of a full table with its log and counter (`store.reserve.refused`) instead of an `mmap()` of 0 bytes (`EINVAL`); `store.reserve.zones` reports the zones the rounded reserve holds.
   - `dns_db_store.c`: an attach whose zone id was read earlier (the retry after STALE, an attach by name with a given id) compares the name of the record, not only its length: a cell reused by
     another zone is no "damaged" image of this one.
-  - `dns_db_ingest.c`: a take from the warm list (hot list, pinned zones) moves no entries (was a move of the whole list per take).
+  - `dns_db_ingest.c`: the takes from the warm list (hot list, pinned zones) are amortized O(1) (was a move of the whole list per take).
   - `karidns-dbloader`: `signer-wait no` holds nothing under the store protocol (the zones of the signer were still put off and sent with `KDB_EF_HOLD`); a summary fetch refuses what the body
     refuses (cryptokeys without `PRESIGNED=1`, a metadata the conversion refuses such as `ENABLE-LUA-RECORDS=1`, an unknown or unusable `X-KARIDNS-PROFILE`).
   - Registry, warm list, scrub: a primary of the store that is in memory and turns secondary (or another kind the store does not keep) leaves the attach table and the
@@ -463,16 +463,16 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     window instead of "no such zone", no detach, eviction or image-loss path takes the waiting element, and an UPDATE of the old entry in the window is told to try again; the test counter of
     the warm list counts what the queue compaction and the drop at the high water mark look at or move (the O(1) checks could not fail before); the scrub test's first writer keeps its change
     until the scrub waits for the writer mutex (a handshake, not a fixed 150 ms); the drop of the hot items merges the kept ones into the other queue in place (no copy of the queue).
-  - A database primary that becomes a secondary (`domains.type` NATIVE/MASTER -> SLAVE; EXTRA-1, P1-B): the new secondary starts with a copy of the data the primary served (its SOA's
+  - A database primary that becomes a secondary (`domains.type` NATIVE/MASTER -> SLAVE): the new secondary starts with a copy of the data the primary served (its SOA's
     serial and timers, the expire clock from the change, a refresh at once), so the zone is answered throughout (before: an empty secondary, no answer until the first transfer, and with
     the store not even a refresh); the old entry is closed to UPDATEs first (an UPDATE that holds it or comes after the copy puts the commit off and the copy is made again).  Its first
     refresh asks for the whole zone and takes it whatever its serial: the masters' serial may be smaller than the primary's (RFC 1982 compares serials of one history only; before, an AXFR
     of a smaller serial was refused as "behind" for ever).  With the store the copy is kept as the secondary's (key and identity of the SLAVE, state flag `XFR_SF_ANY_SERIAL`), so a restart
     before the first transfer answers from it and still takes the masters' smaller serial; the flag goes with that transfer.  `store none`: the same in memory.  A catalog consumer gets no copy.
-  - A zone of the store that a zone of karidns.conf or a catalog member hid and that is shown again goes back into the attach table (EXTRA-2; before: in memory, found by no query, every query
+  - A zone of the store that a zone of karidns.conf or a catalog member hid and that is shown again goes back into the attach table (before: in memory, found by no query, every query
     parked for an attach the registry answered "resident"); no room: it leaves memory and is attached from its record when asked.  A zone of the store that a catalog member hid is never put
     in the index of the heap directory when the member goes (it was reachable there after a delete freed it).  The drops of the store defer an element that a bug queued for the heap index
-    (logged, counted) instead of freeing it under the queue.  `karidns-dbloader` stream: a MANIFEST or CHANGES entry whose source id is not above 0 is refused (db-store#2).
+    (logged, counted) instead of freeing it under the queue.  `karidns-dbloader` stream: a MANIFEST or CHANGES entry whose source id is not above 0 is refused.
   - Hardening of the same changes: a ZONE_BEGIN or ZONE_HOLD whose source id is not above 0 is refused too (and a negative id in ZONE_FAILED or ZONE_DELETE), and the loader does not offer
     such a zone; the zones it skips for that are counted in the `skipped` of MANIFEST_END and in the line of the pass.  The commit of a secondary that has a copy of its primary's data
     compares the publication order of the version that was copied, not its address (a freed version's address can come back); the copy is held to the same rules and limits as a stored

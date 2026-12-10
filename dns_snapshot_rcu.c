@@ -6607,9 +6607,11 @@ static void store_unhide_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     const dbdir_ops_t *ops = dbdir();
     if (!ops || ops->attach_get(z->zid) == z) return;           /* (a catalog member that hid it did not take it out: dbreg_hide_by_catalog_locked()) */
     if (ops->attach_reserve(1) && ops->attach_put(z)) return;
+    char nm[DNS_NAME_TEXT_SIZE];                                 /* (round 3 review, B1: the detach can free z at once when no retire node can be made, so the log reads a copy) */
+    snprintf(nm, sizeof nm, "%s", z->name);
     if (store_detach_x_locked(rv, z, true, true)) {
         syslog(LOG_WARNING, "[Store] zone '%s' (view '%s') is shown again, but the table of attached zones has no room: it was taken out of memory and is attached from the store when a query asks",
-               z->name, rv->name);
+               nm, rv->name);
         return;
     }
     z->shadowed = true;
@@ -6655,7 +6657,10 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t
             const bool unhide = !sh && z->shadowed;
             z->shadowed = sh;
             z->shadow_by = by_cfg ? DBREG_SH_CONFIG : by_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
-            if (unhide && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) store_unhide_locked(rv, z);
+            if (unhide && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) {
+                store_unhide_locked(rv, z);                              /* (B1: z may be freed now; a zone of the store never enters the list) */
+                continue;
+            }
             if (!sh && !(z->kind & ZDIR_K_STORED)) list[n++] = z;       /* (0.7 S3: a zone of the store is not in the directory's index: the lookup asks the store) */
         }
     }

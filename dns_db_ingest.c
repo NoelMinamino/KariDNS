@@ -364,7 +364,7 @@ typedef struct {
   /* D1a milestone 4: the zones to read before a query asks (pins, apexes, the hot list).  The list is two queues in the order the items came (seq): the hot items, which are taken from
    * their head only when they can be read, and the others, which do not wait for them; the head of the list is the head with the lower seq.  A take is O(1) and moves nothing (round 3
    * ingest-stream#1 and its review: before, one array, and a take behind hot items that waited scanned them and moved the shorter side) */
-  struct ing_warmq { struct ing_warm { char view[PARK_VIEW_MAX + 1]; char zone[PARK_ZONE_MAX + 1]; bool hot; uint64_t seq; } *a; size_t h, n, c; } wq_hot, wq_cold;
+  struct ing_warmq { struct ing_warm { char view[PARK_VIEW_MAX + 1]; char zone[PARK_ZONE_MAX + 1]; bool hot; uint64_t seq; } *a; size_t h, n, c; bool hot; } wq_hot, wq_cold;
   size_t nwarm;                           /* the items of both queues */
   uint64_t warm_seq;
   uint32_t hot_issued;                     /* the zones of the hot list asked for so far (their rank, see fetch_complete()) */
@@ -411,9 +411,12 @@ static void fetch_drop(ing_t *g);
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int db_ingest_test_validate_oom;    /* the next n checks of a zone's image have no memory (zone_image_validate_ex() -2) */
 _Atomic uint64_t db_ingest_test_warm_scan;   /* round 3 ingest-stream#1 and review M2: the items of the warm list a take looked at or moved besides the one it took (0: the takes are O(1)) */
+_Atomic uint64_t db_ingest_test_warm_scan_hot;   /* review B2: the part of it that the hot items cost (warm_drop_hot(), the compaction of the hot queue); the cold queue's compaction (a pinned zone that waits at its end for a free place) is not in it */
 #define WARM_SCAN(n) atomic_fetch_add_explicit(&db_ingest_test_warm_scan, (uint64_t)(n), memory_order_relaxed)
+#define WARM_SCAN_HOT(n) atomic_fetch_add_explicit(&db_ingest_test_warm_scan_hot, (uint64_t)(n), memory_order_relaxed)
 #else
 #define WARM_SCAN(n) ((void)0)
+#define WARM_SCAN_HOT(n) ((void)0)
 #endif
 static void fetch_fail_all(ing_t *g, const char *why);
 
@@ -4618,6 +4621,7 @@ static void fetch_expire(ing_t *g) {
  * taken: a constant per take).  false: no memory */
 static bool warmq_push(struct ing_warmq *q, const struct ing_warm *it) {
   if (q->h > 0 && q->h + q->n == q->c && q->h >= q->c / 2) {
+    if (q->hot) WARM_SCAN_HOT(q->n);
     WARM_SCAN(q->n);                                     /* (round 3 review, Low 2: what the counter of the tests sees moved, as every other look at or move of an item that is not taken) */
     memmove(q->a, q->a + q->h, q->n * sizeof(*q->a));
     q->h = 0;
@@ -4681,6 +4685,7 @@ static void warm_drop_hot(ing_t *g) {
     }
   }
   g->nwarm -= hq->n - k;
+  WARM_SCAN_HOT(hq->n + (k ? cq->n + k : 0));
   WARM_SCAN(hq->n + (k ? cq->n + k : 0));               /* (once at the mark: the hot items looked at, and what the merge moves) */
   /* the kept ones join the other queue in the order of the list (a merge by seq, once at the mark): in place (round 3 review, Nit 1: no copy of the other queue), the queue at the start of its
    * array and k more slots, then from the tail, the greater seq first (the seqs are unique: the order is the one a merge from the head gives) */
@@ -6169,6 +6174,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   static struct ing_wq *s_wq;
   static struct ing_lq *s_lq;
   memset(g, 0, sizeof(*g));
+  g->wq_hot.hot = true;
   if (!s_wq) s_wq = calloc(ING_WQ_MAX, sizeof(*s_wq));       /* (NULL: nothing can wait, a request that cannot be made is refused) */
   g->wq = s_wq;
   if (!s_lq) s_lq = calloc(ING_LQ_MAX, sizeof(*s_lq));       /* (NULL: a lookup that finds no place is dropped) */
