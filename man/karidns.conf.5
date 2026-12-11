@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-10" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-11" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -699,7 +699,10 @@ key the NOTIFY is signed with. It applies to secondary zones only.
 the last successful transfer, or earlier when the server it transfers from
 returned a shorter EDNS EXPIRE value, RFC 7314), keep answering from the stale
 data (with EDE 3, Stale Answer). With \fBno\fR such queries get SERVFAIL with
-EDE 24 (Invalid Data, RFC 8914 \[u00A7]4.25).
+EDE 24 (Invalid Data, RFC 8914 \[u00A7]4.25). Outbound zone transfers (AXFR,
+IXFR, Extended AXFR) of the zone follow the same decision: refused with SERVFAIL
++ EDE 24 when queries are, sent (with EDE 3 in the first message) while the
+stale data is served.
 .TP 8
 \fBsecondary\-stale\-max <duration>;\fR
 \fIDefault:\fR \fB0\fR (no limit)
@@ -2831,6 +2834,21 @@ word. Servers that run side by side need a \fBsocket\fR each: without it every
 one binds \fB/var/run/karidns/control.sock\fR, and the last one to start takes
 the path over.
 .PP
+\fBConnections.\fR At most 64 control connections are open at once (every state:
+waiting for the challenge answer, authenticated, a \fBreload\fR waiting for the
+database loader). A connection beyond that is closed at once, before the
+challenge, and the log says \fB[Control] 64 control connections are open (the
+most there can be): a new connection was closed at once\fR (WARNING, at most
+once a second); \fBkarictl\fR says \fBFailed to receive challenge\fR (exit
+status 1). A connection is closed after 5 s without a correct answer to the
+challenge and after 15 s without a command. When the process has no free
+descriptor (\fBEMFILE\fR / \fBENFILE\fR) the control socket is not read for 10
+ms at a time, as the TCP listeners are, and the log says \fB[Control] cannot
+accept a control connection: ...\fR (review of 2026-12-11, R2-2: the connections
+were not capped, and a client of the socket could hold descriptors up to
+\fBRLIMIT_NOFILE\fR, which the TCP clients, the broker's connections and the
+database loader share).
+.PP
 \fBRestricted control keys (\fBkeys { }\fB).\fR \fBkarictl\fR can be given a key
 that may run only some commands, for example for a web tier that has to show the
 status of the zones and reload one zone but must never stop the server. The keys
@@ -3693,6 +3711,13 @@ last retransmission (\fBnotify\-retries\fR, \fBnotify\-retry\-interval\fR,
 answer to a signed NOTIFY does not verify: no TSIG, BADSIG, BADKEY, BADTIME), is
 made once more over TCP. A bad UDP answer starts the TCP attempt at once, the
 remaining retransmissions are not waited for.
+.IP \(bu 2
+\fBAnswers that match nothing.\fR An answer to a NOTIFY (QR=1, opcode NOTIFY) is
+matched by its ID, its question and its source against the NOTIFY messages that
+wait for one (RFC 1996 \[u00A7]3.6). While none waits, a worker drops such a
+datagram at once; otherwise the control thread takes at most 64 of them each
+time it wakes up, so a flood of forged answers does not hold up \fBkarictl\fR, a
+reload or the housekeeping (review of 2026-12-11, R2-9).
 .PP
 The exchange is one DNS message each way with the two-octet length in front (RFC
 1035 section 4.2.2). It has \fBnotify\-tcp\-timeout\fR seconds (default 15,
@@ -8087,16 +8112,33 @@ answers SERVFAIL there too), a query with RD=0 (a resolver asking an
 authoritative server) gets the chain up to that zone with NOERROR and no EDE
 (BIND does not chase it either), and the glue of a delegation, MX, SRV or NS
 target (\fBadditional\-from\-auth yes\fR) is left out; when it serves stale, its
-data is used and the answer carries EDE 3. While a secondary is expired the log
-has lines with the fixed prefix \fB[Zone] secondary\-expired:\fR and a stable
-event token (an interface for log monitors; the rest of the line may gain
-fields): \fBexpired\fR (WARNING, when the deadline passes, \fBexpired while
-stopped\fR at a restore), \fBstill\-expired\fR (WARNING, every hour),
-\fBstale\-limit\fR (ERROR, once, when \fBsecondary\-stale\-max\fR is reached),
-\fBrefreshed\fR (NOTICE, the first successful refresh after it), and
-\fBsummary\fR (WARNING, hourly, instead of the per-zone hourly lines when more
-than 20 zones are expired). At most 20 event lines a minute; the others are
-counted in the next summary (\fBN event line(s) suppressed\fR).
+data is used and the answer carries EDE 3. A zone transfer out of an expired
+secondary (AXFR, IXFR including the up-to-date SOA answer and the AXFR-style
+fallback, Extended AXFR, over TCP; an IXFR over UDP is answered by the query
+path) follows the same rule as a query (review of 2026-12-11, R2-1): while the
+zone is answered from its stale data the transfer is made and its first message
+carries EDE 3 (counted in \fBsecondary.stale_answers\fR); once queries get
+SERVFAIL (\fBserve\-stale no\fR, or \fBsecondary\-stale\-max\fR passed) the
+transfer gets the one error message of RFC 5936 \[u00A7]2.2, SERVFAIL without AA
+and EDE 24, and none of the zone's records (\fBxfer\-out\fR log: \fBrequest
+denied: the zone has expired\fR). The RFC 7314 EXPIRE value of an expired zone
+is 0, so a KariDNS downstream (\fBrequest\-expire yes\fR, the default) takes
+such a stale copy as expired at once and its own \fBserve\-stale\fR /
+\fBsecondary\-stale\-max\fR apply; a downstream that sends no EXPIRE option
+(\fBrequest\-expire no\fR, or a server that never sends it) takes the stale copy
+as fresh and starts a full SOA EXPIRE timer, so along such a chain stale data
+can be served longer than \fBsecondary\-stale\-max\fR (use \fBserve\-stale no\fR
+or a short \fBsecondary\-stale\-max\fR on a secondary that feeds such
+servers). While a secondary is expired the log has lines with the fixed prefix
+\fB[Zone] secondary\-expired:\fR and a stable event token (an interface for log
+monitors; the rest of the line may gain fields): \fBexpired\fR (WARNING, when
+the deadline passes, \fBexpired while stopped\fR at a restore),
+\fBstill\-expired\fR (WARNING, every hour), \fBstale\-limit\fR (ERROR, once,
+when \fBsecondary\-stale\-max\fR is reached), \fBrefreshed\fR (NOTICE, the first
+successful refresh after it), and \fBsummary\fR (WARNING, hourly, instead of the
+per-zone hourly lines when more than 20 zones are expired). At most 20 event
+lines a minute; the others are counted in the next summary (\fBN event line(s)
+suppressed\fR).
 .IP \(bu 2
 \fBStatus.\fR \fBkarictl zonestatus <zone>\fR of a secondary (of karidns.conf, a
 catalog member or a database secondary) adds \fBStore: copy serial N, B bytes,

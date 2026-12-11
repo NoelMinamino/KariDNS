@@ -350,6 +350,7 @@ typedef struct {
 } notify_pending_t;
 
 static notify_pending_t g_notify_pending[NOTIFY_PENDING_MAX];
+_Atomic int g_notify_pending_count = 0;   /* (R2-9) the slots of g_notify_pending with used set (dns_dynamic_update.h) */
 /* notify-rate (the control thread only): the budget of first NOTIFY messages in this second, and the rate of the configuration last used */
 static xfr_rl_t g_notify_rl;
 static uint32_t g_notify_rate = XFR_RATE_DEFAULT;
@@ -431,7 +432,15 @@ static void sockaddr_to_text(const struct sockaddr_storage *ss, char *buf, size_
 }
 
 /* A slot that is free again does not keep the TSIG secret */
+/* (R2-9) one used slot fewer; never below 0, so a count that went wrong cannot make udp_one() drop every NOTIFY answer for good */
+static void notify_count_dec(void) {
+  int c = atomic_load_explicit(&g_notify_pending_count, memory_order_relaxed);
+  while (c > 0 && !atomic_compare_exchange_weak_explicit(&g_notify_pending_count, &c, c - 1, memory_order_release, memory_order_relaxed)) {
+  }
+}
+
 static void notify_slot_release(notify_pending_t *p) {
+  if (p->used) notify_count_dec();
   p->used = false;
   OPENSSL_cleanse(p->key_secret, sizeof(p->key_secret));
 }
@@ -756,6 +765,8 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   notify_pending_t tmp;
   bool tracked = slot != NULL;
   if (!slot) slot = &tmp; /* 表が一杯: 1回だけ送る */
+  /* (R2-9) a slot of the table that is made again is counted again when it is used; tmp is not in the table (and not set yet) */
+  if (tracked && slot->used) notify_count_dec();
   memset(slot, 0, sizeof(*slot));
   slot->id = (uint16_t)(arc4random() & 0xFFFF);
   uint8_t *req = slot->pkt;
@@ -818,6 +829,7 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
     return false;
   }
   slot->used = tracked;
+  if (tracked) atomic_fetch_add_explicit(&g_notify_pending_count, 1, memory_order_release);   /* (R2-9: before the message goes out, so a worker sees it when the answer comes) */
   if (!tracked || (room && xfr_rl_take(&g_notify_rl, rate, now))) {
     slot->sends = 1;
     slot->next_time = now + slot->interval;

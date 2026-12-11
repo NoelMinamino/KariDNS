@@ -347,7 +347,9 @@ export function soaSerial(content) {
   return m ? Number(m[1]) : null;
 }
 
-const SOA = (Z) => `(SELECT r.content FROM ${Z}records r WHERE r.domain_id = d.id AND upper(r.type) = 'SOA' ORDER BY r.id LIMIT 1)`;
+// the SOA of the zone as the loader and the signer read it (dns_db_pgsql.c PG_SW_RULE, signer/lib/db_*.js catchUp()): an enabled row at the apex.  A disabled row, or an SOA of another name, is not served and has
+// no serial of the zone (review of 2026-12-11 R1-9: the first row by id was taken, so the serial and waiting_for_signer followed a row nobody answers with)
+const SOA = (tx, Z) => `(SELECT r.content FROM ${Z}records r WHERE r.domain_id = d.id AND r.type = 'SOA' AND lower(r.name) = lower(d.name) AND ${enabled(tx, 'r.disabled')} ORDER BY r.id LIMIT 1)`;
 const META = (Z, kind) => `EXISTS (SELECT 1 FROM ${Z}domainmetadata m WHERE m.domain_id = d.id AND upper(m.kind) = '${kind}' AND m.content = '1')`;
 const noDot = (n) => (n.endsWith('.') ? n.slice(0, -1) : n);
 
@@ -368,7 +370,7 @@ export async function listZones(tx, schema, { names, prefix, contains, kind, sig
   if (kind) w.push(`d.type = ${q.add(kind)}`);
   if (signed === true) w.push(`(${META(Z, 'PRESIGNED')} OR ${META(Z, 'X-KARIDNS-SIGNER')})`);
   if (signed === false) w.push(`NOT (${META(Z, 'PRESIGNED')} OR ${META(Z, 'X-KARIDNS-SIGNER')})`);
-  const rows = await tx.all(`SELECT d.id, d.name, d.type, d.catalog, ${SOA(Z)} AS soa, ${META(Z, 'PRESIGNED')} AS presigned, ${META(Z, 'X-KARIDNS-SIGNER')} AS signer
+  const rows = await tx.all(`SELECT d.id, d.name, d.type, d.catalog, ${SOA(tx, Z)} AS soa, ${META(Z, 'PRESIGNED')} AS presigned, ${META(Z, 'X-KARIDNS-SIGNER')} AS signer
                                FROM ${Z}domains d WHERE ${w.join(' AND ')} ORDER BY d.name LIMIT ${q.add(limit + 1)}`, q.params);
   return rows.map((r) => ({ ...zoneRow(r), raw: r.name }));
 }
@@ -380,7 +382,7 @@ export async function zoneId(tx, schema, zone) {
 // one zone with what the info document shows; undefined when there is no such zone (or, on PostgreSQL, the principal may not see it)
 export async function getZone(tx, schema, zone) {
   const Z = tx.z(schema);
-  const r = await tx.get(`SELECT d.id, d.name, d.type, d.master, d.catalog, d.account, d.notified_serial, ${SOA(Z)} AS soa, ${META(Z, 'PRESIGNED')} AS presigned, ${META(Z, 'X-KARIDNS-SIGNER')} AS signer
+  const r = await tx.get(`SELECT d.id, d.name, d.type, d.master, d.catalog, d.account, d.notified_serial, ${SOA(tx, Z)} AS soa, ${META(Z, 'PRESIGNED')} AS presigned, ${META(Z, 'X-KARIDNS-SIGNER')} AS signer
                             FROM ${Z}domains d WHERE d.name IN ($1, $2)`, zoneNames(zone));
   if (!r) return undefined;
   const z = { ...zoneRow(r), master: r.master ?? null, account: r.account ?? null, notified_serial: r.notified_serial ?? null };

@@ -38,6 +38,11 @@ int notify_wait_done(const char *view, const char *zone, int *tries);       /* t
 #endif
 void notify_retransmit_due(time_t now);
 void notify_handle_response(const uint8_t *msg, size_t len, const struct sockaddr *from);
+/* Review of 2026-12-11, R2-9: the NOTIFY messages in the table of pending ones (sent, or held by notify-rate, and not answered or given up yet).  Written by the
+ * control thread only; a UDP worker reads it (one atomic load) and drops an answer to a NOTIFY (QR=1, opcode 4) while it is 0 instead of handing it to the
+ * control thread: nothing could match it (notify_handle_response() matches the ID, the QNAME and the source against the table, RFC 1996 §3.6). */
+#include <stdatomic.h>
+extern _Atomic int g_notify_pending_count;
 
 /* NOTIFY over TCP (`tcp-only yes` in a `server` statement, and the retry after the UDP attempts; BIND 9.20 notify_send_toaddr() /
  * notify_done()): the exchange runs in a thread of its own over a connection of the connect broker.  notify_tcp_roundtrip() is the exchange on

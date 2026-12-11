@@ -13,6 +13,9 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **Zone transfers out of an expired secondary follow the query rule** (review of 2026-12-11, R2-1): a downstream secondary that
+  transferred from an expired KariDNS secondary with `serve-stale no` (or past `secondary-stale-max`) now gets SERVFAIL + EDE 24 instead
+  of the expired zone, as its queries did; with `serve-stale yes` (the default) and no `secondary-stale-max` nothing changes.
 - **WebAdmin: `POST /auth/password` replaces the session, and `all` defaults to `true`** (0.7 review round 3, PR 5): the session that changes the password is
   replaced by a new one, as the TOTP confirmation does (the answer has the new `csrf` and `expires_at` and a `Set-Cookie`; a script that kept its cookie and CSRF token
   across the call must take the new ones), and the other sessions of the person end unless the request says `"all": false` (the GUI sends what its box says,
@@ -401,6 +404,27 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   n RRsets; a rollback may restore 50,000), and the RRsets a refused change set names with a search per diff entry
   (n^2). Any principal with a grant could hold the one event loop for minutes with a rollback dry run (a rollback of
   4,000 RRsets: 104 s before, about 2 s now). Both now look the RRset up in a map made once per request.
+- **An expired secondary is not transferred out when it is not answered from** (review of 2026-12-11, R2-1): the SOA EXPIRE
+  check (RFC 1034 §4.3.5) was made for queries only, so a client that `allow-transfer` admits got the whole zone of an expired
+  secondary by AXFR or IXFR over TCP (also an Extended AXFR, a catalog member) while every query for it got SERVFAIL + EDE 24. A
+  transfer now follows the decision of a query (one function, `serve-stale` and `secondary-stale-max`): it is refused with SERVFAIL
+  and EDE 24 (RFC 5936 §2.2: one error message, no records) once queries are, and made with EDE 3 in its first message while the stale
+  data is served.
+- **Control connections are capped** (review of 2026-12-11, R2-2): the control socket accepted any number of connections, and a client
+  of the socket (root, the run user, an `allow-group` member with a restricted key) that kept them busy held descriptors up to
+  `RLIMIT_NOFILE`, which the TCP clients, the broker's connections and the database loader share; at `EMFILE` the control thread spun on
+  the socket. At most 64 control connections are open now (one more is closed at once, logged at most once a second), and at
+  `EMFILE` / `ENFILE` the socket is paused for 10 ms as the TCP listeners are.
+- **Forged NOTIFY answers no longer hold the control thread** (review of 2026-12-11, R2-9 and R2-10): every UDP datagram with QR=1 and
+  opcode NOTIFY was handed to the control thread, which read them until none was left, so a flood of forged answers kept `karictl`, SIGHUP
+  and the 1 s housekeeping waiting. A worker now drops such a datagram while no NOTIFY of this server waits for its answer, and the
+  control thread takes at most 64 a wake-up. Router 0 reads the queue of outgoing NOTIFY messages at most as much a turn as any other of
+  its queues (it read it to the end, ahead of the queries and the answers).
+- **Signer: a locked database no longer stops the whole process** (review of 2026-12-11, R4-8): the SQLite3 connection of `karidns-signer` waited for a lock of
+  another process (`karidns-zone apply` holds the write lock for a whole zone) with `busy_timeout = 10000` inside SQLite, which blocks the one thread of Node.js:
+  for up to 10 s no timer ran and no signal (SIGTERM, SIGHUP) was handled. The signer now waits 50 ms at a time and the rest of the 10 s with timers in between, as the
+  WebAdmin does since review round 3 (js-server#2); the helper (`retryBusy()`) moved to `node/lib/sqlite.js` and both use it. Nothing changes when the lock is free; a
+  lock that is not let go within 10 s is the same error as before.
 
 ### New features
 
@@ -454,6 +478,28 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **Loader: `signer-wait no` releases the zones that wait for the signer at once** (review of 2026-12-11, R1-1): after `karictl reconfig` changed only
+  `signer-wait yes` to `no`, the loader saw no change of the database sources and made no pass, so the zones it held for the signer stayed on the list of waiting zones
+  and the Backend went on serving their old signed versions until something in the database changed again (`karictl dbstatus` still said they wait, and the
+  "stuck" warning followed an hour later). Operators now see `signer-wait is no now: reading the N zone(s) that waited for karidns-signer` in the log, the held zones are read as
+  they are in the database, and the list is empty. The other settings that `cfg_load_equal()` leaves out (`auto-reload`, `poll-interval`, `coalesce`, the server id, the thread
+  count, `bulk-threshold`, directory-only mode) are read from the current configuration by every pass and hold no state of the old value; `signer-wait no` to `yes` needs no pass
+  (zones that change afterwards are held as a change arrives).
+- **One rule for the signer's metadata, the apex SOA and the end of the change log in every copy** (review of 2026-12-11, R1-9, R1-10, R5-1, R5-2):
+  - R1-10: a zone is the signer's when it has the metadata `X-KARIDNS-SIGNER` with the kind in any case and the value exactly `1`. The loader also took ` 1 ` (blanks around
+    the value), which the signer, the WebAdmin and `karidns-zone` never read as the signer's, so the loader held such a zone for the signer for ever; the SQLite3 side of
+    the signer and the view `karidns_signer_monitor` (both databases) took only the kind in upper case. A zone that has a value with blanks is no longer held. **Schema:** the view
+    `karidns_signer_monitor` is made again by `db/karidns_ext.sqlite3.sql` / `db/karidns_ext.pgsql.sql` (apply it again; without it the view keeps the old kind rule and the
+    other parts work).
+  - R1-9: the WebAdmin read the serial of a zone (`serial` of the zone list and of `GET .../zones/{zone}`, and so `waiting_for_signer`) from the first SOA row by id, disabled or not and
+    of any name. It is now the enabled SOA at the apex, as the loader and the signer read it; a zone without one has no serial.
+  - R5-1, R5-2: the SQLite3 `changes_since()` of the loader and `changesSince()` of the signer reported no gap when nothing followed the cursor and the log had been emptied (or
+    belonged to another database), so the zones changed meanwhile were not looked at before the next change. They report the gap as `changes_page()` did (the signer scans all
+    zones once, and its cursor goes down to the end of the log). PostgreSQL keeps its documented heuristic (a pruned log is seen by its first seq; an emptied log is not).
+- **Loader: releasing many held zones is linear** (review of 2026-12-11, R1-2): the list of the zones that wait for the signer is an array in the order of the domain ids, and
+  the loader moved its tail for every zone it let go. A mass release (a reload of everything, `signer-wait no`, or a signer that finished 100,000 zones) in the order of the ids moved about
+  160 GB on the thread of the loader, which serves no reload meanwhile. A zone let go is now marked and the list is compacted once (at the latest when half of it is marked, and
+  before anything reads the list), so the cost is linear (100,000 zones: milliseconds).
 - **Siblings of the 0.7 review round 3 (PRs 448 to 453)**:
   - The singleton rule (one CNAME, DNAME or RESINFO RR for a name) compared the `$LOCATION-TAG` / `$ECS-SUBNET-TAG` names of two RRs with `strcmp()`, while a query,
     the zone image and the lint match a tag without regard to case: `foo` and `FOO` are one tag there, so two different CNAMEs under them were two classes and the zone was

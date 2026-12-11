@@ -13,6 +13,8 @@
 // level security knows who acts.  SQLite3: ONE connection (the zone file with the auth file attached as `auth`), so transactions are run one at a time;
 // the audit triggers of the auth file read the actor row that a writing transaction puts in karidns_auth_actor first and deletes last.
 
+import { BUSY_SLICE_MS, busyOr, isBusy, retryBusy } from '../../node/lib/sqlite.js';
+
 export const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 // a timestamp column as unix milliseconds (pg gives a Date, SQLite3 the text we wrote, or, in the karidns_* tables of the zone file that the signer and the loader
@@ -63,14 +65,8 @@ class SqliteTx {
   async run(sql, params = []) { return { changes: Number(this.stmt(sql).run(...params.map(sqliteParam)).changes) }; }
 }
 
-// SQLITE_BUSY (the primary code of every busy variant): another connection holds the write lock (karidns-zone apply holds one BEGIN IMMEDIATE for a whole zone)
-const isBusy = (e) => (typeof e?.errcode === 'number' ? (e.errcode & 0xff) === 5 : /database is locked/i.test(e?.message ?? ''));
-
-// How long a statement inside a transaction waits for a lock in SQLite itself.  DatabaseSync blocks the whole event loop while it waits, so this is short: the long wait for
-// the write lock is done by tx() in slices that give the loop back (busyMs, the total, is 5 seconds by default)
-const BUSY_SLICE_MS = 50;
-const RETRY_FIRST_MS = 5;
-const RETRY_MAX_MS = 100;
+// A statement inside a transaction waits BUSY_SLICE_MS for a lock in SQLite itself (DatabaseSync blocks the whole event loop while it waits); the long wait for the write lock is done
+// by tx() in slices that give the loop back (retryBusy() of node/lib/sqlite.js, shared with the signer; busyMs, the total, is 5 seconds by default)
 
 export class SqliteBackend {
   constructor({ sqlite, file, authFile, busyMs = 5000 }) {
@@ -137,16 +133,7 @@ export class SqliteBackend {
   // connection, and a request that began in it would read what is not committed.  The wait is a timer, so the process goes on; the wait itself is short, the others hold a
   // shared lock for a moment.)  fn is not run again: nothing has to be undone or repeated.
   async commit() {
-    const t0 = Date.now();
-    for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
-      try {
-        this.db.exec('COMMIT');
-        return;
-      } catch (e) {
-        if (!isBusy(e) || Date.now() - t0 + wait > this.busyMs) throw e;
-      }
-      await this.sleep(wait);
-    }
+    await retryBusy(async () => busyOr(() => { this.db.exec('COMMIT'); }), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms) });
   }
 
   // BEGIN IMMEDIATE once, with no wait inside SQLite: -> { busy: the error } while another connection holds the write lock (karidns-zone apply holds one BEGIN IMMEDIATE for a
@@ -169,13 +156,7 @@ export class SqliteBackend {
   // the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).  A write that waits does not hold the others of its kind back in order, either: each
   // tries again by itself, and the one that finds the lock free goes first.
   async writeTx(opts, fn) {
-    const t0 = Date.now();
-    for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
-      const r = await this.queue(() => this.attempt(opts, fn));
-      if (!r.busy) return r.value;
-      if (Date.now() - t0 + wait > this.busyMs) throw r.busy;
-      await this.sleep(wait);
-    }
+    return retryBusy(() => this.queue(() => this.attempt(opts, fn)), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms) });
   }
 
   tx(opts = {}, fn) {

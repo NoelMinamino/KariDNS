@@ -11,14 +11,14 @@ import { loadSqlite } from '../../node/lib/sqlite.js';
 const sqlite = await loadSqlite();
 const SCHEMA = [new URL('../../tests/db/pdns_schema.sqlite3.sql', import.meta.url), new URL('../../db/karidns_ext.sqlite3.sql', import.meta.url)];
 
-function fresh() {
+function fresh(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-sq-'));
   const file = path.join(dir, 'p.sqlite3');
   const raw = new sqlite.DatabaseSync(file);
   for (const s of SCHEMA) raw.exec(fs.readFileSync(s, 'utf8'));
   raw.exec("INSERT INTO domains (name, type) VALUES ('a.test', 'NATIVE'), ('b.test', 'NATIVE'), ('c.test', 'NATIVE')");
   raw.exec('PRAGMA foreign_keys = ON');
-  const db = new SqliteDb({ file, sqlite, sleepFn: async () => {} });
+  const db = new SqliteDb({ file, sqlite, ...(opts.realSleep ? { busyMs: opts.busyMs } : { sleepFn: async () => {} }) });          // (realSleep: the waits of a busy database are timers)
   db.open();
   return { dir, file, raw, db, done: () => { db.close(); raw.close(); rmDir(dir); } };
 }
@@ -555,8 +555,15 @@ test('the change log: position, new rows only, a pruned log is a gap', async () 
     const g = await t.db.changesSince(2);
     assert.equal(g.gap, true);
     t.raw.exec('DELETE FROM karidns_changes');
-    assert.equal((await t.db.changesSince(4)).gap, false);
+    const emptied = await t.db.changesSince(4);
+    assert.deepEqual([emptied.gap, emptied.cursor], [true, 0], 'the log was emptied below the cursor (R5-2); the cursor goes to its end, so the next look is no gap');
+    assert.equal((await t.db.changesSince(emptied.cursor)).gap, false);
+    assert.equal((await t.db.changesSince(0)).gap, false, 'no cursor: nothing was followed');
     assert.equal(await t.db.changesStart(), 0);
+    t.raw.exec("INSERT INTO karidns_changes (domain_id, changed_at) VALUES (1, 9)");
+    const hi = (await t.db.changesStart()) + 7;
+    assert.equal((await t.db.changesSince(hi)).gap, true, 'a cursor above the highest seq (R5-2)');
+    assert.equal((await t.db.changesSince(hi - 7)).gap, false, 'the log ends at the cursor');
   } finally { t.done(); }
 });
 
@@ -584,5 +591,93 @@ test('locks are the lock file, waiting is a sleep', async () => {
     assert.equal(await t.db.tryLock(1), true);
     await t.db.unlock(1);
     await t.db.waitForChange(5);
+  } finally { t.done(); }
+});
+
+// A process that holds the write lock of the database file (what `karidns-zone apply` does for a whole zone) until its standard input ends.  -> { release() }
+async function lockHolder(file) {
+  const code = `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA busy_timeout = 0'); db.exec('BEGIN IMMEDIATE');
+    console.log('locked'); process.stdin.resume(); process.stdin.on('end', () => { db.exec('ROLLBACK'); process.exit(0); });`;
+  const child = spawn(process.execPath, ['--no-warnings', '-e', code, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = new Promise((resolve) => { child.on('exit', resolve); });
+  await new Promise((resolve, reject) => {
+    child.stdout.once('data', resolve);
+    child.once('error', reject);
+    child.once('exit', () => reject(new Error('the lock holder ended before it had the lock')));
+  });
+  return { release: async () => { child.stdin.end(); await exited; } };
+}
+
+// timer ticks while a promise is pending: a bounded wait for ten ticks of 5 ms (a process that stands still in SQLite gives none, R4-8)
+async function ticksWhile(p) {
+  let ticks = 0;
+  let settled = false;
+  p.then(() => { settled = true; }, () => { settled = true; });
+  const timer = setInterval(() => { ticks++; }, 5);
+  for (let i = 0; i < 400 && ticks < 10 && !settled; i++) await new Promise((r) => { setTimeout(r, 10); });
+  clearInterval(timer);
+  return { ticks, settled };
+}
+
+test('R4-8: a write that waits for the write lock of another process gives the event loop back, and is done once the lock is let go', async () => {
+  const t = fresh({ realSleep: true });
+  let holder;
+  try {
+    const a = id(t.raw, 'a.test');
+    holder = await lockHolder(t.file);
+    const write = t.db.recordSuccess(a, { signedAt: 1, serial: 7, minExpire: 9999, nextDue: 9999, durationMs: 1, generation: 1 });
+    const { ticks, settled } = await ticksWhile(write);      // (with the busy_timeout of 10 s inside SQLite the call above did not return until the lock was lost: no tick, then the error)
+    assert.ok(ticks >= 10, `the timers run while the write waits (${ticks} ticks)`);
+    assert.equal(settled, false, 'the write still waits for the lock');
+    await holder.release();
+    holder = null;
+    await write;
+    assert.equal(t.raw.prepare('SELECT signed_serial AS s FROM karidns_signer_state WHERE domain_id = ?').get(a).s, 7);
+  } finally {
+    if (holder) await holder.release();
+    t.done();
+  }
+});
+
+test('R4-8: a lock that is not let go within busyMs is the busy error, after waits that gave the loop back; the transactions (BEGIN IMMEDIATE) wait the same way', async () => {
+  const t = fresh({ realSleep: true, busyMs: 1500 });
+  let holder;
+  try {
+    const a = id(t.raw, 'a.test');
+    holder = await lockHolder(t.file);
+    for (const op of [() => t.db.markDue([a], 5), () => t.db.insertKeys(a, [{ flags: 257, content: 'k' }])]) {
+      const p = op();
+      const r = p.then(() => 'done', (e) => e.message);
+      const { ticks } = await ticksWhile(r);
+      assert.ok(ticks >= 10, `the timers run while the transaction waits (${ticks} ticks)`);
+      assert.match(await r, /database is locked/);
+    }
+    await holder.release();
+    holder = null;
+    await t.db.markDue([a], 5);                                    // the lock is free: the same call works, and nothing of the failed attempts is left
+    assert.equal(t.raw.prepare('SELECT count(*) AS n FROM cryptokeys').get().n, 0);
+    assert.equal(t.raw.prepare('SELECT next_due AS n FROM karidns_signer_state WHERE domain_id = ?').get(a).n, 5);
+  } finally {
+    if (holder) await holder.release();
+    t.done();
+  }
+});
+
+test('R1-10: the metadata is recognised as the loader, the WebAdmin and karidns-zone read it: the kind without regard to case, the value exactly 1 (getMeta, catchUp, signerZones, the monitoring view)', async () => {
+  const t = fresh();
+  try {
+    const [a, b, c] = ['a.test', 'b.test', 'c.test'].map((n) => id(t.raw, n));
+    t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${a}, 'x-karidns-signer', '1'), (${a}, 'Presigned', '1'), (${b}, 'X-KARIDNS-SIGNER', ' 1 '), (${c}, 'X-KARIDNS-SIGNER', '0')`);
+    assert.deepEqual(await t.db.getMeta(a), { signer: true, presigned: true, nsec3param: null });     // (the kind in lower case: before, the SQLite3 side did not see it)
+    assert.equal((await t.db.getMeta(b)).signer, false, '" 1 " is not the signer\'s');
+    // the same kind twice in two spellings, one row 1 and one 0: any row that is 1 counts whatever the order of the rows (as signerZones, catchUp and the view)
+    t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${c}, 'x-karidns-signer', '1'), (${c}, 'PRESIGNED', '1'), (${c}, 'presigned', '0')`);
+    t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${b}, 'x-karidns-signer', '0'), (${b}, 'X-KARIDNS-SIGNER', '1')`);
+    assert.deepEqual([(await t.db.getMeta(c)).signer, (await t.db.getMeta(c)).presigned, (await t.db.getMeta(b)).signer], [true, true, true]);
+    t.raw.exec(`DELETE FROM domainmetadata WHERE domain_id IN (${b}, ${c})`);
+    t.raw.exec(`INSERT INTO domainmetadata (domain_id, kind, content) VALUES (${b}, 'X-KARIDNS-SIGNER', ' 1 '), (${c}, 'X-KARIDNS-SIGNER', '0')`);
+    assert.deepEqual(await t.db.signerZones([a, b, c]), [{ id: a, name: 'a.test' }]);
+    assert.deepEqual(await t.db.catchUp(), [a], 'a zone of the signer without a state row is due; the others are not the signer\'s');
+    assert.deepEqual(t.raw.prepare('SELECT zone FROM karidns_signer_monitor ORDER BY zone').all().map((r) => r.zone), ['a.test']);
   } finally { t.done(); }
 });

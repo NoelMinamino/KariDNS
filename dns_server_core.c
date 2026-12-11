@@ -3918,7 +3918,9 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             uint8_t flags = req_buf[2];
             if (!__builtin_expect((flags & 0x80) == 0, 1)) {
               /* RFC 1996 §3.6, §4.8: 送った NOTIFY の応答は制御スレッドが照合して再送を止める */
-              if (((flags >> 3) & 0x0F) == 4)
+              /* (review of 2026-12-11, R2-9: only while a NOTIFY waits for its answer: otherwise nothing could match it, and a flood of forged answers
+               * would only keep the control thread busy) */
+              if (((flags >> 3) & 0x0F) == 4 && atomic_load_explicit(&g_notify_pending_count, memory_order_relaxed) > 0)
                 send(g_notify_resp_ipc[1], ipc_msg, sizeof(udp_ipc_t) + (size_t)ipc_msg->payload_len, MSG_DONTWAIT);
               return;
             }
@@ -6183,6 +6185,8 @@ typedef struct ctrl_client {
 
 static ctrl_client_t *g_ctrl_clients = NULL;
 #define CTRL_PARK_MAX 32 /* parked clients: bounded, so the request rings never fill (dns_db_ingest.c) */
+#define CTL_NOTIFY_RESP_BUDGET 64 /* (R2-9) the NOTIFY answers the control thread takes from the workers in one wake-up */
+#define CTRL_LISTEN_RESUME 2 /* (R2-2) the ident of the one-shot timer that turns the control socket on again after EMFILE / ENFILE (control_listen_pause(); the 1 s timer is ident 1) */
 static int g_ctrl_parked = 0;
 
 static void free_ctrl_client(int fd) {
@@ -7620,6 +7624,27 @@ static int control_clients_open(void) {
   return n;
 }
 
+/* Review of 2026-12-11, R2-2: accept() on the control socket failed with EMFILE / ENFILE.  The listener is level-triggered: left on, the waiting
+ * connection would wake this thread again at once and it would spin until a descriptor is free.  As the workers' TCP listeners do (the TCP accept
+ * loop), the listener is turned off for 10 ms (a one-shot timer, CTRL_LISTEN_RESUME, turns it on again) while the thread goes on with its timer,
+ * signals and the open connections, which are what free descriptors.  If the timer cannot be set the listener stays on and the thread waits 10 ms
+ * instead (never a listener that is off for good).  The line is said at most once a second. */
+STATIC_TEST void control_listen_pause(int kq, int err) {
+  struct kevent pe[2];
+  EV_SET(&pe[0], g_control_sock, EVFILT_READ, EV_DISABLE, 0, 0, NULL);
+  EV_SET(&pe[1], CTRL_LISTEN_RESUME, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 10, NULL);
+  if (kevent(kq, pe, 2, NULL, 0, NULL) < 0) {
+    EV_SET(&pe[0], g_control_sock, EVFILT_READ, EV_ENABLE, 0, 0, NULL);
+    (void)kevent(kq, pe, 1, NULL, 0, NULL);
+    usleep(10000);
+  }
+  static log_rl_t rl;
+  unsigned long held = 0;
+  if (log_rl_ok(&rl, 1, &held))
+    syslog(LOG_WARNING, "[Control] cannot accept a control connection: %s (%d open); the control socket is paused for 10 ms (+%lu in the last second)",
+           strerror(err), control_clients_open(), held);
+}
+
 void *control_thread_func(void *arg) {
   (void)arg;
   dns_thread_name("kd-control");
@@ -7712,6 +7737,12 @@ void *control_thread_func(void *arg) {
         control_db_results();
         continue;
       }
+      if (ev_list[i].filter == EVFILT_TIMER && ev_list[i].ident == CTRL_LISTEN_RESUME) {   /* (R2-2: the 10 ms pause after EMFILE / ENFILE is over; not the 1 s tick) */
+        struct kevent re;
+        EV_SET(&re, g_control_sock, EVFILT_READ, EV_ENABLE, 0, 0, NULL);
+        if (g_control_sock >= 0) (void)kevent(kq, &re, 1, NULL, 0, NULL);
+        continue;
+      }
       if (ev_list[i].filter == EVFILT_READ && g_plug_ctrl_fd >= 0 && ev_list[i].ident == (uintptr_t)g_plug_ctrl_fd) {
         plug_backend_handle_ctrl();
         if (ev_list[i].flags & EV_EOF) {      /* the manager is gone: do not wake up for it again */
@@ -7725,9 +7756,13 @@ void *control_thread_func(void *arg) {
       if (ev_list[i].filter == EVFILT_READ && g_notify_resp_ipc[0] >= 0 &&
           ev_list[i].ident == (uintptr_t)g_notify_resp_ipc[0]) {
         /* UDP ワーカーが回してきた NOTIFY の応答 (udp_ipc_t + DNS メッセージ) */
+        /* Review of 2026-12-11, R2-9: at most CTL_NOTIFY_RESP_BUDGET answers a wake-up.  The queue is fed from the network (any UDP datagram with QR=1 and
+         * opcode NOTIFY while a NOTIFY is pending), and draining it to the end kept karictl, SIGHUP and the 1 s tick waiting for as long as a flood lasted.  The
+         * descriptor is level-triggered (control_thread_func(), control_kq_rebuild()): what is left wakes the thread again after the other events. */
         uint8_t nbuf[sizeof(udp_ipc_t) + 4096];
         ssize_t nlen;
-        while ((nlen = recv(g_notify_resp_ipc[0], nbuf, sizeof(nbuf), MSG_DONTWAIT)) >= (ssize_t)sizeof(udp_ipc_t)) {
+        int nbudget = CTL_NOTIFY_RESP_BUDGET;
+        while (nbudget-- > 0 && (nlen = recv(g_notify_resp_ipc[0], nbuf, sizeof(nbuf), MSG_DONTWAIT)) >= (ssize_t)sizeof(udp_ipc_t)) {
           udp_ipc_t *im = (udp_ipc_t *)nbuf;
           if (im->payload_len > nlen - (ssize_t)sizeof(udp_ipc_t)) continue;
           notify_handle_response(nbuf + sizeof(udp_ipc_t), im->payload_len, (const struct sockaddr *)&im->client_addr);
@@ -7744,16 +7779,30 @@ void *control_thread_func(void *arg) {
           fcntl(g_control_sock, F_SETFL, sflags | O_NONBLOCK);
         }
         int ctrl_accept_count = 0;
+        int ctrl_open = control_clients_open();   /* (review of 2026-12-11, R2-2: the connections against CTRL_CLIENTS_MAX) */
         while (ctrl_accept_count < 64) {
           struct sockaddr_un cli_addr;
           socklen_t cli_len = sizeof(cli_addr);
           int cfd = accept(g_control_sock, (struct sockaddr *)&cli_addr, &cli_len);
           if (cfd < 0) {
+            if (errno == EMFILE || errno == ENFILE) control_listen_pause(kq, errno);
             break;
           }
           // クライアント側ソケットも直ちにノンブロッキング化
           fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL, 0) | O_NONBLOCK);
           ctrl_accept_count++;
+          if (ctrl_open >= CTRL_CLIENTS_MAX) {
+            /* R2-2: every descriptor of the process is shared (the TCP clients of the workers, the broker's connections, the loader's stream): a
+             * connection beyond the cap is closed at once, before its credentials are read and before it is sent a challenge (the client sees the end
+             * of the connection; karictl says it got no challenge) */
+            close(cfd);
+            static log_rl_t ctrl_cap_rl;
+            unsigned long held = 0;
+            if (log_rl_ok(&ctrl_cap_rl, 1, &held))
+              syslog(LOG_WARNING, "[Control] %d control connections are open (the most there can be): a new connection was closed at once "
+                     "(+%lu in the last second)", ctrl_open, held);
+            continue;
+          }
           struct xucred cr;
           socklen_t cr_len = sizeof(cr);
           if (getsockopt(cfd, 0, LOCAL_PEERCRED, &cr, &cr_len) == 0 && cr.cr_version == XUCRED_VERSION) {
@@ -7791,7 +7840,8 @@ void *control_thread_func(void *arg) {
           c->last_active = c->connect_time;
           c->next = g_ctrl_clients;
           g_ctrl_clients = c;
-          
+          ctrl_open++;   /* (one that is freed below in this loop leaves it counted: the cap errs on the side of fewer) */
+
           struct kevent ev_c;
           EV_SET(&ev_c, cfd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void*)1);
           kevent(kq, &ev_c, 1, NULL, 0, NULL);
@@ -9166,7 +9216,7 @@ static int router_kq_rebuild(int router_id, const int *udp_fds, int first, int n
     if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
   }
   if (router_id == 0 && !err) {
-    EV_SET(&ev, g_notify_ipc[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)999);
+    EV_SET(&ev, g_notify_ipc[0], EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)999);   /* (level-triggered: R2-10, see the NOTIFY queue in run_frontend_router()) */
     if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) err = errno;
   }
   if (err) {
@@ -9311,7 +9361,9 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   signal(SIGHUP, SIG_IGN);
   if (router_id == 0) {
     struct kevent ev_notify;
-    EV_SET(&ev_notify, g_notify_ipc[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0,
+    /* level-triggered (review of 2026-12-11, R2-10): the queue is read at most ROUTER_FAIR_BATCHES * UDP_BATCH_SIZE messages a turn, and what is left
+     * raises the event again in the next turn, after the other queues */
+    EV_SET(&ev_notify, g_notify_ipc[0], EVFILT_READ, EV_ADD, 0, 0,
            (void *)(uintptr_t)999);
     kevent(kq, &ev_notify, 1, NULL, 0, NULL);
   }
@@ -9506,7 +9558,10 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
         }
       } else if (ud == 999 && router_id == 0) {
         // (2) Notify Outbound -> Pre-opened UDP Sockets (Capsicum safe)
-        while (1) {
+        /* Review of 2026-12-11, R2-10: as many messages a turn as the other queues may give (ROUTER_FAIR_BATCHES batches of UDP_BATCH_SIZE); the
+         * descriptor is level-triggered, so what is left is read in the next turn after the UDP sockets and the workers' reply queues */
+        int notify_budget = ROUTER_FAIR_BATCHES * UDP_BATCH_SIZE;
+        while (notify_budget-- > 0) {
           ssize_t len = recv(g_notify_ipc[0], buffer, sizeof(buffer), MSG_DONTWAIT);
           if (len < (ssize_t)sizeof(udp_ipc_t))
             break; // EAGAIN

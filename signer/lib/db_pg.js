@@ -105,8 +105,8 @@ export class PgDb {
     const r = await this.query("SELECT upper(kind) AS kind, content FROM domainmetadata WHERE domain_id = $1 AND upper(kind) IN ('PRESIGNED', 'NSEC3PARAM', 'X-KARIDNS-SIGNER')", [id]);
     const m = { signer: false, presigned: false, nsec3param: null };
     for (const row of r.rows) {
-      if (row.kind === 'X-KARIDNS-SIGNER') m.signer = row.content === '1';
-      else if (row.kind === 'PRESIGNED') m.presigned = row.content === '1';
+      if (row.kind === 'X-KARIDNS-SIGNER') m.signer = m.signer || row.content === '1';       // (any row that is 1, as the loader and catchUp: the kind in any case can be there twice)
+      else if (row.kind === 'PRESIGNED') m.presigned = m.presigned || row.content === '1';
       else m.nsec3param = row.content;
     }
     return m;

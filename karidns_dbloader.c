@@ -450,7 +450,8 @@ typedef struct {
     /* 0.6.0 item C (signer-wait): the zones with the metadata X-KARIDNS-SIGNER=1 that changed (the change log, or a serial that moved) and were not reloaded
      * because of it; they wait for the signer's reload request.  Sorted by domain id; `dbstatus` shows how many and the first few names. */
     struct sigw { int64_t id; char *name; int64_t since; uint64_t mark; } *sigw;      /* since: when it began to wait (CLOCK_MONOTONIC ms; 0.7: a WARNING when the signer keeps a zone waiting, sigw_stuck_check()); mark: the pass that held it (sigw_pass) */
-    size_t nsigw;
+    size_t nsigw;                        /* (entries, the dead ones included: sigw_clean() first where only the live ones are wanted) */
+    size_t sigw_dead;                    /* review of 2026-12-11 R1-2: entries that sigw_del() let go (name NULL, id kept so that the order stays); compacted at once by sigw_clean() or when they are half of the list */
     uint64_t sigw_pass;                  /* 0.7: counts the passes that hold zones (a source without a change log keeps on the list only what its last pass held, store_view()) */
     int64_t sigw_warned;                 /* (CLOCK_MONOTONIC ms) the last of those warnings */
     /* A one-zone reload (a reload request, karictl reload <zone>) reads a signer zone as it is, up to the change log position m (the cursor of changes_max() in its
@@ -988,11 +989,25 @@ static void fev_drain(struct lio *io, bool kick) {
     }
 }
 
+/* The list of the zones that wait for the signer without the entries that sigw_del() let go: one pass.  A deletion moved the tail of the array (a mass release of 100,000 zones, in the
+ * order of the ids, moved about 160 GB on the thread of the loader: review of 2026-12-11 R1-2); now it marks the entry, and this runs once for many deletions. */
+static void sigw_clean(vstate_t *vs) {
+    if (!vs->sigw_dead) return;
+    size_t w = 0;
+    for (size_t i = 0; i < vs->nsigw; i++)
+        if (vs->sigw[i].name) vs->sigw[w++] = vs->sigw[i];
+    vs->nsigw = w;
+    vs->sigw_dead = 0;
+}
+
+static size_t sigw_count(const vstate_t *vs) { return vs->nsigw - vs->sigw_dead; }       /* the zones that wait */
+
 static void sigw_free(vstate_t *vs) {
     for (size_t i = 0; i < vs->nsigw; i++) free(vs->sigw[i].name);
     free(vs->sigw);
     vs->sigw = NULL;
     vs->nsigw = 0;
+    vs->sigw_dead = 0;
     free(vs->cov);
     vs->cov = NULL;
     vs->ncov = 0;
@@ -1298,18 +1313,11 @@ static bool chg_has(const ctx_t *x, int64_t id) {
     return x->nchg && bsearch(&id, x->chg, x->nchg, sizeof(int64_t), cmp_i64) != NULL;
 }
 
-/* 0.6.0 item C: does the zone have the metadata X-KARIDNS-SIGNER=1 (the kind without regard to case, the value without blanks around it)? */
+/* 0.6.0 item C: does the zone have the metadata X-KARIDNS-SIGNER=1 (the kind without regard to case, the value exactly "1": the one rule of the signer, the WebAdmin,
+ * karidns-zone and the monitoring views; review of 2026-12-11 R1-10: this copy also took " 1 ", which the signer never signs, so the loader held such a zone for ever) */
 static int signer_meta_cb(void *ud, const db_meta_row_t *r) {
     bool *is = ud;
-    if (r->kind && r->content && strcasecmp(r->kind, "X-KARIDNS-SIGNER") == 0) {
-        const char *p = r->content;
-        while (*p == ' ' || *p == '\t') p++;
-        if (p[0] == '1') {
-            const char *q = p + 1;
-            while (*q == ' ' || *q == '\t') q++;
-            if (!*q) *is = true;
-        }
-    }
+    if (r->kind && r->content && strcasecmp(r->kind, "X-KARIDNS-SIGNER") == 0 && strcmp(r->content, "1") == 0) *is = true;
     return 0;
 }
 
@@ -1546,6 +1554,7 @@ static void sigw_stuck_check(struct lio *io) {
     const int64_t now = dns_mono_ms();
     for (size_t s = 0; s < io->nvn; s++) {
         vstate_t *vs = &io->vst[s];
+        sigw_clean(vs);
         if (!vs->nsigw || (vs->sigw_warned && now - vs->sigw_warned < g_sigw_stuck_ms)) continue;
         size_t old = 0, oi = 0;
         for (size_t i = 0; i < vs->nsigw; i++)
@@ -3068,7 +3077,7 @@ static bool sigw_has(const vstate_t *vs, int64_t id) {
         if (vs->sigw[mid].id < id) lo = mid + 1;
         else hi = mid;
     }
-    return lo < vs->nsigw && vs->sigw[lo].id == id;
+    return lo < vs->nsigw && vs->sigw[lo].id == id && vs->sigw[lo].name;
 }
 
 /* 0.7 signer-wait without the store protocol: ZONE_HOLD for the zone (its database name, made canonical; one that cannot be is not the Backend's).  0, or -1 (the stream: x->io_error). */
@@ -3087,6 +3096,7 @@ static int send_zone_hold(ctx_t *x, int64_t id, const char *name, uint8_t state)
  * zone of the list that is not read now; for the plan of one zone only that zone is looked at; with the whole list a zone that is gone from the database
  * leaves the set).  io->status_dirty when the set changed.  0, or -1 on out of memory. */
 static int sigw_update(struct lio *io, vstate_t *vs, ctx_t *x, bool one, const int64_t *skip, size_t nskip) {
+    sigw_clean(vs);
     if (nskip == 0 && vs->nsigw == 0) return 0;
     size_t cap = vs->nsigw + nskip;
     /* The new array is built first and the old one is not touched until it is complete: on out of memory the set is as it was (the names of the entries
@@ -3729,7 +3739,17 @@ static int sigw_add(struct lio *io, vstate_t *vs, int64_t id, const char *name) 
         if (vs->sigw[mid].id < id) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < vs->nsigw && vs->sigw[lo].id == id) return 0;
+    if (lo < vs->nsigw && vs->sigw[lo].id == id) {
+        if (vs->sigw[lo].name) return 0;
+        char *nm = strdup(name ? name : "?");                    /* (an entry that was let go and is held again: it begins to wait anew) */
+        if (!nm) return -1;
+        vs->sigw[lo].name = nm;
+        vs->sigw[lo].since = dns_mono_ms();
+        vs->sigw[lo].mark = 0;
+        vs->sigw_dead--;
+        io->status_dirty = true;
+        return 0;
+    }
     struct sigw *n = realloc(vs->sigw, (vs->nsigw + 1) * sizeof(*n));
     char *nm = strdup(name ? name : "?");
     if (!n || !nm) {
@@ -3757,7 +3777,7 @@ static int sigw_hold(struct lio *io, vstate_t *vs, int64_t id, const char *name)
         if (vs->sigw[mid].id < id) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < vs->nsigw && vs->sigw[lo].id == id) vs->sigw[lo].mark = vs->sigw_pass;
+    if (lo < vs->nsigw && vs->sigw[lo].id == id && vs->sigw[lo].name) vs->sigw[lo].mark = vs->sigw_pass;
     return 0;
 }
 
@@ -3769,11 +3789,12 @@ static void sigw_del(struct lio *io, vstate_t *vs, int64_t id) {
         if (vs->sigw[mid].id < id) lo = mid + 1;
         else hi = mid;
     }
-    if (lo >= vs->nsigw || vs->sigw[lo].id != id) return;
+    if (lo >= vs->nsigw || vs->sigw[lo].id != id || !vs->sigw[lo].name) return;
     free(vs->sigw[lo].name);
-    memmove(&vs->sigw[lo], &vs->sigw[lo + 1], (vs->nsigw - lo - 1) * sizeof(*vs->sigw));
-    vs->nsigw--;
+    vs->sigw[lo].name = NULL;                               /* (marked, not moved out: the tail stays where it is; the list is compacted when half of it is dead, or by the next reader) */
+    vs->sigw_dead++;
     io->status_dirty = true;
+    if (vs->sigw_dead * 2 > vs->nsigw) sigw_clean(vs);
 }
 
 /* Which of the ids (any order) have the metadata X-KARIDNS-SIGNER=1: yes[k].  As zones_are_signers() (one query per DB_IN_MAX ids where the driver has
@@ -4288,6 +4309,7 @@ static int cmp_item_id(const void *a, const void *b) {
 
 /* The zones that waited for the signer: sent now when this is not an auto batch (a reload of everything) or when they are no longer the signer's. */
 static int st_sigw_release(ctx_t *x, vstate_t *vs, bool all) {
+    sigw_clean(vs);
     if (!vs->nsigw) return 0;
     size_t n = vs->nsigw;
     int64_t *ids = malloc(n * sizeof(*ids));
@@ -4344,6 +4366,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         x->oom = true;
         goto out;
     }
+    sigw_clean(vs);
     if (vs->nsigw) {                                      /* the zones that waited for the signer: released by a reload, or when they are not the signer's any more */
         int rc = st_sigw_release(x, vs, !hold);
         if (rc == -2) {
@@ -4668,10 +4691,17 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         /* 0.7: no drain follows, whose answers would correct the list: what this pass did not hold leaves the list of the waiting zones.  (Round 3 loader#1: also after a reconfiguration to
          * `signer-wait no`, when the pass held nothing: the zones a load before held stayed on the list, said to wait for ever in dbstatus and the stuck warning.) */
         if (!si.has_changes && (holds || !io->cfg.signer_wait)) {
-            for (size_t i = 0; i < vs->nsigw;) {
-                if (!io->cfg.signer_wait || (vs->sigw[i].mark != vs->sigw_pass && !idset_has(x->st.w, vs->sigw[i].id))) sigw_del(io, vs, vs->sigw[i].id);
-                else i++;
+            sigw_clean(vs);
+            size_t keep = 0;                                  /* (one pass: a sigw_del() of each would move the tail every time, R1-2) */
+            for (size_t i = 0; i < vs->nsigw; i++) {
+                if (!io->cfg.signer_wait || (vs->sigw[i].mark != vs->sigw_pass && !idset_has(x->st.w, vs->sigw[i].id))) {
+                    free(vs->sigw[i].name);
+                    io->status_dirty = true;
+                } else {
+                    vs->sigw[keep++] = vs->sigw[i];
+                }
             }
+            vs->nsigw = keep;
         }
         if (!si.has_changes) {                             /* D3: every change is a pass; above 100,000 zones the next one is not made before ten times this long */
             if (!vs->nolog_warned) {
@@ -7803,7 +7833,8 @@ static int auto_send_status(ctx_t *x, struct lio *io) {
         if (!au && !r) continue;
         int slot = vslot_get(io, v->name);
         if (slot < 0) return -1;
-        const vstate_t *vs = &io->vst[slot];
+        vstate_t *vs = &io->vst[slot];
+        sigw_clean(vs);
         const char *err = !au ? "" : vs->lerr[0] ? vs->lerr : vs->perr;
         any = true;
         if (kdb_enc_nest_begin(&x->enc, 1) != 0 || kdb_enc_u16(&x->enc, 1, v->index) != 0 ||
@@ -8010,6 +8041,7 @@ static int run_stream(int fd) {
         if (io->eof) goto stopped;
         if (io->have_newcfg) {                 /* a reload of karidns.conf: read again only if the sources changed */
             bool diff = !cfg_load_equal(&io->cfg, &io->newcfg);
+            const bool sw_off = io->cfg.signer_wait && !io->newcfg.signer_wait;       /* (read before cfg_free) */
             cfg_free(&io->cfg);
             io->cfg = io->newcfg;
             memset(&io->newcfg, 0, sizeof(io->newcfg));
@@ -8031,6 +8063,13 @@ static int run_stream(int fd) {
                         vs_cursor(&io->vst[s], io->vst[s].seq, false);
                         io->vst[s].ident_len = 0;
                     }
+            } else if (sw_off) {                   /* review of 2026-12-11 R1-1: `signer-wait no` alone is no change of the sources, but the zones held for the signer are let go by a pass: made now, not at the next change */
+                size_t held = 0;
+                for (size_t s = 0; s < io->nvn; s++) held += sigw_count(&io->vst[s]);
+                if (held) {
+                    lg(LOG_NOTICE, "signer-wait is no now: reading the %zu zone(s) that waited for karidns-signer", held);
+                    need_load = true;
+                }
             }
         }
         uint64_t load_req = 0;

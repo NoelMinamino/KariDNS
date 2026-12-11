@@ -145,11 +145,13 @@ int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint1
     return -1;
 }
 
+static _Atomic int g_last_log_rcode = -1;          /* the RCODE of the last response log line (axfr_worker_thread()) */
 void submit_response_log(log_action_t action, const char *client_ip, int client_port,
                         const char *qname, uint16_t qclass, uint16_t qtype,
                         uint8_t rcode, bool has_edns, bool dnssec_ok) {
     (void)action; (void)client_ip; (void)client_port; (void)qname;
-    (void)qclass; (void)qtype; (void)rcode; (void)has_edns; (void)dnssec_ok;
+    (void)qclass; (void)qtype; (void)has_edns; (void)dnssec_ok;
+    atomic_store(&g_last_log_rcode, rcode);
 }
 
 void dec_tcp_clients(void) {}
@@ -7267,6 +7269,222 @@ static void test_p10_transfer_responses(void) {
     printf("  -> phase 10 responses passed.\n");
 }
 
+/* Review of 2026-12-11, R2-1: a transfer out of an expired secondary (RFC 1034 §4.3.5) follows the decision of the query path (zone_expiry_state():
+ * serve-stale, secondary-stale-max).  Refused: the one error message of RFC 5936 §2.2 -- SERVFAIL, AA=0, the question, EDE 24 when the request has an OPT,
+ * no record -- for AXFR, an IXFR that is behind, an up-to-date IXFR and an Extended AXFR.  Served stale: the zone, EDE 3 in the first message. */
+static void test_r2_1_expired_secondary_transfers(void) {
+    printf("[TEST] AXFR/IXFR: R2-1 transfers of an expired secondary follow serve-stale / secondary-stale-max...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "r21.example.";
+    e.view_name = "default";
+    e.is_secondary = true;
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    p10_init_zone(test_zone_slot(&e, 0), "r21.example.", "100", NULL);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    atomic_store_explicit(&e.serial, 100, memory_order_release);
+    atomic_store_explicit(&e.expire, 1209600, memory_order_release);
+
+    static const char *confs[3] = { "options { serve-stale no; };\n", "options { serve-stale yes; };\n",
+                                    "options { serve-stale yes; secondary-stale-max 60; };\n" };
+    server_config_t cfgs[3];
+    for (int c = 0; c < 3; c++) {
+        memset(&cfgs[c], 0, sizeof(cfgs[c]));
+        assert(parse_named_conf(confs[c], &cfgs[c]) == 0);
+    }
+    server_config_t *cfg0 = atomic_load(&g_config_db.active);
+    uint8_t q[512];
+    size_t ql;
+    p10_msg_t m;
+    /* the requests: AXFR, IXFR behind (99), IXFR up to date (100), Extended AXFR; each with an OPT */
+    const struct { uint16_t qtype; int64_t serial; bool ext; } reqs[4] = { { 252, -1, false }, { 251, 99, false }, { 251, 100, false }, { 252, -1, true } };
+    /* cases: configuration, seconds since the deadline (< 0: not expired), refused? */
+    const struct { int cfg; long since; bool refused; } cases[] = {
+        { 0, -300, false },   /* live: every configuration transfers */
+        { 0, 100, true },     /* serve-stale no: refused as queries are */
+        { 1, 100, false },    /* serve-stale yes, no limit: transferred stale */
+        { 1, 100000, false },
+        { 2, 30, false },     /* secondary-stale-max 60: within the limit */
+        { 2, 100, true },     /* past it */
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        atomic_store(&g_config_db.active, &cfgs[cases[k].cfg]);
+        atomic_store_explicit(&e.expire_at, time(NULL) - cases[k].since, memory_order_release);
+        const bool expired = cases[k].since > 0;
+        for (int r = 0; r < 4; r++) {
+            const uint64_t stale0 = atomic_load(&g_secondary_stale_answers);
+            ql = p10_query(q, sizeof(q), "r21.example.", reqs[r].qtype, reqs[r].serial, true, reqs[r].ext);
+            p10_send(&e, q, ql);
+            m = p10_first_msg();
+            const size_t mlen = ((size_t)g_tcp_out[0] << 8) | g_tcp_out[1];
+            if (cases[k].refused) {
+                if (!(m.rcode == 2 && m.aa == 0 && m.qd == 1 && m.an == 0 && m.ns == 0 && m.opt && m.ede == 24 && g_tcp_out_len == mlen + 2)) {
+                    fprintf(stderr, "case %zu req %d: rcode %u aa %u qd %u an %u ns %u opt %d ede %d out %zu msg %zu\n", k, r, m.rcode, m.aa, m.qd, m.an, m.ns,
+                            (int)m.opt, m.ede, g_tcp_out_len, mlen);
+                    assert(!"an expired secondary that is not served stale was transferred");
+                }
+                assert(atomic_load(&g_secondary_stale_answers) == stale0);
+            } else {
+                if (!(m.rcode == 0 && m.aa == 1 && m.an >= 1 && m.soa_count >= 1 && m.soa[0] == 100 && m.ede == (expired ? 3 : -1))) {
+                    fprintf(stderr, "case %zu req %d: rcode %u aa %u an %u soa %d ede %d\n", k, r, m.rcode, m.aa, m.an, m.soa_count, m.ede);
+                    assert(!"a live or stale-served secondary was not transferred as it is answered");
+                }
+                assert(atomic_load(&g_secondary_stale_answers) == stale0 + (expired ? 1 : 0));
+            }
+        }
+        /* without an OPT in the request: the same decision, no OPT and so no EDE (RFC 8914 §2) */
+        ql = p10_query(q, sizeof(q), "r21.example.", 252, -1, false, false);
+        p10_send(&e, q, ql);
+        m = p10_first_msg();
+        assert(!m.opt && m.rcode == (cases[k].refused ? 2u : 0u) && (cases[k].refused ? m.an == 0 : m.an == 4));
+    }
+    /* the RFC 7314 EXPIRE value of an expired zone that is served stale is 0, as before */
+    atomic_store(&g_config_db.active, &cfgs[1]);
+    atomic_store_explicit(&e.expire_at, time(NULL) - 100, memory_order_release);
+    assert(zone_expire_option_value(&e, time(NULL)) == 0);
+
+    atomic_store(&g_config_db.active, cfg0);
+    for (int c = 0; c < 3; c++) free_server_config_fields(&cfgs[c]);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    printf("  -> R2-1 transfers of an expired secondary passed.\n");
+}
+
+/* Review of 2026-12-11 (lows 1 and 5): the response log of a transfer has the RCODE that was sent (send_axfr_response() returns it; the summary's FORMERR
+ * too), and the up-to-date answer from the apex of a summary is never given for a secondary: it waits for the entry, and an expired one gets SERVFAIL + EDE 24 */
+static void test_xfr_log_rcode(void) {
+    printf("[TEST] AXFR/IXFR: the response log has the RCODE of a transfer's answer...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "nr.example.com.";
+    e.view_name = "default";
+    e.is_secondary = true;
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    p10_init_zone(test_zone_slot(&e, 0), "nr.example.com.", "4242", NULL);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    atomic_store_explicit(&e.serial, 4242, memory_order_release);
+    atomic_store_explicit(&e.expire, 1209600, memory_order_release);
+    atomic_init(&e.snapshot_refs, 1);
+    server_config_t *cfg0 = atomic_load(&g_config_db.active);
+    atomic_store(&g_config_db.active, NULL);                         /* (no configuration: serve-stale is off) */
+    uint8_t req[1024];
+    nr_reply_t rep;
+    uint32_t serial;
+    int64_t expire;
+    int ede;
+    /* the return value of send_axfr_response(): a stream, the R2-1 SERVFAIL, a zone that is not here, the X-19 SERVFAIL */
+    size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, true, false);
+    g_tcp_out_len = 0;
+    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 0);
+    atomic_store_explicit(&e.expire_at, time(NULL) - 100, memory_order_release);
+    g_tcp_out_len = 0;
+    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 2);
+    g_tcp_out_len = 0;
+    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, NULL, NULL, 0, NULL, 0, NULL, false) == 5);
+    zone_arena_t empty;
+    zone_arena_init(&empty);
+    atomic_store_explicit(&e.rcu.active, &empty.ver, memory_order_release);
+    g_tcp_out_len = 0;
+    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 2);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+
+    /* through the transfer thread: a zone without data (X-19) and the expired secondary (R2-1) get SERVFAIL, and the log says SERVFAIL (it said NOERROR) */
+    atomic_store_explicit(&e.rcu.active, &empty.ver, memory_order_release);
+    atomic_store(&g_last_log_rcode, -1);
+    xfr_entry_hold(&e);
+    nr_run(&rep, req, n, 252, &e, NULL, NULL);
+    if (atomic_load(&g_last_log_rcode) != 2)
+        printf("  [state] X-19: the answer had RCODE %u, the log %d\n", rep.len > 3 ? rep.msg[3] & 0x0F : 99, atomic_load(&g_last_log_rcode));
+    assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && atomic_load(&g_last_log_rcode) == 2);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    atomic_store(&g_last_log_rcode, -1);
+    xfr_entry_hold(&e);                                               /* (the dispatch's hold; the thread gives it back) */
+    nr_run(&rep, req, n, 252, &e, NULL, NULL);
+    nr_parse(&rep, &serial, &expire, &ede);
+    if (atomic_load(&g_last_log_rcode) != 2)
+        printf("  [state] the answer had RCODE %u, the log %d\n", rep.len > 3 ? rep.msg[3] & 0x0F : 99, atomic_load(&g_last_log_rcode));
+    assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && ede == 24 && atomic_load(&g_last_log_rcode) == 2);
+
+    /* the summary's FORMERR (an IXFR without the client's SOA) is logged as FORMERR */
+    zdir_apex_t *apex = nr_apex(4242);
+    zdir_elem_t *el = nr_elem("nr.example.com.", 4242, apex);
+    atomic_store(&g_last_log_rcode, -1);
+    n = nr_request(req, sizeof(req), "nr.example.com.", 251, -1, false, false);
+    nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);
+    assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 1 && atomic_load(&g_last_log_rcode) == 1);
+
+    atomic_store(&g_config_db.active, cfg0);
+    zone_arena_destroy(&empty);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    free(apex);
+    free(el);
+    printf("  -> response log RCODE passed.\n");
+}
+
+/* low 5: the element's entry is a secondary (expired): an up-to-date IXFR is not answered from the summary's apex; the thread waits for the entry, and its
+ * answer is the expired zone's SERVFAIL + EDE 24.  The same element with a primary's entry is answered from the apex as before.  The element is given its
+ * entry, which the dispatch never does before axfr_send_up_to_date_from_apex() (it goes there only without one): this covers the function, not the path
+ * (see the comment there). */
+static void test_xfr_apex_guard(void) {
+    printf("[TEST] AXFR/IXFR: no summary answer for a secondary that is out of memory...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "nr.example.com.";
+    e.view_name = "default";
+    e.is_secondary = true;
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    p10_init_zone(test_zone_slot(&e, 0), "nr.example.com.", "4242", NULL);
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    atomic_store_explicit(&e.serial, 4242, memory_order_release);
+    atomic_store_explicit(&e.expire, 1209600, memory_order_release);
+    atomic_store_explicit(&e.expire_at, time(NULL) - 100, memory_order_release);
+    atomic_init(&e.snapshot_refs, 1);
+    server_config_t *cfg0 = atomic_load(&g_config_db.active);
+    atomic_store(&g_config_db.active, NULL);                         /* (no configuration: serve-stale is off) */
+    uint8_t req[1024];
+    nr_reply_t rep;
+    uint32_t serial;
+    int64_t expire;
+    int ede;
+    size_t n;
+    zdir_apex_t *apex = nr_apex(4242);
+    zdir_elem_t *el = nr_elem("nr.example.com.", 4242, apex);
+    el->kind = ZDIR_K_BORROWED;
+    atomic_store(&el->entry, &e);
+    g_nr_await_entry = &e;
+    const int calls0 = atomic_load(&g_nr_await_calls);
+    n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4242, true, false);
+    nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);
+    nr_parse(&rep, &serial, &expire, &ede);
+    if (!(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && ede == 24))
+        printf("  [state] up-to-date IXFR of a secondary out of memory: %d message(s), RCODE %u, EDE %d, waits %d\n", rep.nmsgs,
+               rep.len > 3 ? rep.msg[3] & 0x0F : 99, ede, atomic_load(&g_nr_await_calls) - calls0);
+    assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && ede == 24 && atomic_load(&g_nr_await_calls) == calls0 + 1);
+    /* the same element with a primary's entry: the summary answers, as before */
+    e.is_secondary = false;
+    n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4242, false, false);
+    nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);
+    nr_parse(&rep, &serial, &expire, &ede);
+    assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 0 && serial == 4242 && atomic_load(&g_nr_await_calls) == calls0 + 1);
+    g_nr_await_entry = NULL;
+    assert(atomic_load(&e.active_axfr) == 0 && atomic_load(&e.snapshot_refs) == 1);
+    atomic_store(&g_nr_await_calls, calls0);                         /* (the tests of the zone out of memory count from where they found it) */
+
+    atomic_store(&g_config_db.active, cfg0);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    free(apex);
+    free(el);
+    printf("  -> the apex guard passed.\n");
+}
+
 static void test_p10_extended_ixfr(void) {
     printf("[TEST] AXFR/IXFR: X-24 IXFR with Option 65153 answered incrementally unless the zone needs the extension...\n");
     zone_db_entry_t e;
@@ -9474,6 +9692,9 @@ int main(void) {
     test_edns_expire_rfc7314();
     printf("=== Starting AXFR/IXFR Engine Unit Tests ===\n");
     test_p10_transfer_responses();
+    test_r2_1_expired_secondary_transfers();
+    test_xfr_log_rcode();
+    test_xfr_apex_guard();
     test_p10_extended_ixfr();
     test_ixfr_restricted_history_falls_back();
     test_xfr_error_cookie();

@@ -1268,6 +1268,18 @@ static inline const zone_config_t *zone_entry_config(server_config_t *cfg, const
   if (tok) zone_zcfg_remember((zone_db_entry_t *)entry, tok, z);
   return z;
 }
+enum { ZX_LIVE = 0, ZX_STALE, ZX_EXPIRED };
+/* The state of a zone whose expire timer may have run out (RFC 1034 §4.3.5), for an answer that reads it without having been routed to it and for an outbound transfer
+ * (send_axfr_response(); review of 2026-12-11, R2-1): the same test as process_query_body()'s for the routed zone, with the same two functions (zone_expire_deadline(),
+ * zone_expired_serves_stale(): serve-stale and secondary-stale-max, RFC 8767 §4, §5) and the same clock.  ZX_LIVE (a primary, a zone not transferred yet, or an expire
+ * timer that has not run out), ZX_STALE (expired, and it answers with its data: EDE 3) or ZX_EXPIRED (SERVFAIL, EDE 24) */
+static inline int zone_expiry_state(server_config_t *cfg, zone_db_entry_t *e) {
+  const time_t deadline = zone_expire_deadline(e);
+  if (deadline <= 0) return ZX_LIVE;
+  const time_t now = time(NULL);
+  if (now <= deadline) return ZX_LIVE;
+  return zone_expired_serves_stale(cfg, cfg ? zone_entry_config(cfg, e) : NULL, zone_vname(e), deadline, now) ? ZX_STALE : ZX_EXPIRED;
+}
 /* B8t-2: the settings a primary sent with the zone.  zone_rx_settings_parse() reads the text with the restricted parser (NULL when
  * there is none, or it is not accepted: logged; the text is never trusted).  zone_rx_settings_apply_locked() makes sh (ownership
  * moves to the entry; NULL = none) the settings in force: it merges them with the zone's own configuration and publishes the result,
@@ -1946,6 +1958,11 @@ void write_query_log(worker_ctx_t *ctx, const void *client_addr, socklen_t addr_
                      const char *qname, uint16_t qclass, uint16_t qtype,
                      bool has_edns, bool dnssec_ok, uint8_t protocol, uint32_t max_qps);
 void *control_thread_func(void *arg);
+/* Review of 2026-12-11, R2-2: the most control connections open at once (every state, a parked reload too: twice CTRL_PARK_MAX, so that the parked
+ * reloads leave room for other commands; a compiled bound as CTRL_PARK_MAX is).  A connection beyond it is closed at once, so the control socket can
+ * take no more of the process's descriptors (RLIMIT_NOFILE, shared with the TCP clients, the broker and the loader) than this */
+#define CTRL_CLIENTS_MAX 64
+void control_listen_pause(int kq, int err);   /* (dns_server_core.c; the control thread only) */
 void *response_logger_thread_func(void *arg);
 void *query_logger_thread_func(void *arg);
 bool init_async_io_pool(void);

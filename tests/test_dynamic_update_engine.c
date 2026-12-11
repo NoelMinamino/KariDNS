@@ -2707,6 +2707,63 @@ static void test_notify_destination_cap(void) {
     printf("  -> NOTIFY destination cap passed.\n");
 }
 
+/* (R2-9, review of 2026-12-11 M1) g_notify_pending_count counts the used slots of the NOTIFY table exactly, also when the table (256) is full:
+ * an extra NOTIFY is then made in a stack copy that is not in the table, and that copy must not take a slot off the count (it read the
+ * uninitialised copy's `used` and could take the count to 0 or below; udp_one() then dropped every NOTIFY answer). The stack is filled
+ * with 1 bytes first, so a read of the copy before it is set sees `used` true. The count also never goes below 0. */
+static __attribute__((noinline)) void nt_poison_stack(void) {
+    volatile unsigned char b[1 << 16];
+    for (size_t i = 0; i < sizeof(b); i++) b[i] = 0x01;
+}
+static int nt_drain_count(void) {
+    for (int r = 0; r < 50 && atomic_load(&g_notify_pending_count) != 0; r++) nt_drain_pending();
+    return atomic_load(&g_notify_pending_count);
+}
+static void test_notify_pending_count_full_table(void) {
+    printf("[TEST] NOTIFY: the pending count stays exact when the table is full...\n");
+    nt_ipc_open();
+    {
+        int bufsz = 1 << 20;
+        (void)setsockopt(g_notify_ipc[0], SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+        (void)setsockopt(g_notify_ipc[1], SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+    }
+    int c0 = nt_drain_count();
+    if (c0 != 0) fprintf(stderr, "pending count before the test: %d\n", c0);
+    assert(c0 == 0);
+    static char names[64][24];
+    const char *many[64];
+    static notify_target_t big[64];
+    static nt_dgram_t dg[80];
+    static size_t dl[80];
+    for (int i = 0; i < 64; i++) many[i] = names[i];
+    zone_db_entry_t *z = NULL;
+    for (int round = 0; round < 6; round++) {           /* 4 rounds of 64 fill the 256 slots; rounds 5 and 6 find the table full */
+        for (int i = 0; i < 64; i++) snprintf(names[i], sizeof(names[i]), "10.%d.%d.1", 10 + round, 1 + i);
+        z = nt_setup(many, 2, false, false, 3);
+        memset(big, 0, sizeof(big));
+        for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; }
+        tzx(&nt_zone)->also_notify = big;
+        tzx(&nt_zone)->also_notify_count = 64;
+        nt_poison_stack();
+        send_notify_to_all(z);
+        while (nt_drain_ipc(dg, dl, 80) > 0) {
+        }
+        int want = (round + 1) * 64 < 256 ? (round + 1) * 64 : 256;
+        int got = atomic_load(&g_notify_pending_count);
+        if (got != want) fprintf(stderr, "round %d: pending count %d, want %d\n", round + 1, got, want);
+        assert(got == want);
+        nt_teardown();
+    }
+    /* a count that is short (here: 100 with 256 used slots) is not taken below 0 when the 256 slots are freed: it ends at 0, not -156
+     * (and not 100: the slots were freed) */
+    atomic_store(&g_notify_pending_count, 100);
+    int c1 = nt_drain_count();
+    if (c1 != 0) fprintf(stderr, "pending count after the slots were freed: %d\n", c1);
+    assert(c1 == 0);
+    nt_ipc_close();
+    printf("  -> NOTIFY pending count passed.\n");
+}
+
 /* ---- BIND compatibility, batch 7: serial-update-method (BIND 9.20 lib/dns/update.c dns_update_soaserial()), and max-records,
  * max-records-per-type, max-zone-ttl for an UPDATE (lib/ns/update.c: "reducing TTL to the configured max-zone-ttl", DNS_R_TOOMANYRECORDS) ---- */
 static void test_serial_update_methods(void) {
@@ -2932,6 +2989,7 @@ int main(void) {
     test_notify_tcp_roundtrip();
     test_notify_tcp_flow();
     test_notify_destination_cap();
+    test_notify_pending_count_full_table();
     test_notify_tcp_failures();
     test_notify_tcp_after_udp();
     test_notify_tcp_timeout_config();

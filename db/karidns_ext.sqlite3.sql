@@ -335,7 +335,7 @@ SELECT d.id AS domain_id, d.name AS zone, s.signed_at, s.signed_serial, s.min_ex
             ELSE 'ok' END AS status,
        s.min_expire - CAST(strftime('%s', 'now') AS INTEGER) AS seconds_to_expiry
   FROM domains d LEFT JOIN karidns_signer_state s ON s.domain_id = d.id
- WHERE EXISTS (SELECT 1 FROM domainmetadata m WHERE m.domain_id = d.id AND m.kind = 'X-KARIDNS-SIGNER' AND m.content = '1');
+ WHERE EXISTS (SELECT 1 FROM domainmetadata m WHERE m.domain_id = d.id AND upper(m.kind) = 'X-KARIDNS-SIGNER' AND m.content = '1');
 
 -- ---------------------------------------------------------------------------------------------------------------------------------
 -- Zone versions (0.6.0 item E, docs/karidns-zone.md "Versions"; schema version 3): one row per committed change set of one zone, written by

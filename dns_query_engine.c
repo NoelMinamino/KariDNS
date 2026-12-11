@@ -49,16 +49,7 @@ static _Thread_local bool t_resolve_alias_failed;
 static _Thread_local bool t_resolve_xzone_expired;
 static _Thread_local bool t_resolve_xzone_stale;
 
-enum { ZX_LIVE = 0, ZX_STALE, ZX_EXPIRED };
-/* The state of the zone `e` for an answer that reads it without having been routed to it (the same test as process_query_body()'s for the routed zone):
- * ZX_LIVE (a primary, a zone not transferred yet, or an expire timer that has not run out), ZX_STALE (expired, and it answers with its data) or ZX_EXPIRED */
-static int zone_expiry_state(server_config_t *cfg, zone_db_entry_t *e) {
-  const time_t deadline = zone_expire_deadline(e);
-  if (deadline <= 0) return ZX_LIVE;
-  const time_t now = time(NULL);
-  if (now <= deadline) return ZX_LIVE;
-  return zone_expired_serves_stale(cfg, cfg ? zone_entry_config(cfg, e) : NULL, zone_vname(e), deadline, now) ? ZX_STALE : ZX_EXPIRED;
-}
+/* (zone_expiry_state(), ZX_*: dns_server_internal.h, shared with the outbound transfers) */
 
 /* D1a step 8 (design 5): a CNAME / DNAME chain or the glue of an NS / MX / SRV target leads into a zone of the view that is in the directory and whose data
  * is not in memory.  The answer is what it is without it -- the chain stops there (RFC 1034 4.3.2: the resolver follows it itself) and the sibling's glue is left
