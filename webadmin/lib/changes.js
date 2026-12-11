@@ -185,14 +185,21 @@ export function mapMessages(messages, maps) {
   return out;
 }
 
-// the pointer of the RRset of a diff entry in the request (label: see renderChangeFile), undefined for none (an RRset the request did not name: the SOA of a zone text)
-export function entryIndex(rrsets, entry) {
-  const name = entry.owner.replace(/\.$/, '').toLowerCase();
-  return rrsets.findIndex((r) => r.name === name && r.type === entry.type);
+// entryIndexer(rrsets) -> (diff entry) -> the index of its RRset in the request (the first of that name and type), -1 for none (an RRset the request did not name: the SOA
+// of a zone text).  The map is made once per request: a findIndex per diff entry (and, for the expectations, per expected RRset as well) made a rollback of n RRsets
+// cost n^2 (n^3) steps on the one event loop of the server (review 2026-12-11, R4-1 and R4-7).
+export function entryIndexer(rrsets) {
+  const at = new Map();
+  rrsets.forEach((r, i) => {
+    const k = `${r.name} ${r.type}`;
+    if (!at.has(k)) at.set(k, i);
+  });
+  return (entry) => at.get(`${entry.owner.replace(/\.$/, '').toLowerCase()} ${entry.type}`) ?? -1;
 }
 
-export function entryPointer(rrsets, entry, label = rrsetLabel) {
-  const i = entryIndex(rrsets, entry);
+// the pointer of the RRset of a diff entry in the request (indexOf: entryIndexer(rrsets); label: see renderChangeFile), undefined for none
+export function entryPointer(indexOf, entry, label = rrsetLabel) {
+  const i = indexOf(entry);
   return i < 0 ? undefined : label(i).path;
 }
 

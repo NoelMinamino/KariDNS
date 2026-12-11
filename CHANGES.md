@@ -396,6 +396,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   keys, the control secret, `cookie-secret`, plugin arguments and a PostgreSQL password.
 - **A forward zone relays only this server's cookies** (#238): the forwarder's cookies are removed from the reply
   because a client holding them could forge the next answers.
+- **WebAdmin: a rollback of many RRsets no longer stalls the service** (review of 2026-12-11, R4-1 and R4-7): the
+  conflicts of a rollback were matched to its RRsets with a search per expected RRset and per diff entry (n^3 steps for
+  n RRsets; a rollback may restore 50,000), and the RRsets a refused change set names with a search per diff entry
+  (n^2). Any principal with a grant could hold the one event loop for minutes with a rollback dry run (a rollback of
+  4,000 RRsets: 104 s before, about 2 s now). Both now look the RRset up in a map made once per request.
 
 ### New features
 
