@@ -371,6 +371,33 @@ test('a rollback finds what changed after the versions: a conflict (409) unless 
   })();
 });
 
+test('review 2026-12-11 R4-1: the conflicts of a rollback of thousands of RRsets are mapped in linear time (a findIndex per expectation and per diff entry was n^3)', async () => {
+  const N = 4000;
+  const names = Array.from({ length: N }, (_, i) => `h${i}.example.test`);
+  const diffOf = (before, after) => names.map((n) => entry(`${n}.`, 'A', [`300 A ${before}`], [`300 A ${after}`]));
+  const moved = diffOf('192.0.2.9', '192.0.2.2');     // the expectation run: every RRset was changed by somebody else since version 2
+  const restore = diffOf('192.0.2.9', '192.0.2.1');
+  await withTools((c) => ok(applyDoc({ apply: { dry_run: true, generation: 7, diff: c.input.includes(' A 192.0.2.2\n') ? moved : restore } })), async (d, { root }, t) => {
+    await addVersion(d, 1, { kind: 'import', change_set: null, generation_before: 0, generation_after: 10, serial_before: null, serial_after: 10 });
+    await addVersion(d, 2, { generation_before: 10, generation_after: 12 });
+    // the RRsets of both versions in one statement each (one transaction per row would take longer than the rollback)
+    const ids = await sql(d, 'SELECT id, version FROM karidns_zone_versions WHERE domain_id = 1 ORDER BY version');
+    const rows = (id, before, after) => run(d, `WITH RECURSIVE k(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM k WHERE i + 1 < ${N})
+      INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) SELECT $1, 'h' || i || '.example.test', 'A', $2, $3 FROM k`, [id, before, after]);
+    await rows(ids[0].id, null, '300 A 192.0.2.1');
+    await rows(ids[1].id, '300 A 192.0.2.1', '300 A 192.0.2.2');
+    const t0 = Date.now();
+    const dry = await root('POST', `${V}/1/rollback`, { body: { dry_run: true } });
+    const ms = Date.now() - t0;
+    is(dry, 200);
+    assert.equal(t.calls.length, 2, 'the expectations and the check run');
+    assert.equal(dry.body.conflicts.length, N);
+    assert.deepEqual([dry.body.conflicts[0].name, dry.body.conflicts.at(-1).name], [`${names[0]}.`, `${names.at(-1)}.`]);
+    // before: about N^3 / 4 comparisons (39 s for 3000 RRsets, 104 s for 4000 on a desktop); after: the database and the JSON (about 2 s for the whole test there)
+    assert.ok(ms < 20000, `the rollback dry run of ${N} RRsets took ${ms} ms`);
+  })();
+});
+
 test('a rollback is a change set: the caller needs one grant that allows every RRset it restores', async () => {
   // the domain master may restore names and the types of its policy, not the apex
   const apex = [...RESTORE_DIFF, entry('example.test.', 'NS', ['3600 NS ns1.example.test.'], ['3600 NS ns9.example.test.'])];

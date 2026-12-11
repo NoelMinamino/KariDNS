@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseChangeSet, renderChangeFile, renderExpectations, contentProblem, parseLine, showDiff, diffItems, mapMessages, entryIndex, entryPointer, parseCreate, createRRsets,
+  parseChangeSet, renderChangeFile, renderExpectations, contentProblem, parseLine, showDiff, diffItems, mapMessages, entryIndexer, entryPointer, parseCreate, createRRsets,
   createLabel, rrsetLabel,
 } from '../lib/changes.js';
 import { chooseGrant } from '../lib/perm.js';
@@ -139,12 +139,17 @@ test('the diff of karidns-zone as the API shows it and as the permission check s
   ]);
   assert.deepEqual(diffItems([{ owner: 'x.example.test.', type: 'A', before: ['oops'], after: null }]), [{ name: 'x.example.test', type: 'A', ttls: [0] }]);
   const c = parseChangeSet({ rrsets: [rr('www.example.test', 'A', 300, 'x'), rr('new.example.test', 'TXT', 60, '"a b"')] }, 'example.test');
-  assert.equal(entryIndex(c.rrsets, diff[0]), 0);
-  assert.equal(entryIndex(c.rrsets, diff[1]), 1);
-  assert.equal(entryIndex(c.rrsets, diff[2]), -1);
-  assert.equal(entryPointer(c.rrsets, diff[1]), '/rrsets/1');
-  assert.equal(entryPointer(c.rrsets, diff[2]), undefined);
-  assert.equal(entryPointer(c.rrsets, diff[1], createLabel), '/nameservers');
+  const indexOf = entryIndexer(c.rrsets);
+  assert.equal(indexOf(diff[0]), 0);
+  assert.equal(indexOf(diff[1]), 1, 'the owner of the diff is matched without its dot and case');
+  assert.equal(indexOf(diff[2]), -1);
+  assert.equal(entryPointer(indexOf, diff[1]), '/rrsets/1');
+  assert.equal(entryPointer(indexOf, diff[2]), undefined);
+  assert.equal(entryPointer(indexOf, diff[1], createLabel), '/nameservers');
+  // the first RRset of a name and type wins (as findIndex did); the type is not folded
+  const dup = entryIndexer([{ name: 'a.example.test', type: 'A' }, { name: 'a.example.test', type: 'A' }, { name: 'a.example.test', type: 'TXT' }]);
+  assert.deepEqual([dup({ owner: 'A.example.test.', type: 'A' }), dup({ owner: 'a.example.test', type: 'TXT' }), dup({ owner: 'a.example.test.', type: 'txt' })], [0, 2, -1]);
+  assert.equal(entryIndexer([])(diff[0]), -1);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------- a new zone

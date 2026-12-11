@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { ApiError, conflict, notFound } from './errors.js';
 import { checkArgv, commitArgv, reloadArgv } from './tools.js';
 import { chooseGrant, isGlobal } from './perm.js';
-import { showDiff, diffItems, mapMessages, entryPointer, entryIndex, parseLine } from './changes.js';
+import { showDiff, diffItems, mapMessages, entryPointer, entryIndexer, parseLine } from './changes.js';
 import { absolute, inZone } from './names.js';
 import { clip } from '../../node/lib/run.js';
 import * as S from './store.js';
@@ -216,7 +216,12 @@ async function once(ctx, spec, c) {
     if (er.code === 3) return { retry: true };
     if (er.code !== 0 || !er.doc?.apply) throw failure(ctx, er, { ops: [], rr: [] });
     expectGeneration = er.doc.apply.generation;
-    const failed = er.doc.apply.diff.map((e) => ({ e, i: spec.expectations.index.find((k) => k === entryIndex(spec.rrsets, e)) })).filter((x) => x.i !== undefined);
+    const indexOf = entryIndexer(spec.rrsets);
+    const expected = new Set(spec.expectations.index);
+    const failed = er.doc.apply.diff.map((e) => {
+      const i = indexOf(e);
+      return { e, i: expected.has(i) ? i : undefined };
+    }).filter((x) => x.i !== undefined);
     if (failed.length) {
       const cf = spec.conflict;
       const errors = failed.map(({ e, i }) => (cf ? cf.error(e, spec.rrsets[i]) : {
@@ -241,7 +246,8 @@ async function once(ctx, spec, c) {
   const scopeAfter = await scopeCounts(ctx, spec, ap.diff, ap.records_after);
   const picked = chooseGrant(ctx.auth.grants, { schema: spec.ds.schema, zone: spec.zone, items: entries, scopeAfter });
   if (picked.denied) {
-    const ptrs = ap.diff.map((e) => entryPointer(c.isText ? [] : spec.rrsets, e, spec.label));
+    const indexOf = entryIndexer(c.isText ? [] : spec.rrsets);
+    const ptrs = ap.diff.map((e) => entryPointer(indexOf, e, spec.label));
     verdict = denial(picked.denied, entries, ptrs);
   }
   if (spec.dryRun) {
