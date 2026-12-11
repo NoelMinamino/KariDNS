@@ -14,6 +14,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$(dirname "$0")/lib_proc.sh"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# The configuration below drops privileges to user "nobody", and karidns refuses to start when a non-root process is told to
+# switch to another user.  Run as a normal user, the server never started and the first karictl call ended the test through
+# set -e with no message (rc=1); say why instead.
+if [ "$(id -u)" -ne 0 ]; then
+    echo "SKIP: needs root (the server drops to user \"nobody\"; a non-root karidns refuses that, uid $(id -u))"
+    exit 0
+fi
+
 [ -x "$ROOT_DIR/karidns" ] && [ -x "$ROOT_DIR/karictl" ] && [ -x "$ROOT_DIR/dag" ] || {
     echo "=== Building karidns, karictl, and dag with make ==="
     [ -x "$ROOT_DIR/karidns" ] && [ -x "$ROOT_DIR/karictl" ] && [ -x "$ROOT_DIR/dag" ] || kari_make -C "$ROOT_DIR" karidns karictl dag
@@ -35,6 +43,34 @@ cleanup() {
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+
+log_tail() {
+    echo "  Log tail:"
+    tail -n 20 "$TMP_DIR/karidns.log" | sed 's/^/    /'
+}
+
+# ctl COMMAND: run karictl; on failure print its output and the server log and stop (the later steps need the command done).
+ctl() {
+    if ! _ctl_out=$("$KARICTL" -f "$TMP_DIR/karictl.conf" "$@" 2>&1); then
+        echo "FAILED"
+        echo "  karictl $*: $_ctl_out"
+        log_tail
+        exit 1
+    fi
+}
+
+# wait_a NAME WANT: wait until NAME A answers WANT under +short, 30 tries 0.5 s apart (each try waits at most 1 s for an answer,
+# so about 15 s on a server that answers, 45 s at most); prints the last answer seen.  A reload is applied
+# asynchronously, so one query right after karictl returned may still see the old data.
+wait_a() {
+    _wa_i=0
+    while [ "$_wa_i" -lt 30 ]; do
+        _wa_out=$("$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=1 +tries=1 2>&1 || true)
+        [ "$_wa_out" = "$2" ] && break
+        sleep 0.5; _wa_i=$((_wa_i + 1))
+    done
+    echo "$_wa_out"
+}
 
 # Prepare initial zone files
 cat << 'EOF' > "$TMP_DIR/zone1.example.com.zone"
@@ -105,11 +141,15 @@ chmod 600 "$TMP_DIR/karictl.conf"   # karictl refuses a karictl.conf with the se
 # Start local test server
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-kari_wait_answer "$DAG" "$PORT" zone1.example.com. || true   # the checks below report a server that did not start
+if ! kari_wait_answer "$DAG" "$PORT" zone1.example.com.; then
+    echo "FAILED: the server did not answer on port $PORT within 15 s"
+    log_tail
+    exit 1
+fi
 
 echo "=== 1. Testing 'reconfig' when zone files are UNCHANGED ==="
 echo -n "Test: 'reconfig' skips reload for unchanged zones (mtime match) ... "
-"$KARICTL" -f "$TMP_DIR/karictl.conf" reconfig >/dev/null 2>&1
+ctl reconfig
 kari_wait_log "$TMP_DIR/karidns.log" "zone 'zone1\.example\.com\.' file unchanged (mtime match), skipping reload" 15 || true
 kari_wait_log "$TMP_DIR/karidns.log" "zone 'zone2\.example\.com\.' file unchanged (mtime match), skipping reload" 15 || true
 if grep -q "zone 'zone1\.example\.com\.' file unchanged (mtime match), skipping reload" "$TMP_DIR/karidns.log" && \
@@ -117,8 +157,7 @@ if grep -q "zone 'zone1\.example\.com\.' file unchanged (mtime match), skipping 
     echo "OK"
 else
     echo "FAILED"
-    echo "  Log tail:"
-    tail -n 20 "$TMP_DIR/karidns.log" | sed 's/^/    /'
+    log_tail
     FAILED=$((FAILED + 1))
 fi
 
@@ -139,19 +178,18 @@ www     IN A    192.0.2.100 ; Updated IP
 EOF
 
 echo -n "Test: 'reconfig' reloads only changed zone1 and skips unchanged zone2 ... "
-"$KARICTL" -f "$TMP_DIR/karictl.conf" reconfig >/dev/null 2>&1
-sleep 0.5
-
-OUT1=$("$DAG" @127.0.0.1 -p $PORT www.zone1.example.com A +short 2>&1 || true)
-if [ "$OUT1" = "192.0.2.100" ] && \
-   grep -q "Reload successful for 'zone1\.example\.com\.'" "$TMP_DIR/karidns.log" && \
-   grep -q "zone 'zone2\.example\.com\.' file unchanged (mtime match), skipping reload" "$TMP_DIR/karidns.log"; then
+ctl reconfig
+# Step 1 already logged one "zone2 ... unchanged" line: this reconfig must add a second one.  The startup load logged one
+# "Reload successful" line for zone1 (step 1 skipped it): this reconfig must add a second one too.
+R1=0; kari_wait_log "$TMP_DIR/karidns.log" "Reload successful for 'zone1\.example\.com\.'" 15 2 && R1=1
+S2=0; kari_wait_log "$TMP_DIR/karidns.log" "zone 'zone2\.example\.com\.' file unchanged (mtime match), skipping reload" 15 2 && S2=1
+OUT1=$(wait_a www.zone1.example.com 192.0.2.100)
+if [ "$OUT1" = "192.0.2.100" ] && [ "$R1" -eq 1 ] && [ "$S2" -eq 1 ]; then
     echo "OK"
 else
     echo "FAILED"
-    echo "  Query result for zone1: $OUT1"
-    echo "  Log tail:"
-    tail -n 20 "$TMP_DIR/karidns.log" | sed 's/^/    /'
+    echo "  Query result for zone1: $OUT1 (expected 192.0.2.100); second zone1 reload logged: $R1; second zone2 skip logged: $S2"
+    log_tail
     FAILED=$((FAILED + 1))
 fi
 
@@ -202,17 +240,14 @@ view "default" {
 EOF
 
 echo -n "Test: Full 'reload' (no args) re-reads karidns.conf and loads newly added zone3 ... "
-"$KARICTL" -f "$TMP_DIR/karictl.conf" reload >/dev/null 2>&1
-sleep 0.5
-
-OUT3=$("$DAG" @127.0.0.1 -p $PORT api.zone3.example.com A +short 2>&1 || true)
+ctl reload
+OUT3=$(wait_a api.zone3.example.com 192.0.2.33)
 if [ "$OUT3" = "192.0.2.33" ]; then
     echo "OK"
 else
     echo "FAILED"
     echo "  Query result for zone3: $OUT3 (expected 192.0.2.33)"
-    echo "  Log tail:"
-    tail -n 20 "$TMP_DIR/karidns.log" | sed 's/^/    /'
+    log_tail
     FAILED=$((FAILED + 1))
 fi
 
