@@ -232,7 +232,7 @@ test('sessions end: logout, logout of all, idle time, absolute time, a disabled 
   assert.equal((await root2('PATCH', '/principals/2', { body: { disabled: true } })).status, 200);
   problem(await v('GET', '/auth/me'), 401, 'unauthenticated');
   // and logout without a session
-  const tok = (await root2('POST', '/tokens', { body: { name: 't' } })).body.token;
+  const tok = (await root2('POST', '/tokens', { body: { name: 't', password: 'correct horse battery' } })).body.token;
   problem(await d.request('POST', '/auth/logout', { token: tok, body: {} }), 403, 'session-only');
 }));
 
@@ -255,7 +255,7 @@ test('the idle time a user chooses (0.7): shorter than session-idle, enforced by
   problem(await a('PUT', '/auth/idle-timeout', { body: { idle_timeout: 300 }, csrf: 'nope' }), 403, 'csrf');
   problem(await a('PUT', '/auth/idle-timeout', { body: { idle_timeout: 300 }, origin: 'https://evil.example' }), 403, 'csrf');
   const root = d.as(await d.login('root', 'correct horse battery'));
-  const tok = (await root('POST', '/tokens', { body: { name: 't' } })).body.token;
+  const tok = (await root('POST', '/tokens', { body: { name: 't', password: 'correct horse battery' } })).body.token;
   problem(await d.request('PUT', '/auth/idle-timeout', { token: tok, body: { idle_timeout: 300 } }), 403, 'session-only');
   assert.equal((await d.request('GET', '/auth/me', { token: tok })).body.session.idle_timeout, undefined, 'a token has no idle time');
   assert.equal(await d.backend.tx({}, (tx) => S.getIdleTimeout(tx, 2)), null, 'nothing was stored');
@@ -317,14 +317,17 @@ test('TOTP: required for global masters, enrolment, the second step, no code twi
   problem(await req('GET', '/principals'), 403, 'totp-required');
   assert.equal((await req('GET', '/auth/me')).body.session.totp_ok, false);
   problem(await req('POST', '/auth/totp', { body: { action: 'confirm', code: '123456' } }), 409, 'no-enrolment');
-  const enrol = await req('POST', '/auth/totp', { body: { action: 'enroll' } });
+  problem(await req('POST', '/auth/totp', { body: { action: 'enroll' } }), 400, 'bad-request');          // (R4-3: the password again)
+  problem(await req('POST', '/auth/totp', { body: { action: 'enroll', password: 'not the password' } }), 403, 'wrong-password');
+  const enrol = await req('POST', '/auth/totp', { body: { action: 'enroll', password: 'correct horse battery' } });
   assert.equal(enrol.status, 200);
   assert.match(enrol.body.secret, /^[A-Z2-7]{32}$/);
   assert.match(enrol.body.uri, /^otpauth:\/\/totp\/KariDNS:root\?secret=/);
-  problem(await req('POST', '/auth/totp', { body: { action: 'confirm', code: '000000' } }), 403, 'wrong-code');
+  problem(await req('POST', '/auth/totp', { body: { action: 'confirm', code: '000000', password: 'correct horse battery' } }), 403, 'wrong-code');
   problem(await req('POST', '/auth/totp', { body: { action: 'confirm' } }), 400, 'bad-request');
   problem(await req('POST', '/auth/totp', { body: { action: 'disable', password: 'x', code: '123456' } }), 409, 'totp-disabled');
-  const confirm = await req('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t) } });
+  problem(await req('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t) } }), 400, 'bad-request');
+  const confirm = await req('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t), password: 'correct horse battery' } });
   assert.equal(confirm.status, 200);
   const newCookie = /karidns_session=([^;]+)/.exec(confirm.headers.get('set-cookie'))[1];
   assert.notEqual(newCookie, first.cookie);
@@ -354,8 +357,8 @@ test('TOTP: required for global masters, enrolment, the second step, no code twi
   // a user who is no global master is not asked for TOTP, and may enrol and disable it
   const dom = d.as(await d.login('dom', 'dom password 12345'));
   assert.equal((await dom('GET', '/auth/me')).body.session.totp_ok, true);
-  const e2 = await dom('POST', '/auth/totp', { body: { action: 'enroll' } });
-  assert.equal((await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(e2.body.secret, clock.t) } })).status, 200);
+  const e2 = await dom('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
+  assert.equal((await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(e2.body.secret, clock.t), password: 'dom password 12345' } })).status, 200);
 }));
 
 test('TOTP: a user can switch it off again where nothing requires it', withDeploy({}, async (d) => {
@@ -363,8 +366,8 @@ test('TOTP: a user can switch it off again where nothing requires it', withDeplo
   d.app.now = () => clock.t;
   await cast(d);
   const s = await d.login('dom', 'dom password 12345');
-  const enrol = await d.as(s)('POST', '/auth/totp', { body: { action: 'enroll' } });
-  const conf = await d.as(s)('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t) } });
+  const enrol = await d.as(s)('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
+  const conf = await d.as(s)('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t), password: 'dom password 12345' } });
   const t = d.as({ cookie: /karidns_session=([^;]+)/.exec(conf.headers.get('set-cookie'))[1], csrf: conf.body.csrf });
   const other = await d.login('dom', 'dom password 12345', { totp: code(enrol.body.secret, clock.t, 1) });
   assert.equal(other.status, 200);
@@ -393,19 +396,20 @@ test('the password: changing it asks for the old one', withDeploy({}, async (d) 
   problem(await change({ current: 'dom password 12345', new: 'short' }), 400, 'bad-request');
   problem(await change({ current: 'dom password 12345', new: 'my DOM password!' }), 400, 'weak-password');
   problem(await change({ current: 'dom password 12345' }), 400, 'bad-request');
-  const tok = (await d.as(a)('POST', '/tokens', { body: { name: 'ci' } })).body.token;
+  const tok = (await d.as(a)('POST', '/tokens', { body: { name: 'ci', password: 'dom password 12345' } })).body.token;
   assert.equal((await change({ current: 'dom password 12345', new: 'a new password 123', all: true })).status, 200);
   problem(await d.as(a)('GET', '/auth/me'), 401, 'unauthenticated');          // the session that made the change is replaced (R3, H7-A1; r3_server.test.js has the new one)
   problem(await d.as(b)('GET', '/auth/me'), 401, 'unauthenticated');          // the other session ended
-  assert.equal((await d.request('GET', '/auth/me', { token: tok })).status, 200, 'all alone keeps the API tokens');
+  problem(await d.request('GET', '/auth/me', { token: tok }), 401, 'unauthenticated');          // (R4-4: the API tokens are revoked unless tokens is false)
   problem(await d.request('POST', '/auth/login', { body: { user: 'dom', password: 'dom password 12345' } }), 401, 'invalid-credentials');
   assert.equal((await d.login('dom', 'a new password 123')).status, 200);
-  // without all the other sessions stay; tokens revokes the API tokens (audit, 0.6.2), sessions or not
+  // without all the other sessions stay; tokens: false keeps the API tokens, sessions or not
   const c = await d.login('dom', 'a new password 123');
   const c2 = await d.login('dom', 'a new password 123');
-  assert.equal((await change({ current: 'a new password 123', new: 'yet another one 12', tokens: true, all: false }, c2)).status, 200);
+  const tok2 = (await d.as(c)('POST', '/tokens', { body: { name: 'ci2', password: 'a new password 123' } })).body.token;
+  assert.equal((await change({ current: 'a new password 123', new: 'yet another one 12', tokens: false, all: false }, c2)).status, 200);
   assert.equal((await d.as(c)('GET', '/auth/me')).status, 200);
-  problem(await d.request('GET', '/auth/me', { token: tok }), 401, 'unauthenticated');
+  assert.equal((await d.request('GET', '/auth/me', { token: tok2 })).status, 200);
 }));
 
 test('API tokens: made once, used as bearer, read-only, revoked, expired, listed', withDeploy({}, async (d) => {
@@ -414,7 +418,7 @@ test('API tokens: made once, used as bearer, read-only, revoked, expired, listed
   await cast(d);
   const root = d.as(await d.login('root', 'correct horse battery'));
   const dom = d.as(await d.login('dom', 'dom password 12345'));
-  const made = await dom('POST', '/tokens', { body: { name: 'ci', days: 30 } });
+  const made = await dom('POST', '/tokens', { body: { name: 'ci', days: 30, password: 'dom password 12345' } });
   assert.equal(made.status, 201);
   assert.match(made.body.token, /^kdt_\d+_[A-Za-z0-9_-]{43}$/);
   assert.equal(made.body.info.name, 'ci');
@@ -432,7 +436,7 @@ test('API tokens: made once, used as bearer, read-only, revoked, expired, listed
   problem(await d.request('POST', '/tokens', { token: tok, body: { name: 'child' } }), 403, 'session-only');
   problem(await d.request('POST', '/auth/password', { token: tok, body: { current: 'a', new: 'b' } }), 403, 'session-only');
   // read-only
-  const ro = (await dom('POST', '/tokens', { body: { name: 'ro', read_only: true } })).body.token;
+  const ro = (await dom('POST', '/tokens', { body: { name: 'ro', read_only: true, password: 'dom password 12345' } })).body.token;
   assert.equal((await d.request('GET', '/principals', { token: ro })).status, 200);
   problem(await d.request('POST', '/principals', { token: ro, body: { kind: 'group', name: 'x' } }), 403, 'read-only-token');
   // listing: own tokens; a global master may list all or those of a principal
@@ -457,12 +461,12 @@ test('API tokens: made once, used as bearer, read-only, revoked, expired, listed
   assert.equal((await dom('GET', '/tokens')).body.tokens[0].last_used_at, used);
   // a global master makes a token for another principal; nobody else does; the principal must exist
   const svc = await d.makeUser('svc', null);
-  assert.equal((await root('POST', '/tokens', { body: { name: 'for svc', principal: svc } })).body.info.principal, 'svc');
+  assert.equal((await root('POST', '/tokens', { body: { name: 'for svc', principal: svc, password: 'correct horse battery' } })).body.info.principal, 'svc');
   problem(await dom('POST', '/tokens', { body: { name: 'x', principal: svc } }), 403, 'forbidden');
-  problem(await root('POST', '/tokens', { body: { name: 'x', principal: 999 } }), 404, 'not-found');
+  problem(await root('POST', '/tokens', { body: { name: 'x', principal: 999, password: 'correct horse battery' } }), 404, 'not-found');
   problem(await root('POST', '/tokens', { body: { name: 'x', days: 366 } }), 400, 'bad-request');
   // revoke: the owner or a global master; others see no such token
-  const other = (await root('POST', '/tokens', { body: { name: 'rootsx' } })).body.info.id;
+  const other = (await root('POST', '/tokens', { body: { name: 'rootsx', password: 'correct horse battery' } })).body.info.id;
   problem(await dom('DELETE', `/tokens/${other}`), 404, 'not-found');
   problem(await dom('DELETE', '/tokens/999'), 404, 'not-found');
   problem(await dom('DELETE', '/tokens/abc'), 404, 'not-found');
@@ -478,7 +482,7 @@ test('a disabled user: its tokens are revoked and its sessions end', withDeploy(
   await cast(d);
   const root = d.as(await d.login('root', 'correct horse battery'));
   const dom = d.as(await d.login('dom', 'dom password 12345'));
-  const tok = (await dom('POST', '/tokens', { body: { name: 'ci' } })).body.token;
+  const tok = (await dom('POST', '/tokens', { body: { name: 'ci', password: 'dom password 12345' } })).body.token;
   assert.equal((await root('PATCH', '/principals/2', { body: { disabled: true } })).status, 200);
   problem(await d.request('GET', '/auth/me', { token: tok }), 401, 'unauthenticated');
   assert.equal((await root('PATCH', '/principals/2', { body: { disabled: false } })).status, 200);
@@ -516,9 +520,9 @@ test('a token cannot be made for a group (0.6.1)', withDeploy({}, async (d) => {
   await cast(d);
   const gid = await d.makeUser('grp', null, { kind: 'group' });
   const root = d.as(await d.login('root', 'correct horse battery'));
-  problem(await root('POST', '/tokens', { body: { name: 'g', principal: gid } }), 409, 'not-a-user');
+  problem(await root('POST', '/tokens', { body: { name: 'g', principal: gid, password: 'correct horse battery' } }), 409, 'not-a-user');
   assert.equal((await root('GET', '/tokens?all=true')).body.tokens.length, 0);
-  assert.equal((await root('POST', '/tokens', { body: { name: 'u', principal: 2 } })).status, 201);
+  assert.equal((await root('POST', '/tokens', { body: { name: 'u', principal: 2, password: 'correct horse battery' } })).status, 201);
 }));
 
 test('a token of a group made before 0.7 keeps working; --check names it (inspect: a warning), a revoked or expired one is not named', withDeploy({}, async (d) => {

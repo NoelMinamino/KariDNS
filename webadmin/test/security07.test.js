@@ -104,8 +104,8 @@ test('a network locked out of the account: the password check of a session and t
   const s = await d.login('dom', 'dom password 12345');
   const dom = d.as(s);
   // TOTP on for dom (before the lock)
-  const enrol = await dom('POST', '/auth/totp', { body: { action: 'enroll' } });
-  const conf = await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t) } });
+  const enrol = await dom('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
+  const conf = await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t), password: 'dom password 12345' } });
   is(conf, 200);
   const dom2 = d.as({ cookie: /karidns_session=([^;]+)/.exec(conf.headers.get('set-cookie'))[1], csrf: conf.body.csrf });
   // a session that has not done its TOTP step (as after a sign-in with a provider)
@@ -146,8 +146,8 @@ test('a TOTP code is accepted once, also by concurrent logins (RFC 6238 section 
   d.app.now = () => clock.t;
   await cast(d);
   const dom = d.as(await d.login('dom', 'dom password 12345'));
-  const enrol = await dom('POST', '/auth/totp', { body: { action: 'enroll' } });
-  is(await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t) } }), 200);
+  const enrol = await dom('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
+  is(await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, clock.t), password: 'dom password 12345' } }), 200);
   const body = { user: 'dom', password: 'dom password 12345', totp: code(enrol.body.secret, clock.t, 1) };
   const rs = await Promise.all([1, 2, 3].map(() => d.request('POST', '/auth/login', { body })));
   assert.deepEqual(rs.map((r) => r.status).sort(), [200, 401, 401]);

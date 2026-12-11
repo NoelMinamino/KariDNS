@@ -23,7 +23,8 @@ function passwordSection(ctx) {
   const next = field({ label: t('account.pw-new'), type: 'password', name: 'new', autocomplete: 'new-password', required: true, maxlength: 1024, hint: t('account.pw-rules', { min: PASSWORD_MIN }) });
   const again = field({ label: t('account.pw-again'), type: 'password', name: 'again', autocomplete: 'new-password', required: true, maxlength: 1024 });
   const others = checkbox({ label: t('account.pw-others'), checked: true, name: 'all' });
-  const tokens = checkbox({ label: t('account.pw-tokens'), checked: false, name: 'tokens' });
+  // (R4-4: the service revokes them unless told not to; the box is ticked, as the default is)
+  const tokens = checkbox({ label: t('account.pw-tokens'), checked: true, name: 'tokens' });
   const msg = message('status');
   const err = message('error');
   const submit = h('button', { type: 'submit', class: 'primary' }, t('account.pw-change'));
@@ -121,6 +122,13 @@ async function oidcSection(ctx, creds) {
     creds?.password === false ? h('p', { class: 'notice' }, t('account.oidc-nopw')) : null);
 }
 
+// R4-3, R4-4: the answer `reauth-required` (an account without a password whose sign-in is more than 10 minutes old): the message and a button that signs out, so the
+// person signs in again (with its identity provider) and comes back.  -> nodes for a message widget
+export function signInAgain(ctx, e) {
+  const { i18n, session } = ctx;
+  return [...problemNodes(i18n, e), ' ', h('button', { type: 'button', on: { click: () => { session.logout(false).catch((x) => ctx.announce(i18n.errorText(x), 'assertive')); } } }, i18n.t('common.sign-in-again'))];
+}
+
 function tokenState(tok, nowMs) {
   if (tok.revoked_at) return 'revoked';
   return Date.parse(tok.expires_at) <= nowMs ? 'expired' : 'active';
@@ -175,21 +183,29 @@ function tokensSection(ctx) {
   const name = field({ label: t('account.tok-name'), name: 'name', required: true, maxlength: 255, spellcheck: false });
   const days = field({ label: t('account.tok-days'), type: 'number', name: 'days', value: '90', inputmode: 'numeric', hint: t('account.tok-days-hint') });
   const ro = checkbox({ label: t('account.tok-readonly'), checked: false, name: 'read_only' });
+  // R4-4: making a token asks for the password again; an account without one needs a recent sign-in (the service says which: GET /auth/me session.reauth)
+  const withPassword = session.state.me?.session?.reauth === 'password';
+  const pw = field({ label: t('account.pw-current'), type: 'password', name: 'password', autocomplete: 'current-password', required: true, maxlength: 1024, hint: t('account.tok-pw-hint') });
   const make = h('button', { type: 'submit', class: 'primary' }, t('account.tok-create'));
-  const form = h('form', { class: 'stack', novalidate: true }, h('h3', null, t('account.tok-new')), name.node, days.node, ro.node, err.node, h('div', { class: 'actions' }, make));
+  const form = h('form', { class: 'stack', novalidate: true }, h('h3', null, t('account.tok-new')), name.node, days.node, ro.node,
+    withPassword ? pw.node : h('p', { class: 'hint' }, t('account.tok-recent')), err.node, h('div', { class: 'actions' }, make));
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     err.set(null);
     name.setError(null);
     days.setError(null);
+    pw.setError(null);
     const d = Number(days.input.value);
     if (!name.input.value.trim()) { name.setError(t('account.tok-need-name')); name.focus(); return; }
     if (!Number.isInteger(d) || d < 1 || d > 365) { days.setError(t('account.tok-bad-days')); days.focus(); return; }
+    if (withPassword && !pw.input.value) { pw.setError(t('account.pw-need-current')); pw.focus(); return; }
     busy(make, async () => {
+      const password = withPassword ? pw.input.value : undefined;
+      pw.input.value = '';                                  // (a password is not kept on the page)
       try {
         const tokenName = name.input.value.trim();
         const creator = session.state.me?.principal.id;
-        const r = await api.post('/tokens', { name: tokenName, read_only: ro.input.checked, days: d });
+        const r = await api.post('/tokens', { name: tokenName, read_only: ro.input.checked, days: d, ...(password !== undefined ? { password } : {}) });
         if (!alive) { await abandon(r, tokenName, creator); return; }
         name.input.value = '';
         showToken(r.token);
@@ -197,6 +213,7 @@ function tokensSection(ctx) {
       } catch (e) {
         if (!alive) return;
         if (e.code === 'bad-request' && e.errors.some((x) => x.pointer === '/name')) name.setError(i18n.errorText(e));
+        else if (e.code === 'wrong-password' && withPassword) { pw.setError(i18n.errorText(e)); pw.focus(); } else if (e.code === 'reauth-required') err.setNodes(...signInAgain(ctx, e));
         else err.setNodes(...problemNodes(i18n, e));
       }
     });

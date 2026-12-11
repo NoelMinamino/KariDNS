@@ -106,6 +106,14 @@ test('the GUI against the API: forced TOTP enrolment of a global master, the cod
     await ui.submit(ui.q('form'));
     assert.equal(ui.q('h1').textContent, 'Set up two-step verification');
     assert.equal(ui.q('nav'), null);
+    // R4-3: the password first (a wrong one is said at the field), then the key
+    ui.type(ui.input('password'), 'not the password');
+    await ui.submit(ui.q('form'));
+    assert.equal(ui.input('password').parentNode.querySelector('p.error').textContent, 'The password is wrong.');
+    assert.equal(ui.q('svg path'), null);
+    ui.type(ui.input('password'), 'correct horse battery');
+    await ui.submit(ui.q('form'));
+    assert.equal(ui.input('password'), undefined, 'the password field is gone');
     assert.ok(ui.q('svg path').getAttribute('d').length > 200, 'the QR code is drawn');
     const key = ui.q('.key').textContent.replace(/ /g, '');
     assert.match(key, /^[A-Z2-7]{32}$/);
@@ -134,6 +142,10 @@ test('the GUI against the API: forced TOTP enrolment of a global master, the cod
     const form = ui.qa('form').find((f) => f.querySelector('input[name=days]'));
     ui.type(ui.input('name', form), 'automation');
     await ui.submit(form);
+    assert.equal(ui.input('password', form).parentNode.querySelector('p.error').textContent, 'Enter your current password.', 'R4-4: a token asks for the password');
+    ui.type(ui.input('password', form), 'correct horse battery');
+    await ui.submit(form);
+    assert.equal(ui.input('password', form).value, '', 'the password is not kept in the form');
     const token = ui.q('code.token').textContent;
     assert.match(token, /^kdt_\d+_[A-Za-z0-9_-]+$/);
     assert.equal((await d.request('GET', '/principals', { token })).status, 200, 'the token works');
@@ -205,7 +217,7 @@ test('the GUI against the API: forced TOTP enrolment of a global master, the cod
     // the stale-token case: the cookie is replaced behind the page (a TOTP confirmation elsewhere does that); the write finds the new token by itself
     const fresh = await d.login('dom', 'dom password 12345');
     bf2.jar.cookie = `karidns_session=${fresh.cookie}`;
-    const made = await p2.app.api.post('/tokens', { name: 'after the swap' });
+    const made = await p2.app.api.post('/tokens', { name: 'after the swap', password: 'dom password 12345' });
     assert.match(made.token, /^kdt_/);
     // the password with "sign out my other sessions": the other session ends, this one stays
     const elsewhere = await d.login('dom', 'dom password 12345');

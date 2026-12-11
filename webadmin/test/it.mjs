@@ -56,9 +56,9 @@ eq('no credential: 401', (await call('GET', '/principals')).status, 401);
 let admin = await login('admin', process.env.IT_ADMIN_PASSWORD);
 eq('the first login of a global master asks for TOTP enrolment', [admin.status, admin.r.body.totp], [200, { enabled: false, enrollment_required: true }]);
 eq('...and until then only /auth answers', type(await admin.do('GET', '/principals')), 'totp-required');
-const enrol = await admin.do('POST', '/auth/totp', { body: { action: 'enroll' } });
+const enrol = await admin.do('POST', '/auth/totp', { body: { action: 'enroll', password: process.env.IT_ADMIN_PASSWORD } });
 check('enrolment gives a secret', /^[A-Z2-7]{32}$/.test(enrol.body.secret));
-const conf = await admin.do('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret) } });
+const conf = await admin.do('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret), password: process.env.IT_ADMIN_PASSWORD } });
 eq('confirming with a code', conf.status, 200);
 const secret = enrol.body.secret;
 admin = { do: (m, p, o = {}) => call(m, p, { cookie: /karidns_session=([^;]+)/.exec(conf.headers.get('set-cookie'))[1], csrf: conf.body.csrf, origin: ORIGIN, ...o }) };
@@ -206,10 +206,11 @@ check('tokens, all of them', tl.status === 200 && Array.isArray(tl.body.tokens),
 
 // ---------------------------------------------------------------------------------------------------------------------------------- tokens, CSRF
 console.log('-- tokens, CSRF and Origin');
-const tok = await D.do('POST', '/tokens', { body: { name: 'ci', days: 10 } });
+eq('a token asks for the password again (R4-4)', [type(await D.do('POST', '/tokens', { body: { name: 'ci' } })), type(await D.do('POST', '/tokens', { body: { name: 'ci', password: 'not the password' } }))], ['bad-request', 'wrong-password']);
+const tok = await D.do('POST', '/tokens', { body: { name: 'ci', days: 10, password: 'Sunrise-Harbor-42' } });
 eq('a token is made once', [tok.status, /^kdt_\d+_[\w-]{43}$/.test(tok.body.token)], [201, true]);
 eq('...and acts as its principal', (await call('GET', '/datasets/main/zones', { token: tok.body.token })).body.zones.map((z) => z.name), ['example.test.']);
-const ro = (await D.do('POST', '/tokens', { body: { name: 'ro', read_only: true } })).body.token;
+const ro = (await D.do('POST', '/tokens', { body: { name: 'ro', read_only: true, password: 'Sunrise-Harbor-42' } })).body.token;
 eq('a read-only token reads and cannot write', [(await call('GET', '/principals', { token: ro })).status, type(await call('POST', '/principals', { token: ro, body: { kind: 'group', name: 'z' } }))], [200, 'read-only-token']);
 eq('a token makes no token', type(await call('POST', '/tokens', { token: tok.body.token, body: { name: 'child' } })), 'session-only');
 eq('cookie and token together are refused', type(await call('GET', '/auth/me', { cookie: D.cookie, token: tok.body.token })), 'both-credentials');
@@ -217,17 +218,44 @@ eq('a revoked token is dead', [(await D.do('DELETE', `/tokens/${tok.body.info.id
 const post = (o) => call('POST', '/principals', { cookie: D.cookie, body: { kind: 'group', name: 'csrf-test' }, ...o });
 eq('an unsafe request needs the CSRF token and the Origin', [type(await post({})), type(await post({ csrf: D.csrf })), type(await post({ csrf: D.csrf, origin: 'http://evil.test' }))], ['csrf', 'csrf', 'csrf']);
 
+// ---------------------------------------------------------------------------------------------------------------------------------- R4 (review of 2026-12-11)
+console.log('-- what a token of a global master cannot do; promotions revoke tokens (R4-2, R4-10)');
+const adminId = (await admin.do('GET', '/auth/me')).body.principal.id;
+const adminTok = (await admin.do('POST', '/tokens', { body: { name: 'adm', password: process.env.IT_ADMIN_PASSWORD } })).body.token;
+const gm = (await mk('/principals', { kind: 'group', name: 'masters' })).principal.id;
+const spare = (await mk('/principals', { kind: 'user', name: 'spare', password: 'Extra-Pass-12345' })).principal.id;
+await mk('/grants', { principal: gm, role: 'global_master', policy: wide });
+const byTok = async (m, p, body) => type(await call(m, p, { token: adminTok, body }));
+eq('a global token makes no user, sets no password, resets no TOTP, links no identity, gives no global power', [
+  await byTok('POST', '/principals', { kind: 'user', name: 'intruder', password: 'Intruder-Pass-123' }),
+  await byTok('PUT', `/principals/${dom}/password`, { password: 'Taken-Over-12345' }),
+  await byTok('POST', `/principals/${dom}/credentials`, { action: 'unlock' }),
+  await byTok('DELETE', `/principals/${dom}/oidc`),
+  await byTok('POST', '/grants', { principal: spare, role: 'global_master', policy: wide }),
+  await byTok('POST', `/principals/${gm}/members`, { member: spare }),
+], ['session-only', 'session-only', 'session-only', 'session-only', 'session-only', 'session-only']);
+eq('...but still does the rest (a domain grant)', (await call('POST', '/grants', { token: adminTok, body: { principal: spare, role: 'domain_master', dataset: 'main', zone: 'example.test', policy: web } })).status, 201);
+eq('one\'s own password is changed at /auth/password only', type(await admin.do('PUT', `/principals/${adminId}/password`, { body: { password: 'Without-The-Old-1' } })), 'self');
+const promo = (await mk('/principals', { kind: 'user', name: 'promo', password: 'Raise-Pass-12345' })).principal.id;
+const P = await login('promo', 'Raise-Pass-12345');
+const promoTok = (await P.do('POST', '/tokens', { body: { name: 'mine', password: 'Raise-Pass-12345' } })).body.token;
+eq('a token of a user that is no global master works', (await call('GET', '/auth/me', { token: promoTok })).status, 200);
+eq('added to a group that holds global_master (with a session)', (await admin.do('POST', `/principals/${gm}/members`, { body: { member: promo } })).status, 201);
+eq('...its token made before is revoked, the administrator\'s is not', [(await call('GET', '/auth/me', { token: promoTok })).status, (await call('GET', '/auth/me', { token: adminTok })).status], [401, 200]);
+
 // ---------------------------------------------------------------------------------------------------------------------------------- lockout, expiry, disabling
 console.log('-- lockout, expiry, a disabled user');
 for (let i = 0; i < 10; i++) await call('POST', '/auth/login', { body: { user: 'victim', password: 'not the password' } });
 eq('ten failures lock the account: the right password is refused too', type(await call('POST', '/auth/login', { body: { user: 'victim', password: 'Cobalt-Ranger-31' } })), 'invalid-credentials');
 eq('...as seen by an administrator', (await admin.do('GET', `/principals/${victim}`)).body.credentials.locked, true);
 const dis = await login('sub', 'Maple-Anchor-77');
-const disTok = (await dis.do('POST', '/tokens', { body: { name: 'x' } })).body.token;
+const disTok = (await dis.do('POST', '/tokens', { body: { name: 'x', password: 'Maple-Anchor-77' } })).body.token;
 eq('an administrator disables a user', (await admin.do('PATCH', `/principals/${sub}`, { body: { disabled: true } })).status, 200);
 eq('...its session and its token stop at once, and it cannot log in', [(await dis.do('GET', '/auth/me')).status, (await call('GET', '/auth/me', { token: disTok })).status, (await call('POST', '/auth/login', { body: { user: 'sub', password: 'Maple-Anchor-77' } })).status], [401, 401, 401]);
 const D2 = await login('dom', 'Sunrise-Harbor-42');
+const d2Tok = (await D2.do('POST', '/tokens', { body: { name: 'before', password: 'Sunrise-Harbor-42' } })).body.token;
 eq('a password is changed with the old one', [type(await D2.do('POST', '/auth/password', { body: { current: 'wrong password 12', new: 'a new password 123' } })), (await D2.do('POST', '/auth/password', { body: { current: 'Sunrise-Harbor-42', new: 'a new password 123' } })).status, (await login('dom', 'a new password 123')).status], ['wrong-password', 200, 200]);
+eq('...and the tokens made with the old one are revoked (R4-4)', (await call('GET', '/auth/me', { token: d2Tok })).status, 401);
 
 // a session that is not used is over after session-idle seconds (the server runs with 8)
 const idle = await login('dom', 'a new password 123');

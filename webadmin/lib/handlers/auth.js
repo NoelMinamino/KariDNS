@@ -1,7 +1,7 @@
 // /auth/*, /tokens: logging in and out, the session, TOTP, the password, API tokens (planning 3, 4).
 
 import crypto from 'node:crypto';
-import { ApiError, forbidden, notFound, conflict } from '../errors.js';
+import { ApiError, badRequest, forbidden, notFound, conflict } from '../errors.js';
 import { shape, query, LIMIT, CURSOR } from '../validate.js';
 import * as S from '../store.js';
 import { hashPassword, verifyPassword, totpVerify, wrapSecret, unwrapSecret, base32, otpauthUri, randomToken, tokenText, tokenHash } from '../crypto.js';
@@ -98,6 +98,9 @@ export async function login(ctx) {
   }
   const enrolRequired = needsTotp(s, grants) && !creds.totp_enabled;
   const sess = await app.backend.tx({ principal: p.id, name: p.name, write: true }, async (tx) => {
+    // R4-6: the password was checked against the hash of the first transaction; the session is made only while that is still the user's password and the user is not
+    // disabled (an administrator's reset or disable in between wins, as if it had come first)
+    if (!(await sameCredentials(tx, p.id, creds, null, 0, { totp: true }))) return null;
     // (a code that a concurrent login used first is refused like a used one: the step is advanced by compare-and-swap)
     if (!(await S.recordLoginSuccess(tx, p.id, wrapped, creds.totp_secret))) return null;
     await S.deleteExpiredSessions(tx, now, p.id);
@@ -129,7 +132,8 @@ export async function me(ctx) {
   const groups = await ctx.db((tx) => S.groupsOf(tx, auth.principal.id));
   const global = isGlobal(auth.grants);
   // a session that has not done the TOTP step: is the person to enrol (no TOTP yet) or to give the code (a sign-in with a provider, TOTP on)?
-  const step = auth.kind === 'session' && !auth.totpOk ? ((await ctx.db((tx) => S.getCredentials(tx, auth.principal.id)))?.totp_enabled ? 'verify' : 'enrol') : null;
+  const creds = auth.kind === 'session' ? await ctx.db((tx) => S.getCredentials(tx, auth.principal.id)) : undefined;
+  const step = auth.kind === 'session' && !auth.totpOk ? (creds?.totp_enabled ? 'verify' : 'enrol') : null;
   const grantable = auth.grants.filter((g) => g.role === 'domain_master').map((g) => ({ dataset: app.datasetOfSchema(g.data_schema)?.name ?? g.data_schema, zone: absolute(g.zone_name) }));
   return {
     principal: principalView(auth.principal),
@@ -138,7 +142,12 @@ export async function me(ctx) {
     grants: auth.grants.map((g) => grantView(app, g)),
     capabilities: { global, manage_principals: global, manage_policies: global, create_zones: global, grant_on: grantable },
     session: auth.kind === 'session'
-      ? { csrf: auth.csrf, totp_ok: auth.totpOk, ...(step ? { totp_step: step } : {}), expires_at: new Date(auth.sessionExpires).toISOString(), ...idleView(app, auth.idleChoice) }
+      ? {
+        csrf: auth.csrf, totp_ok: auth.totpOk, ...(step ? { totp_step: step } : {}), expires_at: new Date(auth.sessionExpires).toISOString(), ...idleView(app, auth.idleChoice),
+        // R4-3, R4-4: how TOTP enrolment and a new token prove the owner again: the password, or (no password) a sign-in younger than reauth_until
+        reauth: creds?.password_hash ? 'password' : 'sign-in', signed_in_at: new Date(auth.sessionCreated).toISOString(),
+        ...(creds?.password_hash ? {} : { reauth_until: new Date(auth.sessionCreated + RECENT_SIGNIN_MS).toISOString() }),
+      }
       : { token: true, read_only: auth.readOnly },
   };
 }
@@ -185,6 +194,49 @@ async function reauth(ctx, password) {
 // the code check of TOTP verify and disable while the account is locked from this network (F-36): it fails as a wrong code does, and is not counted
 const codeLocked = (ctx) => ctx.app.lockouts.locked(ctx.auth.principal.id, ctx.ip);
 
+// How old a sign-in may be for an account without a password to do what asks for the password again (R4-3, R4-4: TOTP enrolment, a new API token).
+export const RECENT_SIGNIN_MS = 10 * 60 * 1000;
+
+// R4-3, R4-4 (review of 2026-12-11): what makes a lasting credential (TOTP enrolment, an API token) asks the person to prove again that it is the account's owner, so
+// that a stolen cookie is not enough: the password, with the limits of reauth(); an account that has none (it signs in with an identity provider) needs a session that
+// was signed in less than RECENT_SIGNIN_MS ago (sessions.created_at: the time of the sign-in, which a session that replaces another keeps; session.js newSession).  A session from the future (a clock stepped back) is no
+// recent one.  -> the credentials row the proof was checked against (for sameCredentials).
+async function reauthAction(ctx, password) {
+  const { app, auth } = ctx;
+  const creds = await ctx.db((tx) => S.getCredentials(tx, auth.principal.id));
+  if (creds?.password_hash) {
+    if (password === undefined) throw new ApiError(400, 'bad-request', 'password is required: this asks for the password again', { errors: [{ code: 'bad-request', severity: 'error', text: 'this field is required', pointer: '/password' }] });
+    return reauth(ctx, password);
+  }
+  if (password !== undefined) throw badRequest('this account has no password: leave password out (a sign-in less than 10 minutes old is needed instead)', '/password');
+  const age = app.now() - auth.sessionCreated;
+  if (!(age >= 0 && age < RECENT_SIGNIN_MS)) throw forbidden('sign in again: this needs a sign-in less than 10 minutes old', 'reauth-required');
+  return creds ?? null;
+}
+
+// R4-6 (review of 2026-12-11): inside the transaction that commits an authenticated action, under the lock of the principal's credential state (store.js
+// lockCredentials): is the state still the one the action was authenticated against?  The principal exists and is not disabled; its password (hash and time of the
+// change) and its linked identity are those of `seen`; and, with `idHash`, the session the request came with is still there (a reset, a disable, a TOTP reset or a
+// change of the link deletes it).  With `totp` (a login, the sign-in with a provider), the TOTP state too: whether it is on and its secret (a confirmation by the owner
+// in between ends every session made by the password alone, R3 js-server#4, and the session about to be written was judged by the old state: whether the step is
+// needed, whether a code was asked).  false: refuse as a failed authentication, and write nothing.
+export async function sameCredentials(tx, id, seen, idHash = null, nowMs = 0, { totp = false } = {}) {
+  await S.lockCredentials(tx, [id]);
+  const p = await S.getPrincipal(tx, id);
+  if (!p || p.disabled) return false;
+  const c = await S.getCredentials(tx, id);
+  for (const k of ['password_hash', 'password_changed_at', 'oidc_issuer', 'oidc_subject']) if ((c?.[k] ?? null) !== (seen?.[k] ?? null)) return false;
+  // (the secret only when TOTP was on: with it off, a pending enrolment of the user's own in another session changes it and is no reason to refuse; with it on, the
+  // step a concurrent login or verify advanced makes this code a used one, as recordLoginSuccess judges too)
+  if (totp && (Boolean(c?.totp_enabled) !== Boolean(seen?.totp_enabled) || (seen?.totp_enabled && (c?.totp_secret ?? null) !== (seen?.totp_secret ?? null)))) return false;
+  return idHash === null || Boolean(await S.lookupSession(tx, idHash, nowMs));
+}
+
+// the refusal of an authenticated action whose credential state changed before its commit (sameCredentials): a password that was checked is no longer the
+// password; a session is no longer one
+const stateChanged = (checkedPassword) => (checkedPassword ? forbidden('the password is wrong', 'wrong-password')
+  : new ApiError(401, 'unauthenticated', 'the credential is not valid', { headers: { 'WWW-Authenticate': 'Bearer realm="karidns"' } }));
+
 export async function totp(ctx) {
   const { app, auth } = ctx;
   const body = shape(ctx.body, {
@@ -199,8 +251,12 @@ export async function totp(ctx) {
 
   if (body.action === 'enroll') {
     if (creds.totp_enabled) throw conflict('TOTP is on already: disable it first', 'totp-enabled');
+    const seen = await reauthAction(ctx, body.password);
     const secret = crypto.randomBytes(20);
-    await ctx.db((tx) => S.setTotp(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: secret.toString('hex'), u: -1 })), false), { write: true });
+    await ctx.db(async (tx) => {
+      if (!(await sameCredentials(tx, id, seen, auth.idHash, app.now()))) throw stateChanged(Boolean(seen?.password_hash));
+      await S.setTotp(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: secret.toString('hex'), u: -1 })), false);
+    }, { write: true });
     const b32 = base32(secret);
     return { secret: b32, uri: otpauthUri('KariDNS', auth.principal.name, b32), message: 'confirm with a code: {"action":"confirm","code":"123456"}' };
   }
@@ -210,14 +266,19 @@ export async function totp(ctx) {
     if (!body.code) throw new ApiError(400, 'bad-request', 'code is required', { errors: [{ code: 'bad-request', severity: 'error', text: 'this field is required', pointer: '/code' }] });
     const sec = creds.totp_secret && JSON.parse(unwrapSecret(app.key, id, creds.totp_secret) ?? 'null');
     if (!sec) throw conflict('there is no pending enrolment: enrol first', 'no-enrolment');
+    // R4-3: the confirmation ends every other session of the user, so a stolen cookie of a session before the TOTP step must not be enough for it (the owner would be
+    // locked out): the password again, or a recent sign-in
+    const seen = await reauthAction(ctx, body.password);
     const step = totpVerify(Buffer.from(sec.s, 'hex'), body.code, app.now() / 1000);
     if (step === null) throw forbidden('the code is wrong', 'wrong-code');
     // the session is replaced by one that has done the second step (the old id is worthless from now on), and so are the others of this user, as a disable does: a session that
     // the password alone made (one of a thief, made before the owner turned TOTP on) did not do the step, and must not go on once TOTP is on (R3 js-server#4)
     const sess = await ctx.db(async (tx) => {
+      // (the secret confirmed must still be the pending one: another enrolment in between makes this code one of an old secret)
+      if (!(await sameCredentials(tx, id, seen, auth.idHash, app.now())) || (await S.getCredentials(tx, id))?.totp_secret !== creds.totp_secret) throw stateChanged(Boolean(seen?.password_hash));
       await S.setTotp(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: sec.s, u: step })), true);
       await S.deleteSessionsOf(tx, id);
-      return newSession(app, tx, id, { totpOk: true, mfaOk: true, client: clientText(ctx) });
+      return newSession(app, tx, id, { totpOk: true, mfaOk: true, client: clientText(ctx), signedInMs: auth.sessionCreated });
     }, { write: true });
     return reply(200, { csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString(), totp: { enabled: true, enrollment_required: false } },
       { headers: { 'Set-Cookie': cookieHeader(sess.value, app.settings['session-max'], secure(app)) } });
@@ -239,10 +300,12 @@ export async function totp(ctx) {
       throw forbidden('the code is wrong', 'wrong-code');
     }
     const sess = await ctx.db(async (tx) => {
+      // (R4-6: a reset of the password, a disable or the end of this session between the code check and here wins: no new session after it)
+      if (!(await sameCredentials(tx, id, creds, auth.idHash, app.now()))) return null;
       // (the step advances by compare-and-swap, as for a login: F-37)
       if (!(await S.recordLoginSuccess(tx, id, wrapSecret(app.key, id, JSON.stringify({ s: sec.s, u: step })), creds.totp_secret))) return null;
       await S.deleteSession(tx, auth.idHash);
-      return newSession(app, tx, id, { totpOk: true, mfaOk: true, client: clientText(ctx) });
+      return newSession(app, tx, id, { totpOk: true, mfaOk: true, client: clientText(ctx), signedInMs: auth.sessionCreated });
     }, { write: true });
     if (!sess) {
       loginFailed(app, auth.principal, ctx.ip);
@@ -270,6 +333,8 @@ export async function totp(ctx) {
     throw forbidden('the code is wrong', 'wrong-code');
   }
   await ctx.db(async (tx) => {
+    // (R4-6, as for a password change: a reset or disable that came between the password check and this one wins)
+    if (!(await sameCredentials(tx, id, creds, auth.idHash, app.now()))) throw stateChanged(Boolean(creds.password_hash));
     await S.setTotp(tx, id, null, false);
     await S.deleteSessionsOf(tx, id, auth.idHash);
   }, { write: true });
@@ -280,20 +345,22 @@ export async function password(ctx) {
   const { app, auth } = ctx;
   const body = shape(ctx.body, { current: { type: 'string', required: true, min: 1, max: 1024, noControl: false }, new: { ...PASSWORD, required: true }, all: { type: 'bool' }, tokens: { type: 'bool' } });
   checkPassword(body.new, auth.principal.name);
-  await reauth(ctx, body.current);
+  const seen = await reauth(ctx, body.current);
   const hash = await hashPassword(body.new, { ln: app.settings['scrypt-ln'] });
   const id = auth.principal.id;
   // The session that made the change is replaced by a new one, as a TOTP confirmation does (R3, H7-A1): a cookie that was taken with the old password does not outlive it.
-  // The other sessions end too unless `all` is false (the default is yes; the GUI sends what its box says).  `tokens` stays off unless asked: automation often uses
-  // them, and a password change need not stop it (audit, 0.6.2: it can be asked for).  The lockouts of other networks stay (H7-A2: the lock of an account from the
-  // network of an attacker is the account's defence; the network the owner is on has none, the password check just passed).
+  // The other sessions end too unless `all` is false (the default is yes; the GUI sends what its box says).  The API tokens are revoked too unless `tokens` is false
+  // (R4-4, review of 2026-12-11: a token made by whoever had the old password must not outlive it; before, they stayed unless asked).  The lockouts of other networks
+  // stay (H7-A2: the lock of an account from the network of an attacker is the account's defence; the network the owner is on has none, the password check just passed).
   const sess = await ctx.db(async (tx) => {
+    // R4-6: the scrypt above takes time; a reset by an administrator (or another change) in between is not overwritten: this one is refused as with a wrong password
+    if (!(await sameCredentials(tx, id, seen, auth.idHash, app.now()))) throw stateChanged(true);
     await S.setPassword(tx, id, hash, app.now());
     if (body.all ?? true) await S.deleteSessionsOf(tx, id);
     else await S.deleteSession(tx, auth.idHash);
-    if (body.tokens) await S.revokeTokensOf(tx, id, app.now());
+    if (body.tokens ?? true) await S.revokeTokensOf(tx, id, app.now());
     // (it has done the second step as much as the session it replaces did: the new password is no second factor, and no reason to lose the one that was shown)
-    return newSession(app, tx, id, { totpOk: true, mfaOk: auth.mfaOk, client: clientText(ctx) });
+    return newSession(app, tx, id, { totpOk: true, mfaOk: auth.mfaOk, client: clientText(ctx), signedInMs: auth.sessionCreated });
   }, { write: true });
   return reply(200, { password: 'changed', csrf: sess.csrf, expires_at: new Date(sess.expires).toISOString() },
     { headers: { 'Set-Cookie': cookieHeader(sess.value, app.settings['session-max'], secure(app)) } });
@@ -318,16 +385,23 @@ export async function tokenCreate(ctx) {
     read_only: { type: 'bool' },
     days: { type: 'int', min: 1, max: 365 },
     principal: { type: 'int', min: 1, max: 999999999999999 },
+    password: { type: 'string', min: 1, max: 1024, noControl: false },
   });
   const principalId = body.principal ?? auth.principal.id;
   if (principalId !== auth.principal.id) requireGlobal(ctx);
+  // R4-4 (review of 2026-12-11): a token lives up to 365 days and has no TOTP step, so making one asks for the password again (or a recent sign-in), as TOTP enrolment does
+  const seen = await reauthAction(ctx, body.password);
   const secret = randomToken(32);
   const now = app.now();
   const id = await ctx.db(async (tx) => {
+    // R4-6: the target's state is locked too (a disable of it waits, and then revokes this token); both at once, in the order of the ids
+    await S.lockCredentials(tx, [principalId, auth.principal.id]);
+    if (!(await sameCredentials(tx, auth.principal.id, seen, auth.idHash, now))) throw stateChanged(Boolean(seen?.password_hash));
     if (principalId !== auth.principal.id) {
       const p = await S.getPrincipal(tx, principalId);
       if (!p) throw notFound('no such principal');
       if (p.kind !== 'user') throw conflict('only a user signs in, so only a user has tokens', 'not-a-user');       // (a token of a group would be a login nobody can account for)
+      if (p.disabled) throw conflict('this user is disabled: a token of it would not work, and would work again when it is enabled', 'disabled');
     }
     return S.createToken(tx, { principalId, name: body.name, secretHash: tokenHash(secret), readOnly: body.read_only ?? false, createdMs: now, expiresMs: now + (body.days ?? 90) * 86400000 });
   }, { write: true });

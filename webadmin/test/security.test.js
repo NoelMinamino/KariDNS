@@ -81,9 +81,9 @@ test('wrong passwords at the password form count towards the lock of the account
 
 test('a wrong TOTP code when switching TOTP off counts as a failed login too', withDeploy({}, async (d) => {
   const dom = d.as(await d.login('dom', 'dom password 12345'));
-  const e = await dom('POST', '/auth/totp', { body: { action: 'enroll' } });
+  const e = await dom('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
   assert.equal(e.status, 200);
-  const conf = await dom('POST', '/auth/totp', { body: { action: 'confirm', code: hotp(base32Decode(e.body.secret), totpStep(Date.now() / 1000)) } });
+  const conf = await dom('POST', '/auth/totp', { body: { action: 'confirm', code: hotp(base32Decode(e.body.secret), totpStep(Date.now() / 1000)), password: 'dom password 12345' } });
   assert.equal(conf.status, 200);
   const t = d.as({ cookie: /karidns_session=([^;]+)/.exec(conf.headers.get('set-cookie'))[1], csrf: conf.body.csrf });
   type(await t('POST', '/auth/totp', { body: { action: 'disable', password: 'dom password 12345', code: '000000' } }), 403, 'wrong-code');

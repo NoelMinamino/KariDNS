@@ -1,5 +1,8 @@
 // The route table of /api/v1 (planning 4).  Paths are relative to /api/v1.  auth: 'none' needs no credential; the rest needs a session or a token.  preTotp: a
-// session that has not done its TOTP step yet may call it.  sessionOnly: a token may not (it would make tokens that make tokens).  bucket: one more rate limit of
+// session that has not done its TOTP step yet may call it.  sessionOnly: a token may not (it would make tokens that make tokens; R4-2, review of 2026-12-11: nor make
+// principals, set passwords, reset TOTP or link identities, which would let a stolen token make a login of its own).  Some routes refuse a token only for some bodies, in
+// their handlers (three routes): POST /grants with the role global_master, POST /principals/:id/members to a group that holds one and PATCH /principals/:id that enables again a
+// principal that holds one (sessionOnlyFor; R4-2).  bucket: one more rate limit of
 // app.buckets per principal, after rate-api and rate-write (the reloads: rate-reload).  idn: the fields that hold names (idn.js); preIdn: the route's coarse
 // authorization, run before the names of the body are converted (gemini audit F-10: the conversion is a tool run, and costs nothing to a principal the route refuses).
 
@@ -37,16 +40,16 @@ export const ROUTES = [
   { method: 'DELETE', path: '/tokens/:id', handler: auth.tokenRevoke },
 
   { method: 'GET', path: '/principals', handler: admin.principalsList },
-  { method: 'POST', path: '/principals', handler: admin.principalCreate },
+  { method: 'POST', path: '/principals', sessionOnly: true, handler: admin.principalCreate },
   { method: 'GET', path: '/principals/:id', handler: admin.principalGet },
-  { method: 'PATCH', path: '/principals/:id', handler: admin.principalUpdate },
+  { method: 'PATCH', path: '/principals/:id', sessionOnlyFor: 'enabling again a principal that holds global_master', handler: admin.principalUpdate },
   { method: 'DELETE', path: '/principals/:id', handler: admin.principalDelete },
-  { method: 'PUT', path: '/principals/:id/password', handler: admin.principalPassword },
-  { method: 'POST', path: '/principals/:id/credentials', handler: admin.principalCredentials },
-  { method: 'PUT', path: '/principals/:id/oidc', handler: admin.principalOidcPut },
-  { method: 'DELETE', path: '/principals/:id/oidc', handler: admin.principalOidcDelete },
+  { method: 'PUT', path: '/principals/:id/password', sessionOnly: true, handler: admin.principalPassword },
+  { method: 'POST', path: '/principals/:id/credentials', sessionOnly: true, handler: admin.principalCredentials },
+  { method: 'PUT', path: '/principals/:id/oidc', sessionOnly: true, handler: admin.principalOidcPut },
+  { method: 'DELETE', path: '/principals/:id/oidc', sessionOnly: true, handler: admin.principalOidcDelete },
   { method: 'GET', path: '/principals/:id/members', handler: admin.membersList },
-  { method: 'POST', path: '/principals/:id/members', handler: admin.memberAdd },
+  { method: 'POST', path: '/principals/:id/members', sessionOnlyFor: 'a group that holds global_master', handler: admin.memberAdd },
   { method: 'DELETE', path: '/principals/:id/members/:mid', handler: admin.memberRemove },
 
   { method: 'GET', path: '/rr-policies', handler: admin.policiesList },
@@ -56,7 +59,7 @@ export const ROUTES = [
   { method: 'DELETE', path: '/rr-policies/:id', handler: admin.policyDelete },
 
   { method: 'GET', path: '/grants', idn: { query: ['zone'] }, handler: admin.grantsList },
-  { method: 'POST', path: '/grants', idn: { body: ['zone', 'suffix'], warnings: true }, preIdn: admin.grantCreateAllowed, handler: admin.grantCreate },
+  { method: 'POST', path: '/grants', idn: { body: ['zone', 'suffix'], warnings: true }, preIdn: admin.grantCreateAllowed, sessionOnlyFor: 'role global_master', handler: admin.grantCreate },
   { method: 'DELETE', path: '/grants/:id', handler: admin.grantDelete },
 
   { method: 'GET', path: '/datasets', handler: zones.datasets },

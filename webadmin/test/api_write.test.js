@@ -373,9 +373,9 @@ test('malformed requests are 400s with a pointer; tokens and sessions are checke
   is(await dom('PATCH', '/datasets/main/zones/bad%20zone/rrsets', { body: www() }), 400, 'bad-request');
   assert.equal(t.calls.length, 0);
   // a read-only token cannot write, a token can
-  const ro = (await dom('POST', '/tokens', { body: { name: 'ro', read_only: true } })).body.token;
+  const ro = (await dom('POST', '/tokens', { body: { name: 'ro', read_only: true, password: 'dom password 12345' } })).body.token;
   is(await d.request('PATCH', PATCH, { token: ro, body: www() }), 403, 'read-only-token');
-  const rw = (await dom('POST', '/tokens', { body: { name: 'rw' } })).body.token;
+  const rw = (await dom('POST', '/tokens', { body: { name: 'rw', password: 'dom password 12345' } })).body.token;
   is(await d.request('PATCH', PATCH, { token: rw, body: www() }), 200);
   assert.ok(root);
 }));

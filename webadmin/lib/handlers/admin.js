@@ -17,9 +17,37 @@ import { isGlobal, zoneGrant, maySetGrant, mayGrant, principalsScope, policiesSc
 import { canonicalZone, canonicalOwner, inZone, absolute } from '../names.js';
 import { requireGlobal, idParam, idCursor, page, clean } from './common.js';
 import { checkPassword, principalView, policyView } from './auth.js';
+import { sessionOnly } from '../session.js';
 
 const PASSWORD = { type: 'string', min: 12, max: 1024, noControl: false };
 const ID = { type: 'int', min: 1, max: 999999999999999 };
+
+// R4-10 (review of 2026-12-11): a principal that becomes a global master keeps no API token made before.  A token has no TOTP step, and one that a user made while it had
+// less power would get global power with it.  `change` runs between two counts of the global masters among `under` and its members (directly or through groups); the
+// tokens of those that are global masters only after it are revoked in the same transaction (under the lock of their credential state, so that a token made at the same
+// time is either seen and revoked or made after the promotion: store.js lockCredentials; the audit log has the rows).  refuseToken: a change that promotes anyone is
+// for a login session (R4-2): with a token it is refused (403 session-only) and the transaction rolled back.  -> { result, promoted: [{id, name}] }
+// check: run under those locks before the change (a refusal that must see a disable made at the same time, which takes the same lock).
+async function promoting(ctx, tx, under, change, { refuseToken = false, check } = {}) {
+  // the locks of everyone who could be promoted first, in the order of the ids, before the change takes any other lock (the memberships lock of a trigger, the row of
+  // a principal): a disable, a password or a link set at the same time takes the same lock first, so the two cannot wait for each other (PostgreSQL: a deadlock, 503)
+  await S.lockCredentials(tx, [under, ...(await S.closureOf(tx, under))]);
+  if (check) await check();
+  const before = await S.globalsUnder(tx, under);
+  const result = await change();
+  const promoted = [...(await S.globalsUnder(tx, under))].filter((id) => !before.has(id));
+  if (promoted.length && refuseToken && ctx.auth.kind !== 'session') throw sessionOnly();
+  await S.lockCredentials(tx, promoted);                 // (held already, unless a member joined `under` meanwhile)
+  const names = [];
+  for (const id of promoted) {
+    await S.revokeTokensOf(tx, id, ctx.app.now());
+    names.push({ id, name: (await S.getPrincipal(tx, id))?.name ?? String(id) });
+  }
+  return { result, promoted: names };
+}
+const logPromoted = (ctx, what, promoted) => {
+  if (promoted.length) ctx.app.log.info(`auth: ${clean(ctx.auth.principal.name)} ${what}: global master now, their API tokens revoked: ${promoted.map((p) => clean(p.name)).join(', ')}`);
+};
 
 // ---------------------------------------------------------------------------------------------------------------------------------- principals
 // what a principal sees of a member of one of its groups that is neither itself nor one of its groups (principalsScope decides who sees more)
@@ -119,6 +147,7 @@ export async function principalCredentials(ctx) {
   const body = shape(ctx.body, { action: { type: 'string', required: true, values: ['reset-totp', 'unlock'] } });
   if (body.action === 'reset-totp' && id === ctx.auth.principal.id) throw conflict('you cannot reset your own TOTP here: switch it off from your account (password and code), or ask another global master', 'self');
   const r = await ctx.db(async (tx) => {
+    await S.lockCredentials(tx, [id]);                    // (R4-6: a login or a token being made at the same time sees the reset, or is seen by it)
     const p = await S.getPrincipal(tx, id);
     if (!p) return null;
     if (p.kind !== 'user') throw conflict('only a user has credentials', 'not-a-user');
@@ -151,6 +180,7 @@ export async function principalOidcPut(ctx) {
   });
   if (!ctx.app.oidc.byIssuer(body.issuer)) throw badRequest('no configured provider has this issuer', '/issuer');
   const r = await ctx.db(async (tx) => {
+    await S.lockCredentials(tx, [id]);
     const p = await S.getPrincipal(tx, id);
     if (!p) return null;
     if (p.kind !== 'user') throw conflict('only a user signs in', 'not-a-user');
@@ -170,6 +200,7 @@ export async function principalOidcDelete(ctx) {
   requireGlobal(ctx);
   const id = idParam(ctx);
   const r = await ctx.db(async (tx) => {
+    await S.lockCredentials(tx, [id]);
     const p = await S.getPrincipal(tx, id);
     if (!p) return 'principal';
     if (!(await S.clearOidc(tx, id))) return 'link';
@@ -192,15 +223,27 @@ export async function principalUpdate(ctx) {
     disabled: { type: 'bool' },
   });
   if (id === ctx.auth.principal.id && body.disabled === true) throw conflict('you cannot disable yourself', 'self');
-  const changed = await ctx.db(async (tx) => {
+  // (R4-6: a disable holds the lock of the principal's credential state, so that a login or a token being made at the same time is refused, or seen and ended here;
+  // R4-10: enabling a group again may make its members global masters again: their tokens go; R4-2 (decided 2026-12-11): enabling again a principal that holds a
+  // global_master grant, itself or through its groups, enabled or not (the rule of memberAdd), is for a login session only; the other fields stay open to a token)
+  const { result: changed, promoted } = await ctx.db(async (tx) => {
+    if (body.disabled !== true) {
+      // (judged under the lock of the credential state: a disable at the same time, by an administrator, is seen here and not undone by a token)
+      const check = async () => {
+        if (body.disabled === false && ctx.auth.kind !== 'session' && (await S.getPrincipal(tx, id))?.disabled && (await S.holdsGlobal(tx, id))) throw sessionOnly();
+      };
+      return promoting(ctx, tx, id, () => S.updatePrincipal(tx, id, body), { refuseToken: true, check });
+    }
+    await S.lockCredentials(tx, [id]);
     const n = await S.updatePrincipal(tx, id, body);
-    if (n && body.disabled === true) {
+    if (n) {
       await S.deleteSessionsOf(tx, id);
       await S.revokeTokensOf(tx, id, ctx.app.now());
     }
-    return n;
+    return { result: n, promoted: [] };
   }, { write: true });
   if (!changed && Object.keys(body).length) throw notFound('no such principal');
+  logPromoted(ctx, `enabled principal ${id} again`, promoted);
   const p = await ctx.db((tx) => S.getPrincipal(tx, id));
   if (!p) throw notFound('no such principal');
   return { principal: principalView(p) };
@@ -217,9 +260,12 @@ export async function principalDelete(ctx) {
 
 // an administrator sets the password of a user (the user's sessions end and its API tokens are revoked: a token stolen with the old
 // password would stay valid until it expires otherwise; audit, 0.6.2)
+// A login session only (R4-2), and not for oneself: one's own password is changed with POST /auth/password, which asks for the current one (R4-2, review of 2026-12-11:
+// this route did not, so a stolen session of a global master could set the password of its owner).
 export async function principalPassword(ctx) {
   const id = idParam(ctx);
   requireGlobal(ctx);
+  if (id === ctx.auth.principal.id) throw conflict('change your own password with POST /auth/password (your account): it asks for the current password', 'self');
   const body = shape(ctx.body, { password: { ...PASSWORD, required: true } });
   const p = await ctx.db((tx) => S.getPrincipal(tx, id));
   if (!p) throw notFound('no such principal');
@@ -227,6 +273,7 @@ export async function principalPassword(ctx) {
   checkPassword(body.password, p.name);
   const hash = await hashPassword(body.password, { ln: ctx.app.settings['scrypt-ln'] });
   await ctx.db(async (tx) => {
+    await S.lockCredentials(tx, [id]);                    // (R4-6: a login, password change or token that was authenticated with the old password is refused)
     await S.setPassword(tx, id, hash, ctx.app.now());
     await S.deleteSessionsOf(tx, id);
     await S.revokeTokensOf(tx, id, ctx.app.now());
@@ -252,14 +299,18 @@ export async function membersList(ctx) {
   return { group: viewIn(r.reached, r.group), members: r.members.map((m) => viewIn(r.reached, m)) };
 }
 
+// R4-2, R4-10: a member of a group that holds a global_master grant (itself or through the groups it is in, enabled or not) is or may become a global master, as with a
+// grant (POST /grants): a login session only, and the tokens of whoever it makes a global master are revoked
 export async function memberAdd(ctx) {
   requireGlobal(ctx);
   const body = shape(ctx.body, { member: { ...ID, required: true } });
-  await ctx.db(async (tx) => {
+  const { promoted } = await ctx.db(async (tx) => {
     const g = await groupOf(ctx, tx);
+    if (ctx.auth.kind !== 'session' && (await S.holdsGlobal(tx, g.id))) throw sessionOnly();
     if (!(await S.getPrincipal(tx, body.member))) throw notFound('no such principal');
-    await S.addMember(tx, g.id, body.member);
+    return promoting(ctx, tx, body.member, () => S.addMember(tx, g.id, body.member), { refuseToken: true });
   }, { write: true });
+  logPromoted(ctx, `added principal ${body.member} to group ${idParam(ctx)}`, promoted);
   return reply(201, { member: body.member });
 }
 
@@ -429,6 +480,7 @@ export async function grantCreate(ctx) {
   let ds = null;
   let zone = null;
   let suffix = null;
+  if (body.role === 'global_master' && auth.kind !== 'session') throw sessionOnly();        // (R4-2: global power is given by a login session only)
   if (body.role === 'global_master') {
     for (const f of ['dataset', 'zone', 'suffix']) if (body[f] !== undefined) throw badRequest('a global master grant has no dataset, zone or suffix', `/${f}`);
   } else {
@@ -448,7 +500,7 @@ export async function grantCreate(ctx) {
   // The authority first (gemini audit F-38): a principal that is not domain master of this zone learns nothing about the ids it names.  Then one 404 for a
   // principal or a policy that is not there and for one the caller does not see (GET /principals/:id, /rr-policies/:id), and last the width of the policy.
   if (!isGlobal(auth.grants) && !mayGrantOn(auth.grants, body.role, ds, zone)) throw forbidden(ESCALATION, 'escalation');
-  const id = await ctx.db(async (tx) => {
+  const { result: id, promoted } = await ctx.db(async (tx) => {
     // A domain master grants only to the principals it sees FOR THIS ZONE: itself, its groups and their members, and the holders of a grant on this zone (not
     // those of its other zones: a master of several zones keeps them apart; decided 2026-11-10).  mayGrantOn above made sure it is domain master of this zone.
     const reached = await reach(ctx, tx);
@@ -458,8 +510,11 @@ export async function grantCreate(ctx) {
     const pol = visible && !visible.includes(body.policy) ? undefined : await S.getPolicy(tx, body.policy);
     if (!pol) throw notFound('no such policy');
     if (!maySetGrant(auth.grants, { role: body.role, schema: ds ? ds.schema : null, zone, policy: pol })) throw forbidden(ESCALATION, 'escalation');
-    return S.createGrant(tx, { principalId: body.principal, role: body.role, schema: ds ? ds.schema : null, zone, suffix, policyId: body.policy, grantedBy: auth.principal.id });
+    const make = () => S.createGrant(tx, { principalId: body.principal, role: body.role, schema: ds ? ds.schema : null, zone, suffix, policyId: body.policy, grantedBy: auth.principal.id });
+    // (R4-10: only a global_master grant gives global power, and only a global master makes one: it sees every grant, so the counts of promoting() are whole)
+    return body.role === 'global_master' ? promoting(ctx, tx, body.principal, make, { refuseToken: true }) : { result: await make(), promoted: [] };
   }, { write: true });
+  logPromoted(ctx, `granted global_master to principal ${body.principal}`, promoted);
   return reply(201, { grant: gview(app, await ctx.db((tx) => S.getGrant(tx, id))) });
 }
 

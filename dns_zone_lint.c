@@ -462,6 +462,15 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
     }
     if (canon_ok) qsort(rrs, n, sizeof(*rrs), kc_cmp_canon_rr);
 
+    /* step 4, once for all: how many apex ZONEMDs there are for each supported (Scheme 1, Hash 1 / 2) and which is the first (R3-Z1: a scan of the arena for each
+     * ZONEMD was ZONEMDs x records) */
+    size_t zm_n[3] = {0, 0, 0}, zm_first[3] = {0, 0, 0};
+    for (size_t j = 0; canon_ok && j < arena->count; j++) {
+        const dns_record_t *o = &arena->records[j];
+        uint8_t os, oh;
+        if (o->type_code != 63 || !domain_names_match_ci(o->name, domain) || !zonemd_scheme_halg(o, &os, &oh) || os != 1 || (oh != 1 && oh != 2)) continue;
+        if (zm_n[oh]++ == 0) zm_first[oh] = j;
+    }
     bool all_valid = canon_ok;
     bool have_md[3] = {false, false, false};
     uint8_t md[3][EVP_MAX_MD_SIZE];
@@ -489,15 +498,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
             continue;
         }
         /* step 4: 同じ (Scheme, Hash Algorithm) の ZONEMD が複数あれば、それらでの検証は成功としない */
-        bool dup_before = false, dup_after = false;
-        for (size_t j = 0; j < arena->count; j++) {
-            const dns_record_t *o = &arena->records[j];
-            uint8_t os, oh;
-            if (j == i || o->type_code != 63 || !domain_names_match_ci(o->name, domain) ||
-                !zonemd_scheme_halg(o, &os, &oh) || os != scheme || oh != halg) continue;
-            if (j < i) dup_before = true;
-            else dup_after = true;
-        }
+        const bool dup_before = zm_first[halg] != i, dup_after = zm_first[halg] == i && zm_n[halg] > 1;
         if (dup_before) continue; // 最初の 1 件で報告済み
         if (dup_after) {
             kc_error(t, DC_ZONE_ZONEMD_DUPLICATE, "Zone '%s' has more than one ZONEMD with Scheme %d and Hash %d; none of them can be "
@@ -603,6 +604,41 @@ static long lint_at_from(const zone_arena_t *a, const char *name, size_t from, s
     return best;
 }
 
+/* R3-Z1 (review of 2026-12-11): the records of one name in index order, each once.  Asking lint_at_from() for the next one from j + 1 starts at the
+ * head of the chain again and skips what is below `from`, so stepping through the M records of a name that way costs M^2 / 2; this keeps one cursor
+ * in each of the two chains lint_at_from() looks in (the root-form slots) and takes the lower index, so the whole walk is one pass. */
+typedef struct { const zone_arena_t *a; const char *name; long cur[2]; size_t lin; bool hashed; } lint_iter_t;
+
+static void lint_iter_init(lint_iter_t *it, const zone_arena_t *a, const char *name) {
+    it->a = a;
+    it->name = name;
+    it->lin = 0;
+    it->cur[0] = it->cur[1] = -1;
+    it->hashed = name && a->hash_table && a->hash_size;
+    if (!it->hashed) return;
+    size_t s0 = calc_fnv1a_str(name) & (a->hash_size - 1), s1 = calc_fnv1a_other_root_form(name) & (a->hash_size - 1);
+    it->cur[0] = a->hash_table[s0];
+    if (s1 != s0) it->cur[1] = a->hash_table[s1];
+}
+
+/* the next record of the name, -1 at the end */
+static long lint_iter_next(lint_iter_t *it) {
+    const zone_arena_t *a = it->a;
+    if (!it->name) return -1;
+    if (!it->hashed) {
+        for (; it->lin < a->count; it->lin++)
+            if (a->records[it->lin].name && domain_names_match_ci(a->records[it->lin].name, it->name)) return (long)it->lin++;
+        return -1;
+    }
+    for (;;) {
+        int k = (it->cur[0] >= 0 && (it->cur[1] < 0 || it->cur[0] < it->cur[1])) ? 0 : (it->cur[1] >= 0 ? 1 : -1);
+        if (k < 0) return -1;
+        long j = it->cur[k];
+        it->cur[k] = a->records[j].next_record;
+        if (a->records[j].name && domain_names_match_ci(a->records[j].name, it->name)) return j;
+    }
+}
+
 static long lint_first_at(const zone_arena_t *a, const char *name, size_t skip, lint_pred_t pred, const void *ctx) {
     return lint_at_from(a, name, 0, skip, pred, ctx);
 }
@@ -617,9 +653,64 @@ static bool lint_not_beside_cname(const dns_record_t *r, const void *ctx) {
     return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50 && r->type_code != 24 &&
            r->type_code != 25;
 }
-/* an NS record whose target is the name ctx (the glue test of a delegation) */
-static bool lint_ns_to(const dns_record_t *r, const void *ctx) {
-    return r->type_code == 2 && !r->generic_data && r->rdata_count >= 1 && domain_names_match_ci((const char *)ctx, r->rdata[0]);
+/* R3-Z1 (review of 2026-12-11): lint_first_at() of a name with a predicate and no skip, remembered per name.  A check that asks it for each of N records
+ * (N TXT at one owner and "is there an NS here", N MX with one target and "is that a CNAME") walks the owner's chain N times, M records long each:
+ * N x M.  The answer depends on the name only, so it is asked once.  A table that cannot grow (no memory) just does not remember. */
+typedef struct { const char **key; long *val; size_t cap, n; bool own;   /* own: the names are copied (the caller's buffer changes) */
+                 bool via_is_cname; /* the answer is is_cname() of the name (0 or -1), which looks in one chain only */ } lint_memo_t;
+
+static void lint_memo_free(lint_memo_t *m) {
+    if (m->own)
+        for (size_t k = 0; k < m->cap; k++) free((char *)m->key[k]);
+    free(m->key);
+    free(m->val);
+    memset(m, 0, sizeof(*m));
+}
+
+static long lint_memo_first(lint_memo_t *m, const zone_arena_t *a, const char *name, lint_pred_t pred) {
+    if (!name) return -1;
+    size_t hs = 0;
+    if (m->cap) {
+        for (hs = dns_name_hash_ci(name) & (m->cap - 1); m->key[hs]; hs = (hs + 1) & (m->cap - 1))
+            if (m->via_is_cname ? strcasecmp(m->key[hs], name) == 0 : domain_names_match_ci(m->key[hs], name)) return m->val[hs];
+    }
+    long r = m->via_is_cname ? (is_cname(a, name) ? 0 : -1) : lint_first_at(a, name, SIZE_MAX, pred, NULL);
+    const char *kept = name;
+    if (m->own && !(kept = strdup(name))) return r;
+    if ((m->n + 1) * 2 > m->cap) {
+        size_t nc = m->cap ? m->cap * 2 : 64;
+        const char **nk = calloc(nc, sizeof(*nk));
+        long *nv = nk ? malloc(nc * sizeof(*nv)) : NULL;
+        if (!nv) {
+            free(nk);
+            if (m->own) free((char *)kept);
+            return r;
+        }
+        for (size_t k = 0; k < m->cap; k++) {
+            if (!m->key[k]) continue;
+            size_t s = dns_name_hash_ci(m->key[k]) & (nc - 1);
+            while (nk[s]) s = (s + 1) & (nc - 1);
+            nk[s] = m->key[k];
+            nv[s] = m->val[k];
+        }
+        free(m->key);
+        free(m->val);
+        m->key = nk;
+        m->val = nv;
+        m->cap = nc;
+        hs = dns_name_hash_ci(name) & (nc - 1);
+        while (m->key[hs]) hs = (hs + 1) & (nc - 1);
+    }
+    m->key[hs] = kept;
+    m->val[hs] = r;
+    m->n++;
+    return r;
+}
+
+/* a type that a CNAME at the same owner is reported beside by the RFC 1912 check: not CNAME, RRSIG, NSEC, NSEC3 */
+static bool lint_not_cname_dnssec(const dns_record_t *r, const void *ctx) {
+    (void)ctx;
+    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
 }
 
 static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
@@ -683,17 +774,19 @@ static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, 
 
 static void lint_cname_coexistence(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     (void)domain;
+    lint_memo_t memo = {0};      /* (the predicate never takes a CNAME, so the record itself, which is skipped, could not be the answer: it depends on the name only) */
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r1 = &arena->records[i];
         if (r1->type_code != 5) continue; // CNAME
         // Exceptions: RRSIG (46), NSEC (47), NSEC3 (50), SIG (24), KEY (25)
-        long j = lint_first_at(arena, r1->name, i, lint_not_beside_cname, NULL);
+        long j = lint_memo_first(&memo, arena, r1->name, lint_not_beside_cname);
         if (j >= 0) {
             const dns_record_t *r2 = &arena->records[j];
             kc_error(t, DC_ZONE_CNAME_COEXISTS, "CNAME record at '%s' coexists with other record type '%s'\n",
                     r1->name, r2->type ? r2->type : "<unknown>");
         }
     }
+    lint_memo_free(&memo);
 }
 
 /* (NS record, occluded record): one warning each, in the order of the old scan (NS record first, then the record) */
@@ -709,6 +802,11 @@ static int lint_name_cmp(const void *pa, const void *pb) {
     return compare_canonical_name(*(const char *const *)pa, *(const char *const *)pb);
 }
 
+/* the hash of an (owner, target) pair of an NS record, without case (the table of the glue test) */
+static size_t lint_pair_hash(const char *owner, const char *target) {
+    return (size_t)((dns_name_hash_ci(owner) * 16777619u) ^ dns_name_hash_ci(target));
+}
+
 /* every record strictly below a delegation (an NS RRset other than the apex's) is occluded, except the glue: an
  * address record whose name is the target of an NS record of that delegation (RFC 1034 4.2.1) or of another delegation of the
  * zone (sibling glue, RFC 9471 s2.1; BIND's named-checkzone does not call it occluded either).  Each record looks for
@@ -721,6 +819,13 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
     const char **ns_targets = NULL;
     size_t n_targets = 0;
     bool targets_built = false;
+    /* R3-Z1 (review of 2026-12-11): "is there an NS at this name" is asked once per name (nsm), and "does an NS at this name name this host" is looked up in a
+     * table of the pairs (owner, target) of the NS records, built when it is first needed; walking the cut's chain for each of the N records below it
+     * cost N x M for the M records at the cut (and N x M for N records below a name that has no NS at all, the first question alone) */
+    lint_memo_t nsm = {0};
+    int *pair_tab = NULL;
+    size_t pair_cap = 0;
+    bool pairs_built = false;
     for (size_t j = 0; j < arena->count && !oom; j++) {
         const dns_record_t *r = &arena->records[j];
         if (!r->name) continue;
@@ -728,9 +833,33 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
             const char *del_name = anc + 1;
             if (domain_names_match_ci(del_name, domain)) break; // apex NS is not child delegation
             if (!is_strict_subdomain_of(del_name, domain)) break;
-            if (lint_first_at(arena, del_name, SIZE_MAX, lint_is_ns, NULL) < 0) continue;   /* no delegation here */
-            bool is_glue = (r->type_code == 1 || r->type_code == 28) &&
-                           lint_first_at(arena, del_name, SIZE_MAX, lint_ns_to, r->name) >= 0;
+            const long ns_first = lint_memo_first(&nsm, arena, del_name, lint_is_ns);
+            if (ns_first < 0) continue;   /* no delegation here */
+            bool is_glue = false;
+            if (r->type_code == 1 || r->type_code == 28) {
+                if (!pairs_built) {
+                    pairs_built = true;
+                    pair_cap = 16;
+                    while (pair_cap < arena->count * 2) pair_cap <<= 1;
+                    pair_tab = malloc(pair_cap * sizeof(*pair_tab));
+                    if (!pair_tab) { oom = true; break; }
+                    for (size_t k = 0; k < pair_cap; k++) pair_tab[k] = -1;
+                    for (size_t k = 0; k < arena->count; k++) {
+                        const dns_record_t *ns = &arena->records[k];
+                        if (ns->type_code != 2 || !ns->name || ns->generic_data || ns->rdata_count < 1 || !ns->rdata[0]) continue;
+                        size_t h = lint_pair_hash(ns->name, ns->rdata[0]) & (pair_cap - 1);
+                        while (pair_tab[h] >= 0) h = (h + 1) & (pair_cap - 1);
+                        pair_tab[h] = (int)k;
+                    }
+                }
+                for (size_t h = lint_pair_hash(del_name, r->name) & (pair_cap - 1); pair_tab[h] >= 0; h = (h + 1) & (pair_cap - 1)) {
+                    const dns_record_t *ns = &arena->records[pair_tab[h]];
+                    if (domain_names_match_ci(ns->name, del_name) && domain_names_match_ci(r->name, ns->rdata[0])) {
+                        is_glue = true;
+                        break;
+                    }
+                }
+            }
             if (!is_glue && (r->type_code == 1 || r->type_code == 28)) {
                 if (!targets_built) {
                     targets_built = true;
@@ -749,7 +878,7 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
             if (is_glue) continue;
             /* review dns_zone_lint.c [B6]: one warning per occluded record (it used to be one per NS record of the cut, which inflated the
              * count); the first NS record of the cut names the delegation */
-            for (long i = lint_at_from(arena, del_name, 0, SIZE_MAX, lint_is_ns, NULL); i >= 0; i = -1) {
+            for (long i = ns_first; i >= 0; i = -1) {
                 if (n_occ == cap_occ) {
                     size_t nc = cap_occ ? cap_occ * 2 : 64;
                     lint_occ_t *p = realloc(occ, nc * sizeof(*occ));
@@ -772,12 +901,15 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
     }
     free(occ);
     free(ns_targets);
+    free(pair_tab);
+    lint_memo_free(&nsm);
 }
 
 /* review dns_zone_lint.c [B7]: data that the zone cannot serve.  At a delegation point below the apex only NS, DS and the DNSSEC records
  * belong (RFC 4035 section 2.2; A / AAAA are left alone because the glue of an NS record that names the cut itself sits there; a CNAME is
  * reported by lint_cname_coexistence()).  A name below a DNAME is refused by validate_zone_dname() for every source, so it never gets here.  One warning per record. */
 static void lint_cut_data(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
+    lint_memo_t memo = {0};      /* (is there an NS at this owner: asked once per owner, not for each of its records) */
     for (size_t j = 0; j < arena->count; j++) {
         const dns_record_t *r = &arena->records[j];
         if (!r->name) continue;
@@ -785,16 +917,18 @@ static void lint_cut_data(const char *domain, const zone_arena_t *arena, kc_tall
             switch (r->type_code) {
             case 1: case 2: case 5: case 28: case 43: case 46: case 47: case 50: break;
             default:
-                if (lint_first_at(arena, r->name, SIZE_MAX, lint_is_ns, NULL) >= 0)
+                if (lint_memo_first(&memo, arena, r->name, lint_is_ns) >= 0)
                     kc_warning(t, DC_ZONE_CUT_DATA, "Record '%s %s' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n",
                                r->name, r->type ? r->type : "<type>");
             }
         }
     }
+    lint_memo_free(&memo);
 }
 
 static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     (void)domain;
+    lint_memo_t cm = {0};      /* (is the target a CNAME: asked once per target name, not for each record that points to it) */
     // 1. RFC 2181 section 10.3: NS and MX targets must not point to CNAME (ERROR)
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *rec = &arena->records[i];
@@ -809,7 +943,7 @@ static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, con
         }
         if (!target) continue;
 
-        if (lint_first_at(arena, target, SIZE_MAX, lint_is_cname, NULL) >= 0) {
+        if (lint_memo_first(&cm, arena, target, lint_is_cname) >= 0) {
             /* an NS target that is an alias always fails; check-mx-cname sets the severity of an MX target (BIND default warn, here error) */
             kc_finding(t, rec->type_code == 15 ? lint_sev(in, ZC_MX_CNAME) : (uint8_t)CHK_DEFAULT, 'E', DC_ZONE_CNAME_TARGET,
                        "%s record '%s' points to CNAME target '%s' (RFC 2181 section 10.3)\n", type_name, rec->name, target);
@@ -821,7 +955,7 @@ static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, con
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *rec = &arena->records[i];
         if (rec->type_code != 33 || rec->rdata_count < 4 || !rec->rdata[3] || strcmp(rec->rdata[3], ".") == 0) continue;
-        if (lint_first_at(arena, rec->rdata[3], SIZE_MAX, lint_is_cname, NULL) >= 0)
+        if (lint_memo_first(&cm, arena, rec->rdata[3], lint_is_cname) >= 0)
             kc_finding(t, lint_sev(in, ZC_SRV_CNAME), 'W', DC_ZONE_SRV_CNAME, "SRV record '%s' points to CNAME target '%s' (RFC 2782)\n", rec->name, rec->rdata[3]);
     }
 
@@ -844,7 +978,7 @@ static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, con
             const char *cur = target;
             bool loop = false;
             for (int hop = 0; hop < 16 && !loop; hop++) {
-                long k = lint_first_at(arena, cur, SIZE_MAX, lint_is_cname, NULL);
+                long k = lint_memo_first(&cm, arena, cur, lint_is_cname);
                 if (k < 0 || arena->records[k].rdata_count < 1 || !arena->records[k].rdata[0]) break;
                 cur = arena->records[k].rdata[0];
                 loop = domain_names_match_ci(cur, cname->name);
@@ -854,10 +988,11 @@ static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, con
                 continue;
             }
         }
-        if (lint_first_at(arena, target, i, lint_is_cname, NULL) >= 0)
+        if (lint_memo_first(&cm, arena, target, lint_is_cname) >= 0)
             kc_warning(t, DC_ZONE_CNAME_CHAIN, "CNAME chain detected: '%s' points to CNAME '%s'\n",
                     cname->name, target);
     }
+    lint_memo_free(&cm);
 }
 
 /* ---- Batch 7: checks selected by check-wildcard, check-dup-records, check-mx and check-names (BIND 9.20 bin/named/zoneconf.c, lib/dns/master.c,
@@ -888,10 +1023,77 @@ static void lint_wildcard(const zone_lint_in_t *in, const zone_arena_t *arena, k
     }
 }
 
-/* the same RR twice in one RRset (BIND check-dup-records: "<name>: <type>/<class> has duplicate rdata" at load) */
+/* the hash of what compare_records(a, b, true) compares: the owner (without case), type, visibility and the canonical RDATA (two records that it
+ * calls equal have the same hash; the text of the RDATA stands in for a RDATA that has no canonical form: only the same text is equal then) */
+static uint32_t lint_dup_hash(const dns_record_t *r, uint8_t *buf) {
+    uint32_t h = calc_fnv1a_str(r->name);
+#define LINT_MIX(v) (h = (h ^ (uint32_t)(v)) * 16777619u)
+    LINT_MIX(r->type_code);
+    LINT_MIX((uint64_t)r->tinydns_ttd);
+    LINT_MIX((uint64_t)r->tinydns_ttd >> 32);
+    LINT_MIX(r->tinydns_ttl_countdown);
+    LINT_MIX((uint8_t)r->tinydns_loc[0]);
+    LINT_MIX((uint8_t)r->tinydns_loc[1]);
+    LINT_MIX(r->ecs_subnet_tag ? calc_fnv1a_str(r->ecs_subnet_tag) : 0x51u);
+    LINT_MIX(r->bind_location_tag ? calc_fnv1a_str(r->bind_location_tag) : 0xa7u);
+    long l = dns_record_canonical_rdata(r, buf, 65535);
+    if (l >= 0) {
+        for (long k = 0; k < l; k++) LINT_MIX(buf[k]);
+    } else {
+        for (int k = 0; k < r->rdata_count; k++)
+            if (r->rdata[k]) LINT_MIX(calc_fnv1a_str(r->rdata[k]) ^ 0x9e3779b9u);
+        for (size_t k = 0; r->generic_data && k < r->generic_len; k++) LINT_MIX(r->generic_data[k]);
+    }
+#undef LINT_MIX
+    return h;
+}
+
+/* the same RR twice in one RRset (BIND check-dup-records: "<name>: <type>/<class> has duplicate rdata" at load).
+ * R3-Z1 (review of 2026-12-11): a record has a later twin when one is in the table of the records after it, which is filled from the last record to
+ * the first; comparing each record with the rest of its owner's chain cost N^2 / 2 compare_records() for the N records of one owner and type
+ * (karidns-zone passes check-dup-records on, the WebAdmin runs it on every dry run).  Same findings, same order (by record).  Without memory
+ * for the table the chain walk of before runs. */
 static void lint_dup_records(const zone_lint_in_t *in, const zone_arena_t *arena, kc_tally_t *t) {
     uint8_t sev = lint_sev(in, ZC_DUP_RECORDS);
     if (sev == CHK_DEFAULT || sev == CHK_IGNORE || !arena->hash_table || arena->hash_size == 0) return;
+    size_t tab_size = 16;
+    while (tab_size < arena->count * 2) tab_size <<= 1;
+    int *tab= malloc(sizeof(int) * tab_size);       /* the newest record of each hash value (open addressing on the hash) */
+    int *nxt = tab ? malloc(sizeof(int) * arena->count) : NULL;                  /* the next older record of the same hash value */
+    uint32_t *hv = nxt ? malloc(sizeof(uint32_t) * tab_size) : NULL;             /* the hash value of a slot */
+    uint8_t *twin = hv ? calloc(arena->count, 1) : NULL;
+    uint8_t *buf = twin ? malloc(65535) : NULL;
+    if (buf) {
+        for (size_t s = 0; s < tab_size; s++) tab[s] = -1;
+        for (size_t i = arena->count; i-- > 0; ) {
+            const dns_record_t *a = &arena->records[i];
+            if (!a->name) continue;
+            uint32_t h = lint_dup_hash(a, buf);
+            size_t s = h & (tab_size - 1);
+            while (tab[s] >= 0 && hv[s] != h) s = (s + 1) & (tab_size - 1);
+            for (int j = tab[s]; j >= 0; j = nxt[j]) {
+                if (compare_records(a, &arena->records[j], true)) { twin[i] = 1; break; }
+            }
+            nxt[i] = tab[s];
+            tab[s] = (int)i;
+            hv[s] = h;
+        }
+        for (size_t i = 0; i < arena->count; i++) {
+            const dns_record_t *a = &arena->records[i];
+            if (twin[i])
+                kc_finding(t, sev, 'W', DC_ZONE_DUP_RECORDS, "'%s' %s has duplicate rdata (check-dup-records)\n", a->name, a->type ? a->type : "(type)");
+        }
+        free(buf);
+        free(twin);
+        free(hv);
+        free(nxt);
+        free(tab);
+        return;
+    }
+    free(twin);
+    free(hv);
+    free(nxt);
+    free(tab);
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *a = &arena->records[i];
         if (!a->name) continue;
@@ -1034,6 +1236,20 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
                    domain, active->iterations, sbuf);
     }
 
+    /* R3-Z1 (review of 2026-12-11): the chain each usable apex NSEC3PARAM selects, found once for all the chains; a scan of the arena for each chain (one per set of
+     * parameters, and there is no limit to them) cost chains x records.  Without memory for the flags the scan of before runs for each chain. */
+    bool *used = arena->nsec3_chain_count ? calloc(arena->nsec3_chain_count, sizeof(*used)) : NULL;
+    for (size_t i = 0; used && i < arena->count; i++) {
+        const dns_record_t *p = &arena->records[i];
+        if (p->type_code != 51 || !domain_names_match_ci(p->name, domain)) continue;
+        if (p->generic_data) {
+            if (p->generic_len < 5 || p->generic_data[1] != 0) continue;
+        } else {
+            if (p->rdata_count < 4 || strtol(p->rdata[1], NULL, 10) != 0) continue; // RFC 5155 §4.1.2: 無視される NSEC3PARAM
+        }
+        const nsec3_chain_t *pc = zone_find_nsec3_chain(arena, p);
+        if (pc >= arena->nsec3_chains && pc < arena->nsec3_chains + arena->nsec3_chain_count) used[pc - arena->nsec3_chains] = true;
+    }
     for (size_t c = 0; c < arena->nsec3_chain_count; c++) {
         const nsec3_chain_t *ch = &arena->nsec3_chains[c];
         size_t optout = 0, reserved = 0;
@@ -1043,8 +1259,8 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
             if (flags & 0x01) optout++;
             if (flags & ~0x01) reserved++;
         }
-        bool matched = false;
-        for (size_t i = 0; i < arena->count && !matched; i++) {
+        bool matched = used ? used[c] : false;
+        for (size_t i = 0; !used && i < arena->count && !matched; i++) {
             const dns_record_t *p = &arena->records[i];
             if (p->type_code != 51 || !domain_names_match_ci(p->name, domain)) continue;
             if (p->generic_data) {
@@ -1087,6 +1303,7 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
                        ch->algorithm, ch->iterations, salt, ch->count, domain);
         }
     }
+    free(used);
 }
 
 /* ---- 0.7 review: the NSEC chain (RFC 4034 section 4, RFC 4035 section 2.3) ---- */
@@ -1095,16 +1312,20 @@ static bool lint_is_dname(const dns_record_t *r, const void *ctx) { (void)ctx; r
 
 /* what a name is for the NSEC chain: 0 authoritative data, 1 a delegation point (an NS RRset below the apex), 2 occluded (below a delegation
  * or a DNAME: no NSEC belongs there, RFC 4035 2.3 / RFC 6672 2.3), 3 outside the zone */
-static int lint_nsec_name_kind(const zone_arena_t *a, const char *domain, const char *name) {
+/* R3-Z1 (review of 2026-12-11): the answers "is there an NS / a DNAME at this name" are remembered per name (one memo for each question): the apex is asked
+ * for every name of the zone, and the names above them each time, and a chain walk of the apex (N TXT there) is N steps. */
+typedef struct { lint_memo_t ns, dname; } lint_kind_t;
+
+static int lint_nsec_name_kind(const zone_arena_t *a, const char *domain, const char *name, lint_kind_t *k) {
     if (!is_subdomain_of(name, domain)) return 3;
     const bool apex = domain_names_match_ci(name, domain);
-    if (!apex && lint_first_at(a, domain, SIZE_MAX, lint_is_dname, NULL) >= 0) return 2;
+    if (!apex && lint_memo_first(&k->dname, a, domain, lint_is_dname) >= 0) return 2;
     for (const char *anc = strchr_unescaped(name, '.'); !apex && anc && anc[1]; anc = strchr_unescaped(anc + 1, '.')) {
         const char *up = anc + 1;
         if (domain_names_match_ci(up, domain) || !is_strict_subdomain_of(up, domain)) break;
-        if (lint_first_at(a, up, SIZE_MAX, lint_is_ns, NULL) >= 0 || lint_first_at(a, up, SIZE_MAX, lint_is_dname, NULL) >= 0) return 2;
+        if (lint_memo_first(&k->ns, a, up, lint_is_ns) >= 0 || lint_memo_first(&k->dname, a, up, lint_is_dname) >= 0) return 2;
     }
-    return (!apex && lint_first_at(a, name, SIZE_MAX, lint_is_ns, NULL) >= 0) ? 1 : 0;
+    return (!apex && lint_memo_first(&k->ns, a, name, lint_is_ns) >= 0) ? 1 : 0;
 }
 
 /* A set of RR types: the type bitmap of an NSEC can name any of the 65536 codes (RFC 4034 section 4.1.2), so no fixed-size list (a name used to
@@ -1152,7 +1373,9 @@ static void lint_tset_clear(lint_tset_t *s) {
 /* the types the NSEC of `name` must list (RFC 4034 4.1.2): every type at the name, the NSEC and its RRSIGs included; at a delegation point
  * only NS, DS, NSEC and RRSIG (the rest there is glue or occluded, RFC 4035 2.3).  false: out of memory */
 static bool lint_nsec_types_at(const zone_arena_t *a, const char *name, bool cut, lint_tset_t *out) {
-    for (long j = lint_at_from(a, name, 0, SIZE_MAX, NULL, NULL); j >= 0; j = lint_at_from(a, name, (size_t)j + 1, SIZE_MAX, NULL, NULL)) {
+    lint_iter_t it;
+    lint_iter_init(&it, a, name);
+    for (long j; (j = lint_iter_next(&it)) >= 0; ) {
         const uint16_t ty = a->records[j].type_code;
         if (ty == 0 || (cut && ty != 2 && ty != 43 && ty != 46 && ty != 47)) continue;
         if (!lint_tset_add(out, ty)) return false;
@@ -1183,6 +1406,7 @@ static size_t lint_type_diff(const lint_tset_t *a, const lint_tset_t *b, char *o
 static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     if (arena->nsec_count == 0 || !arena->nsec_records) return;
     dns_record_t **nv = arena->nsec_records;                    /* sorted by owner in canonical order (build_zone_index()) */
+    lint_kind_t kd = {{0}, {0}};
     size_t *chain = malloc(arena->nsec_count * sizeof(*chain));
     if (!chain) {
         kc_error(t, DC_INTERNAL_OOM, "out of memory while checking the NSEC chain of zone '%s'\n", domain);
@@ -1195,7 +1419,7 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
             kc_warning(t, DC_ZONE_NSEC_DUPLICATE, "Name '%s' in zone '%s' has more than one NSEC record; a name has one NSEC (RFC 4035 section 2.3)\n", r->name, domain);
             continue;
         }
-        const int kind = lint_nsec_name_kind(arena, domain, r->name);
+        const int kind = lint_nsec_name_kind(arena, domain, r->name, &kd);
         if (kind >= 2) {
             kc_warning(t, DC_ZONE_NSEC_NOT_AUTHORITATIVE, "NSEC record at '%s' in zone '%s': the name is %s, where no NSEC belongs (RFC 4035 section 2.3)\n", r->name, domain,
                        kind == 2 ? "below a delegation or a DNAME" : "outside the zone");
@@ -1220,7 +1444,7 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
     /* the gaps: a name with authoritative data, or a delegation point, without an NSEC */
     for (size_t i = 0; i < arena->sorted_unique_count; i++) {
         const char *name = arena->sorted_unique_names[i];
-        if (lint_nsec_name_kind(arena, domain, name) >= 2) continue;
+        if (lint_nsec_name_kind(arena, domain, name, &kd) >= 2) continue;
         bool found = false;
         size_t lo = 0, hi = nc;
         while (lo < hi && !found) {
@@ -1232,7 +1456,7 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
         }
         if (!found)
             kc_warning(t, DC_ZONE_NSEC_MISSING, "Name '%s' in zone '%s' has %s but no NSEC record; the zone has an NSEC chain, which must cover it (RFC 4035 section 2.3)\n", name, domain,
-                       lint_nsec_name_kind(arena, domain, name) == 1 ? "a delegation" : "authoritative data");
+                       lint_nsec_name_kind(arena, domain, name, &kd) == 1 ? "a delegation" : "authoritative data");
     }
     /* the type bitmaps */
     lint_tset_t have, listed;
@@ -1240,13 +1464,15 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
         lint_tset_free(&have);
         lint_tset_free(&listed);
         free(chain);
+        lint_memo_free(&kd.ns);
+        lint_memo_free(&kd.dname);
         kc_error(t, DC_INTERNAL_OOM, "out of memory while checking the NSEC chain of zone '%s'\n", domain);
         return;
     }
     for (size_t k = 0; k < nc; k++) {
         const dns_record_t *r = nv[chain[k]];
         if (r->generic_data) continue;
-        bool ok = lint_nsec_types_at(arena, r->name, lint_nsec_name_kind(arena, domain, r->name) == 1, &have);
+        bool ok = lint_nsec_types_at(arena, r->name, lint_nsec_name_kind(arena, domain, r->name, &kd) == 1, &have);
         for (int f = 1; ok && f < r->rdata_count; f++) {
             const uint16_t ty = get_type_code(r->rdata[f]);
             if (ty) ok = lint_tset_add(&listed, ty);
@@ -1267,6 +1493,8 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
     lint_tset_free(&have);
     lint_tset_free(&listed);
     free(chain);
+    lint_memo_free(&kd.ns);
+    lint_memo_free(&kd.dname);
 }
 
 /* ---- 0.7 review: the SOA timers (RFC 1035 3.3.13, RFC 1912 2.2, RFC 2308 5) ----
@@ -1278,7 +1506,9 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
  * resolver keeps it.  (A day, RFC 2308 5's "problematic" for a resolver default, would warn on zones RFC 1912 calls typical.) */
 #define LINT_SOA_NEG_TTL_MAX 604800u
 static void lint_soa_timers(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
-    for (long j = lint_first_at(arena, domain, SIZE_MAX, NULL, NULL); j >= 0; j = lint_at_from(arena, domain, (size_t)j + 1, SIZE_MAX, NULL, NULL)) {
+    lint_iter_t it;
+    lint_iter_init(&it, arena, domain);
+    for (long j; (j = lint_iter_next(&it)) >= 0; ) {
         const dns_record_t *r = &arena->records[j];
         if (r->type_code != 6 || r->rdata_count < 7) continue;
         uint32_t refresh, retry, expire, minimum;
@@ -1422,10 +1652,11 @@ static void lint_catalog_members(const char *domain, const zone_arena_t *arena, 
         return;
     }
     for (size_t s = 0; s < cap; s++) tab[s] = -1;
+    lint_memo_t pm = {0};      /* (R3-Z1: the first PTR of a name is asked once per name; the second walk below is only made for that first one) */
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r = &arena->records[i];
         if (!lint_catalog_member(r, suffix, sl)) continue;
-        if ((size_t)lint_at_from(arena, r->name, 0, SIZE_MAX, lint_is_ptr, NULL) == i &&
+        if (lint_memo_first(&pm, arena, r->name, lint_is_ptr) == (long)i &&
             lint_at_from(arena, r->name, i + 1, SIZE_MAX, lint_is_ptr, NULL) >= 0)
             kc_error(t, DC_ZONE_CATALOG_MEMBER_PTRS, "Catalog zone '%s': member node '%s' has more than one PTR record (RFC 9432 section 5.1); the catalog zone is broken and karidns will not process it\n",
                      domain, r->name);
@@ -1439,9 +1670,14 @@ static void lint_catalog_members(const char *domain, const zone_arena_t *arena, 
                 dup = true;
                 break;
             }
+            if (domain_names_match_ci(o->rdata[0], r->rdata[0])) {   /* the same name and zone again: the entry is there (a zone listed N times at one name was N^2 probes) */
+                dup = true;
+                break;
+            }
         }
         if (!dup) tab[s] = (long)i;
     }
+    lint_memo_free(&pm);
     free(tab);
 }
 
@@ -1534,6 +1770,9 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     const ecs_tag_def_t *active_loc_tags = (arena->bind_location_tags && arena->bind_location_tag_count > 0) ? arena->bind_location_tags : in->loc_tags;
     int active_loc_tag_count = (arena->bind_location_tags && arena->bind_location_tag_count > 0) ? arena->bind_location_tag_count : in->loc_tag_count;
 
+    lint_memo_t cname_other_memo = {0};
+    lint_memo_t soa_cname_memo = {0};
+    soa_cname_memo.via_is_cname = true;      /* (is_cname() of the MNAME, asked once per name: R3-Z1) */
     for (size_t i = 0; i < arena->count; i++) {
         if (arena->records[i].ecs_subnet_tag != NULL) {
             bool tag_found = false;
@@ -1578,18 +1817,10 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         }
         if (tcode == 5) { // CNAME
             if (arena->hash_table && arena->hash_size > 0) {
-                uint32_t hash = calc_fnv1a_str(arena->records[i].name);
-                size_t idx = hash & (arena->hash_size - 1);
-                for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
-                    if (i != (size_t)j && domain_names_match_ci(arena->records[j].name, arena->records[i].name)) {
-                        uint16_t other = arena->records[j].type_code;
-                        // Ignore DNSSEC records
-                        if (other != 5 && other != 46 && other != 47 && other != 50) {
-                            kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, other);
-                            break;
-                        }
-                    }
-                }
+                /* the first record of the owner that is not a CNAME or a DNSSEC record (one answer for the name: asked once per owner, R3-Z1) */
+                long j = lint_memo_first(&cname_other_memo, arena, arena->records[i].name, lint_not_cname_dnssec);
+                if (j >= 0)
+                    kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, arena->records[j].type_code);
             }
         }
 
@@ -1881,7 +2112,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             // --- RFC 1912 Operational Checks ---
             /* in-bailiwick の NS ターゲットのアドレスは lint_glue_consistency() が ERROR として検査する */
             if (tcode == 6 && rcount >= 2) { // SOA
-                if (is_cname(arena, rdata[0])) {
+                if (lint_memo_first(&soa_cname_memo, arena, rdata[0], lint_is_cname) >= 0) {
                     kc_warning(t, DC_ZONE_SOA_MNAME_CNAME, "SOA MNAME for '%s' points to a CNAME '%s' (RFC 1912)\n", arena->records[i].name, rdata[0]);
                 }
             }
@@ -1966,6 +2197,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 arena->records[i].name, arena->records[i].type ? arena->records[i].type : "?", i);
         }
     }
+    lint_memo_free(&cname_other_memo);
+    lint_memo_free(&soa_cname_memo);
 
     if (!has_soa) {
         kc_error(t, DC_ZONE_SOA_MISSING, "No SOA record found in zone '%s' (%s) at origin\n", domain, in->src);
@@ -2036,6 +2269,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         char zones_suffix[DNS_NAME_TEXT_SIZE + 16];
         snprintf(zones_suffix, sizeof(zones_suffix), ".zones.%s", domain);
         size_t zones_suffix_len = strlen(zones_suffix);
+        lint_memo_t ptr_memo = {0};
+        ptr_memo.own = true;       /* (ptr_name below is a buffer; is there a PTR at that name: asked once per name, R3-Z1) */
         for (size_t i = 0; i < arena->count; i++) {
             if (arena->records[i].type_code == 16) { // TXT
                 size_t name_len = strlen(arena->records[i].name);
@@ -2053,7 +2288,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         strncpy(ptr_name, arena->records[i].name + 6, ptr_name_len);
                         ptr_name[ptr_name_len] = '\0';
                         
-                        bool has_ptr = lint_first_at(arena, ptr_name, SIZE_MAX, lint_is_ptr, NULL) >= 0;
+                        bool has_ptr = lint_memo_first(&ptr_memo, arena, ptr_name, lint_is_ptr) >= 0;
                         if (!has_ptr) {
                             kc_warning(t, DC_ZONE_CATALOG_ORPHAN_GROUP, "Orphaned group TXT record '%s' (no corresponding PTR record '%s')\n", arena->records[i].name, ptr_name);
                         }
@@ -2061,6 +2296,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 }
             }
         }
+        lint_memo_free(&ptr_memo);
     }
 
     lint_glue_consistency(in, domain, arena, t);

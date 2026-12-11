@@ -79,7 +79,7 @@ test('principals: create, read, change, delete; only a global master writes', wi
   is(await root('PATCH', `/principals/${id}`, { body: { unknown: 1 } }), 400, 'bad-request');
   // the password reset ends the user's sessions and revokes its API tokens (audit, 0.6.2)
   const s = await d.login('alice2', 'alice password 12');
-  const tok = (await d.as(s)('POST', '/tokens', { body: { name: 'ci' } })).body.token;
+  const tok = (await d.as(s)('POST', '/tokens', { body: { name: 'ci', password: 'alice password 12' } })).body.token;
   assert.equal((await d.request('GET', '/auth/me', { token: tok })).status, 200);
   is(await root('PUT', `/principals/${id}/password`, { body: { password: 'alice2 is the name' } }), 400, 'weak-password');
   is(await root('PUT', `/principals/${id}/password`, { body: { password: 'a brand new password' } }), 200);

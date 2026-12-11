@@ -740,6 +740,451 @@ static void test_lint_messages(void) {
     printf("  -> zone check messages compared.\n");
 }
 
+/* ---------------------------------------------------------------- R3-Z1 (review of 2026-12-11): the walks of one name in dns_zone_lint.c are linear */
+static double r3z1_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* The time bound of the checks below is relative: the time it took to parse and index the same zone (linear, and as fast or slow as the host is) times 10, plus 50 ms.
+ * zone_lint_records() takes about a fifth of that time now, and the old walks 50 to 200 times it, so the margin is 10x or more on both sides at any speed of the host. */
+static double g_r3z1_prep;
+#define R3Z1_FAST(dt) ((dt) <= 10.0 * g_r3z1_prep + 0.05)
+
+/* the checks of a zone of a.test. (the header of lint_zone(), then `body`, any size) with check-dup-records on or off; *secs = the time of zone_lint_records() */
+static void r3z1_lint(lint_out_t *o, const char *body, bool dup_on, double *secs) {
+    memset(o, 0, sizeof(*o));
+    static const char *HEAD = "$ORIGIN a.test.\n$TTL 300\n@ IN SOA ns1.a.test. h.a.test. 1 100 200 300 300\n@ IN NS ns1.a.test.\nns1 IN A 192.0.2.1\n";
+    char *text = malloc(strlen(HEAD) + strlen(body) + 1);
+    assert(text);
+    strcpy(text, HEAD);
+    strcat(text, body);
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err;
+    memset(&err, 0, sizeof(err));
+    parse_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.default_origin = "a.test.";
+    ctx.err_out = &err;
+    ctx.is_standalone_mode = true;
+    double tp = r3z1_now();
+    char *buf = arena_strdup(&a, text);
+    free(text);
+    assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0);
+    build_zone_index(&a, true);
+    g_r3z1_prep = r3z1_now() - tp;
+    uint8_t chk[ZC_N];
+    memset(chk, CHK_DEFAULT, sizeof(chk));
+    if (dup_on) chk[ZC_DUP_RECORDS] = CHK_WARN;
+    kc_tally_t t = { 0, 0, lint_sink, o };
+    zone_lint_in_t in;
+    memset(&in, 0, sizeof(in));
+    in.domain = "a.test.";
+    in.src = "lint.zone";
+    in.chk = chk;
+    in.is_catalog = g_lint_catalog;
+    double t0 = r3z1_now();
+    zone_lint_records(&a, &in, &t);
+    *secs = r3z1_now() - t0;
+    zone_arena_destroy(&a);
+}
+
+static char *r3z1_body(size_t n, const char *fmt, const char *tail) {
+    char *b = malloc(n * 160 + strlen(tail) + 16), *p = b;
+    assert(b);
+    *p = '\0';
+    for (size_t i = 0; i < n; i++) p += sprintf(p, fmt, i);
+    strcpy(p, tail);
+    return b;
+}
+
+#define R3Z1_LINT_N 100000       /* (the SOA timers and the NSEC types took 1.6 s and 3.1 s for 40000 on the host: the old walks need this many) */
+#define R3Z1_LINT_DUP_N 20000    /* (check-dup-records took 14 s for 20000 and 56 s for 40000) */
+
+static void test_r3z1_lint_walks(void) {
+    printf("[TEST] R3-Z1: the walks of the records of one name (SOA timers, NSEC types) and check-dup-records are linear...\n");
+    lint_out_t *o = malloc(sizeof(*o));
+    assert(o);
+    double dt;
+    char *b;
+
+    /* the SOA timers: lint_soa_timers() stepped through the records of the apex from the head of the chain each time (retry 200 > refresh 100 warns) */
+    b = r3z1_body(R3Z1_LINT_N, "@ TXT \"t%zu\"\n", "");
+    r3z1_lint(o, b, false, &dt);
+    free(b);
+    printf("  -> SOA timers beside %d apex TXT: %.4f s\n", R3Z1_LINT_N, dt);
+    if (!R3Z1_FAST(dt) || !strstr(o->text, "the retry interval 200 is longer than the refresh interval 100")) fprintf(stderr, "R3-Z1 SOA timers: %.3f s\n%.2000s", dt, o->text);
+    assert(R3Z1_FAST(dt) && strstr(o->text, "the retry interval 200 is longer than the refresh interval 100"));
+
+    /* the types of an NSEC: one NSEC at the apex that lists a type too few; the apex has 40000 TXT */
+    b = r3z1_body(R3Z1_LINT_N, "@ TXT \"t%zu\"\n", "@ NSEC ns1 A NS SOA TXT NSEC RRSIG\n");
+    r3z1_lint(o, b, false, &dt);
+    free(b);
+    printf("  -> NSEC types beside %d apex TXT: %.4f s\n", R3Z1_LINT_N, dt);
+    if (!R3Z1_FAST(dt) || !strstr(o->text, "does not match the types there: listed but not there: A RRSIG")) fprintf(stderr, "R3-Z1 NSEC types: %.3f s\n%.2000s", dt, o->text);
+    assert(R3Z1_FAST(dt) && strstr(o->text, "does not match the types there: listed but not there: A RRSIG"));
+
+    /* check-dup-records: 40000 different TXT at one owner (the old code compared each with the rest of the chain) and one twin at the end */
+    b = r3z1_body(R3Z1_LINT_DUP_N, "@ TXT \"t%zu\"\n", "@ TXT \"t7\"\n");
+    r3z1_lint(o, b, true, &dt);
+    free(b);
+    printf("  -> check-dup-records on %d TXT of one owner: %.4f s\n", R3Z1_LINT_DUP_N, dt);
+    if (!R3Z1_FAST(dt) || !strstr(o->text, "'a.test.' TXT has duplicate rdata (check-dup-records)")) fprintf(stderr, "R3-Z1 dup: %.3f s\n%.2000s", dt, o->text);
+    assert(R3Z1_FAST(dt) && strstr(o->text, "'a.test.' TXT has duplicate rdata (check-dup-records)"));
+    {
+        size_t n = 0;
+        for (const char *p = o->text; (p = strstr(p, "has duplicate rdata")); p++) n++;
+        assert(n == 1);
+    }
+
+    /* an NS at the owner of the data (lint_cut_data()): 100000 TXT at one child name without an NS ask for it once, not 100000 times */
+    b = r3z1_body(R3Z1_LINT_N, "c TXT \"t%zu\"\n", "");
+    r3z1_lint(o, b, false, &dt);
+    free(b);
+    printf("  -> cut data beside %d TXT of one child name: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N, dt, g_r3z1_prep);
+    if (!R3Z1_FAST(dt) || strstr(o->text, "delegation point")) fprintf(stderr, "R3-Z1 cut data: %.3f s\n%.2000s", dt, o->text);
+    assert(R3Z1_FAST(dt) && !strstr(o->text, "delegation point"));
+
+    /* the MX records of one target that holds many records and is no CNAME (lint_cname_targets()) */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N, "www TXT \"t%zu\"\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "@ MX %zu www.a.test.\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> %d MX to one target of %d TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || strstr(o->text, "CNAME")) fprintf(stderr, "R3-Z1 MX targets: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && !strstr(o->text, "CNAME"));
+    }
+
+    /* 100000 CNAMEs at one name (lint_cname_coexistence(), and the chain walk of lint_cname_targets()): no other record there, so none coexists */
+    b = r3z1_body(R3Z1_LINT_N, "c CNAME t%zu.a.test.\n", "");
+    r3z1_lint(o, b, false, &dt);
+    free(b);
+    printf("  -> %d CNAMEs at one name: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N, dt, g_r3z1_prep);
+    if (!R3Z1_FAST(dt) || strstr(o->text, "coexists")) fprintf(stderr, "R3-Z1 CNAMEs: %.3f s\n%.2000s", dt, o->text);
+    assert(R3Z1_FAST(dt) && !strstr(o->text, "coexists"));
+
+    /* lint_delegation_occlusion(): 40000 TXT at a name that has no NS and 40000 names below it (the question "is there an NS" once per name) */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "p TXT \"t%zu\"\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "c%zu.p A 192.0.2.1\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> %d names below a name of %d TXT without an NS: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || strstr(o->text, "occluded")) fprintf(stderr, "R3-Z1 occlusion, no NS: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && !strstr(o->text, "occluded"));
+    }
+
+    /* the glue test: a cut with 50000 TXT beside its NS, and 50000 address records below it that are the glue of NS records at another cut */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "p TXT \"t%zu\"\n", "p NS ns.p.a.test.\nns.p A 192.0.2.5\n"), *b2 = r3z1_body(R3Z1_LINT_N / 2, "c%zu.p A 192.0.2.1\n", ""),
+             *b3 = r3z1_body(R3Z1_LINT_N / 2, "q NS c%zu.p.a.test.\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + strlen(b3) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        strcat(b, b3);
+        free(b1);
+        free(b2);
+        free(b3);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> %d glue records below a cut that holds %d TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || strstr(o->text, "occluded")) fprintf(stderr, "R3-Z1 occlusion, glue: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && !strstr(o->text, "occluded"));
+    }
+
+    /* its findings: records below a cut are occluded, but the glue of an NS record of the cut and the glue of another cut are not (one warning per record, naming the NS) */
+    r3z1_lint(o,
+              "sub NS ns.sub.a.test.\nsub NS ns2.other.a.test.\nns.sub A 192.0.2.8\nx.sub A 192.0.2.1\nx.sub TXT \"t\"\ny.sub AAAA 2001:db8::1\n"
+              "other NS ns3.other2.a.test.\nns2.other A 192.0.2.3\nNS3.OTHER2 A 192.0.2.4\nz.other A 192.0.2.6\nns2.other2 A 192.0.2.7\n"
+              "deep.x.sub MX 10 mx.a.test.\nmx A 192.0.2.9\nno.cut A 192.0.2.10\n", false, &dt);
+    {
+        static const char WANT[] =
+            "W Record 'x.sub.a.test. A' is occluded by delegation at 'sub.a.test.'\n"
+            "W Record 'x.sub.a.test. TXT' is occluded by delegation at 'sub.a.test.'\n"
+            "W Record 'y.sub.a.test. AAAA' is occluded by delegation at 'sub.a.test.'\n"
+            "W Record 'deep.x.sub.a.test. MX' is occluded by delegation at 'sub.a.test.'\n"
+            "W Record 'z.other.a.test. A' is occluded by delegation at 'other.a.test.'\n"
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 occlusion findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+
+    /* the NSEC chain (lint_nsec_name_kind(): is there a DNAME at the apex, an NS or DNAME above a name, asked for every name of the zone): 50000 TXT at the apex and
+     * 50000 other names, one NSEC (every name without one is a finding, so the text of the findings is cut at its buffer) */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "@ TXT \"t%zu\"\n", "@ NSEC ns1 A NS SOA TXT NSEC RRSIG\n"), *b2 = r3z1_body(R3Z1_LINT_N / 2, "n%zu A 192.0.2.1\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> NSEC name kinds, %d names beside %d apex TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || !strstr(o->text, "has authoritative data but no NSEC record")) fprintf(stderr, "R3-Z1 NSEC kinds: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && strstr(o->text, "has authoritative data but no NSEC record"));
+    }
+    /* the kinds of names of an NSEC chain: a delegation point, a name below one, a name with a DNAME, plain data; the findings as one text */
+    r3z1_lint(o,
+              "sub NS ns.sub.a.test.\nns.sub A 192.0.2.8\nx.sub A 192.0.2.1\ndn DNAME t.a.test.\nauth A 192.0.2.2\n"
+              "@ NSEC auth A NS SOA NSEC RRSIG\nauth NSEC sub A RRSIG NSEC\nsub NSEC dn NS NSEC RRSIG\nx.sub NSEC dn A NSEC RRSIG\ndn NSEC a.test. DNAME NSEC RRSIG\n", false, &dt);
+    {
+        static const char WANT[] =
+            "W Record 'x.sub.a.test. A' is occluded by delegation at 'sub.a.test.'\n"
+            "W Record 'x.sub.a.test. NSEC' is occluded by delegation at 'sub.a.test.'\n"
+            "W NSEC record at 'x.sub.a.test.' in zone 'a.test.': the name is below a delegation or a DNAME, where no NSEC belongs (RFC 4035 section 2.3)\n"
+            "W NSEC record at 'auth.a.test.' in zone 'a.test.' names 'sub.a.test.' as the next name; the next owner of the chain in canonical order is 'dn.a.test.' (RFC 4034 sections 4.1.1, 6.1)\n"
+            "W NSEC record at 'dn.a.test.' in zone 'a.test.' names 'a.test.' as the next name; the next owner of the chain in canonical order is 'sub.a.test.' (RFC 4034 sections 4.1.1, 6.1)\n"
+            "W The NSEC chain of zone 'a.test.' is not closed: the last NSEC (at 'sub.a.test.') names 'dn.a.test.', not the apex (RFC 4034 section 4.1.1)\n"
+            "W Name 'ns1.a.test.' in zone 'a.test.' has authoritative data but no NSEC record; the zone has an NSEC chain, which must cover it (RFC 4035 section 2.3)\n"
+            "W The type bitmap of the NSEC record at 'a.test.' in zone 'a.test.' does not match the types there: listed but not there: A RRSIG (RFC 4034 section 4.1.2)\n"
+            "W The type bitmap of the NSEC record at 'auth.a.test.' in zone 'a.test.' does not match the types there: listed but not there: RRSIG (RFC 4034 section 4.1.2)\n"
+            "W The type bitmap of the NSEC record at 'dn.a.test.' in zone 'a.test.' does not match the types there: listed but not there: RRSIG (RFC 4034 section 4.1.2)\n"
+            "W The type bitmap of the NSEC record at 'sub.a.test.' in zone 'a.test.' does not match the types there: listed but not there: RRSIG (RFC 4034 section 4.1.2)\n"
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+
+    /* the catalog zone checks (RFC 9432): 50000 TXT then 50000 PTR at one member node, the orphan check of 50000 group TXT records whose PTR name holds 50000 TXT,
+     * and 50000 SOA records whose MNAME holds 50000 TXT */
+    g_lint_catalog = true;
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "m.zones TXT \"t%zu\"\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "m.zones PTR z%zu.example.\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> catalog member node with %d PTR after %d TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || !strstr(o->text, "has more than one PTR record")) fprintf(stderr, "R3-Z1 catalog PTRs: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && strstr(o->text, "has more than one PTR record"));
+
+        b1 = r3z1_body(R3Z1_LINT_N / 2, "x.zones TXT \"t%zu\"\n", "");
+        b2 = r3z1_body(R3Z1_LINT_N / 2, "group.x.zones TXT \"g%zu\"\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> catalog orphan check, %d group TXT, %d TXT at their PTR name: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || !strstr(o->text, "Orphaned group TXT record")) fprintf(stderr, "R3-Z1 catalog orphans: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && strstr(o->text, "Orphaned group TXT record"));
+    }
+    g_lint_catalog = false;
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "ns1 TXT \"t%zu\"\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "@ SOA ns1.a.test. h.a.test. %zu 100 200 300 300\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> %d SOA records with one MNAME that holds %d TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt)) fprintf(stderr, "R3-Z1 SOA MNAME: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt));
+    }
+    /* the catalog findings of a small zone, and the MNAME that is a CNAME */
+    g_lint_catalog = true;
+    r3z1_lint(o, "m.zones PTR a.example.\nm.zones PTR b.example.\nn.zones PTR a.example.\nk.zones PTR c.example.\nk.zones PTR c.example.\ngroup.g.zones TXT \"x\"\ngroup.m.zones TXT \"y\"\n"
+                "ns1 CNAME cn.a.test.\n", false, &dt);
+    g_lint_catalog = false;
+    {
+        static const char WANT[] =
+            "W SOA MNAME for 'a.test.' points to a CNAME 'ns1.a.test.' (RFC 1912)\n"
+            "W CNAME 'ns1.a.test.' co-exists with other records (type 1) (RFC 1912)\n"
+            "E Catalog zone 'a.test.' is missing 'version.a.test. TXT \"2\"'\n"
+            "E Catalog zone 'a.test.': member node 'm.zones.a.test.' has more than one PTR record (RFC 9432 section 5.1); the catalog zone is broken and karidns will not process it\n"
+            "E Catalog zone 'a.test.': the member nodes 'm.zones.a.test.' and 'n.zones.a.test.' name the same zone 'a.example.' (RFC 9432 section 5.1); the catalog zone is broken and karidns will not process it\n"
+            "E Catalog zone 'a.test.': member node 'k.zones.a.test.' has more than one PTR record (RFC 9432 section 5.1); the catalog zone is broken and karidns will not process it\n"
+            "W Orphaned group TXT record 'group.g.zones.a.test.' (no corresponding PTR record 'g.zones.a.test.')\n"
+            "E CNAME record at 'ns1.a.test.' coexists with other record type 'A'\n"
+            "E NS record 'a.test.' points to CNAME target 'ns1.a.test.' (RFC 2181 section 10.3)\n"
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+
+    /* ZONEMD (RFC 8976 section 4, step 4): 50000 apex ZONEMD RRs of one Scheme and Hash (the digests differ) beside 50000 other records: one finding, for the first */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "@ ZONEMD 1 1 1 %096zx\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "z%zu A 192.0.2.1\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> %d ZONEMD of one Scheme and Hash beside %d records: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || !strstr(o->text, "has more than one ZONEMD with Scheme 1 and Hash 1")) fprintf(stderr, "R3-Z1 ZONEMD: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && strstr(o->text, "has more than one ZONEMD with Scheme 1 and Hash 1"));
+    }
+    /* its findings: a serial that is not the SOA's (still counted for step 4), two of one Scheme and Hash, one of another Hash with a wrong digest, an unsupported Scheme */
+    r3z1_lint(o,
+              "@ ZONEMD 5 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n"
+              "@ ZONEMD 1 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001\n"
+              "@ ZONEMD 1 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002\n"
+              "@ ZONEMD 1 1 2 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n"
+              "@ ZONEMD 1 2 1 000000000000000000000000000000000000000000000004\n", false, &dt);
+    {
+        static const char WANT[] =
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n"
+            "E ZONEMD serial 5 does not match SOA serial 1 in zone 'a.test.'\n"
+            "E ZONEMD (Scheme 1, Hash 2) for 'a.test.' is INVALID.\n"
+            "D        Expected: 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n"
+            "D        Computed: ac582733552b0be457afdea4dd221003b6acb65f236ce3670363a3fae4dd42fdf57d34e87dca75e41f00b122e76ab94df91311e5e026680dd6bdb132b8ea8c5c\n"
+            "I ZONEMD (Scheme 2, Hash 1) for 'a.test.' is not verified: unsupported scheme or hash algorithm (RFC 8976 section 4)\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+    r3z1_lint(o,
+              "@ ZONEMD 1 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001\n"
+              "@ ZONEMD 1 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002\n"
+              "@ ZONEMD 1 1 2 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n", false, &dt);
+    {
+        static const char WANT[] =
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n"
+            "E Zone 'a.test.' has more than one ZONEMD with Scheme 1 and Hash 1; none of them can be verified (RFC 8976 section 4, step 4)\n"
+            "E ZONEMD (Scheme 1, Hash 2) for 'a.test.' is INVALID.\n"
+            "D        Expected: 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n"
+            "D        Computed: ac582733552b0be457afdea4dd221003b6acb65f236ce3670363a3fae4dd42fdf57d34e87dca75e41f00b122e76ab94df91311e5e026680dd6bdb132b8ea8c5c\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+
+    /* the NSEC3 chains (lint_nsec3()): 50000 chains of one RR each, all with salts of their own, no NSEC3PARAM, beside 50000 apex TXT.  The old scan of the arena for each
+     * chain took 2.5 s here against 0.04 s: only 9 times the parse and index (a step costs about a nanosecond), so this is a smoke test of the new code, not a
+     * guard that a relative bound of 10 can tell from the old one; the findings below are the guard of the result */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "%032zx NSEC3 1 0 0 %08zx 00000000000000000000000000000000 A\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "@ TXT \"t%zu\"\n", "");
+        b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(o, b, false, &dt);
+        free(b);
+        printf("  -> %d NSEC3 chains and no NSEC3PARAM beside %d apex TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        if (!R3Z1_FAST(dt) || !strstr(o->text, "matches no NSEC3PARAM")) fprintf(stderr, "R3-Z1 NSEC3 chains: %.3f s\n%.2000s", dt, o->text);
+        assert(R3Z1_FAST(dt) && strstr(o->text, "matches no NSEC3PARAM"));
+    }
+    /* their findings: a chain that an NSEC3PARAM (Flags 0) selects, one it does not select, a chain of another hash algorithm and one with iterations */
+    r3z1_lint(o,
+              "@ NSEC3PARAM 1 0 0 aabbccdd\n@ NSEC3PARAM 1 1 0 11111111\n"
+              "00000000000000000000000000000001 NSEC3 1 0 0 aabbccdd 00000000000000000000000000000000 A\n"
+              "00000000000000000000000000000002 NSEC3 1 0 0 11111111 00000000000000000000000000000000 A\n"
+              "00000000000000000000000000000003 NSEC3 2 0 0 aabbccdd 00000000000000000000000000000000 A\n"
+              "00000000000000000000000000000004 NSEC3 1 1 5 - 00000000000000000000000000000000 A\n", false, &dt);
+    {
+        static const char WANT[] =
+            "W NSEC3PARAM for 'a.test.' uses salt aabbccdd; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
+            "E NSEC3PARAM for 'a.test.' has Flags 1; the Flags field must be 0 (the opt-out flag is only meaningful in NSEC3 records) and an NSEC3PARAM with other Flags MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it\n"
+            "W NSEC3PARAM for 'a.test.' uses salt 11111111; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
+            "W NSEC3 chain (iterations 0, salt 11111111; 1 RRs) in zone 'a.test.' uses a salt; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
+            "W NSEC3 chain (hash algorithm 1, iterations 0, salt 11111111; 1 RRs) in zone 'a.test.' matches no NSEC3PARAM with Flags 0 at the apex; the server does not use it (RFC 5155 section 4)\n"
+            "W NSEC3 chain (iterations 0, salt aabbccdd; 1 RRs) in zone 'a.test.' uses a salt; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
+            "W NSEC3 opt-out is set on 1 RR(s) of the chain (iterations 5, salt -) in zone 'a.test.'; RFC 9276 section 3.1 recommends opt-out only for very large, sparsely signed zones\n"
+            "W NSEC3 chain (iterations 5, salt -; 1 RRs) in zone 'a.test.': the iteration count MUST be 0 (RFC 9276 section 3.1)\n"
+            "W NSEC3 chain (hash algorithm 1, iterations 5, salt -; 1 RRs) in zone 'a.test.' matches no NSEC3PARAM with Flags 0 at the apex; the server does not use it (RFC 5155 section 4)\n"
+            "W NSEC3 chain (hash algorithm 2, iterations 0, salt aabbccdd; 1 RRs) in zone 'a.test.': only hash algorithm 1 (SHA-1) is defined (RFC 5155 section 3.1.1)\n"
+            "W NSEC3 chain (iterations 0, salt aabbccdd; 1 RRs) in zone 'a.test.' uses a salt; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
+            "W NSEC3 chain (hash algorithm 2, iterations 0, salt aabbccdd; 1 RRs) in zone 'a.test.' matches no NSEC3PARAM with Flags 0 at the apex; the server does not use it (RFC 5155 section 4)\n"
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+
+    /* the findings of these checks, in order: data at a delegation point (a TXT, an MX, the same TXT twice; A and AAAA are left alone), the CNAME that
+     * coexists with data, the MX / NS / SRV that point to a CNAME, a CNAME chain and a loop */
+    r3z1_lint(o,
+              "sub NS ns.sub.a.test.\nsub TXT \"x\"\nsub TXT \"y\"\nsub MX 10 mx.a.test.\nsub A 192.0.2.7\nns.sub A 192.0.2.8\nok TXT \"z\"\nok TXT \"z2\"\n"
+              "mx A 192.0.2.9\nal CNAME mx.a.test.\nal TXT \"beside\"\nal2 CNAME al3.a.test.\nal3 CNAME mx.a.test.\nl1 CNAME l2.a.test.\nl2 CNAME l1.a.test.\n"
+              "m1 MX 10 al.a.test.\nm2 MX 20 al.a.test.\n_s._tcp SRV 1 2 3 al.a.test.\n_t._tcp SRV 1 2 3 al.a.test.\nm3 MX 30 mx.a.test.\n"
+              "dn NS al.a.test.\n", false, &dt);
+    {
+        static const char WANT[] =
+            "W CNAME 'al.a.test.' co-exists with other records (type 16) (RFC 1912)\n"
+            "E CNAME record at 'al.a.test.' coexists with other record type 'TXT'\n"
+            "W Record 'sub.a.test. TXT' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n"
+            "W Record 'sub.a.test. TXT' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n"
+            "W Record 'sub.a.test. MX' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n"
+            "E MX record 'm1.a.test.' points to CNAME target 'al.a.test.' (RFC 2181 section 10.3)\n"
+            "E MX record 'm2.a.test.' points to CNAME target 'al.a.test.' (RFC 2181 section 10.3)\n"
+            "E NS record 'dn.a.test.' points to CNAME target 'al.a.test.' (RFC 2181 section 10.3)\n"
+            "W SRV record '_s._tcp.a.test.' points to CNAME target 'al.a.test.' (RFC 2782)\n"
+            "W SRV record '_t._tcp.a.test.' points to CNAME target 'al.a.test.' (RFC 2782)\n"
+            "W CNAME chain detected: 'al2.a.test.' points to CNAME 'al3.a.test.'\n"
+            "W CNAME loop detected: 'l1.a.test.' leads back to itself (via 'l2.a.test.'); a lookup of it fails\n"
+            "W CNAME loop detected: 'l2.a.test.' leads back to itself (via 'l1.a.test.'); a lookup of it fails\n"
+            "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
+            "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n";
+        if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
+        assert(strcmp(o->text, WANT) == 0);
+    }
+
+    /* the findings of check-dup-records, one per record that has a later twin, in record order: the owner and the RDATA are compared without case, a name
+     * RDATA and an address in two spellings are the same, different types, owners, classes of tag and RDATA are not, the TTL is not compared */
+    r3z1_lint(o,
+              "d A 192.0.2.1\nd A 192.0.2.1\nd A 192.0.2.2\nD a 192.0.2.1\n"
+              "t TXT \"x\"\nt 600 TXT \"x\"\nt TXT \"x\"\nt TXT \"X\"\n"
+              "u MX 10 m.a.test.\nu MX 10 M.A.TEST.\nu MX 20 m.a.test.\n"
+              "v AAAA 2001:db8::1\nv AAAA 2001:0db8:0:0:0:0:0:1\nv A 192.0.2.1\n"
+              "w A 192.0.2.5\nx A 192.0.2.5\n", true, &dt);
+    {
+        static const char *const WANT[] = { "'d.a.test.' A has duplicate rdata", "'d.a.test.' A has duplicate rdata", "'t.a.test.' TXT has duplicate rdata",
+                                            "'t.a.test.' TXT has duplicate rdata", "'u.a.test.' MX has duplicate rdata", "'v.a.test.' AAAA has duplicate rdata" };
+        const char *p = o->text;
+        for (size_t i = 0; i < N(WANT); i++) {
+            const char *f = strstr(p, WANT[i]);
+            if (!f) fprintf(stderr, "R3-Z1 dup finding %zu '%s' missing after:\n%s", i, WANT[i], p);
+            assert(f);
+            p = f + 1;
+        }
+        size_t n = 0;
+        for (const char *q = o->text; (q = strstr(q, "has duplicate rdata")); q++) n++;
+        if (n != N(WANT)) fprintf(stderr, "R3-Z1 dup findings: %zu\n%s", n, o->text);
+        assert(n == N(WANT));
+    }
+
+    /* the SOA timers and the NSEC types of small zones: the same findings as before */
+    r3z1_lint(o, "@ TXT \"a\"\n@ TXT \"b\"\n@ NSEC ns1 A NS SOA NSEC RRSIG\n", false, &dt);
+    assert(strstr(o->text, "not listed: TXT; listed but not there: A RRSIG (RFC 4034 section 4.1.2)"));
+    assert(strstr(o->text, "the retry interval 200 is longer than the refresh interval 100") && strstr(o->text, "the expire time 300 is not greater than the minimum 300"));
+    printf("  -> R3-Z1 lint walks passed.\n");
+    free(o);
+}
+
 int main(void) {
     wd_start("test_coverage_sweep_tools", 300);
     printf("=== Tools Coverage Sweep Tests ===\n");
@@ -751,6 +1196,7 @@ int main(void) {
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 1; }
     WD_PHASE("test_karicheck"); test_karicheck();
     WD_PHASE("test_lint_messages"); test_lint_messages();
+    WD_PHASE("test_r3z1_lint_walks"); test_r3z1_lint_walks();
     WD_PHASE("test_karictl"); test_karictl();
     tmpdir_remove(g_tmp);
     printf("=== All Tools Coverage Sweep Tests PASSED (%d runs) ===\n", g_runs);

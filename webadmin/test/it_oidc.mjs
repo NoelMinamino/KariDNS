@@ -80,8 +80,8 @@ const FAILED = `${ORIGIN}/#/?oidc=failed`;
 // ---------------------------------------------------------------------------------------------------------------------------------- the administrator and the users
 console.log('-- the administrator, a user, the providers');
 let admin = session(await call('POST', '/auth/login', { body: { user: 'admin', password: process.env.IT_ADMIN_PASSWORD } }));
-const enrol = await admin.do('POST', '/auth/totp', { body: { action: 'enroll' } });
-const conf = await admin.do('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret) } });
+const enrol = await admin.do('POST', '/auth/totp', { body: { action: 'enroll', password: process.env.IT_ADMIN_PASSWORD } });
+const conf = await admin.do('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret), password: process.env.IT_ADMIN_PASSWORD } });
 eq('the administrator enrols TOTP', conf.status, 200);
 const secret = enrol.body.secret;
 const confirmStep = totpStep(Date.now() / 1000);
