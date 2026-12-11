@@ -96,6 +96,8 @@ static void test_dag_no_syslog_for_malformed_answers(void) {
         int saved = dup(1), dn = open("/dev/null", O_WRONLY);
         dup2(dn, 1);
         char *argv[] = { "dag", "-h", NULL };
+        reset_dag_arena();                         /* dag's main() starts its process with zone_arena_init(&g_dag_arena) over an arena nobody has used: this test has used it
+                                                    * (the blocks of the parse above), and the second init would orphan them (LeakSanitizer: 196,704 bytes, 3 blocks) */
         assert(dag_main(2, argv) == 0);            /* main() installs the hook first */
         fflush(stdout);
         dup2(saved, 1);
@@ -113,6 +115,7 @@ static void test_dag_no_syslog_for_malformed_answers(void) {
         }
     }
     klog_set_hook(NULL);
+    reset_dag_arena();                             /* (what the last case's parse and print took) */
     printf("  -> no syslog line, the defect is in dag's output.\n");
 }
 

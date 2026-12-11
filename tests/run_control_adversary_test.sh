@@ -116,9 +116,24 @@ check_server_ok() { # label
     fi
 }
 
-# attack <mode> <expected reply regex>
+# The PID of the process that listens on the control socket (the control thread's process), for the fin_* attacks: ctrl_client.pl stops it around its write and
+# shutdown(SHUT_WR), so the bytes and the FIN are one kevent() of the control thread on any host (not only when the client is fast enough)
+# (sockstat shows the bound name as the server made it, relative to its directory, so the file name is matched among the processes of this test's configuration)
+ctl_pid() {
+    sockstat -u 2>/dev/null | awk -v b="${CTRL_SOCK##*/}" -v p=" $(kari_conf_pids "${CONF_FILE}" | tr '\n' ' ') " '$6 == b && index(p, " " $3 " ") { print $3; exit }'
+}
+
+# attack <mode> <expected reply regex> [<base64 secret>]
 attack() {
-    out=$(perl tests/lib/ctrl_client.pl "${CTRL_SOCK}" "$1" 2>&1) || true
+    stop_pid=""
+    case "$1" in
+        fin_*)
+            stop_pid=$(ctl_pid)
+            [ -n "${stop_pid}" ] || fail "$1: no process listens on ${CTRL_SOCK} (sockstat -u)"
+            ;;
+    esac
+    out=$(CTRL_STOP_PID="${stop_pid}" perl tests/lib/ctrl_client.pl "${CTRL_SOCK}" "$1" ${3:+"$3"} 2>&1) || true
+    [ -z "${stop_pid}" ] || kill -CONT "${stop_pid}" 2>/dev/null || true   # (ctrl_client.pl continues it itself; this is for a client that was killed)
     if echo "${out}" | grep -E -q "^REPLY: ($2)\$"; then
         echo "  [OK] $1 -> $(echo "${out}" | sed -n 's/^REPLY: //p')"
     else
@@ -138,6 +153,10 @@ else
     fail "giant_cmd: '[Control] Command buffer overflow' not logged"
 fi
 attack silent "<closed>"
+# a client that writes AUTH (and a command) and half-closes at once: kqueue reports EV_EOF together with the bytes still in the receive buffer, and the server answers them before it closes
+# (fails on the control thread closing at EV_EOF before it read: the reply is "<closed>")
+attack fin_cmd "OK serial=1 refresh=7200.*" "${SECRET}"
+attack fin_auth "OK" "${SECRET}"
 
 # expect_exit <expected status> <output regex or ""> <label> <command...>
 expect_exit() {

@@ -3688,10 +3688,6 @@ bool pdns_lua_rdata_ok(const uint8_t *rd, size_t len) {
  * section 3.4.2.2, update_replaces()) before the zone is built.  SOA has its own rules.  Two RRs with the same RDATA are one RR, and so
  * are two that tinydns locations, $LOCATION-TAG / $ECS-SUBNET-TAG tags or a tinydns timestamp keep apart (a query gets the one that fits
  * the client).  The index must exist (build_zone_index()).  0 = ok, -1 with `detail` filled. */
-static bool str_eq_or_null(const char *a, const char *b) {
-  return a == b || (a && b && strcmp(a, b) == 0);
-}
-
 static int validate_zone_singletons(const zone_arena_t *arena, char *detail, size_t detail_cap) {
   if (!arena->hash_table) return 0;
   uint8_t *ba = NULL, *bb = NULL, *done = NULL;
@@ -3720,9 +3716,7 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
       const dns_record_t *b = &arena->records[j];
       if ((size_t)j <= i || (done[(size_t)j >> 3] & (1u << ((size_t)j & 7))) || b->type_code != a->type_code || !b->name || b->class_val != a->class_val || !domain_names_match_ci(a->name, b->name))
         continue;
-      if (a->tinydns_loc[0] != b->tinydns_loc[0] || a->tinydns_loc[1] != b->tinydns_loc[1] || a->tinydns_ttd != b->tinydns_ttd ||
-          !str_eq_or_null(a->bind_location_tag, b->bind_location_tag) || !str_eq_or_null(a->ecs_subnet_tag, b->ecs_subnet_tag))
-        continue;
+      if (!dns_record_same_visibility(a, b)) continue;   /* (the same class as the lint and the zone text: location, time stamp and countdown, tags without case) */
       done[(size_t)j >> 3] |= (uint8_t)(1u << ((size_t)j & 7));
       if (la == -2) la = dns_record_canonical_rdata(a, ba, 65535);
       long lb = dns_record_canonical_rdata(b, bb, 65535);
@@ -3961,6 +3955,8 @@ bool dns_record_is_restricted(const dns_record_t *r) {
          r->bind_location_tag != NULL;
 }
 
+/* A $LOCATION-TAG / $ECS-SUBNET-TAG name is matched without regard to case everywhere else (dns_record_same_visibility(), zone_image_record_visible(),
+ * the lint's cmp_tag_ci()), so two RRs whose tags differ only in case are one class here too. */
 static bool tags_equal_ci(const char *a, const char *b) {
   if (!a || !b) return a == b;
   return strcasecmp(a, b) == 0;

@@ -7803,20 +7803,23 @@ void *control_thread_func(void *arg) {
           
           char msg[128];
           int mlen = snprintf(msg, sizeof(msg), "CHALLENGE %s\n", c->challenge);
-          (void)ctl_send_all(cfd, msg, snprintf_len(mlen, sizeof(msg)));
+          if (!ctl_send_all(cfd, msg, snprintf_len(mlen, sizeof(msg)))) {   /* a client that does not take its challenge is dropped (the control thread waited CTL_REPLY_MS for it) */
+            free_ctrl_client(cfd);
+            continue;
+          }
           c->state = CTRL_STATE_AUTH_WAIT;
         }
       } else if (ev_list[i].filter == EVFILT_READ && ev_list[i].udata == (void*)1) {   /* (a control connection) */
         int cfd = ev_list[i].ident;
         ctrl_client_t *c = get_ctrl_client(cfd);
         if (!c) continue;
-        if (ev_list[i].flags & EV_EOF) {
-          free_ctrl_client(cfd);
-          continue;
-        }
+        /* EV_EOF is the peer's FIN (or a reset), and kqueue(2) reports it while the bytes the peer sent before it are still in the receive buffer (ev_list[i].data):
+         * a client that writes `AUTH ...` and its command and half-closes (shutdown(SHUT_WR)) is answered like any other (RFC 9293 section 3.6: a half-closed connection
+         * still receives).  The buffer is read and its lines are handled first; what is left is closed below.  A reset fails the recv() and closes at once. */
+        const bool ctl_eof = (ev_list[i].flags & EV_EOF) != 0;
         if (c->state == CTRL_STATE_PARKED) { /* waiting for the loader: nothing more is expected; a closed socket frees it */
           char junk[128];
-          ssize_t pr = recv(cfd, junk, sizeof(junk), 0);
+          ssize_t pr = ctl_eof ? 0 : recv(cfd, junk, sizeof(junk), 0);
           if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) free_ctrl_client(cfd);
           continue;
         }
@@ -7847,7 +7850,10 @@ void *control_thread_func(void *arg) {
             /* 0.7 M3: the result of the challenge, by the key's name only (never the secret, the challenge's HMAC or the line the client sent) */
             if (auth_ok) {
               logev_post(LOGC_SECURITY, 3, NULL, 0, "[Control] connection %d: authenticated with key \"%s\"", cfd, c->key_name);
-              (void)ctl_send_all(cfd, "OK\n", 3);
+              if (!ctl_send_all(cfd, "OK\n", 3)) {
+                free_ctrl_client(cfd);
+                continue;
+              }
               c->state = CTRL_STATE_CMD_WAIT;
             } else {
               logev_post(LOGC_SECURITY, 1, NULL, 0, "[Control] connection %d: authentication failed (%s); the connection is closed", cfd,
@@ -7914,7 +7920,10 @@ void *control_thread_func(void *arg) {
               char deny[192];
               int dl = snprintf(deny, sizeof(deny), "ERROR command not allowed for key \"%.100s\"\n", c->key_name);
               syslog(LOG_NOTICE, "[Control] key \"%s\": refused: %s", c->key_name, logline);
-              (void)ctl_send_all(cfd, deny, snprintf_len(dl, sizeof(deny)));
+              if (!ctl_send_all(cfd, deny, snprintf_len(dl, sizeof(deny)))) {   /* the connection stays open after a refusal: one that does not read the answers would hold this thread CTL_REPLY_MS per line */
+                free_ctrl_client(cfd);
+                continue;
+              }
             }
 
             if (!allowed) {
@@ -8540,6 +8549,18 @@ void *control_thread_func(void *arg) {
           (void)ctl_send_all(cfd, "ERROR buffer overflow\n", 22);
           syslog(LOG_ERR, "[Control] Command buffer overflow, dropping client");
           free_ctrl_client(cfd);
+          continue;
+        }
+        if (ctl_eof) {   /* every line that was in the buffer is handled (a command that was answered has closed the client above): read what the peer sent after them, then close */
+          size_t sl = sizeof(c->buf) - c->buf_len - 1;
+          ssize_t r2 = recv(cfd, c->buf + c->buf_len, sl, 0);
+          if (r2 > 0) {
+            c->buf_len += (size_t)r2;
+            c->buf[c->buf_len] = '\0';
+            goto ctrl_next_line;
+          }
+          free_ctrl_client(cfd);
+          continue;
         }
       } else if (ev_list[i].filter == EVFILT_SIGNAL && ev_list[i].ident == SIGHUP) {
         /* O-10: EVFILT_SIGNAL (EV_CLEAR) は前回の取り出し以降の SIGHUP をまとめて1件にし、

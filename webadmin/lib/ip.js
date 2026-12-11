@@ -23,3 +23,26 @@ export function canonicalIp(text) {
   const lo = parseInt(m[2], 16);
   return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
 }
+
+// The address in one entry of X-Forwarded-For (or in the peer's text) that may carry a port: a proxy that writes the client's socket address gives `203.0.113.5:54321`, or
+// `[2001:db8::1]:54321` for IPv6 (RFC 7239 section 6 writes a node the same way: an IPv6 address is in brackets, the port after the `]`; the brackets alone, `[2001:db8::1]`, are
+// allowed too, only around an IPv6 address: `[192.0.2.1]:80` is no node).  An IPv6 address may end in a zone id (`%eth0`: RFC 4007 section 11.2, the characters of RFC 6874), inside the
+// brackets or bare; it is dropped.  -> the canonical address (canonicalIp), or null: no address, a zone id that is no zone id (`2001:db8::1%x:99999`), or a port that is no number
+// of 1 to 65535 (`:`, `:0`, `:65536`, `:80x`, any text after the `]`).  A bare IPv6 address is never taken for `host:port`: only an IPv4 address (one colon, never in an IPv6 text) or
+// the bracketed form carries a port.  The caller keeps what is null as it was written, as it does for `local`; such an entry is never equal to an entry of `trusted-proxy`.
+export function addressOfNode(text) {
+  const t = String(text ?? '').trim();
+  const portOk = (p) => p === undefined || (/^\d{1,5}$/.test(p) && Number(p) >= 1 && Number(p) <= 65535);
+  const ipv6 = (a) => {
+    // (a zone id belongs to an IPv6 address and ends the text; split at the first '%' so a long run of ':' without '%' is O(n), never O(n^2))
+    const k = a.indexOf('%');
+    const c = k > 0 ? a.indexOf(':') : -1;
+    const addr = c >= 0 && c < k && /^[0-9A-Za-z._~-]+$/.test(a.slice(k + 1)) ? a.slice(0, k) : a;
+    return canonicalIp(addr);
+  };
+  const br = /^\[([^\]]*)\](?::(.*))?$/.exec(t);
+  if (br) return br[1].includes(':') && portOk(br[2]) ? ipv6(br[1]) : null;
+  const v4 = /^([0-9.]+):(.*)$/.exec(t);
+  if (v4 && net.isIPv4(v4[1])) return portOk(v4[2]) ? v4[1] : null;     // (not an IPv4 address before the colon: a bare IPv6 address, `2001:db8::1`, is no `host:port`)
+  return ipv6(t);
+}

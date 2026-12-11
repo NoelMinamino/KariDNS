@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-10" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-11" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -400,8 +400,10 @@ browser uses (an unsafe request with a cookie must carry exactly this
 \fBSet \fBtrusted\-proxy\fB\fR to the proxy's address (\fBlocal\fR for a UNIX
 socket): the rate limits and the log use the address the proxy reports in
 \fBX\-Forwarded\-For\fR (the first from the right that is not a trusted proxy),
-and only from a trusted proxy is the header believed. Without it every client
-has the proxy's address and shares one login limit.
+and only from a trusted proxy is the header believed (an entry with a port,
+\fB203.0.113.5:54321\fR or \fB[2001:db8::1]:54321\fR, counts as its
+address). Without it every client has the proxy's address and shares one login
+limit.
 .SS nginx
 .RS 2
 .nf

@@ -65,6 +65,19 @@ static int g_checks = 0, g_failed = 0;
 #define CHECK_MSG(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; \
     printf("  [FAIL] %s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
+/* An allocation that fails on demand, for the thread that asks (the Makefile links this binary with -Wl,--wrap=calloc): the retire node of a zone element is a calloc() in zone_retire_object(),
+ * and when it fails store_retire_locked() waits for the grace period and frees the element at once.  Every other thread allocates as it did. */
+void *__real_calloc(size_t n, size_t sz);
+static _Thread_local bool t_fail_calloc;
+static _Thread_local unsigned t_failed_callocs;
+void *__wrap_calloc(size_t n, size_t sz) {
+    if (t_fail_calloc) {
+        t_failed_callocs++;
+        return NULL;
+    }
+    return __real_calloc(n, sz);
+}
+
 /* ---------------------------------------------------------------- the loader's end of a stream */
 typedef struct {
     int fd;
@@ -6441,7 +6454,14 @@ static int run_signer_presign(const char *dir) {
     nhs = p_hold_batch(a[0], &mainc, &e, &bid, &cur, nl, p_sid(ZL), 2, true, hs, hst);
     CHECK(nhs == 0 && rq_collect(&fetchc, rq, 16, 1000) == 0);
     CHECK(zrec(st, rl, &z) && (z.flags & STORE_F_SIGNER_HELD));
-    CHECK(dbreg_store_image_lost(z.zid, p_backed_any) == 0);
+    /* round 3, B1 sibling (PR 453): the detach of dbreg_store_image_lost() frees the element at once when no retire node can be made (the calloc fails), and the log line that follows
+     * read z->name from the freed element.  Run under ASan (test_db_store-asan) this is a heap-use-after-free without the copy of the name; without ASan the line reads freed memory silently.
+     * The failed callocs are counted: that the sync free was taken is a fact of this run, not an assumption. */
+    t_failed_callocs = 0;
+    t_fail_calloc = true;
+    const int lost_rc = dbreg_store_image_lost(z.zid, p_backed_any);
+    t_fail_calloc = false;
+    CHECK_MSG(lost_rc == 0 && t_failed_callocs == 1, "the image lost with no retire node: rc %d, %u failed calloc(s) (exactly one: the retire node of the element)", lost_rc, t_failed_callocs);
     wait_retired();
     CHECK(!in_memory(nl));
     CHECK(park_fetch_request(0, "default", nl, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
