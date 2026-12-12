@@ -2251,8 +2251,25 @@ static uint32_t queue_cap(const _Atomic uint32_t *hook, uint32_t max) {
 /* 0.7: the scan of the wanted bodies (bg_on of the ingest thread, published) and the times it ended idle */
 static _Atomic bool g_scan_on;
 static _Atomic uint64_t g_scan_idle;
+/* when the scan first found nothing but zones of views whose database cannot be read (the probes between do not end that); 0: it does not */
+static _Atomic int64_t g_fill_away_ms;
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int64_t db_ingest_test_fill_away_ms;
+#define FILL_AWAY_MS() (atomic_load_explicit(&db_ingest_test_fill_away_ms, memory_order_relaxed) > 0 ? atomic_load_explicit(&db_ingest_test_fill_away_ms, memory_order_relaxed) : 60000)
+#else
+#define FILL_AWAY_MS() 60000
+#endif
+static void fill_away_set(bool away) {
+  if (!away) atomic_store_explicit(&g_fill_away_ms, 0, memory_order_relaxed);
+  else if (atomic_load_explicit(&g_fill_away_ms, memory_order_relaxed) == 0) atomic_store_explicit(&g_fill_away_ms, dns_mono_ms(), memory_order_relaxed);
+}
+bool db_ingest_fill_away(void) {
+  const int64_t t = atomic_load_explicit(&g_fill_away_ms, memory_order_relaxed);
+  return t != 0 && dns_mono_ms() - t >= FILL_AWAY_MS();
+}
 static void scan_set(ing_t *g, bool on) {
   g->bg_on = on;
+  if (!on) fill_away_set(false);
   if (!on) fill_thr_end(g);                                  /* (no fill, no hold of it) */
   atomic_store_explicit(&g_scan_on, on, memory_order_release);
 }
@@ -4768,6 +4785,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
         g->bg_zid = 0;
       } else if (dbv_any_away(g, &at)) {                 /* (the zones of a view whose database cannot be read were passed: the scan has not ended, and an unlogged first fill neither) */
         const int64_t soon = dns_mono_ms() + 5000;
+        if (g->bg_fail == 0) fill_away_set(true);
         g->bg_retry_ms = g->bg_fail > 0 && soon < at ? soon : at;
         fill_thr_end(g);
         g->bg_zid = 0;
@@ -4804,6 +4822,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     *np = it.nonstore;
     *sid = it.source_id;
     dbv_probe_take(g, it.view);
+    if (g->bg_probe == 0) fill_away_set(false);          /* (a zone of a view that can be read) */
     return true;
   }
   g->fmore = true;                                       /* (the scan has not finished: look again after the streams were served) */

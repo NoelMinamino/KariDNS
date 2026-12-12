@@ -2126,7 +2126,7 @@ static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned
 /* 0.7, the unlogged bulk fill (store_bulk_begin()): it ends once the passes of every view ended complete (STORE_BULK_PASSED, db_recon_end()) and the fill is over in every view, seen at two ticks in a
  * row: no pass runs, no body of the fill is in flight, and no zone waits for its body (known_now == 0), or the scan of the wanted bodies has gone through the store since the passes ended and found
  * nothing more to ask for (db_ingest_fill_scan(): the KNOWN records left are the ones the fill does not fetch, refused or not stored; after a restart the scan begins only with the loader, so the
- * fill does not end before it).  The end itself is the checkpoint thread's (store_bulk_end() does not wait), and only while no pass began meanwhile (STORE_BULK_END_IF_PASSED).  Ticker thread only */
+ * fill does not end before it), or it has found only zones of views whose database cannot be read for a minute (db_ingest_fill_away()).  The end itself is the checkpoint thread's (store_bulk_end() does not wait), and only while no pass began meanwhile (STORE_BULK_END_IF_PASSED).  Ticker thread only */
 #define BULK_EARLY_MAX_MS (10 * 60 * 1000)
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int64_t db_store_test_bulk_early_max_ms;           /* (tests: a shorter bound than BULK_EARLY_MAX_MS; 0 = the constant) */
@@ -2162,7 +2162,8 @@ static void bulk_end_check(store_t *st) {
     idle0 = idle;
     quiet = 0;
   }
-  if (r.active || r.in_flight > 0 || (r.known_now > 0 && (scan_on || idle == idle0))) {
+  const bool away = db_ingest_fill_away();                   /* (the fill of the other views does not wait without a journal for a database that may be away for hours; its own zones, and a body that such a database never sends and that is waited for, come logged) */
+  if (r.active || (!away && (r.in_flight > 0 || (r.known_now > 0 && (scan_on || idle == idle0))))) {
     quiet = 0;
     return;
   }
