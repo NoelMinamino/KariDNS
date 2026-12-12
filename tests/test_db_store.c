@@ -9370,7 +9370,7 @@ static void kc_hook(zone_db_entry_t *old) {
 }
 /* the hook after the commit of the secondary and the write of its copy, before the record is changed (the ingest thread); NULL address: a build that has no such step */
 extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne) __attribute__((weak));
-enum { KCD_NONE = 0, KCD_MOVE, KCD_EXIT };
+enum { KCD_NONE = 0, KCD_MOVE, KCD_EXIT, KCD_SETTINGS };
 static _Atomic int g_kcd_mode, g_kcd_calls, g_kcd_claimed, g_kcd_stored;
 static void kc_done_hook(zone_db_entry_t *ne) {
     const int mode = atomic_exchange(&g_kcd_mode, KCD_NONE);
@@ -9379,6 +9379,10 @@ static void kc_done_hook(zone_db_entry_t *ne) {
     atomic_fetch_add(&g_kcd_calls, 1);
     atomic_store(&g_kcd_claimed, atomic_load(&ne->is_transferring) ? 1 : 0);
     atomic_store(&g_kcd_stored, kc_rec(g_kch_zone, &z) && z.state == STORE_STATE_STORED ? 1 : 0);
+    if (mode == KCD_SETTINGS) {                                          /* (the database has newer settings of the secondary) */
+        (void)kc_move(g_kch_zone, g_kch_sid, KDB_ZK_SECONDARY, 3);
+        return;
+    }
     if (mode == KCD_MOVE) {
         (void)kc_move(g_kch_zone, g_kch_sid, KDB_ZK_PRIMARY, 3);
         return;
@@ -9890,6 +9894,9 @@ static void kw_review_cases(void) {
         CHECK(kc_become("nc.test.", s));
         usleep(300000);
         CHECK_MSG(kc_rec("nc.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE) && z.serial == 1, "the only stored data is gone: %s (want STORED, NONSTORE, serial 1)", kc_recstr("nc.test."));
+        xfr_store_undo_kept(db_store_handle());                          /* (what the next start of such a server does, db_store_start()) */
+        CHECK_MSG(kc_rec("nc.test.", &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE) && (z.flags & STORE_F_STALE) && z.serial == 1,
+                  "the start of a server that keeps no copies: %s (want STORED, STALE, serial 1)", kc_recstr("nc.test."));
     }
 }
 
@@ -11335,6 +11342,38 @@ static void kt_cases(void) {
         if (e) xfr_entry_release(e);
         kt_forget("di.test.");
     }
+    if (kc_case("newer-settings", "newer settings are recorded between the commit of the secondary and the write that takes the image of the primary away: both happen")) {
+        const int64_t s = kc_new("nw.test.", 1);
+        g_kch_zone = "nw.test.";
+        g_kch_sid = s;
+        atomic_store(&g_kcd_calls, 0);
+        atomic_store(&g_kcd_mode, KCD_SETTINGS);
+        atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+        CHECK(kc_become("nw.test.", s));
+        atomic_store(&db_ingest_test_handover_done_hook, NULL);
+        CHECK_MSG(atomic_load(&g_kcd_calls) == 1 && kc_rec("nw.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE) && z.stamp_gen == 3, "the window %d, %s (want KNOWN, NONSTORE, stamp 3)",
+                  atomic_load(&g_kcd_calls), kc_recstr("nw.test."));
+        kc_req_t *r = kc_want("nw.test.", 15000);
+        CHECK_MSG(r != NULL, "the newer settings are not asked for in 15 s, %s", kc_recstr("nw.test."));
+        kc_send_sec(r, s, KC_MASTERS);
+        kt_barrier();
+        const int a = kc_ask("nw.test.");
+        CHECK_MSG(a == 81 && kc_secondary("nw.test.") == 1 && kc_copy_serial("nw.test.") == 1, "%s (want 192.0.2.81), entry %d (want 1), the copy serial %u (want 1)", kc_str(a), kc_secondary("nw.test."),
+                  (unsigned)kc_copy_serial("nw.test."));
+    }
+    if (kc_case("settings-missing", "the record of the primary names settings whose text the store does not have: its data cannot be used, the secondary is made without it and answers after its first transfer")) {
+        const int64_t s = kc_new("sg.test.", 1);
+        store_t *st = db_store_handle();
+        CHECK(kc_rec("sg.test.", &z));
+        CHECK(store_set_digest(st, (uint16_t)store_view_id(st, "default"), "sg.test", 7, z.serial, 0x7FFFFF, z.digest, 0, 0) == 0);
+        kc_sec("sg.test.", s, 2);
+        CHECK_MSG(kc_finish("sg.test.", s, 40000), "no secondary in 40 s");
+        if (kc_secondary("sg.test.") == 1) {
+            kc_transfer("sg.test.", 3);
+            const int a = kc_ask_after("sg.test.", 3000);
+            CHECK_MSG(a == 83 && kc_rec("sg.test.", &z) && z.state == STORE_STATE_KNOWN, "after the transfer: %s (want 192.0.2.83), %s (want KNOWN)", kc_str(a), kc_recstr("sg.test."));
+        }
+    }
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */
@@ -11384,8 +11423,33 @@ static void kt_first_minute(void) {
     CHECK_MSG(n[3] == 1, "a delete that failed was not logged, for a line about a renamed zone 20 s before: %d (want 1)", n[3]);
 }
 
+/* (before any zone waits for the store in this process: the line is written at most once a minute) the root zone, a primary: the store cannot hold it, so it does not wait for the store, and nothing is said of it */
+static void kt_root(void) {
+    const int64_t s = ++g_ksid;
+    log_count("served from memory in a version that the store could not take");
+    kc_change(".", s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+    kc_req_t *r = kc_want(".", 10000);
+    zone_image_t *img = zi_from_text(".", "$ORIGIN .\n$TTL 300\n. SOA ns1.test. host.test. 1 3600 600 86400 300\n. NS ns1.test.\nns1.test. A 192.0.2.1\n");
+    CHECK(r && img);
+    if (r && img) {
+        r->done = true;
+        zi_zone_msgs(&g_ke, 0, ".", s, 1, img, r->id, NULL, NULL, 0, 1);
+        ch_send(g_kf[0], &g_ke);
+    }
+    zone_image_free(img);
+    for (int i = 0; i < 2000 && kc_secondary(".") != 0; i++) usleep(5000);
+    kt_barrier();
+    const int n = atomic_load(&g_log_lines);
+    log_count(NULL);
+    CHECK_MSG(kc_secondary(".") == 0, "the root zone was not installed: entry %d (want 0)", kc_secondary("."));
+    CHECK_MSG(n == 0, "the root zone is said to wait for the store, %d line(s)", n);
+    kc_change(".", s, KDB_CH_DELETE, 0, 0, false);
+    snapshot_apply_db_delta();
+}
+
 static void kt_leave(void) {
     kt_first_minute();
+    kt_root();
     const int64_t s2 = kc_new(g_ktz[KT_CONS].zone, 1);
     atomic_store(&xfr_store_test_put_fail, 1);
     CHECK(kc_become(g_ktz[KT_CONS].zone, s2));
