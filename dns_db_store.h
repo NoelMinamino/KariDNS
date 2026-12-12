@@ -133,7 +133,7 @@ typedef struct {
   bool hold;                     /* signer-wait (KDB_EF_HOLD): a zone the store has a body of keeps it; the new stamp is recorded with STORE_F_SIGNER_HELD and the body is not asked for (DBR_HELD) */
 } db_recon_entry_t;
 /* the result of an entry */
-enum { DBR_UNSTORABLE = -2 /* a name the store cannot hold and the heap directory cannot key either (over 255 bytes of text, which only escapes make): the zone is not loaded */, DBR_ERROR = -1, DBR_SAME = 0, DBR_NEW, DBR_CHANGED, DBR_RENAMED, DBR_PENDING /* already asked for, not here yet */, DBR_KEPT /* refused with this stamp: not asked for again */, DBR_HELD /* signer-wait: the image keeps serving, the version waits for the signer */ };
+enum { DBR_UNSTORABLE = -2 /* a name the store cannot hold and the heap directory cannot key either (over 255 bytes of text, which only escapes make): the zone is not loaded */, DBR_ERROR = -1, DBR_SAME = 0, DBR_NEW, DBR_CHANGED, DBR_RENAMED, DBR_PENDING /* already asked for, not here yet */, DBR_KEPT /* refused with this stamp: not asked for again, but for a reload of the zone by name */, DBR_HELD /* signer-wait: the image keeps serving, the version waits for the signer */ };
 /* apply one entry (a pass entry also sets the zone's bit); *zid receives the record's zone id (STORE_NONE: none); the view's name as the registry knows it */
 int db_recon_apply(const char *view, const db_recon_entry_t *e, uint32_t *zid);
 /* a CHANGES upsert: db_recon_apply() and the count */

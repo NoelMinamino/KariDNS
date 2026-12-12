@@ -4156,7 +4156,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
       if (held) (void)dbreg_signer_hold(view, dname, false);      /* (the record is made again: nothing is held) */
     } else if (np) {                                        /* a secondary or catalog zone: the record is only the memory of it */
       if (!e->force && stamp_eq) {
-        res = DBR_SAME;
+        res = rej || db_recon_held(zid) ? DBR_KEPT : DBR_SAME;      /* (held: settings that the Backend refused leave no mark in the record) */
       } else {
         r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, 0, STORE_F_REJECTED_NEW);
         res = DBR_CHANGED;
@@ -4191,7 +4191,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     } else if (!e->force && e->stamped && stamp_eq && !held) {
       res = rej ? DBR_KEPT : (known || stale) ? DBR_PENDING : DBR_SAME;
     } else if (!e->force && !e->stamped && same && !held) {
-      res = (stale && !rej) ? DBR_PENDING : DBR_SAME;
+      res = rej ? DBR_KEPT : stale ? DBR_PENDING : DBR_SAME;
     } else if (!e->force && !back && !e->stamped && !e->has_serial && (known || stale) && !rej && !held) {          /* (a zone without a version stamp is always asked for: it already is; a held
                                                                                                          * one that an entry without the flag releases is the branch below, which lets the hold go) */
       res = DBR_PENDING;
@@ -5177,7 +5177,10 @@ bool db_store_handover_open(const char *view, const char *zone, bool *made) {
   store_zone_t z;
   int r = 0;
   rec_lock();
-  if (ho_look(st, view, zone, &z) && !rec_memory(z.flags)) {
+  const bool have = ho_look(st, view, zone, &z);
+  if (have && rec_memory(z.flags)) {
+    if (z.flags & STORE_F_REJECTED_NEW) (void)store_set_flags(st, z.zid, 0, STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT);      /* (a secondary whose settings were refused, and are good now with the same stamp: a reload read them) */
+  } else if (have) {
     r = HO_FAIL(DBHO_OPEN) ? -EIO : store_set_stamp(st, z.zid, z.stamp_gen, z.stamp_time, STORE_F_NONSTORE,
                                                     STORE_F_KIND_CHG | STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
     if (r == 0) {

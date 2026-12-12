@@ -3852,7 +3852,13 @@ static void changes_flush(ing_t *g, const kdb_changes_t *c, const char *vname, c
   for (unsigned i = 0; i < nq; i++) {
     const bool w = entry_note(g, res[i], ents[i].name, unst);
     *wanted |= w;
-    if (w && is_req[i]) req_fetch_start(g, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
+    if (is_req[i] && (w || res[i] == DBR_KEPT)) {         /* (a version that was refused is read for the operator who asks, who is told why: the reason may be gone with the stamp as it was, a limit or a key.  The mark goes when it is taken) */
+      req_fetch_start(g, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
+      if (!w && !g->req_wait && g->req_outcome == ROUT_NONE) {
+        g->req_outcome = ROUT_FAILED;
+        snprintf(g->req_reason, sizeof(g->req_reason), "%s", "this version was refused before, and it cannot be read again now");
+      }
+    }
     if (re[i].hold && res[i] != DBR_HELD) send_hold_result(g, c->view, ents[i].name, ents[i].source_id, w ? KDB_ST_APPLIED : KDB_ST_UNCHANGED);
   }
 }
@@ -3912,9 +3918,9 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     r->has_serial = e->has_serial;
     r->serial = e->serial;
     /* the loader marks the entry of a one-zone reload FORCE; the body is read whatever the stamp says only when the operator said `force` (karictl reload <zone> force): without it the stamp decides, and
-     * a zone that did not change is "unchanged" and is not read, whether or not its data is in memory */
+     * a zone that did not change is "unchanged" and is not read, whether or not its data is in memory.  One whose version was refused is read (changes_flush()); the root zone has no record that says so: always */
     is_req[nq] = g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, e->name);
-    r->force = e->force && (!is_req[nq] || g->reqs[g->cur_req].force);
+    r->force = e->force && (!is_req[nq] || g->reqs[g->cur_req].force || (!e->hold && !db_store_name_ok(e->name)));
     r->hold = e->hold && !r->force;                      /* (signer-wait: a zone the Backend has keeps its version, db_recon_change_n()) */
     if (++nq == ING_CHG_GROUP) {
       changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
@@ -5231,6 +5237,11 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   if (vi < 0) return;
   const uint16_t view = (uint16_t)vi;
   ing_freq_t *e = fetch_find_zone(g, view, zone, KDB_FETCH_FULL);
+  if (e && e->late) {                                    /* (nothing waits for it any more, fetch_late(), and the loader reads nothing else of the first stream until this request is answered) */
+    g->req_outcome = ROUT_FAILED;
+    snprintf(g->req_reason, sizeof(g->req_reason), "%s", "the loader is still reading the zone; its data is taken when it comes");
+    return;
+  }
   if (e) {                                               /* already on its way (the scan or a query asked): the answer waits for that one */
     e->reqfetch = true;
     g->req_wait = true;
