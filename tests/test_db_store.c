@@ -164,9 +164,11 @@ static const char *g_zone_ns;                                          /* the NS
 static const char *g_zone_ns2;                                         /* a second NS target (NULL: none): the zone has five records */
 static zone_image_t *zone_img(const char *zone, uint32_t serial) { return zi_zone(zone, serial, g_zone_ns, g_zone_ns2, 0); }
 
+static uint16_t g_pview;                                                /* the view that send_zone(), p_changes() and kc_send_failed() speak of, and zrec() looks at (kv_view()) */
+static const char *g_pvname = "default";
 static void send_zone(int fd, kdb_enc_t *e, const char *zone, uint32_t serial, uint64_t req, int64_t sid) {
     zone_image_t *img = zone_img(zone, serial);
-    zi_zone_msgs(e, 0, zone, sid, serial, img, req, NULL, NULL, 0, (int)serial);
+    zi_zone_msgs(e, g_pview, zone, sid, serial, img, req, NULL, NULL, 0, (int)serial);
     zone_image_free(img);
     ch_send(fd, e);
 }
@@ -4138,7 +4140,7 @@ static void p_plain_pass(int fd, kdb_enc_t *e, uint64_t batch, const pz_t *z, in
 typedef struct { int64_t sid; uint8_t op; char name[400]; bool has_name; uint8_t kind; bool stamped; uint64_t gen, time; bool force, hold, has_serial; uint32_t serial; } pc_t;
 static void p_changes(int fd, kdb_enc_t *e, uint64_t batch, uint64_t cursor, bool last, const pc_t *c, int n) {
     kdb_enc_begin(e, KDB_T_CHANGES);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, cursor); kdb_enc_u8(e, 4, last ? 1 : 0); kdb_enc_bytes(e, 5, g_pident, strlen(g_pident));
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u64(e, 3, cursor); kdb_enc_u8(e, 4, last ? 1 : 0); kdb_enc_bytes(e, 5, g_pident, strlen(g_pident));
     for (int i = 0; i < n; i++) {
         kdb_enc_nest_begin(e, 6);
         kdb_enc_i64(e, 1, c[i].sid); kdb_enc_u8(e, 2, c[i].op);
@@ -4230,7 +4232,7 @@ static bool wait_stored(store_t *st, uint64_t want, int ms) {
 
 static bool zrec(store_t *st, const char *name, store_zone_t *z) {
     store_read_lock();
-    int vid = store_view_id(st, "default");
+    int vid = store_view_id(st, g_pvname);
     uint32_t zid = vid >= 0 ? store_find(st, (uint16_t)vid, name, strlen(name)) : STORE_NONE;
     bool ok = zid != STORE_NONE && store_zone_get(st, zid, z) == 0;
     store_read_unlock();
@@ -9402,13 +9404,15 @@ static bool kc_case(const char *name, const char *what) {
     return true;
 }
 
+static bool g_ktwo;                                                      /* a second view, "other", with a database of its own (kv_cases()) */
 static void kc_start(const char *dir, const char *mode) {
     char sdir[600], conf[2048], msg[400];
     snprintf(sdir, sizeof(sdir), "%s/s", dir);
     snprintf(conf, sizeof(conf),
              "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
-             "store-threads 2; store-hot-list no; }; };\n"
-             "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n", sdir, mode);
+             "store-threads 2; store-hot-list no; %s}; };\n"
+             "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n%s", sdir, mode, g_ktwo ? "loader-threads 2; fetch-concurrency 16; " : "",
+             g_ktwo ? "view \"other\" { match-clients { any; }; database-file \"/nonexistent/o.db\"; };\n" : "");
     atomic_store(&db_store_test_no_early_bulk, true);                   /* (a store that writes its journal from the start: the process ends with no clean stop) */
     CHECK(parse_named_conf(conf, &g_kcfg) == 0);
     atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
@@ -9579,7 +9583,7 @@ static void kc_send_busy(kc_req_t *r, int64_t sid) {
     if (!r) return;
     r->done = true;
     kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
-    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_str(&g_ke, 4, KDB_FETCH_BUSY_REASON); kdb_enc_u64(&g_ke, 5, r->id);
+    kdb_enc_u16(&g_ke, 1, g_pview); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_str(&g_ke, 4, KDB_FETCH_BUSY_REASON); kdb_enc_u64(&g_ke, 5, r->id);
     kdb_enc_end(&g_ke);
     ch_send(g_kf[0], &g_ke);
 }
@@ -9588,7 +9592,7 @@ static void kc_send_failed(kc_req_t *r, bool not_read) {
     if (!r) return;
     r->done = true;
     kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
-    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, not_read ? "test: the database is away" : "test: the zone has no SOA"); kdb_enc_u64(&g_ke, 5, r->id);
+    kdb_enc_u16(&g_ke, 1, g_pview); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, not_read ? "test: the database is away" : "test: the zone has no SOA"); kdb_enc_u64(&g_ke, 5, r->id);
     if (not_read) kdb_enc_u8(&g_ke, 6, 1);
     kdb_enc_end(&g_ke);
     ch_send(g_kf[0], &g_ke);
@@ -11834,6 +11838,212 @@ static void kt_batch(void) {
     CHECK_MSG(kw_stored("bn.test.", 1, 20000), "20 s after the writes work again the zone is not in the store: %s", kc_recstr("bn.test."));
 }
 
+/* phase 12: two views with a database each, and one of them, or both, cannot be read.  The times are judged against the next try of view A ("default"): it comes no earlier than its pause after the read that
+ * failed, so what view B ("other") does before it did not wait for A.  Then a scan that is held (the store threads are behind, and the fill has its share on its way): a zone of the list is tried */
+enum { KV_NA = 10, KV_NB = 10, KV_NF = 6 };
+typedef struct { char zn[KV_NA][32]; int64_t sid[KV_NA], failed_ms; int probes, early, many; } kv_a_t;
+static void kv_view(int v) {
+    g_pview = (uint16_t)v;
+    g_pvname = v ? "other" : "default";
+}
+static kc_req_t *kv_open(const kv_a_t *a, int *n) {
+    kc_req_t *r = NULL;
+    int k = 0;
+    for (int i = 0; i < KV_NA; i++) {
+        kc_req_t *const q = kc_open(a->zn[i]);
+        if (!q) continue;
+        r = q;
+        k++;
+    }
+    if (n) *n = k;
+    return r;
+}
+static int64_t kv_pause(const kv_a_t *a) { return a->probes >= 6 ? 60000 : (int64_t)1000 << a->probes; }
+/* the next try of view A: waited for */
+static kc_req_t *kv_probe(kv_a_t *a) {
+    kc_req_t *r = NULL;
+    int n = 0;
+    for (const int64_t end = mono_ms() + kv_pause(a) + 60000; !(r = kv_open(a, &n)) && mono_ms() < end;) kc_poll(20);
+    if (!r) return NULL;
+    a->early += mono_ms() - a->failed_ms < kv_pause(a) - 50;
+    a->many += n > 1;
+    return r;
+}
+/* all zones of A are on their way: every read fails */
+static void kv_a_away(kv_a_t *a) {
+    kv_view(0);
+    a->probes = 0;
+    a->failed_ms = mono_ms();
+    for (int i = 0; i < KV_NA; i++) kc_send_failed(kc_open(a->zn[i]), true);
+}
+/* every request for the zones is answered until all are stored with this serial, or stop (a zone of view A is asked for), or the time is over */
+static int kv_store(char (*zn)[32], const int64_t *sid, int n, uint32_t serial, const kv_a_t *stop, int ms) {
+    const int64_t end = mono_ms() + ms;
+    for (;;) {
+        int left = 0;
+        store_zone_t z;
+        kc_poll(10);
+        for (int i = 0; i < n; i++) {
+            kc_req_t *r = kc_open(zn[i]);
+            if (r) kc_send_pri(r, sid[i], serial);
+            left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED && z.serial == serial && !(z.flags & STORE_F_STALE));
+        }
+        if (left == 0 || (stop && kv_open(stop, NULL)) || mono_ms() >= end) return left;
+    }
+}
+static _Atomic bool g_kv_hold;
+static _Atomic int g_kv_in, g_kv_out;
+static void kv_batch_hook(dbdir_rec_t *r) {                              /* (a store thread, before it registers what it attached: no lock is held) */
+    (void)r;
+    if (!atomic_load(&g_kv_hold)) return;
+    atomic_fetch_add(&g_kv_in, 1);
+    for (int i = 0; i < 120000 && atomic_load(&g_kv_hold); i++) usleep(1000);
+    atomic_fetch_add(&g_kv_out, 1);
+}
+static void kv_cases(void) {
+    static kv_a_t a;
+    static const char *const hz[3] = { "vh0.test.", "vh1.test.", "vh2.test." };
+    char bn[KV_NB][32], nn[3][32];
+    int64_t bs[KV_NB], ns[3];
+    g_ing_fetch_timeout_ms = 120000;                                     /* (what is on its way here stays so until it is answered) */
+    for (int i = 0; i < 3; i++) (void)kc_new(hz[i], 1);                  /* (for the store threads, below) */
+    for (int i = 0; i < KV_NA; i++) {
+        snprintf(a.zn[i], sizeof(a.zn[i]), "va%d.test.", i);
+        a.sid[i] = ++g_ksid;
+        kc_pri(a.zn[i], a.sid[i], 1);
+    }
+    kv_view(1);
+    for (int i = 0; i < 3; i++) {
+        snprintf(nn[i], sizeof(nn[i]), "vn%d.test.", i);
+        ns[i] = ++g_ksid;
+    }
+    for (int i = 0; i < KV_NB; i++) {
+        snprintf(bn[i], sizeof(bn[i]), "vb%d.test.", i);
+        bs[i] = ++g_ksid;
+        kc_pri(bn[i], bs[i], 1);
+    }
+    for (int i = 0; i < KV_NA; i++) CHECK_MSG(kc_want(a.zn[i], 10000) != NULL, "%s was not asked for", a.zn[i]);
+    for (int i = 0; i < KV_NB; i++) CHECK_MSG(kc_want(bn[i], 10000) != NULL, "%s was not asked for", bn[i]);
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end with every zone on its way: the case shows nothing");
+
+    /* -- A alone is away: one WARNING, and its tries at their times */
+    log_count("' cannot be read (");
+    kv_a_away(&a);
+    while (a.probes < 4) {                                               /* (after the fourth the pause is 16 seconds: the time that B has below) */
+        kc_req_t *r = kv_probe(&a);
+        CHECK_MSG(r != NULL, "view A is away: no try after its pause of %lld ms", (long long)kv_pause(&a));
+        if (!r) return;
+        a.failed_ms = mono_ms();
+        a.probes++;
+        kc_send_failed(r, true);
+    }
+    CHECK_MSG(atomic_load(&g_log_lines) == 1 && a.early == 0 && a.many == 0, "view A alone is away: %d line(s) that a database cannot be read (want 1), %d tries too early, %d of more than one zone", atomic_load(&g_log_lines), a.early, a.many);
+
+    /* -- B is away too.  Some of its reads fail a while before the view is found away: these are due on the list first, and the next time the list looks at is the one of B's own try */
+    kv_view(1);
+    int bt[2] = { 0, 0 };
+    int64_t t0 = mono_ms(), at[2] = { 0, 0 };
+    for (int i = 0; i < 7; i++) kc_send_failed(kc_open(bn[i]), true);
+    kc_poll(300);
+    for (int i = 7; i < KV_NB; i++) kc_send_failed(kc_open(bn[i]), true);
+    for (int k = 0; k < 2; k++) {                                        /* (two tries of B: after 1 and 3 seconds) */
+        kc_req_t *r = NULL;
+        while (!r && !kv_open(&a, NULL) && mono_ms() - t0 < 60000) {
+            kc_poll(20);
+            for (int i = 0; i < KV_NB && !r; i++) r = kc_open(bn[i]);
+        }
+        at[k] = mono_ms() - t0;
+        bt[k] = r != NULL;
+        if (k == 1) {
+            const int lines = atomic_load(&g_log_lines);
+            CHECK_MSG(lines == 2, "both views are away: %d line(s) that a database cannot be read (want 2, one for each)", lines);
+            log_count("' can be read again");
+        }
+        if (k == 0) kc_send_failed(r, true);
+        else kc_send_pri(r, r ? bs[r->name[2] - '0'] : 0, 1);            /* (B is back) */
+    }
+    printf("    both views are away: B was tried %d, %d after %lld, %lld ms, view A's next try is due %lld ms after its last\n", bt[0], bt[1], (long long)at[0], (long long)at[1], (long long)kv_pause(&a));
+    CHECK_MSG(bt[0] && bt[1], "both views are away: view A was tried before view B's tries (%d, %d) came: B waits for A's time", bt[0], bt[1]);
+
+    /* -- B is back, A is not: B's zones are asked for at once, a change of B too, and a zone of B that fails once comes at its own time; A is not tried for it */
+    int left = kv_store(bn, bs, KV_NB, 1, &a, 60000);
+    CHECK_MSG(left == 0 && !kv_open(&a, NULL) && atomic_load(&g_log_lines) == 1, "view B is back: %d of its zones not stored, view A was asked for %d (want 0), %d line(s) that a database can be read again (want 1)",
+              left, kv_open(&a, NULL) != NULL, atomic_load(&g_log_lines));
+    t0 = mono_ms();
+    kc_pri(nn[0], ns[0], 1);
+    left = kv_store(&nn[0], &ns[0], 1, 1, &a, 60000);
+    const int64_t t1 = mono_ms() - t0;
+    CHECK_MSG(left == 0 && !kv_open(&a, NULL), "a change of view B while A is away: stored %d after %lld ms, view A was asked for %d (want stored before A's next try)", left == 0, (long long)t1, kv_open(&a, NULL) != NULL);
+    kc_pri(nn[1], ns[1], 1);
+    kc_req_t *r = kc_want(nn[1], 10000);
+    t0 = mono_ms();
+    kc_send_failed(r, true);
+    const bool first = r != NULL;
+    for (r = NULL; !(r = kc_open(nn[1])) && !kv_open(&a, NULL) && mono_ms() - t0 < 60000;) kc_poll(20);
+    const int64_t t2 = mono_ms() - t0;
+    printf("    view A is away: a change of B was stored after %lld ms, a zone of B that failed once was asked for again after %lld ms\n", (long long)t1, (long long)t2);
+    CHECK_MSG(first && r != NULL && t2 >= 950, "a zone of view B that failed once: asked for %d, again %d after %lld ms (want after its second, and before A's next try)", first, r != NULL, (long long)t2);
+    left = kv_store(&nn[1], &ns[1], 1, 1, NULL, 20000);
+    CHECK_MSG(left == 0, "%s is not stored", nn[1]);
+
+    /* -- A is back */
+    r = kv_probe(&a);
+    CHECK_MSG(r != NULL && a.early == 0 && a.many == 0, "view A: tried %d, %d tries too early, %d of more than one zone", r != NULL, a.early, a.many);
+    log_count("' can be read again");
+    kv_view(0);
+    left = kv_store(a.zn, a.sid, KV_NA, 1, NULL, 20000);
+    CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "view A is back: %d zones not stored in 20 s, %d line(s) that its database can be read again (want 1)", left, atomic_load(&g_log_lines));
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+
+    /* -- the scan is held: the store threads are behind with attaches, so that the fill makes no request above its share, which B's bodies have.  Zones are wanted, so the scan is on; a try of A cannot come from
+     *    it, and is made from the list */
+    for (int i = 0; i < KV_NA; i++) kc_pri(a.zn[i], a.sid[i], 2);
+    kv_view(1);
+    for (int i = 0; i < KV_NF; i++) kc_pri(bn[i], bs[i], 2);             /* (the share is a quarter of fetch-concurrency: 4) */
+    bool all = true;
+    for (int i = 0; i < KV_NA; i++) all &= kc_want(a.zn[i], 10000) != NULL;
+    for (int i = 0; i < KV_NF; i++) all &= kc_want(bn[i], 10000) != NULL;
+    CHECK_MSG(all && kc_scan_over(10000), "the second versions were not all asked for, or the scan did not end");
+    db_store_test_batch_hook = kv_batch_hook;
+    atomic_store(&g_kv_hold, true);
+    int held = 0;
+    for (int i = 0; i < 3; i++) {                                        /* (the two store threads take one each, the third request waits) */
+        held += attach_request(hz[i]);
+        for (int k = 0; i < 2 && k < 5000 && atomic_load(&g_kv_in) <= i; k++) usleep(1000);
+    }
+    bool behind = false, on = false;
+    for (int k = 0; k < 10000 && !behind; k++) {
+        uint32_t att;
+        park_fg_attach(&att, &behind);
+        if (!behind) usleep(1000);
+    }
+    CHECK_MSG(held == 3 && atomic_load(&g_kv_in) == 2 && behind, "the store threads are not held: %d requests, %d threads, behind %d: the case shows nothing", held, atomic_load(&g_kv_in), behind);
+    usleep(20000);                                                       /* (the ingest thread reads it at most once a millisecond) */
+    kc_pri(nn[2], ns[2], 1);                                             /* (a zone for the scan) */
+    for (int k = 0; k < 10000 && (db_ingest_fill_scan(&on), !on); k++) usleep(1000);
+    kc_poll(200);
+    CHECK_MSG(on && kc_count(nn[2]) == 0, "the scan is not held: on %d, the zone that it would find was asked for %d time(s): the case shows nothing", on, kc_count(nn[2]));
+    kv_a_away(&a);
+    t0 = mono_ms();
+    while (!(r = kv_open(&a, NULL)) && mono_ms() - t0 < 30000) kc_poll(20);
+    on = false;
+    (void)db_ingest_fill_scan(&on);
+    printf("    the scan is held: view A was tried %d after %lld ms, the scan on %d, its zone asked for %d time(s)\n", r != NULL, (long long)(mono_ms() - t0), on, kc_count(nn[2]));
+    CHECK_MSG(r != NULL && on && kc_count(nn[2]) == 0, "the scan is held: view A tried %d in %lld ms (want 1: a zone of the list), the scan on %d (want 1), its zone asked for %d time(s) (want 0)", r != NULL,
+              (long long)(mono_ms() - t0), on, kc_count(nn[2]));
+    atomic_store(&g_kv_hold, false);
+    for (int k = 0; k < 10000 && atomic_load(&g_kv_out) < atomic_load(&g_kv_in); k++) usleep(1000);
+    db_store_test_batch_hook = NULL;
+    left = kv_store(a.zn, a.sid, KV_NA, 2, NULL, 60000);
+    kv_view(1);
+    left += kv_store(bn, bs, KV_NF, 2, NULL, 20000);
+    left += kv_store(&nn[2], &ns[2], 1, 1, NULL, 20000);
+    CHECK_MSG(left == 0, "the store threads go on and the databases can be read: %d zones are not stored", left);
+    log_count(NULL);
+    kv_view(0);
+    g_ing_fetch_timeout_ms = 30000;
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -11842,8 +12052,9 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     db_store_test_commit_hook = kt_commit_hook;                          /* (as that one) */
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
+    g_ktwo = phase == 12;
     kc_start(dir, mode);
-    if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9) kc_hello();
+    if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12) kc_hello();
     if (phase == 0) {
         kc_cases();
         ku_cases();
@@ -11857,6 +12068,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 9) kt_leave();
     else if (phase == 10) kt_restarted();
     else if (phase == 11) kt_batch();
+    else if (phase == 12) kv_cases();
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -12081,10 +12293,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[8] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 } };
-    for (int part = 0; part < 8; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11) */
+    static const struct { int first, last; } ph_of[9] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 } };
+    for (int part = 0; part < 9; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
