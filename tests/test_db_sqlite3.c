@@ -4661,10 +4661,10 @@ static void test_unread_names(void) {
     CHECK_MSG(st == EXIT_OK && b.c.complete, "the first pass: %d", st);
     sqlf(db, "UPDATE domains SET name = name || char(0) WHERE id <= %d", VS_NONAME_MAX + 2);
     st = bc_load(&b, KDB_BATCH_AUTO, false);
-    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && b.c.dels == 0 && !b.c.last, "%d names are no values: status %d, %d pass(es), %d delete(s), last %d", VS_NONAME_MAX + 2, st, b.c.mb, b.c.dels, b.c.last);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && b.c.dels == 0 && !b.c.last, "%d names are no values: status %d, %d pass(es), %d delete(s), last %llu", VS_NONAME_MAX + 2, st, b.c.mb, b.c.dels, (unsigned long long)b.c.last);
     sqlf(db, "UPDATE domains SET name = 'k' || id || '.test' WHERE id <= %d", VS_NONAME_MAX);
     st = bc_load(&b, KDB_BATCH_AUTO, false);
-    CHECK_MSG(st == EXIT_OK && b.c.dels == 0 && !b.c.last, "the first %d are repaired: status %d, %d delete(s), last %d (want 0: two are left, a loader that starts again must meet them)", VS_NONAME_MAX, st, b.c.dels, b.c.last);
+    CHECK_MSG(st == EXIT_OK && b.c.dels == 0 && !b.c.last, "the first %d are repaired: status %d, %d delete(s), last %llu (want 0: two are left, a loader that starts again must meet them)", VS_NONAME_MAX, st, b.c.dels, (unsigned long long)b.c.last);
     snprintf(n, sizeof(n), "k%d.test.", VS_NONAME_MAX + 1);
     st = bc_one(&b, n);
     CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0, "a reload of %s: status %d, %d delete(s) (want 0)", n, st, b.c.zd);
