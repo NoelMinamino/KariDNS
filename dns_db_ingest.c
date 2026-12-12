@@ -3491,12 +3491,20 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
   dbv_probe_take(g, q->view);
   return true;                                           /* (lt_due stays: others may be due) */
 }
-/* does the scan wait for the database of a view?  *at: the first time there is something to do */
+/* is a zone of the view on its way? */
+static bool dbv_out(const ing_t *g, const char *view) {
+  if (g->nfreq == 0) return false;
+  for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
+    if (g->freq[i].active && g->freq[i].mode == KDB_FETCH_FULL && strcasecmp(g->freq[i].view_name, view) == 0) return true;
+  return false;
+}
+/* does the scan wait for the database of a view?  *at: the first time there is something to do.  Also for a view that is to be tried and of which the scan found no zone, as they are out all of them, late (a small view):
+ * a request that ends without an answer puts its zone on the list, which gives the probe, and an answer ends it all; with nothing out there is nothing to wait for */
 static bool dbv_any_away(const ing_t *g, int64_t *at) {
   bool any = false;
   int64_t t = INT64_MAX;
   for (uint32_t i = 0; i < g->ndbv; i++) {
-    if (g->dbv[i].st != DBV_AWAY && g->dbv[i].st != DBV_PROBE) continue;
+    if (g->dbv[i].st != DBV_AWAY && g->dbv[i].st != DBV_PROBE && !(g->dbv[i].st == DBV_TRY && g->dbv[i].none && dbv_out(g, g->dbv[i].view))) continue;
     any = true;
     if (g->dbv[i].st == DBV_AWAY && g->dbv[i].next_ms < t) t = g->dbv[i].next_ms;
   }
@@ -3530,6 +3538,7 @@ static void dbv_away(ing_t *g, struct ing_dbv *v, bool silent, const char *why) 
   if (g->bg_retry_ms > v->next_ms) g->bg_retry_ms = v->next_ms;
   if (g->lt_due > v->next_ms) g->lt_due = v->next_ms;
   db_recon_scan_pause(v->view, true);
+  if (silent && !g->bg_on && dbv_out(g, v->view)) bulk_kick(g);      /* (every zone was asked for and the scan had ended: an unlogged first fill learns from it that it waits for this view) */
   if (v->said) return;
   v->said = true;
   v->since_ms = dns_mono_ms();
@@ -4887,8 +4896,8 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
       int64_t at;
-      const bool away = dbv_any_away(g, &at), quiet = dbv_any_quiet(g);
       if (!g->bg_again) dbv_scan_none(g);
+      const bool away = dbv_any_away(g, &at), quiet = dbv_any_quiet(g);
       if (g->bg_again) {
         g->bg_again = false;
         g->bg_zid = 0;

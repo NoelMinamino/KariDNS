@@ -13216,8 +13216,9 @@ static void kv_lost(void) {
     kv_view(0);
 }
 
-/* phase 19: an unlogged first fill of two views, and the database of B says nothing while the loader answers for A: the fill ends when B has been taken for away, also when nothing comes for A any more by then */
-static void ks_silent(void) {
+/* phase 19: an unlogged first fill of two views, and the database of B says nothing while the loader answers for A: the fill ends when B has been taken for away, also when nothing comes for A any more by then.
+ * Phase 20: nothing comes for A either after its first body, and every zone of B was asked for before: the scan of the store has ended when B is taken for away */
+static void ks_silent(bool busy) {
     enum { N = 6 };
     char an[1][32] = { "qa0.test." }, bn[N][32];
     int64_t as[1], bs[N];
@@ -13242,7 +13243,13 @@ static void ks_silent(void) {
     const int64_t t0 = mono_ms();
     int64_t away = -1;
     uint32_t serial = 1;
+    if (!busy) CHECK_MSG(kv_store(an, as, 1, 1, NULL, 20000) == 0, "view A: its zone is not stored");
     while (away < 0 && mono_ms() - t0 < 60000) {
+        if (!busy) {
+            kc_poll(100);
+            if (atomic_load(&g_log_lines) > 0) away = mono_ms() - t0;
+            continue;
+        }
         kc_req_t *r = kc_want(an[0], 1500);
         kc_send_pri(r, as[0], serial);
         if (r) serial++;
@@ -13251,7 +13258,7 @@ static void ks_silent(void) {
         if (atomic_load(&g_log_lines) > 0) away = mono_ms() - t0;
     }
     log_count(NULL);
-    CHECK_MSG(away >= 10000, "the database of view B gave nothing while the loader answered for view A: away after %lld ms (want about 20 s)", (long long)away);
+    CHECK_MSG(away >= (busy ? 10000 : 0), "the database of view B gave nothing: away after %lld ms (want about %d s)", (long long)away, busy ? 20 : 4);
     const int64_t t1 = mono_ms();
     const int left = kv_store(an, as, 1, serial, NULL, 20000);           /* (the last change of A) */
     CHECK_MSG(left == 0, "view A: its zone is not stored");
@@ -13391,7 +13398,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     db_store_test_commit_hook = kt_commit_hook;                          /* (as that one) */
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
-    g_ktwo = phase == 12 || phase == 13 || phase == 16 || phase == 17 || phase == 19;
+    g_ktwo = phase == 12 || phase == 13 || phase == 16 || phase == 17 || phase == 19 || phase == 20;
     g_kbulk = phase >= 13;
     kc_start(dir, mode);
     if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase >= 13) kc_hello();
@@ -13421,7 +13428,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
     else if (phase == 17) ks_gap();
     else if (phase == 18) ks_passes();
-    else if (phase == 19) ks_silent();
+    else if (phase == 19 || phase == 20) ks_silent(phase == 19);
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -13646,10 +13653,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[16] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 } };
-    for (int part = 0; part < 16; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
+    static const struct { int first, last; } ph_of[17] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 }, { 20, 20 } };
+    for (int part = 0; part < 17; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : strcmp(only, "fill-silent") == 0 ? 15 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : strcmp(only, "fill-silent") == 0 ? 15 : strcmp(only, "fill-silent-all") == 0 ? 16 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
