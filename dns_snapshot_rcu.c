@@ -4235,6 +4235,9 @@ static void commit_post_run(const commit_post_t *p) {
     if (p->peak) cache_peak_note();
 }
 
+/* an element of the heap directory that knows a version and has no data in memory (the lock is held) */
+static bool heap_elem_out(const dbreg_zone_t *z) { return !(z->kind & ZDIR_K_STORED) && !zdir_entry(z) && dbreg_zone_known(z); }
+
 /* An element of the heap directory leaves the registry (the lock is held; room in rv->removes was made if it is in the index or waits for it): it answers until the delta that takes it out of the index is
  * published, as that of a zone that is deleted does (dbreg_delete()). */
 static void heap_elem_leave_locked(dbreg_view_t *rv, const char *view, dbreg_zone_t *z) {
@@ -4317,7 +4320,9 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     /* a secondary (or catalog consumer) of the database that becomes a primary: it is a zone of the heap directory, the primary is one of the store.  The primary gets an element of its own; the secondary's
      * leaves the registry once nothing below can fail, and answers until the delta (a lookup asks the heap directory first). */
     dbreg_zone_t *heap = NULL;
-    if (z && created && !offered && !(z->kind & ZDIR_K_STORED) && dbreg_entry_is_db_secondary(zdir_entry(z))) {
+    /* (or a primary that the store did not take at first and that has left memory since: its element has no data, the version is one of the store now) */
+    const bool heap_out = z && created && !offered && heap_elem_out(z);
+    if (heap_out || (z && created && !offered && !(z->kind & ZDIR_K_STORED) && dbreg_entry_is_db_secondary(zdir_entry(z)))) {
         z->flags &= (uint16_t)~ZDIR_F_BUSY;
         if (!dbreg_queue_reserve(&rv->removes, rv->n_removes, &rv->cap_removes)) goto out;      /* (room was made before the put, dbreg_commit_x(): only another delete in between can have taken it) */
         heap = z;
@@ -4344,8 +4349,8 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     if (new_digest) z->digest = new_digest;
     /* what the zone was before: a record of the store with another serial (it was out of memory and changed: the NOTIFY is due) */
-    const bool had_version = cur != NULL || had_rec || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED));
-    const uint32_t old_serial = cur ? zdir_serial(z) : had_rec ? prev.serial : zdir_serial(z);
+    const bool had_version = cur != NULL || had_rec || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED));
+    const uint32_t old_serial = cur ? zdir_serial(z) : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
     /* the first fill over the limit: the zone is in the store and is not attached (its data would only be taken out again) */
     const uint8_t cm = store_entry_settings(entry) ? store_entry_settings(entry)->ext.cache_mode : 0;
     const bool cold = !offered && created && !cur && !heap && !had_rec && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);
@@ -4470,15 +4475,16 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
     t_commit_put_err = 0;
 retry_store:
     if (dbdir() && store_zone_entry(entry)) {
-        /* the zone goes to the store unless a zone of the heap directory has this name already (one that the store could not take earlier): that one stays as it is */
-        bool legacy = false, was_sec = false, room = true;
+        /* the zone goes to the store unless a zone of the heap directory has this name already (one that the store could not take earlier): that one stays as it is, while it is in memory */
+        bool legacy = false, was_sec = false, was_out = false, room = true;
         pthread_mutex_lock(&g_zone_db_rebuild_lock);
         dbreg_view_t *lrv = dbreg_view_get(view, false);
         dbreg_zone_t *lz = lrv ? dbreg_find(lrv, name, zdir_name_hash(name)) : NULL;
         /* (a secondary of the database is in the heap directory because it is one: the primary it becomes goes to the store, and the secondary's element leaves, dbreg_commit_store()) */
         was_sec = created && lz && !(lz->kind & ZDIR_K_STORED) && dbreg_entry_is_db_secondary(zdir_entry(lz));
-        if (was_sec) room = dbreg_queue_reserve(&lrv->removes, lrv->n_removes, &lrv->cap_removes);
-        legacy = lz && !(lz->kind & ZDIR_K_STORED) && dbreg_zone_known(lz) && !was_sec;
+        was_out = created && lz && heap_elem_out(lz);               /* (it has left memory since: there is nothing that could stay, and a version that went to memory again might leave it before it is written) */
+        if (was_sec || was_out) room = dbreg_queue_reserve(&lrv->removes, lrv->n_removes, &lrv->cap_removes);
+        legacy = lz && !(lz->kind & ZDIR_K_STORED) && dbreg_zone_known(lz) && !was_sec && !was_out;
         sec_before = sec_before || was_sec;
         if (!room) lz->flags &= (uint16_t)~ZDIR_F_BUSY;
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);

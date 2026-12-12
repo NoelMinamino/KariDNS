@@ -617,7 +617,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A database zone that takes longer than 30 seconds to read was never served** (#TBD): the server gave the request up, threw the zone away when it came and asked for it again, for
   ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
 - **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, a first fill kept every zone in memory. Only a zone of which the
-  store has an older version, or no record, stays until its version is written; any other can leave, and is read from the database again.
+  store has an older version, or no record, stays until its version is written; any other can leave, and is read from the database again: by its next query, or after about a minute without
+  one. That version is written to the store when it comes, and is not kept in memory for a later write.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone
