@@ -1326,6 +1326,7 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old, bool *n
   return order;
 }
 
+#define HANDOVER_MS 1000                                  /* ... and no new copy after this time: a big zone takes long to copy and to check, and this is the thread of every other zone */
 #define HANDOVER_TRIES 50                                 /* (round 3 EXTRA-1: an UPDATE of the old entry between the copy and the commit: copied again, 2 ms apart, then the loader sends it again) */
 #ifdef KARIDNS_UNIT_TEST
 void (*_Atomic db_ingest_test_handover_hook)(zone_db_entry_t *old);
@@ -1407,6 +1408,7 @@ static void job_execute_secondary_held(ing_job_t *j) {
     prim = NULL;
   }
   int tries = 0;
+  const int64_t ho_t0 = dns_mono_ms();
   ho_note_t note = { 0 };
 again:
   if (!entry) {
@@ -1480,7 +1482,7 @@ again:
     entry = NULL;
     copied = 0;
     restored = false;
-    if (++tries < HANDOVER_TRIES) {
+    if (++tries < HANDOVER_TRIES && dns_mono_ms() - ho_t0 < HANDOVER_MS) {
       usleep(2000);
       goto again;
     }
