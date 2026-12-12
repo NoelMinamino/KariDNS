@@ -192,7 +192,7 @@ int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, ui
 bool db_recon_held(uint32_t zid);
 void db_recon_unhold(uint32_t zid);
 void db_recon_unhold_zone(const char *view, const char *zone);
-bool db_recon_unhold_all(void);       /* true: there were some */
+bool db_recon_unhold_all(const char *view);       /* of the view (NULL: of all); true: there were some */
 /* the figures of the reconcile (karictl store / dbstatus) */
 typedef store_recon_t db_recon_status_t;        /* (dns_store_status.h: the report asks for it through a function) */
 void db_recon_status(db_recon_status_t *out);

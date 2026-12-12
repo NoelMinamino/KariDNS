@@ -4765,7 +4765,7 @@ int dbreg_store_again(const char *view, const char *name, uint32_t serial, const
         rc = DBREG_AGAIN_DONE;
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
-    if (rc == DBREG_AGAIN_DONE) dbreg_db_secondary_gone();
+    if (rc == DBREG_AGAIN_DONE && sec) dbreg_db_secondary_gone();      /* (a version that was written asked for it when the zone has a copy, xfr_store_db_primary_stored()) */
     zone_entry_unref(e);
     return rc;
 }

@@ -1790,6 +1790,7 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
       note_error(ERRC_RECORD, "the record of zone", zone, fr);
       return fr;
     }
+    if (cflags & STORE_F_NONSTORE) xfr_store_db_primary_stored(view, zone);
     *zid_out = zid;
     return 0;
   }
@@ -1812,7 +1813,7 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   if (r == 0) {
     dmax_raise(vid, labels);
     atomic_fetch_add(&G.wt_put, 1);
-    if (!pp.stored) xfr_store_db_primary_stored(view, zone);
+    if (!pp.stored || (cflags & STORE_F_NONSTORE)) xfr_store_db_primary_stored(view, zone);      /* (the image of a record that was a secondary's is the one of before it was) */
     *zid_out = zid;
     return 0;
   }
@@ -4993,9 +4994,9 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
 }
 
 /* the settings of a zone were refused, its version is over a limit of the configuration, or it cannot be had or used now: the scan does not ask for them.  The bit goes when the record changes (recon_decide_locked()), with
- * db_recon_unhold(), and for all zones when the configuration changes, a pass begins or a loader connects (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
+ * db_recon_unhold(), and for all zones when the configuration changes or a loader connects, for those of the view when a pass begins (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
  * STORE_NONE. */
-static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() */
+static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() of all views */
 int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, uint32_t *zid) {
   *zid = STORE_NONE;
   const int gd = db_store_commit_begin(view, zone, want);
@@ -5054,15 +5055,32 @@ bool db_recon_held(uint32_t zid) {
   rc_unlock();
   return h;
 }
-bool db_recon_unhold_all(void) {
-  if (!atomic_exchange_explicit(&g_hold_any, false, memory_order_relaxed)) return false;
+bool db_recon_unhold_all(const char *view) {
+  if (!(view ? atomic_load_explicit(&g_hold_any, memory_order_relaxed) : atomic_exchange_explicit(&g_hold_any, false, memory_order_relaxed))) return false;
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = view && st ? store_view_id(st, view) : -1;
+  bool any = !view;
+  store_read_lock();
   rc_lock();
-  for (size_t w = 0; w < RC.sec_hold.nw && w < RC.np_done.nw; w++) RC.np_done.w[w] &= ~RC.sec_hold.w[w];      /* (a secondary is asked for once a run: those that were held are asked for again) */
-  if (RC.sec_hold.w) memset(RC.sec_hold.w, 0, RC.sec_hold.nw * sizeof(*RC.sec_hold.w));
+  for (size_t w = 0; w < RC.sec_hold.nw; w++) {
+    uint64_t free = RC.sec_hold.w[w];
+    for (uint64_t left = view ? free : 0; left; left &= left - 1) {      /* (of one view: the zones of the others stay) */
+      const unsigned b = (unsigned)__builtin_ctzll(left);
+      store_zone_t z;
+      if (st && store_zone_get(st, (uint32_t)(w * 64 + b), &z) == 0 && (int)z.view != vid) free &= ~(UINT64_C(1) << b);
+    }
+    if (w < RC.np_done.nw) RC.np_done.w[w] &= ~free;         /* (a secondary is asked for once a run: those that were held are asked for again) */
+    RC.sec_hold.w[w] &= ~free;
+    any = any || free != 0;
+  }
   for (size_t i = 0; i < RC.un_n; i++)
-    if (RC.un[i].held) RC.un[i].held = RC.un[i].done = false;
+    if (RC.un[i].held && (!view || strcasecmp(RC.un[i].view, view) == 0)) {
+      RC.un[i].held = RC.un[i].done = false;
+      any = true;
+    }
   rc_unlock();
-  return true;
+  store_read_unlock();
+  return any;
 }
 
 /* is a body (or the settings) of the zone wanted whatever the scan has passed: no verdict on it, and no hold of the signer */
