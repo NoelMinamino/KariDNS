@@ -548,7 +548,7 @@ test_db_fetch-tsan: $(TEST_DB_FETCH_SRCS)
 
 # 0.7 store S2: the zone store in the server (write-through, attach, accounting; MAP and COPY in two processes)
 TEST_DB_STORE_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_db_store.c) $(TEST_SYSLOG_QUIET)
-DB_STORE_WRAP_LDFLAGS = -Wl,--wrap=calloc -Wl,--wrap=release_config_snapshot
+DB_STORE_WRAP_LDFLAGS = -Wl,--wrap=calloc
 
 test_db_store: $(TEST_DB_STORE_SRCS)
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o test_db_store $(LDFLAGS) $(DB_STORE_WRAP_LDFLAGS) -lcrypto -lpthread -lm

@@ -3561,12 +3561,22 @@ static bool config_view_names_in_view(const server_config_t *cfg, const char *vi
 
 /* does a zone of the configuration hide a DB zone of this name in this view? (D-PRIO: file, program, forward and
  * secondary zones all come from zone {} statements) */
+#ifdef KARIDNS_UNIT_TEST
+_Thread_local void (*dbreg_test_look_hook)(void);
+#endif
 static bool dbreg_config_shadows(const char *view, const char *name) {
     rcu_aux_read_lock();
     server_config_t *cfg = acquire_config_snapshot();
     bool sh = cfg && (find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name));
     release_config_snapshot(cfg);
     rcu_aux_read_unlock();
+#ifdef KARIDNS_UNIT_TEST
+    if (dbreg_test_look_hook) {
+        void (*h)(void) = dbreg_test_look_hook;
+        dbreg_test_look_hook = NULL;
+        h();                                                        /* (a reconfiguration of a test, between the look and the lock of the caller) */
+    }
+#endif
     return sh;
 }
 

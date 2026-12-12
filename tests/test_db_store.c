@@ -9045,6 +9045,7 @@ static uint64_t g_kbid = 1, g_kcur = 100;
 static int64_t g_ksid = 3000;
 static server_config_t g_kcfg;
 static const char *g_konly;
+static bool g_kforce;                                                   /* kc_change(): the entry is one of `karictl reload <zone>` (KDB_EF_FORCE) */
 
 /* what the Backend answers for www.<zone> A: the last octet of the address (80 + serial % 4), KC_NODATA, -rcode, or KC_DROP */
 static int kc_ask_with(worker_ctx_t *wc, compress_ctx_t *cc, const char *zone) {
@@ -9152,6 +9153,7 @@ static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t 
         c.gen = gen;
         c.time = 10 * gen;
         c.hold = hold;
+        c.force = g_kforce;
     }
     int i = 0;
     while (i < g_nkz && strcmp(g_kz[i].name, zone) != 0) i++;
@@ -9494,12 +9496,11 @@ static void kc_cases(void) {
         const int64_t s = kc_new("rej.test.", 1);
         kc_sec("rej.test.", s, 2);
         kc_send_sec(kc_want("rej.test.", 10000), s, NULL);
-        for (int i = 0; i < 500 && !(kc_rec("rej.test.", &z) && (z.flags & STORE_F_REJECTED_NEW)); i++) usleep(10000);
-        const int a = kc_ask_cold("rej.test."), k = kc_secondary("rej.test."), n = kc_count("rej.test.");
-        kc_poll(700);
-        printf("    refused: %s, entry %d, %s, asked for again %d time(s)\n", kc_str(a), k, kc_recstr("rej.test."), kc_count("rej.test.") - n);
-        CHECK_MSG(a == 81 && k == 0 && kc_rec("rej.test.", &z) && (z.flags & STORE_F_REJECTED_NEW) && kc_count("rej.test.") == n, "refused settings: %s (want 192.0.2.81), entry %d (want 0), %s, asked again %d",
-                  kc_str(a), k, kc_recstr("rej.test."), kc_count("rej.test.") - n);
+        kc_req_t *r2 = kc_want("rej.test.", 20000);                      /* (no verdict is kept for it, as for a primary whose settings the Backend refuses: asked for again after a pause, so that a key added to karidns.conf is enough) */
+        const int a = kc_ask_cold("rej.test."), k = kc_secondary("rej.test.");
+        printf("    refused: %s, entry %d, %s, asked for again %d\n", kc_str(a), k, kc_recstr("rej.test."), r2 != NULL);
+        CHECK_MSG(a == 81 && k == 0 && r2 && kc_rec("rej.test.", &z) && z.state == STORE_STATE_STORED, "refused settings: %s (want 192.0.2.81), entry %d (want 0), asked for again %d, %s", kc_str(a), k, r2 != NULL,
+                  kc_recstr("rej.test."));
         kc_sec("rej.test.", s, 3);
         const bool f = kc_finish("rej.test.", s, 20000);
         const int b = kc_ask_after("rej.test.", 3000);
@@ -9514,6 +9515,18 @@ static void kc_cases(void) {
         const bool f = kc_finish("ro.test.", s, 20000);
         const int b = kc_ask_after("ro.test.", 3000);
         CHECK_MSG(f && b == 81, "the newer version: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("ro.test."));
+    }
+    if (kc_case("forced", "a reload of the zone while it waits for the settings, with the stamp it has: it goes on answering, and the change is made")) {
+        const int64_t s = kc_new("fo.test.", 1);
+        kc_sec("fo.test.", s, 2);
+        CHECK(kc_want("fo.test.", 10000) != NULL);
+        g_kforce = true;
+        kc_sec("fo.test.", s, 2);
+        g_kforce = false;
+        const int a = kc_ask_cold("fo.test.");
+        const bool f = kc_finish("fo.test.", s, 20000);
+        const int b = kc_ask_after("fo.test.", 3000);
+        CHECK_MSG(a == 81 && f && b == 81, "before the settings %s, done %d, after %s (want 192.0.2.81), %s", kc_str(a), f, kc_str(b), kc_recstr("fo.test."));
     }
     if (kc_case("back", "the type is changed back before the settings come: the late settings do nothing, the zone stays a primary")) {
         const int64_t s = kc_new("back.test.", 1);
@@ -9642,8 +9655,7 @@ static void kc_cases(void) {
             CHECK_MSG(r2 && kc_rec("ml.test.", &z) && !(z.flags & STORE_F_NONSTORE) && z.state == STORE_STATE_KNOWN && z.stamp_gen == 3, "the version of the database is asked for %d, %s (want KNOWN, no old image, stamp 3)",
                       r2 != NULL, kc_recstr("ml.test."));
             kc_send_pri(r2, s, 2);
-            CHECK_MSG(wait_rec(db_store_handle(), "ml.test", STORE_STATE_STORED, 2, 3, false, 10000), "%s", kc_recstr("ml.test."));
-            int b = KC_DROP;
+            int b = KC_DROP;                                             /* (the answers are looked at, not the record: the secondary is a zone of the heap directory, and the primary that replaces it may stay one) */
             for (int i = 0; i < 500 && b != 82; i++) {
                 snapshot_apply_db_delta();
                 b = kc_ask_cold("ml.test.");
@@ -9714,8 +9726,6 @@ static void kc_leave(void) {
     /* r4: refused settings */
     kc_sec("r4.test.", KR_SID(2), 2);
     kc_send_sec(kc_want("r4.test.", 10000), KR_SID(2), NULL);
-    store_zone_t z;
-    for (int i = 0; i < 500 && !(kc_rec("r4.test.", &z) && (z.flags & STORE_F_REJECTED_NEW)); i++) usleep(10000);
     /* r1: the change is recorded, the settings have not come */
     kc_sec("r1.test.", KR_SID(0), 2);
     CHECK(kc_want("r1.test.", 10000) != NULL);
@@ -9774,17 +9784,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
 
 /* ---- `test_db_store hide [map|copy]`: a zone of the database that karidns.conf hides, or shows again, while a commit of it is on its way.  The commits and the attaches looked at the configuration
  * before they took the registry's lock: a reconfiguration that was complete in between left a shown zone marked as hidden and out of the attach table (in memory, found by no query), and a hidden
- * one marked as shown.  The call of release_config_snapshot() at the end of that look is where the reconfiguration comes in here (the linker sends it to the function below, see the Makefile). */
-void __real_release_config_snapshot(server_config_t *snap);
-static _Thread_local void (*t_look_hook)(void);
-void __wrap_release_config_snapshot(server_config_t *snap) {
-    void (*h)(void) = t_look_hook;
-    __real_release_config_snapshot(snap);
-    if (h) {
-        t_look_hook = NULL;                                              /* (once) */
-        h();
-    }
-}
+ * one marked as shown.  dbreg_test_look_hook is called between the look and the lock: the reconfiguration comes in there. */
 static server_config_t g_hcfg_plain, g_hcfg_hide;
 static uint64_t g_hgen;
 static void hd_publish(server_config_t *c) {
@@ -9797,7 +9797,7 @@ static void *hd_reconf_thread(void *p) {
     rebuild_zone_db_from_config(p, false);
     return NULL;
 }
-static void hd_reconf(server_config_t *c) {                              /* a complete reconfiguration, on a thread of its own (the caller may be in a read section) */
+static void hd_reconf(server_config_t *c) {                              /* a complete reconfiguration, on a thread of its own, as the server's main thread makes it */
     pthread_t t;
     if (pthread_create(&t, NULL, hd_reconf_thread, c) == 0) pthread_join(t, NULL);
     else CHECK(!"pthread_create");
@@ -9822,9 +9822,9 @@ static int hd_commit(const char *zone, int64_t sid, uint32_t serial, void (*hook
     memset(dg, (int)serial, sizeof(dg));
     zone_db_entry_t *e = hd_entry(zone, serial);
     if (!e) return -1;
-    t_look_hook = hook;
+    dbreg_test_look_hook = hook;
     const int r = dbreg_commit("default", zone, e, true, sid, serial, dg, &shd);
-    t_look_hook = NULL;
+    dbreg_test_look_hook = NULL;
     return r;
 }
 typedef struct { bool known, shadowed, attached, indexed, is_static; } hd_state_t;
@@ -9868,15 +9868,15 @@ static int run_hide(const char *dir, const char *mode) {
     hd_state_t s;
     /* -- without the store: the directory's element of a zone whose data stays out of memory (dbreg_commit_cold()) */
     hd_reconf(&g_hcfg_hide);
-    t_look_hook = hd_to_plain;
+    dbreg_test_look_hook = hd_to_plain;
     CHECK(dbreg_commit_cold("default", "hc1.test.", 801, 5, dg, NULL) == 0);
-    t_look_hook = NULL;
+    dbreg_test_look_hook = NULL;
     snapshot_apply_db_delta();
     s = hd_state("hc1.test.");
     CHECK_MSG(g_hooks == 1 && s.known && !s.shadowed && s.indexed && !s.is_static, "cold, shown again meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
-    t_look_hook = hd_to_hide;
+    dbreg_test_look_hook = hd_to_hide;
     CHECK(dbreg_commit_cold("default", "hc2.test.", 802, 5, dg, NULL) == 0);
-    t_look_hook = NULL;
+    dbreg_test_look_hook = NULL;
     snapshot_apply_db_delta();
     s = hd_state("hc2.test.");
     CHECK_MSG(g_hooks == 2 && s.known && s.shadowed && s.is_static, "cold, hidden meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
@@ -9910,9 +9910,9 @@ static int run_hide(const char *dir, const char *mode) {
         e->kind = ZONE_KIND_SECONDARY;
         e->is_secondary = true;
         g_hooks = 0;
-        t_look_hook = k ? hd_to_hide : hd_to_plain;
+        dbreg_test_look_hook = k ? hd_to_hide : hd_to_plain;
         CHECK(dbreg_commit("default", zn, e, true, 821 + k, 5, dg, &shd) == 0);
-        t_look_hook = NULL;
+        dbreg_test_look_hook = NULL;
         snapshot_apply_db_delta();
         s = hd_state(zn);
         if (k == 0) CHECK_MSG(g_hooks == 1 && s.known && !s.shadowed && s.indexed && !s.is_static, "a secondary, shown again meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
@@ -9933,10 +9933,10 @@ static int run_hide(const char *dir, const char *mode) {
         if (!e) continue;
         dbreg_att_item_t it = { .view = "default", .name = zn, .rec = &rec, .entry = e, .bg = false, .result = DBREG_ATT_NOT };
         g_hooks = 0;
-        t_look_hook = to_hide ? hd_to_hide : hd_to_plain;
+        dbreg_test_look_hook = to_hide ? hd_to_hide : hd_to_plain;
         if (batch) dbreg_attach_store_n(&it, 1);
         else it.result = dbreg_attach_store("default", zn, &rec, e, false, NULL, NULL);
-        t_look_hook = NULL;
+        dbreg_test_look_hook = NULL;
         CHECK_MSG(it.result == DBREG_ATT_STARTED, "the attach of %s: %d", zn, it.result);
         if (it.result != DBREG_ATT_STARTED) free_zone_db_entry(e);
         s = hd_state(zn);

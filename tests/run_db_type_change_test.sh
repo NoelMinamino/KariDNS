@@ -2,8 +2,10 @@
 # run_db_type_change_test.sh - domains.type NATIVE -> SLAVE for zones that are in the zone store and not in memory (real karidns and loader, SQLite3).
 #
 # A primary of the database that becomes a secondary answers with the data it had until its first transfer.  The zones here are not in memory when the change comes: the server was started
-# again on its store, with no hot list, and nothing has asked for them.  Checked, with every answer of the time counted:
-#   c1.test       its masters are down: it answers with its old data while it changes, after the change, and after a restart
+# again on its store, with no hot list, and nothing has asked for them (`karictl store zone` says so right before the change).  c1.test, k1.par.test and r1.test are not asked for before the
+# change of their record is over either: a question would bring them into memory, and a zone in memory was handed over before the fix too.  (What a query gets in between is in
+# tests/test_db_store.c `kind`.)  Checked, with every answer of the time counted:
+#   c1.test       its masters are down: it answers with its old data after the change, and after a restart
 #   k1.par.test   the same below par.test, a zone of this server (it must not get the NXDOMAIN of par.test)
 #   r1.test       domains.master is NULL: the settings are refused, it goes on as the primary it was, also after a restart
 #   c2.test       its masters are up, with a smaller serial: the old data, then the masters'; after a restart the masters' data, never the old one again
@@ -93,12 +95,14 @@ start_s() {   # the log of this run is s.log (the one before is appended to s.al
         sleep 0.1
     done
 }
+zkey() { $KCTL store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
+zline() { $KCTL store -k zone "$1" 2>&1 | grep -E '^store\.zone\.(state|flags|serial|stamp_gen|attached|staged)=|^ERROR' | tr '\n' ' '; }
 key() { $KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'; }
 look() {   # look ZONE: the address of www.ZONE, or the rcode when it is not NOERROR with an address, or "none" (three tries of two seconds)
     ./dag @127.0.0.1 -p "$PS" "www.$1" A +nohexdump +time=2 +tries=3 2>/dev/null | awk '
         /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
         $4 == "A" && $1 !~ /^;/ { a = $5 }
-        END { print a != "" ? a : s != "" ? s : "none" }'
+        END { if (a != "") print a; else if (s != "") print s; else print "none" }'
 }
 wait_look() {   # wait_look WANT ZONE SECONDS
     i=0
@@ -120,7 +124,7 @@ only() {   # only ZONE TEXT ADDRESS... : the answers seen were these addresses a
     o_z=$1; o_t=$2; shift 2
     o_n=$(wc -l < "$T/seen.$o_z" | tr -d ' ')
     o_bad=$(awk -v ok=" $* " 'index(ok, " " $1 " ") == 0 { n++ } END { print n + 0 }' "$T/seen.$o_z")
-    o_all=$(sort "$T/seen.$o_z" | uniq -c | awk '{ printf "%s%s x%s", NR > 1 ? ", " : "", $2, $1 }')
+    o_all=$(sort "$T/seen.$o_z" | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }')
     if [ "$o_n" -gt 0 ] && [ "$o_bad" = 0 ]; then pass "$o_z $o_t ($o_all)"
     else fail "$o_z $o_t: $o_bad of $o_n answers are not $* ($o_all)"; slog "$o_z"; fi
     : > "$T/seen.$o_z"
@@ -142,14 +146,24 @@ echo "== 2. the four others become SLAVE (c2.test: the masters are up)"
 "$KARIDNS" -c "$T/p1.conf" -f > "$T/p1.log" 2>&1 &
 P1=$!
 kari_wait_answer ./dag "$PM" c2.test. 15 || { fail "the masters did not start"; tail -5 "$T/p1.log"; }
+for z in c1.test k1.par.test r1.test c2.test; do
+    if [ "$(zkey "$z" state)" = stored ] && [ "$(zkey "$z" attached)" = 0 ] && [ "$(zkey "$z" staged)" = 0 ]; then pass "$z is stored and not in memory before the change"
+    else fail "$z must be stored and not in memory before the change: $(zline "$z")"; fi
+done
 sq "BEGIN; UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PD' WHERE name IN ('c1.test', 'k1.par.test');
     UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM' WHERE name = 'c2.test';
     UPDATE domains SET type = 'SLAVE', master = NULL WHERE name = 'r1.test'; COMMIT;"
-watch 12 c1.test k1.par.test r1.test c2.test
-only c1.test "answered with its data while it changed (masters down)" 192.0.2.60
-only k1.par.test "answered with its data while it changed (below par.test, masters down)" 192.0.2.60
+# not asked for until the record says that the change is over: the memory of a secondary (STORE_F_NONSTORE, 64)
+for z in c1.test k1.par.test; do
+    i=0; while [ $i -lt 300 ]; do f=$(zkey "$z" flags); [ $((${f:-0} & 64)) -ne 0 ] && break; sleep 0.1; i=$((i + 1)); done
+    [ $i -lt 300 ] && pass "$z: its record is the memory of a secondary" || fail "$z: the change was not recorded in 30 s: $(zline "$z")"
+done
+kari_wait_log "$T/s.log" "r1.test.*domains.master is NULL" 20 && pass "r1.test: the settings are refused" || { fail "r1.test: no line that domains.master is NULL"; slog "r1.test"; }
+watch 8 c1.test k1.par.test r1.test c2.test
+only c1.test "answers with its data after the change (masters down)" 192.0.2.60
+only k1.par.test "answers with its data after the change (below par.test, masters down)" 192.0.2.60
 only r1.test "answers as the primary it was (domains.master is NULL: refused)" 192.0.2.60
-only c2.test "answered with its data, then with the masters'" 192.0.2.60 192.0.2.61
+only c2.test "answers with its data, then with the masters'" 192.0.2.60 192.0.2.61
 for z in c1.test k1.par.test; do
     kari_wait_log "$T/s.log" "zone '$z.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" 20 && pass "$z is a secondary with the primary's data" \
         || { fail "$z: no 'becomes a secondary: it answers with the data it had' line"; slog "$z"; }
