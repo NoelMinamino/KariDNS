@@ -607,14 +607,16 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   restart, until the zone changed or was reloaded by name. An error of the database is now told apart from what the database says of a zone (`KDB1`: HELLO feature 0x80,
   `CONFIG` tag 12, `ZONE_FAILED` tag 6). Such zones are asked for again by themselves; while the database of a view is away its wanted zones are not tried one after the
   other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
-  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too, after two minutes in which nothing came from it.
+  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too, after two minutes in which nothing came from the loader,
+  or ten in which the loader answered for other views only.
   A row with a cell that is no value (SQLite3: a text in `ttl`, a NUL byte) refuses its own zone only: before, it could keep the zones that were read together with it from being read.
 - **One bad cell in the database stopped every change of a view** (#TBD): the tables that the loader reads for many zones at once (`domains`, `domainmetadata`, `karidns_zone_state`,
   `karidns_domain_views`, `karidns_changes`, and with `store none` and `--dump` all of them) were given up at the first cell that is no value (a NUL byte, a text in an integer column). No
   zone of the view got its changes until that cell was repaired, and no command said so. Such a cell now costs its own zone: it is refused with the table, the row and the column and goes on
   with the data it had, and the others are changed, added and deleted as ever. No zone is taken for deleted because its row cannot be read: while a zone has a name that cannot be read, a
   listing of every zone deletes nothing. The same holds for `karictl reload <zone>`: a zone whose name cannot be read was deleted by a reload of it by name when the loader had not met that name
-  before. The log names the table, the row and the column of each refused zone once (at most 20 in ten seconds, and the number of the others); before, one line in ten seconds was written for all.
+  before. The log names the view, the table, the row and the column of each refused zone once (at most 20 in ten seconds, and the number of the others); before, one line in ten seconds was written for all.
+  The same holds for a zone that is refused for anything else (no SOA, a limit, a profile that cannot be used): it had a line at every read.
 - **A database zone with more than 32 rows in `karidns_domain_views` was refused** (#TBD): the loader asks for the whole mapping now.
 - **A reload request for a zone that is refused kept the requests after it waiting** (#TBD): with PostgreSQL, a row of `karidns_reload_requests` for a zone that the loader refuses counted as a
   database that cannot be read, and was made again at every poll. The refusal is the answer now.
