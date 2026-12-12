@@ -573,6 +573,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   Settings that cannot be used (no masters, an unknown key) leave the zone the primary it was; they are asked for again when the configuration or the zone changes, not all the
   time. With the change log, settings that arrive after the type was changed back, or after the zone was deleted, no longer make a secondary (without it the loader's next pass
   puts that right).
+- **A database secondary that became a primary had no data after a restart without the database** (#TBD): with the zone store, a zone whose `domains.type` changed from SLAVE
+  to NATIVE / MASTER lost its stored copy at a restart that came before the new records were read, and the new records were kept in memory only, so a restart with the database
+  down had no data either. The copy now answers until the primary's records are in the store, and they are stored like those of any other primary.
+- **A changed database zone could keep its old data until it changed again** (#TBD): a zone was not asked for again when the loader was too busy or did not answer in time after
+  the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
+  configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the
+  configuration or the zone changes. A secondary that was deleted from the database while its settings were on their way no longer comes back.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone
