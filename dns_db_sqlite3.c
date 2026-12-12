@@ -72,6 +72,7 @@ struct db_conn {
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
     sqlite3_stmt *st_uname[2];  /* unreadable_name(): one domain, any */
+    sqlite3_stmt *st_ntrg;      /* names_logged() */
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
     sqlite3_stmt *st_in[11][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
@@ -392,6 +393,7 @@ static void sq_close(db_conn_t *c) {
     sqlite3_finalize(c->st_mpage);
     sqlite3_finalize(c->st_uname[0]);
     sqlite3_finalize(c->st_uname[1]);
+    sqlite3_finalize(c->st_ntrg);
     sqlite3_finalize(c->st_cpage);
     sqlite3_finalize(c->st_cnt);
     sqlite3_finalize(c->st_cntv);
@@ -668,7 +670,7 @@ static int sq_begin_snapshot(db_conn_t *c) {
 /* every kept read statement of the connection, one call of fn each */
 static void each_read_stmt(db_conn_t *c, void (*fn)(sqlite3_stmt *, void *), void *arg) {
     sqlite3_stmt *all[] = { c->st_apex_all, c->st_apex_one, c->st_zones, c->st_zone_one, c->st_rec_all, c->st_rec_one, c->st_rec_rng, c->st_meta_all, c->st_meta_one,
-                            c->st_keys, c->st_changes, c->st_cmax, c->st_dv_all, c->st_dv_one, c->st_prof, c->st_mpage, c->st_cpage, c->st_cnt, c->st_cntv, c->st_uname[0], c->st_uname[1] };
+                            c->st_keys, c->st_changes, c->st_cmax, c->st_dv_all, c->st_dv_one, c->st_prof, c->st_mpage, c->st_cpage, c->st_cnt, c->st_cntv, c->st_uname[0], c->st_uname[1], c->st_ntrg };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         if (all[i]) fn(all[i], arg);
     for (size_t i = 0; i < sizeof(c->st_zlk) / sizeof(c->st_zlk[0]); i++)
@@ -1424,6 +1426,14 @@ static int sq_unreadable_name(db_conn_t *c, int64_t id, int64_t *found) {
     else if (rc != SQLITE_DONE) ret = sql_fail(c, rc, "unreadable_name");
     rearm(st);
     return ret;
+}
+static bool sq_names_logged(db_conn_t *c) {
+    if (prep(c, &c->st_ntrg, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'domains' AND name IN ('karidns_trg_domains_ins', 'karidns_trg_domains_upd')") != 0) return false;
+    sqlite3_stmt *st = c->st_ntrg;
+    rearm(st);
+    const bool yes = bstep(c, st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 2;
+    rearm(st);
+    return yes;
 }
 static void sq_set_bad_rows(db_conn_t *c, bool on) { c->bad_rows = on; }
 
@@ -2408,7 +2418,7 @@ const db_driver_t db_driver_sqlite3 = {
     .schema_findings = sq_schema_findings,      /* B12 */
     .find_zone = sq_find_zone,                  /* B13 */
     .find_zones_in = sq_find_zones_in,          /* 0.7: the lookup of a name */
-    .find_zones_nocase_in = sq_find_zones_in, .scan_apex_in = sq_scan_apex_in, .manifest_in = sq_manifest_in, .unreadable_name = sq_unreadable_name, .set_bad_rows = sq_set_bad_rows,      /* 0.7 (find_zones_in compares without regard to case already) */
+    .find_zones_nocase_in = sq_find_zones_in, .scan_apex_in = sq_scan_apex_in, .manifest_in = sq_manifest_in, .unreadable_name = sq_unreadable_name, .names_logged = sq_names_logged, .set_bad_rows = sq_set_bad_rows,      /* 0.7 (find_zones_in compares without regard to case already) */
     .scan_records_in = sq_scan_records_in, .scan_metadata_in = sq_scan_metadata_in, .scan_ext_in = sq_scan_ext_in, .zones_with_keys_in = sq_zones_with_keys_in,      /* B13b; SQLite3 since 0.7: the statements of a fetch of many zones */
     .scan_apex = sq_scan_apex,                  /* D1a step 6 */
     .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */

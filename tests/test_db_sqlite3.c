@@ -4525,9 +4525,9 @@ static void test_refused_lines(void) {
     ecap_begin(cap);
     for (int i = 0; i < REF_LINES + 7; i++) {
         snprintf(z, sizeof(z), "rf%d.test.", i);
-        lg_refused(z, "a cell");
+        lg_refused("v", z, "a cell");
     }
-    lg_refused("rf0.test.", "a cell");                                   /* (said before: not one of the others) */
+    lg_refused("v", "rf0.test.", "a cell");                                   /* (said before: not one of the others) */
     lg_refused_rest();                                                   /* (not yet) */
     char *s = ecap_end(cap);
     CHECK_MSG(s && cap_count(s, "is refused: a cell") == REF_LINES && cap_count(s, "more zone(s)") == 0, "%d zones refused: %d line(s) (want %d), %d of the others (want 0)", REF_LINES + 7, s ? cap_count(s, "is refused: a cell") : -1,
@@ -4537,9 +4537,9 @@ static void test_refused_lines(void) {
     ecap_begin(cap);
     lg_refused_rest();
     lg_refused_rest();
-    lg_refused("rf1.test.", "a cell");
-    lg_refused_forget("rf1.test.");                                      /* (read well) */
-    lg_refused("rf1.test.", "a cell");
+    lg_refused("v", "rf1.test.", "a cell");
+    lg_refused_forget("v", "rf1.test.");                                      /* (read well) */
+    lg_refused("v", "rf1.test.", "a cell");
     s = ecap_end(cap);
     CHECK_MSG(s && cap_count(s, "7 more zone(s)") == 1 && cap_count(s, "more zone(s)") == 1, "the others: '%s' (want one line, 7 more)", s ? s : "");
     CHECK_MSG(s && cap_count(s, "'rf1.test.' is refused") == 1, "a zone that was repaired and is refused again: %d line(s) (want 1)", s ? cap_count(s, "'rf1.test.' is refused") : -1);

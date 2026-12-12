@@ -511,6 +511,8 @@ typedef struct db_driver {
     /* Optional: a domain whose name is no value (bad rows, above): the domain `id`, or with id 0 any one (a scan of `domains`).  *found: its id, 0 when there is none.  0 or an error.  NULL: the database cannot
      * hold such a name (PostgreSQL) */
     int (*unreadable_name)(db_conn_t *c, int64_t id, int64_t *found);
+    /* Optional, beside it: does the change log tell of every domain that is added and every name that changes (the triggers on `domains` are there; the table alone says nothing)?  false also when that cannot be read */
+    bool (*names_logged)(db_conn_t *c);
     /* Optional: db_source_t.bad_rows of a connection that is used again for a reader of the other kind */
     void (*set_bad_rows)(db_conn_t *c, bool on);
 
