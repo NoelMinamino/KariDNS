@@ -5076,6 +5076,9 @@ bool db_store_zone_wanted(const char *view, const char *zone) {
  * when it is STORED without STORE_F_NONSTORE, else from C, and neither goes before the other is stored.  A write of P that fails is made again (dns_db_ingest.c again_run()); C stays until it works, whatever
  * deletes copies: the GC, and the end of a transfer whose entry was replaced meanwhile (dns_xfr_store.c db_copy_wanted()).
  *
+ * An image of P goes only for a newer one: a put on a full store leaves it (dns_store.c put_stored_locked()).  A P that became a primary again while the first transfer was written to C loses its image after that write
+ * (db_store_handover_overtaken()).  A run that keeps no copies (no reserved view, no restore thread) never makes DONE, and its start takes back every OPEN (xfr_store_undo_kept()).
+ *
  * A write that fails leaves the state before it: OPEN: no secondary is made; C: the next refresh writes it (its timers are in memory, no loader is needed); DONE: the write of C after it makes it again, and a restart does. */
 int db_store_handover_state(const char *view, const char *zone) {
   store_zone_t z;

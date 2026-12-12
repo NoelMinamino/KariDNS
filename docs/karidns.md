@@ -1504,7 +1504,8 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   zone has no such record any more (the row was deleted or renamed while the server was stopped, or the view now reads another database
   file) or whose view takes no database zones any more is deleted; a copy whose settings are not in `settings.dat` waits for the loader.
   At run time a row that is deleted, renamed or changes its type (SLAVE <-> CONSUMER, SLAVE -> NATIVE) takes its copy with it (SLAVE -> NATIVE:
-  once the primary is in the store; a version that the store could not write is written again after 1 to 60 seconds); a NATIVE or
+  once the primary is in the store; a version that the store could not write is written again after 1 to 60 seconds,
+  4096 zones at most wait so, any more are read from the database again once a write works); a NATIVE or
   MASTER row that becomes a SLAVE stores the data it had as a primary as its copy until the first transfer (above). Not
   stored: the root zone and the names the store cannot name in a database view (they live outside the store's index, as before).
 - **Not stored** (memory only, counted as `xfr.unstorable`): a zone name longer than 245 octets; zones of a store whose 32 views are all

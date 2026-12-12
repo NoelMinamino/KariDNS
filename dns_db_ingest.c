@@ -1474,12 +1474,10 @@ again:
   }
   if (prim) xfr_entry_release(prim);
   if (created) handover_say(j->view_name, j->zone, &note);
-  if (j->sec) {
-    if (claim) {
-      if (copied) xfr_store_db_handover_claimed(entry);  /* (a write that fails is made again by the next refresh) */
-      atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
-      xfr_entry_release(entry);
-    }
+  if (claim) {
+    if (copied) xfr_store_db_handover_claimed(entry);    /* (a write that fails is made again by the next refresh) */
+    atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
+    xfr_entry_release(entry);
   }
   if ((j->sec && !claim) || (!j->sec && copied)) {       /* (newer settings of a zone whose copy is not stored yet; P1-B: registered now, the copy is the secondary's: kept in the store when there is one.  Held while it is written) */
     zone_db_entry_t *he = dbreg_pin_entry(j->view_name, j->zone);
