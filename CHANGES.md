@@ -506,7 +506,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
-- **A DB secondary that queries asked for stopped refreshing under `memory-limit`** (#TBD, `fix/zdir-tick-bit`): the flag that put a zone in the control
+- **A DB secondary that queries asked for stopped refreshing under `memory-limit`** (#460): the flag that put a zone in the control
   thread's tick list had the bit of the flag that marks a zone a background fetch brought (`BGLOAD`). The cache manager drops that mark when queries ask for the
   zone, and for a database secondary this dropped the tick: the next full rebuild of the list (a primary of the view replaced by a new version) left it out, and the
   zone had no refresh, retry, EXPIRE (RFC 1035 section 3.3.13) or NOTIFY handling until the loader committed it again. A primary marked `BGLOAD` entered the list
