@@ -5245,10 +5245,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
-    if (gd == DBC_OK) {
-      dbdir_rec_t rec;
-      if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
-    }
+    if (gd == DBC_OK) db_store_mark_refused(done.view_name, done.zone, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     db_store_commit_end();
   }
   req_fetch_done(g, &done, ok, why);

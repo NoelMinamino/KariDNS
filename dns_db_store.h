@@ -244,6 +244,7 @@ enum { HOS_NONE = 0 /* no record, or the memory of a secondary */, HOS_NOIMAGE /
 int db_store_handover_state(const char *view, const char *zone);
 int db_store_bring(const char *view, const char *zone, bool last);
 bool db_store_handover_open(const char *view, const char *zone, bool *made);
+void db_store_mark_refused(const char *view, const char *zone, uint16_t set, uint16_t clear);      /* the loader refused what the record asks for; set, clear: STORE_F_REJECTED_NEW, STORE_F_REJ_LIMIT */
 bool db_store_handover_undo(const char *view, const char *zone, int np);      /* np: what the record asks for then, 1 the settings of a secondary, 0 a body, -1 what it asks for now */
 bool db_store_handover_done(const char *view, const char *zone);
 #ifdef KARIDNS_UNIT_TEST

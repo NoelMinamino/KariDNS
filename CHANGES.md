@@ -621,6 +621,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **`karictl reload <zone>` said `unchanged` for a database zone that was refused** (#TBD): with the zone store, a zone whose version the server had refused (a bad row, no SOA, a limit, the
   settings of a secondary) was not read when it was reloaded by name without `force` and had not changed in the database, and the answer was `OK ... unchanged` or `not in the database`. It
   is read again now: the answer gives the reason, and a version that is good by now is taken. A zone that the loader has been reading for longer than 30 seconds is answered at once.
+  A secondary whose settings the loader refuses is counted in `store.zones.rejected` like any other refused zone now.
 - **The zone store could stay without its journal after a first fill** (#TBD): the first fill of an empty store keeps no journal until every view has been listed completely. When a listing
   was not complete (the database failed in the middle and stayed away, or the name of a zone cannot be read) the store went on without one for as long as that lasted, and a crash lost what
   had come since the last bulk checkpoint (it was read from the database again). Now the fill ends a minute after such a listing, or when the zones that it listed are stored.

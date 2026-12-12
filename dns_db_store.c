@@ -5179,6 +5179,14 @@ int db_store_bring(const char *view, const char *zone, bool last) {
   return dbreg_lookup_entry(view, zone) ? 1 : -1;
 }
 
+/* the loader refused the version that the record asks for (inside db_store_commit_begin() .. _end(), after DBC_OK).  Also in the record of a secondary or catalog zone, which rec_get() does not show: it had no mark, was not
+ * counted, and a reload by name found nothing to read.  Good settings take it away (db_store_handover_open()), and so does another version */
+void db_store_mark_refused(const char *view, const char *zone, uint16_t set, uint16_t clear) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  store_zone_t z;
+  if (ho_look(st, view, zone, &z)) (void)store_set_flags(st, z.zid, set, clear);
+}
+
 /* inside db_store_commit_begin() .. _end() (or with the records lock taken here): the record is marked.  *made: it was not before.  false: it could not be written */
 bool db_store_handover_open(const char *view, const char *zone, bool *made) {
   *made = false;
