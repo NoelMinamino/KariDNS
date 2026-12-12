@@ -12636,8 +12636,9 @@ static void kv_late(void) {
 }
 
 /* phase 14: an unlogged first fill, and the pass of the database ends as one that is not complete, as it does while the name of a zone cannot be read: every pass ends so until somebody repairs the name.  The bodies
- * of the zones that it listed come unlogged; then the fill is over, although no pass ended complete */
-static void ks_fill(void) {
+ * of the zones that it listed come unlogged; then the fill is over, although no pass ended complete.  One zone is refused and has no body: that is no reason to wait
+ * either, and phase 15 is the same with a pass that is complete */
+static void ks_fill(bool complete) {
     enum { N = 5 };
     char zn[N][32];
     int64_t s[N];
@@ -12659,19 +12660,20 @@ static void ks_fill(void) {
     p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
     p_manifest_begin(g_ka[0], &g_ke, g_kbid, N, ++g_kcur, true);
     p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, z, N);
-    p_manifest_end(g_ka[0], &g_ke, g_kbid, N, 1, g_kcur, false);
+    p_manifest_end(g_ka[0], &g_ke, g_kbid, N, complete ? 0 : 1, g_kcur, complete);
     p_batch_end(g_ka[0], &g_ke, g_kbid++, N, 0);
     const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
-    CHECK_MSG(ok && m.u.batch_result.n_deleted == 0, "the pass that is not complete: answered %d, deleted %u", ok, ok ? (unsigned)m.u.batch_result.n_deleted : 0u);
+    CHECK_MSG(ok && m.u.batch_result.n_deleted == 0, "the pass (complete %d): answered %d, deleted %u", complete, ok, ok ? (unsigned)m.u.batch_result.n_deleted : 0u);
     for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
     for (const int64_t t = mono_ms(); mono_ms() - t < 5000;) kc_poll(50);      /* (a window, longer than the bound of the test and two ticks: the bodies are on their way) */
-    CHECK_MSG(store_bulk(st) == 1, "the bodies of the pass are on their way: store_bulk %d (want 1, the fill goes on without a journal)", store_bulk(st));
-    const int left = kv_store(zn, s, N, 1, NULL, 20000);
+    CHECK_MSG(store_bulk(st) == (complete ? 2 : 1), "the bodies of the pass are on their way: store_bulk %d (want %d, the fill goes on without a journal)", store_bulk(st), complete ? 2 : 1);
+    kc_send_limit(kc_open(zn[N - 1]));                                   /* (refused) */
+    const int left = kv_store(zn, s, N - 1, 1, NULL, 20000);
     CHECK_MSG(left == 0, "%d zones are not stored", left);
     const int64_t t0 = mono_ms();
     while (store_bulk(st) != 0 && mono_ms() - t0 < 20000) kc_poll(50);
-    printf("    every zone that the pass listed is stored: the unlogged fill %s after %lld ms\n", store_bulk(st) == 0 ? "ended" : "goes on", (long long)(mono_ms() - t0));
-    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after the zones were stored, as no pass ends complete while the name of a zone cannot be read", (long long)(mono_ms() - t0));
+    printf("    every zone that the pass listed is stored, one is refused: the unlogged fill %s after %lld ms\n", store_bulk(st) == 0 ? "ended" : "goes on", (long long)(mono_ms() - t0));
+    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after the zones were stored and one was refused (the pass was complete: %d)", (long long)(mono_ms() - t0), complete);
 }
 
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
@@ -12683,9 +12685,9 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
     g_ktwo = phase == 12 || phase == 13;
-    g_kbulk = phase == 13 || phase == 14;
+    g_kbulk = phase >= 13;
     kc_start(dir, mode);
-    if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase == 13 || phase == 14) kc_hello();
+    if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase >= 13) kc_hello();
     if (phase == 0) {
         kc_cases();
         ku_cases();
@@ -12704,7 +12706,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
         kv_fill();
         kv_late();
     }
-    else if (phase == 14) ks_fill();
+    else if (phase == 14 || phase == 15) ks_fill(phase == 15);
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -12929,10 +12931,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[11] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 } };
-    for (int part = 0; part < 11; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
+    static const struct { int first, last; } ph_of[12] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 } };
+    for (int part = 0; part < 12; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
