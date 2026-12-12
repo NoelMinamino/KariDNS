@@ -114,7 +114,7 @@ extern _Atomic int xfr_store_test_put_fail;
 /* tests: so many of the next deletes of a record of this module fail */
 extern _Atomic int xfr_store_test_del_fail;
 /* the looks of xfr_store_db_primary_stored() at the index of the store */
-extern _Atomic uint64_t xfr_store_test_stored_looks;
+extern _Atomic uint64_t xfr_store_test_stored_looks, xfr_store_test_gone_asks;
 #endif
 
 #endif /* DNS_XFR_STORE_H */

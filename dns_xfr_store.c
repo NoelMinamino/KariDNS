@@ -99,7 +99,7 @@ void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow
 void (*_Atomic xfr_store_test_pass_hook)(void);
 extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);      /* (dns_db_ingest.c) */
 _Atomic int xfr_store_test_put_fail;
-_Atomic uint64_t xfr_store_test_stored_looks;
+_Atomic uint64_t xfr_store_test_stored_looks, xfr_store_test_gone_asks;
 #endif
 
 int xfr_store_vid(void) { return atomic_load_explicit(&X.vid, memory_order_acquire); }
@@ -1441,6 +1441,9 @@ static void ask_pass(void) {
 
 /* P3: a database secondary left the registry (dbreg_delete(), a replacing entry): a pass, whose GC deletes its copy (5).  The hook only asks; the pass is shared by the hooks that come meanwhile */
 static void db_gone(void) {
+#ifdef KARIDNS_UNIT_TEST
+  atomic_fetch_add_explicit(&xfr_store_test_gone_asks, 1, memory_order_relaxed);
+#endif
   pthread_mutex_lock(&X.mu);
   X.req_gen++;
   pthread_cond_broadcast(&X.cv);

@@ -109,9 +109,9 @@ within() {   # within SECONDS COMMAND... : the command is run until it succeeds,
     done
     return 0
 }
-# look ZONE: the address of www.ZONE in the answer section, or the rcode when there is none, or "none" for no answer in two seconds (one try).  The glue of the zone's NS is an address too: it is not looked at.
+# look ZONE [SECONDS]: the address of www.ZONE in the answer section, or the rcode when there is none, or "none" for no answer in this time (2; one try).  The glue of the zone's NS is an address too: it is not looked at.
 look() {
-    ./dag @127.0.0.1 -p "$PS" "www.$1" A +nohexdump +time=2 +tries=1 2>/dev/null | awk -v n="www.$1." '
+    ./dag @127.0.0.1 -p "$PS" "www.$1" A +nohexdump +time="${2:-2}" +tries=1 2>/dev/null | awk -v n="www.$1." '
         /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
         $4 == "A" && tolower($1) == n { a = $5 }
         END { if (a != "") print a; else if (s != "") print s; else print "none" }'
@@ -121,7 +121,7 @@ wait_look() { within "$3" looks "$1" "$2"; }                        # wait_look 
 stored_all() { [ "$(key store.zones.stored)" = "$NZ" ]; }
 change_over() { co_f=$(zkey "$1" flags); [ $((${co_f:-0} & 64)) -ne 0 ] && [ "$(zkey "$1" state)" = known ]; }     # change_over ZONE: its record is the memory of a secondary (STORE_F_NONSTORE, 64) and has lost the primary's image
 copy_is() { $KCTL zonestatus "$1" 2>&1 | grep -q "^Store: copy serial $2, "; }   # copy_is ZONE SERIAL
-# watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE.  Each zone is asked by a loop of its own, so that one that does not answer does not keep the others from being asked.
+# watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE.  "none" counts as a wrong one (only()), so each query waits longer than a busy machine stands still (3 s were seen).  Each zone is asked by a loop of its own, so that one that does not answer does not keep the others from being asked.
 watch() {
     w_s=$1; shift
     w_pids=""
@@ -129,7 +129,7 @@ watch() {
         (
             trap - EXIT INT TERM
             w_end=$(($(date +%s) + w_s))
-            while [ "$(date +%s)" -lt "$w_end" ]; do look "$w_z" >> "$T/seen.$w_z"; sleep 0.1; done
+            while [ "$(date +%s)" -lt "$w_end" ]; do look "$w_z" 10 >> "$T/seen.$w_z"; sleep 0.1; done
         ) &
         w_pids="$w_pids $!"
     done

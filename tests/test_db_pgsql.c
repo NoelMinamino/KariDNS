@@ -1189,7 +1189,7 @@ static void test_int_cells(void) {
         racc_t *a = calloc(1, sizeof(*a));
         CHECK(D->begin_snapshot(c) == 0);
         const int rc = D->scan_records(c, NULL, cb_rec, a);
-        CHECK_MSG(rc == -1 && a->n == 0 && strstr(D->errmsg(c), "column ttl of the result: the value is not an integer"), "ttl '%s': rc %d, %d rows, %s", bad_vals[k], rc, a->n, D->errmsg(c));
+        CHECK_MSG(rc == DB_ERR_DATA && a->n == 0 && strstr(D->errmsg(c), "column ttl of the result: the value is not an integer"), "ttl '%s': rc %d, %d rows, %s", bad_vals[k], rc, a->n, D->errmsg(c));
         D->end_snapshot(c);
         free(a);
     }
@@ -1916,8 +1916,8 @@ static void test_batch_calls_07(void) {
         const int64_t eight = 8;
         int64_t last = 0;
         unsigned nr = 0;
-        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == -1);
-        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == -1);                /* (more view rows than a row carries: the same error as a page) */
+        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == DB_ERR_DATA);
+        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == DB_ERR_DATA);                /* (more view rows than a row carries: the same error as a page) */
         CHECK_HAS(D->errmsg(c), "domain 8: more karidns_domain_views rows");
         CHECK(D->manifest_in(c, mids, 0, sb_man, &mn) == -1);
         c->has_zone_state = false;
@@ -3167,7 +3167,7 @@ static void test_paged(void) {
         int64_t last;
         unsigned n;
         pg_test_manifest_rows = 0;
-        CHECK(D->manifest_page(c, 200000, 10, mp_cb, &a, &last, &n) == -1);
+        CHECK(D->manifest_page(c, 200000, 10, mp_cb, &a, &last, &n) == DB_ERR_DATA);
         CHECK_HAS(D->errmsg(c), "domain 200001");
         CHECK_HAS(D->errmsg(c), "(32)");
         CHECK_MSG(pg_test_manifest_rows == 33 + 1 + 32, "the page brought %u rows (33 + 1 + 32 expected)", pg_test_manifest_rows);

@@ -692,6 +692,23 @@ static void test_pause(const char *env) {
     if (fd >= 0) close(fd);
     for (int i = 0; i < 300 && access(f, F_OK) == 0; i++) usleep(100000);
 }
+/* KARIDNS_TEST_FETCH_PAUSE: a number in the file says how many reads of the pool go on before the others wait (an empty file: none) */
+static void test_fetch_pause(void) {
+    static _Atomic int passed;
+    const char *f = getenv("KARIDNS_TEST_FETCH_PAUSE");
+    char b[16];
+    if (!f || !*f) return;
+    const int fd = open(f, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        atomic_store(&passed, 0);
+        return;
+    }
+    const ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    b[n > 0 ? n : 0] = '\0';
+    if (atomic_fetch_add(&passed, 1) < atoi(b)) return;
+    test_pause("KARIDNS_TEST_FETCH_PAUSE");
+}
 /* the test builds only (KARIDNS_TEST_EVICT: `make coverage`, karidns-dbloader-evict): KARIDNS_TEST_FETCH_DELAY_MS, a slow database; every read of the fetch pool (one request or a
  * batch) waits this long first (tests/run_db_firstfill_latency_test.sh; the supervisor clears the environment, so the test starts the loader through a script that sets it) */
 static int64_t g_test_fetch_delay_ms;
@@ -7057,7 +7074,7 @@ static void *fetch_worker(void *arg) {
         if (fb) fetch_take(io, fb, &r, queued, bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
         pthread_mutex_unlock(&io->fq_lock);
 #ifdef KARIDNS_TEST_EVICT
-        test_pause("KARIDNS_TEST_FETCH_PAUSE");
+        test_fetch_pause();
         if (g_test_fetch_delay_ms > 0) {                          /* (a test build: a slow database, a read costs this much whatever its size, as a statement of PostgreSQL does) */
             struct timespec ts = { g_test_fetch_delay_ms / 1000, (long)(g_test_fetch_delay_ms % 1000) * 1000000L };
             nanosleep(&ts, NULL);

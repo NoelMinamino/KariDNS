@@ -3,12 +3,13 @@
 #
 # The loader answers a body that it could not read with ZONE_FAILED, and the Backend marked every such zone as refused (STORE_F_REJECTED_NEW, on disk): a restart of PostgreSQL or a locked SQLite3 file in
 # the middle of a first fill or of a mass change left zones that were never asked for again, also after a restart.  The cases, for UNREAD_ZONES (2000) zones and a slow loader (every read of its fetch pool
-# waits, so that the outage comes in the middle):
+# waits, and at a chosen read the pool is held until the outage has begun, so that the outage comes in the middle):
 #   1. a mass change, the database goes away while the bodies are read, and comes back: every zone gets its new version, no zone is marked; the zone without an SOA stays marked and answers as before.
 #      While the database is away the zones go on answering, the scan of the wanted bodies stops after the first failures (it does not fail through every zone), and the log has one WARNING of the view
 #      and one NOTICE at the end, not a line a zone
 #   2. a first fill, the same
 #   3. (SQLite3) the server is stopped in the middle of a mass change and started while another program has the file locked (SQLITE_BUSY)
+#   4. (SQLite3) five zones have a cell that is no value: these are refused, and nothing else is: not the zones read with them, not the view (no WARNING), in a first fill and after a change
 # The outage is the directory moved away (SQLite3: the file cannot be opened) and `pg_ctl stop -m immediate` (PostgreSQL: the connections are lost, then refused).
 #
 # Needs root (the loader runs as another user), sqlite3, ./dag, ./karictl, the server, and the loader with the test switches (./karidns-dbloader of `make coverage`, else ./karidns-dbloader-evict:
@@ -67,7 +68,8 @@ PORT=$(kari_port 0 $((21000 + $$ % 18000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader.real" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader.real"; chown 0:0 "$T/karidns-dbloader.real"; chmod 755 "$T/karidns-dbloader.real"; }
 # the supervisor starts the loader with a cleared environment: a script in loader-path sets the switch
-printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$DELAY" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
+HOLD="$T/hold.d/hold"; mkdir "$T/hold.d"; chmod 777 "$T/hold.d"                # (the loader, another user, makes hold.on there)
+printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nKARIDNS_TEST_FETCH_PAUSE=%s; export KARIDNS_TEST_FETCH_PAUSE\nexec %s "$@"\n' "$DELAY" "$HOLD" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
 chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"
 cat > "$T/ctl.conf" <<EOF
 socket "$T/a.sock";
@@ -101,6 +103,12 @@ within() {   # within SECONDS COMMAND... : the command is run until it succeeds,
         sleep 0.1
     done
 }
+hold() { o_f=$(key store.recon.bodies.fetched); rm -f "$HOLD.on"; echo 3 > "$HOLD.new"; mv "$HOLD.new" "$HOLD"; }      # three reads of the pool go on, the next one waits (at most 30 s) until let_go
+let_go() { rm -f "$HOLD"; }
+held() {   # held WHAT: a read waits, and bodies came before it
+    within 60 test -e "$HOLD.on" || { fail "$1: no read of the pool is held: nothing is shown"; slog 'DB'; }
+    within 60 over store.recon.bodies.fetched "$o_f" || fail "$1: no body came before: nothing is shown"
+}
 over() { [ "$(key "$1")" -gt "$2" ]; }                                    # over KEY N
 look() {
     ./dag @127.0.0.1 -p "$PORT" "www.$1" A +nohexdump +time=2 +tries=1 2>/dev/null | awk -v n="www.$1." '
@@ -109,6 +117,7 @@ look() {
         END { if (a != "") print a; else if (s != "") print s; else print "none" }'
 }
 looks() { [ "$(look "$2")" = "$1" ]; }                                    # looks WANT ZONE
+z1_here() { Z1=$(look z1.test); case "$Z1" in 192.0.2.*) ;; *) return 1 ;; esac; }
 # the body that every zone but z1.test has in the end; z1.test has no SOA
 new_everywhere() {   # new_everywhere ADDRESS SECONDS: every 10th zone answers with it, all within this time
     ne_end=$(($(date +%s) + $2)); ne_bad=0; ne_first=""
@@ -133,14 +142,15 @@ may_ask() {   # may_ask SECONDS
     while [ "$ma_at" -le "$1" ]; do ma_n=$((ma_n + 1)); ma_at=$((ma_at + ma_step)); ma_step=$((ma_step * 2)); done
     echo "$ma_n"
 }
-# the database is away in the middle of the work: outage WHAT.  Called with the server at the work; returns after the database is back
+# the database is away in the middle of the work: outage WHAT.  Called with the server at the work, after hold(); returns after the database is back
 outage() {
-    o_f=$(key store.recon.bodies.fetched); o_x=$(key store.recon.bodies.failed); o_l=$(wc -l < "$T/a.log" | tr -d ' ')
-    within 60 over store.recon.bodies.fetched "$o_f" || fail "$1: no body came before the outage: nothing is shown"
+    held "$1"
+    o_x=$(key store.recon.bodies.failed); o_l=$(wc -l < "$T/a.log" | tr -d ' ')
     o_lim=$(key store.ingest.fill_limit)
     [ "$o_lim" -le "$FILL" ] || fail "$1: the fill may have $o_lim bodies on their way: the limit of this test is for $FILL"
     o_t=$(date +%s)
     db_off
+    let_go
     within 90 over store.recon.bodies.failed "$((o_x + 8))" && pass "$1: reads fail while the database is away (bodies fetched before: $(key store.recon.bodies.fetched))" || { fail "$1: no read failed"; slog 'DB'; }
     sleep "$OUT_S"
     o_n=$(($(key store.recon.bodies.failed) - o_x))
@@ -165,17 +175,19 @@ cases() {   # cases DRIVER
     echo "== $1: $NZ zones in the store"
     start_srv
     within 180 stored_is "$NZ" && pass "$1: all $NZ zones are stored" || { fail "$1: store.zones.stored $(key store.zones.stored) of $NZ"; slog 'DB|Store'; return; }
-    Z1=$(look z1.test)
+    within 30 z1_here || { fail "$1: z1.test: $Z1"; return; }
     echo "== $1: the database goes away in the middle of a mass change"
     sql "DELETE FROM records WHERE type = 'SOA' AND name = 'z1.test'"
     within 60 rejected_is 1 || fail "$1: z1.test without an SOA is not marked (store.zones.rejected $(key store.zones.rejected))"
+    hold
     change 192.0.2.251
     outage "$1, a mass change"
     the_end "$1, a mass change" 192.0.2.251
-    looks "$Z1" z1.test && pass "$1: z1.test, which cannot be read, answers as before ($Z1)" || fail "$1: z1.test: $(look z1.test), want $Z1"
+    within 30 looks "$Z1" z1.test && pass "$1: z1.test, which cannot be read, answers as before ($Z1)" || fail "$1: z1.test: $(look z1.test), want $Z1"
     stop_srv
     echo "== $1: the database goes away in the middle of a first fill"
     rm -rf "$T/store"; mkdir "$T/store"
+    hold
     start_srv
     outage "$1, a first fill"
     the_end "$1, a first fill" 192.0.2.251
@@ -193,9 +205,10 @@ conf nobody "driver sqlite3; database-file \"$T/db/z.db\";"
 cases SQLite3
 
 echo "== SQLite3: the server is stopped in the middle of a mass change, and the file is locked when it starts"
-F=$(key store.recon.bodies.fetched)
+hold
 change 192.0.2.252
-within 60 over store.recon.bodies.fetched "$F" || fail "no body came: nothing is shown"
+held "the server is stopped"
+let_go                                                                   # (the loader ends with the server; most of the zones are still to be read)
 stop_srv
 # (another program that keeps the file for itself: locking_mode EXCLUSIVE keeps the readers out, also of a file in WAL mode)
 ( echo "PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE held (x); COMMIT;"; while [ ! -e "$T/unlock" ]; do sleep 0.1; done; echo "DROP TABLE held;" ) | sqlite3 -cmd ".timeout 20000" "$T/db/z.db" > "$T/lock.out" 2>&1 &
@@ -211,6 +224,50 @@ rejected_is 1 && pass "no other zone is marked while the file is locked" || fail
 wait "$LOCKP"; LOCKP=""
 new_everywhere 192.0.2.252 150 && pass "every zone that was looked at has its version" || { fail "$ne_bad zones do not have their version 150 s after the lock went (the first: $ne_first, want 192.0.2.252)"; slog 'DB'; }
 rejected_is 1 && pass "one zone is marked, the one without an SOA" || fail "store.zones.rejected $(key store.zones.rejected) (want 1: z1.test)"
+stop_srv
+
+echo "== SQLite3: five zones have a cell that is no value"
+# (z5 to z9: they are read together with the zones around them.  Nothing else changes afterwards: the zones that were asked for in vain would be the only reads, and eight failures in a row the WARNING)
+bad_cells() {
+    sql "UPDATE records SET ttl = 'abc' WHERE name = 'www.z5.test';
+         UPDATE records SET ttl = 3.5 WHERE name = 'www.z6.test';
+         UPDATE records SET disabled = 'false' WHERE name = 'www.z7.test';
+         UPDATE records SET content = '192.0.2.253' || char(0) WHERE name = 'www.z8.test';
+         INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALSO-NOTIFY', '192.0.2.9' || char(0) FROM domains WHERE name = 'z9.test'"
+}
+quiet() {   # quiet WHAT: for 10 s (a window) nothing is asked for, and the database is not said to be away
+    q_f=$(key store.recon.bodies.failed); q_w=$(grep -c "cannot be read (" "$T/a.log")
+    sleep 10
+    q_n=$(($(key store.recon.bodies.failed) - q_f))
+    [ "$q_n" = 0 ] && [ "$(grep -c "cannot be read (" "$T/a.log")" = "$q_w" ] && [ "$q_w" = "$2" ] && pass "$1: no zone is asked for again, no line that the database cannot be read" ||
+        { fail "$1: $q_n reads failed in 10 s (want 0), lines that the database cannot be read: $q_w, then $(grep -c "cannot be read (" "$T/a.log") (want $2)"; slog 'DB'; }
+}
+old_ones() {   # old_ones WHAT WANT: the five zones
+    for z in z5 z6 z7 z8 z9; do within 30 looks "$2" "$z.test" || fail "$1: $z.test: $(look "$z.test"), want $2"; done
+}
+start_srv
+change 192.0.2.253
+new_everywhere 192.0.2.253 150 || fail "$ne_bad zones do not have the version before"
+old_ones "before" 192.0.2.253
+WN=$(grep -c "cannot be read (" "$T/a.log")
+bad_cells
+change_but() { sql "UPDATE records SET content = '$1' WHERE type = 'A' AND name LIKE 'www.%' AND name NOT IN ('www.z5.test', 'www.z6.test', 'www.z7.test', 'www.z8.test', 'www.z9.test')"; }
+change_but 192.0.2.250
+new_everywhere 192.0.2.250 150 && pass "every other zone that was looked at has its version" || { fail "$ne_bad zones do not have their version (the first: $ne_first, want 192.0.2.250)"; slog 'DB'; }
+for z in z4 z10 z11; do within 30 looks 192.0.2.250 "$z.test" || fail "$z.test, beside the five: $(look "$z.test"), want 192.0.2.250"; done
+within 60 rejected_is 6 && pass "six zones are marked: the five, and the one without an SOA" || { fail "store.zones.rejected $(key store.zones.rejected) (want 6)"; slog 'DB'; }
+old_ones "with a cell that is no value (the data of before)" 192.0.2.253
+quiet "after the change" "$WN"
+R=$($KCTL reload z5.test 2>&1)
+case "$R" in *"not an integer"*) pass "karictl reload z5.test says why: $(echo "$R" | tail -n 1 | cut -c1-160)" ;; *) fail "karictl reload z5.test: '$(echo "$R" | tail -n 2 | tr '\n' ' ' | cut -c1-300)' (want the column that is not an integer)" ;; esac
+sql "UPDATE records SET ttl = 300 WHERE name = 'www.z5.test'; UPDATE records SET content = '192.0.2.250' WHERE name = 'www.z5.test'"
+within 60 looks 192.0.2.250 z5.test && within 60 rejected_is 5 && pass "z5.test: the cell is a number again, the zone has its version" || { fail "z5.test after the repair: $(look z5.test), store.zones.rejected $(key store.zones.rejected) (want 5)"; slog 'z5.test'; }
+stop_srv
+rm -rf "$T/store"; mkdir "$T/store"
+start_srv
+within 180 stored_is "$((NZ - 5))" && pass "a first fill: $((NZ - 5)) zones are stored, the five that cannot be are not" || { fail "a first fill: store.zones.stored $(key store.zones.stored), want $((NZ - 5))"; slog 'DB'; }
+within 60 rejected_is 5 && pass "a first fill: five zones are marked" || fail "a first fill: store.zones.rejected $(key store.zones.rejected) (want 5)"
+quiet "a first fill" 0
 stop_srv
 
 # ---------------------------------------------------------------- PostgreSQL

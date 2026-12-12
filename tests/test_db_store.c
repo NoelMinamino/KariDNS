@@ -4098,7 +4098,7 @@ static void p_batch_begin(int fd, kdb_enc_t *e, uint64_t id, int kind, uint64_t 
 }
 static void p_manifest_begin(int fd, kdb_enc_t *e, uint64_t batch, uint64_t count, uint64_t cursor, bool valid) {
     kdb_enc_begin(e, KDB_T_MANIFEST_BEGIN);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, count); kdb_enc_u64(e, 4, cursor); kdb_enc_u8(e, 5, valid ? 1 : 0);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u64(e, 3, count); kdb_enc_u64(e, 4, cursor); kdb_enc_u8(e, 5, valid ? 1 : 0);
     kdb_enc_bytes(e, 6, g_pident, strlen(g_pident)); kdb_enc_u32(e, 7, 0);
     kdb_enc_end(e);
     ch_send(fd, e);
@@ -4106,7 +4106,7 @@ static void p_manifest_begin(int fd, kdb_enc_t *e, uint64_t batch, uint64_t coun
 typedef struct { int64_t sid; char name[64]; uint8_t kind; bool stamped; uint64_t gen, time; bool hold, has_serial; uint32_t serial; } pz_t;
 static void p_manifest_page(int fd, kdb_enc_t *e, uint64_t batch, uint32_t page, const pz_t *z, int n) {
     kdb_enc_begin(e, KDB_T_MANIFEST);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u32(e, 3, page);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u32(e, 3, page);
     for (int i = 0; i < n; i++) {
         kdb_enc_nest_begin(e, 4);
         kdb_enc_i64(e, 1, z[i].sid); kdb_enc_name(e, 2, z[i].name); kdb_enc_u8(e, 3, z[i].kind); kdb_enc_u64(e, 4, z[i].gen); kdb_enc_u64(e, 5, z[i].time);
@@ -4120,7 +4120,7 @@ static void p_manifest_page(int fd, kdb_enc_t *e, uint64_t batch, uint32_t page,
 }
 static void p_manifest_end(int fd, kdb_enc_t *e, uint64_t batch, uint64_t n, uint64_t skipped, uint64_t cursor, bool complete) {
     kdb_enc_begin(e, KDB_T_MANIFEST_END);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, n); kdb_enc_u64(e, 4, skipped); kdb_enc_u64(e, 5, cursor); kdb_enc_u8(e, 6, 1);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u64(e, 3, n); kdb_enc_u64(e, 4, skipped); kdb_enc_u64(e, 5, cursor); kdb_enc_u8(e, 6, 1);
     kdb_enc_bytes(e, 7, g_pident, strlen(g_pident)); kdb_enc_u8(e, 8, complete ? 1 : 0);
     kdb_enc_end(e);
     ch_send(fd, e);
@@ -9999,10 +9999,16 @@ static void kw_cases(void) {
             else CHECK_MSG(tries >= 1 && tries <= 4, "%s (%s): the write was made again %d time(s) in 5 s (want 1 to 4)", zn, c[i].what, tries);
             if (c[i].sec) CHECK_MSG(kc_copy_serial(zn) == 3, "%s (%s): the secondary's copy, which a restart would serve, has the serial %u (want 3)", zn, c[i].what, (unsigned)kc_copy_serial(zn));
             /* the store takes images again */
+            const uint64_t ga = atomic_load(&xfr_store_test_gone_asks);
             if (c[i].full) kw_full(false);
             else atomic_store(&g_kw_err, 0);
             const bool st = kw_stored(zn, c[i].serial, 20000);
             CHECK_MSG(st, "%s (%s): not in the store 20 s after the writes work again: %s (want STORED, serial %u)", zn, c[i].what, kc_recstr(zn), (unsigned)c[i].serial);
+            if (!c[i].sec) {
+                kc_poll(300);                                            /* (a window) */
+                CHECK_MSG(atomic_load(&xfr_store_test_gone_asks) == ga, "%s (%s): it has no copy of a secondary, and all copies of the store were looked through %llu time(s) after its version was written", zn, c[i].what,
+                          (unsigned long long)(atomic_load(&xfr_store_test_gone_asks) - ga));
+            }
             if (!c[i].full) CHECK_MSG(kc_count(zn) == n, "%s (%s): the loader was asked for it %d time(s)", zn, c[i].what, kc_count(zn) - n);
             else {                                                       /* (the room that is back starts the scan too, and it may have asked first: answered only now) */
                 kc_poll(300);
@@ -10387,6 +10393,13 @@ static void ku_cases(void) {
             if (i) {
                 kc_send_sec(r, s, KC_MASTERS);
                 CHECK(kc_finish(zn, s, 20000));
+                const int n = kc_count(zn);
+                const int64_t so = g_ksid + 1;
+                kc_other("ur2o.test.", "after a secondary whose settings could not be read at first");      /* (the scan goes through the store once more) */
+                CHECK(kc_scan_over(10000));
+                kc_poll(300);
+                CHECK_MSG(kc_count(zn) == n, "%s: its settings have been read and were asked for %d more time(s)", zn, kc_count(zn) - n);
+                kc_change("ur2o.test.", so, KDB_CH_DELETE, 0, 0, false);      /* (the table of the test's database has few places) */
             } else {
                 int b;
                 kc_send_pri(r, s, 2);
@@ -10458,6 +10471,44 @@ static void ku_cases(void) {
         log_count(NULL);
         CHECK_MSG(kc_scan_over(10000), "the scan did not end");
         for (int i = 0; i < N1 + N2; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);      /* (the table of the test's database has few places) */
+    }
+    if (kc_case("db-one-zone", "a few zones can never be read, and nothing else is asked for: however often that was so, it is not the database; a change of another zone is asked for at once")) {
+        enum { N = 3 };
+        char zn[N][32];
+        int64_t s[N];
+        int fails = 0;
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "oz%d.test.", i);
+            s[i] = ++g_ksid;
+            kc_pri(zn[i], s[i], 1);
+        }
+        const int64_t t0 = mono_ms();
+        while (mono_ms() - t0 < 60000 && (fails < 11 || mono_ms() - t0 < 8000)) {      /* (each after 1, 2, 4 ... seconds: 12 in 7 s) */
+            kc_poll(50);
+            for (int i = 0; i < N; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (!r) continue;
+                kc_send_failed(r, true);
+                fails++;
+            }
+        }
+        kc_poll(300);
+        printf("    %d reads of %d zones failed in a row in %lld ms: %d line(s) that the database cannot be read\n", fails, N, (long long)(mono_ms() - t0), atomic_load(&g_log_lines));
+        CHECK_MSG(fails >= 11, "%d reads failed in 60 s (want 11 or more): the case shows nothing", fails);
+        CHECK_MSG(atomic_load(&g_log_lines) == 0, "%d reads of %d zones failed, no other was asked for: %d line(s) that the database cannot be read (want 0)", fails, N, atomic_load(&g_log_lines));
+        const int64_t so = g_ksid + 1;
+        kc_other("ozo.test.", "three zones that cannot be read");
+        for (int i = 0; i < N; i++) {
+            kc_req_t *r = kc_want(zn[i], 20000);
+            CHECK_MSG(r != NULL, "%s is not asked for any more", zn[i]);
+            kc_send_pri(r, s[i], 1);
+        }
+        for (int i = 0; i < N; i++) CHECK_MSG(kw_stored(zn[i], 1, 20000), "%s can be read again and is not stored: %s", zn[i], kc_recstr(zn[i]));
+        log_count(NULL);
+        CHECK(kc_scan_over(10000));
+        for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+        kc_change("ozo.test.", so, KDB_CH_DELETE, 0, 0, false);
     }
     if (kc_case("db-away-list", "the database goes away when every wanted zone is on its way and the scan has ended: one zone at a time is tried, no zone is forgotten, not at a change of the configuration either")) {
         enum { N = 10 };
@@ -11891,6 +11942,22 @@ static int kv_store(char (*zn)[32], const int64_t *sid, int n, uint32_t serial, 
         if (left == 0 || (stop && kv_open(stop, NULL)) || mono_ms() >= end) return left;
     }
 }
+/* a pass of the view in hand: the zones of the test's database that are its own (by their names: va, vh: "default") */
+static void kv_pass(void) {
+    static pz_t z[64];
+    kdb_msg_t m;
+    int n = 0;
+    for (int i = 0; i < g_nkz; i++)
+        if ((g_kz[i].name[1] == 'a' || g_kz[i].name[1] == 'h') == (g_pview == 0)) z[n++] = g_kz[i];
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+    p_manifest_begin(g_ka[0], &g_ke, g_kbid, (uint64_t)n, ++g_kcur, true);
+    p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, z, n);
+    p_manifest_end(g_ka[0], &g_ke, g_kbid, (uint64_t)n, 0, g_kcur, true);
+    p_batch_end(g_ka[0], &g_ke, g_kbid++, (uint32_t)n, 0);
+    const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    CHECK_MSG(ok && n > 0 && m.u.batch_result.n_deleted == 0 && m.u.batch_result.n_rejected == 0, "the pass of view %u (%d zones): answered %d, deleted %u, rejected %u", (unsigned)g_pview, n, ok,
+              ok ? (unsigned)m.u.batch_result.n_deleted : 0u, ok ? (unsigned)m.u.batch_result.n_rejected : 0u);
+}
 static _Atomic bool g_kv_hold;
 static _Atomic int g_kv_in, g_kv_out;
 static void kv_batch_hook(dbdir_rec_t *r) {                              /* (a store thread, before it registers what it attached: no lock is held) */
@@ -11974,6 +12041,9 @@ static void kv_cases(void) {
     left = kv_store(&nn[0], &ns[0], 1, 1, &a, 60000);
     const int64_t t1 = mono_ms() - t0;
     CHECK_MSG(left == 0 && !kv_open(&a, NULL), "a change of view B while A is away: stored %d after %lld ms, view A was asked for %d (want stored before A's next try)", left == 0, (long long)t1, kv_open(&a, NULL) != NULL);
+    kv_pass();                                                           /* (a pass of B: a plain schema makes one for every change.  It says nothing of A: kv_probe() below counts a try before its time) */
+    kc_poll(500);
+    CHECK_MSG(!kv_open(&a, NULL), "a pass of view B while view A is away: A's zones are asked for before its time");
     kc_pri(nn[1], ns[1], 1);
     kc_req_t *r = kc_want(nn[1], 10000);
     t0 = mono_ms();
@@ -11995,9 +12065,31 @@ static void kv_cases(void) {
     CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "view A is back: %d zones not stored in 20 s, %d line(s) that its database can be read again (want 1)", left, atomic_load(&g_log_lines));
     CHECK_MSG(kc_scan_over(10000), "the scan did not end");
 
+    /* -- A is away once more, and the loader lists A again (its database can be read): every zone of A is asked for, whatever its pause */
+    for (int i = 0; i < KV_NA; i++) kc_pri(a.zn[i], a.sid[i], 5);
+    for (int i = 0; i < KV_NA; i++) CHECK_MSG(kc_want(a.zn[i], 10000) != NULL, "%s was not asked for", a.zn[i]);
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+    kv_a_away(&a);
+    while (a.probes < 3 && (r = kv_probe(&a)) != NULL) {
+        a.failed_ms = mono_ms();
+        a.probes++;
+        kc_send_failed(r, true);
+    }
+    kc_poll(300);
+    kv_view(0);
+    kv_pass();
+    int open = 0;
+    for (t0 = mono_ms(); mono_ms() - t0 < 6000 && open < KV_NA;) {       /* (before the pause of 8 seconds is over) */
+        kc_poll(20);
+        (void)kv_open(&a, &open);
+    }
+    CHECK_MSG(a.probes == 3 && open == KV_NA, "view A is away and listed again: %d of its %d zones are asked for %lld ms after the pass", open, KV_NA, (long long)(mono_ms() - t0));
+    left = kv_store(a.zn, a.sid, KV_NA, 5, NULL, 20000);
+    CHECK_MSG(left == 0 && kc_scan_over(10000), "view A: %d zones are not stored", left);
+
     /* -- the scan is held: the store threads are behind with attaches, so that the fill makes no request above its share, which B's bodies have.  Zones are wanted, so the scan is on; a try of A cannot come from
      *    it, and is made from the list */
-    for (int i = 0; i < KV_NA; i++) kc_pri(a.zn[i], a.sid[i], 2);
+    for (int i = 0; i < KV_NA; i++) kc_pri(a.zn[i], a.sid[i], 6);
     kv_view(1);
     for (int i = 0; i < KV_NF; i++) kc_pri(bn[i], bs[i], 2);             /* (the share is a quarter of fetch-concurrency: 4) */
     bool all = true;
@@ -12034,7 +12126,7 @@ static void kv_cases(void) {
     atomic_store(&g_kv_hold, false);
     for (int k = 0; k < 10000 && atomic_load(&g_kv_out) < atomic_load(&g_kv_in); k++) usleep(1000);
     db_store_test_batch_hook = NULL;
-    left = kv_store(a.zn, a.sid, KV_NA, 2, NULL, 60000);
+    left = kv_store(a.zn, a.sid, KV_NA, 6, NULL, 60000);
     kv_view(1);
     left += kv_store(bn, bs, KV_NF, 2, NULL, 20000);
     left += kv_store(&nn[2], &ns[2], 1, 1, NULL, 20000);

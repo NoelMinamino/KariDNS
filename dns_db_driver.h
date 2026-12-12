@@ -46,6 +46,8 @@
 #define DB_ERR_NEED_SCHEMA3 (-5)    /* 0.7 store (design 5, decision D3): the paged calls (manifest_page, current_cursor, changes_page) need karidns_zone_state and karidns_changes (schema version 3,
                                        db/karidns_ext.*.sql); a plain PowerDNS schema has neither.  db_errmsg() names the missing table.  Not transient: the loader reports it (and that the
                                        change log is required above 100,000 zones) instead of retrying. */
+#define DB_ERR_DATA (-6)            /* a row that was read has a value that is none (a cell of the wrong type, a NUL byte in a text): what the database has, and it stays so until somebody changes it.  Not a
+                                       database that cannot be read, which says nothing of its rows (-1, DB_ERR_RETRY) */
 #define DB_ERRLEN 400
 
 /* Where the data is.  Paths are UTF-8, used byte for byte: '%XX' is not decoded and a SQLite3 path is never read as a
