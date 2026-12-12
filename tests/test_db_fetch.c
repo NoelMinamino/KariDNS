@@ -1452,6 +1452,65 @@ int main(void) {
             while (wake_next(&k, 100)) {}
         }
 
+        /* bodies that queries asked for, or the hot list, and that the loader does not send in time: they are waited for still, and do not keep the rest of the hot list waiting */
+        {
+            static server_config_t cfgL;
+            CHECK(parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; }; };\n"
+                                   "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n", &cfgL) == 0);
+            atomic_store_explicit(&g_config_db.active, &cfgL, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() == 0; i++) usleep(50000);
+            CHECK(dbreg_cache_limit() != 0);
+            enum { LQ = 8, LH = 3 };                                                    /* (ING_WARM_NFREQ queries, hot zones) */
+            char ln[LQ + LH][32];
+            uint64_t lid[LQ + LH] = { 0 };
+            kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+            kdb_enc_u64(&e, 1, 912); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            for (int i = 0; i < LQ + LH; i++) {
+                snprintf(ln[i], sizeof(ln[i]), "wlt%02d.test.", i);
+                send_dir_zone(a[0], &e, 0, ln[i], 3, 76000 + i, NULL);
+            }
+            kdb_enc_begin(&e, KDB_T_BATCH_END);
+            kdb_enc_u64(&e, 1, 912); kdb_enc_u32(&e, 2, LQ + LH); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            while (ch_next(&mainc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
+            for (int i = 0; i < 100 && !elem_of("default", ln[LQ + LH - 1]); i++) usleep(50000);
+            for (int i = 0; i < LQ; i++) {
+                CHECK(park_fetch_request(0, "default", ln[i], KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+                if (ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, ln[i]) == 0) lid[i] = m.u.fetch_req.request_id;
+                CHECK_MSG(lid[i] != 0, "%s was not asked for", ln[i]);
+            }
+            kdb_hotl_t hl;
+            kdb_hotl_init(&hl);
+            for (int i = LQ; i < LQ + LH; i++) CHECK(kdb_hotl_add(&hl, "default", ln[i]));
+            hot_sink_t hs = { a[0], &e };
+            CHECK(kdb_hot_encode(&hl, &e, KDB_T_WARM_LIST, 912, 0, KDB_HF_LOADED, 5, hot_sink_emit, &hs) == 0);
+            kdb_hotl_free(&hl);
+            CHECK(!ch_next(&fetchc, &m, 500));                                          /* (eight bodies for queries are on their way: the hot list waits) */
+            g_ing_fetch_timeout_ms = 1000;
+            for (int i = LQ; i < LQ + LH; i++) {                                        /* (none is answered: the first waits for the late ones of the queries, each other one for the one before it) */
+                const int64_t t0 = mono_ms();
+                if (ch_next(&fetchc, &m, 10000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, ln[i]) == 0) lid[i] = m.u.fetch_req.request_id;
+                printf("  %s, of the hot list: asked for %d, after %lld ms\n", ln[i], lid[i] != 0, (long long)(mono_ms() - t0));
+                CHECK_MSG(lid[i] != 0, "%s: the hot list waits for bodies that are late: not asked for in 10 s", ln[i]);
+                if (!lid[i]) break;
+            }
+            g_ing_fetch_timeout_ms = 30000;
+            for (int i = 0; i < LQ + LH; i++) {
+                if (lid[i]) send_zone(f[0], &e, 0, ln[i], 3, lid[i], 76000 + i);
+                for (int w = 0; w < 100 && lid[i] && !dbreg_lookup_entry("default", ln[i]); w++) usleep(50000);
+                CHECK_MSG(!lid[i] || dbreg_lookup_entry("default", ln[i]) != NULL, "%s: the late body came and was not taken", ln[i]);
+            }
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() != 0; i++) usleep(50000);
+            while (wake_next(&k, 100)) {}
+            while (ch_next(&fetchc, &m, 300))                                           /* (in a build without this, what still waited) */
+                if (m.type == KDB_T_FETCH_REQ) send_zone(f[0], &e, 0, m.u.fetch_req.name, 3, m.u.fetch_req.request_id, 76000 + atoi(m.u.fetch_req.name + 3));
+            while (wake_next(&k, 100)) {}
+        }
+
         /* without memory-limit the Backend does not take a summary in a batch (the loader sends one only after CONFIG dir_only; a loader that does it
          * anyway is told the zone was rejected, and nothing is installed) */
         kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);

@@ -7429,7 +7429,7 @@ static int run_lookup_body(const char *dir) {
     CHECK(!wake_for("www.early.test.", &k, 300) && lk_stats().refused == 0 && lk_stats().pending == 1);
 
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -7724,6 +7724,55 @@ static int run_lookup_body(const char *dir) {
         }
     }
 
+    /* -- 8b. the bodies of lookups that do not come in time: they are waited for still, and hold nothing that another request could use: not the share of the lookups, and they are no pressure of queries */
+    uint64_t late_found = 0, late_inline = 0;
+    {
+        enum { LN = 6 };                                                                           /* (the share of the lookups at fetch-concurrency 8) */
+        char qn[32], zn[32];
+        uint64_t ids[LN];
+        const uint64_t f0 = lk_stats().found, i0 = lk_stats().body_inline;
+        drain_wakes();
+        for (int i = 0; i < LN; i++) {
+            snprintf(qn, sizeof(qn), "w.lt%d.test.", i);
+            CHECK(lk_asked(qn));
+            ids[i] = lk_next(&fetchc, qn);
+            lk_found(f[0], &e, ids[i], 992000 + i, qn + 2, 1, 1);
+        }
+        CHECK_MSG(places_are(LN, 2000) && lk_stats().in_flight == LN, "%d lookups: %u places, %u out: the case shows nothing", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight);
+        const int64_t was = g_ing_fetch_timeout_ms, t0 = mono_ms();
+        g_ing_fetch_timeout_ms = 1000;
+        while (mono_ms() - t0 < 10000 && (park_places_used() != 0 || lk_stats().in_flight != 0)) usleep(20000);
+        g_ing_fetch_timeout_ms = was;
+        printf("  %d lookups whose bodies are late: %u places and %u of the share after %lld ms\n", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight, (long long)(mono_ms() - t0));
+        CHECK_MSG(park_places_used() == 0 && lk_stats().in_flight == 0, "%d late bodies of lookups hold %u places and %u of the lookups' share after %lld ms (want none)", LN, (unsigned)park_places_used(),
+                  (unsigned)lk_stats().in_flight, (long long)(mono_ms() - t0));
+        drain_wakes();
+        CHECK(lk_asked("w.ltx.test."));
+        const bool asked = ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, "w.ltx.test.") == 0;
+        CHECK_MSG(asked, "%d late bodies of lookups: another name is not looked up", LN);
+        if (asked) {
+            CHECK_MSG(m.u.fetch_req.has_fgp && m.u.fetch_req.fg_pressure <= 2, "the request says a pressure of %u with one query that waits and %d late bodies (want 1 or 2)", (unsigned)m.u.fetch_req.fg_pressure, LN);
+            lk_none(f[0], &e, m.u.fetch_req.request_id);
+            CHECK(wake_for("w.ltx.test.", &k, 5000));
+        }
+        for (int i = 0; i < LN; i++) {
+            snprintf(zn, sizeof(zn), "lt%d.test.", i);
+            send_zone(f[0], &e, zn, 3, ids[i], 992000 + i);
+            for (int w = 0; w < 1000 && !in_memory(zn); w++) usleep(5000);
+            CHECK_MSG(in_memory(zn), "%s: the late body came and was not taken", zn);
+        }
+        /* ... given back once: the counts are those of no request */
+        drain_wakes();
+        CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+        CHECK(lk_asked("w.lty.test."));
+        rid = lk_next(&fetchc, "w.lty.test.");
+        CHECK(rid != 0 && places_are(1, 2000) && lk_stats().in_flight == 1);
+        lk_none(f[0], &e, rid);
+        CHECK(wake_for("w.lty.test.", &k, 5000) && places_are(0, 2000) && lk_stats().in_flight == 0);
+        late_found = lk_stats().found - f0;
+        late_inline = lk_stats().body_inline - i0;
+    }
+
     /* -- 9. the loader is replaced while lookups wait for an answer (fetch_adopt()): a lookup that waits for the answer is asked again, in mode 2 until the new loader's HELLO says it has the body; one whose body is on its
      *       way is asked again as the fetch of its zone; one whose body was not wanted (LKS_SKIP) has nothing to wait for and is over */
     {
@@ -7781,7 +7830,7 @@ static int run_lookup_body(const char *dir) {
         const store_lookup_t ls = lk_stats();
         printf("  (lookups: asked %llu, found %llu, none %llu, failed %llu, body_inline %llu, bad_body %llu, covered %llu, expired %llu)\n", (unsigned long long)ls.asked, (unsigned long long)ls.found,
                (unsigned long long)ls.none, (unsigned long long)ls.failed, (unsigned long long)ls.body_inline, (unsigned long long)ls.bad_body, (unsigned long long)ls.covered, (unsigned long long)ls.expired);
-        CHECK(ls.body_inline == 10 && ls.found == 14 && ls.in_flight == 0 && ls.pending == 0 && ls.shed == 4);
+        CHECK(ls.body_inline == 10 + late_inline && ls.found == 14 + late_found && ls.in_flight == 0 && ls.pending == 0 && ls.shed == 4);
     }
     printf("%d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
@@ -10769,6 +10818,75 @@ static void ku_cases(void) {
         }
         g_ing_fetch_timeout_ms = was;
     }
+    if (kc_case("late-changed", "the zone changes while its body is late: the newer version is asked for, not waited for, and the old body that comes after it is not taken")) {
+        const int64_t s = kc_new("lc.test.", 1), was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        db_reload_result_t rr;
+        g_ing_fetch_timeout_ms = 1000;
+        kc_pri("lc.test.", s, 2);
+        kc_req_t *const r1 = kc_want("lc.test.", 10000);
+        CHECK(r1 != NULL);
+        const int64_t t0 = mono_ms();
+        while (mono_ms() - t0 < 2500) kc_poll(50);                       /* (late after one second; nothing that can be read says so) */
+        (void)kc_reload_kind("lc.test.", s, 2, KDB_ZK_PRIMARY);
+        const bool late = kc_reload_result(&rr) && strstr(rr.text, "still") != NULL;
+        CHECK_MSG(late, "the body of lc.test. is not late ('%s'): the case shows nothing", rr.text);
+        g_ing_fetch_timeout_ms = was;
+        const int n = kc_count("lc.test.");
+        (void)kc_reload_kind("lc.test.", s, 3, KDB_ZK_PRIMARY);
+        for (const int64_t t = mono_ms(); mono_ms() - t < 10000 && kc_count("lc.test.") == n;) kc_poll(20);
+        CHECK_MSG(kc_count("lc.test.") == n + 1, "the zone changed while its body was late, and a reload: the newer version was asked for %d time(s) in 10 s (want 1)", kc_count("lc.test.") - n);
+        kc_req_t *const r2 = kc_open("lc.test.");
+        if (r1 && r2 && r2 != r1) {
+            kc_send_pri(r2, s, 3);
+            const bool have = kc_reload_result(&rr);
+            CHECK_MSG(have && rr.ok, "the reload: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+            CHECK_MSG(kw_stored("lc.test.", 3, 10000), "%s", kc_recstr("lc.test."));
+        } else {
+            (void)kc_reload_result(&rr);
+            CHECK_MSG(false, "the reload was answered '%s'", rr.text);
+        }
+        kc_send_pri(r1, s, 2);                                           /* (the old body, at last) */
+        for (const int64_t t = mono_ms(); mono_ms() - t < 1500;) kc_poll(50);      /* (a window) */
+        CHECK_MSG(kw_stored("lc.test.", 3, 5000) && kc_count("lc.test.") == n + 1, "the old body came last: %s, asked for %d more time(s) (want 0)", kc_recstr("lc.test."), kc_count("lc.test.") - n - 1);
+        CHECK(kc_scan_over(10000));
+        kc_change("lc.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("slow-one", "one zone takes three times as long as a request may wait, and the loader reads nothing else meanwhile: its database is not away")) {
+        enum { N = 12 };
+        char zn[N][32];
+        int64_t s[N];
+        const int64_t was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        for (int i = 0; i < N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "so%02d.test.", i);
+            s[i] = ++g_ksid;
+            kc_pri(zn[i], s[i], 1);
+        }
+        for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+        log_count("the database of view 'default' cannot be read");
+        g_ing_fetch_timeout_ms = 2000;
+        for (const int64_t t0 = mono_ms(); mono_ms() - t0 < 6000;) kc_poll(50);      /* (a window: the loader reads the first one) */
+        const int lines = atomic_load(&g_log_lines);
+        int again = -N;
+        for (int i = 0; i < N; i++) again += kc_count(zn[i]);
+        CHECK_MSG(lines == 0 && again == 0, "%d requests wait behind one that takes 6 s (2 s are late): %d line(s) that the database cannot be read (want 0), %d request(s) made again (want 0)", N - 1, lines, again);
+        int left = N;
+        for (const int64_t t1 = mono_ms(); left > 0 && mono_ms() - t1 < 60000;) {
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) kc_send_pri(r, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        g_ing_fetch_timeout_ms = was;
+        CHECK_MSG(left == 0, "the answers came: %d zones are not stored", left);
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+    }
     if (kc_case("db-silent", "a database that gives no answer at all is away like one that says so; a loader that is slow and answers is not")) {
         enum { N = 10 };
         const int64_t was = g_ing_fetch_timeout_ms;
@@ -12716,8 +12834,9 @@ static void kv_late(void) {
 
 /* phase 14: an unlogged first fill, and the pass of the database ends as one that is not complete, as it does while the name of a zone cannot be read: every pass ends so until somebody repairs the name.  The bodies
  * of the zones that it listed come unlogged; then the fill is over, although no pass ended complete.  One zone is refused and has no body: that is no reason to wait
- * either, and phase 15 is the same with a pass that is complete */
-static void ks_fill(bool complete) {
+ * either, and phase 15 is the same with a pass that is complete.  Phase 16: the pass of the view is complete, and the second view is never listed (its database cannot be opened) */
+static void ks_fill(bool complete, bool other) {
+    const int want = complete && !other ? 2 : 1;
     enum { N = 5 };
     char zn[N][32];
     int64_t s[N];
@@ -12745,14 +12864,14 @@ static void ks_fill(bool complete) {
     CHECK_MSG(ok && m.u.batch_result.n_deleted == 0, "the pass (complete %d): answered %d, deleted %u", complete, ok, ok ? (unsigned)m.u.batch_result.n_deleted : 0u);
     for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
     for (const int64_t t = mono_ms(); mono_ms() - t < 5000;) kc_poll(50);      /* (a window, longer than the bound of the test and two ticks: the bodies are on their way) */
-    CHECK_MSG(store_bulk(st) == (complete ? 2 : 1), "the bodies of the pass are on their way: store_bulk %d (want %d, the fill goes on without a journal)", store_bulk(st), complete ? 2 : 1);
+    CHECK_MSG(store_bulk(st) == want, "the bodies of the pass are on their way: store_bulk %d (want %d, the fill goes on without a journal)", store_bulk(st), want);
     kc_send_limit(kc_open(zn[N - 1]));                                   /* (refused) */
     const int left = kv_store(zn, s, N - 1, 1, NULL, 20000);
     CHECK_MSG(left == 0, "%d zones are not stored", left);
     const int64_t t0 = mono_ms();
     while (store_bulk(st) != 0 && mono_ms() - t0 < 20000) kc_poll(50);
     printf("    every zone that the pass listed is stored, one is refused: the unlogged fill %s after %lld ms\n", store_bulk(st) == 0 ? "ended" : "goes on", (long long)(mono_ms() - t0));
-    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after the zones were stored and one was refused (the pass was complete: %d)", (long long)(mono_ms() - t0), complete);
+    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after the zones were stored and one was refused (the pass was complete: %d, another view was never listed: %d)", (long long)(mono_ms() - t0), complete, other);
 }
 
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
@@ -12763,7 +12882,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     db_store_test_commit_hook = kt_commit_hook;                          /* (as that one) */
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
-    g_ktwo = phase == 12 || phase == 13;
+    g_ktwo = phase == 12 || phase == 13 || phase == 16;
     g_kbulk = phase >= 13;
     kc_start(dir, mode);
     if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase >= 13) kc_hello();
@@ -12785,7 +12904,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
         kv_fill();
         kv_late();
     }
-    else if (phase == 14 || phase == 15) ks_fill(phase == 15);
+    else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -13010,10 +13129,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[12] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 } };
-    for (int part = 0; part < 12; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
+    static const struct { int first, last; } ph_of[13] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 } };
+    for (int part = 0; part < 13; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
