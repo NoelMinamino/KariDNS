@@ -60,6 +60,9 @@ int  xfr_store_config_check(const server_config_t *cfg);
 void xfr_store_db_job_done(void);
 /* the stored `d` copy of (view, zone): its kind, the id of its settings and its identity; false: none (or not STORED, or not of a database kind) */
 bool xfr_store_db_copy(const char *view, const char *zone, int *kind, uint32_t *settings, uint64_t *identity);
+/* what the `d` copy of (view, zone) has: the data of the primary the zone was (no transfer came since), or the data of a transfer (also a copy that cannot be used or read: it is not known to be the older data) */
+enum { XFR_COPY_NONE = 0, XFR_COPY_PRIMARY, XFR_COPY_TRANSFER };
+int xfr_store_db_copy_state(const char *view, const char *zone);
 /* delete the `d` copy of (view, zone) when it is still the copy of this identity (the row went while the server was stopped) */
 void xfr_store_db_copy_drop(const char *view, const char *zone, uint64_t identity);
 /* restore the copy into a new entry of a database secondary before it is registered (the ingest thread; the entry's xfr_db_sid is set); true: installed */

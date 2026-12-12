@@ -569,8 +569,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A database primary that was not in memory stopped answering when it became a secondary** (#TBD): with the zone store, a zone whose `domains.type` changed from
   NATIVE / MASTER to SLAVE while it was only in the store was REFUSED (or got the NXDOMAIN of a zone above it) until the loader had sent its new settings, and was not
   answered after that until its first transfer; with the masters down that had no end, also after a restart. The zone now goes on answering with its data as a primary until the
-  secondary has a copy of it, and the secondary answers with that copy until its first transfer, also after a restart. Settings that cannot be used (no masters, an unknown key)
-  leave the zone the primary it was. Settings that arrive after the type was changed back, or after the zone was deleted, no longer make a secondary.
+  secondary has a copy of it, and the secondary answers with that copy until its first transfer, also after a restart, and also when a write of the zone store failed on the way.
+  Settings that cannot be used (no masters, an unknown key) leave the zone the primary it was; they are asked for again when the configuration or the zone changes, not all the
+  time. With the change log, settings that arrive after the type was changed back, or after the zone was deleted, no longer make a secondary (without it the loader's next pass
+  puts that right).
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone

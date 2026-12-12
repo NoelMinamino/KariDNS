@@ -182,6 +182,12 @@ typedef struct { char view[STORE_VIEW_NAME_MAX + 1]; char zone[STORE_NAME_MAX + 
 int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
+/* a zone whose new settings (primary -> secondary) were refused or wait for a time of their own: passed over by the scan until its record changes or it is let go */
+uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want);
+bool db_recon_held(uint32_t zid);
+void db_recon_unhold(uint32_t zid);
+void db_recon_unhold_zone(const char *view, const char *zone);
+bool db_recon_unhold_all(void);       /* true: there were some */
 /* the figures of the reconcile (karictl store / dbstatus) */
 typedef store_recon_t db_recon_status_t;        /* (dns_store_status.h: the report asks for it through a function) */
 void db_recon_status(db_recon_status_t *out);
@@ -226,10 +232,14 @@ void db_store_signer_commit(const char *view, const char *zone);
 /* after a body was dropped (installed = NULL), or installed for the stamp `installed`: the zone is wanted (its record is KNOWN or STALE and not refused; for an installed body only when the record has another stamp
  * than the body was asked for), and the scan of the wanted bodies has to ask for it again */
 bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *installed);
-/* a stored primary becomes a secondary: the zone is brought into memory for the copy of its data (1: it is, 0: there is no data, -1: not now), and, once the secondary is registered and its copy is stored, the
- * record becomes the memory of a secondary (false: it could not be written) */
-int db_store_bring(const char *view, const char *zone);
-bool db_store_secondary_done(const char *view, const char *zone, const db_stamp_t *want);
+/* a stored primary becomes a secondary (dns_db_store.c, "the order of the writes"): the zone is brought into memory for the copy of its data (1: it is, 0: there is no data that can be used, -1: not now); the record
+ * is marked before the commit and keeps the image (open), is a primary's again (undo), or loses the image once the secondary's copy is stored (done) */
+enum { HOS_NONE = 0, HOS_PRIMARY /* the record of a primary with its image */, HOS_KEPT /* the record of a secondary that still has the image of the primary it was */ };
+int db_store_handover_state(const char *view, const char *zone);
+int db_store_bring(const char *view, const char *zone, bool last);
+bool db_store_handover_open(const char *view, const char *zone, bool *made);
+bool db_store_handover_undo(const char *view, const char *zone);
+bool db_store_handover_done(const char *view, const char *zone);
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
 /* the writes of the record of a primary that becomes a secondary: so many of the next ones of a step fail (-EIO).  OPEN: the record is marked before the commit; DONE: it becomes the memory of a secondary; UNDO: it is a primary's again */

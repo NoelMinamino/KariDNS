@@ -90,6 +90,7 @@ void (*_Atomic xfr_store_test_restore_hook)(zone_db_entry_t *e);
 const char *_Atomic xfr_store_test_read_enomem;
 void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow_ms, ms, memory_order_relaxed); }
 void (*_Atomic xfr_store_test_pass_hook)(void);
+extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);      /* (dns_db_ingest.c) */
 _Atomic int xfr_store_test_put_fail;
 #endif
 
@@ -220,6 +221,19 @@ static bool zs_copy(zbits_t *out) {
   return out->nw == 0 || out->w != NULL;
 }
 
+/* a record of a database view that keeps the image of the primary it was (the process ended in the middle of the change): the ingest thread restores the secondary's copy, or makes the zone a primary again */
+static void ho_post(store_t *st, const store_zone_t *z) {
+  const char *view = store_view_name(st, z->view);
+  char zone[STORE_NAME_MAX + 2];
+  if (!view) return;
+  snprintf(zone, sizeof(zone), "%s.", z->name);
+  atomic_fetch_add_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
+  if (!db_ingest_xfr_restore_post(view, zone)) {
+    atomic_fetch_sub_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
+    atomic_store_explicit(&X.dbj_hold, true, memory_order_release);     /* (no memory: the zone waits for the loader) */
+  }
+}
+
 /* the only full scan (W7): the records of the reserved view, by zone id, in chunks (the read section is left between them) */
 static void zs_build(store_t *st, uint16_t vid) {
   uint32_t cur = 0;
@@ -229,6 +243,7 @@ static void zs_build(store_t *st, uint16_t vid) {
     store_read_lock();
     while (n < 4096 && (r = store_iter(st, &cur, &z)) != 0) {
       if (r == 1 && z.view == vid) zs_add(z.zid);
+      else if (r == 1 && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE)) ho_post(st, &z);
       n++;
     }
     store_read_unlock();
@@ -561,6 +576,10 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
   xinfo_t xi;
   if (!entry_info_now(e, &xi)) return;
   if (xi.db) xi.settings = db_store_settings_id_of(e);  /* (P3: may append the text to settings.dat once; outside any read section, no lock held) */
+  /* a zone of the database that was a primary (dns_db_store.c, "the order of the writes"): no copy while its record is the primary's, which a restart serves (the type was changed back: the copy would go at the
+   * restart); while the record keeps the image of the primary, no copy that a restart could not use (no id of its settings) */
+  const int hs = xi.db ? db_store_handover_state(zone_vname(e), e->domain) : HOS_NONE;
+  if (hs == HOS_PRIMARY || (hs == HOS_KEPT && xi.settings == 0)) return;
   if (outcome != XFR_OUT_NONE && store_bulk_pending(st)) {              /* (0.7: put off until the end of the unlogged fill is on disk, xs_unbulk(); the restore thread's pass writes it) */
     zone_x_t *const x = zone_x_need(e);                                  /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
     if (x) {
@@ -573,7 +592,10 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
   store_zone_t z;
   const bool have = rec_get(st, (uint16_t)vid, &xi, &z) == 0;
   bool wrote = false;
-  if (outcome == XFR_OUT_TRANSFERRED) {
+  if (hs == HOS_KEPT && outcome == XFR_OUT_FAILED &&
+      (!have || z.state != STORE_STATE_STORED || z.serial != atomic_load_explicit(&e->serial, memory_order_acquire))) {
+    wrote = put_image(st, (uint16_t)vid, e, &xi, attempt_at) == 0;      /* (the write of the primary's data failed, what is there is of an earlier life: made again with the masters down too) */
+  } else if (outcome == XFR_OUT_TRANSFERRED) {
     wrote = put_image(st, (uint16_t)vid, e, &xi, attempt_at) == 0;
   } else if (outcome == XFR_OUT_UPTODATE) {
     const uint32_t serial = atomic_load_explicit(&e->serial, memory_order_acquire);
@@ -622,6 +644,12 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
           atomic_fetch_add_explicit(&X.orphans_deleted, 1, memory_order_relaxed);
         }
       }
+    } else if (hs == HOS_KEPT) {                     /* the copy is there: the image of the primary goes (a failure: the next write of the copy, or a restart, does it) */
+#ifdef KARIDNS_UNIT_TEST
+      void (*dh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_handover_done_hook, memory_order_acquire);
+      if (dh) dh(e);
+#endif
+      (void)db_store_handover_done(zone_vname(e), e->domain);
     }
   }
 }
@@ -1346,6 +1374,22 @@ bool xfr_store_db_copy(const char *view, const char *zone, int *kind, uint32_t *
   *settings = z.settings;
   *identity = s.identity;
   return true;
+}
+
+int xfr_store_db_copy_state(const char *view, const char *zone) {
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  char k[XFR_KEY_MAX + 1];
+  const int kl = xfr_key_make(view, XFR_K_DB_SLAVE, zone, k, sizeof(k));
+  if (!st || vid < 0 || kl < 0) return XFR_COPY_NONE;
+  store_zone_t z;
+  store_read_lock();
+  const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+  const int r = zid == STORE_NONE ? -ENOENT : store_zone_get(st, zid, &z);
+  store_read_unlock();
+  if (zid == STORE_NONE) return XFR_COPY_NONE;
+  xfr_state_t s;
+  return r == 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && (s.flags & XFR_SF_ANY_SERIAL) ? XFR_COPY_PRIMARY : XFR_COPY_TRANSFER;
 }
 
 /* the `d` copy of (view, zone) is of no zone any more (4.4: the row was deleted, renamed or purged while the server was stopped): deleted when it is still the copy of that identity */

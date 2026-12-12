@@ -3559,8 +3559,6 @@ static bool config_view_names_in_view(const server_config_t *cfg, const char *vi
     return false;
 }
 
-/* does a zone of the configuration hide a DB zone of this name in this view? (D-PRIO: file, program, forward and
- * secondary zones all come from zone {} statements) */
 #ifdef KARIDNS_UNIT_TEST
 _Thread_local void (*dbreg_test_look_hook)(void);
 #endif
@@ -3569,6 +3567,8 @@ typedef struct {
     uint64_t gen;
     bool hides;
 } cfg_look_t;
+/* does a zone of the configuration hide a DB zone of this name in this view? (D-PRIO: file, program, forward and
+ * secondary zones all come from zone {} statements) */
 static cfg_look_t dbreg_config_look(const char *view, const char *name) {
     cfg_look_t l = { NULL, 0, false };
     rcu_aux_read_lock();
