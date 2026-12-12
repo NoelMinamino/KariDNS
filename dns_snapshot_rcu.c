@@ -4235,6 +4235,22 @@ static void commit_post_run(const commit_post_t *p) {
     if (p->peak) cache_peak_note();
 }
 
+/* An element of the heap directory leaves the registry (the lock is held; room in rv->removes was made if it is in the index or waits for it): it answers until the delta that takes it out of the index is
+ * published, as that of a zone that is deleted does (dbreg_delete()). */
+static void heap_elem_leave_locked(dbreg_view_t *rv, const char *view, dbreg_zone_t *z) {
+    const zone_db_entry_t *e = zdir_entry(z);
+    const bool defer = (z->flags & ZDIR_F_QUEUED) || zdir_lookup(dbreg_active_dir_locked(view), z->name) == z;
+    if (e) atomic_fetch_add_explicit(&g_gone_queries, zone_ctr_get(e, ZCTR_QUERIES), memory_order_relaxed);
+    dbreg_unlink(rv, z);
+    z->flags |= ZDIR_F_DELETED;
+    if (defer) {
+        rv->removes[rv->n_removes++] = z;
+        atomic_fetch_add_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
+    } else {
+        garb_elem(&g_garb, z);
+    }
+}
+
 /* The commit of an install or an attach of a store zone.  -2: the store did not take the zone (the caller registers it as a zone of the heap directory); -1 as dbreg_commit().
  * `*cold`: the zone was written to the store and is not kept in memory (the entry is freed here: a first fill that is over the limit).
  * locked: the caller holds the registry's lock, keeps it when this returns, and calls commit_post_run(post) after it has released it (an attach: dbreg_attach_store(), dbreg_attach_store_n()). */
@@ -4282,6 +4298,15 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
         if (!z || !(z->kind & ZDIR_K_STORED) || !dbreg_offered_still_locked(z, offered)) goto out;      /* (a summary, a delete or a new version came after the record was read; nothing is changed) */
         zid = z->zid;
     }
+    /* a secondary (or catalog consumer) of the database that becomes a primary: it is a zone of the heap directory, the primary is one of the store.  The primary gets an element of its own; the secondary's
+     * leaves the registry once nothing below can fail, and answers until the delta (a lookup asks the heap directory first). */
+    dbreg_zone_t *heap = NULL;
+    if (z && created && !offered && !(z->kind & ZDIR_K_STORED) && dbreg_entry_is_db_secondary(zdir_entry(z))) {
+        z->flags &= (uint16_t)~ZDIR_F_BUSY;
+        if (!dbreg_queue_reserve(&rv->removes, rv->n_removes, &rv->cap_removes)) goto out;      /* (room was made before the put, dbreg_commit_x(): only another delete in between can have taken it) */
+        heap = z;
+        z = NULL;
+    }
     if (zid == ZREF_NOZID && z && (z->kind & ZDIR_K_STORED)) zid = z->zid;        /* (the put failed above and the zone is in memory: the old record's id) */
     bool fresh = false;
     if (!z) {
@@ -4307,7 +4332,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     const uint32_t old_serial = cur ? zdir_serial(z) : had_rec ? prev.serial : zdir_serial(z);
     /* the first fill over the limit: the zone is in the store and is not attached (its data would only be taken out again) */
     const uint8_t cm = store_entry_settings(entry) ? store_entry_settings(entry)->ext.cache_mode : 0;
-    const bool cold = !offered && created && !cur && !had_rec && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);
+    const bool cold = !offered && created && !cur && !heap && !had_rec && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);
     if (cold) {
         if (fresh) store_elem_drop_locked(rv, z);
         else if (z->kind & ZDIR_K_STORED) store_elem_drop_locked(rv, z);      /* (a leftover element of an earlier fetch or attach) */
@@ -4353,6 +4378,10 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
         z->t_age = z->t_load;
     }
     zdir_elem_sync(z, entry);
+    if (heap) {
+        sold_drop_name_locked(rv, name);                     /* (the element of the store from before the zone was a secondary, when the delta of that change has not been published: it has the same zone id) */
+        heap_elem_leave_locked(rv, view, heap);
+    }
     if (pin_keep) z->flags |= ZDIR_F_PIN;                    /* (zdir_elem_sync() makes the flags again, from the entry and its settings: the pin of the failed put is not among them) */
     pin_charge_set_locked(z, entry);
     if (!sh) {
@@ -4422,14 +4451,20 @@ static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *e
 retry_store:
     if (dbdir() && store_zone_entry(entry)) {
         /* the zone goes to the store unless a zone of the heap directory has this name already (one that the store could not take earlier): that one stays as it is */
-        bool legacy = false;
+        bool legacy = false, was_sec = false, room = true;
         pthread_mutex_lock(&g_zone_db_rebuild_lock);
         dbreg_view_t *lrv = dbreg_view_get(view, false);
         dbreg_zone_t *lz = lrv ? dbreg_find(lrv, name, zdir_name_hash(name)) : NULL;
-        legacy = lz && !(lz->kind & ZDIR_K_STORED) && dbreg_zone_known(lz);
+        /* (a secondary of the database is in the heap directory because it is one: the primary it becomes goes to the store, and the secondary's element leaves, dbreg_commit_store()) */
+        was_sec = created && lz && !(lz->kind & ZDIR_K_STORED) && dbreg_entry_is_db_secondary(zdir_entry(lz));
+        if (was_sec) room = dbreg_queue_reserve(&lrv->removes, lrv->n_removes, &lrv->cap_removes);
+        legacy = lz && !(lz->kind & ZDIR_K_STORED) && dbreg_zone_known(lz) && !was_sec;
+        if (!room) lz->flags &= (uint16_t)~ZDIR_F_BUSY;
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+        if (!room) return -1;                                       /* (nothing changed: the secondary goes on) */
         if (!legacy) {
             int sr = dbreg_commit_store(view, name, entry, created, source_id, serial, digest, shadowed, NULL, false, NULL, NULL);
+            if (sr == 0 && was_sec) dbreg_db_secondary_gone();       /* (the GC of its copy: the primary is stored) */
             if (sr != -2) return sr;
 #ifdef KARIDNS_UNIT_TEST
             if (dbreg_test_store_fallback_hook) dbreg_test_store_fallback_hook(view, name);       /* (the window before the lock below: an attach or a detach of a test) */
@@ -4486,7 +4521,7 @@ retry_store:
          * element of the store is never taken by the heap directory (it would be queued in rv->adds while it is still in the attach table, and the store's detach or delete would free it
          * there).  The zone is registered as a new element of the heap directory (dbreg_add() puts it first in its chain: the registry finds it from here on); the element of the store leaves
          * the registry once nothing below can fail, and (review Low 1) stays in the attach table, answering with the old data, until the delta published the new element and the queries from before are over (rv->sold,
-         * sold_retire_locked()).  The record is not touched here: the reconcile made it the memory of a catalog consumer, and the ingest makes it that of a secondary after this commit (db_store_secondary_done()).  (EXTRA-1: a secondary gets a copy of the old data first,
+         * sold_retire_locked()).  The record is not touched here: the reconcile made it the memory of a catalog consumer, and the ingest makes it that of a secondary after this commit (db_store_handover_done()).  (EXTRA-1: a secondary gets a copy of the old data first,
          * dbreg_commit_handover(), so that the new element answers too.) */
         if (z->flags & ZDIR_F_QUEUED) {
             /* (round 3 review, L1) one that the queue holds (a bug) is not set aside: dbreg_pending_drop_view_locked() would retire it as a DELETED one of the store, and the drain of rv->sold
