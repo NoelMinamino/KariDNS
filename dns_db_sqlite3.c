@@ -1407,12 +1407,14 @@ static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err
     return ret;
 }
 
-/* (the conditions of col_dname() and of the NUL byte in col_text()) */
+/* (the conditions of col_dname(), of the NUL byte in col_text(), and of db_mgroup_name_why()) */
+_Static_assert(DB_MANIFEST_NAME_MAX == 1023, "the statements below");
+#define NAME_UNREADABLE "(typeof(name) <> 'text' OR instr(name, char(0)) > 0 OR length(CAST(name AS BLOB)) > 1023)"
 static int sq_unreadable_name(db_conn_t *c, int64_t id, int64_t *found) {
     *found = 0;
     sqlite3_stmt **slot = &c->st_uname[id == 0];
-    int ret = prep(c, slot, id == 0 ? "SELECT id FROM domains WHERE typeof(name) <> 'text' OR instr(name, char(0)) > 0 LIMIT 1"
-                                    : "SELECT id FROM domains WHERE id = ?1 AND (typeof(name) <> 'text' OR instr(name, char(0)) > 0)");
+    int ret = prep(c, slot, id == 0 ? "SELECT id FROM domains WHERE " NAME_UNREADABLE " LIMIT 1"
+                                    : "SELECT id FROM domains WHERE id = ?1 AND " NAME_UNREADABLE);
     if (ret != 0) return ret;
     sqlite3_stmt *st = *slot;
     rearm(st);

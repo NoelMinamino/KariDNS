@@ -487,6 +487,8 @@ typedef struct {
     unsigned n_noname;
     bool noname_more;                    /* ... and there were more than it holds */
     bool noname_owed;
+    /* every name could be read (one_unreadable(), a scan of `domains`) when the change log ended there and the file was this one: true until something is written.  pos 0: not known */
+    struct { uint64_t pos; dev_t dev; ino_t ino; time_t mtime; off_t size; } names_ok;
     /* what was said in the log of the zones whose rows have a cell that is no value: once for each zone and reason (st_bad_note()) */
     struct { int64_t id; uint32_t h; bool seen; } bad_said[VS_BAD_MAX];      /* (seen: by the pass that goes on, st_bad_sweep()) */
     unsigned n_bad_said;
@@ -611,6 +613,7 @@ typedef struct {
     bool verdict;                     /* errtext is what the database has: the zone is refused; false: it could not be read (ZONE_FAILED tag 6) */
     bool one_zone;                    /* not a fetch: the load reads one zone (a one-zone request) */
     bool one_found;                   /* ... and the database has a zone of that name (its mapping may give it to another view) */
+    const char *one_file;             /* ... the file of its source (NULL: none) */
     bool told;                        /* ... and errtext is the answer to it (the database was read), without being a verdict on the zone */
     bool nr_tag;                      /* fetch worker: the Backend takes ZONE_FAILED tag 6 */
     bool nr_sent;                     /* fetch worker: the last failure that was sent was no verdict */
@@ -2178,6 +2181,7 @@ static int send_simple_header(ctx_t *x);
 
 /* Write the result of one zone to the stream (the main thread only; this is where the counters and the inventory are
  * touched).  0, or -1 on a fatal error (output, memory). */
+static void lg_refused_forget(const char *zone);
 static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
     if (r->kind == ZR_FATAL) {
         x->oom = true;
@@ -2214,6 +2218,7 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
         }
         fw_unlock(x);
         x->n_zones++;
+        if (x->fetch && !zi->summary && zi->canon) lg_refused_forget(zi->canon);
         if (x->fb && zi->bidx) x->fb->done[zi->bidx - 1] = true;      /* (the zone is the answer of that request of a batch) */
         if (atomic_load_explicit(&g_debug, memory_order_relaxed) >= 2) {      /* 0.7 M3: what went to the Backend */
             char shown[210];
@@ -2288,7 +2293,7 @@ static int rec_cb(void *ud, int64_t did, const db_record_row_t *row) {
 
 static int send_hello(ctx_t *x, const char *driver_list, uint32_t pid);
 static int db_err_c(const db_driver_t *drv, db_conn_t *conn, char *errtext, size_t cap, int rc, const char *what);
-static void data_note(ctx_t *x, int rc);
+static int read_err(ctx_t *x, db_conn_t *conn, char *errtext, size_t cap, int rc, const char *what);
 
 enum { TK_FATAL = -1, TK_AGAIN = -2 };      /* a task returns 0, an EXIT_* status of a database error, TK_FATAL, or (the pool only) TK_AGAIN: read the source again */
 
@@ -2327,8 +2332,7 @@ static int run_group(wk_t *w, size_t a, size_t b) {
                 if (w->zmeta.oom || w->zext.oom) w->oom = true;
                 return TK_FATAL;
             }
-            data_note(w->x, rc);
-            return db_err_c(drv, w->conn, w->errtext, sizeof(w->errtext), rc, "reading the zone");
+            return read_err(w->x, w->conn, w->errtext, sizeof(w->errtext), rc, "reading the zone");
         }
         while (w->wi < w->wend)
             if (finish_pos(w) != 0) {
@@ -2383,8 +2387,7 @@ static int run_task(wk_t *w, size_t a, size_t b, bool bulk, bool all) {
                 if (w->zmeta.oom || w->zext.oom) w->oom = true;
                 return TK_FATAL;
             }
-            data_note(w->x, rc);
-            return db_err_c(drv, w->conn, w->errtext, sizeof(w->errtext), rc, "reading the zone");
+            return read_err(w->x, w->conn, w->errtext, sizeof(w->errtext), rc, "reading the zone");
         }
         if (finish_pos(w) != 0) return TK_FATAL;
     }
@@ -2805,24 +2808,26 @@ static void data_note(ctx_t *x, int rc) {
     if (rc == DB_ERR_DATA && (x->fetch ? !x->fb || x->fb->n == 1 : x->one_zone)) x->verdict = true;
 }
 
-/* A zone that a fetch worker refuses for a cell that is no value is named in the log with the table, the row and the column, once (of the last REF_SAID): the line is what an operator repairs the database with.
+/* A zone that a fetch worker refuses for a cell that is no value is named in the log with the table, the row and the column, once (of the last REF_SAID), and again when it was read well in between (lg_refused_forget()): the line is what an operator repairs the database with.
  * At most REF_LINES in REF_MS, as a damaged table can have a million such rows; the others are counted, and the count is said when the time is over (lg_refused_rest(), a worker that waits). */
 #define REF_SAID 256
 #define REF_LINES 20
 #define REF_MS 10000
 static pthread_mutex_t g_ref_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_ref_said[REF_SAID];
+static struct { uint32_t h, z; } g_ref_said[REF_SAID];      /* the hash of the zone and the reason (0: free), of the zone */
+static _Atomic unsigned g_ref_used;      /* the places of it that are taken */
 static unsigned g_ref_at, g_ref_n;
 static int64_t g_ref_ms;
 static _Atomic unsigned g_ref_rest;
 static uint32_t st_text_hash(const char *s);
 static void lg_refused(const char *zone, const char *why) {
-    uint32_t h = st_text_hash(why) * 31u ^ st_text_hash(zone);
+    const uint32_t z = st_text_hash(zone);
+    uint32_t h = st_text_hash(why) * 31u ^ z;
     if (h == 0) h = 1;
     const int64_t now = dns_mono_ms();
     bool say = true;
     pthread_mutex_lock(&g_ref_lock);
-    for (unsigned i = 0; i < REF_SAID && say; i++) say = g_ref_said[i] != h;
+    for (unsigned i = 0; i < REF_SAID && say; i++) say = g_ref_said[i].h != h;
     if (say) {
         if (g_ref_n == 0 || now - g_ref_ms >= REF_MS) {
             g_ref_ms = now;
@@ -2830,7 +2835,10 @@ static void lg_refused(const char *zone, const char *why) {
         }
         if (g_ref_n < REF_LINES) {
             g_ref_n++;
-            g_ref_said[g_ref_at++ % REF_SAID] = h;
+            const unsigned at = g_ref_at++ % REF_SAID;
+            if (g_ref_said[at].h == 0) atomic_fetch_add(&g_ref_used, 1);
+            g_ref_said[at].h = h;
+            g_ref_said[at].z = z;
         } else {
             atomic_fetch_add(&g_ref_rest, 1);
             say = false;
@@ -2839,6 +2847,18 @@ static void lg_refused(const char *zone, const char *why) {
     pthread_mutex_unlock(&g_ref_lock);
     if (say) lg(LOG_ERR, "zone '%s' is refused: %s", zone, why);
     else lgd(2, "zone '%s' is refused: %s", zone, why);
+}
+/* the zone was read and is good: the next refusal is said, the same one too */
+static void lg_refused_forget(const char *zone) {
+    if (atomic_load(&g_ref_used) == 0) return;
+    const uint32_t z = st_text_hash(zone);
+    pthread_mutex_lock(&g_ref_lock);
+    for (unsigned i = 0; i < REF_SAID; i++)
+        if (g_ref_said[i].h != 0 && g_ref_said[i].z == z) {
+            g_ref_said[i].h = 0;
+            atomic_fetch_sub(&g_ref_used, 1);
+        }
+    pthread_mutex_unlock(&g_ref_lock);
 }
 /* the count of those that were not named, when it is time */
 static void lg_refused_rest(void) {
@@ -2849,19 +2869,21 @@ static void lg_refused_rest(void) {
     if (n) lg(LOG_ERR, "%u more zone(s) are refused for a cell that is no value (`karictl dbstatus <zone>` says which one it is)", n);
 }
 
-static int db_err(ctx_t *x, int rc, const char *what) {
+/* A read of x failed on conn (its own connection, or that of the reader of the zones: run_task()); the reason goes to errtext.  Every read of a fetch comes here, so that a verdict is one line, whichever statement met the cell */
+static int read_err(ctx_t *x, db_conn_t *conn, char *errtext, size_t cap, int rc, const char *what) {
     data_note(x, rc);
-    if (rc == DB_ERR_DATA && x->fetch && x->conn) {
-        const char *m = x->drv->errmsg(x->conn);
+    if (rc == DB_ERR_DATA && x->fetch && conn) {
+        const char *m = x->drv->errmsg(conn);
         if (x->verdict) lg_refused(x->fetch_name[0] ? x->fetch_name : "?", m);
         else lgd(2, "%s: %s (a read of several zones: they are read one by one)", what, m);
         char shown[200];
         clean_reason(m, shown, sizeof(shown));
-        snprintf(x->errtext, sizeof(x->errtext), "%s: %s", what, shown);
+        snprintf(errtext, cap, "%s: %s", what, shown);
         return EXIT_ERROR;
     }
-    return db_err_c(x->drv, x->conn, x->errtext, sizeof(x->errtext), rc, what);
+    return db_err_c(x->drv, conn, errtext, cap, rc, what);
 }
+static int db_err(ctx_t *x, int rc, const char *what) { return read_err(x, x->conn, x->errtext, sizeof(x->errtext), rc, what); }
 
 /* Forget the lists of the previous view (zones, metadata, keys).  The context keeps them after a run so that the owner
  * (main(), a test) can look at them; the next run starts empty. */
@@ -4927,8 +4949,21 @@ static int one_unreadable(ctx_t *x, const char *zone, int64_t id) {
     int64_t f = 0;
     if (x->one_found) return 0;
     if (x->drv->unreadable_name) {
+        /* (any: a scan, in the thread that does everything else too.  Its answer "none" holds until the database changes, so that a script that reloads a thousand zones that are gone makes one scan) */
+        uint64_t pos = 0;
+        struct stat sb;
+        const bool key = id == 0 && x->one_file && x->drv->changes_max && stat(x->one_file, &sb) == 0 && x->drv->changes_max(x->conn, &pos) == 0 && pos != 0;
+        if (key && vs->names_ok.pos == pos && vs->names_ok.dev == sb.st_dev && vs->names_ok.ino == sb.st_ino && vs->names_ok.mtime == sb.st_mtime && vs->names_ok.size == sb.st_size) return 0;
         const int rc = x->drv->unreadable_name(x->conn, id, &f);
         if (rc != 0) return db_err(x, rc, "looking for a domain whose name is no value");
+        if (id == 0) vs->names_ok.pos = 0;
+        if (key && f == 0) {
+            vs->names_ok.pos = pos;
+            vs->names_ok.dev = sb.st_dev;
+            vs->names_ok.ino = sb.st_ino;
+            vs->names_ok.mtime = sb.st_mtime;
+            vs->names_ok.size = sb.st_size;
+        }
     } else if (vs->n_noname && st_noname_left(x, vs)) {
         for (unsigned i = 0; i < vs->n_noname && f == 0; i++)
             if (id == 0 || vs->noname[i] == id) f = vs->noname[i];
@@ -5445,7 +5480,7 @@ static int lookup_pick(ctx_t *x, const db_schema_info_t *si, const char *const *
             if (zinfo_type_bad(z)) {                          /* (the closest zone: no answer for this name, and the other names of the batch are asked for one by one) */
                 data_note(x, DB_ERR_DATA);
                 clean_reason(z->bad, x->errtext, sizeof(x->errtext));
-                if (x->verdict) lg_refused(z->name, z->bad);
+                if (x->verdict) lg_refused(z->canon, z->bad);
                 ret = EXIT_ERROR;
                 goto out;
             }
@@ -5719,6 +5754,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
         goto out_snap;
     }
     x->one_found = only_zone && x->nz > 0;
+    x->one_file = src->database_file;
     if ((rc = apply_mapping(x, &si)) != 0) {
         status = rc;
         goto out_snap;

@@ -288,7 +288,7 @@ static struct {
   /* 0.7 fix 7 (the worker's attach): on only in MAP mode; what it did and why it did not */
   _Atomic bool nondb_writers;           /* 0.7: the configuration has secondary zones whose copies the store keeps: a first fill stays logged (db_recon_begin()) */
   _Atomic int64_t bulk_early_ms;        /* 0.7 first-fill latency: when the unlogged fill was begun at the start, before any pass (bulk_begin_early()); 0: not begun so, or a pass has begun since */
-  _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, or before every view had one, the first since the last time every view had a complete one (bulk_end_check()); 0: none did */
+  _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, or before every view had one, the first since the last time every view had a complete one, or the last that brought a view further (db_recon_end(), bulk_end_check()); 0: none did */
   _Atomic uint32_t dir_pending;         /* 0.7 fix 8: the views whose list of zones (the name index) is not complete: no valid cursor at the start, and no complete pass since; bit = the view's id in the store */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
@@ -4734,7 +4734,14 @@ done:;
   store_bulk_phase(st, passed ? STORE_BULK_PASSED : STORE_BULK_BODY);      /* (an unlogged fill: it ends when every view has had its complete pass and the bodies are in, bulk_end_check(); a pass after which that is not so keeps
                                                             * it for the next one, for a minute: it was not complete, or its sweep failed, or another view was never listed, as one whose database cannot be opened) */
   if (passed) atomic_store_explicit(&G.bulk_short_ms, 0, memory_order_relaxed);
-  else if (store_bulk(st) == 1 && atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) == 0) atomic_store_explicit(&G.bulk_short_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
+  else if (store_bulk(st) == 1) {
+    /* (the minute begins anew when a view's first pass ended, or a view had its first complete one: the next view may be listed only now.  Not at every pass: while a name cannot be read there is one at every change) */
+    static uint32_t ended, pend0;                           /* (the ends of the passes come one after the other) */
+    const uint32_t pend = atomic_load_explicit(&G.dir_pending, memory_order_acquire), me = vid >= 0 && vid < 32 ? 1u << vid : 0;
+    if (atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) == 0 || (me & ~ended) || (pend0 & ~pend)) atomic_store_explicit(&G.bulk_short_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
+    ended |= me;
+    pend0 = pend;
+  }
   rc_lock();
   RC.active = false;
   RC.s.duration_ms = out->duration_ms;

@@ -3358,7 +3358,7 @@ struct ing_dbv {
   uint32_t bad;                                          /* zones whose reads failed in a row, up to ING_DBV_BAD: bz[] has the hashes of their names (the lookups: 0) */
   uint32_t bz[ING_DBV_BAD];
   int64_t next_ms, since_ms;
-  int64_t ans_ms;                                        /* when the loader last read the database of the view for a request (or everything was tried again, later_release()) */
+  int64_t ans_ms;                                        /* when the loader last read the database of the view for a request, or sent data of a body (or everything was tried again, later_release()) */
   int64_t sil_ms, sil_last;                              /* the silence (dbv_late()): since when, and when a request was last found late in it; 0: none */
 };
 static struct ing_dbv *dbv_get(ing_t *g, const char *view, bool make) {
@@ -3535,7 +3535,7 @@ static void dbv_back(ing_t *g, struct ing_dbv *v) {
 static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad, const char *why);
 /* ... the loader did not answer in time.  That alone is no evidence, of however many requests: the loader says nothing while it reads a zone, and with one thread (loader-threads 1) the requests behind a zone of some
  * million records are all late together.  A database is silent (a host that lost its power, a firewall) when nothing has come from it for ING_DBV_SILENT times the time of a request, while requests for its zones
- * were out: then the view is away as with one that refuses.  (A zone of max-zone-records at its default, ten million, takes about half of that.)  The end of a probe without an answer is the end of the probe.  Without a loader nothing is said of
+ * were out: then the view is away as with one that refuses.  (The body of a zone begins to come when all of it was read: for a zone of max-zone-records at its default, ten million, about half of that.)  The end of a probe without an answer is the end of the probe.  Without a loader nothing is said of
  * the database, but a probe is over.  Called when a request becomes late, and for a late one at every look at the deadlines (again). */
 #define ING_DBV_SILENT 4
 static void dbv_late(ing_t *g, const ing_freq_t *r, bool again, const char *why) {
@@ -3550,6 +3550,14 @@ static void dbv_late(ing_t *g, const ing_freq_t *r, bool again, const char *why)
     silent = now - v->sil_ms >= ING_DBV_SILENT * tmo;
   }
   if (v->st == DBV_PROBE ? r->probe : silent && (v->st == DBV_TRY || v->st == DBV_OK)) dbv_away(g, v, silent, why);
+}
+/* a body of the view is coming: its database is read */
+static void dbv_seen(ing_t *g, const char *view) {
+  if (!g->store_proto || !dbdir()) return;
+  struct ing_dbv *const v = dbv_get(g, view, true);
+  if (!v) return;
+  v->ans_ms = dns_mono_ms();
+  v->sil_ms = 0;
 }
 /* a request is over: what it says of the database of its view */
 static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
@@ -4758,19 +4766,27 @@ static bool freq_outdated(const ing_freq_t *r) {
   int64_t sid;
   return r->late && r->st_valid && dbdir() && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && (now.gen != r->st.gen || now.time != r->st.time || now.np != r->st.np);
 }
-/* the request in flight for the zone in this mode (the whole zone, or its summary: the two do not stand in for each other, see fetch_issue()) */
+/* the request in flight for the zone in this mode (the whole zone, or its summary: the two do not stand in for each other, see fetch_issue()).  One outdated request does not count, so that the newer version is asked
+ * for beside it; two do: a zone that changes faster than it can be read had a request out for each change, each read by a worker, and the newest was the last.  The end of either starts the scan (fetch_complete()) */
 static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode) {
   if (g->nfreq == 0) return NULL;
   const uint32_t zh = dns_name_hash_ci(zone);
-  for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
-    if (g->freq[i].active && g->freq[i].zh == zh && g->freq[i].view == view && g->freq[i].mode == mode && domain_names_match_ci(g->freq[i].zone, zone) && !freq_outdated(&g->freq[i])) return &g->freq[i];
-  return NULL;
+  ing_freq_t *old = NULL, *last = NULL;
+  for (uint32_t i = 0; i < ING_FETCH_MAX; i++) {
+    ing_freq_t *const r = &g->freq[i];
+    if (!r->active || r->zh != zh || r->view != view || r->mode != mode || !domain_names_match_ci(r->zone, zone)) continue;
+    if (!freq_outdated(r)) return r;
+    if (old) last = r;
+    else old = r;
+  }
+  return last;
 }
-/* 0.7 first-fill latency (review #279, 1): a request of the whole zone that is not a body of the fill, on its way for the zone of r (a query's own request, which does not join the fill's body) */
+/* 0.7 first-fill latency (review #279, 1): a request of the whole zone that is not a body of the fill, on its way for the zone of r (a query's own request, which does not join the fill's body); for a late r also one of the
+ * fill that is for the version of now */
 static bool fetch_other_full(ing_t *g, const ing_freq_t *r) {
   for (uint32_t i = 0; i < ING_FETCH_MAX; i++) {
     const ing_freq_t *e = &g->freq[i];
-    if (e != r && e->active && !e->bulk && e->zh == r->zh && e->view == r->view && e->mode == KDB_FETCH_FULL && domain_names_match_ci(e->zone, r->zone)) return true;
+    if (e != r && e->active && (!e->bulk || r->late) && e->zh == r->zh && e->view == r->view && e->mode == KDB_FETCH_FULL && domain_names_match_ci(e->zone, r->zone) && (!e->bulk || !freq_outdated(e))) return true;
   }
   return false;
 }
@@ -5236,11 +5252,11 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     }
   }
   if (!ok && !waits && done.bulk && done.nonstore && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);      /* (the scan asks for it once more; not for one that is on the list, whose answer is the end of it) */
-  if (!waits && (done.dropped || (ok && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
+  if (!waits && (done.dropped || ((ok || done.loader_failed) && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
     /* 0.7 M6: the body was dropped (job_execute(): it was for another stamp than the record has now, or the zone was changed since).  The scan of the wanted bodies skipped the zone while this fetch was in
      * flight, and nothing else would ask for it again: the record would stay STALE (or KNOWN) and the old image would be served for ever.  A record that is still wanted starts the scan again.  The same for a body that was installed while the database changed the zone again (the ingest thread recorded the new stamp after the install, db_store_commit_begin()):
      * the record has another stamp than the body was asked for, and the scan skipped the zone for the same reason. */
-    const db_stamp_t got = { done.st.gen, done.st.time, done.got_np };
+    const db_stamp_t got = { done.st.gen, done.st.time, ok ? done.got_np : done.st.np };      /* (refused by the loader: the version that was asked for is not asked for again, one that came since is) */
     if (db_store_wanted_again(done.view_name, done.zone, done.st_valid ? &done.st : NULL, done.dropped ? NULL : &got)) bulk_kick(g);
   }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
@@ -5289,7 +5305,7 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   ing_freq_t *e = fetch_find_zone(g, view, zone, KDB_FETCH_FULL);
   if (e && e->late) {                                    /* (nothing waits for it any more, fetch_late(), and the loader reads nothing else of the first stream until this request is answered) */
     g->req_outcome = ROUT_FAILED;
-    snprintf(g->req_reason, sizeof(g->req_reason), "%s", "the loader is still reading the zone; its data is taken when it comes");
+    snprintf(g->req_reason, sizeof(g->req_reason), "%s", freq_outdated(e) ? "the loader is still reading older versions of the zone; the newest is asked for when one of them is over" : "the loader is still reading the zone; its data is taken when it comes");
     return;
   }
   if (e) {                                               /* already on its way (the scan or a query asked): the answer waits for that one */
@@ -5855,7 +5871,7 @@ static void fetch_issue(ing_t *g) {
     ing_freq_t *r = fetch_find_zone(g, (uint16_t)vi, q.zone, q.mode);
     /* 0.7 first-fill latency: a request of a query (or a transfer) does not join a body of the fill on its way: the loader reads the fill after every query (fq_pick(), karidns_dbloader.c),
      * so the query would wait behind the fill.  It makes its own request, of its priority; the body that comes second is dropped as unchanged (the version is the one the first installed) */
-    if (r && !(r->bulk && q.mode == KDB_FETCH_FULL && q.prio == KDB_FETCH_PRIO_QUERY && !bulk && !warm)) continue;
+    if (r && (freq_outdated(r) || !(r->bulk && q.mode == KDB_FETCH_FULL && q.prio == KDB_FETCH_PRIO_QUERY && !bulk && !warm))) continue;      /* (outdated: two are out, fetch_find_zone()) */
     r = NULL;
     /* a worker that found the zone claimed asked without a claim (B2 M1): the claimed request is queued, and it takes the place and the token, starts the fetch and wakes every
      * worker (the completion), or fails them all (fetch_refuse()).  This request would be a second one for the same zone, so it is dropped. */
@@ -6285,6 +6301,7 @@ static void on_fetch_readable(ing_t *g) {
         return;
       }
       g->f_rx_ms = dns_mono_ms();
+      if (g->fcur && !g->fcur->unsolicited) dbv_seen(g, g->fcur->view_name);
       if (kdb_framer_feed(&g->ffr, g->frbuf, (size_t)n) != KDB_OK) {
         fetch_protocol_error(g, g->ffr.reason);
         return;
@@ -6309,6 +6326,7 @@ static void on_fetch_readable(ing_t *g) {
       handle_fetch_msg(g, &msg);
       if (fillmsg) g->fill_ns += dns_mono_ns() - tm0;
       if (g->fetch_fd < 0) return;
+      if (msg.type == KDB_T_ZONE_BEGIN && g->fcur && !g->fcur->unsolicited) dbv_seen(g, g->fcur->view_name);
       if (ing_yield(t0, ++handled)) {
         g->fresume = true;
         return;
@@ -6353,7 +6371,13 @@ static void hold_check(ing_t *g) {
   g->hold = false;
   atomic_store_explicit(&g_warm_done_ms, now - g->hold_start_ms, memory_order_relaxed);
   atomic_store_explicit(&g_warm_done, true, memory_order_release);
-  if (done)
+  uint32_t nlate = 0;                                    /* (they are waited for no longer, late_set()) */
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nqlate > 0; i++) nlate += g->freq[i].active && g->freq[i].hot && g->freq[i].late;
+  if (done && nlate)
+    syslog(LOG_INFO, "[DB] warm-before-serve: the hot list is read but for %u zone(s) that the loader takes long for (%llu zone(s) loaded, %llu failed); accepting queries after %lld ms", nlate,
+           (unsigned long long)atomic_load_explicit(&g_wl_loaded, memory_order_relaxed), (unsigned long long)atomic_load_explicit(&g_wl_failed, memory_order_relaxed),
+           (long long)(now - g->hold_start_ms));
+  else if (done)
     syslog(LOG_INFO, "[DB] warm-before-serve: the hot list is read (%llu zone(s) loaded, %llu failed); accepting queries after %lld ms",
            (unsigned long long)atomic_load_explicit(&g_wl_loaded, memory_order_relaxed), (unsigned long long)atomic_load_explicit(&g_wl_failed, memory_order_relaxed),
            (long long)(now - g->hold_start_ms));
