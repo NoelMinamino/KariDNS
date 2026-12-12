@@ -10279,7 +10279,7 @@ static void kc_late_cases(void) {
             printf("    %s, %s refused: asked for again %d time(s) in 13 s, the scan of the store on %d, %s, %s\n", zn, what, m, on, kc_str(a), kc_recstr(zn));
             CHECK_MSG(a == 81, "%s: %s (want 192.0.2.81)", zn, kc_str(a));
             CHECK_MSG(m == 0 && !on, "%s: %s refused is polled: asked for again %d time(s) in 13 s, the scan of the store on %d", zn, what, m, on);
-            if (i) continue;                                             /* (an image is what it is, whatever the configuration says) */
+            if (i) continue;                                             /* (this image is refused whatever the configuration says; one over a limit: the case `limit-raised`) */
             db_ingest_config_changed();
             kc_req_t *r2 = kc_want(zn, 10000);
             CHECK_MSG(r2 != NULL, "%s: not asked for again after a new configuration", zn);
@@ -11303,7 +11303,9 @@ static void kt_cases(void) {
         kc_pri("lr2.test.", s2, 3);
         kc_req_t *r1 = kc_want("lr1.test.", 10000), *r2 = kc_want("lr2.test.", 10000);
         CHECK(r1 && r2);
-        kc_send_pri_bad(r2, s2, 2);                                      /* (its settings name masters) */
+        if (!r1 || !r2) return;
+        r2->done = true;
+        send_bad_zone(g_kf[0], &g_ke, "lr2.test.", 2, r2->id, s2);      /* (no image of a zone: no configuration makes it right) */
         atomic_store_explicit(&g_config_db.active, &lcfg, memory_order_release);
         kc_send_pri(r1, s1, 2);
         for (int i = 0; i < 2000 && !(kc_rec("lr1.test.", &z) && (z.flags & STORE_F_REJECTED_NEW)); i++) usleep(5000);
