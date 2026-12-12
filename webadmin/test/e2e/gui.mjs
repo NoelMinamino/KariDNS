@@ -31,6 +31,26 @@ async function api(method, p, body) {
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
 const code = (secret, step) => hotp(base32Decode(secret), step);
+// A login session of the administrator over the API, for the fixtures that a token may not make (R4-2, review of 2026-12-11: making principals needs a session).  Its code is
+// of a step after the last one used (a code is good once), and inside the window the service accepts: it waits for the next step when it has to.
+async function adminSession() {
+  for (let i = 0; i < 20; i++) {
+    const now = totpStep(Date.now() / 1000);
+    const step = Math.max(now, S.used + 1);
+    if (step > now + 1) { await sleep(2000); continue; }
+    const res = await fetch(`${BASE}/api/v1/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user: 'admin', password: process.env.GUI_ADMIN_PASSWORD, totp: code(S.secret, step) }) });
+    const body = await res.json();
+    must(res.status === 200, `the administrator's API login: ${res.status} ${JSON.stringify(body)}`);
+    S.used = step;
+    const cookie = /karidns_session=([^;]+)/.exec(res.headers.get('set-cookie'))[1];
+    return async (method, p, b2) => {
+      const r = await fetch(`${BASE}/api/v1${p}`, { method, headers: { Cookie: `karidns_session=${cookie}`, 'X-KariDNS-CSRF': body.csrf, Origin: BASE, ...(b2 ? { 'Content-Type': 'application/json' } : {}) }, body: b2 ? JSON.stringify(b2) : undefined });
+      const text = await r.text();
+      return { status: r.status, body: text ? JSON.parse(text) : null };
+    };
+  }
+  throw new Failed('no TOTP step for the administrator\'s API login');
+}
 
 // ---- the browser
 const started = await startBrowser({ driver: process.env.GUI_GECKODRIVER, firefox: process.env.GUI_FIREFOX, dir: DIR, port: Number(process.env.GUI_DRIVER_PORT ?? 4444) }).catch((e) => {
@@ -81,7 +101,7 @@ async function scenario(name, fn) {
   }
 }
 
-const S = { secret: null, step: 0 };
+const S = { secret: null, step: 0, used: 0 };
 let exitCode = 0;
 try {
   // ------------------------------------------------------------------------------------------------------------------------------------------ the page
@@ -119,6 +139,11 @@ try {
     await click('Sign in');
     await waitH1(/^Set up two-step verification$/);
     must(!(await b.exists('nav')), 'a menu is offered before the second step');
+    // R4-3: the password again before the key is made
+    must(!(await b.exists('svg.qr')), 'the key is shown before the password was asked for');
+    await labelsOk('enrolment: the password');
+    await fill('password', process.env.GUI_ADMIN_PASSWORD);
+    await click('Continue');
     const qr = await b.waitCss('svg.qr');
     must(await qr.displayed(), 'no QR code');
     const dims = await b.exec(() => { const s = document.querySelector('svg.qr'); const r = s.getBoundingClientRect(); return { w: r.width, h: r.height, path: s.querySelector('path').getAttribute('d').length, fill: getComputedStyle(s.querySelector('path')).fill }; });
@@ -162,6 +187,7 @@ try {
     await labelsOk('account');
     must(/must use two-step verification/.test(await bodyText()), 'a global master may switch TOTP off');
     await fill('name', 'fixtures', 'form:has(input[name=days])');
+    await fill('password', process.env.GUI_ADMIN_PASSWORD, 'form:has(input[name=days])');
     await click('Make the token');
     const tok = await b.waitCss('code.token');
     token = (await tok.text()).trim();
@@ -191,16 +217,19 @@ try {
     await (await b.$('input[name=totp]')).type(code(S.secret, S.step + 1));
     await click('Sign in');
     await waitH1(/^Welcome, /);
+    S.used = S.step + 1;
     await logout();
   });
 
   // ------------------------------------------------------------------------------------------------------------------------------------------ users made through the API
   console.log('-- the account of a user without TOTP: password, sessions, tabs, the keyboard');
-  await scenario('fixtures: two users made with the token', async () => {
+  await scenario('fixtures: two users made with a session of the administrator (a token may not make principals: R4-2)', async () => {
+    eq((await api('POST', '/principals', { kind: 'user', name: 'nope', password: 'golf hotel india 56' })).body.type, 'urn:karidns:api:session-only', 'the token is refused');
+    const adm = await adminSession();
     for (const p of [
       { kind: 'user', name: 'dom', display_name: 'Dora Domain', password: 'alpha bravo charlie 12' },
       { kind: 'user', name: 'evil', display_name: '<img src=x onerror="window.__xss=1">‮revo', email: '<script>window.__xss=2</script>@example.test', password: 'delta echo foxtrot 34' },
-    ]) eq((await api('POST', '/principals', p)).status, 201, `making ${p.name}`);
+    ]) eq((await adm('POST', '/principals', p)).status, 201, `making ${p.name}`);
   });
 
   await scenario('the keyboard alone signs in and signs out', async () => {
@@ -276,6 +305,7 @@ try {
     await waitH1(/^Your account$/);
     await fill('name', 'ci', 'form:has(input[name=days])');
     await fill('days', '5', 'form:has(input[name=days])');
+    await fill('password', 'a long enough new password', 'form:has(input[name=days])');
     await click('Make the token');
     const t = (await (await b.waitCss('code.token')).text()).trim();
     eq((await fetch(`${BASE}/api/v1/principals`, { headers: { Authorization: `Bearer ${t}` } })).status, 200, 'the new token');

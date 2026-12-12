@@ -3292,9 +3292,16 @@ static int build_nsec3_index(zone_arena_t *arena) {
 
 static const nsec3_chain_t *zone_find_nsec3_chain_params(const zone_arena_t *arena, uint8_t alg, uint16_t it, const char *salt) {
   if (!arena || !salt) return NULL;
-  for (size_t i = 0; i < arena->nsec3_chain_count; i++) {
-    const nsec3_chain_t *ch = &arena->nsec3_chains[i];
-    if (cmp_nsec3_params(ch->algorithm, ch->iterations, ch->salt, alg, it, salt) == 0) return ch;
+  /* R3-Z1 (review of 2026-12-11): the chains are in the order of cmp_nsec3_params() (build_nsec3_index() sorts the entries by it and cuts them there), so a
+   * binary search; one scan for each NSEC3PARAM RR (select_nsec3_params(), the lint) was parameter sets x NSEC3PARAMs */
+  size_t lo = 0, hi = arena->nsec3_chain_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const nsec3_chain_t *ch = &arena->nsec3_chains[mid];
+    int c = cmp_nsec3_params(ch->algorithm, ch->iterations, ch->salt, alg, it, salt);
+    if (c == 0) return ch;
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
   }
   return NULL;
 }
@@ -3421,52 +3428,84 @@ static void select_nsec3_params(zone_arena_t *arena) {
  * time stamp, $LOCATION / $ECS-SUBNET tag) keeps the TTL it was written with, also when an unrestricted RR of the same name and
  * type exists (tinydns serves each record with its own TTL).  A zone without such RRs is unchanged.
  * RFC 4035 s2.2: RRSIG TTL aligned to the covered RRset (post phase-1) TTL. */
+/* R3-Z1 (review of 2026-12-11): the RRsets are found through a table of their own, keyed by owner + type (+ visibility), not by walking the
+ * name's hash chain once per RRset: all records of an owner share one chain, so N RRsets (or N visibility classes, or N RRSIGs of one owner)
+ * cost N^2 string compares.  Open addressing; the slot holds the index of the first (lowest) record of the group, as records are added in
+ * order.  `tab` has a power-of-two size above twice the record count, so a probe always ends.  find (add < 0) or find-or-add (add = index). */
+static int ttl_group_probe(int *tab, size_t mask, const zone_arena_t *arena, const char *name, uint16_t type, const dns_record_t *vis, int add) {
+  uint32_t h = (calc_fnv1a_str(name) ^ type) * 16777619u;
+  if (vis) {
+    h = (h ^ (uint8_t)vis->tinydns_loc[0]) * 16777619u;
+    h = (h ^ (uint8_t)vis->tinydns_loc[1]) * 16777619u;
+    h = (h ^ (uint32_t)vis->tinydns_ttd ^ (uint32_t)((uint64_t)vis->tinydns_ttd >> 32) ^ (vis->tinydns_ttl_countdown ? 0x9e3779b9u : 0)) * 16777619u;
+    h = (h ^ (vis->bind_location_tag ? calc_fnv1a_str(vis->bind_location_tag) : 0x51u)) * 16777619u;
+    h = (h ^ (vis->ecs_subnet_tag ? calc_fnv1a_str(vis->ecs_subnet_tag) : 0xa7u)) * 16777619u;
+  }
+  for (size_t s = h & mask;; s = (s + 1) & mask) {
+    int e = tab[s];
+    if (e < 0) {
+      if (add >= 0) tab[s] = add;
+      return add;
+    }
+    const dns_record_t *o = &arena->records[e];
+    if (o->type_code == type && strcasecmp(o->name, name) == 0 && (!vis || dns_record_same_visibility(o, vis))) return e;
+  }
+}
+
 static void harmonize_rrset_ttls(zone_arena_t *arena) {
   if (!arena->hash_table || arena->hash_size == 0 || arena->count == 0) return;
 
-  bool *processed = calloc(arena->count, sizeof(bool));
-  if (!processed) return; /* OOM: skip normalization safely */
+  size_t tab_size = next_pow2(arena->count * 2), tab_mask = tab_size - 1;
+  int *tab = malloc(sizeof(int) * tab_size);
+  int *rep = malloc(sizeof(int) * arena->count);               /* first record of the group of record i, -1 = not in a group */
+  uint32_t *gmin = malloc(sizeof(uint32_t) * arena->count);    /* the lowest TTL of the group, at the index of its first record */
+  if (!tab || !rep || !gmin) { /* OOM: skip normalization safely (the load goes on with the TTLs as written) */
+    /* log only: what the server serves is not normalized (RFC 2181 s5.2), and nothing else says so */
+    syslog(LOG_ERR, "[Zone] harmonize_rrset_ttls: out of memory for %zu records: the TTLs of the RRsets are not normalized", arena->count);
+    free(tab);
+    free(rep);
+    free(gmin);
+    return;
+  }
 
-  /* Phase 1: Non-RRSIG records - group by owner+type, normalize to min TTL */
+  /* Phase 1: Non-RRSIG records - group by owner+type+visibility, normalize to min TTL */
+  size_t nrrsig = 0;
+  for (size_t i = 0; i < tab_size; i++)
+    tab[i] = -1;
   for (size_t i = 0; i < arena->count; i++) {
-    if (processed[i]) continue;
     dns_record_t *ri = &arena->records[i];
-    if (!ri->name || ri->type_code == 46) continue;
-
-    uint32_t hash = calc_fnv1a_str(ri->name);
-    size_t idx = hash & (arena->hash_size - 1);
-
-    uint32_t min_ttl = ri->ttl_value;
-    for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
-      if ((size_t)j == i) continue;
-      dns_record_t *rj = &arena->records[j];
-      if (rj->type_code != ri->type_code || !rj->name) continue;
-      if (strcasecmp(rj->name, ri->name) != 0) continue;
-      if (!dns_record_same_visibility(rj, ri)) continue;
-      if (rj->ttl_value < min_ttl) min_ttl = rj->ttl_value;
+    if (!ri->name || ri->type_code == 46) {
+      rep[i] = -1;
+      if (ri->name) nrrsig++;
+      continue;
     }
-
-    if (ri->ttl_value != min_ttl) {
+    int g = ttl_group_probe(tab, tab_mask, arena, ri->name, ri->type_code, ri, (int)i);
+    rep[i] = g;
+    if ((size_t)g == i || ri->ttl_value < gmin[g]) gmin[g] = ri->ttl_value;
+  }
+  for (size_t i = 0; i < arena->count; i++) {
+    if (rep[i] < 0) continue;
+    dns_record_t *ri = &arena->records[i];
+    uint32_t min_ttl = gmin[rep[i]];
+    if ((size_t)rep[i] == i && ri->ttl_value != min_ttl) {   /* (once for the group, at its first record) */
       /* log only: the lint reports zone.ttl.inconsistent */
       syslog(LOG_WARNING, "[Zone] RRset '%s' type %u: inconsistent TTLs normalized to %u (RFC 2181 s5.2)",
              ri->name, ri->type_code, min_ttl);
     }
     ri->ttl_value = min_ttl;
-    processed[i] = true;
-
-    for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
-      if ((size_t)j == i || processed[j]) continue;
-      dns_record_t *rj = &arena->records[j];
-      if (rj->type_code != ri->type_code || !rj->name) continue;
-      if (strcasecmp(rj->name, ri->name) != 0) continue;
-      if (!dns_record_same_visibility(rj, ri)) continue;
-      rj->ttl_value = min_ttl;
-      processed[j] = true;
-    }
   }
+  free(rep);
+  free(gmin);
 
-  /* Phase 2: RRSIG records - align TTL to the covered RRset's (normalized) TTL */
-  for (size_t i = 0; i < arena->count; i++) {
+  /* Phase 2: RRSIG records - align TTL to the covered RRset's (normalized) TTL.  The RRset is the first record of the owner and the covered
+   * type, whatever its visibility.  A zone without RRSIGs (most are) needs no table. */
+  for (size_t i = 0; nrrsig && i < tab_size; i++)
+    tab[i] = -1;
+  for (size_t i = 0; nrrsig && i < arena->count; i++) {
+    const dns_record_t *ri = &arena->records[i];
+    if (ri->name) (void)ttl_group_probe(tab, tab_mask, arena, ri->name, ri->type_code, NULL, (int)i);
+  }
+  for (size_t i = 0; nrrsig && i < arena->count; i++) {
     dns_record_t *ri = &arena->records[i];
     if (!ri->name || ri->type_code != 46) continue;
 
@@ -3478,23 +3517,18 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
     }
     if (covered == 0) continue; /* unknown covered type: skip */
 
-    uint32_t hash = calc_fnv1a_str(ri->name);
-    size_t idx = hash & (arena->hash_size - 1);
-    for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
-      dns_record_t *rj = &arena->records[j];
-      if (rj->type_code != covered || !rj->name) continue;
-      if (strcasecmp(rj->name, ri->name) != 0) continue;
-      if (ri->ttl_value != rj->ttl_value) {
-        /* log only: what the server does at load time; karicheck does not report it */
-        syslog(LOG_WARNING, "[Zone] RRSIG covering type %u at '%s': TTL %u adjusted to %u (RFC 4035 s2.2)",
-               covered, ri->name, ri->ttl_value, rj->ttl_value);
-      }
-      ri->ttl_value = rj->ttl_value;
-      break;
+    int j = ttl_group_probe(tab, tab_mask, arena, ri->name, covered, NULL, -1);
+    if (j < 0) continue;
+    const dns_record_t *rj = &arena->records[j];
+    if (ri->ttl_value != rj->ttl_value) {
+      /* log only: what the server does at load time; karicheck does not report it */
+      syslog(LOG_WARNING, "[Zone] RRSIG covering type %u at '%s': TTL %u adjusted to %u (RFC 4035 s2.2)",
+             covered, ri->name, ri->ttl_value, rj->ttl_value);
     }
+    ri->ttl_value = rj->ttl_value;
   }
 
-  free(processed);
+  free(tab);
 
   /* Sync the string ttl field to ttl_value for tools that re-export zone text */
   for (size_t i = 0; i < arena->count; i++) {
@@ -3618,19 +3652,51 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
   return 0;
 }
 
+/* RFC 6672 section 2.4: nothing may exist below a DNAME (a name whose ancestor owns a DNAME RR).
+ * R3-Z1 (review of 2026-12-11): the owners of the DNAME RRs are put in a set once and the ancestors of each record's owner are looked up in it
+ * (records x label depth).  Walking the hash chain of each ancestor instead rescans every RR of the ancestor's owner for every record below it
+ * (N apex TXT + N child names = N^2 compares, with no DNAME in the zone at all); a zone with no DNAME RR returns at once. */
 int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
   if (!arena || !arena->hash_table) return 0;
+  size_t ndname = 0;
   for (size_t i = 0; i < arena->count; i++) {
+    if (arena->records[i].name && arena->records[i].type_code == 39) ndname++;
+  }
+  if (ndname == 0) return 0;
+
+  size_t set_size = next_pow2(ndname * 2), set_mask = set_size - 1;
+  int *set = malloc(sizeof(int) * set_size);   /* index of a DNAME record per distinct owner, -1 = empty (open addressing) */
+  if (!set) {
+    if (err) {
+      err->error_message = "Out of memory checking for records under a DNAME (RFC 6672)";
+      err->error_offset = 0;
+      err->token_length = 0;
+      err->file_path = NULL;
+    }
+    return -1;
+  }
+  for (size_t i = 0; i < set_size; i++)
+    set[i] = -1;
+  for (size_t i = 0; i < arena->count; i++) {
+    const dns_record_t *rec = &arena->records[i];
+    if (!rec->name || rec->type_code != 39) continue;
+    size_t s = calc_fnv1a_str(rec->name) & set_mask;
+    while (set[s] >= 0 && strcasecmp(arena->records[set[s]].name, rec->name) != 0)
+      s = (s + 1) & set_mask;
+    if (set[s] < 0) set[s] = (int)i;   /* (an owner with several DNAME RRs is in the set once) */
+  }
+
+  int rc = 0;
+  for (size_t i = 0; i < arena->count && rc == 0; i++) {
     dns_record_t *rec = &arena->records[i];
     if (!rec->name) continue;
     const char *parent = rec->name;
     while ((parent = strchr_unescaped(parent, '.')) != NULL) {
       parent++;
       if (*parent == '\0') break;
-      uint32_t p_hash = calc_fnv1a_str(parent);
-      size_t p_idx = p_hash & (arena->hash_size - 1);
-      for (int j = arena->hash_table[p_idx]; j != -1; j = arena->records[j].next_record) {
-        if (arena->records[j].type_code == 39 && strcasecmp(arena->records[j].name, parent) == 0) {
+      size_t s = calc_fnv1a_str(parent) & set_mask;
+      while (set[s] >= 0) {
+        if (strcasecmp(arena->records[set[s]].name, parent) == 0) {
           if (err) {
             err->error_message = "Record exists under a DNAME (RFC 6672 violation)";
             // Approximate offset/length for error reporting if possible, else 0
@@ -3638,12 +3704,16 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
             err->token_length = 0;
             err->file_path = NULL;
           }
-          return -1;
+          rc = -1;
+          break;
         }
+        s = (s + 1) & set_mask;
       }
+      if (rc != 0) break;
     }
   }
-  return 0;
+  free(set);
+  return rc;
 }
 
 /* B9a (design 3.6b): the rules for PowerDNS's ALIAS (TYPE 65401) and LUA (TYPE 65402) records of CLASS IN.  Not the Extended AXFR

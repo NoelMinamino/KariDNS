@@ -302,10 +302,10 @@ check('/version has the record types and the settings of the GUI', ['A', 'MX', '
 // G6 on a user of its own (the sessions of the others are used below)
 const gu = (await mk('/principals', { kind: 'user', name: 'guiuser', password: 'Quartz-Lantern-9081' })).principal.id;
 const G1 = await login('guiuser', 'Quartz-Lantern-9081');
-const en = await G1('POST', '/auth/totp', { body: { action: 'enroll' } });
+const en = await G1('POST', '/auth/totp', { body: { action: 'enroll', password: 'Quartz-Lantern-9081' } });
 const nowMs = Date.now();
 const code = (b32, step) => hotp(base32Decode(b32), totpStep(nowMs / 1000) + step);
-const cf = await G1('POST', '/auth/totp', { body: { action: 'confirm', code: code(en.body.secret, 0) } });
+const cf = await G1('POST', '/auth/totp', { body: { action: 'confirm', code: code(en.body.secret, 0), password: 'Quartz-Lantern-9081' } });
 eq('a user enrols TOTP', [cf.status, cf.body.totp], [200, { enabled: true, enrollment_required: false }]);
 const noCode = await call('POST', '/auth/login', { body: { user: 'guiuser', password: 'Quartz-Lantern-9081' } });
 eq('...the login asks for the code', type(noCode), 'totp-required');

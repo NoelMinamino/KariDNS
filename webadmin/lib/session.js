@@ -25,13 +25,15 @@ export function cookieHeader(value, maxAgeSec, secure) {
   return `${COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age=${maxAgeSec}${secure ? '; Secure' : ''}`;
 }
 
-// a new session of a principal: the cookie value (the only time it exists in clear text on our side), the CSRF token, the row
-export async function newSession(app, tx, principalId, { totpOk, mfaOk = false, client }) {
+// a new session of a principal: the cookie value (the only time it exists in clear text on our side), the CSRF token, the row.  created_at is the time of the sign-in:
+// now for a login and a sign-in with a provider; a session that replaces another (the TOTP step, a TOTP confirmation, a password change) passes the sign-in time of the
+// one it replaces as signedInMs, so that replacing a session does not make a sign-in recent again (R4-3, R4-4: the 10 minutes of an account without a password)
+export async function newSession(app, tx, principalId, { totpOk, mfaOk = false, client, signedInMs }) {
   const value = randomToken(32);
   const token = csrfToken(value);
   const now = app.now();
   const expires = now + app.settings['session-max'] * 1000;
-  await S.createSession(tx, { idHash: sessionHash(value), principalId, csrfHash: csrfHash(token), createdMs: now, expiresMs: expires, totpOk, mfaOk, client: client.slice(0, 255) });
+  await S.createSession(tx, { idHash: sessionHash(value), principalId, csrfHash: csrfHash(token), createdMs: signedInMs ?? now, lastSeenMs: now, expiresMs: expires, totpOk, mfaOk, client: client.slice(0, 255) });
   return { value, csrf: token, expires };
 }
 
@@ -51,6 +53,10 @@ export const idleSeconds = (settings, choice) => (choice ? Math.min(settings['se
 
 // the cookie of a session that ends (a logout) is no longer one that worked lately
 export const forgetSession = (app, idHash) => app.recentAuth.delete(`s:${idHash.toString('hex')}`);
+
+// 403 session-only: what a token may not do, a login session may (routes.js sessionOnly, and the handlers whose refusal depends on the body: a grant or a membership that
+// gives global power, R4-2)
+export const sessionOnly = () => new ApiError(403, 'session-only', 'this needs a login session, not a token');
 
 const unauthenticated = (detail, code = 'unauthenticated') => new ApiError(401, code, detail, { headers: { 'WWW-Authenticate': 'Bearer realm="karidns"' } });
 
@@ -93,7 +99,7 @@ export async function authenticate(app, ctx, route) {
     if (!found || !found.principal || found.principal.disabled) throw failed();
     app.recentAuth.add(known);
     if (found.row.read_only && !SAFE.has(req.method)) throw new ApiError(403, 'read-only-token', 'this token can only read');
-    if (route.sessionOnly) throw new ApiError(403, 'session-only', 'this needs a login session, not a token');
+    if (route.sessionOnly) throw sessionOnly();
     ctx.auth = { kind: 'token', principal: found.principal, grants: found.grants, totpOk: true, readOnly: found.row.read_only, tokenId: t.id };
     app.background(() => app.backend.tx({ principal: found.principal.id, name: found.principal.name, write: true }, (tx) => S.touchToken(tx, t.id, now)));
     return;
@@ -125,7 +131,10 @@ export async function authenticate(app, ctx, route) {
   }
   const totpOk = found.row.totp_ok && !(found.owed && !found.row.mfa_ok);
   if (!totpOk && !route.preTotp) throw new ApiError(403, 'totp-required', 'this session has not done the TOTP step: enrol or confirm at /api/v1/auth/totp first');
-  ctx.auth = { kind: 'session', principal: found.principal, grants: found.grants, totpOk, readOnly: false, idHash, cookie, mfaOk: found.row.mfa_ok, csrf: csrfToken(cookie), sessionExpires: found.row.expires, idleChoice: found.idleChoice };
+  ctx.auth = {
+    kind: 'session', principal: found.principal, grants: found.grants, totpOk, readOnly: false, idHash, cookie, mfaOk: found.row.mfa_ok, csrf: csrfToken(cookie), sessionExpires: found.row.expires,
+    sessionCreated: found.row.created, idleChoice: found.idleChoice,
+  };
   // last_seen is written at most once a minute (every quarter of the idle time where that is short): the audit log ignores it, but the database is not asked on
   // every request.  The GUI ends its countdown that much early (ui/js/session.js leadTimes).
   if (found.row.last_seen + Math.min(60000, idleMs / 4) < now) {
