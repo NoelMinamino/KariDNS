@@ -4503,6 +4503,50 @@ static sqlite3 *un_db(const char *name, char *path, size_t cap, bool with_ext) {
     return db;
 }
 
+/* the driver, with the scans for a name that is no value counted */
+static int g_uname_scans;
+static int count_uname(db_conn_t *c, int64_t id, int64_t *found) {
+    g_uname_scans += id == 0;
+    return db_driver_sqlite3.unreadable_name(c, id, found);
+}
+
+/* the lines that name the refused zones: bounded, the others counted, and a zone that was good in between is named again */
+static void ref_reset(void) {
+    memset(g_ref_said, 0, sizeof(g_ref_said));
+    atomic_store(&g_ref_used, 0);
+    atomic_store(&g_ref_rest, 0);
+    g_ref_at = g_ref_n = 0;
+}
+static void test_refused_lines(void) {
+    printf("the lines of refused zones: at most %d in %d s, a line with the number of the others, and a zone that was repaired is named again\n", REF_LINES, REF_MS / 1000);
+    char cap[620], z[32];
+    snprintf(cap, sizeof(cap), "%s/ref.err", g_dir);
+    ref_reset();
+    ecap_begin(cap);
+    for (int i = 0; i < REF_LINES + 7; i++) {
+        snprintf(z, sizeof(z), "rf%d.test.", i);
+        lg_refused(z, "a cell");
+    }
+    lg_refused("rf0.test.", "a cell");                                   /* (said before: not one of the others) */
+    lg_refused_rest();                                                   /* (not yet) */
+    char *s = ecap_end(cap);
+    CHECK_MSG(s && cap_count(s, "is refused: a cell") == REF_LINES && cap_count(s, "more zone(s)") == 0, "%d zones refused: %d line(s) (want %d), %d of the others (want 0)", REF_LINES + 7, s ? cap_count(s, "is refused: a cell") : -1,
+              REF_LINES, s ? cap_count(s, "more zone(s)") : -1);
+    free(s);
+    g_ref_ms -= REF_MS;                                                  /* (the time is over) */
+    ecap_begin(cap);
+    lg_refused_rest();
+    lg_refused_rest();
+    lg_refused("rf1.test.", "a cell");
+    lg_refused_forget("rf1.test.");                                      /* (read well) */
+    lg_refused("rf1.test.", "a cell");
+    s = ecap_end(cap);
+    CHECK_MSG(s && cap_count(s, "7 more zone(s)") == 1 && cap_count(s, "more zone(s)") == 1, "the others: '%s' (want one line, 7 more)", s ? s : "");
+    CHECK_MSG(s && cap_count(s, "'rf1.test.' is refused") == 1, "a zone that was repaired and is refused again: %d line(s) (want 1)", s ? cap_count(s, "'rf1.test.' is refused") : -1);
+    free(s);
+    ref_reset();
+}
+
 /* a zone whose name cannot be read is not taken for deleted by a reload of one zone, whatever the loader has met before */
 static void test_unread_names(void) {
     printf("a name that is no value: a reload of one zone that is not found, more such names than the loader notes, a name that is a blob or NULL; more view rows than a manifest row carries\n");
@@ -4518,8 +4562,9 @@ static void test_unread_names(void) {
     int st = bc_load(&b, KDB_BATCH_STARTUP, false);
     CHECK_MSG(st == EXIT_OK && b.c.complete && bc_said(&b, "=g.test. =n.test. =h.test."), "the first pass: %d,%s", st, b.c.log);
     static const struct { const char *what, *sql; } how[] = { { "a NUL in it", "UPDATE domains SET name = 'n.test' || char(0) WHERE id = 2" },
+                                                              { "1200 characters", "UPDATE domains SET name = hex(zeroblob(600)) WHERE id = 2" },
                                                               { "a blob", "UPDATE domains SET name = CAST('n.test' AS BLOB) WHERE id = 2" } };
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         raw_exec(db, how[k].sql);
         st = bc_one(&b, "n.test.");
         CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0 && strstr(b.x.errtext, "domains.id 2"), "a reload of n.test, whose name has %s: status %d, %d delete(s) (want 0), '%s'", how[k].what, st, b.c.zd, b.x.errtext);
@@ -4538,6 +4583,27 @@ static void test_unread_names(void) {
     }
     st = bc_one(&b, "gone.test.");
     CHECK_MSG(st == EXIT_OK && b.c.zd == 1, "a reload of a name that is not found, every name can be read: status %d, %d delete(s) (want 1)", st, b.c.zd);
+    {
+        /* reloads of many zones that are gone: one scan of the names, until something is written */
+        db_driver_t counted = db_driver_sqlite3;
+        counted.unreadable_name = count_uname;
+        b.x.drv = &counted;
+        raw_exec(db, "UPDATE records SET ttl = 299 WHERE domain_id = 1");      /* (what was known is out of date) */
+        g_uname_scans = 0;
+        int del = 0;
+        char gn[32];
+        for (int i = 0; i < 5; i++) {
+            snprintf(gn, sizeof(gn), "gone%d.test.", i);
+            (void)bc_one(&b, gn);
+            del += b.c.zd;
+        }
+        CHECK_MSG(del == 5 && g_uname_scans == 1, "5 reloads of zones that are gone: %d delete(s) (want 5), %d scan(s) of the names (want 1)", del, g_uname_scans);
+        raw_exec(db, "UPDATE domains SET name = 'n.test' || char(0) WHERE id = 2");
+        st = bc_one(&b, "n.test.");
+        CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0 && g_uname_scans == 2, "a name is no value since: status %d, %d delete(s) (want 0), %d scan(s) (want 2)", st, b.c.zd, g_uname_scans);
+        raw_exec(db, "UPDATE domains SET name = 'n.test' WHERE id = 2");
+        b.x.drv = &db_driver_sqlite3;
+    }
     /* the next domain's row says nothing of one that is not there */
     raw_exec(db, "DELETE FROM records WHERE domain_id = 3; DELETE FROM domains WHERE id = 3; UPDATE domains SET type = 'NATIVE' || char(0) WHERE id = 4");
     char err[DB_ERRLEN];
@@ -6402,6 +6468,7 @@ static void test_fetch_bad_cells(void) {
         /* (the log names the row of each, once, also when the zones are read again) */
         char cap[620];
         snprintf(cap, sizeof(cap), "%s.err", path);
+        ref_reset();                                                      /* (zones of the same names were refused in other tests) */
         ecap_begin(cap);
         t_fetch_worker = true;
         CHECK(fetch_batch(&x, &lc, fb) == 0);
@@ -7235,6 +7302,7 @@ int main(int argc, char **argv) {
     test_fetch_bad_cells();
     test_bad_rows();
     test_bad_cells_many();
+    test_refused_lines();
     test_unread_names();
     test_verdict_load();
     test_batch_mapped();
