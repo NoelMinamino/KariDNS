@@ -148,6 +148,13 @@ static void zdir_tab_cover(zdir_tab_t *t, const zdir_elem_t *e) {
 static zdir_elem_t zdir_tomb_obj;
 #define ZDIR_TOMB (&zdir_tomb_obj)
 #define ZDIR_F_GARB 0x8000u      /* the element is on a garbage list (set by garb_elem()): it is put there once */
+/* every ZDIR_F_* flag has a bit of its own (the sum of single bits is their union only when no two of them are the same); a new flag is added to ZDIR_F_LIST, dns_server_internal.h */
+#define ZDIR_F_LIST_ ZDIR_F_LIST, ZDIR_F_GARB
+#define ZDIR_F_SUM_(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) ((a) + (b) + (c) + (d) + (e) + (f) + (g) + (h) + (i) + (j) + (k) + (l) + (m) + (n) + (o) + (p))
+#define ZDIR_F_OR_(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) ((a) | (b) | (c) | (d) | (e) | (f) | (g) | (h) | (i) | (j) | (k) | (l) | (m) | (n) | (o) | (p))
+#define ZDIR_F_APPLY_(m, ...) m(__VA_ARGS__)
+_Static_assert(ZDIR_F_APPLY_(ZDIR_F_SUM_, ZDIR_F_LIST_) == ZDIR_F_APPLY_(ZDIR_F_OR_, ZDIR_F_LIST_) && ZDIR_F_APPLY_(ZDIR_F_OR_, ZDIR_F_LIST_) <= 0xFFFFu,
+               "two ZDIR_F_* flags share a bit, or one does not fit in zdir_elem_t.flags");
 /* an element that leaves the index goes to the garbage when only the index and the old snapshots know it: a directory-owned one, or a registry one that left the registry */
 static inline bool zdir_goes_to_garbage(const zdir_elem_t *e) { return (e->kind & ZDIR_K_OWNED) || (e->flags & ZDIR_F_DELETED); }
 #define ZDIR_MIN_CAP 64u
@@ -421,8 +428,15 @@ static zdir_elem_t *zdir_lookup(const zdir_t *d, const char *name) {
   return zdir_tab_find(t, calc_fnv1a_strn(name, klen), name, klen);
 }
 
+/* the control thread's tick looks at the element: its entry is a secondary or a catalog member (zone_entry_ticks()), and the element is not shared from another view.
+ * The kind of the entry decides, never a flag that another meaning can clear.  The entry of an element in the index changes when the registry replaces it (the delta
+ * rebuilds the list from the index then: dplan_db() full_tick from rv->repl), when a primary is taken out of memory (NULL: a primary never ticks, and a secondary or a
+ * catalog member is never taken out), and when an element that is out of memory gets an entry again in dbreg_commit(): a zone that became a secondary in the database
+ * meanwhile sets rv->tick_full, which makes the next delta rebuild the list as well.  (Elements of the store are primaries and are not in the index.)  A directory-owned
+ * element (a zone { } secondary, a catalog member) keeps the entry it was made with. */
 static inline bool zdir_ticks(const zdir_elem_t *e) {
-  return (e->flags & ZDIR_F_TICK) && !(e->kind & ZDIR_K_SHARED);
+  const zone_db_entry_t *en = (e->kind & ZDIR_K_SHARED) ? NULL : zdir_entry(e);
+  return en && zone_entry_ticks(en);
 }
 
 static int cmp_ptr(const void *a, const void *b) {
@@ -541,7 +555,7 @@ static zdir_elem_t *zdir_elem_new_owned(zone_db_entry_t *entry, uint8_t kind, in
   e->source_id = order;
   atomic_init(&e->state, ZDIR_ST_RESIDENT);
   e->kind = (uint8_t)(kind | ZDIR_K_OWNED);
-  e->flags = (uint16_t)(zone_entry_ticks(entry) ? ZDIR_F_TICK : 0);
+  e->flags = 0;                         /* (whether the tick looks at it: its entry says, zdir_ticks()) */
   atomic_init(&e->entry, entry);
   return e;
 }
@@ -3162,6 +3176,7 @@ typedef struct {
     size_t n_removes, cap_removes;
     zdir_gent_t *repl;                  /* entries that a new entry replaced (they carry the registry's reference); the element stayed */
     size_t n_repl;
+    bool tick_full;                     /* an element of the index that was out of memory got a ticking entry (a primary that became a secondary): the next delta rebuilds the tick list (one in g_dbreg_pending) */
     zdir_elem_t **sold;                 /* (round 3 review, Low 1) elements of the store that a new element of the heap directory replaced (ZDIR_F_DELETED, out of the registry, still in the attach table): retired after the next publication */
     size_t n_sold, cap_sold;
     uint64_t fold[ZCTR_N];              /* 0.7 store S5: the counters of the zones that left memory (fold_entry_locked()) */
@@ -3746,7 +3761,7 @@ static bool elem_has_alias(zdir_elem_t *z) { return (z->flags & ZDIR_F_ALIAS) ||
 
 /* what the directory keeps of a zone that the entry says: state, the flags of the image, the SOA timers */
 static void zdir_elem_sync(zdir_elem_t *z, zone_db_entry_t *entry) {
-    uint16_t f = (uint16_t)(z->flags & ~(ZDIR_F_PRESIGNED | ZDIR_F_ALIAS | ZDIR_F_WILDCARD | ZDIR_F_TICK | ZDIR_F_PIN | ZDIR_F_NOCACHE));
+    uint16_t f = (uint16_t)(z->flags & ~(ZDIR_F_PRESIGNED | ZDIR_F_ALIAS | ZDIR_F_WILDCARD | ZDIR_F_PIN | ZDIR_F_NOCACHE));
     const zone_config_t *dc = entry->source == ZONE_SRC_DB ? atomic_load_explicit(&entry->dbcfg, memory_order_acquire) : NULL;
     uint8_t cm = dc ? zext(dc)->cache_mode : 0;                    /* the `cache` setting: 1 pin, 2 no-cache (database { memory-limit }) */
     if (cm == 1) f |= ZDIR_F_PIN;
@@ -3760,7 +3775,6 @@ static void zdir_elem_sync(zdir_elem_t *z, zone_db_entry_t *entry) {
         if (img->n_nsec > 0 || img->n_n3chains > 0) f |= ZDIR_F_PRESIGNED;
     }
     rcu_aux_read_unlock();
-    if (zone_entry_ticks(entry)) f |= ZDIR_F_TICK;
     z->flags = f;
     z->sig_hold = 0;                                               /* (a version is registered: what signer-wait held is no longer the one served) */
     atomic_store_explicit(&z->state, ZDIR_ST_RESIDENT, memory_order_release);
@@ -4433,6 +4447,10 @@ retry_store:
      * not in the index yet comes with the delta (snapshot_apply_db_delta()), which looks at the ALIAS flag of the element. */
     const bool alias_touch = created && in_index && (entry_has_alias(entry) || entry_has_alias(cur));
     if (created) atomic_store_explicit(&z->entry, entry, memory_order_release);   /* the initial reference of the entry is the registry's */
+    if (created && in_index && !cur && zone_entry_ticks(entry) && !rv->tick_full) {     /* (no replacement, no addition: nothing else makes the delta look at the tick list) */
+        rv->tick_full = true;
+        atomic_fetch_add_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
+    }
     if (created && in_index) zone_glue_note_arrival(view, name);       /* 0.7 (B2): the zone is reachable from here: the zones that can use it as a sibling are looked at by the tick */
     if (alias_touch) alias_notify();
     if (queue_add) {
@@ -6569,8 +6587,9 @@ static void dbreg_pending_drop_view_locked(dbreg_view_t *rv) {
         n->next = g_garb.ents;
         g_garb.ents = n;
     }
-    atomic_fetch_sub_explicit(&g_dbreg_pending, rv->n_adds + rv->n_removes + rv->n_repl, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_dbreg_pending, rv->n_adds + rv->n_removes + rv->n_repl + (rv->tick_full ? 1u : 0u), memory_order_relaxed);
     rv->n_adds = rv->n_removes = rv->n_repl = 0;
+    rv->tick_full = false;
     rv->repl = NULL;
     /* the queues of a start (a million additions) are not kept: the directory costs memory per zone, not per zone that ever waited */
     if (rv->cap_adds > DBREG_QUEUE_KEEP) {
@@ -6808,7 +6827,17 @@ static void dplan_apply(dplan_t *p) {
 static bool dplan_finish(dplan_t *p) {
     if (p->nrem > 1) qsort(p->rem, p->nrem, sizeof(*p->rem), cmp_ptr);
     bool changed = p->full_tick;
+    /* (an element that the list holds ticks: the kind of its entry decided when it entered the list, and an entry is replaced only with full_tick, see zdir_ticks().
+     * So a removed element in the list is found here, and the list never keeps an element that goes to the garbage.  The unit tests check it on the list.) */
     for (size_t i = 0; i < p->nrem && !changed; i++) changed = zdir_ticks(p->rem[i]);
+#ifdef KARIDNS_UNIT_TEST
+    const zdir_tick_t *ot = atomic_load_explicit(&p->dir->tick, memory_order_relaxed);
+    for (size_t i = 0; ot && p->nrem && !p->full_tick && i < ot->n; i++)
+        if (ptr_in_sorted(p->rem, p->nrem, ot->e[i]) && !zdir_ticks(ot->e[i])) {
+            fprintf(stderr, "dplan_finish: %s leaves the index, is in the tick list and does not tick\n", ot->e[i]->name);
+            abort();
+        }
+#endif
     for (size_t i = 0; i < p->nadd && !changed; i++) changed = zdir_ticks(p->add[i]);
     /* The list that can fail first, then the room: a failure of the second leaves the old table and the old list.  (A plan of a later
      * view that fails after this one's table grew leaves a bigger table with the same elements, and it has room for the retry: the
@@ -6879,6 +6908,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
     if (!p->gone) return false;
     zone_db_entry_t **gone = p->gone;
     bool ok = true;
+    p->full_tick = rv->tick_full;                           /* (an element of the index got a ticking entry: dbreg_commit()) */
     /* removals that are in the index */
     for (size_t i = 0; ok && i < rv->n_removes; i++) {
         zdir_elem_t *r = rv->removes[i];
@@ -6932,7 +6962,7 @@ int snapshot_apply_db_delta(void) {
     for (size_t v = 0; ok && v < old_snap->view_count; v++) {
         view_snapshot_t *vs = &ns->views[v];
         dbreg_view_t *rv = dbreg_view_get(vs->name, false);
-        if (!rv || (!rv->n_removes && !rv->n_adds && !rv->n_repl)) continue;
+        if (!rv || (!rv->n_removes && !rv->n_adds && !rv->n_repl && !rv->tick_full)) continue;
         dplan_t *p = &plans[v];
         if (!vs->dir && !(vs->dir = zdir_new())) {      /* a view that had no zones (the new snapshot's reference of the directory) */
             ok = false;
