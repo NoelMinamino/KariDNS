@@ -10918,6 +10918,62 @@ static void kw_restarted(void) {
     }
 }
 
+/* ---- what a third review found ---- */
+static void kt_forget(const char *zone) {                                /* (the database of the test does not have the zone any more) */
+    for (int i = 0; i < g_nkz; i++)
+        if (strcmp(g_kz[i].name, zone) == 0) { g_kz[i] = g_kz[--g_nkz]; break; }
+}
+/* every answer that was sent before has been worked on: a body sent after them on the same stream is in the store */
+static void kt_barrier(void) {
+    static int64_t sid;
+    static uint32_t v;
+    if (!sid) {
+        sid = kc_new("ktb.test.", ++v);
+        return;
+    }
+    v++;
+    kc_pri("ktb.test.", sid, v);
+    kc_send_pri(kc_want("ktb.test.", 10000), sid, v);
+    CHECK_MSG(kw_stored("ktb.test.", v, 10000), "the body after the others: %s", kc_recstr("ktb.test."));
+}
+
+static void kt_cases(void) {
+    store_zone_t z;
+    if (kc_case("np-primary", "the settings of a secondary are asked for and the body of a primary is the answer: it is not installed when the zone has changed again, or is gone")) {
+        const int64_t s = kc_new("np1.test.", 1);
+        CHECK(kc_become("np1.test.", s));
+        kc_transfer("np1.test.", 3);
+        kc_sec("np1.test.", s, 9);
+        kc_req_t *r = kc_want("np1.test.", 10000);
+        CHECK(r != NULL);
+        kc_pri("np1.test.", s, 11);                                      /* (it became a primary at 10, which is what the loader read, and its records changed at 11) */
+        kc_send_pri(r, s, 2);
+        kt_barrier();
+        const int a = kc_ask_stored("np1.test.");
+        const bool rec = kc_rec("np1.test.", &z);
+        printf("    the version of 10 came after the change of 11: %s, %s\n", kc_str(a), kc_recstr("np1.test."));
+        CHECK_MSG(rec && !(z.state == STORE_STATE_STORED && z.serial == 2 && !(z.flags & STORE_F_STALE)), "the version of 10 is in the store as that of 11: %s", kc_recstr("np1.test."));
+        r = kc_want("np1.test.", 10000);
+        CHECK_MSG(r != NULL, "the version of 11 is not asked for, %s is served (%s)", kc_str(a), kc_recstr("np1.test."));
+        kc_send_pri(r, s, 4);
+        int b;
+        CHECK_MSG(!r || kc_until("np1.test.", 80, 10000, &b), "the version of 11: %s (want 192.0.2.80)", kc_str(b));
+        /* deleted: the settings were asked for by a reload */
+        const int64_t s2 = kc_new("np2.test.", 1);
+        CHECK(kc_become("np2.test.", s2));
+        r = kc_reload("np2.test.", s2, 3);
+        CHECK(db_recon_delete("default", s2, "np2.test.") > 0);
+        kt_forget("np2.test.");
+        kc_send_pri(r, s2, 2);
+        db_reload_result_t rr;
+        const bool have = kc_reload_result(&rr);
+        snapshot_apply_db_delta();
+        CHECK_MSG(have && kc_secondary("np2.test.") == -1 && !kc_rec("np2.test.", &z), "deleted while the body was on its way: answered %d '%s', entry %d (want -1), %s", have, rr.text,
+                  kc_secondary("np2.test."), kc_recstr("np2.test."));
+        (void)db_recon_delete("default", s2, "np2.test.");
+    }
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -10931,6 +10987,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
         kc_cases();
         kc_late_cases();
         kw_cases();
+        kt_cases();
         kw_review_cases();
     }
     else if (phase == 7) kw_leave();
