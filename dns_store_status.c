@@ -1084,7 +1084,7 @@ static int add_zone(list_t *l, const store_t *s, const char *spec, char *err, si
     U("store.zone.elem", d.elem ? 1 : 0);
     U("store.zone.resident", d.resident ? 1 : 0);
     U("store.zone.staged", d.staged ? 1 : 0);
-    add_s(l, "store.zone.elem_state", d.elem_state == 1 ? "resident" : d.elem_state == 2 ? "loading" : d.elem_state == 3 ? "error" : d.elem_state == 0 ? "absent" : "none");
+    add_s(l, "store.zone.elem_state", d.elem_state == 1 ? "resident" : d.elem_state == 2 ? "loading" : d.elem_state == 3 ? "error" : d.elem_state == 0 ? "absent" : d.elem_state == 4 ? "replaced" : "none");
     U("store.zone.att_claim", d.att_claim ? 1 : 0);
     U("store.zone.att_claim_req", d.att_req ? 1 : 0);
     U("store.zone.att_claim_workers", d.att_set);

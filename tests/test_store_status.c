@@ -180,12 +180,13 @@ static bool mem_fn(ma_est_t *e) {
   return true;
 }
 static bool att_fn(uint32_t zid) { return zid == 0; }
+static int g_zd_state = 1;
 static void zd_fn(uint16_t sview, uint32_t zid, const char *view, const char *name, store_zdetail_t *o) {
   (void)sview;
   (void)view;
   (void)name;
   o->elem = o->resident = zid == 0;
-  o->elem_state = zid == 0 ? 1 : -1;
+  o->elem_state = zid == 0 ? g_zd_state : -1;
   o->att_claim = o->att_req = zid != 0;
   o->att_set = 5;
   o->fetch_claim = true;
@@ -778,6 +779,24 @@ static void test_store(int mode, const char *base) {
   CHECK_EQ(kv_num("store.zone.att_claim_workers"), 5);
   CHECK_EQ(kv_num("store.zone.fetch_claim"), 1);
   CHECK(strcmp(kv_str("store.zone.elem_state"), kv_num("store.zone.zid") == 0 ? "resident" : "none") == 0);
+  {
+    static const char *const st_name[] = { "absent", "resident", "loading", "error", "replaced" };     /* (ZDIR_ST_*) */
+    static char sj[STORE_STATUS_OUT_MAX];
+    bool seen = false;
+    for (int i = 0; i < 5; i++) {
+      g_zd_state = i;
+      for (int v = 0; v < 2; v++) {
+        store_status_format(sj, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, v ? "example.com external" : "example.com default");
+        if (!parse_json(sj) || kv_get("store.zone.zid") == NULL || kv_num("store.zone.zid") != 0) continue;
+        seen = true;
+        CHECK(strcmp(kv_str("store.zone.elem_state"), st_name[i]) == 0);
+      }
+    }
+    g_zd_state = 1;
+    CHECK(seen);
+    store_status_format(js, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, "example.com external");
+    CHECK(parse_json(js));
+  }
   CHECK(kv_get("store.zone.staged") != NULL && kv_get("store.zone.elem") != NULL && kv_get("store.zone.att_claim_req") != NULL);
   store_status_format(js, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, "known.test");
   CHECK(parse_json(js) && strcmp(kv_str("store.zone.state"), "known") == 0 && kv_get("store.zone.segment") == NULL);

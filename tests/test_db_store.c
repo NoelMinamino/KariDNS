@@ -39,6 +39,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 
+#include "../dns_alias.h"
 #include "../dns_config_parser.h"
 #include "../dns_db_ingest.h"
 #include "../dns_db_recon.h"
@@ -371,6 +372,7 @@ static bool same_answers(const ans_t *x, const ans_t *y) {
 static void wait_retired(void) {
     for (int i = 0; i < 5000; i++) {
         zone_retire_process(true);
+        dbreg_sold_reap();
         if (dbreg_evict_inflight() == 0) break;
         usleep(1000);
     }
@@ -502,7 +504,7 @@ static bool damage_record(const char *dir, const char *zone) {
 
 /* ---------------------------------------------------------------- a reader of a zone that comes and goes */
 static _Atomic bool g_rd_stop;
-static _Atomic uint64_t g_rd_ok, g_rd_gone, g_rd_bad;
+static _Atomic uint64_t g_rd_ok, g_rd_gone, g_rd_bad, g_rd_refused;      /* (refused: those of g_rd_gone that got a message) */
 static _Atomic int g_rd_pause_us;                          /* a reader that waits between its questions (0: none) */
 static void *reader_thread(void *arg) {
     const char *name = arg;
@@ -522,6 +524,7 @@ static void *reader_thread(void *arg) {
             if (found) atomic_fetch_add(&g_rd_ok, 1);
             else atomic_fetch_add(&g_rd_bad, 1);
         } else if (rl > 12 || rl == DNS_NR_DROP) {
+            if (rl > 12) atomic_fetch_add(&g_rd_refused, 1);
             atomic_fetch_add(&g_rd_gone, 1);                      /* (not answered (0.7 first-fill latency: DNS_NR_DROP), or refused: the zone was out of memory) */
         } else {
             atomic_fetch_add(&g_rd_bad, 1);
@@ -572,6 +575,34 @@ static int failing_put(const char *view, const char *zone, zone_db_entry_t *entr
 static bool counting_find(int sid, const char *fname, size_t len, zref_t *out) {
     atomic_fetch_add(&g_find_calls, 1);
     return g_real_ops->find(sid, fname, len, out);
+}
+
+/* a reader that is stopped between the two probes of a lookup (the heap directory's index, then the store): ops whose find() holds the thread that asked for it at its first question for g_gate_name */
+extern _Atomic size_t g_dbreg_test_sold_rebuilt;        /* (dns_snapshot_rcu.c, unit-test builds) */
+int obspage_select(zone_db_snapshot_t *snap, const char *pattern, const char *cursor, size_t limit, const zone_db_entry_t ***out, size_t *n_out, char *cursor_out, size_t cursor_cap);   /* (dns_server_core.c, unit-test builds) */
+static const char *g_gate_name;
+static _Thread_local bool t_gate;
+static _Atomic bool g_gate_in, g_gate_open;
+static bool gate_find(int sid, const char *fname, size_t len, zref_t *out) {
+    if (t_gate && len == strlen(g_gate_name) && strncmp(fname, g_gate_name, len) == 0) {
+        t_gate = false;
+        atomic_store(&g_gate_in, true);
+        for (int i = 0; i < 60000 && !atomic_load(&g_gate_open); i++) usleep(1000);
+    }
+    return g_real_ops->find(sid, fname, len, out);
+}
+typedef struct { const char *qname; int rl, rcode, ancount; } gate_ask_t;
+static void *gate_reader_thread(void *arg) {
+    gate_ask_t *q = arg;
+    static _Thread_local worker_ctx_t wc;
+    static _Thread_local compress_ctx_t cc;
+    uint8_t out[1232];
+    memset(&wc, 0, sizeof(wc));
+    t_gate = true;
+    q->rl = ask_engine(&wc, &cc, q->qname, 1, out);
+    q->rcode = q->rl > 12 ? (out[3] & 0x0F) : -1;
+    q->ancount = q->rl > 12 ? ((out[6] << 8) | out[7]) : -1;
+    return NULL;
 }
 
 static uint64_t find_calls_for(view_snapshot_t *v, const char *qname, zref_t *z) {
@@ -1331,6 +1362,7 @@ static int run_mode(const char *mode) {
         atomic_store(&g_rd_stop, false);
         atomic_store(&g_rd_ok, 0);
         atomic_store(&g_rd_gone, 0);
+        atomic_store(&g_rd_refused, 0);
         atomic_store(&g_rd_bad, 0);
         atomic_store(&g_rd_pause_us, 0);
         pthread_t rt4;
@@ -1354,8 +1386,12 @@ static int run_mode(const char *mode) {
         printf("  EXTRA-1: a primary turned secondary: %llu answers before the change, %llu after the publication, %llu not answered, %llu wrong\n", (unsigned long long)ok_before,
                (unsigned long long)(ok4 - ok_pub), (unsigned long long)gone4, (unsigned long long)bad4);
         CHECK_MSG(atomic_load(&g_zone_db_active) != s4 && ok_before >= 20 && ok4 >= ok_pub + 50 && gone4 == 0 && bad4 == 0,
-                  "the zone was not answered while it turned secondary: %llu not answered, %llu wrong, %llu after the publication", (unsigned long long)gone4,
-                  (unsigned long long)bad4, (unsigned long long)(ok4 - ok_pub));
+                  "the zone was not answered while it turned secondary: %llu not answered (%llu of them with a message: REFUSED or another rcode), %llu wrong, %llu after the publication", (unsigned long long)gone4,
+                  (unsigned long long)atomic_load(&g_rd_refused), (unsigned long long)bad4, (unsigned long long)(ok4 - ok_pub));
+        for (int i = 0; i < 5000 && dbdir()->attach_get(z4.zid) != NULL; i++) {     /* (the old element goes when the readers from before the publication are gone) */
+            dbreg_sold_reap();
+            usleep(1000);
+        }
         zref_t n4;
         const bool f4 = zref_of("sm4.test.", &n4);
         zone_db_entry_t *ne4 = f4 ? n4.entry : NULL;                          /* (the registry's: nothing deletes it before the end of this block) */
@@ -1391,6 +1427,119 @@ static int run_mode(const char *mode) {
         snapshot_apply_db_delta();
         wait_retired();
         CHECK(!in_memory("sm4.test.") && dbreg_lookup_entry("default", "sm4.test.") == NULL);
+    }
+    /* -- (flake 150) a query that has asked the heap directory's index for the zone (not there yet) and not yet the store, while the delta publishes the secondary that replaces the primary: the old
+     *    element must still be in the attach table when the query gets there (before: the delta took it out right after the publication, and the query found the zone in neither place: no answer, or
+     *    REFUSED when the reconcile had marked the record as a zone that is not the store's).  The delta does not wait for the query. */
+    /* 0: the delta; 1: the delta, and the record is marked; 2: a full rebuild; 3: the zone is deleted while the query waits: the old element goes at once (the id can be given to another zone) */
+    static const char *const g150_what[4] = { "the delta", "the delta, not a store zone", "a full rebuild", "deleted meanwhile" };
+    static const char *const g150_zone[4] = { "sm11.test.", "sm12.test.", "sm13.test.", "sm14.test." };
+    static const char *const g150_gate[4] = { "sm11.test", "sm12.test", "sm13.test", "sm14.test" };
+    static const char *const g150_q[4] = { "www.sm11.test.", "www.sm12.test.", "www.sm13.test.", "www.sm14.test." };
+    for (int k = 0, tries = 0, bid = 9111; k < 4; k++, bid += 2) {
+        const int64_t sid11 = 193 + k;
+        const char *zn = g150_zone[k];
+        batch_begin(a[0], &e, (uint64_t)bid, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, zn, 5, 0, sid11);
+        batch_end(a[0], &e, &mainc, (uint64_t)bid, 1, 0);
+        zref_t z11;
+        CHECK(in_memory(zn) && zref_of(zn, &z11) && z11.zid != ZREF_NOZID && dbdir()->attach_get(z11.zid) == z11.el);
+        g_gate_name = g150_gate[k];
+        atomic_store(&g_gate_in, false);
+        atomic_store(&g_gate_open, false);
+        g_real_ops = atomic_load(&g_dbdir);
+        g_spy_ops = *g_real_ops;
+        g_spy_ops.find = gate_find;
+        atomic_store(&g_dbdir, &g_spy_ops);
+        gate_ask_t q11 = { g150_q[k], 0, 0, 0 };
+        pthread_t gt;
+        CHECK(pthread_create(&gt, NULL, gate_reader_thread, &q11) == 0);
+        for (int i = 0; i < 10000 && !atomic_load(&g_gate_in); i++) usleep(1000);
+        const bool in11 = atomic_load(&g_gate_in);
+        zone_db_snapshot_t *s11 = atomic_load(&g_zone_db_active);
+        static server_config_t cfgr;
+        bool by_rebuild = true;
+        const uint64_t nt0 = alias_test_notices();
+        if (k == 0 && z11.el) z11.el->flags |= ZDIR_F_ALIAS;                /* (as a zone with ALIAS records: the scan is asked for again when the element has left the table) */
+        if (k == 2) {                                                        /* (registered by this thread, so that the rebuild publishes it and not the ingest thread's delta) */
+            char confr[2048];
+            snprintf(confr, sizeof(confr),
+                     "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                     "store-threads 2; }; };\n"
+                     "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; zone \"static3.test\" { type master; }; };\n", sdir, mode);
+            CHECK(parse_named_conf(confr, &cfgr) == 0);
+            zone_db_entry_t *ne = db_ingest_new_entry("default", zn, NULL);
+            CHECK(ne != NULL);
+            uint8_t dg[32];
+            memset(dg, 0xCD, sizeof(dg));
+            bool shd = false;
+            if (ne) {
+                ne->kind = ZONE_KIND_SECONDARY;
+                ne->is_secondary = true;
+                CHECK(dbreg_commit("default", zn, ne, true, sid11, 0, dg, &shd) == 0);
+            }
+            const size_t reb0 = atomic_load(&g_dbreg_test_sold_rebuilt);
+            atomic_store_explicit(&g_config_db.active, &cfgr, memory_order_release);
+            rebuild_zone_db_from_config(&cfgr, false);
+            by_rebuild = atomic_load(&g_dbreg_test_sold_rebuilt) == reb0 + 1;   /* (not when the ingest thread's delta came first: the case is made again) */
+        } else {
+            batch_begin(a[0], &e, (uint64_t)(bid + 1), KDB_BATCH_DIFF);
+            send_secondary(a[0], &e, zn, sid11);
+            batch_end(a[0], &e, &mainc, (uint64_t)(bid + 1), 1, 0);
+        }
+        for (int i = 0; i < 10000 && atomic_load(&g_zone_db_active) == s11; i++) {
+            snapshot_apply_db_delta();
+            usleep(1000);
+        }
+        for (int i = 0; i < 3; i++) dbreg_sold_reap();                       /* (the control thread's tick: the query is still there) */
+        const bool pub11 = atomic_load(&g_zone_db_active) != s11;
+        const uint64_t nt1 = alias_test_notices();
+        const bool tab11 = dbdir()->attach_get(z11.zid) != NULL;
+        const zone_db_entry_t **page = NULL;                                 /* (karictl's list: the zone once, though both elements are there) */
+        size_t np = 0;
+        char pcur[128];
+        rcu_aux_read_lock();
+        const int pr = obspage_select(acquire_zone_snapshot(), zn, NULL, 10, &page, &np, pcur, sizeof(pcur));
+        rcu_aux_read_unlock();
+        free(page);
+        CHECK_MSG(pr == 0 && np == 1, "%s: the list of the zones has %s %zu times while the old element waits (result %d)", g150_what[k], zn, np, pr);
+        if (k == 1) dbdir()->note_flags(z11.zid, STORE_F_NONSTORE, 0);       /* (what the reconcile does on a live server before the commit) */
+        if (k == 3) {
+            CHECK(dbreg_delete("default", zn, sid11) == 1);
+            CHECK_MSG(dbdir()->attach_get(z11.zid) == NULL, "the zone was deleted while a query from before waited: its old element is still in the attach table");
+        }
+        atomic_store(&g_gate_open, true);
+        pthread_join(gt, NULL);
+        atomic_store(&g_dbdir, g_real_ops);
+        printf("  flake 150 (%s): at the gate %d, published meanwhile %d, the old element in the table %d; the answer: length %d, rcode %d, answers %d\n", g150_what[k], in11, pub11, tab11, q11.rl,
+               q11.rcode, q11.ancount);
+        if (k != 3) {
+            CHECK_MSG(in11 && pub11 && tab11 && q11.rcode == 0 && q11.ancount == 1,
+                      "a query between the two probes while the zone turned secondary (%s): at the gate %d, published meanwhile %d, the old element in the table %d, length %d (%d: no answer), rcode %d, answers %d",
+                      g150_what[k], in11, pub11, tab11, q11.rl, DNS_NR_DROP, q11.rcode, q11.ancount);
+            bool gone = false;                                               /* the query is over: the old element goes with the next look */
+            for (int i = 0; i < 5000 && !(gone = dbdir()->attach_get(z11.zid) == NULL); i++) {
+                dbreg_sold_reap();
+                usleep(1000);
+            }
+            if (k == 0) CHECK_MSG(nt1 > nt0 && alias_test_notices() > nt1, "ALIAS: notices %llu before, %llu after the publication, %llu after the old element left", (unsigned long long)nt0,
+                                  (unsigned long long)nt1, (unsigned long long)alias_test_notices());
+            CHECK_MSG(gone, "%s: the old element is still in the attach table after the last query from before the publication", g150_what[k]);
+            CHECK(dbreg_delete("default", zn, sid11) == 1);
+        } else {
+            CHECK_MSG(in11 && pub11 && tab11 && q11.ancount != 1, "deleted meanwhile: at the gate %d, published %d, the old element before the delete %d, answers %d (want none)", in11, pub11, tab11, q11.ancount);
+        }
+        if (k == 2) {
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            rebuild_zone_db_from_config(&cfg, false);
+        }
+        snapshot_apply_db_delta();
+        wait_retired();
+        CHECK(!in_memory(zn) && dbreg_lookup_entry("default", zn) == NULL && dbreg_pending_count() == 0);
+        if (!by_rebuild) {
+            CHECK_MSG(++tries < 10, "the ingest thread's delta published the change before the full rebuild %d times", tries);
+            if (tries < 10) k--;
+        }
     }
     /* -- (review L1) an element of the store that the queue of the heap index holds (a bug) is not set aside for the heap directory's new element: the end of the queue and the drain of the waiting
      *    elements would both retire it (a double free, and an element left in the attach table).  The change of kind is refused, as for an element without data: the zone keeps its primary. */
