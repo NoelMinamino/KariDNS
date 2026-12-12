@@ -11266,6 +11266,34 @@ static void kt_cases(void) {
         }
         atomic_store(&db_ingest_test_again_max, 0);
     }
+    if (kc_case("limit-raised", "a new version of a primary is over a limit of the configuration: it is asked for again when the configuration changes, a version that is refused for what it is, is not")) {
+        const int64_t s1 = kc_new("lr1.test.", 1), s2 = kc_new("lr2.test.", 1);
+        static server_config_t lcfg;                                     /* (as in the case `limit`) */
+        lcfg = g_kcfg;
+        lcfg.generation++;
+        lcfg.zv.max_records = 1;
+        lcfg.zv.set |= ZV_MAX_RECORDS;
+        kc_pri("lr1.test.", s1, 3);
+        kc_pri("lr2.test.", s2, 3);
+        kc_req_t *r1 = kc_want("lr1.test.", 10000), *r2 = kc_want("lr2.test.", 10000);
+        CHECK(r1 && r2);
+        kc_send_pri_bad(r2, s2, 2);                                      /* (its settings name masters) */
+        atomic_store_explicit(&g_config_db.active, &lcfg, memory_order_release);
+        kc_send_pri(r1, s1, 2);
+        for (int i = 0; i < 2000 && !(kc_rec("lr1.test.", &z) && (z.flags & STORE_F_REJECTED_NEW)); i++) usleep(5000);
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        const bool rej1 = kc_rec("lr1.test.", &z) && (z.flags & STORE_F_REJECTED_NEW), rej2 = kc_rec("lr2.test.", &z) && (z.flags & STORE_F_REJECTED_NEW);
+        const int a = kc_ask_cold("lr1.test.");
+        CHECK_MSG(rej1 && rej2 && a == 81, "refused: lr1 %s, %s (want 192.0.2.81), lr2 %s", kc_recstr("lr1.test."), kc_str(a), kc_recstr("lr2.test."));
+        CHECK(kc_scan_over(10000));
+        db_ingest_config_changed();                                      /* (the limit is gone) */
+        r1 = kc_want("lr1.test.", 10000);
+        CHECK_MSG(r1 != NULL, "the version that was over the limit is not asked for in 10 s after the new configuration: %s", kc_recstr("lr1.test."));
+        kc_poll(1000);
+        CHECK_MSG(kc_open("lr2.test.") == NULL, "a version that no configuration makes right was asked for again");
+        kc_send_pri(r1, s1, 2);
+        CHECK_MSG(!r1 || kw_stored("lr1.test.", 2, 10000), "with the limit gone: %s", kc_recstr("lr1.test."));
+    }
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */
