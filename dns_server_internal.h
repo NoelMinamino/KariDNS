@@ -1589,6 +1589,8 @@ void dbreg_err_stats(size_t *n, uint64_t *noted, uint64_t *dropped);
 void dbreg_err_reset_for_test(void);
 #endif
 bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record);
+/* how the store's record of a version that was refused for this reason is marked: STORE_F_REJECTED_NEW, and STORE_F_REJ_LIMIT when another configuration may take it */
+uint16_t dbreg_reject_flags(const char *reason);
 /* the install that dbreg_lookup_entry_busy() marked ended without dbreg_commit() or dbreg_reject(): the busy mark goes */
 void dbreg_busy_clear(const char *view, const char *name);
 /* ZONE_DELETE: forget the zone; its entry leaves the view snapshot with the next snapshot_apply_db_delta().  1:

@@ -4992,6 +4992,15 @@ void dbreg_busy_clear(const char *view, const char *name) {
 
 bool dbreg_reject(const char *view, const char *name, int64_t source_id, const char *reason) { return dbreg_reject_ex(view, name, source_id, reason, true); }
 
+/* The limits of karidns.conf are looked at by the gate of every install (max-records & co.), by the check of an image and by the loader's reader (max-zone-records, max-zone-bytes), which names the option in the text
+ * of its ZONE_FAILED: the text is all that the stream has of the reason. */
+uint16_t dbreg_reject_flags(const char *reason) {
+    static const char *const limits[] = { "over a limit of the configuration", "max-zone-records", "max-zone-bytes" };
+    for (size_t i = 0; reason && i < sizeof(limits) / sizeof(limits[0]); i++)
+        if (strstr(reason, limits[i])) return STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT;
+    return STORE_F_REJECTED_NEW;
+}
+
 bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) {
     bool ok = false;
     uint32_t zid = 0xFFFFFFFFu;
@@ -5028,7 +5037,7 @@ bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, cons
         if (ops->rec_get(view, name, &r)) {
             zid = r.zid;
             stamp = dbreg_err_stamp(&r);
-            if (mark_record) ops->note_flags(r.zid, STORE_F_REJECTED_NEW, 0);
+            if (mark_record) ops->note_flags(r.zid, dbreg_reject_flags(reason), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(reason));       /* (what is cleared wins) */
         }
     }
     /* a body that was refused for a stamp the record no longer has (mark_record false) is not a rejection of the version that the record has now: no text is kept for it, in either ring */

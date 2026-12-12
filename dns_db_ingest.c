@@ -4118,7 +4118,7 @@ static void reeval_settings(ing_t *g) {
 static void on_config_event(ing_t *g) {
   if (!atomic_exchange_explicit(&g_cfg_dirty, false, memory_order_acq_rel)) return;
   reeval_settings(g);
-  later_release(g);                                    /* (settings that were refused for a TSIG key that is defined now) */
+  later_release(g);                                    /* (settings that were refused for a TSIG key that is defined now, a version that was over a limit) */
   g->apex_walk = true;                                 /* the zones out of memory that keep an apex now are asked for it */
   atomic_store_explicit(&g_apex_walking, true, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_apex_walks, 1, memory_order_relaxed);
@@ -4920,7 +4920,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
     if (gd == DBC_OK) {
       dbdir_rec_t rec;
-      if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, STORE_F_REJECTED_NEW, 0);
+      if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     }
     db_store_commit_end();
   }
@@ -5037,7 +5037,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     if (r) {
       r->got_np = j->zkind != KDB_ZK_PRIMARY;
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
-      if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid)))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
+      if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid) || (!j->oom && (dbreg_reject_flags(j->reason) & STORE_F_REJ_LIMIT))))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
       if (r->reqfetch) {                                 /* 0.7 WP7b: what became of the zone a reload asked for */
         g->rf_has = true;
         g->rf_id = r->id;
@@ -5790,6 +5790,7 @@ static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
     r->busy = true;
   } else {
     r->loader_failed = true;
+    if (dbreg_reject_flags(reason) & STORE_F_REJ_LIMIT) r->sec_res = SECR_REFUSED;
   }
   fetch_complete(g, r, false, reason);
 }
@@ -7195,7 +7196,7 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
         const bool has_rr = dbdir()->rec_get(info[i].view, canon, &rr);
         if (has_rr && rr.state == STORE_STATE_KNOWN)         /* 0.7 WP7b: the reconcile has the zone, its body is not here yet */
           st_append(&c, "zone %s view %s: source id %lld, in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it\n", canon, info[i].view,
-                    (long long)info[i].source_id, (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version" : "asked for");
+                    (long long)info[i].source_id, (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version, and one over a limit when the configuration changes" : "asked for");
         else
           st_append(&c, "zone %s view %s: source id %lld, serial %u, status %s (in the zone store, not in memory: it is attached when a query needs it)%s%s%s\n", canon, info[i].view,
                     (long long)info[i].source_id, (unsigned)info[i].serial, info[i].last_result == DBREG_REJECTED ? "rejected" : "applied", has_rr && (rr.flags & STORE_F_STALE) ? "; the database has another version, its body is fetched in the background" : has_rr && (rr.flags & STORE_F_SIGNER_HELD) ? "; the database has another version, which waits for the signer (signer-wait)" : "",

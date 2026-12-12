@@ -4807,7 +4807,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
         }
       }
     }
-    else if (z.flags & STORE_F_REJECTED_NEW) want = false;
+    else if (z.flags & STORE_F_REJECTED_NEW) want = (z.flags & STORE_F_REJ_LIMIT) != 0;      /* (over a limit: it is held, below, until the configuration changes) */
     else if ((z.flags & STORE_F_SIGNER_HELD) && sig_held_now(z.zid)) want = false;      /* (held for this loader, or for the one before until this one has said which zones wait: the image or the version in memory keeps serving, KNOWN or not; a query for a zone that has neither reads it, and says so: db_store_signer_commit()) */
     else want = z.state == STORE_STATE_KNOWN || (z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) != 0;      /* (a held record of an earlier loader is read as it is) */
     if (want && !np) {
@@ -4978,7 +4978,7 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
   return (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_STALE)) && !(z.flags & STORE_F_REJECTED_NEW);
 }
 
-/* the settings of a zone were refused, or it cannot be had or used now: the scan does not ask for them.  The bit goes when the record changes (recon_decide_locked()), with
+/* the settings of a zone were refused, its version is over a limit of the configuration, or it cannot be had or used now: the scan does not ask for them.  The bit goes when the record changes (recon_decide_locked()), with
  * db_recon_unhold(), and for all zones when the configuration changes, a pass begins or a loader connects (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
  * STORE_NONE. */
 static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() */
@@ -5170,7 +5170,7 @@ bool db_store_handover_done(const char *view, const char *zone) {
     m.source = z.source;
     m.stamp_gen = z.stamp_gen;
     m.stamp_time = z.stamp_time;
-    m.flags = (z.flags & STORE_F_KIND_CHG) ? z.flags & (STORE_F_REJECTED_NEW | STORE_F_SIGNER_UNSIGNED) : STORE_F_NONSTORE;
+    m.flags = (z.flags & STORE_F_KIND_CHG) ? z.flags & (STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT | STORE_F_SIGNER_UNSIGNED) : STORE_F_NONSTORE;
     uint32_t zid = STORE_NONE;
     r = HO_FAIL(DBHO_DONE) ? -EIO : store_set_known(st, z.view, name, nlen, &m, &zid);
   }
