@@ -5005,7 +5005,7 @@ bool db_recon_unhold_all(void) {
 }
 
 /* is a body (or the settings) of the zone wanted whatever the scan has passed: no verdict on it, and no hold of the signer */
-bool db_store_wanted(const char *view, const char *zone) {
+bool db_store_zone_wanted(const char *view, const char *zone) {
   store_zone_t z;
   if (!ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) return false;
   if (z.flags & STORE_F_NONSTORE) return true;

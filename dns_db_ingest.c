@@ -4713,7 +4713,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
      * round again (bg_fail).  Anything else lets the zone go. */
     const db_stamp_t asked = { done.st_gen, done.st_time };
-    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || !done.bulk || !g->bg_on) && db_store_wanted(done.view_name, done.zone));
+    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
       const uint32_t hz = db_recon_hold(done.view_name, done.zone, &asked, done.st_np);
       if (hz == STORE_NONE && db_store_wanted_again(done.view_name, done.zone, &asked, &asked, done.st_np)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */

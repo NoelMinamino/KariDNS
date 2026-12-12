@@ -235,7 +235,7 @@ void db_store_signer_commit(const char *view, const char *zone);
 /* after a body was dropped (installed = NULL), or installed for the stamp `installed`: the zone is wanted (its record is KNOWN or STALE and not refused; for an installed body only when the record has another stamp
  * than the body was asked for), and the scan of the wanted bodies has to ask for it again */
 /* asked: the stamp it was asked for (NULL: none), asked_np: for a record of a secondary or catalog zone.  A secondary or catalog zone whose record is not that one any more is wanted too */
-bool db_store_wanted(const char *view, const char *zone);      /* a body or settings are wanted now, whatever the scan has passed */
+bool db_store_zone_wanted(const char *view, const char *zone);      /* a body or settings are wanted now, whatever the scan has passed */
 bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *installed, const db_stamp_t *asked, bool asked_np);
 /* a stored primary becomes a secondary (dns_db_store.c, "the order of the writes"): the zone is brought into memory for the copy of its data (1: it is, 0: there is no data that can be used, -1: not now); the record
  * is marked before the commit and keeps the image (open), is a primary's again (undo), or loses the image once the secondary's copy is stored (done) */
