@@ -4315,6 +4315,7 @@ static void preq_hook(const char *zone) {
 }
 
 extern _Atomic int64_t g_ing_fetch_gone_ms __attribute__((weak));               /* ... a body that the loader does not send: 20 minutes (NULL address: a build without it) */
+extern _Atomic uint32_t db_ingest_test_fill_max __attribute__((weak));          /* ... fewer bodies of the fill in flight than its limit (0: the limit) */
 extern _Atomic int64_t db_ingest_test_fill_away_ms __attribute__((weak));       /* ... the time after which an unlogged first fill does not wait for a database that is away */
 extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened where a test waits for it */
 static int run_proto(int phase, const char *dir) {
@@ -12546,6 +12547,45 @@ static void kv_fill(void) {
     g_ing_fetch_timeout_ms = 30000;
 }
 
+/* ... and the database of view A gives no answer while all the bodies that the fill may have in flight are A's: they do not keep the zones of view B waiting for as long as they are waited for */
+static void kv_late(void) {
+    enum { N = 8 };
+    char zn[N][32], bn[1][32] = { "xb0.test." };
+    int64_t s[N], bs[1];
+    if (&db_ingest_test_fill_max == NULL) {
+        CHECK_MSG(false, "this build has no db_ingest_test_fill_max: not shown");
+        return;
+    }
+    kv_view(0);
+    kc_poll(100);
+    ku_fail_open();                                                      /* (a request for a zone that kv_fill() deleted) */
+    CHECK(kc_scan_over(10000));
+    db_ingest_test_fill_max = N;
+    for (int i = 0; i < N; i++) {
+        snprintf(zn[i], sizeof(zn[i]), "xa%d.test.", i);
+        s[i] = ++g_ksid;
+        kc_pri(zn[i], s[i], 1);
+    }
+    for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+    kv_view(1);
+    bs[0] = ++g_ksid;
+    kc_pri(bn[0], bs[0], 1);
+    for (const int64_t t = mono_ms(); mono_ms() - t < 1000;) kc_poll(50);      /* (a window) */
+    CHECK_MSG(kc_count(bn[0]) == 0, "%s was asked for while %d bodies are in flight (the limit of the test): the case shows nothing", bn[0], N);
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    const bool asked = kc_want(bn[0], 15000) != NULL;
+    printf("    %d bodies of view A without an answer: the zone of view B was asked for %d, after %lld ms\n", N, asked, (long long)(mono_ms() - t0));
+    CHECK_MSG(asked, "%d bodies of view A that do not come keep the zone of view B waiting: not asked for in 15 s", N);
+    g_ing_fetch_timeout_ms = 30000;
+    db_ingest_test_fill_max = 0;
+    kv_view(0);
+    int left = kv_store(zn, s, N, 1, NULL, 60000);
+    kv_view(1);
+    left += kv_store(bn, bs, 1, 1, NULL, 60000);
+    CHECK_MSG(left == 0, "the databases answer: %d zones are not stored", left);
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -12572,7 +12612,10 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 10) kt_restarted();
     else if (phase == 11) kt_batch();
     else if (phase == 12) kv_cases();
-    else if (phase == 13) kv_fill();
+    else if (phase == 13) {
+        kv_fill();
+        kv_late();
+    }
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
