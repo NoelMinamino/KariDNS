@@ -88,37 +88,48 @@ start_s() {   # the log of this run is s.log (the one before is appended to s.al
     [ -f "$T/s.log" ] && cat "$T/s.log" >> "$T/s.all"
     "$KARIDNS" -c "$T/s.conf" -f > "$T/s.log" 2>&1 &
     SRV=$!
-    i=0
+    s_end=$(($(date +%s) + 20))
     while ! $KCTL status > /dev/null 2>&1; do
-        i=$((i + 1))
-        if [ "$i" -ge 200 ] || ! kill -0 "$SRV" 2>/dev/null; then fail "S did not start"; tail -n 20 "$T/s.log" | sed 's/^/         s: /'; exit 1; fi
+        if [ "$(date +%s)" -ge "$s_end" ] || ! kill -0 "$SRV" 2>/dev/null; then fail "S did not start"; tail -n 20 "$T/s.log" | sed 's/^/         s: /'; exit 1; fi
         sleep 0.1
     done
 }
 zkey() { $KCTL store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
 zline() { $KCTL store -k zone "$1" 2>&1 | grep -E '^store\.zone\.(state|flags|serial|stamp_gen|attached|staged)=|^ERROR' | tr '\n' ' '; }
 key() { $KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'; }
-look() {   # look ZONE: the address of www.ZONE, or the rcode when it is not NOERROR with an address, or "none" (three tries of two seconds)
-    ./dag @127.0.0.1 -p "$PS" "www.$1" A +nohexdump +time=2 +tries=3 2>/dev/null | awk '
-        /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
-        $4 == "A" && $1 !~ /^;/ { a = $5 }
-        END { if (a != "") print a; else if (s != "") print s; else print "none" }'
-}
-wait_look() {   # wait_look WANT ZONE SECONDS
-    i=0
-    while [ $i -lt $(($3 * 10)) ]; do
-        [ "$(look "$2")" = "$1" ] && return 0
-        sleep 0.1; i=$((i + 1))
-    done
-    return 1
-}
-# watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE
-watch() {
-    w_end=$(($(date +%s) + $1)); shift
-    while [ "$(date +%s)" -lt "$w_end" ]; do
-        for w_z in "$@"; do look "$w_z" >> "$T/seen.$w_z"; done
+within() {   # within SECONDS COMMAND... : the command is run until it succeeds, for at most this time (by the clock: a command may take seconds itself)
+    wi_end=$(($(date +%s) + $1)); shift
+    until "$@"; do
+        [ "$(date +%s)" -lt "$wi_end" ] || return 1
         sleep 0.1
     done
+    return 0
+}
+# look ZONE: the address of www.ZONE in the answer section, or the rcode when there is none, or "none" for no answer in two seconds (one try).  The glue of the zone's NS is an address too: it is not looked at.
+look() {
+    ./dag @127.0.0.1 -p "$PS" "www.$1" A +nohexdump +time=2 +tries=1 2>/dev/null | awk -v n="www.$1." '
+        /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
+        $4 == "A" && tolower($1) == n { a = $5 }
+        END { if (a != "") print a; else if (s != "") print s; else print "none" }'
+}
+looks() { [ "$(look "$2")" = "$1" ]; }                              # looks WANT ZONE
+wait_look() { within "$3" looks "$1" "$2"; }                        # wait_look WANT ZONE SECONDS
+stored_all() { [ "$(key store.zones.stored)" = "$NZ" ]; }
+change_over() { co_f=$(zkey "$1" flags); [ $((${co_f:-0} & 64)) -ne 0 ]; }     # change_over ZONE: its record is the memory of a secondary (STORE_F_NONSTORE, 64)
+copy_is() { $KCTL zonestatus "$1" 2>&1 | grep -q "^Store: copy serial $2, "; }   # copy_is ZONE SERIAL
+# watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE.  Each zone is asked by a loop of its own, so that one that does not answer does not keep the others from being asked.
+watch() {
+    w_s=$1; shift
+    w_pids=""
+    for w_z in "$@"; do
+        (
+            trap - EXIT INT TERM
+            w_end=$(($(date +%s) + w_s))
+            while [ "$(date +%s)" -lt "$w_end" ]; do look "$w_z" >> "$T/seen.$w_z"; sleep 0.1; done
+        ) &
+        w_pids="$w_pids $!"
+    done
+    for w_p in $w_pids; do wait "$w_p"; done
 }
 only() {   # only ZONE TEXT ADDRESS... : the answers seen were these addresses alone
     o_z=$1; o_t=$2; shift 2
@@ -133,7 +144,7 @@ only() {   # only ZONE TEXT ADDRESS... : the answers seen were these addresses a
 # ================================================================ 1. the store has the zones, none is in memory
 echo "== 1. five NATIVE zones in the store; the server is started again, only par.test is asked for"
 start_s
-i=0; while [ $i -lt 300 ] && [ "$(key store.zones.stored)" != "$NZ" ]; do sleep 0.1; i=$((i + 1)); done
+within 30 stored_all
 v=$(key store.zones.stored)
 [ "$v" = "$NZ" ] && pass "store.zones.stored $v" || { fail "store.zones.stored '$v', want $NZ"; slog "Store|DB"; }
 stop_pid "$SRV" "$T/s.conf"; SRV=""
@@ -153,10 +164,9 @@ done
 sq "BEGIN; UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PD' WHERE name IN ('c1.test', 'k1.par.test');
     UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM' WHERE name = 'c2.test';
     UPDATE domains SET type = 'SLAVE', master = NULL WHERE name = 'r1.test'; COMMIT;"
-# not asked for until the record says that the change is over: the memory of a secondary (STORE_F_NONSTORE, 64)
+# not asked for until the record says that the change is over
 for z in c1.test k1.par.test; do
-    i=0; while [ $i -lt 300 ]; do f=$(zkey "$z" flags); [ $((${f:-0} & 64)) -ne 0 ] && break; sleep 0.1; i=$((i + 1)); done
-    [ $i -lt 300 ] && pass "$z: its record is the memory of a secondary" || fail "$z: the change was not recorded in 30 s: $(zline "$z")"
+    within 20 change_over "$z" && pass "$z: its record is the memory of a secondary" || fail "$z: the change was not recorded in 20 s: $(zline "$z")"
 done
 kari_wait_log "$T/s.log" "r1.test.*domains.master is NULL" 20 && pass "r1.test: the settings are refused" || { fail "r1.test: no line that domains.master is NULL"; slog "r1.test"; }
 watch 8 c1.test k1.par.test r1.test c2.test
@@ -165,23 +175,22 @@ only k1.par.test "answers with its data after the change (below par.test, master
 only r1.test "answers as the primary it was (domains.master is NULL: refused)" 192.0.2.60
 only c2.test "answers with its data, then with the masters'" 192.0.2.60 192.0.2.61
 for z in c1.test k1.par.test; do
-    kari_wait_log "$T/s.log" "zone '$z.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" 20 && pass "$z is a secondary with the primary's data" \
+    kari_wait_log "$T/s.log" "zone '$z.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" 5 && pass "$z is a secondary with the primary's data" \
         || { fail "$z: no 'becomes a secondary: it answers with the data it had' line"; slog "$z"; }
-    i=0; until $KCTL zonestatus "$z" 2>&1 | grep -q "^Store: copy serial 2026010110, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
-    $KCTL zonestatus "$z" 2>&1 | grep -q "^Store: copy serial 2026010110, " && pass "$z: the data is stored as the secondary's copy" \
+    within 5 copy_is "$z" 2026010110 && pass "$z: the data is stored as the secondary's copy" \
         || { fail "$z: no stored copy of serial 2026010110"; $KCTL zonestatus "$z" 2>&1 | sed 's/^/         /'; }
 done
-wait_look 192.0.2.61 c2.test 30 && pass "c2.test took the masters' AXFR of serial 100 (< 2026010110)" || { fail "c2.test: $(look c2.test), want 192.0.2.61"; slog "c2.test"; }
-i=0; until $KCTL zonestatus c2.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
-$KCTL zonestatus c2.test 2>&1 | grep -q "^Store: copy serial 100, " && pass "c2.test: the stored copy is the masters'" || { fail "c2.test: no stored copy of serial 100"; $KCTL zonestatus c2.test 2>&1 | sed 's/^/         /'; }
+wait_look 192.0.2.61 c2.test 20 && pass "c2.test took the masters' AXFR of serial 100 (< 2026010110)" || { fail "c2.test: $(look c2.test), want 192.0.2.61"; slog "c2.test"; }
+within 5 copy_is c2.test 100 && pass "c2.test: the stored copy is the masters'" || { fail "c2.test: no stored copy of serial 100"; $KCTL zonestatus c2.test 2>&1 | sed 's/^/         /'; }
 
 # ================================================================ 3. a restart, every master down
 echo "== 3. a restart with every master down"
 stop_pid "$P1" "$T/p1.conf"; P1=""
 stop_pid "$SRV" "$T/s.conf"; SRV=""
 start_s
-for z in c1.test k1.par.test r1.test; do wait_look 192.0.2.60 "$z" 20 || true; done
-wait_look 192.0.2.61 c2.test 20 || true
+# (the zones are read from the store when they are asked for: the first answers may take a moment; a zone that never answers is what the checks below say)
+for z in c1.test k1.par.test r1.test; do wait_look 192.0.2.60 "$z" 8 || true; done
+wait_look 192.0.2.61 c2.test 8 || true
 watch 6 c1.test k1.par.test r1.test c2.test
 only c1.test "answers with its data after the restart" 192.0.2.60
 only k1.par.test "answers with its data after the restart" 192.0.2.60
