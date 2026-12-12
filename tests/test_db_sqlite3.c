@@ -4366,6 +4366,88 @@ static bool bc_said(const bc_t *b, const char *want) {
     for (const char *p = b->c.log; *p; p++) have += *p == ' ';
     return n == have;
 }
+/* the driver with db_source_t.bad_rows: the scans go on, the bad rows say why, the rows of no zone are left out */
+typedef struct { unsigned rows, bad; char log[1200]; } br_t;
+static void br_add(br_t *b, const char *what, int64_t id, const char *bad) {
+    b->rows++;
+    if (bad) b->bad++;
+    const size_t l = strlen(b->log);
+    snprintf(b->log + l, sizeof(b->log) - l, " %s%lld%s%s", what, (long long)id, bad ? "!" : "", bad ? bad : "");
+}
+static int br_zone(void *ud, const db_zone_row_t *r) { br_add(ud, "z", r->id, r->bad); return 0; }
+static int br_rec(void *ud, int64_t did, const db_record_row_t *r) { (void)did; br_add(ud, "r", r->id, r->bad); return 0; }
+static int br_meta(void *ud, const db_meta_row_t *r) { br_add(ud, "m", r->domain_id, r->bad); return 0; }
+static int br_dv(void *ud, int64_t did, const char *vn) { br_add(ud, "v", did, vn ? NULL : "?"); return 0; }
+static int br_chg(void *ud, const db_change_entry_t *e) { br_add(ud, "c", e->domain_id, NULL); return 0; }
+static int br_chg1(void *ud, const db_change_row_t *e) { br_add(ud, "c", e->domain_id, NULL); return 0; }
+static int br_man(void *ud, const db_manifest_row_t *r) {
+    char what[60];
+    snprintf(what, sizeof(what), "[%u,%s,%s,%d,%u]", r->badw, r->name, r->type ? r->type : "-", r->has_state, r->nviews);
+    br_add(ud, what, r->id, r->bad);
+    return 0;
+}
+static void test_bad_rows(void) {
+    printf("bad rows: the driver goes on behind a cell that is no value when the reader asks for it\n");
+    const db_driver_t *D = &db_driver_sqlite3;
+    char path[600], err[DB_ERRLEN];
+    sqlite3 *db = make_db("badrows.db", path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) return;
+    raw_exec(db, ext);
+    free(ext);
+    for (int i = 1; i <= 5; i++) {
+        char n[20];
+        snprintf(n, sizeof(n), "z%d.test", i);
+        add_simple_zone(db, i, i * 10, n);
+    }
+    raw_exec(db, "UPDATE domains SET name = 'x' || char(0) WHERE id = 1; UPDATE domains SET type = 'SLAVE' || char(0) || 'q' WHERE id = 2;"
+                 "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (4, 'a'), (4, 'b' || char(0)), (5, 'c'), ('y', 'c');"
+                 "UPDATE records SET ttl = 'abc' WHERE id = 31; INSERT INTO records (id, domain_id, name, type, content) VALUES (99, 'y', 'w.test', 'A', '192.0.2.1');"
+                 "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (3, 'K', 'v'), (4, 'K', 'v' || char(0)), ('y', 'K', 'v')");
+    raw_exec(db, "UPDATE karidns_zone_state SET changed_at = 'abc' WHERE domain_id = 3");
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, true };
+    db_conn_t *c = NULL;
+    CHECK(D->open(&c, &src, err, sizeof(err)) == 0);
+    if (!c) return;
+    db_schema_info_t si;
+    CHECK(D->check_schema(c, &si) == 0 && D->begin_snapshot(c) == 0);
+    br_t b = { 0 };
+    CHECK_MSG(D->list_zones(c, br_zone, &b) == 0 && b.rows == 5 && b.bad == 2 && strstr(b.log, "z1!table domains id 1: column name") && strstr(b.log, "z2!table domains id 2: column type"), "list_zones:%s", b.log);
+    b = (br_t){ 0 };
+    CHECK_MSG(D->scan_records(c, NULL, br_rec, &b) == 0 && b.rows == 15 && b.bad == 1 && strstr(b.log, "r31!table records id 31: column ttl") && !strstr(b.log, "r99"), "scan_records:%s", b.log);
+    b = (br_t){ 0 };
+    CHECK_MSG(D->scan_metadata(c, NULL, br_meta, &b) == 0 && b.rows == 2 && b.bad == 1 && strstr(b.log, "m4!table domainmetadata"), "scan_metadata:%s", b.log);
+    b = (br_t){ 0 };
+    CHECK_MSG(D->scan_domain_views(c, NULL, br_dv, &b) == 0 && b.rows == 3 && b.bad == 1 && strstr(b.log, "v4!?"), "scan_domain_views:%s", b.log);
+    b = (br_t){ 0 };
+    int64_t last = 0;
+    unsigned n = 0;
+    CHECK_MSG(D->manifest_page(c, 0, 10, br_man, &b, &last, &n) == 0 && n == 5 && last == 5 && b.bad == 4, "manifest_page: %u rows:%s", n, b.log);
+    CHECK_MSG(strstr(b.log, "[1,,NATIVE,1,0]1!table domains id 1: column name") && strstr(b.log, "[2,z2.test,SLAVE,1,0]2!table domains id 2: column type") &&
+              strstr(b.log, "[4,z3.test,NATIVE,0,0]3!table karidns_zone_state id 3: column changed_at") && strstr(b.log, "[8,z4.test,NATIVE,1,1]4!table karidns_domain_views") && strstr(b.log, "[0,z5.test,NATIVE,1,1]5"),
+              "manifest_page:%s", b.log);
+    CHECK(D->end_snapshot(c) == 0);
+    uint64_t top = 0;
+    CHECK(D->current_cursor(c, &top) == 0);
+    raw_exec(db, "UPDATE records SET ttl = 5 WHERE id = 50");
+    raw_exec(db, "UPDATE karidns_changes SET domain_id = 'y' WHERE seq = (SELECT max(seq) FROM karidns_changes)");
+    raw_exec(db, "UPDATE records SET ttl = 6 WHERE id = 40");
+    db_change_pos_t pos;
+    bool more = true, gap = false;
+    db_change_pos_init(&pos, top);
+    b = (br_t){ 0 };
+    CHECK_MSG(D->changes_page(c, &pos, 10, br_chg, &b, &more, &gap) == 0 && gap && !more && b.rows == 1 && strstr(b.log, "c4") && pos.cursor == top + 2 && strstr(pos.bad, "table karidns_changes") && strstr(pos.bad, "domain_id"),
+              "changes_page: gap %d, cursor %llu from %llu, '%s',%s", gap, (unsigned long long)pos.cursor, (unsigned long long)top, pos.bad, b.log);
+    gap = true;
+    CHECK_MSG(D->changes_page(c, &pos, 10, br_chg, &b, &more, &gap) == 0 && !gap && !pos.bad[0] && b.rows == 1, "changes_page behind the bad row: gap %d, '%s'", gap, pos.bad);
+    db_change_pos_init(&pos, top);
+    b = (br_t){ 0 };
+    CHECK_MSG(D->changes_since(c, &pos, br_chg1, &b, &top, &gap) == 0 && gap && b.rows == 1 && strstr(pos.bad, "domain_id"), "changes_since: gap %d, '%s',%s", gap, pos.bad, b.log);
+    D->close(c);
+    sqlite3_close(db);
+}
+
 static void test_bad_cells_many(void) {
     printf("a cell that is no value costs its own zone: a pass, the change log, the metadata of the signer, the list of a plain schema, a dump, --check\n");
     signal(SIGPIPE, SIG_IGN);
@@ -4387,7 +4469,7 @@ static void test_bad_cells_many(void) {
     CHECK_MSG(st == EXIT_OK && b.c.complete && bc_said(&b, "=m.test. =v.test. =t.test. =n.test. =s.test. =g.test. =y.test."), "the first pass: %d, %s", st, b.c.log);
     /* a bad cell of each kind, and the good zone changes: the drain */
     raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'ALSO-NOTIFY', '192.0.2.1' || char(0));"
-                 "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'be' || char(0) || 'ta');"
+                 "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'gamma'), (2, 'be' || char(0) || 'ta');"
                  "UPDATE domains SET type = 'NATIVE' || char(0) WHERE id = 3;"
                  "UPDATE domains SET type = 'SLAVE' || char(0) WHERE id = 8;"
                  "UPDATE domains SET name = 'n.test' || char(0) WHERE id = 4;"
@@ -4439,7 +4521,7 @@ static void test_bad_cells_many(void) {
     st = bc_load(&b, KDB_BATCH_AUTO, false);
     CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && strstr(b.c.log, "+g.test."), "after it: status %d, %d pass(es),%s (want the change, and no pass)", st, b.c.mb, b.c.log);
     /* the mapping is a value again, and gives the zone to the other view: it goes */
-    raw_exec(db, "UPDATE karidns_domain_views SET view_name = 'gamma' WHERE domain_id = 2");
+    raw_exec(db, "DELETE FROM karidns_domain_views WHERE domain_id = 2 AND view_name <> 'gamma'");
     st = bc_load(&b, KDB_BATCH_AUTO, false);
     CHECK_MSG(st == EXIT_OK && bc_said(&b, "-2"), "the mapping was repaired: status %d,%s", st, b.c.log);
     bc_close(&b);
@@ -6887,6 +6969,7 @@ int main(int argc, char **argv) {
     test_find_zones_classes();
     test_fetch_batch();
     test_fetch_bad_cells();
+    test_bad_rows();
     test_bad_cells_many();
     test_batch_mapped();
     test_batches_07();

@@ -67,6 +67,7 @@ struct db_conn {
     char err[DB_ERRLEN];
     int cell_rc;                /* what col_text() / col_int() set *bad for: DB_ERR_DATA (the cell is no value), -1 (out of memory) */
     bool in_snapshot;
+    bool bad_rows;              /* db_source_t.bad_rows */
     bool has_changes;
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
@@ -216,6 +217,9 @@ static int64_t col_int(db_conn_t *c, sqlite3_stmt *st, int i, const char *table,
     return sqlite3_column_int64(st, i);
 }
 
+/* The cells of a row were read: does a bad one end the scan (c->cell_rc is the result then)?  No, when the reader takes bad rows (db_source_t.bad_rows) and the cell is no value; out of memory always does. */
+static bool row_ends(const db_conn_t *c, bool bad) { return bad && !(c->bad_rows && c->cell_rc == DB_ERR_DATA); }
+
 /* ------------------------------------------------------------------------------------------------------------- */
 /* open / close                                                                                                   */
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -252,6 +256,7 @@ static int sq_open_mode(db_conn_t **out, const db_source_t *src, char *err, size
         free(c);
         return ret;
     }
+    c->bad_rows = src->bad_rows;
     unsigned ms = src->busy_timeout_ms ? src->busy_timeout_ms : 5000;
     sqlite3_busy_timeout(c->db, ms > (unsigned)INT_MAX ? INT_MAX : (int)ms);
 #ifdef SQLITE_DBCONFIG_DEFENSIVE
@@ -729,10 +734,11 @@ static int sq_zone_loop(db_conn_t *c, sqlite3_stmt *st, db_zone_cb cb, void *ud)
         z.catalog = col_text(c, st, 4, "domains", id, "catalog", &bad);
         /* (column 6: the id of the SOA row, which is the row the error is about; NULL when the zone has no enabled apex SOA) */
         z.soa_content = col_text(c, st, 5, "records", sqlite3_column_int64(st, 6), "content", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        z.bad = bad ? c->err : NULL;
         if (cb(ud, &z) != 0) {
             ret = DB_STOPPED;
             break;
@@ -836,6 +842,7 @@ static int rec_loop(db_conn_t *c, sqlite3_stmt *st, db_record_cb cb, void *ud) {
         memset(&r, 0, sizeof(r));
         r.id = col_int(c, st, 1, "records", 0, "id", &bad);
         int64_t did = col_int(c, st, 0, "records", r.id, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;                      /* (a row of no zone) */
         r.name = col_text(c, st, 2, "records", r.id, "name", &bad);
         r.type = col_text(c, st, 3, "records", r.id, "type", &bad);
         r.content = col_text(c, st, 4, "records", r.id, "content", &bad);
@@ -846,10 +853,11 @@ static int rec_loop(db_conn_t *c, sqlite3_stmt *st, db_record_cb cb, void *ud) {
         /* NULL is disabled (the SQL joins' `disabled = 0` does not match it); anything but an integer is a bad cell, not "enabled" */
         r.disabled = sqlite3_column_type(st, 7) == SQLITE_NULL || col_int(c, st, 7, "records", r.id, "disabled", &bad) != 0;
         r.ordername = col_text(c, st, 8, "records", r.id, "ordername", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        r.bad = bad ? c->err : NULL;
         if (cb(ud, did, &r) != 0) {
             ret = DB_STOPPED;
             break;
@@ -914,6 +922,7 @@ static int apex_loop(db_conn_t *c, sqlite3_stmt *st, db_apex_cb cb, void *ud) {
         bool bad = false;
         db_apex_row_t r;
         r.domain_id = col_int(c, st, 0, "records", sqlite3_column_int64(st, 4), "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         const char *type = col_text(c, st, 1, "records", sqlite3_column_int64(st, 4), "type", &bad);
         r.is_soa = type && strcasecmp(type, "SOA") == 0;
         r.addr_type = type && strcasecmp(type, "A") == 0 ? 1 : type && strcasecmp(type, "AAAA") == 0 ? 28 : 0;
@@ -922,10 +931,11 @@ static int apex_loop(db_conn_t *c, sqlite3_stmt *st, db_apex_cb cb, void *ud) {
         r.ttl_null = sqlite3_column_type(st, 3) == SQLITE_NULL;
         r.ttl = r.ttl_null ? 0 : col_int(c, st, 3, "records", sqlite3_column_int64(st, 4), "ttl", &bad);
         if (bad && c->cell_rc == DB_ERR_DATA && sqlite3_column_int64(st, 6) != 0) continue;
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        r.bad = bad ? c->err : NULL;
         if (cb(ud, &r) != 0) {
             ret = DB_STOPPED;
             break;
@@ -974,12 +984,13 @@ static int dv_loop(db_conn_t *c, sqlite3_stmt *st, db_domain_view_cb cb, void *u
         }
         bool bad = false;
         int64_t did = col_int(c, st, 0, "karidns_domain_views", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         const char *vn = col_text(c, st, 1, "karidns_domain_views", did, "view_name", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
-        if (!vn) continue;                  /* the column is NOT NULL; a NULL name maps to no view */
+        if (!vn && !bad) continue;          /* the column is NOT NULL; a NULL name maps to no view */
         if (cb(ud, did, vn) != 0) {
             ret = DB_STOPPED;
             break;
@@ -1040,12 +1051,14 @@ static int meta_loop(db_conn_t *c, sqlite3_stmt *st, db_meta_cb cb, void *ud) {
         int64_t id = col_int(c, st, 3, "domainmetadata", 0, "id", &bad);
         db_meta_row_t m;
         m.domain_id = col_int(c, st, 0, "domainmetadata", id, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         m.kind = col_text(c, st, 1, "domainmetadata", id, "kind", &bad);
         m.content = col_text(c, st, 2, "domainmetadata", id, "content", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        m.bad = bad ? c->err : NULL;
         if (cb(ud, &m) != 0) {
             ret = DB_STOPPED;
             break;
@@ -1078,6 +1091,7 @@ static int keys_loop(db_conn_t *c, sqlite3_stmt *st, db_key_cb cb, void *ud) {
         if (sqlite3_column_type(st, 0) == SQLITE_NULL) continue;
         bool bad = false;
         const int64_t did = col_int(c, st, 0, "cryptokeys", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         if (bad) {
             ret = c->cell_rc;
             break;
@@ -1144,6 +1158,7 @@ static int sq_signer_waiting(db_conn_t *c, db_key_cb cb, void *ud) {
         }
         bool bad = false;
         const int64_t did = col_int(c, st, 0, "karidns_signer_state", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         if (bad) {
             ret = c->cell_rc;
             break;
@@ -1177,6 +1192,7 @@ static int sq_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
     sqlite3_stmt *st = c->st_changes;
     rearm(st);
     bi64(c, st, 1, (sqlite3_int64)after);
+    pos->bad[0] = '\0';
     uint64_t last = after;
     bool g = false, first = true;
     for (;;) {
@@ -1191,13 +1207,18 @@ static int sq_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
         row.pos = row.seq;
         bool bad = false;
         row.domain_id = col_int(c, st, 1, "karidns_changes", (int64_t)row.seq, "domain_id", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
         if (first && after > 0 && row.seq > after + 1) g = true;      /* rows after `after` were pruned */
         first = false;
         last = row.seq;
+        if (bad) {                                                    /* (it names no zone: left out, and only a pass tells what changed) */
+            g = true;
+            if (!pos->bad[0]) snprintf(pos->bad, sizeof(pos->bad), "%s", c->err);
+            continue;
+        }
         if (cb(ud, &row) != 0) {
             ret = DB_STOPPED;
             break;
@@ -1301,6 +1322,19 @@ static int sq_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_m
     return mg_rows(c, st, "manifest_page", after_id, cb, ud, last_id, nrows);
 }
 
+/* a cell (`what`, DB_MB_*) of the manifest row being read was no value when *bad: false when that ends the scan, else it is noted in the row and *bad is cleared */
+static bool mg_note(db_conn_t *c, db_mgroup_t *g, unsigned what, bool *bad) {
+    if (row_ends(c, *bad)) return false;
+    if (*bad) db_mgroup_bad(g, what, c->err);
+    *bad = false;
+    return true;
+}
+static void mg_why(db_conn_t *c, const char *table, const char *key, int64_t id, const char *why, bool *bad) {
+    set_err(c, "table %s %s %lld: %s", table, key, (long long)id, why);
+    *bad = true;
+    c->cell_rc = DB_ERR_DATA;
+}
+
 /* the rows of a bound manifest statement (one per domain and view, ordered by domain) to cb, one db_manifest_row_t per domain; the statement is reset at the end.  *last_id and
  * *nrows count the rows delivered; err_id: the id an error of the id column names */
 static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err_id, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows) {
@@ -1322,30 +1356,34 @@ static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err
         }
         if (g->open && id != g->row.id && (ret = mg_flush(cb, ud, g, last_id, nrows)) != 0) break;
         if (!g->open) {
-            const char *name = col_text(c, st, 1, "domains", id, "name", &bad);
-            const char *type = col_text(c, st, 2, "domains", id, "type", &bad);
-            bool has_state = sqlite3_column_type(st, 3) != SQLITE_NULL;
-            int64_t gen = has_state ? col_int(c, st, 3, "karidns_zone_state", id, "generation", &bad) : 0;
-            int64_t at = has_state ? col_int(c, st, 4, "karidns_zone_state", id, "changed_at", &bad) : 0;
-            const char *why = bad ? NULL : db_mgroup_start(g, id, name, type, has_state, gen, at);
-            if (why) {
-                set_err(c, "table domains id %lld: %s", (long long)id, why);
-                bad = true;
-                c->cell_rc = DB_ERR_DATA;
+            db_mgroup_clean(g);
+            const char *why, *name = col_text(c, st, 1, "domains", id, "name", &bad);
+            if (!bad && (why = db_mgroup_name_why(name)) != NULL) mg_why(c, "domains", "id", id, why, &bad);
+            if (bad) name = "";
+            bool go_on = mg_note(c, g, DB_MB_NAME, &bad);
+            char cut[DB_MANIFEST_TYPE_MAX + 1];
+            const char *type = go_on ? col_text(c, st, 2, "domains", id, "type", &bad) : NULL;
+            if (!bad && (why = db_mgroup_type_why(type)) != NULL) mg_why(c, "domains", "id", id, why, &bad);
+            if (bad && !row_ends(c, bad)) {                       /* what there is of it (up to the NUL): the kind is still to be seen */
+                const char *t = (const char *)sqlite3_column_text(st, 2);
+                snprintf(cut, sizeof(cut), "%s", t ? t : "");
+                type = cut;
             }
-            if (bad) {
+            go_on = go_on && mg_note(c, g, DB_MB_TYPE, &bad);
+            bool has_state = sqlite3_column_type(st, 3) != SQLITE_NULL;
+            int64_t gen = go_on && has_state ? col_int(c, st, 3, "karidns_zone_state", id, "generation", &bad) : 0;
+            int64_t at = go_on && has_state ? col_int(c, st, 4, "karidns_zone_state", id, "changed_at", &bad) : 0;
+            go_on = go_on && mg_note(c, g, DB_MB_STATE, &bad);
+            if (!go_on) {
                 ret = c->cell_rc;
                 break;
             }
+            (void)db_mgroup_start(g, id, name, type, has_state && !(g->row.badw & DB_MB_STATE), gen, at);      /* (the name and the type were looked at above) */
         }
         const char *vn = col_text(c, st, 5, "karidns_domain_views", id, "view_name", &bad);
         const char *why = !bad && vn ? db_mgroup_view(g, vn) : NULL;
-        if (why) {
-            set_err(c, "table karidns_domain_views domain %lld: %s", (long long)id, why);
-            bad = true;
-            c->cell_rc = DB_ERR_DATA;
-        }
-        if (bad) {
+        if (why) mg_why(c, "karidns_domain_views", "domain", id, why, &bad);
+        if (!mg_note(c, g, DB_MB_VIEWS, &bad)) {
             ret = c->cell_rc;
             break;
         }
@@ -1381,6 +1419,7 @@ static int sq_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
     sqlite3_stmt *st = c->st_cpage;
     rearm(st);
     uint64_t after = pos->cursor, mx = after;
+    pos->bad[0] = '\0';
     bi64(c, st, 1, (sqlite3_int64)after);
     bi64(c, st, 2, limit);
     int64_t cnt = 0;
@@ -1402,9 +1441,14 @@ static int sq_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
         e.seq = (uint64_t)sqlite3_column_int64(st, 1);              /* (the rowid and aggregates of it, and EXISTS: always integers) */
         bool bad = false;
         e.domain_id = col_int(c, st, 0, "karidns_changes", (int64_t)e.seq, "domain_id", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
+        }
+        if (bad) {                                                   /* (as changes_since) */
+            *gap = true;
+            if (!pos->bad[0]) snprintf(pos->bad, sizeof(pos->bad), "%s", c->err);
+            continue;
         }
         e.op = sqlite3_column_int64(st, 2) ? DB_CHANGE_UPSERT : DB_CHANGE_DELETE;
         e.pos_lo = e.pos_hi = e.seq;                                 /* (one writer: the highest seq of the domain stands for its rows) */
@@ -1461,12 +1505,14 @@ static int xt_loop(db_conn_t *c, sqlite3_stmt *st, const db_ext_sink_t *sink) {
         db_tag_row_t row;
         row.record_id = sqlite3_column_int64(st, 1);             /* (INTEGER PRIMARY KEY: always an integer) */
         int64_t did = col_int(c, st, 0, "records", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         row.location_tag = col_text(c, st, 2, "karidns_record_tags", row.record_id, "location_tag", &bad);
         row.ecs_tag = col_text(c, st, 3, "karidns_record_tags", row.record_id, "ecs_tag", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        row.bad = bad ? c->err : NULL;
         if (sink->record_tags(sink->ud, did, &row) != 0) {
             ret = DB_STOPPED;
             break;
@@ -1489,14 +1535,16 @@ static int xd_loop(db_conn_t *c, sqlite3_stmt *st, const db_ext_sink_t *sink) {
         db_tinydns_row_t row;
         row.record_id = sqlite3_column_int64(st, 1);             /* (INTEGER PRIMARY KEY: always an integer) */
         int64_t did = col_int(c, st, 0, "records", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         row.ttd_null = sqlite3_column_type(st, 2) == SQLITE_NULL;
         row.ttd = row.ttd_null ? 0 : col_int(c, st, 2, "karidns_record_tinydns", row.record_id, "ttd", &bad);
         row.loc = col_text(c, st, 3, "karidns_record_tinydns", row.record_id, "loc", &bad);
         row.countdown = sqlite3_column_type(st, 4) != SQLITE_NULL && col_int(c, st, 4, "karidns_record_tinydns", row.record_id, "countdown", &bad) != 0;
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        row.bad = bad ? c->err : NULL;
         if (sink->record_tinydns(sink->ud, did, &row) != 0) {
             ret = DB_STOPPED;
             break;
@@ -1517,14 +1565,16 @@ static int xg_loop(db_conn_t *c, sqlite3_stmt *st, const db_ext_sink_t *sink) {
         }
         bool bad = false;
         int64_t did = col_int(c, st, 0, "karidns_zone_tagdefs", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         db_tagdef_row_t row;
         row.kind = col_text(c, st, 1, "karidns_zone_tagdefs", did, "kind", &bad);
         row.tag = col_text(c, st, 2, "karidns_zone_tagdefs", did, "tag", &bad);
         row.cidr = col_text(c, st, 3, "karidns_zone_tagdefs", did, "cidr", &bad);
-        if (bad) {
+        if (row_ends(c, bad)) {
             ret = c->cell_rc;
             break;
         }
+        row.bad = bad ? c->err : NULL;
         if (sink->tagdef(sink->ud, did, &row) != 0) {
             ret = DB_STOPPED;
             break;
@@ -1671,6 +1721,7 @@ static int sq_signer_state_chunk(db_conn_t *c, const int64_t *ids, size_t n, db_
         }
         bool bad = false;
         const int64_t did = col_int(c, st, 0, "domainmetadata", 0, "domain_id", &bad);
+        if (bad && !row_ends(c, bad)) continue;
         if (bad) {
             ret = c->cell_rc;
             break;

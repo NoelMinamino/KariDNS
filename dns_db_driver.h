@@ -60,7 +60,19 @@ typedef struct {
     const char *conninfo_file;      /* postgresql: file holding the libpq conninfo (B10) */
     const char *schema;             /* postgresql: schema name (B10) */
     unsigned busy_timeout_ms;       /* 0 = 5000 */
+    bool bad_rows;                  /* a reader of many zones at once: a cell that is no value (DB_ERR_DATA) costs its own zone and does not end the scan.  See "bad rows" below */
 } db_source_t;
+
+/* Bad rows.  Without db_source_t.bad_rows a cell that is no value ends the scan with DB_ERR_DATA: right for a read of one zone (the verdict on it), and wrong for a read of all zones, where one cell of one
+ * zone then stopped the changes of the whole view until it was repaired.  With it the scan goes on and 0 is returned:
+ *   - list_zones, find_zones_in, scan_records*, scan_metadata*, scan_apex*, scan_ext*: the row comes with `bad` set (dns_pdns_reader.h), the reader refuses the zone of it.  A row whose domain_id is no
+ *     integer is of no zone and is left out (also in zones_with_keys*, signer_waiting, signer_state_in); find_zone*() and list_zones: domains.name that is no value is NULL
+ *   - scan_domain_views*: the callback gets view_name NULL (errmsg() says why): the zone has a mapping that nobody can read
+ *   - manifest_page, manifest_in: the row comes with `badw` and `bad` (db_manifest_row_t)
+ *   - changes_page, changes_since: a row whose domain_id is no integer names no zone: it is left out, *gap is set (only a pass over all zones tells what changed) and pos->bad says which row it was; the
+ *     position goes on behind it, so the next read does not meet it again
+ * Out of memory, and every error of the database itself, ends the scan as ever. */
+
 
 /* What check_schema() found.  Missing PowerDNS tables or columns are an error, not a flag. */
 typedef struct {
@@ -156,6 +168,7 @@ typedef struct {
     const char *content;
     bool ttl_null;
     int64_t ttl;
+    const char *bad;                            /* (bad rows: dns_pdns_reader.h) */
 } db_apex_row_t;
 typedef int (*db_apex_cb)(void *ud, const db_apex_row_t *row);
 typedef int (*db_record_cb)(void *ud, int64_t domain_id, const db_record_row_t *row);
@@ -170,7 +183,7 @@ typedef struct { const db_record_row_t *row; bool auth; } db_ins_t;          /* 
  * karidns_changes.seq the transaction wrote (0, 0 = none; PostgreSQL always 0). */
 typedef struct { char xid[24]; uint64_t seq_first, seq_last; } db_write_id_t;
 typedef int (*db_reload_cb)(void *ud, const db_reload_row_t *row);
-typedef int (*db_domain_view_cb)(void *ud, int64_t domain_id, const char *view_name);
+typedef int (*db_domain_view_cb)(void *ud, int64_t domain_id, const char *view_name);      /* view_name NULL: it is no value (only with db_source_t.bad_rows) */
 typedef struct { const char *name, *settings, *bad; } db_profile_row_t; /* one row of karidns_profiles; bad: why the settings are no value (settings is NULL then), NULL: they are one */
 typedef int (*db_profile_cb)(void *ud, const db_profile_row_t *row);
 /* B8: the three extension tables, one callback each.  domain_id is the zone of the row (records.domain_id for the record tables). */
@@ -205,8 +218,14 @@ typedef struct {
     uint64_t stamp_gen, stamp_time;         /* the version stamp: karidns_zone_state.generation, changed_at */
     unsigned nviews;                        /* karidns_domain_views rows of the domain (0 = no row: the loader's rule for "no mapping" applies); sorted by name in the C locale */
     const char *views[DB_MANIFEST_MAX_VIEWS];
+    unsigned badw;                          /* DB_MB_*: what of the row is no value (0 without db_source_t.bad_rows) */
+    const char *bad;                        /* the first reason (the table, the row and the column), NULL: none */
 } db_manifest_row_t;
 typedef int (*db_manifest_cb)(void *ud, const db_manifest_row_t *row);
+#define DB_MB_NAME 1u                       /* domains.name: name is "" */
+#define DB_MB_TYPE 2u                       /* domains.type: type is what can be read of it (cut), or NULL */
+#define DB_MB_STATE 4u                      /* karidns_zone_state: has_state is false */
+#define DB_MB_VIEWS 8u                      /* karidns_domain_views: a name that is no value, or too many of them: views[] is not the whole mapping */
 
 typedef enum {
     DB_CHANGE_UPSERT = 1,                   /* the domain exists in the page's snapshot: read it and send it for every view it maps to */
@@ -228,6 +247,7 @@ typedef int (*db_change_entry_cb)(void *ud, const db_change_entry_t *e);
  * again with db_change_pos_init() reads every row from the cursor on, which is never wrong, only more.  Members are for the driver; the
  * loader never interprets them. */
 #define DB_CHANGE_SNAP_MAX 1024             /* the text of a pg_snapshot (xmin:xmax:xip,...) kept in db_change_pos_t; a longer one is not kept */
+#define DB_CHANGE_BAD_MAX 200
 #define DB_CHANGE_IDENT_MAX 96              /* the identity of the server a kept position was read from (PostgreSQL: system identifier, start time, last checkpoint) */
 typedef struct {
     uint64_t cursor;                        /* SQLite3: the highest seq consumed.  PostgreSQL: the xmin floor: transactions below it are consumed */
@@ -243,6 +263,7 @@ typedef struct {
                                              * recovery, a failover that lost a WAL tail: xids and seq values given out again) drops them: one full read */
     char ident_next[DB_CHANGE_IDENT_MAX];   /* PostgreSQL: the server of this drain's first page */
     bool used;                              /* PostgreSQL: this drain left out what the drain before delivered (its ident was the server's) */
+    char bad[DB_CHANGE_BAD_MAX];            /* out (db_source_t.bad_rows): the first row that the last call left out, "" = none */
     char epoch[24];                         /* PostgreSQL, out: the life of the server (server_epoch()) read in the statement of this drain's first page */
 } db_change_pos_t;
 static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
@@ -252,7 +273,7 @@ static inline void db_change_pos_init(db_change_pos_t *p, uint64_t cursor) {
     p->hw = 0;
     p->snap[0] = p->snap_next[0] = p->ident[0] = p->ident_next[0] = '\0';
     p->used = false;
-    p->epoch[0] = '\0';
+    p->epoch[0] = p->bad[0] = '\0';
 }
 
 /* Assembles a manifest row from the rows of the join (one per domain and view).  Shared by both drivers; the row's strings are copies. */
@@ -261,16 +282,31 @@ typedef struct {
     bool open;
     char name[DB_MANIFEST_NAME_MAX + 1], type[DB_MANIFEST_TYPE_MAX + 1];
     char vbuf[DB_MANIFEST_MAX_VIEWS][DB_MANIFEST_VIEW_MAX + 1];
+    char bad[DB_ERRLEN];
 } db_mgroup_t;
+/* before the cells of a new domain are read: nothing is bad yet */
+static inline void db_mgroup_clean(db_mgroup_t *g) {
+    g->row.badw = 0;
+    g->row.bad = NULL;
+}
+static inline void db_mgroup_bad(db_mgroup_t *g, unsigned what, const char *why) {
+    if (!g->row.badw) {
+        snprintf(g->bad, sizeof(g->bad), "%s", why);
+        g->row.bad = g->bad;
+    }
+    g->row.badw |= what;
+}
+/* NULL, or why the column is none that a manifest row can carry */
+static inline const char *db_mgroup_name_why(const char *name) { return !name ? "column name is NULL" : strlen(name) > DB_MANIFEST_NAME_MAX ? "column name is too long" : NULL; }
+static inline const char *db_mgroup_type_why(const char *type) { return type && strlen(type) > DB_MANIFEST_TYPE_MAX ? "column type is too long" : NULL; }
 /* NULL = ok, else the reason (the driver adds table and id): name NULL is "name is NULL".  gen and at are the columns as the database has them: a negative value (the schema's CHECK
  * forbids one for the generation; an older or edited table can have one) is 0 for both drivers (review D-5: PostgreSQL made it a huge stamp, SQLite3 0) */
 static inline const char *db_mgroup_start(db_mgroup_t *g, int64_t id, const char *name, const char *type, bool has_state, int64_t gen_col, int64_t at_col) {
     const uint64_t gen = gen_col < 0 ? 0 : (uint64_t)gen_col, at = at_col < 0 ? 0 : (uint64_t)at_col;
-    if (!name) return "column name is NULL";
-    size_t n = strlen(name);
-    if (n > DB_MANIFEST_NAME_MAX) return "column name is too long";
-    if (type && strlen(type) > DB_MANIFEST_TYPE_MAX) return "column type is too long";
-    memcpy(g->name, name, n + 1);
+    const char *why = db_mgroup_name_why(name);
+    if (!why) why = db_mgroup_type_why(type);
+    if (why) return why;
+    memcpy(g->name, name, strlen(name) + 1);
     if (type) memcpy(g->type, type, strlen(type) + 1);
     g->row.id = id;
     g->row.name = g->name;

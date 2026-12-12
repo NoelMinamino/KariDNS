@@ -609,6 +609,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
   A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too.
   A row with a cell that is no value (SQLite3: a text in `ttl`, a NUL byte) refuses its own zone only: before, it could keep the zones that were read together with it from being read.
+- **One bad cell in the database stopped every change of a view** (#TBD): the tables that the loader reads for many zones at once (`domains`, `domainmetadata`, `karidns_zone_state`,
+  `karidns_domain_views`, `karidns_changes`, and with `store none` and `--dump` all of them) were given up at the first cell that is no value (a NUL byte, a text in an integer column). No
+  zone of the view got its changes until that cell was repaired, and no command said so. Such a cell now costs its own zone: it is refused with the table, the row and the column and goes on
+  with the data it had, and the others are changed, added and deleted as ever. No zone is taken for deleted because its row cannot be read: while a zone has a name that cannot be read, a
+  listing of every zone deletes nothing.
 - **A database zone that takes longer than 30 seconds to read was never served** (#TBD): the server gave the request up, threw the zone away when it came and asked for it again, for
   ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
 - **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, a first fill kept every zone in memory. Only a zone of which the

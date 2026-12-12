@@ -69,6 +69,8 @@
 #include "dns_zone_image.h"
 
 /* ------------------------------------------------------------------ row structs (design 2.1) */
+/* bad: NULL, or why a cell of the row is no value (the table, the row id and the column), valid until the callback returns; that cell is NULL or 0 in the row.  Only a connection that was opened with
+ * db_source_t.bad_rows gets such a row; every driver sets the member.  The readers below (pdns_zone_add_*()) do not look at it: the caller refuses the zone of the row. */
 typedef struct {                                /* one row of `domains` with its apex SOA */
     int64_t id;
     const char *name;                           /* as stored (lowercase, no trailing dot) */
@@ -76,22 +78,24 @@ typedef struct {                                /* one row of `domains` with its
     const char *master;                         /* NULL if NULL */
     const char *catalog;                        /* NULL if NULL */
     const char *soa_content;                    /* NULL when the zone has no enabled apex SOA */
+    const char *bad;                            /* (below) */
 } db_zone_row_t;
 
 typedef struct {                                /* one row of `records` */
     int64_t id, ttl, prio;
     bool ttl_null, prio_null, disabled;
     const char *name, *type, *content, *ordername;   /* type NULL = ENT row; ordername NULL if NULL */
+    const char *bad;
 } db_record_row_t;
 
-typedef struct { int64_t domain_id; const char *kind, *content; } db_meta_row_t;
+typedef struct { int64_t domain_id; const char *kind, *content, *bad; } db_meta_row_t;
 /* B8: rows of the extension tables (design 3.7).  karidns_record_tags: record_id -> location_tag, ecs_tag (NULL or "" = no tag).
  * karidns_record_tinydns: record_id -> ttd (unix time of the TAI64 time stamp; NULL = none), loc (1-2 characters, NULL = none),
  * countdown (a ttd that is the expiry of a countdown TTL).  karidns_zone_tagdefs: kind 'location' | 'ecs' | 'tinydns', tag,
  * cidr; the rows of a zone are given in table order (the order of the definitions in a zone file: the first tag that matches wins). */
-typedef struct { int64_t record_id; const char *location_tag, *ecs_tag; } db_tag_row_t;
-typedef struct { int64_t record_id; bool ttd_null; int64_t ttd; const char *loc; bool countdown; } db_tinydns_row_t;
-typedef struct { const char *kind, *tag, *cidr; } db_tagdef_row_t;
+typedef struct { int64_t record_id; const char *location_tag, *ecs_tag, *bad; } db_tag_row_t;
+typedef struct { int64_t record_id; bool ttd_null; int64_t ttd; const char *loc; bool countdown; const char *bad; } db_tinydns_row_t;
+typedef struct { const char *kind, *tag, *cidr, *bad; } db_tagdef_row_t;
 /* pos: where the row is in the order that the cursor of changes_max() / changes_since() is in (0.6.0 item C): SQLite3 the seq (the cursor is the highest seq, a row is read by a snapshot whose cursor is >= pos); PostgreSQL the xid8 of the
  * transaction that wrote the row (the cursor is the xmin of a snapshot: the row is in every snapshot whose xmin is > pos) */
 typedef struct { uint64_t seq; int64_t domain_id; uint64_t pos; } db_change_row_t;

@@ -156,6 +156,26 @@ static db_conn_t *open_drv(const char *schema) {
     return rc == 0 ? c : NULL;
 }
 
+/* a connection that takes bad rows (db_source_t.bad_rows), and what comes over it: the rows, the bad ones and the last reason */
+static db_conn_t *open_drv_bad(const char *schema) {
+    db_source_t src = { "postgresql", NULL, g_ci, schema, 0, true };
+    char err[DB_ERRLEN];
+    db_conn_t *c = NULL;
+    int rc = D->open(&c, &src, err, sizeof(err));
+    CHECK_MSG(rc == 0 && c, "open: %s", err);
+    return rc == 0 ? c : NULL;
+}
+typedef struct { unsigned rows, bad, badw; int64_t bad_id; char why[DB_ERRLEN]; } brow_t;
+static void brow_add(brow_t *b, int64_t id, const char *bad) {
+    b->rows++;
+    if (!bad) return;
+    b->bad++;
+    b->bad_id = id;
+    snprintf(b->why, sizeof(b->why), "%s", bad);
+}
+static int brow_rec(void *ud, int64_t did, const db_record_row_t *r) { (void)did; brow_add(ud, r->id, r->bad); return 0; }
+static int brow_man(void *ud, const db_manifest_row_t *r) { brow_add(ud, r->id, r->bad); ((brow_t *)ud)->badw |= r->badw; return 0; }
+
 /* ---- callbacks that collect ---- */
 typedef struct { int n; int64_t id[4000]; char name[8][64]; char type[8][16]; char master[8][32]; char soa[8][80]; bool soa_null[8]; bool master_null[8]; int stop_after; } zacc_t;
 /* D1a step 6: scan_apex rows */
@@ -1192,6 +1212,20 @@ static void test_int_cells(void) {
         CHECK_MSG(rc == DB_ERR_DATA && a->n == 0 && strstr(D->errmsg(c), "column ttl of the result: the value is not an integer"), "ttl '%s': rc %d, %d rows, %s", bad_vals[k], rc, a->n, D->errmsg(c));
         D->end_snapshot(c);
         free(a);
+    }
+    {   /* a reader of many zones: the row comes with the reason, and the scan goes on */
+        Q("INSERT INTO karidns_test_s3.records (id, domain_id, name, type, content, ttl) VALUES (52, 5, 'a.int.test', 'A', '192.0.2.1', '300')");
+        db_conn_t *b = open_drv_bad("karidns_test_s3");
+        if (b) {
+            brow_t br;
+            memset(&br, 0, sizeof(br));
+            CHECK(D->check_schema(b, &si) == 0 && D->begin_snapshot(b) == 0);
+            const int rc = D->scan_records(b, NULL, brow_rec, &br);
+            CHECK_MSG(rc == 0 && br.rows == 2 && br.bad == 1 && br.bad_id == 51 && strstr(br.why, "table records id 51: column ttl of the result"), "bad rows: rc %d, %u rows, %u bad, '%s'", rc, br.rows, br.bad, br.why);
+            D->end_snapshot(b);
+            D->close(b);
+        }
+        Q("DELETE FROM karidns_test_s3.records WHERE id = 52");
     }
     static const struct { const char *v; int64_t want; } good[] = { { "300", 300 }, { "-1", -1 }, { "9223372036854775807", INT64_MAX }, { "0", 0 } };
     for (size_t k = 0; k < sizeof(good) / sizeof(good[0]); k++) {
@@ -3172,6 +3206,16 @@ static void test_paged(void) {
         CHECK_HAS(D->errmsg(c), "(32)");
         CHECK_MSG(pg_test_manifest_rows == 33 + 1 + 32, "the page brought %u rows (33 + 1 + 32 expected)", pg_test_manifest_rows);
         mp_free(&a);
+        db_conn_t *b = open_drv_bad(NULL);                         /* a reader of many zones: the domain comes with what is wrong, and the page goes on */
+        if (b) {
+            brow_t br;
+            memset(&br, 0, sizeof(br));
+            db_schema_info_t sib;
+            CHECK(D->check_schema(b, &sib) == 0);
+            const int rc = D->manifest_page(b, 200000, 10, brow_man, &br, &last, &n);
+            CHECK_MSG(rc == 0 && n == 3 && br.rows == 3 && br.bad == 1 && br.bad_id == 200001 && br.badw == DB_MB_VIEWS && strstr(br.why, "(32)"), "bad rows: rc %d, %u rows, %u bad (%u), '%s'", rc, n, br.bad, br.badw, br.why);
+            D->close(b);
+        }
         CHECK(D->manifest_page(c, 200002, 10, mp_cb, &a, &last, &n) == 0 && n == 2 && a.n == 2);
         CHECK_MSG(a.n == 2 && a.id[0] == 200003 && a.has_state[0] && a.gen[0] == 0, "generation -5: stamp %llu", a.n ? (unsigned long long)a.gen[0] : 0ull);
         CHECK(a.n == 2 && a.id[1] == 200005 && a.nviews[1] == 32);

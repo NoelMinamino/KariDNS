@@ -260,17 +260,18 @@ typedef struct {
     int64_t g_source;                 /* ... with this source id, serial and digest (copied from the inventory by plan_diff(), */
     uint32_t g_serial;                /* so that the conversion threads never read the inventory) */
     uint8_t g_digest[KDB_DIGEST_LEN];
+    char *bad;                        /* a cell of the zone in a list of many zones is no value (dns_db_driver.h, bad rows): the reason the zone is refused with; NULL: none */
     uint32_t bidx;                    /* a batch of fetch requests (x->fb): the request this zone answers, 1-based (0 = none: the request of x->fetch_req) */
 } zinfo_t;
-typedef struct { int64_t domain_id; char *kind; char *content; } meta_t;
+typedef struct { int64_t domain_id; char *kind; char *content; bool bad; } meta_t;      /* bad: content is why the row is no value */
 typedef struct { meta_t *v; size_t n, cap; bool oom; } mset_t;
 
 /* ---- B8: the rows of karidns_record_tags / karidns_record_tinydns / karidns_zone_tagdefs (design 3.7) ----
  * Copies, in scan order (domain_id ascending; within a domain the order of the table's scan).  A bulk load keeps the rows of every
  * zone (x->ext, read only while the conversion threads run); a one-zone read fills the worker's own set. */
-typedef struct { int64_t domain_id, record_id; char *loc, *ecs; } xtag_t;
-typedef struct { int64_t domain_id, record_id; bool ttd_null; int64_t ttd; char *loc; bool countdown; } xtd_t;
-typedef struct { int64_t domain_id; char *kind, *tag, *cidr; } xdef_t;
+typedef struct { int64_t domain_id, record_id; char *loc, *ecs; bool bad; } xtag_t;                     /* bad: loc (xdef_t: tag) is why the row is no value */
+typedef struct { int64_t domain_id, record_id; bool ttd_null; int64_t ttd; char *loc; bool countdown, bad; } xtd_t;
+typedef struct { int64_t domain_id; char *kind, *tag, *cidr; bool bad; } xdef_t;
 typedef struct {
     xtag_t *tags; size_t nt, ct;
     xtd_t *td; size_t nd, cd;
@@ -302,7 +303,8 @@ static int eset_tags_cb(void *ud, int64_t did, const db_tag_row_t *r) {
     xtag_t *t = &e->tags[e->nt];
     t->domain_id = did;
     t->record_id = r->record_id;
-    t->loc = dup_or_null(r->location_tag, &e->oom);
+    t->bad = r->bad != NULL;
+    t->loc = dup_or_null(r->bad ? r->bad : r->location_tag, &e->oom);
     t->ecs = dup_or_null(r->ecs_tag, &e->oom);
     if (e->oom) {
         free(t->loc);
@@ -322,7 +324,8 @@ static int eset_td_cb(void *ud, int64_t did, const db_tinydns_row_t *r) {
     t->ttd_null = r->ttd_null;
     t->ttd = r->ttd;
     t->countdown = r->countdown;
-    t->loc = dup_or_null(r->loc, &e->oom);
+    t->bad = r->bad != NULL;
+    t->loc = dup_or_null(r->bad ? r->bad : r->loc, &e->oom);
     if (e->oom) return 1;
     e->nd++;
     return 0;
@@ -334,7 +337,8 @@ static int eset_def_cb(void *ud, int64_t did, const db_tagdef_row_t *r) {
     xdef_t *t = &e->defs[e->ng];
     t->domain_id = did;
     t->kind = dup_or_null(r->kind, &e->oom);
-    t->tag = dup_or_null(r->tag, &e->oom);
+    t->bad = r->bad != NULL;
+    t->tag = dup_or_null(r->bad ? r->bad : r->tag, &e->oom);
     t->cidr = dup_or_null(r->cidr, &e->oom);
     if (e->oom) {
         free(t->kind);
@@ -391,19 +395,24 @@ ESET_LOWER(eset_lower_td, xtd_t)
 ESET_LOWER(eset_lower_defs, xdef_t)
 
 /* the rows of zone `id` into the reader; the reader checks them (a bad row fails the zone at pdns_zone_finish()) */
-static void eset_feed(const eset_t *e, int64_t id, pdns_zone_t *z) {
+/* NULL, or why a row of the zone is no value (the zone is refused) */
+static const char *eset_feed(const eset_t *e, int64_t id, pdns_zone_t *z) {
     for (size_t i = eset_lower_tags(e->tags, e->nt, id); i < e->nt && e->tags[i].domain_id == id && !z->failed; i++) {
-        db_tag_row_t r = { e->tags[i].record_id, e->tags[i].loc, e->tags[i].ecs };
+        if (e->tags[i].bad) return e->tags[i].loc;
+        db_tag_row_t r = { e->tags[i].record_id, e->tags[i].loc, e->tags[i].ecs, NULL };
         pdns_zone_add_tags(z, &r);
     }
     for (size_t i = eset_lower_td(e->td, e->nd, id); i < e->nd && e->td[i].domain_id == id && !z->failed; i++) {
-        db_tinydns_row_t r = { e->td[i].record_id, e->td[i].ttd_null, e->td[i].ttd, e->td[i].loc, e->td[i].countdown };
+        if (e->td[i].bad) return e->td[i].loc;
+        db_tinydns_row_t r = { e->td[i].record_id, e->td[i].ttd_null, e->td[i].ttd, e->td[i].loc, e->td[i].countdown, NULL };
         pdns_zone_add_tinydns(z, &r);
     }
     for (size_t i = eset_lower_defs(e->defs, e->ng, id); i < e->ng && e->defs[i].domain_id == id && !z->failed; i++) {
-        db_tagdef_row_t r = { e->defs[i].kind, e->defs[i].tag, e->defs[i].cidr };
+        if (e->defs[i].bad) return e->defs[i].tag;
+        db_tagdef_row_t r = { e->defs[i].kind, e->defs[i].tag, e->defs[i].cidr, NULL };
         pdns_zone_add_tagdef(z, &r);
     }
+    return NULL;
 }
 
 
@@ -430,6 +439,8 @@ typedef struct { inv_ent_t **tab; size_t nb, count; } inv_t;
 
 /* per source (view name): the change log position of the last complete load, and (B9) the state of its auto reload */
 #define AUTO_ERRLEN 160
+#define VS_NONAME_MAX 64
+#define VS_BAD_MAX 64
 #define COV_XIDS 8                           /* vstate_t.cov: the transactions above the cursor one entry keeps; more are not covered (the zone may be listed) */
 typedef struct {
     uint64_t seq;
@@ -469,6 +480,15 @@ typedef struct {
     bool st_init, plain_warned;
     int64_t hold_until;
     db_change_pos_t chpos;               /* the position of the last drain of the change log (st_drain()): its cursor and, PostgreSQL, what it delivered (external audit F-50) */
+    /* (the store protocol) the domains that were met with a name that is no value (the first VS_NONAME_MAX).  A manifest entry and an upsert need a name, so such a zone cannot be told to the Backend.
+     * noname_owed: the last pass met one and was ended as one that is not complete (nothing was deleted): when none is left, every zone is listed again (store_view()).  While one is left the Backend is
+     * given no cursor to keep, so that a loader that starts again meets it again; and a one-zone reload of a name that is not found deletes nothing (st_emit_listed()) */
+    int64_t noname[VS_NONAME_MAX];
+    unsigned n_noname;
+    bool noname_owed;
+    /* what was said in the log of the zones whose rows have a cell that is no value: once for each zone and reason (st_bad_note()) */
+    struct { int64_t id; uint32_t h; } bad_said[VS_BAD_MAX];
+    unsigned n_bad_said;
     char pepoch[24];                     /* `store none`: the life of the server (server_epoch()) seq was taken under ("" = none: a full compare) */
 } vstate_t;
 
@@ -560,6 +580,9 @@ typedef struct {
         bool w_read;                  /* 0.7: the wait set above was read for this load (w may be NULL: none waits) */
         const struct idset *sig;      /* ... and the zones with the metadata X-KARIDNS-SIGNER=1 then (signer_zones()); sig_known false: the driver cannot list them */
         bool sig_known;
+        uint32_t noname;              /* this pass: the domains whose name is no value (vstate_t.noname) */
+        bool bad_change;              /* the gap of the drain is a row of the change log that names no zone */
+        bool bad_more;                /* said in this load that more zones have bad cells than vstate_t.bad_said holds */
         struct st_pend *pend;         /* the entries put off until the wait set is read again (st_pend_flush()) */
         size_t npend, cpend;
     } st;
@@ -1189,7 +1212,8 @@ static int zone_cb(void *ud, const db_zone_row_t *r) {
     z->name = r->name ? strdup(r->name) : NULL;
     z->type = r->type ? strdup(r->type) : NULL;
     z->master = r->master ? strdup(r->master) : NULL;
-    if ((r->name && !z->name) || (r->type && !z->type) || (r->master && !z->master)) goto oom;
+    z->bad = r->bad ? strdup(r->bad) : NULL;
+    if ((r->name && !z->name) || (r->type && !z->type) || (r->master && !z->master) || (r->bad && !z->bad)) goto oom;
     if (x->io) {                                     /* stream mode: the diff needs the canonical name and the serial */
         char canon[DNS_NAME_TEXT_SIZE];
         if (pdns_canonical_zone_name(z->name, canon)) {
@@ -1218,6 +1242,7 @@ oom:                                                 /* the strings of this zone
     free(z->type);
     free(z->master);
     free(z->canon);
+    free(z->bad);
     return x->oom = true;
 }
 
@@ -1607,9 +1632,11 @@ static int meta_cb(void *ud, const db_meta_row_t *r) {
     }
     meta_t *e = &m->v[m->n];
     e->domain_id = r->domain_id;
+    const char *const content = r->bad ? r->bad : r->content;
+    e->bad = r->bad != NULL;
     e->kind = r->kind ? strdup(r->kind) : NULL;
-    e->content = r->content ? strdup(r->content) : NULL;
-    if ((r->kind && !e->kind) || (r->content && !e->content)) {
+    e->content = content ? strdup(content) : NULL;
+    if ((r->kind && !e->kind) || (content && !e->content)) {
         free(e->kind);
         free(e->content);
         return m->oom = true;
@@ -1809,6 +1836,7 @@ typedef struct wk {
     int (*deliver)(struct wk *w, size_t pos, zres_t *r);   /* nonzero: stop */
     void *dud;
     char errtext[240];
+    char bad[DB_ERRLEN];              /* why a record of the zone at wi is no value ("" = none): the zone is refused */
 } wk_t;
 
 #define WZ(w, pos) (&(w)->x->zones[(w)->x->wl[pos]])
@@ -2081,25 +2109,32 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
     }
     if (w->oom) {
         r->kind = ZR_FATAL;
+    } else if (zi->bad || w->bad[0]) {              /* (the zone alone is refused; its rows in the tables that are read for all zones together, bad rows) */
+        zres_fail(r, zi->bad ? zi->bad : w->bad);
     } else if (!zi->name) {
         zres_fail(r, "domains.name is NULL");
     } else if (tr) {
         zres_fail(r, tr);
     } else {
+        const char *rowbad = NULL;
         /* metadata of this zone (sorted by domain_id) */
         const mset_t *m = w->bulk_meta ? w->bulk_meta : &w->zmeta;
         for (size_t mi = (w->bulk_meta || w->grouped) ? meta_lower(m, zi->id) : 0; !z->failed && mi < m->n && m->v[mi].domain_id == zi->id; mi++) {
-            db_meta_row_t row = { zi->id, m->v[mi].kind, m->v[mi].content };
+            if (m->v[mi].bad) {
+                rowbad = m->v[mi].content;
+                break;
+            }
+            db_meta_row_t row = { zi->id, m->v[mi].kind, m->v[mi].content, NULL };
             pdns_zone_add_meta(z, &row);
         }
-        if (skind == KDB_ZK_PRIMARY && !zi->summary && x->has_ext) eset_feed(w->bulk_meta ? &x->ext : &w->zext, zi->id, z);      // B8: tags, tinydns attributes, tag definitions
+        if (!rowbad && skind == KDB_ZK_PRIMARY && !zi->summary && x->has_ext) rowbad = eset_feed(w->bulk_meta ? &x->ext : &w->zext, zi->id, z);      // B8: tags, tinydns attributes, tag definitions
         const struct lprof *pf = NULL;
         char pwhy[200];
-        const char *why = zone_refusal(x, zi, z, skind, &pf, pwhy, sizeof(pwhy));
+        const char *why = rowbad ? rowbad : zone_refusal(x, zi, z, skind, &pf, pwhy, sizeof(pwhy));
         if (!x->check)
             for (size_t i = 0; i < z->n_warnings; i++)
                 lg(LOG_WARNING, "warning: %s", z->warnings[i]);
-        if (x->check) chk_zone_report(x, zi, z, pf && !pf->bad ? pf : NULL);        // B12: warnings, the zone checks of karicheck, the settings text
+        if (x->check && !rowbad) chk_zone_report(x, zi, z, pf && !pf->bad ? pf : NULL);        // B12: warnings, the zone checks of karicheck, the settings text
         if (why) {
             zres_fail(r, why);
         } else {
@@ -2132,6 +2167,7 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
     pdns_zone_free(z);
     w->cur = NULL;
     w->cur_open = false;
+    w->bad[0] = '\0';
 }
 
 static int send_simple_header(ctx_t *x);
@@ -2237,6 +2273,10 @@ static int rec_cb(void *ud, int64_t did, const db_record_row_t *row) {
     if (w->oom) {
         w->stop = true;
         return 1;
+    }
+    if (row->bad) {
+        if (!w->bad[0] && !zinfo_no_rows(WZ(w, w->wi))) snprintf(w->bad, sizeof(w->bad), "%s", row->bad);
+        return 0;
     }
     if (w->cur && !w->cur->failed && !zinfo_no_rows(WZ(w, w->wi))) pdns_zone_add_record(w->cur, row);   /* B7b: a SLAVE's rows are PowerDNS's copy of the transfer */
     return 0;
@@ -2798,6 +2838,12 @@ static zinfo_t *zinfo_by_id(ctx_t *x, int64_t id) {         /* x->zones is in do
     return lo < x->nz && x->zones[lo].id == id ? &x->zones[lo] : NULL;
 }
 
+/* a row of the zone in a list of many zones is no value: the zone is refused with the first reason.  false: out of memory */
+static bool zinfo_note_bad(zinfo_t *z, const char *why) {
+    if (z && !z->bad) z->bad = strdup(why);
+    return !z || z->bad;
+}
+
 /* The glue of the zone: for each NS target (in the order of tag 20) that is at or below the apex, its A and AAAA rows in id order (the order of the zone: the
  * zone in memory answers a target with the RRs it has, in file order), without a row that repeats an address, with the lowest TTL of the rows of one type
  * (RFC 2181 5.2: an RRset has one TTL; the zone image harmonizes it).  More than KDB_APEX_GLUE_PER_NS addresses for one target make the zone keep no apex (the
@@ -2914,6 +2960,10 @@ static int apex_cb(void *ud, const db_apex_row_t *row) {
         a->n_xadr = 0;
     }
     if (!a->z || a->oom) return a->oom ? 1 : 0;
+    if (row->bad) {                                             /* (the zone is refused, as its body would be: no apex) */
+        a->ns_ok = false;
+        return zinfo_note_bad(a->z, row->bad) ? 0 : (a->oom = true);
+    }
     uint32_t deft = a->x->opts.default_ttl ? a->x->opts.default_ttl : PDNS_DEFAULT_TTL;
     uint32_t ttl = row->ttl_null ? deft : (row->ttl < 0 ? 0 : row->ttl > PDNS_MAX_TTL ? PDNS_MAX_TTL : (uint32_t)row->ttl);
     if (row->addr_type && row->name && a->z->canon) {           /* an address of a name outside the zone (the third part of the scan): for the NOTIFY the Backend sends */
@@ -3077,6 +3127,7 @@ static void ctx_view_reset(ctx_t *x) {
         free(x->zones[i].type);
         free(x->zones[i].master);
         free(x->zones[i].canon);
+        free(x->zones[i].bad);
         free(x->zones[i].apex);
     }
     free(x->zones);
@@ -3244,6 +3295,7 @@ static void cov_prune(vstate_t *vs, const ctx_t *x) {
     vs->ncov = w;
 }
 
+static bool st_row_unreadable(ctx_t *x, const db_schema_info_t *si, int64_t id);
 /* Stream mode, one source: which zones to read (zinfo.want) and which to delete.  Called inside the snapshot, after
  * list_zones.  compare_all: read every listed zone (the digest gate then decides what is sent).  0, -1 (out of memory, or the output failed),
  * or -2 (the signer's state or the metadata X-KARIDNS-SIGNER could not be read: x->st.dberr; the zones are not sent without knowing). */
@@ -3288,6 +3340,10 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
                     if (cr != 0) {
                         lg(LOG_WARNING, "view '%s': cannot read the change log (%s); comparing every zone",
                            io->vnames[x->vslot], x->drv->errmsg(x->conn));
+                        compare_all = true;
+                        lost = true;
+                    } else if (gap && x->plan_pos.bad[0]) {
+                        lg(LOG_ERR, "view '%s': a row of the change log names no zone (%s); comparing every zone", io->vnames[x->vslot], x->plan_pos.bad);
                         compare_all = true;
                         lost = true;
                     } else if (gap) {
@@ -3350,7 +3406,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         z->want = false;
         z->summary = false;
         if (!z->canon) {
-            z->want = compare_all;                 /* an unusable name is reported when everything is compared */
+            z->want = compare_all || (z->bad && chg_has(x, z->id));      /* an unusable name is reported when everything is compared (one that is no value: also when it became so) */
             continue;
         }
         inv_ent_t *e = inv_find(&io->inv, x->vslot, z->canon);
@@ -3448,6 +3504,12 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
     for (size_t b = 0; b < (only_zone ? (one ? 1u : 0u) : io->inv.nb); b++) {
         for (inv_ent_t *e = only_zone ? one : io->inv.tab[b]; e; e = only_zone ? NULL : e->next) {
             if (e->vslot != x->vslot || e->mark == gen || !e->known) continue;
+            const zinfo_t *there = zinfo_by_id(x, e->source_id);
+            if (there && there->bad && !there->canon) continue;      /* its domain is listed with a name that is no value: not deleted, it keeps the data of before */
+            if (only_zone && st_row_unreadable(x, si, e->source_id)) {      /* (a one-zone reload looks for the name: the domain may be there and its name be no value) */
+                lg(LOG_ERR, "zone '%s' is not deleted: no domain has this name, and the row of its domain cannot be read (%s)", e->name, x->drv->errmsg(x->conn));
+                continue;
+            }
             if (ng == cg) {
                 size_t nc = cg ? cg * 2 : 16;
                 gone_t *n = realloc(gone, nc * sizeof(*n));
@@ -3474,7 +3536,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
  * for this source is logged and ignored, so a zone meant for another server's view is not served here by mistake).  The
  * names are compared in C, case-insensitively like view names everywhere else, never with an SQL collation. */
 typedef struct {
-    const ctx_t *x;
+    ctx_t *x;
     int64_t *any, *mine, *known;          /* domain ids that have a row / a row for this view / a row for any view of this
                                              source (stream mode), ascending */
     size_t nany, cany, nmine, cmine, nknown, cknown;
@@ -3506,6 +3568,10 @@ static bool view_uses_shared_source(const struct lio *io, const char *name) {
 static int map_cb(void *ud, int64_t did, const char *vn) {
     mapctx_t *m = ud;
     if (push_id(&m->any, &m->nany, &m->cany, did) != 0) return m->oom = true;
+    if (!vn) {                                              /* the name is no value: the zone may be this view's, so it is kept and refused (its data of before stay), never taken for deleted */
+        if (push_id(&m->mine, &m->nmine, &m->cmine, did) != 0 || push_id(&m->known, &m->nknown, &m->cknown, did) != 0) return m->oom = true;
+        return zinfo_note_bad(zinfo_by_id(m->x, did), m->x->drv->errmsg(m->x->conn)) ? 0 : (m->oom = true);
+    }
     if (strcasecmp(vn, m->x->map_view) == 0) {
         if (push_id(&m->mine, &m->nmine, &m->cmine, did) != 0) return m->oom = true;
         if (push_id(&m->known, &m->nknown, &m->cknown, did) != 0) return m->oom = true;
@@ -3559,6 +3625,7 @@ static int apply_mapping(ctx_t *x, const db_schema_info_t *si) {
                 free(x->zones[i].type);
                 free(x->zones[i].master);
                 free(x->zones[i].canon);
+                free(x->zones[i].bad);
             }
         }
         x->nz = keep;
@@ -3633,7 +3700,7 @@ static int fetch_summary(ctx_t *x, const db_schema_info_t *si) {
     }
     pdns_zone_set_summary(z, zi->serial, zi->has_timers, zi->t_refresh, zi->t_retry, zi->t_expire);
     for (size_t i = 0; !z->failed && i < m.n; i++) {
-        db_meta_row_t row = { zi->id, m.v[i].kind, m.v[i].content };
+        db_meta_row_t row = { zi->id, m.v[i].kind, m.v[i].content, NULL };      /* (a read of one zone: no row is bad, the read fails) */
         pdns_zone_add_meta(z, &row);
     }
     mset_free(&m);
@@ -3784,10 +3851,60 @@ static void st_ident(const db_source_t *src, const char *epoch, uint8_t out[KDB_
 
 /* does the view mapping (karidns_domain_views rows of the domain, apply_mapping() rules) give the domain to this view? */
 static bool st_mapped(const ctx_t *x, const db_manifest_row_t *r) {
-    if (!x->map_view || r->nviews == 0) return true;
+    if (!x->map_view || r->nviews == 0 || (r->badw & DB_MB_VIEWS)) return true;      /* (a mapping that cannot be read whole: the zone may be this view's; its body is refused until it is repaired) */
     for (unsigned k = 0; k < r->nviews; k++)
         if (strcasecmp(r->views[k], x->map_view) == 0) return true;
     return false;
+}
+
+/* ---- a row that has a cell that is no value, in a read of many zones (dns_db_driver.h, bad rows) ----
+ * It costs its own zone: the zone is listed as one that is there, without what cannot be read, and the read of its body refuses it with the reason (a verdict: the zone counts in store.zones.rejected and
+ * its data of before go on being served).  A zone whose version stamp is no value is listed without one and is read whenever it is listed.  A zone whose name is no value cannot be listed at all:
+ * nothing is said of it in a drain, and a pass that meets one deletes nothing (vstate_t.noname). */
+#define ST_BAD_NAME_TEXT "the zone keeps the data it has, and no zone is deleted because a listing does not have it, until the name is repaired"
+static uint32_t st_text_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+    return h;
+}
+static void st_noname_add(vstate_t *vs, int64_t id) {
+    for (unsigned k = 0; k < vs->n_noname; k++)
+        if (vs->noname[k] == id) return;
+    if (vs->n_noname < VS_NONAME_MAX) vs->noname[vs->n_noname++] = id;
+}
+/* said once for a zone and a reason, not at every load */
+static void st_bad_note(ctx_t *x, int64_t id, unsigned badw, const char *bad) {
+    vstate_t *vs = &x->io->vst[x->vslot];
+    const uint32_t h = st_text_hash(bad);
+    unsigned k = 0;
+    while (k < vs->n_bad_said && vs->bad_said[k].id != id) k++;
+    if (k < vs->n_bad_said && vs->bad_said[k].h == h) return;
+    const char *vn = x->io->vnames[x->vslot];
+    if (k == VS_BAD_MAX) {
+        if (!x->st.bad_more) lg(LOG_ERR, "view '%s': more than %u zones have a cell that is no value, for example: %s", vn, VS_BAD_MAX, bad);
+        x->st.bad_more = true;
+        return;
+    }
+    if (k == vs->n_bad_said) vs->n_bad_said++;
+    vs->bad_said[k].id = id;
+    vs->bad_said[k].h = h;
+    lg(LOG_ERR, "view '%s': %s (domains.id %lld): %s", vn, bad, (long long)id,
+       (badw & DB_MB_NAME) ? ST_BAD_NAME_TEXT : (badw & (DB_MB_TYPE | DB_MB_VIEWS)) ? "the zone is refused until it is repaired, its data of before are served" :
+       "the zone has no version stamp until its next change: it is read whenever the zones are listed");
+}
+/* the rows of the zone are values (again), or it is gone: a later bad one is said again */
+static void st_bad_gone(vstate_t *vs, int64_t id) {
+    for (unsigned k = 0; k < vs->n_bad_said; k++)
+        if (vs->bad_said[k].id == id) {
+            vs->bad_said[k] = vs->bad_said[--vs->n_bad_said];
+            return;
+        }
+}
+/* The kind of a zone, and why its type cannot be offered (NULL: it can).  A type that is no value is offered: by what can be read of it, else as a primary; the read of the body refuses it. */
+static const char *st_type(const char *type, unsigned badw, uint8_t *kind) {
+    const char *why = zone_type_reason(type);
+    *kind = why ? KDB_ZK_PRIMARY : zone_sec_kind(type);
+    return (badw & DB_MB_TYPE) ? NULL : why;
 }
 
 /* the zones the signer keeps (signer-wait): sorted by domain id */
@@ -4063,8 +4180,20 @@ static int st_man_cb(void *ud, const db_manifest_row_t *r) {
         }
         return 0;
     }
+    vstate_t *vs = &x->io->vst[x->vslot];
+    if (r->badw) st_bad_note(x, r->id, r->badw, r->bad);
+    else if (vs->n_bad_said) st_bad_gone(vs, r->id);
+    if (r->badw & DB_MB_NAME) {                         /* (it is there, and cannot be listed: the pass is not complete, st_pass()) */
+        char t[40];
+        snprintf(t, sizeof(t), "domains.id %lld", (long long)r->id);
+        st_skip_note(x, t, "its name is no value");
+        x->st.noname++;
+        st_noname_add(vs, r->id);
+        return 0;
+    }
     char canon[DNS_NAME_TEXT_SIZE];
-    const char *why = zone_type_reason(r->type);
+    uint8_t kind;
+    const char *why = st_type(r->type, r->badw, &kind);
     if (why) {
         st_skip_note(x, r->name, why);
         return 0;
@@ -4074,16 +4203,15 @@ static int st_man_cb(void *ud, const db_manifest_row_t *r) {
         return 0;
     }
     const bool held = idset_has(x->st.w, r->id);              /* (0.7 signer-wait: a pass of a start or of an auto batch holds the zones that wait for the signer, store_view()) */
-    vstate_t *vs = &x->io->vst[x->vslot];
     if (!held && x->st.w_read && st_put_off(x, r->id, r->has_state, sigw_has(vs, r->id))) {      /* (the signer's state is read again for it after the page: st_pend_flush()) */
-        if (st_pend_add(x, r->id, r->name, canon, zone_sec_kind(r->type), r->has_state, r->stamp_gen, r->stamp_time, sigw_has(vs, r->id), true) != 0) {
+        if (st_pend_add(x, r->id, r->name, canon, kind, r->has_state, r->stamp_gen, r->stamp_time, sigw_has(vs, r->id), true) != 0) {
             x->st.fail = true;
             return 1;
         }
         return 0;
     }
     if ((held && sigw_hold(x->io, vs, r->id, r->name) != 0) ||
-        st_man_add(x, r->id, canon, zone_sec_kind(r->type), r->has_state, r->stamp_gen, r->stamp_time, false, 0, held ? KDB_EF_HOLD : 0) != 0) {
+        st_man_add(x, r->id, canon, kind, r->has_state, r->stamp_gen, r->stamp_time, false, 0, held ? KDB_EF_HOLD : 0) != 0) {
         x->st.fail = true;
         return 1;
     }
@@ -4091,7 +4219,7 @@ static int st_man_cb(void *ud, const db_manifest_row_t *r) {
 }
 
 /* The pass over every domain: MANIFEST_BEGIN .. MANIFEST_END.  The cursor was taken before (cursor_valid: the source has a change log).  0, or an EXIT_* status;
- * after an error the pass is ended with complete = 0 (no sweep). */
+ * after an error, and when a domain has a name that is no value, the pass is ended with complete = 0 (no sweep). */
 static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
     uint64_t count = 0;
     if (x->drv->count_domains && x->drv->count_domains(x->conn, x->map_view, &count) != 0) count = 0;     /* (an estimate: a failure is not worth an error) */
@@ -4102,6 +4230,9 @@ static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
     int status = EXIT_OK;
     int64_t after = 0;
     x->st.fail = false;
+    x->st.noname = 0;
+    x->io->vst[x->vslot].n_noname = 0;
+    x->io->vst[x->vslot].noname_owed = false;
     for (;;) {
         int64_t last = after;
         unsigned nrows = 0;
@@ -4152,7 +4283,9 @@ static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
         if (!x->io_error && !x->io->eof && !x->io->failed && !g_stop && st_man_end_msg(x, cursor, cursor_valid, false) != 0) x->io_error = true;
         return status;
     }
-    if (st_man_end_msg(x, cursor, cursor_valid, true) != 0) {
+    /* (a domain whose name is no value could not be listed: the Backend must not take it for deleted, nor any other zone, as it cannot tell which one it is) */
+    x->io->vst[x->vslot].noname_owed = x->st.noname != 0;
+    if (st_man_end_msg(x, cursor, cursor_valid, x->st.noname == 0) != 0) {
         x->io_error = true;
         return EXIT_ERROR;
     }
@@ -4183,6 +4316,8 @@ typedef struct {
     bool found, mapped, has_type, has_state;
     uint64_t gen, at;
     const char *name, *type;
+    unsigned badw;                    /* db_manifest_row_t */
+    const char *bad;
 } st_rowinfo_t;
 
 /* one domain, read by its id: the page of the manifest that starts after id - 1 and has one row */
@@ -4192,6 +4327,8 @@ typedef struct {
     bool found, mapped, has_type, has_state;
     uint64_t gen, at;
     char name[DB_MANIFEST_NAME_MAX + 1], type[DB_MANIFEST_TYPE_MAX + 1];
+    unsigned badw;
+    char bad[DB_ERRLEN];
 } st_look_t;
 
 static int st_look_cb(void *ud, const db_manifest_row_t *r) {
@@ -4205,6 +4342,8 @@ static int st_look_cb(void *ud, const db_manifest_row_t *r) {
     l->has_state = r->has_state;
     l->gen = r->stamp_gen;
     l->at = r->stamp_time;
+    l->badw = r->badw;
+    if (r->badw) snprintf(l->bad, sizeof(l->bad), "%s", r->bad);
     return 1;
 }
 
@@ -4217,6 +4356,12 @@ static int st_lookup(ctx_t *x, int64_t id, st_look_t *l) {
     unsigned n = 0;
     int rc = x->drv->manifest_page(x->conn, id - 1, 1, st_look_cb, l, &last, &n);
     return rc == DB_STOPPED ? 0 : rc;
+}
+
+/* a one-zone read (no bad rows): is there a domain with this id whose row has a cell that is no value? */
+static bool st_row_unreadable(ctx_t *x, const db_schema_info_t *si, int64_t id) {
+    st_look_t l;
+    return si->has_zone_state && x->drv->manifest_page && st_lookup(x, id, &l) == DB_ERR_DATA;
 }
 
 /* 0.7 signer-wait: the entries that are put off until the signer's state is read again.  The wait set is read in a snapshot of its own (signer_wait_set()) before a pass or a drain
@@ -4310,15 +4455,23 @@ static int st_emit_row(ctx_t *x, int64_t id, const st_rowinfo_t *r, bool held, b
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
     char canon[DNS_NAME_TEXT_SIZE];
+    if (r->found && r->mapped && r->badw) st_bad_note(x, id, r->badw, r->bad);
+    else if (vs->n_bad_said) st_bad_gone(vs, id);
+    if (r->found && r->mapped && (r->badw & DB_MB_NAME)) {
+        st_noname_add(vs, id);
+        return 0;                                          /* it is there and cannot be named: neither an upsert nor a delete, the Backend keeps what it has; the repair is a change */
+    }
     bool have_canon = r->found && pdns_canonical_zone_name(r->name, canon);
-    if (r->found && r->mapped && have_canon && !zone_type_reason(r->has_type ? r->type : NULL)) {
+    uint8_t kind;
+    const char *const type_why = st_type(r->has_type ? r->type : NULL, r->badw, &kind);
+    if (r->found && r->mapped && have_canon && !type_why) {
         /* (0.7: a load that holds by the wait set and not by the metadata, a start or a diff that keeps the holds: the entry is put off until the signer's state is read again, st_pend_flush();
          * so is the release of a listed zone, st_sigw_release()) */
         if (!held && !force && x->st.w_read && !sigw_auto(x) && st_put_off(x, id, r->has_state, sigw_has(vs, id)))
-            return st_pend_add(x, id, r->name, canon, zone_sec_kind(r->has_type ? r->type : NULL), r->has_state, r->gen, r->at, sigw_has(vs, id), false);
+            return st_pend_add(x, id, r->name, canon, kind, r->has_state, r->gen, r->at, sigw_has(vs, id), false);
         if (held && !force && sigw_add(io, vs, id, r->name) != 0) return -1;
         if (!held || force) sigw_del(io, vs, id);
-        return st_ch_add(x, id, KDB_CH_UPSERT, canon, zone_sec_kind(r->has_type ? r->type : NULL), r->has_state, r->gen, r->at,
+        return st_ch_add(x, id, KDB_CH_UPSERT, canon, kind, r->has_state, r->gen, r->at,
                          force ? KDB_EF_FORCE : held ? KDB_EF_HOLD : 0, false, 0);
     }
     sigw_del(io, vs, id);
@@ -4333,7 +4486,7 @@ static int st_entry_for(ctx_t *x, int64_t id, bool held, bool force) {
         x->st.dberr = rc;
         return -2;
     }
-    st_rowinfo_t ri = { l.found, l.mapped, l.has_type, l.has_state, l.gen, l.at, l.name, l.type };
+    st_rowinfo_t ri = { l.found, l.mapped, l.has_type, l.has_state, l.gen, l.at, l.name, l.type, l.badw, l.bad };
     return st_emit_row(x, id, &ri, held, force);
 }
 
@@ -4352,7 +4505,7 @@ static int st_run_cb(void *ud, const db_manifest_row_t *r) {
     st_run_t *u = ud;
     while (u->k < u->n && u->it[u->k].id < r->id) u->k++;
     if (u->k >= u->n || u->it[u->k].id != r->id) return 0;
-    st_rowinfo_t ri = { true, st_mapped(u->x, r), r->type != NULL, r->has_state, r->stamp_gen, r->stamp_time, r->name, r->type };
+    st_rowinfo_t ri = { true, st_mapped(u->x, r), r->type != NULL, r->has_state, r->stamp_gen, r->stamp_time, r->name, r->type, r->badw, r->bad };
     u->seen[u->k] = true;
     if (st_emit_row(u->x, r->id, &ri, u->held[u->k], false) != 0) {
         u->rc = -1;
@@ -4477,6 +4630,8 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         pages++;
         if (gap) {
             *gap_out = true;
+            x->st.bad_change = pos->bad[0] != '\0';
+            if (x->st.bad_change) lg(LOG_ERR, "view '%s': a row of the change log names no zone (%s): it is passed over, and every zone is listed once in its place", io->vnames[x->vslot], pos->bad);
             kdb_enc_reset(&x->enc);
             x->st.msg_open = false;
             goto out;
@@ -4514,6 +4669,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
             int rc2 = 0;
             if (it.v[i].op == KDB_CH_DELETE) {
                 sigw_del(io, vs, it.v[i].id);
+                if (vs->n_bad_said) st_bad_gone(vs, it.v[i].id);
                 rc2 = st_ch_add(x, it.v[i].id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0);
                 i++;
             } else {
@@ -4534,7 +4690,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
                     } else {
                         for (size_t q = i; q <= j && rc2 == 0; q++)
                             if (!seen[q]) {                    /* not in the table any more */
-                                st_rowinfo_t none = { false, false, false, false, 0, 0, NULL, NULL };
+                                st_rowinfo_t none = { false, false, false, false, 0, 0, NULL, NULL, 0, NULL };
                                 rc2 = st_emit_row(x, it.v[q].id, &none, false, false);
                             }
                     }
@@ -4573,7 +4729,9 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         }
         const bool last = !more;
         if (x->st.msg_open || (last && x->st.sent_changes)) {
-            if (st_ch_flush(x, last ? pos->cursor : start, last) != 0) {
+            /* (while a domain has a name that is no value the Backend keeps no cursor: a loader that starts again reads the log from the one before, or makes the pass again; vstate_t.noname) */
+            const bool keep = last && vs->n_noname == 0;
+            if (st_ch_flush(x, keep ? pos->cursor : start, keep) != 0) {
                 x->io_error = true;
                 status = EXIT_ERROR;
                 goto out;
@@ -4648,6 +4806,17 @@ static bool st_put_off(const ctx_t *x, int64_t id, bool has_state, bool listed) 
     return x->st.sig_known ? idset_has(x->st.sig, id) : has_state;
 }
 
+/* Is a domain left whose name is no value, of those that were met?  (Read again at each load that has something to read, VS_NONAME_MAX lookups at most; one that cannot be read is left.) */
+static bool st_noname_left(ctx_t *x, vstate_t *vs) {
+    unsigned w = 0;
+    for (unsigned i = 0; i < vs->n_noname; i++) {
+        st_look_t l;
+        if (st_lookup(x, vs->noname[i], &l) != 0 || (l.found && (l.badw & DB_MB_NAME))) vs->noname[w++] = vs->noname[i];
+    }
+    vs->n_noname = w;
+    return w != 0;
+}
+
 /* One view of a source that has karidns_zone_state and karidns_changes: a drain from the cursor, or a pass and a drain.  ST_PLAIN: the source lacks either (the caller lists it).
  * 0, or an EXIT_* status.  The connection is the load's own, opened and closed here; no snapshot is held between pages. */
 static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
@@ -4657,6 +4826,10 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     bool reused = false;
     dev_t fdev = 0;
     ino_t fino = 0;
+    db_source_t rsrc = *src;
+    rsrc.bad_rows = true;                                  /* (a reader of many zones: a cell that is no value costs its own zone) */
+    src = &rsrc;
+    x->st.bad_more = x->st.bad_change = false;
     int rc = conn_for(x, src, &reused, &fdev, &fino);
     if (rc != 0) return rc;
     int status = EXIT_OK;
@@ -4707,6 +4880,10 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         full = true;
         why = "the database is not the one the cursor belongs to";
     }
+    if (vs->n_noname && !st_noname_left(x, vs) && vs->noname_owed && !full) {
+        full = true;
+        why = "the names of the zones that were no values are repaired: what was not deleted then is looked at now";
+    }
     uint64_t cursor = vs->seq;
     if (!full) {
         x->change_seq = cursor;
@@ -4715,7 +4892,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         if (status != EXIT_OK) goto out;
         if (gap) {
             full = true;
-            why = "the change log no longer reaches back to the cursor";
+            why = x->st.bad_change ? "a row of the change log names no zone" : "the change log no longer reaches back to the cursor";
         } else {
             vs->seq = cursor;
             lgd(1, "view '%s': followed the change log to %llu: %u zone(s) upserted, %u deleted", vn, (unsigned long long)cursor, x->n_zones, x->n_deleted);
@@ -4790,6 +4967,10 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         char canon[DNS_NAME_TEXT_SIZE];
         if (x->nz == 0) {                                  /* not in the database (or not this view's): the Backend deletes it by name */
             if (!pdns_canonical_zone_name(only_zone, canon)) return 0;
+            if (vs->n_noname && st_noname_left(x, vs)) {   /* (it may be the one whose name is no value: not deleted, the request says why) */
+                snprintf(x->errtext, sizeof(x->errtext), "no zone has this name, and domains.id %lld has a name that cannot be read: it may be this zone, which is not deleted", (long long)vs->noname[0]);
+                return EXIT_ERROR;
+            }
             gone_t g;
             snprintf(g.name, sizeof(g.name), "%s", canon);
             g.source_id = 0;
@@ -4874,6 +5055,10 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
     cov_clear(vs);
     vs->need_full = false;
     x->change_seq = vs->seq;
+    x->st.bad_more = false;
+    vs->n_noname = 0;                                      /* (a plain source is listed at every change: nothing is owed) */
+    vs->noname_owed = false;
+    size_t noname = 0;
     int status = EXIT_OK;
     if (st_man_begin_msg(x, x->nz, 0, false, KDB_MF_PLAIN) != 0) {
         x->io_error = true;
@@ -4883,12 +5068,22 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
     x->st.fail = false;
     for (size_t i = 0; i < x->nz; i++) {
         const zinfo_t *z = &x->zones[i];
-        const char *tr = zone_type_reason(z->type);
+        uint8_t kind;
+        const unsigned badw = !z->bad ? 0 : !z->name ? DB_MB_NAME : !z->type ? DB_MB_TYPE : DB_MB_VIEWS;      /* (any other cell that is no value: the body is refused, as with the mapping) */
+        const char *tr = st_type(z->type, badw, &kind);
         const bool held = idset_has(&w, z->id);
-        if (tr || !z->canon) {
+        if (z->bad) st_bad_note(x, z->id, badw, z->bad);
+        else if (vs->n_bad_said) st_bad_gone(vs, z->id);
+        if (badw & DB_MB_NAME) {                           /* (it is there, and cannot be listed: the pass is not complete) */
+            char t[40];
+            snprintf(t, sizeof(t), "domains.id %lld", (long long)z->id);
+            st_skip_note(x, t, "its name is no value");
+            noname++;
+            st_noname_add(vs, z->id);
+        } else if (tr || !z->canon) {
             st_skip_note(x, z->name ? z->name : "?", tr ? "type" : "not a valid domain name");
         } else if ((held && sigw_hold(io, vs, z->id, z->name) != 0) ||
-                   st_man_add(x, z->id, z->canon, zone_sec_kind(z->type), false, 0, 0, z->has_serial, z->serial, held ? KDB_EF_HOLD : 0) != 0) {
+                   st_man_add(x, z->id, z->canon, kind, false, 0, 0, z->has_serial, z->serial, held ? KDB_EF_HOLD : 0) != 0) {
             if (!x->io_error) {                                /* (else the message st_man_add() ended could not be written) */
                 lg(LOG_ERR, "out of memory");
                 x->oom = true;
@@ -4897,7 +5092,7 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
             goto out;
         }
     }
-    if (st_man_flush(x) != 0 || st_man_end_msg(x, 0, false, true) != 0) {
+    if (st_man_flush(x) != 0 || st_man_end_msg(x, 0, false, noname == 0) != 0) {
         x->io_error = true;
         status = EXIT_ERROR;
         goto out;
@@ -5303,6 +5498,9 @@ static int fetch_resolve(ctx_t *x, const db_schema_info_t *si) {
 static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone, bool whole) {
     ctx_view_reset(x);
     x->only_name = only_zone;
+    db_source_t rsrc = *src;                              /* a reader of many zones: a cell that is no value costs its own zone (a read of one zone, or of the zones of a fetch, says why it failed) */
+    rsrc.bad_rows = !x->fetch && !only_zone;
+    src = &rsrc;
     bool reused = false;
     dev_t fdev = 0;
     ino_t fino = 0;
@@ -5691,6 +5889,7 @@ static bool chk_path_access(const char *what, const char *path, bool rw) {
 
 static int chk_map_cb(void *ud, int64_t did, const char *vn) {
     ctx_t *x = ud;
+    if (!vn) return zinfo_note_bad(zinfo_by_id(x, did), x->drv->errmsg(x->conn)) ? 0 : (x->oom = true);
     if (x->chk_nmap >= x->chk_cmap) {
         size_t nc = x->chk_cmap ? x->chk_cmap * 2 : 256;
         struct chk_map *nm = realloc(x->chk_map, nc * sizeof(*nm));
@@ -5822,6 +6021,9 @@ static int run_check(ctx_t *x, const db_source_t *src) {
     const char *file = sqlite ? src->database_file : src->conninfo_file;
     if (file && !chk_path_access(sqlite ? "database file" : "conninfo-file", file, sqlite)) return EXIT_ERROR;
     if (g_state_file) chk_state_file(g_state_file);
+    db_source_t rsrc = *src;
+    rsrc.bad_rows = true;                                 /* (as a load of the view: every zone that is refused is one finding) */
+    src = &rsrc;
     int rc = x->drv->open(&x->conn, src, err, sizeof(err));
     if (rc != 0) {
         chk_linef('E', "%s", err);
@@ -6514,6 +6716,7 @@ static void view_source(const db_driver_t *drv, const lview_t *v, db_source_t *s
     src->conninfo_file = v->conninfo;
     src->schema = sqlite ? NULL : v->source;
     src->busy_timeout_ms = 0;
+    src->bad_rows = false;                               /* (store_view(), run_view_once() and run_check() say what their reads are) */
 }
 
 /* One batch: the difference between the databases and the Backend's inventory, for every view (only_view >= 0: for that
@@ -6549,12 +6752,13 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     bool seen_view = false;
     /* 0.7 (KDB_FEAT_BATCH_STATUS): where each view's change log stood before this batch; a batch the Backend's store could not record (BATCH_RESULT tag 7) sets them
      * back, so the next load reads those changes again instead of going past them */
-    struct vsave { uint64_t seq; bool seq_valid, need_full; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; } *vsave = io->nvn ? calloc(io->nvn, sizeof(*vsave)) : NULL;
+    struct vsave { uint64_t seq; bool seq_valid, need_full, noname; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; } *vsave = io->nvn ? calloc(io->nvn, sizeof(*vsave)) : NULL;
     const size_t nsave = vsave ? io->nvn : 0;
     for (size_t i = 0; vsave && i < nsave; i++) {
         vsave[i].seq = io->vst[i].seq;
         vsave[i].seq_valid = io->vst[i].seq_valid;
         vsave[i].need_full = io->vst[i].need_full;
+        vsave[i].noname = io->vst[i].noname_owed;
         memcpy(vsave[i].ident, io->vst[i].ident, sizeof(vsave[i].ident));      /* (the identity the cursor belongs to: a pass of the batch sets a new one) */
         vsave[i].ident_len = io->vst[i].ident_len;
     }
@@ -6636,7 +6840,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
              * cursor where it was, and the next read would skip the rows the failed one sent; external review of #424) */
             for (size_t i = 0; vsave && i < nsave; i++) {
                 vs_cursor(&io->vst[i], vsave[i].seq, vsave[i].seq_valid);
-                io->vst[i].need_full = vsave[i].need_full;
+                io->vst[i].need_full = vsave[i].need_full || (vsave[i].noname && !io->vst[i].noname_owed);      /* (the pass that such names still owed was in this batch) */
                 memcpy(io->vst[i].ident, vsave[i].ident, sizeof(vsave[i].ident));
                 io->vst[i].ident_len = vsave[i].ident_len;
             }
