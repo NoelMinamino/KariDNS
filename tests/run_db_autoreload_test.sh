@@ -20,6 +20,10 @@
 #   S4  a change log pruned to 5 rows: a burst larger than the log gives "comparing every zone" and every zone is right; the
 #       database file replaced by another file: every zone is compared again, zones that are not in the new file go away;
 #       the file deleted: the zones keep answering, dbstatus names the error, the file comes back and everything recovers.
+#   S5  the zone store on (`store DIR`), a database with karidns_zone_state but without karidns_changes: noted once, a serial bump, a new and a
+#       deleted zone are picked up (SOA serials are compared, as with `store none`), an edit that keeps the serial is not, nor by `karictl reload
+#       <zone>` (with the store the serial decides there too), and `karictl reload <zone> force` reads it, a restart reads a serial bump made while the server was down.  Before the fix (review of 2026-12-11, round 2) the store
+#       path sent the stamps of karidns_zone_state, which only the change log moves, and the Backend took every zone for unchanged.
 #
 # Needs root (the server starts as root and drops to nobody, the loader must be root-owned; loopback aliases 127.0.0.2/3 are
 # added and removed).  SKIP otherwise, and when karidns, dag, karictl, karidns-dbloader (SQLite3 driver), zone2sql or the
@@ -369,6 +373,49 @@ mv "$T/db/new2.db" "$DB"; chmod 666 "$DB"
 latency "the file is back: g1.test is the new content" www.g1.test 192.0.2.201 6000
 if wait_dbst "last error: none" 8; then pass "dbstatus: the error is gone"; else fail "dbstatus still shows an error"; dbst | sed 's/^/         /' | head -8; fi
 kill -0 "$SRV" 2>/dev/null && pass "the server is up" || fail "the server died"
+grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" && fail "sanitizer report in the server log" || true
+stop_server
+
+# ================================================================ S5
+echo "== S5: the zone store, a database with karidns_zone_state but without karidns_changes"
+DB="$T/db/s5.db"
+newdb "$DB" ext
+addz "$DB" n1.test 10 192.0.2.10
+addz "$DB" n2.test 20 192.0.2.20
+# (the change log is dropped after the zones were made: their rows in karidns_zone_state stay, and nothing moves them any more)
+sq "SELECT 'DROP TRIGGER ' || name || ';' FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'karidns_trg_%' OR name LIKE 'karidns_changes_%')" | sqlite3 "$DB"
+sq "DROP TABLE karidns_changes"
+[ "$(sq "SELECT count(*) FROM karidns_zone_state")" = "2" ] && [ "$(sq "SELECT count(*) FROM sqlite_master WHERE name = 'karidns_changes'")" = "0" ] \
+    && pass "the database has the rows of karidns_zone_state and no karidns_changes" || fail "the S5 database: $(sq "SELECT count(*) FROM karidns_zone_state") state row(s), want 2"
+conf "$T/s5.conf" "$DB" "store \"$T/store5\"; store-hot-list no; auto-reload yes; poll-interval 1; coalesce 200;"
+start_server "$T/s5.conf"
+check_ans "n1.test is served" "192.0.2.10" www.n1.test
+kari_wait_log "$LOG" "the database has no karidns_changes table; every change lists every zone again and zones are compared by serial only" 5 \
+    && pass "noted: no karidns_changes, zones compared by serial" || { fail "no note about the missing change log"; grep -i "karidns_changes\|\[DB\]" "$LOG" | tail -5 | sed 's/^/         /'; }
+sq "UPDATE records SET content = replace(content, ' 10 3600', ' 11 3600') WHERE type = 'SOA' AND name = 'n1.test'; UPDATE records SET content = '192.0.2.11' WHERE name = 'www.n1.test'"
+if wait_ans www.n1.test 192.0.2.11 10000; then pass "store, no change log: a serial bump is served after $WAIT_MS ms"
+else fail "store, no change log: the serial bump is not served (got '$got')"; dbst | sed 's/^/         /'; grep "\[DB\]\|\[Store\]" "$LOG" | tail -8 | sed 's/^/         /'; fi
+addz "$DB" n3.test 30 192.0.2.30
+if wait_ans www.n3.test 192.0.2.30 10000; then pass "store, no change log: a new zone is served after $WAIT_MS ms"; else fail "store, no change log: the new zone is not served (got '$got')"; fi
+sq "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'n3.test'); DELETE FROM domains WHERE name = 'n3.test'"
+if wait_status www.n3.test REFUSED 10000; then pass "store, no change log: a deleted zone is gone after $WAIT_MS ms"; else fail "store, no change log: the deleted zone still answers"; fi
+nbc() { grep -c "\[DB\] batch [0-9]* complete" "$LOG"; }
+nb=$(nbc)
+sq "UPDATE records SET content = '192.0.2.99' WHERE name = 'www.n2.test'"
+i=0; while [ $i -lt 100 ] && [ "$(nbc)" -le "$nb" ]; do sleep 0.1; i=$((i + 1)); done
+[ "$(nbc)" -gt "$nb" ] && pass "the edit made a batch" || fail "no batch after the edit ($(nbc) complete, $nb before)"
+sleep 1                    # (a check that something must not happen: the window for a body read after the batch)
+check_ans "store, no change log: an edit that keeps the serial is not picked up" "192.0.2.20" www.n2.test
+OUT=$($KCTL reload n2.test 2>&1)
+printf '%s\n' "$OUT" | grep -q "^OK zone n2.test.*unchanged, serial 20" && pass "reload <zone> without force compares the serial: $OUT" || fail "reload n2.test: '$OUT'"
+OUT=$($KCTL reload n2.test force 2>&1)
+printf '%s\n' "$OUT" | grep -q "^OK zone n2.test" && pass "reload <zone> force reads it: $OUT" || fail "reload n2.test force: '$OUT'"
+if wait_ans www.n2.test 192.0.2.99 8000; then pass "now it is served"; else fail "reload n2.test force: not served (got '$got')"; fi
+stop_server
+sq "UPDATE records SET content = replace(content, ' 20 3600', ' 21 3600') WHERE type = 'SOA' AND name = 'n2.test'; UPDATE records SET content = '192.0.2.21' WHERE name = 'www.n2.test'"
+start_server "$T/s5.conf"
+if wait_ans www.n2.test 192.0.2.21 10000; then pass "store, no change log: a restart reads a serial bump made while the server was down"
+else fail "store, no change log: after a restart the serial bump is not read (got '$got')"; dbst | sed 's/^/         /'; fi
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" && fail "sanitizer report in the server log" || true
 stop_server
 SRV=""

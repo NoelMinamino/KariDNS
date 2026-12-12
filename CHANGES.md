@@ -477,6 +477,13 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   for up to 10 s no timer ran and no signal (SIGTERM, SIGHUP) was handled. The signer now waits 50 ms at a time and the rest of the 10 s with timers in between, as the
   WebAdmin does since review round 3 (js-server#2); the helper (`retryBusy()`) moved to `node/lib/sqlite.js` and both use it. Nothing changes when the lock is free; a
   lock that is not let go within 10 s is the same error as before.
+- **Loader: a database with `karidns_zone_state` but without `karidns_changes` picks up changes with the zone store** (review of 2026-12-11, round 2):
+  the store protocol sent such a source with the version stamps of `karidns_zone_state`, which only the change log moves, so the Backend took every zone for
+  unchanged: no auto reload, `karictl reload` or restart read a changed zone, not even after a serial bump (new and deleted zones were picked up), only
+  `karictl reload <zone> force` did. Such a source is now listed as a plain PowerDNS source is, and the zones are compared by SOA serial with the store too, as with
+  `store none` and as `karidns-dbloader(8)` documents: an edit that keeps the serial is still not picked up without the change log (with the store `karictl reload <zone> force`
+  reads one zone, a reload of one zone without `force` compares the serial too; apply `db/karidns_ext.*.sql` for the change log). With `signer-wait` the pass of a start or of an auto batch holds the zones the signer's state says
+  wait, and a held zone that such a pass names again is not written again in the store (`store.recon.signer.held` counted it at every pass).
 
 ### New features
 

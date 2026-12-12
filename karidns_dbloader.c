@@ -35,7 +35,7 @@
  * no inventory and no table of the zones.  Per view it holds a change-log cursor and the identity of its database (both kept by the Backend in its store and
  * sent back in CONFIG), follows the change log in pages (CHANGES) or lists every domain in pages (MANIFEST), and the Backend asks for the bodies it lacks
  * with FETCH_REQ.  The code above (inventory, plan_diff(), bulk sets, summaries) is the legacy protocol and is used when the flag is off, and for the one
- * thing the store protocol still needs from it: a source without karidns_zone_state is listed from the zone list (st_emit_listed()).
+ * thing the store protocol still needs from it: a source without karidns_zone_state or without karidns_changes is listed from the zone list (st_emit_listed()).
  */
 
 #include <stdio.h>
@@ -452,7 +452,7 @@ typedef struct {
     struct sigw { int64_t id; char *name; int64_t since; uint64_t mark; } *sigw;      /* since: when it began to wait (CLOCK_MONOTONIC ms; 0.7: a WARNING when the signer keeps a zone waiting, sigw_stuck_check()); mark: the pass that held it (sigw_pass) */
     size_t nsigw;                        /* (entries, the dead ones included: sigw_clean() first where only the live ones are wanted) */
     size_t sigw_dead;                    /* review of 2026-12-11 R1-2: entries that sigw_del() let go (name NULL, id kept so that the order stays); compacted at once by sigw_clean() or when they are half of the list */
-    uint64_t sigw_pass;                  /* 0.7: counts the passes that hold zones (a source without a change log keeps on the list only what its last pass held, store_view()) */
+    uint64_t sigw_pass;                  /* 0.7: counts the passes that hold zones (a source without a change log keeps on the list only what its last pass held, st_emit_listed()) */
     int64_t sigw_warned;                 /* (CLOCK_MONOTONIC ms) the last of those warnings */
     /* A one-zone reload (a reload request, karictl reload <zone>) reads a signer zone as it is, up to the change log position m (the cursor of changes_max() in its
      * snapshot).  The rows of that zone up to m are in what it read; when the poll of the auto reload reaches them later they are not a change of the zone, and the
@@ -3700,7 +3700,7 @@ static int conn_for(ctx_t *x, const db_source_t *src, bool *reused, dev_t *dev, 
 _Static_assert(ST_MSG_BYTES + KDB_HEADER_LEN + 2 * DNS_NAME_TEXT_SIZE + 128 < KDB_MAX_BODY, "an entry after ST_MSG_BYTES still fits in the message");
 _Static_assert(ST_PAGE <= KDB_MANIFEST_PAGE_MAX, "ST_PAGE entries are a message the Backend takes");
 #define ST_PLAIN_WARN 100000u
-#define ST_PLAIN (-100)                  /* store_view(): the source has no karidns_zone_state; the caller lists it */
+#define ST_PLAIN (-100)                  /* store_view(): the source has no karidns_zone_state or no karidns_changes; the caller lists it */
 
 static bool st_ident_eq(const uint8_t *a, uint8_t al, const uint8_t *b, uint8_t bl) {
     return al == bl && (al == 0 || memcmp(a, b, al) == 0);
@@ -4589,7 +4589,7 @@ static bool st_put_off(const ctx_t *x, int64_t id, bool has_state, bool listed) 
     return x->st.sig_known ? idset_has(x->st.sig, id) : has_state;
 }
 
-/* One view of a source that has karidns_zone_state: a drain from the cursor, or a pass and a drain.  ST_PLAIN: the source has none (the caller lists it).
+/* One view of a source that has karidns_zone_state and karidns_changes: a drain from the cursor, or a pass and a drain.  ST_PLAIN: the source lacks either (the caller lists it).
  * 0, or an EXIT_* status.  The connection is the load's own, opened and closed here; no snapshot is held between pages. */
 static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
     struct lio *io = x->io;
@@ -4608,7 +4608,10 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         status = db_err(x, rc, "schema");
         goto out;
     }
-    if (!si.has_zone_state || !x->drv->manifest_page || !x->drv->changes_page || !x->drv->current_cursor) {
+    /* review of 2026-12-11 (round 2): a source with karidns_zone_state but without karidns_changes is plain as well.  Its stamps never move (the generation follows the change log only:
+     * the trigger karidns_changes_generation, karidns_log_domains() on PostgreSQL), so a pass of stamps said "unchanged" for every zone the Backend had, whatever was edited: no auto
+     * reload, no `karictl reload`, no restart read a changed zone (only `reload <zone> force`).  The plain pass compares the SOA serials, as `store none` does (st_emit_listed()). */
+    if (!si.has_zone_state || !si.has_changes || !x->drv->manifest_page || !x->drv->changes_page || !x->drv->current_cursor) {
         status = ST_PLAIN;
         goto out;
     }
@@ -4639,9 +4642,8 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
             vs->ident_len = v->ident_len;
         }
     }
-    bool full = x->store_full || vs->need_full || !si.has_changes || !vs->seq_valid;
-    const char *why = x->store_full ? "a full pass was asked for" : vs->need_full ? "the database file was replaced" : !si.has_changes ? "the source has no change log"
-                      : !vs->seq_valid ? "there is no cursor (first fill)" : "";
+    bool full = x->store_full || vs->need_full || !vs->seq_valid;
+    const char *why = x->store_full ? "a full pass was asked for" : vs->need_full ? "the database file was replaced" : !vs->seq_valid ? "there is no cursor (first fill)" : "";
     if (!full && !st_ident_eq(vs->ident, vs->ident_len, x->st.ident, x->st.ident_len)) {
         full = true;
         why = "the database is not the one the cursor belongs to";
@@ -4664,11 +4666,11 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         lg(vs->seq_valid || vs->need_full ? LOG_NOTICE : LOG_INFO, "view '%s': listing every zone (%s)", vn, why);
         vs_cursor(vs, vs->seq, false);                     /* a failed pass is made again, not followed from the old cursor; what a drain before delivered is not looked at */
         uint64_t c0 = 0;
-        if (si.has_changes && (rc = x->drv->current_cursor(x->conn, &c0)) != 0) {
+        if ((rc = x->drv->current_cursor(x->conn, &c0)) != 0) {
             status = db_err(x, rc, "reading the change log position");
             goto out;
         }
-        /* a pass of an auto batch (a change-log gap, a replaced database, a source without a change log) does not know which zones changed: the zones the signer's state says wait are held,
+        /* a pass of an auto batch (a change-log gap, a replaced database) does not know which zones changed: the zones the signer's state says wait are held,
          * as at a start (signer_wait_set()); else a zone the signer is still working on went out without KDB_EF_HOLD and its unsigned version was read.  The set is read (again) after the
          * cursor: what is written after it is in the drain that follows; a zone written while the pass runs is put off and looked at again (st_pend_flush()), as is one on the list of the
          * waiting zones.  The drain after the pass says the waiting zones again as CHANGES upserts (st_drain()), whose answers keep the list right. */
@@ -4681,58 +4683,26 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
 #endif
         }
         x->change_seq = c0;
-        int64_t t0 = dns_mono_ms();
-        status = st_pass(x, c0, si.has_changes);
+        status = st_pass(x, c0, true);
         if (status != EXIT_OK) goto out;
         cov_clear(vs);
         vs->need_full = false;
         memcpy(vs->ident, x->st.ident, x->st.ident_len);
         vs->ident_len = x->st.ident_len;
-        /* 0.7: no drain follows, whose answers would correct the list: what this pass did not hold leaves the list of the waiting zones.  (Round 3 loader#1: also after a reconfiguration to
-         * `signer-wait no`, when the pass held nothing: the zones a load before held stayed on the list, said to wait for ever in dbstatus and the stuck warning.) */
-        if (!si.has_changes && (holds || !io->cfg.signer_wait)) {
-            sigw_clean(vs);
-            size_t keep = 0;                                  /* (one pass: a sigw_del() of each would move the tail every time, R1-2) */
-            for (size_t i = 0; i < vs->nsigw; i++) {
-                if (!io->cfg.signer_wait || (vs->sigw[i].mark != vs->sigw_pass && !idset_has(x->st.w, vs->sigw[i].id))) {
-                    free(vs->sigw[i].name);
-                    io->status_dirty = true;
-                } else {
-                    vs->sigw[keep++] = vs->sigw[i];
-                }
-            }
-            vs->nsigw = keep;
+        cursor = c0;
+        bool gap = false;
+        status = st_drain(x, &si, &cursor, &gap);
+        if (status != EXIT_OK) {
+            vs_cursor(vs, c0, true);                       /* the pass is made; the drain is read again from where the pass began */
+            goto out;
         }
-        if (!si.has_changes) {                             /* D3: every change is a pass; above 100,000 zones the next one is not made before ten times this long */
-            if (!vs->nolog_warned) {
-                vs->nolog_warned = true;
-                lg(LOG_NOTICE, "view '%s': the database has no karidns_changes table; every change lists every zone again (apply db/karidns_ext.*.sql)", vn);
-            }
-            if (x->st.entries > ST_PLAIN_WARN) {
-                vs->hold_until = dns_mono_ms() + 10 * (dns_mono_ms() - t0);
-                if (!vs->plain_warned) {
-                    vs->plain_warned = true;
-                    lg(LOG_WARNING, "view '%s': a source without karidns_changes is unsuited above %u zones (%llu here): the change log is required for this size", vn,
-                       ST_PLAIN_WARN, (unsigned long long)x->st.entries);
-                }
-            }
+        if (gap) {
+            lg(LOG_ERR, "view '%s': the change log has a gap right after a pass; trying again later", vn);
+            status = EXIT_RETRY;
+            goto out;
         }
-        if (si.has_changes) {
-            cursor = c0;
-            bool gap = false;
-            status = st_drain(x, &si, &cursor, &gap);
-            if (status != EXIT_OK) {
-                vs_cursor(vs, c0, true);                   /* the pass is made; the drain is read again from where the pass began */
-                goto out;
-            }
-            if (gap) {
-                lg(LOG_ERR, "view '%s': the change log has a gap right after a pass; trying again later", vn);
-                status = EXIT_RETRY;
-                goto out;
-            }
-            vs->seq = cursor;
-            vs->seq_valid = true;
-        }
+        vs->seq = cursor;
+        vs->seq_valid = true;
     }
 out:
     x->st.w = NULL;
@@ -4750,7 +4720,7 @@ out:
     return status;
 }
 
-/* The zones x->zones[] (a one-zone reload, or a source without karidns_zone_state, listed through list_zones() and the mapping) as store protocol messages:
+/* The zones x->zones[] (a one-zone reload, or a source without karidns_zone_state or without karidns_changes, listed through list_zones() and the mapping) as store protocol messages:
  * a one-zone reload is a CHANGES entry that forces the body (or a ZONE_DELETE by name when the database has no such zone), a whole plain source a pass
  * with serials in place of stamps.  Called inside the snapshot of run_view_once().  0, or an EXIT_* status. */
 static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only_zone) {
@@ -4780,9 +4750,9 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
             return 0;
         }
         /* the version stamp of the zone (karidns_zone_state, read in this snapshot) as a drain sends it: without it the Backend compared the serial, and a change that kept the
-         * serial (a reload request for a zone whose records changed) was "unchanged" */
+         * serial (a reload request for a zone whose records changed) was "unchanged".  A source without karidns_changes has none: its stamps do not move (store_view()) */
         st_look_t sl;
-        const bool stamped = si->has_zone_state && x->drv->manifest_page && st_lookup(x, z->id, &sl) == 0 && sl.found && sl.has_state;
+        const bool stamped = si->has_zone_state && si->has_changes && x->drv->manifest_page && st_lookup(x, z->id, &sl) == 0 && sl.found && sl.has_state;
         x->st.ch_cursor = vs->seq;
         if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, stamped ? sl.gen : 0, stamped ? sl.at : 0, KDB_EF_FORCE, z->has_serial, z->serial) != 0 ||
             st_ch_flush(x, vs->seq, false) != 0) {
@@ -4810,36 +4780,88 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         }
         return 0;
     }
+    const bool nolog = si->has_zone_state;                /* (karidns_zone_state without karidns_changes: store_view()) */
     if (x->nz > ST_PLAIN_WARN && !vs->plain_warned) {
         vs->plain_warned = true;
-        lg(LOG_WARNING, "view '%s': a plain PowerDNS schema (no karidns_zone_state) is unsuited above %u zones (%zu here): every change lists every zone; "
-                        "apply db/karidns_ext.*.sql (schema version 3)", io->vnames[x->vslot], ST_PLAIN_WARN, x->nz);
+        if (nolog)
+            lg(LOG_WARNING, "view '%s': a source without karidns_changes is unsuited above %u zones (%zu here): every change lists every zone; the change log is required for this size",
+               io->vnames[x->vslot], ST_PLAIN_WARN, x->nz);
+        else
+            lg(LOG_WARNING, "view '%s': a plain PowerDNS schema (no karidns_zone_state) is unsuited above %u zones (%zu here): every change lists every zone; "
+                            "apply db/karidns_ext.*.sql (schema version 3)", io->vnames[x->vslot], ST_PLAIN_WARN, x->nz);
     }
+    if (nolog && !vs->nolog_warned) {
+        vs->nolog_warned = true;
+        lg(LOG_NOTICE, "view '%s': the database has no karidns_changes table; every change lists every zone again and zones are compared by serial only, so an edit that keeps "
+                       "the serial is not picked up (apply db/karidns_ext.*.sql, or 'karictl reload <zone> force')", io->vnames[x->vslot]);
+    }
+    /* 0.7 signer-wait (d): a pass of a start, of an auto batch or of a diff that keeps the holds (store_view()) holds the zones the signer's state says wait: their entries carry
+     * KDB_EF_HOLD.  The set is read in this snapshot, the one the zone list was read in, so nothing is put off for a second look (st_pend_flush() of a pass of stamps).  A reload
+     * of everything and `signer-wait no` hold nothing: their entries let the held zones go (the Backend reads them as they are). */
+    idset_t w = { 0 };
+    const bool holds = io->cfg.signer_wait && (x->reconcile || x->sigw_keep || sigw_auto(x)) && !x->store_full;
+    if (holds) {
+        const int rc = signer_wait_set(x, false, &w, true);
+        if (rc == SIGW_OOM) {
+            lg(LOG_ERR, "out of memory");
+            x->oom = true;
+            return EXIT_ERROR;
+        }
+        if (rc != 0) return db_err(x, rc, "reading the signer's state (karidns_signer_state)");
+        vs->sigw_pass++;
+    }
+    /* a plain source has no cursor: one kept from a change log that is gone is not followed when the log comes back (it begins again from 1), the next pass of stamps lists every zone */
+    vs_cursor(vs, vs->seq, false);
+    cov_clear(vs);
+    vs->need_full = false;
     x->change_seq = vs->seq;
+    const int64_t t0 = dns_mono_ms();
+    int status = EXIT_OK;
     if (st_man_begin_msg(x, x->nz, 0, false, KDB_MF_PLAIN) != 0) {
         x->io_error = true;
-        return EXIT_ERROR;
+        status = EXIT_ERROR;
+        goto out;
     }
     x->st.fail = false;
     for (size_t i = 0; i < x->nz; i++) {
         const zinfo_t *z = &x->zones[i];
         const char *tr = zone_type_reason(z->type);
+        const bool held = idset_has(&w, z->id);
         if (tr || !z->canon) {
             st_skip_note(x, z->name ? z->name : "?", tr ? "type" : "not a valid domain name");
-        } else if (st_man_add(x, z->id, z->canon, zone_sec_kind(z->type), false, 0, 0, z->has_serial, z->serial, 0) != 0) {
+        } else if ((held && sigw_hold(io, vs, z->id, z->name) != 0) ||
+                   st_man_add(x, z->id, z->canon, zone_sec_kind(z->type), false, 0, 0, z->has_serial, z->serial, held ? KDB_EF_HOLD : 0) != 0) {
             if (!x->io_error) {                                /* (else the message st_man_add() ended could not be written) */
                 lg(LOG_ERR, "out of memory");
                 x->oom = true;
             }
-            return EXIT_ERROR;
+            status = EXIT_ERROR;
+            goto out;
         }
     }
     if (st_man_flush(x) != 0 || st_man_end_msg(x, 0, false, true) != 0) {
         x->io_error = true;
-        return EXIT_ERROR;
+        status = EXIT_ERROR;
+        goto out;
     }
     st_pass_log(x);
-    return 0;
+    /* no drain follows, whose answers would correct the list: what this pass did not hold leaves the list of the waiting zones (all of them when it held nothing: `signer-wait no`,
+     * round 3 loader#1, or a reload of everything, whose entries let the Backend's holds go) */
+    sigw_clean(vs);
+    size_t keep = 0;                                      /* (one pass: a sigw_del() of each would move the tail every time, R1-2) */
+    for (size_t i = 0; i < vs->nsigw; i++) {
+        if (!holds || vs->sigw[i].mark != vs->sigw_pass) {
+            free(vs->sigw[i].name);
+            io->status_dirty = true;
+        } else {
+            vs->sigw[keep++] = vs->sigw[i];
+        }
+    }
+    vs->nsigw = keep;
+    if (nolog && x->st.entries > ST_PLAIN_WARN) vs->hold_until = dns_mono_ms() + 10 * (dns_mono_ms() - t0);     /* D3: above 100,000 zones the next pass is not made before ten times this long */
+out:
+    free(w.v);
+    return status;
 }
 
 
@@ -5050,7 +5072,7 @@ static int lookup_pick(ctx_t *x, const db_schema_info_t *si, const char *const *
             break;
         }
     }
-    if (!si->has_zone_state || nid == 0) goto out;
+    if (!si->has_zone_state || !si->has_changes || nid == 0) goto out;      /* (no stamps without the change log: they do not move, store_view(); the serial is sent) */
     qsort(ids, nid, sizeof(ids[0]), cmp_i64);                /* the stamps: from the manifest rows of the ids */
     size_t u = 1;
     for (size_t i = 1; i < nid; i++)

@@ -4073,13 +4073,15 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
        * mark is for a stamp the record no longer has) but not asked for, and the version in memory is held there (dbreg_signer_hold(): not taken out, and the scan and a fetch do not replace it): the
        * loader sends the zone again without the flag when the signer has signed it (a reload) or the zone is no longer the signer's, and a loader that connects again keeps the holds until its
        * first batch has said which zones still wait (0.7, db_recon_held_carry(): the database's signer state decides, the others are read as they are).  The same version as the record's (not
-       * held) is nothing to wait for: the branches below. */
-      if (!(held && stamp_eq)) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW);
+       * held) is nothing to wait for: the branches below.  A held record that the hold names again is not written: the same stamp, or an entry without one (a source without a change log
+       * lists every zone at every change, and its pass names the waiting zones each time: a stamp of 0 was written, and a journal record made and the counters moved, at every pass). */
+      const bool again = held && (stamp_eq || !e->stamped);
+      if (!again) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW);
       res = DBR_HELD;
       if (r == 0) {
         if (held) sig_carry_note(zid);                     /* (a hold of before the start that this loader says again) */
         sig_held_mark(zid);
-        if (!(held && stamp_eq)) {
+        if (!again) {
           atomic_fetch_add_explicit(&g_sig_held_n, 1, memory_order_relaxed);
           if (rs.state != STORE_STATE_STORED) atomic_fetch_add_explicit(&g_sig_held_mem, 1, memory_order_relaxed);
         }
