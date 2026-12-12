@@ -288,7 +288,7 @@ static struct {
   /* 0.7 fix 7 (the worker's attach): on only in MAP mode; what it did and why it did not */
   _Atomic bool nondb_writers;           /* 0.7: the configuration has secondary zones whose copies the store keeps: a first fill stays logged (db_recon_begin()) */
   _Atomic int64_t bulk_early_ms;        /* 0.7 first-fill latency: when the unlogged fill was begun at the start, before any pass (bulk_begin_early()); 0: not begun so, or a pass has begun since */
-  _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, the first since the last time every view had a complete one (bulk_end_check()); 0: none did */
+  _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, or before every view had one, the first since the last time every view had a complete one (bulk_end_check()); 0: none did */
   _Atomic uint32_t dir_pending;         /* 0.7 fix 8: the views whose list of zones (the name index) is not complete: no valid cursor at the start, and no complete pass since; bit = the view's id in the store */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
@@ -2128,7 +2128,7 @@ static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned
  * row: no pass runs, no body of the fill is in flight, and no zone waits for its body (known_now == 0), or the scan of the wanted bodies is over, after it has gone through the store once in this run,
  * with nothing more to ask for (db_ingest_fill_scan(): the KNOWN records left are the ones the fill does not fetch, refused or not stored; after a restart the scan begins only with the loader, so the
  * fill does not end before it), or it has found only zones of views whose database cannot be read for a minute (db_ingest_fill_away()).  The end itself is the checkpoint thread's (store_bulk_end() does not wait), and only while no pass began meanwhile (STORE_BULK_END_IF_PASSED).
- * A pass that ended as one that is not complete (a zone whose name cannot be read: every pass ends so until somebody repairs it; or an error of the database in the middle of the listing) keeps the fill for the next
+ * A pass that ended as one that is not complete (a zone whose name cannot be read: every pass ends so until somebody repairs it; or an error of the database in the middle of the listing), or before every view had a complete one (the database of another cannot be opened), keeps the fill for the next
  * pass for a minute, and for as long as the bodies of what it listed come.  Then the fill ends in the same way: what the next passes bring is logged, and no zone stays without a journal for longer.  Ticker thread only */
 #define BULK_EARLY_MAX_MS (10 * 60 * 1000)
 #define BULK_SHORT_MAX_MS (60 * 1000)
@@ -2183,7 +2183,7 @@ static void bulk_end_check(store_t *st) {
   }
   if (++quiet < 2) return;
   if (how == 1 && dns_mono_ns() / 1000000 - from < (int64_t)BULK_SHORT_BOUND()) return;
-  if (!asked && how == 1) syslog(LOG_NOTICE, "[Store] the first fill has every zone that could be listed, and no pass of the database ended complete: it does not wait for one without a journal, the store keeps its journal again");
+  if (!asked && how == 1) syslog(LOG_NOTICE, "[Store] the first fill has every zone that could be listed, and not every view was listed completely: it does not wait for that without a journal, the store keeps its journal again");
   else if (!asked) syslog(LOG_INFO, "[Store] the first fill is over (%llu zone(s) without a body that the fill does not fetch): the store keeps its journal again", (unsigned long long)r.known_now);
   asked = true;
   (void)store_bulk_end(st, how == 1 ? 0 : STORE_BULK_END_IF_PASSED);
@@ -4731,10 +4731,10 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
   if (cursor_valid && !out->failed) db_recon_cursor_put(view, cursor, ident, ident_len);
 done:;
   const bool passed = complete && !out->failed && atomic_load_explicit(&G.dir_pending, memory_order_acquire) == 0;
-  store_bulk_phase(st, passed ? STORE_BULK_PASSED : STORE_BULK_BODY);      /* (an unlogged fill: it ends when every view has had its complete pass and the bodies are in, bulk_end_check(); a pass that failed keeps it
-                                                            * for the next one, and one that was not complete for a minute) */
+  store_bulk_phase(st, passed ? STORE_BULK_PASSED : STORE_BULK_BODY);      /* (an unlogged fill: it ends when every view has had its complete pass and the bodies are in, bulk_end_check(); a pass after which that is not so keeps
+                                                            * it for the next one, for a minute: it was not complete, or its sweep failed, or another view was never listed, as one whose database cannot be opened) */
   if (passed) atomic_store_explicit(&G.bulk_short_ms, 0, memory_order_relaxed);
-  else if (!complete && store_bulk(st) == 1 && atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) == 0) atomic_store_explicit(&G.bulk_short_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
+  else if (store_bulk(st) == 1 && atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) == 0) atomic_store_explicit(&G.bulk_short_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
   rc_lock();
   RC.active = false;
   RC.s.duration_ms = out->duration_ms;
@@ -5082,7 +5082,16 @@ bool db_recon_unhold_all(const char *view) {
   bool any = !view;
   store_read_lock();
   rc_lock();
+  /* (the ingest thread's, which is the only one that holds zones.  With a view it reads the cell of each held zone: the locks are let go after each 4,096 zone ids, so that a hundred thousand refused zones keep nobody
+   * waiting.  g_hold_any stays set until the call for all views: without a held zone the walk is one of the words of the bitmap, at a pass) */
   for (size_t w = 0; w < RC.sec_hold.nw; w++) {
+    if (w && w % 64 == 0) {
+      rc_unlock();
+      store_read_unlock();
+      store_read_lock();
+      rc_lock();
+      if (w >= RC.sec_hold.nw) break;
+    }
     uint64_t free = RC.sec_hold.w[w];
     for (uint64_t left = view ? free : 0; left; left &= left - 1) {      /* (of one view: the zones of the others stay) */
       const unsigned b = (unsigned)__builtin_ctzll(left);

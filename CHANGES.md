@@ -607,7 +607,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   restart, until the zone changed or was reloaded by name. An error of the database is now told apart from what the database says of a zone (`KDB1`: HELLO feature 0x80,
   `CONFIG` tag 12, `ZONE_FAILED` tag 6). Such zones are asked for again by themselves; while the database of a view is away its wanted zones are not tried one after the
   other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
-  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too, after 30 seconds without a word from the loader.
+  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too, after two minutes in which nothing came from it.
   A row with a cell that is no value (SQLite3: a text in `ttl`, a NUL byte) refuses its own zone only: before, it could keep the zones that were read together with it from being read.
 - **One bad cell in the database stopped every change of a view** (#TBD): the tables that the loader reads for many zones at once (`domains`, `domainmetadata`, `karidns_zone_state`,
   `karidns_domain_views`, `karidns_changes`, and with `store none` and `--dump` all of them) were given up at the first cell that is no value (a NUL byte, a text in an integer column). No
@@ -624,6 +624,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **The zone store could stay without its journal after a first fill** (#TBD): the first fill of an empty store keeps no journal until every view has been listed completely. When a listing
   was not complete (the database failed in the middle and stayed away, or the name of a zone cannot be read) the store went on without one for as long as that lasted, and a crash lost what
   had come since the last bulk checkpoint (it was read from the database again). Now the fill ends a minute after such a listing, or when the zones that it listed are stored.
+  The same with two views when the database of one cannot be opened at all.
   The same for a small database with a zone that is refused: its first fill did not end before something else changed.
 - **A database zone that takes longer than 30 seconds to read was never served** (#TBD): the server gave the request up, threw the zone away when it came and asked for it again, for
   ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).

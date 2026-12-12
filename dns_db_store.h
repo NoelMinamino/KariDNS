@@ -111,7 +111,8 @@ void db_store_defer_thread(bool on);
  *   - a zone it does not know: a record in the state KNOWN (the name index is complete after the pass; the body is fetched in the background, or when a query asks for it);
  *   - a zone whose version stamp (generation, changed_at of karidns_zone_state; the serial for a source without stamps; a zone without a state row is always asked for) is not the
  *     record's: the stamp is recorded and the record is marked STORE_F_STALE (its image keeps serving until the new body is installed); a zone the record has no image for stays KNOWN;
- *   - the same stamp: nothing.  A version that was refused (STORE_F_REJECTED_NEW) with this stamp is not asked for again; one over a limit of the configuration (STORE_F_REJ_LIMIT) is, when the configuration changes;
+ *   - the same stamp: nothing.  A version that was refused (STORE_F_REJECTED_NEW) with this stamp is not asked for again; one over a limit of the configuration (STORE_F_REJ_LIMIT) is, when the configuration changes
+ *     and at every pass of its view;
  *   - a zone whose id has another name (a rename) loses the old name; a name that another id holds is taken over;
  *   - a zone whose name the store cannot hold (the root zone) has no record: the Backend remembers it in a small list of its own (db_recon_apply()), fetches it like a
  *     secondary zone and serves it from the heap directory; it is logged once (NOTICE), counted (nonstore), and while a view has one its cursor is not kept (the next start lists the zones again);

@@ -1030,7 +1030,7 @@ static int copy_state_in(store_t *st, int vid, const char *view, const char *zon
 int xfr_store_db_copy_state(const char *view, const char *zone) { return copy_state_in(atomic_load_explicit(&X.st, memory_order_acquire), xfr_store_vid(), view, zone); }
 
 /* a stored primary is about to become a secondary: a copy of an earlier life as a secondary goes first.  It is older than the record's image, and the first thing a restart would look at once the record is marked
- * (db_store_handover_open()).  false: it is still there */
+ * (db_store_handover_open()).  false: it is still there.  The ingest thread does not wait for the write of another zone's copy, which may be a large one: "not now", as for a delete that failed */
 bool xfr_store_db_copy_clear(const char *view, const char *zone) {
   if (xfr_store_db_copy_state(view, zone) == XFR_COPY_NONE) return true;
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
@@ -1039,7 +1039,7 @@ bool xfr_store_db_copy_clear(const char *view, const char *zone) {
   const int kl = xfr_key_make(view, XFR_K_DB_SLAVE, zone, k, sizeof(k));
   if (!st || vid < 0 || kl < 0) return true;
   bool ok = true;
-  pthread_mutex_lock(&X.copy_mu);
+  if (pthread_mutex_trylock(&X.copy_mu) != 0) return false;
   if (db_store_handover_state(view, zone) == HOS_PRIMARY) {
     store_read_lock();
     const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
