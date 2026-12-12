@@ -265,6 +265,8 @@ typedef struct {
    * that started before it had read the newest one carries the numbers of an older one.  BATCH_BEGIN says which (tag 5);
    * the batch reads its view numbers in a copy of that CONFIG's table: the current one or one of the last ING_VIEW_HIST. */
   uint64_t view_gen;           /* the CONFIG generation view_names was built for */
+  uint64_t rel_gen;            /* ... and the last one that the loader is known to read with (loader_config_taken()) */
+  int64_t rel_ms;              /* ... since then */
   struct { uint64_t gen; uint32_t n; char (*names)[KARIDNS_VIEW_NAME_MAX]; } vhist[ING_VIEW_HIST];
   char (*b_names)[KARIDNS_VIEW_NAME_MAX];   /* the table of the batch in progress (a copy) */
   uint32_t b_n;
@@ -2633,6 +2635,8 @@ static void on_hello(ing_t *g, const kdb_msg_t *m) {
   if (!(h->features & KDB_FEAT_STORE)) db_store_bulk_early_cancel();      /* (0.7 first-fill latency: a loader without the store protocol makes no pass: the unlogged fill begun at the start is ended, on disk) */
   scan_set(g, false);
   send_config(g, "handshake");
+  g->rel_gen = g->view_gen;                              /* (a new loader has no other) */
+  g->rel_ms = 0;
   atomic_store_explicit(&g_lookup_on, g->stream_fd >= 0 && g->store_proto && (h->features & KDB_FEAT_LOOKUP) != 0, memory_order_release);      /* (send_config() may have dropped the stream) */
   atomic_store_explicit(&g_lookup_hold, g->store_proto && (h->features & KDB_FEAT_LOOKUP) != 0, memory_order_release);       /* (a loader that does not look up ends the hold: the queries are refused as before) */
   g->debug_sent = -1;                                  /* 0.7 M2: a new loader learns the level in force after its CONFIG */
@@ -2800,11 +2804,20 @@ static const char *kind_name(int k) {
   return k >= 0 && k < 5 ? n[k] : "?";
 }
 
+/* A batch made with the newest CONFIG: the loader takes a new one when the load in hand is over, and its fetch workers with it; until then they refuse a zone for a limit that was raised.  Such a zone is held (the scan that
+ * the new configuration started has passed it), and is asked for once more now.  (After a change that matters to a load the loader compares its sources and sends a batch, an empty one too.) */
+static void loader_config_taken(ing_t *g, uint64_t gen) {
+  if (gen == 0 || gen != g->view_gen || gen == g->rel_gen) return;
+  g->rel_gen = gen;
+  g->rel_ms = dns_mono_ms();
+  if (g->store_proto) later_release(g, NULL);
+}
 static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   drain_all(g);
   g->in_batch = true;
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
+  loader_config_taken(g, m->u.batch_begin.cfg_generation);
   g->batch_kind = m->u.batch_begin.kind;
   g->b_applied = g->b_rejected = g->b_shadowed = g->b_deleted = g->b_failed = g->b_unchanged = 0;
   g->b_store_err = 0;
@@ -6040,7 +6053,7 @@ static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
     r->answered = false;                                 /* (a lookup's answer came before, not its body) */
   } else {
     r->answered = r->loader_failed = true;
-    if (dbreg_reject_flags(reason) & STORE_F_REJ_LIMIT) r->sec_res = SECR_REFUSED;
+    if (dbreg_reject_flags(reason) & STORE_F_REJ_LIMIT) r->sec_res = r->sent_ms <= g->rel_ms ? SECR_LATER : SECR_REFUSED;      /* (later: the read may have begun with the configuration of before, loader_config_taken()) */
   }
   fetch_complete(g, r, false, reason);
 }
