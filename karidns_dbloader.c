@@ -72,6 +72,7 @@
 #include "dns_pdns_reader.h"
 #include "dns_zone_lint.h"
 #include "dns_log.h"
+#include "dns_said_once.h"
 #undef syslog   /* vlg()'s fallback calls klog_syslog_text() (the KARIDNS_NOSYSLOG switch) itself; only the hook below is wanted from dns_log.h */
 
 #ifndef KARIDNS_VERSION
@@ -582,6 +583,9 @@ typedef struct {
     uint32_t n_deleted;               /* ZONE_DELETE messages */
     uint32_t n_read;                  /* zones read and converted */
     char errtext[240];                /* the last database error (printable), for the ZONE_FAILED of a one-zone request */
+    bool verdict;                     /* errtext is what the database has: the zone is refused; false: it could not be read (ZONE_FAILED tag 6) */
+    bool nr_tag;                      /* fetch worker: the Backend takes ZONE_FAILED tag 6 */
+    bool nr_sent;                     /* fetch worker: the last failure that was sent was no verdict */
     /* B7a: karidns_profiles of the source being read (loaded before the conversion threads start, read only while they
      * run) and the profiles already sent in the open batch (a PROFILE goes out once per batch and text) */
     struct lprof { char *name; char *text; const char *bad; } *profs;
@@ -630,6 +634,7 @@ typedef struct {
     bool dir_only;
     bool signer_wait;                        /* database { signer-wait }: a changed zone of the signer waits for the signer */
     bool sigw_mark;                          /* 0.7: the Backend takes the ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT (CONFIG tag 11) */
+    bool not_read;                           /* 0.7: the Backend takes ZONE_FAILED tag 6 (CONFIG tag 12) */
     int bulk_threshold;
     bool store_proto;                        /* 0.7 WP7a: the store protocol (MANIFEST / CHANGES) instead of INVENTORY */
     lview_t *views;
@@ -2649,7 +2654,7 @@ static int send_hello(ctx_t *x, const char *driver_list, uint32_t pid) {
         kdb_enc_str(&x->enc, 2, KARIDNS_VERSION) != 0 || kdb_enc_str(&x->enc, 3, driver_list) != 0 ||
         kdb_enc_u32(&x->enc, 4, pid) != 0 ||
         /* 0.7 M3: every zone of the database travels as a zone image, in the image version of this build: the Backend takes no other loader (KDB_FEAT_IMAGE, tag 6) */
-        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP | KDB_FEAT_SIGW_MARK : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
+        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP | KDB_FEAT_SIGW_MARK | KDB_FEAT_NOT_READ : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
         kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0)
         return -1;
     return 0;
@@ -2699,9 +2704,29 @@ static bool names_equal(const char *a, const char *b) {
     return la == lb && strncasecmp(a, b, la) == 0;
 }
 
+/* A database error is a line of the log.  Of those that the fetch workers have, one in ten seconds: a database that is away fails every read of a fill, and the lines that were left out are counted. */
+static _Thread_local bool t_fetch_worker;
+static _Atomic int64_t g_fetch_err_ms;
+static _Atomic unsigned g_fetch_err_n;
+static void lg_db_err(const char *what, const char *m) {
+    const char *sep = what[0] ? ": " : "";
+    if (!t_fetch_worker) {
+        lg(LOG_ERR, "%s%s%s", what, sep, m);
+        return;
+    }
+    if (!dns_said_once_per(&g_fetch_err_ms, dns_mono_ms(), 10000)) {
+        atomic_fetch_add(&g_fetch_err_n, 1);
+        lgd(2, "%s%s%s", what, sep, m);
+        return;
+    }
+    const unsigned n = atomic_exchange(&g_fetch_err_n, 0);
+    if (n) lg(LOG_ERR, "%s%s%s (and %u more errors of the reads of zones since the last such line)", what, sep, m, n);
+    else lg(LOG_ERR, "%s%s%s", what, sep, m);
+}
+
 static int db_err_c(const db_driver_t *drv, db_conn_t *conn, char *errtext, size_t cap, int rc, const char *what) {
     const char *m = conn ? drv->errmsg(conn) : "?";
-    lg(LOG_ERR, "%s: %s", what, m);
+    lg_db_err(what, m);
     char shown[200];
     clean_reason(m, shown, sizeof(shown));
     snprintf(errtext, cap, "%s: %s", what, shown);
@@ -3538,15 +3563,18 @@ static int fetch_summary(ctx_t *x, const db_schema_info_t *si) {
     const zinfo_t *zi = &x->zones[0];
     if (!zi->canon) {
         snprintf(x->errtext, sizeof(x->errtext), "the zone name cannot be written as a canonical name");
+        x->verdict = true;
         return EXIT_ERROR;
     }
     const char *tr = zone_type_reason(zi->type);
     if (tr) {
         snprintf(x->errtext, sizeof(x->errtext), "%s", tr);
+        x->verdict = true;
         return EXIT_ERROR;
     }
     if (!zi->has_serial) {
         snprintf(x->errtext, sizeof(x->errtext), "the SOA of the zone is missing or has no valid serial");
+        x->verdict = true;
         return EXIT_ERROR;
     }
     x->zones[0].summary = true;                           /* (what apex_gather() looks for) */
@@ -3585,6 +3613,7 @@ static int fetch_summary(ctx_t *x, const db_schema_info_t *si) {
     const char *why = zone_refusal(x, zi, z, KDB_ZK_PRIMARY, &pf, pwhy, sizeof(pwhy));
     if (why) {
         snprintf(x->errtext, sizeof(x->errtext), "%s", why);
+        x->verdict = true;
         pdns_zone_free(z);
         return EXIT_ERROR;
     }
@@ -3665,7 +3694,7 @@ static int conn_for(ctx_t *x, const db_source_t *src, bool *reused, dev_t *dev, 
     int rc = x->drv->open(&x->conn, src, err, sizeof(err));
     if (rc != 0) {
         x->conn = NULL;
-        lg(LOG_ERR, "%s", err);
+        lg_db_err("", err);
         clean_reason(err, x->errtext, sizeof(x->errtext));
         return rc == DB_ERR_RETRY ? EXIT_RETRY : EXIT_ERROR;
     }
@@ -5343,12 +5372,14 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
     if (x->fetch) {                                       /* D1a: the one zone that was asked for, whatever the Backend has */
         if (x->nz == 0) {
             snprintf(x->errtext, sizeof(x->errtext), "the zone is not in the database%s", x->map_view ? " (or not mapped to this view)" : "");
+            x->verdict = true;
             status = EXIT_ERROR;
             goto out_snap;
         }
         if (x->fetch_source_id > 0 && x->zones[0].id != x->fetch_source_id) {      /* 0.7 WP7a: the Backend's zone is another domain now */
             snprintf(x->errtext, sizeof(x->errtext), "the name is domain id %lld now, not %lld: the zone was renamed or created again",
                      (long long)x->zones[0].id, (long long)x->fetch_source_id);
+            x->verdict = true;
             status = EXIT_ERROR;
             goto out_snap;
         }
@@ -5889,6 +5920,7 @@ static int cfg_from_msg(const kdb_msg_t *m, lcfg_t *c) {
     c->bulk_threshold = m->u.config.bulk_threshold;
     c->store_proto = m->u.config.store_proto;
     c->sigw_mark = m->u.config.sigw_mark;
+    c->not_read = m->u.config.not_read;
     c->views = calloc(m->u.config.n_views ? m->u.config.n_views : 1, sizeof(lview_t));
     if (!c->views) return -1;
     kdb_iter_t it;
@@ -6431,16 +6463,16 @@ static const char *batch_kind_name(uint8_t kind) {
     return kind < 5 ? n[kind] : "?";
 }
 
-/* ZONE_FAILED for a zone named in a one-zone request whose source could not be read: the request is answered with the
+/* ZONE_FAILED for a zone named in a one-zone request whose source could not be read (not_read: the Backend is told that it is no verdict, when it takes that): the request is answered with the
  * reason (the zone itself is not necessarily in the database) */
-static int send_request_failure(ctx_t *x, uint16_t view, const char *zone, const char *reason) {
+static int send_request_failure(ctx_t *x, uint16_t view, const char *zone, const char *reason, bool not_read) {
     char why[260];
     clean_reason(reason, why, sizeof(why));
     if (send_simple_header(x) != 0) return -1;
     x->n_failed++;
     if (kdb_enc_begin(&x->enc, KDB_T_ZONE_FAILED) != 0 || kdb_enc_u16(&x->enc, 1, view) != 0 ||
         kdb_enc_name(&x->enc, 2, zone) != 0 || kdb_enc_i64(&x->enc, 3, 0) != 0 || kdb_enc_str(&x->enc, 4, why) != 0 ||
-        kdb_enc_end(&x->enc) != 0)
+        (not_read && x->io && x->io->cfg.not_read && kdb_enc_u8(&x->enc, 6, 1) != 0) || kdb_enc_end(&x->enc) != 0)
         return -1;
     return send_enc(x);
 }
@@ -6535,7 +6567,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         if (st == EXIT_ERROR || st == EXIT_RETRY) {
             lg(LOG_ERR, "view '%s' could not be read", v->name);
             errs++;
-            if (only_zone && send_request_failure(x, v->index, only_zone, x->errtext[0] ? x->errtext : "the database could not be read") != 0)
+            if (only_zone && send_request_failure(x, v->index, only_zone, x->errtext[0] ? x->errtext : "the database could not be read", true) != 0)
                 x->io_error = true;
         }
     }
@@ -6543,7 +6575,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     x->map_view = NULL;
     if (errs) x->sig_set = false;
     if (x->io_error) { free(vsave); return -1; }
-    if (only_zone && !seen_view && send_request_failure(x, (uint16_t)only_view, only_zone, "the view takes no zones from the database") != 0) {
+    if (only_zone && !seen_view && send_request_failure(x, (uint16_t)only_view, only_zone, "the view takes no zones from the database", false) != 0) {
         free(vsave);
         return -1;
     }
@@ -6640,19 +6672,30 @@ static void fetch_publish_cfg(const lcfg_t *c) {
     pthread_mutex_unlock(&g_fcfg_lock);
 }
 
-/* ZONE_FAILED for a request: the name of the request (canonical: the decoder checked it), source id 0, the reason */
-static int fetch_fail(ctx_t *x, const freq_t *r, const char *reason) {
+/* ZONE_FAILED for a request: the name of the request (canonical: the decoder checked it), source id 0, the reason.  not_read: the database could not be read (it is away, locked, a statement failed), or this
+ * loader is not ready: no verdict on the zone.  A Backend that takes tag 6 marks nothing and asks again; for another one every failure but "busy" is a verdict.  What the database has (no such zone, another
+ * domain id, data that is no zone) is a verdict: fetch_fail(), send_failed() */
+static int fetch_fail_x(ctx_t *x, const freq_t *r, const char *reason, bool not_read) {
+
     char why[260];
     clean_reason(reason, why, sizeof(why));
     x->n_failed++;
     if (kdb_enc_begin(&x->enc, KDB_T_ZONE_FAILED) != 0 || kdb_enc_u16(&x->enc, 1, r->view) != 0 || kdb_enc_name(&x->enc, 2, r->zone) != 0 ||
-        kdb_enc_i64(&x->enc, 3, 0) != 0 || kdb_enc_str(&x->enc, 4, why) != 0 || kdb_enc_u64(&x->enc, 5, r->id) != 0 || kdb_enc_end(&x->enc) != 0)
+        kdb_enc_i64(&x->enc, 3, 0) != 0 || kdb_enc_str(&x->enc, 4, why) != 0 || kdb_enc_u64(&x->enc, 5, r->id) != 0 ||
+        (not_read && x->nr_tag && kdb_enc_u8(&x->enc, 6, 1) != 0) || kdb_enc_end(&x->enc) != 0)
         return -1;
+    x->nr_sent = not_read;
     fw_lock(x);
     int rc = send_enc(x);
     fw_unlock(x);
     return rc;
 }
+static int fetch_fail(ctx_t *x, const freq_t *r, const char *reason) { return fetch_fail_x(x, r, reason, false); }
+/* the read of the request ended without an answer: x->errtext says why, x->verdict whether that is the database's */
+static int fetch_fail_read(ctx_t *x, const freq_t *r) { return fetch_fail_x(x, r, x->errtext[0] ? x->errtext : "the zone could not be read", !x->verdict); }
+
+/* a request that comes before the workers have the first CONFIG (they do not know yet whether the Backend takes tag 6): "busy", which every Backend takes for no verdict */
+#define NO_CFG_REASON(lc) ((lc)->driver[0] ? "the loader has no usable configuration yet" : KDB_FETCH_BUSY_REASON)
 
 /* what a fetch worker's ctx_t needs to read for request r on view v with driver drv (fetch_one(), fetch_batch()) */
 static void fetch_setup(ctx_t *x, const lcfg_t *lc, const db_driver_t *drv, const lview_t *v, const freq_t *r) {
@@ -6674,6 +6717,7 @@ static void fetch_setup(ctx_t *x, const lcfg_t *lc, const db_driver_t *drv, cons
     x->n_zones = x->n_failed = x->n_unwritten = x->n_unchanged = x->n_read = 0;
     x->npsent = 0;                                            /* (unused on this stream: a profile goes out before every zone, send_profile_for()) */
     x->errtext[0] = '\0';
+    x->verdict = false;
     memset(&x->opts, 0, sizeof(x->opts));
     x->opts.default_ttl = lc->default_ttl;
     x->opts.max_records = v->max_records;
@@ -6696,20 +6740,22 @@ static void fetch_teardown(ctx_t *x) {
  * table for the bodies, and the keys and profiles once, instead of a dozen statements and a snapshot for every request (the statements were a third of the loader's CPU for a zone).  Every request gets
  * its answer as it would from fetch_one(): the zone (ZONE_BEGIN .. ZONE_END), ZONE_FAILED, or LOOKUP_RESULT (and for KDB_FETCH_LOOKUP_FULL the body of the zone that was found, read as a batch of bodies with the same request ids).
  * 0, or -1 when the stream is gone / the loader is told to stop / out of memory. */
+static int fetch_one(ctx_t *x, const lcfg_t *lc, const freq_t *r);
 static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
     const db_driver_t *drv = lc->driver[0] ? driver_find(lc->driver) : NULL;
+    x->nr_tag = lc->not_read;
     x->fetch_sigw = lc->store_proto && lc->signer_wait && lc->sigw_mark;      /* (0.7: the bodies of the zones that wait for the signer are marked, run_view(); only for a Backend that takes it) */
     const lview_t *v = NULL;
     for (size_t i = 0; i < lc->nviews; i++)
         if (lc->views[i].index == fb->rq[0].view) v = &lc->views[i];
     const char *bad = NULL;
-    if (!drv) bad = "the loader has no usable configuration yet";
+    if (!drv) bad = NO_CFG_REASON(lc);
     else if (!v) bad = "the view is not in the configuration";
     else if (fb->lookup && (!drv->find_zones_in || !lc->store_proto || !drv->manifest_page)) bad = "this loader cannot look up the zone of a name with this driver or without the store protocol";
     else if (!fb->lookup && !drv->find_zone) bad = "this loader cannot read several zones with this driver";
     if (bad) {
         for (size_t i = 0; i < fb->n; i++)
-            if (fetch_fail(x, &fb->rq[i], bad) != 0) return -1;
+            if (fetch_fail_x(x, &fb->rq[i], bad, !drv || !v) != 0) return -1;
         return 0;
     }
     fetch_setup(x, lc, drv, v, &fb->rq[0]);
@@ -6717,14 +6763,14 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
     db_source_t src;
     view_source(drv, v, &src);
     for (size_t i = 0; i < fb->n; i++) fb->done[i] = false;
-    (void)run_view(x, &src, NULL, false);
+    int st = run_view(x, &src, NULL, false);
     if (fb->lookup && !x->io_error && !x->oom && !g_stop && !atomic_load(&g_fetch_stop)) {
         /* the lookups that were answered with a zone and asked for its body (KDB_FETCH_LOOKUP_FULL): a batch of bodies of those zones, with the request ids of the lookups.  The domain id is the one the answer
          * named: a zone that was renamed or made again in between is a failure, as for any request that names the id. */
         size_t nb = 0;
         for (size_t i = 0; i < fb->n; i++) {
             if (!fb->done[i]) {                                   /* (the read of the batch failed before its answer) */
-                if (fetch_fail(x, &fb->rq[i], x->errtext[0] ? x->errtext : "the zone could not be read") != 0) {
+                if (fetch_fail_read(x, &fb->rq[i]) != 0) {
                     fetch_teardown(x);
                     return -1;
                 }
@@ -6760,11 +6806,12 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
             fb->n = nu;
             for (size_t i = 0; i < nu; i++) fb->done[i] = false;
             x->errtext[0] = '\0';
-            (void)run_view(x, &src, NULL, false);
+            x->verdict = false;
+            st = run_view(x, &src, NULL, false);
             if (nu == nb || x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop)) break;      /* (the requests of the last round are answered below) */
             for (size_t i = 0; i < nu; i++) {
                 if (fb->done[i]) continue;
-                if (fetch_fail(x, &fb->rq[i], x->errtext[0] ? x->errtext : "the zone could not be read") != 0) {
+                if (fetch_fail_read(x, &fb->rq[i]) != 0) {
                     fetch_teardown(x);
                     return -1;
                 }
@@ -6775,11 +6822,31 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
         }
     }
     const bool dead = x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop);
-    const char *why = x->errtext[0] ? x->errtext : "the zone could not be read";
     int ret = dead ? -1 : 0;
+    size_t left = 0;
+    for (size_t i = 0; i < fb->n; i++) left += !fb->done[i];
+    if (!dead && st == EXIT_ERROR && !x->verdict && left > 0 && fb->n > 1) {
+        /* a statement failed, and not for a database that is away or locked (EXIT_RETRY): it may be one zone of the batch that cannot be read, and it must not keep the others from being read, now and at
+         * every later try.  They are read one by one; when three in a row fail it is the database, and the rest is not tried. */
+        char text[sizeof(x->errtext)];
+        snprintf(text, sizeof(text), "%s", x->errtext);
+        fetch_teardown(x);
+        unsigned row = 0;                                         /* the failures in a row */
+        for (size_t i = 0; i < fb->n && ret == 0; i++) {
+            if (fb->done[i]) continue;
+            if (row >= 3) {
+                ret = fetch_fail_x(x, &fb->rq[i], text[0] ? text : "the zone could not be read", true);
+                continue;
+            }
+            x->nr_sent = false;
+            ret = fetch_one(x, lc, &fb->rq[i]);
+            row = x->nr_sent ? row + 1 : 0;
+        }
+        return ret;
+    }
     for (size_t i = 0; i < fb->n && !dead; i++) {
         if (fb->done[i]) continue;                                /* (nothing was sent for it: the Backend is waiting for an answer) */
-        if (fetch_fail(x, &fb->rq[i], why) != 0) ret = -1;
+        if (fetch_fail_read(x, &fb->rq[i]) != 0) ret = -1;
     }
     fetch_teardown(x);
     return ret;
@@ -6788,13 +6855,14 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
 /* one request.  0, or -1 when the stream is gone / the loader is told to stop / out of memory */
 static int fetch_one(ctx_t *x, const lcfg_t *lc, const freq_t *r) {
     const db_driver_t *drv = lc->driver[0] ? driver_find(lc->driver) : NULL;
+    x->nr_tag = lc->not_read;
     x->fetch_sigw = lc->store_proto && lc->signer_wait && lc->sigw_mark;      /* (0.7: the bodies of the zones that wait for the signer are marked, run_view(); only for a Backend that takes it) */
     const lview_t *v = NULL;
     for (size_t i = 0; i < lc->nviews; i++)
         if (lc->views[i].index == r->view) v = &lc->views[i];
     if (r->range) return fetch_fail(x, r, "this loader does not read a range of a zone");
-    if (!drv) return fetch_fail(x, r, "the loader has no usable configuration yet");
-    if (!v) return fetch_fail(x, r, "the view is not in the configuration");
+    if (!drv) return fetch_fail_x(x, r, NO_CFG_REASON(lc), true);
+    if (!v) return fetch_fail_x(x, r, "the view is not in the configuration", true);
     const bool is_lookup = r->mode == KDB_FETCH_LOOKUP || r->mode == KDB_FETCH_LOOKUP_FULL;
     if (is_lookup && (!drv->find_zones_in || !lc->store_proto || !drv->manifest_page)) return fetch_fail(x, r, "this loader cannot look up the zone of a name with this driver or without the store protocol");
     fetch_setup(x, lc, drv, v, r);
@@ -6810,12 +6878,13 @@ static int fetch_one(ctx_t *x, const lcfg_t *lc, const freq_t *r) {
         x->lk_full = false;
         x->fetch_source_id = x->lk_id;
         x->errtext[0] = '\0';
+        x->verdict = false;
         (void)run_view(x, &src, named.zone, false);
     }
     fetch_teardown(x);
     if (x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop)) return -1;
     if (x->n_zones == 0 && x->n_failed == 0)                  /* nothing was sent: the Backend is waiting for an answer */
-        return fetch_fail(x, &named, x->errtext[0] ? x->errtext : "the zone could not be read");
+        return fetch_fail_read(x, &named);
     return 0;
 }
 
@@ -6955,6 +7024,7 @@ static void *fetch_worker(void *arg) {
     fw_arg_t *a = arg;
     struct lio *io = a->io;
     dns_thread_namef("kd-ldfetch", a->idx);
+    t_fetch_worker = true;
     ctx_t x;
     memset(&x, 0, sizeof(x));
     x.io = io;
@@ -7003,8 +7073,9 @@ static void *fetch_worker(void *arg) {
 #ifdef KARIDNS_TEST_EVICT
         if (bg && g_test_fill_fail) {                         /* (a test build: the fill's reads fail, see g_test_fill_fail) */
             int frc = 0;
-            if (fb && fb->n >= 2) for (size_t i = 0; i < fb->n && frc == 0; i++) frc = fetch_fail(&x, &fb->rq[i], "test: an injected read error of the database");
-            else frc = fetch_fail(&x, &r, "test: an injected read error of the database");
+            x.nr_tag = lc.not_read;
+            if (fb && fb->n >= 2) for (size_t i = 0; i < fb->n && frc == 0; i++) frc = fetch_fail_x(&x, &fb->rq[i], "test: an injected read error of the database", true);
+            else frc = fetch_fail_x(&x, &r, "test: an injected read error of the database", true);
             pthread_mutex_lock(&io->fq_lock);
             io->fq_bg_active--;
             pthread_cond_broadcast(&io->fq_cond);

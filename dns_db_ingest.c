@@ -190,6 +190,9 @@ typedef struct {
   uint8_t sec_res;                       /* what became of the settings, when they could not be used: SECR_* */
   bool later;                            /* ... asked for at its time (later_take()), after sec_tries tries */
   uint8_t sec_tries;
+  bool unread;                           /* the loader could not read the database (ZONE_FAILED tag 6): no verdict on the zone */
+  bool answered;                         /* the loader read the database for this request: a body, a lookup's answer, or a verdict on the zone */
+  bool probe;                            /* the one request of the scan for a view whose database could not be read (dbv_note()) */
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
   bool busy;                             /* the loader answered "busy" (KDB_FETCH_BUSY_REASON): overload, not a failure of the zone: the queries that wait are dropped, not answered SERVFAIL (0.7) */
   bool timedout;                         /* (review #279, 2) the loader did not answer in time (fetch_expire()): not a read that failed, counted apart (dd_tmo) */
@@ -317,6 +320,9 @@ typedef struct {
   int64_t lt_due;              /* ... the first of them is due then, or earlier (lt_n > 0) */
   int64_t lt_over_ms;          /* ... the list is full: the scan looks for the others at this time (0: none) */
   int64_t bg_retry_ms;         /* ... no new round before this time (a round with failures is made again) */
+  struct ing_dbv *dbv;         /* the views whose database could not be read of late (dbv_note()) */
+  uint32_t ndbv;
+  int32_t bg_probe;            /* ... the request bulk_take() has in hand is the probe of this one, + 1 (0: no probe) */
   bool bg_idle_logged;
   bool bg_full_logged;         /* ... the scan ended for a full store (bulk_take()): said once until there is room */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
@@ -809,6 +815,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
     kdb_enc_u8(&g->enc, 9, db->signer_wait ? 1 : 0);        /* 0.6.0 item C: a changed zone of the signer waits for the signer */
     if (store_proto) kdb_enc_u8(&g->enc, 10, 1);            /* 0.7 WP7b: the store protocol (no INVENTORY: the loader lists the zones or the changes, the Backend asks for the bodies) */
     if (store_proto && (g->loader_feat & KDB_FEAT_SIGW_MARK)) kdb_enc_u8(&g->enc, 11, 1);      /* 0.7: the signer-wait mark of a fetched body is taken (only a loader that knows the tag gets it) */
+    if (g->loader_feat & KDB_FEAT_NOT_READ) kdb_enc_u8(&g->enc, 12, 1);      /* 0.7: "could not be read" is told apart from "refused" (the same) */
     ok = kdb_enc_end(&g->enc) == 0 && !too_many && idx <= 0xFFFF &&(snap->nviews == 0 || (g->view_names && g->view_db));
   }
   rcu_aux_read_unlock();
@@ -2167,6 +2174,7 @@ static void dd_counts(uint64_t c[3]) {
   c[1] = park_cnt_get(PARK_CNT_LK_FAILED);
   c[2] = park_cnt_get(PARK_CNT_ZONE_TIMEOUT) + park_cnt_get(PARK_CNT_LK_TIMEOUT);
 }
+static bool dbv_any_away(const ing_t *g, int64_t *at);
 static void dd_tick(ing_t *g, int64_t now) {
   if (g->fetch_fd < 0) g->dd_nolink = true;
   if (g->dd_start == 0) {
@@ -2202,7 +2210,7 @@ static void dd_tick(ing_t *g, int64_t now) {
     /* (review #279, 4, A) not the queries' doing when reads of the database failed in the window (the fill's own, or any): counted and said apart.  Only real read errors count: bodies
      * that expired (the loader did not answer in time) or were answered busy are the loader being behind, which is what a flood of queries does (with the 30 s time-out of a fetch a window
      * without progress nearly always has some), so they leave the window a stall of the queries */
-    const bool failing = g->fs_fail > 0 || g->dd_fail > 0;
+    const bool failing = g->fs_fail > 0 || g->dd_fail > 0 || dbv_any_away(g, NULL);      /* (... or a view waits for its database, and is asked for once in a while only) */
     if (failing) {
       atomic_fetch_add_explicit(&g_fill_failed_windows, 1, memory_order_relaxed);
       syslog(LOG_WARNING, "[DB] the fill of the store made no progress in the last %lld s: reads of the database failed (%u bodies of the fill, %u reads in all; %u requests were not answered in time); a failed round is made again (store.ingest.fill_failed_windows)",
@@ -2613,6 +2621,9 @@ static void on_hello(ing_t *g, const kdb_msg_t *m) {
   as_reset();
   g->hello_done = true;
   g->loader_feat = h->features;
+  if (dbdir() && !(h->features & KDB_FEAT_STORE))      /* (karidns-dbloader of every version that this Backend takes has both: KDB_FEAT_IMAGE came after it) */
+    syslog(LOG_WARNING, "[DB] the loader does not speak the store protocol and the zone store is on: this is not supported (zones that change between primary and secondary may answer with old data after a restart); "
+                        "use the karidns-dbloader of this version");
   if (!(h->features & KDB_FEAT_STORE)) db_store_bulk_early_cancel();      /* (0.7 first-fill latency: a loader without the store protocol makes no pass: the unlogged fill begun at the start is ended, on disk) */
   scan_set(g, false);
   send_config(g, "handshake");
@@ -3051,7 +3062,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
-    (void)dbreg_reject(vname, zf->name, zf->source_id, reason);
+    (void)dbreg_reject_ex(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
   }
   if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;
@@ -3380,8 +3391,117 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
   g->lt_due = next;
   return false;
 }
+/* ---- a database that cannot be read ----
+ * A read that failed for the database (it is away, locked, restarted: ZONE_FAILED tag 6) says nothing of the zone: nothing is marked, and the zone is asked for again at its time, like one the loader was too busy
+ * for (the list above).  After ING_DBV_BAD such answers in a row, of any request for the view, the view is away: one WARNING; the scan passes its records (db_recon_scan_pause(): a mass change or a first fill does
+ * not fail through every zone, again and again), does not end, and gives one zone of it after 1, 2, 4 ... 60 seconds, the probe.  An answer that the loader read (a body, a lookup's answer, a verdict) ends it:
+ * one NOTICE, the scan goes on at once and the zones of the list are due.  The other views are not touched.  The requests of queries are made as ever, and their answers count too. */
+#define ING_DBV_BAD 8
+enum { DBV_OK = 0, DBV_AWAY /* until next_ms */, DBV_TRY /* the next zone that the scan finds is the probe */, DBV_PROBE /* it is out */ };
+struct ing_dbv {
+  char view[KARIDNS_VIEW_NAME_MAX];
+  uint8_t st, tries;
+  bool said;                                             /* the WARNING was written, and not the NOTICE */
+  uint32_t bad;                                          /* reads that failed in a row */
+  int64_t next_ms, since_ms;
+};
+static struct ing_dbv *dbv_get(ing_t *g, const char *view, bool make) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (strcasecmp(g->dbv[i].view, view) == 0) return &g->dbv[i];
+  if (!make) return NULL;
+  struct ing_dbv *n = realloc(g->dbv, (g->ndbv + 1) * sizeof(*n));      /* (one for a view of the configuration whose reads failed: a few) */
+  if (!n) return NULL;
+  g->dbv = n;
+  struct ing_dbv *const v = &n[g->ndbv++];
+  memset(v, 0, sizeof(*v));
+  snprintf(v->view, sizeof(v->view), "%s", view);
+  return v;
+}
+/* does the scan wait for the database of a view?  *at: the first time there is something to do */
+static bool dbv_any_away(const ing_t *g, int64_t *at) {
+  bool any = false;
+  int64_t t = INT64_MAX;
+  for (uint32_t i = 0; i < g->ndbv; i++) {
+    if (g->dbv[i].st != DBV_AWAY && g->dbv[i].st != DBV_PROBE) continue;
+    any = true;
+    if (g->dbv[i].st == DBV_AWAY && g->dbv[i].next_ms < t) t = g->dbv[i].next_ms;
+  }
+  if (at) *at = t != INT64_MAX ? t : dns_mono_ms() + ING_LATER_MAX_MS;      /* (a probe alone: its end, dbv_note(), sets the time) */
+  return any;
+}
+static void dbv_away(ing_t *g, struct ing_dbv *v, const char *why) {
+  v->st = DBV_AWAY;
+  v->next_ms = dns_mono_ms() + ing_backoff(v->tries);
+  if (v->tries < 255) v->tries++;
+  if (g->bg_retry_ms > v->next_ms) g->bg_retry_ms = v->next_ms;
+  db_recon_scan_pause(v->view, true);
+  if (v->said) return;
+  v->said = true;
+  v->since_ms = dns_mono_ms();
+  syslog(LOG_WARNING, "[DB] the database of view '%s' cannot be read (%u reads failed in a row, the last: %s): the zones that are here go on answering and none is marked as refused; the bodies that are wanted are "
+                      "asked for again when it can be read (it is tried after 1 to 60 seconds)", v->view, v->bad, why && why[0] ? why : "no reason given");
+}
+static void dbv_back(ing_t *g, struct ing_dbv *v) {
+  const bool was = v->st != DBV_OK;
+  v->st = DBV_OK;
+  v->bad = 0;
+  v->tries = 0;
+  if (v->said) syslog(LOG_NOTICE, "[DB] the database of view '%s' can be read again (after %lld s): the bodies that are wanted are asked for", v->view, (long long)((dns_mono_ms() - v->since_ms + 500) / 1000));
+  v->said = false;
+  if (!was) return;
+  db_recon_scan_pause(v->view, false);
+  const int64_t now = dns_mono_ms();
+  for (uint32_t k = 0; k < g->lt_n; k++)
+    if (g->lt[k].at_ms > now && strcasecmp(g->lt[k].view, v->view) == 0) g->lt[k].at_ms = g->lt_due = now;
+  bulk_kick(g);
+}
+/* a request is over: what it says of the database of its view */
+static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
+  if (!g->store_proto || !dbdir()) return;
+  struct ing_dbv *const v = dbv_get(g, r->view_name, r->unread);
+  if (!v) return;
+  if (ok || r->answered) {
+    if (v->st != DBV_OK || v->bad > 0 || v->said) dbv_back(g, v);
+    return;
+  }
+  if (r->unread && v->bad < UINT32_MAX) v->bad++;
+  if (v->st == DBV_PROBE ? r->probe : r->unread && (v->st == DBV_TRY || (v->st == DBV_OK && v->bad >= ING_DBV_BAD))) dbv_away(g, v, why);      /* (a probe that had no answer at all, too) */
+}
+/* the views whose time has come: the scan may take one zone of each */
+static void dbv_tick(ing_t *g) {
+  int64_t now = 0;
+  for (uint32_t i = 0; i < g->ndbv; i++) {
+    if (g->dbv[i].st != DBV_AWAY) continue;
+    if (now == 0) now = dns_mono_ms();
+    if (now < g->dbv[i].next_ms) continue;
+    g->dbv[i].st = DBV_TRY;
+    db_recon_scan_pause(g->dbv[i].view, false);
+    if (!g->bg_on) continue;
+    if (g->bg_zid != 0) g->bg_again = true;              /* (the scan is in the middle of the store: the zones before it have been passed) */
+    g->bg_retry_ms = 0;
+  }
+}
+/* the scan found a zone: is its request the probe of its view? */
+static void dbv_probe_take(ing_t *g, const char *view) {
+  struct ing_dbv *const v = dbv_get(g, view, false);
+  if (!v || v->st != DBV_TRY) return;
+  v->st = DBV_PROBE;
+  db_recon_scan_pause(view, true);
+  g->bg_probe = (int32_t)(v - g->dbv) + 1;
+}
+/* ... the request was not made */
+static void dbv_probe_back(ing_t *g) {
+  if (g->bg_probe == 0) return;
+  struct ing_dbv *const v = &g->dbv[g->bg_probe - 1];
+  g->bg_probe = 0;
+  if (v->st != DBV_PROBE) return;
+  v->st = DBV_TRY;
+  db_recon_scan_pause(v->view, false);
+}
+
 /* the request in hand of bulk_take() is not made now */
 static void bulk_put_back(ing_t *g, uint32_t zid, uint32_t back, bool np) {
+  dbv_probe_back(g);
   if (g->lt_has) {
     g->lt_has = false;
     g_lt_cur.at_ms = dns_mono_ms() + 100;
@@ -3396,9 +3516,16 @@ static void bulk_put_back(ing_t *g, uint32_t zid, uint32_t back, bool np) {
 }
 /* every zone that waits or was refused is asked for once more (the scan): the configuration changed, the loader lists the zones again or is another one */
 static void later_release(ing_t *g) {
-  const bool any = db_recon_unhold_all() || g->lt_over_ms;
+  bool any = db_recon_unhold_all() || g->lt_over_ms;
   g->lt_n = 0;
   g->lt_over_ms = 0;
+  for (uint32_t i = 0; i < g->ndbv; i++) {               /* (a view that is away is tried like any other; `said` stays: the WARNING is not written again) */
+    any = any || g->dbv[i].st != DBV_OK;
+    g->dbv[i].st = DBV_OK;
+    g->dbv[i].bad = 0;
+    g->dbv[i].tries = 0;
+    db_recon_scan_pause(g->dbv[i].view, false);
+  }
   if (any) bulk_kick(g);
 }
 
@@ -4521,6 +4648,8 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
 #define ING_BULK_LOOK 4096        /* records the scan looks at in one call */
 static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *back, bool *np, int64_t *sid) {
   g->lt_has = false;
+  dbv_probe_back(g);
+  dbv_tick(g);
   if ((g->lt_n > 0 || g->lt_over_ms) && g->nbulk < atomic_load_explicit(&g_fill_max, memory_order_relaxed) && g->nfreq < ING_FETCH_MAX && !db_store_full() && later_take(g, q, zid, sid)) {
     *back = g->bg_zid;
     *np = false;
@@ -4546,9 +4675,16 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     int rc = db_recon_scan(&g->bg_zid, ING_BULK_LOOK, &it);
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
+      int64_t at;
       if (g->bg_again) {
         g->bg_again = false;
         g->bg_zid = 0;
+      } else if (dbv_any_away(g, &at)) {                 /* (the zones of a view whose database cannot be read were passed: the scan has not ended, and an unlogged first fill neither) */
+        const int64_t soon = dns_mono_ms() + 5000;
+        g->bg_retry_ms = g->bg_fail > 0 && soon < at ? soon : at;
+        fill_thr_end(g);
+        g->bg_zid = 0;
+        g->bg_fail = 0;
       } else if (g->bg_fail > 0) {
         g->bg_retry_ms = dns_mono_ms() + 5000;
         fill_thr_end(g);                                 /* (a retry wait is no hold) */
@@ -4580,6 +4716,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     *zid = it.zid;
     *np = it.nonstore;
     *sid = it.source_id;
+    dbv_probe_take(g, it.view);
     return true;
   }
   g->fmore = true;                                       /* (the scan has not finished: look again after the streams were served) */
@@ -4849,6 +4986,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   r->active = false;
   if (done.timedout) g->dd_tmo++;                         /* (review #279, 2: the loader is behind; the request may still be in its queue, which drops it at its age, fq_drop_stale()) */
   else if (!done.busy && !done.quiet) dd_note(g, ok, why);    /* (0.7 first-fill latency: the reads that failed, for the line of dd_tick(); "busy" is overload, not a database that cannot be read) */
+  dbv_note(g, &done, ok, why);
   if (done.placed) park_place_give();                    /* (B2 W5: the one place of the fetch goes back, whichever way it ended: installed, failed, dropped, the loader gone) */
   g->nfreq--;
   atomic_store_explicit(&g_fq_inflight, g->nfreq, memory_order_relaxed);
@@ -4896,7 +5034,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
       g->fs_done++;                                      /* (0.7 first-fill latency: the fill moved in this window, dd_tick()) */
     } else {
       db_recon_note_fetch(DBR_FETCH_FAILED, 1);
-      if (done.loader_failed) g->fs_fail++;              /* (review #279, 4, A: a read of the database that failed; a body the loader did not answer in time or answered busy is not one, it is the loader being behind) */
+      if (done.loader_failed || done.unread) g->fs_fail++;              /* (review #279, 4, A: a read of the database that failed; a body the loader did not answer in time or answered busy is not one, it is the loader being behind) */
       if (!done.loader_failed && !done.later && done.sec_res == SECR_NONE) g->bg_fail++;             /* (a busy or lost loader: the round is made again; a zone the loader cannot read is marked refused below) */
       if (done.nonstore && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);
     }
@@ -5041,6 +5179,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     bool ok = j->status != KDB_ST_REJECTED;
     if (ok && !j->summary) g->since_retire++;
     if (r) {
+      r->answered = true;
       r->got_np = j->zkind != KDB_ZK_PRIMARY;
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
       if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid) || (!j->oom && (dbreg_reject_flags(j->reason) & STORE_F_REJ_LIMIT))))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
@@ -5657,6 +5796,8 @@ static void fetch_issue(ing_t *g) {
       r->later = g->lt_has;
       r->sec_tries = g->lt_has ? g_lt_cur.tries : 0;
       g->lt_has = false;
+      r->probe = g->bg_probe != 0;
+      g->bg_probe = 0;
       r->sid = bulk_sid;
       g->nbulk++;
       db_recon_note_fetch(DBR_IN_FLIGHT, g->nbulk);
@@ -5794,8 +5935,11 @@ static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
   if (strcmp(reason, KDB_FETCH_BUSY_REASON) == 0) {
     atomic_fetch_add_explicit(&g_fq_loader_busy, 1, memory_order_relaxed);
     r->busy = true;
+  } else if (zf->not_read) {                             /* (the database is away, locked, or a statement failed: nothing is marked, and the zone is asked for again at its time, as after "busy") */
+    r->unread = r->later = true;
+    r->answered = false;                                 /* (a lookup's answer came before, not its body) */
   } else {
-    r->loader_failed = true;
+    r->answered = r->loader_failed = true;
     if (dbreg_reject_flags(reason) & STORE_F_REJ_LIMIT) r->sec_res = SECR_REFUSED;
   }
   fetch_complete(g, r, false, reason);
@@ -5811,6 +5955,7 @@ static void on_lookup_result(ing_t *g, const kdb_lookup_result_t *l) {
     return;
   }
   lookup_hist(dns_mono_ns() - r->lk_t0);
+  r->answered = true;
   if (!l->found) {
     atomic_fetch_add_explicit(&g_lk_none, 1, memory_order_relaxed);
     fetch_complete(g, r, true, NULL);                    /* (the place is free at once) */

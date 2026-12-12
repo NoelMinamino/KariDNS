@@ -86,7 +86,9 @@
  *                     size.  What is inside is the business of zone_image_validate_ex() (dns_zone_image.h), run by the Backend on the whole image.
  *   ZONE_END (6)      1 rr_count u64 R
  *   ZONE_ABORT (7)    1 reason str<=255 R
- *   ZONE_FAILED (8)   1 view view R | 2 zone name R | 3 source_id i64 R (0: a request for a zone the database may not have; not negative) | 4 reason str<=255 R | 5 request_id u64 O (D1a: fetch stream only, required there)
+ *   ZONE_FAILED (8)   1 view view R | 2 zone name R | 3 source_id i64 R (0: a request for a zone the database may not have; not negative) | 4 reason str<=255 R | 5 request_id u64 O (D1a: fetch stream only, required there) |
+ *                     6 not_read u8 O (0/1; 0.7: the database could not be read, which is no verdict on the zone: the Backend marks nothing and asks for it again; absent or 0: the zone is
+ *                         refused as the database has it.  Sent only when CONFIG had tag 12)
  *   ZONE_DELETE (9)   1 view view R | 2 zone name R | 3 source_id i64 R (0: by name; not negative)
  *   PROFILE (10)      1 name str ne <=255 R | 2 settings text<=65535 R
  *   BATCH_END (11)    1 batch_id u64 R | 2 n_zones u32 R | 3 n_failed u32 R | 4 n_deleted u32 R | 5 flags u8 O (0.7, bit0 KDB_BEF_SIGNER_SET: the batch said which
@@ -175,7 +177,9 @@
  *                     10 store_proto u8 O (0/1; 0.7 WP7a: use the store protocol: no INVENTORY is sent or wanted, the loader answers with MANIFEST / CHANGES; the Backend
  *                         sets it only when HELLO features has KDB_FEAT_STORE; absent = 0) |
  *                     11 sigw_mark u8 O (0/1; 0.7: the Backend takes the ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; sent only to a loader whose HELLO features have
- *                         KDB_FEAT_SIGW_MARK (an older loader refuses an unknown tag), and a loader sets the flag only when it got this tag (an older Backend refuses the bit))
+ *                         KDB_FEAT_SIGW_MARK (an older loader refuses an unknown tag), and a loader sets the flag only when it got this tag (an older Backend refuses the bit)) |
+ *                     12 not_read u8 O (0/1; 0.7: the Backend takes ZONE_FAILED tag 6; sent only to a loader whose HELLO features have KDB_FEAT_NOT_READ, and a loader sends tag 6 only when it got
+ *                         this tag: both ends refuse a message with a tag they do not know)
  *   RELOAD_REQ (0x8002) 1 request_id u64 R | 2 scope u8 R (0 all, 1 one zone) | 3 view view O | 4 zone name O |
  *                     5 force u8 R (0/1); scope 1 needs tags 3 and 4, scope 0 forbids them.
  *                     Store protocol: scope 0 with force = 1 is a MANIFEST pass of every source (`karictl reload -force`); scope 0 without it drains the change log; scope 1
@@ -241,6 +245,7 @@
 #define KDB_FEAT_IMAGE 0x8u          /* HELLO features: the loader sends a zone as a zone image (ZONE_BEGIN flag KDB_ZF_IMAGE, ZONE_IMAGE messages), tag 6 says which image version (0.7 M3) */
 #define KDB_FEAT_BATCH_STATUS 0x10u  /* HELLO features: the loader reads BATCH_RESULT tag 7 (the batch was not recorded by the store) and does not go past such a batch (0.7) */
 #define KDB_FEAT_SIGW_MARK 0x40u    /* HELLO features: the loader can mark a body of the fetch stream KDB_ZF_SIGNER_WAIT (0.7); the Backend that takes the flag says so in CONFIG tag 11 */
+#define KDB_FEAT_NOT_READ 0x80u     /* HELLO features: the loader can say in ZONE_FAILED (tag 6) that the zone could not be read, which is no verdict on it (0.7); the Backend that takes the tag says so in CONFIG tag 12 */
 #define KDB_FEAT_FGP 0x20u          /* HELLO features: the loader reads FETCH_REQ tag 9, the foreground pressure (0.7 plan A); the Backend sends the tag only to such a loader (an older one refuses an unknown tag) */
 #define KDB_FGP_MAX 4096u            /* FETCH_REQ tag 9: the largest value (the Backend clamps to it, the loader refuses more) */
 #define KDB_FGP_STALE_MS 1000        /* the loader takes a value of tag 9 older than this for 0 */
@@ -412,7 +417,7 @@ typedef struct {
 typedef struct { const uint8_t *body; uint32_t len; } kdb_zone_image_t;     /* 0.7 M3: the octets of one ZONE_IMAGE message (points into the frame) */
 typedef struct { uint64_t rr_count; } kdb_zone_end_t;
 typedef struct { kdb_str_t reason; } kdb_zone_abort_t;
-typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; kdb_str_t reason; uint64_t request_id; /* 0 = absent */ } kdb_zone_failed_t;
+typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; kdb_str_t reason; uint64_t request_id; /* 0 = absent */ bool not_read; /* tag 6 */ } kdb_zone_failed_t;
 typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; } kdb_zone_delete_t;
 typedef struct { kdb_str_t name, settings; } kdb_profile_t;
 typedef struct { uint64_t batch_id; uint32_t n_zones, n_failed, n_deleted; uint8_t flags; /* tag 5 (KDB_BEF_*); 0 = absent */ } kdb_batch_end_t;
@@ -428,6 +433,7 @@ typedef struct {
     bool signer_wait;           /* tag 9 (0.6.0 item C): the loader does not reload a zone with the metadata X-KARIDNS-SIGNER=1 because of the change log; absent = true */
     bool store_proto;           /* tag 10 (0.7 WP7a): the store protocol (MANIFEST / CHANGES instead of INVENTORY); absent = false */
     bool sigw_mark;             /* tag 11 (0.7): the Backend takes ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; absent = false */
+    bool not_read;              /* tag 12 (0.7): the Backend takes ZONE_FAILED tag 6; absent = false */
     uint32_t n_views;
     const uint8_t *body; uint32_t body_len;       /* for kdb_config_views() */
 } kdb_config_t;

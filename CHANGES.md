@@ -594,12 +594,19 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A full zone store threw away the stored version of a zone that changed** (#TBD): when there was no room for the new version, the old one was released, and after a restart without the
   database the zone had no data. The stored version is kept now until the new one is stored. Until there is room, a zone that is in memory answers with the new version and stays in
   memory, also above `memory-limit`; a zone that is not in memory answers with the stored version (before, it was read from the database).
+- **A record of the zone store could go on saying that its data is old** (#TBD): when the new version of a zone was the one that is stored already and the write that says so failed,
+  it was taken for done and not made again before a restart. A first fill also looked for an old copy of every new zone in a store that has no copies.
 - **An old stored copy of a database zone could come back** (#TBD): when a zone had been a secondary, then a primary, and became a secondary again, and the stored copy of its first time as
   a secondary had not been deleted (the delete had failed, or had not been made yet), a restart, or a primary over the limits of a secondary, could bring that older data back. The
   copy is now deleted before the change is made, and a delete that failed is made again. When no copies of secondaries can be stored at all, the record of the zone keeps the data it had
   as a primary, and a restart answers with it.
 - **The store's errors hid each other in the log** (#TBD): one line a minute was said for all kinds of failed writes together, and it ended with "the zone is served from memory" also for
   deletes and cursors. Images, records, and deletes with cursors now have a line a minute each.
+- **A database that could not be read for a moment left zones refused for good** (#TBD): with the zone store, a restart of PostgreSQL or a locked SQLite3 file during a first
+  fill or a mass change marked every zone that was being read as refused by the database, on disk: it was not asked for again when the database was back, nor after a
+  restart, until the zone changed or was reloaded by name. An error of the database is now told apart from what the database says of a zone (`KDB1`: HELLO feature 0x80,
+  `CONFIG` tag 12, `ZONE_FAILED` tag 6). Such zones are asked for again by themselves; while the database of a view is away its wanted zones are not tried one after the
+  other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone

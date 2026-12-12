@@ -4756,6 +4756,21 @@ static int recon_delete_locked(const char *view, int64_t source_id, const char *
   return r > 0 ? 1 : r < 0 ? -1 : 0;
 }
 
+/* the views whose database cannot be read now: the scan passes their records and leaves them as they are (the ingest thread's, as the scan is: dns_db_ingest.c dbv_down()) */
+static uint32_t g_scan_off;                                /* a bit for each view of the store */
+_Static_assert(STORE_MAX_VIEWS <= 32, "g_scan_off has a bit for each view");
+static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && (g_scan_off >> vid & 1); }
+void db_recon_scan_pause(const char *view, bool on) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  for (int vid = 0; st && vid < STORE_MAX_VIEWS; vid++) {
+    const char *const vn = store_view_name(st, vid);
+    if (!vn) return;
+    if (strcasecmp(vn, view) != 0) continue;             /* (as the ingest thread compares the names of the views) */
+    if (on) g_scan_off |= 1u << vid;
+    else g_scan_off &= ~(1u << vid);
+  }
+}
+
 int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st) return 0;
@@ -4770,7 +4785,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
       rc_lock();                                            /* (the zones the store cannot name come after the records: their body is wanted once a run, like a secondary zone's) */
       for (size_t i = 0; i < RC.un_n; i++) {
         un_zone_t *u = &RC.un[i];
-        if (u->done || u->held || strlen(u->name) >= sizeof(out->zone)) continue;
+        if (u->done || u->held || strlen(u->name) >= sizeof(out->zone) || scan_off(store_view_id(st, u->view))) continue;
         snprintf(out->view, sizeof(out->view), "%s", u->view);
         snprintf(out->zone, sizeof(out->zone), "%s", u->name);
         out->source_id = u->sid;
@@ -4787,6 +4802,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
     }
     if (more < 0) continue;
     if ((int)z.view == xfr_store_vid() || (z.flags & STORE_F_XFR)) continue;     /* (0.7, 2.2 W6: a secondary's copy is no zone of a database view: never asked of the loader) */
+    if (scan_off(z.view)) continue;
     const bool np = rec_memory(z.flags);                     /* (a primary that is to become a secondary is asked for as one whose version changed) */
     bool want;
     const char *vn = store_view_name(st, z.view);

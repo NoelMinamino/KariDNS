@@ -9076,7 +9076,7 @@ static int run_heap(int nz, const char *mode) {
 #define KC_DROP (-100)                                                  /* kc_ask(): not answered (a worker parks or drops the query) */
 #define KC_NODATA 0
 typedef struct { char name[64]; uint64_t id; int64_t sid; bool done; } kc_req_t;
-static kc_req_t g_kr[512];
+static kc_req_t g_kr[4096];
 static int g_nkr;
 static pz_t g_kz[64];                                                   /* the zones of the test's database, for a pass */
 static int g_nkz;
@@ -9431,11 +9431,11 @@ static bool g_kold;                                                      /* the 
 static void kc_hello(void) {
     kdb_msg_t m;
     kdb_enc_begin(&g_ke, KDB_T_HELLO);
-    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE);
+    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE | KDB_FEAT_NOT_READ);
     kdb_enc_u32(&g_ke, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&g_ke);
     ch_send(g_ka[0], &g_ke);
-    CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto == !g_kold);
+    CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto == !g_kold && m.u.config.not_read);
     CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_DEBUG);
 }
 
@@ -9580,6 +9580,16 @@ static void kc_send_busy(kc_req_t *r, int64_t sid) {
     r->done = true;
     kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
     kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_str(&g_ke, 4, KDB_FETCH_BUSY_REASON); kdb_enc_u64(&g_ke, 5, r->id);
+    kdb_enc_end(&g_ke);
+    ch_send(g_kf[0], &g_ke);
+}
+/* ... the database could not be read (no verdict on the zone), or it could, and the zone is refused */
+static void kc_send_failed(kc_req_t *r, bool not_read) {
+    if (!r) return;
+    r->done = true;
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, not_read ? "test: the database is away" : "test: the zone has no SOA"); kdb_enc_u64(&g_ke, 5, r->id);
+    if (not_read) kdb_enc_u8(&g_ke, 6, 1);
     kdb_enc_end(&g_ke);
     ch_send(g_kf[0], &g_ke);
 }
@@ -10319,6 +10329,118 @@ static void kc_late_cases(void) {
             int b;
             CHECK_MSG(kc_until(zn, 82, 10000, &b), "%s with settings that can be used: %s (want 192.0.2.82)", zn, kc_str(b));
         }
+    }
+}
+
+/* `karictl reload <zone>` while the database cannot be read: the answer comes on the loader's first stream */
+static bool ku_reload(const char *zone, bool not_read, db_reload_result_t *rr) {
+    kdb_msg_t m;
+    const uint64_t id = db_ingest_reload(false, "default", zone, false);
+    bool got = false;
+    while (id && !got && ch_next(&g_kmain, &m, 5000)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+    CHECK_MSG(got, "the loader was not asked to reload %s", zone);
+    if (!got) return false;
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_ZONE, id);
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, zone); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, "test: the database is away");
+    if (not_read) kdb_enc_u8(&g_ke, 6, 1);
+    kdb_enc_end(&g_ke);
+    ch_send(g_ka[0], &g_ke);
+    kdb_enc_begin(&g_ke, KDB_T_BATCH_END);
+    kdb_enc_u64(&g_ke, 1, g_kbid++); kdb_enc_u32(&g_ke, 2, 0); kdb_enc_u32(&g_ke, 3, 1); kdb_enc_u32(&g_ke, 4, 0);
+    kdb_enc_end(&g_ke);
+    ch_send(g_ka[0], &g_ke);
+    return kc_reload_result(rr);
+}
+static bool ku_marked(const char *zone) {
+    store_zone_t z;
+    return kc_rec(zone, &z) && (z.flags & STORE_F_REJECTED_NEW);
+}
+
+/* the database cannot be read for a while: no verdict on a zone */
+static void ku_cases(void) {
+    store_zone_t z;
+    if (kc_case("unread", "the loader could not read the database for a body, or for the settings of a secondary: the zone is not marked as refused and is asked for again; one that the database has without an SOA is marked")) {
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "ur2s.test." : "ur1p.test.";
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_scan_over(10000));
+            kc_change(zn, s, KDB_CH_UPSERT, i ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY, 2, false);
+            kc_req_t *r = NULL;
+            for (int t = 0; t < 3; t++) {                                /* (asked for again after 1 and 2 seconds) */
+                r = kc_want(zn, 20000);
+                CHECK_MSG(r != NULL, "%s: not asked for (try %d), %s", zn, t, kc_recstr(zn));
+                if (t < 2) kc_send_failed(r, true);
+            }
+            const int a = kc_ask_cold(zn);
+            CHECK_MSG(a == 81 && !ku_marked(zn), "%s after two reads that failed: %s (want 192.0.2.81), %s", zn, kc_str(a), kc_recstr(zn));
+            if (i) {
+                kc_send_sec(r, s, KC_MASTERS);
+                CHECK(kc_finish(zn, s, 20000));
+            } else {
+                int b;
+                kc_send_pri(r, s, 2);
+                CHECK_MSG(kc_until(zn, 82, 10000, &b), "%s: %s (want 192.0.2.82), %s", zn, kc_str(b), kc_recstr(zn));
+            }
+        }
+        const int64_t s = kc_new("ur3v.test.", 1);
+        kc_pri("ur3v.test.", s, 2);
+        kc_send_failed(kc_want("ur3v.test.", 10000), false);
+        for (int i = 0; i < 2000 && !ku_marked("ur3v.test."); i++) usleep(5000);
+        CHECK_MSG(ku_marked("ur3v.test."), "a zone without an SOA is not marked: %s", kc_recstr("ur3v.test."));
+        CHECK(kc_scan_over(10000));
+        /* the same on the loader's first stream, the answer to a reload of one zone */
+        db_reload_result_t rr;
+        (void)kc_new("ur4r.test.", 1);
+        bool have = ku_reload("ur4r.test.", true, &rr);
+        CHECK_MSG(have && !rr.ok && strstr(rr.text, "away") != NULL && !ku_marked("ur4r.test."), "a reload while the database is away: answered %d, ok %d, '%s', %s", have, rr.ok, rr.text, kc_recstr("ur4r.test."));
+        have = ku_reload("ur4r.test.", false, &rr);
+        CHECK_MSG(have && !rr.ok && ku_marked("ur4r.test."), "a reload of a zone that is refused: answered %d, ok %d, %s (want REJECTED)", have, rr.ok, kc_recstr("ur4r.test."));
+    }
+    if (kc_case("db-away", "the database is away while many zones change: after a few reads that fail the scan waits and tries one zone at a time, with one line of the log; when the database is back all are asked for at once")) {
+        enum { N1 = 10, N2 = 20 };
+        char zn[N1 + N2][32];
+        int64_t s[N1 + N2];
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N1 + N2; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "da%02d.test.", i);
+            s[i] = ++g_ksid;
+        }
+        for (int i = 0; i < N1; i++) kc_pri(zn[i], s[i], 1);
+        for (int i = 0; i < N1; i++) kc_send_failed(kc_want(zn[i], 10000), true);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) == 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d reads in a row failed: %d line(s) that the database cannot be read (want 1)", N1, atomic_load(&g_log_lines));
+        for (int i = N1; i < N1 + N2; i++) kc_pri(zn[i], s[i], 1);      /* (changes that were read just before it went away) */
+        const int64_t end = mono_ms() + 10000;                           /* (a window) */
+        while (mono_ms() < end) {
+            kc_poll(50);
+            for (int i = 0; i < N1 + N2; i++) kc_send_failed(kc_open(zn[i]), true);
+        }
+        int asked = 0, marked = 0;
+        bool on = false;
+        for (int i = N1; i < N1 + N2; i++) asked += kc_count(zn[i]);
+        for (int i = 0; i < N1 + N2; i++) marked += ku_marked(zn[i]);
+        (void)db_ingest_fill_scan(&on);
+        printf("    10 s without the database: %d request(s) for the %d zones that changed then, %d line(s) of the log, %d marked, the scan on %d\n", asked, N2, atomic_load(&g_log_lines), marked, on);
+        CHECK_MSG(asked >= 1 && asked < N2, "%d request(s) for %d zones while the database is away (want fewer than zones: a new one is tried after 1, 2, 4 ... seconds)", asked, N2);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1 && marked == 0 && on, "%d line(s) of the log (want 1), %d zones marked (want 0), the scan on %d (want 1: an unlogged first fill ends with it)", atomic_load(&g_log_lines), marked, on);
+        log_count("the database of view 'default' can be read again");
+        int left = N1 + N2;
+        const int64_t t0 = mono_ms();
+        while (left > 0 && mono_ms() - t0 < 60000) {
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N1 + N2; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) kc_send_pri(r, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        printf("    the database is back: every zone stored after %lld ms, %d line(s) of the log\n", (long long)(mono_ms() - t0), atomic_load(&g_log_lines));
+        CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "%d zones are not stored 60 s after the database is back, %d line(s) that it is (want 1)", left, atomic_load(&g_log_lines));
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N1 + N2; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);      /* (the table of the test's database has few places) */
     }
 }
 
@@ -11636,6 +11758,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9) kc_hello();
     if (phase == 0) {
         kc_cases();
+        ku_cases();
         kc_late_cases();
         kw_cases();
         kt_cases();

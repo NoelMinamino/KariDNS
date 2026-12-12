@@ -180,6 +180,8 @@ void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident
  * budget: how many zones to look at.  1: an item; 0: the end of the store (cursor at the end); 2: the budget is used up without an item */
 typedef struct { char view[STORE_VIEW_NAME_MAX + 1]; char zone[STORE_NAME_MAX + 2]; int64_t source_id; uint32_t zid; bool nonstore; uint64_t stamp_gen, stamp_time; } db_scan_item_t;
 int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out);
+/* the scan passes the records of this view (on) until it is let go: its database cannot be read now.  The thread of the scan calls it */
+void db_recon_scan_pause(const char *view, bool on);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
 /* what the Backend's entry for a zone asks the loader for: the version stamp, and np: the settings of a secondary or catalog zone, not the body of a primary.  An answer is used only while the entry is the one it was asked for (db_store_stamp_same()) */
