@@ -3418,6 +3418,7 @@ struct ing_again {
   uint32_t serial;
   uint8_t digest[KDB_DIGEST_LEN];
   db_stamp_t st;                                         /* the stamp of the record the version is for */
+  bool norec;                                            /* ... the zone has no record (a loader that sends its zones in batches) */
   int64_t at_ms;
   uint8_t tries;
 };
@@ -3450,7 +3451,8 @@ static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   if (pe == 0 && k == g_again.n) return;
   if (pe == -ECANCELED || pe == -ENOTSUP) return;
   db_stamp_t st;
-  if (!db_store_zone_stamp(j->view_name, j->zone, &st, NULL)) return;      /* (inside the commit: the stamp this version is for, also that of a batch's body) */
+  const bool norec = !db_store_zone_stamp(j->view_name, j->zone, &st, NULL);      /* (inside the commit: the stamp this version is for, also that of a batch's body) */
+  if (norec) memset(&st, 0, sizeof(st));
   const int64_t now = dns_mono_ms();
   if (k == g_again.n) {
     const size_t vl = strlen(j->view_name) + 1, zl = strlen(j->zone) + 1;
@@ -3493,6 +3495,7 @@ static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   it->serial = serial;
   memcpy(it->digest, j->digest, sizeof(it->digest));
   it->st = st;
+  it->norec = norec;
   if (pe != 0 && cr == 0) again_say(it->view, it->zone, pe);
 }
 /* milliseconds to the next write, 0: now; -1: none */
@@ -3522,11 +3525,12 @@ static void again_run(ing_t *g) {
   int err = 0, rc = DBREG_AGAIN_NONE;
   db_stamp_t st;
   zone_db_entry_t *const e = dbreg_pin_entry(it->view, it->zone);
-  if (e && db_store_zone_stamp(it->view, it->zone, &st, NULL) && db_store_stamp_same(&st, &it->st)) {      /* (looked at before the image is written ahead, and again inside the commit) */
+  const bool rec = db_store_zone_stamp(it->view, it->zone, &st, NULL);
+  if (e && rec != it->norec && (it->norec || db_store_stamp_same(&st, &it->st))) {      /* (looked at before the image is written ahead, and again inside the commit) */
     int64_t sid = 0;
     uint32_t sr = 0;
     if (!e->is_secondary && dbreg_zone_version(it->view, it->zone, &sid, &sr)) db_store_commit_stage_entry(it->view, it->zone, e, sid, it->serial, it->digest);      /* (as by job_execute()) */
-    if (db_store_commit_begin(it->view, it->zone, &it->st) == DBC_OK) rc = dbreg_store_again(it->view, it->zone, it->serial, it->digest, &err);
+    if (db_store_commit_begin(it->view, it->zone, it->norec ? NULL : &it->st) == DBC_OK) rc = dbreg_store_again(it->view, it->zone, it->serial, it->digest, &err);
     db_store_commit_end();
   }
   if (e) xfr_entry_release(e);
