@@ -891,7 +891,7 @@ static void m2_hook(const char *view, const char *name) {
 static int m2_put(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid) {
     (void)view; (void)entry; (void)source_id; (void)serial; (void)digest; (void)settings; (void)zid;
     if (++g_m2_puts == 2 && dbreg_test_evict("default", zone)) g_m2_detached++;
-    return -ENOSPC;
+    return -EIO;                                                         /* (not a full store: that refuses the version at the first put, the case `full-store`) */
 }
 
 static const char *g_self = "";
