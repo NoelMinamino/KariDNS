@@ -9565,13 +9565,18 @@ static _Atomic int g_kw_err, g_kw_tries;
 static _Thread_local bool t_kw_works;
 static _Thread_local const char *t_kw_move;                              /* the database changes this zone back to a primary while the next image of this thread is written */
 static int64_t g_kw_move_sid;
+static int g_kw_move_known;                                              /* ... and from then on so many records without an image cannot be written (of any thread: g_kw_known) */
+static _Atomic int g_kw_known;
 static int kw_fault(const char *op, uint32_t zid) {
     (void)zid;
     if (t_kw_move && strcmp(op, "put") == 0) {
         const char *zn = t_kw_move;
         t_kw_move = NULL;
         (void)kc_move(zn, g_kw_move_sid, KDB_ZK_PRIMARY, 5);
+        atomic_store(&g_kw_known, g_kw_move_known);
+        g_kw_move_known = 0;
     }
+    if (strcmp(op, "set_known") == 0 && atomic_load(&g_kw_known) > 0 && atomic_fetch_sub(&g_kw_known, 1) > 0) return -EIO;
     const int e = atomic_load(&g_kw_err);
     if (e == 0 || t_kw_works || strcmp(op, "put") != 0) return 0;
     atomic_fetch_add(&g_kw_tries, 1);
@@ -10938,6 +10943,24 @@ static void kt_barrier(void) {
     CHECK_MSG(kw_stored("ktb.test.", v, 10000), "the body after the others: %s", kc_recstr("ktb.test."));
 }
 
+/* a primary becomes a secondary whose first copy is not written, and the type is changed back while the copy of its transfer (serial 3) is: the record is to lose the image of before the transfer, and nfail writes of
+ * such a record fail */
+static int64_t kt_overtaken(const char *zone, int nfail) {
+    const int64_t s = kc_new(zone, 1);
+    atomic_store(&xfr_store_test_put_fail, 1);
+    CHECK(kc_become(zone, s));
+    atomic_store(&xfr_store_test_put_fail, 0);
+    g_kw_move_sid = s;
+    g_kw_move_known = nfail;
+    t_kw_move = zone;
+    kc_transfer_x(zone, 3, false);
+    store_zone_t z;
+    CHECK_MSG(t_kw_move == NULL && atomic_load(&g_kw_known) == nfail - 1 && kc_rec(zone, &z) && z.state == STORE_STATE_STORED && kc_copy_serial(zone) == 3,
+              "%s: the write that fails was not reached (%d left of %d), %s, the copy serial %u: the case shows nothing", zone, atomic_load(&g_kw_known), nfail, kc_recstr(zone), (unsigned)kc_copy_serial(zone));
+    t_kw_move = NULL;
+    return s;
+}
+
 static void kt_cases(void) {
     store_zone_t z;
     if (kc_case("np-primary", "the settings of a secondary are asked for and the body of a primary is the answer: it is not installed when the zone has changed again, or is gone")) {
@@ -11044,6 +11067,60 @@ static void kt_cases(void) {
         CHECK_MSG(kc_secondary("tc2.test.") == 1 && kc_rec("tc2.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "tc2 after the change: entry %d (want 1), %s (want KNOWN, NONSTORE)",
                   kc_secondary("tc2.test."), kc_recstr("tc2.test."));
     }
+    if (kc_case("overtaken-lost", "the type is changed back while the copy of the first transfer is written, and the record cannot be written then: the write is made again, and a new change does not delete the newer data")) {
+        const int64_t s1 = kt_overtaken("ol1.test.", 1);
+        const int64_t end = mono_ms() + 15000;
+        bool known = false;
+        while (!(known = kc_rec("ol1.test.", &z) && z.state == STORE_STATE_KNOWN) && mono_ms() < end) kc_poll(50);
+        CHECK_MSG(known && kc_copy_serial("ol1.test.") == 3, "ol1: 15 s later a restart would still answer with the data of before the transfer: %s (want KNOWN), the copy serial %u (want 3)", kc_recstr("ol1.test."),
+                  (unsigned)kc_copy_serial("ol1.test."));
+        kc_pri("ol1.test.", s1, 6);
+        kc_send_pri(kc_want("ol1.test.", 10000), s1, 4);
+        int a = KC_DROP;
+        CHECK_MSG(kc_until("ol1.test.", 80, 10000, &a), "ol1, the primary: %s (want 192.0.2.80)", kc_str(a));
+        /* a secondary again, and its copy cannot be written */
+        const int64_t s2 = kt_overtaken("ol2.test.", 1);
+        kc_sec("ol2.test.", s2, 6);
+        kc_req_t *r = kc_want("ol2.test.", 10000);
+        CHECK(r != NULL);
+        atomic_store(&xfr_store_test_put_fail, 1000000);
+        kc_send_sec(r, s2, KC_MASTERS);
+        kt_barrier();
+        const uint32_t cs = kc_copy_serial("ol2.test.");
+        atomic_store(&xfr_store_test_put_fail, 0);
+        a = kc_ask("ol2.test.");
+        CHECK_MSG(cs == 3 && a == 83, "ol2: the data of the transfer is not in the store any more: the copy serial %u (want 3), %s, answered %s (want 192.0.2.83)", (unsigned)cs, kc_recstr("ol2.test."), kc_str(a));
+    }
+}
+
+/* phases 9 and 10: the process ends and starts again, with no loader */
+enum { KT_OVER = 0, KT_CONS, KT_N };
+static const struct { const char *zone, *what; int want; } g_ktz[KT_N] = {
+    { "t1.test.", "changed back during its first transfer, and the record could not be written", 83 },
+    { "t2.test.", "a secondary without a copy, then a catalog consumer (0: anything but the old data)", 0 },
+};
+static void kt_leave(void) {
+    const int64_t s2 = kc_new(g_ktz[KT_CONS].zone, 1);
+    atomic_store(&xfr_store_test_put_fail, 1);
+    CHECK(kc_become(g_ktz[KT_CONS].zone, s2));
+    atomic_store(&xfr_store_test_put_fail, 0);
+    kc_change(g_ktz[KT_CONS].zone, s2, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+    (void)kt_overtaken(g_ktz[KT_OVER].zone, 1000000);                    /* (the last: none is written any more) */
+    usleep(1000000);                                                     /* (the journal, as in kn_leave()) */
+    for (int i = 0; i < KT_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_ktz[i].zone, g_ktz[i].what, kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
+}
+static void kt_restarted(void) {
+    int a[KT_N] = { 0 };
+    int old[KT_N] = { 0 };
+    const int64_t t0 = mono_ms();
+    while (mono_ms() - t0 < 4000) {                                      /* (a window: the restores are over long before) */
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KT_N; i++) old[i] += (a[i] = kc_ask_stored(g_ktz[i].zone)) == 81;
+        usleep(10000);
+    }
+    for (int i = 0; i < KT_N; i++)
+        CHECK_MSG(old[i] == 0 && (g_ktz[i].want == 0 || a[i] == g_ktz[i].want), "%s, %s; after the restart: %s (want 192.0.2.%d), the old data %d time(s), %s, the copy serial %u", g_ktz[i].zone, g_ktz[i].what,
+                  kc_str(a[i]), g_ktz[i].want, old[i], kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
 }
 
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
@@ -11054,7 +11131,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
     kc_start(dir, mode);
-    if (phase < 2 || phase == 3 || phase == 5 || phase == 7) kc_hello();
+    if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9) kc_hello();
     if (phase == 0) {
         kc_cases();
         kc_late_cases();
@@ -11064,6 +11141,8 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     }
     else if (phase == 7) kw_leave();
     else if (phase == 8) kw_restarted();
+    else if (phase == 9) kt_leave();
+    else if (phase == 10) kt_restarted();
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -11288,10 +11367,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[6] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 } };      /* (the last: the write of a new primary fails, and a restart) */
-    for (int part = 0; part < 6; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6) */
+    static const struct { int first, last; } ph_of[7] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 } };      /* (the last: the write of a new primary fails, and a restart) */
+    for (int part = 0; part < 7; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
