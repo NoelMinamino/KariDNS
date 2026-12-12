@@ -9053,6 +9053,7 @@ static uint64_t g_kbid = 1, g_kcur = 100;
 static int64_t g_ksid = 3000;
 static server_config_t g_kcfg;
 static const char *g_konly;
+static bool g_kunst;                                                    /* kc_change(): the source has no version stamps (no change log): an entry says only the kind */
 static bool g_kforce;                                                   /* kc_change(): the entry is one of `karictl reload <zone>` (KDB_EF_FORCE) */
 static uint64_t g_kreq;                                                 /* ... and the batch is the answer to this reload request: BATCH_RESULT comes when the body is here (it is not waited for) */
 
@@ -9158,9 +9159,9 @@ static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t 
     snprintf(c.name, sizeof(c.name), "%s", zone);
     if (op == KDB_CH_UPSERT) {
         c.kind = (uint8_t)kind;
-        c.stamped = true;
-        c.gen = gen;
-        c.time = 10 * gen;
+        c.stamped = !g_kunst;
+        c.gen = g_kunst ? 0 : gen;
+        c.time = 10 * c.gen;
         c.hold = hold;
         c.force = g_kforce;
     }
@@ -9172,9 +9173,9 @@ static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t 
         g_kz[i].sid = sid;
         snprintf(g_kz[i].name, sizeof(g_kz[i].name), "%s", zone);
         g_kz[i].kind = (uint8_t)kind;
-        g_kz[i].stamped = true;
-        g_kz[i].gen = gen;
-        g_kz[i].time = 10 * gen;
+        g_kz[i].stamped = c.stamped;
+        g_kz[i].gen = c.gen;
+        g_kz[i].time = c.time;
     } else if (op == KDB_CH_DELETE && i < g_nkz) {
         g_kz[i] = g_kz[--g_nkz];
     }
@@ -10956,7 +10957,7 @@ static void kt_cases(void) {
         r = kc_want("np1.test.", 10000);
         CHECK_MSG(r != NULL, "the version of 11 is not asked for, %s is served (%s)", kc_str(a), kc_recstr("np1.test."));
         kc_send_pri(r, s, 4);
-        int b;
+        int b = KC_DROP;
         CHECK_MSG(!r || kc_until("np1.test.", 80, 10000, &b), "the version of 11: %s (want 192.0.2.80)", kc_str(b));
         /* deleted: the settings were asked for by a reload */
         const int64_t s2 = kc_new("np2.test.", 1);
@@ -10971,6 +10972,47 @@ static void kt_cases(void) {
         CHECK_MSG(have && kc_secondary("np2.test.") == -1 && !kc_rec("np2.test.", &z), "deleted while the body was on its way: answered %d '%s', entry %d (want -1), %s", have, rr.text,
                   kc_secondary("np2.test."), kc_recstr("np2.test."));
         (void)db_recon_delete("default", s2, "np2.test.");
+    }
+    if (kc_case("no-stamps", "a source without version stamps: a primary becomes a secondary while a newer body of it is wanted already: the change is not lost")) {
+        /* the body is on its way */
+        const int64_t s1 = kc_new("ns1.test.", 1);
+        g_kunst = true;
+        kc_pri("ns1.test.", s1, 0);
+        kc_req_t *r = kc_want("ns1.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        kc_sec("ns1.test.", s1, 0);                                      /* (the loader read the body before this) */
+        CHECK(kc_scan_over(10000));
+        g_kunst = false;
+        kc_send_pri(r, s1, 2);
+        kt_barrier();
+        printf("    ns1, the body came after the change: %s\n", kc_recstr("ns1.test."));
+        r = kc_want("ns1.test.", 10000);
+        CHECK_MSG(r != NULL, "ns1: the settings are not asked for, the zone is a primary until the next pass: %s", kc_recstr("ns1.test."));
+        kc_send_sec(r, s1, KC_MASTERS);
+        CHECK_MSG(!r || kc_finish("ns1.test.", s1, 20000), "ns1: %s", kc_recstr("ns1.test."));
+        /* the version in memory, which the store could not take, is written again; the request for the settings fails */
+        const int64_t s2 = kc_new("ns2.test.", 1);
+        CHECK(attach_mem("ns2.test.", 5000));
+        g_kunst = true;
+        kc_pri("ns2.test.", s2, 0);
+        r = kc_want("ns2.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s2, 2);
+        int a = KC_DROP;
+        CHECK_MSG(kc_until("ns2.test.", 82, 10000, &a), "ns2: %s (want 192.0.2.82)", kc_str(a));
+        kc_sec("ns2.test.", s2, 0);
+        g_kunst = false;
+        r = kc_want("ns2.test.", 10000);
+        CHECK_MSG(r != NULL, "ns2: the settings were not asked for at all, %s", kc_recstr("ns2.test."));
+        atomic_store(&g_kw_err, 0);
+        const bool w = kw_stored("ns2.test.", 2, 8000);                  /* (a window: the write is made again after 1 and 3 seconds) */
+        kc_send_busy(r, s2);
+        printf("    ns2, the version in memory was written again %d: %s\n", w, kc_recstr("ns2.test."));
+        r = kc_want("ns2.test.", 20000);
+        CHECK_MSG(r != NULL, "ns2: the settings are not asked for again, the zone is a primary until the next pass: %s", kc_recstr("ns2.test."));
+        kc_send_sec(r, s2, KC_MASTERS);
+        CHECK_MSG(!r || kc_finish("ns2.test.", s2, 20000), "ns2: %s", kc_recstr("ns2.test."));
     }
 }
 
