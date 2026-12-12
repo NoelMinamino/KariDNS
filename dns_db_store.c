@@ -1785,7 +1785,11 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   if (same) {
     atomic_fetch_add(&G.wt_skipped, 1);
     const uint16_t over = STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_NONSTORE | STORE_F_KIND_CHG;
-    if (cflags & over) (void)store_set_flags(st, zid, 0, over);       /* (the body that was asked for is this version) */
+    const int fr = cflags & over ? store_set_flags(st, zid, 0, over) : 0;       /* (the body that was asked for is this version) */
+    if (fr < 0) {                                          /* (the record still says that its image is old, or no primary's: not stored, and written again) */
+      note_error(ERRC_RECORD, "the record of zone", zone, fr);
+      return fr;
+    }
     *zid_out = zid;
     return 0;
   }
@@ -4789,7 +4793,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
     if (np) {
       /* (the reconcile thread clears the bit of np_done when a record changes, after it wrote the change: the bit is set first, then the record is read again, so a change that cleared the bit before is in what is read and one that comes after clears it again) */
       rc_lock();
-      want = vn && !bits_get(&RC.np_done, z.zid) && bits_set(&RC.np_done, z.zid);
+      want = vn && !bits_get(&RC.sec_hold, z.zid) && !bits_get(&RC.np_done, z.zid) && bits_set(&RC.np_done, z.zid);      /* (held: asked for at its time, or not before something changes; the bit of np_done is not taken) */
       rc_unlock();
       if (want) {
         store_zone_t z2;

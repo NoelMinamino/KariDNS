@@ -4487,10 +4487,10 @@ retry_store:
             int sr = dbreg_commit_store(view, name, entry, created, source_id, serial, digest, shadowed, NULL, false, NULL, NULL);
             if (sr == 0 && was_sec) {
                 dbdir_rec_t nr;
-                if (dbdir()->rec_get(view, name, &nr) && nr.state == 2 /* STORE_STATE_STORED */) {
+                if (t_commit_put_err == 0 && dbdir()->rec_get(view, name, &nr) && nr.state == 2 /* STORE_STATE_STORED */ && !(nr.flags & STORE_F_NONSTORE)) {
                     dbreg_db_secondary_gone();                       /* (the GC of its copy: the primary is stored) */
                 } else {                                             /* (a full store kept the record without the image: the new version is in memory alone, and stays there until it is written, dbreg_store_again()) */
-                    t_commit_put_err = -ENOSPC;
+                    if (t_commit_put_err == 0) t_commit_put_err = -ENOSPC;
                     pthread_mutex_lock(&g_zone_db_rebuild_lock);
                     dbreg_view_t *pv = dbreg_view_get(view, false);
                     dbreg_zone_t *pz = pv ? dbreg_find(pv, name, zdir_name_hash(name)) : NULL;

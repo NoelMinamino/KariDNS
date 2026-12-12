@@ -55,6 +55,9 @@ static struct {
   pthread_mutex_t zmu;
   zbits_t zs;
   _Atomic bool zs_built;
+  _Atomic uint64_t zs_n;                              /* the ids in zs: the copies in the reserved view */
+  _Atomic bool zs_lost;                               /* an id found no memory: zs_n is too small from then on */
+  _Atomic uint32_t putting;                           /* the copies that are being written: in the index of the store, maybe, and not in zs yet */
 #ifdef KARIDNS_TEST_EVICT
   /* the test knobs (KARIDNS_TEST_XFR_PUT_FAIL: the next n appends of an image find no room (test_append_fault()); KARIDNS_TEST_XFR_RX_CAP: the cap on received settings texts; _KILL_BEFORE_PUT: the zone ('1' = any) whose put is preceded by a SIGKILL; _STALE_LOG_INTERVAL: the seconds between
    * the still-expired lines; _RESTORE_HOLD_MS: the restore thread waits this long before its first pass, without progress; _RESTORE_NET_MS: the safety net's 30 s) */
@@ -69,7 +72,8 @@ static struct {
   _Atomic bool retry_pace;                            /* ... a put off write found a transfer running (is_transferring): the next pass waits a second (pass_run()) */
   _Atomic uint64_t put_off;                           /* the writes put off so */
   _Atomic int64_t del_at_ms;                          /* a delete of a copy failed: the next pass because of it (0: none) */
-  _Atomic uint32_t del_fails;                         /* ... the passes in a row that were asked for so */
+  _Atomic uint32_t del_fails;                         /* ... the passes in a row that were asked for so (0 again after a pass in which none failed) */
+  _Atomic bool del_failed;                            /* ... one failed since the last pass began */
   /* the start's figures */
   _Atomic uint64_t s_restored, s_expired, s_file, s_none;
   /* counters */
@@ -95,6 +99,7 @@ void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow
 void (*_Atomic xfr_store_test_pass_hook)(void);
 extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);      /* (dns_db_ingest.c) */
 _Atomic int xfr_store_test_put_fail;
+_Atomic uint64_t xfr_store_test_stored_looks;
 #endif
 
 int xfr_store_vid(void) { return atomic_load_explicit(&X.vid, memory_order_acquire); }
@@ -198,6 +203,7 @@ static void zs_add(uint32_t zid) {
     while (nw <= w) nw *= 2;
     uint64_t *n = realloc(X.zs.w, nw * sizeof(*n));
     if (!n) {                                         /* (no memory: the GC does not know the copy; a later start's scan finds it) */
+      atomic_store_explicit(&X.zs_lost, true, memory_order_release);
       pthread_mutex_unlock(&X.zmu);
       return;
     }
@@ -205,14 +211,31 @@ static void zs_add(uint32_t zid) {
     X.zs.w = n;
     X.zs.nw = nw;
   }
-  X.zs.w[w] |= 1ull << (zid % 64);
+  const uint64_t bit = 1ull << (zid % 64);
+  if (!(X.zs.w[w] & bit)) {
+    X.zs.w[w] |= bit;
+    atomic_fetch_add(&X.zs_n, 1);
+  }
   pthread_mutex_unlock(&X.zmu);
 }
-static void zs_del(uint32_t zid) {
-  if (zid == STORE_NONE) return;
+static bool zs_del(uint32_t zid) {                       /* true: it was in the set */
+  if (zid == STORE_NONE) return false;
+  const uint64_t bit = 1ull << (zid % 64);
   pthread_mutex_lock(&X.zmu);
-  if (zid / 64 < X.zs.nw) X.zs.w[zid / 64] &= ~(1ull << (zid % 64));
+  const bool was = zid / 64 < X.zs.nw && (X.zs.w[zid / 64] & bit);
+  if (was) {
+    X.zs.w[zid / 64] &= ~bit;
+    atomic_fetch_sub(&X.zs_n, 1);
+  }
   pthread_mutex_unlock(&X.zmu);
+  return was;
+}
+/* false: no copy is in the reserved view, so none has to be looked for (a first fill of millions of primaries).  A copy that is being written counts from before its write; what the start found is known once the set
+ * is built */
+static bool zs_any(void) {
+  if (!atomic_load_explicit(&X.zs_built, memory_order_acquire) || atomic_load_explicit(&X.zs_lost, memory_order_acquire)) return true;
+  if (atomic_load(&X.putting) != 0) return true;         /* (looked at first: a write that ended before this is in zs_n) */
+  return atomic_load(&X.zs_n) != 0;
 }
 /* a copy of the set (the GC walks it without the mutex) */
 static bool zs_copy(zbits_t *out) {
@@ -380,12 +403,11 @@ _Atomic int xfr_store_test_del_fail;                  /* so many of the next del
 /* a copy goes.  A delete that fails is made again by the GC, in a pass of its own 1, 2, 4 ... 60 seconds later (restore_thread()); one that is put off for the end of an unlogged fill, in the pass after that */
 static bool rec_delete(store_t *st, uint16_t vid, const char *key, size_t klen, uint32_t zid) {
   if (xs_unbulk(st) < 0) return false;
+  const bool was = zs_del(zid);                           /* (before the delete: the id may be another copy's right after it) */
   const int r = XFR_DEL_FAIL() ? -EIO : store_delete_name(st, vid, key, klen);
-  if (r == 0 || r == -ENOENT) {
-    zs_del(zid);
-    atomic_store_explicit(&X.del_fails, 0, memory_order_relaxed);
-    return true;
-  }
+  if (r == 0 || r == -ENOENT) return true;
+  if (was) zs_add(zid);
+  atomic_store_explicit(&X.del_failed, true, memory_order_relaxed);
   const uint32_t n = atomic_load_explicit(&X.del_fails, memory_order_relaxed);
   int64_t none = 0;
   if (atomic_compare_exchange_strong_explicit(&X.del_at_ms, &none, dns_mono_ms() + (n >= 6 ? XFR_DEL_RETRY_MAX_MS : (int64_t)1000 << n), memory_order_acq_rel, memory_order_relaxed)) {
@@ -531,10 +553,12 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
     {
       if (xi->db) pthread_mutex_lock(&X.copy_mu);       /* (gc_run(): not between the look of the GC and its delete) */
       replaced = xi->db && !copy_writer(e);
+      atomic_fetch_add(&X.putting, 1);
       r = replaced ? -ESTALE : store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
+      if (r == 0) zs_add(zid);
+      atomic_fetch_sub(&X.putting, 1);
       if (xi->db) pthread_mutex_unlock(&X.copy_mu);
     }
-    if (r == 0) zs_add(zid);
   }
   pin_release(&p);
   if (replaced) return r;
@@ -1373,7 +1397,9 @@ static void *restore_thread(void *arg) {
     pthread_mutex_unlock(&X.mu);
     progress_stamp();
     bool snap_deferred = false;
+    atomic_store_explicit(&X.del_failed, false, memory_order_relaxed);
     (void)pass_run(&snap_deferred);
+    if (!snap_deferred && !atomic_load_explicit(&X.del_failed, memory_order_relaxed)) atomic_store_explicit(&X.del_fails, 0, memory_order_relaxed);
     pthread_mutex_lock(&X.mu);
     X.done_gen = g;
     const unsigned defer_ms = xfr_gc_defer_wait_ms(snap_deferred, &snap_defer_cnt);
@@ -1422,6 +1448,10 @@ static void db_gone(void) {
 
 /* the image of a primary is in the store and was not before (dns_db_store.c): a copy that the zone has of an earlier life as a secondary goes */
 void xfr_store_db_primary_stored(const char *view, const char *zone) {
+  if (!zs_any()) return;
+#ifdef KARIDNS_UNIT_TEST
+  atomic_fetch_add_explicit(&xfr_store_test_stored_looks, 1, memory_order_relaxed);
+#endif
   if (xfr_store_db_copy_state(view, zone) != XFR_COPY_NONE) db_gone();
 }
 
@@ -1653,6 +1683,7 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
     xfr_store_core_off();
     return false;
   }
+  atomic_store_explicit(&X.zs_built, false, memory_order_release);      /* (zs_build() of this start, the restore thread) */
   atomic_store_explicit(&X.st, st, memory_order_release);
   atomic_store_explicit(&X.vid, vid, memory_order_release);
   X.quarantined = quarantined;
