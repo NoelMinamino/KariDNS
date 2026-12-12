@@ -9601,6 +9601,9 @@ static bool kc_until(const char *zone, int want, int ms, int *last) {
 /* ---- the store does not take the version of a primary ----
  * the writes of images fail with this error (0: they work), except those of a thread that says so; a write that failed is counted */
 static _Atomic int g_kw_err, g_kw_tries;
+static const char *_Atomic g_kw_zone;                                    /* the failed writes of this zone are counted apart (kw_send_failing()) */
+static _Atomic int g_kw_zone_tries;
+static _Thread_local bool t_kw_zone;                                     /* this thread is in the commit of that zone (kt_commit_hook()) */
 static _Thread_local bool t_kw_works;
 static _Thread_local const char *t_kw_move;                              /* the database changes this zone back to a primary while the next image of this thread is written */
 static int64_t g_kw_move_sid;
@@ -9621,6 +9624,7 @@ static int kw_fault(const char *op, uint32_t zid) {
     const int e = atomic_load(&g_kw_err);
     if (e == 0 || t_kw_works || strcmp(op, "put") != 0) return 0;
     atomic_fetch_add(&g_kw_tries, 1);
+    if (t_kw_zone) atomic_fetch_add(&g_kw_zone_tries, 1);
     return e;
 }
 /* the store is full from here on (as run_room()) */
@@ -11018,7 +11022,9 @@ static int64_t kt_overtaken(const char *zone, int nfail) {
 static const char *_Atomic g_ktc_zone;
 static int64_t g_ktc_sid;
 static void kt_commit_hook(int where, const char *zone) {
-    const char *zn = atomic_load(&g_ktc_zone);
+    const char *zn = atomic_load(&g_kw_zone);
+    t_kw_zone = where == 1 && zn && strcmp(zone, zn) == 0;
+    zn = atomic_load(&g_ktc_zone);
     if (where != 0 || !zn || strcmp(zone, zn) != 0 || !atomic_compare_exchange_strong(&g_ktc_zone, &zn, NULL)) return;
     (void)db_recon_delete("default", g_ktc_sid, zone);
 }
@@ -11039,6 +11045,17 @@ static void kt_look_hook(zone_db_entry_t *e) {
     }
     atomic_store(&g_kti_refs, (int)atomic_load(&e->snapshot_refs) - 1);
     atomic_store(&g_kti_deleted, r);
+}
+
+/* the loader answers while the writes fail; true: the version came to its write, and that failed */
+static bool kw_send_failing(kc_req_t *r, const char *zone, int64_t sid, uint32_t serial) {
+    atomic_store(&g_kw_zone, zone);
+    const int n = atomic_load(&g_kw_zone_tries);
+    kc_send_pri(r, sid, serial);
+    for (int i = 0; i < 2000 && atomic_load(&g_kw_zone_tries) == n; i++) usleep(5000);
+    const bool ok = atomic_load(&g_kw_zone_tries) != n;
+    atomic_store(&g_kw_zone, NULL);
+    return ok;
 }
 
 static void kt_cases(void) {
@@ -11317,19 +11334,29 @@ static void kt_cases(void) {
                 kc_send_pri(kc_want(zn[k], 10000), s[k], 2);
                 CHECK_MSG(kc_until(zn[k], 82, 10000, &a), "%s: %s (want 192.0.2.82)", zn[k], kc_str(a));
             }
-            if (i == 1) {
-                CHECK(kc_scan_over(10000));
-                kc_change(zn[0], s[0], KDB_CH_DELETE, 0, 0, false);
-                kc_poll(6000);                                           /* (its place is given back at the time of its next write, after 1, 2 or 4 seconds) */
+            /* what the scan asked for meanwhile is answered too, with the same version: a request without an answer stays in flight, and the zone is not asked for again */
+            CHECK(kc_scan_over(10000));
+            kc_poll(200);
+            kc_req_t *r;
+            for (int k = 0; k < 2; k++)
+                while ((r = kc_open(zn[k])) != NULL) CHECK_MSG(kw_send_failing(r, zn[k], s[k], 2), "%s: the version of a second answer was not written in 10 s", zn[k]);
+            const int n = kc_count(zn[1]);
+            if (i == 0) {
+                atomic_store(&g_kw_err, 0);
+                CHECK_MSG(kw_stored(zn[0], 2, 15000), "%s, which has the place: %s", zn[0], kc_recstr(zn[0]));
+            } else {
+                kc_change(zn[0], s[0], KDB_CH_DELETE, 0, 0, false);      /* (its place is given back at the time of its next write; a delete starts no scan) */
             }
-            kc_req_t *r = kc_open(zn[1]);                                /* (a request of before, which the loader answers with the same version) */
-            if (r) r->done = true;
+            r = kc_want(zn[1], 30000);                                   /* (the next write of the deleted zone is as far away as the writes have failed until now) */
+            CHECK_MSG(r != NULL && kc_count(zn[1]) > n, "%s, which found no place: nothing asks for it in 30 s after %s, %s", zn[1], i ? "the list was emptied" : "the writes work again", kc_recstr(zn[1]));
+            if (i == 1 && r) {                                           /* (the writes fail still: it gets the place, and is written from there) */
+                CHECK_MSG(kw_send_failing(r, zn[1], s[1], 2), "%s: the version was not written in 10 s", zn[1]);
+                CHECK_MSG(kc_rec(zn[1], &z) && z.serial == 1 && (z.flags & STORE_F_STALE), "%s: %s (want serial 1, STALE)", zn[1], kc_recstr(zn[1]));
+            } else {
+                kc_send_pri(r, s[1], 2);
+            }
             atomic_store(&g_kw_err, 0);
-            if (i == 0) CHECK_MSG(kw_stored(zn[0], 2, 15000), "%s, which has the place: %s", zn[0], kc_recstr(zn[0]));
-            r = kc_want(zn[1], 15000);
-            CHECK_MSG(r != NULL || kw_stored(zn[1], 2, 10), "%s, which found no place: nothing asks for it 15 s after the writes work again, %s", zn[1], kc_recstr(zn[1]));
-            kc_send_pri(r, s[1], 2);
-            CHECK_MSG(kw_stored(zn[1], 2, 10000), "%s: %s (want STORED, serial 2)", zn[1], kc_recstr(zn[1]));
+            CHECK_MSG(kw_stored(zn[1], 2, 15000), "%s: %s (want STORED, serial 2)", zn[1], kc_recstr(zn[1]));
         }
         atomic_store(&db_ingest_test_again_max, 0);
     }
