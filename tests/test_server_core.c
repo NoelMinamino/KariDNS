@@ -5043,20 +5043,24 @@ static _Atomic uint64_t r210_notifies;     /* NOTIFY frames that reached the sin
 static uint32_t r210_last_before;          /* the highest sequence number that reached the sink before the reply (the reader's; read after the join) */
 static size_t r210_len;
 static int r210_sink = -1;
+static const uint8_t *r210_mark_tpl, *r210_drop_tpl;
+#define R210_MARK 16   /* one frame in 16 goes to the sink; the others name an AF_UNIX address, which the router reads and drops without sending */
 static void *r210_feeder(void *arg) {   /* (R2-10) keeps router 0's NOTIFY queue full; each frame numbered, in the order it is queued */
     uint8_t *f = arg;
     uint32_t sq = 0;
     while (!atomic_load_explicit(&r210_stop, memory_order_acquire)) {
         if (sq == 0) {   /* (a number is used once a frame is queued: a full queue refuses the send at once, ENOBUFS, and the frame is sent again) */
             sq = atomic_fetch_add_explicit(&r210_seq, 1, memory_order_relaxed) + 1;
+            memcpy(f, sq % R210_MARK == 0 ? r210_mark_tpl : r210_drop_tpl, r210_len);
             memcpy(f + sizeof(udp_ipc_t) + 12, &sq, sizeof(sq));
         }
         if (send(g_notify_ipc[1], f, r210_len, 0) > 0) sq = 0;
     }
     return NULL;
 }
-/* (R2-10) the sink gets the NOTIFY frames and the reply from the router, in the order the router sent them: the frames before the reply tell what the
- * router took from the queue before it sent the reply, whenever this thread or the test runs (a frame dropped on the way only hides itself) */
+/* (R2-10) the sink gets the marked NOTIFY frames and the reply from the router, in the order the router sent them: the frames before the reply tell
+ * what the router took from the queue before it sent the reply, whenever this thread or the test runs (a frame dropped on the way only hides itself).
+ * Only one frame in R210_MARK reaches the loopback: a flood there filled its input queue and dropped the reply itself (CI) */
 static void *r210_reader(void *arg) {
     (void)arg;
     uint8_t b[64];
@@ -5323,7 +5327,7 @@ static void test_router_backend_mode(void) {
         assert(sink >= 0 && bind(sink, (struct sockaddr *)&sa, sizeof(sa)) == 0 && getsockname(sink, (struct sockaddr *)&sa, &sal) == 0);
         int rb = 4 << 20;
         (void)setsockopt(sink, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));   /* (fewer frames dropped at the sink; one dropped only hides itself) */
-        static alignas(udp_ipc_t) uint8_t fm[R29_FEEDERS + 1][sizeof(udp_ipc_t) + 16];
+        static alignas(udp_ipc_t) uint8_t fm[R29_FEEDERS + 2][sizeof(udp_ipc_t) + 16];
         memset(fm[0], 0, sizeof(fm[0]));
         udp_ipc_t *fh = (udp_ipc_t *)(void *)fm[0];
         fh->sock_fd_idx = -1;
@@ -5334,7 +5338,10 @@ static void test_router_backend_mode(void) {
         fh->has_source_addr = true;
         fh->source_addr.sin.sin_family = AF_INET;
         fh->source_addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        for (int k = 1; k <= R29_FEEDERS; k++) memcpy(fm[k], fm[0], sizeof(fm[0]));
+        memcpy(fm[R29_FEEDERS + 1], fm[0], sizeof(fm[0]));
+        ((udp_ipc_t *)(void *)fm[R29_FEEDERS + 1])->client_addr.sin.sin_family = AF_UNIX;   /* (the frames the router drops) */
+        r210_mark_tpl = fm[0];
+        r210_drop_tpl = fm[R29_FEEDERS + 1];
         r210_len = sizeof(fm[0]);
         r210_sink = sink;
         atomic_store(&r210_stop, false);
@@ -5345,7 +5352,7 @@ static void test_router_backend_mode(void) {
         r210_last_before = 0;
         pthread_t fd2[R29_FEEDERS], rdr;
         for (int k = 0; k < R29_FEEDERS; k++) assert(pthread_create(&fd2[k], NULL, r210_feeder, fm[k + 1]) == 0);
-        if (!test_wait_queue_full(g_notify_ipc[1], fm[0], sizeof(fm[0]), 5000)) printf("  [state] router 0's NOTIFY queue was not full within 5 s\n");
+        if (!test_wait_queue_full(g_notify_ipc[1], r210_drop_tpl, r210_len, 5000)) printf("  [state] router 0's NOTIFY queue was not full within 5 s\n");
         const int in_drain = be_wait_readable(sink, 5000);           /* the router is reading the NOTIFY queue: its messages reach the sink */
         if (in_drain != 1) printf("  [state] no NOTIFY reached the sink within 5 s\n");
         assert(in_drain == 1);
