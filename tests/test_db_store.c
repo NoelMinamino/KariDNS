@@ -11005,6 +11005,24 @@ static void kt_commit_hook(int where, const char *zone) {
     (void)db_recon_delete("default", g_ktc_sid, zone);
 }
 
+/* the case `deleted-install`: as kc_look_hook(), for a primary that is in memory.  The hook holds the entry itself, so that the install that goes on has it, and looks at what else does */
+static int64_t g_kti_sid;
+static _Atomic int g_kti_refs, g_kti_deleted;
+static zone_db_entry_t *_Atomic g_kti_entry;
+static void kt_look_hook(zone_db_entry_t *e) {
+    if (strcmp(e->domain, "di.test.") != 0 || atomic_exchange(&g_kti_deleted, 0) != -1) return;
+    xfr_entry_hold(e);
+    atomic_store(&g_kti_entry, e);
+    const int r = dbreg_delete("default", "di.test.", g_kti_sid);
+    for (int i = 0; i < 3; i++) {
+        snapshot_apply_db_delta();
+        gc_snapshot_wait_idle();
+        wait_retired();
+    }
+    atomic_store(&g_kti_refs, (int)atomic_load(&e->snapshot_refs) - 1);
+    atomic_store(&g_kti_deleted, r);
+}
+
 static void kt_cases(void) {
     store_zone_t z;
     if (kc_case("np-primary", "the settings of a secondary are asked for and the body of a primary is the answer: it is not installed when the zone has changed again, or is gone")) {
@@ -11293,6 +11311,28 @@ static void kt_cases(void) {
         CHECK_MSG(kc_open("lr2.test.") == NULL, "a version that no configuration makes right was asked for again");
         kc_send_pri(r1, s1, 2);
         CHECK_MSG(!r1 || kw_stored("lr1.test.", 2, 10000), "with the limit gone: %s", kc_recstr("lr1.test."));
+    }
+    if (kc_case("deleted-install", "a primary in memory is deleted between the look at its entry and the install of its new version: the entry is held, its memory is not given back")) {
+        const int64_t s = kc_new("di.test.", 1);
+        CHECK(attach_mem("di.test.", 5000));
+        kc_pri("di.test.", s, 3);
+        kc_req_t *r = kc_want("di.test.", 10000);
+        CHECK(r != NULL);
+        g_kti_sid = s;
+        atomic_store(&g_kti_refs, -1);
+        atomic_store(&g_kti_deleted, -1);
+        atomic_store(&db_ingest_test_sec_look_hook, kt_look_hook);
+        kc_send_pri(r, s, 2);
+        kt_barrier();
+        atomic_store(&db_ingest_test_sec_look_hook, NULL);
+        snapshot_apply_db_delta();
+        const int refs = atomic_load(&g_kti_refs), del = atomic_load(&g_kti_deleted), k = kc_secondary("di.test.");
+        CHECK_MSG(del == 1, "the zone was not deleted in the window (%d): the case shows nothing", del);
+        CHECK_MSG(refs > 0, "nothing holds the entry after the delete while the new version is installed into it (references %d, want 1): its memory would have been given back", refs);
+        CHECK_MSG(k == -1 && !kc_rec("di.test.", &z), "the deleted zone is there: entry %d (want -1), %s", k, kc_recstr("di.test."));
+        zone_db_entry_t *const e = atomic_exchange(&g_kti_entry, NULL);
+        if (e) xfr_entry_release(e);
+        kt_forget("di.test.");
     }
 }
 

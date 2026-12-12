@@ -1666,6 +1666,10 @@ static void job_execute(ing_job_t *j) {
     }
   }
   zone_db_entry_t *entry = dbreg_lookup_entry_busy(j->view_name, j->zone);
+#ifdef KARIDNS_UNIT_TEST
+  void (*lh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_sec_look_hook, memory_order_acquire);
+  if (lh && entry) lh(entry);                             /* (a test deletes the zone here, as the reconcile thread may) */
+#endif
   bool created = false;
   if (entry && entry->is_secondary) entry = NULL;          /* B7b: the zone was a SLAVE / CONSUMER; a new primary entry replaces it */
   if (entry && j->fetch_id && dbdir() && db_store_signer_keeps(j->view_name, j->zone)) {
