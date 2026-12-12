@@ -237,6 +237,7 @@ static void send_failed(int fd, kdb_enc_t *e, uint16_t view, const char *zone, u
 
 /* ---------------------------------------------------------------- the worker's side */
 extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened here */
+extern _Atomic int64_t g_ing_fetch_gone_ms __attribute__((weak));               /* ... a body that the loader does not send at all: 20 minutes (NULL address: a build without it) */
 extern _Atomic int64_t g_ing_zone_stall_ms;                                    /* dns_db_ingest.c: 120 s, shortened here (review 2026-11-23 D-L4) */
 
 static bool wake_next(park_key_t *k, int ms) {
@@ -2097,11 +2098,14 @@ int main(void) {
     /* -- a fetch the loader never answers is given up (the test shortens the 30 s): the workers are told it failed, the zone can be asked for
      *    again, and the answer that comes too late is thrown away */
     g_ing_fetch_timeout_ms = 150;
+    const int64_t was_gone = &g_ing_fetch_gone_ms != NULL ? atomic_load(&g_ing_fetch_gone_ms) : 0;
+    if (&g_ing_fetch_gone_ms != NULL) g_ing_fetch_gone_ms = 150;
     CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
     CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
     uint64_t id_late = m.u.fetch_req.request_id;
     CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && k.failed);
     g_ing_fetch_timeout_ms = 30000;
+    if (&g_ing_fetch_gone_ms != NULL) g_ing_fetch_gone_ms = was_gone;
     CHECK(atomic_load(&elem_of("default", "r.test.")->state) == ZDIR_ST_ABSENT);
     send_zone(f[0], &e, 0, "r.test.", 13, id_late, 11);
     CHECK(!wake_next(&k, 300));

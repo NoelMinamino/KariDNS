@@ -5855,6 +5855,18 @@ static void test_fetch_bad_cells(void) {
         for (int id = 202; id <= 206; id += 2) CHECK_MSG(e->found[id] == 1 && e->failed[id] == 0 && e->begin[id] == full, "request %d (mode %u): %s", id, (unsigned)mode, e->ev);
         CHECK_MSG(e->found[205] == 1 && e->failed[205] == full && e->unread[205] == 0, "the lookup of a zone whose body has a bad cell (mode %u): %s", (unsigned)mode, e->ev);
     }
+    /* every name is answered, two of them with the same zone: the bodies are read in rounds, and the first round has a zone with a bad cell */
+    fb->n = 0;
+    fb->lookup = true;
+    fb_req(fb, 211, KDB_FETCH_LOOKUP_FULL, "www.g10.test.", 0);
+    fb_req(fb, 212, KDB_FETCH_LOOKUP_FULL, "www.b1.test.", 0);
+    fb_req(fb, 213, KDB_FETCH_LOOKUP_FULL, "www.g11.test.", 0);
+    fb_req(fb, 214, KDB_FETCH_LOOKUP_FULL, "a.g10.test.", 0);
+    CHECK(fetch_batch(&x, &lc, fb) == 0);
+    fb_events(sv[1], e);
+    for (int id = 211; id <= 214; id++)
+        CHECK_MSG(e->found[id] == 1 && e->begin[id] == (id != 212) && e->failed[id] == (id == 212) && e->unread[id] == 0, "rounds of bodies, request %d: sent %d, refused %d, no verdict %d (want %s): %s", id, e->begin[id],
+                  e->failed[id], e->unread[id], id == 212 ? "refused" : "sent", e->ev);
     keep_drop(&x);
     /* the database cannot be read: no verdict */
     v.source = (char *)"/nonexistent/dir/fb.db";
