@@ -1824,6 +1824,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j);
 static void warm_add(ing_t *g, const char *view, const char *zone);
 static void warm_add_ex(ing_t *g, const char *view, const char *zone, bool hot, bool fresh);
 static void fetch_issue(ing_t *g);
+static void later_release(ing_t *g);
 
 /* the answer of a finished job; the job is freed */
 static void job_finish(ing_t *g, ing_job_t *j) {
@@ -3060,7 +3061,6 @@ static void batch_finish(ing_t *g, uint64_t batch_id) {
 }
 
 static void bulk_kick(ing_t *g);
-static void later_release(ing_t *g);
 
 /* 0.7 signer-wait (d): the loader's batch said which zones still wait for the signer (BATCH_END KDB_BEF_SIGNER_SET, its first after a start): the holds of before its HELLO that it said again
  * keep their signed version serving, the others are let go (the store's scan asks for their bodies; without the store the version in memory may leave it, and the next fetch reads the zone) */
