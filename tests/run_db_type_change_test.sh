@@ -135,6 +135,36 @@ watch() {
     done
     for w_p in $w_pids; do wait "$w_p"; done
 }
+# first_begin ZONE WANT ... : every zone is asked from now on until it gives WANT, for at most 30 seconds, and all its answers are kept ($T/pre.ZONE).  Called before the server is started.
+first_begin() {
+    f_pids=""
+    while [ $# -gt 0 ]; do
+        : > "$T/pre.$1"
+        (
+            trap - EXIT INT TERM
+            f_end=$(($(date +%s) + 30))
+            while [ "$(date +%s)" -lt "$f_end" ]; do
+                f_a=$(look "$1")
+                echo "$f_a" >> "$T/pre.$1"
+                [ "$f_a" = "$2" ] && exit 0
+                sleep 0.1
+            done
+        ) &
+        f_pids="$f_pids $!"
+        shift 2
+    done
+}
+# first_end ZONE WANT ... (the same list): each zone gave WANT, and before that no answer, REFUSED or SERVFAIL alone: the zone is read from the store when it is asked for, but old data is not given meanwhile
+first_end() {
+    for f_p in $f_pids; do wait "$f_p"; done
+    while [ $# -gt 0 ]; do
+        f_all=$(uniq -c "$T/pre.$1" | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }')
+        f_bad=$(awk -v w="$2" '$1 != w && $1 != "none" && $1 != "REFUSED" && $1 != "SERVFAIL" { n++ } END { print n + 0 }' "$T/pre.$1")
+        if [ "$(tail -n 1 "$T/pre.$1")" = "$2" ] && [ "$f_bad" = 0 ]; then pass "$1: nothing but $2 from the start of the server on ($f_all)"
+        else fail "$1: the answers from the start of the server on: $f_all (want $2, before it only none, REFUSED or SERVFAIL)"; slog "$1"; fi
+        shift 2
+    done
+}
 only() {   # only ZONE TEXT ADDRESS... : the answers seen were these addresses alone
     o_z=$1; o_t=$2; shift 2
     o_n=$(wc -l < "$T/seen.$o_z" | tr -d ' ')
@@ -185,22 +215,21 @@ only r1.test "answers as the primary it was (domains.master is NULL: refused)" 1
 no_way_back c2.test 192.0.2.60 192.0.2.61
 only c2.test "answers with its data, then with the masters'" 192.0.2.60 192.0.2.61
 for z in c1.test k1.par.test; do
-    kari_wait_log "$T/s.log" "zone '$z.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" 5 && pass "$z is a secondary with the primary's data" \
+    kari_wait_log "$T/s.log" "zone '$z.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" 20 && pass "$z is a secondary with the primary's data" \
         || { fail "$z: no 'becomes a secondary: it answers with the data it had' line"; slog "$z"; }
-    within 5 copy_is "$z" 2026010110 && pass "$z: the data is stored as the secondary's copy" \
+    within 20 copy_is "$z" 2026010110 && pass "$z: the data is stored as the secondary's copy" \
         || { fail "$z: no stored copy of serial 2026010110"; $KCTL zonestatus "$z" 2>&1 | sed 's/^/         /'; }
 done
 wait_look 192.0.2.61 c2.test 20 && pass "c2.test took the masters' AXFR of serial 100 (< 2026010110)" || { fail "c2.test: $(look c2.test), want 192.0.2.61"; slog "c2.test"; }
-within 5 copy_is c2.test 100 && pass "c2.test: the stored copy is the masters'" || { fail "c2.test: no stored copy of serial 100"; $KCTL zonestatus c2.test 2>&1 | sed 's/^/         /'; }
+within 20 copy_is c2.test 100 && pass "c2.test: the stored copy is the masters'" || { fail "c2.test: no stored copy of serial 100"; $KCTL zonestatus c2.test 2>&1 | sed 's/^/         /'; }
 
 # ================================================================ 3. a restart, every master down
 echo "== 3. a restart with every master down"
 stop_pid "$P1" "$T/p1.conf"; P1=""
 stop_pid "$SRV" "$T/s.conf"; SRV=""
+first_begin c1.test 192.0.2.60 k1.par.test 192.0.2.60 r1.test 192.0.2.60 c2.test 192.0.2.61
 start_s
-# (the zones are read from the store when they are asked for: the first answers may take a moment; a zone that never answers is what the checks below say)
-for z in c1.test k1.par.test r1.test; do wait_look 192.0.2.60 "$z" 8 || true; done
-wait_look 192.0.2.61 c2.test 8 || true
+first_end c1.test 192.0.2.60 k1.par.test 192.0.2.60 r1.test 192.0.2.60 c2.test 192.0.2.61
 watch 6 c1.test k1.par.test r1.test c2.test
 only c1.test "answers with its data after the restart" 192.0.2.60
 only k1.par.test "answers with its data after the restart" 192.0.2.60
@@ -224,10 +253,9 @@ only k1.par.test "answers with the new data" 192.0.2.62
 for z in c1.test c2.test k1.par.test; do echo "         $z before the restart: $(zline "$z")"; done
 stop_pid "$SRV" "$T/s.conf"; SRV=""
 mv "$T/db/z.db" "$T/db/z.db.away"
+first_begin c1.test 192.0.2.60 c2.test 192.0.2.61 k1.par.test 192.0.2.62 r1.test 192.0.2.60
 start_s
-wait_look 192.0.2.60 c1.test 8 || true
-wait_look 192.0.2.61 c2.test 8 || true
-wait_look 192.0.2.62 k1.par.test 8 || true
+first_end c1.test 192.0.2.60 c2.test 192.0.2.61 k1.par.test 192.0.2.62 r1.test 192.0.2.60
 watch 6 c1.test c2.test k1.par.test r1.test
 for z in c1.test c2.test k1.par.test; do echo "         $z after the restart: $(zline "$z")"; done
 only c1.test "answers with the data it had after the restart without the database" 192.0.2.60

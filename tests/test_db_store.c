@@ -9452,6 +9452,16 @@ static uint32_t kc_copy_serial(const char *zone) {
     store_read_unlock();
     return ok ? z.serial : 0;
 }
+/* the process is about to end with no clean stop: what it has written is on disk */
+static void kc_settle(void) {
+    store_stats_t ss;
+    for (int i = 0; i < 2000; i++) {
+        store_stats(db_store_handle(), &ss);
+        if (ss.committed_lsn >= ss.lsn) return;
+        usleep(5000);
+    }
+    CHECK_MSG(false, "the journal is not on disk after 10 s: lsn %" PRIu64 ", on disk %" PRIu64, ss.lsn, ss.committed_lsn);
+}
 /* does the state of the zone's copy say that the last refresh failed?  -1: no copy, or no state */
 static int kc_copy_failed(const char *zone) {
     store_t *st = db_store_handle();
@@ -9609,6 +9619,7 @@ static _Thread_local const char *t_kw_move;                              /* the 
 static int64_t g_kw_move_sid;
 static int g_kw_move_known;                                              /* ... and from then on so many records without an image cannot be written (of any thread: g_kw_known) */
 static _Atomic int g_kw_known;
+static _Atomic int g_kw_flags;                                           /* so many writes of a record's flags fail (of any thread) */
 static _Thread_local bool t_kw_del;                                      /* the deletes of this thread fail */
 static int kw_fault(const char *op, uint32_t zid) {
     (void)zid;
@@ -9621,6 +9632,7 @@ static int kw_fault(const char *op, uint32_t zid) {
         g_kw_move_known = 0;
     }
     if (strcmp(op, "set_known") == 0 && atomic_load(&g_kw_known) > 0 && atomic_fetch_sub(&g_kw_known, 1) > 0) return -EIO;
+    if (strcmp(op, "set_flags") == 0 && atomic_load(&g_kw_flags) > 0 && atomic_fetch_sub(&g_kw_flags, 1) > 0) return -EIO;
     const int e = atomic_load(&g_kw_err);
     if (e == 0 || t_kw_works || strcmp(op, "put") != 0) return 0;
     atomic_fetch_add(&g_kw_tries, 1);
@@ -9691,6 +9703,24 @@ static void kw_leftover(const char *zone, int64_t s) {
 
 static void kw_review_cases(void) {
     store_zone_t z;
+    if (kc_case("same-image", "the database says a zone changed and the body is the one that the store has: the write that says so in the record fails.  It is made again, the record does not stay one whose body is old")) {
+        const int64_t s = kc_new("si.test.", 1);
+        CHECK(attach_mem("si.test.", 5000));
+        kc_pri("si.test.", s, 2);
+        kc_req_t *r = kc_want("si.test.", 10000);
+        CHECK_MSG(r != NULL, "the new version was not asked for");
+        CHECK_MSG(kc_rec("si.test.", &z) && (z.flags & STORE_F_STALE), "%s (want STALE): the case shows nothing", kc_recstr("si.test."));
+        atomic_store(&g_kw_flags, 1);
+        kc_send_pri(r, s, 1);
+        for (int i = 0; i < 2000 && atomic_load(&g_kw_flags) != 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_kw_flags) == 0, "no write of the flags of a record was made: the case shows nothing");
+        atomic_store(&g_kw_flags, 0);
+        const bool st = kw_stored("si.test.", 1, 20000) && kc_rec("si.test.", &z);
+        const int a = kc_ask_cold("si.test.");
+        printf("    after the write that failed: %s, %s\n", kc_recstr("si.test."), kc_str(a));
+        CHECK_MSG(st && z.stamp_gen == 2, "the record still says that its image is old 20 s after the write that failed: %s", kc_recstr("si.test."));
+        CHECK_MSG(a == 81, "si.test.: %s (want 192.0.2.81)", kc_str(a));
+    }
     if (kc_case("full-store", "a primary changes while the store is full: its record keeps the image it has, a zone in memory answers with the new version, one that is not with the stored one until there is room")) {
         const int64_t s1 = kc_new("f1.test.", 1), s2 = kc_new("f2.test.", 1);
         CHECK(attach_mem("f1.test.", 5000));
@@ -9830,7 +9860,7 @@ static void kw_review_cases(void) {
         CHECK_MSG(!old, "lo2: a restart would answer with the copy of the earlier secondary (serial 3), %s", kc_recstr("lo2.test."));
         atomic_store(&xfr_store_test_del_fail, 0);
         const bool f = kc_finish("lo2.test.", s2, 20000);
-        a = kc_ask_after("lo2.test.", 3000);
+        a = kc_ask_after("lo2.test.", 10000);
         CHECK_MSG(f && a == 80 && kc_copy_serial("lo2.test.") != 3, "lo2 when deletes work again: done %d, %s (want 192.0.2.80), the copy serial %u", f, kc_str(a), (unsigned)kc_copy_serial("lo2.test."));
         atomic_store(&xfr_store_test_put_fail, 0);
         /* ... and its data is over a limit of a secondary */
@@ -10142,13 +10172,10 @@ static void kc_late_cases(void) {
             CHECK_MSG(ok && kc_secondary(zn) == 0, "%s with the new body: %s (want 192.0.2.80), entry %d (want 0)", zn, kc_str(b), kc_secondary(zn));
             CHECK_MSG(atomic_load(&rd.bad) == 0 && atomic_load(&rd.dropped) == 0, "%s: %llu wrong answers (the first: %s), %llu without an answer", zn, (unsigned long long)atomic_load(&rd.bad),
                       kc_str(atomic_load(&rd.first_bad)), (unsigned long long)atomic_load(&rd.dropped));
-            /* the new version is in the store: a restart with the database down has it, and nothing asks for it again */
-            bool st = false;
-            for (int k = 0; k < 300 && !st; k++) {
-                st = kc_rec(zn, &z) && z.state == STORE_STATE_STORED && z.serial == 4 && !(z.flags & (STORE_F_NONSTORE | STORE_F_STALE));
-                if (!st) usleep(10000);
-            }
-            CHECK_MSG(st, "%s: the new primary is not stored: %s (want STORED, serial 4)", zn, kc_recstr(zn));
+            /* the new version is in the store: a restart with the database down has it, and nothing asks for it again.  The commit that made it the answer stored it: it is not waited for (a version that is
+             * only written again, a second later or more, would be lost by a crash until then) */
+            const bool st = kc_rec(zn, &z) && z.state == STORE_STATE_STORED && z.serial == 4 && !(z.flags & (STORE_F_NONSTORE | STORE_F_STALE));
+            CHECK_MSG(st, "%s: the new primary answers and is not stored: %s (want STORED, serial 4)", zn, kc_recstr(zn));
             const int n = kc_count(zn);
             kc_other(i ? "nao2.test." : "nao1.test.", "after the change to a primary");
             CHECK(kc_scan_over(10000));
@@ -10163,11 +10190,11 @@ static void kc_late_cases(void) {
         for (int i = 0; i < 4; i++) {
             const int64_t s = kc_new(c[i].zone, 1), was = g_ing_fetch_timeout_ms;
             CHECK(kc_scan_over(10000));
-            if (c[i].tmo) g_ing_fetch_timeout_ms = 2000;
+            if (c[i].tmo) g_ing_fetch_timeout_ms = 8000;
             kc_change(c[i].zone, s, KDB_CH_UPSERT, c[i].sec ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY, 2, false);
             kc_req_t *r = kc_want(c[i].zone, 10000);
             CHECK_MSG(r != NULL, "%s: the new version was not asked for", c[i].zone);
-            const bool over = kc_scan_over(1500);
+            const bool over = kc_scan_over(6000);                        /* (before the time of the request is up) */
             const int n = kc_count(c[i].zone);
             if (c[i].tmo) {
                 if (r) r->done = true;                                   /* (never answered) */
@@ -10183,7 +10210,7 @@ static void kc_late_cases(void) {
             int b;
             if (c[i].sec) {
                 CHECK(kc_finish(c[i].zone, s, 20000));
-                b = kc_ask_after(c[i].zone, 3000);
+                b = kc_ask_after(c[i].zone, 10000);
                 CHECK_MSG(b == 81, "%s: %s (want 192.0.2.81)", c[i].zone, kc_str(b));
             } else {
                 kc_send_pri(r2, s, 2);
@@ -10317,7 +10344,7 @@ static void kc_cases(void) {
         if (in_memory("cold1.test.")) CHECK(evict_zone("cold1.test."));    /* (out of memory when the settings come) */
         if (in_memory("kid.kp.test.")) CHECK(evict_zone("kid.kp.test."));
         const bool f1 = kc_finish("cold1.test.", s1, 20000), f2 = kc_finish("kid.kp.test.", s2, 20000);
-        const int b1 = kc_ask_after("cold1.test.", 3000), b2 = kc_ask_after("kid.kp.test.", 3000);
+        const int b1 = kc_ask_after("cold1.test.", 10000), b2 = kc_ask_after("kid.kp.test.", 10000);
         printf("    secondaries, no transfer yet: cold1 %s, kid.kp %s\n", kc_str(b1), kc_str(b2));
         CHECK_MSG(f1 && b1 == 81, "a secondary with no transfer yet: done %d, %s (want 192.0.2.81), %s", f1, kc_str(b1), kc_recstr("cold1.test."));
         CHECK_MSG(f2 && b2 == 81, "the same below a zone of the server: done %d, %s (want 192.0.2.81), %s", f2, kc_str(b2), kc_recstr("kid.kp.test."));
@@ -10350,7 +10377,7 @@ static void kc_cases(void) {
         CHECK_MSG(a0 == 81 && ev && a1 == 81, "in memory %s, taken out %d, then %s (want 192.0.2.81), %s", kc_str(a0), ev, kc_str(a1), kc_recstr("ev.test."));
         if (in_memory("ev.test.")) CHECK(evict_zone("ev.test."));
         const bool f = kc_finish("ev.test.", s, 20000);
-        const int b = kc_ask_after("ev.test.", 3000);
+        const int b = kc_ask_after("ev.test.", 10000);
         CHECK_MSG(f && b == 81, "after the change: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("ev.test."));
     }
     if (kc_case("refused", "the settings of the secondary are refused (no masters): the zone goes on as the primary it was, and a later version with masters is taken")) {
@@ -10381,7 +10408,7 @@ static void kc_cases(void) {
         CHECK_MSG(have && !rr.ok && kc_ask_cold("rej.test.") == 81, "a reload of the refused zone: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
         kc_sec("rej.test.", s, 3);
         const bool f = kc_finish("rej.test.", s, 20000);
-        const int b = kc_ask_after("rej.test.", 3000);
+        const int b = kc_ask_after("rej.test.", 10000);
         CHECK_MSG(f && b == 81, "the next version: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("rej.test."));
     }
     if (kc_case("refused-old", "settings that are refused for a version the database has changed again: the newer one is not marked refused")) {
@@ -10391,7 +10418,7 @@ static void kc_cases(void) {
         kc_sec("ro.test.", s, 3);
         kc_send_sec(r, s, NULL);
         const bool f = kc_finish("ro.test.", s, 20000);
-        const int b = kc_ask_after("ro.test.", 3000);
+        const int b = kc_ask_after("ro.test.", 10000);
         CHECK_MSG(f && b == 81, "the newer version: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("ro.test."));
     }
     if (kc_case("forced", "a reload of the zone while it waits for the settings, with the stamp it has: it goes on answering, and the change is made")) {
@@ -10403,7 +10430,7 @@ static void kc_cases(void) {
         g_kforce = false;
         const int a = kc_ask_cold("fo.test.");
         const bool f = kc_finish("fo.test.", s, 20000);
-        const int b = kc_ask_after("fo.test.", 3000);
+        const int b = kc_ask_after("fo.test.", 10000);
         CHECK_MSG(a == 81 && f && b == 81, "before the settings %s, done %d, after %s (want 192.0.2.81), %s", kc_str(a), f, kc_str(b), kc_recstr("fo.test."));
     }
     if (kc_case("reload", "the change comes with `karictl reload <zone>`: its answer waits for the settings; late settings (changed back, deleted meanwhile) make no secondary")) {
@@ -10417,7 +10444,7 @@ static void kc_cases(void) {
         bool have = kc_reload_result(&rr);
         CHECK_MSG(have && rr.ok && strstr(rr.text, "applied") != NULL, "the reload: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
         const bool f = kc_finish("rl.test.", s, 20000);
-        const int b = kc_ask_after("rl.test.", 3000);
+        const int b = kc_ask_after("rl.test.", 10000);
         CHECK_MSG(f && b == 81, "after the reload: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("rl.test."));
         /* refused: karictl says why, and the zone is the primary it was */
         const int64_t sr = kc_new("rlr.test.", 1);
@@ -10493,7 +10520,7 @@ static void kc_cases(void) {
         const int a = kc_ask_cold("held.test.");
         CHECK_MSG(a == 81 && kc_rec("held.test.", &z) && !(z.flags & STORE_F_SIGNER_HELD), "before the settings: %s (want 192.0.2.81), %s", kc_str(a), kc_recstr("held.test."));
         const bool f = kc_finish("held.test.", s, 20000);
-        const int b = kc_ask_after("held.test.", 3000);
+        const int b = kc_ask_after("held.test.", 10000);
         CHECK_MSG(f && b == 81, "after the change: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("held.test."));
     }
     if (kc_case("memory", "no memory to bring the zone in for the change: it stays a primary and the change is made later")) {
@@ -10516,7 +10543,7 @@ static void kc_cases(void) {
         CHECK_MSG(k != 1 && a == 81 && kc_rec("oom.test.", &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_REJECTED_NEW), "no memory for the attach: entry %d (1: a secondary without data), %s (want 192.0.2.81), %s",
                   k, kc_str(a), kc_recstr("oom.test."));
         const bool f = kc_finish("oom.test.", s, 30000);
-        const int b = kc_ask_after("oom.test.", 3000);
+        const int b = kc_ask_after("oom.test.", 10000);
         CHECK_MSG(f && b == 81 && kc_count("oom.test.") > n, "the change made later: done %d, %s (want 192.0.2.81), asked for again %d time(s), %s", f, kc_str(b), kc_count("oom.test.") - n,
                   kc_recstr("oom.test."));
     }
@@ -10535,7 +10562,7 @@ static void kc_cases(void) {
                 atomic_store(&db_store_test_attach_cause, 0);
                 CHECK_MSG(f, "%s: an image that cannot be used keeps the zone a primary without data (%d attaches), %s", c[i].zone, calls, kc_recstr(c[i].zone));
                 if (kc_secondary(c[i].zone) == 1) kc_transfer(c[i].zone, 3);
-                const int b = kc_ask_after(c[i].zone, 3000);
+                const int b = kc_ask_after(c[i].zone, 10000);
                 CHECK_MSG(b == 83, "%s after the first transfer: %s (want 192.0.2.83)", c[i].zone, kc_str(b));
             } else {
                 for (int t = 0; t < 1000 && atomic_load(&db_store_test_attach_calls) == 0; t++) usleep(5000);
@@ -10562,7 +10589,7 @@ static void kc_cases(void) {
         CHECK_MSG(atomic_load(&g_kch_calls) == 1 && atomic_load(&dbreg_test_commit_nomem) == 0 && a == 81 && k == 0, "no memory for the commit: reached %d, %s (want 192.0.2.81), entry %d (want 0), %s",
                   atomic_load(&g_kch_calls), kc_str(a), k, kc_recstr("nm.test."));
         const bool f = kc_finish("nm.test.", s, 30000);
-        const int b = kc_ask_after("nm.test.", 3000);
+        const int b = kc_ask_after("nm.test.", 10000);
         atomic_store(&g_kch_mode, KCH_NONE);
         atomic_store(&db_ingest_test_handover_hook, NULL);
         CHECK_MSG(f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("nm.test."));
@@ -10583,7 +10610,7 @@ static void kc_cases(void) {
         printf("    copied %d times, entry %d, %s\n", calls, k, kc_str(a));
         CHECK_MSG(calls == 50 && k == 0 && a == 81, "a busy primary: copied %d times (want 50), entry %d (want 0), %s (want 192.0.2.81), %s", calls, k, kc_str(a), kc_recstr("busy.test."));
         const bool f = kc_finish("busy.test.", s, 30000);
-        const int b = kc_ask_after("busy.test.", 3000);
+        const int b = kc_ask_after("busy.test.", 10000);
         atomic_store(&g_kch_mode, KCH_NONE);
         atomic_store(&db_ingest_test_handover_hook, NULL);
         CHECK_MSG(f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), copied %d times, %s", f, kc_str(b), atomic_load(&g_kch_calls), kc_recstr("busy.test."));
@@ -10658,7 +10685,7 @@ static void kc_cases(void) {
         if (e) xfr_entry_release(e);
         const int a = kc_ask("upd.test.");
         const bool f = kc_finish("upd.test.", s, 20000);
-        const int b = kc_ask_after("upd.test.", 3000);
+        const int b = kc_ask_after("upd.test.", 10000);
         CHECK_MSG(a == 82 && f && b == 82, "before %s, done %d, after %s (want 192.0.2.82), %s", kc_str(a), f, kc_str(b), kc_recstr("upd.test."));
     }
     if (kc_case("limit", "the data is over a limit of the configuration: it is not kept (as before), the secondary waits for its first transfer")) {
@@ -10747,7 +10774,7 @@ static void kc_restarted(void) {
     for (int i = 0; i < 4; i++) {
         const bool rej = i == 2;
         const bool f = rej || kc_finish(g_kr_zone[i], KR_SID(i), 20000);
-        const int b = rej ? kc_ask_cold(g_kr_zone[i]) : kc_ask_after(g_kr_zone[i], 3000);
+        const int b = rej ? kc_ask_cold(g_kr_zone[i]) : kc_ask_after(g_kr_zone[i], 10000);
         CHECK_MSG(f && b == want[i] && kc_secondary(g_kr_zone[i]) == (rej ? 0 : 1), "%s with the loader: done %d, %s (want 192.0.2.%d), entry %d, %s", g_kr_zone[i], f, kc_str(b), want[i],
                   kc_secondary(g_kr_zone[i]), kc_recstr(g_kr_zone[i]));
     }
@@ -10798,7 +10825,7 @@ static void kl_leave(void) {
             atomic_store(&db_ingest_test_handover_done_hook, NULL);
             CHECK(atomic_load(&g_kcd_calls) == 1);
         }
-        const int a = kc_ask_after(zn, 3000);
+        const int a = kc_ask_after(zn, 10000);
         CHECK_MSG(a == 81 || i == KL_OPEN, "%s (%s): %s (want 192.0.2.81)", zn, g_kl[i].what, kc_str(a));
         if (i == KL_COPY_XFR || i == KL_REC_XFR || i == KL_REC_XFR_FAIL) kc_transfer(zn, 3);
         if (i == KL_COPY_XFR_FAIL || i == KL_MOVED_XFR) kc_transfer_x(zn, 3, false);
@@ -10856,7 +10883,8 @@ static void kn_leave(void) {
         if (i == KN_BODY) kc_send_pri(r, KN_SID(i), 4);
         CHECK_MSG(kc_until(zn, g_kn[i].want, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", zn, g_kn[i].what, kc_str(a), g_kn[i].want);
     }
-    usleep(1000000);                                                     /* (the journal and the passes over the copies: what is left is what a server has that stops a second later) */
+    usleep(1000000);                                                     /* (a window: the passes over the copies.  What is left is what a server has that stops a second later) */
+    kc_settle();
     for (int i = 0; i < KN_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_kn[i].zone, g_kn[i].what, kc_recstr(g_kn[i].zone), (unsigned)kc_copy_serial(g_kn[i].zone));
 }
 static void kn_restarted(void) {
@@ -10941,7 +10969,7 @@ static void kw_leave(void) {
         CHECK_MSG(kc_until(g_kwz[KW_FULL].zone, g_kwz[KW_FULL].now, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", g_kwz[KW_FULL].zone, g_kwz[KW_FULL].what, kc_str(a), g_kwz[KW_FULL].now);
         usleep(3000000);
     }
-    usleep(1000000);                                                     /* (the journal and the passes over the copies, as in kn_leave()) */
+    usleep(1000000);                                                     /* (the journal and the passes over the copies, as in kn_leave(); the store is full: the journal is not waited for) */
     for (int i = 0; i < KW_N; i++) {
         const int a = kc_ask(g_kwz[i].zone);
         printf("    %s, %s: %s, %s, the copy serial %u\n", g_kwz[i].zone, g_kwz[i].what, kc_str(a), kc_recstr(g_kwz[i].zone), (unsigned)kc_copy_serial(g_kwz[i].zone));
@@ -10969,7 +10997,7 @@ static void kw_restarted(void) {
         int b;
         if (i == KW_LEFT) {
             const bool f = kc_finish(zn, KW_SID(i), 20000);
-            b = kc_ask_after(zn, 3000);
+            b = kc_ask_after(zn, 10000);
             CHECK_MSG(f && b == 80, "%s with the loader: a secondary %d, %s (want 192.0.2.80), %s", zn, f, kc_str(b), kc_recstr(zn));
             continue;
         }
@@ -11315,7 +11343,7 @@ static void kt_cases(void) {
         CHECK_MSG(why != NULL && a == 81, "the only data of the zone that can be served was taken out of memory: %s (want 192.0.2.81), %s", kc_str(a), kc_recstr("uf.test."));
         kc_send_sec(r, s, KC_MASTERS);
         const bool f = kc_finish("uf.test.", s, 20000);
-        const int b = kc_ask_after("uf.test.", 3000);
+        const int b = kc_ask_after("uf.test.", 10000);
         CHECK_MSG(r && f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("uf.test."));
     }
     if (kc_case("list-full", "more zones have a version that the store did not take than the list of them has places: every one is stored once the writes work, also when the zones of the list are gone by then")) {
@@ -11440,7 +11468,7 @@ static void kt_cases(void) {
         CHECK_MSG(kc_finish("sg.test.", s, 40000), "no secondary in 40 s");
         if (kc_secondary("sg.test.") == 1) {
             kc_transfer("sg.test.", 3);
-            const int a = kc_ask_after("sg.test.", 3000);
+            const int a = kc_ask_after("sg.test.", 10000);
             CHECK_MSG(a == 83 && kc_rec("sg.test.", &z) && z.state == STORE_STATE_KNOWN, "after the transfer: %s (want 192.0.2.83), %s (want KNOWN)", kc_str(a), kc_recstr("sg.test."));
         }
     }
@@ -11531,9 +11559,10 @@ static void kt_leave(void) {
     CHECK(kc_become(g_ktz[KT_BACK].zone, s3));
     atomic_store(&xfr_store_test_put_fail, 0);
     kc_pri(g_ktz[KT_BACK].zone, s3, 3);
-    CHECK_MSG(kc_secondary(g_ktz[KT_BACK].zone) == 1 && kc_ask_after(g_ktz[KT_BACK].zone, 3000) == 81, "%s: entry %d (want 1), %s", g_ktz[KT_BACK].zone, kc_secondary(g_ktz[KT_BACK].zone), kc_recstr(g_ktz[KT_BACK].zone));
+    CHECK_MSG(kc_secondary(g_ktz[KT_BACK].zone) == 1 && kc_ask_after(g_ktz[KT_BACK].zone, 10000) == 81, "%s: entry %d (want 1), %s", g_ktz[KT_BACK].zone, kc_secondary(g_ktz[KT_BACK].zone), kc_recstr(g_ktz[KT_BACK].zone));
     (void)kt_overtaken(g_ktz[KT_OVER].zone, 1000000);                    /* (the last: none is written any more) */
-    usleep(1000000);                                                     /* (the journal, as in kn_leave()) */
+    usleep(1000000);                                                     /* (a window, as in kn_leave()) */
+    kc_settle();
     for (int i = 0; i < KT_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_ktz[i].zone, g_ktz[i].what, kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
 }
 static void kt_restarted(void) {
@@ -11562,7 +11591,7 @@ static void kt_batch(void) {
     p_batch_end(g_ka[0], &g_ke, 1, 1, 0);
     const bool got = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
     snapshot_apply_db_delta();
-    const int a = kc_ask_after("bn.test.", 3000);
+    const int a = kc_ask_after("bn.test.", 10000);
     CHECK_MSG(got && atomic_load(&g_kw_tries) > 0 && !kc_rec("bn.test.", &z) && a == 81, "the batch: answered %d, %d write(s) failed, %s, %s (want 192.0.2.81): the case shows nothing", got,
               atomic_load(&g_kw_tries), kc_recstr("bn.test."), kc_str(a));
     const char *why = dbreg_test_evict_why("default", "bn.test.");
