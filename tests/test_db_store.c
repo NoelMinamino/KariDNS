@@ -7228,10 +7228,10 @@ static int run_s5(const char *mode) {
         batch_begin(a[0], &e, 2, KDB_BATCH_DIFF);
         send_zone(a[0], &e, nm[20], 2, 0, 5020);
         batch_end(a[0], &e, &mainc, 2, 1, 0);
-        g_fx_op = NULL;
         CHECK(zref_of(nm[20], &z2) && z2.entry && z2.el == zr.el && zdir_serial(z2.el) == 2);
         CHECK((zr.el->flags & ZDIR_F_PIN) != 0);                                                     /* (before: the sync of the same commit cleared it) */
         CHECK(!dbreg_test_evict("default", nm[20]));                                                 /* (pinned: it is the only copy of the new version) */
+        g_fx_op = NULL;                                                                              /* (not before: the write is made again by itself, and the pin goes with it) */
         batch_begin(a[0], &e, 3, KDB_BATCH_DIFF);                                                   /* the store takes the next version: no pin is needed any more */
         send_zone(a[0], &e, nm[20], 3, 0, 5020);
         batch_end(a[0], &e, &mainc, 3, 1, 0);
@@ -9194,13 +9194,13 @@ static void kc_pass(void) {
 }
 
 /* the answer to a request: the zone is a secondary now (no data; settings NULL: none, which the Backend refuses: a secondary needs masters) */
-static void kc_send_sec(kc_req_t *r, int64_t sid, const char *settings) {
+static void kc_send_kind(kc_req_t *r, int64_t sid, const char *settings, uint8_t kind) {
     uint8_t dg[KDB_DIGEST_LEN];
     memset(dg, 0xCD, sizeof(dg));
     if (!r) return;
     r->done = true;
     kdb_enc_begin(&g_ke, KDB_T_ZONE_BEGIN);
-    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_u8(&g_ke, 4, KDB_ZK_SECONDARY);
+    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_u8(&g_ke, 4, kind);
     kdb_enc_u32(&g_ke, 5, 0); kdb_enc_u32(&g_ke, 6, 0); kdb_enc_u64(&g_ke, 7, 0); kdb_enc_bytes(&g_ke, 8, dg, sizeof(dg));
     if (settings) kdb_enc_str(&g_ke, 9, settings);
     kdb_enc_u64(&g_ke, 11, r->id);
@@ -9210,6 +9210,7 @@ static void kc_send_sec(kc_req_t *r, int64_t sid, const char *settings) {
     kdb_enc_end(&g_ke);
     ch_send(g_kf[0], &g_ke);
 }
+static void kc_send_sec(kc_req_t *r, int64_t sid, const char *settings) { kc_send_kind(r, sid, settings, KDB_ZK_SECONDARY); }
 #define KC_MASTERS "masters { 192.0.2.1; };"
 static void kc_send_pri(kc_req_t *r, int64_t sid, uint32_t serial) {
     if (!r) return;
@@ -9534,6 +9535,233 @@ static bool kc_until(const char *zone, int want, int ms, int *last) {
         usleep(10000);
     }
     return *last == want;
+}
+
+/* ---- the store does not take the version of a primary ----
+ * the writes of images fail with this error (0: they work), except those of a thread that says so; a write that failed is counted */
+static _Atomic int g_kw_err, g_kw_tries;
+static _Thread_local bool t_kw_works;
+static int kw_fault(const char *op, uint32_t zid) {
+    (void)zid;
+    const int e = atomic_load(&g_kw_err);
+    if (e == 0 || t_kw_works || strcmp(op, "put") != 0) return 0;
+    atomic_fetch_add(&g_kw_tries, 1);
+    return e;
+}
+/* the store is full from here on (as run_room()) */
+static void kw_full(bool on) {
+    store_stats_t ss;
+    store_stats(db_store_handle(), &ss);
+    const int64_t R = (int64_t)ss.reserve_bytes;
+    if (on) {
+        atomic_store(&store_test_jr_floor, R);
+        atomic_store(&g_room_free, R + R * 3 / 4);
+        CHECK(store_checkpoint(db_store_handle()) == 0);                 /* (the free space is read at the checkpoint) */
+    } else {
+        atomic_store(&g_room_free, R * 8);
+    }
+}
+static bool kw_stored(const char *zone, uint32_t serial, int ms) {
+    const int64_t end = mono_ms() + ms;
+    store_zone_t z;
+    for (;;) {
+        if (kc_rec(zone, &z) && z.state == STORE_STATE_STORED && z.serial == serial && !(z.flags & (STORE_F_NONSTORE | STORE_F_STALE))) return true;
+        if (mono_ms() >= end) return false;
+        snapshot_apply_db_delta();
+        kc_poll(10);
+    }
+}
+static bool kw_copy_gone(const char *zone, int ms) {
+    const int64_t end = mono_ms() + ms;
+    while (kc_copy_serial(zone) != 0 && mono_ms() < end) usleep(10000);
+    return kc_copy_serial(zone) == 0;
+}
+/* the end of a transfer of an entry that the registry may not have any more: the install and the store's copy, as the transfer thread makes them (the caller holds the entry) */
+static void kw_transfer_end(zone_db_entry_t *e, const char *zone, uint32_t serial) {
+    const xfr_store_ops_t *xo = atomic_load(&g_xfr_ops);
+    zone_image_t *img = zone_img(zone, serial);
+    zone_version_t *nv = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+    CHECK(nv != NULL && xo != NULL && xo->after_refresh != NULL);
+    if (!nv || !xo || !xo->after_refresh) return;
+    atomic_store(&e->is_transferring, true);
+    pthread_mutex_lock(&e->writer_lock);
+    atomic_store(&e->serial, serial);
+    atomic_store(&e->last_successful_transfer, time(NULL));
+    zone_install_version(e, nv, atomic_load(&e->rcu.active), false);
+    pthread_mutex_unlock(&e->writer_lock);
+    t_kw_works = true;                                                   /* (the copy is written: the fault is the primary's) */
+    xo->after_refresh(e, XFR_OUT_TRANSFERRED, time(NULL));
+    t_kw_works = false;
+    atomic_store(&e->is_transferring, false);
+}
+
+static void kw_cases(void) {
+    if (kc_case("store-write", "the store does not take the new version of a primary: it is served, the write is made again without the loader, and the zone is a zone of the store afterwards")) {
+        static const struct { const char *zone, *what; bool sec, mem, full; uint32_t serial; int before; } c[4] = {
+            { "sw1.test.", "a secondary that becomes a primary, EIO", true, true, false, 4, 83 }, { "sw2.test.", "a changed primary in memory, EIO", false, true, false, 2, 81 },
+            { "sw3.test.", "a changed primary out of memory, EIO", false, false, false, 2, 81 }, { "sw4.test.", "a secondary that becomes a primary, the store is full", true, true, true, 4, 83 } };
+        for (int i = 0; i < 4; i++) {
+            const char *zn = c[i].zone;
+            const int want = 80 + (int)(c[i].serial % 4);
+            const int64_t s = kc_new(zn, 1);
+            if (c[i].sec) {
+                CHECK(kc_become(zn, s));
+                kc_transfer(zn, 3);
+            } else if (c[i].mem) {
+                CHECK(attach_mem(zn, 5000));
+            }
+            kc_pri(zn, s, 3);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s (%s): the new version was not asked for", zn, c[i].what);
+            CHECK(kc_scan_over(10000));
+            kc_rd_t rd;
+            kc_rd_start(&rd, zn, zn);
+            atomic_store(&g_kw_tries, 0);
+            if (c[i].full) kw_full(true);
+            else atomic_store(&g_kw_err, -EIO);
+            kc_send_pri(r, s, c[i].serial);
+            int a;
+            CHECK_MSG(kc_until(zn, want, 10000, &a), "%s (%s): %s (want 192.0.2.%d), %s", zn, c[i].what, kc_str(a), want, kc_recstr(zn));
+            const int n = kc_count(zn), t0 = atomic_load(&g_kw_tries);
+            uint64_t dg0, dg1;
+            store_stats_t ss;
+            store_stats(db_store_handle(), &ss);
+            dg0 = ss.degraded_puts;
+            const int64_t end = mono_ms() + 5000;                        /* (a window: the writes after 1 and 3 seconds) */
+            int wrong = 0;
+            while (mono_ms() < end) {
+                a = kc_ask(zn);
+                wrong += a != want;
+                snapshot_apply_db_delta();
+                kc_poll(20);
+            }
+            store_stats(db_store_handle(), &ss);
+            dg1 = ss.degraded_puts;
+            const int tries = atomic_load(&g_kw_tries) - t0;
+            printf("    %s (%s): while it fails %d answers were not 192.0.2.%d, written again %d time(s) in 5 s, the full store asked %llu time(s), the loader %d time(s); %s, the copy serial %u\n", zn, c[i].what,
+                   wrong, want, tries, (unsigned long long)(dg1 - dg0), kc_count(zn) - n, kc_recstr(zn), (unsigned)kc_copy_serial(zn));
+            CHECK_MSG(wrong == 0, "%s (%s): %d answers were not those of the new version while it could not be stored", zn, c[i].what, wrong);
+            if (c[i].full) CHECK_MSG(dg1 - dg0 <= 2 && kc_count(zn) == n, "%s: the full store was asked %llu time(s) in 5 s, the loader %d time(s)", zn, (unsigned long long)(dg1 - dg0), kc_count(zn) - n);
+            else CHECK_MSG(tries >= 1 && tries <= 4, "%s (%s): the write was made again %d time(s) in 5 s (want 1 to 4)", zn, c[i].what, tries);
+            if (c[i].sec) CHECK_MSG(kc_copy_serial(zn) == 3, "%s (%s): the secondary's copy, which a restart would serve, has the serial %u (want 3)", zn, c[i].what, (unsigned)kc_copy_serial(zn));
+            /* the store takes images again */
+            if (c[i].full) kw_full(false);
+            else atomic_store(&g_kw_err, 0);
+            const bool st = kw_stored(zn, c[i].serial, 20000);
+            CHECK_MSG(st, "%s (%s): not in the store 20 s after the writes work again: %s (want STORED, serial %u)", zn, c[i].what, kc_recstr(zn), (unsigned)c[i].serial);
+            if (!c[i].full) CHECK_MSG(kc_count(zn) == n, "%s (%s): the loader was asked for it %d time(s)", zn, c[i].what, kc_count(zn) - n);
+            else {                                                       /* (the room that is back starts the scan too, and it may have asked first: answered only now) */
+                kc_poll(300);
+                if ((r = kc_open(zn)) != NULL) kc_send_pri(r, s, c[i].serial);
+            }
+            CHECK_MSG(kc_until(zn, want, 10000, &a), "%s (%s) in the store: %s (want 192.0.2.%d)", zn, c[i].what, kc_str(a), want);
+            if (c[i].sec) CHECK_MSG(kw_copy_gone(zn, 10000), "%s (%s): the secondary's copy is still there, serial %u", zn, c[i].what, (unsigned)kc_copy_serial(zn));
+            kc_rd_stop(&rd);
+            CHECK_MSG(atomic_load(&rd.bad) == 0, "%s (%s): %llu wrong answers, the first: %s", zn, c[i].what, (unsigned long long)atomic_load(&rd.bad), kc_str(atomic_load(&rd.first_bad)));
+            /* a zone of the store as any other: it can leave memory, and comes back with the new version */
+            bool out = false;
+            for (int k = 0; st && k < 300 && !out; k++) {
+                snapshot_apply_db_delta();
+                if (in_memory(zn)) (void)evict_zone(zn);
+                out = stored_only(zn);
+                if (!out) usleep(10000);
+            }
+            CHECK_MSG(out, "%s (%s): the zone cannot be taken out of memory (flags %#x)", zn, c[i].what, (unsigned)dbreg_test_flags("default", zn));
+            a = kc_ask_cold(zn);
+            CHECK_MSG(a == want, "%s (%s) from the store: %s (want 192.0.2.%d)", zn, c[i].what, kc_str(a), want);
+        }
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("late-transfer", "a transfer ends after the primary has replaced the secondary: the copy stays while the primary is not in the store, and goes with it")) {
+        const int64_t s = kc_new("lt1.test.", 1);
+        CHECK(kc_become("lt1.test.", s));
+        kc_transfer("lt1.test.", 3);
+        zone_db_entry_t *old = dbreg_pin_entry("default", "lt1.test.");
+        CHECK(old && old->is_secondary);
+        kc_pri("lt1.test.", s, 3);
+        kc_req_t *r = kc_want("lt1.test.", 10000);
+        CHECK(r != NULL);
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s, 4);
+        int a;
+        CHECK_MSG(kc_until("lt1.test.", 80, 10000, &a) && kc_secondary("lt1.test.") == 0, "the primary: %s (want 192.0.2.80), entry %d (want 0)", kc_str(a), kc_secondary("lt1.test."));
+        if (old) {
+            kw_transfer_end(old, "lt1.test.", 5);
+            xfr_entry_release(old);
+        }
+        usleep(300000);                                                  /* (a pass over the copies, when one was asked for) */
+        const uint32_t cs = kc_copy_serial("lt1.test.");
+        printf("    the primary is not stored (%s), the transfer ended: the copy serial %u\n", kc_recstr("lt1.test."), (unsigned)cs);
+        CHECK_MSG(cs == 5, "the only data of the zone on disk is gone: the copy serial %u (want 5), %s", (unsigned)cs, kc_recstr("lt1.test."));
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("lt1.test.", 4, 20000), "not in the store 20 s after the writes work again: %s", kc_recstr("lt1.test."));
+        CHECK_MSG(kw_copy_gone("lt1.test.", 10000), "the copy is still there, serial %u", (unsigned)kc_copy_serial("lt1.test."));
+        /* the same with a primary that is stored: no copy is left */
+        const int64_t s2 = kc_new("lt2.test.", 1);
+        CHECK(kc_become("lt2.test.", s2));
+        kc_transfer("lt2.test.", 3);
+        old = dbreg_pin_entry("default", "lt2.test.");
+        kc_pri("lt2.test.", s2, 3);
+        kc_send_pri(kc_want("lt2.test.", 10000), s2, 4);
+        CHECK(kw_stored("lt2.test.", 4, 10000));
+        for (int i = 0; i < 1000 && kc_secondary("lt2.test.") != 0; i++) usleep(5000);       /* (the record is written before the registry has the primary) */
+        if (old) {
+            kw_transfer_end(old, "lt2.test.", 5);
+            xfr_entry_release(old);
+        }
+        CHECK_MSG(kw_copy_gone("lt2.test.", 10000), "a primary that is stored, and the end of a transfer: the copy serial %u (want none)", (unsigned)kc_copy_serial("lt2.test."));
+    }
+    if (kc_case("store-nomem", "a secondary becomes a primary, the store takes its version and there is no memory to register it: the primary is served soon after, not at the next change")) {
+        const int64_t s = kc_new("sm.test.", 1);
+        CHECK(kc_become("sm.test.", s));
+        kc_transfer("sm.test.", 3);
+        kc_pri("sm.test.", s, 3);
+        kc_req_t *r = kc_want("sm.test.", 10000);
+        CHECK(r != NULL && kc_scan_over(10000));
+        kc_rd_t rd;
+        kc_rd_start(&rd, "sm.test.", "sm.test.");
+        atomic_store(&dbreg_test_store_nomem, 1);
+        kc_send_pri(r, s, 4);
+        for (int i = 0; i < 2000 && atomic_load(&dbreg_test_store_nomem) > 0; i++) usleep(5000);
+        CHECK_MSG(atomic_exchange(&dbreg_test_store_nomem, 0) <= 0, "the commit did not come to the step without memory: the case shows nothing");
+        int a;
+        const bool ok = kc_until("sm.test.", 80, 10000, &a);
+        kc_rd_stop(&rd);
+        CHECK_MSG(ok, "10 s after the commit without memory: %s (want 192.0.2.80), entry %d, %s", kc_str(a), kc_secondary("sm.test."), kc_recstr("sm.test."));
+        CHECK_MSG(atomic_load(&rd.bad) == 0, "%llu wrong answers, the first: %s", (unsigned long long)atomic_load(&rd.bad), kc_str(atomic_load(&rd.first_bad)));
+        CHECK_MSG(kw_stored("sm.test.", 4, 10000) && kw_copy_gone("sm.test.", 10000), "afterwards: %s, the copy serial %u", kc_recstr("sm.test."), (unsigned)kc_copy_serial("sm.test."));
+    }
+    if (kc_case("late-catalog", "a catalog zone is deleted, or changes again, while its new settings are on their way")) {
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "cz2.test." : "cz1.test.";
+            const int64_t s = ++g_ksid;
+            store_zone_t z;
+            kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 1, false);
+            kc_send_kind(kc_want(zn, 10000), s, KC_MASTERS, KDB_ZK_CATALOG);
+            for (int k = 0; k < 2000 && kc_secondary(zn) != 1; k++) usleep(5000);
+            CHECK_MSG(kc_secondary(zn) == 1, "%s: no catalog zone, entry %d, %s", zn, kc_secondary(zn), kc_recstr(zn));
+            kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 2, false);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the new settings were not asked for", zn);
+            if (i == 0) {
+                kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+                kc_send_kind(r, s, KC_MASTERS, KDB_ZK_CATALOG);
+                (void)kc_new("czo.test.", 1);                            /* (a body after it on the same stream) */
+                CHECK_MSG(kc_secondary(zn) == -1 && !kc_rec(zn, &z), "the late settings brought the deleted catalog zone back: entry %d (want -1), %s", kc_secondary(zn), kc_recstr(zn));
+            } else {
+                kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+                CHECK(kc_scan_over(10000));
+                kc_send_kind(r, s, KC_MASTERS, KDB_ZK_CATALOG);          /* (read before the second change) */
+                kc_req_t *r2 = kc_want(zn, 20000);
+                CHECK_MSG(r2 != NULL, "%s: newer settings were not asked for in 20 s, %s", zn, kc_recstr(zn));
+                kc_send_kind(r2, s, KC_MASTERS, KDB_ZK_CATALOG);
+                const int n = kc_count(zn);
+                kc_poll(3000);                                           /* (a window) */
+                CHECK_MSG(kc_secondary(zn) == 1 && kc_count(zn) == n, "%s: entry %d (want 1), asked for %d more time(s)", zn, kc_secondary(zn), kc_count(zn) - n);
+            }
+        }
+    }
 }
 
 /* what is asked of the loader, and what becomes of an answer that comes late, once a zone is a secondary or a request has failed */
@@ -10278,16 +10506,89 @@ static void kn_restarted(void) {
     }
 }
 
+/* phases 7 and 8: the store did not take the new version of a primary, and the process ends before it did.  After the restart, with no loader, the zone answers with what is on disk; with the loader the change is made */
+enum { KW_SEC = 0, KW_PRI, KW_XFR, KW_N };
+static const struct { const char *zone, *what; int now, after; uint32_t serial; } g_kwz[KW_N] = {
+    { "w1.test.", "a secondary that became a primary", 80, 83, 4 },
+    { "w2.test.", "a changed primary", 82, 81, 2 },
+    { "w3.test.", "a secondary that became a primary, and a transfer ended after that", 80, 81 /* (serial 5) */, 4 },
+};
+#define KW_SID(i) (3001 + (i))
+static void kw_leave(void) {
+    zone_db_entry_t *old = NULL;
+    for (int i = 0; i < KW_N; i++) {
+        const char *zn = g_kwz[i].zone;
+        CHECK(kc_new(zn, 1) == KW_SID(i));
+        if (i == KW_PRI) {
+            CHECK(attach_mem(zn, 5000));
+            continue;
+        }
+        CHECK(kc_become(zn, KW_SID(i)));
+        kc_transfer(zn, 3);
+        if (i == KW_XFR) old = dbreg_pin_entry("default", zn);
+    }
+    atomic_store(&g_kw_err, -EIO);                                       /* (from here to the end of the process) */
+    for (int i = 0; i < KW_N; i++) {
+        const char *zn = g_kwz[i].zone;
+        int a;
+        kc_pri(zn, KW_SID(i), 3);
+        kc_send_pri(kc_want(zn, 10000), KW_SID(i), g_kwz[i].serial);
+        CHECK_MSG(kc_until(zn, g_kwz[i].now, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", zn, g_kwz[i].what, kc_str(a), g_kwz[i].now);
+    }
+    if (old) {
+        kw_transfer_end(old, g_kwz[KW_XFR].zone, 5);
+        xfr_entry_release(old);
+    }
+    usleep(1000000);                                                     /* (the journal and the passes over the copies, as in kn_leave()) */
+    for (int i = 0; i < KW_N; i++) {
+        const int a = kc_ask(g_kwz[i].zone);
+        printf("    %s, %s: %s, %s, the copy serial %u\n", g_kwz[i].zone, g_kwz[i].what, kc_str(a), kc_recstr(g_kwz[i].zone), (unsigned)kc_copy_serial(g_kwz[i].zone));
+        CHECK_MSG(a == g_kwz[i].now, "%s (%s) before the restart: %s (want 192.0.2.%d)", g_kwz[i].zone, g_kwz[i].what, kc_str(a), g_kwz[i].now);
+    }
+}
+static void kw_restarted(void) {
+    int a[KW_N] = { 0 };
+    const int64_t t0 = mono_ms();
+    for (int left = KW_N; left > 0 && mono_ms() - t0 < 10000;) {
+        left = 0;
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KW_N; i++) {
+            a[i] = kc_ask_stored(g_kwz[i].zone);
+            left += a[i] != g_kwz[i].after;
+        }
+        if (left) usleep(10000);
+    }
+    for (int i = 0; i < KW_N; i++)
+        CHECK_MSG(a[i] == g_kwz[i].after, "%s, %s; after the restart: %s (want 192.0.2.%d), %s, the copy serial %u", g_kwz[i].zone, g_kwz[i].what, kc_str(a[i]), g_kwz[i].after, kc_recstr(g_kwz[i].zone),
+                  (unsigned)kc_copy_serial(g_kwz[i].zone));
+    kc_hello();
+    for (int i = 0; i < KW_N; i++) {
+        const char *zn = g_kwz[i].zone;
+        int b;
+        kc_req_t *r = kc_want(zn, 10000);
+        CHECK_MSG(r != NULL, "%s with the loader: the version of the database was not asked for, %s", zn, kc_recstr(zn));
+        kc_send_pri(r, KW_SID(i), g_kwz[i].serial);
+        CHECK_MSG(kc_until(zn, g_kwz[i].now, 10000, &b) && kw_stored(zn, g_kwz[i].serial, 10000), "%s with the loader: %s (want 192.0.2.%d), %s", zn, kc_str(b), g_kwz[i].now, kc_recstr(zn));
+        if (i != KW_PRI) CHECK_MSG(kw_copy_gone(zn, 10000), "%s: the copy is still there, serial %u", zn, (unsigned)kc_copy_serial(zn));
+    }
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
     if (phase == 4) atomic_store(&db_store_test_ho_fail[DBHO_UNDO], 1);   /* (the first write of the recovery fails: it is made again) */
+    store_test_write_fault = kw_fault;                                   /* (set before the store has threads, and left: they say themselves whether something fails) */
+    store_test_fs_free = room_fs_free;
+    atomic_store(&g_room_free, -1);
     kc_start(dir, mode);
-    if (phase < 2 || phase == 3 || phase == 5) kc_hello();
+    if (phase < 2 || phase == 3 || phase == 5 || phase == 7) kc_hello();
     if (phase == 0) {
         kc_cases();
         kc_late_cases();
+        kw_cases();
     }
+    else if (phase == 7) kw_leave();
+    else if (phase == 8) kw_restarted();
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -10510,10 +10811,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[5] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 } };
-    for (int part = 0; part < 5; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6) */
+    static const struct { int first, last; } ph_of[6] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 } };      /* (the last: the write of a new primary fails, and a restart) */
+    for (int part = 0; part < 6; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");

@@ -4254,6 +4254,12 @@ static void heap_elem_leave_locked(dbreg_view_t *rv, const char *view, dbreg_zon
 /* The commit of an install or an attach of a store zone.  -2: the store did not take the zone (the caller registers it as a zone of the heap directory); -1 as dbreg_commit().
  * `*cold`: the zone was written to the store and is not kept in memory (the entry is freed here: a first fill that is over the limit).
  * locked: the caller holds the registry's lock, keeps it when this returns, and calls commit_post_run(post) after it has released it (an attach: dbreg_attach_store(), dbreg_attach_store_n()). */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int dbreg_test_store_nomem;
+#define COMMIT_STORE_NOMEM() (atomic_load_explicit(&dbreg_test_store_nomem, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&dbreg_test_store_nomem, 1, memory_order_relaxed) > 0)
+#else
+#define COMMIT_STORE_NOMEM() false
+#endif
 static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id, uint32_t serial, const uint8_t digest[32],
                               bool *shadowed, const dbreg_attach_info_t *offered, bool locked, const cfg_look_t *look_in, commit_post_t *post) {
     const dbdir_ops_t *ops = dbdir();
@@ -4322,7 +4328,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     const bool replace = created && cur && cur != entry;
     uint8_t *new_digest = NULL;
-    if (!z->digest && !(new_digest = malloc(32))) {
+    if (!z->digest && (COMMIT_STORE_NOMEM() || !(new_digest = malloc(32)))) {
         if (fresh) store_elem_drop_locked(rv, z);
         goto out;
     }
