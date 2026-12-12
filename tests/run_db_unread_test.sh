@@ -218,8 +218,8 @@ LOCKP=$!
 locked() { sqlite3 "$T/db/z.db" "SELECT count(*) FROM domains" 2>&1 | grep -q "locked"; }
 within 30 locked && pass "the file is locked" || fail "the file is not locked: $(cat "$T/lock.out")"
 start_srv
-within 90 over store.recon.bodies.failed 0 && pass "reads fail: $(grep -o 'database is locked' "$T/a.log" | head -n 1)" || { fail "no read failed while the file was locked"; slog 'DB'; }
-grep -q "database is locked" "$T/a.log" || { fail "no line that the database is locked"; slog 'DB'; }
+within 90 over store.recon.bodies.failed 0 && pass "reads fail" || { fail "no read failed while the file was locked"; slog 'DB'; }
+within 30 grep -q "database is locked" "$T/a.log" && pass "the log says that the database is locked" || { fail "no line that the database is locked"; slog 'DB'; }
 sleep 3                                                                  # (a window: more reads fail)
 rejected_is 1 && pass "no other zone is marked while the file is locked" || fail "store.zones.rejected $(key store.zones.rejected) while the file is locked (want 1: z1.test)"
 : > "$T/unlock"
@@ -260,6 +260,10 @@ for z in z4 z10 z11; do within 30 looks 192.0.2.250 "$z.test" || fail "$z.test, 
 within 60 rejected_is 6 && pass "six zones are marked: the five, and the one without an SOA" || { fail "store.zones.rejected $(key store.zones.rejected) (want 6)"; slog 'DB'; }
 old_ones "with a cell that is no value (the data of before)" 192.0.2.253
 quiet "after the change" "$WN"
+for t in "records id [0-9]*: column ttl:2" "records id [0-9]*: column disabled:1" "records id [0-9]*: column content:1" "domainmetadata id [0-9]*: column content:1"; do      # (the rows of the five, each named once)
+    n=$(grep "refused: .*table ${t%:*}" "$T/a.log" | grep -o "table ${t%:*}" | sort -u | wc -l | tr -d ' ')
+    [ "$n" = "${t##*:}" ] && pass "the log names the rows: $n with 'table ${t%:*}'" || { fail "the log names $n rows with 'table ${t%:*}' (want ${t##*:})"; slog 'DB'; }
+done
 R=$($KCTL reload z5.test 2>&1)
 case "$R" in *"not an integer"*) pass "karictl reload z5.test says why: $(echo "$R" | tail -n 1 | cut -c1-160)" ;; *) fail "karictl reload z5.test: '$(echo "$R" | tail -n 2 | tr '\n' ' ' | cut -c1-300)' (want the column that is not an integer)" ;; esac
 sql "UPDATE records SET ttl = 300 WHERE name = 'www.z5.test'; UPDATE records SET content = '192.0.2.250' WHERE name = 'www.z5.test'"
@@ -290,6 +294,9 @@ there() {   # there WHAT: the two zones that cannot be read answer with the data
     for z in z20 z23; do within 30 looks 192.0.2.250 "$z.test" && pass "$1: $z.test answers with the data of before" || { fail "$1: $z.test: $(look "$z.test"), want 192.0.2.250"; slog 'DB|Store'; }; done
 }
 there "after the change"
+R=$($KCTL reload z23.test 2>&1)
+case "$R" in *"cannot be read"*) pass "karictl reload z23.test: $(echo "$R" | tail -n 1 | cut -c1-200)" ;; *) fail "karictl reload z23.test, whose name cannot be read: '$(echo "$R" | tail -n 2 | tr '\n' ' ' | cut -c1-300)'" ;; esac
+there "after a reload of z23.test"
 sql "BEGIN; DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'z24.test'); DELETE FROM domains WHERE name = 'z24.test'; COMMIT"
 within 60 looks REFUSED z24.test && pass "z24.test is deleted in the database: it is gone" || fail "z24.test, deleted in the database: $(look z24.test), want REFUSED"
 P0=$(since "could not be read"); M0=$(since "pass"); sleep 10               # (a window of ten polls)

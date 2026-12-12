@@ -30,7 +30,7 @@ id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbtype.XXXXXX") || exit 1
 chmod 755 "$T"
-P1=""; SRV=""
+P1=""; SRV=""; w_pids=""; f_pids=""
 stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it stops its children first), then whatever is left of CONF is killed
     [ -n "$1" ] || return 0
     kill -TERM "$1" 2>/dev/null
@@ -42,6 +42,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
     return 0
 }
 cleanup() {
+    for c_p in $w_pids $f_pids; do kill -TERM "$c_p" 2>/dev/null; done      # (the loops that ask, when the test is stopped in the middle)
     stop_pid "$SRV" "$T/s.conf"
     stop_pid "$P1" "$T/p1.conf"
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
@@ -134,6 +135,7 @@ watch() {
         w_pids="$w_pids $!"
     done
     for w_p in $w_pids; do wait "$w_p"; done
+    w_pids=""
 }
 # first_begin ZONE WANT ... : every zone is asked from now on until it gives WANT, for at most 30 seconds, and all its answers are kept ($T/pre.ZONE).  Called before the server is started.
 first_begin() {
@@ -157,6 +159,7 @@ first_begin() {
 # first_end ZONE WANT ... (the same list): each zone gave WANT, and before that no answer, REFUSED or SERVFAIL alone: the zone is read from the store when it is asked for, but old data is not given meanwhile
 first_end() {
     for f_p in $f_pids; do wait "$f_p"; done
+    f_pids=""
     while [ $# -gt 0 ]; do
         f_all=$(uniq -c "$T/pre.$1" | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }')
         f_bad=$(awk -v w="$2" '$1 != w && $1 != "none" && $1 != "REFUSED" && $1 != "SERVFAIL" { n++ } END { print n + 0 }' "$T/pre.$1")

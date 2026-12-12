@@ -1950,9 +1950,8 @@ static void test_batch_calls_07(void) {
         const int64_t eight = 8;
         int64_t last = 0;
         unsigned nr = 0;
-        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == DB_ERR_DATA);
-        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == DB_ERR_DATA);                /* (more view rows than a row carries: the same error as a page) */
-        CHECK_HAS(D->errmsg(c), "domain 8: more karidns_domain_views rows");
+        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == 0 && nr == 1);      /* (more view rows than a row carries: no error, views_cut says so) */
+        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == 0);
         CHECK(D->manifest_in(c, mids, 0, sb_man, &mn) == -1);
         c->has_zone_state = false;
         CHECK(D->manifest_in(c, mids, 1, sb_man, &mn) == DB_ERR_NEED_SCHEMA3);
@@ -3190,7 +3189,7 @@ static void test_paged(void) {
     }
 
     /* review D-3: the view rows of a domain are bounded in the statement (the result is held in memory whole): a domain with 40 rows brings 33 of them (one more than a row carries,
-     * so that the error still names it), a domain with 32 brings 32.  D-5: a negative generation (the CHECK dropped, as an edited table could have it) is stamp 0, as with SQLite3 */
+     * so that the row says that there are more), a domain with 32 brings 32.  D-5: a negative generation (the CHECK dropped, as an edited table could have it) is stamp 0, as with SQLite3 */
     {
         Q("INSERT INTO domains (id, name, type) VALUES (200001, 'manyv.pg.test', 'NATIVE'), (200003, 'neg.pg.test', 'NATIVE'), (200005, 'v32.pg.test', 'NATIVE')");
         Q("INSERT INTO karidns_domain_views (domain_id, view_name) SELECT 200001, 'v' || i FROM generate_series(1, 40) i");
@@ -3201,19 +3200,18 @@ static void test_paged(void) {
         int64_t last;
         unsigned n;
         pg_test_manifest_rows = 0;
-        CHECK(D->manifest_page(c, 200000, 10, mp_cb, &a, &last, &n) == DB_ERR_DATA);
-        CHECK_HAS(D->errmsg(c), "domain 200001");
-        CHECK_HAS(D->errmsg(c), "(32)");
+        CHECK(D->manifest_page(c, 200000, 10, mp_cb, &a, &last, &n) == 0 && n == 3);
+        CHECK(a.n == 3 && a.id[0] == 200001 && a.nviews[0] == 32);
         CHECK_MSG(pg_test_manifest_rows == 33 + 1 + 32, "the page brought %u rows (33 + 1 + 32 expected)", pg_test_manifest_rows);
         mp_free(&a);
-        db_conn_t *b = open_drv_bad("karidns_test_wp3");           /* a reader of many zones: the domain comes with what is wrong, and the page goes on */
+        db_conn_t *b = open_drv_bad("karidns_test_wp3");           /* a reader of many zones: many views are nothing that is wrong there either */
         if (b) {
             brow_t br;
             memset(&br, 0, sizeof(br));
             db_schema_info_t sib;
             CHECK(D->check_schema(b, &sib) == 0);
             const int rc = D->manifest_page(b, 200000, 10, brow_man, &br, &last, &n);
-            CHECK_MSG(rc == 0 && n == 3 && br.rows == 3 && br.bad == 1 && br.bad_id == 200001 && br.badw == DB_MB_VIEWS && strstr(br.why, "(32)"), "bad rows: rc %d, %u rows, %u bad (%u), '%s'", rc, n, br.bad, br.badw, br.why);
+            CHECK_MSG(rc == 0 && n == 3 && br.rows == 3 && br.bad == 0, "bad rows: rc %d, %u rows, %u bad (%u), '%s'", rc, n, br.bad, br.badw, br.why);
             D->close(b);
         }
         CHECK(D->manifest_page(c, 200002, 10, mp_cb, &a, &last, &n) == 0 && n == 2 && a.n == 2);
