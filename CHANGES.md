@@ -613,7 +613,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   `karidns_domain_views`, `karidns_changes`, and with `store none` and `--dump` all of them) were given up at the first cell that is no value (a NUL byte, a text in an integer column). No
   zone of the view got its changes until that cell was repaired, and no command said so. Such a cell now costs its own zone: it is refused with the table, the row and the column and goes on
   with the data it had, and the others are changed, added and deleted as ever. No zone is taken for deleted because its row cannot be read: while a zone has a name that cannot be read, a
-  listing of every zone deletes nothing.
+  listing of every zone deletes nothing. The same holds for `karictl reload <zone>`: a zone whose name cannot be read was deleted by a reload of it by name when the loader had not met that name
+  before. The log names the table, the row and the column of each refused zone once (at most 20 in ten seconds, and the number of the others); before, one line in ten seconds was written for all.
+- **A database zone with more than 32 rows in `karidns_domain_views` was refused** (#TBD): the loader asks for the whole mapping now.
+- **A reload request for a zone that is refused kept the requests after it waiting** (#TBD): with PostgreSQL, a row of `karidns_reload_requests` for a zone that the loader refuses counted as a
+  database that cannot be read, and was made again at every poll. The refusal is the answer now.
 - **`karictl reload <zone>` said `unchanged` for a database zone that was refused** (#TBD): with the zone store, a zone whose version the server had refused (a bad row, no SOA, a limit, the
   settings of a secondary) was not read when it was reloaded by name without `force` and had not changed in the database, and the answer was `OK ... unchanged` or `not in the database`. It
   is read again now: the answer gives the reason, and a version that is good by now is taken. A zone that the loader has been reading for longer than 30 seconds is answered at once.

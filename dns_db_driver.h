@@ -66,7 +66,8 @@ typedef struct {
 /* Bad rows.  Without db_source_t.bad_rows a cell that is no value ends the scan with DB_ERR_DATA: right for a read of one zone (the verdict on it), and wrong for a read of all zones, where one cell of one
  * zone then stopped the changes of the whole view until it was repaired.  With it the scan goes on and 0 is returned:
  *   - list_zones, find_zones_in, scan_records*, scan_metadata*, scan_apex*, scan_ext*: the row comes with `bad` set (dns_pdns_reader.h), the reader refuses the zone of it.  A row whose domain_id is no
- *     integer is of no zone and is left out (also in zones_with_keys*, signer_waiting, signer_state_in); find_zone*() and list_zones: domains.name that is no value is NULL
+ *     integer is of no zone and is left out (also in zones_with_keys*, signer_waiting, signer_state_in); find_zone*() and list_zones: domains.name that is no value is NULL.  (SQLite3: a blob is no value
+ *     there: no zone is found by such a name, in PowerDNS neither.  In any other column the text of a blob is taken, as PowerDNS takes it.)
  *   - scan_domain_views*: the callback gets view_name NULL (errmsg() says why): the zone has a mapping that nobody can read
  *   - manifest_page, manifest_in: the row comes with `badw` and `bad` (db_manifest_row_t)
  *   - changes_page, changes_since: a row whose domain_id is no integer names no zone: it is left out, *gap is set (only a pass over all zones tells what changed) and pos->bad says which row it was; the
@@ -203,8 +204,8 @@ typedef struct {
  * must then be taken inside it too).  Read only, prepared once per connection.
  * ---------------------------------------------------------------------------------------------------------------------------- */
 #define DB_PAGE_MAX 100000u                 /* the most rows (manifest) or log rows (changes) of one page */
-#define DB_MANIFEST_MAX_VIEWS 32            /* the most karidns_domain_views rows of one domain a manifest row carries (more: an error naming the domain) */
-#define DB_MANIFEST_NAME_MAX 1023           /* longer domain / view names are an error naming the table and the id */
+#define DB_MANIFEST_MAX_VIEWS 32            /* the most karidns_domain_views rows of one domain a manifest row carries (more: views_cut) */
+#define DB_MANIFEST_NAME_MAX 1023           /* a longer name is an error naming the table and the id (one of a view: views_cut) */
 #define DB_MANIFEST_TYPE_MAX 31
 #define DB_MANIFEST_VIEW_MAX 127
 
@@ -218,6 +219,7 @@ typedef struct {
     uint64_t stamp_gen, stamp_time;         /* the version stamp: karidns_zone_state.generation, changed_at */
     unsigned nviews;                        /* karidns_domain_views rows of the domain (0 = no row: the loader's rule for "no mapping" applies); sorted by name in the C locale */
     const char *views[DB_MANIFEST_MAX_VIEWS];
+    bool views_cut;                         /* views[] is not the whole mapping: there are more rows, or a name of one is longer than DB_MANIFEST_VIEW_MAX (scan_domain_views() has them all) */
     unsigned badw;                          /* DB_MB_*: what of the row is no value (0 without db_source_t.bad_rows) */
     const char *bad;                        /* the first reason (the table, the row and the column), NULL: none */
 } db_manifest_row_t;
@@ -225,7 +227,7 @@ typedef int (*db_manifest_cb)(void *ud, const db_manifest_row_t *row);
 #define DB_MB_NAME 1u                       /* domains.name: name is "" */
 #define DB_MB_TYPE 2u                       /* domains.type: type is what can be read of it (cut), or NULL */
 #define DB_MB_STATE 4u                      /* karidns_zone_state: has_state is false */
-#define DB_MB_VIEWS 8u                      /* karidns_domain_views: a name that is no value, or too many of them: views[] is not the whole mapping */
+#define DB_MB_VIEWS 8u                      /* karidns_domain_views: a name that is no value: views[] is not the whole mapping */
 
 typedef enum {
     DB_CHANGE_UPSERT = 1,                   /* the domain exists in the page's snapshot: read it and send it for every view it maps to */
@@ -315,17 +317,19 @@ static inline const char *db_mgroup_start(db_mgroup_t *g, int64_t id, const char
     g->row.stamp_gen = has_state ? gen : 0;
     g->row.stamp_time = has_state ? at : 0;
     g->row.nviews = 0;
+    g->row.views_cut = false;
     g->open = true;
     return NULL;
 }
-static inline const char *db_mgroup_view(db_mgroup_t *g, const char *view) {
-    if (g->row.nviews >= DB_MANIFEST_MAX_VIEWS) return "more karidns_domain_views rows than a manifest row carries (32)";
-    size_t n = strlen(view);
-    if (n > DB_MANIFEST_VIEW_MAX) return "column view_name is too long";
+static inline void db_mgroup_view(db_mgroup_t *g, const char *view) {
+    const size_t n = strlen(view);
+    if (g->row.nviews >= DB_MANIFEST_MAX_VIEWS || n > DB_MANIFEST_VIEW_MAX) {
+        g->row.views_cut = true;
+        return;
+    }
     memcpy(g->vbuf[g->row.nviews], view, n + 1);
     g->row.views[g->row.nviews] = g->vbuf[g->row.nviews];
     g->row.nviews++;
-    return NULL;
 }
 
 typedef struct db_driver {
@@ -504,6 +508,11 @@ typedef struct db_driver {
      * not in `domains` gives no row.  The stamps of the zones that the lookups of a batch found (the loader's lookup_batch()), instead of one manifest_page(id - 1, 1) each.
      * Inside a snapshot it reads that snapshot.  DB_ERR_NEED_SCHEMA3 without karidns_zone_state.  0, DB_STOPPED, -1, DB_ERR_RETRY.  NULL: one manifest_page() per id. */
     int (*manifest_in)(db_conn_t *c, const int64_t *ids, size_t n, db_manifest_cb cb, void *ud);
+    /* Optional: a domain whose name is no value (bad rows, above): the domain `id`, or with id 0 any one (a scan of `domains`).  *found: its id, 0 when there is none.  0 or an error.  NULL: the database cannot
+     * hold such a name (PostgreSQL) */
+    int (*unreadable_name)(db_conn_t *c, int64_t id, int64_t *found);
+    /* Optional: db_source_t.bad_rows of a connection that is used again for a reader of the other kind */
+    void (*set_bad_rows)(db_conn_t *c, bool on);
 
     /* The change-log position to start following from, as a cursor (the one changes_max() returns: SQLite3 the highest seq, PostgreSQL the xmin of
      * the snapshot).  Take it BEFORE the first manifest page of a pass, and as the starting cursor of a source with no stored one.  Its value

@@ -71,6 +71,7 @@ struct db_conn {
     bool has_changes;
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
+    sqlite3_stmt *st_uname[2];  /* unreadable_name(): one domain, any */
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
     sqlite3_stmt *st_in[11][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
@@ -202,6 +203,17 @@ static const char *col_text(db_conn_t *c, sqlite3_stmt *st, int i, const char *t
         return NULL;
     }
     return (const char *)t;
+}
+
+/* domains.name: a name that is NULL or a blob is no value as well.  The zones are found by their name (the index, d.name IN (...)), and a blob equals no text there: such a zone was listed, and a read of it by its
+ * name said that it is gone.  (The other text columns are read as PowerDNS reads them, where the text of a blob is as good as a text.) */
+static const char *col_dname(db_conn_t *c, sqlite3_stmt *st, int i, int64_t id, bool *bad) {
+    const int t = sqlite3_column_type(st, i);
+    if (t != SQLITE_NULL && t != SQLITE_BLOB) return col_text(c, st, i, "domains", id, "name", bad);
+    set_err(c, "table domains id %lld: column name is %s", (long long)id, t == SQLITE_NULL ? "NULL" : "a blob, not a text");
+    if (!*bad) c->cell_rc = DB_ERR_DATA;
+    *bad = true;
+    return NULL;
 }
 
 /* An integer column.  SQLite is dynamically typed: a TEXT or REAL cell in an INTEGER column reads as 0 or as a cut number through
@@ -378,6 +390,8 @@ static void sq_close(db_conn_t *c) {
     sqlite3_finalize(c->st_changes);
     sqlite3_finalize(c->st_cmax);
     sqlite3_finalize(c->st_mpage);
+    sqlite3_finalize(c->st_uname[0]);
+    sqlite3_finalize(c->st_uname[1]);
     sqlite3_finalize(c->st_cpage);
     sqlite3_finalize(c->st_cnt);
     sqlite3_finalize(c->st_cntv);
@@ -654,7 +668,7 @@ static int sq_begin_snapshot(db_conn_t *c) {
 /* every kept read statement of the connection, one call of fn each */
 static void each_read_stmt(db_conn_t *c, void (*fn)(sqlite3_stmt *, void *), void *arg) {
     sqlite3_stmt *all[] = { c->st_apex_all, c->st_apex_one, c->st_zones, c->st_zone_one, c->st_rec_all, c->st_rec_one, c->st_rec_rng, c->st_meta_all, c->st_meta_one,
-                            c->st_keys, c->st_changes, c->st_cmax, c->st_dv_all, c->st_dv_one, c->st_prof, c->st_mpage, c->st_cpage, c->st_cnt, c->st_cntv };
+                            c->st_keys, c->st_changes, c->st_cmax, c->st_dv_all, c->st_dv_one, c->st_prof, c->st_mpage, c->st_cpage, c->st_cnt, c->st_cntv, c->st_uname[0], c->st_uname[1] };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         if (all[i]) fn(all[i], arg);
     for (size_t i = 0; i < sizeof(c->st_zlk) / sizeof(c->st_zlk[0]); i++)
@@ -728,7 +742,7 @@ static int sq_zone_loop(db_conn_t *c, sqlite3_stmt *st, db_zone_cb cb, void *ud)
         prev = id;
         db_zone_row_t z;
         z.id = id;
-        z.name = col_text(c, st, 1, "domains", id, "name", &bad);
+        z.name = col_dname(c, st, 1, id, &bad);
         z.type = col_text(c, st, 2, "domains", id, "type", &bad);
         z.master = col_text(c, st, 3, "domains", id, "master", &bad);
         z.catalog = col_text(c, st, 4, "domains", id, "catalog", &bad);
@@ -1357,7 +1371,7 @@ static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err
         if (g->open && id != g->row.id && (ret = mg_flush(cb, ud, g, last_id, nrows)) != 0) break;
         if (!g->open) {
             db_mgroup_clean(g);
-            const char *why, *name = col_text(c, st, 1, "domains", id, "name", &bad);
+            const char *why, *name = col_dname(c, st, 1, id, &bad);
             if (!bad && (why = db_mgroup_name_why(name)) != NULL) mg_why(c, "domains", "id", id, why, &bad);
             if (bad) name = "";
             bool go_on = mg_note(c, g, DB_MB_NAME, &bad);
@@ -1381,8 +1395,7 @@ static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err
             (void)db_mgroup_start(g, id, name, type, has_state && !(g->row.badw & DB_MB_STATE), gen, at);      /* (the name and the type were looked at above) */
         }
         const char *vn = col_text(c, st, 5, "karidns_domain_views", id, "view_name", &bad);
-        const char *why = !bad && vn ? db_mgroup_view(g, vn) : NULL;
-        if (why) mg_why(c, "karidns_domain_views", "domain", id, why, &bad);
+        if (!bad && vn) db_mgroup_view(g, vn);
         if (!mg_note(c, g, DB_MB_VIEWS, &bad)) {
             ret = c->cell_rc;
             break;
@@ -1393,6 +1406,24 @@ static int mg_rows(db_conn_t *c, sqlite3_stmt *st, const char *what, int64_t err
     rearm(st);
     return ret;
 }
+
+/* (the conditions of col_dname() and of the NUL byte in col_text()) */
+static int sq_unreadable_name(db_conn_t *c, int64_t id, int64_t *found) {
+    *found = 0;
+    sqlite3_stmt **slot = &c->st_uname[id == 0];
+    int ret = prep(c, slot, id == 0 ? "SELECT id FROM domains WHERE typeof(name) <> 'text' OR instr(name, char(0)) > 0 LIMIT 1"
+                                    : "SELECT id FROM domains WHERE id = ?1 AND (typeof(name) <> 'text' OR instr(name, char(0)) > 0)");
+    if (ret != 0) return ret;
+    sqlite3_stmt *st = *slot;
+    rearm(st);
+    if (id != 0) bi64(c, st, 1, id);
+    const int rc = bstep(c, st);
+    if (rc == SQLITE_ROW) *found = sqlite3_column_int64(st, 0);
+    else if (rc != SQLITE_DONE) ret = sql_fail(c, rc, "unreadable_name");
+    rearm(st);
+    return ret;
+}
+static void sq_set_bad_rows(db_conn_t *c, bool on) { c->bad_rows = on; }
 
 static int sq_current_cursor(db_conn_t *c, uint64_t *cursor) {
     *cursor = 0;
@@ -2375,7 +2406,7 @@ const db_driver_t db_driver_sqlite3 = {
     .schema_findings = sq_schema_findings,      /* B12 */
     .find_zone = sq_find_zone,                  /* B13 */
     .find_zones_in = sq_find_zones_in,          /* 0.7: the lookup of a name */
-    .find_zones_nocase_in = sq_find_zones_in, .scan_apex_in = sq_scan_apex_in, .manifest_in = sq_manifest_in,      /* 0.7 (find_zones_in compares without regard to case already) */
+    .find_zones_nocase_in = sq_find_zones_in, .scan_apex_in = sq_scan_apex_in, .manifest_in = sq_manifest_in, .unreadable_name = sq_unreadable_name, .set_bad_rows = sq_set_bad_rows,      /* 0.7 (find_zones_in compares without regard to case already) */
     .scan_records_in = sq_scan_records_in, .scan_metadata_in = sq_scan_metadata_in, .scan_ext_in = sq_scan_ext_in, .zones_with_keys_in = sq_zones_with_keys_in,      /* B13b; SQLite3 since 0.7: the statements of a fetch of many zones */
     .scan_apex = sq_scan_apex,                  /* D1a step 6 */
     .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */

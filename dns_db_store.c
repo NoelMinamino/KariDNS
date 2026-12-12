@@ -4607,7 +4607,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
   out->duration_ms = (uint64_t)((dns_mono_ns() - t0_ns) / 1000000);
   if (complete && !pass_failed && vid >= 0 && vid < 32) atomic_fetch_and(&G.dir_pending, ~(1u << vid));         /* (every zone of the view is listed in the name index now, whatever the sweep does) */
   if (!complete) {
-    syslog(LOG_WARNING, "[Store] view '%s': the pass was not complete (the loader had a database error): nothing is swept, no cursor is kept; the next pass starts again", view);
+    syslog(LOG_WARNING, "[Store] view '%s': the list of the zones is not complete (the database could not be read to its end, or a zone has a name that cannot be read: the loader says which): no zone is deleted, no cursor is kept", view);
     goto done;
   }
   if (pass_failed) {

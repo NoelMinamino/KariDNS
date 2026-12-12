@@ -920,6 +920,10 @@ static int zl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     db_zone_row_t row;
     row.id = id;
     row.name = cell_text(c, r, i, 1, "domains", id, "name", &bad);
+    if (!row.name && !bad) {                          /* (the schema of PowerDNS has NOT NULL) */
+        set_err(c, "table domains id %lld: column name is NULL", (long long)id);
+        bad = true;
+    }
     row.type = cell_text(c, r, i, 2, "domains", id, "type", &bad);
     row.master = cell_text(c, r, i, 3, "domains", id, "master", &bad);
     row.catalog = cell_text(c, r, i, 4, "domains", id, "catalog", &bad);
@@ -1789,7 +1793,7 @@ static int pg_manifest_page(db_conn_t *c, int64_t after_id, unsigned limit, db_m
      * every page (1.9 s for a page at id 5M); with the bound a page is ~10 ms.
      * The views of a domain are bounded in the statement as well (review D-3): PQexecPrepared() holds every row of the result in the loader's memory before the first is looked at, and a
      * page of 100,000 domains with hundreds of karidns_domain_views rows each was unbounded.  The view rows are those of the page's id range (the lower bound as above, the upper bound the
-     * page's last id), numbered per domain, and only the first DB_MANIFEST_MAX_VIEWS + 1 of each are joined: one more than a row carries, so that db_mgroup_view() still names the domain. */
+     * page's last id), numbered per domain, and only the first DB_MANIFEST_MAX_VIEWS + 1 of each are joined: one more than a row carries, so that db_mgroup_view() sees that there are more. */
     char sql[1200];
     if (c->has_domain_views)
         snprintf(sql, sizeof(sql),
@@ -1907,8 +1911,7 @@ static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64
             (void)db_mgroup_start(g, id, name, type, has_state && !(g->row.badw & DB_MB_STATE), gen, stime);      /* (the name and the type were looked at above) */
         }
         const char *vn = cell_text(c, r, i, 5, "karidns_domain_views", id, "view_name", &bad);
-        const char *why = !bad && vn ? db_mgroup_view(g, vn) : NULL;
-        if (why) mg_why(c, "karidns_domain_views", "domain", id, why, &bad);
+        if (!bad && vn) db_mgroup_view(g, vn);
         if (!mg_note(c, g, DB_MB_VIEWS, "karidns_domain_views", id, &bad)) ret = DB_ERR_DATA;
     }
     if (ret == 0 && g->open) {
@@ -1920,6 +1923,8 @@ static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64
     g->open = false;
     return ret;
 }
+
+static void pg_set_bad_rows(db_conn_t *c, bool on) { c->bad_rows = on; }
 
 static int pg_current_cursor(db_conn_t *c, uint64_t *cursor) {
     *cursor = 0;
@@ -3000,7 +3005,7 @@ const db_driver_t db_driver_postgresql = {
     .schema_findings = pg_schema_findings,      /* B12 */
     .find_zone = pg_find_zone,                  /* B13 */
     .find_zones_in = pg_find_zones_in,          /* 0.7: the lookup of a name */
-    .find_zones_nocase_in = pg_find_zones_nocase_in, .scan_apex_in = pg_scan_apex_in, .manifest_in = pg_manifest_in,      /* 0.7: fetch and lookup batches */
+    .find_zones_nocase_in = pg_find_zones_nocase_in, .scan_apex_in = pg_scan_apex_in, .manifest_in = pg_manifest_in, .set_bad_rows = pg_set_bad_rows,      /* 0.7: fetch and lookup batches */
     .scan_records_in = pg_scan_records_in, .scan_metadata_in = pg_scan_metadata_in, .scan_ext_in = pg_scan_ext_in, .zones_with_keys_in = pg_zones_with_keys_in,      /* B13b */
     .scan_apex = pg_scan_apex,                  /* D1a step 6 */
     .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
