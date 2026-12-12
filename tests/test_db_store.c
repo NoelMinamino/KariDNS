@@ -11091,6 +11091,21 @@ static void kt_cases(void) {
         a = kc_ask("ol2.test.");
         CHECK_MSG(cs == 3 && a == 83, "ol2: the data of the transfer is not in the store any more: the copy serial %u (want 3), %s, answered %s (want 192.0.2.83)", (unsigned)cs, kc_recstr("ol2.test."), kc_str(a));
     }
+    if (kc_case("root-deleted", "the root zone, a secondary, is deleted while its settings are on their way: it does not come back")) {
+        const int64_t s = ++g_ksid;
+        kc_change(".", s, KDB_CH_UPSERT, KDB_ZK_SECONDARY, 1, false);
+        kc_req_t *r = kc_want(".", 10000);
+        CHECK(r != NULL);
+        CHECK(db_recon_delete("default", s, ".") > 0);                   /* (as the end of a pass, which does not wait for what is on its way) */
+        kt_forget(".");
+        kc_send_sec(r, s, KC_MASTERS);
+        kt_barrier();
+        snapshot_apply_db_delta();
+        const int k = kc_secondary(".");
+        CHECK_MSG(k == -1, "the deleted root zone is there: entry %d (want -1)", k);
+        if (k != -1) CHECK(dbreg_delete("default", ".", s) == 1);        /* (the cases after this one ask for names that no zone has) */
+        snapshot_apply_db_delta();
+    }
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */
