@@ -288,6 +288,7 @@ static struct {
   /* 0.7 fix 7 (the worker's attach): on only in MAP mode; what it did and why it did not */
   _Atomic bool nondb_writers;           /* 0.7: the configuration has secondary zones whose copies the store keeps: a first fill stays logged (db_recon_begin()) */
   _Atomic int64_t bulk_early_ms;        /* 0.7 first-fill latency: when the unlogged fill was begun at the start, before any pass (bulk_begin_early()); 0: not begun so, or a pass has begun since */
+  _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, the first since the last time every view had a complete one (bulk_end_check()); 0: none did */
   _Atomic uint32_t dir_pending;         /* 0.7 fix 8: the views whose list of zones (the name index) is not complete: no valid cursor at the start, and no complete pass since; bit = the view's id in the store */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
@@ -2124,15 +2125,21 @@ static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned
 }
 
 /* 0.7, the unlogged bulk fill (store_bulk_begin()): it ends once the passes of every view ended complete (STORE_BULK_PASSED, db_recon_end()) and the fill is over in every view, seen at two ticks in a
- * row: no pass runs, no body of the fill is in flight, and no zone waits for its body (known_now == 0), or the scan of the wanted bodies has gone through the store since the passes ended and found
- * nothing more to ask for (db_ingest_fill_scan(): the KNOWN records left are the ones the fill does not fetch, refused or not stored; after a restart the scan begins only with the loader, so the
- * fill does not end before it), or it has found only zones of views whose database cannot be read for a minute (db_ingest_fill_away()).  The end itself is the checkpoint thread's (store_bulk_end() does not wait), and only while no pass began meanwhile (STORE_BULK_END_IF_PASSED).  Ticker thread only */
+ * row: no pass runs, no body of the fill is in flight, and no zone waits for its body (known_now == 0), or the scan of the wanted bodies is over, after it has gone through the store once in this run,
+ * with nothing more to ask for (db_ingest_fill_scan(): the KNOWN records left are the ones the fill does not fetch, refused or not stored; after a restart the scan begins only with the loader, so the
+ * fill does not end before it), or it has found only zones of views whose database cannot be read for a minute (db_ingest_fill_away()).  The end itself is the checkpoint thread's (store_bulk_end() does not wait), and only while no pass began meanwhile (STORE_BULK_END_IF_PASSED).
+ * A pass that ended as one that is not complete (a zone whose name cannot be read: every pass ends so until somebody repairs it; or an error of the database in the middle of the listing) keeps the fill for the next
+ * pass for a minute, and for as long as the bodies of what it listed come.  Then the fill ends in the same way: what the next passes bring is logged, and no zone stays without a journal for longer.  Ticker thread only */
 #define BULK_EARLY_MAX_MS (10 * 60 * 1000)
+#define BULK_SHORT_MAX_MS (60 * 1000)
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int64_t db_store_test_bulk_early_max_ms;           /* (tests: a shorter bound than BULK_EARLY_MAX_MS; 0 = the constant) */
 #define BULK_EARLY_BOUND() (atomic_load_explicit(&db_store_test_bulk_early_max_ms, memory_order_relaxed) > 0 ? atomic_load_explicit(&db_store_test_bulk_early_max_ms, memory_order_relaxed) : BULK_EARLY_MAX_MS)
+_Atomic int64_t db_store_test_bulk_short_max_ms;           /* (... and than BULK_SHORT_MAX_MS) */
+#define BULK_SHORT_BOUND() (atomic_load_explicit(&db_store_test_bulk_short_max_ms, memory_order_relaxed) > 0 ? atomic_load_explicit(&db_store_test_bulk_short_max_ms, memory_order_relaxed) : BULK_SHORT_MAX_MS)
 #else
 #define BULK_EARLY_BOUND() BULK_EARLY_MAX_MS
+#define BULK_SHORT_BOUND() BULK_SHORT_MAX_MS
 #endif
 static void bulk_end_check(store_t *st) {
   {                                                          /* (0.7 first-fill latency: a fill begun at the start whose first pass never began: the database cannot be read, no loader came) */
@@ -2146,31 +2153,40 @@ static void bulk_end_check(store_t *st) {
   }
   static bool armed;
   static bool asked;                                         /* (0.7: with an index delta the end waits for its build: the call is repeated, the line said once) */
-  static uint64_t idle0;
   static unsigned quiet;
-  if (store_bulk(st) != 2) {
+  static int how0;
+  const int how = store_bulk(st);
+  if (how == 0) atomic_store_explicit(&G.bulk_short_ms, 0, memory_order_relaxed);
+  const int64_t from = how == 1 ? atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) : 0;      /* (1: the passes have not all ended complete) */
+  if (how != how0 || (how != 2 && from == 0)) {
+    how0 = how;
     armed = false;
     asked = false;
-    return;
+    if (how != 2 && from == 0) return;
   }
   db_recon_status_t r;
   db_recon_status(&r);
+  if (how == 1 && r.active) {                                /* (the next pass) */
+    armed = false;
+    return;
+  }
   bool scan_on = false;
-  const uint64_t idle = db_ingest_fill_scan(&scan_on);
+  const uint64_t idle = db_ingest_fill_scan(&scan_on);     /* (not `since the passes ended': the scan of a small database was over before this saw the end, and with one refused zone the fill never ended) */
   if (!armed) {
     armed = true;
-    idle0 = idle;
     quiet = 0;
   }
   const bool away = db_ingest_fill_away();                   /* (the fill of the other views does not wait without a journal for a database that may be away for hours; its own zones, and a body that such a database never sends and that is waited for, come logged) */
-  if (r.active || (!away && (r.in_flight > 0 || (r.known_now > 0 && (scan_on || idle == idle0))))) {
+  if (r.active || (!away && (r.in_flight > 0 || (r.known_now > 0 && (scan_on || idle == 0))))) {
     quiet = 0;
     return;
   }
   if (++quiet < 2) return;
-  if (!asked) syslog(LOG_INFO, "[Store] the first fill is over (%llu zone(s) without a body that the fill does not fetch): the store keeps its journal again", (unsigned long long)r.known_now);
+  if (how == 1 && dns_mono_ns() / 1000000 - from < (int64_t)BULK_SHORT_BOUND()) return;
+  if (!asked && how == 1) syslog(LOG_NOTICE, "[Store] the first fill has every zone that could be listed, and no pass of the database ended complete: it does not wait for one without a journal, the store keeps its journal again");
+  else if (!asked) syslog(LOG_INFO, "[Store] the first fill is over (%llu zone(s) without a body that the fill does not fetch): the store keeps its journal again", (unsigned long long)r.known_now);
   asked = true;
-  (void)store_bulk_end(st, STORE_BULK_END_IF_PASSED);
+  (void)store_bulk_end(st, how == 1 ? 0 : STORE_BULK_END_IF_PASSED);
   armed = false;
 }
 
@@ -4713,9 +4729,12 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     }
   }
   if (cursor_valid && !out->failed) db_recon_cursor_put(view, cursor, ident, ident_len);
-done:
-  store_bulk_phase(st, complete && !out->failed && atomic_load_explicit(&G.dir_pending, memory_order_acquire) == 0 ? STORE_BULK_PASSED : STORE_BULK_BODY);   /* (an unlogged fill: it ends when every
-                                                            * view has had its complete pass and the bodies are in, bulk_end_check(); a pass that failed keeps it for the next one) */
+done:;
+  const bool passed = complete && !out->failed && atomic_load_explicit(&G.dir_pending, memory_order_acquire) == 0;
+  store_bulk_phase(st, passed ? STORE_BULK_PASSED : STORE_BULK_BODY);      /* (an unlogged fill: it ends when every view has had its complete pass and the bodies are in, bulk_end_check(); a pass that failed keeps it
+                                                            * for the next one, and one that was not complete for a minute) */
+  if (passed) atomic_store_explicit(&G.bulk_short_ms, 0, memory_order_relaxed);
+  else if (!complete && store_bulk(st) == 1 && atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) == 0) atomic_store_explicit(&G.bulk_short_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
   rc_lock();
   RC.active = false;
   RC.s.duration_ms = out->duration_ms;

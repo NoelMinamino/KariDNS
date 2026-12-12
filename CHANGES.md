@@ -614,6 +614,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   zone of the view got its changes until that cell was repaired, and no command said so. Such a cell now costs its own zone: it is refused with the table, the row and the column and goes on
   with the data it had, and the others are changed, added and deleted as ever. No zone is taken for deleted because its row cannot be read: while a zone has a name that cannot be read, a
   listing of every zone deletes nothing.
+- **The zone store could stay without its journal after a first fill** (#TBD): the first fill of an empty store keeps no journal until every view has been listed completely. When a listing
+  was not complete (the database failed in the middle and stayed away, or the name of a zone cannot be read) the store went on without one for as long as that lasted, and a crash lost what
+  had come since the last bulk checkpoint (it was read from the database again). Now the fill ends a minute after such a listing, or when the zones that it listed are stored.
+  The same for a small database with a zone that is refused: its first fill did not end before something else changed.
 - **A database zone that takes longer than 30 seconds to read was never served** (#TBD): the server gave the request up, threw the zone away when it came and asked for it again, for
   ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
 - **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, a first fill kept every zone in memory. Only a zone of which the
