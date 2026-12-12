@@ -10018,6 +10018,22 @@ static void kw_cases(void) {
 }
 
 /* what is asked of the loader, and what becomes of an answer that comes late, once a zone is a secondary or a request has failed */
+/* the case `deleted-look`: the zone goes as by the reconcile thread, and what the registry and the retired snapshots held of it is given back, on the ingest thread, between the look at the entry and its use */
+static const char *g_klk_zone;                                           /* (set before the hook is, read by the hook) */
+static int64_t g_klk_sid;
+static _Atomic int g_klk_held, g_klk_deleted;
+static void kc_look_hook(zone_db_entry_t *e) {
+    if (strcmp(e->domain, g_klk_zone) != 0 || atomic_exchange(&g_klk_deleted, 0) != -1) return;
+    atomic_store(&g_klk_held, (int)atomic_load(&e->active_axfr));
+    const int r = dbreg_delete("default", g_klk_zone, g_klk_sid);
+    for (int i = 0; i < 3; i++) {
+        snapshot_apply_db_delta();
+        gc_snapshot_wait_idle();
+        wait_retired();
+    }
+    atomic_store(&g_klk_deleted, r);
+}
+
 static void kc_late_cases(void) {
     store_zone_t z;
     if (kc_case("native", "a secondary becomes a primary (SLAVE -> NATIVE): it answers with the data it has until the new body is here, and that is stored")) {
@@ -10112,6 +10128,29 @@ static void kc_late_cases(void) {
         snapshot_apply_db_delta();
         const int k = kc_secondary("ldl.test."), a = kc_ask("ldl.test.");
         CHECK_MSG(k == -1 && a == -5 && !kc_rec("ldl.test.", &z), "the late settings brought the deleted zone back: entry %d (want -1), %s (want REFUSED), %s", k, kc_str(a), kc_recstr("ldl.test."));
+    }
+    if (kc_case("deleted-look", "a zone that is a secondary is deleted between the look at its entry and the use of it: the entry is held, its memory is not given back (AddressSanitizer says it if it is)")) {
+        const int64_t s = kc_new("dlk.test.", 1);
+        CHECK(kc_become("dlk.test.", s));
+        kc_transfer("dlk.test.", 3);
+        kc_sec("dlk.test.", s, 3);
+        kc_req_t *r = kc_want("dlk.test.", 10000);
+        CHECK_MSG(r != NULL, "the new settings were not asked for");
+        g_klk_zone = "dlk.test.";
+        g_klk_sid = s;
+        atomic_store(&g_klk_held, -1);
+        atomic_store(&g_klk_deleted, -1);
+        atomic_store(&db_ingest_test_sec_look_hook, kc_look_hook);
+        kc_send_sec(r, s, KC_MASTERS);
+        (void)kc_new("dlo.test.", 1);                                    /* (a body after it on the same stream: the settings have been worked on) */
+        atomic_store(&db_ingest_test_sec_look_hook, NULL);
+        snapshot_apply_db_delta();
+        const int held = atomic_load(&g_klk_held), del = atomic_load(&g_klk_deleted), k = kc_secondary("dlk.test."), a = kc_ask("dlk.test.");
+        CHECK_MSG(del == 1, "the zone was not deleted in the window (%d): the case shows nothing", del);
+        CHECK_MSG(held > 0, "nothing holds the entry while its settings are applied (holds %d, want 1)", held);
+        CHECK_MSG(k == -1 && a == -5 && !kc_rec("dlk.test.", &z), "the deleted zone is there: entry %d (want -1), %s (want REFUSED), %s", k, kc_str(a), kc_recstr("dlk.test."));
+        for (int i = 0; i < g_nkz; i++)
+            if (strcmp(g_kz[i].name, "dlk.test.") == 0) { g_kz[i] = g_kz[--g_nkz]; break; }      /* (the database of the test does not have it either) */
     }
     if (kc_case("late-changed", "a zone that is a secondary changes again (to a primary, or its settings) while its settings are on their way: the version of the database is asked for")) {
         for (int i = 0; i < 2; i++) {

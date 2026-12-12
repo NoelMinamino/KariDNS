@@ -1316,6 +1316,7 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old, bool *n
 #ifdef KARIDNS_UNIT_TEST
 void (*_Atomic db_ingest_test_handover_hook)(zone_db_entry_t *old);
 void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);
+void (*_Atomic db_ingest_test_sec_look_hook)(zone_db_entry_t *e);
 _Atomic uint64_t db_ingest_test_handover_busy;
 #endif
 /* A primary that the store has becomes a secondary (j->sec): the zone goes on answering as the primary until the secondary is registered with a copy of its data (dns_db_store.c recon_decide_locked()).  Here, in
@@ -1360,6 +1361,10 @@ static void job_execute_secondary_held(ing_job_t *j) {
     return;
   }
   zone_db_entry_t *entry = dbreg_lookup_entry(j->view_name, j->zone);
+#ifdef KARIDNS_UNIT_TEST
+  void (*lh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_sec_look_hook, memory_order_acquire);
+  if (lh && entry) lh(entry);                             /* (a test deletes the zone here, as the reconcile thread may) */
+#endif
   zone_db_entry_t *prim = NULL;                           /* (round 3, EXTRA-1) the primary of the database that this secondary replaces, held while its data is copied */
   bool created = false, restored = false;
   uint64_t copied = 0;                                    /* (the publication order of the version of prim that was copied, handover_copy(); 0: none) */
