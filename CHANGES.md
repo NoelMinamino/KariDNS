@@ -585,7 +585,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A changed database zone could keep its old data until it changed again** (#TBD): a zone was not asked for again when the loader was too busy or did not answer in time after
   the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
   configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the
-  configuration or the zone changes. A secondary that was deleted from the database while its settings were on their way no longer comes back.
+  configuration or the zone changes, and so is, with the zone store, a version that was over a limit of the configuration (`max-records`, `max-zone-records`, ...); before, a higher limit had no
+  effect on it until the zone changed. A secondary that was deleted from the database while its settings were on their way no longer comes back, the root zone included.
+- **An answer of the loader could be used for a zone that is of the other kind by now** (#TBD): with the zone store, the records of a primary that were on their way when the zone became a
+  secondary (or the other way round) were taken when the version stamp was the same, as it always is in a database without version stamps. An answer is now used only while the zone is still of the
+  kind, and of the version, that it was asked for.
+- **A new version of a database zone could be installed into a zone that was deleted at that moment** (#TBD): the memory of the zone could be freed while it was still written to. It is held now.
 - **A full zone store threw away the stored version of a zone that changed** (#TBD): when there was no room for the new version, the old one was released, and after a restart without the
   database the zone had no data. The stored version is kept now until the new one is stored. Until there is room, a zone that is in memory answers with the new version and stays in
   memory, also above `memory-limit`; a zone that is not in memory answers with the stored version (before, it was read from the database).
