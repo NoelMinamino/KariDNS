@@ -337,6 +337,7 @@ typedef struct {
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
   uint32_t nbulk;                /* fetches of the wanted bodies in flight */
+  uint32_t nblate;               /* ... of which late (fetch_late()): they do not count in the limits of the fill (fill_room()) */
   bool qonly;                    /* 0.7 first-fill latency: fetch_issue() makes the requests of queries only (no fill, no warm-up): the ingest thread waits for the store's journal (ing_journal_wait()) */
   /* 0.7 first-fill latency (W3): the window of dd_tick(): the queries that were dropped because their data could not be read are counted, and said in one line a window, not one a query */
   int64_t dd_start;              /* when the window began (CLOCK_MONOTONIC ms; 0: not begun) */
@@ -4751,12 +4752,24 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
  * zones once a run), as a fetch request of the lowest priority.  Only while its bodies in flight are under its limit (fill_limit(): no place of fetch-concurrency, which is the queries'), and in
  * slices, so that a store of ten million records is not looked at in one go.  A round with failures is made again after a pause; a round that finds nothing ends the work (bg_on).
  * *back: where the scan stood before the zone, for a request that cannot be made now. */
+/* may the fill have one body more in flight?  The late ones are not counted: those of a database that is silent would keep the zones of the other views waiting.  They have a bound of their own: the table (the fill leaves
+ * ING_LATE_ROOM of it, and fetch_expire() gives late ones up then) */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_fill_max;
+#endif
+static bool fill_room(const ing_t *g, uint32_t limit) {
+#ifdef KARIDNS_UNIT_TEST
+  const uint32_t t = atomic_load_explicit(&db_ingest_test_fill_max, memory_order_relaxed);
+  if (t && t < limit) limit = t;
+#endif
+  return g->nbulk - g->nblate < limit && g->nfreq < (g->nblate ? ING_FETCH_MAX - ING_LATE_ROOM : ING_FETCH_MAX);
+}
 #define ING_BULK_LOOK 4096        /* records the scan looks at in one call */
 static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *back, bool *np, int64_t *sid) {
   g->lt_has = false;
   dbv_probe_back(g);
   dbv_tick(g);
-  if ((g->lt_n > 0 || g->lt_over_ms) && g->nbulk < atomic_load_explicit(&g_fill_max, memory_order_relaxed) && g->nfreq < ING_FETCH_MAX && !db_store_full() && later_take(g, q, zid, sid)) {
+  if ((g->lt_n > 0 || g->lt_over_ms) && fill_room(g, atomic_load_explicit(&g_fill_max, memory_order_relaxed)) && !db_store_full() && later_take(g, q, zid, sid)) {
     *back = g->bg_zid;
     *np = false;
     return true;
@@ -4774,7 +4787,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     return false;
   }
   g->bg_full_logged = false;
-  if (g->nbulk >= fill_limit(g) || g->nfreq >= ING_FETCH_MAX) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
+  if (!fill_room(g, fill_limit(g))) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
   for (int round = 0; round < 4; round++) {
     db_scan_item_t it;
     *back = g->bg_zid;
@@ -5137,6 +5150,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
                (long long)(dns_mono_ms() - done.sent_ms), done.dropped ? ": unchanged, the version in memory stays" : "");
   if (done.bulk) {                                       /* 0.7 WP7b: the background fetch of the wanted bodies */
     if (g->nbulk) g->nbulk--;
+    if (done.late) g->nblate--;
     db_recon_note_fetch(DBR_IN_FLIGHT, g->nbulk);
     if (ok) {
       db_recon_note_fetch(DBR_FETCHED, 1);
@@ -5318,6 +5332,7 @@ static void fetch_fail_all(ing_t *g, const char *why) {
  * The queries that wait have their own time (park-timeout). */
 static void fetch_late(ing_t *g, ing_freq_t *r, const char *why) {
   r->late = true;
+  if (r->bulk) g->nblate++;
   atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
   g->dd_tmo++;
   dbv_late(g, r, why);
@@ -5686,7 +5701,7 @@ static void fetch_issue(ing_t *g) {
       g->fmore = true;
       break;
     }
-    if (handled == 1 && !g->qonly && g->nbulk < bulk_reserve() && bulk_take(g, &q, &bulk_zid, &bulk_back, &bulk_np, &bulk_sid)) {      /* 0.7 fix 8: the fill's own share, once in a pass, whatever waits */
+    if (handled == 1 && !g->qonly && fill_room(g, bulk_reserve()) && bulk_take(g, &q, &bulk_zid, &bulk_back, &bulk_np, &bulk_sid)) {      /* 0.7 fix 8: the fill's own share, once in a pass, whatever waits */
       warm = hot = false;
       bulk = true;
     } else if (g->nlq > 0 && g->lq_turn && lq_pump_one(g)) {      /* 0.7: a lookup, in its turn (the lookups and the fetches that wait take places by turns) */
@@ -6327,6 +6342,7 @@ static void fetch_adopt(ing_t *g, int fd) {
         if (r->lkst == LKS_ASK && r->mode == KDB_FETCH_LOOKUP_FULL && !(g->loader_feat & KDB_FEAT_LOOKUP_BODY)) r->mode = KDB_FETCH_LOOKUP;      /* (the new loader has not said it has the body: it is asked what every loader that looks up answers) */
       }
       r->sent_ms = dns_mono_ms();
+      if (r->late && r->bulk) g->nblate--;
       r->late = false;
       (void)fetch_send_req(g, r);
     }
