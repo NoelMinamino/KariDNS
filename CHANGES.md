@@ -576,6 +576,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A database secondary that became a primary had no data after a restart without the database** (#TBD): with the zone store, a zone whose `domains.type` changed from SLAVE
   to NATIVE / MASTER lost its stored copy at a restart that came before the new records were read, and the new records were kept in memory only, so a restart with the database
   down had no data either. The copy now answers until the primary's records are in the store, and they are stored like those of any other primary.
+- **A new version of a database zone that the zone store could not write was never written again** (#TBD): after a write error or on a full store the version was served from
+  memory, but it got into the store only when the zone changed again or after a restart, and a restart before that answered with the older data. It is written again now from memory,
+  without the loader, after 1 to 60 seconds and as soon as a full store has room. Until then one WARNING a minute at most says how many zones wait and why, and a NOTICE says when none
+  does any more. The stored copy of a secondary that became a primary is kept until the primary is in the store, also when a transfer of the old secondary ends after the change (it
+  was deleted then). When there was no memory to register the new primary after the store had taken it, the old secondary went on answering until a restart; it is replaced a second later.
 - **A changed database zone could keep its old data until it changed again** (#TBD): a zone was not asked for again when the loader was too busy or did not answer in time after
   the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
   configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the

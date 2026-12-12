@@ -1496,6 +1496,12 @@ void view_clear_dir(view_snapshot_t *view);
 #define DBREG_COMMIT_BUSY (-4)
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed);
+/* after a dbreg_commit() of a primary on this thread that returned 0: 0, or why the store does not have the version (a negative errno): it is served from memory, and a restart would answer with what is stored */
+int dbreg_commit_put_err(void);
+/* that version is written again, while it is the zone's (this serial and digest).  DONE: it is stored, and the zone is one of the store (it may be out of memory: the next query attaches it); LATER: not now (*err);
+ * NONE: nothing to write any more, or nothing the store can hold */
+enum { DBREG_AGAIN_DONE = 0, DBREG_AGAIN_LATER, DBREG_AGAIN_NONE };
+int dbreg_store_again(const char *view, const char *name, uint32_t serial, const uint8_t digest[32], int *err);
 /* round 3 EXTRA-1: the commit of a new entry (a database secondary) that has a copy of the data of `old`, the zone's entry until now (a primary of the database): `copied` is the publication order (publish_order, never 0 for a
  * version that was published) of the version of old that was copied.  old is closed to UPDATEs (as an eviction closes it) only if it still has that version; DBREG_COMMIT_BUSY otherwise.  As dbreg_commit() with created = true. */
 int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,

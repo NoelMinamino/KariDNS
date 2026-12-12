@@ -47,6 +47,7 @@ static struct {
   pthread_t thr;
   bool thr_started;
   pthread_mutex_t mu;
+  pthread_mutex_t copy_mu;       /* the copy of a database zone is written, or looked at and deleted: never between the look and the delete (a leaf but for the registry's lock and the store's) */
   pthread_cond_t cv;
   uint64_t req_gen, done_gen;
   bool stop, first_done, quarantined, created;
@@ -83,7 +84,7 @@ static struct {
   _Atomic uint64_t expired_stale, expired_servfail;
   /* #203 review (R2'): the time the item the restore thread works on may take beyond the 30 s (a big image is read and checked in one step) */
   _Atomic int64_t item_allow_ms;
-} X = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .zmu = PTHREAD_MUTEX_INITIALIZER, .vid = -1 };
+} X = { .mu = PTHREAD_MUTEX_INITIALIZER, .copy_mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .zmu = PTHREAD_MUTEX_INITIALIZER, .vid = -1 };
 
 #ifdef KARIDNS_UNIT_TEST
 void (*_Atomic xfr_store_test_restore_hook)(zone_db_entry_t *e);
@@ -525,7 +526,11 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
     if (atomic_load_explicit(&xfr_store_test_put_fail, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&xfr_store_test_put_fail, 1, memory_order_relaxed) > 0) r = -ENOSPC;
     else
 #endif
-    r = store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
+    {
+      if (xi->db) pthread_mutex_lock(&X.copy_mu);       /* (gc_run(): not between the look of the GC and its delete) */
+      r = store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
+      if (xi->db) pthread_mutex_unlock(&X.copy_mu);
+    }
     if (r == 0) zs_add(zid);
   }
   pin_release(&p);
@@ -559,6 +564,20 @@ static int put_state(store_t *st, uint16_t vid, const xinfo_t *xi, uint32_t expe
   else if (r == -ESTALE || r == -ENOENT) atomic_fetch_add_explicit(&X.state_stale, 1, memory_order_relaxed);       /* (replaced or gone meanwhile: the next outcome writes again) */
   else atomic_fetch_add_explicit(&X.put_errors, 1, memory_order_relaxed);
   return r;
+}
+
+/* Is the stored `d` copy with this state one of a zone of the database?  It is when the registry has a database secondary of its identity (the same kind and domains.id), or when the record of the zone has no
+ * image to answer from and names the copy's domains.id: the loader has not sent the secondary yet (its restore waits for the loader, 4.4), or a primary took its place whose version is not stored, or could not be:
+ * the copy is what a restart has, also when the primary is in memory.  Only a record that still has the image of the primary in memory needs no copy (one of an earlier life would hide that image after a
+ * restart).  Another zone of the name (another kind or row), or neither: no.  A record that cannot be read: yes, nothing is deleted for it. */
+static bool db_copy_wanted(const char *view, const char *zone, const xfr_state_t *s) {
+  bool cat = false, image = false;
+  int64_t sid = 0;
+  if (dbreg_db_secondary_of(view, zone, &cat, &sid)) return xfr_identity(cat ? XFR_K_DB_CONSUMER : XFR_K_DB_SLAVE, zone, view, NULL, sid) == s->identity;
+  const int need = db_store_copy_need(view, zone, &sid, &image);
+  if (need < 0) return true;
+  if (need == 0 || (image && dbreg_lookup_entry(view, zone))) return false;
+  return xfr_identity(s->kind, zone, view, NULL, sid) == s->identity;
 }
 
 static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e, int outcome, time_t attempt_at);
@@ -636,14 +655,17 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
     (void)store_journal_wait(st, 4);                 /* (the journal bound, as the ingest thread: no lock is held here) */
     if (!entry_current(e)) {                         /* M6: the entry left while this was written (a reconfiguration, a catalog change): no orphan */
       store_zone_t nz;
+      if (xi.db) pthread_mutex_lock(&X.copy_mu);
       if (rec_get(st, (uint16_t)vid, &xi, &nz) == 0) {
         xfr_state_t ns;
-        /* (another entry of the same key may own the record now: only a record of this entry's identity goes) */
-        if (xfr_state_decode(nz.digest, sizeof(nz.digest), &ns) == 0 && ns.identity == xi.identity) {
+        /* (another entry of the same key may own the record now: only a record of this entry's identity goes.  The copy of a zone of the database is no orphan while a restart would answer from it: the primary
+         * that replaced this secondary is not in the store) */
+        if (xfr_state_decode(nz.digest, sizeof(nz.digest), &ns) == 0 && ns.identity == xi.identity && !(xi.db && db_copy_wanted(zone_vname(e), e->domain, &ns))) {
           rec_delete(st, (uint16_t)vid, xi.key, (size_t)xi.klen, nz.zid);
           atomic_fetch_add_explicit(&X.orphans_deleted, 1, memory_order_relaxed);
         }
       }
+      if (xi.db) pthread_mutex_unlock(&X.copy_mu);
     } else if (hs == HOS_KEPT) {                     /* the copy is there: the image of the primary goes (a failure: the next write of the copy, or a restart, does it) */
 #ifdef KARIDNS_UNIT_TEST
       void (*dh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_handover_done_hook, memory_order_acquire);
@@ -970,19 +992,10 @@ static bool db_gc_open(void) {
          atomic_load_explicit(&X.dbj_done, memory_order_acquire) >= atomic_load_explicit(&X.dbj_posted, memory_order_acquire);
 }
 
-/* Is the `d` copy (tag, zone, state) of a zone of the database?  It is when the registry has a database secondary of its identity (the same kind and domains.id), or, when the registry has
- * no zone of the name (the loader has not sent it yet: its restore waits for the loader, 4.4), when the reconcile's record of the zone names the copy's domains.id.  A view that is no
- * database view any more, another zone of the name (a primary, another kind or row), or neither: no */
+/* the same for a key of the store: a view that is no database view any more has no zone */
 static bool db_copy_current(const dbvs_t *dv, uint32_t tag, const char *zone, const xfr_state_t *s) {
   const char *view = dbvs_find(dv, tag);
-  bool cat = false;
-  int64_t sid = 0;
-  if (!view) return false;
-  if (dbreg_db_secondary_of(view, zone, &cat, &sid)) return xfr_identity(cat ? XFR_K_DB_CONSUMER : XFR_K_DB_SLAVE, zone, view, NULL, sid) == s->identity;
-  /* (a primary whose body is not stored yet, or could not be: the copy is what a restart has, also when the primary is in memory) */
-  bool np = false;
-  if (!db_store_copy_sid(view, zone, &sid, &np) || (np && dbreg_lookup_entry(view, zone))) return false;
-  return xfr_identity(s->kind, zone, view, NULL, sid) == s->identity;
+  return view && db_copy_wanted(view, zone, s);
 }
 
 /* one record goes (the GC) */
@@ -1027,7 +1040,19 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
         free(b.w);
         return deleted;
       }
-      if (sok && (s.kind == XFR_K_DB_SLAVE || s.kind == XFR_K_DB_CONSUMER) && (kc != 'd' || !db_gc_open() || db_copy_current(dv, tag, zone, &s))) continue;
+      if (sok && (s.kind == XFR_K_DB_SLAVE || s.kind == XFR_K_DB_CONSUMER)) {
+        if (kc != 'd' || !db_gc_open()) continue;
+        pthread_mutex_lock(&X.copy_mu);               /* (a primary that becomes a secondary between the look and the delete writes its copy after the delete, not before it) */
+        store_read_lock();                            /* (as it is now: it may have been written since it was read above) */
+        const int ar = store_zone_get(st, zid, &z);
+        store_read_unlock();
+        const bool gone = ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 &&
+                          !db_copy_current(dv, tag, zone, &s) && gc_delete(st, vid, z.name, kl, zid);
+        pthread_mutex_unlock(&X.copy_mu);
+        if (gone) deleted++;
+        progress_stamp();
+        continue;
+      }
       if (sok && s.kind == XFR_K_MEMBER) {
         if (nm == mcap) {
           const size_t nc = mcap ? mcap * 2 : 64;

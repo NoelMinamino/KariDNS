@@ -45,6 +45,7 @@
 #include "dns_db_stream.h"
 #include "dns_epoch_rcu.h"
 #include "dns_mem_advice.h"
+#include "dns_said_once.h"
 #include "dns_park.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
@@ -1497,6 +1498,7 @@ static _Atomic uint64_t g_fill_images, g_fill_image_bytes, g_fill_validate_ns, g
 
 /* ZONE_END work, on the stream thread (ingest-threads 1) or a builder: check the image, put it in the store alone or publish it
  * into the entry, enter the zone in the registry.  Sets j->status / j->reason; the reply is the caller's. */
+static void again_note(const ing_job_t *j, uint32_t serial, int cr);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
@@ -1721,6 +1723,7 @@ static void job_execute(ing_job_t *j) {
   if (gd == DBC_OK && j->fetch_id && dbdir()) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
   if (j->fetch_id && !dbdir() && dbreg_signer_unsigned_take(j->view_name, j->zone)) db_signer_unsigned_note(j->view_name, j->zone);      /* (0.7, the same without the store: ZONE_HOLD) */
   const int cr = dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, serial_now, j->digest, &shadowed);
+  if (gd == DBC_OK && (cr == 0 || cr == -1)) again_note(j, serial_now, cr);      /* (a version the store did not take is written again) */
   db_store_commit_end();
   if (cr == DBREG_COMMIT_KEPT) {
     /* (round 3 review L2, rcu-log#2) no verdict on the version and no lack of memory: the zone serves the version of its record, and the version is asked for again (a transient failure of the
@@ -3363,6 +3366,132 @@ static void later_release(ing_t *g) {
   g->lt_n = 0;
   g->lt_over_ms = 0;
   if (any) bulk_kick(g);
+}
+
+/* ---- the version of a primary that is in memory and that the store did not take (a write error, a full store): written again after 1, 2, 4 ... 60 seconds, from memory, without the loader.  Until then the zone
+ * answers from memory, and a restart answers with what was stored before (the older version, or the copy of the secondary it was).  After a write that failed none is made for a second, whatever number of zones
+ * waits, and none while the store is full (db_store_full(): the room that comes back wakes this thread).  A zone that finds no place in the list is fetched from the database again (the scan) once a write works.
+ * With the store there are no builders: the list is the ingest thread's. ---- */
+#define ING_AGAIN_MAX 4096
+struct ing_again {
+  char view[KARIDNS_VIEW_NAME_MAX], zone[DNS_NAME_TEXT_SIZE];
+  uint8_t digest[KDB_DIGEST_LEN];
+  db_stamp_t st;                                         /* the stamp of the record the version is for (st_valid) */
+  int64_t at_ms;
+  uint32_t serial;
+  bool st_valid;
+  uint8_t tries;
+};
+static struct {
+  struct ing_again *a;
+  uint32_t n, cap;
+  bool over;                                             /* a zone found no place */
+  bool said;                                             /* a failure was logged: its end is too */
+  int64_t pause_ms;                                      /* no write before */
+  uint64_t done;                                         /* the zones written since the list was empty */
+  _Atomic int64_t said_ms;
+} g_again;
+static int64_t again_delay(unsigned tries) { return tries >= 6 ? ING_LATER_MAX_MS : (int64_t)ING_LATER_MS << tries; }
+static void again_say(const char *view, const char *zone, int err) {
+  if (!dns_said_once_per(&g_again.said_ms, dns_mono_ms(), 60000)) return;
+  g_again.said = true;
+  syslog(LOG_WARNING, "[Store] %u zone(s) are served from memory in a version that the store could not take (zone '%s', view '%s': %s): it is written again, after 1 to 60 seconds each and not while the store is full; a "
+         "restart before that answers with what was stored before", g_again.n, zone, view, strerror(-err));
+}
+static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
+  if (!dbdir() || g_ing.nbuilders) return;
+  int pe = cr == 0 ? dbreg_commit_put_err() : -ENOMEM;   /* (no memory after the store may have taken the version: the registry is looked at again) */
+  if (pe == 0 && db_store_full()) {                      /* (a full store takes the record without the image, and calls it no error) */
+    dbdir_rec_t r;
+    if (dbdir()->rec_get(j->view_name, j->zone, &r) && r.state != STORE_STATE_STORED) pe = -ENOSPC;
+  }
+  uint32_t k = 0;
+  while (k < g_again.n && (strcasecmp(g_again.a[k].zone, j->zone) != 0 || strcasecmp(g_again.a[k].view, j->view_name) != 0)) k++;
+  if (pe == 0 && k == g_again.n) return;
+  if (pe == -ECANCELED) return;
+  const int64_t now = dns_mono_ms();
+  if (k == g_again.n) {
+    if (g_again.n == g_again.cap) {
+      const uint32_t nc = g_again.cap ? g_again.cap * 2 : 16;
+      struct ing_again *na = g_again.cap >= ING_AGAIN_MAX ? NULL : realloc(g_again.a, nc * sizeof(*na));
+      if (!na) {
+        g_again.over = true;
+        if (g_again.n == 0 && g_ing.lt_over_ms == 0) g_ing.lt_over_ms = now + ING_LATER_MAX_MS;      /* (no write is waited for) */
+        return;
+      }
+      g_again.a = na;
+      g_again.cap = nc;
+    }
+    g_again.n++;
+    g_again.a[k].tries = 0;
+    g_again.a[k].at_ms = now + again_delay(0);
+    snprintf(g_again.a[k].view, sizeof(g_again.a[k].view), "%s", j->view_name);
+    snprintf(g_again.a[k].zone, sizeof(g_again.a[k].zone), "%s", j->zone);
+  }
+  struct ing_again *const it = &g_again.a[k];
+  if (pe == 0) it->at_ms = now;                          /* (a newer version of a zone that waited was taken: its end is looked after) */
+  it->serial = serial;
+  memcpy(it->digest, j->digest, sizeof(it->digest));
+  it->st_valid = j->fetch_id && j->iv_st_valid;
+  it->st.gen = j->iv_st_gen;
+  it->st.time = j->iv_st_time;
+  if (pe != 0 && cr == 0) again_say(it->view, it->zone, pe);
+}
+/* milliseconds to the next write, 0: now; -1: none */
+static int64_t again_wait(void) {
+  if (g_again.n == 0 || db_store_full()) return -1;
+  int64_t at = INT64_MAX;
+  for (uint32_t k = 0; k < g_again.n; k++)
+    if (g_again.a[k].at_ms < at) at = g_again.a[k].at_ms;
+  if (at < g_again.pause_ms) at = g_again.pause_ms;
+  const int64_t d = at - dns_mono_ms();
+  return d > 0 ? d : 0;
+}
+/* at most one write */
+static void again_run(ing_t *g) {
+  if (!dbdir() || again_wait() != 0) return;
+  uint32_t b = 0;
+  for (uint32_t k = 1; k < g_again.n; k++)
+    if (g_again.a[k].at_ms < g_again.a[b].at_ms) b = k;
+  struct ing_again *const it = &g_again.a[b];
+  zone_db_entry_t *const e = dbreg_lookup_entry(it->view, it->zone);
+  int err = 0, rc = DBREG_AGAIN_NONE;
+  if (e) {
+    const bool sec = e->is_secondary;
+    int64_t sid = 0;
+    uint32_t sr = 0;
+    if (!sec && dbreg_zone_version(it->view, it->zone, &sid, &sr)) db_store_commit_stage_entry(it->view, it->zone, e, sid, it->serial, it->digest);      /* (the image is written before the records lock, as by job_execute()) */
+    const int gd = db_store_commit_begin(it->view, it->zone, it->st_valid ? &it->st : NULL);
+    if (gd == DBC_OK) rc = dbreg_store_again(it->view, it->zone, it->serial, it->digest, &err);
+    db_store_commit_end();
+    if (gd == DBC_STALE && !sec) {           /* (the database changed the zone since: the version that is asked for takes this place, again_note()) */
+      it->at_ms = dns_mono_ms() + ING_LATER_MAX_MS;
+      return;
+    }
+  }
+  if (rc == DBREG_AGAIN_LATER) {
+    if (it->tries < 255) it->tries++;
+    it->at_ms = dns_mono_ms() + again_delay(it->tries);
+    g_again.pause_ms = dns_mono_ms() + ING_LATER_MS;
+    again_say(it->view, it->zone, err);
+    return;
+  }
+  if (rc == DBREG_AGAIN_DONE) {
+    g_again.done++;
+    logev_post(LOGC_DATABASE, 1, NULL, 0, "[Store] zone '%s' (view '%s'), serial %u: the store has the version now, %u write(s) after the first", it->zone, it->view, it->serial, it->tries + 1u);
+    if (!dbreg_lookup_entry(it->view, it->zone)) (void)db_store_bring(it->view, it->zone, false);      /* (it was in memory, and is again; not now: the next query attaches it) */
+    if (g_again.over) {
+      g_again.over = false;
+      bulk_kick(g);
+    }
+  }
+  const uint32_t last = --g_again.n;
+  if (b != last) g_again.a[b] = g_again.a[last];
+  if (last == 0) {
+    if (g_again.said) syslog(LOG_NOTICE, "[Store] no zone waits for the store any more: %llu version(s) that it could not take before were written", (unsigned long long)g_again.done);
+    g_again.said = false;
+    g_again.done = 0;
+  }
 }
 
 /* what an entry became, in the numbers of the batch (BATCH_RESULT, dbstatus); true: a body is wanted.  The same rules for the entries of the pages of a pass, which the reconcile thread counts (db_recon_note()) */
@@ -6112,7 +6241,10 @@ static bool xr_restore(const xr_job_t *q) {             /* true: the zone has it
   uint64_t identity = 0;
   if (!xfr_store_db_copy(q->view, q->zone, &kind, &settings, &identity)) return false;    /* (gone or made KNOWN meanwhile) */
   int64_t sid = 0;
-  if (!db_store_copy_sid(q->view, q->zone, &sid, NULL) ||      /* (a record without an image: a secondary's, or of a secondary that is to become a primary and whose body is not stored yet) */
+  bool image = false;
+  const int need = db_store_copy_need(q->view, q->zone, &sid, &image);
+  if (need < 0) return false;                            /* (the record cannot be read: the copy stays) */
+  if (need == 0 ||      /* (a record without an image: a secondary's, or of a secondary that is to become a primary and whose body is not stored yet) */
       xfr_identity(kind, q->zone, q->view, NULL, sid) != identity) {
     xfr_store_db_copy_drop(q->view, q->zone, identity);
     g_xr_dropped++;
@@ -6362,6 +6494,8 @@ static void *ingest_thread(void *arg) {
       wait_ms = ING_WQ_TICK_MS;                          /* 0.7: names are remembered as shed: look again soon, to forget them when this thread has caught up (shed_release_check()) */
     const int64_t lw = later_wait(g);                    /* (a place or the bucket may be what it waits for: not more often than the other requests that wait) */
     if (lw >= 0 && (wait_ms < 0 || wait_ms > lw)) wait_ms = lw > 50 ? lw : 50;
+    const int64_t aw = again_wait();                     /* (a version that the store did not take is written again) */
+    if (aw >= 0 && (wait_ms < 0 || wait_ms > aw)) wait_ms = aw;
     if (g->hold && (wait_ms < 0 || wait_ms > 50)) wait_ms = 50;           /* warm-before-serve: look at the warm-up and the time often */
     if (g->cur || g->fcur) {                                               /* D-L4: a zone is open on a stream: look at its stall clock (zone_stall_check()) */
       int64_t tick = atomic_load_explicit(&g_ing_zone_stall_ms, memory_order_relaxed) / 10;
@@ -6445,6 +6579,7 @@ static void *ingest_thread(void *arg) {
     if (g->inv_active) pump_inventory(g);
     zone_stall_check(g);
     if (g->need_cleanup) cleanup_stream_state(g);
+    again_run(g);
     maybe_apply_delta(g);
     if (g->nwarm > 0 || g->fmore || g->nwq > 0 || g->nlq > 0 || g->bg_on || later_wait(g) == 0 || park_fetch_pending()) fetch_issue(g);
     shed_release_check(g);

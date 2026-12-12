@@ -4254,6 +4254,8 @@ static void heap_elem_leave_locked(dbreg_view_t *rv, const char *view, dbreg_zon
 /* The commit of an install or an attach of a store zone.  -2: the store did not take the zone (the caller registers it as a zone of the heap directory); -1 as dbreg_commit().
  * `*cold`: the zone was written to the store and is not kept in memory (the entry is freed here: a first fill that is over the limit).
  * locked: the caller holds the registry's lock, keeps it when this returns, and calls commit_post_run(post) after it has released it (an attach: dbreg_attach_store(), dbreg_attach_store_n()). */
+/* why the store does not have the version of this thread's last dbreg_commit() of a primary (dbreg_commit_put_err()) */
+static _Thread_local int t_commit_put_err;
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int dbreg_test_store_nomem;
 #define COMMIT_STORE_NOMEM() (atomic_load_explicit(&dbreg_test_store_nomem, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&dbreg_test_store_nomem, 1, memory_order_relaxed) > 0)
@@ -4273,6 +4275,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     if (!offered) {
         had_rec = ops->rec_get(view, name, &prev) && (prev.state == 2 /* STORE_STATE_STORED */ || prev.serial != 0);      /* (a record of the reconcile that no version came for yet is no version: a first fill is no change, no NOTIFY) */
         int pr = ops->put(view, name, entry, source_id, serial, digest, ops->settings_id(store_entry_settings(entry)), &zid);
+        t_commit_put_err = pr;
         if (pr != 0) {
             pthread_mutex_lock(&g_zone_db_rebuild_lock);
             dbreg_view_t *prv = dbreg_view_get(view, false);
@@ -4454,6 +4457,7 @@ _Atomic int dbreg_test_commit_nomem;
 static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                           uint32_t serial, const uint8_t digest[32], bool *shadowed, const zone_db_entry_t *handover, uint64_t expect) {
     bool store_retried = false;
+    t_commit_put_err = 0;
 retry_store:
     if (dbdir() && store_zone_entry(entry)) {
         /* the zone goes to the store unless a zone of the heap directory has this name already (one that the store could not take earlier): that one stays as it is */
@@ -4468,9 +4472,25 @@ retry_store:
         if (!room) lz->flags &= (uint16_t)~ZDIR_F_BUSY;
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         if (!room) return -1;                                       /* (nothing changed: the secondary goes on) */
+        if (legacy) t_commit_put_err = -EAGAIN;                     /* (an update in place of a zone that is not one of the store yet: dbreg_store_again() makes it one) */
         if (!legacy) {
             int sr = dbreg_commit_store(view, name, entry, created, source_id, serial, digest, shadowed, NULL, false, NULL, NULL);
-            if (sr == 0 && was_sec) dbreg_db_secondary_gone();       /* (the GC of its copy: the primary is stored) */
+            if (sr == 0 && was_sec) {
+                dbdir_rec_t nr;
+                if (dbdir()->rec_get(view, name, &nr) && nr.state == 2 /* STORE_STATE_STORED */) {
+                    dbreg_db_secondary_gone();                       /* (the GC of its copy: the primary is stored) */
+                } else {                                             /* (a full store kept the record without the image: the new version is in memory alone, and stays there until it is written, dbreg_store_again()) */
+                    t_commit_put_err = -ENOSPC;
+                    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+                    dbreg_view_t *pv = dbreg_view_get(view, false);
+                    dbreg_zone_t *pz = pv ? dbreg_find(pv, name, zdir_name_hash(name)) : NULL;
+                    if (pz && (pz->kind & ZDIR_K_STORED) && zdir_entry(pz) == entry) {
+                        pz->flags |= ZDIR_F_PIN;
+                        pin_charge_set_locked(pz, entry);
+                    }
+                    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+                }
+            }
             if (sr != -2) return sr;
 #ifdef KARIDNS_UNIT_TEST
             if (dbreg_test_store_fallback_hook) dbreg_test_store_fallback_hook(view, name);       /* (the window before the lock below: an attach or a detach of a test) */
@@ -4670,6 +4690,69 @@ out:
     if (gone_sec) dbreg_db_secondary_gone();
     if (shadowed) *shadowed = sh;
     if (created && atomic_load_explicit(&g_cache_limit, memory_order_relaxed)) cache_peak_note();
+    return rc;
+}
+
+int dbreg_commit_put_err(void) { return t_commit_put_err; }
+
+/* The version of a primary of the database that is in memory and that the store could not take is written again (the ingest thread, between db_store_commit_begin() and _end(), dns_db_ingest.c again_run()).  Once it
+ * is stored the zone is one of the store as any other: the pin of a zone of the store goes; a zone that the failed write left in the heap directory leaves it (it answers until the delta, then the store does).  The
+ * same for a secondary whose place a primary could not take for lack of memory after the store took the primary's version: nothing is written, the secondary leaves.  The secondary's copy goes with the GC. */
+int dbreg_store_again(const char *view, const char *name, uint32_t serial, const uint8_t digest[32], int *err) {
+    const dbdir_ops_t *ops = dbdir();
+    zone_db_entry_t *e = NULL;
+    int64_t source_id = 0;
+    uint64_t order = 0;
+    uint32_t zid = ZREF_NOZID;
+    bool sec = false;
+    dbdir_rec_t r;
+    *err = 0;
+    if (!ops) return DBREG_AGAIN_NONE;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    dbreg_view_t *rv = dbreg_view_get(view, false);
+    dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    e = z ? zdir_entry(z) : NULL;
+    if (e) {
+        sec = dbreg_entry_is_db_secondary(e) && !(z->kind & ZDIR_K_STORED);
+        order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);       /* (before `updated`: an UPDATE after this look changes it) */
+        if (!sec && (!store_zone_entry(e) || zdir_serial(z) != serial || !z->digest || memcmp(z->digest, digest, 32) != 0 || atomic_load_explicit(&e->updated, memory_order_relaxed))) e = NULL;
+    }
+    if (e) {
+        source_id = z->source_id;
+        atomic_fetch_add_explicit(&e->snapshot_refs, 1, memory_order_relaxed);       /* (held: a delete of the zone may come while the store writes) */
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (!e) return DBREG_AGAIN_NONE;                          /* (gone, another version, or changed by an UPDATE: only the memory has that, as ever) */
+    if (!sec) *err = ops->put(view, name, e, source_id, serial, digest, ops->settings_id(store_entry_settings(e)), &zid);
+    if (*err == 0 && !(ops->rec_get(view, name, &r) && r.state == 2 /* STORE_STATE_STORED */ && r.serial == serial)) *err = sec ? -ENOENT : -ENOSPC;      /* (a full store keeps the record without the image) */
+    int rc = DBREG_AGAIN_LATER;
+    if (*err != 0) {
+        if (sec || *err == -ENOTSUP || *err == -ECANCELED || *err == -EINVAL || *err == -ENODEV) rc = DBREG_AGAIN_NONE;       /* (not a version the store can hold, or not the one it wants) */
+        zone_entry_unref(e);
+        return rc;
+    }
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    rv = dbreg_view_get(view, false);
+    z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    if (!z || zdir_entry(z) != e) {
+        rc = DBREG_AGAIN_DONE;                                /* (it left meanwhile) */
+    } else if (z->kind & ZDIR_K_STORED) {
+        const zone_ext_shared_t *sh = store_entry_settings(e);
+        if (!sh || sh->ext.cache_mode != 1) z->flags &= (uint16_t)~ZDIR_F_PIN;        /* (the pin of the failed write; the one of the settings stays) */
+        pin_charge_set_locked(z, e);
+        rc = DBREG_AGAIN_DONE;
+    } else if (!dbreg_queue_reserve(&rv->removes, rv->n_removes, &rv->cap_removes)) {
+        *err = -ENOMEM;
+    } else if (!sec && !commit_close_old(e, order)) {
+        *err = -EBUSY;                                        /* (an UPDATE is at it: it would be lost with the entry) */
+    } else {
+        sold_drop_name_locked(rv, name);
+        heap_elem_leave_locked(rv, view, z);
+        rc = DBREG_AGAIN_DONE;
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (rc == DBREG_AGAIN_DONE) dbreg_db_secondary_gone();
+    zone_entry_unref(e);
     return rc;
 }
 

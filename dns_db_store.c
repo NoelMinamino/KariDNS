@@ -600,9 +600,9 @@ static void store_log_cb(void *ctx, int level, const char *msg) {
 static void note_error(const char *what, const char *zone, int rc) {
   atomic_fetch_add(&G.wt_errors, 1);
   int64_t now = dns_mono_ns();
-  if (now - atomic_load_explicit(&G.last_err_log_ns, memory_order_relaxed) > 5000000000ll) {          /* (at most one line in five seconds: a full disk fails every zone) */
+  if (now - atomic_load_explicit(&G.last_err_log_ns, memory_order_relaxed) > 60000000000ll) {         /* (at most one line a minute: a full disk fails every zone, and the writes are made again) */
     atomic_store_explicit(&G.last_err_log_ns, now, memory_order_relaxed);
-    syslog(LOG_ERR, "[Store] %s of zone '%s' failed: %s; the zone is served from memory and read from the database again when it is asked for", what, zone, strerror(rc < 0 ? -rc : rc));
+    syslog(LOG_ERR, "[Store] %s of zone '%s' failed: %s; the zone is served from memory", what, zone, strerror(rc < 0 ? -rc : rc));
   }
 }
 
@@ -997,21 +997,23 @@ bool db_store_name_ok(const char *zone) {
   return zone && store_name(zone, n, sizeof(n), &len);
 }
 /* 4.4: the reconcile's memory of a secondary of the database view (recon_meta(): KNOWN, STORE_F_NONSTORE, the domains.id); the restore of a copy takes the domain id from it */
-bool db_store_copy_sid(const char *view, const char *zone, int64_t *sid, bool *np) {
+int db_store_copy_need(const char *view, const char *zone, int64_t *sid, bool *image) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   char n[STORE_NAME_MAX + 2];
   size_t len;
-  if (!st || !view || !store_name(zone, n, sizeof(n), &len)) return false;
+  if (!st || !view || !store_name(zone, n, sizeof(n), &len)) return 0;
   const int vid = store_view_id(st, view);
-  if (vid < 0 || vid == xfr_store_vid()) return false;
+  if (vid < 0 || vid == xfr_store_vid()) return 0;
   store_zone_t z;
   store_read_lock();
   const uint32_t zid = store_find(st, (uint16_t)vid, n, len);
-  const bool ok = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && ((z.flags & STORE_F_NONSTORE) || z.state == STORE_STATE_KNOWN) && z.source_id != 0;
+  const int r = zid != STORE_NONE ? store_zone_get(st, zid, &z) : -ENOENT;
   store_read_unlock();
-  if (ok && sid) *sid = z.source_id;
-  if (ok && np) *np = (z.flags & STORE_F_NONSTORE) != 0;
-  return ok;
+  if (r != 0) return r == -ENOENT ? 0 : -1;
+  if (!((z.flags & STORE_F_NONSTORE) || z.state == STORE_STATE_KNOWN) || z.source_id == 0) return 0;
+  *sid = z.source_id;
+  *image = z.state == STORE_STATE_STORED;
+  return 1;
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -5022,9 +5024,10 @@ bool db_store_zone_wanted(const char *view, const char *zone) {
  *                                 when that write failed.  A restart: with C, C is restored; without C, P is a primary again (db_store_handover_undo()) and its change is made again
  *   P KNOWN  + STORE_F_NONSTORE   (db_store_handover_done(), after a write of C that worked) the memory of a secondary.  A restart restores C
  *
- * And back (SLAVE -> NATIVE): P becomes KNOWN with no flag (recon_decide_locked()), and C stays: the secondary goes on answering, also after a restart (db_store_copy_sid()), until the body of the primary is in P.
+ * And back (SLAVE -> NATIVE): P becomes KNOWN with no flag (recon_decide_locked()), and C stays: the secondary goes on answering, also after a restart (db_store_copy_need()), until the body of the primary is in P.
  * P STORED is the newer data then: the secondary leaves the registry with that commit (dbreg_commit_store()), and C goes (dns_xfr_store.c db_copy_current()).  So one rule for both ways: a restart answers from P
- * when it is STORED without STORE_F_NONSTORE, else from C, and neither goes before the other is stored.
+ * when it is STORED without STORE_F_NONSTORE, else from C, and neither goes before the other is stored.  A write of P that fails is made again (dns_db_ingest.c again_run()); C stays until it works, whatever
+ * deletes copies: the GC, and the end of a transfer whose entry was replaced meanwhile (dns_xfr_store.c db_copy_wanted()).
  *
  * A write that fails leaves the state before it: OPEN: no secondary is made; C: the next refresh writes it (its timers are in memory, no loader is needed); DONE: the write of C after it makes it again, and a restart does. */
 int db_store_handover_state(const char *view, const char *zone) {
