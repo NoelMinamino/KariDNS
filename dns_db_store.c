@@ -513,6 +513,14 @@ void db_signer_count(bool held_mem, bool carried) {
 #ifdef KARIDNS_UNIT_TEST
 void (*db_store_test_commit_hook)(int where, const char *zone);
 _Atomic bool db_store_test_validate_oom;   /* the check of an image at an attach has no memory (zone_image_validate() -2) */
+_Atomic int db_store_test_attach_cause, db_store_test_attach_calls;
+_Atomic int db_store_test_ho_fail[DBHO_N];
+static bool ho_test_fail(int step) {
+  return atomic_load_explicit(&db_store_test_ho_fail[step], memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&db_store_test_ho_fail[step], 1, memory_order_relaxed) > 0;
+}
+#define HO_FAIL(step) ho_test_fail(step)
+#else
+#define HO_FAIL(step) false
 #endif
 store_t *db_store_handle(void) { return atomic_load_explicit(&G.st, memory_order_acquire); }
 void db_store_mem_limit_sync(void) {
@@ -2406,6 +2414,14 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
     b->why = "missing";
     return rc;
   }
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load_explicit(&db_store_test_attach_cause, memory_order_relaxed) != 0) {
+    atomic_fetch_add_explicit(&db_store_test_attach_calls, 1, memory_order_relaxed);
+    b->cause = atomic_load_explicit(&db_store_test_attach_cause, memory_order_relaxed);
+    b->why = "test";
+    return rc;
+  }
+#endif
   static _Thread_local unsigned bld_n;
   const bool btimed = !wview && (bld_n++ % VAL_SAMPLE) == 0;
   const int64_t tb0 = btimed ? dns_mono_ns() : 0;
@@ -4918,7 +4934,7 @@ bool db_store_secondary_done(const char *view, const char *zone, const db_stamp_
     m.stamp_gen = z.stamp_gen;
     m.stamp_time = z.stamp_time;
     m.flags = same ? STORE_F_NONSTORE : 0;
-    r = store_set_known(st, (uint16_t)vid, name, nlen, &m, &zid);
+    r = HO_FAIL(DBHO_DONE) ? -EIO : store_set_known(st, (uint16_t)vid, name, nlen, &m, &zid);
     if (r >= 0) {
       rc_lock();
       if (same) (void)bits_set(&RC.np_done, zid);           /* (its settings have just been read: the scan does not ask for them once more) */

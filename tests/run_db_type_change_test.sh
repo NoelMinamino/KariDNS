@@ -140,6 +140,11 @@ only() {   # only ZONE TEXT ADDRESS... : the answers seen were these addresses a
     else fail "$o_z $o_t: $o_bad of $o_n answers are not $* ($o_all)"; slog "$o_z"; fi
     : > "$T/seen.$o_z"
 }
+# no_way_back ZONE OLD NEW: once NEW was seen, OLD is not seen again (asked before only(), which empties the list)
+no_way_back() {
+    if awk -v o="$2" -v n="$3" '$1 == n { s = 1 } $1 == o && s { b++ } END { exit b > 0 }' "$T/seen.$1"; then pass "$1: $2 does not come back after $3"
+    else fail "$1: $2 came back after $3: $(uniq -c "$T/seen.$1" | awk '{ printf "%s x%s ", $2, $1 }')"; fi
+}
 
 # ================================================================ 1. the store has the zones, none is in memory
 echo "== 1. five NATIVE zones in the store; the server is started again, only par.test is asked for"
@@ -173,6 +178,7 @@ watch 8 c1.test k1.par.test r1.test c2.test
 only c1.test "answers with its data after the change (masters down)" 192.0.2.60
 only k1.par.test "answers with its data after the change (below par.test, masters down)" 192.0.2.60
 only r1.test "answers as the primary it was (domains.master is NULL: refused)" 192.0.2.60
+no_way_back c2.test 192.0.2.60 192.0.2.61
 only c2.test "answers with its data, then with the masters'" 192.0.2.60 192.0.2.61
 for z in c1.test k1.par.test; do
     kari_wait_log "$T/s.log" "zone '$z.*becomes a secondary: it answers with the data it had as a primary (serial 2026010110)" 5 && pass "$z is a secondary with the primary's data" \

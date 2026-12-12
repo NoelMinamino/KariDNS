@@ -90,6 +90,7 @@ void (*_Atomic xfr_store_test_restore_hook)(zone_db_entry_t *e);
 const char *_Atomic xfr_store_test_read_enomem;
 void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow_ms, ms, memory_order_relaxed); }
 void (*_Atomic xfr_store_test_pass_hook)(void);
+_Atomic int xfr_store_test_put_fail;
 #endif
 
 int xfr_store_vid(void) { return atomic_load_explicit(&X.vid, memory_order_acquire); }
@@ -505,6 +506,10 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
   if ((uint64_t)p.v->image->total_size > 0x7fffffffu) r = -EFBIG;
   else {
     uint32_t zid = STORE_NONE;
+#ifdef KARIDNS_UNIT_TEST
+    if (atomic_load_explicit(&xfr_store_test_put_fail, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&xfr_store_test_put_fail, 1, memory_order_relaxed) > 0) r = -ENOSPC;
+    else
+#endif
     r = store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
     if (r == 0) zs_add(zid);
   }

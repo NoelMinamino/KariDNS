@@ -232,6 +232,11 @@ int db_store_bring(const char *view, const char *zone);
 bool db_store_secondary_done(const char *view, const char *zone, const db_stamp_t *want);
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
+/* the writes of the record of a primary that becomes a secondary: so many of the next ones of a step fail (-EIO).  OPEN: the record is marked before the commit; DONE: it becomes the memory of a secondary; UNDO: it is a primary's again */
+enum { DBHO_OPEN = 0, DBHO_DONE, DBHO_UNDO, DBHO_N };
+extern _Atomic int db_store_test_ho_fail[DBHO_N];
+/* every attach by a store thread or the ingest thread fails with this cause (STORE_ATT_ERR_*; 0: off), and is counted */
+extern _Atomic int db_store_test_attach_cause, db_store_test_attach_calls;
 extern void (*db_store_test_commit_hook)(int where, const char *zone);
 /* a thread of the test takes the records lock and keeps it until the test releases it (CI flake row 53: a staged commit that finds the lock taken for more than REC_STAGE_WAIT_MS gives its stage up); _start returns when it holds it, _release_join lets it go and joins it */
 void db_store_test_rec_hold_start(void);

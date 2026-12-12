@@ -4410,6 +4410,12 @@ static bool commit_close_old(zone_db_entry_t *oe, uint64_t expect) {
     return true;
 }
 
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int dbreg_test_commit_nomem;
+#define COMMIT_NOMEM() (atomic_load_explicit(&dbreg_test_commit_nomem, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&dbreg_test_commit_nomem, 1, memory_order_relaxed) > 0)
+#else
+#define COMMIT_NOMEM() false
+#endif
 static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                           uint32_t serial, const uint8_t digest[32], bool *shadowed, const zone_db_entry_t *handover, uint64_t expect) {
     bool store_retried = false;
@@ -4512,7 +4518,7 @@ retry_store:
     bool in_index = created && !fresh && zdir_lookup(dbreg_active_dir_locked(view), z->name) == z;
     bool queue_add = created && !sh && !in_index && !(z->flags & ZDIR_F_QUEUED);
     uint8_t *new_digest = NULL;                                     /* the block of the digest: a zone that has none gets one */
-    if ((replace && !(gent = malloc(sizeof(*gent)))) || (queue_add && !dbreg_queue_reserve(&rv->adds, rv->n_adds, &rv->cap_adds)) ||
+    if (COMMIT_NOMEM() || (replace && !(gent = malloc(sizeof(*gent)))) || (queue_add && !dbreg_queue_reserve(&rv->adds, rv->n_adds, &rv->cap_adds)) ||
         (sold && !sold_reserve(rv)) || (!z->digest && !(new_digest = malloc(32)))) {
         if (fresh) {                                                /* (an element of the store that was to be replaced is still the registry's: nothing changed) */
             dbreg_unlink(rv, z);
