@@ -289,6 +289,7 @@ static struct {
   _Atomic bool nondb_writers;           /* 0.7: the configuration has secondary zones whose copies the store keeps: a first fill stays logged (db_recon_begin()) */
   _Atomic int64_t bulk_early_ms;        /* 0.7 first-fill latency: when the unlogged fill was begun at the start, before any pass (bulk_begin_early()); 0: not begun so, or a pass has begun since */
   _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, or before every view had one, the first since the last time every view had a complete one, or the last that brought a view further (db_recon_end(), bulk_end_check()); 0: none did */
+  _Atomic uint32_t bulk_seen_ended, bulk_seen_pend;      /* ... of this fill: the views whose first pass ended, and dir_pending at the end of the last pass (db_recon_end()); 0 when a fill begins */
   _Atomic uint32_t dir_pending;         /* 0.7 fix 8: the views whose list of zones (the name index) is not complete: no valid cursor at the start, and no complete pass since; bit = the view's id in the store */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
@@ -2166,10 +2167,7 @@ static void bulk_end_check(store_t *st) {
   }
   db_recon_status_t r;
   db_recon_status(&r);
-  if (how == 1 && r.active) {                                /* (the next pass) */
-    armed = false;
-    return;
-  }
+  if (how == 1 && r.active) return;                          /* (the next pass; what was seen before it counts: while a name cannot be read and the database is written all the time a pass follows the other, with less than the time of two looks between them) */
   bool scan_on = false;
   const uint64_t idle = db_ingest_fill_scan(&scan_on);     /* (not `since the passes ended': the scan of a small database was over before this saw the end, and with one refused zone the fill never ended) */
   if (!armed) {
@@ -4477,7 +4475,11 @@ bool db_recon_begin(const char *view, uint64_t estimate, bool force, char *why, 
   bool unlogged = store_bulk(st) != 0;
   if (!unlogged && want > have && have == 0) {
     if (atomic_load_explicit(&G.nondb_writers, memory_order_relaxed)) syslog(LOG_INFO, "[Store] view '%s': the first fill keeps its journal: secondary zones of the configuration keep their copies in the store", view);
-    else unlogged = store_bulk_begin(st) == 0;
+    else if (store_bulk_begin(st) == 0) {
+      unlogged = true;
+      atomic_store_explicit(&G.bulk_seen_ended, 0, memory_order_relaxed);
+      atomic_store_explicit(&G.bulk_seen_pend, 0, memory_order_relaxed);
+    }
   }
   if (unlogged) {
     store_bulk_phase(st, STORE_BULK_PASS);
@@ -4736,11 +4738,11 @@ done:;
   if (passed) atomic_store_explicit(&G.bulk_short_ms, 0, memory_order_relaxed);
   else if (store_bulk(st) == 1) {
     /* (the minute begins anew when a view's first pass ended, or a view had its first complete one: the next view may be listed only now.  Not at every pass: while a name cannot be read there is one at every change) */
-    static uint32_t ended, pend0;                           /* (the ends of the passes come one after the other) */
+    const uint32_t ended = atomic_load_explicit(&G.bulk_seen_ended, memory_order_relaxed), pend0 = atomic_load_explicit(&G.bulk_seen_pend, memory_order_relaxed);      /* (the ends of the passes come one after the other) */
     const uint32_t pend = atomic_load_explicit(&G.dir_pending, memory_order_acquire), me = vid >= 0 && vid < 32 ? 1u << vid : 0;
     if (atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) == 0 || (me & ~ended) || (pend0 & ~pend)) atomic_store_explicit(&G.bulk_short_ms, dns_mono_ns() / 1000000, memory_order_relaxed);
-    ended |= me;
-    pend0 = pend;
+    atomic_store_explicit(&G.bulk_seen_ended, ended | me, memory_order_relaxed);
+    atomic_store_explicit(&G.bulk_seen_pend, pend, memory_order_relaxed);
   }
   rc_lock();
   RC.active = false;
