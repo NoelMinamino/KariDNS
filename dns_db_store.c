@@ -4046,6 +4046,8 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     const bool known = rs.state == STORE_STATE_KNOWN, stale = (rs.flags & STORE_F_STALE) != 0, rej = (rs.flags & STORE_F_REJECTED_NEW) != 0;
     const bool kind_eq = ((rs.flags & STORE_F_NONSTORE) != 0) == np;
     const bool stamp_eq = e->stamped && rs.stamp_gen == e->gen && rs.stamp_time == e->time;
+    /* the version of the record: the same stamp, or for an entry without one (a plain pass: no karidns_zone_state, or no change log) the serial of an image the record has */
+    const bool same = e->stamped ? stamp_eq : (e->has_serial && rs.state == STORE_STATE_STORED && rs.serial == e->serial);
     const bool held = (rs.flags & STORE_F_SIGNER_HELD) != 0;
     if (t_pass_apply && lk_has(zid)) {                      /* the record is what a lookup's answer made during this pass: newer than this entry's page, which stays unapplied */
       res = DBR_SAME;
@@ -4067,19 +4069,21 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
        * batch lets go of it otherwise (db_recon_held_carry_end(): the scan then asks for the body, which is read as it is). */
       if (!stamp_eq) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW);
       res = DBR_HELD;
-    } else if (e->hold && !e->force && !(stamp_eq && !held) && recon_hold_keeps(view, dname, &rs, &mem)) {
+    } else if (e->hold && !e->force && !(same && !held) && recon_hold_keeps(view, dname, &rs, &mem)) {
       /* signer-wait (KDB_EF_HOLD): a signed version keeps serving, the image or the version in memory (whatever the record says: a KNOWN record whose image the scrub, the cleaner or a degraded
        * store took while the zone is in memory, a STALE record whose newer body is not here yet, a refused version).  Another version is recorded (its stamp, STORE_F_SIGNER_HELD; the stale or refused
        * mark is for a stamp the record no longer has) but not asked for, and the version in memory is held there (dbreg_signer_hold(): not taken out, and the scan and a fetch do not replace it): the
        * loader sends the zone again without the flag when the signer has signed it (a reload) or the zone is no longer the signer's, and a loader that connects again keeps the holds until its
        * first batch has said which zones still wait (0.7, db_recon_held_carry(): the database's signer state decides, the others are read as they are).  The same version as the record's (not
-       * held) is nothing to wait for: the branches below. */
-      if (!(held && stamp_eq)) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW);
+       * held) is nothing to wait for: the branches below.  A held record that the hold names again is not written: the same stamp, or an entry without one (a source without a change log
+       * lists every zone at every change, and its pass names the waiting zones each time: a stamp of 0 was written, and a journal record made and the counters moved, at every pass). */
+      const bool again = held && (stamp_eq || !e->stamped);
+      if (!again) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW);
       res = DBR_HELD;
       if (r == 0) {
         if (held) sig_carry_note(zid);                     /* (a hold of before the start that this loader says again) */
         sig_held_mark(zid);
-        if (!(held && stamp_eq)) {
+        if (!again) {
           atomic_fetch_add_explicit(&g_sig_held_n, 1, memory_order_relaxed);
           if (rs.state != STORE_STATE_STORED) atomic_fetch_add_explicit(&g_sig_held_mem, 1, memory_order_relaxed);
         }
@@ -4090,7 +4094,8 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
       res = rej ? DBR_KEPT : (known || stale) ? DBR_PENDING : DBR_SAME;
     } else if (!e->force && !e->stamped && e->has_serial && rs.state == STORE_STATE_STORED && rs.serial == e->serial && !held) {
       res = (stale && !rej) ? DBR_PENDING : DBR_SAME;
-    } else if (!e->force && !e->stamped && !e->has_serial && (known || stale) && !rej) {          /* (a zone without a version stamp is always asked for: it already is) */
+    } else if (!e->force && !e->stamped && !e->has_serial && (known || stale) && !rej && !held) {          /* (a zone without a version stamp is always asked for: it already is; a held
+                                                                                                         * one that an entry without the flag releases is the branch below, which lets the hold go) */
       res = DBR_PENDING;
       mark_unsigned = e->hold && !was_unsigned && store_set_flags(st, zid, STORE_F_SIGNER_UNSIGNED, 0) == 0;      /* (held, and nothing signed to keep: see below) */
     } else {

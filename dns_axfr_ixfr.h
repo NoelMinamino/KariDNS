@@ -191,7 +191,8 @@ uint8_t xfr_ext_learn(bool answered_extended, uint8_t answered_version); /* the 
 
 void *axfr_bg_thread_func(void *arg);
 
-void send_axfr_response(int client_fd, const char *qname __attribute__((unused)), uint8_t *req,
+/* the RCODE of the answer it sent (0 for a stream, also one that was cut short), for the response log (review of 2026-12-11) */
+uint8_t send_axfr_response(int client_fd, const char *qname __attribute__((unused)), uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
                         uint8_t *req_mac, size_t req_mac_len,
                         const struct sockaddr_storage *client_addr, socklen_t client_len,

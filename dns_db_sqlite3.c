@@ -1155,6 +1155,8 @@ static int sq_zones_with_keys(db_conn_t *c, db_key_cb cb, void *ud) {
     return keys_loop(c, c->st_keys, cb, ud);
 }
 
+static int sq_changes_max(db_conn_t *c, uint64_t *seq);
+
 static int sq_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb, void *ud, uint64_t *last_seq, bool *gap) {
     const uint64_t after = pos->cursor;                         /* (one writer: seq order is commit order, nothing to carry) */
     if (!c->has_changes) {
@@ -1193,6 +1195,12 @@ static int sq_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
         }
     }
     rearm(st);
+    if (ret == 0 && first && after > 0) {
+        /* no row after the cursor: either the log is at it, or the log is below it (emptied, or a database that is not the one the cursor came from; review of 2026-12-11 R5-2:
+         * as sq_changes_page()) */
+        uint64_t top = 0;
+        if ((ret = sq_changes_max(c, &top)) == 0 && top < after) g = true;
+    }
     if (last_seq) *last_seq = last;
     if (gap) *gap = g;
     if (ret == 0) pos->cursor = last;

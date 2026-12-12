@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #ifdef __FreeBSD__
 #include <sys/capsicum.h>
 #include <sys/param.h>
@@ -44,6 +45,7 @@
 #include "dns_axfr_ixfr.h"
 #include "dns_edns_ecs.h"
 #include "dns_priv_sandbox.h"
+#include "dns_dynamic_update.h"
 #include "dns_log.h"
 #include "dns_log_state.h"
 #include <stdarg.h>
@@ -1869,6 +1871,358 @@ static void test_control_socket_on_signal_fd(void) {
     unlink(sock_path);
     assert(w == cp && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     printf("  -> control socket on fd 15 passed.\n");
+}
+
+/* Review of 2026-12-11, R2-2: the control socket caps its connections (CTRL_CLIENTS_MAX) and pauses on EMFILE / ENFILE.
+ *  A. CTRL_CLIENTS_MAX connections get their challenge; one more is closed at once (EOF, no challenge); once one of them is closed a new one is served.
+ *  B. In a child whose descriptors are all taken (RLIMIT_NOFILE lowered and filled): a connection that waits in the backlog makes accept() fail with
+ *     EMFILE, and the control thread must not spin on the level-triggered listener (the CPU time of the child in 1 s, measured while it waits); once
+ *     descriptors are free again the waiting connection gets its challenge (the listener came back on). */
+/* wait (at most ms) until the datagram queue whose writing end is fd is full: a send of the frame that does not wait fails with EAGAIN / ENOBUFS.
+ * The flood tests start their measurement once the feeders have filled the queue (instead of a fixed sleep).  false: it never was full in time */
+static bool test_wait_queue_full(int fd, const void *frame, size_t len, int ms) {
+    for (int i = 0; i < ms; i++) {
+        if (send(fd, frame, len, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == ENOBUFS)) return true;
+        usleep(1000);
+    }
+    return false;
+}
+
+#ifndef CTRL_CLIENTS_MAX
+#define CTRL_CLIENTS_MAX 64   /* (a build without the cap: the fail-before run) */
+#endif
+static void ctlcap_setup(server_config_t *cfg, zone_db_snapshot_t *snap, view_snapshot_t *view, zone_db_entry_t *z, zone_db_entry_t **ents) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->control.enabled = true;
+    memcpy(cfg->control.secret_decoded, "kari_cap_key_123", 16);
+    cfg->control.secret_decoded_len = 16;
+    memset(z, 0, sizeof(*z));
+    z->domain = "example.com.";
+    z->view_name = "default";
+    ents[0] = z;
+    memset(view, 0, sizeof(*view));
+    view->name = "default";
+    view_set_entries(view, ents, 1);
+    memset(snap, 0, sizeof(*snap));
+    snap->views = view;
+    snap->view_count = 1;
+    atomic_init(&snap->reader_count, 1);
+    atomic_store_explicit(&g_config_db.active, cfg, memory_order_release);
+    atomic_store_explicit(&g_zone_db_active, snap, memory_order_release);
+}
+
+/* connect to the control socket; 1: a CHALLENGE line came, 0: the server closed it without one, -1: nothing within the time-out (or no connection) */
+static int ctlcap_connect(const struct sockaddr_un *sun, int *fd_out) {
+    *fd_out = -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    test_set_io_timeout(fd, 5);
+    if (connect(fd, (const struct sockaddr *)sun, sizeof(*sun)) != 0) { close(fd); return -1; }
+    char b[128];
+    ssize_t n = recv(fd, b, sizeof(b) - 1, 0);
+    if (n == 0) { close(fd); return 0; }
+    if (n < 0) { close(fd); return -1; }
+    b[n] = '\0';
+    *fd_out = fd;
+    return strncmp(b, "CHALLENGE ", 10) == 0 ? 1 : -1;
+}
+
+static void test_control_connection_cap_and_emfile(void) {
+    printf("[TEST] Server Core: R2-2 control connections are capped (%d) and the socket pauses on EMFILE...\n", CTRL_CLIENTS_MAX);
+    server_config_t cfg;
+    zone_db_snapshot_t snap;
+    view_snapshot_t view;
+    zone_db_entry_t z;
+    zone_db_entry_t *ents[1];
+    ctlcap_setup(&cfg, &snap, &view, &z, ents);
+    char sock_path[104];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/karidns_ctlcap_%ld.sock", (long)getpid());
+    unlink(sock_path);
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strlcpy(sun.sun_path, sock_path, sizeof(sun.sun_path));
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(lfd >= 0 && bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) == 0 && listen(lfd, 128) == 0);
+    g_control_sock = lfd;
+    const int saved_nr = g_notify_resp_ipc[0], saved_pc = g_plug_ctrl_fd;
+    g_notify_resp_ipc[0] = -1;
+    g_plug_ctrl_fd = -1;
+    bool saved_drop = atomic_load(&g_privilege_drop_complete);
+    atomic_store(&g_privilege_drop_complete, true);
+
+    /* A. the cap */
+    pthread_t th;
+    assert(pthread_create(&th, NULL, control_thread_func, NULL) == 0);
+    int held[CTRL_CLIENTS_MAX];
+    for (int k = 0; k < CTRL_CLIENTS_MAX; k++) {
+        const int r = ctlcap_connect(&sun, &held[k]);
+        if (r != 1) printf("  [state] connection %d of %d: %d (no challenge)\n", k + 1, CTRL_CLIENTS_MAX, r);
+        assert(r == 1);
+    }
+    for (int k = 0; k < 3; k++) {
+        int fd;
+        const int r = ctlcap_connect(&sun, &fd);
+        if (r != 0) {
+            int alive = 0;                       /* (the held ones the server may have closed meanwhile: the 5 s limit of an unauthenticated client) */
+            for (int h = 0; h < CTRL_CLIENTS_MAX; h++) {
+                struct pollfd p = { .fd = held[h], .events = POLLIN };
+                if (poll(&p, 1, 0) == 0) alive++;
+            }
+            printf("  [state] connection %d beyond the cap: %d (1 = a challenge, -1 = nothing); %d of the %d held connections still open\n", k + 1, r, alive,
+                   CTRL_CLIENTS_MAX);
+        }
+        assert(r == 0);
+        if (fd >= 0) close(fd);
+    }
+    close(held[0]);
+    held[0] = -1;
+    int r = -2, tries = 0;
+    for (; tries < 100; tries++) {                /* (bounded: the server frees the closed one when it reads its end) */
+        int fd;
+        r = ctlcap_connect(&sun, &fd);
+        if (r == 1) { held[0] = fd; break; }
+        if (fd >= 0) close(fd);
+        usleep(50000);
+    }
+    if (r != 1) printf("  [state] no challenge after a held connection was closed (last %d, %d tries)\n", r, tries);
+    assert(r == 1);
+    for (int k = 0; k < CTRL_CLIENTS_MAX; k++) if (held[k] >= 0) close(held[k]);
+    test_stop_thread(th);
+
+    /* B. EMFILE: in a child, whose descriptors can be used up without harm to this process */
+    int ready[2], go[2];
+    assert(pipe(ready) == 0 && pipe(go) == 0);
+    pid_t cp = quiet_fork();
+    assert(cp >= 0);
+    if (cp == 0) {
+        close(ready[0]);
+        close(go[1]);
+        pthread_t cth;
+        atomic_store(&g_control_signals_ready, false);
+        if (pthread_create(&cth, NULL, control_thread_func, NULL) != 0) _exit(6);
+        for (int i = 0; i < 500 && !atomic_load(&g_control_signals_ready); i++) usleep(10000);
+        {                                                /* the control socket is registered after the signals: a connection that gets its challenge says it is */
+            int pfd;
+            if (ctlcap_connect(&sun, &pfd) != 1) _exit(13);
+            close(pfd);
+        }
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(7);
+        rl.rlim_cur = 256;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(8);
+        int fill[256], nfill = 0;
+        while (nfill < 256) {
+            const int d = dup(ready[1]);
+            if (d < 0) break;
+            fill[nfill++] = d;
+        }
+        if (dup(ready[1]) >= 0 || (errno != EMFILE && errno != ENFILE)) _exit(9);   /* (no descriptor is free now) */
+        char c = 'r';
+        if (write(ready[1], &c, 1) != 1) _exit(10);
+        if (read(go[0], &c, 1) != 1) _exit(11);          /* the parent's connection waits in the backlog */
+        struct rusage ru0, ru1;
+        getrusage(RUSAGE_SELF, &ru0);
+        struct timespec ts = { 1, 0 };
+        nanosleep(&ts, NULL);                            /* (a check that something must not happen: its window) */
+        getrusage(RUSAGE_SELF, &ru1);
+        const long cpu_ms = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec + ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) * 1000L +
+                            (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec + ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1000L;
+        for (int k = 0; k < nfill && k < 8; k++) close(fill[k]);   /* descriptors free again: the paused listener takes the connection */
+        if (write(ready[1], &cpu_ms, sizeof(cpu_ms)) != (ssize_t)sizeof(cpu_ms)) _exit(12);
+        sleep(10);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(go[0]);
+    char c = 0;
+    if (read(ready[0], &c, 1) != 1 || c != 'r') {
+        int st = 0;
+        waitpid(cp, &st, 0);
+        printf("  [state] the EMFILE child did not get ready (exit status %d)\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        assert(!"EMFILE child");
+    }
+    int wfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(wfd >= 0);
+    test_set_io_timeout(wfd, 5);
+    assert(connect(wfd, (struct sockaddr *)&sun, sizeof(sun)) == 0);
+    assert(write(go[1], "g", 1) == 1);
+    long cpu_ms = -1;
+    assert(read(ready[0], &cpu_ms, sizeof(cpu_ms)) == (ssize_t)sizeof(cpu_ms));
+    char b[128];
+    const ssize_t n = recv(wfd, b, sizeof(b) - 1, 0);   /* (bounded by the 5 s time-out) */
+    if (n > 0) b[n] = '\0';
+    kill(cp, SIGKILL);
+    int st = 0;
+    waitpid(cp, &st, 0);
+    close(wfd);
+    close(ready[0]);
+    close(go[1]);
+    printf("  -> EMFILE: the child used %ld ms of CPU in the 1 s it had no descriptor; the waiting connection then got %s\n", cpu_ms,
+           n > 0 && strncmp(b, "CHALLENGE ", 10) == 0 ? "its challenge" : "nothing");
+    assert(cpu_ms >= 0 && cpu_ms < 300);                 /* spinning on the listener is about 1000 ms */
+    assert(n > 0 && strncmp(b, "CHALLENGE ", 10) == 0);
+
+    /* C. control_listen_pause() in this process (B ran it in a child that is killed, which writes no coverage): the listener is turned off and a
+     * one-shot timer is set; with a kqueue that does not work the listener stays on (the thread waits 10 ms instead) */
+    {
+        const int pkq = kqueue();
+        assert(pkq >= 0);
+        struct kevent ev;
+        EV_SET(&ev, lfd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+        assert(kevent(pkq, &ev, 1, NULL, 0, NULL) == 0);
+        int pend = socket(AF_UNIX, SOCK_STREAM, 0);           /* a connection waits: the listener would be readable */
+        assert(pend >= 0 && connect(pend, (struct sockaddr *)&sun, sizeof(sun)) == 0);
+        control_listen_pause(pkq, EMFILE);
+        struct kevent out[4];
+        const struct timespec ts = { 2, 0 };
+        const int ne = kevent(pkq, NULL, 0, out, 4, &ts);    /* (bounded: 2 s; the timer is 10 ms) */
+        bool timer = false, readable = false;
+        for (int k = 0; k < ne; k++) {
+            if (out[k].filter == EVFILT_TIMER) timer = true;
+            if (out[k].filter == EVFILT_READ) readable = true;
+        }
+        if (!timer || readable) printf("  [state] after the pause: %d event(s), timer %d, listener readable %d\n", ne, (int)timer, (int)readable);
+        assert(timer && !readable);
+        control_listen_pause(-1, ENFILE);                     /* (no kqueue: the fallback) */
+        close(pend);
+        close(pkq);
+        int afd = accept(lfd, NULL, NULL);                   /* (the waiting connection, so that nothing is left for the next test) */
+        if (afd >= 0) close(afd);
+    }
+
+    atomic_store(&g_privilege_drop_complete, saved_drop);
+    g_notify_resp_ipc[0] = saved_nr;
+    g_plug_ctrl_fd = saved_pc;
+    close(lfd);
+    unlink(sock_path);
+    g_control_sock = -1;
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    atomic_store_explicit(&g_zone_db_active, NULL, memory_order_release);
+    printf("  -> control connection cap and EMFILE pause passed.\n");
+}
+
+/* Review of 2026-12-11, R2-9: answers to NOTIFY (QR=1, opcode 4) come from the network through the workers to the control thread.
+ *  A. udp_one() hands such a datagram on only while a NOTIFY is pending (g_notify_pending_count > 0): with none it is dropped in the worker.
+ *  B. A queue that is never empty (eight threads keep it full, as a flood of forged answers would) does not keep the control thread from its other events:
+ *     a control connection gets its challenge (before: the drain ran until the queue was empty, which it never was). */
+static void r29_answer(uint8_t *m, size_t *len) {
+    udp_ipc_t *ipc = (udp_ipc_t *)(void *)m;
+    memset(ipc, 0, sizeof(*ipc));
+    ipc->addr_len = sizeof(struct sockaddr_in);
+    ipc->client_addr.sin.sin_family = AF_INET;
+    ipc->client_addr.sin.sin_len = sizeof(struct sockaddr_in);
+    ipc->client_addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ipc->client_addr.sin.sin_port = htons(53);
+    uint8_t *d = m + sizeof(udp_ipc_t);
+    static const uint8_t hdr[12] = { 0x12, 0x34, 0xA4, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };   /* QR=1, opcode 4 (NOTIFY), AA; one question */
+    memcpy(d, hdr, sizeof(hdr));
+    static const uint8_t q[] = { 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 6, 0, 1 };   /* example.com. SOA IN */
+    memcpy(d + 12, q, sizeof(q));
+    ipc->payload_len = (uint16_t)(12 + sizeof(q));
+    *len = sizeof(udp_ipc_t) + ipc->payload_len;
+}
+
+#define R29_FEEDERS 8   /* (threads that keep the queue full) */
+static _Atomic bool r29_stop;
+static void *r29_feeder(void *arg) {
+    (void)arg;
+    alignas(udp_ipc_t) uint8_t m[sizeof(udp_ipc_t) + 64];
+    size_t len;
+    r29_answer(m, &len);
+    while (!atomic_load_explicit(&r29_stop, memory_order_acquire))
+        (void)send(g_notify_resp_ipc[1], m, len, 0);   /* (blocking: a place in the queue is taken as soon as the reader frees one) */
+    return NULL;
+}
+
+void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ssize_t payload_received);
+
+static void test_notify_answer_flood(void) {
+    printf("[TEST] Server Core: R2-9 answers to NOTIFY: dropped in the worker unless one is pending; a flood does not hold the control thread...\n");
+    int saved_nr[2] = { g_notify_resp_ipc[0], g_notify_resp_ipc[1] };
+    const int saved_pc = g_plug_ctrl_fd;
+    g_plug_ctrl_fd = -1;
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, g_notify_resp_ipc) == 0);
+    fcntl(g_notify_resp_ipc[0], F_SETFL, fcntl(g_notify_resp_ipc[0], F_GETFL, 0) | O_NONBLOCK);
+
+    /* A. the worker's filter */
+    {
+        worker_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        udp_pass_t w;
+        memset(&w, 0, sizeof(w));
+        w.ctx = &wctx;
+        w.batch = &wctx.batch;
+        alignas(udp_ipc_t) uint8_t m[sizeof(udp_ipc_t) + 64];
+        size_t len;
+        uint8_t got[sizeof(m)];
+        const int pend0 = atomic_load(&g_notify_pending_count);
+        for (int pass = 0; pass < 2; pass++) {
+            atomic_store(&g_notify_pending_count, pass);          /* 0: no NOTIFY pending; 1: one */
+            r29_answer(m, &len);
+            udp_one(&w, (udp_ipc_t *)(void *)m, m + sizeof(udp_ipc_t), (ssize_t)(len - sizeof(udp_ipc_t)));
+            const ssize_t n = recv(g_notify_resp_ipc[0], got, sizeof(got), MSG_DONTWAIT);
+            if (pass == 0 && n >= 0) printf("  [state] an answer to a NOTIFY was handed on with none pending (%zd octets)\n", n);
+            assert(pass == 0 ? n < 0 : n == (ssize_t)len);
+        }
+        atomic_store(&g_notify_pending_count, pend0);
+    }
+
+    /* B. the control thread under a queue that is never empty */
+    server_config_t cfg;
+    zone_db_snapshot_t snap;
+    view_snapshot_t view;
+    zone_db_entry_t z;
+    zone_db_entry_t *ents[1];
+    ctlcap_setup(&cfg, &snap, &view, &z, ents);
+    char sock_path[104];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/karidns_r29_%ld.sock", (long)getpid());
+    unlink(sock_path);
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strlcpy(sun.sun_path, sock_path, sizeof(sun.sun_path));
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(lfd >= 0 && bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) == 0 && listen(lfd, 8) == 0);
+    g_control_sock = lfd;
+    bool saved_drop = atomic_load(&g_privilege_drop_complete);
+    atomic_store(&g_privilege_drop_complete, true);
+    atomic_store(&r29_stop, false);
+    pthread_t feed[R29_FEEDERS], th;
+    for (int k = 0; k < R29_FEEDERS; k++) assert(pthread_create(&feed[k], NULL, r29_feeder, NULL) == 0);
+    {
+        alignas(udp_ipc_t) uint8_t pm[sizeof(udp_ipc_t) + 64];
+        size_t pl;
+        r29_answer(pm, &pl);
+        if (!test_wait_queue_full(g_notify_resp_ipc[1], pm, pl, 5000)) printf("  [state] the answer queue was not full within 5 s\n");
+    }
+    assert(pthread_create(&th, NULL, control_thread_func, NULL) == 0);
+    int got = 0;
+    for (int k = 0; k < 3; k++) {
+        int fd;
+        const int r = ctlcap_connect(&sun, &fd);        /* (5 s time-out each) */
+        if (r == 1) got++;
+        else printf("  [state] control connection %d during the flood: %d (no challenge in 5 s)\n", k + 1, r);
+        if (fd >= 0) close(fd);
+    }
+    atomic_store(&r29_stop, true);
+    for (int k = 0; k < R29_FEEDERS; k++) pthread_join(feed[k], NULL);
+    test_stop_thread(th);
+    printf("  -> %d of 3 control connections got their challenge during the flood\n", got);
+    assert(got == 3);
+
+    atomic_store(&g_privilege_drop_complete, saved_drop);
+    close(lfd);
+    unlink(sock_path);
+    g_control_sock = -1;
+    close(g_notify_resp_ipc[0]);
+    close(g_notify_resp_ipc[1]);
+    g_notify_resp_ipc[0] = saved_nr[0];
+    g_notify_resp_ipc[1] = saved_nr[1];
+    g_plug_ctrl_fd = saved_pc;
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    atomic_store_explicit(&g_zone_db_active, NULL, memory_order_release);
+    printf("  -> NOTIFY answer filter and flood passed.\n");
 }
 
 static void test_control_socket_thread_and_commands(void) {
@@ -4683,6 +5037,64 @@ static void test_open_backend_udp_sockets(void) {
 /* A router of udp-receive backend (run_frontend_router() in a child): it sends a worker's reply on its descriptor of the worker's socket (from the
  * listen address and port), drops and counts a reply whose socket index names nothing, and never reads the worker's socket (a query stays there, and
  * nothing comes on the worker's IPC) */
+static _Atomic bool r210_stop, r210_rstop, r210_reply_seen;
+static _Atomic uint32_t r210_seq;          /* (R2-10) the last sequence number a feeder put in a frame */
+static _Atomic uint64_t r210_notifies;     /* NOTIFY frames that reached the sink */
+static uint32_t r210_last_before;          /* the highest sequence number that reached the sink before the reply (the reader's; read after the join) */
+static size_t r210_len;
+static int r210_sink = -1;
+static const uint8_t *r210_mark_tpl, *r210_drop_tpl;
+#define R210_MARK 256  /* one frame in 256 goes to the sink; the others name an AF_UNIX address, which the router reads and drops without sending */
+static void *r210_feeder(void *arg) {   /* (R2-10) keeps router 0's NOTIFY queue full; each frame numbered, in the order it is queued */
+    uint8_t *f = arg;
+    uint32_t sq = 0;
+    while (!atomic_load_explicit(&r210_stop, memory_order_acquire)) {
+        if (sq == 0) {   /* (a number is used once a frame is queued: a full queue refuses the send at once, ENOBUFS, and the frame is sent again) */
+            sq = atomic_fetch_add_explicit(&r210_seq, 1, memory_order_relaxed) + 1;
+            memcpy(f, sq % R210_MARK == 0 ? r210_mark_tpl : r210_drop_tpl, r210_len);
+            memcpy(f + sizeof(udp_ipc_t) + 12, &sq, sizeof(sq));
+        }
+        if (send(g_notify_ipc[1], f, r210_len, 0) > 0) sq = 0;
+    }
+    return NULL;
+}
+/* (R2-10) the sink gets the marked NOTIFY frames and the reply from the router, in the order the router sent them: the frames before the reply tell
+ * what the router took from the queue before it sent the reply, whenever this thread or the test runs (a frame dropped on the way only hides itself).
+ * Only one frame in R210_MARK reaches the loopback: a flood there filled its input queue, or the sink's buffer behind a slow reader (ASan), and
+ * dropped the reply itself (CI) */
+static void *r210_reader(void *arg) {
+    (void)arg;
+    uint8_t b[64];
+    bool seen = false;
+    while (!atomic_load_explicit(&r210_rstop, memory_order_acquire)) {
+        struct pollfd pf = { r210_sink, POLLIN, 0 };
+        if (poll(&pf, 1, 100) <= 0) continue;
+        ssize_t n;
+        while ((n = recv(r210_sink, b, sizeof(b), MSG_DONTWAIT)) > 0) {
+            if (n == 16) {
+                uint32_t sq;
+                memcpy(&sq, b + 12, sizeof(sq));
+                atomic_fetch_add_explicit(&r210_notifies, 1, memory_order_relaxed);
+                if (!seen && sq > r210_last_before) r210_last_before = sq;
+            } else if (n == 20 && memcmp(b, "\x12\x34\x81\x80reply-from-router", 20) == 0) {
+                seen = true;
+                atomic_store_explicit(&r210_reply_seen, true, memory_order_release);
+            }
+        }
+    }
+    return NULL;
+}
+/* (R2-10) frames queued after the reply that the router may send before it: a turn takes ROUTER_FAIR_BATCHES * UDP_BATCH_SIZE (64), then the reply
+ * goes (measured under CPU load: at most 78, counted to the nearest R210_MARK); before the fix the router read the queue until it was empty, which
+ * the feeders never let it be (measured: at least 21406) */
+#define R210_MAX_TAKEN 10000
+static uint64_t r210_ip_drops(void) {   /* (the loopback input queue: a reply dropped there never reaches the sink, whatever the router did) */
+    uint64_t v = 0;
+    size_t l = sizeof(v);
+    if (sysctlbyname("net.inet.ip.intr_queue_drops", &v, &l, NULL, 0) != 0) return 0;
+    return l == sizeof(uint32_t) ? (uint64_t)*(uint32_t *)(void *)&v : v;
+}
+
 static void test_router_backend_mode(void) {
     printf("[TEST] Server Core: a router of udp-receive backend sends the replies on the worker's socket, checks the socket index, reads no query...\n");
     ipcd_init();
@@ -4903,6 +5315,77 @@ static void test_router_backend_mode(void) {
         close(us);
         unlink(upath);
         if (c6 >= 0) close(c6);
+    }
+    /* Review of 2026-12-11, R2-10: router 0's NOTIFY queue is read a bounded number of messages a turn.  Eight threads keep it full (NOTIFY frames to a
+     * sink): a worker's reply must still be sent (before: the router read the NOTIFY queue until it was empty, which it never was).  The reply goes to
+     * the sink too, and the verdict is the count of frames queued after it that the router sent before it, not the time: a slow host makes it later,
+     * not wrong */
+    {
+        int sink = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in sa = ca;
+        sa.sin_port = 0;
+        socklen_t sal = sizeof(sa);
+        assert(sink >= 0 && bind(sink, (struct sockaddr *)&sa, sizeof(sa)) == 0 && getsockname(sink, (struct sockaddr *)&sa, &sal) == 0);
+        int rb = 4 << 20;
+        (void)setsockopt(sink, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));   /* (fewer frames dropped at the sink; one dropped only hides itself) */
+        static alignas(udp_ipc_t) uint8_t fm[R29_FEEDERS + 2][sizeof(udp_ipc_t) + 16];
+        memset(fm[0], 0, sizeof(fm[0]));
+        udp_ipc_t *fh = (udp_ipc_t *)(void *)fm[0];
+        fh->sock_fd_idx = -1;
+        fh->payload_len = 16;   /* (a NOTIFY header and the frame's sequence number: 0 in the frames that fill the queue) */
+        memcpy(fm[0] + sizeof(udp_ipc_t), "\x56\x79\x20\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
+        fh->addr_len = sizeof(struct sockaddr_in);
+        memcpy(&fh->client_addr.sin, &sa, sizeof(sa));
+        fh->has_source_addr = true;
+        fh->source_addr.sin.sin_family = AF_INET;
+        fh->source_addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        memcpy(fm[R29_FEEDERS + 1], fm[0], sizeof(fm[0]));
+        ((udp_ipc_t *)(void *)fm[R29_FEEDERS + 1])->client_addr.sin.sin_family = AF_UNIX;   /* (the frames the router drops) */
+        r210_mark_tpl = fm[0];
+        r210_drop_tpl = fm[R29_FEEDERS + 1];
+        r210_len = sizeof(fm[0]);
+        r210_sink = sink;
+        atomic_store(&r210_stop, false);
+        atomic_store(&r210_rstop, false);
+        atomic_store(&r210_reply_seen, false);
+        atomic_store(&r210_seq, 0);
+        atomic_store(&r210_notifies, 0);
+        r210_last_before = 0;
+        pthread_t fd2[R29_FEEDERS], rdr;
+        for (int k = 0; k < R29_FEEDERS; k++) assert(pthread_create(&fd2[k], NULL, r210_feeder, fm[k + 1]) == 0);
+        if (!test_wait_queue_full(g_notify_ipc[1], r210_drop_tpl, r210_len, 5000)) printf("  [state] router 0's NOTIFY queue was not full within 5 s\n");
+        const int in_drain = be_wait_readable(sink, 5000);           /* the router is reading the NOTIFY queue: its messages reach the sink */
+        if (in_drain != 1) printf("  [state] no NOTIFY reached the sink within 5 s\n");
+        assert(in_drain == 1);
+        assert(pthread_create(&rdr, NULL, r210_reader, NULL) == 0);
+        r->sock_fd_idx = 0;
+        memcpy(&r->client_addr.sin, &sa, sizeof(sa));                  /* (the reply to the sink: one stream in the router's order) */
+        const uint64_t full0 = ipcd_total(IPCD_RCLI_FULL), err0 = ipcd_total(IPCD_RCLI_ERR), re0 = ipcd_total(IPCD_RCLI_RETRIED);
+        const uint64_t drop0 = r210_ip_drops();
+        const uint32_t seq0 = atomic_load(&r210_seq);                  /* (frames numbered later are queued after the reply) */
+        assert(send(worker_end, m, sizeof(udp_ipc_t) + 20, 0) == (ssize_t)(sizeof(udp_ipc_t) + 20));
+        int waited = 0;
+        while (!atomic_load(&r210_reply_seen) && waited < 30000) {    /* (the bound only gives time) */
+            usleep(1000);
+            waited++;
+        }
+        const bool seen = atomic_load(&r210_reply_seen);
+        atomic_store(&r210_stop, true);
+        for (int k = 0; k < R29_FEEDERS; k++) pthread_join(fd2[k], NULL);
+        for (int k = 0; k < 2000 && !atomic_load(&r210_reply_seen); k++) usleep(1000);   /* (once the feeders stopped: kept from it, or lost) */
+        const bool late = atomic_load(&r210_reply_seen);
+        atomic_store(&r210_rstop, true);
+        pthread_join(rdr, NULL);
+        const uint32_t taken = r210_last_before > seq0 ? r210_last_before - seq0 : 0;
+        if (!seen || taken > R210_MAX_TAKEN)
+            printf("  [state] the reply: at the sink %d (after the feeders stopped: %d), frames queued after it and sent before it %u (at most %d), NOTIFY"
+                   " frames at the sink %llu, client socket full %llu, refused %llu, retried %llu, loopback input drops %llu\n", seen, late, taken,
+                   R210_MAX_TAKEN, (unsigned long long)atomic_load(&r210_notifies), (unsigned long long)(ipcd_total(IPCD_RCLI_FULL) - full0),
+                   (unsigned long long)(ipcd_total(IPCD_RCLI_ERR) - err0), (unsigned long long)(ipcd_total(IPCD_RCLI_RETRIED) - re0),
+                   (unsigned long long)(r210_ip_drops() - drop0));
+        assert(seen && taken <= R210_MAX_TAKEN);
+        printf("  -> R2-10: a worker's reply was sent while router 0's NOTIFY queue was kept full (%u frames queued after it went before it)\n", taken);
+        close(sink);
     }
     kill(rp, SIGKILL);
     int st;
@@ -10870,6 +11353,8 @@ int main(void) {
     test_event_ring_and_logger();
     test_control_socket_thread_and_commands();
     test_control_socket_on_signal_fd();
+    test_control_connection_cap_and_emfile();
+    test_notify_answer_flood();
     test_control_restricted_keys();
     test_control_peer_admission();
     test_open_router_udp_sockets_and_buffers();

@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-10" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-12" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -682,26 +682,26 @@ loader that connects (a restart of the loader or of the server) releases every
 held record: the scan of the store asks for its body, so the version is read as
 it is, as the full comparison of a start does without the store. A manifest pass
 of the first load after a start, or of an auto batch (a change-log gap, a
-replaced database file, a source without a change log), does not know which
-zones changed: its entries carry \fBhold\fR for the zones the signer's state
-(\fBkaridns_signer_state\fR) says still wait, the same rule as at a start, so a
-zone the signer is working on keeps its signed version. The state is read once
-before the pass, so the entry of every other zone that has a
-\fBkaridns_zone_state\fR row, or is on the list of the waiting zones, is put off
-until its page is read, and the state of those zones is read again in a new
-snapshot (\fBsigner_state_in\fR, which sees the version the page read or a newer
-one, however old the writer's transaction is): such an entry carries \fBhold\fR
-when the zone is the signer's and waits now; or when it is on the list and has
-the metadata (an auto batch, whose drain holds every change of a signer zone the
-same way), or has the metadata and no state row (a start, a diff that keeps the
-holds: the metadata rule held a zone the signer never signed). The drain of a
-start and of such a diff puts its entries off the same way. A diff of every zone
-that only stands for one-zone reload requests that overflowed (more than 64 at
-once, or a gap in \fBkaridns_reload_requests\fR) keeps the holds the same way; a
-request of every zone (\fBkarictl reload\fR, a NULL zone) releases them. A body
-of the fetch stream is the version in the database when it is read, which can be
-newer than the one the Backend asked for: when the zone waits for the signer in
-the snapshot the body is read in, \fBZONE_BEGIN\fR carries the flag
+replaced database file), does not know which zones changed: its entries carry
+\fBhold\fR for the zones the signer's state (\fBkaridns_signer_state\fR) says
+still wait, the same rule as at a start, so a zone the signer is working on
+keeps its signed version. The state is read once before the pass, so the entry
+of every other zone that has a \fBkaridns_zone_state\fR row, or is on the list
+of the waiting zones, is put off until its page is read, and the state of those
+zones is read again in a new snapshot (\fBsigner_state_in\fR, which sees the
+version the page read or a newer one, however old the writer's transaction is):
+such an entry carries \fBhold\fR when the zone is the signer's and waits now; or
+when it is on the list and has the metadata (an auto batch, whose drain holds
+every change of a signer zone the same way), or has the metadata and no state
+row (a start, a diff that keeps the holds: the metadata rule held a zone the
+signer never signed). The drain of a start and of such a diff puts its entries
+off the same way. A diff of every zone that only stands for one-zone reload
+requests that overflowed (more than 64 at once, or a gap in
+\fBkaridns_reload_requests\fR) keeps the holds the same way; a request of every
+zone (\fBkarictl reload\fR, a NULL zone) releases them. A body of the fetch
+stream is the version in the database when it is read, which can be newer than
+the one the Backend asked for: when the zone waits for the signer in the
+snapshot the body is read in, \fBZONE_BEGIN\fR carries the flag
 \fBKDB_ZF_SIGNER_WAIT\fR (0x20), and the Backend does not let that body replace
 a signed version it has (it holds the record instead, as for an upsert with
 \fBhold\fR, and a reload request of the zone answers "held for the signer"); a
@@ -713,21 +713,44 @@ of different versions still work together. Limit: the Backend answers an upsert
 with \fBhold\fR that it did not hold (\fBZONE_RESULT\fR with the
 \fBsource_id\fR) only for \fBCHANGES\fR, not for a \fBMANIFEST\fR entry. With a
 change log the drain after the pass sends the waiting zones again as
-\fBCHANGES\fR upserts and their answers keep the list right; on a source without
-a change log the list (\fBdbstatus\fR, the WARNING of a signer that keeps a zone
-waiting) keeps, after each pass, only the zones that pass held, so it can name a
+\fBCHANGES\fR upserts and their answers keep the list right. A source without a
+change log is listed as a plain source (below): the pass of a start, of an auto
+batch or of such a diff carries \fBhold\fR for the zones the signer's state says
+wait, read in the snapshot the zone list was read in (nothing is put off), and
+the list (\fBdbstatus\fR, the WARNING of a signer that keeps a zone waiting)
+keeps, after each pass, only the zones that pass held (none after a pass that
+holds nothing: a reload of everything, \fBsigner\-wait no\fR), so it can name a
 zone the Backend had nothing signed of and read as it is (the Backend says that
 one in its own signer-wait WARNING and \fBstore.recon.signer.unsigned\fR) until
-the signer has signed it or it is no longer the signer's.
+the signer has signed it or it is no longer the signer's. Such entries have no
+stamp, so the serial stands for the version: one with \fBhold\fR and the serial
+of the image the Backend has is not held (that version is the database's,
+nothing waits), one that names a record the Backend holds already leaves the
+record as it is (no write, \fBstore.recon.signer.held\fR is not counted again),
+and an entry without \fBhold\fR lets the hold go whatever its serial, also
+without one (the body is read).
 .IP \(bu 2
 \fBSources without the version 3 tables.\fR A PowerDNS schema without
 \fBkaridns_zone_state\fR has no stamps: every detected change is a pass, built
 from the zone list of the database (the loader then keeps that list in memory,
-as it always did), with the SOA serial in each entry in place of the
-stamp. Without \fBkaridns_changes\fR (but with \fBkaridns_zone_state\fR) every
-change is a pass too, and above 100,000 zones the next pass is not made before
-ten times the duration of the last one. Both are logged as unsuited above
-100,000 zones: apply \fBdb/karidns_ext.*.sql\fR.
+as it always did), with the SOA serial in each entry in place of the stamp
+(\fBMANIFEST_BEGIN\fR flag \fBKDB_MF_PLAIN\fR). A source with
+\fBkaridns_zone_state\fR but without \fBkaridns_changes\fR is listed the same
+way: its stamps only move with the change log (the trigger
+\fBkaridns_changes_generation\fR of SQLite3, \fBkaridns_log_domains()\fR of
+PostgreSQL), so they say nothing there, and the zones are compared by SOA
+serial, as with \fBstore none\fR: an edit that keeps the serial is not picked up
+without the change log (the one-zone reload and the lookup of a name send the
+serial too, no stamp, so with the zone store \fBkarictl reload <zone>\fR
+compares the serial as well and \fBkarictl reload <zone> force\fR reads the
+zone; with \fBstore none\fR \fBkarictl reload <zone>\fR reads it). The loader
+notes that once per view. (Before the review of 2026-12-11, round 2, such a
+source was sent with the stamps, which never moved: the Backend took every zone
+it had for unchanged, and no auto reload, \fBkarictl reload\fR or restart read a
+changed zone, whatever its serial; only \fBkarictl reload <zone> force\fR
+did.) Above 100,000 zones the next pass of such a source is not made before ten
+times the duration of the last one. Both are logged as unsuited above 100,000
+zones: apply \fBdb/karidns_ext.*.sql\fR.
 .IP \(bu 2
 \fBNot in this version.\fR The verify pass (\fBKDB_MF_VERIFY\fR: a pass whose
 entries carry the digest of each zone, for the Backend to compare with the zone
@@ -1113,12 +1136,14 @@ Zones, records, metadata, presigned zones
 \fIWith db/karidns_ext.*.sql:\fR served
 .TP 8
 How a change is found
-\fIPlain PowerDNS database:\fR zones are compared by \fBSOA serial only\fR: an
-edit that keeps the serial is not picked up by \fBkarictl reload\fR without a
-zone name nor by auto reload; \fBkarictl reload <zone>\fR reads that one
-zone. Every change lists every zone again, and above 100,000 zones the loader
-warns that the change log is required for that size and waits ten times as long
-as the last pass took before the next one
+\fIPlain PowerDNS database:\fR zones are compared by \fBSOA serial only\fR (also
+with \fBkaridns_zone_state\fR but without \fBkaridns_changes\fR, with or without
+the zone store): an edit that keeps the serial is not picked up by \fBkarictl
+reload\fR without a zone name nor by auto reload; \fBkarictl reload <zone>\fR
+reads that one zone (with the zone store it compares the serial too: \fBkarictl
+reload <zone> force\fR). Every change lists every zone again, and above 100,000
+zones the loader warns that the change log is required for that size and waits
+ten times as long as the last pass took before the next one
 .br
 \fIWith db/karidns_ext.*.sql:\fR the change log \fBkaridns_changes\fR (one row
 per changed domain; SQLite3: per changed row) and the generation of each zone

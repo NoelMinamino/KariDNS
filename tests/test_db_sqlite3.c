@@ -941,6 +941,31 @@ static void test_changes(void) {
         CHECK(gap && ch.n == 2 && ch.seq[0] == 4);
         db_driver_sqlite3.close(c);
     }
+    /* review of 2026-12-11 R5-2 (as changes_page): no row after the cursor, and the log is below it (a cursor above the highest seq, or the log emptied) is a gap; a log at the cursor
+     * is not; an empty log with no cursor is not */
+    c = open_driver(path, 0, err, sizeof(err), NULL);
+    if (c) {
+        CHECK(db_driver_sqlite3.check_schema(c, &si) == 0);
+        memset(&ch, 0, sizeof(ch));
+        gap = false;
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(5), collect_chg, &ch, &last, &gap) == 0 && ch.n == 0 && !gap);       /* the log ends at the cursor */
+        memset(&ch, 0, sizeof(ch));
+        gap = false;
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(9), collect_chg, &ch, &last, &gap) == 0 && ch.n == 0 && gap);        /* the cursor is above the log */
+        db_driver_sqlite3.close(c);
+    }
+    raw_exec(db, "DELETE FROM karidns_changes");
+    c = open_driver(path, 0, err, sizeof(err), NULL);
+    if (c) {
+        CHECK(db_driver_sqlite3.check_schema(c, &si) == 0);
+        memset(&ch, 0, sizeof(ch));
+        gap = false;
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(5), collect_chg, &ch, &last, &gap) == 0 && ch.n == 0 && gap);        /* the log was emptied */
+        memset(&ch, 0, sizeof(ch));
+        gap = true;
+        CHECK(db_driver_sqlite3.changes_since(c, CSPOS(0), collect_chg, &ch, &last, &gap) == 0 && ch.n == 0 && !gap);       /* nothing was ever followed */
+        db_driver_sqlite3.close(c);
+    }
     sqlite3_close(db);
 }
 
@@ -3502,7 +3527,9 @@ static int sw_meta_in_fail(db_conn_t *c, const int64_t *ids, size_t n, db_meta_c
 
 static bool sw_has_names(const vstate_t *vs, const char *expect) {      /* the set is exactly these names (comma separated), in id order */
     char got[200] = "";
-    for (size_t i = 0; i < vs->nsigw; i++) snprintf(got + strlen(got), sizeof(got) - strlen(got), "%s%s", i ? "," : "", vs->sigw[i].name);
+    size_t k = 0;
+    for (size_t i = 0; i < vs->nsigw; i++)
+        if (vs->sigw[i].name) snprintf(got + strlen(got), sizeof(got) - strlen(got), "%s%s", k++ ? "," : "", vs->sigw[i].name);       /* (an entry that was let go has no name) */
     if (strcmp(got, expect) != 0) printf("    set is '%s', wanted '%s'\n", got, expect);
     return strcmp(got, expect) == 0;
 }
@@ -3517,7 +3544,7 @@ static void test_signer_wait(void) {
     add_simple_zone(db, 3, 30, "c.test");
     add_simple_zone(db, 4, 40, "d.test");
     add_simple_zone(db, 5, 50, "e.test");
-    sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'X-KARIDNS-SIGNER', '1'), (2, 'x-karidns-signer', ' 1 '), (3, 'X-KARIDNS-SIGNER', '0'), "
+    sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'X-KARIDNS-SIGNER', '1'), (2, 'x-karidns-signer', '1'), (3, 'X-KARIDNS-SIGNER', '0'), (3, 'X-KARIDNS-SIGNER', ' 1 '), "
              "(4, 'X-KARIDNS-SIGNER', '1'), (4, 'X-KARIDNS-SIGNER', '1'), (5, 'X-KARIDNS-SIGNER', '11'), (2, 'PRESIGNED', '1')");
     sqlite3_close(db);
     db_conn_t *c = open_driver(path, 0, err, sizeof(err), NULL);
@@ -3541,7 +3568,7 @@ static void test_signer_wait(void) {
     int dberr = 0;
     CHECK(db_driver_sqlite3.begin_snapshot(c) == 0);
     CHECK(zones_are_signers(&x, all, 5, yes, &dberr) == 0);              /* the driver's scan_metadata_in */
-    CHECK_MSG(yes[0] && yes[1] && !yes[2] && yes[3] && !yes[4], "%d %d %d %d %d", yes[0], yes[1], yes[2], yes[3], yes[4]);       /* kind without regard to case, blanks around the 1, exactly 1 */
+    CHECK_MSG(yes[0] && yes[1] && !yes[2] && yes[3] && !yes[4], "%d %d %d %d %d", yes[0], yes[1], yes[2], yes[3], yes[4]);       /* kind without regard to case; the value exactly 1 (review of 2026-12-11 R1-10: " 1 " is not the signer's, as for the signer and the WebAdmin) */
     CHECK(zones_are_signers(&x, one, 1, yes, &dberr) == 0);
     CHECK(!yes[0]);
     db_driver_t d2 = db_driver_sqlite3;
@@ -3569,7 +3596,7 @@ static void test_signer_wait(void) {
     vstate_t vs;
     memset(&vs, 0, sizeof(vs));
     int64_t skip[3];
-    CHECK(sigw_update(io, &vs, &x, false, NULL, 0) == 0 && vs.nsigw == 0 && !io->status_dirty);                       /* nothing to do */
+    CHECK(sigw_update(io, &vs, &x, false, NULL, 0) == 0 && sigw_count(&vs) == 0 && !io->status_dirty);                       /* nothing to do */
     skip[0] = 0;
     skip[1] = 1;
     CHECK(sigw_update(io, &vs, &x, false, skip, 2) == 0 && io->status_dirty && sw_has_names(&vs, "a.test.,b.test."));  /* the zones skipped in this plan */
@@ -3597,7 +3624,7 @@ static void test_signer_wait(void) {
     skip[0] = 3;
     CHECK(sigw_update(io, &vs, &x, false, skip, 1) == 0 && sw_has_names(&vs, "c.test.,?"));
     sigw_free(&vs);
-    CHECK(vs.nsigw == 0 && vs.sigw == NULL);
+    CHECK(sigw_count(&vs) == 0 && vs.sigw == NULL);
     free(io);
 }
 
@@ -3847,9 +3874,9 @@ static void test_signer_waiting_set(void) {
     x.nz = 2;
     vstate_t *vs = &io->vst[slot];
     int64_t skip[2] = { 0, 1 };
-    CHECK(sigw_update(io, vs, &x, false, skip, 2) == 0 && vs->nsigw == 2);
+    CHECK(sigw_update(io, vs, &x, false, skip, 2) == 0 && sigw_count(vs) == 2);
     zs[0].want = true;
-    CHECK(sigw_update(io, vs, &x, false, NULL, 0) == 0 && vs->nsigw == 1);
+    CHECK(sigw_update(io, vs, &x, false, NULL, 0) == 0 && sigw_count(vs) == 1);
     got = recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT);
     CHECK(got > 0);
     /* a zone that waits longer than the time of the warning: said once a period per view */
@@ -4373,12 +4400,13 @@ static void test_store_loader(void) {
     SL_BEGIN(KDB_BATCH_AUTO);
     CHECK(store_view(&x, &src, v) == EXIT_OK);                       /* the metadata row is a change of zone 1: held */
     SL_END();
-    CHECK(!c.bad && c.ups == 1 && c.holds == 1 && vs->nsigw == 1 && vs->sigw[0].id == 1 && strcmp(vs->sigw[0].name, "a.test") == 0 && g_sf_meta_nosnap == 0 && g_sf_snap == 0);
+    sigw_clean(vs);
+    CHECK(!c.bad && c.ups == 1 && c.holds == 1 && sigw_count(vs) == 1 && vs->sigw[0].id == 1 && strcmp(vs->sigw[0].name, "a.test") == 0 && g_sf_meta_nosnap == 0 && g_sf_snap == 0);
     SL_BEGIN(KDB_BATCH_AUTO);
     raw_exec(db, "UPDATE records SET ttl = 3602 WHERE id = 10");
     CHECK(store_view(&x, &src, v) == EXIT_OK);
     SL_END();
-    CHECK(!c.bad && c.ups == 1 && c.holds == 1 && vs->nsigw == 1);    /* still held */
+    CHECK(!c.bad && c.ups == 1 && c.holds == 1 && sigw_count(vs) == 1);    /* still held */
     /* the metadata cannot be read: the drain fails, nothing goes out, the cursor stays (the zone is not sent without the flag) */
     {
         const uint64_t s0 = vs->seq;
@@ -4387,23 +4415,23 @@ static void test_store_loader(void) {
         SL_BEGIN(KDB_BATCH_AUTO);
         CHECK(store_view(&x, &src, v) == EXIT_ERROR);
         SL_END();
-        CHECK(!c.bad && c.ups == 0 && vs->seq == s0 && vs->nsigw == 1 && g_sf_snap == 0);
+        CHECK(!c.bad && c.ups == 0 && vs->seq == s0 && sigw_count(vs) == 1 && g_sf_snap == 0);
         g_sf_meta = 0;
         SL_BEGIN(KDB_BATCH_AUTO);
         CHECK(store_view(&x, &src, v) == EXIT_OK);                   /* (read again: held) */
         SL_END();
-        CHECK(!c.bad && c.ups == 1 && c.holds == 1 && vs->seq > s0 && vs->nsigw == 1);
+        CHECK(!c.bad && c.ups == 1 && c.holds == 1 && vs->seq > s0 && sigw_count(vs) == 1);
     }
     SL_BEGIN(KDB_BATCH_DIFF);
     CHECK(store_view(&x, &src, v) == EXIT_OK);                       /* a reload: the held zone goes out */
     SL_END();
-    CHECK(!c.bad && c.ups == 1 && c.holds == 0 && vs->nsigw == 0 && c.ch == 1 && c.last);
+    CHECK(!c.bad && c.ups == 1 && c.holds == 0 && sigw_count(vs) == 0 && c.ch == 1 && c.last);
     /* a zone that was held and is deleted leaves the set; a one-zone reload covers the change rows it has read */
     raw_exec(db, "UPDATE records SET ttl = 3603 WHERE id = 10");
     SL_BEGIN(KDB_BATCH_AUTO);
     CHECK(store_view(&x, &src, v) == EXIT_OK);
     SL_END();
-    CHECK(vs->nsigw == 1);
+    CHECK(sigw_count(vs) == 1);
     /* the Backend's answer to a held upsert it did not hold (ZONE_RESULT with the source id: it had no image of the zone): the zone leaves the list; another view's answer does not touch it */
     {
         int32_t *slots = malloc(IDX_SLOTS * sizeof(int32_t));
@@ -4426,7 +4454,7 @@ static void test_store_loader(void) {
                 const uint64_t nr = io->n_results;
                 io_dispatch(io, &zf);
                 CHECK(io->n_results == nr && !io->failed);           /* (not a result of the batch) */
-                CHECK(vs->nsigw == (k == 0 ? 1u : 0u));
+                CHECK(sigw_count(vs) == (k == 0 ? 1u : 0u));
             }
             kdb_enc_free(&re);
         }
@@ -4435,17 +4463,17 @@ static void test_store_loader(void) {
     SL_BEGIN(KDB_BATCH_AUTO);
     CHECK(store_view(&x, &src, v) == EXIT_OK);
     SL_END();
-    CHECK(vs->nsigw == 1);
+    CHECK(sigw_count(vs) == 1);
     raw_exec(db, "DELETE FROM records WHERE domain_id = 1; DELETE FROM domains WHERE id = 1");
     SL_BEGIN(KDB_BATCH_AUTO);
     CHECK(store_view(&x, &src, v) == EXIT_OK);
     SL_END();
-    CHECK(!c.bad && c.dels == 1 && vs->nsigw == 0);
+    CHECK(!c.bad && c.dels == 1 && sigw_count(vs) == 0);
     raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (2, 'X-KARIDNS-SIGNER', '1')");
     SL_BEGIN(KDB_BATCH_DIFF);
     CHECK(store_view(&x, &src, v) == EXIT_OK);                       /* (zone 2 is mapped to another view: a delete, never held) */
     SL_END();
-    CHECK(!c.bad && vs->nsigw == 0);
+    CHECK(!c.bad && sigw_count(vs) == 0);
 
     /* a gap in the change log: a pass; a pass with a cursor from the Backend that is another database's: a pass */
     raw_exec(db, "UPDATE records SET ttl = 3604 WHERE id = 20");
@@ -4601,13 +4629,80 @@ static void test_store_loader(void) {
         vstate_t v2;
         memset(&v2, 0, sizeof(v2));
         CHECK(sigw_add(io2, &v2, 5, "e.test.") == 0 && sigw_add(io2, &v2, 2, "b.test.") == 0 && sigw_add(io2, &v2, 5, "e.test.") == 0 && sigw_add(io2, &v2, 9, NULL) == 0);
-        CHECK(v2.nsigw == 3 && v2.sigw[0].id == 2 && v2.sigw[1].id == 5 && v2.sigw[2].id == 9 && strcmp(v2.sigw[2].name, "?") == 0);
+        CHECK(sigw_count(&v2) == 3 && v2.sigw[0].id == 2 && v2.sigw[1].id == 5 && v2.sigw[2].id == 9 && strcmp(v2.sigw[2].name, "?") == 0);
         sigw_del(io2, &v2, 7);
         sigw_del(io2, &v2, 5);
-        CHECK(v2.nsigw == 2 && v2.sigw[1].id == 9);
+        sigw_clean(&v2);
+        CHECK(sigw_count(&v2) == 2 && v2.sigw[1].id == 9);
         sigw_free(&v2);
         sigw_del(io2, &v2, 1);                                        /* (an empty set) */
         free(io2);
+    }
+    {   /* review of 2026-12-11 R1-2: a mass release is linear.  sigw_del() moved the tail of the array for every zone: 100,000 zones let go in the order of their ids moved about 160 GB (tens of seconds
+         * on the thread of the loader); the bound (1 s) is far above what the linear version takes (milliseconds) and below the old one (1.6 s at 100,000 zones, 15 s at 200,000) */
+        enum { NW = 200000 };
+        struct lio *io3 = calloc(1, sizeof(*io3));
+        vstate_t v3;
+        memset(&v3, 0, sizeof(v3));
+        v3.sigw = malloc(NW * sizeof(*v3.sigw));                      /* (made at once: a sigw_add() each reallocs, which copies the array under ASan) */
+        CHECK(v3.sigw != NULL);
+        for (int64_t i = 1; i <= NW; i++) {
+            v3.sigw[i - 1] = (struct sigw){ i, strdup("w.test."), 0, 0 };
+            v3.nsigw++;
+        }
+        CHECK(sigw_count(&v3) == NW && sigw_has(&v3, 1) && sigw_has(&v3, NW));
+        const int64_t t0 = dns_mono_ms();
+        for (int64_t i = 1; i <= NW; i++) sigw_del(io3, &v3, i);
+        const int64_t ms = dns_mono_ms() - t0;
+        CHECK_MSG(ms < 1000, "letting go of %d held zones took %lld ms", NW, (long long)ms);
+        CHECK(sigw_count(&v3) == 0 && !sigw_has(&v3, 1) && !sigw_has(&v3, NW));
+        sigw_free(&v3);
+        free(io3);
+        /* the same against a model, in an order of the ids that is not ascending: add, let go, hold again (an entry that was let go and is held again), the count, the order and the names */
+        struct lio *io4 = calloc(1, sizeof(*io4));
+        vstate_t v4;
+        memset(&v4, 0, sizeof(v4));
+        enum { NM = 600 };
+        bool model[NM + 1];
+        memset(model, 0, sizeof(model));
+        uint32_t r = 12345;
+        bool same = true;
+        for (int step = 0; step < 20000 && same; step++) {
+            r = r * 1103515245u + 12345u;
+            const int64_t id = 1 + (int64_t)((r >> 8) % NM);
+            switch ((r >> 4) % 4) {
+            case 0:
+            case 1:
+                same = sigw_add(io4, &v4, id, "m.test.") == 0;
+                model[id] = true;
+                break;
+            case 2:
+                sigw_del(io4, &v4, id);
+                model[id] = false;
+                break;
+            default:
+                same = sigw_hold(io4, &v4, id, "m.test.") == 0;
+                model[id] = true;
+                break;
+            }
+            same = same && sigw_has(&v4, id) == model[id];
+            if (step % 97 == 0) {
+                size_t live = 0, k = 0;
+                for (int64_t i = 1; i <= NM; i++) live += model[i];
+                same = same && sigw_count(&v4) == live;
+                sigw_clean(&v4);
+                int64_t last = 0;
+                for (size_t i = 0; i < v4.nsigw && same; i++) {
+                    same = v4.sigw[i].name && v4.sigw[i].id > last && model[v4.sigw[i].id];
+                    last = v4.sigw[i].id;
+                    k++;
+                }
+                same = same && k == live && v4.nsigw == live && v4.sigw_dead == 0;
+            }
+        }
+        CHECK_MSG(same, "the set of the zones that wait kept the order and the count of its model");
+        sigw_free(&v4);
+        free(io4);
     }
 
     /* a plain PowerDNS schema: no karidns_zone_state.  The caller lists the source from the zone list (a pass with serials, no cursor), a one-zone reload is a

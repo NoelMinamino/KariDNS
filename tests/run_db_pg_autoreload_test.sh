@@ -22,6 +22,10 @@
 #       reaches only that view.
 #   S4  `store none` (the legacy protocol, changes_since): while a transaction stays open (the cursor stays at it) a load reads only the zones the
 #       load before did not deliver, and the open transaction's edit (a lower seq) when it commits (F-50, review of #424).
+#   S5  the zone store on (`store DIR`), a database with karidns_zone_state but without karidns_changes (the table and the triggers dropped: nothing
+#       announces a commit, so no auto reload): `karictl reload` reads a zone whose serial moved, not one whose edit kept the serial (SOA serials are
+#       compared, as with `store none`), a restart reads a serial bump made while the server was down.  Before the fix (review of 2026-12-11, round 2)
+#       the store path sent the stamps of karidns_zone_state, which only the change log moves, and the Backend took every zone for unchanged.
 #
 # Needs root (the server starts as root and drops to nobody, the loader must be root-owned and runs as the unprivileged user that
 # can connect to PostgreSQL).  SKIP otherwise, and when PostgreSQL is not reachable (tests/db/pg_lib.sh) or a binary is missing.
@@ -389,6 +393,35 @@ is_read=$(last_read)
 [ "$is_read" = 1 ] && pass "...and that load read 1 zone (z2)" || fail "that load read ${is_read:-?} zone(s), want 1"
 tx_close 1
 kill -0 "$SRV" 2>/dev/null && pass "the server is up" || fail "the server died"
+grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" && fail "sanitizer report in the server log" || true
+stop_server
+
+# ================================================================ S5
+echo "== S5: the zone store, a database with karidns_zone_state but without karidns_changes"
+resetdb
+newdb || { fail "cannot create the schema"; exit 1; }
+addz n1.test 10 192.0.2.10
+addz n2.test 20 192.0.2.20
+# (the change log goes after the zones were made: their rows of karidns_zone_state stay, and nothing moves them any more)
+pq "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT tgname, tgrelid::regclass AS t FROM pg_trigger WHERE tgname LIKE 'karidns_trg_%' LOOP EXECUTE format('DROP TRIGGER %I ON %s', r.tgname, r.t); END LOOP; END \$\$; DROP TABLE karidns_changes CASCADE" > /dev/null 2> "$T/s5.err" \
+    || { fail "cannot drop the change log"; sed 's/^/         /' "$T/s5.err"; }
+[ "$(pq "SELECT count(*) FROM karidns_zone_state")" = "2" ] && [ "$(pq "SELECT to_regclass('karidns_changes') IS NULL")" = "t" ] \
+    && pass "the database has the rows of karidns_zone_state and no karidns_changes" || fail "the S5 database: $(pq "SELECT count(*) FROM karidns_zone_state") state row(s), want 2; karidns_changes: '$(pq "SELECT to_regclass('karidns_changes')")', want none"
+conf "$T/s5.conf" "store \"$T/store5\"; store-hot-list no;"
+start_server "$T/s5.conf"
+check_ans "n1.test is served" "192.0.2.10" www.n1.test
+pq "UPDATE records SET content = replace(content, ' 10 3600', ' 11 3600') WHERE type = 'SOA' AND name = 'n1.test'; UPDATE records SET content = '192.0.2.11' WHERE name = 'www.n1.test'; UPDATE records SET content = '192.0.2.99' WHERE name = 'www.n2.test'" > /dev/null
+OUT=$($KCTL reload 2>&1)
+printf '%s\n' "$OUT" | grep -q "^OK" && pass "karictl reload: $OUT" || fail "karictl reload: '$OUT'"
+if wait_ans www.n1.test 192.0.2.11 8000; then pass "store, no change log: karictl reload reads the zone whose serial moved"
+else fail "store, no change log: karictl reload did not read the serial bump (got '$got')"; dbst | sed 's/^/         /'; grep "\[DB\]\|\[Store\]" "$LOG" | tail -8 | sed 's/^/         /'; fi
+sleep 1                    # (a check that something must not happen: the window for a body read after the batch)
+check_ans "store, no change log: an edit that keeps the serial is not picked up" "192.0.2.20" www.n2.test
+stop_server
+pq "UPDATE records SET content = replace(content, ' 20 3600', ' 21 3600') WHERE type = 'SOA' AND name = 'n2.test'; UPDATE records SET content = '192.0.2.21' WHERE name = 'www.n2.test'" > /dev/null
+start_server "$T/s5.conf"
+if wait_ans www.n2.test 192.0.2.21 10000; then pass "store, no change log: a restart reads a serial bump made while the server was down"
+else fail "store, no change log: after a restart the serial bump is not read (got '$got')"; dbst | sed 's/^/         /'; fi
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" && fail "sanitizer report in the server log" || true
 stop_server
 

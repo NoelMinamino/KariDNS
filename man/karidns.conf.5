@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-10" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-12" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -699,7 +699,10 @@ key the NOTIFY is signed with. It applies to secondary zones only.
 the last successful transfer, or earlier when the server it transfers from
 returned a shorter EDNS EXPIRE value, RFC 7314), keep answering from the stale
 data (with EDE 3, Stale Answer). With \fBno\fR such queries get SERVFAIL with
-EDE 24 (Invalid Data, RFC 8914 \[u00A7]4.25).
+EDE 24 (Invalid Data, RFC 8914 \[u00A7]4.25). Outbound zone transfers (AXFR,
+IXFR, Extended AXFR) of the zone follow the same decision: refused with SERVFAIL
++ EDE 24 when queries are, sent (with EDE 3 in the first message) while the
+stale data is served.
 .TP 8
 \fBsecondary\-stale\-max <duration>;\fR
 \fIDefault:\fR \fB0\fR (no limit)
@@ -2831,6 +2834,21 @@ word. Servers that run side by side need a \fBsocket\fR each: without it every
 one binds \fB/var/run/karidns/control.sock\fR, and the last one to start takes
 the path over.
 .PP
+\fBConnections.\fR At most 64 control connections are open at once (every state:
+waiting for the challenge answer, authenticated, a \fBreload\fR waiting for the
+database loader). A connection beyond that is closed at once, before the
+challenge, and the log says \fB[Control] 64 control connections are open (the
+most there can be): a new connection was closed at once\fR (WARNING, at most
+once a second); \fBkarictl\fR says \fBFailed to receive challenge\fR (exit
+status 1). A connection is closed after 5 s without a correct answer to the
+challenge and after 15 s without a command. When the process has no free
+descriptor (\fBEMFILE\fR / \fBENFILE\fR) the control socket is not read for 10
+ms at a time, as the TCP listeners are, and the log says \fB[Control] cannot
+accept a control connection: ...\fR (review of 2026-12-11, R2-2: the connections
+were not capped, and a client of the socket could hold descriptors up to
+\fBRLIMIT_NOFILE\fR, which the TCP clients, the broker's connections and the
+database loader share).
+.PP
 \fBRestricted control keys (\fBkeys { }\fB).\fR \fBkarictl\fR can be given a key
 that may run only some commands, for example for a web tier that has to show the
 status of the zones and reload one zone but must never stop the server. The keys
@@ -3693,6 +3711,13 @@ last retransmission (\fBnotify\-retries\fR, \fBnotify\-retry\-interval\fR,
 answer to a signed NOTIFY does not verify: no TSIG, BADSIG, BADKEY, BADTIME), is
 made once more over TCP. A bad UDP answer starts the TCP attempt at once, the
 remaining retransmissions are not waited for.
+.IP \(bu 2
+\fBAnswers that match nothing.\fR An answer to a NOTIFY (QR=1, opcode NOTIFY) is
+matched by its ID, its question and its source against the NOTIFY messages that
+wait for one (RFC 1996 \[u00A7]3.6). While none waits, a worker drops such a
+datagram at once; otherwise the control thread takes at most 64 of them each
+time it wakes up, so a flood of forged answers does not hold up \fBkarictl\fR, a
+reload or the housekeeping (review of 2026-12-11, R2-9).
 .PP
 The exchange is one DNS message each way with the two-octet length in front (RFC
 1035 section 4.2.2). It has \fBnotify\-tcp\-timeout\fR seconds (default 15,
@@ -4460,12 +4485,14 @@ missing the zones keep being served, \fBkarictl dbstatus\fR shows the error, and
 the loader tries again at every poll. A failed poll or load is logged once,
 shown by \fBdbstatus\fR and retried at the next poll.
 .IP \(bu 2
-Without \fBkaridns_changes\fR (a plain PowerDNS database) on SQLite3 auto reload
-still notices every commit (\fBPRAGMA data_version\fR), but compares zones by
-serial only, so an edit that keeps the serial is not picked up (\fBkarictl
-reload <zone>\fR reads one zone). The loader says so in the log once at the
-start of the view. Apply \fBdb/karidns_ext.sqlite3.sql\fR to get the full
-behaviour. \fBkaricheck db\fR and \fBkaridns\-dbloader \-\-check
+Without \fBkaridns_changes\fR (a plain PowerDNS database, or one with
+\fBkaridns_zone_state\fR but without the change log; with or without the zone
+store) on SQLite3 auto reload still notices every commit (\fBPRAGMA
+data_version\fR), but compares zones by serial only, so an edit that keeps the
+serial is not picked up (\fBkarictl reload <zone>\fR reads one zone; with the
+zone store \fBkarictl reload <zone> force\fR). The loader says so in the log
+once at the start of the view. Apply \fBdb/karidns_ext.sqlite3.sql\fR to get the
+full behaviour. \fBkaricheck db\fR and \fBkaridns\-dbloader \-\-check
 \-\-auto\-reload\fR report \fBauto\-reload yes\fR without \fBkaridns_changes\fR
 as an error on both drivers (exit status 1, no zone is read), although the
 server runs the SQLite3 auto reload as described. On PostgreSQL nothing
@@ -4513,49 +4540,55 @@ request and a zone the Backend refused. A comparison of every zone that the
 loader makes on its own holds the zones that wait (0.7): a start of the server
 or of the loader (see "Across a restart" below), a loader that finds its place
 in the change log gone or sees the database file replaced, a source without a
-change log, and more one-zone reload requests at once than it queues (more than
-64). It holds the zones the signer's state (\fBkaridns_signer_state\fR) says
-still wait, a zone written while the comparison runs when the signer's state,
-read again, says it waits, and the zones on the loader's list of waiting zones
-that still have the metadata: all of them in a comparison of an auto batch (a
-gap, a replaced file), only those without a state row of the signer at a start
-and after overflowed requests (a zone the signer has signed meanwhile is
-read). A zone whose body the Backend fetches is read as the database has it
-then; when that version waits for the signer it does not replace the signed
-version the Backend has. In those moments an unsigned change can be served; the
-signer catches up within seconds. \fBkarictl dbstatus\fR shows the zones that
-wait, under the view: \fBwaiting for the signer: 2 zone(s): example.test,
-example.net\fR (the first six names, then \fBand N more\fR); the line is absent
-when no zone waits, and a signer that stopped shows as a count that does not go
-down. PowerDNS on the same database reads the database live and serves a change
-at once: documented in \fBkaridns\-dbloader(8)\fR. The setting is not used by a
-database without the metadata. The waiting set is per view (a zone that waits in
-one view does not hold the same name back in another), and a waiting zone that
-loses the metadata is read as it is at the next batch. With the zone store
-(\fBstore\fR, the default of a production server) the loader sends the change
-with a hold flag and the Backend keeps a signed version serving, whatever state
-the zone's record is in: the image in the store, or, when the record has none
-(the scrub or the cleaner found the image damaged while the zone is in memory in
-\fBstore\-mode copy\fR, a degraded store kept only the record), the version in
-memory, which is then held there (\fBmemory\-limit\fR does not take it out, and
-a body of the held version does not replace it). A newer version that was asked
-for and has not come yet, and a version the Backend refused, are held the same
-way. The record remembers the newer version (\fBkarictl dbstatus <zone>\fR: "the
-database has another version, which waits for the signer"; with the version in
-memory: "the version in memory (held there) keeps serving"). When nothing signed
-is here to keep (a zone that is new to the Backend; a held version in memory
-that had to leave it because its image was damaged in MAP mode, which the next
-query then reads) the version is served as it is, availability first, and that
-is said: a WARNING in the log once for the zone (at most 8 lines a minute; the
-next line says how many zones it did not name), \fBkarictl dbstatus <zone>\fR:
-"serving a version the signer has not signed yet" until the signer's version
-comes, and the counters \fBstore.recon.signer.unsigned\fR, \fB.held\fR,
-\fB.held_in_memory\fR of \fBkarictl store\fR. \fBAcross a restart\fR (0.7;
-before, the start of a loader released every hold and the version was read as it
-is): the start of the server or of the loader does not let go of what waits. The
-loader reads which zones of the signer wait from the signer's state in the
-database: a zone with the metadata and a row in \fBkaridns_signer_state\fR whose
-\fBsigned_serial\fR is empty, is not the SOA serial of the zone now, or whose
+change log (every change is such a comparison, by SOA serial; it holds the zones
+the signer's state says wait), and more one-zone reload requests at once than it
+queues (more than 64). It holds the zones the signer's state
+(\fBkaridns_signer_state\fR) says still wait, a zone written while the
+comparison runs when the signer's state, read again, says it waits, and the
+zones on the loader's list of waiting zones that still have the metadata: all of
+them in a comparison of an auto batch (a gap, a replaced file), only those
+without a state row of the signer at a start and after overflowed requests (a
+zone the signer has signed meanwhile is read). These rules after the first are
+those of a comparison of stamps: the comparison of a source without a change log
+holds only the zones the signer's state says wait, read in the snapshot its zone
+list is read in (nothing is written while it runs, and the list of waiting zones
+keeps only what that comparison held). A zone whose body the Backend fetches is
+read as the database has it then; when that version waits for the signer it does
+not replace the signed version the Backend has. In those moments an unsigned
+change can be served; the signer catches up within seconds. \fBkarictl
+dbstatus\fR shows the zones that wait, under the view: \fBwaiting for the
+signer: 2 zone(s): example.test, example.net\fR (the first six names, then
+\fBand N more\fR); the line is absent when no zone waits, and a signer that
+stopped shows as a count that does not go down. PowerDNS on the same database
+reads the database live and serves a change at once: documented in
+\fBkaridns\-dbloader(8)\fR. The setting is not used by a database without the
+metadata. The waiting set is per view (a zone that waits in one view does not
+hold the same name back in another), and a waiting zone that loses the metadata
+is read as it is at the next batch. With the zone store (\fBstore\fR, the
+default of a production server) the loader sends the change with a hold flag and
+the Backend keeps a signed version serving, whatever state the zone's record is
+in: the image in the store, or, when the record has none (the scrub or the
+cleaner found the image damaged while the zone is in memory in \fBstore\-mode
+copy\fR, a degraded store kept only the record), the version in memory, which is
+then held there (\fBmemory\-limit\fR does not take it out, and a body of the
+held version does not replace it). A newer version that was asked for and has
+not come yet, and a version the Backend refused, are held the same way. The
+record remembers the newer version (\fBkarictl dbstatus <zone>\fR: "the database
+has another version, which waits for the signer"; with the version in memory:
+"the version in memory (held there) keeps serving"). When nothing signed is here
+to keep (a zone that is new to the Backend; a held version in memory that had to
+leave it because its image was damaged in MAP mode, which the next query then
+reads) the version is served as it is, availability first, and that is said: a
+WARNING in the log once for the zone (at most 8 lines a minute; the next line
+says how many zones it did not name), \fBkarictl dbstatus <zone>\fR: "serving a
+version the signer has not signed yet" until the signer's version comes, and the
+counters \fBstore.recon.signer.unsigned\fR, \fB.held\fR, \fB.held_in_memory\fR
+of \fBkarictl store\fR. \fBAcross a restart\fR (0.7; before, the start of a
+loader released every hold and the version was read as it is): the start of the
+server or of the loader does not let go of what waits. The loader reads which
+zones of the signer wait from the signer's state in the database: a zone with
+the metadata and a row in \fBkaridns_signer_state\fR whose \fBsigned_serial\fR
+is empty, is not the SOA serial of the zone now, or whose
 \fBsigned_generation\fR is empty (a row written by 0.6) or not the zone's
 generation (\fBkaridns_zone_state.generation\fR: somebody wrote the zone after
 the signature, however early that writer's transaction began; 0.7), the rules of
@@ -8087,16 +8120,33 @@ answers SERVFAIL there too), a query with RD=0 (a resolver asking an
 authoritative server) gets the chain up to that zone with NOERROR and no EDE
 (BIND does not chase it either), and the glue of a delegation, MX, SRV or NS
 target (\fBadditional\-from\-auth yes\fR) is left out; when it serves stale, its
-data is used and the answer carries EDE 3. While a secondary is expired the log
-has lines with the fixed prefix \fB[Zone] secondary\-expired:\fR and a stable
-event token (an interface for log monitors; the rest of the line may gain
-fields): \fBexpired\fR (WARNING, when the deadline passes, \fBexpired while
-stopped\fR at a restore), \fBstill\-expired\fR (WARNING, every hour),
-\fBstale\-limit\fR (ERROR, once, when \fBsecondary\-stale\-max\fR is reached),
-\fBrefreshed\fR (NOTICE, the first successful refresh after it), and
-\fBsummary\fR (WARNING, hourly, instead of the per-zone hourly lines when more
-than 20 zones are expired). At most 20 event lines a minute; the others are
-counted in the next summary (\fBN event line(s) suppressed\fR).
+data is used and the answer carries EDE 3. A zone transfer out of an expired
+secondary (AXFR, IXFR including the up-to-date SOA answer and the AXFR-style
+fallback, Extended AXFR, over TCP; an IXFR over UDP is answered by the query
+path) follows the same rule as a query (review of 2026-12-11, R2-1): while the
+zone is answered from its stale data the transfer is made and its first message
+carries EDE 3 (counted in \fBsecondary.stale_answers\fR); once queries get
+SERVFAIL (\fBserve\-stale no\fR, or \fBsecondary\-stale\-max\fR passed) the
+transfer gets the one error message of RFC 5936 \[u00A7]2.2, SERVFAIL without AA
+and EDE 24, and none of the zone's records (\fBxfer\-out\fR log: \fBrequest
+denied: the zone has expired\fR). The RFC 7314 EXPIRE value of an expired zone
+is 0, so a KariDNS downstream (\fBrequest\-expire yes\fR, the default) takes
+such a stale copy as expired at once and its own \fBserve\-stale\fR /
+\fBsecondary\-stale\-max\fR apply; a downstream that sends no EXPIRE option
+(\fBrequest\-expire no\fR, or a server that never sends it) takes the stale copy
+as fresh and starts a full SOA EXPIRE timer, so along such a chain stale data
+can be served longer than \fBsecondary\-stale\-max\fR (use \fBserve\-stale no\fR
+or a short \fBsecondary\-stale\-max\fR on a secondary that feeds such
+servers). While a secondary is expired the log has lines with the fixed prefix
+\fB[Zone] secondary\-expired:\fR and a stable event token (an interface for log
+monitors; the rest of the line may gain fields): \fBexpired\fR (WARNING, when
+the deadline passes, \fBexpired while stopped\fR at a restore),
+\fBstill\-expired\fR (WARNING, every hour), \fBstale\-limit\fR (ERROR, once,
+when \fBsecondary\-stale\-max\fR is reached), \fBrefreshed\fR (NOTICE, the first
+successful refresh after it), and \fBsummary\fR (WARNING, hourly, instead of the
+per-zone hourly lines when more than 20 zones are expired). At most 20 event
+lines a minute; the others are counted in the next summary (\fBN event line(s)
+suppressed\fR).
 .IP \(bu 2
 \fBStatus.\fR \fBkarictl zonestatus <zone>\fR of a secondary (of karidns.conf, a
 catalog member or a database secondary) adds \fBStore: copy serial N, B bytes,

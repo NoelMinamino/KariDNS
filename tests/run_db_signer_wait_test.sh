@@ -14,6 +14,10 @@
 #       - a restart reads the changed zone as it is (it has no state row of the signer; the holds across a restart: run_db_signer_restart_test.sh);
 #       - a waiting zone that loses the metadata X-KARIDNS-SIGNER is read as it is at the next batch and leaves the list;
 #   S2  signer-wait no: the same change is served by auto reload, nothing waits; karictl reconfig switches between the two;
+#   S6  signer-wait no alone (nothing else changes in the configuration or the database) releases the zones that wait (review of 2026-12-11 R1-1); S7: the same with a database that has no karidns_changes
+#       (but karidns_zone_state): an ordinary zone follows its serial, the signer's zone waits (with the store: store.recon.signer.held, counted once however many passes name it), with the store
+#       a restart keeps it held and reads the change of an ordinary zone made while the server was down; signer-wait no lets it go.  Before the fix (review of 2026-12-11, round 2) the store
+#       path sent the stamps of karidns_zone_state, which only the change log moves: no change was ever picked up (auto reload, karictl reload, a restart; only `reload <zone> force`);
 #   S4  a reload request that comes before the poll of the loader has read the change rows: the zone does not go on the list afterwards; a later change does;
 #   S3  two views (loopback aliases 127.0.0.2 and 127.0.0.3): every view has its own set of waiting zones; a zone of view a that waits does not hold back the
 #       same name in view b, an ordinary zone follows in both, and `karictl reload <zone>` clears only the view that has the zone.
@@ -275,6 +279,79 @@ wait_dbst "^    waiting for the signer: 8 zone(s): c1.test, c2.test, c3.test, c4
 check_ans "...none of them is served changed" "192.0.2.51" www.c1.test
 $KCTL reload > /dev/null 2>&1
 wait_ans www.c8.test 192.0.2.68 8 && pass "a reload of every zone serves them" || fail "reload after the cap"
+
+echo "== S6: signer-wait no alone releases the zones that wait (review of 2026-12-11 R1-1: only a change of the sources made a pass, so the zone kept the old signed version until the database changed again)"
+addsigned sg6.test 1 192.0.2.80
+wait_ans www.sg6.test 192.0.2.80 10 && pass "sg6.test is served" || fail "sg6.test is not served (got '$(qa www.sg6.test)')"
+setwww sg6.test 192.0.2.81
+wait_dbst "^    waiting for the signer: 1 zone(s): sg6.test$" 8 && pass "its change waits for the signer" || { fail "sg6.test does not wait"; dbst | sed 's/^/         /'; }
+sleep 1
+check_ans "...and the signed version keeps serving" "192.0.2.80" www.sg6.test
+conf "signer-wait no;"
+$KCTL reconfig > /dev/null 2>&1
+if wait_ans www.sg6.test 192.0.2.81 10; then pass "signer-wait no, and no change of the database: the held zone is read as it is"; else fail "signer-wait no: the held zone is still held (got '$(qa www.sg6.test)')"; dbst | sed 's/^/         /'; fi
+i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no"; dbst | sed 's/^/         /'; }
+
+echo "== S7: a database that has no karidns_changes (every change is a pass, zones are compared by serial); signer-wait no alone lets the held zone go (R1-1)"
+stop_server
+newdb
+addz plain.test 10 192.0.2.10
+addsigned sg7.test 1 192.0.2.90
+sq "SELECT 'DROP TRIGGER ' || name || ';' FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'karidns_trg_%' OR name LIKE 'karidns_changes_%')" | sqlite3 "$DB"
+sq "DROP TABLE karidns_changes"
+conf ""
+start_server
+check_ans "sg7.test is served" "192.0.2.90" www.sg7.test
+nbatch() { grep -c "\[DB\] batch [0-9]* complete" "$LOG"; }
+wait_batch() {   # wait_batch COUNT SECONDS: a batch after the COUNT ones before is complete (the Backend applied its pass)
+    i=0; while [ $i -lt $(($2 * 10)) ] && [ "$(nbatch)" -le "$1" ]; do sleep 0.1; i=$((i + 1)); done
+    [ "$(nbatch)" -gt "$1" ]
+}
+# (review of 2026-12-11, round 2: with the zone store the pass sent the stamps of karidns_zone_state, which only the change log moves, and every zone was "unchanged")
+setwww plain.test 192.0.2.11
+bump plain.test 10 11
+if wait_ans www.plain.test 192.0.2.11 10; then pass "no change log: the serial bump of an ordinary zone is served"
+else fail "no change log: the serial bump of an ordinary zone is not served (got '$(qa www.plain.test)')"; dbst | sed 's/^/         /'; grep "\[DB\]\|karidns_changes" "$LOG" | tail -8 | sed 's/^/         /'; fi
+sq "INSERT INTO karidns_signer_state (domain_id, signed_serial) SELECT id, 1 FROM domains WHERE name = 'sg7.test'"
+setwww sg7.test 192.0.2.91
+bump sg7.test 1 2          # (no change log: a change is found by the serial)
+wait_dbst "^    waiting for the signer: 1 zone(s): sg7.test$" 10 && pass "its change waits for the signer (the signer's state says so)" || { fail "sg7.test does not wait"; dbst | sed 's/^/         /'; }
+sleep 1
+check_ans "...and the signed version keeps serving" "192.0.2.90" www.sg7.test
+if [ "${DB_STORE:-}" = on ]; then
+    i=0; while [ $i -lt 50 ] && ! [ "$(sfk store.recon.signer.held)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    h1=$(sfk store.recon.signer.held)
+    [ "${h1:-0}" -ge 1 ] 2>/dev/null && pass "store: the Backend holds it (store.recon.signer.held=$h1)" || { fail "store: store.recon.signer.held='$h1' (the zone is not held by the store)"; dbst sg7.test | sed 's/^/         /'; }
+    nb=$(nbatch)
+    setwww plain.test 192.0.2.12
+    bump plain.test 11 12
+    wait_ans www.plain.test 192.0.2.12 10 && pass "a later pass (an ordinary zone follows)" || fail "no later pass (got '$(qa www.plain.test)')"
+    wait_batch "$nb" 10 || fail "no '[DB] batch ... complete' after the change of plain.test ($(nbatch) batches, $nb before)"
+    h2=$(sfk store.recon.signer.held)
+    [ "$h2" = "$h1" ] && pass "store: the pass that names sg7.test again does not hold it again (store.recon.signer.held=$h2)" || fail "store: store.recon.signer.held went from '$h1' to '$h2' (the held record was held again)"
+    check_ans "...and sg7.test keeps the signed version" "192.0.2.90" www.sg7.test
+    stop_server
+    setwww plain.test 192.0.2.13
+    bump plain.test 12 13
+    start_server
+    if wait_ans www.plain.test 192.0.2.13 10; then pass "store: a restart reads the change of an ordinary zone made while the server was down"
+    else fail "store: after a restart the ordinary zone is not read (got '$(qa www.plain.test)')"; dbst | sed 's/^/         /'; fi
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg7.test$" 10 && pass "store: after the restart sg7.test still waits" || { fail "store: sg7.test does not wait after the restart"; dbst | sed 's/^/         /'; }
+    # (the hold of before the start is carried until the first batch ends: only an entry with the flag of that batch keeps it; one without lets it go at BATCH_END and the body is read)
+    wait_batch 0 10 || fail "no '[DB] batch ... complete' after the restart"
+    sleep 1                # (a check that something must not happen: the window for the body read after a hold that was let go)
+    check_ans "store: ...and the restart keeps it held (the signed version)" "192.0.2.90" www.sg7.test
+    i=0; while [ $i -lt 50 ] && ! [ "$(sfk store.recon.signer.carried)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    hc=$(sfk store.recon.signer.carried)
+    [ "${hc:-0}" -ge 1 ] 2>/dev/null && pass "store: the start pass named it with the hold flag (store.recon.signer.carried=$hc)" \
+        || { fail "store: the hold of before the restart was not confirmed by the start pass (store.recon.signer.carried='$hc', held='$(sfk store.recon.signer.held)')"; dbst sg7.test | sed 's/^/         /'; }
+fi
+conf "signer-wait no;"
+$KCTL reconfig > /dev/null 2>&1
+if wait_ans www.sg7.test 192.0.2.91 10; then pass "signer-wait no, no change log: the held zone is read as it is"; else fail "signer-wait no (no change log): the held zone is still held (got '$(qa www.sg7.test)')"; dbst | sed 's/^/         /'; fi
+i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no (no change log)"; dbst | sed 's/^/         /'; }
 
 stop_server
 

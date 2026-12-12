@@ -8,6 +8,10 @@
 # "serve-stale no" the expired zone is answered with SERVFAIL and EDE 24 "Invalid
 # Data" (RFC 8914 §4.25, R-18); with the default "serve-stale yes" the stale data
 # is still served, marked with EDE 3 "Stale Answer" (RFC 8914 §4.4).
+# A zone transfer out of the expired secondary follows the same decision (review
+# of 2026-12-11, R2-1): SERVFAIL + EDE 24 and no records with "serve-stale no"
+# (AXFR, IXFR behind and up to date, over TCP), the zone with EDE 3 when it is
+# served stale (secondary-stale-max: tests/test_axfr_ixfr_engine.c).
 #
 # The primary's zone has a single NS that is also the SOA MNAME, so the primary
 # sends no NOTIFY (RFC 1996 §3.2): the new serial must reach the secondary by the
@@ -94,11 +98,11 @@ zone "sec.test" { type primary; file "$W/sec.zone"; allow-transfer { 127.0.0.1; 
 EOF
 cat > "$W/secondary.conf" <<EOF
 options { port $SPORT; bind-address { 127.0.0.1; }; pid-file "none"; serve-stale no; min-refresh-time 1; min-retry-time 1; $USER_OPT };
-zone "sec.test" { type secondary; masters { 127.0.0.1 port $PPORT; }; };
+zone "sec.test" { type secondary; masters { 127.0.0.1 port $PPORT; }; allow-transfer { 127.0.0.1; }; };
 EOF
 cat > "$W/stale.conf" <<EOF
 options { port $STALE_PORT; bind-address { 127.0.0.1; }; pid-file "none"; min-refresh-time 1; min-retry-time 1; $USER_OPT };
-zone "sec.test" { type secondary; masters { 127.0.0.1 port $PPORT; }; };
+zone "sec.test" { type secondary; masters { 127.0.0.1 port $PPORT; }; allow-transfer { 127.0.0.1; }; };
 EOF
 for c in primary secondary stale; do
     "$KARICHECK" conf "$W/$c.conf" > "$W/kc.txt" 2>&1 || { cat "$W/kc.txt"; fail "karicheck rejected $c.conf"; }
@@ -106,6 +110,14 @@ done
 
 q() { # port name type
     "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=1 +tries=1 > "$W/q.txt" 2>&1 || true
+}
+# xfr <port> <AXFR|IXFR> [client serial]: one transfer over TCP with an OPT (tests/lib_stall_xfr_client.pl):
+# "MSGS=n BYTES=n FIRST=serial LAST=serial TSIG=none RCODE=r EDE=code"
+XFR_CLIENT=""
+command -v perl >/dev/null 2>&1 && perl -MDigest::SHA -e 1 2>/dev/null && XFR_CLIENT="perl $DIR/lib_stall_xfr_client.pl"
+xfr() {
+    if [ "$2" = IXFR ]; then $XFR_CLIENT --port "$1" --zone sec.test --type IXFR --ixfr-serial "$3" --edns 2>&1
+    else $XFR_CLIENT --port "$1" --zone sec.test --edns 2>&1; fi
 }
 # soa_serial <port>: serial in the SOA answer, empty if none
 soa_serial() {
@@ -177,6 +189,22 @@ grep -q "flags: qr;" "$W/q.txt" || fail "expired zone: SERVFAIL must not have AA
 [ $((T3 - T2)) -ge 5 ] || fail "zone expired $((T3 - T2)) s after the shutdown, earlier than EXPIRE (8 s) minus REFRESH (2 s) allows"
 echo "[OK] secondary answered SERVFAIL + EDE 24 $((T3 - T2)) s after the primary went away (EXPIRE 8 s)"
 
+# R2-1: the expired zone that queries get SERVFAIL for is not transferred: one SERVFAIL message with EDE 24, no SOA, no records
+if [ -n "$XFR_CLIENT" ]; then
+    for t in "AXFR" "IXFR 1" "IXFR 2"; do
+        # shellcheck disable=SC2086
+        R=$(xfr "$SPORT" $t)
+        case "$R" in
+            "MSGS=1 "*"FIRST=- LAST=- "*"RCODE=2 EDE=24") ;;
+            *) q "$SPORT" www.sec.test A; fail "R2-1: $t of the expired zone (serve-stale no): '$R' (expected one SERVFAIL + EDE 24 without records); log: $(tail -5 "$W/secondary.log")" ;;
+        esac
+    done
+    kari_wait_log "$W/secondary.log" "request denied: the zone has expired" 5 || { tail -20 "$W/secondary.log"; fail "R2-1: no xfer-out line for the refused transfer"; }
+    echo "[OK] R2-1: AXFR, IXFR (behind) and IXFR (up to date) of the expired zone: SERVFAIL + EDE 24, no records"
+else
+    echo "SKIP: R2-1 transfer checks: perl with Digest::SHA is not installed"
+fi
+
 # serve-stale yes (default): the same expired zone is still answered, marked stale.
 # This secondary's expiry is counted from its own last SOA check, which may be up to REFRESH (2 s) later than the first one's: until it
 # expires it answers fresh (NOERROR, no EDE), which is correct, so wait for its expiry before checking (CI flake row 126).
@@ -194,6 +222,15 @@ grep -q "status: NOERROR" "$W/q.txt" && grep -q "flags: qr aa;" "$W/q.txt" &&
     fail "serve-stale: expired zone not answered from the stale data"
 grep -q "^; EDE: 3 (Stale Answer): (Stale Answer (Zone EXPIRED))$" "$W/q.txt" || fail "serve-stale: EDE 3 missing"
 echo "[OK] serve-stale (default): expired zone answered from stale data with EDE 3"
+
+# R2-1: while it is served stale it is transferred too, the first message marked with EDE 3
+if [ -n "$XFR_CLIENT" ]; then
+    R=$(xfr "$STALE_PORT" AXFR)
+    case "$R" in *"FIRST=2 LAST=2 "*"RCODE=0 EDE=3") ;; *) fail "R2-1: AXFR of the stale-served zone: '$R'; log: $(tail -5 "$W/stale.log")" ;; esac
+    R=$(xfr "$STALE_PORT" IXFR 1)
+    case "$R" in *"FIRST=2 LAST=2 "*"RCODE=0 EDE=3") ;; *) fail "R2-1: IXFR of the stale-served zone: '$R'" ;; esac
+    echo "[OK] R2-1: the stale-served zone is transferred (AXFR, IXFR) with EDE 3"
+fi
 
 echo "[PASS] secondary zone refresh / expiry tests passed"
 exit 0

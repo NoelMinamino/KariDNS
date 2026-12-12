@@ -2455,7 +2455,7 @@ static void xfr_log_aborted(const char *client_ip, int client_port, const char *
  *   - no RCU data: dnstap (write_dnstap_event() with no worker: atomics and the shared ring), the xfer-out log lines (logev / kdns_logc), the
  *     statistics counters.
  * The error answers that are decided in the start section (FORMERR, REFUSED, SERVFAIL) are sent after it. */
-void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
+uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
                         uint8_t *req_mac, size_t req_mac_len,
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
@@ -2528,6 +2528,28 @@ void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
     err_text = "Zone not loaded";
     goto start_done;
   }
+  /* Review of 2026-12-11, R2-1: a secondary whose expire timer has run out (RFC 1034 §4.3.5: its copy is obsolete) is transferred exactly when it is still
+   * answered from: zone_expiry_state() is the decision of the query path (serve-stale and secondary-stale-max, RFC 8767 §4, §5; the same clock).  Not
+   * answered (ZX_EXPIRED): every transfer of it (AXFR, IXFR, the up-to-date SOA, Extended AXFR) gets the error of a query, SERVFAIL without AA and EDE 24
+   * Invalid Data (RFC 8914 §4.25: "its most recent zone being too old or having expired"), in the one error message of RFC 5936 §2.2 (the question copied,
+   * no SOA), and none of its records.  ZX_STALE: the transfer goes on and its first message carries EDE 3 Stale Answer (RFC 8914 §4.4) as the answer of a
+   * query does.  The RFC 7314 EXPIRE value (0 once expired, zone_expire_option_value()) is unchanged. */
+  bool stale_xfr = false;
+  {
+    server_config_t *xcfg = acquire_config_snapshot();
+    const int zx = zone_expiry_state(xcfg, entry);
+    if (xcfg) release_config_snapshot(xcfg);
+    if (zx == ZX_EXPIRED) {
+      xfr_log(LOG_LVL_WARNING, cip, cport, entry->domain, "request denied: the zone has expired (SOA EXPIRE exceeded) and is not served stale (SERVFAIL, EDE 24)");
+      ver = NULL;
+      outcome = XS_ERROR;
+      err_rcode = 2;
+      err_ede = 24;
+      err_text = "Zone expired (SOA EXPIRE exceeded)";
+      goto start_done;
+    }
+    stale_xfr = zx == ZX_STALE;
+  }
   /* the pin: taken inside the read section, so that a writer that retires `ver` after this sees it once its grace period is over */
   atomic_fetch_add_explicit(&ver->xfr_refs, 1, memory_order_acq_rel);
 
@@ -2553,6 +2575,13 @@ void send_axfr_response(int client_fd, const char *qname, uint8_t *req,
   v3 = is_extended_axfr && ext_ver >= 3;
   /* R-16, RFC 5936 §2.2.5: 要求に OPT があれば最初のメッセージに OPT を1つ付ける */
   if (req_edns.present) resp_edns.present = true;
+  if (stale_xfr) {
+    /* R2-1: the stale copy of an expired secondary (above): EDE 3 in the OPT of the first message when the request has one (RFC 8914 §2), counted with the
+     * stale answers of the query path (secondary.stale_answers) */
+    if (req_edns.present) add_ede(&resp_edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
+    atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+    xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "the zone has expired (SOA EXPIRE exceeded): transferring its stale copy (serve-stale)");
+  }
   if (is_extended_axfr) {
     resp_edns.present = true;
     resp_edns.has_karidns_ext = true;
@@ -2784,7 +2813,7 @@ start_done:
     xfr_copies_free(&cp);
     zone_arena_destroy(&zattr);
     if (ver) atomic_fetch_sub_explicit(&ver->xfr_refs, 1, memory_order_acq_rel);
-    return;
+    return outcome == XS_ERROR ? err_rcode : 0;
   }
 
   uint8_t *res = calloc(1, 65535);
@@ -2799,7 +2828,7 @@ start_done:
     xfr_copies_free(&cp);
     zone_arena_destroy(&zattr);
     atomic_fetch_sub_explicit(&ver->xfr_refs, 1, memory_order_acq_rel);
-    return;
+    return 5;
   }
 
   axfr_emit_ctx_t ec;
@@ -2907,6 +2936,7 @@ axfr_done:
   free(res);
   /* the end of the stream: the version may be freed from now on (nothing below reads it) */
   atomic_fetch_sub_explicit(&ver->xfr_refs, 1, memory_order_acq_rel);
+  return 0;
 }
 
 /* D1a step 7 (design 7, 12-6): an IXFR for a zone that is in the directory and not in memory, from a client that has the serial the directory has (or a
@@ -2920,8 +2950,16 @@ axfr_done:
  * the zone's name) is made while the snapshot is retained, and the snapshot is released before it is sent, so a client that does not read holds no
  * snapshot.  The rule: true once the snapshot is released (answered, or the send failed); false only with the snapshot still retained. */
 static void xfr_arm_out_limits(const axfr_worker_args_t *a);
-static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *tsig_key) {
+static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *tsig_key, uint8_t *rcode_out) {
+  *rcode_out = 0;
   if (a->qtype != 251 || !a->elem) return false;
+  /* Review of 2026-12-11 (R2-1): the apex of a summary is a primary's (the loader's); a secondary or a catalog zone (an expire timer, serve-stale and
+   * secondary-stale-max: zone_expiry_state()) must wait for its entry, and send_axfr_response() decides.  The caller comes here only when the element
+   * has no entry, so the check below does not fire on that path: what keeps a secondary away today is that it is never without its entry (eviction
+   * refuses it, dbreg_evict_locked(); an element of the store is a primary's).  The element itself does not say reliably that it is a secondary
+   * (ZDIR_F_TICK shares its bit with ZDIR_F_BGLOAD), so there is no check on it here yet. */
+  const zone_db_entry_t *ee = zdir_entry(a->elem);
+  if (ee && zone_entry_ticks(ee)) return false;
   const zdir_apex_t *ap = atomic_load_explicit(&a->elem->apex, memory_order_acquire);
   if (!ap || ap->serial != zdir_serial(a->elem)) return false;
   char zname[DNS_NAME_TEXT_SIZE];
@@ -2939,6 +2977,7 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
     xfr_arm_out_limits(a);
     axfr_send_error(a->client_fd, a->req, a->req_len, 1, false, a->send_ede, 0xFFFF, NULL, tsig_key, a->tsig_mac, a->tsig_mac_len, &a->client_addr, a->client_len,
                     &a->server_addr, a->has_server_addr);
+    *rcode_out = 1;                        /* (FORMERR, for the response log) */
     return true;
   }
   if (!(client_serial == ap->serial || serial_is_newer(client_serial, ap->serial))) return false;
@@ -3038,7 +3077,7 @@ void *axfr_worker_thread(void *arg) {
   bool answered = false;
   uint8_t log_rcode = 0;
   if (!entry && args->elem) {
-    if (!args->recheck_acl && axfr_send_up_to_date_from_apex(args, pkey)) {            /* (an apex that is read before the zone's own ACL is known answers nobody) */
+    if (!args->recheck_acl && axfr_send_up_to_date_from_apex(args, pkey, &log_rcode)) {            /* (an apex that is read before the zone's own ACL is known answers nobody) */
       answered = true;
     } else if (args->await && (entry = args->await(args->elem, args->view_name)) == NULL) {
       xfr_log(LOG_LVL_WARNING, args->client_ip, args->client_port, args->elem->name,
@@ -3084,7 +3123,7 @@ void *axfr_worker_thread(void *arg) {
   args->snap = NULL;
   if (!answered) {
     xfr_arm_out_limits(args);
-    send_axfr_response(args->client_fd, args->qname, args->req, args->req_len,
+    log_rcode = send_axfr_response(args->client_fd, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
                        pkey, entry, args->tsig_mac, args->tsig_mac_len,
                        &args->client_addr, args->client_len,
                        args->has_server_addr ? &args->server_addr : NULL, args->has_server_addr);

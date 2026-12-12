@@ -99,6 +99,25 @@ test('zone info: 404 for a zone without a grant, whether it exists or not', with
   assert.equal((await root('GET', '/datasets/main/zones/example.test')).body.zone.waiting_for_signer, false);
 }));
 
+test('review of 2026-12-11 R1-9: the serial of a zone is that of its enabled SOA row at the apex, as the loader and the signer read it', withCast(async (d, { root }) => {
+  const serial = async () => (await root('GET', '/datasets/main/zones/example.test')).body.zone.serial;
+  const listed = async () => (await root('GET', '/datasets/main/zones')).body.zones.find((z) => z.name === 'example.test.').serial;
+  assert.equal(await serial(), 10);
+  const add = (name, serialNo, disabled) => d.backend.db.prepare('INSERT INTO records (domain_id, name, type, content, ttl, disabled, auth) VALUES (1, ?, ?, ?, 3600, ?, 1)')
+    .run(name, 'SOA', `ns1.example.test hostmaster.example.test ${serialNo} 7200 3600 1209600 300`, disabled);
+  // the first row by id is disabled: nobody answers with it, and the enabled row after it is the zone's
+  d.backend.db.exec("UPDATE records SET disabled = 1 WHERE domain_id = 1 AND type = 'SOA'");
+  assert.equal(await serial(), null, 'a zone without an enabled apex SOA has no serial');
+  add('example.test', 11, 0);
+  assert.equal(await serial(), 11);
+  assert.equal(await listed(), 11);
+  // an SOA row of another name is not the zone's, whatever its id
+  d.backend.db.exec("UPDATE records SET name = 'sub.example.test', disabled = 0 WHERE domain_id = 1 AND type = 'SOA' AND content LIKE '% 10 %'");
+  assert.equal(await serial(), 11);
+  d.backend.db.exec("UPDATE records SET disabled = 1 WHERE domain_id = 1 AND type = 'SOA' AND content LIKE '% 11 %'");
+  assert.equal(await serial(), null, 'only an SOA of another name is left');
+}));
+
 test('RRsets: a domain master reads the zone, a subdomain master its names and the apex SOA and NS', withCast(async (d, { root, dom, sub }) => {
   const r = await dom('GET', '/datasets/main/zones/example.test/rrsets');
   assert.deepEqual(names(r), [

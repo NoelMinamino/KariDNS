@@ -101,6 +101,12 @@ test('metadata and keys', async () => {
   assert.deepEqual(last(main)[1], [5]);
   FakeClient.script = () => ({ rows: [{ kind: 'X-KARIDNS-SIGNER', content: '0' }, { kind: 'PRESIGNED', content: '0' }] });
   assert.deepEqual(await db.getMeta(5), { signer: false, presigned: false, nsec3param: null });
+  // the same kind twice (upper(kind) matches both spellings): any row that is 1 counts, in either order (the loader, catchUp and the views read it so)
+  for (const rows of [[{ kind: 'X-KARIDNS-SIGNER', content: '1' }, { kind: 'X-KARIDNS-SIGNER', content: '0' }, { kind: 'PRESIGNED', content: '1' }, { kind: 'PRESIGNED', content: '0' }],
+    [{ kind: 'X-KARIDNS-SIGNER', content: '0' }, { kind: 'X-KARIDNS-SIGNER', content: '1' }, { kind: 'PRESIGNED', content: '0' }, { kind: 'PRESIGNED', content: '1' }]]) {
+    FakeClient.script = () => ({ rows });
+    assert.deepEqual(await db.getMeta(5), { signer: true, presigned: true, nsec3param: null });
+  }
   FakeClient.script = () => ({ rows: [{ id: 1, flags: 257, active: true, published: true, content: 'A' }, { id: 2, flags: 256, active: false, published: null, content: 'B' }, { id: 3, flags: 256, active: null, published: false, content: 'C' }] });
   assert.deepEqual((await db.getKeys(5)).map((k) => [k.flags, k.active, k.published]), [[257, true, true], [256, false, true], [256, false, false]]);
 });
