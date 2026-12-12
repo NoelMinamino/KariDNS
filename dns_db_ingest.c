@@ -87,9 +87,14 @@ _Static_assert(ZDIR_APEX_GLUE_PER_NS == KDB_NOTIFY_ADDR_PER_NS && ZDIR_APEX_NADD
 #define ING_SUMMARY_NFREQ 8       /* summary fetches (the apex of a zone out of memory, after a reload) in flight: they bring no zone data, so memory-limit does not hold them back, this does */
 /* ING_FETCH_LIMITED (16 in flight, fixed) held the reads of the whole server to what one fetch thread of the loader did (about 500 a second) and shed the rest, whatever
  * fetch-rate said.  The limit is database { fetch-concurrency } now (default loader-threads x 16): the loader reads that many zones in parallel; a request over it waits. */
-/* a fetch the loader has not answered by then is given up (the queries have timed out long before); a variable for the unit test */
+/* a request that the loader has not answered by then is late, when nothing at all came on the fetch stream since (a loader that answers others has this one in its queue: ING_LATE_BUSY times as long); fetch_expire(): a
+ * body goes on being waited for, for g_ing_fetch_gone_ms (the loader says nothing while it reads the zone, its first message is made when it has all of it), anything else is given up.  The queries have timed out long
+ * before.  Variables for the unit test */
+#define ING_LATE_BUSY 4
+#define ING_LATE_ROOM 64          /* requests there is room for in the table, at least: no late one is kept beyond that */
 #define STATIC_TEST
 STATIC_TEST _Atomic int64_t g_ing_fetch_timeout_ms = 30000;    /* (atomic: the test changes it while the thread runs) */
+STATIC_TEST _Atomic int64_t g_ing_fetch_gone_ms = 20 * 60 * 1000;      /* (more than the 900 seconds a statement may take on PostgreSQL, dns_db_pgsql.c: the loader says then that it failed) */
 /* review 2026-11-23 D-L4: a zone begun on a stream (ZONE_BEGIN) that gets no more data for this long is given up and the stream closed (zone_stalled()); a variable for the unit test */
 STATIC_TEST _Atomic int64_t g_ing_zone_stall_ms = 120000;      /* (atomic: the test changes it while the thread runs) */
 #define ING_FETCH_OUT_MAX (1u << 20)
@@ -195,6 +200,7 @@ typedef struct {
   bool probe;                            /* the one request for a view whose database could not be read, of the scan or the list (dbv_note()) */
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
   bool busy;                             /* the loader answered "busy" (KDB_FETCH_BUSY_REASON): overload, not a failure of the zone: the queries that wait are dropped, not answered SERVFAIL (0.7) */
+  bool late;                             /* a body that the loader has not sent in time and that is waited for still (fetch_late()): it holds no place, and is no probe any more */
   bool timedout;                         /* (review #279, 2) the loader did not answer in time (fetch_expire()): not a read that failed, counted apart (dd_tmo) */
   bool reqfetch;                         /* the fetch of the zone a `karictl reload <zone>` asks for: the answer of the request waits for it */
   /* 0.7, a lookup of a name (FETCH_REQ mode KDB_FETCH_LOOKUP, or LOOKUP_FULL: the body of the zone that is found follows the answer, with the same request id).  `zone` is the name asked for until the answer; a request whose answer has a zone
@@ -2208,7 +2214,7 @@ static void dd_tick(ing_t *g, int64_t now) {
    * once a window; the fill goes on by itself when the queries leave the loader a worker, which a NOTICE says */
   if (g->bg_on && g->fetch_fd >= 0 && g->fs_done == 0) {
     /* (review #279, 4, A) not the queries' doing when reads of the database failed in the window (the fill's own, or any): counted and said apart.  Only real read errors count: bodies
-     * that expired (the loader did not answer in time) or were answered busy are the loader being behind, which is what a flood of queries does (with the 30 s time-out of a fetch a window
+     * that expired (the loader did not answer in time) or were answered busy are the loader being behind, which is what a flood of queries does (with the time-out of a fetch a window
      * without progress nearly always has some), so they leave the window a stall of the queries */
     const bool failing = g->fs_fail > 0 || g->dd_fail > 0 || dbv_any_away(g, NULL);      /* (... or a view waits for its database, and is asked for once in a while only) */
     if (failing) {
@@ -3299,7 +3305,7 @@ int64_t db_ingest_test_kick_pause(void) {
  * for (the list below).  After such answers for ING_DBV_BAD different zones in a row the view is away (a few zones that can never be read are not the database, however often they are asked for; the lookups of names count as one zone, as many names may be of one): one WARNING; the scan passes its records (db_recon_scan_pause(): a mass change or a first fill does
  * not fail through every zone, again and again) and does not end, and the zones of the list are not due at times of their own.  One zone of the view is asked for after 1, 2, 4 ... 60 seconds, the probe: one that
  * the scan finds (a zone that failed is on the list and the scan passes it, so each probe is another zone), else, when the scan is off or finds none, the one of the list that has waited longest.  An answer that
- * the loader read (a body, a lookup's answer, a verdict) ends it: one NOTICE, the scan goes on at once and the zones of the list are due.  The other views are not touched.  The requests of queries are made as
+ * the loader read (a body, a lookup's answer, a verdict) ends it (one that gets no answer in time counts as a read that failed, dbv_late()): one NOTICE, the scan goes on at once and the zones of the list are due.  The other views are not touched.  The requests of queries are made as
  * ever, and their answers count too. */
 #define ING_DBV_BAD 8
 #define ING_DBV_SCAN_MS 5000         /* a view to be tried: the list gives the zone when the scan has found none for so long (it is held, or the store is large) */
@@ -3312,12 +3318,13 @@ struct ing_dbv {
   uint32_t bad;                                          /* zones whose reads failed in a row, up to ING_DBV_BAD: bz[] has the hashes of their names (the lookups: 0) */
   uint32_t bz[ING_DBV_BAD];
   int64_t next_ms, since_ms;
+  int64_t ans_ms;                                        /* when the loader last read the database of the view for a request */
 };
 static struct ing_dbv *dbv_get(ing_t *g, const char *view, bool make) {
   for (uint32_t i = 0; i < g->ndbv; i++)
     if (strcasecmp(g->dbv[i].view, view) == 0) return &g->dbv[i];
   if (!make) return NULL;
-  struct ing_dbv *n = realloc(g->dbv, (g->ndbv + 1) * sizeof(*n));      /* (one for a view of the configuration whose reads failed: a few) */
+  struct ing_dbv *n = realloc(g->dbv, (g->ndbv + 1) * sizeof(*n));      /* (one for a view of the configuration: a few) */
   if (!n) return NULL;
   g->dbv = n;
   struct ing_dbv *const v = &n[g->ndbv++];
@@ -3479,22 +3486,41 @@ static void dbv_back(ing_t *g, struct ing_dbv *v) {
     }
   bulk_kick(g);
 }
+/* a request brought no answer of the database; bad: that says something of the database */
+static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad, const char *why);
+/* ... the loader did not answer in time.  A database that is silent (a host that lost its power, a firewall) is away like one that refuses; a loader that has read it for another request meanwhile is slow.  Without a
+ * loader nothing is said of the database, but a probe is over */
+static void dbv_late(ing_t *g, const ing_freq_t *r, const char *why) {
+  if (!g->store_proto || !dbdir()) return;
+  struct ing_dbv *const v = dbv_get(g, r->view_name, true);
+  if (!v) return;
+  const int64_t from = r->sent_ms > v->ans_ms ? r->sent_ms : v->ans_ms;
+  dbv_fail(g, v, r, g->fetch_fd >= 0 && dns_mono_ms() - from >= atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed), why);
+}
 /* a request is over: what it says of the database of its view */
 static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
+  if (r->timedout) {
+    dbv_late(g, r, why);
+    return;
+  }
   if (!g->store_proto || !dbdir()) return;
-  struct ing_dbv *const v = dbv_get(g, r->view_name, r->unread);
+  struct ing_dbv *const v = dbv_get(g, r->view_name, true);
   if (!v) return;
   if (ok || r->answered) {
+    v->ans_ms = dns_mono_ms();
     if (v->st != DBV_OK || v->bad > 0 || v->said) dbv_back(g, v);
     return;
   }
-  if (r->unread && v->bad < ING_DBV_BAD) {
+  dbv_fail(g, v, r, r->unread, why);
+}
+static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad, const char *why) {
+  if (bad && v->bad < ING_DBV_BAD) {
     const uint32_t zh = r->mode == KDB_FETCH_LOOKUP || r->mode == KDB_FETCH_LOOKUP_FULL ? 0 : r->zh;
     uint32_t i = 0;
     while (i < v->bad && v->bz[i] != zh) i++;
     if (i == v->bad) v->bz[v->bad++] = zh;
   }
-  if (v->st == DBV_PROBE ? r->probe : r->unread && (v->st == DBV_TRY || (v->st == DBV_OK && v->bad >= ING_DBV_BAD))) dbv_away(g, v, why);      /* (a probe that had no answer at all, too) */
+  if (v->st == DBV_PROBE ? r->probe : bad && (v->st == DBV_TRY || (v->st == DBV_OK && v->bad >= ING_DBV_BAD))) dbv_away(g, v, why);      /* (a probe that had no answer at all, too) */
 }
 /* the views whose time has come: the scan may take one zone of each */
 static void dbv_tick(ing_t *g) {
@@ -5091,7 +5117,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
      * round again (bg_fail).  The probe of a view that is away is, whatever it failed with (no answer in time, busy): the scan would give the same zone as every later probe, and one zone that the loader cannot read
      * in time kept the view away after its database was back.  Anything else lets the zone go. */
-    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || done.probe || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
+    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || done.probe || done.timedout || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
       uint32_t hz;
       waits = db_recon_hold(done.view_name, done.zone, &done.st, &hz) == DBC_OK;
@@ -5252,19 +5278,44 @@ static void fetch_fail_all(ing_t *g, const char *why) {
     if (g->freq[i].active) fetch_complete(g, &g->freq[i], false, why);
 }
 
+/* A body did not come in time.  The loader says nothing while it reads a zone, so this may be a zone that takes long: it was thrown away when it came, and asked for again, for ever.  The request stays (nobody asks for the zone a
+ * second time: fetch_find_zone(); the body is taken when it comes, if the record still wants it), but nothing waits for it: its place goes to the queries, `karictl reload` is answered, and a view is tried with another zone.
+ * The queries that wait have their own time (park-timeout). */
+static void fetch_late(ing_t *g, ing_freq_t *r, const char *why) {
+  r->late = true;
+  atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
+  g->dd_tmo++;
+  dbv_late(g, r, why);
+  r->probe = false;
+  if (r->placed) park_place_give();
+  r->placed = false;
+  if (r->reqfetch) req_fetch_done(g, r, false, why);
+  r->reqfetch = false;
+}
 static void fetch_expire(ing_t *g) {
   if (g->nfreq == 0) return;
-  int64_t now = dns_mono_ms();
-  const int64_t tmo = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed);
-  for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
-    if (g->freq[i].active && now - g->freq[i].sent_ms >= tmo) {
-      g->freq[i].timedout = true;
-      atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
-      fetch_complete(g, &g->freq[i], false, "the loader did not answer in time");
+  static const char why[] = "the loader did not answer in time";
+  const int64_t now = dns_mono_ms();
+  const int64_t tmo = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed), gone = atomic_load_explicit(&g_ing_fetch_gone_ms, memory_order_relaxed);
+  for (uint32_t i = 0; i < ING_FETCH_MAX; i++) {
+    ing_freq_t *const r = &g->freq[i];
+    const int64_t age = now - r->sent_ms;
+    if (!r->active || age < tmo) continue;
+    if (g->fetch_fd >= 0) {
+      if (g->fcur && g->fcur->fetch_id == r->id) continue;                /* (its body is coming: zone_stall_check() looks after one that stops) */
+      if (!r->late && now - g->f_rx_ms < tmo && age < ING_LATE_BUSY * tmo) continue;
+      if (r->mode == KDB_FETCH_FULL && age < gone && g->nfreq < ING_FETCH_MAX - ING_LATE_ROOM) {
+        if (!r->late) fetch_late(g, r, why);
+        continue;
+      }
     }
+    r->timedout = true;
+    atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
+    fetch_complete(g, r, false, why);
+  }
 }
 
-/* the requests the workers have pushed since the last time */
+
 /* D1a milestone 4: the zones to read although no query asked for them yet (a pinned zone that came as a summary; the warm-up of step 7 will use the
  * same list).  They go after the requests of the queries, at most ING_WARM_NFREQ in flight, and a zone that cannot be asked for now (the rate, the
  * limit) waits at the end of the list. */
@@ -6241,6 +6292,7 @@ static void fetch_adopt(ing_t *g, int fd) {
         if (r->lkst == LKS_ASK && r->mode == KDB_FETCH_LOOKUP_FULL && !(g->loader_feat & KDB_FEAT_LOOKUP_BODY)) r->mode = KDB_FETCH_LOOKUP;      /* (the new loader has not said it has the body: it is asked what every loader that looks up answers) */
       }
       r->sent_ms = dns_mono_ms();
+      r->late = false;
       (void)fetch_send_req(g, r);
     }
   if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);

@@ -6986,10 +6986,10 @@ static size_t fq_bg_cap(size_t workers, uint32_t p, int64_t age_ms) {
     const size_t cap = (size_t)FETCH_BG_BATCH_MAX * FGP_HALF / (FGP_HALF + p);
     return cap > FETCH_BATCH_MAX ? cap : FETCH_BATCH_MAX;
 }
-/* (review #279, 2) a request of the fill that waited in the queue as long as the Backend waits for an answer (its g_ing_fetch_timeout_ms, 30 s) is not read: the Backend has given it up
- * and asks again for the zone, so it would only take a read of the database and a place of the queue (a long flood of queries kept up to FQ_MAX of them, and the requests of queries were
+/* (review #279, 2) a request of the fill that waited in the queue as long as the Backend waits for a body (its g_ing_fetch_gone_ms, 20 minutes; not less: one that the Backend waits for and that is dropped here is asked for again only after that time) is not read: the Backend has given it up
+ * and asks again for the zone, so it would only take a read of the database and a place of the queue (with a Backend that gave up after 30 s a long flood of queries kept up to FQ_MAX of them, and the requests of queries were
  * then answered busy).  The requests are in arrival order: the first request of the fill is its oldest.  Drops them (fq_lock held) and returns how many. */
-#define FQ_BG_STALE_MS 30000
+#define FQ_BG_STALE_MS (20 * 60 * 1000)
 static _Atomic uint64_t g_fq_stale;                        /* requests of the fill dropped for their age, since the start */
 static size_t fq_drop_stale(struct lio *io, int64_t now) {
     size_t i = 0;
