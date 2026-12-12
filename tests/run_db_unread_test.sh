@@ -121,25 +121,41 @@ new_everywhere() {   # new_everywhere ADDRESS SECONDS: every 10th zone answers w
     done
     [ "$ne_bad" = 0 ]
 }
+# What may be asked for in an outage of N seconds, as reads that fail:
+#   the bodies that are on their way when it begins: at most FILL, the fill's limit for loader-threads 2 (conf(); ING_FILL_NFREQ_MIN, store.ingest.fill_limit)
+#   the requests that take the places of the first BAD that fail: the scan stops when so many failed in a row (ING_DBV_BAD)
+#   one zone after 1, 3, 7, 15 ... seconds (pauses of 1, 2, 4, 8 ...), and one more as the clock has whole seconds
+#   z1.test, which has no SOA, in a first fill
+# A scan that goes on, or zones that failed and are asked for again at times of their own, are some hundreds more
+FILL=256; BAD=8
+may_ask() {   # may_ask SECONDS
+    ma_n=$((FILL + BAD + 1 + 1)); ma_at=1; ma_step=2
+    while [ "$ma_at" -le "$1" ]; do ma_n=$((ma_n + 1)); ma_at=$((ma_at + ma_step)); ma_step=$((ma_step * 2)); done
+    echo "$ma_n"
+}
 # the database is away in the middle of the work: outage WHAT.  Called with the server at the work; returns after the database is back
 outage() {
     o_f=$(key store.recon.bodies.fetched); o_x=$(key store.recon.bodies.failed); o_l=$(wc -l < "$T/a.log" | tr -d ' ')
     within 60 over store.recon.bodies.fetched "$o_f" || fail "$1: no body came before the outage: nothing is shown"
+    o_lim=$(key store.ingest.fill_limit)
+    [ "$o_lim" -le "$FILL" ] || fail "$1: the fill may have $o_lim bodies on their way: the limit of this test is for $FILL"
+    o_t=$(date +%s)
     db_off
     within 90 over store.recon.bodies.failed "$((o_x + 8))" && pass "$1: reads fail while the database is away (bodies fetched before: $(key store.recon.bodies.fetched))" || { fail "$1: no read failed"; slog 'DB'; }
     sleep "$OUT_S"
     o_n=$(($(key store.recon.bodies.failed) - o_x))
-    [ "$o_n" -le 700 ] && pass "$1: the scan stopped: $o_n of $NZ zones asked for in the outage" || fail "$1: $o_n reads failed in $OUT_S s: the scan goes through every zone"
+    o_may=$(may_ask $(($(date +%s) - o_t)))
+    [ "$o_n" -le "$o_may" ] && pass "$1: one zone at a time is tried: $o_n of $NZ zones asked for in the outage (at most $o_may)" || fail "$1: $o_n reads failed in $(($(date +%s) - o_t)) s (want at most $o_may): the scan goes on, or the zones that failed are asked for again and again"
     o_lines=$(tail -n "+$((o_l + 1))" "$T/a.log" | wc -l | tr -d ' ')
     [ "$o_lines" -le 100 ] && pass "$1: $o_lines lines in the log" || { fail "$1: $o_lines lines in the log in the outage"; tail -n 5 "$T/a.log" | cut -c1-200 | sed 's/^/         /'; }
-    o_w=$(tail -n "+$((o_l + 1))" "$T/a.log" | grep -c "the database of view 'default' cannot be read")
-    [ "$o_w" = 1 ] && pass "$1: one WARNING: $(grep "the database of view 'default' cannot be read" "$T/a.log" | tail -n 1 | sed 's/.*\[DB\] //' | cut -c1-200)" || fail "$1: $o_w lines that the database of the view cannot be read (want 1)"
+    o_w=$(tail -n "+$((o_l + 1))" "$T/a.log" | grep -c "the database of view '__default__' cannot be read")
+    [ "$o_w" = 1 ] && pass "$1: one WARNING: $(grep "the database of view '__default__' cannot be read" "$T/a.log" | tail -n 1 | sed 's/.*\[DB\] //' | cut -c1-200)" || fail "$1: $o_w lines that the database of the view cannot be read (want 1)"
     db_on
 }
 the_end() {   # the_end WHAT ADDRESS: after the outage
     new_everywhere "$2" 150 && pass "$1: every zone that was looked at has its version ($2)" || { fail "$1: $ne_bad zones do not have their version 150 s after the database is back (the first: $ne_first, want $2)"; slog 'DB'; }
     within 60 rejected_is 1 && pass "$1: one zone is marked, the one without an SOA" || fail "$1: store.zones.rejected $(key store.zones.rejected) (want 1: z1.test)"
-    within 20 grep -q "the database of view 'default' can be read again" "$T/a.log" && pass "$1: the NOTICE that the database is back" || fail "$1: no NOTICE that the database can be read again"
+    within 20 grep -q "the database of view '__default__' can be read again" "$T/a.log" && pass "$1: the NOTICE that the database is back" || fail "$1: no NOTICE that the database can be read again"
 }
 rejected_is() { [ "$(key store.zones.rejected)" = "$1" ]; }
 stored_is() { [ "$(key store.zones.stored)" = "$1" ]; }
