@@ -2517,6 +2517,79 @@ static void test_bgload_cache(void) {
     zone_retire_process(true);
 }
 
+/* The control thread's tick list follows the kind of a zone (a secondary, a catalog member), not a flag of its element.  BGLOAD had the bit of the old TICK flag
+ * (0x4000): the cache manager's scan drops BGLOAD of a zone that queries ask for, so a DB secondary that was asked for lost its TICK and left the list at the next full
+ * rebuild (no refresh, retry, EXPIRE or NOTIFY handling any more); a primary marked BGLOAD read as TICK and entered the list. */
+static void test_tick_kind_not_flag(void) {
+    printf("[TEST] tick list: a queried DB secondary stays in it after the cache manager's scan and a full rebuild; a BGLOAD primary does not enter it...\n");
+    dbreg_reset();
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    gc_snapshot_wait_idle();
+    zone_retire_process(true);
+    zone_db_entry_t *sec = new_secondary_entry("default", "tk-sec.test.", NULL, 1);
+    uint8_t dg[32] = { 5 };
+    bool shd = false;
+    {
+        msg_t m;
+        char why[128];
+        zone_msg(&m, "tk-sec.test.", 1, 1);                                    /* (data: the secondary's bytes keep the manager over its limit) */
+        CHECK(install_msgs(sec, "tk-sec.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
+    }
+    CHECK(dbreg_commit("default", "tk-sec.test.", sec, true, 9601, 1, dg, &shd) == 0 && !shd);
+    CHECK(snapshot_apply_db_delta() == 1 && in_snapshot("default", sec));
+    bool in_tick = false;
+    CHECK(tick_list("default", sec, &in_tick) == 1 && in_tick);
+    /* queries ask for the secondary, and the cache manager scans the registry (a limit below anything: only the secondary is there, which is never taken out) */
+    atomic_fetch_add_explicit(&sec->ctr[ZCTR_QUERIES], 5, memory_order_relaxed);
+    dbreg_cache_set_limit(1);
+    for (int r = 0; r < 3; r++) (void)dbreg_cache_round();                   /* (a round goes on from where the last one stopped, to the end of a cycle) */
+    dbreg_cache_set_limit(0);
+    CHECK(dbreg_lookup_entry("default", "tk-sec.test.") == sec);
+    /* a primary that only a background fetch brought, and a primary whose served entry is replaced (the delta rebuilds the tick list from the index) */
+    zone_db_entry_t *bg = add_zone("default", "tk-bg.test.", 1, 1, 9602);
+    zone_db_entry_t *p1 = add_zone("default", "tk-pri.test.", 1, 1, 9603);
+    CHECK(bg && p1 && snapshot_apply_db_delta() == 2 && in_snapshot("default", bg) && in_snapshot("default", p1));
+    dbreg_bg_loaded("default", "tk-bg.test.");
+    CHECK((dbreg_test_flags("default", "tk-bg.test.") & ZDIR_F_BGLOAD) != 0);
+    zone_db_entry_t *p2 = new_entry("default", "tk-pri.test.");
+    {
+        msg_t m;
+        char why[128];
+        zone_msg(&m, "tk-pri.test.", 2, 1);
+        CHECK(install_msgs(p2, "tk-pri.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
+        CHECK(dbreg_commit("default", "tk-pri.test.", p2, true, 9603, 2, dg, &shd) == 0);
+    }
+    CHECK(snapshot_apply_db_delta() >= 1 && in_snapshot("default", p2));
+    int n = tick_list("default", sec, &in_tick);
+    if (!(n == 1 && in_tick)) printf("  after the full rebuild the tick list has %d element(s), the queried secondary %s\n", n, in_tick ? "among them" : "missing");
+    CHECK(n == 1 && in_tick);
+    n = tick_list("default", bg, &in_tick);
+    if (in_tick) printf("  the BGLOAD primary is in the tick list (%d element(s))\n", n);
+    CHECK(!in_tick);
+    /* a SIGHUP rebuild of the view (zdir_tick_init()) makes the same list */
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    CHECK(tick_list("default", sec, &in_tick) == 1 && in_tick);
+    CHECK(tick_list("default", bg, &in_tick) == 1 && !in_tick);
+    /* a primary taken out of memory becomes a secondary in the database meanwhile: its element stays in the index and gets the secondary's entry (no replacement, no
+     * addition), and the next delta still puts it in the tick list */
+    zone_db_entry_t *ev = add_zone("default", "tk-ev.test.", 1, 1, 9604);
+    CHECK(ev && snapshot_apply_db_delta() == 1 && in_snapshot("default", ev));
+    zone_prev_expire(time(NULL) + 1000000);
+    zone_retire_process(true);
+    CHECK(dbreg_test_evict("default", "tk-ev.test."));
+    CHECK(snapshot_apply_db_delta() >= 0);
+    zone_db_entry_t *es = new_secondary_entry("default", "tk-ev.test.", NULL, 1);
+    CHECK(dbreg_commit("default", "tk-ev.test.", es, true, 9604, 0, dg, &shd) == 0 && !shd);
+    CHECK(snapshot_apply_db_delta() >= 0 && name_in_snapshot_is("default", "tk-ev.test.", es));
+    n = tick_list("default", es, &in_tick);
+    if (!in_tick) printf("  the zone that came back as a secondary is not in the tick list (%d element(s))\n", n);
+    CHECK(n == 2 && in_tick);
+    CHECK(dbreg_pending_count() == 0);                                            /* (the mark of the delta is given back) */
+    gc_snapshot_wait_idle();
+    dbreg_reset();
+    zone_retire_process(true);
+}
+
 /* ---- 0.7 signer-wait without the store (ZONE_HOLD): a zone held for the signer stays in memory under memory-limit (c), its hold lives across a loader's restart until the
  * loader's first batch says it again (d); a zone that is out of memory is marked, and the fetch that reads it says so ---- */
 static void test_signer_marks(void) {
@@ -3377,6 +3450,7 @@ int main(void) {
     test_zone_bytes();
     test_prev_db();
     test_bgload_cache();
+    test_tick_kind_not_flag();
     test_signer_marks();
     test_room_on_demand();
     test_prev_concurrent();

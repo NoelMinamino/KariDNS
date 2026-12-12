@@ -806,7 +806,11 @@ enum { ZDIR_ST_ABSENT = 0, ZDIR_ST_RESIDENT, ZDIR_ST_LOADING, ZDIR_ST_ERROR };
 #define ZDIR_F_DELETED   0x2000u   /* a registry element that left the registry (waiting to leave the index) */
 #define ZDIR_F_BGLOAD    0x4000u   /* D1a step 8: only a background fetch (a CNAME or glue that leads into the zone) brought it into memory: the first to go when memory-limit needs room, but
                                     * kept while there is room (unlike EVICT_NEXT); the mark is dropped when queries ask for the zone (the cache manager's scan) */
-#define ZDIR_F_TICK      0x4000u   /* the control thread's tick looks at the zone (secondary, catalog member) */
+/* (no flag says whether the control thread's tick looks at a zone: the kind of its entry does, zone_entry_ticks(); a TICK flag shared the bit of BGLOAD, and the
+ * cache manager's scan that drops BGLOAD took a queried DB secondary out of the tick list.  0x8000 is ZDIR_F_GARB, dns_snapshot_rcu.c: the word is full.)
+ * A NEW FLAG GOES INTO ZDIR_F_LIST below as well: a _Static_assert in dns_snapshot_rcu.c checks that no two flags of the list (and ZDIR_F_GARB) share a bit. */
+#define ZDIR_F_LIST ZDIR_F_PRESIGNED, ZDIR_F_ALIAS, ZDIR_F_WILDCARD, ZDIR_F_PIN, ZDIR_F_NOCACHE, ZDIR_F_NOTIFY_DEFER, ZDIR_F_EVICT_NEXT, ZDIR_F_BUSY, \
+                    ZDIR_F_WARM, ZDIR_F_NOAPEX, ZDIR_F_XFRLOAD, ZDIR_F_NOTIFY_DUE, ZDIR_F_QUEUED, ZDIR_F_DELETED, ZDIR_F_BGLOAD
 /* (flags are changed under g_zone_db_rebuild_lock; a reader that needs one while a writer may change it reads it with an atomic load of
  * the whole word, a later milestone's job.  What a reader looks at today is in `kind`, which never changes.) */
 /* zdir_elem_t.kind: what the element is, fixed when it is made (readers look at it without a lock) */

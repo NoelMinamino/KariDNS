@@ -506,6 +506,16 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 
 ### Bug fixes
 
+- **A DB secondary that queries asked for stopped refreshing under `memory-limit`** (#460): the flag that put a zone in the control
+  thread's tick list had the bit of the flag that marks a zone a background fetch brought (`BGLOAD`). The cache manager drops that mark when queries ask for the
+  zone, and for a database secondary this dropped the tick: the next full rebuild of the list (a primary of the view replaced by a new version) left it out, and the
+  zone had no refresh, retry, EXPIRE (RFC 1035 section 3.3.13) or NOTIFY handling until the loader committed it again. A primary marked `BGLOAD` entered the list
+  instead, and a secondary read as `BGLOAD` was offered to the eviction first. The list is now made from the kind of the zone (a secondary or a catalog member), the
+  tick flag is gone, and a build-time check makes sure no two flags of an element share a bit. A primary that was out of memory and comes back as a secondary (its
+  type changed in the database meanwhile) now enters the list at the next delta; before, it waited for some later full rebuild.
+- **The ERROR line of a quarantined store could be missing** (#460): when the store of the secondaries' copies is damaged at the start (it is moved aside and
+  made again), the server logs how many secondary zones start without their copy. The count was read after the restore thread had started, and that thread
+  could clear the marks first (on an empty store it takes a millisecond): the line said nothing. It is counted before the thread starts.
 - **Siblings of the 0.7 review round 3 (PRs 448 to 453)**:
   - The singleton rule (one CNAME, DNAME or RESINFO RR for a name) compared the `$LOCATION-TAG` / `$ECS-SUBNET-TAG` names of two RRs with `strcmp()`, while a query,
     the zone image and the lint match a tag without regard to case: `foo` and `FOO` are one tag there, so two different CNAMEs under them were two classes and the zone was
