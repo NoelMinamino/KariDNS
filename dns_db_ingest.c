@@ -1327,7 +1327,7 @@ static void sec_not_now(ing_job_t *j, const char *why) {
   j->sec_again = true;
   job_reject(j, why);
 }
-static void job_execute_secondary(ing_job_t *j) {
+static void job_execute_secondary_held(ing_job_t *j) {
   const db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
   const bool np = j->iv_st_np && dbdir();                /* (the zone was a secondary already when its settings were asked for) */
   const bool gate = j->sec || np || (j->zkind == KDB_ZK_CATALOG && j->iv_st_valid && dbdir());      /* the settings are for the stamp the record had: nothing is taken from them when the database changed or deleted the zone since */
@@ -1492,6 +1492,13 @@ rejected:
   if (prim) xfr_entry_release(prim);
   if (j->oom) j->sec_again = gate;
   (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
+}
+
+/* (the entry the zone has is held: the reconcile thread may delete the zone meanwhile, and its settings are changed here) */
+static void job_execute_secondary(ing_job_t *j) {
+  zone_db_entry_t *const held = dbreg_pin_entry(j->view_name, j->zone);
+  job_execute_secondary_held(j);
+  if (held) xfr_entry_release(held);
 }
 
 /* 0.7 M3: the zone images that came (store.fill.*, karictl store): validated, their octets and the time of the validation, the ones that were refused, and what became of the others: put in the
