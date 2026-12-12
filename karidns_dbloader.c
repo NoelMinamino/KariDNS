@@ -488,7 +488,7 @@ typedef struct {
     bool noname_more;                    /* ... and there were more than it holds */
     bool noname_owed;
     /* every name could be read (one_unreadable(), a scan of `domains`) when the change log ended there and the file was this one: true until something is written.  pos 0: not known */
-    struct { uint64_t pos; dev_t dev; ino_t ino; time_t mtime; off_t size; } names_ok;
+    struct { uint64_t pos; int64_t schema; dev_t dev; ino_t ino; time_t mtime; off_t size; } names_ok;
     /* what was said in the log of the zones whose rows have a cell that is no value: once for each zone and reason (st_bad_note()) */
     struct { int64_t id; uint32_t h; bool seen; } bad_said[VS_BAD_MAX];      /* (seen: by the pass that goes on, st_bad_sweep()) */
     unsigned n_bad_said;
@@ -2875,7 +2875,7 @@ static void lg_refused_rest(void) {
     pthread_mutex_lock(&g_ref_lock);
     const unsigned n = dns_mono_ms() - g_ref_ms >= REF_MS ? atomic_exchange(&g_ref_rest, 0) : 0;
     pthread_mutex_unlock(&g_ref_lock);
-    if (n) lg(LOG_ERR, "%u more zone(s) are refused (`karictl dbstatus <zone>` says which one it is)", n);
+    if (n) lg(LOG_ERR, "%u more refusals of zones were not named, a zone that was read more than once counted each time (`karicheck db` lists every zone that is refused, with the reason)", n);
 }
 
 /* A read of x failed on conn (its own connection, or that of the reader of the zones: run_task()); the reason goes to errtext.  Every read of a fetch comes here, so that a verdict is one line, whichever statement met the cell */
@@ -4960,14 +4960,16 @@ static int one_unreadable(ctx_t *x, const char *zone, int64_t id) {
     if (x->drv->unreadable_name) {
         /* (any: a scan, in the thread that does everything else too.  Its answer "none" holds until the database changes, so that a script that reloads a thousand zones that are gone makes one scan) */
         uint64_t pos = 0;
+        int64_t schema = 0;
         struct stat sb;
-        const bool key = id == 0 && x->one_file && x->drv->names_logged && x->drv->names_logged(x->conn) && x->drv->changes_max && stat(x->one_file, &sb) == 0 && x->drv->changes_max(x->conn, &pos) == 0 && pos != 0;
-        if (key && vs->names_ok.pos == pos && vs->names_ok.dev == sb.st_dev && vs->names_ok.ino == sb.st_ino && vs->names_ok.mtime == sb.st_mtime && vs->names_ok.size == sb.st_size) return 0;
+        const bool key = id == 0 && x->one_file && x->drv->names_logged && x->drv->names_logged(x->conn, &schema) && x->drv->changes_max && stat(x->one_file, &sb) == 0 && x->drv->changes_max(x->conn, &pos) == 0 && pos != 0;
+        if (key && vs->names_ok.pos == pos && vs->names_ok.schema == schema && vs->names_ok.dev == sb.st_dev && vs->names_ok.ino == sb.st_ino && vs->names_ok.mtime == sb.st_mtime && vs->names_ok.size == sb.st_size) return 0;
         const int rc = x->drv->unreadable_name(x->conn, id, &f);
         if (rc != 0) return db_err(x, rc, "looking for a domain whose name is no value");
         if (id == 0) vs->names_ok.pos = 0;
         if (key && f == 0) {
             vs->names_ok.pos = pos;
+            vs->names_ok.schema = schema;
             vs->names_ok.dev = sb.st_dev;
             vs->names_ok.ino = sb.st_ino;
             vs->names_ok.mtime = sb.st_mtime;

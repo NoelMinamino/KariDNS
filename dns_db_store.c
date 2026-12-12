@@ -2156,6 +2156,8 @@ static void bulk_end_check(store_t *st) {
   static bool asked;                                         /* (0.7: with an index delta the end waits for its build: the call is repeated, the line said once) */
   static unsigned quiet;
   static int how0;
+  db_recon_status_t r;
+  db_recon_status(&r);                                       /* (first: the end of a pass writes the two below before it is no longer active) */
   const int how = store_bulk(st);
   if (how == 0) atomic_store_explicit(&G.bulk_short_ms, 0, memory_order_relaxed);
   const int64_t from = how == 1 ? atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) : 0;      /* (1: the passes have not all ended complete) */
@@ -2165,8 +2167,6 @@ static void bulk_end_check(store_t *st) {
     asked = false;
     if (how != 2 && from == 0) return;
   }
-  db_recon_status_t r;
-  db_recon_status(&r);
   if (how == 1 && r.active) return;                          /* (the next pass; what was seen before it counts: while a name cannot be read and the database is written all the time a pass follows the other, with less than the time of two looks between them) */
   bool scan_on = false;
   const uint64_t idle = db_ingest_fill_scan(&scan_on);     /* (not `since the passes ended': the scan of a small database was over before this saw the end, and with one refused zone the fill never ended) */

@@ -3355,6 +3355,7 @@ struct ing_dbv {
   char view[KARIDNS_VIEW_NAME_MAX];
   uint8_t st, tries;
   bool said;                                             /* the WARNING was written, and not the NOTICE */
+  bool quiet;                                            /* DBV_OK: nothing came for the view for ING_DBV_SILENT while its requests were out, and the loader answers for others: the scan and the list ask for no more of its zones (dbv_quiet()) */
   bool none;                                             /* DBV_TRY: the scan went through the store and found no zone of the view */
   uint32_t bad;                                          /* zones whose reads failed in a row, up to ING_DBV_BAD: bz[] has the hashes of their names (the lookups: 0) */
   uint32_t bz[ING_DBV_BAD];
@@ -3454,6 +3455,7 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
       const int vst = v ? v->st : DBV_OK;
       if (vst == DBV_AWAY) at = v->next_ms;              /* (the database of its view cannot be read: one zone is tried at that time, none at its own) */
       else if (vst == DBV_PROBE) at = now + ING_LATER_MAX_MS;      /* (the end of the probe sets the time) */
+      else if (v && v->quiet) at = now + ING_LATER_MS;   /* (looked at again: its end may be that nothing is out) */
       else if (vst == DBV_TRY && g->bg_on && !v->none && now < v->next_ms + ING_DBV_SCAN_MS) at = v->next_ms + ING_DBV_SCAN_MS;      /* (the scan's zones first: dbv_scan_none()) */
       else if (fetch_find_zone(g, (uint16_t)vi, g->lt[k].zone, KDB_FETCH_FULL)) at = g->lt[k].at_ms = now + ING_LATER_MS;      /* (a query asked for it: that answer may be the end of it) */
       else if (vst == DBV_OK) {
@@ -3498,8 +3500,27 @@ static bool dbv_any_away(const ing_t *g, int64_t *at) {
   if (at) *at = t != INT64_MAX ? t : dns_mono_ms() + ING_LATER_MAX_MS;      /* (a probe alone: its end, dbv_note(), sets the time) */
   return any;
 }
+/* a view that is silent while the loader answers for others (dbv_late()): more requests for it would fill the table with late ones, up to ING_LATE_ROOM of its end, for as long as ING_DBV_ALONE lasts.  It is not away: the
+ * requests that are out are waited for, no line is written.  It ends with whatever comes for the view, and when none of its requests is out any more (dbv_tick()): the scan goes through the store once more then, as it
+ * has passed the zones of the view, and it does not end before */
+static void dbv_quiet(ing_t *g, struct ing_dbv *v, bool on) {
+  if (v->quiet == on) return;
+  v->quiet = on;
+  db_recon_scan_pause(v->view, on);
+  if (on) return;
+  g->lt_due = dns_mono_ms();
+  if (!g->bg_on) return;
+  if (g->bg_zid != 0) g->bg_again = true;
+  g->bg_retry_ms = 0;
+}
+static bool dbv_any_quiet(const ing_t *g) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (g->dbv[i].quiet) return true;
+  return false;
+}
 static void dbv_away(ing_t *g, struct ing_dbv *v, bool silent, const char *why) {
   v->st = DBV_AWAY;
+  v->quiet = false;                                      /* (the scan passes its zones still) */
   v->next_ms = dns_mono_ms() + ing_backoff(v->tries);
   if (v->tries < 255) v->tries++;
   if (g->bg_retry_ms > v->next_ms) g->bg_retry_ms = v->next_ms;
@@ -3553,6 +3574,7 @@ static void dbv_late(ing_t *g, const ing_freq_t *r, bool again, const char *why)
     if (v->sil_ms == 0 || r->sent_ms > v->sil_last + tmo) v->sil_ms = from;      /* (no request was out between the last silence and this one) */
     v->sil_last = now;
     silent = now - v->sil_ms >= ING_DBV_ALONE * tmo || (now - v->sil_ms >= ING_DBV_SILENT * tmo && now - g->dbv_any_ms >= ING_DBV_SILENT * tmo);
+    if (!silent && v->st == DBV_OK && now - v->sil_ms >= ING_DBV_SILENT * tmo) dbv_quiet(g, v, true);
   }
   if (v->st == DBV_PROBE ? r->probe : silent && (v->st == DBV_TRY || v->st == DBV_OK)) dbv_away(g, v, silent, why);
 }
@@ -3564,6 +3586,7 @@ static void dbv_seen(ing_t *g, const char *view) {
   if (!v) return;
   v->ans_ms = g->dbv_any_ms;
   v->sil_ms = 0;
+  dbv_quiet(g, v, false);
 }
 /* a request is over: what it says of the database of its view */
 static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
@@ -3577,6 +3600,7 @@ static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
   if (ok || r->answered) {
     v->ans_ms = g->dbv_any_ms = dns_mono_ms();
     v->sil_ms = 0;
+    dbv_quiet(g, v, false);
     if (v->st != DBV_OK || v->bad > 0 || v->said) dbv_back(g, v);
     return;
   }
@@ -3595,6 +3619,7 @@ static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad,
 static void dbv_tick(ing_t *g) {
   int64_t now = 0;
   for (uint32_t i = 0; i < g->ndbv; i++) {
+    if (g->dbv[i].quiet && dns_mono_ms() - g->dbv[i].sil_last > atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed)) dbv_quiet(g, &g->dbv[i], false);      /* (no late request of it was seen: fetch_expire() looks at them four times a second) */
     if (g->dbv[i].st != DBV_AWAY) continue;
     if (now == 0) now = dns_mono_ms();
     if (now < g->dbv[i].next_ms) continue;
@@ -3662,8 +3687,9 @@ static void later_release(ing_t *g, const char *view) {
   }
   for (uint32_t i = 0; i < g->ndbv; i++) {               /* (a view that is away is tried like any other; `said` stays: the WARNING is not written again) */
     if (view && strcasecmp(g->dbv[i].view, view) != 0) continue;
-    any = any || g->dbv[i].st != DBV_OK;
+    any = any || g->dbv[i].st != DBV_OK || g->dbv[i].quiet;
     g->dbv[i].st = DBV_OK;
+    g->dbv[i].quiet = false;
     g->dbv[i].bad = 0;
     g->dbv[i].tries = 0;
     g->dbv[i].sil_ms = 0;                                /* (... and a silence counts from now) */
@@ -4853,13 +4879,14 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
       int64_t at;
+      const bool away = dbv_any_away(g, &at), quiet = dbv_any_quiet(g);
       if (!g->bg_again) dbv_scan_none(g);
       if (g->bg_again) {
         g->bg_again = false;
         g->bg_zid = 0;
-      } else if (dbv_any_away(g, &at)) {                 /* (the zones of a view whose database cannot be read were passed: the scan has not ended, and an unlogged first fill neither) */
+      } else if (away || quiet) {                 /* (the zones of a view whose database cannot be read were passed: the scan has not ended, and an unlogged first fill neither) */
         const int64_t soon = dns_mono_ms() + 5000;
-        if (g->bg_fail == 0) fill_away_set(true);
+        if (g->bg_fail == 0 && !quiet) fill_away_set(true);      /* (the zones of a view that is quiet are not given up: the time begins when it is away) */
         g->bg_retry_ms = g->bg_fail > 0 && soon < at ? soon : at;
         fill_thr_end(g);
         g->bg_zid = 0;

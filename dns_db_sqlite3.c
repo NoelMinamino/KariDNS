@@ -72,7 +72,7 @@ struct db_conn {
     sqlite3_stmt *st_apex_all, *st_apex_one, *st_zones, *st_zone_one, *st_rec_all, *st_rec_one, *st_rec_rng, *st_meta_all, *st_meta_one, *st_keys, *st_changes, *st_cmax;
     sqlite3_stmt *st_dv_all, *st_dv_one;
     sqlite3_stmt *st_uname[2];  /* unreadable_name(): one domain, any */
-    sqlite3_stmt *st_ntrg;      /* names_logged() */
+    sqlite3_stmt *st_ntrg, *st_schv;      /* names_logged() */
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
     sqlite3_stmt *st_in[11][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
@@ -394,6 +394,7 @@ static void sq_close(db_conn_t *c) {
     sqlite3_finalize(c->st_uname[0]);
     sqlite3_finalize(c->st_uname[1]);
     sqlite3_finalize(c->st_ntrg);
+    sqlite3_finalize(c->st_schv);
     sqlite3_finalize(c->st_cpage);
     sqlite3_finalize(c->st_cnt);
     sqlite3_finalize(c->st_cntv);
@@ -670,7 +671,7 @@ static int sq_begin_snapshot(db_conn_t *c) {
 /* every kept read statement of the connection, one call of fn each */
 static void each_read_stmt(db_conn_t *c, void (*fn)(sqlite3_stmt *, void *), void *arg) {
     sqlite3_stmt *all[] = { c->st_apex_all, c->st_apex_one, c->st_zones, c->st_zone_one, c->st_rec_all, c->st_rec_one, c->st_rec_rng, c->st_meta_all, c->st_meta_one,
-                            c->st_keys, c->st_changes, c->st_cmax, c->st_dv_all, c->st_dv_one, c->st_prof, c->st_mpage, c->st_cpage, c->st_cnt, c->st_cntv, c->st_uname[0], c->st_uname[1], c->st_ntrg };
+                            c->st_keys, c->st_changes, c->st_cmax, c->st_dv_all, c->st_dv_one, c->st_prof, c->st_mpage, c->st_cpage, c->st_cnt, c->st_cntv, c->st_uname[0], c->st_uname[1], c->st_ntrg, c->st_schv };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         if (all[i]) fn(all[i], arg);
     for (size_t i = 0; i < sizeof(c->st_zlk) / sizeof(c->st_zlk[0]); i++)
@@ -1427,11 +1428,17 @@ static int sq_unreadable_name(db_conn_t *c, int64_t id, int64_t *found) {
     rearm(st);
     return ret;
 }
-static bool sq_names_logged(db_conn_t *c) {
+static bool sq_names_logged(db_conn_t *c, int64_t *schema) {
     if (prep(c, &c->st_ntrg, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'domains' AND name IN ('karidns_trg_domains_ins', 'karidns_trg_domains_upd')") != 0) return false;
     sqlite3_stmt *st = c->st_ntrg;
     rearm(st);
-    const bool yes = bstep(c, st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 2;
+    bool yes = bstep(c, st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 2;
+    rearm(st);
+    if (!yes || prep(c, &c->st_schv, "PRAGMA schema_version") != 0) return false;
+    st = c->st_schv;
+    rearm(st);
+    yes = bstep(c, st) == SQLITE_ROW;
+    if (yes) *schema = sqlite3_column_int64(st, 0);
     rearm(st);
     return yes;
 }
