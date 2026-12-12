@@ -16,3 +16,5 @@ packaging/freebsd/rc.d/* text eol=lf
 packaging/freebsd/karidns-signer text eol=lf
 packaging/freebsd/karidns-webadmin text eol=lf
 tests/suite_durations.tsv text eol=lf
+# the benchmark kit: scripts and templates run on FreeBSD hosts over ssh (LF everywhere, also with core.autocrlf=true)
+bench/** text eol=lf

@@ -1,0 +1,12 @@
+local-address=@IP@
+local-port=53
+reuseport=yes
+receiver-threads=@NCPU@
+distributor-threads=@NCPU@
+log-dns-queries=no
+log-dns-details=no
+loglevel=3
+disable-syslog=yes
+socket-dir=@RUN@/sock
+webserver=no
+version-string=anonymous

@@ -1,0 +1,6 @@
+launch=gpgsql
+gpgsql-host=@PGSOCK@
+gpgsql-port=@PGPORT@
+gpgsql-dbname=@DBNAME@
+gpgsql-user=@PGUSER@
+gpgsql-dnssec=no
