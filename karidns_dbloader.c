@@ -488,7 +488,7 @@ typedef struct {
     bool noname_more;                    /* ... and there were more than it holds */
     bool noname_owed;
     /* what was said in the log of the zones whose rows have a cell that is no value: once for each zone and reason (st_bad_note()) */
-    struct { int64_t id; uint32_t h; bool seen; } bad_said[VS_BAD_MAX];      /* (seen: by the pass that goes on, st_bad_swept()) */
+    struct { int64_t id; uint32_t h; bool seen; } bad_said[VS_BAD_MAX];      /* (seen: by the pass that goes on, st_bad_sweep()) */
     unsigned n_bad_said;
     char pepoch[24];                     /* `store none`: the life of the server (server_epoch()) seq was taken under ("" = none: a full compare) */
 } vstate_t;
@@ -3352,11 +3352,11 @@ static void cov_prune(vstate_t *vs, const ctx_t *x) {
     vs->ncov = w;
 }
 
-static bool st_row_unreadable(ctx_t *x, const db_schema_info_t *si, int64_t id);
+static int one_unreadable(ctx_t *x, const char *zone, int64_t id);
 /* Stream mode, one source: which zones to read (zinfo.want) and which to delete.  Called inside the snapshot, after
  * list_zones.  compare_all: read every listed zone (the digest gate then decides what is sent).  0, -1 (out of memory, or the output failed),
- * or -2 (the signer's state or the metadata X-KARIDNS-SIGNER could not be read: x->st.dberr; the zones are not sent without knowing). */
-static int one_unreadable(ctx_t *x, const char *zone, int64_t id);
+ * or -2 (the signer's state or the metadata X-KARIDNS-SIGNER could not be read: x->st.dberr; the zones are not sent without knowing),
+ * or -3 (a one-zone request: the zone is not deleted, as its domain has a name that cannot be read, or that could not be looked for: x->errtext). */
 static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone, gone_t **gone_out, size_t *ngone_out,
                      bool *have_seq, uint64_t *new_seq) {
     struct lio *io = x->io;

@@ -4450,14 +4450,14 @@ static void test_bad_rows(void) {
 
 /* what the loader writes to stderr meanwhile (to FILE) */
 static int g_cap_fd = -1;
-static void cap_begin(const char *file) {
+static void ecap_begin(const char *file) {
     fflush(stderr);
     g_cap_fd = dup(STDERR_FILENO);
     const int f = open(file, O_CREAT | O_TRUNC | O_RDWR, 0600);
     CHECK(g_cap_fd >= 0 && f >= 0 && dup2(f, STDERR_FILENO) >= 0);
     if (f >= 0) close(f);
 }
-static char *cap_end(const char *file) {
+static char *ecap_end(const char *file) {
     fflush(stderr);
     if (g_cap_fd >= 0) {
         CHECK(dup2(g_cap_fd, STDERR_FILENO) >= 0);
@@ -6402,11 +6402,11 @@ static void test_fetch_bad_cells(void) {
         /* (the log names the row of each, once, also when the zones are read again) */
         char cap[620];
         snprintf(cap, sizeof(cap), "%s.err", path);
-        cap_begin(cap);
+        ecap_begin(cap);
         t_fetch_worker = true;
         CHECK(fetch_batch(&x, &lc, fb) == 0);
         t_fetch_worker = false;
-        char *said = cap_end(cap);
+        char *said = ecap_end(cap);
         static const char *const rows[] = { "records id 12:", "records id 22:", "records id 32:", "records id 42:", "domains id 5:", "records id 90:" };
         for (size_t k = 0; k < sizeof(rows) / sizeof(rows[0]); k++)
             CHECK_MSG(said && cap_count(said, rows[k]) == 1, "the log of the fetch workers: %d line(s) with '%s' (want 1):\n%s", said ? cap_count(said, rows[k]) : -1, rows[k], said ? said : "");
