@@ -321,6 +321,7 @@ typedef struct {
   kdb_frame_t held_fr;
   bool bg_on, bg_again;        /* the background fetch of the wanted bodies is going / must go through the store once more when it ends */
   uint32_t bg_zid;             /* ... the zone id it has reached */
+  uint32_t quiet_zid;          /* ... the lowest it had since the first of the views that are quiet now became so (dbv_quiet()): the zones of these views were passed from there on */
   uint32_t bg_fail;            /* ... the bodies of this round that could not be brought */
   struct ing_later *lt;        /* the zones whose request failed, or that could not become secondaries yet, each with the time it is asked for again: apart from the scan, which they neither keep going nor hold up */
   uint32_t lt_n, lt_cap;
@@ -2194,6 +2195,7 @@ static void dd_counts(uint64_t c[3]) {
   c[2] = park_cnt_get(PARK_CNT_ZONE_TIMEOUT) + park_cnt_get(PARK_CNT_LK_TIMEOUT);
 }
 static bool dbv_any_away(const ing_t *g, int64_t *at);
+static bool dbv_any_quiet(const ing_t *g);
 static void dd_tick(ing_t *g, int64_t now) {
   if (g->fetch_fd < 0) g->dd_nolink = true;
   if (g->dd_start == 0) {
@@ -2225,6 +2227,7 @@ static void dd_tick(ing_t *g, int64_t now) {
   }
   /* 0.7 first-fill latency: the fill waits while queries take the loader (queries first, fq_pick()); a window in which the fill has work and no body of it came is a stall: counted, and said
    * once a window; the fill goes on by itself when the queries leave the loader a worker, which a NOTICE says */
+  const bool waits = g->bg_retry_ms > now && dbv_any_quiet(g);      /* (the scan found only zones of a view that is silent and not away: neither the queries nor a read that failed hold the fill) */
   if (g->bg_on && g->fetch_fd >= 0 && g->fs_done == 0) {
     /* (review #279, 4, A) not the queries' doing when reads of the database failed in the window (the fill's own, or any): counted and said apart.  Only real read errors count: bodies
      * that expired (the loader did not answer in time) or were answered busy are the loader being behind, which is what a flood of queries does (with the time-out of a fetch a window
@@ -2234,12 +2237,12 @@ static void dd_tick(ing_t *g, int64_t now) {
       atomic_fetch_add_explicit(&g_fill_failed_windows, 1, memory_order_relaxed);
       syslog(LOG_WARNING, "[DB] the fill of the store made no progress in the last %lld s: reads of the database failed (%u bodies of the fill, %u reads in all; %u requests were not answered in time); a failed round is made again (store.ingest.fill_failed_windows)",
              secs, g->fs_fail, g->dd_fail, g->dd_tmo);
-    } else {
+    } else if (!waits) {
       atomic_fetch_add_explicit(&g_fill_stalls, 1, memory_order_relaxed);
       syslog(LOG_WARNING, "[DB] the fill of the store made no progress in the last %lld s: the queries take the loader first (%u fetches of queries and %u lookups waiting, %u in flight); it goes on when they leave it room (store.ingest.fill_stalled_windows)",
              secs, g->nwq, g->nlq, g->nfreq);
     }
-    g->fs_reported = true;
+    if (failing || !waits) g->fs_reported = true;
   } else if (g->fs_reported && g->fs_done > 0) {
     syslog(LOG_NOTICE, "[DB] the fill of the store goes on (%u bodies in the last %lld s)", g->fs_done, secs);
     g->fs_reported = false;
@@ -3501,16 +3504,17 @@ static bool dbv_any_away(const ing_t *g, int64_t *at) {
   return any;
 }
 /* a view that is silent while the loader answers for others (dbv_late()): more requests for it would fill the table with late ones, up to ING_LATE_ROOM of its end, for as long as ING_DBV_ALONE lasts.  It is not away: the
- * requests that are out are waited for, no line is written.  It ends with whatever comes for the view, and when none of its requests is out any more (dbv_tick()): the scan goes through the store once more then, as it
- * has passed the zones of the view, and it does not end before */
+ * requests that are out are waited for, no line is written.  It ends with whatever comes for the view, and when none of its requests is out any more (dbv_tick()): the scan goes back to
+ * where it was when it began to pass the zones of the view, and it does not end before */
 static void dbv_quiet(ing_t *g, struct ing_dbv *v, bool on) {
   if (v->quiet == on) return;
+  if (on && !dbv_any_quiet(g)) g->quiet_zid = g->bg_zid;
   v->quiet = on;
   db_recon_scan_pause(v->view, on);
   if (on) return;
   g->lt_due = dns_mono_ms();
   if (!g->bg_on) return;
-  if (g->bg_zid != 0) g->bg_again = true;
+  if (g->quiet_zid < g->bg_zid) g->bg_zid = g->quiet_zid;      /* (back to the first zone that was passed; what is stored or on its way since is passed quickly) */
   g->bg_retry_ms = 0;
 }
 static bool dbv_any_quiet(const ing_t *g) {
@@ -3619,7 +3623,10 @@ static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad,
 static void dbv_tick(ing_t *g) {
   int64_t now = 0;
   for (uint32_t i = 0; i < g->ndbv; i++) {
-    if (g->dbv[i].quiet && dns_mono_ms() - g->dbv[i].sil_last > atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed)) dbv_quiet(g, &g->dbv[i], false);      /* (no late request of it was seen: fetch_expire() looks at them four times a second) */
+    if (g->dbv[i].quiet && dns_mono_ms() - g->dbv[i].sil_last > atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed)) {
+      dbv_quiet(g, &g->dbv[i], false);
+      g->dbv[i].sil_last = dns_mono_ms();                /* (nothing was out because nothing was asked for: the silence goes on with the requests that are made now, dbv_late()) */
+    }      /* (no late request of it was seen: fetch_expire() looks at them four times a second) */
     if (g->dbv[i].st != DBV_AWAY) continue;
     if (now == 0) now = dns_mono_ms();
     if (now < g->dbv[i].next_ms) continue;
@@ -4875,6 +4882,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
   for (int round = 0; round < 4; round++) {
     db_scan_item_t it;
     *back = g->bg_zid;
+    if (g->bg_zid < g->quiet_zid) g->quiet_zid = g->bg_zid;      /* (it began anew) */
     int rc = db_recon_scan(&g->bg_zid, ING_BULK_LOOK, &it);
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
