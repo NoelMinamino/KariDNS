@@ -1480,6 +1480,9 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
   X.req_gen = 1;                                      /* (the start pass) */
   X.done_gen = 0;
   progress_stamp();                                   /* R2': the time the open took is not counted */
+  /* the secondaries that start without their copy, counted before the restore thread runs: its start pass clears their marks (every way out of a
+   * restore does), and on an empty store it took a millisecond, before the count was read here: the line below was missing (flake 149) */
+  const uint64_t pend = atomic_load_explicit(&g_xfr_pending, memory_order_relaxed);
   if (pthread_create(&X.thr, NULL, restore_thread, NULL) != 0) {
     syslog(LOG_ERR, "[Store] the restore thread of the secondaries' copies cannot be started; the secondaries are kept in memory only");
     atomic_store_explicit(&X.st, NULL, memory_order_release);
@@ -1488,7 +1491,6 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
     return false;
   }
   X.thr_started = true;
-  const uint64_t pend = atomic_load_explicit(&g_xfr_pending, memory_order_relaxed);
   if (quarantined && pend > 0)
     syslog(LOG_ERR, "[Store] secondaries: the store was quarantined: %" PRIu64 " secondary zone(s) start without their copy (and their expire clock: counted from the file or the first transfer)", pend);
   else if (created && pend > 0)
