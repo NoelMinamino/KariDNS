@@ -5037,14 +5037,57 @@ static void test_open_backend_udp_sockets(void) {
 /* A router of udp-receive backend (run_frontend_router() in a child): it sends a worker's reply on its descriptor of the worker's socket (from the
  * listen address and port), drops and counts a reply whose socket index names nothing, and never reads the worker's socket (a query stays there, and
  * nothing comes on the worker's IPC) */
-static _Atomic bool r210_stop;
-static const uint8_t *r210_frame;
+static _Atomic bool r210_stop, r210_rstop, r210_reply_seen;
+static _Atomic uint32_t r210_seq;          /* (R2-10) the last sequence number a feeder put in a frame */
+static _Atomic uint64_t r210_notifies;     /* NOTIFY frames that reached the sink */
+static uint32_t r210_last_before;          /* the highest sequence number that reached the sink before the reply (the reader's; read after the join) */
 static size_t r210_len;
-static void *r210_feeder(void *arg) {   /* (R2-10) keeps router 0's NOTIFY queue full */
-    (void)arg;
-    while (!atomic_load_explicit(&r210_stop, memory_order_acquire))
-        (void)send(g_notify_ipc[1], r210_frame, r210_len, 0);   /* (blocking: as soon as the router frees a place) */
+static int r210_sink = -1;
+static void *r210_feeder(void *arg) {   /* (R2-10) keeps router 0's NOTIFY queue full; each frame numbered, in the order it is queued */
+    uint8_t *f = arg;
+    uint32_t sq = 0;
+    while (!atomic_load_explicit(&r210_stop, memory_order_acquire)) {
+        if (sq == 0) {   /* (a number is used once a frame is queued: a full queue refuses the send at once, ENOBUFS, and the frame is sent again) */
+            sq = atomic_fetch_add_explicit(&r210_seq, 1, memory_order_relaxed) + 1;
+            memcpy(f + sizeof(udp_ipc_t) + 12, &sq, sizeof(sq));
+        }
+        if (send(g_notify_ipc[1], f, r210_len, 0) > 0) sq = 0;
+    }
     return NULL;
+}
+/* (R2-10) the sink gets the NOTIFY frames and the reply from the router, in the order the router sent them: the frames before the reply tell what the
+ * router took from the queue before it sent the reply, whenever this thread or the test runs (a frame dropped on the way only hides itself) */
+static void *r210_reader(void *arg) {
+    (void)arg;
+    uint8_t b[64];
+    bool seen = false;
+    while (!atomic_load_explicit(&r210_rstop, memory_order_acquire)) {
+        struct pollfd pf = { r210_sink, POLLIN, 0 };
+        if (poll(&pf, 1, 100) <= 0) continue;
+        ssize_t n;
+        while ((n = recv(r210_sink, b, sizeof(b), MSG_DONTWAIT)) > 0) {
+            if (n == 16) {
+                uint32_t sq;
+                memcpy(&sq, b + 12, sizeof(sq));
+                atomic_fetch_add_explicit(&r210_notifies, 1, memory_order_relaxed);
+                if (!seen && sq > r210_last_before) r210_last_before = sq;
+            } else if (n == 20 && memcmp(b, "\x12\x34\x81\x80reply-from-router", 20) == 0) {
+                seen = true;
+                atomic_store_explicit(&r210_reply_seen, true, memory_order_release);
+            }
+        }
+    }
+    return NULL;
+}
+/* (R2-10) frames queued after the reply that the router may send before it: a turn takes ROUTER_FAIR_BATCHES * UDP_BATCH_SIZE (64), then the reply
+ * goes (measured under CPU load: at most 76); before the fix the router read the queue until it was empty, which the feeders never let it be
+ * (measured: 7250 to 1.5 million) */
+#define R210_MAX_TAKEN 1000
+static uint64_t r210_ip_drops(void) {   /* (the loopback input queue: a reply dropped there never reaches the sink, whatever the router did) */
+    uint64_t v = 0;
+    size_t l = sizeof(v);
+    if (sysctlbyname("net.inet.ip.intr_queue_drops", &v, &l, NULL, 0) != 0) return 0;
+    return l == sizeof(uint32_t) ? (uint64_t)*(uint32_t *)(void *)&v : v;
 }
 
 static void test_router_backend_mode(void) {
@@ -5269,43 +5312,71 @@ static void test_router_backend_mode(void) {
         if (c6 >= 0) close(c6);
     }
     /* Review of 2026-12-11, R2-10: router 0's NOTIFY queue is read a bounded number of messages a turn.  Eight threads keep it full (NOTIFY frames to a
-     * sink): a worker's reply must still reach its client (before: the router read the NOTIFY queue until it was empty, which it never was) */
+     * sink): a worker's reply must still be sent (before: the router read the NOTIFY queue until it was empty, which it never was).  The reply goes to
+     * the sink too, and the verdict is the count of frames queued after it that the router sent before it, not the time: a slow host makes it later,
+     * not wrong */
     {
         int sink = socket(AF_INET, SOCK_DGRAM, 0);
         struct sockaddr_in sa = ca;
         sa.sin_port = 0;
         socklen_t sal = sizeof(sa);
         assert(sink >= 0 && bind(sink, (struct sockaddr *)&sa, sizeof(sa)) == 0 && getsockname(sink, (struct sockaddr *)&sa, &sal) == 0);
-        static alignas(udp_ipc_t) uint8_t fm[sizeof(udp_ipc_t) + 12];
-        memset(fm, 0, sizeof(fm));
-        udp_ipc_t *fh = (udp_ipc_t *)(void *)fm;
+        int rb = 4 << 20;
+        (void)setsockopt(sink, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));   /* (fewer frames dropped at the sink; one dropped only hides itself) */
+        static alignas(udp_ipc_t) uint8_t fm[R29_FEEDERS + 1][sizeof(udp_ipc_t) + 16];
+        memset(fm[0], 0, sizeof(fm[0]));
+        udp_ipc_t *fh = (udp_ipc_t *)(void *)fm[0];
         fh->sock_fd_idx = -1;
-        fh->payload_len = 12;
-        memcpy(fm + sizeof(udp_ipc_t), "\x56\x79\x20\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
+        fh->payload_len = 16;   /* (a NOTIFY header and the frame's sequence number: 0 in the frames that fill the queue) */
+        memcpy(fm[0] + sizeof(udp_ipc_t), "\x56\x79\x20\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
         fh->addr_len = sizeof(struct sockaddr_in);
         memcpy(&fh->client_addr.sin, &sa, sizeof(sa));
         fh->has_source_addr = true;
         fh->source_addr.sin.sin_family = AF_INET;
         fh->source_addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        r210_frame = fm;
-        r210_len = sizeof(fm);
+        for (int k = 1; k <= R29_FEEDERS; k++) memcpy(fm[k], fm[0], sizeof(fm[0]));
+        r210_len = sizeof(fm[0]);
+        r210_sink = sink;
         atomic_store(&r210_stop, false);
-        pthread_t fd2[R29_FEEDERS];
-        for (int k = 0; k < R29_FEEDERS; k++) assert(pthread_create(&fd2[k], NULL, r210_feeder, NULL) == 0);
-        if (!test_wait_queue_full(g_notify_ipc[1], fm, sizeof(fm), 5000)) printf("  [state] router 0's NOTIFY queue was not full within 5 s\n");
+        atomic_store(&r210_rstop, false);
+        atomic_store(&r210_reply_seen, false);
+        atomic_store(&r210_seq, 0);
+        atomic_store(&r210_notifies, 0);
+        r210_last_before = 0;
+        pthread_t fd2[R29_FEEDERS], rdr;
+        for (int k = 0; k < R29_FEEDERS; k++) assert(pthread_create(&fd2[k], NULL, r210_feeder, fm[k + 1]) == 0);
+        if (!test_wait_queue_full(g_notify_ipc[1], fm[0], sizeof(fm[0]), 5000)) printf("  [state] router 0's NOTIFY queue was not full within 5 s\n");
         const int in_drain = be_wait_readable(sink, 5000);           /* the router is reading the NOTIFY queue: its messages reach the sink */
         if (in_drain != 1) printf("  [state] no NOTIFY reached the sink within 5 s\n");
         assert(in_drain == 1);
+        assert(pthread_create(&rdr, NULL, r210_reader, NULL) == 0);
         r->sock_fd_idx = 0;
+        memcpy(&r->client_addr.sin, &sa, sizeof(sa));                  /* (the reply to the sink: one stream in the router's order) */
+        const uint64_t full0 = ipcd_total(IPCD_RCLI_FULL), err0 = ipcd_total(IPCD_RCLI_ERR), re0 = ipcd_total(IPCD_RCLI_RETRIED);
+        const uint64_t drop0 = r210_ip_drops();
+        const uint32_t seq0 = atomic_load(&r210_seq);                  /* (frames numbered later are queued after the reply) */
         assert(send(worker_end, m, sizeof(udp_ipc_t) + 20, 0) == (ssize_t)(sizeof(udp_ipc_t) + 20));
-        const int rd2 = be_wait_readable(c, 5000);
+        int waited = 0;
+        while (!atomic_load(&r210_reply_seen) && waited < 30000) {    /* (the bound only gives time) */
+            usleep(1000);
+            waited++;
+        }
+        const bool seen = atomic_load(&r210_reply_seen);
         atomic_store(&r210_stop, true);
         for (int k = 0; k < R29_FEEDERS; k++) pthread_join(fd2[k], NULL);
-        if (rd2 != 1) printf("  [state] no reply reached the client within 5 s while the NOTIFY queue was kept full\n");
-        assert(rd2 == 1);
-        fl = sizeof(from);
-        assert(recvfrom(c, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl) == 20);
-        printf("  -> R2-10: a worker's reply was sent while router 0's NOTIFY queue was kept full\n");
+        for (int k = 0; k < 2000 && !atomic_load(&r210_reply_seen); k++) usleep(1000);   /* (once the feeders stopped: kept from it, or lost) */
+        const bool late = atomic_load(&r210_reply_seen);
+        atomic_store(&r210_rstop, true);
+        pthread_join(rdr, NULL);
+        const uint32_t taken = r210_last_before > seq0 ? r210_last_before - seq0 : 0;
+        if (!seen || taken > R210_MAX_TAKEN)
+            printf("  [state] the reply: at the sink %d (after the feeders stopped: %d), frames queued after it and sent before it %u (at most %d), NOTIFY"
+                   " frames at the sink %llu, client socket full %llu, refused %llu, retried %llu, loopback input drops %llu\n", seen, late, taken,
+                   R210_MAX_TAKEN, (unsigned long long)atomic_load(&r210_notifies), (unsigned long long)(ipcd_total(IPCD_RCLI_FULL) - full0),
+                   (unsigned long long)(ipcd_total(IPCD_RCLI_ERR) - err0), (unsigned long long)(ipcd_total(IPCD_RCLI_RETRIED) - re0),
+                   (unsigned long long)(r210_ip_drops() - drop0));
+        assert(seen && taken <= R210_MAX_TAKEN);
+        printf("  -> R2-10: a worker's reply was sent while router 0's NOTIFY queue was kept full (%u frames queued after it went before it)\n", taken);
         close(sink);
     }
     kill(rp, SIGKILL);
