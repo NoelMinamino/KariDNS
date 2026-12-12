@@ -6722,10 +6722,8 @@ static void xr_run(ing_t *g) {
  * thread itself does not read the stream (paused: a frame held for the reconcile thread, the read event off, frames left in the framer).  An open
  * batch between two zones has no such limit: the loader reads the database then. */
 static bool zone_stalled(const ing_job_t *j, int64_t *rx, bool paused, int64_t now) {
-  if (!j || paused) {
-    *rx = now;
-    return false;
-  }
+  if (paused) *rx = now;
+  if (!j || paused) return false;                        /* (with no zone open the time stays what it is: fetch_expire() asks it how long the loader has said nothing.  A zone that begins later begins with a read, which sets it) */
   return now - *rx >= atomic_load_explicit(&g_ing_zone_stall_ms, memory_order_relaxed);
 }
 

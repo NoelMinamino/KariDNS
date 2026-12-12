@@ -607,7 +607,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   restart, until the zone changed or was reloaded by name. An error of the database is now told apart from what the database says of a zone (`KDB1`: HELLO feature 0x80,
   `CONFIG` tag 12, `ZONE_FAILED` tag 6). Such zones are asked for again by themselves; while the database of a view is away its wanted zones are not tried one after the
   other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
-  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too.
+  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too, after 30 seconds without a word from the loader.
   A row with a cell that is no value (SQLite3: a text in `ttl`, a NUL byte) refuses its own zone only: before, it could keep the zones that were read together with it from being read.
 - **One bad cell in the database stopped every change of a view** (#TBD): the tables that the loader reads for many zones at once (`domains`, `domainmetadata`, `karidns_zone_state`,
   `karidns_domain_views`, `karidns_changes`, and with `store none` and `--dump` all of them) were given up at the first cell that is no value (a NUL byte, a text in an integer column). No
