@@ -623,10 +623,11 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
   xinfo_t xi;
   if (!entry_info_now(e, &xi)) return;
   if (xi.db) xi.settings = db_store_settings_id_of(e);  /* (P3: may append the text to settings.dat once; outside any read section, no lock held) */
-  /* a zone of the database that was a primary (dns_db_store.c, "the order of the writes"): no copy while its record is the primary's, which a restart serves (the type was changed back: the copy would go at the
-   * restart); while the record keeps the image of the primary, no copy that a restart could not use (no id of its settings) */
+  /* a zone of the database that was a primary (dns_db_store.c, "the order of the writes"): while the record keeps the image of the primary, no copy that a restart could not use (no id of its settings).  A record
+   * that is the primary's needs no look here: an entry that a primary replaced writes nothing (copy_writer(), asked by each write below), and one that is still in the registry is about to be replaced (the record
+   * is written first): a restart answers from the primary whatever the copy has, and the pass that the replacement asks for deletes the copy */
   const int hs = xi.db ? db_store_handover_state(zone_vname(e), e->domain) : HOS_NONE;
-  if (hs == HOS_PRIMARY || (hs == HOS_KEPT && xi.settings == 0)) return;
+  if (hs == HOS_KEPT && xi.settings == 0) return;
   if (outcome != XFR_OUT_NONE && store_bulk_pending(st)) {              /* (0.7: put off until the end of the unlogged fill is on disk, xs_unbulk(); the restore thread's pass writes it) */
     zone_x_t *const x = zone_x_need(e);                                  /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
     if (x) {

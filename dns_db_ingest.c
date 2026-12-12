@@ -192,7 +192,7 @@ typedef struct {
   uint8_t sec_tries;
   bool unread;                           /* the loader could not read the database (ZONE_FAILED tag 6): no verdict on the zone */
   bool answered;                         /* the loader read the database for this request: a body, a lookup's answer, or a verdict on the zone */
-  bool probe;                            /* the one request of the scan for a view whose database could not be read (dbv_note()) */
+  bool probe;                            /* the one request for a view whose database could not be read, of the scan or the list (dbv_note()) */
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
   bool busy;                             /* the loader answered "busy" (KDB_FETCH_BUSY_REASON): overload, not a failure of the zone: the queries that wait are dropped, not answered SERVFAIL (0.7) */
   bool timedout;                         /* (review #279, 2) the loader did not answer in time (fetch_expire()): not a read that failed, counted apart (dd_tmo) */
@@ -3294,6 +3294,38 @@ int64_t db_ingest_test_kick_pause(void) {
 }
 #endif
 
+/* ---- a database that cannot be read ----
+ * A read that failed for the database (it is away, locked, restarted: ZONE_FAILED tag 6) says nothing of the zone: nothing is marked, and the zone is asked for again at its time, like one the loader was too busy
+ * for (the list below).  After ING_DBV_BAD such answers in a row, of any request for the view, the view is away: one WARNING; the scan passes its records (db_recon_scan_pause(): a mass change or a first fill does
+ * not fail through every zone, again and again) and does not end, and the zones of the list are not due at times of their own.  One zone of the view is asked for after 1, 2, 4 ... 60 seconds, the probe: one that
+ * the scan finds (a zone that failed is on the list and the scan passes it, so each probe is another zone), else, when the scan is off or finds none, the one of the list that has waited longest.  An answer that
+ * the loader read (a body, a lookup's answer, a verdict) ends it: one NOTICE, the scan goes on at once and the zones of the list are due.  The other views are not touched.  The requests of queries are made as
+ * ever, and their answers count too. */
+#define ING_DBV_BAD 8
+#define ING_DBV_SCAN_MS 5000         /* a view to be tried: the list gives the zone when the scan has found none for so long (it is held, or the store is large) */
+enum { DBV_OK = 0, DBV_AWAY /* until next_ms */, DBV_TRY /* the next zone that the scan or the list gives is the probe */, DBV_PROBE /* it is out */ };
+struct ing_dbv {
+  char view[KARIDNS_VIEW_NAME_MAX];
+  uint8_t st, tries;
+  bool said;                                             /* the WARNING was written, and not the NOTICE */
+  bool none;                                             /* DBV_TRY: the scan went through the store and found no zone of the view */
+  uint32_t bad;                                          /* reads that failed in a row */
+  int64_t next_ms, since_ms;
+};
+static struct ing_dbv *dbv_get(ing_t *g, const char *view, bool make) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (strcasecmp(g->dbv[i].view, view) == 0) return &g->dbv[i];
+  if (!make) return NULL;
+  struct ing_dbv *n = realloc(g->dbv, (g->ndbv + 1) * sizeof(*n));      /* (one for a view of the configuration whose reads failed: a few) */
+  if (!n) return NULL;
+  g->dbv = n;
+  struct ing_dbv *const v = &n[g->ndbv++];
+  memset(v, 0, sizeof(*v));
+  snprintf(v->view, sizeof(v->view), "%s", view);
+  return v;
+}
+static void dbv_probe_take(ing_t *g, const char *view);
+
 /* ---- a primary that is to become a secondary and could not now (sec_not_now()), and a request that failed with no verdict on the zone (busy, no answer in time) when no scan is on that would make its round again: asked for again after 1, 2, 4 ... 60 seconds.  The scan passes the zone over meanwhile (db_recon_hold()) ---- */
 enum { SECR_NONE = 0, SECR_LATER, SECR_REFUSED /* not before the zone, the configuration or the loader changes */ };
 #define ING_LATER_MAX 4096
@@ -3357,65 +3389,52 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
     g->lt_over_ms = 0;
     bulk_kick(g);
   }
-  if (g->lt_n > 0 && g->lt_due > now) return false;
+  if (g->lt_n == 0 || g->lt_due > now) return false;
   int64_t next = INT64_MAX;                              /* (of those that stay) */
+  uint32_t pick = UINT32_MAX;
   for (uint32_t k = 0; k < g->lt_n;) {
-    if (g->lt[k].at_ms > now) {
-      if (g->lt[k].at_ms < next) next = g->lt[k].at_ms;
-      k++;
-      continue;
+    int64_t at = g->lt[k].at_ms;
+    if (at <= now) {
+      const int vi = view_db_index(g, g->lt[k].view);
+      if (vi < 0 || !db_recon_held(g->lt[k].zid)) {      /* (the zone changed: the scan asks for it; or the view left) */
+        g->lt[k] = g->lt[--g->lt_n];
+        continue;
+      }
+      const struct ing_dbv *const v = dbv_get(g, g->lt[k].view, false);
+      const int vst = v ? v->st : DBV_OK;
+      if (vst == DBV_AWAY) at = v->next_ms;              /* (the database of its view cannot be read: one zone is tried at that time, none at its own) */
+      else if (vst == DBV_PROBE) at = now + ING_LATER_MAX_MS;      /* (the end of the probe sets the time) */
+      else if (vst == DBV_TRY && g->bg_on && !v->none && now < v->next_ms + ING_DBV_SCAN_MS) at = v->next_ms + ING_DBV_SCAN_MS;      /* (the scan's zones first: dbv_scan_none()) */
+      else if (fetch_find_zone(g, (uint16_t)vi, g->lt[k].zone, KDB_FETCH_FULL)) at = g->lt[k].at_ms = now + ING_LATER_MS;      /* (a query asked for it: that answer may be the end of it) */
+      else if (vst == DBV_OK) {
+        pick = k;
+        break;
+      } else {                                           /* (the probe: the one that waits longest, so that a zone that cannot be read by itself does not keep the view away) */
+        if (pick == UINT32_MAX || at < g->lt[pick].at_ms) pick = k;
+        k++;
+        continue;
+      }
     }
-    const int vi = view_db_index(g, g->lt[k].view);
-    if (vi < 0 || !db_recon_held(g->lt[k].zid)) {        /* (the zone changed: the scan asks for it; or the view left) */
-      g->lt[k] = g->lt[--g->lt_n];
-      continue;
-    }
-    if (fetch_find_zone(g, (uint16_t)vi, g->lt[k].zone, KDB_FETCH_FULL)) {      /* (a query asked for it: that answer may be the end of it) */
-      g->lt[k++].at_ms = now + ING_LATER_MS;
-      if (now + ING_LATER_MS < next) next = now + ING_LATER_MS;
-      continue;
-    }
-    g_lt_cur = g->lt[k];
-    g->lt[k] = g->lt[--g->lt_n];
-    g->lt_has = true;
-    memset(q, 0, sizeof(*q));
-    q->worker = -1;
-    memcpy(q->view, g_lt_cur.view, sizeof(q->view));
-    memcpy(q->zone, g_lt_cur.zone, sizeof(q->zone));
-    q->prio = KDB_FETCH_PRIO_BACKGROUND;
-    q->mode = KDB_FETCH_FULL;
-    *zid = g_lt_cur.zid;
-    *sid = g_lt_cur.sid;
-    return true;                                         /* (lt_due stays: others may be due) */
+    if (at < next) next = at;
+    k++;
   }
-  g->lt_due = next;
-  return false;
-}
-/* ---- a database that cannot be read ----
- * A read that failed for the database (it is away, locked, restarted: ZONE_FAILED tag 6) says nothing of the zone: nothing is marked, and the zone is asked for again at its time, like one the loader was too busy
- * for (the list above).  After ING_DBV_BAD such answers in a row, of any request for the view, the view is away: one WARNING; the scan passes its records (db_recon_scan_pause(): a mass change or a first fill does
- * not fail through every zone, again and again), does not end, and gives one zone of it after 1, 2, 4 ... 60 seconds, the probe.  An answer that the loader read (a body, a lookup's answer, a verdict) ends it:
- * one NOTICE, the scan goes on at once and the zones of the list are due.  The other views are not touched.  The requests of queries are made as ever, and their answers count too. */
-#define ING_DBV_BAD 8
-enum { DBV_OK = 0, DBV_AWAY /* until next_ms */, DBV_TRY /* the next zone that the scan finds is the probe */, DBV_PROBE /* it is out */ };
-struct ing_dbv {
-  char view[KARIDNS_VIEW_NAME_MAX];
-  uint8_t st, tries;
-  bool said;                                             /* the WARNING was written, and not the NOTICE */
-  uint32_t bad;                                          /* reads that failed in a row */
-  int64_t next_ms, since_ms;
-};
-static struct ing_dbv *dbv_get(ing_t *g, const char *view, bool make) {
-  for (uint32_t i = 0; i < g->ndbv; i++)
-    if (strcasecmp(g->dbv[i].view, view) == 0) return &g->dbv[i];
-  if (!make) return NULL;
-  struct ing_dbv *n = realloc(g->dbv, (g->ndbv + 1) * sizeof(*n));      /* (one for a view of the configuration whose reads failed: a few) */
-  if (!n) return NULL;
-  g->dbv = n;
-  struct ing_dbv *const v = &n[g->ndbv++];
-  memset(v, 0, sizeof(*v));
-  snprintf(v->view, sizeof(v->view), "%s", view);
-  return v;
+  if (pick == UINT32_MAX) {
+    g->lt_due = next;
+    return false;
+  }
+  g_lt_cur = g->lt[pick];
+  g->lt[pick] = g->lt[--g->lt_n];
+  g->lt_has = true;
+  memset(q, 0, sizeof(*q));
+  q->worker = -1;
+  memcpy(q->view, g_lt_cur.view, sizeof(q->view));
+  memcpy(q->zone, g_lt_cur.zone, sizeof(q->zone));
+  q->prio = KDB_FETCH_PRIO_BACKGROUND;
+  q->mode = KDB_FETCH_FULL;
+  *zid = g_lt_cur.zid;
+  *sid = g_lt_cur.sid;
+  dbv_probe_take(g, q->view);
+  return true;                                           /* (lt_due stays: others may be due) */
 }
 /* does the scan wait for the database of a view?  *at: the first time there is something to do */
 static bool dbv_any_away(const ing_t *g, int64_t *at) {
@@ -3434,6 +3453,7 @@ static void dbv_away(ing_t *g, struct ing_dbv *v, const char *why) {
   v->next_ms = dns_mono_ms() + ing_backoff(v->tries);
   if (v->tries < 255) v->tries++;
   if (g->bg_retry_ms > v->next_ms) g->bg_retry_ms = v->next_ms;
+  if (g->lt_due > v->next_ms) g->lt_due = v->next_ms;
   db_recon_scan_pause(v->view, true);
   if (v->said) return;
   v->said = true;
@@ -3452,7 +3472,10 @@ static void dbv_back(ing_t *g, struct ing_dbv *v) {
   db_recon_scan_pause(v->view, false);
   const int64_t now = dns_mono_ms();
   for (uint32_t k = 0; k < g->lt_n; k++)
-    if (g->lt[k].at_ms > now && strcasecmp(g->lt[k].view, v->view) == 0) g->lt[k].at_ms = g->lt_due = now;
+    if (strcasecmp(g->lt[k].view, v->view) == 0) {
+      if (g->lt[k].at_ms > now) g->lt[k].at_ms = now;
+      g->lt_due = now;
+    }
   bulk_kick(g);
 }
 /* a request is over: what it says of the database of its view */
@@ -3475,13 +3498,23 @@ static void dbv_tick(ing_t *g) {
     if (now == 0) now = dns_mono_ms();
     if (now < g->dbv[i].next_ms) continue;
     g->dbv[i].st = DBV_TRY;
+    g->dbv[i].none = false;
+    g->lt_due = now;
     db_recon_scan_pause(g->dbv[i].view, false);
     if (!g->bg_on) continue;
     if (g->bg_zid != 0) g->bg_again = true;              /* (the scan is in the middle of the store: the zones before it have been passed) */
     g->bg_retry_ms = 0;
   }
 }
-/* the scan found a zone: is its request the probe of its view? */
+/* the scan has been through the store: a view that is to be tried and of which it found no zone takes one of the list */
+static void dbv_scan_none(ing_t *g) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (g->dbv[i].st == DBV_TRY && !g->dbv[i].none) {
+      g->dbv[i].none = true;
+      g->lt_due = dns_mono_ms();
+    }
+}
+/* the scan found a zone, or the list has one: is its request the probe of its view? */
 static void dbv_probe_take(ing_t *g, const char *view) {
   struct ing_dbv *const v = dbv_get(g, view, false);
   if (!v || v->st != DBV_TRY) return;
@@ -3497,6 +3530,7 @@ static void dbv_probe_back(ing_t *g) {
   if (v->st != DBV_PROBE) return;
   v->st = DBV_TRY;
   db_recon_scan_pause(v->view, false);
+  if (g->lt_due > v->next_ms) g->lt_due = v->next_ms;
 }
 
 /* the request in hand of bulk_take() is not made now */
@@ -4676,6 +4710,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
       int64_t at;
+      if (!g->bg_again) dbv_scan_none(g);
       if (g->bg_again) {
         g->bg_again = false;
         g->bg_zid = 0;

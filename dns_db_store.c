@@ -5084,7 +5084,7 @@ bool db_store_zone_wanted(const char *view, const char *zone) {
  * Its record P (the database view) has the image of the primary; the secondary's copy C (the reserved view, dns_xfr_store.c) is another record, so no write changes both.  Two rules hold whatever write fails and
  * wherever the process ends: (a) a restart answers with some data of the zone; (b) once the data of a transfer is in C, a restart never answers with the image of P.
  *
- *   P STORED                      the primary.  C is not written (xfr after_refresh_pinned(), put_image()), a restart serves P.  A C of an earlier life that could not be deleted is deleted before OPEN
+ *   P STORED                      the primary.  C is not written (no secondary is in the registry, dns_xfr_store.c copy_writer()), a restart serves P.  A C of an earlier life that could not be deleted is deleted before OPEN
  *                                 (xfr_store_db_copy_clear()), or the change waits
  *   ... + KIND_CHG (+ STALE)      the database has a secondary: nothing else changes until its settings are here.  No body of a primary that was asked for before is used (db_stamp_t.np)
  *   P STORED + NONSTORE           (db_store_handover_open(), before the commit of the secondary) no query finds P, it keeps the image.  C is written: the copy of the primary's data, or the first transfer
