@@ -11014,6 +11014,36 @@ static void kt_cases(void) {
         kc_send_sec(r, s2, KC_MASTERS);
         CHECK_MSG(!r || kc_finish("ns2.test.", s2, 20000), "ns2: %s", kc_recstr("ns2.test."));
     }
+    if (kc_case("to-consumer", "a primary becomes a secondary whose copy cannot be stored, then a catalog consumer, which keeps no data of the primary: the image goes")) {
+        const int64_t s1 = kc_new("tc1.test.", 1);
+        atomic_store(&xfr_store_test_put_fail, 1);
+        CHECK(kc_become("tc1.test.", s1));
+        atomic_store(&xfr_store_test_put_fail, 0);
+        CHECK_MSG(kc_rec("tc1.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE), "tc1 before the change: %s (want STORED, NONSTORE)", kc_recstr("tc1.test."));
+        kc_change("tc1.test.", s1, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+        printf("    tc1, a consumer in the database: %s\n", kc_recstr("tc1.test."));
+        kc_req_t *r = kc_want("tc1.test.", 10000);
+        CHECK(r != NULL);
+        kc_send_kind(r, s1, KC_MASTERS, KDB_ZK_CATALOG);
+        kt_barrier();
+        CHECK_MSG(kc_rec("tc1.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "tc1: a restart makes the consumer the old primary: %s (want KNOWN, NONSTORE)", kc_recstr("tc1.test."));
+        /* the settings of the consumer are the answer to the request for a body, and come before the change itself */
+        const int64_t s2 = kc_new("tc2.test.", 1);
+        kc_pri("tc2.test.", s2, 3);
+        r = kc_want("tc2.test.", 10000);
+        CHECK(r != NULL);
+        kc_send_kind(r, s2, KC_MASTERS, KDB_ZK_CATALOG);
+        kt_barrier();
+        const int e0 = kc_secondary("tc2.test.");
+        const bool k0 = kc_rec("tc2.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE);
+        printf("    tc2, before the change is recorded: entry %d, %s\n", e0, kc_recstr("tc2.test."));
+        CHECK_MSG(e0 != 1 || k0, "tc2: a consumer is served and the record is the old primary's: %s", kc_recstr("tc2.test."));
+        kc_change("tc2.test.", s2, KDB_CH_UPSERT, KDB_ZK_CATALOG, 4, false);
+        kc_send_kind(kc_want("tc2.test.", 10000), s2, KC_MASTERS, KDB_ZK_CATALOG);
+        kt_barrier();
+        CHECK_MSG(kc_secondary("tc2.test.") == 1 && kc_rec("tc2.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "tc2 after the change: entry %d (want 1), %s (want KNOWN, NONSTORE)",
+                  kc_secondary("tc2.test."), kc_recstr("tc2.test."));
+    }
 }
 
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
