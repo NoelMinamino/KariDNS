@@ -81,11 +81,23 @@ void *__wrap_calloc(size_t n, size_t sz) {
     return __real_calloc(n, sz);
 }
 
-/* The monotonic clock of a machine that has just started, for the thread that says so (nanoseconds since the start; 0: the clock as it is). */
+/* The monotonic clock of a machine that has just started, for the thread that says so (nanoseconds since the start; 0: the clock as it is).
+ * The runtime of ThreadSanitizer calls it too, through the same --wrap, while it starts and before the state of the thread is there: the function must not be instrumented
+ * (no_sanitize_thread is not enough, clang keeps the function entry and exit with it). */
+#ifndef __has_attribute
+#define __has_attribute(x) 0
+#endif
+#if __has_attribute(disable_sanitizer_instrumentation)
+#define NOT_INSTRUMENTED __attribute__((disable_sanitizer_instrumentation))
+#elif __has_attribute(no_sanitize_thread)
+#define NOT_INSTRUMENTED __attribute__((no_sanitize_thread))
+#else
+#define NOT_INSTRUMENTED
+#endif
 int __real_clock_gettime(clockid_t id, struct timespec *ts);
 int __wrap_clock_gettime(clockid_t id, struct timespec *ts);
 static _Thread_local int64_t t_uptime_ns;
-int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+NOT_INSTRUMENTED int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
     if (t_uptime_ns == 0 || id != CLOCK_MONOTONIC) return __real_clock_gettime(id, ts);
     ts->tv_sec = (time_t)(t_uptime_ns / 1000000000LL);
     ts->tv_nsec = (long)(t_uptime_ns % 1000000000LL);
