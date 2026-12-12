@@ -9552,7 +9552,7 @@ static void kc_other(const char *zone, const char *what) {
 }
 
 /* `karictl reload <zone>` of a zone that the database has as a secondary now (stamp gen), up to the request for its settings: the fetch is the reload's own (req_fetch_start()), and its answer waits */
-static kc_req_t *kc_reload(const char *zone, int64_t sid, uint64_t gen) {
+static kc_req_t *kc_reload_kind(const char *zone, int64_t sid, uint64_t gen, int kind) {
     kdb_msg_t m;
     const uint64_t id = db_ingest_reload(false, "default", zone, false);
     bool got = false;
@@ -9561,11 +9561,12 @@ static kc_req_t *kc_reload(const char *zone, int64_t sid, uint64_t gen) {
     if (!got) return NULL;
     g_kreq = id;
     g_kforce = true;                                                     /* (as the loader marks it; the operator did not say `force`) */
-    kc_sec(zone, sid, gen);
+    kc_change(zone, sid, KDB_CH_UPSERT, kind, gen, false);
     g_kforce = false;
     g_kreq = 0;
     return kc_want(zone, 10000);
 }
+static kc_req_t *kc_reload(const char *zone, int64_t sid, uint64_t gen) { return kc_reload_kind(zone, sid, gen, KDB_ZK_SECONDARY); }
 /* what karictl is told */
 static bool kc_reload_result(db_reload_result_t *rr) {
     kdb_msg_t m;
@@ -10735,6 +10736,10 @@ static void ku_cases(void) {
             const int64_t t0 = mono_ms();
             if (i == 0) {
                 while (mono_ms() - t0 < 6000) kc_poll(50);               /* (a window: the loader reads) */
+                db_reload_result_t rr;                                   /* (an operator who asks for the zone is told now, not when the body is here: the loader does nothing else for a reload until it has its answer) */
+                (void)kc_reload_kind(zn, s, 2, KDB_ZK_PRIMARY);
+                const bool have = kc_reload_result(&rr);
+                CHECK_MSG(have && !rr.ok && strstr(rr.text, "still") != NULL, "a reload of %s while its body is late: answered %d, ok %d, '%s'", zn, have, rr.ok, rr.text);
                 r = kc_open(zn);                                         /* (the first request: no other came) */
                 kc_send_pri(r, s, 2);
             } else {
@@ -11065,6 +11070,80 @@ static void kc_cases(void) {
         const bool f = kc_finish("rej.test.", s, 20000);
         const int b = kc_ask_after("rej.test.", 10000);
         CHECK_MSG(f && b == 81, "the next version: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("rej.test."));
+    }
+    if (kc_case("reload-refused", "a version that was refused, with the stamp that it has: `karictl reload <zone>` reads it again and says why, whoever refused it")) {
+        static const struct { const char *zone, *what, *why; int how; bool sec, was_sec; } c[6] = {
+            { "rr1.test.", "a primary that the loader refuses for what it is", "no SOA", 0, false, false }, { "rr2.test.", "a primary over a limit of the loader", "max-zone-records", 1, false, false },
+            { "rr3.test.", "a primary that the Backend refuses", "", 2, false, false }, { "rr4.test.", "a primary that becomes a secondary, without masters", "", 3, true, false },
+            { "rr5.test.", "a secondary, without masters", "", 3, true, true }, { "rr7.test.", "a secondary that the loader refuses", "no SOA", 0, true, true } };
+        for (int i = 0; i < 6; i++) {
+            const char *const zn = c[i].zone;
+            const int kind = c[i].sec ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY;
+            const int64_t s = kc_new(zn, 1);
+            if (c[i].was_sec) CHECK(kc_become(zn, s));
+            kc_change(zn, s, KDB_CH_UPSERT, kind, 3, false);
+            db_reload_result_t rr;
+            for (int k = 0; k < 2; k++) {                                /* 0: it is refused; 1: the reload, and it is refused again */
+                kc_req_t *const r = k ? kc_reload_kind(zn, s, 3, kind) : kc_want(zn, 10000);
+                CHECK_MSG(r != NULL, "%s (%s): %s", zn, c[i].what, k ? "the reload does not read it" : "not asked for");
+                if (c[i].how == 0) kc_send_failed(r, false);
+                else if (c[i].how == 1) kc_send_limit(r);
+                else if (c[i].how == 2) kc_send_pri_bad(r, s, 2);
+                else kc_send_sec(r, s, NULL);
+                if (k == 0) {
+                    /* (what the loader refuses is marked in the record; what the Backend refuses is held without a mark, for that the loop is a window) */
+                    for (int w = 0; w < 400 && !(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW)); w++) kc_poll(5);
+                    if (c[i].how < 2) CHECK_MSG(z.flags & STORE_F_REJECTED_NEW, "%s (%s): not marked as refused: the case shows nothing, %s", zn, c[i].what, kc_recstr(zn));
+                }
+            }
+            bool have = kc_reload_result(&rr);
+            printf("    %s: '%s'\n", c[i].what, rr.text);
+            CHECK_MSG(have && !rr.ok && strstr(rr.text, "unchanged") == NULL && strstr(rr.text, c[i].why) != NULL, "%s (%s), refused, a reload: answered %d, ok %d, '%s' (want the reason)", zn, c[i].what, have, rr.ok, rr.text);
+            /* ... and when what was wrong is no more (a limit, a key: the stamp is the same) */
+            kc_req_t *const r = kc_reload_kind(zn, s, 3, kind);
+            if (c[i].sec) kc_send_sec(r, s, KC_MASTERS);
+            else kc_send_pri(r, s, 2);
+            have = kc_reload_result(&rr);
+            CHECK_MSG(r != NULL && have && rr.ok && strstr(rr.text, "unchanged") == NULL, "%s (%s), a reload that reads a good one: answered %d, ok %d, '%s'", zn, c[i].what, have, rr.ok, rr.text);
+            if (!c[i].sec) CHECK_MSG(kw_stored(zn, 2, 10000), "%s: %s", zn, kc_recstr(zn));
+            CHECK_MSG(kc_rec(zn, &z) && !(z.flags & STORE_F_REJECTED_NEW), "%s (%s) was read and is good: still marked as refused, %s", zn, c[i].what, kc_recstr(zn));
+        }
+        CHECK(kc_scan_over(10000));
+        /* a version that is not refused and has the stamp of the record is not read again */
+        db_reload_result_t rr;
+        const int64_t s = kc_new("rr6.test.", 1);
+        const int n6 = kc_count("rr6.test.");
+        const uint64_t id = db_ingest_reload(false, "default", "rr6.test.", false);
+        kdb_msg_t m;
+        bool got = false;
+        while (id && !got && ch_next(&g_kmain, &m, 5000)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+        g_kreq = id;
+        g_kforce = true;
+        kc_pri("rr6.test.", s, 1);
+        g_kforce = false;
+        g_kreq = 0;
+        const bool have = kc_reload_result(&rr);
+        kc_poll(300);
+        CHECK_MSG(got && have && rr.ok && strstr(rr.text, "unchanged") != NULL && kc_count("rr6.test.") == n6, "a reload of a zone that did not change: answered %d, ok %d, '%s', asked for %d time(s) (want 0)", have, rr.ok, rr.text,
+                  kc_count("rr6.test.") - n6);
+        /* the root zone has no record in the store that says that it was refused */
+        const int64_t sr = ++g_ksid;
+        kc_change(".", sr, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+        kc_send_failed(kc_want(".", 10000), false);
+        CHECK(kc_scan_over(10000));
+        kc_poll(500);                                                    /* (a window: the answer is taken; nothing that can be read says so) */
+        kc_req_t *const r0 = kc_reload_kind(".", sr, 1, KDB_ZK_PRIMARY);
+        CHECK_MSG(r0 != NULL, "the root zone, refused: the reload does not read it");
+        kc_send_failed(r0, false);
+        const bool have0 = kc_reload_result(&rr);
+        CHECK_MSG(have0 && !rr.ok && strstr(rr.text, "no SOA") != NULL, "the root zone, refused, a reload: answered %d, ok %d, '%s' (want the reason)", have0, rr.ok, rr.text);
+        kc_change(".", sr, KDB_CH_DELETE, 0, 0, false);
+        for (int i = 0; i < g_nkz;) {                                    /* (the table of the test's database has few places) */
+            char zn[64];
+            if (strncmp(g_kz[i].name, "rr", 2) != 0) { i++; continue; }
+            snprintf(zn, sizeof(zn), "%s", g_kz[i].name);
+            kc_change(zn, g_kz[i].sid, KDB_CH_DELETE, 0, 0, false);
+        }
     }
     if (kc_case("refused-old", "settings that are refused for a version the database has changed again: the newer one is not marked refused")) {
         const int64_t s = kc_new("ro.test.", 1);
