@@ -383,6 +383,7 @@ typedef struct {
   size_t fout_len, fout_off, fout_cap;
   ing_job_t *fcur;             /* the zone being received on the fetch stream */
   int64_t late_look_ms;        /* the late requests were last looked at for a database that is silent (fetch_expire()) */
+  int64_t dbv_any_ms;          /* when the loader last read the database of any view for a request, or sent data of a body (dbv_seen()) */
   int64_t s_rx_ms, f_rx_ms;    /* review 2026-11-23 D-L4: when the batch / fetch stream last had data (zone_stalled()) */
   ing_profile_t *fprofiles;
   size_t fnprof, fcprof, fprof_bytes;
@@ -3538,6 +3539,10 @@ static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad,
  * were out: then the view is away as with one that refuses.  (The body of a zone begins to come when all of it was read: for a zone of max-zone-records at its default, ten million, about half of that.)  The end of a probe without an answer is the end of the probe.  Without a loader nothing is said of
  * the database, but a probe is over.  Called when a request becomes late, and for a late one at every look at the deadlines (again). */
 #define ING_DBV_SILENT 4
+/* ... from any view: a loader with one thread that reads a long queue of another view says nothing of this one, and that is no silence of its database.  The protocol does not tell a request that waits in the
+ * loader from one that the database does not answer, so a database that is silent while those of the other views answer is found by a longer silence of its own, this many times the time of a request: so long
+ * may the loader read other views before a view that waits behind them is taken for away */
+#define ING_DBV_ALONE 20
 static void dbv_late(ing_t *g, const ing_freq_t *r, bool again, const char *why) {
   if (!g->store_proto || !dbdir()) return;
   struct ing_dbv *const v = dbv_get(g, r->view_name, true);
@@ -3547,16 +3552,17 @@ static void dbv_late(ing_t *g, const ing_freq_t *r, bool again, const char *why)
   if (g->fetch_fd >= 0 && now - from >= tmo) {
     if (v->sil_ms == 0 || r->sent_ms > v->sil_last + tmo) v->sil_ms = from;      /* (no request was out between the last silence and this one) */
     v->sil_last = now;
-    silent = now - v->sil_ms >= ING_DBV_SILENT * tmo;
+    silent = now - v->sil_ms >= ING_DBV_ALONE * tmo || (now - v->sil_ms >= ING_DBV_SILENT * tmo && now - g->dbv_any_ms >= ING_DBV_SILENT * tmo);
   }
   if (v->st == DBV_PROBE ? r->probe : silent && (v->st == DBV_TRY || v->st == DBV_OK)) dbv_away(g, v, silent, why);
 }
 /* a body of the view is coming: its database is read */
 static void dbv_seen(ing_t *g, const char *view) {
   if (!g->store_proto || !dbdir()) return;
+  g->dbv_any_ms = dns_mono_ms();
   struct ing_dbv *const v = dbv_get(g, view, true);
   if (!v) return;
-  v->ans_ms = dns_mono_ms();
+  v->ans_ms = g->dbv_any_ms;
   v->sil_ms = 0;
 }
 /* a request is over: what it says of the database of its view */
@@ -3569,7 +3575,7 @@ static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
   struct ing_dbv *const v = dbv_get(g, r->view_name, true);
   if (!v) return;
   if (ok || r->answered) {
-    v->ans_ms = dns_mono_ms();
+    v->ans_ms = g->dbv_any_ms = dns_mono_ms();
     v->sil_ms = 0;
     if (v->st != DBV_OK || v->bad > 0 || v->said) dbv_back(g, v);
     return;
@@ -4767,7 +4773,7 @@ static bool freq_outdated(const ing_freq_t *r) {
   return r->late && r->st_valid && dbdir() && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && (now.gen != r->st.gen || now.time != r->st.time || now.np != r->st.np);
 }
 /* the request in flight for the zone in this mode (the whole zone, or its summary: the two do not stand in for each other, see fetch_issue()).  One outdated request does not count, so that the newer version is asked
- * for beside it; two do: a zone that changes faster than it can be read had a request out for each change, each read by a worker, and the newest was the last.  The end of either starts the scan (fetch_complete()) */
+ * for beside it; two do: a zone that changes faster than it can be read had a request out for each change, each read by a worker, and the newest was the last.  (A query's own request, which does not join a body of the fill, can be a third.)  The end of either starts the scan (fetch_complete()) */
 static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode) {
   if (g->nfreq == 0) return NULL;
   const uint32_t zh = dns_name_hash_ci(zone);

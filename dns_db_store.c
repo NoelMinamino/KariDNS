@@ -5250,7 +5250,7 @@ bool db_store_handover_done(const char *view, const char *zone) {
     m.source = z.source;
     m.stamp_gen = z.stamp_gen;
     m.stamp_time = z.stamp_time;
-    m.flags = (z.flags & STORE_F_KIND_CHG) ? z.flags & (STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT | STORE_F_SIGNER_UNSIGNED) : STORE_F_NONSTORE;
+    m.flags = (z.flags & STORE_F_KIND_CHG) ? z.flags & (STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT | STORE_F_SIGNER_UNSIGNED) : STORE_F_NONSTORE | (z.flags & (STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT));      /* (settings that were refused since stay refused) */
     uint32_t zid = STORE_NONE;
     r = HO_FAIL(DBHO_DONE) ? -EIO : store_set_known(st, z.view, name, nlen, &m, &zid);
   }
