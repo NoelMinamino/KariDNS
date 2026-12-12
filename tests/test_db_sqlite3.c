@@ -164,7 +164,7 @@ static void add_simple_zone(sqlite3 *db, int64_t zid, int64_t first_rec, const c
 
 static db_conn_t *open_driver(const char *path, unsigned busy_ms, char *err, size_t errlen, int *rc_out) {
     db_conn_t *c = NULL;
-    db_source_t src = { "sqlite3", path, NULL, NULL, busy_ms };
+    db_source_t src = { "sqlite3", path, NULL, NULL, busy_ms, false };
     int rc = db_driver_sqlite3.open(&c, &src, err, errlen);
     if (rc_out) *rc_out = rc;
     return c;
@@ -1096,7 +1096,7 @@ static void run_dump_mem(const char *path, const char *only_zone, dump_t *d) {
     x.nthreads = g_threads;
     kdb_enc_init(&x.enc);
     x.out = fopen(outp, "wb");
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     d->status = run_dump(&x, &src, only_zone);
     fclose(x.out);
     d->bytes = (uint8_t *)slurp(outp);
@@ -1666,7 +1666,7 @@ static char *check_run(const char *path, bool auto_reload, int *status) {
     g_chk_errors = g_chk_warnings = 0;
     g_chk_zone[0] = '\0';
     g_chk_id = 0;
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     *status = run_check(&x, &src);
     fprintf(g_chk_out, "R\t%u\t%u\t%u\n", x.chk_zones, g_chk_errors, g_chk_warnings);
     fclose(g_chk_out);
@@ -2229,7 +2229,7 @@ static int ff_dump(const char *path, const char *only, uint32_t threads, const c
     x.map_view = map_view;
     kdb_enc_init(&x.enc);
     x.out = fopen(outp, "wb");
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     cap_begin();
     int st = run_dump(&x, &src, only);
     *log = cap_end();
@@ -2386,7 +2386,7 @@ static void test_driver_faults(void) {
         { "scan_ext",          "reading the tags and tinydns attributes: " },
         { "scan_records",      "reading records: " },
     };
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     for (size_t i = 0; i < sizeof(chk_cases) / sizeof(chk_cases[0]); i++) {
         for (int retry = 0; retry < 2; retry++) {
             ff_arm(chk_cases[i].fn, retry ? DB_ERR_RETRY : -1, 0);
@@ -2412,12 +2412,12 @@ static void test_driver_faults(void) {
     char out_path[700], *out;
     snprintf(out_path, sizeof(out_path), "%s/ffdir", g_dir);
     mkdir(out_path, 0700);
-    db_source_t dsrc = { "sqlite3", out_path, NULL, NULL, 0 };
+    db_source_t dsrc = { "sqlite3", out_path, NULL, NULL, 0, false };
     CHECK(ff_check(&g_fdrv, &dsrc, &out) == EXIT_ERROR);
     CHECK_HAS(out, "database file '");
     CHECK_HAS(out, "is not a regular file");
     free(out);
-    db_source_t psrc = { "postgresql", NULL, out_path, NULL, 0 };
+    db_source_t psrc = { "postgresql", NULL, out_path, NULL, 0, false };
     CHECK(ff_check(&g_pgdrv, &psrc, &out) == EXIT_ERROR);
     CHECK_HAS(out, "conninfo-file '");
     CHECK_HAS(out, "is not a regular file");
@@ -2560,7 +2560,7 @@ static void test_pool_commit_fail(void) {
     CHECK(x.out != NULL && x.conn != NULL);
     if (!x.out || !x.conn) return;
     db_schema_info_t si;
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     CHECK(x.drv->check_schema(x.conn, &si) == 0 && x.drv->begin_snapshot(x.conn) == 0);
     CHECK(x.drv->list_zones(x.conn, zone_cb, &x) == 0 && x.nz == 4);
     CHECK(x.drv->scan_profiles(x.conn, prof_cb, &x) == 0 && x.nprofs == 1);
@@ -2833,7 +2833,7 @@ static void test_writes(void) {
     free(ext);
     const db_driver_t *D = &db_driver_sqlite3;
     db_conn_t *ro = open_driver(path, 0, err, sizeof(err), NULL), *c = NULL, *c2 = NULL;
-    db_source_t src = { "sqlite3", path, NULL, NULL, 200 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 200, false };
     CHECK(ro != NULL && D->open_write(&c, &src, err, sizeof(err)) == 0 && D->open_write(&c2, &src, err, sizeof(err)) == 0);
     if (!ro || !c || !c2) {
         sqlite3_close(db);
@@ -2845,8 +2845,8 @@ static void test_writes(void) {
     /* a read only connection refuses everything; a writable one outside a transaction too */
     int64_t id = 0, did = 0, rid = 0, rid2 = 0;
     bool has = false;
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.w.test", "MX", "mx.w.test", NULL };
-    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.w.test", NULL, NULL, "ord1" };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.w.test", "MX", "mx.w.test", NULL, NULL };
+    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.w.test", NULL, NULL, "ord1", NULL };
     CHECK(D->w_begin(ro, "w.test") == -1);
     CHECK_HAS(D->errmsg(ro), "read only");
     CHECK(D->w_commit(ro) == -1 && D->w_rollback(ro) == 0 && D->w_create_zone(ro, "w.test", NULL, &id) == -1);
@@ -3444,14 +3444,14 @@ static void test_audit_actor(void) {
     free(aud);
     const db_driver_t *D = &db_driver_sqlite3;
     db_conn_t *ro = open_driver(path, 0, err, sizeof(err), NULL), *c = NULL;
-    db_source_t src = { "sqlite3", path, NULL, NULL, 200 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 200, false };
     CHECK(ro != NULL && D->open_write(&c, &src, err, sizeof(err)) == 0);
     if (!ro || !c) {
         sqlite3_close(db);
         return;
     }
     int64_t did = 0, rid = 0;
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.act.test", "MX", "mx.act.test", NULL };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.act.test", "MX", "mx.act.test", NULL, NULL };
     CHECK(D->w_set_audit(ro, false, "karidns-zone:x") == -1);
     CHECK_HAS(D->errmsg(ro), "writable connection");
     /* no actor given: the rows are logged with NULLs */
@@ -4084,20 +4084,20 @@ static void test_fetch_keep(void) {
     g_kd.open = kd_open;
     g_kd.check_schema = kd_check_schema;
     g_kd.begin_snapshot = kd_begin_snapshot;
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
 
     /* the helpers: the identity of a source, the file it names, a failed open */
     char key[sizeof(((ctx_t *)0)->keep_key)], longp[1200];
     CHECK(keep_key_of(&src, key, sizeof(key)) && strstr(key, path) != NULL);
     memset(longp, 'a', sizeof(longp) - 1);
     longp[sizeof(longp) - 1] = '\0';
-    db_source_t lsrc = { "sqlite3", longp, NULL, NULL, 0 };
+    db_source_t lsrc = { "sqlite3", longp, NULL, NULL, 0, false };
     CHECK(!keep_key_of(&lsrc, key, sizeof(key)));                   /* does not fit: not kept */
     dev_t d;
     ino_t i;
-    db_source_t nosrc = { "sqlite3", "/nonexistent/dir/x.db", NULL, NULL, 0 };
+    db_source_t nosrc = { "sqlite3", "/nonexistent/dir/x.db", NULL, NULL, 0, false };
     CHECK(!keep_file_id(&nosrc, &d, &i) && d == 0 && i == 0);
-    db_source_t pgsrc = { "postgresql", NULL, "/ci", "s", 0 };
+    db_source_t pgsrc = { "postgresql", NULL, "/ci", "s", 0, false };
     CHECK(keep_file_id(&pgsrc, &d, &i));                            /* no file to look at */
     ctx_t f;
     memset(&f, 0, sizeof(f));
@@ -4159,7 +4159,7 @@ static void test_fetch_keep(void) {
     CHECK(keep_fetch(&x, &src, "m.test", sv[1]) == EXIT_OK && x.n_zones == 1);
     CHECK(g_kd_opens == 4);
     /* another source (another busy timeout of the same file): another connection */
-    db_source_t src2 = { "sqlite3", path, NULL, NULL, 7000 };
+    db_source_t src2 = { "sqlite3", path, NULL, NULL, 7000, false };
     CHECK(keep_fetch(&x, &src2, "m.test", sv[1]) == EXIT_OK && g_kd_opens == 5);
     /* back to the first source: a new connection (not a kept one) whose first statement fails is not opened a third time */
     g_kd_fail_schema = 1;
@@ -4319,7 +4319,7 @@ static bool bc_open(bc_t *b, const char *path) {
     kdb_framer_init(&b->fr, KDB_FROM_LOADER, b->fbuf, KDB_MAX_BODY);
     kdb_sm_init(&b->sm, NULL);
     b->sm.state = KDB_S_READY;
-    b->src = (db_source_t){ "sqlite3", path, NULL, NULL, 0 };
+    b->src = (db_source_t){ "sqlite3", path, NULL, NULL, 0, false };
     return true;
 }
 static void bc_close(bc_t *b) {
@@ -4700,7 +4700,7 @@ static void test_store_loader(void) {
     x.store_proto = true;
     kdb_enc_init(&x.enc);
     lview_t *v = &io->cfg.views[0];
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     vstate_t *vs = &io->vst[0];
     uint8_t *fbuf = malloc(KDB_MAX_BODY);
     kdb_framer_t fr;
@@ -4941,15 +4941,15 @@ static void test_store_loader(void) {
     /* the helpers */
     uint8_t id1[KDB_IDENT_MAX], id2[KDB_IDENT_MAX];
     uint8_t l1 = 0, l2 = 0;
-    db_source_t pg = { "postgresql", NULL, "/ci", "myschema", 0 };
+    db_source_t pg = { "postgresql", NULL, "/ci", "myschema", 0, false };
     st_ident(&pg, "0123456789abcdef", id1, &l1);
     CHECK(l1 == strlen("postgresql:myschema:0123456789abcdef") && memcmp(id1, "postgresql:myschema:0123456789abcdef", l1) == 0);
     st_ident(&pg, "fedcba9876543210", id2, &l2);                   /* (another life of the server: another identity, a pass; review of #424) */
     CHECK(!st_ident_eq(id1, l1, id2, l2));
-    db_source_t pg2 = { "postgresql", NULL, "/ci", NULL, 0 };
+    db_source_t pg2 = { "postgresql", NULL, "/ci", NULL, 0, false };
     st_ident(&pg2, NULL, id2, &l2);
     CHECK(l2 == strlen("postgresql::") && !st_ident_eq(id1, l1, id2, l2));
-    db_source_t gone = { "sqlite3", "/nonexistent/x.db", NULL, NULL, 0 };
+    db_source_t gone = { "sqlite3", "/nonexistent/x.db", NULL, NULL, 0, false };
     st_ident(&gone, NULL, id2, &l2);
     CHECK(l2 == 0 && st_ident_eq(id2, l2, id2, 0) && !st_ident_eq(id1, l1, id2, l2));
     st_ident(&src, "", id1, &l1);
@@ -5066,7 +5066,7 @@ static void test_store_loader(void) {
     kdb_framer_init(&fr, KDB_FROM_LOADER, fbuf, KDB_MAX_BODY);
     kdb_sm_init(&sm, NULL);
     sm.state = KDB_S_READY;
-    db_source_t psrc = { "sqlite3", ppath, NULL, NULL, 0 };
+    db_source_t psrc = { "sqlite3", ppath, NULL, NULL, 0, false };
     x.map_view = NULL;
     x.io_error = false;
     SL_BEGIN(KDB_BATCH_STARTUP);
@@ -5194,7 +5194,7 @@ static void bm_run(const char *dbname, int n, const char *label, bool signer, sc
     x.store_proto = true;
     x.reconcile = true;                           /* (the first load of a loader: the zones that wait for the signer are said again, held) */
     kdb_enc_init(&x.enc);
-    db_source_t src = { "sqlite3", path, NULL, NULL, 0 };
+    db_source_t src = { "sqlite3", path, NULL, NULL, 0, false };
     *status = store_view(&x, &src, &io->cfg.views[0]);
     if (*status == EXIT_OK && x.batch_open) {
         x.batch_open = false;

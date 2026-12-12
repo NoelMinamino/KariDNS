@@ -112,7 +112,7 @@ static void feed_rows(pdns_zone_t *z, char *buf, size_t size) {
             for (char *r = content; *r; r++)
                 if ((uint8_t)*r == 0x1F) *r = ' ';
         }
-        db_meta_row_t m = { 1, kind, content };
+        db_meta_row_t m = { 1, kind, content, NULL };
         pdns_zone_add_meta(z, &m);
         nrows++;
         pos = rend + 1;

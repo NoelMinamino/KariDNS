@@ -1474,7 +1474,7 @@ static void test_secondary(void) {
     printf("SLAVE / CONSUMER zones (B7b): domains.master, settings, KDB1 without data, digest\n");
     {   /* a secondary zone takes no rows (the loader does not feed them): the caller's error fails the zone */
         pdns_zone_t *z = pdns_zone_new("s.test", NULL);
-        db_record_row_t row = { 1, 3600, 0, false, true, false, "s.test", "A", "192.0.2.1", NULL };
+        db_record_row_t row = { 1, 3600, 0, false, true, false, "s.test", "A", "192.0.2.1", NULL, NULL };
         CHECK(z != NULL && pdns_zone_set_secondary(z, KDB_ZK_SECONDARY, "192.0.2.1") == 0);
         CHECK(pdns_zone_add_record(z, &row) == -1 && z->failed);
         CHECK(strstr(z->error, "secondary zone") != NULL);
@@ -1843,14 +1843,14 @@ static pdns_zone_t *build_ext(const db_record_row_t *rows, size_t n, const db_me
 }
 
 static const db_record_row_t k_ext_rows[] = {
-    { 2, 300, 0, false, false, false, "www.z.test", "A", "192.0.2.1", NULL },
-    { 3, 300, 0, false, false, false, "www.z.test", "A", "192.0.2.10", NULL },
-    { 4, 300, 0, false, false, false, "mail.z.test", "A", "192.0.2.11", NULL },
+    { 2, 300, 0, false, false, false, "www.z.test", "A", "192.0.2.1", NULL, NULL },
+    { 3, 300, 0, false, false, false, "www.z.test", "A", "192.0.2.10", NULL, NULL },
+    { 4, 300, 0, false, false, false, "mail.z.test", "A", "192.0.2.11", NULL, NULL },
 };
-static const db_tag_row_t k_ext_tags[] = { { 3, "lan", NULL }, { 4, "wan", "east" } };
+static const db_tag_row_t k_ext_tags[] = { { 3, "lan", NULL, NULL }, { 4, "wan", "east", NULL } };
 static const db_tagdef_row_t k_ext_defs[] = {
-    { "location", "lan", "127.0.0.2/32" }, { "location", "lan", "127.0.0.3/32" }, { "location", "wan", "10.0.0.0/8" },
-    { "ecs", "east", "198.51.100.0/24" },
+    { "location", "lan", "127.0.0.2/32", NULL }, { "location", "lan", "127.0.0.3/32", NULL }, { "location", "wan", "10.0.0.0/8", NULL },
+    { "ecs", "east", "198.51.100.0/24", NULL },
 };
 
 static void zone_digest(pdns_zone_t *z, uint8_t out[KDB_DIGEST_LEN]) {
@@ -1888,7 +1888,7 @@ static void test_ext(void) {
     }
     {   /* B8t-1: attributes on the apex SOA (row 1) are read like any other (the B8 interim rejection is gone); B8t-2: the KDB1 stream
          * is the version 3 encoding, which carries them (the SOA is a wrapped body RR, the frame is the reference SOA) */
-        db_tag_row_t ts[] = { { 1, "lan", NULL } };
+        db_tag_row_t ts[] = { { 1, "lan", NULL, NULL } };
         pdns_zone_t *z = build_ext(k_ext_rows, 3, NULL, 0, ts, 1, NULL, 0, k_ext_defs, 4);
         CHECK_MSG(!z->failed, "%s", z->error);
         CHECK(z->arena.records[z->soa_index].bind_location_tag && strcmp(z->arena.records[z->soa_index].bind_location_tag, "lan") == 0);
@@ -1896,8 +1896,8 @@ static void test_ext(void) {
         char why[300];
         CHECK_MSG(pdns_roundtrip(z, &info, why, sizeof(why)), "%s", why);
         pdns_zone_free(z);
-        db_tinydns_row_t tds[] = { { 1, false, 10, "l2", false } };
-        db_tagdef_row_t td_defs[] = { { "tinydns", "l2", "127.0.0.2/32" } };
+        db_tinydns_row_t tds[] = { { 1, false, 10, "l2", false, NULL } };
+        db_tagdef_row_t td_defs[] = { { "tinydns", "l2", "127.0.0.2/32", NULL } };
         z = build_ext(k_ext_rows, 3, NULL, 0, NULL, 0, tds, 1, td_defs, 1);
         CHECK_MSG(!z->failed, "%s", z->error);
         CHECK(z->arena.records[z->soa_index].tinydns_ttd == 10 && z->arena.records[z->soa_index].tinydns_loc[0] == 'l');
@@ -1905,7 +1905,7 @@ static void test_ext(void) {
         pdns_zone_free(z);
         /* a tag on a second SOA row: the SOA without attributes is the reference, the serial is the one of both */
         db_record_row_t soa2[] = { R(9, "z.test", "SOA", "ns2.z.test hostmaster.z.test 2024010101 7200 3600 1209600 300", 3600, 0) };
-        db_tag_row_t ts2[] = { { 1, "lan", NULL } };
+        db_tag_row_t ts2[] = { { 1, "lan", NULL, NULL } };
         z = pdns_zone_new("z.test", NULL);
         db_record_row_t first = SOA();
         pdns_zone_add_record(z, &first);
@@ -1931,12 +1931,12 @@ static void test_ext(void) {
         zone_digest(z, d2);
         pdns_zone_free(z);
         CHECK(memcmp(d0, d2, KDB_DIGEST_LEN) != 0);
-        db_tag_row_t t2[] = { { 3, "lan", NULL }, { 4, "wan", "west" } };
+        db_tag_row_t t2[] = { { 3, "lan", NULL, NULL }, { 4, "wan", "west", NULL } };
         z = build_ext(k_ext_rows, 3, NULL, 0, t2, 2, NULL, 0, k_ext_defs, 4);
         zone_digest(z, d3);
         pdns_zone_free(z);
         CHECK(memcmp(d0, d3, KDB_DIGEST_LEN) != 0);
-        db_tagdef_row_t g2[] = { { "location", "lan", "127.0.0.2/32" }, { "location", "lan", "127.0.0.4/32" }, { "location", "wan", "10.0.0.0/8" }, { "ecs", "east", "198.51.100.0/24" } };
+        db_tagdef_row_t g2[] = { { "location", "lan", "127.0.0.2/32", NULL }, { "location", "lan", "127.0.0.4/32", NULL }, { "location", "wan", "10.0.0.0/8", NULL }, { "ecs", "east", "198.51.100.0/24", NULL } };
         z = build_ext(k_ext_rows, 3, NULL, 0, k_ext_tags, 2, NULL, 0, g2, 4);
         zone_digest(z, d4);
         pdns_zone_free(z);
@@ -1948,8 +1948,8 @@ static void test_ext(void) {
         CHECK(memcmp(d0, d5, KDB_DIGEST_LEN) != 0);        /* the tinydns flag alone */
     }
     {   /* tinydns: time stamps, countdown, locations; flags extended + tinydns */
-        db_tinydns_row_t td[] = { { 2, false, 2147483647, "l2", true }, { 3, false, 10, NULL, false }, { 4, true, 0, "lw", false } };
-        db_tagdef_row_t defs[] = { { "tinydns", "l2", "127.0.0.2/32" }, { "tinydns", "lw", "127.0.0.9/24" } };
+        db_tinydns_row_t td[] = { { 2, false, 2147483647, "l2", true, NULL }, { 3, false, 10, NULL, false, NULL }, { 4, true, 0, "lw", false, NULL } };
+        db_tagdef_row_t defs[] = { { "tinydns", "l2", "127.0.0.2/32", NULL }, { "tinydns", "lw", "127.0.0.9/24", NULL } };
         db_meta_row_t tm[] = { M("X-KARIDNS-FORMAT", "tinydns") };
         pdns_zone_t *z = build_ext(k_ext_rows, 3, tm, 1, NULL, 0, td, 3, defs, 2);
         CHECK_MSG(!z->failed, "%s", z->error);
@@ -1968,36 +1968,36 @@ static void test_ext(void) {
     }
     /* rejections: the zone fails, the error names the zone and the row */
     {
-        db_tag_row_t t1 = { 3, "none", NULL }, t2 = { 3, "Default", NULL }, t3 = { 3, "a b", NULL }, t4 = { 3, NULL, "this-tag-is-much-too-long-this-tag-is-much-too-long-this-tag-is-much" };
+        db_tag_row_t t1 = { 3, "none", NULL, NULL }, t2 = { 3, "Default", NULL, NULL }, t3 = { 3, "a b", NULL, NULL }, t4 = { 3, NULL, "this-tag-is-much-too-long-this-tag-is-much-too-long-this-tag-is-much", NULL };
         expect_ext_fail("tag none", &t1, NULL, NULL, "records.id 3");
         expect_ext_fail("tag default", &t2, NULL, NULL, "reserved");
         expect_ext_fail("tag with a blank", &t3, NULL, NULL, "tag name");
         expect_ext_fail("tag longer than 63", &t4, NULL, NULL, "tag name");
-        db_tinydns_row_t d1 = { 3, false, -5, NULL, false }, d2 = { 3, true, 0, NULL, true }, d3 = { 3, true, 0, "abc", false }, d4 = { 3, true, 0, "a b", false };
+        db_tinydns_row_t d1 = { 3, false, -5, NULL, false, NULL }, d2 = { 3, true, 0, NULL, true, NULL }, d3 = { 3, true, 0, "abc", false, NULL }, d4 = { 3, true, 0, "a b", false, NULL };
         expect_ext_fail("negative ttd", NULL, &d1, NULL, "negative");
         expect_ext_fail("countdown without ttd", NULL, &d2, NULL, "countdown");
         expect_ext_fail("location code of 3 characters", NULL, &d3, NULL, "location code");
         expect_ext_fail("location code with a blank", NULL, &d4, NULL, "location code");
-        db_tagdef_row_t g1 = { "location", "lan", "300.0.0.0/8" }, g2 = { "ecs", "east", "any" }, g3 = { "tinydns", "l2", "2001:db8::/32" }, g4 = { "location", "none", "192.0.2.0/24" },
-                        g5 = { "tinydns", "l2", "garbage" };
+        db_tagdef_row_t g1 = { "location", "lan", "300.0.0.0/8", NULL }, g2 = { "ecs", "east", "any", NULL }, g3 = { "tinydns", "l2", "2001:db8::/32", NULL }, g4 = { "location", "none", "192.0.2.0/24", NULL },
+                        g5 = { "tinydns", "l2", "garbage", NULL };
         expect_ext_fail("bad CIDR", NULL, NULL, &g1, "not an address or prefix");
         expect_ext_fail("any as a CIDR", NULL, NULL, &g2, "not an address or prefix");
         expect_ext_fail("IPv6 tinydns location", NULL, NULL, &g3, "IPv4");
         expect_ext_fail("reserved tag in a definition", NULL, NULL, &g4, "tag name");
         expect_ext_fail("garbage tinydns location", NULL, NULL, &g5, "not an address or prefix");
-        db_tag_row_t two[] = { { 3, "lan", NULL }, { 3, "wan", NULL } };
+        db_tag_row_t two[] = { { 3, "lan", NULL, NULL }, { 3, "wan", NULL, NULL } };
         pdns_zone_t *z = build_ext(k_ext_rows, 3, NULL, 0, two, 2, NULL, 0, NULL, 0);
         CHECK(z->failed && strstr(z->error, "two rows"));
         pdns_zone_free(z);
         /* warnings only: a row of an unknown kind, a row of no enabled record */
-        db_tagdef_row_t gu = { "foo", "x", "192.0.2.0/24" };
-        db_tag_row_t ts[] = { { 99, "lan", NULL } };
+        db_tagdef_row_t gu = { "foo", "x", "192.0.2.0/24", NULL };
+        db_tag_row_t ts[] = { { 99, "lan", NULL, NULL } };
         z = build_ext(k_ext_rows, 3, NULL, 0, ts, 1, NULL, 0, &gu, 1);
         CHECK_MSG(!z->failed && z->n_warnings == 2, "%s (%zu warnings)", z->error, z->n_warnings);
         pdns_zone_free(z);
         /* rows after pdns_zone_finish() */
         z = build_ext(k_ext_rows, 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
-        db_tag_row_t late = { 3, "lan", NULL };
+        db_tag_row_t late = { 3, "lan", NULL, NULL };
         CHECK(pdns_zone_add_tags(z, &late) != 0);
         pdns_zone_free(z);
     }
@@ -2130,23 +2130,23 @@ static void test_limits(void) {
         pdns_zone_t *z = pdns_zone_new("z.test", &o);
         db_record_row_t soa = SOA();
         pdns_zone_add_record(z, &soa);
-        db_tag_row_t t = { 1, "lan", NULL };
+        db_tag_row_t t = { 1, "lan", NULL, NULL };
         CHECK(pdns_zone_add_tags(z, &t) == 0 && pdns_zone_add_tags(z, &t) == 0 && pdns_zone_add_tags(z, &t) == -1);
         CHECK_HAS(z->error, "more karidns_record_tags rows than max-zone-records");
         pdns_zone_free(z);
         z = pdns_zone_new("z.test", &o);
         pdns_zone_add_record(z, &soa);
-        db_tinydns_row_t d = { 1, false, 10, "l2", false };
+        db_tinydns_row_t d = { 1, false, 10, "l2", false, NULL };
         CHECK(pdns_zone_add_tinydns(z, &d) == 0 && pdns_zone_add_tinydns(z, &d) == 0 && pdns_zone_add_tinydns(z, &d) == -1);
         CHECK_HAS(z->error, "more karidns_record_tinydns rows than max-zone-records");
         pdns_zone_free(z);
         z = pdns_zone_new("z.test", &o);
         pdns_zone_add_record(z, &soa);
-        db_tagdef_row_t g = { "location", "lan", "127.0.0.2/32" };
+        db_tagdef_row_t g = { "location", "lan", "127.0.0.2/32", NULL };
         CHECK(pdns_zone_add_tagdef(z, &g) == 0 && pdns_zone_add_tagdef(z, &g) == 0 && pdns_zone_add_tagdef(z, &g) == -1);
         CHECK_HAS(z->error, "more karidns_zone_tagdefs rows than max-zone-records");
         pdns_zone_free(z);
-        db_tagdef_row_t bad_code = { "tinydns", "abc", "127.0.0.2/32" };
+        db_tagdef_row_t bad_code = { "tinydns", "abc", "127.0.0.2/32", NULL };
         z = pdns_zone_new("z.test", NULL);
         pdns_zone_add_record(z, &soa);
         CHECK(pdns_zone_add_tagdef(z, &bad_code) == -1);
@@ -2158,7 +2158,7 @@ static void test_limits(void) {
         for (int i = 0; i <= 4096 && rc == 0; i++) {
             char cidr[40];
             snprintf(cidr, sizeof(cidr), "10.%d.%d.0/24", i / 256, i % 256);
-            db_tagdef_row_t l = { "tinydns", "l2", cidr };
+            db_tagdef_row_t l = { "tinydns", "l2", cidr, NULL };
             rc = pdns_zone_add_tagdef(z, &l);
         }
         CHECK(rc == -1);
@@ -2173,7 +2173,7 @@ static void test_limits(void) {
             for (int i = 0; i < 700; i++) {
                 char cidr[40];
                 snprintf(cidr, sizeof(cidr), "10.%d.%d.0/24", (t * 700 + i) / 256, (t * 700 + i) % 256);
-                db_tagdef_row_t l = { t % 2 ? "ecs" : "location", tag, cidr };
+                db_tagdef_row_t l = { t % 2 ? "ecs" : "location", tag, cidr, NULL };
                 CHECK(pdns_zone_add_tagdef(z, &l) == 0);
             }
         }
@@ -2183,8 +2183,8 @@ static void test_limits(void) {
         CHECK(strcmp(z->arena.bind_location_tags[9].tag, "t18") == 0 && strcmp(z->arena.bind_location_tags[9].cidrs[699].cidr, "10.0.0.0/24") != 0);
         pdns_zone_free(z);
         /* two rows of karidns_record_tinydns for one record */
-        db_tinydns_row_t two[] = { { 3, false, 10, "l2", false }, { 3, false, 20, "l2", false } };
-        db_tagdef_row_t defs[] = { { "tinydns", "l2", "127.0.0.2/32" } };
+        db_tinydns_row_t two[] = { { 3, false, 10, "l2", false, NULL }, { 3, false, 20, "l2", false, NULL } };
+        db_tagdef_row_t defs[] = { { "tinydns", "l2", "127.0.0.2/32", NULL } };
         z = build_ext(k_ext_rows, 3, NULL, 0, NULL, 0, two, 2, defs, 1);
         CHECK(z->failed);
         if (z->failed) CHECK_HAS(z->error, "two rows in karidns_record_tinydns for this record");

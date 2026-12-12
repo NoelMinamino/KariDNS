@@ -116,16 +116,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             int64_t rec = strtoll(f[1], NULL, 10);
             if (f[0][0] == 'T') {
-                db_tag_row_t t = { rec, f[2], f[3] };
+                db_tag_row_t t = { rec, f[2], f[3], NULL };
                 pdns_zone_add_tags(z, &t);
             } else if (f[0][0] == 'D') {
-                db_tinydns_row_t t = { rec, f[2][0] == '\0', f[2][0] ? strtoll(f[2], NULL, 10) : 0, f[3][0] ? f[3] : NULL, f[4][0] == '1' };
+                db_tinydns_row_t t = { rec, f[2][0] == '\0', f[2][0] ? strtoll(f[2], NULL, 10) : 0, f[3][0] ? f[3] : NULL, f[4][0] == '1', NULL };
                 pdns_zone_add_tinydns(z, &t);
             } else if (f[0][0] == 'G') {
-                db_tagdef_row_t d = { f[1], f[2], f[3] };
+                db_tagdef_row_t d = { f[1], f[2], f[3], NULL };
                 pdns_zone_add_tagdef(z, &d);
             } else if (f[0][0] == 'F') {
-                db_meta_row_t m = { 1, "X-KARIDNS-FORMAT", "tinydns" };
+                db_meta_row_t m = { 1, "X-KARIDNS-FORMAT", "tinydns", NULL };
                 pdns_zone_add_meta(z, &m);
             }
             nx++;

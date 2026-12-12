@@ -250,7 +250,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         pdns_zone_add_record(z, &r);
     }
 
-    db_meta_row_t m1 = { 1, "PRESIGNED", "1" }, m2 = { 1, "NSEC3PARAM", meta };
+    db_meta_row_t m1 = { 1, "PRESIGNED", "1", NULL }, m2 = { 1, "NSEC3PARAM", meta, NULL };
     pdns_zone_add_meta(z, &m1);
     if (!nsec_mode) pdns_zone_add_meta(z, &m2);
     int rc = pdns_zone_finish(z);

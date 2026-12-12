@@ -8935,7 +8935,7 @@ int main(int argc, char **argv) {
         }
         g_chk_out = stdout;
         setvbuf(stdout, NULL, _IOLBF, 0);
-        db_source_t csrc = { drv->name, dbfile, conninfo, schema, 0 };
+        db_source_t csrc = { drv->name, dbfile, conninfo, schema, 0, false };
         int cst = run_check(&x, &csrc);
         fprintf(stdout, "M\t%u\t%llu\n", x.chk_zones, (unsigned long long)atomic_load(&g_chk_records));       /* 0.7 P-F: the zones and records read (karicheck db: what the database needs in memory) */
         fprintf(stdout, "R\t%u\t%u\t%u\n", x.chk_zones, g_chk_errors, g_chk_warnings);
@@ -9003,7 +9003,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "karidns-dbloader: cannot create %s: %s\n", dump, strerror(errno));
         return EXIT_ERROR;
     }
-    db_source_t src = { drv->name, dbfile, conninfo, schema, 0 };
+    db_source_t src = { drv->name, dbfile, conninfo, schema, 0, false };
     int status = run_dump(&x, &src, zone);
     if (x.out && (fflush(x.out) != 0 || ferror(x.out)) && status < EXIT_ERROR) {
         fprintf(stderr, "karidns-dbloader: cannot write the output: %s\n", strerror(errno));

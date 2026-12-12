@@ -231,7 +231,7 @@ static void be_fresh(bool ext) {
         }
         sql_file("pdns_schema.sqlite3.sql");
         if (ext) sql_file("../../db/karidns_ext.sqlite3.sql");
-        g_src = (db_source_t){ "sqlite3", path, NULL, NULL, 400 };
+        g_src = (db_source_t){ "sqlite3", path, NULL, NULL, 400, false };
         g_have_ext = ext;
         return;
     }
@@ -1430,13 +1430,13 @@ static void t_export(void) {
     log_reset();
     if (g_be == BE_SQLITE) {
         char p[600];
-        db_source_t src = { "sqlite3", "/nonexistent/dir/x.db", NULL, NULL, 100 };
+        db_source_t src = { "sqlite3", "/nonexistent/dir/x.db", NULL, NULL, 100, false };
         CHECK(zx_open(g_drv, &src, &(zmsg_t){ msg_cb, NULL }) == NULL);
         snprintf(p, sizeof(p), "%s/empty.db", g_dir);
         src.database_file = p;
         CHECK(zx_open(g_drv, &src, &(zmsg_t){ msg_cb, NULL }) == NULL);
     } else {
-        db_source_t src = { "postgresql", NULL, "/nonexistent/conninfo", NULL, 0 };
+        db_source_t src = { "postgresql", NULL, "/nonexistent/conninfo", NULL, 0, false };
         CHECK(zx_open(g_drv, &src, &(zmsg_t){ msg_cb, NULL }) == NULL);
     }
     LOG_HAS("db.export.open");
@@ -1499,7 +1499,7 @@ static void t_driver(void) {
     CHECK(g_drv->w_commit(ro) == -1 && g_drv->w_rollback(ro) == 0);
     CHECK(g_drv->w_create_zone(ro, "x.test", NULL, &id) == -1);
     /* and so does a writable one outside a transaction */
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.x.test", "MX", "mx.x.test", NULL };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.x.test", "MX", "mx.x.test", NULL, NULL };
     bool has = false;
     CHECK(g_drv->w_create_zone(c, "x.test", NULL, &id) == -1);
     CHECK_HAS(g_drv->errmsg(c), "no write transaction");
@@ -1516,7 +1516,7 @@ static void t_driver(void) {
     int64_t did = 0, rid = 0, rid2 = 0;
     CHECK(g_drv->w_create_zone(c, "x.test", "MASTER", &did) == 0 && did > 0);
     CHECK(g_drv->w_insert_record(c, did, &row, false, &rid) == 0 && rid > 0);
-    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.x.test", NULL, NULL, "ordername1" };
+    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.x.test", NULL, NULL, "ordername1", NULL };
     CHECK(g_drv->w_insert_record(c, did, &ent, true, &rid2) == 0 && rid2 != rid);
     CHECK(g_drv->w_insert_tags(c, rid, "lan", "east") == 0 && g_drv->w_insert_tags(c, rid2, NULL, "west") == 0);
     CHECK(g_drv->w_insert_tinydns(c, rid, 1000, "l2", true) == 0);
@@ -1727,7 +1727,7 @@ static void t_pg_session(void) {
     CHECK(g_drv->w_begin(c, "x.test") == 0 && g_drv->w_commit(c) == 0);
     /* more than one chunk of ids */
     int64_t did;
-    db_record_row_t row = { 0, 300, 0, false, true, false, "a.x.test", "A", "192.0.2.1", NULL };
+    db_record_row_t row = { 0, 300, 0, false, true, false, "a.x.test", "A", "192.0.2.1", NULL, NULL };
     CHECK(g_drv->w_begin(c, "x.test") == 0 && g_drv->w_create_zone(c, "x.test", NULL, &did) == 0);
     int64_t *ids = malloc(2500 * sizeof(*ids));
     for (int i = 0; i < 2500; i++) CHECK(g_drv->w_insert_record(c, did, &row, true, &ids[i]) == 0);
@@ -2713,7 +2713,7 @@ static void t_signer_driver(void) {
     CHECK(g_drv->w_mark(c, &mark) == -1 && g_drv->w_write_id(c, 0, &wid) == -1 && g_drv->w_delete_dnssec(c, did, &id1, 1) == -1);
     {
         const db_order_t ov = { id1, "o", true };
-        db_record_row_t rv = { 0, 3600, 0, false, true, false, "example.test", "RRSIG", "x", NULL };
+        db_record_row_t rv = { 0, 3600, 0, false, true, false, "example.test", "RRSIG", "x", NULL, NULL };
         const db_ins_t iv = { &rv, true };
         CHECK(g_drv->w_update_orders(c, did, &ov, 1) == -1 && g_drv->w_insert_dnssec(c, did, &iv, 1) == -1);                      /* outside a transaction */
     }
@@ -2740,9 +2740,9 @@ static void t_signer_driver(void) {
         CHECK(g_drv->w_update_orders(c, did, ov, 3) == 0);
         db_record_row_t rv[3];
         memset(rv, 0, sizeof(rv));
-        rv[0] = (db_record_row_t){ 0, 3600, 0, false, true, false, "example.test", "RRSIG", "A 8 3 3600 20300101000000 20200101000000 1 example.test. x\"y\\z", "-" };
-        rv[1] = (db_record_row_t){ 0, 0, 0, true, true, false, "www.example.test", "RRSIG", "A 8 3 3600 20300101000000 20200101000000 1 example.test. w", NULL };
-        rv[2] = (db_record_row_t){ 0, 60, 5, false, false, false, "example.test", "DNSKEY", "257 3 8 AwEAAcvPyrbeMXE2", "k" };
+        rv[0] = (db_record_row_t){ 0, 3600, 0, false, true, false, "example.test", "RRSIG", "A 8 3 3600 20300101000000 20200101000000 1 example.test. x\"y\\z", "-", NULL };
+        rv[1] = (db_record_row_t){ 0, 0, 0, true, true, false, "www.example.test", "RRSIG", "A 8 3 3600 20300101000000 20200101000000 1 example.test. w", NULL, NULL };
+        rv[2] = (db_record_row_t){ 0, 60, 5, false, false, false, "example.test", "DNSKEY", "257 3 8 AwEAAcvPyrbeMXE2", "k", NULL };
         db_ins_t iv[3] = { { &rv[0], true }, { &rv[1], false }, { &rv[2], true } };
         CHECK(g_drv->w_insert_dnssec(c, did, iv, 0) == 0 && g_drv->w_insert_dnssec(c, did, iv, 3) == 0);
         CHECK(g_drv->w_commit(c) == 0);
@@ -3535,7 +3535,7 @@ int main(int argc, char **argv) {
         printf("PostgreSQL (%s)\n", g_pgdb);
         g_be = BE_PG;
         g_drv = &db_driver_postgresql;
-        g_src = (db_source_t){ "postgresql", NULL, g_ci, NULL, 400 };
+        g_src = (db_source_t){ "postgresql", NULL, g_ci, NULL, 400, false };
         g_have_ext = false;
         run_scenarios();
         ran++;

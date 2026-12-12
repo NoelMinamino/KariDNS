@@ -148,7 +148,7 @@ static void write_ci(const char *dbname) {
 }
 
 static db_conn_t *open_drv(const char *schema) {
-    db_source_t src = { "postgresql", NULL, g_ci, schema, 0 };
+    db_source_t src = { "postgresql", NULL, g_ci, schema, 0, false };
     char err[DB_ERRLEN];
     db_conn_t *c = NULL;
     int rc = D->open(&c, &src, err, sizeof(err));
@@ -307,7 +307,7 @@ static void test_conninfo(void) {
     printf("conninfo-file\n");
     char err[DB_ERRLEN], path[460];
     db_conn_t *c = NULL;
-    db_source_t src = { "postgresql", NULL, NULL, NULL, 0 };
+    db_source_t src = { "postgresql", NULL, NULL, NULL, 0, false };
     CHECK(D->open(&c, &src, err, sizeof(err)) == -1);
     CHECK_HAS(err, "no conninfo-file");
     snprintf(path, sizeof(path), "%s/ci_bad", g_dir);
@@ -372,7 +372,7 @@ static void test_conninfo(void) {
         memset(longname, 's', sizeof(longname) - 1);
         longname[sizeof(longname) - 1] = '\0';
         write_ci(g_db);
-        db_source_t ls = { "postgresql", NULL, g_ci, longname, 0 };
+        db_source_t ls = { "postgresql", NULL, g_ci, longname, 0, false };
         CHECK(D->open(&c, &ls, err, sizeof(err)) == -1);
         CHECK_HAS(err, "schema name is too long");
     }
@@ -2015,7 +2015,7 @@ static void test_batch_calls_07(void) {
     }
     /* a write transaction sees its own rows: no skip there (the table was empty when it began) */
     Q("DELETE FROM karidns_test_b7e.domainmetadata");
-    db_source_t src = { "postgresql", NULL, g_ci, "karidns_test_b7e", 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, "karidns_test_b7e", 300, false };
     char err[DB_ERRLEN];
     db_conn_t *w = NULL;
     CHECK(D->open_write(&w, &src, err, sizeof(err)) == 0);
@@ -2329,7 +2329,7 @@ static void test_writes(void) {
     printf("write functions (open_write, w_*)\n");
     Q("TRUNCATE domains, records, domainmetadata, karidns_changes, karidns_domain_views, karidns_record_tags, karidns_record_tinydns, karidns_zone_tagdefs, "
       "karidns_reload_requests RESTART IDENTITY CASCADE");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300, false };
     char err[DB_ERRLEN];
     db_conn_t *ro = open_drv(NULL), *c = NULL, *c2 = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0 && D->open_write(&c2, &src, err, sizeof(err)) == 0);
@@ -2339,8 +2339,8 @@ static void test_writes(void) {
     CHECK(pg_count("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'karidns-zone' AND datname = current_database()") == 2);
     int64_t id = 0, did = 0, rid = 0, rid2 = 0;
     bool has = true;
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.w.test", "MX", "mx.w.test", NULL };
-    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.w.test", NULL, NULL, "ord1" };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.w.test", "MX", "mx.w.test", NULL, NULL };
+    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.w.test", NULL, NULL, "ord1", NULL };
     /* a read only connection refuses everything; a writable one outside a transaction too */
     CHECK(D->w_begin(ro, "w.test") == -1);
     CHECK_HAS(D->errmsg(ro), "read only");
@@ -2391,7 +2391,7 @@ static void test_writes(void) {
     /* more ids than one statement takes */
     CHECK(D->w_begin(c, "y.test") == 0);
     int64_t *ids = malloc(2300 * sizeof(*ids));
-    db_record_row_t big = { 0, 60, 0, false, true, false, "b.y.test", "A", "192.0.2.1", NULL };
+    db_record_row_t big = { 0, 60, 0, false, true, false, "b.y.test", "A", "192.0.2.1", NULL, NULL };
     for (int i = 0; ids && i < 2300; i++) CHECK(D->w_insert_record(c, y, &big, true, &ids[i]) == 0);
     CHECK(ids && D->w_delete_records(c, y, ids, 2300) == 0 && D->w_commit(c) == 0);
     free(ids);
@@ -2456,7 +2456,7 @@ static void test_w_repeatable_lock(void) {
     printf("[TEST] PostgreSQL driver: a REPEATABLE READ write transaction takes the zone lock before its snapshot...\n");
     Q("TRUNCATE domains, records, domainmetadata, karidns_changes, karidns_domain_views, karidns_record_tags, karidns_record_tinydns, karidns_zone_tagdefs, "
       "karidns_reload_requests RESTART IDENTITY CASCADE");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 10000 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 10000, false };
     char err[DB_ERRLEN];
     db_conn_t *c = NULL, *c2 = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0 && D->open_write(&c2, &src, err, sizeof(err)) == 0);
@@ -2464,7 +2464,7 @@ static void test_w_repeatable_lock(void) {
     db_schema_info_t si;
     CHECK(D->check_schema(c, &si) == 0 && D->check_schema(c2, &si) == 0);
     int64_t did = 0, rid = 0;
-    db_record_row_t row = { 0, 300, 0, false, true, false, "a.rr.test", "A", "192.0.2.1", NULL };
+    db_record_row_t row = { 0, 300, 0, false, true, false, "a.rr.test", "A", "192.0.2.1", NULL, NULL };
     CHECK(D->w_begin(c, "rr.test") == 0 && D->w_create_zone(c, "rr.test", NULL, &did) == 0 && D->w_insert_record(c, did, &row, true, &rid) == 0 && D->w_commit(c) == 0);
     int sync[2];
     CHECK(pipe(sync) == 0);
@@ -2521,7 +2521,7 @@ static void test_audit(void) {
       "karidns_reload_requests RESTART IDENTITY CASCADE");
     CHECK(pg_count("SELECT karidns_auth.enable_audit('public')") == 10);
     Q("DELETE FROM karidns_auth.audit_log");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300, false };
     char err[DB_ERRLEN], v[64];
     db_conn_t *ro = open_drv(NULL), *c = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0);
@@ -2529,7 +2529,7 @@ static void test_audit(void) {
     db_schema_info_t si;
     CHECK(D->check_schema(c, &si) == 0 && si.has_ext);
     int64_t did = 0, rid = 0;
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.au.test", "MX", "mx.au.test", NULL };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.au.test", "MX", "mx.au.test", NULL, NULL };
     CHECK(D->w_set_audit(ro, true, NULL) == -1);
     CHECK_HAS(D->errmsg(ro), "writable connection");
     /* rows (the default): one audit row per changed row */
@@ -2576,7 +2576,7 @@ static void test_audit(void) {
 #define AN_MANY 100000000u                              /* a count of changed rows that makes any table of the test stale */
 static void test_analyze(void) {
     printf("w_analyze\n");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300, false };
     char err[DB_ERRLEN], sql[400];
     db_conn_t *ro = open_drv(NULL), *c = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0);
@@ -3206,7 +3206,7 @@ static void test_paged(void) {
         CHECK_HAS(D->errmsg(c), "(32)");
         CHECK_MSG(pg_test_manifest_rows == 33 + 1 + 32, "the page brought %u rows (33 + 1 + 32 expected)", pg_test_manifest_rows);
         mp_free(&a);
-        db_conn_t *b = open_drv_bad(NULL);                         /* a reader of many zones: the domain comes with what is wrong, and the page goes on */
+        db_conn_t *b = open_drv_bad("karidns_test_wp3");           /* a reader of many zones: the domain comes with what is wrong, and the page goes on */
         if (b) {
             brow_t br;
             memset(&br, 0, sizeof(br));
@@ -3231,7 +3231,7 @@ static void test_paged(void) {
  * changes_since() (the legacy protocol, `store none`) nor changes_page() leaves one, and each read lists every row from its cursor. */
 static int test_standby(const char *file) {
     printf("hot standby: no position is kept from a snapshot taken in recovery\n");
-    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    db_source_t src = { "postgresql", NULL, file, "public", 0, false };
     char err[DB_ERRLEN];
     db_conn_t *c = NULL;
     int rc = D->open(&c, &src, err, sizeof(err));
@@ -3284,7 +3284,7 @@ static int test_crash(const char *file) {
     }
     fclose(f);
     ci[strcspn(ci, "\r\n")] = '\0';
-    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    db_source_t src = { "postgresql", NULL, file, "public", 0, false };
     char err[DB_ERRLEN], v[64];
     db_conn_t *c = NULL;
     CHECK_MSG(D->open(&c, &src, err, sizeof(err)) == 0 && c, "open: %s", err);
