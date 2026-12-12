@@ -10711,7 +10711,15 @@ static void kc_leave(void) {
         atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
     }
     kc_send_sec(r, KR_SID(3), KC_MASTERS);
-    CHECK(kc_finish("r2.test.", KR_SID(3), 20000) && !have);             /* (kc_done_hook() ends the process) */
+    if (have) {
+        /* kc_done_hook() ends the process from the ingest thread.  Nothing is judged here meanwhile: the record says "secondary" before the hook runs, and the hook counts the failures itself */
+        for (int t = 0; t < 600 && atomic_load(&g_kcd_calls) == 0; t++) usleep(100000);
+        const bool reached = atomic_load(&g_kcd_calls) != 0;
+        for (int t = 0; reached && t < 1200; t++) usleep(100000);
+        CHECK_MSG(false, "r2: the process goes on: the handover %s", reached ? "was reached 120 s ago" : "was not reached in 60 s");
+        return;
+    }
+    CHECK(kc_finish("r2.test.", KR_SID(3), 20000));
 }
 
 static void kc_restarted(void) {
