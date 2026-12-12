@@ -9046,6 +9046,7 @@ static int64_t g_ksid = 3000;
 static server_config_t g_kcfg;
 static const char *g_konly;
 static bool g_kforce;                                                   /* kc_change(): the entry is one of `karictl reload <zone>` (KDB_EF_FORCE) */
+static uint64_t g_kreq;                                                 /* ... and the batch is the answer to this reload request: BATCH_RESULT comes when the body is here (it is not waited for) */
 
 /* what the Backend answers for www.<zone> A: the last octet of the address (80 + serial % 4), KC_NODATA, -rcode, or KC_DROP */
 static int kc_ask_with(worker_ctx_t *wc, compress_ctx_t *cc, const char *zone) {
@@ -9169,10 +9170,10 @@ static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t 
     } else if (op == KDB_CH_DELETE && i < g_nkz) {
         g_kz[i] = g_kz[--g_nkz];
     }
-    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_AUTO, 0);
-    p_changes(g_ka[0], &g_ke, g_kbid, ++g_kcur, true, &c, 1);
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, g_kreq ? KDB_BATCH_ZONE : KDB_BATCH_AUTO, g_kreq);
+    p_changes(g_ka[0], &g_ke, g_kbid, g_kreq ? 0 : ++g_kcur, !g_kreq, &c, 1);
     p_batch_end(g_ka[0], &g_ke, g_kbid++, op == KDB_CH_UPSERT ? 1 : 0, op == KDB_CH_DELETE ? 1 : 0);
-    CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
+    if (!g_kreq) CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
 }
 #define kc_sec(zone, sid, gen) kc_change(zone, sid, KDB_CH_UPSERT, KDB_ZK_SECONDARY, gen, false)
 #define kc_pri(zone, sid, gen) kc_change(zone, sid, KDB_CH_UPSERT, KDB_ZK_PRIMARY, gen, false)
@@ -9434,6 +9435,32 @@ static void kc_transfer(const char *zone, uint32_t serial) {
     CHECK_MSG(kc_copy_serial(zone) == serial, "%s: the copy of the transfer has the serial %u, want %u", zone, (unsigned)kc_copy_serial(zone), (unsigned)serial);
 }
 
+/* `karictl reload <zone>` of a zone that the database has as a secondary now (stamp gen), up to the request for its settings: the fetch is the reload's own (req_fetch_start()), and its answer waits */
+static kc_req_t *kc_reload(const char *zone, int64_t sid, uint64_t gen) {
+    kdb_msg_t m;
+    const uint64_t id = db_ingest_reload(false, "default", zone, false);
+    bool got = false;
+    while (id && !got && ch_next(&g_kmain, &m, 5000)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+    CHECK_MSG(got, "the loader was not asked to reload %s (request %llu)", zone, (unsigned long long)id);
+    if (!got) return NULL;
+    g_kreq = id;
+    g_kforce = true;                                                     /* (as the loader marks it; the operator did not say `force`) */
+    kc_sec(zone, sid, gen);
+    g_kforce = false;
+    g_kreq = 0;
+    return kc_want(zone, 10000);
+}
+/* what karictl is told */
+static bool kc_reload_result(db_reload_result_t *rr) {
+    kdb_msg_t m;
+    bool have = false;
+    memset(rr, 0, sizeof(*rr));
+    const bool end = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    for (int i = 0; i < 500 && !have; i++)
+        if (!(have = db_ingest_reload_result(rr))) usleep(10000);
+    return end && have;
+}
+
 static void kc_cases(void) {
     store_zone_t z;
     if (kc_case("cold", "a zone out of memory, and one below another zone of the server, become secondaries; a pass goes by before the new settings come")) {
@@ -9527,6 +9554,50 @@ static void kc_cases(void) {
         const bool f = kc_finish("fo.test.", s, 20000);
         const int b = kc_ask_after("fo.test.", 3000);
         CHECK_MSG(a == 81 && f && b == 81, "before the settings %s, done %d, after %s (want 192.0.2.81), %s", kc_str(a), f, kc_str(b), kc_recstr("fo.test."));
+    }
+    if (kc_case("reload", "the change comes with `karictl reload <zone>`: its answer waits for the settings; late settings (changed back, deleted meanwhile) make no secondary")) {
+        db_reload_result_t rr;
+        kdb_msg_t m;
+        const int64_t s = kc_new("rl.test.", 1);
+        kc_req_t *r = kc_reload("rl.test.", s, 2);
+        const int a = kc_ask_cold("rl.test.");
+        CHECK_MSG(r && a == 81 && !p_result(&g_kmain, &m, 300), "while the reload waits: asked for %d, %s (want 192.0.2.81)", r != NULL, kc_str(a));
+        kc_send_sec(r, s, KC_MASTERS);
+        bool have = kc_reload_result(&rr);
+        CHECK_MSG(have && rr.ok && strstr(rr.text, "applied") != NULL, "the reload: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+        const bool f = kc_finish("rl.test.", s, 20000);
+        const int b = kc_ask_after("rl.test.", 3000);
+        CHECK_MSG(f && b == 81, "after the reload: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("rl.test."));
+        /* refused: karictl says why, and the zone is the primary it was */
+        const int64_t sr = kc_new("rlr.test.", 1);
+        kc_send_sec(kc_reload("rlr.test.", sr, 2), sr, NULL);
+        have = kc_reload_result(&rr);
+        const int ar = kc_ask_cold("rlr.test.");
+        CHECK_MSG(have && !rr.ok && ar == 81 && kc_secondary("rlr.test.") == 0, "a reload with refused settings: answered %d, ok %d, '%s', %s (want 192.0.2.81), entry %d (want 0)", have, rr.ok, rr.text, kc_str(ar),
+                  kc_secondary("rlr.test."));
+        CHECK(kc_finish("rlr.test.", sr, 20000));
+        /* changed back: recorded by another thread (the reconcile thread, a lookup's answer) while the reload waits */
+        const int64_t sb = kc_new("rlb.test.", 1);
+        r = kc_reload("rlb.test.", sb, 2);
+        CHECK(kc_move("rlb.test.", sb, KDB_ZK_PRIMARY, 3) > 0);
+        for (int i = 0; i < g_nkz; i++)
+            if (strcmp(g_kz[i].name, "rlb.test.") == 0) { g_kz[i].kind = KDB_ZK_PRIMARY; g_kz[i].gen = 3; g_kz[i].time = 30; }
+        kc_send_sec(r, sb, KC_MASTERS);
+        have = kc_reload_result(&rr);
+        const int ab = kc_ask_cold("rlb.test."), kb = kc_secondary("rlb.test.");
+        CHECK_MSG(have && ab == 81 && kb != 1, "changed back during the reload: answered %d '%s', %s (want 192.0.2.81), entry %d (1: the late settings made it a secondary), %s", have, rr.text, kc_str(ab), kb,
+                  kc_recstr("rlb.test."));
+        kc_send_pri(kc_want("rlb.test.", 20000), sb, 2);
+        CHECK_MSG(wait_rec(db_store_handle(), "rlb.test", STORE_STATE_STORED, 2, 3, false, 10000), "the primary's next version: %s", kc_recstr("rlb.test."));
+        /* deleted */
+        const int64_t sd = kc_new("rld.test.", 1);
+        r = kc_reload("rld.test.", sd, 2);
+        CHECK(db_recon_delete("default", sd, "rld.test.") > 0);
+        for (int i = 0; i < g_nkz; i++)
+            if (strcmp(g_kz[i].name, "rld.test.") == 0) { g_kz[i] = g_kz[--g_nkz]; break; }
+        kc_send_sec(r, sd, KC_MASTERS);
+        have = kc_reload_result(&rr);                                    /* (the settings have been looked at when it comes) */
+        CHECK_MSG(have && kc_secondary("rld.test.") == -1 && !kc_rec("rld.test.", &z), "deleted during the reload: answered %d '%s', entry %d (want -1), %s", have, rr.text, kc_secondary("rld.test."), kc_recstr("rld.test."));
     }
     if (kc_case("back", "the type is changed back before the settings come: the late settings do nothing, the zone stays a primary")) {
         const int64_t s = kc_new("back.test.", 1);
