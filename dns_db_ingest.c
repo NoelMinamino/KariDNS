@@ -3766,6 +3766,7 @@ static void again_run(ing_t *g) {
     db_store_commit_end();
   }
   if (e) xfr_entry_release(e);
+  else if (rec && !it->norec && g->lt_over_ms == 0 && db_store_zone_wanted(it->view, it->zone)) g->lt_over_ms = dns_mono_ms() + ING_LATER_MAX_MS;      /* (it left memory, which only a zone without an older version in the store does: the scan asks for it, in a while) */
   if (rc == DBREG_AGAIN_LATER) {
     if (it->tries < 255) it->tries++;
     it->at_ms = dns_mono_ms() + ing_backoff(it->tries);

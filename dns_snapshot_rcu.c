@@ -4466,7 +4466,7 @@ _Atomic int dbreg_test_commit_nomem;
 #endif
 static int dbreg_commit_x(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                           uint32_t serial, const uint8_t digest[32], bool *shadowed, const zone_db_entry_t *handover, uint64_t expect) {
-    bool store_retried = false;
+    bool store_retried = false, sec_before = false;
     t_commit_put_err = 0;
 retry_store:
     if (dbdir() && store_zone_entry(entry)) {
@@ -4479,6 +4479,7 @@ retry_store:
         was_sec = created && lz && !(lz->kind & ZDIR_K_STORED) && dbreg_entry_is_db_secondary(zdir_entry(lz));
         if (was_sec) room = dbreg_queue_reserve(&lrv->removes, lrv->n_removes, &lrv->cap_removes);
         legacy = lz && !(lz->kind & ZDIR_K_STORED) && dbreg_zone_known(lz) && !was_sec;
+        sec_before = sec_before || was_sec;
         if (!room) lz->flags &= (uint16_t)~ZDIR_F_BUSY;
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         if (!room) return -1;                                       /* (nothing changed: the secondary goes on) */
@@ -4508,6 +4509,9 @@ retry_store:
         }
     }
     const cfg_look_t look = dbreg_config_look(view, name);
+    /* the store did not take the version, and has none of the zone, only its record: the next query reads it from the database when it has left memory, and so does the scan (dns_db_ingest.c again_run()) */
+    dbdir_rec_t kr;
+    const bool record_only = t_commit_put_err != 0 && !sec_before && dbdir() && dbdir()->rec_get(view, name, &kr) && kr.state == 1 /* STORE_STATE_KNOWN */ && !(kr.flags & STORE_F_NONSTORE);
     int rc = -1;
     zdir_gent_t *gent = NULL;
     bool gone_sec = false;                                          /* (0.7 P3: a database secondary is replaced: the GC of its copy, after the lock) */
@@ -4670,8 +4674,8 @@ retry_store:
         z->t_load = (uint32_t)dns_mono_ms();
     }
     /* a primary that is here because the store did not take its version (t_commit_put_err) stays in memory until it does (dbreg_store_again()): the store has an older version, and nothing would ask for this one
-     * again.  An update in place of such a zone keeps the pin.  (Not the root zone, which the store cannot hold: it is read again as ever) */
-    const bool put_failed = dops && store_zone_entry(entry) && strcmp(name, ".") != 0 && t_commit_put_err != 0 && t_commit_put_err != -ENOTSUP && (t_commit_put_err != -EAGAIN || (z->flags & ZDIR_F_PIN));
+     * again.  An update in place of such a zone keeps the pin.  (Not one that the store has only a record of: a first fill on a disk that fails had every zone in memory, whatever memory-limit said.  Not the root zone, which the store cannot hold: it is read again as ever) */
+    const bool put_failed = dops && !record_only && store_zone_entry(entry) && strcmp(name, ".") != 0 && t_commit_put_err != 0 && t_commit_put_err != -ENOTSUP && (t_commit_put_err != -EAGAIN || (z->flags & ZDIR_F_PIN));
     zdir_elem_sync(z, entry);
     if (put_failed) z->flags |= ZDIR_F_PIN;
     /* D1a step 7: data for a zone that was out of memory brings another serial than the directory had (the body of a changed zone that the loader sent because
