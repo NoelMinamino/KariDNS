@@ -4624,7 +4624,7 @@ static void test_unread_names(void) {
     sqlite3_close(db);
 
     /* the change log does not tell of a name that changes, as the triggers on `domains` are not there (all, or the one of an update), and in WAL mode nor does the file: nothing that was found before holds */
-    static const char *const un4[] = { "un4.db", "un4u.db", "un4r.db" }, *const un4w[] = { "no trigger", "no trigger of an update", "the trigger was away for the moment" };
+    static const char *const un4[] = { "unlog.db", "unlogu.db", "unlogr.db" }, *const un4w[] = { "no trigger", "no trigger of an update", "the trigger was away for the moment" };
     for (int k = 0; k < 3; k++) {
         db = un_db(un4[k], path, sizeof(path), true);
         if (!db) return;
