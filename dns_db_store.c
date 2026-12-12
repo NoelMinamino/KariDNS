@@ -3430,6 +3430,7 @@ typedef struct un_zone {
   int64_t sid;
   bool stamped, has_serial, done, seen;
   bool held;                     /* as a bit of RC.sec_hold (db_recon_hold()) */
+  bool np;                       /* a secondary or catalog zone */
   uint64_t gen, time;
   uint32_t serial, id;
 } un_zone_t;
@@ -3649,6 +3650,7 @@ static int un_apply(const char *view, const db_recon_entry_t *e) {
     rc_unlock();
     if (prev[0] && !ren_delete(view, prev, e->source_id)) return DBR_ERROR;
   }
+  const bool np = e->kind != KDB_ZK_PRIMARY;
   int res;
   bool is_new = false;
   char *nn = strdup(e->name);
@@ -3673,6 +3675,7 @@ static int un_apply(const char *view, const db_recon_entry_t *e) {
     u->name = nn;
     nn = NULL;
     u->sid = e->source_id;
+    u->np = np;
     u->id = RC.un_seq++;
     u->stamped = e->stamped;
     u->gen = e->gen;
@@ -3693,11 +3696,12 @@ static int un_apply(const char *view, const db_recon_entry_t *e) {
       nn = NULL;
     }
     u->sid = e->source_id;
-    const bool same = !e->force && !old[0] && ((e->stamped && u->stamped && u->gen == e->gen && u->time == e->time) ||
+    const bool same = !e->force && !old[0] && u->np == np && ((e->stamped && u->stamped && u->gen == e->gen && u->time == e->time) ||
                                                (!e->stamped && e->has_serial && !u->stamped && u->has_serial && u->serial == e->serial));
     if (same) {
       res = u->done ? DBR_SAME : DBR_PENDING;
     } else {
+      u->np = np;
       u->stamped = e->stamped;
       u->gen = e->gen;
       u->time = e->time;
@@ -4848,7 +4852,7 @@ static bool ho_look(store_t *st, const char *view, const char *zone, store_zone_
   return ok;
 }
 
-/* The stamp of the Backend's entry for the zone: the store's record, or the entry of a zone the store cannot name (RC.un).  The record of a secondary or catalog zone is no entry here (it has no body to match). */
+/* What the Backend's entry for the zone asks for: the store's record, or the entry of a zone the store cannot name (RC.un). */
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st || !view || !zone) return false;
@@ -4862,39 +4866,27 @@ bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, in
     if (i >= 0) {
       out->gen = RC.un[i].gen;
       out->time = RC.un[i].time;
+      out->np = RC.un[i].np;
       if (sid) *sid = RC.un[i].sid;
       ok = true;
     }
     rc_unlock();
     return ok;
   }
-  store_zone_t z;                                            /* (the record of a secondary that keeps the image of the primary it was has a stamp too: its change is not over) */
-  if (!ho_look(st, view, zone, &z) || ((z.flags & STORE_F_NONSTORE) && z.state != STORE_STATE_STORED)) return false;
-  out->gen = z.stamp_gen;
-  out->time = z.stamp_time;
-  if (sid) *sid = z.source_id;
-  return true;
-}
-
-/* ... and of any record: *np: it is the memory of a secondary or catalog zone */
-bool db_store_rec_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid, bool *np) {
-  *np = false;
-  if (db_store_zone_stamp(view, zone, out, sid)) return true;
   store_zone_t z;
-  if (!ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z) || !(z.flags & STORE_F_NONSTORE)) return false;
+  if (!ho_look(st, view, zone, &z)) return false;
   out->gen = z.stamp_gen;
   out->time = z.stamp_time;
+  out->np = (z.flags & STORE_F_NONSTORE) && z.state != STORE_STATE_STORED;      /* (the record of a secondary that keeps the image of the primary it was: its change is not over) */
   if (sid) *sid = z.source_id;
-  *np = true;
   return true;
 }
 
 /* The commit of a body (the install into the entry has been made; what follows is dbreg_commit(): the version goes to the store with the record's stamp, the registry takes the zone) is one step with
- * the writers of the stamp.  expect: the stamp the body was asked for (NULL: no condition, the body is a batch's).  The record having another stamp (the database changed the zone again after the request: the
+ * the writers of the stamp.  expect: what it was asked for (NULL: no condition, the body is a batch's).  The record having another stamp or being of the other kind (the database changed the zone again after the request: the
  * CHANGES entry marked the record wanted) or none (the zone was deleted) takes nothing from this body: DBC_STALE, DBC_GONE.  Always followed by db_store_commit_end(); until then the store takes no version
  * from this thread after a refusal (dbreg_commit() of a zone that is in memory still has to follow, for the registry of the entry that was updated), and the writers of the records wait. */
-/* np: the settings of a zone that was a secondary or catalog zone when they were asked for: its record has to be one still */
-static int commit_begin(const char *view, const char *zone, const db_stamp_t *expect, bool np) {
+int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *expect) {
 #ifdef KARIDNS_UNIT_TEST
   if (db_store_test_commit_hook) db_store_test_commit_hook(0, zone);      /* (before the step: another writer may come in) */
 #endif
@@ -4903,9 +4895,8 @@ static int commit_begin(const char *view, const char *zone, const db_stamp_t *ex
   int rc = DBC_OK;
   if (expect) {
     db_stamp_t cur;
-    bool is_np = false;
-    if (!(np ? db_store_rec_stamp(view, zone, &cur, NULL, &is_np) : db_store_zone_stamp(view, zone, &cur, NULL))) rc = DBC_GONE;
-    else if (is_np != np || cur.gen != expect->gen || cur.time != expect->time) rc = DBC_STALE;
+    if (!db_store_zone_stamp(view, zone, &cur, NULL)) rc = DBC_GONE;
+    else if (!db_store_stamp_same(&cur, expect)) rc = DBC_STALE;
   }
   t_put_refuse = rc != DBC_OK;
 #ifdef KARIDNS_UNIT_TEST
@@ -4913,9 +4904,6 @@ static int commit_begin(const char *view, const char *zone, const db_stamp_t *ex
 #endif
   return rc;
 }
-
-int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *expect) { return commit_begin(view, zone, expect, false); }
-int db_store_commit_begin_np(const char *view, const char *zone, const db_stamp_t *expect) { return commit_begin(view, zone, expect, true); }
 
 void db_store_commit_end(void) {
   t_put_refuse = false;
@@ -4940,10 +4928,10 @@ void db_store_signer_commit(const char *view, const char *zone) {
   rec_unlock();
 }
 
-/* After a body was dropped (installed: `installed` is the stamp it was asked for): is the zone still wanted?  A record that is KNOWN or STALE and not refused is (the scan of the wanted bodies asks again); an
- * installed body leaves a wanted record only when the stamp moved after it (the install made the record current, so a record that still wants a body has another stamp: asking again for the same one would
- * not end).  A zone the store cannot name is made wanted again by the scan (the stamp of its entry is the one that changed). */
-bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *installed, const db_stamp_t *asked, bool asked_np) {
+/* After an answer was used or dropped: is the zone still wanted (the scan of the wanted bodies asks again)?  asked: what it was asked for; got: the entry that its use left (NULL: dropped).  A record that is KNOWN or
+ * STALE and not refused is; after an answer that was used only when the record is not `got` (the use made the record current, so a record that still wants a body has another stamp, or is of the other kind: asking
+ * again for the same one would not end).  A zone the store cannot name is made wanted again by the scan (the stamp of its entry is the one that changed). */
+bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *asked, const db_stamp_t *got) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st || !view || !zone) return false;
   char name[DBS_NAME_MAX];
@@ -4954,7 +4942,8 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
     rec_lock();
     rc_lock();
     const int i = un_find_locked(view, 0, zone);
-    if (i >= 0 && (!installed || RC.un[i].gen != installed->gen || RC.un[i].time != installed->time)) {
+    const db_stamp_t cur = i < 0 ? (db_stamp_t){ 0 } : (db_stamp_t){ RC.un[i].gen, RC.un[i].time, RC.un[i].np };
+    if (i >= 0 && !(got && asked && db_store_stamp_same(&cur, asked))) {
       RC.un[i].done = false;
       ok = true;
     }
@@ -4962,25 +4951,26 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
     rec_unlock();
     return ok;
   }
-  dbdir_rec_t r;
-  if (!dir_rec_get(view, zone, &r)) {
-    store_zone_t z;                                          /* (a secondary or catalog zone: the scan has passed it, so it is let go for the scan when its record is not the one the settings were asked for) */
-    if (!asked || !ho_look(st, view, zone, &z) || !(z.flags & STORE_F_NONSTORE)) return false;
-    if (z.stamp_gen == asked->gen && z.stamp_time == asked->time && (installed || asked_np)) return false;      /* (the same stamp: a source without stamps, and the zone was a primary when it was asked for) */
+  store_zone_t z;
+  if (!ho_look(st, view, zone, &z)) return false;
+  const db_stamp_t cur = { z.stamp_gen, z.stamp_time, (z.flags & STORE_F_NONSTORE) && z.state != STORE_STATE_STORED };
+  if (z.flags & STORE_F_NONSTORE) {                          /* (a secondary or catalog zone: the scan has passed it, so it is let go for the scan when its record is not the one the settings were asked for) */
+    const db_stamp_t was = got ? (db_stamp_t){ got->gen, got->time, cur.np } : asked ? *asked : cur;
+    if (db_store_stamp_same(&cur, &was)) return false;
     np_clear(z.zid);
     return true;
   }
-  if (installed && r.stamp_gen == installed->gen && r.stamp_time == installed->time) return false;
-  return (r.state == STORE_STATE_KNOWN || (r.flags & STORE_F_STALE)) && !(r.flags & STORE_F_REJECTED_NEW);
+  if (got && db_store_stamp_same(&cur, got)) return false;
+  return (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_STALE)) && !(z.flags & STORE_F_REJECTED_NEW);
 }
 
 /* the settings of a zone were refused, or it cannot be had or used now: the scan does not ask for them.  The bit goes when the record changes (recon_decide_locked()), with
  * db_recon_unhold(), and for all zones when the configuration changes, a pass begins or a loader connects (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
  * STORE_NONE. */
 static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() */
-uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, bool np) {
+uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want) {
   uint32_t zid = STORE_NONE;
-  if (commit_begin(view, zone, want, np) == DBC_OK) {
+  if (db_store_commit_begin(view, zone, want) == DBC_OK) {
     store_zone_t z;
     if (ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) {
       rc_lock();

@@ -182,9 +182,11 @@ typedef struct { char view[STORE_VIEW_NAME_MAX + 1]; char zone[STORE_NAME_MAX + 
 int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
-typedef struct { uint64_t gen, time; } db_stamp_t;
+/* what the Backend's entry for a zone asks the loader for: the version stamp, and np: the settings of a secondary or catalog zone, not the body of a primary.  An answer is used only while the entry is the one it was asked for (db_store_stamp_same()) */
+typedef struct { uint64_t gen, time; bool np; } db_stamp_t;
+static inline bool db_store_stamp_same(const db_stamp_t *a, const db_stamp_t *b) { return a->gen == b->gen && a->time == b->time && a->np == b->np; }
 /* a zone whose settings were refused, or whose request failed and is made again at a time of its own: passed over by the scan until its record changes or it is let go */
-uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, bool np);
+uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want);
 bool db_recon_held(uint32_t zid);
 void db_recon_unhold(uint32_t zid);
 void db_recon_unhold_zone(const char *view, const char *zone);
@@ -209,16 +211,13 @@ enum { DBR_FETCHED = 0, DBR_FETCH_FAILED, DBR_IN_FLIGHT };
 bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *expect);
 /* ... unless a forced entry asked for that body (`karictl reload <zone> force`, `reload -force`: the operator wants the version as it is): true once for such a record (the mark is taken) */
 bool db_store_fetch_forced_take(const char *view, const char *zone);
-/* the stamp of the Backend's entry for the zone (the store's record, or the entry of a zone the store cannot name); *sid (may be NULL): its domain id.  false: there is no such entry (an unknown or deleted zone) */
+/* what the Backend's entry for the zone asks for (the store's record, or the entry of a zone the store cannot name); *sid (may be NULL): its domain id.  false: there is no such entry (an unknown or deleted zone) */
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid);
-/* the same, and the stamp of the record of a secondary or catalog zone, for which db_store_zone_stamp() says false (*np: it is one) */
-bool db_store_rec_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid, bool *np);
-enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for */, DBC_GONE /* the entry is gone */ };
+enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for, or is of the other kind */, DBC_GONE /* the entry is gone */ };
 /* Start the commit of a body (after the install into the zone's entry, before dbreg_commit()); expect: the stamp it was asked for, NULL for a body that has no condition.  Always followed by db_store_commit_end()
  * on the same thread.  After DBC_STALE or DBC_GONE the store takes no version from this thread (dbreg_commit() of a zone that is in memory, whose entry was updated, still registers it; the caller does not
  * commit a new entry, and does not commit anything for DBC_GONE). */
 int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *expect);
-int db_store_commit_begin_np(const char *view, const char *zone, const db_stamp_t *expect);      /* ... the settings of a zone that was a secondary or catalog zone when they were asked for, and is one still */
 void db_store_commit_end(void);
 /* 0.7 (CI flake row 53): before db_store_commit_begin(), the write of the image that the commit's put makes (so that the wait for the file system is not inside the records lock): the body as it goes to the
  * store (zone_image_t, the call of dbreg_commit_store_only()) or the version of the entry (the call of dbreg_commit()).  Nothing when no put can follow; db_store_commit_end() gives up a stage that no put used. */
@@ -232,11 +231,10 @@ bool db_store_rec_held(void);   /* tests: this thread is inside the records lock
  * keep: a query asked for a zone that had no image and no version in memory): the record is marked STORE_F_SIGNER_UNSIGNED and a WARNING says so (rate-limited, once for a hold). */
 bool db_store_signer_keeps(const char *view, const char *zone);
 void db_store_signer_commit(const char *view, const char *zone);
-/* after a body was dropped (installed = NULL), or installed for the stamp `installed`: the zone is wanted (its record is KNOWN or STALE and not refused; for an installed body only when the record has another stamp
- * than the body was asked for), and the scan of the wanted bodies has to ask for it again */
-/* asked: the stamp it was asked for (NULL: none), asked_np: for a record of a secondary or catalog zone.  A secondary or catalog zone whose record is not that one any more is wanted too */
+/* asked: what the answer was asked for (NULL: there was no entry); got: the entry that the use of the answer left (NULL: it was dropped).  Is the zone wanted, so that the scan of the wanted bodies has to ask for it again?  A record
+ * that is KNOWN or STALE and not refused is, unless it is still the one of `got`; a secondary or catalog zone is when its record is another one now */
 bool db_store_zone_wanted(const char *view, const char *zone);      /* a body or settings are wanted now, whatever the scan has passed */
-bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *installed, const db_stamp_t *asked, bool asked_np);
+bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *asked, const db_stamp_t *got);
 /* a stored primary becomes a secondary (dns_db_store.c, "the order of the writes"): the zone is brought into memory for the copy of its data (1: it is, 0: there is no data that can be used, -1: not now); the record
  * is marked before the commit and keeps the image (open), is a primary's again (undo), or loses the image once the secondary's copy is stored (done) */
 enum { HOS_NONE = 0, HOS_PRIMARY /* the record of a primary with its image */, HOS_KEPT /* the record of a secondary that still has the image of the primary it was */ };

@@ -158,9 +158,8 @@ typedef struct ing_job {
   bool sec_again;                        /* ... it could not be used now (no memory, the primary is being changed, the record could not be written): asked for again at a time of its own (later_put()) */
   uint8_t sec_tries;                     /* ... how often that was so before */
   bool sig_held;                         /* 0.7 signer-wait: the body was dropped and the record held for the signer (db_store_fetch_hold()): a reload request says so */
-  bool iv_st_valid;                      /* 0.7 WP7b: the stamp of the store's record when the request was made: a body for another stamp (the database changed again, or the zone is gone) is dropped */
-  uint64_t iv_st_gen, iv_st_time;
-  bool iv_st_np;                         /* ... it was the record of a secondary or catalog zone, and these are its new settings */
+  bool iv_st_valid;                      /* 0.7 WP7b: what the store's record asked for when the request was made: an answer is dropped when the record asks for something else now (the database changed the zone again), or is gone */
+  db_stamp_t iv_st;
 } ing_job_t;
 
 /* a fetch in flight: sent to the loader on the fetch stream, not answered yet */
@@ -184,8 +183,8 @@ typedef struct {
   uint32_t hrank;                        /* of the hot list: how many zones of the list were asked for before this one (the list is read in its order) */
   int64_t sid;                           /* 0.7 WP7b: the domain id the request names (FETCH_REQ tag 8; 0 = none) */
   bool st_valid;                         /* ... the stamp of the store's record when the request was made (see ing_job_t.iv_st_valid) */
-  uint64_t st_gen, st_time;
-  bool st_np;                            /* ... it is the record of a secondary or catalog zone (its settings are asked for) */
+  db_stamp_t st;
+  bool got_np;                           /* the answer was the settings of a secondary or catalog zone */
   bool bulk;                             /* asked for by the background fetch of the wanted bodies (the scan of the store), not by a query */
   bool nonstore;                         /* ... a secondary or catalog zone (it has a record that only remembers it) */
   uint8_t sec_res;                       /* what became of the settings, when they could not be used: SECR_* */
@@ -1324,18 +1323,21 @@ _Atomic uint64_t db_ingest_test_handover_busy;
  * database has now (the type was changed back, the zone was deleted) make no secondary; the secondary's copy in the store, after which the record loses the primary's image (dns_db_store.c, "the order of the
  * writes").  is_transferring is held from before the commit to the end: the copy is written by one writer, before a first transfer.  What cannot be done now leaves the zone the primary it is, and the settings are
  * asked for again (sec_again). */
+/* what the record has to ask for still when the answer is used (db_store_commit_begin()); NULL: no condition (a zone of a batch, or there was no record) */
+static const db_stamp_t *job_stamp(const ing_job_t *j) { return j->fetch_id && j->iv_st_valid && dbdir() ? &j->iv_st : NULL; }
+static bool job_stamp_holds(const ing_job_t *j) {
+  const db_stamp_t *const want = job_stamp(j);
+  db_stamp_t now;
+  return !want || (db_store_zone_stamp(j->view_name, j->zone, &now, NULL) && db_store_stamp_same(&now, want));
+}
 static void sec_not_now(ing_job_t *j, const char *why) {
   j->sec_again = true;
   job_reject(j, why);
 }
 static void job_execute_secondary_held(ing_job_t *j) {
-  const db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
-  const bool np = j->iv_st_np && dbdir();                /* (the zone was a secondary already when its settings were asked for) */
-  const bool gate = j->sec || np || (j->zkind == KDB_ZK_CATALOG && j->iv_st_valid && dbdir());      /* the settings are for the stamp the record had: nothing is taken from them when the database changed or deleted the zone since */
-  if (gate) {
-    db_stamp_t now_st;
-    bool is_np = false;
-    if (!db_store_rec_stamp(j->view_name, j->zone, &now_st, NULL, &is_np) || is_np != np || now_st.gen != want.gen || now_st.time != want.time) {
+  const db_stamp_t *const want = job_stamp(j);           /* the settings are for the record they were asked for: nothing is taken from them when the database changed or deleted the zone since */
+  if (want) {
+    if (!job_stamp_holds(j)) {
       j->status = KDB_ST_UNCHANGED;                      /* (dropped; a record that still wants a body is asked for again: fetch_complete()) */
       return;
     }
@@ -1436,9 +1438,9 @@ again:
     atomic_store_explicit(&entry->is_transferring, true, memory_order_release);
   }
   bool marked = false;                                   /* (this try marked the record: taken back when the commit does not work) */
-  const int gd = np ? db_store_commit_begin_np(j->view_name, j->zone, &want) : gate ? db_store_commit_begin(j->view_name, j->zone, &want) : DBC_OK;
+  const int gd = want ? db_store_commit_begin(j->view_name, j->zone, want) : DBC_OK;
   const bool opened = gd == DBC_OK && (!j->sec || db_store_handover_open(j->view_name, j->zone, &marked));
-  if (!opened) {
+  if (!opened) {                                         /* (not without `want`: j->sec has it) */
     db_store_commit_end();
     if (claim) xfr_entry_release(entry);
     if (created) free_zone_db_entry(entry);              /* never registered */
@@ -1450,7 +1452,7 @@ again:
   const int cr = copied ? dbreg_commit_handover(j->view_name, j->zone, entry, j->source_id, j->serial, j->digest, &shadowed, prim, copied)
                         : dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed);
   if (cr != 0 && marked) (void)db_store_handover_undo(j->view_name, j->zone);
-  if (gate) db_store_commit_end();
+  if (want) db_store_commit_end();
   if (claim && cr != 0) xfr_entry_release(entry);        /* (it is freed below) */
   if (cr == DBREG_COMMIT_BUSY && created) {
 #ifdef KARIDNS_UNIT_TEST
@@ -1468,7 +1470,7 @@ again:
     /* (no verdict on the zone, as KEPT in job_execute(): the registry and the record are not told, the zone it replaces keeps serving; the loader sends it again: tag 7) */
     if (prim) xfr_entry_release(prim);
     j->again_err = EAGAIN;
-    j->sec_again = gate;
+    j->sec_again = want != NULL;
     job_reject(j, "the zone it replaces is being changed (an UPDATE); the zone keeps serving as it was, and the loader sends it again");
     return;
   }
@@ -1495,7 +1497,7 @@ again:
   return;
 rejected:
   if (prim) xfr_entry_release(prim);
-  if (j->oom) j->sec_again = gate;
+  if (j->oom) j->sec_again = want != NULL;
   (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
@@ -1583,11 +1585,10 @@ static void job_execute(ing_job_t *j) {
    * out of memory, and this is the data of it).  A directory that did not change since the request takes what the fetch brings: it may be newer than the directory
    * (the loader has not announced it yet), and dropping it would repeat the request until the loader does.  The jobs of one zone do not run at the same time
    * (name_in_flight()), so the check and the install see the same registry. */
-  if (j->fetch_id && j->iv_st_valid && dbdir()) {
+  if (job_stamp(j)) {
     /* 0.7 WP7b: the body is the version the record asked for when the request was made.  A record that has another stamp now (the database changed again: that body is asked for
      * on its own) or none (the zone was deleted meanwhile: it must not come back) takes nothing from this one. */
-    db_stamp_t now;
-    if (!db_store_zone_stamp(j->view_name, j->zone, &now, NULL) || now.gen != j->iv_st_gen || now.time != j->iv_st_time) {
+    if (!job_stamp_holds(j)) {
       j->status = KDB_ST_UNCHANGED;
       job_drop_image(j);
       return;
@@ -1596,7 +1597,7 @@ static void job_execute(ing_job_t *j) {
      * signed.  It does not replace a signed version that is here (the image, or the version in memory): the record is held as a CHANGES entry with KDB_EF_HOLD holds it, and the body is
      * dropped.  Without a signed version here it is installed, as a held version is read then (availability first).  A loader that sets the flag wrongly only keeps an older version. */
     const bool forced = db_store_fetch_forced_take(j->view_name, j->zone);      /* (a forced reload: the operator's version, as it is; the mark goes with this body either way) */
-    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && !forced && db_store_fetch_hold(j->view_name, j->zone, &now)) {
+    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && !forced && db_store_fetch_hold(j->view_name, j->zone, &j->iv_st)) {
       j->status = KDB_ST_UNCHANGED;
       j->sig_held = true;
       job_drop_image(j);
@@ -1646,9 +1647,8 @@ static void job_execute(ing_job_t *j) {
       job_reject(j, lg == -2 ? "out of memory checking the limits of the zone" : "the zone is over a limit of the configuration (see the log)");
       goto rejected;
     }
-    db_stamp_t swant = { j->iv_st_gen, j->iv_st_time };
     db_store_commit_stage_img(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);      /* (the image is written before the records lock, not inside it) */
-    const int sgd = db_store_commit_begin(j->view_name, j->zone, j->iv_st_valid ? &swant : NULL);
+    const int sgd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
     int so = DBREG_STORE_ENTRY;
     if (sgd == DBC_OK) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
     if (sgd == DBC_OK) so = dbreg_commit_store_only(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);
@@ -1727,9 +1727,8 @@ static void job_execute(ing_job_t *j) {
    * this builder) or deleted it since.  The version that dbreg_commit() puts in the store gets the record's stamp, so the check is made again at the commit, as one step with the writers of the stamp
    * (db_store_commit_begin()): a body for another stamp is not put under the newer one (the record is wanted and the scan asks for it again, fetch_complete()), and a zone that is gone does not come
    * back.  A zone that is in memory was updated in place already: it is registered (it serves what it has until the body for the new stamp comes) but the store takes no version from it. */
-  db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
   if (dbdir()) db_store_commit_stage_entry(j->view_name, j->zone, entry, j->source_id, serial_now, j->digest);      /* (the image is written before the records lock, not inside it) */
-  const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
+  const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
   if (gd == DBC_GONE || (gd == DBC_STALE && created)) {
     db_store_commit_end();
     if (created) free_zone_db_entry(entry);                    /* never registered or published into a snapshot */
@@ -1777,8 +1776,7 @@ rejected:
   {
     /* A fetched body that was refused marks the store's record (STORE_F_REJECTED_NEW: this version is not asked for again) only when the record still has the stamp the body was asked for: the database may have
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
-    db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
-    const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
+    const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
     (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
@@ -3514,7 +3512,7 @@ static void again_run(ing_t *g) {
   int err = 0, rc = DBREG_AGAIN_NONE;
   db_stamp_t st;
   zone_db_entry_t *const e = dbreg_pin_entry(it->view, it->zone);
-  if (e && db_store_zone_stamp(it->view, it->zone, &st, NULL) && st.gen == it->st.gen && st.time == it->st.time) {      /* (looked at before the image is written ahead, and again inside the commit) */
+  if (e && db_store_zone_stamp(it->view, it->zone, &st, NULL) && db_store_stamp_same(&st, &it->st)) {      /* (looked at before the image is written ahead, and again inside the commit) */
     int64_t sid = 0;
     uint32_t sr = 0;
     if (!e->is_secondary && dbreg_zone_version(it->view, it->zone, &sid, &sr)) db_store_commit_stage_entry(it->view, it->zone, e, sid, it->serial, it->digest);      /* (as by job_execute()) */
@@ -4495,14 +4493,9 @@ static bool fetch_other_full(ing_t *g, const ing_freq_t *r) {
 
 /* 0.7 WP7b: the stamp of the store's record of the zone (and its domain id, when the request has none) at the time of the request: the body that comes is installed only while the record has it */
 static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
-  db_stamp_t s;
   int64_t sid = 0;
-  bool np = false;
-  if (dbdir() && db_store_rec_stamp(view, zone, &s, &sid, &np)) {
+  if (dbdir() && db_store_zone_stamp(view, zone, &r->st, &sid)) {
     r->st_valid = true;
-    r->st_np = np;
-    r->st_gen = s.gen;
-    r->st_time = s.time;
     if (r->sid == 0) r->sid = sid;
   }
 }
@@ -4897,11 +4890,10 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   if (done.mode == KDB_FETCH_FULL && done.st_valid && g->store_proto && dbdir()) {
     /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
      * round again (bg_fail).  Anything else lets the zone go. */
-    const db_stamp_t asked = { done.st_gen, done.st_time };
     const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
-      const uint32_t hz = db_recon_hold(done.view_name, done.zone, &asked, done.st_np);
-      if (hz == STORE_NONE && db_store_wanted_again(done.view_name, done.zone, &asked, &asked, done.st_np)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
+      const uint32_t hz = db_recon_hold(done.view_name, done.zone, &done.st);
+      if (hz == STORE_NONE && db_store_wanted_again(done.view_name, done.zone, &done.st, NULL)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
       else if (later) later_put(g, &done, hz);
     } else if (ok || done.loader_failed) {
       db_recon_unhold_zone(done.view_name, done.zone);
@@ -4911,12 +4903,11 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     /* 0.7 M6: the body was dropped (job_execute(): it was for another stamp than the record has now, or the zone was changed since).  The scan of the wanted bodies skipped the zone while this fetch was in
      * flight, and nothing else would ask for it again: the record would stay STALE (or KNOWN) and the old image would be served for ever.  A record that is still wanted starts the scan again.  The same for a body that was installed while the database changed the zone again (the ingest thread recorded the new stamp after the install, db_store_commit_begin()):
      * the record has another stamp than the body was asked for, and the scan skipped the zone for the same reason. */
-    const db_stamp_t inst = { done.st_gen, done.st_time };
-    if (db_store_wanted_again(done.view_name, done.zone, done.dropped ? NULL : &inst, done.st_valid ? &inst : NULL, done.st_np)) bulk_kick(g);
+    const db_stamp_t got = { done.st.gen, done.st.time, done.got_np };
+    if (db_store_wanted_again(done.view_name, done.zone, done.st_valid ? &done.st : NULL, done.dropped ? NULL : &got)) bulk_kick(g);
   }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
-    const db_stamp_t want = { done.st_gen, done.st_time };
-    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &want : NULL);
+    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
     if (gd == DBC_OK) {
       dbdir_rec_t rec;
       if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, STORE_F_REJECTED_NEW, 0);
@@ -5034,8 +5025,9 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     bool ok = j->status != KDB_ST_REJECTED;
     if (ok && !j->summary) g->since_retire++;
     if (r) {
+      r->got_np = j->zkind != KDB_ZK_PRIMARY;
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
-      if (j->sec_again || (!ok && (j->sec || j->iv_st_np || (j->skip && j->iv_st_valid)))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
+      if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid)))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
       if (r->reqfetch) {                                 /* 0.7 WP7b: what became of the zone a reload asked for */
         g->rf_has = true;
         g->rf_id = r->id;
@@ -5749,13 +5741,11 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     j->iv_sid = r->v_sid;
     j->iv_serial = r->v_serial;
   }
-  if (r && r->st_valid && !(r->st_np && zb->zone_kind == KDB_ZK_PRIMARY)) {      /* 0.7 WP7b (a primary's body for the record of a secondary: the loader read a change that is not recorded here yet; the version of the directory decides, below) */
+  if (r && r->st_valid) {                                /* 0.7 WP7b (the zone may be of the other kind than the record: the loader read a change that is not recorded here yet.  It is used, while the record is still the one that asked) */
     j->iv_st_valid = true;
-    j->iv_st_gen = r->st_gen;
-    j->iv_st_time = r->st_time;
-    j->iv_st_np = r->st_np;
+    j->iv_st = r->st;
     j->sec_tries = r->sec_tries;
-    j->sec = zb->zone_kind == KDB_ZK_SECONDARY && !r->st_np && dbdir() && db_store_name_ok(j->zone);      /* (a zone the store cannot name, the root zone, is a heap zone of any kind: its stamp is not of a record with an image) */
+    j->sec = zb->zone_kind == KDB_ZK_SECONDARY && !r->st.np && dbdir() && db_store_name_ok(j->zone);      /* (a zone the store cannot name, the root zone, is a heap zone of any kind: its stamp is not of a record with an image) */
   }
   job_free(g->fcur);
   g->fcur = j;
