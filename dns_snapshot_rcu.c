@@ -7229,7 +7229,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
         if (ex == a) continue;
         if (ex && !(p->nrem && ptr_in_sorted(p->rem, p->nrem, ex))) {
             zone_db_entry_t *xe = zdir_entry(ex);
-            bool cat = xe && xe->is_catalog_member;          /* D17-1: the catalog member that is there wins; so does a zone of karidns.conf (D-PRIO) */
+            bool cat = xe && xe->is_catalog_member;          /* D17-1: the catalog member that is there wins.  (A zone of karidns.conf would too, D-PRIO; no way to one is known: the rebuild that puts it into the index marks the registry's zones and drops the queue, and a commit after it looks at that index) */
             ok = dplan_hide_push(p, a, cat ? DBREG_SH_CATALOG : DBREG_SH_CONFIG);
             continue;
         }

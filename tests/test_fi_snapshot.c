@@ -437,62 +437,59 @@ static void test_fi_directory_delta(void) {
 }
 
 /* ---------------------------------------------------------------------------
- * A queued DB zone whose name an element of the index has when the delta is planned: the zone { } of karidns.conf wins (D-PRIO) and
- * the registry's zone is hidden by it.  (The race this stands for: the commit looked at the configuration before a reload, the rebuild
- * of the reload ran, then the commit queued the zone.  The commit compares the two configurations since, so the snapshot is made to say
- * here that it was built from the one the commit looks at: what the delta does with such a zone stays tested.)  Here the index has the
- * zone { d1.test. } while the configuration the commit looks at does not.  Under out-of-memory the plan that hides it changes nothing until it is carried out.
+ * A queued DB zone whose name an element of the index has when the delta is planned: the zone was committed and waits for the delta, and a change of a catalog
+ * makes a member of the same name meanwhile (the change of the catalog hides only the DB zones that are in the index).  The member wins (D17-1), and the registry's
+ * zone is hidden by it.  Under out-of-memory the plan that hides it changes nothing until it is carried out.
  * ------------------------------------------------------------------------- */
 static zone_db_entry_t *gc_mk(const char *name);
 
 static void test_fi_delta_hide(void) {
-    zone_config_t zc1, zc2;
-    memset(&zc1, 0, sizeof(zc1));
-    zc1.domain = (char *)"static.test.";
-    zc1.type = (char *)"master";
-    zc2 = zc1;
-    zc2.domain = (char *)"d1.test.";
-    view_config_t vc1, vc2;
-    memset(&vc1, 0, sizeof(vc1));
-    vc1.name = (char *)"default";
-    vc2 = vc1;
-    vc1.zones = &zc1;
-    vc2.zones = &zc2;
-    server_config_t cfg1, cfg2;
-    memset(&cfg1, 0, sizeof(cfg1));
-    cfg1.views = &vc1;
-    cfg2 = cfg1;
-    cfg2.views = &vc2;
+    static const char *const cat[2] = { CATHDR("cat1.example.") "version IN TXT \"2\"\n", CATHDR("cat1.example.") "version IN TXT \"2\"\nu1.zones IN PTR d1.test.\n" };
+    static server_config_t *cfg;                             /* (kept: snapshots that wait for their release have zones of it) */
+    char conf[1024], b[2048];
+    snprintf(g_cdir, sizeof(g_cdir), "/tmp/karidns_fi_hide_XXXXXX");
+    assert(mkdtemp(g_cdir));
+    snprintf(conf, sizeof(conf),
+        "view \"default\" { match-clients { any; };\n"
+        "  zone \"cat1.example\" { type master; file \"%s/cat1.zone\"; catalog-zone yes; masters { 127.0.0.1; }; };\n"
+        "};\n", g_cdir);
+    fi_reset();
+    cfg = calloc(1, sizeof(*cfg));
+    assert(cfg);
+    if (parse_named_conf(conf, cfg) != 0) { fprintf(stderr, "config rejected:\n%s", conf); abort(); }
+    atomic_store_explicit(&g_config_db.active, cfg, memory_order_release);
 
     unsigned runs = 0, hidden = 0;
     uint8_t dg[32] = { 1 };
     FI_SWEEP({
         fi_pause();
         dbreg_reset();
-        atomic_store_explicit(&g_config_db.active, &cfg2, memory_order_release);
-        zone_db_snapshot_t *s = rebuild_zone_db_snapshot(&cfg2, NULL, NULL, NULL, NULL, 0);
-        assert(s);                                           /* (the index has d1.test. as the zone { } of the configuration) */
-        atomic_store_explicit(&g_config_db.active, &cfg1, memory_order_release);   /* the commit does not see it */
-        s->built_cfg = &cfg1;
-        s->built_gen = cfg1.generation;
+        snprintf(b, sizeof(b), cat[0], g_serial++);
+        cwrite("cat1.zone", b);
+        rebuild_zone_db_from_config(cfg, false);
+        cat_run(cfg, true, true);
+        (void)snapshot_apply_db_delta();
         zone_db_entry_t *e = gc_mk("d1.test.");
         fi_resume();
         bool committed = dbreg_commit("default", "d1.test.", e, true, 300, 1, dg, NULL) == 0;
-        if (!committed) {
-            fi_pause();
-            free_zone_db_entry(e);
-            fi_resume();
-        }
+        fi_pause();
+        if (!committed) free_zone_db_entry(e);
+        snprintf(b, sizeof(b), cat[1], g_serial++);
+        cwrite("cat1.zone", b);
+        cat_run(cfg, true, true);                            /* (the member is in the index now, the DB zone still waits) */
+        dbreg_info_t inf;
+        if (committed) assert(dbreg_pending_count() > 0 && dbreg_find_info("default", "d1.test.", &inf, 1) == 1 && !inf.shadowed);
+        fi_resume();
         (void)fi_delta_checked();
         (void)fi_delta_checked();
         fi_pause();
         fi_dir_check();
-        dbreg_info_t inf;
         if (committed && dbreg_pending_count() == 0) {
             assert(dbreg_find_info("default", "d1.test.", &inf, 1) == 1);
-            assert(inf.shadowed && inf.shadow_by == DBREG_SH_CONFIG);
+            assert(inf.shadowed && inf.shadow_by == DBREG_SH_CATALOG);
             zone_db_snapshot_t *cur = acquire_retained_zone_snapshot();
-            assert(cur && find_zone_in_view(&cur->views[0], "d1.test.") != e);   /* the zone { } is served, not the DB zone */
+            zone_db_entry_t *m = cur ? find_zone_in_view(&cur->views[0], "d1.test.") : NULL;
+            assert(m && m != e && m->is_catalog_member);     /* the member is served, not the DB zone */
             release_zone_snapshot(cur);
             hidden++;
         }
@@ -504,7 +501,8 @@ static void test_fi_delta_hide(void) {
     fi_reset();
     dbreg_reset();
     atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
-    printf("  -> DB zone hidden by a zone { } found at the delta, under OOM: %u runs, hidden in %u\n", runs, hidden);
+    tmpdir_remove(g_cdir);
+    printf("  -> DB zone hidden by a catalog member found at the delta, under OOM: %u runs, hidden in %u\n", runs, hidden);
     assert(hidden > 0);
 }
 
@@ -785,9 +783,9 @@ int main(void) {
     test_fi_thaw_trusted_resolvers();
     test_fi_snapshot_rebuild();
     test_fi_directory_delta();
-    test_fi_delta_hide();
     test_fi_gc_thread_start();
     test_gc_reclaim_queue();
+    test_fi_delta_hide();
     test_fi_catalog_membership();
     test_gc_detach_torn_queue();                 /* last: it leaves the process in the Backend's mode */
     tmpdir_remove(g_cdir);
