@@ -3166,6 +3166,12 @@ static void catalog_entry_set_groups(zone_db_entry_t *entry, const catalog_membe
 /* DB zone registry and view delta (beta design 4.2, 4.4, 4.5; D1a: the registry's elements are the directory's)  */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+typedef struct {                        /* an element of the store that a new element of the heap directory replaced (sold_retire_locked()) */
+    zdir_elem_t *z;
+    uint64_t epoch;                     /* ... of the publication of the new element */
+    bool published;                     /* false: it is in g_dbreg_pending; true: in g_sold_waiting, until the readers from before `epoch` are gone */
+} dbreg_sold_t;
+
 typedef struct {
     char name[KARIDNS_VIEW_NAME_MAX];
     zdir_elem_t **tab;                  /* hash chains by zdir_name_hash(), nb is a power of two */
@@ -3177,7 +3183,7 @@ typedef struct {
     zdir_gent_t *repl;                  /* entries that a new entry replaced (they carry the registry's reference); the element stayed */
     size_t n_repl;
     bool tick_full;                     /* an element of the index that was out of memory got a ticking entry (a primary that became a secondary): the next delta rebuilds the tick list (one in g_dbreg_pending) */
-    zdir_elem_t **sold;                 /* (round 3 review, Low 1) elements of the store that a new element of the heap directory replaced (ZDIR_F_DELETED, out of the registry, still in the attach table): retired after the next publication */
+    dbreg_sold_t *sold;                 /* (round 3 review, Low 1) elements of the store that a new element of the heap directory replaced (ZDIR_F_DELETED, out of the registry, still in the attach table): retired after the next publication and its grace period */
     size_t n_sold, cap_sold;
     uint64_t fold[ZCTR_N];              /* 0.7 store S5: the counters of the zones that left memory (fold_entry_locked()) */
     uint64_t fold_zones;
@@ -3188,6 +3194,10 @@ typedef struct {
 /* all of it is protected by g_zone_db_rebuild_lock */
 static dbreg_view_t *g_dbreg_views;
 static size_t g_dbreg_nviews, g_dbreg_capviews, g_dbreg_hint;
+#ifdef KARIDNS_UNIT_TEST
+_Atomic size_t g_dbreg_test_sold_rebuilt;   /* the elements of rv->sold that a full rebuild (not a delta) published the replacement of */
+#endif
+static _Atomic size_t g_sold_waiting;     /* the elements of every rv->sold that wait for the readers from before their publication only */
 static _Atomic size_t g_dbreg_pending;
 /* the registry was dropped under the snapshot (dbreg_reset(), unit tests): the next full rebuild must read the registry */
 static bool g_dbreg_force_full;
@@ -4070,34 +4080,106 @@ static void store_elem_drop_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
 }
 
 /* (round 3 review, Low 1) An element of the store whose zone a new element of the heap directory took over (dbreg_commit_x(): a primary turned secondary or catalog consumer) keeps answering through the
- * attach table until the snapshot that has the new element is published: the zone serves its old data in that window (availability first), not "no such zone".  It is out of the registry and marked
- * ZDIR_F_DELETED, so no detach, eviction, image loss, fetch end or delete of the store takes it (they find elements by name in the registry, or refuse a DELETED one they find by id); it waits in rv->sold
- * and is retired here, once: after a delta or a full rebuild published the snapshot, when the zone is deleted, when its view leaves, at a reset.  The lock is held. */
-static void sold_retire_locked(dbreg_view_t *rv, zdir_elem_t *z) {
+ * attach table until the snapshot that has the new element is published AND the queries that were under way then are over: the zone serves its old data in that window (availability first), not "no such
+ * zone".  (A lookup asks the index of the heap directory first and the attach table after it.  One that had asked the index before the new element came, and asked the table after the old one went,
+ * found the zone in neither: no answer, or REFUSED.)  The element is out of the registry and marked ZDIR_F_DELETED, so no detach, eviction, image loss, fetch end or delete of the store takes it
+ * (they find elements by name in the registry, or refuse a DELETED one they find by id).  It waits in rv->sold: the publication stamps it with its epoch (sold_published_locked(), which cannot
+ * fail), and it is retired once no reader is left from before (sold_reap_locked()).  It is retired at once when the zone is deleted (the record id may be given to another zone), when its view
+ * leaves and at a reset.  The lock is held. */
+static bool sold_has_alias(zdir_elem_t *z) { return entry_has_alias(zdir_entry(z)) || (z->flags & ZDIR_F_ALIAS); }
+static void sold_retire_locked(dbreg_view_t *rv, const dbreg_sold_t *s) {
+    zdir_elem_t *z = s->z;
     zone_db_entry_t *oe = zdir_entry(z);
-    const bool had_alias = entry_has_alias(oe) || (z->flags & ZDIR_F_ALIAS);
+    const bool had_alias = sold_has_alias(z), published = s->published;
+    atomic_fetch_sub_explicit(published ? &g_sold_waiting : &g_dbreg_pending, 1, memory_order_relaxed);
     fold_entry_locked(rv, z->name, oe, true);                        /* (the queries it answered in the window are counted: the fold and the table leave together) */
     atomic_fetch_add_explicit(&g_gone_queries, zone_ctr_get(oe, ZCTR_QUERIES), memory_order_relaxed);
     if (dbdir()) dbdir()->attach_remove(z);
     if (!store_elem_queued_locked(z, "the replaced element")) store_retire_locked(oe, z, store_elem_free_cb);
-    atomic_store_explicit(&g_glue_dirty, true, memory_order_release);
-    if (had_alias) alias_notify();
+    if (!published) atomic_store_explicit(&g_glue_dirty, true, memory_order_release);      /* (a published one: sold_published_locked() said it) */
+    if (had_alias) alias_notify();       /* (after it left the table: a scan that ran while it waited has seen its targets, and only another scan drops those the new element has not) */
+}
+static bool sold_reserve(dbreg_view_t *rv) {
+    if (rv->n_sold < rv->cap_sold) return true;
+    const size_t nc = rv->cap_sold ? rv->cap_sold * 2 : 16;
+    dbreg_sold_t *na = realloc(rv->sold, nc * sizeof(*na));
+    if (!na) return false;
+    rv->sold = na;
+    rv->cap_sold = nc;
+    return true;
 }
 static void sold_drain_view_locked(dbreg_view_t *rv) {
-    for (size_t i = 0; i < rv->n_sold; i++) sold_retire_locked(rv, rv->sold[i]);
-    atomic_fetch_sub_explicit(&g_dbreg_pending, rv->n_sold, memory_order_relaxed);
+    for (size_t i = 0; i < rv->n_sold; i++) sold_retire_locked(rv, &rv->sold[i]);
     rv->n_sold = 0;
 }
 static void sold_drain_locked(void) {
     for (size_t v = 0; v < g_dbreg_nviews; v++) sold_drain_view_locked(&g_dbreg_views[v]);
 }
+/* the snapshot that has the new elements was published with this epoch: the old ones wait for the readers from before it, and no delta is needed for them any more */
+static size_t sold_published_locked(uint64_t epoch) {
+    size_t n = 0;
+    for (size_t v = 0; v < g_dbreg_nviews; v++) {
+        dbreg_view_t *rv = &g_dbreg_views[v];
+        for (size_t i = 0; i < rv->n_sold; i++) {
+            dbreg_sold_t *s = &rv->sold[i];
+            if (s->published) continue;
+            s->published = true;
+            s->epoch = epoch;
+            atomic_store_explicit(&s->z->state, ZDIR_ST_REPLACED, memory_order_release);     /* (the lists of the zones show the new element from here on) */
+            atomic_fetch_add_explicit(&g_sold_waiting, 1, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
+            atomic_store_explicit(&g_glue_dirty, true, memory_order_release);
+            if (sold_has_alias(s->z)) alias_notify();
+            n++;
+        }
+    }
+    return n;
+}
+/* retire the ones whose readers are gone; nothing waits here */
+static void sold_reap_locked(void) {
+    if (atomic_load_explicit(&g_sold_waiting, memory_order_relaxed) == 0) return;
+    uint64_t safe = 0, held = UINT64_MAX;
+    bool have_safe = false;                                          /* (what the epochs asked about so far said: the elements of one publication ask once) */
+    for (size_t v = 0; v < g_dbreg_nviews; v++) {
+        dbreg_view_t *rv = &g_dbreg_views[v];
+        for (size_t i = 0; i < rv->n_sold;) {
+            const dbreg_sold_t *s = &rv->sold[i];
+            if (s->published && (!have_safe || s->epoch > safe) && s->epoch < held) {
+                if (rcu_writer_is_safe(s->epoch)) {
+                    safe = s->epoch;
+                    have_safe = true;
+                }
+                else held = s->epoch;
+            }
+            if (!s->published || !have_safe || s->epoch > safe) {
+                i++;
+                continue;
+            }
+            sold_retire_locked(rv, s);
+            rv->sold[i] = rv->sold[--rv->n_sold];
+        }
+        if (rv->n_sold == 0 && rv->cap_sold > DBREG_QUEUE_KEEP) {
+            free(rv->sold);
+            rv->sold = NULL;
+            rv->cap_sold = 0;
+        }
+    }
+}
+/* the periodic call (the control thread's tick, the ingest thread after its batches): no wait, neither for a reader nor for the lock */
+void dbreg_sold_reap(void) {
+    if (atomic_load_explicit(&g_sold_waiting, memory_order_relaxed) == 0) return;
+    if (pthread_mutex_trylock(&g_zone_db_rebuild_lock) != 0) return;
+    sold_reap_locked();
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
 /* the zone `name` was deleted: its waiting element of the store goes now (its record is gone, and the id may be given to another zone) */
 static void sold_drop_name_locked(dbreg_view_t *rv, const char *name) {
+    if (rv->n_sold == 0) return;
+    const uint32_t h = zdir_name_hash(name);
     for (size_t i = 0; i < rv->n_sold;) {
-        if (domain_names_match_ci(rv->sold[i]->name, name)) {
-            sold_retire_locked(rv, rv->sold[i]);
+        if (rv->sold[i].z->hash == h && domain_names_match_ci(rv->sold[i].z->name, name)) {
+            sold_retire_locked(rv, &rv->sold[i]);
             rv->sold[i] = rv->sold[--rv->n_sold];
-            atomic_fetch_sub_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
         } else {
             i++;
         }
@@ -4357,7 +4439,7 @@ retry_store:
         /* (round 3, review M1) the zone is in memory from the store and the new entry is not one the store keeps (a primary of the database turned secondary or catalog consumer): the
          * element of the store is never taken by the heap directory (it would be queued in rv->adds while it is still in the attach table, and the store's detach or delete would free it
          * there).  The zone is registered as a new element of the heap directory (dbreg_add() puts it first in its chain: the registry finds it from here on); the element of the store leaves
-         * the registry once nothing below can fail, and (review Low 1) stays in the attach table, answering with the old data, until the delta publishes the new element (rv->sold,
+         * the registry once nothing below can fail, and (review Low 1) stays in the attach table, answering with the old data, until the delta published the new element and the queries from before are over (rv->sold,
          * sold_retire_locked()).  The record stays: the reconcile made it the memory of the new kind.  (EXTRA-1: a secondary gets a copy of the old data first,
          * dbreg_commit_handover(), so that the new element answers too.) */
         if (z->flags & ZDIR_F_QUEUED) {
@@ -4391,7 +4473,7 @@ retry_store:
     bool queue_add = created && !sh && !in_index && !(z->flags & ZDIR_F_QUEUED);
     uint8_t *new_digest = NULL;                                     /* the block of the digest: a zone that has none gets one */
     if ((replace && !(gent = malloc(sizeof(*gent)))) || (queue_add && !dbreg_queue_reserve(&rv->adds, rv->n_adds, &rv->cap_adds)) ||
-        (sold && !dbreg_queue_reserve(&rv->sold, rv->n_sold, &rv->cap_sold)) || (!z->digest && !(new_digest = malloc(32)))) {
+        (sold && !sold_reserve(rv)) || (!z->digest && !(new_digest = malloc(32)))) {
         if (fresh) {                                                /* (an element of the store that was to be replaced is still the registry's: nothing changed) */
             dbreg_unlink(rv, z);
             free(z);
@@ -4419,7 +4501,7 @@ retry_store:
          * above (commit_close_old()), as an eviction closes it, so that an UPDATE of the window is told to try again, not changed in an entry that goes */
         dbreg_unlink(rv, sold);
         sold->flags |= ZDIR_F_DELETED;
-        rv->sold[rv->n_sold++] = sold;
+        rv->sold[rv->n_sold++] = (dbreg_sold_t){ .z = sold };
         atomic_fetch_add_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
     }
     const bool had_version = !fresh && z->digest != NULL && z->last_result == DBREG_APPLIED;        /* (the directory knew a version of the zone) */
@@ -5866,7 +5948,7 @@ static uint64_t sample_rand(void) {
 /* the element's own look at itself: fold the queries and the ageing into its frequency and describe it as a candidate; false: it cannot be taken out now */
 static bool sample_eval_locked(dbreg_zone_t *z, uint32_t now32, cache_cand_t *c) {
     zone_db_entry_t *e = zdir_entry(z);
-    if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes || !(z->kind & ZDIR_K_STORED)) return false;
+    if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes || !(z->kind & ZDIR_K_STORED) || (z->flags & ZDIR_F_DELETED)) return false;   /* (DELETED: replaced, it goes by itself: rv->sold) */
     const uint64_t bytes = version_held_bytes(e);
     if (bytes == 0) return false;
     uint32_t f = atomic_load_explicit(&z->freq, memory_order_relaxed);
@@ -6559,7 +6641,7 @@ int dbreg_delete(const char *view, const char *name, int64_t source_id) {
             rc = 1;
         }
     }
-    if (rv && rc == 1) sold_drop_name_locked(rv, name);              /* (round 3 review, Low 1: the old element of the store that waited for the delta goes with its zone) */
+    if (rv && rc == 1) sold_drop_name_locked(rv, name);              /* (round 3 review, Low 1: the old element of the store that waited for the delta, or for the queries from before it, goes with its zone) */
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (rc == 1 && gone_sec) dbreg_db_secondary_gone();
     return rc;
@@ -6947,6 +7029,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
 
 int snapshot_apply_db_delta(void) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    sold_reap_locked();
     if (atomic_load_explicit(&g_dbreg_pending, memory_order_relaxed) == 0 && !atomic_load_explicit(&g_garb_force, memory_order_relaxed)) {
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         return 0;
@@ -7000,7 +7083,7 @@ int snapshot_apply_db_delta(void) {
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, ns);
     old_snap->retire_epoch = retire_epoch;
     dbreg_pending_drop_locked();
-    sold_drain_locked();                          /* (round 3 review, Low 1: the elements of the store that the published ones replaced) */
+    (void)sold_published_locked(retire_epoch);    /* (round 3 review, Low 1: the elements of the store that the published ones replaced go when the readers from before are gone) */
     gc_retire_locked(old_snap);
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     /* 0.7 B2: a zone with ALIAS records came into the index or left it, and the snapshot that says so is published: the alias thread looks again.  A delta of
@@ -8581,7 +8664,13 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
     if (active_config && !reused) dbreg_pending_drop_locked();
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, new_snap);
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_release);   /* (after the publish: a reader of the generation that sees it count finds this snapshot or a later one) */
-    if (active_config && !reused) sold_drain_locked();        /* (round 3 review, Low 1: after the publication of the registry's elements that replaced them; the other modes keep the queue, as above) */
+    if (active_config && !reused) {                           /* (round 3 review, Low 1: after the publication of the registry's elements that replaced them; the other modes keep the queue, as above) */
+        const size_t nsold = sold_published_locked(retire_epoch);
+        (void)nsold;
+#ifdef KARIDNS_UNIT_TEST
+        atomic_fetch_add_explicit(&g_dbreg_test_sold_rebuilt, nsold, memory_order_relaxed);
+#endif
+    }
     logev_post(LOGC_GENERAL, 2, NULL, 0, "[Core] zone snapshot published (%s, %zu view(s), epoch %llu)%s", !active_config ? "catalog change" : reused ? "views copied" : "views rebuilt",
                new_snap->view_count, (unsigned long long)retire_epoch, old_snap ? "; the one before goes to the garbage collector after a grace period" : "");
     if (old_snap) {

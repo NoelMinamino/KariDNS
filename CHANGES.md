@@ -566,6 +566,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   instead, and a secondary read as `BGLOAD` was offered to the eviction first. The list is now made from the kind of the zone (a secondary or a catalog member), the
   tick flag is gone, and a build-time check makes sure no two flags of an element share a bit. A primary that was out of memory and comes back as a secondary (its
   type changed in the database meanwhile) now enters the list at the next delta; before, it waited for some later full rebuild.
+- **A query could find no zone at the moment a database primary became a secondary** (#461): with the zone store, a primary that is in memory and whose type changes in
+  the database (`MASTER` to `SLAVE`, or to a catalog consumer) is replaced by a new element. A lookup asks the index of the heap zones first and the zones of the store after it,
+  and the old element left the second place right after the new one was published in the first. A query between the two steps found the zone in neither, and got no answer or
+  REFUSED (once per change, for a query that was under way at that instant; a reconfiguration at the same time had the same gap). The old element now stays until the queries
+  that were under way are over. A zone that is deleted meanwhile still goes at once. The lookup itself is unchanged.
 - **The ERROR line of a quarantined store could be missing** (#460): when the store of the secondaries' copies is damaged at the start (it is moved aside and
   made again), the server logs how many secondary zones start without their copy. The count was read after the restore thread had started, and that thread
   could clear the marks first (on an empty store it takes a millisecond): the line said nothing. It is counted before the thread starts.

@@ -7163,6 +7163,9 @@ static bool sighup_from_manager(long delivered) {
  * counters are the ones the query path keeps already (zone observatory, g_unzoned_responses, g_rrl_dropped_total).
  * ============================================================================ */
 
+/* an element of the attach table that a published element of the heap directory replaced (it waits for the queries from before): the lists show the zone once, with the new element */
+static inline bool attached_replaced(const zdir_elem_t *el) { return atomic_load_explicit(&el->state, memory_order_acquire) == ZDIR_ST_REPLACED; }
+
 /* the counters of one zone in memory added to the totals */
 static void stats_add_zone(karidns_stats_total_t *t, const zone_db_entry_t *e) {
   zone_obs_view_t o;
@@ -7194,7 +7197,9 @@ static void stats_walk_zones(zone_db_snapshot_t *snap, karidns_stats_total_t *t)
     size_t pos = 0;
     for (zdir_elem_t *el; (el = dbdir()->attach_next(&pos)) != NULL;) {
       zone_db_entry_t *e = zdir_entry(el);
-      if (e) stats_add_zone(t, e);
+      if (!e) continue;
+      stats_add_zone(t, e);                      /* (its counters are in no other place until it is retired and folded) */
+      if (attached_replaced(el)) t->zones--;
     }
   }
 }
@@ -7330,7 +7335,7 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
       }
       scanned++;
       const zone_db_entry_t *e = zdir_entry(el);
-      if (!e || !obs_pattern_ok(pattern, e)) continue;
+      if (!e || attached_replaced(el) || !obs_pattern_ok(pattern, e)) continue;
       page[n++] = e;
     }
     slot = pos;
@@ -8272,7 +8277,7 @@ void *control_thread_func(void *arg) {
                   size_t pos = 0;
                   for (zdir_elem_t *el; !obs_oom && (el = dbdir()->attach_next(&pos)) != NULL;) {
                     zone_db_entry_t *e = zdir_entry(el);
-                    if (!e || (view_arg && strcasecmp(zone_vname(e), view_arg) != 0)) continue;
+                    if (!e || attached_replaced(el) || (view_arg && strcasecmp(zone_vname(e), view_arg) != 0)) continue;
                     if (canon_arg && !domain_names_match_ci(e->domain, canon_arg)) continue;
                     if (n >= cap) {
                       size_t ncap = cap ? cap * 2 : 64;
@@ -8630,6 +8635,7 @@ void *control_thread_func(void *arg) {
         /* 公開で不要になった古い版を猶予期間の後で解放する (兄弟ゾーンの公開をグルーに使うゾーンの応答の版に反映する zone_glue_refresh_dependents() は、0.7 store から
          * 専用のスレッド zone_glue_thread_start() が行う: karictl に答える制御スレッドは待たされない) */
         zone_retire_process(false);
+        dbreg_sold_reap();
         zone_prev_expire(now);          /* karictl rollback: the previous versions whose rollback-window is over */
         config_standby_reap(false);
         plug_backend_timer();           /* 0.6.2: freed plugin objects (and their STOPs), STARTs to ask again, owed KILLs */
