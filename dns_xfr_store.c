@@ -1375,6 +1375,18 @@ bool xfr_store_db_restore(zone_db_entry_t *e) {
  * before the first transfer answers from it (availability first) and still takes the masters' first AXFR whatever its serial.  The write of a refresh's end, made as the one writer
  * of the entry (is_transferring); a refresh that holds it already ends with its own write, and a failure of it finds no copy: the write is put off to the restore thread's next pass
  * (xfr_store_retry).  The caller is the ingest thread after the commit (pinned in the auxiliary RCU, no lock held).  No store (store none): nothing. */
+static void db_handover_write(store_t *st, uint16_t vid, zone_db_entry_t *e, time_t now) {
+  /* (review L6) the copy is written only while it is what the zone holds: a transfer that came in since the commit (the first refresh is at once) cleared xfr_take_any_serial and wrote the
+   * masters' version with its own end; this write would be the older one (and, with the flag, a copy that takes any serial again after a restart) */
+  const zone_x_t *const hx = zone_x(e);
+  if (hx && atomic_load_explicit(&hx->xfr_take_any_serial, memory_order_acquire)) after_refresh_pinned(st, vid, e, XFR_OUT_TRANSFERRED, now);
+}
+/* the same for a caller that holds is_transferring (a stored primary that became a secondary: no transfer may start before its record has changed too) */
+void xfr_store_db_handover_claimed(zone_db_entry_t *e) {
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  if (st && vid >= 0 && e) db_handover_write(st, (uint16_t)vid, e, time(NULL));
+}
 void xfr_store_db_handover(zone_db_entry_t *e) {
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
   const int vid = xfr_store_vid();
@@ -1390,10 +1402,7 @@ void xfr_store_db_handover(zone_db_entry_t *e) {
     }
     return;
   }
-  /* (review L6) the copy is written only while it is what the zone holds: a transfer that came in since the commit (the first refresh is at once) cleared xfr_take_any_serial and wrote the
-   * masters' version with its own end; this write would be the older one (and, with the flag, a copy that takes any serial again after a restart) */
-  const zone_x_t *const hx = zone_x(e);
-  if (hx && atomic_load_explicit(&hx->xfr_take_any_serial, memory_order_acquire)) after_refresh_pinned(st, (uint16_t)vid, e, XFR_OUT_TRANSFERRED, now);
+  db_handover_write(st, (uint16_t)vid, e, now);
   atomic_store_explicit(&e->is_transferring, false, memory_order_release);
 }
 

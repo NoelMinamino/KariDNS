@@ -4450,7 +4450,7 @@ retry_store:
          * element of the store is never taken by the heap directory (it would be queued in rv->adds while it is still in the attach table, and the store's detach or delete would free it
          * there).  The zone is registered as a new element of the heap directory (dbreg_add() puts it first in its chain: the registry finds it from here on); the element of the store leaves
          * the registry once nothing below can fail, and (review Low 1) stays in the attach table, answering with the old data, until the delta published the new element and the queries from before are over (rv->sold,
-         * sold_retire_locked()).  The record stays: the reconcile made it the memory of the new kind.  (EXTRA-1: a secondary gets a copy of the old data first,
+         * sold_retire_locked()).  The record is not touched here: the reconcile made it the memory of a catalog consumer, and the ingest makes it that of a secondary after this commit (db_store_secondary_done()).  (EXTRA-1: a secondary gets a copy of the old data first,
          * dbreg_commit_handover(), so that the new element answers too.) */
         if (z->flags & ZDIR_F_QUEUED) {
             /* (round 3 review, L1) one that the queue holds (a bug) is not set aside: dbreg_pending_drop_view_locked() would retire it as a DELETED one of the store, and the drain of rv->sold

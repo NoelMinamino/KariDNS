@@ -4051,6 +4051,18 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     const bool held = (rs.flags & STORE_F_SIGNER_HELD) != 0;
     if (t_pass_apply && lk_has(zid)) {                      /* the record is what a lookup's answer made during this pass: newer than this entry's page, which stays unapplied */
       res = DBR_SAME;
+    } else if (!kind_eq && e->kind == KDB_ZK_SECONDARY && rs.state == STORE_STATE_STORED) {
+      /* a stored primary became a secondary: the record stays the primary's, with its image, and the zone goes on answering from it (in memory or not) until its settings are here and the secondary has a
+       * copy of the data: db_store_secondary_done() makes the record the memory of a secondary then.  Only the new stamp is recorded, STALE: the body is asked for as that of a changed primary is.  An entry that says
+       * the same again finds it asked for, or refused.  (A catalog consumer has no use for the data: below.) */
+      const bool asked = !e->force && stale && (e->stamped ? stamp_eq : !rej && rs.stamp_gen == 0 && rs.stamp_time == 0);
+      if (asked) {
+        res = rej ? DBR_KEPT : DBR_PENDING;
+      } else {
+        r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_STALE, STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
+        res = DBR_CHANGED;
+        if (held && r == 0) (void)dbreg_signer_hold(view, dname, false);      /* (the signer has no part in a secondary) */
+      }
     } else if (!kind_eq) {                                         /* a primary became a secondary or the other way: the zone is made again (its image is not the new kind's) */
       r = store_set_known(st, (uint16_t)vid, name, nlen, &m, &zid);
       res = DBR_CHANGED;
@@ -4861,6 +4873,62 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
   if (!dir_rec_get(view, zone, &r)) return false;
   if (installed && r.stamp_gen == installed->gen && r.stamp_time == installed->time) return false;
   return (r.state == STORE_STATE_KNOWN || (r.flags & STORE_F_STALE)) && !(r.flags & STORE_F_REJECTED_NEW);
+}
+
+/* A stored primary of the database becomes a secondary, and its settings are here (the ingest thread, no lock held): the zone is brought into memory from its record, so that the secondary gets a copy of its
+ * data.  1: it is in memory; 0: the record has no data to bring (it never had, or the image could not be used: attach_fail() made it KNOWN); -1: not now (no memory, another thread is on the zone, the
+ * record cannot be read). */
+int db_store_bring(const char *view, const char *zone) {
+  for (int i = 0; i < 10; i++) {
+    if (dbreg_lookup_entry(view, zone)) return 1;
+    if (i > 0) {
+      const struct timespec nap = { 0, 2000000L };
+      nanosleep(&nap, NULL);
+    }
+    dbdir_rec_t r;
+    if (!dir_rec_get(view, zone, &r)) return -1;
+    if (r.state != STORE_STATE_STORED) return 0;
+    attach_zone_x(view, zone, STORE_NONE, ATTF_QUIET);
+  }
+  return dbreg_lookup_entry(view, zone) ? 1 : -1;
+}
+
+/* ... and the secondary is registered, with its copy of the data in the store: the record of the primary becomes the memory of a secondary, its image goes.  want: the stamp the settings were asked for.  A record
+ * that has another one now (the database changed the zone again meanwhile) is made one without data that wants that version: the old image is not the zone's any more, whatever the zone is now.  A record that is
+ * gone, or is a secondary's already, is left alone.  false: the record could not be written (it still has the old image: the caller has this made again). */
+bool db_store_secondary_done(const char *view, const char *zone, const db_stamp_t *want) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  char name[DBS_NAME_MAX];
+  size_t nlen;
+  if (!st || !store_name(zone, name, sizeof(name), &nlen)) return true;
+  int r = 0;
+  rec_lock();
+  store_zone_t z;
+  store_read_lock();
+  const int vid = store_view_id(st, view);
+  uint32_t zid = vid >= 0 ? store_find(st, (uint16_t)vid, name, nlen) : STORE_NONE;
+  if (zid != STORE_NONE) r = store_zone_get(st, zid, &z);
+  store_read_unlock();
+  if (zid != STORE_NONE && r == 0 && !(z.flags & STORE_F_NONSTORE)) {
+    const bool same = z.stamp_gen == want->gen && z.stamp_time == want->time;
+    store_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.source_id = z.source_id;
+    m.source = z.source;
+    m.stamp_gen = z.stamp_gen;
+    m.stamp_time = z.stamp_time;
+    m.flags = same ? STORE_F_NONSTORE : 0;
+    r = store_set_known(st, (uint16_t)vid, name, nlen, &m, &zid);
+    if (r >= 0) {
+      rc_lock();
+      if (same) (void)bits_set(&RC.np_done, zid);           /* (its settings have just been read: the scan does not ask for them once more) */
+      else bits_clear(&RC.np_done, zid);
+      rc_unlock();
+    }
+  }
+  rec_unlock();
+  if (r < 0 && r != -ENOENT) note_error("the record of a primary that became a secondary", zone, r);
+  return r >= 0 || r == -ENOENT;
 }
 
 static bool recon_status_cb(store_recon_t *o) {

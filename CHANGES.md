@@ -566,6 +566,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   instead, and a secondary read as `BGLOAD` was offered to the eviction first. The list is now made from the kind of the zone (a secondary or a catalog member), the
   tick flag is gone, and a build-time check makes sure no two flags of an element share a bit. A primary that was out of memory and comes back as a secondary (its
   type changed in the database meanwhile) now enters the list at the next delta; before, it waited for some later full rebuild.
+- **A database primary that was not in memory stopped answering when it became a secondary** (#TBD): with the zone store, a zone whose `domains.type` changed from
+  NATIVE / MASTER to SLAVE while it was only in the store was REFUSED (or got the NXDOMAIN of a zone above it) until the loader had sent its new settings, and was not
+  answered after that until its first transfer; with the masters down that had no end, also after a restart. The zone now goes on answering with its data as a primary until the
+  secondary has a copy of it, and the secondary answers with that copy until its first transfer, also after a restart. Settings that cannot be used (no masters, an unknown key)
+  leave the zone the primary it was. Settings that arrive after the type was changed back, or after the zone was deleted, no longer make a secondary.
 - **A query could find no zone at the moment a database primary became a secondary** (#461): with the zone store, a primary that is in memory and whose type changes in
   the database (`MASTER` to `SLAVE`, or to a catalog consumer) is replaced by a new element. A lookup asks the index of the heap zones first and the zones of the store after it,
   and the old element left the second place right after the new one was published in the first. A query between the two steps found the zone in neither, and got no answer or

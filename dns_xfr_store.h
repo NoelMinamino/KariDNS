@@ -67,6 +67,7 @@ bool xfr_store_db_restore(struct zone_db_entry_s *e);
 /* round 3 (P1-B): the copy of the primary's data that a database secondary starts with after a type change is stored as its copy (XFR_SF_ANY_SERIAL), after the commit (the ingest
  * thread); no store: nothing */
 void xfr_store_db_handover(struct zone_db_entry_s *e);
+void xfr_store_db_handover_claimed(struct zone_db_entry_s *e);      /* ... the caller holds is_transferring of the entry, and keeps it */
 
 /* ---- the control channel ---- */
 /* zonestatus of a secondary: the `Store:` and `Last-refresh` lines (and `Expired:` when it is) appended to out (a NUL-terminated text); the length written */

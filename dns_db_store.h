@@ -226,6 +226,10 @@ void db_store_signer_commit(const char *view, const char *zone);
 /* after a body was dropped (installed = NULL), or installed for the stamp `installed`: the zone is wanted (its record is KNOWN or STALE and not refused; for an installed body only when the record has another stamp
  * than the body was asked for), and the scan of the wanted bodies has to ask for it again */
 bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *installed);
+/* a stored primary becomes a secondary: the zone is brought into memory for the copy of its data (1: it is, 0: there is no data, -1: not now), and, once the secondary is registered and its copy is stored, the
+ * record becomes the memory of a secondary (false: it could not be written) */
+int db_store_bring(const char *view, const char *zone);
+bool db_store_secondary_done(const char *view, const char *zone, const db_stamp_t *want);
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
 extern void (*db_store_test_commit_hook)(int where, const char *zone);

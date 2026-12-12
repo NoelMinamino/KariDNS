@@ -112,6 +112,7 @@ extern _Atomic uint64_t db_ingest_test_warm_scan_hot;   /* review B2: the part o
 extern _Atomic uint64_t db_ingest_test_warm_scan;    /* round 3 ingest-stream#1 and review M2: the items of the warm list its takes looked at or moved besides the one taken */
 struct zone_db_entry_s;
 extern void (*_Atomic db_ingest_test_handover_hook)(struct zone_db_entry_s *old);   /* round 3 EXTRA-1: called between the copy of a primary's data and the commit of the secondary */
+extern void (*_Atomic db_ingest_test_handover_done_hook)(struct zone_db_entry_s *ne);   /* called after the commit of the secondary and the write of its copy, before the record of the stored primary is changed (no lock held) */
 extern _Atomic uint64_t db_ingest_test_handover_busy;    /* round 3 EXTRA-1: the commits of a secondary that the old entry refused for now (DBREG_COMMIT_BUSY) */
 #endif
 

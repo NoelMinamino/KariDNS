@@ -153,6 +153,8 @@ typedef struct ing_job {
   bool iv_valid;                         /* a fetch of the whole zone: the version the directory had when the request was made (the zone is not installed if it has another by now) */
   int64_t iv_sid;
   uint32_t iv_serial;
+  bool sec;                              /* the body of a secondary that a record of a primary asked for (iv_st_valid): the zone was a primary, or its record is not made yet */
+  bool sec_again;                        /* ... it could not be used now (no memory, the primary is being changed, the record could not be written): asked for again after a pause */
   bool sig_held;                         /* 0.7 signer-wait: the body was dropped and the record held for the signer (db_store_fetch_hold()): a reload request says so */
   bool iv_st_valid;                      /* 0.7 WP7b: the stamp of the store's record when the request was made: a body for another stamp (the database changed again, or the zone is gone) is dropped */
   uint64_t iv_st_gen, iv_st_time;
@@ -182,6 +184,7 @@ typedef struct {
   uint64_t st_gen, st_time;
   bool bulk;                             /* asked for by the background fetch of the wanted bodies (the scan of the store), not by a query */
   bool nonstore;                         /* ... a secondary or catalog zone (it has a record that only remembers it) */
+  bool sec_again;                        /* ing_job_t.sec_again, or the settings of the new secondary were refused: asked for again after a pause */
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
   bool busy;                             /* the loader answered "busy" (KDB_FETCH_BUSY_REASON): overload, not a failure of the zone: the queries that wait are dropped, not answered SERVFAIL (0.7) */
   bool timedout;                         /* (review #279, 2) the loader did not answer in time (fetch_expire()): not a read that failed, counted apart (dd_tmo) */
@@ -1212,7 +1215,7 @@ static void consumer_members(zone_db_entry_t *e, const char *view);
  * With the store the copy is stored as the secondary's (xfr_store_db_handover() after the commit, XFR_SF_ANY_SERIAL), so that a restart before the first transfer answers from it
  * too.  The copy is made under old's writer lock; dbreg_commit_handover() refuses the commit when an UPDATE published another version of old after it.  Returns the publication order of the version of old that was copied (review L4: not its address, which a freed
  * version's successor can take again; 0: none: no data, no SOA, no memory, old taken out of memory). */
-static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
+static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old, bool *nomem) {
   pthread_mutex_lock(&old->writer_lock);
   const zone_version_t *cv = old->evicted ? NULL : atomic_load_explicit(&old->rcu.active, memory_order_acquire);
   const zone_image_t *img = cv ? cv->image : NULL;
@@ -1221,9 +1224,11 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
   memset(&nums, 0, sizeof(nums));
   const uint32_t soa = img && img->n_rrs > 0 ? zone_image_apex_soa(img) : ZONE_IMAGE_NONE;
   void *copy = NULL;
-  if (soa != ZONE_IMAGE_NONE && zone_image_soa(img, soa, NULL, 0, NULL, 0, &nums) == 0 && (copy = malloc(img->total_size)) != NULL) memcpy(copy, img, img->total_size);
+  const bool nums_ok = soa != ZONE_IMAGE_NONE && zone_image_soa(img, soa, NULL, 0, NULL, 0, &nums) == 0;
+  if (nums_ok && (copy = malloc(img->total_size)) != NULL) memcpy(copy, img, img->total_size);
   const size_t len = copy ? img->total_size : 0;
   const bool had_data = img && img->n_rrs > 0;
+  bool oom = had_data && !copy && nums_ok;
   pthread_mutex_unlock(&old->writer_lock);
   /* (review L7) the copy is held to what a restart holds a stored copy of the secondary to (dns_xfr_store.c restore_do()): the rules of the zone and of every source, then the limits of the
    * secondary as the configuration has them now (a primary may be bigger than max-records of a secondary).  One that fails is not kept: the zone answers when the first transfer is done, and
@@ -1235,6 +1240,7 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
     int gr = zone_image_check_policy(copy, len, &pol, refused, sizeof(refused));
     if (gr == 0) gr = zone_limits_gate_image(ne, ci, "the data of the primary the zone was");       /* (logged by it) */
     if (gr != 0) {
+      oom = gr == -2;
       if (!refused[0]) snprintf(refused, sizeof(refused), "%s", gr == -2 ? "out of memory checking the limits" : "over a limit of the configuration");
       free(copy);
       copy = NULL;
@@ -1242,6 +1248,11 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
   }
   zone_version_t *ver = copy ? zone_version_new_ext((zone_image_t *)copy, dns_alloc_size(copy, len), NULL, NULL) : NULL;      /* (the version frees the copy with free()) */
   if (!ver) {
+    if (nomem && (oom || copy)) {                        /* (the caller makes the change later: nothing is said about data that is not kept) */
+      free(copy);
+      *nomem = true;
+      return 0;
+    }
     free(copy);
     if (had_data)
       syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') becomes a secondary: its data as a primary could not be kept (%s); it answers when the first transfer is done", ne->domain,
@@ -1280,9 +1291,27 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
 #define HANDOVER_TRIES 50                                 /* (round 3 EXTRA-1: an UPDATE of the old entry between the copy and the commit: copied again, 2 ms apart, then the loader sends it again) */
 #ifdef KARIDNS_UNIT_TEST
 void (*_Atomic db_ingest_test_handover_hook)(zone_db_entry_t *old);
+void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);
 _Atomic uint64_t db_ingest_test_handover_busy;
 #endif
+/* A primary that the store has becomes a secondary (j->sec): the record keeps its image and the zone goes on answering as the primary until the secondary is registered with a copy of its data
+ * (dns_db_store.c recon_decide_locked()).  Here, in this order: a zone that is not in memory is brought in (db_store_bring()); the copy; the commit, in one step with the writers of the stamp, so that settings that
+ * are not the ones the database has now (the type was changed back, the zone was deleted) make no secondary; the secondary's copy in the store; the record (db_store_secondary_done()).  is_transferring is held
+ * from before the commit to the end: a first transfer that was stored while the record still had the old image would be lost to that image at a restart.  What cannot be done now leaves the zone the primary it is, and
+ * the settings are asked for again (sec_again). */
+static void sec_not_now(ing_job_t *j, const char *why) {
+  j->sec_again = true;
+  job_reject(j, why);
+}
 static void job_execute_secondary(ing_job_t *j) {
+  const db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
+  if (j->sec) {
+    db_stamp_t now_st;
+    if (!db_store_zone_stamp(j->view_name, j->zone, &now_st, NULL) || now_st.gen != want.gen || now_st.time != want.time) {
+      j->status = KDB_ST_UNCHANGED;                      /* (dropped; a record that still wants a body is asked for again: fetch_complete()) */
+      return;
+    }
+  }
   zone_db_entry_t *entry = dbreg_lookup_entry(j->view_name, j->zone);
   zone_db_entry_t *prim = NULL;                           /* (round 3, EXTRA-1) the primary of the database that this secondary replaces, held while its data is copied */
   bool created = false, restored = false;
@@ -1292,7 +1321,17 @@ static void job_execute_secondary(ing_job_t *j) {
     /* the zone was a primary, or a SLAVE became a CONSUMER (or back): a new entry replaces it */
     if (entry->source != ZONE_SRC_DB || !entry->is_secondary || !oc || oc->is_catalog != (j->zkind == KDB_ZK_CATALOG)) entry = NULL;
   }
-  if (!entry && j->zkind == KDB_ZK_SECONDARY && (prim = dbreg_pin_entry(j->view_name, j->zone)) != NULL &&
+  if (!entry && j->zkind == KDB_ZK_SECONDARY) {
+    for (int t = 0; !(prim = dbreg_pin_entry(j->view_name, j->zone)) && j->sec; t++) {      /* (taken out of memory again before it was held: once more) */
+      const int b = t < 3 ? db_store_bring(j->view_name, j->zone) : -1;
+      if (b == 0) break;
+      if (b < 0) {
+        sec_not_now(j, "the zone, a primary until now, cannot be brought into memory now; it keeps serving as it was, and the change is made later");
+        return;
+      }
+    }
+  }
+  if (prim &&
       (prim->source != ZONE_SRC_DB || prim->is_secondary || prim->is_catalog_member || prim->kind != ZONE_KIND_PRIMARY)) {
     xfr_entry_release(prim);                              /* (a catalog consumer gets no copy: its members would come from the primary's data, round 3 decision) */
     prim = NULL;
@@ -1321,7 +1360,14 @@ again:
      * then and does nothing: M4 c) */
     zone_x_t *sx = zone_x_need(entry);
     if (sx) atomic_store_explicit(&sx->xfr_db_sid, j->source_id, memory_order_release);
-    if (created && prim) copied = handover_copy(entry, prim);     /* (round 3 EXTRA-1: the data of the primary, before a stored copy of an earlier life as a secondary) */
+    bool nomem = false;
+    if (created && prim) copied = handover_copy(entry, prim, j->sec ? &nomem : NULL);     /* (round 3 EXTRA-1: the data of the primary, before a stored copy of an earlier life as a secondary) */
+    if (nomem) {
+      free_zone_db_entry(entry);
+      xfr_entry_release(prim);
+      sec_not_now(j, "out of memory for the data of the primary the zone was; it keeps serving as it was, and the change is made later");
+      return;
+    }
 #ifdef KARIDNS_UNIT_TEST
     if (copied) {
       void (*h)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_handover_hook, memory_order_acquire);
@@ -1331,8 +1377,25 @@ again:
     if (created && !copied && sx && xfr_store_active()) restored = xfr_store_db_restore(entry);
   }
   bool shadowed = false;
+  const bool claim = j->sec && created;
+  if (claim) {                                           /* (held for what follows the commit; nobody else has the entry yet) */
+    xfr_entry_hold(entry);
+    atomic_store_explicit(&entry->is_transferring, true, memory_order_release);
+  }
+  if (j->sec && db_store_commit_begin(j->view_name, j->zone, &want) != DBC_OK) {
+    db_store_commit_end();
+    if (claim) {
+      xfr_entry_release(entry);
+      free_zone_db_entry(entry);                         /* never registered */
+    }
+    if (prim) xfr_entry_release(prim);
+    j->status = KDB_ST_UNCHANGED;
+    return;
+  }
   const int cr = copied ? dbreg_commit_handover(j->view_name, j->zone, entry, j->source_id, j->serial, j->digest, &shadowed, prim, copied)
                         : dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed);
+  if (j->sec) db_store_commit_end();
+  if (claim && cr != 0) xfr_entry_release(entry);        /* (it is freed below) */
   if (cr == DBREG_COMMIT_BUSY && created) {
 #ifdef KARIDNS_UNIT_TEST
     atomic_fetch_add_explicit(&db_ingest_test_handover_busy, 1, memory_order_relaxed);
@@ -1349,6 +1412,7 @@ again:
     /* (no verdict on the zone, as KEPT in job_execute(): the registry and the record are not told, the zone it replaces keeps serving; the loader sends it again: tag 7) */
     if (prim) xfr_entry_release(prim);
     j->again_err = EAGAIN;
+    j->sec_again = j->sec;
     job_reject(j, "the zone it replaces is being changed (an UPDATE); the zone keeps serving as it was, and the loader sends it again");
     return;
   }
@@ -1358,7 +1422,18 @@ again:
     goto rejected;
   }
   if (prim) xfr_entry_release(prim);
-  if (copied) {                                          /* (P1-B: registered now, the copy is the secondary's: kept in the store when there is one; held while it is written) */
+  if (j->sec) {
+    if (copied) xfr_store_db_handover_claimed(entry);
+#ifdef KARIDNS_UNIT_TEST
+    void (*dh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_handover_done_hook, memory_order_acquire);
+    if (dh && claim) dh(entry);
+#endif
+    if (!db_store_secondary_done(j->view_name, j->zone, &want)) j->sec_again = true;
+    if (claim) {
+      atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
+      xfr_entry_release(entry);
+    }
+  } else if (copied) {                                   /* (P1-B: registered now, the copy is the secondary's: kept in the store when there is one; held while it is written) */
     zone_db_entry_t *he = dbreg_pin_entry(j->view_name, j->zone);
     if (he == entry) xfr_store_db_handover(he);
     if (he) xfr_entry_release(he);
@@ -1368,6 +1443,7 @@ again:
   return;
 rejected:
   if (prim) xfr_entry_release(prim);
+  if (j->oom) j->sec_again = j->sec;
   (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
@@ -4459,6 +4535,14 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     const db_stamp_t inst = { done.st_gen, done.st_time };
     if (db_store_wanted_again(done.view_name, done.zone, done.dropped ? NULL : &inst)) bulk_kick(g);
   }
+  if (done.sec_again && g->store_proto && dbdir()) {     /* a primary that is to become a secondary and could not now: asked for again after the pause of a round with failures, also when the scan is over already */
+    if (!g->bg_on) {
+      bulk_kick(g);
+      g->bg_retry_ms = dns_mono_ms() + 5000;
+    } else if (ok || !done.bulk) {                       /* (a body of the scan that failed is counted above) */
+      g->bg_fail++;
+    }
+  }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
     const db_stamp_t want = { done.st_gen, done.st_time };
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &want : NULL);
@@ -4531,10 +4615,8 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   snprintf(r->view_name, sizeof(r->view_name), "%s", view_name);
   snprintf(r->zone, sizeof(r->zone), "%s", zone);
   r->zh = dns_name_hash_ci(r->zone);
-  if (!nonstore) {
-    r->v_valid = dbreg_zone_version(view_name, zone, &r->v_sid, &r->v_serial);
-    freq_stamp(r, view_name, zone);
-  }
+  if (!nonstore) r->v_valid = dbreg_zone_version(view_name, zone, &r->v_sid, &r->v_serial);
+  freq_stamp(r, view_name, zone);                        /* (a secondary too: a stored primary that becomes one has a record with a stamp; the record of a secondary has none to match) */
   g->nfreq++;
   atomic_store_explicit(&g_fq_inflight, g->nfreq, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_fetch_issued, 1, memory_order_relaxed);
@@ -4582,6 +4664,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     if (ok && !j->summary) g->since_retire++;
     if (r) {
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
+      r->sec_again = j->sec_again || (j->sec && j->skip);      /* (skip: its settings were refused, the zone stays the primary it is) */
       if (r->reqfetch) {                                 /* 0.7 WP7b: what became of the zone a reload asked for */
         g->rf_has = true;
         g->rf_id = r->id;
@@ -5298,6 +5381,7 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     j->iv_st_valid = true;
     j->iv_st_gen = r->st_gen;
     j->iv_st_time = r->st_time;
+    j->sec = zb->zone_kind == KDB_ZK_SECONDARY && dbdir() && db_store_name_ok(j->zone);      /* (a zone the store cannot name, the root zone, is a heap zone of any kind: its stamp is not of a record with an image) */
   }
   job_free(g->fcur);
   g->fcur = j;
