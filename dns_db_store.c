@@ -249,7 +249,7 @@ bad:
 /* ------------------------------------------------------------------------------------------------------------- */
 
 #define DBS_MAX_ATTACH_THREADS 32
-enum { ERRC_IMAGE = 0, ERRC_RECORD, ERRC_DELETE /* and the cursors */, ERRC_N };      /* the classes of the errors of the store that are logged apart (note_error()) */
+enum { ERRC_IMAGE = 0, ERRC_RECORD, ERRC_DELETE /* and the cursors */, ERRC_RENAME /* ren_delete() */, ERRC_N };      /* the classes of the errors of the store that are logged apart (note_error()) */
 enum { DBS_HOT_NONE = 0, DBS_HOT_RUNNING, DBS_HOT_DONE, DBS_HOT_LIMIT, DBS_HOT_OFF };      /* the state of the background attach of hot.list */
 #define HOT_THREADS_MAX 6                /* the threads of the hot list: 3/4 of the store threads, at most this many */
 /* (HOT_YIELD_US, HOT_NAP_US: dns_db_store.h) */
@@ -604,11 +604,8 @@ static inline bool rec_memory(uint16_t flags) { return (flags & (STORE_F_NONSTOR
 
 static void note_error(int errc, const char *what, const char *name, int rc) {
   atomic_fetch_add(&G.wt_errors, 1);
-  int64_t now = dns_mono_ns();
-  if (now - atomic_load_explicit(&G.last_err_log_ns[errc], memory_order_relaxed) > 60000000000ll) {         /* (at most one line a minute of each class: a full disk fails every zone, and the writes are made again) */
-    atomic_store_explicit(&G.last_err_log_ns[errc], now, memory_order_relaxed);
+  if (dns_said_once_per(&G.last_err_log_ns[errc], dns_mono_ns(), 60000000000ll))         /* (at most one line a minute of each class: a full disk fails every zone, and the writes are made again) */
     syslog(LOG_ERR, "[Store] %s '%s' could not be written to the store: %s", what, name, strerror(rc < 0 ? -rc : rc));
-  }
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -3567,11 +3564,8 @@ static int reg_delete(const char *view, const char *name, int64_t sid) {
 static bool ren_delete(const char *view, const char *old, int64_t sid) {
   if (reg_delete(view, old, sid) >= 0) return true;
   atomic_fetch_add(&G.wt_errors, 1);
-  const int64_t now = dns_mono_ns();
-  if (now - atomic_load_explicit(&G.last_err_log_ns[ERRC_DELETE], memory_order_relaxed) > 5000000000ll) {
-    atomic_store_explicit(&G.last_err_log_ns[ERRC_DELETE], now, memory_order_relaxed);
+  if (dns_said_once_per(&G.last_err_log_ns[ERRC_RENAME], dns_mono_ns(), 5000000000ll))
     syslog(LOG_ERR, "[Store] view '%s': the old name '%s' of a renamed zone could not be deleted; it stays, the entry fails and the next pass renames the zone again", view, old);
-  }
   return false;
 }
 
@@ -4982,14 +4976,15 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
  * db_recon_unhold(), and for all zones when the configuration changes, a pass begins or a loader connects (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
  * STORE_NONE. */
 static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() */
-uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want) {
-  uint32_t zid = STORE_NONE;
-  if (db_store_commit_begin(view, zone, want) == DBC_OK) {
+int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, uint32_t *zid) {
+  *zid = STORE_NONE;
+  const int gd = db_store_commit_begin(view, zone, want);
+  if (gd == DBC_OK) {
     store_zone_t z;
     if (ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) {
       rc_lock();
       if (bits_set(&RC.sec_hold, z.zid)) {
-        zid = z.zid;
+        *zid = z.zid;
         atomic_store_explicit(&g_hold_any, true, memory_order_relaxed);
       }
       rc_unlock();
@@ -4998,14 +4993,14 @@ uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *wan
       const int i = un_find_locked(view, 0, zone);
       if (i >= 0) {
         RC.un[i].held = RC.un[i].done = true;
-        zid = UN_ZID_BASE + RC.un[i].id;
+        *zid = UN_ZID_BASE + RC.un[i].id;
         atomic_store_explicit(&g_hold_any, true, memory_order_relaxed);
       }
       rc_unlock();
     }
   }
   db_store_commit_end();
-  return zid;
+  return gd;
 }
 /* the entry of a zone the store cannot name, by its pseudo zone id (NULL: none); under RC.mu */
 static un_zone_t *un_by_zid_locked(uint32_t zid) {

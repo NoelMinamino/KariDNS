@@ -1777,6 +1777,7 @@ void dbreg_staged_free(zdir_elem_t *z);
 /* 0.7 fix 8: the zones of the attach table with their scores (score << 32 | zone id), for hot.list; the registry lock is taken for the walk */
 size_t dbreg_hot_collect(uint64_t *out, size_t cap);
 zone_db_entry_t *dbreg_pin_entry(const char *view, const char *zone);
+void dbreg_keep_in_memory(const char *view, const char *zone);      /* the entry the zone has is the only data that can be served: it is not taken out of memory while it is the zone's */
 enum { DBREG_EVICT_OTHER = 0, DBREG_EVICT_LIMIT, DBREG_EVICT_ROOM };
 void dbreg_set_evict_hook(void (*cb)(int reason));
 bool dbreg_apply_summary(const char *view, const char *zone, int64_t source_id, uint32_t serial, bool has_timers, uint32_t refresh,

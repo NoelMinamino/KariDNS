@@ -186,7 +186,7 @@ void db_recon_scan_retry(uint32_t zid);
 typedef struct { uint64_t gen, time; bool np; } db_stamp_t;
 static inline bool db_store_stamp_same(const db_stamp_t *a, const db_stamp_t *b) { return a->gen == b->gen && a->time == b->time && a->np == b->np; }
 /* a zone whose settings were refused, or whose request failed and is made again at a time of its own: passed over by the scan until its record changes or it is let go */
-uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want);
+int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, uint32_t *zid);      /* DBC_OK: held, as *zid (STORE_NONE: no memory for it); else the zone is gone or wants something else now */
 bool db_recon_held(uint32_t zid);
 void db_recon_unhold(uint32_t zid);
 void db_recon_unhold_zone(const char *view, const char *zone);

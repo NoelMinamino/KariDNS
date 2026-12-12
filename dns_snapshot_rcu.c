@@ -5273,6 +5273,17 @@ zone_db_entry_t *dbreg_pin_entry(const char *view, const char *zone) {
     return e;
 }
 
+void dbreg_keep_in_memory(const char *view, const char *zone) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    dbreg_view_t *rv = dbreg_view_get(view, false);
+    dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
+    if (z && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) {      /* (an element of the heap directory is not taken out) */
+        z->flags |= ZDIR_F_PIN;
+        pin_charge_set_locked(z, zdir_entry(z));
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
 static _Atomic(void (*)(int)) g_evict_hook;
 void dbreg_set_evict_hook(void (*cb)(int reason)) { atomic_store_explicit(&g_evict_hook, cb, memory_order_release); }
 static _Thread_local int t_evict_reason;      /* DBREG_EVICT_*: why the thread that is evicting does it (set by the cache round and by room on demand) */

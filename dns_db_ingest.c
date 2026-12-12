@@ -1452,7 +1452,7 @@ again:
   }
   const int cr = copied ? dbreg_commit_handover(j->view_name, j->zone, entry, j->source_id, j->serial, j->digest, &shadowed, prim, copied)
                         : dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed);
-  if (cr != 0 && marked) (void)db_store_handover_undo(j->view_name, j->zone, want->np);
+  if (cr != 0 && marked && !db_store_handover_undo(j->view_name, j->zone, want->np)) dbreg_keep_in_memory(j->view_name, j->zone);      /* (no query finds the record of the primary: its entry answers until the change is made) */
   if (cr == 0 && want && j->zkind == KDB_ZK_CATALOG) (void)db_store_handover_done(j->view_name, j->zone);      /* (a consumer has no use for the data of the primary; a write that fails: the next refresh, or the entry of the change) */
   if (want) db_store_commit_end();
   if (claim && cr != 0) xfr_entry_release(entry);        /* (it is freed below) */
@@ -3542,15 +3542,15 @@ static void again_run(ing_t *g) {
     g_again.done++;
     logev_post(LOGC_DATABASE, 1, NULL, 0, "[Store] zone '%s' (view '%s'), serial %u: the store has the version now, %u write(s) after the first", it->zone, it->view, it->serial, it->tries + 1u);
     if (!dbreg_lookup_entry(it->view, it->zone)) (void)db_store_bring(it->view, it->zone, false);      /* (it was in memory, and is again; not now: the next query attaches it) */
-    if (g_again.over) {
-      g_again.over = false;
-      bulk_kick(g);
-    }
   }
   free(it->view);
   const uint32_t last = --g_again.n;
   if (b != last) g_again.a[b] = g_again.a[last];
   g_again.due = next;
+  if (g_again.over && (rc == DBREG_AGAIN_DONE || last == 0)) {      /* (a write worked, or none is waited for) */
+    g_again.over = false;
+    bulk_kick(g);
+  }
   if (last == 0) {
     if (g_again.said) syslog(LOG_NOTICE, "[Store] no zone waits for the store any more: %llu version(s) that it could not take before were written", (unsigned long long)g_again.done);
     g_again.said = false;
@@ -4897,19 +4897,21 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
       if (done.nonstore && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);
     }
   }
+  bool waits = false;                                    /* (asked for at its time, or not before something changes: no scan for it) */
   if (done.mode == KDB_FETCH_FULL && done.st_valid && g->store_proto && dbdir()) {
     /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
      * round again (bg_fail).  Anything else lets the zone go. */
     const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
-      const uint32_t hz = db_recon_hold(done.view_name, done.zone, &done.st);
-      if (hz == STORE_NONE && db_store_wanted_again(done.view_name, done.zone, &done.st, NULL)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
-      else if (later) later_put(g, &done, hz);
+      uint32_t hz;
+      waits = db_recon_hold(done.view_name, done.zone, &done.st, &hz) == DBC_OK;
+      if (waits && later) later_put(g, &done, hz);
+      if (!waits && !done.dropped && db_store_wanted_again(done.view_name, done.zone, &done.st, NULL)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
     } else if (ok || done.loader_failed) {
       db_recon_unhold_zone(done.view_name, done.zone);
     }
   }
-  if ((done.dropped || (ok && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
+  if (!waits && (done.dropped || (ok && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
     /* 0.7 M6: the body was dropped (job_execute(): it was for another stamp than the record has now, or the zone was changed since).  The scan of the wanted bodies skipped the zone while this fetch was in
      * flight, and nothing else would ask for it again: the record would stay STALE (or KNOWN) and the old image would be served for ever.  A record that is still wanted starts the scan again.  The same for a body that was installed while the database changed the zone again (the ingest thread recorded the new stamp after the install, db_store_commit_begin()):
      * the record has another stamp than the body was asked for, and the scan skipped the zone for the same reason. */
