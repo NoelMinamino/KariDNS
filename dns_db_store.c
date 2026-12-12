@@ -3440,7 +3440,7 @@ static struct {
   int64_t t0_ns;
   /* the secondary and catalog records that the scan has asked for since the start (the zone loads once a run unless it changes) */
   bits_t np_done;
-  bits_t sec_hold;                 /* the primaries that are to become secondaries and whose settings were refused, or are asked for at a time of their own (db_recon_hold()): the scan passes them over */
+  bits_t sec_hold;                 /* the zones whose settings were refused, or whose body or settings could not be had and are asked for at a time of their own (db_recon_hold()): the scan passes them over */
   /* signer-wait: the records held for the signer (DBR_HELD) since the loader connected (db_recon_held_reset()) */
   bits_t sig_held;
   /* 0.7 signer-wait: the records whose body a forced entry asked for (a reload of the zone with `force`, an entry of `reload -force`): the operator wants the version as it is, so the fetch of it
@@ -4963,7 +4963,7 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
   return (r.state == STORE_STATE_KNOWN || (r.flags & STORE_F_STALE)) && !(r.flags & STORE_F_REJECTED_NEW);
 }
 
-/* the settings of a primary that is to become a secondary were refused, or cannot be used now: the scan does not ask for them.  The bit goes when the record changes (recon_decide_locked()), with
+/* the settings of a zone were refused, or it cannot be had or used now: the scan does not ask for them.  The bit goes when the record changes (recon_decide_locked()), with
  * db_recon_unhold(), and for all zones when the configuration changes, a pass begins or a loader connects (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
  * STORE_NONE. */
 static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() */
@@ -4997,9 +4997,18 @@ bool db_recon_held(uint32_t zid) {
 bool db_recon_unhold_all(void) {
   if (!atomic_exchange_explicit(&g_hold_any, false, memory_order_relaxed)) return false;
   rc_lock();
+  for (size_t w = 0; w < RC.sec_hold.nw && w < RC.np_done.nw; w++) RC.np_done.w[w] &= ~RC.sec_hold.w[w];      /* (a secondary is asked for once a run: those that were held are asked for again) */
   if (RC.sec_hold.w) memset(RC.sec_hold.w, 0, RC.sec_hold.nw * sizeof(*RC.sec_hold.w));
   rc_unlock();
   return true;
+}
+
+/* is a body (or the settings) of the zone wanted whatever the scan has passed: no verdict on it, and no hold of the signer */
+bool db_store_wanted(const char *view, const char *zone) {
+  store_zone_t z;
+  if (!ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) return false;
+  if (z.flags & STORE_F_NONSTORE) return true;
+  return (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_STALE)) && !(z.flags & (STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD));
 }
 
 /* ---- a stored primary of the database becomes a secondary: the order of the writes ----

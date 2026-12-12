@@ -187,7 +187,7 @@ typedef struct {
   bool st_np;                            /* ... it is the record of a secondary or catalog zone (its settings are asked for) */
   bool bulk;                             /* asked for by the background fetch of the wanted bodies (the scan of the store), not by a query */
   bool nonstore;                         /* ... a secondary or catalog zone (it has a record that only remembers it) */
-  uint8_t sec_res;                       /* what became of the settings of a primary that is to become a secondary: SECR_* */
+  uint8_t sec_res;                       /* what became of the settings, when they could not be used: SECR_* */
   bool later;                            /* ... asked for at its time (later_take()), after sec_tries tries */
   uint8_t sec_tries;
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
@@ -311,7 +311,7 @@ typedef struct {
   bool bg_on, bg_again;        /* the background fetch of the wanted bodies is going / must go through the store once more when it ends */
   uint32_t bg_zid;             /* ... the zone id it has reached */
   uint32_t bg_fail;            /* ... the bodies of this round that could not be brought */
-  struct ing_later *lt;        /* the primaries that could not become secondaries yet, each with the time it is asked for again: apart from the scan, which they neither keep going nor hold up */
+  struct ing_later *lt;        /* the zones whose request failed, or that could not become secondaries yet, each with the time it is asked for again: apart from the scan, which they neither keep going nor hold up */
   uint32_t lt_n, lt_cap;
   bool lt_has;                 /* ... the one fetch_issue() has in hand (g_lt_cur) */
   int64_t lt_over_ms;          /* ... the list is full: the scan looks for the others at this time (0: none) */
@@ -3253,7 +3253,7 @@ int64_t db_ingest_test_kick_pause(void) {
 }
 #endif
 
-/* ---- a primary that is to become a secondary, and could not now (sec_not_now()): asked for again after 1, 2, 4 ... 60 seconds.  The scan passes the zone over meanwhile (db_recon_hold()) ---- */
+/* ---- a primary that is to become a secondary and could not now (sec_not_now()), and a request that failed with no verdict on the zone (busy, no answer in time) when no scan is on that would make its round again: asked for again after 1, 2, 4 ... 60 seconds.  The scan passes the zone over meanwhile (db_recon_hold()) ---- */
 enum { SECR_NONE = 0, SECR_LATER, SECR_REFUSED /* not before the zone, the configuration or the loader changes */ };
 #define ING_LATER_MAX 4096
 #define ING_LATER_MS 1000
@@ -3295,6 +3295,7 @@ static void later_put(ing_t *g, const ing_freq_t *r, uint32_t zid) {
   it.at_ms = dns_mono_ms() + d;
   if (zid != STORE_NONE && later_push(g, &it)) return;
   db_recon_unhold(zid);                                  /* (no place: the scan finds it, at the longest pause) */
+  if (r->st_np) db_recon_scan_retry(zid);
   if (g->lt_over_ms == 0) g->lt_over_ms = dns_mono_ms() + ING_LATER_MAX_MS;
 }
 /* milliseconds to the next one, 0: now; -1: none */
@@ -3347,7 +3348,10 @@ static void bulk_put_back(ing_t *g, uint32_t zid, uint32_t back, bool np) {
   if (g->lt_has) {
     g->lt_has = false;
     g_lt_cur.at_ms = dns_mono_ms() + 100;
-    if (!later_push(g, &g_lt_cur)) db_recon_unhold(zid);
+    if (!later_push(g, &g_lt_cur)) {
+      db_recon_unhold(zid);
+      db_recon_scan_retry(zid);
+    }
     return;
   }
   g->bg_zid = back;
@@ -4325,7 +4329,7 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
 #define ING_BULK_LOOK 4096        /* records the scan looks at in one call */
 static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *back, bool *np, int64_t *sid) {
   g->lt_has = false;
-  if ((g->lt_n > 0 || g->lt_over_ms) && g->nbulk < atomic_load_explicit(&g_fill_max, memory_order_relaxed) && g->nfreq < ING_FETCH_MAX && later_take(g, q, zid, sid)) {
+  if ((g->lt_n > 0 || g->lt_over_ms) && g->nbulk < atomic_load_explicit(&g_fill_max, memory_order_relaxed) && g->nfreq < ING_FETCH_MAX && !db_store_full() && later_take(g, q, zid, sid)) {
     *back = g->bg_zid;
     *np = false;
     return true;
@@ -4702,13 +4706,14 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
       db_recon_note_fetch(DBR_FETCH_FAILED, 1);
       if (done.loader_failed) g->fs_fail++;              /* (review #279, 4, A: a read of the database that failed; a body the loader did not answer in time or answered busy is not one, it is the loader being behind) */
       if (!done.loader_failed && !done.later && done.sec_res == SECR_NONE) g->bg_fail++;             /* (a busy or lost loader: the round is made again; a zone the loader cannot read is marked refused below) */
-      if (done.nonstore && !done.loader_failed) db_recon_scan_retry(done.bzid);
+      if (done.nonstore && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);
     }
   }
   if (done.mode == KDB_FETCH_FULL && done.st_valid && g->store_proto && dbdir()) {
-    /* a primary that is to become a secondary: refused, or not now (a request at its time that the loader did not answer: also later).  Anything else lets the zone go. */
+    /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
+     * round again (bg_fail).  Anything else lets the zone go. */
     const db_stamp_t asked = { done.st_gen, done.st_time };
-    const bool later = done.sec_res == SECR_LATER || (done.later && !ok && !done.loader_failed && done.sec_res == SECR_NONE);
+    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || !done.bulk || !g->bg_on) && db_store_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
       const uint32_t hz = db_recon_hold(done.view_name, done.zone, &asked, done.st_np);
       if (hz == STORE_NONE && db_store_wanted_again(done.view_name, done.zone, &asked, &asked, done.st_np)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
@@ -4845,7 +4850,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     if (ok && !j->summary) g->since_retire++;
     if (r) {
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
-      if (j->sec_again || (j->sec && !ok)) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays the primary it is) */
+      if (j->sec_again || (!ok && (j->sec || j->iv_st_np || (j->skip && j->iv_st_valid)))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
       if (r->reqfetch) {                                 /* 0.7 WP7b: what became of the zone a reload asked for */
         g->rf_has = true;
         g->rf_id = r->id;
