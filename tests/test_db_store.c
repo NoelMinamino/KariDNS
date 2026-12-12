@@ -9422,14 +9422,15 @@ static void kc_start(const char *dir, const char *mode) {
     ch_init(&g_kfetch, g_kf[0], KDB_FROM_BACKEND);
     kdb_enc_init(&g_ke);
 }
+static bool g_kold;                                                      /* the loader does not speak the store protocol: it sends its zones in batches, as before 0.7 */
 static void kc_hello(void) {
     kdb_msg_t m;
     kdb_enc_begin(&g_ke, KDB_T_HELLO);
-    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE);
+    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE);
     kdb_enc_u32(&g_ke, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&g_ke);
     ch_send(g_ka[0], &g_ke);
-    CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
+    CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto == !g_kold);
     CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_DEBUG);
 }
 
@@ -11408,6 +11409,28 @@ static void kt_restarted(void) {
                   kc_str(a[i]), g_ktz[i].want, old[i], kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
 }
 
+/* phase 11: a loader that sends its zones in batches, and a zone the store has no record of: the write fails */
+static void kt_batch(void) {
+    kdb_msg_t m;
+    store_zone_t z;
+    g_kold = true;
+    kc_hello();
+    atomic_store(&g_kw_err, -EIO);
+    p_batch_begin(g_ka[0], &g_ke, 1, KDB_BATCH_DIFF, 0);
+    send_zone(g_ka[0], &g_ke, "bn.test.", 1, 0, 4001);
+    p_batch_end(g_ka[0], &g_ke, 1, 1, 0);
+    const bool got = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    snapshot_apply_db_delta();
+    const int a = kc_ask_after("bn.test.", 3000);
+    CHECK_MSG(got && atomic_load(&g_kw_tries) > 0 && !kc_rec("bn.test.", &z) && a == 81, "the batch: answered %d, %d write(s) failed, %s, %s (want 192.0.2.81): the case shows nothing", got,
+              atomic_load(&g_kw_tries), kc_recstr("bn.test."), kc_str(a));
+    const char *why = dbreg_test_evict_why("default", "bn.test.");
+    printf("    the write failed, no record: %s, taken out of memory: %s\n", kc_str(a), why ? why : "yes");
+    CHECK_MSG(why != NULL, "the only data of the zone was taken out of memory");
+    atomic_store(&g_kw_err, 0);
+    CHECK_MSG(kw_stored("bn.test.", 1, 20000), "20 s after the writes work again the zone is not in the store: %s", kc_recstr("bn.test."));
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -11429,6 +11452,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 8) kw_restarted();
     else if (phase == 9) kt_leave();
     else if (phase == 10) kt_restarted();
+    else if (phase == 11) kt_batch();
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -11653,10 +11677,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[7] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 } };      /* (the last: the write of a new primary fails, and a restart) */
-    for (int part = 0; part < 7; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6) */
+    static const struct { int first, last; } ph_of[8] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 } };
+    for (int part = 0; part < 8; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
