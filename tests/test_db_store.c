@@ -9493,6 +9493,201 @@ static bool kc_reload_result(db_reload_result_t *rr) {
     return end && have;
 }
 
+/* the scan of the wanted bodies is over: nothing but a new reason makes it look at the store again.  false: it still runs after ms */
+static bool kc_scan_over(int ms) {
+    const int64_t end = mono_ms() + ms;
+    bool on = true;
+    while ((db_ingest_fill_scan(&on), on) && mono_ms() < end) kc_poll(20);
+    return !on;
+}
+/* the answer to a request: the loader is busy (overload, no verdict on the zone) */
+static void kc_send_busy(kc_req_t *r, int64_t sid) {
+    if (!r) return;
+    r->done = true;
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_str(&g_ke, 4, KDB_FETCH_BUSY_REASON); kdb_enc_u64(&g_ke, 5, r->id);
+    kdb_enc_end(&g_ke);
+    ch_send(g_kf[0], &g_ke);
+}
+/* ... a primary whose settings name masters, which the Backend refuses */
+static void kc_send_pri_bad(kc_req_t *r, int64_t sid, uint32_t serial) {
+    if (!r) return;
+    r->done = true;
+    zone_image_t *img = zone_img(r->name, serial);
+    zi_zone_msgs(&g_ke, 0, r->name, sid, serial, img, r->id, KC_MASTERS, NULL, 0, (int)serial);
+    zone_image_free(img);
+    ch_send(g_kf[0], &g_ke);
+}
+/* the zone answers with want (80 + serial % 4) within ms; *last: the last answer */
+static bool kc_until(const char *zone, int want, int ms, int *last) {
+    const int64_t end = mono_ms() + ms;
+    while ((*last = kc_ask_cold(zone)) != want && mono_ms() < end) {
+        snapshot_apply_db_delta();
+        usleep(10000);
+    }
+    return *last == want;
+}
+
+/* what is asked of the loader, and what becomes of an answer that comes late, once a zone is a secondary or a request has failed */
+static void kc_late_cases(void) {
+    store_zone_t z;
+    if (kc_case("native", "a secondary becomes a primary (SLAVE -> NATIVE): it answers with the data it has until the new body is here, and that is stored")) {
+        for (int i = 0; i < 2; i++) {                                    /* 0: no transfer has come yet, 1: one has */
+            const char *zn = i ? "na2.test." : "na1.test.";
+            const int have = i ? 83 : 81;
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_become(zn, s));
+            if (i) kc_transfer(zn, 3);
+            kc_rd_t rd;
+            kc_rd_start(&rd, zn, zn);
+            kc_pri(zn, s, 3);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the body of the primary was not asked for, %s", zn, kc_recstr(zn));
+            const int64_t end = mono_ms() + 500;
+            int a = have;
+            while (a == have && mono_ms() < end) {                       /* (a window between the change and the body) */
+                snapshot_apply_db_delta();
+                a = kc_ask(zn);
+                usleep(5000);
+            }
+            CHECK_MSG(a == have, "%s between the change and the body: %s (want 192.0.2.%d), %s", zn, kc_str(a), have, kc_recstr(zn));
+            kc_send_pri(r, s, 4);
+            int b;
+            const bool ok = kc_until(zn, 80, 10000, &b);
+            kc_rd_stop(&rd);
+            CHECK_MSG(ok && kc_secondary(zn) == 0, "%s with the new body: %s (want 192.0.2.80), entry %d (want 0)", zn, kc_str(b), kc_secondary(zn));
+            CHECK_MSG(atomic_load(&rd.bad) == 0 && atomic_load(&rd.dropped) == 0, "%s: %llu wrong answers (the first: %s), %llu without an answer", zn, (unsigned long long)atomic_load(&rd.bad),
+                      kc_str(atomic_load(&rd.first_bad)), (unsigned long long)atomic_load(&rd.dropped));
+            /* the new version is in the store: a restart with the database down has it, and nothing asks for it again */
+            bool st = false;
+            for (int k = 0; k < 300 && !st; k++) {
+                st = kc_rec(zn, &z) && z.state == STORE_STATE_STORED && z.serial == 4 && !(z.flags & (STORE_F_NONSTORE | STORE_F_STALE));
+                if (!st) usleep(10000);
+            }
+            CHECK_MSG(st, "%s: the new primary is not stored: %s (want STORED, serial 4)", zn, kc_recstr(zn));
+            const int n = kc_count(zn);
+            kc_other(i ? "nao2.test." : "nao1.test.", "after the change to a primary");
+            CHECK(kc_scan_over(10000));
+            kc_poll(300);
+            CHECK_MSG(kc_count(zn) == n, "%s: the body that is here was asked for again (%d time(s)) when another zone changed", zn, kc_count(zn) - n);
+        }
+    }
+    if (kc_case("failed", "a body that the loader was too busy for, or did not send in time, is asked for again when the scan is over too")) {
+        static const struct { const char *zone, *what; bool sec, tmo; } c[4] = {
+            { "fb1.test.", "a changed primary, busy", false, false }, { "fb2.test.", "a primary that becomes a secondary, busy", true, false },
+            { "fb3.test.", "a changed primary, no answer in time", false, true }, { "fb4.test.", "a primary that becomes a secondary, no answer in time", true, true } };
+        for (int i = 0; i < 4; i++) {
+            const int64_t s = kc_new(c[i].zone, 1), was = g_ing_fetch_timeout_ms;
+            CHECK(kc_scan_over(10000));
+            if (c[i].tmo) g_ing_fetch_timeout_ms = 2000;
+            kc_change(c[i].zone, s, KDB_CH_UPSERT, c[i].sec ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY, 2, false);
+            kc_req_t *r = kc_want(c[i].zone, 10000);
+            CHECK_MSG(r != NULL, "%s: the new version was not asked for", c[i].zone);
+            const bool over = kc_scan_over(1500);
+            const int n = kc_count(c[i].zone);
+            if (c[i].tmo) {
+                if (r) r->done = true;                                   /* (never answered) */
+            } else {
+                kc_send_busy(r, s);
+            }
+            kc_req_t *r2 = kc_want(c[i].zone, 20000);
+            g_ing_fetch_timeout_ms = was;
+            printf("    %s (%s): the scan was over before the failure %d, asked for again %d time(s)\n", c[i].zone, c[i].what, over, kc_count(c[i].zone) - n);
+            CHECK_MSG(over, "%s: the scan did not end while the request was on its way: the case shows nothing", c[i].zone);
+            CHECK_MSG(r2 != NULL, "%s (%s): not asked for again in 20 s, %s", c[i].zone, c[i].what, kc_recstr(c[i].zone));
+            if (!r2) continue;
+            int b;
+            if (c[i].sec) {
+                CHECK(kc_finish(c[i].zone, s, 20000));
+                b = kc_ask_after(c[i].zone, 3000);
+                CHECK_MSG(b == 81, "%s: %s (want 192.0.2.81)", c[i].zone, kc_str(b));
+            } else {
+                kc_send_pri(r2, s, 2);
+                CHECK_MSG(kc_until(c[i].zone, 82, 10000, &b), "%s: %s (want 192.0.2.82), %s", c[i].zone, kc_str(b), kc_recstr(c[i].zone));
+            }
+        }
+    }
+    if (kc_case("late-deleted", "a zone that is a secondary is deleted while its new settings are on their way: they do not bring it back")) {
+        const int64_t s = kc_new("ldl.test.", 1);
+        CHECK(kc_become("ldl.test.", s));
+        kc_transfer("ldl.test.", 3);
+        kc_sec("ldl.test.", s, 3);
+        kc_req_t *r = kc_want("ldl.test.", 10000);
+        CHECK_MSG(r != NULL, "the new settings were not asked for");
+        kc_change("ldl.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        const int k0 = kc_secondary("ldl.test."), a0 = kc_ask("ldl.test.");
+        CHECK_MSG(k0 == -1 && a0 == -5, "deleted: entry %d (want -1), %s (want REFUSED)", k0, kc_str(a0));
+        kc_send_sec(r, s, KC_MASTERS);
+        (void)kc_new("ldo.test.", 1);                                    /* (a body after it on the same stream: the settings have been worked on) */
+        snapshot_apply_db_delta();
+        const int k = kc_secondary("ldl.test."), a = kc_ask("ldl.test.");
+        CHECK_MSG(k == -1 && a == -5 && !kc_rec("ldl.test.", &z), "the late settings brought the deleted zone back: entry %d (want -1), %s (want REFUSED), %s", k, kc_str(a), kc_recstr("ldl.test."));
+    }
+    if (kc_case("late-changed", "a zone that is a secondary changes again (to a primary, or its settings) while its settings are on their way: the version of the database is asked for")) {
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "lc2.test." : "lc1.test.", *what = i ? "newer settings" : "a primary now";
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_become(zn, s));
+            kc_transfer(zn, 3);
+            kc_sec(zn, s, 3);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the new settings were not asked for", zn);
+            if (i) kc_sec(zn, s, 4);
+            else kc_pri(zn, s, 4);
+            CHECK(kc_scan_over(10000));
+            kc_send_sec(r, s, KC_MASTERS);                               /* (read before the second change) */
+            kc_req_t *r2 = kc_want(zn, 20000);
+            CHECK_MSG(r2 != NULL, "%s (%s): not asked for again in 20 s, entry %d, %s", zn, what, kc_secondary(zn), kc_recstr(zn));
+            const int a = kc_ask(zn);
+            CHECK_MSG(a == 83, "%s (%s) meanwhile: %s (want 192.0.2.83)", zn, what, kc_str(a));
+            if (!r2) continue;
+            if (i) {
+                kc_send_sec(r2, s, KC_MASTERS);
+            } else {
+                int b;
+                kc_send_pri(r2, s, 4);
+                CHECK_MSG(kc_until(zn, 80, 10000, &b) && kc_secondary(zn) == 0, "%s: %s (want 192.0.2.80), entry %d (want 0)", zn, kc_str(b), kc_secondary(zn));
+            }
+        }
+    }
+    if (kc_case("refused-pri", "the settings, or the body, of a changed primary are refused by the Backend: it goes on as it was, is not polled, and is asked for again when the configuration changes")) {
+        for (int i = 0; i < 2; i++) {                                    /* 0: the settings, 1: the image */
+            const char *zn = i ? "rp2.test." : "rp1.test.", *what = i ? "the body" : "the settings";
+            const int64_t s = kc_new(zn, 1);
+            kc_pri(zn, s, 2);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the new version was not asked for", zn);
+            const int n = kc_count(zn);
+            const int64_t end = mono_ms() + 13000;                       /* (a window: more than two pauses of a failed round, 5 s) */
+            bool on = true;
+            while (mono_ms() < end) {                                    /* (every request is answered the same: refused) */
+                if ((r = kc_open(zn)) != NULL) {
+                    if (i) {
+                        r->done = true;
+                        send_bad_zone(g_kf[0], &g_ke, zn, 2, r->id, s);
+                    } else {
+                        kc_send_pri_bad(r, s, 2);
+                    }
+                }
+                kc_poll(50);
+            }
+            (void)db_ingest_fill_scan(&on);
+            const int m = kc_count(zn) - n, a = kc_ask_cold(zn);
+            printf("    %s, %s refused: asked for again %d time(s) in 13 s, the scan of the store on %d, %s, %s\n", zn, what, m, on, kc_str(a), kc_recstr(zn));
+            CHECK_MSG(a == 81, "%s: %s (want 192.0.2.81)", zn, kc_str(a));
+            CHECK_MSG(m == 0 && !on, "%s: %s refused is polled: asked for again %d time(s) in 13 s, the scan of the store on %d", zn, what, m, on);
+            if (i) continue;                                             /* (an image is what it is, whatever the configuration says) */
+            db_ingest_config_changed();
+            kc_req_t *r2 = kc_want(zn, 10000);
+            CHECK_MSG(r2 != NULL, "%s: not asked for again after a new configuration", zn);
+            kc_send_pri(r2, s, 2);
+            int b;
+            CHECK_MSG(kc_until(zn, 82, 10000, &b), "%s with settings that can be used: %s (want 192.0.2.82)", zn, kc_str(b));
+        }
+    }
+}
+
 static void kc_cases(void) {
     store_zone_t z;
     if (kc_case("cold", "a zone out of memory, and one below another zone of the server, become secondaries; a pass goes by before the new settings come")) {
@@ -10017,16 +10212,77 @@ static void kl_restarted(void) {
                   kc_str(a[i]), g_kl[i].want, old[i], kc_recstr(g_kl[i].zone), (unsigned)kc_copy_serial(g_kl[i].zone));
 }
 
+/* phases 5 and 6: a secondary becomes a primary and the process ends, before the new body or after it.  After the restart, with no loader, the zone answers with the newest data of it that was stored */
+enum { KN_COPY = 0, KN_XFR, KN_REC, KN_BODY, KN_N };
+static const struct { const char *zone, *what; int want; } g_kn[KN_N] = {
+    { "n1.test.", "no transfer had come, the new body has not come", 81 },
+    { "n2.test.", "a transfer had come, the new body has not come", 83 },
+    { "n3.test.", "the same, and the record still had the image of the first primary", 83 },
+    { "n4.test.", "a transfer had come, the new body is here", 80 },
+};
+#define KN_SID(i) (3001 + (i))
+static void kn_leave(void) {
+    for (int i = 0; i < KN_N; i++) {
+        const char *zn = g_kn[i].zone;
+        CHECK(kc_new(zn, 1) == KN_SID(i));
+        if (i == KN_REC) atomic_store(&db_store_test_ho_fail[DBHO_DONE], 2);
+        CHECK_MSG(kc_become(zn, KN_SID(i)), "%s (%s): entry %d, %s", zn, g_kn[i].what, kc_secondary(zn), kc_recstr(zn));
+        if (i != KN_COPY) kc_transfer(zn, 3);
+        atomic_store(&db_store_test_ho_fail[DBHO_DONE], 0);
+        kc_pri(zn, KN_SID(i), 3);
+        kc_req_t *r = kc_want(zn, 10000);
+        CHECK_MSG(r != NULL, "%s (%s): the body of the primary was not asked for", zn, g_kn[i].what);
+        int a;
+        if (i == KN_BODY) kc_send_pri(r, KN_SID(i), 4);
+        CHECK_MSG(kc_until(zn, g_kn[i].want, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", zn, g_kn[i].what, kc_str(a), g_kn[i].want);
+    }
+    usleep(1000000);                                                     /* (the journal and the passes over the copies: what is left is what a server has that stops a second later) */
+    for (int i = 0; i < KN_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_kn[i].zone, g_kn[i].what, kc_recstr(g_kn[i].zone), (unsigned)kc_copy_serial(g_kn[i].zone));
+}
+static void kn_restarted(void) {
+    int a[KN_N] = { 0 };
+    bool other[KN_N] = { false };
+    const int64_t t0 = mono_ms();
+    for (int left = KN_N; left > 0 && mono_ms() - t0 < 10000;) {
+        left = 0;
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KN_N; i++) {
+            a[i] = kc_ask(g_kn[i].zone);
+            store_zone_t z;
+            if (a[i] == KC_DROP && kc_rec(g_kn[i].zone, &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE)) a[i] = kc_ask_cold(g_kn[i].zone);
+            other[i] |= a[i] >= 80 && a[i] != g_kn[i].want;
+            left += a[i] != g_kn[i].want;
+        }
+        if (left) usleep(10000);
+    }
+    for (int i = 0; i < KN_N; i++)
+        CHECK_MSG(a[i] == g_kn[i].want && !other[i], "%s, %s; after the restart: %s (want 192.0.2.%d), older data was served %d, %s, the copy serial %u", g_kn[i].zone, g_kn[i].what, kc_str(a[i]),
+                  g_kn[i].want, other[i], kc_recstr(g_kn[i].zone), (unsigned)kc_copy_serial(g_kn[i].zone));
+    /* the loader is back: the change is made */
+    kc_hello();
+    for (int i = 0; i < KN_BODY; i++) {
+        int b;
+        kc_send_pri(kc_want(g_kn[i].zone, 10000), KN_SID(i), 4);
+        CHECK_MSG(kc_until(g_kn[i].zone, 80, 10000, &b) && kc_secondary(g_kn[i].zone) == 0, "%s with the loader: %s (want 192.0.2.80), entry %d (want 0), %s", g_kn[i].zone, kc_str(b),
+                  kc_secondary(g_kn[i].zone), kc_recstr(g_kn[i].zone));
+    }
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
     if (phase == 4) atomic_store(&db_store_test_ho_fail[DBHO_UNDO], 1);   /* (the first write of the recovery fails: it is made again) */
     kc_start(dir, mode);
-    if (phase < 2 || phase == 3) kc_hello();
-    if (phase == 0) kc_cases();
+    if (phase < 2 || phase == 3 || phase == 5) kc_hello();
+    if (phase == 0) {
+        kc_cases();
+        kc_late_cases();
+    }
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
+    else if (phase == 5) kn_leave();
+    else if (phase == 6) kn_restarted();
     else kc_restarted();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     test_exit(g_failed ? 1 : 0);
@@ -10244,11 +10500,11 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[4] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 } };
-    for (int part = 0; part < 4; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4) */
+    static const struct { int first, last; } ph_of[5] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 } };
+    for (int part = 0; part < 5; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const bool lost = only && strcmp(only, "lost") == 0;             /* (`kind MODE lost`: part 3 alone) */
-        if (only && part != 2 && part != (lost ? 3 : 0)) continue;
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
         if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }

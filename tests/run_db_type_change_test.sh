@@ -9,6 +9,10 @@
 #   k1.par.test   the same below par.test, a zone of this server (it must not get the NXDOMAIN of par.test)
 #   r1.test       domains.master is NULL: the settings are refused, it goes on as the primary it was, also after a restart
 #   c2.test       its masters are up, with a smaller serial: the old data, then the masters'; after a restart the masters' data, never the old one again
+# And back, SLAVE -> NATIVE, then a restart with the database file moved away and every master down:
+#   c1.test       its new body cannot be read (no SOA): it goes on with the data it has, also after the restart
+#   c2.test       the same, and the data it has is the masters'
+#   k1.par.test   its new body was read: the new data, also after the restart
 # Needs root (the loader must be root-owned and runs as nobody).  SKIP otherwise, and when a program or the sqlite3 CLI is missing.  KARIDNS=./karidns-asan runs it on the ASan build.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -202,6 +206,34 @@ only c1.test "answers with its data after the restart" 192.0.2.60
 only k1.par.test "answers with its data after the restart" 192.0.2.60
 only r1.test "answers as the primary it was after the restart" 192.0.2.60
 only c2.test "answers with the masters' data after the restart, never with the old one" 192.0.2.61
+
+# ================================================================ 4. back to NATIVE, then a restart without the database
+echo "== 4. SLAVE -> NATIVE (c1.test and c2.test: no body can be read), then a restart with the database away"
+is_primary_rec() { ip_f=$(zkey "$1" flags); [ -n "$ip_f" ] && [ $((ip_f & 64)) -eq 0 ]; }     # is_primary_rec ZONE: its record is a primary's again
+sq "BEGIN; DELETE FROM records WHERE type = 'SOA' AND domain_id IN (SELECT id FROM domains WHERE name IN ('c1.test', 'c2.test'));
+    UPDATE records SET content = '192.0.2.62' WHERE name = 'www.k1.par.test' AND type = 'A';
+    UPDATE domains SET type = 'NATIVE', master = NULL WHERE name IN ('c1.test', 'c2.test', 'k1.par.test'); COMMIT;"
+for z in c1.test c2.test k1.par.test; do
+    within 20 is_primary_rec "$z" && pass "$z: the change to NATIVE is recorded" || { fail "$z: the change to NATIVE was not recorded in 20 s: $(zline "$z")"; slog "$z"; }
+done
+wait_look 192.0.2.62 k1.par.test 20 && pass "k1.par.test has the new body" || { fail "k1.par.test: $(look k1.par.test), want 192.0.2.62"; slog "k1.par.test"; }
+watch 4 c1.test c2.test k1.par.test
+only c1.test "answers with the data it has while the new body cannot be read" 192.0.2.60
+only c2.test "answers with the data it has while the new body cannot be read" 192.0.2.61
+only k1.par.test "answers with the new data" 192.0.2.62
+for z in c1.test c2.test k1.par.test; do echo "         $z before the restart: $(zline "$z")"; done
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+mv "$T/db/z.db" "$T/db/z.db.away"
+start_s
+wait_look 192.0.2.60 c1.test 8 || true
+wait_look 192.0.2.61 c2.test 8 || true
+wait_look 192.0.2.62 k1.par.test 8 || true
+watch 6 c1.test c2.test k1.par.test r1.test
+for z in c1.test c2.test k1.par.test; do echo "         $z after the restart: $(zline "$z")"; done
+only c1.test "answers with the data it had after the restart without the database" 192.0.2.60
+only c2.test "answers with the masters' data after the restart without the database" 192.0.2.61
+only k1.par.test "answers with its new data after the restart without the database" 192.0.2.62
+only r1.test "(a primary all the time) answers after the restart without the database" 192.0.2.60
 
 if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
 echo
