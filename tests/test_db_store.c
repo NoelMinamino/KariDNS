@@ -26,6 +26,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +79,37 @@ void *__wrap_calloc(size_t n, size_t sz) {
         return NULL;
     }
     return __real_calloc(n, sz);
+}
+
+/* The monotonic clock of a machine that has just started, for the thread that says so (nanoseconds since the start; 0: the clock as it is). */
+int __real_clock_gettime(clockid_t id, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts);
+static _Thread_local int64_t t_uptime_ns;
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    if (t_uptime_ns == 0 || id != CLOCK_MONOTONIC) return __real_clock_gettime(id, ts);
+    ts->tv_sec = (time_t)(t_uptime_ns / 1000000000LL);
+    ts->tv_nsec = (long)(t_uptime_ns % 1000000000LL);
+    return 0;
+}
+
+/* The log of this binary (it wins over the weak one of test_syslog_quiet.c, and writes the lines to standard error when KARIDNS_TEST_SYSLOG=1, as that does): the lines that have a text in them are counted. */
+static const char *_Atomic g_log_text;
+static _Atomic int g_log_lines;
+void syslog(int priority, const char *format, ...) {
+    char line[2048];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    const char *t = atomic_load(&g_log_text);
+    if (t && strstr(line, t)) atomic_fetch_add(&g_log_lines, 1);
+    const char *e = getenv("KARIDNS_TEST_SYSLOG");
+    if (e && strcmp(e, "1") == 0) fprintf(stderr, "syslog<%d>: %s\n", priority, line);
+}
+static void log_count(const char *text) {
+    atomic_store(&g_log_text, NULL);
+    atomic_store(&g_log_lines, 0);
+    atomic_store(&g_log_text, text);
 }
 
 /* ---------------------------------------------------------------- the loader's end of a stream */
@@ -9567,8 +9600,10 @@ static _Thread_local const char *t_kw_move;                              /* the 
 static int64_t g_kw_move_sid;
 static int g_kw_move_known;                                              /* ... and from then on so many records without an image cannot be written (of any thread: g_kw_known) */
 static _Atomic int g_kw_known;
+static _Thread_local bool t_kw_del;                                      /* the deletes of this thread fail */
 static int kw_fault(const char *op, uint32_t zid) {
     (void)zid;
+    if (t_kw_del && strcmp(op, "delete") == 0) return -EIO;
     if (t_kw_move && strcmp(op, "put") == 0) {
         const char *zn = t_kw_move;
         t_kw_move = NULL;
@@ -11178,7 +11213,49 @@ static const struct { const char *zone, *what; int want; } g_ktz[KT_N] = {
     { "t1.test.", "changed back during its first transfer, and the record could not be written", 83 },
     { "t2.test.", "a secondary without a copy, then a catalog consumer (0: anything but the old data)", 0 },
 };
+/* (in a process in which no write has failed yet) the first minute after the start of the machine: a write that fails is logged, at once, and every kind of failure by itself */
+static void kt_first_minute(void) {
+    int n[4];
+    bool made = false;
+    const int64_t s = kc_new("fm1.test.", 1), s2 = kc_new("fm2.test.", 1);
+    /* a record that cannot be written */
+    log_count("could not be written to the store");
+    t_uptime_ns = 10 * 1000000000LL;
+    atomic_store(&db_store_test_ho_fail[DBHO_OPEN], 1);
+    CHECK(!db_store_handover_open("default", "fm1.test.", &made) && atomic_load(&db_store_test_ho_fail[DBHO_OPEN]) == 0);
+    n[0] = atomic_load(&g_log_lines);
+    /* the old name of a renamed zone that cannot be deleted */
+    t_uptime_ns = 3 * 1000000000LL;
+    t_kw_del = true;
+    log_count("the old name");
+    (void)kc_move("fm3.test.", s, KDB_ZK_PRIMARY, 2);
+    n[1] = atomic_load(&g_log_lines);
+    t_uptime_ns = 100 * 1000000000LL;                                    /* (after the first minute) */
+    log_count("the old name");
+    (void)kc_move("fm3.test.", s, KDB_ZK_PRIMARY, 2);
+    n[2] = atomic_load(&g_log_lines);
+    /* ... and no word of the store about it; 20 seconds later the store cannot delete another zone, more than a minute after its last line */
+    t_uptime_ns = 300 * 1000000000LL;
+    atomic_store(&db_store_test_ren_delete_fail, 1);
+    (void)kc_move("fm3.test.", s, KDB_ZK_PRIMARY, 2);
+    CHECK(atomic_load(&db_store_test_ren_delete_fail) == 0);
+    t_uptime_ns = 320 * 1000000000LL;
+    log_count("the delete of zone");
+    CHECK(dbreg_delete("default", "fm2.test.", s2) < 0);
+    n[3] = atomic_load(&g_log_lines);
+    t_kw_del = false;
+    t_uptime_ns = 0;
+    log_count(NULL);
+    store_zone_t z;
+    CHECK_MSG(kc_rec("fm1.test.", &z) && kc_rec("fm2.test.", &z), "a delete that was to fail worked: fm1 %s, fm2 %s", kc_recstr("fm1.test."), kc_recstr("fm2.test."));
+    printf("    lines of the log: a record 10 s after the start %d, an old name after 3 s %d, after 100 s %d, a zone 20 s later %d\n", n[0], n[1], n[2], n[3]);
+    CHECK_MSG(n[0] == 1 && n[1] == 1, "a write that failed in the first minute after the start was not logged: the record %d, the old name %d (want 1 each)", n[0], n[1]);
+    CHECK_MSG(n[2] == 1, "the line about the old name is missing, for the store's own line about the same delete: %d (want 1)", n[2]);
+    CHECK_MSG(n[3] == 1, "a delete that failed was not logged, for a line about a renamed zone 20 s before: %d (want 1)", n[3]);
+}
+
 static void kt_leave(void) {
+    kt_first_minute();
     const int64_t s2 = kc_new(g_ktz[KT_CONS].zone, 1);
     atomic_store(&xfr_store_test_put_fail, 1);
     CHECK(kc_become(g_ktz[KT_CONS].zone, s2));
