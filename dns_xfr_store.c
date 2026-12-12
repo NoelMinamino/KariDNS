@@ -979,8 +979,10 @@ static bool db_copy_current(const dbvs_t *dv, uint32_t tag, const char *zone, co
   int64_t sid = 0;
   if (!view) return false;
   if (dbreg_db_secondary_of(view, zone, &cat, &sid)) return xfr_identity(cat ? XFR_K_DB_CONSUMER : XFR_K_DB_SLAVE, zone, view, NULL, sid) == s->identity;
-  if (dbreg_lookup_entry(view, zone)) return false;
-  return db_store_nonstore_sid(view, zone, &sid) && xfr_identity(s->kind, zone, view, NULL, sid) == s->identity;
+  /* (a primary whose body is not stored yet, or could not be: the copy is what a restart has, also when the primary is in memory) */
+  bool np = false;
+  if (!db_store_copy_sid(view, zone, &sid, &np) || (np && dbreg_lookup_entry(view, zone))) return false;
+  return xfr_identity(s->kind, zone, view, NULL, sid) == s->identity;
 }
 
 /* one record goes (the GC) */

@@ -275,8 +275,9 @@ void db_store_rx_stats(uint64_t *texts, uint64_t *bytes, uint64_t *capped);
 #if defined(KARIDNS_UNIT_TEST) || defined(KARIDNS_TEST_EVICT)
 extern int64_t db_store_test_rx_cap_ids;     /* the cap on the ids of received texts (-1: 1/8 of the ids); the test build (karidns-evict) takes it from KARIDNS_TEST_XFR_RX_CAP */
 #endif
-/* the domains.id of the reconcile's record of a secondary or catalog consumer (STORE_F_NONSTORE) of the database view; false: no such record */
-bool db_store_nonstore_sid(const char *view, const char *zone, int64_t *sid);
+/* the domains.id of a record of the database view that has no image to answer from, so that the secondary's copy does: that of a secondary or catalog consumer (STORE_F_NONSTORE, *np), or one without a body
+ * (KNOWN: a secondary that is to become a primary).  false: no such record */
+bool db_store_copy_sid(const char *view, const char *zone, int64_t *sid, bool *np);
 /* can the store name the zone in a database view (not the root, not longer than STORE_NAME_MAX)?  A name it cannot is a zone of the heap directory only (un_apply()): its copy is not kept (W12) */
 bool db_store_name_ok(const char *zone);
 

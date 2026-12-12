@@ -6112,7 +6112,8 @@ static bool xr_restore(const xr_job_t *q) {             /* true: the zone has it
   uint64_t identity = 0;
   if (!xfr_store_db_copy(q->view, q->zone, &kind, &settings, &identity)) return false;    /* (gone or made KNOWN meanwhile) */
   int64_t sid = 0;
-  if (!db_store_nonstore_sid(q->view, q->zone, &sid) || xfr_identity(kind, q->zone, q->view, NULL, sid) != identity) {
+  if (!db_store_copy_sid(q->view, q->zone, &sid, NULL) ||      /* (a record without an image: a secondary's, or of a secondary that is to become a primary and whose body is not stored yet) */
+      xfr_identity(kind, q->zone, q->view, NULL, sid) != identity) {
     xfr_store_db_copy_drop(q->view, q->zone, identity);
     g_xr_dropped++;
     return false;

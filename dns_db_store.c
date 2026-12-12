@@ -997,7 +997,7 @@ bool db_store_name_ok(const char *zone) {
   return zone && store_name(zone, n, sizeof(n), &len);
 }
 /* 4.4: the reconcile's memory of a secondary of the database view (recon_meta(): KNOWN, STORE_F_NONSTORE, the domains.id); the restore of a copy takes the domain id from it */
-bool db_store_nonstore_sid(const char *view, const char *zone, int64_t *sid) {
+bool db_store_copy_sid(const char *view, const char *zone, int64_t *sid, bool *np) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   char n[STORE_NAME_MAX + 2];
   size_t len;
@@ -1007,9 +1007,10 @@ bool db_store_nonstore_sid(const char *view, const char *zone, int64_t *sid) {
   store_zone_t z;
   store_read_lock();
   const uint32_t zid = store_find(st, (uint16_t)vid, n, len);
-  const bool ok = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && (z.flags & STORE_F_NONSTORE) && z.source_id != 0;
+  const bool ok = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && ((z.flags & STORE_F_NONSTORE) || z.state == STORE_STATE_KNOWN) && z.source_id != 0;
   store_read_unlock();
   if (ok && sid) *sid = z.source_id;
+  if (ok && np) *np = (z.flags & STORE_F_NONSTORE) != 0;
   return ok;
 }
 
@@ -5020,6 +5021,10 @@ bool db_store_wanted(const char *view, const char *zone) {
  *   P STORED + STORE_F_NONSTORE   (db_store_handover_open(), before the commit of the secondary) no query finds P, it keeps the image.  C is written: the copy of the primary's data, or the first transfer
  *                                 when that write failed.  A restart: with C, C is restored; without C, P is a primary again (db_store_handover_undo()) and its change is made again
  *   P KNOWN  + STORE_F_NONSTORE   (db_store_handover_done(), after a write of C that worked) the memory of a secondary.  A restart restores C
+ *
+ * And back (SLAVE -> NATIVE): P becomes KNOWN with no flag (recon_decide_locked()), and C stays: the secondary goes on answering, also after a restart (db_store_copy_sid()), until the body of the primary is in P.
+ * P STORED is the newer data then: the secondary leaves the registry with that commit (dbreg_commit_store()), and C goes (dns_xfr_store.c db_copy_current()).  So one rule for both ways: a restart answers from P
+ * when it is STORED without STORE_F_NONSTORE, else from C, and neither goes before the other is stored.
  *
  * A write that fails leaves the state before it: OPEN: no secondary is made; C: the next refresh writes it (its timers are in memory, no loader is needed); DONE: the write of C after it makes it again, and a restart does. */
 int db_store_handover_state(const char *view, const char *zone) {
