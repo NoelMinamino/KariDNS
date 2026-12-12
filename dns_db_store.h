@@ -245,6 +245,8 @@ int db_store_bring(const char *view, const char *zone, bool last);
 bool db_store_handover_open(const char *view, const char *zone, bool *made);
 bool db_store_handover_undo(const char *view, const char *zone);
 bool db_store_handover_done(const char *view, const char *zone);
+/* a transfer of e (domain id sid) was stored and the type was changed back meanwhile: the older image of the primary goes */
+bool db_store_handover_overtaken(const char *view, const char *zone, const struct zone_db_entry_s *e, int64_t sid);
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
 /* the writes of the record of a primary that becomes a secondary: so many of the next ones of a step fail (-EIO).  OPEN: the record is marked before the commit; DONE: it becomes the memory of a secondary; UNDO: it is a primary's again */

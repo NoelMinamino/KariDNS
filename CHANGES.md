@@ -578,13 +578,20 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   down had no data either. The copy now answers until the primary's records are in the store, and they are stored like those of any other primary.
 - **A new version of a database zone that the zone store could not write was never written again** (#TBD): after a write error or on a full store the version was served from
   memory, but it got into the store only when the zone changed again or after a restart, and a restart before that answered with the older data. It is written again now from memory,
-  without the loader, after 1 to 60 seconds and as soon as a full store has room. Until then one WARNING a minute at most says how many zones wait and why, and a NOTICE says when none
+  without the loader, after 1 to 60 seconds and as soon as a full store has room. At most 4096 zones wait so; any more are read from the database again once a write works. A zone that
+  waits is not taken out of memory, whatever `memory-limit` says. Until then one WARNING a minute at most says how many zones wait and why, and a NOTICE says when none
   does any more. The stored copy of a secondary that became a primary is kept until the primary is in the store, also when a transfer of the old secondary ends after the change (it
   was deleted then). When there was no memory to register the new primary after the store had taken it, the old secondary went on answering until a restart; it is replaced a second later.
 - **A changed database zone could keep its old data until it changed again** (#TBD): a zone was not asked for again when the loader was too busy or did not answer in time after
   the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
   configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the
   configuration or the zone changes. A secondary that was deleted from the database while its settings were on their way no longer comes back.
+- **An old stored copy of a database zone could come back** (#TBD): when a zone had been a secondary, then a primary, and became a secondary again, and the stored copy of its first time as
+  a secondary had not been deleted (the delete had failed, or had not been made yet), a restart, or a primary over the limits of a secondary, could bring that older data back. The
+  copy is now deleted before the change is made, and a delete that failed is made again. When no copies of secondaries can be stored at all, the record of the zone keeps the data it had
+  as a primary, and a restart answers with it.
+- **The store's errors hid each other in the log** (#TBD): one line a minute was said for all kinds of failed writes together, and it ended with "the zone is served from memory" also for
+  deletes and cursors. Images, records, and deletes with cursors now have a line a minute each.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone

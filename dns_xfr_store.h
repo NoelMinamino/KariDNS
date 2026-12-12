@@ -63,6 +63,12 @@ bool xfr_store_db_copy(const char *view, const char *zone, int *kind, uint32_t *
 /* what the `d` copy of (view, zone) has: the data of the primary the zone was (no transfer came since), or the data of a transfer (also a copy that cannot be used or read: it is not known to be the older data) */
 enum { XFR_COPY_NONE = 0, XFR_COPY_PRIMARY, XFR_COPY_TRANSFER };
 int xfr_store_db_copy_state(const char *view, const char *zone);
+/* a stored primary becomes a secondary (the ingest thread, before its record is marked): the copy it may have of an earlier life goes.  false: it could not be deleted */
+bool xfr_store_db_copy_clear(const char *view, const char *zone);
+/* the image of a primary was stored for a record that had none: the GC looks at the copy the zone may have */
+void xfr_store_db_primary_stored(const char *view, const char *zone);
+/* no copies are kept in this run (xfr_store_active() is false): the records that keep the image of a primary that was becoming a secondary are primaries again */
+void xfr_store_undo_kept(store_t *st);
 /* delete the `d` copy of (view, zone) when it is still the copy of this identity (the row went while the server was stopped) */
 void xfr_store_db_copy_drop(const char *view, const char *zone, uint64_t identity);
 /* restore the copy into a new entry of a database secondary before it is registered (the ingest thread; the entry's xfr_db_sid is set); true: installed */

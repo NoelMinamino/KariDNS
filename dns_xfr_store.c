@@ -68,6 +68,8 @@ static struct {
   _Atomic bool retry_want;                            /* ... a write was put off: the restore thread makes a pass once the end is on disk */
   _Atomic bool retry_pace;                            /* ... a put off write found a transfer running (is_transferring): the next pass waits a second (pass_run()) */
   _Atomic uint64_t put_off;                           /* the writes put off so */
+  _Atomic int64_t del_at_ms;                          /* a delete of a copy failed: the next pass because of it (0: none) */
+  _Atomic uint32_t del_fails;                         /* ... the passes in a row that were asked for so */
   /* the start's figures */
   _Atomic uint64_t s_restored, s_expired, s_file, s_none;
   /* counters */
@@ -222,38 +224,6 @@ static bool zs_copy(zbits_t *out) {
   return out->nw == 0 || out->w != NULL;
 }
 
-/* a record of a database view that keeps the image of the primary it was (the process ended in the middle of the change): the ingest thread restores the secondary's copy, or makes the zone a primary again */
-static void ho_post(store_t *st, const store_zone_t *z) {
-  const char *view = store_view_name(st, z->view);
-  char zone[STORE_NAME_MAX + 2];
-  if (!view) return;
-  snprintf(zone, sizeof(zone), "%s.", z->name);
-  atomic_fetch_add_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
-  if (!db_ingest_xfr_restore_post(view, zone)) {
-    atomic_fetch_sub_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
-    atomic_store_explicit(&X.dbj_hold, true, memory_order_release);     /* (no memory: the zone waits for the loader) */
-  }
-}
-
-/* the only full scan (W7): the records of the reserved view, by zone id, in chunks (the read section is left between them) */
-static void zs_build(store_t *st, uint16_t vid) {
-  uint32_t cur = 0;
-  for (;;) {
-    store_zone_t z;
-    int n = 0, r = 1;
-    store_read_lock();
-    while (n < 4096 && (r = store_iter(st, &cur, &z)) != 0) {
-      if (r == 1 && z.view == vid) zs_add(z.zid);
-      else if (r == 1 && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE)) ho_post(st, &z);
-      n++;
-    }
-    store_read_unlock();
-    progress_stamp();
-    if (r == 0) break;
-  }
-  atomic_store_explicit(&X.zs_built, true, memory_order_release);
-}
-
 /* ------------------------------------------------------------------------------------------------------------- */
 /* what a secondary entry is to the store                                                                          */
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -406,9 +376,25 @@ _Atomic int xfr_store_test_del_fail;                  /* so many of the next del
 #else
 #define XFR_DEL_FAIL() false
 #endif
-static void rec_delete(store_t *st, uint16_t vid, const char *key, size_t klen, uint32_t zid) {
-  if (xs_unbulk(st) < 0 || XFR_DEL_FAIL()) return;
-  if (store_delete_name(st, vid, key, klen) == 0) zs_del(zid);
+#define XFR_DEL_RETRY_MAX_MS 60000
+/* a copy goes.  A delete that fails is made again by the GC, in a pass of its own 1, 2, 4 ... 60 seconds later (restore_thread()); one that is put off for the end of an unlogged fill, in the pass after that */
+static bool rec_delete(store_t *st, uint16_t vid, const char *key, size_t klen, uint32_t zid) {
+  if (xs_unbulk(st) < 0) return false;
+  const int r = XFR_DEL_FAIL() ? -EIO : store_delete_name(st, vid, key, klen);
+  if (r == 0 || r == -ENOENT) {
+    zs_del(zid);
+    atomic_store_explicit(&X.del_fails, 0, memory_order_relaxed);
+    return true;
+  }
+  const uint32_t n = atomic_load_explicit(&X.del_fails, memory_order_relaxed);
+  int64_t none = 0;
+  if (atomic_compare_exchange_strong_explicit(&X.del_at_ms, &none, dns_mono_ms() + (n >= 6 ? XFR_DEL_RETRY_MAX_MS : (int64_t)1000 << n), memory_order_acq_rel, memory_order_relaxed)) {
+    atomic_store_explicit(&X.del_fails, n + 1, memory_order_relaxed);
+    pthread_mutex_lock(&X.mu);
+    pthread_cond_broadcast(&X.cv);
+    pthread_mutex_unlock(&X.mu);
+  }
+  return false;
 }
 
 static uint16_t img_flags(const zone_image_t *img) {
@@ -497,6 +483,15 @@ static void state_of(const xinfo_t *xi, const pin_t *p, uint32_t rx_id, time_t a
   s->last_attempt = attempt_at <= 0 ? 0 : attempt_at > (time_t)UINT32_MAX ? UINT32_MAX : (uint32_t)attempt_at;
 }
 
+/* (copy_mu is held) may e, a database secondary, write the zone's copy now?  Not when another entry has taken its place in the registry (its transfer ended after that), unless the copy is what a restart has: the
+ * primary that took the place is not stored yet (db_copy_wanted()).  Else the copy of a zone that is a primary again, or a secondary again with another copy, would be the older data */
+static bool copy_writer(zone_db_entry_t *e) {
+  if (entry_current(e)) return true;
+  bool cat = false, image = false;
+  int64_t sid = 0;
+  return !dbreg_db_secondary_of(zone_vname(e), e->domain, &cat, &sid) && db_store_copy_need(zone_vname(e), e->domain, &sid, &image) == 1 && !image;
+}
+
 /* the whole image of the active version, with the state (NO_DEGRADE: no room keeps the old copy, M1) */
 static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_t *xi, time_t attempt_at) {
   pin_t p;
@@ -525,6 +520,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
   }
 #endif
   int r;
+  bool replaced = false;
   if ((uint64_t)p.v->image->total_size > 0x7fffffffu) r = -EFBIG;
   else {
     uint32_t zid = STORE_NONE;
@@ -534,12 +530,14 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
 #endif
     {
       if (xi->db) pthread_mutex_lock(&X.copy_mu);       /* (gc_run(): not between the look of the GC and its delete) */
-      r = store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
+      replaced = xi->db && !copy_writer(e);
+      r = replaced ? -ESTALE : store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
       if (xi->db) pthread_mutex_unlock(&X.copy_mu);
     }
     if (r == 0) zs_add(zid);
   }
   pin_release(&p);
+  if (replaced) return r;
   if (r == 0) {
     atomic_fetch_add_explicit(&X.puts, 1, memory_order_relaxed);
   } else if (r == -ENOSPC || r == -EDQUOT) {
@@ -667,8 +665,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
         /* (another entry of the same key may own the record now: only a record of this entry's identity goes.  The copy of a zone of the database is no orphan while a restart would answer from it: the primary
          * that replaced this secondary is not in the store) */
         if (xfr_state_decode(nz.digest, sizeof(nz.digest), &ns) == 0 && ns.identity == xi.identity && !(xi.db && db_copy_wanted(zone_vname(e), e->domain, &ns))) {
-          rec_delete(st, (uint16_t)vid, xi.key, (size_t)xi.klen, nz.zid);
-          atomic_fetch_add_explicit(&X.orphans_deleted, 1, memory_order_relaxed);
+          if (rec_delete(st, (uint16_t)vid, xi.key, (size_t)xi.klen, nz.zid)) atomic_fetch_add_explicit(&X.orphans_deleted, 1, memory_order_relaxed);
         }
       }
       if (xi.db) pthread_mutex_unlock(&X.copy_mu);
@@ -678,6 +675,8 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
       if (dh) dh(e);
 #endif
       (void)db_store_handover_done(zone_vname(e), e->domain);
+      /* (the type was changed back while this was written: the record is a primary's again, with an image that is older than the transfer that is stored now) */
+      (void)db_store_handover_overtaken(zone_vname(e), e->domain, e, atomic_load_explicit(&zone_xr(e)->xfr_db_sid, memory_order_acquire));
     }
   }
 }
@@ -735,7 +734,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   /* step 2: the identity (another zone of this key: a tag collision, a view renamed, a member with a new unique-id, RFC 9432 §5.4 / §5.6) */
   xfr_state_t s;
   if (xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 || s.kind != xi.kind || s.identity != xi.identity) {
-    rec_delete(st, vid, xi.key, (size_t)xi.klen, z.zid);
+    (void)rec_delete(st, vid, xi.key, (size_t)xi.klen, z.zid);
     atomic_fetch_add_explicit(&X.restore_identity, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
     syslog(LOG_INFO, "[Store] the stored copy of secondary zone '%s' (view '%s') is of another zone (the view, the kind or the catalog member's unique-id changed): it is deleted, the zone starts without it",
@@ -992,6 +991,104 @@ static const char *dbvs_find(const dbvs_t *o, uint32_t tag) {
   return NULL;
 }
 
+static int copy_state_in(store_t *st, int vid, const char *view, const char *zone) {
+  char k[XFR_KEY_MAX + 1];
+  const int kl = xfr_key_make(view, XFR_K_DB_SLAVE, zone, k, sizeof(k));
+  if (!st || vid < 0 || kl < 0) return XFR_COPY_NONE;
+  store_zone_t z;
+  store_read_lock();
+  const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+  const int r = zid == STORE_NONE ? -ENOENT : store_zone_get(st, zid, &z);
+  store_read_unlock();
+  if (zid == STORE_NONE) return XFR_COPY_NONE;
+  xfr_state_t s;
+  return r == 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && (s.flags & XFR_SF_ANY_SERIAL) ? XFR_COPY_PRIMARY : XFR_COPY_TRANSFER;
+}
+int xfr_store_db_copy_state(const char *view, const char *zone) { return copy_state_in(atomic_load_explicit(&X.st, memory_order_acquire), xfr_store_vid(), view, zone); }
+
+/* a stored primary is about to become a secondary: a copy of an earlier life as a secondary goes first.  It is older than the record's image, and the first thing a restart would look at once the record is marked
+ * (db_store_handover_open()).  false: it is still there */
+bool xfr_store_db_copy_clear(const char *view, const char *zone) {
+  if (xfr_store_db_copy_state(view, zone) == XFR_COPY_NONE) return true;
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  char k[XFR_KEY_MAX + 1];
+  const int kl = xfr_key_make(view, XFR_K_DB_SLAVE, zone, k, sizeof(k));
+  if (!st || vid < 0 || kl < 0) return true;
+  bool ok = true;
+  pthread_mutex_lock(&X.copy_mu);
+  if (db_store_handover_state(view, zone) == HOS_PRIMARY) {
+    store_read_lock();
+    const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+    store_read_unlock();
+    ok = zid == STORE_NONE || rec_delete(st, (uint16_t)vid, k, (size_t)kl, zid);
+  }
+  pthread_mutex_unlock(&X.copy_mu);
+  return ok;
+}
+
+/* a record of a database view that keeps the image of the primary it was (the process ended in the middle of the change): the ingest thread restores the secondary's copy, or makes the zone a primary again.  Not
+ * in a view that takes no zones of the database now */
+static void ho_post(store_t *st, const store_zone_t *z) {
+  const char *view = store_view_name(st, z->view);
+  char zone[STORE_NAME_MAX + 2];
+  if (!view) return;
+  bool on = false;
+  rcu_aux_read_lock();                                /* (few records are such: the configuration is walked for each) */
+  server_config_t *cfg = acquire_config_snapshot();
+  for (const view_config_t *v = cfg && cfg->database.enabled ? cfg->views : NULL; v && !on; v = v->next) on = v->name && !v->database_none && strcasecmp(v->name, view) == 0;
+  release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
+  if (!on) return;
+  snprintf(zone, sizeof(zone), "%s.", z->name);
+  atomic_fetch_add_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
+  if (!db_ingest_xfr_restore_post(view, zone)) {
+    atomic_fetch_sub_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
+    atomic_store_explicit(&X.dbj_hold, true, memory_order_release);     /* (no memory: the zone waits for the loader) */
+  }
+}
+
+/* the only full scan (W7): the records of the reserved view, by zone id, in chunks (the read section is left between them) */
+static void zs_build(store_t *st, uint16_t vid) {
+  uint32_t cur = 0;
+  for (;;) {
+    store_zone_t z;
+    int n = 0, r = 1;
+    store_read_lock();
+    while (n < 4096 && (r = store_iter(st, &cur, &z)) != 0) {
+      if (r == 1 && z.view == vid) zs_add(z.zid);
+      else if (r == 1 && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE)) ho_post(st, &z);
+      n++;
+    }
+    store_read_unlock();
+    progress_stamp();
+    if (r == 0) break;
+  }
+  atomic_store_explicit(&X.zs_built, true, memory_order_release);
+}
+
+/* ... and when no copies are kept in this run (no reserved view, no restore thread; xfr_store_core_start()): the zones of those records are primaries again, before anything asks for them: their image is what
+ * there is.  Not one whose copy has the data of a transfer, which is newer: it waits for the loader */
+void xfr_store_undo_kept(store_t *st) {
+  const int cv = store_view_id(st, KARIDNS_XFR_STORE_VIEW);
+  uint32_t cur = 0;
+  uint64_t n = 0;
+  for (int r = 1; r != 0;) {
+    store_zone_t z;
+    char view[STORE_VIEW_NAME_MAX + 1] = "", zone[STORE_NAME_MAX + 2];
+    store_read_lock();
+    for (int k = 0; k < 4096 && !view[0] && (r = store_iter(st, &cur, &z)) != 0; k++) {
+      if (r != 1 || (int)z.view == cv || z.state != STORE_STATE_STORED || !(z.flags & STORE_F_NONSTORE)) continue;
+      const char *vn = store_view_name(st, z.view);
+      if (vn) snprintf(view, sizeof(view), "%s", vn);
+      snprintf(zone, sizeof(zone), "%s.", z.name);
+    }
+    store_read_unlock();
+    if (view[0] && copy_state_in(st, cv, view, zone) != XFR_COPY_TRANSFER && db_store_handover_undo(view, zone)) n++;
+  }
+  if (n) syslog(LOG_NOTICE, "[Store] %" PRIu64 " zone(s) whose change from a primary to a secondary was not over when the server stopped answer as the primaries they were, until the loader sends their settings", n);
+}
+
 /* R3: the copies of the database secondaries are exempt from the GC until every restore job of the start (4.4) has run on the ingest thread */
 static bool db_gc_open(void) {
   return !atomic_load_explicit(&X.dbj_hold, memory_order_acquire) &&
@@ -1002,13 +1099,6 @@ static bool db_gc_open(void) {
 static bool db_copy_current(const dbvs_t *dv, uint32_t tag, const char *zone, const xfr_state_t *s) {
   const char *view = dbvs_find(dv, tag);
   return view && db_copy_wanted(view, zone, s);
-}
-
-/* one record goes (the GC) */
-static bool gc_delete(store_t *st, uint16_t vid, const char *name, size_t kl, uint32_t zid) {
-  if (xs_unbulk(st) != 0 || XFR_DEL_FAIL() || store_delete_name(st, vid, name, kl) != 0) return false;
-  zs_del(zid);
-  return true;
 }
 
 /* consok: the keys of the database catalog consumers that are registered and have refreshed since the start; exempt gets the view tag (+ 1) of every other consumer whose copy is found */
@@ -1053,7 +1143,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
         const int ar = store_zone_get(st, zid, &z);
         store_read_unlock();
         const bool gone = ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 &&
-                          !db_copy_current(dv, tag, zone, &s) && gc_delete(st, vid, z.name, kl, zid);
+                          !db_copy_current(dv, tag, zone, &s) && rec_delete(st, vid, z.name, kl, zid);
         pthread_mutex_unlock(&X.copy_mu);
         if (gone) deleted++;
         progress_stamp();
@@ -1070,7 +1160,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
         mem[nm++] = (gcm_t){ zid, tag };
         continue;
       }
-      if (gc_delete(st, vid, z.name, kl, zid)) deleted++;
+      if (rec_delete(st, vid, z.name, kl, zid)) deleted++;
       progress_stamp();
     }
   }
@@ -1082,7 +1172,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
     const int gr = store_zone_get(st, mem[i].zid, &z);
     store_read_unlock();
     if (gr != 0 || z.view != vid || z.state == STORE_STATE_FREE || hset_has(cur, key_hash(z.name, strlen(z.name)))) continue;     /* (it changed meanwhile: the next pass) */
-    if (gc_delete(st, vid, z.name, strlen(z.name), mem[i].zid)) deleted++;
+    if (rec_delete(st, vid, z.name, strlen(z.name), mem[i].zid)) deleted++;
     progress_stamp();
   }
   free(mem);
@@ -1251,6 +1341,12 @@ static void *restore_thread(void *arg) {
   unsigned snap_defer_cnt = 0;
   pthread_mutex_lock(&X.mu);
   while (!X.stop) {
+    const int64_t del_at = atomic_load_explicit(&X.del_at_ms, memory_order_acquire);
+    if (X.req_gen == X.done_gen && del_at != 0 && dns_mono_ms() >= del_at) {        /* (a delete failed: the GC once more) */
+      atomic_store_explicit(&X.del_at_ms, 0, memory_order_release);
+      X.req_gen++;
+      continue;
+    }
     if (X.req_gen == X.done_gen && atomic_load_explicit(&X.retry_want, memory_order_acquire)) {
       /* (0.7: writes were put off for the end of an unlogged fill: a pass once it is on disk, looked at every second) */
       if (st && !store_bulk_pending(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
@@ -1261,6 +1357,13 @@ static void *restore_thread(void *arg) {
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
       ts.tv_sec += 1;
+      (void)pthread_cond_timedwait(&X.cv, &X.mu, &ts);
+      continue;
+    }
+    if (X.req_gen == X.done_gen && del_at != 0) {
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_sec += 1;                                 /* (looked at every second: the time of the retry is of the monotonic clock) */
       (void)pthread_cond_timedwait(&X.cv, &X.mu, &ts);
       continue;
     }
@@ -1319,6 +1422,11 @@ static void db_gone(void) {
   pthread_mutex_unlock(&X.mu);
 }
 
+/* the image of a primary is in the store and was not before (dns_db_store.c): a copy that the zone has of an earlier life as a secondary goes */
+void xfr_store_db_primary_stored(const char *view, const char *zone) {
+  if (xfr_store_db_copy_state(view, zone) != XFR_COPY_NONE) db_gone();
+}
+
 static const xfr_store_ops_t g_ops = { .after_refresh = after_refresh, .rebuilt = ask_pass, .db_gone = db_gone };
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -1360,9 +1468,10 @@ static void db_start_scan(store_t *st, uint16_t vid) {
         continue;
       const char *view = dbvs_find(dv, tag);
       if (!view) {
-        rec_delete(st, vid, z.name, kl, zid);
-        atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
-        dropped++;
+        if (rec_delete(st, vid, z.name, kl, zid)) {
+          atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
+          dropped++;
+        }
         continue;
       }
       atomic_fetch_add_explicit(&X.dbj_posted, 1, memory_order_acq_rel);
@@ -1409,22 +1518,6 @@ bool xfr_store_db_copy(const char *view, const char *zone, int *kind, uint32_t *
   return true;
 }
 
-int xfr_store_db_copy_state(const char *view, const char *zone) {
-  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
-  const int vid = xfr_store_vid();
-  char k[XFR_KEY_MAX + 1];
-  const int kl = xfr_key_make(view, XFR_K_DB_SLAVE, zone, k, sizeof(k));
-  if (!st || vid < 0 || kl < 0) return XFR_COPY_NONE;
-  store_zone_t z;
-  store_read_lock();
-  const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
-  const int r = zid == STORE_NONE ? -ENOENT : store_zone_get(st, zid, &z);
-  store_read_unlock();
-  if (zid == STORE_NONE) return XFR_COPY_NONE;
-  xfr_state_t s;
-  return r == 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && (s.flags & XFR_SF_ANY_SERIAL) ? XFR_COPY_PRIMARY : XFR_COPY_TRANSFER;
-}
-
 /* the `d` copy of (view, zone) is of no zone any more (4.4: the row was deleted, renamed or purged while the server was stopped): deleted when it is still the copy of that identity */
 void xfr_store_db_copy_drop(const char *view, const char *zone, uint64_t identity) {
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
@@ -1439,7 +1532,7 @@ void xfr_store_db_copy_drop(const char *view, const char *zone, uint64_t identit
   store_read_unlock();
   xfr_state_t s;
   if (!got || xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 || s.identity != identity) return;
-  rec_delete(st, (uint16_t)vid, k, (size_t)kl, z.zid);
+  (void)rec_delete(st, (uint16_t)vid, k, (size_t)kl, z.zid);
   atomic_fetch_add_explicit(&X.restore_identity, 1, memory_order_relaxed);
   syslog(LOG_INFO, "[Store] the stored copy of database secondary zone '%s' (view '%s') is of no zone of the database now (the row was deleted, renamed or purged while the server was stopped): it is deleted",
          zone, view);

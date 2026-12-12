@@ -249,6 +249,7 @@ bad:
 /* ------------------------------------------------------------------------------------------------------------- */
 
 #define DBS_MAX_ATTACH_THREADS 32
+enum { ERRC_IMAGE = 0, ERRC_RECORD, ERRC_DELETE /* and the cursors */, ERRC_N };      /* the classes of the errors of the store that are logged apart (note_error()) */
 enum { DBS_HOT_NONE = 0, DBS_HOT_RUNNING, DBS_HOT_DONE, DBS_HOT_LIMIT, DBS_HOT_OFF };      /* the state of the background attach of hot.list */
 #define HOT_THREADS_MAX 6                /* the threads of the hot list: 3/4 of the store threads, at most this many */
 /* (HOT_YIELD_US, HOT_NAP_US: dns_db_store.h) */
@@ -308,7 +309,7 @@ static struct {
   uint32_t *hot_ids;                    /* the list that was read at the start (freed when the thread ends) */
   size_t hot_n;
   _Atomic uint64_t att_served;          /* the requests of the queries that the store threads have taken in hand (their image read): the list gives way only while this moves (hot_defer()) */
-  _Atomic int64_t last_err_log_ns;
+  _Atomic int64_t last_err_log_ns[ERRC_N];   /* when an error of the class was said last (note_error()) */
 } G = { .wlock = PTHREAD_MUTEX_INITIALIZER, .akq = -1 };
 
 /* G.wcv waits on the monotonic clock (the ticker's deadline): a step of the wall clock neither stalls the ticker nor makes it spin.  Made once, before the first use (core_start(), db_store_stop()) */
@@ -597,12 +598,12 @@ static void store_log_cb(void *ctx, int level, const char *msg) {
   syslog(level == 3 ? LOG_ERR : level == 4 ? LOG_WARNING : LOG_INFO, "[Store] %s", msg);
 }
 
-static void note_error(const char *what, const char *zone, int rc) {
+static void note_error(int errc, const char *what, const char *name, int rc) {
   atomic_fetch_add(&G.wt_errors, 1);
   int64_t now = dns_mono_ns();
-  if (now - atomic_load_explicit(&G.last_err_log_ns, memory_order_relaxed) > 60000000000ll) {         /* (at most one line a minute: a full disk fails every zone, and the writes are made again) */
-    atomic_store_explicit(&G.last_err_log_ns, now, memory_order_relaxed);
-    syslog(LOG_ERR, "[Store] %s of zone '%s' failed: %s; the zone is served from memory", what, zone, strerror(rc < 0 ? -rc : rc));
+  if (now - atomic_load_explicit(&G.last_err_log_ns[errc], memory_order_relaxed) > 60000000000ll) {         /* (at most one line a minute of each class: a full disk fails every zone, and the writes are made again) */
+    atomic_store_explicit(&G.last_err_log_ns[errc], now, memory_order_relaxed);
+    syslog(LOG_ERR, "[Store] %s '%s' could not be written to the store: %s", what, name, strerror(rc < 0 ? -rc : rc));
   }
 }
 
@@ -1686,7 +1687,7 @@ static int view_ensure(store_t *st, const char *view) {
   if (vid >= 0) return vid;
   vid = store_view_add(st, view);
   if (vid < 0) {
-    note_error("the view", view, vid);
+    note_error(ERRC_RECORD, "the view", view, vid);
     return vid;
   }
   atomic_fetch_add(&G.view_gen, 1);
@@ -1711,6 +1712,7 @@ typedef struct {
   int vid;
   store_meta_t m;
   bool same;
+  bool stored;                   /* the record has an image of this zone (another version than this one, unless same) */
   uint16_t cflags;
   uint32_t zid;
 } dir_put_t;
@@ -1732,7 +1734,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
   memcpy(m.digest, digest, STORE_DIGEST_LEN);
   /* the store has this version already (a restart that reads every zone again): nothing to write */
   store_zone_t cur;
-  bool same = false;
+  bool same = false, stored = false;
   uint16_t cflags = 0;
   uint32_t zid = STORE_NONE;
   store_read_lock();
@@ -1746,6 +1748,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
     if (cur.state == STORE_STATE_STORED && cur.serial == serial && cur.source_id == source_id && cur.settings == settings && memcmp(cur.digest, digest, STORE_DIGEST_LEN) == 0 &&
         cur.stamp_gen == m.stamp_gen && cur.stamp_time == m.stamp_time)
       same = true;
+    stored = cur.state == STORE_STATE_STORED && (cur.source_id == source_id || cur.source_id == 0);
     cflags = cur.flags;
   }
   store_read_unlock();
@@ -1753,6 +1756,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
   pp->vid = vid;
   memcpy(&pp->m, &m, sizeof(m));                          /* (a copy of the bytes, the padding too: store_put_ex() compares the meta of a stage with the one of the put by memcmp()) */
   pp->same = same;
+  pp->stored = stored;
   pp->cflags = cflags;
   pp->zid = zid;
   return 0;
@@ -1802,10 +1806,11 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   if (r == 0) {
     dmax_raise(vid, labels);
     atomic_fetch_add(&G.wt_put, 1);
+    if (!pp.stored) xfr_store_db_primary_stored(view, zone);
     *zid_out = zid;
     return 0;
   }
-  note_error("the write", zone, r);
+  note_error(ERRC_IMAGE, "the image of zone", zone, r);
   return r;
 }
 
@@ -1907,7 +1912,7 @@ static int dir_del_locked(const char *view, const char *zone, int64_t source_id,
     atomic_fetch_add(&G.wt_deleted, 1);
     dmax_refresh(st, vid);
   } else if (r != -ENOENT) {
-    note_error("the delete", zone, r);
+    note_error(ERRC_DELETE, "the delete of zone", zone, r);
   }
   return r;
 }
@@ -3422,6 +3427,7 @@ typedef struct un_zone {
   char *name;                    /* canonical, with the trailing dot */
   int64_t sid;
   bool stamped, has_serial, done, seen;
+  bool held;                     /* as a bit of RC.sec_hold (db_recon_hold()) */
   uint64_t gen, time;
   uint32_t serial, id;
 } un_zone_t;
@@ -3554,8 +3560,8 @@ static bool ren_delete(const char *view, const char *old, int64_t sid) {
   if (reg_delete(view, old, sid) >= 0) return true;
   atomic_fetch_add(&G.wt_errors, 1);
   const int64_t now = dns_mono_ns();
-  if (now - atomic_load_explicit(&G.last_err_log_ns, memory_order_relaxed) > 5000000000ll) {
-    atomic_store_explicit(&G.last_err_log_ns, now, memory_order_relaxed);
+  if (now - atomic_load_explicit(&G.last_err_log_ns[ERRC_DELETE], memory_order_relaxed) > 5000000000ll) {
+    atomic_store_explicit(&G.last_err_log_ns[ERRC_DELETE], now, memory_order_relaxed);
     syslog(LOG_ERR, "[Store] view '%s': the old name '%s' of a renamed zone could not be deleted; it stays, the entry fails and the next pass renames the zone again", view, old);
   }
   return false;
@@ -3695,7 +3701,7 @@ static int un_apply(const char *view, const db_recon_entry_t *e) {
       u->time = e->time;
       u->has_serial = e->has_serial;
       u->serial = e->serial;
-      u->done = false;
+      u->done = u->held = false;
       res = old[0] ? DBR_RENAMED : DBR_CHANGED;
     }
   }
@@ -3797,7 +3803,7 @@ void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident
   if (il) memcpy(buf + DBS_CFGID, ident, il);
   int r = store_set_cursor(st, (uint16_t)vid, cursor, buf, DBS_CFGID + il);
   if (r < 0) {
-    note_error("the cursor", view, r);
+    note_error(ERRC_DELETE, "the cursor of view", view, r);
   } else {
     rc_lock();
     RC.s.cursors++;
@@ -4166,7 +4172,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
   }
   if (mark_unsigned) sig_unsigned_note(view, dname);
   if (r < 0) {
-    note_error("the record of the reconcile", e->name, r);
+    note_error(ERRC_RECORD, "the record of zone", e->name, r);
     if (zid_out && zid != STORE_NONE) *zid_out = zid;       /* (a record that exists but could not be changed was listed by the database: the pass must not sweep it) */
     return DBR_ERROR;
   }
@@ -4232,7 +4238,7 @@ static void rg_flush(store_t *st, const char *view, rc_group_t *g, int *res, uin
   for (unsigned i = 0; i < g->n; i++) {
     const size_t k = g->at[i];
     if (sr[i] < 0) {
-      note_error("the record of the reconcile", g->name[i], sr[i]);
+      note_error(ERRC_RECORD, "the record of zone", g->name[i], sr[i]);
       res[k] = DBR_ERROR;                                   /* (zid[k] stays STORE_NONE: a record that was new and was not made) */
       continue;
     }
@@ -4613,7 +4619,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
       const uint64_t id8 = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed);
       memcpy(cfg8, &id8, DBS_CFGID);
       int cr = store_set_cursor(st, (uint16_t)vid, 0, cfg8, DBS_CFGID);
-      if (cr < 0) note_error("the cursor of the held view", view, cr);
+      if (cr < 0) note_error(ERRC_DELETE, "the cursor of the held view", view, cr);
     }
     syslog(LOG_ERR, "[Store] view '%s': the pass over the database lists %llu zone(s) fewer than the %llu the Backend holds for it (more than %u percent, and more than %u): NOTHING IS DELETED, the "
                     "zones keep being served and the cursor is not advanced. If the database is right, `karictl reload -force` deletes them; if not, repair the source",
@@ -4745,7 +4751,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
       rc_lock();                                            /* (the zones the store cannot name come after the records: their body is wanted once a run, like a secondary zone's) */
       for (size_t i = 0; i < RC.un_n; i++) {
         un_zone_t *u = &RC.un[i];
-        if (u->done || strlen(u->name) >= sizeof(out->zone)) continue;
+        if (u->done || u->held || strlen(u->name) >= sizeof(out->zone)) continue;
         snprintf(out->view, sizeof(out->view), "%s", u->view);
         snprintf(out->zone, sizeof(out->zone), "%s", u->name);
         out->source_id = u->sid;
@@ -4981,19 +4987,49 @@ uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *wan
         atomic_store_explicit(&g_hold_any, true, memory_order_relaxed);
       }
       rc_unlock();
+    } else if (!db_store_name_ok(zone)) {                  /* (the root zone: its entry is not a record) */
+      rc_lock();
+      const int i = un_find_locked(view, 0, zone);
+      if (i >= 0) {
+        RC.un[i].held = RC.un[i].done = true;
+        zid = UN_ZID_BASE + RC.un[i].id;
+        atomic_store_explicit(&g_hold_any, true, memory_order_relaxed);
+      }
+      rc_unlock();
     }
   }
   db_store_commit_end();
   return zid;
 }
-void db_recon_unhold(uint32_t zid) { hold_clear(zid); }
+/* the entry of a zone the store cannot name, by its pseudo zone id (NULL: none); under RC.mu */
+static un_zone_t *un_by_zid_locked(uint32_t zid) {
+  for (size_t i = 0; zid != STORE_NONE && zid >= UN_ZID_BASE && i < RC.un_n; i++)
+    if (RC.un[i].id == zid - UN_ZID_BASE) return &RC.un[i];
+  return NULL;
+}
+void db_recon_unhold(uint32_t zid) {
+  rc_lock();
+  un_zone_t *const u = un_by_zid_locked(zid);
+  if (u) u->held = false;
+  else bits_clear(&RC.sec_hold, zid);
+  rc_unlock();
+}
 void db_recon_unhold_zone(const char *view, const char *zone) {
   store_zone_t z;
-  if (atomic_load_explicit(&g_hold_any, memory_order_relaxed) && ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) hold_clear(z.zid);
+  if (!atomic_load_explicit(&g_hold_any, memory_order_relaxed)) return;
+  if (ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) {
+    hold_clear(z.zid);
+  } else if (!db_store_name_ok(zone)) {
+    rc_lock();
+    const int i = un_find_locked(view, 0, zone);
+    if (i >= 0) RC.un[i].held = false;
+    rc_unlock();
+  }
 }
 bool db_recon_held(uint32_t zid) {
   rc_lock();
-  const bool h = zid != STORE_NONE && bits_get(&RC.sec_hold, zid);
+  const un_zone_t *const u = un_by_zid_locked(zid);
+  const bool h = u ? u->held : zid != STORE_NONE && bits_get(&RC.sec_hold, zid);
   rc_unlock();
   return h;
 }
@@ -5002,6 +5038,8 @@ bool db_recon_unhold_all(void) {
   rc_lock();
   for (size_t w = 0; w < RC.sec_hold.nw && w < RC.np_done.nw; w++) RC.np_done.w[w] &= ~RC.sec_hold.w[w];      /* (a secondary is asked for once a run: those that were held are asked for again) */
   if (RC.sec_hold.w) memset(RC.sec_hold.w, 0, RC.sec_hold.nw * sizeof(*RC.sec_hold.w));
+  for (size_t i = 0; i < RC.un_n; i++)
+    if (RC.un[i].held) RC.un[i].held = RC.un[i].done = false;
   rc_unlock();
   return true;
 }
@@ -5009,6 +5047,12 @@ bool db_recon_unhold_all(void) {
 /* is a body (or the settings) of the zone wanted whatever the scan has passed: no verdict on it, and no hold of the signer */
 bool db_store_zone_wanted(const char *view, const char *zone) {
   store_zone_t z;
+  if (!db_store_name_ok(zone)) {                             /* (the root zone has no record that says what is here: asked for, as a secondary) */
+    rc_lock();
+    const bool un = un_find_locked(view, 0, zone) >= 0;
+    rc_unlock();
+    return un;
+  }
   if (!ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) return false;
   if (z.flags & STORE_F_NONSTORE) return true;
   return (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_STALE)) && !(z.flags & (STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD));
@@ -5019,7 +5063,8 @@ bool db_store_zone_wanted(const char *view, const char *zone) {
  * Its record P (the database view) has the image of the primary; the secondary's copy C (the reserved view, dns_xfr_store.c) is another record, so no write changes both.  Two rules hold whatever write fails and
  * wherever the process ends: (a) a restart answers with some data of the zone; (b) once the data of a transfer is in C, a restart never answers with the image of P.
  *
- *   P STORED                      the primary.  C is not written (xfr after_refresh_pinned()), a restart serves P
+ *   P STORED                      the primary.  C is not written (xfr after_refresh_pinned(), put_image()), a restart serves P.  A C of an earlier life that could not be deleted is deleted before OPEN
+ *                                 (xfr_store_db_copy_clear()), or the change waits
  *   P STORED + STORE_F_NONSTORE   (db_store_handover_open(), before the commit of the secondary) no query finds P, it keeps the image.  C is written: the copy of the primary's data, or the first transfer
  *                                 when that write failed.  A restart: with C, C is restored; without C, P is a primary again (db_store_handover_undo()) and its change is made again
  *   P KNOWN  + STORE_F_NONSTORE   (db_store_handover_done(), after a write of C that worked) the memory of a secondary.  A restart restores C
@@ -5075,7 +5120,7 @@ bool db_store_handover_open(const char *view, const char *zone, bool *made) {
     }
   }
   rec_unlock();
-  if (r < 0) note_error("the record of a primary that becomes a secondary", zone, r);
+  if (r < 0) note_error(ERRC_RECORD, "the record of a primary that becomes a secondary, zone", zone, r);
   return r >= 0;
 }
 
@@ -5088,7 +5133,7 @@ bool db_store_handover_undo(const char *view, const char *zone) {
   if (ho_look(st, view, zone, &z) && (z.flags & STORE_F_NONSTORE))
     r = HO_FAIL(DBHO_UNDO) ? -EIO : store_set_stamp(st, z.zid, z.stamp_gen, z.stamp_time, z.state == STORE_STATE_STORED ? STORE_F_STALE : 0, STORE_F_NONSTORE);
   rec_unlock();
-  if (r < 0) note_error("the record of a primary that did not become a secondary", zone, r);
+  if (r < 0) note_error(ERRC_RECORD, "the record of a primary that did not become a secondary, zone", zone, r);
   return r >= 0;
 }
 
@@ -5113,7 +5158,34 @@ bool db_store_handover_done(const char *view, const char *zone) {
     r = HO_FAIL(DBHO_DONE) ? -EIO : store_set_known(st, z.view, name, nlen, &m, &zid);
   }
   rec_unlock();
-  if (r < 0) note_error("the record of a primary that became a secondary", zone, r);
+  if (r < 0) note_error(ERRC_RECORD, "the record of a primary that became a secondary, zone", zone, r);
+  return r >= 0;
+}
+
+/* a transfer of e, the zone's entry, has been stored while the type was changed back (recon_decide_locked() found no such copy yet): the record is a primary's, STALE, with an image that is older than the copy.  It
+ * loses the image, as it would have with the copy there before the change: a restart answers from the copy until the body of the primary is here.  false: it could not be written */
+bool db_store_handover_overtaken(const char *view, const char *zone, const struct zone_db_entry_s *e, int64_t sid) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  char name[DBS_NAME_MAX];
+  size_t nlen;
+  store_zone_t z;
+  int r = 0;
+  if (!st || !store_name(zone, name, sizeof(name), &nlen)) return true;
+  rec_lock();                                                /* (the commit of the primary is inside it too: the entry and the record are of one moment) */
+  if (ho_look(st, view, zone, &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_STALE) && !(z.flags & STORE_F_NONSTORE) && z.source_id == sid && dbreg_lookup_entry(view, zone) == e &&
+      xfr_store_db_copy_state(view, zone) == XFR_COPY_TRANSFER) {
+    store_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.source_id = z.source_id;
+    m.source = z.source;
+    m.stamp_gen = z.stamp_gen;
+    m.stamp_time = z.stamp_time;
+    m.flags = z.flags & (STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
+    uint32_t zid = STORE_NONE;
+    r = store_set_known(st, z.view, name, nlen, &m, &zid);
+  }
+  rec_unlock();
+  if (r < 0) note_error(ERRC_RECORD, "the record of a secondary that became a primary again, zone", zone, r);
   return r >= 0;
 }
 
@@ -5255,6 +5327,7 @@ bool db_store_start(const server_config_t *cfg) {
   bool created = false, refused = false;
   store_t *st = core_start(cfg, &created, &refused);
   if (refused) return false;
+  if (st && cfg->database.enabled && !xfr_store_active()) xfr_store_undo_kept(st);      /* (no restore thread looks at them) */
   {                                                          /* (0.7: secondaries whose copies this store keeps: a first fill keeps its journal, db_recon_begin()) */
     bool sec = false;
     for (const view_config_t *v = cfg->views; v && !sec && xfr_store_active(); v = v->next)

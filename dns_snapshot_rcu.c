@@ -4659,7 +4659,11 @@ retry_store:
         z->qseen = 0;
         z->t_load = (uint32_t)dns_mono_ms();
     }
+    /* a primary that is here because the store did not take its version (t_commit_put_err) stays in memory until it does (dbreg_store_again()): the store has an older version, and nothing would ask for this one
+     * again.  An update in place of such a zone keeps the pin.  (Not the root zone, which the store cannot hold: it is read again as ever) */
+    const bool put_failed = dops && store_zone_entry(entry) && strcmp(name, ".") != 0 && t_commit_put_err != 0 && t_commit_put_err != -ENOTSUP && (t_commit_put_err != -EAGAIN || (z->flags & ZDIR_F_PIN));
     zdir_elem_sync(z, entry);
+    if (put_failed) z->flags |= ZDIR_F_PIN;
     /* D1a step 7: data for a zone that was out of memory brings another serial than the directory had (the body of a changed zone that the loader sent because
      * it thought the zone was here, or a fetch that is newer than the summary): the install of an entry is a first load for dns_db_install.c, which sends no
      * NOTIFY then, so the control thread is asked, as for a summary; it finds the zone in memory and sends from it.  A summary that waited for its apex (DUE) too. */
