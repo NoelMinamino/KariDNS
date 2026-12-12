@@ -4738,7 +4738,7 @@ int dbreg_store_again(const char *view, const char *name, uint32_t serial, const
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (!e) return DBREG_AGAIN_NONE;                          /* (gone, another version, or changed by an UPDATE: only the memory has that, as ever) */
     if (!sec) *err = ops->put(view, name, e, source_id, serial, digest, ops->settings_id(store_entry_settings(e)), &zid);
-    if (*err == 0 && !(ops->rec_get(view, name, &r) && r.state == 2 /* STORE_STATE_STORED */ && r.serial == serial)) *err = sec ? -ENOENT : -ENOSPC;      /* (a full store keeps the record without the image) */
+    if (*err == 0 && !(ops->rec_get(view, name, &r) && r.state == 2 /* STORE_STATE_STORED */ && !(r.flags & STORE_F_NONSTORE) && r.serial == serial)) *err = sec ? -ENOENT : -ENOSPC;      /* (a full store keeps the record without the image) */
     int rc = DBREG_AGAIN_LATER;
     if (*err != 0) {
         if (sec || *err == -ENOTSUP || *err == -ECANCELED || *err == -EINVAL || *err == -ENODEV) rc = DBREG_AGAIN_NONE;       /* (not a version the store can hold, or not the one it wants) */
@@ -5080,7 +5080,7 @@ static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const c
             *busy = true;
             return DBREG_ATT_STALE;
         }
-        if (gr == 0 || cur.state != 2 /* STORE_STATE_STORED */ || cur.zid != rec->zid || cur.serial != rec->serial || cur.source_id != rec->source_id || memcmp(cur.digest, rec->digest, 32) != 0) return DBREG_ATT_STALE;
+        if (gr == 0 || cur.state != 2 /* STORE_STATE_STORED */ || (cur.flags & STORE_F_NONSTORE) || cur.zid != rec->zid || cur.serial != rec->serial || cur.source_id != rec->source_id || memcmp(cur.digest, rec->digest, 32) != 0) return DBREG_ATT_STALE;
     }
     z = store_elem_make_locked(rv, view, name, rec);
     if (!z) return DBREG_ATT_NOT;

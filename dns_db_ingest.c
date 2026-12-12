@@ -154,7 +154,7 @@ typedef struct ing_job {
   bool iv_valid;                         /* a fetch of the whole zone: the version the directory had when the request was made (the zone is not installed if it has another by now) */
   int64_t iv_sid;
   uint32_t iv_serial;
-  bool sec;                              /* the body of a secondary that a record of a primary asked for (iv_st_valid): the zone was a primary, or its record is not made yet */
+  bool sec;                              /* the settings of a secondary whose record is a primary's still, or has the image of one (db_store_handover_state()) */
   bool sec_again;                        /* ... it could not be used now (no memory, the primary is being changed, the record could not be written): asked for again at a time of its own (later_put()) */
   uint8_t sec_tries;                     /* ... how often that was so before */
   bool sig_held;                         /* 0.7 signer-wait: the body was dropped and the record held for the signer (db_store_fetch_hold()): a reload request says so */
@@ -1341,6 +1341,7 @@ static void job_execute_secondary_held(ing_job_t *j) {
       j->status = KDB_ST_UNCHANGED;                      /* (dropped; a record that still wants a body is asked for again: fetch_complete()) */
       return;
     }
+    j->sec = j->zkind == KDB_ZK_SECONDARY && db_store_handover_state(j->view_name, j->zone) != HOS_NONE;
   } else if (!dbdir() && j->fetch_id && j->iv_valid) {   /* (without the store: the zone was deleted, or is another row's, since it was asked for) */
     int64_t sid;
     uint32_t sr;
@@ -1353,7 +1354,7 @@ static void job_execute_secondary_held(ing_job_t *j) {
     /* the server was started again in the middle of the change, and the restore job has not run yet (xr_one()): the copy of a transfer is restored below, as for any secondary; without one the zone is the primary
      * it was, and the change is made from the start */
     if (xfr_store_db_copy_state(j->view_name, j->zone) == XFR_COPY_TRANSFER) j->sec = false;
-    else if (!db_store_handover_undo(j->view_name, j->zone)) {
+    else if (!db_store_handover_undo(j->view_name, j->zone, -1)) {
       sec_not_now(j, "the record of the zone cannot be written now; the change is made later");
       return;
     }
@@ -1439,8 +1440,8 @@ again:
   }
   bool marked = false;                                   /* (this try marked the record: taken back when the commit does not work) */
   const int gd = want ? db_store_commit_begin(j->view_name, j->zone, want) : DBC_OK;
-  const bool opened = gd == DBC_OK && (!j->sec || db_store_handover_open(j->view_name, j->zone, &marked));
-  if (!opened) {                                         /* (not without `want`: j->sec has it) */
+  const bool opened = gd == DBC_OK && (!want || db_store_handover_open(j->view_name, j->zone, &marked));
+  if (!opened) {
     db_store_commit_end();
     if (claim) xfr_entry_release(entry);
     if (created) free_zone_db_entry(entry);              /* never registered */
@@ -1451,7 +1452,8 @@ again:
   }
   const int cr = copied ? dbreg_commit_handover(j->view_name, j->zone, entry, j->source_id, j->serial, j->digest, &shadowed, prim, copied)
                         : dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed);
-  if (cr != 0 && marked) (void)db_store_handover_undo(j->view_name, j->zone);
+  if (cr != 0 && marked) (void)db_store_handover_undo(j->view_name, j->zone, want->np);
+  if (cr == 0 && want && j->zkind == KDB_ZK_CATALOG) (void)db_store_handover_done(j->view_name, j->zone);      /* (a consumer has no use for the data of the primary; a write that fails: the next refresh, or the entry of the change) */
   if (want) db_store_commit_end();
   if (claim && cr != 0) xfr_entry_release(entry);        /* (it is freed below) */
   if (cr == DBREG_COMMIT_BUSY && created) {
@@ -4643,7 +4645,7 @@ static bool lookup_covered(const char *view, const char *name) {
   dbdir_rec_t rec;
   if (!ops) return false;
   for (const char *p = name; *p && !(p[0] == '.' && p[1] == '\0');) {
-    if (ops->rec_get(view, p, &rec)) return true;
+    if (ops->rec_get(view, p, &rec) && !(rec.flags & STORE_F_NONSTORE)) return true;
     const char *dot = strchr_unescaped(p, '.');
     if (!dot) break;
     p = dot + 1;
@@ -5753,7 +5755,6 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     j->iv_st_valid = true;
     j->iv_st = r->st;
     j->sec_tries = r->sec_tries;
-    j->sec = zb->zone_kind == KDB_ZK_SECONDARY && !r->st.np && dbdir() && db_store_name_ok(j->zone);      /* (a zone the store cannot name, the root zone, is a heap zone of any kind: its stamp is not of a record with an image) */
   }
   job_free(g->fcur);
   g->fcur = j;
@@ -6349,8 +6350,12 @@ static bool xr_one(ing_t *g, const xr_job_t *q) {
     (void)db_store_handover_done(q->view, q->zone);
     return true;
   }
-  if (xfr_store_db_copy_state(q->view, q->zone) == XFR_COPY_TRANSFER) return true;
-  if (!db_store_handover_undo(q->view, q->zone)) return false;
+  if (xfr_store_db_copy_state(q->view, q->zone) == XFR_COPY_TRANSFER) {
+    db_stamp_t st;                                       /* (a zone that is to be a primary again: its older image goes, and a query that asks for it waits for the body) */
+    if (db_store_zone_stamp(q->view, q->zone, &st, NULL) && !st.np) (void)db_store_handover_done(q->view, q->zone);
+    return true;
+  }
+  if (!db_store_handover_undo(q->view, q->zone, -1)) return false;
   syslog(LOG_NOTICE, "[DB] zone '%s' (view '%s'): the server stopped while the zone became a secondary; it answers as the primary it was, and the change is made when the loader sends its settings", q->zone, q->view);
   return true;
 }

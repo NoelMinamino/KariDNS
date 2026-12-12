@@ -9140,7 +9140,7 @@ static const char *kc_recstr(const char *zone) {
     if (!kc_rec(zone, &z)) snprintf(s, sizeof(b[0]), "no record");
     else
         snprintf(s, sizeof(b[0]), "record %s, serial %u, stamp %llu, flags %#x%s%s%s%s", z.state == STORE_STATE_STORED ? "STORED" : "KNOWN", (unsigned)z.serial, (unsigned long long)z.stamp_gen,
-                 (unsigned)z.flags, (z.flags & STORE_F_NONSTORE) ? " NONSTORE" : "", (z.flags & STORE_F_STALE) ? " STALE" : "", (z.flags & STORE_F_REJECTED_NEW) ? " REJECTED" : "",
+                 (unsigned)z.flags, (z.flags & STORE_F_NONSTORE) ? (z.flags & STORE_F_KIND_CHG) ? " NONSTORE CHANGES" : " NONSTORE" : (z.flags & STORE_F_KIND_CHG) ? " CHANGES" : "", (z.flags & STORE_F_STALE) ? " STALE" : "", (z.flags & STORE_F_REJECTED_NEW) ? " REJECTED" : "",
                  (z.flags & STORE_F_SIGNER_HELD) ? " HELD" : "");
     return s;
 }
@@ -10622,7 +10622,8 @@ static void kc_cases(void) {
             atomic_store(&db_ingest_test_handover_done_hook, NULL);
             CHECK_MSG(atomic_load(&g_kcd_calls) == 1 && atomic_load(&g_kcd_claimed) == 1 && atomic_load(&g_kcd_stored) == 1, "the window: %d, transfers held %d, the old image there %d", atomic_load(&g_kcd_calls),
                       atomic_load(&g_kcd_claimed), atomic_load(&g_kcd_stored));
-            CHECK_MSG(r2 && kc_rec("ml.test.", &z) && !(z.flags & STORE_F_NONSTORE) && z.state == STORE_STATE_STORED && z.stamp_gen == 3, "the version of the database is asked for %d, %s (want stamp 3, and the old image for a restart before it comes)",
+            CHECK_MSG(r2 && kc_rec("ml.test.", &z) && z.stamp_gen == 3 && (z.state == STORE_STATE_STORED || (!(z.flags & STORE_F_NONSTORE) && kc_copy_serial("ml.test.") == 1)),
+                      "the version of the database is asked for %d, %s (want stamp 3, and data for a restart before it comes: the old image, or the copy of the secondary)",
                       r2 != NULL, kc_recstr("ml.test."));
             kc_send_pri(r2, s, 2);
             int b = KC_DROP;                                             /* (the answers are looked at, not the record: the secondary is a zone of the heap directory, and the primary that replaces it may stay one) */
@@ -10751,7 +10752,7 @@ static const struct { const char *zone, *what; int want; bool never_old; } g_kl[
     { "w5.test.", "the record was not changed, the first transfer was stored", 83, true },
     { "w6.test.", "the record was not changed, not at the end of the first transfer either", 83, true },
     { "w7.test.", "the type was changed back before the record was", 81, false },
-    { "w8.test.", "the type was changed back before the record was, then a transfer came", 81, false },
+    { "w8.test.", "the type was changed back before the record was, then a transfer came", 83, true },
     { "w9.test.", "the record could not be marked before the change", 81, false },
 };
 static void kl_leave(void) {
@@ -11142,8 +11143,8 @@ static void kt_cases(void) {
         const int64_t s1 = kt_overtaken("ol1.test.", 1);
         const int64_t end = mono_ms() + 15000;
         bool known = false;
-        while (!(known = kc_rec("ol1.test.", &z) && z.state == STORE_STATE_KNOWN) && mono_ms() < end) kc_poll(50);
-        CHECK_MSG(known && kc_copy_serial("ol1.test.") == 3, "ol1: 15 s later a restart would still answer with the data of before the transfer: %s (want KNOWN), the copy serial %u (want 3)", kc_recstr("ol1.test."),
+        while (!(known = kc_rec("ol1.test.", &z) && (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_NONSTORE))) && mono_ms() < end) kc_poll(50);
+        CHECK_MSG(known && kc_copy_serial("ol1.test.") == 3, "ol1: 15 s later a restart would still answer with the data of before the transfer: %s (want KNOWN, or NONSTORE: the copy is served first), the copy serial %u (want 3)", kc_recstr("ol1.test."),
                   (unsigned)kc_copy_serial("ol1.test."));
         kc_pri("ol1.test.", s1, 6);
         kc_send_pri(kc_want("ol1.test.", 10000), s1, 4);

@@ -675,8 +675,6 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
       if (dh) dh(e);
 #endif
       (void)db_store_handover_done(zone_vname(e), e->domain);
-      /* (the type was changed back while this was written: the record is a primary's again, with an image that is older than the transfer that is stored now) */
-      (void)db_store_handover_overtaken(zone_vname(e), e->domain, e, atomic_load_explicit(&zone_xr(e)->xfr_db_sid, memory_order_acquire));
     }
   }
 }
@@ -1084,7 +1082,7 @@ void xfr_store_undo_kept(store_t *st) {
       snprintf(zone, sizeof(zone), "%s.", z.name);
     }
     store_read_unlock();
-    if (view[0] && copy_state_in(st, cv, view, zone) != XFR_COPY_TRANSFER && db_store_handover_undo(view, zone)) n++;
+    if (view[0] && copy_state_in(st, cv, view, zone) != XFR_COPY_TRANSFER && db_store_handover_undo(view, zone, -1)) n++;
   }
   if (n) syslog(LOG_NOTICE, "[Store] %" PRIu64 " zone(s) whose change from a primary to a secondary was not over when the server stopped answer as the primaries they were, until the loader sends their settings", n);
 }
