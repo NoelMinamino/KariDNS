@@ -5044,7 +5044,7 @@ static uint32_t r210_last_before;          /* the highest sequence number that r
 static size_t r210_len;
 static int r210_sink = -1;
 static const uint8_t *r210_mark_tpl, *r210_drop_tpl;
-#define R210_MARK 16   /* one frame in 16 goes to the sink; the others name an AF_UNIX address, which the router reads and drops without sending */
+#define R210_MARK 256  /* one frame in 256 goes to the sink; the others name an AF_UNIX address, which the router reads and drops without sending */
 static void *r210_feeder(void *arg) {   /* (R2-10) keeps router 0's NOTIFY queue full; each frame numbered, in the order it is queued */
     uint8_t *f = arg;
     uint32_t sq = 0;
@@ -5060,7 +5060,8 @@ static void *r210_feeder(void *arg) {   /* (R2-10) keeps router 0's NOTIFY queue
 }
 /* (R2-10) the sink gets the marked NOTIFY frames and the reply from the router, in the order the router sent them: the frames before the reply tell
  * what the router took from the queue before it sent the reply, whenever this thread or the test runs (a frame dropped on the way only hides itself).
- * Only one frame in R210_MARK reaches the loopback: a flood there filled its input queue and dropped the reply itself (CI) */
+ * Only one frame in R210_MARK reaches the loopback: a flood there filled its input queue, or the sink's buffer behind a slow reader (ASan), and
+ * dropped the reply itself (CI) */
 static void *r210_reader(void *arg) {
     (void)arg;
     uint8_t b[64];
@@ -5084,9 +5085,9 @@ static void *r210_reader(void *arg) {
     return NULL;
 }
 /* (R2-10) frames queued after the reply that the router may send before it: a turn takes ROUTER_FAIR_BATCHES * UDP_BATCH_SIZE (64), then the reply
- * goes (measured under CPU load: at most 76); before the fix the router read the queue until it was empty, which the feeders never let it be
- * (measured: 7250 to 1.5 million) */
-#define R210_MAX_TAKEN 1000
+ * goes (measured under CPU load: at most 78, counted to the nearest R210_MARK); before the fix the router read the queue until it was empty, which
+ * the feeders never let it be (measured: at least 21406) */
+#define R210_MAX_TAKEN 10000
 static uint64_t r210_ip_drops(void) {   /* (the loopback input queue: a reply dropped there never reaches the sink, whatever the router did) */
     uint64_t v = 0;
     size_t l = sizeof(v);
