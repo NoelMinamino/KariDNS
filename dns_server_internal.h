@@ -1097,6 +1097,10 @@ typedef struct zone_db_snapshot {
   bool gc_queued;
   bool gc_drained;                    /* its views are released: freed with its garbage once every older one is drained (g_gc_lock) */
   int64_t gc_retired_ms;              /* when it was retired (CLOCK_MONOTONIC, ms): the age of the oldest in karictl status */
+  /* the configuration its views were built from (a delta or a catalog change keeps it), NULL: none.  Only compared, never read through: the buffer is used again two reconfigurations later, with another
+   * generation, so the two together name one configuration (dbreg_config_hides_locked()) */
+  const void *built_cfg;
+  uint64_t built_gen;
 } zone_db_snapshot_t;
 
 /* A long walk over every zone (a rebuild at a million zones, the glue refresh, the registry walks of the ingest thread)

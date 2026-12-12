@@ -439,8 +439,9 @@ static void test_fi_directory_delta(void) {
 /* ---------------------------------------------------------------------------
  * A queued DB zone whose name an element of the index has when the delta is planned: the zone { } of karidns.conf wins (D-PRIO) and
  * the registry's zone is hidden by it.  (The race this stands for: the commit looked at the configuration before a reload, the rebuild
- * of the reload ran, then the commit queued the zone.)  Here the index has the zone { d1.test. } while the configuration the commit
- * looks at does not.  Under out-of-memory the plan that hides it changes nothing until it is carried out.
+ * of the reload ran, then the commit queued the zone.  The commit compares the two configurations since, so the snapshot is made to say
+ * here that it was built from the one the commit looks at: what the delta does with such a zone stays tested.)  Here the index has the
+ * zone { d1.test. } while the configuration the commit looks at does not.  Under out-of-memory the plan that hides it changes nothing until it is carried out.
  * ------------------------------------------------------------------------- */
 static zone_db_entry_t *gc_mk(const char *name);
 
@@ -472,6 +473,8 @@ static void test_fi_delta_hide(void) {
         zone_db_snapshot_t *s = rebuild_zone_db_snapshot(&cfg2, NULL, NULL, NULL, NULL, 0);
         assert(s);                                           /* (the index has d1.test. as the zone { } of the configuration) */
         atomic_store_explicit(&g_config_db.active, &cfg1, memory_order_release);   /* the commit does not see it */
+        s->built_cfg = &cfg1;
+        s->built_gen = cfg1.generation;
         zone_db_entry_t *e = gc_mk("d1.test.");
         fi_resume();
         bool committed = dbreg_commit("default", "d1.test.", e, true, 300, 1, dg, NULL) == 0;

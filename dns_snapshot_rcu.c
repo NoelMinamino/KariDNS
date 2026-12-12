@@ -3564,10 +3564,20 @@ static bool config_view_names_in_view(const server_config_t *cfg, const char *vi
 #ifdef KARIDNS_UNIT_TEST
 _Thread_local void (*dbreg_test_look_hook)(void);
 #endif
-static bool dbreg_config_shadows(const char *view, const char *name) {
+typedef struct {
+    const void *cfg;                    /* the configuration that was looked at (only compared) and its generation */
+    uint64_t gen;
+    bool hides;
+} cfg_look_t;
+static cfg_look_t dbreg_config_look(const char *view, const char *name) {
+    cfg_look_t l = { NULL, 0, false };
     rcu_aux_read_lock();
     server_config_t *cfg = acquire_config_snapshot();
-    bool sh = cfg && (find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name));
+    if (cfg) {
+        l.cfg = cfg;
+        l.gen = cfg->generation;
+        l.hides = find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name);
+    }
     release_config_snapshot(cfg);
     rcu_aux_read_unlock();
 #ifdef KARIDNS_UNIT_TEST
@@ -3577,7 +3587,25 @@ static bool dbreg_config_shadows(const char *view, const char *name) {
         h();                                                        /* (a reconfiguration of a test, between the look and the lock of the caller) */
     }
 #endif
-    return sh;
+    return l;
+}
+static bool dbreg_config_shadows(const char *view, const char *name) { return dbreg_config_look(view, name).hides; }
+
+/* The same decision with the registry lock held, from the look the caller made before it took the lock.  What counts is the snapshot that is served: its rebuild has marked the registry's elements
+ * (dbreg_collect_view_locked()) and the next one marks them again, so an element that is registered now gets the mark of the zones of that snapshot.  The look is of the configuration in force, which is another one
+ *   - when a whole reconfiguration came between the look and the lock: the zone was then registered as hidden although it is shown (in memory, found by no query, until the next change of the zone), or the other way;
+ *   - from the publication of a configuration to the end of its rebuild, which reads zone files, or for good when the rebuild failed: a zone that the new one hides must be served until its own zone is.
+ * The snapshot knows the configuration it was built from.  When it is not the one of the look its elements say it: a zone { } block (STATIC), a zone of another view (SHARED), or a name shared from another view's
+ * database.  The pointer alone would not do: the two buffers of the configuration are used in turn, so the generation, which every publication counts up, is compared with it. */
+static bool dbreg_config_hides_locked(const cfg_look_t *l, const char *view, const char *name) {
+    zone_db_snapshot_t *snap = atomic_load_explicit(&g_zone_db_active, memory_order_acquire);
+    if (!snap || !snap->built_cfg || !l->cfg || (snap->built_cfg == l->cfg && snap->built_gen == l->gen)) return l->hides;
+    const view_snapshot_t *vs = snapshot_find_view(snap, view);
+    if (!vs) return false;                                          /* (a view of the new configuration: it has no zones yet) */
+    const zdir_elem_t *el = vs->dir ? zdir_lookup(vs->dir, name) : NULL;
+    if (el && (el->kind & (ZDIR_K_STATIC | ZDIR_K_SHARED))) return true;
+    const size_t klen = zone_key_len(name);
+    return zdir_ivdb_src(vs, calc_fnv1a_strn(name, klen), name, klen) != NULL;
 }
 
 /* Is the registry's element a zone that is, or can be, served: it has data, or its data is out of memory (taken out, or left out because of the
@@ -4211,9 +4239,9 @@ static void commit_post_run(const commit_post_t *p) {
  * `*cold`: the zone was written to the store and is not kept in memory (the entry is freed here: a first fill that is over the limit).
  * locked: the caller holds the registry's lock, keeps it when this returns, and calls commit_post_run(post) after it has released it (an attach: dbreg_attach_store(), dbreg_attach_store_n()). */
 static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id, uint32_t serial, const uint8_t digest[32],
-                              bool *shadowed, const dbreg_attach_info_t *offered, bool locked, bool sh_cfg_in, commit_post_t *post) {
+                              bool *shadowed, const dbreg_attach_info_t *offered, bool locked, const cfg_look_t *look_in, commit_post_t *post) {
     const dbdir_ops_t *ops = dbdir();
-    const bool sh_cfg = locked ? sh_cfg_in : dbreg_config_shadows(view, name);
+    const cfg_look_t look = locked ? *look_in : dbreg_config_look(view, name);       /* (the configuration is looked at before the lock; what it says is judged under it) */
     uint32_t zid = ZREF_NOZID;
     dbdir_rec_t prev;
     bool had_rec = false;
@@ -4243,6 +4271,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     bool err_sink = false;                                  /* the text of the zone is forgotten in the file ring too: after the lock (dbreg_err_forget()) */
     uint32_t err_zid = ZREF_NOZID;
     if (!locked && !have_lock) pthread_mutex_lock(&g_zone_db_rebuild_lock);       /* (locked: the caller holds it, and has made the element of the zone: dbreg_attach_store()) */
+    const bool sh_cfg = dbreg_config_hides_locked(&look, view, name);
     const bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
     const bool sh = sh_cfg || sh_cat;
     dbreg_view_t *rv = dbreg_view_get(view, true);
@@ -4394,20 +4423,21 @@ retry_store:
         legacy = lz && !(lz->kind & ZDIR_K_STORED) && dbreg_zone_known(lz);
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         if (!legacy) {
-            int sr = dbreg_commit_store(view, name, entry, created, source_id, serial, digest, shadowed, NULL, false, false, NULL);
+            int sr = dbreg_commit_store(view, name, entry, created, source_id, serial, digest, shadowed, NULL, false, NULL, NULL);
             if (sr != -2) return sr;
 #ifdef KARIDNS_UNIT_TEST
             if (dbreg_test_store_fallback_hook) dbreg_test_store_fallback_hook(view, name);       /* (the window before the lock below: an attach or a detach of a test) */
 #endif
         }
     }
-    bool sh_cfg = dbreg_config_shadows(view, name);
+    const cfg_look_t look = dbreg_config_look(view, name);
     int rc = -1;
     zdir_gent_t *gent = NULL;
     bool gone_sec = false;                                          /* (0.7 P3: a database secondary is replaced: the GC of its copy, after the lock) */
     bool err_sink = false;
     uint32_t err_zid = 0xFFFFFFFFu;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const bool sh_cfg = dbreg_config_hides_locked(&look, view, name);
     bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
     bool sh = sh_cfg || sh_cat;
     dbreg_view_t *rv = dbreg_view_get(view, true);
@@ -4651,11 +4681,12 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
  * A zone that has data in memory is left as it is (an element that is resident keeps serving: the caller decided on a stale view) and the result is
  * DBREG_COLD_RESIDENT: the version that was offered is not what the Backend has, so the caller has the loader send it again.  0: recorded; -1: out of memory. */
 int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared) {
-    bool sh_cfg = dbreg_config_shadows(view, name);
+    const cfg_look_t look = dbreg_config_look(view, name);
     int rc = -1;
     bool err_sink = false;
     uint32_t err_zid = ZREF_NOZID;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const bool sh_cfg = dbreg_config_hides_locked(&look, view, name);
     bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
     bool sh = sh_cfg || sh_cat;
     dbreg_view_t *rv = dbreg_view_get(view, true);
@@ -4884,7 +4915,7 @@ static void att_unlock(const dbreg_attach_info_t *o) {
 
 /* the registry's side of an attach of a stored zone, with the lock held (dbreg_attach_store(), dbreg_attach_store_n()); the lock is not released here, and what the commit leaves for after the unlock is in *post.
  * *busy: a cell of the store is being written, so the record cannot be looked at now (the result is STALE; dbreg_attach_store() retries after a pause). */
-static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const char *name, const dbdir_rec_t *rec, zone_db_entry_t *entry, const dbreg_attach_info_t *offered, bool sh_cfg, commit_post_t *post, bool *busy) {
+static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const char *name, const dbdir_rec_t *rec, zone_db_entry_t *entry, const dbreg_attach_info_t *offered, const cfg_look_t *look, commit_post_t *post, bool *busy) {
     *busy = false;
     dbreg_view_t *rv = dbreg_view_get(view, true);
     dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
@@ -4907,7 +4938,7 @@ static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const c
     if (!z) return DBREG_ATT_NOT;
     bool shadowed = false;
     /* the commit keeps the lock (and drops the element it was given when it does not take the entry) */
-    if (dbreg_commit_store(view, name, entry, true, offered->source_id, offered->serial, offered->digest_set ? offered->digest : rec->digest, &shadowed, offered, true, sh_cfg, post) != 0) return DBREG_ATT_NOT;
+    if (dbreg_commit_store(view, name, entry, true, offered->source_id, offered->serial, offered->digest_set ? offered->digest : rec->digest, &shadowed, offered, true, look, post) != 0) return DBREG_ATT_NOT;
     return DBREG_ATT_STARTED;
 }
 
@@ -4934,13 +4965,13 @@ int dbreg_attach_store(const char *view, const char *name, const dbdir_rec_t *re
     }
     dbreg_attach_info_t offered;
     attach_offered_init(&offered, rec, bg, under_lock, under_arg);
-    const bool sh_cfg = dbreg_config_shadows(view, name);               /* (the configuration's snapshot is not taken under the registry lock) */
+    const cfg_look_t look = dbreg_config_look(view, name);              /* (the configuration's snapshot is not taken under the registry lock) */
     for (int attempt = 0;; attempt++) {
         reg_lock_for_attach();
         commit_post_t post;
         memset(&post, 0, sizeof(post));
         bool busy;
-        const int r = attach_store_locked(ops, view, name, rec, entry, &offered, sh_cfg, &post, &busy);
+        const int r = attach_store_locked(ops, view, name, rec, entry, &offered, &look, &post, &busy);
         if (busy && attempt < REC_BUSY_TRIES) {
             att_unlock(NULL);
             rec_busy_pause();
@@ -4961,7 +4992,7 @@ void dbreg_attach_store_n(dbreg_att_item_t *it, size_t n) {
     if (n > DBREG_ATT_BATCH) n = DBREG_ATT_BATCH;
     dbreg_attach_info_t offered[DBREG_ATT_BATCH];
     commit_post_t post[DBREG_ATT_BATCH];
-    bool sh_cfg[DBREG_ATT_BATCH];
+    cfg_look_t look[DBREG_ATT_BATCH];
     bool live[DBREG_ATT_BATCH];
     bool done[DBREG_ATT_BATCH] = { false };
     bool any = false;
@@ -4970,7 +5001,7 @@ void dbreg_attach_store_n(dbreg_att_item_t *it, size_t n) {
         live[i] = ops && store_zone_entry(it[i].entry);
         if (!live[i]) continue;
         attach_offered_init(&offered[i], it[i].rec, it[i].bg, NULL, NULL);
-        sh_cfg[i] = dbreg_config_shadows(it[i].view, it[i].name);
+        look[i] = dbreg_config_look(it[i].view, it[i].name);
         memset(&post[i], 0, sizeof(post[i]));
         any = true;
     }
@@ -4982,7 +5013,7 @@ void dbreg_attach_store_n(dbreg_att_item_t *it, size_t n) {
         for (size_t i = 0; i < n; i++) {
             if (!live[i]) continue;
             bool busy;
-            it[i].result = attach_store_locked(ops, it[i].view, it[i].name, it[i].rec, it[i].entry, &offered[i], sh_cfg[i], &post[i], &busy);
+            it[i].result = attach_store_locked(ops, it[i].view, it[i].name, it[i].rec, it[i].entry, &offered[i], &look[i], &post[i], &busy);
             if (busy && attempt < REC_BUSY_TRIES) {
                 again = true;                                           /* (this item stays: the others are done) */
             } else {
@@ -6813,6 +6844,8 @@ static zone_db_snapshot_t *snap_clone_locked(const zone_db_snapshot_t *old) {
     }
     ns->view_count = old->view_count;
     ns->ixfr_history = old->ixfr_history;
+    ns->built_cfg = old->built_cfg;
+    ns->built_gen = old->built_gen;
     atomic_init(&ns->reader_count, 0);
     bool ok = true;
     for (size_t v = 0; v < old->view_count; v++) {
@@ -8672,6 +8705,10 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
     /* (a reused view copied the old entries, so what the ingest thread queued for them stays valid, as in the catalog delta;
      * dbreg_pending_drop_gone_locked() dropped the queues of the views that left the configuration) */
     if (active_config && !reused) dbreg_pending_drop_locked();
+    if (active_config) {                                     /* (also when the views were copied: no set of zones changed, so the copies are the new configuration's) */
+        new_snap->built_cfg = active_config;
+        new_snap->built_gen = active_config->generation;
+    }
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, new_snap);
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_release);   /* (after the publish: a reader of the generation that sees it count finds this snapshot or a later one) */
     if (active_config && !reused) {                           /* (round 3 review, Low 1: after the publication of the registry's elements that replaced them; the other modes keep the queue, as above) */

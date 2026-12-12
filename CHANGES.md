@@ -571,6 +571,11 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   answered after that until its first transfer; with the masters down that had no end, also after a restart. The zone now goes on answering with its data as a primary until the
   secondary has a copy of it, and the secondary answers with that copy until its first transfer, also after a restart. Settings that cannot be used (no masters, an unknown key)
   leave the zone the primary it was. Settings that arrive after the type was changed back, or after the zone was deleted, no longer make a secondary.
+- **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
+  name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
+  `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone
+  directory was built anew. The other way round, a zone of the store was counted as served although the block hid it. From the moment a new configuration is in force to the end of
+  the reading of its zone files a database zone that it hides is now served as before, also when that work fails; before, a version that came in then took it out of service.
 - **A query could find no zone at the moment a database primary became a secondary** (#461): with the zone store, a primary that is in memory and whose type changes in
   the database (`MASTER` to `SLAVE`, or to a catalog consumer) is replaced by a new element. A lookup asks the index of the heap zones first and the zones of the store after it,
   and the old element left the second place right after the new one was published in the first. A query between the two steps found the zone in neither, and got no answer or
