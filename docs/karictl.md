@@ -214,7 +214,7 @@ Commands that take a zone name accept an optional view name as the next argument
   |---|---|
   | `schema` | Version of this key list (1) |
   | `store.time.mono_ms`, `store.time.unix` | Server's monotonic clock in milliseconds, wall clock in seconds, at the moment of the reply |
-  | `store.state` | `none` (no store), `ok`, or `degraded` (the disk is full: new and changed zones are kept without an image until room is back; `store.space.*`) |
+  | `store.state` | `none` (no store), `ok`, or `degraded` (the disk is full: no image is stored until room is back, a changed zone keeps the one it has; `store.space.*`) |
   | `store.state_bits` | The state as bits: 1 disk full (degraded, or the last write failed for lack of room), 2 repaired at the last open |
   | `store.format`, `store.mode`, `store.fstype`, `store.uuid` | Store format version; `map` (segments mapped) or `copy` (read with `pread`, for ZFS); file system type; store identity (32 hex digits). With `store.state` `none` this and every key down to `store.cache.*` is absent |
   | `store.clean_flag` | 1 when the superblock on disk says "clean stop" (0 while the server runs) |
@@ -315,13 +315,13 @@ Commands that take a zone name accept an optional view name as the next argument
   | `store.compact.bad_records`, `.pinned_skips`, `.incomplete` | Live records that failed their checksum when the cleaner was to copy them (the zone became known and is read from the database again), emptied segments that were held by an attached image (counted once each), segments the cleaner could not empty (a record it cannot read; it tries again after ten minutes) |
   | `store.compact.rate_bytes`, `.candidates`, `.dead_bytes` | Bytes a second the cleaner may copy (0 = no limit), segments that are dead enough (half dead and at least a quarter of a segment or 1 MiB dead) now, dead bytes of all segments but the open one |
   | `store.compact.nx_reclaims`, `.nx_reclaimed_bytes` | Passes that gave back the space of long zone names that were deleted (`store.tables.nx_dead_bytes`), and the bytes they gave back |
-  | `store.space.level` | `ok`, `low` (a WARNING was said: the file system is getting full), `degraded` (no room: new and changed zones are kept without an image) |
+  | `store.space.level` | `ok`, `low` (a WARNING was said: the file system is getting full), `degraded` (no room: images of new and changed zones are not stored; a changed zone keeps the one it has) |
   | `store.space.fs_total_bytes`, `.fs_free_bytes`, `.checked_unix` | The file system of the store, as of the last check (at every checkpoint, about every second while images are written) |
   | `store.space.reserve_bytes`, `.store_bytes` | Free bytes that only the cleaner may use (images are refused below that: half a segment, 256 KiB to 128 MiB); what the store occupies |
   | `store.space.estimate_bytes`, `.reprobe_in_lock` | 0.7: the free space the store reckons with between two readings (the last reading less every byte written or reserved since, the journal ring's unwritten bytes included), and the readings made inside the store's writer lock to confirm a refusal (only when the estimate says the call does not fit, i.e. the file system is nearly full, and at most every 100 ms) |
   | `store.space.growth_bytes_per_hour`, `.full_in_hours` | The growth over the last hour (0 until five minutes of history exist, or when the store shrinks) and the hours until the file system is full at that growth (0 = not known) |
-  | `store.space.degraded_puts`, `.enospc_events`, `.degraded_since_unix` | Zones that were kept without an image because no room was left (since the open), writes that found no room, when the degraded state began (0 = not degraded) |
-  | `store.space.room_again` | Times the degraded state ended since the open: room was back and the zones kept without an image were fetched from the database again (no reload needed) |
+  | `store.space.degraded_puts`, `.enospc_events`, `.degraded_since_unix` | Images that were refused because no room was left (since the open; the zone is kept without an image, or with the older one it has), writes that found no room, when the degraded state began (0 = not degraded) |
+  | `store.space.room_again` | Times the degraded state ended since the open: room was back and the zones without an image, or with an older one, were fetched from the database again (no reload needed) |
   | `store.fs.blksize`, `.recordsize_warning` | `st_blksize` of a table file (on ZFS the record size of the dataset) and 1 when it is above 32 KiB (the server says so in syslog; see "The zone store" in karidns.md) |
   | `store.fs.align_bytes`, `.align_pads`, `.align_pad_bytes` | The record size the images are aligned to (COPY mode on ZFS: an image that would lie across a record boundary, and need not, starts at the boundary when that skips at most half a record, so an attach reads one record instead of two; 0 = not aligned), the images placed so since the open, and the bytes skipped for them (never written; dead bytes of their segment) |
   | `store.scrub.interval_s`, `.running`, `.progress_pct` | Seconds between two scrubs (0 = never), whether a pass runs, how far it is |

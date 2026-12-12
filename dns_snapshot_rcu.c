@@ -4268,12 +4268,13 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     const cfg_look_t look = locked ? *look_in : dbreg_config_look(view, name);       /* (the configuration is looked at before the lock; what it says is judged under it) */
     uint32_t zid = ZREF_NOZID;
     dbdir_rec_t prev;
-    bool had_rec = false;
+    bool had_rec = false, has_prev = false;
     bool pin_keep = false;        /* the store could not take the new version of a zone that is in memory: the zone is pinned (it must not be taken out of memory while its record is the old version) */
     bool have_lock = false;
     int pin_fail_err = 0;
     if (!offered) {
-        had_rec = ops->rec_get(view, name, &prev) && (prev.state == 2 /* STORE_STATE_STORED */ || prev.serial != 0);      /* (a record of the reconcile that no version came for yet is no version: a first fill is no change, no NOTIFY) */
+        has_prev = ops->rec_get(view, name, &prev);
+        had_rec = has_prev && (prev.state == 2 /* STORE_STATE_STORED */ || prev.serial != 0);      /* (a record of the reconcile that no version came for yet is no version: a first fill is no change, no NOTIFY) */
         int pr = ops->put(view, name, entry, source_id, serial, digest, ops->settings_id(store_entry_settings(entry)), &zid);
         t_commit_put_err = pr;
         if (pr != 0) {
@@ -4286,6 +4287,12 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
                 pin_keep = true;
                 pin_fail_err = pr;
                 have_lock = true;
+            } else if (pr == -ENOSPC && has_prev && prev.state == 2 /* STORE_STATE_STORED */ && !(pz && !zdir_entry(pz) && atomic_load_explicit(&pz->state, memory_order_relaxed) == ZDIR_ST_LOADING)) {
+                /* a full store, and the zone is not in memory: its record has the older version, which goes on answering, and the body is asked for again when there is room (the record is STALE).  The new
+                 * version would have to stay in memory until then, for each zone that changes.  (LOADING: queries wait for this body, the stored image could not be used: the version is served from memory) */
+                if (pz) pz->flags &= (uint16_t)~ZDIR_F_BUSY;
+                pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+                return DBREG_COMMIT_KEPT;
             } else {
                 pthread_mutex_unlock(&g_zone_db_rebuild_lock);
                 return -2;
@@ -4419,7 +4426,7 @@ out:
         return rc;
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
-    if (pin_keep && pin_fail_err != -ECANCELED)
+    if (pin_keep && pin_fail_err != -ECANCELED && pin_fail_err != -ENOSPC)       /* (a full store refuses every zone that changes: said once a minute, by the store and by the list of the versions that wait) */
         syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the store could not take the new version (%s); it is served from memory and kept there",
                name, view, strerror(pin_fail_err < 0 ? -pin_fail_err : pin_fail_err));
     if (err_sink) dbreg_err_sink_clear(err_zid);

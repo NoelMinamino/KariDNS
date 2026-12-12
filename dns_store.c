@@ -137,10 +137,11 @@
  * Space.  The file system's free bytes are read (fstatfs) at every checkpoint, after every megabyte appended and once a second while
  * writes happen.  Ordinary appends refuse (-ENOSPC) when fewer than opts.reserve_bytes are free: that room is the cleaner's (it needs the
  * live bytes of a segment to free the whole segment; the design's "one empty segment in reserve").  An append that fails (the reserve, or
- * a real ENOSPC / EFBIG / EDQUOT) runs the cleaner at once and tries again; if that does not help the store is degraded (design 3.5):
- * store_put() keeps the zone's new stamp as a record without an image (KNOWN: its old image is released) and returns 0, and the server answers
- * the zone from memory / the database as it does for any zone that has no image; ERROR once a minute names the numbers; a successful append
- * (the space came back) ends it.  A zone that needs a new table record when the tables cannot grow is refused (-ENOSPC) and the caller does
+ * a real ENOSPC / EFBIG / EDQUOT) runs the cleaner at once and tries again; if that does not help the store is degraded (design 3.5).  A zone
+ * that has an image keeps its record and the image, and store_put() returns -ENOSPC: what is stored is what a restart answers with, so it goes
+ * only when the newer version is there (the server keeps the version in memory or asks for it again when there is room).  A zone that has none is
+ * kept as a record without an image (KNOWN), store_put() returns 0, and the server answers the zone from memory / the database as it does for any
+ * zone that has no image.  ERROR once a minute names the numbers; a successful append (the space came back) ends it.  A zone that needs a new table record when the tables cannot grow is refused (-ENOSPC) and the caller does
  * not advance its cursor.  At every checkpoint a WARNING says when the file system is getting full: the store's size against the free space,
  * and the time to full at the growth of the last hour.
  *
@@ -7276,8 +7277,8 @@ static void degraded_begin(store_t *s) {
     uint64_t dead = 0;
     space_dead_totals(s, &dead);
     st_log(s, 3, "store: no room for zone images: %" PRIu64 " bytes are free on the file system, %" PRIu64 " of them are kept for the cleaner; the store holds %" PRIu64 " bytes, %" PRIu64
-                 " of them dead.  Images of new and changed zones are not stored (the zone is kept without an image and read from the database when it is asked for; it is fetched again when there is room); "
-                 "images that are stored are still served.  %" PRIu64 " zones were kept without an image since the space ran out",
+                 " of them dead.  Images of new and changed zones are not stored (a new zone is kept without an image and read from the database when it is asked for, a changed one keeps the image it has; they are "
+                 "fetched again when there is room); images that are stored are still served.  %" PRIu64 " image(s) were refused since the store was opened",
            st_avail(s), s->reserve_bytes, atomic_load_explicit(&s->store_bytes, memory_order_relaxed), dead,
            atomic_load_explicit(&s->n_degraded, memory_order_relaxed));
   }
@@ -7814,7 +7815,21 @@ static uint64_t emergency_free_locked(store_t *s) {
   return atomic_load_explicit(&s->c_segs_freed, memory_order_relaxed) - freed0;
 }
 
-/* store_put with a full disk: try, clean and try again (at most once a second), then keep the zone without an image. */
+/* does the zone have an image?  (Of this domain: one that another domain left under the name is no data of the zone) */
+static bool has_image_locked(store_t *s, uint16_t view, const char *name, size_t len, int64_t source_id) {
+  uint8_t fn[256];
+  for (size_t i = 0; i < len; i++) fn[i] = st_lc((uint8_t)name[i]);
+  const uint32_t z = ix_find(s, view, fn, len, st_hash_name(s, view, fn, len));
+  r64_t rt, rc;
+  if (z == STORE_NONE || zrec_read_locked(s, z, &rt, &rc) < 0) return false;
+  zt_t t;
+  zc_t c;
+  zt_unpack(&rt, &t);
+  zc_unpack(&rc, &c);
+  return t.state == STORE_STATE_STORED && (c.source_id == source_id || c.source_id == 0);
+}
+
+/* store_put with a full disk: try, clean and try again (at most once a second), then leave the zone the image it has (-ENOSPC), or keep one that has none without an image. */
 static int put_stored_locked(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta, const void *image, size_t ilen, unsigned pflags, uint32_t *zid) {
   int r = put_locked(s, view, name, len, meta, image, ilen, STORE_STATE_STORED, zid, NULL);
   s->prew = NULL;                                     /* (a record written ahead is for the first try only) */
@@ -7829,6 +7844,11 @@ static int put_stored_locked(store_t *s, uint16_t view, const char *name, size_t
   /* 0.7 (STORE_PUT_NO_DEGRADE, a secondary's copy): no KNOWN fallback.  A STORED put_locked() that failed wrote no journal record (its ops are only in the builder, which the next
    * call resets; release_old_record() is an op of the record that was not written), so the zone's old record and its image are as they were; the store is not marked degraded */
   if (s->o.no_degrade || (pflags & STORE_PUT_NO_DEGRADE)) return r;
+  if (has_image_locked(s, view, name, len, meta->source_id)) {
+    atomic_fetch_add_explicit(&s->n_degraded, 1, memory_order_relaxed);
+    degraded_begin(s);
+    return -ENOSPC;
+  }
   int r2 = put_locked(s, view, name, len, meta, NULL, 0, STORE_STATE_KNOWN, zid, NULL);
   if (r2 < 0) return r2;
   atomic_fetch_add_explicit(&s->n_degraded, 1, memory_order_relaxed);

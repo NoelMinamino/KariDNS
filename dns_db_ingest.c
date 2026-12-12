@@ -1737,6 +1737,7 @@ static void job_execute(ing_job_t *j) {
     if (created) free_zone_db_entry(entry);
     if (j->fetch_id) {
       j->status = KDB_ST_UNCHANGED;
+      if (dbreg_commit_put_err() == -ENOSPC && !db_store_full()) j->sec_again = true;      /* (no room now, and nothing tells when there is: asked for again after a pause) */
       snprintf(j->reason, sizeof(j->reason), "%s", "the zone store could not take the version; the zone keeps serving the version it has, and the version is asked for again");
     } else {
       job_reject(j, "the zone store could not take the version; the zone keeps serving the version it has, and the loader sends it again");

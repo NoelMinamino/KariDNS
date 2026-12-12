@@ -1810,6 +1810,8 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
     *zid_out = zid;
     return 0;
   }
+  /* the image that is there is the older version: the record says so (a change of the database did already; a body that came without one, or a write of a batch, did not), and a restart asks for the body */
+  if (pp.stored && !(cflags & STORE_F_STALE)) (void)store_set_flags(st, pp.zid, STORE_F_STALE, 0);
   note_error(ERRC_IMAGE, "the image of zone", zone, r);
   return r;
 }

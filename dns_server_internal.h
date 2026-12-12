@@ -1490,7 +1490,7 @@ void view_clear_dir(view_snapshot_t *view);
  * reference and the entry is queued to enter the view snapshot, unless a configured zone shadows it) or the entry
  * already registered under name.  *shadowed tells whether a zone of karidns.conf hides it.  0, -1 (out of
  * memory: the caller keeps ownership of a new entry), or DBREG_COMMIT_KEPT (round 3: the store could not take the new version of a zone that is in memory from the store, which keeps
- * serving the version of its record; no verdict on the version, the caller keeps ownership of a new entry), or DBREG_COMMIT_BUSY (round 3 EXTRA-1: the entry the new one replaces
+ * serving the version of its record, or a full store kept the older image of a zone that is not in memory; no verdict on the version, the caller keeps ownership of a new entry), or DBREG_COMMIT_BUSY (round 3 EXTRA-1: the entry the new one replaces
  * could not be closed to UPDATEs now, its writer lock is held, or it changed after the copy of dbreg_commit_handover(); nothing changed, the caller keeps a new entry and tries again). */
 #define DBREG_COMMIT_KEPT (-3)
 #define DBREG_COMMIT_BUSY (-4)

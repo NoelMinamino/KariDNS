@@ -586,6 +586,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
   configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the
   configuration or the zone changes. A secondary that was deleted from the database while its settings were on their way no longer comes back.
+- **A full zone store threw away the stored version of a zone that changed** (#TBD): when there was no room for the new version, the old one was released, and after a restart without the
+  database the zone had no data. The stored version is kept now until the new one is stored. Until there is room, a zone that is in memory answers with the new version and stays in
+  memory, also above `memory-limit`; a zone that is not in memory answers with the stored version (before, it was read from the database).
 - **An old stored copy of a database zone could come back** (#TBD): when a zone had been a secondary, then a primary, and became a secondary again, and the stored copy of its first time as
   a secondary had not been deleted (the delete had failed, or had not been made yet), a restart, or a primary over the limits of a secondary, could bring that older data back. The
   copy is now deleted before the change is made, and a delete that failed is made again. When no copies of secondaries can be stored at all, the record of the zone keeps the data it had
