@@ -8787,6 +8787,8 @@ static void fill_thr_tests(void) {
     /* the real ingest paths (an ing_t of the hook's, the clock of the thread): a checkpoint hold of 1 s ends when the fill enters its retry wait (bulk_take() then asks for no limit: a
      * window tick after it adds nothing), and becomes a hold for the queries when one waits (fetch_issue() takes no body of the fill then, so it does not ask either) */
     extern int db_ingest_test_fill_thr_ev(int ev, int64_t held_ns);
+    extern int64_t db_ingest_test_kick_pause(void);
+    CHECK_MSG(db_ingest_test_kick_pause() == 0, "a change does not end the pause of a round with failures: %lld ms are left", (long long)db_ingest_test_kick_pause());
     store_lookup_t k0 = lk_stats();
     CHECK(db_ingest_test_fill_thr_ev(0, S) == 0);                        /* (the hold is closed: reason 0) */
     k = lk_stats();
@@ -9518,10 +9520,16 @@ static void kc_send_pri_bad(kc_req_t *r, int64_t sid, uint32_t serial) {
     zone_image_free(img);
     ch_send(g_kf[0], &g_ke);
 }
+/* one question; a zone that the store has is brought in, one that has no body yet is not (that would ask the loader for it a second time, a request that this loader does not answer: the zone would be LOADING) */
+static int kc_ask_stored(const char *zone) {
+    store_zone_t z;
+    const int a = kc_ask(zone);
+    return a == KC_DROP && kc_rec(zone, &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE) ? kc_ask_cold(zone) : a;
+}
 /* the zone answers with want (80 + serial % 4) within ms; *last: the last answer */
 static bool kc_until(const char *zone, int want, int ms, int *last) {
     const int64_t end = mono_ms() + ms;
-    while ((*last = kc_ask_cold(zone)) != want && mono_ms() < end) {
+    while ((*last = kc_ask_stored(zone)) != want && mono_ms() < end) {
         snapshot_apply_db_delta();
         usleep(10000);
     }
@@ -9819,6 +9827,10 @@ static void kc_cases(void) {
         const int ar = kc_ask_cold("rlr.test.");
         CHECK_MSG(have && !rr.ok && ar == 81 && kc_secondary("rlr.test.") == 0, "a reload with refused settings: answered %d, ok %d, '%s', %s (want 192.0.2.81), entry %d (want 0)", have, rr.ok, rr.text, kc_str(ar),
                   kc_secondary("rlr.test."));
+        /* (refused settings are not polled: the operator reloads the zone once they are right) */
+        kc_send_sec(kc_reload("rlr.test.", sr, 2), sr, KC_MASTERS);
+        have = kc_reload_result(&rr);
+        CHECK_MSG(have && rr.ok, "the reload after the settings were put right: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
         CHECK(kc_finish("rlr.test.", sr, 20000));
         /* changed back: recorded by another thread (the reconcile thread, a lookup's answer) while the reload waits */
         const int64_t sb = kc_new("rlb.test.", 1);
@@ -10247,9 +10259,7 @@ static void kn_restarted(void) {
         left = 0;
         snapshot_apply_db_delta();
         for (int i = 0; i < KN_N; i++) {
-            a[i] = kc_ask(g_kn[i].zone);
-            store_zone_t z;
-            if (a[i] == KC_DROP && kc_rec(g_kn[i].zone, &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE)) a[i] = kc_ask_cold(g_kn[i].zone);
+            a[i] = kc_ask_stored(g_kn[i].zone);
             other[i] |= a[i] >= 80 && a[i] != g_kn[i].want;
             left += a[i] != g_kn[i].want;
         }

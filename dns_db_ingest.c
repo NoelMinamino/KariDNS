@@ -3230,6 +3230,18 @@ static void bulk_kick(ing_t *g) {
     g->bg_retry_ms = 0;                                  /* (a change ends the pause of a round with failures: it is not asked for seconds later) */
   }
 }
+#ifdef KARIDNS_UNIT_TEST
+/* tests: a change comes in the pause of a round with failures (an ing_t of its own); the milliseconds of the pause that are left */
+int64_t db_ingest_test_kick_pause(void) {
+  static ing_t t;
+  memset(&t, 0, sizeof(t));
+  t.store_proto = true;
+  t.bg_on = true;
+  t.bg_retry_ms = dns_mono_ms() + 5000;
+  bulk_kick(&t);
+  return t.bg_retry_ms ? t.bg_retry_ms - dns_mono_ms() : 0;
+}
+#endif
 
 /* ---- a primary that is to become a secondary, and could not now (sec_not_now()): asked for again after 1, 2, 4 ... 60 seconds.  The scan passes the zone over meanwhile (db_recon_hold()) ---- */
 enum { SECR_NONE = 0, SECR_LATER, SECR_REFUSED /* not before the zone, the configuration or the loader changes */ };

@@ -2109,6 +2109,40 @@ int main(void) {
     send_failed(f[0], &e, 0, "r.test.", m.u.fetch_req.request_id);
     CHECK(wake_next(&k, 5000) && k.failed);
 
+    /* -- without the zone store: a zone out of memory was asked for and the loader finds that it is a secondary now.  0: the settings come (the zone is a secondary); 1: it was deleted meanwhile, and the
+     *    late settings do not bring it back */
+    for (int del = 0; del < 2; del++) {
+        const char *zn = del ? "lsec2.test." : "lsec1.test.", *masters = "masters { 192.0.2.1; };";
+        const int64_t sid = 9701 + del;
+        uint8_t dg[KDB_DIGEST_LEN];
+        memset(dg, 7, sizeof(dg));
+        CHECK(dbreg_commit_cold("default", zn, sid, 5, dg, NULL) == 0);
+        snapshot_apply_db_delta();
+        CHECK(park_fetch_request(0, "default", zn, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+        CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, zn) == 0);
+        const uint64_t id = m.u.fetch_req.request_id;
+        if (del) {
+            CHECK(dbreg_delete("default", zn, sid) == 1);
+            snapshot_apply_db_delta();
+        }
+        kdb_enc_begin(&e, KDB_T_ZONE_BEGIN);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, zn); kdb_enc_i64(&e, 3, sid); kdb_enc_u8(&e, 4, KDB_ZK_SECONDARY);
+        kdb_enc_u32(&e, 5, 0); kdb_enc_u32(&e, 6, 0); kdb_enc_u64(&e, 7, 0); kdb_enc_bytes(&e, 8, dg, sizeof(dg));
+        kdb_enc_str(&e, 9, masters); kdb_enc_u64(&e, 11, id);
+        kdb_enc_end(&e);
+        kdb_enc_begin(&e, KDB_T_ZONE_END);
+        kdb_enc_u64(&e, 1, 0);
+        kdb_enc_end(&e);
+        ch_send(f[0], &e);
+        const bool woken = wake_next(&k, 5000);                              /* (the request is over) */
+        const zone_db_entry_t *se = dbreg_lookup_entry("default", zn);
+        CHECK(woken);
+        if (del ? se != NULL : !se || !se->is_secondary) printf("  %s: %s\n", zn, del ? "the late settings brought the deleted zone back" : "the settings did not make it a secondary");
+        CHECK(del ? se == NULL : se && se->is_secondary);
+        (void)dbreg_delete("default", zn, sid);
+        snapshot_apply_db_delta();
+    }
+
     /* -- a restarted loader: the supervisor hands over a new pair of streams; what was not answered is asked again */
     CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
     CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
