@@ -227,7 +227,7 @@ test('the memory of good credentials never lets a credential in: the database de
   const r = await d.request('POST', '/auth/login', { body: { user: 'root', password: 'correct horse battery' }, headers: xff('192.0.2.9') });
   const cookie = /karidns_session=([^;]+)/.exec(r.headers.get('set-cookie'))[1];
   const csrf = r.body.csrf;
-  const tok = (await d.as({ cookie, csrf })('POST', '/tokens', { body: { name: 'ci' }, headers: xff('192.0.2.9') })).body.token;
+  const tok = (await d.as({ cookie, csrf })('POST', '/tokens', { body: { name: 'ci', password: 'correct horse battery' }, headers: xff('192.0.2.9') })).body.token;
   assert.equal((await d.request('GET', '/auth/me', { token: tok, headers: xff('192.0.2.9') })).status, 200);
   assert.equal((await d.request('GET', '/auth/me', { cookie, headers: xff('192.0.2.9') })).status, 200);
   assert.equal(d.app.recentAuth.map.size, 2, 'the cookie and the token');
@@ -287,9 +287,9 @@ test('require-totp is judged at every request of a session: a stricter mode and 
   assert.deepEqual([me.body.session.totp_ok, me.body.session.totp_step], [false, 'enrol']);
   assert.equal((await dom('GET', '/datasets')).status, 200);
   // the step is done: the session is replaced by one that has done it, and it is good under every mode that follows
-  const enrol = await root('POST', '/auth/totp', { body: { action: 'enroll' } });
+  const enrol = await root('POST', '/auth/totp', { body: { action: 'enroll', password: 'correct horse battery' } });
   assert.equal(enrol.status, 200);
-  const done = await root('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, Date.now()) } });
+  const done = await root('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, Date.now()), password: 'correct horse battery' } });
   assert.equal(done.status, 200);
   const root2 = d.as({ cookie: /karidns_session=([^;]+)/.exec(done.headers.get('set-cookie'))[1], csrf: done.body.csrf });
   assert.equal((await root2('GET', '/principals')).status, 200);
@@ -311,7 +311,7 @@ test('require-totp is judged at every request of a session: a stricter mode and 
 test('require-totp: an API token is exempt from the interactive step; a user of a provider that answers for the second factor is not asked for it (js-server#4)', withDeploy({}, async (d) => {
   await cast(d);
   const root = d.as(await d.login('root', 'correct horse battery'));
-  const tok = (await root('POST', '/tokens', { body: { name: 'ci' } })).body.token;
+  const tok = (await root('POST', '/tokens', { body: { name: 'ci', password: 'correct horse battery' } })).body.token;
   d.app.oidc.configure([{ name: 'idp', issuer: 'https://idp.example.test', clientId: 'c', clientSecret: 's', scopes: ['openid'], label: 'Example', mfa: 'idp' },
     { name: 'plain', issuer: 'https://plain.example.test', clientId: 'c', clientSecret: 's', scopes: ['openid'], label: 'Plain', mfa: 'totp' }]);
   const rootId = (await d.backend.tx({}, (tx) => S.principalByName(tx, 'root'))).id;
@@ -362,9 +362,9 @@ test('mfa_ok: a TOTP code at the sign-in, a verification and a confirmation make
   const S1 = await d.login('dom', 'dom password 12345');
   const T = await d.login('dom', 'dom password 12345');
   assert.deepEqual(await sessions(), ['10', '10']);
-  const enrol = await d.as(T)('POST', '/auth/totp', { body: { action: 'enroll' } });
+  const enrol = await d.as(T)('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
   const secret = enrol.body.secret;
-  const done = await d.as(T)('POST', '/auth/totp', { body: { action: 'confirm', code: code(secret, clock.t) } });
+  const done = await d.as(T)('POST', '/auth/totp', { body: { action: 'confirm', code: code(secret, clock.t), password: 'dom password 12345' } });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   problem(await d.as(S1)('GET', '/datasets'), 401, 'unauthenticated');
   problem(await d.as(T)('GET', '/datasets'), 401, 'unauthenticated');
@@ -407,7 +407,7 @@ test('the password change replaces the session that made it and, unless all is f
   const a = await d.login('dom', 'dom password 12345');
   const b = await d.login('dom', 'dom password 12345');
   const c = await d.login('dom', 'dom password 12345');
-  const tok = (await d.as(a)('POST', '/tokens', { body: { name: 'ci' } })).body.token;
+  const tok = (await d.as(a)('POST', '/tokens', { body: { name: 'ci', password: 'dom password 12345' } })).body.token;
   const domId = (await d.backend.tx({}, (tx) => S.principalByName(tx, 'dom'))).id;
   for (let i = 0; i < 10; i++) d.app.lockouts.fail(domId, '198.51.100.7');
   // all omitted: the default is to end the others
@@ -421,7 +421,7 @@ test('the password change replaces the session that made it and, unless all is f
   problem(await d.as(c)('GET', '/auth/me'), 401, 'unauthenticated');
   const a2 = { cookie: /karidns_session=([^;]+)/.exec(r.headers.get('set-cookie'))[1], csrf: r.body.csrf };
   assert.equal((await d.as(a2)('GET', '/auth/me')).status, 200, 'the new one is the person\'s');
-  assert.equal((await d.request('GET', '/auth/me', { token: tok })).status, 200, 'the API tokens stay unless tokens is true');
+  problem(await d.request('GET', '/auth/me', { token: tok }), 401, 'unauthenticated');          // (R4-4: the API tokens are revoked unless tokens is false)
   assert.equal(d.app.lockouts.locked(domId, '198.51.100.7'), true, 'a lock of another network is not the person\'s to clear');
   // all: false keeps the other sessions, and still replaces this one
   const e = await d.login('dom', 'a new password 123');
@@ -432,10 +432,11 @@ test('the password change replaces the session that made it and, unless all is f
   assert.equal((await d.as(f)('GET', '/auth/me')).status, 200);
   assert.equal((await d.as(a2)('GET', '/auth/me')).status, 200);
   assert.equal((await d.as({ cookie: /karidns_session=([^;]+)/.exec(r2.headers.get('set-cookie'))[1], csrf: r2.body.csrf })('GET', '/auth/me')).status, 200);
-  // tokens: true revokes them
-  const r3 = await d.as(f)('POST', '/auth/password', { body: { current: 'yet another one 12', new: 'a third password 12', tokens: true } });
+  // tokens: false keeps them
+  const tok3 = (await d.as(f)('POST', '/tokens', { body: { name: 'ci3', password: 'yet another one 12' } })).body.token;
+  const r3 = await d.as(f)('POST', '/auth/password', { body: { current: 'yet another one 12', new: 'a third password 12', tokens: false } });
   assert.equal(r3.status, 200);
-  problem(await d.request('GET', '/auth/me', { token: tok }), 401, 'unauthenticated');
+  assert.equal((await d.request('GET', '/auth/me', { token: tok3 })).status, 200);
   // the session count is exact: the old ones are gone from the table, not only refused
   assert.equal((await d.backend.tx({}, (tx) => tx.get('SELECT count(*) AS n FROM auth.sessions WHERE principal_id = $1', [domId]))).n, 1);
 }));

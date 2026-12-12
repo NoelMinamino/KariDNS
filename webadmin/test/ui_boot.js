@@ -16,9 +16,9 @@ export const VERSION = {
   ui: { reload_after_change: false, reload_all: true, require_totp: 'none', max_rrsets: 1000, max_records: 1000, zone_text_limit: 1024 },
 };
 
-export const meDoc = (clock, { grants = [GRANT_GLOBAL], global = true } = {}) => ({
+export const meDoc = (clock, { grants = [GRANT_GLOBAL], global = true, session = {} } = {}) => ({
   api: 1, principal: PRINCIPAL, groups: [], tenants: [], capabilities: { global, manage_principals: global, manage_policies: global, create_zones: global, grant_on: [] }, grants,
-  session: { csrf: 'csrf-1', totp_ok: true, expires_at: new Date(clock.now() + 12 * 3600 * 1000).toISOString(), idle_timeout: 1800 },
+  session: { csrf: 'csrf-1', totp_ok: true, expires_at: new Date(clock.now() + 12 * 3600 * 1000).toISOString(), idle_timeout: 1800, ...session },
 });
 
 export async function bootApp({ routes = {}, hash = '', me = {}, version = VERSION, languages = ['en'], storage } = {}) {

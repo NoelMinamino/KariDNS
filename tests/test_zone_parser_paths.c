@@ -3143,6 +3143,246 @@ static void test_r3_pr3_zone_parser(void) {
 }
 
 
+/* ---------------------------------------------------------------- R3-Z1 (review of 2026-12-11): linear validate_zone_dname() and RRSIG / RRset TTL grouping */
+static double r3z1_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* "$ORIGIN example." + SOA + `napex` records of the apex and `nchild` A records of distinct children; `extra` is appended */
+static char *r3z1_text(size_t napex, const char *apex_fmt, size_t nchild, const char *extra) {
+    size_t cap = 256 + (napex + nchild) * 48 + strlen(extra);
+    char *t = malloc(cap), *p;
+    assert(t);
+    p = t + snprintf(t, cap, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n");
+    for (size_t i = 0; i < napex; i++) p += sprintf(p, apex_fmt, i);
+    for (size_t i = 0; i < nchild; i++) p += sprintf(p, "c%zu A 192.0.2.1\n", i);
+    strcpy(p, extra);
+    return t;
+}
+
+/* the old code took about 15 s for this shape on a fast host, the new takes a few milliseconds: the bound is far from both */
+#define R3Z1_N 40000
+#define R3Z1_BOUND_S 2.0
+
+static void r3z1_dname_case(const char *what, const char *text, int expect, const char *msg) {
+    zt_t z;
+    parse_error_t e = {0};
+    zt_load(&z, text);
+    ASSERT_PARSED(&z);
+    assert(build_zone_index(&z.arena, true) == 0);
+    double t0 = r3z1_now();
+    int rc = validate_zone_dname(&z.arena, &e);
+    double dt = r3z1_now() - t0;
+    if (rc != expect || dt > R3Z1_BOUND_S || (msg && (!e.error_message || strcmp(e.error_message, msg) != 0)))
+        fprintf(stderr, "R3-Z1 %s: validate_zone_dname() = %d (expected %d) in %.3f s (bound %.1f s), message '%s'\n", what, rc, expect, dt,
+                R3Z1_BOUND_S, e.error_message ? e.error_message : "(none)");
+    assert(rc == expect && dt <= R3Z1_BOUND_S);
+    if (msg) assert(e.error_message && strcmp(e.error_message, msg) == 0);
+    printf("  -> %s: %d in %.4f s\n", what, rc, dt);
+    zt_free(&z);
+}
+
+/* The old harmonize_rrset_ttls() read as brute force: the TTL every record has after it, from the TTLs it was written with. */
+static void r3z1_expected_ttls(const zone_arena_t *a, uint32_t *out) {
+    for (size_t i = 0; i < a->count; i++) out[i] = a->records[i].ttl_value;
+    for (size_t i = 0; i < a->count; i++) {
+        const dns_record_t *ri = &a->records[i];
+        if (!ri->name || ri->type_code == 46) continue;
+        uint32_t m = ri->ttl_value;
+        for (size_t j = 0; j < a->count; j++) {
+            const dns_record_t *rj = &a->records[j];
+            if (rj->name && rj->type_code == ri->type_code && strcasecmp(rj->name, ri->name) == 0 && dns_record_same_visibility(rj, ri) && rj->ttl_value < m)
+                m = rj->ttl_value;
+        }
+        out[i] = m;
+    }
+    for (size_t i = 0; i < a->count; i++) {
+        const dns_record_t *ri = &a->records[i];
+        if (!ri->name || ri->type_code != 46) continue;
+        uint16_t covered = ri->is_cached ? ri->cache.rrsig.type_covered : (ri->rdata_count >= 1 && ri->rdata[0] ? (uint16_t)get_type_code(ri->rdata[0]) : 0);
+        if (covered == 0) continue;
+        for (size_t j = 0; j < a->count; j++) {
+            const dns_record_t *rj = &a->records[j];
+            if (rj->name && rj->type_code == covered && strcasecmp(rj->name, ri->name) == 0) { out[i] = out[j]; break; }
+        }
+    }
+}
+
+static void test_r3z1_linear_checks(void) {
+    printf("[TEST] R3-Z1: validate_zone_dname() and the RRset TTL grouping are linear, with the results of the walk of the hash chains...\n");
+    char *t;
+
+    /* the shape of the review: N apex TXT + N child names, no DNAME */
+    t = r3z1_text(R3Z1_N, "@ TXT \"t%zu\"\n", R3Z1_N, "");
+    r3z1_dname_case("no DNAME, 40000 apex TXT + 40000 children", t, 0, NULL);
+    free(t);
+    /* a DNAME elsewhere: the set path runs for every record; a name beside it and one below it */
+    t = r3z1_text(R3Z1_N, "@ TXT \"t%zu\"\n", R3Z1_N, "d DNAME target.example.\nd2 A 192.0.2.1\n");
+    r3z1_dname_case("a DNAME, 40000 apex TXT + 40000 children, none below it", t, 0, NULL);
+    free(t);
+    t = r3z1_text(R3Z1_N, "@ TXT \"t%zu\"\n", R3Z1_N, "d DNAME target.example.\nx.d A 192.0.2.1\n");
+    r3z1_dname_case("a DNAME, 40000 apex TXT + 40000 children, one below it", t, -1, "Record exists under a DNAME (RFC 6672 violation)");
+    free(t);
+
+    /* zone_arena_check_limits() groups the records of a name through its hash chain too: one pass per name, so this shape is linear (no change was
+     * needed; the test keeps it so) */
+    {
+        zt_t z;
+        char e[320];
+        zone_limits_t lim = {0};
+        lim.max_per_type = 1000000;
+        lim.max_types_per_name = 50;
+        t = r3z1_text(R3Z1_N, "@ TXT \"t%zu\"\n", R3Z1_N, "");
+        zt_load(&z, t);
+        free(t);
+        ASSERT_PARSED(&z);
+        assert(build_zone_index(&z.arena, true) == 0);
+        double t0 = r3z1_now();
+        assert(zone_arena_check_limits(&z.arena, &lim, e, sizeof(e)) == 0);
+        double dt = r3z1_now() - t0;
+        if (dt > R3Z1_BOUND_S) fprintf(stderr, "R3-Z1: zone_arena_check_limits() took %.3f s (bound %.1f s)\n", dt, R3Z1_BOUND_S);
+        assert(dt <= R3Z1_BOUND_S);
+        printf("  -> zone_arena_check_limits(), 40000 apex TXT + 40000 children: %.4f s\n", dt);
+        zt_free(&z);
+    }
+
+    /* the semantics (RFC 6672 section 2.4), the same as before */
+    static const char *const H = "$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n";
+    static const struct { const char *rrs; int rc; const char *what; } SEM[] = {
+        { "", 0, "no DNAME" },
+        { "d DNAME t.example.\n", 0, "a DNAME alone" },
+        { "d DNAME t.example.\nx.d A 192.0.2.1\n", -1, "a name below a DNAME" },
+        { "d DNAME t.example.\na.b.d A 192.0.2.1\n", -1, "a name two labels below a DNAME" },
+        { "d DNAME t.example.\nX.D TXT \"x\"\n", -1, "below, in another case" },
+        { "D DNAME t.example.\nx.d A 192.0.2.1\n", -1, "the DNAME in another case" },
+        { "d DNAME t.example.\nd2 A 192.0.2.1\nd.e A 192.0.2.1\nd MX 10 ns\n", 0, "a sibling, a longer name that ends in d, other types at the DNAME owner" },
+        { "d DNAME t.example.\nd DNAME u.example.\nx.d A 192.0.2.1\n", -1, "two DNAME RRs at one owner" },
+        { "d DNAME t.example.\na\\.d A 192.0.2.1\n", 0, "an escaped dot is no label boundary" },
+        { "x.d A 192.0.2.1\nd DNAME t.example.\n", -1, "the name below comes first" },
+        { "@ DNAME t.example.\n", 0, "a DNAME at the apex, the apex records are not below it" },
+        { "@ DNAME t.example.\nx A 192.0.2.1\n", -1, "a DNAME at the apex with a name in the zone" },
+        { "d DNAME t.example.\ne DNAME t.example.\nx.e A 192.0.2.1\n", -1, "two DNAMEs, a name below the second" },
+    };
+    for (size_t i = 0; i < N(SEM); i++) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s%s", H, SEM[i].rrs);
+        zt_t z;
+        parse_error_t e = {0};
+        zt_load(&z, buf);
+        ASSERT_PARSED(&z);
+        assert(build_zone_index(&z.arena, true) == 0);
+        int rc = validate_zone_dname(&z.arena, &e);
+        if ((rc < 0 ? -1 : 0) != SEM[i].rc) fprintf(stderr, "R3-Z1 semantics '%s': rc %d, expected %d\n", SEM[i].what, rc, SEM[i].rc);
+        assert((rc < 0 ? -1 : 0) == SEM[i].rc);
+        if (rc < 0) assert(e.error_message && strcmp(e.error_message, "Record exists under a DNAME (RFC 6672 violation)") == 0 && e.error_offset == 0);
+        zt_free(&z);
+    }
+    {   /* no hash table (not indexed): nothing to check, as before */
+        zt_t z;
+        parse_error_t e = {0};
+        zt_load(&z, "$ORIGIN example.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\nd DNAME t.example.\nx.d A 192.0.2.1\n");
+        ASSERT_PARSED(&z);
+        assert(validate_zone_dname(&z.arena, &e) == 0 && validate_zone_dname(NULL, &e) == 0);
+        zt_free(&z);
+    }
+
+    /* harmonize_rrset_ttls(): 40000 RRSIGs of one owner whose covered RRset is not there (the walk of the chain per RRSIG), and 20000 records of one
+     * owner and type that are all in a class of their own (tinydns time stamps) */
+    {
+        enum { M = 40000, M2 = 20000 };
+        size_t cap = 256 + M * 200;
+        char *p, *s = malloc(cap);
+        assert(s);
+        p = s + snprintf(s, cap, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n");
+        for (int i = 0; i < M; i++)
+            p += sprintf(p, "@ %d IN RRSIG A 13 2 3600 20300101000000 20200101000000 %d example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==\n", 100 + i % 7, i);
+        zt_t z;
+        zt_load(&z, s);
+        free(s);
+        ASSERT_PARSED(&z);
+        double t0 = r3z1_now();
+        assert(build_zone_index(&z.arena, true) == 0);
+        double dt = r3z1_now() - t0;
+        if (dt > R3Z1_BOUND_S) fprintf(stderr, "R3-Z1: build_zone_index() of 40000 RRSIGs without their RRset took %.3f s (bound %.1f s)\n", dt, R3Z1_BOUND_S);
+        assert(dt <= R3Z1_BOUND_S);
+        printf("  -> 40000 RRSIGs of one owner, no covered RRset: indexed in %.4f s\n", dt);
+        zt_free(&z);
+
+        s = malloc(cap);
+        assert(s);
+        p = s + snprintf(s, cap, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n");
+        for (int i = 0; i < M2; i++) p += sprintf(p, "@ %d TXT \"t%d\"\n", 100 + i % 5, i);
+        zt_load(&z, s);
+        free(s);
+        ASSERT_PARSED(&z);
+        for (size_t i = 0; i < z.arena.count; i++)
+            if (z.arena.records[i].type_code == 16) z.arena.records[i].tinydns_ttd = (time_t)(1000 + i);   /* a class of its own each */
+        t0 = r3z1_now();
+        assert(build_zone_index(&z.arena, true) == 0);
+        dt = r3z1_now() - t0;
+        if (dt > R3Z1_BOUND_S) fprintf(stderr, "R3-Z1: build_zone_index() of 20000 TXT in classes of their own took %.3f s (bound %.1f s)\n", dt, R3Z1_BOUND_S);
+        assert(dt <= R3Z1_BOUND_S);
+        printf("  -> 20000 TXT of one owner, each with its own time stamp: indexed in %.4f s\n", dt);
+        zt_free(&z);
+    }
+
+    /* the TTLs after harmonize_rrset_ttls() are the ones of the brute force, on random small zones: owners in two cases, TTLs, RRSIGs that cover a
+     * type that is there, one that is not and RRSIG itself, restricted records (time stamp, countdown, location, tags in two cases) */
+    {
+        static const char *const OWN[] = { "@", "a", "A", "b.a", "w" };
+        static const char *const TYP[] = { "A 192.0.2.1", "TXT \"x\"", "MX 10 ns", "RRSIG A 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
+                                           "RRSIG TXT 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
+                                           "RRSIG RRSIG 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
+                                           "RRSIG MX 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==" };
+        static const unsigned TTLS[] = { 60, 300, 3600 };
+        uint32_t seed = 12345;
+        size_t checked = 0, changed = 0;
+        for (int trial = 0; trial < 300; trial++) {
+            char s[8192], *p = s;
+            p += sprintf(p, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n");
+            int nrec = 3 + (int)(seed % 14);
+            for (int k = 0; k < nrec; k++) {
+                seed = seed * 1103515245u + 12345u;
+                unsigned r = seed >> 8;
+                p += sprintf(p, "%s %u IN %s\n", OWN[r % N(OWN)], TTLS[(r / 5) % 3], TYP[(r / 15) % N(TYP)]);
+            }
+            zt_t z;
+            zt_load(&z, s);
+            ASSERT_PARSED(&z);
+            uint32_t exp[64];
+            assert(z.arena.count <= 64);
+            for (size_t i = 0; i < z.arena.count; i++) {
+                dns_record_t *r = &z.arena.records[i];
+                seed = seed * 1103515245u + 12345u;
+                unsigned v = seed >> 12;
+                if (v % 5 == 0) r->tinydns_ttd = (time_t)(1 + (v / 5) % 2);
+                if (v % 7 == 0) r->tinydns_ttl_countdown = true;
+                if (v % 11 == 0) r->tinydns_loc[0] = 'a';
+                if (v % 13 == 0) r->bind_location_tag = arena_strdup(&z.arena, (v / 13) % 2 ? "Eu" : "eu");
+                if (v % 17 == 0) r->ecs_subnet_tag = arena_strdup(&z.arena, (v / 17) % 2 ? "T1" : "t1");
+            }
+            assert(build_zone_index(&z.arena, false) == 0);
+            r3z1_expected_ttls(&z.arena, exp);
+            assert(build_zone_index(&z.arena, true) == 0);
+            for (size_t i = 0; i < z.arena.count; i++) {
+                if (z.arena.records[i].ttl_value != exp[i])
+                    fprintf(stderr, "R3-Z1 trial %d record %zu '%s' type %u: ttl %u, brute force %u\n%s", trial, i, z.arena.records[i].name,
+                            z.arena.records[i].type_code, z.arena.records[i].ttl_value, exp[i], s);
+                assert(z.arena.records[i].ttl_value == exp[i]);
+                checked++;
+            }
+            for (size_t i = 0; i < z.arena.count; i++)
+                if (z.arena.records[i].ttl_value != exp[i] || exp[i] != 300) changed++;
+            zt_free(&z);
+        }
+        assert(checked > 1000 && changed > 100);
+        printf("  -> %zu record TTLs of 300 random zones equal the brute force\n", checked);
+    }
+    printf("  -> R3-Z1 passed.\n");
+}
+
 int main(void) {
     printf("=== Starting Zone Parser Path Coverage Tests ===\n");
     test_r3_pr3_zone_parser();
@@ -3186,6 +3426,7 @@ int main(void) {
     test_bind_rr_types_batch9();
     test_bind_zonefile_batch11();
     test_audit_gemini_zone();
+    test_r3z1_linear_checks();
     printf("=== All Zone Parser Path Coverage Tests PASSED ===\n");
     return 0;
 }

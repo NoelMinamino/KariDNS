@@ -313,7 +313,7 @@ test('S15: the account page has the sections; the password form checks what it c
   ui.type(again, 'a long enough password');
   routes['POST /auth/password'] = problem(403, 'wrong-password');
   await ui.submit(form);
-  assert.deepEqual(ui.last('POST', '/auth/password').body, { current: 'old password 1', new: 'a long enough password', all: true, tokens: false });
+  assert.deepEqual(ui.last('POST', '/auth/password').body, { current: 'old password 1', new: 'a long enough password', all: true, tokens: true });
   assert.equal(ui.input('current').parentNode.querySelector('p.error').textContent, en['api.wrong-password']);
   assert.equal(ui.env.document.activeElement, ui.input('current'));
   routes['POST /auth/password'] = problem(400, 'weak-password');
@@ -324,11 +324,11 @@ test('S15: the account page has the sections; the password form checks what it c
   assert.equal(form.querySelector('p.msg.error').textContent, en['api.rate-limited']);
   // the box "sign out my other sessions" is sent as it is
   ui.input('all').click();
-  ui.input('tokens').click();   // "revoke my API tokens" (off by default; audit, 0.6.2)
+  ui.input('tokens').click();   // "revoke my API tokens" (on by default since 0.7, R4-4: the click switches it off)
   routes['POST /auth/password'] = reply(200, { api: 1, password: 'changed' });
   await ui.submit(form);
   assert.equal(ui.last('POST', '/auth/password').body.all, false);
-  assert.equal(ui.last('POST', '/auth/password').body.tokens, true);
+  assert.equal(ui.last('POST', '/auth/password').body.tokens, false);
   assert.equal(form.querySelector('p[role=status]').textContent, en['account.pw-changed']);
   for (const n of ['current', 'new', 'again']) assert.equal(ui.input(n).value, '', `${n} is cleared after the change`);
   // R3, H7-A1: the service replaces the session that changed the password, and its answer has the new CSRF token: this tab takes it (and reads the session again)

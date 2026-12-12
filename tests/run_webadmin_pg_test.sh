@@ -13,6 +13,9 @@
 #   P4  --create-admin needs the connection of the table owner (the API role cannot make the first user), the connection files are checked like the loader's;
 #   P5  --rotate-totp-key refuses the API role's connection (row level security binds it) before it writes anything, and with the owner's it wraps every stored
 #       TOTP secret again, keeps the old key as totp.key.old and leaves no totp.key.new.
+#   P6  the compare-and-swap of the credential state (R4-6, review of 2026-12-11): a login, a password change and the minting of a token wait for the advisory lock
+#       of the user's credential state that the owner holds, and are refused after the owner resets the password or disables the user meanwhile
+#       (webadmin/test/it_cas_pg.mjs).
 # SKIP (exit 0) when PostgreSQL is not reachable (tests/db/pg_lib.sh), the role may not create roles, the password login over 127.0.0.1 is not accepted, node 22.13
 # or newer, webadmin/node_modules/pg (run `npm ci --ignore-scripts` in webadmin/) or a binary is missing.  About 60 seconds.
 set -u
@@ -190,6 +193,10 @@ aq "$SUBU" "UPDATE karidns_auth.audit_log SET op = 'D'" | grep -q "permission de
 pq "UPDATE karidns_auth.principals SET disabled = true WHERE name = 'sub'" > /dev/null
 same "a disabled user sees nothing" "$(aq "$SUBU" 'SELECT count(*) FROM records')" 0
 same "...and its sessions are gone (the API deleted them when it disabled the user)" "$(pq "SELECT count(*) FROM karidns_auth.sessions s JOIN karidns_auth.principals p ON p.id = s.principal_id WHERE p.name = 'sub'")" 0
+
+echo "-- P6: the credential state is compared at the commit, with a real concurrent change (R4-6, review of 2026-12-11)"
+export IT_BASE="http://127.0.0.1:$PORT/api/v1" IT_ORIGIN="http://127.0.0.1:$PORT"
+asu "$NODE" "$T/app/webadmin/test/it_cas_pg.mjs" "$T/ci_owner" > "$T/cas.out" 2>&1 && ok "a login, a password change and a token wait for the lock and are refused after a reset or a disable ($(tail -1 "$T/cas.out"))" || bad "the compare-and-swap of the credential state" "$(grep FAIL "$T/cas.out"; tail -3 "$T/cas.out")"
 
 echo "-- afterwards"
 kill -TERM "$SRV" 2>/dev/null

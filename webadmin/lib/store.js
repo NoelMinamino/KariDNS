@@ -148,9 +148,48 @@ export async function recordLoginSuccess(tx, id, wrappedTotp, oldTotp) {
   return true;
 }
 
+// R4-6 (review of 2026-12-11): the credential state of a principal (its password, its link, whether it is disabled, its sessions and tokens) is changed or relied on
+// in a transaction that holds this lock first.  A login, a password change and the minting of a token read the state again after taking it, so what they commit was
+// authenticated against the state that is current at the commit; a reset, a disable or a promotion that runs at the same time waits, or is waited for, and its
+// statements then see the session or token the other made.  On PostgreSQL READ COMMITTED gives every statement a new snapshot, so the statements after the lock see
+// what the other transaction committed; it is an advisory lock of the transaction (pg_advisory_xact_lock is executable by every role), taken in the order of the keys
+// so that two transactions that take several cannot wait for each other.  SQLite3 runs one write transaction at a time (BEGIN IMMEDIATE): nothing to take.
+export const CREDENTIAL_LOCK = 0x4b617269;           // the first key of the lock ('Kari'); the second is the id of the principal (modulo 2^31)
+// (one statement for all of them, in the order of the keys: no round trip per principal.  Each lock is an entry of the lock table until the commit, so a group of
+// very many members can exceed max_locks_per_transaction: docs/karidns-webadmin.md)
+export async function lockCredentials(tx, ids) {
+  if (tx.dialect !== 'pg') return;
+  const keys = [...new Set(ids.map((id) => id % 2147483648))].sort((a, b) => a - b);
+  if (keys.length) await tx.all('SELECT pg_advisory_xact_lock($1::integer, k) FROM unnest($2::integer[]) AS u(k) ORDER BY k', [CREDENTIAL_LOCK, keys]);
+}
+
+// R4-10: the ids of the closure of `under` (itself and its members, directly or through groups): promoting() takes the locks of their credential state before it
+// changes anything
+export async function closureOf(tx, under) {
+  return (await tx.all(`SELECT c.member_id AS id FROM ${tx.A}principal_closure c WHERE c.group_id = $1`, [under])).map((r) => Number(r.id));
+}
+
+// R4-10: of the principals in the closure of `under` (itself and its members, directly or through groups), the ids of those that are global masters now (a
+// global_master grant of their own or of a group they are in that is not disabled, as effectiveGrants counts it).  The caller is a global master, who sees every grant.
+export async function globalsUnder(tx, under) {
+  const rows = await tx.all(`SELECT DISTINCT c.member_id AS id FROM ${tx.A}principal_closure c
+                               JOIN ${tx.A}principal_closure up ON up.member_id = c.member_id
+                               JOIN ${tx.A}principals gp ON gp.id = up.group_id AND NOT gp.disabled
+                              WHERE c.group_id = $1 AND EXISTS (SELECT 1 FROM ${tx.A}grants g WHERE g.principal_id = up.group_id AND g.role = 'global_master')`, [under]);
+  return new Set(rows.map((r) => Number(r.id)));
+}
+
+// R4-2: does this principal, or a group it is in (directly or through groups), hold a global_master grant, enabled or not?  (A member added to such a group is, or
+// becomes when the group is enabled, a global master.)
+export async function holdsGlobal(tx, id) {
+  return Boolean(await tx.get(`SELECT 1 AS yes FROM ${tx.A}principal_closure up JOIN ${tx.A}grants g ON g.principal_id = up.group_id AND g.role = 'global_master'
+                                WHERE up.member_id = $1 LIMIT 1`, [id]));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------- sessions, tokens
-export const createSession = (tx, s) => tx.run(`INSERT INTO ${tx.A}sessions (id_hash, principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, mfa_ok, client) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8)`,
-  [s.idHash, s.principalId, s.csrfHash, tx.ts(s.createdMs), tx.ts(s.expiresMs), s.totpOk, s.mfaOk, s.client]);
+// (created_at is the time of the sign-in, which a replacement keeps; last_seen is now: lastSeenMs, else createdMs)
+export const createSession = (tx, s) => tx.run(`INSERT INTO ${tx.A}sessions (id_hash, principal_id, csrf_hash, created_at, last_seen, expires_at, totp_ok, mfa_ok, client) VALUES ($1, $2, $3, $4, $9, $5, $6, $7, $8)`,
+  [s.idHash, s.principalId, s.csrfHash, tx.ts(s.createdMs), tx.ts(s.expiresMs), s.totpOk, s.mfaOk, s.client, tx.ts(s.lastSeenMs ?? s.createdMs)]);
 
 // -> { principal_id, csrf_hash, created, last_seen, expires, totp_ok, mfa_ok } of an unexpired session of a principal that is not disabled, else undefined.
 // PostgreSQL: through the function that finds it before a principal is known (the policy shows a principal its own sessions only)

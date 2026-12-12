@@ -592,10 +592,10 @@ test('require-totp reaches the provider sign-in: the session must enrol, then gi
     const as = (cookie, csrfToken) => (m, p, o = {}) => w.d.request(m, p, { cookie, csrf: csrfToken, origin: ORIGIN, ...o });
     assert.equal((await as(r.session, csrf)('GET', '/datasets')).status, 403);
     assert.equal((await as(r.session, csrf)('GET', '/datasets')).body.type, 'urn:karidns:api:totp-required');
-    // enrolment works for a user with no password
-    const en = await as(r.session, csrf)('POST', '/auth/totp', { body: { action: 'enroll' } });
+    // enrolment works after a sign-in with a provider (alice has a password too: R4-3 asks for it)
+    const en = await as(r.session, csrf)('POST', '/auth/totp', { body: { action: 'enroll', password: 'alice password 1234' } });
     assert.equal(en.status, 200);
-    const cf = await as(r.session, csrf)('POST', '/auth/totp', { body: { action: 'confirm', code: code(en.body.secret, t) } });
+    const cf = await as(r.session, csrf)('POST', '/auth/totp', { body: { action: 'confirm', code: code(en.body.secret, t), password: 'alice password 1234' } });
     assert.equal(cf.status, 200);
     const s2 = /karidns_session=([^;]+)/.exec(cf.headers.get('set-cookie'))[1];
     assert.equal((await as(s2, cf.body.csrf)('GET', '/datasets')).status, 200);
@@ -818,3 +818,40 @@ test('the secrets are not in the answers, the log or the database', async () => 
 
 
 
+
+// R4-6 (review of 2026-12-11): the sign-in reads the link and the user in one transaction and writes the session in another; a change of the link or a disable in between
+// wins (the third write transaction of a sign-in is the session's: the start puts the state, the callback takes it)
+test('the sign-in with a provider writes no session when the link is removed, the user disabled or TOTP turned on between the lookup and the session (R4-6)', async () => {
+  const w = await world();
+  try {
+    const sessions = async () => (await w.d.backend.tx({}, (tx) => tx.get('SELECT count(*) AS n FROM auth.sessions WHERE principal_id = $1', [w.alice]))).n;
+    const between = (change) => {
+      const orig = w.d.backend.tx.bind(w.d.backend);
+      let writes = 0;
+      w.d.backend.tx = async (opts, fn) => {
+        if (opts.write && ++writes === 3) await orig({ write: true }, change);
+        return orig(opts, fn);
+      };
+      return () => { w.d.backend.tx = orig; };
+    };
+    let undo = between((tx) => S.clearOidc(tx, w.alice));
+    let r = await browse(w.d);
+    undo();
+    assert.deepEqual([fails(r), r.session, await sessions()], ['failed', undefined, 0]);
+    assert.ok(w.d.log.lines.some((l) => /alice: the link or the user changed during the sign-in/.test(l)), w.d.log.lines.join('\n'));
+    await w.d.backend.tx({ write: true }, (tx) => S.setOidc(tx, w.alice, w.idp.issuer, 'subject-1'));
+    undo = between((tx) => S.updatePrincipal(tx, w.alice, { disabled: true }));
+    r = await browse(w.d);
+    undo();
+    assert.deepEqual([fails(r), await sessions()], ['failed', 0]);
+    await w.d.backend.tx({ write: true }, (tx) => S.updatePrincipal(tx, w.alice, { disabled: false }));
+    // TOTP turned on in between (the step was judged by the state read first)
+    undo = between((tx) => S.setTotp(tx, w.alice, 'a secret confirmed meanwhile', true));
+    r = await browse(w.d);
+    undo();
+    assert.deepEqual([fails(r), await sessions()], ['failed', 0]);
+    await w.d.backend.tx({ write: true }, (tx) => S.setTotp(tx, w.alice, null, false));
+    r = await browse(w.d);
+    assert.ok(r.session, 'without a change in between the sign-in works');
+  } finally { await w.close(); }
+});
