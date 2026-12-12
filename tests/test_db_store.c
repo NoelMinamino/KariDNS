@@ -10374,6 +10374,24 @@ static int ku_probes(int64_t ms) {
     for (int64_t at = 1000, step = 2000; at <= ms; at += step, step *= 2) n++;
     return n;
 }
+/* the database is away: every request that is open fails, of any zone (one that another case left, too) */
+static void ku_fail_open(void) {
+    for (int i = 0; i < g_nkr; i++)
+        if (!g_kr[i].done) kc_send_failed(&g_kr[i], true);
+}
+/* the next of the n zones that is asked for (more often than n0[] says, which is set anew); -1: none in ms */
+static int ku_next(char (*zn)[32], int n, int *n0, int ms) {
+    const int64_t end = mono_ms() + ms;
+    for (;;) {
+        for (int i = 0; i < n; i++)
+            if (kc_count(zn[i]) > n0[i]) {
+                n0[i] = kc_count(zn[i]);
+                return i;
+            }
+        if (mono_ms() >= end) return -1;
+        kc_poll(20);
+    }
+}
 static void ku_cases(void) {
     store_zone_t z;
     if (kc_case("unread", "the loader could not read the database for a body, or for the settings of a secondary: the zone is not marked as refused and is asked for again; one that the database has without an SOA is marked")) {
@@ -10440,7 +10458,7 @@ static void ku_cases(void) {
         const int64_t end = mono_ms() + 10000;                           /* (a window) */
         while (mono_ms() < end) {
             kc_poll(50);
-            for (int i = 0; i < N1 + N2; i++) kc_send_failed(kc_open(zn[i]), true);
+            ku_fail_open();
         }
         const int may = ku_probes(mono_ms() - t1);
         int asked = 0, marked = 0;
@@ -10510,6 +10528,70 @@ static void ku_cases(void) {
         for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
         kc_change("ozo.test.", so, KDB_CH_DELETE, 0, 0, false);
     }
+    if (kc_case("db-away-probe", "the database is away, and the zone that is tried gets no answer, is deleted or changes while it is tried: another zone is tried after it, and the view comes back when one is read")) {
+        enum { N = 10, M = 4 };
+        char zn[N + M][32];
+        int64_t s[N + M];
+        int n0[N + M], t[4] = { -1, -1, -1, -1 };
+        bool gone[N + M] = { false };
+        const int64_t was = g_ing_fetch_timeout_ms;
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N + M; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "dp%02d.test.", i);
+            s[i] = ++g_ksid;
+        }
+        for (int i = 0; i < N; i++) kc_pri(zn[i], s[i], 1);
+        for (int i = 0; i < N; i++) kc_send_failed(kc_want(zn[i], 10000), true);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) == 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d reads in a row failed: %d line(s) that the database cannot be read (want 1)", N, atomic_load(&g_log_lines));
+        kc_change(zn[0], s[0], KDB_CH_DELETE, 0, 0, false);              /* (one that waits in the list) */
+        gone[0] = true;
+        g_ing_fetch_timeout_ms = 3000;
+        for (int i = 0; i < N + M; i++) n0[i] = kc_count(zn[i]);
+        const int d0 = n0[0];
+        for (int i = N; i < N + M; i++) kc_pri(zn[i], s[i], 1);          /* (zones for the scan) */
+        const int64_t t0 = mono_ms();
+        t[0] = ku_next(zn, N + M, n0, 20000);                            /* no answer */
+        CHECK_MSG(t[0] >= 0, "no zone was tried in 20 s");
+        t[1] = ku_next(zn, N + M, n0, 30000);                            /* deleted, and no answer */
+        const int64_t t1 = mono_ms();
+        printf("    %s was tried and got no answer; the next one that was tried, after %lld ms: %s\n", t[0] < 0 ? "none" : zn[t[0]], (long long)(t1 - t0), t[1] < 0 ? "none" : zn[t[1]]);
+        CHECK_MSG(t[1] >= 0 && t[1] != t[0], "the zone that got no answer (%s) is tried again and no other is (then %s): the view stays away for as long as that zone cannot be read", t[0] < 0 ? "none" : zn[t[0]], t[1] < 0 ? "none" : zn[t[1]]);
+        if (t[1] >= 0) {
+            kc_change(zn[t[1]], s[t[1]], KDB_CH_DELETE, 0, 0, false);
+            gone[t[1]] = true;
+            t[2] = ku_next(zn, N + M, n0, 40000);                        /* changed, and its read fails */
+            CHECK_MSG(t[2] >= 0 && t[2] != t[1], "%s was deleted while it was tried: no other zone was tried in 40 s (%s)", zn[t[1]], t[2] < 0 ? "none" : zn[t[2]]);
+        }
+        if (t[2] >= 0) {
+            kc_pri(zn[t[2]], s[t[2]], 2);
+            kc_send_failed(kc_open(zn[t[2]]), true);
+            t[3] = ku_next(zn, N + M, n0, 40000);
+            CHECK_MSG(t[3] >= 0, "%s changed while it was tried: no zone was tried in 40 s", zn[t[2]]);
+        }
+        printf("    tried: %s, %s (deleted), %s (changed), %s in %lld ms\n", t[0] < 0 ? "none" : zn[t[0]], t[1] < 0 ? "none" : zn[t[1]], t[2] < 0 ? "none" : zn[t[2]], t[3] < 0 ? "none" : zn[t[3]],
+               (long long)(mono_ms() - t0));
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d line(s) that the database cannot be read (want 1)", atomic_load(&g_log_lines));
+        g_ing_fetch_timeout_ms = was;
+        log_count("the database of view 'default' can be read again");
+        int left = N + M;
+        for (const int64_t t2 = mono_ms(); left > 0 && mono_ms() - t2 < 60000;) {      /* the database is back */
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N + M; i++) {
+                if (gone[i]) continue;
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) kc_send_pri(r, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "%d zones are not stored 60 s after the database is back, %d line(s) that it is (want 1)", left, atomic_load(&g_log_lines));
+        CHECK_MSG(kc_count(zn[0]) == d0, "%s was deleted and was asked for %d more time(s)", zn[0], kc_count(zn[0]) - d0);
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N + M; i++)
+            if (!gone[i]) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+    }
     if (kc_case("db-away-list", "the database goes away when every wanted zone is on its way and the scan has ended: one zone at a time is tried, no zone is forgotten, not at a change of the configuration either")) {
         enum { N = 10 };
         char zn[N + 1][32];
@@ -10530,7 +10612,7 @@ static void ku_cases(void) {
         int64_t t0 = mono_ms();
         while (mono_ms() - t0 < 8000) {                                  /* (a window) */
             kc_poll(50);
-            for (int i = 0; i < N; i++) kc_send_failed(kc_open(zn[i]), true);
+            ku_fail_open();
         }
         int may = ku_probes(mono_ms() - t0);
         for (int i = 0; i < N; i++) all += kc_count(zn[i]);
@@ -10544,7 +10626,7 @@ static void ku_cases(void) {
         all = 0;
         for (t0 = mono_ms(); mono_ms() - t0 < 60000 && (all < 1 || kc_count(zn[N]) < 1);) {
             kc_poll(50);
-            for (int i = 0; i <= N; i++) kc_send_failed(kc_open(zn[i]), true);
+            ku_fail_open();
             all = -before;
             for (int i = 0; i < N; i++) all += kc_count(zn[i]);
         }
@@ -11000,7 +11082,10 @@ static void kc_cases(void) {
         const int64_t s = kc_new("con.test.", 1);
         kc_change("con.test.", s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 2, false);
         CHECK_MSG(kc_rec("con.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "%s (want KNOWN, NONSTORE)", kc_recstr("con.test."));
-        CHECK(kc_want("con.test.", 10000) != NULL);
+        kc_req_t *r = kc_want("con.test.", 10000);
+        CHECK(r != NULL);
+        kc_send_failed(r, false);                                        /* (a request that is never answered is made again for ever, and would be one of the cases that follow) */
+        kc_change("con.test.", s, KDB_CH_DELETE, 0, 0, false);
     }
 }
 
