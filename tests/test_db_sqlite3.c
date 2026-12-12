@@ -4623,6 +4623,26 @@ static void test_unread_names(void) {
     bc_close(&b);
     sqlite3_close(db);
 
+    /* the change log does not tell of a name that changes, as the triggers on `domains` are not there (all, or the one of an update), and in WAL mode nor does the file: nothing that was found before holds */
+    for (int k = 0; k < 2; k++) {
+        db = un_db(k ? "un4u.db" : "un4.db", path, sizeof(path), true);
+        if (!db) return;
+        add_simple_zone(db, 1, 10, "g.test");
+        add_simple_zone(db, 2, 20, "n.test");
+        raw_exec(db, "PRAGMA journal_mode = WAL");
+        raw_exec(db, k ? "DROP TRIGGER karidns_trg_domains_upd" : "DROP TRIGGER karidns_trg_domains_ins; DROP TRIGGER karidns_trg_domains_upd; DROP TRIGGER karidns_trg_domains_del");
+        if (!bc_open(&b, path)) return;
+        st = bc_load(&b, KDB_BATCH_STARTUP, false);
+        CHECK_MSG(st == EXIT_OK && b.c.complete, "the first pass: %d", st);
+        st = bc_one(&b, "gone.test.");
+        CHECK_MSG(st == EXIT_OK && b.c.zd == 1, "a reload of a name that is not found, every name can be read: status %d, %d delete(s) (want 1)", st, b.c.zd);
+        raw_exec(db, "UPDATE domains SET name = CAST(name AS BLOB) WHERE id = 2");
+        st = bc_one(&b, "n.test.");
+        CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0, "a reload of n.test, whose name is a blob since, %s on domains: status %d, %d delete(s) (want 0)", k ? "no trigger of an update" : "no trigger", st, b.c.zd);
+        bc_close(&b);
+        sqlite3_close(db);
+    }
+
     /* `store none`, with and without the extension: the Backend's own id of the zone tells which one it is */
     for (int k = 0; k < 2; k++) {
         db = un_db(k ? "un2e.db" : "un2.db", path, sizeof(path), k == 1);
@@ -4661,10 +4681,10 @@ static void test_unread_names(void) {
     CHECK_MSG(st == EXIT_OK && b.c.complete, "the first pass: %d", st);
     sqlf(db, "UPDATE domains SET name = name || char(0) WHERE id <= %d", VS_NONAME_MAX + 2);
     st = bc_load(&b, KDB_BATCH_AUTO, false);
-    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && b.c.dels == 0 && !b.c.last, "%d names are no values: status %d, %d pass(es), %d delete(s), last %llu", VS_NONAME_MAX + 2, st, b.c.mb, b.c.dels, (unsigned long long)b.c.last);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && b.c.dels == 0 && !b.c.last, "%d names are no values: status %d, %d pass(es), %llu delete(s), last %d", VS_NONAME_MAX + 2, st, b.c.mb, (unsigned long long)b.c.dels, b.c.last);
     sqlf(db, "UPDATE domains SET name = 'k' || id || '.test' WHERE id <= %d", VS_NONAME_MAX);
     st = bc_load(&b, KDB_BATCH_AUTO, false);
-    CHECK_MSG(st == EXIT_OK && b.c.dels == 0 && !b.c.last, "the first %d are repaired: status %d, %d delete(s), last %llu (want 0: two are left, a loader that starts again must meet them)", VS_NONAME_MAX, st, b.c.dels, (unsigned long long)b.c.last);
+    CHECK_MSG(st == EXIT_OK && b.c.dels == 0 && !b.c.last, "the first %d are repaired: status %d, %llu delete(s), last %d (want 0: two are left, a loader that starts again must meet them)", VS_NONAME_MAX, st, (unsigned long long)b.c.dels, b.c.last);
     snprintf(n, sizeof(n), "k%d.test.", VS_NONAME_MAX + 1);
     st = bc_one(&b, n);
     CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0, "a reload of %s: status %d, %d delete(s) (want 0)", n, st, b.c.zd);
@@ -6543,6 +6563,59 @@ static void test_fetch_bad_cells(void) {
     for (int id = 211; id <= 214; id++)
         CHECK_MSG(e->found[id] == 1 && e->begin[id] == (id != 212) && e->failed[id] == (id == 212) && e->unread[id] == 0, "rounds of bodies, request %d: sent %d, refused %d, no verdict %d (want %s): %s", id, e->begin[id],
                   e->failed[id], e->unread[id], id == 212 ? "refused" : "sent", e->ev);
+    {   /* the log: a row of karidns_profiles refuses each zone that names it, and the lines are bounded as those of the cells, however often the zones are read */
+        enum { NP = REF_LINES + 10 };
+        char cap[620];
+        snprintf(cap, sizeof(cap), "%s.err2", path);
+        for (int i = 0; i < NP; i++) {
+            snprintf(q, sizeof(q), "pf%d.test", i);
+            add_simple_zone(db, 101 + i, 1000 + 10 * i, q);
+            sqlf(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (%d, 'X-KARIDNS-PROFILE', 'badp')", 101 + i);
+        }
+        ref_reset();
+        ecap_begin(cap);
+        t_fetch_worker = true;
+        int refused = 0;
+        for (int k = 0; k < 2; k++) {
+            fb->n = 0;
+            fb->lookup = false;
+            for (int i = 0; i < NP; i++) {
+                snprintf(q, sizeof(q), "pf%d.test.", i);
+                fb_req(fb, 401 + i, KDB_FETCH_FULL, q, 101 + i);
+            }
+            CHECK(fetch_batch(&x, &lc, fb) == 0);
+            fb_events(sv[1], e);
+            for (int i = 0; i < NP; i++) refused += e->failed[401 + i] == 1 && e->unread[401 + i] == 0;
+        }
+        t_fetch_worker = false;
+        char *said = ecap_end(cap);
+        int lines = said ? cap_count(said, "the profile 'badp' cannot be used") : -1;
+        CHECK_MSG(refused == 2 * NP && lines == REF_LINES, "%d zones name a profile that cannot be used, read twice: %d refused (want %d), %d line(s) in the log (want %d)", NP, refused, 2 * NP, lines, REF_LINES);
+        free(said);
+        /* b1.test is refused, again, repaired and read, refused, and refused in another view: named at the first, the fourth and the fifth read */
+        static const char *const step[] = { NULL, NULL, "UPDATE records SET ttl = 3600 WHERE id = 12", "UPDATE records SET ttl = 'abc' WHERE id = 12", NULL };
+        static const int want[] = { 1, 1, 1, 2, 3 };
+        ref_reset();
+        for (int k = 0; k < 5; k++) {
+            if (step[k]) raw_exec(db, step[k]);
+            if (k == 4) v.name = "beta";
+            if (k == 0) lines = 0;
+            ecap_begin(cap);
+            t_fetch_worker = true;
+            fb->n = 0;
+            fb_req(fb, 501, KDB_FETCH_FULL, "b1.test.", 1);
+            CHECK(fetch_one(&x, &lc, &fb->rq[0]) == 0);
+            t_fetch_worker = false;
+            said = ecap_end(cap);
+            lines += said ? cap_count(said, "records id 12:") : 100;
+            fb_events(sv[1], e);
+            CHECK_MSG(e->begin[501] == (k == 2) && lines == want[k], "read %d of b1.test: sent %d (want %d), %d line(s) so far (want %d): %s", k + 1, e->begin[501], k == 2, lines, want[k], said ? said : "");
+            if (k >= 3) CHECK_MSG(said && strstr(said, k == 4 ? "view 'beta'" : "view '__default__'"), "read %d: the line does not name the view: %s", k + 1, said ? said : "");
+            free(said);
+        }
+        v.name = "__default__";
+        ref_reset();
+    }
     keep_drop(&x);
     /* the database cannot be read: no verdict */
     v.source = (char *)"/nonexistent/dir/fb.db";

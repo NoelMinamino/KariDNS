@@ -9427,7 +9427,7 @@ static void kc_hook(zone_db_entry_t *old) {
 }
 /* the hook after the commit of the secondary and the write of its copy, before the record is changed (the ingest thread); NULL address: a build that has no such step */
 extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne) __attribute__((weak));
-enum { KCD_NONE = 0, KCD_MOVE, KCD_EXIT, KCD_SETTINGS };
+enum { KCD_NONE = 0, KCD_MOVE, KCD_EXIT, KCD_SETTINGS, KCD_REFUSED };
 static _Atomic int g_kcd_mode, g_kcd_calls, g_kcd_claimed, g_kcd_stored;
 static void kc_done_hook(zone_db_entry_t *ne) {
     const int mode = atomic_exchange(&g_kcd_mode, KCD_NONE);
@@ -9438,6 +9438,11 @@ static void kc_done_hook(zone_db_entry_t *ne) {
     atomic_store(&g_kcd_stored, kc_rec(g_kch_zone, &z) && z.state == STORE_STATE_STORED ? 1 : 0);
     if (mode == KCD_SETTINGS) {                                          /* (the database has newer settings of the secondary) */
         (void)kc_move(g_kch_zone, g_kch_sid, KDB_ZK_SECONDARY, 3);
+        return;
+    }
+    if (mode == KCD_REFUSED) {                                           /* (the loader refuses the settings that were asked for since: what the end of such a request does) */
+        if (db_store_commit_begin("default", g_kch_zone, NULL) == DBC_OK) db_store_mark_refused("default", g_kch_zone, STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT, 0);
+        db_store_commit_end();
         return;
     }
     if (mode == KCD_MOVE) {
@@ -12453,6 +12458,21 @@ static void kt_cases(void) {
         CHECK_MSG(a == 81 && kc_secondary("nw.test.") == 1 && kc_copy_serial("nw.test.") == 1, "%s (want 192.0.2.81), entry %d (want 1), the copy serial %u (want 1)", kc_str(a), kc_secondary("nw.test."),
                   (unsigned)kc_copy_serial("nw.test."));
     }
+    if (kc_case("refused-done", "the loader refuses the settings of the new secondary before the write that takes the image of the primary away: the zone stays marked as refused")) {
+        const int64_t s = kc_new("rd.test.", 1);
+        const uint16_t both = STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT;
+        g_kch_zone = "rd.test.";
+        g_kch_sid = s;
+        atomic_store(&g_kcd_calls, 0);
+        atomic_store(&g_kcd_mode, KCD_REFUSED);
+        atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+        CHECK(kc_become("rd.test.", s));
+        atomic_store(&db_ingest_test_handover_done_hook, NULL);
+        const bool have = kc_rec("rd.test.", &z);
+        CHECK_MSG(atomic_load(&g_kcd_calls) == 1 && have && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE) && (z.flags & both) == both,
+                  "the window %d, %s, flags %#x (want KNOWN, NONSTORE and the two marks %#x)", atomic_load(&g_kcd_calls), kc_recstr("rd.test."), have ? (unsigned)z.flags : 0u, (unsigned)both);
+        kc_change("rd.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
     if (kc_case("settings-missing", "the record of the primary names settings whose text the store does not have: its data cannot be used, the secondary is made without it and answers after its first transfer")) {
         const int64_t s = kc_new("sg.test.", 1);
         store_t *st = db_store_handle();
@@ -12950,6 +12970,52 @@ static void kv_late(void) {
     CHECK_MSG(left == 0, "the databases answer: %d zones are not stored", left);
 }
 
+/* ... and one thread of the loader reads a long queue of view A, which is asked for before the zones of view B: what comes for A is no silence of B's database.  A loader with more threads looks the same when B's
+ * database is silent and A's is not, so that this holds for a longer time only */
+static void kv_busy(void) {
+    enum { N = 6 };
+    char zn[N][32];
+    int64_t s[N];
+    kv_view(0);
+    const int64_t so = kc_new("xaq.test.", 1);
+    kv_view(1);
+    CHECK(kc_scan_over(10000));
+    for (int i = 0; i < N; i++) {
+        snprintf(zn[i], sizeof(zn[i]), "xbs%d.test.", i);
+        s[i] = ++g_ksid;
+        kc_pri(zn[i], s[i], 1);
+    }
+    for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+    log_count("the database of view 'other' cannot be read");
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    int64_t silence = 0, last = t0, at = -1;
+    int answers = 0, early = 0;
+    while (at < 0 && mono_ms() - t0 < 60000) {
+        kv_view(0);
+        kc_pri("xaq.test.", so, (uint64_t)(2 + answers));
+        kc_req_t *r = kc_want("xaq.test.", 1500);
+        kc_send_pri(r, so, (uint32_t)(2 + answers));
+        const int64_t now = mono_ms();
+        if (now - last > silence) silence = now - last;
+        last = now;
+        answers += r != NULL;
+        kc_poll(300);
+        if (atomic_load(&g_log_lines) > 0) at = mono_ms() - t0;
+        if (at >= 0 && at < 10000) early = 1;
+    }
+    printf("    view A answered %d times, the longest time without %lld ms; view B, whose requests have no answer, was taken for away after %lld ms\n", answers, (long long)silence, (long long)at);
+    CHECK_MSG((!early || silence >= 4000) && answers > 5, "the database of view B was taken for away after %lld ms, while the loader answered for view A (%d times, the longest time without %lld ms; 4 s are silence)", (long long)at,
+              answers, (long long)silence);
+    CHECK_MSG(at >= 0, "the database of view B gave nothing for 60 s (twenty times the time of a request are 20 s), and was not taken for away while view A was answered");
+    g_ing_fetch_timeout_ms = 30000;
+    log_count(NULL);
+    kv_view(1);
+    const int left = kv_store(zn, s, N, 1, NULL, 90000);
+    CHECK_MSG(left == 0, "the database of view B answers: %d zones are not stored", left);
+    kv_view(0);
+}
+
 /* phase 14: an unlogged first fill, and the pass of the database ends as one that is not complete, as it does while the name of a zone cannot be read: every pass ends so until somebody repairs the name.  The bodies
  * of the zones that it listed come unlogged; then the fill is over, although no pass ended complete.  One zone is refused and has no body: that is no reason to wait
  * either, and phase 15 is the same with a pass that is complete.  Phase 16: the pass of the view is complete, and the second view is never listed (its database cannot be opened) */
@@ -13031,6 +13097,48 @@ static void ks_gap(void) {
     CHECK_MSG(store_bulk(st) == 0 && d >= 7500, "the unlogged fill %s %lld ms after the second pass (want an end after 8 s: the next view may be listed only then)", store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
 }
 
+/* phase 18: the name of a zone cannot be read and the database is written all the time: a pass follows the other, none is complete, and the time between two is shorter than that between two looks of the store.  The
+ * fill is over all the same */
+static void ks_passes(void) {
+    pz_t z;
+    kdb_msg_t m;
+    store_t *st = db_store_handle();
+    char one[1][32] = { "kp0.test." };
+    if (&db_store_test_bulk_short_max_ms != NULL) db_store_test_bulk_short_max_ms = 1000;
+    memset(&z, 0, sizeof(z));
+    z.sid = ++g_ksid;
+    snprintf(z.name, sizeof(z.name), "%s", one[0]);
+    z.kind = KDB_ZK_PRIMARY;
+    z.stamped = true;
+    z.gen = 1;
+    z.time = 10;
+    int64_t t0 = 0, gap = 0, ended = mono_ms();
+    int n = 0;
+    while (n == 0 || (store_bulk(st) != 0 && mono_ms() - t0 < 60000)) {
+        p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+        p_manifest_begin(g_ka[0], &g_ke, g_kbid, 1, ++g_kcur, true);
+        if (n && mono_ms() - ended > gap) gap = mono_ms() - ended;
+        if (n) for (const int64_t t = mono_ms(); mono_ms() - t < 1300;) kc_poll(50);      /* (the pass reads the list) */
+        p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, &z, 1);
+        p_manifest_end(g_ka[0], &g_ke, g_kbid, 1, 1, g_kcur, false);
+        p_batch_end(g_ka[0], &g_ke, g_kbid++, 1, 0);
+        const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+        ended = mono_ms();
+        CHECK_MSG(ok, "pass %d has no answer", n + 1);
+        if (!ok) return;
+        if (n++ == 0) {
+            const int left = kv_store(one, &z.sid, 1, 1, NULL, 20000);
+            CHECK_MSG(left == 0, "%s is not stored", one[0]);
+            CHECK_MSG(store_bulk(st) == 1, "store_bulk %d after the first pass (want 1): the case shows nothing", store_bulk(st));
+            t0 = mono_ms();
+        }
+        for (const int64_t t = mono_ms(); mono_ms() - t < 700;) kc_poll(50);
+    }
+    const int64_t d = mono_ms() - t0;
+    printf("    %d passes, none complete, at most %lld ms between two: the unlogged fill %s after %lld ms\n", n, (long long)gap, store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
+    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after its zone was stored, while a pass follows the other", (long long)d);
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -13060,9 +13168,11 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 13) {
         kv_fill();
         kv_late();
+        kv_busy();
     }
     else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
     else if (phase == 17) ks_gap();
+    else if (phase == 18) ks_passes();
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
     else if (phase == 4) kl_restarted();
@@ -13287,10 +13397,10 @@ static int run_hide(const char *dir, const char *mode) {
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[14] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 } };
-    for (int part = 0; part < 14; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
+    static const struct { int first, last; } ph_of[15] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 } };
+    for (int part = 0; part < 15; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
         if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         if (only && part != 2 && part != one) continue;
         char dir[600], cmd[1000];
         snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
