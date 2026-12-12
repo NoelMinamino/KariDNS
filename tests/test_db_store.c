@@ -11163,6 +11163,37 @@ static void kt_cases(void) {
         a = kc_ask("ol2.test.");
         CHECK_MSG(cs == 3 && a == 83, "ol2: the data of the transfer is not in the store any more: the copy serial %u (want 3), %s, answered %s (want 192.0.2.83)", (unsigned)cs, kc_recstr("ol2.test."), kc_str(a));
     }
+    if (kc_case("back-full", "a secondary without a copy is to be a primary again and the store is full when the body comes: the secondary goes on answering, the only stored data stays, and the body is taken when there is room")) {
+        const int64_t s = kc_new("bf.test.", 1);
+        atomic_store(&xfr_store_test_put_fail, 1000000);
+        CHECK(kc_become("bf.test.", s));
+        kc_pri("bf.test.", s, 3);
+        CHECK_MSG(kc_rec("bf.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE) && (z.flags & STORE_F_KIND_CHG), "changed back: %s (want STORED, NONSTORE, CHANGES)", kc_recstr("bf.test."));
+        kc_req_t *r = kc_want("bf.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        kw_full(true);
+        kc_send_pri(r, s, 4);
+        store_stats_t ss;
+        const int64_t end = mono_ms() + 10000;
+        do {
+            kc_poll(50);
+            store_stats(db_store_handle(), &ss);
+        } while (ss.space_level != 2 && mono_ms() < end);
+        CHECK_MSG(ss.space_level == 2, "the store did not refuse the body in 10 s: the case shows nothing");
+        usleep(300000);                                                  /* (the end of that commit) */
+        snapshot_apply_db_delta();
+        int a = kc_ask("bf.test.");
+        CHECK_MSG(a == 81 && kc_secondary("bf.test.") == 1 && kc_rec("bf.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1, "full: %s (want 192.0.2.81), entry %d (want 1), %s (want STORED, serial 1)",
+                  kc_str(a), kc_secondary("bf.test."), kc_recstr("bf.test."));
+        kw_full(false);
+        atomic_store(&xfr_store_test_put_fail, 0);
+        r = kc_want("bf.test.", 20000);
+        CHECK_MSG(r != NULL, "with room the body is not asked for in 20 s, %s", kc_recstr("bf.test."));
+        kc_send_pri(r, s, 4);
+        CHECK_MSG(kw_stored("bf.test.", 4, 10000) && kc_until("bf.test.", 80, 10000, &a), "with room: %s, %s (want 192.0.2.80)", kc_recstr("bf.test."), kc_str(a));
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
     if (kc_case("root-deleted", "the root zone, a secondary, is deleted while its settings are on their way: it does not come back")) {
         const int64_t s = ++g_ksid;
         kc_change(".", s, KDB_CH_UPSERT, KDB_ZK_SECONDARY, 1, false);
@@ -11381,10 +11412,11 @@ static void kt_cases(void) {
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */
-enum { KT_OVER = 0, KT_CONS, KT_N };
+enum { KT_OVER = 0, KT_CONS, KT_BACK, KT_N };
 static const struct { const char *zone, *what; int want; } g_ktz[KT_N] = {
     { "t1.test.", "changed back during its first transfer, and the record could not be written", 83 },
     { "t2.test.", "a secondary without a copy, then a catalog consumer (0: anything but the old data)", 0 },
+    { "t3.test.", "a secondary without a copy that is to be a primary again, whose body has not come: the only stored data", 81 },
 };
 /* (in a process in which no write has failed yet) the first minute after the start of the machine: a write that fails is logged, at once, and every kind of failure by itself */
 static void kt_first_minute(void) {
@@ -11459,6 +11491,12 @@ static void kt_leave(void) {
     CHECK(kc_become(g_ktz[KT_CONS].zone, s2));
     atomic_store(&xfr_store_test_put_fail, 0);
     kc_change(g_ktz[KT_CONS].zone, s2, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+    const int64_t s3 = kc_new(g_ktz[KT_BACK].zone, 1);
+    atomic_store(&xfr_store_test_put_fail, 1);
+    CHECK(kc_become(g_ktz[KT_BACK].zone, s3));
+    atomic_store(&xfr_store_test_put_fail, 0);
+    kc_pri(g_ktz[KT_BACK].zone, s3, 3);
+    CHECK_MSG(kc_secondary(g_ktz[KT_BACK].zone) == 1 && kc_ask_after(g_ktz[KT_BACK].zone, 3000) == 81, "%s: entry %d (want 1), %s", g_ktz[KT_BACK].zone, kc_secondary(g_ktz[KT_BACK].zone), kc_recstr(g_ktz[KT_BACK].zone));
     (void)kt_overtaken(g_ktz[KT_OVER].zone, 1000000);                    /* (the last: none is written any more) */
     usleep(1000000);                                                     /* (the journal, as in kn_leave()) */
     for (int i = 0; i < KT_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_ktz[i].zone, g_ktz[i].what, kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
@@ -11473,7 +11511,7 @@ static void kt_restarted(void) {
         usleep(10000);
     }
     for (int i = 0; i < KT_N; i++)
-        CHECK_MSG(old[i] == 0 && (g_ktz[i].want == 0 || a[i] == g_ktz[i].want), "%s, %s; after the restart: %s (want 192.0.2.%d), the old data %d time(s), %s, the copy serial %u", g_ktz[i].zone, g_ktz[i].what,
+        CHECK_MSG((old[i] == 0 || g_ktz[i].want == 81) && (g_ktz[i].want == 0 || a[i] == g_ktz[i].want), "%s, %s; after the restart: %s (want 192.0.2.%d), the old data %d time(s), %s, the copy serial %u", g_ktz[i].zone, g_ktz[i].what,
                   kc_str(a[i]), g_ktz[i].want, old[i], kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
 }
 

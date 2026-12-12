@@ -111,12 +111,12 @@ void db_store_defer_thread(bool on);
  *   - a zone it does not know: a record in the state KNOWN (the name index is complete after the pass; the body is fetched in the background, or when a query asks for it);
  *   - a zone whose version stamp (generation, changed_at of karidns_zone_state; the serial for a source without stamps; a zone without a state row is always asked for) is not the
  *     record's: the stamp is recorded and the record is marked STORE_F_STALE (its image keeps serving until the new body is installed); a zone the record has no image for stays KNOWN;
- *   - the same stamp: nothing.  A version that was refused (STORE_F_REJECTED_NEW) with this stamp is not asked for again;
+ *   - the same stamp: nothing.  A version that was refused (STORE_F_REJECTED_NEW) with this stamp is not asked for again; one over a limit of the configuration (STORE_F_REJ_LIMIT) is, when the configuration changes;
  *   - a zone whose id has another name (a rename) loses the old name; a name that another id holds is taken over;
  *   - a zone whose name the store cannot hold (the root zone) has no record: the Backend remembers it in a small list of its own (db_recon_apply()), fetches it like a
  *     secondary zone and serves it from the heap directory; it is logged once (NOTICE), counted (nonstore), and while a view has one its cursor is not kept (the next start lists the zones again);
  *   - a secondary or catalog zone is a KNOWN record with STORE_F_NONSTORE: it is a zone of the heap directory (never stored, never found by a query), and the record only makes the next
- *     start load it again.
+ *     start load it again; a primary with its image that becomes a secondary, and a secondary that becomes a primary, keep what they are until the change is made (STORE_F_KIND_CHG).
  * A pass marks one bit per zone id; at its end (complete) the zones of the view that the pass did not list are deleted (the sweep), unless that would delete more than 20 percent of the
  * view's zones and more than 1,000 (decision D7, the mass-delete guard): then nothing is deleted, ERROR is logged and `karictl reload -force` (a pass that the operator asked for) deletes them.
  * The cursor and the identity of the database are kept in the superblock per view: the first 8 bytes of the identity are the hash of the view's configuration (the store was not filled from
@@ -274,7 +274,7 @@ void db_store_rx_stats(uint64_t *texts, uint64_t *bytes, uint64_t *capped);
 extern int64_t db_store_test_rx_cap_ids;     /* the cap on the ids of received texts (-1: 1/8 of the ids); the test build (karidns-evict) takes it from KARIDNS_TEST_XFR_RX_CAP */
 #endif
 /* does the zone need the secondary's copy: has its record in the database view no image to answer from after a restart?  1: that of a secondary or catalog consumer (STORE_F_NONSTORE), or one without a body (KNOWN:
- * a secondary that is to become a primary, or a primary whose version the store could not take); *sid is its domains.id, *image: it still has the image of the primary it was.  0: it has, or there is no such record.
+ * a secondary that is to become a primary, or a primary whose version the store could not take); *sid is its domains.id, *image: it still has the image of the primary it was, and is not to be a primary again.  0: it has, or there is no such record.
  * -1: the record cannot be read now: nothing is deleted for it */
 int db_store_copy_need(const char *view, const char *zone, int64_t *sid, bool *image);
 /* can the store name the zone in a database view (not the root, not longer than STORE_NAME_MAX)?  A name it cannot is a zone of the heap directory only (un_apply()): its copy is not kept (W12) */
