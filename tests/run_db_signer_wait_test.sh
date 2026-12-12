@@ -338,7 +338,14 @@ if [ "${DB_STORE:-}" = on ]; then
     if wait_ans www.plain.test 192.0.2.13 10; then pass "store: a restart reads the change of an ordinary zone made while the server was down"
     else fail "store: after a restart the ordinary zone is not read (got '$(qa www.plain.test)')"; dbst | sed 's/^/         /'; fi
     wait_dbst "^    waiting for the signer: 1 zone(s): sg7.test$" 10 && pass "store: after the restart sg7.test still waits" || { fail "store: sg7.test does not wait after the restart"; dbst | sed 's/^/         /'; }
+    # (the hold of before the start is carried until the first batch ends: only an entry with the flag of that batch keeps it; one without lets it go at BATCH_END and the body is read)
+    wait_batch 0 10 || fail "no '[DB] batch ... complete' after the restart"
+    sleep 1                # (a check that something must not happen: the window for the body read after a hold that was let go)
     check_ans "store: ...and the restart keeps it held (the signed version)" "192.0.2.90" www.sg7.test
+    i=0; while [ $i -lt 50 ] && ! [ "$(sfk store.recon.signer.carried)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    hc=$(sfk store.recon.signer.carried)
+    [ "${hc:-0}" -ge 1 ] 2>/dev/null && pass "store: the start pass named it with the hold flag (store.recon.signer.carried=$hc)" \
+        || { fail "store: the hold of before the restart was not confirmed by the start pass (store.recon.signer.carried='$hc', held='$(sfk store.recon.signer.held)')"; dbst sg7.test | sed 's/^/         /'; }
 fi
 conf "signer-wait no;"
 $KCTL reconfig > /dev/null 2>&1

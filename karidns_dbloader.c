@@ -539,6 +539,7 @@ typedef struct {
     int64_t fetch_source_id;          /* 0.7 WP7a: the domains.id the Backend asked for (FETCH_REQ tag 8), 0 = any */
     struct fbatch *fb;                /* 0.7: several queued requests read together (fetch_batch()); NULL = one request, as fetch_one() */
     bool store_proto, store_full;     /* 0.7 WP7a: the store protocol is on for this load; a full pass was asked for (reload -force) */
+    int64_t list_t0;                  /* (CLOCK_MONOTONIC ms) when run_view_once() began to read the zone list: a plain pass of a source without a change log is timed from it (D3) */
     db_change_pos_t plan_pos;         /* the legacy protocol: the position of the change-log read of plan_diff() (F-50), kept in vstate_t.chpos when the load completes */
     char plan_epoch[24];              /* ... and the life of the server it was read under, kept in vstate_t.pepoch */
     bool plan_pos_ok;                 /* ... it was read (no error, no gap) */
@@ -3685,12 +3686,12 @@ static int conn_for(ctx_t *x, const db_source_t *src, bool *reused, dev_t *dev, 
  *   - a drain: pages of the change log after the cursor (changes_page), each distinct domain looked up by id (one statement) and sent as a CHANGES
  *     entry (upsert / delete); or
  *   - a pass: MANIFEST_BEGIN, pages of every domain of the source in id order (manifest_page), MANIFEST_END, and then a drain from the cursor taken
- *     before the pass.  A pass is made when there is no usable cursor (first fill, `reload -force`), when the change log has a gap, when the identity
- *     of the database differs, and for a source without karidns_changes (every change).
+ *     before the pass.  A pass is made when there is no usable cursor (first fill, `reload -force`), when the change log has a gap, and when the identity
+ *     of the database differs.
  * Bodies are not sent: the Backend asks for the ones it lacks with FETCH_REQ on the fetch stream (a worker of the pool converts the zone as always).
  * What is in memory: a page (ST_PAGE rows), the message being built, one looked up row; nothing grows with the number of zones.  A source without
- * karidns_zone_state (a plain PowerDNS schema, decision D3) is listed from the zone list (the zone table of the legacy loader, unsuited above 100,000
- * zones) with serials instead of stamps.  NOTIFY targets: a stored zone's NS set is in its image; the addresses of out-of-zone targets are looked up by
+ * karidns_zone_state (a plain PowerDNS schema, decision D3), or without a usable karidns_changes (its stamps never move), is listed from the zone list at
+ * every change (ST_PLAIN, st_emit_listed(): the zone table of the legacy loader, unsuited above 100,000 zones) with serials instead of stamps.  NOTIFY targets: a stored zone's NS set is in its image; the addresses of out-of-zone targets are looked up by
  * the Backend, and the loader finds them only for the summary of ONE zone when it is asked for one (apex_gather() with a FETCH_REQ mode 1), by query. */
 #define ST_PAGE 2048u                    /* rows of a manifest page / log rows of a changes page, and the most entries of one MANIFEST / CHANGES message */
 /* A MANIFEST or CHANGES message is ended (and the next one begun) once its body passes this many octets: an entry is at most about 1.1 KB (a name of up to
@@ -4792,7 +4793,7 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
     }
     if (nolog && !vs->nolog_warned) {
         vs->nolog_warned = true;
-        lg(LOG_NOTICE, "view '%s': the database has no karidns_changes table; every change lists every zone again and zones are compared by serial only, so an edit that keeps "
+        lg(LOG_NOTICE, "view '%s': the database has no usable change log (karidns_changes); every change lists every zone again and zones are compared by serial only, so an edit that keeps "
                        "the serial is not picked up (apply db/karidns_ext.*.sql, or 'karictl reload <zone> force')", io->vnames[x->vslot]);
     }
     /* 0.7 signer-wait (d): a pass of a start, of an auto batch or of a diff that keeps the holds (store_view()) holds the zones the signer's state says wait: their entries carry
@@ -4815,7 +4816,6 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
     cov_clear(vs);
     vs->need_full = false;
     x->change_seq = vs->seq;
-    const int64_t t0 = dns_mono_ms();
     int status = EXIT_OK;
     if (st_man_begin_msg(x, x->nz, 0, false, KDB_MF_PLAIN) != 0) {
         x->io_error = true;
@@ -4858,7 +4858,7 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         }
     }
     vs->nsigw = keep;
-    if (nolog && x->st.entries > ST_PLAIN_WARN) vs->hold_until = dns_mono_ms() + 10 * (dns_mono_ms() - t0);     /* D3: above 100,000 zones the next pass is not made before ten times this long */
+    if (nolog && x->st.entries > ST_PLAIN_WARN) vs->hold_until = dns_mono_ms() + 10 * (dns_mono_ms() - x->list_t0);     /* D3: above 100,000 zones the next pass (the read of the zone list and its messages) is not made before ten times this long */
 out:
     free(w.v);
     return status;
@@ -5323,6 +5323,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
         }
         goto have_zones;
     }
+    x->list_t0 = dns_mono_ms();
     rc = x->only_name && x->drv->find_zone ? x->drv->find_zone(x->conn, x->only_name, zone_cb, x) : x->drv->list_zones(x->conn, zone_cb, x);
     if (rc == DB_STOPPED && x->only_name && x->nz == 1 && !x->oom) rc = 0;     /* the one zone was found */
     if (rc != 0) {
@@ -7285,12 +7286,13 @@ static bool auto_open(struct lio *io, const lview_t *v, uint16_t slot, bool star
         if (strcmp(drv->name, "sqlite3") == 0)
             lg(LOG_WARNING, "view '%s': auto-reload is on but the database has no karidns_changes table; changes are noticed "
                             "(PRAGMA data_version) and zones are compared by serial only, so an edit that keeps the serial is not "
-                            "picked up (apply db/karidns_ext.sqlite3.sql, or 'karictl reload <zone>')",
+                            "picked up (apply db/karidns_ext.sqlite3.sql, or 'karictl reload <zone>'; with the zone store 'karictl reload <zone> force')",
                io->vnames[slot]);
         else
             lg(LOG_WARNING, "view '%s': auto-reload is on but the database has no usable karidns_changes table (schema version 2); "
                             "nothing is notified without the triggers of db/karidns_ext.pgsql.sql, and zones are compared by serial "
-                            "only (apply db/karidns_ext.pgsql.sql, or db/karidns_ext_v1_to_v2.pgsql.sql, or use 'karictl reload <zone>')",
+                            "only (apply db/karidns_ext.pgsql.sql, or db/karidns_ext_v1_to_v2.pgsql.sql, or use 'karictl reload <zone>'; with the zone "
+                            "store 'karictl reload <zone> force')",
                io->vnames[slot]);
     }
     if (!startup_pending) {                                 /* auto reload was just switched on, or the connection was lost: what */

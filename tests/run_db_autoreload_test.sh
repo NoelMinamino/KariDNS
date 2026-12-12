@@ -390,7 +390,7 @@ sq "DROP TABLE karidns_changes"
 conf "$T/s5.conf" "$DB" "store \"$T/store5\"; store-hot-list no; auto-reload yes; poll-interval 1; coalesce 200;"
 start_server "$T/s5.conf"
 check_ans "n1.test is served" "192.0.2.10" www.n1.test
-kari_wait_log "$LOG" "the database has no karidns_changes table; every change lists every zone again and zones are compared by serial only" 5 \
+kari_wait_log "$LOG" "the database has no usable change log (karidns_changes); every change lists every zone again and zones are compared by serial only" 5 \
     && pass "noted: no karidns_changes, zones compared by serial" || { fail "no note about the missing change log"; grep -i "karidns_changes\|\[DB\]" "$LOG" | tail -5 | sed 's/^/         /'; }
 sq "UPDATE records SET content = replace(content, ' 10 3600', ' 11 3600') WHERE type = 'SOA' AND name = 'n1.test'; UPDATE records SET content = '192.0.2.11' WHERE name = 'www.n1.test'"
 if wait_ans www.n1.test 192.0.2.11 10000; then pass "store, no change log: a serial bump is served after $WAIT_MS ms"

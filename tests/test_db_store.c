@@ -3913,14 +3913,16 @@ static void p_manifest_begin(int fd, kdb_enc_t *e, uint64_t batch, uint64_t coun
     kdb_enc_end(e);
     ch_send(fd, e);
 }
-typedef struct { int64_t sid; char name[64]; uint8_t kind; bool stamped; uint64_t gen, time; } pz_t;
+typedef struct { int64_t sid; char name[64]; uint8_t kind; bool stamped; uint64_t gen, time; bool hold, has_serial; uint32_t serial; } pz_t;
 static void p_manifest_page(int fd, kdb_enc_t *e, uint64_t batch, uint32_t page, const pz_t *z, int n) {
     kdb_enc_begin(e, KDB_T_MANIFEST);
     kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u32(e, 3, page);
     for (int i = 0; i < n; i++) {
         kdb_enc_nest_begin(e, 4);
         kdb_enc_i64(e, 1, z[i].sid); kdb_enc_name(e, 2, z[i].name); kdb_enc_u8(e, 3, z[i].kind); kdb_enc_u64(e, 4, z[i].gen); kdb_enc_u64(e, 5, z[i].time);
-        if (z[i].stamped) kdb_enc_u8(e, 6, KDB_EF_STAMPED);
+        const uint8_t fl = (uint8_t)((z[i].stamped ? KDB_EF_STAMPED : 0) | (z[i].hold ? KDB_EF_HOLD : 0));
+        if (fl) kdb_enc_u8(e, 6, fl);
+        if (z[i].has_serial) kdb_enc_u32(e, 7, z[i].serial);
         kdb_enc_nest_end(e);
     }
     kdb_enc_end(e);
@@ -3930,6 +3932,18 @@ static void p_manifest_end(int fd, kdb_enc_t *e, uint64_t batch, uint64_t n, uin
     kdb_enc_begin(e, KDB_T_MANIFEST_END);
     kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, n); kdb_enc_u64(e, 4, skipped); kdb_enc_u64(e, 5, cursor); kdb_enc_u8(e, 6, 1);
     kdb_enc_bytes(e, 7, g_pident, strlen(g_pident)); kdb_enc_u8(e, 8, complete ? 1 : 0);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+}
+/* a pass of a plain source (st_emit_listed(): KDB_MF_PLAIN, no cursor, no identity) */
+static void p_plain_pass(int fd, kdb_enc_t *e, uint64_t batch, const pz_t *z, int n) {
+    kdb_enc_begin(e, KDB_T_MANIFEST_BEGIN);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, (uint64_t)n); kdb_enc_u64(e, 4, 0); kdb_enc_u8(e, 5, 0); kdb_enc_u32(e, 7, KDB_MF_PLAIN);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+    p_manifest_page(fd, e, batch, 0, z, n);
+    kdb_enc_begin(e, KDB_T_MANIFEST_END);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, (uint64_t)n); kdb_enc_u64(e, 4, 0); kdb_enc_u64(e, 5, 0); kdb_enc_u8(e, 6, 0); kdb_enc_u8(e, 8, 1);
     kdb_enc_end(e);
     ch_send(fd, e);
 }
@@ -6284,6 +6298,65 @@ static int run_signer_hold(const char *dir) {
     if (n >= 1 && rq_find(rq, n, np_)) send_zone(f[0], &e, np_, 2, rq_find(rq, n, np_)->id, p_sid(ZP));
     CHECK(wait_rec(st, rp, STORE_STATE_STORED, 2, 0, false, 10000));     /* (the entry's stamp: none) */
     CHECK(zrec(st, rp, &z) && !(z.flags & STORE_F_SIGNER_HELD));
+
+    /* -- the same entries as the loader sends them: MANIFEST pages of a plain pass (KDB_MF_PLAIN; db_recon_entry_n() of the reconcile thread).  Q (stored, serial 1) waits: held once, not
+     *    written again by the next pass.  P (stored, serial 2) is named with the flag and the serial it has: the version here is the one in the database, nothing to wait for, so it is not
+     *    held (before: the stamp 0 and STORE_F_SIGNER_HELD were written, counted, and its release read a body that was here).  Then Q, held and STALE, is named without the flag and
+     *    without a serial: the hold is let go and its body asked for (before: PENDING, the record stayed held and the scan passed it).  (The pass lists P and Q only: the other zones
+     *    of this test are swept.) */
+    const int ZQ = 2103;
+    char nq_[64], rq_[64];
+    pn_name(nq_, sizeof(nq_), ZQ);
+    snprintf(rq_, sizeof(rq_), "m%04d.test", ZQ);
+    memset(c, 0, sizeof(c));
+    c[0] = (pc_t){ .sid = p_sid(ZQ), .op = KDB_CH_UPSERT, .has_name = true, .stamped = true, .gen = 1, .time = 10 };  snprintf(c[0].name, sizeof(c[0].name), "%s", nq_);
+    p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+    p_changes(a[0], &e, bid, ++cur, true, c, 1);
+    p_batch_end(a[0], &e, bid++, 1, 0);
+    CHECK(p_result(&mainc, &m, 10000));
+    n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
+    CHECK(rq_find(rq, n, nq_));
+    if (rq_find(rq, n, nq_)) send_zone(f[0], &e, nq_, 1, rq_find(rq, n, nq_)->id, p_sid(ZQ));
+    CHECK(wait_rec(st, rq_, STORE_STATE_STORED, 1, 1, false, 10000));
+    pz_t pz[2];
+    memset(pz, 0, sizeof(pz));
+    pz[0] = (pz_t){ .sid = p_sid(ZP), .kind = KDB_ZK_PRIMARY, .hold = true, .has_serial = true, .serial = 2 };  snprintf(pz[0].name, sizeof(pz[0].name), "%s", np_);
+    pz[1] = (pz_t){ .sid = p_sid(ZQ), .kind = KDB_ZK_PRIMARY, .hold = true, .has_serial = true, .serial = 2 };  snprintf(pz[1].name, sizeof(pz[1].name), "%s", nq_);
+    db_recon_status(&rst);
+    const uint64_t held1 = rst.signer_held;
+    for (int k = 0; k < 2; k++) {
+        if (k == 1) CHECK(zrec(st, rq_, &z) && store_set_stamp(st, z.zid, 7, 70, 0, 0) == 0);      /* (as above: a write of the held record shows as the stamp 0 again) */
+        p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+        p_plain_pass(a[0], &e, bid, pz, 2);
+        p_batch_end(a[0], &e, bid++, 2, 0);
+        CHECK(p_result(&mainc, &m, STORE_IO_WAIT_MS));
+        CHECK_MSG(zrec(st, rq_, &z) && z.state == STORE_STATE_STORED && z.serial == 1 && (z.flags & STORE_F_SIGNER_HELD), "a plain pass (%d): Q is not held (flags 0x%x)", k + 1, (unsigned)z.flags);
+        CHECK_MSG(zrec(st, rp, &z) && z.state == STORE_STATE_STORED && z.serial == 2 && !(z.flags & STORE_F_SIGNER_HELD),
+                  "a plain pass (%d): P, whose version is the database's, was held (flags 0x%x, stamp %llu/%llu)", k + 1, (unsigned)z.flags, (unsigned long long)z.stamp_gen,
+                  (unsigned long long)z.stamp_time);
+    }
+    CHECK_MSG(zrec(st, rq_, &z) && z.stamp_gen == 7 && z.stamp_time == 70, "a plain pass named the held Q again: written again (stamp %llu/%llu, want 7/70)",
+              (unsigned long long)z.stamp_gen, (unsigned long long)z.stamp_time);
+    db_recon_status(&rst);
+    CHECK_MSG(rst.signer_held == held1 + 1, "two plain passes: store.recon.signer.held moved by %llu (want 1: Q once, P never)", (unsigned long long)(rst.signer_held - held1));
+    n = rq_collect(&fetchc, rq, 16, 1000);
+    CHECK_MSG(n == 0, "two plain passes: %d fetch request(s) (P or the held Q was asked for)", n);
+    /* Q held and STALE (a newer version asked for before the hold), named without the flag and without a serial */
+    CHECK(zrec(st, rq_, &z) && store_set_stamp(st, z.zid, 7, 70, STORE_F_STALE, 0) == 0);
+    CHECK(zrec(st, rq_, &z) && (z.flags & STORE_F_SIGNER_HELD) && (z.flags & STORE_F_STALE));
+    pz[0].hold = false;
+    pz[1].hold = false;
+    pz[1].has_serial = false;
+    p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+    p_plain_pass(a[0], &e, bid, pz, 2);
+    p_batch_end(a[0], &e, bid++, 2, 0);
+    CHECK(p_result(&mainc, &m, STORE_IO_WAIT_MS));
+    CHECK_MSG(zrec(st, rq_, &z) && !(z.flags & STORE_F_SIGNER_HELD), "Q released by an entry without the flag and without a serial: still held (flags 0x%x)", (unsigned)z.flags);
+    n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
+    CHECK_MSG(rq_find(rq, n, nq_) != NULL, "the released Q: %d fetch request(s), none for it", n);
+    if (rq_find(rq, n, nq_)) send_zone(f[0], &e, nq_, 2, rq_find(rq, n, nq_)->id, p_sid(ZQ));
+    CHECK(wait_rec(st, rq_, STORE_STATE_STORED, 2, 0, false, 10000));
+    CHECK(zrec(st, rq_, &z) && !(z.flags & STORE_F_SIGNER_HELD));
     gc_snapshot_wait_idle();
     db_store_batch_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);

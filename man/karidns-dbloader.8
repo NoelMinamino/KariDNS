@@ -723,9 +723,12 @@ holds nothing: a reload of everything, \fBsigner\-wait no\fR), so it can name a
 zone the Backend had nothing signed of and read as it is (the Backend says that
 one in its own signer-wait WARNING and \fBstore.recon.signer.unsigned\fR) until
 the signer has signed it or it is no longer the signer's. Such entries have no
-stamp: one that names a record the Backend holds already leaves the record as it
-is (no write, \fBstore.recon.signer.held\fR is not counted again), and an entry
-without \fBhold\fR lets the hold go whatever its serial (the body is read).
+stamp, so the serial stands for the version: one with \fBhold\fR and the serial
+of the image the Backend has is not held (that version is the database's,
+nothing waits), one that names a record the Backend holds already leaves the
+record as it is (no write, \fBstore.recon.signer.held\fR is not counted again),
+and an entry without \fBhold\fR lets the hold go whatever its serial, also
+without one (the body is read).
 .IP \(bu 2
 \fBSources without the version 3 tables.\fR A PowerDNS schema without
 \fBkaridns_zone_state\fR has no stamps: every detected change is a pass, built

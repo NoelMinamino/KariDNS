@@ -4548,15 +4548,19 @@ comparison runs when the signer's state, read again, says it waits, and the
 zones on the loader's list of waiting zones that still have the metadata: all of
 them in a comparison of an auto batch (a gap, a replaced file), only those
 without a state row of the signer at a start and after overflowed requests (a
-zone the signer has signed meanwhile is read). A zone whose body the Backend
-fetches is read as the database has it then; when that version waits for the
-signer it does not replace the signed version the Backend has. In those moments
-an unsigned change can be served; the signer catches up within
-seconds. \fBkarictl dbstatus\fR shows the zones that wait, under the view:
-\fBwaiting for the signer: 2 zone(s): example.test, example.net\fR (the first
-six names, then \fBand N more\fR); the line is absent when no zone waits, and a
-signer that stopped shows as a count that does not go down. PowerDNS on the same
-database reads the database live and serves a change at once: documented in
+zone the signer has signed meanwhile is read). These rules after the first are
+those of a comparison of stamps: the comparison of a source without a change log
+holds only the zones the signer's state says wait, read in the snapshot its zone
+list is read in (nothing is written while it runs, and the list of waiting zones
+keeps only what that comparison held). A zone whose body the Backend fetches is
+read as the database has it then; when that version waits for the signer it does
+not replace the signed version the Backend has. In those moments an unsigned
+change can be served; the signer catches up within seconds. \fBkarictl
+dbstatus\fR shows the zones that wait, under the view: \fBwaiting for the
+signer: 2 zone(s): example.test, example.net\fR (the first six names, then
+\fBand N more\fR); the line is absent when no zone waits, and a signer that
+stopped shows as a count that does not go down. PowerDNS on the same database
+reads the database live and serves a change at once: documented in
 \fBkaridns\-dbloader(8)\fR. The setting is not used by a database without the
 metadata. The waiting set is per view (a zone that waits in one view does not
 hold the same name back in another), and a waiting zone that loses the metadata

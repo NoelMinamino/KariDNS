@@ -130,7 +130,8 @@
  *                     change-log cursor taken BEFORE the first page: the changes that came during the pass are in the CHANGES that follow it) |
  *                     5 cursor_valid u8 R (0: the source has no change log, tag 4 means nothing and the Backend keeps no cursor) | 6 db_ident bytes<=64 O (the
  *                     identity of the database, opaque; stored with the cursor and sent back in CONFIG) | 7 flags u32 R (bit0 KDB_MF_VERIFY reserved,
- *                     bit1 KDB_MF_PLAIN: a plain PowerDNS schema: no stamps, entries carry the serial)
+ *                     bit1 KDB_MF_PLAIN: a plain PowerDNS schema, or a source with karidns_zone_state but no usable change log: no stamps,
+ *                     entries carry the serial)
  *   MANIFEST (16)     One page of a pass: 1 batch_id u64 R | 2 view view R | 3 page u32 R (0, 1, ... in order) | 4 ENTRY nested, repeatable (<= KDB_MANIFEST_PAGE_MAX):
  *                     1 source_id i64 R (domains.id) | 2 name name R | 3 kind u8 R (0 primary, 1 secondary, 2 catalog) | 4 stamp_gen u64 R | 5 stamp_time u64 R
  *                     (karidns_zone_state.generation / changed_at) | 6 flags u8 O (bit0 KDB_EF_STAMPED: the stamp is real; absent / 0: the zone has no state row, and the
@@ -247,7 +248,7 @@
  * is max(R, fmax * FGP_HALF / (FGP_HALF + P)) (dns_db_ingest.c fill_limit_of()).  4 is bulk_reserve() at the default fetch-concurrency 16: the share halves when as many requests wait as the fill's floor has bodies */
 #define FGP_HALF 4u
 #define KDB_MF_VERIFY 0x1u           /* MANIFEST_BEGIN flags: a verify pass (entries carry digests; reserved) */
-#define KDB_MF_PLAIN 0x2u            /* ... a plain PowerDNS schema: no stamps, serials */
+#define KDB_MF_PLAIN 0x2u            /* ... a plain PowerDNS schema (or no usable change log): no stamps, serials */
 #define KDB_EF_STAMPED 0x1u          /* MANIFEST / CHANGES entry flags: the stamp (generation, changed_at) is real */
 #define KDB_EF_FORCE 0x2u            /* CHANGES entry: read the body whatever the stamp says */
 #define KDB_EF_HOLD 0x4u             /* CHANGES upsert and MANIFEST entry (signer-wait, 0.7): a zone the Backend has keeps the version it has; one it does not have is read as it is */
