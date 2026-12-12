@@ -389,6 +389,12 @@ __attribute__((noreturn)) static void test_exit(int rc) {
     _exit(rc);
 }
 
+/* the end of a phase whose changes of the registry are published by any thread: what waits is published here, and the reclaim thread that this starts, or an earlier one, is joined and not left to the exit */
+static void gc_end(void) {
+    snapshot_apply_db_delta();
+    gc_snapshot_wait_idle();
+}
+
 /* the image of a version that a test made from a record of the store: given back with the version */
 static void timg_free(void *p) {
     struct { store_t *st; store_img_t img; } *t = p;
@@ -9346,6 +9352,7 @@ static void kc_done_hook(zone_db_entry_t *ne) {
     printf("  the process ends after the handover of %s, before its record changes: %s, the transfers held %d\n", g_kch_zone, kc_recstr(g_kch_zone), atomic_load(&g_kcd_claimed));
     CHECK_MSG(atomic_load(&g_kcd_claimed) == 1 && atomic_load(&g_kcd_stored) == 1, "between the handover and the record: transfers held %d, the old image there %d", atomic_load(&g_kcd_claimed),
               atomic_load(&g_kcd_stored));
+    gc_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     test_exit(g_failed ? 1 : 0);
 }
@@ -10916,6 +10923,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 5) kn_leave();
     else if (phase == 6) kn_restarted();
     else kc_restarted();
+    gc_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     test_exit(g_failed ? 1 : 0);
 }
@@ -11124,6 +11132,7 @@ static int run_hide(const char *dir, const char *mode) {
     hd_reconf(&g_hcfg_plain);
     a = kc_ask("hw1.test.");
     CHECK_MSG(a == 82 && kc_ask_cold("hw2.test.") == 81, "shown again: %s (want 192.0.2.82), %s (want 192.0.2.81)", kc_str(a), kc_str(kc_ask("hw2.test.")));
+    gc_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     test_exit(g_failed ? 1 : 0);
 }
