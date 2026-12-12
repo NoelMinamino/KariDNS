@@ -7236,6 +7236,7 @@ static int run_s5(const char *mode) {
         db_store_attach_zone("default", nm[20]);
         CHECK(zref_of(nm[20], &zr) && zr.el && zr.entry);
         zone_db_entry_t *be = dbreg_lookup_entry_busy("default", nm[20]);
+        if (be) xfr_entry_release(be);                                                              /* (the install's reference: here the mark alone keeps the zone in memory) */
         CHECK(be != NULL && (zr.el->flags & ZDIR_F_BUSY));
         CHECK(!dbreg_test_evict("default", nm[20]));                                                 /* (busy: not taken out) */
         dbreg_busy_clear("default", nm[20]);

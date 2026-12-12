@@ -4963,14 +4963,18 @@ bool dbreg_db_secondary_of(const char *view, const char *name, bool *catalog, in
 /* The ingest thread takes the entry of a zone to install a new version into it (a long time: the zone is built and published meanwhile).  The
  * zone is marked busy under the lock, so the cache manager cannot take it out of memory in between (the new version would be published into an
  * entry that is going to the garbage, the element would claim data it does not have, and the byte totals would be reduced twice).  The mark is
- * removed by dbreg_commit() or dbreg_reject() of the same zone, which every way out of the install calls. */
+ * removed by dbreg_commit() or dbreg_reject() of the same zone, which every way out of the install calls.  The entry is held (xfr_entry_release()): a delete
+ * of the zone by another thread does not wait for the install. */
 zone_db_entry_t *dbreg_lookup_entry_busy(const char *view, const char *name) {
     zone_db_entry_t *e = NULL;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_view_t *rv = dbreg_view_get(view, false);
     if (rv) {
         dbreg_zone_t *z = dbreg_find(rv, name, zdir_name_hash(name));
-        if (z && (e = zdir_entry(z)) != NULL) z->flags |= ZDIR_F_BUSY;
+        if (z && (e = zdir_entry(z)) != NULL) {
+            z->flags |= ZDIR_F_BUSY;
+            xfr_entry_hold(e);
+        }
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     return e;

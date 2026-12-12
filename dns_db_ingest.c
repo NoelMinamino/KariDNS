@@ -1515,6 +1515,7 @@ static _Atomic uint64_t g_fill_images, g_fill_image_bytes, g_fill_validate_ns, g
 /* ZONE_END work, on the stream thread (ingest-threads 1) or a builder: check the image, put it in the store alone or publish it
  * into the entry, enter the zone in the registry.  Sets j->status / j->reason; the reply is the caller's. */
 static void again_note(const ing_job_t *j, uint32_t serial, int cr);
+static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
@@ -1564,6 +1565,13 @@ static void job_execute(ing_job_t *j) {
     job_execute_secondary(j);
     return;
   }
+  zone_db_entry_t *held = NULL;                          /* (the reconcile thread may delete the zone while its new version is made and installed) */
+  job_execute_primary(j, &held);
+  if (held) xfr_entry_release(held);
+}
+
+/* the body of a primary.  *held: the entry the zone has, with a reference that the caller gives back */
+static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
   if (j->failed) {                                       /* j->reason says why */
     j->status = KDB_ST_REJECTED;
     goto rejected;
@@ -1665,7 +1673,7 @@ static void job_execute(ing_job_t *j) {
       return;
     }
   }
-  zone_db_entry_t *entry = dbreg_lookup_entry_busy(j->view_name, j->zone);
+  zone_db_entry_t *entry = *held = dbreg_lookup_entry_busy(j->view_name, j->zone);
 #ifdef KARIDNS_UNIT_TEST
   void (*lh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_sec_look_hook, memory_order_acquire);
   if (lh && entry) lh(entry);                             /* (a test deletes the zone here, as the reconcile thread may) */

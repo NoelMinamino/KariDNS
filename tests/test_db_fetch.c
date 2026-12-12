@@ -679,6 +679,7 @@ int main(void) {
      *    change it (SERVFAIL); a zone changed by an UPDATE is not taken out; the byte totals never went below zero */
     {
         zone_db_entry_t *be = dbreg_lookup_entry_busy("default", "r.test.");
+        if (be) xfr_entry_release(be);                      /* (the install's reference: here the mark alone keeps the zone in memory) */
         CHECK(be != NULL && (elem_of("default", "r.test.")->flags & ZDIR_F_BUSY));
         CHECK(!dbreg_test_evict("default", "r.test."));
         bool shd = false;
@@ -689,6 +690,7 @@ int main(void) {
         CHECK(!(elem_of("default", "r.test.")->flags & ZDIR_F_BUSY) && zdir_entry(elem_of("default", "r.test.")) == be);
         /* an install that fails (dbreg_reject) clears the mark as well; the zone keeps serving its last good version */
         zone_db_entry_t *se = dbreg_lookup_entry_busy("default", "s.test.");
+        if (se) xfr_entry_release(se);
         CHECK(se != NULL && (elem_of("default", "s.test.")->flags & ZDIR_F_BUSY));
         CHECK(dbreg_reject("default", "s.test.", 12, "install failed"));
         CHECK(!(elem_of("default", "s.test.")->flags & ZDIR_F_BUSY) && dbreg_lookup_entry("default", "s.test.") == se);
