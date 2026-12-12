@@ -9856,7 +9856,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
 /* ---- `test_db_store hide [map|copy]`: a zone of the database that karidns.conf hides, or shows again, while a commit of it is on its way.  The commits and the attaches looked at the configuration
  * before they took the registry's lock: a reconfiguration that was complete in between left a shown zone marked as hidden and out of the attach table (in memory, found by no query), and a hidden
  * one marked as shown.  dbreg_test_look_hook is called between the look and the lock: the reconfiguration comes in there. */
-static server_config_t g_hcfg_plain, g_hcfg_hide;
+static server_config_t g_hcfg_plain, g_hcfg_hide, g_hcfg_re;
 static uint64_t g_hgen;
 static void hd_publish(server_config_t *c) {
     if (atomic_load(&g_config_db.active) == c) return;                   /* (in force already: it is read by other threads and is not written) */
@@ -9876,6 +9876,13 @@ static void hd_reconf(server_config_t *c) {                              /* a co
 static int g_hooks;
 static void hd_to_plain(void) { g_hooks++; hd_reconf(&g_hcfg_plain); }
 static void hd_to_hide(void) { g_hooks++; hd_reconf(&g_hcfg_hide); }
+static void hd_reuse(void) {                                             /* two reconfigurations: the second is made in the buffer of the one that was looked at (the server has two), and says something else */
+    g_hooks++;
+    hd_reconf(&g_hcfg_plain);
+    CHECK(rcu_writer_wait_until_safe(rcu_writer_advance_epoch(), 60000));
+    g_hcfg_re = g_hcfg_plain;
+    hd_reconf(&g_hcfg_re);
+}
 
 static zone_db_entry_t *hd_entry(const char *zone, uint32_t serial) {
     zone_image_t *img = zone_img(zone, serial);
@@ -9918,7 +9925,7 @@ static hd_state_t hd_state(const char *zone) {
 
 static int run_hide(const char *dir, const char *mode) {
     printf("[a zone that karidns.conf hides or shows while a commit is on its way: %s mode]\n", mode);
-    static const char *const names[] = { "hc1", "hc2", "hs1", "hs2", "hx1", "hx2", "ha1", "ha2", "hn1", "hn2", "hw1", "hw2" };
+    static const char *const names[] = { "hc1", "hc2", "hs1", "hs2", "hs3", "hx1", "hx2", "ha1", "ha2", "hn1", "hn2", "hw1", "hw2" };
     char sdir[600], conf[4096], msg[400];
     snprintf(sdir, sizeof(sdir), "%s/s", dir);
     for (int k = 0; k < 2; k++) {
@@ -9971,6 +9978,15 @@ static int run_hide(const char *dir, const char *mode) {
     hd_reconf(&g_hcfg_plain);
     a = kc_ask("hs2.test.");
     CHECK_MSG(a == 82, "shown again by the next reconfiguration: %s (want 192.0.2.82)", kc_str(a));
+    CHECK(hd_commit("hs3.test.", 813, 5, NULL) == 0);
+    g_hcfg_re = g_hcfg_hide;
+    hd_reconf(&g_hcfg_re);
+    g_hooks = 0;
+    CHECK(hd_commit("hs3.test.", 813, 6, hd_reuse) == 0);
+    s = hd_state("hs3.test.");
+    a = kc_ask("hs3.test.");
+    CHECK_MSG(g_hooks == 1 && !s.shadowed && s.attached && a == 82, "a new version, shown again by a configuration at the same address: the look %d, %s (want 192.0.2.82), " HD_FMT, g_hooks, kc_str(a), HD_ARG(s));
+    hd_reconf(&g_hcfg_plain);
     /* -- a zone of the heap directory beside the store: a secondary (dbreg_commit_x()) */
     for (int k = 0; k < 2; k++) {
         const char *zn = k ? "hx2.test." : "hx1.test.";
@@ -10018,6 +10034,15 @@ static int run_hide(const char *dir, const char *mode) {
     /* -- the configuration that hides the zones is published, the zones are still being rebuilt (zone files are read in that time): the zones of the database are the ones that are served */
     hd_reconf(&g_hcfg_plain);
     CHECK(hd_commit("hw1.test.", 841, 5, NULL) == 0 && hd_commit("hw2.test.", 842, 5, NULL) == 0 && evict_zone("hw2.test."));
+    {                                                                    /* (a delta is published in between: its snapshot is a copy, of the same configuration) */
+        zone_db_entry_t *e = hd_entry("hx3.test.", 5);
+        bool shd = false;
+        if (e) {
+            e->kind = ZONE_KIND_SECONDARY;
+            e->is_secondary = true;
+            CHECK(dbreg_commit("default", "hx3.test.", e, true, 823, 5, dg, &shd) == 0 && snapshot_apply_db_delta() > 0);
+        }
+    }
     hd_publish(&g_hcfg_hide);
     CHECK(hd_commit("hw1.test.", 841, 6, NULL) == 0);
     a = kc_ask("hw1.test.");
