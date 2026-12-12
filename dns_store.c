@@ -757,7 +757,7 @@ struct store {
   uint32_t align_rs;                               /* 0.7 attach-align: COPY mode on ZFS, the record size the images are placed in (seg_align_pos()); 0 = not aligned */
   _Atomic uint64_t n_align_pads, n_align_pad_bytes;   /* records placed at the next record boundary, and the bytes skipped for them (store.segment.align_pads, .align_pad_bytes) */
   _Atomic uint32_t space_level;
-  _Atomic bool degraded;                           /* a write went to the KNOWN fallback and no image was stored since */
+  _Atomic bool degraded;                           /* a write found no room (the zone keeps its older image, or has a KNOWN record) and no image was stored since */
   _Atomic int64_t last_err_ms, last_warn_ms;         /* the last ERROR / WARNING about the space (dns_said_once_per()) */
   uint64_t nospc_since;
   _Atomic uint64_t n_degraded, n_enospc, degraded_since;
@@ -7780,7 +7780,7 @@ static int nx_reclaim_locked(store_t *s, bool force, uint64_t *reclaimed) {
   return 0;
 }
 
-/* ---- no room: the cleaner now, then the KNOWN fallback ---- */
+/* ---- no room: the cleaner now, then the image the zone has stays, or the KNOWN fallback ---- */
 
 /* Free space now (writer mutex held): clean segments until some are empty, make that durable and remove them.  Bounded in time and bytes. */
 static uint64_t emergency_free_locked(store_t *s) {

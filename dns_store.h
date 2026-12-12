@@ -563,13 +563,13 @@ unsigned store_view_depth_min(const store_t *s, uint16_t view);   /* 0.7: the fe
  * or through the record CRC for a replace).  *zid (optional) receives the zone id.
  * -EEXIST: meta->source_id of another zone has the same (source, domain id, view) (rename: delete the old zone first).
  * No room for the image (the free space is below opts.reserve_bytes, or the write fails with ENOSPC / EFBIG / EDQUOT): the cleaner runs at once and the put is tried again; if that
- * does not help the store is degraded (design 3.5) and, unless opts.no_degrade, the zone is stored as in store_set_known(): its record with the new stamp and no image (the old
- * image is released) and the call returns 0.  The caller sees the state with store_zone_get() (STORE_STATE_KNOWN); it is stored again by the next put when room is back.
- * -ENOSPC is returned when even the record cannot be made (a table that cannot grow), and with opts.no_degrade. */
+ * does not help the store is degraded (design 3.5) and, unless opts.no_degrade: a zone of the same domain id that has an image keeps its record and the image as they were, and the
+ * call returns -ENOSPC; one that has none is stored as in store_set_known(), its record with the new stamp and no image, and the call returns 0.  The caller sees the state with store_zone_get() (STORE_STATE_KNOWN); it is stored again by the next put when room is back.
+ * -ENOSPC is returned too when even the record cannot be made (a table that cannot grow), and with opts.no_degrade. */
 int  store_put(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta,
                const void *image, size_t image_len, uint32_t *zid);
 /* 0.7 (a secondary's copy, planing_0.7.x_secondary_store.md 2.4): store_put() with per-call flags.  STORE_PUT_NO_DEGRADE: when there is no room (after the cleaner ran and the put was tried
- * again) the call returns -ENOSPC and the zone's record (and its old image) stay as they were, instead of the KNOWN fallback; the store is not marked degraded by the call (the disk-full
+ * again) the call returns -ENOSPC and the zone's record (and its old image) stay as they were, and a zone without a record gets none (no KNOWN fallback); the store is not marked degraded by the call (the disk-full
  * counters count it).  store_put() == store_put_ex(..., 0, ...). */
 #define STORE_PUT_NO_DEGRADE 0x1u
 int  store_put_ex(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta,

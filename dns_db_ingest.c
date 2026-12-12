@@ -3420,7 +3420,7 @@ static void again_say(const char *view, const char *zone, int err) {
 static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   if (!dbdir() || g_ing.nbuilders || !db_store_name_ok(j->zone)) return;      /* (the root zone is a zone of the heap directory, not one that waits for the store) */
   int pe = cr == 0 ? dbreg_commit_put_err() : -ENOMEM;   /* (no memory after the store may have taken the version: the registry is looked at again) */
-  if (pe == 0 && db_store_full()) {                      /* (a full store takes the record without the image, and calls it no error) */
+  if (pe == 0 && db_store_full()) {                      /* (a full store takes a zone that had no image as a record without one, and calls it no error) */
     dbdir_rec_t r;
     if (dbdir()->rec_get(j->view_name, j->zone, &r) && r.state != STORE_STATE_STORED) pe = -ENOSPC;
   }
