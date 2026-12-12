@@ -89,7 +89,7 @@ _Static_assert(ZDIR_APEX_GLUE_PER_NS == KDB_NOTIFY_ADDR_PER_NS && ZDIR_APEX_NADD
  * fetch-rate said.  The limit is database { fetch-concurrency } now (default loader-threads x 16): the loader reads that many zones in parallel; a request over it waits. */
 /* a fetch the loader has not answered by then is given up (the queries have timed out long before); a variable for the unit test */
 #define STATIC_TEST
-STATIC_TEST int64_t g_ing_fetch_timeout_ms = 30000;
+STATIC_TEST _Atomic int64_t g_ing_fetch_timeout_ms = 30000;    /* (atomic: the test changes it while the thread runs) */
 /* review 2026-11-23 D-L4: a zone begun on a stream (ZONE_BEGIN) that gets no more data for this long is given up and the stream closed (zone_stalled()); a variable for the unit test */
 STATIC_TEST _Atomic int64_t g_ing_zone_stall_ms = 120000;      /* (atomic: the test changes it while the thread runs) */
 #define ING_FETCH_OUT_MAX (1u << 20)
@@ -5045,8 +5045,9 @@ static void fetch_fail_all(ing_t *g, const char *why) {
 static void fetch_expire(ing_t *g) {
   if (g->nfreq == 0) return;
   int64_t now = dns_mono_ms();
+  const int64_t tmo = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed);
   for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
-    if (g->freq[i].active && now - g->freq[i].sent_ms >= g_ing_fetch_timeout_ms) {
+    if (g->freq[i].active && now - g->freq[i].sent_ms >= tmo) {
       g->freq[i].timedout = true;
       atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
       fetch_complete(g, &g->freq[i], false, "the loader did not answer in time");
@@ -6527,7 +6528,7 @@ static void *ingest_thread(void *arg) {
       if (wait_ms < 0) wait_ms = 0;
     }
     if (g->nfreq > 0) {                                  /* fetches in flight: look at their deadlines */
-      int64_t tick = g_ing_fetch_timeout_ms / 10;
+      int64_t tick = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed) / 10;
       if (tick > 1000) tick = 1000;
       if (tick < 10) tick = 10;
       if (wait_ms < 0 || wait_ms > tick) wait_ms = tick;
@@ -6662,7 +6663,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
     if (v >= 1 && v <= 3600) g_dd_window_ms = (int64_t)v * 1000;
     const char *ft = getenv("KARIDNS_TEST_FETCH_TIMEOUT_MS"); /* (review #279, B: the time the ingest thread waits for a fetch, so that a test sees bodies of the fill expire) */
     const unsigned long fv = ft && *ft ? strtoul(ft, NULL, 10) : 0;
-    if (fv >= 100 && fv <= 600000) g_ing_fetch_timeout_ms = (int64_t)fv;
+    if (fv >= 100 && fv <= 600000) atomic_store_explicit(&g_ing_fetch_timeout_ms, (int64_t)fv, memory_order_relaxed);
   }
 #endif
   static struct ing_wq *s_wq;

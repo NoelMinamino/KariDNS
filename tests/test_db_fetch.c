@@ -236,7 +236,7 @@ static void send_failed(int fd, kdb_enc_t *e, uint16_t view, const char *zone, u
 }
 
 /* ---------------------------------------------------------------- the worker's side */
-extern int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened here */
+extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened here */
 extern _Atomic int64_t g_ing_zone_stall_ms;                                    /* dns_db_ingest.c: 120 s, shortened here (review 2026-11-23 D-L4) */
 
 static bool wake_next(park_key_t *k, int ms) {
