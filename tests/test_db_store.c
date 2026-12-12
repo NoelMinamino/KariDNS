@@ -10961,6 +10961,15 @@ static int64_t kt_overtaken(const char *zone, int nfail) {
     return s;
 }
 
+/* the zone is deleted as by the end of a pass (the reconcile thread) right before the records lock is taken for it */
+static const char *_Atomic g_ktc_zone;
+static int64_t g_ktc_sid;
+static void kt_commit_hook(int where, const char *zone) {
+    const char *zn = atomic_load(&g_ktc_zone);
+    if (where != 0 || !zn || strcmp(zone, zn) != 0 || !atomic_compare_exchange_strong(&g_ktc_zone, &zn, NULL)) return;
+    (void)db_recon_delete("default", g_ktc_sid, zone);
+}
+
 static void kt_cases(void) {
     store_zone_t z;
     if (kc_case("np-primary", "the settings of a secondary are asked for and the body of a primary is the answer: it is not installed when the zone has changed again, or is gone")) {
@@ -11106,6 +11115,61 @@ static void kt_cases(void) {
         if (k != -1) CHECK(dbreg_delete("default", ".", s) == 1);        /* (the cases after this one ask for names that no zone has) */
         snapshot_apply_db_delta();
     }
+    if (kc_case("retry-scan", "a zone whose new version finds no room is asked for again by itself: a retry is no reason to look through all the records of the store")) {
+        const int64_t s = kc_new("rs.test.", 1);
+        kc_pri("rs.test.", s, 3);
+        kc_req_t *r = kc_want("rs.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        bool on = false;
+        const uint64_t n0 = db_ingest_fill_scan(&on);
+        atomic_store(&g_kw_err, -ENOSPC);
+        for (int i = 0; i < 3 && r; i++) {                               /* (asked for again after 1 and 2 seconds) */
+            atomic_store(&g_kw_tries, 0);
+            kc_send_pri(r, s, 2);
+            for (int k = 0; k < 2000 && atomic_load(&g_kw_tries) == 0; k++) usleep(5000);
+            CHECK_MSG(atomic_load(&g_kw_tries) > 0, "try %d: the store was not asked to write the version", i);
+            if (i < 2) CHECK_MSG((r = kc_want("rs.test.", 15000)) != NULL, "not asked for again after try %d, %s", i, kc_recstr("rs.test."));
+        }
+        usleep(300000);                                                  /* (the answer to the last one has been looked at) */
+        CHECK(kc_scan_over(5000));
+        const uint64_t n = db_ingest_fill_scan(&on) - n0;
+        atomic_store(&g_kw_err, 0);
+        printf("    3 versions that found no room: %" PRIu64 " time(s) through the store\n", n);
+        CHECK_MSG(n == 0, "every one of 3 tries started the scan of all the records: %" PRIu64 " (want 0)", n);
+        kc_send_pri(kc_want("rs.test.", 20000), s, 2);
+        CHECK_MSG(kw_stored("rs.test.", 2, 10000), "with room: %s", kc_recstr("rs.test."));
+    }
+    if (kc_case("busy-deleted", "a zone is deleted just when its failed request is to be put off: nothing is left to ask for")) {
+        kdb_msg_t m;
+        const int64_t s = kc_new("bd.test.", 1);
+        int n_scan[2] = { 0, 0 };
+        kc_req_t *r = NULL;
+        for (int i = 0; i < 2; i++) {                                    /* a new configuration lets everything go that waits, and starts the scan only for that: 0: what the cases before left, 1: what this one does */
+            if (i == 1) {
+                kc_pri("bd.test.", s, 3);
+                r = kc_want("bd.test.", 10000);
+                CHECK(r && kc_scan_over(10000));
+                g_ktc_sid = s;
+                atomic_store(&g_ktc_zone, "bd.test.");
+                kc_send_busy(r, s);
+                kt_barrier();
+                CHECK_MSG(atomic_load(&g_ktc_zone) == NULL && !kc_rec("bd.test.", &z), "the zone was not deleted: the case shows nothing, %s", kc_recstr("bd.test."));
+                kt_forget("bd.test.");
+            }
+            CHECK(kc_scan_over(10000));
+            while (ch_next(&g_kmain, &m, 200)) {}
+            bool on = false;
+            const uint64_t n0 = db_ingest_fill_scan(&on);
+            db_ingest_config_changed();
+            bool cfg = false;
+            while (!cfg && ch_next(&g_kmain, &m, 10000)) cfg = m.type == KDB_T_CONFIG;
+            CHECK_MSG(cfg, "the new configuration was not looked at");
+            CHECK(kc_scan_over(10000));
+            n_scan[i] = (int)(db_ingest_fill_scan(&on) - n0);
+        }
+        printf("    a new configuration: %d scan(s) for what was left before, %d after the case\n", n_scan[0], n_scan[1]);
+        CHECK_MSG(n_scan[1] == 0, "a scan of the store waits to be made for a zone that is gone (%d)", n_scan[1]);
+    }
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */
@@ -11143,6 +11207,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     g_konly = only;
     if (phase == 4) atomic_store(&db_store_test_ho_fail[DBHO_UNDO], 1);   /* (the first write of the recovery fails: it is made again) */
     store_test_write_fault = kw_fault;                                   /* (set before the store has threads, and left: they say themselves whether something fails) */
+    db_store_test_commit_hook = kt_commit_hook;                          /* (as that one) */
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
     kc_start(dir, mode);
