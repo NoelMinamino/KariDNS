@@ -9405,6 +9405,20 @@ static uint32_t kc_copy_serial(const char *zone) {
     store_read_unlock();
     return ok ? z.serial : 0;
 }
+/* does the state of the zone's copy say that the last refresh failed?  -1: no copy, or no state */
+static int kc_copy_failed(const char *zone) {
+    store_t *st = db_store_handle();
+    char k[XFR_KEY_MAX + 1];
+    const int vid = xfr_store_vid(), kl = xfr_key_make("default", XFR_K_DB_SLAVE, zone, k, sizeof(k));
+    if (!st || vid < 0 || kl <= 0) return -1;
+    store_zone_t z;
+    xfr_state_t s;
+    store_read_lock();
+    const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+    const bool ok = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && z.state == STORE_STATE_STORED;
+    store_read_unlock();
+    return ok && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 ? (s.flags & XFR_SF_FAILED) != 0 : -1;
+}
 /* the first transfer of the zone ends with this serial (what the transfer thread does: the install, then the store's copy, as the holder of is_transferring) */
 static void kc_transfer_x(const char *zone, uint32_t serial, bool stored) {       /* stored: its copy is in the store afterwards; false: it is not looked at */
     zone_db_entry_t *e = dbreg_pin_entry("default", zone);
@@ -9928,6 +9942,28 @@ static void kw_cases(void) {
             xfr_entry_release(old);
         }
         CHECK_MSG(kw_copy_gone("lt2.test.", 10000), "a primary that is stored, and the end of a transfer: the copy serial %u (want none)", (unsigned)kc_copy_serial("lt2.test."));
+        /* a secondary, a primary, a secondary again: a refresh of the first entry that ends (it failed) after that does not write into the copy of the new one */
+        const int64_t s3 = kc_new("lt3.test.", 1);
+        CHECK(kc_become("lt3.test.", s3));
+        kc_transfer("lt3.test.", 3);
+        old = dbreg_pin_entry("default", "lt3.test.");
+        kc_pri("lt3.test.", s3, 3);
+        kc_send_pri(kc_want("lt3.test.", 10000), s3, 4);
+        CHECK(kw_stored("lt3.test.", 4, 10000) && kw_copy_gone("lt3.test.", 10000));
+        kc_sec("lt3.test.", s3, 4);
+        CHECK(kc_finish("lt3.test.", s3, 20000));
+        for (int i = 0; i < 1000 && kc_copy_serial("lt3.test.") != 4; i++) usleep(5000);
+        const int f0 = kc_copy_failed("lt3.test.");
+        zone_db_entry_t *cur = dbreg_pin_entry("default", "lt3.test.");
+        CHECK_MSG(old && cur && cur != old && f0 == 0, "lt3: the entry was not replaced, or the copy has no state (failed %d, want 0), serial %u: the case shows nothing", f0, (unsigned)kc_copy_serial("lt3.test."));
+        if (cur) xfr_entry_release(cur);
+        if (old) {
+            const xfr_store_ops_t *xo = atomic_load(&g_xfr_ops);
+            if (xo && xo->after_refresh) xo->after_refresh(old, XFR_OUT_FAILED, time(NULL));
+            xfr_entry_release(old);
+        }
+        const int f1 = kc_copy_failed("lt3.test.");
+        CHECK_MSG(f1 == 0, "lt3: the refresh of the entry that was replaced is in the state of the new copy: failed %d (want 0)", f1);
     }
     if (kc_case("store-nomem", "a secondary becomes a primary, the store takes its version and there is no memory to register it: the primary is served soon after, not at the next change")) {
         const int64_t s = kc_new("sm.test.", 1);
