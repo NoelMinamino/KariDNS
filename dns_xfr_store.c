@@ -400,8 +400,14 @@ static int xs_unbulk(store_t *st) {
   return -EAGAIN;
 }
 
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int xfr_store_test_del_fail;                  /* so many of the next deletes of a record of this module fail */
+#define XFR_DEL_FAIL() (atomic_load_explicit(&xfr_store_test_del_fail, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&xfr_store_test_del_fail, 1, memory_order_relaxed) > 0)
+#else
+#define XFR_DEL_FAIL() false
+#endif
 static void rec_delete(store_t *st, uint16_t vid, const char *key, size_t klen, uint32_t zid) {
-  if (xs_unbulk(st) < 0) return;
+  if (xs_unbulk(st) < 0 || XFR_DEL_FAIL()) return;
   if (store_delete_name(st, vid, key, klen) == 0) zs_del(zid);
 }
 
@@ -1000,7 +1006,7 @@ static bool db_copy_current(const dbvs_t *dv, uint32_t tag, const char *zone, co
 
 /* one record goes (the GC) */
 static bool gc_delete(store_t *st, uint16_t vid, const char *name, size_t kl, uint32_t zid) {
-  if (xs_unbulk(st) != 0 || store_delete_name(st, vid, name, kl) != 0) return false;
+  if (xs_unbulk(st) != 0 || XFR_DEL_FAIL() || store_delete_name(st, vid, name, kl) != 0) return false;
   zs_del(zid);
   return true;
 }

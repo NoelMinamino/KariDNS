@@ -105,6 +105,8 @@ void xfr_store_test_item_allow(int64_t ms);
 extern void (*_Atomic xfr_store_test_pass_hook)(void);
 /* tests: so many of the next writes of a copy find no room (-ENOSPC) */
 extern _Atomic int xfr_store_test_put_fail;
+/* tests: so many of the next deletes of a record of this module fail */
+extern _Atomic int xfr_store_test_del_fail;
 #endif
 
 #endif /* DNS_XFR_STORE_H */

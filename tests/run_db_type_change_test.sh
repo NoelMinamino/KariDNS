@@ -119,7 +119,7 @@ look() {
 looks() { [ "$(look "$2")" = "$1" ]; }                              # looks WANT ZONE
 wait_look() { within "$3" looks "$1" "$2"; }                        # wait_look WANT ZONE SECONDS
 stored_all() { [ "$(key store.zones.stored)" = "$NZ" ]; }
-change_over() { co_f=$(zkey "$1" flags); [ $((${co_f:-0} & 64)) -ne 0 ]; }     # change_over ZONE: its record is the memory of a secondary (STORE_F_NONSTORE, 64)
+change_over() { co_f=$(zkey "$1" flags); [ $((${co_f:-0} & 64)) -ne 0 ] && [ "$(zkey "$1" state)" = known ]; }     # change_over ZONE: its record is the memory of a secondary (STORE_F_NONSTORE, 64) and has lost the primary's image
 copy_is() { $KCTL zonestatus "$1" 2>&1 | grep -q "^Store: copy serial $2, "; }   # copy_is ZONE SERIAL
 # watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE.  Each zone is asked by a loop of its own, so that one that does not answer does not keep the others from being asked.
 watch() {
