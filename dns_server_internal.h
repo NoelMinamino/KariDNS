@@ -784,7 +784,8 @@ typedef struct zdir_tick zdir_tick_t;
 typedef struct zdir zdir_t;
 
 /* zdir_elem_t.state */
-enum { ZDIR_ST_ABSENT = 0, ZDIR_ST_RESIDENT, ZDIR_ST_LOADING, ZDIR_ST_ERROR };
+enum { ZDIR_ST_ABSENT = 0, ZDIR_ST_RESIDENT, ZDIR_ST_LOADING, ZDIR_ST_ERROR,
+       ZDIR_ST_REPLACED };     /* an element of the attach table whose zone a published element of the heap directory has: it answers the queries that were under way then, and goes; the lists of the zones skip it */
 /* zdir_elem_t.flags */
 #define ZDIR_F_PRESIGNED 0x0001u   /* the image holds a DNSSEC chain (NSEC / NSEC3): a presigned zone */
 #define ZDIR_F_ALIAS     0x0002u   /* the image has an ALIAS RRset */
@@ -1324,6 +1325,7 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
 void zone_retire_process(bool wait);
+void dbreg_sold_reap(void);       /* the elements of the store that a heap element replaced, once no query from before is left: called now and then, does not wait */
 bool zone_retire_object(zone_db_entry_t *entry, void *obj, void (*free_fn)(void *), uint64_t epoch);
 /* builder を新しい版として公開する (dns_axfr_ixfr.c)。entry->writer_lock を持って呼ぶ。約束は定義の前の注釈に */
 /* keep_prev: the version it replaces becomes entry->prev for the zone's rollback-window (a database install); false: zone_publish() */

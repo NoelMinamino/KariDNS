@@ -1777,6 +1777,7 @@ static void job_finish(ing_t *g, ing_job_t *j) {
 static void retire_if_due(ing_t *g, bool force) {
   if (g->since_retire >= ING_RETIRE_EVERY || force) {
     zone_retire_process(true);                           /* outside any read section; a grace period for the batch */
+    dbreg_sold_reap();
     g->since_retire = 0;
   }
 }
