@@ -4365,11 +4365,14 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
         goto out;
     }
     if ((z->kind & ZDIR_K_STORED) && z->zid != zid && cur) ops->attach_remove(z);       /* (the record has another id now) */
-    z->kind |= ZDIR_K_STORED;
-    __atomic_store_n(&z->zid, zid, __ATOMIC_RELAXED);        /* (the thread that makes a bigger attach table reads the zone ids with no lock) */
+    /* An element in the attach table is read by the lookups with no lock (dir_find(): sview, klen, name), so what is the same is not written again.  kind and sview are other values only before the element is
+     * published: attach_put() comes at the end of this function, after both are set; the id of a view in the store never changes or goes (store_view_add()), and an element stays in the registry of its view.
+     * zid is another one when the zone has a new record: the element was taken out of the table above, and the lookups know the id from the index. */
+    if (!(z->kind & ZDIR_K_STORED)) z->kind |= ZDIR_K_STORED;
+    if (z->zid != zid) __atomic_store_n(&z->zid, zid, __ATOMIC_RELAXED);        /* (the thread that makes a bigger attach table reads the zone ids with no lock) */
     {
-        int sid = ops->view_sid(view);
-        z->sview = sid >= 0 ? (uint16_t)sid : 0;
+        const int sid = ops->view_sid(view);                 /* (-1: the store is closing; the element keeps what it has) */
+        if (sid >= 0 && z->sview != (uint16_t)sid) z->sview = (uint16_t)sid;
     }
     const bool alias_touch = created && (entry_has_alias(entry) || entry_has_alias(cur));
     if (created) {
