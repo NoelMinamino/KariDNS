@@ -11234,6 +11234,38 @@ static void kt_cases(void) {
         const int b = kc_ask_after("uf.test.", 3000);
         CHECK_MSG(r && f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("uf.test."));
     }
+    if (kc_case("list-full", "more zones have a version that the store did not take than the list of them has places: every one is stored once the writes work, also when the zones of the list are gone by then")) {
+        atomic_store(&db_ingest_test_again_max, 1);
+        for (int i = 0; i < 2; i++) {                                    /* 0: the zone that has the place is written, 1: it is deleted */
+            const char *zn[2] = { i ? "lf3.test." : "lf1.test.", i ? "lf4.test." : "lf2.test." };
+            int64_t s[2];
+            int a = KC_DROP;
+            for (int k = 0; k < 2; k++) {
+                s[k] = kc_new(zn[k], 1);
+                CHECK(attach_mem(zn[k], 5000));
+            }
+            atomic_store(&g_kw_err, -EIO);
+            for (int k = 0; k < 2; k++) {
+                kc_pri(zn[k], s[k], 3);
+                kc_send_pri(kc_want(zn[k], 10000), s[k], 2);
+                CHECK_MSG(kc_until(zn[k], 82, 10000, &a), "%s: %s (want 192.0.2.82)", zn[k], kc_str(a));
+            }
+            if (i == 1) {
+                CHECK(kc_scan_over(10000));
+                kc_change(zn[0], s[0], KDB_CH_DELETE, 0, 0, false);
+                kc_poll(6000);                                           /* (its place is given back at the time of its next write, after 1, 2 or 4 seconds) */
+            }
+            kc_req_t *r = kc_open(zn[1]);                                /* (a request of before, which the loader answers with the same version) */
+            if (r) r->done = true;
+            atomic_store(&g_kw_err, 0);
+            if (i == 0) CHECK_MSG(kw_stored(zn[0], 2, 15000), "%s, which has the place: %s", zn[0], kc_recstr(zn[0]));
+            r = kc_want(zn[1], 15000);
+            CHECK_MSG(r != NULL || kw_stored(zn[1], 2, 10), "%s, which found no place: nothing asks for it 15 s after the writes work again, %s", zn[1], kc_recstr(zn[1]));
+            kc_send_pri(r, s[1], 2);
+            CHECK_MSG(kw_stored(zn[1], 2, 10000), "%s: %s (want STORED, serial 2)", zn[1], kc_recstr(zn[1]));
+        }
+        atomic_store(&db_ingest_test_again_max, 0);
+    }
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */

@@ -3396,6 +3396,9 @@ static void later_release(ing_t *g) {
  * loader sends the body, and its commit is the write.  An entry is for the stamp the record had: when the database changes the zone the entry goes, and the version that is asked for makes its own.
  * With the store there are no builders: the list is the ingest thread's. ---- */
 #define ING_AGAIN_MAX 4096
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_again_max;               /* tests: the zones the list has places for (0: ING_AGAIN_MAX) */
+#endif
 struct ing_again {
   char *view;                                            /* one block with the name of the zone after it */
   const char *zone;
@@ -3439,7 +3442,14 @@ static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   const int64_t now = dns_mono_ms();
   if (k == g_again.n) {
     const size_t vl = strlen(j->view_name) + 1, zl = strlen(j->zone) + 1;
-    char *const nm = malloc(vl + zl);
+    char *nm = malloc(vl + zl);
+#ifdef KARIDNS_UNIT_TEST
+    const uint32_t tm = atomic_load_explicit(&db_ingest_test_again_max, memory_order_relaxed);
+    if (nm && tm != 0 && g_again.n >= tm) {
+      free(nm);
+      nm = NULL;
+    }
+#endif
     if (nm && g_again.n == g_again.cap) {
       const uint32_t nc = g_again.cap ? g_again.cap * 2 : 16;
       struct ing_again *na = g_again.cap >= ING_AGAIN_MAX ? NULL : realloc(g_again.a, nc * sizeof(*na));
