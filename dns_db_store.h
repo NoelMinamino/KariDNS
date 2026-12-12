@@ -182,6 +182,7 @@ typedef struct { char view[STORE_VIEW_NAME_MAX + 1]; char zone[STORE_NAME_MAX + 
 int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
+typedef struct { uint64_t gen, time; } db_stamp_t;
 /* a zone whose new settings (primary -> secondary) were refused or wait for a time of their own: passed over by the scan until its record changes or it is let go */
 uint32_t db_recon_hold(const char *view, const char *zone, const db_stamp_t *want);
 bool db_recon_held(uint32_t zid);
@@ -202,7 +203,6 @@ enum { DBR_FETCHED = 0, DBR_FETCH_FAILED, DBR_IN_FLIGHT };
  * stamp the record had when the request was made; a record that has another stamp now (the database changed the zone again: the zone is wanted again) or none (the zone was deleted) must take nothing
  * from it, and the check and the install may not have a writer of the stamp between them (the version that is put gets the record's stamp: an old body would be installed under the newer stamp, and a
  * deleted zone would come back).  Every writer of a record's stamp or existence holds one mutex for its step; the commit of a fetched body holds it from the check to the end of the install. */
-typedef struct { uint64_t gen, time; } db_stamp_t;
 /* 0.7 signer-wait: a body of the fetch stream that the loader marks KDB_ZF_SIGNER_WAIT while the record of the zone has the stamp *expect: the record is held for the signer, as a CHANGES entry with
  * KDB_EF_HOLD holds it, when a signed version is here (the image, or the version in memory); true: held, the body is not installed.  false: nothing signed is here (or no such record): the body is
  * read as it is. */
