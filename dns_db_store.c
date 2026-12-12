@@ -4758,7 +4758,7 @@ static int recon_delete_locked(const char *view, int64_t source_id, const char *
   return r > 0 ? 1 : r < 0 ? -1 : 0;
 }
 
-/* the views whose database cannot be read now: the scan passes their records and leaves them as they are (the ingest thread's, as the scan is: dns_db_ingest.c dbv_down()) */
+/* the views whose database cannot be read now: the scan passes their records and leaves them as they are (the ingest thread's, as the scan is: dns_db_ingest.c dbv_away(), dbv_back()) */
 static uint32_t g_scan_off;                                /* a bit for each view of the store */
 _Static_assert(STORE_MAX_VIEWS <= 32, "g_scan_off has a bit for each view");
 static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && (g_scan_off >> vid & 1); }

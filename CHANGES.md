@@ -579,14 +579,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A new version of a database zone that the zone store could not write was never written again** (#TBD): after a write error or on a full store the version was served from
   memory, but it got into the store only when the zone changed again or after a restart, and a restart before that answered with the older data. It is written again now from memory,
   without the loader, after 1 to 60 seconds and as soon as a full store has room. At most 4096 zones wait so; any more are read from the database again once a write works. A zone that
-  waits is not taken out of memory, whatever `memory-limit` says. Until then one WARNING a minute at most says how many zones wait and why, and a NOTICE says when none
+  waits and has an older version in the store is not taken out of memory, whatever `memory-limit` says. Until then one WARNING a minute at most says how many zones wait and why, and a NOTICE says when none
   does any more. The stored copy of a secondary that became a primary is kept until the primary is in the store, also when a transfer of the old secondary ends after the change (it
   was deleted then). When there was no memory to register the new primary after the store had taken it, the old secondary went on answering until a restart; it is replaced a second later.
 - **A changed database zone could keep its old data until it changed again** (#TBD): a zone was not asked for again when the loader was too busy or did not answer in time after
   the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
   configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the
   configuration or the zone changes, and so is, with the zone store, a version that was over a limit of the configuration (`max-records`, `max-zone-records`, ...); before, a higher limit had no
-  effect on it until the zone changed. A secondary that was deleted from the database while its settings were on their way no longer comes back, the root zone included.
+  effect on it until the zone changed. It is asked for once more when the loader has read the new configuration, which it does after the load in hand. A secondary that was deleted from the database while its settings were on their way no longer comes back, the root zone included.
 - **An answer of the loader could be used for a zone that is of the other kind by now** (#TBD): with the zone store, the records of a primary that were on their way when the zone became a
   secondary (or the other way round) were taken when the version stamp was the same, as it always is in a database without version stamps. An answer is now used only while the zone is still of the
   kind, and of the version, that it was asked for.
@@ -607,7 +607,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   restart, until the zone changed or was reloaded by name. An error of the database is now told apart from what the database says of a zone (`KDB1`: HELLO feature 0x80,
   `CONFIG` tag 12, `ZONE_FAILED` tag 6). Such zones are asked for again by themselves; while the database of a view is away its wanted zones are not tried one after the
   other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
+  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too.
   A row with a cell that is no value (SQLite3: a text in `ttl`, a NUL byte) refuses its own zone only: before, it could keep the zones that were read together with it from being read.
+- **A database zone that takes longer than 30 seconds to read was never served** (#TBD): the server gave the request up, threw the zone away when it came and asked for it again, for
+  ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
+- **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, a first fill kept every zone in memory. Only a zone of which the
+  store has an older version, or no record, stays until its version is written; any other can leave, and is read from the database again.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone

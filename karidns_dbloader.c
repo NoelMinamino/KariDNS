@@ -6707,7 +6707,6 @@ static void fetch_publish_cfg(const lcfg_t *c) {
  * loader is not ready: no verdict on the zone.  A Backend that takes tag 6 marks nothing and asks again; for another one every failure but "busy" is a verdict.  What the database has (no such zone, another
  * domain id, data that is no zone) is a verdict: fetch_fail(), send_failed() */
 static int fetch_fail_x(ctx_t *x, const freq_t *r, const char *reason, bool not_read) {
-
     char why[260];
     clean_reason(reason, why, sizeof(why));
     x->n_failed++;

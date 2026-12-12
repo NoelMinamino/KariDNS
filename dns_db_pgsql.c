@@ -1850,7 +1850,7 @@ static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64
                 bad = true;
             }
             if (bad) {
-                ret = -1;
+                ret = DB_ERR_DATA;
                 break;
             }
         }
