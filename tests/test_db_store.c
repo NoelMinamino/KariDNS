@@ -9725,10 +9725,28 @@ static void kw_review_cases(void) {
         kc_req_t *r = kc_want("ne.test.", 10000);
         atomic_store(&g_kw_err, -EIO);
         kc_send_pri(r, s, 2);
-        int a;
-        CHECK_MSG(kc_until("ne.test.", 82, 10000, &a), "%s (want 192.0.2.82)", kc_str(a));
-        const bool ev = evict_zone("ne.test.");
+        /* (no question before the version is here: one would bring the stored version in, and the zone would be one of the store that is in memory, whose new version was pinned before too) */
+        int a = KC_DROP;
+        int64_t vs = 0;
+        uint32_t sr = 0;
+        const int64_t end = mono_ms() + 10000;
+        while (!(kc_secondary("ne.test.") == 0 && dbreg_zone_version("default", "ne.test.", &vs, &sr) && sr == 2) && mono_ms() < end) usleep(5000);
+        const bool pin = (dbreg_test_flags("default", "ne.test.") & ZDIR_F_PIN) != 0;
+        while ((a = kc_ask("ne.test.")) != 82 && mono_ms() < end) {
+            snapshot_apply_db_delta();
+            usleep(5000);
+        }
+        const char *why;
+        const int64_t e2 = mono_ms() + 3000;                             /* (a refusal for a moment, a reader of the old snapshot or a NOTIFY that waits, says nothing) */
+        while ((why = dbreg_test_evict_why("default", "ne.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < e2) {
+            snapshot_apply_db_delta();
+            usleep(10000);
+        }
+        const bool ev = why == NULL;
+        printf("    in memory with the serial %u, pinned %d; taken out: %s\n", (unsigned)sr, pin, ev ? "yes" : why);
+        CHECK_MSG(a == 82, "%s (want 192.0.2.82)", kc_str(a));
         CHECK_MSG(!ev, "taken out of memory, %s, then %s", kc_recstr("ne.test."), kc_str(kc_ask("ne.test.")));
+        if (ev) wait_retired();
         atomic_store(&g_kw_err, 0);
         CHECK_MSG(ev || kw_stored("ne.test.", 2, 20000), "not stored in 20 s: %s", kc_recstr("ne.test."));
     }
