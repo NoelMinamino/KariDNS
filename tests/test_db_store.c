@@ -11205,6 +11205,35 @@ static void kt_cases(void) {
         printf("    a new configuration: %d scan(s) for what was left before, %d after the case\n", n_scan[0], n_scan[1]);
         CHECK_MSG(n_scan[1] == 0, "a scan of the store waits to be made for a zone that is gone (%d)", n_scan[1]);
     }
+    if (kc_case("undo-fails", "the commit of the secondary has no memory and the record cannot be put back: only the memory has the primary, and it is not taken out of it until the change is made")) {
+        const int64_t s = kc_new("uf.test.", 1);
+        kc_sec("uf.test.", s, 2);
+        kc_req_t *r = kc_want("uf.test.", 10000);
+        atomic_store(&g_kch_calls, 0);
+        atomic_store(&g_kch_left, 1);
+        atomic_store(&g_kch_mode, KCH_NOMEM);
+        atomic_store(&db_ingest_test_handover_hook, kc_hook);
+        atomic_store(&db_store_test_ho_fail[DBHO_UNDO], 1);
+        kc_send_sec(r, s, KC_MASTERS);
+        for (int i = 0; i < 2000 && atomic_load(&db_store_test_ho_fail[DBHO_UNDO]) > 0; i++) usleep(5000);
+        const bool undo = atomic_load(&db_store_test_ho_fail[DBHO_UNDO]) == 0;
+        r = kc_want("uf.test.", 15000);                                  /* (the settings are asked for again: not answered yet) */
+        atomic_store(&g_kch_mode, KCH_NONE);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        CHECK_MSG(undo && atomic_load(&g_kch_calls) == 1 && kc_rec("uf.test.", &z) && (z.flags & STORE_F_NONSTORE) && kc_secondary("uf.test.") == 0,
+                  "no memory %d time(s), the record was not put back %d, %s, entry %d (want 0): the case shows nothing", atomic_load(&g_kch_calls), undo, kc_recstr("uf.test."), kc_secondary("uf.test."));
+        const char *why;
+        const int64_t end = mono_ms() + 2000;                            /* (a refusal for a moment says nothing) */
+        while ((why = dbreg_test_evict_why("default", "uf.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < end) usleep(10000);
+        if (!why) wait_retired();
+        const int a = kc_ask_cold("uf.test.");
+        printf("    taken out of memory: %s; %s, %s\n", why ? why : "yes", kc_str(a), kc_recstr("uf.test."));
+        CHECK_MSG(why != NULL && a == 81, "the only data of the zone that can be served was taken out of memory: %s (want 192.0.2.81), %s", kc_str(a), kc_recstr("uf.test."));
+        kc_send_sec(r, s, KC_MASTERS);
+        const bool f = kc_finish("uf.test.", s, 20000);
+        const int b = kc_ask_after("uf.test.", 3000);
+        CHECK_MSG(r && f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("uf.test."));
+    }
 }
 
 /* phases 9 and 10: the process ends and starts again, with no loader */
