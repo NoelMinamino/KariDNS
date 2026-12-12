@@ -5782,6 +5782,7 @@ static void test_fetch_bad_cells(void) {
         add_simple_zone(db, i, i * 10, zn[i]);
     }
     for (int i = 0; i < NB; i++) raw_exec(db, bad[i].sql);
+    add_rec(db, 133, NB + NG, zn[NB + NG], "NS", "ns1.b1.test", 3600, -1, 0, NULL);      /* (the address of a name server is a row of b1, one with a bad cell: it is no fault of this zone, whose summary reads it) */
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     struct lio *io = calloc(1, sizeof(*io));
@@ -5821,8 +5822,8 @@ static void test_fetch_bad_cells(void) {
             CHECK(fetch_one(&x, &lc, &fb->rq[0]) == 0);
             fb_events(sv[1], e);
             const int id = 100 + i;
-            /* (a summary reads the apex and the addresses of its name servers: an address whose `disabled` is no number is not among them, and the tag definitions are not read) */
-            const bool want_bad = i <= NB && !(round == 2 && (i == 3 || i == 7));
+            /* (a summary reads the apex and the addresses of its name servers: an address whose `disabled` is no number is not among them) */
+            const bool want_bad = i <= NB && !(round == 2 && i == 3);
             CHECK_MSG(e->begin[id] == !want_bad && e->failed[id] == want_bad && e->unread[id] == 0, "%s, %s (%s): sent %d, refused %d, no verdict %d: '%s' (want %s)", zn[i], how[round],
                       i <= NB ? bad[i - 1].what : "good", e->begin[id], e->failed[id], e->unread[id], e->why[id], want_bad ? "refused" : "sent");
         }

@@ -88,7 +88,7 @@
  *   ZONE_ABORT (7)    1 reason str<=255 R
  *   ZONE_FAILED (8)   1 view view R | 2 zone name R | 3 source_id i64 R (0: a request for a zone the database may not have; not negative) | 4 reason str<=255 R | 5 request_id u64 O (D1a: fetch stream only, required there) |
  *                     6 not_read u8 O (0/1; 0.7: the database could not be read, which is no verdict on the zone: the Backend marks nothing and asks for it again; absent or 0: the zone is
- *                         refused as the database has it.  Sent only when CONFIG had tag 12)
+ *                         refused as the database has it (no such zone, no SOA, a cell that is no value); for a lookup no zone is.  Sent only when CONFIG had tag 12)
  *   ZONE_DELETE (9)   1 view view R | 2 zone name R | 3 source_id i64 R (0: by name; not negative)
  *   PROFILE (10)      1 name str ne <=255 R | 2 settings text<=65535 R
  *   BATCH_END (11)    1 batch_id u64 R | 2 n_zones u32 R | 3 n_failed u32 R | 4 n_deleted u32 R | 5 flags u8 O (0.7, bit0 KDB_BEF_SIGNER_SET: the batch said which

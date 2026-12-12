@@ -542,7 +542,7 @@ static int pg_check_schema(db_conn_t *c, db_schema_info_t *out) {
         bool bad = false;
         long long v = cell_i64(c, r, 0, 0, &bad);
         PQclear(r);
-        if (bad) return -1;
+        if (bad) return -1;                                /* (it is of no zone) */
         if (v > 3) {
             set_err(c, "schema: karidns_schema_version is %lld; this loader reads versions 1 to 3", v);
             return -1;
@@ -794,16 +794,17 @@ static int pg_end_snapshot(db_conn_t *c) {
 /* cursor scans                                                                                                   */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* called for each row of a FETCH result: 0 = go on, non-zero = stop (DB_STOPPED) or an error (-1, c->err set) */
+/* called for each row of a FETCH result: 0 = go on, non-zero = stop (DB_STOPPED) or an error (DB_ERR_DATA, c->err set) */
 typedef int (*row_fn)(db_conn_t *c, PGresult *r, int row, void *ud);
 
-/* One cursor over `query`, rows to fn in batches.  Callbacks must not use this connection.  0, DB_STOPPED, -1, DB_ERR_RETRY. */
+/* One cursor over `query`, rows to fn in batches.  Callbacks must not use this connection.  0, DB_STOPPED, -1, DB_ERR_RETRY, DB_ERR_DATA
+ * (a row has a cell that is no value, or the server says so of a value it read: SQLSTATE class 22, data exception). */
 static int pg_scan(db_conn_t *c, const char *what, const char *query, int np, const char *const *pv, row_fn fn, void *ud) {
     if (!c->in_snapshot) {
         set_err(c, "%s: no snapshot is open", what);
         return -1;
     }
-    char sql[1500];
+    char sql[2000];
     int n = snprintf(sql, sizeof(sql), "DECLARE karidns_cur NO SCROLL CURSOR FOR %s", query);
     if (n < 0 || (size_t)n >= sizeof(sql)) {
         set_err(c, "%s: query too long", what);
@@ -822,7 +823,10 @@ static int pg_scan(db_conn_t *c, const char *what, const char *query, int np, co
     for (;;) {
         r = PQexec(c->pg, fetch);
         if (!r || PQresultStatus(r) != PGRES_TUPLES_OK) {
+            const char *state = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
+            const bool data = state && strncmp(state, "22", 2) == 0;
             ret = pq_fail(c, r, what);
+            if (ret == -1 && data) ret = DB_ERR_DATA;
             PQclear(r);
             break;
         }
@@ -893,7 +897,7 @@ static int zl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     zl_t *z = ud;
     bool bad = false;
     int64_t id = cell_i64(c, r, i, 0, &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     if (z->have_prev && id == z->prev) return 0;      /* more than one enabled apex SOA: the first is enough here */
     z->have_prev = true;
     z->prev = id;
@@ -905,7 +909,7 @@ static int zl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     row.master = cell_text(c, r, i, 3, "domains", id, "master", &bad);
     row.catalog = cell_text(c, r, i, 4, "domains", id, "catalog", &bad);
     row.soa_content = cell_text(c, r, i, 5, "records", id, "content", &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return z->cb(z->ud, &row) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1074,7 +1078,7 @@ static int rl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     rec.prio = cell_i64(c, r, i, 6, &bad);
     rec.disabled = PQgetisnull(r, i, 7) || cell_true(r, i, 7) ? true : false;      /* NULL = disabled, like SQLite3 */
     rec.ordername = cell_text(c, r, i, 8, "records", rec.id, "ordername", &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return l->cb(l->ud, did, &rec) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1107,20 +1111,22 @@ static int al_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     a.content = cell_text(c, r, i, 2, "records", rid, "content", &bad);
     a.ttl_null = PQgetisnull(r, i, 3);
     a.ttl = cell_i64(c, r, i, 3, &bad);
-    if (bad) return -1;
+    if (bad && cell_true(r, i, 6)) return 0;
+    if (bad) return DB_ERR_DATA;
     return l->cb(l->ud, &a) != 0 ? DB_STOPPED : 0;
 }
 
 /* the SOA and NS rows of the apex, and the address rows of the zone whose owner is an NS target inside the zone (g: the NS row n gives the target) */
-#define APEX_COLS "SELECT r.domain_id, r.type, r.content, r.ttl, r.id, r.name FROM records r JOIN domains d ON d.id = r.domain_id AND lower(r.name) = lower(d.name) " \
+#define APEX_COLS "SELECT r.domain_id, r.type, r.content, r.ttl, r.id, r.name, false FROM records r JOIN domains d ON d.id = r.domain_id AND lower(r.name) = lower(d.name) " \
                   "WHERE r.type IN ('SOA', 'NS') AND r.disabled = false "
-#define APEX_GLUE "SELECT g.domain_id, g.type, g.content, g.ttl, g.id, g.name FROM records n JOIN domains d ON d.id = n.domain_id AND lower(n.name) = lower(d.name) " \
+#define APEX_GLUE "SELECT g.domain_id, g.type, g.content, g.ttl, g.id, g.name, false FROM records n JOIN domains d ON d.id = n.domain_id AND lower(n.name) = lower(d.name) " \
                   "JOIN records g ON g.domain_id = n.domain_id AND g.type IN ('A', 'AAAA') AND g.disabled = false AND lower(g.name) = lower(rtrim(n.content, '.')) " \
                   "WHERE n.type = 'NS' AND n.disabled = false "
 #define APEX_IN_ZONE "AND (lower(rtrim(n.content, '.')) = lower(d.name) OR right(lower(rtrim(n.content, '.')), length(d.name) + 1) = '.' || lower(d.name)) "
 /* D1a step 7: the address rows of the NS targets that are NOT inside the zone, from any zone of the source, for the NOTIFY the Backend sends while the zone is out of memory:
- * the row is the zone's (n.domain_id), the name the target's.  g.name = lower(...) uses the index on records(name) (PowerDNS stores names in lower case). */
-#define APEX_XADDR "SELECT n.domain_id, g.type, g.content, g.ttl, g.id, g.name FROM records n JOIN domains d ON d.id = n.domain_id AND lower(n.name) = lower(d.name) " \
+ * the row is the zone's (n.domain_id), the name the target's.  g.name = lower(...) uses the index on records(name) (PowerDNS stores names in lower case).
+ * They are rows of other zones (the last column): one with a cell that is no value is no address, al_row(); it says nothing of this zone. */
+#define APEX_XADDR "SELECT n.domain_id, g.type, g.content, g.ttl, g.id, g.name, true FROM records n JOIN domains d ON d.id = n.domain_id AND lower(n.name) = lower(d.name) " \
                    "JOIN records g ON g.name = lower(rtrim(n.content, '.')) AND g.type IN ('A', 'AAAA') AND g.disabled = false " \
                    "WHERE n.type = 'NS' AND n.disabled = false AND NOT (lower(rtrim(n.content, '.')) = lower(d.name) OR right(lower(rtrim(n.content, '.')), length(d.name) + 1) = '.' || lower(d.name)) "
 
@@ -1169,7 +1175,7 @@ static int ml_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     m.domain_id = cell_i64(c, r, i, 0, &bad);
     m.kind = cell_text(c, r, i, 1, "domainmetadata", id, "kind", &bad);
     m.content = cell_text(c, r, i, 2, "domainmetadata", id, "content", &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return l->cb(l->ud, &m) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1193,7 +1199,7 @@ static int kl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     if (PQgetisnull(r, i, 0)) return 0;
     bool bad = false;
     const int64_t did = cell_i64(c, r, i, 0, &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return l->cb(l->ud, did) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1243,7 +1249,7 @@ static int ssl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     ssl_t *l = ud;
     bool bad = false;
     const int64_t did = cell_i64(c, r, i, 0, &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return l->cb(l->ud, did, cell_true(r, i, 1), cell_true(r, i, 2)) != 0 ? DB_STOPPED : 0;
 }
 #define PG_SS_IN(rule) "SELECT m.domain_id, s.domain_id IS NOT NULL, s.domain_id IS NOT NULL AND " rule " IS TRUE " \
@@ -1289,7 +1295,7 @@ static int dl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     bool bad = false;
     int64_t did = cell_i64(c, r, i, 0, &bad);
     const char *vn = cell_text(c, r, i, 1, "karidns_domain_views", did, "view_name", &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     if (!vn) return 0;                                  /* the column is NOT NULL; a NULL name maps to no view */
     return l->cb(l->ud, did, vn) != 0 ? DB_STOPPED : 0;
 }
@@ -1317,9 +1323,9 @@ static int pl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     bool bad = false;
     db_profile_row_t p;
     p.name = cell_text(c, r, i, 0, "karidns_profiles", 0, "name", &bad);
+    if (bad || !p.name) return 0;                           /* (no zone can name it) */
     p.settings = cell_text(c, r, i, 1, "karidns_profiles", 0, "settings", &bad);
-    if (bad) return -1;
-    if (!p.name) return 0;
+    p.bad = bad ? "its settings text contains a NUL byte" : NULL;      /* (the zones that name it are refused, not the others) */
     return l->cb(l->ud, &p) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1329,7 +1335,8 @@ static int pg_scan_profiles(db_conn_t *c, db_profile_cb cb, void *ud) {
         return DB_ERR_UNAVAILABLE;
     }
     pl_t l = { cb, ud };
-    return pg_scan(c, "scan_profiles", "SELECT name, settings FROM karidns_profiles ORDER BY name COLLATE \"C\"", 0, NULL, pl_row, &l);
+    const int rc = pg_scan(c, "scan_profiles", "SELECT name, settings FROM karidns_profiles ORDER BY name COLLATE \"C\"", 0, NULL, pl_row, &l);
+    return rc == DB_ERR_DATA ? -1 : rc;                     /* (a row of it is of no zone) */
 }
 
 /* ---- the extension tables (B8) ---- */
@@ -1341,7 +1348,7 @@ static int xt_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     row.record_id = cell_i64(c, r, i, 1, &bad);
     row.location_tag = cell_text(c, r, i, 2, "karidns_record_tags", row.record_id, "location_tag", &bad);
     row.ecs_tag = cell_text(c, r, i, 3, "karidns_record_tags", row.record_id, "ecs_tag", &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return s->record_tags(s->ud, did, &row) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1355,7 +1362,7 @@ static int xd_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     row.ttd = cell_i64(c, r, i, 2, &bad);
     row.loc = cell_text(c, r, i, 3, "karidns_record_tinydns", row.record_id, "loc", &bad);
     row.countdown = cell_true(r, i, 4);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return s->record_tinydns(s->ud, did, &row) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1367,7 +1374,7 @@ static int xg_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     row.kind = cell_text(c, r, i, 1, "karidns_zone_tagdefs", did, "kind", &bad);
     row.tag = cell_text(c, r, i, 2, "karidns_zone_tagdefs", did, "tag", &bad);
     row.cidr = cell_text(c, r, i, 3, "karidns_zone_tagdefs", did, "cidr", &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return s->tagdef(s->ud, did, &row) != 0 ? DB_STOPPED : 0;
 }
 
@@ -1559,7 +1566,7 @@ static int snapshot_xmin(db_conn_t *c, uint64_t *xmin) {
     bool bad = false;
     *xmin = cell_u64(c, r, 0, 0, &bad);
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 static int pg_changes_max(db_conn_t *c, uint64_t *seq) {
@@ -1595,7 +1602,7 @@ static int pg_changes_cover(db_conn_t *c, int64_t domain_id, uint64_t *cursor, u
         (*n)++;
     }
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 typedef struct { db_change_cb cb; void *ud; uint64_t top; } cl_t;     /* top: the highest seq listed */
@@ -1607,7 +1614,7 @@ static int cl_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     row.seq = (uint64_t)cell_i64(c, r, i, 0, &bad);
     row.domain_id = cell_i64(c, r, i, 1, &bad);
     row.pos = cell_u64(c, r, i, 2, &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     if (row.seq > l->top) l->top = row.seq;
     return l->cb(l->ud, &row) != 0 ? DB_STOPPED : 0;
 }
@@ -1634,7 +1641,7 @@ static int pg_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
         ident_cell(r, 0, 1, snap, sizeof(snap));                    /* (too long to keep: the next read lists every row) */
         ident_cell(r, 0, 2, ident, sizeof(ident));
         PQclear(r);
-        if (bad) return -1;
+        if (bad) return DB_ERR_DATA;
     }
     /* the position of the read before counts only on the server it was read from (SERVER_IDENT_SQL) */
     const bool known = pos->hw > 0 && pos->snap[0] != '\0' && pos->ident[0] != '\0' && strcmp(pos->ident, ident) == 0;
@@ -1656,7 +1663,7 @@ static int pg_changes_since(db_conn_t *c, db_change_pos_t *pos, db_change_cb cb,
         bool bad = false;
         if (cell_i64(c, r, 0, 0, &bad) > 1 && !cell_true(r, 0, 1)) g = true;      /* (NULL: 0) */
         PQclear(r);
-        if (bad) return -1;
+        if (bad) return DB_ERR_DATA;
     }
     cl_t l = { cb, ud, 0 };
     ret = pg_scan(c, "changes_since", "SELECT seq, domain_id, xid::text FROM karidns_changes WHERE xid >= $1::xid8 "
@@ -1731,7 +1738,7 @@ static int pg_count_domains(db_conn_t *c, const char *view, uint64_t *n) {
     long long v = cell_i64(c, r, 0, 0, &bad);
     *n = v < 0 ? 0 : (uint64_t)v;
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64_t *last_id, unsigned *nrows);
@@ -1853,7 +1860,7 @@ static int mg_rows(db_conn_t *c, PGresult *r, db_manifest_cb cb, void *ud, int64
             set_err(c, "table karidns_domain_views domain %lld: %s", (long long)id, why);
             bad = true;
         }
-        if (bad) ret = -1;
+        if (bad) ret = DB_ERR_DATA;
     }
     if (ret == 0 && g->open) {
         g->open = false;
@@ -1946,7 +1953,7 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
     }
     PQclear(r);
     if (ret != 0) return ret;
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     if (first && pos->cursor > 0) {
         if (pos->cursor > xmin) {
             *gap = true;                                           /* a cursor from the future: not this cluster's counter */
@@ -1958,7 +1965,7 @@ static int pg_changes_page(db_conn_t *c, db_change_pos_t *pos, unsigned limit, d
             if (ret != 0) return ret;
             if (cell_i64(c, r, 0, 0, &bad) > 1 && !cell_true(r, 0, 1)) *gap = true;      /* (NULL: 0) */
             PQclear(r);
-            if (bad) return -1;
+            if (bad) return DB_ERR_DATA;
         }
     }
     *more = cnt >= (int64_t)limit;
@@ -2037,7 +2044,7 @@ static int pg_poll_log(db_conn_t *c, uint64_t *version) {
     bool bad = false;
     uint64_t n = cell_u64(c, r, 0, 0, &bad), mx = cell_u64(c, r, 0, 1, &bad);
     PQclear(r);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     c->nver = mx * 2654435761u + n;
     *version = c->nver;
     return 0;
@@ -2100,7 +2107,7 @@ static int pg_requests_max(db_conn_t *c, uint64_t *generation) {
     const int64_t g = cell_i64(c, r, 0, 0, &bad);
     *generation = g < 0 ? 0 : (uint64_t)g;              /* (a negative one: 0, as the zone generation, review D-5; strtoull() made it a huge one) */
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 static int pg_reload_requests(db_conn_t *c, uint64_t after, db_reload_cb cb, void *ud, uint64_t *max_gen, bool *gap) {
@@ -2371,7 +2378,7 @@ static int pg_w_create_zone(db_conn_t *c, const char *name, const char *type, in
     bool bad = false;
     *id = cell_i64(c, r, 0, 0, &bad);
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 #define W_DEL_CHUNK 1000
@@ -2423,7 +2430,7 @@ static int pg_w_insert_record(db_conn_t *c, int64_t domain_id, const db_record_r
     bool bad = false;
     *id = cell_i64(c, r, 0, 0, &bad);
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 static int ext_missing(db_conn_t *c) {
@@ -2534,7 +2541,7 @@ static int au_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     au_t *a = ud;
     bool bad = false;
     const int64_t id = cell_i64(c, r, i, 0, &bad);
-    if (bad) return -1;
+    if (bad) return DB_ERR_DATA;
     return a->cb(a->ud, id, PQgetisnull(r, i, 1) || cell_true(r, i, 1)) != 0 ? DB_STOPPED : 0;
 }
 
@@ -2799,7 +2806,7 @@ static int pg_w_zone_generation(db_conn_t *c, int64_t domain_id, uint64_t *gener
     const int64_t g = cell_i64(c, r, 0, 0, &bad);
     *generation = g < 0 ? 0 : (uint64_t)g;                  /* (a negative one, which the schema's CHECK forbids, is 0: as SQLite3 and the manifest, review D-5) */
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 static int pg_w_bump_serial(db_conn_t *c, int64_t domain_id, int64_t soa_id, const char *new_content, bool via_api, uint32_t *serial) {
@@ -2815,7 +2822,7 @@ static int pg_w_bump_serial(db_conn_t *c, int64_t domain_id, int64_t soa_id, con
         bool bad = false;
         *serial = (uint32_t)cell_i64(c, r, 0, 0, &bad);
         PQclear(r);
-        return bad ? -1 : 0;
+        return bad ? DB_ERR_DATA : 0;
     }
     const char *pv[3] = { sid, did, new_content };
     PGresult *r = NULL;
@@ -2852,7 +2859,7 @@ static int pg_w_insert_version(db_conn_t *c, int64_t domain_id, const db_version
     *id = cell_i64(c, r, 0, 0, &bad);
     *number = (uint32_t)cell_i64(c, r, 0, 1, &bad);
     PQclear(r);
-    return bad ? -1 : 0;
+    return bad ? DB_ERR_DATA : 0;
 }
 
 static int pg_w_insert_version_rrset(db_conn_t *c, int64_t version_id, const char *owner, const char *type, const char *before, const char *after) {

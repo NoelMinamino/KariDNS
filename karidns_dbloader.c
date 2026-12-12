@@ -584,6 +584,7 @@ typedef struct {
     uint32_t n_read;                  /* zones read and converted */
     char errtext[240];                /* the last database error (printable), for the ZONE_FAILED of a one-zone request */
     bool verdict;                     /* errtext is what the database has: the zone is refused; false: it could not be read (ZONE_FAILED tag 6) */
+    bool one_zone;                    /* not a fetch: the load reads one zone (a one-zone request) */
     bool nr_tag;                      /* fetch worker: the Backend takes ZONE_FAILED tag 6 */
     bool nr_sent;                     /* fetch worker: the last failure that was sent was no verdict */
     /* B7a: karidns_profiles of the source being read (loaded before the conversion threads start, read only while they
@@ -1845,7 +1846,7 @@ static int prof_cb(void *ud, const db_profile_row_t *r) {
     struct lprof *p = &x->profs[x->nprofs];
     p->name = strdup(r->name);
     p->text = strdup(r->settings ? r->settings : "");
-    p->bad = NULL;
+    p->bad = r->bad;
     if (!p->name || !p->text) {
         free(p->name);
         free(p->text);
@@ -2243,6 +2244,7 @@ static int rec_cb(void *ud, int64_t did, const db_record_row_t *row) {
 
 static int send_hello(ctx_t *x, const char *driver_list, uint32_t pid);
 static int db_err_c(const db_driver_t *drv, db_conn_t *conn, char *errtext, size_t cap, int rc, const char *what);
+static void data_note(ctx_t *x, int rc);
 
 enum { TK_FATAL = -1, TK_AGAIN = -2 };      /* a task returns 0, an EXIT_* status of a database error, TK_FATAL, or (the pool only) TK_AGAIN: read the source again */
 
@@ -2281,6 +2283,7 @@ static int run_group(wk_t *w, size_t a, size_t b) {
                 if (w->zmeta.oom || w->zext.oom) w->oom = true;
                 return TK_FATAL;
             }
+            data_note(w->x, rc);
             return db_err_c(drv, w->conn, w->errtext, sizeof(w->errtext), rc, "reading the zone");
         }
         while (w->wi < w->wend)
@@ -2336,6 +2339,7 @@ static int run_task(wk_t *w, size_t a, size_t b, bool bulk, bool all) {
                 if (w->zmeta.oom || w->zext.oom) w->oom = true;
                 return TK_FATAL;
             }
+            data_note(w->x, rc);
             return db_err_c(drv, w->conn, w->errtext, sizeof(w->errtext), rc, "reading the zone");
         }
         if (finish_pos(w) != 0) return TK_FATAL;
@@ -2750,7 +2754,15 @@ static int db_err_c(const db_driver_t *drv, db_conn_t *conn, char *errtext, size
     return rc == DB_ERR_RETRY ? EXIT_RETRY : EXIT_ERROR;
 }
 
+/* A read ended with rc.  DB_ERR_DATA, a cell that is no value, is what the database has: a verdict, when the read was of one zone (a request of a fetch, a one-zone reload; a lookup: the zones that may have the
+ * name).  In a read of several it says nothing of the others: no verdict on any, fetch_batch() reads them one by one.  The rows that are of no zone do not come here with it (karidns_profiles: the zones that name
+ * the profile are refused, prof_cb(); the version of the schema: the driver's -1). */
+static void data_note(ctx_t *x, int rc) {
+    if (rc == DB_ERR_DATA && (x->fetch ? !x->fb || x->fb->n == 1 : x->one_zone)) x->verdict = true;
+}
+
 static int db_err(ctx_t *x, int rc, const char *what) {
+    data_note(x, rc);
     return db_err_c(x->drv, x->conn, x->errtext, sizeof(x->errtext), rc, what);
 }
 
@@ -6566,6 +6578,8 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         x->opts.max_records = v->max_records;
         x->opts.max_zone_bytes = v->max_bytes;
         x->errtext[0] = '\0';
+        x->verdict = false;
+        x->one_zone = only_zone != NULL;
         x->map_view = v->shared ? v->name : NULL;      /* karidns_domain_views decides which zones of the shared source are this view's */
         db_source_t src;
         view_source(drv, v, &src);
@@ -6584,7 +6598,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         if (st == EXIT_ERROR || st == EXIT_RETRY) {
             lg(LOG_ERR, "view '%s' could not be read", v->name);
             errs++;
-            if (only_zone && send_request_failure(x, v->index, only_zone, x->errtext[0] ? x->errtext : "the database could not be read", true) != 0)
+            if (only_zone && send_request_failure(x, v->index, only_zone, x->errtext[0] ? x->errtext : "the database could not be read", !x->verdict) != 0)
                 x->io_error = true;
         }
     }
@@ -6781,7 +6795,9 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
     view_source(drv, v, &src);
     for (size_t i = 0; i < fb->n; i++) fb->done[i] = false;
     int st = run_view(x, &src, NULL, false);
-    if (fb->lookup && !x->io_error && !x->oom && !g_stop && !atomic_load(&g_fetch_stop)) {
+    bool any = false;
+    for (size_t i = 0; i < fb->n; i++) any = any || fb->done[i];
+    if (fb->lookup && (any || st != EXIT_ERROR || fb->n < 2) && !x->io_error && !x->oom && !g_stop && !atomic_load(&g_fetch_stop)) {      /* (lookups that failed together are made one by one, below) */
         /* the lookups that were answered with a zone and asked for its body (KDB_FETCH_LOOKUP_FULL): a batch of bodies of those zones, with the request ids of the lookups.  The domain id is the one the answer
          * named: a zone that was renamed or made again in between is a failure, as for any request that names the id. */
         size_t nb = 0;
@@ -6826,6 +6842,11 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
             x->verdict = false;
             st = run_view(x, &src, NULL, false);
             if (nu == nb || x->io_error || x->oom || g_stop || atomic_load(&g_fetch_stop)) break;      /* (the requests of the last round are answered below) */
+            if (st == EXIT_ERROR && !x->verdict) {                /* (one by one, below: those of this round that have no answer, and the rest) */
+                for (size_t i = nu; i < nb; i++) fb->done[i] = false;
+                fb->n = nb;
+                break;
+            }
             for (size_t i = 0; i < nu; i++) {
                 if (fb->done[i]) continue;
                 if (fetch_fail_read(x, &fb->rq[i]) != 0) {
@@ -6843,8 +6864,8 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
     size_t left = 0;
     for (size_t i = 0; i < fb->n; i++) left += !fb->done[i];
     if (!dead && st == EXIT_ERROR && !x->verdict && left > 0 && fb->n > 1) {
-        /* a statement failed, and not for a database that is away or locked (EXIT_RETRY): it may be one zone of the batch that cannot be read, and it must not keep the others from being read, now and at
-         * every later try.  They are read one by one; when three in a row fail it is the database, and the rest is not tried. */
+        /* a zone of the batch has a cell that is no value, or a statement failed, and not for a database that is away or locked (EXIT_RETRY): it may be one zone of the batch, and it must not keep the others from
+         * being read, now and at every later try.  They are read one by one: a zone with such a cell is refused then (data_note()); when three in a row cannot be read it is the database, and the rest is not tried. */
         char text[sizeof(x->errtext)];
         snprintf(text, sizeof(text), "%s", x->errtext);
         fetch_teardown(x);

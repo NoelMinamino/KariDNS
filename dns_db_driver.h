@@ -14,8 +14,10 @@
  * Contract
  *   - Every string of a row is a NUL-terminated C string that is valid until the callback returns (zero copy from
  *     sqlite3_column_text() / PQgetvalue()); a callback that keeps a string copies it.  A SQL NULL is a NULL pointer.
- *   - A driver rejects a value with an embedded NUL (sqlite3_column_bytes() != strlen()) as an error that names the
- *     table and the row id; the callback is not called for that row.  (The reader works on C strings.)
+ *   - A driver rejects a value that is none (a text with an embedded NUL: sqlite3_column_bytes() != strlen(); a cell that is
+ *     no integer in an integer column) with DB_ERR_DATA and a text that names the table and the row id; the callback is not
+ *     called for that row.  (The reader works on C strings.)  A row of karidns_profiles is of no zone and ends no scan: one whose
+ *     settings are no value comes with `bad` set, one whose name is none names no profile and is left out.
  *   - Names are never compared with SQL collations by the callers: only the C side decides what belongs to a zone.
  *   - Callbacks return 0 to go on, non-zero to stop the scan.  Callbacks must not call the same connection
  *     (a scan in progress owns it; a PostgreSQL single-row-mode result cannot be interleaved).
@@ -169,7 +171,7 @@ typedef struct { const db_record_row_t *row; bool auth; } db_ins_t;          /* 
 typedef struct { char xid[24]; uint64_t seq_first, seq_last; } db_write_id_t;
 typedef int (*db_reload_cb)(void *ud, const db_reload_row_t *row);
 typedef int (*db_domain_view_cb)(void *ud, int64_t domain_id, const char *view_name);
-typedef struct { const char *name, *settings; } db_profile_row_t;       /* one row of karidns_profiles */
+typedef struct { const char *name, *settings, *bad; } db_profile_row_t; /* one row of karidns_profiles; bad: why the settings are no value (settings is NULL then), NULL: they are one */
 typedef int (*db_profile_cb)(void *ud, const db_profile_row_t *row);
 /* B8: the three extension tables, one callback each.  domain_id is the zone of the row (records.domain_id for the record tables). */
 typedef struct {
