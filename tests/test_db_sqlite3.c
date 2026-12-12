@@ -4530,8 +4530,8 @@ static void test_refused_lines(void) {
     lg_refused("v", "rf0.test.", "a cell");                                   /* (said before: not one of the others) */
     lg_refused_rest();                                                   /* (not yet) */
     char *s = ecap_end(cap);
-    CHECK_MSG(s && cap_count(s, "is refused: a cell") == REF_LINES && cap_count(s, "more zone(s)") == 0, "%d zones refused: %d line(s) (want %d), %d of the others (want 0)", REF_LINES + 7, s ? cap_count(s, "is refused: a cell") : -1,
-              REF_LINES, s ? cap_count(s, "more zone(s)") : -1);
+    CHECK_MSG(s && cap_count(s, "is refused: a cell") == REF_LINES && cap_count(s, "more refusals") == 0, "%d zones refused: %d line(s) (want %d), %d of the others (want 0)", REF_LINES + 7, s ? cap_count(s, "is refused: a cell") : -1,
+              REF_LINES, s ? cap_count(s, "more refusals") : -1);
     free(s);
     g_ref_ms -= REF_MS;                                                  /* (the time is over) */
     ecap_begin(cap);
@@ -4541,7 +4541,7 @@ static void test_refused_lines(void) {
     lg_refused_forget("v", "rf1.test.");                                      /* (read well) */
     lg_refused("v", "rf1.test.", "a cell");
     s = ecap_end(cap);
-    CHECK_MSG(s && cap_count(s, "7 more zone(s)") == 1 && cap_count(s, "more zone(s)") == 1, "the others: '%s' (want one line, 7 more)", s ? s : "");
+    CHECK_MSG(s && cap_count(s, "7 more refusals") == 1 && strstr(s, "`karicheck db`") && cap_count(s, "more refusals") == 1, "the others: '%s' (want one line, 7 more)", s ? s : "");
     CHECK_MSG(s && cap_count(s, "'rf1.test.' is refused") == 1, "a zone that was repaired and is refused again: %d line(s) (want 1)", s ? cap_count(s, "'rf1.test.' is refused") : -1);
     free(s);
     ref_reset();
@@ -4624,21 +4624,24 @@ static void test_unread_names(void) {
     sqlite3_close(db);
 
     /* the change log does not tell of a name that changes, as the triggers on `domains` are not there (all, or the one of an update), and in WAL mode nor does the file: nothing that was found before holds */
-    for (int k = 0; k < 2; k++) {
-        db = un_db(k ? "un4u.db" : "un4.db", path, sizeof(path), true);
+    static const char *const un4[] = { "un4.db", "un4u.db", "un4r.db" }, *const un4w[] = { "no trigger", "no trigger of an update", "the trigger was away for the moment" };
+    for (int k = 0; k < 3; k++) {
+        db = un_db(un4[k], path, sizeof(path), true);
         if (!db) return;
         add_simple_zone(db, 1, 10, "g.test");
         add_simple_zone(db, 2, 20, "n.test");
         raw_exec(db, "PRAGMA journal_mode = WAL");
-        raw_exec(db, k ? "DROP TRIGGER karidns_trg_domains_upd" : "DROP TRIGGER karidns_trg_domains_ins; DROP TRIGGER karidns_trg_domains_upd; DROP TRIGGER karidns_trg_domains_del");
+        if (k < 2) raw_exec(db, k ? "DROP TRIGGER karidns_trg_domains_upd" : "DROP TRIGGER karidns_trg_domains_ins; DROP TRIGGER karidns_trg_domains_upd; DROP TRIGGER karidns_trg_domains_del");
         if (!bc_open(&b, path)) return;
         st = bc_load(&b, KDB_BATCH_STARTUP, false);
         CHECK_MSG(st == EXIT_OK && b.c.complete, "the first pass: %d", st);
         st = bc_one(&b, "gone.test.");
         CHECK_MSG(st == EXIT_OK && b.c.zd == 1, "a reload of a name that is not found, every name can be read: status %d, %d delete(s) (want 1)", st, b.c.zd);
+        if (k == 2) raw_exec(db, "DROP TRIGGER karidns_trg_domains_upd");
         raw_exec(db, "UPDATE domains SET name = CAST(name AS BLOB) WHERE id = 2");
+        if (k == 2) raw_exec(db, "CREATE TRIGGER karidns_trg_domains_upd AFTER UPDATE ON domains BEGIN INSERT INTO karidns_changes (domain_id, changed_at) VALUES (OLD.id, strftime('%s', 'now')); END");
         st = bc_one(&b, "n.test.");
-        CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0, "a reload of n.test, whose name is a blob since, %s on domains: status %d, %d delete(s) (want 0)", k ? "no trigger of an update" : "no trigger", st, b.c.zd);
+        CHECK_MSG(st == EXIT_ERROR && b.c.zd == 0, "a reload of n.test, whose name is a blob since, %s on domains: status %d, %d delete(s) (want 0)", un4w[k], st, b.c.zd);
         bc_close(&b);
         sqlite3_close(db);
     }
