@@ -1,6 +1,7 @@
 // S11: one user or group (planning 3): its attributes, for a user the state of its sign-in (password, two-step verification, failed attempts, the lock) with the
 // administrator's actions (F-15: reset the TOTP of a user who lost the device, unlock an account) and a new password, the groups it is in; for a group its members; for
-// both the grants it holds.  The service refuses what a person may not do (one cannot disable, delete or reset the TOTP of oneself: 409 `self`); the page hides those.
+// both the grants it holds.  The service refuses what a person may not do (one cannot disable, delete or reset the TOTP of oneself, nor set one's own password here: 409
+// `self`; R4-2, review of 2026-12-11: one's own password is changed in the account, with the current one); the page hides those.
 
 import { h, link, fill } from '../dom.js';
 import { render, plain, timeNode } from '../format.js';
@@ -115,7 +116,8 @@ export function principalView(ctx, { params }) {
         canUnlock ? confirmButton({ label: t('admin.unlock'), confirmLabel: t('admin.unlock-ask'), yes: t('common.yes'), no: t('common.no'), cls: '', onConfirm: () => act('unlock', t('admin.unlocked')) }) : null,
         canReset ? confirmButton({ label: t('admin.reset-totp'), confirmLabel: t('admin.reset-totp-ask'), yes: t('common.yes'), no: t('common.no'), onConfirm: () => act('reset-totp', t('admin.totp-reset')) }) : null),
       creds && creds.totp_enabled && self ? h('p', { class: 'hint' }, t('admin.self-totp')) : null,
-      err.node, h('h3', null, t('admin.password')), pwForm);
+      err.node, h('h3', null, t('admin.password')),
+      self ? h('p', { class: 'hint' }, t('admin.self-password'), ' ', link(router.href('account'), null, t('totp.to-account'))) : pwForm);
   }
 
   // ---------------------------------------------------------------------------------------------------------------------------- identity at a provider (users, F-16)

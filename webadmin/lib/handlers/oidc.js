@@ -19,6 +19,7 @@ import { OidcError, newSecret, pkceChallenge } from '../oidc.js';
 import { rateKey } from '../ratelimit.js';
 import * as S from '../store.js';
 import { clean } from './common.js';
+import { sameCredentials } from './auth.js';
 
 export const BROWSER_COOKIE = 'karidns_oidc';
 const COOKIE_PATH = '/api/v1/auth/oidc/';
@@ -112,10 +113,15 @@ export async function callback(ctx) {
     const idp = prov.mfa === 'idp' && amrSecondFactor(id.amr);
     const stepNeeded = !idp && (needsTotp(app.settings, grants) || creds.totp_enabled);
     const sess = await app.backend.tx({ principal: p.id, name: p.name, write: true }, async (tx) => {
+      // (R4-6, as for a password login: the link and the user read in the first transaction are still so when the session is written; an unlink or a disable in
+      // between wins)
+      // (and the TOTP state: stepNeeded was judged by the state read first)
+      if (!(await sameCredentials(tx, p.id, creds, null, 0, { totp: true }))) return null;
       await S.recordLoginSuccess(tx, p.id);
       await S.deleteExpiredSessions(tx, now, p.id);
       return newSession(app, tx, p.id, { totpOk: !stepNeeded, mfaOk: idp, client: `${ctx.ip} oidc ${prov.name} ${clean(ctx.req.headers['user-agent'] ?? '')}`.slice(0, 255) });
     });
+    if (!sess) return refuse(`${clean(p.name)}: the link or the user changed during the sign-in`);
     app.log.info(`auth: ${clean(p.name)} logged in with ${clean(prov.name)} from ${ctx.ip}${stepNeeded ? ' (the TOTP step is still to do)' : ''}`);
     return back(app, cleanRoute(row.return_route), { 'Set-Cookie': [cookieHeader(sess.value, app.settings['session-max'], secure(app)), clear['Set-Cookie']] });
   } catch (e) {

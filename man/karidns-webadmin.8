@@ -364,12 +364,20 @@ second factor. The first login gets a session that can do nothing but enrol:
 O=https://dns.example.test
 curl \-s \-c jar \-H 'Content\-Type: application/json' \-d '{"user":"admin","password":"<the password>"}' $O/api/v1/auth/login
 #  \-> {"csrf":"<token>","totp":{"enabled":false,"enrollment_required":true},...}   the session cookie is in the jar
-curl \-s \-b jar \-c jar \-H 'Content\-Type: application/json' \-H "Origin: $O" \-H 'X\-KariDNS\-CSRF: <token>' \-d '{"action":"enroll"}' $O/api/v1/auth/totp
+curl \-s \-b jar \-c jar \-H 'Content\-Type: application/json' \-H "Origin: $O" \-H 'X\-KariDNS\-CSRF: <token>' \-d '{"action":"enroll","password":"<the password>"}' $O/api/v1/auth/totp
 #  \-> {"secret":"JBSWY3DPEHPK3PXP...","uri":"otpauth://totp/KariDNS:admin?..."}      put the secret in an authenticator app (SHA\-1, 6 digits, 30 s)
-curl \-s \-b jar \-c jar \-H 'Content\-Type: application/json' \-H "Origin: $O" \-H 'X\-KariDNS\-CSRF: <token>' \-d '{"action":"confirm","code":"123456"}' $O/api/v1/auth/totp
+curl \-s \-b jar \-c jar \-H 'Content\-Type: application/json' \-H "Origin: $O" \-H 'X\-KariDNS\-CSRF: <token>' \-d '{"action":"confirm","code":"123456","password":"<the password>"}' $O/api/v1/auth/totp
 #  \-> a new session (the jar is updated) and a new csrf token: from now on the login needs "totp"
 .fi
 .RE
+.PP
+Enrolment and confirmation ask for the password again (0.7): a stolen cookie of
+a session that has not done its TOTP step is not enough to turn TOTP on (which
+ends every other session of the user) and lock the owner out. A user without a
+password (it signs in with an identity provider) leaves \fBpassword\fR out and
+needs a sign-in less than 10 minutes old (the TOTP step, a confirmation or a
+password change does not count as one: a replaced session keeps the time of its
+sign-in).
 .PP
 \fBKeep the clock of the server right (\fBntpd\fB).\fR A TOTP code is accepted
 for the 30-second step it belongs to and one step before or after, so a server
@@ -380,10 +388,28 @@ code failed). The same holds for sign-in with an identity provider (below).
 An unsafe request (POST, PUT, PATCH, DELETE) with a session cookie needs the
 \fBX\-KariDNS\-CSRF\fR header \fBand\fR an \fBOrigin\fR equal to
 \fBpublic\-origin\fR, and \fBContent\-Type: application/json\fR. Automation
-should not use the cookie: make an \fBAPI token\fR (\fBPOST /api/v1/tokens\fR, a
-login session is needed to make it) and send \fBAuthorization: Bearer
-kdt_...\fR; a token needs no CSRF header, can be read-only, and expires (90 days
-by default, 365 at most).
+should not use the cookie: make an \fBAPI token\fR (\fBPOST /api/v1/tokens
+{"name":"ci","password":"<your password>"}\fR: a login session is needed to make
+it, and the password again, 0.7; a user without a password needs a sign-in less
+than 10 minutes old) and send \fBAuthorization: Bearer kdt_...\fR; a token needs
+no CSRF header, can be read-only, and expires (90 days by default, 365 at
+most). \fBWhat a token cannot do\fR (0.7): make tokens, change a password or
+TOTP, make users or groups, set a password, reset TOTP, unlock, link an
+identity, make a \fBglobal_master\fR grant, add a member to a group that holds
+one or enable again a disabled user or group that holds one: those need a login
+session of a global master (403 \fBsession\-only\fR), so a stolen token cannot
+make a login of its own or give global power. A token is revoked when its user
+changes the password (unless \fBtokens: false\fR is sent), when an administrator
+sets the password or disables the user, and when the user becomes a global
+master (a token made with less power does not get global power). On PostgreSQL
+such a promotion (a \fBglobal_master\fR grant to a group, a member added to a
+group that holds one, such a group enabled again) holds a transaction advisory
+lock for the group and for every member, directly or through groups, until it
+commits; each is an entry of the server's lock table, so for a group of very
+many members the server's \fBmax_locks_per_transaction\fR (times
+\fBmax_connections\fR) must leave room for them, else the change fails with "out
+of shared memory" and changes nothing (raise the setting, or grant to smaller
+groups).
 .PP
 Then make the real users and grants (API reference, "Permissions"): groups for
 the tenants, users in them, record policies (\fBPOST /api/v1/rr\-policies\fR),
@@ -668,16 +694,17 @@ actions: \fBunlock\fR (clears the failed attempts and the lock) and \fBreset
 two-step verification\fR (for a user who lost the device: it is switched off and
 the user's sessions end; where \fBrequire\-totp\fR says so, the next sign-in
 enrols again), each after a question, and a new password (the user's sessions
-end and its API tokens are revoked); the groups a user is in; for a group its
-members (add by exact name, remove after a question; groups nest). One cannot
-disable, delete or reset the two-step verification of oneself (the page does not
-offer it; the service answers 409 \fBself\fR). \fIRecord policies\fR (the types,
-wildcard, delegation, DNAME and apex flags, the TTL range, the most records; an
-empty TTL bound or most-records field is "no limit" and is sent as such, so
-emptying a bound removes it; a policy in use is not deleted: 409). \fIGrants\fR
-(all grants with a filter by user or group and by zone; a new grant by role,
-zone, suffix and policy; removing asks first) and the same on the page of a
-principal.
+end and its API tokens are revoked; not on one's own page: the account changes
+one's own password, with the current one); the groups a user is in; for a group
+its members (add by exact name, remove after a question; groups nest). One
+cannot disable, delete or reset the two-step verification of oneself (the page
+does not offer it; the service answers 409 \fBself\fR). \fIRecord policies\fR
+(the types, wildcard, delegation, DNAME and apex flags, the TTL range, the most
+records; an empty TTL bound or most-records field is "no limit" and is sent as
+such, so emptying a bound removes it; a policy in use is not deleted:
+409). \fIGrants\fR (all grants with a filter by user or group and by zone; a new
+grant by role, zone, suffix and policy; removing asks first) and the same on the
+page of a principal.
 .IP \(bu 2
 \fBGrants of a zone\fR (section "Grants" of a zone, for its domain master and
 for global masters): who holds a grant on this zone (every page of the list is
@@ -1161,8 +1188,10 @@ users enrol again, a global master at its next login.
 .SS When someone is locked out
 .TP 8
 a user forgot the password
-an administrator: \fBPUT /api/v1/principals/{id}/password\fR (this also ends the
-lock and the user's sessions, and revokes its API tokens)
+an administrator: \fBPUT /api/v1/principals/{id}/password\fR with a login
+session, not a token (this also ends the lock and the user's sessions, and
+revokes its API tokens); not for one's own account: change it in the account
+(\fBPOST /api/v1/auth/password\fR, which asks for the current one)
 .TP 8
 a user lost the TOTP device
 an administrator: \fBPOST /api/v1/principals/{id}/credentials
@@ -1185,7 +1214,9 @@ every administrator is locked out
 .TP 8
 a token leaked
 \fBDELETE /api/v1/tokens/{id}\fR (the owner or an administrator); disabling a
-user revokes its tokens and ends its sessions
+user revokes its tokens and ends its sessions, and so does a password change
+(unless \fBtokens: false\fR). A leaked token of a global master cannot make
+users, passwords, TOTP resets, identity links or global grants (0.7)
 .SH SECURITY
 What the service does, in short (the details are in the API reference,
 "Security"):
@@ -1209,7 +1240,9 @@ and \fBapplication/json\fR.
 \fBPasswords\fR are scrypt hashes (128 MiB, two at a time); a wrong user and a
 wrong password cost the same time and give the same answer; ten failures lock
 the account for 15 minutes and longer. Asking for the password again (change it,
-switch TOTP off) is limited like a login.
+set TOTP up, switch TOTP off, make an API token) is limited like a login; a
+password checked before an administrator's reset or disable does not write after
+it (0.7: the credential state is checked again when the change is written).
 .IP \(bu 2
 \fBRate limits\fR (in memory): 5 logins a minute per client and per user name,
 20 requests a second and 2 writes a second per principal. Per client means an

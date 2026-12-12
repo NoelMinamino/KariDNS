@@ -222,8 +222,8 @@ const code = (b32, ms) => hotp(base32Decode(b32), totpStep(ms / 1000));
 test('credentials: reset-totp switches TOTP off, ends the sessions, and is audited; unlock ends a lock', withCast(async (d, { root, dom, sub, ids }) => {
   const info = async (id) => (await root('GET', `/principals/${id}`)).body.credentials;
   // dom enrols TOTP
-  const enrol = await dom('POST', '/auth/totp', { body: { action: 'enroll' } });
-  const confirm = await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, Date.now()) } });
+  const enrol = await dom('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } });
+  const confirm = await dom('POST', '/auth/totp', { body: { action: 'confirm', code: code(enrol.body.secret, Date.now()), password: 'dom password 12345' } });
   is(confirm, 200);
   assert.equal((await info(ids.dom)).totp_enabled, true);
   is(await d.request('POST', '/auth/login', { body: { user: 'dom', password: 'dom password 12345' } }), 401, 'totp-required');
@@ -239,7 +239,7 @@ test('credentials: reset-totp switches TOTP off, ends the sessions, and is audit
   is(await root('POST', `/principals/${ids.dom}/credentials`, { body: { action: 'reset-totp' } }), 409, 'totp-disabled');
   // a pending enrolment (a secret that was never confirmed) can be reset too
   const again = d.as(await d.login('dom', 'dom password 12345'));
-  is(await again('POST', '/auth/totp', { body: { action: 'enroll' } }), 200);
+  is(await again('POST', '/auth/totp', { body: { action: 'enroll', password: 'dom password 12345' } }), 200);
   is(await root('POST', `/principals/${ids.dom}/credentials`, { body: { action: 'reset-totp' } }), 200);
   // the audit rows: the credentials row was updated by root, the secret is not in the log
   const audit = (await root('GET', '/audit?table=credentials&limit=50')).body.audit.filter((a) => a.op === 'U' && a.row_id === ids.dom);

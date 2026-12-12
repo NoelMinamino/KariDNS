@@ -892,9 +892,9 @@ try {
   await scenario('a lost device and a locked account: the TOTP is reset and the account unlocked by an administrator; a user cannot reset its own', async () => {
     const pw = 'a new person 12345';
     const me = await loginApi('newbie', pw);
-    const enrol = await me('POST', '/auth/totp', { action: 'enroll' });
+    const enrol = await me('POST', '/auth/totp', { action: 'enroll', password: pw });
     must(enrol.status === 200, `enrol: ${enrol.status} ${enrol.text}`);
-    const conf = await me('POST', '/auth/totp', { action: 'confirm', code: hotp(base32Decode(enrol.body.secret), totpStep(Date.now() / 1000)) });
+    const conf = await me('POST', '/auth/totp', { action: 'confirm', code: hotp(base32Decode(enrol.body.secret), totpStep(Date.now() / 1000)), password: pw });
     must(conf.status === 200, `confirm: ${conf.status} ${conf.text}`);
     for (let i = 0; i < 3; i++) must((await call('POST', '/auth/login', { body: { user: 'newbie', password: 'wrong password 1234' } })).status === 401, 'a wrong password was accepted');
     await open('#/admin/users', /^Administration$/);

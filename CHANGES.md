@@ -13,10 +13,25 @@ ones the pull request bodies report; the host, load and method are in the pull r
 
 ### Upgrade notes / incompatible changes
 
+- **WebAdmin API tokens and the credential actions** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-10). What API clients must change:
+  - **A token can no longer** make principals (`POST /principals`), set a password (`PUT /principals/{id}/password`), reset TOTP or unlock
+    (`POST /principals/{id}/credentials`), link or unlink an identity (`PUT` / `DELETE /principals/{id}/oidc`), make a `global_master` grant (`POST /grants`) or
+    add a member to a group that holds one, itself or through its groups, enabled or not (`POST /principals/{id}/members`), or enable again a disabled
+    principal that holds one (`PATCH /principals/{id}` with `"disabled": false`; the other fields stay open to a token): 403 `session-only`. Automation
+    that did these with a token must use a login session of a global master. Everything else a global token did it still does.
+  - **Making a token and TOTP enrolment need the password:** `POST /tokens` and `POST /auth/totp` with `enroll` and `confirm` take `password` (400 with the
+    pointer `/password` without it, 403 `wrong-password` when it is wrong; the limits of a login). A user without a password (it signs in with an identity
+    provider) leaves it out and needs a sign-in less than 10 minutes old, else 403 `reauth-required` (`GET /auth/me` says which: `session.reauth`). No token is
+    made for a disabled user (409 `disabled`).
+  - **A password change revokes the user's tokens unless `"tokens": false` is sent** (`tokens` defaults to `true`; it was `false`). The GUI's box is ticked.
+  - **One's own password is not set through `PUT /principals/{self}/password`** (409 `self`): use `POST /auth/password`, which asks for the current one.
+  - **A user made a global master loses the tokens it had** (a `global_master` grant to it or to a group it is in, being added to such a group, or such a group
+    enabled again): make new ones after a promotion.
+  - No schema change; on PostgreSQL the transactions take a transaction advisory lock (`pg_advisory_xact_lock`, which every role may call), nothing to grant.
 - **WebAdmin: `POST /auth/password` replaces the session, and `all` defaults to `true`** (0.7 review round 3, PR 5): the session that changes the password is
   replaced by a new one, as the TOTP confirmation does (the answer has the new `csrf` and `expires_at` and a `Set-Cookie`; a script that kept its cookie and CSRF token
   across the call must take the new ones), and the other sessions of the person end unless the request says `"all": false` (the GUI sends what its box says,
-  as before). `tokens` stays `false`. `require-totp` is judged at every request of a session: after a SIGHUP that makes it stricter, or when a user is made a
+  as before). `tokens` stayed `false` (it defaults to `true` since the review of 2026-12-11, above). `require-totp` is judged at every request of a session: after a SIGHUP that makes it stricter, or when a user is made a
   global master, a session that did not pass a second factor itself (a TOTP code, or a provider with `mfa = idp`) can do nothing but enrol or verify (API tokens are not
   affected); confirming TOTP ends the user's other sessions. **Schema:** `sessions` has a new column `mfa_ok` (version 3 stays). PostgreSQL: apply
   `db/karidns_ext.pgsql.sql` again, then `db/karidns_api_role.pgsql.sql` (the column is added, `session_lookup()` is made again and needs its EXECUTE grant). SQLite3:
@@ -251,6 +266,29 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **WebAdmin credential lifecycle** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-6, R4-10):
+  - R4-2: a global API token could make a user with a password and grant it `global_master`, set any user's password, reset another user's TOTP and link an
+    identity to another global master: a stolen token became a login of its own. These routes are for a login session only now (403 `session-only`): making
+    principals, setting a password, the credentials actions, the identity link, a `global_master` grant, a member of a group that holds one and enabling again a
+    disabled principal that holds one. A session of a
+    global master could also set its own password through `PUT /principals/{self}/password` without the current one: refused (409 `self`).
+  - R4-3: TOTP enrolment and confirmation asked for nothing, and the confirmation ends every other session of the user: a stolen cookie of a session before its
+    TOTP step could turn TOTP on and lock the owner out. Both ask for the password (with the bucket and the locks of a login), or for an account without one, a
+    sign-in less than 10 minutes old (`sessions.created_at`, which a session that replaces another keeps: the TOTP step, a TOTP confirmation or a password
+    change does not make a sign-in recent again; a session from the future is no recent one).
+  - R4-4: `POST /tokens` asked for nothing (a stolen session became a credential of up to 365 days without a second factor): it asks the same as R4-3. A token
+    for a disabled user is refused, and a password change revokes the tokens by default.
+  - R4-6: a login checked the password against the hash of one transaction and wrote the session in another; `/auth/password` checked the old password, hashed the
+    new one and wrote it unconditionally (overwriting an administrator's reset made meanwhile); a token authenticated just before a reset or a disable was
+    inserted after it. The write transaction of a login, a password change, TOTP enrolment / confirmation / step / switch-off and a new token now takes the lock
+    of the user's credential state, reads the state again and refuses as a failed authentication when the password (hash and time), the linked identity, the
+    disabled flag, for a login the TOTP state (TOTP turned on meanwhile), or (but for a login) the session changed; the resets, disables, TOTP resets, identity links and promotions take the same lock (PostgreSQL:
+    `pg_advisory_xact_lock`; SQLite3 writes one at a time; a promotion takes the locks of everyone it could promote before it writes). The sign-in with a
+    provider takes the same check as a login.
+  - R4-10: `require-totp` does not apply to tokens, and a token made by a user without global power kept working when the user was made a global master. Every
+    principal that gains global power (a `global_master` grant to it or a group it is in, being added to such a group, such a group enabled again) loses its
+    tokens, in the same transaction (audited; the service log names them).
+
 - **PostgreSQL roles, zone history and the packages' scripts**:
   - the API, writer and signer roles may `INSERT (zone, force)` into `karidns_reload_requests` only: with the table-level `INSERT` a role could write a
     `generation` of its own (`OVERRIDING SYSTEM VALUE`), and every loader then waited for requests that never came. The three role scripts take
@@ -280,6 +318,20 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
     are below it, not those of the host (the post-install of `karidns-signer` compares the owner of `/var/db/karidns-signer` with the uid of the user in
     that root directory, not with the passwd of the host); `/var/db/karidns` is made only when it does not exist (an install or upgrade reset the owner and mode of the
     operator's directory to root:wheel 0755; `docs/distribution.md` said so, `docs/karidns-webadmin.md` and `packaging/install.sh` said it is left as it is).
+- **The zone check for names below a DNAME is linear** (review of 2026-12-11, R3-Z1): `validate_zone_dname()` walked, for every record, the whole hash chain of
+  each ancestor of its owner, and all records of one owner share a chain: a zone with N apex TXT records and N child names cost N^2 string compares
+  (about 10 s for 40000 and 40000) whether or not it had a DNAME, on every file reload, in the PowerDNS reader of the loader, in `karidns-zone`
+  import and apply (the WebAdmin runs it on every dry run) and in `karicheck`; anybody who could write a zone could burn CPU there. A zone with no DNAME returns at once, otherwise
+  the owners of the DNAME RRs are put in a set once and each ancestor is looked up in it. The verdict and the message are unchanged (RFC 6672
+  section 2.4). The same shape in `harmonize_rrset_ttls()` (RFC 2181 section 5.2 TTLs, RFC 4035 section 2.2 RRSIG TTLs; run at every load, transfer and UPDATE): N RRSIGs of one owner, or N
+  records of one owner and type with different time stamps, scanned the chain once per RRset or RRSIG; the RRsets are now found in a table of their own, with the same TTLs.
+  The lint (`zone_lint_records()`, run by `karidns-zone` import and apply, `karidns-dbloader --check` and `karicheck`) had the same cost in three walks: the SOA timers and the NSEC type
+  list restarted at the head of the owner's chain for each of its records (N apex TXT: N^2 / 2 steps on every dry run), and `check-dup-records` (which `karidns-zone` passes on) compared each record
+  with the rest of its owner's chain (N^2 / 2 RDATA comparisons); they are one pass now, and the duplicates are found through a hash of the owner, type, visibility and RDATA, with the same findings
+  in the same order. The lookups that ask the same question of one owner for each of its records are asked once per owner now: whether data at a name has an NS beside it
+  (`lint_cut_data`), whether an MX / NS / SRV target is a CNAME (`lint_cname_targets`), whether a CNAME has another record at its name (two checks), the NSEC name kinds (an NS or DNAME at the apex or above a name, asked for every name: 20000 names beside 20000 apex TXT took 4.9 s), the catalog zone checks (a member node with 20000 PTR after 20000 TXT took 17.7 s, the orphan group check 15 s), the SOA MNAME check (20000 SOA RRs, 5.5 s), the ZONEMD duplicate check (RFC 8976 section 4, step 4: one pass counts the ZONEMD RRs of each Scheme and Hash instead of one scan of the zone for each; 20000 ZONEMD beside 20000 records took 8.7 s), the NSEC3 chains (the NSEC3PARAMs are matched to their chains once, and the chain of a parameter set is found by binary search, not a scan; 50000 chains beside 50000 records took 2.5 s), and the delegation occlusion check (whether a name has an NS: once per name; whether an NS names a host: a table of the (owner, target) pairs; 20000 names below a name of 20000 TXT took 4.7 s, 20000 glue records below a cut of 20000 TXT 7.4 s). 40000 TXT at one
+  child name took 10 s, 20000 MX to a target of 40000 TXT 18 s, 40000 CNAMEs at one name 19 s; each takes milliseconds now, with the same findings in the same order.
+  An allocation failure in the TTL harmonization is logged (the TTLs stay as written, as before).
 - **WebAdmin, the external audit of 0.7** (#419):
   - the input of every `karidns-zone apply` run of the API is bounded (a few hundred octets of `$GENERATE` made a million records and gigabytes of
     memory): the new setting `max-input-records` (default 20000; a run costs about 6 KB a record) goes to `karidns-zone apply --max-records N`; the zone
