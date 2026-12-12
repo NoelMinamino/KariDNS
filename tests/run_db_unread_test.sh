@@ -10,6 +10,8 @@
 #   2. a first fill, the same
 #   3. (SQLite3) the server is stopped in the middle of a mass change and started while another program has the file locked (SQLITE_BUSY)
 #   4. (SQLite3) five zones have a cell that is no value: these are refused, and nothing else is: not the zones read with them, not the view (no WARNING), in a first fill and after a change
+#   5. (SQLite3) a cell that is no value in domains, karidns_zone_state and karidns_changes, which are read for all zones at once: it costs its own zone, no zone is taken for deleted, the log says it
+#      once, and a repair is read without a restart
 # The outage is the directory moved away (SQLite3: the file cannot be opened) and `pg_ctl stop -m immediate` (PostgreSQL: the connections are lost, then refused).
 #
 # Needs root (the loader runs as another user), sqlite3, ./dag, ./karictl, the server, and the loader with the test switches (./karidns-dbloader of `make coverage`, else ./karidns-dbloader-evict:
@@ -268,6 +270,47 @@ start_srv
 within 180 stored_is "$((NZ - 5))" && pass "a first fill: $((NZ - 5)) zones are stored, the five that cannot be are not" || { fail "a first fill: store.zones.stored $(key store.zones.stored), want $((NZ - 5))"; slog 'DB'; }
 within 60 rejected_is 5 && pass "a first fill: five zones are marked" || fail "a first fill: store.zones.rejected $(key store.zones.rejected) (want 5)"
 quiet "a first fill" 0
+
+echo "== SQLite3: a cell that is no value in the tables that are read for all zones at once"
+# z20 has no kind that can be read, z21 no version stamp, z23 no name, and one row of the change log names no domain.  Each costs its own zone: the others follow the database, none is taken for deleted
+for z in z20 z21 z23 z24; do within 60 looks 192.0.2.250 "$z.test" || fail "before: $z.test: $(look "$z.test"), want 192.0.2.250"; done
+LN=$(wc -l < "$T/a.log" | tr -d ' ')
+since() { tail -n "+$((LN + 1))" "$T/a.log" | grep -c "$1"; }          # since PATTERN: the lines since then
+sql "BEGIN;
+     UPDATE records SET content = '192.0.2.249' WHERE type = 'A' AND name LIKE 'www.%' AND name NOT IN ('www.z5.test', 'www.z6.test', 'www.z7.test', 'www.z8.test', 'www.z9.test');
+     UPDATE domains SET type = 'NATIVE' || char(0) WHERE name = 'z20.test';
+     UPDATE karidns_zone_state SET generation = 'abc' WHERE domain_id = (SELECT id FROM domains WHERE name = 'z21.test');
+     UPDATE karidns_changes SET domain_id = 'x' WHERE seq = (SELECT max(seq) FROM karidns_changes);
+     UPDATE domains SET name = name || char(0) WHERE name = 'z23.test';
+     COMMIT"
+new_everywhere 192.0.2.249 150 && pass "every zone that was looked at has its version" || { fail "$ne_bad zones do not have their version (the first: $ne_first, want 192.0.2.249)"; slog 'DB'; }
+within 60 looks 192.0.2.249 z21.test && pass "z21.test, whose stamp is no value, has its version" || fail "z21.test: $(look z21.test), want 192.0.2.249"
+within 60 rejected_is 6 && pass "one more zone is marked: z20.test" || { fail "store.zones.rejected $(key store.zones.rejected) (want 6)"; slog 'DB'; }
+there() {   # there WHAT: the two zones that cannot be read answer with the data of before
+    for z in z20 z23; do within 30 looks 192.0.2.250 "$z.test" && pass "$1: $z.test answers with the data of before" || { fail "$1: $z.test: $(look "$z.test"), want 192.0.2.250"; slog 'DB|Store'; }; done
+}
+there "after the change"
+sql "BEGIN; DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'z24.test'); DELETE FROM domains WHERE name = 'z24.test'; COMMIT"
+within 60 looks REFUSED z24.test && pass "z24.test is deleted in the database: it is gone" || fail "z24.test, deleted in the database: $(look z24.test), want REFUSED"
+P0=$(since "could not be read"); M0=$(since "pass"); sleep 10               # (a window of ten polls)
+[ "$(since "could not be read")" = "$P0" ] && [ "$(since "pass")" = "$M0" ] && pass "ten polls later: no new line, no new pass" ||
+    { fail "lines that say 'could not be read': $P0, ten polls later $(since "could not be read"); of passes: $M0, then $(since "pass")"; slog 'DB|Store'; }
+for t in "table domains id [0-9]*: column name" "table domains id [0-9]*: column type" "table karidns_zone_state id [0-9]*: column generation" "table karidns_changes id [0-9]*: column domain_id"; do
+    n=$(since "$t")
+    [ "$n" -ge 1 ] && [ "$n" -le 4 ] && pass "the log names it ($n): $(tail -n "+$((LN + 1))" "$T/a.log" | grep "$t" | tail -n 1 | sed 's/.*\[/[/' | cut -c1-170)" || { fail "$n lines with '$t' (want 1, or some more with the refusal of the zone)"; slog 'DB|Store'; }
+done
+there "ten polls later"
+stop_srv
+start_srv
+within 60 looks 192.0.2.249 z30.test || fail "after a restart: z30.test: $(look z30.test)"
+sql "UPDATE records SET content = '192.0.2.248' WHERE name = 'www.z30.test'"
+within 60 looks 192.0.2.248 z30.test && pass "after a restart: a change is followed" || { fail "after a restart: z30.test: $(look z30.test), want 192.0.2.248"; slog 'DB'; }
+there "after a restart"
+sql "UPDATE domains SET name = 'z23.test' WHERE name LIKE 'z23.test%'; UPDATE domains SET type = 'NATIVE' WHERE name = 'z20.test'; UPDATE records SET content = '192.0.2.248' WHERE name = 'www.z21.test'"
+for z in z20 z23; do within 60 looks 192.0.2.249 "$z.test" && pass "$z.test is repaired: it has its version" || { fail "$z.test after the repair: $(look "$z.test"), want 192.0.2.249"; slog 'DB'; }; done
+within 60 looks 192.0.2.248 z21.test && pass "z21.test: the next change makes a stamp again, and is served" || fail "z21.test: $(look z21.test), want 192.0.2.248"
+within 60 rejected_is 5 && pass "the five of before are marked" || fail "after the repairs: store.zones.rejected $(key store.zones.rejected) (want 5)"
+within 60 stored_is "$((NZ - 6))" && pass "$((NZ - 6)) zones are stored" || fail "store.zones.stored $(key store.zones.stored), want $((NZ - 6))"
 stop_srv
 
 # ---------------------------------------------------------------- PostgreSQL

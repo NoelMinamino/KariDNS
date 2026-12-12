@@ -1109,6 +1109,25 @@ static void run_dump_mem(const char *path, const char *only_zone, dump_t *d) {
     unlink(outp);
 }
 
+static char *check_run(const char *path, bool auto_reload, int *status);
+/* (test_bad_cells_many()) five zones of nine have a bad cell, one a SLAVE with a bad row that is not used */
+static void dump_bad_cells(const char *path) {
+    for (g_threads = 1; g_threads <= 3; g_threads += 2) {
+        dump_t d;
+        run_dump_mem(path, NULL, &d);
+        CHECK_MSG(d.status == EXIT_ZONES_FAILED && d.stream_ok && d.n_begin == 4 && d.n_failed == 5 && d.saw_batch_end, "a dump with %u thread(s): status %d, %zu zones, %zu refused (want 4 and 5)", g_threads, d.status, d.n_begin,
+                  d.n_failed);
+        for (size_t i = 0; i < d.n_failed && i < 16; i++)
+            CHECK_MSG(strstr(d.failed_reason[i], "NUL byte") || strstr(d.failed_reason[i], "not an integer"), "%s: '%s' (want the table, the row and the column)", d.failed_name[i], d.failed_reason[i]);
+        dump_free(&d);
+    }
+    g_threads = 1;
+    int st = -1;
+    char *s = check_run(path, false, &st);
+    CHECK_MSG(st == EXIT_ZONES_FAILED && strstr(s, "g3.test") && strstr(s, "column content contains a NUL byte") && strstr(s, "column ttl is not an integer") && strstr(s, "R\t9\t5\t"), "--check: status %d:\n%s", st, s);
+    free(s);
+}
+
 typedef struct { int64_t did[32]; char vn[32][24]; size_t n; } dv_t;
 static int collect_dv(void *ud, int64_t did, const char *vn) {
     dv_t *d = ud;
@@ -4160,13 +4179,20 @@ static void test_fetch_keep(void) {
 /* ---------------------------------------------------------------- the store protocol of the loader (0.7 WP7a) */
 typedef struct {
     int bb, mb, mp, me, ch, zd, zf;
+    int secs;                          /* entries of a pass and upserts whose kind is a secondary zone */
     uint64_t entries, ups, dels, skipped, holds;
     uint64_t max_page, ch_cursors;     /* the most entries of one MANIFEST; the cursors of the CHANGES with last = 0, or'ed */
     bool complete, last, bad;
     uint64_t me_cursor, mb_cursor, ch_cursor;
     uint32_t mb_flags;
     char first_name[64];
+    char log[1200];                    /* what was said of the zones, in order: " +name" (an upsert), " =name" (an entry of a pass), " -id" (a delete), " !name" (refused) */
 } sc_t;
+static void sc_log(sc_t *c, char what, const char *name, long long id) {
+    const size_t l = strlen(c->log);
+    if (name) snprintf(c->log + l, sizeof(c->log) - l, " %c%s", what, name);
+    else snprintf(c->log + l, sizeof(c->log) - l, " %c%lld", what, id);
+}
 
 /* what the Backend would see: the loader's messages through the state machine of the Backend */
 static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm, sc_t *c);
@@ -4217,7 +4243,11 @@ static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm,
                 c->entries += m.u.manifest.n_entries;
                 if (m.u.manifest.n_entries > c->max_page) c->max_page = m.u.manifest.n_entries;
                 kdb_manifest_entries(&m, &it);
-                if (kdb_manifest_entries_next(&it, &e) && !c->first_name[0]) snprintf(c->first_name, sizeof(c->first_name), "%s", e.name);
+                while (kdb_manifest_entries_next(&it, &e)) {
+                    if (!c->first_name[0]) snprintf(c->first_name, sizeof(c->first_name), "%s", e.name);
+                    sc_log(c, '=', e.name, 0);
+                    if (e.kind == KDB_ZK_SECONDARY) c->secs++;
+                }
                 break;
             }
             case KDB_T_MANIFEST_END:
@@ -4235,6 +4265,8 @@ static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm,
                 if (!m.u.changes.last) c->ch_cursors |= m.u.changes.cursor;
                 kdb_changes_entries(&m, &it);
                 while (kdb_changes_entries_next(&it, &e)) {
+                    sc_log(c, e.op == KDB_CH_UPSERT ? '+' : '-', e.op == KDB_CH_UPSERT ? e.name : NULL, (long long)e.source_id);
+                    if (e.op == KDB_CH_UPSERT && e.kind == KDB_ZK_SECONDARY) c->secs++;
                     if (e.op == KDB_CH_UPSERT) c->ups++;
                     else c->dels++;
                     if (e.hold) c->holds++;
@@ -4242,11 +4274,242 @@ static void sc_feed(const uint8_t *buf, size_t n, kdb_framer_t *f, kdb_sm_t *sm,
                 break;
             }
             case KDB_T_ZONE_DELETE: c->zd++; break;
-            case KDB_T_ZONE_FAILED: c->zf++; break;
+            case KDB_T_ZONE_FAILED: c->zf++; sc_log(c, '!', m.u.zone_failed.name, 0); break;
             default: break;
             }
         }
     }
+}
+
+/* ---------------------------------------------------------------- one zone has a cell that is no value, and the others are read as ever (the reads of many zones at once) */
+typedef struct {
+    struct lio *io;
+    ctx_t x;
+    uint8_t *fbuf;
+    kdb_framer_t fr;
+    kdb_sm_t sm;
+    int sv[2];
+    sc_t c;
+    db_source_t src;
+} bc_t;
+static bool bc_open(bc_t *b, const char *path) {
+    memset(b, 0, sizeof(*b));
+    b->io = calloc(1, sizeof(*b->io));
+    b->fbuf = malloc(KDB_MAX_BODY);
+    CHECK(b->io && b->fbuf && socketpair(AF_UNIX, SOCK_STREAM, 0, b->sv) == 0);
+    if (!b->io || !b->fbuf) return false;
+    b->io->fd = b->sv[0];
+    b->io->cfg.signer_wait = true;
+    b->io->cfg.store_proto = true;
+    b->io->cfg.nviews = 2;
+    b->io->cfg.views = calloc(2, sizeof(lview_t));
+    for (uint16_t i = 0; i < 2; i++) {
+        b->io->cfg.views[i].index = i;
+        b->io->cfg.views[i].name = strdup(i ? "gamma" : "beta");
+        b->io->cfg.views[i].shared = true;
+    }
+    b->x.vslot = (uint16_t)vslot_get(b->io, "beta");
+    b->x.io = b->io;
+    b->x.drv = &db_driver_sqlite3;
+    b->x.nthreads = 1;
+    b->x.batch_id = 1;
+    b->x.map_view = "beta";
+    b->x.store_proto = true;
+    kdb_enc_init(&b->x.enc);
+    kdb_framer_init(&b->fr, KDB_FROM_LOADER, b->fbuf, KDB_MAX_BODY);
+    kdb_sm_init(&b->sm, NULL);
+    b->sm.state = KDB_S_READY;
+    b->src = (db_source_t){ "sqlite3", path, NULL, NULL, 0 };
+    return true;
+}
+static void bc_close(bc_t *b) {
+    close(b->sv[0]);
+    close(b->sv[1]);
+    ctx_view_reset(&b->x);
+    kdb_enc_free(&b->x.enc);
+    io_free_views(b->io);
+    cfg_free(&b->io->cfg);
+    free(b->io);
+    free(b->fbuf);
+}
+/* one load of the view "beta"; the status; b->c: what was sent */
+static int bc_load(bc_t *b, uint8_t kind, bool plain) {
+    ctx_t *const x = &b->x;
+    x->batch_id++;
+    x->batch_kind = kind;
+    x->batch_open = false;
+    x->n_zones = x->n_failed = x->n_unwritten = x->n_deleted = x->n_read = 0;
+    memset(&b->c, 0, sizeof(b->c));
+    const int st = plain ? run_view(x, &b->src, NULL, false) : store_view(x, &b->src, &b->io->cfg.views[0]);
+    sc_read(b->sv[1], &b->fr, &b->sm, &b->c);
+    if (x->batch_open) {
+        x->batch_open = false;
+        CHECK(send_batch_end(x) == 0);
+        sc_read(b->sv[1], &b->fr, &b->sm, &b->c);
+    }
+    CHECK(!b->c.bad);
+    return st;
+}
+/* every name of want (separated by blanks) was said, and nothing else */
+static bool bc_said(const bc_t *b, const char *want) {
+    char w[600], *save = NULL;
+    snprintf(w, sizeof(w), "%s", want);
+    size_t n = 0, have = 0;
+    for (char *t = strtok_r(w, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
+        char pat[130];
+        snprintf(pat, sizeof(pat), "%s ", t);
+        char all[1300];
+        snprintf(all, sizeof(all), "%s ", b->c.log);
+        if (!strstr(all, pat)) return false;
+        n++;
+    }
+    for (const char *p = b->c.log; *p; p++) have += *p == ' ';
+    return n == have;
+}
+static void test_bad_cells_many(void) {
+    printf("a cell that is no value costs its own zone: a pass, the change log, the metadata of the signer, the list of a plain schema, a dump, --check\n");
+    signal(SIGPIPE, SIG_IGN);
+    char path[600];
+    sqlite3 *db = make_db("bcm.db", path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) return;
+    raw_exec(db, ext);
+    free(ext);
+    static const char *const zn[] = { "m.test", "v.test", "t.test", "n.test", "s.test", "g.test", "o.test", "y.test" };
+    for (int i = 0; i < 8; i++) add_simple_zone(db, i + 1, (i + 1) * 10, zn[i]);
+    raw_exec(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (7, 'gamma')");
+    raw_exec(db, "UPDATE domains SET type = 'SLAVE' WHERE id = 8");
+    bc_t b;
+    if (!bc_open(&b, path)) return;
+    vstate_t *const vs = &b.io->vst[b.x.vslot];
+    int st = bc_load(&b, KDB_BATCH_STARTUP, false);
+    CHECK_MSG(st == EXIT_OK && b.c.complete && bc_said(&b, "=m.test. =v.test. =t.test. =n.test. =s.test. =g.test. =y.test."), "the first pass: %d, %s", st, b.c.log);
+    /* a bad cell of each kind, and the good zone changes: the drain */
+    raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'ALSO-NOTIFY', '192.0.2.1' || char(0));"
+                 "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'be' || char(0) || 'ta');"
+                 "UPDATE domains SET type = 'NATIVE' || char(0) WHERE id = 3;"
+                 "UPDATE domains SET type = 'SLAVE' || char(0) WHERE id = 8;"
+                 "UPDATE domains SET name = 'n.test' || char(0) WHERE id = 4;"
+                 "UPDATE records SET ttl = 301 WHERE id IN (50, 60)");
+    raw_exec(db, "UPDATE karidns_zone_state SET generation = 'abc' WHERE domain_id = 5");
+    const uint64_t s0 = vs->seq;
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    printf("    the drain: status %d,%s\n", st, b.c.log);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && !b.c.last && vs->seq > s0, "the drain: status %d, %d pass(es), last (want 0: n.test is met again by a loader that starts again), the cursor %llu, was %llu: the changes of a view stop for one cell", st, b.c.mb, (unsigned long long)vs->seq, (unsigned long long)s0);
+    CHECK_MSG(bc_said(&b, "+m.test. +v.test. +t.test. +s.test. +g.test. +y.test."), "the drain says%s (want every zone but n.test, whose name is no value: nothing is said of it, and nothing is deleted)", b.c.log);
+    CHECK_MSG(b.c.secs == 1, "%d secondary zones in the drain (want 1: y.test, a SLAVE whose type has a NUL after it)", b.c.secs);
+    /* a reload of the name that nobody has now: the zone may be the one that cannot be read, it is not deleted */
+    b.x.batch_id++;
+    b.x.batch_kind = KDB_BATCH_ZONE;
+    memset(&b.c, 0, sizeof(b.c));
+    st = run_view(&b.x, &b.src, "n.test", false);
+    sc_read(b.sv[1], &b.fr, &b.sm, &b.c);
+    CHECK_MSG(st == EXIT_ERROR && !b.c.bad && b.c.zd == 0 && !b.x.verdict && strstr(b.x.errtext, "domains.id 4"), "a reload of n.test: status %d, %d delete(s), '%s'", st, b.c.zd, b.x.errtext);
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && b.c.bb == 0, "nothing changed: status %d, %d batch(es): %s", st, b.c.bb, b.c.log);
+    /* a pass: it is made, deletes nothing (not complete), and is not made again for that */
+    vs->need_full = true;
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    printf("    a pass: status %d, complete %d,%s\n", st, b.c.complete, b.c.log);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 1 && b.c.me == 1 && !b.c.complete, "a pass: status %d, %d, complete %d (want 0: a zone whose name is no value is there, and the pass cannot say so)", st, b.c.mb, b.c.complete);
+    CHECK_MSG(strstr(b.c.log, "=m.test.") && strstr(b.c.log, "=v.test.") && strstr(b.c.log, "=t.test.") && strstr(b.c.log, "=s.test.") && strstr(b.c.log, "=g.test.") && strstr(b.c.log, "=y.test.") && b.c.secs == 1 && !strstr(b.c.log, " -") && !strstr(b.c.log, "o.test"),
+              "a pass says%s", b.c.log);
+    CHECK_MSG(vs->seq_valid && !vs->need_full, "the cursor after the pass is not kept: the next load is a pass again, and so on");
+    for (int i = 0; i < 3; i++) {
+        st = bc_load(&b, KDB_BATCH_AUTO, false);
+        CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && b.c.bb == 0, "load %d after the pass, nothing changed: status %d, %d pass(es)", i + 1, st, b.c.mb);
+    }
+    raw_exec(db, "UPDATE records SET ttl = 302 WHERE id = 60");
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && bc_said(&b, "+g.test.") && !b.c.last, "a change after it: status %d, %d pass(es),%s, last %d (want 0: a loader that starts again makes the pass that deletes)", st, b.c.mb, b.c.log, b.c.last);
+    /* the name is one again: a complete pass */
+    raw_exec(db, "UPDATE domains SET name = 'n.test' WHERE id = 4");
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 1 && b.c.complete && strstr(b.c.log, "=n.test."), "the name was repaired: status %d, %d pass(es), complete %d,%s", st, b.c.mb, b.c.complete, b.c.log);
+    raw_exec(db, "UPDATE records SET ttl = 303 WHERE id = 60");
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && bc_said(&b, "+g.test.") && b.c.last, "a change after the repair: status %d,%s, last %d", st, b.c.log, b.c.last);
+    /* a row of the change log that names no domain: one pass, then the log is followed again */
+    raw_exec(db, "UPDATE records SET ttl = 304 WHERE id = 60");
+    raw_exec(db, "UPDATE karidns_changes SET domain_id = 'x' WHERE seq = (SELECT max(seq) FROM karidns_changes)");
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 1 && b.c.complete && strstr(b.c.log, "=g.test."), "a bad row of karidns_changes: status %d, %d pass(es), complete %d", st, b.c.mb, b.c.complete);
+    raw_exec(db, "UPDATE records SET ttl = 305 WHERE id = 60");
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && strstr(b.c.log, "+g.test."), "after it: status %d, %d pass(es),%s (want the change, and no pass)", st, b.c.mb, b.c.log);
+    /* the mapping is a value again, and gives the zone to the other view: it goes */
+    raw_exec(db, "UPDATE karidns_domain_views SET view_name = 'gamma' WHERE domain_id = 2");
+    st = bc_load(&b, KDB_BATCH_AUTO, false);
+    CHECK_MSG(st == EXIT_OK && bc_said(&b, "-2"), "the mapping was repaired: status %d,%s", st, b.c.log);
+    bc_close(&b);
+    sqlite3_close(db);
+
+    /* a plain schema (no stamps): the zone list */
+    db = make_db("bcp.db", path, sizeof(path));
+    static const char *const pn[] = { "g.test", "t.test", "n.test", "c.test" };
+    for (int i = 0; i < 4; i++) add_simple_zone(db, i + 1, (i + 1) * 10, pn[i]);
+    raw_exec(db, "UPDATE domains SET type = 'NATIVE' || char(0) WHERE id = 2; UPDATE records SET content = content || char(0) WHERE id = 40");
+    if (!bc_open(&b, path)) return;
+    b.x.map_view = NULL;
+    st = bc_load(&b, KDB_BATCH_STARTUP, true);
+    CHECK_MSG(st == EXIT_OK && b.c.complete && bc_said(&b, "=g.test. =t.test. =n.test. =c.test."), "a plain schema: status %d, complete %d,%s", st, b.c.complete, b.c.log);
+    raw_exec(db, "UPDATE domains SET name = name || char(0) WHERE id = 3");
+    st = bc_load(&b, KDB_BATCH_AUTO, true);
+    CHECK_MSG(st == EXIT_OK && !b.c.complete && bc_said(&b, "=g.test. =t.test. =c.test."), "a plain schema, a name that is no value: status %d, complete %d (want 0),%s", st, b.c.complete, b.c.log);
+    bc_close(&b);
+    sqlite3_close(db);
+
+    /* `store none` (the list against what the Backend has): a listed zone whose name is no value is not deleted, the one that is gone is */
+    db = make_db("bcl.db", path, sizeof(path));
+    ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) return;
+    raw_exec(db, ext);
+    free(ext);
+    add_simple_zone(db, 1, 10, "g.test");
+    add_simple_zone(db, 2, 20, "n.test");
+    add_simple_zone(db, 3, 30, "v.test");
+    raw_exec(db, "UPDATE domains SET name = name || char(0) WHERE id = 2; INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (3, 'x' || char(0))");
+    if (!bc_open(&b, path)) return;
+    b.x.store_proto = b.io->cfg.store_proto = b.io->cfg.signer_wait = false;
+    b.x.reconcile = true;
+    static const struct { const char *name; int64_t id; } had[] = { { "n.test.", 2 }, { "v.test.", 3 }, { "gone.test.", 99 } };
+    for (int i = 0; i < 3; i++) {
+        inv_ent_t *ie = inv_get(&b.io->inv, b.x.vslot, had[i].name);
+        CHECK(ie != NULL);
+        if (!ie) return;
+        ie->known = ie->resident = true;
+        ie->source_id = had[i].id;
+    }
+    st = bc_load(&b, KDB_BATCH_STARTUP, true);
+    CHECK_MSG(st == EXIT_ZONES_FAILED && b.c.zd == 1 && b.x.n_unwritten == 1 && b.x.n_zones == 1 && bc_said(&b, "!v.test."), "store none: status %d, %d delete(s) (want 1: gone.test), %u zone(s) sent, %u without a name,%s", st,
+              b.c.zd, b.x.n_zones, b.x.n_unwritten, b.c.log);
+    b.x.batch_id++;
+    b.x.batch_kind = KDB_BATCH_ZONE;
+    memset(&b.c, 0, sizeof(b.c));
+    st = run_view(&b.x, &b.src, "n.test", false);
+    sc_read(b.sv[1], &b.fr, &b.sm, &b.c);
+    CHECK_MSG(b.c.zd == 0 && !b.c.bad, "store none, a reload of n.test: status %d, %d delete(s) (want 0)", st, b.c.zd);
+    bc_close(&b);
+    sqlite3_close(db);
+
+    /* the bulk load (a dump, --check) */
+    db = make_db("bcd.db", path, sizeof(path));
+    ext = slurp(g_ext_path);
+    CHECK(db != NULL && ext != NULL);
+    if (!db || !ext) return;
+    raw_exec(db, ext);
+    free(ext);
+    static const char *const dn[] = { "g1.test", "m.test", "t.test", "r.test", "x.test", "g2.test", "c.test", "sl.test", "g3.test" };
+    for (int i = 0; i < 9; i++) add_simple_zone(db, i + 1, (i + 1) * 10, dn[i]);
+    raw_exec(db, "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (2, 'ALSO-NOTIFY', '192.0.2.1' || char(0));"
+                 "UPDATE domains SET type = 'NATIVE' || char(0) WHERE id = 3; UPDATE records SET ttl = 'abc' WHERE id = 42;"
+                 "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (5, 'ecs', 't', '10.0.0.0/8' || char(0));"
+                 "UPDATE records SET content = content || char(0) WHERE id = 70;"
+                 "UPDATE domains SET type = 'SLAVE', master = '192.0.2.5' WHERE id = 8; UPDATE records SET ttl = 'abc' WHERE id = 82");      /* (no row of `records` is used for a SLAVE) */
+    sqlite3_close(db);
+    dump_bad_cells(path);
 }
 
 static int g_sf_manifest, g_sf_gap, g_sf_chg, g_sf_cursor, g_sf_count, g_sf_schema;
@@ -6624,6 +6887,7 @@ int main(int argc, char **argv) {
     test_find_zones_classes();
     test_fetch_batch();
     test_fetch_bad_cells();
+    test_bad_cells_many();
     test_batch_mapped();
     test_batches_07();
     test_fetch_take();
