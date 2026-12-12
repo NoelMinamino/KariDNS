@@ -5089,8 +5089,9 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   bool waits = false;                                    /* (asked for at its time, or not before something changes: no scan for it) */
   if (done.mode == KDB_FETCH_FULL && done.st_valid && g->store_proto && dbdir()) {
     /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
-     * round again (bg_fail).  Anything else lets the zone go. */
-    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
+     * round again (bg_fail).  The probe of a view that is away is, whatever it failed with (no answer in time, busy): the scan would give the same zone as every later probe, and one zone that the loader cannot read
+     * in time kept the view away after its database was back.  Anything else lets the zone go. */
+    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || done.probe || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
       uint32_t hz;
       waits = db_recon_hold(done.view_name, done.zone, &done.st, &hz) == DBC_OK;
