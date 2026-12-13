@@ -182,7 +182,7 @@ test('a draft: entries replace the one of the same RRset in place, undo, clear, 
   assert.equal(d.size, 0);
 });
 
-test('the request of a draft: REPLACE with expect, DELETE with expect, an addition that must not exist, the SOA without a precondition', () => {
+test('the request of a draft: REPLACE with expect, DELETE with expect, an addition that must not exist, the SOA with what it was based on (R4-17)', () => {
   const d = createDrafts().of('main', 'example.test.');
   const loaded = rr({ records: [{ content: '192.0.2.1', rdata: '192.0.2.1', ttl: 300 }, { content: '192.0.2.2', rdata: '192.0.2.2', ttl: 300 }] });
   const soa = rr({ name: 'example.test.', type: 'SOA', ttl: 3600, records: [{ content: 'ns hm 1 2 3 4 5', rdata: 'ns. hm. 1 2 3 4 5', ttl: 3600 }] });
@@ -198,11 +198,11 @@ test('the request of a draft: REPLACE with expect, DELETE with expect, an additi
       { name: 'www.example.test.', type: 'A', changetype: 'REPLACE', ttl: 60, records: [{ content: '192.0.2.9' }], expect: [{ ttl: 300, content: '192.0.2.1' }, { ttl: 300, content: '192.0.2.2' }] },
       { name: 'new.example.test.', type: 'TXT', changetype: 'REPLACE', ttl: 300, records: [{ content: '"x"' }], expect: [] },
       { name: 'old.example.test.', type: 'MX', changetype: 'DELETE', expect: [{ ttl: 300, content: '10 m.example.test.' }] },
-      { name: 'example.test.', type: 'SOA', changetype: 'REPLACE', ttl: 3600, records: [{ content: 'ns. hm. 2 2 3 4 5' }] },
+      { name: 'example.test.', type: 'SOA', changetype: 'REPLACE', ttl: 3600, records: [{ content: 'ns. hm. 2 2 3 4 5' }], expect: [{ ttl: 3600, content: 'ns. hm. 1 2 3 4 5' }] },
     ],
     comment: 'move www', reload: true, dry_run: true,
   });
-  assert.equal('expect' in body.rrsets[3], false, 'the SOA has no expect');
+
   assert.deepEqual(e4.before, [{ ttl: 3600, content: 'ns. hm. 1 2 3 4 5' }], 'the SOA shows the text form it was loaded in');
   const plainReq = d.request({ comment: '   ', dryRun: false });
   assert.equal('comment' in plainReq.body, false);
@@ -227,7 +227,7 @@ test('rebase: "keep mine" makes the present state the precondition; an addition 
   assert.deepEqual(d.find('new.example.test.', 'TXT').expect, [{ ttl: 5, content: '"theirs"' }]);
   assert.deepEqual(d.find('new.example.test.', 'TXT').before, [{ ttl: 5, content: '"theirs"' }]);
   d.rebase(e3.id, [{ ttl: 1, content: 'a' }]);
-  assert.equal(d.find('example.test.', 'SOA').expect, null, 'the SOA keeps no precondition');
+  assert.deepEqual([d.find('example.test.', 'SOA').op, d.find('example.test.', 'SOA').expect], ['soa', [{ ttl: 1, content: 'a' }]], 'the SOA too');
   d.rebase('nonexistent', undefined);
   assert.equal(d.size, 3);
   d.rebase(e2.id, undefined);

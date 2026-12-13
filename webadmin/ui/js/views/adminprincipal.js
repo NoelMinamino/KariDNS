@@ -7,7 +7,7 @@ import { h, link, fill } from '../dom.js';
 import { render, plain, timeNode } from '../format.js';
 import { field, checkbox, select, message, problemNodes, confirmButton, busy, isGlobal, capNotice } from '../widgets.js';
 import { placeOnFields } from '../pointer.js';
-import { lookupPrincipal, principalLabel, listAll } from '../adminlib.js';
+import { changedFields, lookupPrincipal, principalLabel, listAll } from '../adminlib.js';
 import { grantsTable, grantForm } from './grants.js';
 import { adminFrame } from './admin.js';
 
@@ -50,7 +50,8 @@ export function principalView(ctx, { params }) {
         if (email) patch.email = email.input.value.trim() === '' ? null : email.input.value.trim();
         if (disabled) patch.disabled = disabled.input.checked;
         try {
-          await api.patch(`/principals/${id}`, patch);
+          const send = changedFields(patch, p);
+          if (Object.keys(send).length) await api.patch(`/principals/${id}`, send);
           await say(t('admin.saved'));
         } catch (e) {
           const map = { '/name': name, '/display_name': display };

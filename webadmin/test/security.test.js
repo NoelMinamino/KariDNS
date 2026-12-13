@@ -22,7 +22,7 @@ const type = (r, status, code) => {
   assert.equal(r.body.type, `urn:karidns:api:${code}`, JSON.stringify(r.body));
 };
 
-test('the export runs in the pool of tools like every other run: at most `workers` at a time, the rest wait', async () => {
+test('the export runs in the pool of tools like every other run: at most `workers` at a time, and one export at a time (L18)', async () => {
   let active = 0;
   let most = 0;
   let release;
@@ -38,9 +38,9 @@ test('the export runs in the pool of tools like every other run: at most `worker
     const root = d.as(await d.login('root', 'correct horse battery'));
     const calls = [1, 2, 3].map(() => root('GET', '/datasets/main/zones/example.test/export'));
     await new Promise((resolve) => { setTimeout(resolve, 150); });
-    assert.equal(most, 1, 'one export runs, the others wait for it');
+    assert.equal(most, 1, 'one export runs, the others are refused');
     release();
-    for (const r of await Promise.all(calls)) assert.equal(r.status, 200);
+    assert.deepEqual((await Promise.all(calls)).map((r) => r.status).sort(), [200, 503, 503]);
     assert.equal(most, 1);
   })();
 });

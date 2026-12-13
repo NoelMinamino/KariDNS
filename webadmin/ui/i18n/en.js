@@ -318,7 +318,7 @@ export default {
   'edit.records-hint': 'One record a line, in zone file syntax. A name in it is a full name when it ends with a dot; MX and SRV start with their numbers.',
   'edit.soa-record': 'SOA record',
   'edit.soa-hint': 'mname rname serial refresh retry expire minimum',
-  'edit.soa-warning': 'The service writes the SOA with the next serial whatever you type, and a change of the SOA cannot be checked against what you loaded.',
+  'edit.soa-warning': 'The service writes the SOA with the next serial whatever you type.',
   'edit.ok': 'Add to the changes',
   'edit.bad-name': 'Enter a name for the record set.',
   'edit.bad-type': 'Enter a record type.',

@@ -323,3 +323,37 @@ test('R4-9: SQLite: the page of RRsets does not sort the zone (the plan of its s
     await d.close();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R4-17
+test('R4-17: an expect on the SOA is compared without its serial: the same timers pass whatever the serial, other ones are refused with the SOA of now', async () => {
+  const soa = (serial, refresh) => `ns1.example.test. hostmaster.example.test. ${serial} ${refresh} 3600 1209600 300`;
+  let now = 7200;
+  const { run, calls } = makeRun((call) => {
+    // the zone has serial 10; the tool writes the next one, whatever the change file says
+    const m = /^rr example\.test\. (\d+) SOA (\S+ \S+) \d+ (.*)$/m.exec(call.input ?? '');
+    if (!m) return exit(0);
+    const diff = [{ owner: 'example.test.', type: 'SOA', change: 'replace', before: [`3600 SOA ${soa(10, now)}`], after: [`${m[1]} SOA ${m[2]} 11 ${m[3]}`] }];
+    return exit(0, { stdout: JSON.stringify({ apply: { zone: 'example.test.', dry_run: call.argv.includes('--dry-run'), committed: !call.argv.includes('--dry-run'), version: 1, generation: 7, generation_after: 8,
+      serial: { before: 10, after: 11 }, records_before: 5, records_after: 5, diff }, messages: [] }) });
+  });
+  const d = await deploy({ run });
+  try {
+    await cast(d);
+    const root = d.as(await d.login('root', ROOT_PW));
+    const body = (ttl, expected) => ({ rrsets: [{ name: 'example.test', type: 'SOA', changetype: 'REPLACE', ttl: 3600, records: [{ content: soa(1, 900) }], expect: [{ ttl, content: expected }] }] });
+    const send = (b) => root('PATCH', '/datasets/main/zones/example.test/rrsets', { body: b });
+    const good = await send(body(3600, soa(4, 7200)));                   // (read at serial 4; the signer or another change raised it since)
+    assert.equal(good.status, 200, JSON.stringify(good.body));
+    assert.equal(good.body.committed, true);
+    now = 1800;                                                          // somebody changed the refresh meanwhile
+    const n = calls.length;
+    const bad = await send(body(3600, soa(4, 7200)));
+    assert.deepEqual([bad.status, type(bad)], [409, 'precondition-failed']);
+    assert.equal(bad.body.errors[0].pointer, '/rrsets/0/expect');
+    assert.deepEqual(bad.body.errors[0].current, [{ ttl: 3600, content: soa(10, 1800) }]);
+    assert.equal(calls.length, n + 1, 'nothing else ran');
+    assert.equal((await send(body(60, soa(4, 1800)))).status, 409, 'the TTL counts too');
+  } finally {
+    await d.close();
+  }
+});

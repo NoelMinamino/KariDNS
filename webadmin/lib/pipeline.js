@@ -15,6 +15,7 @@ import { checkArgv, commitArgv, reloadArgv } from './tools.js';
 import { chooseGrant, isGlobal } from './perm.js';
 import { showDiff, diffItems, mapMessages, entryPointer, entryIndexer, parseLine } from './changes.js';
 import { absolute, inZone } from './names.js';
+import { sameState } from './versions.js';
 import { clip } from '../../node/lib/run.js';
 import * as S from './store.js';
 
@@ -221,7 +222,8 @@ async function once(ctx, spec, c) {
     const failed = er.doc.apply.diff.map((e) => {
       const i = indexOf(e);
       return { e, i: expected.has(i) ? i : undefined };
-    }).filter((x) => x.i !== undefined);
+    // (the SOA of a dry run has the next serial, so it is always in the diff: as expected when nothing but the serial differs, R4-17)
+    }).filter((x) => x.i !== undefined && !(x.e.type === 'SOA' && sameState('SOA', x.e.before?.join('\n') ?? null, x.e.after?.join('\n') ?? null)));
     if (failed.length) {
       const cf = spec.conflict;
       const errors = failed.map(({ e, i }) => (cf ? cf.error(e, spec.rrsets[i]) : {

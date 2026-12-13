@@ -255,12 +255,16 @@ test('S11: one user: save the details (and the refusals), disable; the own accou
   assert.deepEqual(errorsOf(f), ['Enter a name.']);
   typed(ui, ui.input('name'), 'robert');
   typed(ui, ui.input('display_name'), '');
-  typed(ui, ui.input('email'), '');
   ui.input('disabled').checked = true;
   await ui.submit(f);
-  assert.deepEqual(sent[0], { name: 'robert', display_name: null, email: null, disabled: true });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], { name: 'robert', display_name: null, disabled: true }, 'the address was not changed, so it is not sent (R4-16)');
+  assert.match(ui.text(), /Saved\./);
+  await ui.submit(form(ui, 'input[name=display_name]'));
+  assert.equal(sent.length, 1, 'nothing changed: nothing is sent (R4-16)');
   assert.match(ui.text(), /Saved\./);
   ui.routes['PATCH /principals/2'] = () => problem(409, 'exists');
+  typed(ui, ui.input('name'), 'robert');
   await ui.submit(form(ui, 'input[name=display_name]'));
   assert.deepEqual(errorsOf(ui.root).slice(0, 1), ['An object with this name exists already.']);
   ui.routes['PATCH /principals/2'] = () => problem(400, 'bad-request', { errors: [{ code: 'bad-request', severity: 'error', text: 'bad address', pointer: '/email' }, { code: 'bad-request', severity: 'error', text: 'somewhere else', pointer: '/other' }] });

@@ -249,7 +249,8 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
   - `GET .../rrsets` and `GET .../versions/{n}` can give fewer RRsets than `limit`, and `GET /principals/{id}/members` comes in pages: follow
     `next_cursor` until it is `null`; an RRset of more than 10,000 records is cut and says so;
   - `GET .../export` is made one at a time: a script that exports zones in parallel gets 503 `busy` with `Retry-After` and has to
-    ask again (or export one after the other, or with `karidns-zone export --all`).
+    ask again (or export one after the other, or with `karidns-zone export --all`);
+  - an `expect` on the SOA of a zone never matched before; it is compared without the serial now.
 - The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
   has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
   steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)

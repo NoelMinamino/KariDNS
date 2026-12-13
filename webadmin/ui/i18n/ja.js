@@ -318,7 +318,7 @@ export default {
   'edit.records-hint': '1 行に 1 レコード、ゾーンファイルの書式で書きます。名前は末尾にドットを付けると完全な名前になります。MX と SRV は数値から始めます。',
   'edit.soa-record': 'SOA レコード',
   'edit.soa-hint': 'mname rname serial refresh retry expire minimum',
-  'edit.soa-warning': '何を入力しても、サービスは次のシリアルで SOA を書き込みます。SOA の変更は、読み込んだ内容との照合ができません。',
+  'edit.soa-warning': '何を入力しても、サービスは次のシリアルで SOA を書き込みます。',
   'edit.ok': '変更に追加',
   'edit.bad-name': 'レコードセットの名前を入力してください。',
   'edit.bad-type': 'レコードのタイプを入力してください。',

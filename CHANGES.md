@@ -20,6 +20,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
   - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
     first 10,000, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
+  - An `expect` on the SOA never matched; it is compared without its serial now, so a client can say which SOA its change is based on.
   - `GET .../export` is made one at a time by the service: another request meanwhile is 503 `busy` with `Retry-After`.
   - `GET /principals/{id}/members` comes in pages (`limit`, default 100, `cursor`, `next_cursor`) as the other lists. A `before` / `after` of `GET /audit` of more than 16384
     characters is `{"cut": <length>}`. A difference or a rollback over more than 64 MiB of records is refused (409 `too-large`).
@@ -279,6 +280,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **WebAdmin: an administrator's repair of an account left its API tokens** (#TBD, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
   the user, but not the tokens made in them, which went on working until they expired (up to 365 days). They are revoked now, as they are when the user is disabled or an
   administrator sets its password. The user's own TOTP confirmation keeps them.
+- **WebAdmin: a form wrote back what it held when the page was opened** (#TBD, review of 2026-12-11, R4-16, R4-17): the forms of a user or group, a policy, the catalog and views of a zone and its metadata sent
+  every field, so saving an old page undid the change another administrator had made meanwhile (a user disabled since was enabled again). They send only what was changed now, and
+  nothing when nothing was. A change of the SOA carries the SOA it was based on and is refused when somebody changed more than its serial since.
 - **WebAdmin and signer: long work on SQLite3 did not give way** (#TBD, review of 2026-12-11, R4-22): a first pruning of a long audit log (WebAdmin) and a long change log (signer) were done batch after
   batch without a pause, so requests, timers and SIGTERM waited until the end. They come between the batches now, and a stop of the WebAdmin ends the pruning after the batch that runs.
 - **WebAdmin on SQLite3: every page of a big zone's records held up the whole service** (#TBD, review of 2026-12-11, R4-9): the names of a page were found by sorting the whole zone, 0.27 seconds

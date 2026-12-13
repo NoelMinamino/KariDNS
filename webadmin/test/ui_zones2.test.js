@@ -235,6 +235,7 @@ test('S8: settings: attributes, the catalog and views, metadata (set, remove), t
   typed(ui, ui.input('content'), '192.0.2.9\nnonsense');
   const metaForm = findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('textarea[name=content]'));
   await ui.submit(metaForm);
+  assert.deepEqual(calls[1], ['PATCH', { catalog: 'bad.test.' }], 'the views were not changed: they are not sent (R4-16)');
   assert.deepEqual(calls[2], ['PUT', { content: ['192.0.2.9', 'nonsense'] }]);
   assert.deepEqual(errorsOf(ui.root).slice(-1), ['not an address']);
   typed(ui, ui.input('content'), '192.0.2.9');
@@ -475,6 +476,7 @@ test('the dialog of the editor is cancelled; a view that is left stops what it w
   await ui.go(`${ZONE}/import`);
   await ui.go('#/servers');
   await ui.go(`${ZONE}/settings`);
+  typed(ui, ui.input('catalog'), 'cat.test.');
   await ui.submit(findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('input[name=catalog]')));
   assert.match(findAll(ui.root, (e) => e.className === 'msg error' && !e.hidden)[0].textContent, /internal error/);
 });
