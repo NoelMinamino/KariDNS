@@ -760,6 +760,191 @@ static void test_tcp_pool_and_single_write(void) {
     printf("  -> TCP context pool and one-write messages passed.\n");
 }
 
+/* reads what is in the nonblocking socket fd into buf + *got; true at the end of the stream (or after a reset, *err) */
+static bool tcp_rest_drain(int fd, uint8_t *buf, size_t cap, size_t *got, int *err) {
+    for (;;) {
+        ssize_t n = recv(fd, buf + *got, cap - *got, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+        if (n <= 0) { *err = n < 0 ? errno : 0; return true; }
+        *got += (size_t)n;
+    }
+}
+
+/* a connected pair of TCP sockets on the loopback, both nonblocking, with small buffers */
+static void tcp_rest_pair(int sv[2]) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t al = sizeof(a);
+    const int small = 4096;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    assert(l >= 0 && setsockopt(l, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    assert(bind(l, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(l, 1) == 0 && getsockname(l, (struct sockaddr *)&a, &al) == 0);
+    sv[1] = socket(AF_INET, SOCK_STREAM, 0);
+    assert(sv[1] >= 0 && setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
+    assert(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+    sv[0] = accept(l, NULL, NULL);
+    assert(sv[0] >= 0);
+    close(l);
+    for (int i = 0; i < 2; i++) assert(fcntl(sv[i], F_SETFL, fcntl(sv[i], F_GETFL, 0) | O_NONBLOCK) == 0);
+}
+
+/* A TCP answer the client does not take at once: the rest is kept from any point of the message on, its length octets too, and goes out whole (TCP_STATE_WRITE) */
+static void test_tcp_rest_of_answer(void) {
+    printf("[TEST] Server Core: the rest of a TCP answer (TCP_STATE_WRITE)...\n");
+    assert(tcp_pool_init());
+    static uint8_t msg[65535], got[65537];
+    for (size_t i = 0; i < sizeof(msg); i++) msg[i] = (uint8_t)(i * 31 + (i >> 8));
+
+    /* every octet count that the first send can have taken, of a small message */
+    const size_t len = 40;
+    for (size_t sent = 0; sent < len + 2; sent++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        assert(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+        tcp_stream_ctx_t *c = tcp_ctx_alloc();
+        assert(c);
+        c->fd = sv[0];
+        c->accumulated = 7;
+        const int64_t t0 = dns_mono_ms();
+        tcp_rest_keep(c, msg, len, sent, (sent & 1) != 0, 5000);
+        assert(c->state == TCP_STATE_WRITE && c->close_after == ((sent & 1) != 0));
+        assert(c->idle_deadline_ms >= t0 + 5000 && c->idle_deadline_ms <= dns_mono_ms() + 5000);
+        assert(tcp_rest_send(c) == 1);
+        assert(c->state == TCP_STATE_READ_LEN && c->accumulated == 0);
+        size_t n = sent;
+        int err = 0;
+        got[0] = 0; got[1] = (uint8_t)len;               /* (what the first send took) */
+        memcpy(got + 2, msg, len);
+        memset(got + sent, 0xEE, len + 2 - sent);
+        assert(!tcp_rest_drain(sv[1], got, sizeof(got), &n, &err));
+        assert(n == len + 2 && got[0] == 0 && got[1] == len && memcmp(got + 2, msg, len) == 0);
+        close(sv[0]);
+        close(sv[1]);
+        tcp_ctx_free(c);
+    }
+
+    /* the largest message through a small socket buffer, in many pieces; a client that is gone makes the send fail */
+    int sv[2];
+    tcp_rest_pair(sv);
+    tcp_stream_ctx_t *c = tcp_ctx_alloc();
+    assert(c);
+    c->fd = sv[0];
+    tcp_rest_keep(c, msg, sizeof(msg), 0, true, 5000);
+    size_t n = 0;
+    int err = 0, r = 0, turns = 0;
+    while (n < sizeof(got)) {
+        if (r == 0) r = tcp_rest_send(c);
+        assert(r >= 0);
+        turns++;
+        struct pollfd p = { .fd = sv[1], .events = POLLIN };
+        assert(poll(&p, 1, 5000) == 1);
+        assert(!tcp_rest_drain(sv[1], got, sizeof(got), &n, &err) || n == sizeof(got));
+    }
+    assert(r == 1 && turns > 2 && got[0] == 0xFF && got[1] == 0xFF && memcmp(got + 2, msg, sizeof(msg)) == 0);
+    tcp_rest_keep(c, msg, sizeof(msg), 0, true, 5000);
+    assert(tcp_rest_send(c) == 0);                       /* (nobody reads) */
+    struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    assert(setsockopt(sv[1], SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
+    close(sv[1]);                                        /* (a reset) */
+    for (int i = 0; i < 500 && (r = tcp_rest_send(c)) == 0; i++) usleep(10000);
+    assert(r == -1);
+    close(sv[0]);
+    tcp_ctx_free(c);
+    printf("  -> the rest of a TCP answer passed.\n");
+}
+
+typedef struct { int fd; _Atomic int *given; } tcp_rest_giver_t;
+static void *tcp_rest_giver(void *arg) {
+    tcp_rest_giver_t *g = arg;
+    static const uint8_t m[100] = { 1, 2, 3 };
+    if (tcp_rest_give(2, g->fd, m, sizeof(m), 1, 5000)) atomic_fetch_add(g->given, 1);
+    return NULL;
+}
+
+/* The async I/O threads give a worker the connections whose clients do not read: every one is watched once, on a new kqueue too, and none is taken when no
+ * worker is there to take it */
+static void test_tcp_rest_hand_over(void) {
+    printf("[TEST] Server Core: the rest of an async answer goes to its worker...\n");
+    enum { N = 64, W = 2 };
+    static uint8_t msg[65535];
+    assert(tcp_pool_init());
+    const int clients0 = atomic_load(&g_tcp_clients);
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(!tcp_rest_give(W, sv[0], msg, 100, 10, 5000));        /* no worker has registered */
+    assert(!tcp_rest_give(-1, sv[0], msg, 100, 10, 5000));
+    assert(!tcp_rest_give(KARIDNS_WORKER_THREADS_MAX, sv[0], msg, 100, 10, 5000));
+    close(sv[0]); close(sv[1]);
+
+    int kq = kqueue();
+    assert(kq >= 0);
+    tcp_rest_register(W, kq);
+    struct kevent ev[2 * N];
+    struct timespec ts = { 5, 0 };
+    assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1 && ev[0].filter == EVFILT_USER && ev[0].ident == TCP_REST_IDENT);   /* (what came before the registration is looked for) */
+
+    int p[N][2];
+    pthread_t th[N];
+    tcp_rest_giver_t g[N];
+    _Atomic int given = 0;
+    for (int i = 0; i < N; i++) {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, p[i]) == 0);
+        assert(fcntl(p[i][0], F_SETFL, O_NONBLOCK) == 0 && fcntl(p[i][1], F_SETFL, O_NONBLOCK) == 0);
+        g[i] = (tcp_rest_giver_t){ p[i][0], &given };
+        inc_tcp_clients();
+        assert(pthread_create(&th[i], NULL, tcp_rest_giver, &g[i]) == 0);
+    }
+    for (int i = 0; i < N; i++) pthread_join(th[i], NULL);
+    assert(atomic_load(&given) == N);
+    assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1 && ev[0].ident == TCP_REST_IDENT);
+    tcp_rest_take(W, kq, false);
+    tcp_rest_take(W, kq, false);                                  /* (an empty list) */
+    int n = kevent(kq, NULL, 0, ev, 2 * N, &ts), seen = 0;
+    for (int i = 0; i < n; i++) {
+        assert(ev[i].filter == EVFILT_WRITE && ev[i].udata);     /* (nothing came from the clients: no read event) */
+        tcp_stream_ctx_t *c = ev[i].udata;
+        assert(c->fd == (int)ev[i].ident && c->state == TCP_STATE_WRITE && c->close_after);
+        assert(tcp_rest_send(c) == 1);
+        seen++;
+    }
+    assert(seen == N);
+    for (int i = 0; i < N; i++) {
+        uint8_t b[200];
+        assert(recv(p[i][1], b, sizeof(b), 0) == 101 && b[0] == 100 && b[1] == 1 && b[3] == 3);
+        struct kevent del[3];                                     /* all three are there: tcp_client_close() deletes the first two in one call, which stops at one that is not */
+        EV_SET(&del[0], p[i][0], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        EV_SET(&del[1], p[i][0], EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+        EV_SET(&del[2], p[i][0], EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        assert(kevent(kq, del, 3, NULL, 0, NULL) == 0);
+        close(p[i][0]); close(p[i][1]);
+        dec_tcp_clients();
+    }
+    for (int i = 0; i < n; i++) tcp_ctx_free(ev[i].udata);
+
+    /* one that came while the worker made a new kqueue is found on it; the worker leaves: what it was given is closed and counted off, and nothing more is given */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    inc_tcp_clients();
+    assert(tcp_rest_give(W, sv[0], msg, 100, 10, 5000));
+    close(kq);
+    kq = kqueue();
+    tcp_rest_register(W, kq);
+    assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1 && ev[0].ident == TCP_REST_IDENT);
+    tcp_rest_take(W, -1, true);                                   /* (a kqueue that failed: it cannot be watched) */
+    uint8_t b;
+    assert(recv(sv[1], &b, 1, 0) <= 0);
+    close(sv[1]);
+    assert(atomic_load(&g_tcp_clients) == clients0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(!tcp_rest_give(W, sv[0], msg, 100, 10, 5000));
+    close(sv[0]); close(sv[1]);
+    close(kq);
+
+    /* every context went back to the pool */
+    static tcp_stream_ctx_t *all[MAX_TCP_CLIENTS];
+    for (int i = 0; i < MAX_TCP_CLIENTS; i++) assert((all[i] = tcp_ctx_alloc()) != NULL);
+    for (int i = 0; i < MAX_TCP_CLIENTS; i++) tcp_ctx_free(all[i]);
+    printf("  -> the hand-over to the worker passed.\n");
+}
+
 static void test_log_write_rotated_timestamp_versions(void) {
     printf("[TEST] Server Core: suffix timestamp rotation keeps every file of the day, versions prunes (D-21)...\n");
     int files, lines;
@@ -11335,6 +11520,8 @@ int main(void) {
     test_log_write_rotated();
     test_log_write_rotated_timestamp_versions();
     test_tcp_pool_and_single_write();
+    test_tcp_rest_of_answer();
+    test_tcp_rest_hand_over();
     test_fill_observatory_snapshot();
     test_alert_check();
     test_obspage_select_and_totals();

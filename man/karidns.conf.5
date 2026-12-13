@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-13" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-14" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -458,8 +458,9 @@ minimum 1 = 100 ms). It is not extended while only part of a message has arrived
 is disconnected. Also the value advertised in edns-tcp-keepalive (RFC 7828)
 unless \fBtcp\-advertised\-timeout\fR is written. It also bounds the send of an
 answer: once the client stops taking it at once, the whole answer must leave
-within this time, or the connection is reset (0.7; before, a client that read a
-few bytes at a time kept the worker, and the UDP it serves, waiting).
+within this time, or the connection is reset. Meanwhile nothing more is read
+from that connection, and nobody else waits for it (0.7; before, such a client
+kept the worker, and the UDP it serves, waiting).
 .TP 8
 \fBtcp\-advertised\-timeout <n>;\fR
 \fIDefault:\fR the idle timeout

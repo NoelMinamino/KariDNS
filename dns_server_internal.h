@@ -151,7 +151,7 @@ typedef struct {
 } frontend_router_ctx_t;
 
 // TCPストリーム解析ステート
-typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY } tcp_state_t;
+typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY, TCP_STATE_WRITE } tcp_state_t;
 typedef struct {
   tcp_state_t state;
   size_t accumulated;
@@ -189,6 +189,11 @@ typedef struct {
   /* AXFR/IXFR-in (handle_axfr_event): max-transfer-time-in as a wall-clock time_t (0 = none).  read_dns_tcp_message() gives up when it is
    * passed, also inside one message: SO_RCVTIMEO restarts on every recv(), so a primary dripping bytes would never time out */
   time_t read_deadline;
+  /* TCP_STATE_WRITE: the client did not take the whole answer at once: buf has the rest, out_off .. out_len (its 2 octets of length are 0 and 1), and
+   * EVFILT_WRITE says when there is room.  Nothing is read from the connection meanwhile; idle_deadline_ms is the end of the answer's time.
+   * close_after: the connection is closed when the answer is out */
+  bool close_after;
+  uint32_t out_off, out_len;
   int fd;                           /* the connection's socket, set by the worker that accepted it: a worker that makes a new kqueue watches it again (worker_kq_rebuild()) */
   /* buf は最後に置く: プールから払い出すときはこの手前までだけを 0 にする (D-04) */
   uint8_t buf[65536 + 2];
@@ -203,7 +208,8 @@ void tcp_ctx_free(tcp_stream_ctx_t *ctx);
 
 /* DNS メッセージを 2 バイトの長さと一緒に1回の sendmsg() で送る (RFC 7766 §8)。
  * 送り切れなければ書き込み可能になるのを待って続ける。戻り値は送ったメッセージ長、失敗時 -1。
- * S-1: one deadline for the whole message (a worker: tcp-idle-timeout; an outbound transfer: max-transfer-time-out and max-transfer-idle-out). */
+ * Only for the threads of the outbound transfers, one for each, which may wait (max-transfer-time-out and max-transfer-idle-out); a worker never waits for a client
+ * (tcp_answer_send()). */
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len);
 /* max-transfer-time-out (its absolute deadline, CLOCK_MONOTONIC ms) / max-transfer-idle-out of the outbound AXFR/IXFR this thread serves (0 = none);
  * defined in dns_axfr_ixfr.c */
@@ -2057,6 +2063,7 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd);
  * batch in one wake (32 or more were queued), not busy when a batch comes back short.  The router is not changed. */
 #define STEAL_POLL_US 100u                   /* a warm thief looks again after this while some worker is busy */
 #define STEAL_LINGER_POLLS 5                 /* ... and for this many looks after the last busy one, then sleeps until woken */
+#define TCP_REST_IDENT 0x74637072u           /* "tcpr": EVFILT_USER on a worker's kqueue (an async I/O thread gives it a connection whose client does not read) */
 #define STEAL_WAKE_IDENT 0x7374656cu         /* "stel": EVFILT_USER on a sleeping worker's kqueue (a worker became busy) */
 enum { STEAL_BLOCK = 0, STEAL_WARM = 1, STEAL_NOW = 2, STEAL_ADMIT = 3 };   /* how the next kevent() waits (steal_thief_step(); STEAL_ADMIT: the thief's own
                                                                              * replies wait for its router, or only paused sockets it may not read
@@ -2120,6 +2127,7 @@ typedef struct {
    * (dns_server_core.c async_io_admit()) */
   int64_t deadline_ms;
   int16_t rf, rw;
+  int16_t tcp_w;                /* TCP: the worker that sends what the client does not take at once (tcp_rest_give()) */
 } async_io_task_t;
 /* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
 enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL };
@@ -2233,6 +2241,11 @@ extern volatile sig_atomic_t g_supervisor_got_sighup;
 extern _Atomic int g_backend_should_exit;
 
 int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
+void tcp_rest_keep(tcp_stream_ctx_t *c, const uint8_t *msg, size_t len, size_t sent, bool close_after, uint32_t limit_ms);
+int tcp_rest_send(tcp_stream_ctx_t *c);
+void tcp_rest_register(int w, int kq);
+bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms);
+void tcp_rest_take(int w, int kq, bool last);
 int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued);
 void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);

@@ -10,7 +10,8 @@
 #   A  2 workers, worker 0 fails always: after 5 failures in a row it gives up (logged); 64 queries from 64 client ports and 16 new TCP connections
 #      are all answered (the other worker reads worker 0's sockets: ipcworker.0.lent > 0; worker 0's TCP listener is closed)
 #   B  1 worker, one failure 8 s into its loop: logged, a new kqueue watches its sockets again; a stream of 200 queries/s for 14 s across the failure
-#      loses none (all answered), a TCP connection opened before the failure is answered on after it, and 32 client ports are answered after
+#      loses none (all answered), a TCP connection opened before the failure is answered on after it, an answer its client had not
+#      read before the failure is sent to the end after it, and 32 client ports are answered after
 #   C  1 worker, failing always: no other worker can take over, so it keeps trying (logged) and the server stays up (the Manager does not restart a
 #      Backend: its end would end the server)
 #   D  the control thread fails once, 4 s into its loop: logged, a new kqueue; karictl status answers after it, and a reload by karictl works
@@ -71,6 +72,7 @@ $TTL 300
 ns1 IN A 127.0.0.1
 * IN A 192.0.2.1
 EOF
+perl -e 'for my $i (1 .. 200) { printf("big IN TXT \"%03d%s\"\n", $i, "x" x 240) }' >> "$T/example.zone"
 chmod 644 "$T/example.zone"
 cat > "$T/karictl.conf" <<EOF
 socket "$CTRL_SOCK";
@@ -150,9 +152,13 @@ echo "== B: 1 worker, its kevent() fails once, 8 s into its loop"
 if start 1 0:once:8000; then
     perl "$CLIENT" tcphold "$PORT" "$LOG" "$NEW_KQ" 20 > "$T/tcphold.out" 2>&1 &
     BG_PID=$!
+    perl "$CLIENT" tcpunread "$PORT" "$LOG" "$NEW_KQ" 20 > "$T/tcpunread.out" 2>&1 &
+    UNREAD_PID=$!
     OUT=$(perl "$FLOW" "$PORT" 200 14 3)              # (200 queries/s for 14 s, across the failure)
     wait "$BG_PID"
     BG_PID=""
+    wait "$UNREAD_PID"
+    UNREAD=$(cat "$T/tcpunread.out")
     HOLD=$(cat "$T/tcphold.out")
     if grep -qF "$NEW_KQ" "$LOG" && grep -qF "waiting for its events failed: kevent: " "$LOG"; then
         ok "B: the failure and the new kqueue are logged: $(grep -F "$NEW_KQ" "$LOG" | head -1 | sed 's/^.*\[Backend\]/[Backend]/' | cut -c1-160)"
@@ -165,6 +171,11 @@ if start 1 0:once:8000; then
         ok "B: a TCP connection opened before the failure is answered on after it ($HOLD)"
     else
         bad "B: the TCP connection across the failure: $HOLD (before=0: the server started too slowly for the test's 8 s)"
+    fi
+    if [ "$(kv "$UNREAD" before)" = 1 ] && [ "$(kv "$UNREAD" seen)" = 1 ] && [ "$(kv "$UNREAD" of)" -gt 48000 ] && [ "$(kv "$UNREAD" octets)" = "$(kv "$UNREAD" of)" ]; then
+        ok "B: an answer that the client had not read before the failure goes out on the new kqueue ($UNREAD)"
+    else
+        bad "B: the answer not read before the failure: $UNREAD"
     fi
     OUT=$(perl "$CLIENT" udp "$PORT" 32 3)
     [ "$(kv "$OUT" answered)" = 32 ] && ok "B: 32 client ports answered after the recovery ($OUT)" || bad "B: after the recovery: $OUT"

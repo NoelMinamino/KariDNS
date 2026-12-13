@@ -1481,6 +1481,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   again after that transfer began, the secondary served the older version until the next refresh time (hours, or a day). The request is now kept and served right after the
   transfer, as BIND does. The same holds for `karictl retransfer` and for `karictl reload <zone>` of a secondary: the command was lost when the running transfer installed
   its version, or it kept that version out of the stored copy. It now starts from the beginning when the transfer is over.
+- **TCP clients that do not read their answers held the server up** (#TBD): the thread that had made an answer waited up to `tcp-idle-timeout` for the client to take it, and served nobody
+  else meanwhile: not its other TCP connections, not its UDP queries. The threads of the forward and program zones waited the same way. No thread waits for a client now: the
+  part of an answer that the client does not take at once stays with its connection, which is not read meanwhile, and goes out when the client reads again. The limit is as before,
+  `tcp-idle-timeout` for each answer, then the connection is reset. An answer that is taken at once (nearly all of them) is sent as before. Zone transfers have a thread each and are not changed.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

@@ -6,6 +6,8 @@
 #   tcphold PORT LOG PATTERN S   one TCP connection: a query, then (on the same connection) a second query once LOG holds PATTERN (at most S
 #                                seconds).  Prints "first=0|1 before=0|1 seen=0|1 second=0|1" (before: PATTERN was not in LOG yet when the first
 #                                answer came)
+#   tcpunread PORT LOG PATTERN S one TCP connection with a small receive buffer: a query for big.example.test TXT (about 50 KB), whose answer is not read
+#                                before LOG holds PATTERN (at most S seconds).  Prints "before=0|1 seen=0|1 octets=N of=N" (N: of the answer, read of and told by its length)
 use strict;
 use warnings;
 use Socket;
@@ -14,7 +16,7 @@ use Time::HiRes qw(time sleep);
 
 my $mode = shift @ARGV // '';
 my $port = shift @ARGV;
-die "usage: worker_kq_client.pl udp|tcp|tcphold PORT ...\n" unless $port;
+die "usage: worker_kq_client.pl udp|tcp|tcphold|tcpunread PORT ...\n" unless $port;
 my $dest = sockaddr_in($port, inet_aton("127.0.0.1"));
 
 sub pkt {
@@ -110,6 +112,19 @@ if ($mode eq 'udp') {
         close($s);
     }
     printf("first=%d before=%d seen=%d second=%d\n", $first, $before, $seen, $second);
+} elsif ($mode eq 'tcpunread') {
+    my ($logf, $pat, $secs) = @ARGV;
+    socket(my $s, PF_INET, SOCK_STREAM, 0) or die "socket: $!";
+    setsockopt($s, SOL_SOCKET, SO_RCVBUF, pack('i', 2048)) or die "SO_RCVBUF: $!";
+    connect($s, $dest) or die "connect: $!";
+    my $p = pack("nnnnnn", 0x6003, 0, 1, 0, 0, 0) . "\3big\7example\4test\0" . pack("nn", 16, 1);
+    syswrite($s, pack("n", length($p)) . $p);
+    my $sel = IO::Select->new($s);
+    my $before = $sel->can_read(5) && !log_has($logf, $pat) ? 1 : 0;
+    my ($seen, $end, $buf) = (0, time + $secs, '');
+    until ($seen = log_has($logf, $pat)) { last if time >= $end; sleep(0.1); }
+    while ((length($buf) < 2 || length($buf) < 2 + unpack("n", $buf)) && $sel->can_read(5)) { sysread($s, $buf, 65536, length($buf)) or last; }
+    printf("before=%d seen=%d octets=%d of=%d\n", $before, $seen, length($buf) - 2, length($buf) >= 2 ? unpack("n", $buf) : 0);
 } else {
-    die "usage: worker_kq_client.pl udp|tcp|tcphold PORT ...\n";
+    die "usage: worker_kq_client.pl udp|tcp|tcphold|tcpunread PORT ...\n";
 }
