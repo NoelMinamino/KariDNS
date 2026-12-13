@@ -20,6 +20,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
   - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
     first 10,000, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
+  - `GET .../export` is made one at a time by the service: another request meanwhile is 503 `busy` with `Retry-After`.
   - `GET /principals/{id}/members` comes in pages (`limit`, default 100, `cursor`, `next_cursor`) as the other lists. A `before` / `after` of `GET /audit` of more than 16384
     characters is `{"cut": <length>}`. A difference or a rollback over more than 64 MiB of records is refused (409 `too-large`).
 - **WebAdmin API tokens and the credential actions** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-10). What API clients must change:
@@ -278,6 +279,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **WebAdmin: an administrator's repair of an account left its API tokens** (#TBD, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
   the user, but not the tokens made in them, which went on working until they expired (up to 365 days). They are revoked now, as they are when the user is disabled or an
   administrator sets its password. The user's own TOTP confirmation keeps them.
+- **WebAdmin: several exports of big zones at once could use up the memory** (#TBD, review of 2026-12-13, L18, and of 2026-12-11, R4-20): the text of an export, up to 256 MiB, is in memory
+  until the client has it, and up to four exports ran together. The service makes one at a time now; the next request is told to try again.
 - **WebAdmin: one page could hold any number of records** (#TBD, review of 2026-12-11, R4-21): a page of RRsets was limited in its RRsets, not in the records they hold. One zone with very
   many records under few names made an answer as large as the zone, which could use up the memory of the service for everybody; an RRset of more than about 120,000 records was a
   500. A page holds at most 10,000 records now; a larger RRset is cut and marked, with the number of its records, and the GUI shows it read only. The delta of a version, the rows

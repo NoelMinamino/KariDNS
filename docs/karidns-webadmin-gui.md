@@ -90,7 +90,7 @@ mail 3600 MX 10 mx1.example.test.
 
 **Import** (the masters of the whole zone; section *Import*) takes a zone file in BIND format (plain records; no DNSSEC records, no `$INCLUDE` or `$GENERATE`) in one of two modes: *Replace* (the zone becomes the file) or *Merge* (only the record sets in the file are replaced). A file is read as strict UTF-8; a file in another encoding is refused with the hint to save it as UTF-8 and write other bytes as `\DDD`. The size is checked before anything is sent (16 MiB). Preview first; nothing is saved until you commit.
 
-**Export (zone file)** is a plain link: the browser saves the zone as a file. It is not offered to a subdomain master.
+**Export (zone file)** is a plain link: the browser saves the zone as a file. It is not offered to a subdomain master. The service makes one export at a time: if the download fails while somebody else's large zone is being exported, try it again.
 
 **Settings.** The attributes (kind, catalog zone, views, masters) and the **metadata** of the zone are changed by global masters; others read them. *Delete the zone* removes the zone with its records, metadata, keys, history and the grants on it, **for good**, and asks you to type the name of the zone again.
 

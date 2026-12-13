@@ -3,7 +3,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deploy, cast, ORIGIN } from './helpers.js';
+import net from 'node:net';
+import { deploy, cast, makeRun, exit, ORIGIN } from './helpers.js';
 import { newSession } from '../lib/session.js';
 import { hotp, totpStep, base32Decode, tokenHash, tokenText, randomToken } from '../lib/crypto.js';
 import * as S from '../lib/store.js';
@@ -222,6 +223,66 @@ test('R4-21: a large before / after of an audit row is left out, with its size; 
     assert.equal((await root('GET', `/principals/${g}/members?limit=3`)).body.members.length, 3);
     assert.equal(m[1].group.name, 'team');
   } finally {
+    await d.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------- L18
+test('L18: one export runs at a time, its sending included; the next one is refused with 503 busy, and the place is free again after a failure and after a client that leaves', async () => {
+  const gates = [];
+  let text = '$ORIGIN example.test.\n';
+  const { run, calls } = makeRun((call) => (call.argv[0] === 'export' ? new Promise((resolve) => { gates.push((r) => resolve(r ?? exit(0, { stdout: text }))); }) : exit(0)));
+  const d = await deploy({ run });
+  const until = async (what, fn) => { for (let i = 0; i < 400; i++) { if (await fn()) return; await new Promise((r) => { setTimeout(r, 25); }); } throw new Error(`waited in vain: ${what}`); };
+  try {
+    await cast(d);
+    const s = await d.login('root', ROOT_PW);
+    const dom = d.as(await d.login('dom', DOM_PW));
+    const EXPORT = '/datasets/main/zones/example.test/export';
+    const first = d.as(s)('GET', EXPORT);
+    await until('the first export runs', () => gates.length === 1);
+    const second = await Promise.race([dom('GET', EXPORT), new Promise((r) => { setTimeout(r, 2000, 'it runs beside the first'); })]);
+    assert.deepEqual([second.status, type(second)], [503, 'busy']);
+    assert.match(second.body.detail, /another export is running/);
+    assert.ok(Number(second.headers.get('retry-after')) > 0);
+    assert.equal(calls.length, 1, 'no second tool was started');
+    gates[0]();
+    assert.equal((await first).status, 200);
+
+    // a failure frees the place
+    const failed = dom('GET', EXPORT);
+    await until('the next export runs', () => gates.length === 2);
+    gates[1](exit(2, { stderr: 'boom' }));
+    assert.equal((await failed).status, 500);
+
+    // a client that goes away while the tool runs: the place is taken until the tool has ended
+    const gone = new AbortController();
+    const left = fetch(d.base + EXPORT, { headers: { Cookie: `karidns_session=${s.cookie}` }, signal: gone.signal }).catch(() => 'aborted');
+    await until('the third export runs', () => gates.length === 3);
+    gone.abort();
+    await left;
+    assert.equal((await dom('GET', EXPORT)).status, 503);
+    gates[2]();
+    const again = async () => { const n = gates.length; const p = dom('GET', EXPORT); await until('refused or running', async () => gates.length > n || await Promise.race([p.then(() => true), new Promise((r) => { setTimeout(r, 5, false); })])); if (gates.length > n) { gates[n](); assert.equal((await p).status, 200); return true; } return false; };
+    await until('the place is free after the client left', again);
+
+    // a client that does not read its export holds the place (its text is in memory) until it is cut off
+    if (process.platform === 'win32') return;              // (there the kernel takes 64 MiB for a client that reads nothing)
+    text = 'x'.repeat(64 << 20);
+    d.app.exportStallMs = 2000;
+    const n = gates.length;
+    const slow = net.connect(d.server.address().port, '127.0.0.1');
+    slow.pause();
+    slow.write(`GET /api/v1${EXPORT} HTTP/1.1\r\nHost: x\r\nCookie: karidns_session=${s.cookie}\r\n\r\n`);
+    await until('the export of the slow client runs', () => gates.length === n + 1);
+    gates[n]();
+    await new Promise((r) => { setTimeout(r, 300); });
+    assert.equal((await dom('GET', EXPORT)).status, 503, 'the text of the slow client is still held');
+    text = 'y';
+    await until('the place is free after the slow client was cut off', again);
+    slow.destroy();
+  } finally {
+    for (const g of gates) g();
     await d.close();
   }
 });

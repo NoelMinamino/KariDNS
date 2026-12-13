@@ -1,6 +1,7 @@
 // /datasets, the zones and their RRsets, the export, the audit log, the servers, /health and /version (the read side of planning 4).  A zone the principal has
 // no grant on does not exist for it: 404, not 403 (A-25), so that zone names do not leak.
 
+import { finished } from 'node:stream';
 import { ApiError, badRequest, forbidden, notFound } from '../errors.js';
 import { query, LIMIT, CURSOR, decodeCursor, encodeCursor } from '../validate.js';
 import * as S from '../store.js';
@@ -160,6 +161,7 @@ export async function rrsetsList(ctx) {
   return { rrsets, next_cursor: found.more ? encodeCursor({ n: lastShown.name, t: lastShown.type }) : null };
 }
 
+
 // The zone as a zone file (karidns-zone export: canonical order, what the server serves).  It reads the whole zone, so it is for the masters of the whole zone.
 export async function zoneExport(ctx) {
   const { app } = ctx;
@@ -167,8 +169,14 @@ export async function zoneExport(ctx) {
   const zone = zoneParam(ctx);
   const gs = zoneGrants(ctx, ds, zone);
   if (gs[0].role === 'subdomain_master') throw forbidden('a subdomain master sees part of the zone only; the export is for the masters of the whole zone');
-  // (in the pool like every other run of a tool: at most `workers` exports at a time, up to 256 MiB each in memory, the rest wait or get a 503)
-  const r = await app.runTool(app.settings['karidns-zone'], exportArgv(app.settings, ds, zone), { timeoutMs: 120000, maxOutput: 256 << 20 });
+  // One export at a time (L18): its text, up to 256 MiB, is in memory from the run of the tool until the client has it.  The next one is told to come again.
+  if (app.exporting) throw new ApiError(503, 'busy', 'another export is running, and the service makes one at a time: try again', { headers: { 'Retry-After': '5' } });
+  app.exporting = true;
+  const run = app.runTool(app.settings['karidns-zone'], exportArgv(app.settings, ds, zone), { timeoutMs: 120000, maxOutput: 256 << 20 });
+  const sent = new Promise((resolve) => { finished(ctx.res, resolve); });
+  Promise.allSettled([run, sent]).then(() => { app.exporting = false; });
+  const r = await run;
+  ctx.res.setTimeout(app.exportStallMs, () => ctx.res.destroy());          // (a client that reads nothing does not keep the place for ever)
   if (r.spawnError || r.timedOut || r.truncated) throw new ApiError(500, 'internal', 'the export failed');
   if (r.code !== 0) {
     if (/no such zone|not found|does not exist|not in the database/i.test(r.stderr)) throw notFound('no such zone');

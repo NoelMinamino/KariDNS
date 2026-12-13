@@ -247,7 +247,9 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
 - **Scripts that use the WebAdmin API** may notice (details in [CHANGES.md](../CHANGES.md), "WebAdmin API: what a script may notice"):
   - an administrator's TOTP reset and a changed or removed identity link revoke the API tokens of that user: make new ones;
   - `GET .../rrsets` and `GET .../versions/{n}` can give fewer RRsets than `limit`, and `GET /principals/{id}/members` comes in pages: follow
-    `next_cursor` until it is `null`; an RRset of more than 10,000 records is cut and says so.
+    `next_cursor` until it is `null`; an RRset of more than 10,000 records is cut and says so;
+  - `GET .../export` is made one at a time: a script that exports zones in parallel gets 503 `busy` with `Retry-After` and has to
+    ask again (or export one after the other, or with `karidns-zone export --all`).
 - The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
   has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
   steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)
