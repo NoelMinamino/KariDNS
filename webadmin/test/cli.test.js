@@ -523,6 +523,18 @@ test('the server: SIGHUP keeps what is used once at the start (the tools, the da
   assert.deepEqual(keepRestartKeys(pg('public'), pg('public')).changed, []);
 });
 
+test('M8: the server: the start warns of a missing trusted-proxy, and starts', async () => {
+  const start = async (extra) => {
+    const f = fakes({ loadConfig: () => parseConfig(confText('/var/db/x', { 'public-origin': 'https://dns.example.test', ...extra })) });
+    const p = main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps });
+    await sleep(50);
+    f.proc.emit('SIGTERM');
+    assert.equal(await p, 0);
+    return f.log.lines.filter((l) => /^warn .*trusted-proxy is not set/.test(l)).length;
+  };
+  assert.deepEqual([await start({}), await start({ 'trusted-proxy': '127.0.0.1' })], [1, 0]);
+});
+
 test('the server: audit-retention prunes the audit log in batches at the sweep, and says how many rows went', async () => {
   const f = fakes({ loadConfig: () => parseConfig(`${confText('/var/db/x')}\naudit-retention = 30\n`) });
   const answers = [10000, 10000, 5];

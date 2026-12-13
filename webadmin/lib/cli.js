@@ -1,7 +1,7 @@
 // karidns-webadmin: the command line (bin/karidns-webadmin.js calls main()).  Options, --check, --create-admin, --rotate-totp-key, the server with its signals.
 
 import fs from 'node:fs';
-import { loadConfig, validate, keepRestartKeys } from './config.js';
+import { loadConfig, validate, keepRestartKeys, proxyWarning } from './config.js';
 import { runChild } from '../../node/lib/run.js';
 import { createLogger } from '../../node/lib/log.js';
 import { App, VERSION } from './app.js';
@@ -164,6 +164,8 @@ export async function main(argv, io = {}) {
     log.close();
     return 1;
   }
+  const proxy = proxyWarning(config.settings);
+  if (proxy) log.warn(proxy);
   const app = new App({ config, backend, log, run: d.run, key, ui: checked.ui });
   app.versions = checked.versions;
   app.types = checked.types ? new Set(checked.types) : null;

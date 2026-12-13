@@ -251,6 +251,9 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
   - `GET .../export` is made one at a time: a script that exports zones in parallel gets 503 `busy` with `Retry-After` and has to
     ask again (or export one after the other, or with `karidns-zone export --all`);
   - an `expect` on the SOA of a zone never matched before; it is compared without the serial now.
+- **karidns-webadmin behind a proxy**: `--check` and the start warn when `trusted-proxy` is empty although the service listens on
+  loopback or a UNIX socket and `public-origin` is another host. Set it to the address of the proxy (`local` for the socket); the
+  sample file has it for a proxy on the same machine now.
 - The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
   has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
   steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)

@@ -287,6 +287,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   batch without a pause, so requests, timers and SIGTERM waited until the end. They come between the batches now, and a stop of the WebAdmin ends the pruning after the batch that runs.
 - **WebAdmin on SQLite3: every page of a big zone's records held up the whole service** (#TBD, review of 2026-12-11, R4-9): the names of a page were found by sorting the whole zone, 0.27 seconds
   a page for 1,000,000 records in memory, and nothing else was answered meanwhile. The scan stops at the end of the page now (about 1 ms).
+- **WebAdmin: nothing said that `trusted-proxy` is missing** (#TBD, review of 2026-12-13, M8): behind a proxy without it every client has the address of the proxy, so all share one login limit and anybody can use it
+  up. The line is active in the sample file now, and `--check` and the start warn. Nothing is refused.
 - **WebAdmin: the second-factor code at the sign-in had no limit per account** (#TBD, review of 2026-12-13, M9): its tries were counted per address only. They have the limit per account now that the code check
   of a signed-in user has (`rate-login` a minute). Only somebody who knows the password can use it up.
 - **WebAdmin: several exports of big zones at once could use up the memory** (#TBD, review of 2026-12-13, L18, and of 2026-12-11, R4-20): the text of an export, up to 256 MiB, is in memory

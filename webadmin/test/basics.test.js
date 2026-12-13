@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseConfig, validate, defaults, datasetList, listenHost, loadConfig, reloadAvailable } from '../lib/config.js';
+import { parseConfig, validate, defaults, datasetList, listenHost, loadConfig, proxyWarning, reloadAvailable } from '../lib/config.js';
+import { inspect } from '../lib/setup.js';
 import { wantReload } from '../lib/handlers/write.js';
 import { shape, value, query, encodeCursor, decodeCursor, LIMIT, CURSOR } from '../lib/validate.js';
 import { canonicalOwner, canonicalZone, inZone, absolute, dbName } from '../lib/names.js';
@@ -164,11 +165,27 @@ test('the sample configuration is a good configuration, also with the SQLite3 li
   const c = parseConfig(sample);
   assert.deepEqual(validate(c), []);
   assert.equal(c.settings.database, 'pg');
+  // M8: the sample listens on loopback behind a proxy, so it trusts the local one, and there is nothing to warn of
+  assert.deepEqual(c.settings['trusted-proxy'], ['127.0.0.1', '::1']);
+  assert.equal(proxyWarning(c.settings), null);
   // the commented lines of the sections are valid when switched on
   const on = sample.split('\n').map((l) => l.replace(/^# ((?:database = sqlite3|sqlite-file|auth-file|\[dataset|schema|views|require-totp|session-|totp-key-file|rate-|scrypt-ln|karidns-zone|karicheck|trusted-proxy)[^\n]*)$/, '$1')).join('\n');
   const lite = parseConfig(on.replace('database = pg\n', '').replace(/^api-conninfo-file.*\n|^check-conninfo-file.*\n/gm, '').replace(/^\[dataset main\]\n|^schema = public\n|^views = .*\n/gm, ''));
   assert.deepEqual(validate(lite), []);
   assert.equal(lite.settings.database, 'sqlite3');
+});
+
+test('M8: behind a proxy without trusted-proxy every client has one address: a warning, not a refusal', async () => {
+  const conf = (listen, origin, more = '') => parseConfig(`database = sqlite3\nsqlite-file = /nonexistent/z\nauth-file = /nonexistent/a\nlisten = ${listen}\npublic-origin = ${origin}\n${more}`);
+  const of = (...a) => { const c = conf(...a); assert.deepEqual(validate(c), []); return proxyWarning(c.settings); };
+  assert.match(of('127.0.0.1:8053', 'https://dns.example.test'), /trusted-proxy is not set.*trusted-proxy = 127\.0\.0\.1/);
+  assert.match(of('[::1]:8053', 'https://dns.example.test'), /trusted-proxy = ::1/);
+  assert.match(of('/var/run/w.sock', 'https://dns.example.test'), /trusted-proxy = local/);
+  assert.equal(of('127.0.0.1:8053', 'https://dns.example.test', 'trusted-proxy = 127.0.0.1\n'), null);
+  assert.equal(of('127.0.0.1:8053', 'http://localhost:8053'), null, 'no proxy: the browser is on this machine');
+  assert.equal(of('192.0.2.1:8053', 'https://dns.example.test', 'tls-cert = /c\ntls-key = /k\n'), null, 'no proxy: the browsers connect to the service');
+  const r = await inspect(conf('127.0.0.1:8053', 'https://dns.example.test'), {});
+  assert.ok(r.warnings.some((w) => /trusted-proxy is not set/.test(w)), 'what --check prints');
 });
 
 test('loadConfig reads a file', () => {

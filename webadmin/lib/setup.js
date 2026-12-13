@@ -2,7 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { validate } from './config.js';
+import { proxyWarning, validate } from './config.js';
 import { checkConninfoFile, parseConninfo, plaintextWarning, readPrivateFile } from '../../node/lib/conf.js';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { clip } from '../../node/lib/run.js';
@@ -53,6 +53,8 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
   let types = null;                         // the record types karidns-zone's change file takes (its own list, planning 8.1)
   let ui = null;                            // the files of the GUI (static.js), read here once and kept by the service
   if (problems.length) return { problems, notes, warnings, versions, types, ui };
+  const proxy = proxyWarning(s);
+  if (proxy) warnings.push(proxy);
 
   const checkFile = (what, file, stat) => {
     const p = checkConninfoFile(file, stat, uid, PROGRAM);
