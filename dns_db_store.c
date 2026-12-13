@@ -2139,7 +2139,8 @@ static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned
  * with nothing more to ask for (db_ingest_fill_scan(): the KNOWN records left are the ones the fill does not fetch, refused or not stored; after a restart the scan begins only with the loader, so the
  * fill does not end before it), or it has found only zones of views whose database cannot be read for a minute (db_ingest_fill_away()).  The end itself is the checkpoint thread's (store_bulk_end() does not wait), and only while no pass began meanwhile (STORE_BULK_END_IF_PASSED).
  * A pass that ended as one that is not complete (a zone whose name cannot be read: every pass ends so until somebody repairs it; or an error of the database in the middle of the listing), or before every view had a complete one (the database of another cannot be opened), keeps the fill for the next
- * pass for a minute, and for as long as the bodies of what it listed come.  Then the fill ends in the same way: what the next passes bring is logged, and no zone stays without a journal for longer.  Ticker thread only */
+ * pass for a minute, and for as long as the bodies of what it listed come (it is looked at every 100 ms then, BULK_LOOK_MS: a database that is written all the time gets a pass after the other, and a look once a second could
+ * find one running each time, for as long as the two kept their step).  Then the fill ends in the same way: what the next passes bring is logged, and no zone stays without a journal for longer.  Ticker thread only */
 #define BULK_EARLY_MAX_MS (10 * 60 * 1000)
 #define BULK_SHORT_MAX_MS (60 * 1000)
 #ifdef KARIDNS_UNIT_TEST
@@ -2151,7 +2152,11 @@ _Atomic int64_t db_store_test_bulk_short_max_ms;           /* (... and than BULK
 #define BULK_EARLY_BOUND() BULK_EARLY_MAX_MS
 #define BULK_SHORT_BOUND() BULK_SHORT_MAX_MS
 #endif
-static void bulk_end_check(store_t *st) {
+#define BULK_LOOK_MS 100
+/* is the end waited for between two passes that are not complete? */
+static bool bulk_looks(store_t *st) { return st && store_bulk(st) == 1 && atomic_load_explicit(&G.bulk_short_ms, memory_order_relaxed) != 0; }
+/* tick: the call of once a second; else one of those between (bulk_looks()), which only adds to what the ticks saw */
+static void bulk_end_check(store_t *st, bool tick) {
   {                                                          /* (0.7 first-fill latency: a fill begun at the start whose first pass never began: the database cannot be read, no loader came) */
     const int64_t e = atomic_load_explicit(&G.bulk_early_ms, memory_order_relaxed);
     if (e && store_bulk(st) == 1 && dns_mono_ns() / 1000000 - e >= (int64_t)BULK_EARLY_BOUND()) {
@@ -2164,6 +2169,7 @@ static void bulk_end_check(store_t *st) {
   static bool armed;
   static bool asked;                                         /* (0.7: with an index delta the end waits for its build: the call is repeated, the line said once) */
   static unsigned quiet;
+  static int64_t quiet_ms;                                   /* (the two times that nothing is on are most of a second apart at least) */
   static int how0;
   db_recon_status_t r;
   db_recon_status(&r);                                       /* (first: the end of a pass writes the two below before it is no longer active) */
@@ -2185,10 +2191,15 @@ static void bulk_end_check(store_t *st) {
   }
   const bool away = db_ingest_fill_away();                   /* (the fill of the other views does not wait without a journal for a database that may be away for hours; its own zones, and a body that such a database never sends and that is waited for, come logged) */
   if (r.active || (!away && (r.in_flight > 0 || (r.known_now > 0 && (scan_on || idle == 0))))) {
-    quiet = 0;
+    if (tick) quiet = 0;                                     /* (just after a pass the scan is on for a moment, each time) */
     return;
   }
-  if (++quiet < 2) return;
+  const int64_t now_ms = dns_mono_ns() / 1000000;
+  if (quiet == 0 || tick || now_ms - quiet_ms >= 900) {
+    quiet++;
+    quiet_ms = now_ms;
+  }
+  if (quiet < 2) return;
   if (how == 1 && dns_mono_ns() / 1000000 - from < (int64_t)BULK_SHORT_BOUND()) return;
   if (!asked && how == 1) syslog(LOG_NOTICE, "[Store] the first fill has every zone that could be listed, and not every view was listed completely: it does not wait for that without a journal, the store keeps its journal again");
   else if (!asked) syslog(LOG_INFO, "[Store] the first fill is over (%llu zone(s) without a body that the fill does not fetch): the store keeps its journal again", (unsigned long long)r.known_now);
@@ -2203,24 +2214,35 @@ static void *ticker_thread(void *arg) {
   (void)arg;
   rcu_aux_thread_pin();
   _Atomic int64_t warned_ms = 0;
+  int64_t next_ns = dns_mono_ns() + 1000000000;             /* (the next tick) */
   pthread_mutex_lock(&G.wlock);
   while (!G.wstop) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);                    /* (G.wcv's clock, wcv_init()) */
-    ts.tv_sec += 1;
+    store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+    int64_t at = next_ns;
+    if (bulk_looks(st) && dns_mono_ns() + (int64_t)BULK_LOOK_MS * 1000000 < at) at = dns_mono_ns() + (int64_t)BULK_LOOK_MS * 1000000;
+    const struct timespec ts = { .tv_sec = (time_t)(at / 1000000000), .tv_nsec = (long)(at % 1000000000) };      /* (G.wcv's clock, wcv_init()) */
     (void)pthread_cond_timedwait(&G.wcv, &G.wlock, &ts);
     if (G.wstop) break;
-    store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+    st = atomic_load_explicit(&G.st, memory_order_acquire);
+    if (dns_mono_ns() < next_ns) {
+      if (bulk_looks(st)) {
+        pthread_mutex_unlock(&G.wlock);
+        bulk_end_check(st, false);
+        pthread_mutex_lock(&G.wlock);
+      }
+      continue;
+    }
     if (st) {
       pthread_mutex_unlock(&G.wlock);
       (void)store_tick(st);
       db_store_mem_limit_sync();
-      bulk_end_check(st);
+      bulk_end_check(st, true);
       store_stats_t ss;
       store_stats(st, &ss);
       if (TABLES_CHARGE_ON()) tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, dns_mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */
       pthread_mutex_lock(&G.wlock);
     }
+    next_ns = dns_mono_ns() + 1000000000;
   }
   pthread_mutex_unlock(&G.wlock);
   return NULL;

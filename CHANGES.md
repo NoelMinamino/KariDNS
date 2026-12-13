@@ -645,6 +645,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   how much is secondary zones, and the `cache:` line of `karictl dbstatus` has `secondary=` (a part of `pinned=`).
 - **NOTIFY for a zone while the zone store cannot write** (#TBD): when the disk took not even the record of a changed zone, each time the zone was read from the database again its secondaries were sent a
   NOTIFY for the same version; they are told once for each version now (with more than 32,768 such zones at a time a version can be announced again). A changed zone that was out of memory and whose new version could not be stored sent none at all; it does now.
+- **The zone store could stay without its journal long after a first fill whose listing is never complete** (#TBD; a zone whose name cannot be read, in a database that is written all the time): the store
+  looked once a second whether the fill was over, and when the listings followed each other in step with that, each look found one running. It looks ten times a second in that state now.
 - **A NOTIFY was sent for a zone that had not changed** (#TBD): with the zone store, a zone whose first read was made for a query, before the first fill had brought it, was taken for one that
   had changed when the listing of the database did not tell its serial.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
