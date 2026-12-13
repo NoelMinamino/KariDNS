@@ -1717,6 +1717,7 @@ typedef struct {
   bool same;
   bool stored;                   /* the record has an image of this zone (another version than this one, unless same) */
   bool known;                    /* the record has this version already, and no image of it */
+  bool rec_only;                 /* the record has no image of any version, whatever domain it is of */
   uint16_t cflags;
   uint32_t zid;
 } dir_put_t;
@@ -1738,7 +1739,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
   memcpy(m.digest, digest, STORE_DIGEST_LEN);
   /* the store has this version already (a restart that reads every zone again): nothing to write */
   store_zone_t cur;
-  bool same = false, stored = false, known = false;
+  bool same = false, stored = false, known = false, rec_only = false;
   uint16_t cflags = 0;
   uint32_t zid = STORE_NONE;
   store_read_lock();
@@ -1753,7 +1754,8 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
         cur.stamp_gen == m.stamp_gen && cur.stamp_time == m.stamp_time)
       same = true;
     stored = cur.state == STORE_STATE_STORED && (cur.source_id == source_id || cur.source_id == 0);
-    known = cur.state == STORE_STATE_KNOWN && cur.serial == serial && cur.source_id == source_id && memcmp(cur.digest, digest, STORE_DIGEST_LEN) == 0;
+    rec_only = cur.state == STORE_STATE_KNOWN;
+    known = rec_only && cur.serial == serial && cur.source_id == source_id && memcmp(cur.digest, digest, STORE_DIGEST_LEN) == 0;
     cflags = cur.flags;
   }
   store_read_unlock();
@@ -1763,6 +1765,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
   pp->same = same;
   pp->stored = stored;
   pp->known = known;
+  pp->rec_only = rec_only;
   pp->cflags = cflags;
   pp->zid = zid;
   return 0;
@@ -1826,7 +1829,7 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   if (pp.stored && !(cflags & STORE_F_STALE)) (void)store_set_flags(st, pp.zid, STORE_F_STALE, 0);
   /* a zone that has only its record is served from memory, and may leave it: the record gets the version (no image), as that of a zone that a full store keeps without one, so that the same version read again is
    * no change of the zone (NOTIFY).  (A disk that does not take that either: the record stays as it was) */
-  if (!pp.stored && !pp.known && pp.zid != STORE_NONE && !(cflags & (STORE_F_NONSTORE | STORE_F_KIND_CHG)) && (r == -EIO || r == -ENOSPC)) (void)store_set_known(st, (uint16_t)vid, name, nlen, &m, NULL);
+  if (pp.rec_only && !pp.known && !(cflags & (STORE_F_NONSTORE | STORE_F_KIND_CHG)) && (r == -EIO || r == -ENOSPC)) (void)store_set_known(st, (uint16_t)vid, name, nlen, &m, NULL);
   note_error(ERRC_IMAGE, "the image of zone", zone, r);
   return r;
 }
@@ -3481,6 +3484,7 @@ static struct {
   /* the secondary and catalog records that the scan has asked for since the start (the zone loads once a run unless it changes) */
   bits_t np_done;
   bits_t sec_hold;                 /* the zones whose settings were refused, or whose body or settings could not be had and are asked for at a time of their own (db_recon_hold()): the scan passes them over */
+  bits_t wr_hold;                  /* the zones whose version the store did not take (db_recon_write_hold()): the scan passes them over until a write works */
   /* signer-wait: the records held for the signer (DBR_HELD) since the loader connected (db_recon_held_reset()) */
   bits_t sig_held;
   /* 0.7 signer-wait: the records whose body a forced entry asked for (a reload of the zone with `force`, an entry of `reload -force`): the operator wants the version as it is, so the fetch of it
@@ -3893,6 +3897,13 @@ static void hold_clear(uint32_t zid) {
   bits_clear(&RC.sec_hold, zid);
   rc_unlock();
 }
+/* ... and a zone that changed is read whatever became of the version before */
+static void hold_clear_changed(uint32_t zid) {
+  rc_lock();
+  bits_clear(&RC.sec_hold, zid);
+  bits_clear(&RC.wr_hold, zid);
+  rc_unlock();
+}
 static void np_clear(uint32_t zid) {
   rc_lock();
   bits_clear(&RC.np_done, zid);
@@ -4217,7 +4228,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     if (zid_out && zid != STORE_NONE) *zid_out = zid;       /* (a record that exists but could not be changed was listed by the database: the pass must not sweep it) */
     return DBR_ERROR;
   }
-  if (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED) hold_clear(zid);      /* (after the write: the scan reads the record before the bit) */
+  if (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED) hold_clear_changed(zid);      /* (after the write: the scan reads the record before the bit) */
   if (np && (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED)) np_clear(zid);
   if (!np && zid != STORE_NONE && (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED || res == DBR_PENDING)) {      /* (a body is asked for: a forced one is read as it is) */
     rc_lock();
@@ -4284,7 +4295,7 @@ static void rg_flush(store_t *st, const char *view, rc_group_t *g, int *res, uin
       continue;
     }
     dmax_raise(g->vid, store_name_labels(g->name[i], g->in[i].len));
-    hold_clear(sz[i]);
+    hold_clear_changed(sz[i]);
     if (g->meta[i].flags & STORE_F_NONSTORE) np_clear(sz[i]);
     else if (sz[i] != STORE_NONE) {
       rc_lock();
@@ -4862,7 +4873,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
     else want = z.state == STORE_STATE_KNOWN || (z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) != 0;      /* (a held record of an earlier loader is read as it is) */
     if (want && !np) {
       rc_lock();
-      want = !bits_get(&RC.sec_hold, z.zid);
+      want = !bits_get(&RC.sec_hold, z.zid) && !bits_get(&RC.wr_hold, z.zid);
       rc_unlock();
     }
     if (!want || !vn) continue;
@@ -5126,6 +5137,62 @@ bool db_recon_unhold_all(const char *view) {
   store_read_unlock();
   return any;
 }
+
+/* ---- the zones whose version the store did not take (a disk that fails) ----
+ * Each is still wanted: it answers from memory and may leave it, and with a disk that stays bad every scan read all of them again, for writes that failed.  So the scan passes them over.  The ingest thread lets one
+ * of them go at a time (the probe) and all of them once a write worked (dns_db_ingest.c wr_run()).  A zone that the database changes is let go at once (hold_clear_changed()); the queries' own reads do not look here. */
+/* (inside the commit of the version, so the record is the one it was for.)  false: no record, or no memory for the bit */
+bool db_recon_write_hold(const char *view, const char *zone) {
+  store_zone_t z;
+  if (!ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z) || rec_memory(z.flags)) return false;
+  rc_lock();
+  const bool ok = bits_set(&RC.wr_hold, z.zid);
+  rc_unlock();
+  return ok;
+}
+bool db_recon_write_held(const char *view, const char *zone) {
+  store_zone_t z;
+  if (!ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) return false;
+  rc_lock();
+  const bool h = bits_get(&RC.wr_hold, z.zid);
+  rc_unlock();
+  return h;
+}
+void db_recon_write_release(void) {
+  rc_lock();
+  bits_free(&RC.wr_hold);
+  rc_unlock();
+}
+/* the next of them from *cursor on that is still wanted is let go: 1; 0: there is none any more; 2: not found yet, to be called again */
+int db_recon_write_probe(uint32_t *cursor) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return 0;
+  int rc = 0;
+  store_read_lock();
+  rc_lock();
+  const size_t nw = RC.wr_hold.nw;
+  if (*cursor / 64 >= nw) *cursor = 0;
+  const size_t w0 = *cursor / 64;
+  const uint64_t from = ~UINT64_C(0) << (*cursor % 64);      /* (of the first word: what comes before the cursor is looked at last, so that each of them has its turn) */
+  unsigned looked = 0;
+  for (size_t k = 0; nw != 0 && k <= nw && rc == 0; k++) {
+    const size_t w = (w0 + k) % nw;
+    const uint64_t part = k == 0 ? from : k == nw ? ~from : ~UINT64_C(0);
+    for (uint64_t left = RC.wr_hold.w[w] & part; left && rc == 0; left &= left - 1) {
+      const uint32_t zid = (uint32_t)(w * 64 + (unsigned)__builtin_ctzll(left));
+      store_zone_t z;
+      bits_clear(&RC.wr_hold, zid);
+      *cursor = zid + 1;
+      if (store_zone_get(st, zid, &z) == 0 && (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_STALE)) && !(z.flags & (STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD))) rc = 1;
+      else if (++looked >= 1024) rc = 2;
+    }
+  }
+  rc_unlock();
+  store_read_unlock();
+  return rc;
+}
+/* how many images the store took since the start */
+uint64_t db_store_images_put(void) { return atomic_load_explicit(&G.wt_put, memory_order_relaxed); }
 
 /* is a body (or the settings) of the zone wanted whatever the scan has passed: no verdict on it, and no hold of the signer */
 bool db_store_zone_wanted(const char *view, const char *zone) {
