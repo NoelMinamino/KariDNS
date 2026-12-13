@@ -343,6 +343,18 @@ void ixfr_history_reset(zone_db_entry_t *entry) {
   pthread_mutex_unlock(&h->lock);
 }
 
+uint64_t ixfr_history_bytes(zone_db_entry_t *entry) {
+  ixfr_history_t *h = &entry->ixfr_history;
+  uint64_t n = 0;
+  pthread_mutex_lock(&h->lock);
+  for (int i = 0; h->entries && i < h->count; i++) {
+    const ixfr_txn_t *t = h->entries[(h->head + h->cap - h->count + i) % h->cap];
+    if (t && t->acct) n += t->bytes;
+  }
+  pthread_mutex_unlock(&h->lock);
+  return n;
+}
+
 void ixfr_history_clear(ixfr_history_t *h) {
   for (int i = 0; i < h->cap && h->entries; i++)
     if (h->entries[i]) free_ixfr_txn(h->entries[i]);

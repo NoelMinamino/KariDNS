@@ -876,6 +876,7 @@ struct zdir_elem {
   uint32_t zid;                /* ZDIR_K_STORED: the zone id in the store (dns_store.h) */
   uint16_t sview;              /* ... and the id of its view in the store */
   uint8_t sig_hold;            /* 0.7 signer-wait, ZDIR_SIG_* (under g_zone_db_rebuild_lock; in the padding after sview): MEM, a newer version waits for karidns-signer and this one keeps serving (dbreg_signer_hold()): not taken out of memory, as a pinned zone; all cleared when a version is registered */
+  bool loose;                  /* with the store: a primary of the heap directory with data in memory that may leave it (counted in g_heap_loose; set with pin_charge; under g_zone_db_rebuild_lock; in the last octet of the padding) */
   _Atomic uint32_t freq;     /* D1a step 5: how often the zone is asked for (GDSF, cache admission).  Non-resident zone: +1 per query that parks; the cache manager folds the queries of a resident zone in (observatory counter) and halves it at each round */
   uint32_t qseen;              /* D1a step 5: the zone entry's query counter (low 32 bits) when the cache manager last folded it into freq */
   uint32_t t_load;             /* D1a step 5: when the data came into memory (ms of a monotonic clock, 32 bits): a zone is not taken out again before its queries are answered */
@@ -1430,6 +1431,8 @@ bool zone_rollback_keeps_file(const zone_db_entry_t *entry, const char *file);
 bool zone_file_is_loaded(const zone_db_entry_t *entry, const struct stat *st);
 /* drops all the diffs of the IXFR history of the zone (a local rollback: the serial goes back, the chain would not lead to it) */
 void ixfr_history_reset(zone_db_entry_t *entry);
+/* what the diffs in the IXFR history of the zone count in the zone memory totals (takes the history's lock, as the reset) */
+uint64_t ixfr_history_bytes(zone_db_entry_t *entry);
 
 /* ---- DB zone registry and view delta (beta design 4.2, 4.4; implemented in dns_snapshot_rcu.c) ----
  * The registry is the source of truth for which DB zones exist: per view (by name) the zone directory's elements of the

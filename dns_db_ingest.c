@@ -1773,6 +1773,7 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
   if (j->fetch_id && !dbdir() && dbreg_signer_unsigned_take(j->view_name, j->zone)) db_signer_unsigned_note(j->view_name, j->zone);      /* (0.7, the same without the store: ZONE_HOLD) */
   const int cr = dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, serial_now, j->digest, &shadowed);
   if (gd == DBC_OK && (cr == 0 || cr == -1)) again_note(j, serial_now, cr);      /* (a version the store did not take is written again) */
+  if (cr == 0 && created && j->fill && j->fetch_id && dbdir() && dbreg_commit_put_err() != 0) dbreg_bg_loaded(j->view_name, j->zone);      /* (a body of the fill that is in memory only because the store did not take it: nobody waits for it, it goes before the zones that queries use) */
   db_store_commit_end();
   if (cr == DBREG_COMMIT_KEPT) {
     /* (round 3 review L2, rcu-log#2) no verdict on the version and no lack of memory: the zone serves the version of its record, and the version is asked for again (a transient failure of the
@@ -3766,6 +3767,7 @@ static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   db_stamp_t st;
   const bool norec = !db_store_zone_stamp(j->view_name, j->zone, &st, NULL);      /* (inside the commit: the stamp this version is for, also that of a batch's body) */
   if (norec) memset(&st, 0, sizeof(st));
+  if (norec && !j->fetch_id && pe != 0 && cr == 0) dbreg_keep_in_memory(j->view_name, j->zone);      /* (a zone of a batch, from a loader without the store protocol: no scan would ask for it when it has left memory, so it stays until it is written) */
   const int64_t now = dns_mono_ms();
   if (k == g_again.n) {
     const size_t vl = strlen(j->view_name) + 1, zl = strlen(j->zone) + 1;

@@ -1716,6 +1716,7 @@ typedef struct {
   store_meta_t m;
   bool same;
   bool stored;                   /* the record has an image of this zone (another version than this one, unless same) */
+  bool known;                    /* the record has this version already, and no image of it */
   uint16_t cflags;
   uint32_t zid;
 } dir_put_t;
@@ -1737,7 +1738,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
   memcpy(m.digest, digest, STORE_DIGEST_LEN);
   /* the store has this version already (a restart that reads every zone again): nothing to write */
   store_zone_t cur;
-  bool same = false, stored = false;
+  bool same = false, stored = false, known = false;
   uint16_t cflags = 0;
   uint32_t zid = STORE_NONE;
   store_read_lock();
@@ -1752,6 +1753,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
         cur.stamp_gen == m.stamp_gen && cur.stamp_time == m.stamp_time)
       same = true;
     stored = cur.state == STORE_STATE_STORED && (cur.source_id == source_id || cur.source_id == 0);
+    known = cur.state == STORE_STATE_KNOWN && cur.serial == serial && cur.source_id == source_id && memcmp(cur.digest, digest, STORE_DIGEST_LEN) == 0;
     cflags = cur.flags;
   }
   store_read_unlock();
@@ -1760,6 +1762,7 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
   memcpy(&pp->m, &m, sizeof(m));                          /* (a copy of the bytes, the padding too: store_put_ex() compares the meta of a stage with the one of the put by memcmp()) */
   pp->same = same;
   pp->stored = stored;
+  pp->known = known;
   pp->cflags = cflags;
   pp->zid = zid;
   return 0;
@@ -1821,6 +1824,9 @@ static int dir_put_img_locked(const char *view, const char *zone, const zone_ima
   }
   /* the image that is there is the older version: the record says so (a change of the database did already; a body that came without one, or a write of a batch, did not), and a restart asks for the body */
   if (pp.stored && !(cflags & STORE_F_STALE)) (void)store_set_flags(st, pp.zid, STORE_F_STALE, 0);
+  /* a zone that has only its record is served from memory, and may leave it: the record gets the version (no image), as that of a zone that a full store keeps without one, so that the same version read again is
+   * no change of the zone (NOTIFY).  (A disk that does not take that either: the record stays as it was) */
+  if (!pp.stored && !pp.known && pp.zid != STORE_NONE && !(cflags & (STORE_F_NONSTORE | STORE_F_KIND_CHG)) && (r == -EIO || r == -ENOSPC)) (void)store_set_known(st, (uint16_t)vid, name, nlen, &m, NULL);
   note_error(ERRC_IMAGE, "the image of zone", zone, r);
   return r;
 }
