@@ -13,7 +13,7 @@ const TTL_MAX = 2147483647;
 
 // the form of a policy (strings and booleans) -> { body } for POST / PATCH /rr-policies, or { error: field } for the first field that cannot be sent.  An empty max_rr is
 // "no limit" (null); an empty TTL bound is "no limit" as well: 0 and 2147483647, sent explicitly, because a PATCH that leaves a bound out keeps the old one (the form
-// would say "saved" and the policy stay narrower than the form shows), and a POST takes the same values by default.
+// would say "saved" and the policy stay narrower than the form shows; changedFields leaves out only what was not changed), and a POST takes the same values by default.
 export function policyBody(v) {
   const name = String(v.name ?? '').trim();
   if (name === '') return { error: 'name' };
@@ -33,6 +33,10 @@ export function policyBody(v) {
   else body.max_rr = Number(m);
   return { body };
 }
+
+// The fields of `body` that are not as `loaded` has them: what a form sends (R4-16: a field nobody touched would write back what it held when the page was opened, over
+// the change of somebody else).  None: nothing is sent.
+export const changedFields = (body, loaded) => Object.fromEntries(Object.entries(body).filter(([k, v]) => JSON.stringify(v ?? null) !== JSON.stringify(loaded[k] ?? null)));
 
 // is policy `sub` no wider than `sup`?  The rule of perm.js policySubset (types a subset, each flag not more, ttl_min not lower, ttl_max not higher, max_rr not higher,
 // null = no limit).  Used only to offer a domain master the policies it may grant; the service decides.

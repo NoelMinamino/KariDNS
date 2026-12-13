@@ -9,7 +9,7 @@
 // The filter is part of the SQL (store.js), so that a page is never short or empty because rows were dropped after the paging.
 
 import { ApiError, badRequest, forbidden, notFound, conflict } from '../errors.js';
-import { shape, query, LIMIT, CURSOR } from '../validate.js';
+import { shape, query, LIMIT, CURSOR, decodeCursor } from '../validate.js';
 import * as S from '../store.js';
 import { hashPassword } from '../crypto.js';
 import { reply } from '../http.js';
@@ -138,7 +138,7 @@ export async function principalGet(ctx) {
   return out;
 }
 
-// G6: what an administrator does for a user who cannot get in: reset-totp (a lost device: TOTP off, the secret gone, the sessions end; the next login enrols again where
+// G6: what an administrator does for a user who cannot get in: reset-totp (a lost device: TOTP off, the secret gone, the sessions end and the API tokens are revoked; the next login enrols again where
 // require-totp says so) and unlock (the account was locked by failed logins: the count and the lock go, the password stays).  Global masters only (F-15); one's own TOTP
 // is switched off from the account (password and code), not reset by oneself.  The credentials triggers of the database write the audit rows.
 export async function principalCredentials(ctx) {
@@ -160,6 +160,7 @@ export async function principalCredentials(ctx) {
       if (!c.totp_enabled && !c.totp_secret) throw conflict('TOTP is not on for this user', 'totp-disabled');
       await S.setTotp(tx, id, null, false);
       await S.deleteSessionsOf(tx, id);
+      await S.revokeTokensOf(tx, id, ctx.app.now());
     }
     return { p, creds: await S.getCredentials(tx, id) };
   }, { write: true });
@@ -170,7 +171,8 @@ export async function principalCredentials(ctx) {
 
 // G7 (F-16): a global master links a user to an identity at a provider, (issuer, subject), or removes the link.  The subject is what the provider's ID token says in `sub` (the
 // service logs it when a sign-in finds no user, so the administrator can copy it).  The issuer must be one of the configured providers'.  A user has one identity; a pair
-// belongs to one user.  A changed or removed link ends the user's sessions (not the administrator's own): whoever came in through the old identity must not stay in.
+// belongs to one user.  A changed or removed link ends the user's sessions (not the administrator's own) and revokes its API tokens (R4-11, as disabling and a password
+// set by an administrator do): whoever came in through the old identity must not stay in.
 export async function principalOidcPut(ctx) {
   requireGlobal(ctx);
   const id = idParam(ctx);
@@ -188,7 +190,10 @@ export async function principalOidcPut(ctx) {
     if (owner !== null && owner !== id) throw conflict('this identity is linked to another user', 'exists');
     const before = await S.getCredentials(tx, id);
     await S.setOidc(tx, id, body.issuer, body.subject);
-    if (before?.oidc_issuer && (before.oidc_issuer !== body.issuer || before.oidc_subject !== body.subject)) await S.deleteSessionsOf(tx, id, ctx.auth.principal.id === id ? (ctx.auth.idHash ?? null) : null);
+    if (before?.oidc_issuer && (before.oidc_issuer !== body.issuer || before.oidc_subject !== body.subject)) {
+      await S.deleteSessionsOf(tx, id, ctx.auth.principal.id === id ? (ctx.auth.idHash ?? null) : null);
+      await S.revokeTokensOf(tx, id, ctx.app.now());
+    }
     return { p, creds: await S.getCredentials(tx, id) };
   }, { write: true });
   if (!r) throw notFound('no such principal');
@@ -205,6 +210,7 @@ export async function principalOidcDelete(ctx) {
     if (!p) return 'principal';
     if (!(await S.clearOidc(tx, id))) return 'link';
     await S.deleteSessionsOf(tx, id, ctx.auth.principal.id === id ? (ctx.auth.idHash ?? null) : null);
+    await S.revokeTokensOf(tx, id, ctx.app.now());
     return p;
   }, { write: true });
   if (r === 'principal') throw notFound('no such principal');
@@ -289,14 +295,20 @@ async function groupOf(ctx, tx) {
   return g;
 }
 
+const MEMBER_CURSOR = (o) => typeof o?.n === 'string' && o.n.length <= 255;
+
 export async function membersList(ctx) {
+  const q = query(ctx.query, { limit: LIMIT, cursor: CURSOR });
+  const limit = q.limit ?? 100;
+  const after = q.cursor === undefined ? undefined : decodeCursor(q.cursor, MEMBER_CURSOR).n;
   const r = await ctx.db(async (tx) => {
     const reached = await reach(ctx, tx);
     if (!(await canSeePrincipal(tx, reached, idParam(ctx)))) throw notFound('no such principal');       // (a group it does not see: it is not told whether it exists)
     const g = await groupOf(ctx, tx);
-    return { reached, group: g, members: await S.membersOf(tx, g.id) };
+    return { reached, group: g, members: await S.membersOf(tx, g.id, { after, limit }) };
   });
-  return { group: viewIn(r.reached, r.group), members: r.members.map((m) => viewIn(r.reached, m)) };
+  const p = page(r.members, limit, (m) => ({ n: m.name }));
+  return { group: viewIn(r.reached, r.group), members: p.items.map((m) => viewIn(r.reached, m)), next_cursor: p.next_cursor };
 }
 
 // R4-2, R4-10: a member of a group that holds a global_master grant (itself or through the groups it is in, enabled or not) is or may become a global master, as with a

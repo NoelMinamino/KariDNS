@@ -107,7 +107,7 @@ export function policyReason(grants, zone, name, type, ttl) {
   return 'policy';
 }
 
-// Why this RRset of a page is shown but not edited, or null when it can be: 'zone-kind', 'presigned', 'dnssec', 'tagged', 'soa' (edited in its own form), 'no-text' (a
+// Why this RRset of a page is shown but not edited, or null when it can be: 'zone-kind', 'presigned', 'dnssec', 'cut' (the service gave only its first records), 'tagged', 'soa' (edited in its own form), 'no-text' (a
 // record has no text form, G2), 'disabled' (a record is switched off), 'unknown-type', or what policyReason says.  zone: the document of GET .../zones/{zone}; types:
 // the list of GET /version (null when the service did not say).
 export function editReason(rr, zone, types) {
@@ -115,6 +115,7 @@ export function editReason(rr, zone, types) {
   if (zone.presigned && !zone.signer) return 'presigned';
   const type = String(rr.type).toUpperCase();
   if (DNSSEC_TYPES.has(type)) return 'dnssec';
+  if (rr.cut === true) return 'cut';
   if (rr.tagged === true) return 'tagged';
   if (type === 'SOA') return 'soa';
   if (rr.records.some((r) => typeof r.rdata !== 'string')) return 'no-text';

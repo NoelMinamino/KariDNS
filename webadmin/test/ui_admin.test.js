@@ -213,7 +213,7 @@ test('S11: one user: details, the state of its sign-in, unlock and the TOTP rese
   await ui.click(ui.button(/^Reset two-step verification$/));
   await ui.click(ui.button(/^Yes$/));
   assert.deepEqual(sent[1], { action: 'reset-totp' });
-  assert.match(ui.text(), /Two-step verification was reset and the sessions of the user ended\./);
+  assert.match(ui.text(), /Two-step verification was reset, the sessions of the user ended and its tokens were revoked\./);
   assert.equal(ui.button(/^Reset two-step verification$/), null);
   // a refusal of the action
   st.creds = CREDS;
@@ -255,12 +255,16 @@ test('S11: one user: save the details (and the refusals), disable; the own accou
   assert.deepEqual(errorsOf(f), ['Enter a name.']);
   typed(ui, ui.input('name'), 'robert');
   typed(ui, ui.input('display_name'), '');
-  typed(ui, ui.input('email'), '');
   ui.input('disabled').checked = true;
   await ui.submit(f);
-  assert.deepEqual(sent[0], { name: 'robert', display_name: null, email: null, disabled: true });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], { name: 'robert', display_name: null, disabled: true }, 'the address was not changed, so it is not sent (R4-16)');
+  assert.match(ui.text(), /Saved\./);
+  await ui.submit(form(ui, 'input[name=display_name]'));
+  assert.equal(sent.length, 1, 'nothing changed: nothing is sent (R4-16)');
   assert.match(ui.text(), /Saved\./);
   ui.routes['PATCH /principals/2'] = () => problem(409, 'exists');
+  typed(ui, ui.input('name'), 'robert');
   await ui.submit(form(ui, 'input[name=display_name]'));
   assert.deepEqual(errorsOf(ui.root).slice(0, 1), ['An object with this name exists already.']);
   ui.routes['PATCH /principals/2'] = () => problem(400, 'bad-request', { errors: [{ code: 'bad-request', severity: 'error', text: 'bad address', pointer: '/email' }, { code: 'bad-request', severity: 'error', text: 'somewhere else', pointer: '/other' }] });
@@ -307,7 +311,8 @@ test('S11: one group: its members (add by name, remove after a question), the gr
   const sent = [];
   const ui = await bootApp({ routes: base({
     'GET /principals/5': () => reply(200, { principal: G(5, 'ops'), groups: [] }),
-    'GET /principals/5/members': () => reply(200, { group: G(5, 'ops'), members }),
+    // (in two pages: the screen follows next_cursor, R4-21)
+    'GET /principals/5/members': (b, url) => reply(200, /cursor=p2/.test(url) ? { group: G(5, 'ops'), members: members.slice(1), next_cursor: null } : { group: G(5, 'ops'), members: members.slice(0, 1), next_cursor: members.length > 1 ? 'p2' : null }),
     'GET /grants': () => reply(200, { grants: [] }),
     'GET /principals': (b, url) => reply(200, { principals: /prefix=carol/.test(url) ? [U(3, 'Carol')] : [] }),
     'POST /principals/5/members': (b) => { sent.push(b); members.push(U(3, 'Carol')); return reply(201, { member: b.member }); },

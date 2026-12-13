@@ -2,6 +2,8 @@
 // or deleted, with the records as they were when the person loaded them (the precondition, G2).  It lives in memory only: no storage of the browser holds zone
 // data.  It survives a new sign-in of the same person and is dropped for another one (5.3); a warning is given before the page is left while one exists.
 
+import { expectOf } from './zonelib.js';
+
 let seq = 0;
 
 // an entry for the RRset `rr` of a page (name, type, ttl, records with rdata) replaced by `ttl` and `records` (strings)
@@ -11,19 +13,15 @@ export const replaceEntry = (rr, ttl, records, expect) => ({
 // a new RRset: it must not exist yet (`expect` is the empty list)
 export const addEntry = (name, type, ttl, records) => ({ id: `e${++seq}`, op: 'add', name, type, ttl, records: [...records], expect: [], before: [] });
 export const deleteEntry = (rr, expect) => ({ id: `e${++seq}`, op: 'delete', name: rr.name, type: rr.type, ttl: null, records: [], expect, before: expect });
-// the SOA is written with the next serial whatever it holds, so there is no precondition on it (the manual of the API: "the SOA is the exception")
-export const soaEntry = (rr, records) => ({
-  id: `e${++seq}`, op: 'soa', name: rr.name, type: 'SOA', ttl: rr.ttl, records: [...records], expect: null, before: rr.records.map((r) => ({ ttl: r.ttl ?? rr.ttl ?? 0, content: r.rdata ?? r.content })),
-});
+// the SOA is written with the next serial whatever it holds; its precondition is the SOA that was loaded, which the service compares without the serial (R4-17)
+export const soaEntry = (rr, records) => ({ ...replaceEntry(rr, rr.ttl, records, expectOf(rr)), op: 'soa' });
 
 export const entryKey = (e) => `${e.name} ${e.type}`;
 
 // the RRset of the request for an entry
 export function rrsetOf(e) {
   if (e.op === 'delete') return { name: e.name, type: e.type, changetype: 'DELETE', expect: e.expect };
-  const r = { name: e.name, type: e.type, changetype: 'REPLACE', ttl: e.ttl, records: e.records.map((content) => ({ content })) };
-  if (e.expect !== null) r.expect = e.expect;
-  return r;
+  return { name: e.name, type: e.type, changetype: 'REPLACE', ttl: e.ttl, records: e.records.map((content) => ({ content })), expect: e.expect };
 }
 
 // one draft: the entries of one zone
@@ -59,7 +57,7 @@ function createDraft() {
       entries = entries.map((e) => {
         if (e.id !== id) return e;
         const op = e.op === 'add' && cur.length > 0 ? 'replace' : e.op === 'replace' && cur.length === 0 ? 'add' : e.op;
-        return { ...e, op, expect: e.op === 'soa' ? null : cur, before: cur };
+        return { ...e, op, expect: cur, before: cur };
       });
       changed();
     },

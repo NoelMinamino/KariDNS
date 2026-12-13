@@ -58,7 +58,8 @@ export function zoneView(ctx, { params, query }) {
         h('th', { scope: 'row', title: plain(rr.name) }, h('code', null, nameNodes(relName(rr.name, zname), rr.unicode && relName(rr.unicode, info.unicode ?? zname)))),
         h('td', null, render(rr.type)),
         h('td', null, rr.ttl === null ? '-' : String(rr.ttl)),
-        h('td', null, rr.records.map((rec) => h('div', { class: 'rec' }, render(rdataOf(rec)), rec.disabled ? [' ', h('em', null, t('rr.disabled'))] : null))),
+        h('td', null, rr.records.map((rec) => h('div', { class: 'rec' }, render(rdataOf(rec)), rec.disabled ? [' ', h('em', null, t('rr.disabled'))] : null)),
+          rr.cut === true ? h('p', { class: 'notice' }, t('rr.cut', { n: rr.records.length, total: rr.record_count })) : null),
         h('td', null, entry ? h('strong', null, t(OPS[entry.op])) : reasonNode(reason)),
         h('td', { class: 'actions-cell' }, actions, ldnsLink(ctx, rr.name, rr.type)));
     }

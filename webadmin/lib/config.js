@@ -248,6 +248,15 @@ export function reloadAvailable(s) {
   return s.database !== 'sqlite3' || Boolean(s['karictl-config']);
 }
 
+// Behind a proxy on this machine without trusted-proxy every client has the address of the proxy, so all share one login limit and the log names nobody (M8).
+// -> the warning of --check and of the start, or null
+export function proxyWarning(s) {
+  const host = listenHost(s.listen);
+  if (s['trusted-proxy'].length || (host !== null && !isLoopbackHost(host)) || isLoopbackHost(new URL(s['public-origin']).hostname)) return null;
+  return `trusted-proxy is not set, but the service listens on ${s.listen} for ${s['public-origin']}, so through a proxy: every client has the address of the proxy and shares one login limit; `
+    + `set trusted-proxy = ${host === null ? 'local' : host === 'localhost' ? '127.0.0.1' : host}`;
+}
+
 // -> the list of problems (empty when fine)
 export function validate(cfg) {
   const s = cfg.settings;

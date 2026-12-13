@@ -50,6 +50,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
+
       - name: Build and Test FreeBSD pkg inside FreeBSD VM (${{ matrix.release }})
         uses: vmactions/freebsd-vm@v1.4.8
         with:

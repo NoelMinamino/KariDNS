@@ -35,6 +35,8 @@ export class App {
     this.setConfig(config);
     this.pool = new Pool({ limit: config.settings.workers });        // the tools run here: at most `workers` at a time, 64 more may wait
     this.locks = new KeyedLock();                                     // one change set at a time per zone
+    this.exporting = false;                                           // an export runs or is being sent (handlers/zones.js zoneExport: one at a time)
+    this.exportStallMs = 60000;                                       // a client that takes nothing of its export for so long is cut off
     this.sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });       // (the tests replace it)
     this.random = Math.random;
   }

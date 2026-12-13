@@ -568,3 +568,10 @@ test('T-1: a service that cannot ask for a reload (reload_available false): the 
   assert.equal(ticked.input('reload').checked, true);
   assert.doesNotMatch(ticked.text(), /not set up to ask the servers/);
 });
+
+test('R4-21: an RRset of a version that the service cut says so', async () => {
+  const rrsets = [{ name: 'big.example.test.', type: 'A', change: 'add', before: null, after: [{ ttl: 300, content: '192.0.2.1' }], cut: true }, { name: 'www.example.test.', type: 'A', change: 'add', before: null, after: [{ ttl: 300, content: '192.0.2.2' }] }];
+  const ui = await bootApp({ routes: histRoutes({ [`GET ${V}/3`]: () => reply(200, { ...DELTA, rrsets, next_cursor: null }) }), hash: `${ZONE}/versions/3` });
+  const texts = ui.qa('table.diff-table tbody tr').map((r) => /There are too many records to show/.test(r.textContent));
+  assert.deepEqual(texts, [true, false]);
+});

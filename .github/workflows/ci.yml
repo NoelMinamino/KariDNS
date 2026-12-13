@@ -482,6 +482,10 @@ jobs:
           key: ccache-15.1-cov-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-15.1-cov-
 
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
+
       - name: Instrumented build inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1.4.8
         with:
@@ -579,6 +583,10 @@ jobs:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
           restore-keys: freebsd-pkg-15.1-
+
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Part ${{ matrix.shard }}/4 of the suite inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1.4.8
@@ -721,6 +729,10 @@ jobs:
           path: .ci-cache/pkg
           key: freebsd-pkg-15.1-${{ github.run_id }}
           restore-keys: freebsd-pkg-15.1-
+
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       # This step ends in success when it got to the end, so that the copyback (vmactions skips it when the run fails) brings back the report and
       # the gate table also when the gate or the suite failed; the results are in coverage_status.txt and the step "Verdict" fails the job on them.

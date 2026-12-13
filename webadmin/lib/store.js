@@ -98,8 +98,12 @@ export async function groupsOf(tx, id) {
   return rows.map((r) => ({ id: r.id, name: r.name, depth: r.depth, tenant: bool(r.tenant) }));
 }
 
-export async function membersOf(tx, groupId) {
-  return (await tx.all(`SELECT ${PCOLS} FROM ${tx.A}memberships m JOIN ${tx.A}principals p ON p.id = m.member_id WHERE m.group_id = $1 ORDER BY p.name`, [groupId])).map(principal);
+// the members of a group by name, `limit` of them plus one after the name `after` (undefined: the first page)
+export async function membersOf(tx, groupId, { after, limit }) {
+  const q = new Q();
+  const w = [`m.group_id = ${q.add(groupId)}`];
+  if (after !== undefined) w.push(`p.name > ${q.add(after)}`);
+  return (await tx.all(`SELECT ${PCOLS} FROM ${tx.A}memberships m JOIN ${tx.A}principals p ON p.id = m.member_id WHERE ${w.join(' AND ')} ORDER BY p.name LIMIT ${q.add(limit + 1)}`, q.params)).map(principal);
 }
 
 export const addMember = (tx, groupId, memberId) => tx.run(`INSERT INTO ${tx.A}memberships (member_id, group_id) VALUES ($1, $2)`, [memberId, groupId]);
@@ -210,6 +214,8 @@ export async function getIdleTimeout(tx, principalId) {
 export const setIdleTimeout = (tx, principalId, seconds) => tx.run(`INSERT INTO ${tx.A}preferences (principal_id, idle_timeout) VALUES ($1, $2)
   ON CONFLICT (principal_id) DO UPDATE SET idle_timeout = excluded.idle_timeout`, [principalId, seconds]);
 
+// TOTP was switched off in this session: it did no second step that still counts (require-totp is judged at every request from mfa_ok, session.js)
+export const clearSessionMfa = (tx, idHash) => tx.run(`UPDATE ${tx.A}sessions SET mfa_ok = $2 WHERE id_hash = $1`, [idHash, false]);
 export const touchSession = (tx, idHash, nowMs) => tx.run(`UPDATE ${tx.A}sessions SET last_seen = $2 WHERE id_hash = $1`, [idHash, tx.ts(nowMs)]);
 export const deleteSession = (tx, idHash) => tx.run(`DELETE FROM ${tx.A}sessions WHERE id_hash = $1`, [idHash]);
 // (the optional condition is a statement of its own: PostgreSQL cannot tell the type of a parameter that is only compared with NULL)
@@ -446,6 +452,10 @@ export async function getZone(tx, schema, zone) {
 // How RRsets are read (planning 2.2, A-23): by domain_id, the RRsets in (name, type) order after the cursor, `limit` of them plus one to know whether there is more.
 // visibility: null = every row of the zone; else { zone, suffixes: [...] } = the names under these suffixes and the apex SOA / NS (a subdomain master).
 // from: the first owner to list (names >= from, the order of the cursor: an index range, cheap); contains: the owner has this text in it (a scan of the zone, G3)
+// -> { rows, more, cut }: the records of the RRsets in order, at most PAGE_RECORDS (R4-21: the number of RRsets bounds nothing, one RRset can hold a million records): the
+// page ends before an RRset that does not fit.  An RRset larger than that is alone on its page with its first PAGE_RECORDS records, and `cut` = { count, ttl }, the
+// number and the lowest TTL of all its records.
+export const PAGE_RECORDS = 10000;
 export async function listRRsets(tx, schema, domainId, { zone, name, type, visibility, after, limit, from, contains }) {
   const Z = tx.z(schema);
   const q = new Q();
@@ -470,17 +480,38 @@ export async function listRRsets(tx, schema, domainId, { zone, name, type, visib
   }
   // Two statements, not one with the keys as a subquery of a join: PostgreSQL without statistics (a table just filled, before the analyze of autovacuum) planned that join
   // as a nested loop that scanned the whole zone for each of the 501 keys, and row level security tested every row of every scan: 500,000 tests, 2.9 seconds, for a
-  // zone of 1000 records (measured, M5).  Here the keys come first, then the records of those names (one pass over the zone at the worst), and the types that were not
-  // asked for are left out in JavaScript.  The reads of a PostgreSQL transaction share one snapshot (db.js), so the two statements see the same zone.
-  const keys = await tx.all(`SELECT k.name, upper(k.type) AS type FROM ${Z}records k WHERE ${w.join(' AND ')} GROUP BY k.name, upper(k.type) ORDER BY k.name, upper(k.type) LIMIT ${q.add(limit + 1)}`, q.params);
-  if (keys.length === 0) return [];
-  const q2 = new Q();
-  const rows = await tx.all(`SELECT r.id, r.name, upper(r.type) AS type, r.ttl, r.content, r.prio, r.disabled FROM ${Z}records r
-                              WHERE r.domain_id = ${q2.add(domainId)} AND ${q2.list(tx, 'r.name', [...new Set(keys.map((r) => r.name))])}
-                              ORDER BY r.name, upper(r.type), r.id`, q2.params);
-  const wanted = new Set(keys.map((r) => `${r.name}\n${r.type}`));
-  return rows.filter((r) => wanted.has(`${r.name}\n${r.type}`))
-    .map((r) => ({ id: r.id, name: r.name.toLowerCase(), type: r.type, ttl: r.ttl, content: r.content, prio: r.prio, disabled: bool(r.disabled) }));
+  // zone of 1000 records (measured, M5).  Here the keys come first, then the records of those names (one pass over the zone at the worst) under the same conditions, so
+  // that only the types after the last key are read in vain (they are left out in JavaScript).  The reads of a PostgreSQL transaction share one snapshot (db.js), so the
+  // statements see the same zone.
+  const params = [...q.params];
+  const n = q.add(limit + 1);
+  // SQLite: the names of the page first, in the order of the index, so that the scan stops after them; upper(type) is in no index, and grouping by it sorted the whole
+  // zone for each page, with the service standing still meanwhile (R4-9: 0.27 s for 1,000,000 records)
+  const names = tx.dialect === 'sqlite' ? ` AND k.name IN (SELECT DISTINCT k.name FROM records k WHERE ${w.join(' AND ')} ORDER BY k.name LIMIT ${n})` : '';
+  const keys = await tx.all(`SELECT k.name, upper(k.type) AS type FROM ${Z}records k WHERE ${w.join(' AND ')}${names} GROUP BY k.name, upper(k.type) ORDER BY k.name, upper(k.type) LIMIT ${n}`, q.params);
+  if (keys.length === 0) return { rows: [], more: false, cut: null };
+  const keyOf = (r) => `${r.name}\n${r.type}`;
+  const wanted = new Set(keys.slice(0, limit).map(keyOf));
+  q.params = params;
+  w.push(q.list(tx, 'k.name', [...new Set(keys.slice(0, limit).map((r) => r.name))]));
+  const found = await tx.all(`SELECT k.id, k.name, upper(k.type) AS type, k.ttl, k.content, k.prio, k.disabled FROM ${Z}records k WHERE ${w.join(' AND ')}
+                               ORDER BY k.name, upper(k.type), k.id LIMIT ${q.add(PAGE_RECORDS + 1)}`, q.params);
+  let rows = found.filter((r) => wanted.has(keyOf(r)));
+  let more = keys.length > limit;
+  let cut = null;
+  if (rows.length > PAGE_RECORDS) {
+    const last = rows.pop();                                   // (its RRset may go on after the rows that were read)
+    const whole = rows.filter((r) => keyOf(r) !== keyOf(last));
+    if (whole.length > 0) {
+      rows = whole;
+      more = true;
+    } else {
+      const c = await tx.get(`SELECT count(*) AS n, min(k.ttl) AS ttl FROM ${Z}records k WHERE k.domain_id = $1 AND k.name = $2 AND upper(k.type) = $3`, [domainId, last.name, last.type]);
+      cut = { count: Number(c.n), ttl: c.ttl };
+      more = keys.length > 1;
+    }
+  }
+  return { rows: rows.map((r) => ({ id: r.id, name: r.name.toLowerCase(), type: r.type, ttl: r.ttl, content: r.content, prio: r.prio, disabled: bool(r.disabled) })), more, cut };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- audit, servers
@@ -489,7 +520,12 @@ const auditRow = (r, source) => ({
   table: r.table_name, op: r.op, zone: r.zone_name, row_id: r.row_id,
   before: typeof r.before === 'string' ? JSON.parse(r.before) : (r.before ?? null), after: typeof r.after === 'string' ? JSON.parse(r.after) : (r.after ?? null),
 });
-const ACOLS = 'id, at, db_role, principal_id, principal_name, change_set, data_schema, table_name, op, zone_name, row_id, before, after';
+// A before / after of more than AUDIT_ROW_TEXT characters is not read but stands as {"cut": <its length>} (R4-21: a page holds up to 500 rows, and a record up to 64 KiB)
+export const AUDIT_ROW_TEXT = 16384;
+const auditSide = (tx, col) => (tx.dialect === 'pg'
+  ? `CASE WHEN length(${col}::text) > ${AUDIT_ROW_TEXT} THEN jsonb_build_object('cut', length(${col}::text)) ELSE ${col} END AS ${col}`
+  : `CASE WHEN length(${col}) > ${AUDIT_ROW_TEXT} THEN json_object('cut', length(${col})) ELSE ${col} END AS ${col}`);
+const ACOLS = (tx) => `id, at, db_role, principal_id, principal_name, change_set, data_schema, table_name, op, zone_name, row_id, ${auditSide(tx, 'before')}, ${auditSide(tx, 'after')}`;
 
 // The audit rows, newest first.  PostgreSQL: the one table karidns_auth.audit_log (row level security shows each principal its own).  SQLite3: the log of the
 // zone file (source 'zone') and the log of the auth file (source 'auth'), merged; the order is (at, source, id) and the cursor { at, rank, id } continues it.
@@ -516,7 +552,7 @@ export async function listAudit(tx, f, after, limit) {
       else if (rank > after.rank) w.push(`at <= ${at}`);              // ... those that come later are after it
       else w.push(`(at < ${at} OR (at = ${at} AND id < ${q.add(after.id)}))`);
     }
-    const rows = await tx.all(`SELECT ${ACOLS} FROM ${table} WHERE ${w.join(' AND ')} ORDER BY ${tx.dialect === 'pg' ? 'id' : 'at'} DESC, id DESC LIMIT ${q.add(limit + 1)}`, q.params);
+    const rows = await tx.all(`SELECT ${ACOLS(tx)} FROM ${table} WHERE ${w.join(' AND ')} ORDER BY ${tx.dialect === 'pg' ? 'id' : 'at'} DESC, id DESC LIMIT ${q.add(limit + 1)}`, q.params);
     out = out.concat(rows.map((r) => ({ ...auditRow(r, source === 'pg' ? 'audit' : source), rank })));
   }
   if (tx.dialect !== 'pg') out.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.rank - b.rank || b.id - a.id));
@@ -818,7 +854,11 @@ export async function headState(tx, schema, domainId) {
   return { head: Number(r?.n ?? 0), gen: Number(r?.g ?? 0) };
 }
 
-// the delta of one version, `limit` + 1 RRsets after the cursor { name, type }, in (owner, type) order: [{ owner, type, before, after }] (the lines are LF separated text)
+// the delta of one version, up to `limit` RRsets after the cursor { name, type }, in (owner, type) order: { rows: [{ owner, type, before, after }], more } (the lines are LF
+// separated text).  A page holds at most PAGE_TEXT characters of them (R4-21): it ends before an RRset that does not fit, and one larger than that is alone on its page
+// with the first lines of each side (`cut`: true).
+export const PAGE_TEXT = 8 << 20;
+const wholeLines = (text) => (text !== null && text.length >= PAGE_TEXT / 2 ? text.slice(0, text.lastIndexOf('\n')) : text);
 export async function versionRRsets(tx, schema, versionId, { zone, visibility, after, limit }) {
   const Z = tx.z(schema);
   const q = new Q();
@@ -827,18 +867,30 @@ export async function versionRRsets(tx, schema, versionId, { zone, visibility, a
     const an = q.add(after.name);              // (`owner >= after` is redundant and lets the primary key (version_id, owner, type) start at the cursor, as in listRRsets)
     w.push(`r.owner >= ${an}`, `(r.owner > ${an} OR (r.owner = ${an} AND r.type > ${q.add(after.type)}))`);
   }
-  return tx.all(`SELECT r.owner, r.type, r.before, r.after FROM ${Z}karidns_zone_version_rrsets r WHERE ${w.join(' AND ')} ORDER BY r.owner, r.type LIMIT ${q.add(limit + 1)}`, q.params);
+  const params = [...q.params];
+  const sizes = await tx.all(`SELECT r.owner, r.type, coalesce(length(r.before), 0) + coalesce(length(r.after), 0) AS size FROM ${Z}karidns_zone_version_rrsets r
+                               WHERE ${w.join(' AND ')} ORDER BY r.owner, r.type LIMIT ${q.add(limit + 1)}`, q.params);
+  if (sizes.length === 0) return { rows: [], more: false };
+  const cut = Number(sizes[0].size) > PAGE_TEXT;
+  let n = 1;
+  for (let sum = Number(sizes[0].size); n < Math.min(sizes.length, limit) && (sum += Number(sizes[n].size)) <= PAGE_TEXT;) n++;
+  q.params = params;
+  const side = (col) => (cut ? `substr(r.${col}, 1, ${PAGE_TEXT / 2}) AS ${col}` : `r.${col}`);
+  const rows = await tx.all(`SELECT r.owner, r.type, ${side('before')}, ${side('after')} FROM ${Z}karidns_zone_version_rrsets r WHERE ${w.join(' AND ')} ORDER BY r.owner, r.type LIMIT ${q.add(n)}`, q.params);
+  if (cut) rows[0] = { ...rows[0], before: wholeLines(rows[0].before), after: wholeLines(rows[0].after), cut };
+  return { rows, more: sizes.length > n };
 }
 
-// How many RRset rows the versions in (from, to] hold that the principal sees (to undefined: up to the newest): the size of a fold, checked before it is read
+// How many RRset rows the versions in (from, to] hold that the principal sees (to undefined: up to the newest), and the characters of their records: the size of a fold,
+// checked before it is read
 export async function versionRowCount(tx, schema, domainId, from, to, { zone, visibility }) {
   const Z = tx.z(schema);
   const q = new Q();
   const w = [`v.domain_id = ${q.add(domainId)}`, `v.version > ${q.add(from)}`];
   if (to !== undefined) w.push(`v.version <= ${q.add(to)}`);
-  const r = await tx.get(`SELECT count(*) AS n FROM ${Z}karidns_zone_version_rrsets r JOIN ${Z}karidns_zone_versions v ON v.id = r.version_id
+  const r = await tx.get(`SELECT count(*) AS n, sum(coalesce(length(r.before), 0) + coalesce(length(r.after), 0)) AS size FROM ${Z}karidns_zone_version_rrsets r JOIN ${Z}karidns_zone_versions v ON v.id = r.version_id
                            WHERE ${w.join(' AND ')} AND ${visCond(q, 'r.owner', 'r.type', visibility && { ...visibility, zone })}`, q.params);
-  return Number(r.n);
+  return { rows: Number(r.n), text: Number(r.size) };
 }
 
 // The versions in (from, to] with their RRset rows, in the order the history happened: -> { headers: [{ version, delta_complete }], rows: [{ version, owner, type,

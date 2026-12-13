@@ -12,7 +12,8 @@ listen = 127.0.0.1:8053
 # The origin a browser sees.  An unsafe request that carries a cookie must send exactly this Origin.
 public-origin = https://dns.example.test
 # The addresses of the reverse proxies (`local` for a proxy on the UNIX socket of `listen`); only from them is X-Forwarded-For believed (the rate limits and the log use the client's address).
-# trusted-proxy = 127.0.0.1, ::1
+# The proxy must add the client's address to that header.  Without this line every client has the address of the proxy and shares one login limit (--check warns).
+trusted-proxy = 127.0.0.1, ::1
 
 # --- the database (one of the two) -----------------------------------------------------------------------------------------------------
 database = pg

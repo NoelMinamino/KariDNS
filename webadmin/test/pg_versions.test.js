@@ -54,13 +54,14 @@ test('versions: the list, one version, the delta, the sizes; a subdomain master\
   await S.versionRRsets(d, 's', 7, { zone: 'example.test', visibility: null, after: { name: 'b.example.test', type: 'A' }, limit: 100 });
   assert.match(d.log[0][0], /FROM "s"\.karidns_zone_version_rrsets r WHERE r\.version_id = \$1 AND 1 = 1 AND r\.owner >= \$2 AND \(r\.owner > \$2 OR \(r\.owner = \$2 AND r\.type > \$3\)\) ORDER BY r\.owner, r\.type LIMIT \$4/);
   assert.deepEqual(d.log[0][1], [7, 'b.example.test', 'A', 101]);
-  await S.versionRRsets(d, 's', 7, { zone: 'example.test', visibility: null, limit: 5 });
-  assert.deepEqual(d.log[1][1], [7, 6]);
+  const d2 = fakeTx([[/AS size/, [{ owner: 'a.t', type: 'A', size: '20' }, { owner: 'b.t', type: 'A', size: '20' }, { owner: 'c.t', type: 'A', size: String(S.PAGE_TEXT) }]],
+    [/r\.before, r\.after/, [{ owner: 'a.t', type: 'A', before: null, after: 'x' }, { owner: 'b.t', type: 'A', before: null, after: 'y' }]]]);
+  assert.deepEqual([(await S.versionRRsets(d2, 's', 7, { zone: 'example.test', visibility: null, limit: 5 })).more, d2.log.map((l) => l[1])], [true, [[7, 6], [7, 2]]], 'the sizes first, then the RRsets that fit');
   // a range
-  const c = fakeTx([[/count\(\*\) AS n/, [{ n: 12 }]], [/SELECT v\.version, v\.delta_complete/, [{ version: 2, delta_complete: true }, { version: 3, delta_complete: false }]],
+  const c = fakeTx([[/count\(\*\) AS n/, [{ n: 12, size: '345' }]], [/SELECT v\.version, v\.delta_complete/, [{ version: 2, delta_complete: true }, { version: 3, delta_complete: false }]],
     [/SELECT v\.version, r\.owner/, [{ version: 2, owner: 'a.t', type: 'A', before: null, after: '300 A 192.0.2.1' }]]]);
-  assert.equal(await S.versionRowCount(c, 's', 8, 1, undefined, { zone: 'example.test', visibility: null }), 12);
-  assert.equal(await S.versionRowCount(c, 's', 8, 1, 3, { zone: 'example.test', visibility: null }), 12);
+  assert.deepEqual(await S.versionRowCount(c, 's', 8, 1, undefined, { zone: 'example.test', visibility: null }), { rows: 12, text: 345 });
+  assert.deepEqual(await S.versionRowCount(c, 's', 8, 1, 3, { zone: 'example.test', visibility: null }), { rows: 12, text: 345 });
   assert.match(c.log[0][0], /JOIN "s"\.karidns_zone_versions v ON v\.id = r\.version_id WHERE v\.domain_id = \$1 AND v\.version > \$2 AND 1 = 1$/);
   assert.match(c.log[1][0], /v\.version > \$2 AND v\.version <= \$3 AND 1 = 1$/);
   const b = await S.versionsBetween(c, 's', 8, 1, 3, { zone: 'example.test', visibility: null });

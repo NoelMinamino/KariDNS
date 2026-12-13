@@ -189,7 +189,7 @@ test('S11: link an identity: the provider, the subject, the refusals; remove it 
   const card = findAll(ui.root, (e) => e.tagName === 'SECTION' && e.getAttribute('aria-labelledby') === 'oi-title')[0];
   assert.match(card.textContent, /ProviderCorp ID/);
   assert.match(card.textContent, /Subjectab12/);
-  assert.match(card.textContent, /Linking another identity signs the user out\./);
+  assert.match(card.textContent, /Linking another identity signs the user out and revokes its tokens\./);
   await ui.click(byText(card, 'button', /^Remove the link$/));
   assert.equal(sent.filter((s) => s[0] === 'DELETE').length, 0, 'asked first');
   await ui.click(byText(card, 'button', /^Yes$/));
