@@ -385,3 +385,41 @@ test('M9: the code at the sign-in has a limit per account, from whatever address
     await d.close();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- L16
+test('L16: a subdomain master gets no totals of the zone, and no name outside his part in a message; a domain master gets both', async () => {
+  const messages = [
+    { severity: 'warning', code: 'zone.target.no-address', text: "In-bailiwick MX target 'Mx9.Example.test.' has no A/AAAA record in zone 'example.test.'", line: null },
+    { severity: 'warning', code: 'zone.x', text: 'x.sub.example.test.: see (hidden.example.test.), notsub.example.test and other.example', line: null },
+  ];
+  let fail = false;
+  const { run } = makeRun((call) => exit(fail ? 1 : 0, { stdout: JSON.stringify(fail ? { messages: messages.map((m) => ({ ...m, severity: 'error' })) } : { messages, apply: {
+    zone: 'example.test.', dry_run: call.argv.includes('--dry-run'), committed: !call.argv.includes('--dry-run'), version: 1, generation: 7, generation_after: 8, serial: { before: 10, after: 11 }, records_before: 4711, records_after: 4712,
+    diff: [{ owner: 'x.sub.example.test.', type: 'A', change: 'add', before: null, after: ['300 A 192.0.2.1'] }] } }) }));
+  const d = await deploy({ run });
+  try {
+    await cast(d);
+    const body = { rrsets: [{ name: 'x.sub.example.test', type: 'A', changetype: 'REPLACE', ttl: 300, records: [{ content: '192.0.2.1' }] }] };
+    const path = '/datasets/main/zones/example.test/rrsets';
+    const sub = d.as(await d.login('sub', 'sub password 12345'));
+    const dom = d.as(await d.login('dom', DOM_PW));
+    const hidden = ["In-bailiwick MX target '(a name outside your part of the zone)' has no A/AAAA record in zone 'example.test.'",
+      'x.sub.example.test.: see (a name outside your part of the zone)), (a name outside your part of the zone) and other.example'];
+    for (const dry of [true, false]) {
+      const s = await sub('PATCH', path, { body: { ...body, dry_run: dry } });
+      assert.equal(s.status, 200, s.text);
+      assert.equal('records' in s.body, false);
+      assert.deepEqual(s.body.serial, { before: 10, after: 11 }, 'the apex SOA is for him');
+      assert.deepEqual(s.body.messages.map((m) => m.text), hidden);
+      assert.doesNotMatch(s.text, /4711|mx9|hidden\.|notsub/i);
+      const m = await dom('PATCH', path, { body: { ...body, dry_run: dry } });
+      assert.deepEqual(m.body.records, { before: 4711, after: 4712 });
+      assert.deepEqual(m.body.messages.map((x) => x.text), messages.map((x) => x.text));
+    }
+    fail = true;
+    const s = await sub('PATCH', path, { body });
+    assert.deepEqual([s.status, type(s), s.body.errors.map((m) => m.text)], [422, 'zone-checks-failed', hidden]);
+  } finally {
+    await d.close();
+  }
+});

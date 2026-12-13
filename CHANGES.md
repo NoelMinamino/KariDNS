@@ -20,6 +20,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
   - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
     first 10,000, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
+  - The answer to a change of a subdomain master has no `records`, and its messages do not name what is outside his part of the zone.
   - An `expect` on the SOA never matched; it is compared without its serial now, so a client can say which SOA its change is based on.
   - `GET .../export` is made one at a time by the service: another request meanwhile is 503 `busy` with `Retry-After`.
   - `GET /principals/{id}/members` comes in pages (`limit`, default 100, `cursor`, `next_cursor`) as the other lists. A `before` / `after` of `GET /audit` of more than 16384
@@ -287,6 +288,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   batch without a pause, so requests, timers and SIGTERM waited until the end. They come between the batches now, and a stop of the WebAdmin ends the pruning after the batch that runs.
 - **WebAdmin on SQLite3: every page of a big zone's records held up the whole service** (#TBD, review of 2026-12-11, R4-9): the names of a page were found by sorting the whole zone, 0.27 seconds
   a page for 1,000,000 records in memory, and nothing else was answered meanwhile. The scan stops at the end of the page now (about 1 ms).
+- **WebAdmin: a subdomain master was told of the rest of the zone** (#TBD, review of 2026-12-13, L16): the answer to a change held the number of all records of the zone, and a message of the zone checks could name
+  records outside his part. The totals are left out and the names are hidden for a principal who has only subdomain grants on the zone.
 - **WebAdmin: nothing said that `trusted-proxy` is missing** (#TBD, review of 2026-12-13, M8): behind a proxy without it every client has the address of the proxy, so all share one login limit and anybody can use it
   up. The line is active in the sample file now, and `--check` and the start warn. Nothing is refused.
 - **WebAdmin: the second-factor code at the sign-in had no limit per account** (#TBD, review of 2026-12-13, M9): its tries were counted per address only. They have the limit per account now that the code check
