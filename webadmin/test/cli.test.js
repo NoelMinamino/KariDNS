@@ -540,6 +540,20 @@ test('the server: audit-retention prunes the audit log in batches at the sweep, 
   assert.ok(f.log.lines.includes('info audit: deleted 20005 log rows older than 30 days'), f.log.lines.join('|'));
 });
 
+test('R4-22: the server: a long prune of the audit log gives way between its batches: a timer runs meanwhile, and a stop ends it after the batch that runs', async () => {
+  const f = fakes({ loadConfig: () => parseConfig(`${confText('/var/db/x')}\naudit-retention = 30\n`) });
+  let batches = 0;
+  f.deps.openBackend = async () => ({
+    dialect: 'pg',
+    tx: async (o, fn) => fn({ dialect: 'pg', get: async (sql) => ({ n: sql.includes('prune_audit') ? (batches++, 10000) : 0 }) }),        // (never a short batch: 1000 of them)
+    close: async () => {},
+  });
+  const listen = f.deps.listen;
+  f.deps.listen = async (...a) => { setTimeout(() => f.proc.emit('SIGTERM'), 0); return listen(...a); };
+  assert.equal(await main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps }), 0);
+  assert.ok(batches >= 1 && batches < 1000, `${batches} batches before the stop was seen`);
+});
+
 test('the server: the providers of the [oidc] sections are set up at the start (their documents asked for at once) and again at SIGHUP, which a bad secret file does not change', async () => {
   const prov = (secret) => [{ name: 'gone', issuer: 'http://127.0.0.1:1', clientId: 'c', clientSecret: secret, scopes: ['openid'], label: 'Gone', mfa: 'totp' }];
   let reads = 0;

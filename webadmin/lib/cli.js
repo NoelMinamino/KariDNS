@@ -180,6 +180,7 @@ export async function main(argv, io = {}) {
   }
   // expired sessions: on SQLite3 there is no row level security, so the API deletes them all at the start and every hour; on PostgreSQL the API role sees the rows of its
   // own principal only, so a SECURITY DEFINER function does it (karidns_auth.sweep_expired()), and a principal also deletes its own at its login
+  let stopping = false;
   const sweep = () => {
     if (backend.dialect === 'sqlite') {
       app.background(() => backend.tx({ write: true }, async (tx) => {
@@ -193,10 +194,11 @@ export async function main(argv, io = {}) {
     if (days > 0) {
       app.background(async () => {
         let total = 0;
-        for (let i = 0; i < 1000; i++) {                       // (10 million rows an hour at the most; the rest is for the next sweep)
+        for (let i = 0; i < 1000 && !stopping; i++) {          // (10 million rows an hour at the most; the rest is for the next sweep)
           const n = await backend.tx({ write: true }, (tx) => S.pruneAudit(tx, days, app.now()));
           total += n;
           if (n < S.AUDIT_PRUNE_BATCH) break;
+          await new Promise(setImmediate);                     // (requests, timers and signals between the batches: SQLite never waits, R4-22)
         }
         if (total > 0) log.info(`audit: deleted ${total} log rows older than ${days} days`);
       });
@@ -205,7 +207,7 @@ export async function main(argv, io = {}) {
   sweep();
   const timer = setInterval(sweep, 3600000);
   timer.unref();
-  const onTerm = () => { log.info('stopping'); resolveDone(0); };
+  const onTerm = () => { log.info('stopping'); stopping = true; resolveDone(0); };
   const onHup = () => {
     try {
       const read = d.loadConfig(opts.config);

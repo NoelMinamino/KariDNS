@@ -417,6 +417,23 @@ test('the change loop reads again at once after a full batch, and waits after th
   assert.ok(waits >= reads - 2 && waits <= reads - 1, `${waits} waits for ${reads} reads`);
 });
 
+test('R4-22: a long change log (full batches, read without a wait) lets timers run between the batches, so that a stop is seen', async () => {
+  const m = make();
+  let reads = 0;
+  m.db.waitForChange = () => new Promise((r) => { setTimeout(r, 5); });
+  let timerRan;
+  const at = new Promise((resolve) => { timerRan = resolve; });
+  m.db.changesSince = async () => {
+    if (reads++ === 0) setTimeout(() => timerRan(reads), 0);
+    return { rows: [], cursor: 'c1', gap: false, more: reads < 2000 };
+  };
+  m.d.cursor = 'c0';
+  m.d.loops.push(m.d.changeLoop());
+  const seen = await at;
+  await m.d.stop();
+  assert.ok(seen < 2000, `the timer ran after ${seen} of 2000 batches`);
+});
+
 test('the main loop survives a failing scheduler pass', async () => {
   const m = make();
   m.db.dueZones = async () => { throw new Error('select failed'); };

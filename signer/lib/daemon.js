@@ -159,7 +159,8 @@ export class Daemon {
     let more = false;
     while (!this.stopping) {
       try {
-        if (!more) await this.db.waitForChange(this.changePollMs);
+        if (more) await new Promise(setImmediate);             // (timers and signals between the batches: SQLite never waits, R4-22)
+        else await this.db.waitForChange(this.changePollMs);
         if (this.stopping) break;
         more = await this.ingest();
       } catch (e) {
