@@ -4335,7 +4335,10 @@ static struct { uint64_t *w; size_t nw; uint32_t n; bool all; } g_rec_lost;     
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t dbreg_test_rec_told_max;
 _Atomic int dbreg_test_rec_told_nomem;
-#define REC_TOLD_NOMEM() (atomic_load_explicit(&dbreg_test_rec_told_nomem, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&dbreg_test_rec_told_nomem, 1, memory_order_relaxed) > 0)
+/* (a function in both builds, not a macro: the functions that call it are then the same code for the coverage) */
+static bool rec_told_nomem(void) {
+    return atomic_load_explicit(&dbreg_test_rec_told_nomem, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&dbreg_test_rec_told_nomem, 1, memory_order_relaxed) > 0;
+}
 void dbreg_test_rec_told(uint32_t *rows, uint32_t *lost) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     *rows = g_rec_told.n;
@@ -4343,7 +4346,7 @@ void dbreg_test_rec_told(uint32_t *rows, uint32_t *lost) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
 #else
-#define REC_TOLD_NOMEM() false
+static inline bool rec_told_nomem(void) { return false; }
 #endif
 static uint32_t rec_told_max(void) {
 #ifdef KARIDNS_UNIT_TEST
@@ -4361,7 +4364,7 @@ static void rec_lost_set_locked(uint32_t zid) {
     if (i >= g_rec_lost.nw) {
         size_t nw = g_rec_lost.nw ? g_rec_lost.nw : 128;
         while (nw <= i) nw *= 2;
-        uint64_t *const w = REC_TOLD_NOMEM() ? NULL : realloc(g_rec_lost.w, nw * sizeof(*w));
+        uint64_t *const w = rec_told_nomem() ? NULL : realloc(g_rec_lost.w, nw * sizeof(*w));
         if (!w) {
             g_rec_lost.all = true;
             return;
@@ -4403,7 +4406,7 @@ static void rec_told_set_locked(uint32_t zid, uint32_t hash, uint32_t rec, uint3
         bool room = g_rec_told.n < rec_told_max();
         if (room && (g_rec_told.n + 1) * 2 > g_rec_told.cap) {
             const uint32_t oc = g_rec_told.cap, nc = oc ? oc * 2 : 64;
-            rec_told_t *const ot = g_rec_told.t, *const nt = REC_TOLD_NOMEM() ? NULL : calloc(nc, sizeof(*nt));
+            rec_told_t *const ot = g_rec_told.t, *const nt = rec_told_nomem() ? NULL : calloc(nc, sizeof(*nt));
             room = nt != NULL;
             if (nt) {
                 g_rec_told.t = nt;
