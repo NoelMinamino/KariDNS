@@ -1477,6 +1477,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **tinydns data / PowerDNS rows**, external audit of 2026-12 (#415): a tinydns record is never made with a NULL string when the arena is full (the parse fails); numbers
   are read over their length; an escaped dot (`a\.b`) is no label border in the occlusion, empty-non-terminal and NSEC `ordername` code of a presigned zone, and a NUL octet in a
   LUA string is `\000` in its row, not the end of the code.
+- **A NOTIFY that came during a transfer of the zone was lost** (#TBD): the secondary answered it, and forgot it when it saw that a transfer was running. When the primary had changed
+  again after that transfer began, the secondary served the older version until the next refresh time (hours, or a day). The request is now kept and served right after the
+  transfer, as BIND does. The same holds for `karictl retransfer` and for `karictl reload <zone>` of a secondary: the command was lost when the running transfer installed
+  its version, or it kept that version out of the stored copy. It now starts from the beginning when the transfer is over.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

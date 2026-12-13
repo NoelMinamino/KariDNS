@@ -537,6 +537,7 @@ struct zone_x_s {
   /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):
    * the first refresh asks for the whole zone and takes it whatever its serial, smaller or equal too (the masters' serials are not the primary's lineage); cleared by that transfer */
   _Atomic bool xfr_take_any_serial;
+  _Atomic bool xfr_retransfer;                  /* karictl retransfer: the next refresh starts from serial 0 (zone_retransfer_ask(); taken by the tick) */
   /* 0.7 (the unlogged first fill of the store): the store write of the last refresh was put off while the fill ended (XFR_OUT_* of it, 0: none) and the time of that attempt; the restore
    * thread's next pass writes it once the end is on disk (dns_xfr_store.c) */
   _Atomic int xfr_store_retry;

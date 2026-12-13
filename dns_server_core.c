@@ -6921,6 +6921,14 @@ STATIC_TEST void ctrl_rollback_zone(int cfd, zone_db_entry_t *e, const zone_conf
   (void)ctl_send_all(cfd, reply, snprintf_len(rl, sizeof(reply)));
 }
 
+/* karictl retransfer, reload of a secondary: the next refresh takes the whole zone whatever its serial.  The tick sets the serial to 0 when it starts that refresh, not here: a
+ * transfer that runs now installs its version with its own serial, which would undo it, and its stored copy is made by that serial (dns_xfr_store.c pin_active()) */
+static void zone_retransfer_ask(zone_db_entry_t *e) {
+  zone_x_t *x = zone_x_need(e);
+  if (x) atomic_store_explicit(&x->xfr_retransfer, true, memory_order_release);
+  atomic_store_explicit(&e->refresh_now, true, memory_order_release);
+}
+
 /* D17-2 / B6a: a command about a zone that is not in karidns.conf, which may be a zone of the database.  Returns true
  * when it was answered (or the client was parked), false when there is no such DB zone ("zone not found").  The registry
  * is looked at without any wait for the loader; `reload` hands the request to the ingest thread and parks the client. */
@@ -7101,8 +7109,7 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
   zone_db_entry_t *re = rsnap ? dbreg_snapshot_entry(rsnap, zi->view, zone) : NULL;
   if (re && re->is_secondary) {
     syslog(LOG_NOTICE, "[Control] Received retransfer command for zone: %s (database zone, view %s)", zone, zi->view);
-    atomic_store_explicit(&re->serial, 0, memory_order_release);
-    atomic_store_explicit(&re->refresh_now, true, memory_order_release);
+    zone_retransfer_ask(re);
     (void)ctl_send_all(cfd, "OK\n", 3);
   } else {
     static const char msg[] = "ERROR zone is a primary zone from the database; read it again with 'karictl reload <zone>'\n";
@@ -8033,8 +8040,7 @@ void *control_thread_func(void *arg) {
                     }
                   } else if (lr.zcfg->type && (strcasecmp(lr.zcfg->type, "slave") == 0 || strcasecmp(lr.zcfg->type, "secondary") == 0)) {
                     syslog(LOG_NOTICE, "[Control] Triggering retransfer for slave zone %s on reload", lr.zcfg->domain);
-                    atomic_store_explicit(&lr.entry->serial, 0, memory_order_release);
-                    atomic_store_explicit(&lr.entry->refresh_now, true, memory_order_release);
+                    zone_retransfer_ask(lr.entry);
                     (void)ctl_send_all(cfd, "OK reloaded (slave)\n", 20);
                   } else if (lr.zcfg->type && strcasecmp(lr.zcfg->type, "program") == 0 && lr.view_name) {
                     /* 0.6.2: a reload of this one zone (plug_backend_reconfigure_zone()): a new plugin when its program settings in the active
@@ -8485,8 +8491,7 @@ void *control_thread_func(void *arg) {
                 (void)ctl_send_all(cfd, "ERROR zone is not a secondary\n", 30);
               } else if (lr.entry) {
                 syslog(LOG_NOTICE, "[Control] Received retransfer command for zone: %s", canon_arg);
-                atomic_store_explicit(&lr.entry->serial, 0, memory_order_release);
-                atomic_store_explicit(&lr.entry->refresh_now, true, memory_order_release);
+                zone_retransfer_ask(lr.entry);
                 (void)ctl_send_all(cfd, "OK\n", 3);
               } else {
                 (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
@@ -8746,7 +8751,8 @@ void *control_thread_func(void *arg) {
                         /* 0.7 (D9): `[Zone] secondary-expired:` lines with stable event tokens (expired, still-expired, stale-limit, refreshed, summary) instead of the free-form line */
                         xfr_expiry_entry(entry, active, now);
 
-                        bool force = atomic_exchange_explicit(&entry->refresh_now, false, memory_order_acquire);
+                        /* a request (a NOTIFY, karictl retransfer) that comes while a transfer runs stays set until the refresh after it takes it (BIND: DNS_ZONEFLG_NEEDREFRESH) */
+                        const bool force = atomic_load_explicit(&entry->refresh_now, memory_order_acquire);
                         time_t entry_next_check = atomic_load_explicit(&entry->next_check, memory_order_acquire);
                         if (force || entry_next_check == 0 || (entry_next_check > 0 && now >= entry_next_check)) {
                             bool expected = false;
@@ -8762,9 +8768,11 @@ void *control_thread_func(void *arg) {
                                 }
                                 if (!admitted) {
                                     atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
-                                    if (force) atomic_store_explicit(&entry->refresh_now, true, memory_order_release);
                                     continue;
                                 }
+                                (void)atomic_exchange_explicit(&entry->refresh_now, false, memory_order_acquire);   /* taken: what is asked from here on is another refresh */
+                                zone_x_t *const rtx = zone_x(entry);
+                                if (rtx && atomic_exchange_explicit(&rtx->xfr_retransfer, false, memory_order_acquire)) atomic_store_explicit(&entry->serial, 0, memory_order_release);
                                 uint32_t retry = atomic_load_explicit(&entry->retry, memory_order_acquire);
                                 atomic_store_explicit(&entry->next_check, now + (retry ? retry : 60), memory_order_release);
 
