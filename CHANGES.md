@@ -1487,6 +1487,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   `tcp-idle-timeout` for each answer, then the connection is reset. An answer that is taken at once (nearly all of them) is sent as before. Zone transfers have a thread each and are not changed.
 - **A query with thousands of questions was read to its end before it was refused** (#TBD): more than one question is a FORMERR (RFC 9619), but all of them were read and compared first.
   With more than 64 questions KariDNS now answers FORMERR at once, without the questions. Up to 64 it answers as BIND does, as before.
+- **An answer could hold a name that points to itself** (#TBD): when the RRset of an extra type (MQTYPE) or a referral did not fit and was taken out of the answer, the table of the name
+  compression kept the names of that part, and what was written there next could point to one of them, for example the SOA of a NODATA answer. Only names that are part of the
+  answer are pointed to now.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

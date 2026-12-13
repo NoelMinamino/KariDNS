@@ -7645,6 +7645,37 @@ static void test_name_exists_up_random(void) {
     printf("  -> the same as from the owners one by one (%u walks shortened, %u empty non-terminals, %u names hidden from the client, %u out of the zone).\n", skipped, ents, hidden, nonzone);
 }
 
+/* RFC 10029: an extra type that does not fit is taken back, and the SOA of the NODATA answer is written over it: its names point to names of the answer only */
+static void test_mqtype_rollback_names(void) {
+    printf("[TEST] Query Engine: the names after an extra type that was taken back...\n");
+    char text[4096];
+    size_t tl = (size_t)snprintf(text, sizeof(text), "$TTL 300\n@ IN SOA b.a.a h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nn IN MX 10 a\n");
+    for (int i = 0; i < 40; i++) tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "n IN MX 10 long-label-number-%d.example.\n", i);
+    snprintf(text + tl, sizeof(text) - tl, "n IN MX 10 a\n");      /* (whichever end of the RRset is written first) */
+    gr_setup("z.test.", text);
+    static compress_ctx_t comp;
+    compress_ctx_init(&comp);
+    compress_ctx_init_packet(&comp);
+    const uint16_t types[2] = { 1, 15 };
+    zone_db_entry_t *ep = &g_gr.entry;
+    zone_version_t *cz = &g_gr.arena.ver;
+    uint8_t res[512] = { 0 }, scope = 0;
+    uint16_t off = DNS_HEADER_SIZE, an = 0, ns = 0, ar = 0;
+    assert(compress_name(res, &off, (const uint8_t *)"\1n\1z\4test", &comp, sizeof(res)) == 0);      /* the question */
+    off += 4;
+    size_t p = off, next;
+    resolve_name("n.z.test.", 1, types, 2, &ep, &cz, res, sizeof(res), &off, &comp, &an, &ns, &ar, true, false, 0, false, NULL, NULL,
+                 "127.0.0.1", NULL, false, NULL, 0, 0, &scope);
+    assert(an == 0 && ns == 1);                                /* no A, the MX RRset did not fit: the SOA */
+    char name[DNS_NAME_TEXT_SIZE];
+    assert(expand_wire_name_to_buffer(res, off, p, &next, name, sizeof(name)) > 0 && strcmp(name, "z.test.") == 0);
+    assert(res[next] == 0 && res[next + 1] == 6);
+    const int n = expand_wire_name_to_buffer(res, off, next + 10, &next, name, sizeof(name));
+    printf("  MNAME of the SOA: %s\n", n > 0 ? name : "(not a name)");
+    assert(n > 0 && strcmp(name, "b.a.a.z.test.") == 0);
+    zone_arena_destroy(&g_gr.arena);
+}
+
 /* The time of one answer to qname MX + AAAA + TXT (RFC 10029 extra types), the best of several runs, ns */
 static uint64_t deep_name_ns(const char *qname, int *rcode) {
     static compress_ctx_t comp;
@@ -12839,6 +12870,7 @@ int main(void) {
     test_query_engine_feature_case_185();
     test_name_exists_up_random();
     test_deep_name_cost();
+    test_mqtype_rollback_names();
     test_query_engine_feature_case_186();
     test_query_engine_feature_case_187();
     test_query_engine_feature_case_188();

@@ -896,6 +896,28 @@ static void test_many_questions(void) {
     CHECK(qs.ok && qs.echo == 65);                          /* (another opcode: as before) */
 }
 
+/* RFC 1035 4.1.4: a pointer goes to a prior occurrence of the name.  What a rolled back part of an answer left in the compression table can point to
+ * octets that the next name has overwritten in part */
+static void test_compress_after_rollback(void) {
+    printf("[TEST] compress_name: an entry of a part that was taken back...\n");
+    static compress_ctx_t ctx;
+    compress_ctx_init(&ctx);
+    compress_ctx_init_packet(&ctx);
+    uint8_t pkt[128] = { 0 };
+    char txt[DNS_NAME_TEXT_SIZE];
+    size_t next;
+    uint16_t off = DNS_HEADER_SIZE;
+    CHECK(compress_name(pkt, &off, (const uint8_t *)"\1a\1t", &ctx, sizeof(pkt)) == 0);
+    const uint16_t end1 = off;
+    off = DNS_HEADER_SIZE;                                  /* taken back */
+    CHECK(compress_name(pkt, &off, (const uint8_t *)"\1a\1a\1t", &ctx, sizeof(pkt)) == 0);
+    CHECK(expand_wire_name_to_buffer(pkt, off, DNS_HEADER_SIZE, &next, txt, sizeof(txt)) > 0 && strcmp(txt, "a.a.t.") == 0);
+    /* a good entry before the write position is still used, also one whose name ends right there */
+    uint16_t p2 = off;
+    CHECK(compress_name(pkt, &off, (const uint8_t *)"\1a\1a\1t", &ctx, sizeof(pkt)) == 0 && off == p2 + 2);
+    CHECK(pkt[p2] == 0xC0 && pkt[p2 + 1] == DNS_HEADER_SIZE && end1 < p2);
+}
+
 static void test_error_response_no_opt(void) {
     printf("[TEST] dns_build_error_response: no OPT on a FORMERR for a bad question section (BIND: the parse stops before the OPT)...\n");
     uint8_t m[128], b[64], res[128];
@@ -3695,6 +3717,7 @@ int main(void) {
     test_skip_wire_name();
     test_error_qd_echo();
     test_many_questions();
+    test_compress_after_rollback();
     test_error_response_no_opt();
     test_name_compression();
     test_cookie_and_edns_wire_parsing();

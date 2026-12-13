@@ -61,11 +61,15 @@ void compress_ctx_init_packet(compress_ctx_t *ctx) {
 }
 
 
-static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, const uint8_t *name) {
+/* Is the name at `offset` (before `end`) the same as `name`?  `end` is where the next octet is written: an entry of the table can be older than a part of the
+ * answer that was taken back, and what is at or after `end` is not part of the answer (RFC 1035 §4.1.4: a pointer goes to a PRIOR occurrence). */
+static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uint16_t end, const uint8_t *name) {
     const uint8_t *p = packet_buf + offset;
+    const uint8_t *const stop = packet_buf + end;
     const uint8_t *n = name;
 
     while (*n != 0) {
+        if (p >= stop) return false;
         // パケット側が圧縮ポインタの場合はジャンプ
         if ((*p & 0xC0) == 0xC0) {
             uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
@@ -93,14 +97,14 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, con
     }
 
     // name 側が終端(0)に達した場合、パケット側も最終的に 0 に到達しなければならない
-    while ((*p & 0xC0) == 0xC0) {
+    while (p < stop && (*p & 0xC0) == 0xC0) {
         uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
         if (next_offset >= offset) return false;
         offset = next_offset;
         p = packet_buf + offset;
     }
     
-    return (*p == 0);
+    return p < stop && *p == 0;
 }
 
 int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, compress_ctx_t *ctx, size_t max_len) {
@@ -145,7 +149,7 @@ int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, co
             // 【重要】自分自身または未来のオフセットを指している場合は絶対に無視する
             if (entry->offset >= *offset || entry->offset >= 0x4000) continue; 
             
-            if (entry->hash == hash && suffix_equals(packet_buf, entry->offset, label)) {
+            if (entry->hash == hash && suffix_equals(packet_buf, entry->offset, *offset, label)) {
                 if ((size_t)(*offset + 2) > max_len) return -1;
                 uint16_t ptr = 0xC000 | entry->offset;
                 packet_buf[(*offset)++] = ptr >> 8;
