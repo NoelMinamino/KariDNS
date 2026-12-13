@@ -13194,6 +13194,87 @@ static void kv_back(void) {
     kv_view(0);
 }
 
+/* ... and the scan has begun anew meanwhile (a zone behind it changed) and has passed zones of the view that are further up than the place where it was when the view became quiet: they are asked for too */
+static void kv_anew(void) {
+    enum { E = 2, O = 2, NB = E + O, NA = 60, AGAIN = 20, F = 4 };       /* in the order of the scan: E zones of B that change when B is quiet, O whose requests have no answer, the zones of A */
+    static char zn[NB + NA][32];
+    static int64_t s[NB + NA];
+    static uint32_t ser[NB + NA];
+    int left, first = 0, n2 = 0, e0[E], e1 = 0;
+    if (&db_ingest_test_fill_max == NULL) {
+        CHECK_MSG(false, "this build has no db_ingest_test_fill_max: not shown");
+        return;
+    }
+    kv_view(0);
+    CHECK(kc_scan_over(10000));
+    for (int i = 0; i < NB + NA; i++) {
+        snprintf(zn[i], sizeof(zn[i]), i < NB ? "xbw%03d.test." : "xaw%03d.test.", i);
+        kv_view(i < NB);
+        kc_pri(zn[i], s[i] = ++g_ksid, 1);
+        ser[i] = 1;
+    }
+    left = kv_store(zn + NB, s + NB, NA, 1, NULL, 60000);
+    kv_view(1);
+    left += kv_store(zn, s, NB, 1, NULL, 30000);
+    kv_view(0);
+    CHECK_MSG(left == 0 && kc_scan_over(10000), "%d zones are not stored, or the scan did not end", left);
+    db_ingest_test_fill_max = F;
+    g_ing_fetch_timeout_ms = 1500;                                       /* (B is quiet after 6 s, away after 30 s) */
+    for (int i = E; i < NB + NA; i++) {
+        kv_view(i < NB);
+        kc_pri(zn[i], s[i], ser[i] = 2);
+    }
+    for (int i = 0; i < E; i++) e0[i] = kc_count(zn[i]);
+    const int64_t t0 = mono_ms();
+    int64_t t1 = 0, tb = 0, te = 0;
+    int c0[AGAIN] = { 0 };
+    while (mono_ms() - t0 < 60000) {
+        kc_req_t *r = NULL;
+        kv_view(0);
+        for (int i = NB; i < NB + NA && !r; i++)
+            if ((r = kc_open(zn[i])) != NULL) kc_send_pri(r, s[i], ser[i]);           /* (A: an answer in 200 ms, 12 s for all of its zones) */
+        if (!t1 && mono_ms() - t0 >= 8000) {                             /* (B is quiet: zones that are behind the scan change, of both views) */
+            t1 = mono_ms();
+            for (int i = NB; i < NB + NA; i++) first += kc_count(zn[i]) >= 2;
+            for (int i = 0; i < AGAIN; i++) {
+                c0[i] = kc_count(zn[NB + i]);
+                kc_pri(zn[NB + i], s[NB + i], ser[NB + i] = 3);
+            }
+            kv_view(1);
+            for (int i = 0; i < E; i++) kc_pri(zn[i], s[i], ser[i] = 2);
+        }
+        if (!tb) n2 = 0;
+        for (int i = 0; t1 && !tb && i < AGAIN; i++) n2 += kc_count(zn[NB + i]) > c0[i];
+        if (t1 && !tb && n2 >= 3) {                                      /* (the scan began anew, and is past the zones of B again: B answers) */
+            for (int i = 0; i < E; i++) e1 += kc_count(zn[i]) > e0[i];
+            tb = mono_ms();
+        }
+        if (tb) {
+            kv_view(1);
+            for (int i = 0; i < NB; i++)
+                if ((r = kc_open(zn[i])) != NULL) kc_send_pri(r, s[i], ser[i]);
+            int got = 0;
+            for (int i = 0; i < E; i++) got += kc_count(zn[i]) > e0[i];
+            if (got == E) { te = mono_ms(); break; }
+            if (mono_ms() - tb > 20000) break;
+        }
+        for (const int64_t t = mono_ms(); mono_ms() - t < 200;) kc_poll(20);
+    }
+    printf("    the scan began anew when %d of %d zones of view A had been asked for; view B answers when %d of the changed ones were asked for again: its %d zones further up are asked for after %lld ms\n", first, NA, n2, E,
+           (long long)(te ? te - tb : -1));
+    CHECK_MSG(tb && e1 == 0 && first < NA && n2 < AGAIN, "the scan did not begin anew and pass the zones of view B (%d asked for, %d of %d, %d of %d): the case shows nothing", e1, first, NA, n2, AGAIN);
+    CHECK_MSG(te != 0, "the zones of view B that the second round passed are not asked for in 20 s after the view answered");
+    g_ing_fetch_timeout_ms = 30000;
+    db_ingest_test_fill_max = 0;
+    kv_view(0);
+    left = 0;
+    for (int i = NB; i < NB + NA; i++) left += kv_store(zn + i, s + i, 1, ser[i], NULL, 30000);
+    kv_view(1);
+    left += kv_store(zn, s, NB, 2, NULL, 30000);
+    CHECK_MSG(left == 0, "%d zones are not stored", left);
+    kv_view(0);
+}
+
 /* ... and its requests do not stay out until it is taken for away (the table is full: they are ended when they are late), while others are made all the time: the silence goes on over the times with nothing out */
 static void kv_lost(void) {
     enum { N = 120 };
@@ -13458,6 +13539,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
         kv_quiet(false);
         kv_quiet(true);
         kv_back();
+        kv_anew();
         kv_lost();
     }
     else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
