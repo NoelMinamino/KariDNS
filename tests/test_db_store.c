@@ -10533,13 +10533,15 @@ static void ks_sec_cases(void) {
         uint64_t nq0, nq1, nd;
         uint32_t rows, lost;
         store_zone_t rz;
-        int64_t sid[6];
+        int64_t sid[7];
         int a;
         g_kr_pre = "none";
-        /* 0: no record can be written, 1: the record is, 2, 3: as 0 with a place for one of the two, 4: as 0 and the version is written while the zone is in memory, 5: as 0 and the zone is deleted */
-        for (int i = 0; i < 6; i++) {
+        /* 0: no record can be written, 1: the record is, 2, 3: as 0 with a place for one of the two, 4: as 0 and the version is written while the zone is in memory, 5: as 0 and the zone is deleted,
+         * 6: as 0 and the same version goes to the store without an entry */
+        for (int i = 0; i < 7; i++) {
             snprintf(zn, sizeof(zn), "nz%d.test.", i);
             if (i == 2) atomic_store(&dbreg_test_rec_told_max, 1);
+            if (i == 5) atomic_store(&db_ingest_test_wr_ms, 300);        /* (the zone of 6 is tried soon: the time is that of the first write that failed since one worked) */
             sid[i] = ++g_ksid;
             atomic_store(&g_kw_known, 0);
             kc_pri(zn, sid[i], 1);
@@ -10551,7 +10553,7 @@ static void ks_sec_cases(void) {
             CHECK_MSG(kc_until(zn, 81, 10000, &a), "%s, the first version: %s", zn, kc_str(a));
             while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
             CHECK_MSG(kc_rec(zn, &rz) && rz.serial == (i == 1 ? 1u : 0u), "%s: the case shows nothing: %s", zn, kc_recstr(zn));
-            const char *const w = i < 4 ? kw_leave_mem(zn) : NULL;
+            const char *const w = i < 4 || i == 6 ? kw_leave_mem(zn) : NULL;
             CHECK_MSG(w == NULL, "%s cannot leave memory: %s", zn, w);
             if (i == 2) continue;
             dbreg_test_rec_told(&rows, &lost);
@@ -10578,6 +10580,16 @@ static void ks_sec_cases(void) {
                 atomic_store(&g_kw_known, 0);
                 atomic_store(&g_kw_err, 0);
                 CHECK_MSG(kw_stored(zn, 1, 15000), "%s is not written from memory: %s", zn, kc_recstr(zn));
+            } else if (i == 6) {
+                atomic_store(&g_kw_known, 0);
+                atomic_store(&g_kw_err, 0);
+                bool st = false;
+                for (const int64_t end = mono_ms() + 15000; !st && mono_ms() < end; st = kw_stored(zn, 1, 10))
+                    for (kc_req_t *r2; (r2 = kc_open(zn)) != NULL;) kc_send_pri(r2, sid[i], 1);
+                usleep(100000);
+                dbreg_notify_stats(&nq1, &nd);
+                CHECK_MSG(st && !in_memory(zn) && nq1 == nq0, "%s, the same version again: %s, in memory %d, %llu NOTIFYs (want stored, 0, 0)", zn, kc_recstr(zn), in_memory(zn), (unsigned long long)(nq1 - nq0));
+                atomic_store(&db_ingest_test_wr_ms, 0);
             } else {
                 kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
                 atomic_store(&g_kw_known, 0);
@@ -10592,7 +10604,8 @@ static void ks_sec_cases(void) {
             atomic_store(&dbreg_test_rec_told_max, 0);
             while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
         }
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 7; i++) {
+            if (i == 5) continue;
             snprintf(zn, sizeof(zn), "nz%d.test.", i);
             kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
         }
