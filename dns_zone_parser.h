@@ -147,7 +147,7 @@ typedef struct {
   zone_glue_t *glue;          /* NULL = no sibling addresses are used */                \
   bool rcache_ok;             /* the zone's answers may go into the shared response cache */ \
   bool heap;                  /* allocated by zone_version_new(): the zone entry frees it */ \
-  bool counted;               /* zone_publish() put `bytes` in the zone memory totals (zone_bytes_get()) */ \
+  _Atomic bool counted;       /* zone_publish() put `bytes` in the zone memory totals (zone_bytes_get()); the cache manager reads it without the writer lock */ \
   size_t bytes;               /* D1a (8.1): what the version holds: the version, its image and the glue block; set when the image is frozen (zone_version_new()) and by zone_glue_track_build() */ \
   /* the published version / any change of a sibling zone: a new value (response cache key). 0 = unpublished/test */ \
   _Atomic uint64_t generation;                                                                       \
