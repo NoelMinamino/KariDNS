@@ -337,6 +337,7 @@ export async function totp(ctx) {
     if (!(await sameCredentials(tx, id, creds, auth.idHash, app.now()))) throw stateChanged(Boolean(creds.password_hash));
     await S.setTotp(tx, id, null, false);
     await S.deleteSessionsOf(tx, id, auth.idHash);
+    await S.clearSessionMfa(tx, auth.idHash);
   }, { write: true });
   return { totp: { enabled: false } };
 }

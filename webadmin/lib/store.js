@@ -210,6 +210,8 @@ export async function getIdleTimeout(tx, principalId) {
 export const setIdleTimeout = (tx, principalId, seconds) => tx.run(`INSERT INTO ${tx.A}preferences (principal_id, idle_timeout) VALUES ($1, $2)
   ON CONFLICT (principal_id) DO UPDATE SET idle_timeout = excluded.idle_timeout`, [principalId, seconds]);
 
+// TOTP was switched off in this session: it did no second step that still counts (require-totp is judged at every request from mfa_ok, session.js)
+export const clearSessionMfa = (tx, idHash) => tx.run(`UPDATE ${tx.A}sessions SET mfa_ok = $2 WHERE id_hash = $1`, [idHash, false]);
 export const touchSession = (tx, idHash, nowMs) => tx.run(`UPDATE ${tx.A}sessions SET last_seen = $2 WHERE id_hash = $1`, [idHash, tx.ts(nowMs)]);
 export const deleteSession = (tx, idHash) => tx.run(`DELETE FROM ${tx.A}sessions WHERE id_hash = $1`, [idHash]);
 // (the optional condition is a statement of its own: PostgreSQL cannot tell the type of a parameter that is only compared with NULL)

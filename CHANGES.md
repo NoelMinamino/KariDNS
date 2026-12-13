@@ -274,6 +274,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **WebAdmin: an administrator's repair of an account left its API tokens** (#TBD, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
   the user, but not the tokens made in them, which went on working until they expired (up to 365 days). They are revoked now, as they are when the user is disabled or an
   administrator sets its password. The user's own TOTP confirmation keeps them.
+- **WebAdmin: a session kept its second-factor mark after TOTP was switched off** (#TBD, review of 2026-12-11, R4-13): when the user was made a global master afterwards, or
+  `require-totp` was made stricter, that session went on (12 hours at most) although no second factor was set up. Switching TOTP off takes the mark away now: such a session can do
+  nothing but enrol, as `require-totp` promises.
 - **WebAdmin credential lifecycle** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-6, R4-10):
   - R4-2: a global API token could make a user with a password and grant it `global_master`, set any user's password, reset another user's TOTP and link an
     identity to another global master: a stolen token became a login of its own. These routes are for a login session only now (403 `session-only`): making

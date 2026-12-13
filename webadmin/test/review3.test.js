@@ -68,3 +68,24 @@ test('R4-11: a changed and a removed identity link and reset-totp revoke the API
     await d.close();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R4-13
+test('R4-13: switching TOTP off takes the second-factor mark from the session that stays: a user made a global master afterwards has to enrol again', async () => {
+  const d = await deploy({ settings: { 'require-totp': 'global' } });
+  try {
+    const c = await cast(d);
+    const t = await enrol(d, await d.login('dom', DOM_PW), DOM_PW);
+    const grant = () => d.backend.tx({ write: true }, (tx) => S.createGrant(tx, { principalId: c.dom, role: 'global_master', schema: null, zone: null, suffix: null, policyId: c.all, grantedBy: null }));
+    const off = await d.as(t.s)('POST', '/auth/totp', { body: { action: 'disable', password: DOM_PW, code: t.code(1) } });
+    assert.equal(off.status, 200, off.text);
+    assert.equal((await d.as(t.s)('GET', '/no-such-route')).status, 404, 'the session stays');
+    assert.equal((await d.as(t.s)('GET', '/datasets')).status, 200, 'and owes nothing while TOTP is not required');
+    await grant();
+    const r = await d.as(t.s)('GET', '/datasets');
+    assert.deepEqual([r.status, type(r)], [403, 'totp-required']);
+    const me = await d.as(t.s)('GET', '/auth/me');
+    assert.equal(me.body.session.totp_step, 'enrol');
+  } finally {
+    await d.close();
+  }
+});
