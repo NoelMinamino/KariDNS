@@ -414,7 +414,9 @@ typedef struct {
   uint8_t head;
   uint8_t count;
   uint8_t depth_p1;
+  _Atomic uint32_t units; /* what the diffs of the ring hold, in IXFR_HISTORY_UNIT bytes (each rounded down); changed with the lock held, read without (ixfr_history_bytes()) */
 } ixfr_history_t;
+#define IXFR_HISTORY_UNIT 16u
 
 static inline int ixfr_history_depth(const ixfr_history_t *h) {
   return h->depth_p1 ? (int)h->depth_p1 - 1 : IXFR_HISTORY_DEFAULT;
@@ -1437,7 +1439,7 @@ bool zone_file_is_loaded(const zone_db_entry_t *entry, const struct stat *st);
 /* drops all the diffs of the IXFR history of the zone (a local rollback: the serial goes back, the chain would not lead to it) */
 void ixfr_history_reset(zone_db_entry_t *entry);
 /* what the diffs in the IXFR history of the zone count in the zone memory totals (takes the history's lock, as the reset) */
-uint64_t ixfr_history_bytes(zone_db_entry_t *entry);
+uint64_t ixfr_history_bytes(const zone_db_entry_t *entry);
 
 /* ---- DB zone registry and view delta (beta design 4.2, 4.4; implemented in dns_snapshot_rcu.c) ----
  * The registry is the source of truth for which DB zones exist: per view (by name) the zone directory's elements of the
@@ -1697,6 +1699,8 @@ bool dbreg_test_in_heap_index(const char *view, const char *name);          /* T
 uint16_t dbreg_test_flags(const char *view, const char *name);               /* TEST ONLY: the flags of the registry's element (under the registry lock) */
 void dbreg_cache_test_set_victim_freq(uint32_t f);                 /* TEST ONLY: the frequency a zone that is loaded now is compared with */
 void dbreg_cache_test_room_pause(bool on);                         /* TEST ONLY: dbreg_cache_make_room() takes nothing out while paused */
+extern _Atomic uint32_t dbreg_test_rec_told_max;                   /* TEST ONLY: the zones the table of the announced serials has places for (0: as in production) */
+void dbreg_test_rec_told(uint32_t *rows, uint32_t *lost);          /* TEST ONLY: its rows, and the zones that found no place */
 extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY: so many of the next commits of a zone that is new in memory have no memory after the store took the version */
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
